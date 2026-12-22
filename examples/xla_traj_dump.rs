@@ -13,8 +13,13 @@
 // limitations under the License.
 
 //! Dump the OpenXLA/IREE engine's greedy argmax trajectory (no EOS stop) as an
-//! oracle JSON `{"oracle_kind":"xla", "prompt_ids":[...], "ref_token_ids":[...]}`, at the ambient
-//! `MLXCEL_XLA_PRECISION`.
+//! oracle JSON in the format of `spike/openxla/oracle_continuation.py`, with
+//! `"oracle_kind": "xla"`, at the ambient `MLXCEL_XLA_PRECISION`.
+//!
+//! The logits behind the tokens come from a second pass through the server's
+//! logits-returning engine. A model that engine cannot run gets an oracle
+//! without them, which can show a token-exact stream but not judge a
+//! divergence.
 //!
 //! This lets the #515 token-exactness gate (`xla_oracle_check`) use the XLA
 //! **f32** path itself as the reference, instead of the HF fp32 oracle from
@@ -38,7 +43,7 @@ use std::path::PathBuf;
 
 use mlxcel::server::chat_front::load_model_chat_template;
 use mlxcel::server::chat_template::ChatMessage;
-use mlxcel_xla::XlaReferenceEngine;
+use mlxcel_xla::{REPORTED_CANDIDATES, XlaReferenceEngine, XlaTeacherForcedLogits, top_candidates};
 
 fn arg(flag: &str, default: &str) -> String {
     let args: Vec<String> = std::env::args().collect();
@@ -95,13 +100,40 @@ fn main() {
     // directly comparable position-for-position with another precision's run.
     let traj = eng.generate(&prompt_ids, n, &[]).expect("greedy generate");
 
-    let json = serde_json::json!({
+    drop(eng);
+    let mut top: Vec<Vec<(i32, f32)>> = Vec::with_capacity(traj.len());
+    let softcap = XlaTeacherForcedLogits::load(&model, &device).and_then(|mut logits| {
+        logits.replay(&prompt_ids, &traj, |_, step| {
+            top.push(top_candidates(step, REPORTED_CANDIDATES));
+        })?;
+        Ok(logits.final_logit_softcap())
+    });
+    let model_name = std::fs::canonicalize(&model)
+        .ok()
+        .and_then(|path| Some(path.file_name()?.to_string_lossy().into_owned()));
+
+    let mut json = serde_json::json!({
         // Not an independent reference; `validate_arch.sh` reports it as such.
         "oracle_kind": "xla",
         "prompt_text": prompt,
         "prompt_ids": prompt_ids,
         "ref_token_ids": traj,
+        "token_count": traj.len(),
+        "model_name": model_name,
     });
+    match softcap {
+        Ok(softcap) => {
+            let column = |pick: fn(&(i32, f32)) -> serde_json::Value| -> serde_json::Value {
+                top.iter()
+                    .map(|step| step.iter().map(pick).collect::<serde_json::Value>())
+                    .collect()
+            };
+            json["ref_top5_ids"] = column(|&(id, _)| id.into());
+            json["ref_top5_logits"] = column(|&(_, logit)| logit.into());
+            json["final_logit_softcap"] = softcap.into();
+        }
+        Err(error) => println!("WARNING: no logits recorded: {error}"),
+    }
     std::fs::write(&out, serde_json::to_string_pretty(&json).unwrap()).expect("write oracle json");
     println!(
         "wrote {}: {} prompt tokens, {} ref tokens (device={device})",

@@ -676,9 +676,10 @@ dequantizing an MLX 4-bit / 8-bit checkpoint offline first with the same affine
 formula as `src/weights.rs`), (2) runs `xla_oracle_check` (single-seq greedy ==
 HF oracle), and (3) runs `xla_batch_bench` (every batched request == its
 single-seq reference). It exits non-zero if any run gate fails.
-HF is a reference, not ground truth: a divergence is reported with its logit
-margin and candidates, and one that only broke a near-tie passes (issue #4248,
-`spike/openxla/README.md`). `--require-hf-oracle` refuses to run without HF.
+HF is a reference, not ground truth: a divergence is reported with the logit
+margins and candidates of both sides. A near-tie on both sides passes and
+anything else needs analysis (issue #4248, `spike/openxla/README.md`).
+`--require-hf-oracle` refuses to run without HF or on a repeating reference.
 `--structural-only` runs just the pure-Rust pre-gate (no IREE, no GPU).
 
 On a host without the HF oracle venv (e.g. macOS / Metal), the `xla_traj_dump`

@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
-"""Model-free tests for the near-tie judge (issue #3343)."""
+"""Model-free tests for the near-tie judge (issues #3343 and #4248)."""
 
 from __future__ import annotations
 
+import contextlib
+import io
+import json
+import math
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import near_tie_check as nt
@@ -21,13 +27,24 @@ def decode(ids: list[int]) -> str:
 REF = [1, 2, 3, 4]
 
 
-def oracle(gaps=None, ids=None) -> dict:
-    out: dict = {"ref_token_ids": REF}
-    if gaps is not None:
-        out["ref_top2_gaps"] = gaps
-    if ids is not None:
-        out["ref_top2_ids"] = ids
-    return out
+def side(*top: tuple[int, float], cap: float | None = None) -> dict:
+    """A recorded stream whose step 2 has these best candidates."""
+    empty: list = []
+    return {
+        "ref_token_ids": REF,
+        "ref_top5_ids": [empty, empty, [i for i, _ in top], empty],
+        "ref_top5_logits": [empty, empty, [v for _, v in top], empty],
+        "final_logit_softcap": cap,
+    }
+
+
+# The oracle picks 3 and the stream 6, almost level on both sides.
+ORACLE = side((3, 19.0), (6, 18.99), (5, 17.9))
+STREAM = side((6, 19.0), (3, 18.98), (5, 17.9))
+
+
+def judge(oracle: dict, stream: dict | None, got: int = 6) -> int:
+    return nt.judge(oracle, stream, got, 2, nt.DEFAULT_NEAR_TIE_MARGIN)[0]
 
 
 class IdsPathTests(unittest.TestCase):
@@ -66,27 +83,76 @@ class TextPathTests(unittest.TestCase):
 
 
 class JudgeTests(unittest.TestCase):
+    """The cases of `src/lib/mlxcel-xla/src/divergence_tests.rs`."""
+
     def test_exact(self) -> None:
-        self.assertEqual(nt.judge(oracle(), None, 0.01)[0], nt.EXIT_EXACT)
+        self.assertEqual(nt.judge(ORACLE, None, None, None, 0.05)[0], nt.EXIT_EXACT)
 
-    def test_near_tie_and_mismatch(self) -> None:
-        o = oracle([0.5, 0.5, 0.004, 0.5], [9, 9, 6, 9])
-        self.assertEqual(nt.judge(o, 2, 0.01)[0], nt.EXIT_NEAR_TIE)
-        self.assertEqual(nt.judge(o, 1, 0.01)[0], nt.EXIT_MISMATCH)
+    def test_a_tie_on_both_sides_is_a_near_tie(self) -> None:
+        self.assertEqual(judge(ORACLE, STREAM), nt.EXIT_NEAR_TIE)
 
-    def test_missing_top2_is_a_usage_error(self) -> None:
-        self.assertEqual(nt.judge(oracle(), 1, 0.01)[0], nt.EXIT_USAGE)
+    def test_a_tie_on_one_side_needs_analysis(self) -> None:
+        sure = side((3, 24.0), (6, 18.0), (5, 17.9))
+        self.assertEqual(judge(sure, STREAM), nt.EXIT_MISMATCH)
+        self.assertEqual(judge(ORACLE, side((6, 24.0), (3, 18.0))), nt.EXIT_MISMATCH)
 
-    def test_malformed_oracle_is_a_usage_error_not_an_exception(self) -> None:
-        for bad in (
-            oracle([0.1, 0.2]),
-            oracle([0.1] * 4, [1, 2]),
-            oracle("nope"),
-            oracle([0.1, 0.1, "x", 0.1]),
+    def test_different_candidates_need_analysis(self) -> None:
+        other = side((3, 19.0), (5, 18.99), (6, 18.98))
+        self.assertEqual(judge(other, STREAM), nt.EXIT_MISMATCH)
+        self.assertEqual(judge(ORACLE, STREAM, got=5), nt.EXIT_MISMATCH)
+
+    def test_missing_or_malformed_logits_are_not_judged(self) -> None:
+        nan = side((6, float("nan")), (3, 1.0))
+        malformed = {**ORACLE, "ref_top5_logits": "nope"}
+        for oracle, stream in (
+            (ORACLE, None),
+            ({"ref_token_ids": REF}, STREAM),
+            (ORACLE, nan),
+            (malformed, STREAM),
         ):
-            status, message = nt.judge(bad, 2, 0.01)
-            self.assertEqual(status, nt.EXIT_USAGE, message)
-        self.assertEqual(nt.judge(oracle([0.1] * 4), 9, 0.01)[0], nt.EXIT_USAGE)
+            status, message = nt.judge(oracle, stream, 6, 2, 0.05)
+            self.assertEqual(status, nt.EXIT_MISMATCH)
+            self.assertIn("NOT JUDGED", message)
+
+    def test_the_logit_cap_is_undone(self) -> None:
+        def cap(x: float) -> float:
+            return 30 * math.tanh(x / 30)
+
+        def pair(cap_value: float | None) -> tuple[dict, dict]:
+            best, second = cap(24.08), cap(24.0)
+            return (
+                side((3, best), (6, second), cap=cap_value),
+                side((6, best), (3, second), cap=cap_value),
+            )
+
+        self.assertEqual(judge(*pair(None)), nt.EXIT_NEAR_TIE)
+        self.assertEqual(judge(*pair(30.0)), nt.EXIT_MISMATCH)
+
+    def test_saturated_logits_are_not_a_tie(self) -> None:
+        for top in (30.0, 29.98, 27.0):
+            sides = side((3, top), (6, top), cap=30.0), side((6, top), (3, top), cap=30.0)
+            self.assertEqual(judge(*sides), nt.EXIT_MISMATCH, top)
+
+
+class MainTests(unittest.TestCase):
+    def test_a_trajectory_dump_brings_its_own_logits(self) -> None:
+        stream = {**STREAM, "ref_token_ids": [1, 2, 6, 4]}
+        with tempfile.TemporaryDirectory() as root:
+            paths = []
+            for name, value in (("oracle", ORACLE), ("stream", stream)):
+                paths.append(str(Path(root, name)))
+                Path(paths[-1]).write_text(json.dumps(value))
+            for extra, want in (
+                (["--ids-json", paths[1]], nt.EXIT_NEAR_TIE),
+                (["--ids", "1,2,6,4"], nt.EXIT_MISMATCH),
+                (["--ids", "1,2,3"], nt.EXIT_EXACT),
+            ):
+                argv = ["near_tie_check.py", "--oracle", paths[0], *extra]
+                with (
+                    mock.patch.object(sys, "argv", argv),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    self.assertEqual(nt.main(), want, extra)
 
 
 if __name__ == "__main__":

@@ -12,16 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Is a token that differs from a reference a near-tie or a real gap?
-//! (issue #4248)
+//! Is a token that differs from a reference a near-tie? (issue #4248)
 //!
 //! A greedy stream leaves a reference as soon as two almost equal logits swap
 //! places, which a different kernel or precision is enough to cause. A token
 //! mismatch is therefore not a defect by itself, and the reference can be the
 //! side that is wrong. The epic #566 divergences were settled by looking at
-//! the logits of the diverging step: a near-tie keeps the same two candidates
-//! on top and only swaps their order, while a real numeric gap changes which
-//! candidates are there.
+//! the logits of both sides at the diverging step, and this module applies
+//! that as one rule, which `spike/openxla/near_tie_check.py` mirrors:
+//!
+//! - **near-tie**: both sides have the same two best tokens, those two are the
+//!   ones the sides picked, and both margins are below the threshold;
+//! - **not judged**: the reference recorded no logits for the step;
+//! - **needs analysis**: everything else, whichever side turns out wrong.
+//!
+//! One side's margin is not enough: a defect that lifts a token from six
+//! logits behind to level looks like a tie on the side that has the defect.
+
+use serde_json::Value;
 
 /// Largest logit difference between the two candidates of a near-tie.
 ///
@@ -33,31 +41,75 @@ pub const DEFAULT_NEAR_TIE_MARGIN: f32 = 0.05;
 /// How many candidates a report lists per side.
 pub const REPORTED_CANDIDATES: usize = 5;
 
-/// How this backend's logits rank a token that differs from the reference.
+/// Exit status of a gate whose stream equals the reference.
+pub const EXIT_EXACT: i32 = 0;
+/// Exit status when a divergence needs analysis or could not be judged.
+pub const EXIT_NEEDS_ANALYSIS: i32 = 1;
+/// Exit status when every divergence is a near-tie.
+pub const EXIT_NEAR_TIE: i32 = 3;
+/// Exit status when nothing else failed but [`uninformative_reference`] holds.
+pub const EXIT_WEAK_REFERENCE: i32 = 4;
+
+/// Mantissa bits of the logits: this backend may run in f16, the reference is
+/// fp32.
+const OUR_MANTISSA_BITS: i32 = 10;
+const REFERENCE_MANTISSA_BITS: i32 = 23;
+
+/// What the logits of both sides say about one diverging step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DivergenceKind {
-    /// Both tokens are this backend's top two, closer than the margin.
+pub enum Verdict {
     NearTie,
-    /// Anything else. It needs an explanation, not necessarily a fix here.
-    Gap,
+    /// Not a statement about which side is wrong.
+    NeedsAnalysis,
+    NotJudged,
 }
 
-impl std::fmt::Display for DivergenceKind {
+impl std::fmt::Display for Verdict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::NearTie => "near-tie",
-            Self::Gap => "gap",
+            Self::NeedsAnalysis => "needs analysis",
+            Self::NotJudged => "not judged",
         })
+    }
+}
+
+/// The threshold and the logit cap a divergence is judged with.
+#[derive(Clone, Copy, Debug)]
+pub struct NearTieRule {
+    pub margin: f32,
+    /// The model's `cap * tanh(x / cap)` on its final logits. It shrinks
+    /// margins, so they are compared with the cap undone.
+    pub softcap: Option<f32>,
+}
+
+impl NearTieRule {
+    fn uncap(&self, logit: f32) -> f32 {
+        self.softcap
+            .map_or(logit, |cap| cap * (logit / cap).atanh())
+    }
+
+    /// Whether one rounding step at `logit` stays below the margin once the
+    /// cap is undone. Near the cap, distinct logits round to the same value.
+    fn resolves(&self, logit: f32, mantissa_bits: i32) -> bool {
+        let Some(cap) = self.softcap else { return true };
+        let ratio = logit / cap;
+        let slope = 1.0 / (1.0 - ratio * ratio);
+        let step = 2f32.powi(logit.abs().max(f32::MIN_POSITIVE).log2().floor() as i32);
+        slope > 0.0 && step * 2f32.powi(-mantissa_bits) * slope < self.margin
     }
 }
 
 /// One judged divergence.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Divergence {
-    pub kind: DivergenceKind,
+    pub verdict: Verdict,
+    pub reason: &'static str,
     /// This backend's top logit minus the logit of the lower ranked of the two
-    /// tokens. NaN when either logit is NaN.
+    /// tokens, with the cap undone. NaN when it cannot be computed.
     pub margin: f32,
+    /// The reference's top-1 minus top-2 logit, with the cap undone.
+    pub reference_margin: Option<f32>,
     /// This backend's top [`REPORTED_CANDIDATES`] `(token, logit)`, best first.
     pub candidates: Vec<(i32, f32)>,
 }
@@ -82,12 +134,20 @@ pub fn top_candidates(logits: &[f32], count: usize) -> Vec<(i32, f32)> {
         .collect()
 }
 
-/// Judge a step where this backend chose `got` and the reference `reference`,
-/// from this backend's `logits` at that step.
-///
-/// `got` is checked against the logits too: when the token the backend chose
-/// is not one of the two best here, the step is a gap, whatever the reference
-/// says.
+/// Whether both sides hold the same two best tokens, in either order.
+#[must_use]
+pub fn same_top_two(ours: &[(i32, f32)], reference: &[(i32, f32)]) -> bool {
+    let pair = |side: &[(i32, f32)]| {
+        let mut ids: Vec<i32> = side.iter().take(2).map(|&(id, _)| id).collect();
+        ids.sort_unstable();
+        ids
+    };
+    ours.len() >= 2 && pair(ours) == pair(reference)
+}
+
+/// Judge a step where this backend chose `got` and the reference chose
+/// `expected`, from this backend's `logits` and the reference's best
+/// candidates at that step, best first.
 ///
 /// # Errors
 ///
@@ -95,8 +155,9 @@ pub fn top_candidates(logits: &[f32], count: usize) -> Vec<(i32, f32)> {
 pub fn judge_divergence(
     logits: &[f32],
     got: i32,
-    reference: i32,
-    near_tie_margin: f32,
+    expected: i32,
+    reference: Option<&[(i32, f32)]>,
+    rule: &NearTieRule,
 ) -> Result<Divergence, String> {
     let logit = |token: i32| {
         usize::try_from(token)
@@ -109,24 +170,214 @@ pub fn judge_divergence(
                 )
             })
     };
-    let (got_logit, reference_logit) = (logit(got)?, logit(reference)?);
+    let (got_logit, expected_logit) = (logit(got)?, logit(expected)?);
     let candidates = top_candidates(logits, REPORTED_CANDIDATES);
-    let margin = if got_logit.is_nan() || reference_logit.is_nan() {
+    let has_nan = logits.iter().any(|value| value.is_nan());
+    let margin = if has_nan {
         f32::NAN
     } else {
-        candidates[0].1 - got_logit.min(reference_logit)
+        rule.uncap(candidates[0].1) - rule.uncap(got_logit.min(expected_logit))
     };
-    let on_top = |token| candidates.iter().take(2).any(|&(top, _)| top == token);
-    let kind = if on_top(got) && on_top(reference) && margin < near_tie_margin {
-        DivergenceKind::NearTie
-    } else {
-        DivergenceKind::Gap
+    let reference =
+        reference.filter(|side| side.len() >= 2 && side.iter().all(|(_, value)| value.is_finite()));
+    let reference_margin = reference.map(|side| rule.uncap(side[0].1) - rule.uncap(side[1].1));
+
+    let mut picked = [got, expected];
+    picked.sort_unstable();
+    let (verdict, reason) = match (reference, reference_margin) {
+        _ if has_nan => (Verdict::NeedsAnalysis, "XLA logits contain NaN"),
+        (Some(side), Some(reference_margin)) => {
+            let unresolved = |side: &[(i32, f32)], bits| {
+                side.iter()
+                    .take(2)
+                    .any(|&(_, value)| !rule.resolves(value, bits))
+            };
+            if !same_top_two(&candidates, side) {
+                (
+                    Verdict::NeedsAnalysis,
+                    "the two sides have different top-2 candidates",
+                )
+            } else if !same_top_two(&candidates, &picked.map(|token| (token, 0.0))) {
+                (
+                    Verdict::NeedsAnalysis,
+                    "a picked token is not in the top 2 of these logits",
+                )
+            } else if unresolved(&candidates, OUR_MANTISSA_BITS)
+                || unresolved(side, REFERENCE_MANTISSA_BITS)
+            {
+                (
+                    Verdict::NeedsAnalysis,
+                    "the logits are too close to the final logit cap to show a tie",
+                )
+            } else if margin < rule.margin && reference_margin < rule.margin {
+                (
+                    Verdict::NearTie,
+                    "same top-2 candidates, both margins below the threshold",
+                )
+            } else {
+                (
+                    Verdict::NeedsAnalysis,
+                    "a margin is not below the threshold",
+                )
+            }
+        }
+        _ => (
+            Verdict::NotJudged,
+            "the reference recorded no usable logits for this step",
+        ),
     };
     Ok(Divergence {
-        kind,
+        verdict,
+        reason,
         margin,
+        reference_margin,
         candidates,
     })
+}
+
+/// A reference stream read from an oracle JSON (`oracle_continuation.py`,
+/// `xla_traj_dump`).
+#[derive(Clone, Debug)]
+pub struct ReferenceStream {
+    /// Which program wrote it: `hf`, `xla` or `unrecorded`.
+    pub source: String,
+    pub prompt: Vec<i32>,
+    pub tokens: Vec<i32>,
+    /// Best candidates per step, `None` where no logits were recorded.
+    pub candidates: Vec<Option<Vec<(i32, f32)>>>,
+}
+
+impl ReferenceStream {
+    /// # Errors
+    ///
+    /// Names the field that is missing, empty or malformed.
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        let oracle: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let ids = |key: &str| {
+            oracle[key]
+                .as_array()
+                .and_then(|values| values.iter().map(token_id).collect::<Option<Vec<i32>>>())
+                .filter(|ids| !ids.is_empty())
+                .ok_or_else(|| format!("oracle {key} is not a non-empty array of token ids"))
+        };
+        let tokens = ids("ref_token_ids")?;
+        let step = |key: &str, index: usize| oracle.get(key)?.get(index)?.as_array();
+        let candidates = (0..tokens.len())
+            .map(|index| {
+                step("ref_top5_ids", index)?
+                    .iter()
+                    .zip(step("ref_top5_logits", index)?)
+                    .map(|(id, logit)| Some((token_id(id)?, logit.as_f64()? as f32)))
+                    .collect()
+            })
+            .collect();
+        Ok(Self {
+            source: oracle["oracle_kind"]
+                .as_str()
+                .unwrap_or("unrecorded")
+                .to_string(),
+            prompt: ids("prompt_ids")?,
+            tokens,
+            candidates,
+        })
+    }
+}
+
+fn token_id(value: &Value) -> Option<i32> {
+    i32::try_from(value.as_i64()?).ok()
+}
+
+/// Compare every step of `reference` with a greedy engine and return
+/// `(step, token the engine chose)` for each one that differs.
+///
+/// `generate(input, count)` returns `count` greedy tokens after `input`. After
+/// a divergence the engine restarts behind the reference's own token, so one
+/// near-tie does not leave the rest of the stream unchecked.
+///
+/// # Errors
+///
+/// Says how many steps were compared when `generate` fails or stops early.
+pub fn follow_reference(
+    reference: &ReferenceStream,
+    mut generate: impl FnMut(&[i32], usize) -> Result<Vec<i32>, String>,
+) -> Result<Vec<(usize, i32)>, String> {
+    let total = reference.tokens.len();
+    let mut divergences = Vec::new();
+    let mut done = 0;
+    while done < total {
+        let input = [&reference.prompt, &reference.tokens[..done]].concat();
+        let rest = &reference.tokens[done..];
+        let got = generate(&input, rest.len())
+            .and_then(|got| {
+                if got.len() == rest.len() {
+                    Ok(got)
+                } else {
+                    Err(format!(
+                        "the engine returned {} of {} tokens",
+                        got.len(),
+                        rest.len()
+                    ))
+                }
+            })
+            .map_err(|error| format!("{error} ({done} of {total} steps compared)"))?;
+        match got.iter().zip(rest).position(|(a, b)| a != b) {
+            Some(offset) => {
+                divergences.push((done + offset, got[offset]));
+                done += offset + 1;
+            }
+            None => done = total,
+        }
+    }
+    Ok(divergences)
+}
+
+/// Judge the `divergences` of [`follow_reference`].
+///
+/// `replay(visit)` feeds the reference stream through an engine that returns
+/// logits and calls `visit(step, logits)` for every step.
+///
+/// # Errors
+///
+/// Propagates a failed replay, and refuses one that skipped a step.
+pub fn judge_stream(
+    reference: &ReferenceStream,
+    divergences: &[(usize, i32)],
+    rule: &NearTieRule,
+    replay: impl FnOnce(&mut dyn FnMut(usize, &[f32])) -> Result<(), String>,
+) -> Result<Vec<Divergence>, String> {
+    let mut judged = Vec::new();
+    let mut failure = None;
+    replay(&mut |step, logits| {
+        let Some(&(_, got)) = divergences.iter().find(|&&(at, _)| at == step) else {
+            return;
+        };
+        let candidates = reference.candidates[step].as_deref();
+        match judge_divergence(logits, got, reference.tokens[step], candidates, rule) {
+            Ok(one) => judged.push(one),
+            Err(error) => failure = Some(format!("step {step}: {error}")),
+        }
+    })?;
+    match failure {
+        Some(error) => Err(error),
+        None if judged.len() != divergences.len() => {
+            Err("the replay did not reach every divergence".to_string())
+        }
+        None => Ok(judged),
+    }
+}
+
+/// The gate's exit status for the judged divergences of one stream.
+#[must_use]
+pub fn gate_exit_code(judged: &[Divergence], weak_reference: bool) -> i32 {
+    if judged.iter().any(|one| one.verdict != Verdict::NearTie) {
+        EXIT_NEEDS_ANALYSIS
+    } else if weak_reference {
+        EXIT_WEAK_REFERENCE
+    } else if judged.is_empty() {
+        EXIT_EXACT
+    } else {
+        EXIT_NEAR_TIE
+    }
 }
 
 /// Why matching this reference stream would prove little, or `None`.

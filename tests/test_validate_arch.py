@@ -113,6 +113,29 @@ class ValidateArchTests(unittest.TestCase):
             result = self.run_gate("--require-hf-oracle", "--oracle", self.oracle(text))
             self.assert_refused(result, f"'{kind}'")
 
+    def test_a_reused_oracle_must_match_the_model_and_length(self) -> None:
+        def reuse(model: str, count: int, *extra: str) -> subprocess.CompletedProcess:
+            text = f'{{"oracle_kind": "hf", "model_name": "{model}", "token_count": {count}}}'
+            return self.run_gate("--oracle", self.oracle(text), *extra)
+
+        self.assert_refused(reuse("other", 40), "'other', not 'model'")
+        self.assert_refused(reuse("model", 60), "60 tokens, but --max-new is 40")
+        self.assertEqual(reuse("model", 60, "--max-new", "60").returncode, 0)
+        # A link to the checkpoint is the same model.
+        (self.root / "alias").symlink_to(self.root / "model")
+        self.assertEqual(
+            reuse("model", 40, "--model", str(self.root / "alias")).returncode, 0
+        )
+
+    def test_a_weak_reference_shows_and_fails_a_required_oracle(self) -> None:
+        weak = self.run_gate(GATE1_EXIT="4")
+        self.assertEqual(weak.returncode, 0, weak.stderr)
+        self.assertIn("PASS (WEAK", weak.stdout)
+        required = self.run_gate("--require-hf-oracle", GATE1_EXIT="4")
+        self.assertEqual(required.returncode, 1, required.stderr)
+        self.assertIn("FAIL (weak reference", required.stdout)
+        self.assertIn("RESULT: FAIL", required.stdout)
+
     def test_the_summary_names_the_oracle(self) -> None:
         result = self.run_gate("--require-hf-oracle")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -137,10 +160,10 @@ class ValidateArchTests(unittest.TestCase):
         self.assertIn("--prompt Once upon", self.cargo_calls())
         self.assertNotIn("--chat-prompt", self.cargo_calls())
 
-    def test_a_near_tie_passes_and_a_gap_fails(self) -> None:
+    def test_a_near_tie_passes_and_other_divergences_fail(self) -> None:
         near_tie = self.run_gate("--near-tie-margin", "0.1", GATE1_EXIT="3")
         self.assertEqual(near_tie.returncode, 0, near_tie.stderr)
-        self.assertIn("PASS (diverged at a near-tie", near_tie.stdout)
+        self.assertIn("PASS (diverged at near-ties only", near_tie.stdout)
         self.assertIn("--near-tie-margin 0.1", self.cargo_calls())
         for code in ("1", "101"):
             gap = self.run_gate(GATE1_EXIT=code)

@@ -1114,6 +1114,13 @@ impl RuntimeConfig {
         }
     }
 
+    fn final_logit_softcap(&self) -> Option<f32> {
+        match self {
+            Self::Dense(config) => config.final_logit_softcap,
+            Self::Gemma3n(config) => config.final_logit_softcap,
+        }
+    }
+
     fn n_layers(&self) -> usize {
         match self {
             Self::Dense(config) => config.n_layers,
@@ -4089,6 +4096,7 @@ pub struct IreeRaggedLlama {
     #[cfg(feature = "test-support")]
     n_weights: usize,
     has_adapter_modes: bool,
+    final_logit_softcap: Option<f32>,
     /// The KV cache row each layer reads, or why the model has no such map.
     #[cfg(any(feature = "test-support", feature = "diagnostics"))]
     kv_layer_rows: Result<Vec<c_int>, String>,
@@ -4410,6 +4418,7 @@ impl IreeRaggedLlama {
             #[cfg(feature = "test-support")]
             n_weights: cfg.weight_specs().len(),
             has_adapter_modes: cfg.has_adapter_modes(),
+            final_logit_softcap: cfg.final_logit_softcap(),
             #[cfg(any(feature = "test-support", feature = "diagnostics"))]
             kv_layer_rows: cfg.kv_layer_rows(),
             dense_ple_shape: cfg.dense_ple_shape(),
@@ -4651,6 +4660,10 @@ impl IreeRaggedLlama {
     #[must_use]
     pub fn hidden_size(&self) -> usize {
         self.hidden_size
+    }
+
+    pub(crate) const fn final_logit_softcap(&self) -> Option<f32> {
+        self.final_logit_softcap
     }
 
     pub(crate) const fn position_mode(&self) -> PreparedPositionMode {

@@ -118,8 +118,9 @@ mod iree_compile_check;
 // Judges a token divergence from a reference by its logit margin (#4248).
 mod divergence;
 pub use divergence::{
-    DEFAULT_NEAR_TIE_MARGIN, Divergence, DivergenceKind, REPORTED_CANDIDATES, judge_divergence,
-    top_candidates, uninformative_reference,
+    DEFAULT_NEAR_TIE_MARGIN, Divergence, EXIT_NEEDS_ANALYSIS, NearTieRule, REPORTED_CANDIDATES,
+    ReferenceStream, Verdict, follow_reference, gate_exit_code, judge_divergence, judge_stream,
+    same_top_two, top_candidates, uninformative_reference,
 };
 // Starts `iree-compile` so it dies with this process and holds none of its
 // descriptors, such as the `gpu-lock` flock (#4248).

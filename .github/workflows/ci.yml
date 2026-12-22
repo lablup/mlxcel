@@ -859,8 +859,8 @@ jobs:
     # the Rust or Python trees would match. Before #2150 only the header suite
     # ran in CI (inside license-headers); the other suites under tests/ ran
     # nowhere, so a script change could break its tests and merge green.
-    # python.yml's pytest step covers `python/tests` only. The suites are
-    # stdlib unittest and need no GPU, model or network.
+    # python.yml's pytest step covers `python/tests` only. The suites need no
+    # GPU or model, and those under tests/ only the standard library.
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -870,6 +870,15 @@ jobs:
           persist-credentials: false
       - name: Run the tests/ Python suites
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+      # The oracle of the OpenXLA gates (#4248). The pins are those of
+      # spike/openxla/requirements.lock; the one test that needs torch skips.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Run the OpenXLA oracle suites
+        run: |
+          python -m pip install $(grep -E '^(numpy|tokenizers|safetensors)==' spike/openxla/requirements.lock)
+          python -m unittest spike/openxla/test_oracle_continuation.py spike/openxla/test_near_tie_check.py -v
 
   llama-compat-manifest:
     name: llama-compat manifest

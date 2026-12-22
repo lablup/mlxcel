@@ -23,7 +23,8 @@
 //!
 //! The `iree-compile` of the Python wheel is a script that runs the real
 //! compiler as its own child, and the kernel drops the death signal at that
-//! fork. [`tool_command`] starts the wheel's binary directly instead.
+//! fork. [`tool_command`] starts the wheel's binary directly instead. Where it
+//! has to run the script, only the script dies with its parent.
 
 use std::ffi::OsStr;
 use std::process::Command;
@@ -71,7 +72,8 @@ mod linux {
     const FALLBACK_FD_LIMIT: libc::c_int = 65_536;
 
     /// The binary that a wheel's console script `<venv>/bin/<tool>` runs, or
-    /// `None` when `program` is not such a script.
+    /// `None` when `program` is not such a script or the venv holds the wheel
+    /// for more than one Python version, where only the script knows which.
     pub(super) fn wheel_binary(program: &Path) -> Option<PathBuf> {
         let mut magic = [0; 2];
         std::fs::File::open(program)
@@ -81,10 +83,12 @@ mod linux {
             return None;
         }
         let tool = Path::new("site-packages/iree/compiler/_mlir_libs").join(program.file_name()?);
-        std::fs::read_dir(program.parent()?.parent()?.join("lib"))
+        let mut binaries = std::fs::read_dir(program.parent()?.parent()?.join("lib"))
             .ok()?
             .filter_map(|entry| Some(entry.ok()?.path().join(&tool)))
-            .find(|binary| binary.is_file())
+            .filter(|binary| binary.is_file());
+        let only = binaries.next()?;
+        binaries.next().is_none().then_some(only)
     }
 
     /// The `pre_exec` hook for a child of process `parent`.

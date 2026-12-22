@@ -7,8 +7,9 @@
 #                pre-gate that the registered fixtures still emit their goldens.
 #   [gate 1/2]   single-sequence greedy vs an HF fp32 oracle (xla_oracle_check).
 #                HF is a reference, not ground truth: a stream that leaves it is
-#                judged by logit margin and candidates, and passes when it only
-#                broke a near-tie the other way (issue #4248).
+#                judged by the logit margins and candidates of both sides. It
+#                passes when both have the same two candidates almost level (a
+#                near-tie); anything else needs analysis (issue #4248).
 #   [gate 2/2]   serve reference-exact: every batched request equals its single-seq
 #                reference (xla_batch_bench). Recurrent models (Mamba2) run it too:
 #                their per-slot state is carried by the continuous-batching engine
@@ -48,7 +49,9 @@
 #   --requests <n>      serve request count (default: 2*batch)
 #   --maxcap <n>        serve per-request token budget clamp (default: 24)
 #   --oracle <json>     oracle JSON path (default: a temp file); reused if it exists
-#   --require-hf-oracle fail before any build unless gate 1 can compare against HF
+#                       and records this model name and --max-new
+#   --require-hf-oracle fail before any build unless gate 1 can compare against HF,
+#                       and fail when the HF stream only repeats itself
 #                       (also: MLXCEL_REQUIRE_HF_ORACLE=1)
 #   --near-tie-margin <x>  largest logit margin of a near-tie (default: 0.05)
 #   --skip-structural   skip the byte-exact pre-gate
@@ -57,7 +60,8 @@
 #   -h, --help          this help
 #
 # Exit status: 0 only if every run gate passes (gate 1 token-exact or near-tie),
-# 1 if one does not, 2 on a usage error or a missing required oracle.
+# 1 if one does not, 2 on a usage error, a missing required oracle, or a reused
+# oracle of another model or length.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -115,16 +119,33 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-# Which program wrote an oracle JSON: "hf", "xla", or nothing for a file written
-# before the field existed.
-oracle_kind() {
-  sed -n 's/.*"oracle_kind": *"\([a-z]*\)".*/\1/p' "$1" | head -n 1
+# A top-level string or number field of an oracle JSON, or nothing when the file
+# was written before the field existed.
+oracle_field() {
+  sed -n 's/.*"'"$2"'": *"\{0,1\}\([^",}]*\).*/\1/p' "$1" | head -n 1
 }
+
+# --- a reused oracle must belong to this run ---
+if [ -n "$ORACLE" ] && [ -f "$ORACLE" ] && [ "$STRUCTURAL_ONLY" -eq 0 ]; then
+  ORACLE_MODEL="$(oracle_field "$ORACLE" model_name)"
+  if [ -n "$ORACLE_MODEL" ] && [ "$ORACLE_MODEL" != null ] && [ -d "$MODEL" ]; then
+    MODEL_NAME="$(basename "$(cd "$MODEL" && pwd -P)")"
+    if [ "$ORACLE_MODEL" != "$MODEL_NAME" ]; then
+      echo "error: $ORACLE was made from model '$ORACLE_MODEL', not '$MODEL_NAME'" >&2
+      exit 2
+    fi
+  fi
+  ORACLE_COUNT="$(oracle_field "$ORACLE" token_count)"
+  if [ -n "$ORACLE_COUNT" ] && [ "$ORACLE_COUNT" != "$MAXNEW" ]; then
+    echo "error: $ORACLE holds $ORACLE_COUNT tokens, but --max-new is $MAXNEW" >&2
+    exit 2
+  fi
+fi
 
 # --- a required HF oracle, checked before anything is built ---
 if [ "$REQUIRE_HF" -eq 1 ] && [ "$STRUCTURAL_ONLY" -eq 0 ]; then
   if [ -n "$ORACLE" ] && [ -f "$ORACLE" ]; then
-    KIND="$(oracle_kind "$ORACLE")"
+    KIND="$(oracle_field "$ORACLE" oracle_kind)"
     if [ "$KIND" != "hf" ]; then
       echo "error: an HF oracle is required, but $ORACLE records its source as '${KIND:-unknown}'" >&2
       exit 2
@@ -161,7 +182,7 @@ echo "== validate_arch: model=$MODEL device=$DEVICE =="
 
 # --- Tier 1: produce or reuse the fp32 oracle ---
 if [ -n "$ORACLE" ] && [ -f "$ORACLE" ]; then
-  KIND="$(oracle_kind "$ORACLE")"
+  KIND="$(oracle_field "$ORACLE" oracle_kind)"
   ORACLE_LABEL="reused $ORACLE (source: ${KIND:-not recorded})"
   echo "== [oracle] reusing existing oracle -> $ORACLE =="
 elif [ -x "$VENV_PY" ]; then
@@ -187,15 +208,23 @@ fi
 
 # --- Gate 1/2: token-exact single-sequence vs the oracle ---
 echo "== [gate 1/2] token-exact single-seq (xla_oracle_check) =="
-# 0 token-exact, 3 diverged at near-ties only, anything else fails.
+# The codes of mlxcel_xla::gate_exit_code; anything else is a failed run.
 gate1=0
 cargo run --release --features xla-iree --example xla_oracle_check -- \
   --model "$MODEL" --oracle "$ORACLE" --device "$DEVICE" \
   ${NEAR_TIE_MARGIN:+--near-tie-margin "$NEAR_TIE_MARGIN"} || gate1=$?
 case "$gate1" in
   0) GATE1_LABEL="PASS" ;;
-  3) GATE1_LABEL="PASS (diverged at a near-tie, see the margins above)"; gate1=0 ;;
-  *) GATE1_LABEL="FAIL (see the margins above; HF is a reference, not ground truth)" ;;
+  3) GATE1_LABEL="PASS (diverged at near-ties only, see the margins above)"; gate1=0 ;;
+  4)
+    if [ "$REQUIRE_HF" -eq 1 ]; then
+      GATE1_LABEL="FAIL (weak reference: it repeats itself, give another --prompt)"
+    else
+      GATE1_LABEL="PASS (WEAK: the reference repeats itself and proves little)"
+      gate1=0
+    fi
+    ;;
+  *) GATE1_LABEL="FAIL (needs analysis, see above; HF is a reference, not ground truth)" ;;
 esac
 
 # --- Gate 2/2: serve reference-exact (reuses the oracle's prompt_ids) ---

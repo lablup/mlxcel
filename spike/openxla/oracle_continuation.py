@@ -44,6 +44,9 @@ the logits behind every step, not only the tokens:
     ref_top2_gaps     top-1 minus top-2 logit at each step (issue #3343)
     ref_top5_ids      the five best tokens at each step, best first
     ref_top5_logits   their logits
+    final_logit_softcap  the model's cap on those logits, or null
+    model_name, token_count  what the stream belongs to; `validate_arch.sh` checks
+                      them before it reuses a file
 
 `xla_oracle_check` and `near_tie_check.py` use them to judge a divergence.
 """
@@ -699,6 +702,28 @@ def chat_prompt_text(tok, message: str) -> str | None:
     return tok.apply_chat_template(turn, tokenize=False, add_generation_prompt=True)
 
 
+def top_logits(logits, count: int = 5) -> tuple[list[int], list[float]]:
+    """The ``count`` best ``(ids, logits)`` of one torch logits row, best first.
+    The argmax leads: topk orders an exact tie arbitrarily, and with more tied
+    logits than ``count`` it can leave the argmax out."""
+    import torch
+
+    argmax = int(torch.argmax(logits).item())
+    best = torch.topk(logits, min(count, logits.shape[0]))
+    rest = [(int(i), float(v)) for i, v in zip(*map(torch.Tensor.tolist, reversed(best)))]
+    pairs = [(argmax, float(logits[argmax]))] + [pair for pair in rest if pair[0] != argmax]
+    ids, values = zip(*pairs[: len(rest)])
+    return list(ids), list(values)
+
+
+def final_logit_softcap(config) -> float | None:
+    """The ``cap * tanh(x / cap)`` an HF text config puts on its final logits
+    (Gemma 2 and later, RecurrentGemma)."""
+    text = config.get_text_config()
+    cap = getattr(text, "final_logit_softcapping", None) or getattr(text, "logits_soft_cap", None)
+    return float(cap) if cap else None
+
+
 def check_loaded(info: dict) -> None:
     """Refuse a reference model with text weights the checkpoint did not supply.
 
@@ -752,16 +777,11 @@ def hf_greedy_oracle(
     with torch.no_grad():
         for _ in range(n_new):
             logits = model(ids).logits[0, -1, :]  # [V]
-            nxt = int(torch.argmax(logits).item())
+            best_ids, best_logits = top_logits(logits)
+            nxt = best_ids[0]
             ref.append(nxt)
-            best = torch.topk(logits, min(5, logits.shape[0]))
-            # topk orders an exact tie arbitrarily; the argmax goes first.
-            pairs = sorted(
-                zip(best.indices.tolist(), best.values.tolist()),
-                key=lambda pair: (-pair[1], pair[0] != nxt),
-            )
-            top5_ids.append([int(i) for i, _ in pairs])
-            top5_logits.append([float(v) for _, v in pairs])
+            top5_ids.append(best_ids)
+            top5_logits.append(best_logits)
             ids = torch.cat([ids, torch.tensor([[nxt]])], dim=1)
     return {
         "prompt_text": prompt,
@@ -769,12 +789,13 @@ def hf_greedy_oracle(
         "ref_token_ids": ref,
         "top5_ids": top5_ids,
         "top5_logits": top5_logits,
+        "final_logit_softcap": final_logit_softcap(model.config),
         "decoded": tok.decode(ref),
     }
 
 
-def oracle_payload(result: dict) -> dict:
-    """The oracle JSON for one ``hf_greedy_oracle`` result."""
+def oracle_payload(result: dict, model_dir: str) -> dict:
+    """The oracle JSON for one ``hf_greedy_oracle`` result on ``model_dir``."""
     ids, logits = result["top5_ids"], result["top5_logits"]
     return {
         "oracle_kind": "hf",
@@ -785,6 +806,9 @@ def oracle_payload(result: dict) -> dict:
         "ref_top2_gaps": [step[0] - step[1] for step in logits],
         "ref_top5_ids": ids,
         "ref_top5_logits": logits,
+        "final_logit_softcap": result["final_logit_softcap"],
+        "model_name": os.path.basename(os.path.realpath(model_dir)),
+        "token_count": len(result["ref_token_ids"]),
     }
 
 
@@ -830,6 +854,9 @@ def main() -> int:
     if not args.model or not args.out:
         ap.error("--model and --out are required (unless --selftest)")
 
+    if args.dequant_dir and os.path.realpath(args.dequant_dir) == os.path.realpath(args.model):
+        ap.error("--dequant-dir must not be the model directory: it would be overwritten")
+
     # A plain SIGTERM would skip the cleanup of the temporary checkpoint.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
 
@@ -858,7 +885,7 @@ def main() -> int:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
     with open(args.out, "w") as f:
-        json.dump(oracle_payload(result), f)
+        json.dump(oracle_payload(result, args.model), f)
     ref = result["ref_token_ids"]
     print(
         f"[oracle] wrote {args.out}: {len(result['prompt_ids'])} prompt tokens, "

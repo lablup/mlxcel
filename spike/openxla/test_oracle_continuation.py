@@ -31,6 +31,7 @@ RESULT = {
     "ref_token_ids": [7, 8],
     "top5_ids": [[7, 3, 1, 0, 4], [8, 7, 1, 0, 4]],
     "top5_logits": [[9.0, 8.5, 1.0, 0.0, -1.0], [4.0, 1.0, 0.5, 0.0, -1.0]],
+    "final_logit_softcap": 30.0,
     "decoded": "x",
 }
 
@@ -142,6 +143,31 @@ class ChatPromptTests(unittest.TestCase):
         self.assertIsNone(oc.chat_prompt_text(mock.Mock(chat_template=None), "hi"))
 
 
+class LogitTests(unittest.TestCase):
+    def test_the_argmax_leads_when_more_than_five_logits_tie(self) -> None:
+        try:
+            import torch
+        except ModuleNotFoundError:
+            self.skipTest("torch is not installed")
+        for logits in (torch.full((5000,), 30.0), torch.tensor([1.0, 3.0, 3.0, 2.0, 0.0, -1.0])):
+            ids, values = oc.top_logits(logits)
+            self.assertEqual(ids[0], int(torch.argmax(logits)))
+            self.assertEqual(len(set(ids)), 5)
+            self.assertEqual(values, sorted(values, reverse=True))
+            self.assertEqual(values, [float(logits[i]) for i in ids])
+
+    def test_the_cap_is_read_from_the_text_config(self) -> None:
+        for fields, cap in (
+            ({"final_logit_softcapping": 30.0}, 30.0),
+            ({"logits_soft_cap": 20}, 20.0),
+            ({"final_logit_softcapping": None}, None),
+            ({}, None),
+        ):
+            config = mock.Mock(spec=["get_text_config"])
+            config.get_text_config.return_value = type("Text", (), fields)()
+            self.assertEqual(oc.final_logit_softcap(config), cap)
+
+
 class MainTests(unittest.TestCase):
     def run_main(self, root: str, oracle, *extra: str) -> tuple[pathlib.Path, list[str]]:
         """Run ``main`` on a fake quantized checkpoint with ``oracle`` in place
@@ -181,6 +207,21 @@ class MainTests(unittest.TestCase):
         self.assertEqual(written["ref_top2_gaps"], [0.5, 3.0])
         self.assertEqual(written["ref_top5_ids"], RESULT["top5_ids"])
         self.assertEqual(written["ref_top5_logits"], RESULT["top5_logits"])
+        self.assertEqual(written["final_logit_softcap"], 30.0)
+        self.assertEqual((written["model_name"], written["token_count"]), ("model", 2))
+
+    def test_the_model_directory_is_never_the_dequant_target(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            os.symlink(os.path.join(root, "model"), os.path.join(root, "alias"))
+            with (
+                self.assertRaises(SystemExit) as stopped,
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                self.run_main(
+                    root, lambda *_: RESULT, "--dequant-dir", os.path.join(root, "alias")
+                )
+            self.assertEqual(stopped.exception.code, 2)
+            self.assertEqual(os.listdir(os.path.join(root, "model")), ["config.json"])
 
     def test_a_failed_load_leaves_no_dequantized_copy(self) -> None:
         def fail(source: str, *_: object) -> dict:

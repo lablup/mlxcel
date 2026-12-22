@@ -1920,6 +1920,13 @@ impl XlaTeacherForcedLogits {
         })
     }
 
+    /// The model's cap on its final logits, see
+    /// [`NearTieRule::softcap`](crate::NearTieRule::softcap).
+    #[must_use]
+    pub fn final_logit_softcap(&self) -> Option<f32> {
+        self.engine.final_logit_softcap()
+    }
+
     /// Prefill `prompt`, feed `stream` token by token, and call
     /// `visit(step, logits)` with the logits that predict `stream[step]`.
     ///
