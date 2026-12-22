@@ -12,44 +12,40 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Muse Glimmer as a batched (B > 1) DFlash target (issue #4132).
+//! Muse Glimmer as a DFlash target for a window of concurrent requests
+//! (issues #4132 and #4260).
 //!
 //! The B = 1 target hooks live in `muse_glimmer_speculative.rs`; this module
-//! adds what a window of B equal-length text-only requests needs on top:
+//! adds what `mlxcel_core::drafter::dflash::round_loop_rows` needs on top:
 //!
-//! - **Per-row prefill, stacked caches.** Each row is prefilled alone through
-//!   the same `[1, L]` speculative forward the B = 1 burst runs, on caches
-//!   armed the same way, and the B per-row cache vectors are then stacked
-//!   along the batch axis ([`stack_row_caches`]). Every row therefore starts
-//!   its round loop from exactly the state its own B = 1 burst would, and the
-//!   batched prefill's kernel choice never enters the exactness argument.
-//!   Only the last logits row and the tapped hidden rows are kept per row.
-//! - **Uniform rollback.** The batched round loop commits one accept count
-//!   per round for every row (the uniform clamp, issue #2353), so the rewind
-//!   is the B = 1 trim applied to the stacked caches
-//!   ([`MuseGlimmerTextModel::rollback_speculative_cache_uniform`]). The
-//!   sliding caches' rotating buffers keep one write index for the whole
-//!   batch, which is why a ragged (per-row) accept is not offered here.
-//! - **Per-row exactness.** A B-row verify block is a `B * width`-row product,
-//!   and MLX picks the quantized-matmul kernel from that row count, so the
-//!   B = 1 probe says nothing about it. The batched gate
+//! - **Rows keep their own caches.** Each row is prefilled alone on the caches
+//!   its own B = 1 burst would have, and nothing is stacked afterwards. The
+//!   window's forward ([`MuseGlimmerTextModel::forward_speculative_rows`])
+//!   runs the quantized products once over all rows and updates and attends
+//!   each row's cache on its own, so rows may differ in prompt length and in
+//!   how many tokens they accept.
+//! - **Per-row exactness.** A `rows * width` block is a product over that many
+//!   rows, and MLX picks the quantized-matmul kernel from that count, so the
+//!   B = 1 probe says nothing about it. The window gate
 //!   ([`MuseGlimmerTextModel::dflash_batched_exactness_allows`]) requires the
-//!   B = 1 gate at the width and then compares every row of a B-row block
-//!   against that row's own single-token decode chain, byte for byte.
-//! - **Width.** The window verifies at the widest width from the
-//!   assistant's declared depth (four rows) down to 2 whose gates pass,
-//!   rather than at the B = 1 ceiling ([`batched_verify_widths`]): the
-//!   batched loop has no adaptive width, and a `B * 16`-row block crosses the
-//!   quantized kernels' batch limit.
+//!   B = 1 gate at the width and then compares every row of a block over rows
+//!   of different lengths against that row's own single-token decode chain,
+//!   byte for byte. Width 1, the shared classic step, is measured too.
+//! - **Widths.** The window's policy picks among the widths from the
+//!   assistant's declared depth (four rows) down to 2 whose gates pass
+//!   ([`batched_verify_widths`]), and classic steps.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use mlxcel_core::cache::KVCacheMode;
+use mlxcel_core::drafter::dflash::RowSpeculativeTarget;
 use mlxcel_core::drafter::dflash::muse::MUSE_ASSISTANT_INITIAL_BLOCK_SIZE;
-use mlxcel_core::layers::KVCache;
 use mlxcel_core::{MlxArray, UniquePtr};
 
-use super::speculative::{PROBE_CHAIN_HORIZON, VerifyOutput, speculative_buffer_size};
+use super::speculative::{
+    PROBE_CHAIN_HORIZON, ProbeChainKey, VerifyOutput, speculative_buffer_size,
+};
 use super::{MuseCache, MuseGlimmerTextModel, MuseGlimmerTextWrapper};
 use crate::models::speculative_exactness::{
     BlockChainExactness, ProbeKey, cached_exactness_verdict, compare_block_against_chain,
@@ -81,15 +77,11 @@ fn parse_switch(raw: Option<String>, default: bool) -> bool {
     }
 }
 
-/// The verify widths a batched Muse Glimmer window may run at for a
-/// requested ceiling, widest first: `MLXCEL_DFLASH_GLIMMER_BATCH_WIDTH` alone
-/// when set to a width of at least 2, otherwise every width from the
-/// assistant's declared depth down to 2, never above the ceiling. The burst
-/// runs at the widest one whose exactness gates pass: on an M3 Ultra the
-/// four-row block already differs from the decode chain at one row (the
-/// attention step, not the projections), while the two-row block is exact
-/// at two and four rows once `qmv_wide` is off, which the gate's retry
-/// arranges.
+/// The verify widths a Muse Glimmer window may draft at for a requested
+/// ceiling, widest first: `MLXCEL_DFLASH_GLIMMER_BATCH_WIDTH` alone when set
+/// to a width of at least 2, otherwise every width from the assistant's
+/// declared depth down to 2, never above the ceiling. The round loop's policy
+/// picks among the ones whose exactness gates pass, and a classic step.
 pub fn batched_verify_widths(requested: usize) -> Vec<usize> {
     static OVERRIDE: OnceLock<Option<usize>> = OnceLock::new();
     let override_width = *OVERRIDE.get_or_init(|| {
@@ -115,202 +107,41 @@ fn widths_for(requested: usize, override_width: Option<usize>) -> Vec<usize> {
 /// buffer, so keeping one row of a large slab keeps the whole slab; reading
 /// the row back and rebuilding it does not. `array` must be evaluated.
 ///
-/// Used by: [`MuseGlimmerTextModel::prefill_rows_for_batched_burst`].
+/// Used by: the server's row-window prefill
+/// (`dflash_rows::run_dflash_rows_on_target`).
 pub(crate) fn owned_copy(array: &MlxArray) -> UniquePtr<MlxArray> {
     let shape = mlxcel_core::array_shape(array);
     let dtype = mlxcel_core::array_dtype(array);
     mlxcel_core::from_bytes(&mlxcel_core::array_to_raw_bytes(array), &shape, dtype)
 }
 
-/// Stack B per-row cache vectors (equal length, equal history) into one
-/// batched vector along the batch axis.
+/// The caches of the window probe's rows, prefilled once each. A row's draw
+/// asks for the same prompt at every width and row count, and a verify block
+/// is rewound after it is read, as a served round rewinds a rejected one, so
+/// the past-window prefills are not repeated per shape (issue #4260). The key
+/// adds the speculative buffer the caches were armed with.
 ///
-/// Every row must hold the same variant, offset and rotating write state
-/// layer by layer, which equal-length rows prefilled the same way do. A
-/// full layer may store FP16 or Q4 (`KVCache::stack_batch_rows`); a sliding
-/// ring must be FP16. The stacked arrays are new, so no row cache's
-/// in-place write marker can match them.
-///
-/// Used by: [`MuseGlimmerTextModel::prefill_rows_for_batched_burst`].
-pub(crate) fn stack_row_caches(rows: Vec<Vec<MuseCache>>) -> Result<Vec<MuseCache>, String> {
-    let Some(layers) = rows.first().map(Vec::len) else {
-        return Err("no rows to stack".to_string());
-    };
-    if rows.iter().any(|row| row.len() != layers) {
-        return Err("rows hold different layer counts".to_string());
-    }
-    let mut per_layer: Vec<Vec<MuseCache>> = (0..layers).map(|_| Vec::new()).collect();
-    for row in rows {
-        for (layer, cache) in row.into_iter().enumerate() {
-            per_layer[layer].push(cache);
-        }
-    }
-    per_layer
-        .into_iter()
-        .enumerate()
-        .map(|(layer, caches)| stack_layer(caches).map_err(|e| format!("layer {layer}: {e}")))
-        .collect()
-}
+/// Used by: [`MuseGlimmerTextModel::probe_batched_block_chain_exactness_at`];
+/// dropped by `MuseGlimmerTextModel::release_probe_chains`.
+#[derive(Default)]
+pub(crate) struct ProbeRowCaches(RefCell<HashMap<(ProbeChainKey, i32), Vec<MuseCache>>>);
 
-fn concat_rows(arrays: &[Option<&MlxArray>]) -> Result<UniquePtr<MlxArray>, String> {
-    let refs: Option<Vec<&MlxArray>> = arrays.iter().copied().collect();
-    let refs = refs.ok_or("a row cache holds no keys or values")?;
-    let shape = mlxcel_core::array_shape(refs[0]);
-    if refs.iter().any(|a| mlxcel_core::array_shape(a) != shape) {
-        return Err("row caches differ in shape".to_string());
-    }
-    Ok(mlxcel_core::concatenate_many(&refs, 0))
-}
-
-fn stack_layer(mut caches: Vec<MuseCache>) -> Result<MuseCache, String> {
-    let offsets: Vec<i32> = caches.iter().map(MuseCache::offset).collect();
-    if offsets.windows(2).any(|w| w[0] != w[1]) {
-        return Err(format!("rows sit at different offsets {offsets:?}"));
-    }
-    match caches.first() {
-        Some(MuseCache::Standard(_)) => {
-            let rows = caches
-                .into_iter()
-                .map(|cache| match cache {
-                    MuseCache::Standard(c) => Ok(c),
-                    MuseCache::Rotating(_) => Err("rows mix full and sliding caches".to_string()),
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            // FP16 or the Q4 global layers (issue #4134), sidecars included.
-            KVCache::stack_batch_rows(rows).map(MuseCache::Standard)
-        }
-        Some(MuseCache::Rotating(head)) => {
-            let state = head.snapshot_state();
-            let mut keys = Vec::with_capacity(caches.len());
-            let mut values = Vec::with_capacity(caches.len());
-            for cache in &caches {
-                let MuseCache::Rotating(c) = cache else {
-                    return Err("rows mix full and sliding caches".to_string());
-                };
-                if c.mode != KVCacheMode::Fp16 {
-                    return Err(format!("{:?} storage cannot be stacked", c.mode));
-                }
-                if c.snapshot_state() != state {
-                    return Err("rows differ in rotating write state".to_string());
-                }
-                keys.push(c.keys.as_deref());
-                values.push(c.values.as_deref());
-            }
-            let (k, v) = (concat_rows(&keys)?, concat_rows(&values)?);
-            let MuseCache::Rotating(mut first) = caches.swap_remove(0) else {
-                unreachable!("checked above");
-            };
-            first.keys = Some(k);
-            first.values = Some(v);
-            Ok(MuseCache::Rotating(first))
-        }
-        None => Err("no caches".to_string()),
+impl ProbeRowCaches {
+    pub(super) fn clear(&self) {
+        self.0.borrow_mut().clear();
     }
 }
 
 impl MuseGlimmerTextModel {
-    /// Prefill each prompt alone on armed speculative caches, exactly as the
-    /// B = 1 burst does, and return the stacked caches plus a verify output
-    /// holding each row's LAST logits row (`[B, 1, vocab]`) and its tapped
-    /// hidden rows (`[B, L, hidden]` per captured layer).
-    ///
-    /// Used by: `DFlashTargetModel::prefill_rows_batched` on the Muse targets.
-    pub fn prefill_rows_for_batched_burst(
-        &self,
-        prompts: &[Vec<i32>],
-        capture_layer_ids: &[usize],
-        block_size: usize,
-    ) -> Result<(Vec<MuseCache>, VerifyOutput), String> {
-        let len = prompts.first().map_or(0, Vec::len);
-        if len == 0 || prompts.iter().any(|p| p.len() != len) {
-            return Err("batched prefill needs non-empty prompts of one length".to_string());
-        }
-        let buffer = speculative_buffer_size(block_size);
-        let mut row_caches = Vec::with_capacity(prompts.len());
-        let mut last_logits = Vec::with_capacity(prompts.len());
-        let mut hidden: Vec<Vec<UniquePtr<MlxArray>>> =
-            (0..capture_layer_ids.len()).map(|_| Vec::new()).collect();
-        for prompt in prompts {
-            let mut caches = self.make_speculative_caches();
-            self.enable_speculative_buffers(&mut caches, buffer);
-            let input = mlxcel_core::from_slice_i32(prompt, &[1, len as i32]);
-            let out = self.forward_speculative(&input, &mut caches, capture_layer_ids, false);
-            let logits = out.logits.as_ref().ok_or("prefill returned no logits")?;
-            let shape = mlxcel_core::array_shape(logits);
-            let last = mlxcel_core::slice(
-                logits,
-                &[0, shape[1] - 1, 0],
-                &[shape[0], shape[1], shape[2]],
-            );
-            // Materialize the row before the next one so only its last logits
-            // row, its hidden taps and its caches outlive this iteration.
-            let mut pending: Vec<*const MlxArray> = vec![&*last as *const MlxArray];
-            pending.extend(
-                out.hidden_states
-                    .iter()
-                    .filter_map(|h| h.as_ref())
-                    .map(|h| h as *const MlxArray),
-            );
-            // SAFETY: every pointer refers to an array owned by `last` or
-            // `out`, both alive and unmutated for the duration of the call.
-            unsafe { mlxcel_core::eval_all(&pending) };
-            // `last` is a view: it pins the whole `[1, L, vocab]` buffer it
-            // was cut from, so B rows would hold B full logits slabs at once.
-            // An owned copy lets each slab go with `out` below.
-            last_logits.push(owned_copy(&last));
-            for (slot, slab) in out.hidden_states.into_iter().enumerate() {
-                hidden[slot].push(slab);
-            }
-            row_caches.push(caches);
-        }
-        let stack = |rows: &[UniquePtr<MlxArray>]| {
-            let refs: Vec<&MlxArray> = rows.iter().filter_map(|r| r.as_ref()).collect();
-            mlxcel_core::concatenate_many(&refs, 0)
-        };
-        let caches = stack_row_caches(row_caches)?;
-        Ok((
-            caches,
-            VerifyOutput {
-                logits: stack(&last_logits),
-                hidden_states: hidden.iter().map(|rows| stack(rows)).collect(),
-            },
-        ))
-    }
-
-    /// Rewind the stacked caches after a batched round whose accept count is
-    /// the same in every row (the uniform clamp guarantees it). A ragged
-    /// slice cannot be represented by one rotating write index per layer, so
-    /// it fails loudly rather than leave some row's window holding rejected
-    /// rows.
-    ///
-    /// Used by: `SpeculativeTarget::rollback_partial_batched` on the Muse
-    /// targets.
-    pub fn rollback_speculative_cache_uniform(
-        &self,
-        caches: &mut [MuseCache],
-        accepted: &[i32],
-        block_size: i32,
-    ) {
-        let Some(&first) = accepted.first() else {
-            return;
-        };
-        assert!(
-            accepted.iter().all(|&a| a == first),
-            "Muse Glimmer batched rollback needs one accept count for every row, got \
-             {accepted:?}; the batched round loop's uniform clamp must run first"
-        );
-        self.rollback_speculative_cache(caches, first, block_size);
-    }
-
     /// Whether a window of `batch` rows may verify `block_size`-row blocks:
     /// the B = 1 gate at that width (block versus chain, long draw included)
     /// and the batched probe, both memoized per process. `batch < 2` is the
-    /// B = 1 gate alone.
+    /// B = 1 gate alone, and width 1 (a classic step shared by the rows) the
+    /// batched probe alone: one row at width 1 is the chain itself.
     ///
-    /// Used by: `DFlashTargetModel::batched_exactness_allows` on the Muse
-    /// targets.
+    /// Used by: `dflash_batched_width::warm_batched_dflash_gates`.
     pub fn dflash_batched_exactness_allows(&self, batch: usize, block_size: usize) -> bool {
-        if !self.dflash_exactness_allows(block_size) {
+        if block_size > 1 && !self.dflash_exactness_allows(block_size) {
             return false;
         }
         if batch < 2 {
@@ -318,8 +149,8 @@ impl MuseGlimmerTextModel {
         }
         mtp_exactness_gate(self.batched_probe_key(batch, block_size), || {
             // The same draw plan as the B = 1 probe, the past-window draw
-            // included: the attention step, where the widths differ, reads
-            // the stacked rotating caches differently once they wrap.
+            // included: a verify block reads a wrapped rotating cache
+            // differently.
             let lengths = draws::prompt_lengths(
                 BATCHED_PROBE_PROMPT_LEN,
                 BATCHED_PROBE_DRAWS,
@@ -335,9 +166,14 @@ impl MuseGlimmerTextModel {
     /// runs a probe, so the request path can ask it on the model worker
     /// (issue #4172).
     ///
-    /// Used by: `batched_exact_width_for` at request time.
+    /// Used by: `dflash_batched_width::row_window_widths` at request time, and
+    /// the shared classic step.
     pub fn dflash_batched_exactness_cached(&self, batch: usize, block_size: usize) -> Option<bool> {
-        let single = cached_exactness_verdict(self.single_probe_key(block_size));
+        let single = if block_size < 2 {
+            Some(true)
+        } else {
+            cached_exactness_verdict(self.single_probe_key(block_size))
+        };
         if single == Some(false) {
             return Some(false);
         }
@@ -364,11 +200,28 @@ impl MuseGlimmerTextModel {
         }
     }
 
-    /// Compare every row of a `batch`-row verify block, run on per-row
-    /// prefilled and stacked caches as the batched burst runs it, against
-    /// that row's own single-token decode chain on plain caches. One draw per
-    /// entry of `prompt_lengths`; each draw gives every row its own prompt
-    /// and block.
+    /// Record a passing verdict for every shape a window of up to `max_rows`
+    /// rows at `ceiling` asks for, so a server test on a synthetic decoder
+    /// does not depend on its kernels.
+    #[cfg(test)]
+    pub(crate) fn seed_window_verdicts(&self, max_rows: usize, ceiling: usize) {
+        use crate::models::speculative_exactness::seed_decision_for_test;
+        let mut widths = super::probed_verify_widths(ceiling);
+        widths.extend(batched_verify_widths(ceiling));
+        widths.push(1);
+        for width in widths {
+            seed_decision_for_test(self.single_probe_key(width), true);
+            for rows in 2..=max_rows {
+                seed_decision_for_test(self.batched_probe_key(rows, width), true);
+            }
+        }
+    }
+
+    /// Compare every row of a `batch`-row verify block, run on per-row caches
+    /// as the window runs it, against that row's own single-token decode chain
+    /// on plain caches. One draw per entry of `prompt_lengths`; each draw
+    /// gives every row its own prompt and block, and row `r` a prompt `r`
+    /// tokens longer than the entry, so the rows sit at different offsets.
     ///
     /// Used by: [`Self::dflash_batched_exactness_allows`] and the tests.
     pub fn probe_batched_block_chain_exactness_at(
@@ -377,8 +230,8 @@ impl MuseGlimmerTextModel {
         block_size: usize,
         prompt_lengths: &[usize],
     ) -> BlockChainExactness {
-        if block_size < 2 {
-            return BlockChainExactness::NotRun("block width below 2 drafts nothing");
+        if block_size == 0 {
+            return BlockChainExactness::NotRun("an empty block verifies nothing");
         }
         if batch < 2 {
             return BlockChainExactness::NotRun("a batched probe needs two rows");
@@ -407,7 +260,9 @@ impl MuseGlimmerTextModel {
                 .map(|i| ((i * stride + offset + salt) % vocab) as i32)
                 .collect()
         };
-        let prompts: Vec<Vec<i32>> = (0..batch).map(|r| tokens(r, prompt_len, 7, 1)).collect();
+        let prompts: Vec<Vec<i32>> = (0..batch)
+            .map(|r| tokens(r, prompt_len + r, 7, 1))
+            .collect();
         let chain_blocks: Vec<Vec<i32>> = (0..batch)
             .map(|r| tokens(r, block_size.max(PROBE_CHAIN_HORIZON), 13, 3))
             .collect();
@@ -430,46 +285,139 @@ impl MuseGlimmerTextModel {
             })
             .collect();
 
-        let (mut caches, _) = match self.prefill_rows_for_batched_burst(&prompts, &[], block_size) {
-            Ok(prefilled) => prefilled,
-            Err(_) => return BlockChainExactness::NotRun("row caches could not be stacked"),
-        };
+        let mut held = self.take_probe_rows(&prompts, block_size);
         let flat: Vec<i32> = blocks.iter().flatten().copied().collect();
         let input = mlxcel_core::from_slice_i32(&flat, &[batch as i32, block_size as i32]);
-        let out = self.forward_speculative(&input, &mut caches, &[], true);
+        let out = {
+            let mut rows: Vec<&mut [MuseCache]> =
+                held.iter_mut().map(|(_, row)| row.as_mut_slice()).collect();
+            self.forward_speculative_rows(&input, &mut rows, &[])
+        };
         let logits = out.logits.as_ref().expect("probe logits");
         let block_positions: Vec<Vec<u8>> = (0..batch)
             .flat_map(|r| (0..block_size).map(move |i| (r, i)))
             .map(|(r, i)| position_bytes(logits, r as i32, i as i32))
             .collect();
+        for (key, mut row) in held {
+            self.rollback_speculative_cache(&mut row, -1, block_size as i32);
+            self.probe_row_caches.0.borrow_mut().insert(key, row);
+        }
 
         compare_block_against_chain(&block_positions, &chain_positions)
     }
-}
 
-/// The server-side burst reaches the decoder through the wrapper.
-///
-/// Used by: `DFlashTargetModel` and `SpeculativeTarget` on
-/// `MuseGlimmerTextWrapper` and `MuseGlimmerVlmModel`.
-impl MuseGlimmerTextWrapper {
-    pub fn prefill_rows_for_batched_burst(
+    /// The probe caches holding each of `prompts`, prefilled now where no
+    /// earlier shape left them, armed as a burst at the default ceiling arms
+    /// its own.
+    fn take_probe_rows(
         &self,
         prompts: &[Vec<i32>],
-        capture_layer_ids: &[usize],
         block_size: usize,
-    ) -> Result<(Vec<MuseCache>, VerifyOutput), String> {
-        self.model
-            .prefill_rows_for_batched_burst(prompts, capture_layer_ids, block_size)
+    ) -> Vec<((ProbeChainKey, i32), Vec<MuseCache>)> {
+        let buffer = speculative_buffer_size(block_size.max(PROBE_BUFFER_BLOCK));
+        prompts
+            .iter()
+            .map(|prompt| {
+                let key = ProbeChainKey::new(
+                    prompt.clone(),
+                    mlxcel_core::qmv_wide_enabled(),
+                    self.row_invariant_products.get(),
+                );
+                let key = (key, buffer);
+                let held = self.probe_row_caches.0.borrow_mut().remove(&key);
+                let caches = held.unwrap_or_else(|| {
+                    let mut caches = self.make_speculative_caches();
+                    self.enable_speculative_buffers(&mut caches, buffer);
+                    let input = mlxcel_core::from_slice_i32(prompt, &[1, prompt.len() as i32]);
+                    let out = self.forward_speculative(&input, &mut caches, &[], false);
+                    mlxcel_core::eval(&out.logits);
+                    caches
+                });
+                (key, caches)
+            })
+            .collect()
     }
 
-    pub fn rollback_speculative_cache_uniform(
+    /// One classic decode step of a window, `[rows, 1]` (issue #4260).
+    ///
+    /// The rows share the products of one forward, which is what makes a step
+    /// of four rows cheaper than four steps. A `reproducible` step does so
+    /// only where the gate measured the shared step at this row count (it is
+    /// cached by the startup warm); otherwise it runs each row's own one-row
+    /// step, exact by construction. A step that need not reproduce always
+    /// shares.
+    ///
+    /// Used by: `RowSpeculativeTarget::classic_step_rows`.
+    pub fn forward_classic_step_rows(
         &self,
-        caches: &mut [MuseCache],
-        accepted: &[i32],
-        block_size: i32,
-    ) {
+        input_ids: &MlxArray,
+        rows: &mut [&mut [MuseCache]],
+        capture_layer_ids: &[usize],
+        reproducible: bool,
+    ) -> VerifyOutput {
+        if let [row] = rows {
+            return self.forward_classic_step(input_ids, row, capture_layer_ids, reproducible);
+        }
+        if !reproducible || self.dflash_batched_exactness_cached(rows.len(), 1) == Some(true) {
+            return self.forward_speculative_rows(input_ids, rows, capture_layer_ids);
+        }
+        let steps: Vec<VerifyOutput> = rows
+            .iter_mut()
+            .enumerate()
+            .map(|(r, row)| {
+                let r = r as i32;
+                let token = mlxcel_core::utils::slice_axis(input_ids, 0, r, r + 1);
+                self.forward_classic_step(&token, row, capture_layer_ids, true)
+            })
+            .collect();
+        let stack = |pick: &dyn Fn(&VerifyOutput) -> &MlxArray| {
+            let parts: Vec<&MlxArray> = steps.iter().map(pick).collect();
+            mlxcel_core::concatenate_many(&parts, 0)
+        };
+        VerifyOutput {
+            logits: stack(&|step| &step.logits),
+            hidden_states: (0..capture_layer_ids.len())
+                .map(|slot| stack(&move |step| &step.hidden_states[slot]))
+                .collect(),
+        }
+    }
+}
+
+/// Block width the probe's speculative buffers are sized for when the probed
+/// one is narrower: the burst's default ceiling
+/// (`--draft-block-size` unset), so one set of caches serves every width.
+const PROBE_BUFFER_BLOCK: usize = 16;
+
+impl RowSpeculativeTarget for MuseGlimmerTextWrapper {
+    fn verify_forward_rows(
+        &self,
+        input: &MlxArray,
+        rows: &mut [&mut [MuseCache]],
+        capture_layer_ids: &[usize],
+    ) -> VerifyOutput {
         self.model
-            .rollback_speculative_cache_uniform(caches, accepted, block_size);
+            .forward_speculative_rows(input, rows, capture_layer_ids)
+    }
+
+    fn classic_step_rows(
+        &self,
+        input: &MlxArray,
+        rows: &mut [&mut [MuseCache]],
+        capture_layer_ids: &[usize],
+        reproducible: bool,
+    ) -> VerifyOutput {
+        self.model
+            .forward_classic_step_rows(input, rows, capture_layer_ids, reproducible)
+    }
+}
+
+/// The server reaches the decoder's window gate through the wrapper.
+///
+/// Used by: `dflash_batched_width` on both Muse targets.
+impl MuseGlimmerTextWrapper {
+    #[cfg(test)]
+    pub(crate) fn seed_window_verdicts(&self, max_rows: usize, ceiling: usize) {
+        self.model.seed_window_verdicts(max_rows, ceiling);
     }
 
     pub fn dflash_batched_exactness_allows(&self, batch: usize, block_size: usize) -> bool {
@@ -485,4 +433,4 @@ impl MuseGlimmerTextWrapper {
 
 #[cfg(test)]
 #[path = "muse_glimmer_batched_speculative_tests.rs"]
-mod tests;
+pub(super) mod tests;

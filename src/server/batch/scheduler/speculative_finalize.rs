@@ -183,7 +183,9 @@ impl BatchScheduler {
         // `seq`; siblings must (1) be speculative-eligible, (2) have the
         // same prompt length, (3) have the same `max_tokens`, and (4)
         // share the same sampling config — the batched round loop takes
-        // one sampler and one per-row budget for the whole window. B>1
+        // one sampler and one per-row budget for the whole window. A Muse
+        // Glimmer DFlash window drops (2) and (3): its rows keep their own
+        // caches and budgets (issue #4260). B>1
         // also excludes requests whose response payloads need per-row
         // data that batched round loops do not return yet (for example
         // logprobs), leaving them on the B=1 burst arm. The window cap
@@ -203,6 +205,13 @@ impl BatchScheduler {
         // valid lengths so greedy parity is preserved.
         let allow_ragged =
             crate::server::batch::speculative_burst::mtp_batched_ragged_window_enabled();
+        let rows_may_differ = matches!(
+            self.speculative_dispatch,
+            crate::server::SpeculativeDispatch::DFlash { .. }
+        ) && crate::server::batch::dflash_target::row_window_serves(
+            self.engine.model(),
+            &self.speculative_drafter_slot,
+        );
         let collect_window =
             max_batch_size > 1 && head_can_join_batched && self.dispatch_runs_batched_window();
         let window: Vec<SequenceInfo> = if collect_window {
@@ -219,9 +228,11 @@ impl BatchScheduler {
             let extra =
                 self.prefill_queue
                     .drain_matching_window(head_lane, max_extra, |candidate| {
-                        (allow_ragged || candidate.prompt_tokens.len() == head_prompt_len)
+                        (allow_ragged
+                            || rows_may_differ
+                            || candidate.prompt_tokens.len() == head_prompt_len)
                         && candidate.lora_scales == head_lora
-                        && candidate.max_tokens == head_max_tokens
+                        && (rows_may_differ || candidate.max_tokens == head_max_tokens)
                         && crate::server::batch::speculative_burst::sampling_config_eq(
                             &candidate.sampling,
                             &head_sampling,

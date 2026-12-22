@@ -54,10 +54,11 @@ pub(crate) use speculative::probed_verify_widths;
 pub use speculative::{VerifyOutput, speculative_buffer_size};
 
 /// Batched (B > 1) DFlash target hooks (issue #4132): per-row prefill into
-/// stacked caches, the uniform rollback and the per-row batched exactness
+/// window over rows with separate caches and its per-row exactness
 /// probe. A child module for the same reason as `speculative`.
 #[path = "muse_glimmer_batched_speculative.rs"]
 mod batched_speculative;
+pub(crate) use batched_speculative::owned_copy;
 pub use batched_speculative::{batched_dflash_enabled, batched_verify_widths};
 
 pub struct MuseGlimmerTextModel {
@@ -87,6 +88,8 @@ pub struct MuseGlimmerTextModel {
     /// Decode-chain logits the exactness probes already computed, shared by
     /// every width and window size the startup warm measures (issue #4185).
     probe_chains: speculative::ProbeChains,
+    /// Prefilled caches of the row-window probe (issue #4260).
+    probe_row_caches: batched_speculative::ProbeRowCaches,
 }
 
 impl MuseGlimmerTextModel {
@@ -259,6 +262,7 @@ impl MuseGlimmerTextModel {
                     && mlxcel_core::row_invariant::quantized_available(),
             ),
             probe_chains: Default::default(),
+            probe_row_caches: Default::default(),
         })
     }
 
@@ -673,7 +677,11 @@ pub(crate) mod tests;
 
 #[cfg(test)]
 #[path = "muse_glimmer_speculative_tests.rs"]
-mod speculative_tests;
+pub(crate) mod speculative_tests;
+
+#[cfg(test)]
+#[path = "muse_glimmer_drafter_backoff_tests.rs"]
+pub(crate) mod drafter_backoff_tests;
 
 #[cfg(test)]
 #[path = "muse_glimmer_verify_rows_tests.rs"]

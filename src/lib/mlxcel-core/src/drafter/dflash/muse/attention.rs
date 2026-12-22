@@ -177,15 +177,103 @@ impl MuseAssistantAttention {
         let b = x_shape[0];
         let l = x_shape[1];
         let s = ctx_shape[1];
+
+        let queries = self.project_queries(x);
+        let kv_in = if s > 0 {
+            concatenate(context, x, 1)
+        } else {
+            ffi::copy(x)
+        };
+        let (keys, values) = self.project_keys_values(&kv_in);
+        let attn = self.attend(&queries, &keys, &values, s, cache);
+        let attn = ffi::transpose_axes(&attn, &[0, 2, 1, 3]);
+        let attn = ffi::reshape(&attn, &[b, l, self.n_heads * self.head_dim]);
+        self.o_proj.forward(&attn)
+    }
+
+    /// [`Self::forward`] for rows with separate contexts (issue #4260): `x` is
+    /// `[rows, L, hidden]`, `context` packs every row's context rows end to
+    /// end (`[1, sum(context_rows), hidden]`), and row `r` attends over its
+    /// own `caches[r]`. The four projections each run once for all rows.
+    pub fn forward_rows(
+        &self,
+        x: &MlxArray,
+        context: &MlxArray,
+        context_rows: &[i32],
+        caches: &mut [&mut MuseAssistantContextCache],
+    ) -> UniquePtr<MlxArray> {
+        let shape = ffi::array_shape(x);
+        let (rows, l, hidden) = (shape[0], shape[1], shape[2]);
+        debug_assert_eq!(rows as usize, caches.len());
+        debug_assert_eq!(rows as usize, context_rows.len());
+        let packed: i32 = context_rows.iter().sum();
+        let queries = self.project_queries(x);
+        let flat = ffi::reshape(x, &[1, rows * l, hidden]);
+        let (keys, values) = self.project_keys_values(&concatenate(context, &flat, 1));
+
+        let part = |array: &MlxArray, start: i32, len: i32| {
+            crate::utils::slice_axis(array, 2, start, start + len)
+        };
+        let mut start = 0;
+        let attended: Vec<UniquePtr<MlxArray>> = caches
+            .iter_mut()
+            .zip(context_rows)
+            .enumerate()
+            .map(|(r, (cache, &s))| {
+                let r = r as i32;
+                let own = |array: &MlxArray| {
+                    concatenate(&part(array, start, s), &part(array, packed + r * l, l), 2)
+                };
+                let (keys, values) = (own(&keys), own(&values));
+                start += s;
+                let queries = crate::utils::slice_axis(&queries, 0, r, r + 1);
+                self.attend(&queries, &keys, &values, s, cache)
+            })
+            .collect();
+        let refs: Vec<&MlxArray> = attended.iter().map(|a| &**a).collect();
+        let attn = ffi::transpose_axes(&crate::concatenate_many(&refs, 0), &[0, 2, 1, 3]);
+        let attn = ffi::reshape(&attn, &[rows, l, self.n_heads * self.head_dim]);
+        self.o_proj.forward(&attn)
+    }
+
+    /// `[B, heads, L, head_dim]` normed queries of `[B, L, hidden]`, before
+    /// RoPE.
+    fn project_queries(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
+        let shape = ffi::array_shape(x);
+        let queries = self.q_proj.forward(x);
+        let queries = ffi::reshape(&queries, &[shape[0], shape[1], self.n_heads, self.head_dim]);
+        let queries = self.q_norm.forward(&queries);
+        ffi::transpose_axes(&queries, &[0, 2, 1, 3])
+    }
+
+    /// `[B, kv_heads, N, head_dim]` normed keys and values of `[B, N,
+    /// hidden]`, before RoPE.
+    fn project_keys_values(&self, kv_in: &MlxArray) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        let shape = ffi::array_shape(kv_in);
+        let split = [shape[0], shape[1], self.n_kv_heads, self.head_dim];
+        let keys = ffi::reshape(&self.k_proj.forward(kv_in), &split);
+        let keys = ffi::transpose_axes(&self.k_norm.forward(&keys), &[0, 2, 1, 3]);
+        let values = ffi::reshape(&self.v_proj.forward(kv_in), &split);
+        (keys, ffi::transpose_axes(&values, &[0, 2, 1, 3]))
+    }
+
+    /// Place the projected rows, append the `s` leading key/value rows (the
+    /// context) to `cache` and attend. Returns `[B, heads, L, head_dim]`.
+    fn attend(
+        &self,
+        queries: &MlxArray,
+        keys: &MlxArray,
+        values: &MlxArray,
+        s: i32,
+        cache: &mut MuseAssistantContextCache,
+    ) -> UniquePtr<MlxArray> {
+        let shape = ffi::array_shape(queries);
+        let (b, l) = (shape[0], shape[2]);
         let past = cache.offset;
 
         // Queries: proposal rows at absolute positions `past + S ..`.
-        let queries = self.q_proj.forward(x);
-        let queries = ffi::reshape(&queries, &[b, l, self.n_heads, self.head_dim]);
-        let queries = self.q_norm.forward(&queries);
-        let queries = ffi::transpose_axes(&queries, &[0, 2, 1, 3]);
         let queries = ffi::fast_rope(
-            &queries,
+            queries,
             self.head_dim,
             false,
             self.rope_theta,
@@ -196,19 +284,7 @@ impl MuseAssistantAttention {
         // Keys / values over `[context ; x]` in one projection. One RoPE at
         // `past` puts the context at `past..past + S` and the proposals at
         // `past + S..`, the same positions the queries were given.
-        let kv_in = if s > 0 {
-            concatenate(context, x, 1)
-        } else {
-            ffi::copy(x)
-        };
-        let keys = self.k_proj.forward(&kv_in);
-        let keys = ffi::reshape(&keys, &[b, s + l, self.n_kv_heads, self.head_dim]);
-        let keys = self.k_norm.forward(&keys);
-        let keys = ffi::transpose_axes(&keys, &[0, 2, 1, 3]);
-        let keys = ffi::fast_rope(&keys, self.head_dim, false, self.rope_theta, 1.0, past);
-        let values = self.v_proj.forward(&kv_in);
-        let values = ffi::reshape(&values, &[b, s + l, self.n_kv_heads, self.head_dim]);
-        let values = ffi::transpose_axes(&values, &[0, 2, 1, 3]);
+        let keys = ffi::fast_rope(keys, self.head_dim, false, self.rope_theta, 1.0, past);
 
         // Only the context rows enter the cache. The proposal rows are
         // concatenated after the fetched window and never stored, which is
@@ -220,7 +296,7 @@ impl MuseAssistantAttention {
                 &[b, self.n_kv_heads, s, self.head_dim],
             );
             let ctx_values = ffi::slice(
-                &values,
+                values,
                 &[0, 0, 0, 0],
                 &[b, self.n_kv_heads, s, self.head_dim],
             );
@@ -230,7 +306,7 @@ impl MuseAssistantAttention {
                 &[b, self.n_kv_heads, s + l, self.head_dim],
             );
             let prop_values = ffi::slice(
-                &values,
+                values,
                 &[0, 0, s, 0],
                 &[b, self.n_kv_heads, s + l, self.head_dim],
             );
@@ -243,9 +319,9 @@ impl MuseAssistantAttention {
             match cache.fetch() {
                 Some((cached_keys, cached_values)) => (
                     concatenate(&cached_keys, &keys, 2),
-                    concatenate(&cached_values, &values, 2),
+                    concatenate(&cached_values, values, 2),
                 ),
-                None => (keys, values),
+                None => (keys, ffi::copy(values)),
             }
         };
 
@@ -265,7 +341,7 @@ impl MuseAssistantAttention {
         let mask_ptr: *const MlxArray = mask.as_ref().map_or(std::ptr::null(), |m| m);
         // SAFETY: every array is alive for the duration of the call and the
         // mask pointer is borrowed from `mask`, which outlives the call.
-        let attn = unsafe {
+        unsafe {
             ffi::fast_scaled_dot_product_attention(
                 &queries,
                 &keys_all,
@@ -273,9 +349,6 @@ impl MuseAssistantAttention {
                 self.scale,
                 mask_ptr,
             )
-        };
-        let attn = ffi::transpose_axes(&attn, &[0, 2, 1, 3]);
-        let attn = ffi::reshape(&attn, &[b, l, self.n_heads * self.head_dim]);
-        self.o_proj.forward(&attn)
+        }
     }
 }

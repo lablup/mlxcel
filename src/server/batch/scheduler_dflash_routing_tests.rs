@@ -48,6 +48,13 @@ fn scheduler(
     model: crate::models::Qwen35Model,
     dispatch: Option<crate::server::SpeculativeDispatch>,
 ) -> BatchScheduler {
+    scheduler_over(LoadedModel::Qwen35(model), dispatch)
+}
+
+fn scheduler_over(
+    model: LoadedModel,
+    dispatch: Option<crate::server::SpeculativeDispatch>,
+) -> BatchScheduler {
     let max_batch_prefill = ServerConfig::default().max_batch_prefill;
     assert!(
         max_batch_prefill > 1,
@@ -55,7 +62,7 @@ fn scheduler(
     );
     let (_tx, rx) = mpsc::channel();
     let mut sched = BatchScheduler::with_config(
-        LoadedModel::Qwen35(model),
+        model,
         MlxcelTokenizer::stub(),
         Vec::new(),
         rx,
@@ -85,6 +92,15 @@ fn enqueue_with(
     prompt: &[i32],
     sampling: SamplingConfig,
 ) -> mpsc::Receiver<GenerateEvent> {
+    enqueue_for(sched, prompt, sampling, 4)
+}
+
+fn enqueue_for(
+    sched: &mut BatchScheduler,
+    prompt: &[i32],
+    sampling: SamplingConfig,
+    max_tokens: usize,
+) -> mpsc::Receiver<GenerateEvent> {
     let options = ServerGenerateOptions {
         diffusion: Default::default(),
         n_indent: 0,
@@ -95,7 +111,7 @@ fn enqueue_with(
         logit_bias: Vec::new(),
         logit_bias_texts: Vec::new(),
         post_sampling_probs: false,
-        max_tokens: 4,
+        max_tokens,
         sampling,
         stop_sequences: None,
         ignore_eos: false,
@@ -273,4 +289,59 @@ fn queued_dflash_requests_keep_batched_prefill_while_classic_rows_decode() {
     for rx in rows.iter().chain(std::iter::once(&classic)) {
         assert!(!matches!(rx.try_recv(), Ok(GenerateEvent::Error(_))));
     }
+}
+
+/// Two queued requests with different prompt lengths and token budgets.
+fn prefill_two_mixed(sched: &mut BatchScheduler) -> [mpsc::Receiver<GenerateEvent>; 2] {
+    let first = enqueue_for(sched, &[1, 2, 3], SamplingConfig::greedy(), 4);
+    let second = enqueue_for(sched, &[3, 2, 1, 2, 3], SamplingConfig::greedy(), 7);
+    let BatchSchedulerAction::Prefill(id) = sched.decide_action() else {
+        panic!("two queued requests must schedule a prefill");
+    };
+    sched.execute_prefill_action(id);
+    [first, second]
+}
+
+/// Issue #4260 item 2: Muse Glimmer rows keep their own caches and budgets, so
+/// requests that differ in both share one window. Both reach the window's
+/// drafter load in one tick.
+#[test]
+fn mixed_length_glimmer_requests_share_one_window() {
+    let _runtime = crate::initialize_runtime();
+    let block_size = 7;
+    let model = super::scheduler_muse_glimmer_support::tiny_muse_model();
+    model.text.seed_window_verdicts(4, block_size);
+    let mut sched = scheduler_over(
+        LoadedModel::MuseGlimmerVLM(model),
+        Some(missing_drafter_dflash_dispatch(block_size as u32)),
+    );
+    let rows = prefill_two_mixed(&mut sched);
+    assert!(sched.active_batch.is_empty());
+    assert!(
+        sched.prefill_queue.is_empty(),
+        "both rows must ride one window, not a B = 1 burst for the head"
+    );
+    for rx in &rows {
+        let error = receive_error(rx);
+        assert!(error.contains("Drafter load failed"), "{error}");
+    }
+}
+
+/// The rule stays off for every other DFlash target: a rectangular batched
+/// cache needs one prompt length and one budget.
+#[test]
+fn mixed_length_qwen35_requests_keep_separate_bursts() {
+    let _runtime = crate::initialize_runtime();
+    let block_size = 15;
+    let qwen = crate::models::qwen3_5_tests::two_layer_model();
+    seed_qwen35_exactness_verdict(&qwen, block_size, true);
+    let mut sched = scheduler(qwen, Some(missing_drafter_dflash_dispatch(block_size)));
+    let [first, second] = prefill_two_mixed(&mut sched);
+    assert!(receive_error(&first).contains("Drafter load failed"));
+    assert_eq!(
+        sched.prefill_queue.len(),
+        1,
+        "the second row waits its turn"
+    );
+    assert!(second.try_recv().is_err());
 }

@@ -29,6 +29,8 @@ use crate::models::embedding_test_support::mlx_test_guard;
 use crate::models::speculative_verify_attention::{attend_query_rows, attend_ring_rows};
 use mlxcel_core::{MlxArray, UniquePtr};
 
+use super::batched_speculative::tests::{as_rows, prefill_rows};
+
 fn median_ms(mut run: impl FnMut(), reps: usize) -> f64 {
     run();
     let mut times: Vec<f64> = (0..reps)
@@ -107,22 +109,33 @@ fn real_checkpoint_profile_of_the_verify_step() {
                             .collect()
                     })
                     .collect();
-                let (mut caches, _) = model
-                    .prefill_rows_for_batched_burst(&prompts, &[], width.max(2))
-                    .expect("prefill");
+                let mut caches = prefill_rows(&model, &prompts, width.max(2));
                 let flat: Vec<i32> = (0..rows * width)
                     .map(|i| ((i * 13 + 3) % vocab) as i32)
                     .collect();
                 let input = mlxcel_core::from_slice_i32(&flat, &[rows as i32, width as i32]);
                 let ms = median_ms(
                     || {
-                        let out = model.forward_speculative(&input, &mut caches, &[], verify);
-                        mlxcel_core::eval(&out.logits);
-                        model.rollback_speculative_cache_uniform(
-                            &mut caches,
-                            &vec![-1; rows],
-                            width as i32,
-                        );
+                        // The fused kernels have no window form: rows run
+                        // in turn, as classic decode steps them.
+                        if verify {
+                            let out = model.forward_speculative_rows(
+                                &input,
+                                &mut as_rows(&mut caches),
+                                &[],
+                            );
+                            mlxcel_core::eval(&out.logits);
+                        } else {
+                            for (r, row) in caches.iter_mut().enumerate() {
+                                let r = r as i32;
+                                let block = mlxcel_core::utils::slice_axis(&input, 0, r, r + 1);
+                                let out = model.forward_speculative(&block, row, &[], false);
+                                mlxcel_core::eval(&out.logits);
+                            }
+                        }
+                        for row in &mut caches {
+                            model.rollback_speculative_cache(row, -1, width as i32);
+                        }
                     },
                     9,
                 );

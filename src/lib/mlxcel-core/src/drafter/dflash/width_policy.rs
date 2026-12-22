@@ -53,6 +53,14 @@
 //! block of any width up to the requested one, a single row included,
 //! must reproduce that many decode steps bit for bit, because the
 //! exactness probe ran at the requested width only.
+//!
+//! A target whose gate measured a list of widths instead (Muse Glimmer,
+//! issue #4260, [`super::round_loop::SpeculativeTarget::adapts_over_probed_widths`])
+//! gets [`ExpectedThroughputWidth::over_widths`]: the same comparison with
+//! the drafted candidates restricted to that list, starting at the drafter's
+//! own depth instead of the ceiling. The batched round loop over per-row
+//! caches (`super::round_loop_rows`) runs that same policy on the counts and
+//! round times of the whole window.
 
 /// Kill switch: `0` (or `false`/`off`/`no`) keeps the requested width every
 /// round, as before issue #3410. Read once per run.
@@ -86,6 +94,13 @@ const COST_ALPHA: f64 = 0.3;
 /// Classic steps after which the policy drafts once more to refresh its
 /// acceptance estimate.
 pub(crate) const PROBE_AFTER_CLASSIC: usize = 8;
+/// Classic steps [`ExpectedThroughputWidth::over_widths`] runs to measure the
+/// decode step the first time: two steady steps after the first one, which
+/// the cost sample leaves out.
+const CLASSIC_MEASURE_STEPS: usize = 3;
+/// Cap on the classic run between two re-tries for
+/// [`ExpectedThroughputWidth::over_widths`].
+const OVER_WIDTHS_PROBE_CAP: usize = 64;
 
 /// The width chooser. Owned by one `DFlashGenerator::run`.
 #[derive(Debug, Clone)]
@@ -109,6 +124,12 @@ pub(crate) struct ExpectedThroughputWidth {
     /// The last drafted round was a re-try after a classic run, so the next
     /// decision tells whether it won.
     probing: bool,
+    /// The drafted widths [`Self::decide`] may pick, ascending; `None` is
+    /// every width up to the ceiling.
+    drafted: Option<Vec<usize>>,
+    /// The width measured first: the ceiling, or the drafter's own depth
+    /// under [`Self::over_widths`].
+    start: usize,
 }
 
 impl ExpectedThroughputWidth {
@@ -124,7 +145,65 @@ impl ExpectedThroughputWidth {
             probe_after: PROBE_AFTER_CLASSIC,
             probe_after_cap: PROBE_AFTER_CLASSIC,
             probing: false,
+            drafted: None,
+            start: ceiling,
         }
+    }
+
+    /// The policy over an explicit list of drafted widths (issue #4260):
+    /// `widths` are the ones the target's exactness gate measured, and width
+    /// 1 (a classic step) is always a candidate. `start` is the width to
+    /// measure first, lowered to the widest candidate at or below it.
+    ///
+    /// Three things follow from not starting at the ceiling. A width wider
+    /// than every measured one is costed by extending the line through the
+    /// two widest measured widths, not by assuming it is free. The first
+    /// classic run is only long enough to time a step. And re-tries back off
+    /// ([`Self::with_probe_backoff`]), because a drafted round here costs
+    /// more than a step.
+    pub(crate) fn over_widths(widths: &[usize], start: usize) -> Self {
+        let mut drafted: Vec<usize> = widths.iter().copied().filter(|&w| w > 1).collect();
+        drafted.sort_unstable();
+        drafted.dedup();
+        let ceiling = drafted.last().copied().unwrap_or(1);
+        let start = drafted
+            .iter()
+            .rev()
+            .find(|&&w| w <= start)
+            .or(drafted.first())
+            .copied()
+            .unwrap_or(1);
+        Self {
+            drafted: Some(drafted),
+            start,
+            ..Self::new(ceiling).with_probe_backoff(OVER_WIDTHS_PROBE_CAP)
+        }
+    }
+
+    /// Start from the acceptance another policy measured: a row window whose
+    /// row count changed measures its round costs again, but its drafter is
+    /// the same one on the same texts.
+    #[must_use]
+    pub(crate) fn with_acceptance_of(mut self, other: &Self) -> Self {
+        for (mine, theirs) in [(&mut self.tried, &other.tried), (&mut self.hit, &other.hit)] {
+            let shared = mine.len().min(theirs.len());
+            mine[..shared].copy_from_slice(&theirs[..shared]);
+        }
+        self
+    }
+
+    /// The width measured first, which a loop that does not adapt holds.
+    pub(crate) fn start_width(&self) -> usize {
+        self.start
+    }
+
+    /// Whether [`Self::decide`] may draft at `width`.
+    fn may_draft_at(&self, width: usize) -> bool {
+        width > 1
+            && self
+                .drafted
+                .as_ref()
+                .is_none_or(|widths| widths.contains(&width))
     }
 
     /// Let a re-try that loses double the classic run before the next one,
@@ -182,6 +261,15 @@ impl ExpectedThroughputWidth {
             (Some((lo, c_lo)), Some((hi, c_hi))) => {
                 Some(c_lo + (c_hi - c_lo) * (width - lo) as f64 / (hi - lo) as f64)
             }
+            (Some((lo, c_lo)), None) if self.drafted.is_some() => {
+                // Nothing wider was measured: extend the line through the two
+                // widest measured widths, never downwards.
+                let slope = (1..lo)
+                    .rev()
+                    .find_map(measured)
+                    .map_or(0.0, |(w, c)| (c_lo - c) / (lo - w) as f64);
+                Some(c_lo + slope.max(0.0) * (width - lo) as f64)
+            }
             (Some((_, c)), None) | (None, Some((_, c))) => Some(c),
             (None, None) => None,
         }
@@ -204,18 +292,25 @@ impl ExpectedThroughputWidth {
         if cap <= 1 {
             return cap;
         }
-        // Measure the requested width (past its warm-up round), then one
+        // The widest candidate the budget leaves room for; none is a budget
+        // below every measured width, which classic steps finish.
+        let Some(widest) = (2..=cap).rev().find(|&w| self.may_draft_at(w)) else {
+            return 1;
+        };
+        // Measure the starting width (past its warm-up round), then one
         // classic step, before comparing.
-        if self.cost[self.ceiling - 1].is_none() {
-            return cap;
+        if self.cost[self.start - 1].is_none() {
+            return widest.min(self.start);
         }
         if self.cost[0].is_none() {
             return 1;
         }
+        let drafted = (2..=cap).filter(|&w| self.may_draft_at(w));
         if self.classic_streak >= self.probe_after {
-            return self.best_in(2..=cap).unwrap_or(cap);
+            return self.best_in(drafted).unwrap_or(widest);
         }
-        self.best_in(1..=cap).unwrap_or(cap)
+        self.best_in(std::iter::once(1).chain(drafted))
+            .unwrap_or(widest)
     }
 
     /// `width:rounds@cost_ms` for every width run, then the acceptance
@@ -243,6 +338,9 @@ impl ExpectedThroughputWidth {
     /// How many classic steps the round loop should run back to back once
     /// [`Self::decide`] picked width 1: up to the next re-try of the drafter.
     pub(crate) fn classic_run_len(&self) -> usize {
+        if self.drafted.is_some() && self.cost[0].is_none() {
+            return CLASSIC_MEASURE_STEPS;
+        }
         self.probe_after.saturating_sub(self.classic_streak).max(1)
     }
 
@@ -278,6 +376,15 @@ impl ExpectedThroughputWidth {
     /// is specialized by row count), which measured 230 to 260 ms against
     /// 80 ms steady on Inkling 2 Small. A width-1 round is one classic step.
     pub(crate) fn record_round(&mut self, width: usize, accepted: usize, round_ms: f64) {
+        self.record_rows(width, &[accepted], round_ms);
+    }
+
+    /// [`Self::record_round`] for one round over several rows: every row's
+    /// accept count is evidence about the drafter, and `round_ms` is the time
+    /// of the whole round. `E(w) / C(w)` then ranks widths by tokens per row
+    /// per millisecond, which ranks them by the window's throughput too, as
+    /// long as every sample comes from one row count.
+    pub(crate) fn record_rows(&mut self, width: usize, accepted: &[usize], round_ms: f64) {
         if width == 0 || width > self.ceiling {
             return;
         }
@@ -295,12 +402,14 @@ impl ExpectedThroughputWidth {
         for value in self.tried.iter_mut().chain(self.hit.iter_mut()) {
             *value *= DECAY;
         }
-        let compared = (accepted + 1).min(width - 1);
-        for tried in &mut self.tried[..compared] {
-            *tried += 1.0;
-        }
-        for hit in &mut self.hit[..accepted.min(width - 1)] {
-            *hit += 1.0;
+        for &accepted in accepted {
+            let compared = (accepted + 1).min(width - 1);
+            for tried in &mut self.tried[..compared] {
+                *tried += 1.0;
+            }
+            for hit in &mut self.hit[..accepted.min(width - 1)] {
+                *hit += 1.0;
+            }
         }
         if self.rounds_at[width - 1] > 1 && round_ms > 0.0 {
             self.add_cost_sample(width, round_ms);

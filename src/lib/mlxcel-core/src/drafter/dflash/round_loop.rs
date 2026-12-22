@@ -222,6 +222,41 @@ pub trait SpeculativeTarget {
         false
     }
 
+    /// Whether the acceptance-aware width policy may choose among the widths
+    /// this target's exactness gate measured, plus a one-row classic step
+    /// (issue #4260).
+    ///
+    /// Weaker than [`Self::exact_at_every_verify_width`], and enough for a
+    /// target whose gate probes a list: the policy's drafted candidates are
+    /// exactly the list the caller passes to
+    /// [`DFlashGenerator::set_probed_widths`], so no width the gate did not
+    /// measure is ever verified, and without a list the policy stays off. A
+    /// one-row step is the decode chain the gate compares against, so width 1
+    /// needs no measurement of its own.
+    fn adapts_over_probed_widths(&self) -> bool {
+        false
+    }
+
+    /// One classic decode step (`[1, 1]` input) inside the round loop.
+    ///
+    /// `reproducible` says the stream's text must not depend on when the
+    /// policy switches between drafted rounds and classic steps, which it
+    /// decides from measured times: a greedy stream, and one that carries a
+    /// seed. The step must then compute what a verify row computes. Without
+    /// it (an unseeded sampled stream) a target may run a cheaper decode step
+    /// whose logits differ in the last bits. The default runs the verify
+    /// forward for both.
+    fn classic_step_forward(
+        &self,
+        input: &MlxArray,
+        caches: &mut [Self::Cache],
+        capture_layer_ids: &[usize],
+        reproducible: bool,
+    ) -> Self::VerifyOut {
+        let _ = reproducible;
+        self.verify_forward_with_capture_layers(input, caches, capture_layer_ids)
+    }
+
     /// Rewind the target's caches to the accepted-prefix position.
     ///
     /// Called only when `accepted < block_size - 1`. The implementation
@@ -557,6 +592,17 @@ impl DFlashGenerator {
         self.drafter
     }
 
+    /// The history a sampled draw after the emitted tokens reads: the caller's
+    /// ([`Self::set_token_history`]), the first bonus, then the emitted tokens.
+    fn history_from(&self, first_bonus: i32) -> Vec<i32> {
+        self.token_history
+            .iter()
+            .copied()
+            .chain(std::iter::once(first_bonus))
+            .chain(self.generated_tokens.iter().copied())
+            .collect()
+    }
+
     /// Resets per-run state on the generator (token buffer + accept-len
     /// history). Does NOT reset the drafter — that is the caller's
     /// responsibility via [`Drafter::reset`] because reset needs a
@@ -876,13 +922,38 @@ impl DFlashGenerator {
         // Acceptance-aware width (issue #3410): for a target exact at every
         // width, each round's width maximizes expected tokens per measured
         // millisecond, down to a one-row classic step when no draft pays.
-        let mut width_policy = (target.exact_at_every_verify_width()
-            && super::width_policy::adaptive_width_enabled()
-            && block_size_cfg > 1)
-            .then(|| {
-                width_controller = None;
-                super::width_policy::ExpectedThroughputWidth::new(block_size_cfg)
-            });
+        let adaptive = super::width_policy::adaptive_width_enabled() && block_size_cfg > 1;
+        let mut width_policy = if !adaptive {
+            None
+        } else if target.exact_at_every_verify_width() {
+            Some(super::width_policy::ExpectedThroughputWidth::new(
+                block_size_cfg,
+            ))
+        } else if target.adapts_over_probed_widths() {
+            // Only the widths the gate measured, starting at the depth the
+            // comparator above would start at (issue #4260).
+            self.probed_widths.as_deref().map(|widths| {
+                let widths: Vec<usize> = widths
+                    .iter()
+                    .copied()
+                    .filter(|&w| w <= block_size_cfg)
+                    .collect();
+                let start = if self.drafter.prefer_requested_block_size() {
+                    block_size_cfg
+                } else {
+                    self.drafter
+                        .configured_block_size()
+                        .unwrap_or(block_size_cfg)
+                };
+                super::width_policy::ExpectedThroughputWidth::over_widths(&widths, start)
+            })
+        } else {
+            None
+        };
+        if width_policy.is_some() {
+            width_controller = None;
+        }
+        let reproducible = stream_must_reproduce(&self.sampler);
         let sampled_verify =
             super::sampled_verify::uses_sampled_verify(self.drafter.as_ref(), &self.sampler);
         let mut bonus = first_bonus;
@@ -968,6 +1039,19 @@ impl DFlashGenerator {
                     eos_token_ids,
                     cancel,
                     logprobs_config,
+                    super::classic_steps::ClassicRule {
+                        sampler: &self.sampler,
+                        sampled: sampled_verify,
+                        history: if sampled_verify && self.sampler.needs_token_history() {
+                            self.history_from(first_bonus)
+                        } else {
+                            Vec::new()
+                        },
+                        base_position: self
+                            .prompt_len
+                            .map(|len| len + 1 + self.generated_tokens.len()),
+                        reproducible,
+                    },
                 );
                 diagnostics.verify_time_ms += run.elapsed_ms;
                 let ran = run.tokens.len();
@@ -1084,12 +1168,7 @@ impl DFlashGenerator {
             // distribution (issue #3436).
             let (target_tokens, sampled_logits) = if sampled_verify {
                 let history: Vec<i32> = if self.sampler.needs_token_history() {
-                    self.token_history
-                        .iter()
-                        .copied()
-                        .chain(std::iter::once(first_bonus))
-                        .chain(self.generated_tokens.iter().copied())
-                        .collect()
+                    self.history_from(first_bonus)
                 } else {
                     Vec::new()
                 };
@@ -1311,14 +1390,19 @@ impl DFlashGenerator {
 /// step applies the request's bias before calling it (issue #350; Muse
 /// Glimmer suppresses its multimodal placeholder ids and runs this loop,
 /// issue #4132), so a suppressed id cannot win a verify position. The
-/// classic steps in `classic_steps.rs` still call it raw; they run only for a
-/// target that declares every verify width exact, which no target with a
-/// suppressed-id set does today.
+/// classic steps in `classic_steps.rs` apply it the same way.
 pub(super) fn argmax_logits_to_array(logits: &MlxArray, seq_len: i32) -> UniquePtr<MlxArray> {
     let shape = ffi::array_shape(logits);
     debug_assert!(shape.len() == 3, "expected [1, seq_len, vocab] logits");
     debug_assert_eq!(shape[1], seq_len, "logits seq dim must match block_size");
     ffi::argmax_last_axis(logits)
+}
+
+/// Whether a stream's text must not depend on when the width policy switches
+/// kernels (see [`SpeculativeTarget::classic_step_forward`]): it is greedy, or
+/// it carries a seed and a repeat of the request should print the same text.
+pub(super) fn stream_must_reproduce(sampler: &SamplingConfig) -> bool {
+    super::drafter::sampler_is_greedy(sampler) || sampler.seed.is_some()
 }
 
 /// Materialize draft and target tokens with one combined device→host copy.
