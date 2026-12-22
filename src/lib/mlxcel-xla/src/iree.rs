@@ -3081,7 +3081,7 @@ fn whole_graph_shape(name: &str, shape: &[usize]) -> Vec<usize> {
         || name.ends_with("linear_attn.conv1d.weight")
         // LFM2's short conv (issue #4200). The leading `.` keeps Kimi
         // Linear's `q_conv.conv.weight` (declared `[C, K, 1]`) out.
-        || name.ends_with(".conv.conv.weight")
+        || name.ends_with("conv.conv.weight")
         || name.ends_with("temporal_block.conv_1d.weight");
     match shape {
         [channels, kernel, 1]
