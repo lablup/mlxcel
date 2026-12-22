@@ -63,3 +63,56 @@ pub(crate) fn env_lock() -> MutexGuard<'static, ()> {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
 }
+
+/// Clears or sets a few env vars for one test and restores them on drop.
+///
+/// Declare it after the [`env_lock`] guard, so it is dropped first and the
+/// restore happens while the lock is still held. Used by tests whose result
+/// depends on a route the environment selects, so an operator's exported
+/// value (such as `MLXCEL_NVFP4_DENSE_REPACK=1`) cannot change what the test
+/// checks.
+///
+/// Used by: the Qwen4-Exp ModelOpt tests (`qwen4_exp_modelopt_tests.rs`,
+/// `qwen4_exp_sanitize_tests.rs`).
+pub(crate) struct ScopedEnv {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl ScopedEnv {
+    /// Remove every key in `keys` until the guard drops.
+    pub(crate) fn cleared(keys: &[&'static str]) -> Self {
+        let saved = keys
+            .iter()
+            .map(|&key| (key, std::env::var_os(key)))
+            .collect();
+        for key in keys {
+            // SAFETY: the caller holds `env_lock()` for this guard's lifetime.
+            unsafe { std::env::remove_var(key) };
+        }
+        Self { saved }
+    }
+
+    /// Remove every key in `keys`, then set `key` to `value`, until the
+    /// guard drops. `key` must be one of `keys`.
+    pub(crate) fn set(keys: &[&'static str], key: &'static str, value: &str) -> Self {
+        assert!(keys.contains(&key), "{key} is restored only when listed");
+        let guard = Self::cleared(keys);
+        // SAFETY: the caller holds `env_lock()` for this guard's lifetime.
+        unsafe { std::env::set_var(key, value) };
+        guard
+    }
+}
+
+impl Drop for ScopedEnv {
+    fn drop(&mut self) {
+        for (key, value) in &self.saved {
+            // SAFETY: the caller still holds `env_lock()`; see the type docs.
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+}

@@ -319,3 +319,198 @@ fn fused_expert_planes_of_the_wrong_rank_are_refused() {
         );
     }
 }
+
+const MODELOPT_TABLE: &str = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding";
+/// The NVFP4 repack route switches, cleared so the ModelOpt tests check the
+/// default direct transcode whatever the environment exports.
+const MODELOPT_ROUTE_ENV: [&str; 2] = ["MLXCEL_NVFP4_DENSE_REPACK", "MLXCEL_NVFP4_NATIVE_REPACK"];
+const MODELOPT_PLAN: super::modelopt::ModelOptPlan = super::modelopt::ModelOptPlan {
+    nvfp4_experts: true,
+    fp8_ngram_table: true,
+};
+
+fn modelopt_tensor_scale(layer: usize, expert: usize, projection: usize) -> f32 {
+    1.0e-3 * (1 + layer * 100 + expert * 10 + projection) as f32
+}
+
+/// A two-layer, four-expert ModelOpt pack (issue #4163) in the released
+/// layout: per-expert NVFP4 triplets with an `input_scale` (`uint8` E2M1
+/// codes `[out, in / 2]`, F8_E4M3 block scales surfaced as `uint8`
+/// `[out, in / 16]`, scalar F32 `weight_scale_2`), and a two-shard E4M3
+/// n-gram table with a 0.5 per-tensor `weight_scale`.
+fn modelopt_checkpoint() -> WeightMap {
+    let bytes = |shape: [i32; 2], seed: usize| {
+        let values: Vec<u8> = (0..(shape[0] * shape[1]) as usize)
+            .map(|i| ((i * 7 + seed * 13) % 0x70) as u8)
+            .collect();
+        mlxcel_core::from_bytes(&values, &shape, mlxcel_core::dtype::UINT8)
+    };
+    let mut weights = WeightMap::new();
+    for layer in 0..2 {
+        for expert in 0..4 {
+            for (index, (projection, out, input)) in [
+                ("gate_proj", 16, 32),
+                ("up_proj", 16, 32),
+                ("down_proj", 32, 16),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let module = format!(
+                    "model.language_model.layers.{layer}.mlp.experts.{expert}.{projection}"
+                );
+                let seed = layer * 12 + expert * 3 + index;
+                weights.insert(format!("{module}.weight"), bytes([out, input / 2], seed));
+                weights.insert(
+                    format!("{module}.weight_scale"),
+                    bytes([out, input / 16], seed + 1),
+                );
+                weights.insert(
+                    format!("{module}.weight_scale_2"),
+                    mlxcel_core::from_slice_f32(
+                        &[modelopt_tensor_scale(layer, expert, index)],
+                        &[],
+                    ),
+                );
+                weights.insert(
+                    format!("{module}.input_scale"),
+                    mlxcel_core::from_slice_f32(&[1.5e-3], &[]),
+                );
+            }
+        }
+    }
+    for shard in 0..2 {
+        weights.insert(
+            format!("{MODELOPT_TABLE}.shard_{shard}.weight"),
+            bytes([6, 32], 40 + shard),
+        );
+    }
+    weights.insert(
+        format!("{MODELOPT_TABLE}.weight_scale"),
+        mlxcel_core::from_slice_f32(&[0.5], &[1]),
+    );
+    weights
+}
+
+fn modelopt_config() -> ResolvedQwen4ExpConfig {
+    config(json!({"hidden_size": 32, "moe_intermediate_size": 16, "num_experts": 4}))
+}
+
+/// Issue #4163 (b): ModelOpt triplets sanitize to stacked native NVFP4
+/// planes with the per-expert tensor scales in `inv_global_scale`, no
+/// per-expert key or checkpoint sidecar is left, and the E4M3 table becomes
+/// `mxfp8` shards with its scale as the row multiplier.
+#[test]
+fn modelopt_triplets_and_the_fp8_table_reach_the_loaded_layout() {
+    use mlxcel_core::dtype;
+
+    let _env = crate::test_support::env_lock::env_lock();
+    let _route = crate::test_support::env_lock::ScopedEnv::cleared(&MODELOPT_ROUTE_ENV);
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let sanitized = sanitize_weights_with(
+        modelopt_checkpoint(),
+        &modelopt_config(),
+        SanitizeOptions {
+            modelopt: Some(MODELOPT_PLAN),
+            ..SanitizeOptions::default()
+        },
+    )
+    .unwrap_or_else(|error| panic!("ModelOpt sanitize: {error}"));
+    let text = &sanitized.text;
+
+    for layer in 0..2 {
+        for (index, (projection, out, input)) in [
+            ("gate_proj", 16, 32),
+            ("up_proj", 16, 32),
+            ("down_proj", 32, 16),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let module = format!("model.layers.{layer}.mlp.switch_mlp.{projection}");
+            let weight = &text[&format!("{module}.weight")];
+            assert_eq!(mlxcel_core::array_dtype(weight), dtype::UINT32, "{module}");
+            assert_eq!(mlxcel_core::array_shape(weight), [4, out, input / 8]);
+            let scales = &text[&format!("{module}.scales")];
+            assert_eq!(mlxcel_core::array_dtype(scales), dtype::UINT8, "{module}");
+            assert_eq!(mlxcel_core::array_shape(scales), [4, out, input / 16]);
+            let tensor_scales = &text[&format!("{module}.inv_global_scale")];
+            assert_eq!(mlxcel_core::array_shape(tensor_scales), [4], "{module}");
+            assert_eq!(
+                floats(tensor_scales),
+                (0..4)
+                    .map(|expert| modelopt_tensor_scale(layer, expert, index))
+                    .collect::<Vec<_>>(),
+                "{module}: one tensor scale per expert, in expert order"
+            );
+            assert!(!text.contains_key(&format!("{module}.biases")), "{module}");
+        }
+    }
+    let leftover: Vec<&String> = text
+        .keys()
+        .filter(|key| {
+            key.contains(".experts.")
+                || [
+                    "weight_scale",
+                    "weight_scale_2",
+                    "input_scale",
+                    "global_scale",
+                ]
+                .iter()
+                .any(|leaf| key.ends_with(&format!(".{leaf}")))
+        })
+        .collect();
+    assert!(leftover.is_empty(), "left behind: {leftover:?}");
+
+    let table = "model.layers.1.ple.ple_embedding.ngram_embedding";
+    for shard in 0..2 {
+        let weight = &text[&format!("{table}.shards.{shard}.weight")];
+        assert_eq!(
+            mlxcel_core::array_dtype(weight),
+            dtype::UINT32,
+            "packed mxfp8"
+        );
+        assert_eq!(mlxcel_core::array_shape(weight), [6, 8]);
+        let scales = &text[&format!("{table}.shards.{shard}.scales")];
+        assert_eq!(mlxcel_core::array_dtype(scales), dtype::UINT8);
+        assert_eq!(mlxcel_core::array_shape(scales), [6, 1]);
+    }
+    assert_eq!(floats(&text[&format!("{table}.fp8_row_scale")]), [0.5]);
+}
+
+/// The same checkpoint without the plan is what every load was before the
+/// ModelOpt route existed: the table scale has nowhere to go and the load is
+/// refused. With the plan, the diagnostic switch drops only the row scale.
+#[test]
+fn modelopt_checkpoint_without_the_plan_is_refused_and_the_switch_drops_the_scale() {
+    let _env = crate::test_support::env_lock::env_lock();
+    let _route = crate::test_support::env_lock::ScopedEnv::cleared(&MODELOPT_ROUTE_ENV);
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let error = sanitize_weights(modelopt_checkpoint(), &modelopt_config())
+        .err()
+        .expect("a ModelOpt pack must not load without its plan");
+    assert!(
+        error.contains("ngram_embedding.weight_scale")
+            && error.contains("refusing to load the table unscaled"),
+        "{error}"
+    );
+
+    let skipped = sanitize_weights_with(
+        modelopt_checkpoint(),
+        &modelopt_config(),
+        SanitizeOptions {
+            modelopt: Some(MODELOPT_PLAN),
+            skip_ngram_weight_scale: true,
+            ..SanitizeOptions::default()
+        },
+    )
+    .unwrap_or_else(|error| panic!("control sanitize: {error}"));
+    let table = "model.layers.1.ple.ple_embedding.ngram_embedding";
+    assert!(
+        skipped
+            .text
+            .contains_key(&format!("{table}.shards.0.scales"))
+    );
+    assert!(!skipped.text.contains_key(&format!("{table}.fp8_row_scale")));
+    assert!(!skipped.text.contains_key(&format!("{table}.weight_scale")));
+}
