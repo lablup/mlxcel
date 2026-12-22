@@ -4,33 +4,29 @@ Thank you for your interest in contributing to mlxcel! This document covers the 
 
 ## Your first change on Apple Silicon
 
-Five steps from clone to pull request. Every command is the one the project runs
-itself; the full matrix lives in [`docs/installation.md`](docs/installation.md).
+Five steps from clone to pull request. You need the [Apple Silicon prerequisites](docs/installation.md#macos-on-apple-silicon) first: Rust, the Xcode Command Line Tools, CMake and the Metal toolchain component (`xcodebuild -downloadComponent MetalToolchain`).
 
-```bash
-git clone https://github.com/lablup/mlxcel.git && cd mlxcel
-git checkout -b feat/short-description
-cargo build --release --features metal,accelerate
-make test-fast FILTER=server::chat_request
-# ...make your change, re-run the filtered test, then:
-cargo fmt --all -- --check
-```
+1. **Clone your fork.** Fork the repository on GitHub, then clone the fork and cut a branch off `main`:
+   ```bash
+   git clone https://github.com/<your-user>/mlxcel.git && cd mlxcel
+   git checkout -b docs/short-description
+   ```
+2. **Build** the release binaries with the Metal and Accelerate features:
+   ```bash
+   cargo build --release --features metal,accelerate
+   ```
+3. **Run one fast test.** The first run compiles the test binaries, MLX included, which takes several minutes; repeating the same filter afterwards takes seconds:
+   ```bash
+   make test-fast FILTER=server::chat_request
+   ```
+4. **Pick a starter issue**: an open issue labelled [`good first issue`](https://github.com/lablup/mlxcel/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22), or a small fix you already ran into. Comment on the issue so nobody duplicates the work. Make the change and re-run the test filter that covers it.
+5. **Open a pull request.** Check formatting, commit, push to your fork, and open a PR against `main` with a summary, your test plan and the issue link:
+   ```bash
+   cargo fmt --all -- --check
+   git push -u origin docs/short-description
+   ```
 
-1. **Clone** and cut a branch off `main`.
-2. **Build** with the Metal + Accelerate features — the Apple Silicon gate.
-3. **Run one fast test**: `make test-fast FILTER=<module>`. It uses the
-   `test-fast` profile; the first run builds the test binaries (a few minutes),
-   then a filtered re-run finishes in well under a second. Drop the `FILTER`
-   to run the whole root package.
-4. **Pick a starter issue**: an open issue labelled `good first issue`, or a
-   small fix you already hit. Comment on it so nobody duplicates the work.
-5. **Open a pull request** from your fork against `main`, with a summary, your
-   test plan, and the issue link. `cargo fmt --all -- --check` must be clean.
-
-Stuck on a build? [`docs/installation.md`](docs/installation.md#troubleshooting)
-lists the common failures by error message, and
-[`docs/installation.md#macos-on-apple-silicon`](docs/installation.md#macos-on-apple-silicon)
-covers the Apple Silicon prerequisites.
+`make test-fast` is for the edit-test loop, not the merge gate. Before you push a code change, run the full gates in [Submitting pull requests](#submitting-pull-requests). If the build fails, [Troubleshooting](docs/installation.md#troubleshooting) lists the common errors by message.
 
 ## Quick links
 
