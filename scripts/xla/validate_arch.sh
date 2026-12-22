@@ -49,9 +49,10 @@
 #   --requests <n>      serve request count (default: 2*batch)
 #   --maxcap <n>        serve per-request token budget clamp (default: 24)
 #   --oracle <json>     oracle JSON path (default: a temp file); reused if it exists
-#                       and records this model name and --max-new
+#                       and does not record another model name or --max-new
 #   --require-hf-oracle fail before any build unless gate 1 can compare against HF,
-#                       and fail when the HF stream only repeats itself
+#                       and fail when the HF stream only repeats itself; a
+#                       reused --oracle must record its model name and length
 #                       (also: MLXCEL_REQUIRE_HF_ORACLE=1)
 #   --near-tie-margin <x>  largest logit margin of a near-tie (default: 0.05)
 #   --skip-structural   skip the byte-exact pre-gate
@@ -148,6 +149,10 @@ if [ "$REQUIRE_HF" -eq 1 ] && [ "$STRUCTURAL_ONLY" -eq 0 ]; then
     KIND="$(oracle_field "$ORACLE" oracle_kind)"
     if [ "$KIND" != "hf" ]; then
       echo "error: an HF oracle is required, but $ORACLE records its source as '${KIND:-unknown}'" >&2
+      exit 2
+    fi
+    if [ -z "$ORACLE_MODEL" ] || [ "$ORACLE_MODEL" = null ] || [ -z "$ORACLE_COUNT" ]; then
+      echo "error: an HF oracle is required, but $ORACLE does not record its model_name and token_count" >&2
       exit 2
     fi
   elif [ ! -x "$VENV_PY" ]; then

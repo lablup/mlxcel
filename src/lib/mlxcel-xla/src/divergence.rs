@@ -250,7 +250,8 @@ pub struct ReferenceStream {
 impl ReferenceStream {
     /// # Errors
     ///
-    /// Names the field that is missing, empty or malformed.
+    /// Names the field that is missing, empty or malformed, or says that the
+    /// recorded `token_count` is not the length of `ref_token_ids`.
     pub fn from_json(text: &str) -> Result<Self, String> {
         let oracle: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
         let ids = |key: &str| {
@@ -261,6 +262,14 @@ impl ReferenceStream {
                 .ok_or_else(|| format!("oracle {key} is not a non-empty array of token ids"))
         };
         let tokens = ids("ref_token_ids")?;
+        if let Some(count) = oracle.get("token_count")
+            && count.as_u64() != Some(tokens.len() as u64)
+        {
+            return Err(format!(
+                "oracle token_count is {count}, but ref_token_ids holds {} tokens",
+                tokens.len()
+            ));
+        }
         let step = |key: &str, index: usize| oracle.get(key)?.get(index)?.as_array();
         let candidates = (0..tokens.len())
             .map(|index| {
@@ -329,6 +338,21 @@ pub fn follow_reference(
         }
     }
     Ok(divergences)
+}
+
+/// The most steps [`follow_reference`] checked in a row by decoding.
+///
+/// The first step, and the one behind every divergence, comes from a prefill
+/// and is not counted, so restarts shorten the run.
+#[must_use]
+pub fn longest_decode_run(total: usize, divergences: &[(usize, i32)]) -> usize {
+    let mut start = 0;
+    let mut longest = 0;
+    for end in divergences.iter().map(|&(step, _)| step + 1).chain([total]) {
+        longest = longest.max((end - start).saturating_sub(1));
+        start = end;
+    }
+    longest
 }
 
 /// Judge the `divergences` of [`follow_reference`].

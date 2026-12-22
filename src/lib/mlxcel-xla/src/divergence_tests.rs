@@ -226,6 +226,29 @@ fn an_oracle_without_logits_still_loads() {
 }
 
 #[test]
+fn a_token_count_that_is_not_the_stream_length_is_refused() {
+    let load = |count: &str| {
+        ReferenceStream::from_json(&format!(
+            r#"{{"prompt_ids": [2, 5], "ref_token_ids": [3], "token_count": {count}}}"#
+        ))
+    };
+    assert!(load("1").is_ok());
+    let error = load("40").unwrap_err();
+    assert!(error.contains("token_count is 40"), "{error}");
+    assert!(error.contains("holds 1 tokens"), "{error}");
+    assert!(load("null").is_err());
+}
+
+#[test]
+fn a_restart_shortens_the_decode_run() {
+    assert_eq!(longest_decode_run(40, &[]), 39);
+    assert_eq!(longest_decode_run(40, &[(10, 7)]), 28);
+    assert_eq!(longest_decode_run(40, &[(30, 7)]), 30);
+    assert_eq!(longest_decode_run(40, &[(39, 7)]), 39);
+    assert_eq!(longest_decode_run(3, &[(0, 7), (1, 7), (2, 7)]), 0);
+}
+
+#[test]
 fn a_weak_reference_never_exits_as_a_pass() {
     assert_eq!(gate_exit_code(&[], false), EXIT_EXACT);
     assert_eq!(gate_exit_code(&[], true), EXIT_WEAK_REFERENCE);

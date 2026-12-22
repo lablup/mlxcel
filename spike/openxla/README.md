@@ -132,12 +132,13 @@ A stream that only diverges at near-ties passes, with the divergences in the out
 
 Limits:
 
-- The XLA logits come from the engine the server uses, whose f16 values can differ from the compared single-sequence engine's in the last bits.
+- The XLA logits come from the engine the server uses, whose f16 values can differ from the compared single-sequence engine's in the last bits. The single-sequence engine's own margin is not seen, so a step where HF and the server engine both tie can pass while that engine is further off.
+- A restart checks the next step by prefill, so it shortens continuous decoding. The gate prints the longest unbroken decode run (39 for 40 steps without a divergence); it does not change the verdict.
 - On platforms other than Linux an IREE compiler still outlives a killed gate.
 - On Linux the compiler can still outlive it when `iree-compile` comes from a Debian `dist-packages` layout, is set through `IREE_TOOL_PATH`, or is a wrapper such as `iree_dump_wrapper.sh`; the GPU lock is released in these cases. The tools that `native_qmv.rs` (hipcc) and `examples/xla_gemma3n_sscp_conv_oracle.rs` start with a plain `Command` can outlive it too, and they keep the lock until they exit.
 - SIGHUP (a closed terminal) stops `oracle_continuation.py` without its cleanup and leaves the dequantized f32 copy in the temporary directory.
 
-The oracle records these logits on every run, and `xla_traj_dump` does too. `--top2` is still accepted and does nothing. Pass `--require-hf-oracle` (or `MLXCEL_REQUIRE_HF_ORACLE=1`) to refuse the fallback to an XLA f32 self-comparison, which cannot catch a wrong graph. A reused `--oracle` file is refused when it records another model name or token count.
+The oracle records these logits on every run, and `xla_traj_dump` does too. `--top2` is still accepted and does nothing. Pass `--require-hf-oracle` (or `MLXCEL_REQUIRE_HF_ORACLE=1`) to refuse the fallback to an XLA f32 self-comparison, which cannot catch a wrong graph. A reused `--oracle` file is refused when it records another model name or token count, and with `--require-hf-oracle` also when it records none.
 
 The gate asks a question in the checkpoint's chat template, or continues "The capital of France is" for a checkpoint without one. `--prompt` replaces both and is used as written. The prompt gets a BOS exactly when `mlxcel generate` would add one, never a second one. A bare sentence can send both sides of an instruction-tuned model into repeating a word, which almost any graph would match; the summary marks such a reference as weak, and `--require-hf-oracle` makes it fail.
 

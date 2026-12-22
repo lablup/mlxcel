@@ -113,6 +113,20 @@ class ValidateArchTests(unittest.TestCase):
             result = self.run_gate("--require-hf-oracle", "--oracle", self.oracle(text))
             self.assert_refused(result, f"'{kind}'")
 
+    def test_a_required_oracle_must_record_its_model_and_length(self) -> None:
+        stream = '"oracle_kind": "hf", "prompt_ids": [2, 5], "ref_token_ids": [3]'
+        for fields in (
+            "",
+            ', "model_name": "model"',
+            ', "token_count": 40',
+            ', "model_name": null, "token_count": 40',
+        ):
+            path = self.oracle(f"{{{stream}{fields}}}")
+            result = self.run_gate("--require-hf-oracle", "--oracle", path)
+            self.assert_refused(result, "does not record its model_name and token_count")
+        # Without the flag an older file is still accepted.
+        self.assertEqual(self.run_gate("--oracle", path).returncode, 0)
+
     def test_a_reused_oracle_must_match_the_model_and_length(self) -> None:
         def reuse(model: str, count: int, *extra: str) -> subprocess.CompletedProcess:
             text = f'{{"oracle_kind": "hf", "model_name": "{model}", "token_count": {count}}}'
@@ -141,7 +155,9 @@ class ValidateArchTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"oracle: hf ({self.python})\n", result.stdout)
 
-        path = self.oracle('{\n  "oracle_kind": "hf"\n}')
+        path = self.oracle(
+            '{\n  "oracle_kind": "hf",\n  "model_name": "model",\n  "token_count": 40\n}'
+        )
         result = self.run_gate("--require-hf-oracle", "--oracle", path)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"oracle: reused {path} (source: hf)\n", result.stdout)

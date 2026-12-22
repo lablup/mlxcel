@@ -29,7 +29,9 @@
 //!
 //! The reference is a reference, not ground truth: a token mismatch alone says
 //! nothing about which side is wrong (issue #4248). At a mismatch the engine
-//! restarts behind the reference's own token, so all N steps are compared. The
+//! restarts behind the reference's own token, so all N steps are compared. A
+//! restart checks the next step by prefill, so the longest unbroken decode run
+//! is printed too. The
 //! driver then replays the reference stream through the logits-returning
 //! graphs and prints the margins and top candidates of both sides at every
 //! divergence. `mlxcel_xla::judge_divergence` holds the rule: a near-tie needs
@@ -62,7 +64,7 @@ use mlxcel::tokenizer::MlxcelTokenizer;
 use mlxcel_xla::{
     DEFAULT_NEAR_TIE_MARGIN, EXIT_NEEDS_ANALYSIS, NearTieRule, ReferenceStream, Verdict,
     XlaReferenceEngine, XlaTeacherForcedLogits, follow_reference, gate_exit_code, judge_stream,
-    same_top_two, uninformative_reference,
+    longest_decode_run, same_top_two, uninformative_reference,
 };
 
 fn arg(flag: &str, default: &str) -> String {
@@ -135,7 +137,10 @@ fn main() {
     };
     // Free the device weights before the replay engine uploads its own.
     drop(engine);
-    println!("single-sequence engine: {total} of {total} steps compared");
+    println!(
+        "single-sequence engine: {total} of {total} steps compared, longest unbroken decode run {}",
+        longest_decode_run(total, &divergences)
+    );
     if divergences.is_empty() {
         println!("RESULT: TOKEN-EXACT PASS (OpenXLA greedy == {source} oracle)");
         std::process::exit(gate_exit_code(&[], weak.is_some()));
