@@ -21,8 +21,8 @@
 //! no quantization, so the outcome does not depend on `MLXCEL_XLA_QUANT_EXPERTS`.
 //! The decision table itself is unit-tested in `iree_packed_experts.rs`.
 //!
-//! The guard needs the host's memory size, which only Linux reports.
-#![cfg(all(feature = "xla-iree", target_os = "linux"))]
+//! The guard needs the host's memory size, which Linux and macOS report.
+#![cfg(all(feature = "xla-iree", any(target_os = "linux", target_os = "macos")))]
 
 use mlxcel_xla::{IreeLlama, IreeRaggedLlama};
 

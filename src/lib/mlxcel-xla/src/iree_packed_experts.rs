@@ -29,7 +29,9 @@
 //! mixed 4/6-bit dots.llm1 export would need about 550 GB, issue #4196;
 //! gpt-oss-120b mxfp4 about 458 GB, issue #4198; Llama 4 Scout 4-bit under
 //! `MLXCEL_XLA_QUANT_EXPERTS=dequant` about 410 GB, issue #4243). A new way to
-//! end up with an f32 bank is a new [`F32BankReason`], not a new guard.
+//! end up with an f32 bank is a new [`F32BankReason`], not a new guard. The bank
+//! is sized from the config, so the guard relies on the checkpoint's expert
+//! tensors having the shapes the config declares.
 
 use std::path::Path;
 
@@ -138,8 +140,8 @@ enum F32BankReason {
 impl F32BankReason {
     /// The refusal's opening clause: what the bank is and why it becomes f32.
     fn cause(&self) -> String {
-        const ONE_WIDTH: &str = "The packed bank runs one affine width, so a mixed-width expert \
-                                 bank is not supported";
+        const ONE_WIDTH: &str = "The packed bank runs one affine width with f16 or bf16 scales, \
+                                 so a mixed-width expert bank is not supported";
         match self {
             Self::NonAffine(mode) => format!(
                 "the MoE expert bank is {} quantized, and the packed expert bank computes the \
@@ -184,7 +186,8 @@ impl F32BankReason {
                 "serve this checkpoint on the MLX backend".to_string()
             }
             Self::NotRequested { .. } | Self::CannotPack(_) => {
-                "serve this checkpoint on the MLX backend or re-export it at one expert width"
+                "serve this checkpoint on the MLX backend or re-export it at one expert width with \
+                 f16 or bf16 scales"
                     .to_string()
             }
         }
@@ -234,13 +237,17 @@ fn meminfo_total_bytes(meminfo: &str) -> Option<u128> {
     }
 }
 
-/// The host's physical memory, where the kernel reports it (Linux); `None`
-/// elsewhere.
+/// The host's physical memory: `MemTotal` on Linux, `hw.memsize` on macOS (the
+/// only host of the `metal` device); `None` elsewhere.
 fn host_total_memory_bytes() -> Option<u128> {
     std::fs::read_to_string("/proc/meminfo")
         .ok()
         .as_deref()
         .and_then(meminfo_total_bytes)
+        .or_else(|| {
+            mlxcel_core::host_memory::host_memory_status()
+                .map(|status| u128::from(status.total_bytes))
+        })
 }
 
 /// [`packed_expert_scale_dtype`] of `cfg` with its bank declared packed. Leaves
@@ -457,6 +464,14 @@ mod tests {
             }
             resolve_with_host(missing, &mut cfg, device, raw, None).unwrap();
         }
+    }
+
+    /// The guard is inert without a host size, so both platforms the engines
+    /// run on have to report one (macOS is the only `metal` host).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_host_memory_size_is_known() {
+        assert!(host_total_memory_bytes().is_some_and(|bytes| bytes > 1 << 30));
     }
 
     #[test]
