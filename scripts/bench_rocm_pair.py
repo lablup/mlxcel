@@ -14,7 +14,7 @@
 # limitations under the License.
 """Interleave two ROCm release builds and a repeat of the first (issue #3981).
 
-Run under scripts/rocm_gpu_guard.sh. See docs/rocm-paired-benchmark.md.
+Run under scripts/rocm_gpu_guard.sh. See docs/notes/rocm-paired-benchmark.md.
 """
 import argparse
 import concurrent.futures

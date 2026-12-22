@@ -36,7 +36,7 @@ macOS arm64 또는 Linux에서, 설치된 바이너리 없이 managed 모드를 
 import mlxcel
 
 # PATH에 mlxcel이 없으면 다운로드 로그를 찍고 실행합니다.
-with mlxcel.LLM("mlx-community/Qwen3-4B-4bit") as llm:
+with mlxcel.LLM("mlx-community/gemma-4-E2B-it-qat-4bit") as llm:
     print(llm.generate("hello"))
 ```
 
@@ -127,7 +127,7 @@ connect 모드는 로컬 엔진이 전혀 필요 없습니다. `base_url=` 또�
 ```python
 import mlxcel
 
-with mlxcel.LLM("mlx-community/Qwen3-4B-4bit") as llm:
+with mlxcel.LLM("mlx-community/gemma-4-E2B-it-qat-4bit") as llm:
     text = llm.generate("def fib(n):", max_tokens=128, temperature=0.7)
     print(text)
 
@@ -148,7 +148,7 @@ managed 모드 주요 인자: `binary=`, `auto_download=`, `host=`/`port=`(TCP�
 
 ```python
 with mlxcel.LLM(
-    "mlx-community/Qwen3-4B-4bit",
+    "mlx-community/gemma-4-E2B-it-qat-4bit",
     ctx_size=8192,
     warmup=False,
     extra_args=["--parallel", "1"],
@@ -175,10 +175,10 @@ llm.close()
 
 ```bash
 # TCP
-mlxcel serve -m mlx-community/Qwen3-4B-4bit --host 127.0.0.1 --port 8080
+mlxcel serve -m mlx-community/gemma-4-E2B-it-qat-4bit --host 127.0.0.1 --port 8080
 
 # Unix 도메인 소켓: --host가 .sock으로 끝나면 소켓 모드
-mlxcel serve -m mlx-community/Qwen3-4B-4bit --host /tmp/mlxcel.sock
+mlxcel serve -m mlx-community/gemma-4-E2B-it-qat-4bit --host /tmp/mlxcel.sock
 ```
 
 모델과 `base_url=` 또는 `transport=`를 함께 넘기면 모드가 모호해지므로 `MlxcelError`가 납니다. `socket=`은 예외입니다. 모델과 함께 쓰면 띄울 서버의 바인딩 경로이고, 모델 없이 쓰면 접속 대상입니다.
@@ -193,7 +193,7 @@ import os, pathlib, mlxcel
 runtime_dir = pathlib.Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
 runtime_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
-with mlxcel.LLM("mlx-community/Qwen3-4B-4bit", socket=str(runtime_dir / "mlxcel.sock")) as llm:
+with mlxcel.LLM("mlx-community/gemma-4-E2B-it-qat-4bit", socket=str(runtime_dir / "mlxcel.sock")) as llm:
     print(llm.generate("hello"))
 ```
 
@@ -206,7 +206,7 @@ macOS에서도 기본값은 같은 짧은 이름의 `/tmp` 아래 경로입니�
 `stream`과 `chat_stream`은 도착하는 대로 텍스트 델타를 내놓습니다.
 
 ```python
-with mlxcel.LLM("mlx-community/Qwen3-4B-4bit") as llm:
+with mlxcel.LLM("mlx-community/gemma-4-E2B-it-qat-4bit") as llm:
     for delta in llm.stream("Write a haiku about autumn"):
         print(delta, end="", flush=True)
 
@@ -293,7 +293,7 @@ import asyncio
 import mlxcel
 
 async def main():
-    async with mlxcel.AsyncLLM("mlx-community/Qwen3-4B-4bit") as llm:
+    async with mlxcel.AsyncLLM("mlx-community/gemma-4-E2B-it-qat-4bit") as llm:
         print(await llm.generate("def fib(n):", max_tokens=128))
         async for delta in llm.stream("Write a haiku"):
             print(delta, end="", flush=True)

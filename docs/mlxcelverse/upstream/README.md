@@ -1,6 +1,6 @@
 # ROCm fork fixes as patch packages (historical reference)
 
-mlxcel's ROCm backend is vendored from the `rocm-support` branch of [NripeshN/mlx](https://github.com/NripeshN/mlx/tree/rocm-support) (see `src/lib/mlx-cpp/patches-rocm/UPSTREAM`). Fixes made here that apply to the fork itself are listed in `src/lib/mlx-cpp/patches-rocm/LOCAL_FIXES.md`.
+mlxcel's ROCm backend is vendored from the `rocm-support` branch of [NripeshN/mlx](https://github.com/NripeshN/mlx/tree/rocm-support) (see `src/lib/mlxcelverse/overlays/rocm/UPSTREAM`). Fixes made here that apply to the fork itself are listed in `src/lib/mlxcelverse/overlays/rocm/LOCAL_FIXES.md`.
 
 **Nothing here has been submitted, and nothing will be.** Since 2026-10-06 fixes to the vendored ROCm fork stay in mlxcelverse and no PRs go to `NripeshN/mlx` `rocm-support` (lablup/mlxcel#2144, lablup/mlxcel#1813). The packages remain as a self-contained patch, rationale and reproduction per fix against fork `75915908`.
 

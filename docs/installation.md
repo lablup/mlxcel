@@ -8,6 +8,22 @@
 The binaries do not require Python or Node.js at runtime. They are not fully
 static binaries: platform GPU/runtime libraries are still required.
 
+## Contents
+
+- [Supported platforms](#supported-platforms)
+- [Cargo feature flags](#cargo-feature-flags)
+- [macOS on Apple Silicon](#macos-on-apple-silicon)
+- [Linux with CUDA](#linux-with-cuda)
+- [Windows with NVIDIA CUDA (experimental)](#windows-with-nvidia-cuda-experimental)
+- [Windows with AMD ROCm](#windows-with-amd-rocm)
+- [Linux with AMD ROCm](#linux-with-amd-rocm)
+- [Runtime environment variables](#runtime-environment-variables)
+- [Video input and ffmpeg](#video-input-and-ffmpeg)
+- [Verifying the build](#verifying-the-build)
+- [Fast iteration builds](#fast-iteration-builds)
+- [Why the gate says `--workspace`](#why-the-gate-says---workspace)
+- [Troubleshooting](#troubleshooting)
+
 ## Supported platforms
 
 | Platform | Status | Typical feature flags | Notes |
@@ -18,6 +34,7 @@ static binaries: platform GPU/runtime libraries are still required.
 | Linux CPU-only | not a release target | none | May compile in limited configurations, but it is not a useful or validated inference target for this project. |
 | Windows with NVIDIA CUDA | experimental | `cuda` | Source build only, single node (no tensor or pipeline parallelism). Validated natively on `aarch64-pc-windows-msvc` (NVIDIA RTX Spark N1X); the build glue also covers `x86_64-pc-windows-msvc`. See [Windows with NVIDIA CUDA](#windows-with-nvidia-cuda-experimental). |
 | Windows with AMD ROCm | supported (since 0.8) | `rocm` | Source build only, single node. Validated natively on `x86_64-pc-windows-msvc` with a Radeon 8060S (`gfx1151`) and ROCm 10.1.0; runs without the ROCm `bin` directory on `PATH` or `ROCM_PATH` set. See [Windows with AMD ROCm](#windows-with-amd-rocm). |
+| OpenXLA / IREE (CPU, CUDA, ROCm/HIP, Metal) | opt-in alpha | `xla-iree` (`xla-backend` for seam-only) | StableHLO compiler backend with IREE runtime (`MLXCEL_BACKEND=xla`); source build with `IREE_DIST` or `make iree`. See [OpenXLA / IREE backend](openxla-backend.md) and [OpenXLA / StableHLO backend](#openxla--stablehlo-backend-xla-backend-xla-iree). |
 
 ## Cargo feature flags
 
@@ -1748,7 +1765,7 @@ Measured on GB10 (2026-10, lablup/mlxcel#2108): about 2.5 minutes cold, includin
 changes what they cover rather than only how fast they run. The workspace root
 in this repository is itself the `mlxcel` package, so a bare `cargo test` or
 `cargo clippy` here resolves to `-p mlxcel` and never builds `mlxcel-core`,
-`mlxcel-surgery` or `mlxcel-xla`. Until #1007 the gate did exactly that, which
+`mlxcel-mlx-pin`, `mlxcel-model-spec`, `mlxcel-surgery` or `mlxcel-xla`. Until #1007 the gate did exactly that, which
 left 1754 tests unrun, 1354 of them in `mlxcel-core`, the crate holding the MLX
 `cxx` bridge, `layers.rs`, the KV cache and the quantization loaders. The lint
 half of the hole is easier to miss: `--all-targets` without `--workspace` does
