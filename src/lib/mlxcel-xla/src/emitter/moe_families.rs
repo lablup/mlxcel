@@ -168,6 +168,33 @@ pub(super) const MAX_EXPERTS: usize = 1 << 12;
 /// top-k selection, one step per pick.
 pub(super) const MAX_TOP_K: usize = 64;
 
+/// A family's config keys for its expert count, experts per token and shared
+/// expert count, for the errors of the shared checks.
+fn count_keys(family: &str) -> [&'static str; 3] {
+    let per_tok = "num_experts_per_tok";
+    match family {
+        "gpt_oss" | "granitemoe" | "granitemoehybrid" | "llama4" => {
+            ["num_local_experts", per_tok, "n_shared_experts"]
+        }
+        "ernie4_5_moe" => ["moe_num_experts", "moe_k", "moe_num_shared_experts"],
+        "kimi_linear" => ["num_experts", "num_experts_per_token", "num_shared_experts"],
+        "Gemma 4" => ["num_experts", "top_k_experts", "n_shared_experts"],
+        "jamba" | "qwen3_next" | "lfm2_moe" => ["num_experts", per_tok, "n_shared_experts"],
+        // The Mixtral, Qwen-MoE and OLMoE readers have no call of their own.
+        "config.json" => [
+            "num_experts or num_local_experts",
+            per_tok,
+            "n_shared_experts",
+        ],
+        _ => ["n_routed_experts", per_tok, "n_shared_experts"],
+    }
+}
+
+/// The most expert groups a grouped sigmoid router may declare. The emitter
+/// unrolls `topk_group * n_group` selection steps; shipping configs use at
+/// most 8 groups.
+pub(super) const MAX_EXPERT_GROUPS: usize = 64;
+
 /// Check the routed-expert counts every reader shares.
 pub(super) fn check_counts(
     family: &str,
@@ -175,22 +202,22 @@ pub(super) fn check_counts(
     top_k: usize,
     inter: usize,
 ) -> Result<(), String> {
+    let [experts_key, top_k_key, _] = count_keys(family);
     if n_experts == 0 || top_k == 0 || top_k > n_experts || inter == 0 {
         return Err(format!(
-            "{family} MoE requires 0 < experts-per-token (num_experts_per_tok) <= experts \
-             and a positive expert width; got experts={n_experts}, top_k={top_k}, \
-             intermediate={inter}"
+            "{family} MoE requires 0 < experts-per-token ({top_k_key}) <= experts \
+             ({experts_key}) and a positive expert width; got experts={n_experts}, \
+             top_k={top_k}, intermediate={inter}"
         ));
     }
     if n_experts > MAX_EXPERTS {
         return Err(format!(
-            "{family} MoE expert count {n_experts} is above the supported {MAX_EXPERTS}"
+            "{family} MoE {experts_key} {n_experts} is above the supported {MAX_EXPERTS}"
         ));
     }
     if top_k > MAX_TOP_K {
         return Err(format!(
-            "{family} MoE experts-per-token count {top_k} (num_experts_per_tok) is above the \
-             supported {MAX_TOP_K}"
+            "{family} MoE {top_k_key} {top_k} is above the supported {MAX_TOP_K}"
         ));
     }
     Ok(())
@@ -200,7 +227,8 @@ pub(super) fn check_counts(
 /// when the config's product does not fit a `usize`.
 pub(super) fn shared_width(family: &str, n_shared: usize, inter: usize) -> Result<usize, String> {
     n_shared.checked_mul(inter).ok_or_else(|| {
-        format!("{family} n_shared_experts {n_shared} * moe_intermediate_size {inter} overflows")
+        let [_, _, shared_key] = count_keys(family);
+        format!("{family} {shared_key} {n_shared} * moe_intermediate_size {inter} overflows")
     })
 }
 

@@ -21,9 +21,9 @@
 //! reader calls the same helpers itself only where it derives a value from the
 //! dimensions first, or to name its family in the error.
 
-use super::config::Config;
+use super::config::{Config, MoeScoring};
 use super::layer_attn::MAX_LAYER_HEAD_DIM;
-use super::moe_families::check_counts;
+use super::moe_families::{MAX_EXPERT_GROUPS, check_counts};
 
 /// Check that `n_q` query heads group evenly over `n_kv` KV heads. `who`
 /// prefixes the error: a family name, `config.json`, or `layer {li}:`.
@@ -53,27 +53,83 @@ pub(super) fn check_attention_dims(
         .is_some();
     if head_dim == 0 || head_dim > MAX_LAYER_HEAD_DIM || !fits {
         return Err(format!(
-            "{who} head size {head_dim} with num_attention_heads {n_q} is out of range \
+            "{who} head size {head_dim} (head_dim) with num_attention_heads {n_q} is out of range \
              (1 to {MAX_LAYER_HEAD_DIM} per head)"
         ));
     }
     Ok(())
 }
 
+/// Check that the element count `dims[0] * dims[1] * ..` fits a `usize`.
+fn check_product(what: &str, dims: &[usize]) -> Result<(), String> {
+    dims.iter()
+        .try_fold(1usize, |product, &dim| product.checked_mul(dim))
+        .map(|_| ())
+        .ok_or_else(|| format!("config.json {what} {dims:?} overflows"))
+}
+
 impl Config {
-    /// Check every dimension the shared attention, MLA, MoE and short-conv
-    /// components multiply. Attention-free families have no heads to check.
+    /// Check the attention, MLA, MoE, MLP and short-conv dimensions the shared
+    /// components multiply. Attention-free families have no heads to check;
+    /// the SSM and delta mixers validate their own dimensions.
     pub(super) fn validate_dimensions(&self) -> Result<(), String> {
         const WHO: &str = "config.json";
+        if self.n_layers == 0 {
+            return Err(format!("{WHO} num_hidden_layers must be positive, got 0"));
+        }
         if (0..self.n_layers).any(|li| self.layer_mixer(li).has_attention()) {
             check_attention_dims(WHO, self.n_q, self.n_kv, self.head_dim)?;
+        }
+        // A stored per-layer table checks its own rows below.
+        let rotary = self.rotary_width();
+        if self.layer_attn_table.is_none()
+            && (rotary == 0 || rotary > self.head_dim || !rotary.is_multiple_of(2))
+            && (0..self.n_layers)
+                .any(|li| self.layer_mixer(li).has_attention() && self.layer_uses_rope(li))
+        {
+            return Err(format!(
+                "{WHO} RoPE rotates {rotary} of {} head dims (head_dim * \
+                 partial_rotary_factor); the width must be positive, even and at most the \
+                 head size",
+                self.head_dim
+            ));
         }
         if let Some(mla) = self.mla {
             mla.validate(self.n_q).map_err(|e| format!("{WHO} {e}"))?;
         }
         if let Some(moe) = &self.moe {
             check_counts(WHO, moe.n_experts, moe.top_k, moe.intermediate)?;
+            if let MoeScoring::Sigmoid { n_group, .. } = moe.scoring
+                && n_group > MAX_EXPERT_GROUPS
+            {
+                return Err(format!(
+                    "{WHO} MoE expert group count (n_group) {n_group} is above the supported \
+                     {MAX_EXPERT_GROUPS}"
+                ));
+            }
+            // Twice the width: a checkpoint may store gate and up fused.
+            check_product(
+                "expert bank experts * 2 * intermediate * hidden_size",
+                &[moe.n_experts, 2, moe.intermediate, self.hidden],
+            )?;
+            if let Some(shared) = moe.shared {
+                if shared.intermediate == 0 {
+                    return Err(format!("{WHO} shared expert width must be positive, got 0"));
+                }
+                check_product(
+                    "shared expert 2 * intermediate * hidden_size",
+                    &[2, shared.intermediate, self.hidden],
+                )?;
+            }
         }
+        check_product(
+            "MLP 2 * intermediate_size * hidden_size",
+            &[2, self.inter, self.hidden],
+        )?;
+        check_product(
+            "embedding vocab_size * hidden_size",
+            &[self.vocab, self.hidden],
+        )?;
         if let Some(short_conv) = &self.short_conv {
             short_conv.validate()?;
         }

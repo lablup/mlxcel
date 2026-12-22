@@ -22,7 +22,7 @@
 
 use mlxcel_model_spec::kv_sharing::{first_kv_shared_layer, kv_donor};
 
-use super::config::QuantConfig;
+use super::config::{QuantConfig, check_layer_count};
 use super::config_bounds::check_attention_dims;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,7 +120,7 @@ impl Gemma3nConfig {
                 .and_then(serde_json::Value::as_bool)
                 .ok_or_else(|| format!("Gemma3n text_config missing boolean `{key}`"))
         };
-        let n_layers = u("num_hidden_layers")?;
+        let n_layers = check_layer_count(u("num_hidden_layers")?)?;
         let vec_usize = |key: &str| -> Result<Vec<usize>, String> {
             text.get(key)
                 .and_then(serde_json::Value::as_array)
@@ -657,6 +657,25 @@ mod tests {
             cfg.dense_ple_shape(),
             [crate::DEFAULT_CONTEXT_CAPACITY, 4, 2]
         );
+    }
+
+    /// Gemma 3n has its own entry point, so it calls the shared bounds itself
+    /// (issue #4244). The layer count sizes the per-layer arrays, so it is
+    /// checked before any is allocated.
+    #[test]
+    fn layer_and_head_counts_are_bounded() {
+        for (key, count) in [
+            ("num_hidden_layers", 1usize << 62),
+            ("num_key_value_heads", 0),
+            ("num_key_value_heads", 3),
+            ("num_attention_heads", 0),
+        ] {
+            let mut value: serde_json::Value = serde_json::from_str(&tiny_config()).unwrap();
+            value["text_config"][key] = serde_json::json!(count);
+            value["text_config"]["intermediate_size"] = serde_json::json!(16);
+            let error = Gemma3nConfig::from_json_str(&value.to_string()).expect_err(key);
+            assert!(error.contains(&count.to_string()), "{key}: {error}");
+        }
     }
 
     #[test]

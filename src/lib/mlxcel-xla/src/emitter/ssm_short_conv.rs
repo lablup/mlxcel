@@ -73,7 +73,8 @@ impl ShortConvConfig {
             || self.channels.checked_mul(self.kernel - 1).is_none()
         {
             return Err(format!(
-                "lfm2 short conv hidden_size = {} overflows its in_proj or its carried state                  (conv_L_cache = {})",
+                "lfm2 short conv hidden_size = {} overflows its in_proj or its carried state \
+                 (conv_L_cache = {})",
                 self.channels, self.kernel
             ));
         }

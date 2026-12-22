@@ -413,9 +413,9 @@ fn check_counts_bounds_the_bank_and_the_top_k() {
         check_counts("x", n_experts, top_k, 64).expect("a shipping shape");
     }
     let error = check_counts("x", 1 << 20, 8, 64).unwrap_err();
-    assert!(error.contains("expert count 1048576"), "{error}");
+    assert!(error.contains("n_routed_experts 1048576"), "{error}");
     let error = check_counts("x", 128, 65, 64).unwrap_err();
-    assert!(error.contains("experts-per-token count 65"), "{error}");
+    assert!(error.contains("num_experts_per_tok 65"), "{error}");
 }
 
 /// Kimi-Linear's shared width used to fall back to one expert's width when
@@ -427,5 +427,8 @@ fn kimi_linear_refuses_an_overflowing_shared_width() {
     v["num_shared_experts"] = serde_json::json!(4);
     v["moe_intermediate_size"] = serde_json::json!(usize::MAX / 2 + 1);
     let error = Config::from_json_str(&v.to_string()).unwrap_err();
-    assert!(error.contains("overflows"), "{error}");
+    assert!(
+        error.contains("num_shared_experts 4") && error.contains("overflows"),
+        "{error}"
+    );
 }

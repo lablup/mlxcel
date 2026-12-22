@@ -292,7 +292,7 @@ fn prefill_chunk_budget_is_checked_and_counts_the_scaled_input() {
         prefill_chunk_experts(&scaled, n, h, None),
         (PREFILL_CHUNK_BYTES / bytes(2)).max(1)
     );
-    assert!(bytes(2) > bytes(1));
+    assert!(prefill_chunk_experts(&scaled, n, h, None) < prefill_chunk_experts(&plain, n, h, None));
 }
 
 /// The env switch: on by default off Metal, `dequant` turns it off, and Metal

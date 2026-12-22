@@ -18,7 +18,7 @@ use super::config::{
     Config, MixerKind, QuantConfig, RopeScaling, SsmConfig, SsmKind, WeightScheme,
     check_layer_count,
 };
-use super::config_bounds::{check_attention_dims, check_attention_heads};
+use super::config_bounds::check_attention_dims;
 use super::recurrent_config::json_f32;
 use super::ssm::{scale, to_f32};
 use mlxcel_model_spec::falcon_h1_layout::FalconH1Layout;
@@ -133,7 +133,6 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
     let n_layers = check_layer_count(uint("num_hidden_layers", None)?)?;
     let n_q = uint("num_attention_heads", None)?;
     let n_kv = uint("num_key_value_heads", Some(n_q))?;
-    check_attention_heads("falcon_h1", n_q, n_kv)?;
     let head_dim = uint("head_dim", Some(hidden / n_q))?;
     check_attention_dims("falcon_h1", n_q, n_kv, head_dim)?;
     if !head_dim.is_multiple_of(2) {
@@ -146,9 +145,6 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
             .ok_or("falcon_h1 SSM width overflow")?,
     };
     let n_heads = uint("mamba_n_heads", Some(128))?;
-    if n_heads == 0 {
-        return Err("falcon_h1 `mamba_n_heads` must be positive".into());
-    }
     let ssm_head_dim = match get("mamba_d_head") {
         Some(Value::String(text)) if text == "auto" => d_inner / n_heads,
         Some(_) => uint("mamba_d_head", None)?,
@@ -158,9 +154,6 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
         return Err("falcon_h1 mamba_n_heads * mamba_d_head must equal mamba_d_ssm".into());
     }
     let n_groups = uint("mamba_n_groups", Some(1))?;
-    if n_groups == 0 {
-        return Err("falcon_h1 `mamba_n_groups` must be positive".into());
-    }
     let state_size = uint("mamba_d_state", Some(256))?;
     let conv_dim = n_groups
         .checked_mul(state_size)
