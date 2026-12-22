@@ -176,9 +176,11 @@ fn malformed_tables_are_refused_by_layer() {
     assert!(broken(&|t| t[1].kv_source = Some(3)).contains("layer 1 shares K/V"));
     let mut shared = base.clone();
     shared.layer_attn_table.as_mut().expect("stored table")[3].kv_source = Some(1);
-    shared
+    // A valid donor still fails closed until the graphs read it (#4234).
+    let err = shared
         .validate_layer_attn()
-        .expect("layer 1 is a valid donor");
+        .expect_err("K/V sharing is not emitted yet");
+    assert!(err.contains("#4234"), "{err}");
 }
 
 /// The superseded uniform-B graph inlines one head shape for every layer.

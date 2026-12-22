@@ -231,6 +231,13 @@ impl Config {
                          layer of the same shape that owns its K/V"
                     ));
                 }
+                // The descriptor can name a donor, but no graph reads one yet: a
+                // row with a source would still project its own K/V. Refuse it
+                // until cross-layer K/V sharing is emitted (#4234).
+                return Err(format!(
+                    "layer {li} shares K/V with layer {source}, but the OpenXLA emitter does \
+                     not emit cross-layer K/V sharing yet (#4234)"
+                ));
             }
         }
         Ok(())
