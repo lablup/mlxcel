@@ -104,6 +104,25 @@ const PHI3: &[StopToken] = &[
 ];
 const JAMBA: &[StopToken] = &[StopToken::token("<|im_end|>", 519)];
 const NEMOTRON_H: &[StopToken] = &[StopToken::token("<|im_end|>", 11)];
+/// ERNIE 4.5 declares `</s>`; its chat template closes an assistant turn with
+/// `<|end_of_sentence|>`, whose id the MLX override never reported.
+const ERNIE4_5: &[StopToken] = &[
+    StopToken::token("</s>", 2),
+    StopToken::lookup_only("<|end_of_sentence|>"),
+];
+const EXAONE4: &[StopToken] = &[StopToken::token("[|endofturn|]", 361)];
+const HUNYUAN_V1_DENSE: &[StopToken] = &[StopToken::token(
+    "<\u{ff5c}hy_place\u{2581}holder\u{2581}no\u{2581}2\u{ff5c}>",
+    120020,
+)];
+/// GLM-4 ends a turn when the next role marker starts. Id 2 is the MLX
+/// override's legacy `</s>`; no special token of the GLM-4 vocabulary has it.
+const GLM4: &[StopToken] = &[
+    StopToken::LegacyId(2),
+    StopToken::token("<|endoftext|>", 151329),
+    StopToken::token("<|user|>", 151336),
+    StopToken::token("<|observation|>", 151338),
+];
 /// ChatML families whose sidecars declare only the end-of-text token. The id
 /// of `<|im_end|>` differs across their checkpoints (100278 in StableLM 2,
 /// 10 in Falcon-Mamba instruct), so it is resolved through the tokenizer only.
@@ -124,17 +143,21 @@ pub fn family_stop_tokens(model_type: &str) -> &'static [StopToken] {
         "qwen3" | "molmo" => QWEN_ENDOFTEXT_FIRST,
         "qwen3_moe" | "qwen3_next" => QWEN_IM_END,
         "qwen2_moe" => QWEN_ENDOFTEXT,
-        "minicpm" | "minicpm3" | "internlm3" | "mixtral" => SENTENCEPIECE_EOS,
+        "minicpm" | "minicpm3" | "internlm3" | "mixtral" | "mistral" => SENTENCEPIECE_EOS,
         "seed_oss" => SEED_OSS,
         "smollm3" | "mimo" => LEGACY_ID_2,
         "exaone" => EXAONE,
         "olmo2" | "olmo3" => OLMO2,
-        "olmoe" => OLMOE,
+        "olmoe" | "olmo" => OLMOE,
         "starcoder2" => STARCODER2,
         "cohere" => COHERE,
         "phi3" => PHI3,
         "jamba" => JAMBA,
         "nemotron_h" => NEMOTRON_H,
+        "ernie4_5" => ERNIE4_5,
+        "exaone4" => EXAONE4,
+        "hunyuan_v1_dense" => HUNYUAN_V1_DENSE,
+        "glm4" => GLM4,
         "stablelm" | "falcon_mamba" => CHATML_LOOKUP_ONLY,
         _ => &[],
     }

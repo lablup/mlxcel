@@ -1111,6 +1111,7 @@ impl mlxcel_core::generate::LanguageModel for ExaOne4Wrapper {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        vec![361] // ExaOne4 EOS token: [|endofturn|]
+        // `[|endofturn|]`, from the shared stop table (#4194).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("exaone4")
     }
 }
