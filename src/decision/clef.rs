@@ -136,7 +136,8 @@ fn read_json(path: &Path) -> Result<Option<Value>> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     Ok(Some(
-        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?,
+        serde_json::from_str(&crate::models::sanitize_config_json(&text))
+            .with_context(|| format!("parsing {}", path.display()))?,
     ))
 }
 

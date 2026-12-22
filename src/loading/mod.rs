@@ -365,7 +365,12 @@ fn parse_i32_field(config: &serde_json::Value, key: &str) -> Option<i32> {
 }
 
 pub(super) fn parse_model_config<T: DeserializeOwned>(config_str: &str) -> Result<T> {
-    serde_json::from_str(config_str).map_err(|e| anyhow::anyhow!("Failed to parse config: {}", e))
+    // Published `config.json` files carry Python's bare `Infinity` / `NaN`
+    // (for example Nemotron's `time_step_limit: [0.0, Infinity]`), which
+    // strict JSON rejects. Sanitize here so every caller is tolerant; the
+    // rewrite is idempotent for callers that already sanitized (#4207).
+    let sanitized = sanitize_config_json(config_str);
+    serde_json::from_str(&sanitized).map_err(|e| anyhow::anyhow!("Failed to parse config: {}", e))
 }
 
 /// Layout-detection guard for conv weights loaded from a checkpoint.
@@ -673,6 +678,11 @@ pub fn read_eos_token_ids(model_dir: &Path) -> Vec<i32> {
     ] {
         let Ok(content) = std::fs::read_to_string(model_dir.join(file_name)) else {
             continue;
+        };
+        let content = if file_name == "config.json" {
+            sanitize_config_json(&content)
+        } else {
+            content
         };
         let Ok(config) = serde_json::from_str::<serde_json::Value>(&content) else {
             continue;

@@ -38,105 +38,65 @@ On Linux with an NVIDIA GPU, releases also ship the CUDA container image `ghcr.i
 
 ### Run a model
 
-Use an MLX SafeTensors checkpoint directory or its Hugging Face repo ID, not a GGUF file.
-Look for a matching export from [mlx-community](https://huggingface.co/mlx-community) or the model publisher.
-If you find only GGUF quantizations, start from the original SafeTensors weights and convert them with MLX-LM for supported text models. See [Choosing a checkpoint](docs/choosing-a-checkpoint.md) for an example and a memory check.
-
-`mlxcel run` resolves the model, downloads it on first use, reuses it afterward, and starts an interactive chat REPL. A bare model name resolves under `mlx-community` by default.
+Pass a model name to `mlxcel run`. It downloads the model on first use and starts an interactive chat:
 
 ```bash
-# Interactive chat.
 mlxcel run Qwen3.5-0.8B-4bit
-
-# One-shot generation, then exit.
-mlxcel run Qwen3.5-0.8B-4bit -p "Hello, world!" -n 100
-
-# With no model argument, use mlx-community/gemma-4-e2b-it-4bit.
-mlxcel run
 ```
 
-`generate`, `serve`, and `inspect` accept the same model forms through `-m`: an existing local path, a HuggingFace `owner/name` repository id, or a bare name. `MLXCEL_DEFAULT_ORG` changes the bare-name organization.
-
-Thinking-capable checkpoints may generate reasoning before the final answer. `run` and `generate` hide reasoning from terminal output by default; pass `--show-reasoning` to display it without the raw marker tokens.
-
-`run` and its chat REPL are clients of the server engine: they start the `mlxcel-server` model worker in-process (one slot, no HTTP listener) and send each turn through the same `/v1/chat/completions` request path, so `mlxcel run -p` and the server give the same output for the same request. Sampling flags map onto the server options of the same name (`--temp`, `--top-k`, `--repeat-last-n`, `--frequency-penalty`, `--dry-sequence-breaker`, `--stop`, ...); with none given, the base sampler stays greedy unless `generation_config.json` sets one. `--draft-model` (with `--draft-kind dflash|mtp` when the drafter does not say) runs speculative decoding through the server's DFlash and MTP paths. In the REPL, `/clear` starts a new conversation, `/image <path>` attaches an image to the next message, and Ctrl-C stops the reply being generated without leaving the chat (a second Ctrl-C quits). The whole conversation is re-sent every turn, so `/image` and `--image` refuse an image once the conversation would hold more than the server's per-request image cap (16 by default); `/clear` starts over.
-
-With no `-n/--max-tokens`, generation continues until EOS or the effective context limit. Pass `-n N` to set a cap.
+Add `-p` for a single reply, and `-n` to limit its length:
 
 ```bash
-mlxcel generate -m Qwen3.5-0.8B-4bit -p "Hello, world!" -n 100
-
-# Read-only memory estimate before loading.
-mlxcel inspect -m Qwen3.5-0.8B-4bit --max-tokens 32768
-
-# Emit the same estimate as machine-readable bytes for recipe builders or schedulers.
-mlxcel inspect --json -m Qwen3.5-0.8B-4bit --max-tokens 32768 | python3 -m json.tool
-
-# Abort before generation if the estimated model and KV cache do not fit.
-mlxcel generate -m Qwen3.5-0.8B-4bit -p "Hello" -n 32768 --estimate-memory
+mlxcel run Qwen3.5-0.8B-4bit -p "Hello, world!" -n 100
 ```
 
-`generate` is the raw-completion client of the same batch-native engine (`mlxcel_core::engine::DirectEngine`): no server worker or HTTP request path in between, the rendered prompt goes straight through the engine's prefill and decode, so it decodes with the same sampler, finish step and lookahead pipeline as the server's single-sequence row (`MLXCEL_FORCE_SYNC` turns the pipeline off). `--prompt-lookup` runs drafter-free speculative decoding on that engine for any model. `--draft-model` takes an MTP drafter, a DFlash drafter on a target with an offline round loop, or an ordinary smaller checkpoint that shares the target's tokenizer, which drafts from its own KV caches on the same engine loop (`--draft-kind full-model`, auto-detected); `mlxcel-server` serves the same pairing.
+A model can be a name from [mlx-community](https://huggingface.co/mlx-community), a Hugging Face `owner/name` ID or a local directory. It must be an MLX SafeTensors checkpoint, not a GGUF file; see [Choosing a checkpoint](docs/choosing-a-checkpoint.md) if you only find GGUF.
 
-`mlxcel inspect --json` prints a single JSON object with byte-exact `weights_bytes`, `kv_bytes_total`, `activation_bytes`, `backend_inflight_bytes` (ROCm builds only, else 0), `headroom_bytes`, `budget_bytes`, `total_bytes`, `fits`, input flags, and per-token FP16/INT8 KV rates when the model config exposes KV geometry. TurboQuant per-token sizing is reported as `null` until the estimator models those widths directly.
+To check whether a model fits in memory before loading it:
+
+```bash
+mlxcel inspect -m Qwen3.5-0.8B-4bit --max-tokens 32768
+```
+
+See [Running models from the command line](docs/cli.md) for chat commands, `mlxcel generate`, reasoning output, speculative decoding and JSON memory estimates.
 
 ### Start a server
 
-`mlxcel-server` and `mlxcel serve` start the same server. Their server flag surfaces are kept aligned; `mlxcel serve` additionally has the one-shot preflight flags `--estimate-memory` and `--force`.
+Start an OpenAI-compatible server with one model:
 
 ```bash
 mlxcel-server -m Qwen3.5-0.8B-4bit --port 8080
+```
 
+Then send a chat request from another terminal:
+
+```bash
 curl http://localhost:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"Qwen3.5-0.8B-4bit","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-Common deployment controls work on both server entry points:
+To serve several models, pass a directory of checkpoints instead of `-m`. Each request selects a model by name, and `--models-max` limits how many stay loaded:
 
 ```bash
-# API keys from a list or file; both sources are combined.
-mlxcel-server -m Qwen3.5-0.8B-4bit --api-key alice-key,bob-key
-mlxcel-server -m Qwen3.5-0.8B-4bit --api-key-file /etc/mlxcel/api-keys
-
-# Restrict browser CORS, or serve HTTPS.
-mlxcel-server -m Qwen3.5-0.8B-4bit \
-  --allowed-origins https://app.example.com,https://admin.example.com
-mlxcel-server -m Qwen3.5-0.8B-4bit \
-  --ssl-cert-file cert.pem --ssl-key-file key.pem
-
-# Serve below a path prefix or on a Unix domain socket.
-mlxcel-server -m Qwen3.5-0.8B-4bit --api-prefix /llama
-mlxcel-server -m Qwen3.5-0.8B-4bit --host /run/mlxcel.sock
+mlxcel-server --models-dir /srv/models --models-max 4 --port 8080
 ```
 
-Downloaded models normally live at `${MLXCEL_CACHE_DIR:-$HOME/.cache/mlxcel}/models/<owner>/<name>`. On `generate`, `run`, `inspect`, `download`, `list`, and `rm`, use `--models-dir` to override that store. On the two server entry points, the store override is `--model-store-root`; `--models-dir` now selects multi-model router discovery and cannot be combined with `-m`.
+`mlxcel serve` starts the same server. Before exposing it to a network, set up [API keys, CORS and HTTPS](docs/server-features.md#transport-and-access-control). See [Server features](docs/server-features.md) for routes, multi-model routing, LoRA adapters and context sizing.
+
+### Use the WebUI or desktop app
+
+The experimental WebUI lets you download and manage models, chat with them and monitor the server from a browser. Start it from a terminal:
 
 ```bash
-# Router mode: discover direct checkpoint subdirectories under /srv/models,
-# use the global store as another source, and keep at most four models loaded.
-mlxcel-server --models-dir /srv/models \
-  --model-store-root /var/lib/mlxcel/models --models-max 4
+mlxcel-server --webui
 ```
 
-Router management, live LoRA, native routes, runtime settings, context sizing, idle sleep, and compatibility migration details are in [Server features](docs/server-features.md).
+Open `http://127.0.0.1:8080/webui/` and sign in with the session key printed in the terminal. Choose a model and press **Run** before chatting.
 
-### Use the bundled WebUI
+The key gives full control over the server's models, so keep it private. See the [WebUI guide](docs/webui/user-guide.md) ([한국어](docs/webui/user-guide.ko.md)) to use your own model directory, run it as a service or allow remote access.
 
-`--webui` adds a browser interface to either server entry point: a model library with load, unload, download, and delete; local chat; runtime activity; and scoped settings. It is compiled into the binary and makes no external requests.
-
-```bash
-# From an interactive terminal: prints a one-time session key, then open
-# http://127.0.0.1:8080/webui/ and paste it.
-mlxcel-server --webui --models-dir ~/models/mlx
-
-# As a service, or anywhere without a terminal: use a key file.
-mkdir -p ~/.config/mlxcel
-(umask 077 && openssl rand -hex 32 > ~/.config/mlxcel/webui.key)
-mlxcel serve --webui --api-key-file ~/.config/mlxcel/webui.key --models-dir ~/models/mlx
-```
-
-The [WebUI guide](docs/webui/README.md) ([한국어](docs/webui/user-guide.ko.md)) covers keys, remote access over TLS or a reverse proxy, offline use, privacy, and troubleshooting.
+For a desktop app with a much wider range of features, use [AI:GO](https://go.backend.ai). Beyond local chat and model management, it can run a multi-model router and AI agents.
 
 ### Embed and rerank
 
@@ -227,7 +187,7 @@ mlxcel rm mlx-community/Qwen3.5-0.8B-4bit
 mlxcel rm mlx-community/Qwen3.5-0.8B-4bit --yes
 ```
 
-`mlxcel rm` deletes only from the mlxcel-managed store. A checkpoint that exists solely in the read-only HuggingFace cache is reported but not removed.
+Models are stored under `${MLXCEL_CACHE_DIR:-$HOME/.cache/mlxcel}/models/<owner>/<name>`. `mlxcel rm` deletes only from the mlxcel-managed store. A checkpoint that exists solely in the read-only HuggingFace cache is reported but not removed.
 
 ### Other CLI tools
 
@@ -282,49 +242,15 @@ A plain Linux build has no GPU feature and runs on the CPU, which is not a valid
 
 ## Performance
 
-Measured on the commits released as v0.7.0 against same-host, same-day runs of `mlx-lm` 0.31.3 and `mlx-vlm` 0.6.17. Text is the 2026-09-06 sweeps at a fixed pp512/tg128 shape; VLM is the 2026-09-09 sweeps, where both the runtime and the reference were re-measured in one pass; `qwen3-vl-reranker-2b` is excluded from the VLM rows because a reranker driven through a generation harness is not measuring the VLM path. These are medians over a roster, not guarantees for an individual checkpoint.
+On an M5 Max, mlxcel decodes text at about the same speed as `mlx-lm` and runs vision-language models slightly faster than `mlx-vlm`. The table shows the median across checkpoints, where 100% means equal speed.
 
-| Workload | Host | Reference | Result |
-|----------|------|-----------|-------:|
-| Text decode, 60 pairs | M5 Max 128 GB | `mlx-lm` | **99% median** (quartiles 99 / 101) |
-| Text decode, 110 pairs | M1 Ultra | `mlx-lm` | **100% median** (quartiles 99 / 105) |
-| Text prefill, 60 pairs | M5 Max 128 GB | `mlx-lm` median | **1.09x** |
-| Text prefill, 110 pairs | M1 Ultra | `mlx-lm` median | **0.94x** |
-| VLM decode, 47 pairs | M5 Max 128 GB | `mlx-vlm` | **105% median** (quartiles 101 / 113, none below 90%) |
-| VLM decode, 47 pairs | M1 Ultra | `mlx-vlm` | **108% median** (quartiles 101 / 124, none below 90%) |
+| Workload | Compared with | mlxcel speed |
+|---|---|--:|
+| Text decode | `mlx-lm` | 99% |
+| Text prefill | `mlx-lm` | 109% |
+| VLM decode | `mlx-vlm` | 105% |
 
-Two of these numbers replace larger ones and the reason is the measurement condition rather than a regression. The 2026-05-19 campaign on mlxcel 0.0.28 reported text prefill at 2.78x on M5 Max and 1.79x on M1 Ultra. Those ran on a short natural prompt whose token count differed between the two runtimes, and `prefill_tok_s` is prompt tokens divided by prefill time, so a difference in tokenization lands directly in the ratio. At a synthetic 512-token prompt that both runtimes receive identically, prefill is close to parity. The older figures should not be quoted for the current release.
-
-Named checkpoints, M5 Max, mlxcel against the same-day reference. Text rows are `mlx-lm` 0.31.3, VLM rows are `mlx-vlm` 0.6.17:
-
-| Checkpoint | Harness | mlxcel | Reference | Result |
-|---|---|--:|--:|--:|
-| `qwen3-30b-a3b-4bit` | text | 166.55 | 143.81 | **116%** |
-| `qwen3-next-80b-a3b-instruct-4bit` | text | 121.49 | 106.04 | **115%** |
-| `qwen3-vl-30b-a3b-instruct-4bit` | text | 169.55 | 145.32 | **117%** |
-| `gemma-4-26b-a4b-it-qat-4bit` | VLM | 141.01 | 124.70 | **113%** |
-| `gemma-4-26b-a4b-it-qat-4bit` | text | 138.51 | 128.47 | **108%** |
-| `qwen3.5-35b-a3b-4bit` | text | 163.75 | 152.72 | **107%** |
-| `qwen3.6-35b-a3b-4bit` | text | 157.11 | 148.14 | **106%** |
-| `gemma-4-e2b-it-qat-4bit` | VLM | 172.66 | 165.16 | **105%** |
-| `gpt-oss-20b-mxfp4-q4` | text | 168.92 | 164.72 | **103%** |
-| `gpt-oss-120b-4bit` | text | 113.56 | 110.82 | **102%** |
-| `qwen3.8-27b-4bit` | text | 33.61 | 33.75 | **100%** |
-| `meta-llama-3.1-8b-instruct-4bit` | text | 114.68 | 114.52 | **100%** |
-| `qwen2.5-7b-instruct-4bit` | text | 123.70 | 123.65 | **100%** |
-| `mixtral-8x7b-instruct-v0.1-4bit` | text | 65.82 | 65.85 | **100%** |
-
-The split in that table is architectural rather than arbitrary. Across the whole M5 Max text roster, mixture-of-experts checkpoints run at a median 106% of `mlx-lm` (19 pairs, quartiles 100 and 108) while dense ones sit at 100% (69 pairs, quartiles 99 and 100). Every checkpoint above 105% in the table is MoE, and every dense entry is at parity, including `qwen3.8-27b-4bit`, `mixtral-8x7b` and the dense Gemma 4 QAT variants. Gemma 4 QAT splits along the same line rather than along quantization: the 26B A4B mixture reads 108% on text and 113% on VLM, while the dense E2B, E4B and 31B QAT checkpoints read 100%, 100% and 99%. Read a dense model's row as "no reason to switch runtimes for speed" and an MoE model's as the case where mlxcel's expert dispatch is worth something.
-
-The VLM figures also moved between mlxcel releases, and unevenly. Re-sweeping that table at one commit left the median row unchanged at 1.00x against its previous reading, with 9 of 71 rows moving more than 10%: `mistral-small-4-119b-2603-4bit` 5.30x, `moondream2` 4.19x, `qwen3-vl-30b-a3b` 2.61x, `qwen3-omni-30b-a3b` 2.57x, then five between 1.16x and 1.46x. The gains come from dtype fixes that reach specific paths, so the aggregate moved from 98% to 105% while most individual rows stayed where they were. Read the per-model tables rather than the median if a particular checkpoint matters.
-
-GB10 has no same-host `mlx-lm` reference, so its record is version-over-version. The 0.8.1 sweep (text on 2026-11-03, VLM on 2026-11-04, pp512/tg128) paired 111 text checkpoints with the 0.4.0-rc.1 record at a **1.026 median decode ratio**, with the 10th percentile at 0.928 and the 90th at 1.364. The 52 VLM pairs read **1.081 median** and 1.012 at the 10th percentile, with no row below the previous record. Prefill is not comparable across those two sweeps because the harness moved to the 512-token synthetic prompt. The same pass fixed and re-measured the three checkpoints that had started failing: the BitNet pair now reads 845.05 and 843.60 tok/s prefill at 140.08 and 191.67 tok/s decode, and DiffusionGemma runs its model-owned diffusion loop at 797.61 prefill and 6.86 decode tok/s. It also added the first embedding and rerank ladder on this host (102 cells, no failures; 9 of 11 text embedders faster than their 2026-08-26 cells) and the image generation ladder (21 text-to-image checkpoints plus 3 edit-only; 4.61 s/image median for generation at 512x512 and 8 steps, 1.83 s fastest).
-
-Per-host sweeps are more current than the combined report. M5 Max and M1 Ultra are both measured on the v0.7.0 commits (2026-09-06 through 2026-09-09) at the same MLX pin and the same pp512/tg128 shape, so cross-host ratios between those two are taken on one version. The per-host records label those runs `0.7.0-beta.1`, which is the crate version string the tree carried until the release commit. GB10 is measured at 0.8.1 on the same pp512/tg128 shape, so a ratio between GB10 and either Apple Silicon host still mixes versions; within GB10, the decode deltas above are version-over-version. Coverage differs by host rather than version: M5 Max carries text, VLM, speculative decoding, batched serving and the embedding and rerank ladder, M1 Ultra carries text, VLM, speculative decoding and embeddings, and GB10 carries text, VLM, embeddings and rerank, and image generation and editing. Focused reports cover paged attention, MoE, KV compression, embeddings, and speculative decoding. Read [Benchmark results](docs/benchmark_results/model_tests.md), the [benchmark report](docs/benchmark_results/benchmark-report.md), and the [methodology](docs/benchmarks.md) before comparing hosts or planning capacity.
-
-MTP performance depends on the target/drafter pair, prompt, verify width, and hardware generation. With the v0.6.0 exactness policy, Gemma 4 12B plus its 4-bit assistant measured 93.2 tok/s against 43.8 tok/s classic decode on M5 Max (**2.13x**, greedy output byte-identical). The faster inexact kernel measured 120.4 tok/s but is not the default. How much that is worth depends heavily on the prompt: on the same host and release, the `speculative_bench --sweep` default 14-token prompt measures the same pairing at 70.9 tok/s against a 45.3 tok/s baseline (**1.57x** at K=4, 35.0% acceptance), against the 2.13x above on a code prompt. The runtime measures exactness and profitability instead of treating either speedup as universal; see [Speculative-decoding acceptance](docs/speculative-acceptance.md), [MTP policy API](docs/mtp-policy-api.md), and the benchmark records under `docs/benchmark_results/`.
-
-Re-run the supplied harnesses on the target checkpoint, prompt shape, context length, and hardware before treating any published number as a deployment expectation.
+These figures were measured on v0.7.0 in September 2026; an update for newer versions is planned. See the [per-model results](docs/benchmark_results/model_tests.md) for details and other hardware, and the [methodology](docs/benchmarks.md) to benchmark your own workload.
 
 ## Supported models
 
@@ -352,10 +278,6 @@ with mlxcel.LLM("mlx-community/Qwen3-4B-4bit") as llm:
 
 Install with `pip install ./python`. See [Python client](docs/python-client.md) for managed and connect modes, async use, streaming, structured output, and troubleshooting.
 
-## Optional GUI
-
-`mlxcel-server --webui` serves the bundled browser WebUI described in [docs/webui](docs/webui/README.md). `mlxcel-server` can also be used directly through HTTP clients, and [Backend.AI Go](https://go.backend.ai) is available as a companion desktop UI for local chat, model management, and multi-model routing.
-
 ## Documentation
 
 - [Server features and route map](docs/server-features.md)
@@ -364,6 +286,7 @@ Install with `pip install ./python`. See [Python client](docs/python-client.md) 
 - [Installation and build prerequisites](docs/installation.md)
 - [Running mlxcel in Docker](docs/docker.md) and [on Kubernetes](docs/kubernetes.md)
 - [Environment variables](docs/environment-variables.md)
+- [Running models from the command line](docs/cli.md)
 - [Supported models](docs/supported-models.md)
 - [Architecture overview](docs/architecture.md)
 - [Continuous batching and disaggregated serving](docs/CONTINUOUS_BATCHING.md)

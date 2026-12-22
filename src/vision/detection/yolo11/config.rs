@@ -57,7 +57,7 @@ impl Default for Yolo11Config {
 
 impl Yolo11Config {
     pub fn from_json_str(json: &str) -> Result<Self, String> {
-        let config: Self = serde_json::from_str(json)
+        let config: Self = serde_json::from_str(&crate::models::sanitize_config_json(json))
             .map_err(|error| format!("YOLO11 config parse error: {error}"))?;
         config.validate()?;
         Ok(config)

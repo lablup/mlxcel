@@ -1206,6 +1206,7 @@ pub(crate) fn resolved_tokenizer_json_path(model_path: &Path) -> std::path::Path
 pub(crate) fn read_config_model_type(model_path: &Path) -> Option<String> {
     let config_path = model_path.join("config.json");
     let content = std::fs::read_to_string(config_path).ok()?;
+    let content = crate::models::sanitize_config_json(&content);
     let config = serde_json::from_str::<serde_json::Value>(&content).ok()?;
     config
         .get("model_type")

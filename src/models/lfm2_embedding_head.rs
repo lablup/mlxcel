@@ -264,6 +264,7 @@ pub(super) fn validate_projection(
         if path.is_file() {
             let raw = std::fs::read_to_string(&path)
                 .with_context(|| format!("failed to read {}", path.display()))?;
+            let raw = crate::models::sanitize_config_json(&raw);
             let dense: DenseConfig = serde_json::from_str(&raw)
                 .with_context(|| format!("failed to parse {}", path.display()))?;
             check_dense_config(&dense, &path, out_features, in_features)?;

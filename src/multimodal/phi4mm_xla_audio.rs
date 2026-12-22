@@ -42,6 +42,7 @@ pub fn load_phi4mm_audio_policy(
 ) -> Result<crate::audio::AudioFamilyPolicy, String> {
     let config_text = std::fs::read_to_string(model_path.join("config.json"))
         .map_err(|error| format!("read Phi4MM config.json: {error}"))?;
+    let config_text = crate::models::sanitize_config_json(&config_text);
     let config: serde_json::Value = serde_json::from_str(&config_text)
         .map_err(|error| format!("parse Phi4MM config.json: {error}"))?;
     let preprocessor_path = model_path.join("preprocessor_config.json");

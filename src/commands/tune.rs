@@ -354,6 +354,7 @@ fn load_head_geometry(model: &Path, fallback: HeadGeometry) -> Result<HeadGeomet
     let path = model.join("config.json");
     let raw =
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let raw = mlxcel::models::sanitize_config_json(&raw);
     let config: serde_json::Value =
         serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
     // VLM checkpoints nest the language model's geometry.

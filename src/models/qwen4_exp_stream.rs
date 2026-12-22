@@ -400,7 +400,12 @@ pub fn expert_stream_stats_line() -> Option<String> {
 fn checkpoint_declares_fp8(model_dir: &Path) -> bool {
     std::fs::read(model_dir.join("config.json"))
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|bytes| {
+            serde_json::from_slice::<serde_json::Value>(&crate::models::sanitize_config_json_bytes(
+                &bytes,
+            ))
+            .ok()
+        })
         .is_some_and(|config| super::fp8::declares_fp8(&config))
 }
 
@@ -446,7 +451,10 @@ pub fn stream_geometry(config: &serde_json::Value) -> Option<(usize, usize)> {
 /// usual whole-checkpoint figure.
 pub fn preflight_resident_bytes(model_dir: &Path) -> Option<u64> {
     let config: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(model_dir.join("config.json")).ok()?).ok()?;
+        serde_json::from_slice(&crate::models::sanitize_config_json_bytes(
+            &std::fs::read(model_dir.join("config.json")).ok()?,
+        ))
+        .ok()?;
     let (layers, num_experts) = stream_geometry(&config)?;
     let request = StreamRequest::parse(std::env::var(EXPERT_STREAM_ENV).ok().as_deref()).ok()?;
     if load_surgery_active() {

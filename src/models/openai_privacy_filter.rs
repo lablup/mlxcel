@@ -143,7 +143,7 @@ mlxcel_core::impl_rope_lifting_deserialize!(PrivacyFilterArgs);
 impl PrivacyFilterArgs {
     /// Parse and validate a `config.json` body.
     pub fn from_json(config: &str) -> Result<Self, String> {
-        let args: Self = serde_json::from_str(config)
+        let args: Self = serde_json::from_str(&crate::models::sanitize_config_json(config))
             .map_err(|e| format!("Failed to parse openai_privacy_filter config.json: {e}"))?;
         args.validate()?;
         Ok(args)

@@ -40,11 +40,13 @@ impl InklingMtpConfig {
             path: config_path.display().to_string(),
             source,
         })?;
-        let raw: Value =
-            serde_json::from_slice(&bytes).map_err(|source| DrafterError::ConfigParse {
-                path: config_path.display().to_string(),
-                source,
-            })?;
+        let raw: Value = serde_json::from_slice(
+            &mlxcel_model_spec::config::sanitize_config_json_bytes(&bytes),
+        )
+        .map_err(|source| DrafterError::ConfigParse {
+            path: config_path.display().to_string(),
+            source,
+        })?;
         Self::from_value(raw).map_err(DrafterError::Config)
     }
 

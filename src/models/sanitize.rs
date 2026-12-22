@@ -3314,7 +3314,7 @@ where
 
 /// Sanitize config JSON string by replacing non-standard JSON values. Shared
 /// with the OpenXLA path through the backend-neutral spec crate (#4203).
-pub use mlxcel_model_spec::config::sanitize_config_json;
+pub use mlxcel_model_spec::config::{sanitize_config_json, sanitize_config_json_bytes};
 
 #[cfg(test)]
 mod tests {

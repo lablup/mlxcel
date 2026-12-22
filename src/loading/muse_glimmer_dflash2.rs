@@ -57,6 +57,7 @@ fn read_config(path: &Path) -> Result<Value, DrafterError> {
         path: config_path.display().to_string(),
         source: std::io::Error::other(e),
     })?;
+    let text = crate::models::sanitize_config_json(&text);
     serde_json::from_str(&text).map_err(|source| DrafterError::ConfigParse {
         path: config_path.display().to_string(),
         source,

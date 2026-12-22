@@ -25,8 +25,9 @@ use anyhow::{Context, Result, bail};
 
 use super::serialize::CACHE_FORMAT_VERSION;
 use super::types::{
-    CACHE_FORMAT_VERSION_V1, CacheIngestLimits, CacheType, ExpectedBlockGeometry, RawTensorData,
-    SerializableCacheState, SerializableSequenceBackend, validate_raw_tensor,
+    CACHE_FORMAT_VERSION_V1, CACHE_FORMAT_VERSION_V2, CACHE_FORMAT_VERSION_V3, CacheIngestLimits,
+    CacheType, ExpectedBlockGeometry, RawTensorData, SerializableCacheState,
+    SerializableSequenceBackend, validate_raw_tensor,
 };
 
 /// Deserialize a `SerializableCacheState` from the binary wire format, applying
@@ -53,8 +54,10 @@ pub fn deserialize_cache_state_with_limits(
     decode_cache_frame(buf, limits, false)
 }
 
-/// Negotiated transfers require the complete v2 frame, including exactly one
-/// presence flag per layer. Legacy readers only consumed the JSON prefix.
+/// Negotiated transfers require the complete frame of the current version,
+/// including exactly one presence flag per layer. Legacy readers only consumed
+/// the JSON prefix of a version 1 or 2 frame; a version 3 frame's tensors
+/// follow its flags, so every reader of one checks it to its last byte.
 pub(crate) fn decode_cache_frame(
     buf: &[u8],
     limits: &CacheIngestLimits,
@@ -75,9 +78,12 @@ pub(crate) fn decode_cache_frame(
     }
 
     let version = buf[0];
-    if version != CACHE_FORMAT_VERSION_V1 && version != CACHE_FORMAT_VERSION {
+    if !matches!(
+        version,
+        CACHE_FORMAT_VERSION_V1 | CACHE_FORMAT_VERSION_V2 | CACHE_FORMAT_VERSION_V3
+    ) {
         bail!(
-            "unsupported cache format version: {version} (expected {CACHE_FORMAT_VERSION_V1} or {CACHE_FORMAT_VERSION})"
+            "unsupported cache format version: {version} (expected {CACHE_FORMAT_VERSION_V1} to {CACHE_FORMAT_VERSION})"
         );
     }
 
@@ -103,8 +109,33 @@ pub(crate) fn decode_cache_frame(
         );
     }
 
-    let state: SerializableCacheState = serde_json::from_slice(&buf[10..metadata_end])
+    let mut state: SerializableCacheState = serde_json::from_slice(&buf[10..metadata_end])
         .context("failed to deserialize cache state JSON")?;
+
+    // Version 3 carries the tensors' bytes after the presence flags; the JSON
+    // of the older versions already held them.
+    if version == CACHE_FORMAT_VERSION_V3 {
+        let mut rest = buf
+            .get(metadata_end + num_layers..)
+            .context("buffer too short for the layer presence flags")?;
+        let count =
+            u32::from_le_bytes(take(&mut rest, 4, "the tensor count")?.try_into()?) as usize;
+        let expected = state.tensors().count();
+        if count != expected {
+            bail!("tensor count mismatch: frame carries {count}, metadata names {expected}");
+        }
+        for tensor in state.tensors_mut() {
+            if !tensor.data.is_empty() {
+                bail!("a version 3 frame carries tensor bytes inside its metadata");
+            }
+            let len = u64::from_le_bytes(take(&mut rest, 8, "a tensor's length")?.try_into()?);
+            let len = usize::try_from(len).context("a tensor's length exceeds this host's")?;
+            tensor.data = take(&mut rest, len, "a tensor's bytes")?.to_vec();
+        }
+        if !rest.is_empty() {
+            bail!("{} bytes follow the last tensor of the frame", rest.len());
+        }
+    }
 
     // Validate consistency
     if state.entries.len() != num_layers {
@@ -129,7 +160,13 @@ pub(crate) fn decode_cache_frame(
             .entries
             .iter()
             .map(|entry| u8::from(entry.keys.is_some() && entry.values.is_some()));
-        if !buf[metadata_end..].iter().copied().eq(flags) {
+        // The tensors after a version 3 frame's flags were checked above.
+        let written = if version == CACHE_FORMAT_VERSION_V3 {
+            buf.get(metadata_end..metadata_end + num_layers)
+        } else {
+            buf.get(metadata_end..)
+        };
+        if !written.is_some_and(|written| written.iter().copied().eq(flags)) {
             bail!("missing or inconsistent cache layer flags");
         }
     }
@@ -140,10 +177,23 @@ pub(crate) fn decode_cache_frame(
             .context("invalid paged sequence state in cache payload")?;
     }
 
-    // Tensor data is embedded in the JSON via RawTensorData.
+    // Each tensor's bytes are now in its RawTensorData, whichever version carried them.
     // Validation of individual tensors happens in reconstruct_mlx_array().
 
     Ok(state)
+}
+
+/// The next `bytes` bytes of `rest`, which then starts after them.
+fn take<'a>(rest: &mut &'a [u8], bytes: usize, what: &str) -> Result<&'a [u8]> {
+    if rest.len() < bytes {
+        bail!(
+            "buffer too short for {what}: need {bytes} bytes, got {}",
+            rest.len()
+        );
+    }
+    let (head, tail) = rest.split_at(bytes);
+    *rest = tail;
+    Ok(head)
 }
 
 /// Reconstruct a `RawTensorData` into a live `UniquePtr<MlxArray>`.

@@ -2,6 +2,32 @@
 
 Thank you for your interest in contributing to mlxcel! This document covers the basics for getting started. The deeper working contract lives in the `docs/` directory: [`docs/architecture.md`](docs/architecture.md) for the runtime and module map, [`docs/code-guidelines.md`](docs/code-guidelines.md) for the shared-function conventions and the file-size and module-split thresholds, and [`docs/adding-models.md`](docs/adding-models.md) for the model-porting checklist.
 
+## Your first change on Apple Silicon
+
+Five steps from clone to pull request. You need the [Apple Silicon prerequisites](docs/installation.md#macos-on-apple-silicon) first: Rust, the Xcode Command Line Tools, CMake and the Metal toolchain component (`xcodebuild -downloadComponent MetalToolchain`).
+
+1. **Clone your fork.** Fork the repository on GitHub, then clone the fork and cut a branch off `main`:
+   ```bash
+   git clone https://github.com/<your-user>/mlxcel.git && cd mlxcel
+   git checkout -b docs/short-description
+   ```
+2. **Build** the release binaries with the Metal and Accelerate features:
+   ```bash
+   cargo build --release --features metal,accelerate
+   ```
+3. **Run one fast test.** The first run compiles the test binaries, MLX included, which takes several minutes; repeating the same filter afterwards takes seconds:
+   ```bash
+   make test-fast FILTER=server::chat_request
+   ```
+4. **Pick a starter issue**: an open issue labelled [`good first issue`](https://github.com/lablup/mlxcel/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22), or a small fix you already ran into. Comment on the issue so nobody duplicates the work. Make the change and re-run the test filter that covers it.
+5. **Open a pull request.** Check formatting, commit, push to your fork, and open a PR against `main` with a summary, your test plan and the issue link:
+   ```bash
+   cargo fmt --all -- --check
+   git push -u origin docs/short-description
+   ```
+
+`make test-fast` is for the edit-test loop, not the merge gate. Before you push a code change, run the full gates in [Submitting pull requests](#submitting-pull-requests). If the build fails, [Troubleshooting](docs/installation.md#troubleshooting) lists the common errors by message.
+
 ## Quick links
 
 | You want to... | Read |
