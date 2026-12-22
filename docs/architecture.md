@@ -11,7 +11,9 @@ focused modules.
 src/
 ├── main.rs                      # `mlxcel` CLI schema and subcommand routing
 ├── bin/mlx_server.rs            # standalone `mlxcel-server` binary
+├── cli/                         # shared CLI flag groups
 ├── commands/                    # CLI subcommand handlers
+├── downloader/                  # Hugging Face downloader and local model store
 ├── execution/                   # runtime/device and sampling helpers
 ├── model_metadata.rs            # model-kind and loading-policy descriptors
 ├── backend/                     # ComputeBackend seam: which engine executes forward()
@@ -20,14 +22,24 @@ src/
 ├── loaded_model_capabilities.rs # multimodal capability routing
 ├── models/                      # text model implementations and detection
 ├── multimodal/                  # shared multimodal prompt/runtime helpers
-├── vision/                      # vision encoders, processors, connectors
-├── audio/                       # audio encoder support
+├── vision/                      # vision encoders, processors, connectors, dense prediction
+├── audio/                       # audio encoder, STT/TTS, and realtime codec support
+├── embeddings/                  # embedding models, pooling, and micro-batching
+├── rerank/                      # cross-encoder, generative, and late-interaction rerankers
+├── decision/                    # typed decision models (`mlxcel decide`, `/v1/decisions`)
+├── token_classification/        # BIO/BIOES token tagging and span extraction
+├── imagegen/                    # diffusion image generation and editing
+├── musicgen/                    # ACE-Music generation pipeline
+├── diffusion/                   # block-diffusion text generation
 ├── server/                      # HTTP server, request translation, scheduler
-├── distributed/                 # TP/PP/DI config, transports, registries
+├── webui/                       # bundled administrative WebUI assets and routes
+├── distributed/                 # TP/PP/DI config, transports, external prefix, registries
 ├── tokenizer/                   # tokenizer loading helpers
 ├── lora/                        # LoRA adapter loading
 ├── lib/mlxcel-core/             # MLX C++ FFI crate and low-level generation primitives
+├── lib/mlxcel-mlx-pin/          # MLX-pin parser unit-test leaf crate
 ├── lib/mlxcel-model-spec/       # backend-neutral model facts shared by MLX and OpenXLA
+├── lib/mlxcel-surgery/          # load-time weight surgery (`--surgery`, default-on)
 ├── lib/mlxcel-xla/              # OpenXLA / IREE backend (default-off `xla-backend`)
 └── lib/mlxcelverse/             # mlxcelverse: MLX build, per-backend overlays, fused kernels
 ```

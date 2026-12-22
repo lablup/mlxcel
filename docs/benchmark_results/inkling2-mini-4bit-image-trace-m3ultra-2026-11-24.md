@@ -8,7 +8,7 @@ Teacher-forced traces of `mlx-community/Inkling-2-Mini-4bit` (9c0e2960) against 
 |---|---|
 | Host | Apple M3 Ultra, 512 GB, macOS, shared with other jobs; every run under the GPU lock |
 | mlxcel | `cargo build --profile test-fast --features metal,accelerate --bin mlxcel --example logit_trace` on `fd879f20` plus this PR |
-| Reference | mlx-vlm 466069f5 (`uv run --python 3.12 --with-editable references/mlx-vlm`), remapped export in a temporary directory |
+| Reference | [Neywa-Labs/mlx-vlm](https://github.com/Neywa-Labs/mlx-vlm) at `466069f5` (`uv run --python 3.12 --with-editable <mlx-vlm-checkout>`), remapped export in a temporary directory |
 | Compare | `scripts/compare_logit_traces.py REF.tsv MLXCEL.tsv --decided 2` |
 
 ## Image trace

@@ -780,6 +780,7 @@ impl BatchScheduler {
             )
         {
             let dflash2 = self.speculative_drafter_slot.is_dflash2_drafter();
+            let started = std::time::Instant::now();
             let _ = crate::server::batch::speculative_burst::dflash_target_exactness_allows(
                 self.engine.model(),
                 *block_size as usize,
@@ -792,6 +793,11 @@ impl BatchScheduler {
                     *block_size,
                 );
             }
+            crate::server::batch::dflash_batched_width::release_probe_chains(self.engine.model());
+            tracing::info!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "DFlash exactness warm finished"
+            );
         }
         // Prompt lookup on Qwen3.8-Flash-Next (#2880) rewinds the model's
         // own state, so its verify block must be byte-identical to the chain

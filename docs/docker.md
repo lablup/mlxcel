@@ -47,7 +47,7 @@ The base follows the release runners that build each binary:
 # Server on loopback, model downloaded into the /models volume on first start.
 docker run -d --name mlxcel --gpus all -p 127.0.0.1:8080:8080 --stop-timeout 45 \
   -v mlxcel-models:/models -v mlxcel-cache:/cache \
-  ghcr.io/lablup/mlxcel:vX.Y.Z-cuda13 -m mlx-community/Qwen3-4B-4bit
+  ghcr.io/lablup/mlxcel:vX.Y.Z-cuda13 -m mlx-community/gemma-4-E2B-it-qat-4bit
 
 curl http://127.0.0.1:8080/health
 curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
@@ -56,7 +56,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 # The CLI from the same image.
 docker run --rm --gpus all -v mlxcel-models:/models -v mlxcel-cache:/cache \
   --entrypoint mlxcel ghcr.io/lablup/mlxcel:vX.Y.Z-cuda13 \
-  generate -m mlx-community/Qwen3-4B-4bit -p Hello -n 20
+  generate -m mlx-community/gemma-4-E2B-it-qat-4bit -p Hello -n 20
 ```
 
 The entrypoint is `mlxcel-server`, so arguments after the image name are server flags; `--entrypoint mlxcel` runs the CLI instead. Flags and the `LLAMA_ARG_*` variables follow `llama-server`; see [server features](server-features.md) and [environment variables](environment-variables.md).
@@ -65,10 +65,10 @@ To fetch the model once and then start without network access, which is what the
 
 ```bash
 docker run --rm --gpus all -v mlxcel-models:/models -v mlxcel-cache:/cache \
-  ghcr.io/lablup/mlxcel:vX.Y.Z-cuda13 download mlx-community/Qwen3-4B-4bit --models-dir /models
+  ghcr.io/lablup/mlxcel:vX.Y.Z-cuda13 download mlx-community/gemma-4-E2B-it-qat-4bit --models-dir /models
 docker run -d --name mlxcel --gpus all -p 127.0.0.1:8080:8080 --stop-timeout 45 \
   -v mlxcel-models:/models -v mlxcel-cache:/cache \
-  ghcr.io/lablup/mlxcel:vX.Y.Z-cuda13 -m mlx-community/Qwen3-4B-4bit --offline
+  ghcr.io/lablup/mlxcel:vX.Y.Z-cuda13 -m mlx-community/gemma-4-E2B-it-qat-4bit --offline
 ```
 
 ## Environment
@@ -149,7 +149,7 @@ The server has no API key by default, and the image listens on `0.0.0.0` inside 
 docker run -d --gpus all -p 8080:8080 --stop-timeout 45 \
   -v mlxcel-models:/models -v mlxcel-cache:/cache \
   -v /srv/mlxcel/api-key:/run/secrets/api-key:ro \
-  ghcr.io/lablup/mlxcel:vX.Y.Z-cuda13 -m mlx-community/Qwen3-4B-4bit --api-key-file /run/secrets/api-key
+  ghcr.io/lablup/mlxcel:vX.Y.Z-cuda13 -m mlx-community/gemma-4-E2B-it-qat-4bit --api-key-file /run/secrets/api-key
 
 curl http://HOST:8080/v1/models -H "Authorization: Bearer $(cat /srv/mlxcel/api-key)"
 ```

@@ -22,7 +22,7 @@ Automatic caps are 64 rows and 16,384 padded tokens. Setting `MLXCEL_MAX_BATCH_P
 
 ## Release results
 
-[Raw bursts](../benchmarks/rocm_3983_gfx1151.jsonl) include ordered output IDs and the scheduler's batched prefill log entries as pairs of row count and padded width. Equal prompts total 4,096 real tokens. Uneven prompts alternate 512 and 256 for 3,072 real tokens. A single 8 × 512 batch or two 4 × 512 batches both process 4,096 padded tokens. Empty traces indicate no logged batched step. Individual forwards are outside that counter.
+[Raw bursts](../../benchmarks/rocm_3983_gfx1151.jsonl) include ordered output IDs and the scheduler's batched prefill log entries as pairs of row count and padded width. Equal prompts total 4,096 real tokens. Uneven prompts alternate 512 and 256 for 3,072 real tokens. A single 8 × 512 batch or two 4 × 512 batches both process 4,096 padded tokens. Empty traces indicate no logged batched step. Individual forwards are outside that counter.
 
 Output throughput includes prefill and up to one 5 ms polling interval. The table shows medians across bursts and the full throughput range. Nearest-rank p95 TTFT is the slowest of eight clients. Max TPOT measures the slowest stream's mean time per token after the first, so individual decode stalls can be longer. Peak memory is the highest sampled device-wide VRAM reading at 5 ms intervals, including allocations retained by the server between cases.
 
@@ -66,7 +66,7 @@ cat "$d/extended/raw.jsonl" "$d/outlier/raw.jsonl" > "$d/controls.jsonl"
 python3 scripts/bench_rocm_cohorts.py --report "$d/controls.jsonl"
 ```
 
-[Raw controls](../benchmarks/rocm_3983_gfx1151_controls.jsonl) record only the default and off arms for this wider matrix.
+[Raw controls](../../benchmarks/rocm_3983_gfx1151_controls.jsonl) record only the default and off arms for this wider matrix.
 
 | c | Input | Arm | Bursts | Output tok/s (range) | p95 TTFT ms | Peak GiB | Max TPOT ms | Changed streams vs default |
 |---:|---|---|---:|---:|---:|---:|---:|---:|
