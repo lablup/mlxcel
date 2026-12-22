@@ -21,7 +21,8 @@ describe('Models catalog loading slot', () => {
     act(() => root.render(<ModelsLibrary locale={locale} />));
     const table = host.querySelector('[data-testid="models-table"]');
     if (!table) throw new Error('Missing models table');
-    const statuses = [...table.querySelectorAll('[role="status"], [aria-live]')];
+    // Astryx 0.7.26 gives every Button an empty polite region for its loading announcement; an empty region announces nothing, so count only the ones with text.
+    const statuses = [...table.querySelectorAll('[role="status"], [aria-live]')].filter((status) => status.textContent?.trim());
     expect(statuses).toHaveLength(1);
     expect(statuses[0].textContent?.trim()).toBe(t(locale, 'models.library.waiting'));
     expect(statuses[0].closest('[aria-hidden="true"], [hidden], .sr-only')).toBeNull();

@@ -622,8 +622,8 @@ impl LanguageModel for StarCoder2Model {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        // StarCoder2 EOS token
-        vec![0] // <|endoftext|>
+        // The family stop table lives in the shared spec crate (#4190).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("starcoder2")
     }
 
     fn forward_batched(

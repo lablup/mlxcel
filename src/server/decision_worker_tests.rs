@@ -295,3 +295,122 @@ fn a_timed_out_request_is_skipped_and_temp_files_outlive_the_prediction() {
         "the worker removes the temp dir after the prediction"
     );
 }
+
+static CACHE_CLEARS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn count_cache_clear() {
+    CACHE_CLEARS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The worker releases the MLX buffer cache once per answered request, as the
+/// embedding and rerank workers do (#3209).
+#[test]
+fn the_worker_clears_the_buffer_cache_after_every_answered_request() {
+    use std::sync::atomic::Ordering;
+    let provider = DecisionWorkerProvider::from_loader_with_after_command(
+        "stub".into(),
+        4,
+        Duration::from_secs(30),
+        || Ok(stub_loaded_decision_model()),
+        count_cache_clear,
+    )
+    .expect("worker spawns");
+    assert_eq!(CACHE_CLEARS.load(Ordering::SeqCst), 0);
+    for expected in 1..=3 {
+        provider
+            .predict(
+                Some(json!("yes please")),
+                bool_question(),
+                DecisionMedia::default(),
+                Vec::new(),
+            )
+            .expect("predicts");
+        // The hook runs after the reply is sent; shutdown joins the thread.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while CACHE_CLEARS.load(Ordering::SeqCst) < expected && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(CACHE_CLEARS.load(Ordering::SeqCst), expected);
+    }
+    provider
+        .shutdown_and_wait(Duration::from_secs(5))
+        .expect("worker exits");
+}
+
+/// A model that polls the cancellation flag like a many-forward scorer.
+struct PollingModel {
+    saw_cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl DecisionModel for PollingModel {
+    fn decision_types(&self) -> &[QuestionKind] {
+        &[QuestionKind::Bool]
+    }
+
+    fn decision_media(&self) -> &[MediaKind] {
+        &[]
+    }
+
+    fn predict(
+        &mut self,
+        _state: Option<&Value>,
+        _questions: &[(String, Question)],
+        _media: DecisionMedia,
+    ) -> Result<DecisionResult, DecisionError> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if crate::decision::cancellation_requested() {
+                self.saw_cancel
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                return Err(DecisionError::Internal("cancelled".into()));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err(DecisionError::Internal("never cancelled".into()))
+    }
+}
+
+/// A caller that timed out stops the in-flight prediction at its next poll.
+#[test]
+fn a_timed_out_request_cancels_the_running_prediction() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let saw_cancel = Arc::new(AtomicBool::new(false));
+    let observed = Arc::clone(&saw_cancel);
+    let provider = DecisionWorkerProvider::from_loader(
+        "polling".into(),
+        4,
+        Duration::from_millis(100),
+        move || {
+            Ok(LoadedDecisionModel {
+                model: Box::new(PollingModel {
+                    saw_cancel: observed,
+                }),
+                kind: DecisionKind::Stub,
+                model_type: "polling".into(),
+            })
+        },
+    )
+    .expect("worker spawns");
+    let result = provider.predict(
+        Some(json!("x")),
+        bool_question(),
+        DecisionMedia::default(),
+        Vec::new(),
+    );
+    assert!(
+        matches!(result, Err(DecisionProviderError::Timeout)),
+        "{result:?}"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !saw_cancel.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        saw_cancel.load(Ordering::SeqCst),
+        "the running prediction must observe the caller's timeout"
+    );
+    provider
+        .shutdown_and_wait(Duration::from_secs(5))
+        .expect("worker exits");
+}

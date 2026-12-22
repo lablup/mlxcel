@@ -5517,7 +5517,9 @@ pub mod rope_scaling_math;
 
 // Gemma 4 `per_layer_config` (transformers 5.15+), resolved once for the
 // target config in the model crate and the MTP drafter config here (#3215).
-pub mod gemma4_per_layer;
+// The rule and the per-layer attention facts live in the spec crate, which
+// the OpenXLA emitter reads too (#4199).
+pub use mlxcel_model_spec::{gemma4_layout, gemma4_per_layer};
 
 // Falcon-H1 checkpoint layout (raw Hugging Face vs mlx-lm conversion), read
 // from the conv1d shapes by the MLX loader and the OpenXLA emitter (#3806).

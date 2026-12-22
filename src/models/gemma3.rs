@@ -2195,7 +2195,8 @@ impl mlxcel_core::generate::LanguageModel for Gemma3Wrapper {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        vec![0, 1, 106] // Gemma3: <pad> (0), <eos> (1), <end_of_turn> (106)
+        // The family stop table lives in the shared spec crate (#4190).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("gemma3")
     }
 }
 

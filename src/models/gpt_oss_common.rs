@@ -340,7 +340,7 @@ pub(crate) fn gpt_oss_swiglu(
     }
 
     let input_dtype = mlxcel_core::array_dtype(x_linear);
-    let alpha = 1.702f32;
+    let alpha = mlxcel_model_spec::gpt_oss::SWIGLU_ALPHA;
 
     // Clamp values
     let neg_limit = mlxcel_core::full_f32(&[1], -limit, input_dtype);

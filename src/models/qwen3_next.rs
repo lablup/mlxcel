@@ -2680,7 +2680,8 @@ impl LanguageModel for Qwen3NextModel {
     // uses the trait default and no longer needs the no-ID chunked-prefill
     // opt-out #2295 added while the reset existed.
     fn eos_token_ids(&self) -> Vec<i32> {
-        vec![151645] // Qwen3 EOS token
+        // The family stop table lives in the shared spec crate (#4190).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("qwen3_next")
     }
 }
 

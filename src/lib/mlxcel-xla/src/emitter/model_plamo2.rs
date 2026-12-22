@@ -115,6 +115,6 @@ pub(super) fn emit_mamba_block(
     let mixed = post_attn_norm(b, c, k, layout, mixed, lw);
     let x1 = b.add(x, &mixed);
     let hn2 = mlp_pre_norm(b, c, k, layout, &x1, lw);
-    let down = emit_ffn_body(b, c, k, layout, &hn2, lw, li);
+    let down = emit_ffn_body(b, c, k, layout, &x1, &hn2, lw, li);
     b.add(&x1, &down)
 }

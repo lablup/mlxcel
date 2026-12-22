@@ -175,16 +175,22 @@ pub(crate) fn validate_checkpoint_quantization(
         return Ok(());
     }
     let header = checkpoint_header(super::recurrent_checkpoint::checkpoint_files(model_dir)?)?;
+    // Names resolve as the loader resolves them (#4191): the scheme's wrapper
+    // root, a `language_model.` prefix, and a stacked expert bank stored one
+    // tensor per expert.
+    let root = crate::checkpoint_root::CheckpointRoot::resolve(config.weight_scheme, &|n| {
+        header.contains_key(n)
+    })
+    .unwrap_or(crate::checkpoint_root::CheckpointRoot::IDENTITY);
+    let experts = config.moe.as_ref().map(|moe| moe.n_experts);
     let mut seen = std::collections::HashSet::new();
     for spec in crate::weights::weight_specs(config) {
         let canonical = spec.tensor_name();
         if !seen.insert(canonical.to_string()) {
             continue;
         }
-        let wrapped = format!("language_model.{canonical}");
-        let Some((name, (dtype, shape))) = [canonical, wrapped.as_str()]
-            .into_iter()
-            .find_map(|n| header.get(n).map(|t| (n, t)))
+        let Some((name, (dtype, shape))) =
+            header_checkpoint_tensor(&header, root, canonical, experts)?
         else {
             continue;
         };
@@ -194,7 +200,7 @@ pub(crate) fn validate_checkpoint_quantization(
         if dtype != "U32" {
             continue;
         }
-        let spec = resolve_header_tensor(quant.plan(), &header, prefix, shape)?;
+        let spec = resolve_header_tensor(quant.plan(), &header, prefix, &shape, experts)?;
         if !XLA_QUANT_MODES.contains(&spec.mode) {
             return Err(format!(
                 "{name} is {spec}, which the OpenXLA backend does not dequantize"
@@ -218,32 +224,89 @@ pub(crate) fn checkpoint_header(
     Ok(header)
 }
 
+/// One tensor's safetensors dtype name and shape, as [`checkpoint_header`]
+/// records it.
+pub(crate) type HeaderEntry = (String, Vec<usize>);
+
+/// The dtype name and shape of `name` in `header`, or of the `[experts, ...]`
+/// bank the loader stacks from its per-expert sources when the checkpoint
+/// stores experts one tensor each (#4191). Sources of differing dtype or
+/// shape are refused here, as the loader refuses to stack them.
+pub(crate) fn header_tensor(
+    header: &HashMap<String, (String, Vec<usize>)>,
+    name: &str,
+    experts: Option<usize>,
+) -> Result<Option<(String, Vec<usize>)>, String> {
+    if let Some(entry) = header.get(name) {
+        return Ok(Some(entry.clone()));
+    }
+    let Some(sources) =
+        mlxcel_model_spec::expert_layout::per_expert_sources(name, experts, &|n| {
+            header.contains_key(n)
+        })?
+    else {
+        return Ok(None);
+    };
+    let (dtype, shape) = &header[&sources[0]];
+    if let Some(other) = sources
+        .iter()
+        .find(|source| header[*source] != header[&sources[0]])
+    {
+        return Err(format!(
+            "{name}: expert tensor {other} differs in dtype or shape from {}; every expert \
+             must share one dtype and shape to stack",
+            sources[0]
+        ));
+    }
+    let mut stacked = Vec::with_capacity(shape.len() + 1);
+    stacked.push(sources.len());
+    stacked.extend_from_slice(shape);
+    Ok(Some((dtype.clone(), stacked)))
+}
+
+/// The checkpoint name and header entry of the expected weight `expected`:
+/// rewritten to `root`, then tried as written and under `language_model.`,
+/// each directly or restacked across `experts` ([`header_tensor`]).
+pub(crate) fn header_checkpoint_tensor(
+    header: &HashMap<String, (String, Vec<usize>)>,
+    root: crate::checkpoint_root::CheckpointRoot,
+    expected: &str,
+    experts: Option<usize>,
+) -> Result<Option<(String, HeaderEntry)>, String> {
+    let rooted = root.name(expected);
+    let wrapped = format!("language_model.{rooted}");
+    for candidate in [rooted, wrapped] {
+        if let Some(entry) = header_tensor(header, &candidate, experts)? {
+            return Ok(Some((candidate, entry)));
+        }
+    }
+    Ok(None)
+}
+
 /// [`QuantPlan::for_tensor`] for the packed weight `{prefix}.weight` of shape
-/// `shape`, with its companion tensors looked up in `header`, plus the MLX
-/// rule that a `.global_scale` sidecar must be declared by the config.
+/// `shape`, with its companion tensors looked up in `header` (restacked across
+/// `experts` like the weight, [`header_tensor`]), plus the MLX rule that a
+/// `.global_scale` sidecar must be declared by the config.
 pub(crate) fn resolve_header_tensor(
     plan: &QuantPlan,
     header: &HashMap<String, (String, Vec<usize>)>,
     prefix: &str,
     shape: &[usize],
+    experts: Option<usize>,
 ) -> Result<QuantSpec, String> {
     let scales = format!("{prefix}.scales");
-    let (scales_dtype, scales_shape) = header
-        .get(&scales)
+    let (scales_dtype, scales_shape) = header_tensor(header, &scales, experts)?
         .ok_or_else(|| format!("{prefix}.weight is packed U32 but {scales} is missing"))?;
-    let has_biases = header.contains_key(&format!("{prefix}.biases"));
+    let has_biases = header_tensor(header, &format!("{prefix}.biases"), experts)?.is_some();
     let spec = plan.for_tensor(
         &format!("{prefix}.weight"),
         shape,
-        scales_shape,
-        scales_dtype,
+        &scales_shape,
+        &scales_dtype,
         has_biases,
     )?;
-    check_global_scale(
-        prefix,
-        spec,
-        header.contains_key(&format!("{prefix}.global_scale")),
-    )?;
+    let has_global = header_tensor(header, &format!("{prefix}.global_scale"), experts)?.is_some();
+    check_global_scale(prefix, spec, has_global)?;
     Ok(spec)
 }
 

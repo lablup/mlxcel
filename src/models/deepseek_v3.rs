@@ -186,16 +186,15 @@ impl DeepSeekV3Config {
         let q_head_dim = self.q_head_dim() as f32;
         let mut scale = q_head_dim.powf(-0.5);
 
-        // Adjust scale for mscale_all_dim
+        // Adjust scale for mscale_all_dim; the rule is shared with the
+        // OpenXLA emitter through the spec crate (issue #4197).
         if let Some(ref rope_scaling) = self.rope_scaling
-            && let (Some(mscale_all_dim), Some(factor)) = (
+            && let Some(s) = mlxcel_model_spec::mla::softmax_mscale(
                 rope_scaling.get("mscale_all_dim").and_then(|v| v.as_f64()),
                 rope_scaling.get("factor").and_then(|v| v.as_f64()),
             )
-            && mscale_all_dim > 0.0
-            && factor > 1.0
         {
-            let s = (0.1 * mscale_all_dim * factor.ln() + 1.0) as f32;
+            let s = s as f32;
             scale = scale * s * s;
         }
 

@@ -317,11 +317,11 @@ fn default_attn_temperature_tuning() -> i32 {
 }
 
 fn default_floor_scale() -> usize {
-    8192
+    mlxcel_model_spec::llama4::DEFAULT_FLOOR_SCALE
 }
 
 fn default_attn_scale() -> f32 {
-    0.1
+    mlxcel_model_spec::llama4::DEFAULT_ATTN_SCALE
 }
 
 impl TextArgs {
@@ -1557,7 +1557,7 @@ impl CxxAttention {
         let o_proj = load_quantized_linear(weights, &format!("{}.o_proj", attn_prefix), args)?;
 
         // RoPE unused for dense layers (every 4th layer)
-        let use_rope = !(layer_idx + 1).is_multiple_of(4);
+        let use_rope = mlxcel_model_spec::llama4::default_uses_rope(layer_idx);
         let rope = Llama4Rope::from_args(args);
 
         Ok(Self {

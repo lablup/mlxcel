@@ -68,6 +68,12 @@ pub struct Quantization {
     pub bits: i32,
 }
 
+/// ERNIE 4.5 rotates adjacent dimension pairs (MLX `traditional` RoPE). The
+/// layout is a shared family fact the OpenXLA emitter reads too (#4194).
+const ROPE_TRADITIONAL: bool = mlxcel_model_spec::dense_family::ERNIE4_5
+    .rope_layout
+    .mlx_traditional();
+
 fn default_rope_theta() -> f32 {
     10000.0
 }
@@ -77,7 +83,7 @@ fn default_max_position_embeddings() -> usize {
 }
 
 fn default_tie_word_embeddings() -> bool {
-    true
+    mlxcel_model_spec::dense_family::ERNIE4_5.tie_default
 }
 
 impl ModelArgs {
@@ -148,7 +154,7 @@ impl Attention {
         let q = mlxcel_core::fast_rope(
             &q,
             self.rope_dims,
-            true, // traditional=true for ERNIE
+            ROPE_TRADITIONAL,
             self.rope_base,
             1.0, // scale
             offset,
@@ -156,7 +162,7 @@ impl Attention {
         let k = mlxcel_core::fast_rope(
             &k,
             self.rope_dims,
-            true, // traditional=true for ERNIE
+            ROPE_TRADITIONAL,
             self.rope_base,
             1.0, // scale
             offset,
@@ -238,8 +244,22 @@ impl mlxcel_core::batched_decode::SplitAttention for Attention {
         offsets: &[i32],
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         (
-            mlxcel_core::fast_rope_batched(q, self.rope_dims, true, self.rope_base, 1.0, offsets),
-            mlxcel_core::fast_rope_batched(k, self.rope_dims, true, self.rope_base, 1.0, offsets),
+            mlxcel_core::fast_rope_batched(
+                q,
+                self.rope_dims,
+                ROPE_TRADITIONAL,
+                self.rope_base,
+                1.0,
+                offsets,
+            ),
+            mlxcel_core::fast_rope_batched(
+                k,
+                self.rope_dims,
+                ROPE_TRADITIONAL,
+                self.rope_base,
+                1.0,
+                offsets,
+            ),
         )
     }
 }
@@ -568,7 +588,7 @@ impl LanguageModel for Ernie45Model {
 
     fn eos_token_ids(&self) -> Vec<i32> {
         // ERNIE 4.5 EOS token
-        vec![2] // </s>
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("ernie4_5")
     }
 
     fn forward_batched(

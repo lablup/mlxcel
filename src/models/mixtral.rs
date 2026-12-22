@@ -676,7 +676,8 @@ impl SparseMoeBlock {
             &format!("{}.switch_mlp", prefix),
             args.group_size(),
             args.bits(),
-            ["w1", "w3", "w2"], // gate=w1, up=w3, down=w2
+            // gate=w1, up=w3, down=w2, the rule the OpenXLA restack reads too.
+            mlxcel_model_spec::expert_layout::MIXTRAL_EXPERT_LEAVES,
         )?;
 
         Ok(Self {
@@ -752,8 +753,8 @@ impl LanguageModel for MixtralModel {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        // Mixtral EOS token
-        vec![2]
+        // The family stop table lives in the shared spec crate (#4190).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("mixtral")
     }
 
     fn forward_batched(

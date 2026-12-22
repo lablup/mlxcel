@@ -573,8 +573,8 @@ impl LanguageModel for MiMoModel {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        // MIMO EOS token
-        vec![2] // </s>
+        // The family stop table lives in the shared spec crate (#4190).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("mimo")
     }
 
     fn forward_batched(

@@ -25,8 +25,9 @@
 //! wide selection with the checkpoints present is steadiest with
 //! `--test-threads=1`.
 //!
-//! Used by: `crate::decision::laya_parity_tests` and
-//! `crate::decision::d1_omni::parity_tests`.
+//! Used by: `crate::decision::laya_parity_tests`,
+//! `crate::decision::d1_omni::parity_tests` and
+//! `crate::decision::nemotron_decision_parity_tests`.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 

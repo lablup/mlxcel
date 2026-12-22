@@ -41,9 +41,9 @@
 //! summed in.
 
 use super::builder::{Builder, Val};
-use super::config::{ExpertAct, MoeConfig};
+use super::config::MoeConfig;
 use super::model::Consts;
-use super::moe::{ExpertProj, MoeDispatch, MoeLayerW, silu};
+use super::moe::{ExpertProj, MoeDispatch, MoeLayerW, add_bank_bias, expert_activation};
 use super::moe_routing::{self, Route};
 
 /// Environment override for the prefill expert chunk (experts per chunk).
@@ -137,29 +137,6 @@ fn packed(proj: &ExpertProj) -> &PackedProj {
     }
 }
 
-/// The routed experts' activation over their gate / up projections: SwiGLU
-/// `silu(gate) * up`, or Nemotron-H's `relu(up)^2`.
-fn expert_activation(
-    b: &mut Builder,
-    moe: &MoeConfig,
-    k: &Consts,
-    gate: Option<Val>,
-    up: Val,
-) -> Val {
-    match moe.expert_act {
-        ExpertAct::SwiGlu => {
-            let gate = gate.expect("SwiGLU experts require the gate projection");
-            let act = silu(b, k, &gate);
-            b.multiply(&act, &up)
-        }
-        ExpertAct::Relu2 => {
-            let zeros = b.broadcast(&k.zero, &[], up.ty.shape.clone());
-            let relu = b.maximum(&up, &zeros);
-            b.multiply(&relu, &relu)
-        }
-    }
-}
-
 /// Experts per prefill chunk for an `n`-row prefill: as many as fit
 /// [`PREFILL_CHUNK_BYTES`] of f32 dequantized weights plus activations, at least
 /// one and at most the whole bank. `override_chunk` (the
@@ -177,10 +154,7 @@ pub(crate) fn prefill_chunk_experts(
         return chunk.min(e);
     }
     let i = moe.intermediate;
-    let projections = match moe.expert_act {
-        ExpertAct::SwiGlu => 3,
-        ExpertAct::Relu2 => 2,
-    };
+    let projections = moe.expert_act.projections();
     // f32 bytes per expert: its dequantized weights and its [N, I] / [N, H]
     // activations (two [N, I] for SwiGLU's gate and up, plus the down output).
     let per_expert = 4 * (projections * i * h + n * ((projections - 1) * i + h));
@@ -204,6 +178,14 @@ pub(crate) fn routed_experts(
         MoeDispatch::Decode => selected_experts(b, moe, mw, k, hn, route, n, h),
         MoeDispatch::Prefill { chunk } => {
             let combine = moe_routing::combine_matrix(b, k, route, n, moe.n_experts);
+            // Llama 4 (issue #4201): the weights scale the experts' input, and
+            // the outputs combine through the 0/1 selection matrix.
+            let (combine, input_scale) = if moe.scoring.scales_input() {
+                let select = moe_routing::selection_matrix(b, k, route, n, moe.n_experts);
+                (select, Some(combine))
+            } else {
+                (combine, None)
+            };
             let chunk = match chunk {
                 Some(chunk) => chunk.clamp(1, moe.n_experts),
                 None => {
@@ -211,7 +193,11 @@ pub(crate) fn routed_experts(
                     prefill_chunk_experts(moe, n, h, raw.as_deref())
                 }
             };
-            chunked_experts(b, moe, mw, k, hn, &combine, n, h, chunk)
+            let weights = ChunkWeights {
+                combine: &combine,
+                input_scale: input_scale.as_ref(),
+            };
+            chunked_experts(b, moe, mw, k, hn, weights, n, h, chunk)
         }
     }
 }
@@ -241,28 +227,69 @@ fn selected_experts(
     // Each selected row sees its own token's hidden state.
     let x = b.broadcast(hn, &[0, 2], vec![n, top_k, h]);
     let x = b.reshape(&x, vec![m, h]);
-    let project = |b: &mut Builder, proj: &ExpertProj, x: &Val| {
+    // Llama 4 (issue #4201): row `n * top_k + j` is scaled by pick j's
+    // weight before its expert, and the outputs are then summed unweighted.
+    let input_scaled = moe.scoring.scales_input();
+    let x = if input_scaled {
+        let mut w = b.reshape(&route.weights[0], vec![n, 1]);
+        for pick in &route.weights[1..] {
+            let col = b.reshape(pick, vec![n, 1]);
+            w = b.concatenate(&w, &col, 1);
+        }
+        let w = b.reshape(&w, vec![m]);
+        let w = b.dot_operand(&w);
+        let w = b.broadcast(&w, &[0], vec![m, h]);
+        b.multiply(&x, &w)
+    } else {
+        x
+    };
+    // Each projection, plus its selected rows of the stacked expert bias.
+    let project = |b: &mut Builder, proj: &ExpertProj, x: &Val, bias: Option<&Val>| {
         let p = packed(proj);
         let w = p.gather(b, &ids); // [M, out, in]
-        b.dot_general(x, &w, &[0], &[0], &[1], &[2], vec![m, p.out])
+        let y = b.dot_general(x, &w, &[0], &[0], &[1], &[2], vec![m, p.out]);
+        match bias {
+            Some(bias) => {
+                let rows = b.gather_rows_nd(bias, &ids); // [M, out]
+                b.add(&y, &rows)
+            }
+            None => y,
+        }
     };
-    let gate = mw.w_gate.as_ref().map(|g| project(b, g, &x));
-    let up = project(b, &mw.w_up, &x);
-    let act = expert_activation(b, moe, k, gate, up); // [M, I]
-    let down = project(b, &mw.w_down, &act); // [M, H]
+    let bias = mw.bias.as_ref();
+    let gate = mw
+        .w_gate
+        .as_ref()
+        .map(|g| project(b, g, &x, bias.and_then(|x| x.gate.as_ref())));
+    let up = project(b, &mw.w_up, &x, bias.map(|x| &x.up));
+    let act = expert_activation(b, moe.expert_act, k, gate, up); // [M, I]
+    let down = project(b, &mw.w_down, &act, bias.map(|x| &x.down)); // [M, H]
     let down = b.reshape(&down, vec![n, top_k, h]);
     let mut out: Option<Val> = None;
     for (j, weight) in route.weights.iter().enumerate() {
         let y = b.slice(&down, &[(0, n), (j, j + 1), (0, h)]);
         let y = b.reshape(&y, vec![n, h]);
-        let wb = b.broadcast(weight, &[0], vec![n, h]);
-        let term = b.multiply(&y, &wb);
+        let term = if input_scaled {
+            y
+        } else {
+            let wb = b.broadcast(weight, &[0], vec![n, h]);
+            b.multiply(&y, &wb)
+        };
         out = Some(match out {
             Some(acc) => b.add(&acc, &term),
             None => term,
         });
     }
     out.expect("top_k is validated as positive")
+}
+
+/// The `[N, E]` matrices a prefill chunk reads: the output `combine`
+/// weights, and for an input-scaled router (Llama 4) the input scales, with
+/// `combine` then the 0/1 selection matrix.
+#[derive(Clone, Copy)]
+struct ChunkWeights<'a> {
+    combine: &'a Val,
+    input_scale: Option<&'a Val>,
 }
 
 /// Prefill dispatch: the masked-dense combine over expert chunks of `chunk`,
@@ -274,11 +301,12 @@ fn chunked_experts(
     mw: &MoeLayerW,
     k: &Consts,
     hn: &Val,
-    combine: &Val,
+    weights: ChunkWeights<'_>,
     n: usize,
     h: usize,
     chunk: usize,
 ) -> Val {
+    let combine = weights.combine;
     let e = moe.n_experts;
     let i = moe.intermediate;
     let mut out: Option<Val> = None;
@@ -287,16 +315,50 @@ fn chunked_experts(
         let e1 = (e0 + chunk).min(e);
         let c = e1 - e0;
         // [N, H] x [C, out, H] -> [N, C, out]: no broadcast of hn over the chunk.
-        let project_in = |b: &mut Builder, proj: &ExpertProj| {
-            let w = packed(proj).slice(b, e0, e1);
-            b.dot_general(hn, &w, &[], &[], &[1], &[2], vec![n, c, i])
+        // The chunk's rows `[C, W]` of a stacked expert bias.
+        let chunk_bias = |b: &mut Builder, bias: Option<&Val>| {
+            bias.map(|t| {
+                let cols = t.ty.shape[1];
+                b.slice(t, &[(e0, e1), (0, cols)])
+            })
         };
-        let gate = mw.w_gate.as_ref().map(|g| project_in(b, g));
-        let up = project_in(b, &mw.w_up);
-        let act = expert_activation(b, moe, k, gate, up); // [N, C, I]
+        let bias = mw.bias.as_ref();
+        // An input-scaled router (Llama 4) gives each expert of the chunk its
+        // own scaled copy of the hidden, `[N, C, H]`; the projections then
+        // batch over the chunk and give `[C, N, out]`.
+        let scaled_in = weights.input_scale.map(|scale| {
+            let scale = b.slice(scale, &[(0, n), (e0, e1)]);
+            let scale = b.dot_operand(&scale);
+            let scale = b.broadcast(&scale, &[0, 1], vec![n, c, h]);
+            let x = b.broadcast(hn, &[0, 2], vec![n, c, h]);
+            b.multiply(&x, &scale)
+        });
+        let project_in = |b: &mut Builder, proj: &ExpertProj, bias: Option<&Val>| {
+            let w = packed(proj).slice(b, e0, e1);
+            let bias = chunk_bias(b, bias);
+            match &scaled_in {
+                Some(x) => {
+                    let y = b.dot_general(x, &w, &[1], &[0], &[2], &[2], vec![c, n, i]);
+                    add_bank_bias(b, y, bias.as_ref(), &[0, 2])
+                }
+                None => {
+                    let y = b.dot_general(hn, &w, &[], &[], &[1], &[2], vec![n, c, i]);
+                    add_bank_bias(b, y, bias.as_ref(), &[1, 2])
+                }
+            }
+        };
+        let gate = mw
+            .w_gate
+            .as_ref()
+            .map(|g| project_in(b, g, bias.and_then(|x| x.gate.as_ref())));
+        let up = project_in(b, &mw.w_up, bias.map(|x| &x.up));
+        let act = expert_activation(b, moe.expert_act, k, gate, up); // [N, C, I] or [C, N, I]
         // down: [N, C, I] x [C, H, I] (batch C, contract I) -> [C, N, H].
         let wd = packed(&mw.w_down).slice(b, e0, e1);
-        let down = b.dot_general(&act, &wd, &[1], &[0], &[2], &[2], vec![c, n, h]);
+        let act_batch = if scaled_in.is_some() { 0 } else { 1 };
+        let down = b.dot_general(&act, &wd, &[act_batch], &[0], &[2], &[2], vec![c, n, h]);
+        let down_bias = chunk_bias(b, bias.map(|x| &x.down));
+        let down = add_bank_bias(b, down, down_bias.as_ref(), &[0, 2]);
         // combine: [N, C] x [C, N, H] (batch N, contract C) -> [N, H].
         let weights = b.slice(combine, &[(0, n), (e0, e1)]);
         let part = b.dot_general(&weights, &down, &[0], &[1], &[1], &[0], vec![n, h]);

@@ -89,7 +89,7 @@ fn default_max_position_embeddings() -> usize {
 }
 
 fn default_use_qk_norm() -> bool {
-    true
+    mlxcel_model_spec::dense_family::HUNYUAN_USE_QK_NORM_DEFAULT
 }
 
 impl ModelArgs {
@@ -109,8 +109,25 @@ impl ModelArgs {
         self.quantization.as_ref().map(|q| q.bits).unwrap_or(4)
     }
 
-    pub fn scaling_alpha(&self) -> f32 {
-        self.rope_scaling.as_ref().map(|s| s.alpha).unwrap_or(1.0)
+    /// The RoPE base after the NTK-alpha stretch, under the rule the OpenXLA
+    /// emitter applies too: only a `dynamic` block with a non-zero `alpha`
+    /// changes `rope_theta`.
+    pub fn rope_base(&self) -> Result<f32, String> {
+        use mlxcel_model_spec::dense_family::{checked_ntk_alpha_rope_base, ntk_alpha_applies};
+        match self.rope_scaling.as_ref() {
+            Some(s) if ntk_alpha_applies(Some(s.scaling_type.as_str()), Some(s.alpha)) => {
+                checked_ntk_alpha_rope_base(self.rope_theta, s.alpha, self.head_dim()).ok_or_else(
+                    || {
+                        format!(
+                            "HunYuan rope_scaling alpha {} on head_dim {} gives no finite RoPE base",
+                            s.alpha,
+                            self.head_dim()
+                        )
+                    },
+                )
+            }
+            _ => Ok(self.rope_theta),
+        }
     }
 }
 
@@ -230,10 +247,7 @@ impl Attention {
         let head_dim = args.head_dim() as i32;
         let scale = 1.0 / (head_dim as f32).sqrt();
 
-        // Compute adjusted RoPE base with scaling_alpha
-        let scaling_alpha = args.scaling_alpha();
-        let dims = head_dim as f32;
-        let adjusted_base = args.rope_theta * scaling_alpha.powf(dims / (dims - 2.0));
+        let adjusted_base = args.rope_base()?;
 
         // Load Q/K normalization layers if enabled
         let (query_layernorm, key_layernorm) = if args.use_qk_norm {
@@ -628,7 +642,7 @@ impl LanguageModel for HunyuanV1DenseModel {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        vec![120020] // Hunyuan v1 dense EOS token (from config.json)
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("hunyuan_v1_dense")
     }
 
     fn forward_batched(

@@ -1113,7 +1113,8 @@ impl LanguageModel for Qwen3Model {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        vec![151643, 151645] // Qwen3 EOS tokens
+        // The family stop table lives in the shared spec crate (#4190).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("qwen3")
     }
 
     fn forward_batched(

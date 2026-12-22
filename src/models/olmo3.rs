@@ -837,8 +837,8 @@ impl LanguageModel for OLMo3Model {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        // OLMo3 uses standard EOS token
-        vec![100257] // <|endoftext|>
+        // The family stop table lives in the shared spec crate (#4190).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("olmo3")
     }
 
     fn forward_batched(
