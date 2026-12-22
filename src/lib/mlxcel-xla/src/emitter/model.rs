@@ -35,12 +35,12 @@
 
 use super::builder::{Builder, Precision, ProjectionLayout, Ty, Val, precision_from_env};
 use super::config::{
-    BcdtNorm, Config, DeepStackConfig, ExpertAct, MoeScoring, MropeLayout, NormStyle, SsmConfig,
-    SsmKind, WeightScheme,
+    BcdtNorm, Config, DeepStackConfig, MoeScoring, MropeLayout, NormStyle, SsmConfig, SsmKind,
+    WeightScheme,
 };
 use super::delta::{self, DeltaConfig};
 use super::delta_model;
-use super::moe::{self, ExpertProj, MoeDispatch, MoeLayerW, MoeSharedW};
+use super::moe::{self, ExpertProj, MoeBiasW, MoeDispatch, MoeLayerW, MoeSharedW};
 use super::moe_packed::PackedProj;
 use super::rope;
 use super::ssm::{self, BcdtNormW, Mamba1MixerW, Mamba2MixerW, SsmLayerState, SsmMixerW};
@@ -287,6 +287,9 @@ struct LayerW {
     in_ln_bias: Option<Val>,
     post_ln_bias: Option<Val>,
     wo_bias: Option<Val>,
+    /// Per-head attention sink logits `[n_q]` (gpt-oss, issue #4198); `None`
+    /// for every family without `Config::attn_sinks`.
+    sinks: Option<Val>,
     down_bias: Option<Val>,
     gate_bias: Option<Val>,
     up_bias: Option<Val>,
@@ -682,6 +685,26 @@ fn head_weight<'a>(embed: &'a Val, lm_head: &'a Option<Val>) -> &'a Val {
     lm_head.as_ref().unwrap_or(embed)
 }
 
+/// Take a block or final norm weight (`[hidden]`). A non-parametric LayerNorm
+/// (`Config::norm_weightless`, OLMo, #4194) has no such tensor, so no argument is
+/// declared and the norm multiplies by a constant one; `weights::weight_specs`
+/// skips the same tensors. Every other config declares the argument exactly as
+/// before, byte-identical.
+fn take_norm_weight(
+    b: &mut Builder,
+    decls: &mut Vec<ArgDecl>,
+    idx: &mut usize,
+    c: &Config,
+    loc: String,
+) -> Val {
+    if c.norm_weightless {
+        let one = b.const_f32(1.0);
+        b.broadcast(&one, &[], vec![c.hidden])
+    } else {
+        take_arg(decls, idx, Ty::f32(vec![c.hidden]), loc)
+    }
+}
+
 /// Take the final-norm affine bias `params['final_norm_bias']` (`[H]`) for a
 /// LayerNorm arch (`norm_bias`, StableLM/StarCoder2), or `None` for an RMSNorm
 /// arch (which emits no such arg, keeping its graph byte-identical). Taken right
@@ -755,8 +778,8 @@ fn take_layer_weights(
     // input_layernorm: present unless the reordered (OLMo) post-norm drops it.
     let in_ln = c
         .has_input_norm()
-        .then(|| take_arg(decls, idx, Ty::f32(vec![h]), p("in_ln")));
-    let post_ln = has_post.then(|| take_arg(decls, idx, Ty::f32(vec![h]), p("post_ln")));
+        .then(|| take_norm_weight(b, decls, idx, c, p("in_ln")));
+    let post_ln = has_post.then(|| take_norm_weight(b, decls, idx, c, p("post_ln")));
     let up = (has_ffn && !moe_layer).then(|| take_weight(b, decls, idx, c, inter, h, p("up")));
     let (wk, wo, wq, wv, mla) = if !has_attn {
         (None, None, None, None, None)
@@ -844,10 +867,10 @@ fn take_layer_weights(
     // Feed-forward norms. Gemma2/3 add pre AND post; OLMo2/3 add post only.
     let pre_ff_ln = c
         .has_pre_ff_norm()
-        .then(|| take_arg(decls, idx, Ty::f32(vec![h]), p("pre_ff_ln")));
+        .then(|| take_norm_weight(b, decls, idx, c, p("pre_ff_ln")));
     let post_ff_ln = c
         .has_post_ff_norm()
-        .then(|| take_arg(decls, idx, Ty::f32(vec![h]), p("post_ff_ln")));
+        .then(|| take_norm_weight(b, decls, idx, c, p("post_ff_ln")));
     // #498 optional handles, appended after the feed-forward norms in the canonical
     // order `weight_specs` (`weights.rs`) mirrors: the LayerNorm affine biases (in_ln
     // then, when present, post_ln), the o_proj bias, then the MLP biases (down, gate,
@@ -860,6 +883,10 @@ fn take_layer_weights(
         .then(|| take_arg(decls, idx, Ty::f32(vec![h]), p("post_ln_bias")));
     let wo_bias =
         (has_attn && c.attn_o_bias).then(|| take_arg(decls, idx, Ty::f32(vec![h]), p("wo_bias")));
+    // gpt-oss attention sinks (issue #4198), after the o_proj bias as
+    // `weights::weight_specs` lists them.
+    let sinks =
+        (has_attn && c.attn_sinks).then(|| take_arg(decls, idx, Ty::f32(vec![c.n_q]), p("sinks")));
     let down_bias =
         (has_ffn && c.mlp_bias).then(|| take_arg(decls, idx, Ty::f32(vec![h]), p("down_bias")));
     let gate_bias = (has_ffn && c.mlp_bias && gated)
@@ -948,6 +975,7 @@ fn take_layer_weights(
         in_ln_bias,
         post_ln_bias,
         wo_bias,
+        sinks,
         down_bias,
         gate_bias,
         up_bias,
@@ -1054,13 +1082,17 @@ fn take_moe_weights(decls: &mut Vec<ArgDecl>, idx: &mut usize, c: &Config, li: u
         )),
         _ => None,
     };
-    let w_gate =
-        (m.expert_act == ExpertAct::SwiGlu).then(|| proj(decls, idx, Some(e), i, h, p("moe_gate")));
+    let w_gate = m
+        .expert_act
+        .has_gate()
+        .then(|| proj(decls, idx, Some(e), i, h, p("moe_gate")));
     let w_up = proj(decls, idx, Some(e), i, h, p("moe_up"));
     let w_down = proj(decls, idx, Some(e), h, i, p("moe_down"));
     let shared = if let Some(sh) = m.shared {
         let is = sh.intermediate;
-        let gate = (m.expert_act == ExpertAct::SwiGlu)
+        let gate = m
+            .expert_act
+            .has_gate()
             .then(|| proj(decls, idx, None, is, h, p("moe_shared_gate")));
         let up = proj(decls, idx, None, is, h, p("moe_shared_up"));
         let down = proj(decls, idx, None, h, is, p("moe_shared_down"));
@@ -1083,6 +1115,17 @@ fn take_moe_weights(decls: &mut Vec<ArgDecl>, idx: &mut usize, c: &Config, li: u
     } else {
         None
     };
+    // gpt-oss router and expert biases (issue #4198), last in the layer, in
+    // the order `weights::weight_specs` lists them. Always f32.
+    let bias = m.expert_bias.then(|| MoeBiasW {
+        router: take_arg(decls, idx, Ty::f32(vec![e]), p("moe_router_bias")),
+        gate: m
+            .expert_act
+            .has_gate()
+            .then(|| take_arg(decls, idx, Ty::f32(vec![e, i]), p("moe_gate_bias"))),
+        up: take_arg(decls, idx, Ty::f32(vec![e, i]), p("moe_up_bias")),
+        down: take_arg(decls, idx, Ty::f32(vec![e, h]), p("moe_down_bias")),
+    });
     MoeLayerW {
         router,
         correction_bias,
@@ -1090,6 +1133,7 @@ fn take_moe_weights(decls: &mut Vec<ArgDecl>, idx: &mut usize, c: &Config, li: u
         w_up,
         w_down,
         shared,
+        bias,
     }
 }
 
@@ -1129,12 +1173,7 @@ fn build_arg_schema(b: &mut Builder, c: &Config, scalar_abi: bool) -> (Vec<ArgDe
         Ty::f32(vec![v, h]),
         "params['embed']".into(),
     );
-    let final_norm = take_arg(
-        &mut decls,
-        &mut idx,
-        Ty::f32(vec![h]),
-        "params['final_norm']".into(),
-    );
+    let final_norm = take_norm_weight(b, &mut decls, &mut idx, c, "params['final_norm']".into());
     let final_norm = plamo2::offset_final_norm(b, c, final_norm);
     let final_norm_bias = take_final_norm_bias(&mut decls, &mut idx, c);
     let lm_head = take_lm_head(&mut decls, &mut idx, c, b);
@@ -2549,6 +2588,20 @@ impl AttnLayout {
         }
     }
 
+    /// The per-head sink logits `[n_q]` (issue #4198) broadcast to this kind's
+    /// score shape without the key axis, the shape of the softmax row max.
+    fn sink_logits(&self, b: &mut Builder, c: &Config, sinks: &Val) -> Val {
+        let (nq, nkv, g) = (c.n_q, c.n_kv, c.group());
+        match self {
+            AttnLayout::Single { .. } => sinks.clone(),
+            AttnLayout::Ragged { bsz, .. } => b.broadcast(sinks, &[1], vec![*bsz, nq]),
+            AttnLayout::Prefill { lp, .. } => {
+                let per_group = b.reshape(sinks, vec![nkv, g]);
+                b.broadcast(&per_group, &[0, 2], vec![nkv, *lp, g])
+            }
+        }
+    }
+
     /// The softmax reduction axis (the key axis) in this kind's score shape.
     fn score_axis(&self) -> usize {
         match self {
@@ -2643,6 +2696,124 @@ pub(crate) fn attn_softmax(b: &mut Builder, k: &Consts, scores: &Val, axis: usiz
     let s = b.reduce_add(&e, axis, &k.zero);
     let s_b = b.broadcast(&s, &keep, shape);
     b.divide(&e, &s_b)
+}
+
+/// Softmax over the key `axis` with learned sink logits (gpt-oss, issue
+/// #4198): each row's sink `sink` (the score shape without `axis`) joins the
+/// denominator as one more column, which is dropped before the value product,
+/// so `p_j = exp(s_j - m) / (sum_k exp(s_k - m) + exp(sink - m))` with
+/// `m = max(max_k s_k, sink)`. This is `softmax([scores, sink])[..., :-1]`, the
+/// reference's concatenate-and-slice, without materializing the extra column.
+pub(crate) fn attn_softmax_with_sinks(
+    b: &mut Builder,
+    k: &Consts,
+    scores: &Val,
+    axis: usize,
+    sink: &Val,
+) -> Val {
+    let shape = scores.ty.shape.clone();
+    let keep: Vec<usize> = (0..shape.len()).filter(|&i| i != axis).collect();
+    let m = b.reduce_max(scores, axis, &k.neg_inf);
+    let m = b.maximum(&m, sink);
+    let m_b = b.broadcast(&m, &keep, shape.clone());
+    let sh = b.subtract(scores, &m_b);
+    let e = b.exponential(&sh);
+    let s = b.reduce_add(&e, axis, &k.zero);
+    let sink_sh = b.subtract(sink, &m);
+    let sink_e = b.exponential(&sink_sh);
+    let s = b.add(&s, &sink_e);
+    let s_b = b.broadcast(&s, &keep, shape);
+    b.divide(&e, &s_b)
+}
+
+/// The attention probabilities of one layer: the plain key softmax, or the
+/// sink softmax when the layer carries sinks (issue #4198). Every graph kind
+/// of the shared attention core reaches it through [`emit_attention`].
+fn attention_probs(
+    b: &mut Builder,
+    c: &Config,
+    k: &Consts,
+    layout: &AttnLayout,
+    scores: &Val,
+    sinks: Option<&Val>,
+) -> Val {
+    let axis = layout.score_axis();
+    match sinks {
+        Some(sinks) => {
+            let sink = layout.sink_logits(b, c, sinks);
+            attn_softmax_with_sinks(b, k, scores, axis, &sink)
+        }
+        None => attn_softmax(b, k, scores, axis),
+    }
+}
+
+/// Test access to the graph-head constants (issue #4198 sink and activation
+/// checks).
+#[cfg(test)]
+pub(crate) fn consts_for_tests(b: &mut Builder, c: &Config) -> Consts {
+    emit_consts(b, c)
+}
+
+/// The graph kind a [`attention_probs_for_tests`] call lays the scores out
+/// for.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ScoreLayoutForTests {
+    /// `[n_q, S]`.
+    Single,
+    /// `[B, n_q, S]`.
+    Ragged { bsz: usize },
+    /// `[n_kv, Lp, g, Lp]`.
+    Prefill { lp: usize },
+}
+
+/// [`attention_probs`] for one graph kind's score layout, with placeholder
+/// tables (the sink path reads none of them).
+#[cfg(test)]
+pub(crate) fn attention_probs_for_tests(
+    b: &mut Builder,
+    c: &Config,
+    k: &Consts,
+    kind: ScoreLayoutForTests,
+    scores: &Val,
+    sinks: Option<&Val>,
+) -> Val {
+    let any = scores.clone();
+    let layout = match kind {
+        ScoreLayoutForTests::Single => AttnLayout::Single {
+            adapter_mode: None,
+            cos: any.clone(),
+            sin: any.clone(),
+            cos_local: None,
+            sin_local: None,
+            mask: any.clone(),
+            mask_local: None,
+            cache_len: any,
+        },
+        ScoreLayoutForTests::Ragged { bsz } => AttnLayout::Ragged {
+            bsz,
+            adapter_mode: None,
+            cos: any.clone(),
+            sin: any.clone(),
+            cos_local: None,
+            sin_local: None,
+            mask: any.clone(),
+            mask_local: None,
+            pos: any,
+            row_idx: Vec::new(),
+        },
+        ScoreLayoutForTests::Prefill { lp } => AttnLayout::Prefill {
+            lp,
+            adapter_mode: None,
+            cos: any.clone(),
+            sin: any.clone(),
+            cos_local: None,
+            sin_local: None,
+            mask: any,
+            mask_local: None,
+        },
+    };
+    attention_probs(b, c, k, &layout, scores, sinks)
 }
 
 /// Scale the raw scores by the attention scale and, for Gemma2, soft-cap them,
@@ -3256,7 +3427,12 @@ fn emit_attention(
     // OLMo2/3 norm the whole flat projection; both before RoPE, applied once here so
     // they reach the single / ragged / prefill paths together. A config without
     // `qk_norm` emits nothing, so every existing graph is unchanged.
-    let (q, kk) = apply_qk_norm(b, c, k, lw, q, kk);
+    // HunYuan dense norms after the rotation instead (`qk_norm_after_rope`).
+    let (q, kk) = if c.qk_norm_after_rope {
+        (q, kk)
+    } else {
+        apply_qk_norm(b, c, k, lw, q, kk)
+    };
     // RoPE, unless this layer skips it: a SmolLM3 NoPE-masked layer, or a Cohere2
     // full-attention (rope_on_sliding_only) layer. On the layer's own RoPE base
     // (dual-RoPE local/global for Gemma3 / OLMo3), with the arch's rotation
@@ -3266,11 +3442,17 @@ fn emit_attention(
     } else {
         (q, kk)
     };
+    // The normed key is what the cache stores, as in the MLX model.
+    let (q, kk) = if c.qk_norm_after_rope {
+        apply_qk_norm(b, c, k, lw, q, kk)
+    } else {
+        (q, kk)
+    };
     let (kslab, vslab) = layout.write_read_kv(b, k, c, li, &kk, &vv, kcache, vcache);
     let scores = layout.raw_scores(b, c, &q, &kslab);
     let scores = apply_scale_and_softcap(b, c, k, scores);
     let scores = layout.add_mask(b, c, li, &scores);
-    let attn = attn_softmax(b, k, &scores, layout.score_axis());
+    let attn = attention_probs(b, c, k, layout, &scores, lw.sinks.as_ref());
     let o = layout.context(b, c, &attn, &vslab);
     // Qwen3-Next / Qwen3.5 output gate: multiply the attention output by
     // `sigmoid(gate)` before `o_proj` (issue #3353).
@@ -3762,12 +3944,7 @@ fn build_batched_arg_schema(
         Ty::f32(vec![v, h]),
         "params['embed']".into(),
     );
-    let final_norm = take_arg(
-        &mut decls,
-        &mut idx,
-        Ty::f32(vec![h]),
-        "params['final_norm']".into(),
-    );
+    let final_norm = take_norm_weight(b, &mut decls, &mut idx, c, "params['final_norm']".into());
     let final_norm = plamo2::offset_final_norm(b, c, final_norm);
     let final_norm_bias = take_final_norm_bias(&mut decls, &mut idx, c);
     let lm_head = take_lm_head(&mut decls, &mut idx, c, b);
@@ -3880,6 +4057,13 @@ pub fn emit_decode_batched_with(
     precision: Precision,
 ) -> Result<String, String> {
     c.reject_recurrent("uniform batched decode")?;
+    if c.attn_sinks {
+        return Err(
+            "uniform batched decode keeps its own attention, which has no \
+                    attention sinks; use the ragged decode for this model"
+                .to_string(),
+        );
+    }
     Ok(emit_decode_batched_impl(c, bsz, sample, precision))
 }
 
@@ -4145,12 +4329,7 @@ fn build_ragged_arg_schema(b: &mut Builder, c: &Config, bsz: usize) -> (Vec<ArgD
         Ty::f32(vec![v, h]),
         "params['embed']".into(),
     );
-    let final_norm = take_arg(
-        &mut decls,
-        &mut idx,
-        Ty::f32(vec![h]),
-        "params['final_norm']".into(),
-    );
+    let final_norm = take_norm_weight(b, &mut decls, &mut idx, c, "params['final_norm']".into());
     let final_norm = plamo2::offset_final_norm(b, c, final_norm);
     let final_norm_bias = take_final_norm_bias(&mut decls, &mut idx, c);
     let lm_head = take_lm_head(&mut decls, &mut idx, c, b);
@@ -4511,12 +4690,7 @@ fn build_prefill_arg_schema(
         Ty::f32(vec![v, h]),
         "params['embed']".into(),
     );
-    let final_norm = take_arg(
-        &mut decls,
-        &mut idx,
-        Ty::f32(vec![h]),
-        "params['final_norm']".into(),
-    );
+    let final_norm = take_norm_weight(b, &mut decls, &mut idx, c, "params['final_norm']".into());
     let final_norm = plamo2::offset_final_norm(b, c, final_norm);
     let final_norm_bias = take_final_norm_bias(&mut decls, &mut idx, c);
     let lm_head = take_lm_head(&mut decls, &mut idx, c, b);

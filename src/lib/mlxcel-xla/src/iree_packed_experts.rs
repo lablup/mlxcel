@@ -23,10 +23,14 @@
 //! dequantizes the bank at load exactly as before, with one warning. That
 //! fallback is refused, before any weight is read, when the f32 bank would not
 //! fit in host memory (issue #4196: the mixed 4/6-bit dots.llm1 export would
-//! need about 550 GB).
+//! need about 550 GB). A quantized MoE export whose top-level mode is not
+//! affine (gpt-oss mxfp4) never keeps its bank packed, so it gets the same
+//! host-memory refusal before anything else (issue #4198: gpt-oss-120b mxfp4
+//! would need about 458 GB of f32).
 
 use std::path::Path;
 
+use mlxcel_model_spec::quant::QuantMode;
 use safetensors::Dtype;
 
 use super::{RuntimeConfig, checkpoint_tensor_dtypes, packed_scale_dtype};
@@ -38,12 +42,25 @@ use crate::weights::QuantPart;
 ///
 /// # Errors
 /// When the bank cannot stay packed and its f32 dequantization would not fit
-/// in host memory ([`refuse_unfittable_dequant`]).
+/// in host memory ([`refuse_unfittable_dequant`], or
+/// [`refuse_unfittable_non_affine_bank`] for a non-affine top-level mode).
 pub(super) fn resolve_packed_experts(
     model_dir: &Path,
     cfg: &mut RuntimeConfig,
     device: &str,
 ) -> Result<(), String> {
+    if let RuntimeConfig::Dense(config) = cfg
+        && config.moe.is_some()
+        && let Some(quant) = config.quantization.as_ref()
+        && !quant.is_affine()
+    {
+        // The bank is dequantized at load whatever the env asks for.
+        refuse_unfittable_non_affine_bank(
+            quant.mode(),
+            config.dequantized_expert_bank_bytes(),
+            host_total_memory_bytes(),
+        )?;
+    }
     if !cfg.supports_packed_experts() || !packed_experts_requested(device) {
         return Ok(());
     }
@@ -77,19 +94,44 @@ fn refuse_unfittable_dequant(
     host_bytes: Option<u128>,
 ) -> Result<(), String> {
     match host_bytes {
-        Some(host) if bank_bytes > host => {
-            let gib = |b: u128| b as f64 / f64::from(1u32 << 30);
-            Err(format!(
-                "the MoE expert bank cannot stay packed: {why}. The packed bank runs one affine \
+        Some(host) if bank_bytes > host => Err(format!(
+            "the MoE expert bank cannot stay packed: {why}. The packed bank runs one affine \
                  width, so a mixed-width expert bank is not supported, and dequantizing the bank \
                  at load instead needs {:.1} GiB of f32 against {:.1} GiB of host memory; \
                  serve this checkpoint on the MLX backend or re-export it at one expert width",
-                gib(bank_bytes),
-                gib(host)
-            ))
-        }
+            gib(bank_bytes),
+            gib(host)
+        )),
         _ => Ok(()),
     }
+}
+
+/// Refuse a quantized MoE checkpoint whose top-level `mode` is not affine
+/// (gpt-oss mxfp4) when its f32 expert bank (`bank_bytes`) exceeds the host's
+/// physical memory (`host_bytes`; `None` when unknown, which keeps loading).
+/// Such a bank is always dequantized at load, so this runs before any weight
+/// is read whatever `MLXCEL_XLA_PACKED_EXPERTS` asks for.
+fn refuse_unfittable_non_affine_bank(
+    mode: QuantMode,
+    bank_bytes: u128,
+    host_bytes: Option<u128>,
+) -> Result<(), String> {
+    match host_bytes {
+        Some(host) if bank_bytes > host => Err(format!(
+            "the MoE expert bank is {} quantized, and the packed expert bank computes the \
+             affine formula only, so the bank is dequantized at load; that needs {:.1} GiB of \
+             f32 against {:.1} GiB of host memory; serve this checkpoint on the MLX backend",
+            mode.as_str(),
+            gib(bank_bytes),
+            gib(host)
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// `bytes` in GiB, for the refusal messages.
+fn gib(bytes: u128) -> f64 {
+    bytes as f64 / f64::from(1u32 << 30)
 }
 
 /// `MemTotal` from `/proc/meminfo` text, in bytes.
@@ -172,5 +214,28 @@ mod tests {
         }
         assert!(refuse_unfittable_dequant(why, 20u128 << 30, host).is_ok());
         assert!(refuse_unfittable_dequant(why, 550u128 << 30, None).is_ok());
+    }
+
+    /// gpt-oss-20b mxfp4 (24 layers, 32 experts, 3 projections of 2880 x 2880)
+    /// dequantizes to about 71.2 GiB of f32: refused by name on a 64 GiB host,
+    /// loaded on a 121 GiB host or when the host size is unknown (issue #4198).
+    #[test]
+    fn an_unfittable_mxfp4_bank_is_refused_by_name() {
+        let bank: u128 = 24 * 32 * 3 * 2880 * 2880 * 4;
+        let err = refuse_unfittable_non_affine_bank(QuantMode::Mxfp4, bank, Some(64u128 << 30))
+            .unwrap_err();
+        for needle in [
+            "mxfp4",
+            "affine formula only",
+            "71.2 GiB",
+            "64.0 GiB",
+            "MLX backend",
+        ] {
+            assert!(err.contains(needle), "{needle} in {err}");
+        }
+        assert!(
+            refuse_unfittable_non_affine_bank(QuantMode::Mxfp4, bank, Some(121u128 << 30)).is_ok()
+        );
+        assert!(refuse_unfittable_non_affine_bank(QuantMode::Mxfp4, bank, None).is_ok());
     }
 }

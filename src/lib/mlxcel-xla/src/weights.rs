@@ -225,7 +225,7 @@ fn phi4_base_projection(cfg: &Config, name: String) -> String {
 fn fused_gate_up(cfg: &Config, prefix: &str) -> (String, (usize, usize), (usize, usize)) {
     let s = crate::weight_names::scheme_names(cfg.weight_scheme);
     match cfg.weight_scheme {
-        crate::emitter::WeightScheme::Molmo => (
+        crate::emitter::WeightScheme::Molmo | crate::emitter::WeightScheme::Olmo => (
             format!("{prefix}{}", s.gate),
             (cfg.inter, 2 * cfg.inter),
             (0, cfg.inter),
@@ -246,7 +246,9 @@ fn fused_gate_up(cfg: &Config, prefix: &str) -> (String, (usize, usize), (usize,
 fn fused_qkv_name(cfg: &Config, prefix: &str) -> String {
     let s = crate::weight_names::scheme_names(cfg.weight_scheme);
     match cfg.weight_scheme {
-        crate::emitter::WeightScheme::Molmo => format!("{prefix}{}", s.q_proj),
+        crate::emitter::WeightScheme::Molmo | crate::emitter::WeightScheme::Olmo => {
+            format!("{prefix}{}", s.q_proj)
+        }
         crate::emitter::WeightScheme::Molmo2 => format!("{prefix}self_attn.att_proj.weight"),
         crate::emitter::WeightScheme::Plamo2 => format!("{prefix}{}", s.q_proj),
         _ => format!("{prefix}self_attn.qkv_proj.weight"),
@@ -575,7 +577,12 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
 
     let mut out: Vec<WeightSpec> = Vec::new();
     out.push(WeightSpec::Whole(s.embed.to_string()));
-    out.push(WeightSpec::Whole(s.final_norm.to_string()));
+    // A non-parametric LayerNorm (OLMo, #4194) has no norm tensors: the emitter
+    // takes no norm argument (`take_norm_weight`), so none is read here either.
+    let norm_tensors = !cfg.norm_weightless;
+    if norm_tensors {
+        out.push(WeightSpec::Whole(s.final_norm.to_string()));
+    }
     // #498 final-norm affine bias (LayerNorm archs only; Llama scheme).
     if cfg.norm_bias {
         out.push(WeightSpec::Whole("model.norm.bias".to_string()));
@@ -662,11 +669,11 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
             }
         }
         // input_layernorm: present unless the OLMo reordered post-norm drops it.
-        if cfg.has_input_norm() {
+        if cfg.has_input_norm() && norm_tensors {
             out.push(WeightSpec::Whole(format!("{p}{}", s.input_layernorm)));
         }
         // post_attention_layernorm: dropped for a parallel-block arch (Cohere).
-        if has_post {
+        if has_post && norm_tensors {
             out.push(WeightSpec::Whole(format!(
                 "{p}{}",
                 s.post_attention_layernorm
@@ -791,10 +798,10 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
             out.push(WeightSpec::Whole(format!("{p}{}", s.k_norm)));
         }
         // Feed-forward norms: Gemma2/3 add pre AND post; OLMo2/3 add post only.
-        if cfg.has_pre_ff_norm() {
+        if cfg.has_pre_ff_norm() && norm_tensors {
             out.push(WeightSpec::Whole(format!("{p}{}", s.pre_ff_norm)));
         }
-        if cfg.has_post_ff_norm() {
+        if cfg.has_post_ff_norm() && norm_tensors {
             out.push(WeightSpec::Whole(format!("{p}{}", s.post_ff_norm)));
         }
         // #498 LayerNorm biases, the o_proj bias, and the MLP biases (Llama scheme).
@@ -815,6 +822,14 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
                 format!("{p}{stem}.o_proj.bias")
             };
             out.push(WeightSpec::Whole(name));
+        }
+        // gpt-oss per-head attention sinks (issue #4198), after the o_proj bias
+        // as `take_layer_weights` declares them.
+        if has_attn && cfg.attn_sinks {
+            out.push(WeightSpec::Whole(format!(
+                "{p}{}",
+                mlxcel_model_spec::gpt_oss::SINKS
+            )));
         }
         if has_ffn && cfg.mlp_bias {
             if cfg.rglru.is_some() {
@@ -899,12 +914,18 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
                 )));
             }
             match (m.expert_act, names.bank) {
-                (ExpertAct::SwiGlu, ExpertBank::Stacked(bank)) => {
+                (
+                    ExpertAct::SwiGlu | ExpertAct::ClampedSwiGlu { .. },
+                    ExpertBank::Stacked(bank),
+                ) => {
                     expert(&mut out, format!("{p}{mp}.{bank}.gate_proj.weight"));
                     expert(&mut out, format!("{p}{mp}.{bank}.up_proj.weight"));
                     expert(&mut out, format!("{p}{mp}.{bank}.down_proj.weight"));
                 }
-                (ExpertAct::SwiGlu, ExpertBank::FusedGateUp { gate_up, down }) => {
+                (
+                    ExpertAct::SwiGlu | ExpertAct::ClampedSwiGlu { .. },
+                    ExpertBank::FusedGateUp { gate_up, down },
+                ) => {
                     // The reader refuses a packed fused bank, so this is f32.
                     let rows = mlxcel_model_spec::fused_gate_up::fused_gate_up_rows(m.intermediate);
                     let fused = format!("{p}{mp}.{gate_up}.weight");
@@ -944,7 +965,7 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
                 } else {
                     "shared_expert"
                 });
-                if m.expert_act == ExpertAct::SwiGlu {
+                if m.expert_act.has_gate() {
                     expert(&mut out, format!("{p}{mp}.{stem}.gate_proj.weight"));
                 }
                 expert(&mut out, format!("{p}{mp}.{stem}.up_proj.weight"));
@@ -953,6 +974,22 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
                     out.push(WeightSpec::Whole(format!(
                         "{p}{mp}.shared_expert_gate.weight"
                     )));
+                }
+            }
+            // gpt-oss router and stacked expert biases (issue #4198), last,
+            // as `take_moe_weights` declares them.
+            if m.expert_bias {
+                let router = names
+                    .router
+                    .unwrap_or_else(|| crate::weight_names::moe_router_stem(cfg.weight_scheme));
+                out.push(WeightSpec::Whole(format!("{p}{mp}.{router}.bias")));
+                // `Config::from_json_str` refuses expert biases on any other bank.
+                if let ExpertBank::Stacked(bank) = names.bank {
+                    if m.expert_act.has_gate() {
+                        out.push(WeightSpec::Whole(format!("{p}{mp}.{bank}.gate_proj.bias")));
+                    }
+                    out.push(WeightSpec::Whole(format!("{p}{mp}.{bank}.up_proj.bias")));
+                    out.push(WeightSpec::Whole(format!("{p}{mp}.{bank}.down_proj.bias")));
                 }
             }
         }
@@ -2414,6 +2451,25 @@ mod tests {
                 include_str!("../assets/plamo2/config.json").into(),
             ),
             ("jamba", include_str!("../assets/jamba/config.json").into()),
+            // The dense family table rows (#4194).
+            (
+                "mistral",
+                include_str!("../assets/mistral/config.json").into(),
+            ),
+            (
+                "ernie4_5",
+                include_str!("../assets/ernie4_5/config.json").into(),
+            ),
+            (
+                "exaone4",
+                include_str!("../assets/exaone4/config.json").into(),
+            ),
+            (
+                "hunyuan_v1_dense",
+                include_str!("../assets/hunyuan_v1_dense/config.json").into(),
+            ),
+            ("olmo", include_str!("../assets/olmo/config.json").into()),
+            ("glm4", include_str!("../assets/glm4/config.json").into()),
         ];
         for (family, json) in &families {
             let base = Config::from_json_str(json)

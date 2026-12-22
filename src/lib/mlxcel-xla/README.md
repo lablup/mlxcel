@@ -268,6 +268,12 @@ Checkpoints that store MoE experts one tensor each (stock Mixtral `experts.{e}.{
 
 A checkpoint that nests a family's tensors under another root resolves once per checkpoint (`src/checkpoint_root.rs`, rules in `mlxcel_model_spec::tensor_names`): Qwen3.5 text under `model.language_model.`, `language_model.model.` (mlx-vlm) or bare `model.`, and Gemma 3n audio under `model.` or at the top level. A checkpoint under none of the known roots, or under two, fails naming the probe tensor.
 
+### Dense families (issue #4194)
+
+A dense decoder that differs from Llama only in configuration is one row of the table in `src/emitter/dense_family.rs`, keyed by the `config.json` `model_type`. The backend-neutral facts of each row (norm kind, block layout, query/key norm, RoPE layout and base, tie default) come from `mlxcel_model_spec::dense_family`, which the MLX `olmo`, `ernie4_5`, `glm4` and `hunyuan_v1_dense` models read too. The rows cover `llama`, `mistral`, `minicpm`, `seed_oss`, `mimo`, `internlm3`, `exaone`, `granite`, `cohere`, `cohere2`, `stablelm`, `starcoder2`, `ernie4_5`, `exaone4`, `hunyuan_v1_dense`, `olmo` and `glm4`. GraniteMoE (`granitemoe`) is not a row, but it takes its attention block from the `granite` row and its MoE FFN from `src/emitter/moe_families.rs`.
+
+A row refuses at load, naming the field, any variant the graph cannot reproduce. For the `mistral`, `ernie4_5`, `exaone4` and `olmo` rows this includes a non-null Mistral `sliding_window` (v0.1; v0.2 and later write `null`), ERNIE 4.5 `use_bias = true`, EXAONE 4 hybrid attention (`sliding_window_pattern`, or a `layer_types` entry other than `full_attention`) and the OLMo options listed in `src/emitter/dense_family_readers.rs` (for example `clip_qkv` or grouped key/value heads).
+
 ### Prefill from embeddings
 
 The emitter exposes a second, non-overloaded StableHLO module named
@@ -377,7 +383,16 @@ GLM-4.5 (`glm4_moe`), dots.llm1 (`dots1`), ERNIE-4.5-MoE (`ernie4_5_moe`), Grani
 - GraniteMoE reuses the dense Granite arm (the four multipliers) and routes with the renormalized softmax top-k. Its fused `input_linear` `[E, 2I, H]` bank is split at upload by `WeightSpec::ExpertRows` with the rows of `mlxcel_model_spec::fused_gate_up`, the same rule the MLX sanitizer uses. XLA refuses every quantized GraniteMoE checkpoint, including `mlx_lm.convert` `switch_mlp` exports, which MLX accepts; supporting those is a follow-up.
 - Qwen3.5-MoE is the Qwen3.5 VLM wrapper over the GatedDeltaNet hybrid with a gated shared expert; an all-MoE text config needs no dense `intermediate_size`.
 
-Qwen4-MoE (hyper-connections, n-gram embeddings, a sparse attention indexer), PhiMoE (sparsemixer), DeepSeek-V2/V3 (MLA on the standard decoder path, #4197) and gpt-oss (attention sinks, clamped SwiGLU, #4198) are refused while the config is read, each by name. The structural fixtures are `assets/{glm4-moe,dots1,ernie4-5-moe,granitemoe,qwen3-5-moe}-tiny`.
+Qwen4-MoE (hyper-connections, n-gram embeddings, a sparse attention indexer), PhiMoE (sparsemixer) and DeepSeek-V2/V3 (MLA on the standard decoder path, #4197) are refused while the config is read, each by name. The structural fixtures are `assets/{glm4-moe,dots1,ernie4-5-moe,granitemoe,qwen3-5-moe,gpt-oss}-tiny`.
+
+### gpt-oss (issue #4198)
+
+gpt-oss (`gpt_oss`) is a reader on two shared pieces this issue added, plus the YaRN tables of #4195 and the per-tensor quantization plan of #4193 (PR #4216; mxfp4 experts beside affine attention, router and embedding overrides). The backend-neutral facts (the SwiGLU `alpha` 1.702, the default `swiglu_limit` 7.0, the tensor names and the `layer_types` schedule) live in `mlxcel_model_spec::gpt_oss`, which the MLX model reads too.
+
+- **Attention sinks** (`Config::attn_sinks`). Each attention layer takes its `self_attn.sinks` `[n_q]` logits, and the shared attention core's softmax adds `exp(sink - m)` to the denominator with `m = max(max_k s_k, sink)`, which is `softmax([scores, sink])` with the sink column dropped. The one helper (`attention_probs`) serves the single-token decode, the ragged decode and prefill; `AttnLayout::sink_logits` maps query head `h = kv * g + j` onto each graph's score layout. The superseded uniform batched decode keeps its own attention and refuses a sink config.
+- **Clamped SwiGLU experts** (`ExpertAct::ClampedSwiGlu { limit, alpha }`, `MoeConfig::expert_bias`). `g = min(gate, limit)`, `u = clamp(up, -limit, limit)`, `out = (g * sigmoid(alpha * g)) * (u + 1)`. `moe::expert_activation` is the single activation of the masked-dense bank, both packed dispatches and the shared expert. The router bias `[E]` is added to the logits, and the stacked `gate_proj` / `up_proj` / `down_proj` biases are added per expert (gathered by expert id on the packed decode, sliced per chunk on packed prefill).
+- Routing is the renormalized softmax top-k (the softmax of the selected biased logits). The layers alternate sliding (window `sliding_window`) and full attention as `layer_types` declares; all-full attention is accepted too, and any other schedule is refused by name until the per-layer attention table is shared.
+- The packed expert bank runs the affine formula only, so an mxfp4 expert bank (gpt-oss-20b) is dequantized at load to f32, about 71 GiB for the 20B model's 24 layers; an affine bank (gpt-oss-120b-4bit) stays packed. Keeping an mxfp4 bank packed is a follow-up.
 
 ### Short-conv and Mamba2 hybrids (issue #4200)
 
@@ -587,8 +602,8 @@ form. It is the `src/validation.rs` module, run as a normal test:
 cargo test -p mlxcel-xla --lib validation
 ```
 
-`validation::REGISTERED` lists the fixtures (currently `llama-3.2-1b`, whose
-goldens live in `assets/llama-3.2-1b/`). The check honors `MLXCEL_XLA_PRECISION`:
+`validation::REGISTERED` lists the fixtures, each with its goldens in
+`assets/<arch>/` (the dense families included). The check honors `MLXCEL_XLA_PRECISION`:
 the goldens are the default `f32` graphs, so a byte-exact run under `f16` / `bf16`
 is rejected with a clear message instead of a confusing diff.
 
@@ -624,7 +639,11 @@ MLXCEL_XLA_PRECISION=f16 MLXCEL_XLA_DEVICE=metal cargo run --release \
 
 ### Adding a family is turnkey
 
-1. Emit correctly: extend `Config::from_json` and the emitter for the
+1. Emit correctly: a dense family that differs from Llama only in configuration
+   is a facts row in `mlxcel_model_spec::dense_family` plus a table row in
+   `src/emitter/dense_family.rs`, with a reader in
+   `src/emitter/dense_family_readers.rs` only for fields no other family has.
+   Anything else extends `Config::from_json` and the emitter for the
    architecture (the structural invariant tests in `emitter/mod.rs` cover the new
    switches: RoPE kind, q/k/v bias, tied / untied head, soft-caps).
 2. Prove it: `scripts/xla/validate_arch.sh --model <checkpoint>` must report a
@@ -788,6 +807,7 @@ upstream fused quantized-matmul, rather than forcing an int8-beats-f16 win in-tr
 | `src/iree.rs` | (feature `iree`) FFI to the shim; `IreeLlama` (single-seq) and `IreeRaggedLlama` (batched) load weights, compile + run the graphs. |
 | `src/checkpoint_shards.rs` | (feature `iree`) `Shards`: every shard mapped once and indexed by tensor name, with per-expert restacking (#4191). |
 | `src/checkpoint_root.rs` | `CheckpointRoot`: the per-family wrapper root a checkpoint uses, resolved once with the shared `mlxcel_model_spec::tensor_names` rule (#4191). |
+| `src/emitter/dense_family.rs` | (issue #4194) The declarative dense family table, one row per `model_type` family; `dense_family_readers.rs` holds the family-specific config readers. |
 | `src/batch.rs` | (feature `iree`) `XlaBatchEngine`: the continuous-batching engine (slots + queue + admit/decode/evict) and `XlaReferenceEngine` (single-seq reference for validation). The backend-neutral `Scheduler` bookkeeping is unit-tested without IREE. |
 | `src/validation.rs` | (issue #496) Reusable per-architecture structural harness: the `ArchFixture` registry + `check_arch` byte-exact golden gate + `emit_graphs` freeze primitive. Pure Rust; runs under `cargo test`. The execution tier lives in `scripts/xla/validate_arch.sh` + `spike/openxla/oracle_continuation.py`. |
 | `csrc/xla_iree.c` | C shim over the IREE runtime C API (one session, resident weights, threaded KV; single-seq `prefill`/`decode` plus the ragged `prefill_slot`/`decode_ragged` with a device-side per-slot KV write). |

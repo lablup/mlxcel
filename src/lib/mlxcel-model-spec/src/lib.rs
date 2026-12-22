@@ -25,9 +25,14 @@
 //!   non-finite tokens.
 //! - [`config_defaults`]: Hugging Face class defaults for fields a LLaVA
 //!   `text_config` leaves implicit.
+//! - [`dense_family`]: norm kind, block layout, query/key norm, RoPE layout
+//!   and tie default of the dense decoder families, plus OLMo's config
+//!   mapping and the NTK-alpha RoPE base.
 //! - [`expert_layout`]: per-expert MoE tensor names and the stacked
 //!   `switch_mlp` name they restack into.
 //! - [`fused_gate_up`]: the GraniteMoE fused gate/up expert bank split.
+//! - [`gpt_oss`]: gpt-oss tensor names, the clamped SwiGLU constants and
+//!   the per-layer attention kinds.
 //! - [`falcon_h1_layout`]: which muP contract a Falcon-H1 checkpoint follows,
 //!   from tensor shapes alone.
 //! - [`hybrid_layers`]: the LFM2 and GraniteMoeHybrid layer schedules, the
@@ -45,9 +50,11 @@
 
 pub mod config;
 pub mod config_defaults;
+pub mod dense_family;
 pub mod expert_layout;
 pub mod falcon_h1_layout;
 pub mod fused_gate_up;
+pub mod gpt_oss;
 pub mod hybrid_layers;
 pub mod layout;
 pub mod quant;

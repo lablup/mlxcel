@@ -25,6 +25,7 @@
 //! | GLM-4.5 (`glm4_moe`), dots.llm1 (`dots1`) | grouped sigmoid with a correction bias | stacked, leading dense layers |
 //! | ERNIE-4.5-MoE (`ernie4_5_moe`) | softmax, corrected selection | stacked, a dense/MoE layer schedule |
 //! | GraniteMoE (`granitemoe`) | softmax top-k, renormalized | fused gate/up (`input_linear`) |
+//! | gpt-oss (`gpt_oss`) | softmax top-k, renormalized, router bias | stacked `experts`, clamped SwiGLU with biases |
 
 use serde_json::Value;
 
@@ -256,6 +257,7 @@ pub(super) fn deepseek_sigmoid_moe(v: &Value, family: &'static str) -> Result<Mo
             correction_bias: "gate.e_score_correction_bias",
             shared_layout: SharedExpertLayout::Split,
         },
+        expert_bias: false,
     })
 }
 
@@ -343,6 +345,7 @@ pub(super) fn ernie4_5_moe(v: &Value, n_layers: usize) -> Result<MoeConfig, Stri
             correction_bias: ERNIE_CORRECTION_BIAS,
             shared_layout: SharedExpertLayout::Split,
         },
+        expert_bias: false,
     })
 }
 
@@ -401,6 +404,7 @@ pub(super) fn granitemoe(v: &Value, quantized: bool) -> Result<MoeConfig, String
             correction_bias: "gate.e_score_correction_bias",
             shared_layout: SharedExpertLayout::Split,
         },
+        expert_bias: false,
     })
 }
 
@@ -453,4 +457,109 @@ pub(super) fn adopt_ernie_correction_bias(
         ));
     }
     Ok(())
+}
+
+/// gpt-oss (`gpt_oss`, issue #4198): the top `num_experts_per_tok` biased
+/// router logits softmaxed among themselves, which is the softmax router with
+/// `norm_topk_prob`, as for GraniteMoE. The experts are the clamped SwiGLU of
+/// [`mlxcel_model_spec::gpt_oss`] with `swiglu_limit` (default 7.0), and the
+/// router and every expert projection carry a bias. No shared expert, every
+/// layer MoE. The MLX conversion keeps the stacked bank under `mlp.experts`
+/// and the router under `mlp.router`.
+pub(super) fn gpt_oss(v: &Value) -> Result<MoeConfig, String> {
+    use mlxcel_model_spec::gpt_oss::{DEFAULT_SWIGLU_LIMIT, EXPERTS, ROUTER, SWIGLU_ALPHA};
+    let f = Fields {
+        v,
+        family: "gpt_oss",
+    };
+    let n_experts = f.usize("num_local_experts")?;
+    // Released configs carry both names; HF reads `num_experts_per_tok`.
+    let top_k = match f.opt_usize("num_experts_per_tok")? {
+        Some(k) => k,
+        None => f.usize("experts_per_token")?,
+    };
+    let inter = f.usize("intermediate_size")?;
+    check_counts("gpt_oss", n_experts, top_k, inter)?;
+    let limit = f.f64_or("swiglu_limit", f64::from(DEFAULT_SWIGLU_LIMIT))?;
+    // Checked as the f32 the graph embeds, so a huge f64 cannot become inf and
+    // a tiny one cannot underflow to 0 (which would zero every expert).
+    let limit_f32 = limit as f32;
+    if !(limit_f32.is_finite() && limit_f32 > 0.0) {
+        return Err(format!(
+            "gpt_oss swiglu_limit {limit} must be a positive finite number"
+        ));
+    }
+    Ok(MoeConfig {
+        n_experts,
+        top_k,
+        intermediate: inter,
+        norm_topk_prob: true,
+        routed_scaling_factor: 1.0,
+        scoring: MoeScoring::Softmax,
+        expert_act: ExpertAct::ClampedSwiGlu {
+            limit: limit_f32,
+            alpha: SWIGLU_ALPHA,
+        },
+        shared: None,
+        first_k_dense: 0,
+        layer_mask: None,
+        weight_prefix: "mlp",
+        names: MoeTensorNames {
+            router: Some(ROUTER),
+            bank: ExpertBank::Stacked(EXPERTS),
+            shared: None,
+            correction_bias: "gate.e_score_correction_bias",
+            shared_layout: SharedExpertLayout::Split,
+        },
+        expert_bias: true,
+    })
+}
+
+/// gpt-oss's sliding-window schedule (issue #4198) as the emitter's
+/// `(sliding_window, sliding_pattern)`: the `layer_types` kinds
+/// ([`mlxcel_model_spec::gpt_oss::layer_types`]) must be the released
+/// alternation (even layers sliding, odd layers full), which is the period-2
+/// schedule; an all-full list needs no window. Any other schedule is refused
+/// by name, since the per-layer attention table is not shared yet.
+pub(super) fn gpt_oss_attention_schedule(
+    v: &Value,
+    n_layers: usize,
+) -> Result<(Option<usize>, usize), String> {
+    use mlxcel_model_spec::gpt_oss::{AttentionKind, layer_types};
+    let declared: Option<Vec<&str>> = match v.get("layer_types").filter(|x| !x.is_null()) {
+        None => None,
+        Some(list) => Some(
+            list.as_array()
+                .ok_or("gpt_oss `layer_types` must be an array of strings")?
+                .iter()
+                .map(|x| {
+                    x.as_str()
+                        .ok_or("gpt_oss `layer_types` must be an array of strings")
+                })
+                .collect::<Result<_, _>>()?,
+        ),
+    };
+    let kinds = layer_types(declared.as_deref(), n_layers)?;
+    if kinds.iter().all(|&k| k == AttentionKind::Full) {
+        return Ok((None, 2));
+    }
+    let alternating = kinds
+        .iter()
+        .enumerate()
+        .all(|(i, &k)| (k == AttentionKind::Full) == (i + 1).is_multiple_of(2));
+    if !alternating {
+        return Err(
+            "gpt_oss layer_types must alternate sliding_attention / full_attention starting \
+             with a sliding layer (or be all full_attention); another schedule needs the \
+             per-layer attention table, which the OpenXLA emitter does not share yet"
+                .to_string(),
+        );
+    }
+    let window = Fields {
+        v,
+        family: "gpt_oss",
+    }
+    .usize("sliding_window")?;
+    mlxcel_core::cache::cache_window("gpt-oss", window, true)?;
+    Ok((Some(window), 2))
 }

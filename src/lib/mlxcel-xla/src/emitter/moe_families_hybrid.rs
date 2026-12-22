@@ -79,6 +79,7 @@ pub(super) fn lfm2_moe(v: &Value, n_layers: usize) -> Result<MoeConfig, String> 
         first_k_dense,
         layer_mask: None,
         weight_prefix: "feed_forward",
+        expert_bias: false,
         names: MoeTensorNames {
             router: Some("gate"),
             bank: ExpertBank::Stacked("switch_mlp"),
@@ -129,6 +130,7 @@ pub(super) fn granite_hybrid_moe(v: &Value) -> Result<Option<MoeConfig>, String>
         first_k_dense: 0,
         layer_mask: None,
         weight_prefix: "block_sparse_moe",
+        expert_bias: false,
         names: MoeTensorNames {
             router: Some("router.layer"),
             bank: ExpertBank::Stacked("switch_mlp"),
