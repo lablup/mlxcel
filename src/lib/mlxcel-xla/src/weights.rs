@@ -908,6 +908,9 @@ pub(crate) fn slice_expert_rows(
             buf.len()
         ));
     }
+    if rows == 0 || cols == 0 {
+        return Err(format!("an empty [{experts}, {rows}, {cols}] expert bank"));
+    }
     if start > end || end > rows {
         return Err(format!(
             "expert row slice [{start}, {end}) out of range for {rows} rows"
@@ -2445,6 +2448,9 @@ mod tests {
         assert!(slice_expert_rows(&buf, &[2, 4, 2], 3, 5).is_err());
         assert!(slice_expert_rows(&buf, &[4, 4], 0, 1).is_err());
         assert!(slice_expert_rows(&buf, &[2, 4, 3], 0, 1).is_err());
+        // An empty band per expert is refused, not a chunking panic.
+        assert!(slice_expert_rows(&[], &[2, 0, 2], 0, 0).is_err());
+        assert!(slice_expert_rows(&[], &[2, 4, 0], 0, 1).is_err());
     }
 
     /// `slice_rows` extracts a row band of a row-major `[out, in]` buffer and

@@ -2496,13 +2496,16 @@ impl Config {
             ExpertAct::Relu2 => 2,
         };
         let hidden = self.hidden as u128;
-        let routed = m.n_experts as u128 * m.intermediate as u128;
+        // Saturating, so an absurd config reads as too big and is refused.
+        let routed = (m.n_experts as u128).saturating_mul(m.intermediate as u128);
         let shared = m.shared.map_or(0, |s| s.intermediate as u128);
-        let per_layer = projections * hidden * (routed + shared);
+        let per_layer = projections
+            .saturating_mul(hidden)
+            .saturating_mul(routed.saturating_add(shared));
         let layers = (0..self.n_layers)
             .filter(|&li| self.is_moe_layer(li))
             .count() as u128;
-        4 * per_layer * layers
+        per_layer.saturating_mul(layers).saturating_mul(4)
     }
 }
 

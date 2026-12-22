@@ -194,6 +194,27 @@ fn granitemoe_splits_the_fused_gate_up_bank_through_the_spec_rule() {
     assert!(error.contains("input_linear"), "{error}");
 }
 
+/// Widths whose products overflow a `usize` are refused by name while the
+/// config is read, not wrapped into a wrong shape.
+#[test]
+fn overflowing_moe_widths_are_refused() {
+    let huge = usize::MAX / 2 + 1;
+    let glm = GLM
+        .replace("\"n_shared_experts\": 1", "\"n_shared_experts\": 4")
+        .replace(
+            "\"moe_intermediate_size\": 6",
+            &format!("\"moe_intermediate_size\": {huge}"),
+        );
+    let error = Config::from_json_str(&glm).unwrap_err();
+    assert!(error.contains("overflows"), "{error}");
+    let granite = GRANITE.replace(
+        "\"intermediate_size\": 6",
+        &format!("\"intermediate_size\": {huge}"),
+    );
+    let error = Config::from_json_str(&granite).unwrap_err();
+    assert!(error.contains("overflows"), "{error}");
+}
+
 #[test]
 fn qwen3_5_moe_wrapper_reads_the_text_hybrid_without_a_dense_width() {
     let c = parse(QWEN35);

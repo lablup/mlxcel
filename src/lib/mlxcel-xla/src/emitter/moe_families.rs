@@ -131,6 +131,14 @@ fn check_counts(family: &str, n_experts: usize, top_k: usize, inter: usize) -> R
     Ok(())
 }
 
+/// The concatenated shared-expert width `n_shared * inter`, refused by name
+/// when the config's product does not fit a `usize`.
+fn shared_width(family: &str, n_shared: usize, inter: usize) -> Result<usize, String> {
+    n_shared.checked_mul(inter).ok_or_else(|| {
+        format!("{family} n_shared_experts {n_shared} * moe_intermediate_size {inter} overflows")
+    })
+}
+
 /// GLM-4.5 (`glm4_moe`) and dots.llm1 (`dots1`): the DeepSeek-V3 router. The
 /// sigmoid scores plus `e_score_correction_bias` select the experts within the
 /// best `topk_group` of `n_group` groups; the combine weights are the
@@ -205,7 +213,7 @@ pub(super) fn deepseek_sigmoid_moe(v: &Value, family: &'static str) -> Result<Mo
         },
         expert_act: ExpertAct::SwiGlu,
         shared: (n_shared > 0).then_some(SharedExpertConfig {
-            intermediate: n_shared * inter,
+            intermediate: shared_width(family, n_shared, inter)?,
             gated: false,
         }),
         first_k_dense,
@@ -297,7 +305,7 @@ pub(super) fn ernie4_5_moe(v: &Value, n_layers: usize) -> Result<MoeConfig, Stri
         scoring: MoeScoring::SoftmaxCorrected,
         expert_act: ExpertAct::SwiGlu,
         shared: (n_shared > 0).then_some(SharedExpertConfig {
-            intermediate: n_shared * inter,
+            intermediate: shared_width("ernie4_5_moe", n_shared, inter)?,
             gated: false,
         }),
         first_k_dense: if prefix { first_moe } else { 0 },
@@ -339,6 +347,11 @@ pub(super) fn granitemoe(v: &Value, quantized: bool) -> Result<MoeConfig, String
     let top_k = f.usize("num_experts_per_tok")?;
     let inter = f.usize("intermediate_size")?;
     check_counts("granitemoe", n_experts, top_k, inter)?;
+    if inter.checked_mul(2).is_none() {
+        return Err(format!(
+            "granitemoe intermediate_size {inter} overflows the fused gate/up bank"
+        ));
+    }
     Ok(MoeConfig {
         n_experts,
         top_k,
