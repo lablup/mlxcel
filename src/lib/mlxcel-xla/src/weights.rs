@@ -486,6 +486,49 @@ fn push_kimi_layer_specs_for(
     }
 }
 
+/// One standard-decoder MLA attention's tensor list (issue #4197), in exactly
+/// the order `emitter::model::take_layer_weights` declares it: the q LoRA
+/// triple (`q_a_proj`, `q_a_layernorm`, `q_b_proj`) or the direct `q_proj`,
+/// the latent projection and its norm, the fused `kv_b_proj` or the split
+/// `embed_q` / `unembed_out` pair, then `o_proj`. The split pair is loaded
+/// whole in the checkpoint's per-head layout, as Kimi-Linear's is.
+fn push_mla_attention_specs(
+    out: &mut Vec<WeightSpec>,
+    m: &crate::emitter::MlaConfig,
+    a: &str,
+    quant: bool,
+) {
+    if m.q_lora_rank.is_some() {
+        push_proj(out, format!("{a}q_a_proj.weight"), quant);
+        out.push(WeightSpec::Whole(format!("{a}q_a_layernorm.weight")));
+        push_proj(out, format!("{a}q_b_proj.weight"), quant);
+    } else {
+        push_proj(out, format!("{a}q_proj.weight"), quant);
+    }
+    push_proj(out, format!("{a}kv_a_proj_with_mqa.weight"), quant);
+    out.push(WeightSpec::Whole(format!("{a}kv_a_layernorm.weight")));
+    match m.kv_layout {
+        mlxcel_model_spec::mla::KvLayout::Fused => {
+            push_proj(
+                out,
+                format!("{a}{}", mlxcel_model_spec::mla::KV_B_PROJ),
+                quant,
+            );
+        }
+        mlxcel_model_spec::mla::KvLayout::Split => {
+            out.push(WeightSpec::Whole(format!(
+                "{a}{}",
+                mlxcel_model_spec::mla::EMBED_Q
+            )));
+            out.push(WeightSpec::Whole(format!(
+                "{a}{}",
+                mlxcel_model_spec::mla::UNEMBED_OUT
+            )));
+        }
+    }
+    push_proj(out, format!("{a}o_proj.weight"), quant);
+}
+
 /// [`weight_specs`] with the packed-path decision passed explicitly (so it is
 /// testable without the `MLXCEL_XLA_QUANT` env). `quant` already folds in
 /// [`Config::supports_packed_quant`], so it is `true` only for the standard Llama
@@ -631,22 +674,8 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
         // factors; ordinary families keep wk/wo/wq/wv in their historical order.
         if !has_attn {
             // FFN-only block: no attention projections.
-        } else if cfg.mla.is_some() {
-            push_proj(&mut out, format!("{p}self_attn.q_a_proj.weight"), quant);
-            out.push(WeightSpec::Whole(format!(
-                "{p}self_attn.q_a_layernorm.weight"
-            )));
-            push_proj(&mut out, format!("{p}self_attn.q_b_proj.weight"), quant);
-            push_proj(
-                &mut out,
-                format!("{p}self_attn.kv_a_proj_with_mqa.weight"),
-                quant,
-            );
-            out.push(WeightSpec::Whole(format!(
-                "{p}self_attn.kv_a_layernorm.weight"
-            )));
-            push_proj(&mut out, format!("{p}self_attn.kv_b_proj.weight"), quant);
-            push_proj(&mut out, format!("{p}self_attn.o_proj.weight"), quant);
+        } else if let Some(m) = cfg.mla {
+            push_mla_attention_specs(&mut out, &m, &format!("{p}self_attn."), quant);
         } else if cfg.fused_qkv {
             let qkv = phi4_base_projection(cfg, fused_qkv_name(cfg, &p));
             out.push(WeightSpec::Rows {

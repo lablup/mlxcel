@@ -39,6 +39,8 @@
 //! - [`falcon_h1_layout`]: which muP contract a Falcon-H1 checkpoint follows,
 //!   from tensor shapes alone.
 //! - [`layout`]: depthwise conv orientation, from shapes alone.
+//! - [`mla`]: the multi-head latent attention expansion layout, from tensor
+//!   names, and the DeepSeek YaRN softmax-scale correction.
 //! - [`quant`]: MLX quantization mode names, the runtime-free mode and layout
 //!   checks, the block-float scalar decoders, and the per-tensor quantization
 //!   plan.
@@ -59,6 +61,7 @@ pub mod gemma4_layout;
 pub mod gemma4_per_layer;
 pub mod gpt_oss;
 pub mod layout;
+pub mod mla;
 pub mod quant;
 pub mod shard;
 pub mod stop_tokens;
