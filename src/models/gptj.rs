@@ -233,6 +233,7 @@ impl GptJModel {
         let dir = model_dir.as_ref();
         let json = std::fs::read_to_string(dir.join("config.json"))
             .map_err(|e| format!("Failed to read config.json: {e}"))?;
+        let json = crate::models::sanitize_config_json(&json);
         let args: GptJConfig =
             serde_json::from_str(&json).map_err(|e| format!("Failed to parse config.json: {e}"))?;
         args.validate()?;

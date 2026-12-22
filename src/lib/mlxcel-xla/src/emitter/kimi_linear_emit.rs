@@ -193,6 +193,7 @@ pub(super) fn take_layer_weights(
         in_ln_bias: None,
         post_ln_bias: None,
         wo_bias: None,
+        sinks: None,
         down_bias: None,
         gate_bias: None,
         up_bias: None,
@@ -202,6 +203,8 @@ pub(super) fn take_layer_weights(
         rwkv7: None,
         delta: None,
         kda: delta_w,
+        layer_scalar: None,
+        ple: None,
     }
 }
 

@@ -35,7 +35,7 @@
 //!
 //! All three are carried as [`TransportMessage::Control`] with a JSON payload,
 //! matching the existing convention of riding cache metadata inside JSON (the KV
-//! tensor bytes stay on the binary `TensorData` frame). The control payloads are
+//! tensor bytes stay raw on the binary `TensorData` frame). The control payloads are
 //! tiny (token ids and sampling scalars), so JSON keeps them debuggable without
 //! a measurable cost.
 //!

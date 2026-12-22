@@ -217,7 +217,8 @@ pub struct ZImageConfig {
 fn read_json(path: &Path) -> Result<Value> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("Missing Z-Image config: {}", path.display()))?;
-    serde_json::from_str(&text).with_context(|| format!("cannot parse {}", path.display()))
+    serde_json::from_str(&crate::models::sanitize_config_json(&text))
+        .with_context(|| format!("cannot parse {}", path.display()))
 }
 
 impl ZImageConfig {

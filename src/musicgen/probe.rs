@@ -35,6 +35,7 @@ pub(super) fn detect_music_family_in<'a>(
     families: &'a [MusicFamily],
 ) -> Option<&'a MusicFamily> {
     let text = std::fs::read_to_string(path.join("config.json")).ok()?;
+    let text = crate::models::sanitize_config_json(&text);
     let config: Map<String, Value> = serde_json::from_str(&text).ok()?;
     families.iter().find(|family| (family.matches)(&config))
 }

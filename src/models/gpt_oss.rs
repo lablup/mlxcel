@@ -101,7 +101,7 @@ fn regex_replace_layer(prefix: &str) -> String {
 }
 
 fn default_swiglu_limit() -> f32 {
-    7.0
+    mlxcel_model_spec::gpt_oss::DEFAULT_SWIGLU_LIMIT
 }
 
 /// Per-component quantization config with per-layer overrides
@@ -257,18 +257,12 @@ impl ModelArgs {
         crate::models::model_owned::cache_window("GPT-OSS", self.sliding_window, has_sliding_layer)
     }
 
-    /// Get the layer_types list, defaulting to alternating sliding/full pattern
+    /// Get the layer_types list, defaulting to the alternating sliding/full
+    /// pattern the shared gpt-oss spec defines (issue #4198).
     pub fn layer_types_list(&self) -> Vec<String> {
         self.layer_types.clone().unwrap_or_else(|| {
-            (0..self.num_hidden_layers)
-                .map(|i| {
-                    if i % 2 == 0 {
-                        "sliding_attention".to_string()
-                    } else {
-                        "full_attention".to_string()
-                    }
-                })
-                .collect()
+            let kinds = mlxcel_model_spec::gpt_oss::default_layer_types(self.num_hidden_layers);
+            mlxcel_model_spec::gpt_oss::layer_type_names(&kinds)
         })
     }
 
@@ -1049,6 +1043,7 @@ impl GptOssModel {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 

@@ -1149,7 +1149,7 @@ pub fn declared_optiq_vision_sidecar(dir: &Path) -> Option<std::path::PathBuf> {
     // them the way the model loader's `sanitize_config_json` does, so such a
     // config still declares its sidecar here.
     Some(text)
-        .map(|text| text.replace("Infinity", "1e38").replace("NaN", "0.0"))
+        .map(|text| mlxcel_model_spec::config::sanitize_config_json(&text))
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .and_then(|config| optiq_vision_sidecar_path(&config).ok().flatten())
         .filter(|sidecar| sidecar.components().count() > 1)

@@ -396,7 +396,8 @@ pub fn xla_image_context_floor(model_path: &Path) -> Option<usize> {
 
 /// Read `config.json` without loading anything else.
 fn read_config_json(model_path: &Path) -> Option<serde_json::Value> {
-    serde_json::from_str(&std::fs::read_to_string(model_path.join("config.json")).ok()?).ok()
+    let text = std::fs::read_to_string(model_path.join("config.json")).ok()?;
+    serde_json::from_str(&crate::models::sanitize_config_json(&text)).ok()
 }
 
 /// Worst-case LLaVA image expansion.

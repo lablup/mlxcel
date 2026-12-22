@@ -867,11 +867,8 @@ fn packed_scale_dtype(model_dir: &Path, cfg: &RuntimeConfig) -> Result<QuantScal
     let wanted: Vec<String> = cfg
         .weight_specs()
         .into_iter()
-        .filter_map(|spec| match spec {
-            WeightSpec::QuantRaw {
-                name,
-                part: QuantPart::Scales | QuantPart::Biases,
-            } => Some(name),
+        .filter_map(|spec| match spec.quant_raw_part() {
+            Some((name, QuantPart::Scales | QuantPart::Biases)) => Some(name.to_string()),
             _ => None,
         })
         .collect();
@@ -1148,6 +1145,19 @@ impl RuntimeConfig {
 
     fn supports_f16_resident(&self) -> bool {
         matches!(self, Self::Dense(config) if config.supports_f16_resident())
+    }
+
+    /// The shim's embeddings-entry kind: 0 the ordinary
+    /// `prefill_embeddings.main`, 1 Gemma3n's `prefill_embeddings_ple.main`
+    /// with its dense PLE argument, 2 no embeddings entry because the graphs
+    /// build their per-layer input embeddings from the token ids (Gemma 4
+    /// E2B / E4B, issue #4234).
+    fn prefill_embeddings_kind(&self) -> c_int {
+        match self {
+            Self::Dense(config) if config.per_layer_input.is_some() => 2,
+            Self::Dense(_) => 0,
+            Self::Gemma3n(_) => 1,
+        }
     }
 
     fn dense_ple_shape(&self) -> Option<[usize; 3]> {
@@ -1741,10 +1751,37 @@ const AGGRESSIVE_FUSION_FLAG: &str = "--iree-dispatch-creation-enable-aggressive
 /// (IREE 3.12.0rc20260721). The Jamba, Qwen2-MoE and OLMoE ragged decode goldens
 /// all fail that way with the flag and compile without it. Sigmoid routing
 /// (#3411) already uses a single-result argmax and keeps the flag.
-fn decode_compile_flags(cfg: &RuntimeConfig, flags: &[String]) -> Vec<String> {
+///
+/// issue #4196: a multi-row decode (the ragged continuous-batching graph)
+/// whose MoE routes more than six experts per token stays on the defaults as
+/// well ([`Config::multi_row_decode_needs_default_fusion`]). The routers pick their top-k with one
+/// argmax-and-mask step per expert, and with aggressive fusion and two or more
+/// rows iree-compile's CUDA compile time grows without bound in k. On the
+/// GLM-4.5-Air graph (3 layers, 128 experts) at top-k 8 or 7 it did not finish
+/// in 170 s at any batch of 2 to 8, where top-k 6 compiles in 10 s at batch 8
+/// and the default flags compile every case in about 6 s (IREE 3.14.0). The
+/// single-row decode compiles in 2 s at top-k 8 and keeps the flag. The rule
+/// reads only top-k, so it also moves GLM-4.5 (top-8) and Kimi-Linear (top-8
+/// sigmoid) ragged decodes to the defaults; Nemotron-H and dots.llm1 (top-6)
+/// keep the flag.
+///
+/// issue #4234: a decode with per-layer input embeddings (Gemma 4 E2B / E4B)
+/// stays on the defaults, for the reason Gemma3n does. The scaled input
+/// embedding feeds both the first layer's RMSNorm and the per-layer
+/// projection, and aggressive fusion pulls that multi-use producer into the
+/// RMSNorm reduction dispatch as a second, unreduced result, which the CUDA
+/// `VectorDistribute` pipeline cannot distribute (`'func.func' op failed to
+/// distribute` on the `[1536]` reduction of gemma-4-e2b, single-row and
+/// ragged; IREE 3.14.0). The tiny fixture compiles either way, so the guard is
+/// `decode_flags_tests::gemma4_e2b_cuda_decode_compiles` on the checkpoint's
+/// own config.
+fn decode_compile_flags(cfg: &RuntimeConfig, decode_rows: usize, flags: &[String]) -> Vec<String> {
     let mut decode_flags = flags.to_vec();
     match cfg {
         RuntimeConfig::Dense(config) if config.has_softmax_moe() => {}
+        RuntimeConfig::Dense(config)
+            if config.multi_row_decode_needs_default_fusion(decode_rows) => {}
+        RuntimeConfig::Dense(config) if config.per_layer_input.is_some() => {}
         RuntimeConfig::Dense(_) => decode_flags.push(AGGRESSIVE_FUSION_FLAG.to_string()),
         RuntimeConfig::Gemma3n(_) => {}
     }
@@ -1789,6 +1826,7 @@ fn compile_bundle(
     prefill_embeddings_deepstack: Option<(&str, &str)>,
     decode_mlir: &str,
     decode_tag: &str,
+    decode_rows: usize,
 ) -> Result<CompiledBundle, String> {
     let iree_compile = iree_compile_bin()?;
     if !iree_compile.exists() {
@@ -1799,7 +1837,7 @@ fn compile_bundle(
     }
     let cache = crate::cache_dir::xla_cache_dir(crate::cache_dir::XlaCache::Vmfb)?;
     let flags = bundle_compile_flags(device, cfg, gemma3n_qmv || native_cuda_ptx, &cache)?;
-    let decode_flags = decode_compile_flags(cfg, &flags);
+    let decode_flags = decode_compile_flags(cfg, decode_rows, &flags);
     let pre = compile_one(
         &iree_compile,
         prefill_mlir,
@@ -1888,11 +1926,14 @@ fn compile_vmfbs(
             // Issue #3339 (carry-over from #3338): the embeddings prefill has no
             // recurrent-state contract and refuses a recurrent config, so a
             // recurrent bundle is the token prefill plus the decode only.
-            let prefill_embeddings = if config.has_recurrent_state() {
-                None
-            } else {
-                Some(emit_prefill_embeddings_with(config, true, precision)?)
-            };
+            // A per-layer-input config (Gemma 4 E2B / E4B, #4234) has none
+            // either: its per-layer embeddings come from the token ids.
+            let prefill_embeddings =
+                if config.has_recurrent_state() || config.per_layer_input.is_some() {
+                    None
+                } else {
+                    Some(emit_prefill_embeddings_with(config, true, precision)?)
+                };
             (
                 emit_prefill_with(config, true, precision),
                 prefill_embeddings,
@@ -1929,6 +1970,7 @@ fn compile_vmfbs(
             .map(|mlir| (mlir, "prefill_embeddings_deepstack")),
         &decode,
         "decode",
+        1,
     )
 }
 
@@ -2734,7 +2776,7 @@ where
 
             let needs_widened = tensor_idxs
                 .iter()
-                .any(|&i| !matches!(specs[i], WeightSpec::QuantRaw { .. }));
+                .any(|&i| specs[i].quant_raw_part().is_none());
             let widen_started = std::time::Instant::now();
             let widened: Option<(Vec<f32>, Vec<usize>)> = if needs_widened {
                 // Widen the whole tensor to row-major `[out, in]` (or `[out]`) f32 (the
@@ -2780,7 +2822,13 @@ where
             let mut owned_widened = widened;
             for i in tensor_idxs {
                 remaining -= 1;
-                if let WeightSpec::QuantRaw { part, .. } = &specs[i] {
+                if let Some((_, part)) = specs[i].quant_raw_part() {
+                    // A row band of a fused projection (issue #4200) uploads
+                    // rows `[start, end)` of the part.
+                    let band = match &specs[i] {
+                        WeightSpec::QuantRawRows { start, end, .. } => Some((*start, *end)),
+                        _ => None,
+                    };
                     let (code, expect) = match part {
                         QuantPart::Packed => (WDT_U32, Dtype::U32),
                         // issue #603: the dtype the emitter declared for this arg.
@@ -2805,7 +2853,7 @@ where
                     // shape `take_moe_weights` declares (one expert per row).
                     let shape = match t.shape() {
                         [rows, cols] => [*rows, *cols],
-                        [experts, out, cols] => [*experts, out * cols],
+                        [experts, out, cols] if band.is_none() => [*experts, out * cols],
                         other => {
                             return Err(format!(
                                 "quant part {name} is rank {} (expected 2, or 3 for an expert bank)",
@@ -2813,10 +2861,30 @@ where
                             ));
                         }
                     };
+                    let (bytes, shape) = match band {
+                        None => (t.data().to_vec(), shape),
+                        Some((start, end)) => {
+                            let row_bytes = t
+                                .data()
+                                .len()
+                                .checked_div(shape[0])
+                                .ok_or_else(|| format!("quant part {name} has no rows"))?;
+                            let band = (start < end && end <= shape[0])
+                                .then(|| t.data().get(start * row_bytes..end * row_bytes))
+                                .flatten()
+                                .ok_or_else(|| {
+                                    format!(
+                                        "quant part {name}: rows {start}..{end} are outside its {} rows",
+                                        shape[0]
+                                    )
+                                })?;
+                            (band.to_vec(), [end - start, shape[1]])
+                        }
+                    };
                     let mut dims = [0i64; 4];
                     dims[0] = checked_ffi_i64(shape[0], &format!("weight {name} dim 0"))?;
                     dims[1] = checked_ffi_i64(shape[1], &format!("weight {name} dim 1"))?;
-                    emit_weight!(i, WeightBuf::Raw(t.data().to_vec()), code, 2, dims)?;
+                    emit_weight!(i, WeightBuf::Raw(bytes), code, 2, dims)?;
                     continue;
                 }
 
@@ -2914,6 +2982,31 @@ where
                             emit_weight!(i, WeightBuf::F32(data), WDT_F32, 2, dims)?;
                         }
                     }
+                    WeightSpec::ExpertRows { start, end, .. } => {
+                        // A fused expert bank's row band (issue #4196): f32
+                        // `[E, end - start, in]`, uploaded as stored like `Whole`.
+                        // The band must be the gate or the up half the shared
+                        // split rule gives for this checkpoint shape.
+                        let split = mlxcel_model_spec::fused_gate_up::split_fused_gate_up(shape)
+                            .map_err(|e| format!("weight {name}: {e}"))?;
+                        if ![&split.gate, &split.up].contains(&&(*start..*end)) {
+                            return Err(format!(
+                                "weight {name} has shape {shape:?}, whose gate/up halves are \
+                                 {:?} / {:?}; the config expects rows {start}..{end}",
+                                split.gate, split.up
+                            ));
+                        }
+                        let sliced =
+                            crate::weights::slice_expert_rows(data_ref, shape, *start, *end)
+                                .map_err(|e| format!("expert row slice {name}: {e}"))?;
+                        dims[0] = checked_ffi_i64(shape[0], &format!("weight {name} experts"))?;
+                        dims[1] = checked_ffi_i64(*end - *start, &format!("weight {name} rows"))?;
+                        dims[2] = checked_ffi_i64(shape[2], &format!("weight {name} cols"))?;
+                        if remaining == 0 {
+                            drop(owned_widened.take());
+                        }
+                        emit_weight!(i, WeightBuf::F32(sliced), WDT_F32, 3, dims)?;
+                    }
                     WeightSpec::Elements { start, end, .. } => {
                         if shape.len() != 1 {
                             return Err(format!(
@@ -2938,7 +3031,23 @@ where
                         }
                         emit_weight!(i, buf, WDT_F32, 1, dims)?;
                     }
-                    WeightSpec::QuantRaw { .. } => {
+                    WeightSpec::StoredRows { start, end, .. } => {
+                        if shape.len() != 2 {
+                            return Err(format!(
+                                "row-band weight {name} is rank {} (expected 2)",
+                                shape.len()
+                            ));
+                        }
+                        let sliced = slice_rows(data_ref, shape[0], *start, *end)
+                            .map_err(|e| format!("row band {name}: {e}"))?;
+                        dims[0] = checked_ffi_i64(*end - *start, &format!("weight {name} rows"))?;
+                        dims[1] = checked_ffi_i64(shape[1], &format!("weight {name} cols"))?;
+                        if remaining == 0 {
+                            drop(owned_widened.take());
+                        }
+                        emit_weight!(i, WeightBuf::F32(sliced), WDT_F32, 2, dims)?;
+                    }
+                    WeightSpec::QuantRaw { .. } | WeightSpec::QuantRawRows { .. } => {
                         unreachable!("QuantRaw is handled by the early-continue above")
                     }
                 }
@@ -2970,6 +3079,9 @@ fn whole_graph_shape(name: &str, shape: &[usize]) -> Vec<usize> {
     let depthwise_conv = name.ends_with("mixer.conv1d.weight")
         || name.ends_with("mamba.conv1d.weight")
         || name.ends_with("linear_attn.conv1d.weight")
+        // LFM2's short conv (issue #4200). The leading `.` keeps Kimi
+        // Linear's `q_conv.conv.weight` (declared `[C, K, 1]`) out.
+        || name.ends_with(".conv.conv.weight")
         || name.ends_with("temporal_block.conv_1d.weight");
     match shape {
         [channels, kernel, 1]
@@ -3246,7 +3358,7 @@ fn create_ctx_with_diagnostics(
             ffi.context_capacity,
             ffi.hidden,
             cfg.position_mode().ffi_code(),
-            i32::from(cfg.dense_ple_shape().is_some()),
+            cfg.prefill_embeddings_kind(),
             ffi.dense_ple_layers,
             ffi.dense_ple_hidden,
             ffi.model_layers,
@@ -3428,7 +3540,7 @@ impl IreeLlama {
         }
         // issue #3585: keep a quantized MoE expert bank packed, after the
         // projection decision so the metadata dtype covers every packed part.
-        packed_experts::resolve_packed_experts(model_dir, &mut cfg, device);
+        packed_experts::resolve_packed_experts(model_dir, &mut cfg, device)?;
         report_load_timing("language-config", load_started);
         runtime_ffi_dimensions(&cfg, cfg.weight_specs().len())?;
         let gemma3_vlm_contract = gemma3_vlm_compatibility(model_dir, &cfg)?;
@@ -4124,7 +4236,7 @@ impl IreeRaggedLlama {
         }
         // issue #3585: the ragged engine keeps the bank packed exactly as the
         // single-sequence engine does, so their graphs and uploads match.
-        packed_experts::resolve_packed_experts(model_dir, &mut cfg, device);
+        packed_experts::resolve_packed_experts(model_dir, &mut cfg, device)?;
         runtime_ffi_dimensions(&cfg, cfg.weight_specs().len())?;
         report_load_timing("ragged-config", load_started);
         // Emit the logits prefill + the ragged decode graph for this model + b_max
@@ -4151,11 +4263,13 @@ impl IreeRaggedLlama {
                     )?;
                     // A recurrent bundle has no embeddings prefill (its graph
                     // has no state contract), as on the single-sequence path.
-                    let prefill_embeddings = if config.has_recurrent_state() {
-                        None
-                    } else {
-                        Some(emit_prefill_embeddings_with(config, false, precision)?)
-                    };
+                    // Neither has a per-layer-input config (#4234).
+                    let prefill_embeddings =
+                        if config.has_recurrent_state() || config.per_layer_input.is_some() {
+                            None
+                        } else {
+                            Some(emit_prefill_embeddings_with(config, false, precision)?)
+                        };
                     (
                         emit_prefill_with(config, false, precision),
                         prefill_embeddings,
@@ -4205,6 +4319,7 @@ impl IreeRaggedLlama {
                 .map(|mlir| (mlir, "prefill_embeddings_deepstack_logits")),
             &decode_mlir,
             &format!("decode_ragged_logits_b{b_max}"),
+            b_max,
         )?;
         report_load_timing("ragged-compile", compile_started);
         #[cfg(feature = "diagnostics")]
@@ -5181,6 +5296,7 @@ mod whole_graph_shape_tests {
             "model.layers.3.mamba.conv1d.weight",
             "model.layers.1.temporal_block.conv_1d.weight",
             "model.layers.0.linear_attn.conv1d.weight",
+            "model.layers.0.conv.conv.weight",
         ] {
             assert_eq!(whole_graph_shape(name, &[40, 4, 1]), [40, 1, 4], "{name}");
             assert_eq!(whole_graph_shape(name, &[40, 1, 4]), [40, 1, 4], "{name}");

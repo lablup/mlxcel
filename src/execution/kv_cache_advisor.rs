@@ -330,6 +330,7 @@ pub fn advise_kv_cache_modes(model_path: &Path, kv_mode: KVCacheMode) -> Vec<KvC
         Ok(s) => s,
         Err(_) => return Vec::new(),
     };
+    let config_str = crate::models::sanitize_config_json(&config_str);
     let config: serde_json::Value = match serde_json::from_str(&config_str) {
         Ok(c) => c,
         Err(_) => return Vec::new(),

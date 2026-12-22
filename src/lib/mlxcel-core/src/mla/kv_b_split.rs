@@ -105,7 +105,11 @@ pub fn decompose_kv_b_proj(
 
     let kv_b_key = format!("{attn_prefix}.kv_b_proj.weight");
     let embed_q_key = format!("{attn_prefix}.embed_q.weight");
-    if weights.contains_key(&embed_q_key) || !weights.contains_key(&kv_b_key) {
+    // The layout rule is shared with the OpenXLA loader (issue #4197): an
+    // `embed_q` prefix is already split, and only a fused one is decomposed.
+    if mlxcel_model_spec::mla::kv_layout(attn_prefix, |name| weights.contains_key(name))
+        != Some(mlxcel_model_spec::mla::KvLayout::Fused)
+    {
         return Ok(false);
     }
 

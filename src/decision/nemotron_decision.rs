@@ -99,7 +99,7 @@ impl NemotronDecisionModel {
     pub(crate) fn load(dir: &Path) -> Result<Self> {
         let config: Value = std::fs::read_to_string(dir.join("config.json"))
             .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
+            .and_then(|text| serde_json::from_str(&crate::models::sanitize_config_json(&text)).ok())
             .with_context(|| format!("{}: cannot read config.json", dir.display()))?;
         let max_positions = config
             .get("max_position_embeddings")

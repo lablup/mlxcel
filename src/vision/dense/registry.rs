@@ -157,7 +157,8 @@ pub(super) fn read_checkpoint_config<T: serde::de::DeserializeOwned>(path: &Path
         raw.len() as u64 <= LIMIT,
         "dense config exceeds 8 MiB limit"
     );
-    serde_json::from_slice(&raw).with_context(|| format!("parse {}", config_path.display()))
+    serde_json::from_slice(&crate::models::sanitize_config_json_bytes(&raw))
+        .with_context(|| format!("parse {}", config_path.display()))
 }
 
 fn checkpoint_model_type(path: &Path) -> Result<String> {

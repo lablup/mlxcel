@@ -412,11 +412,10 @@ impl QwenImageTransformer {
 /// a `.scales` without one is an error.
 fn read_quantization(dir: &Path, weights: &WeightMap) -> Result<Option<LinearQuant>> {
     let path = dir.join("config.json");
-    let config: Value = serde_json::from_str(
-        &std::fs::read_to_string(&path)
-            .with_context(|| format!("cannot read {}", path.display()))?,
-    )
-    .with_context(|| format!("cannot parse {}", path.display()))?;
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    let config: Value = serde_json::from_str(&crate::models::sanitize_config_json(&text))
+        .with_context(|| format!("cannot parse {}", path.display()))?;
     let quantized = !quantized_prefixes(weights).is_empty();
     let Some(q) = config.get("quantization").and_then(Value::as_object) else {
         ensure!(

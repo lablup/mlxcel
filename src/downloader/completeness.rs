@@ -174,16 +174,13 @@ pub(crate) fn missing_shards_with_sidecar<'a>(
 }
 
 /// True when `name` is a plain shard filename that exists in `dir` and is
-/// non-zero. Non-plain names (separators, traversal) can never be a legitimate
-/// on-disk shard and are treated as missing — mirroring the loader's
-/// `validate_index_shards` guard so a malicious index cannot point the check at
-/// an out-of-directory file.
+/// non-zero. Non-plain names (separators, traversal, `.`, a NUL, a Windows
+/// prefix) can never be a legitimate on-disk shard and are treated as missing
+/// — the shared `is_plain_shard_name` rule the loader's
+/// `validate_index_shards` uses (#4203, #4206), so a malicious index cannot
+/// point the check at an out-of-directory file.
 fn shard_present(dir: &Path, name: &str) -> bool {
-    if name.is_empty()
-        || name.contains('/')
-        || name.contains('\\')
-        || Path::new(name).components().count() != 1
-    {
+    if !mlxcel_model_spec::shard::is_plain_shard_name(name) {
         return false;
     }
     super::file_exists_nonempty(&dir.join(name))
@@ -408,6 +405,27 @@ mod tests {
                 missing: vec!["../outside.safetensors".to_string()],
             }
         );
+    }
+
+    #[test]
+    fn a_dot_or_nul_shard_name_counts_as_missing() {
+        for bad in [".", "bad\0name.safetensors"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("snap");
+            write(&dir.join("config.json"), b"{}");
+            let index = serde_json::json!({"weight_map": {"tensor.0": bad}});
+            write(
+                &dir.join(SHARD_INDEX_FILE),
+                serde_json::to_vec(&index).unwrap().as_slice(),
+            );
+            assert_eq!(
+                classify_snapshot(&dir),
+                SnapshotState::Incomplete {
+                    missing: vec![bad.to_string()],
+                },
+                "{bad:?}"
+            );
+        }
     }
 
     /// An OptiQ conversion (`mlx-community/LFM2.5-VL-3B-OptiQ-4bit`) indexes its

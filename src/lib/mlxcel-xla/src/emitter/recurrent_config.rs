@@ -52,6 +52,11 @@ pub enum MixerKind {
     /// Kimi-Linear's KDA mixer: the per-channel gated delta rule with its
     /// short conv and output gate (issue #3354).
     Kda,
+    /// LFM2's gated short convolution (issue #4200): `out_proj(C * conv(B * x))`
+    /// over `in_proj(x) = [B, C, x]`, carrying only the conv tail
+    /// ([`ShortConvConfig`](super::ssm_short_conv::ShortConvConfig)). The block
+    /// then runs its dense or MoE FFN.
+    ShortConv,
     /// A feed-forward-only block (no token mixer or persistent state).
     None,
 }
@@ -70,6 +75,7 @@ impl MixerKind {
                 | Self::RgLru
                 | Self::GatedDelta
                 | Self::Kda
+                | Self::ShortConv
         )
     }
 
@@ -92,6 +98,7 @@ impl MixerKind {
             MixerKind::RgLru => "recurrent_gemma",
             MixerKind::GatedDelta => "qwen3_next",
             MixerKind::Kda => "kimi_linear",
+            MixerKind::ShortConv => "lfm2",
             MixerKind::None => "ffn",
         }
     }
@@ -142,6 +149,11 @@ impl Config {
             WeightScheme::Qwen35 => li < self.n_layers,
             // Every Kimi-Linear block, KDA or MLA, ends in a dense or MoE FFN.
             WeightScheme::KimiLinear => li < self.n_layers,
+            // Every LFM2 / GraniteMoeHybrid block, recurrent or attention, ends
+            // in a dense or MoE FFN (issue #4200).
+            WeightScheme::Lfm2 | WeightScheme::Lfm2Moe | WeightScheme::GraniteMoeHybrid => {
+                li < self.n_layers
+            }
             _ => {
                 self.layer_mixer(li).has_attention()
                     || self.layer_mixer(li) == MixerKind::GatedDelta
@@ -167,25 +179,32 @@ impl Config {
         !self.parallel_block && self.layer_has_ffn(li) && self.layer_mixer(li) != MixerKind::None
     }
 
-    /// Number of attention rows in the KV cache, excluding SSM and FFN blocks.
+    /// Whether layer `li` writes a KV cache slab: an attention layer that
+    /// projects its own K/V. A KV-shared layer (Gemma 4 E2B / E4B, #4234)
+    /// reads its donor's slab and owns none.
+    fn owns_kv_slab(&self, li: usize) -> bool {
+        self.layer_mixer(li).has_attention() && self.kv_source(li).is_none()
+    }
+
+    /// Number of slabs in the KV cache: the attention layers that own their
+    /// K/V, excluding SSM and FFN blocks and KV-shared layers.
     #[must_use]
     pub fn attn_layer_count(&self) -> usize {
         (0..self.n_layers)
-            .filter(|&li| self.layer_mixer(li).has_attention())
+            .filter(|&li| self.owns_kv_slab(li))
             .count()
     }
 
-    /// Compact KV row for an attention layer; attention-only models keep `li`.
+    /// The KV cache slab an attention layer reads: its own compact row, or
+    /// its donor's for a KV-shared layer. Attention-only models without
+    /// sharing keep `li`.
     #[must_use]
     pub fn attn_layer_index(&self, li: usize) -> Option<usize> {
         if li >= self.n_layers || !self.layer_mixer(li).has_attention() {
             return None;
         }
-        Some(
-            (0..li)
-                .filter(|&i| self.layer_mixer(i).has_attention())
-                .count(),
-        )
+        let owner = self.kv_source(li).unwrap_or(li);
+        Some((0..owner).filter(|&i| self.owns_kv_slab(i)).count())
     }
 
     /// Number of layers that carry recurrent state.
@@ -220,7 +239,9 @@ impl Config {
     /// attention-only config. Mamba2 uses `ssm_h [L_ssm,H,P,N]`; Mamba1 uses
     /// `[L_ssm,D,N]`. Both then carry `ssm_conv [L_ssm,K-1,conv_dim]` in f32.
     /// RWKV7 threads `wkv_s [L,H,hd,hd]`, then the time-mix and channel-mix
-    /// token shifts `shift_attn [L,hidden]` and `shift_ffn [L,hidden]`.
+    /// token shifts `shift_attn [L,hidden]` and `shift_ffn [L,hidden]`. An
+    /// LFM2 short-conv hybrid threads only its conv tail
+    /// `short_conv [L_conv,K-1,hidden]` (issue #4200).
     #[must_use]
     pub fn state_tensors(&self) -> Vec<StateTensorSpec> {
         let layers = self.recurrent_layer_count();
@@ -245,6 +266,17 @@ impl Config {
         }
         if layers == 0 {
             return Vec::new();
+        }
+        // An LFM2 short-conv layer carries only its conv tail `[L, K-1, C]`
+        // (issue #4200), the one state tensor `RecurrentLayers` threads for it.
+        if let Some(sc) = &self.short_conv {
+            let mut dims = vec![layers];
+            dims.extend(sc.state_dims());
+            return vec![StateTensorSpec {
+                name: "short_conv",
+                dims,
+                elem: StateElem::F32,
+            }];
         }
         // A delta-rule hybrid (Qwen3-Next / Qwen3.5 GatedDeltaNet and Kimi-Linear
         // KDA, issues #3353/#3354) threads the delta-rule state

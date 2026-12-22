@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Decode compile flag selection (issues #3043 and #3363).
+//! Decode compile flag selection (issues #3043, #3363 and #4196).
 
 use super::*;
 
@@ -57,7 +57,7 @@ fn dense_decode_keeps_aggressive_fusion_on_every_device() {
     let cfg = dense_runtime();
     for device in ["cuda", "local-task"] {
         let flags = target_flags(device).unwrap();
-        let decode = decode_compile_flags(&cfg, &flags);
+        let decode = decode_compile_flags(&cfg, 1, &flags);
         assert!(has_aggressive_fusion(&decode), "{device}: {decode:?}");
         // The decode flags extend the shared bundle flags, in order.
         assert_eq!(&decode[..flags.len()], flags.as_slice());
@@ -70,7 +70,7 @@ fn gemma3n_decode_drops_aggressive_fusion() {
     let cfg = tiny_gemma3n_runtime();
     for device in ["cuda", "local-task"] {
         let flags = target_flags(device).unwrap();
-        let decode = decode_compile_flags(&cfg, &flags);
+        let decode = decode_compile_flags(&cfg, 1, &flags);
         assert!(!has_aggressive_fusion(&decode), "{device}: {decode:?}");
         assert_eq!(decode, flags);
     }
@@ -111,9 +111,47 @@ fn softmax_moe_decode_drops_aggressive_fusion() {
             true,
         ),
     ] {
-        let decode = decode_compile_flags(&runtime(&json), &flags);
+        let decode = decode_compile_flags(&runtime(&json), 1, &flags);
         assert_eq!(has_aggressive_fusion(&decode), fused, "{what}: {decode:?}");
     }
+}
+
+/// issue #4196: a multi-row decode whose MoE routes more than six experts per
+/// token drops aggressive fusion; its single-row decode, a multi-row dense
+/// decode and a top-6 multi-row MoE decode keep it.
+#[test]
+fn wide_top_k_multi_row_moe_decode_drops_aggressive_fusion() {
+    let runtime = |top_k: usize| {
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("../assets/glm4-moe-tiny/config.json")).unwrap();
+        v["n_routed_experts"] = serde_json::json!(16);
+        v["n_group"] = serde_json::json!(1);
+        v["topk_group"] = serde_json::json!(1);
+        v["num_experts_per_tok"] = serde_json::json!(top_k);
+        RuntimeConfig::Dense(Box::new(
+            Config::from_json_str(&v.to_string())
+                .unwrap()
+                .with_context_capacity(16)
+                .unwrap(),
+        ))
+    };
+    let flags = target_flags("cuda").unwrap();
+    for (top_k, rows, fused) in [
+        (8, 1, true),
+        (8, 2, false),
+        (8, 4, false),
+        (7, 4, false),
+        (6, 8, true),
+    ] {
+        let decode = decode_compile_flags(&runtime(top_k), rows, &flags);
+        assert_eq!(
+            has_aggressive_fusion(&decode),
+            fused,
+            "top-{top_k} x {rows} rows"
+        );
+    }
+    let dense = decode_compile_flags(&dense_runtime(), 8, &flags);
+    assert!(has_aggressive_fusion(&dense), "dense multi-row decode");
 }
 
 /// The checkpoint whose decode graph failed to compile, from
@@ -169,7 +207,7 @@ fn gemma3n_cuda_decode_compiles() {
     let dir = std::env::temp_dir().join(format!("mlxcel-gemma3n-decode-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let flags = bundle_compile_flags("cuda", &cfg, native_qmv, &dir).unwrap();
-    let decode_flags = decode_compile_flags(&cfg, &flags);
+    let decode_flags = decode_compile_flags(&cfg, 1, &flags);
     let result = compile_one_to(
         &compiler,
         &mlir,
@@ -185,6 +223,96 @@ fn gemma3n_cuda_decode_compiles() {
         let head: String = error.lines().take(12).collect::<Vec<_>>().join("\n");
         panic!("Gemma3n CUDA decode failed to compile with {decode_flags:?}:\n{head}");
     }
+}
+
+/// issue #4234: a decode with per-layer input embeddings drops aggressive
+/// fusion at every row count; the dense Gemma 4 table without them keeps it.
+#[test]
+fn per_layer_input_decode_drops_aggressive_fusion() {
+    let runtime = |text: &str| {
+        RuntimeConfig::Dense(Box::new(
+            Config::from_json_str(text)
+                .unwrap()
+                .with_context_capacity(16)
+                .unwrap(),
+        ))
+    };
+    let e2b = runtime(include_str!("../assets/gemma4-e2b-tiny/config.json"));
+    let dense = runtime(include_str!("../assets/gemma4/config.json"));
+    let flags = target_flags("cuda").unwrap();
+    for rows in [1, 4] {
+        let decode = decode_compile_flags(&e2b, rows, &flags);
+        assert!(!has_aggressive_fusion(&decode), "{rows} rows: {decode:?}");
+        let decode = decode_compile_flags(&dense, rows, &flags);
+        assert!(has_aggressive_fusion(&decode), "{rows} rows: {decode:?}");
+    }
+}
+
+/// The Gemma 4 E2B checkpoint, from `GEMMA4_E2B_MODEL_DIR` or the
+/// repository's `models` link farm.
+fn gemma4_e2b_model_dir() -> PathBuf {
+    std::env::var_os("GEMMA4_E2B_MODEL_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../models/gemma-4-e2b-it-4bit")
+        })
+}
+
+/// issue #4234: the production Gemma 4 E2B decode graphs (KV-shared layers
+/// and per-layer input embeddings), compiled for CUDA with the production
+/// flag set, must compile, single-row and ragged. The failure needs the
+/// checkpoint's real widths; the tiny fixture compiles either way.
+#[test]
+fn gemma4_e2b_cuda_decode_compiles() {
+    let model_dir = gemma4_e2b_model_dir();
+    if !model_dir.join("config.json").is_file() {
+        eprintln!(
+            "skipped: no Gemma 4 E2B checkpoint at {}",
+            model_dir.display()
+        );
+        return;
+    }
+    let Some(compiler) = cuda_iree_compile() else {
+        eprintln!("skipped: no CUDA device or CUDA-capable iree-compile");
+        return;
+    };
+    let context_capacity = 256;
+    let cfg = RuntimeConfig::from_json(&model_dir, context_capacity).unwrap();
+    let RuntimeConfig::Dense(config) = &cfg else {
+        panic!("{} is not a dense checkpoint", model_dir.display());
+    };
+    assert!(config.per_layer_input.is_some(), "an E2B / E4B checkpoint");
+    let precision = effective_precision("cuda", &cfg).unwrap();
+    let dir = std::env::temp_dir().join(format!("mlxcel-gemma4-e2b-decode-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let flags = bundle_compile_flags("cuda", &cfg, false, &dir).unwrap();
+    let graphs = [
+        (1, crate::emitter::emit_decode_with(config, true, precision)),
+        (
+            2,
+            crate::emitter::emit_decode_ragged_with(config, 2, false, precision).unwrap(),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (rows, mlir) in &graphs {
+        let decode_flags = decode_compile_flags(&cfg, *rows, &flags);
+        let tag = format!("decode-b{rows}");
+        if let Err(error) = compile_one_to(
+            &compiler,
+            mlir,
+            &decode_flags,
+            &dir,
+            &tag,
+            context_capacity,
+            &dir.join(format!("{tag}.vmfb")),
+        ) {
+            let head: String = error.lines().take(3).collect::<Vec<_>>().join("\n");
+            let head: String = head.chars().take(600).collect();
+            failures.push(format!("{rows} rows with {decode_flags:?}:\n{head}"));
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// issue #3763: the spec attached for a hip compile follows the flags' own
