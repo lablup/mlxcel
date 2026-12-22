@@ -247,7 +247,10 @@ fn gemma4_e2b_cuda_decode_compiles() {
     };
     let context_capacity = 256;
     let mut cfg = RuntimeConfig::from_json(&model_dir, context_capacity).unwrap();
-    super::resolve_packed_parts(&model_dir, &mut cfg, "cuda").unwrap();
+    // What `resolve_packed_parts` records for the checkpoint, whose weights the
+    // config-only asset lacks.
+    cfg.set_packed_ple(true);
+    cfg.set_quant_scale_dtype(QuantScaleDtype::Bf16);
     let RuntimeConfig::Dense(config) = &cfg else {
         panic!("{} is not a dense checkpoint", model_dir.display());
     };
