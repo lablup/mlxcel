@@ -776,18 +776,19 @@ fn take_layer_weights(
     let has_attn = c.attn_layer_index(li).is_some();
     let has_post = c.layer_has_post_mixer_norm(li);
     let moe_layer = c.is_moe_layer(li);
+    // A parallel MoE layer (Gemma 4 26B-A4B, #4233) keeps its dense MLP.
+    let dense_mlp = c.layer_has_dense_mlp(li);
     // The big linear projections take the packed-quantized path when enabled
     // (issue #516: `take_weight` declares packed+scales+biases and dequants in the
     // graph); the norms below stay f32. Byte-identical when unquantized / packed off.
-    let down = (has_ffn && !moe_layer).then(|| take_weight(b, decls, idx, c, h, inter, p("down")));
-    let gate = (has_ffn && gated && !moe_layer)
-        .then(|| take_weight(b, decls, idx, c, inter, h, p("gate")));
+    let down = dense_mlp.then(|| take_weight(b, decls, idx, c, h, inter, p("down")));
+    let gate = (dense_mlp && gated).then(|| take_weight(b, decls, idx, c, inter, h, p("gate")));
     // input_layernorm: present unless the reordered (OLMo) post-norm drops it.
     let in_ln = c
         .has_input_norm()
         .then(|| take_norm_weight(b, decls, idx, c, p("in_ln")));
     let post_ln = has_post.then(|| take_norm_weight(b, decls, idx, c, p("post_ln")));
-    let up = (has_ffn && !moe_layer).then(|| take_weight(b, decls, idx, c, inter, h, p("up")));
+    let up = dense_mlp.then(|| take_weight(b, decls, idx, c, inter, h, p("up")));
     let (wk, wo, wq, wv, mla) = if !has_attn {
         (None, None, None, None, None)
     } else if let Some(m) = c.mla {
@@ -1104,6 +1105,18 @@ fn take_moe_weights(decls: &mut Vec<ArgDecl>, idx: &mut usize, c: &Config, li: u
         }
     };
     let router = take_arg(decls, idx, Ty::f32(vec![e, h]), p("moe_router"));
+    // Gemma 4's router scales (issue #4233), right after the router.
+    let (router_scale, per_expert_scale) = match m.scoring {
+        MoeScoring::TopKSoftmax {
+            scaled_input,
+            per_expert_scale,
+        } => (
+            scaled_input.then(|| take_arg(decls, idx, Ty::f32(vec![h]), p("moe_router_scale"))),
+            per_expert_scale
+                .then(|| take_arg(decls, idx, Ty::f32(vec![e]), p("moe_per_expert_scale"))),
+        ),
+        _ => (None, None),
+    };
     let correction_bias = match m.scoring {
         MoeScoring::Sigmoid {
             correction_bias: true,
@@ -1167,6 +1180,15 @@ fn take_moe_weights(decls: &mut Vec<ArgDecl>, idx: &mut usize, c: &Config, li: u
         up: take_arg(decls, idx, Ty::f32(vec![e, i]), p("moe_up_bias")),
         down: take_arg(decls, idx, Ty::f32(vec![e, h]), p("moe_down_bias")),
     });
+    // A parallel block's three extra norms (Gemma 4, issue #4233), last.
+    let parallel_norms = m.parallel_dense.then(|| {
+        [
+            "moe_post_dense_ln",
+            "moe_pre_experts_ln",
+            "moe_post_experts_ln",
+        ]
+        .map(|name| take_arg(decls, idx, Ty::f32(vec![h]), p(name)))
+    });
     MoeLayerW {
         router,
         correction_bias,
@@ -1175,6 +1197,9 @@ fn take_moe_weights(decls: &mut Vec<ArgDecl>, idx: &mut usize, c: &Config, li: u
         w_down,
         shared,
         bias,
+        router_scale,
+        per_expert_scale,
+        parallel_norms,
     }
 }
 
@@ -1628,7 +1653,7 @@ fn apply_qk_norm(
 
 /// Gemma2 `gelu_pytorch_tanh` activation, elementwise over `x` (any shape):
 /// `0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`.
-fn gelu_tanh(b: &mut Builder, x: &Val) -> Val {
+pub(super) fn gelu_tanh(b: &mut Builder, x: &Val) -> Val {
     let shape = x.ty.shape.clone();
     let bc = |b: &mut Builder, v: f32, shape: &[usize]| {
         let c = b.const_f32(v);
@@ -1789,6 +1814,35 @@ fn emit_mlp_body(
     hn: &Val,
     lw: &LayerW,
 ) -> Val {
+    let down = emit_mlp_core(b, c, k, layout, hn, lw);
+    if c.dense_mlp {
+        return down;
+    }
+    if c.has_post_ff_norm() {
+        let w = norm_w(
+            b,
+            lw.post_ff_ln.as_ref().expect("post_ff_ln"),
+            c,
+            k,
+            c.hidden,
+        );
+        layout.norm(b, c, k, &down, &w, None)
+    } else {
+        down
+    }
+}
+
+/// [`emit_mlp_body`] without the `post_feedforward_layernorm`: the MLP's
+/// `down` output (with its biases). A parallel MoE layer (Gemma 4, #4233)
+/// norms it with its own `post_feedforward_layernorm_1` instead.
+fn emit_mlp_core(
+    b: &mut Builder,
+    c: &Config,
+    k: &Consts,
+    layout: &AttnLayout,
+    hn: &Val,
+    lw: &LayerW,
+) -> Val {
     if c.dense_mlp {
         // Dense (StarCoder2): up == c_fc, then gelu, then down == c_proj. No gate.
         let up = layout.linear(b, hn, LayerW::dense(&lw.up));
@@ -1876,22 +1930,9 @@ fn emit_mlp_body(
         None => down,
     };
     let down = layout.add_bias(b, down, down_bias.as_ref());
-    let down = c
-        .falcon_h1
+    c.falcon_h1
         .as_ref()
-        .map_or_else(|| down.clone(), |f| super::ssm::scale(b, &down, f.mlp[1]));
-    if c.has_post_ff_norm() {
-        let w = norm_w(
-            b,
-            lw.post_ff_ln.as_ref().expect("post_ff_ln"),
-            c,
-            k,
-            c.hidden,
-        );
-        layout.norm(b, c, k, &down, &w, None)
-    } else {
-        down
-    }
+        .map_or_else(|| down.clone(), |f| super::ssm::scale(b, &down, f.mlp[1]))
 }
 
 /// The per-layer FFN body over the pre-normed hidden `hn`, returning the FFN output
@@ -1901,12 +1942,16 @@ fn emit_mlp_body(
 /// a dense layer it forwards straight to `emit_mlp_body`, so every dense graph stays
 /// byte-for-byte identical. The MoE primitive is seq-only (`[N, H]`); the single-
 /// token decode rank is `[H]`, so this reshapes `[H]` to `[1, H]` and back there.
+///
+/// `x` is the residual `hn` was normed from. Only a parallel MoE layer
+/// (Gemma 4 26B-A4B, #4233, [`emit_parallel_moe_ffn`]) reads it.
 #[allow(clippy::too_many_arguments)]
 fn emit_ffn_body(
     b: &mut Builder,
     c: &Config,
     k: &Consts,
     layout: &AttnLayout,
+    x: &Val,
     hn: &Val,
     lw: &LayerW,
     li: usize,
@@ -1914,17 +1959,45 @@ fn emit_ffn_body(
     if !c.is_moe_layer(li) {
         return emit_mlp_body(b, c, k, layout, hn, lw);
     }
+    if c.is_parallel_moe_layer(li) {
+        return emit_parallel_moe_ffn(b, c, k, layout, x, hn, lw);
+    }
+    emit_moe_rows(b, c, k, layout, hn, None, lw)
+}
+
+/// The MoE block at the layout's rank over the normed hidden `hn`, routing on
+/// `router_in` when the router has its own input ([`moe::moe_block`]).
+fn emit_moe_rows(
+    b: &mut Builder,
+    c: &Config,
+    k: &Consts,
+    layout: &AttnLayout,
+    hn: &Val,
+    router_in: Option<&Val>,
+    lw: &LayerW,
+) -> Val {
     let m = c.moe.as_ref().expect("a MoE layer has a MoeConfig");
     let mw = lw.moe.as_ref().expect("a MoE layer has expert weights");
     let h = c.hidden;
     match layout {
         AttnLayout::Single { .. } => {
             let hn1 = b.reshape(hn, vec![1, h]);
-            let out = moe::moe_block(b, c, m, mw, k, &hn1, 1, MoeDispatch::Decode);
+            let router1 = router_in.map(|x| b.reshape(x, vec![1, h]));
+            let out = moe::moe_block(
+                b,
+                c,
+                m,
+                mw,
+                k,
+                &hn1,
+                router1.as_ref(),
+                1,
+                MoeDispatch::Decode,
+            );
             b.reshape(&out, vec![h])
         }
         AttnLayout::Ragged { bsz, .. } => {
-            moe::moe_block(b, c, m, mw, k, hn, *bsz, MoeDispatch::Decode)
+            moe::moe_block(b, c, m, mw, k, hn, router_in, *bsz, MoeDispatch::Decode)
         }
         AttnLayout::Prefill { lp, .. } => moe::moe_block(
             b,
@@ -1933,10 +2006,59 @@ fn emit_ffn_body(
             mw,
             k,
             hn,
+            router_in,
             *lp,
             MoeDispatch::Prefill { chunk: None },
         ),
     }
+}
+
+/// A parallel MoE layer's FFN (Gemma 4 26B-A4B, #4233,
+/// [`super::config::MoeConfig::parallel_dense`]) over the post-attention
+/// residual `x` and its `pre_feedforward_layernorm` output `hn`:
+///
+/// ```text
+/// h1 = post_feedforward_layernorm_1(mlp(hn))
+/// h2 = post_feedforward_layernorm_2(experts(pre_feedforward_layernorm_2(x)))  // routed on x
+/// ffn = post_feedforward_layernorm(h1 + h2)
+/// ```
+///
+/// The same at every layout's rank; the layer scalar and the residual stay
+/// with the decoder layer.
+fn emit_parallel_moe_ffn(
+    b: &mut Builder,
+    c: &Config,
+    k: &Consts,
+    layout: &AttnLayout,
+    x: &Val,
+    hn: &Val,
+    lw: &LayerW,
+) -> Val {
+    let [post_dense, pre_experts, post_experts] = lw
+        .moe
+        .as_ref()
+        .and_then(|mw| mw.parallel_norms.as_ref())
+        .expect("a parallel MoE layer has its three extra norms");
+    let h = c.hidden;
+    let dense = emit_mlp_core(b, c, k, layout, hn, lw);
+    let w = norm_w(b, post_dense, c, k, h);
+    let h1 = layout.norm(b, c, k, &dense, &w, None);
+    let w = norm_w(b, pre_experts, c, k, h);
+    let experts_in = layout.norm(b, c, k, x, &w, None);
+    let routed = emit_moe_rows(b, c, k, layout, &experts_in, Some(x), lw);
+    let w = norm_w(b, post_experts, c, k, h);
+    let h2 = layout.norm(b, c, k, &routed, &w, None);
+    let sum = b.add(&h1, &h2);
+    let w = norm_w(
+        b,
+        lw.post_ff_ln
+            .as_ref()
+            .expect("a parallel MoE layer has post_ff_ln"),
+        c,
+        k,
+        h,
+    );
+    layout.norm(b, c, k, &sum, &w, None)
 }
 
 /// The sequential MLP's pre-norm at the layout's rank: the RAW residual for the
@@ -3724,7 +3846,7 @@ fn emit_transformer_layer(
         let mixed = scale_residual(b, c, mixed);
         let x1 = b.add(x, &mixed);
         let hn2 = mlp_pre_norm(b, c, k, layout, &x1, lw);
-        let down = emit_ffn_body(b, c, k, layout, &hn2, lw, li);
+        let down = emit_ffn_body(b, c, k, layout, &x1, &hn2, lw, li);
         let down = scale_residual(b, c, down);
         return b.add(&x1, &down);
     }
@@ -3738,7 +3860,7 @@ fn emit_transformer_layer(
         let mixed = kimi::emit_kda_mixer(b, c, k, lw, li, &hn, layout, state);
         let x1 = b.add(x, &mixed);
         let hn2 = mlp_pre_norm(b, c, k, layout, &x1, lw);
-        let down = emit_ffn_body(b, c, k, layout, &hn2, lw, li);
+        let down = emit_ffn_body(b, c, k, layout, &x1, &hn2, lw, li);
         return b.add(&x1, &down);
     }
     if c.layer_mixer(li) == super::config::MixerKind::ParallelMamba2Attention {
@@ -3747,12 +3869,12 @@ fn emit_transformer_layer(
         let mixed = b.add(&ssm, &attn);
         let x1 = b.add(x, &mixed);
         let hn2 = mlp_pre_norm(b, c, k, layout, &x1, lw);
-        let down = emit_ffn_body(b, c, k, layout, &hn2, lw, li);
+        let down = emit_ffn_body(b, c, k, layout, &x1, &hn2, lw, li);
         return b.add(&x1, &down);
     }
     if c.layer_mixer(li) == super::config::MixerKind::None {
         let hn = arch_norm(b, c, k, layout, x, &lw.in_ln, lw.in_ln_bias.as_ref());
-        let out = emit_ffn_body(b, c, k, layout, &hn, lw, li);
+        let out = emit_ffn_body(b, c, k, layout, x, &hn, lw, li);
         return b.add(x, &out);
     }
     if !c.layer_has_ffn(li) {
@@ -3763,7 +3885,7 @@ fn emit_transformer_layer(
         // Parallel: attention and MLP both read the one input_layernorm output;
         // their results are summed into a single residual (Cohere/Cohere2).
         let (hn, attn_out) = emit_attention(b, c, k, lw, li, x, layout, kcache, vcache);
-        let mlp_out = emit_ffn_body(b, c, k, layout, &hn, lw, li);
+        let mlp_out = emit_ffn_body(b, c, k, layout, x, &hn, lw, li);
         let s1 = b.add(x, &attn_out);
         b.add(&s1, &mlp_out)
     } else {
@@ -3773,7 +3895,7 @@ fn emit_transformer_layer(
         let attn_out = scale_residual(b, c, attn_out);
         let x1 = b.add(x, &attn_out);
         let hn2 = mlp_pre_norm(b, c, k, layout, &x1, lw);
-        let down = emit_ffn_body(b, c, k, layout, &hn2, lw, li);
+        let down = emit_ffn_body(b, c, k, layout, &x1, &hn2, lw, li);
         let down = scale_residual(b, c, down);
         let out = b.add(&x1, &down);
         // Gemma 4 multiplies the whole layer output, residual included, by
@@ -4518,7 +4640,8 @@ fn emit_decode_batched_impl(c: &Config, bsz: usize, sample: bool, precision: Pre
                 bsz,
                 h,
             );
-            let moe_out = moe::moe_block(&mut b, c, m, mw, &k, &hn2, bsz, MoeDispatch::Decode);
+            let moe_out =
+                moe::moe_block(&mut b, c, m, mw, &k, &hn2, None, bsz, MoeDispatch::Decode);
             x = b.add(&x, &moe_out);
         } else {
             let hn2 = rms_norm_seq(
@@ -5718,7 +5841,7 @@ pub(crate) fn emit_moe_probe_dispatch(
         .with_precision(precision)
         .with_projection_layout(c.projection_layout);
     let k = emit_consts(&mut b, c);
-    let out = moe::moe_block(&mut b, c, m, &mw, &k, &hn, n, dispatch);
+    let out = moe::moe_block(&mut b, c, m, &mw, &k, &hn, None, n, dispatch);
 
     let sig = render_signature(&decls);
     let out_ty = Ty::f32(vec![n, h]).render();

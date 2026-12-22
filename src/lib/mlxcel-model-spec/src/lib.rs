@@ -28,6 +28,8 @@
 //! - [`gemma4_layout`] and [`gemma4_per_layer`]: Gemma 4's per-layer
 //!   attention facts (sliding or full, head size, KV heads, `k_eq_v`, RoPE,
 //!   KV sharing) and the `per_layer_config` rule behind them.
+//! - [`gemma4_moe`]: the Gemma 4 26B-A4B MoE block's config fields and
+//!   tensor names (router, expert bank, the three extra norms).
 //! - [`dense_family`]: norm kind, block layout, query/key norm, RoPE layout
 //!   and tie default of the dense decoder families, plus OLMo's config
 //!   mapping and the NTK-alpha RoPE base.
@@ -62,6 +64,7 @@ pub mod expert_layout;
 pub mod falcon_h1_layout;
 pub mod fused_gate_up;
 pub mod gemma4_layout;
+pub mod gemma4_moe;
 pub mod gemma4_per_layer;
 pub mod gpt_oss;
 pub mod hybrid_layers;

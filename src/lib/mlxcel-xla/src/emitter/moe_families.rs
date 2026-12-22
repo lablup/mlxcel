@@ -27,8 +27,10 @@
 //! | ERNIE-4.5-MoE (`ernie4_5_moe`) | softmax, corrected selection | stacked, a dense/MoE layer schedule |
 //! | GraniteMoE (`granitemoe`) | softmax top-k, renormalized | fused gate/up (`input_linear`) |
 //! | gpt-oss (`gpt_oss`) | softmax top-k, renormalized, router bias | stacked `experts`, clamped SwiGLU with biases |
+//! | Gemma 4 26B-A4B (`gemma4_text`, `enable_moe_block`) | top-k on scaled-input logits, softmax over the picks, per-expert scale | stacked `experts.switch_glu` GeGLU beside the dense MLP |
 //! | Llama 4 (`llama4_text`) | top-k by raw logit, sigmoid scales the expert input | stacked `experts`, ungated shared expert, a dense/MoE layer schedule |
 
+use mlxcel_model_spec::gemma4_moe;
 use serde_json::Value;
 
 use super::config::{Config, ExpertAct, MoeConfig, MoeScoring, SharedExpertConfig};
@@ -62,6 +64,16 @@ pub struct MoeTensorNames {
     pub correction_bias: &'static str,
     /// Where the shared expert's projections live.
     pub shared_layout: SharedExpertLayout,
+    /// The router's `[H]` input scale, read when the router scales its input
+    /// ([`MoeScoring::TopKSoftmax`] `scaled_input`, Gemma 4).
+    pub router_input_scale: &'static str,
+    /// The router's `[E]` per-expert weight scale, read when
+    /// [`MoeScoring::TopKSoftmax`] has `per_expert_scale` (Gemma 4).
+    pub per_expert_scale: &'static str,
+    /// A parallel dense block's three extra norm stems
+    /// ([`MoeConfig::parallel_dense`], Gemma 4): the dense MLP's output norm,
+    /// then the experts' input and output norms.
+    pub parallel_norms: [&'static str; 3],
 }
 
 /// The tensor layout of a family's always-on shared expert.
@@ -81,13 +93,18 @@ pub enum SharedExpertLayout {
 }
 
 impl MoeTensorNames {
-    /// The mlx-lm `switch_mlp` layout every family before #4196 uses.
+    /// The mlx-lm `switch_mlp` layout every family before #4196 uses. It has
+    /// no router scales and no parallel-block norms: a family whose config
+    /// asks for them names them itself, as Gemma 4 does.
     pub const SWITCH_MLP: Self = Self {
         router: None,
         bank: ExpertBank::Stacked("switch_mlp"),
         shared: None,
         correction_bias: "gate.e_score_correction_bias",
         shared_layout: SharedExpertLayout::Split,
+        router_input_scale: "",
+        per_expert_scale: "",
+        parallel_norms: ["", "", ""],
     };
 }
 
@@ -257,8 +274,10 @@ pub(super) fn deepseek_sigmoid_moe(v: &Value, family: &'static str) -> Result<Mo
             shared: Some("shared_experts"),
             correction_bias: "gate.e_score_correction_bias",
             shared_layout: SharedExpertLayout::Split,
+            ..MoeTensorNames::SWITCH_MLP
         },
         expert_bias: false,
+        parallel_dense: false,
     })
 }
 
@@ -345,8 +364,10 @@ pub(super) fn deepseek_v2_moe(v: &Value) -> Result<MoeConfig, String> {
             shared: Some("shared_experts"),
             correction_bias: "gate.e_score_correction_bias",
             shared_layout: SharedExpertLayout::Split,
+            ..MoeTensorNames::SWITCH_MLP
         },
         expert_bias: false,
+        parallel_dense: false,
     })
 }
 
@@ -433,8 +454,10 @@ pub(super) fn ernie4_5_moe(v: &Value, n_layers: usize) -> Result<MoeConfig, Stri
             shared: Some("shared_experts"),
             correction_bias: ERNIE_CORRECTION_BIAS,
             shared_layout: SharedExpertLayout::Split,
+            ..MoeTensorNames::SWITCH_MLP
         },
         expert_bias: false,
+        parallel_dense: false,
     })
 }
 
@@ -492,8 +515,10 @@ pub(super) fn granitemoe(v: &Value, quantized: bool) -> Result<MoeConfig, String
             shared: None,
             correction_bias: "gate.e_score_correction_bias",
             shared_layout: SharedExpertLayout::Split,
+            ..MoeTensorNames::SWITCH_MLP
         },
         expert_bias: false,
+        parallel_dense: false,
     })
 }
 
@@ -599,9 +624,63 @@ pub(super) fn gpt_oss(v: &Value) -> Result<MoeConfig, String> {
             shared: None,
             correction_bias: "gate.e_score_correction_bias",
             shared_layout: SharedExpertLayout::Split,
+            ..MoeTensorNames::SWITCH_MLP
         },
         expert_bias: true,
+        parallel_dense: false,
     })
+}
+
+/// Gemma 4 26B-A4B (`enable_moe_block`, issue #4233): every layer keeps its
+/// dense GeGLU MLP and adds a routed GeGLU bank beside it
+/// ([`MoeConfig::parallel_dense`]). The router picks the top
+/// `top_k_experts` raw logits of `proj(rms_norm(x) * scale * hidden^-0.5)`
+/// and weights them by their softmax times `per_expert_scale`
+/// ([`MoeScoring::TopKSoftmax`]). The field reading and tensor names are
+/// [`mlxcel_model_spec::gemma4_moe`], the copy the MLX model reads; `None`
+/// for a dense Gemma 4.
+pub(super) fn gemma4_parallel_moe(text_config: &Value) -> Result<Option<MoeConfig>, String> {
+    let Some(facts) = gemma4_moe::Gemma4Moe::from_text_config(text_config)? else {
+        return Ok(None);
+    };
+    check_counts(
+        "Gemma 4",
+        facts.num_experts,
+        facts.top_k_experts,
+        facts.moe_intermediate_size,
+    )?;
+    Ok(Some(MoeConfig {
+        n_experts: facts.num_experts,
+        top_k: facts.top_k_experts,
+        intermediate: facts.moe_intermediate_size,
+        // The softmax over the picks already sums to one.
+        norm_topk_prob: false,
+        routed_scaling_factor: 1.0,
+        scoring: MoeScoring::TopKSoftmax {
+            scaled_input: true,
+            per_expert_scale: true,
+        },
+        expert_act: ExpertAct::GeGlu,
+        shared: None,
+        first_k_dense: 0,
+        layer_mask: None,
+        // The router and the bank sit directly under the layer prefix.
+        weight_prefix: "",
+        names: MoeTensorNames {
+            router: Some(gemma4_moe::ROUTER_PROJ),
+            bank: ExpertBank::Stacked(gemma4_moe::EXPERT_BANK),
+            router_input_scale: gemma4_moe::ROUTER_SCALE,
+            per_expert_scale: gemma4_moe::ROUTER_PER_EXPERT_SCALE,
+            parallel_norms: [
+                gemma4_moe::POST_FEEDFORWARD_LAYERNORM_1,
+                gemma4_moe::PRE_FEEDFORWARD_LAYERNORM_2,
+                gemma4_moe::POST_FEEDFORWARD_LAYERNORM_2,
+            ],
+            ..MoeTensorNames::SWITCH_MLP
+        },
+        expert_bias: false,
+        parallel_dense: true,
+    }))
 }
 
 /// gpt-oss's sliding-window schedule (issue #4198) as the emitter's
@@ -704,9 +783,9 @@ pub(super) fn llama4(v: &Value, n_layers: usize) -> Result<MoeConfig, String> {
             router: Some(ROUTER),
             bank: ExpertBank::Stacked(EXPERTS),
             shared: Some(SHARED_EXPERT),
-            correction_bias: "gate.e_score_correction_bias",
-            shared_layout: SharedExpertLayout::Split,
+            ..MoeTensorNames::SWITCH_MLP
         },
         expert_bias: false,
+        parallel_dense: false,
     })
 }

@@ -147,6 +147,7 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
             weight_prefix: "feed_forward",
             names: crate::emitter::moe_families::MoeTensorNames::SWITCH_MLP,
             expert_bias: false,
+            parallel_dense: false,
         })
     } else {
         None

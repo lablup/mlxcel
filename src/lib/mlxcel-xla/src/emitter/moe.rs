@@ -58,7 +58,7 @@
 
 use super::builder::{Builder, Val};
 use super::config::{Config, ExpertAct, MoeConfig};
-use super::model::Consts;
+use super::model::{Consts, gelu_tanh, last_axis_rms_norm};
 use super::moe_packed::{self, PackedProj};
 use super::moe_routing;
 
@@ -151,6 +151,22 @@ pub(crate) struct MoeLayerW {
     pub shared: Option<MoeSharedW>,
     /// The router and expert biases, when the family has them.
     pub bias: Option<MoeBiasW>,
+    /// The router's `[H]` input scale ([`MoeScoring::TopKSoftmax`]
+    /// `scaled_input`, Gemma 4): the router projects
+    /// `rms_norm(x) * scale * H^-0.5` of its input.
+    ///
+    /// [`MoeScoring::TopKSoftmax`]: super::config::MoeScoring::TopKSoftmax
+    pub router_scale: Option<Val>,
+    /// The router's `[E]` per-expert weight scale
+    /// ([`MoeScoring::TopKSoftmax`] `per_expert_scale`, Gemma 4).
+    ///
+    /// [`MoeScoring::TopKSoftmax`]: super::config::MoeScoring::TopKSoftmax
+    pub per_expert_scale: Option<Val>,
+    /// A parallel dense block's raw norm weights (`[H]` each,
+    /// [`MoeConfig::parallel_dense`], Gemma 4): the dense MLP's output norm,
+    /// then the experts' input and output norms. The decoder layer applies
+    /// them around this block.
+    pub parallel_norms: Option<[Val; 3]>,
 }
 
 /// SiLU(x) = x * sigmoid(x), elementwise over any-shape `x` (sigmoid via
@@ -175,7 +191,8 @@ pub(crate) fn sigmoid(b: &mut Builder, k: &Consts, x: &Val) -> Val {
 
 /// The experts' activation over their gate / up projection outputs (any
 /// shape, elementwise): SwiGLU `silu(gate) * up`, Nemotron-H's `relu(up)^2`,
-/// or gpt-oss's clamped SwiGLU ([`ExpertAct::ClampedSwiGlu`]). The one
+/// gpt-oss's clamped SwiGLU ([`ExpertAct::ClampedSwiGlu`]), or Gemma 4's
+/// GeGLU `gelu_tanh(gate) * up` ([`ExpertAct::GeGlu`]). The one
 /// activation every dispatch (masked-dense, packed decode and packed prefill)
 /// and the shared expert emit.
 pub(crate) fn expert_activation(
@@ -199,6 +216,12 @@ pub(crate) fn expert_activation(
         ExpertAct::ClampedSwiGlu { limit, alpha } => {
             let gate = gate.expect("clamped SwiGLU experts require the gate projection");
             clamped_swiglu(b, k, &gate, &up, limit, alpha)
+        }
+        ExpertAct::GeGlu => {
+            let gate = gate.expect("GeGLU experts require the gate projection");
+            // The dense Gemma GeGLU MLP's activation (`mlp_geglu`).
+            let act = gelu_tanh(b, &gate);
+            b.multiply(&act, &up)
         }
     }
 }
@@ -341,12 +364,32 @@ fn shared_expert(
     }
 }
 
+/// The router's input from its own `[N, H]` input `x`: Gemma 4's
+/// `rms_norm(x) * scale * H^-0.5` (a weightless RMS norm over the hidden axis,
+/// then the learned `[H]` scale folded with `H^-0.5`, as MLX folds them into
+/// one `fast_rms_norm` weight) when the layer has a router scale, else `x`.
+fn router_input(b: &mut Builder, c: &Config, mw: &MoeLayerW, k: &Consts, x: &Val) -> Val {
+    match &mw.router_scale {
+        Some(scale) => {
+            let root = b.const_f32((c.hidden as f32).powf(-0.5));
+            let root = b.broadcast(&root, &[], vec![c.hidden]);
+            let w = b.multiply(scale, &root);
+            last_axis_rms_norm(b, x, &w, k, false)
+        }
+        None => x.clone(),
+    }
+}
+
 /// The MoE block output `[N, H]` over the ALREADY-normed hidden `hn`: router
 /// softmax + top-k combine of the routed experts, plus the shared-expert branch.
 /// No pre-norm and no residual (the decoder layer owns those), matching an HF MoE
 /// block's forward, so it is the unit the standalone execution probe compares.
 /// `dispatch` selects the packed bank's expert dispatch for this graph kind; the
 /// f32 bank always takes the masked-dense dispatch.
+///
+/// `router_in` is the router's `[N, H]` input when it differs from the
+/// experts' (Gemma 4 routes on the raw residual, issue #4233); `None` routes
+/// on `hn`, which every other family does, with the graph unchanged.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn moe_block(
     b: &mut Builder,
@@ -355,6 +398,7 @@ pub(crate) fn moe_block(
     mw: &MoeLayerW,
     k: &Consts,
     hn: &Val,
+    router_in: Option<&Val>,
     n: usize,
     dispatch: MoeDispatch,
 ) -> Val {
@@ -367,8 +411,15 @@ pub(crate) fn moe_block(
     // operand or a broadcast feeding one, so no f32 copy is needed. No-op under
     // `Precision::F32`, so the f32 graphs are byte-unchanged; router numerics
     // are unchanged too, since `dot_general` already demoted its inputs.
+    let hn_f32 = hn;
     let hn = &b.dot_operand(hn);
-    let logits = b.linear_seq(hn, &mw.router); // [N, E]
+    let logits = if router_in.is_none() && mw.router_scale.is_none() {
+        b.linear_seq(hn, &mw.router) // [N, E]
+    } else {
+        let x = router_input(b, c, mw, k, router_in.unwrap_or(hn_f32));
+        let x = b.dot_operand(&x);
+        b.linear_seq(&x, &mw.router)
+    };
     let logits = match &mw.bias {
         Some(bias) => {
             let rb = b.broadcast(&bias.router, &[1], vec![n, moe.n_experts]);

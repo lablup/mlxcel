@@ -191,6 +191,8 @@ pub(super) struct DenseSettings {
     pub layer_scalar: bool,
     /// The NoPE-layer query scale (Llama 4, #4201).
     pub attn_temperature: Option<AttnTemperature>,
+    /// A table family's MoE FFN (Gemma 4 26B-A4B, #4233).
+    pub moe: Option<super::config::MoeConfig>,
 }
 
 const ATTENTION_BIAS: Switch = Switch::Keys {
@@ -536,6 +538,7 @@ impl DenseFamily {
             value_norm: false,
             layer_scalar: false,
             attn_temperature: None,
+            moe: None,
         };
         if let Some(reader) = self.reader {
             reader(input, &mut settings)?;

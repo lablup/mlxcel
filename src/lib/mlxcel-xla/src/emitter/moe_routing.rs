@@ -129,8 +129,9 @@ pub(crate) fn combine_matrix(
 }
 
 /// The layer's router [`Route`] over `logits` (`[N, E]`): the softmax router
-/// (Mixtral / Qwen2-MoE / Jamba), ERNIE-4.5's corrected softmax router, or the
-/// grouped sigmoid router (Nemotron-H / GLM-4.5 / dots.llm1).
+/// (Mixtral / Qwen2-MoE / Jamba), ERNIE-4.5's corrected softmax router, the
+/// grouped sigmoid router (Nemotron-H / GLM-4.5 / dots.llm1), or Gemma 4's
+/// top-k-then-softmax router.
 pub(crate) fn route(
     b: &mut Builder,
     moe: &MoeConfig,
@@ -144,6 +145,7 @@ pub(crate) fn route(
         MoeScoring::SoftmaxCorrected => corrected_softmax_route(b, moe, mw, k, logits, n),
         MoeScoring::Sigmoid { .. } => sigmoid_route(b, moe, mw, k, logits, n),
         MoeScoring::SigmoidInputScaled => input_scaled_route(b, moe, k, logits, n),
+        MoeScoring::TopKSoftmax { .. } => topk_softmax_route(b, moe, mw, k, logits, n),
     }
 }
 
@@ -440,6 +442,67 @@ fn corrected_softmax_route(
     let floor = b.broadcast(&floor, &[], vec![n]);
     let denom = b.maximum(&denom, &floor);
     let weights = vals.iter().map(|value| b.divide(value, &denom)).collect();
+    Route {
+        idx: picks,
+        onehots,
+        weights,
+        zeros: None,
+    }
+}
+
+/// Gemma 4's router (issue #4233, [`MoeScoring::TopKSoftmax`]): the top-k is
+/// taken on the raw `[N, E]` logits, and each pick's weight is the softmax over
+/// the k picked logits only (MLX `Router::forward`: `argpartition`, then
+/// `softmax(take_along_axis(...))`), times its expert's `[E]` per-expert scale
+/// when the layer has one. The selection is the single-result top-k
+/// ([`topk_onehots`]), which stays exact on CUDA with 32 or more experts and
+/// breaks exact ties to the lower index. The first pick is the row maximum,
+/// so it is the softmax's stabilizing shift.
+fn topk_softmax_route(
+    b: &mut Builder,
+    moe: &MoeConfig,
+    mw: &MoeLayerW,
+    k: &Consts,
+    logits: &Val,
+    n: usize,
+) -> Route {
+    let MoeScoring::TopKSoftmax {
+        per_expert_scale, ..
+    } = moe.scoring
+    else {
+        unreachable!("topk_softmax_route called for another router")
+    };
+    let e = moe.n_experts;
+    let (onehots, picks) = topk_onehots(b, k, logits, n, e, moe.top_k);
+    let vals = selected_values(b, k, logits, &onehots, n, e);
+    let max = vals[0].clone();
+    let exps: Vec<Val> = vals
+        .iter()
+        .map(|value| {
+            let shifted = b.subtract(value, &max);
+            b.exponential(&shifted)
+        })
+        .collect();
+    let mut denom = exps[0].clone();
+    for value in &exps[1..] {
+        denom = b.add(&denom, value);
+    }
+    let weights: Vec<Val> = exps.iter().map(|value| b.divide(value, &denom)).collect();
+    let weights = if per_expert_scale {
+        let scale = mw
+            .per_expert_scale
+            .as_ref()
+            .expect("per-expert-scale routing requires the per-expert scale weight");
+        let scale = b.broadcast(scale, &[1], vec![n, e]);
+        let scales = selected_values(b, k, &scale, &onehots, n, e);
+        weights
+            .iter()
+            .zip(&scales)
+            .map(|(weight, scale)| b.multiply(weight, scale))
+            .collect()
+    } else {
+        weights
+    };
     Route {
         idx: picks,
         onehots,
