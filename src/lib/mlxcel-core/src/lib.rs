@@ -702,6 +702,18 @@ mod ffi {
         /// when none is active (always `0` without the Metal backend).
         fn metal_mb_per_buffer_override() -> i32;
 
+        /// Default row cap of the Metal matmul overlay's few-row dense GEMV
+        /// route for a chip's brand string (`machdep.cpu.brand_string`): its
+        /// row in the overlay's per-chip table, else 2. `0` without the
+        /// Metal backend.
+        fn metal_dense_gemv_rows_for_chip(brand: &str) -> i32;
+
+        /// Row cap this process uses for the few-row dense GEMV route:
+        /// `MLXCEL_DENSE_GEMV_ROWS` when set, else the chip's default. It
+        /// only applies on GPU generations 13 and 14. `0` without the Metal
+        /// backend.
+        fn metal_dense_gemv_rows() -> i32;
+
         /// Random categorical sampling
         fn random_categorical(logits: &MlxArray, axis: i32) -> UniquePtr<MlxArray>;
 

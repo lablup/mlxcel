@@ -64,7 +64,6 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 ENV_VAR = "MLXCEL_DENSE_GEMV_ROWS"
-DEFAULT_CAP = 2
 DEFAULT_ARMS = "default 0 0 default"
 DEFAULT_MODELS = ("models/llama-3.2-1b-instruct-bf16", "models/qwen3-4b-4bit")
 LADDER_ARGS = ("--concurrency", "1,2,4", "--prompt-tokens", "512", "--max-tokens", "128")
@@ -195,7 +194,7 @@ def summarize(out: Path) -> str:
             ladder.setdefault((model, row.concurrency), {}).setdefault(arm, []).append(row.aggregate_tok_s)
 
     arms = _arm_order(a for cells in list(probe.values()) + list(ladder.values()) for a in cells)
-    label = {a: (f"unset ({DEFAULT_CAP})" if a == "default" else a) for a in arms}
+    label = {a: ("unset (chip default)" if a == "default" else a) for a in arms}
     lines = []
     if probe:
         lines += [

@@ -51,6 +51,9 @@ void mlxcel_set_process_default_device(const Device& d);
 namespace mlx::core {
 void mlxcel_set_qmv_wide(bool enabled);
 bool mlxcel_qmv_wide(void);
+// Defined by the mlx/backend/metal/matmul.cpp overlay (few-row dense GEMV).
+int mlxcel_dense_gemv_rows_for_chip(const char* brand);
+int mlxcel_dense_gemv_rows(void);
 } // namespace mlx::core
 // Defined by the mlx/backend/metal/device.cpp overlay: the per-command-buffer
 // input budget override that mlxcel raises around decode steps.
@@ -1709,6 +1712,26 @@ int32_t metal_mb_per_buffer_override() {
 void set_metal_mb_per_buffer_override(int32_t) {}
 
 int32_t metal_mb_per_buffer_override() {
+    return 0;
+}
+#endif
+
+#ifdef MLXCEL_BRIDGE_METAL_BACKEND
+int32_t metal_dense_gemv_rows_for_chip(rust::Str brand) {
+    const std::string name(brand.data(), brand.size());
+    return ::mlx::core::mlxcel_dense_gemv_rows_for_chip(name.c_str());
+}
+
+int32_t metal_dense_gemv_rows() {
+    return ::mlx::core::mlxcel_dense_gemv_rows();
+}
+#else
+// The few-row dense GEMV route exists only in the Metal backend.
+int32_t metal_dense_gemv_rows_for_chip(rust::Str) {
+    return 0;
+}
+
+int32_t metal_dense_gemv_rows() {
     return 0;
 }
 #endif

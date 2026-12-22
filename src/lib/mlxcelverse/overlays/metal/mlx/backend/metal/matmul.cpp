@@ -21,14 +21,20 @@
 // computed exactly as it is alone (lablup/mlxcel#3797).
 //
 // `MLXCEL_DENSE_GEMV_ROWS` caps the row count; 0 restores upstream dispatch.
+// Unset, the cap comes from a per-chip table (`kDenseGemvChipRows`), with 2
+// for chips not in it.
 // All other implementation is upstream verbatim.
 
 #include <algorithm>
 #include <cassert>
 #include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <optional>
 #include <sstream>
+#include <string>
+
+#include <sys/sysctl.h>
 
 #include "mlx/backend/common/broadcasting.h"
 #include "mlx/backend/common/compiled.h"
@@ -1439,10 +1445,49 @@ inline void gemv(
 
 constexpr int kDenseGemvDefaultRows = 2;
 
+// Per-chip caps, keyed on the exact `machdep.cpu.brand_string` (the name
+// `mlxcel_core::hardware` reports as the device name). Where the batched GEMV
+// stops beating the 32x32 steel tile depends on the chip, not only on its GPU
+// generation: on M1 Pro the tile wins from 3 rows, on M1 Ultra from 4
+// (`docs/benchmark_results/few-row-dense-gemv-rows-m1pro-2026-12-21.md`). A
+// chip absent here takes `kDenseGemvDefaultRows`; add a row only from a
+// measurement (`scripts/bench_dense_gemv_rows.py`), and keep the comparison
+// exact so "Apple M1" does not match "Apple M1 Pro".
+struct DenseGemvChipRows {
+  const char* brand;
+  int rows;
+};
+
+constexpr DenseGemvChipRows kDenseGemvChipRows[] = {
+    {"Apple M1 Pro", 2}, // #3774, 2026-12-21
+    {"Apple M1 Ultra", 3}, // 2026-12-22
+};
+
+static std::string dense_gemv_brand_string() {
+  size_t size = 0;
+  if (sysctlbyname("machdep.cpu.brand_string", nullptr, &size, nullptr, 0) !=
+          0 ||
+      size == 0) {
+    return {};
+  }
+  std::string brand(size, '\0');
+  if (sysctlbyname(
+          "machdep.cpu.brand_string", brand.data(), &size, nullptr, 0) != 0) {
+    return {};
+  }
+  brand.resize(std::strlen(brand.c_str()));
+  return brand;
+}
+
+int mlxcel_dense_gemv_rows_for_chip(const char* brand);
+
 inline int dense_gemv_row_limit() {
   static const int limit = [] {
     const char* value = std::getenv("MLXCEL_DENSE_GEMV_ROWS");
-    return value == nullptr ? kDenseGemvDefaultRows : std::atoi(value);
+    if (value != nullptr) {
+      return std::atoi(value);
+    }
+    return mlxcel_dense_gemv_rows_for_chip(dense_gemv_brand_string().c_str());
   }();
   return limit;
 }
@@ -3292,6 +3337,24 @@ void SegmentedMM::eval_gpu(const std::vector<array>& inputs, array& out) {
 
 void GroupedMM::eval_gpu(const std::vector<array>&, array&) {
   throw std::runtime_error("[GroupedMM::eval_gpu] Metal grouped_mm NYI.");
+}
+
+// mlxcel: the default row cap of the few-row dense GEMV route for a chip's
+// brand string, and the cap this process uses (`MLXCEL_DENSE_GEMV_ROWS` when
+// set, else the chip's). Read by mlxcel-core through its bridge.
+int mlxcel_dense_gemv_rows_for_chip(const char* brand) {
+  if (brand != nullptr) {
+    for (const auto& entry : kDenseGemvChipRows) {
+      if (std::strcmp(brand, entry.brand) == 0) {
+        return entry.rows;
+      }
+    }
+  }
+  return kDenseGemvDefaultRows;
+}
+
+int mlxcel_dense_gemv_rows(void) {
+  return dense_gemv_row_limit();
 }
 
 } // namespace mlx::core

@@ -4956,10 +4956,34 @@ fn qmv_matches_qmm_across_bits_and_group_sizes() {
     }
 }
 
+/// The overlay's per-chip row caps match a chip by its whole brand string
+/// and give every other chip the default of 2.
+#[cfg(feature = "metal")]
+#[test]
+fn metal_dense_gemv_rows_follow_the_chip_table() {
+    assert_eq!(metal_dense_gemv_rows_for_chip("Apple M1 Pro"), 2);
+    assert_eq!(metal_dense_gemv_rows_for_chip("Apple M1 Ultra"), 3);
+    // Unmeasured chips, and near misses of a listed name, take the default.
+    for brand in ["Apple M1", "Apple M1 Max", "Apple M2", "Apple M1 Ultra ", "apple m1 ultra", ""] {
+        assert_eq!(metal_dense_gemv_rows_for_chip(brand), 2, "{brand:?}");
+    }
+    // Unset, the process cap is this chip's; the variable overrides it.
+    let brand = &crate::hardware::get_hardware().device_name;
+    match std::env::var("MLXCEL_DENSE_GEMV_ROWS") {
+        Ok(value) => {
+            if let Ok(rows) = value.trim().parse::<i32>() {
+                assert_eq!(metal_dense_gemv_rows(), rows);
+            }
+        }
+        Err(_) => assert_eq!(metal_dense_gemv_rows(), metal_dense_gemv_rows_for_chip(brand)),
+    }
+}
+
 /// Metal few-row dense products keep each row's single-row result.
 ///
 /// On GPU generations 13 and 14 the matmul overlay runs up to
-/// `kDenseGemvDefaultRows` (2) rows through the GEMV kernel as a batch. The grid
+/// [`metal_dense_gemv_rows`] rows (2, or the chip's row in the overlay's
+/// per-chip table) through the GEMV kernel as a batch. The grid
 /// depth, the row stride and the fixed matrix stride all have to be right for
 /// a row to land where it belongs, so every row is compared with the same row
 /// computed alone: contiguous activations, a strided slice of a wider
@@ -4990,7 +5014,7 @@ fn metal_few_row_dense_matmul_matches_single_rows() {
                         crate::hardware::get_hardware().silicon_gen,
                         crate::hardware::AppleSiliconGen::M1 | crate::hardware::AppleSiliconGen::M2
                     );
-                    if narrow_gpu && rows <= 2 {
+                    if narrow_gpu && rows <= metal_dense_gemv_rows() {
                         let equal = array_equal(&together, &alone, false);
                         eval(&equal);
                         assert!(item_bool(&equal), "rows={rows} n={n} k={k}");
