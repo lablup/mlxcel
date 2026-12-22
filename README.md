@@ -390,6 +390,16 @@ Issues and pull requests are welcome. See [`CONTRIBUTING.md`](CONTRIBUTING.md) f
 
 For security vulnerabilities, see [`SECURITY.md`](SECURITY.md); do not file them as public issues.
 
+## Contributors
+
+mlxcel is built by the people who file issues, send pull requests, and re-run the benchmarks on their own hardware. Thank you.
+
+<a href="https://github.com/lablup/mlxcel/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=lablup/mlxcel" alt="Contributors to lablup/mlxcel" />
+</a>
+
+The image above is generated from the repository's commit history. See the [contributor graph](https://github.com/lablup/mlxcel/graphs/contributors) for the full list of commit authors.
+
 ## License
 
 Apache License 2.0 unless otherwise noted. See [LICENSE](LICENSE). Third-party attributions carried forward under Apache-2.0 Section 4(d) are listed in [NOTICE](NOTICE).
