@@ -218,6 +218,12 @@ pub struct MlaConfig {
     /// `true` the DeepSeek-style references' fixed
     /// [`LATENT_NORM_EPS`](mlxcel_model_spec::mla::LATENT_NORM_EPS).
     pub fixed_latent_eps: bool,
+    /// Whether the decode graphs attend over the cached latent instead of
+    /// expanding it to per-head keys and values (issue #4251). The loader sets
+    /// it from `MLXCEL_XLA_MLA_ABSORB`
+    /// ([`mla_absorb_requested`](super::mla_config::mla_absorb_requested)); off
+    /// for every parsed config, so the committed goldens stay byte-identical.
+    pub absorb_decode: bool,
     pub kv_lora_rank: usize,
     pub qk_nope_head_dim: usize,
     pub qk_rope_head_dim: usize,
@@ -231,6 +237,52 @@ impl MlaConfig {
 
     pub fn cache_dim(self) -> usize {
         self.kv_lora_rank + self.qk_rope_head_dim
+    }
+
+    /// Refuse a zero width, and any width whose sum or per-head product over
+    /// `n_q` query heads the emitter and the loader could not form exactly
+    /// (issue #4244). Call it before [`Self::q_head_dim`] or
+    /// [`Self::cache_dim`], which add unchecked.
+    pub fn validate(self, n_q: usize) -> Result<(), String> {
+        let (rank, nope, rope, v) = (
+            self.kv_lora_rank,
+            self.qk_nope_head_dim,
+            self.qk_rope_head_dim,
+            self.v_head_dim,
+        );
+        for (name, value) in [
+            ("num_attention_heads", n_q),
+            ("q_lora_rank", self.q_lora_rank.unwrap_or(1)),
+            ("kv_lora_rank", rank),
+            ("qk_nope_head_dim", nope),
+            ("qk_rope_head_dim", rope),
+            ("v_head_dim", v),
+        ] {
+            if value == 0 {
+                return Err(format!("MLA `{name}` must be positive, got 0"));
+            }
+        }
+        // The bound `mlxcel_core::mla::MlaGeometry::check` puts on the latent.
+        if i32::try_from(rank).is_err() {
+            return Err(format!("MLA `kv_lora_rank` {rank} does not fit an i32"));
+        }
+        if rank.checked_add(rope).is_none() {
+            return Err(format!(
+                "MLA cache width kv_lora_rank {rank} + qk_rope_head_dim {rope} overflows"
+            ));
+        }
+        for (names, a, b) in [
+            ("qk_nope_head_dim + qk_rope_head_dim", nope, rope),
+            ("qk_nope_head_dim + v_head_dim", nope, v),
+        ] {
+            if a.checked_add(b).and_then(|w| w.checked_mul(n_q)).is_none() {
+                return Err(format!(
+                    "MLA num_attention_heads {n_q} * ({names} = {a} + {b}) overflows"
+                ));
+            }
+        }
+        // `n_q * v_head_dim` is below the second product, which has passed.
+        Ok(())
     }
 }
 
@@ -1220,7 +1272,17 @@ impl Config {
     /// unsupported activation, an o_proj / MLP bias on an arch with no emit for it,
     /// a `rope_scaling` scheme the emitter does not implement (see
     /// [`rope_config`](super::rope_config)), or MiniCPM3's MLA attention.
+    ///
+    /// Every family reader's result passes [`Config::validate_dimensions`]
+    /// (issue #4244).
     pub fn from_json_str(s: &str) -> Result<Self, String> {
+        let config = Self::read_json_str(s)?;
+        config.validate_dimensions()?;
+        Ok(config)
+    }
+
+    /// Dispatch to the family reader, without the shared dimension checks.
+    fn read_json_str(s: &str) -> Result<Self, String> {
         // HF writes Python's bare `Infinity` into some configs (Mamba2's
         // `time_step_limit`); quote it only when the strict parse fails, so
         // every other config is parsed from its unchanged text.
@@ -2363,7 +2425,7 @@ impl Config {
             intermediate
         };
 
-        let config = Config {
+        Ok(Config {
             context_capacity: crate::DEFAULT_CONTEXT_CAPACITY,
             hidden,
             inter: intermediate,
@@ -2438,10 +2500,7 @@ impl Config {
             layer_mlp_widths,
             short_conv: None,
             attn_temperature,
-        };
-        config.validate_layer_attn()?;
-        config.validate_layer_extras()?;
-        Ok(config)
+        })
     }
 
     /// Read and parse a model's `config.json` from its directory.

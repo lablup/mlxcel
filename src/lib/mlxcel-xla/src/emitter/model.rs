@@ -59,6 +59,8 @@ use recurrent::RecurrentLayers;
 mod kimi;
 #[path = "model_kv_share.rs"]
 mod kv_share;
+#[path = "model_mla.rs"]
+mod mla;
 #[path = "model_ple.rs"]
 mod ple_core;
 
@@ -3229,116 +3231,6 @@ fn mla_rms_norm(
     }
 }
 
-/// Expand the cached MLA latent into per-head keys and values through
-/// `kv_b_proj`.
-///
-/// The weight arrives in the graph's projection layout: the checkpoint's
-/// `[n_q * (nope + v), kv_lora_rank]` under [`ProjectionLayout::OutIn`] (the
-/// ragged batch engine), and its upload-time transpose
-/// `[kv_lora_rank, n_q * (nope + v)]` under [`ProjectionLayout::InOut`] (the
-/// single-sequence engine, issue #2859). Each layout is split into its key and
-/// value halves along its own axes and contracted on its own `kv_lora_rank`
-/// axis, so both produce the same `[.., n_q, d]` results. Reshaping the
-/// transposed weight as if it were `OutIn` scrambles every head (issue #3364:
-/// the production CLI repeated one token while the batch-engine gate passed).
-fn mla_expand_latent(
-    b: &mut Builder,
-    latent: &Val,
-    kv_b: &Val,
-    rows: Option<usize>,
-    c: &Config,
-) -> (Val, Val) {
-    let m = c.mla.expect("MLA config");
-    let head = m.qk_nope_head_dim + m.v_head_dim;
-    let (rank_axis, key_weights, value_weights) = match b.projection_layout() {
-        ProjectionLayout::OutIn => {
-            let weights = b.reshape(kv_b, vec![c.n_q, head, m.kv_lora_rank]);
-            let key = b.slice(
-                &weights,
-                &[(0, c.n_q), (0, m.qk_nope_head_dim), (0, m.kv_lora_rank)],
-            );
-            let value = b.slice(
-                &weights,
-                &[(0, c.n_q), (m.qk_nope_head_dim, head), (0, m.kv_lora_rank)],
-            );
-            (2, key, value)
-        }
-        ProjectionLayout::InOut => {
-            let weights = b.reshape(kv_b, vec![m.kv_lora_rank, c.n_q, head]);
-            let key = b.slice(
-                &weights,
-                &[(0, m.kv_lora_rank), (0, c.n_q), (0, m.qk_nope_head_dim)],
-            );
-            let value = b.slice(
-                &weights,
-                &[(0, m.kv_lora_rank), (0, c.n_q), (m.qk_nope_head_dim, head)],
-            );
-            (0, key, value)
-        }
-    };
-    let latent_axis = match rows {
-        None => 0,
-        Some(_) => latent.ty.shape.len() - 1,
-    };
-    let output = |width: usize| match rows {
-        None => vec![c.n_q, width],
-        Some(rows) if latent.ty.shape.len() == 2 => vec![rows, c.n_q, width],
-        Some(rows) => vec![latent.ty.shape[0], rows, c.n_q, width],
-    };
-    let key = b.dot_general(
-        latent,
-        &key_weights,
-        &[],
-        &[],
-        &[latent_axis],
-        &[rank_axis],
-        output(m.qk_nope_head_dim),
-    );
-    let value = b.dot_general(
-        latent,
-        &value_weights,
-        &[],
-        &[],
-        &[latent_axis],
-        &[rank_axis],
-        output(m.v_head_dim),
-    );
-    (key, value)
-}
-
-/// Expand the cached MLA latent through the per-head `embed_q` / `unembed_out`
-/// pair a Kimi-Linear checkpoint ships directly (issue #3354).
-///
-/// `embed_q` is `[n_q, kv_lora_rank, qk_nope_head_dim]` and `unembed_out` is
-/// `[n_q, v_head_dim, kv_lora_rank]`, both in the checkpoint layout and never
-/// transposed by the loader. The latent is `[S, R]` for the single / prefill
-/// graphs and `[B, S, R]` for the ragged one, so the contraction axis is the
-/// latent's last and each weight's rank axis; the results match
-/// [`mla_expand_latent`]'s output shapes exactly.
-fn mla_split_expand_latent(
-    b: &mut Builder,
-    latent: &Val,
-    embed_q: &Val,
-    unembed_out: &Val,
-    rows: Option<usize>,
-    c: &Config,
-) -> (Val, Val) {
-    let m = c.mla.expect("MLA config");
-    let rank = latent.ty.shape.len();
-    let latent_axis = rank - 1;
-    let lead = &latent.ty.shape[..rank - 1];
-    let mut expand = |weight: &Val, contract: usize, width: usize| {
-        let mut out = lead.to_vec();
-        out.push(c.n_q);
-        out.push(width);
-        b.dot_general(latent, weight, &[], &[], &[latent_axis], &[contract], out)
-    };
-    let _ = rows;
-    let keys = expand(embed_q, 1, m.qk_nope_head_dim);
-    let values = expand(unembed_out, 2, m.v_head_dim);
-    (keys, values)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn emit_mla_attention(
     b: &mut Builder,
@@ -3569,19 +3461,23 @@ fn emit_mla_attention(
         AttnLayout::Single { .. } | AttnLayout::Ragged { .. } => c.context_capacity,
         AttnLayout::Prefill { lp, .. } => *lp,
     };
-    let (keys, values) = if let (Some(embed_q), Some(unembed_out)) =
-        (mw.embed_q.as_ref(), mw.unembed_out.as_ref())
-    {
-        // The split per-head latent decomposition (GLM-4.7-Flash's mlx-lm
-        // conversion, Kimi-Linear); there is no fused `kv_b_proj` to split.
-        mla_split_expand_latent(b, &latent_slab, embed_q, unembed_out, Some(sequence), c)
+    let (key_factor, value_factor) = mla::latent_factors(b, c, mw);
+    // A decode step can attend over the latent itself (issue #4251); prefill
+    // always expands, where one expansion serves the whole prompt.
+    let absorb = m.absorb_decode && !matches!(layout, AttnLayout::Prefill { .. });
+    let expanded = if absorb {
+        None
     } else {
-        let kv_b = mw.kv_b.as_ref().expect("MLA fused latent expansion");
-        mla_expand_latent(b, &latent_slab, kv_b, Some(sequence), c)
+        let keys = mla::expand(b, &latent_slab, &key_factor);
+        let values = mla::expand(b, &latent_slab, &value_factor);
+        Some((keys, values))
     };
-    let scores = match layout {
-        AttnLayout::Single { .. } => {
-            let keys = b.transpose(&keys, &[1, 0, 2]);
+    let scores = match (&expanded, layout) {
+        (None, _) => {
+            mla::absorbed_scores(b, &key_factor, (&q_nope, &q_pe), (&latent_slab, &pe_slab))
+        }
+        (Some((keys, _)), AttnLayout::Single { .. }) => {
+            let keys = b.transpose(keys, &[1, 0, 2]);
             let nope = b.dot_general(
                 &q_nope,
                 &keys,
@@ -3595,8 +3491,8 @@ fn emit_mla_attention(
             let rotary = b.dot_general(&q_pe, &pe, &[], &[], &[1], &[0], vec![c.n_q, sequence]);
             b.add(&nope, &rotary)
         }
-        AttnLayout::Ragged { bsz, .. } => {
-            let keys = b.transpose(&keys, &[0, 2, 1, 3]);
+        (Some((keys, _)), AttnLayout::Ragged { bsz, .. }) => {
+            let keys = b.transpose(keys, &[0, 2, 1, 3]);
             let q_nope = b.reshape(&q_nope, vec![*bsz, c.n_q, 1, m.qk_nope_head_dim]);
             let nope = b.dot_general(
                 &q_nope,
@@ -3627,9 +3523,9 @@ fn emit_mla_attention(
             let rotary = b.reshape(&rotary, vec![*bsz, c.n_q, sequence]);
             b.add(&nope, &rotary)
         }
-        AttnLayout::Prefill { lp, .. } => {
+        (Some((keys, _)), AttnLayout::Prefill { lp, .. }) => {
             let q_nope = b.transpose(&q_nope, &[1, 0, 2]);
-            let keys = b.transpose(&keys, &[1, 0, 2]);
+            let keys = b.transpose(keys, &[1, 0, 2]);
             let nope = b.dot_general(
                 &q_nope,
                 &keys,
@@ -3649,9 +3545,17 @@ fn emit_mla_attention(
     let scores = apply_scale_and_softcap(b, c, k, scores);
     let scores = layout.add_mask(b, c, li, &scores);
     let attention = attn_softmax(b, k, &scores, layout.score_axis());
-    let context = match layout {
-        AttnLayout::Single { .. } => {
-            let values = b.transpose(&values, &[1, 0, 2]);
+    let context = match (&expanded, layout) {
+        (None, _) => {
+            let context = mla::absorbed_context(b, &value_factor, &attention, &latent_slab);
+            let width = c.n_q * m.v_head_dim;
+            match rows {
+                None => b.reshape(&context, vec![width]),
+                Some(rows) => b.reshape(&context, vec![rows, width]),
+            }
+        }
+        (Some((_, values)), AttnLayout::Single { .. }) => {
+            let values = b.transpose(values, &[1, 0, 2]);
             let context = b.dot_general(
                 &attention,
                 &values,
@@ -3663,8 +3567,8 @@ fn emit_mla_attention(
             );
             b.reshape(&context, vec![c.n_q * m.v_head_dim])
         }
-        AttnLayout::Ragged { bsz, .. } => {
-            let values = b.transpose(&values, &[0, 2, 1, 3]);
+        (Some((_, values)), AttnLayout::Ragged { bsz, .. }) => {
+            let values = b.transpose(values, &[0, 2, 1, 3]);
             let context = b.dot_general(
                 &attention,
                 &values,
@@ -3676,9 +3580,9 @@ fn emit_mla_attention(
             );
             b.reshape(&context, vec![*bsz, c.n_q * m.v_head_dim])
         }
-        AttnLayout::Prefill { lp, .. } => {
+        (Some((_, values)), AttnLayout::Prefill { lp, .. }) => {
             let attention = b.reshape(&attention, vec![c.n_q, *lp, *lp]);
-            let values = b.transpose(&values, &[1, 0, 2]);
+            let values = b.transpose(values, &[1, 0, 2]);
             let context = b.dot_general(
                 &attention,
                 &values,

@@ -1026,7 +1026,11 @@ struct SentencePieceConfig {
 ///
 /// `Xing4_0Tokenizer` (`tokenization_xing4_0.py`, issue #2356) prepends
 /// `<_start>`; the released Xing4.0 configs do not spell the key out.
-const SP_CLASSES_DEFAULTING_TO_BOS: &[&str] = &["Xing4_0Tokenizer"];
+///
+/// `InternLM3Tokenizer` (`tokenization_internlm3.py`, issue #4264) prepends
+/// `<s>`. The published config sets the key, but a config re-saved with
+/// transformers 5 can lack it.
+const SP_CLASSES_DEFAULTING_TO_BOS: &[&str] = &["Xing4_0Tokenizer", "InternLM3Tokenizer"];
 
 /// Slow-only tokenizer classes whose `tokenizer.model` is loaded even when a
 /// `tokenizer.json` sits next to it.
@@ -1040,10 +1044,16 @@ const SP_CLASSES_DEFAULTING_TO_BOS: &[&str] = &["Xing4_0Tokenizer"];
 /// own fast tokenizer, so repairing the first two in memory still encodes
 /// "Hello" as `H` + `ello`.
 ///
+/// `InternLM3Tokenizer` (`tokenization_internlm3.py`) has the same shape
+/// (issue #4264): the published checkpoint ships only `tokenizer.model`, and
+/// the re-saved `tokenizer.json` seen locally has the same normalizer defect
+/// and lists only 9 of the 25 added tokens.
+///
 /// Add a class only after comparing its `tokenizer.json` with its slow
 /// tokenizer: every listed class changes backend, and the SentencePiece
 /// backend does not serve structured outputs or `--lang-bias`.
-const SP_CLASSES_PREFERRING_TOKENIZER_MODEL: &[&str] = &["Ernie4_5_Tokenizer"];
+const SP_CLASSES_PREFERRING_TOKENIZER_MODEL: &[&str] =
+    &["Ernie4_5_Tokenizer", "InternLM3Tokenizer"];
 
 /// Whether `model_path` must load `tokenizer.model` in preference to
 /// `tokenizer.json`; see [`SP_CLASSES_PREFERRING_TOKENIZER_MODEL`].
@@ -2573,7 +2583,7 @@ pub fn load_tokenizer(model_path: &Path) -> Result<MlxcelTokenizer> {
     }
 
     // A slow-only class whose `tokenizer.json` can only be a conversion loads
-    // the SentencePiece model instead (issue #4246).
+    // the SentencePiece model instead (issues #4246, #4264).
     if prefers_sentencepiece_model(model_path) {
         if model_path.join("tokenizer.json").exists() {
             tracing::info!(
@@ -4598,8 +4608,9 @@ mod tests {
     }
 
     /// `Xing4_0Tokenizer` defaults `add_bos_token` to true in its constructor,
-    /// so an absent key means a BOS (issue #2356); an explicit value and any
-    /// other class keep the absent-means-false rule.
+    /// so an absent key means a BOS (issue #2356); an explicit value wins, and
+    /// a class outside `SP_CLASSES_DEFAULTING_TO_BOS` keeps the
+    /// absent-means-false rule.
     #[test]
     fn xing_tokenizer_class_defaults_add_bos_on() {
         let dir = tempfile::tempdir().expect("temp dir");

@@ -17,7 +17,7 @@
 //! The checkpoints that ship only `tokenizer.model` (IQuest-Coder, Baichuan-M1,
 //! ERNIE-4.5, InternLM3, TeleChat3), and the ones whose `tokenizer.model` wins
 //! over a lossy `tokenizer.json` (`SP_CLASSES_PREFERRING_TOKENIZER_MODEL`,
-//! re-saved ERNIE-4.5 directories), declare slow-only `transformers` tokenizer
+//! re-saved ERNIE-4.5 and InternLM3 directories), declare slow-only `transformers` tokenizer
 //! classes, and every `added_tokens_decoder` entry is an `AddedToken` in their
 //! added vocabulary whether or not it is `special`.
 //! `PreTrainedTokenizer.tokenize` splits the input on all of them with a trie
