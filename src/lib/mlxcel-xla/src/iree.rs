@@ -526,7 +526,7 @@ unsafe extern "C" {
         out_logits: *mut f32,
         out_kv: *mut f32,
     ) -> c_int;
-    #[cfg(any(feature = "test-support", feature = "diagnostics"))]
+    #[cfg(feature = "test-support")]
     fn xla_llama_read_slot_kv(
         c: *mut XlaCtx,
         slot: c_int,
@@ -4940,7 +4940,7 @@ impl IreeRaggedLlama {
     ///
     /// Refuses a slot without a prefill, a position outside the context, a
     /// width wider than a cache row, and a model with KV-free layers.
-    #[cfg(any(feature = "test-support", feature = "diagnostics"))]
+    #[cfg(feature = "test-support")]
     pub fn read_slot_kv(
         &mut self,
         slot: usize,
