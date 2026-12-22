@@ -660,6 +660,23 @@ fn leftover_per_expert_tensors_are_refused() {
     );
 }
 
+/// The affine NVFP4 route (a backend with no native NVFP4 kernel, or
+/// `MLXCEL_NVFP4_DENSE_REPACK=1` off CUDA) is refused by name before any
+/// plane is converted; the native routes pass.
+#[test]
+fn the_affine_repack_route_is_refused_by_name() {
+    let error = require_native_route(true).expect_err("affine planes must not load");
+    assert!(
+        error.contains("native NVFP4") && error.contains("MLXCEL_NVFP4_DENSE_REPACK"),
+        "{error}"
+    );
+    assert!(
+        !error.contains("  "),
+        "the refusal must read as one sentence: {error:?}"
+    );
+    assert_eq!(require_native_route(false), Ok(()));
+}
+
 fn write_json(path: &std::path::Path, value: &Value) {
     std::fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
 }

@@ -295,6 +295,23 @@ pub fn assign_ngram_shard_quantization<'a>(
     }
 }
 
+/// Refuse the NVFP4 load route that converts to affine 4-bit, before any
+/// plane is converted: the stacked experts hand the declared `(16, 4)` pair
+/// to `gather_qmm` with no shape reconciliation, so an affine plane would be
+/// read at the wrong layout.
+fn require_native_route(targets_affine: bool) -> Result<(), String> {
+    if targets_affine {
+        return Err(
+            "Qwen4-Exp ModelOpt NVFP4 experts load only as native NVFP4 (group_size 16, 4 \
+             bits), but the NVFP4 load route here converts to affine 4-bit: unset \
+             MLXCEL_NVFP4_DENSE_REPACK, or run on a backend with a native NVFP4 kernel (Metal \
+             or CUDA)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Repack the routed experts' ModelOpt NVFP4 triplets in `text` (canonical
 /// keys) into per-expert MLX `nvfp4` planes with a `global_scale` each, ready
 /// for [`super::sanitize`]'s stacking.
@@ -330,15 +347,7 @@ pub(crate) fn repack_expert_triplets(text: &mut WeightMap) -> Result<(), String>
     if modules.is_empty() {
         return Ok(());
     }
-    if crate::models::sanitize::nvfp4_repack_targets_affine()? {
-        return Err(
-            "Qwen4-Exp ModelOpt NVFP4 experts load only as native NVFP4 (group_size 16, 4 \
-             bits), but the NVFP4 load route here converts to affine 4-bit: unset \
-             MLXCEL_NVFP4_DENSE_REPACK, or run on a backend with a native NVFP4 kernel (Metal \
-             or CUDA)"
-                .to_string(),
-        );
-    }
+    require_native_route(crate::models::sanitize::nvfp4_repack_targets_affine()?)?;
 
     let started = std::time::Instant::now();
     crate::models::sanitize::repack_nvfp4_weights_to_quantized(text, None)?;
