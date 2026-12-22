@@ -321,6 +321,9 @@ fn fused_expert_planes_of_the_wrong_rank_are_refused() {
 }
 
 const MODELOPT_TABLE: &str = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding";
+/// The NVFP4 repack route switches, cleared so the ModelOpt tests check the
+/// default direct transcode whatever the environment exports.
+const MODELOPT_ROUTE_ENV: [&str; 2] = ["MLXCEL_NVFP4_DENSE_REPACK", "MLXCEL_NVFP4_NATIVE_REPACK"];
 const MODELOPT_PLAN: super::modelopt::ModelOptPlan = super::modelopt::ModelOptPlan {
     nvfp4_experts: true,
     fp8_ngram_table: true,
@@ -402,6 +405,7 @@ fn modelopt_triplets_and_the_fp8_table_reach_the_loaded_layout() {
     use mlxcel_core::dtype;
 
     let _env = crate::test_support::env_lock::env_lock();
+    let _route = crate::test_support::env_lock::ScopedEnv::cleared(&MODELOPT_ROUTE_ENV);
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let sanitized = sanitize_weights_with(
         modelopt_checkpoint(),
@@ -480,6 +484,7 @@ fn modelopt_triplets_and_the_fp8_table_reach_the_loaded_layout() {
 #[test]
 fn modelopt_checkpoint_without_the_plan_is_refused_and_the_switch_drops_the_scale() {
     let _env = crate::test_support::env_lock::env_lock();
+    let _route = crate::test_support::env_lock::ScopedEnv::cleared(&MODELOPT_ROUTE_ENV);
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let error = sanitize_weights(modelopt_checkpoint(), &modelopt_config())
         .err()

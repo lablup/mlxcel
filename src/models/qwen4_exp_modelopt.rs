@@ -60,13 +60,20 @@ pub struct ModelOptPlan {
     pub fp8_ngram_table: bool,
 }
 
-/// The ModelOpt `quantization_config` of `full_config` (top level or
-/// `text_config`), when it declares one.
+/// The ModelOpt `quantization_config` of `full_config`, when it declares one.
+///
+/// The block is looked up the way the vendor FP8 route looks it up (the top
+/// level, else `text_config`), so one `config.json` names one declaration
+/// and the two routes cannot both match it.
 fn declaration(full_config: &Value) -> Option<&Value> {
-    std::iter::once(full_config)
-        .chain(full_config.get("text_config"))
-        .filter_map(|root| root.get("quantization_config"))
-        .find(|qc| {
+    full_config
+        .get("quantization_config")
+        .or_else(|| {
+            full_config
+                .get("text_config")
+                .and_then(|text| text.get("quantization_config"))
+        })
+        .filter(|qc| {
             qc.get("quant_method")
                 .and_then(Value::as_str)
                 .map(|method| method.trim().to_ascii_lowercase())
@@ -141,9 +148,13 @@ const DENSE_MODULE_KINDS: [&str; 8] = [
 ];
 
 /// A whole-model NVFP4 declaration loads only when its exclusion list names
-/// every non-expert module kind. The tensors are checked again at load
-/// ([`repack_expert_triplets`]); this refuses the declaration before any
-/// shard is read.
+/// every non-expert module kind. This is an early, coarse check on the
+/// declaration: a pattern that names a kind counts for the whole kind, so an
+/// exclusion list that keeps only some attention layers dense passes it. The
+/// authoritative check is on the tensors at load
+/// ([`repack_expert_triplets`] refuses any NVFP4 triplet outside the routed
+/// experts by name), so such a pack is still refused, after its shards are
+/// read rather than before.
 fn check_plain_nvfp4(qc: &Value, full_config: &Value) -> Result<(), String> {
     if let Some(group) = qc.get("group_size").and_then(Value::as_i64)
         && group != i64::from(NVFP4_PAIR.0)
@@ -277,9 +288,13 @@ pub fn text_config_source(
     Ok(Cow::Owned(merged))
 }
 
-/// Give every n-gram shard the FP8 pass converted (`...ngram_embedding
-/// .shards.{k}.scales` in `keys`) the `mxfp8` pair, so the table reads its
-/// rows at 8 bits under the experts' NVFP4 default.
+/// Give every n-gram table part the FP8 pass converted (a
+/// `...ngram_embedding.{part}.scales` key in `keys`: row shards
+/// `shards.{k}` or per-head tables `{h}`, the parts
+/// [`super::fp8::convert_ngram_tables`] requantizes) the `mxfp8` pair, so
+/// the table reads its rows at 8 bits under the experts' NVFP4 default. On
+/// this route the checkpoint's table is FP8, so every `.scales` under it was
+/// written by that pass.
 ///
 /// Used by: `load_qwen4_exp_vlm`, after sanitize.
 pub fn assign_ngram_shard_quantization<'a>(
@@ -288,7 +303,7 @@ pub fn assign_ngram_shard_quantization<'a>(
 ) {
     for key in keys {
         if let Some(module) = key.strip_suffix(".scales")
-            && module.contains(".ngram_embedding.shards.")
+            && module.contains(".ngram_embedding.")
         {
             table.set(module, MXFP8_PAIR);
         }
@@ -298,16 +313,17 @@ pub fn assign_ngram_shard_quantization<'a>(
 /// Refuse the NVFP4 load route that converts to affine 4-bit, before any
 /// plane is converted: the stacked experts hand the declared `(16, 4)` pair
 /// to `gather_qmm` with no shape reconciliation, so an affine plane would be
-/// read at the wrong layout.
-fn require_native_route(targets_affine: bool) -> Result<(), String> {
+/// read at the wrong layout. `first_module` is the first expert projection
+/// the route would convert, named in the refusal.
+fn require_native_route(targets_affine: bool, first_module: &str) -> Result<(), String> {
     if targets_affine {
-        return Err(
-            "Qwen4-Exp ModelOpt NVFP4 experts load only as native NVFP4 (group_size 16, 4 \
-             bits), but the NVFP4 load route here converts to affine 4-bit: unset \
-             MLXCEL_NVFP4_DENSE_REPACK, or run on a backend with a native NVFP4 kernel (Metal \
-             or CUDA)"
-                .to_string(),
-        );
+        return Err(format!(
+            "Qwen4-Exp ModelOpt NVFP4 expert {first_module} (and every other routed expert) \
+             loads only as native NVFP4 (group_size 16, 4 bits), but the NVFP4 load route here \
+             converts to affine 4-bit: unset MLXCEL_NVFP4_DENSE_REPACK (or also set \
+             MLXCEL_NVFP4_NATIVE_REPACK=1), or run on a backend with a native NVFP4 kernel \
+             (Metal or CUDA)"
+        ));
     }
     Ok(())
 }
@@ -344,10 +360,13 @@ pub(crate) fn repack_expert_triplets(text: &mut WeightMap) -> Result<(), String>
             }
         }
     }
-    if modules.is_empty() {
+    let Some(first_module) = modules.first() else {
         return Ok(());
-    }
-    require_native_route(crate::models::sanitize::nvfp4_repack_targets_affine()?)?;
+    };
+    require_native_route(
+        crate::models::sanitize::nvfp4_repack_targets_affine()?,
+        first_module,
+    )?;
 
     let started = std::time::Instant::now();
     crate::models::sanitize::repack_nvfp4_weights_to_quantized(text, None)?;

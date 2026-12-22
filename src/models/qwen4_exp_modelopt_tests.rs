@@ -26,6 +26,7 @@ use super::super::moe::Qwen4ExpMoeBlock;
 use super::super::sanitize::{SanitizeOptions, sanitize_weights_with};
 use super::*;
 use crate::models::sanitize::f8_e4m3_to_f32;
+use crate::test_support::env_lock::ScopedEnv;
 
 const HIDDEN: usize = 256;
 const ROUTED: usize = 128;
@@ -33,6 +34,9 @@ const SHARED: usize = 64;
 const EXPERTS: usize = 4;
 const LAYER: &str = "model.language_model.layers.0.mlp";
 const TABLE: &str = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding";
+/// The switches that pick the NVFP4 repack route. Tests that run the repack
+/// clear them, so an exported value cannot change the route they check.
+const NVFP4_ROUTE_ENV: [&str; 2] = ["MLXCEL_NVFP4_DENSE_REPACK", "MLXCEL_NVFP4_NATIVE_REPACK"];
 
 /// The released pack's declaration, at the test model's size: one NVFP4
 /// `experts` entry per layer and the FP8 n-gram table.
@@ -177,13 +181,25 @@ struct Triplet {
 
 impl Triplet {
     fn random(rng: &mut Rng, rows: usize, cols: usize, scale2: f32) -> Self {
+        // Positive E4M3 scales between 0.25 and 4 (exponent field 5..=9).
+        Self::random_scaled(rng, rows, cols, scale2, 0x28, 0x28)
+    }
+
+    /// Block scales are the E4M3 bytes `first..first + span`.
+    fn random_scaled(
+        rng: &mut Rng,
+        rows: usize,
+        cols: usize,
+        scale2: f32,
+        first: u8,
+        span: u8,
+    ) -> Self {
         Self {
             codes: (0..rows * cols / 2)
                 .map(|_| (rng.next() % 256) as u8)
                 .collect(),
-            // Positive E4M3 scales between 0.25 and 4 (exponent field 5..=9).
             scales: (0..rows * cols / 16)
-                .map(|_| 0x28 + (rng.next() % 0x28) as u8)
+                .map(|_| first + (rng.next() % u32::from(span)) as u8)
                 .collect(),
             scale2,
             rows,
@@ -231,6 +247,25 @@ impl Triplet {
 /// tensor scale changes the output. The router and the shared expert are
 /// dense in both, as `ignore` keeps them in the released pack.
 fn moe_checkpoint() -> (WeightMap, WeightMap) {
+    moe_checkpoint_with(|rng, rows, cols, slot| {
+        Triplet::random(rng, rows, cols, 2.0e-3 * (1.0 + 0.37 * slot as f32))
+    })
+}
+
+/// [`moe_checkpoint`] at the released pack's magnitudes: block scales from
+/// 16 to 448 (E4M3 bytes 0x58..=0x7E) under a tensor scale near 2e-4, the
+/// way ModelOpt calibrates them (layer 0 expert 0 gate stores 2.18e-4).
+fn released_scale_moe_checkpoint() -> (WeightMap, WeightMap) {
+    moe_checkpoint_with(|rng, rows, cols, slot| {
+        Triplet::random_scaled(rng, rows, cols, 1.5e-4 + 1.0e-5 * slot as f32, 0x58, 0x27)
+    })
+}
+
+/// The MoE block with each expert projection drawn by `triplet(rng, rows,
+/// cols, slot)`, where `slot` numbers the projections of all experts.
+fn moe_checkpoint_with(
+    mut triplet: impl FnMut(&mut Rng, usize, usize, usize) -> Triplet,
+) -> (WeightMap, WeightMap) {
     let mut rng = Rng(0x4163_F4F4);
     let mut packed = WeightMap::new();
     let mut reference = WeightMap::new();
@@ -244,8 +279,7 @@ fn moe_checkpoint() -> (WeightMap, WeightMap) {
         .enumerate()
         {
             let module = format!("{LAYER}.experts.{expert}.{projection}");
-            let scale2 = 2.0e-3 * (1.0 + 0.37 * (expert * 3 + index) as f32);
-            let triplet = Triplet::random(&mut rng, rows, cols, scale2);
+            let triplet = triplet(&mut rng, rows, cols, expert * 3 + index);
             triplet.insert(&mut packed, &module);
             reference.insert(
                 format!("{module}.weight"),
@@ -297,6 +331,14 @@ fn the_released_declaration_is_detected() {
     let vendor = full_config(Some(json!({"quant_method": "fp8"})));
     assert_eq!(detect(&vendor), Ok(None));
     assert!(!declares_modelopt(&vendor));
+
+    // One config names one declaration, looked up the way the FP8 route
+    // looks it up: a top-level FP8 block hides a ModelOpt block in
+    // `text_config`, so both routes can never be active at once.
+    let mut both = full_config(Some(json!({"quant_method": "fp8"})));
+    both["text_config"]["quantization_config"] = quantization_config(4);
+    assert_eq!(detect(&both), Ok(None));
+    assert!(!declares_modelopt(&both));
 }
 
 /// (a) A layer the Qwen4 loader cannot run is refused by its config path.
@@ -412,13 +454,18 @@ fn the_nvfp4_default_is_merged_and_the_shards_read_mxfp8() {
         (16, 4)
     );
     let shard = "model.layers.1.ple.ple_embedding.ngram_embedding.shards.1";
+    // A table stored per head (`ngram_embedding.{h}.weight`) is converted by
+    // the same pass, so its parts read mxfp8 too.
+    let head = "model.layers.1.ple.ple_embedding.ngram_embedding.0";
     let keys = [
         format!("{shard}.scales"),
         format!("{shard}.weight"),
+        format!("{head}.scales"),
         "model.layers.0.mlp.switch_mlp.gate_proj.scales".to_string(),
     ];
     assign_ngram_shard_quantization(&mut config.quantization, keys.iter().map(String::as_str));
     assert_eq!(config.quantization.for_module(shard), (32, 8));
+    assert_eq!(config.quantization.for_module(head), (32, 8));
     assert_eq!(
         config
             .quantization
@@ -492,6 +539,7 @@ fn the_released_pack_is_detected_and_its_mtp_head_loads() {
 #[test]
 fn nvfp4_experts_match_the_host_dequantized_reference() {
     let _env = crate::test_support::env_lock::env_lock();
+    let _route = ScopedEnv::cleared(&NVFP4_ROUTE_ENV);
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (packed_weights, reference_weights) = moe_checkpoint();
     let (packed_config, plan) = resolved(&full_config(Some(quantization_config(1))));
@@ -575,6 +623,7 @@ fn plan() -> Option<ModelOptPlan> {
 #[test]
 fn malformed_expert_tensors_are_refused_by_name() {
     let _env = crate::test_support::env_lock::env_lock();
+    let _route = ScopedEnv::cleared(&NVFP4_ROUTE_ENV);
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (config, _) = resolved(&full_config(Some(quantization_config(1))));
     let sanitize_error = |weights: WeightMap| {
@@ -665,16 +714,124 @@ fn leftover_per_expert_tensors_are_refused() {
 /// plane is converted; the native routes pass.
 #[test]
 fn the_affine_repack_route_is_refused_by_name() {
-    let error = require_native_route(true).expect_err("affine planes must not load");
+    let module = "model.layers.0.mlp.experts.0.gate_proj";
+    let error = require_native_route(true, module).expect_err("affine planes must not load");
     assert!(
-        error.contains("native NVFP4") && error.contains("MLXCEL_NVFP4_DENSE_REPACK"),
+        error.contains(module)
+            && error.contains("native NVFP4")
+            && error.contains("MLXCEL_NVFP4_DENSE_REPACK"),
         "{error}"
     );
     assert!(
         !error.contains("  "),
         "the refusal must read as one sentence: {error:?}"
     );
-    assert_eq!(require_native_route(false), Ok(()));
+    assert_eq!(require_native_route(false, module), Ok(()));
+}
+
+/// The forward of a sanitized ModelOpt MoE block, and the largest absolute
+/// output and error against the block built from the host dequantize.
+fn moe_forward_error(
+    packed_weights: WeightMap,
+    reference_weights: WeightMap,
+) -> Result<(f32, f32), String> {
+    let (packed_config, plan) = resolved(&full_config(Some(quantization_config(1))));
+    let (dense_config, _) = resolved(&full_config(None));
+    let packed = sanitize_weights_with(packed_weights, &packed_config, options(plan))?;
+    let reference = sanitize_weights_with(reference_weights, &dense_config, options(None))
+        .expect("reference sanitize");
+    let prefix = "model.layers.0.mlp";
+    let packed_block = Qwen4ExpMoeBlock::from_weights(&packed.text, &packed_config, prefix)?;
+    let reference_block = Qwen4ExpMoeBlock::from_weights(&reference.text, &dense_config, prefix)
+        .expect("reference MoE block");
+    let mut rng = Rng(0x00C0_FFEE);
+    let values: Vec<f32> = (0..7 * HIDDEN).map(|_| rng.unit()).collect();
+    let x = dense(&values, &[1, 7, HIDDEN]);
+    let actual = read_f32(&packed_block.forward(&x, false));
+    let expected = read_f32(&reference_block.forward(&x, false));
+    let scale = expected.iter().fold(0.0f32, |max, v| max.max(v.abs()));
+    let error = actual
+        .iter()
+        .zip(&expected)
+        .fold(0.0f32, |max, (a, e)| max.max((a - e).abs()));
+    Ok((scale, error))
+}
+
+/// `MLXCEL_NVFP4_DENSE_REPACK=1` through the real sanitize. Where the dense
+/// route targets affine 4-bit (off CUDA, or a backend with no native NVFP4
+/// kernel) the load is refused naming the first expert. On CUDA it targets
+/// native NVFP4: the tensor scale is folded into re-derived block scales, so
+/// no `inv_global_scale` is stacked, and the block must still track the
+/// dequantized reference at the released pack's scale magnitudes.
+#[test]
+fn the_dense_repack_route_is_native_on_cuda_and_refused_elsewhere() {
+    let _env = crate::test_support::env_lock::env_lock();
+    let _route = ScopedEnv::set(&NVFP4_ROUTE_ENV, "MLXCEL_NVFP4_DENSE_REPACK", "1");
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let (config, _) = resolved(&full_config(Some(quantization_config(1))));
+    let targets_affine =
+        crate::models::sanitize::nvfp4_repack_targets_affine().expect("an NVFP4 route");
+    if targets_affine {
+        let (packed_weights, _) = released_scale_moe_checkpoint();
+        let error = sanitize_weights_with(packed_weights, &config, options(plan()))
+            .err()
+            .expect("the affine route must be refused");
+        assert!(
+            error.contains("model.layers.0.mlp.experts.0.down_proj")
+                && error.contains("MLXCEL_NVFP4_DENSE_REPACK"),
+            "{error}"
+        );
+        return;
+    }
+
+    let (packed_weights, _) = released_scale_moe_checkpoint();
+    let sanitized = sanitize_weights_with(packed_weights, &config, options(plan()))
+        .unwrap_or_else(|error| panic!("dense-native sanitize: {error}"));
+    for projection in EXPERT_PROJECTIONS {
+        let module = format!("model.layers.0.mlp.switch_mlp.{projection}");
+        let weight = &sanitized.text[&format!("{module}.weight")];
+        assert_eq!(mlxcel_core::array_dtype(weight), dtype::UINT32, "{module}");
+        let scales = &sanitized.text[&format!("{module}.scales")];
+        assert_eq!(mlxcel_core::array_dtype(scales), dtype::UINT8, "{module}");
+        assert!(
+            !sanitized
+                .text
+                .contains_key(&format!("{module}.inv_global_scale")),
+            "{module}: the dense route folds the tensor scale into the plane"
+        );
+    }
+    drop(sanitized);
+
+    let (packed_weights, reference_weights) = released_scale_moe_checkpoint();
+    let (scale, error) = moe_forward_error(packed_weights, reference_weights)
+        .unwrap_or_else(|error| panic!("dense-native MoE block: {error}"));
+    assert!(scale > 0.0, "the reference block must produce a signal");
+    eprintln!("dense-native ModelOpt MoE: max error {error} over max output {scale}");
+    // The dense route rounds every weight a second time, so it is looser than
+    // the direct transcode's 1/128; a dropped or doubled tensor scale is off
+    // by orders of magnitude.
+    assert!(
+        error <= scale / 16.0,
+        "dense-native ModelOpt MoE output is {error} from the dequantized reference (max {scale})"
+    );
+}
+
+/// The direct transcode at the released pack's scale magnitudes keeps the
+/// checkpoint's bits, so it stays within bf16 tolerance there too.
+#[test]
+fn released_scale_experts_match_the_reference_on_the_default_route() {
+    let _env = crate::test_support::env_lock::env_lock();
+    let _route = ScopedEnv::cleared(&NVFP4_ROUTE_ENV);
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let (packed_weights, reference_weights) = released_scale_moe_checkpoint();
+    let (scale, error) = moe_forward_error(packed_weights, reference_weights)
+        .unwrap_or_else(|error| panic!("ModelOpt MoE block: {error}"));
+    assert!(scale > 0.0, "the reference block must produce a signal");
+    eprintln!("direct ModelOpt MoE at released scales: max error {error} over max output {scale}");
+    assert!(
+        error <= scale / 128.0,
+        "ModelOpt MoE output is {error} from the dequantized reference (max {scale})"
+    );
 }
 
 fn write_json(path: &std::path::Path, value: &Value) {
