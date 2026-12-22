@@ -165,6 +165,7 @@ impl Moge3Config {
     pub fn from_path(path: &Path) -> Result<Self> {
         let p = path.join("config.json");
         let raw = std::fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
+        let raw = crate::models::sanitize_config_json(&raw);
         let config: Self =
             serde_json::from_str(&raw).with_context(|| format!("parse {}", p.display()))?;
         config.validate()?;

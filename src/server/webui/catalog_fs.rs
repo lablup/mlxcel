@@ -125,10 +125,7 @@ fn declared_sidecar_shard<'a>(
     let nested: Vec<&Path> = map
         .shards
         .iter()
-        .filter(|file| {
-            let relative = Path::new(file);
-            file.contains("..") || relative.is_absolute() || relative.components().count() != 1
-        })
+        .filter(|file| !mlxcel_model_spec::shard::is_plain_shard_name(file))
         .map(Path::new)
         .collect();
     if nested.is_empty() {

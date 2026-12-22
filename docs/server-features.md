@@ -28,9 +28,9 @@ non-default store.
 Single-model examples:
 
 ```bash
-mlxcel-server -m Qwen3.5-0.8B-4bit --port 8080
+mlxcel-server -m gemma-4-E2B-it-qat-4bit --port 8080
 
-mlxcel-server -m mlx-community/Qwen3.5-0.8B-4bit \
+mlxcel-server -m mlx-community/gemma-4-E2B-it-qat-4bit \
   --model-store-root /var/lib/mlxcel/models --port 8080
 ```
 
@@ -126,7 +126,7 @@ window; the post-load whole-window value is what `/props`, `/slots`, and
 `/v1/models` report.
 
 ```bash
-mlxcel-server -m Qwen3.5-0.8B-4bit \
+mlxcel-server -m gemma-4-E2B-it-qat-4bit \
   --ctx-size 65536 --parallel 4 --port 8080
 ```
 
@@ -651,7 +651,7 @@ a non-loopback TCP listener without an API key; loopback and Unix-socket
 listeners may run it without authentication.
 
 ```bash
-mlxcel-server -m Qwen3.5-0.8B-4bit \
+mlxcel-server -m gemma-4-E2B-it-qat-4bit \
   --host 0.0.0.0 --api-key change-me --settings
 
 curl http://localhost:8080/v1/settings \
@@ -692,6 +692,22 @@ The default CORS mode follows b10621 and is permissive. Use
 when migrating an existing llama-server command. TLS is enabled by supplying
 both `--ssl-cert-file` and `--ssl-key-file`. A `--host` ending in `.sock` starts
 a Unix-domain-socket listener, and `--api-prefix` nests all routes below a path.
+
+```bash
+# API keys from a list or file; both sources are combined.
+mlxcel-server -m gemma-4-E2B-it-qat-4bit --api-key alice-key,bob-key
+mlxcel-server -m gemma-4-E2B-it-qat-4bit --api-key-file /etc/mlxcel/api-keys
+
+# Restrict browser CORS, or serve HTTPS.
+mlxcel-server -m gemma-4-E2B-it-qat-4bit \
+  --allowed-origins https://app.example.com,https://admin.example.com
+mlxcel-server -m gemma-4-E2B-it-qat-4bit \
+  --ssl-cert-file cert.pem --ssl-key-file key.pem
+
+# Serve below a path prefix or on a Unix domain socket.
+mlxcel-server -m gemma-4-E2B-it-qat-4bit --api-prefix /llama
+mlxcel-server -m gemma-4-E2B-it-qat-4bit --host /run/mlxcel.sock
+```
 
 A graceful shutdown removes the server's own socket file (only if the path is
 still a socket). A server that was killed (SIGKILL, a crash) leaves it behind, so

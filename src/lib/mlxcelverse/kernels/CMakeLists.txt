@@ -67,6 +67,7 @@ set(MLXCEL_TURBO_KERNEL_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/inkling2_kernels.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/inkling2_grouped_experts.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/row_invariant_matvec.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/row_invariant_qmv.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/gemv_rows.cpp)
 
 set(MLXCEL_TURBO_KERNEL_METAL_SOURCES

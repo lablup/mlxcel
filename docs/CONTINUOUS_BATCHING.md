@@ -6,6 +6,28 @@ and streams each request's tokens as they are produced. This document covers the
 batching scheduler, how it uses the paged KV cache, and the disaggregated
 serving roles that split prefill and decode across processes.
 
+## Contents
+
+- [Continuous batching](#continuous-batching)
+  - [Serving-throughput defaults](#serving-throughput-defaults)
+  - [Token-exactness: `mlxcel run` and the server](#token-exactness-mlxcel-run-and-the-server)
+  - [Seeded sampling does not depend on the batch](#seeded-sampling-does-not-depend-on-the-batch)
+  - [One prefill plan, and when a prompt-cache hit reproduces a miss](#one-prefill-plan-and-when-a-prompt-cache-hit-reproduces-a-miss)
+  - [Decode headroom under a tight budget (`--kv-admission-watermark`)](#decode-headroom-under-a-tight-budget---kv-admission-watermark)
+  - [How a chunked prefill shares ticks with decode (`--prefill-grant-interval`)](#how-a-chunked-prefill-shares-ticks-with-decode---prefill-grant-interval)
+  - [A per-step token budget (`--max-num-batched-tokens`)](#a-per-step-token-budget---max-num-batched-tokens)
+  - [Mapping from vLLM and SGLang options](#mapping-from-vllm-and-sglang-options)
+  - [Bounding the batched-prefill transient (`--max-batch-prefill-tokens`)](#bounding-the-batched-prefill-transient---max-batch-prefill-tokens)
+  - [Paged decode and the prompt-prefix cache](#paged-decode-and-the-prompt-prefix-cache)
+  - [Speculative decoding under continuous batching](#speculative-decoding-under-continuous-batching)
+  - [Prompt lookup under continuous batching](#prompt-lookup-under-continuous-batching)
+  - [A full model as the drafter under continuous batching](#a-full-model-as-the-drafter-under-continuous-batching)
+- [Disaggregated serving](#disaggregated-serving)
+  - [Multi-node routing, load balancing, and failover](#multi-node-routing-load-balancing-and-failover)
+  - [Example: three processes on localhost](#example-three-processes-on-localhost)
+  - [Scope and limitations](#scope-and-limitations)
+  - [Mixed full/sliding cache families](#mixed-fullsliding-cache-families)
+
 ## Continuous batching
 
 The scheduler keeps up to `--parallel` sequences active at once. Each step it
@@ -270,7 +292,7 @@ context-sizing note in [environment-variables.md](environment-variables.md)).
 
 ### Seeded sampling does not depend on the batch
 
-A request that sets `seed` and samples with no truncation filter (temperature above 0, no `top_k`, `top_p` at 1, no `min_p`, and none of top-n-sigma, p-less, typical-p, XTC, mirostat, dynamic temperature or adaptive-p) draws its tokens with Gumbel noise keyed by the seed, the token's absolute position (prompt length plus generated index) and the token id (issue #4135, `mlxcel_core::sampling_keyed`). It does not read MLX's process-global key sequence, so with identical logits the same seed gives the same continuation whether the request decodes alone or shares its steps with other rows (seeded or not), whichever prefill chunking ran, through the lookahead pipeline and replayed decode graphs, and whatever draft count a prompt-lookup or DFlash sampled verify round proposed: a proposal is accepted exactly when it equals the keyed draw at its position. The server's default filters count: a request that omits `top_k`, `top_p` or `min_p` gets the server default, which is the model's `generation_config.json` sampler when it has one and otherwise the llama-server defaults (`--top-k 40`, `--top-p 0.95`, `--min-p 0.05`), so a seeded request is in scope only when its effective values are off (set `top_k: 0`, `top_p: 1` and `min_p: 0` in the request, or start the server with those flags). Token bias, the history penalties and a grammar mask still apply, before the draw. The draw is an exact sample of `softmax(logits / T)` and is built from MLX ops (Threefry with one key per row, then the Gumbel-max transform), so it needs no per-backend kernel; its tests have run on CUDA, and Metal and ROCm have not been measured yet.
+A request that sets `seed` and samples with no truncation filter (temperature above 0, no `top_k`, `top_p` at 1, no `min_p`, and none of top-n-sigma, p-less, typical-p, XTC, mirostat, dynamic temperature or adaptive-p) draws its tokens with Gumbel noise keyed by the seed, the token's absolute position (prompt length plus generated index) and the token id (issue #4135, `mlxcel_core::sampling_keyed`). It does not read MLX's process-global key sequence, so with identical logits the same seed gives the same continuation whether the request decodes alone or shares its steps with other rows (seeded or not), whichever prefill chunking ran, through the lookahead pipeline and replayed decode graphs, and whatever draft count a prompt-lookup or DFlash sampled verify round proposed: a proposal is accepted exactly when it equals the keyed draw at its position. The server's default filters count: a request that omits `top_k`, `top_p` or `min_p` gets the server default, which is the model's `generation_config.json` sampler when it has one and otherwise the llama-server defaults (`--top-k 40`, `--top-p 0.95`, `--min-p 0.05`), so a seeded request is in scope only when its effective values are off (set `top_k: 0`, `top_p: 1` and `min_p: 0` in the request, or start the server with those flags). Token bias, the history penalties and a grammar mask still apply, before the draw. The draw is an exact sample of `softmax(logits / T)` and is built from MLX ops (Threefry with one key per row, then the Gumbel-max transform), so it needs no per-backend kernel; its tests have run on CUDA and Metal, and ROCm has not been measured yet. The seeded alone-versus-concurrent check (`seed` fixed, temperature 0.8, `top_k: 0`, `top_p: 1.0`, `min_p: 0`, classic decode, qwen3-4b-4bit) gave identical tokens on Metal (#4168); CUDA and ROCm have not been measured for that check.
 
 The guarantee holds up to logit numerics. Batched logits are not bit-identical to B=1 without batch-invariant kernels (see above), and a token whose top two scores sit within that rounding can still differ. Unseeded requests, and seeded requests with a filter, keep the global key sequence as before, so their output still depends on batch composition. MTP speculative decoding (the `*_mtp_target` models) is keyed the same way (#4154): a keyed request draws its first token at the prompt length and every verify position at that position's own key, so given the same logits it emits the tokens plain keyed decode emits, for any draft count and alone or inside a batched MTP window. Before #4154 an MTP verify took the argmax at every position whatever the sampler, so a sampled MTP request followed the argmax after its first token; a keyed request now samples every token, accepts a draft only when it equals the keyed draw, and so accepts fewer drafts than a greedy request. A keyed request also runs no classic-step fallback (#3425) and no tree round (`MLXCEL_MTP_TREE`), because those steps take the argmax. Three limits remain. Keying holds the draw fixed, not the logits: an MTP verify forward scores the whole block in one pass, and its logits need not equal single-token decode's (on gemma-4-12b-it-4bit they differed by up to 0.44 nats at the first verify position, cause not determined), so on a real model a seeded MTP request can diverge from classic decode of the same request, and from its own run next to other requests, wherever that difference changes the keyed draw's winner. An MTP verify applies the token bias but not the history penalties (also at temperature 0), so a keyed request with a repetition, frequency, presence or DRY penalty matches plain decode only at its first token. An unseeded or filtered MTP request still takes the argmax after its first token (unchanged from before #4154). The MTP drafters' own proposals above temperature 0 still read the global key sequence; they decide which drafts are accepted, never which tokens are emitted. Seeded output changed with this: a seed reproduces the same tokens as before only for the filtered configurations.
 
@@ -936,6 +958,41 @@ batched. It runs on CUDA for windows of up to 4 rows short enough that the
 sliding cache never compacts under a lagging row, and declines to classic
 decode otherwise; see
 [the GB10 record](benchmark_results/versions/v0.8.0.md#gemma4-mtp-batched-gb10-2026-10-07).
+
+A row-wise Gemma 4 window needs two sets of conditions. The first decides
+whether queued rows are grouped at all. A row that misses one is left out of
+the window and runs on its own (as a B=1 burst or classic decode), with no
+warning:
+
+- `MLXCEL_ENABLE_MTP_BATCH` is set. Without it a grouped window is declined
+  with an INFO line that names the variable.
+- No tick-cooperative MTP slice is active or backlogged. The slice slot is
+  taken before a window is assembled, so set `MLXCEL_MTP_TICK_SLICE=0` to keep
+  B=1 requests from holding it.
+- The rows are in the queue together and share prompt length, `max_tokens`,
+  sampling config, LoRA adapter scales and priority lane. Equal prompt length
+  is dropped when `MLXCEL_ENABLE_MTP_BATCH_RAGGED` is also set.
+- Each row qualifies for a speculative burst (no media input, structured output
+  or mirostat-style sampler), adopted no prompt-cache prefix, and requests no
+  logprobs.
+
+The second set is checked on the assembled window. Missing one sends the whole
+window to classic decode, and the first decline for each reason is logged at
+WARN with the window facts (`MTP batched dispatch declined for a row-wise
+Gemma 4 target`; repeats are DEBUG):
+
+- The host is CUDA. The row-wise batched win was measured there only, so Metal
+  and ROCm decline.
+- At most 4 rows, and every layer cache is dense FP16 (no quantized or paged
+  KV).
+- Every prompt fits the target's sliding window.
+- `max_prompt_len + block_size * (max_tokens + 1)` stays within the sliding
+  window plus the MTP rollback buffer (`clamp(block_size * 8, 32, 128)`). With
+  a 1024-token window and block size 4 that is 1056, so a 192-token prompt
+  leaves room for `max_tokens` up to 215. A request that omits `max_tokens`
+  inherits the server default, which for the default `--n-predict -1` is the
+  whole per-slot context window, so set `max_tokens` explicitly: a
+  default-budget request does not fit unless the context itself is that small.
 
 A tick-cooperative slice spans the request's whole generation, so the single
 speculative slot would otherwise be held for that entire time. Since issue

@@ -129,7 +129,9 @@ pub(crate) fn combine_matrix(
 }
 
 /// The layer's router [`Route`] over `logits` (`[N, E]`): the softmax router
-/// (Mixtral / Qwen2-MoE / Jamba) or Nemotron-H's grouped sigmoid router.
+/// (Mixtral / Qwen2-MoE / Jamba), ERNIE-4.5's corrected softmax router, the
+/// grouped sigmoid router (Nemotron-H / GLM-4.5 / dots.llm1), or Gemma 4's
+/// top-k-then-softmax router.
 pub(crate) fn route(
     b: &mut Builder,
     moe: &MoeConfig,
@@ -140,8 +142,57 @@ pub(crate) fn route(
 ) -> Route {
     match moe.scoring {
         MoeScoring::Softmax => softmax_route(b, moe, k, logits, n),
+        MoeScoring::SoftmaxCorrected => corrected_softmax_route(b, moe, mw, k, logits, n),
         MoeScoring::Sigmoid { .. } => sigmoid_route(b, moe, mw, k, logits, n),
+        MoeScoring::SigmoidInputScaled => input_scaled_route(b, moe, k, logits, n),
+        MoeScoring::TopKSoftmax { .. } => topk_softmax_route(b, moe, mw, k, logits, n),
     }
+}
+
+/// Llama 4's router (issue #4201): the top-k experts by raw logit, each
+/// weighted by the sigmoid of its logit. The selection reads the logits, not
+/// the sigmoid scores, since the sigmoid saturates in f32 and would turn
+/// distinct logits into ties. The weights scale the experts' input
+/// ([`MoeScoring::scales_input`]); the dispatches apply them there.
+fn input_scaled_route(
+    b: &mut Builder,
+    moe: &MoeConfig,
+    k: &Consts,
+    logits: &Val,
+    n: usize,
+) -> Route {
+    let e = moe.n_experts;
+    let (onehots, picks) = topk_onehots(b, k, logits, n, e, moe.top_k);
+    let weights = selected_values(b, k, logits, &onehots, n, e)
+        .iter()
+        .map(|logit| sigmoid(b, k, logit))
+        .collect();
+    Route {
+        idx: picks,
+        onehots,
+        weights,
+        zeros: None,
+    }
+}
+
+/// The `[N, E]` selection matrix of a route: 1 for each selected expert, 0
+/// elsewhere. The input-scaled router combines its experts' outputs with it,
+/// since its weights already scaled their inputs.
+pub(crate) fn selection_matrix(
+    b: &mut Builder,
+    k: &Consts,
+    route: &Route,
+    n: usize,
+    e: usize,
+) -> Val {
+    let zeros = b.broadcast(&k.zero, &[], vec![n, e]);
+    let ones = b.broadcast(&k.one, &[], vec![n, e]);
+    let mut out = zeros.clone();
+    for oneh in &route.onehots {
+        let term = b.select(oneh, &ones, &zeros);
+        out = b.add(&out, &term);
+    }
+    out
 }
 
 /// Row-wise routing argmax over `[N, E]` using only single-result reductions.
@@ -347,6 +398,108 @@ fn sigmoid_route(
                 b.multiply(weight, &scale)
             })
             .collect::<Vec<_>>()
+    } else {
+        weights
+    };
+    Route {
+        idx: picks,
+        onehots,
+        weights,
+        zeros: None,
+    }
+}
+
+/// ERNIE-4.5-MoE's corrected softmax router (issue #4196): the softmax scores
+/// plus the `[1, E]` correction bias rank the experts, and the picks' weights
+/// are their uncorrected softmax scores divided by `max(sum, 1e-12)` (HF
+/// `Ernie4_5_MoeTopKRouter`, MLX `ernie4_5_moe`). The selection reuses the
+/// sigmoid router's single-result top-k, so exact ties break to the lower
+/// index as `torch.topk` does.
+fn corrected_softmax_route(
+    b: &mut Builder,
+    moe: &MoeConfig,
+    mw: &MoeLayerW,
+    k: &Consts,
+    logits: &Val,
+    n: usize,
+) -> Route {
+    let e = moe.n_experts;
+    let probs = attn_softmax(b, k, logits, 1); // [N, E]
+    let bias = mw
+        .correction_bias
+        .as_ref()
+        .expect("corrected softmax routing requires the correction-bias weight");
+    let bias = b.reshape(bias, vec![e]);
+    let bias = b.broadcast(&bias, &[1], vec![n, e]);
+    let corrected = b.add(&probs, &bias);
+    let (onehots, picks) = topk_onehots(b, k, &corrected, n, e, moe.top_k);
+    let vals = selected_values(b, k, &probs, &onehots, n, e);
+    let mut denom = vals[0].clone();
+    for value in &vals[1..] {
+        denom = b.add(&denom, value);
+    }
+    let floor = b.const_f32(1e-12);
+    let floor = b.broadcast(&floor, &[], vec![n]);
+    let denom = b.maximum(&denom, &floor);
+    let weights = vals.iter().map(|value| b.divide(value, &denom)).collect();
+    Route {
+        idx: picks,
+        onehots,
+        weights,
+        zeros: None,
+    }
+}
+
+/// Gemma 4's router (issue #4233, [`MoeScoring::TopKSoftmax`]): the top-k is
+/// taken on the raw `[N, E]` logits, and each pick's weight is the softmax over
+/// the k picked logits only (MLX `Router::forward`: `argpartition`, then
+/// `softmax(take_along_axis(...))`), times its expert's `[E]` per-expert scale
+/// when the layer has one. The selection is the single-result top-k
+/// ([`topk_onehots`]), which stays exact on CUDA with 32 or more experts and
+/// breaks exact ties to the lower index. The first pick is the row maximum,
+/// so it is the softmax's stabilizing shift.
+fn topk_softmax_route(
+    b: &mut Builder,
+    moe: &MoeConfig,
+    mw: &MoeLayerW,
+    k: &Consts,
+    logits: &Val,
+    n: usize,
+) -> Route {
+    let MoeScoring::TopKSoftmax {
+        per_expert_scale, ..
+    } = moe.scoring
+    else {
+        unreachable!("topk_softmax_route called for another router")
+    };
+    let e = moe.n_experts;
+    let (onehots, picks) = topk_onehots(b, k, logits, n, e, moe.top_k);
+    let vals = selected_values(b, k, logits, &onehots, n, e);
+    let max = vals[0].clone();
+    let exps: Vec<Val> = vals
+        .iter()
+        .map(|value| {
+            let shifted = b.subtract(value, &max);
+            b.exponential(&shifted)
+        })
+        .collect();
+    let mut denom = exps[0].clone();
+    for value in &exps[1..] {
+        denom = b.add(&denom, value);
+    }
+    let weights: Vec<Val> = exps.iter().map(|value| b.divide(value, &denom)).collect();
+    let weights = if per_expert_scale {
+        let scale = mw
+            .per_expert_scale
+            .as_ref()
+            .expect("per-expert-scale routing requires the per-expert scale weight");
+        let scale = b.broadcast(scale, &[1], vec![n, e]);
+        let scales = selected_values(b, k, &scale, &onehots, n, e);
+        weights
+            .iter()
+            .zip(&scales)
+            .map(|(weight, scale)| b.multiply(weight, scale))
+            .collect()
     } else {
         weights
     };

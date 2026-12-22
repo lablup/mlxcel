@@ -402,7 +402,12 @@ pub fn expert_stream_stats_line() -> Option<String> {
 fn checkpoint_load_time_experts(model_dir: &Path) -> Option<&'static str> {
     let config = std::fs::read(model_dir.join("config.json"))
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())?;
+        .and_then(|bytes| {
+            serde_json::from_slice::<serde_json::Value>(&crate::models::sanitize_config_json_bytes(
+                &bytes,
+            ))
+            .ok()
+        })?;
     if super::fp8::declares_fp8(&config) {
         Some("FP8 experts that are requantized to mxfp8 at load")
     } else if super::modelopt::declares_modelopt(&config) {
@@ -457,7 +462,10 @@ pub fn stream_geometry(config: &serde_json::Value) -> Option<(usize, usize)> {
 /// usual whole-checkpoint figure.
 pub fn preflight_resident_bytes(model_dir: &Path) -> Option<u64> {
     let config: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(model_dir.join("config.json")).ok()?).ok()?;
+        serde_json::from_slice(&crate::models::sanitize_config_json_bytes(
+            &std::fs::read(model_dir.join("config.json")).ok()?,
+        ))
+        .ok()?;
     let (layers, num_experts) = stream_geometry(&config)?;
     let request = StreamRequest::parse(std::env::var(EXPERT_STREAM_ENV).ok().as_deref()).ok()?;
     if load_surgery_active() {

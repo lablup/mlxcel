@@ -248,6 +248,8 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
         qk_norm: Some(QkNorm {
             per_head: true,
             one_plus: false,
+            weightless: false,
+            rope_layers_only: false,
         }),
         rope_local_base,
         sliding_window: Some(band),
@@ -325,7 +327,15 @@ pub(super) fn validate_checkpoint(
             continue;
         }
         check(&format!("{m}in_proj.weight"), &[2 * di, h])?;
-        check(&format!("{m}conv1d.weight"), &[di, 1, ssm.conv_kernel])?;
+        // torch `[di, 1, K]` or the MLX conversion's `[di, K, 1]` (plamo-2-1b,
+        // #4191): the same bytes, reshaped to the graph's layout at upload.
+        let conv = format!("{m}conv1d.weight");
+        match shapes.get(&conv) {
+            Some(got)
+                if mlxcel_model_spec::layout::is_depthwise_conv_shape(got, di, ssm.conv_kernel) => {
+            }
+            _ => check(&conv, &[di, 1, ssm.conv_kernel])?,
+        }
         check(&format!("{m}bcdt_proj.weight"), &[2 * n + dt_rank, di])?;
         check(&format!("{m}dt_proj.weight"), &[hs, dt_rank])?;
         check(&format!("{m}dt_norm_weight"), &[dt_rank])?;

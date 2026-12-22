@@ -2,6 +2,8 @@
 
 Issue #4172. The B = 1 and batched DFlash verify of Muse Glimmer 1.0 and 1.5 now reproduce the single-token decode chain byte for byte on Metal, so the exactness gates pass without `MLXCEL_MTP_ALLOW_INEXACT` and the speculative paths engage by default.
 
+Update (issue #4185): the cost below came from `qmv` giving every verify row its own threadgroup. Glimmer 1.0's speculative forwards now run a row-invariant `qmv_mma` product with `qmv_wide` on, the drafter is faster than classic decode at B = 1, 2 and 4, and the startup warm takes 187 s. See `muse-glimmer-row-invariant-verify-m3ultra-2026-12-22.md`.
+
 ## What was inexact
 
 - **Attention, widths 3 and up.** Glimmer 30B has 32 query heads over 2 KV heads (GQA 16). Metal MLX serves a query block with `sdpa_vector` only while rows times the GQA factor stay at or below 32, so a 1- or 2-row block matches decode and a 3- or 4-row block runs another kernel. Measured on the checkpoint at width 3 with `qmv_wide` off: layer 0 K and V are byte-equal between the block and the chain, the layer-0 output differs with the fused attention and is equal with row-wise attention. The verify now attends each row on its own over exactly the keys its decode step sees (`src/models/speculative_verify_attention.rs`, shared with Gemma 4).

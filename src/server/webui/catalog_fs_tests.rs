@@ -175,6 +175,22 @@ fn undeclared_subdirectory_shard_is_still_unsafe() {
     );
 }
 
+#[test]
+fn a_dot_or_nul_shard_name_is_an_unsafe_path() {
+    for bad in [".", "bad\0name.safetensors"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write_index(dir, &[bad]);
+        fs::write(dir.join("model.safetensors"), b"fallback").unwrap();
+        let verdict = completeness(dir);
+        assert!(!verdict.ok, "{bad:?}: {}", verdict.reason);
+        assert_eq!(
+            verdict.reason, "safetensors index contains an unsafe shard path",
+            "{bad:?}"
+        );
+    }
+}
+
 /// The content fingerprint covers the declared sidecar, so replacing it
 /// invalidates the catalog entry instead of hashing an "unsafe-path" fact.
 #[test]

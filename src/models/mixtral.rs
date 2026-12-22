@@ -600,6 +600,7 @@ impl MixtralModel {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
@@ -675,7 +676,8 @@ impl SparseMoeBlock {
             &format!("{}.switch_mlp", prefix),
             args.group_size(),
             args.bits(),
-            ["w1", "w3", "w2"], // gate=w1, up=w3, down=w2
+            // gate=w1, up=w3, down=w2, the rule the OpenXLA restack reads too.
+            mlxcel_model_spec::expert_layout::MIXTRAL_EXPERT_LEAVES,
         )?;
 
         Ok(Self {

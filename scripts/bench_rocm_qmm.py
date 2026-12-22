@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Paired ROCm QMM measurements. See docs/rocm-qmm-sweep.md."""
+"""Paired ROCm QMM measurements. See docs/notes/rocm-qmm-sweep.md."""
 
 import argparse
 import csv

@@ -78,7 +78,8 @@ impl Flux2VaeConfig {
 
     /// Parse `config.json` text.
     pub fn from_json(text: &str) -> Result<Self> {
-        let config: Self = serde_json::from_str(text).context("invalid FLUX.2 VAE config.json")?;
+        let config: Self = serde_json::from_str(&crate::models::sanitize_config_json(text))
+            .context("invalid FLUX.2 VAE config.json")?;
         config.validate()?;
         Ok(config)
     }

@@ -140,8 +140,9 @@ pub struct HyV4Config {
 impl HyV4Config {
     /// Parse and validate a `config.json` document.
     pub fn from_json_str(config: &str) -> Result<Self, String> {
-        let value: serde_json::Value = serde_json::from_str(config)
-            .map_err(|e| format!("Failed to parse config.json: {e}"))?;
+        let value: serde_json::Value =
+            serde_json::from_str(&crate::models::sanitize_config_json(config))
+                .map_err(|e| format!("Failed to parse config.json: {e}"))?;
         Self::from_value(value)
     }
 

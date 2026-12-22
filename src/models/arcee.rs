@@ -457,8 +457,9 @@ pub(crate) use mlxcel_core::rope_scaling_math::transformers_yarn_attention_facto
 
 /// Parse and screen an Arcee `config.json`.
 pub fn parse_config(config_str: &str) -> Result<ArceeConfig, String> {
-    let config: ArceeConfig = serde_json::from_str(config_str)
-        .map_err(|e| format!("Failed to parse Arcee config.json: {e}"))?;
+    let config: ArceeConfig =
+        serde_json::from_str(&crate::models::sanitize_config_json(config_str))
+            .map_err(|e| format!("Failed to parse Arcee config.json: {e}"))?;
     config.validate()?;
     Ok(config)
 }

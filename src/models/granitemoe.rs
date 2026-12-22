@@ -61,6 +61,7 @@ use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::utils::slice_axis;
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
+use mlxcel_model_spec::fused_gate_up::{GRANITEMOE_DOWN, GRANITEMOE_GATE_UP, split_fused_gate_up};
 use serde::Deserialize;
 use std::path::Path;
 
@@ -308,6 +309,7 @@ impl GraniteMoeModel {
         let model_dir = model_dir.as_ref();
         let config_str = std::fs::read_to_string(model_dir.join("config.json"))
             .map_err(|e| format!("Failed to read config.json: {e}"))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {e}"))?;
         let mut weights = crate::models::load_text_weights(model_dir, None)?;
@@ -408,32 +410,35 @@ impl GraniteMoeModel {
 pub(crate) fn sanitize_weights(weights: &mut WeightMap, args: &ModelArgs) -> Result<(), String> {
     for l in 0..args.base.num_hidden_layers {
         let prefix = format!("model.layers.{l}.block_sparse_moe");
-        let input_key = format!("{prefix}.input_linear.weight");
+        let input_key = format!("{prefix}.{GRANITEMOE_GATE_UP}.weight");
         if !weights.contains_key(&input_key) {
             continue;
         }
-        if weights.contains_key(&format!("{prefix}.input_linear.scales")) {
+        if weights.contains_key(&format!("{prefix}.{GRANITEMOE_GATE_UP}.scales")) {
             return Err(format!(
-                "granitemoe: {prefix}.input_linear is quantized and fused; it cannot be split \
+                "granitemoe: {prefix}.{GRANITEMOE_GATE_UP} is quantized and fused; it cannot be split \
                  into gate/up. Convert from the unquantized checkpoint (mlx_lm.convert splits it \
                  before quantizing)"
             ));
         }
         let fused = weights.remove(&input_key).expect("checked above");
-        let shape = mlxcel_core::array_shape(&fused);
-        if shape.len() != 3 || shape[1] % 2 != 0 {
-            return Err(format!(
-                "granitemoe: {input_key} has shape {shape:?}; expected [experts, 2 * intermediate, hidden]"
-            ));
-        }
-        let half = shape[1] / 2;
+        let shape: Vec<usize> = mlxcel_core::array_shape(&fused)
+            .iter()
+            .map(|&d| usize::try_from(d).unwrap_or(0))
+            .collect();
+        // The gate/up row split is shared with the OpenXLA loader (#4196).
+        let split =
+            split_fused_gate_up(&shape).map_err(|e| format!("granitemoe: {input_key}: {e}"))?;
+        let rows = |r: std::ops::Range<usize>| (r.start as i32, r.end as i32);
+        let (gate_start, gate_end) = rows(split.gate);
+        let (up_start, up_end) = rows(split.up);
         // Each half is packed into its own buffer here, once. As a slice it
         // would be a view whose expert stride is `2F * H` rather than
         // `F * H`, and the sorted CUDA `gather_mm` addresses expert `g` at
         // `g * F * H` (#3760), so every prefill would read the wrong experts.
         // Materialized per layer so the fused buffer is released as we go.
-        let gate = mlxcel_core::contiguous(&slice_axis(&fused, 1, 0, half), false);
-        let up = mlxcel_core::contiguous(&slice_axis(&fused, 1, half, shape[1]), false);
+        let gate = mlxcel_core::contiguous(&slice_axis(&fused, 1, gate_start, gate_end), false);
+        let up = mlxcel_core::contiguous(&slice_axis(&fused, 1, up_start, up_end), false);
         let ptrs: Vec<*const MlxArray> = [&gate, &up]
             .into_iter()
             .map(|a| a.as_ref().unwrap() as *const MlxArray)
@@ -443,7 +448,7 @@ pub(crate) fn sanitize_weights(weights: &mut WeightMap, args: &ModelArgs) -> Res
         weights.insert(format!("{prefix}.switch_mlp.gate_proj.weight"), gate);
         weights.insert(format!("{prefix}.switch_mlp.up_proj.weight"), up);
         for suffix in ["weight", "scales", "biases"] {
-            if let Some(v) = weights.remove(&format!("{prefix}.output_linear.{suffix}")) {
+            if let Some(v) = weights.remove(&format!("{prefix}.{GRANITEMOE_DOWN}.{suffix}")) {
                 weights.insert(format!("{prefix}.switch_mlp.down_proj.{suffix}"), v);
             }
         }

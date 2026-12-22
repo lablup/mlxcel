@@ -20,6 +20,8 @@
 //! vector per logical layer.  Keep that contract explicit so an unsupported or
 //! malformed checkpoint fails before graph compilation or buffer upload.
 
+use mlxcel_model_spec::kv_sharing::{first_kv_shared_layer, kv_donor};
+
 use super::config::QuantConfig;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -447,7 +449,7 @@ impl Gemma3nConfig {
     }
 
     pub(crate) fn kv_cache_layers(&self) -> usize {
-        self.n_layers - self.num_kv_shared_layers
+        first_kv_shared_layer(self.n_layers, self.num_kv_shared_layers)
     }
 
     pub(crate) fn layer_to_cache(&self) -> Result<Vec<usize>, String> {
@@ -455,30 +457,24 @@ impl Gemma3nConfig {
             .map(|contract| contract.logical_to_physical)
     }
 
+    /// The physical cache axis each logical layer reads. A layer below the
+    /// shared tail owns the slab of its own index; a shared layer reads its
+    /// donor's, by the rule Gemma 4 shares (`mlxcel_model_spec::kv_sharing`).
     pub(crate) fn kv_cache_contract(&self) -> Result<Gemma3nKvCacheContract, String> {
         let concrete = self.kv_cache_layers();
-        let mut last_full = None;
-        let mut last_sliding = None;
-        let mut out = Vec::with_capacity(self.n_layers);
-        for (index, &kind) in self.layer_types.iter().enumerate() {
-            if index < concrete {
-                match kind {
-                    Gemma3nLayerType::Full => last_full = Some(index),
-                    Gemma3nLayerType::Sliding => last_sliding = Some(index),
+        let out = self
+            .layer_types
+            .iter()
+            .enumerate()
+            .map(|(index, &kind)| {
+                if index < concrete {
+                    return Ok(index);
                 }
-                out.push(index);
-            } else {
-                out.push(
-                    match kind {
-                        Gemma3nLayerType::Full => last_full,
-                        Gemma3nLayerType::Sliding => last_sliding,
-                    }
-                    .ok_or_else(|| {
-                        format!("Gemma3n shared layer {index} has no matching KV source")
-                    })?,
-                );
-            }
-        }
+                kv_donor(concrete, |layer| self.layer_types[layer] == kind).ok_or_else(|| {
+                    format!("Gemma3n shared layer {index} has no matching KV source")
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         Ok(Gemma3nKvCacheContract {
             physical_layers: (0..concrete).collect(),
             logical_to_physical: out,

@@ -70,6 +70,8 @@ pub(crate) enum SsmMixerW {
     Plamo2(Plamo2MixerW),
     /// RecurrentGemma's RG-LRU mixer (issue #3356).
     RgLru(super::ssm_rglru::RgLruMixerW),
+    /// LFM2's gated short conv (issue #4200); its state is the conv tail only.
+    ShortConv(super::ssm_short_conv::ShortConvMixerW),
 }
 
 /// One recurrent layer's carried state.

@@ -49,7 +49,7 @@ use mlxcel_core::drafter::dflash::muse::MUSE_ASSISTANT_INITIAL_BLOCK_SIZE;
 use mlxcel_core::layers::KVCache;
 use mlxcel_core::{MlxArray, UniquePtr};
 
-use super::speculative::{VerifyOutput, speculative_buffer_size};
+use super::speculative::{PROBE_CHAIN_HORIZON, VerifyOutput, speculative_buffer_size};
 use super::{MuseCache, MuseGlimmerTextModel, MuseGlimmerTextWrapper};
 use crate::models::speculative_exactness::{
     BlockChainExactness, ProbeKey, cached_exactness_verdict, compare_block_against_chain,
@@ -383,6 +383,7 @@ impl MuseGlimmerTextModel {
         if batch < 2 {
             return BlockChainExactness::NotRun("a batched probe needs two rows");
         }
+        self.arm_row_invariant_products();
         let vocab = self.vocab_size;
         if vocab < 2 {
             return BlockChainExactness::NotRun("degenerate vocabulary");
@@ -407,7 +408,13 @@ impl MuseGlimmerTextModel {
                 .collect()
         };
         let prompts: Vec<Vec<i32>> = (0..batch).map(|r| tokens(r, prompt_len, 7, 1)).collect();
-        let blocks: Vec<Vec<i32>> = (0..batch).map(|r| tokens(r, block_size, 13, 3)).collect();
+        let chain_blocks: Vec<Vec<i32>> = (0..batch)
+            .map(|r| tokens(r, block_size.max(PROBE_CHAIN_HORIZON), 13, 3))
+            .collect();
+        let blocks: Vec<Vec<i32>> = chain_blocks
+            .iter()
+            .map(|block| block[..block_size].to_vec())
+            .collect();
         let position_bytes = |logits: &MlxArray, row: i32, index: i32| -> Vec<u8> {
             let shape = mlxcel_core::array_shape(logits);
             let cell =
@@ -415,18 +422,13 @@ impl MuseGlimmerTextModel {
             mlxcel_core::array_to_raw_bytes(&cell)
         };
 
-        let mut chain_positions = Vec::with_capacity(batch * block_size);
-        for (prompt, block) in prompts.iter().zip(&blocks) {
-            let mut caches = self.make_muse_caches();
-            let input = mlxcel_core::from_slice_i32(prompt, &[1, prompt.len() as i32]);
-            let _ = self.forward_speculative(&input, &mut caches, &[], false);
-            for token in block {
-                let step = mlxcel_core::from_slice_i32(&[*token], &[1, 1]);
-                let out = self.forward_speculative(&step, &mut caches, &[], false);
-                let logits = out.logits.as_ref().expect("probe logits");
-                chain_positions.push(position_bytes(logits, 0, 0));
-            }
-        }
+        let chain_positions: Vec<Vec<u8>> = prompts
+            .iter()
+            .zip(blocks.iter().zip(&chain_blocks))
+            .flat_map(|(prompt, (block, chain_block))| {
+                self.probe_chain_positions(prompt, block, chain_block)
+            })
+            .collect();
 
         let (mut caches, _) = match self.prefill_rows_for_batched_burst(&prompts, &[], block_size) {
             Ok(prefilled) => prefilled,

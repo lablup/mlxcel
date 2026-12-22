@@ -761,6 +761,14 @@ std::unique_ptr<MlxArray> row_invariant_matvec(
     const MlxArray& x,
     const MlxArray& w,
     int32_t output_dtype);
+bool row_invariant_qmv_available();
+std::unique_ptr<MlxArray> row_invariant_qmv(
+    const MlxArray& x,
+    const MlxArray& w,
+    const MlxArray& scales,
+    const MlxArray& biases,
+    int32_t group_size,
+    int32_t bits);
 bool gemv_rows_available();
 std::unique_ptr<MlxArray> gemv_rows(const MlxArray& x, const MlxArray& w);
 

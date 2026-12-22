@@ -287,8 +287,8 @@ fn position_bytes(logits: &MlxArray) -> Vec<Vec<u8>> {
 /// whether each row of the B-row block equals its own one-row block; then
 /// require every width the batched window can settle on
 /// ([`batched_verify_widths`]) to be exact on all three at 2 and 4 rows.
-/// `qmv_wide` is switched off first, as the exactness gate's retry does on
-/// this host before it serves.
+/// `qmv_wide` is set as serving leaves it
+/// (`verify_rows_tests::serving_qmv_wide`).
 ///
 /// `MLXCEL_GLIMMER_CHECKPOINT=models/muse-glimmer-30b-4bit cargo test ... -- --ignored`
 #[test]
@@ -299,7 +299,9 @@ fn real_checkpoint_survey_of_batched_verify_exactness() {
         .unwrap_or_else(|_| "models/muse-glimmer-30b-4bit".to_string());
     let (model, _) = MuseGlimmerTextModel::load(&path).expect("load the Glimmer checkpoint");
     let qmv_wide = mlxcel_core::qmv_wide_enabled();
-    mlxcel_core::set_qmv_wide(false);
+    mlxcel_core::set_qmv_wide(
+        crate::models::muse_glimmer::verify_rows_tests::serving_qmv_wide(&model),
+    );
     let vocab = model.vocab_size;
     let exact_at = |batch: usize| -> Vec<usize> {
         let mut widths = Vec::new();

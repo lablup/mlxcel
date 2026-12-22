@@ -821,6 +821,13 @@ prefill work runs, and the node keeps serving subsequent requests (issue
 #708). See [continuous batching and disaggregated serving](CONTINUOUS_BATCHING.md#scope-and-limitations)
 for the full scope and limitations list.
 
+The KV handoff frame is versioned separately from the handshake. Format version
+3 carries tensor bytes raw after the JSON metadata; versions 1 and 2 wrote them
+into the JSON as number arrays, several characters per byte. A decode node
+reads version 1 and 2 frames on the unticketed handoff, but a decode node older
+than version 3 refuses a version 3 frame with `unsupported cache format
+version: 3`, so upgrade the prefill and decode nodes of a cluster together.
+
 A `--node-role router` front balances independent prefill and decode pools. It
 picks both the prefill node and the decode node per request (round-robin over
 the nodes the registry marks online), ships the chosen decode node to the

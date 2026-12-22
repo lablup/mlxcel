@@ -120,7 +120,10 @@ typedef struct xla_ctx {
   // 0 = scalar/1D RoPE, 1 = M-RoPE temporal/height/width coordinates.
   int32_t position_mode;
   // 0 = ordinary `prefill_embeddings.main`, 1 = Gemma3n's distinct
-  // `prefill_embeddings_ple.main` with a rank-3 dense PLE argument.
+  // `prefill_embeddings_ple.main` with a rank-3 dense PLE argument, 2 = no
+  // embeddings entry: the graphs build their per-layer input embeddings from
+  // the token ids, which an embeddings entry does not receive (Gemma 4 E2B /
+  // E4B on the shared decoder, issue #4234).
   int32_t prefill_embeddings_kind;
   int32_t dense_ple_layers;
   int32_t dense_ple_hidden;
@@ -1236,9 +1239,16 @@ static iree_status_t xla_append_bundle(xla_ctx* c, const char* prefill_vmfb,
   // issue #3339: a recurrent bundle has no embeddings prefill (that entry has
   // no state contract yet), so the module is optional exactly when the bundle
   // threads state; every attention-only bundle still requires it.
+  // issue #4234: a kind-2 bundle has none either, and must not be given one.
   c->has_prefill_embeddings =
       prefill_embeddings_vmfb && prefill_embeddings_vmfb[0] != '\0';
-  if (!c->has_prefill_embeddings && c->n_state == 0) {
+  if (c->prefill_embeddings_kind == 2) {
+    if (c->has_prefill_embeddings) {
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "a bundle whose per-layer inputs come from "
+                              "token ids has no embeddings prefill module");
+    }
+  } else if (!c->has_prefill_embeddings && c->n_state == 0) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "the embeddings prefill module is required for a "
                             "bundle without recurrent state");
@@ -1413,8 +1423,9 @@ static iree_status_t xla_llama_create_impl(
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "position_mode must be 0 (1D) or 1 (M-RoPE 3D)");
   }
-  if ((prefill_embeddings_kind != 0 && prefill_embeddings_kind != 1) ||
-      (prefill_embeddings_kind == 0 &&
+  if ((prefill_embeddings_kind != 0 && prefill_embeddings_kind != 1 &&
+       prefill_embeddings_kind != 2) ||
+      (prefill_embeddings_kind != 1 &&
        (dense_ple_layers != 0 || dense_ple_hidden != 0)) ||
       (prefill_embeddings_kind == 1 &&
        (dense_ple_layers <= 0 || dense_ple_hidden <= 0))) {
@@ -2671,6 +2682,11 @@ static int xla_llama_prefill_embeddings_impl(
     return 1;
   }
   if (xla_require_kv(c, "xla_llama_prefill_embeddings", slot) != 0) return 1;
+  if (!c->has_prefill_embeddings) {
+    fprintf(stderr,
+            "xla_llama_prefill_embeddings: this bundle has no embeddings prefill entry\n");
+    return 1;
+  }
   int64_t embeddings_dims[2] = {c->context_capacity, c->hidden_size};
   int64_t positions_1d_dims[1] = {c->context_capacity};
   int64_t positions_mrope_dims[2] = {3, c->context_capacity};

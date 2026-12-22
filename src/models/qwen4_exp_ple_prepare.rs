@@ -74,7 +74,7 @@ pub struct PrepareReport {
 pub(super) fn read_json(path: &Path) -> Result<Value> {
     let text =
         fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-    let text = text.replace("Infinity", "1e38").replace("NaN", "0.0");
+    let text = crate::models::sanitize_config_json(&text);
     serde_json::from_str(&text).with_context(|| format!("invalid JSON in {}", path.display()))
 }
 

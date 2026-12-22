@@ -229,8 +229,8 @@ pub const DEFAULT_EOS_TOKEN_IDS: [i32; 2] = [259202, 259200];
 impl Raon1MiniConfig {
     /// Parse and validate a `config.json`.
     pub fn from_json_str(json: &str) -> Result<Self, String> {
-        let mut value: Value =
-            serde_json::from_str(json).map_err(|e| format!("Raon-1 config.json: {e}"))?;
+        let mut value: Value = serde_json::from_str(&crate::models::sanitize_config_json(json))
+            .map_err(|e| format!("Raon-1 config.json: {e}"))?;
         let family = RaonFamily::of_model_type(value.get("model_type").and_then(Value::as_str));
         let tag = family.model_type();
         if family == RaonFamily::Nano {

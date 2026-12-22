@@ -609,6 +609,7 @@ fn longcat_sparse_index_elems(text: &Value, model_type: &str) -> Option<u64> {
 /// (`mla::stores_quantized_latent_pair`), whose int8 cache is the affine latent.
 fn classify(
     text: &Value,
+    wrapper: &Value,
     model_type: &str,
     v2_latent: bool,
     v2_latent_bits: Option<u64>,
@@ -639,7 +640,7 @@ fn classify(
     // recurrent slots, not an MLA `KVCache`, so its `kv_lora_rank` must not
     // reach the MLA branch below (issue #3880).
     if glm5_next_arch::is_glm5_next(&mt)
-        && let Some(groups) = glm5_next_arch::groups(text)
+        && let Some(groups) = glm5_next_arch::groups(text, wrapper)
     {
         return Some((groups, KvArchKind::Hybrid));
     }
@@ -1052,13 +1053,16 @@ pub fn estimate_kv_arch(
     estimate_kv_arch_from_config(&config, ctx_len, kv_mode.into(), batch)
 }
 
-/// Resolve a dtype the sizing needs but `config` does not declare from the
-/// weights in `model_dir` (issue #3895).
+/// Resolve the GLM-5 Next activation dtype from the weights in `model_dir`
+/// and write it into `config` (issue #3953).
 ///
-/// Only GLM-5 Next sizes its state by the checkpoint's dtype, so every other
-/// family returns without touching a weight file. A missing or unreadable
-/// header leaves `config` unchanged. Call this before handing a parsed
-/// config to the `*_from_config` estimators when the directory is known.
+/// The weights' headers win over a declared dtype (the loader never casts to
+/// the declared one), and the declared dtype is used only when the headers
+/// give no answer. Only GLM-5 Next sizes its state by the checkpoint's dtype,
+/// so every other family returns without touching a weight file. A missing or
+/// unreadable header leaves `config` unchanged. Call this before handing a
+/// parsed config to the `*_from_config` estimators when the directory is
+/// known.
 pub(crate) fn fill_dtype_from_weights(config: &mut Value, model_dir: &Path) {
     glm5_next_arch::fill_dtype_from_weights(config, model_dir);
 }
@@ -1179,6 +1183,7 @@ pub fn sliding_window_ring_bytes_from_config(
     let v2_latent_bits = mlxcel_core::mla::latent_cache_bits(sizing.mode).map(|bits| bits as u64);
     let (groups, _) = classify(
         &text,
+        config,
         model_type,
         deepseek_v2_caches_latent(sizing.mode),
         v2_latent_bits,
@@ -1216,7 +1221,7 @@ fn estimate_kv_arch_inner(
     // The width the latent is packed at in this mode: 8, or 4 under
     // `--mla-latent-quant int4` (issue #3179).
     let v2_latent_bits = mlxcel_core::mla::latent_cache_bits(sizing.mode).map(|bits| bits as u64);
-    let (groups, kind) = classify(&text, model_type, v2_latent, v2_latent_bits)?;
+    let (groups, kind) = classify(&text, config, model_type, v2_latent, v2_latent_bits)?;
     // The detail line describes the architecture, so it keeps the windows even
     // when the byte figure below ignores them.
     let mut detail = detail_line(&groups, kind);
@@ -1247,7 +1252,7 @@ fn estimate_kv_arch_inner(
     }
     // GLM-5 Next's KDA layers hold a fixed per-sequence state (issue #3880).
     if glm5_next_arch::is_glm5_next(&model_type.to_ascii_lowercase())
-        && let Some(state) = glm5_next_arch::fixed_state_bytes(&text).filter(|s| *s > 0)
+        && let Some(state) = glm5_next_arch::fixed_state_bytes(&text, config).filter(|s| *s > 0)
     {
         total_bytes = total_bytes.saturating_add(state.saturating_mul(batch));
         detail.push_str(&format!(

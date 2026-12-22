@@ -162,6 +162,11 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "MLXCEL_FREEZE_GOLDENS",
         "MLXCEL_FREEZE_MAMBA1",
         "MLXCEL_FREEZE_MOE",
+        "MLXCEL_FREEZE_MOE_FAMILIES",
+        "MLXCEL_FREEZE_DENSE_FAMILIES",
+        "MLXCEL_FREEZE_MLA_FAMILIES",
+        "MLXCEL_FREEZE_HYBRID_FAMILIES",
+        "MLXCEL_FREEZE_GEMMA3N",
     )),
     ("fixture-authoring: makes a #[cfg(test)] test in "
      "mlxcel-xla/src/emitter/nemotron_h_tests.rs rewrite the committed "
@@ -190,6 +195,11 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("test-only: checkpoint path for the ignored Muse Glimmer batched DFlash "
      "real-checkpoint test in src/models/muse_glimmer_batched_speculative_tests.rs", (
         "MLXCEL_GLIMMER_CHECKPOINT",
+    )),
+    ("test-only: prefill lengths and rows x width shapes of the ignored Muse "
+     "Glimmer verify-step profile in src/models/muse_glimmer_verify_profile_tests.rs", (
+        "MLXCEL_PROFILE_PREFILLS",
+        "MLXCEL_PROFILE_SHAPES",
     )),
     ("test-only: stores the global layers in Q4 for the ignored Muse Glimmer "
      "wide-verify survey in src/models/muse_glimmer_verify_rows_tests.rs", (
@@ -393,6 +403,10 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "MLXCEL_QWEN3_VL_STAGE_DUMP_DIR",
         "MLXCEL_QWEN3_VL_STAGE_DUMP_IMAGE",
         "MLXCEL_QWEN3_VL_STAGE_DUMP_MODEL",
+    )),
+    ("test-only: checkpoint path of the ignored Qwen4 ModelOpt NVFP4 "
+     "released-pack test in qwen4_exp_modelopt_tests.rs", (
+        "MLXCEL_QWEN4_NVFP4_MODEL",
     )),
     ("test-only: checkpoint inputs of the opt-in SAM 3 BF16 parity and affine "
      "4-bit loader tests in real_tests.rs", (

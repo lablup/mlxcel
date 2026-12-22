@@ -37,7 +37,8 @@ test.describe('shared AppShell navigation drawer', () => {
     const menu = page.getByTestId('toolbar-menu');
     const panel = page.getByTestId('mobile-nav-sheet');
     expect(await horizontalOverflow(page)).toBeLessThanOrEqual(1);
-    expect(await canTakeFocus(panel.getByTestId('nav-models'))).toBe(false);
+    // Astryx 0.7.26 mounts the sheet's content on its first open, so before it none of its links can take focus.
+    await expect(panel.getByTestId('nav-models')).toHaveCount(0);
     await menu.focus();
     await tabNeverEntersPanel(page, 6);
     await menu.focus();

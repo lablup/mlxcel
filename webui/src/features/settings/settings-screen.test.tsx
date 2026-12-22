@@ -21,35 +21,35 @@ beforeEach(() => {
 });
 afterEach(() => { act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView'); window.history.replaceState(null, '', '/webui/#models'); });
 
-function renderAt(hash: string): void {
+async function renderAt(hash: string): Promise<void> {
   window.history.replaceState(null, '', `/webui/${hash}`);
-  act(() => root.render(<WebUiProvider fetchImpl={(() => { throw new Error('Unexpected API request'); }) as typeof fetch}><App /></WebUiProvider>));
+  await act(async () => root.render(<WebUiProvider fetchImpl={(() => { throw new Error('Unexpected API request'); }) as typeof fetch}><App /></WebUiProvider>));
 }
 const activeTab = (): string => visibleText(host.querySelector('[role="tab"][aria-selected="true"]'));
 const description = (): string | null | undefined => host.querySelector('.ds-page-description')?.textContent;
 
 describe('Settings route sections', () => {
-  it('parses #settings/<section> into the settings route with that section', () => {
+  it('parses #settings/<section> into the settings route with that section', async () => {
     expect(routeFromHash('#settings/model')).toEqual({ route: 'settings', section: 'model' });
     expect(routeFromHash('#settings/server')).toEqual({ route: 'settings', section: 'server' });
     expect(routeFromHash('#/settings/requests')).toEqual({ route: 'settings', section: 'requests' });
   });
 
-  it('opens Appearance for a bare #settings or a section this build does not know', () => {
+  it('opens Appearance for a bare #settings or a section this build does not know', async () => {
     expect(routeFromHash('#settings')).toEqual({ route: 'settings', section: 'appearance' });
     expect(routeFromHash('#settings/')).toEqual({ route: 'settings', section: 'appearance' });
     expect(routeFromHash('#settings/bogus')).toEqual({ route: 'settings', section: 'appearance' });
     expect(routeFromHash('#settings/model/extra')).toEqual({ route: 'settings', section: 'appearance' });
   });
 
-  it('leaves every other route as before', () => {
+  it('leaves every other route as before', async () => {
     expect(routeFromHash('#chat')).toEqual({ route: 'chat', section: 'appearance' });
     expect(routeFromHash('#chat/model')).toEqual({ route: 'models', section: 'appearance' });
     expect(routeFromHash('')).toEqual({ route: 'models', section: 'appearance' });
   });
 
-  it('renders the four tabs, opens #settings/server directly and names the section in the one PageHeader', () => {
-    renderAt('#settings/server');
+  it('renders the four tabs, opens #settings/server directly and names the section in the one PageHeader', async () => {
+    await renderAt('#settings/server');
     expect([...host.querySelectorAll('[role="tab"]')].map((tab) => visibleText(tab))).toEqual(['Appearance', 'Requests', 'Model', 'Server']);
     expect(activeTab()).toBe('Server');
     expect(host.querySelectorAll('h1')).toHaveLength(1);
@@ -58,40 +58,40 @@ describe('Settings route sections', () => {
     expect(host.textContent).toContain(t('en', 'settings.server.unavailable.title'));
   });
 
-  it('switches tabs by replacing the hash, so Back leaves Settings instead of stepping through tabs', () => {
-    renderAt('#settings');
+  it('switches tabs by replacing the hash, so Back leaves Settings instead of stepping through tabs', async () => {
+    await renderAt('#settings');
     expect(activeTab()).toBe('Appearance');
     expect(description()).toBe(t('en', 'settings.browser_only'));
     const depth = window.history.length;
     const push = vi.spyOn(window.history, 'pushState');
-    act(() => [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((tab) => visibleText(tab) === 'Model')?.click());
+    await act(async () => [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((tab) => visibleText(tab) === 'Model')?.click());
     expect(window.location.hash).toBe('#settings/model');
     expect(activeTab()).toBe('Model');
-    act(() => [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((tab) => visibleText(tab) === 'Requests')?.click());
+    await act(async () => [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((tab) => visibleText(tab) === 'Requests')?.click());
     expect(window.location.hash).toBe('#settings/requests');
     expect(window.history.length).toBe(depth);
     expect(push).not.toHaveBeenCalled();
   });
 
-  it('follows a hash change to another section, as a link to #settings/model does', () => {
-    renderAt('#settings');
-    act(() => { window.history.replaceState(null, '', '#settings/model'); window.dispatchEvent(new HashChangeEvent('hashchange')); });
+  it('follows a hash change to another section, as a link to #settings/model does', async () => {
+    await renderAt('#settings');
+    await act(async () => { window.history.replaceState(null, '', '#settings/model'); window.dispatchEvent(new HashChangeEvent('hashchange')); });
     expect(activeTab()).toBe('Model');
   });
 
-  it('keeps the appearance controls on the Appearance tab', () => {
-    renderAt('#settings/appearance');
+  it('keeps the appearance controls on the Appearance tab', async () => {
+    await renderAt('#settings/appearance');
     for (const id of ['settings-theme', 'settings-color-scheme', 'settings-material', 'settings-locale', 'settings-high-contrast', 'settings-glass-intensity', 'settings-reduce-motion', 'settings-reduce-transparency']) expect(host.querySelector(`[data-testid="${id}"]`), id).not.toBeNull();
-    act(() => host.querySelector<HTMLInputElement>('[data-testid="settings-reduce-motion"]')?.click());
+    await act(async () => host.querySelector<HTMLInputElement>('[data-testid="settings-reduce-motion"]')?.click());
     expect(document.documentElement.dataset.reduceMotion).toBe('true');
   });
 });
 
 const search = (): HTMLInputElement => host.querySelector<HTMLInputElement>('[data-testid="settings-search"]') as HTMLInputElement;
-function typeInto(input: HTMLInputElement, value: string): void {
-  act(() => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, value); input.dispatchEvent(new Event('input', { bubbles: true })); });
+async function typeInto(input: HTMLInputElement, value: string): Promise<void> {
+  await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, value); input.dispatchEvent(new Event('input', { bubbles: true })); });
 }
-const key = (target: Element, name: string): void => { act(() => { target.dispatchEvent(new KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true })); }); };
+const key = async (target: Element, name: string): Promise<void> => { await act(async () => { target.dispatchEvent(new KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true })); }); };
 // Search moves focus on the next animation frames, once the row it names is rendered.
 const frames = async (): Promise<void> => { await act(async () => { await new Promise((resolve) => setTimeout(resolve, 80)); }); };
 const row = (anchor: string): HTMLElement | null => host.querySelector(`[data-setting-row="${anchor}"]`);
@@ -100,14 +100,14 @@ const resultLabels = (): string[] => [...host.querySelectorAll('.settings-result
 
 describe('Settings search', () => {
   it('filters rows across sections in English and Korean, then opens the row and focuses its control', async () => {
-    renderAt('#settings/requests');
-    typeInto(search(), 'contrast');
+    await renderAt('#settings/requests');
+    await typeInto(search(), 'contrast');
     expect(host.querySelector('[data-testid="settings-search-results"]')).not.toBeNull();
     expect(visible(host.querySelector('[role="tablist"]'))).toBe(false);
     expect(resultLabels()).toEqual([t('en', 'settings.high_contrast')]);
-    typeInto(search(), t('ko', 'settings.reduce_motion'));
+    await typeInto(search(), t('ko', 'settings.reduce_motion'));
     expect(resultLabels()).toEqual([t('en', 'settings.reduce_motion')]);
-    act(() => host.querySelector<HTMLButtonElement>('.settings-result')?.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('.settings-result')?.click());
     await frames();
     expect(window.location.hash).toBe('#settings/appearance');
     expect(activeTab()).toBe('Appearance');
@@ -116,40 +116,40 @@ describe('Settings search', () => {
   });
 
   it('opens a row one drill-down level in, and Enter in the field picks the first result', async () => {
-    renderAt('#settings/appearance');
-    typeInto(search(), t('en', 'settings.glass_intensity'));
-    key(search(), 'Enter');
+    await renderAt('#settings/appearance');
+    await typeInto(search(), t('en', 'settings.glass_intensity'));
+    await key(search(), 'Enter');
     await frames();
     expect(visible(row('appearance.glass_intensity'))).toBe(true);
     expect(visible(row('appearance.theme'))).toBe(false);
     expect(document.activeElement).toBe(host.querySelector('[data-testid="settings-glass-intensity"]'));
   });
 
-  it('moves through results with the arrow keys, clears on Escape and offers a recovery when nothing matches', () => {
-    renderAt('#settings');
-    typeInto(search(), 'reduce');
-    key(search(), 'ArrowDown');
+  it('moves through results with the arrow keys, clears on Escape and offers a recovery when nothing matches', async () => {
+    await renderAt('#settings');
+    await typeInto(search(), 'reduce');
+    await key(search(), 'ArrowDown');
     const results = [...host.querySelectorAll<HTMLButtonElement>('.settings-result')];
     expect(results.length).toBeGreaterThanOrEqual(2);
     expect(document.activeElement).toBe(results[0]);
-    key(results[0], 'ArrowDown');
+    await key(results[0], 'ArrowDown');
     expect(document.activeElement).toBe(results[1]);
-    key(results[1], 'ArrowUp'); key(results[0], 'ArrowUp');
+    await key(results[1], 'ArrowUp'); await key(results[0], 'ArrowUp');
     expect(document.activeElement).toBe(search());
-    key(search(), 'Escape');
+    await key(search(), 'Escape');
     expect(search().value).toBe('');
     expect(visible(host.querySelector('[role="tablist"]'))).toBe(true);
-    typeInto(search(), 'no such setting anywhere');
+    await typeInto(search(), 'no such setting anywhere');
     expect(host.querySelector('[data-testid="settings-search-empty"]')).not.toBeNull();
-    act(() => [...host.querySelectorAll<HTMLButtonElement>('[data-testid="settings-search-empty"] button')].find((button) => visibleText(button) === t('en', 'settings.search.clear'))?.click());
+    await act(async () => [...host.querySelectorAll<HTMLButtonElement>('[data-testid="settings-search-empty"] button')].find((button) => visibleText(button) === t('en', 'settings.search.clear'))?.click());
     expect(search().value).toBe('');
     expect(document.activeElement).toBe(search());
   });
 
   it('falls back to the tab at once when the chosen row needs a Ready model and none is Ready', async () => {
-    renderAt('#settings/appearance');
-    typeInto(search(), 'n_ctx');
-    key(search(), 'Enter');
+    await renderAt('#settings/appearance');
+    await typeInto(search(), 'n_ctx');
+    await key(search(), 'Enter');
     // Under a loaded test runner the animation frames arrive late; wait for the fallback, bounded.
     for (let attempt = 0; attempt < 20 && document.activeElement !== host.querySelector('[role="tab"][aria-selected="true"]'); attempt += 1) await frames();
     expect(window.location.hash).toBe('#settings/server');
@@ -157,27 +157,27 @@ describe('Settings search', () => {
   });
 
   it('stops waiting for a row once the person moves on, so focus is not taken back later', async () => {
-    renderAt('#settings/appearance');
-    typeInto(search(), 'n_ctx');
-    act(() => host.querySelector<HTMLButtonElement>('.settings-result')?.click());
+    await renderAt('#settings/appearance');
+    await typeInto(search(), 'n_ctx');
+    await act(async () => host.querySelector<HTMLButtonElement>('.settings-result')?.click());
     // Before the fallback fires, the person clicks into the search field again.
-    act(() => { search().dispatchEvent(new Event('pointerdown', { bubbles: true })); search().focus(); });
+    await act(async () => { search().dispatchEvent(new Event('pointerdown', { bubbles: true })); search().focus(); });
     await frames();
     expect(document.activeElement).toBe(search());
   });
 
-  it('points the field at the results list only while there is one', () => {
-    renderAt('#settings');
-    typeInto(search(), 'contrast');
+  it('points the field at the results list only while there is one', async () => {
+    await renderAt('#settings');
+    await typeInto(search(), 'contrast');
     expect(document.getElementById(search().getAttribute('aria-controls') ?? '')).not.toBeNull();
-    typeInto(search(), 'no such setting anywhere');
+    await typeInto(search(), 'no such setting anywhere');
     expect(search().hasAttribute('aria-controls')).toBe(false);
   });
 
-  it('indexes every row the browser-local tabs render, at both levels', () => {
-    renderAt('#settings/appearance');
+  it('indexes every row the browser-local tabs render, at both levels', async () => {
+    await renderAt('#settings/appearance');
     for (const section of ['appearance', 'requests'] as const) {
-      act(() => { window.history.replaceState(null, '', `#settings/${section}`); window.dispatchEvent(new HashChangeEvent('hashchange')); });
+      await act(async () => { window.history.replaceState(null, '', `#settings/${section}`); window.dispatchEvent(new HashChangeEvent('hashchange')); });
       const rendered = [...host.querySelectorAll('[data-setting-row]')].map((element) => element.getAttribute('data-setting-row'));
       const indexed = STATIC_INDEX.filter((entry) => entry.section === section).map((entry) => entry.anchor);
       expect(new Set(rendered)).toEqual(new Set(indexed));
@@ -187,33 +187,33 @@ describe('Settings search', () => {
 
 describe('Settings drill-down levels', () => {
   it('opens a level in place of the top level, focuses its heading, and Back returns focus to the drill row', async () => {
-    renderAt('#settings/appearance');
+    await renderAt('#settings/appearance');
     const drill = host.querySelector<HTMLButtonElement>('[data-testid="settings-drill-appearance-glass"]');
-    act(() => drill?.click());
+    await act(async () => drill?.click());
     expect(visible(row('appearance.material'))).toBe(true);
     expect(visible(row('appearance.locale'))).toBe(false);
     expect(document.activeElement?.textContent).toBe(t('en', 'settings.level.glass'));
-    act(() => host.querySelector<HTMLButtonElement>('[data-testid="settings-level-back"]')?.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="settings-level-back"]')?.click());
     await frames();
     expect(visible(row('appearance.locale'))).toBe(true);
     expect(document.activeElement).toBe(host.querySelector('[data-testid="settings-drill-appearance-glass"]'));
   });
 
-  it('leaves the level when the hash moves to another tab and back', () => {
-    renderAt('#settings/requests');
-    act(() => host.querySelector<HTMLButtonElement>('[data-testid="settings-drill-requests-advanced"]')?.click());
+  it('leaves the level when the hash moves to another tab and back', async () => {
+    await renderAt('#settings/requests');
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="settings-drill-requests-advanced"]')?.click());
     expect(visible(row('requests.seed'))).toBe(true);
-    for (const next of ['#settings/appearance', '#settings/requests']) act(() => { window.history.replaceState(null, '', next); window.dispatchEvent(new HashChangeEvent('hashchange')); });
+    for (const next of ['#settings/appearance', '#settings/requests']) await act(async () => { window.history.replaceState(null, '', next); window.dispatchEvent(new HashChangeEvent('hashchange')); });
     expect(visible(row('requests.seed'))).toBe(false);
     expect(visible(row('requests.temperature'))).toBe(true);
   });
 
-  it('leaves the level when the tab changes', () => {
-    renderAt('#settings/requests');
-    act(() => host.querySelector<HTMLButtonElement>('[data-testid="settings-drill-requests-advanced"]')?.click());
+  it('leaves the level when the tab changes', async () => {
+    await renderAt('#settings/requests');
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="settings-drill-requests-advanced"]')?.click());
     expect(visible(row('requests.seed'))).toBe(true);
-    act(() => [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((tab) => visibleText(tab) === 'Appearance')?.click());
-    act(() => [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((tab) => visibleText(tab) === 'Requests')?.click());
+    await act(async () => [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((tab) => visibleText(tab) === 'Appearance')?.click());
+    await act(async () => [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((tab) => visibleText(tab) === 'Requests')?.click());
     expect(visible(row('requests.seed'))).toBe(false);
     expect(visible(row('requests.temperature'))).toBe(true);
   });
@@ -224,21 +224,21 @@ describe('Settings saves browser-local values on choice', () => {
   const hint = (name: string): string => field(name).closest('.ds-field')?.querySelector('small[data-tone="hint"]')?.textContent ?? '';
   const error = (name: string): string | undefined => field(name).closest('.ds-field')?.querySelector('small[data-tone="error"]')?.textContent ?? undefined;
 
-  it('saves a valid request default as it is typed, keeps an invalid one unsaved, and has no Save button', () => {
-    renderAt('#settings/requests');
+  it('saves a valid request default as it is typed, keeps an invalid one unsaved, and has no Save button', async () => {
+    await renderAt('#settings/requests');
     expect([...host.querySelectorAll('button')].some((button) => /save/i.test(visibleText(button)))).toBe(false);
-    typeInto(field('temperature'), '0.5');
+    await typeInto(field('temperature'), '0.5');
     expect(hint('temperature')).toContain('Next request: 0.5 (session default)');
     expect(error('temperature')).toBeUndefined();
-    typeInto(field('top_p'), '2');
+    await typeInto(field('top_p'), '2');
     expect(error('top_p')).toBe(t('en', 'settings.requests.not_saved'));
     expect(hint('top_p')).toContain(t('en', 'settings.requests.unknown'));
     expect(field('top_p').value).toBe('2');
-    typeInto(field('top_p'), '');
+    await typeInto(field('top_p'), '');
     expect(error('top_p')).toBeUndefined();
     // The session default survives leaving the tab: it lives in the session store, not the form.
-    act(() => [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((tab) => visibleText(tab) === 'Appearance')?.click());
-    act(() => [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((tab) => visibleText(tab) === 'Requests')?.click());
+    await act(async () => [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((tab) => visibleText(tab) === 'Appearance')?.click());
+    await act(async () => [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((tab) => visibleText(tab) === 'Requests')?.click());
     expect(field('temperature').value).toBe('0.5');
   });
 });

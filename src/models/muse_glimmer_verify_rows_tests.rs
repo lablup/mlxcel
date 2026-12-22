@@ -258,8 +258,8 @@ fn ring_cursor_reanchored_after_prefill_matches_decode_order() {
 
 /// Real-checkpoint survey of the B = 1 verify at every width the Glimmer
 /// drafters run (the v1 assistant's 2 to 4, DFlash2's default 8, operator
-/// widths to 16): short draws and the past-window draw, with `qmv_wide` off
-/// as the exactness gate's retry leaves it. `MLXCEL_GLIMMER_Q4_KV=1` stores
+/// widths to 16): short draws and the past-window draw, with `qmv_wide` as
+/// serving leaves it ([`serving_qmv_wide`]). `MLXCEL_GLIMMER_Q4_KV=1` stores
 /// the global layers in Q4, as Glimmer 1.5 serves.
 ///
 /// `MLXCEL_GLIMMER_CHECKPOINT=models/muse-glimmer-1.5-30b-int4 MLXCEL_GLIMMER_Q4_KV=1 cargo test ... -- --ignored --nocapture`
@@ -280,7 +280,7 @@ fn real_checkpoint_survey_of_wide_verify_exactness() {
         ]);
     }
     let qmv_wide = mlxcel_core::qmv_wide_enabled();
-    mlxcel_core::set_qmv_wide(false);
+    mlxcel_core::set_qmv_wide(serving_qmv_wide(model));
     let long = crate::models::speculative_exactness_draws::past_window(
         model.sliding_cache_window as usize,
     );
@@ -297,6 +297,18 @@ fn real_checkpoint_survey_of_wide_verify_exactness() {
         inexact.is_empty(),
         "inexact widths on this host: {inexact:?}"
     );
+}
+
+/// The `qmv_wide` setting serving runs `model` under: on once the target is
+/// armed with the row-invariant products and its projections qualify (BF16
+/// or F16 scales, issue #4185); off otherwise, as the exactness gate's retry
+/// leaves it (Glimmer 1.5's FP32-scale projections, or a host without the
+/// kernel).
+pub(super) fn serving_qmv_wide(model: &MuseGlimmerTextModel) -> bool {
+    model.arm_row_invariant_products();
+    let x = mlxcel_core::zeros(&[1, model.hidden_size as i32], mlxcel_core::dtype::BFLOAT16);
+    model.row_invariant_products()
+        && mlxcel_core::row_invariant::quantized(model.lm_head.inner(), &x).is_some()
 }
 
 fn glimmer_text<'a>(loaded: &'a crate::LoadedModel, path: &str) -> &'a MuseGlimmerTextModel {
