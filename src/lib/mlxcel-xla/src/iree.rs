@@ -3089,11 +3089,14 @@ mod checkpoint_layout_tests;
 /// The `[1, E]` the ERNIE-4.5-MoE graph declares its correction bias with, for
 /// a checkpoint that stores it as `[E]` (issue #4245). `None` for any other
 /// tensor; the sigmoid-routed families declare theirs `[E]`.
-fn ernie_bias_graph_shape(cfg: &Config, name: &str, shape: &[usize]) -> Option<Vec<usize>> {
-    let moe = cfg.moe.as_ref()?;
+fn ernie_bias_graph_shape(cfg: &RuntimeConfig, name: &str, shape: &[usize]) -> Option<Vec<usize>> {
+    let RuntimeConfig::Dense(config) = cfg else {
+        return None;
+    };
+    let moe = config.moe.as_ref()?;
     match shape {
         [experts]
-            if moe.scoring == crate::emitter::config::MoeScoring::SoftmaxCorrected
+            if moe.scoring == crate::emitter::MoeScoring::SoftmaxCorrected
                 && name.ends_with(moe.names.correction_bias) =>
         {
             Some(vec![1, *experts])
@@ -5315,7 +5318,27 @@ impl Drop for IreeRaggedLlama {
 
 #[cfg(test)]
 mod whole_graph_shape_tests {
-    use super::whole_graph_shape;
+    use super::{Config, RuntimeConfig, ernie_bias_graph_shape, whole_graph_shape};
+
+    /// An `[E]` ERNIE-4.5-MoE correction bias uploads as the `[1, E]` arg; the
+    /// published `[1, E]` one, and another family's `[E]` bias, keep their dims.
+    #[test]
+    fn a_flat_ernie_correction_bias_gains_the_leading_axis() {
+        let config = |json: &str| {
+            RuntimeConfig::Dense(Box::new(Config::from_json_str(json).expect("parses")))
+        };
+        let ernie = config(include_str!("../assets/ernie4-5-moe-tiny/config.json"));
+        let name = "model.layers.1.mlp.moe_statics.e_score_correction_bias";
+        assert_eq!(ernie_bias_graph_shape(&ernie, name, &[4]), Some(vec![1, 4]));
+        assert_eq!(ernie_bias_graph_shape(&ernie, name, &[1, 4]), None);
+        assert_eq!(
+            ernie_bias_graph_shape(&ernie, "model.norm.weight", &[4]),
+            None
+        );
+        let glm = config(include_str!("../assets/glm4-moe-tiny/config.json"));
+        let name = "model.layers.1.mlp.gate.e_score_correction_bias";
+        assert_eq!(ernie_bias_graph_shape(&glm, name, &[4]), None);
+    }
 
     /// An MLX `[C, K, 1]` depthwise conv uploads with the graph's torch
     /// `[C, 1, K]` dims under every recurrent stem whose checkpoint check
