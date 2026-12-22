@@ -23,7 +23,7 @@
 //!
 //! Ignored by a plain `cargo test`. The `xla-compile` CI job runs it on
 //! `local-task` (#4247); locally, run with the pinned IREE distribution:
-//! `cargo test --release --features xla-iree,test-utils --test xla_short_conv_single_seq -- --ignored`.
+//! `cargo test --profile test-fast --features xla-iree,test-utils --test xla_short_conv_single_seq -- --ignored`.
 
 // `IreeLlama` and its test hooks are exported only under `test-support`, which
 // the root `test-utils` feature enables.

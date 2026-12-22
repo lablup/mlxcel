@@ -200,10 +200,19 @@ jobs:
             # What the iree-gated test steps of `xla-compile` run: the OpenXLA
             # crate, the spec crate it reads configs through, the integration
             # test, the IREE pin and link recipe, and the dependency and
-            # toolchain pins. The rest of that job keeps the `rust` filter.
+            # toolchain pins. The job starts on this filter or on `rust`,
+            # because `rust` misses the C shim and the committed goldens. Of
+            # what the crate uses from `mlxcel-core`, `cache.rs` is left out: it
+            # changes often and the crate calls only `cache_window` there.
             xla_tests:
               - 'src/lib/mlxcel-xla/**'
+              - '!src/lib/mlxcel-xla/**/*.md'
               - 'src/lib/mlxcel-model-spec/**'
+              - 'src/lib/mlxcel-core/src/session.rs'
+              - 'src/lib/mlxcel-core/src/private_dir.rs'
+              - 'src/lib/mlxcel-core/src/rope_parameters.rs'
+              - 'src/lib/mlxcel-core/src/rope_scaling_math.rs'
+              - 'tests/fixtures/phi4mm_audio_parity.json'
               - 'tests/xla_short_conv_single_seq.rs'
               - 'scripts/iree/**'
               - 'build.rs'
@@ -1506,17 +1515,21 @@ jobs:
   #     the IREE CPU device (`local-task`).
   # Neither allocates GPU memory: the CUDA graphs are only compiled, and the lib
   # test binary does not link the IREE runtime. So no step takes the host
-  # `gpu-lock`. Both use release because a debug root binary does not link on
-  # aarch64 (see `xla-link`), and one profile keeps one set of dependencies.
+  # `gpu-lock`. The lib tests need the release profile: only its fat LTO drops
+  # the shim calls that no lib test reaches, and that binary has no IREE runtime
+  # to link them against. The integration test does link the runtime, so it uses
+  # `test-fast`, which spares the root crate and its binaries, which cargo builds
+  # with any integration test, a fat LTO pass each.
   #
   # Deliberately NOT covered, so the gap is recorded rather than assumed shut:
-  #   - The CUDA/IREE link. The two test steps link release binaries without the
-  #     `cuda` feature, and `cargo check` never invokes the linker, so a
+  #   - The CUDA/IREE link. The two test steps link without the `cuda` feature, and `cargo check` never invokes the linker, so a
   #     regression in the combined recipe in `build.rs` (see #1274/#1275) is
   #     invisible here. The `xla-link` job immediately below closes that gap;
   #     see its comment for what it covers and what it still does not.
-  #   - The other `tests/xla_*.rs` suites and every run on the CUDA device.
-  #     Those need checkpoints, oracle fixtures or a GPU that is not contended
+  #   - The other `tests/xla_*.rs` suites, left out to keep this job short. Some
+  #     build a synthetic model and could run on `local-task` here too; others
+  #     need checkpoints or oracle fixtures.
+  #   - Every run on the CUDA device, which needs a GPU that is not contended
   #     with development work on the same host.
   #   - The path dependencies' own test targets. There is no `default-members`
   #     (see the note at the top of `Cargo.toml`), so `cargo check` run here
@@ -1536,7 +1549,7 @@ jobs:
       github.repository == 'lablup/mlxcel'
       && (github.event_name != 'pull_request'
           || github.event.pull_request.head.repo.full_name == github.repository)
-      && (needs.changes.outputs.rust == 'true' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
+      && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.xla_tests == 'true' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
     runs-on: GB10
     permissions:
       contents: read
@@ -1612,7 +1625,9 @@ jobs:
         if: needs.changes.outputs.xla_tests == 'true' || contains(github.event.pull_request.labels.*.name, 'ci:full')
         env:
           MLXCEL_XLA_DEVICE: local-task
-        run: cargo test --release --features xla-iree,test-utils --test xla_short_conv_single_seq -- --ignored --test-threads=1
+          # Emptied for every job, so no vmfb an earlier run compiled is reused.
+          MLXCEL_CACHE_DIR: ${{ runner.temp }}/xla-short-conv-cache
+        run: cargo test --profile test-fast --features xla-iree,test-utils --test xla_short_conv_single_seq -- --include-ignored --test-threads=1
 
   # ============================================================================
   # OpenXLA feature link (self-hosted GB10)
@@ -1634,7 +1649,7 @@ jobs:
   # does, and an integration test is the direct reproducer because #1274 was an
   # integration-test link failure. Cargo also builds the package's `[[bin]]`
   # targets whenever an integration test is selected, so `mlxcel-server` and
-  # the other three binaries are linked here as well; the costs measured below
+  # the package's other binaries are linked here as well; the costs measured below
   # already include them, which makes `cargo build --release --features
   # cuda,xla-iree --bin mlxcel-server` a strict subset of this command rather
   # than a cheaper alternative to it. `--no-run` links without executing, so
@@ -1735,9 +1750,8 @@ jobs:
     runs-on: GB10
     permissions:
       contents: read
-    # The other jobs on this runner are seconds warm; this one is minutes, so
-    # it is the first here that can hold GB10 long enough to matter. Without a
-    # group, three pushes to a `build.rs` PR queue three link jobs of up to
+    # This job is minutes even warm, so it can hold GB10 long enough to matter.
+    # Without a group, three pushes to a `build.rs` PR queue three link jobs of up to
     # 120 minutes each on the one runner that also serves clippy for every Rust
     # PR and the release build. Keyed per PR, so PRs never cancel each other.
     #

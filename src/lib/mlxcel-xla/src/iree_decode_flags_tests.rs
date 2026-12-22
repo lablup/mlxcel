@@ -15,7 +15,7 @@
 //! Decode compile flag selection (issues #3043, #3363 and #4196).
 
 use super::*;
-use crate::iree_compile_check::cuda_compiler_or_skip;
+use crate::iree_compile_check::{available_or_skip, cuda_compiler_or_skip};
 
 fn dense_runtime() -> RuntimeConfig {
     RuntimeConfig::Dense(Box::new(Config::llama_3_2_1b()))
@@ -175,9 +175,13 @@ fn config_dir(var: &str, asset: &str) -> PathBuf {
 #[test]
 fn gemma3n_cuda_decode_compiles() {
     let model_dir = config_dir("GEMMA3N_MODEL_DIR", "gemma3n-e2b");
-    let Some(compiler) = cuda_compiler_or_skip("the Gemma3n CUDA decode compile") else {
+    let what = "the Gemma3n CUDA decode compile";
+    let Some(compiler) = cuda_compiler_or_skip(what) else {
         return;
     };
+    if !available_or_skip(what, gemma3n_qmv_is_available(), "built without nvcc") {
+        return;
+    }
     let context_capacity = 256;
     let cfg = RuntimeConfig::from_json(&model_dir, context_capacity).unwrap();
     let RuntimeConfig::Gemma3n(config) = &cfg else {
@@ -187,20 +191,19 @@ fn gemma3n_cuda_decode_compiles() {
     let native_qmv = gemma3n_native_qmv("cuda", config).unwrap();
     let mlir = emit_gemma3n_decode_with_qmv(config, true, precision, native_qmv);
 
-    let dir = std::env::temp_dir().join(format!("mlxcel-gemma3n-decode-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let flags = bundle_compile_flags("cuda", &cfg, native_qmv, &dir).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    let flags = bundle_compile_flags("cuda", &cfg, native_qmv, dir).unwrap();
     let decode_flags = decode_compile_flags(&cfg, 1, &flags);
     let result = compile_one_to(
         &compiler,
         &mlir,
         &decode_flags,
-        &dir,
+        dir,
         "decode",
         context_capacity,
         &dir.join("decode.vmfb"),
     );
-    std::fs::remove_dir_all(&dir).ok();
     if let Err(error) = result {
         // The compiler dumps the whole failing dispatch; its head names it.
         let head: String = error.lines().take(12).collect::<Vec<_>>().join("\n");
@@ -248,9 +251,9 @@ fn gemma4_e2b_cuda_decode_compiles() {
     };
     assert!(config.per_layer_input.is_some(), "an E2B / E4B checkpoint");
     let precision = effective_precision("cuda", &cfg).unwrap();
-    let dir = std::env::temp_dir().join(format!("mlxcel-gemma4-e2b-decode-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let flags = bundle_compile_flags("cuda", &cfg, false, &dir).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    let flags = bundle_compile_flags("cuda", &cfg, false, dir).unwrap();
     let graphs = [
         (1, crate::emitter::emit_decode_with(config, true, precision)),
         (
@@ -266,7 +269,7 @@ fn gemma4_e2b_cuda_decode_compiles() {
             &compiler,
             mlir,
             &decode_flags,
-            &dir,
+            dir,
             &tag,
             context_capacity,
             &dir.join(format!("{tag}.vmfb")),
@@ -276,7 +279,6 @@ fn gemma4_e2b_cuda_decode_compiles() {
             failures.push(format!("{rows} rows with {decode_flags:?}:\n{head}"));
         }
     }
-    std::fs::remove_dir_all(&dir).ok();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
