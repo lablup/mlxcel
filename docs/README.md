@@ -65,14 +65,14 @@ Current GitHub-facing docs:
 
 ## Audits and investigation notes
 
-Focused engineering audits, reproducers and hardware benchmark notes kept alongside the guides:
+Focused engineering audits, reproducers and hardware benchmark notes live under [`notes/`](notes/README.md):
 
-- [`f32-attention-widen-audit.md`](f32-attention-widen-audit.md) - audit of float32 attention widening guards across model families.
-- [`f32-promotion-audit.md`](f32-promotion-audit.md) - audit of unintended float32 promotion from host scalar arrays.
-- [`gelu-call-sites.md`](gelu-call-sites.md) - inventory of GELU call sites and upstream activation matching.
-- [`kv-contents-reproducer-spec.md`](kv-contents-reproducer-spec.md) and [`temperature-0-block-history-flip.md`](temperature-0-block-history-flip.md) - specification and investigation of temperature-0 plain vs block-built KV history flips.
-- [`rocm-cohort-prefill.md`](rocm-cohort-prefill.md), [`rocm-paired-benchmark.md`](rocm-paired-benchmark.md) and [`rocm-qmm-sweep.md`](rocm-qmm-sweep.md) - ROCm `gfx1151` prefill, paired benchmark and quantized matmul sweep notes.
-- [`sensenova-loop-row-2794.md`](sensenova-loop-row-2794.md) - SenseNova-Loop-9B bf16 prefill-split sensitivity note.
+- [`notes/f32-attention-widen-audit.md`](notes/f32-attention-widen-audit.md) - audit of float32 attention widening guards across model families.
+- [`notes/f32-promotion-audit.md`](notes/f32-promotion-audit.md) - audit of unintended float32 promotion from host scalar arrays.
+- [`notes/gelu-call-sites.md`](notes/gelu-call-sites.md) - inventory of GELU call sites and upstream activation matching.
+- [`notes/kv-contents-reproducer-spec.md`](notes/kv-contents-reproducer-spec.md) and [`notes/temperature-0-block-history-flip.md`](notes/temperature-0-block-history-flip.md) - specification and investigation of temperature-0 plain vs block-built KV history flips.
+- [`notes/rocm-cohort-prefill.md`](notes/rocm-cohort-prefill.md), [`notes/rocm-paired-benchmark.md`](notes/rocm-paired-benchmark.md) and [`notes/rocm-qmm-sweep.md`](notes/rocm-qmm-sweep.md) - ROCm `gfx1151` prefill, paired benchmark and quantized matmul sweep notes.
+- [`notes/sensenova-loop-row-2794.md`](notes/sensenova-loop-row-2794.md) - SenseNova-Loop-9B bf16 prefill-split sensitivity note.
 
 ## mlxcelverse maintenance
 

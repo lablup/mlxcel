@@ -37,13 +37,13 @@ Repeat the same command with a different output directory and `--tune`. This pro
 
 ## Radeon 8060S results for #3981
 
-[Measurements](../benchmarks/rocm_3981_gfx1151/measurements.csv) cover ROCm 10.1.0, gfx1151, Gemma 4 E2B affine 4-bit, greedy 512 in and 128 out, four server slots and one client. Both revisions used cargo build --release --features rocm with MLX_ROCM_ARCHITECTURES=gfx1151. Each treatment ran five alternating pairs plus a repeat of the older build in every round. The GPU guard marked both runs clean. The CSV records the model configuration and shard index hashes, seed, counts, memory and serving token hashes. Serving latency observations are per request. Five requests per arm cannot estimate production tail latency reliably.
+[Measurements](../../benchmarks/rocm_3981_gfx1151/measurements.csv) cover ROCm 10.1.0, gfx1151, Gemma 4 E2B affine 4-bit, greedy 512 in and 128 out, four server slots and one client. Both revisions used cargo build --release --features rocm with MLX_ROCM_ARCHITECTURES=gfx1151. Each treatment ran five alternating pairs plus a repeat of the older build in every round. The GPU guard marked both runs clean. The CSV records the model configuration and shard index hashes, seed, counts, memory and serving token hashes. Serving latency observations are per request. Five requests per arm cannot estimate production tail latency reliably.
 
 | Mode | Path | 5e9cd000a tok/s | 38937f1f4 tok/s | Median paired change | Largest repeat difference |
 | --- | --- | ---: | ---: | ---: | ---: |
-| [Default](../benchmarks/rocm_3981_gfx1151/default.json) | Direct | 78.25 | 77.46 | -1.41% | 2.22% |
+| [Default](../../benchmarks/rocm_3981_gfx1151/default.json) | Direct | 78.25 | 77.46 | -1.41% | 2.22% |
 | Default | Serving | 74.85 | 75.23 | +1.90% | 4.71% |
-| [Cache](../benchmarks/rocm_3981_gfx1151/cache.json) | Direct | 78.06 | 77.65 | -0.85% | 1.10% |
+| [Cache](../../benchmarks/rocm_3981_gfx1151/cache.json) | Direct | 78.06 | 77.65 | -0.85% | 1.10% |
 | Cache | Serving | 75.05 | 75.43 | +0.06% | 3.57% |
 
 Every throughput change was within the repeat differences. All serving traces matched across revisions in each round. Both revisions kept the default split counts of 28 and 14. The server also used paged v2, so this experiment cannot establish v1 cache hit rates. Preserve the defaults.
