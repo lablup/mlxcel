@@ -293,3 +293,145 @@ fn unsupported_variants_are_refused_with_a_reason() {
     let error = Config::from_json_str(&mismatched).expect_err("granite layer count");
     assert!(error.contains("layer_types"), "{error}");
 }
+
+/// The tensors of the tiny Granite hybrid: two Mamba2 layers around a NoPE
+/// attention layer, each ending in a dense FFN (`experts == 0`) or the expert
+/// bank plus the fused `shared_mlp`.
+fn granite_shapes(experts: usize) -> Vec<(String, Vec<usize>)> {
+    let mut shapes: Vec<(String, Vec<usize>)> = vec![
+        ("model.embed_tokens.weight".into(), vec![12, 16]),
+        ("model.norm.weight".into(), vec![16]),
+    ];
+    for li in 0..3 {
+        let p = format!("model.layers.{li}.");
+        let mut push = |name: &str, shape: &[usize]| {
+            shapes.push((format!("{p}{name}"), shape.to_vec()));
+        };
+        push("input_layernorm.weight", &[16]);
+        push("post_attention_layernorm.weight", &[16]);
+        if li == 1 {
+            push("self_attn.q_proj.weight", &[16, 16]);
+            push("self_attn.k_proj.weight", &[8, 16]);
+            push("self_attn.v_proj.weight", &[8, 16]);
+            push("self_attn.o_proj.weight", &[16, 16]);
+        } else {
+            push("mamba.in_proj.weight", &[84, 16]);
+            push("mamba.out_proj.weight", &[16, 32]);
+            push("mamba.conv1d.weight", &[48, 4, 1]);
+            push("mamba.conv1d.bias", &[48]);
+            for name in ["dt_bias", "A_log", "D"] {
+                push(&format!("mamba.{name}"), &[4]);
+            }
+            push("mamba.norm.weight", &[32]);
+        }
+        if experts == 0 {
+            push("mlp.gate_proj.weight", &[12, 16]);
+            push("mlp.up_proj.weight", &[12, 16]);
+            push("mlp.down_proj.weight", &[16, 12]);
+        } else {
+            push("block_sparse_moe.router.layer.weight", &[experts, 16]);
+            for name in ["gate_proj", "up_proj"] {
+                let name = format!("block_sparse_moe.switch_mlp.{name}.weight");
+                push(&name, &[experts, 8, 16]);
+            }
+            push(
+                "block_sparse_moe.switch_mlp.down_proj.weight",
+                &[experts, 16, 8],
+            );
+            push("shared_mlp.input_linear.weight", &[24, 16]);
+            push("shared_mlp.output_linear.weight", &[16, 12]);
+        }
+    }
+    shapes
+}
+
+#[test]
+fn granite_hybrid_checkpoint_is_checked_in_both_ffn_modes() {
+    let dense = edit(GRANITE, |o| {
+        o.insert("num_local_experts".into(), 0.into());
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("model.safetensors");
+    for (json, experts, required) in [
+        (
+            GRANITE,
+            4,
+            [
+                "model.layers.0.mamba.in_proj.weight",
+                "model.layers.1.block_sparse_moe.router.layer.weight",
+                "model.layers.2.shared_mlp.input_linear.weight",
+            ],
+        ),
+        (
+            dense.as_str(),
+            0,
+            [
+                "model.layers.0.mlp.gate_proj.weight",
+                "model.layers.1.mlp.down_proj.weight",
+                "model.layers.2.post_attention_layernorm.weight",
+            ],
+        ),
+    ] {
+        let c = parse(json);
+        write_safetensors(&path, &granite_shapes(experts));
+        c.validate_recurrent_checkpoint(dir.path())
+            .expect("the fixture layout validates");
+        for missing in required {
+            let shapes: Vec<_> = granite_shapes(experts)
+                .into_iter()
+                .filter(|(name, _)| name != missing)
+                .collect();
+            write_safetensors(&path, &shapes);
+            let error = c
+                .validate_recurrent_checkpoint(dir.path())
+                .expect_err(missing);
+            assert!(error.contains(missing), "{missing}: {error}");
+        }
+    }
+    // The fused shared MLP holds both halves, so one half's rows are refused.
+    let fused = "model.layers.0.shared_mlp.input_linear.weight";
+    let mut shapes = granite_shapes(4);
+    for (name, shape) in &mut shapes {
+        if name == fused {
+            *shape = vec![12, 16];
+        }
+    }
+    write_safetensors(&path, &shapes);
+    let error = parse(GRANITE)
+        .validate_recurrent_checkpoint(dir.path())
+        .expect_err("a half-width fused shared MLP");
+    assert!(error.contains("[24, 16]"), "{error}");
+}
+
+/// A mixed-bit export packs the router at 8 bits under a 4-bit default; it is
+/// checked at its module's own width.
+#[test]
+fn granite_hybrid_checks_a_mixed_bit_router_at_its_declared_width() {
+    let router = "model.layers.0.block_sparse_moe.router.layer";
+    let mut shapes = granite_shapes(4);
+    for (name, shape) in &mut shapes {
+        if name == &format!("{router}.weight") {
+            *shape = vec![4, 4];
+        }
+    }
+    shapes.push((format!("{router}.scales"), vec![4, 1]));
+    shapes.push((format!("{router}.biases"), vec![4, 1]));
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_safetensors(&dir.path().join("model.safetensors"), &shapes);
+    let quantized = |router_override: bool| {
+        parse(&edit(GRANITE, |o| {
+            let mut q = serde_json::json!({"bits": 4, "group_size": 16});
+            if router_override {
+                q[router] = serde_json::json!({"bits": 8, "group_size": 16});
+            }
+            o.insert("quantization".into(), q);
+        }))
+    };
+    quantized(true)
+        .validate_recurrent_checkpoint(dir.path())
+        .expect("the router override is honored");
+    let error = quantized(false)
+        .validate_recurrent_checkpoint(dir.path())
+        .expect_err("an 8-bit router read at the 4-bit default");
+    assert!(error.contains(router), "{error}");
+}
