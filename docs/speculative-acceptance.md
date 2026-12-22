@@ -212,6 +212,39 @@ the resolved `DrafterKind`. An ordinary full model auto-resolves to `dflash` too
 the two apart. The same structural check runs inside `get_model_type`, so
 `mlxcel generate -m <dflash-dir>` is rejected as "not a standalone model" too.
 
+## Muse Glimmer: choosing the verify kernel (`MLXCEL_GLIMMER_ROW_INVARIANT`)
+
+On Metal a Glimmer target can verify a drafter's block in two ways, and the switch picks one. Both are exact greedy decodes; they differ in which quantized matmul kernel computes the logits, and two kernels that sum in a different order can pick a different token where two candidates are almost tied.
+
+| Value | Speculative forwards (verify, a burst's one-row steps, the gate's probes) | Classic decode | Greedy text with a drafter equals | Use it when |
+|---|---|---|---|---|
+| unset (default) | row-invariant product (`qmv_mma` tiles, up to 16 rows a weight read) | MLX's one-row `qmv` | classic decode of an `always` target | you serve with a drafter and want the fastest drafter |
+| `always` | row-invariant product | row-invariant product too | classic decode of this same server | drafter and drafter-less servers of one model must print the same text (A/B tests, golden outputs) |
+| `0` (`false`, `no`, `off`) | MLX `qmv` per verify row, `qmv_wide` off | MLX's one-row `qmv` | classic decode of a drafter-less server | you need speculative text equal to an unchanged drafter-less server, or for A/B measurement of #4185 |
+
+Cost and speed, measured on an M3 Ultra with Glimmer 1.0 (`muse-glimmer-30b-4bit`, `docs/benchmark_results/muse-glimmer-row-invariant-verify-m3ultra-2026-12-22.md`):
+
+- Default: one verify step of 4 rows costs 35.6 ms and 8 rows 42.5 ms, against 27.9 ms for a classic step. With equal-length prompts the server decodes 41.5, 58.3 and 66.8 tok/s at B = 1, 2 and 4 against 34.7, 41.0 and 46.4 classic. A drafter-less server's text can differ from the drafter's after a few hundred characters.
+- `always`: classic decode loses 12 to 14% at B = 1 and 24% at B = 4. The drafter's own speed is unchanged.
+- `0`: every extra verify row costs about 7 ms, so the drafter was slower than classic decode at B = 1 and 4 (#4172 numbers: 33.8 and 38.9 against 36.4 and 46.9 tok/s).
+
+Notes:
+
+- Only Glimmer 1.0's affine weights take the row-invariant product. Glimmer 1.5's group-256 FP32-scale weights always run the `0` route, so on 1.5 the switch changes nothing.
+- Without a drafter, the default and `0` are the same; only `always` changes anything.
+- The value is read once per process. A variable you set wins over a tuning profile.
+- `MLXCEL_MTP_ALLOW_INEXACT=1` skips the exactness gate instead; it is faster still but gives up the guarantee that speculative text equals any classic decode.
+
+To let the autotuner choose, tune with the drafter attached and numerics-changing knobs included; the knob is searched only on Apple silicon with a `muse_glimmer` checkpoint:
+
+```bash
+mlxcel tune --serving -m models/muse-glimmer-30b-4bit --include-numeric \
+  --knob MLXCEL_GLIMMER_ROW_INVARIANT \
+  --serve-arg=--model-draft --serve-arg=models/Muse-Glimmer-30B-assistant --parallel 4
+```
+
+Each candidate server measures the exactness gates at startup (about 3 minutes at `--parallel 4`), so this search takes three server starts plus the rerun of the winner. The tuner's load is greedy random-word text; if your traffic is sampled or has long repeated spans, check the result against it. A profile written this way applies the value to later starts of that model on that device (see [`tuning-profiles.md`](tuning-profiles.md)).
+
 ## Reading a run
 
 Setting `RUST_LOG` installs a subscriber for the offline CLI commands (writing to

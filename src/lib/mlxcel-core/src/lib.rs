@@ -1049,6 +1049,22 @@ mod ffi {
             output_dtype: i32,
         ) -> Result<UniquePtr<MlxArray>>;
 
+        /// Whether the row-invariant affine quantized product can run (Metal,
+        /// GPU generation 15 and later). Used by: `row_invariant::quantized_available`.
+        fn row_invariant_qmv_available() -> bool;
+
+        /// Row-invariant affine quantized `x [.., K] @ w^T` (#4185): see
+        /// `row_invariant::quantized`. `-> Result` as above.
+        /// Used by: `row_invariant::quantized`.
+        fn row_invariant_qmv(
+            x: &MlxArray,
+            w: &MlxArray,
+            scales: &MlxArray,
+            biases: &MlxArray,
+            group_size: i32,
+            bits: i32,
+        ) -> Result<UniquePtr<MlxArray>>;
+
         /// Whether the multi-row CUDA gemv can run (CUDA default device, MLX's
         /// one-row gemv dispatch in place).
         /// Used by: `gemv_rows::available`.

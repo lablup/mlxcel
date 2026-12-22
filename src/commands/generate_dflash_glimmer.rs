@@ -84,6 +84,9 @@ pub(super) fn run_muse_glimmer(
     if !target.dflash_exactness_allows(block_size) {
         return Err(inexact_error("Muse Glimmer", block_size));
     }
+    // The gate's memoized probe chains serve only further probes (issue
+    // #4185); drop them before generation.
+    target.release_probe_chains();
     println!("Muse Glimmer DFlash2 drafter loaded and bound (block_size = {block_size}).");
     let prefill_start = Instant::now();
     let mut caches = target.make_speculative_caches();

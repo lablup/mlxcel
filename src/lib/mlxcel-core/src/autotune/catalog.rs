@@ -73,6 +73,8 @@ pub enum KnobScope {
     Cuda,
     /// CUDA compute capability 10.x (B200 / GB200 class).
     CudaSm100,
+    /// Apple silicon (the Metal backend).
+    Metal,
 }
 
 /// One tunable environment knob.
@@ -84,6 +86,9 @@ pub struct Knob {
     pub scope: KnobScope,
     /// Only meaningful for checkpoints whose quantization label is this.
     pub quantization: Option<&'static str>,
+    /// Only meaningful for checkpoints whose top-level `model_type` is one of
+    /// these.
+    pub model_types: Option<&'static [&'static str]>,
     /// Whether moving it changes arithmetic (reduction order, split counts),
     /// not only speed. The tuner skips these unless asked.
     pub changes_numerics: bool,
@@ -99,6 +104,7 @@ pub const KNOBS: &[Knob] = &[
         values: &["1024", "2048", "4096"],
         scope: KnobScope::Any,
         quantization: None,
+        model_types: None,
         changes_numerics: false,
         summary: "uncontended prefill chunk (tokens)",
     },
@@ -107,6 +113,7 @@ pub const KNOBS: &[Knob] = &[
         values: &["8", "16", "32"],
         scope: KnobScope::Any,
         quantization: None,
+        model_types: None,
         changes_numerics: false,
         summary: "decode ticks between contended prefill grants",
     },
@@ -115,6 +122,7 @@ pub const KNOBS: &[Knob] = &[
         values: &["0", "2000", "5000", "10000"],
         scope: KnobScope::Any,
         quantization: None,
+        model_types: None,
         changes_numerics: false,
         summary: "admission coalescing window (us)",
     },
@@ -123,6 +131,7 @@ pub const KNOBS: &[Knob] = &[
         values: &["0", "64", "128", "256"],
         scope: KnobScope::Cuda,
         quantization: None,
+        model_types: None,
         changes_numerics: false,
         summary: "prefill cuDNN SDPA length bucket",
     },
@@ -131,6 +140,7 @@ pub const KNOBS: &[Knob] = &[
         values: &["0", "1"],
         scope: KnobScope::Cuda,
         quantization: None,
+        model_types: None,
         changes_numerics: false,
         summary: "folded prefill attention in power-of-two row pieces",
     },
@@ -139,6 +149,7 @@ pub const KNOBS: &[Knob] = &[
         values: &["1", "2", "4", "8"],
         scope: KnobScope::Cuda,
         quantization: None,
+        model_types: None,
         changes_numerics: false,
         summary: "heads per block of the fused head norm + RoPE",
     },
@@ -147,6 +158,7 @@ pub const KNOBS: &[Knob] = &[
         values: &["64", "128", "256"],
         scope: KnobScope::Cuda,
         quantization: None,
+        model_types: None,
         changes_numerics: false,
         summary: "rows from which the fused Gemma norms use the lane layout",
     },
@@ -155,6 +167,7 @@ pub const KNOBS: &[Knob] = &[
         values: &["0", "64", "128", "256"],
         scope: KnobScope::CudaSm100,
         quantization: Some("nvfp4"),
+        model_types: None,
         changes_numerics: false,
         summary: "rows from which W4A4 activations quantize one thread per group",
     },
@@ -163,6 +176,7 @@ pub const KNOBS: &[Knob] = &[
         values: &["8", "16", "32"],
         scope: KnobScope::Cuda,
         quantization: None,
+        model_types: None,
         changes_numerics: true,
         summary: "paged decode split: tokens per thread",
     },
@@ -171,8 +185,18 @@ pub const KNOBS: &[Knob] = &[
         values: &["0", "1"],
         scope: KnobScope::Cuda,
         quantization: None,
+        model_types: None,
         changes_numerics: true,
         summary: "narrow tensor-core ring for paged decode",
+    },
+    Knob {
+        name: "MLXCEL_GLIMMER_ROW_INVARIANT",
+        values: &["0", "always"],
+        scope: KnobScope::Metal,
+        quantization: None,
+        model_types: Some(&["muse_glimmer"]),
+        changes_numerics: true,
+        summary: "Muse Glimmer speculative verify kernel (only matters with a drafter)",
     },
 ];
 
@@ -215,6 +239,15 @@ impl DeviceSignature {
 
     fn is_cuda(&self) -> bool {
         self.arch.as_deref().is_some_and(|a| a.starts_with("sm_"))
+    }
+
+    /// Apple silicon: [`Self::current`] names it by its generation (`M3`)
+    /// and reports no architecture.
+    fn is_apple(&self) -> bool {
+        let mut chars = self.name.chars();
+        self.arch.is_none()
+            && chars.next() == Some('M')
+            && chars.next().is_some_and(|c| c.is_ascii_digit())
     }
 }
 
@@ -619,11 +652,15 @@ pub fn knob_applies(knob: &Knob, device: &DeviceSignature, model: &ModelSignatur
         KnobScope::Any => true,
         KnobScope::Cuda => device.is_cuda(),
         KnobScope::CudaSm100 => device.is_sm100(),
+        KnobScope::Metal => device.is_apple(),
     };
     scope_ok
         && knob
             .quantization
             .is_none_or(|q| q.eq_ignore_ascii_case(&model.quantization))
+        && knob
+            .model_types
+            .is_none_or(|types| types.contains(&model.model_type.as_str()))
 }
 
 /// Which of `profile.env` to set, given `is_set` for the current environment.
