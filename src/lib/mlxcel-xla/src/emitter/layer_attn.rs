@@ -68,6 +68,11 @@ pub struct LayerAttn {
     pub kv_source: Option<usize>,
 }
 
+/// The largest per-layer head size a stored table may declare. Real hybrid
+/// families use at most 512; the cap only stops a malformed config from
+/// overflowing the cache-row and RoPE-table arithmetic.
+pub const MAX_LAYER_HEAD_DIM: usize = 1 << 14;
+
 impl LayerAttn {
     /// Elements of one position's K (or V) row: `n_kv * head_dim`.
     #[must_use]
@@ -180,6 +185,19 @@ impl Config {
             ));
         }
         for (li, row) in table.iter().enumerate() {
+            // Untrusted config: keep every per-layer width a small exact
+            // product, so the cache row and RoPE tables cannot wrap or ask for
+            // an absurd allocation (release builds wrap silently).
+            if row.head_dim > MAX_LAYER_HEAD_DIM
+                || self.n_q.checked_mul(row.head_dim).is_none()
+                || row.n_kv.checked_mul(row.head_dim).is_none()
+            {
+                return Err(format!(
+                    "layer {li}: head size {} with {} query / {} KV heads is out of range \
+                     (at most {MAX_LAYER_HEAD_DIM} per head)",
+                    row.head_dim, self.n_q, row.n_kv
+                ));
+            }
             if row.head_dim == 0 || row.n_kv == 0 || !self.n_q.is_multiple_of(row.n_kv) {
                 return Err(format!(
                     "layer {li}: {} query heads cannot group over {} KV heads of width {}",

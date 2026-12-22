@@ -293,3 +293,26 @@ fn yarn_factor_defaults_to_the_context_ratio() {
     assert_eq!(factor, 8.0);
     assert_eq!(attention_factor, (0.1 * 8.0f32.ln() + 1.0) as f64);
 }
+
+/// `proportional` is a Gemma 4 scheme: other families keep the named refusal
+/// rather than applying the partial factor a second time (#4199).
+#[test]
+fn proportional_rope_is_gemma4_only() {
+    let block = serde_json::json!({"rope_type": "proportional", "partial_rotary_factor": 0.25});
+    let ctx = |model_type| RopeContext {
+        model_type: Some(model_type),
+        rotary_width: 128,
+        max_position_embeddings: None,
+        original_max_position_embeddings: None,
+        phi4mm: false,
+    };
+    for model_type in ["gemma4_text", "gemma4_unified_text"] {
+        let rope = rope_scaling_from_json(Some(&block), &ctx(model_type)).expect(model_type);
+        assert!(
+            matches!(rope, RopeScaling::Proportional { .. }),
+            "{model_type}"
+        );
+    }
+    let err = rope_scaling_from_json(Some(&block), &ctx("llama")).expect_err("refused");
+    assert!(err.contains("Gemma 4 only"), "{err}");
+}

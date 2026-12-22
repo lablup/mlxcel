@@ -166,6 +166,10 @@ fn malformed_tables_are_refused_by_layer() {
     };
     assert!(broken(&|t| t.truncate(3)).contains("3 rows for 4 layers"));
     assert!(broken(&|t| t[1].n_kv = 0).contains("layer 1"));
+    // An oversized or overflowing head size fails closed instead of wrapping
+    // the cache width.
+    assert!(broken(&|t| t[2].head_dim = 1 << 62).contains("layer 2: head size"));
+    assert!(broken(&|t| t[0].head_dim = MAX_LAYER_HEAD_DIM + 2).contains("out of range"));
     assert!(broken(&|t| t[0].rotary_width = 6).contains("layer 0"));
     assert!(broken(&|t| t[0].window = None).contains("layer 0"));
     assert!(broken(&|t| t[2].window = Some(8)).contains("layer 2"));
