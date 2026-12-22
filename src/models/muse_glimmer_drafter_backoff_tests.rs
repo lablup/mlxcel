@@ -31,6 +31,10 @@ use mlxcel_core::generate::SamplingConfig;
 pub(crate) struct ScriptedDrafter {
     pub(crate) propose: Box<dyn Fn(i32, usize) -> i32>,
     pub(crate) cost: Duration,
+    /// The context window it declares.
+    pub(crate) window: Option<usize>,
+    /// `(row, skipped, hidden rows)` of every row draft.
+    pub(crate) seen: std::rc::Rc<std::cell::RefCell<Vec<(usize, usize, i32)>>>,
 }
 
 impl Drafter for ScriptedDrafter {
@@ -69,6 +73,10 @@ impl Drafter for ScriptedDrafter {
             .collect())
     }
 
+    fn context_window(&self) -> Option<usize> {
+        self.window
+    }
+
     fn is_muse_assistant(&self) -> bool {
         true
     }
@@ -84,6 +92,10 @@ impl Drafter for ScriptedDrafter {
         _sampler: &SamplingConfig,
     ) -> Result<RowDrafts, DrafterError> {
         std::thread::sleep(self.cost);
+        self.seen.borrow_mut().extend(rows.iter().map(|row| {
+            let hidden = mlxcel_core::array_shape(row.hidden)[1];
+            (row.row, row.skipped, hidden)
+        }));
         let tokens: Vec<i32> = rows
             .iter()
             .flat_map(|row| (1..block_size).map(|i| (self.propose)(row.last_bonus, i)))
@@ -156,6 +168,8 @@ fn a_low_acceptance_burst_stops_drafting() {
         // An id the chain is checked not to use below.
         propose: Box::new(|_, _| UNUSED),
         cost: Duration::from_millis(8),
+        window: None,
+        seen: Default::default(),
     };
     const UNUSED: i32 = 0;
     assert!(

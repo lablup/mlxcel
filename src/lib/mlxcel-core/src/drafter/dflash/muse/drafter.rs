@@ -336,6 +336,12 @@ impl Drafter for MuseAssistantDrafter {
         true
     }
 
+    fn context_window(&self) -> Option<usize> {
+        self.caches
+            .first()
+            .and_then(|cache| usize::try_from(cache.window()).ok())
+    }
+
     fn begin_rows(&mut self, rows: usize) {
         self.row_caches = (0..rows).map(|_| self.model.make_caches()).collect();
     }
@@ -374,6 +380,11 @@ impl Drafter for MuseAssistantDrafter {
             .filter(|(row, _)| rows.iter().any(|input| input.row == *row))
             .map(|(_, caches)| caches)
             .collect();
+        for (caches, input) in caches.iter_mut().zip(rows) {
+            for cache in caches.iter_mut() {
+                cache.skip(input.skipped as i32);
+            }
+        }
         let logits = self.model.forward_rows(&block, &hidden, &mut caches);
         let tokens = (0..rows.len() as i32)
             .map(|r| {

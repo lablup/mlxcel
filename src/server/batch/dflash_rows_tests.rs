@@ -31,6 +31,8 @@ fn scripted(cost: Duration) -> Box<dyn Drafter> {
     Box::new(ScriptedDrafter {
         propose: Box::new(|bonus, i| (bonus * 3 + i as i32) % 8),
         cost,
+        window: None,
+        seen: Default::default(),
     })
 }
 
@@ -116,6 +118,55 @@ fn a_ragged_window_serves_each_requests_own_burst_text() {
     }
 }
 
+/// A window holds every row's prompt context until its first shared draft, so
+/// a row keeps only the rows the drafter's context window reads.
+#[test]
+fn a_window_keeps_only_the_prompt_context_the_drafter_reads() {
+    let _guard = mlx_test_guard();
+    let _runtime = crate::initialize_runtime();
+    let target = MuseGlimmerTextWrapper::new(spec_model(4));
+    let rows = requests();
+    let seen = std::rc::Rc::<std::cell::RefCell<Vec<_>>>::default();
+    let drafter = Box::new(ScriptedDrafter {
+        propose: Box::new(|bonus, i| (bonus * 3 + i as i32) % 8),
+        cost: Duration::ZERO,
+        window: Some(3),
+        seen: seen.clone(),
+    });
+    for (row, burst) in window(&target, &rows, drafter) {
+        let RowRequest {
+            prompt, max_tokens, ..
+        } = &rows[row];
+        assert_eq!(burst.tokens, greedy_chain(&target, prompt, *max_tokens));
+    }
+    // Row 3 has a one-token budget and never drafts.
+    assert_eq!(seen.borrow()[..3], [(0, 0, 3), (1, 4, 3), (2, 0, 1)]);
+}
+
+/// A row cancelled before its own prefill costs none and is not reported; the
+/// rows around it keep their own requests' text.
+#[test]
+fn a_row_cancelled_before_its_prefill_is_skipped() {
+    let _guard = mlx_test_guard();
+    let _runtime = crate::initialize_runtime();
+    let target = MuseGlimmerTextWrapper::new(spec_model(4));
+    let rows = requests();
+    rows[1].cancel.store(true, Ordering::Relaxed);
+    let ended = window(&target, &rows, scripted(Duration::ZERO));
+    let order: Vec<usize> = ended.iter().map(|(row, _)| *row).collect();
+    assert_eq!(order, [3, 2, 0]);
+    for (row, burst) in &ended {
+        let RowRequest {
+            prompt, max_tokens, ..
+        } = &rows[*row];
+        assert_eq!(burst.tokens, greedy_chain(&target, prompt, *max_tokens));
+    }
+    for row in &rows {
+        row.cancel.store(true, Ordering::Relaxed);
+    }
+    assert!(window(&target, &rows, scripted(Duration::ZERO)).is_empty());
+}
+
 /// Item 3 through the server runner: a drafter that does not pay leaves the
 /// window on classic steps, with the same text.
 #[test]
@@ -133,6 +184,8 @@ fn a_window_stops_drafting_when_the_drafter_does_not_pay() {
     let drafter = Box::new(ScriptedDrafter {
         propose: Box::new(|_, _| 0),
         cost: Duration::from_millis(15),
+        window: None,
+        seen: Default::default(),
     });
     for (row, burst) in window(&target, &rows, drafter) {
         assert_eq!(burst.tokens, greedy_chain(&target, &rows[row].prompt, 90));

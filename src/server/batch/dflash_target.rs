@@ -877,6 +877,21 @@ pub(crate) fn row_window_serves(
         && slot_drafts_batched(drafter_slot)
 }
 
+/// Prompt length every row window takes, whatever its head's length.
+const ROW_WINDOW_SHORT_PROMPT: usize = 4096;
+
+/// Whether a `prompt_len`-token request may join a row window led by a
+/// `head_len`-token one. The rows are prefilled one after another before the
+/// first shared round, so the head waits for every prompt that joins it: a
+/// prompt longer than both the head's and [`ROW_WINDOW_SHORT_PROMPT`] stays
+/// queued and leads the next burst, instead of holding a short request behind
+/// a prefill it would not have waited for on its own.
+///
+/// Used by: the scheduler's window collector.
+pub(crate) fn row_window_admits_prompt(head_len: usize, prompt_len: usize) -> bool {
+    prompt_len <= head_len.max(ROW_WINDOW_SHORT_PROMPT)
+}
+
 /// The most new tokens a batched window may generate under the scheduler's
 /// context bound: a row stops at the first token with
 /// `prompt + generated + 1 >= bound`, so the round loop is told that count

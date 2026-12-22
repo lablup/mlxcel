@@ -1576,6 +1576,10 @@ pub struct RowDraftInput<'a> {
     /// The row's index in the window [`Drafter::begin_rows`] opened.
     pub row: usize,
     pub last_bonus: i32,
+    /// Committed rows left out just before `hidden`, because the newest
+    /// [`Drafter::context_window`] rows make them invisible. Nonzero only when
+    /// `hidden` holds at least that many rows.
+    pub skipped: usize,
     /// `[1, S, dim]` target hidden rows committed since the row's last draft.
     pub hidden: &'a MlxArray,
 }

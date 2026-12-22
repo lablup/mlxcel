@@ -904,7 +904,8 @@ and want raw speculative throughput. DFlash B=1 and every B>1 batched burst
 still run to completion inside one tick regardless of the flag. Concurrent
 speculative requests that share a prompt length, `max_tokens`, and sampling
 config can instead run as one B>1 batched burst (a Muse Glimmer DFlash window
-needs only the same sampling config, #4260), but that path is experimental
+needs only the same sampling config and no prompt longer than both 4096
+tokens and the head's, #4260), but that path is experimental
 and stays behind `MLXCEL_ENABLE_MTP_BATCH` (plus
 `MLXCEL_ENABLE_MTP_BATCH_RAGGED` for mixed prompt lengths) for MTP. Queued
 speculative-eligible requests reach the burst under the default

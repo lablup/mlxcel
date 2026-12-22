@@ -185,7 +185,8 @@ impl BatchScheduler {
         // share the same sampling config — the batched round loop takes
         // one sampler and one per-row budget for the whole window. A Muse
         // Glimmer DFlash window drops (2) and (3): its rows keep their own
-        // caches and budgets (issue #4260). B>1
+        // caches and budgets (issue #4260), up to a prompt length bound
+        // (`row_window_admits_prompt`). B>1
         // also excludes requests whose response payloads need per-row
         // data that batched round loops do not return yet (for example
         // logprobs), leaving them on the B=1 burst arm. The window cap
@@ -229,7 +230,11 @@ impl BatchScheduler {
                 self.prefill_queue
                     .drain_matching_window(head_lane, max_extra, |candidate| {
                         (allow_ragged
-                            || rows_may_differ
+                            || (rows_may_differ
+                                && crate::server::batch::dflash_target::row_window_admits_prompt(
+                                    head_prompt_len,
+                                    candidate.prompt_tokens.len(),
+                                ))
                             || candidate.prompt_tokens.len() == head_prompt_len)
                         && candidate.lora_scales == head_lora
                         && (rows_may_differ || candidate.max_tokens == head_max_tokens)

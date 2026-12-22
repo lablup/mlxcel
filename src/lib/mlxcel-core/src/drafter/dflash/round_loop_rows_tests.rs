@@ -153,6 +153,9 @@ struct RowDrafter {
     round: usize,
     context: HashMap<usize, Vec<i32>>,
     prompts: Vec<Vec<i32>>,
+    window: Option<usize>,
+    /// Draft inputs that left committed rows out.
+    bounded: std::rc::Rc<std::cell::Cell<usize>>,
 }
 
 impl RowDrafter {
@@ -165,6 +168,8 @@ impl RowDrafter {
             round: 0,
             context: HashMap::new(),
             prompts: prompts.to_vec(),
+            window: None,
+            bounded: Default::default(),
         }
     }
 }
@@ -197,6 +202,9 @@ impl Drafter for RowDrafter {
     fn drafts_rows(&self) -> bool {
         self.rows
     }
+    fn context_window(&self) -> Option<usize> {
+        self.window
+    }
     fn begin_rows(&mut self, rows: usize) {
         assert_eq!(rows, self.prompts.len());
         self.context.clear();
@@ -216,8 +224,19 @@ impl Drafter for RowDrafter {
             let fresh = crate::utils::array_to_vec_f32(&hidden);
             assert_eq!(fresh.len(), len);
             let context = self.context.entry(input.row).or_default();
-            context.extend(fresh.iter().map(|&t| t as i32));
             let prompt = &self.prompts[input.row];
+            if input.skipped > 0 {
+                let window = self.window.expect("rows left out without a window");
+                // The oldest kept entry is at most one 4-row round long.
+                assert!((window..window + 4).contains(&len), "{len} rows");
+                let known = context.len() + input.skipped;
+                let mut committed = prompt.clone();
+                committed.extend(chain(prompt, known.saturating_sub(prompt.len())));
+                committed.truncate(known);
+                *context = committed;
+                self.bounded.set(self.bounded.get() + 1);
+            }
+            context.extend(fresh.iter().map(|&t| t as i32));
             let mut history = prompt.clone();
             history.extend(chain(prompt, context.len() - prompt.len()));
             assert_eq!(context, &history, "row {} context", input.row);
@@ -293,6 +312,7 @@ fn run_with(
             DFlashRow {
                 first_bonus: next_token(&prompt),
                 first_hidden: ffi::from_slice_f32(&hidden, &[1, prompt.len() as i32, 1]),
+                first_hidden_start: 0,
                 caches: vec![prompt],
                 max_tokens,
                 cancel,
@@ -437,6 +457,35 @@ fn drafted_widths_stay_on_the_measured_list_of_each_row_count() {
         );
     }
     assert!(window.summary.classic_steps > 0, "three rows never draft");
+}
+
+/// Classic steps at a row count without an exact width keep no more hidden
+/// rows than the drafter's context window reads, and the drafter still learns
+/// the position of what it gets once the window drafts again.
+#[test]
+fn a_run_without_drafts_holds_no_more_context_than_the_drafter_reads() {
+    let mut widths = vec![Vec::new(); 5];
+    widths[4] = vec![3];
+    widths[2] = vec![2, 4];
+    let mut drafter = RowDrafter::new(&prompts(), |_, _| 3);
+    drafter.window = Some(8);
+    let bounded = drafter.bounded.clone();
+    let cancel = [const { AtomicBool::new(false) }; 4];
+    let budgets = [90, 20, 90, 60];
+    let window = run_with(
+        &INSTANT,
+        drafter,
+        &budgets,
+        &[],
+        &cancel,
+        |g| g.with_adaptive_width(false),
+        widths,
+    )
+    .expect("window");
+    for (row, prompt) in prompts().iter().enumerate() {
+        assert_eq!(window.text(row), chain(prompt, budgets[row]), "row {row}");
+    }
+    assert_eq!(bounded.get(), 2, "both rows left after the three-row run");
 }
 
 /// A cancelled row leaves at the next round, a stop token ends its row alone.

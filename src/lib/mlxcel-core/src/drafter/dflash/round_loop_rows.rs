@@ -83,8 +83,11 @@ pub struct DFlashRow<'a, C> {
     pub caches: Vec<C>,
     /// The token sampled from the prompt's last logits; the caller emits it.
     pub first_bonus: i32,
-    /// `[1, S, dim]` captured prompt hidden rows for the drafter's context.
+    /// `[1, S, dim]` captured prompt hidden rows for the drafter's context:
+    /// every row, or at least the newest [`Drafter::context_window`].
     pub first_hidden: UniquePtr<MlxArray>,
+    /// Prompt rows before the first row of `first_hidden`.
+    pub first_hidden_start: usize,
     /// Emission budget, `first_bonus` included.
     pub max_tokens: usize,
     /// Set when the client is gone; checked once per round.
@@ -123,6 +126,8 @@ struct LiveRow<'a, C> {
     bonus: i32,
     /// Committed hidden rows the drafter has not consumed, oldest first.
     pending_hidden: Vec<UniquePtr<MlxArray>>,
+    /// Committed rows dropped before the oldest pending one.
+    skipped: usize,
     /// Tokens this row may still emit.
     remaining: usize,
     cancel: &'a AtomicBool,
@@ -143,6 +148,25 @@ impl<C> LiveRow<'_, C> {
             self.remaining -= 1;
             self.done = self.remaining == 0 || stop_tokens.contains(&token);
         }
+    }
+
+    /// Drop the oldest pending rows a drafter with a `window`-row context
+    /// would not see. Without this a window at a row count that has no exact
+    /// width keeps one hidden row per token until its requests end.
+    fn bound_pending(&mut self, window: usize) {
+        let rows = |hidden: &UniquePtr<MlxArray>| ffi::array_shape(hidden)[1] as usize;
+        let mut held: usize = self.pending_hidden.iter().map(rows).sum();
+        let mut unseen = 0;
+        for hidden in &self.pending_hidden {
+            let oldest = rows(hidden);
+            if held - oldest < window {
+                break;
+            }
+            held -= oldest;
+            self.skipped += oldest;
+            unseen += 1;
+        }
+        self.pending_hidden.drain(..unseen);
     }
 }
 
@@ -217,6 +241,7 @@ impl DFlashRowsGenerator {
             .filter(|ids| !ids.is_empty())
             .map(<[usize]>::to_vec)
             .unwrap_or_else(|| target.capture_layer_ids().to_vec());
+        let context_window = self.drafter.context_window();
         let started = Instant::now();
         let mut summary = DFlashRowsSummary::default();
         let mut live: Vec<LiveRow<'_, T::Cache>> = rows
@@ -227,6 +252,7 @@ impl DFlashRowsGenerator {
                 caches: row.caches,
                 bonus: row.first_bonus,
                 pending_hidden: vec![row.first_hidden],
+                skipped: row.first_hidden_start,
                 remaining: row.max_tokens.saturating_sub(1),
                 cancel: row.cancel,
                 out: DFlashRowOutput::default(),
@@ -285,6 +311,11 @@ impl DFlashRowsGenerator {
                 let step_ms = policy.classic_cost_sample(ran, elapsed_ms, None);
                 policy.record_classic_steps(ran, step_ms);
                 summary.classic_steps += ran;
+                if let Some(window) = context_window {
+                    for row in &mut live {
+                        row.bound_pending(window);
+                    }
+                }
             } else {
                 let round_started = Instant::now();
                 let (accepted, finite) =
@@ -372,11 +403,15 @@ impl DFlashRowsGenerator {
             .map(|(row, hidden)| RowDraftInput {
                 row: row.index,
                 last_bonus: row.bonus,
+                skipped: row.skipped,
                 hidden,
             })
             .collect();
         let drafts = self.drafter.draft_rows(&inputs, width, &self.sampler)?;
         drop(inputs);
+        for row in live.iter_mut() {
+            row.skipped = 0;
+        }
 
         let bonus: Vec<i32> = live.iter().map(|row| row.bonus).collect();
         let bonus = ffi::from_slice_i32(&bonus, &[rows as i32, 1]);

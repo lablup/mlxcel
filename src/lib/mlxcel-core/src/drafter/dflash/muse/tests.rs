@@ -529,10 +529,18 @@ fn draft_window(
         .map(|&(row, last_bonus, hidden)| RowDraftInput {
             row,
             last_bonus,
+            skipped: 0,
             hidden,
         })
         .collect();
-    let drafts = drafter.draft_rows(&inputs, 4, &greedy())?;
+    draft_inputs(drafter, &inputs)
+}
+
+fn draft_inputs(
+    drafter: &mut MuseAssistantDrafter,
+    rows: &[RowDraftInput<'_>],
+) -> Result<(Vec<Vec<i32>>, Vec<i32>), DrafterError> {
+    let drafts = drafter.draft_rows(rows, 4, &greedy())?;
     ffi::eval(&drafts.tokens);
     ffi::eval(&drafts.finite);
     let read = |array: &MlxArray, n| crate::drafter::dflash::materialize_argmax_i32_vec(array, n);
@@ -596,6 +604,38 @@ fn a_ragged_window_drafts_what_each_row_drafts_alone() {
             assert_eq!(cache.len(), offset.min(WINDOW as i32), "row {row}");
         }
     }
+}
+
+/// A row handed only the newest window of its context, with the count of the
+/// rows left out, drafts what it drafts from the whole context, on its first
+/// draft and on a later one.
+#[test]
+fn rows_past_the_context_window_may_be_left_out() {
+    let window = WINDOW as i32;
+    let full = [row_hidden(window + 6, 5), row_hidden(window + 3, 9)];
+    let run = |left_out: [i32; 2]| {
+        let mut drafter = MuseAssistantDrafter::from_model(tiny_model(WINDOW));
+        assert_eq!(drafter.context_window(), Some(WINDOW));
+        drafter.bind(&StubTarget::muse()).expect("bind");
+        drafter.begin_rows(1);
+        let drafts: Vec<_> = full
+            .iter()
+            .zip(left_out)
+            .map(|(hidden, skip)| {
+                let rows = ffi::array_shape(hidden)[1];
+                let input = RowDraftInput {
+                    row: 0,
+                    last_bonus: 1,
+                    skipped: skip as usize,
+                    hidden: &crate::utils::slice_axis(hidden, 1, skip, rows),
+                };
+                draft_inputs(&mut drafter, &[input]).expect("draft").0
+            })
+            .collect();
+        let offsets: Vec<i32> = drafter.row_caches(0).iter().map(|c| c.offset).collect();
+        (drafts, offsets)
+    };
+    assert_eq!(run([6, 3]), run([0, 0]));
 }
 
 #[test]

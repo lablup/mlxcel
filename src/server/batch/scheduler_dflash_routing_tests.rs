@@ -327,6 +327,32 @@ fn mixed_length_glimmer_requests_share_one_window() {
     }
 }
 
+/// The head of a row window waits for every prompt that joins it, so a long
+/// prompt behind a short one waits for the next burst; a head that is as long
+/// itself takes it.
+#[test]
+fn a_long_prompt_does_not_join_a_short_requests_window() {
+    let _runtime = crate::initialize_runtime();
+    let block_size = 7;
+    let long = vec![1; 4097];
+    for (head, left_queued) in [(vec![1, 2, 3], 1), (vec![2; 4097], 0)] {
+        let model = super::scheduler_muse_glimmer_support::tiny_muse_model();
+        model.text.seed_window_verdicts(4, block_size);
+        let mut sched = scheduler_over(
+            LoadedModel::MuseGlimmerVLM(model),
+            Some(missing_drafter_dflash_dispatch(block_size as u32)),
+        );
+        let first = enqueue_for(&mut sched, &head, SamplingConfig::greedy(), 4);
+        let _second = enqueue_for(&mut sched, &long, SamplingConfig::greedy(), 4);
+        let BatchSchedulerAction::Prefill(id) = sched.decide_action() else {
+            panic!("two queued requests must schedule a prefill");
+        };
+        sched.execute_prefill_action(id);
+        assert!(receive_error(&first).contains("Drafter load failed"));
+        assert_eq!(sched.prefill_queue.len(), left_queued, "{}", head.len());
+    }
+}
+
 /// The rule stays off for every other DFlash target: a rectangular batched
 /// cache needs one prompt length and one budget.
 #[test]
