@@ -382,16 +382,19 @@ impl MuseGlimmerTextModel {
         positions[..block.len()].to_vec()
     }
 
-    /// Drop the memoized probe chains once the startup warm has every
-    /// verdict it needs; a probe run later recomputes what it asks for.
+    /// Drop the memoized probe chains once the gates have every verdict
+    /// they need; a probe run later recomputes what it asks for.
     ///
-    /// Used by: `warm_batched_dflash_gates`.
+    /// Used by: `MuseGlimmerTextWrapper::release_probe_chains`.
     pub fn release_probe_chains(&self) {
         self.probe_chains.clear();
     }
 
     /// Whether [`Self::arm_row_invariant_products`] has armed this target.
-    pub fn row_invariant_products(&self) -> bool {
+    ///
+    /// Used by: the verify-rows and verify-profile tests.
+    #[cfg(test)]
+    pub(crate) fn row_invariant_products(&self) -> bool {
         self.row_invariant_products.get()
     }
 
@@ -520,6 +523,8 @@ impl MuseGlimmerTextWrapper {
         self.model.make_speculative_caches()
     }
 
+    /// Used by: `dflash_batched_width::release_probe_chains` (after the
+    /// server warm) and `generate_dflash_glimmer` (after the CLI gate).
     pub fn release_probe_chains(&self) {
         self.model.release_probe_chains();
     }

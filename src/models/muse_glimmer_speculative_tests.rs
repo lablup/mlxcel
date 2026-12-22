@@ -313,6 +313,12 @@ fn exactness_probe_runs_on_the_synthetic_model() {
 #[test]
 fn probe_chains_are_shared_across_widths_and_match_a_fresh_chain() {
     let _guard = mlx_test_guard();
+    // The synthetic model's decode chain is not bit-stable across recycled
+    // MLX buffers (head_dim 2; it differs run to run after other tests leave
+    // the buffer cache dirty, and is stable once the cache is cleared), so
+    // each chain this test computes starts from an empty buffer cache. The
+    // memo, not that model, is under test here.
+    mlxcel_core::memory::clear_cache();
     let model = spec_model(4);
     let prompt: Vec<i32> = (0..6).map(|i| (i * 7 + 2) % 64).collect();
     let chain_block: Vec<i32> = (0..PROBE_CHAIN_HORIZON as i32)
@@ -326,6 +332,7 @@ fn probe_chains_are_shared_across_widths_and_match_a_fresh_chain() {
     assert_eq!(wide[..2], narrow[..]);
 
     model.release_probe_chains();
+    mlxcel_core::memory::clear_cache();
     let fresh = model.probe_chain_positions(&prompt, &chain_block, &chain_block);
     assert_eq!(
         fresh[..4],

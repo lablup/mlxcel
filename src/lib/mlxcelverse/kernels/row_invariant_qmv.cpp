@@ -17,7 +17,8 @@
 //
 // The primitive owns no kernel: its Metal eval is
 // `mlx::core::mlxcel_row_invariant_qmv` in the quantized.cpp overlay,
-// which runs MLX's `qmv_wide` for every row count. Routing through a
+// which runs `qmv_mma` (else `qmv_wide`), chosen from the weight alone, for
+// every row count. Routing through a
 // primitive of its own, instead of a process-wide kernel switch, is what
 // keeps the rest of the process (other models, batched decode rows) on
 // MLX's fastest kernels while the marked products stay row-invariant.
@@ -125,6 +126,7 @@ mx::array row_invariant_qmv(
   if (w.ndim() != 2 || w.dtype() != mx::uint32) fail("w must be a [N, K'] uint32 array");
   const int K = x.shape(-1);
   const int N = w.shape(0);
+  if (K <= 0) fail("x must have a non-empty last axis");
   if (x.size() / std::max(K, 1) > kRowInvariantQmvMaxRows) {
     fail("at most 16 rows per product");
   }
