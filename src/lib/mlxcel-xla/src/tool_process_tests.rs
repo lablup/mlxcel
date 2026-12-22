@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use super::tool_command;
 
 /// Set for the re-executed test binary that plays the process that dies.
-const HELPER_ENV: &str = "MLXCEL_XLA_TEST_TOOL_PARENT";
+const HELPER_ENV: &str = "TOOL_PROCESS_TEST_PARENT";
 const HELPER_TEST: &str = "tool_process::tests::helper_waits_on_a_long_tool";
 
 fn is_running(pid: u32) -> bool {
