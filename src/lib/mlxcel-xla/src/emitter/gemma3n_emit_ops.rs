@@ -16,6 +16,7 @@
 
 use super::builder::{Builder, Val};
 use super::gemma3n::Gemma3nConfig;
+use super::ple::{self, PleGateWeights, PleHeadDims, PleHeadWeights, PleOps};
 use super::rope::{plain_inv_freq_with_base, rope_tables_from_inv};
 use crate::weights::round_bf16_f32;
 
@@ -322,10 +323,53 @@ fn rms_last_bf16_mlx_cuda_256(b: &mut Builder, x: &Val, weight: &Val, eps: &Val)
     round_bf16(b, &weighted)
 }
 
+/// Gemma 3n's arithmetic for the shared PLE op order ([`super::ple`]): every
+/// activation is carried in BF16, projections and norms are the Gemma 3n
+/// kernels, and the scalars are the constants the caller already emitted.
+pub(super) struct Gemma3nPleOps<'a> {
+    pub eps: &'a Val,
+    pub zero: &'a Val,
+    pub inv_sqrt2: &'a Val,
+}
+
+impl PleOps for Gemma3nPleOps<'_> {
+    fn scalar(&self, b: &mut Builder, value: f32) -> Val {
+        bf16_scalar(b, value)
+    }
+
+    fn round(&self, b: &mut Builder, value: Val) -> Val {
+        round_bf16(b, &value)
+    }
+
+    fn inv_sqrt2(&self, _b: &mut Builder) -> Val {
+        self.inv_sqrt2.clone()
+    }
+
+    fn linear(&self, b: &mut Builder, x: &Val, weight: &Val) -> Val {
+        linear_seq_bf16(b, x, weight)
+    }
+
+    fn projection_norm(&self, b: &mut Builder, x: &Val, weight: &Val) -> Val {
+        if x.ty.shape.last() == Some(&256) {
+            rms_last_bf16_mlx_cuda_256(b, x, weight, self.eps)
+        } else {
+            rms_last_bf16(b, x, Some(weight), self.eps, self.zero)
+        }
+    }
+
+    fn gelu_mul(&self, b: &mut Builder, gate: &Val, ple: &Val) -> Val {
+        geglu(b, gate, ple)
+    }
+
+    fn gate_norm(&self, b: &mut Builder, x: &Val, weight: &Val) -> Val {
+        rms_last_bf16(b, x, Some(weight), self.eps, self.zero)
+    }
+}
+
 /// Build the dense per-layer embedding stream from post-scale model
 /// embeddings. Token prefill and audio prefill must use this exact shared
 /// sequence: the BF16 rounding boundaries are part of Gemma3n's numerical
-/// contract.
+/// contract. The op order is [`ple::input_head`], shared with the dense core.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dense_ple_input_head(
     b: &mut Builder,
@@ -340,43 +384,56 @@ pub(super) fn dense_ple_input_head(
     zero: &Val,
     inv_sqrt2: &Val,
 ) -> Val {
-    let ple_width = c.n_layers * c.hidden_per_layer_input;
-    let limit = b.const_i32(c.per_layer_vocab as i32);
-    let limit = b.broadcast(&limit, &[], vec![rows]);
-    let zero_i = b.const_i32(0);
-    let zero_ids = b.broadcast(&zero_i, &[], vec![rows]);
-    let nonnegative = b.compare("GE", tokens, &zero_ids, "SIGNED");
-    let below = b.compare("LT", tokens, &limit, "SIGNED");
-    let valid = b.select(&nonnegative, &below, &nonnegative);
-    let safe = b.select(&valid, tokens, &zero_ids);
-    let safe = b.reshape(&safe, vec![rows, 1]);
-    let token_ple = b.gather(token_ple_weight, &safe);
-    let token_scale = bf16_scalar(b, (c.hidden_per_layer_input as f32).sqrt());
-    let token_scale = b.broadcast(&token_scale, &[], vec![rows, ple_width]);
-    let token_ple = b.multiply(&token_ple, &token_scale);
-    let token_ple = round_bf16(b, &token_ple);
+    ple::input_head(
+        b,
+        &Gemma3nPleOps {
+            eps,
+            zero,
+            inv_sqrt2,
+        },
+        PleHeadDims {
+            rows,
+            layers: c.n_layers,
+            width: c.hidden_per_layer_input,
+            hidden: c.hidden,
+            vocab: c.per_layer_vocab,
+        },
+        tokens,
+        embeddings,
+        &PleHeadWeights {
+            token_table: token_ple_weight,
+            projection: projection_weight,
+            projection_norm: projection_norm_weight,
+        },
+    )
+}
 
-    let projected = linear_seq_bf16(b, embeddings, projection_weight);
-    let model_scale = bf16_scalar(b, (c.hidden as f32).sqrt().recip());
-    let model_scale = b.broadcast(&model_scale, &[], vec![rows, ple_width]);
-    let projected = b.multiply(&projected, &model_scale);
-    let projected = round_bf16(b, &projected);
-    let projected = b.reshape(&projected, vec![rows, c.n_layers, c.hidden_per_layer_input]);
-    let projected = if c.hidden_per_layer_input == 256 {
-        rms_last_bf16_mlx_cuda_256(b, &projected, projection_norm_weight, eps)
-    } else {
-        rms_last_bf16(b, &projected, Some(projection_norm_weight), eps, zero)
-    };
-    let token_ple = b.reshape(&token_ple, vec![rows, c.n_layers, c.hidden_per_layer_input]);
-    let inv = b.broadcast(
-        inv_sqrt2,
-        &[],
-        vec![rows, c.n_layers, c.hidden_per_layer_input],
-    );
-    let combined = b.add(&projected, &token_ple);
-    let combined = round_bf16(b, &combined);
-    let combined = b.multiply(&combined, &inv);
-    round_bf16(b, &combined)
+/// Layer `layer`'s gated PLE contribution for the corrected active plane,
+/// which the caller adds to every other AltUp plane ([`ple::layer_gate`]).
+pub(super) fn ple_layer_gate(
+    b: &mut Builder,
+    k: &Constants,
+    dense_ple: &Val,
+    layer: usize,
+    corrected_active: &Val,
+    lw: &LayerWeights,
+) -> Val {
+    ple::layer_gate(
+        b,
+        &Gemma3nPleOps {
+            eps: &k.eps,
+            zero: &k.zero,
+            inv_sqrt2: &k.inv_sqrt2,
+        },
+        dense_ple,
+        layer,
+        corrected_active,
+        &PleGateWeights {
+            gate: &lw.ple_gate,
+            projection: &lw.ple_projection,
+            norm: &lw.ple_norm,
+        },
+    )
 }
 
 pub(super) fn normalize_to(b: &mut Builder, plane: &Val, target: &Val, k: &Constants) -> Val {
