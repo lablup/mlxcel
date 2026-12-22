@@ -130,7 +130,12 @@ HF transformers is a reference, not ground truth, so gate 1 of `scripts/xla/vali
 
 A stream that only diverges at near-ties passes, with the divergences in the output. Any other divergence fails the gate. The candidate-set rule comes from epic #566. A final logit cap (30 on Gemma 4) shrinks margins, so they are compared with the cap undone, and logits so close to the cap that one f16 step spans the margin need analysis.
 
-Two limits: the XLA logits come from the engine the server uses, whose f16 values can differ from the compared single-sequence engine's in the last bits, and on platforms other than Linux an IREE compiler still outlives a killed gate.
+Limits:
+
+- The XLA logits come from the engine the server uses, whose f16 values can differ from the compared single-sequence engine's in the last bits.
+- On platforms other than Linux an IREE compiler still outlives a killed gate.
+- On Linux the compiler can still outlive it when `iree-compile` comes from a Debian `dist-packages` layout, is set through `IREE_TOOL_PATH`, or is a wrapper such as `iree_dump_wrapper.sh`; the GPU lock is released in these cases. The tools that `native_qmv.rs` (hipcc) and `examples/xla_gemma3n_sscp_conv_oracle.rs` start with a plain `Command` can outlive it too, and they keep the lock until they exit.
+- SIGHUP (a closed terminal) stops `oracle_continuation.py` without its cleanup and leaves the dequantized f32 copy in the temporary directory.
 
 The oracle records these logits on every run, and `xla_traj_dump` does too. `--top2` is still accepted and does nothing. Pass `--require-hf-oracle` (or `MLXCEL_REQUIRE_HF_ORACLE=1`) to refuse the fallback to an XLA f32 self-comparison, which cannot catch a wrong graph. A reused `--oracle` file is refused when it records another model name or token count.
 

@@ -75,6 +75,7 @@ mod linux {
     /// `None` when `program` is not such a script or the venv holds the wheel
     /// for more than one Python version, where only the script knows which.
     pub(super) fn wheel_binary(program: &Path) -> Option<PathBuf> {
+        let program = &std::fs::canonicalize(program).ok()?;
         let mut magic = [0; 2];
         std::fs::File::open(program)
             .and_then(|mut file| file.read_exact(&mut magic))

@@ -77,6 +77,12 @@ fn a_wheel_script_resolves_to_the_binary_it_runs() {
         "ELF",
     );
     assert_eq!(super::linux::wheel_binary(&script), Some(binary));
+    let link = venv.path().join("linked-compiler");
+    std::os::unix::fs::symlink(&script, &link).expect("symlink");
+    assert!(
+        super::linux::wheel_binary(&link).is_some(),
+        "symlinked script"
+    );
     // A venv upgraded in place: the old wheel must not win by directory order.
     write(
         "lib/python3.11/site-packages/iree/compiler/_mlir_libs/iree-compile",
