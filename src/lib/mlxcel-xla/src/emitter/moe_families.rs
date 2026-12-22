@@ -327,9 +327,10 @@ pub(super) const ERNIE_CORRECTION_BIAS: &str = "moe_statics.e_score_correction_b
 /// GraniteMoE (`granitemoe`): the top `num_experts_per_tok` router logits,
 /// softmaxed among themselves. That is the softmax over all experts
 /// renormalized over the selected ones, which the softmax router emits with
-/// `norm_topk_prob`. No shared expert; the bank is the fused `input_linear` /
-/// `output_linear` pair, so it is refused when quantized (it cannot be split
-/// into gate and up once packed, as on the MLX side).
+/// `norm_topk_prob`. No shared expert; the reader takes the fused `input_linear`
+/// / `output_linear` pair only and refuses every quantized checkpoint: a packed
+/// fused bank cannot be split into gate and up, and the `switch_mlp` layout of
+/// an `mlx_lm.convert` export (which the MLX backend accepts) is not read yet.
 pub(super) fn granitemoe(v: &Value, quantized: bool) -> Result<MoeConfig, String> {
     let f = Fields {
         v,
@@ -337,9 +338,9 @@ pub(super) fn granitemoe(v: &Value, quantized: bool) -> Result<MoeConfig, String
     };
     if quantized {
         return Err(
-            "granitemoe: a quantized checkpoint packs the fused input_linear gate/up \
-                    bank, which cannot be split into gate and up; convert from the \
-                    unquantized checkpoint (mlx_lm.convert splits it before quantizing)"
+            "granitemoe: quantized checkpoints are not supported on the XLA backend, \
+                    which reads only the unquantized fused input_linear gate/up bank; serve \
+                    this checkpoint on the MLX backend or use the unquantized checkpoint"
                 .to_string(),
         );
     }
