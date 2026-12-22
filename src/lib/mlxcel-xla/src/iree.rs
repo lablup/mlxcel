@@ -100,7 +100,7 @@ use crate::weights::{
 /// f32 (a widened / dequantized weight), or f16 / packed-U32 for the raw parts of an
 /// MLX affine-quantized projection on the packed path. Kept in sync with the
 /// `switch` in `csrc/xla_iree.c`. The packed path's scales/biases take
-/// [`QuantScaleDtype::weight_dtype_code`] instead (1 f16 or 3 bf16, issue #603).
+/// [`QuantScaleDtype::weight_dtype_code`] instead (1 f16, 3 bf16 or 0 f32, issue #603).
 const WDT_F32: c_int = 0;
 const WDT_F16: c_int = 1;
 const WDT_U32: c_int = 2;
@@ -187,7 +187,7 @@ impl XlaTensorDesc {
 /// A resident-weight host buffer, kept alive until the shim copies it to the device.
 /// f32 values (a widened / dequantized weight, the proven path), f16 values (an
 /// f16-resident projection, issue #572), or raw bytes (an MLX packed-U32 weight or
-/// its f16 scales / biases, issue #516 packed path).
+/// its f16, bf16 or f32 scales / biases, issue #516 packed path).
 enum WeightBuf {
     F32(Vec<f32>),
     F16(Vec<u16>),
@@ -800,16 +800,29 @@ fn native_head_supported(model_dir: &Path, cfg: &RuntimeConfig) -> Result<bool, 
 /// misinterpreted rather than rejected. The caller falls back to the f16 weight
 /// path on an error.
 fn native_scale_dtype_check(model_dir: &Path, cfg: &RuntimeConfig) -> Result<(), String> {
-    match packed_scale_dtype(model_dir, cfg) {
+    match packed_experts::packed_parts_scale_dtype(model_dir, cfg) {
         Ok(QuantScaleDtype::F16) => Ok(()),
-        Ok(QuantScaleDtype::Bf16) => Err(
-            "MLXCEL_XLA_QUANT=native needs f16 scales/biases and this checkpoint stores bf16"
-                .to_string(),
-        ),
+        Ok(dtype @ (QuantScaleDtype::Bf16 | QuantScaleDtype::F32)) => Err(format!(
+            "MLXCEL_XLA_QUANT=native needs f16 scales/biases and this checkpoint stores {}",
+            dtype.elt()
+        )),
         Err(error) => Err(format!(
             "MLXCEL_XLA_QUANT=native cannot read this checkpoint's affine metadata ({error})"
         )),
     }
+}
+
+/// The packed parts both engines keep whatever `MLXCEL_XLA_QUANT` says: the
+/// per-layer embedding table (issue #4250) and a quantized MoE expert bank
+/// (issue #3585), whose host-memory refusal is the error. Runs after the
+/// projection decision, so the metadata dtype covers every packed part.
+fn resolve_packed_parts(
+    model_dir: &Path,
+    cfg: &mut RuntimeConfig,
+    device: &str,
+) -> Result<(), String> {
+    packed_ple::resolve_packed_ple(model_dir, cfg, device);
+    packed_experts::resolve_packed_experts(model_dir, cfg, device)
 }
 
 /// The dtypes of the named checkpoint tensors, from one pass over every
@@ -859,8 +872,8 @@ fn checkpoint_tensor_dtypes(
 /// The element type of the affine `scales` / `biases` the packed path uploads
 /// raw (issue #603), read from the safetensors headers of every shard. `cfg`
 /// must already have its packed flags set, so the probed tensors are exactly
-/// the `QuantRaw` specs the loader will upload. An error (mixed f16 / bf16
-/// metadata, or another dtype) means the packed path cannot serve this
+/// the `QuantRaw` specs the loader will upload. An error (mixed
+/// f16 / bf16 / f32 metadata, or another dtype) means the packed path cannot serve this
 /// checkpoint; callers fall back to the dequant-at-load path.
 fn packed_scale_dtype(model_dir: &Path, cfg: &RuntimeConfig) -> Result<QuantScaleDtype, String> {
     // The packed paths run the top-level affine pair only (issue #4193).
@@ -885,6 +898,7 @@ fn packed_scale_dtype(model_dir: &Path, cfg: &RuntimeConfig) -> Result<QuantScal
         let resolved = match dtype {
             Dtype::F16 => Some(QuantScaleDtype::F16),
             Dtype::BF16 => Some(QuantScaleDtype::Bf16),
+            Dtype::F32 => Some(QuantScaleDtype::F32),
             _ => None,
         };
         parts.push((name.as_str(), resolved, format!("{dtype:?}")));
@@ -1045,6 +1059,14 @@ impl RuntimeConfig {
     fn set_packed_experts(&mut self, packed: bool) {
         if let Self::Dense(config) = self {
             config.packed_experts = packed;
+        }
+    }
+
+    /// Keep `embed_tokens_per_layer` packed (issue #4250); see
+    /// `iree_packed_ple::resolve_packed_ple`.
+    fn set_packed_ple(&mut self, packed: bool) {
+        if let Self::Dense(config) = self {
+            config.packed_ple = packed;
         }
     }
 
@@ -1788,6 +1810,8 @@ fn decode_compile_flags(cfg: &RuntimeConfig, decode_rows: usize, flags: &[String
 
 #[path = "iree_packed_experts.rs"]
 mod packed_experts;
+#[path = "iree_packed_ple.rs"]
+mod packed_ple;
 #[path = "iree_quant_load.rs"]
 mod quant_load;
 
@@ -2854,6 +2878,7 @@ where
                             let expect = match dtype {
                                 QuantScaleDtype::F16 => Dtype::F16,
                                 QuantScaleDtype::Bf16 => Dtype::BF16,
+                                QuantScaleDtype::F32 => Dtype::F32,
                             };
                             (dtype.weight_dtype_code() as c_int, expect)
                         }
@@ -3563,10 +3588,10 @@ impl IreeLlama {
             }
         } else if quant_in_graph() {
             cfg.set_packed_args(true);
-            // issue #603: declare and upload the checkpoint's own f16 or bf16
-            // affine metadata; a checkpoint the packed path cannot serve (mixed
+            // issue #603: declare and upload the checkpoint's own f16, bf16 or
+            // f32 affine metadata; a checkpoint the packed path cannot serve (mixed
             // or another dtype) dequantizes at load instead.
-            match packed_scale_dtype(model_dir, &cfg) {
+            match packed_experts::packed_parts_scale_dtype(model_dir, &cfg) {
                 Ok(dtype) => cfg.set_quant_scale_dtype(dtype),
                 Err(error) => {
                     eprintln!(
@@ -3577,9 +3602,7 @@ impl IreeLlama {
                 }
             }
         }
-        // issue #3585: keep a quantized MoE expert bank packed, after the
-        // projection decision so the metadata dtype covers every packed part.
-        packed_experts::resolve_packed_experts(model_dir, &mut cfg, device)?;
+        resolve_packed_parts(model_dir, &mut cfg, device)?;
         report_load_timing("language-config", load_started);
         runtime_ffi_dimensions(&cfg, cfg.weight_specs().len())?;
         let gemma3_vlm_contract = gemma3_vlm_compatibility(model_dir, &cfg)?;
@@ -4273,9 +4296,7 @@ impl IreeRaggedLlama {
                 }
             }
         }
-        // issue #3585: the ragged engine keeps the bank packed exactly as the
-        // single-sequence engine does, so their graphs and uploads match.
-        packed_experts::resolve_packed_experts(model_dir, &mut cfg, device)?;
+        resolve_packed_parts(model_dir, &mut cfg, device)?;
         runtime_ffi_dimensions(&cfg, cfg.weight_specs().len())?;
         report_load_timing("ragged-config", load_started);
         // Emit the logits prefill + the ragged decode graph for this model + b_max
