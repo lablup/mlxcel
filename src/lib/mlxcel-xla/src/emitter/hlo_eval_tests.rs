@@ -23,7 +23,8 @@
 //!
 //! Integer and boolean values (Llama 4's position masks and query scale,
 //! issue #4201) are held as f32 too: `i32` values are exact below 2^24, an
-//! `i32` divide truncates, and a predicate is 1.0 or 0.0.
+//! `i32` divide truncates, and a predicate is 1.0 or 0.0. A `convert` keeps the
+//! f32 value, so an f16 or bf16 graph is evaluated without its rounding.
 //!
 //! The contraction, slicing and cache-update ops (issue #4251) cover a whole
 //! dense decode graph: bind its arguments, and its KV cache globals with
@@ -440,6 +441,7 @@ impl Eval {
             }
             "concatenate" => {
                 let ops = operands(rest);
+                assert_eq!(ops.len(), 2, "two operands only: {rhs}");
                 let (a, b) = (self.get(&ops[0]), self.get(&ops[1]));
                 let dim: usize = rest
                     .split_once("dim = ")

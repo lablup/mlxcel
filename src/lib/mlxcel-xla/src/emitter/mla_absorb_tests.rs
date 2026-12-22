@@ -24,14 +24,11 @@ use super::model::emit_decode_buffer_abi;
 use super::{Precision, ProjectionLayout, emit_decode_ragged_with, emit_decode_with, emit_prefill};
 use mlxcel_model_spec::mla::KvLayout;
 
-const CAPACITY: usize = 13;
-const HEADS: usize = 3;
-const NOPE: usize = 7;
-const VALUE: usize = 5;
+const CAPACITY: usize = 19;
 
 /// A two-layer DeepSeek-V2 (direct `q_proj`, fused `kv_b_proj`, interleaved
-/// RoPE) whose layers are both dense. Every dimension is distinct, so a shape
-/// names one tensor and a swapped axis cannot pass.
+/// RoPE) whose layers are both dense. The head count, the per-head widths, the
+/// latent rank and [`CAPACITY`] all differ, so a swapped axis changes a shape.
 const DEEPSEEK_V2: &str = r#"{"model_type":"deepseek_v2","hidden_size":22,
     "intermediate_size":17,"moe_intermediate_size":6,"num_hidden_layers":2,
     "num_attention_heads":3,"num_key_value_heads":3,"q_lora_rank":null,"kv_lora_rank":9,
@@ -176,7 +173,9 @@ fn relative_error(got: &[f32], want: &[f32]) -> f32 {
 
 /// The tensor shapes of a module that hold per-head keys or values of every
 /// cached position.
-fn expanded_shapes(mlir: &str) -> Vec<Vec<usize>> {
+fn expanded_shapes(mlir: &str, c: &Config) -> Vec<Vec<usize>> {
+    let m = c.mla.expect("an MLA family");
+    let (nope, value) = (m.qk_nope_head_dim, m.v_head_dim);
     let mut found: Vec<Vec<usize>> = mlir
         .split("tensor<")
         .skip(1)
@@ -186,8 +185,8 @@ fn expanded_shapes(mlir: &str) -> Vec<Vec<usize>> {
         })
         .filter(|shape: &Vec<usize>| {
             shape.contains(&CAPACITY)
-                && shape.contains(&HEADS)
-                && [NOPE, VALUE, NOPE + VALUE]
+                && shape.contains(&c.n_q)
+                && [nope, value, nope + value]
                     .iter()
                     .any(|w| shape.contains(w))
         })
@@ -224,7 +223,11 @@ fn absorbed_ragged_decode_matches_the_expanded_logits() {
 
 #[test]
 fn absorbed_decode_never_expands_the_cached_latent() {
-    for (name, c) in configs() {
+    // Kimi-Linear reaches the same attention through its own layer list.
+    let kimi = include_str!("../../assets/kimi_linear/config.json");
+    let kimi = config(kimi, KvLayout::Split, ProjectionLayout::OutIn);
+    let kimi = ("kimi_linear split".to_string(), kimi);
+    for (name, c) in configs().into_iter().chain([kimi]) {
         let graphs = |c: &Config| {
             [
                 emit_decode_with(c, false, Precision::F32),
@@ -233,10 +236,17 @@ fn absorbed_decode_never_expands_the_cached_latent() {
             ]
         };
         for graph in graphs(&c) {
-            assert!(!expanded_shapes(&graph).is_empty(), "{name}: the control");
+            assert!(
+                !expanded_shapes(&graph, &c).is_empty(),
+                "{name}: the control"
+            );
         }
         for graph in graphs(&absorbed(&c)) {
-            assert_eq!(expanded_shapes(&graph), Vec::<Vec<usize>>::new(), "{name}");
+            assert_eq!(
+                expanded_shapes(&graph, &c),
+                Vec::<Vec<usize>>::new(),
+                "{name}"
+            );
         }
     }
 }

@@ -234,9 +234,9 @@ pub(super) fn adopt_kv_layout(
 /// [`MLA_ABSORB_DEFAULT`].
 pub const MLA_ABSORB_ENV: &str = "MLXCEL_XLA_MLA_ABSORB";
 
-/// Whether an unset [`MLA_ABSORB_ENV`] absorbs. On, because the absorbed
-/// decode measured faster than the expanded one on GB10 at both a 256 and a
-/// 2048 capacity, on every checkpoint tried (issue #4251).
+/// Whether an unset [`MLA_ABSORB_ENV`] absorbs. On: the absorbed decode
+/// measured faster than the expanded one on GB10 with DeepSeek-V2-Lite,
+/// GLM-4.7-Flash and MiniCPM3-4B, at a 256 and a 2048 capacity (issue #4251).
 pub(super) const MLA_ABSORB_DEFAULT: bool = true;
 
 /// [`mla_absorb_requested`] with the raw [`MLA_ABSORB_ENV`] value passed in, so

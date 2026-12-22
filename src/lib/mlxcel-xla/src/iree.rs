@@ -2466,6 +2466,25 @@ mod checkpoint_name_tests {
         }
     }
 
+    /// The runtime config is where the switch reaches the decode graphs of both
+    /// engines (issue #4251); a parsed config alone expands.
+    #[test]
+    fn the_runtime_config_applies_the_mla_absorb_switch() {
+        let json = include_str!("../assets/deepseek-v3-tiny/config.json");
+        let parsed = Config::from_json_str(json).unwrap();
+        assert!(!parsed.mla.unwrap().absorb_decode);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), json).unwrap();
+        let RuntimeConfig::Dense(config) = RuntimeConfig::from_json(dir.path(), 8).unwrap() else {
+            panic!("a dense config");
+        };
+        assert_eq!(
+            config.mla.unwrap().absorb_decode,
+            mla_absorb_requested(),
+            "the loader applies the switch"
+        );
+    }
+
     #[test]
     fn recurrent_runtime_pins_f32_unless_precision_is_explicit() {
         // Issue #3340: an f16 Mamba2 state drifts from the HF fp32 reference on
