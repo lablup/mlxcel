@@ -4,6 +4,23 @@ This page documents how benchmark claims should be recorded for `mlxcel`. It is
 intentionally conservative: do not publish aggregate speedup numbers without the
 raw per-model rows and the exact software/hardware versions used to produce them.
 
+## Contents
+
+- [What to record](#what-to-record)
+- [How decode tok/s is counted](#how-decode-toks-is-counted)
+- [Result retention and release consolidation](#result-retention-and-release-consolidation)
+- [Current result snapshot](#current-result-snapshot)
+- [Comparing two CSVs](#comparing-two-csvs)
+- [Serving claims in CUDA performance PRs (issue #3663)](#serving-claims-in-cuda-performance-prs-issue-3663)
+- [Suggested benchmark commands](#suggested-benchmark-commands)
+- [Fused decode kernels: the measure-then-keep gate (issue #905)](#fused-decode-kernels-the-measure-then-keep-gate-issue-905)
+- [Fused tanh-GELU f32: the same measure-then-keep gate](#fused-tanh-gelu-f32-the-same-measure-then-keep-gate)
+- [Comparing implementations behind one fused kernel (issue #2834)](#comparing-implementations-behind-one-fused-kernel-issue-2834)
+- [Warm vs cold last-level cache (issue #906)](#warm-vs-cold-last-level-cache-issue-906)
+- [Speculative decoding (MTP)](#speculative-decoding-mtp)
+- [Recommended output layout](#recommended-output-layout)
+- [Caveats](#caveats)
+
 ## What to record
 
 For every benchmark run, include:

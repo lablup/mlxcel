@@ -6,6 +6,28 @@ and streams each request's tokens as they are produced. This document covers the
 batching scheduler, how it uses the paged KV cache, and the disaggregated
 serving roles that split prefill and decode across processes.
 
+## Contents
+
+- [Continuous batching](#continuous-batching)
+  - [Serving-throughput defaults](#serving-throughput-defaults)
+  - [Token-exactness: `mlxcel run` and the server](#token-exactness-mlxcel-run-and-the-server)
+  - [Seeded sampling does not depend on the batch](#seeded-sampling-does-not-depend-on-the-batch)
+  - [One prefill plan, and when a prompt-cache hit reproduces a miss](#one-prefill-plan-and-when-a-prompt-cache-hit-reproduces-a-miss)
+  - [Decode headroom under a tight budget (`--kv-admission-watermark`)](#decode-headroom-under-a-tight-budget---kv-admission-watermark)
+  - [How a chunked prefill shares ticks with decode (`--prefill-grant-interval`)](#how-a-chunked-prefill-shares-ticks-with-decode---prefill-grant-interval)
+  - [A per-step token budget (`--max-num-batched-tokens`)](#a-per-step-token-budget---max-num-batched-tokens)
+  - [Mapping from vLLM and SGLang options](#mapping-from-vllm-and-sglang-options)
+  - [Bounding the batched-prefill transient (`--max-batch-prefill-tokens`)](#bounding-the-batched-prefill-transient---max-batch-prefill-tokens)
+  - [Paged decode and the prompt-prefix cache](#paged-decode-and-the-prompt-prefix-cache)
+  - [Speculative decoding under continuous batching](#speculative-decoding-under-continuous-batching)
+  - [Prompt lookup under continuous batching](#prompt-lookup-under-continuous-batching)
+  - [A full model as the drafter under continuous batching](#a-full-model-as-the-drafter-under-continuous-batching)
+- [Disaggregated serving](#disaggregated-serving)
+  - [Multi-node routing, load balancing, and failover](#multi-node-routing-load-balancing-and-failover)
+  - [Example: three processes on localhost](#example-three-processes-on-localhost)
+  - [Scope and limitations](#scope-and-limitations)
+  - [Mixed full/sliding cache families](#mixed-fullsliding-cache-families)
+
 ## Continuous batching
 
 The scheduler keeps up to `--parallel` sequences active at once. Each step it

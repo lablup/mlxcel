@@ -15,6 +15,30 @@ families served through `/v1/embeddings`.
 These are architecture/runtime variants, not a guarantee that every checkpoint
 under a marketing family name is supported.
 
+## Contents
+
+- [Text and hybrid model families](#text-and-hybrid-model-families)
+- [Block-diffusion text models](#block-diffusion-text-models)
+- [Vision-language and multimodal variants](#vision-language-and-multimodal-variants)
+- [Object detection](#object-detection)
+- [Standalone vision and dense prediction](#standalone-vision-and-dense-prediction)
+- [Dense prediction](#dense-prediction)
+- [Image generation](#image-generation)
+- [Music generation](#music-generation)
+- [Speech-to-text (ASR)](#speech-to-text-asr)
+- [Text-to-speech (TTS)](#text-to-speech-tts)
+- [Speech-to-speech (full duplex)](#speech-to-speech-full-duplex)
+- [Embedding models](#embedding-models)
+- [Reranker models](#reranker-models)
+- [Decision models](#decision-models)
+- [Token-classification and span-extraction models](#token-classification-and-span-extraction-models)
+- [Quantization formats](#quantization-formats)
+- [Distributed support summary](#distributed-support-summary)
+- [Speculative decoding](#speculative-decoding)
+- [KV cache modes on model-owned families](#kv-cache-modes-on-model-owned-families)
+- [Known non-goals / caveats](#known-non-goals--caveats)
+- [Adding support](#adding-support)
+
 ## Text and hybrid model families
 
 Implemented model families include:

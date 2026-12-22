@@ -18,6 +18,27 @@ mlxcel generates and edits images through `mlxcel generate-image` and the OpenAI
 | `llada_image` | inclusionAI LLaDA-Image-Turbo, LLaDA-Image (Diffusers bf16 tree) | generate (text or VQ prior), edit (one source image) | Turbo 4 / 1.0; base 50 / 5.0 |
 | `moss_image` | OpenMOSS MOSS-Image SFT, Base (MLX 8-bit and compact tiers, or the Diffusers tree) | generate | 50 / 3.0 |
 
+## Contents
+
+- [Probe](#probe)
+- [CLI](#cli)
+- [Server](#server)
+- [FLUX.2 Klein (`flux2`)](#flux2-klein-flux2)
+- [Prism Bonsai (`bonsai`)](#prism-bonsai-bonsai)
+- [ERNIE-Image (`ernie_image`)](#ernie-image-ernie_image)
+- [Shared building blocks](#shared-building-blocks)
+- [Precision](#precision)
+- [Registering a family](#registering-a-family)
+- [Z-Image](#z-image)
+- [Mage-Flow (`mage_flow`)](#mage-flow-mage_flow)
+- [Qwen-Image (`qwen_image`)](#qwen-image-qwen_image)
+- [Ideogram 4 (`ideogram4`)](#ideogram-4-ideogram4)
+- [Ming-Image (`ming_image`)](#ming-image-ming_image)
+- [LLaDA-Image (`llada_image`)](#llada-image-llada_image)
+- [MOSS-Image (`moss_image`)](#moss-image-moss_image)
+- [FLUX.3 Image Klein (`flux3`)](#flux3-image-klein-flux3)
+- [Verification](#verification)
+
 ## Probe
 
 `mlxcel::imagegen::detect_image_family(path)` classifies a checkpoint directory from small JSON files; it never reads weights. It is a port of `_local_image_model_types` in `Neywa-Labs/mlx-vlm` (`mlx_vlm/generate/image.py`). In order, it reads:

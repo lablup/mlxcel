@@ -8,6 +8,22 @@
 The binaries do not require Python or Node.js at runtime. They are not fully
 static binaries: platform GPU/runtime libraries are still required.
 
+## Contents
+
+- [Supported platforms](#supported-platforms)
+- [Cargo feature flags](#cargo-feature-flags)
+- [macOS on Apple Silicon](#macos-on-apple-silicon)
+- [Linux with CUDA](#linux-with-cuda)
+- [Windows with NVIDIA CUDA (experimental)](#windows-with-nvidia-cuda-experimental)
+- [Windows with AMD ROCm](#windows-with-amd-rocm)
+- [Linux with AMD ROCm](#linux-with-amd-rocm)
+- [Runtime environment variables](#runtime-environment-variables)
+- [Video input and ffmpeg](#video-input-and-ffmpeg)
+- [Verifying the build](#verifying-the-build)
+- [Fast iteration builds](#fast-iteration-builds)
+- [Why the gate says `--workspace`](#why-the-gate-says---workspace)
+- [Troubleshooting](#troubleshooting)
+
 ## Supported platforms
 
 | Platform | Status | Typical feature flags | Notes |

@@ -14,6 +14,29 @@ build-internal, or an internal diagnostic in
 [`scripts/ci/check_env_var_docs.py`](../scripts/ci/check_env_var_docs.py).
 `make verify-env-var-docs` and the `env var docs` CI job enforce it (#1140).
 
+## Contents
+
+- [Precedence and value conventions](#precedence-and-value-conventions)
+- [Google Cloud Vertex AI variables (#1456)](#google-cloud-vertex-ai-variables-1456)
+- [Common runtime variables](#common-runtime-variables)
+- [Server context sizing](#server-context-sizing)
+- [Build-time variables](#build-time-variables)
+- [ROCm backend variables](#rocm-backend-variables)
+- [OpenXLA / StableHLO backend variables](#openxla--stablehlo-backend-variables)
+- [Downloader variables](#downloader-variables)
+- [Server prompt-cache variables](#server-prompt-cache-variables)
+- [Server audio admission variables](#server-audio-admission-variables)
+- [Server embedding and reranking variables](#server-embedding-and-reranking-variables)
+- [Speculative-decoding variables](#speculative-decoding-variables)
+- [Generation loop detection (issue #432)](#generation-loop-detection-issue-432)
+- [KV cache and TurboQuant variables](#kv-cache-and-turboquant-variables)
+- [Paged decode v2 variables](#paged-decode-v2-variables)
+- [Video and local-media variables](#video-and-local-media-variables)
+- [Hardware and kernel diagnostic variables](#hardware-and-kernel-diagnostic-variables)
+- [Block-diffusion diagnostic variables](#block-diffusion-diagnostic-variables)
+- [Logging, profiling, and capture variables](#logging-profiling-and-capture-variables)
+- [Test and CI variables](#test-and-ci-variables)
+
 ## Precedence and value conventions
 
 - If a CLI flag and an environment variable control the same option, the CLI
