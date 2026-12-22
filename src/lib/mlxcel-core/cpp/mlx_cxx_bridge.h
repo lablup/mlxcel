@@ -551,6 +551,13 @@ bool qmv_wide_enabled();
 void set_metal_mb_per_buffer_override(int32_t mb);
 int32_t metal_mb_per_buffer_override();
 
+// Row cap of the Metal matmul overlay's few-row dense GEMV route (GPU
+// generations 13 and 14): the default for a chip's brand string, and the cap
+// this process uses (`MLXCEL_DENSE_GEMV_ROWS` when set). Both read 0 on a
+// build without the Metal backend.
+int32_t metal_dense_gemv_rows_for_chip(rust::Str brand);
+int32_t metal_dense_gemv_rows();
+
 // Random categorical sampling
 std::unique_ptr<MlxArray> random_categorical(const MlxArray& logits, int32_t axis);
 

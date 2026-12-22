@@ -280,7 +280,9 @@ Measured during the merge review on Apple M1 Ultra (128 GiB, macOS 27.3), main `
 - **Serving ladder, cap 2 against cap 6** (`llama-3.2-1b-instruct`, bf16, 512 prompt / 128 new, `--parallel 4`, ABBA, n=4 per cell): `B = 1` 195.2 / 193.5, `B = 2` 284.2 / 276.9, `B = 3` 272.8 / 310.4, `B = 4` 349.8 / 332.6 aggregate tok/s.
 - **Logit trace** (`examples/logit_trace`, `docs/architecture.md`, 256 teacher-forced positions, `MLXCEL_TRACE_BATCH_ROWS`): against the `B = 1` reference, `B = 4` at cap 6 and `B = 3` at cap 6 are bit-identical; `B = 4` at cap 2 and at cap 0, and `B = 3` at cap 2, disagree at 0 of 256 positions (0 of 101 decided positions), with a largest logit delta of 0.0156 on the reference's choice and perplexity +0.063%.
 
-On M1 Ultra the best cap is 3 (GEMV at `B = 3`, tile from `B = 4`), so cap 2 costs about 12% at `B = 3` there and still gains at `B = 4`. On M1 Pro the tile already wins at `B = 3`. The cap therefore depends on the chip; a per-chip table on top of the default 2 is a follow-up.
+On M1 Ultra the probe puts the best cap at 3 (GEMV at `B = 3`, tile from `B = 4`), while on M1 Pro the tile already wins at `B = 3`, so the cap depends on the chip.
+
+**Per-chip follow-up (same host, same day).** With the per-chip table in place (`Apple M1 Ultra` 3), the probe with the variable unset keeps `B = 3` bitwise and sends `B = 4` to the tile. Serving ladders (ABBA, n=4 per cell, same settings): chip default against cap 2 gave `B = 1` 190.9 / 190.9, `B = 2` 269.5 / 270.7, `B = 3` 276.2 / 267.8, `B = 4` 343.5 / 344.6 tok/s; chip default against cap 6 gave `B = 2` 256.7 / 269.8, `B = 3` 286.0 / 294.4, `B = 4` 345.2 / 294.2. `B = 2` runs the same kernel in every arm, so its 5% spread is the run-to-run noise: the `B = 3` serving gain of cap 3 over cap 2 is inside it, and the 310.4 against 272.8 at `B = 3` in the first ladder above was mostly that variance, not a 12% cost of cap 2. Cap 3 is kept for M1 Ultra on the probe's per-product gains, with no serving regression at any width.
 
 ## What changed
 
