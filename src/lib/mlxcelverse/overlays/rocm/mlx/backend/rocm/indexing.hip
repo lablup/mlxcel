@@ -63,6 +63,32 @@ array widen_index_to_int32(
 
 namespace rocm {
 
+// mlxcelverse (lablup/mlxcel#4184): read one index as int64_t. The kernels
+// are instantiated for IdxT = int32_t (int32 and uint32 ids) and int64_t
+// (int64 and uint64 ids), so an unsigned id at or above 2^31 or 2^63 reads
+// as negative and the clamp or drop below treats it as a negative index.
+// `idx_unsigned` reinterprets the bits as unsigned instead: a uint32 id
+// widens exactly, and a uint64 id past INT64_MAX saturates to it, which
+// still counts as too large. A runtime flag rather than separate unsigned
+// instantiations, which would double this unit's kernels (see
+// index_dtype_needs_widening for the compile-time cost).
+template <typename IdxT>
+__device__ __forceinline__ int64_t load_index(IdxT v, bool idx_unsigned) {
+  if (!idx_unsigned) {
+    return static_cast<int64_t>(v);
+  }
+  if constexpr (sizeof(IdxT) == 8) {
+    uint64_t u = static_cast<uint64_t>(v);
+    return u > uint64_t(INT64_MAX) ? INT64_MAX : static_cast<int64_t>(u);
+  } else {
+    return static_cast<int64_t>(static_cast<uint32_t>(v));
+  }
+}
+
+inline bool index_dtype_is_unsigned(Dtype dt) {
+  return dt == uint32 || dt == uint64;
+}
+
 // General gather kernel - handles arbitrary indexing
 template <typename T, typename IdxT, int NIDX>
 __global__ void gather_general_kernel(
@@ -85,7 +111,8 @@ __global__ void gather_general_kernel(
     hip_array<int32_t, 8 * MAX_NDIM> indices_shape,
     hip_array<int64_t, 8 * MAX_NDIM> indices_strides,
     int32_t idx_ndim,
-    int32_t num_idx) {
+    int32_t num_idx,
+    bool idx_unsigned) {
   // mlxcelverse (lablup/mlxcel#4157): the NIDX = 8 instance serves five to
   // eight index arrays and stops at num_idx; smaller instances use NIDX, so
   // their loop bound stays a compile-time constant.
@@ -120,7 +147,7 @@ __global__ void gather_general_kernel(
       }
 
       int32_t axis = axes[i];
-      int64_t idx_val = static_cast<int64_t>(indices[i][idx_loc]);
+      int64_t idx_val = load_index(indices[i][idx_loc], idx_unsigned);
 
       // Handle negative indices
       if (idx_val < 0) {
@@ -153,12 +180,13 @@ __global__ void gather_rows_kernel(
     T* out,
     int64_t n_rows,
     uint32_t row_size,
-    int32_t src_dim0) {
+    int32_t src_dim0,
+    bool idx_unsigned) {
   int64_t row = blockIdx.x;
   if (row >= n_rows) {
     return;
   }
-  int64_t r = static_cast<int64_t>(idx[row]);
+  int64_t r = load_index(idx[row], idx_unsigned);
   if (r < 0) {
     r += src_dim0;
   }
@@ -188,7 +216,8 @@ __global__ void gather_axis_kernel(
     int32_t axis,
     int32_t axis_size,
     int64_t src_stride_axis,
-    int64_t idx_stride_axis) {
+    int64_t idx_stride_axis,
+    bool idx_unsigned) {
   // Grid capped by copy_grid_blocks (LOCAL_FIXES.md 46); the threads stride
   // the elements on a 64-bit counter.
   int64_t total = idx_size_pre * idx_size_axis * idx_size_post;
@@ -210,7 +239,7 @@ __global__ void gather_axis_kernel(
     }
 
     // Get index value and handle negative indices
-    int64_t idx_val = static_cast<int64_t>(idx[idx_loc]);
+    int64_t idx_val = load_index(idx[idx_loc], idx_unsigned);
     if (idx_val < 0) {
       idx_val += axis_size;
     }
@@ -251,7 +280,8 @@ __global__ void scatter_axis_kernel(
     int32_t axis_size,
     int64_t upd_stride_axis,
     int64_t idx_stride_axis,
-    int64_t out_stride_axis) {
+    int64_t out_stride_axis,
+    bool idx_unsigned) {
   // Grid capped by copy_grid_blocks (LOCAL_FIXES.md 46); the threads stride
   // the elements on a 64-bit counter.
   int64_t total = idx_size_pre * idx_size_axis * idx_size_post;
@@ -273,7 +303,7 @@ __global__ void scatter_axis_kernel(
     }
 
     // Get index value and handle negative indices
-    int64_t idx_val = static_cast<int64_t>(idx[idx_loc]);
+    int64_t idx_val = load_index(idx[idx_loc], idx_unsigned);
     if (idx_val < 0) {
       idx_val += axis_size;
     }
@@ -330,7 +360,8 @@ __global__ void scatter_general_kernel(
     hip_array<int32_t, 8 * MAX_NDIM> indices_shape,
     hip_array<int64_t, 8 * MAX_NDIM> indices_strides,
     int32_t idx_ndim,
-    int32_t num_idx) {
+    int32_t num_idx,
+    bool idx_unsigned) {
   // mlxcelverse (lablup/mlxcel#4157): see gather_general_kernel; the NIDX = 8
   // instance serves five to eight index arrays.
   const int n_idx = NIDX < 8 ? NIDX : num_idx;
@@ -368,7 +399,7 @@ __global__ void scatter_general_kernel(
       }
       
       int32_t axis = axes[i];
-      int64_t idx_val = static_cast<int64_t>(indices[i][idx_loc]);
+      int64_t idx_val = load_index(indices[i][idx_loc], idx_unsigned);
       
       // Handle negative indices
       if (idx_val < 0) {
@@ -379,9 +410,14 @@ __global__ void scatter_general_kernel(
       // that range leaves the output (XLA scatter "drop").
       int32_t slice_extent =
           (idx_ndim + axis < upd_ndim) ? upd_shape[idx_ndim + axis] : 1;
-      in_bounds = in_bounds && idx_val >= 0 &&
+      in_bounds = idx_val >= 0 &&
           idx_val <= int64_t(out_shape[axis]) - slice_extent;
-      
+      if (!in_bounds) {
+        // lablup/mlxcel#4184: stop before scaling an out-of-range index by
+        // the stride; a saturated unsigned id would overflow int64_t.
+        break;
+      }
+
       out_loc += idx_val * out_strides[axis];
     }
     if (!in_bounds) {
@@ -813,11 +849,12 @@ void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
       dim3 blk(256);
       Dtype it = idx_arrays[0]->dtype();
       int32_t src_dim0 = (int32_t)src.shape(0);
+      bool idx_unsigned = rocm::index_dtype_is_unsigned(it);
       #define LAUNCH_ROWS(T, IdxT) \
         encoder.add_kernel_node((&rocm::gather_rows_kernel<T, IdxT>), grid, blk, 0, \
             gpu_ptr<T>(src), \
             reinterpret_cast<const IdxT*>(h_indices[0]), gpu_ptr<T>(out), \
-            n_rows, slice_size, src_dim0)
+            n_rows, slice_size, src_dim0, idx_unsigned)
       #define ROWS_BY_T(IdxT) \
         switch (out.dtype()) { \
           case float32: LAUNCH_ROWS(float, IdxT); break; \
@@ -856,7 +893,7 @@ void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
             p_src_shape, p_src_strides, src_ndim_v, \
             p_slice_sizes, slice_size, p_axes, \
             idx_ptrs, p_indices_shape, p_indices_strides, idx_ndim, \
-            nidx_v); \
+            nidx_v, idx_unsigned); \
       } while (0)
 
     #define DISPATCH_NIDX(T, IdxT) \
@@ -870,6 +907,7 @@ void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
       }
 
     Dtype idx_dtype = nidx > 0 ? idx_arrays[0]->dtype() : int32;
+    bool idx_unsigned = rocm::index_dtype_is_unsigned(idx_dtype);
     
     if (idx_dtype == int32 || idx_dtype == uint32) {
       switch (out.dtype()) {
@@ -1044,7 +1082,8 @@ void Scatter::eval_gpu(const std::vector<array>& inputs, array& out) {
             p_upd_shape, p_upd_strides, upd_ndim_v, upd_post_idx_size, \
             p_out_shape, p_out_strides, out_ndim_v, \
             p_axes, idx_ptrs, \
-            p_indices_shape, p_indices_strides, idx_ndim, nidx_v); \
+            p_indices_shape, p_indices_strides, idx_ndim, nidx_v, \
+            idx_unsigned); \
       } while (0)
 
     #define DISPATCH_REDUCE(T, IdxT, NIDX) \
@@ -1068,6 +1107,7 @@ void Scatter::eval_gpu(const std::vector<array>& inputs, array& out) {
       }
 
     Dtype idx_dtype = nidx > 0 ? idx_arrays[0]->dtype() : int32;
+    bool idx_unsigned = rocm::index_dtype_is_unsigned(idx_dtype);
     
     if (idx_dtype == int32 || idx_dtype == uint32) {
       switch (out.dtype()) {
@@ -1181,6 +1221,7 @@ void GatherAxis::eval_gpu(const std::vector<array>& inputs, array& out) {
   
   int64_t src_stride_axis = src.strides(axis_);
   int64_t idx_stride_axis = idx.strides(axis_);
+  bool idx_unsigned = rocm::index_dtype_is_unsigned(idx.dtype());
   int32_t axis_size = src.shape(axis_);
   
   bool src_contiguous = src.flags().row_contiguous;
@@ -1202,7 +1243,7 @@ void GatherAxis::eval_gpu(const std::vector<array>& inputs, array& out) {
         shape_param, \
         src_strides_param, \
         idx_strides_param, \
-        axis_, axis_size, src_stride_axis, idx_stride_axis)
+        axis_, axis_size, src_stride_axis, idx_stride_axis, idx_unsigned)
   
   #define DISPATCH_CONTIGUOUS(T, IdxT, NDIM) \
     if (src_contiguous && idx_contiguous) { \
@@ -1331,6 +1372,7 @@ void ScatterAxis::eval_gpu(const std::vector<array>& inputs, array& out) {
   
   int64_t upd_stride_axis = upd.strides(axis_);
   int64_t idx_stride_axis = idx.strides(axis_);
+  bool idx_unsigned = rocm::index_dtype_is_unsigned(idx.dtype());
   int64_t out_stride_axis = out.strides(axis_);
   int32_t axis_size = out.shape(axis_);
   
@@ -1355,7 +1397,8 @@ void ScatterAxis::eval_gpu(const std::vector<array>& inputs, array& out) {
         upd_strides_param, \
         idx_strides_param, \
         out_strides_param, \
-        axis_, axis_size, upd_stride_axis, idx_stride_axis, out_stride_axis)
+        axis_, axis_size, upd_stride_axis, idx_stride_axis, out_stride_axis, \
+        idx_unsigned)
   
   #define DISPATCH_CONTIGUOUS(T, IdxT, IS_SUM, NDIM) \
     if (upd_contiguous && idx_contiguous) { \

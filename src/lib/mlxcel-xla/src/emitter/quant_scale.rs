@@ -139,10 +139,7 @@ mod tests {
             let mut c = Config::llama_3_2_1b();
             c.projection_layout = layout;
             c.packed_args = true;
-            c.quantization = Some(QuantConfig {
-                bits: 4,
-                group_size: 64,
-            });
+            c.quantization = Some(QuantConfig::affine(4, 64));
             let f16_decode = emit_decode_with(&c, true, Precision::F32);
             let f16_prefill = emit_prefill_with(&c, true, Precision::F32);
             assert!(

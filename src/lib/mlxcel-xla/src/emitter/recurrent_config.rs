@@ -397,14 +397,15 @@ impl Config {
     }
 }
 
-// The HF `config.json` reader lives in `crate::hf_json` because the EOS lookup
-// and the CLI layer count need it without the `iree` feature.
+// The HF `config.json` reader lives in `mlxcel_model_spec::config` because the
+// EOS lookup and the CLI layer count need it without the `iree` feature, and the
+// MLX path reads the same module.
 
 /// A JSON number, or one of the quoted non-finite tokens
-/// [`quote_non_finite_json`] produces, or `null` for +inf.
+/// `quote_non_finite_json` (private to `mlxcel_model_spec::config::parse_hf_config_json`) produces, or `null` for +inf.
 /// A config float. Besides plain numbers this accepts the spellings HF uses
 /// for an unbounded limit: `null`, the bare `Infinity` token (quoted by
-/// [`quote_non_finite_json`] before parsing), and transformers 5's
+/// `quote_non_finite_json` (private to `mlxcel_model_spec::config::parse_hf_config_json`) before parsing), and transformers 5's
 /// `{"__float__": "Infinity"}` object.
 pub(super) fn json_f32(value: &serde_json::Value, what: &str) -> Result<f32, String> {
     if let Some(inner) = value.as_object().and_then(|object| object.get("__float__")) {
@@ -558,7 +559,6 @@ pub(super) fn mamba2_from_json(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hf_json::parse_hf_config_json;
 
     fn mamba2(n_groups: usize) -> Config {
         let text = format!(
@@ -567,15 +567,6 @@ mod tests {
             "n_groups": {n_groups}, "conv_kernel": 4, "expand": 2}}"#
         );
         Config::from_json_str(&text).expect("mamba2 parses")
-    }
-
-    #[test]
-    fn hf_config_parser_accepts_bare_infinity() {
-        let value = parse_hf_config_json(r#"{"time_step_limit": [0.0, Infinity], "n": 24}"#)
-            .expect("bare Infinity parses");
-        assert_eq!(value["n"], 24);
-        assert_eq!(value["time_step_limit"][1], "Infinity");
-        assert!(parse_hf_config_json("{not json").is_err());
     }
 
     #[test]

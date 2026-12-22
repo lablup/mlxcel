@@ -785,7 +785,7 @@ mod tests {
                     ),
                 ),
             ] {
-                assert!(graph.contains("gemma3n-qmv:kernel-v8:abi-v6:min-sm80"));
+                assert!(graph.contains("gemma3n-qmv:kernel-v8:abi-v7:min-sm80"));
                 assert!(graph.contains("hal.executable.source private @custom_qmv"));
                 for export in [
                     "gemma3n_qmv",

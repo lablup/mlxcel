@@ -913,7 +913,7 @@ pub(crate) static REGISTERED: &[&ArchFixture] = &[
 /// for a dense family plus the signature every emitted shared-core graph must
 /// carry. It registers a family in the harness WITHOUT bundling byte-exact goldens,
 /// which suits the new dense pack: their real checkpoints are large (Gemma /
-/// SmolLM3 / OLMo2), post-cutoff-heavy, or need a follow-up (OLMo3 yarn RoPE), so
+/// SmolLM3 / OLMo2 / OLMo3) or post-cutoff-heavy, so
 /// freezing real goldens would bloat the repo and pin an un-execution-proven graph.
 /// The exact op deltas are locked by the emitter's with/without-diff tests, and the
 /// execution tier (`spike/openxla/dense_arch_pack_check.py`) proves correctness on a

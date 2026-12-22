@@ -371,6 +371,12 @@ impl AdmissionNotification {
         }
     }
 
+    /// The window of the installed expanded-prompt check, for route tests.
+    #[cfg(test)]
+    pub(crate) fn expanded_context(&self) -> Option<usize> {
+        self.expanded.as_ref().map(|check| check.context)
+    }
+
     pub(crate) fn take_expanded_check(
         options: &mut ServerGenerateOptions,
     ) -> Option<ExpandedPromptAdmission> {

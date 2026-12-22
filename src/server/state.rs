@@ -264,6 +264,12 @@ impl BatchMetrics {
         );
     }
 
+    /// Mark scheduler admission as not published, as on a dedicated worker.
+    #[cfg(test)]
+    pub(crate) fn withdraw_prompt_admission_for_tests(&self) {
+        self.prompt_admission_bound.store(0, Ordering::Release);
+    }
+
     pub(crate) fn scheduler_admission_is_ready(&self) -> bool {
         self.prompt_admission_bound.load(Ordering::Acquire) != 0
     }

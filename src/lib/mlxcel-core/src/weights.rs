@@ -1188,14 +1188,8 @@ fn validate_index_shards(
         // Security: reject any shard name that is not a plain filename.
         // This prevents path traversal via entries like "../secret.safetensors"
         // or absolute paths in a malicious index.json from an untrusted model repo.
-        let shard_path = Path::new(name);
-        if shard_path.is_absolute()
-            || shard_path
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-            || name.contains('\0')
-            || shard_path.components().count() != 1
-        {
+        // The rule is shared with every other index reader (#4203).
+        if !mlxcel_model_spec::shard::is_plain_shard_name(name) {
             return Err(format!(
                 "Invalid shard filename in model.safetensors.index.json: \"{}\"\n\
                  Shard names must be plain filenames without path separators.",

@@ -492,15 +492,17 @@ impl LlavaVisionConfig {
             }
         }
         let mut text_config = object(&root, "text_config")?.clone();
-        if crate::llava_text_defaults::is_llava_text_defaults_wrapper(Some(model_type)) {
-            crate::llava_text_defaults::apply_llava_text_config_defaults(&mut text_config);
+        if mlxcel_model_spec::config_defaults::is_llava_text_defaults_wrapper(Some(model_type)) {
+            mlxcel_model_spec::config_defaults::apply_llava_text_config_defaults(&mut text_config);
         }
         let text_hidden = text_config
             .get("hidden_size")
             .and_then(Value::as_u64)
             .ok_or_else(|| {
-                if crate::llava_text_defaults::is_llava_text_defaults_wrapper(Some(model_type)) {
-                    crate::llava_text_defaults::llava_text_field_missing(
+                if mlxcel_model_spec::config_defaults::is_llava_text_defaults_wrapper(Some(
+                    model_type,
+                )) {
+                    mlxcel_model_spec::config_defaults::llava_text_field_missing(
                         "hidden_size",
                         &text_config,
                     )

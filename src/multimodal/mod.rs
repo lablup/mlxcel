@@ -85,6 +85,8 @@ pub mod vlm_prompt;
 pub mod vlm_runtime;
 #[cfg(feature = "xla-backend")]
 pub mod xla_image_prefill;
+#[cfg(feature = "xla-backend")]
+pub(crate) mod xla_vision_capacity;
 pub mod youtu_vl_prompt;
 
 #[cfg(test)]
