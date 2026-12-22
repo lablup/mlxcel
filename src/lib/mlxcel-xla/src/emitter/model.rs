@@ -40,6 +40,7 @@ use super::config::{
 };
 use super::delta::{self, DeltaConfig};
 use super::delta_model;
+use super::layer_attn::{LayerAttn, RopeTableId};
 use super::moe::{self, ExpertProj, MoeBiasW, MoeDispatch, MoeLayerW, MoeSharedW};
 use super::moe_packed::PackedProj;
 use super::rope;
@@ -311,6 +312,9 @@ struct LayerW {
     /// The KDA mixer of a Kimi-Linear linear layer (issue #3354). A layer sets at
     /// most one of `delta` / `kda`, matching its `MixerKind`.
     kda: Option<kimi::KdaMixerW>,
+    /// The `[1]` scalar a `layer_scalar` arch (Gemma 4, #4199) multiplies the
+    /// layer output by; `None` for every other family.
+    layer_scalar: Option<Val>,
 }
 
 struct MlaLayerW {
@@ -754,10 +758,13 @@ fn take_layer_weights(
     }
     let h = c.hidden;
     let inter = c.inter;
-    let kv = c.n_kv * c.head_dim;
+    // The layer's own attention shape (#4199): identical on every layer of a
+    // uniform family, per layer under a stored table.
+    let la = c.layer_attn(li);
+    let kv = la.kv_width();
     // `qd` is the attention output width (`o_proj` input). A `q_gate` arch's
     // `q_proj` is twice as wide because each head also emits its output gate.
-    let qd = c.n_q * c.head_dim;
+    let qd = c.n_q * la.head_dim;
     let q_proj_width = if c.q_gate { 2 * qd } else { qd };
     let p = |k: &str| format!("params['layers'][{}]['{}']", li, k);
     // A dense (non-gated) MLP has no gate projection (StarCoder2); a parallel-block
@@ -860,8 +867,10 @@ fn take_layer_weights(
         // o_proj maps `[n_q*head_dim]` -> `[hidden]`, so its weight is `[h, qd]`.
         let wo = take_weight(b, decls, idx, c, h, qd, p("wo"));
         let wq = take_weight(b, decls, idx, c, q_proj_width, h, p("wq"));
-        let wv = take_weight(b, decls, idx, c, kv, h, p("wv"));
-        (Some(wk), Some(wo), Some(wq), Some(wv), None)
+        // A K=V layer has no value projection: its value is the key
+        // projection (Gemma 4 full-attention layers, #4199).
+        let wv = (!la.k_eq_v).then(|| take_weight(b, decls, idx, c, kv, h, p("wv")));
+        (Some(wk), Some(wo), Some(wq), wv, None)
     };
     let (bk, bq, bv) = if has_attn && c.qkv_bias {
         let bk = take_arg(decls, idx, Ty::f32(vec![kv]), p("bk"));
@@ -879,7 +888,7 @@ fn take_layer_weights(
             let (qsz, ksz) = if c.plamo2.is_some() {
                 (vec![c.n_q, c.head_dim], vec![c.n_kv, c.head_dim])
             } else if qn.per_head {
-                (vec![c.head_dim], vec![c.head_dim])
+                (vec![la.head_dim], vec![la.head_dim])
             } else {
                 (vec![qd], vec![kv])
             };
@@ -918,6 +927,11 @@ fn take_layer_weights(
         .then(|| take_arg(decls, idx, Ty::f32(vec![inter]), p("gate_bias")));
     let up_bias =
         (has_ffn && c.mlp_bias).then(|| take_arg(decls, idx, Ty::f32(vec![inter]), p("up_bias")));
+    // The Gemma 4 layer scalar (#4199), after the biases and before the
+    // expert bank, where `weight_specs` (`weights.rs`) lists it.
+    let layer_scalar = c
+        .layer_scalar
+        .then(|| take_arg(decls, idx, Ty::f32(vec![1]), p("layer_scalar")));
     // MoE expert bank (issue #500): router, stacked experts, optional shared expert,
     // appended after the attention weights / biases / FF norms on a MoE layer, in the
     // same order `weight_specs` (`weights.rs`) lists them so the args line up.
@@ -1013,6 +1027,7 @@ fn take_layer_weights(
         delta: (c.layer_mixer(li) == super::config::MixerKind::GatedDelta)
             .then(|| delta_model::take_delta_mixer_weights(b, decls, idx, c, li)),
         kda: None,
+        layer_scalar,
     };
     plamo2::offset_layer_norms(b, c, lw)
 }
@@ -1348,7 +1363,8 @@ fn emit_consts(b: &mut Builder, c: &Config) -> Consts {
     // The rotary width (`head_dim`, or the smaller `rotary_dim` for a partial-RoPE
     // arch like StableLM). The Llama family has `rot == head_dim`, so its tables are
     // byte-identical. An attention-free config emits no table.
-    let rot = c.rotary_width();
+    let rot = c.rope_table_width(RopeTableId::Global);
+    let rot_local = c.rope_table_width(RopeTableId::Local);
     let (cos_table, sin_table) = if c.has_kv_cache() {
         let (cos, sin) = rope::rope_tables(c, seq);
         (
@@ -1363,8 +1379,8 @@ fn emit_consts(b: &mut Builder, c: &Config) -> Consts {
         Some(base) => {
             let (cl, sl) = rope::rope_tables_local(c, seq, base);
             (
-                Some(b.const_tensor_f32(&cl, vec![seq, rot])),
-                Some(b.const_tensor_f32(&sl, vec![seq, rot])),
+                Some(b.const_tensor_f32(&cl, vec![seq, rot_local])),
+                Some(b.const_tensor_f32(&sl, vec![seq, rot_local])),
             )
         }
         None => (None, None),
@@ -1501,6 +1517,26 @@ fn normalize_seq(
     }
 }
 
+/// The weightless half of [`last_axis_rms_norm`]: `x * rsqrt(mean(x^2) + eps)`
+/// over the last axis. Gemma 4's `v_norm` is exactly this (#4199).
+pub(super) fn last_axis_rms(b: &mut Builder, x: &Val, k: &Consts) -> Val {
+    let shape = x.ty.shape.clone();
+    let last = shape.len() - 1;
+    let d = shape[last];
+    let lead: Vec<usize> = (0..last).collect();
+    let df = b.const_f32(d as f32);
+    let sq = b.multiply(x, x);
+    let ssum = b.reduce_add(&sq, last, &k.zero); // [..lead..]
+    let red_shape = ssum.ty.shape.clone();
+    let dfb = b.broadcast(&df, &[], red_shape.clone());
+    let mean = b.divide(&ssum, &dfb);
+    let epsb = b.broadcast(&k.eps, &[], red_shape);
+    let meps = b.add(&mean, &epsb);
+    let r = b.rsqrt(&meps);
+    let rb = b.broadcast(&r, &lead, shape);
+    b.multiply(x, &rb)
+}
+
 /// RMSNorm over the LAST axis of `x` (any rank), with `w` broadcast over that axis
 /// and the optional Gemma `(1+w)` offset. The one helper serves both q/k-norm
 /// flavors: per-head norm passes the head-shaped tensor `[.., heads, d]` (reduce
@@ -1517,18 +1553,7 @@ pub(super) fn last_axis_rms_norm(
     let shape = x.ty.shape.clone();
     let last = shape.len() - 1;
     let d = shape[last];
-    let lead: Vec<usize> = (0..last).collect();
-    let df = b.const_f32(d as f32);
-    let sq = b.multiply(x, x);
-    let ssum = b.reduce_add(&sq, last, &k.zero); // [..lead..]
-    let red_shape = ssum.ty.shape.clone();
-    let dfb = b.broadcast(&df, &[], red_shape.clone());
-    let mean = b.divide(&ssum, &dfb);
-    let epsb = b.broadcast(&k.eps, &[], red_shape);
-    let meps = b.add(&mean, &epsb);
-    let r = b.rsqrt(&meps);
-    let rb = b.broadcast(&r, &lead, shape.clone());
-    let xr = b.multiply(x, &rb);
+    let xr = last_axis_rms(b, x, k);
     let wv = if one_plus {
         gemma_norm_w(b, w, k, d)
     } else {
@@ -1955,9 +1980,17 @@ fn pick_rope<'a>(
 /// The rotation convention (half-split / interleaved) comes from `c` (issue #498).
 /// For a full-rope, half-split arch (Llama family) this emits the exact op sequence
 /// the path inlined, byte-identical.
-fn apply_rope(b: &mut Builder, c: &Config, x: &Val, cos: &Val, sin: &Val, heads: usize) -> Val {
-    let d = c.head_dim;
-    let rd = c.rotary_width();
+fn apply_rope(
+    b: &mut Builder,
+    c: &Config,
+    la: &LayerAttn,
+    x: &Val,
+    cos: &Val,
+    sin: &Val,
+    heads: usize,
+) -> Val {
+    let d = la.head_dim;
+    let rd = la.rotary_width;
     if rd == d {
         return rotate(b, c, x, cos, sin, heads, rd);
     }
@@ -2227,12 +2260,16 @@ impl AttnLayout {
         &self,
         b: &mut Builder,
         c: &Config,
+        la: &LayerAttn,
         hn: &Val,
         lw: &LayerW,
         bv: &Option<Val>,
     ) -> (Val, Val, Val, Option<Val>) {
-        let d = c.head_dim;
-        let (nq, nkv) = (c.n_q, c.n_kv);
+        let d = la.head_dim;
+        let (nq, nkv) = (c.n_q, la.n_kv);
+        if la.k_eq_v {
+            return self.project_qk_shared_value(b, c, la, hn, lw);
+        }
         match self {
             AttnLayout::Single { .. } => {
                 if c.q_gate {
@@ -2280,23 +2317,60 @@ impl AttnLayout {
                     (q, kk, vv, None)
                 }
             }
-            AttnLayout::Ragged { bsz, .. } => self.project_qkv_seq(b, c, hn, lw, bv, *bsz),
-            AttnLayout::Prefill { lp, .. } => self.project_qkv_seq(b, c, hn, lw, bv, *lp),
+            AttnLayout::Ragged { bsz, .. } => self.project_qkv_seq(b, c, la, hn, lw, bv, *bsz),
+            AttnLayout::Prefill { lp, .. } => self.project_qkv_seq(b, c, la, hn, lw, bv, *lp),
         }
     }
 
+    /// The projection of a K=V layer (Gemma 4 full-attention layers, #4199):
+    /// q and k as usual, and the value is the raw key projection, taken
+    /// before the key is normalized and rotated. Such a layer has no
+    /// `v_proj`, no LoRA and no output gate.
+    fn project_qk_shared_value(
+        &self,
+        b: &mut Builder,
+        c: &Config,
+        la: &LayerAttn,
+        hn: &Val,
+        lw: &LayerW,
+    ) -> (Val, Val, Val, Option<Val>) {
+        let d = la.head_dim;
+        let (nq, nkv) = (c.n_q, la.n_kv);
+        let wq = lw.wq.as_ref().expect("ordinary q projection");
+        let wk = lw.wk.as_ref().expect("ordinary k projection");
+        let rows = match self {
+            AttnLayout::Single { .. } => None,
+            AttnLayout::Ragged { bsz, .. } => Some(*bsz),
+            AttnLayout::Prefill { lp, .. } => Some(*lp),
+        };
+        let q = self.linear(b, hn, wq);
+        let q = self.add_bias(b, q, lw.bq.as_ref());
+        let kk = self.linear(b, hn, wk);
+        let kk = self.add_bias(b, kk, lw.bk.as_ref());
+        let (q_shape, k_shape) = match rows {
+            None => (vec![nq, d], vec![nkv, d]),
+            Some(n) => (vec![n, nq, d], vec![n, nkv, d]),
+        };
+        let q = b.reshape(&q, q_shape);
+        let kk = b.reshape(&kk, k_shape);
+        let vv = kk.clone();
+        (q, kk, vv, None)
+    }
+
     /// The `[N, ...]` (seq) q/k/v projection shared by ragged decode and prefill.
+    #[allow(clippy::too_many_arguments)]
     fn project_qkv_seq(
         &self,
         b: &mut Builder,
         c: &Config,
+        la: &LayerAttn,
         hn: &Val,
         lw: &LayerW,
         bv: &Option<Val>,
         n: usize,
     ) -> (Val, Val, Val, Option<Val>) {
-        let d = c.head_dim;
-        let (nq, nkv) = (c.n_q, c.n_kv);
+        let d = la.head_dim;
+        let (nq, nkv) = (c.n_q, la.n_kv);
         if c.q_gate {
             // [n, nq*2d] -> [n, nq, 2d] -> query and gate [n, nq, d].
             let wq = lw.wq.as_ref().expect("ordinary q projection");
@@ -2397,7 +2471,8 @@ impl AttnLayout {
     /// layer and the global table on a full layer; single-RoPE configs always use
     /// the global table (byte-identical to before). `li` is unused for the latter.
     fn rope_qk(&self, b: &mut Builder, c: &Config, li: usize, q: &Val, kk: &Val) -> (Val, Val) {
-        let (nq, nkv) = (c.n_q, c.n_kv);
+        let la = &c.layer_attn(li);
+        let (nq, nkv) = (c.n_q, la.n_kv);
         let local = c.local_rope_layer(li);
         match self {
             AttnLayout::Single {
@@ -2408,8 +2483,8 @@ impl AttnLayout {
                 ..
             } => {
                 let (cos, sin) = pick_rope(local, cos, sin, cos_local, sin_local);
-                let q = apply_rope(b, c, q, cos, sin, nq);
-                let kk = apply_rope(b, c, kk, cos, sin, nkv);
+                let q = apply_rope(b, c, la, q, cos, sin, nq);
+                let kk = apply_rope(b, c, la, kk, cos, sin, nkv);
                 (q, kk)
             }
             AttnLayout::Ragged {
@@ -2421,8 +2496,8 @@ impl AttnLayout {
                 ..
             } => {
                 let (cos, sin) = pick_rope(local, cos, sin, cos_local, sin_local);
-                let q = apply_rope_seq(b, c, q, cos, sin, *bsz, nq);
-                let kk = apply_rope_seq(b, c, kk, cos, sin, *bsz, nkv);
+                let q = apply_rope_seq(b, c, la, q, cos, sin, *bsz, nq);
+                let kk = apply_rope_seq(b, c, la, kk, cos, sin, *bsz, nkv);
                 (q, kk)
             }
             AttnLayout::Prefill {
@@ -2434,8 +2509,8 @@ impl AttnLayout {
                 ..
             } => {
                 let (cos, sin) = pick_rope(local, cos, sin, cos_local, sin_local);
-                let q = apply_rope_seq(b, c, q, cos, sin, *lp, nq);
-                let kk = apply_rope_seq(b, c, kk, cos, sin, *lp, nkv);
+                let q = apply_rope_seq(b, c, la, q, cos, sin, *lp, nq);
+                let kk = apply_rope_seq(b, c, la, kk, cos, sin, *lp, nkv);
                 (q, kk)
             }
         }
@@ -2456,34 +2531,40 @@ impl AttnLayout {
         kcache: &mut Val,
         vcache: &mut Val,
     ) -> (Val, Val) {
+        // The layer's `(heads, width)` slice of a cache row and its own head
+        // layout (#4199). A uniform family's slice is the whole `[n_kv,
+        // head_dim]` row, so `(ch, cw) == (nkv, d)` and the reshapes below
+        // are the ones it always emitted.
+        let la = c.layer_attn(li);
+        let (ch, cw) = c.kv_row_dims(li);
         let li = c
             .attn_layer_index(li)
             .expect("attention layer has a KV row");
-        let d = c.head_dim;
-        let nkv = c.n_kv;
+        let d = la.head_dim;
+        let nkv = la.n_kv;
         let seq = c.context_capacity;
         match self {
             AttnLayout::Single { cache_len, .. } => {
                 // Issue #2886: the cache global is stored in the contraction
                 // precision, so only the new row is narrowed here instead of
                 // IREE converting the whole slab on every read.
-                let k_upd = b.reshape(kk, vec![1, 1, nkv, d]);
+                let k_upd = b.reshape(kk, vec![1, 1, ch, cw]);
                 let k_upd = narrow_cache_row(b, k_upd);
                 *kcache = b.dynamic_update_slice(
                     &*kcache,
                     &k_upd,
                     &[&k.layer_idx[li], cache_len, &k.c0, &k.c0],
                 );
-                let v_upd = b.reshape(vv, vec![1, 1, nkv, d]);
+                let v_upd = b.reshape(vv, vec![1, 1, ch, cw]);
                 let v_upd = narrow_cache_row(b, v_upd);
                 *vcache = b.dynamic_update_slice(
                     &*vcache,
                     &v_upd,
                     &[&k.layer_idx[li], cache_len, &k.c0, &k.c0],
                 );
-                let kl = b.slice(&*kcache, &[(li, li + 1), (0, seq), (0, nkv), (0, d)]);
+                let kl = b.slice(&*kcache, &[(li, li + 1), (0, seq), (0, ch), (0, cw)]);
                 let kl = b.reshape(&kl, vec![seq, nkv, d]);
-                let vl = b.slice(&*vcache, &[(li, li + 1), (0, seq), (0, nkv), (0, d)]);
+                let vl = b.slice(&*vcache, &[(li, li + 1), (0, seq), (0, ch), (0, cw)]);
                 let vl = b.reshape(&vl, vec![seq, nkv, d]);
                 (kl, vl)
             }
@@ -2498,14 +2579,14 @@ impl AttnLayout {
                     let pos_r = b.slice(pos, &[(r, r + 1)]);
                     let pos_r = b.reshape(&pos_r, vec![]);
                     let kk_r = b.slice(kk, &[(r, r + 1), (0, nkv), (0, d)]);
-                    let kk_upd = b.reshape(&kk_r, vec![1, 1, 1, nkv, d]);
+                    let kk_upd = b.reshape(&kk_r, vec![1, 1, 1, ch, cw]);
                     *kcache = b.dynamic_update_slice(
                         &*kcache,
                         &kk_upd,
                         &[&row_idx[r], &k.layer_idx[li], &pos_r, &k.c0, &k.c0],
                     );
                     let vv_r = b.slice(vv, &[(r, r + 1), (0, nkv), (0, d)]);
-                    let vv_upd = b.reshape(&vv_r, vec![1, 1, 1, nkv, d]);
+                    let vv_upd = b.reshape(&vv_r, vec![1, 1, 1, ch, cw]);
                     *vcache = b.dynamic_update_slice(
                         &*vcache,
                         &vv_upd,
@@ -2514,24 +2595,24 @@ impl AttnLayout {
                 }
                 let kl = b.slice(
                     &*kcache,
-                    &[(0, *bsz), (li, li + 1), (0, seq), (0, nkv), (0, d)],
+                    &[(0, *bsz), (li, li + 1), (0, seq), (0, ch), (0, cw)],
                 );
                 let kl = b.reshape(&kl, vec![*bsz, seq, nkv, d]);
                 let vl = b.slice(
                     &*vcache,
-                    &[(0, *bsz), (li, li + 1), (0, seq), (0, nkv), (0, d)],
+                    &[(0, *bsz), (li, li + 1), (0, seq), (0, ch), (0, cw)],
                 );
                 let vl = b.reshape(&vl, vec![*bsz, seq, nkv, d]);
                 (kl, vl)
             }
             AttnLayout::Prefill { lp, .. } => {
-                let k_upd = b.reshape(kk, vec![1, *lp, nkv, d]);
+                let k_upd = b.reshape(kk, vec![1, *lp, ch, cw]);
                 *kcache = b.dynamic_update_slice(
                     &*kcache,
                     &k_upd,
                     &[&k.layer_idx[li], &k.c0, &k.c0, &k.c0],
                 );
-                let v_upd = b.reshape(vv, vec![1, *lp, nkv, d]);
+                let v_upd = b.reshape(vv, vec![1, *lp, ch, cw]);
                 *vcache = b.dynamic_update_slice(
                     &*vcache,
                     &v_upd,
@@ -2544,9 +2625,10 @@ impl AttnLayout {
 
     /// The GQA scores `dot_general` in this kind's score shape (single / ragged
     /// reshape to `[.., nq, S]`; prefill keeps `[nkv, Lp, g, Lp]`), pre-scale.
-    fn raw_scores(&self, b: &mut Builder, c: &Config, q: &Val, kslab: &Val) -> Val {
-        let d = c.head_dim;
-        let (nq, nkv, g) = (c.n_q, c.n_kv, c.group());
+    fn raw_scores(&self, b: &mut Builder, c: &Config, li: usize, q: &Val, kslab: &Val) -> Val {
+        let la = c.layer_attn(li);
+        let d = la.head_dim;
+        let (nq, nkv, g) = (c.n_q, la.n_kv, c.layer_group(li));
         let seq = c.context_capacity;
         match self {
             AttnLayout::Single { .. } => {
@@ -2580,7 +2662,7 @@ impl AttnLayout {
     /// causal `mask` (same handle, so the emitted op is byte-identical for them).
     /// See [`layer_mask`].
     fn add_mask(&self, b: &mut Builder, c: &Config, li: usize, scores: &Val) -> Val {
-        let (nq, nkv, g) = (c.n_q, c.n_kv, c.group());
+        let (nq, nkv, g) = (c.n_q, c.layer_attn(li).n_kv, c.layer_group(li));
         let seq = c.context_capacity;
         match self {
             AttnLayout::Single {
@@ -2637,9 +2719,10 @@ impl AttnLayout {
     }
 
     /// The attention-weighted V context in `[.., nq*d]`, ready for o_proj.
-    fn context(&self, b: &mut Builder, c: &Config, attn: &Val, vslab: &Val) -> Val {
-        let d = c.head_dim;
-        let (nq, nkv, g) = (c.n_q, c.n_kv, c.group());
+    fn context(&self, b: &mut Builder, c: &Config, li: usize, attn: &Val, vslab: &Val) -> Val {
+        let la = c.layer_attn(li);
+        let d = la.head_dim;
+        let (nq, nkv, g) = (c.n_q, la.n_kv, c.layer_group(li));
         let seq = c.context_capacity;
         match self {
             AttnLayout::Single { .. } => {
@@ -3452,7 +3535,15 @@ fn emit_attention(
     // project `W_v x` without its bias, scale it, then add `b_v`.
     let value_in = c.falcon_h1.as_ref().map_or(1.0, |f| f.mlx_gaps.value_in);
     let v_bias = if value_in == 1.0 { lw.bv.clone() } else { None };
-    let (q, kk, vv, q_gate) = layout.project_qkv(b, c, &attn_in, lw, &v_bias);
+    let la = c.layer_attn(li);
+    let (q, kk, vv, q_gate) = layout.project_qkv(b, c, &la, &attn_in, lw, &v_bias);
+    // Gemma 4 `v_norm` (#4199): a weightless RMSNorm over each value head,
+    // applied to what the cache stores.
+    let vv = if c.value_norm {
+        last_axis_rms(b, &vv, k)
+    } else {
+        vv
+    };
     let kk = c
         .falcon_h1
         .as_ref()
@@ -3484,11 +3575,11 @@ fn emit_attention(
         (q, kk)
     };
     let (kslab, vslab) = layout.write_read_kv(b, k, c, li, &kk, &vv, kcache, vcache);
-    let scores = layout.raw_scores(b, c, &q, &kslab);
+    let scores = layout.raw_scores(b, c, li, &q, &kslab);
     let scores = apply_scale_and_softcap(b, c, k, scores);
     let scores = layout.add_mask(b, c, li, &scores);
     let attn = attention_probs(b, c, k, layout, &scores, lw.sinks.as_ref());
-    let o = layout.context(b, c, &attn, &vslab);
+    let o = layout.context(b, c, li, &attn, &vslab);
     // Qwen3-Next / Qwen3.5 output gate: multiply the attention output by
     // `sigmoid(gate)` before `o_proj` (issue #3353).
     let o = match &q_gate {
@@ -3618,7 +3709,17 @@ fn emit_transformer_layer(
         let hn2 = mlp_pre_norm(b, c, k, layout, &x1, lw);
         let down = emit_ffn_body(b, c, k, layout, &hn2, lw, li);
         let down = scale_residual(b, c, down);
-        b.add(&x1, &down)
+        let out = b.add(&x1, &down);
+        // Gemma 4 multiplies the whole layer output, residual included, by
+        // its learned scalar (#4199).
+        match &lw.layer_scalar {
+            Some(scalar) => {
+                let scalar = b.reshape(scalar, vec![]);
+                let scalar = b.broadcast(&scalar, &[], out.ty.shape.clone());
+                b.multiply(&out, &scalar)
+            }
+            None => out,
+        }
     }
 }
 
@@ -3789,7 +3890,8 @@ fn emit_decode_impl(
     let seq = c.context_capacity;
     // RoPE cos/sin vectors span the rotary width (`head_dim` for a full-rope arch,
     // the smaller `rotary_dim` for partial RoPE; equal for the Llama family).
-    let rot = c.rotary_width();
+    let rot = c.rope_table_width(RopeTableId::Global);
+    let rot_local = c.rope_table_width(RopeTableId::Local);
 
     // --- head: embed gather, rope vectors, decode key mask ---
     let emb_row = b.dynamic_slice(&a.embed, &[&a.token, &k.c0], vec![1, h]);
@@ -3817,10 +3919,10 @@ fn emit_decode_impl(
         // Dual-RoPE (Gemma3 / OLMo3): the local-base [rot] vectors for the sliding layers.
         let (cos_local, sin_local) = match (&k.cos_local, &k.sin_local) {
             (Some(ct), Some(st)) => {
-                let cr = b.dynamic_slice(ct, &[&a.pos, &k.c0], vec![1, rot]);
-                let cl = b.reshape(&cr, vec![rot]);
-                let sr = b.dynamic_slice(st, &[&a.pos, &k.c0], vec![1, rot]);
-                let sl = b.reshape(&sr, vec![rot]);
+                let cr = b.dynamic_slice(ct, &[&a.pos, &k.c0], vec![1, rot_local]);
+                let cl = b.reshape(&cr, vec![rot_local]);
+                let sr = b.dynamic_slice(st, &[&a.pos, &k.c0], vec![1, rot_local]);
+                let sl = b.reshape(&sr, vec![rot_local]);
                 (Some(cl), Some(sl))
             }
             _ => (None, None),
@@ -4092,6 +4194,15 @@ pub fn emit_decode_batched_with(
     precision: Precision,
 ) -> Result<String, String> {
     c.reject_recurrent("uniform batched decode")?;
+    // This superseded graph inlines its own attention with one head shape
+    // for every layer; the serve path decodes through the ragged graph.
+    if c.layer_attn_table.is_some() {
+        return Err(
+            "the OpenXLA uniform batched decode graph does not support per-layer \
+             attention shapes (Gemma 4); use the ragged decode graph"
+                .to_string(),
+        );
+    }
     if c.attn_sinks {
         return Err(
             "uniform batched decode keeps its own attention, which has no \
@@ -4874,17 +4985,19 @@ fn rms_norm_seq(b: &mut Builder, x: &Val, w: &Val, k: &Consts, lp: usize, hidden
 /// both graph kinds (they differ only in the row count). Full or partial RoPE,
 /// half-split or interleaved, per `c`. Byte-identical to the inlined half-split for
 /// the Llama family.
+#[allow(clippy::too_many_arguments)]
 fn apply_rope_seq(
     b: &mut Builder,
     c: &Config,
+    la: &LayerAttn,
     x: &Val,
     cos: &Val,
     sin: &Val,
     n: usize,
     heads: usize,
 ) -> Val {
-    let d = c.head_dim;
-    let rd = c.rotary_width();
+    let d = la.head_dim;
+    let rd = la.rotary_width;
     if rd == d {
         return rotate_seq(b, c, x, cos, sin, n, heads, rd);
     }

@@ -203,6 +203,7 @@ pub(super) fn take_layer_weights(
         rwkv7: None,
         delta: None,
         kda: delta_w,
+        layer_scalar: None,
     }
 }
 

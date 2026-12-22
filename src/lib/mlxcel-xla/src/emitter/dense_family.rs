@@ -31,6 +31,7 @@
 
 use super::config::{NormStyle, QkNorm, WeightScheme};
 use super::dense_family_readers as readers;
+use super::layer_attn::LayerAttn;
 use mlxcel_model_spec::dense_family as spec;
 use serde_json::Value;
 
@@ -177,6 +178,17 @@ pub(super) struct DenseSettings {
     pub residual_multiplier: Option<f32>,
     pub logit_mul: Option<f32>,
     pub logit_div: Option<f32>,
+    /// Scale the input embeddings by `sqrt(hidden)`.
+    pub embed_scale: bool,
+    /// GeGLU (`gelu_pytorch_tanh`) gated MLP instead of SwiGLU.
+    pub mlp_geglu: bool,
+    pub final_logit_softcap: Option<f32>,
+    /// The plain RoPE base of the layers on the local table.
+    pub rope_local_base: Option<f64>,
+    /// The per-layer attention table of a heterogeneous family (#4199).
+    pub layer_attn_table: Option<Vec<LayerAttn>>,
+    pub value_norm: bool,
+    pub layer_scalar: bool,
 }
 
 const ATTENTION_BIAS: Switch = Switch::Keys {
@@ -363,6 +375,16 @@ pub(super) static FAMILIES: &[DenseFamily] = &[
         reader: None,
         ..LLAMA
     },
+    // Gemma 4 text decoder (#4199): sandwich blocks whose attention shape
+    // differs per layer; the reader builds the per-layer table.
+    DenseFamily {
+        model_types: &["gemma4_text", "gemma4_unified_text"],
+        label: "Gemma 4",
+        facts: &spec::GEMMA4,
+        qk_norm: Switch::On,
+        reader: Some(super::gemma4_config::gemma4),
+        ..LLAMA
+    },
 ];
 
 const USE_BIAS: Switch = Switch::Keys {
@@ -480,6 +502,13 @@ impl DenseFamily {
             residual_multiplier: None,
             logit_mul: None,
             logit_div: None,
+            embed_scale: false,
+            mlp_geglu: false,
+            final_logit_softcap: None,
+            rope_local_base: None,
+            layer_attn_table: None,
+            value_norm: false,
+            layer_scalar: false,
         };
         if let Some(reader) = self.reader {
             reader(input, &mut settings)?;

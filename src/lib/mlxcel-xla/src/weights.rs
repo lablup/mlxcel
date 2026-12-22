@@ -789,11 +789,15 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
                 phi4_base_projection(cfg, format!("{p}{}", s.q_proj)),
                 quant,
             );
-            push_proj(
-                &mut out,
-                phi4_base_projection(cfg, format!("{p}{}", s.v_proj)),
-                quant,
-            );
+            // A K=V layer (Gemma 4 full attention, #4199) has no `v_proj`:
+            // the emitter takes none (`take_layer_weights`).
+            if !cfg.layer_attn(i).k_eq_v {
+                push_proj(
+                    &mut out,
+                    phi4_base_projection(cfg, format!("{p}{}", s.v_proj)),
+                    quant,
+                );
+            }
         }
         // q/k/v projection biases (k, q, v order).
         if has_attn && cfg.qkv_bias {
@@ -906,6 +910,10 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
                     )
                 }));
             }
+        }
+        // The Gemma 4 `[1]` layer scalar (#4199), after the biases.
+        if cfg.layer_scalar {
+            out.push(WeightSpec::Whole(format!("{p}layer_scalar")));
         }
         // MoE expert bank (issue #500), last in the layer: the router, the stacked
         // mlx-lm `switch_mlp` gate/up/down, then the optional shared expert (and its
@@ -2499,6 +2507,10 @@ mod tests {
             ),
             ("olmo", include_str!("../assets/olmo/config.json").into()),
             ("glm4", include_str!("../assets/glm4/config.json").into()),
+            (
+                "gemma4",
+                include_str!("../assets/gemma4/config.json").into(),
+            ),
         ];
         for (family, json) in &families {
             let base = Config::from_json_str(json)

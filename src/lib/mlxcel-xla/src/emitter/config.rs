@@ -96,6 +96,12 @@ pub enum RopeScaling {
         amplitude: f64,
         short: Option<LongRopeShort>,
     },
+    /// Proportional partial RoPE (Gemma 4 full-attention layers, mlx-lm
+    /// `ProportionalRoPE`, #4199). The table spans the whole head: pair `i`
+    /// below `floor(partial_rotary_factor * head_dim / 2)` rotates at
+    /// `theta^-(2i / head_dim)`, and every later pair has zero frequency, so
+    /// it passes through.
+    Proportional { partial_rotary_factor: f64 },
 }
 
 /// The short LongRoPE table and the context it covers (#4195).
@@ -994,6 +1000,18 @@ pub struct Config {
     /// The RG-LRU mixer parameters of a RecurrentGemma config (issue #3356);
     /// `None` for every other family.
     pub rglru: Option<super::recurrent_gemma_config::RgLruConfig>,
+    /// The per-layer attention table of a family whose layers differ in head
+    /// size, KV-head count, value projection or RoPE table (Gemma 4, #4199).
+    /// `None` for every uniform family, whose rows
+    /// [`Config::layer_attn`] builds from the global fields above, so their
+    /// graphs are byte-identical. Read through [`Config::layer_attn`].
+    pub layer_attn_table: Option<Vec<super::layer_attn::LayerAttn>>,
+    /// Normalize each value head with a weightless RMSNorm before it is
+    /// cached (Gemma 4 `v_norm`). `false` caches the projected value as is.
+    pub value_norm: bool,
+    /// Each layer multiplies its output (residual included) by a learned
+    /// `[1]` scalar (Gemma 4 `layer_scalar`). `false` emits no scalar.
+    pub layer_scalar: bool,
     /// LFM2's gated short-conv mixer (issue #4200); `Some` exactly when some
     /// layer is [`MixerKind::ShortConv`]. Its conv tail is the only threaded
     /// state tensor.
@@ -1113,6 +1131,9 @@ impl Config {
             attn_sinks: false,
             layer_mixers: vec![MixerKind::Attention; 16],
             rglru: None,
+            layer_attn_table: None,
+            value_norm: false,
+            layer_scalar: false,
             short_conv: None,
         }
     }
@@ -1185,11 +1206,16 @@ impl Config {
         } else {
             None
         };
+        // Gemma 4 (`gemma4`, and the 12B `gemma4_unified`) nests its text
+        // decoder in `text_config`; the vision and audio towers are not read
+        // (#4199).
+        let is_gemma4_wrapper = super::gemma4_config::is_wrapper(wrapper_model_type, &root);
         let v = if matches!(
             wrapper_model_type,
             Some("llava" | "llava_next" | "molmo2" | "qwen3_vl")
         ) || is_gemma3_vlm_wrapper
             || is_qwen3_5_vlm_wrapper
+            || is_gemma4_wrapper
         {
             let mut text = root
                 .get("text_config")
@@ -1512,6 +1538,11 @@ impl Config {
         let mut fused_gate_up = false;
         let mut attn_sinks = false;
         let mut mla: Option<MlaConfig> = None;
+        // The per-layer attention table and block extras of a heterogeneous
+        // family (Gemma 4, #4199); set only through a dense family row.
+        let mut layer_attn_table = None;
+        let mut value_norm = false;
+        let mut layer_scalar = false;
 
         // Read a Gemma family's soft-caps + query scale (shared by gemma2 / gemma3).
         // Gemma3's soft-caps are null, so this yields `None` there.
@@ -1561,6 +1592,13 @@ impl Config {
             residual_multiplier = settings.residual_multiplier;
             logit_mul = settings.logit_mul;
             logit_div = settings.logit_div;
+            embed_scale = settings.embed_scale;
+            mlp_geglu = settings.mlp_geglu;
+            final_logit_softcap = settings.final_logit_softcap;
+            rope_local_base = settings.rope_local_base;
+            layer_attn_table = settings.layer_attn_table;
+            value_norm = settings.value_norm;
+            layer_scalar = settings.layer_scalar;
         }
 
         match model_type {
@@ -2212,7 +2250,7 @@ impl Config {
             intermediate
         };
 
-        Ok(Config {
+        let config = Config {
             context_capacity: crate::DEFAULT_CONTEXT_CAPACITY,
             hidden,
             inter: intermediate,
@@ -2280,8 +2318,13 @@ impl Config {
             attn_sinks,
             layer_mixers: vec![MixerKind::Attention; n_layers],
             rglru: None,
+            layer_attn_table,
+            value_norm,
+            layer_scalar,
             short_conv: None,
-        })
+        };
+        config.validate_layer_attn()?;
+        Ok(config)
     }
 
     /// Read and parse a model's `config.json` from its directory.
@@ -2347,6 +2390,9 @@ impl Config {
             && self.ssm.is_none()
             && self.rglru.is_none()
             && self.delta.is_none()
+            // A per-layer table (#4199) has K=V layers with no value
+            // projection, which the fused q/k/v dispatch does not cover.
+            && self.layer_attn_table.is_none()
             && self.short_conv.is_none()
     }
 
@@ -2417,12 +2463,21 @@ impl Config {
     /// Number of logical cache heads. MLA owns one compressed latent row per
     /// token; ordinary attention retains the checkpoint's KV-head count.
     pub fn cache_heads(&self) -> usize {
-        if self.mla.is_some() { 1 } else { self.n_kv }
+        if self.mla.is_some() || self.layer_attn_table.is_some() {
+            1
+        } else {
+            self.n_kv
+        }
     }
 
     /// Elements in each logical cache row. MLA packs
     /// `[kv_lora_rank, qk_rope_head_dim]`; ordinary attention stores one head.
+    /// A per-layer table (#4199) stores the widest layer's flattened
+    /// `n_kv * head_dim`, of which each layer uses its own prefix.
     pub fn cache_dim(&self) -> usize {
+        if let Some(width) = self.table_cache_width() {
+            return width;
+        }
         self.mla.map_or(self.head_dim, MlaConfig::cache_dim)
     }
 
@@ -2457,6 +2512,12 @@ impl Config {
     /// global; OLMo3 period 4; Cohere2 period `sliding_window_pattern`). A
     /// non-windowed config has no local layer, so its emitted graphs are unchanged.
     pub fn is_sliding_layer(&self, li: usize) -> bool {
+        // A per-layer table (#4199) states each layer's kind outright.
+        if let Some(table) = &self.layer_attn_table {
+            return table
+                .get(li)
+                .is_some_and(|row| row.kind == super::layer_attn::AttnKind::Sliding);
+        }
         if let Some(plamo2) = &self.plamo2 {
             return self.sliding_window.is_some() && !plamo2.full_attention.contains(&li);
         }
@@ -2473,6 +2534,9 @@ impl Config {
     /// config carries a NoPE mask (SmolLM3) that clears it, or the arch rotates only
     /// its sliding (local) layers (Cohere2 NoPE on its full-attention layers).
     pub fn layer_uses_rope(&self, li: usize) -> bool {
+        if let Some(table) = &self.layer_attn_table {
+            return table.get(li).is_some_and(|row| row.rope.is_some());
+        }
         let masked = self
             .use_rope_layers
             .as_ref()
@@ -2490,6 +2554,11 @@ impl Config {
     /// has a distinct one (Gemma3 / OLMo3). `None` means every layer shares the
     /// single global `rope` table.
     pub fn local_rope_layer(&self, li: usize) -> bool {
+        if let Some(table) = &self.layer_attn_table {
+            return table
+                .get(li)
+                .is_some_and(|row| row.rope == Some(super::layer_attn::RopeTableId::Local));
+        }
         self.rope_local_base.is_some() && self.is_sliding_layer(li)
     }
 

@@ -480,6 +480,7 @@ pub(super) fn take_ssm_layer_weights(
         rwkv7: None,
         delta: None,
         kda: None,
+        layer_scalar: None,
     }
 }
 
