@@ -200,6 +200,10 @@ fn qwen3_5_moe_wrapper_reads_the_text_hybrid_without_a_dense_width() {
     let m = c.moe.as_ref().expect("qwen3_5_moe is MoE");
     assert_eq!(m.scoring, MoeScoring::Softmax);
     assert_eq!(m.shared.map(|s| s.gated), Some(true));
+    assert!(
+        m.norm_topk_prob,
+        "qwen3_5_moe configs omit norm_topk_prob and renormalize the top-k weights"
+    );
     assert_eq!(c.weight_scheme, super::config::WeightScheme::Qwen35);
     assert_eq!(
         c.inter, 6,

@@ -251,7 +251,10 @@ pub(super) fn from_json(
             n_experts,
             top_k,
             intermediate: expert_inter,
-            norm_topk_prob: boolean("norm_topk_prob", false)?,
+            // Qwen3.5-MoE configs omit the field and renormalize the top-k
+            // weights (MLX `qwen3_5.rs` defaults it to true); Qwen3-Next
+            // defaults to false, as MLX `qwen3_next.rs` does.
+            norm_topk_prob: boolean("norm_topk_prob", flavor == Flavor::Qwen35)?,
             routed_scaling_factor: 1.0,
             scoring: MoeScoring::Softmax,
             expert_act: ExpertAct::SwiGlu,
