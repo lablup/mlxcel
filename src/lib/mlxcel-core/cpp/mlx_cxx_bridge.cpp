@@ -7,6 +7,7 @@
 #include "../../mlxcelverse/kernels/mla_absorbed_decode.h"
 #include "../../mlxcelverse/kernels/inkling2_kernels.h"
 #include "../../mlxcelverse/kernels/row_invariant_matvec.h"
+#include "../../mlxcelverse/kernels/row_invariant_qmv.h"
 #include "../../mlxcelverse/kernels/gemv_rows.h"
 
 #include "mlx/primitives.h"
@@ -2294,6 +2295,21 @@ std::unique_ptr<MlxArray> row_invariant_matvec(
     int32_t output_dtype) {
     return std::make_unique<MlxArray>(
         mlxcel::turbo::row_invariant_matvec(x.inner, w.inner, to_dtype(output_dtype)));
+}
+
+bool row_invariant_qmv_available() {
+    return mlxcel::turbo::row_invariant_qmv_available();
+}
+
+std::unique_ptr<MlxArray> row_invariant_qmv(
+    const MlxArray& x,
+    const MlxArray& w,
+    const MlxArray& scales,
+    const MlxArray& biases,
+    int32_t group_size,
+    int32_t bits) {
+    return std::make_unique<MlxArray>(mlxcel::turbo::row_invariant_qmv(
+        x.inner, w.inner, scales.inner, biases.inner, group_size, bits));
 }
 
 bool gemv_rows_available() {

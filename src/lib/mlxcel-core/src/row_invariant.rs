@@ -242,6 +242,78 @@ pub fn linear_whole_block(layer: &UnifiedLinear, x: &MlxArray) -> UniquePtr<MlxA
     }
 }
 
+/// Whether [`quantized`] can run here: Metal, on GPU generation 15 or later.
+/// Read once per process (the device does not change).
+pub fn quantized_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(ffi::row_invariant_qmv_available)
+}
+
+/// Rows one row-invariant quantized product takes; [`quantized`] splits a
+/// taller block into products of at most this many rows.
+pub const QUANTIZED_MAX_ROWS: i32 = 16;
+
+/// `x [.., K]` through the affine quantized projection `layer` with a
+/// row-invariant kernel (issue #4185): row r of the result equals the
+/// one-row product of row r bit for bit for any row count, and a block of up
+/// to [`QUANTIZED_MAX_ROWS`] rows costs about one row's product (taller
+/// blocks run as such chunks, which changes no bit). `None` when the layer is
+/// not a plain affine quantized projection this kernel takes (dense, a bias,
+/// a runtime LoRA, a global scale, scales in another dtype than `x`) or the
+/// kernel is not [`quantized_available`]; the caller keeps its own route.
+///
+/// Both sides of an exactness contract (the verify block and the decode
+/// steps it stands for) must route here; mixing it with MLX's own product
+/// is not row-invariant.
+///
+/// Used by: `models::muse_glimmer_numerics::verify_rows::forward_in_row_chunks`.
+pub fn quantized(layer: &UnifiedLinear, x: &MlxArray) -> Option<UniquePtr<MlxArray>> {
+    let UnifiedLinear::Quantized { weight, bias: None } = layer else {
+        return None;
+    };
+    let biases = weight.biases.as_ref()?;
+    let x_dtype = crate::array_dtype(x);
+    if weight.mode != "affine"
+        || weight.global_scale.is_some()
+        || layer.has_active_runtime_lora()
+        || crate::array_dtype(&weight.scales) != x_dtype
+        || crate::array_dtype(biases) != x_dtype
+        || !quantized_available()
+    {
+        return None;
+    }
+    let product = |x: &MlxArray| {
+        ffi::row_invariant_qmv(
+            x,
+            &weight.weight,
+            &weight.scales,
+            biases,
+            weight.group_size,
+            weight.bits,
+        )
+        .ok()
+    };
+    let shape = crate::array_shape(x);
+    let rows: i32 = shape[..shape.len() - 1].iter().product();
+    if rows <= QUANTIZED_MAX_ROWS {
+        return product(x);
+    }
+    let width = shape[shape.len() - 1];
+    let flat = crate::reshape(x, &[rows, width]);
+    let parts = (0..rows)
+        .step_by(QUANTIZED_MAX_ROWS as usize)
+        .map(|start| {
+            let end = (start + QUANTIZED_MAX_ROWS).min(rows);
+            product(&crate::utils::slice_axis(&flat, 0, start, end))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let refs: Vec<&MlxArray> = parts.iter().map(|part| &**part).collect();
+    let y = crate::concatenate_many(&refs, 0);
+    let mut out_shape = shape[..shape.len() - 1].to_vec();
+    out_shape.push(*crate::array_shape(&y).last().expect("rank >= 1"));
+    Some(crate::reshape(&y, &out_shape))
+}
+
 #[cfg(test)]
 #[path = "row_invariant_tests.rs"]
 mod tests;

@@ -180,3 +180,74 @@ fn a_tiny_row_or_weight_does_not_break_the_kernel_build() {
         }
     }
 }
+
+/// A 4-bit affine projection of `n x k` built from `array` weights.
+fn quantized_layer(n: i32, k: i32, group: i32, dt: i32) -> UnifiedLinear {
+    let q = crate::quantize_weights(&array(n, k, 13, dt), group, 4);
+    let mut weights = crate::weights::WeightMap::new();
+    weights.insert("p.weight".to_string(), crate::quantized_weights_w(&q));
+    weights.insert("p.scales".to_string(), crate::quantized_weights_scales(&q));
+    weights.insert("p.biases".to_string(), crate::quantized_weights_biases(&q));
+    UnifiedLinear::from_weights(&weights, "p", group, 4).expect("quantized layer")
+}
+
+/// Issue #4185: every row of a row-invariant quantized product equals its
+/// one-row product byte for byte at every row count, across one and several
+/// `qmv_wide` tiles, with MLX's `qmv_wide` left on; the values are the
+/// layer's own product.
+#[test]
+fn quantized_rows_match_their_one_row_products() {
+    if !quantized_available() {
+        eprintln!("skipping: no row-invariant quantized kernel on this host");
+        return;
+    }
+    for (n, k, group, dt) in [
+        (64, 512, 64, BFLOAT16),
+        (520, 1024, 128, BFLOAT16),
+        (96, 768, 32, FLOAT32),
+    ] {
+        let layer = quantized_layer(n, k, group, dt);
+        let x = array(33, k, 5, dt);
+        let alone: Vec<Vec<u8>> = (0..33)
+            .map(|r| {
+                let row = crate::contiguous(&crate::utils::slice_axis(&x, 0, r, r + 1), false);
+                bytes(&quantized(&layer, &row).expect("one-row product"))
+            })
+            .collect();
+        for rows in [2, 3, 8, 9, 16, 33] {
+            let block = crate::contiguous(&crate::utils::slice_axis(&x, 0, 0, rows), false);
+            let full = quantized(&layer, &block).expect("block product");
+            for r in 0..rows {
+                let row = crate::utils::slice_axis(&full, 0, r, r + 1);
+                assert_eq!(
+                    bytes(&row),
+                    alone[r as usize],
+                    "n {n} k {k} rows {rows} row {r}"
+                );
+            }
+            let reference = array_to_vec_f32(&crate::astype(&layer.forward(&block), FLOAT32));
+            let got = array_to_vec_f32(&crate::astype(&full, FLOAT32));
+            let tol = if dt == FLOAT32 { 1e-3 } else { 5e-2 };
+            for (g, r) in got.iter().zip(&reference) {
+                assert!((g - r).abs() <= tol * (1.0 + r.abs()), "{g} vs {r}");
+            }
+        }
+    }
+}
+
+#[test]
+fn quantized_declines_layers_it_does_not_take() {
+    let dense = UnifiedLinear::Regular(crate::layers::Linear::new(array(8, 64, 1, FLOAT32), None));
+    assert!(
+        quantized(&dense, &array(1, 64, 2, FLOAT32)).is_none(),
+        "dense"
+    );
+    if !quantized_available() {
+        return;
+    }
+    let layer = quantized_layer(64, 512, 64, BFLOAT16);
+    assert!(
+        quantized(&layer, &array(1, 512, 2, FLOAT32)).is_none(),
+        "x dtype differs from the scales"
+    );
+}
