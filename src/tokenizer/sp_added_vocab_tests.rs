@@ -394,13 +394,32 @@ fn token_to_id_and_encode_agree_on_a_duplicated_content() {
     assert_eq!(tok.encode("<x>", true).unwrap(), vec![101]);
 }
 
+/// A longer special token hides a shorter non-special one only while special
+/// tokens are matched.
+#[test]
+fn a_shorter_token_matches_when_the_longer_one_is_not_parsed() {
+    let v = vocab(&[(1, plain("<a", false)), (2, plain("<a>", true))]);
+    assert_eq!(v.split("<a>", true), vec![Piece::Token(2)]);
+    assert_eq!(v.split("<a>", false), vec![Piece::Token(1), text(">")]);
+    assert_eq!(v.split("<\u{e9}", true), vec![text("<\u{e9}")]);
+}
+
+/// A padded logit row with no vocabulary entry is dropped, so it cannot blank
+/// the text around it.
+#[test]
+fn decoding_skips_ids_outside_the_vocabulary() {
+    let tok = sp_tokenizer();
+    let ids = [char_id('a'), 5000, char_id('b'), 101, u32::MAX];
+    assert_eq!(tok.decode(&ids, false).unwrap(), "ab<tool_call>");
+}
+
 // ---------------------------------------------------------------------------
 // ERNIE-4.5: `tokenizer.model` wins over a lossy `tokenizer.json` (#4246).
 // ---------------------------------------------------------------------------
 
 const ERNIE_BOS: &str = "<|begin_of_sentence|>";
 
-/// A directory laid out like `ERNIE-4.5-0.3B-PT-4bit`: the SentencePiece model
+/// A directory laid out like a re-saved `ERNIE-4.5-0.3B-PT-4bit`: the SentencePiece model
 /// holds [`ERNIE_BOS`] as an ordinary piece, `tokenizer_config.json` declares
 /// that same id as an added token, and the converted `tokenizer.json` neither
 /// maps spaces to `U+2581` nor lists the token. Returns the token's id.
