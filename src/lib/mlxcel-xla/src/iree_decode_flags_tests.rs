@@ -15,6 +15,7 @@
 //! Decode compile flag selection (issues #3043, #3363 and #4196).
 
 use super::*;
+use crate::iree_compile_check::{available_or_skip, cuda_compiler_or_skip};
 
 fn dense_runtime() -> RuntimeConfig {
     RuntimeConfig::Dense(Box::new(Config::llama_3_2_1b()))
@@ -154,31 +155,18 @@ fn wide_top_k_multi_row_moe_decode_drops_aggressive_fusion() {
     assert!(has_aggressive_fusion(&dense), "dense multi-row decode");
 }
 
-/// The checkpoint whose decode graph failed to compile, from
-/// `GEMMA3N_MODEL_DIR` or the repository's `models` link farm.
-fn gemma3n_model_dir() -> PathBuf {
-    std::env::var_os("GEMMA3N_MODEL_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../models/gemma-3n-e2b-it-4bit")
-        })
-}
-
-/// A CUDA-capable `iree-compile` on a host with an NVIDIA driver, or `None`.
-fn cuda_iree_compile() -> Option<PathBuf> {
-    if !Path::new("/proc/driver/nvidia/version").exists() {
-        return None;
-    }
-    let compiler = iree_compile_bin().ok().filter(|path| path.exists())?;
-    let out = Command::new(&compiler)
-        .arg("--iree-hal-list-target-backends")
-        .output()
-        .ok()?;
-    let listed = String::from_utf8_lossy(&out.stdout);
-    listed
-        .split_whitespace()
-        .any(|backend| backend == "cuda")
-        .then_some(compiler)
+/// The directory in `var`, else the checkpoint config committed under
+/// `assets/`, so the compile check runs where no checkpoint is installed. The
+/// committed file keeps the fields the emitter reads at their real widths.
+fn config_dir(var: &str, asset: &str) -> PathBuf {
+    std::env::var_os(var).map_or_else(
+        || {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("assets")
+                .join(asset)
+        },
+        PathBuf::from,
+    )
 }
 
 /// issue #3363: the production Gemma3n decode graph, compiled for CUDA with the
@@ -186,15 +174,14 @@ fn cuda_iree_compile() -> Option<PathBuf> {
 /// RMSNorm reduction dispatch (`'func.func' op failed to distribute`).
 #[test]
 fn gemma3n_cuda_decode_compiles() {
-    let model_dir = gemma3n_model_dir();
-    if !model_dir.join("config.json").is_file() {
-        eprintln!("skipped: no Gemma3n checkpoint at {}", model_dir.display());
-        return;
-    }
-    let Some(compiler) = cuda_iree_compile() else {
-        eprintln!("skipped: no CUDA device or CUDA-capable iree-compile");
+    let model_dir = config_dir("GEMMA3N_MODEL_DIR", "gemma3n-e2b");
+    let what = "the Gemma3n CUDA decode compile";
+    let Some(compiler) = cuda_compiler_or_skip(what) else {
         return;
     };
+    if !available_or_skip(what, gemma3n_qmv_is_available(), "built without nvcc") {
+        return;
+    }
     let context_capacity = 256;
     let cfg = RuntimeConfig::from_json(&model_dir, context_capacity).unwrap();
     let RuntimeConfig::Gemma3n(config) = &cfg else {
@@ -204,20 +191,19 @@ fn gemma3n_cuda_decode_compiles() {
     let native_qmv = gemma3n_native_qmv("cuda", config).unwrap();
     let mlir = emit_gemma3n_decode_with_qmv(config, true, precision, native_qmv);
 
-    let dir = std::env::temp_dir().join(format!("mlxcel-gemma3n-decode-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let flags = bundle_compile_flags("cuda", &cfg, native_qmv, &dir).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    let flags = bundle_compile_flags("cuda", &cfg, native_qmv, dir).unwrap();
     let decode_flags = decode_compile_flags(&cfg, 1, &flags);
     let result = compile_one_to(
         &compiler,
         &mlir,
         &decode_flags,
-        &dir,
+        dir,
         "decode",
         context_capacity,
         &dir.join("decode.vmfb"),
     );
-    std::fs::remove_dir_all(&dir).ok();
     if let Err(error) = result {
         // The compiler dumps the whole failing dispatch; its head names it.
         let head: String = error.lines().take(12).collect::<Vec<_>>().join("\n");
@@ -248,16 +234,6 @@ fn per_layer_input_decode_drops_aggressive_fusion() {
     }
 }
 
-/// The Gemma 4 E2B checkpoint, from `GEMMA4_E2B_MODEL_DIR` or the
-/// repository's `models` link farm.
-fn gemma4_e2b_model_dir() -> PathBuf {
-    std::env::var_os("GEMMA4_E2B_MODEL_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../models/gemma-4-e2b-it-4bit")
-        })
-}
-
 /// issue #4234: the production Gemma 4 E2B decode graphs (KV-shared layers
 /// and per-layer input embeddings), compiled for CUDA with the production
 /// flag set, must compile, single-row and ragged. The failure needs the
@@ -265,16 +241,8 @@ fn gemma4_e2b_model_dir() -> PathBuf {
 /// embedding table is packed, as both engines keep it on CUDA (issue #4250).
 #[test]
 fn gemma4_e2b_cuda_decode_compiles() {
-    let model_dir = gemma4_e2b_model_dir();
-    if !model_dir.join("config.json").is_file() {
-        eprintln!(
-            "skipped: no Gemma 4 E2B checkpoint at {}",
-            model_dir.display()
-        );
-        return;
-    }
-    let Some(compiler) = cuda_iree_compile() else {
-        eprintln!("skipped: no CUDA device or CUDA-capable iree-compile");
+    let model_dir = config_dir("GEMMA4_E2B_MODEL_DIR", "gemma4-e2b");
+    let Some(compiler) = cuda_compiler_or_skip("the Gemma 4 E2B CUDA decode compile") else {
         return;
     };
     let context_capacity = 256;
@@ -292,9 +260,9 @@ fn gemma4_e2b_cuda_decode_compiles() {
     let mut single = config.as_ref().clone();
     single.projection_layout = crate::emitter::ProjectionLayout::InOut;
     let precision = effective_precision("cuda", &cfg).unwrap();
-    let dir = std::env::temp_dir().join(format!("mlxcel-gemma4-e2b-decode-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let flags = bundle_compile_flags("cuda", &cfg, false, &dir).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    let flags = bundle_compile_flags("cuda", &cfg, false, dir).unwrap();
     let graphs = [
         (
             1,
@@ -313,7 +281,7 @@ fn gemma4_e2b_cuda_decode_compiles() {
             &compiler,
             mlir,
             &decode_flags,
-            &dir,
+            dir,
             &tag,
             context_capacity,
             &dir.join(format!("{tag}.vmfb")),
@@ -323,7 +291,6 @@ fn gemma4_e2b_cuda_decode_compiles() {
             failures.push(format!("{rows} rows with {decode_flags:?}:\n{head}"));
         }
     }
-    std::fs::remove_dir_all(&dir).ok();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 

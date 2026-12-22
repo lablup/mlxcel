@@ -58,13 +58,13 @@ fn diagnostics_return_patch_selected_layer_and_projector_boundaries() {
 fn pinned_graph_compiles_for_cpu() {
     let mlir = emit_molmo_vision(&config());
     let compiler = crate::iree::iree_compile_bin().unwrap();
-    let cache = std::env::temp_dir().join("mlxcel-xla-molmo-vision-emitter-test");
-    std::fs::create_dir_all(&cache).unwrap();
+    // A fresh directory, so a cached vmfb cannot stand in for the compile.
+    let cache = tempfile::tempdir().unwrap();
     let vmfb = crate::iree::compile_one(
         &compiler,
         &mlir,
         &crate::iree::target_flags("local-task").unwrap(),
-        &cache,
+        cache.path(),
         "pinned-molmo-v1-vision",
         0,
     )
@@ -77,13 +77,13 @@ fn pinned_graph_compiles_for_cpu() {
 fn diagnostic_graph_compiles_for_cpu() {
     let mlir = emit_molmo_vision_diagnostics(&config());
     let compiler = crate::iree::iree_compile_bin().unwrap();
-    let cache = std::env::temp_dir().join("mlxcel-xla-molmo-vision-emitter-test");
-    std::fs::create_dir_all(&cache).unwrap();
+    // A fresh directory, so a cached vmfb cannot stand in for the compile.
+    let cache = tempfile::tempdir().unwrap();
     let vmfb = crate::iree::compile_one(
         &compiler,
         &mlir,
         &crate::iree::target_flags("local-task").unwrap(),
-        &cache,
+        cache.path(),
         "pinned-molmo-v1-vision-diagnostics",
         0,
     )
