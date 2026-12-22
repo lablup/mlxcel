@@ -275,3 +275,49 @@ fn every_knob_is_documented() {
         );
     }
 }
+
+#[test]
+fn a_profile_sets_the_glimmer_switch_only_on_apple_glimmer() {
+    let apple = DeviceSignature {
+        name: "M3".into(),
+        arch: None,
+    };
+    let glimmer = ModelSignature {
+        model_type: "muse_glimmer".into(),
+        quantization: "affine4".into(),
+        hidden_size: 6656,
+        num_hidden_layers: 52,
+    };
+    let profile = TuningProfile {
+        env: [(
+            "MLXCEL_GLIMMER_ROW_INVARIANT".to_string(),
+            "always".to_string(),
+        )]
+        .into_iter()
+        .collect(),
+        ..TuningProfile::default()
+    };
+    let set = |device: &DeviceSignature, model: &ModelSignature| {
+        plan_env(&profile, device, model, |_| false).set
+    };
+    assert_eq!(
+        set(&apple, &glimmer),
+        vec![(
+            "MLXCEL_GLIMMER_ROW_INVARIANT".to_string(),
+            "always".to_string()
+        )]
+    );
+    let other = ModelSignature {
+        model_type: "qwen3".into(),
+        ..glimmer.clone()
+    };
+    assert!(set(&apple, &other).is_empty());
+    assert!(set(&gb10(), &glimmer).is_empty());
+    let bad = TuningProfile {
+        env: [("MLXCEL_GLIMMER_ROW_INVARIANT".to_string(), "1".to_string())]
+            .into_iter()
+            .collect(),
+        ..TuningProfile::default()
+    };
+    assert!(plan_env(&bad, &apple, &glimmer, |_| false).set.is_empty());
+}
