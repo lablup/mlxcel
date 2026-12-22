@@ -327,6 +327,24 @@ fn olmo_refuses_unreproduced_variants_by_name() {
 }
 
 #[test]
+fn olmo_refuses_grouped_key_value_heads() {
+    // The fixture has two query heads.
+    let err = refusal(&with(OLMO, "n_kv_heads", "1"));
+    assert!(err.contains("n_kv_heads = 1"), "{err}");
+    parse(&with(OLMO, "n_kv_heads", "2"));
+    parse(&with(OLMO, "n_kv_heads", "null"));
+}
+
+#[test]
+fn llama_shaped_rows_refuse_attention_bias() {
+    for model_type in ["\"llama\"", "\"mistral\"", "\"minicpm\""] {
+        let json = with(MISTRAL, "model_type", model_type);
+        let err = refusal(&with(&json, "attention_bias", "true"));
+        assert!(err.contains("attention_bias = true"), "{model_type}: {err}");
+    }
+}
+
+#[test]
 fn glm4_is_sandwich_norm_with_partial_interleaved_rope() {
     let c = parse(GLM4);
     assert_eq!(c.weight_scheme, WeightScheme::Glm4);
