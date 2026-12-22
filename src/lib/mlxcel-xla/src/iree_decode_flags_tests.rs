@@ -237,7 +237,8 @@ fn per_layer_input_decode_drops_aggressive_fusion() {
 /// issue #4234: the production Gemma 4 E2B decode graphs (KV-shared layers
 /// and per-layer input embeddings), compiled for CUDA with the production
 /// flag set, must compile, single-row and ragged. The failure needs the
-/// checkpoint's real widths; the tiny fixture compiles either way.
+/// checkpoint's real widths; the tiny fixture compiles either way. The per-layer
+/// embedding table is packed, as both engines keep it on CUDA (issue #4250).
 #[test]
 fn gemma4_e2b_cuda_decode_compiles() {
     let model_dir = config_dir("GEMMA4_E2B_MODEL_DIR", "gemma4-e2b");
@@ -245,17 +246,31 @@ fn gemma4_e2b_cuda_decode_compiles() {
         return;
     };
     let context_capacity = 256;
-    let cfg = RuntimeConfig::from_json(&model_dir, context_capacity).unwrap();
+    let mut cfg = RuntimeConfig::from_json(&model_dir, context_capacity).unwrap();
+    // What `resolve_packed_parts` records for the checkpoint, whose weights the
+    // config-only asset lacks.
+    cfg.set_packed_ple(true);
+    cfg.set_quant_scale_dtype(QuantScaleDtype::Bf16);
     let RuntimeConfig::Dense(config) = &cfg else {
         panic!("{} is not a dense checkpoint", model_dir.display());
     };
     assert!(config.per_layer_input.is_some(), "an E2B / E4B checkpoint");
+    assert!(
+        config.packed_ple_table().is_some(),
+        "the table stays packed"
+    );
+    // The single-sequence engine's layout; the ragged engine keeps `OutIn`.
+    let mut single = config.as_ref().clone();
+    single.projection_layout = crate::emitter::ProjectionLayout::InOut;
     let precision = effective_precision("cuda", &cfg).unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path();
     let flags = bundle_compile_flags("cuda", &cfg, false, dir).unwrap();
     let graphs = [
-        (1, crate::emitter::emit_decode_with(config, true, precision)),
+        (
+            1,
+            crate::emitter::emit_decode_with(&single, true, precision),
+        ),
         (
             2,
             crate::emitter::emit_decode_ragged_with(config, 2, false, precision).unwrap(),

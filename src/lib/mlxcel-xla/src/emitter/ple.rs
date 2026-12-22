@@ -37,6 +37,7 @@
 //! Gemma 3n graphs keep their BF16 boundaries byte for byte.
 
 use super::builder::{Builder, Val};
+use super::moe::StoredWeight;
 
 /// The PLE sizes of a dense-core config (`hidden_size_per_layer_input`,
 /// `vocab_size_per_layer_input`).
@@ -79,8 +80,9 @@ pub(super) struct PleHeadDims {
 
 /// The model-level PLE tensors.
 pub(super) struct PleHeadWeights<'a> {
-    /// `embed_tokens_per_layer`, `[vocab, layers * width]`.
-    pub token_table: &'a Val,
+    /// `embed_tokens_per_layer`, `[vocab, layers * width]`, of which a graph
+    /// reads one row per token.
+    pub token_table: &'a StoredWeight,
     /// `per_layer_model_projection`, `[layers * width, hidden]`.
     pub projection: &'a Val,
     /// `per_layer_projection_norm.weight`, `[width]`.
@@ -125,7 +127,7 @@ pub(super) fn input_head(
     let valid = b.select(&nonnegative, &below, &nonnegative);
     let safe = b.select(&valid, tokens, &zero_ids);
     let safe = b.reshape(&safe, vec![rows, 1]);
-    let token_ple = b.gather(weights.token_table, &safe);
+    let token_ple = weights.token_table.gather_rows(b, &safe);
     let token_scale = ops.scalar(b, (width as f32).sqrt());
     let token_scale = b.broadcast(&token_scale, &[], vec![rows, ple_width]);
     let token_ple = b.multiply(&token_ple, &token_scale);

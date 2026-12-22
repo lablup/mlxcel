@@ -26,8 +26,9 @@ use super::*;
 
 /// The model-level PLE weight handles.
 pub(super) struct PleModelW {
-    /// `embed_tokens_per_layer`, `[vocab, layers * width]`, f32 like `embed`.
-    token_table: Val,
+    /// `embed_tokens_per_layer`, `[vocab, layers * width]`: f32 like `embed`,
+    /// or packed (`Config::packed_ple_table`).
+    token_table: StoredWeight,
     /// `per_layer_model_projection`, `[layers * width, hidden]`.
     projection: Val,
     /// `per_layer_projection_norm.weight`, `[width]`.
@@ -54,12 +55,25 @@ pub(super) fn take_model_weights(
 ) -> Option<PleModelW> {
     let input = c.per_layer_input?;
     let table_width = c.n_layers * input.width;
-    let token_table = take_arg(
-        decls,
-        idx,
-        Ty::f32(vec![input.vocab, table_width]),
-        "params['ple_embed']".into(),
-    );
+    let loc = "params['ple_embed']".to_string();
+    let token_table = match c.packed_ple_table() {
+        Some(qc) => StoredWeight::Packed(take_packed_proj(
+            decls,
+            idx,
+            c,
+            qc,
+            None,
+            input.vocab,
+            table_width,
+            loc,
+        )),
+        None => StoredWeight::Dense(take_arg(
+            decls,
+            idx,
+            Ty::f32(vec![input.vocab, table_width]),
+            loc,
+        )),
+    };
     let projection = take_weight(
         b,
         decls,
