@@ -916,6 +916,12 @@ pub(crate) use moe_families::{
 #[cfg(test)]
 use moe_families::{MLA_FAMILY_FIXTURES, MOE_FAMILY_FIXTURES};
 
+#[path = "validation_hybrid_families.rs"]
+mod hybrid_families;
+#[cfg(test)]
+use hybrid_families::HYBRID_FAMILY_FIXTURES;
+pub(crate) use hybrid_families::{GRANITEMOEHYBRID_TINY, LFM2_MOE_TINY, LFM2_TINY};
+
 pub(crate) static REGISTERED: &[&ArchFixture] = &[
     &NEMOTRON_H,
     &FALCON_H1,
@@ -953,6 +959,9 @@ pub(crate) static REGISTERED: &[&ArchFixture] = &[
     &ERNIE4_5_MOE_TINY,
     &GRANITEMOE_TINY,
     &QWEN3_5_MOE_TINY,
+    &LFM2_TINY,
+    &LFM2_MOE_TINY,
+    &GRANITEMOEHYBRID_TINY,
     &DEEPSEEK_V3_TINY,
     &GPT_OSS_TINY,
 ];
@@ -1428,6 +1437,28 @@ mod tests {
         }
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
         for fx in MOE_FAMILY_FIXTURES {
+            let cfg_json = std::fs::read_to_string(root.join(fx.arch).join("config.json"))
+                .expect("read config.json");
+            for gf in fx.graphs {
+                let graphs = emit_graphs(&cfg_json, &[gf.kind])
+                    .unwrap_or_else(|e| panic!("{} config parses: {e}", fx.arch));
+                let p = root.join(fx.arch).join(gf.golden_name);
+                std::fs::write(&p, &graphs[0].1)
+                    .unwrap_or_else(|e| panic!("write {}: {e}", p.display()));
+                eprintln!("froze {}", p.display());
+            }
+        }
+    }
+
+    /// Author the #4200 hybrid family goldens. A no-op unless
+    /// `MLXCEL_FREEZE_HYBRID_FAMILIES=1`; ordinary runs never write the tree.
+    #[test]
+    fn freeze_hybrid_family_goldens() {
+        if std::env::var("MLXCEL_FREEZE_HYBRID_FAMILIES").as_deref() != Ok("1") {
+            return;
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        for fx in HYBRID_FAMILY_FIXTURES {
             let cfg_json = std::fs::read_to_string(root.join(fx.arch).join("config.json"))
                 .expect("read config.json");
             for gf in fx.graphs {

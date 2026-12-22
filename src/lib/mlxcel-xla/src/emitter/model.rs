@@ -3555,14 +3555,20 @@ fn emit_transformer_layer(
             | super::config::MixerKind::Mamba1
             | super::config::MixerKind::RgLru
             | super::config::MixerKind::GatedDelta
+            | super::config::MixerKind::ShortConv
     ) {
-        // Jamba / RecurrentGemma / Qwen3-Next / Qwen3.5: `x + mixer(norm(x))`,
-        // then a separately normed dense or MoE FFN.
+        // Jamba / RecurrentGemma / Qwen3-Next / Qwen3.5 / LFM2 /
+        // GraniteMoeHybrid: `x + mixer(norm(x))`, then a separately normed
+        // dense or MoE FFN. GraniteMoeHybrid scales both residual branches by
+        // its `residual_multiplier`; every other family has none, so
+        // `scale_residual` emits nothing for it.
         let hn = arch_norm(b, c, k, layout, x, &lw.in_ln, lw.in_ln_bias.as_ref());
         let mixed = recurrent::emit_recurrent_mixer(b, c, k, lw, li, &hn, layout, state);
+        let mixed = scale_residual(b, c, mixed);
         let x1 = b.add(x, &mixed);
         let hn2 = mlp_pre_norm(b, c, k, layout, &x1, lw);
         let down = emit_ffn_body(b, c, k, layout, &hn2, lw, li);
+        let down = scale_residual(b, c, down);
         return b.add(&x1, &down);
     }
     if c.layer_mixer(li) == super::config::MixerKind::Plamo2Mamba {
@@ -5663,8 +5669,8 @@ pub(crate) fn emit_ssm_probe_with(
                 SsmMixerW::Plamo2(w) => {
                     ssm::plamo2_mixer_prefill(&mut b, c, w, &x, &real_len, &h0, &conv0)
                 }
-                SsmMixerW::RgLru(_) => {
-                    unreachable!("the SSM probe does not emit a RecurrentGemma mixer")
+                SsmMixerW::RgLru(_) | SsmMixerW::ShortConv(_) => {
+                    unreachable!("the SSM probe emits Mamba mixers only")
                 }
             }
         }
@@ -5682,8 +5688,8 @@ pub(crate) fn emit_ssm_probe_with(
                 SsmMixerW::Plamo2(w) => {
                     ssm::plamo2_mixer_step(&mut b, c, w, &x, &SsmLayerState { h, conv })
                 }
-                SsmMixerW::RgLru(_) => {
-                    unreachable!("the SSM probe does not emit a RecurrentGemma mixer")
+                SsmMixerW::RgLru(_) | SsmMixerW::ShortConv(_) => {
+                    unreachable!("the SSM probe emits Mamba mixers only")
                 }
             };
             (y, st.h, st.conv)

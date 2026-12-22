@@ -226,6 +226,73 @@ def _stacked_expert_stem(name: str) -> str | None:
     return None
 
 
+# Families whose HF module tree differs from the mlx-lm layout beyond the
+# per-expert split (issue #4200); ``_remap_for_hf`` rewrites them whole.
+_REMAPPED_FAMILIES = ("lfm2", "lfm2_moe", "granitemoehybrid")
+
+
+def _torch_depthwise(w: np.ndarray) -> np.ndarray:
+    """An mlx-lm ``[C, K, 1]`` depthwise conv weight as torch's ``[C, 1, K]``."""
+    if w.ndim == 3 and w.shape[2] == 1 and w.shape[1] != 1:
+        return np.ascontiguousarray(w.transpose(0, 2, 1))
+    return w
+
+
+def _remap_for_hf(model_type: str, tensors: dict[str, np.ndarray]) -> None:
+    """Rewrite an mlx-lm LFM2 / LFM2-MoE / GraniteMoeHybrid tensor dict into
+    the names and layouts the transformers modules load (issue #4200).
+
+    The depthwise convs go back to torch's ``[C, 1, K]``. LFM2-MoE's dense
+    SwiGLU returns to ``w1`` / ``w3`` / ``w2`` and its stacked ``switch_mlp``
+    to the fused ``experts.gate_up_proj`` / ``experts.down_proj`` parameters.
+    GraniteMoeHybrid's split dense MLP returns to the fused ``shared_mlp``
+    ``input_linear`` (gate rows, then up rows) / ``output_linear``, and its
+    stacked bank to ``block_sparse_moe.input_linear`` / ``output_linear``.
+    """
+
+    def fuse(gate: str, up: str, down: str, gate_up_to: str, down_to: str, axis: int) -> None:
+        for name in [n for n in tensors if n.endswith(gate)]:
+            stem = name[: -len(gate)]
+            g = tensors.pop(name)
+            u = tensors.pop(stem + up)
+            tensors[stem + gate_up_to] = np.ascontiguousarray(np.concatenate([g, u], axis=axis))
+            tensors[stem + down_to] = tensors.pop(stem + down)
+
+    conv = ".mamba.conv1d.weight" if model_type == "granitemoehybrid" else ".conv.conv.weight"
+    for name in [n for n in tensors if n.endswith(conv)]:
+        tensors[name] = _torch_depthwise(tensors[name])
+    if model_type == "lfm2_moe":
+        fuse(
+            ".feed_forward.switch_mlp.gate_proj.weight",
+            ".feed_forward.switch_mlp.up_proj.weight",
+            ".feed_forward.switch_mlp.down_proj.weight",
+            ".feed_forward.experts.gate_up_proj",
+            ".feed_forward.experts.down_proj",
+            axis=1,
+        )
+        for mlx, hf in (("gate_proj", "w1"), ("up_proj", "w3"), ("down_proj", "w2")):
+            suffix = f".feed_forward.{mlx}.weight"
+            for name in [n for n in tensors if n.endswith(suffix)]:
+                tensors[name[: -len(suffix)] + f".feed_forward.{hf}.weight"] = tensors.pop(name)
+    elif model_type == "granitemoehybrid":
+        fuse(
+            ".mlp.gate_proj.weight",
+            ".mlp.up_proj.weight",
+            ".mlp.down_proj.weight",
+            ".shared_mlp.input_linear.weight",
+            ".shared_mlp.output_linear.weight",
+            axis=0,
+        )
+        fuse(
+            ".block_sparse_moe.switch_mlp.gate_proj.weight",
+            ".block_sparse_moe.switch_mlp.up_proj.weight",
+            ".block_sparse_moe.switch_mlp.down_proj.weight",
+            ".block_sparse_moe.input_linear.weight",
+            ".block_sparse_moe.output_linear.weight",
+            axis=1,
+        )
+
+
 def _fuse_gpt_oss_experts(tensors: dict[str, np.ndarray]) -> None:
     """Re-fuse an MLX gpt-oss expert bank into the HF layout (issue #4198).
 
@@ -263,7 +330,9 @@ def dequant_checkpoint(model_dir: str, out_dir: str, quant: dict) -> None:
 
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(model_dir, "config.json")) as f:
-        gpt_oss = json.load(f).get("model_type") == "gpt_oss"
+        model_type = json.load(f).get("model_type", "")
+    remapped = model_type in _REMAPPED_FAMILIES
+    gpt_oss = model_type == "gpt_oss"
     tensors: dict[str, np.ndarray] = {}
     for path, names in _shard_files(model_dir):
         nameset = set(names)
@@ -323,8 +392,10 @@ def dequant_checkpoint(model_dir: str, out_dir: str, quant: dict) -> None:
                                 flat, sc, mode, None if gs is None else float(gs[0])
                             )
                     w = w.reshape(*lead, -1)
-                    # gpt-oss keeps its stacked bank; it is re-fused below.
-                    stem = _stacked_expert_stem(name) if w.ndim == 3 and not gpt_oss else None
+                    # gpt-oss and the remapped families keep their stacked
+                    # bank; it is re-fused below.
+                    keep = remapped or gpt_oss
+                    stem = _stacked_expert_stem(name) if w.ndim == 3 and not keep else None
                     if stem is not None:
                         # The HF reference reads one tensor per expert.
                         for e in range(w.shape[0]):
@@ -333,6 +404,8 @@ def dequant_checkpoint(model_dir: str, out_dir: str, quant: dict) -> None:
                         tensors[name] = w
                 else:
                     tensors[name] = fpt.get_tensor(name).float().numpy()
+    if remapped:
+        _remap_for_hf(model_type, tensors)
     if gpt_oss:
         _fuse_gpt_oss_experts(tensors)
     save_file(tensors, os.path.join(out_dir, "model.safetensors"))
