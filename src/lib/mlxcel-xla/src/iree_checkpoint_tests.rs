@@ -291,10 +291,10 @@ fn a_mismatched_tensor_is_refused_before_anything_is_uploaded() {
 #[test]
 fn a_float_weight_on_the_packed_path_is_refused_before_its_companions_upload() {
     let mut c = tiny_quantized_llama();
+    let mut tensors = tiny_tensors(&c, F16_HALF);
     c.packed_args = true;
     let dir = temp_dir("packed-float-weight");
     let path = dir.join("model.safetensors");
-    let mut tensors = tiny_tensors(&c, F16_HALF);
     write_shard(&path, &tensors);
     assert_eq!(upload_count(&dir, &c), (Ok(()), weight_specs(&c).len()));
 
