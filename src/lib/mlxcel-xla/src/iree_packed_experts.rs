@@ -31,7 +31,7 @@ use safetensors::Dtype;
 
 use super::{RuntimeConfig, checkpoint_tensor_dtypes, packed_scale_dtype};
 use crate::emitter::{PACKED_EXPERTS_ENV, packed_experts_requested};
-use crate::weights::{QuantPart, WeightSpec};
+use crate::weights::QuantPart;
 
 /// Decide the packed expert bank for `cfg` on `device` and record it (with the
 /// metadata dtype it implies) in the config.

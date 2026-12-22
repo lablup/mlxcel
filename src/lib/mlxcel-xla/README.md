@@ -379,6 +379,16 @@ GLM-4.5 (`glm4_moe`), dots.llm1 (`dots1`), ERNIE-4.5-MoE (`ernie4_5_moe`), Grani
 
 Qwen4-MoE (hyper-connections, n-gram embeddings, a sparse attention indexer), PhiMoE (sparsemixer), DeepSeek-V2/V3 (MLA on the standard decoder path, #4197) and gpt-oss (attention sinks, clamped SwiGLU, #4198) are refused while the config is read, each by name. The structural fixtures are `assets/{glm4-moe,dots1,ernie4-5-moe,granitemoe,qwen3-5-moe}-tiny`.
 
+### Short-conv and Mamba2 hybrids (issue #4200)
+
+LFM2 (`lfm2`), LFM2-MoE (`lfm2_moe`) and GraniteMoeHybrid (`granitemoehybrid`) run on the generic hybrid layer loop: every block is `x + mixer(norm(x))` followed by a separately normed dense or MoE FFN.
+
+- The LFM2 short-conv mixer is `MixerKind::ShortConv` (`emitter/ssm_short_conv.rs`): `in_proj` splits into `B, C, x` (`mlxcel_model_spec::hybrid_layers::short_conv_in_proj_rows`), a depthwise causal conv of kernel `conv_L_cache` runs over `B * x` with the Mamba conv helpers, and the output is `out_proj(C * conv)`. Its only state is the conv tail `short_conv [L_conv, K-1, hidden]` (f32), threaded like every other recurrent state tensor, so continuous batching carries it per slot. The layer pattern comes from `full_attn_idxs` or `layer_types`, and the dense width from `block_ff_dim` with the reference auto-adjust (`lfm2_ffn_dim`). `Config::validate_recurrent_checkpoint` checks every conv layer against its tensors, which bounds the state by the stored kernel.
+- LFM2-MoE reads onto the shared sigmoid router (`emitter/moe_families_hybrid.rs`): `expert_bias` steers the top-k only, the picks are renormalized when `norm_topk_prob`, and `num_dense_layers` leading layers keep a dense SwiGLU. The renormalization divides by `sum + 1e-20` where the reference adds `1e-6`.
+- GraniteMoeHybrid puts Mamba2 layers (the Nemotron-H mixer, `mamba.*` names, the full-width gated RMSNorm) beside NoPE attention, applies the four Granite multipliers (embedding, attention scale, residual on both branches, logits), and ends every block in a dense SwiGLU (`num_local_experts = 0`, at `shared_intermediate_size`) or the renormalized softmax top-k bank plus the fused `shared_mlp`. That fused `input_linear` is split at upload into its gate and up rows (`WeightSpec::StoredRows`, or `WeightSpec::QuantRawRows` when the bank stays packed).
+
+The structural fixtures are `assets/{lfm2,lfm2-moe,granitemoehybrid}-tiny`. `spike/openxla/oracle_continuation.py` maps the mlx-lm tensors of these three families back to the transformers module tree for the fp32 oracle.
+
 ### LLaVA independent reference gate
 
 `scripts/xla/validate_llava_reference.sh` is the reproducible multimodal

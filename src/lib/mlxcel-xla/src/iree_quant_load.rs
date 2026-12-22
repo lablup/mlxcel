@@ -38,7 +38,7 @@ use super::{RuntimeConfig, checkpoint_shard_paths};
 use crate::checkpoint_shards::{Shards, TensorRef};
 use crate::emitter::{QuantConfig, WeightScheme, check_global_scale};
 use crate::weights::{
-    QuantPart, WeightSpec, dequantize_affine, dequantize_affine_bf16_sequential,
+    QuantPart, dequantize_affine, dequantize_affine_bf16_sequential,
     dequantize_affine_f32, dequantize_affine_stacked, f32_le_to_f32,
 };
 use crate::weights_block_float::{dequantize_block_float, dequantize_block_float_stacked};
