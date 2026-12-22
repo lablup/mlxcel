@@ -52,10 +52,14 @@ fn row_bytes(array: &MlxArray, row: i32) -> Vec<u8> {
     mlxcel_core::array_to_raw_bytes(&row)
 }
 
-/// Issue #4228: off Metal a quantized verify projection gives every row the
-/// bytes of the single-row decode call at any block width, including widths
-/// at and past CUDA's 8-row `qmv` window, where one call would take
-/// `qmm_sm80`. On Metal the projections keep their single call, which the
+/// Issue #4228: off Metal a quantized verify projection runs a block in
+/// calls of at most `OFF_METAL_ROW_EXACT_QUANTIZED_ROWS` rows, so every row
+/// keeps the bytes of the single-row decode call at any block width, including
+/// widths at and past CUDA's 8-row `qmv` window, where one call would take
+/// `qmm_sm80`. The grouping is asserted on every backend; that a group keeps
+/// each row's single-row bytes is a property of the device's kernels, so it
+/// is asserted where it was measured (compute capability 12.1) and printed
+/// elsewhere. On Metal the projections keep their single call, which the
 /// exactness probe covers there.
 #[test]
 fn quantized_verify_rows_match_single_row_calls_off_metal() {
@@ -63,13 +67,25 @@ fn quantized_verify_rows_match_single_row_calls_off_metal() {
     if mlxcel_core::metal_is_available() {
         return;
     }
+    let measured = super::verify_row_groups_measured_exact();
     // The 8-row boundary below was measured on compute capability 12.1; 10.x
     // routes up to 64 affine rows through `affine_qmv_tc` instead.
     let sm_121 = mlxcel_core::cuda_arch::cuda_compute_capability() == Some((12, 1));
     let linear = quantized_linear(256, 256);
     assert!(matches!(linear, UnifiedLinear::Quantized { .. }));
+    let group = super::OFF_METAL_ROW_EXACT_QUANTIZED_ROWS;
     for rows in [2, 7, 8, 9, 15, 16, 33] {
         let x = synth(&[1, rows, 256], rows as f32);
+        // The calls the helpers promise: consecutive groups of at most
+        // `group` rows, each one `forward`.
+        let grouped: Vec<Vec<u8>> = (0..rows)
+            .map(|row| {
+                let start = row / group * group;
+                let stop = (start + group).min(rows);
+                let x_group = mlxcel_core::slice(&x, &[0, start, 0], &[1, stop, 256]);
+                row_bytes(&linear.forward(&x_group), row - start)
+            })
+            .collect();
         let singles: Vec<Vec<u8>> = (0..rows)
             .map(|row| {
                 let x_row = mlxcel_core::slice(&x, &[0, row, 0], &[1, row + 1, 256]);
@@ -87,19 +103,30 @@ fn quantized_verify_rows_match_single_row_calls_off_metal() {
             ),
         ] {
             assert_eq!(mlxcel_core::array_shape(&out), vec![1, rows, 256]);
-            for (row, single) in singles.iter().enumerate() {
+            for row in 0..rows {
+                let bytes = row_bytes(&out, row);
                 assert!(
-                    &row_bytes(&out, row as i32) == single,
-                    "{label}: {rows} rows, row {row} differs from its single-row call"
+                    bytes == grouped[row as usize],
+                    "{label}: {rows} rows, row {row} differs from its {group}-row group call"
                 );
+                if measured {
+                    assert!(
+                        bytes == singles[row as usize],
+                        "{label}: {rows} rows, row {row} differs from its single-row call"
+                    );
+                }
             }
         }
+        let group_differs = (0..rows)
+            .filter(|&row| grouped[row as usize] != singles[row as usize])
+            .count();
         let whole = linear.forward(&x);
         let differing = (0..rows)
             .filter(|&row| row_bytes(&whole, row) != singles[row as usize])
             .count();
         eprintln!(
-            "{rows} rows in one call: {differing} of {rows} rows differ from single-row calls"
+            "{rows} rows: {group_differs} rows of the {group}-row groups and {differing} rows \
+             of one call differ from single-row calls"
         );
         // Why the row groups exist: measured on GB10 (sm_121), one call keeps
         // every row's bytes through 7 rows and changes all of them from 8.

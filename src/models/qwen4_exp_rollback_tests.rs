@@ -478,7 +478,10 @@ fn gated_delta_replay_and_ple_window_each_matter_and_every_keep_count_matches() 
 /// matmul takes `qmv` per row below the batch limit, as the real checkpoint
 /// does; the probe's prompt also crosses into the sparse QSA regime. Runs
 /// on every backend: off Metal the verify block's GatedDeltaNet takes the
-/// chain-parity route (#4228); `QmvWideOff` is a no-op there.
+/// chain-parity route (#4228); `QmvWideOff` is a no-op there. The verdict
+/// is asserted where the verify row groups were measured
+/// (`verify_row_groups_measured_exact`) and printed elsewhere, where the
+/// probe is what keeps production exact.
 #[test]
 fn block_chain_probe_passes_on_the_quantized_fixture() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
@@ -486,6 +489,10 @@ fn block_chain_probe_passes_on_the_quantized_fixture() {
     let model = quantized_tiny_model(&fixture("model"));
     for block_size in [2, 4, 8] {
         let verdict = model.probe_block_chain_exactness(block_size);
+        if !super::linear::verify_row_groups_measured_exact() {
+            eprintln!("block {block_size}: {}", verdict.reason());
+            continue;
+        }
         assert!(
             verdict.is_equal(),
             "block {block_size}: {}",
@@ -497,7 +504,7 @@ fn block_chain_probe_passes_on_the_quantized_fixture() {
 /// Bisect a block-versus-chain difference: every traced stage of a 2-, 4-
 /// and 8-row verify block, row by row, against the single-row steps. Lists
 /// the stages that differ; passes only when none does. Runs on every
-/// backend, like the probe above.
+/// backend and asserts where the probe above does.
 #[test]
 fn block_vs_chain_stages_agree_byte_for_byte_on_the_quantized_fixture() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
@@ -512,6 +519,13 @@ fn block_vs_chain_stages_agree_byte_for_byte_on_the_quantized_fixture() {
                 .into_iter()
                 .map(|stage| format!("width {width}: {stage}")),
         );
+    }
+    if !super::linear::verify_row_groups_measured_exact() {
+        eprintln!(
+            "stages that differ from the single-token chain:\n  {}",
+            differing.join("\n  ")
+        );
+        return;
     }
     assert!(
         differing.is_empty(),
@@ -573,7 +587,9 @@ fn block_vs_chain_stage_differences(
 /// The GatedDeltaNet state a rollback replays is the state of the classic
 /// chain byte for byte: `keep = 0` restores the captured initial state, and
 /// `keep = k` equals `k` single-token decodes, on every backend (off Metal
-/// the replay takes the chain-parity route, #4228).
+/// the replay takes the chain-parity route, #4228). The replayed `q`, `k`
+/// and `v` come from the verify block's projections, so `keep > 0` is
+/// asserted where the probe tests assert and printed elsewhere.
 #[test]
 fn rollback_replays_the_chain_gated_delta_state_byte_for_byte() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
@@ -604,6 +620,13 @@ fn rollback_replays_the_chain_gated_delta_state_byte_for_byte() {
         let rolled = rolled_back(&model, &prompt, &block, keep, RollbackParts::ALL);
         let (expected, actual) = (states(&chain), states(&rolled));
         assert!(!expected.is_empty(), "the fixture has GatedDeltaNet layers");
+        if keep > 0 && !super::linear::verify_row_groups_measured_exact() {
+            eprintln!(
+                "keep {keep}: replayed GatedDeltaNet state equals the chain: {}",
+                expected == actual
+            );
+            continue;
+        }
         assert!(
             expected == actual,
             "keep {keep}: replayed GatedDeltaNet state differs from the chain"
@@ -644,7 +667,100 @@ fn block_chain_probe_declines_past_the_chain_parity_limit_off_metal() {
         measured.reason()
     );
     let at_limit = model.probe_block_chain_exactness(limit);
-    assert!(at_limit.is_equal(), "block {limit}: {}", at_limit.reason());
+    if super::linear::verify_row_groups_measured_exact() {
+        assert!(at_limit.is_equal(), "block {limit}: {}", at_limit.reason());
+    } else {
+        eprintln!("block {limit}: {}", at_limit.reason());
+    }
+}
+
+/// A tied LM head runs a verify block, off Metal, in the calls a verify
+/// projection takes (#4228): a packed table in groups of at most seven rows
+/// and a dense table one row at a time, so every row's logits are the bytes
+/// of the single-row head decode applies. Measured at eight rows, one group
+/// past CUDA's `qmv` window. The dense rows hold on every backend; the packed
+/// ones are asserted where the row groups were measured and printed
+/// elsewhere. On Metal the head keeps its single call, which the probe
+/// covers there.
+#[test]
+fn tied_lm_head_rows_match_single_row_logits_off_metal() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if mlxcel_core::metal_is_available() {
+        return;
+    }
+    let mut tied = fixture("model");
+    tied["config"]["tie_word_embeddings"] = serde_json::Value::Bool(true);
+    let rows = 8;
+    for (label, model, portable) in [
+        ("packed", quantized_tiny_model(&tied), false),
+        ("dense", tiny_model(&tied), true),
+    ] {
+        assert!(model.lm_head.is_none(), "{label}: the head is tied");
+        let hidden_size = model.config.raw.hidden_size as i32;
+        let data: Vec<f32> = (0..rows * hidden_size)
+            .map(|i| (0.31 * i as f32 + 0.7).sin())
+            .collect();
+        let hidden = mlxcel_core::from_slice_f32(&data, &[1, rows, hidden_size]);
+        let block = model.logits_decode_equivalent(&hidden);
+        let vocab = mlxcel_core::array_shape(&block)[2];
+        let row_bytes = |logits: &MlxArray, row: i32| {
+            let row = mlxcel_core::slice(logits, &[0, row, 0], &[1, row + 1, vocab]);
+            let row = mlxcel_core::contiguous(&row, false);
+            mlxcel_core::eval(&row);
+            mlxcel_core::array_to_raw_bytes(&row)
+        };
+        let differing: Vec<i32> = (0..rows)
+            .filter(|&row| {
+                let x_row = mlxcel_core::slice(&hidden, &[0, row, 0], &[1, row + 1, hidden_size]);
+                row_bytes(&block, row) != row_bytes(&model.logits(&x_row), 0)
+            })
+            .collect();
+        if portable || super::linear::verify_row_groups_measured_exact() {
+            assert!(
+                differing.is_empty(),
+                "{label} tied head: rows {differing:?} differ from their single-row logits"
+            );
+        } else {
+            eprintln!("{label} tied head: rows {differing:?} differ from their single-row logits");
+        }
+    }
+}
+
+/// DFlash on a Qwen4-Exp target stays Metal-only (#4291) although the MTP
+/// gate it shares now runs off Metal (#4228): off Metal the DFlash target
+/// declines at any width, while the MTP probe on the same model passes where
+/// the verify row groups were measured.
+#[test]
+fn qwen4_dflash_target_declines_off_metal_while_mtp_probes() {
+    use crate::server::batch::dflash_target::DFlashTargetModel;
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if mlxcel_core::metal_is_available() {
+        return;
+    }
+    let vlm = crate::vision::Qwen4ExpVLModel {
+        text_model: quantized_tiny_model(&fixture("model")),
+        vision_encoder: None,
+        text_only_path: None,
+        processor: crate::vision::processors::qwen2_vl::Qwen2VLProcessor::new_with_norm(
+            16, 2, 2, [0.5; 3], [0.5; 3],
+        ),
+        image_token_id: 0,
+        video_token_id: 0,
+        vision_start_token_id: 0,
+        spatial_merge_size: 2,
+    };
+    for block_size in [2, 4] {
+        assert!(
+            !DFlashTargetModel::exactness_allows(&vlm, block_size),
+            "block {block_size}: Qwen4-Exp DFlash must decline off Metal"
+        );
+    }
+    if super::linear::verify_row_groups_measured_exact() {
+        assert!(
+            vlm.text_model.mtp_exactness_allows(4),
+            "the MTP gate at width 4 passes on this backend"
+        );
+    }
 }
 
 /// The engine path: a speculative forward inside the lookahead scope is

@@ -922,7 +922,9 @@ free: on the validation pairing the strict alternation cost roughly 27% of
 the combined two-request aggregate decode throughput, so
 `MLXCEL_MTP_TICK_SLICE=0` restores the legacy run-to-completion burst for
 deployments that serve speculative requests without concurrent classic traffic
-and want raw speculative throughput. DFlash B=1 and every B>1 batched burst
+and want raw speculative throughput. The legacy burst checks the same
+block-vs-chain exactness gate the slice start does (#4228), so a pairing the
+probe declines serves classic decode under either setting. DFlash B=1 and every B>1 batched burst
 still run to completion inside one tick regardless of the flag. Concurrent
 speculative requests that share a prompt length, `max_tokens`, and sampling
 config can instead run as one B>1 batched burst, but that path is experimental

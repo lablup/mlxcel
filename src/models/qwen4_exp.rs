@@ -931,17 +931,18 @@ impl Qwen4ExpModel {
 
     /// [`Self::logits`] for a speculative verify block: the LM head is
     /// applied in the row groups whose kernel matches single-row decode (see
-    /// `linear::decode_equivalent_projection`). A quantized tied head takes
-    /// the same row groups as a quantized projection (issue #4228).
+    /// `linear::decode_equivalent_projection`). Off Metal a tied head takes
+    /// the row groups of a verify projection too, a packed table those of a
+    /// quantized one and a dense table one row at a time (issue #4228); on
+    /// Metal it keeps its single call.
     fn logits_decode_equivalent(&self, hidden: &MlxArray) -> UniquePtr<MlxArray> {
         match &self.lm_head {
             Some(lm_head) => linear::decode_equivalent_projection(lm_head, hidden),
-            None if matches!(self.embed_tokens, UnifiedEmbedding::Quantized(_)) => {
-                linear::quantized_rows_decode_equivalent(hidden, |rows| {
-                    self.embed_tokens.as_linear(rows)
-                })
-            }
-            None => self.embed_tokens.as_linear(hidden),
+            None => linear::verify_rows(
+                hidden,
+                !matches!(self.embed_tokens, UnifiedEmbedding::Regular(_)),
+                |rows| self.embed_tokens.as_linear(rows),
+            ),
         }
     }
 
@@ -1360,16 +1361,18 @@ impl Qwen4ExpModel {
     /// rollback replay take the chain-parity route, which runs a block of at
     /// most `CHAIN_PARITY_SEQUENTIAL_MAX_T` rows as those same precise single
     /// steps (a wider block takes the chunked scan, and the probe declines
-    /// that width without measuring). [`Self::probe_block_chain_exactness`] measures the whole forward
-    /// on every backend (the `M = 1` versus `M = K` kernel dispatch of every
-    /// quantized projection included), memoized per (model, width) through
-    /// [`mtp_exactness_gate`], which also owns the decline log and the
-    /// `MLXCEL_MTP_ALLOW_INEXACT` override.
+    /// that width without measuring). [`Self::probe_block_chain_exactness`]
+    /// measures the whole forward on every backend (the `M = 1` versus
+    /// `M = K` kernel dispatch of every projection included), memoized per
+    /// (model, width) through [`mtp_exactness_gate`], which also owns the
+    /// decline log and the `MLXCEL_MTP_ALLOW_INEXACT` override.
     ///
     /// Used by: `speculative_burst::mtp_capable_target`, the offline
-    /// `run_offline_mtp` gate, and the server DFlash target
-    /// (`DFlashTargetModel::exactness_allows` for `Qwen4ExpVLModel`), whose
-    /// verify block is this forward plus side-branch tap captures.
+    /// `run_offline_mtp` gate, the CLI and server prompt-lookup gates, the
+    /// `speculative_bench` MTP arm, and the server DFlash target
+    /// (`DFlashTargetModel::exactness_allows` for `Qwen4ExpVLModel`, behind a
+    /// Metal precondition until #4291), whose verify block is this forward
+    /// plus side-branch tap captures.
     pub fn mtp_exactness_allows(&self, block_size: usize) -> bool {
         let key = ProbeKey {
             block_size: block_size as u32,

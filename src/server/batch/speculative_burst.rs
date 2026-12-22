@@ -1370,6 +1370,28 @@ fn run_mtp_burst(
         }
     };
 
+    // The exactness gate at this width. The tick-slice start
+    // (`BatchScheduler::start_mtp_slice_b1`) checks it before slice 0; the
+    // legacy run-to-completion burst (`MLXCEL_MTP_TICK_SLICE=0`) reaches here
+    // without that check, so it is made here for every family (#4228: the
+    // Qwen3.8-Flash-Next / Qwen4 arm above no longer declines off Metal on
+    // its own). Memoized per (model, width) and warmed at worker startup, so
+    // a repeat costs a lookup.
+    if !mtp_capable_target(ctx.model, block_size) {
+        static DECLINE_LOGGED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !DECLINE_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                block_size,
+                "MTP speculative dispatch declined: the exactness gate declined {} at \
+                 this block size on this hardware; falling back to classic decode (logged \
+                 once per process)",
+                model_variant_label(ctx.model),
+            );
+        }
+        return Err(BurstOutcome::DeclineToClassic);
+    }
+
     // Adopted prompt-cache prefix (issue #518): resolve where the suffix
     // prefill starts. `None` means the whole prompt is already cached
     // (`prefill_start_offset >= prompt_len`) with no suffix position to sample

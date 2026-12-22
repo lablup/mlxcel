@@ -237,7 +237,12 @@ impl Qwen4ExpGatedDeltaNet {
                 if mlxcel_core::array_dtype(&weight.scales) == mlxcel_core::array_dtype(inputs))
         });
         let (qkv, z, b_proj, a) = if let Some(linear) = fused {
-            let projected = super::linear::verify_rows_projection(linear, inputs);
+            // Classic single-row decode keeps the plain call.
+            let projected = if decode_equivalent {
+                super::linear::verify_rows_projection(linear, inputs)
+            } else {
+                linear.forward(inputs)
+            };
             let widths = [
                 self.conv_dim,
                 self.num_v_heads * self.head_v_dim,
@@ -405,8 +410,9 @@ impl Qwen4ExpGatedDeltaNet {
     /// ran, so the replayed state is the state `keep` single steps would have
     /// left (the float32 state and the chain-parity route make a `T = keep`
     /// block and `keep` single steps agree on Metal and on the ops fallback,
-    /// which the MTP exactness probe measures per checkpoint). The convolution window is the `kernel - 1`
-    /// rows of the captured input that end at the last kept position.
+    /// which the MTP exactness probe measures per checkpoint). The
+    /// convolution window is the `kernel - 1` rows of the captured input that
+    /// end at the last kept position.
     pub(crate) fn rollback(
         &self,
         cache: &mut GatedDeltaCache,
