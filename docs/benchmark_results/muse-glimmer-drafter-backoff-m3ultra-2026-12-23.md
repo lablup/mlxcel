@@ -26,6 +26,8 @@ Aggregate tok/s over the whole request (prefill included), mean of all rounds. "
 
 The mixed-length "before" column used 8 chat prompts of the same kind on the same host. Two B = 4 cells contain a slow round (73.15 among 105 tok/s for mixed greedy, 62.88 among 104 for sampled): one of the four requests reached the scheduler after the window had formed and ran after it. The window takes the requests that are queued when it starts, as before.
 
+The temperature 0.7 rows compare speed only, not the same kind of text. The assistant drafter runs under the argmax-against-argmax rule ([`speculative-acceptance.md`](../speculative-acceptance.md)): after a sampled first token its burst prints the target's greedy continuation, where classic decode samples every token. That was so before this change, at B = 1 and in windows.
+
 ## Where the time goes
 
 At B = 4 most of the gain is the shared classic step, not drafting. Glimmer's classic decode runs one forward per request, so four rows read every weight four times. A window reads it once, exactly, because the row-invariant product gives row r the bits of its own one-row product. With 4 rows the policy mixes both: a mixed-length window of four 256-token requests took 27 to 59 drafted rounds and 139 to 190 classic steps, a sampled one 14 to 29 drafted rounds and 202 to 222 classic steps. At B = 2 it drafts almost every round (102 to 118 drafted, 5 to 7 classic).

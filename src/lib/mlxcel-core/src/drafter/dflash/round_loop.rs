@@ -1168,7 +1168,10 @@ impl DFlashGenerator {
             );
             // A deterministic draft under sampling: the target tokens are
             // the sampler's draws, so the walk keeps plain sampling's
-            // distribution (issue #3436).
+            // distribution (issue #3436). The sampler applies the token bias
+            // itself, so it reads the raw logits, as a classic step's does: a
+            // bias applied twice here and once there would let the time the
+            // width policy switches change the text (issue #4260).
             let (target_tokens, sampled_logits) = if sampled_verify {
                 let history: Vec<i32> = if self.sampler.needs_token_history() {
                     self.history_from(first_bonus)
@@ -1180,7 +1183,7 @@ impl DFlashGenerator {
                     .prompt_len
                     .map(|len| len + 1 + self.generated_tokens.len());
                 let (tokens, adjusted) = super::sampled_verify::sample_verify_rows(
-                    verify_logits,
+                    target.verify_logits(&verify_out),
                     &draft_tokens,
                     &self.sampler,
                     history,

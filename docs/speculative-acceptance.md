@@ -233,7 +233,7 @@ Cost and speed, measured on an M3 Ultra with Glimmer 1.0 (`muse-glimmer-30b-4bit
 Classic steps inside a burst (issue #4260). A burst whose drafter does not pay runs classic steps instead of drafted rounds. When that switch happens depends on measured times, so it must not change what the stream prints:
 
 - Greedy requests, and requests with a `seed`, run those steps on the same kernel as the verify rows. Their text is the one in the table above, wherever the burst switches. With the default value such a step costs 33.2 ms against 28.0 ms for a decode step without a drafter, so a greedy burst that stops drafting runs at the speed of an `always` server's classic decode, not of a drafter-less one (0.86x default classic when nearly every round is a classic step; no prompt in the record above came to that).
-- Sampled requests without a `seed` have no text to reproduce, so a B = 1 burst takes MLX's one-row `qmv` there, at the cost of plain classic decode. `always` keeps them on the row-invariant product.
+- Requests with `temperature > 0` and no `seed` have no text to reproduce (their first token is a fresh draw, whatever [acceptance rule](#argmax-against-argmax-mtp-dflash-dspark-and-the-muse-glimmer-assistant) the drafter runs under), so a B = 1 burst takes MLX's one-row `qmv` there, at the cost of plain classic decode. `always` keeps them on the row-invariant product.
 - Requests that share a window (up to `--parallel` rows, prompt lengths and `max_tokens` may differ) print the text of their own B = 1 burst. The rows share one weight product per step, which is exact at every row count and width the startup gate passed; the loop uses no other.
 
 Notes:

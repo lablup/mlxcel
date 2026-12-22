@@ -53,9 +53,9 @@ mod speculative;
 pub(crate) use speculative::probed_verify_widths;
 pub use speculative::{VerifyOutput, speculative_buffer_size};
 
-/// Batched (B > 1) DFlash target hooks (issue #4132): per-row prefill into
-/// window over rows with separate caches and its per-row exactness
-/// probe. A child module for the same reason as `speculative`.
+/// Window (B > 1) DFlash target hooks (issue #4260): one forward over rows
+/// with separate caches, and its per-row exactness probe. A child module for
+/// the same reason as `speculative`.
 #[path = "muse_glimmer_batched_speculative.rs"]
 mod batched_speculative;
 pub(crate) use batched_speculative::owned_copy;
