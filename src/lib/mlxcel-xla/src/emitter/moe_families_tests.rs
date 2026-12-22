@@ -254,7 +254,7 @@ fn refused_moe_configs_fail_fast_by_name() {
         .to_string();
     let cases = [
         (base("phimoe", ""), "sparsemixer"),
-        (base("deepseek_v3", ""), "#4197"),
+        (base("deepseek_v3", ""), "kv_lora_rank"),
         (base("gpt_oss", ""), "#4198"),
         (base("olmoe", r#","clip_qkv":8.0"#), "clip_qkv"),
         (

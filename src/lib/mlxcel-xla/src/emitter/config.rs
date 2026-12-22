@@ -182,16 +182,29 @@ pub struct MropeConfig {
     pub layout: MropeLayout,
 }
 
-/// Multi-head latent-attention dimensions used by Youtu-VL's DeepSeek-V3
-/// language backbone.
+/// Multi-head latent-attention dimensions, shared by every MLA family on the
+/// standard decoder (DeepSeek-V2/V3, GLM-4.7-Flash, MiniCPM3, Youtu-VL) and by
+/// Kimi-Linear's attention layers (issue #4197). Parsed by
+/// [`parse_mla`](super::mla_config::parse_mla).
 ///
 /// MLA caches one normalized KV latent plus the decoupled rotary key instead of
-/// materializing one full K/V pair per attention head. These dimensions affect
-/// graph signatures and resident cache shapes, so they are part of [`Config`]
-/// and therefore the compiled-artifact identity.
+/// materializing one full K/V pair per attention head. These dimensions and the
+/// two weight layouts affect graph signatures and resident cache shapes, so
+/// they are part of [`Config`] and therefore the compiled-artifact identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct MlaConfig {
-    pub q_lora_rank: usize,
+    /// The query LoRA rank: `Some` projects q through `q_a_proj`,
+    /// `q_a_layernorm` and `q_b_proj`; `None` (`q_lora_rank: null`,
+    /// DeepSeek-V2-Lite, Kimi-Linear) through one direct `q_proj`.
+    pub q_lora_rank: Option<usize>,
+    /// How the checkpoint ships the latent-to-key/value expansion
+    /// (`kv_b_proj`, or the per-head `embed_q` / `unembed_out` pair), adopted
+    /// from its tensor names by `Config::from_json`.
+    pub kv_layout: mlxcel_model_spec::mla::KvLayout,
+    /// The latent RMSNorm epsilon: `false` uses `rms_norm_eps` (Kimi-Linear),
+    /// `true` the DeepSeek-style references' fixed
+    /// [`LATENT_NORM_EPS`](mlxcel_model_spec::mla::LATENT_NORM_EPS).
+    pub fixed_latent_eps: bool,
     pub kv_lora_rank: usize,
     pub qk_nope_head_dim: usize,
     pub qk_rope_head_dim: usize,
@@ -930,6 +943,24 @@ fn bf16_round(value: f32) -> f32 {
     f32::from_bits(rounded & 0xFFFF_0000)
 }
 
+/// The MiniCPM scalars shared by MiniCPM and MiniCPM3: the `scale_emb`
+/// embedding multiplier, the `scale_depth / sqrt(n_layers)` residual
+/// multiplier, and the `hidden_size / dim_model_base` logit divide (the LM head
+/// is bias-free, so dividing the pre-head hidden is a logit divide). Nothing is
+/// set without `scale_emb`.
+fn minicpm_scalars(
+    of: &impl Fn(&str) -> Option<f64>,
+    hidden: usize,
+    n_layers: usize,
+) -> (Option<f32>, Option<f32>, Option<f32>) {
+    let Some(scale_emb) = of("scale_emb") else {
+        return (None, None, None);
+    };
+    let residual = of("scale_depth").map(|sd| (sd / (n_layers as f64).sqrt()) as f32);
+    let logit_div = of("dim_model_base").map(|dmb| (hidden as f64 / dmb) as f32);
+    (Some(scale_emb as f32), residual, logit_div)
+}
+
 impl Config {
     /// Whether any MoE layer routes with the softmax router. The IREE decode
     /// compile keeps the default dispatch fusion for these configs (#3349).
@@ -1383,6 +1414,8 @@ impl Config {
         // default (an explicit config field always wins).
         let mut qkv_bias = false;
         let mut tie_default = true;
+        // The HF `default_theta` for a family whose configs omit `rope_theta`.
+        let mut rope_theta_default: Option<f64> = None;
         let mut embed_scale = false;
         let mut norm_one_plus = false;
         let mut mlp_geglu = false;
@@ -1452,18 +1485,9 @@ impl Config {
                 // leftovers that Transformers' Llama and the MLX Llama ignore;
                 // applying them again scaled the hidden state twice, and
                 // minicpm-2b-sft-4bit-llama-format-mlx decoded `>` forever (#4190).
-                if model_type == Some("minicpm")
-                    && let Some(se) = of("scale_emb")
-                {
-                    embedding_multiplier = Some(se as f32);
-                    if let Some(sd) = of("scale_depth") {
-                        residual_multiplier = Some((sd / (n_layers as f64).sqrt()) as f32);
-                    }
-                    if let Some(dmb) = of("dim_model_base") {
-                        // Dividing the pre-head hidden by hidden/dim_model_base is a
-                        // logit divide (the LM head is bias-free).
-                        logit_div = Some((hidden as f64 / dmb) as f32);
-                    }
+                if model_type == Some("minicpm") {
+                    (embedding_multiplier, residual_multiplier, logit_div) =
+                        minicpm_scalars(&of, hidden, n_layers);
                 }
             }
             // Mistral is the Llama forward (no bias, plain RoPE) with GQA; it is
@@ -1494,37 +1518,37 @@ impl Config {
                     one_plus: false,
                 });
             }
-            Some("youtu_vl") => {
-                if ob("attention_bias") == Some(true) {
-                    return Err("the OpenXLA Youtu-VL MLA emitter does not support \
-                         attention_bias = true for q_a_proj, kv_a_proj_with_mqa, \
-                         or o_proj"
-                        .to_string());
-                }
-                let parsed = MlaConfig {
-                    q_lora_rank: u("q_lora_rank")?,
-                    kv_lora_rank: u("kv_lora_rank")?,
-                    qk_nope_head_dim: u("qk_nope_head_dim")?,
-                    qk_rope_head_dim: u("qk_rope_head_dim")?,
-                    v_head_dim: u("v_head_dim")?,
+            // Multi-head latent attention families on the standard decoder
+            // (issue #4197): one shared MLA reader and attention emit. The MoE
+            // FFN of DeepSeek-V2/V3 and GLM-4.7-Flash is built by the `moe`
+            // block below; MiniCPM3 is dense and adds the MiniCPM scalars.
+            Some(
+                family
+                @ ("youtu_vl" | "deepseek_v2" | "deepseek_v3" | "glm4_moe_lite" | "minicpm3"),
+            ) => {
+                let rope = match family {
+                    "deepseek_v2" => super::mla_config::MlaRope::Interleaved,
+                    "minicpm3" => super::mla_config::MlaRope::HalfSplit,
+                    _ => super::mla_config::MlaRope::InterleaveFlag,
                 };
-                if parsed.q_lora_rank == 0
-                    || parsed.kv_lora_rank == 0
-                    || parsed.qk_nope_head_dim == 0
-                    || parsed.qk_rope_head_dim == 0
-                    || parsed.v_head_dim == 0
-                {
-                    return Err("Youtu-VL MLA dimensions must all be positive".to_string());
+                let attention = super::mla_config::mla_attention(v, family, rope)?;
+                mla = Some(attention.mla);
+                head_dim = attention.head_dim;
+                rope_interleaved = attention.rope_interleaved;
+                rotary_dim = Some(attention.rotary_dim);
+                attention_multiplier = attention.attention_multiplier;
+                match family {
+                    // HF DeepSeek-V2/V3 and GLM-4.7-Flash default to untied.
+                    "deepseek_v2" | "deepseek_v3" | "glm4_moe_lite" => tie_default = false,
+                    "minicpm3" => {
+                        (embedding_multiplier, residual_multiplier, logit_div) =
+                            minicpm_scalars(&of, hidden, n_layers);
+                        // MiniCPM3-4B ships no `rope_theta`; HF reads the
+                        // `RotaryEmbeddingConfigMixin.default_theta` of 10000.
+                        rope_theta_default = Some(10_000.0);
+                    }
+                    _ => {}
                 }
-                if !parsed.qk_rope_head_dim.is_multiple_of(2) {
-                    return Err(
-                        "Youtu-VL qk_rope_head_dim must be even for interleaved RoPE".to_string(),
-                    );
-                }
-                mla = Some(parsed);
-                head_dim = parsed.q_head_dim();
-                rope_interleaved = ob("rope_interleave").unwrap_or(true);
-                rotary_dim = Some(parsed.qk_rope_head_dim);
             }
             Some("gemma") => {
                 // Gemma1: Llama-shaped norm placement, but embedding scale, `(1+w)`
@@ -1771,15 +1795,6 @@ impl Config {
                 residual_multiplier = of("residual_multiplier").map(|x| x as f32);
                 logit_div = of("logits_scaling").map(|x| x as f32);
             }
-            Some("minicpm3") => {
-                return Err(
-                    "the OpenXLA emitter does not yet support MiniCPM3: its MLA \
-                     attention (q/kv LoRA latent projections with separate nope/rope \
-                     head dims) and LongRoPE are a follow-up to this dense arch pack \
-                     (issue #498)"
-                        .to_string(),
-                );
-            }
             // MoE families (issues #500 / #501 / #4196). The attention flags are set
             // here; the MoE FFN itself is built by the `moe` block below. Mixtral is
             // Llama-style attention (no bias, plain RoPE); Qwen2-MoE is Qwen2
@@ -1848,15 +1863,6 @@ impl Config {
                 }
                 rope_interleaved = true;
             }
-            Some("deepseek_v2") | Some("deepseek_v3") => {
-                return Err(
-                    "DeepSeek-V2/V3 use multi-head latent attention (compressed q/kv \
-                     LoRA latent projections with a decoupled RoPE head) on the standard \
-                     decoder path, which the shared attention core does not reproduce \
-                     yet (#4197)"
-                        .to_string(),
-                );
-            }
             Some("phimoe") => {
                 return Err("PhiMoE (Phi-3.5-MoE) routes with sparsemixer (a two-step \
                             masked top-2 selection), which neither the softmax nor the \
@@ -1875,7 +1881,9 @@ impl Config {
                      Qwen3, Gemma1/2/3, SmolLM3, OLMo2/3, Seed-OSS, MiMo, InternLM3, ExaOne, \
                      Cohere, Cohere2, Phi3, Phi4MM, Molmo, Molmo2, StableLM, StarCoder2, Granite, and MiniCPM, plus \
                      the Mixtral, Qwen2-MoE, Qwen3-MoE, OLMoE, GLM-4.5, dots.llm1, \
-                     ERNIE-4.5-MoE, and GraniteMoE mixture-of-experts architectures; \
+                     ERNIE-4.5-MoE, and GraniteMoE mixture-of-experts architectures, \
+                     plus the multi-head latent attention families DeepSeek-V2, \
+                     DeepSeek-V3, GLM-4.7-Flash, MiniCPM3, and Youtu-VL; \
                      config.json model_type = {other:?} (other MoE / MLA / \
                      novel-activation variants are follow-ups)"
                 ));
@@ -2123,6 +2131,16 @@ impl Config {
                     "glm4_moe"
                 },
             )?),
+            // DeepSeek-V3 and GLM-4.7-Flash route like GLM-4.5 (grouped sigmoid
+            // with a correction bias); DeepSeek-V2 softmax-routes (issue #4197).
+            Some("deepseek_v3") => {
+                Some(super::moe_families::deepseek_sigmoid_moe(v, "deepseek_v3")?)
+            }
+            Some("glm4_moe_lite") => Some(super::moe_families::deepseek_sigmoid_moe(
+                v,
+                "glm4_moe_lite",
+            )?),
+            Some("deepseek_v2") => Some(super::moe_families::deepseek_v2_moe(v)?),
             Some("ernie4_5_moe") => Some(super::moe_families::ernie4_5_moe(v, n_layers)?),
             Some("granitemoe") => Some(super::moe_families::granitemoe(v, quantization.is_some())?),
             _ => None,
@@ -2185,7 +2203,10 @@ impl Config {
             n_kv: u("num_key_value_heads")?,
             head_dim,
             eps,
-            rope_theta: f("rope_theta")?,
+            rope_theta: match (of("rope_theta"), rope_theta_default) {
+                (None, Some(default)) => default,
+                _ => f("rope_theta")?,
+            },
             vocab: u("vocab_size")?,
             rope,
             qkv_bias,
@@ -2257,6 +2278,9 @@ impl Config {
         let mut config = Self::from_json_str(&s).map_err(|e| format!("{}: {e}", p.display()))?;
         // ERNIE-4.5-MoE routes on its checkpoint's correction bias, if any (#4196).
         super::moe_families::adopt_ernie_correction_bias(&mut config, model_dir)?;
+        // An MLA family declares the latent expansion its checkpoint ships:
+        // `kv_b_proj` or the split `embed_q` / `unembed_out` pair (#4197).
+        super::mla_config::adopt_kv_layout(&mut config, model_dir)?;
         // Resolve every packed tensor from the headers before any weight loads,
         // so an unsupported or inconsistent spec fails here (issue #4193).
         super::quant_plan::validate_checkpoint_quantization(model_dir, &config)
@@ -2742,15 +2766,16 @@ mod tests {
                 .contains("yarn"),
             "yarn rope rejected"
         );
-        // An architecture the emitter cannot reproduce (MoE / MLA glm4 variant).
+        // GLM-4.7-Flash is an MLA family since #4197: a config without its MLA
+        // dimensions is refused by the missing field.
         let glm = r#"{"model_type":"glm4_moe_lite","hidden_size":8,"intermediate_size":16,
             "num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,
             "rms_norm_eps":1e-5,"rope_theta":1e4,"vocab_size":10}"#;
         assert!(
             Config::from_json_str(glm)
                 .unwrap_err()
-                .contains("model_type"),
-            "unsupported model_type rejected"
+                .contains("kv_lora_rank"),
+            "incomplete MLA config rejected"
         );
     }
 

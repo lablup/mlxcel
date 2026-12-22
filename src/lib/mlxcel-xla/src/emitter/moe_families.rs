@@ -22,7 +22,8 @@
 //!
 //! | family | routing | bank |
 //! |---|---|---|
-//! | GLM-4.5 (`glm4_moe`), dots.llm1 (`dots1`) | grouped sigmoid with a correction bias | stacked, leading dense layers |
+//! | GLM-4.5 (`glm4_moe`), dots.llm1 (`dots1`), DeepSeek-V3 (`deepseek_v3`), GLM-4.7-Flash (`glm4_moe_lite`) | grouped sigmoid with a correction bias | stacked, leading dense layers |
+//! | DeepSeek-V2 (`deepseek_v2`) | softmax top-k (`greedy`) | stacked, leading dense layers |
 //! | ERNIE-4.5-MoE (`ernie4_5_moe`) | softmax, corrected selection | stacked, a dense/MoE layer schedule |
 //! | GraniteMoE (`granitemoe`) | softmax top-k, renormalized | fused gate/up (`input_linear`) |
 
@@ -161,12 +162,11 @@ pub(super) fn deepseek_sigmoid_moe(v: &Value, family: &'static str) -> Result<Mo
              correction-bias noaux_tc selection)"
         ));
     }
-    if family == "dots1" && f.opt_usize("moe_layer_freq")?.unwrap_or(1) != 1 {
-        return Err(
-            "dots1 moe_layer_freq other than 1 is not supported (every layer past \
-                    first_k_dense_replace is MoE)"
-                .to_string(),
-        );
+    if family != "glm4_moe" && f.opt_usize("moe_layer_freq")?.unwrap_or(1) != 1 {
+        return Err(format!(
+            "{family} moe_layer_freq other than 1 is not supported (every layer past \
+             first_k_dense_replace is MoE)"
+        ));
     }
     let n_experts = f.usize("n_routed_experts")?;
     let top_k = f.usize("num_experts_per_tok")?;
@@ -228,6 +228,92 @@ pub(super) fn deepseek_sigmoid_moe(v: &Value, family: &'static str) -> Result<Mo
             } else {
                 "switch_mlp"
             }),
+            shared: Some("shared_experts"),
+            correction_bias: "gate.e_score_correction_bias",
+        },
+    })
+}
+
+/// DeepSeek-V2 (`deepseek_v2`, issue #4197): softmax scores over every
+/// expert, then the `greedy` top-k (`topk_method`). The reference
+/// (`modeling_deepseek.py` `MoEGate`) renormalizes the picks only when
+/// `norm_topk_prob` and `top_k > 1`, and otherwise scales them by
+/// `routed_scaling_factor`, never both. The first `first_k_dense_replace`
+/// layers are dense, and `n_shared_experts` always-on experts are one ungated
+/// SwiGLU of `n_shared_experts * moe_intermediate_size`.
+///
+/// `group_limited_greedy` (full DeepSeek-V2) masks all but the best
+/// `topk_group` groups by their best softmax score, which the shared softmax
+/// router does not compute; it is accepted only when it keeps every group
+/// (`topk_group >= n_group`, identical to `greedy`) and refused otherwise.
+pub(super) fn deepseek_v2_moe(v: &Value) -> Result<MoeConfig, String> {
+    let family = "deepseek_v2";
+    let f = Fields { v, family };
+    let scoring = f.str_or("scoring_func", "softmax")?;
+    if scoring != "softmax" {
+        return Err(format!(
+            "{family} scoring_func {scoring:?} is not supported (the router is softmax)"
+        ));
+    }
+    let n_group = f.opt_usize("n_group")?.unwrap_or(1);
+    let topk_group = f.opt_usize("topk_group")?.unwrap_or(1);
+    match f.str_or("topk_method", "greedy")? {
+        "greedy" => {}
+        "group_limited_greedy" if topk_group >= n_group => {}
+        "group_limited_greedy" => {
+            return Err(format!(
+                "{family} topk_method \"group_limited_greedy\" with topk_group \
+                 {topk_group} < n_group {n_group} is not supported (the shared softmax \
+                 router has no per-group expert mask)"
+            ));
+        }
+        other => {
+            return Err(format!(
+                "{family} topk_method {other:?} is not supported (the router is the \
+                 softmax greedy top-k)"
+            ));
+        }
+    }
+    if f.opt_usize("moe_layer_freq")?.unwrap_or(1) != 1 {
+        return Err(format!(
+            "{family} moe_layer_freq other than 1 is not supported (every layer past \
+             first_k_dense_replace is MoE)"
+        ));
+    }
+    let n_experts = f.usize("n_routed_experts")?;
+    let top_k = f.usize("num_experts_per_tok")?;
+    let inter = f.usize("moe_intermediate_size")?;
+    check_counts(family, n_experts, top_k, inter)?;
+    let routed_scaling_factor = f.f64_or("routed_scaling_factor", 1.0)?;
+    if !routed_scaling_factor.is_finite() {
+        return Err(format!(
+            "{family} routed_scaling_factor {routed_scaling_factor} must be finite"
+        ));
+    }
+    let renormalize = f.bool_or("norm_topk_prob", false)? && top_k > 1;
+    let n_shared = f.opt_usize("n_shared_experts")?.unwrap_or(0);
+    Ok(MoeConfig {
+        n_experts,
+        top_k,
+        intermediate: inter,
+        norm_topk_prob: renormalize,
+        routed_scaling_factor: if renormalize {
+            1.0
+        } else {
+            routed_scaling_factor
+        },
+        scoring: MoeScoring::Softmax,
+        expert_act: ExpertAct::SwiGlu,
+        shared: (n_shared > 0).then_some(SharedExpertConfig {
+            intermediate: shared_width(family, n_shared, inter)?,
+            gated: false,
+        }),
+        first_k_dense: f.opt_usize("first_k_dense_replace")?.unwrap_or(0),
+        layer_mask: None,
+        weight_prefix: "mlp",
+        names: MoeTensorNames {
+            router: Some("gate"),
+            bank: ExpertBank::Stacked("switch_mlp"),
             shared: Some("shared_experts"),
             correction_bias: "gate.e_score_correction_bias",
         },
