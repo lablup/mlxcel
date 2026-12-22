@@ -248,6 +248,8 @@ pub(crate) fn add_bank_bias(b: &mut Builder, x: Val, bias: Option<&Val>, dims: &
 /// The routed experts' masked-dense combine: compute every expert's SwiGLU over
 /// the shared normed hidden `hn` (batched over the expert axis of the stacked
 /// weights), then combine by the `[N, E]` top-k weights, giving `[N, H]`.
+/// With `input_scale` (`[N, E]`, Llama 4) each expert's input row is scaled
+/// by its weight first, and `combine` is the 0/1 selection matrix.
 #[allow(clippy::too_many_arguments)]
 fn routed_experts(
     b: &mut Builder,
@@ -256,6 +258,7 @@ fn routed_experts(
     k: &Consts,
     hn: &Val,
     combine: &Val,
+    input_scale: Option<&Val>,
     n: usize,
     h: usize,
 ) -> Val {
@@ -263,6 +266,17 @@ fn routed_experts(
     let i = moe.intermediate;
     // broadcast hn[N,H] to [E,N,H] so every expert sees the same tokens.
     let hn_e = b.broadcast(hn, &[1, 2], vec![e, n, h]); // [E, N, H]
+    // Llama 4 (issue #4201): the routing weights scale each expert's input;
+    // the caller then combines the outputs with the 0/1 selection matrix.
+    let hn_e = match input_scale {
+        Some(scale) => {
+            let scale = b.transpose(scale, &[1, 0]); // [E, N]
+            let scale = b.dot_operand(&scale);
+            let scale = b.broadcast(&scale, &[0, 1], vec![e, n, h]);
+            b.multiply(&hn_e, &scale)
+        }
+        None => hn_e,
+    };
     let bias = mw.bias.as_ref();
     // [E,N,H] x [E,I,H] (batch e, contract h) -> [E,N,I], plus the expert bias.
     let gate = mw.w_gate.as_ref().map(|w| {
@@ -365,9 +379,15 @@ pub(crate) fn moe_block(
     let route = moe_routing::route(b, moe, mw, k, &logits, n);
     let routed = if matches!(mw.w_up, ExpertProj::Packed(_)) {
         moe_packed::routed_experts(b, moe, mw, k, hn, &route, n, h, dispatch)
+    } else if moe.scoring.scales_input() {
+        // The `[N, E]` weights scale each expert's input; the outputs are
+        // summed over the selected experts.
+        let scale = moe_routing::combine_matrix(b, k, &route, n, moe.n_experts);
+        let select = moe_routing::selection_matrix(b, k, &route, n, moe.n_experts);
+        routed_experts(b, moe, mw, k, hn, &select, Some(&scale), n, h)
     } else {
         let combine = moe_routing::combine_matrix(b, k, &route, n, moe.n_experts);
-        routed_experts(b, moe, mw, k, hn, &combine, n, h) // [N, H]
+        routed_experts(b, moe, mw, k, hn, &combine, None, n, h) // [N, H]
     };
     match &mw.shared {
         Some(sh) => {

@@ -303,6 +303,8 @@ pub(super) fn from_json(
         qk_norm: Some(QkNorm {
             per_head: true,
             one_plus: true,
+            weightless: false,
+            rope_layers_only: false,
         }),
         // The attention `q_proj` emits a per-head output gate (`attn_output_gate`,
         // true in every released Qwen3-Next / Qwen3.5 text config).
@@ -355,7 +357,9 @@ mod tests {
             c.qk_norm,
             Some(QkNorm {
                 per_head: true,
-                one_plus: true
+                one_plus: true,
+                weightless: false,
+                rope_layers_only: false,
             })
         );
         assert_eq!(c.rotary_dim, Some(4));

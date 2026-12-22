@@ -1,0 +1,193 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Llama 4 text-decoder facts shared by the MLX model and the OpenXLA
+//! emitter (issue #4201).
+//!
+//! Llama 4 differs from a Llama decoder in its layer schedules and in a
+//! position-dependent query scale, and both backends read those facts here:
+//!
+//! - **NoPE layers.** `no_rope_layers[i]` is 1 when layer `i` rotates with
+//!   RoPE and 0 when it skips it; without the list every fourth layer is NoPE
+//!   ([`default_uses_rope`]).
+//! - **Chunked attention.** A RoPE layer attends only within its
+//!   `attention_chunk_size` block of positions; a NoPE layer attends to the
+//!   whole causal context.
+//! - **Attention temperature tuning.** A NoPE layer scales its queries by
+//!   [`temperature_scale`] of the absolute position.
+//! - **MoE schedule.** `moe_layers` lists the MoE layers; without it every
+//!   `interleave_moe_layer_step`-th layer is one ([`interleaved_moe_layer`]).
+//!
+//! The values follow Hugging Face `Llama4TextConfig` and
+//! `Llama4TextAttention`.
+
+/// The default `attention_chunk_size` (Hugging Face `Llama4TextConfig`).
+pub const DEFAULT_ATTENTION_CHUNK_SIZE: usize = 8192;
+
+/// The default temperature-tuning `floor_scale`.
+pub const DEFAULT_FLOOR_SCALE: usize = 8192;
+
+/// The default temperature-tuning `attn_scale`.
+pub const DEFAULT_ATTN_SCALE: f32 = 0.1;
+
+/// The default dense-layer MLP width (`intermediate_size_mlp`).
+pub const DEFAULT_INTERMEDIATE_SIZE_MLP: usize = 16384;
+
+/// Every `NO_ROPE_LAYER_INTERVAL`-th layer is NoPE when the config has no
+/// `no_rope_layers` list.
+pub const NO_ROPE_LAYER_INTERVAL: usize = 4;
+
+/// The MoE FFN prefix under a decoder layer.
+pub const FEED_FORWARD: &str = "feed_forward";
+
+/// The router stem under [`FEED_FORWARD`] (`router.weight`).
+pub const ROUTER: &str = "router";
+
+/// The stacked expert bank stem under [`FEED_FORWARD`] (MLX conversions
+/// split Hugging Face's fused `gate_up_proj` into `gate_proj` / `up_proj`).
+pub const EXPERTS: &str = "experts";
+
+/// The always-on shared expert stem under [`FEED_FORWARD`].
+pub const SHARED_EXPERT: &str = "shared_expert";
+
+/// Whether layer `li` rotates with RoPE when the config has no
+/// `no_rope_layers` list: every layer but each fourth one.
+#[must_use]
+pub fn default_uses_rope(li: usize) -> bool {
+    !(li + 1).is_multiple_of(NO_ROPE_LAYER_INTERVAL)
+}
+
+/// Whether each layer rotates with RoPE: the declared `no_rope_layers` flags
+/// (1 rotates, 0 skips) when present and non-empty, else
+/// [`default_uses_rope`]. Hugging Face treats an empty list like a missing
+/// one.
+///
+/// # Errors
+/// When the declared list does not have `n_layers` entries or holds a value
+/// other than 0 or 1.
+pub fn uses_rope_layers(declared: Option<&[u64]>, n_layers: usize) -> Result<Vec<bool>, String> {
+    match declared.filter(|list| !list.is_empty()) {
+        None => Ok((0..n_layers).map(default_uses_rope).collect()),
+        Some(list) if list.len() != n_layers => Err(format!(
+            "Llama 4 no_rope_layers has {} entries for {n_layers} layers",
+            list.len()
+        )),
+        Some(list) => list
+            .iter()
+            .enumerate()
+            .map(|(i, &flag)| match flag {
+                0 => Ok(false),
+                1 => Ok(true),
+                other => Err(format!(
+                    "Llama 4 no_rope_layers[{i}] = {other} must be 0 (NoPE) or 1 (RoPE)"
+                )),
+            })
+            .collect(),
+    }
+}
+
+/// Whether layer `li` is a MoE layer under `interleave_moe_layer_step`:
+/// layers `step - 1, 2 * step - 1, ...` (Hugging Face
+/// `range(step - 1, n_layers, step)`). A zero step has no MoE layer.
+#[must_use]
+pub fn interleaved_moe_layer(li: usize, step: usize) -> bool {
+    step > 0 && li % step == step - 1
+}
+
+/// The per-layer MoE mask: the declared `moe_layers` indices when present,
+/// else the [`interleaved_moe_layer`] schedule of `step`.
+///
+/// # Errors
+/// When a declared index is not below `n_layers`.
+pub fn moe_layer_mask(
+    declared: Option<&[u64]>,
+    step: usize,
+    n_layers: usize,
+) -> Result<Vec<bool>, String> {
+    match declared {
+        None => Ok((0..n_layers)
+            .map(|li| interleaved_moe_layer(li, step))
+            .collect()),
+        Some(list) => {
+            let mut mask = vec![false; n_layers];
+            for &li in list {
+                let slot = usize::try_from(li)
+                    .ok()
+                    .and_then(|li| mask.get_mut(li))
+                    .ok_or_else(|| format!("Llama 4 moe_layers names layer {li} of {n_layers}"))?;
+                *slot = true;
+            }
+            Ok(mask)
+        }
+    }
+}
+
+/// The NoPE-layer query scale at absolute position `pos`:
+/// `log1p(floor((pos + 1) / floor_scale)) * attn_scale + 1`, in the f32
+/// operation order of Hugging Face `Llama4TextAttention` (the position is
+/// widened to f32 before the division).
+#[must_use]
+pub fn temperature_scale(pos: usize, floor_scale: usize, attn_scale: f32) -> f32 {
+    let steps = ((pos as f32 + 1.0) / floor_scale as f32).floor();
+    steps.ln_1p() * attn_scale + 1.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Hugging Face values at the edges of the first `floor_scale` block:
+    /// 1 at position 0 and 8190, `1 + 0.1 * ln 2` from position 8191 (whose
+    /// `pos + 1` reaches 8192) on.
+    #[test]
+    fn temperature_scale_matches_hugging_face_values() {
+        let s = |pos| temperature_scale(pos, DEFAULT_FLOOR_SCALE, DEFAULT_ATTN_SCALE);
+        let ln2 = 1.0 + 0.1 * std::f32::consts::LN_2;
+        assert_eq!(s(0), 1.0);
+        assert_eq!(s(8190), 1.0);
+        assert!((s(8191) - ln2).abs() < 1e-7, "{}", s(8191));
+        assert!((s(8192) - ln2).abs() < 1e-7, "{}", s(8192));
+        let ln3 = 1.0 + 0.1 * 3f32.ln();
+        assert!((s(2 * 8192 - 1) - ln3).abs() < 1e-7);
+    }
+
+    #[test]
+    fn default_schedule_marks_every_fourth_layer_nope() {
+        let flags = uses_rope_layers(None, 8).unwrap();
+        assert_eq!(flags, [true, true, true, false, true, true, true, false]);
+        assert_eq!(uses_rope_layers(Some(&[]), 4).unwrap(), flags[..4]);
+        assert_eq!(
+            uses_rope_layers(Some(&[0, 1]), 2).unwrap(),
+            [false, true],
+            "a declared list wins"
+        );
+        assert!(uses_rope_layers(Some(&[1]), 2).is_err());
+        assert!(uses_rope_layers(Some(&[2, 1]), 2).is_err());
+    }
+
+    #[test]
+    fn moe_schedule_follows_the_step_or_the_list() {
+        assert_eq!(moe_layer_mask(None, 1, 3).unwrap(), [true, true, true]);
+        assert_eq!(
+            moe_layer_mask(None, 2, 4).unwrap(),
+            [false, true, false, true]
+        );
+        assert_eq!(moe_layer_mask(None, 0, 2).unwrap(), [false, false]);
+        assert_eq!(
+            moe_layer_mask(Some(&[0, 2]), 1, 3).unwrap(),
+            [true, false, true]
+        );
+        assert!(moe_layer_mask(Some(&[3]), 1, 3).is_err());
+    }
+}

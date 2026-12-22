@@ -826,7 +826,8 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
         }
         // q/k norms (Qwen3 / Gemma3 per-head, OLMo2/3 flat), q then k. Only an
         // attention layer has them (a PLaMo 2 Mamba block has none).
-        if cfg.qk_norm.is_some() && has_attn {
+        // Llama 4's L2 norm has no weight (#4201).
+        if cfg.has_qk_norm_weights() && has_attn {
             out.push(WeightSpec::Whole(format!("{p}{}", s.q_norm)));
             out.push(WeightSpec::Whole(format!("{p}{}", s.k_norm)));
         }
@@ -2164,7 +2165,9 @@ mod tests {
             config.qk_norm,
             Some(crate::emitter::QkNorm {
                 per_head: true,
-                one_plus: false
+                one_plus: false,
+                weightless: false,
+                rope_layers_only: false,
             })
         );
         let specs = weight_specs_q(&config, false);

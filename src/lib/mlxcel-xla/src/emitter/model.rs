@@ -40,7 +40,7 @@ use super::config::{
 };
 use super::delta::{self, DeltaConfig};
 use super::delta_model;
-use super::layer_attn::{LayerAttn, RopeTableId};
+use super::layer_attn::{AttnWindow, LayerAttn, RopeTableId};
 use super::moe::{self, ExpertProj, MoeBiasW, MoeDispatch, MoeLayerW, MoeSharedW};
 use super::moe_packed::PackedProj;
 use super::rope;
@@ -883,7 +883,8 @@ fn take_layer_weights(
     // q/k norm weights, after the biases. Per-head (Qwen3 / Gemma3) sizes them
     // `[head_dim]`; flat (OLMo2/3) sizes them `[n_q*head_dim]` / `[n_kv*head_dim]`.
     // PLaMo 2 instead scales each head by its own `[heads, head_dim]` row.
-    let (q_norm, k_norm) = match c.qk_norm.filter(|_| has_attn) {
+    // Llama 4's L2 norm has no weight (#4201).
+    let (q_norm, k_norm) = match c.qk_norm.filter(|_| has_attn && c.has_qk_norm_weights()) {
         Some(qn) => {
             let (qsz, ksz) = if c.plamo2.is_some() {
                 (vec![c.n_q, c.head_dim], vec![c.n_kv, c.head_dim])
@@ -1584,14 +1585,20 @@ fn apply_qk_norm(
     c: &Config,
     k: &Consts,
     lw: &LayerW,
+    li: usize,
     q: Val,
     kk: Val,
 ) -> (Val, Val) {
-    let Some(qn) = c.qk_norm else {
+    let Some(qn) = c.layer_qk_norm(li) else {
         return (q, kk);
     };
     if c.plamo2.is_some() {
         return plamo2::head_scaled_qk_norm(b, lw, q, kk);
+    }
+    if qn.weightless {
+        // Llama 4's `Llama4TextL2Norm` (#4201): each head over `head_dim`,
+        // no weight, `eps = rms_norm_eps`.
+        return (last_axis_rms(b, &q, k), last_axis_rms(b, &kk, k));
     }
     let qw = lw
         .q_norm
@@ -2075,6 +2082,9 @@ enum AttnLayout {
         mask: Val,
         mask_local: Option<Val>,
         cache_len: Val,
+        /// Llama 4's NoPE-layer query scale at the decode position (a
+        /// scalar), `Some` only under `Config::attn_temperature` (#4201).
+        qscale: Option<Val>,
     },
     /// Ragged (continuous-batching) decode: `[B, ...]` activations, a per-row
     /// `[B, d]` RoPE gather, a per-row `[B, S]` mask, and an unrolled per-row KV
@@ -2090,6 +2100,8 @@ enum AttnLayout {
         mask_local: Option<Val>,
         pos: Val,
         row_idx: Vec<Val>,
+        /// The per-row `[B]` NoPE-layer query scale (#4201).
+        qscale: Option<Val>,
     },
     /// Prefill: `[Lp, ...]` activations, a per-position `[Lp, d]` RoPE gather, an
     /// `[Lp, Lp]` causal mask, and a whole-block KV write into the zero cache.
@@ -2103,6 +2115,8 @@ enum AttnLayout {
         sin_local: Option<Val>,
         mask: Val,
         mask_local: Option<Val>,
+        /// The per-position `[Lp]` NoPE-layer query scale (#4201).
+        qscale: Option<Val>,
     },
 }
 
@@ -2127,6 +2141,15 @@ fn qkv_post(
 }
 
 impl AttnLayout {
+    /// The NoPE-layer query scale (Llama 4 temperature tuning, #4201).
+    fn qscale(&self) -> Option<&Val> {
+        match self {
+            Self::Single { qscale, .. }
+            | Self::Ragged { qscale, .. }
+            | Self::Prefill { qscale, .. } => qscale.as_ref(),
+        }
+    }
+
     fn adapter_mode(&self) -> Option<&Val> {
         match self {
             Self::Single { adapter_mode, .. }
@@ -2782,7 +2805,7 @@ impl AttnLayout {
 /// always false, so this returns `mask` and the emitted broadcast is
 /// byte-for-byte identical to before.
 fn layer_mask<'a>(mask: &'a Val, mask_local: &'a Option<Val>, c: &Config, li: usize) -> &'a Val {
-    if c.is_sliding_layer(li) {
+    if c.is_windowed_layer(li) {
         mask_local.as_ref().unwrap_or(mask)
     } else {
         mask
@@ -2897,6 +2920,7 @@ pub(crate) fn attention_probs_for_tests(
             mask: any.clone(),
             mask_local: None,
             cache_len: any,
+            qscale: None,
         },
         ScoreLayoutForTests::Ragged { bsz } => AttnLayout::Ragged {
             bsz,
@@ -2909,6 +2933,7 @@ pub(crate) fn attention_probs_for_tests(
             mask_local: None,
             pos: any,
             row_idx: Vec::new(),
+            qscale: None,
         },
         ScoreLayoutForTests::Prefill { lp } => AttnLayout::Prefill {
             lp,
@@ -2919,6 +2944,7 @@ pub(crate) fn attention_probs_for_tests(
             sin_local: None,
             mask: any,
             mask_local: None,
+            qscale: None,
         },
     };
     attention_probs(b, c, k, &layout, scores, sinks)
@@ -3512,6 +3538,35 @@ fn post_attn_norm(
 /// dot shapes. For the Llama family this emits the exact op sequence the paths
 /// inlined (the caller's `add(x, attn_out)` lands at the same point), byte-identical.
 #[allow(clippy::too_many_arguments)]
+/// Llama 4's temperature-tuning query scale (#4201) at each of `pos`'s
+/// positions, f32 of `pos`'s shape: `log1p(floor((pos + 1) / floor_scale)) *
+/// attn_scale + 1`. The floor is the i32 quotient (positions are
+/// non-negative); [`mlxcel_model_spec::llama4::temperature_scale`] is the
+/// scalar reference. `None` without `Config::attn_temperature` or a KV cache.
+pub(crate) fn temperature_qscale(
+    b: &mut Builder,
+    c: &Config,
+    pos: &Val,
+    has_kv: bool,
+) -> Option<Val> {
+    let t = c.attn_temperature.filter(|_| has_kv)?;
+    let shape = pos.ty.shape.clone();
+    let one = b.const_i32(1);
+    let one = b.broadcast(&one, &[], shape.clone());
+    let next = b.add(pos, &one);
+    let floor_scale = b.const_i32(t.floor_scale as i32);
+    let floor_scale = b.broadcast(&floor_scale, &[], shape.clone());
+    let steps = b.divide(&next, &floor_scale);
+    let steps = b.convert(&steps, "f32");
+    let log = b.log_plus_one(&steps);
+    let attn_scale = b.const_f32(t.attn_scale);
+    let attn_scale = b.broadcast(&attn_scale, &[], shape.clone());
+    let scaled = b.multiply(&log, &attn_scale);
+    let onef = b.const_f32(1.0);
+    let onef = b.broadcast(&onef, &[], shape);
+    Some(b.add(&scaled, &onef))
+}
+
 fn emit_attention(
     b: &mut Builder,
     c: &Config,
@@ -3557,7 +3612,7 @@ fn emit_attention(
     let (q, kk) = if c.qk_norm_after_rope {
         (q, kk)
     } else {
-        apply_qk_norm(b, c, k, lw, q, kk)
+        apply_qk_norm(b, c, k, lw, li, q, kk)
     };
     // RoPE, unless this layer skips it: a SmolLM3 NoPE-masked layer, or a Cohere2
     // full-attention (rope_on_sliding_only) layer. On the layer's own RoPE base
@@ -3570,9 +3625,20 @@ fn emit_attention(
     };
     // The normed key is what the cache stores, as in the MLX model.
     let (q, kk) = if c.qk_norm_after_rope {
-        apply_qk_norm(b, c, k, lw, q, kk)
+        apply_qk_norm(b, c, k, lw, li, q, kk)
     } else {
         (q, kk)
+    };
+    // Llama 4 temperature tuning (#4201): a NoPE layer scales its queries
+    // by the position's `log1p(floor((pos + 1) / floor_scale)) *
+    // attn_scale + 1`.
+    let q = match layout.qscale() {
+        Some(scale) if !c.layer_uses_rope(li) => {
+            let lead: Vec<usize> = (0..scale.ty.shape.len()).collect();
+            let scale = b.broadcast(scale, &lead, q.ty.shape.clone());
+            b.multiply(&q, &scale)
+        }
+        _ => q,
     };
     let (kslab, vslab) = layout.write_read_kv(b, k, c, li, &kk, &vv, kcache, vcache);
     let scores = layout.raw_scores(b, c, li, &q, &kslab);
@@ -3772,7 +3838,7 @@ fn decode_scalar_abi_enabled() -> bool {
 /// The single-sequence decode key masks: the global causal mask (keys
 /// `s <= cache_len`, additive 0 / -1e30, shape `[S]`) and, for a windowed
 /// config, the local mask.
-fn decode_key_masks(
+pub(crate) fn decode_key_masks(
     b: &mut Builder,
     c: &Config,
     k: &Consts,
@@ -3793,14 +3859,92 @@ fn decode_key_masks(
     // (Gemma2), so Llama / Qwen2 stay byte-identical. When `W >= context_capacity`
     // the predicate is always true, so it is a value
     // no-op, which is why short-context Gemma2 output is unchanged.
-    let kmask_local = c.sliding_window.map(|w| {
-        let wc = b.const_i32(w as i32);
-        let wb = b.broadcast(&wc, &[], vec![seq]);
-        let age = b.subtract(&clen_b, &ii); // cache_len - s
-        let within = b.compare("LT", &age, &wb, "SIGNED");
-        b.select(&within, &kmask, &negs_s)
-    });
+    let kmask_local = windowed_mask(b, c, &clen_b, &ii, &kmask, &negs_s);
     (kmask, kmask_local)
+}
+
+/// The ragged decode's per-row `[B, S]` key masks: key `s` is valid for row
+/// `b` iff `s <= cache_len[b]`, and the windowed layers' mask on top.
+pub(crate) fn ragged_key_masks(
+    b: &mut Builder,
+    c: &Config,
+    k: &Consts,
+    cache_len: &Val,
+    bsz: usize,
+    seq: usize,
+) -> (Val, Option<Val>) {
+    let ii = b.iota(seq); // [S]
+    let ii_b = b.broadcast(&ii, &[1], vec![bsz, seq]); // entry[b,s] = s
+    let clen_b = b.broadcast(cache_len, &[0], vec![bsz, seq]); // entry[b,s] = cache_len[b]
+    let valid = b.compare("LE", &ii_b, &clen_b, "SIGNED");
+    let zeros = b.broadcast(&k.zero, &[], vec![bsz, seq]);
+    let negs = b.broadcast(&k.neg_big, &[], vec![bsz, seq]);
+    let kmask = b.select(&valid, &zeros, &negs); // [B, S]
+    // Gemma2 local (sliding-window) mask (issue #495), per row: keep key s for
+    // row b iff `cache_len[b] - s < W`. And it into the causal `kmask` with one
+    // more `select`. Emitted only for a windowed config (Gemma2); reused by
+    // every local layer. No-op on the value when `W >= context_capacity`
+    // (short-context parity).
+    let kmask_local = windowed_mask(b, c, &clen_b, &ii_b, &kmask, &negs);
+    (kmask, kmask_local)
+}
+
+/// A token prefill's `[Lp, Lp]` masks: query `i` attends key `j` iff
+/// `j <= i`, and the windowed layers' mask on top (prefill positions are
+/// `0..Lp`, so the buffer index is the position).
+pub(crate) fn token_prefill_masks(
+    b: &mut Builder,
+    c: &Config,
+    k: &Consts,
+    lp: usize,
+) -> (Val, Option<Val>) {
+    // causal mask [Lp, Lp]: query i attends key j iff j <= i -> additive 0/-1e30
+    let irow = b.iota(lp);
+    let row = b.broadcast(&irow, &[0], vec![lp, lp]); // entry[i,j] = i
+    let jcol = b.iota(lp);
+    let col = b.broadcast(&jcol, &[1], vec![lp, lp]); // entry[i,j] = j
+    let le = b.compare("LE", &col, &row, "SIGNED"); // j <= i
+    let zeros = b.broadcast(&k.zero, &[], vec![lp, lp]);
+    let negs = b.broadcast(&k.neg_big, &[], vec![lp, lp]);
+    let cmask = b.select(&le, &zeros, &negs); // [Lp, Lp]
+    // Gemma2 local (sliding-window) mask (issue #495): a local layer keeps key j
+    // for query i iff `i - j < W`. And it into the causal `cmask` with one
+    // more `select`. Emitted only for a windowed config; reused by every
+    // windowed layer. No-op on the value when `W >= Lp`, so a short-prompt
+    // Gemma2 prefill is unchanged.
+    let cmask_local = windowed_mask(b, c, &row, &col, &cmask, &negs);
+    (cmask, cmask_local)
+}
+
+/// The windowed layers' key mask over the base (causal) `mask`, for query
+/// positions `q_pos` and key positions `key_pos` broadcast to the mask's
+/// shape. A sliding window keeps key `s` iff `q - s < W` (Gemma2 #495, in
+/// its original op order); a Llama 4 chunk (#4201) keeps it iff
+/// `s / C == q / C`. `None` when no layer is windowed.
+fn windowed_mask(
+    b: &mut Builder,
+    c: &Config,
+    q_pos: &Val,
+    key_pos: &Val,
+    mask: &Val,
+    negs: &Val,
+) -> Option<Val> {
+    let within = match c.attn_window()? {
+        AttnWindow::Sliding(w) => {
+            let wc = b.const_i32(w as i32);
+            let wb = b.broadcast(&wc, &[], q_pos.ty.shape.clone());
+            let age = b.subtract(q_pos, key_pos); // q - s
+            b.compare("LT", &age, &wb, "SIGNED")
+        }
+        AttnWindow::Chunked(chunk) => {
+            let cc = b.const_i32(chunk as i32);
+            let cb = b.broadcast(&cc, &[], q_pos.ty.shape.clone());
+            let q_chunk = b.divide(q_pos, &cb);
+            let key_chunk = b.divide(key_pos, &cb);
+            b.compare("EQ", &key_chunk, &q_chunk, "SIGNED")
+        }
+    };
+    Some(b.select(&within, mask, negs))
 }
 
 /// Emit the single-sequence decode graph, optionally with the native packed
@@ -3946,6 +4090,7 @@ fn emit_decode_impl(
         mask: kmask,
         mask_local: kmask_local,
         cache_len: a.cache_len.clone(),
+        qscale: temperature_qscale(&mut b, c, &a.pos, has_kv),
     };
 
     let mut kcache = a.kcache.clone();
@@ -4199,7 +4344,7 @@ pub fn emit_decode_batched_with(
     if c.layer_attn_table.is_some() {
         return Err(
             "the OpenXLA uniform batched decode graph does not support per-layer \
-             attention shapes (Gemma 4); use the ragged decode graph"
+             attention shapes (Gemma 4) or schedules (Llama 4); use the ragged decode graph"
                 .to_string(),
         );
     }
@@ -4640,26 +4785,7 @@ fn emit_decode_ragged_impl(
 
     // per-row key mask [B,S]: key s valid for row b iff s <= cache_len[b]
     let (kmask, kmask_local) = if has_kv {
-        let ii = b.iota(seq); // [S]
-        let ii_b = b.broadcast(&ii, &[1], vec![bsz, seq]); // entry[b,s] = s
-        let clen_b = b.broadcast(&a.cache_len, &[0], vec![bsz, seq]); // entry[b,s] = cache_len[b]
-        let valid = b.compare("LE", &ii_b, &clen_b, "SIGNED");
-        let zeros = b.broadcast(&k.zero, &[], vec![bsz, seq]);
-        let negs = b.broadcast(&k.neg_big, &[], vec![bsz, seq]);
-        let kmask = b.select(&valid, &zeros, &negs); // [B, S]
-        // Gemma2 local (sliding-window) mask (issue #495), per row: keep key s for
-        // row b iff `cache_len[b] - s < W`. And it into the causal `kmask` with one
-        // more `select`. Emitted only for a windowed config (Gemma2); reused by
-        // every local layer. No-op on the value when `W >= context_capacity`
-        // (short-context parity).
-        let kmask_local = c.sliding_window.map(|w| {
-            let wc = b.const_i32(w as i32);
-            let wb = b.broadcast(&wc, &[], vec![bsz, seq]);
-            let age = b.subtract(&clen_b, &ii_b); // cache_len[b] - s
-            let within = b.compare("LT", &age, &wb, "SIGNED");
-            b.select(&within, &kmask, &negs)
-        });
-        (kmask, kmask_local)
+        ragged_key_masks(&mut b, c, &k, &a.cache_len, bsz, seq)
     } else {
         (k.zero.clone(), None)
     };
@@ -4682,6 +4808,7 @@ fn emit_decode_ragged_impl(
             a.pos.clone()
         },
         row_idx,
+        qscale: temperature_qscale(&mut b, c, &a.pos, has_kv),
     };
 
     // An attention-free model never touches these placeholders.
@@ -5282,6 +5409,38 @@ fn embeddings_prefill_local_window(c: &Config) -> Option<usize> {
     c.sliding_window
 }
 
+/// The windowed layers' `[Lp, Lp]` mask over an embeddings / DeepStack
+/// prefill's caller-supplied base bias (positions `0..Lp`).
+fn embeddings_prefill_window_mask(
+    b: &mut Builder,
+    c: &Config,
+    k: &Consts,
+    cmask: &Val,
+    lp: usize,
+) -> Option<Val> {
+    let window = c.attn_window()?;
+    let irow = b.iota(lp);
+    let row = b.broadcast(&irow, &[0], vec![lp, lp]);
+    let jcol = b.iota(lp);
+    let col = b.broadcast(&jcol, &[1], vec![lp, lp]);
+    match window {
+        AttnWindow::Sliding(_) => {
+            // The original op order: the window constant before the negs.
+            let w = embeddings_prefill_local_window(c)?;
+            let wc = b.const_i32(w as i32);
+            let wb = b.broadcast(&wc, &[], vec![lp, lp]);
+            let age = b.subtract(&row, &col);
+            let within = b.compare("LT", &age, &wb, "SIGNED");
+            let negs = b.broadcast(&k.neg_big, &[], vec![lp, lp]);
+            Some(b.select(&within, cmask, &negs))
+        }
+        AttnWindow::Chunked(_) => {
+            let negs = b.broadcast(&k.neg_big, &[], vec![lp, lp]);
+            windowed_mask(b, c, &row, &col, cmask, &negs)
+        }
+    }
+}
+
 fn emit_prefill_module(
     c: &Config,
     sample: bool,
@@ -5355,61 +5514,15 @@ fn emit_prefill_module(
     // multimodal/global visibility.
     let (cmask, cmask_local) = match &a.input {
         PrefillInput::Tokens(_) if !has_kv => (k.zero.clone(), None),
-        PrefillInput::Tokens(_) => {
-            // causal mask [Lp, Lp]: query i attends key j iff j <= i -> additive 0/-1e30
-            let irow = b.iota(lp);
-            let row = b.broadcast(&irow, &[0], vec![lp, lp]); // entry[i,j] = i
-            let jcol = b.iota(lp);
-            let col = b.broadcast(&jcol, &[1], vec![lp, lp]); // entry[i,j] = j
-            let le = b.compare("LE", &col, &row, "SIGNED"); // j <= i
-            let zeros = b.broadcast(&k.zero, &[], vec![lp, lp]);
-            let negs = b.broadcast(&k.neg_big, &[], vec![lp, lp]);
-            let cmask = b.select(&le, &zeros, &negs); // [Lp, Lp]
-            // Gemma2 local (sliding-window) mask (issue #495): a local layer keeps key j
-            // for query i iff `i - j < W` (prefill positions are 0..Lp, so the buffer
-            // index equals the position). And it into the causal `cmask` with one more
-            // `select`. Emitted only for a windowed config (Gemma2); reused by every local
-            // layer. No-op on the value when `W >= Lp` (`i - j <= Lp-1 < W`), so a
-            // short-prompt Gemma2 prefill is unchanged.
-            let cmask_local = c.sliding_window.map(|w| {
-                let wc = b.const_i32(w as i32);
-                let wb = b.broadcast(&wc, &[], vec![lp, lp]);
-                let age = b.subtract(&row, &col); // i - j
-                let within = b.compare("LT", &age, &wb, "SIGNED");
-                b.select(&within, &cmask, &negs)
-            });
-            (cmask, cmask_local)
-        }
+        PrefillInput::Tokens(_) => token_prefill_masks(&mut b, c, &k, lp),
         PrefillInput::Embeddings { attention_bias, .. } => {
             let cmask = attention_bias.clone();
-            let cmask_local = embeddings_prefill_local_window(c).map(|w| {
-                let irow = b.iota(lp);
-                let row = b.broadcast(&irow, &[0], vec![lp, lp]);
-                let jcol = b.iota(lp);
-                let col = b.broadcast(&jcol, &[1], vec![lp, lp]);
-                let wc = b.const_i32(w as i32);
-                let wb = b.broadcast(&wc, &[], vec![lp, lp]);
-                let age = b.subtract(&row, &col);
-                let within = b.compare("LT", &age, &wb, "SIGNED");
-                let negs = b.broadcast(&k.neg_big, &[], vec![lp, lp]);
-                b.select(&within, &cmask, &negs)
-            });
+            let cmask_local = embeddings_prefill_window_mask(&mut b, c, &k, &cmask, lp);
             (cmask, cmask_local)
         }
         PrefillInput::DeepStack(deepstack) => {
             let cmask = deepstack.attention_bias.clone();
-            let cmask_local = embeddings_prefill_local_window(c).map(|w| {
-                let irow = b.iota(lp);
-                let row = b.broadcast(&irow, &[0], vec![lp, lp]);
-                let jcol = b.iota(lp);
-                let col = b.broadcast(&jcol, &[1], vec![lp, lp]);
-                let wc = b.const_i32(w as i32);
-                let wb = b.broadcast(&wc, &[], vec![lp, lp]);
-                let age = b.subtract(&row, &col);
-                let within = b.compare("LT", &age, &wb, "SIGNED");
-                let negs = b.broadcast(&k.neg_big, &[], vec![lp, lp]);
-                b.select(&within, &cmask, &negs)
-            });
+            let cmask_local = embeddings_prefill_window_mask(&mut b, c, &k, &cmask, lp);
             (cmask, cmask_local)
         }
     };
@@ -5423,6 +5536,7 @@ fn emit_prefill_module(
         sin_local,
         mask: cmask,
         mask_local: cmask_local,
+        qscale: temperature_qscale(&mut b, c, &a.positions, has_kv),
     };
 
     // caches start as zeros; prefill writes the [0:Lp] block and returns them

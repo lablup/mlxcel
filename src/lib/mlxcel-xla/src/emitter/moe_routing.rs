@@ -143,7 +143,54 @@ pub(crate) fn route(
         MoeScoring::Softmax => softmax_route(b, moe, k, logits, n),
         MoeScoring::SoftmaxCorrected => corrected_softmax_route(b, moe, mw, k, logits, n),
         MoeScoring::Sigmoid { .. } => sigmoid_route(b, moe, mw, k, logits, n),
+        MoeScoring::SigmoidInputScaled => input_scaled_route(b, moe, k, logits, n),
     }
+}
+
+/// Llama 4's router (issue #4201): the top-k experts by raw logit, each
+/// weighted by the sigmoid of its logit. The selection reads the logits, not
+/// the sigmoid scores, since the sigmoid saturates in f32 and would turn
+/// distinct logits into ties. The weights scale the experts' input
+/// ([`MoeScoring::scales_input`]); the dispatches apply them there.
+fn input_scaled_route(
+    b: &mut Builder,
+    moe: &MoeConfig,
+    k: &Consts,
+    logits: &Val,
+    n: usize,
+) -> Route {
+    let e = moe.n_experts;
+    let (onehots, picks) = topk_onehots(b, k, logits, n, e, moe.top_k);
+    let weights = selected_values(b, k, logits, &onehots, n, e)
+        .iter()
+        .map(|logit| sigmoid(b, k, logit))
+        .collect();
+    Route {
+        idx: picks,
+        onehots,
+        weights,
+        zeros: None,
+    }
+}
+
+/// The `[N, E]` selection matrix of a route: 1 for each selected expert, 0
+/// elsewhere. The input-scaled router combines its experts' outputs with it,
+/// since its weights already scaled their inputs.
+pub(crate) fn selection_matrix(
+    b: &mut Builder,
+    k: &Consts,
+    route: &Route,
+    n: usize,
+    e: usize,
+) -> Val {
+    let zeros = b.broadcast(&k.zero, &[], vec![n, e]);
+    let ones = b.broadcast(&k.one, &[], vec![n, e]);
+    let mut out = zeros.clone();
+    for oneh in &route.onehots {
+        let term = b.select(oneh, &ones, &zeros);
+        out = b.add(&out, &term);
+    }
+    out
 }
 
 /// Row-wise routing argmax over `[N, E]` using only single-result reductions.

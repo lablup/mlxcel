@@ -80,6 +80,12 @@ moe_family_fixture!(QWEN3_5_MOE_TINY, "qwen3-5-moe-tiny");
 // schedule, YaRN, q/k/v and o_proj biases, and the clamped SwiGLU experts
 // with router and expert biases.
 moe_family_fixture!(GPT_OSS_TINY, "gpt-oss-tiny");
+// Llama 4 (#4201): chunked attention on the RoPE layers and a NoPE
+// full-attention layer with temperature tuning, the weightless q/k L2 norm,
+// interleaved llama3 RoPE, a dense layer (`interleave_moe_layer_step = 2`)
+// and top-1 sigmoid routing that scales the expert input, beside an ungated
+// shared expert.
+moe_family_fixture!(LLAMA4_TINY, "llama4-tiny");
 
 // DeepSeek-V3 (issue #4197): MLA attention (q LoRA, YaRN with the mscale
 // softmax correction, interleaved RoPE) on every layer, a leading dense
@@ -94,11 +100,12 @@ pub(crate) static MLA_FAMILY_FIXTURES: [&ArchFixture; 1] = [&DEEPSEEK_V3_TINY];
 
 /// The family fixtures, in the order [`super::REGISTERED`] lists them.
 #[cfg(test)]
-pub(crate) static MOE_FAMILY_FIXTURES: [&ArchFixture; 6] = [
+pub(crate) static MOE_FAMILY_FIXTURES: [&ArchFixture; 7] = [
     &GLM4_MOE_TINY,
     &DOTS1_TINY,
     &ERNIE4_5_MOE_TINY,
     &GRANITEMOE_TINY,
     &QWEN3_5_MOE_TINY,
     &GPT_OSS_TINY,
+    &LLAMA4_TINY,
 ];

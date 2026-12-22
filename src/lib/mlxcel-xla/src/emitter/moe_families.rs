@@ -27,6 +27,7 @@
 //! | ERNIE-4.5-MoE (`ernie4_5_moe`) | softmax, corrected selection | stacked, a dense/MoE layer schedule |
 //! | GraniteMoE (`granitemoe`) | softmax top-k, renormalized | fused gate/up (`input_linear`) |
 //! | gpt-oss (`gpt_oss`) | softmax top-k, renormalized, router bias | stacked `experts`, clamped SwiGLU with biases |
+//! | Llama 4 (`llama4_text`) | top-k by raw logit, sigmoid scales the expert input | stacked `experts`, ungated shared expert, a dense/MoE layer schedule |
 
 use serde_json::Value;
 
@@ -650,4 +651,62 @@ pub(super) fn gpt_oss_attention_schedule(
     .usize("sliding_window")?;
     mlxcel_core::cache::cache_window("gpt-oss", window, true)?;
     Ok((Some(window), 2))
+}
+
+/// Llama 4 (`llama4_text`, issue #4201): `Llama4TextMoe`. The router picks
+/// the top `num_experts_per_tok` raw logits, and each pick's
+/// `sigmoid(logit)` scales that expert's input, not its output
+/// ([`MoeScoring::SigmoidInputScaled`]); an ungated shared SwiGLU of the same
+/// `intermediate_size` is added. The MoE layers are `moe_layers`, else every
+/// `interleave_moe_layer_step`-th layer ([`mlxcel_model_spec::llama4`]); the
+/// other layers are dense `feed_forward` MLPs of `intermediate_size_mlp`.
+pub(super) fn llama4(v: &Value, n_layers: usize) -> Result<MoeConfig, String> {
+    use mlxcel_model_spec::llama4::{EXPERTS, FEED_FORWARD, ROUTER, SHARED_EXPERT, moe_layer_mask};
+    let f = Fields {
+        v,
+        family: "llama4",
+    };
+    let n_experts = f.usize("num_local_experts")?;
+    let top_k = f.opt_usize("num_experts_per_tok")?.unwrap_or(1);
+    let inter = f.usize("intermediate_size")?;
+    check_counts("llama4", n_experts, top_k, inter)?;
+    let step = f.opt_usize("interleave_moe_layer_step")?.unwrap_or(1);
+    let declared = match v.get("moe_layers").filter(|x| !x.is_null()) {
+        None => None,
+        Some(list) => Some(
+            list.as_array()
+                .ok_or("llama4 `moe_layers` must be an integer array")?
+                .iter()
+                .map(|x| {
+                    x.as_u64()
+                        .ok_or("llama4 `moe_layers` must hold non-negative integers")
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+    };
+    let mask = moe_layer_mask(declared.as_deref(), step, n_layers)?;
+    Ok(MoeConfig {
+        n_experts,
+        top_k,
+        intermediate: inter,
+        norm_topk_prob: false,
+        routed_scaling_factor: 1.0,
+        scoring: MoeScoring::SigmoidInputScaled,
+        expert_act: ExpertAct::SwiGlu,
+        shared: Some(SharedExpertConfig {
+            intermediate: inter,
+            gated: false,
+        }),
+        first_k_dense: 0,
+        layer_mask: Some(mask),
+        weight_prefix: FEED_FORWARD,
+        names: MoeTensorNames {
+            router: Some(ROUTER),
+            bank: ExpertBank::Stacked(EXPERTS),
+            shared: Some(SHARED_EXPERT),
+            correction_bias: "gate.e_score_correction_bias",
+            shared_layout: SharedExpertLayout::Split,
+        },
+        expert_bias: false,
+    })
 }

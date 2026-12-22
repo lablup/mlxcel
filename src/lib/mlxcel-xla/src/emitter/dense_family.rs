@@ -29,7 +29,7 @@
 //! config key switches a bias on, the MLP graph variant and the fused
 //! projection layout.
 
-use super::config::{NormStyle, QkNorm, WeightScheme};
+use super::config::{AttnTemperature, NormStyle, QkNorm, WeightScheme};
 use super::dense_family_readers as readers;
 use super::layer_attn::LayerAttn;
 use mlxcel_model_spec::dense_family as spec;
@@ -189,6 +189,8 @@ pub(super) struct DenseSettings {
     pub layer_attn_table: Option<Vec<LayerAttn>>,
     pub value_norm: bool,
     pub layer_scalar: bool,
+    /// The NoPE-layer query scale (Llama 4, #4201).
+    pub attn_temperature: Option<AttnTemperature>,
 }
 
 const ATTENTION_BIAS: Switch = Switch::Keys {
@@ -400,14 +402,36 @@ pub(super) fn lookup(model_type: Option<&str>) -> Option<&'static DenseFamily> {
         .find(|family| family.model_types.contains(&model_type))
 }
 
+/// The Llama 4 text decoder's attention block (#4201): the Llama block with
+/// interleaved RoPE, the per-layer chunked / NoPE table, the weightless q/k
+/// norm and the temperature tuning, read by
+/// [`super::llama4_config::llama4`]. Its MoE FFN is built by
+/// [`super::moe_families::llama4`], so the row is not in [`FAMILIES`].
+static LLAMA4: DenseFamily = DenseFamily {
+    model_types: &["llama4_text"],
+    label: "Llama 4",
+    facts: &spec::LLAMA4,
+    weight_scheme: WeightScheme::Llama4,
+    qkv_bias: ATTENTION_BIAS,
+    o_bias: ATTENTION_BIAS,
+    qk_norm: Switch::Keys {
+        keys: &["use_qk_norm"],
+        default: true,
+    },
+    reader: Some(super::llama4_config::llama4),
+    ..LLAMA
+};
+
 /// The row whose attention block `model_type` uses. A table family is its own
 /// row; GraniteMoE (#4196) is the Granite block (biases and the four scalar
 /// multipliers) with the MoE FFN that [`super::moe_families`] builds in place
 /// of the dense MLP, so it resolves through the Granite row without being a
-/// dense family itself.
+/// dense family itself. Llama 4 (#4201) resolves to its own block row the
+/// same way.
 pub(super) fn block_lookup(model_type: Option<&str>) -> Option<&'static DenseFamily> {
     match model_type {
         Some("granitemoe") => lookup(Some("granite")),
+        Some("llama4_text") => Some(&LLAMA4),
         other => lookup(other),
     }
 }
@@ -486,6 +510,8 @@ impl DenseFamily {
             qk_norm: qk.map(|qk| QkNorm {
                 per_head: qk.per_head,
                 one_plus: false,
+                weightless: false,
+                rope_layers_only: false,
             }),
             qk_norm_after_rope: qk.is_some_and(|qk| qk.after_rope),
             rope_interleaved,
@@ -509,6 +535,7 @@ impl DenseFamily {
             layer_attn_table: None,
             value_norm: false,
             layer_scalar: false,
+            attn_temperature: None,
         };
         if let Some(reader) = self.reader {
             reader(input, &mut settings)?;

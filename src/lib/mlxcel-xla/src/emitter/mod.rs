@@ -73,6 +73,7 @@ mod jamba_config;
 mod kimi_linear_config;
 mod layer_attn;
 mod lfm2_config;
+mod llama4_config;
 mod mamba1_config;
 mod mla_config;
 mod model;
@@ -2822,6 +2823,8 @@ mod tests {
             qk_norm: Some(QkNorm {
                 per_head: true,
                 one_plus: false,
+                weightless: false,
+                rope_layers_only: false,
             }),
             ..dense_base()
         }
@@ -2845,6 +2848,8 @@ mod tests {
             qk_norm: Some(QkNorm {
                 per_head: true,
                 one_plus: true,
+                weightless: false,
+                rope_layers_only: false,
             }),
             rope_local_base: Some(1e3),
             query_pre_attn_scalar: Some(4.0),
@@ -2860,6 +2865,8 @@ mod tests {
             qk_norm: Some(QkNorm {
                 per_head: false,
                 one_plus: false,
+                weightless: false,
+                rope_layers_only: false,
             }),
             tie_word_embeddings: false,
             ..dense_base()
@@ -3082,7 +3089,9 @@ mod tests {
             c.qk_norm,
             Some(QkNorm {
                 per_head: true,
-                one_plus: false
+                one_plus: false,
+                weightless: false,
+                rope_layers_only: false,
             })
         );
         assert!(!c.qkv_bias, "Qwen3 drops the Qwen2 bias");
@@ -3117,7 +3126,9 @@ mod tests {
             c.qk_norm,
             Some(QkNorm {
                 per_head: true,
-                one_plus: true
+                one_plus: true,
+                weightless: false,
+                rope_layers_only: false,
             })
         );
         assert_eq!(c.rope_local_base, Some(10000.0), "distinct local RoPE base");
@@ -3147,7 +3158,9 @@ mod tests {
             c.qk_norm,
             Some(QkNorm {
                 per_head: false,
-                one_plus: false
+                one_plus: false,
+                weightless: false,
+                rope_layers_only: false,
             })
         );
         assert!(!c.tie_word_embeddings);
@@ -3164,7 +3177,9 @@ mod tests {
             c.qk_norm,
             Some(QkNorm {
                 per_head: false,
-                one_plus: false
+                one_plus: false,
+                weightless: false,
+                rope_layers_only: false,
             })
         );
         assert_eq!(c.sliding_window, Some(4096));
