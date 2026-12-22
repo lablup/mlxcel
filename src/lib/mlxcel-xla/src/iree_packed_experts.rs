@@ -35,7 +35,7 @@ use safetensors::Dtype;
 
 use super::{RuntimeConfig, checkpoint_tensor_dtypes, packed_scale_dtype};
 use crate::emitter::{PACKED_EXPERTS_ENV, packed_experts_requested};
-use crate::weights::{QuantPart, WeightSpec};
+use crate::weights::QuantPart;
 
 /// Decide the packed expert bank for `cfg` on `device` and record it (with the
 /// metadata dtype it implies) in the config.
@@ -165,11 +165,8 @@ fn packed_expert_scale_dtype(
     let packed: Vec<String> = cfg
         .weight_specs()
         .into_iter()
-        .filter_map(|spec| match spec {
-            WeightSpec::QuantRaw {
-                name,
-                part: QuantPart::Packed,
-            } => Some(name),
+        .filter_map(|spec| match spec.quant_raw_part() {
+            Some((name, QuantPart::Packed)) => Some(name.to_string()),
             _ => None,
         })
         .collect();

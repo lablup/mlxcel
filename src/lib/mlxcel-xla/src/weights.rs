@@ -72,6 +72,24 @@ pub(crate) enum WeightSpec {
     /// tensor (`X.weight` / `X.scales` / `X.biases`). Emitted as three consecutive
     /// specs per projection, matching the emitter's packed / scales / biases args.
     QuantRaw { name: String, part: QuantPart },
+    /// Load rows `[start, end)` of the checkpoint tensor `name`, widened to f32
+    /// and uploaded as stored (`[end - start, in]`, never transposed or
+    /// f16-resident, like [`WeightSpec::Whole`]). GraniteMoeHybrid's fused
+    /// `shared_mlp.input_linear` gate/up is split this way (issue #4200).
+    StoredRows {
+        name: String,
+        start: usize,
+        end: usize,
+    },
+    /// Rows `[start, end)` of one [`WeightSpec::QuantRaw`] part, uploaded raw.
+    /// The packed weight and its scales / biases share the `out` row axis, so
+    /// a row band of a fused projection is the band of each part (issue #4200).
+    QuantRawRows {
+        name: String,
+        part: QuantPart,
+        start: usize,
+        end: usize,
+    },
 }
 
 /// Which part of an MLX affine-quantized projection a [`WeightSpec::QuantRaw`]
@@ -93,6 +111,20 @@ impl WeightSpec {
             WeightSpec::ExpertRows { name, .. } => name,
             WeightSpec::Elements { name, .. } => name,
             WeightSpec::QuantRaw { name, .. } => name,
+            WeightSpec::StoredRows { name, .. } => name,
+            WeightSpec::QuantRawRows { name, .. } => name,
+        }
+    }
+
+    /// The tensor and part of a raw quantized upload ([`WeightSpec::QuantRaw`]
+    /// or its row band [`WeightSpec::QuantRawRows`]); `None` for every spec the
+    /// loader widens.
+    pub(crate) fn quant_raw_part(&self) -> Option<(&str, QuantPart)> {
+        match self {
+            WeightSpec::QuantRaw { name, part } | WeightSpec::QuantRawRows { name, part, .. } => {
+                Some((name, *part))
+            }
+            _ => None,
         }
     }
 
@@ -149,6 +181,34 @@ fn push_proj(out: &mut Vec<WeightSpec>, name: String, quant: bool) {
         });
     } else {
         out.push(WeightSpec::Proj(name));
+    }
+}
+
+/// Push rows `[start, end)` of the projection `name` (`X.weight`) for an arg
+/// the emitter declares like a shared-expert projection: the three raw
+/// [`WeightSpec::QuantRawRows`] parts when the bank stays packed, else one f32
+/// [`WeightSpec::StoredRows`] band in the checkpoint's `[out, in]` layout.
+fn push_proj_rows(out: &mut Vec<WeightSpec>, name: &str, start: usize, end: usize, packed: bool) {
+    if packed {
+        let stem = name.strip_suffix(".weight").unwrap_or(name);
+        for (part, tensor) in [
+            (QuantPart::Packed, name.to_string()),
+            (QuantPart::Scales, format!("{stem}.scales")),
+            (QuantPart::Biases, format!("{stem}.biases")),
+        ] {
+            out.push(WeightSpec::QuantRawRows {
+                name: tensor,
+                part,
+                start,
+                end,
+            });
+        }
+    } else {
+        out.push(WeightSpec::StoredRows {
+            name: name.to_string(),
+            start,
+            end,
+        });
     }
 }
 
@@ -250,11 +310,27 @@ fn push_ssm_layer_specs(out: &mut Vec<WeightSpec>, cfg: &Config, p: &str, quant:
         push_delta_layer_specs(out, cfg, p, quant);
         return;
     }
+    // An LFM2 short-conv layer (issue #4200): `conv.in_proj`, the depthwise
+    // `conv.conv` (uploaded as stored, either orientation), its optional bias,
+    // and `conv.out_proj`. Its block norms and FFN belong to the general list.
+    if let Some(sc) = cfg.short_conv.as_ref() {
+        push_proj(out, format!("{p}conv.in_proj.weight"), quant);
+        out.push(WeightSpec::Whole(format!("{p}conv.conv.weight")));
+        if sc.bias {
+            out.push(WeightSpec::Whole(format!("{p}conv.conv.bias")));
+        }
+        push_proj(out, format!("{p}conv.out_proj.weight"), quant);
+        return;
+    }
     let ssm = cfg
         .ssm
         .as_ref()
         .expect("a recurrent layer implies an SsmConfig");
-    let m = if cfg.falcon_h1.is_some() || cfg.weight_scheme == crate::emitter::WeightScheme::Jamba {
+    let m = if cfg.falcon_h1.is_some()
+        || matches!(
+            cfg.weight_scheme,
+            crate::emitter::WeightScheme::Jamba | crate::emitter::WeightScheme::GraniteMoeHybrid
+        ) {
         format!("{p}mamba.")
     } else if cfg.plamo2.is_some() {
         // The PLaMo 2 block norms are pushed with the layer's MLP norms.
@@ -907,7 +983,20 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
                     unreachable!("a relu2 expert bank has no gate to fuse")
                 }
             }
-            if let Some(sh) = m.shared {
+            if let (
+                Some(sh),
+                crate::emitter::SharedExpertLayout::LayerFusedGateUp { gate_up, down },
+            ) = (m.shared, names.shared_layout)
+            {
+                // GraniteMoeHybrid's `shared_mlp` (issue #4200): the gate and up
+                // halves of the fused projection, then its down projection.
+                let rows = mlxcel_model_spec::fused_gate_up::fused_gate_up_rows(sh.intermediate);
+                let fused = format!("{p}{gate_up}.weight");
+                for range in [rows.gate, rows.up] {
+                    push_proj_rows(&mut out, &fused, range.start, range.end, packed);
+                }
+                expert(&mut out, format!("{p}{down}.weight"));
+            } else if let Some(sh) = m.shared {
                 let stem = names.shared.unwrap_or(if m.expert_act == ExpertAct::Relu2 {
                     "shared_experts"
                 } else {
@@ -1587,6 +1676,61 @@ pub(crate) fn dequantize_affine_stacked(
     group_size: usize,
     scales_bf16: bool,
 ) -> Result<Vec<f32>, String> {
+    dequantize_affine_stacked_with_metadata(
+        packed,
+        scales,
+        biases,
+        experts,
+        out,
+        in_packed,
+        bits,
+        group_size,
+        if scales_bf16 {
+            AffineMetadataDType::BFloat16
+        } else {
+            AffineMetadataDType::Float16
+        },
+    )
+}
+
+/// [`dequantize_affine_stacked`] for a bank whose scales and biases are F32,
+/// as the LFM2-MoE MLX conversions store them (issue #4200).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dequantize_affine_stacked_f32(
+    packed: &[u8],
+    scales: &[u8],
+    biases: &[u8],
+    experts: usize,
+    out: usize,
+    in_packed: usize,
+    bits: usize,
+    group_size: usize,
+) -> Result<Vec<f32>, String> {
+    dequantize_affine_stacked_with_metadata(
+        packed,
+        scales,
+        biases,
+        experts,
+        out,
+        in_packed,
+        bits,
+        group_size,
+        AffineMetadataDType::Float32,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dequantize_affine_stacked_with_metadata(
+    packed: &[u8],
+    scales: &[u8],
+    biases: &[u8],
+    experts: usize,
+    out: usize,
+    in_packed: usize,
+    bits: usize,
+    group_size: usize,
+    metadata: AffineMetadataDType,
+) -> Result<Vec<f32>, String> {
     if experts == 0 {
         return Err("stacked expert weight has 0 experts".to_string());
     }
@@ -1597,10 +1741,15 @@ pub(crate) fn dequantize_affine_stacked(
         ));
     }
     let n_groups = in_ / group_size;
-    // Per-expert strides: the U32 weight is 4 bytes/element, the f16 scales/biases
-    // 2 bytes/element. `dequantize_affine` re-validates each slab's exact sizes.
+    // Per-expert strides: the U32 weight is 4 bytes/element, the scales/biases
+    // 2 (f16 / bf16) or 4 (f32) bytes/element. The per-slab decode re-validates
+    // each slab's exact sizes.
+    let sb_bytes = match metadata {
+        AffineMetadataDType::Float32 => 4,
+        AffineMetadataDType::Float16 | AffineMetadataDType::BFloat16 => 2,
+    };
     let packed_stride = out * in_packed * 4;
-    let sb_stride = out * n_groups * 2;
+    let sb_stride = out * n_groups * sb_bytes;
     if packed.len() != experts * packed_stride {
         return Err(format!(
             "stacked packed weight is {} bytes, expected {} ([{experts}, {out}, {in_packed}] u32)",
@@ -1610,10 +1759,11 @@ pub(crate) fn dequantize_affine_stacked(
     }
     if scales.len() != experts * sb_stride || biases.len() != experts * sb_stride {
         return Err(format!(
-            "stacked scales/biases have {}/{} bytes, expected {} ([{experts}, {out}, {n_groups}] 16-bit)",
+            "stacked scales/biases have {}/{} bytes, expected {} ([{experts}, {out}, {n_groups}] {}-bit)",
             scales.len(),
             biases.len(),
-            experts * sb_stride
+            experts * sb_stride,
+            sb_bytes * 8
         ));
     }
     let mut w = Vec::with_capacity(experts * out * in_);
@@ -1621,7 +1771,8 @@ pub(crate) fn dequantize_affine_stacked(
         let p = &packed[e * packed_stride..(e + 1) * packed_stride];
         let s = &scales[e * sb_stride..(e + 1) * sb_stride];
         let bi = &biases[e * sb_stride..(e + 1) * sb_stride];
-        let slab = dequantize_affine(p, s, bi, out, in_packed, bits, group_size, scales_bf16)?;
+        let slab =
+            dequantize_affine_with_metadata(p, s, bi, out, in_packed, bits, group_size, metadata)?;
         w.extend_from_slice(&slab);
     }
     Ok(w)
@@ -2861,6 +3012,29 @@ mod tests {
         expected.extend_from_slice(&one);
         assert_eq!(stacked, expected);
         assert_eq!(stacked.len(), 2 * 8, "two experts x eight recovered values");
+    }
+
+    /// An F32-metadata bank (the LFM2-MoE conversions, issue #4200) decodes as
+    /// its experts decoded one by one, with 4-byte scale and bias strides.
+    #[test]
+    fn dequantize_affine_stacked_f32_concatenates_expert_slabs() {
+        let packed1 = [0x21u8, 0x43, 0x65, 0x87];
+        let f32s = |v: [f32; 2]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let (scales1, biases1) = (f32s([2.0, 0.5]), f32s([10.0, -1.0]));
+        let one = dequantize_affine_f32(&packed1, &scales1, &biases1, 1, 1, 4, 4).unwrap();
+        let (scales2, biases2) = (f32s([1.0, 3.0]), f32s([0.0, 2.0]));
+        let two = dequantize_affine_f32(&packed1, &scales2, &biases2, 1, 1, 4, 4).unwrap();
+        let packed: Vec<u8> = packed1.iter().chain(&packed1).copied().collect();
+        let scales: Vec<u8> = scales1.iter().chain(&scales2).copied().collect();
+        let biases: Vec<u8> = biases1.iter().chain(&biases2).copied().collect();
+        let stacked =
+            dequantize_affine_stacked_f32(&packed, &scales, &biases, 2, 1, 1, 4, 4).unwrap();
+        assert_eq!(stacked, [one, two].concat());
+        // A 16-bit-sized metadata plane is refused for the F32 bank.
+        assert!(
+            dequantize_affine_stacked_f32(&packed, &scales[..8], &biases[..8], 2, 1, 1, 4, 4)
+                .is_err()
+        );
     }
 
     /// A stacked buffer whose size disagrees with `[experts, out, in_packed]` is

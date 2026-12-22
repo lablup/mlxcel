@@ -38,6 +38,8 @@
 //!   the per-layer attention kinds.
 //! - [`falcon_h1_layout`]: which muP contract a Falcon-H1 checkpoint follows,
 //!   from tensor shapes alone.
+//! - [`hybrid_layers`]: the LFM2 and GraniteMoeHybrid layer schedules, the
+//!   LFM2 short-conv `in_proj` split and FFN width.
 //! - [`layout`]: depthwise conv orientation, from shapes alone.
 //! - [`mla`]: the multi-head latent attention expansion layout, from tensor
 //!   names, and the DeepSeek YaRN softmax-scale correction.
@@ -60,6 +62,7 @@ pub mod fused_gate_up;
 pub mod gemma4_layout;
 pub mod gemma4_per_layer;
 pub mod gpt_oss;
+pub mod hybrid_layers;
 pub mod layout;
 pub mod mla;
 pub mod quant;

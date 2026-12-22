@@ -295,6 +295,19 @@ pub enum WeightScheme {
     /// `weights::push_kda_layer_specs`; the MLA layer reuses the split per-head
     /// `embed_q` / `unembed_out` layout.
     KimiLinear,
+    /// LFM2 (issue #4200): `model.layers.{i}.conv.*` (short conv) or
+    /// `self_attn.*` (with `out_proj` and per-head `q_layernorm` /
+    /// `k_layernorm`), `operator_norm` / `ffn_norm`, the dense SwiGLU as
+    /// `feed_forward.w1` / `w3` / `w2`, and the final `embedding_norm`.
+    Lfm2,
+    /// LFM2-MoE (issue #4200): the LFM2 names, with the dense layers' SwiGLU as
+    /// `feed_forward.gate_proj` / `up_proj` / `down_proj` and the MoE bank under
+    /// `feed_forward` (`gate`, `expert_bias`, `switch_mlp`).
+    Lfm2Moe,
+    /// GraniteMoeHybrid (issue #4200): the standard HF names, a Mamba2 mixer
+    /// under `model.layers.{i}.mamba.*`, and the MoE under `block_sparse_moe`
+    /// with its always-on `shared_mlp`.
+    GraniteMoeHybrid,
 }
 
 /// MLX weight quantization (`config.json` `quantization`). The linear /
@@ -999,6 +1012,10 @@ pub struct Config {
     /// Each layer multiplies its output (residual included) by a learned
     /// `[1]` scalar (Gemma 4 `layer_scalar`). `false` emits no scalar.
     pub layer_scalar: bool,
+    /// LFM2's gated short-conv mixer (issue #4200); `Some` exactly when some
+    /// layer is [`MixerKind::ShortConv`]. Its conv tail is the only threaded
+    /// state tensor.
+    pub short_conv: Option<super::ssm_short_conv::ShortConvConfig>,
 }
 
 /// Round an f32 to the nearest bfloat16 value, round-half-to-even (what
@@ -1117,6 +1134,7 @@ impl Config {
             layer_attn_table: None,
             value_norm: false,
             layer_scalar: false,
+            short_conv: None,
         }
     }
 
@@ -1305,6 +1323,15 @@ impl Config {
         }
         if model_type == Some("nemotron_h") {
             return super::nemotron_h_config::from_json(&v, quantization);
+        }
+        // GraniteMoeHybrid (issue #4200): Mamba2 and NoPE attention layers on
+        // the Nemotron-H hybrid loop, each followed by a dense or MoE FFN.
+        if model_type == Some("granitemoehybrid") {
+            return super::nemotron_h_config::granite_hybrid_from_json(&v, quantization);
+        }
+        // LFM2 / LFM2-MoE (issue #4200): gated short-conv and attention layers.
+        if matches!(model_type, Some("lfm2" | "lfm2_moe")) {
+            return super::lfm2_config::from_json(&v, quantization);
         }
         if model_type == Some("mamba2") {
             return mamba2_from_json(&v, quantization);
@@ -1880,7 +1907,8 @@ impl Config {
                      the Mixtral, Qwen2-MoE, Qwen3-MoE, OLMoE, GLM-4.5, dots.llm1, \
                      ERNIE-4.5-MoE, GraniteMoE, and gpt-oss mixture-of-experts architectures, \
                      plus the multi-head latent attention families DeepSeek-V2, \
-                     DeepSeek-V3, GLM-4.7-Flash, MiniCPM3, and Youtu-VL; \
+                     DeepSeek-V3, GLM-4.7-Flash, MiniCPM3, and Youtu-VL, \
+                     and the LFM2, LFM2-MoE, and GraniteMoeHybrid hybrids; \
                      config.json model_type = {other:?} (other MoE / MLA / \
                      novel-activation variants are follow-ups)",
                     super::dense_family::supported_labels()
@@ -2293,6 +2321,7 @@ impl Config {
             layer_attn_table,
             value_norm,
             layer_scalar,
+            short_conv: None,
         };
         config.validate_layer_attn()?;
         Ok(config)
@@ -2364,6 +2393,7 @@ impl Config {
             // A per-layer table (#4199) has K=V layers with no value
             // projection, which the fused q/k/v dispatch does not cover.
             && self.layer_attn_table.is_none()
+            && self.short_conv.is_none()
     }
 
     /// Whether an MLX affine-quantized MoE expert bank can stay packed on device
