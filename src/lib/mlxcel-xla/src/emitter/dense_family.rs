@@ -32,6 +32,7 @@
 use super::config::{NormStyle, QkNorm, WeightScheme};
 use super::dense_family_readers as readers;
 use super::layer_attn::LayerAttn;
+use super::ple::PerLayerInput;
 use mlxcel_model_spec::dense_family as spec;
 use serde_json::Value;
 
@@ -189,6 +190,10 @@ pub(super) struct DenseSettings {
     pub layer_attn_table: Option<Vec<LayerAttn>>,
     pub value_norm: bool,
     pub layer_scalar: bool,
+    /// Per-layer input embeddings (#4234).
+    pub per_layer_input: Option<PerLayerInput>,
+    /// Each layer's MLP width, when the layers differ (#4234).
+    pub layer_mlp_widths: Option<Vec<usize>>,
 }
 
 const ATTENTION_BIAS: Switch = Switch::Keys {
@@ -509,6 +514,8 @@ impl DenseFamily {
             layer_attn_table: None,
             value_norm: false,
             layer_scalar: false,
+            per_layer_input: None,
+            layer_mlp_widths: None,
         };
         if let Some(reader) = self.reader {
             reader(input, &mut settings)?;

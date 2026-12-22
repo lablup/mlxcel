@@ -661,6 +661,24 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
             }
         }
     }
+    // Model-level per-layer input embedding tensors (Gemma 4 E2B / E4B,
+    // #4234), after the head and before the layers, as `take_model_weights`
+    // (`emitter/model_ple.rs`) declares them: the token table whole like
+    // `embed`, the projection as a projection, its norm whole.
+    if cfg.per_layer_input.is_some() {
+        let root = s.layer_stem.strip_suffix("layers.").unwrap_or("");
+        out.push(WeightSpec::Whole(format!(
+            "{root}embed_tokens_per_layer.weight"
+        )));
+        push_proj(
+            &mut out,
+            format!("{root}per_layer_model_projection.weight"),
+            quant,
+        );
+        out.push(WeightSpec::Whole(format!(
+            "{root}per_layer_projection_norm.weight"
+        )));
+    }
     for i in 0..cfg.n_layers {
         let p = format!("{}{i}.", s.layer_stem);
         // An RWKV7 block has its own tensor list (issue #3355).
@@ -681,6 +699,7 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
         let has_ffn = cfg.layer_has_ffn(i);
         let has_attn = cfg.attn_layer_index(i).is_some();
         let has_post = cfg.layer_has_post_mixer_norm(i);
+        let owns_kv = cfg.kv_source(i).is_none();
         let nemotron = cfg.weight_scheme == crate::emitter::WeightScheme::NemotronH;
         // A MoE layer (issue #500) takes no dense MLP weights (down/gate/up); its
         // expert bank is appended after the attention weights / norms instead.
@@ -774,11 +793,15 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
                 end: nq + 2 * nkv,
             }); // wv
         } else {
-            push_proj(
-                &mut out,
-                phi4_base_projection(cfg, format!("{p}{}", s.k_proj)),
-                quant,
-            );
+            // A KV-shared layer (#4234) reads its donor's K/V: no `k_proj`,
+            // `v_proj`, `k_norm` or k/v bias, as `take_layer_weights` declares.
+            if owns_kv {
+                push_proj(
+                    &mut out,
+                    phi4_base_projection(cfg, format!("{p}{}", s.k_proj)),
+                    quant,
+                );
+            }
             push_proj(
                 &mut out,
                 phi4_base_projection(cfg, format!("{p}{}", s.o_proj)),
@@ -791,7 +814,7 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
             );
             // A K=V layer (Gemma 4 full attention, #4199) has no `v_proj`:
             // the emitter takes none (`take_layer_weights`).
-            if !cfg.layer_attn(i).k_eq_v {
+            if owns_kv && !cfg.layer_attn(i).k_eq_v {
                 push_proj(
                     &mut out,
                     phi4_base_projection(cfg, format!("{p}{}", s.v_proj)),
@@ -819,16 +842,22 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
                     end: nq + 2 * nkv,
                 });
             } else {
-                out.push(WeightSpec::Whole(format!("{p}{}", s.k_bias)));
+                if owns_kv {
+                    out.push(WeightSpec::Whole(format!("{p}{}", s.k_bias)));
+                }
                 out.push(WeightSpec::Whole(format!("{p}{}", s.q_bias)));
-                out.push(WeightSpec::Whole(format!("{p}{}", s.v_bias)));
+                if owns_kv {
+                    out.push(WeightSpec::Whole(format!("{p}{}", s.v_bias)));
+                }
             }
         }
         // q/k norms (Qwen3 / Gemma3 per-head, OLMo2/3 flat), q then k. Only an
         // attention layer has them (a PLaMo 2 Mamba block has none).
         if cfg.qk_norm.is_some() && has_attn {
             out.push(WeightSpec::Whole(format!("{p}{}", s.q_norm)));
-            out.push(WeightSpec::Whole(format!("{p}{}", s.k_norm)));
+            if owns_kv {
+                out.push(WeightSpec::Whole(format!("{p}{}", s.k_norm)));
+            }
         }
         // Feed-forward norms: Gemma2/3 add pre AND post; OLMo2/3 add post only.
         if cfg.has_pre_ff_norm() && norm_tensors {
@@ -914,6 +943,14 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
         // The Gemma 4 `[1]` layer scalar (#4199), after the biases.
         if cfg.layer_scalar {
             out.push(WeightSpec::Whole(format!("{p}layer_scalar")));
+        }
+        // The per-layer input embedding gate (#4234), after the layer scalar.
+        if cfg.per_layer_input.is_some() {
+            push_proj(&mut out, format!("{p}per_layer_input_gate.weight"), quant);
+            push_proj(&mut out, format!("{p}per_layer_projection.weight"), quant);
+            out.push(WeightSpec::Whole(format!(
+                "{p}post_per_layer_input_norm.weight"
+            )));
         }
         // MoE expert bank (issue #500), last in the layer: the router, the stacked
         // mlx-lm `switch_mlp` gate/up/down, then the optional shared expert (and its

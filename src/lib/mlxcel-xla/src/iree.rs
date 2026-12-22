@@ -1901,11 +1901,14 @@ fn compile_vmfbs(
             // Issue #3339 (carry-over from #3338): the embeddings prefill has no
             // recurrent-state contract and refuses a recurrent config, so a
             // recurrent bundle is the token prefill plus the decode only.
-            let prefill_embeddings = if config.has_recurrent_state() {
-                None
-            } else {
-                Some(emit_prefill_embeddings_with(config, true, precision)?)
-            };
+            // A per-layer-input config (Gemma 4 E2B / E4B, #4234) has none
+            // either: its per-layer embeddings come from the token ids.
+            let prefill_embeddings =
+                if config.has_recurrent_state() || config.per_layer_input.is_some() {
+                    None
+                } else {
+                    Some(emit_prefill_embeddings_with(config, true, precision)?)
+                };
             (
                 emit_prefill_with(config, true, precision),
                 prefill_embeddings,
@@ -4235,11 +4238,13 @@ impl IreeRaggedLlama {
                     )?;
                     // A recurrent bundle has no embeddings prefill (its graph
                     // has no state contract), as on the single-sequence path.
-                    let prefill_embeddings = if config.has_recurrent_state() {
-                        None
-                    } else {
-                        Some(emit_prefill_embeddings_with(config, false, precision)?)
-                    };
+                    // Neither has a per-layer-input config (#4234).
+                    let prefill_embeddings =
+                        if config.has_recurrent_state() || config.per_layer_input.is_some() {
+                            None
+                        } else {
+                            Some(emit_prefill_embeddings_with(config, false, precision)?)
+                        };
                     (
                         emit_prefill_with(config, false, precision),
                         prefill_embeddings,

@@ -22,6 +22,12 @@
 //! reader only turns them into the emitter's [`LayerAttn`] rows and sets the
 //! block's fixed extras (weightless value norm, layer scalar, unit attention
 //! scale, final logit soft-cap).
+//!
+//! The E2B / E4B checkpoints (#4234) add three things, all read here: the
+//! last `num_kv_shared_layers` layers read an earlier layer's K/V
+//! (`LayerAttn::kv_source`), every layer gates a per-layer input embedding
+//! into its output (`hidden_size_per_layer_input`), and
+//! `use_double_wide_mlp` doubles the MLP of the KV-shared layers.
 
 use mlxcel_model_spec::dense_family as spec;
 use mlxcel_model_spec::gemma4_layout::{Gemma4Rope, Gemma4TextGeometry, default_rope_dims};
@@ -29,6 +35,7 @@ use serde_json::Value;
 
 use super::dense_family::{DenseSettings, FamilyInput};
 use super::layer_attn::{AttnKind, LayerAttn, RopeTableId};
+use super::ple::PerLayerInput;
 
 /// The wrapper `model_type`s whose `text_config` is a Gemma 4 text decoder.
 pub(super) fn is_wrapper(model_type: Option<&str>, root: &Value) -> bool {
@@ -45,16 +52,6 @@ pub(super) fn gemma4(input: &FamilyInput<'_>, settings: &mut DenseSettings) -> R
              OpenXLA emitter yet (#4233); serve it on the MLX backend"
                 .to_string(),
         );
-    }
-    let per_layer_input = input.integer("hidden_size_per_layer_input").unwrap_or(0);
-    let kv_shared = input.integer("num_kv_shared_layers").unwrap_or(0);
-    if per_layer_input > 0 || kv_shared > 0 {
-        return Err(format!(
-            "Gemma 4 E2B / E4B layouts (`hidden_size_per_layer_input = {per_layer_input}`, \
-             `num_kv_shared_layers = {kv_shared}`: per-layer input embeddings and layers \
-             that read an earlier layer's K/V) are not served by the OpenXLA emitter yet \
-             (#4234); serve them on the MLX backend"
-        ));
     }
     match input
         .config
@@ -79,7 +76,27 @@ pub(super) fn gemma4(input: &FamilyInput<'_>, settings: &mut DenseSettings) -> R
         );
     }
     let geometry = text.geometry();
+    // KV sharing (E2B / E4B, #4234): the last `num_kv_shared_layers` layers
+    // read the K/V of the last unshared layer of their own attention type.
+    if text.num_kv_shared_layers >= text.layer_types.len() && text.num_kv_shared_layers > 0 {
+        return Err(format!(
+            "Gemma 4 `num_kv_shared_layers = {}` leaves no layer that owns its K/V \
+             (`num_hidden_layers = {}`)",
+            text.num_kv_shared_layers,
+            text.layer_types.len()
+        ));
+    }
+    if let Some(layer) = (0..text.layer_types.len()).find(|&layer| {
+        geometry.is_kv_shared_layer(layer) && geometry.kv_shared_source(layer).is_err()
+    }) {
+        return Err(format!(
+            "Gemma 4 KV-shared layer {layer} (`{}`) has no unshared layer of its type to \
+             read K/V from (`num_kv_shared_layers = {}`)",
+            text.layer_types[layer], text.num_kv_shared_layers
+        ));
+    }
     let facts = geometry.table()?;
+    let per_layer_input = per_layer_input(input)?;
     let any_sliding = facts.iter().any(|row| row.sliding);
     mlxcel_core::cache::cache_window("Gemma 4", text.sliding_window, any_sliding)?;
 
@@ -132,7 +149,43 @@ pub(super) fn gemma4(input: &FamilyInput<'_>, settings: &mut DenseSettings) -> R
         .map(|cap| cap as f32);
     settings.value_norm = true;
     settings.layer_scalar = true;
+    settings.per_layer_input = per_layer_input;
+    // `use_double_wide_mlp` doubles the MLP of the KV-shared layers; the
+    // table is stored only when some layer differs from `intermediate_size`.
+    settings.layer_mlp_widths = facts
+        .iter()
+        .any(|row| row.mlp_intermediate != text.intermediate_size)
+        .then(|| facts.iter().map(|row| row.mlp_intermediate).collect());
     Ok(())
+}
+
+/// The per-layer input embedding sizes (E2B / E4B, #4234):
+/// `hidden_size_per_layer_input` wide slices of a
+/// `vocab_size_per_layer_input`-row table. `None` when the width is absent
+/// or zero.
+fn per_layer_input(input: &FamilyInput<'_>) -> Result<Option<PerLayerInput>, String> {
+    let size = |key: &str| -> Result<Option<usize>, String> {
+        match input.config.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => value
+                .as_u64()
+                .and_then(|value| usize::try_from(value).ok())
+                .map(Some)
+                .ok_or_else(|| format!("Gemma 4 `{key}` must be a non-negative integer")),
+        }
+    };
+    let Some(width) = size("hidden_size_per_layer_input")?.filter(|&width| width > 0) else {
+        return Ok(None);
+    };
+    let vocab = size("vocab_size_per_layer_input")?
+        .filter(|&vocab| vocab > 0)
+        .ok_or_else(|| {
+            format!(
+                "Gemma 4 `hidden_size_per_layer_input = {width}` needs \
+                 `vocab_size_per_layer_input`, the row count of `embed_tokens_per_layer`"
+            )
+        })?;
+    Ok(Some(PerLayerInput { width, vocab }))
 }
 
 #[cfg(test)]

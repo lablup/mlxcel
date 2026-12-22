@@ -178,13 +178,82 @@ fn malformed_tables_are_refused_by_layer() {
     // A K/V donor is an earlier layer of the same shape that owns its K/V.
     assert!(broken(&|t| t[3].kv_source = Some(2)).contains("layer 3 shares K/V"));
     assert!(broken(&|t| t[1].kv_source = Some(3)).contains("layer 1 shares K/V"));
-    let mut shared = base.clone();
-    shared.layer_attn_table.as_mut().expect("stored table")[3].kv_source = Some(1);
-    // A valid donor still fails closed until the graphs read it (#4234).
-    let err = shared
-        .validate_layer_attn()
-        .expect_err("K/V sharing is not emitted yet");
-    assert!(err.contains("#4234"), "{err}");
+    // A K=V layer aliases its own key projection, which a shared layer lacks.
+    assert!(broken(&|t| t[3].kv_source = Some(1)).contains("alias"));
+}
+
+/// A layer that reads an earlier layer's K/V (#4234) owns no cache slab: the
+/// slab axis counts the layers that write one, and the shared layer maps to
+/// its donor's slab.
+#[test]
+fn a_kv_shared_layer_reads_its_donors_slab() {
+    let mut c = gemma4();
+    {
+        let table = c.layer_attn_table.as_mut().expect("stored table");
+        // Layer 2 (sliding) reads layer 0; a K=V row cannot share, so the
+        // full layers keep their own K/V.
+        table[2].kv_source = Some(0);
+    }
+    c.validate_layer_attn().expect("a valid donor");
+    assert_eq!(c.kv_source(2), Some(0));
+    assert_eq!(c.attn_layer_count(), 3);
+    assert_eq!(
+        (0..4).map(|li| c.attn_layer_index(li)).collect::<Vec<_>>(),
+        [Some(0), Some(1), Some(0), Some(2)]
+    );
+    let names: Vec<String> = weight_specs(&c)
+        .iter()
+        .map(|spec| spec.tensor_name().to_string())
+        .collect();
+    let has = |needle: &str| names.iter().any(|name| name.ends_with(needle));
+    assert!(has("layers.0.self_attn.k_proj.weight"));
+    assert!(!has("layers.2.self_attn.k_proj.weight"));
+    assert!(!has("layers.2.self_attn.v_proj.weight"));
+    assert!(!has("layers.2.self_attn.k_norm.weight"));
+    assert!(has("layers.2.self_attn.q_proj.weight"));
+    assert!(has("layers.3.self_attn.k_proj.weight"));
+}
+
+/// A uniform family has no shared layer and one MLP width.
+#[test]
+fn uniform_family_owns_every_slab_and_one_mlp_width() {
+    let c = Config::llama_3_2_1b();
+    assert_eq!(c.attn_layer_count(), c.n_layers);
+    for li in 0..c.n_layers {
+        assert_eq!(c.kv_source(li), None);
+        assert_eq!(c.attn_layer_index(li), Some(li));
+        assert_eq!(c.layer_inter(li), c.inter);
+    }
+    c.validate_layer_extras().expect("nothing to check");
+}
+
+#[test]
+fn malformed_layer_extras_are_refused() {
+    let mut widths = gemma4();
+    widths.layer_mlp_widths = Some(vec![16, 16, 32]);
+    assert!(
+        widths
+            .validate_layer_extras()
+            .expect_err("refused")
+            .contains("3 entries for 4 layers")
+    );
+    widths.layer_mlp_widths = Some(vec![16, 0, 32, 32]);
+    assert!(
+        widths
+            .validate_layer_extras()
+            .expect_err("refused")
+            .contains("layer 1")
+    );
+    let mut ple = gemma4();
+    ple.per_layer_input = Some(crate::emitter::ple::PerLayerInput {
+        width: 1 << 30,
+        vocab: 12,
+    });
+    assert!(
+        ple.validate_layer_extras()
+            .expect_err("refused")
+            .contains("out of range")
+    );
 }
 
 /// The superseded uniform-B graph inlines one head shape for every layer.

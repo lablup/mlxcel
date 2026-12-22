@@ -1012,6 +1012,14 @@ pub struct Config {
     /// Each layer multiplies its output (residual included) by a learned
     /// `[1]` scalar (Gemma 4 `layer_scalar`). `false` emits no scalar.
     pub layer_scalar: bool,
+    /// Per-layer input embeddings (Gemma 4 E2B / E4B, #4234): a second token
+    /// embedding with one slice per layer, gated into each layer's output.
+    /// `None` for every family without them, whose graphs are unchanged.
+    pub per_layer_input: Option<super::ple::PerLayerInput>,
+    /// Each layer's MLP width when the layers differ (Gemma 4
+    /// `use_double_wide_mlp`). `None` gives every layer `inter`. Read through
+    /// [`Config::layer_inter`].
+    pub layer_mlp_widths: Option<Vec<usize>>,
     /// LFM2's gated short-conv mixer (issue #4200); `Some` exactly when some
     /// layer is [`MixerKind::ShortConv`]. Its conv tail is the only threaded
     /// state tensor.
@@ -1134,6 +1142,8 @@ impl Config {
             layer_attn_table: None,
             value_norm: false,
             layer_scalar: false,
+            per_layer_input: None,
+            layer_mlp_widths: None,
             short_conv: None,
         }
     }
@@ -1543,6 +1553,8 @@ impl Config {
         let mut layer_attn_table = None;
         let mut value_norm = false;
         let mut layer_scalar = false;
+        let mut per_layer_input = None;
+        let mut layer_mlp_widths = None;
 
         // Read a Gemma family's soft-caps + query scale (shared by gemma2 / gemma3).
         // Gemma3's soft-caps are null, so this yields `None` there.
@@ -1599,6 +1611,8 @@ impl Config {
             layer_attn_table = settings.layer_attn_table;
             value_norm = settings.value_norm;
             layer_scalar = settings.layer_scalar;
+            per_layer_input = settings.per_layer_input;
+            layer_mlp_widths = settings.layer_mlp_widths;
         }
 
         match model_type {
@@ -2321,9 +2335,12 @@ impl Config {
             layer_attn_table,
             value_norm,
             layer_scalar,
+            per_layer_input,
+            layer_mlp_widths,
             short_conv: None,
         };
         config.validate_layer_attn()?;
+        config.validate_layer_extras()?;
         Ok(config)
     }
 
