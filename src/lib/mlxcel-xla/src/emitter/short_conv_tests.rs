@@ -128,7 +128,7 @@ fn granite_hybrid_reads_mamba_nope_and_the_multipliers() {
     assert_eq!((ssm.n_heads, ssm.head_dim, ssm.state_size), (4, 8, 8));
     assert_eq!(ssm.conv_dim, 32 + 2 * 8);
     assert_eq!(ssm.norm_group_size, 32);
-    assert_eq!(ssm.time_step_limit, (0.001, 100.0));
+    assert_eq!(ssm.time_step_limit, (0.0, f32::INFINITY));
     let moe = c.moe.as_ref().expect("moe");
     assert_eq!(moe.shared.expect("shared").intermediate, 12);
     assert!(matches!(moe.scoring, MoeScoring::Softmax));

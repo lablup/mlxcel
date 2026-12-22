@@ -383,7 +383,8 @@ pub(super) fn granite_hybrid_from_json(
         .ok_or("granitemoehybrid conv_dim overflow")?;
     let eps = number("rms_norm_eps")?;
     let time_step_limit = match get("time_step_limit") {
-        None => mlxcel_model_spec::hybrid_layers::GRANITE_HYBRID_TIME_STEP_LIMIT,
+        // The transformers default (no clamp), not the mlx-lm `ssm_update` one.
+        None => mlxcel_model_spec::hybrid_layers::GRANITE_HYBRID_HF_TIME_STEP_LIMIT,
         Some(Value::Array(pair)) if pair.len() == 2 => (
             json_f32(&pair[0], "time_step_limit[0]")?,
             json_f32(&pair[1], "time_step_limit[1]")?,
