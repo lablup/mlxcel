@@ -1671,13 +1671,15 @@ fn stack_individual_experts_with_count(
     prefix: &str,
 ) -> Result<Option<(StackedParts, usize)>, String> {
     // prefix: "{root}.switch_mlp.{proj}"  ->  experts at "{root}.experts.{idx}.{proj}"
-    let Some(proj) = prefix.rsplit('.').next() else {
+    // The per-expert naming rule is shared with the OpenXLA loader, which
+    // restacks the same tensors at upload (#4191).
+    let Some((root, proj)) = mlxcel_model_spec::expert_layout::split_switch_mlp_prefix(prefix)
+    else {
         return Ok(None);
     };
-    let Some(root) = prefix.strip_suffix(&format!(".switch_mlp.{}", proj)) else {
-        return Ok(None);
+    let expert_key = |idx: usize, leaf: &str| {
+        mlxcel_model_spec::expert_layout::per_expert_name(root, idx, proj, leaf)
     };
-    let expert_key = |idx: usize, leaf: &str| format!("{}.experts.{}.{}.{}", root, idx, proj, leaf);
 
     if !weights.contains_key(&expert_key(0, "weight")) {
         return Ok(None);

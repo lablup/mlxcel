@@ -795,8 +795,8 @@ impl LanguageModel for OlmoeModel {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        // OLMoE uses GPT-2/OLMo tokenizer with EOS token id 50279
-        vec![50279]
+        // The family stop table lives in the shared spec crate (#4190).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("olmoe")
     }
 
     fn forward_batched(

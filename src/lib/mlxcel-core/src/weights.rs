@@ -765,28 +765,127 @@ fn candidate_header_shards(
     }
 }
 
-/// The safetensors dtype tag (`F32`, `BF16`, ...) of the first tensor whose
-/// name `matches` accepts, read from the shard headers without materializing
-/// tensor data. `None` when no tensor matches.
+/// Whether an index shard entry names a plain file directly under `dir`.
 ///
-/// Used by: GLM-5 Next state sizing (`execution::kv_arch`).
-pub fn dir_tensor_dtype<P, F>(dir: P, mut matches: F) -> Result<Option<String>, String>
+/// Entries with a path separator, a parent component, an absolute path or a
+/// NUL are never joined to the model directory, so a malicious index cannot
+/// make a header lookup open a file outside it.
+fn plain_shard_name(name: &str) -> bool {
+    let path = Path::new(name);
+    !name.is_empty()
+        && !name.contains('\0')
+        && !path.is_absolute()
+        && path.components().count() == 1
+        && path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// The safetensors dtype tag (`F32`, `BF16`, ...) of the first tensor accepted
+/// by each predicate, read from the shard headers without materializing tensor
+/// data. A predicate no tensor answers gets `None`.
+///
+/// The index is parsed once and every returned tag comes from one pass over the
+/// shard headers. Unlike [`dir_has_tensor_name`], the lookup tolerates what the
+/// loader tolerates (issue #3953): the indexed shards mapping a matching tensor
+/// are searched first, then the remaining top-level `*.safetensors`. A stale
+/// index (an invalid or missing indexed shard) falls back to every top-level
+/// `*.safetensors`, and an unreadable header is skipped. It errors only when no
+/// predicate was answered and some candidate header was unreadable; a predicate
+/// that stays unanswered beside an answered one gets `None`. An index entry that
+/// does not name a plain file in `dir` is never opened.
+///
+/// Used by: GLM-5 Next activation dtype sizing (`execution::kv_arch`).
+pub fn dir_tensor_dtype<P>(
+    dir: P,
+    predicates: &mut [&mut dyn FnMut(&str) -> bool],
+) -> Result<Vec<Option<String>>, String>
 where
     P: AsRef<Path>,
-    F: FnMut(&str) -> bool,
 {
-    for path in candidate_header_shards(dir.as_ref(), &mut matches)? {
-        let header = read_safetensors_header(&path)
-            .ok_or_else(|| format!("Failed to read safetensors header from {}", path.display()))?;
-        if let Some((name, meta)) = header.iter().find(|(name, _)| matches(name)) {
-            return meta
-                .dtype
-                .clone()
-                .map(Some)
-                .ok_or_else(|| format!("{}: {name} has no dtype", path.display()));
+    let dir = dir.as_ref();
+    let mut indexed_names = std::collections::BTreeSet::new();
+    let mut selected = std::collections::BTreeSet::new();
+    let index_path = dir.join("model.safetensors.index.json");
+    let has_index = index_path.is_file();
+    let mut index_usable = false;
+    // The bounded, typed reader (#3954); an unreadable or malformed index is
+    // treated like a stale one.
+    if has_index && let Ok(map) = read_index_weight_map(&index_path) {
+        let mut valid = true;
+        for (name, shard) in &map {
+            let shard = shard.as_str();
+            if !plain_shard_name(shard) {
+                valid = false;
+                break;
+            }
+            indexed_names.insert(shard.to_string());
+            if predicates.iter_mut().any(|p| p(name)) {
+                selected.insert(shard.to_string());
+            }
+        }
+        index_usable = valid
+            && indexed_names
+                .iter()
+                .all(|name| std::fs::symlink_metadata(dir.join(name)).is_ok());
+    }
+
+    let mut paths: Vec<std::path::PathBuf> = Vec::new();
+    let mut rest: Vec<std::path::PathBuf> = Vec::new();
+    if index_usable {
+        paths.extend(selected.iter().map(|name| dir.join(name)));
+        paths.sort();
+        paths.dedup();
+        for path in glob_safetensors(dir)? {
+            let indexed = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| indexed_names.contains(name));
+            if !indexed {
+                rest.push(path);
+            }
+        }
+        rest.sort();
+    } else {
+        // No index, or one the loader would treat as stale: search every
+        // top-level shard it can see.
+        paths = glob_safetensors(dir)?;
+    }
+
+    let mut answers: Vec<Option<String>> = vec![None; predicates.len()];
+    let mut unreadable: Option<String> = None;
+    for path in paths.into_iter().chain(rest) {
+        let Some(header) = read_safetensors_header(&path) else {
+            unreadable.get_or_insert_with(|| {
+                format!("Failed to read safetensors header from {}", path.display())
+            });
+            continue;
+        };
+        // The typed header is a hash map: visit names in order so the tag a
+        // predicate gets does not depend on hash order.
+        let mut entries: Vec<_> = header.iter().collect();
+        entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        for (name, meta) in entries {
+            for (slot, predicate) in predicates.iter_mut().enumerate() {
+                if answers[slot].is_some() || !predicate(name) {
+                    continue;
+                }
+                let Some(dtype) = meta.dtype.as_deref() else {
+                    return Err(format!("{}: {name} has no dtype", path.display()));
+                };
+                answers[slot] = Some(dtype.to_string());
+            }
+        }
+        if answers.iter().all(Option::is_some) {
+            return Ok(answers);
         }
     }
-    Ok(None)
+    if let Some(err) = unreadable
+        && !answers.iter().any(Option::is_some)
+    {
+        return Err(err);
+    }
+    Ok(answers)
 }
 
 /// Inspect safetensors headers for a tensor name without materializing tensor
@@ -1089,14 +1188,8 @@ fn validate_index_shards(
         // Security: reject any shard name that is not a plain filename.
         // This prevents path traversal via entries like "../secret.safetensors"
         // or absolute paths in a malicious index.json from an untrusted model repo.
-        let shard_path = Path::new(name);
-        if shard_path.is_absolute()
-            || shard_path
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-            || name.contains('\0')
-            || shard_path.components().count() != 1
-        {
+        // The rule is shared with every other index reader (#4203).
+        if !mlxcel_model_spec::shard::is_plain_shard_name(name) {
             return Err(format!(
                 "Invalid shard filename in model.safetensors.index.json: \"{}\"\n\
                  Shard names must be plain filenames without path separators.",
@@ -1761,6 +1854,15 @@ mod tests {
         f.write_all(header_bytes).unwrap();
     }
 
+    fn single_dtype(
+        dir: &Path,
+        matches: impl FnMut(&str) -> bool,
+    ) -> Result<Option<String>, String> {
+        let mut matches = matches;
+        let mut predicates: [&mut dyn FnMut(&str) -> bool; 1] = [&mut matches];
+        Ok(dir_tensor_dtype(dir, &mut predicates)?.pop().flatten())
+    }
+
     #[test]
     fn dir_tensor_dtype_reads_the_named_tensor() {
         let dir = tempfile::tempdir().unwrap();
@@ -1769,14 +1871,105 @@ mod tests {
             &file,
             r#"{"__metadata__":{"format":"mlx"},"a":{"dtype":"U32","shape":[1],"data_offsets":[0,4]},"b":{"dtype":"F32","shape":[1],"data_offsets":[4,8]},"c":{"shape":[1]}}"#,
         );
-        let dtype = |name: &str| dir_tensor_dtype(dir.path(), |key| key == name);
+        let dtype = |name: &str| single_dtype(dir.path(), |key| key == name);
         assert_eq!(dtype("b"), Ok(Some("F32".to_string())));
         assert_eq!(dtype("missing"), Ok(None));
         assert_eq!(dtype("__metadata__"), Ok(None));
         assert!(dtype("c").is_err(), "an entry without a dtype");
 
         std::fs::write(&file, b"short").unwrap();
-        assert!(dir_tensor_dtype(dir.path(), |key| key == "b").is_err());
+        assert!(single_dtype(dir.path(), |key| key == "b").is_err());
+    }
+
+    #[test]
+    fn dir_tensor_dtype_tolerates_a_stale_index_and_skips_unreadable_headers() {
+        // A stale index names a shard that is not on disk, while the tensor
+        // is in another top-level file (issue #3953).
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("model.safetensors.index.json"),
+            r#"{"weight_map": {"norm.weight": "model-00001-of-00002.safetensors"}}"#,
+        )
+        .unwrap();
+        write_safetensors_raw_header(
+            &dir.path().join("model-00002-of-00002.safetensors"),
+            r#"{"norm.weight":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#,
+        );
+        assert_eq!(
+            single_dtype(dir.path(), |name| name == "norm.weight"),
+            Ok(Some("F32".to_string())),
+            "stale index falls back to the on-disk shards"
+        );
+
+        // A valid index whose shard is good, beside an unreadable unindexed
+        // file that sorts before it: the unreadable header is skipped.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("model.safetensors.index.json"),
+            r#"{"weight_map": {"norm.weight": "model-00002-of-00002.safetensors"}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("a.safetensors"), b"not a header").unwrap();
+        write_safetensors_raw_header(
+            &dir.path().join("model-00002-of-00002.safetensors"),
+            r#"{"norm.weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}"#,
+        );
+        assert_eq!(
+            single_dtype(dir.path(), |name| name == "norm.weight"),
+            Ok(Some("BF16".to_string())),
+            "an unreadable unindexed file does not hide the indexed shard"
+        );
+
+        // An index entry that escapes the directory is never opened, and
+        // with no readable header holding the tensor the lookup errors.
+        let outside = tempfile::tempdir().unwrap();
+        write_safetensors_raw_header(
+            &outside.path().join("x.safetensors"),
+            r#"{"norm.weight":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#,
+        );
+        let escape = tempfile::tempdir().unwrap();
+        let target = outside.path().join("x.safetensors");
+        let index = serde_json::json!({"weight_map": {"norm.weight": target}});
+        std::fs::write(
+            escape.path().join("model.safetensors.index.json"),
+            index.to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            single_dtype(escape.path(), |name| name == "norm.weight"),
+            Ok(None),
+            "an index entry outside the directory is never opened"
+        );
+    }
+
+    #[test]
+    fn dir_tensor_dtype_answers_several_predicates_in_one_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("model.safetensors.index.json"),
+            r#"{"weight_map": {
+                "norm.weight": "model-00001-of-00002.safetensors",
+                "layers.0.self_attn.kv_a_proj_with_mqa.scales": "model-00002-of-00002.safetensors"
+            }}"#,
+        )
+        .unwrap();
+        write_safetensors_raw_header(
+            &dir.path().join("model-00001-of-00002.safetensors"),
+            r#"{"norm.weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}"#,
+        );
+        write_safetensors_raw_header(
+            &dir.path().join("model-00002-of-00002.safetensors"),
+            r#"{"layers.0.self_attn.kv_a_proj_with_mqa.scales":{"dtype":"F16","shape":[1],"data_offsets":[0,2]}}"#,
+        );
+        let mut norm = |name: &str| name == "norm.weight";
+        let mut scales = |name: &str| name.ends_with(".scales");
+        let mut missing = |name: &str| name == "absent.weight";
+        let answers = dir_tensor_dtype(dir.path(), &mut [&mut norm, &mut scales, &mut missing])
+            .expect("answers");
+        assert_eq!(
+            answers,
+            vec![Some("BF16".to_string()), Some("F16".to_string()), None,]
+        );
     }
 
     #[test]
@@ -1786,14 +1979,14 @@ mod tests {
         let nested = format!(r#"{{"a":{}{}}}"#, "[".repeat(100_000), "]".repeat(100_000));
         for header in ["null", "[]", nested.as_str()] {
             write_safetensors_raw_header(&file, header);
-            assert!(dir_tensor_dtype(dir.path(), |_| true).is_err());
+            assert!(single_dtype(dir.path(), |_| true).is_err());
         }
         // Lengths past the cap, and one under it that the file does not back.
         for len in [u64::MAX, 256 * 1024 * 1024 + 1, 1024] {
             let mut bytes = len.to_le_bytes().to_vec();
             bytes.extend(b"{}");
             std::fs::write(&file, bytes).unwrap();
-            assert!(dir_tensor_dtype(dir.path(), |_| true).is_err(), "{len}");
+            assert!(single_dtype(dir.path(), |_| true).is_err(), "{len}");
         }
     }
 
@@ -1809,7 +2002,7 @@ mod tests {
         // On another thread, so a regression fails instead of hanging.
         let (tx, rx) = std::sync::mpsc::channel();
         let path = dir.path().to_path_buf();
-        std::thread::spawn(move || tx.send(dir_tensor_dtype(path, |_| true)));
+        std::thread::spawn(move || tx.send(single_dtype(&path, |_| true)));
         let result = rx.recv_timeout(std::time::Duration::from_secs(10));
         assert!(result.expect("blocked on the FIFO").is_err());
     }
@@ -2070,7 +2263,7 @@ mod header_bound_tests {
         body.resize(MAX_SAFETENSORS_HEADER_BYTES as usize, b' ');
         let len = body.len() as u64;
         write_len_and_body(&file, len, &body);
-        assert!(dir_tensor_dtype(dir.path(), |_| true).is_err());
+        assert!(dir_tensor_dtype(dir.path(), &mut [&mut |_: &str| true]).is_err());
     }
 
     #[test]
@@ -2079,7 +2272,7 @@ mod header_bound_tests {
         let file = dir.path().join("model.safetensors");
         let body = br#"{"a":[0,0,0]}"#;
         write_len_and_body(&file, body.len() as u64, body);
-        assert!(dir_tensor_dtype(dir.path(), |_| true).is_err());
+        assert!(dir_tensor_dtype(dir.path(), &mut [&mut |_: &str| true]).is_err());
     }
 
     #[cfg(unix)]
@@ -2222,7 +2415,7 @@ mod header_memory_probe {
         f.write_all(&body).unwrap();
         drop(f);
         let started = std::time::Instant::now();
-        let result = dir_tensor_dtype(dir.path(), |_| true);
+        let result = dir_tensor_dtype(dir.path(), &mut [&mut |_: &str| true]);
         println!(
             "len={len} elapsed_ms={} result_is_err={} peak_rss_mib={}",
             started.elapsed().as_millis(),

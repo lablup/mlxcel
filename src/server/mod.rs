@@ -245,6 +245,9 @@ mod muse_glimmer_15_template_tests;
 mod muse_glimmer_template_tests;
 
 #[cfg(test)]
+mod nemotron_cascade3_template_tests;
+
+#[cfg(test)]
 mod qwen4_moe_chat_tests;
 
 #[cfg(test)]

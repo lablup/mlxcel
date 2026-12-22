@@ -10,9 +10,9 @@
   "files": [
     {
       "bytes": 815,
-      "gzip_bytes": 454,
+      "gzip_bytes": 453,
       "path": "index.html",
-      "sha256": "57297dee402fe568913a70e498039da116a148ad72973de3319f55798defab1e"
+      "sha256": "85f037fef4210a64ea3f1d9d986bd76b95310e45fe90f0273246bbc3021cb30b"
     },
     {
       "bytes": 360,
@@ -22,7 +22,7 @@
     }
   ],
   "node_version": null,
-  "package_manager": "pnpm@12.29.0",
+  "package_manager": "pnpm@12.30.1",
   "packages": {},
   "placeholder": true,
   "pnpm_version": null,

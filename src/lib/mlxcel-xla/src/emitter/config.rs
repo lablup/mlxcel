@@ -38,19 +38,21 @@
 //! (non-gated) MLP (StarCoder2), the o_proj / MLP biases, and the Granite / MiniCPM
 //! scalar multipliers, plus the Phi3 fused q/k/v and gate/up projections split at
 //! load. Out-of-scope deltas an emit would get wrong (interleaved RoPE where the
-//! family is not validated, an unsupported activation, yarn RoPE, MiniCPM3's MLA)
-//! are rejected rather than mis-emitted.
+//! family is not validated, an unsupported activation, an unimplemented RoPE
+//! scaling scheme, MiniCPM3's MLA) are rejected rather than mis-emitted.
 
 use super::builder::ProjectionLayout;
 use super::mamba1_config::mamba1_from_json;
 use super::recurrent_config::mamba2_from_json;
 pub use super::recurrent_config::{MixerKind, StateElem, StateTensorSpec};
 use super::recurrent_gemma_config::recurrent_gemma_from_json;
-use crate::hf_json::parse_hf_config_json_tracked;
+use mlxcel_model_spec::config::parse_hf_config_json_tracked;
 
-/// How the RoPE inverse-frequency table is computed. Both kinds share the
+/// How the RoPE inverse-frequency table is computed. Every kind shares the
 /// `outer(pos, inv_freq)` table build (see [`rope`](super::rope)); they differ
-/// only in `inv_freq`.
+/// in `inv_freq` and in the attention factor that scales the cos/sin tables.
+/// A `rope_scaling` block is read into one by
+/// [`rope_config`](super::rope_config).
 #[derive(Clone, Debug, PartialEq)]
 pub enum RopeScaling {
     /// Plain RoPE: `inv_freq[i] = 1 / theta^(2i/head_dim)` (Qwen2, Qwen3, Gemma,
@@ -63,10 +65,44 @@ pub enum RopeScaling {
         high_freq_factor: f64,
         orig_ctx: usize,
     },
-    /// Phi-3/Phi-4 SuScaled LongRoPE. The released Phi4MM runtime always
-    /// materializes the checkpoint's long-factor table and applies the
-    /// amplitude correction derived from max/original context.
-    LongRope { factors: Vec<f64>, amplitude: f64 },
+    /// YaRN (OLMo 3.1, DeepSeek-style `mscale` configs, ministral-3's
+    /// `rope_parameters`), matching HF `_compute_yarn_parameters`: the
+    /// ramp-masked mix of interpolated and extrapolated frequencies, with the
+    /// resolved attention factor scaling cos and sin (#4195).
+    Yarn {
+        factor: f64,
+        orig_ctx: f64,
+        beta_fast: f64,
+        beta_slow: f64,
+        /// Floor / ceil the correction band (HF default `true`).
+        truncate: bool,
+        /// Declared `attention_factor`, else the `mscale` / `mscale_all_dim`
+        /// ratio, else `0.1 * ln(factor) + 1`.
+        attention_factor: f64,
+    },
+    /// Phi-3/Phi-4 SuScaled LongRoPE. `factors` / `amplitude` are the long
+    /// table and its attention scale. `short` is the table used while the
+    /// compiled context capacity fits in `original_max_position_embeddings`;
+    /// `None` rotates with the long table at every capacity (Phi4MM, whose
+    /// released runtime always materializes the long table, and blocks with no
+    /// `short_factor`).
+    LongRope {
+        factors: Vec<f64>,
+        amplitude: f64,
+        short: Option<LongRopeShort>,
+    },
+}
+
+/// The short LongRoPE table and the context it covers (#4195).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LongRopeShort {
+    /// `short_factor`, `rotary_width / 2` entries.
+    pub factors: Vec<f64>,
+    /// The attention scale applied with the short table.
+    pub amplitude: f64,
+    /// `original_max_position_embeddings`: a capacity above it selects the
+    /// long table.
+    pub original_max: usize,
 }
 
 /// Official Phi4MM request-time LoRA contract.
@@ -227,14 +263,22 @@ pub enum WeightScheme {
     KimiLinear,
 }
 
-/// MLX affine weight quantization (`config.json` `quantization`). The linear /
+/// MLX weight quantization (`config.json` `quantization`). The linear /
 /// embedding `*.weight` tensors are stored packed as `U32` with companion
-/// `*.scales` / `*.biases`; the loader dequantizes them to f32 as
-/// `q * scale + bias` per group of `group_size` input columns.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// `*.scales` (and, for affine, `*.biases`); the loader dequantizes each one
+/// with the spec the shared [`QuantPlan`](mlxcel_model_spec::quant::QuantPlan)
+/// resolves for it from its safetensors header (issue #4193): affine
+/// `q * scale + bias` per group of `group_size` input columns at any loadable
+/// width, or the MXFP4 / NVFP4 block-float decode.
+///
+/// `bits` / `group_size` are the top-level pair, which the packed in-graph
+/// paths run when the top-level mode is affine ([`QuantConfig::is_affine`]).
+/// Built by [`QuantConfig::affine`] or from `config.json`.
+#[derive(Clone, Debug, PartialEq)]
 pub struct QuantConfig {
     pub bits: usize,
     pub group_size: usize,
+    pub(super) plan: std::sync::Arc<mlxcel_model_spec::quant::QuantPlan>,
 }
 
 /// A Mixture-of-Experts FFN's always-on shared-expert branch (issue #500). A plain
@@ -960,7 +1004,7 @@ impl Config {
 
     /// Build a [`Config`] from a model's `config.json` text.
     ///
-    /// Scope: the dense architectures Llama, Qwen2, Qwen3, Gemma1, Gemma2, Gemma3,
+    /// Scope: the dense architectures Llama, Mistral, Qwen2, Qwen3, Gemma1, Gemma2, Gemma3,
     /// SmolLM3, OLMo2/3, Seed-OSS, MiMo, InternLM3, ExaOne, Cohere, Cohere2, Phi3,
     /// StableLM, StarCoder2, Granite, and MiniCPM (RMSNorm / LayerNorm variants,
     /// SwiGLU / GeGLU / dense MLP, GQA/MHA, tied or untied embeddings, optional q/k
@@ -969,14 +1013,18 @@ impl Config {
     /// reproduce are rejected with a clear error rather than silently mis-emitted:
     /// an unsupported `model_type`, a `llama` checkpoint with `attention_bias`, an
     /// unsupported activation, an o_proj / MLP bias on an arch with no emit for it,
-    /// a `rope_scaling` whose `rope_type` is not `llama3` (e.g. yarn), or MiniCPM3's
-    /// MLA attention.
+    /// a `rope_scaling` scheme the emitter does not implement (see
+    /// [`rope_config`](super::rope_config)), or MiniCPM3's MLA attention.
     pub fn from_json_str(s: &str) -> Result<Self, String> {
         // HF writes Python's bare `Infinity` into some configs (Mamba2's
         // `time_step_limit`); quote it only when the strict parse fails, so
         // every other config is parsed from its unchanged text.
         let (root, quoted_non_finite) =
             parse_hf_config_json_tracked(s).map_err(|e| format!("parse config.json: {e}"))?;
+        // A quantization the OpenXLA loader cannot dequantize (a Hugging Face
+        // quant_method such as ModelOpt or fp8, mxfp8, an unknown mode) is
+        // refused by name before any family reader runs (issue #4193).
+        super::quant_plan::parse_quantization(&root)?;
         let wrapper_model_type = root.get("model_type").and_then(serde_json::Value::as_str);
         let is_phi4mm = wrapper_model_type == Some("phi4mm");
         let is_molmo2 = wrapper_model_type == Some("molmo2");
@@ -1058,10 +1106,12 @@ impl Config {
                     text.entry(name.to_string()).or_insert(value);
                 }
             }
-            if crate::llava_text_defaults::is_llava_text_defaults_wrapper(wrapper_model_type) {
+            if mlxcel_model_spec::config_defaults::is_llava_text_defaults_wrapper(
+                wrapper_model_type,
+            ) {
                 // LLaVA-1.5-7B conversions leave the Llama architecture fields
                 // implicit; resolve the declared model type's HF defaults (#3366).
-                crate::llava_text_defaults::apply_llava_text_config_defaults(&mut text);
+                mlxcel_model_spec::config_defaults::apply_llava_text_config_defaults(&mut text);
             }
             // mlx-community quantized VLMs commonly keep the affine scheme at
             // the wrapper level even though the tensors belong to the nested
@@ -1103,23 +1153,10 @@ impl Config {
             );
         }
 
-        // MLX affine quantization: an optional `{bits, group_size}` block. The
-        // loader dequantizes the packed weights; the emitted graph is unchanged.
-        let quantization = match v.get("quantization") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(q) => {
-                let qu = |k: &str| -> Result<usize, String> {
-                    q.get(k)
-                        .and_then(serde_json::Value::as_u64)
-                        .map(|x| x as usize)
-                        .ok_or_else(|| format!("config.json quantization missing integer `{k}`"))
-                };
-                Some(QuantConfig {
-                    bits: qu("bits")?,
-                    group_size: qu("group_size")?,
-                })
-            }
-        };
+        // MLX quantization: the shared descriptor (issue #4193), with what the
+        // OpenXLA loader cannot dequantize refused here by name. The loader
+        // dequantizes the packed weights; the emitted graph is unchanged.
+        let quantization = super::quant_plan::parse_quantization(&v)?;
 
         // Mamba2 (issue #3338) has no attention fields at all; its config is
         // built by its own reader.
@@ -1180,6 +1217,18 @@ impl Config {
             );
         }
 
+        // transformers 5 configs keep RoPE under a nested `rope_parameters`
+        // block (ministral-3, the per-layer-type OLMo 3 form). Lift it into the
+        // flat `rope_theta` / `partial_rotary_factor` / `rope_scaling` /
+        // `rope_local_base_freq` keys with the lift the MLX configs use (#4195).
+        // Flat keys that are present win. Only the dense reader below sees the
+        // lifted copy; the family readers above parse their own blocks.
+        let lifted = {
+            let mut lifted = v.clone();
+            mlxcel_core::rope_parameters::lift_rope_parameters(&mut lifted);
+            lifted
+        };
+        let v = &lifted;
         let u = |k: &str| -> Result<usize, String> {
             v.get(k)
                 .and_then(serde_json::Value::as_u64)
@@ -1351,10 +1400,16 @@ impl Config {
                 if model_type == Some("minicpm") {
                     tie_default = false;
                 }
-                // MiniCPM scalars (`scale_emb` / `scale_depth` / `dim_model_base`):
-                // some MiniCPM checkpoints ship as `model_type = "llama"` but keep
-                // these fields, so detect them by presence rather than model_type.
-                if let Some(se) = of("scale_emb") {
+                // MiniCPM scalars (`scale_emb` / `scale_depth` / `dim_model_base`)
+                // apply to `model_type = "minicpm"` only. The "llama-format"
+                // MiniCPM conversions (`LlamaForCausalLM`, `model_type = "llama"`)
+                // fold the scalars into the weights and keep the fields as
+                // leftovers that Transformers' Llama and the MLX Llama ignore;
+                // applying them again scaled the hidden state twice, and
+                // minicpm-2b-sft-4bit-llama-format-mlx decoded `>` forever (#4190).
+                if model_type == Some("minicpm")
+                    && let Some(se) = of("scale_emb")
+                {
                     embedding_multiplier = Some(se as f32);
                     if let Some(sd) = of("scale_depth") {
                         residual_multiplier = Some((sd / (n_layers as f64).sqrt()) as f32);
@@ -1364,6 +1419,20 @@ impl Config {
                         // logit divide (the LM head is bias-free).
                         logit_div = Some((hidden as f64 / dmb) as f32);
                     }
+                }
+            }
+            // Mistral is the Llama forward (no bias, plain RoPE) with GQA; it is
+            // the text model of llava-v1.6-mistral (#4191). A set
+            // `sliding_window` would need a banded mask the uniform Llama graph
+            // does not emit, so it is refused rather than served globally.
+            Some("mistral") => {
+                if let Some(window) = ou("sliding_window") {
+                    return Err(format!(
+                        "the OpenXLA emitter does not support a `mistral` checkpoint with \
+                         sliding_window = {window}: its banded attention mask is not emitted \
+                         for the uniform Llama-style graph (only sliding_window = null is \
+                         served)"
+                    ));
                 }
             }
             Some("qwen2") | Some("qwen2_vl") | Some("qwen2_5_vl") => {
@@ -1495,9 +1564,8 @@ impl Config {
             }
             Some("olmo3") => {
                 // OLMo3: OLMo2 plus a sliding-window schedule. The full-size
-                // checkpoint additionally uses yarn RoPE scaling, which the rope
-                // block below rejects (a documented follow-up); a plain-RoPE OLMo3
-                // config exercises the norm/qk/sliding structure.
+                // checkpoints (OLMo 3.1 32B) use yarn RoPE scaling on every layer,
+                // as transformers' single `Olmo3RotaryEmbedding` does (#4195).
                 norm_style = NormStyle::OlmoPost;
                 qk_norm = Some(QkNorm {
                     per_head: false,
@@ -1750,7 +1818,7 @@ impl Config {
             }
             other => {
                 return Err(format!(
-                    "the OpenXLA emitter supports the dense architectures Llama, Qwen2, \
+                    "the OpenXLA emitter supports the dense architectures Llama, Mistral, Qwen2, \
                      Qwen3, Gemma1/2/3, SmolLM3, OLMo2/3, Seed-OSS, MiMo, InternLM3, ExaOne, \
                      Cohere, Cohere2, Phi3, Phi4MM, Molmo, Molmo2, StableLM, StarCoder2, Granite, and MiniCPM, plus \
                      the Mixtral, Qwen2-MoE, Qwen3-MoE, and OLMoE mixture-of-experts \
@@ -1795,118 +1863,20 @@ impl Config {
         }
 
         // rope_scaling is optional: absent -> plain RoPE (Qwen2.5, plain Llama).
-        // When present, the supported schemes are llama3 (scaled) and, served as
-        // plain RoPE, the `default` (identity) and in-context `dynamic` types;
-        // anything else (e.g. yarn, which OLMo3 uses at full size) is a follow-up.
+        // The reader lives in `rope_config` (#4195): plain / default /
+        // in-context dynamic, llama3, yarn and longrope; any other scheme fails
+        // by name.
         let rope_scaling = v.get("rope_scaling");
-        let rope = match rope_scaling {
-            None | Some(serde_json::Value::Null) => RopeScaling::Plain,
-            Some(scaling) => {
-                let rope_type = scaling
-                    .get("rope_type")
-                    .or_else(|| scaling.get("type"))
-                    .and_then(serde_json::Value::as_str);
-                let has_mrope_section = scaling.get("mrope_section").is_some();
-                if rope_type == Some("mrope") && !has_mrope_section {
-                    return Err("config.json rope_scaling.rope_type = \"mrope\" requires \
-                         rope_scaling.mrope_section"
-                        .to_string());
-                }
-                match rope_type {
-                    // `default` is HF's identity rope (Seed-OSS). `dynamic` NTK
-                    // (InternLM2/3) is identity within the original context and only
-                    // rescales beyond it, so short / in-context generation is served
-                    // as plain RoPE here (both use `rope_theta`); the long-context
-                    // NTK rescale is a follow-up. Some Qwen/GLM configs omit the
-                    // type while carrying the M-RoPE section table; the table is
-                    // the explicit schema signal in that representation.
-                    Some("default") | Some("dynamic") | Some("mrope") => RopeScaling::Plain,
-                    // The qualified Gemma3 MLX implementation and upstream
-                    // mlx-vlm Gemma3 model select distinct local/global bases
-                    // but do not apply the conversion metadata's legacy linear
-                    // scaling block. Preserve that reference contract instead
-                    // of silently applying a different HF-only position scale.
-                    Some("linear") if model_type == Some("gemma3_text") => RopeScaling::Plain,
-                    None if has_mrope_section => RopeScaling::Plain,
-                    Some("llama3") => {
-                        let sf = |k: &str| -> Result<f64, String> {
-                            scaling
-                                .get(k)
-                                .and_then(serde_json::Value::as_f64)
-                                .ok_or_else(|| {
-                                    format!("config.json rope_scaling missing number `{k}`")
-                                })
-                        };
-                        let orig_ctx = scaling
-                            .get("original_max_position_embeddings")
-                            .and_then(serde_json::Value::as_u64)
-                            .map(|x| x as usize)
-                            .ok_or_else(|| {
-                                "config.json rope_scaling missing \
-                                 `original_max_position_embeddings`"
-                                    .to_string()
-                            })?;
-                        RopeScaling::Llama3 {
-                            factor: sf("factor")?,
-                            low_freq_factor: sf("low_freq_factor")?,
-                            high_freq_factor: sf("high_freq_factor")?,
-                            orig_ctx,
-                        }
-                    }
-                    Some("longrope") if is_phi4mm => {
-                        let values = scaling
-                            .get("long_factor")
-                            .and_then(serde_json::Value::as_array)
-                            .ok_or_else(|| {
-                                "Phi4MM LongRoPE requires rope_scaling.long_factor".to_string()
-                            })?;
-                        let factors = values
-                            .iter()
-                            .enumerate()
-                            .map(|(index, value)| {
-                                value.as_f64().ok_or_else(|| {
-                                    format!(
-                                        "Phi4MM rope_scaling.long_factor[{index}] must be finite"
-                                    )
-                                })
-                            })
-                            .collect::<Result<Vec<_>, _>>()?;
-                        if factors.len() != rotary_dim.unwrap_or(head_dim) / 2
-                            || factors
-                                .iter()
-                                .any(|factor| !factor.is_finite() || *factor <= 0.0)
-                        {
-                            return Err(format!(
-                                "Phi4MM LongRoPE requires {} positive finite factors, got {}",
-                                rotary_dim.unwrap_or(head_dim) / 2,
-                                factors.len()
-                            ));
-                        }
-                        let original = ou("original_max_position_embeddings").ok_or_else(|| {
-                            "Phi4MM LongRoPE requires original_max_position_embeddings".to_string()
-                        })?;
-                        let maximum = ou("max_position_embeddings").ok_or_else(|| {
-                            "Phi4MM LongRoPE requires max_position_embeddings".to_string()
-                        })?;
-                        if original <= 1 || maximum < original {
-                            return Err(format!(
-                                "invalid Phi4MM LongRoPE context bounds: original={original}, maximum={maximum}"
-                            ));
-                        }
-                        let ratio = maximum as f64 / original as f64;
-                        let amplitude = (1.0 + ratio.ln() / (original as f64).ln()).sqrt();
-                        RopeScaling::LongRope { factors, amplitude }
-                    }
-                    other => {
-                        return Err(format!(
-                            "the OpenXLA emitter supports plain / default / (in-context) dynamic \
-                             RoPE and llama3 RoPE scaling; config.json rope_scaling.rope_type = \
-                             {other:?} (e.g. yarn is a follow-up)"
-                        ));
-                    }
-                }
-            }
-        };
+        let rope = super::rope_config::rope_scaling_from_json(
+            rope_scaling,
+            &super::rope_config::RopeContext {
+                model_type,
+                rotary_width: rotary_dim.unwrap_or(head_dim),
+                max_position_embeddings: ou("max_position_embeddings"),
+                original_max_position_embeddings: ou("original_max_position_embeddings"),
+                phi4mm: is_phi4mm,
+            },
+        )?;
 
         let mrope = match rope_scaling.and_then(|scaling| scaling.get("mrope_section")) {
             None => None,
@@ -1975,6 +1945,21 @@ impl Config {
                 })
             }
         };
+        // The M-RoPE path builds its angles in-graph from `inv_freq` and has no
+        // attention-factor multiply, so a scaled table with a magnitude
+        // correction would be served without it.
+        if mrope.is_some()
+            && matches!(
+                rope,
+                RopeScaling::Yarn { .. } | RopeScaling::LongRope { .. }
+            )
+        {
+            return Err(
+                "M-RoPE sections combined with yarn or longrope RoPE scaling are not supported \
+                 by the OpenXLA emitter"
+                    .to_string(),
+            );
+        }
 
         // MoE FFN (issues #500 / #501). A recognized MoE `model_type` builds a
         // `MoeConfig`; the FFN then routes the top-k of N experts. The router does a
@@ -2196,16 +2181,23 @@ impl Config {
     ///
     /// A Falcon-H1 config then adopts the muP contract of its checkpoint
     /// (raw Hugging Face or mlx-lm conversion), read from the `conv1d.weight`
-    /// shapes the recurrent cross-check already loads (#3806).
+    /// shapes the recurrent cross-check already loads (#3806), and a
+    /// gated-delta config the norm convention of its checkpoint (#4191).
     pub fn from_json(model_dir: &std::path::Path) -> Result<Self, String> {
         let p = model_dir.join("config.json");
         let s = std::fs::read_to_string(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
         refuse_looped_qwen3_5(model_dir, &s)?;
         let mut config = Self::from_json_str(&s).map_err(|e| format!("{}: {e}", p.display()))?;
+        // Resolve every packed tensor from the headers before any weight loads,
+        // so an unsupported or inconsistent spec fails here (issue #4193).
+        super::quant_plan::validate_checkpoint_quantization(model_dir, &config)
+            .map_err(|e| format!("{}: {e}", model_dir.display()))?;
         if let Some(layout) = config.validate_recurrent_checkpoint(model_dir)? {
             super::falcon_h1_config::adopt_checkpoint_layout(&mut config, layout)
                 .map_err(|e| format!("{}: {e}", p.display()))?;
         }
+        // An mlx conversion of a gated-delta model has its norms pre-shifted.
+        super::recurrent_checkpoint::adopt_delta_norm_layout(&mut config, model_dir)?;
         Ok(config)
     }
 
@@ -2230,7 +2222,8 @@ impl Config {
     /// the emitter (`take_weight`) and the loader (`weights::weight_specs`), so they
     /// agree on which projections carry packed args and never diverge.
     pub(crate) fn supports_packed_quant(&self) -> bool {
-        self.quantization.is_some()
+        // The in-graph dequant is the affine formula (issue #4193).
+        self.quantization.as_ref().is_some_and(QuantConfig::is_affine)
             && !self.fused_qkv
             && !self.fused_gate_up
             && !self.dense_mlp
@@ -2250,7 +2243,10 @@ impl Config {
     /// attention / MLP projections; the expert bank is a separate gate so a hybrid
     /// such as Nemotron-H keeps its other weights f32 while the bank stays packed.
     pub(crate) fn supports_packed_experts(&self) -> bool {
-        self.quantization.is_some() && self.moe.is_some()
+        self.quantization
+            .as_ref()
+            .is_some_and(QuantConfig::is_affine)
+            && self.moe.is_some()
     }
 
     /// The single expert-bank packing decision both the emitter
@@ -2265,13 +2261,9 @@ impl Config {
     /// inputs. Any other quantization keeps the f16 weight path, because the
     /// kernel hardcodes both the 8-lane nibble layout and the group width.
     pub(crate) fn native_qmv_supported(&self) -> bool {
-        matches!(
-            self.quantization,
-            Some(QuantConfig {
-                bits: 4,
-                group_size: 64,
-            })
-        )
+        self.quantization
+            .as_ref()
+            .is_some_and(|q| q.is_affine() && q.bits == 4 && q.group_size == 64)
     }
 
     /// Whether the issue #572 f16-resident-weight path can apply: the standard
@@ -2471,18 +2463,9 @@ mod tests {
             config.quantization = quantization;
             config.native_qmv_supported()
         };
-        assert!(with(Some(QuantConfig {
-            bits: 4,
-            group_size: 64,
-        })));
-        assert!(!with(Some(QuantConfig {
-            bits: 8,
-            group_size: 64,
-        })));
-        assert!(!with(Some(QuantConfig {
-            bits: 4,
-            group_size: 32,
-        })));
+        assert!(with(Some(QuantConfig::affine(4, 64))));
+        assert!(!with(Some(QuantConfig::affine(8, 64))));
+        assert!(!with(Some(QuantConfig::affine(4, 32))));
         assert!(!with(None));
     }
 
@@ -2777,13 +2760,7 @@ mod tests {
         assert_eq!(config.hidden, 1024);
         assert_eq!(config.n_layers, 24);
         assert!(config.qkv_bias);
-        assert_eq!(
-            config.quantization,
-            Some(QuantConfig {
-                bits: 4,
-                group_size: 64
-            })
-        );
+        assert_eq!(config.quantization, Some(QuantConfig::affine(4, 64)));
     }
 
     fn implicit_llama_llava_json(wrapper: &str, tie: Option<bool>) -> String {
@@ -2808,6 +2785,45 @@ mod tests {
             assert!(!config.tie_word_embeddings, "{wrapper}");
             assert_eq!(config.vocab, 32064, "{wrapper}");
         }
+    }
+
+    /// llava-v1.6-mistral-7b-4bit's `text_config` (#4191): the stated fields
+    /// win, the rest are the `MistralConfig` defaults.
+    #[test]
+    fn llava_next_mistral_text_config_resolves_mistral_defaults() {
+        let j = serde_json::json!({
+            "model_type": "llava_next",
+            "vision_config": {"model_type": "clip_vision_model"},
+            "text_config": {
+                "model_type": "mistral", "intermediate_size": 14336,
+                "max_position_embeddings": 32768, "num_key_value_heads": 8,
+                "rms_norm_eps": 1e-05, "rope_theta": 1000000.0,
+                "sliding_window": null, "vocab_size": 32064
+            }
+        })
+        .to_string();
+        let config = Config::from_json_str(&j).expect("llava-next mistral parses");
+        assert_eq!(config.hidden, 4096);
+        assert_eq!(config.n_layers, 32);
+        assert_eq!(config.n_q, 32);
+        assert_eq!(config.n_kv, 8);
+        assert_eq!(config.inter, 14336);
+        assert_eq!(config.vocab, 32064);
+        assert_eq!(config.rope_theta, 1_000_000.0);
+        assert!(!config.tie_word_embeddings);
+        assert!(!config.qkv_bias);
+    }
+
+    #[test]
+    fn mistral_with_a_sliding_window_is_refused_by_name() {
+        let j = serde_json::json!({
+            "model_type": "llava_next",
+            "vision_config": {"model_type": "clip_vision_model"},
+            "text_config": {"model_type": "mistral", "sliding_window": 4096}
+        })
+        .to_string();
+        let error = Config::from_json_str(&j).unwrap_err();
+        assert!(error.contains("sliding_window = 4096"), "{error}");
     }
 
     #[test]
@@ -2844,7 +2860,10 @@ mod tests {
                 vision_scale: 2.5,
             })
         );
-        let RopeScaling::LongRope { factors, amplitude } = config.rope else {
+        let RopeScaling::LongRope {
+            factors, amplitude, ..
+        } = config.rope
+        else {
             panic!("Phi4MM must preserve LongRoPE");
         };
         assert_eq!(factors, vec![1.0, 2.0]);

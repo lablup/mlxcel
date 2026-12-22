@@ -24,6 +24,13 @@
 //!
 //! A timed-out request sets its command's cancel flag, so a command still in
 //! the queue is skipped rather than run for a caller that already got `504`.
+//! The flag is also installed for the running prediction
+//! ([`crate::decision::with_cancellation`]), so a scorer whose request is many
+//! sequential forwards stops at its next one.
+//!
+//! After every answered command the worker clears the MLX buffer cache (as the
+//! embedding and rerank workers do, #3209): a long prefill would otherwise keep
+//! its freed buffers cached next to the chat model.
 //! The request's temp files travel with the command and are dropped on this
 //! thread once the prediction has finished, never under a running decode
 //! (issue #3296).
@@ -42,7 +49,9 @@ use mlxcel_core::streams::{
 use serde_json::Value;
 
 use crate::decision::loader::declarations;
-use crate::decision::{DecisionKind, LoadedDecisionModel, check_result, load_decision_model};
+use crate::decision::{
+    DecisionKind, LoadedDecisionModel, check_result, load_decision_model, with_cancellation,
+};
 use crate::multimodal::video::PrivateTempDir;
 use crate::server::decision_model::{
     DecisionMedia, DecisionModelProvider, DecisionProviderError, DecisionResult, MediaKind,
@@ -92,7 +101,14 @@ struct DecisionWorker {
 }
 
 impl DecisionWorker {
-    fn spawn<L>(queue_depth: usize, request_timeout: Duration, loader: L) -> anyhow::Result<Self>
+    /// `after_command` runs on the worker thread after each answered request;
+    /// production passes [`mlxcel_core::memory::clear_cache`].
+    fn spawn<L>(
+        queue_depth: usize,
+        request_timeout: Duration,
+        loader: L,
+        after_command: fn(),
+    ) -> anyhow::Result<Self>
     where
         L: FnOnce() -> anyhow::Result<LoadedDecisionModel> + Send + 'static,
     {
@@ -106,7 +122,7 @@ impl DecisionWorker {
         let (ready_tx, ready_rx) = mpsc::channel::<Result<DecisionWorkerInfo, String>>();
         let handle = thread::Builder::new()
             .name("decision-worker".to_string())
-            .spawn(move || worker_loop(loader, command_rx, ready_tx))
+            .spawn(move || worker_loop(loader, command_rx, ready_tx, after_command))
             .map_err(|e| anyhow::anyhow!("failed to spawn decision worker thread: {e}"))?;
 
         match ready_rx.recv() {
@@ -197,6 +213,7 @@ fn worker_loop<L>(
     loader: L,
     commands: mpsc::Receiver<DecisionCommand>,
     ready: mpsc::Sender<Result<DecisionWorkerInfo, String>>,
+    after_command: fn(),
 ) where
     L: FnOnce() -> anyhow::Result<LoadedDecisionModel>,
 {
@@ -244,7 +261,9 @@ fn worker_loop<L>(
                     continue;
                 }
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let result = loaded.model.predict(state.as_ref(), &questions, *media)?;
+                    let result = with_cancellation(Arc::clone(&cancelled), || {
+                        loaded.model.predict(state.as_ref(), &questions, *media)
+                    })?;
                     check_result(&questions, &result)?;
                     Ok::<_, crate::decision::DecisionError>(result)
                 }));
@@ -265,6 +284,9 @@ fn worker_loop<L>(
                     }
                 };
                 let _ = respond.send(result);
+                // A long prefill leaves large freed buffers; release them here,
+                // even on errors or a dropped reply channel.
+                after_command();
             }
             DecisionCommand::Shutdown => break,
         }
@@ -311,7 +333,27 @@ impl DecisionWorkerProvider {
     where
         L: FnOnce() -> anyhow::Result<LoadedDecisionModel> + Send + 'static,
     {
-        let worker = DecisionWorker::spawn(queue_depth, request_timeout, loader)?;
+        Self::from_loader_with_after_command(
+            model_id,
+            queue_depth,
+            request_timeout,
+            loader,
+            mlxcel_core::memory::clear_cache,
+        )
+    }
+
+    /// Tests inject a counter in place of the worker-thread cache clear.
+    pub(crate) fn from_loader_with_after_command<L>(
+        model_id: String,
+        queue_depth: usize,
+        request_timeout: Duration,
+        loader: L,
+        after_command: fn(),
+    ) -> anyhow::Result<Self>
+    where
+        L: FnOnce() -> anyhow::Result<LoadedDecisionModel> + Send + 'static,
+    {
+        let worker = DecisionWorker::spawn(queue_depth, request_timeout, loader, after_command)?;
         let created_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)

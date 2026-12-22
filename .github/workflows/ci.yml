@@ -925,7 +925,7 @@ jobs:
         with:
           node-version: '26.5.1'
       - name: Install pnpm
-        run: npm install --global pnpm@12.29.0
+        run: npm install --global pnpm@12.30.1
       - name: Install WebUI dependencies
         run: pnpm --dir webui install --frozen-lockfile
       - name: Typecheck WebUI
@@ -1083,7 +1083,7 @@ jobs:
         with:
           node-version: '26.5.1'
       - name: Install pnpm
-        run: npm install --global pnpm@12.29.0
+        run: npm install --global pnpm@12.30.1
       - name: Install WebUI dependencies
         run: pnpm --dir webui install --frozen-lockfile
       # The bundle is not committed (#3683): build it before Cargo embeds it.
@@ -1489,7 +1489,7 @@ jobs:
   #   - The path dependencies' own test targets. There is no `default-members`
   #     (see the note at the top of `Cargo.toml`), so `cargo check` run here
   #     resolves to `-p mlxcel` and `--all-targets` expands within that package
-  #     only. `mlxcel-core`, `mlxcel-surgery` and `mlxcel-xla` are compiled as
+  #     only. `mlxcel-core`, `mlxcel-model-spec`, `mlxcel-surgery` and `mlxcel-xla` are compiled as
   #     plain library dependencies, so their `#[cfg(test)]` modules are never
   #     built. That leaves `mlxcel-xla`'s unit tests ungated by every job,
   #     because the `clippy` job above builds default features and the crate is
@@ -1523,7 +1523,7 @@ jobs:
       # cleared it. The Clippy steps below also check Clippy-specific lints.
       #
       # Blast radius, deliberately: `RUSTFLAGS` reaches every unit cargo builds
-      # from a path, so the `mlxcel-core`, `mlxcel-surgery` and `mlxcel-xla`
+      # from a path, so the `mlxcel-core`, `mlxcel-model-spec`, `mlxcel-surgery` and `mlxcel-xla`
       # library units and the build scripts are gated here too, and a warning in
       # any of them reds a job named for OpenXLA. Registry and git dependencies
       # cannot, because cargo compiles those with `--cap-lints allow`. The

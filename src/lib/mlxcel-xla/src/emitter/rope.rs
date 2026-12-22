@@ -15,7 +15,10 @@
 //! RoPE tables. The llama3 path is byte-for-byte with HF
 //! `_compute_llama3_parameters` and the JAX reference `llama3_inv_freq` /
 //! `rope_tables` in spike/openxla/model_jax.py; the plain path (Qwen2, #449 M3
-//! Stage B) is the textbook `1 / theta^(2i/d)`.
+//! Stage B) is the textbook `1 / theta^(2i/d)`. The YaRN and LongRoPE paths
+//! (#4195) take their divisor tables from `mlxcel_core::rope_scaling_math`, the
+//! arithmetic the MLX path rotates with, and match HF `_compute_yarn_parameters`
+//! / `_compute_longrope_parameters` (`rope_hf_reference_tests`).
 //!
 //! All math is done in f64 (matching numpy's default), then cos/sin are cast to
 //! f32 for the baked constant tables, exactly as the JAX path did
@@ -30,47 +33,120 @@
 //! layers, issue #497) rides the same builder through [`rope_tables_local`].
 
 use super::config::{Config, RopeScaling};
+use mlxcel_core::rope_scaling_math::{YarnTableParams, longrope_divisors, yarn_divisors};
 
 /// inv_freq[i], i in 0..rotary_width/2, in f64. Dispatches on the config's RoPE
-/// scheme: plain RoPE (Qwen2) or llama3 scaling (Llama-3.x).
+/// scheme: plain RoPE (Qwen2), llama3 scaling (Llama-3.x), YaRN (OLMo 3.1) or
+/// LongRoPE (Phi-3.5, Phi4MM).
 pub fn inv_freq(c: &Config) -> Vec<f64> {
-    match &c.rope {
-        RopeScaling::Plain => plain_inv_freq(c),
+    inv_freq_for(&c.rope, c.rotary_width(), c.rope_theta, c.context_capacity)
+}
+
+/// [`inv_freq`] from the scheme, the rotary width, `rope_theta` and the
+/// compiled context capacity (which selects the LongRoPE table), so the
+/// frequencies of a family the emitter does not accept yet can be checked
+/// against the reference too.
+pub(crate) fn inv_freq_for(
+    rope: &RopeScaling,
+    d: usize,
+    theta: f64,
+    context_capacity: usize,
+) -> Vec<f64> {
+    match rope {
+        RopeScaling::Plain => plain_inv_freq_with_base(d, theta),
         RopeScaling::Llama3 {
             factor,
             low_freq_factor,
             high_freq_factor,
             orig_ctx,
-        } => llama3_inv_freq(c, *factor, *low_freq_factor, *high_freq_factor, *orig_ctx),
-        RopeScaling::LongRope { factors, .. } => {
-            let d = c.rotary_width();
-            factors
-                .iter()
-                .enumerate()
-                .map(|(index, factor)| {
-                    1.0 / (factor * c.rope_theta.powf((2 * index) as f64 / d as f64))
-                })
+        } => llama3_inv_freq(
+            d,
+            theta,
+            *factor,
+            *low_freq_factor,
+            *high_freq_factor,
+            *orig_ctx,
+        ),
+        RopeScaling::Yarn {
+            factor,
+            orig_ctx,
+            beta_fast,
+            beta_slow,
+            truncate,
+            ..
+        } => {
+            // The shared f32 YaRN divisor table the MLX path rotates with
+            // (`rope_utils::yarn_rope_setup`); transformers computes the same
+            // table in f32. Its reciprocal is `inv_freq`.
+            let params = YarnTableParams {
+                factor: *factor as f32,
+                original_ctx: *orig_ctx as f32,
+                beta_fast: *beta_fast as f32,
+                beta_slow: *beta_slow as f32,
+                truncate: *truncate,
+                ext_factor: 1.0,
+            };
+            yarn_divisors(d, theta as f32, &params)
+                .into_iter()
+                .map(|divisor| 1.0 / divisor as f64)
+                .collect()
+        }
+        RopeScaling::LongRope { .. } => {
+            let (factors, _) =
+                longrope_table(rope, context_capacity).expect("LongRope always selects a table");
+            longrope_divisors(factors, d, theta)
+                .into_iter()
+                .map(|divisor| 1.0 / divisor)
                 .collect()
         }
     }
 }
 
-/// Plain RoPE base frequencies: `inv_freq[i] = 1 / theta^((2i)/d)`, where `d` is
-/// the rotary width (`head_dim`, or the smaller `rotary_dim` for a partial-RoPE
-/// arch like StableLM, where HF computes `inv_freq` over the rotated subspace).
-fn plain_inv_freq(c: &Config) -> Vec<f64> {
-    plain_inv_freq_with_base(c.rotary_width(), c.rope_theta)
+/// The LongRoPE factor list and attention scale a compiled capacity rotates
+/// with: the short table while `context_capacity <= original_max`, the long
+/// one beyond it (transformers' `seq_len > original_max_position_embeddings`
+/// test for a sequence that fills the capacity). `None` for other schemes.
+pub(crate) fn longrope_table(rope: &RopeScaling, context_capacity: usize) -> Option<(&[f64], f64)> {
+    let RopeScaling::LongRope {
+        factors,
+        amplitude,
+        short,
+    } = rope
+    else {
+        return None;
+    };
+    Some(match short {
+        Some(short) if context_capacity <= short.original_max => {
+            (short.factors.as_slice(), short.amplitude)
+        }
+        _ => (factors.as_slice(), *amplitude),
+    })
 }
 
-/// llama3-scaled base frequencies. Returns f64.
+/// The attention factor the scheme multiplies cos and sin by (HF's
+/// `attention_scaling`), or `None` when it has none (plain and llama3, whose
+/// tables are left untouched so they stay byte-identical).
+pub(crate) fn attention_factor_for(rope: &RopeScaling, context_capacity: usize) -> Option<f64> {
+    match rope {
+        RopeScaling::Plain | RopeScaling::Llama3 { .. } => None,
+        RopeScaling::Yarn {
+            attention_factor, ..
+        } => Some(*attention_factor),
+        RopeScaling::LongRope { .. } => {
+            longrope_table(rope, context_capacity).map(|(_, amplitude)| amplitude)
+        }
+    }
+}
+
+/// llama3-scaled base frequencies over rotary width `d`. Returns f64.
 fn llama3_inv_freq(
-    c: &Config,
+    d: usize,
+    theta: f64,
     factor: f64,
     low_freq_factor: f64,
     high_freq_factor: f64,
     orig_ctx: usize,
 ) -> Vec<f64> {
-    let d = c.rotary_width();
     let half = d / 2;
     let mut inv = vec![0.0f64; half];
     let low_wl = orig_ctx as f64 / low_freq_factor;
@@ -78,7 +154,7 @@ fn llama3_inv_freq(
     for (i, slot) in inv.iter_mut().enumerate() {
         // base = 1 / theta^((2i)/d)
         let exponent = (2 * i) as f64 / d as f64;
-        let base = 1.0 / c.rope_theta.powf(exponent);
+        let base = 1.0 / theta.powf(exponent);
         let wavelen = 2.0 * std::f64::consts::PI / base;
 
         // inv = where(wavelen > low_wl, base/factor, base)
@@ -102,9 +178,12 @@ fn llama3_inv_freq(
     inv
 }
 
-/// Plain RoPE base frequencies for an explicit base and rotary width (Gemma3 /
-/// OLMo3 local layers, whose sliding layers use `rope_local_base_freq` instead of
-/// `rope_theta`): `inv_freq[i] = 1 / base^((2i)/d)`.
+/// Plain RoPE base frequencies for an explicit base and rotary width `d`:
+/// `inv_freq[i] = 1 / base^((2i)/d)`. The global plain table passes
+/// `rope_theta` over the rotary width (`head_dim`, or the smaller `rotary_dim`
+/// for a partial-RoPE arch like StableLM, where HF computes `inv_freq` over the
+/// rotated subspace); the Gemma3 / OLMo3 local layers pass
+/// `rope_local_base_freq`.
 pub fn plain_inv_freq_with_base(d: usize, base: f64) -> Vec<f64> {
     let half = d / 2;
     (0..half)
@@ -152,14 +231,16 @@ pub fn rope_tables_from_inv(
 }
 
 /// Build cos and sin tables of shape [max_seq, rotary_width] for the config's
-/// global RoPE scheme (half-split or interleaved).
+/// global RoPE scheme (half-split or interleaved). A YaRN or LongRoPE scheme
+/// scales both tables by its attention factor, as HF multiplies cos and sin by
+/// `attention_scaling`.
 pub fn rope_tables(c: &Config, max_seq: usize) -> (Vec<f32>, Vec<f32>) {
     let (mut cos, mut sin) =
         rope_tables_from_inv(&inv_freq(c), c.rotary_width(), max_seq, c.rope_interleaved);
-    if let RopeScaling::LongRope { amplitude, .. } = &c.rope {
-        let amplitude = *amplitude as f32;
-        cos.iter_mut().for_each(|value| *value *= amplitude);
-        sin.iter_mut().for_each(|value| *value *= amplitude);
+    if let Some(factor) = attention_factor_for(&c.rope, c.context_capacity) {
+        let factor = factor as f32;
+        cos.iter_mut().for_each(|value| *value *= factor);
+        sin.iter_mut().for_each(|value| *value *= factor);
     }
     (cos, sin)
 }

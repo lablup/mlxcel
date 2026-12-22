@@ -2929,18 +2929,40 @@ impl NemotronHModel {
 
         // The ModelOpt repack leaves block scales and a tensor scale beside
         // each packed weight. Stack them together to preserve the NVFP4 layout.
+        //
+        // Each stacked plane is evaluated as soon as it is built, which frees
+        // its per-expert sources before the next plane is read (#4161). Left
+        // lazy, every stack ran inside the first forward: the sources were
+        // resident from load, each stack allocated a fresh plane, and the
+        // freed sources stayed in MLX's buffer cache, which no later plane can
+        // reuse. On the 63 GB bf16 Cascade-3 that is a second copy of the
+        // expert weights, and the host ran out of memory on the first token.
+        // Evaluated here, the sources of one plane are freed and their buffers
+        // reused by the next plane's reads, so the peak stays one plane above
+        // the weights.
         if config.n_routed_experts.unwrap_or(0) > 0 {
+            let mut stacked_any = false;
             for layer in 0..config.num_hidden_layers {
                 let mixer = format!("backbone.layers.{layer}.mixer");
                 let experts = format!("{mixer}.experts");
                 for (proj, fc) in [("up_proj", "fc1"), ("down_proj", "fc2")] {
-                    drain_numbered_expert_planes(
-                        &mut weights,
-                        &experts,
-                        proj,
-                        &format!("{mixer}.switch_mlp.{fc}"),
-                    )?;
+                    if !weights.contains_key(&format!("{experts}.0.{proj}.weight")) {
+                        continue;
+                    }
+                    let stacked_prefix = format!("{mixer}.switch_mlp.{fc}");
+                    drain_numbered_expert_planes(&mut weights, &experts, proj, &stacked_prefix)?;
+                    let leaf_prefix = format!("{stacked_prefix}.");
+                    for (key, plane) in weights.iter() {
+                        if key.starts_with(&leaf_prefix) {
+                            mlxcel_core::try_eval(plane)
+                                .map_err(|e| format!("stacking {key}: {e}"))?;
+                        }
+                    }
+                    stacked_any = true;
                 }
+            }
+            if stacked_any {
+                mlxcel_core::clear_memory_cache();
             }
         }
 
@@ -3552,7 +3574,8 @@ impl LanguageModel for NemotronHModel {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        vec![11] // <|im_end|>
+        // The family stop table lives in the shared spec crate (#4190).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("nemotron_h")
     }
 }
 
@@ -3567,6 +3590,10 @@ pub(crate) use mtp_hooks::NemotronSpeculativeCapture;
 #[cfg(test)]
 #[path = "nemotron_h_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "nemotron_h_cascade3_tests.rs"]
+mod cascade3_tests;
 
 #[cfg(test)]
 #[path = "nemotron_h_mtp_verify_survey_tests.rs"]

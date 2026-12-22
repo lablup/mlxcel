@@ -326,7 +326,7 @@ impl Gemma3nConfig {
         self.context_capacity
             .checked_mul(2)
             .ok_or("Gemma3n shared-query RoPE capacity overflows usize")?;
-        if let Some(q) = self.quantization {
+        if let Some(q) = &self.quantization {
             if !matches!(q.bits, 4 | 8) || q.group_size == 0 {
                 return Err(
                     "Gemma3n quantization requires 4/8 bits and a nonzero group_size".into(),
@@ -549,26 +549,15 @@ fn parse_quantization(
     text: &serde_json::Value,
 ) -> Result<Option<QuantConfig>, String> {
     // Match the MLX loader: the text-backbone contract is authoritative when
-    // both the multimodal root and nested text config carry quantization.
-    let value = text
-        .get("quantization")
-        .filter(|v| !v.is_null())
-        .or_else(|| root.get("quantization").filter(|v| !v.is_null()));
-    let Some(q) = value else {
-        return Ok(None);
+    // both the multimodal root and nested text config carry quantization. The
+    // shared descriptor reads it (issue #4193); the Gemma3n BF16 carriers are
+    // affine-only, so another mode is refused by name.
+    let scope = if text.get("quantization").is_some_and(|v| !v.is_null()) {
+        text
+    } else {
+        root
     };
-    let number = |key: &str| {
-        let value = q
-            .get(key)
-            .and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| format!("Gemma3n quantization missing integer `{key}`"))?;
-        usize::try_from(value)
-            .map_err(|_| format!("Gemma3n quantization integer `{key}` overflows usize"))
-    };
-    Ok(Some(QuantConfig {
-        bits: number("bits")?,
-        group_size: number("group_size")?,
-    }))
+    super::quant_plan::parse_affine_quantization(scope, "Gemma3n")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -668,13 +657,7 @@ mod tests {
         assert_eq!(cache.physical_layers, vec![0, 1]);
         assert_eq!(cache.logical_to_physical, vec![0, 1, 0, 1]);
         assert_eq!(cfg.layer_to_cache().unwrap(), cache.logical_to_physical);
-        assert_eq!(
-            cfg.quantization,
-            Some(QuantConfig {
-                bits: 4,
-                group_size: 2
-            })
-        );
+        assert_eq!(cfg.quantization, Some(QuantConfig::affine(4, 2)));
         assert_eq!(
             cfg.dense_ple_shape(),
             [crate::DEFAULT_CONTEXT_CAPACITY, 4, 2]
@@ -688,13 +671,7 @@ mod tests {
         value["text_config"]["quantization"] = serde_json::json!({"bits": 4, "group_size": 2});
 
         let cfg = Gemma3nConfig::from_json_str(&value.to_string()).unwrap();
-        assert_eq!(
-            cfg.quantization,
-            Some(QuantConfig {
-                bits: 4,
-                group_size: 2
-            })
-        );
+        assert_eq!(cfg.quantization, Some(QuantConfig::affine(4, 2)));
     }
 
     #[test]
@@ -704,13 +681,7 @@ mod tests {
         value["text_config"]["quantization"] = serde_json::Value::Null;
 
         let cfg = Gemma3nConfig::from_json_str(&value.to_string()).unwrap();
-        assert_eq!(
-            cfg.quantization,
-            Some(QuantConfig {
-                bits: 4,
-                group_size: 2
-            })
-        );
+        assert_eq!(cfg.quantization, Some(QuantConfig::affine(4, 2)));
     }
 
     #[test]

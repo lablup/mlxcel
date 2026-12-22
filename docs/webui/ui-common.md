@@ -1,13 +1,13 @@
 # Shared ui-common integration
 
-The WebUI builds its controls on `@lablup/ui-common` 0.2, Lablup's layer over Astryx. This document is the contract for that dependency: what is pinned, where it may be imported, which product component wraps which shared one, the bridges that remain, the Content Security Policy boundary, the bundle budget, who owns the theme, and how the library's own strings are localized. The product's tokens, families and shell are described in [design-system.md](design-system.md).
+The WebUI builds its controls on `@lablup/ui-common` 0.3, Lablup's layer over Astryx. This document is the contract for that dependency: what is pinned, where it may be imported, which product component wraps which shared one, the bridges that remain, the Content Security Policy boundary, the bundle budget, who owns the theme, and how the library's own strings are localized. The product's tokens, families and shell are described in [design-system.md](design-system.md).
 
 ## Versions
 
 | Package | Pin | Role |
 |---|---|---|
-| `@lablup/ui-common` | `0.2.2` | Re-exports Astryx 0.7.17 one to one (`@lablup/ui-common/<Component>`, `@lablup/ui-common/lab`, `/i18n`, `/theme`) and adds Lablup's own components (PageHeader, PageLayout, ErrorState, StatCard, SmoothHeight, ...). Its form controls (`Selector`, `TextInput`, ...) are `Form.Item` wrappers that take no `label` of their own. |
-| `@lablup/ui-common-cli` | `0.2.2` (dev) | The `ui-common` bin: component and docs lookup, `ui-common agents` (the generated block in `webui/AGENTS.md`) and `ui-common astryx theme build`. |
+| `@lablup/ui-common` | `0.3.0` | Re-exports Astryx 0.7.26 one to one (`@lablup/ui-common/<Component>`, `@lablup/ui-common/lab`, `/i18n`, `/theme`) and adds Lablup's own components (PageHeader, PageLayout, ErrorState, StatCard, SmoothHeight, ...). Its form controls (`Selector`, `TextInput`, ...) are `Form.Item` wrappers that take no `label` of their own. |
+| `@lablup/ui-common-cli` | `0.3.0` (dev) | The `ui-common` bin: component and docs lookup, `ui-common agents` (the generated block in `webui/AGENTS.md`) and `ui-common astryx theme build`. |
 | `@stylexjs/stylex` | `0.19.2` | The StyleX runtime. No StyleX compiler runs in this build: Astryx and ui-common ship compiled CSS. |
 
 Every version is exact. `@lablup/ui-common` and `@lablup/ui-common-cli` move together, to the same version, in one change: after a bump run `pnpm install`, `pnpm exec ui-common upgrade --from <old version>` (read the report; `--apply` is not part of the workflow), `node scripts/layer-slide-rules.mjs`, `pnpm run build:themes`, and regenerate the agent block with `pnpm exec ui-common agents --write AGENTS.md`, all from `webui/`. `pnpm --dir webui run check:agents` fails while the block is stale, and `check:themes` while the built themes are.
