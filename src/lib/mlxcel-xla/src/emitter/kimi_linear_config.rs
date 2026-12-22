@@ -242,6 +242,7 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
             layer_mask: Some(layer_mask),
             weight_prefix: "mlp",
             names: crate::emitter::moe_families::MoeTensorNames::SWITCH_MLP,
+            expert_bias: false,
         })
     } else {
         None

@@ -120,6 +120,10 @@ mod context_tests;
 #[cfg(test)]
 mod falcon_h1_tests;
 #[cfg(test)]
+mod gpt_oss_tests;
+#[cfg(test)]
+mod hlo_eval_tests;
+#[cfg(test)]
 mod jamba_tests;
 #[cfg(test)]
 mod kimi_linear_tests;
@@ -556,6 +560,7 @@ mod tests {
                 layer_mask: None,
                 weight_prefix: "mlp",
                 names: crate::emitter::moe_families::MoeTensorNames::SWITCH_MLP,
+                expert_bias: false,
             }),
             // sliding_pattern (2), use_rope_layers, weight_scheme, and the #498
             // dense-arch-pack flags take their Llama defaults.
@@ -3445,9 +3450,9 @@ mod tests {
     /// MoE families whose routing or attention the shared MoE FFN primitive / attention
     /// core does not reproduce are deferred with a specific message rather than
     /// mis-emitted: DeepSeek-V2/V3 without their MLA dimensions (served since
-    /// #4197 when present), PhiMoE (sparsemixer routing),
-    /// gpt-oss (attention sinks), Qwen4-MoE (hyper-connections). GLM4-MoE, dots1 and
-    /// ERNIE-4.5-MoE are served since #4196. Each error names its blocker.
+    /// #4197 when present), PhiMoE (sparsemixer routing), Qwen4-MoE
+    /// (hyper-connections). GLM4-MoE, dots1 and ERNIE-4.5-MoE are served since
+    /// #4196, gpt-oss since #4198. Each error names its blocker.
     #[test]
     fn from_json_defers_unsupported_moe_families() {
         let base = |mt: &str| {
@@ -3461,7 +3466,6 @@ mod tests {
             ("deepseek_v2", "kv_lora_rank"),
             ("deepseek_v3", "kv_lora_rank"),
             ("phimoe", "sparsemixer"),
-            ("gpt_oss", "attention sinks"),
             ("qwen4_moe", "hyper-connections"),
         ] {
             let err = Config::from_json_str(&base(mt)).unwrap_err();

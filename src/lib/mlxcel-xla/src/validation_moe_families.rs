@@ -76,6 +76,10 @@ moe_family_fixture!(GRANITEMOE_TINY, "granitemoe-tiny");
 // Qwen3.5-MoE: the VLM wrapper over the GatedDeltaNet / gated attention text
 // hybrid with a gated shared expert.
 moe_family_fixture!(QWEN3_5_MOE_TINY, "qwen3-5-moe-tiny");
+// gpt-oss (#4198): attention sinks on an alternating sliding / full
+// schedule, YaRN, q/k/v and o_proj biases, and the clamped SwiGLU experts
+// with router and expert biases.
+moe_family_fixture!(GPT_OSS_TINY, "gpt-oss-tiny");
 
 // DeepSeek-V3 (issue #4197): MLA attention (q LoRA, YaRN with the mscale
 // softmax correction, interleaved RoPE) on every layer, a leading dense
@@ -90,10 +94,11 @@ pub(crate) static MLA_FAMILY_FIXTURES: [&ArchFixture; 1] = [&DEEPSEEK_V3_TINY];
 
 /// The family fixtures, in the order [`super::REGISTERED`] lists them.
 #[cfg(test)]
-pub(crate) static MOE_FAMILY_FIXTURES: [&ArchFixture; 5] = [
+pub(crate) static MOE_FAMILY_FIXTURES: [&ArchFixture; 6] = [
     &GLM4_MOE_TINY,
     &DOTS1_TINY,
     &ERNIE4_5_MOE_TINY,
     &GRANITEMOE_TINY,
     &QWEN3_5_MOE_TINY,
+    &GPT_OSS_TINY,
 ];

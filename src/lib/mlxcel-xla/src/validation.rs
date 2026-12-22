@@ -910,7 +910,7 @@ pub(crate) static KIMI_LINEAR: ArchFixture = ArchFixture {
 #[path = "validation_moe_families.rs"]
 mod moe_families;
 pub(crate) use moe_families::{
-    DEEPSEEK_V3_TINY, DOTS1_TINY, ERNIE4_5_MOE_TINY, GLM4_MOE_TINY, GRANITEMOE_TINY,
+    DEEPSEEK_V3_TINY, DOTS1_TINY, ERNIE4_5_MOE_TINY, GLM4_MOE_TINY, GPT_OSS_TINY, GRANITEMOE_TINY,
     QWEN3_5_MOE_TINY,
 };
 #[cfg(test)]
@@ -954,6 +954,7 @@ pub(crate) static REGISTERED: &[&ArchFixture] = &[
     &GRANITEMOE_TINY,
     &QWEN3_5_MOE_TINY,
     &DEEPSEEK_V3_TINY,
+    &GPT_OSS_TINY,
 ];
 
 /// A golden-less structural fixture (issue #497): a small synthetic `config.json`

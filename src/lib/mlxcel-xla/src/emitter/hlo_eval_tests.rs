@@ -1,0 +1,215 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! A test-only f32 evaluator for the elementwise StableHLO subset the
+//! [`Builder`](super::builder::Builder) emits (issue #4198).
+//!
+//! It runs a builder body on host values so a shared helper (the sink
+//! softmax, the clamped SwiGLU) can be checked against hand-computed numbers
+//! without an IREE runtime. Values are evaluated on demand from the result
+//! they feed, so ops outside the subset (the RoPE tables a `Consts` emits)
+//! are never parsed unless a checked value depends on them.
+
+use std::collections::HashMap;
+
+/// A row-major f32 tensor.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Tensor {
+    pub shape: Vec<usize>,
+    pub data: Vec<f32>,
+}
+
+impl Tensor {
+    pub(crate) fn new(shape: Vec<usize>, data: Vec<f32>) -> Self {
+        assert_eq!(shape.iter().product::<usize>(), data.len(), "{shape:?}");
+        Self { shape, data }
+    }
+}
+
+fn strides(shape: &[usize]) -> Vec<usize> {
+    let mut s = vec![1; shape.len()];
+    for i in (0..shape.len().saturating_sub(1)).rev() {
+        s[i] = s[i + 1] * shape[i + 1];
+    }
+    s
+}
+
+fn unravel(mut flat: usize, shape: &[usize]) -> Vec<usize> {
+    let mut idx = vec![0; shape.len()];
+    for i in (0..shape.len()).rev() {
+        idx[i] = flat % shape[i];
+        flat /= shape[i];
+    }
+    idx
+}
+
+/// The shape of the last `tensor<...>` type on a line (the result type).
+fn result_shape(line: &str) -> Vec<usize> {
+    let start = line.rfind("tensor<").expect("a result type") + "tensor<".len();
+    let inner = &line[start..line[start..].find('>').unwrap() + start];
+    let parts: Vec<&str> = inner.split('x').collect();
+    parts[..parts.len() - 1]
+        .iter()
+        .map(|d| d.parse().expect("a static dim"))
+        .collect()
+}
+
+/// The `%name` operands after the op name, in order.
+fn operands(rest: &str) -> Vec<String> {
+    rest.split([',', ' ', '(', ')'])
+        .filter(|t| t.starts_with('%'))
+        .map(str::to_string)
+        .collect()
+}
+
+fn list(after: &str) -> Vec<usize> {
+    let open = after.find('[').unwrap() + 1;
+    let close = after[open..].find(']').unwrap() + open;
+    after[open..close]
+        .split(',')
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| t.trim().parse().unwrap())
+        .collect()
+}
+
+/// Evaluates values of one builder body.
+pub(crate) struct Eval {
+    defs: HashMap<String, String>,
+    values: HashMap<String, Tensor>,
+}
+
+impl Eval {
+    /// Index the body's `%r = ...` definitions and bind the `%argN` inputs.
+    pub(crate) fn new(body: &str, args: Vec<Tensor>) -> Self {
+        let defs = body
+            .lines()
+            .filter_map(|l| {
+                let l = l.trim();
+                let (name, rhs) = l.split_once(" = ")?;
+                name.starts_with('%')
+                    .then(|| (name.to_string(), rhs.to_string()))
+            })
+            .collect();
+        let values = args
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| (format!("%arg{i}"), t))
+            .collect();
+        Self { defs, values }
+    }
+
+    /// The value of `name`, evaluating what it depends on.
+    pub(crate) fn get(&mut self, name: &str) -> Tensor {
+        if let Some(t) = self.values.get(name) {
+            return t.clone();
+        }
+        let rhs = self
+            .defs
+            .get(name)
+            .unwrap_or_else(|| panic!("no definition of {name}"))
+            .clone();
+        let t = self.eval(&rhs);
+        self.values.insert(name.to_string(), t.clone());
+        t
+    }
+
+    fn eval(&mut self, rhs: &str) -> Tensor {
+        let op = rhs
+            .strip_prefix("stablehlo.")
+            .unwrap_or_else(|| panic!("unsupported op {rhs}"));
+        let (head, rest) = op.split_once([' ', '(']).unwrap_or((op, ""));
+        let shape = result_shape(rhs);
+        match head {
+            "constant" => {
+                let hex = rest
+                    .split_once("dense<")
+                    .and_then(|(_, r)| r.split_once('>'))
+                    .map(|(h, _)| h)
+                    .expect("a scalar constant");
+                let bits = u32::from_str_radix(hex.trim_start_matches("0x"), 16)
+                    .unwrap_or_else(|_| panic!("scalar f32 constant only: {rhs}"));
+                Tensor::new(shape, vec![f32::from_bits(bits)])
+            }
+            "broadcast_in_dim" => {
+                let x = self.get(&operands(rest)[0]);
+                let dims = list(rest.split_once("dims =").unwrap().1);
+                let xs = strides(&x.shape);
+                let n = shape.iter().product();
+                let data = (0..n)
+                    .map(|flat| {
+                        let idx = unravel(flat, &shape);
+                        let src: usize = dims
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &d)| if x.shape[i] == 1 { 0 } else { idx[d] * xs[i] })
+                            .sum();
+                        x.data[src]
+                    })
+                    .collect();
+                Tensor::new(shape, data)
+            }
+            "reshape" => {
+                let x = self.get(&operands(rest)[0]);
+                Tensor::new(shape, x.data)
+            }
+            "reduce" => {
+                let ops = operands(rest);
+                let (x, init) = (self.get(&ops[0]), self.get(&ops[1]));
+                let applies = rest.split_once("applies stablehlo.").unwrap().1;
+                let dim = list(applies)[0];
+                let n: usize = shape.iter().product();
+                let mut out = vec![init.data[0]; n.max(1)];
+                for flat in 0..x.data.len() {
+                    let mut idx = unravel(flat, &x.shape);
+                    idx.remove(dim);
+                    let dst: usize = idx.iter().zip(strides(&shape)).map(|(i, s)| i * s).sum();
+                    let v = x.data[flat];
+                    out[dst] = if applies.starts_with("maximum") {
+                        out[dst].max(v)
+                    } else if applies.starts_with("add") {
+                        out[dst] + v
+                    } else {
+                        panic!("unsupported reduction {applies}")
+                    };
+                }
+                Tensor::new(shape, out)
+            }
+            "negate" | "exponential" => {
+                let x = self.get(&operands(rest)[0]);
+                let f = if head == "negate" {
+                    |v: f32| -v
+                } else {
+                    f32::exp
+                };
+                Tensor::new(shape, x.data.into_iter().map(f).collect())
+            }
+            "add" | "subtract" | "multiply" | "divide" | "maximum" | "minimum" => {
+                let ops = operands(rest);
+                let (a, b) = (self.get(&ops[0]), self.get(&ops[1]));
+                assert_eq!(a.shape, b.shape, "{rhs}");
+                let f: fn(f32, f32) -> f32 = match head {
+                    "add" => |a, b| a + b,
+                    "subtract" => |a, b| a - b,
+                    "multiply" => |a, b| a * b,
+                    "divide" => |a, b| a / b,
+                    "maximum" => f32::max,
+                    _ => f32::min,
+                };
+                let data = a.data.iter().zip(&b.data).map(|(&x, &y)| f(x, y)).collect();
+                Tensor::new(shape, data)
+            }
+            other => panic!("unsupported op {other}: {rhs}"),
+        }
+    }
+}
