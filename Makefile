@@ -513,8 +513,8 @@ info: ## Show project information
 	@echo "  - Server: OpenAI-compatible API, streaming support"
 	@echo ""
 	@echo "$(CYAN)Documentation:$(RESET)"
-	@echo "  - docs/model_implementations.md : Supported models"
-	@echo "  - docs/ARCHITECTURE.md          : System architecture"
+	@echo "  - docs/supported-models.md      : Supported models"
+	@echo "  - docs/architecture.md          : System architecture"
 	@echo ""
 
 .PHONY: models

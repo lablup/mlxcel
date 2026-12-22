@@ -200,7 +200,7 @@ The remaining 22 are load or warmup failures. Causes established for six of them
 | Checkpoint | Cause |
 |---|---|
 | `deepseek-ocr-4bit`, `-2-4bit` | Bundled remote code targets an older transformers (`LlamaFlashAttention2`, `is_torch_fx_available`) |
-| `deepseek-vl2-small-4bit` | mlx-vlm passes an `mx.array` where an int is required; strict since nanobind 2.15 (Blaizzy/mlx-vlm#2177) |
+| `deepseek-vl2-small-4bit` | mlx-vlm passes an `mx.array` where an int is required; strict since nanobind 2.15 (Neywa-Labs/mlx-vlm#2177) |
 | `llama-4-scout-17b-16e-instruct-4bit` | `attn_temperature_tuning` is `4` where transformers 5.16 requires a bool; upstream config is the same |
 | `llava-1.5-7b-4bit` | `LlavaProcessor` has `patch_size=None` |
 | `youtu-vl-4b-instruct` | Bundled `image_processing_siglip2_fast.py` imports a removed symbol |
