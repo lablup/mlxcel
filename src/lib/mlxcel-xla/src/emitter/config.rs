@@ -2211,7 +2211,10 @@ impl Config {
     /// when its env opt-in is set, since it keeps the weights ui32-resident instead.
     pub(crate) fn supports_f16_resident(&self) -> bool {
         ((!self.fused_qkv && !self.fused_gate_up)
-            || matches!(self.weight_scheme, WeightScheme::Molmo | WeightScheme::Olmo))
+            || matches!(
+                self.weight_scheme,
+                WeightScheme::Molmo | WeightScheme::Olmo | WeightScheme::Glm4
+            ))
             && self.mla.is_none()
     }
 

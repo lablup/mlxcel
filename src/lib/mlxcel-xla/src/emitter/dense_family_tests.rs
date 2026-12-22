@@ -164,6 +164,14 @@ fn exaone4_is_post_norm_with_qk_norm_before_rope() {
 }
 
 #[test]
+fn partial_rotary_width_must_be_even_and_positive() {
+    for factor in ["0.0", "-0.5", "0.3"] {
+        let err = refusal(&with(GLM4, "partial_rotary_factor", factor));
+        assert!(err.contains("partial_rotary_factor"), "{factor}: {err}");
+    }
+}
+
+#[test]
 fn exaone4_refuses_hybrid_attention() {
     let err = refusal(&with(EXAONE4, "sliding_window_pattern", "\"LLLG\""));
     assert!(err.contains("sliding_window_pattern = \"LLLG\""), "{err}");

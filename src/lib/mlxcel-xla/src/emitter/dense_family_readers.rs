@@ -215,6 +215,7 @@ const OLMO_REQUIRED: &[(&str, &str, &str)] = &[
     ),
     ("include_bias", "false", "biases on the projections"),
     ("scale_logits", "false", "logit scaling by 1/sqrt(d_model)"),
+    ("rope_traditional", "false", "the interleaved RoPE layout"),
 ];
 
 /// Refuse the OLMo variants the emitter does not reproduce, then rewrite the
@@ -237,6 +238,16 @@ pub(super) fn olmo_canonicalize(config: &Value) -> Result<Value, String> {
                  ({variant}); it serves `{key} = {required}`"
             ));
         }
+    }
+    // Grouped key/value heads: the fused `att_proj` split assumes one key and
+    // one value head per query head.
+    if let Some(kv) = config.get("n_kv_heads").filter(|value| !value.is_null())
+        && config.get("n_heads") != Some(kv)
+    {
+        return Err(format!(
+            "the OpenXLA emitter does not support OLMo `n_kv_heads = {kv}` \
+             (grouped key/value heads); it serves `n_kv_heads = n_heads`"
+        ));
     }
     mlxcel_model_spec::dense_family::olmo_canonical_config(config)
 }

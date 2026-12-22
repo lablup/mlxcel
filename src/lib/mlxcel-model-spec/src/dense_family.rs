@@ -226,6 +226,18 @@ pub fn ntk_alpha_rope_base(theta: f32, alpha: f32, dims: usize) -> f32 {
     theta * alpha.powf(dims / (dims - 2.0))
 }
 
+/// [`ntk_alpha_rope_base`], or `None` when the rotated width is 2 or less
+/// (the exponent's denominator vanishes or turns negative) or the stretched
+/// base is not a finite positive number.
+#[must_use]
+pub fn checked_ntk_alpha_rope_base(theta: f32, alpha: f32, dims: usize) -> Option<f32> {
+    if dims <= 2 {
+        return None;
+    }
+    let base = ntk_alpha_rope_base(theta, alpha, dims);
+    (base.is_finite() && base > 0.0).then_some(base)
+}
+
 /// The `rope_scaling` type under which a HunYuan `alpha` stretches the base.
 pub const NTK_ALPHA_SCALING_TYPE: &str = "dynamic";
 
@@ -254,14 +266,18 @@ pub const OLMO_DEFAULT_ROPE_THETA: f32 = 10_000.0;
 
 /// The width of OLMo's fused feed-forward projection `ff_proj`:
 /// `mlp_hidden_size`, or `d_model * mlp_ratio`. SwiGLU halves it, so the
-/// hidden width of the activation is half this value.
+/// hidden width of the activation is half this value. `None` when the
+/// product overflows.
 #[must_use]
 pub fn olmo_mlp_hidden_size(
     d_model: usize,
     mlp_hidden_size: Option<usize>,
     mlp_ratio: usize,
-) -> usize {
-    mlp_hidden_size.unwrap_or(d_model * mlp_ratio)
+) -> Option<usize> {
+    match mlp_hidden_size {
+        Some(width) => Some(width),
+        None => d_model.checked_mul(mlp_ratio),
+    }
 }
 
 /// Rewrite an `hf_olmo` config (`d_model`, `n_heads`, `n_layers`, ...) into
@@ -284,11 +300,17 @@ pub fn olmo_canonical_config(config: &Value) -> Result<Value, String> {
     let d_model = required("d_model")?;
     let n_heads = required("n_heads")?;
     let n_layers = required("n_layers")?;
+    if n_heads == 0 || !d_model.is_multiple_of(n_heads) {
+        return Err(format!(
+            "OLMo `d_model = {d_model}` must be a positive multiple of `n_heads = {n_heads}`"
+        ));
+    }
     let fused = olmo_mlp_hidden_size(
         d_model,
         integer("mlp_hidden_size"),
         integer("mlp_ratio").unwrap_or(OLMO_DEFAULT_MLP_RATIO),
-    );
+    )
+    .ok_or_else(|| "OLMo `d_model * mlp_ratio` overflows".to_string())?;
     if !fused.is_multiple_of(2) {
         return Err(format!(
             "OLMo fused feed-forward width {fused} must be even (SwiGLU splits it in half)"
@@ -400,6 +422,12 @@ mod tests {
         assert!(!ntk_alpha_applies(Some("dynamic"), None));
         assert!(!ntk_alpha_applies(Some("linear"), Some(1000.0)));
         assert!(!ntk_alpha_applies(None, Some(1000.0)));
+        assert_eq!(checked_ntk_alpha_rope_base(10_000.0, 1.0, 2), None);
+        assert_eq!(checked_ntk_alpha_rope_base(10_000.0, f32::MAX, 4), None);
+        assert_eq!(
+            checked_ntk_alpha_rope_base(10_000.0, 1000.0, 128),
+            Some(ntk_alpha_rope_base(10_000.0, 1000.0, 128))
+        );
     }
 
     #[test]
@@ -429,7 +457,18 @@ mod tests {
         assert_eq!(out["intermediate_size"], json!(16));
         assert_eq!(out["vocab_size"], json!(10));
         assert_eq!(out["tie_word_embeddings"], json!(false));
-        assert_eq!(olmo_mlp_hidden_size(8, Some(24), 4), 24);
+        assert_eq!(olmo_mlp_hidden_size(8, Some(24), 4), Some(24));
+        assert_eq!(olmo_mlp_hidden_size(usize::MAX, None, 2), None);
+        let overflow = olmo_canonical_config(&json!({
+            "d_model": usize::MAX - 1, "n_heads": 1, "n_layers": 1, "vocab_size": 10
+        }))
+        .unwrap_err();
+        assert!(overflow.contains("overflows"), "{overflow}");
+        let heads = olmo_canonical_config(&json!({
+            "d_model": 8, "n_heads": 3, "n_layers": 1, "vocab_size": 10
+        }))
+        .unwrap_err();
+        assert!(heads.contains("n_heads"), "{heads}");
 
         let missing = olmo_canonical_config(&json!({"n_heads": 2})).unwrap_err();
         assert!(missing.contains("d_model"), "{missing}");

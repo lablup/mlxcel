@@ -91,8 +91,9 @@ impl ModelArgs {
         self.d_model / self.n_heads
     }
 
-    /// Get mlp_hidden_size, calculating from d_model * mlp_ratio if not specified
-    pub fn get_mlp_hidden_size(&self) -> usize {
+    /// Get mlp_hidden_size, calculating from d_model * mlp_ratio if not
+    /// specified; `None` when that product overflows.
+    pub fn get_mlp_hidden_size(&self) -> Option<usize> {
         olmo_mlp_hidden_size(self.d_model, self.mlp_hidden_size, self.mlp_ratio)
     }
 

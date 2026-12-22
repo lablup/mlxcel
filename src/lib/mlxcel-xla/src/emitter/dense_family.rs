@@ -413,10 +413,31 @@ impl DenseFamily {
             .rope_interleaved_key
             .and_then(|key| input.bool(key))
             .unwrap_or(facts.rope_layout == spec::RopeLayout::Interleaved);
-        let rotary_dim = self.partial_rotary.and_then(|default| {
-            let factor = input.number("partial_rotary_factor").unwrap_or(default);
-            (factor < 1.0).then_some((input.head_dim as f64 * factor) as usize)
-        });
+        let rotary_dim = match self.partial_rotary {
+            None => None,
+            Some(default) => {
+                let factor = input.number("partial_rotary_factor").unwrap_or(default);
+                if !(factor.is_finite() && factor > 0.0) {
+                    return Err(format!(
+                        "{} `partial_rotary_factor = {factor}` must be a positive number",
+                        self.label
+                    ));
+                }
+                if factor < 1.0 {
+                    let width = (input.head_dim as f64 * factor) as usize;
+                    if width == 0 || !width.is_multiple_of(2) {
+                        return Err(format!(
+                            "{} `partial_rotary_factor = {factor}` rotates {width} of \
+                             {} head dimensions; the rotated width must be even and positive",
+                            self.label, input.head_dim
+                        ));
+                    }
+                    Some(width)
+                } else {
+                    None
+                }
+            }
+        };
         let mut settings = DenseSettings {
             weight_scheme: self.weight_scheme,
             qkv_bias: self.qkv_bias.resolve(input.config),
