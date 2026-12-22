@@ -969,6 +969,23 @@ weights (LiquidAI/d1-2B, LiquidAI/d1-Omni-2B and their MLX conversions) are
 licensed separately under the LFM Open License v1.0; no model weights are
 part of this repository.
 
+NVIDIA Nemotron 3.5 Decision
+----------------------------
+
+The read preparation, option codes, limits and readout in
+src/decision/nemotron_decision.rs and src/decision/nemotron_decision_prompt.rs
+port the decision_utils.py and modeling_nemotron_decision.py shipped with the
+nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16 checkpoint, Copyright (c) 2026
+NVIDIA CORPORATION & AFFILIATES, under the OpenMDW-1.1 license, and the
+sanitize_control_tokens encoding (mark_control_tokens, encode_marked_chat,
+_encode_chat_piece) of HuggingFace Transformers 5.23.0 (Apache License,
+Version 2.0). No reference source file is copied or redistributed here; the
+checkpoint's decision_template.jinja is read from the checkpoint at load. The
+generated test fixture tests/fixtures/decision/nemotron_decision_parity.json
+holds token ids and probabilities produced by that checkpoint. The checkpoint
+weights are licensed separately under OpenMDW-1.1; no model weights are part
+of this repository.
+
 Qwen/Qwen4-35B-A3B (tokenizer pattern, control block and chat template)
 -----------------------------------------------------------------------
 

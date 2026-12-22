@@ -173,6 +173,15 @@ impl Gemma3nXlaAudioConfig {
         if value.is_null() {
             return Ok(None);
         }
+        // A Gemma 4 wrapper (#4199) may carry its own audio tower
+        // (`gemma4_unified_audio`). The OpenXLA backend serves its text
+        // decoder only, so it has no Gemma3n tower to load.
+        if matches!(
+            root.get("model_type").and_then(serde_json::Value::as_str),
+            Some("gemma4" | "gemma4_unified")
+        ) {
+            return Ok(None);
+        }
         if quoted {
             // A quoted non-finite number would read as a missing field and take
             // its default, so a config with an audio tower must be strict JSON.
@@ -448,5 +457,23 @@ mod tests {
             .unwrap()
             .is_some()
         );
+    }
+
+    /// The serve worker asks every checkpoint for a Gemma3n tower. A Gemma 4
+    /// wrapper has none, whatever audio tower of its own it declares (#4199).
+    #[test]
+    fn gemma4_wrappers_have_no_gemma3n_audio_tower() {
+        for model_type in ["gemma4", "gemma4_unified"] {
+            let config = serde_json::json!({
+                "model_type": model_type,
+                "audio_config": {"model_type": "gemma4_unified_audio"},
+            });
+            assert!(
+                Gemma3nXlaAudioConfig::from_json_str(&config.to_string())
+                    .unwrap()
+                    .is_none(),
+                "{model_type}"
+            );
+        }
     }
 }

@@ -38,7 +38,9 @@
 //!
 //! Each call builds fresh caches through `Ministral3Model::make_caches`, so
 //! every prefill starts at offset 0 and a right-padded batch reproduces the
-//! unpadded single row.
+//! unpadded single row. The loop is
+//! `Ministral3Model::forward_bidirectional_hidden`, which the Nemotron 3.5
+//! Decision scorer (`crate::decision::nemotron_decision`) runs as well.
 //!
 //! Prompt prefixes (`query: ` / `passage: `) are caller-side and documented in
 //! `docs/embeddings.md`.
@@ -46,7 +48,6 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use mlxcel_core::utils::{create_bidirectional_padding_mask, create_bidirectional_window_mask};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 use serde_json::Value;
@@ -56,7 +57,7 @@ use crate::embeddings::loader::load_embedding_weights;
 use crate::embeddings::model::{EmbeddingBatch, EmbeddingModel, EmbeddingOutput};
 use crate::embeddings::pooling::{PoolingMode, pool, resolve_pooling_mode};
 use crate::models::embedding_sanitize::sanitize_decoder_embedding_weights;
-use crate::models::ministral3::{Ministral3Model, ModelArgs, get_llama4_attn_scale};
+use crate::models::ministral3::{Ministral3Model, ModelArgs};
 
 /// Nemotron-3-Embed: bidirectional Ministral 3 layers, mean pooling.
 pub struct Ministral3EmbeddingModel {
@@ -125,44 +126,8 @@ impl Ministral3EmbeddingModel {
         input_ids: &MlxArray,
         attention_mask: &MlxArray,
     ) -> UniquePtr<MlxArray> {
-        let mut h = self.model.embed_tokens.forward(input_ids);
-        let seq_len = mlxcel_core::array_shape(&h)[1];
-
-        // Offset 0: one prefill per call, so position `i` is token `i`.
-        let attn_scale = match &self.model.rope_params {
-            Some(params) => get_llama4_attn_scale(
-                seq_len,
-                0,
-                params.llama_4_scaling_beta,
-                params.original_max_position_embeddings,
-            ),
-            None => vec![1.0; seq_len as usize],
-        };
-
-        let full_mask = create_bidirectional_padding_mask(attention_mask);
-        let has_sliding = self.model.layers.iter().any(|layer| layer.use_sliding);
-        // The window was validated by `Ministral3Model::from_weights`, so the
-        // embedding band reuses that `i32` rather than casting the raw config
-        // value (issue #2798).
-        let window_mask = has_sliding.then(|| {
-            create_bidirectional_window_mask(attention_mask, self.model.sliding_cache_window)
-        });
-
-        let mut caches = self.model.make_caches();
-        for (i, layer) in self.model.layers.iter().enumerate() {
-            let mask: &MlxArray = if layer.use_sliding {
-                window_mask.as_deref().unwrap_or(&full_mask)
-            } else {
-                &full_mask
-            };
-            h = layer.forward(
-                &h,
-                &attn_scale,
-                crate::models::ministral3::layer_state_as_interface(&mut caches[i]),
-                Some(mask),
-            );
-        }
-        self.model.norm.forward(&h)
+        self.model
+            .forward_bidirectional_hidden(input_ids, attention_mask)
     }
 }
 

@@ -1,0 +1,21 @@
+{
+  "model_type": "olmo",
+  "d_model": 8,
+  "n_heads": 2,
+  "n_layers": 2,
+  "mlp_ratio": 4,
+  "mlp_hidden_size": null,
+  "activation_type": "swiglu",
+  "block_type": "sequential",
+  "alibi": false,
+  "rope": true,
+  "multi_query_attention": false,
+  "attention_layer_norm": false,
+  "layer_norm_type": "default",
+  "layer_norm_with_affine": false,
+  "include_bias": false,
+  "scale_logits": false,
+  "vocab_size": 10,
+  "embedding_size": 12,
+  "weight_tying": true
+}

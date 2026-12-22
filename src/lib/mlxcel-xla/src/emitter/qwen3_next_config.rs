@@ -92,14 +92,19 @@ pub(super) fn from_json(
         ));
     }
     let hidden = uint("hidden_size", None)?;
-    let inter = uint("intermediate_size", None)?;
+    // Qwen3.5-MoE text configs (issue #4196) carry no dense `intermediate_size`:
+    // every layer is MoE. It is resolved after the MoE schedule below.
+    let dense_inter = match get("intermediate_size") {
+        Some(_) => Some(uint("intermediate_size", None)?),
+        None => None,
+    };
     let n_q = uint("num_attention_heads", None)?;
     let n_kv = uint("num_key_value_heads", Some(n_q))?;
     let head_dim = uint("head_dim", Some(hidden / n_q.max(1)))?;
     let vocab = uint("vocab_size", None)?;
     for (name, value) in [
         ("hidden_size", hidden),
-        ("intermediate_size", inter),
+        ("intermediate_size", dense_inter.unwrap_or(1)),
         ("num_attention_heads", n_q),
         ("num_key_value_heads", n_kv),
         ("head_dim", head_dim),
@@ -246,17 +251,30 @@ pub(super) fn from_json(
             n_experts,
             top_k,
             intermediate: expert_inter,
-            norm_topk_prob: boolean("norm_topk_prob", false)?,
+            // Qwen3.5-MoE configs omit the field and renormalize the top-k
+            // weights (MLX `qwen3_5.rs` defaults it to true); Qwen3-Next
+            // defaults to false, as MLX `qwen3_next.rs` does.
+            norm_topk_prob: boolean("norm_topk_prob", flavor == Flavor::Qwen35)?,
             routed_scaling_factor: 1.0,
             scoring: MoeScoring::Softmax,
             expert_act: ExpertAct::SwiGlu,
             shared,
             first_k_dense: 0,
-            layer_mask: Some(moe_layer_mask),
+            layer_mask: Some(moe_layer_mask.clone()),
             weight_prefix: "mlp",
+            names: crate::emitter::moe_families::MoeTensorNames::SWITCH_MLP,
+            expert_bias: false,
+            parallel_dense: false,
         })
     } else {
         None
+    };
+
+    let inter = match (dense_inter, &moe) {
+        (Some(inter), _) => inter,
+        // No layer takes the dense MLP, so its width is never read.
+        (None, Some(moe)) if moe_layer_mask.iter().all(|&is_moe| is_moe) => moe.intermediate,
+        (None, _) => return Err("qwen3_next config.json missing `intermediate_size`".into()),
     };
 
     let attention_bias = boolean("attention_bias", false)?;
@@ -286,6 +304,8 @@ pub(super) fn from_json(
         qk_norm: Some(QkNorm {
             per_head: true,
             one_plus: true,
+            weightless: false,
+            rope_layers_only: false,
         }),
         // The attention `q_proj` emits a per-head output gate (`attn_output_gate`,
         // true in every released Qwen3-Next / Qwen3.5 text config).
@@ -338,7 +358,9 @@ mod tests {
             c.qk_norm,
             Some(QkNorm {
                 per_head: true,
-                one_plus: true
+                one_plus: true,
+                weightless: false,
+                rope_layers_only: false,
             })
         );
         assert_eq!(c.rotary_dim, Some(4));
@@ -394,5 +416,36 @@ mod tests {
         assert!(!c.delta_fused_proj, "Qwen3.5 ships separate projections");
         assert!(c.moe.is_none());
         assert_eq!(c.recurrent_layer_count(), 3);
+    }
+
+    /// An mlx-vlm conversion stores the conv as `[C, K, 1]` and has already
+    /// added one to every RMSNorm weight, so its norms are plain `w`; the raw
+    /// Hugging Face export (`[C, 1, K]`) keeps `(1 + w)` (#4191).
+    #[test]
+    fn delta_norm_convention_follows_the_checkpoint_conv_layout() {
+        for (conv, one_plus) in [(vec![64, 1, 4], true), (vec![64, 4, 1], false)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let shapes: Vec<(String, Vec<usize>)> = (0..3)
+                .map(|li| {
+                    (
+                        format!("model.layers.{li}.linear_attn.conv1d.weight"),
+                        conv.clone(),
+                    )
+                })
+                .collect();
+            crate::emitter::recurrent_tests::write_safetensors(
+                &dir.path().join("model.safetensors"),
+                &shapes,
+            );
+            let mut c = Config::from_json_str(QWEN3_NEXT).expect("qwen3_next parses");
+            crate::emitter::recurrent_checkpoint::adopt_delta_norm_layout(&mut c, dir.path())
+                .expect("adopt");
+            assert_eq!(c.norm_one_plus, one_plus, "conv {conv:?}");
+            assert_eq!(
+                c.qk_norm.map(|q| q.one_plus),
+                Some(one_plus),
+                "conv {conv:?}"
+            );
+        }
     }
 }

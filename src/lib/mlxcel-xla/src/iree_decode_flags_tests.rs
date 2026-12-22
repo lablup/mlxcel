@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Decode compile flag selection (issues #3043 and #3363).
+//! Decode compile flag selection (issues #3043, #3363 and #4196).
 
 use super::*;
 
@@ -57,7 +57,7 @@ fn dense_decode_keeps_aggressive_fusion_on_every_device() {
     let cfg = dense_runtime();
     for device in ["cuda", "local-task"] {
         let flags = target_flags(device).unwrap();
-        let decode = decode_compile_flags(&cfg, &flags);
+        let decode = decode_compile_flags(&cfg, 1, &flags);
         assert!(has_aggressive_fusion(&decode), "{device}: {decode:?}");
         // The decode flags extend the shared bundle flags, in order.
         assert_eq!(&decode[..flags.len()], flags.as_slice());
@@ -70,7 +70,7 @@ fn gemma3n_decode_drops_aggressive_fusion() {
     let cfg = tiny_gemma3n_runtime();
     for device in ["cuda", "local-task"] {
         let flags = target_flags(device).unwrap();
-        let decode = decode_compile_flags(&cfg, &flags);
+        let decode = decode_compile_flags(&cfg, 1, &flags);
         assert!(!has_aggressive_fusion(&decode), "{device}: {decode:?}");
         assert_eq!(decode, flags);
     }
@@ -111,9 +111,47 @@ fn softmax_moe_decode_drops_aggressive_fusion() {
             true,
         ),
     ] {
-        let decode = decode_compile_flags(&runtime(&json), &flags);
+        let decode = decode_compile_flags(&runtime(&json), 1, &flags);
         assert_eq!(has_aggressive_fusion(&decode), fused, "{what}: {decode:?}");
     }
+}
+
+/// issue #4196: a multi-row decode whose MoE routes more than six experts per
+/// token drops aggressive fusion; its single-row decode, a multi-row dense
+/// decode and a top-6 multi-row MoE decode keep it.
+#[test]
+fn wide_top_k_multi_row_moe_decode_drops_aggressive_fusion() {
+    let runtime = |top_k: usize| {
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("../assets/glm4-moe-tiny/config.json")).unwrap();
+        v["n_routed_experts"] = serde_json::json!(16);
+        v["n_group"] = serde_json::json!(1);
+        v["topk_group"] = serde_json::json!(1);
+        v["num_experts_per_tok"] = serde_json::json!(top_k);
+        RuntimeConfig::Dense(Box::new(
+            Config::from_json_str(&v.to_string())
+                .unwrap()
+                .with_context_capacity(16)
+                .unwrap(),
+        ))
+    };
+    let flags = target_flags("cuda").unwrap();
+    for (top_k, rows, fused) in [
+        (8, 1, true),
+        (8, 2, false),
+        (8, 4, false),
+        (7, 4, false),
+        (6, 8, true),
+    ] {
+        let decode = decode_compile_flags(&runtime(top_k), rows, &flags);
+        assert_eq!(
+            has_aggressive_fusion(&decode),
+            fused,
+            "top-{top_k} x {rows} rows"
+        );
+    }
+    let dense = decode_compile_flags(&dense_runtime(), 8, &flags);
+    assert!(has_aggressive_fusion(&dense), "dense multi-row decode");
 }
 
 /// The checkpoint whose decode graph failed to compile, from
@@ -169,7 +207,7 @@ fn gemma3n_cuda_decode_compiles() {
     let dir = std::env::temp_dir().join(format!("mlxcel-gemma3n-decode-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let flags = bundle_compile_flags("cuda", &cfg, native_qmv, &dir).unwrap();
-    let decode_flags = decode_compile_flags(&cfg, &flags);
+    let decode_flags = decode_compile_flags(&cfg, 1, &flags);
     let result = compile_one_to(
         &compiler,
         &mlir,

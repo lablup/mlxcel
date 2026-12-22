@@ -4549,7 +4549,9 @@ impl Qwen35StageModel {
 /// the norm-shift gate in [`sanitize_weights`] keys on this predicate, and a
 /// degenerate tensor must not be able to trigger a shift that transposes nothing.
 fn is_raw_conv1d_layout(shape: &[i32]) -> bool {
-    shape.len() >= 3 && shape[shape.len() - 1] != 1
+    // The shared rule the OpenXLA gated-delta config reads too (#4191).
+    let dims: Vec<usize> = shape.iter().map(|&d| d.max(0) as usize).collect();
+    mlxcel_model_spec::layout::is_raw_conv1d_layout(&dims)
 }
 
 /// Options of [`Qwen35Model::load_text_backbone`].
@@ -4790,13 +4792,10 @@ pub fn sanitize_moe_weights(
             continue;
         }
 
-        let new_key = if key.starts_with("model.language_model") {
-            key.replace("model.language_model", "language_model.model")
-        } else if key.starts_with("language_model.") {
-            key.clone()
-        } else {
-            format!("language_model.{}", key)
-        };
+        // Strip the VLM wrapper root (`model.language_model.` or
+        // `language_model.`) with the rule the OpenXLA loader resolves too
+        // (#4191).
+        let new_key = mlxcel_model_spec::tensor_names::TensorFamily::Qwen35Text.to_canonical(&key);
 
         sanitized.insert(new_key, value);
     }
@@ -4831,19 +4830,8 @@ pub fn sanitize_moe_weights(
         }
     }
 
-    // Strip language_model. prefix for internal model loading
-    let mut final_weights = WeightMap::new();
-    for (key, value) in sanitized {
-        let stripped = if let Some(rest) = key.strip_prefix("language_model.") {
-            rest.to_string()
-        } else {
-            key
-        };
-        final_weights.insert(stripped, value);
-    }
-
     // Apply standard sanitization
-    sanitize_weights(final_weights, config)
+    sanitize_weights(sanitized, config)
 }
 
 // LanguageModel trait implementation.
@@ -5184,8 +5172,42 @@ pub(crate) fn eos_token_ids_from_config(config: &Qwen35Config) -> Vec<i32> {
 
 #[cfg(test)]
 mod sanitize_tests {
-    use super::{Qwen35Config, sanitize_weights};
+    use super::{Qwen35Config, sanitize_moe_weights, sanitize_weights};
     use mlxcel_core::weights::WeightMap;
+
+    /// The wrapper roots are stripped with the shared spec rule (#4191) to the
+    /// same keys the hand-written rewrite produced: `model.language_model.` to
+    /// `model.`, `language_model.` dropped, bare keys kept, vision skipped.
+    #[test]
+    fn sanitize_moe_weights_strips_each_vlm_root() {
+        let config = moe_config(1, 0);
+        let mut weights = WeightMap::new();
+        for key in [
+            "model.language_model.layers.0.input_layernorm.weight",
+            "language_model.model.norm.weight",
+            "language_model.lm_head.weight",
+            "model.embed_tokens.weight",
+            "model.visual.blocks.0.norm1.weight",
+            "vision_tower.blocks.0.norm1.weight",
+        ] {
+            weights.insert(
+                key.to_string(),
+                mlxcel_core::from_slice_f32(&[1.0, 2.0], &[2]),
+            );
+        }
+        let result = sanitize_moe_weights(weights, &config).unwrap();
+        let mut keys: Vec<&str> = result.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "lm_head.weight",
+                "model.embed_tokens.weight",
+                "model.layers.0.input_layernorm.weight",
+                "model.norm.weight",
+            ]
+        );
+    }
 
     fn moe_config(num_layers: usize, num_experts: usize) -> Qwen35Config {
         serde_json::from_value(serde_json::json!({

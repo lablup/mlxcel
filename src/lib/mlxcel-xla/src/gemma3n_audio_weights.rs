@@ -368,6 +368,77 @@ pub fn validate_gemma3n_audio_checkpoint(
     validate_gemma3n_audio_tensor_map(&actual, config, text_hidden)
 }
 
+/// The audio tensor root of a checkpoint (#4191): `model.audio_tower.*` in the
+/// Hugging Face export, `audio_tower.*` in the mlx-vlm conversion. Resolved
+/// once from the tensor names with the rule the MLX sanitize applies.
+pub(crate) fn gemma3n_audio_root(
+    has_tensor: &dyn Fn(&str) -> bool,
+) -> Result<crate::checkpoint_root::CheckpointRoot, String> {
+    crate::checkpoint_root::CheckpointRoot::resolve_canonical(
+        mlxcel_model_spec::tensor_names::TensorFamily::Gemma3n,
+        has_tensor,
+    )
+}
+
+/// Resolve the audio tensor root of the checkpoint in `model_dir`.
+#[cfg(feature = "iree")]
+pub(crate) fn gemma3n_audio_root_of(
+    model_dir: &Path,
+) -> Result<crate::checkpoint_root::CheckpointRoot, String> {
+    let mut names = BTreeSet::new();
+    for path in safetensor_files(model_dir).map_err(|error| error.to_string())? {
+        names.extend(
+            read_header(&path)
+                .map_err(|error| error.to_string())?
+                .into_keys(),
+        );
+    }
+    gemma3n_audio_root(&|name| names.contains(name))
+}
+
+/// Adapt the pinned Q4 schema to what one checkpoint stores (#4191): an
+/// affine-quantized matrix stored dense (`.weight` BF16, no companions, the
+/// raw Hugging Face export) becomes one dense spec of its logical shape, and
+/// a conv stored in the PyTorch orientation is expected in that shape (the
+/// loader moves it to the graph's MLX layout). `actual` is keyed by
+/// canonical names.
+fn adapt_specs_to_checkpoint(
+    specs: Vec<Gemma3nAudioCheckpointTensorSpec>,
+    actual: &BTreeMap<String, &HeaderTensor>,
+) -> Vec<Gemma3nAudioCheckpointTensorSpec> {
+    let mut dense_matrices = BTreeSet::new();
+    let mut out = Vec::with_capacity(specs.len());
+    for mut spec in specs {
+        let stored = actual.get(&spec.name);
+        if spec.dtype == Gemma3nAudioCheckpointDType::U32
+            && let Some(prefix) = spec.name.strip_suffix(".weight")
+            && stored.is_some_and(|t| t.dtype == Gemma3nAudioCheckpointDType::Bf16.name())
+        {
+            dense_matrices.insert(prefix.to_string());
+            spec.dtype = Gemma3nAudioCheckpointDType::Bf16;
+            spec.shape = vec![spec.shape[0], spec.shape[1] * 8];
+            out.push(spec);
+            continue;
+        }
+        if let Some((prefix, _)) = spec.name.rsplit_once('.')
+            && dense_matrices.contains(prefix)
+        {
+            continue;
+        }
+        if spec.dtype == Gemma3nAudioCheckpointDType::Bf16
+            && let Some(torch) = mlxcel_model_spec::layout::torch_conv_shape(&spec.shape)
+            && torch != spec.shape
+            && stored.is_some_and(|t| t.shape == torch)
+            && (spec.name.ends_with(".conv.weight")
+                || spec.name.ends_with(".depthwise_conv1d.weight"))
+        {
+            spec.shape = torch;
+        }
+        out.push(spec);
+    }
+    out
+}
+
 fn validate_gemma3n_audio_tensor_map(
     actual: &BTreeMap<String, HeaderTensor>,
     config: &Gemma3nXlaAudioConfig,
@@ -375,6 +446,15 @@ fn validate_gemma3n_audio_tensor_map(
 ) -> Result<(), Gemma3nAudioCheckpointError> {
     let specs = gemma3n_audio_checkpoint_specs(config, text_hidden)
         .map_err(Gemma3nAudioCheckpointError::InvalidHeader)?;
+    // A checkpoint under neither root keeps the identity names, so the error
+    // below names every expected tensor.
+    let root = gemma3n_audio_root(&|name| actual.contains_key(name))
+        .unwrap_or(crate::checkpoint_root::CheckpointRoot::IDENTITY);
+    let actual: BTreeMap<String, &HeaderTensor> = actual
+        .iter()
+        .map(|(name, tensor)| (root.canonical(name), tensor))
+        .collect();
+    let specs = adapt_specs_to_checkpoint(specs, &actual);
     let expected_names = specs
         .iter()
         .map(|spec| spec.name.as_str())
@@ -382,7 +462,7 @@ fn validate_gemma3n_audio_tensor_map(
     let missing = expected_names
         .iter()
         .filter(|name| !actual.contains_key(**name))
-        .map(|name| (*name).to_string())
+        .map(|name| root.name(name))
         .collect::<Vec<_>>();
     if !missing.is_empty() {
         return Err(Gemma3nAudioCheckpointError::Missing(missing));
@@ -393,23 +473,23 @@ fn validate_gemma3n_audio_tensor_map(
             (name.starts_with("audio_tower.") || name.starts_with("embed_audio."))
                 && !expected_names.contains(name.as_str())
         })
-        .cloned()
+        .map(|name| root.name(name))
         .collect::<Vec<_>>();
     if !unexpected.is_empty() {
         return Err(Gemma3nAudioCheckpointError::Unexpected(unexpected));
     }
     for spec in specs {
-        let metadata = &actual[&spec.name];
+        let metadata = actual[&spec.name];
         if metadata.dtype != spec.dtype.name() {
             return Err(Gemma3nAudioCheckpointError::DType {
-                name: spec.name,
+                name: root.name(&spec.name),
                 actual: metadata.dtype.clone(),
                 expected: spec.dtype.name(),
             });
         }
         if metadata.shape != spec.shape {
             return Err(Gemma3nAudioCheckpointError::Shape {
-                name: spec.name,
+                name: root.name(&spec.name),
                 actual: metadata.shape.clone(),
                 expected: spec.shape,
             });
@@ -492,6 +572,70 @@ mod tests {
             validate_gemma3n_audio_tensor_map(&actual, &config, 2_048),
             Err(Gemma3nAudioCheckpointError::Shape { .. })
         ));
+    }
+
+    /// The raw Hugging Face export (gemma-3n-e4b-bf16) nests the towers under
+    /// `model.`, stores the convs in the PyTorch orientation, and keeps the
+    /// audio embedding dense; the schema adapts to all three (#4191).
+    #[test]
+    fn hf_export_with_model_root_torch_convs_and_dense_embedding_validates() {
+        let config = Gemma3nXlaAudioConfig::default();
+        let specs = gemma3n_audio_checkpoint_specs(&config, 2_048).unwrap();
+        let mut actual = BTreeMap::new();
+        for spec in &specs {
+            if spec.name.ends_with(".scales") || spec.name.ends_with(".biases") {
+                continue;
+            }
+            let mut tensor = HeaderTensor {
+                dtype: "BF16".into(),
+                shape: spec.shape.clone(),
+            };
+            if spec.dtype == Gemma3nAudioCheckpointDType::U32 {
+                tensor.shape[1] *= 8;
+            } else if spec.name.ends_with(".conv.weight")
+                || spec.name.ends_with(".depthwise_conv1d.weight")
+            {
+                tensor.shape = mlxcel_model_spec::layout::torch_conv_shape(&spec.shape).unwrap();
+            }
+            actual.insert(format!("model.{}", spec.name), tensor);
+        }
+        validate_gemma3n_audio_tensor_map(&actual, &config, 2_048).unwrap();
+
+        // A missing tensor is named under the checkpoint's own root.
+        actual.remove("model.audio_tower.conformer.0.norm.weight");
+        match validate_gemma3n_audio_tensor_map(&actual, &config, 2_048) {
+            Err(Gemma3nAudioCheckpointError::Missing(names)) => {
+                assert_eq!(names, vec!["model.audio_tower.conformer.0.norm.weight"]);
+            }
+            other => panic!("expected a missing tensor, got {other:?}"),
+        }
+    }
+
+    /// A checkpoint under neither root still fails, naming the expected tensors.
+    #[test]
+    fn checkpoint_under_no_known_root_names_the_expected_tensors() {
+        let config = Gemma3nXlaAudioConfig::default();
+        let specs = gemma3n_audio_checkpoint_specs(&config, 2_048).unwrap();
+        let actual = specs
+            .iter()
+            .map(|spec| {
+                (
+                    format!("wrapper.{}", spec.name),
+                    HeaderTensor {
+                        dtype: spec.dtype.name().into(),
+                        shape: spec.shape.clone(),
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        match validate_gemma3n_audio_tensor_map(&actual, &config, 2_048) {
+            Err(Gemma3nAudioCheckpointError::Missing(names)) => {
+                assert!(names.contains(
+                    &"audio_tower.subsample_conv_projection.conv_0.conv.weight".to_string()
+                ));
+            }
+            other => panic!("expected missing tensors, got {other:?}"),
+        }
     }
 
     #[test]
