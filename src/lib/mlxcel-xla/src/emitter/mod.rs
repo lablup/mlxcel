@@ -72,6 +72,7 @@ mod jamba_config;
 mod kimi_linear_config;
 mod lfm2_config;
 mod mamba1_config;
+mod mla_config;
 mod model;
 mod moe;
 mod moe_families;
@@ -157,8 +158,8 @@ mod short_conv_tests;
 
 #[allow(unused_imports)]
 pub(crate) use config::{
-    Config, DeepStackConfig, MropeConfig, MropeLayout, NormStyle, Phi4LoraConfig, QkNorm,
-    QuantConfig, WeightScheme,
+    Config, DeepStackConfig, MlaConfig, MropeConfig, MropeLayout, NormStyle, Phi4LoraConfig,
+    QkNorm, QuantConfig, WeightScheme,
 };
 #[allow(unused_imports)]
 pub(crate) use gemma3n::{
@@ -2428,15 +2429,19 @@ mod tests {
         assert!(llama.logit_div.is_none());
     }
 
-    /// MiniCPM3 (MLA) is rejected with a clear follow-up message rather than
-    /// mis-emitted through the standard-attention core.
+    /// MiniCPM3 is an MLA family since #4197: a config without its MLA
+    /// dimensions is refused by the missing field rather than mis-emitted
+    /// through the standard-attention core.
     #[test]
-    fn from_json_rejects_minicpm3_mla() {
+    fn from_json_rejects_minicpm3_without_mla_dims() {
         let j = r#"{"model_type":"minicpm3","hidden_size":32,"num_attention_heads":4,
             "num_key_value_heads":4,"intermediate_size":64,"num_hidden_layers":2,
             "rms_norm_eps":1e-5,"rope_theta":1e4,"vocab_size":32}"#;
         let e = Config::from_json_str(j).unwrap_err();
-        assert!(e.contains("MiniCPM3") && e.contains("MLA"), "got: {e}");
+        assert!(
+            e.contains("minicpm3") && e.contains("kv_lora_rank"),
+            "got: {e}"
+        );
     }
 
     #[test]
@@ -3450,9 +3455,10 @@ mod tests {
 
     /// MoE families whose routing or attention the shared MoE FFN primitive / attention
     /// core does not reproduce are deferred with a specific message rather than
-    /// mis-emitted: DeepSeek-V2/V3 (MLA attention), PhiMoE (sparsemixer routing),
-    /// Qwen4-MoE (hyper-connections). GLM4-MoE, dots1 and ERNIE-4.5-MoE are served
-    /// since #4196, gpt-oss since #4198. Each error names its blocker.
+    /// mis-emitted: DeepSeek-V2/V3 without their MLA dimensions (served since
+    /// #4197 when present), PhiMoE (sparsemixer routing), Qwen4-MoE
+    /// (hyper-connections). GLM4-MoE, dots1 and ERNIE-4.5-MoE are served since
+    /// #4196, gpt-oss since #4198. Each error names its blocker.
     #[test]
     fn from_json_defers_unsupported_moe_families() {
         let base = |mt: &str| {
@@ -3463,8 +3469,8 @@ mod tests {
             )
         };
         for (mt, needle) in [
-            ("deepseek_v2", "latent attention"),
-            ("deepseek_v3", "latent attention"),
+            ("deepseek_v2", "kv_lora_rank"),
+            ("deepseek_v3", "kv_lora_rank"),
             ("phimoe", "sparsemixer"),
             ("qwen4_moe", "hyper-connections"),
         ] {

@@ -263,8 +263,8 @@ struct LayerW {
     wo: Option<Val>,
     wq: Option<Val>,
     wv: Option<Val>,
-    /// Youtu-VL's dense DeepSeek-V3 MLA projections. Mutually exclusive with
-    /// the ordinary q/k/v projection handles above.
+    /// The MLA projections (issue #4197). Mutually exclusive with the
+    /// ordinary q/k/v projection handles above.
     mla: Option<MlaLayerW>,
     bk: Option<Val>,
     bq: Option<Val>,
@@ -314,17 +314,17 @@ struct LayerW {
 }
 
 struct MlaLayerW {
-    /// The small q-lora pair (Youtu-VL's DeepSeek-V3 MLA); `None` for a direct
-    /// q projection (Kimi-Linear, `q_lora_rank = 0`).
+    /// The small q-lora pair (`q_lora_rank = Some`); `None` for a direct q
+    /// projection (DeepSeek-V2-Lite, Kimi-Linear, `q_lora_rank = None`).
     q_a: Option<Val>,
     q_a_norm: Option<Val>,
     q_b: Option<Val>,
-    /// Direct `[n_q*q_head_dim, hidden]` query projection (`q_lora_rank = 0`).
+    /// Direct `[n_q*q_head_dim, hidden]` query projection (`q_lora_rank = None`).
     q: Option<Val>,
     kv_a: Val,
     kv_a_norm: Val,
-    /// Fused latent-to-key/value expansion (Youtu-VL); `None` when the
-    /// checkpoint ships the per-head pair below instead.
+    /// Fused latent-to-key/value expansion (`KvLayout::Fused`); `None` when
+    /// the checkpoint ships the per-head pair below instead.
     kv_b: Option<Val>,
     /// Per-head latent-to-key expansion `[n_q, kv_lora_rank, qk_nope]`.
     embed_q: Option<Val>,
@@ -784,17 +784,22 @@ fn take_layer_weights(
     let (wk, wo, wq, wv, mla) = if !has_attn {
         (None, None, None, None, None)
     } else if let Some(m) = c.mla {
-        let q_a = take_weight(b, decls, idx, c, m.q_lora_rank, h, p("mla_q_a"));
-        let q_a_norm = take_arg(decls, idx, Ty::f32(vec![m.q_lora_rank]), p("mla_q_a_norm"));
-        let q_b = take_weight(
-            b,
-            decls,
-            idx,
-            c,
-            c.n_q * m.q_head_dim(),
-            m.q_lora_rank,
-            p("mla_q_b"),
-        );
+        // The shared MLA layout (issue #4197), in the order
+        // `weights::push_mla_attention_specs` lists it: the q LoRA triple or
+        // the direct q projection, the kv latent projection and norm, the
+        // fused `kv_b` or split `embed_q` / `unembed_out` expansion, and o.
+        let (q_a, q_a_norm, q_b, q) = match m.q_lora_rank {
+            Some(rank) => {
+                let q_a = take_weight(b, decls, idx, c, rank, h, p("mla_q_a"));
+                let q_a_norm = take_arg(decls, idx, Ty::f32(vec![rank]), p("mla_q_a_norm"));
+                let q_b = take_weight(b, decls, idx, c, c.n_q * m.q_head_dim(), rank, p("mla_q_b"));
+                (Some(q_a), Some(q_a_norm), Some(q_b), None)
+            }
+            None => {
+                let q = take_weight(b, decls, idx, c, c.n_q * m.q_head_dim(), h, p("mla_q"));
+                (None, None, None, Some(q))
+            }
+        };
         let kv_a = take_weight(b, decls, idx, c, m.cache_dim(), h, p("mla_kv_a"));
         let kv_a_norm = take_arg(
             decls,
@@ -802,15 +807,35 @@ fn take_layer_weights(
             Ty::f32(vec![m.kv_lora_rank]),
             p("mla_kv_a_norm"),
         );
-        let kv_b = take_weight(
-            b,
-            decls,
-            idx,
-            c,
-            c.n_q * (m.qk_nope_head_dim + m.v_head_dim),
-            m.kv_lora_rank,
-            p("mla_kv_b"),
-        );
+        let (kv_b, embed_q, unembed_out) = match m.kv_layout {
+            mlxcel_model_spec::mla::KvLayout::Fused => {
+                let kv_b = take_weight(
+                    b,
+                    decls,
+                    idx,
+                    c,
+                    c.n_q * (m.qk_nope_head_dim + m.v_head_dim),
+                    m.kv_lora_rank,
+                    p("mla_kv_b"),
+                );
+                (Some(kv_b), None, None)
+            }
+            mlxcel_model_spec::mla::KvLayout::Split => {
+                let embed_q = take_arg(
+                    decls,
+                    idx,
+                    Ty::f32(vec![c.n_q, m.kv_lora_rank, m.qk_nope_head_dim]),
+                    p("mla_embed_q"),
+                );
+                let unembed_out = take_arg(
+                    decls,
+                    idx,
+                    Ty::f32(vec![c.n_q, m.v_head_dim, m.kv_lora_rank]),
+                    p("mla_unembed_out"),
+                );
+                (None, Some(embed_q), Some(unembed_out))
+            }
+        };
         let o = take_weight(b, decls, idx, c, h, c.n_q * m.v_head_dim, p("mla_o"));
         (
             None,
@@ -818,15 +843,15 @@ fn take_layer_weights(
             None,
             None,
             Some(MlaLayerW {
-                q_a: Some(q_a),
-                q_a_norm: Some(q_a_norm),
-                q_b: Some(q_b),
-                q: None,
+                q_a,
+                q_a_norm,
+                q_b,
+                q,
                 kv_a,
                 kv_a_norm,
-                kv_b: Some(kv_b),
-                embed_q: None,
-                unembed_out: None,
+                kv_b,
+                embed_q,
+                unembed_out,
                 o,
             }),
         )
@@ -3006,13 +3031,22 @@ fn emit_mla_attention(
         .attn_layer_index(li)
         .expect("an MLA layer has a KV cache row");
     let hn = arch_norm(b, c, k, layout, x, &lw.in_ln, lw.in_ln_bias.as_ref());
+    // The latent norms take the reference's fixed eps unless it equals the
+    // model eps, in which case the shared constant is reused (so a config
+    // whose `rms_norm_eps` is already 1e-6 emits no second constant).
+    let latent_eps = if m.fixed_latent_eps && c.eps != mlxcel_model_spec::mla::LATENT_NORM_EPS {
+        b.const_f32(mlxcel_model_spec::mla::LATENT_NORM_EPS)
+    } else {
+        k.eps.clone()
+    };
     let rows = match layout {
         AttnLayout::Single { .. } => None,
         AttnLayout::Ragged { bsz, .. } => Some(*bsz),
         AttnLayout::Prefill { lp, .. } => Some(*lp),
     };
     let q = if let Some(q_w) = mw.q.as_ref() {
-        // Kimi-Linear: a direct `[n_q*q_head_dim, hidden]` query projection.
+        // A direct `[n_q*q_head_dim, hidden]` query projection (DeepSeek-V2-Lite,
+        // Kimi-Linear).
         match rows {
             None => b.linear_proj(&hn, q_w),
             Some(_) => b.linear_seq_proj(&hn, q_w),
@@ -3024,7 +3058,8 @@ fn emit_mla_attention(
             Some(_) => b.linear_seq_proj(&hn, q_a),
         };
         let q_a_norm = mw.q_a_norm.as_ref().expect("MLA q-lora norm");
-        let q_latent = mla_rms_norm(b, &q_latent, q_a_norm, &k.eps, rows, m.q_lora_rank);
+        let rank = m.q_lora_rank.expect("MLA q-lora rank");
+        let q_latent = mla_rms_norm(b, &q_latent, q_a_norm, &latent_eps, rows, rank);
         let q_b = mw.q_b.as_ref().expect("MLA q-lora up projection");
         match rows {
             None => b.linear_proj(&q_latent, q_b),
@@ -3062,7 +3097,7 @@ fn emit_mla_attention(
             b.slice(&kv, &[(0, n), (m.kv_lora_rank, m.cache_dim())]),
         ),
     };
-    let latent = mla_rms_norm(b, &latent, &mw.kv_a_norm, &k.eps, rows, m.kv_lora_rank);
+    let latent = mla_rms_norm(b, &latent, &mw.kv_a_norm, &latent_eps, rows, m.kv_lora_rank);
     let (q_pe, k_pe) = match layout {
         AttnLayout::Single { cos, sin, .. } => {
             let q_pe = rotate(b, c, &q_pe, cos, sin, c.n_q, m.qk_rope_head_dim);
@@ -3208,8 +3243,8 @@ fn emit_mla_attention(
     let (keys, values) = if let (Some(embed_q), Some(unembed_out)) =
         (mw.embed_q.as_ref(), mw.unembed_out.as_ref())
     {
-        // Kimi-Linear ships the per-head latent decomposition directly; there is
-        // no fused `kv_b_proj` to split.
+        // The split per-head latent decomposition (GLM-4.7-Flash's mlx-lm
+        // conversion, Kimi-Linear); there is no fused `kv_b_proj` to split.
         mla_split_expand_latent(b, &latent_slab, embed_q, unembed_out, Some(sequence), c)
     } else {
         let kv_b = mw.kv_b.as_ref().expect("MLA fused latent expansion");

@@ -909,11 +909,12 @@ pub(crate) static KIMI_LINEAR: ArchFixture = ArchFixture {
 
 #[path = "validation_moe_families.rs"]
 mod moe_families;
-#[cfg(test)]
-use moe_families::MOE_FAMILY_FIXTURES;
 pub(crate) use moe_families::{
-    DOTS1_TINY, ERNIE4_5_MOE_TINY, GLM4_MOE_TINY, GPT_OSS_TINY, GRANITEMOE_TINY, QWEN3_5_MOE_TINY,
+    DEEPSEEK_V3_TINY, DOTS1_TINY, ERNIE4_5_MOE_TINY, GLM4_MOE_TINY, GPT_OSS_TINY, GRANITEMOE_TINY,
+    QWEN3_5_MOE_TINY,
 };
+#[cfg(test)]
+use moe_families::{MLA_FAMILY_FIXTURES, MOE_FAMILY_FIXTURES};
 
 #[path = "validation_hybrid_families.rs"]
 mod hybrid_families;
@@ -961,6 +962,7 @@ pub(crate) static REGISTERED: &[&ArchFixture] = &[
     &LFM2_TINY,
     &LFM2_MOE_TINY,
     &GRANITEMOEHYBRID_TINY,
+    &DEEPSEEK_V3_TINY,
     &GPT_OSS_TINY,
 ];
 
@@ -1465,6 +1467,23 @@ mod tests {
                 let p = root.join(fx.arch).join(gf.golden_name);
                 std::fs::write(&p, &graphs[0].1)
                     .unwrap_or_else(|e| panic!("write {}: {e}", p.display()));
+                eprintln!("froze {}", p.display());
+            }
+        }
+    }
+
+    /// Author the #4197 MLA family goldens. A no-op unless
+    /// `MLXCEL_FREEZE_MLA_FAMILIES=1`; ordinary runs never write the tree.
+    #[test]
+    fn freeze_mla_family_goldens() {
+        if std::env::var("MLXCEL_FREEZE_MLA_FAMILIES").as_deref() != Ok("1") {
+            return;
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        for fx in MLA_FAMILY_FIXTURES {
+            for (name, mlir) in fx.emit_all().expect("MLA family config parses") {
+                let p = root.join(fx.arch).join(name);
+                std::fs::write(&p, mlir).unwrap_or_else(|e| panic!("write {}: {e}", p.display()));
                 eprintln!("froze {}", p.display());
             }
         }
