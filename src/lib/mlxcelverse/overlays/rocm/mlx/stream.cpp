@@ -5,6 +5,7 @@
 #include "mlx/backend/cpu/eval.h"
 #include "mlx/backend/gpu/device_info.h"
 #include "mlx/backend/gpu/eval.h"
+#include "mlx/backend/rocm/rocm.h"
 
 #include <array>
 #include <map>
@@ -46,6 +47,7 @@ Stream default_stream(Device d) {
   auto& s = default_stream_storage(d);
   if (!s.has_value()) {
     s = new_stream(d);
+    rocm::adopt_thread_stream(*s);
   }
   return s.value();
 }
@@ -106,6 +108,7 @@ Stream stream_from_thread_local_stream(ThreadLocalStream tls) {
   auto it = streams.find(tls);
   if (it == streams.end()) {
     it = streams.emplace(tls, new_stream(tls.device)).first;
+    rocm::adopt_thread_stream(it->second);
   }
   return it->second;
 }

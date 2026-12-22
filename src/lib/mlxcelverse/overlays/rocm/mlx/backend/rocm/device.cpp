@@ -3,6 +3,7 @@
 #include "mlx/backend/rocm/device.h"
 #include <algorithm>
 #include <atomic>
+#include "mlx/backend/rocm/encoder_registry.h"
 #include "mlx/backend/rocm/gemms/hipblaslt_gemm.h"
 #include "mlx/backend/rocm/utils.h"
 #include "mlx/backend/rocm/worker.h"
@@ -183,7 +184,8 @@ bool arch_in(const std::vector<std::string>& archs, const std::string& arch) {
 
 } // namespace
 
-Device::Device(int device) : device_(device) {
+Device::Device(int device)
+    : device_(device), encoders_(std::make_unique<EncoderRegistry>(*this)) {
   make_current();
   {
     hipDeviceProp_t p;
@@ -354,33 +356,15 @@ CommandEncoder& Device::get_command_encoder(Stream s) {
   // encoder's stream + the kernels launched on it must land on this device, not
   // whatever was current on the calling thread.
   make_current();
-  std::lock_guard<std::mutex> lk(encoders_mtx_);
-  auto it = encoders_.find(s.index);
-  if (it == encoders_.end()) {
-    auto [inserted_it, success] =
-        encoders_.emplace(s.index, std::make_unique<CommandEncoder>(*this));
-    it = inserted_it;
-  }
-  return *it->second;
+  return encoders_->get(s);
 }
 
 void Device::clear_encoders() {
-  // Take the encoders out under the lock and destroy them after it is
-  // released: ~CommandEncoder waits on in-flight work and releases HIP
-  // resources, and must not run while encoders_mtx_ is held, which
-  // get_command_encoder and find_encoder take from other threads
-  // (lablup/mlxcel#2197).
-  std::unordered_map<int, std::unique_ptr<CommandEncoder>> encoders;
-  {
-    std::lock_guard<std::mutex> lk(encoders_mtx_);
-    encoders.swap(encoders_);
-  }
+  encoders_->clear();
 }
 
 CommandEncoder* Device::find_encoder(Stream s) {
-  std::lock_guard<std::mutex> lk(encoders_mtx_);
-  auto it = encoders_.find(s.index);
-  return it == encoders_.end() ? nullptr : it->second.get();
+  return encoders_->find(s);
 }
 
 CommandEncoder::CommandEncoder(Device& d)
@@ -477,6 +461,7 @@ std::string describe_device_error(hipError_t status, const char* where) {
 }
 
 void CommandEncoder::set_device_error(hipError_t status, const char* where) {
+  mark_faulted();
   // Keep the earliest error, as the Metal completion handler does.
   if (error_.valid()) {
     return;
@@ -543,7 +528,7 @@ DeviceTable& device_table() {
 
 // The Device for `index` if one has been built, else nullptr. The shared lock
 // is held for the lookup only, so callers use the result without the table's
-// lock and the lock order (table, then Device::encoders_mtx_) cannot invert.
+// lock and the lock order (table, then EncoderRegistry::mtx_) cannot invert.
 Device* find_device(int index) {
   auto& table = device_table();
   std::shared_lock lock(table.mtx);
@@ -995,6 +980,16 @@ void CommandEncoder::decode_capture_destroy() {
   }
 }
 
+void CommandEncoder::reset_for_reuse() {
+  // A captured decode step belongs to the thread that recorded it.
+  decode_capture_destroy();
+  decode_key_.clear();
+  pending_decode_key_.clear();
+  prefill_key_.clear();
+  pending_prefill_key_.clear();
+  bytes_in_graph_ = 0;
+}
+
 void CommandEncoder::commit() {
   if (!temporaries_.empty()) {
     add_completed_handler([temporaries = std::move(temporaries_)]() {});
@@ -1437,21 +1432,42 @@ CommandEncoder& get_command_encoder(Stream s) {
   return d.get_command_encoder(s);
 }
 
-void clear_all_encoders() {
-  // Collect the devices under the shared lock, then clear each one with the
-  // table unlocked: ~CommandEncoder must never run while the table is locked,
-  // or anything it reaches that looks a device up would deadlock on the
-  // non-recursive lock. Devices are never erased, so the pointers stay valid.
+void open_command_encoder(Stream s) {
+  auto& d = device(s.device);
+  d.make_current();
+  d.encoders().open(s);
+}
+
+namespace {
+
+// Every Device built so far, collected under the table's shared lock and used
+// without it. Devices are never erased, so the pointers stay valid.
+std::vector<Device*> all_devices() {
   std::vector<Device*> devices;
-  {
-    auto& table = device_table();
-    std::shared_lock lock(table.mtx);
-    devices.reserve(table.devices.size());
-    for (auto& [idx, dev] : table.devices) {
-      devices.push_back(&dev);
-    }
+  auto& table = device_table();
+  std::shared_lock lock(table.mtx);
+  devices.reserve(table.devices.size());
+  for (auto& [idx, dev] : table.devices) {
+    devices.push_back(&dev);
   }
-  for (Device* dev : devices) {
+  return devices;
+}
+
+} // namespace
+
+uint64_t idle_encoders() {
+  uint64_t idle = 0;
+  for (Device* dev : all_devices()) {
+    idle += dev->encoders().idle();
+  }
+  return idle;
+}
+
+void clear_all_encoders() {
+  // Clear each device with the table unlocked: ~CommandEncoder must never run
+  // while the table is locked, or anything it reaches that looks a device up
+  // would deadlock on the non-recursive lock.
+  for (Device* dev : all_devices()) {
     dev->clear_encoders();
   }
 }

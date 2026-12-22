@@ -150,6 +150,24 @@ struct HipblasltHandleStats {
 
 MLX_API HipblasltHandleStats hipblaslt_handle_stats();
 
+// Command encoders over every device (lablup/mlxcel#4256). Each owns one HIP
+// stream and one worker thread. `created - destroyed` are alive; `idle` of
+// those served a thread that has exited and are free for the next stream,
+// which `reused` counts. All zero without ROCm.
+struct EncoderStats {
+  uint64_t created;
+  uint64_t destroyed;
+  uint64_t reused;
+  uint64_t idle;
+};
+
+MLX_API EncoderStats encoder_stats();
+
+// Makes the calling thread the owner of a GPU stream MLX created for it
+// implicitly, so the stream's encoder is freed for reuse when the thread
+// exits. A no-op on the main thread, for a CPU stream and without ROCm.
+void adopt_thread_stream(Stream s);
+
 // Read-only host pointer to an evaluated array's bytes, the counterpart of
 // `array::data<T>()` for a caller that will not write. `data<T>()` cannot tell
 // a reader from a writer (its const overload casts to the non-const one), so

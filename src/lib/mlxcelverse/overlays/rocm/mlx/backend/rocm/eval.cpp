@@ -34,12 +34,12 @@ void new_stream(Stream s) {
   // Bind the stream's device FIRST (creates/selects its Device + context), then
   // warm the event pool on that device — creating the HipEvent before binding
   // would put it (and its queue interaction) on whatever device is current.
-  rocm::get_command_encoder(s);
+  rocm::open_command_encoder(s);
   rocm::HipEvent(hipEventDefault);
 }
 
 void new_thread_unsafe_stream(Stream s) {
-  rocm::get_command_encoder(s);
+  rocm::open_command_encoder(s);
   rocm::HipEvent(hipEventDefault);
 }
 
@@ -118,11 +118,27 @@ void eval(array& arr) {
   }
 }
 
+namespace {
+
+// Ends the calling thread's borrow of |s| on return, throw included: finalize
+// and synchronize leave no open batch and are the last use of the encoder in
+// an eval, so a stream whose thread has exited may give its encoder away.
+struct EndBorrow {
+  Stream s;
+  ~EndBorrow() {
+    rocm::end_encoder_borrow(s);
+  }
+};
+
+} // namespace
+
 void finalize(Stream s) {
+  EndBorrow end{s};
   rocm::get_command_encoder(s).commit_and_throttle();
 }
 
 void synchronize(Stream s) {
+  EndBorrow end{s};
   rocm::get_command_encoder(s).synchronize();
 }
 

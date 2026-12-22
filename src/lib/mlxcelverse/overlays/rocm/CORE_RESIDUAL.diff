@@ -19,7 +19,6 @@
 # fork: 75915908dfe5028335d318b10340313744fd3a8d
 # fork_upstream_merge_base: 39886de461d4f014cd60a3a68ad42fd8d776754a
 # overlay-sha256: f32d69735efc14fe8abc85a54011a6f5f1676e2a5787b975e557cd932ab53e4b CMakeLists.txt
-# note CMakeLists.txt: LOCAL_FIXES.md item 83 -- upstream ml-explore/mlx#5002/ml-explore/mlx#5003 Windows GGUF and DLL-install changes; no local fix, recorded because the residual is compared byte-for-byte.
 # overlay-sha256: 3f87ea16c6cdb9609ed02660308980c5ebd2c50a9bb7ef2e3c2ef17617776cc6 mlx/CMakeLists.txt
 # overlay-sha256: 22a4c27f02fa0d7ab986c4f60e3afb259e28717adb9a7d55586a25d5fb1f04f3 mlx/allocator.h
 # overlay-sha256: c255fb0f18fb597cd7ba1708dcc5799ea26ee8541820dedb8997a279d9257496 mlx/backend/common/buffer_cache.h
@@ -34,7 +33,8 @@
 # overlay-sha256: 9f5490b128aac1e7ca64eae9f0c90b46b0486680da1ad656661d5248e0eb703f mlx/io/safetensors.cpp
 # overlay-sha256: dcc9f2b30357d6237f74a4d14333ea3bba989b9ce981cc3c2c9ecc6ca0401fa6 mlx/ops.cpp
 # overlay-sha256: 01723b4317d4edb04cd20c3b1cc4140e63080410fe37ba640b85b2b82a7b3686 mlx/primitives.cpp
-# overlay-sha256: 5223221a04503b7f9ab5215fc594e57884b1388a1ca84e6b2ad33edb451d2525 mlx/stream.cpp
+# overlay-sha256: ac56c2282db7729de7bc16c0384c5795caad09b25df09f47606c08a3bf1a51e8 mlx/stream.cpp
+# note CMakeLists.txt: LOCAL_FIXES.md item 83 -- upstream ml-explore/mlx#5002/ml-explore/mlx#5003 Windows GGUF and DLL-install changes; no local fix, recorded because the residual is compared byte-for-byte.
 # note mlx/allocator.h: LOCAL_FIXES.md item 47 (owned ROCm asynchronous Data allocation friendship).
 # note mlx/backend/common/compiled.cpp: LOCAL_FIXES.md item 1: resolves the pin/fork conflict, keeping upstream's negative_strides tracking and the fork's constant-input skipping.
 # note mlx/backend/gpu/primitives.cpp: LOCAL_FIXES.md items 24 and 50: DynamicSliceUpdate copies through copy_gpu (donates only when is_donatable holds) and drops the fork's graph_active() forced donation; AsStrided donates its contiguous copy as upstream does since 9f806b36, and only the ROCm device-header include is still local.
@@ -45,6 +45,7 @@
 # note mlx/fast_primitives.h: LOCAL_FIXES.md item 1: resolves the pin/fork conflict, keeping upstream's compile_options and the fork's output_input_aliases on fast::CustomKernel.
 # note mlx/io/safetensors.cpp: LOCAL_FIXES.md items 1 and 49: resolves the pin/fork conflict (empty-tensor guard + ROCm staged_write) and schedules load_safetensors on the GPU stream when rocm::is_available().
 # note mlx/ops.cpp: LOCAL_FIXES.md item 70: fp_dequantize builds fast::Quantize for NVFP4 without a global scale on a GPU stream (MLX_ROCM_NVFP4_GPU_DEQUANTIZE=0 restores the CPU route).
+# note mlx/stream.cpp: LOCAL_FIXES.md item 92: the implicit per-thread streams tell the ROCm backend which thread owns them, so their command encoders are reused after it exits.
 
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
@@ -489,3 +490,29 @@
    if (s.device == Device::gpu) {
      return dequantize(
          w,
+--- a/mlx/stream.cpp
++++ b/mlx/stream.cpp
+@@ -5,6 +5,7 @@
+ #include "mlx/backend/cpu/eval.h"
+ #include "mlx/backend/gpu/device_info.h"
+ #include "mlx/backend/gpu/eval.h"
++#include "mlx/backend/rocm/rocm.h"
+ 
+ #include <array>
+ #include <map>
+@@ -46,6 +47,7 @@
+   auto& s = default_stream_storage(d);
+   if (!s.has_value()) {
+     s = new_stream(d);
++    rocm::adopt_thread_stream(*s);
+   }
+   return s.value();
+ }
+@@ -106,6 +108,7 @@
+   auto it = streams.find(tls);
+   if (it == streams.end()) {
+     it = streams.emplace(tls, new_stream(tls.device)).first;
++    rocm::adopt_thread_stream(it->second);
+   }
+   return it->second;
+ }
