@@ -47,7 +47,7 @@ mlxcel-server --webui --api-key-file ~/.config/mlxcel/webui.key --models-dir ~/m
 | `mlxcel-server --webui --models-dir ~/models/mlx` | `~/models/mlx` 바로 아래에서 `config.json`을 가진 모든 하위 디렉터리와 관리 저장소 |
 | `mlxcel-server --webui` | 관리 저장소 `${MLXCEL_CACHE_DIR:-$HOME/.cache/mlxcel}/models`만. 저장소가 아직 없으면 오류가 아니라 빈 라이브러리입니다. |
 | `mlxcel-server --webui --model-store-root /data/mlxcel-models` | 명시한 경로의 관리 저장소. **모델 추가**로 받은 모델이 이곳에 저장됩니다. 명시한 경로를 읽을 수 없으면 시작이 중단됩니다([문제 해결](#문제-해결) 참고). |
-| `mlxcel-server --webui -m ~/models/mlx/qwen3-0.6b-4bit` | 단일 모델 모드. 지정한 체크포인트 하나를 시작할 때 실행합니다. 실행, 중지, 모델 추가, 삭제는 읽기 전용이며, 모델 상세 대화 상자의 고급 탭에 서버가 보낸 사유("single-model mode does not own the router lifecycle pool" 또는 "... the router managed cache")와 `-m`/`--model` 없이 재시작하라는 안내가 함께 표시됩니다. |
+| `mlxcel-server --webui -m ~/models/mlx/gemma-4-E2B-it-qat-4bit` | 단일 모델 모드. 지정한 체크포인트 하나를 시작할 때 실행합니다. 실행, 중지, 모델 추가, 삭제는 읽기 전용이며, 모델 상세 대화 상자의 고급 탭에 서버가 보낸 사유("single-model mode does not own the router lifecycle pool" 또는 "... the router managed cache")와 `-m`/`--model` 없이 재시작하라는 안내가 함께 표시됩니다. |
 
 `--models-dir`나 관리 저장소를 쓸 때 서버는 실행 중인 모델 없이 시작하며, 암묵적으로 모델을 실행하지 않습니다. 탐색, 필터링, 모델 선택, 활동 화면 열기, 실행 중이 아닌 모델로 대화 요청 보내기 모두 모델을 실행하지 않습니다. 모델은 **실행**을 눌렀을 때만 실행됩니다. 예외는 두 가지이며 모두 명시적입니다. 단일 모델 모드는 `-m` 체크포인트를 시작할 때 실행하고, `load-on-startup = true`인 프리셋 섹션은 서버가 서비스를 시작하기 전에 모델 준비를 시작합니다.
 

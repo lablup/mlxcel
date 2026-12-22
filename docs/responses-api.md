@@ -55,7 +55,7 @@ from openai import OpenAI
 client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="sk-local")
 
 resp = client.responses.create(
-    model="qwen3-0.6b-4bit",
+    model="gemma-4-E2B-it-qat-4bit",
     input="Reply with: hello",
     max_output_tokens=64,
 )
@@ -63,7 +63,7 @@ print(resp.status)
 print(resp.output_text)
 
 with client.responses.stream(
-    model="qwen3-0.6b-4bit",
+    model="gemma-4-E2B-it-qat-4bit",
     input="Count to 5.",
     max_output_tokens=64,
 ) as stream:
