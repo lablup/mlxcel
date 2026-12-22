@@ -40,7 +40,10 @@ pub const FP8_FROM_CHECKPOINT_LOG: &str =
     "KV cache dtype: fp8_e4m3 (from checkpoint kv_cache_quant_algo)";
 
 fn read_json(path: &Path) -> Option<serde_json::Value> {
-    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    serde_json::from_str(&crate::models::sanitize_config_json(
+        &std::fs::read_to_string(path).ok()?,
+    ))
+    .ok()
 }
 
 fn algo_is_fp8(value: Option<&serde_json::Value>) -> bool {

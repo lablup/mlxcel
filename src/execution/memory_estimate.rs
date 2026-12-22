@@ -837,6 +837,7 @@ fn activation_dims_from_path(model_dir: &Path) -> Option<ActivationDims> {
         mlxcel_core::weights::MAX_CONFIG_JSON_BYTES,
     )
     .ok()?;
+    let text = crate::models::sanitize_config_json(&text);
     let config: serde_json::Value = serde_json::from_str(&text).ok()?;
     let text = config_fields::text_config(&config);
     let hidden = config_fields::get_u64(text, config_fields::HIDDEN_SIZE_KEYS)?;
@@ -1211,7 +1212,7 @@ fn read_model_config(model_dir: &Path) -> Option<serde_json::Value> {
         mlxcel_core::weights::MAX_CONFIG_JSON_BYTES,
     )
     .ok()?;
-    serde_json::from_str(&config_str).ok()
+    serde_json::from_str(&crate::models::sanitize_config_json(&config_str)).ok()
 }
 
 fn model_type_uses_default_paged_decode(model_type: ModelType) -> bool {

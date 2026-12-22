@@ -50,7 +50,9 @@ pub(crate) fn is_indic_ocr_root(directory: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(directory.join("config.json")) else {
         return false;
     };
-    let Ok(config) = serde_json::from_str::<serde_json::Value>(&text) else {
+    let Ok(config) =
+        serde_json::from_str::<serde_json::Value>(&mlxcel::models::sanitize_config_json(&text))
+    else {
         return false;
     };
     config.get("model_type").and_then(|value| value.as_str()) == Some("indic_ocr")
@@ -148,6 +150,7 @@ pub(crate) fn run_indic_ocr_pipeline(args: &GenerateArgs) -> Result<()> {
     let root = &args.model.model;
     let config_text = std::fs::read_to_string(root.join("config.json"))
         .with_context(|| format!("failed to read {}", root.join("config.json").display()))?;
+    let config_text = mlxcel::models::sanitize_config_json(&config_text);
     let config: serde_json::Value = serde_json::from_str(&config_text)
         .map_err(|error| anyhow!("invalid IndicOCR root config: {error}"))?;
     let (layout_dir, ocr_dir) = stage_directories(root, &config)?;

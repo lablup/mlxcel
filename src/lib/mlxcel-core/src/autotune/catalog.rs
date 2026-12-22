@@ -233,6 +233,7 @@ impl ModelSignature {
     /// Read the signature from `<model_dir>/config.json`.
     pub fn from_model_dir(model_dir: &Path) -> Option<Self> {
         let text = std::fs::read_to_string(model_dir.join("config.json")).ok()?;
+        let text = mlxcel_model_spec::config::sanitize_config_json(&text);
         let config: serde_json::Value = serde_json::from_str(&text).ok()?;
         Some(Self::from_config(&config))
     }

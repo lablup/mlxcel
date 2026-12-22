@@ -304,7 +304,9 @@ pub fn peek_target_quantization(model_path: &Path) -> TargetQuantization {
     let Ok(text) = std::fs::read_to_string(model_path.join("config.json")) else {
         return TargetQuantization::Unknown;
     };
-    let Ok(config) = serde_json::from_str::<serde_json::Value>(&text) else {
+    let Ok(config) =
+        serde_json::from_str::<serde_json::Value>(&crate::models::sanitize_config_json(&text))
+    else {
         return TargetQuantization::Unknown;
     };
     classify_quantization(&config)

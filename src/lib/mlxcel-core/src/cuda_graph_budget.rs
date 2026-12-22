@@ -176,6 +176,7 @@ pub fn model_graph_shape_from_config(config: &Value) -> ModelGraphShape {
 pub fn model_graph_shape_from_dir(model_dir: &Path) -> ModelGraphShape {
     std::fs::read_to_string(model_dir.join("config.json"))
         .ok()
+        .map(|text| mlxcel_model_spec::config::sanitize_config_json(&text))
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .map(|config| model_graph_shape_from_config(&config))
         .unwrap_or_default()

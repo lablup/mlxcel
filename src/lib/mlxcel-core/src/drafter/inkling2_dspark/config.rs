@@ -248,8 +248,10 @@ impl Inkling2DsparkConfig {
     pub fn from_dir(dir: &Path) -> Result<Self, String> {
         let path = dir.join("config.json");
         let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let json: Value =
-            serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        let json: Value = serde_json::from_slice(
+            &mlxcel_model_spec::config::sanitize_config_json_bytes(&bytes),
+        )
+        .map_err(|e| format!("{}: {e}", path.display()))?;
         if !dir.join(MTP_WEIGHTS_FILE).is_file() {
             return Err(format!(
                 "{} has no {MTP_WEIGHTS_FILE}; this Inkling 2 export ships no DSpark drafter",
@@ -356,7 +358,9 @@ pub fn is_inkling2_dspark_dir(dir: &Path) -> bool {
     let Ok(bytes) = std::fs::read(dir.join("config.json")) else {
         return false;
     };
-    let Ok(json) = serde_json::from_slice::<Value>(&bytes) else {
+    let Ok(json) = serde_json::from_slice::<Value>(
+        &mlxcel_model_spec::config::sanitize_config_json_bytes(&bytes),
+    ) else {
         return false;
     };
     let inkling2 = json

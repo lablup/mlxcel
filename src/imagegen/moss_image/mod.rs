@@ -95,6 +95,7 @@ impl MossImageModel {
         let transformer_config: serde_json::Value =
             std::fs::read_to_string(transformer_dir.join("config.json"))
                 .ok()
+                .map(|text| crate::models::sanitize_config_json(&text))
                 .and_then(|text| serde_json::from_str(&text).ok())
                 .unwrap_or(serde_json::Value::Null);
         let exported = transformer_config.get("moss_image_mlx");

@@ -52,6 +52,7 @@ pub fn init_mla_latent_quant(cli: Option<MlaLatentQuant>) -> anyhow::Result<MlaL
 /// or `None` when the model directory has no readable `config.json`.
 fn rules_model_type(model_path: &Path) -> Option<String> {
     let content = std::fs::read_to_string(model_path.join("config.json")).ok()?;
+    let content = crate::models::sanitize_config_json(&content);
     let config: serde_json::Value = serde_json::from_str(&content).ok()?;
     super::turbo_args::kv_rules_model_type(&config)
 }

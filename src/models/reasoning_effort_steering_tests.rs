@@ -123,6 +123,31 @@ fn config_rules_are_enforced() {
 }
 
 #[test]
+fn from_model_dir_tolerates_non_standard_json_tokens_without_a_block() {
+    // Nemotron Nano's config carries `time_step_limit: [0.0, Infinity]` and no
+    // steering block. Strict JSON would reject the file, and the server logged
+    // "reasoning_effort_steering not attached" instead of treating the block
+    // as absent (#4207).
+    let dir = std::env::temp_dir().join(format!(
+        "mlxcel_steering_infinity_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        r#"{ "max_position_embeddings": 262144, "time_step_limit": [0.0, Infinity] }"#,
+    )
+    .unwrap();
+
+    assert_eq!(ReasoningEffortSteering::from_model_dir(&dir).unwrap(), None);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_missing_block_is_none() {
     assert_eq!(
         ReasoningEffortSteering::from_config_value(&json!({"hidden_size": 8})).unwrap(),

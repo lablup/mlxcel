@@ -148,6 +148,7 @@ impl Checkpoint {
         let path = self.lm.join("config.json");
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("cannot read {}", path.display()))?;
+        let text = crate::models::sanitize_config_json(&text);
         let config: Value = serde_json::from_str(&text)
             .with_context(|| format!("cannot parse {}", path.display()))?;
         let Some(quantization) = config.get("quantization") else {
