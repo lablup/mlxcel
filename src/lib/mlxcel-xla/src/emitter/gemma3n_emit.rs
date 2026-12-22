@@ -712,7 +712,7 @@ fn render_module(
 mod tests {
     use super::*;
 
-    fn tiny() -> Gemma3nConfig {
+    pub(super) fn tiny() -> Gemma3nConfig {
         Gemma3nConfig::from_json_str(
             &serde_json::json!({
                 "model_type": "gemma3n_text",
@@ -993,3 +993,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "gemma3n_golden_tests.rs"]
+mod golden_tests;
