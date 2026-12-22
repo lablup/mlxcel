@@ -92,22 +92,18 @@ pub enum SharedExpertLayout {
 }
 
 impl MoeTensorNames {
-    /// The mlx-lm `switch_mlp` layout every family before #4196 uses. The
-    /// router scales and the parallel-block norms take Gemma 4's names
-    /// ([`gemma4_moe`]); they are read only by a config that asks for them.
+    /// The mlx-lm `switch_mlp` layout every family before #4196 uses. It has
+    /// no router scales and no parallel-block norms: a family whose config
+    /// asks for them names them itself, as Gemma 4 does.
     pub const SWITCH_MLP: Self = Self {
         router: None,
         bank: ExpertBank::Stacked("switch_mlp"),
         shared: None,
         correction_bias: "gate.e_score_correction_bias",
         shared_layout: SharedExpertLayout::Split,
-        router_input_scale: gemma4_moe::ROUTER_SCALE,
-        per_expert_scale: gemma4_moe::ROUTER_PER_EXPERT_SCALE,
-        parallel_norms: [
-            gemma4_moe::POST_FEEDFORWARD_LAYERNORM_1,
-            gemma4_moe::PRE_FEEDFORWARD_LAYERNORM_2,
-            gemma4_moe::POST_FEEDFORWARD_LAYERNORM_2,
-        ],
+        router_input_scale: "",
+        per_expert_scale: "",
+        parallel_norms: ["", "", ""],
     };
 }
 
@@ -672,6 +668,13 @@ pub(super) fn gemma4_parallel_moe(text_config: &Value) -> Result<Option<MoeConfi
         names: MoeTensorNames {
             router: Some(gemma4_moe::ROUTER_PROJ),
             bank: ExpertBank::Stacked(gemma4_moe::EXPERT_BANK),
+            router_input_scale: gemma4_moe::ROUTER_SCALE,
+            per_expert_scale: gemma4_moe::ROUTER_PER_EXPERT_SCALE,
+            parallel_norms: [
+                gemma4_moe::POST_FEEDFORWARD_LAYERNORM_1,
+                gemma4_moe::PRE_FEEDFORWARD_LAYERNORM_2,
+                gemma4_moe::POST_FEEDFORWARD_LAYERNORM_2,
+            ],
             ..MoeTensorNames::SWITCH_MLP
         },
         expert_bias: false,
