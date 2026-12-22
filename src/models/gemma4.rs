@@ -514,7 +514,7 @@ impl TextConfig {
             })
     }
 
-    fn mlp_intermediate_size(&self, layer_idx: usize) -> usize {
+    fn mlp_intermediate_size(&self, layer_idx: usize) -> Result<usize, String> {
         self.geometry().mlp_intermediate_size(layer_idx)
     }
 }
@@ -1266,7 +1266,7 @@ impl MLP {
         layer_idx: usize,
         prefix: &str,
     ) -> Result<Self, String> {
-        let _ = config.mlp_intermediate_size(layer_idx);
+        config.mlp_intermediate_size(layer_idx)?;
         let gate_prefix = format!("{}.gate_proj", prefix);
         let up_prefix = format!("{}.up_proj", prefix);
         let down_prefix = format!("{}.down_proj", prefix);

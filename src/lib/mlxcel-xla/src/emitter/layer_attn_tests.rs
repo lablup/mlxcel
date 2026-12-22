@@ -262,3 +262,54 @@ fn uniform_batched_decode_refuses_a_stored_table() {
     let err = emit_decode_batched(&gemma4(), 2, false).expect_err("refused");
     assert!(err.contains("per-layer attention shapes"), "{err}");
 }
+
+/// Matching head shapes are not enough: the donor's slab holds keys rotated
+/// by its RoPE table and selected under its attention kind.
+#[test]
+fn a_donor_of_another_kind_or_rope_table_is_refused() {
+    let mut base = gemma4();
+    {
+        let table = base.layer_attn_table.as_mut().expect("stored table");
+        let sliding = table[0];
+        table.fill(sliding);
+        table[2].kv_source = Some(0);
+    }
+    base.validate_layer_attn().expect("a matching donor");
+
+    let mut kind = base.clone();
+    let row = &mut kind.layer_attn_table.as_mut().expect("stored table")[2];
+    (row.kind, row.window) = (AttnKind::Full, None);
+    let err = kind.validate_layer_attn().expect_err("refused");
+    assert!(err.contains("layer 2 shares K/V with layer 0"), "{err}");
+
+    for rope in [None, Some(RopeTableId::Global)] {
+        let mut c = base.clone();
+        c.layer_attn_table.as_mut().expect("stored table")[2].rope = rope;
+        let err = c.validate_layer_attn().expect_err("refused");
+        assert!(err.contains("layer 2 shares K/V with layer 0"), "{err}");
+    }
+}
+
+/// Every embeddings entry, the diagnostic one included, refuses a config with
+/// per-layer input embeddings by name: it receives no token ids.
+#[test]
+fn embeddings_prefill_entries_refuse_per_layer_inputs() {
+    use crate::emitter::{
+        Precision, emit_prefill_embeddings_deepstack_diagnostics_with,
+        emit_prefill_embeddings_deepstack_with, emit_prefill_embeddings_with,
+    };
+
+    let mut c = gemma4();
+    c.per_layer_input = Some(crate::emitter::ple::PerLayerInput {
+        width: 4,
+        vocab: 12,
+    });
+    for err in [
+        emit_prefill_embeddings_with(&c, false, Precision::F32),
+        emit_prefill_embeddings_deepstack_with(&c, false, Precision::F32),
+        emit_prefill_embeddings_deepstack_diagnostics_with(&c, Precision::F32),
+    ] {
+        let err = err.expect_err("refused");
+        assert!(err.contains("per-layer input embeddings"), "{err}");
+    }
+}

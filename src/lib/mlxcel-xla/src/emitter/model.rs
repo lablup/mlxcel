@@ -5461,6 +5461,7 @@ pub(crate) fn emit_prefill_embeddings_deepstack_diagnostics_with(
     precision: Precision,
 ) -> Result<String, String> {
     c.reject_recurrent("DeepStack diagnostics prefill")?;
+    c.reject_per_layer_input("DeepStack diagnostics prefill")?;
     c.deepstack
         .as_ref()
         .expect("DeepStack diagnostics require a declared schema")

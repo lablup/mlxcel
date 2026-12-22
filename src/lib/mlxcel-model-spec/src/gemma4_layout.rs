@@ -268,13 +268,18 @@ impl<S: AsRef<str>> Gemma4Geometry<'_, S> {
         self.is_sliding_layer(layer).then_some(self.sliding_window)
     }
 
-    /// `use_double_wide_mlp` doubles the MLP of the KV-shared layers.
-    #[must_use]
-    pub fn mlp_intermediate_size(&self, layer: usize) -> usize {
+    /// `use_double_wide_mlp` doubles the MLP of the KV-shared layers. An
+    /// error when the doubled width does not fit a `usize`.
+    pub fn mlp_intermediate_size(&self, layer: usize) -> Result<usize, String> {
         if self.use_double_wide_mlp && self.is_kv_shared_layer(layer) {
-            self.intermediate_size * 2
+            self.intermediate_size.checked_mul(2).ok_or_else(|| {
+                format!(
+                    "Gemma4 layer {layer}: double-wide `intermediate_size = {}` overflows",
+                    self.intermediate_size
+                )
+            })
         } else {
-            self.intermediate_size
+            Ok(self.intermediate_size)
         }
     }
 
@@ -305,7 +310,7 @@ impl<S: AsRef<str>> Gemma4Geometry<'_, S> {
             kv_shared: self.is_kv_shared_layer(layer),
             kv_source: self.kv_shared_source(layer)?,
             stores_shared_kv: self.stores_shared_kv(layer),
-            mlp_intermediate: self.mlp_intermediate_size(layer),
+            mlp_intermediate: self.mlp_intermediate_size(layer)?,
         })
     }
 

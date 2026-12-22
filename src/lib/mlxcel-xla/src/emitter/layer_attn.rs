@@ -253,11 +253,13 @@ impl Config {
                     donor.kv_source.is_none()
                         && donor.head_dim == row.head_dim
                         && donor.n_kv == row.n_kv
+                        && donor.kind == row.kind
+                        && donor.rope == row.rope
                 });
                 if !compatible {
                     return Err(format!(
                         "layer {li} shares K/V with layer {source}, which is not an earlier \
-                         layer of the same shape that owns its K/V"
+                         layer of the same shape, attention kind and RoPE table that owns its K/V"
                     ));
                 }
                 // The query-only attention of a shared layer is the plain
