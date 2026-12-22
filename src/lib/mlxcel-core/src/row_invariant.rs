@@ -294,23 +294,27 @@ pub fn quantized(layer: &UnifiedLinear, x: &MlxArray) -> Option<UniquePtr<MlxArr
         .ok()
     };
     let shape = crate::array_shape(x);
-    let rows: i32 = shape[..shape.len() - 1].iter().product();
+    // A scalar has no K axis, and a leading row count past `i32` cannot be
+    // sliced; decline both instead of underflowing or overflowing below.
+    let (&width, leading) = shape.split_last()?;
+    let rows = leading
+        .iter()
+        .try_fold(1i32, |rows, &d| rows.checked_mul(d))?;
     if rows <= QUANTIZED_MAX_ROWS {
         return product(x);
     }
-    let width = shape[shape.len() - 1];
     let flat = crate::reshape(x, &[rows, width]);
     let parts = (0..rows)
         .step_by(QUANTIZED_MAX_ROWS as usize)
         .map(|start| {
-            let end = (start + QUANTIZED_MAX_ROWS).min(rows);
+            let end = start.saturating_add(QUANTIZED_MAX_ROWS).min(rows);
             product(&crate::utils::slice_axis(&flat, 0, start, end))
         })
         .collect::<Option<Vec<_>>>()?;
     let refs: Vec<&MlxArray> = parts.iter().map(|part| &**part).collect();
     let y = crate::concatenate_many(&refs, 0);
-    let mut out_shape = shape[..shape.len() - 1].to_vec();
-    out_shape.push(*crate::array_shape(&y).last().expect("rank >= 1"));
+    let mut out_shape = leading.to_vec();
+    out_shape.push(*crate::array_shape(&y).last()?);
     Some(crate::reshape(&y, &out_shape))
 }
 
