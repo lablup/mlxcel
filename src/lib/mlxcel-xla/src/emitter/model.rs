@@ -3526,18 +3526,6 @@ fn post_attn_norm(
     }
 }
 
-/// Emit one layer's attention block for graph kind `layout`, returning both the
-/// shared normed input `hn` (`input_layernorm(x)`, which a parallel-block arch
-/// feeds to the MLP too) and `attn_out` (the o_proj output after any post-attn
-/// norm), WITHOUT the residual add: the caller ([`emit_transformer_layer`]) owns
-/// the residual, so it can combine the attention and MLP outputs sequentially or
-/// in parallel. The op sequence (input norm + bias, q/k/v projection + bias, q/k
-/// norm, RoPE, KV write/read, GQA scores, scale, soft-cap, mask, softmax, context,
-/// o_proj + bias, post-attn norm) is the architecture surface a new dense family
-/// customizes once; `layout` supplies the per-graph-kind ranks, cache indexing, and
-/// dot shapes. For the Llama family this emits the exact op sequence the paths
-/// inlined (the caller's `add(x, attn_out)` lands at the same point), byte-identical.
-#[allow(clippy::too_many_arguments)]
 /// Llama 4's temperature-tuning query scale (#4201) at each of `pos`'s
 /// positions, f32 of `pos`'s shape: `log1p(floor((pos + 1) / floor_scale)) *
 /// attn_scale + 1`. The floor is the i32 quotient (positions are
@@ -3567,6 +3555,18 @@ pub(crate) fn temperature_qscale(
     Some(b.add(&scaled, &onef))
 }
 
+/// Emit one layer's attention block for graph kind `layout`, returning both the
+/// shared normed input `hn` (`input_layernorm(x)`, which a parallel-block arch
+/// feeds to the MLP too) and `attn_out` (the o_proj output after any post-attn
+/// norm), WITHOUT the residual add: the caller ([`emit_transformer_layer`]) owns
+/// the residual, so it can combine the attention and MLP outputs sequentially or
+/// in parallel. The op sequence (input norm + bias, q/k/v projection + bias, q/k
+/// norm, RoPE, KV write/read, GQA scores, scale, soft-cap, mask, softmax, context,
+/// o_proj + bias, post-attn norm) is the architecture surface a new dense family
+/// customizes once; `layout` supplies the per-graph-kind ranks, cache indexing, and
+/// dot shapes. For the Llama family this emits the exact op sequence the paths
+/// inlined (the caller's `add(x, attn_out)` lands at the same point), byte-identical.
+#[allow(clippy::too_many_arguments)]
 fn emit_attention(
     b: &mut Builder,
     c: &Config,
