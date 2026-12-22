@@ -167,7 +167,7 @@ fn cases() -> Vec<(&'static str, ParseTheta)> {
         case!(starcoder2::StarCoder2Config),
         case!(step3p5::Step3p5Config),
         case!(telechat3::ModelArgs),
-        // Families whose own resolver used to let the nested base win.
+        // Families with their own rope_parameters resolver.
         case!(exaone_moe::ModelArgs, |c| Some(f64::from(
             c.get_rope_theta()
         ))),

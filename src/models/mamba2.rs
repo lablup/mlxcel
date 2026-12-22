@@ -105,42 +105,30 @@ fn default_time_step_limit() -> (f32, f32) {
     (0.0, f32::INFINITY)
 }
 
-/// Read `time_step_limit`, whose upper bound a JSON writer may spell as a
-/// string or `null` for infinity.
+/// Read the two bounds of `time_step_limit`. A JSON writer may spell an
+/// infinite upper bound as `null`, as a string (`"Infinity"`) or as the
+/// transformers `__float__` tag; anything else is an error, so a malformed bound
+/// cannot silently become "no clamp".
 ///
 /// Used by: Mamba2, GraniteMoeHybrid.
 pub(super) fn deserialize_time_step_limit<'de, D>(deserializer: D) -> Result<(f32, f32), D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    use serde::de::{SeqAccess, Visitor};
+    use super::nemotron_h::time_step_limit_element as element;
+    use serde::de::Error;
+    use serde_json::Value;
 
-    struct TimeStepLimitVisitor;
-
-    impl<'de> Visitor<'de> for TimeStepLimitVisitor {
-        type Value = (f32, f32);
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-            formatter.write_str("a tuple of two numbers")
-        }
-
-        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-        where
-            A: SeqAccess<'de>,
-        {
-            let first: f32 = seq.next_element()?.unwrap_or(0.0);
-            let second: f32 = seq
-                .next_element::<serde_json::Value>()?
-                .map(|v| match v {
-                    serde_json::Value::Number(n) => n.as_f64().unwrap_or(f64::INFINITY) as f32,
-                    _ => f32::INFINITY,
-                })
-                .unwrap_or(f32::INFINITY);
-            Ok((first, second))
-        }
-    }
-
-    deserializer.deserialize_seq(TimeStepLimitVisitor)
+    let [first, second] = <[Value; 2]>::deserialize(deserializer)?;
+    let second = match second {
+        Value::Null => Ok(f32::INFINITY),
+        Value::String(text) => element(&serde_json::json!({ "__float__": text })),
+        other => element(&other),
+    };
+    Ok((
+        element(&first).map_err(D::Error::custom)?,
+        second.map_err(D::Error::custom)?,
+    ))
 }
 
 fn deserialize_time_step_rank<'de, D>(deserializer: D) -> Result<usize, D::Error>

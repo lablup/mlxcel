@@ -392,12 +392,23 @@ fn nested_rope_theta_wins_over_the_flat_one() {
             "falcon_h1",
             include_str!("../../assets/falcon_h1/config.json"),
         ),
+        (
+            "granitemoehybrid",
+            include_str!("../../assets/granitemoehybrid-tiny/config.json"),
+        ),
+        (
+            "recurrent_gemma",
+            include_str!("../../assets/recurrent_gemma/config.json"),
+        ),
+        ("olmo", include_str!("../../assets/olmo/config.json")),
     ] {
         let mut v: serde_json::Value = serde_json::from_str(json).unwrap();
         v["rope_theta"] = serde_json::json!(500000.0);
         assert_eq!(parse(&v.to_string()).rope_theta, 500000.0, "{name} flat");
         v["rope_parameters"] = serde_json::json!({"rope_theta": 123456.0, "rope_type": "default"});
         assert_eq!(parse(&v.to_string()).rope_theta, 123456.0, "{name} both");
+        v.as_object_mut().unwrap().remove("rope_theta");
+        assert_eq!(parse(&v.to_string()).rope_theta, 123456.0, "{name} nested");
     }
     // Qwen3.5 (the Qwen3-Next reader) nests its own base and rotary fraction.
     let mut v: serde_json::Value = serde_json::from_str(QWEN35).unwrap();

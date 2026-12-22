@@ -1519,17 +1519,17 @@ impl Config {
         // flat `rope_theta` / `partial_rotary_factor` / `rope_scaling` /
         // `rope_local_base_freq` keys with the lift the MLX configs use (#4195).
         // The nested values win over flat ones (#4245). Only the dense reader
-        // below sees the lifted copy; the family readers above parse their own
+        // below sees this copy; the family readers above lift or parse their own
         // blocks.
         let lifted = {
-            // A family with its own field names (OLMo) is rewritten into the
-            // Hugging Face Llama names first.
-            let mut lifted = match family.and_then(|f| f.canonicalize) {
-                Some(canonicalize) => canonicalize(&v)?,
-                None => v.clone(),
-            };
+            let mut lifted = v.clone();
             mlxcel_core::rope_parameters::lift_rope_parameters(&mut lifted);
-            lifted
+            // A family with its own field names (OLMo) is then rewritten into
+            // the Hugging Face Llama names, which keep only the flat base.
+            match family.and_then(|f| f.canonicalize) {
+                Some(canonicalize) => canonicalize(&lifted)?,
+                None => lifted,
+            }
         };
         let v = &lifted;
         let u = |k: &str| -> Result<usize, String> {

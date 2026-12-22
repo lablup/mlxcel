@@ -60,11 +60,12 @@ const LLAMA4_KV_SNAPSHOT_NAMES: KvSnapshotNames =
     KvSnapshotNames::new("Llama 4", "standard", "rotating");
 
 /// Cache enum for Llama4's iGQA (Interleaved GQA) pattern
-/// MoE layers use ChunkedKVCache, dense layers use regular KVCache
+/// RoPE layers use ChunkedKVCache, NoPE layers use regular KVCache, unless the
+/// config's `layer_types` says otherwise (see `TransformerBlock::chunked`).
 pub enum Llama4Cache {
-    /// Chunked cache for MoE layers (every non-4th layer)
+    /// Cache of a chunked-attention layer (by default the RoPE layers)
     Chunked(ChunkedKVCache),
-    /// Regular cache for dense layers (every 4th layer: 3, 7, 11, ...)
+    /// Cache of a full-attention layer (by default every 4th: 3, 7, 11, ...)
     Regular(KVCache),
 }
 
@@ -727,7 +728,7 @@ impl CxxAttention {
             k = mlxcel_core::fast_rms_norm(&k, &norm_weight, self.qk_norm_eps);
         }
 
-        // Temperature tuning for dense layers (no RoPE)
+        // Temperature tuning for NoPE layers
         if self.attn_temperature_tuning != 0 && !self.use_rope {
             let q_dtype = mlxcel_core::array_dtype(&q);
             let positions =
@@ -1935,8 +1936,8 @@ impl LanguageModel for Llama4Wrapper {
         self.kv_cache_layer_modes.clone_modes()
     }
 
-    /// Chunked (MoE) layers keep FP16 `ChunkedKVCache`s whatever the table
-    /// says; only the dense layers store the injected mode (issue #2790).
+    /// Chunked layers keep FP16 `ChunkedKVCache`s whatever the table says; only
+    /// the full-attention layers store the injected mode (issue #2790).
     /// Derived from the same table the pool allocates from.
     fn kv_cache_storage_modes(&self) -> Option<Vec<Option<KVCacheMode>>> {
         self.kv_cache_layer_modes
@@ -1947,7 +1948,7 @@ impl LanguageModel for Llama4Wrapper {
         self.model.layers.len()
     }
 
-    /// Chunked attention on non-4th layers, full attention on every 4th layer
+    /// Chunked or full attention per layer, from the config's schedule
     /// (issue #3326). The default `sequence_state_layout()` reads this and
     /// answers scheduler-owned.
     fn layer_state_kinds(&self) -> Option<Vec<LayerStateKind>> {

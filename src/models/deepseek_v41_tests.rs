@@ -147,6 +147,26 @@ fn the_nested_text_config_is_merged_before_validation() {
     assert_eq!(normalized.compress_ratios[39], 1);
 }
 
+/// A `rope_parameters` block under `text_config` is lifted too, and its bases
+/// win over flat ones (issue #4245).
+#[test]
+fn nested_text_config_rope_parameters_are_lifted() {
+    let args: ModelArgs = serde_json::from_value(json!({
+        "model_type": "deepseek_v41",
+        "text_config": {
+            "rope_theta": 500000.0,
+            "rope_parameters": {
+                "main": {"rope_type": "default", "rope_theta": 20000.0},
+                "compress": {"rope_type": "yarn", "rope_theta": 80000.0, "factor": 16.0}
+            }
+        }
+    }))
+    .expect("parse");
+    assert_eq!(args.rope_theta, 20000.0);
+    assert_eq!(args.compress_rope_theta, 80000.0);
+    assert_eq!(args.rope_scaling.and_then(|s| s.factor), Some(16.0));
+}
+
 #[test]
 fn an_mtp_tail_in_compress_ratios_is_truncated() {
     let args = ModelArgs {

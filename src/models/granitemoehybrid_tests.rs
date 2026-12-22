@@ -192,10 +192,28 @@ fn granite_hybrid_declared_time_step_limit_is_read() {
     for (declared, want) in [
         (serde_json::json!([0.001, 100.0]), (0.001, 100.0)),
         (serde_json::json!([0.0, "Infinity"]), (0.0, f32::INFINITY)),
+        (serde_json::json!([0.0, null]), (0.0, f32::INFINITY)),
+        (
+            serde_json::json!([0.0, {"__float__": "Infinity"}]),
+            (0.0, f32::INFINITY),
+        ),
+        (serde_json::json!([0.0, "1e38"]), (0.0, 1e38)),
     ] {
         config["time_step_limit"] = declared;
         let args: ModelArgs = serde_json::from_value(config.clone()).expect("parse config");
         assert_eq!(args.time_step_limit, want);
+    }
+    for malformed in [
+        serde_json::json!([]),
+        serde_json::json!([0.1]),
+        serde_json::json!([0.0, 1.0, 2.0]),
+        serde_json::json!([0.0, "fast"]),
+        serde_json::json!([null, 100.0]),
+        serde_json::json!([0.0, true]),
+    ] {
+        config["time_step_limit"] = malformed.clone();
+        let parsed: Result<ModelArgs, _> = serde_json::from_value(config.clone());
+        assert!(parsed.is_err(), "{malformed} must be refused");
     }
 }
 

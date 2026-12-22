@@ -53,10 +53,21 @@ fn legacy_rope_scaling_keeps_the_flat_base() {
     });
     lift_rope_parameters(&mut config);
     assert_eq!(config["rope_theta"], 500000.0);
+    assert_eq!(
+        config["rope_scaling"],
+        json!({"type": "linear", "factor": 2.0})
+    );
 
     config["rope_scaling"] = json!({});
+    config["rope_parameters"] = json!({
+        "rope_theta": 123456.0, "rope_type": "linear", "factor": 4.0
+    });
     lift_rope_parameters(&mut config);
     assert_eq!(config["rope_theta"], 123456.0);
+    assert_eq!(
+        config["rope_scaling"],
+        json!({"type": "linear", "factor": 4.0})
+    );
 
     let mut per_layer = json!({
         "rope_theta": 500000.0,

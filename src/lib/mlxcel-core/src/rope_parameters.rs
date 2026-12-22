@@ -38,7 +38,7 @@ use serde_json::{Map, Value};
 /// `rope_parameters` as a whole there, so a flat base or factor stays when both
 /// are present, and a nested one only fills a missing flat key.
 ///
-/// `rope_scaling` is filled (unless the config already has a non-null one)
+/// `rope_scaling` is filled (unless the config already has a non-empty one)
 /// when the block names a non-default scheme or carries keys beyond the base
 /// and the scheme name, such as the MRoPE `mrope_section` that transformers 4
 /// kept in `rope_scaling` and transformers 5 moved here. It is the block
@@ -105,7 +105,9 @@ pub fn lift_rope_parameters(config: &mut Value) {
         );
     }
 
-    if obj.get("rope_scaling").is_some_and(|v| !v.is_null()) {
+    // An empty `rope_scaling` counts as absent, as it does for the base above.
+    let empty = |v: &Value| v.is_null() || v.as_object().is_some_and(Map::is_empty);
+    if obj.get("rope_scaling").is_some_and(|v| !empty(v)) {
         return;
     }
     if let Some(scaling) = scaling_block(main).or_else(|| compress.and_then(scaling_block)) {
