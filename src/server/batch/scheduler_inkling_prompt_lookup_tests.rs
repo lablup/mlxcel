@@ -132,13 +132,17 @@ fn inkling_prompt_lookup_rows_emit_the_plain_tokens() {
         );
     }
 
-    // Side by side in one batch, within the verify batch limit.
-    let mut sched = scheduler(true);
-    let _a = enqueue(&mut sched, &prompts[0], MAX_TOKENS);
-    let _b = enqueue(&mut sched, &prompts[1], MAX_TOKENS);
-    let done = drain(&mut sched);
-    for (prompt, want) in prompts.iter().zip(&plain) {
-        assert_eq!(&tokens_of(&done, prompt), want, "batched row {prompt:?}");
+    // Side by side in one batch, within the verify batch limit. A batch
+    // step and a one-row step do not agree bit for bit without the row
+    // kernel, so this half also needs the Metal matvec kernel.
+    if mlxcel_core::row_invariant::available() {
+        let mut sched = scheduler(true);
+        let _a = enqueue(&mut sched, &prompts[0], MAX_TOKENS);
+        let _b = enqueue(&mut sched, &prompts[1], MAX_TOKENS);
+        let done = drain(&mut sched);
+        for (prompt, want) in prompts.iter().zip(&plain) {
+            assert_eq!(&tokens_of(&done, prompt), want, "batched row {prompt:?}");
+        }
     }
 }
 

@@ -722,10 +722,7 @@ fn checkpoint_cross_check_bounds_every_ssm_dim() {
     }
     write(&huge);
     let quantized = Config {
-        quantization: Some(QuantConfig {
-            bits: 4,
-            group_size: 16,
-        }),
+        quantization: Some(QuantConfig::affine(4, 16)),
         ..c.clone()
     };
     let error = quantized

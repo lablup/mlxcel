@@ -1301,7 +1301,8 @@ impl Plamo2Model {
 // Depthwise conv weight orientation only. PyTorch stores `conv1d.weight` as
 // `[channels, 1, d_conv]`; MLX/mlxcel wants `[channels, d_conv, 1]`. The
 // `plamo-2-1b` checkpoint is already MLX-layout (`shape[-1] == 1`), so this is a
-// no-op there but keeps raw HF exports loadable.
+// no-op there but keeps raw HF exports loadable. The orientation comes from the
+// shared shape rule the OpenXLA checkpoint check reads too (#4191).
 fn sanitize_weights(mut weights: WeightMap) -> WeightMap {
     let conv_keys: Vec<String> = weights
         .keys()
@@ -1311,7 +1312,15 @@ fn sanitize_weights(mut weights: WeightMap) -> WeightMap {
     for k in conv_keys {
         if let Some(v) = weights.get(&k) {
             let shape = mlxcel_core::array_shape(v);
-            if shape.len() >= 3 && shape[shape.len() - 1] != 1 {
+            let dims: Vec<usize> = shape.iter().map(|&d| d.max(0) as usize).collect();
+            let torch = match mlxcel_model_spec::layout::depthwise_conv_orientation(&dims) {
+                Some(orientation) => {
+                    orientation == mlxcel_model_spec::layout::ConvOrientation::Torch
+                }
+                // Not a rank-3 depthwise shape: keep the historical rule.
+                None => shape.len() >= 3 && shape[shape.len() - 1] != 1,
+            };
+            if torch {
                 let transposed = mlxcel_core::swap_axes(v, -1, -2);
                 weights.insert(k, transposed);
             }

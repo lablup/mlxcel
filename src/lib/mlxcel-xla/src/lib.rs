@@ -52,6 +52,9 @@ use mlxcel_core::session::{InferenceSession, PreparedPrefill, SessionCapabilitie
 // Owner-private locations for the compiled-artifact caches (#3248).
 #[cfg_attr(not(feature = "iree"), allow(dead_code))]
 mod cache_dir;
+mod checkpoint_root;
+#[cfg(feature = "iree")]
+mod checkpoint_shards;
 mod context;
 #[cfg(any(feature = "diagnostics", test))]
 mod diagnostic_flags;
@@ -110,6 +113,12 @@ mod shard_path;
 pub use mlxcel_model_spec::config_defaults::{
     apply_llava_text_config_defaults, is_llava_text_defaults_wrapper, llava_text_field_missing,
 };
+#[cfg(all(test, xla_iree_cuda_ptx))]
+mod iree_compile_check;
+// Qualified Qwen-VL vision capacities, readable without the IREE runtime (#4192).
+#[cfg_attr(not(feature = "iree"), allow(dead_code))]
+mod vision_capacity;
+pub use vision_capacity::{QWEN2_VL_MAX_IMAGE_PATCHES, QWEN3_VL_MAX_IMAGE_PATCHES};
 #[cfg_attr(not(feature = "iree"), allow(dead_code))]
 mod native_qmv;
 #[cfg(feature = "iree")]
@@ -172,6 +181,12 @@ mod sampler;
 #[cfg(any(feature = "iree", test))]
 #[cfg_attr(not(feature = "iree"), allow(dead_code))]
 mod weights;
+
+// Load-time MXFP4 / NVFP4 dequantization beside the affine decoder in
+// `weights` (issue #4193).
+#[cfg(any(feature = "iree", test))]
+#[cfg_attr(not(feature = "iree"), allow(dead_code))]
+mod weights_block_float;
 
 // Per-architecture checkpoint tensor naming (#449 M3 Stage 2d; generalized in
 // #499). Pure Rust; present under `iree` (the loader orders weights with it) and

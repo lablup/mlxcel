@@ -61,7 +61,17 @@ fn tensor_bytes(dtype: &str, shape: &[usize]) -> Option<u64> {
 /// requires. Without this a header alone could declare shapes far larger than
 /// the file, and the cross-check would bound nothing: a few-KB checkpoint
 /// would pass with any dims its `config.json` asks for.
-fn header_shapes(path: &Path) -> Result<HashMap<String, Vec<usize>>, String> {
+pub(super) fn header_shapes(path: &Path) -> Result<HashMap<String, Vec<usize>>, String> {
+    Ok(header_tensors(path)?
+        .into_iter()
+        .map(|(name, (_, shape))| (name, shape))
+        .collect())
+}
+
+/// [`header_shapes`] with each tensor's safetensors dtype name, for the
+/// quantization check that resolves every packed tensor from its header
+/// (issue #4193).
+pub(super) fn header_tensors(path: &Path) -> Result<HashMap<String, (String, Vec<usize>)>, String> {
     let mut file =
         std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let file_len = file
@@ -132,7 +142,7 @@ fn header_shapes(path: &Path) -> Result<HashMap<String, Vec<usize>>, String> {
                 path.display()
             ));
         }
-        shapes.insert(name.clone(), shape);
+        shapes.insert(name.clone(), (dtype.to_string(), shape));
     }
     Ok(shapes)
 }
@@ -140,7 +150,7 @@ fn header_shapes(path: &Path) -> Result<HashMap<String, Vec<usize>>, String> {
 /// The checkpoint files of `model_dir`: the single `model.safetensors`, or the
 /// shards an index names, each a plain file name inside `model_dir`
 /// ([`index_shard_path`], the loader's rule).
-fn checkpoint_files(model_dir: &Path) -> Result<Vec<PathBuf>, String> {
+pub(super) fn checkpoint_files(model_dir: &Path) -> Result<Vec<PathBuf>, String> {
     let single = model_dir.join("model.safetensors");
     if single.is_file() {
         return Ok(vec![single]);
@@ -174,7 +184,12 @@ fn checkpoint_files(model_dir: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 /// Whether `shape` is a `[out, in]` projection, plain or MLX affine-packed.
-fn is_projection(shape: &[usize], out: usize, in_: usize, quant: Option<QuantConfig>) -> bool {
+pub(super) fn is_projection(
+    shape: &[usize],
+    out: usize,
+    in_: usize,
+    quant: Option<&QuantConfig>,
+) -> bool {
     match shape {
         [o, i] if *o == out && *i == in_ => true,
         // `i` comes from an untrusted header, so its packed width is checked too.
@@ -192,12 +207,12 @@ fn is_projection(shape: &[usize], out: usize, in_: usize, quant: Option<QuantCon
 /// Whether a rank-2 or stacked rank-3 projection is stored in MLX affine-packed
 /// form. The leading dimensions are empty for `[out, in]` and `[experts]` for
 /// `[experts, out, in]`.
-fn is_packed_projection(
+pub(super) fn is_packed_projection(
     shape: &[usize],
     leading: &[usize],
     out: usize,
     in_: usize,
-    quant: Option<QuantConfig>,
+    quant: Option<&QuantConfig>,
 ) -> bool {
     let Some(q) = quant.filter(|q| q.bits > 0) else {
         return false;
@@ -217,13 +232,13 @@ fn is_packed_projection(
 /// consumes both companions and dequantizes the whole rank-2 or rank-3 tensor,
 /// so accepting only the packed base shape would still defer a malformed expert
 /// bank until runtime.
-fn validate_affine_metadata(
+pub(super) fn validate_affine_metadata(
     shapes: &HashMap<String, Vec<usize>>,
     name: &str,
     leading: &[usize],
     out: usize,
     in_: usize,
-    quant: QuantConfig,
+    quant: &QuantConfig,
 ) -> Result<(), String> {
     if quant.group_size == 0 || !in_.is_multiple_of(quant.group_size) {
         return Err(format!(
@@ -298,6 +313,15 @@ impl Config {
             }
             return super::kimi_linear_config::validate_checkpoint(self, &shapes).map(|()| None);
         }
+        // An LFM2 short-conv hybrid checks its conv mixers, whose kernel sizes
+        // the threaded state (issue #4200).
+        if self.short_conv.is_some() && self.has_recurrent_state() {
+            let mut shapes = HashMap::new();
+            for file in checkpoint_files(model_dir)? {
+                shapes.extend(header_shapes(&file)?);
+            }
+            return super::short_conv_checkpoint::validate_checkpoint(self, &shapes).map(|()| None);
+        }
         // A GatedDeltaNet hybrid (Qwen3-Next / Qwen3.5) has its own tensor
         // contract (issue #3353).
         if self.delta.is_some() && self.has_recurrent_state() {
@@ -309,7 +333,10 @@ impl Config {
         let scheme_matches_kind = match ssm.kind {
             SsmKind::Mamba2 => matches!(
                 self.weight_scheme,
-                WeightScheme::Mamba2 | WeightScheme::NemotronH | WeightScheme::FalconH1
+                WeightScheme::Mamba2
+                    | WeightScheme::NemotronH
+                    | WeightScheme::FalconH1
+                    | WeightScheme::GraniteMoeHybrid
             ),
             SsmKind::Mamba1 { .. } => matches!(
                 self.weight_scheme,
@@ -330,7 +357,7 @@ impl Config {
         if self.weight_scheme == WeightScheme::Plamo2 {
             return super::plamo2_config::validate_checkpoint(self, &shapes).map(|()| None);
         }
-        let quant = self.quantization;
+        let quant = self.quantization.as_ref();
         let (h, di, cd) = (self.hidden, ssm.d_inner(), ssm.conv_dim);
         let k = ssm.conv_kernel;
         let shape = |name: &str| -> Result<&Vec<usize>, String> {
@@ -348,8 +375,24 @@ impl Config {
                 ))
             }
         };
+        // A mixed-bit export packs some modules (an MoE router) at their own
+        // width (issue #4200), so each projection is checked at the spec
+        // config.json declares for its module.
+        let module_quant = |name: &str| -> Option<QuantConfig> {
+            let q = quant?;
+            match name
+                .strip_suffix(".weight")
+                .map(|m| q.plan().declared_for(m))
+            {
+                Some(Ok(Some(spec))) => Some(QuantConfig::affine(spec.bits, spec.group_size)),
+                Some(Ok(None)) => None,
+                _ => Some(q.clone()),
+            }
+        };
         let proj = |name: &str, out: usize, in_: usize| -> Result<(), String> {
             let got = shape(name)?;
+            let quant = module_quant(name);
+            let quant = quant.as_ref();
             let packed = is_packed_projection(got, &[], out, in_, quant);
             expect(
                 name,
@@ -395,7 +438,11 @@ impl Config {
         }
         let names = crate::weight_names::scheme_names(self.weight_scheme);
         let jamba = self.weight_scheme == WeightScheme::Jamba;
-        let named_blocks = self.falcon_h1.is_some() || jamba;
+        // GraniteMoeHybrid (issue #4200) names its blocks like Jamba and also
+        // ends every block, Mamba2 or attention, in a dense or MoE FFN.
+        let granite = self.weight_scheme == WeightScheme::GraniteMoeHybrid;
+        let every_block_ffn = jamba || granite;
+        let named_blocks = self.falcon_h1.is_some() || every_block_ffn;
         let mut falcon_convs: Vec<(String, Vec<usize>)> = Vec::new();
         proj(names.embed, self.vocab, h)?;
         vector(names.final_norm, h)?;
@@ -426,18 +473,19 @@ impl Config {
             }
             // Falcon-H1 and Jamba blocks normalize again before their FFN; a
             // Jamba MoE FFN is checked by the expert branch below.
-            if named_blocks && (attention || jamba) {
-                vector(&format!("{p}pre_ff_layernorm.weight"), h)?;
+            if named_blocks && (attention || every_block_ffn) {
+                vector(&format!("{p}{}", names.post_attention_layernorm), h)?;
             }
-            if named_blocks && (attention || jamba) && !self.is_moe_layer(li) {
+            if named_blocks && (attention || every_block_ffn) && !self.is_moe_layer(li) {
                 for (name, out, input) in [
-                    ("gate_proj", self.inter, h),
-                    ("up_proj", self.inter, h),
-                    ("down_proj", h, self.inter),
+                    (names.gate, self.inter, h),
+                    (names.up, self.inter, h),
+                    (names.down, h, self.inter),
                 ] {
-                    proj(&format!("{p}feed_forward.{name}.weight"), out, input)?;
+                    proj(&format!("{p}{name}"), out, input)?;
                     if self.mlp_bias {
-                        vector(&format!("{p}feed_forward.{name}.bias"), out)?;
+                        let bias = name.replace(".weight", ".bias");
+                        vector(&format!("{p}{bias}"), out)?;
                     }
                 }
             }
@@ -447,7 +495,10 @@ impl Config {
                     .as_ref()
                     .ok_or("a Nemotron-H E block has no MoE configuration")?;
                 let mp = format!("{p}{}.", moe.weight_prefix);
-                let router = crate::weight_names::moe_router_stem(self.weight_scheme);
+                let router = moe
+                    .names
+                    .router
+                    .unwrap_or_else(|| crate::weight_names::moe_router_stem(self.weight_scheme));
                 proj(&format!("{mp}{router}.weight"), moe.n_experts, h)?;
                 if matches!(
                     moe.scoring,
@@ -456,10 +507,10 @@ impl Config {
                         ..
                     }
                 ) {
-                    vector(&format!("{mp}gate.e_score_correction_bias"), moe.n_experts)?;
+                    vector(&format!("{mp}{}", moe.names.correction_bias), moe.n_experts)?;
                 }
                 match moe.expert_act {
-                    ExpertAct::SwiGlu => {
+                    ExpertAct::SwiGlu | ExpertAct::ClampedSwiGlu { .. } | ExpertAct::GeGlu => {
                         for projection in ["gate_proj", "up_proj"] {
                             stacked_proj(
                                 &format!("{mp}switch_mlp.{projection}.weight"),
@@ -490,13 +541,24 @@ impl Config {
                         )?;
                     }
                 }
-                if let Some(shared) = moe.shared {
+                if let (
+                    Some(shared),
+                    super::moe_families::SharedExpertLayout::LayerFusedGateUp { gate_up, down },
+                ) = (moe.shared, moe.names.shared_layout)
+                {
+                    let fused = shared
+                        .intermediate
+                        .checked_mul(2)
+                        .ok_or("the fused shared expert width overflows")?;
+                    proj(&format!("{p}{gate_up}.weight"), fused, h)?;
+                    proj(&format!("{p}{down}.weight"), h, shared.intermediate)?;
+                } else if let Some(shared) = moe.shared {
                     let stem = if moe.expert_act == ExpertAct::Relu2 {
                         "shared_experts"
                     } else {
                         "shared_expert"
                     };
-                    if moe.expert_act == ExpertAct::SwiGlu {
+                    if moe.expert_act.has_gate() {
                         proj(
                             &format!("{mp}{stem}.gate_proj.weight"),
                             shared.intermediate,
@@ -517,12 +579,12 @@ impl Config {
                         proj(&format!("{mp}shared_expert_gate.weight"), 1, h)?;
                     }
                 }
-                if !jamba {
+                if !every_block_ffn {
                     continue;
                 }
             }
-            // A Jamba attention block has no recurrent mixer.
-            if jamba && attention {
+            // A Jamba / GraniteMoeHybrid attention block has no recurrent mixer.
+            if every_block_ffn && attention {
                 continue;
             }
             if self.layer_mixer(li) == super::config::MixerKind::None {
@@ -545,7 +607,7 @@ impl Config {
             // torch `[C, 1, K]`, or the MLX conversion's `[C, K, 1]` (same bytes).
             let conv = format!("{m}conv1d.weight");
             let conv_shape = shape(&conv)?.as_slice();
-            let ok = conv_shape == [cd, 1, k] || conv_shape == [cd, k, 1];
+            let ok = mlxcel_model_spec::layout::is_depthwise_conv_shape(conv_shape, cd, k);
             expect(&conv, ok, format!("[{cd}, 1, {k}]"))?;
             // The bytes agree, but the muP contract does not: Falcon-H1 reads
             // the orientation below to tell which factors are folded (#3806).
@@ -635,14 +697,19 @@ impl Config {
             shapes.extend(header_shapes(&file)?);
         }
         let scheme = crate::weight_names::scheme_names(self.weight_scheme);
+        // The checkpoint may nest the language model under another root
+        // (`language_model.model.*`, #4191); resolve it once from the headers.
+        let root = crate::checkpoint_root::CheckpointRoot::resolve(self.weight_scheme, &|name| {
+            shapes.contains_key(name)
+        })?;
         let li = (0..self.n_layers)
             .find(|&i| self.layer_mixer(i) == super::recurrent_config::MixerKind::GatedDelta)
             .ok_or("a delta config declares no linear_attention layer")?;
-        let p = format!("{}{li}.", scheme.layer_stem);
+        let p = root.name(&format!("{}{li}.", scheme.layer_stem));
         let m = format!("{p}linear_attn.");
         let h = self.hidden;
         let (key_dim, value_dim, conv_dim) = (delta.key_dim(), delta.value_dim(), delta.conv_dim());
-        let quant = self.quantization;
+        let quant = self.quantization.as_ref();
         let shape = |name: &str| -> Result<&Vec<usize>, String> {
             shapes
                 .get(name)
@@ -679,11 +746,20 @@ impl Config {
             proj(format!("{m}in_proj_b.weight"), delta.n_v_heads, h)?;
             proj(format!("{m}in_proj_a.weight"), delta.n_v_heads, h)?;
         }
+        // torch `[C, 1, K]` or the MLX conversion's `[C, K, 1]` (same bytes,
+        // #4191); the upload reshapes the MLX one to the graph's layout.
         let conv_name = format!("{m}conv1d.weight");
         expect(
             &conv_name,
-            shape(&conv_name)?.as_slice() == [conv_dim, 1, delta.conv_kernel],
-            format!("[{conv_dim}, 1, {}]", delta.conv_kernel),
+            mlxcel_model_spec::layout::is_depthwise_conv_shape(
+                shape(&conv_name)?,
+                conv_dim,
+                delta.conv_kernel,
+            ),
+            format!(
+                "[{conv_dim}, 1, {k}] or [{conv_dim}, {k}, 1]",
+                k = delta.conv_kernel
+            ),
         )?;
         for (name, len) in [
             (format!("{m}dt_bias"), delta.n_v_heads),
@@ -711,7 +787,7 @@ impl Config {
         }
         // A full-attention layer's projections (the q gate doubles `q_proj`).
         if let Some(ai) = (0..self.n_layers).find(|&i| self.layer_mixer(i).has_attention()) {
-            let ap = format!("{}{ai}.", scheme.layer_stem);
+            let ap = root.name(&format!("{}{ai}.", scheme.layer_stem));
             let d = self.head_dim;
             let q_width = if self.q_gate {
                 2 * self.n_q * d
@@ -731,6 +807,35 @@ impl Config {
     }
 }
 
+/// Read a gated-delta (Qwen3-Next / Qwen3.5) checkpoint's norm convention
+/// (#4191). The raw Hugging Face export stores every RMSNorm weight as an
+/// offset from one, applied as `(1 + w)`; an mlx-lm / mlx-vlm conversion has
+/// already added the one, so its norms are plain `w`. The conversion moves the
+/// conv1d out of the PyTorch layout in the same pass, which is the signal the
+/// MLX sanitize reads (`mlxcel_model_spec::layout::is_raw_conv1d_layout`).
+pub(crate) fn adopt_delta_norm_layout(config: &mut Config, model_dir: &Path) -> Result<(), String> {
+    if config.delta.is_none() || !config.norm_one_plus {
+        return Ok(());
+    }
+    let mut raw = false;
+    let mut convs = 0usize;
+    for file in checkpoint_files(model_dir)? {
+        for (name, shape) in header_shapes(&file)? {
+            if name.ends_with("linear_attn.conv1d.weight") {
+                convs += 1;
+                raw |= mlxcel_model_spec::layout::is_raw_conv1d_layout(&shape);
+            }
+        }
+    }
+    if convs > 0 && !raw {
+        config.norm_one_plus = false;
+        if let Some(qk) = config.qk_norm.as_mut() {
+            qk.one_plus = false;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -739,12 +844,12 @@ mod tests {
     /// wrapping math `(2^59 + 2) * 32` equals `16 * 4` (hidden 16 at 4 bits).
     #[test]
     fn projection_packed_width_does_not_wrap() {
-        let q = Some(QuantConfig {
-            bits: 4,
-            group_size: 16,
-        });
-        assert!(is_projection(&[8, 2], 8, 16, q), "16 * 4 / 32 = 2 words");
-        assert!(!is_projection(&[8, (1usize << 59) + 2], 8, 16, q));
+        let q = Some(QuantConfig::affine(4, 16));
+        assert!(
+            is_projection(&[8, 2], 8, 16, q.as_ref()),
+            "16 * 4 / 32 = 2 words"
+        );
+        assert!(!is_projection(&[8, (1usize << 59) + 2], 8, 16, q.as_ref()));
     }
 
     #[test]
@@ -759,10 +864,7 @@ mod tests {
 
     #[test]
     fn stacked_affine_projection_requires_exact_companion_shapes() {
-        let quant = QuantConfig {
-            bits: 4,
-            group_size: 8,
-        };
+        let quant = QuantConfig::affine(4, 8);
         let name = "backbone.layers.2.mixer.switch_mlp.fc1.weight";
         let stem = name.strip_suffix(".weight").unwrap();
         let mut shapes = HashMap::from([
@@ -775,12 +877,12 @@ mod tests {
             &[8],
             12,
             16,
-            Some(quant)
+            Some(&quant)
         ));
-        validate_affine_metadata(&shapes, name, &[8], 12, 16, quant).unwrap();
+        validate_affine_metadata(&shapes, name, &[8], 12, 16, &quant).unwrap();
 
         shapes.insert(format!("{stem}.scales"), vec![8, 12, 1]);
-        let error = validate_affine_metadata(&shapes, name, &[8], 12, 16, quant).unwrap_err();
+        let error = validate_affine_metadata(&shapes, name, &[8], 12, 16, &quant).unwrap_err();
         assert!(error.contains("scales") && error.contains("[8, 12, 2]"));
     }
 }

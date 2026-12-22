@@ -792,7 +792,8 @@ impl LanguageModel for Gemma2Model {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        vec![1, 107] // Gemma2 EOS tokens: <eos> (1) and <end_of_turn> (107)
+        // The family stop table lives in the shared spec crate (#4190).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("gemma2")
     }
 
     fn forward_batched(

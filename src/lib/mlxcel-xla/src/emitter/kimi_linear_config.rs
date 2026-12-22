@@ -154,8 +154,12 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
     if bool_or("mla_use_nope", false)? {
         return Err("kimi_linear mla_use_nope = true is not supported".to_string());
     }
+    // Kimi-Linear projects q directly and ships the split `embed_q` /
+    // `unembed_out` expansion (its own `kimi::take_layer_weights` declares it).
     let mla = has_attention.then_some(MlaConfig {
-        q_lora_rank: 0,
+        q_lora_rank: None,
+        kv_layout: mlxcel_model_spec::mla::KvLayout::Split,
+        fixed_latent_eps: false,
         kv_lora_rank,
         qk_nope_head_dim: qk_nope,
         qk_rope_head_dim: qk_rope,
@@ -237,6 +241,9 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
             first_k_dense,
             layer_mask: Some(layer_mask),
             weight_prefix: "mlp",
+            names: crate::emitter::moe_families::MoeTensorNames::SWITCH_MLP,
+            expert_bias: false,
+            parallel_dense: false,
         })
     } else {
         None

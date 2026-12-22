@@ -388,6 +388,7 @@ test.describe('Models row activation', () => {
     // Escape closes the dialog and hands focus back to the Inspect button that opened it.
     await page.keyboard.press('Escape');
     await expect(inspectButton(page, catalog[1])).toBeFocused();
+    await expect(inspector(page)).toHaveCount(0);
     for (let step = 0; step < 3; step += 1) await page.keyboard.press('Tab');
     await expect(inspectButton(page, catalog[2])).toBeFocused();
     expect((await outline(2)).style).not.toBe('none');

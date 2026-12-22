@@ -787,8 +787,8 @@ impl LanguageModel for GemmaModel {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        // Gemma EOS token
-        vec![1, 107] // <eos>, <end_of_turn>
+        // The family stop table lives in the shared spec crate (#4190).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("gemma")
     }
 
     fn supports_maskless_padded_prefill(&self) -> bool {

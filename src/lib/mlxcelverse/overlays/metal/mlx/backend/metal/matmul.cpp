@@ -9,7 +9,11 @@
 // GEMV at batched decode shapes on M1 Ultra, so a two-row decode step cost
 // more than two one-row steps. That was measured before ml-explore/mlx#4961
 // gave few-row products a 32x32 steel tile; this branch runs first, so rows up
-// to the cap never reach that tile. This runs those few
+// to the cap never reach that tile. Re-measured on M1 Pro against that tile
+// (#3774): the batched GEMV wins only at two rows (B=2 53.2 vs 44.8 tok/s),
+// while from three rows the steel tile is faster (B=4 53.5 vs 136.7 tok/s; the
+// probe has 3-row f16/bf16 qkv/up/down shapes at 0.43-0.76 ms GEMV against
+// 0.32-0.49 ms tile). The default cap is therefore 2. This runs those few
 // rows through the existing GEMV kernel as a batch: one dispatch, grid depth M,
 // the vector stride set to a row and the matrix stride to 0. `gemv_axbpy`
 // takes a `tile_batch` that this branch sets to 1, so the transposed-matrix
@@ -1433,7 +1437,7 @@ inline void gemv(
       /* int tile_batch = */ tile_batch);
 }
 
-constexpr int kDenseGemvDefaultRows = 6;
+constexpr int kDenseGemvDefaultRows = 2;
 
 inline int dense_gemv_row_limit() {
   static const int limit = [] {
