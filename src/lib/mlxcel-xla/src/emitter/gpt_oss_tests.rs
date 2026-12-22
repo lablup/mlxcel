@@ -130,6 +130,7 @@ fn gpt_oss_refuses_what_the_primitives_do_not_compute() {
         ),
         (with("swiglu_limit", json!(-1.0)), "swiglu_limit"),
         (with("swiglu_limit", json!(1e300)), "swiglu_limit"),
+        (with("swiglu_limit", json!(1e-50)), "swiglu_limit"),
         (with("num_experts_per_tok", json!(5)), "experts-per-token"),
         (with("sliding_window", json!(0)), "sliding"),
     ];

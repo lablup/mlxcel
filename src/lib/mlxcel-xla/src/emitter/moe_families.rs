@@ -454,8 +454,10 @@ pub(super) fn gpt_oss(v: &Value) -> Result<MoeConfig, String> {
     let inter = f.usize("intermediate_size")?;
     check_counts("gpt_oss", n_experts, top_k, inter)?;
     let limit = f.f64_or("swiglu_limit", f64::from(DEFAULT_SWIGLU_LIMIT))?;
-    // Checked as the f32 the graph embeds, so a huge f64 cannot become inf.
-    if !((limit as f32).is_finite() && limit > 0.0) {
+    // Checked as the f32 the graph embeds, so a huge f64 cannot become inf and
+    // a tiny one cannot underflow to 0 (which would zero every expert).
+    let limit_f32 = limit as f32;
+    if !(limit_f32.is_finite() && limit_f32 > 0.0) {
         return Err(format!(
             "gpt_oss swiglu_limit {limit} must be a positive finite number"
         ));
@@ -468,7 +470,7 @@ pub(super) fn gpt_oss(v: &Value) -> Result<MoeConfig, String> {
         routed_scaling_factor: 1.0,
         scoring: MoeScoring::Softmax,
         expert_act: ExpertAct::ClampedSwiGlu {
-            limit: limit as f32,
+            limit: limit_f32,
             alpha: SWIGLU_ALPHA,
         },
         shared: None,
