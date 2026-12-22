@@ -114,7 +114,7 @@ pub async fn create_response(
         Err(error) => return error.into_response(),
     };
     let live = state.live();
-    if let Some(response) = super::chat_not_available(&state) {
+    if let Some(response) = super::generation_not_available(&state) {
         return response.into_response();
     }
     // `context_management` (issue #2397) is validated before any work.

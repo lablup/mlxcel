@@ -165,6 +165,9 @@ fn generation_error_to_response(err: anyhow::Error) -> Response {
             "api_error",
         )
         .into_response()
+    } else if let Some(message) = crate::server::serving_role::ServingRoleError::message_of(&err) {
+        AnthropicErrorResponse::new(StatusCode::SERVICE_UNAVAILABLE, message, "api_error")
+            .into_response()
     } else if is_client_generation_error(&err) {
         AnthropicErrorResponse::bad_request(err.to_string()).into_response()
     } else {
@@ -216,6 +219,10 @@ pub async fn anthropic_messages(
     let live = state.live();
     if let Some(response) = chat_unavailable_response(&state) {
         return response;
+    }
+    // See `super::generation_not_available`.
+    if let Err(refusal) = state.model_provider.ensure_generates_over_http() {
+        return generation_error_to_response(refusal);
     }
     let stream_owner = super::stream::request_stream_owner(&state, &headers);
     let conversation_id = request

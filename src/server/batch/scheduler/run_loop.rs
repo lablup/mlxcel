@@ -260,6 +260,12 @@ impl BatchScheduler {
         self.request_rx
     }
 
+    /// Hand the request channel to another reader while a disaggregated role
+    /// loop, which reads only its transport, owns this scheduler (#4263).
+    pub(crate) fn take_request_rx(&mut self) -> mpsc::Receiver<ModelRequest> {
+        std::mem::replace(&mut self.request_rx, mpsc::channel().1)
+    }
+
     /// Run the scheduler loop until shutdown, channel close, or an expired
     /// idle-sleep window.
     pub fn run(&mut self) {
