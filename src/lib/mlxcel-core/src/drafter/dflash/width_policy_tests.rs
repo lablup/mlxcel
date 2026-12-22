@@ -340,3 +340,22 @@ fn over_widths_extends_the_cost_line_past_the_widest_measured_width() {
     flat.record_classic_steps(1, Some(34.0));
     assert_eq!(flat.cost_estimate(8), Some(34.0));
 }
+
+#[test]
+fn a_short_classic_run_over_widths_is_costed_by_its_whole_time() {
+    // Issue #4260: three pipelined 29 ms steps read as 17 ms each from the
+    // first read-back on, which made a drafter worth 1.2x look like a loss.
+    let measured = (3, 90.0, Some(17.3));
+    let mut policy = ExpectedThroughputWidth::over_widths(&[4, 16], 4);
+    policy.record_round(4, 1, 230.0);
+    policy.record_round(4, 1, 43.5);
+    let (steps, elapsed, steady) = measured;
+    let sample = policy.classic_cost_sample(steps, elapsed, steady);
+    assert_eq!(sample, Some(30.0));
+    policy.record_classic_steps(steps, sample);
+    assert_eq!(policy.decide(100), 4, "drafting pays: {}", policy.summary());
+
+    // The policy over every width keeps the steady time of its longer runs.
+    let every = ExpectedThroughputWidth::new(8);
+    assert_eq!(every.classic_cost_sample(steps, elapsed, steady), steady);
+}

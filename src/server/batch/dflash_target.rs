@@ -36,9 +36,8 @@
 //! - Muse Glimmer (assistant, issue #1343): fresh `MuseCache`s with the
 //!   sliding ones armed with a speculative buffer, every prompt row as the
 //!   first draft input, the exactness probe as a gate, a drafter-family
-//!   requirement (the Muse assistant only), and batched windows since issue
-//!   #4132: each row prefilled alone and the caches stacked, one uniform trim
-//!   per round, verified at the drafter's depth behind a per-row batched
+//!   requirement (the Muse assistant only), and windows of rows that keep
+//!   their own caches (issue #4260, `super::dflash_rows`) behind a per-row
 //!   exactness probe (`MLXCEL_DFLASH_GLIMMER_BATCH=0` keeps B = 1). Since
 //!   issue #4133 it also admits the `DFlash2DraftModel` drafters
 //!   ([`DFlashTargetModel::also_admits_drafter_family`]), which run B = 1

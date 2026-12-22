@@ -272,7 +272,8 @@ impl DFlashRowsGenerator {
             if width <= 1 {
                 let shortest = live.iter().map(|row| row.remaining).min().unwrap_or(1);
                 let steps = policy.classic_run_len().min(shortest);
-                let (ran, step_ms) = self.classic_run(
+                let run_started = Instant::now();
+                let ran = self.classic_run(
                     target,
                     &mut live,
                     &capture_layer_ids,
@@ -280,6 +281,8 @@ impl DFlashRowsGenerator {
                     stop_tokens,
                     drafting,
                 );
+                let elapsed_ms = run_started.elapsed().as_secs_f64() * 1000.0;
+                let step_ms = policy.classic_cost_sample(ran, elapsed_ms, None);
                 policy.record_classic_steps(ran, step_ms);
                 summary.classic_steps += ran;
             } else {
@@ -428,8 +431,7 @@ impl DFlashRowsGenerator {
     /// Up to `steps` classic steps over the live rows, pipelined like
     /// [`super::classic_steps`]: step `i + 1` is queued on the lazy tokens of
     /// step `i` before step `i` is read. The run stops once a row does, after
-    /// committing the step already queued for the rest. Returns the steps run
-    /// and the steady time of one.
+    /// committing the step already queued for the rest. Returns the steps run.
     fn classic_run<T: RowSpeculativeTarget>(
         &self,
         target: &T,
@@ -438,13 +440,12 @@ impl DFlashRowsGenerator {
         steps: usize,
         stop_tokens: &[i32],
         keep_hidden: bool,
-    ) -> (usize, Option<f64>) {
+    ) -> usize {
         let rows = live.len() as i32;
         let reproducible = stream_must_reproduce(&self.sampler);
         let bonus: Vec<i32> = live.iter().map(|row| row.bonus).collect();
         let mut input = ffi::from_slice_i32(&bonus, &[rows, 1]);
         let mut queued: Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)> = None;
-        let mut first_read: Option<Instant> = None;
         let mut ran = 0;
         let mut launched = 0;
         let mut stop = false;
@@ -468,7 +469,6 @@ impl DFlashRowsGenerator {
             });
             if let Some((tokens, hidden)) = queued.take() {
                 let tokens = super::materialize_argmax_i32_vec(&tokens, rows as usize);
-                first_read.get_or_insert_with(Instant::now);
                 ran += 1;
                 let dim = ffi::array_shape(&hidden)[2];
                 for (r, row) in live.iter_mut().enumerate().filter(|(_, row)| !row.done) {
@@ -486,10 +486,7 @@ impl DFlashRowsGenerator {
                 None => break,
             }
         }
-        let step_ms = first_read
-            .filter(|_| ran > 1)
-            .map(|first| first.elapsed().as_secs_f64() * 1000.0 / (ran - 1) as f64);
-        (ran, step_ms)
+        ran
     }
 
     /// Lazy `int32` argmax of `[rows, width, vocab]` logits under the

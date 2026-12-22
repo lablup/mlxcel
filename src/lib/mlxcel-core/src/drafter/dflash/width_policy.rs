@@ -95,8 +95,7 @@ const COST_ALPHA: f64 = 0.3;
 /// acceptance estimate.
 pub(crate) const PROBE_AFTER_CLASSIC: usize = 8;
 /// Classic steps [`ExpectedThroughputWidth::over_widths`] runs to measure the
-/// decode step the first time: two steady steps after the first one, which
-/// the cost sample leaves out.
+/// decode step the first time.
 const CLASSIC_MEASURE_STEPS: usize = 3;
 /// Cap on the classic run between two re-tries for
 /// [`ExpectedThroughputWidth::over_widths`].
@@ -344,9 +343,31 @@ impl ExpectedThroughputWidth {
         self.probe_after.saturating_sub(self.classic_streak).max(1)
     }
 
+    /// The cost sample of a classic run: the time of one step, from the run's
+    /// `elapsed_ms` and its steady time per step (`None` for one step).
+    ///
+    /// The steady time starts at the first read-back, when the pipelined
+    /// second step is already under way, so a run of a few steps reads low: 17
+    /// ms for a 29 ms Glimmer step over three steps, enough to drop a drafter
+    /// that pays. [`Self::over_widths`] measures its first classic run over
+    /// that few, so it takes the elapsed time per step: the device is idle
+    /// before and after a run, as it is around a drafted round. The policy
+    /// over every width runs eight or more and keeps the steady time.
+    pub(crate) fn classic_cost_sample(
+        &self,
+        steps: usize,
+        elapsed_ms: f64,
+        steady_ms: Option<f64>,
+    ) -> Option<f64> {
+        if self.drafted.is_some() {
+            (steps > 0).then(|| elapsed_ms / steps as f64)
+        } else {
+            steady_ms
+        }
+    }
+
     /// Feed `steps` classic steps run back to back, at `step_ms` each when
-    /// measured (the round loop excludes the first step of a run, which
-    /// carries kernel warm-up and no overlap with the step before it).
+    /// measured ([`Self::classic_cost_sample`]).
     pub(crate) fn record_classic_steps(&mut self, steps: usize, step_ms: Option<f64>) {
         if steps == 0 {
             return;

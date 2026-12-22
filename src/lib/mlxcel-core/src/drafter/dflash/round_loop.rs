@@ -899,7 +899,9 @@ impl DFlashGenerator {
         // block measures below classic decode on natural text (1.9 accepted
         // per round, 13 to 18 tok/s against 18) and 2x above it at 4 rows
         // (34 to 41 tok/s), while repetitive text accepts 14 of 15 at 16 rows
-        // (94 tok/s), so neither fixed width is right. The Qwen 3.5 DFlash
+        // (94 tok/s), so neither fixed width is right. Since issue #4260 the
+        // width policy below replaces this comparator for Glimmer unless
+        // `MLXCEL_DFLASH_ADAPTIVE_WIDTH=0`. The Qwen 3.5 DFlash
         // drafter declares no depth and the DSpark drafter prefers its
         // requested width, so both keep running at `block_size` unchanged.
         let mut width_controller = if self.drafter.prefer_requested_block_size() {
@@ -1060,7 +1062,8 @@ impl DFlashGenerator {
                 diagnostics.zero_accept_rounds += ran;
                 self.accept_lens.extend(std::iter::repeat_n(0, ran));
                 if let Some(policy) = &mut width_policy {
-                    policy.record_classic_steps(ran, run.step_ms);
+                    let step_ms = policy.classic_cost_sample(ran, run.elapsed_ms, run.step_ms);
+                    policy.record_classic_steps(ran, step_ms);
                 }
                 classic_hidden.extend(run.hidden);
                 if logprobs_config.enabled {

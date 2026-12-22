@@ -108,8 +108,9 @@
 //!   `SpeculativeDispatch::DFlash` variant. The sliding caches are armed
 //!   with a speculative buffer before the prefill and the burst is gated on
 //!   the exactness probe (`MuseGlimmerTextModel::dflash_exactness_allows`).
-//!   Equal-length concurrent requests share a batched window (issue #4132,
-//!   `MuseGlimmerTextModel::dflash_batched_exactness_allows`). Since issue
+//!   Concurrent requests share a window of rows with separate caches, whose
+//!   prompt lengths and budgets may differ (issue #4260, `super::dflash_rows`,
+//!   gated by `MuseGlimmerTextModel::dflash_batched_exactness_allows`). Since issue
 //!   #4133 the text-only [`crate::LoadedModel::MuseGlimmer`] (the 1.5 INT4
 //!   release) runs the same burst, and both also take a `DFlash2DraftModel`
 //!   drafter (the Raon DFlash2 module, B = 1, whole trained block per round).
