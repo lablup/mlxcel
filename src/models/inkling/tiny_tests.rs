@@ -494,6 +494,26 @@ fn real_checkpoint_probe_fails_without_row_invariant_and_passes_with_it() {
     }
 }
 
+/// Off Metal the row-invariant kernel cannot run and a verify block is not
+/// the single-token chain (on CUDA the probe diverges at layer 0 or 1 at
+/// every width even with the products forced on), so a loaded model keeps
+/// the row kernel off whatever `MLXCEL_INKLING_ROW_INVARIANT` says, and
+/// prompt lookup and the every-width MTP claim stay refused.
+#[test]
+fn the_row_kernel_stays_off_where_the_kernel_is_unavailable() {
+    use mlxcel_core::speculative::prompt_lookup::prompt_lookup_unsupported_reason as reason;
+    if mlxcel_core::row_invariant::available() {
+        eprintln!("skipping: the row-invariant kernel is available here");
+        return;
+    }
+    let model = tiny_model();
+    assert!(!model.row_kernel_enabled());
+    assert!(!model.supports_speculative_verify_rewind());
+    assert!(reason(&model).is_some());
+    let adapter = crate::models::inkling_mtp_target::InklingMtpTargetAdapter::new(&model, None);
+    assert!(!adapter.exact_at_every_verify_width());
+}
+
 /// Issue #3422: prompt lookup takes Inkling only with the row kernel on.
 #[test]
 fn prompt_lookup_gate_follows_the_row_kernel() {
