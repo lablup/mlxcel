@@ -449,6 +449,43 @@ fn the_embedded_mtp_head_does_not_inherit_the_nvfp4_default() {
     );
 }
 
+/// Released-checkpoint check (ignored; set `MLXCEL_QWEN4_NVFP4_MODEL` to a
+/// local `nvidia/Qwen4-35B-A3B-NVFP4`). The pack's own `config.json` is a
+/// plan for both layouts and is not vendor FP8, and its embedded `mtp.*`
+/// head (bf16, listed in `ignore`) loads through the target-checkpoint
+/// drafter path with nothing inherited from the NVFP4 default. MTP drafting
+/// is Metal-only for this family, so on CUDA this load is the evidence that
+/// the head is readable from the pack.
+#[test]
+#[ignore = "needs MLXCEL_QWEN4_NVFP4_MODEL=<nvidia/Qwen4-35B-A3B-NVFP4 directory>"]
+fn the_released_pack_is_detected_and_its_mtp_head_loads() {
+    let dir = std::path::PathBuf::from(
+        std::env::var_os("MLXCEL_QWEN4_NVFP4_MODEL").expect("set MLXCEL_QWEN4_NVFP4_MODEL"),
+    );
+    let full: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("config.json")).expect("config.json"))
+            .expect("config.json parses");
+    assert_eq!(
+        detect(&full),
+        Ok(Some(ModelOptPlan {
+            nvfp4_experts: true,
+            fp8_ngram_table: true,
+        }))
+    );
+    assert!(declares_modelopt(&full));
+    assert!(super::super::fp8::detect(&full).unwrap().is_none());
+
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let head =
+        crate::models::qwen4_exp_mtp_drafter::Qwen4ExpMtpDraftModel::from_target_checkpoint(&dir)
+            .unwrap_or_else(|error| panic!("embedded MTP head: {error}"));
+    assert_eq!(head.config().fp8_block, None);
+    assert_eq!(
+        head.config().hidden_size(),
+        full["text_config"]["hidden_size"].as_u64().unwrap() as usize
+    );
+}
+
 /// (c) ModelOpt NVFP4 experts load through the sanitizer (repack, stack,
 /// tensor scales into `inv_global_scale`) and the MoE block built from them
 /// matches the block built from a host dequantize of the same triplets.
