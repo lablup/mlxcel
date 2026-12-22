@@ -19,8 +19,9 @@
 //! position-dependent query scale, and both backends read those facts here:
 //!
 //! - **NoPE layers.** `no_rope_layers[i]` is 1 when layer `i` rotates with
-//!   RoPE and 0 when it skips it; without the list every fourth layer is NoPE
-//!   ([`default_uses_rope`]).
+//!   RoPE and 0 when it skips it; without the list every
+//!   `no_rope_layer_interval`-th layer is NoPE ([`interval_uses_rope`]),
+//!   every fourth one by default ([`default_uses_rope`]).
 //! - **Chunked attention.** A RoPE layer attends only within its
 //!   `attention_chunk_size` block of positions; a NoPE layer attends to the
 //!   whole causal context.
@@ -44,7 +45,8 @@ pub const DEFAULT_ATTN_SCALE: f32 = 0.1;
 /// The default dense-layer MLP width (`intermediate_size_mlp`).
 pub const DEFAULT_INTERMEDIATE_SIZE_MLP: usize = 16384;
 
-/// Every `NO_ROPE_LAYER_INTERVAL`-th layer is NoPE when the config has no
+/// The default `no_rope_layer_interval`: every
+/// `NO_ROPE_LAYER_INTERVAL`-th layer is NoPE when the config has no
 /// `no_rope_layers` list.
 pub const NO_ROPE_LAYER_INTERVAL: usize = 4;
 
@@ -61,24 +63,42 @@ pub const EXPERTS: &str = "experts";
 /// The always-on shared expert stem under [`FEED_FORWARD`].
 pub const SHARED_EXPERT: &str = "shared_expert";
 
-/// Whether layer `li` rotates with RoPE when the config has no
-/// `no_rope_layers` list: every layer but each fourth one.
+/// Whether layer `li` rotates with RoPE under `no_rope_layer_interval`:
+/// every layer but each `interval`-th one (Hugging Face
+/// `(li + 1) % interval != 0`). Callers pass a positive interval.
+#[must_use]
+pub fn interval_uses_rope(li: usize, interval: usize) -> bool {
+    !(li + 1).is_multiple_of(interval)
+}
+
+/// [`interval_uses_rope`] at the default [`NO_ROPE_LAYER_INTERVAL`].
 #[must_use]
 pub fn default_uses_rope(li: usize) -> bool {
-    !(li + 1).is_multiple_of(NO_ROPE_LAYER_INTERVAL)
+    interval_uses_rope(li, NO_ROPE_LAYER_INTERVAL)
 }
 
 /// Whether each layer rotates with RoPE: the declared `no_rope_layers` flags
 /// (1 rotates, 0 skips) when present and non-empty, else
-/// [`default_uses_rope`]. Hugging Face treats an empty list like a missing
-/// one.
+/// [`interval_uses_rope`] at the declared `no_rope_layer_interval`
+/// ([`NO_ROPE_LAYER_INTERVAL`] when undeclared). Hugging Face treats an empty
+/// list like a missing one.
 ///
 /// # Errors
-/// When the declared list does not have `n_layers` entries or holds a value
-/// other than 0 or 1.
-pub fn uses_rope_layers(declared: Option<&[u64]>, n_layers: usize) -> Result<Vec<bool>, String> {
+/// When `interval` is zero, or the declared list does not have `n_layers`
+/// entries or holds a value other than 0 or 1.
+pub fn uses_rope_layers(
+    declared: Option<&[u64]>,
+    interval: Option<usize>,
+    n_layers: usize,
+) -> Result<Vec<bool>, String> {
+    let interval = interval.unwrap_or(NO_ROPE_LAYER_INTERVAL);
+    if interval == 0 {
+        return Err("Llama 4 no_rope_layer_interval must be a positive integer".to_string());
+    }
     match declared.filter(|list| !list.is_empty()) {
-        None => Ok((0..n_layers).map(default_uses_rope).collect()),
+        None => Ok((0..n_layers)
+            .map(|li| interval_uses_rope(li, interval))
+            .collect()),
         Some(list) if list.len() != n_layers => Err(format!(
             "Llama 4 no_rope_layers has {} entries for {n_layers} layers",
             list.len()
@@ -164,16 +184,35 @@ mod tests {
 
     #[test]
     fn default_schedule_marks_every_fourth_layer_nope() {
-        let flags = uses_rope_layers(None, 8).unwrap();
+        let flags = uses_rope_layers(None, None, 8).unwrap();
         assert_eq!(flags, [true, true, true, false, true, true, true, false]);
-        assert_eq!(uses_rope_layers(Some(&[]), 4).unwrap(), flags[..4]);
+        assert_eq!(uses_rope_layers(Some(&[]), None, 4).unwrap(), flags[..4]);
         assert_eq!(
-            uses_rope_layers(Some(&[0, 1]), 2).unwrap(),
+            uses_rope_layers(Some(&[0, 1]), None, 2).unwrap(),
             [false, true],
             "a declared list wins"
         );
-        assert!(uses_rope_layers(Some(&[1]), 2).is_err());
-        assert!(uses_rope_layers(Some(&[2, 1]), 2).is_err());
+        assert!(uses_rope_layers(Some(&[1]), None, 2).is_err());
+        assert!(uses_rope_layers(Some(&[2, 1]), None, 2).is_err());
+    }
+
+    /// `no_rope_layer_interval` drives the schedule only without a declared
+    /// list, as in Hugging Face `Llama4TextConfig`.
+    #[test]
+    fn declared_interval_drives_the_undeclared_schedule() {
+        assert_eq!(
+            uses_rope_layers(None, Some(2), 4).unwrap(),
+            [true, false, true, false]
+        );
+        assert_eq!(
+            uses_rope_layers(Some(&[]), Some(1), 2).unwrap(),
+            [false, false]
+        );
+        assert_eq!(
+            uses_rope_layers(Some(&[1, 1]), Some(2), 2).unwrap(),
+            [true, true]
+        );
+        assert!(uses_rope_layers(None, Some(0), 4).is_err());
     }
 
     #[test]

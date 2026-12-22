@@ -102,21 +102,43 @@ fn attn_temperature(input: &FamilyInput<'_>) -> Result<Option<AttnTemperature>, 
     }))
 }
 
+/// `no_rope_layer_interval`, the NoPE schedule of a config without a
+/// `no_rope_layers` list.
+fn no_rope_interval(config: &Value) -> Result<Option<usize>, String> {
+    config
+        .get("no_rope_layer_interval")
+        .filter(|x| !x.is_null())
+        .map(|x| {
+            x.as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n > 0 && i32::try_from(n).is_ok())
+                .ok_or_else(|| {
+                    format!(
+                        "Llama 4 `no_rope_layer_interval = {x}` must be a positive integer \
+                         below 2^31"
+                    )
+                })
+        })
+        .transpose()
+}
+
 /// The Llama 4 row's reader: the per-layer table, the weightless RoPE-layer
 /// q/k norm and the temperature tuning.
 pub(super) fn llama4(input: &FamilyInput<'_>, settings: &mut DenseSettings) -> Result<(), String> {
-    if let Some(kind) = input
+    let layer_types = input
         .config
         .get("layer_types")
         .filter(|x| !x.is_null())
-        .and_then(|types| {
-            types.as_array().and_then(|types| {
-                types
-                    .iter()
-                    .find(|t| !matches!(t.as_str(), Some("chunked_attention" | "full_attention")))
-            })
+        .map(|x| {
+            x.as_array()
+                .ok_or_else(|| format!("Llama 4 `layer_types = {x}` must be an array"))
         })
-    {
+        .transpose()?;
+    if let Some(kind) = layer_types.and_then(|types| {
+        types
+            .iter()
+            .find(|t| !matches!(t.as_str(), Some("chunked_attention" | "full_attention")))
+    }) {
         return Err(format!(
             "Llama 4 layer_types entry {kind} is not supported; the OpenXLA emitter serves \
              chunked_attention and full_attention layers"
@@ -125,11 +147,12 @@ pub(super) fn llama4(input: &FamilyInput<'_>, settings: &mut DenseSettings) -> R
     let n_layers = input.n_layers;
     let uses_rope = spec::uses_rope_layers(
         u64_list(input.config, "no_rope_layers")?.as_deref(),
+        no_rope_interval(input.config)?,
         n_layers,
     )?;
     // Hugging Face: RoPE layers are `chunked_attention`, NoPE layers
     // `full_attention`, unless `layer_types` says otherwise.
-    let chunked: Vec<bool> = match input.config.get("layer_types").and_then(Value::as_array) {
+    let chunked: Vec<bool> = match layer_types {
         Some(types) if types.len() != n_layers => {
             return Err(format!(
                 "Llama 4 layer_types has {} entries for {n_layers} layers",

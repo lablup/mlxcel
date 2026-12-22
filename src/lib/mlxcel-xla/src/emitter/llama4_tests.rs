@@ -162,6 +162,23 @@ fn defaults_follow_hugging_face() {
     assert_eq!(parse(&no_norm).unwrap().qk_norm, None);
 }
 
+/// Without a `no_rope_layers` list the NoPE schedule follows
+/// `no_rope_layer_interval`; a declared list wins over it.
+#[test]
+fn no_rope_layer_interval_drives_an_undeclared_schedule() {
+    let schedule = |v: &Value| {
+        let c = parse(v).unwrap();
+        (0..4).map(|li| c.layer_uses_rope(li)).collect::<Vec<_>>()
+    };
+    let mut v = tiny_json();
+    v["no_rope_layer_interval"] = json!(2);
+    assert_eq!(schedule(&v), [true, true, true, false], "the list wins");
+    v.as_object_mut().unwrap().remove("no_rope_layers");
+    assert_eq!(schedule(&v), [true, false, true, false]);
+    v["no_rope_layers"] = json!([]);
+    assert_eq!(schedule(&v), [true, false, true, false]);
+}
+
 /// The released checkpoint layout: the `llama4` wrapper nests the decoder in
 /// `text_config` and keeps the quantization at the top level.
 #[test]
@@ -383,6 +400,26 @@ fn out_of_scope_configs_are_refused_by_name() {
         &|v| v["layer_types"] = json!(["sliding_attention", "full_attention"]),
         "layer_types",
     );
+    refused(
+        &|v| v["layer_types"] = json!("chunked_attention"),
+        "layer_types",
+    );
+    refused(
+        &|v| v["layer_types"] = json!({"0": "full_attention"}),
+        "must be an array",
+    );
+    for bad in [
+        json!(0),
+        json!(-4),
+        json!(2.5),
+        json!("4"),
+        json!(1u64 << 31),
+    ] {
+        refused(
+            &|v| v["no_rope_layer_interval"] = bad.clone(),
+            "no_rope_layer_interval",
+        );
+    }
     refused(&|v| v["moe_layers"] = json!([7]), "moe_layers");
     refused(&|v| v["num_experts_per_tok"] = json!(5), "llama4 MoE");
     // A non-positive floor_scale is harmless when tuning is off.
