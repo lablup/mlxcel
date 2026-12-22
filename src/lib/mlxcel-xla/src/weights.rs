@@ -67,7 +67,7 @@ pub(crate) enum WeightSpec {
     },
     /// Upload one part of an MLX affine-quantized projection as RAW bytes without
     /// dequantizing (issue #516 packed path): the packed `[out, in_packed]` U32
-    /// weight, or its `[out, in/group_size]` f16 `scales` / `biases`. The graph
+    /// weight, or its `[out, in/group_size]` `scales` / `biases`. The graph
     /// dequants it in-place ([`Builder::dequant_affine`]). `name` is the exact
     /// tensor (`X.weight` / `X.scales` / `X.biases`). Emitted as three consecutive
     /// specs per projection, matching the emitter's packed / scales / biases args.
@@ -93,7 +93,7 @@ pub(crate) enum WeightSpec {
 }
 
 /// Which part of an MLX affine-quantized projection a [`WeightSpec::QuantRaw`]
-/// uploads (issue #516): the packed U32 weight, or its f16 scales / biases.
+/// uploads (issue #516): the packed U32 weight, or its scales / biases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum QuantPart {
     Packed,

@@ -186,7 +186,7 @@ impl XlaTensorDesc {
 /// A resident-weight host buffer, kept alive until the shim copies it to the device.
 /// f32 values (a widened / dequantized weight, the proven path), f16 values (an
 /// f16-resident projection, issue #572), or raw bytes (an MLX packed-U32 weight or
-/// its f16 scales / biases, issue #516 packed path).
+/// its f16, bf16 or f32 scales / biases, issue #516 packed path).
 enum WeightBuf {
     F32(Vec<f32>),
     F16(Vec<u16>),
@@ -799,7 +799,7 @@ fn native_head_supported(model_dir: &Path, cfg: &RuntimeConfig) -> Result<bool, 
 /// misinterpreted rather than rejected. The caller falls back to the f16 weight
 /// path on an error.
 fn native_scale_dtype_check(model_dir: &Path, cfg: &RuntimeConfig) -> Result<(), String> {
-    match packed_scale_dtype(model_dir, cfg) {
+    match packed_experts::packed_parts_scale_dtype(model_dir, cfg) {
         Ok(QuantScaleDtype::F16) => Ok(()),
         Ok(dtype @ (QuantScaleDtype::Bf16 | QuantScaleDtype::F32)) => Err(format!(
             "MLXCEL_XLA_QUANT=native needs f16 scales/biases and this checkpoint stores {}",
@@ -809,6 +809,19 @@ fn native_scale_dtype_check(model_dir: &Path, cfg: &RuntimeConfig) -> Result<(),
             "MLXCEL_XLA_QUANT=native cannot read this checkpoint's affine metadata ({error})"
         )),
     }
+}
+
+/// The packed parts both engines keep whatever `MLXCEL_XLA_QUANT` says: the
+/// per-layer embedding table (issue #4250) and a quantized MoE expert bank
+/// (issue #3585), whose host-memory refusal is the error. Runs after the
+/// projection decision, so the metadata dtype covers every packed part.
+fn resolve_packed_parts(
+    model_dir: &Path,
+    cfg: &mut RuntimeConfig,
+    device: &str,
+) -> Result<(), String> {
+    packed_ple::resolve_packed_ple(model_dir, cfg, device);
+    packed_experts::resolve_packed_experts(model_dir, cfg, device)
 }
 
 /// The dtypes of the named checkpoint tensors, from one pass over every
@@ -3531,7 +3544,7 @@ impl IreeLlama {
             // issue #603: declare and upload the checkpoint's own f16, bf16 or
             // f32 affine metadata; a checkpoint the packed path cannot serve (mixed
             // or another dtype) dequantizes at load instead.
-            match packed_scale_dtype(model_dir, &cfg) {
+            match packed_experts::packed_parts_scale_dtype(model_dir, &cfg) {
                 Ok(dtype) => cfg.set_quant_scale_dtype(dtype),
                 Err(error) => {
                     eprintln!(
@@ -3542,11 +3555,7 @@ impl IreeLlama {
                 }
             }
         }
-        // issue #4250: keep the per-layer embedding table packed, and issue
-        // #3585: keep a quantized MoE expert bank packed, both after the
-        // projection decision so the metadata dtype covers every packed part.
-        packed_ple::resolve_packed_ple(model_dir, &mut cfg, device);
-        packed_experts::resolve_packed_experts(model_dir, &mut cfg, device)?;
+        resolve_packed_parts(model_dir, &mut cfg, device)?;
         report_load_timing("language-config", load_started);
         runtime_ffi_dimensions(&cfg, cfg.weight_specs().len())?;
         let gemma3_vlm_contract = gemma3_vlm_compatibility(model_dir, &cfg)?;
@@ -4240,11 +4249,7 @@ impl IreeRaggedLlama {
                 }
             }
         }
-        // issues #3585 / #4250: the ragged engine keeps the per-layer embedding
-        // table and the bank packed exactly as the single-sequence engine does,
-        // so their graphs and uploads match.
-        packed_ple::resolve_packed_ple(model_dir, &mut cfg, device);
-        packed_experts::resolve_packed_experts(model_dir, &mut cfg, device)?;
+        resolve_packed_parts(model_dir, &mut cfg, device)?;
         runtime_ffi_dimensions(&cfg, cfg.weight_specs().len())?;
         report_load_timing("ragged-config", load_started);
         // Emit the logits prefill + the ragged decode graph for this model + b_max

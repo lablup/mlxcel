@@ -41,7 +41,7 @@ use super::config::{
 use super::delta::{self, DeltaConfig};
 use super::delta_model;
 use super::layer_attn::{AttnWindow, LayerAttn, RopeTableId};
-use super::moe::{self, ExpertProj, MoeBiasW, MoeDispatch, MoeLayerW, MoeSharedW};
+use super::moe::{self, MoeBiasW, MoeDispatch, MoeLayerW, MoeSharedW, StoredWeight};
 use super::moe_packed::PackedProj;
 use super::rope;
 use super::ssm::{self, BcdtNormW, Mamba1MixerW, Mamba2MixerW, SsmLayerState, SsmMixerW};
@@ -452,8 +452,8 @@ fn take_abi_scalar_arg(
 /// the packed path off) this is a single f32 arg, byte-identical to before. For an
 /// MLX affine-quantized checkpoint with `MLXCEL_XLA_QUANT=packed` (issue #516) it is
 /// THREE args, the packed `[out, in_/(32/bits)]` `ui32` weight and its
-/// `[out, in_/group_size]` `scales` / `biases` (f16, or bf16 when the checkpoint
-/// stores bf16, `Config::quant_scale_dtype`, issue #603), reconstructed to the `[out, in_]`
+/// `[out, in_/group_size]` `scales` / `biases` (in the checkpoint's own dtype,
+/// `Config::quant_scale_dtype`, issue #603), reconstructed to the `[out, in_]`
 /// f32 weight IN THE GRAPH via [`Builder::dequant_affine`]. That reconstruction is
 /// bit-identical to the host `dequantize_affine`, so the downstream forward (and its
 /// optional f16 contraction demotion) is unchanged and stays token-exact. The three
@@ -1123,9 +1123,11 @@ fn take_moe_weights(decls: &mut Vec<ArgDecl>, idx: &mut usize, c: &Config, li: u
                 Some(e) => vec![e, out, in_],
                 None => vec![out, in_],
             };
-            ExpertProj::Dense(take_arg(decls, idx, Ty::f32(shape), loc))
+            StoredWeight::Dense(take_arg(decls, idx, Ty::f32(shape), loc))
         }
-        Some(qc) => ExpertProj::Packed(take_packed_proj(decls, idx, c, qc, experts, out, in_, loc)),
+        Some(qc) => {
+            StoredWeight::Packed(take_packed_proj(decls, idx, c, qc, experts, out, in_, loc))
+        }
     };
     let router = take_arg(decls, idx, Ty::f32(vec![e, h]), p("moe_router"));
     // Gemma 4's router scales (issue #4233), right after the router.

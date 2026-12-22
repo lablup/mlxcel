@@ -124,7 +124,7 @@ pub fn precision_from_env() -> Precision {
 }
 
 /// Whether to keep MLX-quantized weights packed and dequantize them IN THE GRAPH
-/// (issue #516: resident packed `ui32` + f16 scales/biases, unpacked via
+/// (issue #516: resident packed `ui32` + its own scales/biases, unpacked via
 /// [`Builder::dequant_affine`]) instead of dequantizing them to f32 at load. Off by
 /// default, since the load-time dequant is the proven, device-agnostic path;
 /// `MLXCEL_XLA_QUANT=packed` opts in. Read at emit time (like the precision env)

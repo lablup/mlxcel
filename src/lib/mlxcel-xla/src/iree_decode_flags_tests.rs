@@ -261,7 +261,8 @@ fn gemma4_e2b_model_dir() -> PathBuf {
 /// issue #4234: the production Gemma 4 E2B decode graphs (KV-shared layers
 /// and per-layer input embeddings), compiled for CUDA with the production
 /// flag set, must compile, single-row and ragged. The failure needs the
-/// checkpoint's real widths; the tiny fixture compiles either way.
+/// checkpoint's real widths; the tiny fixture compiles either way. The per-layer
+/// embedding table is packed, as both engines keep it on CUDA (issue #4250).
 #[test]
 fn gemma4_e2b_cuda_decode_compiles() {
     let model_dir = gemma4_e2b_model_dir();
@@ -277,17 +278,28 @@ fn gemma4_e2b_cuda_decode_compiles() {
         return;
     };
     let context_capacity = 256;
-    let cfg = RuntimeConfig::from_json(&model_dir, context_capacity).unwrap();
+    let mut cfg = RuntimeConfig::from_json(&model_dir, context_capacity).unwrap();
+    super::resolve_packed_parts(&model_dir, &mut cfg, "cuda").unwrap();
     let RuntimeConfig::Dense(config) = &cfg else {
         panic!("{} is not a dense checkpoint", model_dir.display());
     };
     assert!(config.per_layer_input.is_some(), "an E2B / E4B checkpoint");
+    assert!(
+        config.packed_ple_table().is_some(),
+        "the table stays packed"
+    );
+    // The single-sequence engine's layout; the ragged engine keeps `OutIn`.
+    let mut single = config.as_ref().clone();
+    single.projection_layout = crate::emitter::ProjectionLayout::InOut;
     let precision = effective_precision("cuda", &cfg).unwrap();
     let dir = std::env::temp_dir().join(format!("mlxcel-gemma4-e2b-decode-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let flags = bundle_compile_flags("cuda", &cfg, false, &dir).unwrap();
     let graphs = [
-        (1, crate::emitter::emit_decode_with(config, true, precision)),
+        (
+            1,
+            crate::emitter::emit_decode_with(&single, true, precision),
+        ),
         (
             2,
             crate::emitter::emit_decode_ragged_with(config, 2, false, precision).unwrap(),

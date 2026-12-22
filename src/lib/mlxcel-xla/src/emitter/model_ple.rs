@@ -21,14 +21,14 @@
 //! RMSNorm) and declares the weights in the order `weights::weight_specs`
 //! lists them.
 
-use super::super::ple::{self, PleGateWeights, PleHeadDims, PleHeadWeights, PleOps, PleTable};
+use super::super::ple::{self, PleGateWeights, PleHeadDims, PleHeadWeights, PleOps};
 use super::*;
 
 /// The model-level PLE weight handles.
 pub(super) struct PleModelW {
     /// `embed_tokens_per_layer`, `[vocab, layers * width]`: f32 like `embed`,
     /// or packed (`Config::packed_ple_table`).
-    token_table: PleTable,
+    token_table: StoredWeight,
     /// `per_layer_model_projection`, `[layers * width, hidden]`.
     projection: Val,
     /// `per_layer_projection_norm.weight`, `[width]`.
@@ -57,7 +57,7 @@ pub(super) fn take_model_weights(
     let table_width = c.n_layers * input.width;
     let loc = "params['ple_embed']".to_string();
     let token_table = match c.packed_ple_table() {
-        Some(qc) => PleTable::Packed(take_packed_proj(
+        Some(qc) => StoredWeight::Packed(take_packed_proj(
             decls,
             idx,
             c,
@@ -67,7 +67,7 @@ pub(super) fn take_model_weights(
             table_width,
             loc,
         )),
-        None => PleTable::Dense(take_arg(
+        None => StoredWeight::Dense(take_arg(
             decls,
             idx,
             Ty::f32(vec![input.vocab, table_width]),

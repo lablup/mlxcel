@@ -16,8 +16,8 @@
 //!
 //! `embed_tokens_per_layer` is the largest tensor of a Gemma 4 E2B / E4B
 //! checkpoint (about 9.4 GB and 11.3 GB of f32), and a graph reads one row of it
-//! per token. Both engines (`IreeLlama::load` and the ragged batch loader) call
-//! [`resolve_packed_ple`] after the projection packing decision, so the emitted
+//! per token. Both engines (`IreeLlama::load` and the ragged batch loader) reach
+//! [`resolve_packed_ple`] through `resolve_packed_parts`, so the emitted
 //! graphs and the uploaded buffers read the same `Config::packed_ple` flag.
 
 use std::path::Path;
@@ -107,7 +107,7 @@ mod tests {
                 ("metal", None),
             ] {
                 let mut cfg = base.clone();
-                resolve_packed_ple(&dir, &mut cfg, device);
+                super::super::resolve_packed_parts(&dir, &mut cfg, device).unwrap();
                 assert_eq!(resolved(&cfg), want, "{stored} on {device}");
             }
             std::fs::remove_dir_all(dir).unwrap();
@@ -125,7 +125,7 @@ mod tests {
         )];
         for tensors in [table("F16", "F32"), dense] {
             let (dir, mut cfg) = checkpoint("unpacked-ple", &tensors);
-            resolve_packed_ple(&dir, &mut cfg, "cuda");
+            super::super::resolve_packed_parts(&dir, &mut cfg, "cuda").unwrap();
             assert_eq!(resolved(&cfg), None);
             std::fs::remove_dir_all(dir).unwrap();
         }

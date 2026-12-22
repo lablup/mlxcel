@@ -20,8 +20,8 @@ use std::collections::HashMap;
 
 use super::hlo_eval_tests::{Eval, Tensor};
 use super::{
-    Config, Precision, ProjectionLayout, QuantConfig, emit_decode_ragged_with_native,
-    emit_decode_with_native, emit_prefill_with,
+    Config, Precision, ProjectionLayout, QuantConfig, QuantScaleDtype,
+    emit_decode_ragged_with_native, emit_decode_with_native, emit_prefill_with,
 };
 use crate::weights::{
     QuantPart, WeightSpec, dequantize_affine, transpose_projection, weight_specs,
@@ -56,7 +56,9 @@ fn signature(mlir: &str) -> Vec<(Vec<usize>, String, String)> {
     let line = mlir
         .lines()
         .find(|l| l.contains("func.func public @main("))
-        .expect("an entry function");
+        .expect("an entry function")
+        // The native single decode takes its token and positions as bare `i32`.
+        .replace(": i32 loc", ": tensor<i32> loc");
     line.split("%arg")
         .skip(1)
         .map(|arg| {
@@ -103,7 +105,7 @@ fn words(name: &str, n: usize) -> Vec<u32> {
 }
 
 /// f16 bits of a positive scale in `[2^-5, 2^-4)` or a bias in `(-0.5, 0.5)`,
-/// both exact in f16.
+/// both exact in f16, bf16 and f32.
 fn metadata(name: &str, n: usize) -> Vec<u16> {
     let exponent = if name.ends_with(".scales") { 10 } else { 12 };
     let signed = name.ends_with(".biases");
@@ -111,7 +113,7 @@ fn metadata(name: &str, n: usize) -> Vec<u16> {
         .iter()
         .map(|w| {
             let sign = if signed { (w >> 16) & 0x8000 } else { 0 };
-            (sign | (exponent << 10) | (w & 0x3FF)) as u16
+            (sign | (exponent << 10) | (w & 0x3F8)) as u16
         })
         .collect()
 }
@@ -173,7 +175,7 @@ fn arguments(c: &Config, mlir: &str, quantized: &[String]) -> Vec<Tensor> {
                     Tensor::from_u32(shape.clone(), &words(name, n))
                 }
                 Some(_) => {
-                    assert_eq!(elt, "f16", "{loc}");
+                    assert_eq!(elt, c.quant_scale_dtype.elt(), "{loc}");
                     Tensor::new(shape.clone(), f16_values(&metadata(name, n)))
                 }
                 None => {
@@ -200,10 +202,23 @@ fn arguments(c: &Config, mlir: &str, quantized: &[String]) -> Vec<Tensor> {
         .collect()
 }
 
-/// Every value the token prefill (both projection layouts) and the two-row
-/// ragged decode return under `on`, against the graphs `off` emits over the
+/// Every value the token prefill (both projection layouts), the single-sequence
+/// decode and the two-row ragged decode return under `on` in each metadata
+/// dtype, against the graphs `off` emits over the
 /// same checkpoint.
 fn assert_same_outputs(on: &Config, off: &Config) {
+    for dtype in [
+        QuantScaleDtype::F16,
+        QuantScaleDtype::Bf16,
+        QuantScaleDtype::F32,
+    ] {
+        let mut on = on.clone();
+        on.quant_scale_dtype = dtype;
+        assert_same_outputs_in_one_dtype(&on, off);
+    }
+}
+
+fn assert_same_outputs_in_one_dtype(on: &Config, off: &Config) {
     let quantized: Vec<String> = weight_specs(on)
         .iter()
         .filter_map(|spec| match spec.quant_raw_part() {
@@ -234,6 +249,13 @@ fn assert_same_outputs(on: &Config, off: &Config) {
         assert!(packed[0].data.iter().all(|v| v.is_finite()));
         assert!(packed[0].data.iter().any(|v| *v != packed[0].data[0]));
         assert_eq!(packed, dense, "prefill in {layout:?}");
+        // The single-sequence engine decodes in `InOut` only.
+        if layout == ProjectionLayout::InOut {
+            let decode = |c: &Config| emit_decode_with_native(c, false, Precision::F32, None);
+            let packed = run(&on, &decode(&on));
+            assert!(packed[0].data.iter().all(|v| v.is_finite()));
+            assert_eq!(packed, run(&off, &decode(&off)), "single decode");
+        }
     }
     let ragged = |c: &Config| {
         emit_decode_ragged_with_native(c, 2, false, Precision::F32, None).expect("ragged emits")
@@ -251,9 +273,11 @@ fn packed_k_eq_v_layers_match_the_dequantized_graphs() {
     let mut on = off.clone();
     on.packed_args = true;
     assert!(on.supports_packed_quant());
+    let mut single = on.clone();
+    single.projection_layout = ProjectionLayout::InOut;
     for mlir in [
         emit_prefill_with(&on, false, Precision::F32),
-        emit_decode_with_native(&on, false, Precision::F32, None),
+        emit_decode_with_native(&single, false, Precision::F32, None),
     ] {
         for li in 0..on.n_layers {
             let has = |key: &str| mlir.contains(&format!("params['layers'][{li}]['{key}']"));
@@ -406,9 +430,7 @@ fn native_decode_covers_k_eq_v_layers_and_the_per_layer_input_head() {
                     *operands.entry(name).or_default() += 1;
                 }
             }
-            // The single decode takes its token and positions as bare `i32`.
-            let tensors = mlir.replace(": i32 loc", ": tensor<i32> loc");
-            for (i, (_, elt, loc)) in signature(&tensors).iter().enumerate() {
+            for (i, (_, elt, loc)) in signature(&mlir).iter().enumerate() {
                 let raw = elt == "i32" || loc.ends_with(".scales") || loc.ends_with(".biases");
                 let projection = raw && loc.starts_with("params") && !loc.contains("ple_embed");
                 let uses = operands.get(format!("%arg{i}").as_str()).copied();

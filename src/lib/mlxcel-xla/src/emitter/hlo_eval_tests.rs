@@ -221,6 +221,16 @@ impl Eval {
                 .collect();
             return Tensor::new(result_shape(rhs), data);
         }
+        // A bare scalar argument lifted to a rank-0 tensor.
+        if let Some(rest) = rhs.strip_prefix("tensor.from_elements ") {
+            return self.get(&operands(rest)[0]);
+        }
+        // A cache global before its first store: the empty (zeroed) cache.
+        if rhs.starts_with("util.global.load ") {
+            let shape = result_shape(rhs);
+            let n = shape.iter().product();
+            return Tensor::new(shape, vec![0.0; n]);
+        }
         let op = rhs
             .strip_prefix("stablehlo.")
             .unwrap_or_else(|| panic!("unsupported op {rhs}"));

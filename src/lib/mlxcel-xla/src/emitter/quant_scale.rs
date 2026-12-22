@@ -170,6 +170,20 @@ mod tests {
                     .contains("tensor<8192x32xf16> loc(\"params['layers'][0]['gate'].scales\")"),
                 "the default packed graph keeps f16 metadata"
             );
+            // f32 metadata needs no widening convert, so it is not a pure rename.
+            c.quant_scale_dtype = QuantScaleDtype::F32;
+            for f32_graph in [
+                emit_decode_with(&c, true, Precision::F32),
+                emit_prefill_with(&c, true, Precision::F32),
+            ] {
+                assert!(
+                    f32_graph.contains(
+                        "tensor<8192x32xf32> loc(\"params['layers'][0]['gate'].scales\")"
+                    ),
+                    "f32 metadata is declared f32"
+                );
+                assert!(!f32_graph.contains("xf16>"), "no f16 type remains");
+            }
             c.quant_scale_dtype = QuantScaleDtype::Bf16;
             let bf16_decode = emit_decode_with(&c, true, Precision::F32);
             let bf16_prefill = emit_prefill_with(&c, true, Precision::F32);
