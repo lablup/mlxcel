@@ -25,6 +25,9 @@
 //! issue #4201) are held as f32 too: `i32` values are exact below 2^24, an
 //! `i32` divide truncates, and a predicate is 1.0 or 0.0. A `convert` keeps the
 //! f32 value, so an f16 or bf16 graph is evaluated without its rounding.
+//! A `ui32` value (an MLX packed weight word, issue #4250) uses all 32 bits, so
+//! it is held as its bit pattern ([`Tensor::from_u32`]) until a `convert` reads
+//! it as a number.
 //!
 //! The contraction, slicing and cache-update ops (issue #4251) cover a whole
 //! dense decode graph: bind its arguments, and its KV cache globals with
@@ -43,6 +46,11 @@ impl Tensor {
     pub(crate) fn new(shape: Vec<usize>, data: Vec<f32>) -> Self {
         assert_eq!(shape.iter().product::<usize>(), data.len(), "{shape:?}");
         Self { shape, data }
+    }
+
+    /// A `ui32` tensor, each word held as its bit pattern.
+    pub(crate) fn from_u32(shape: Vec<usize>, words: &[u32]) -> Self {
+        Self::new(shape, words.iter().map(|&w| f32::from_bits(w)).collect())
     }
 }
 
@@ -235,6 +243,10 @@ impl Eval {
     }
 
     fn eval(&mut self, rhs: &str) -> Tensor {
+        // A bare scalar argument lifted to a rank-0 tensor.
+        if let Some(rest) = rhs.strip_prefix("tensor.from_elements ") {
+            return self.get(&operands(rest)[0]);
+        }
         let op = rhs
             .strip_prefix("stablehlo.")
             .or_else(|| rhs.strip_prefix("\"stablehlo."))
@@ -244,6 +256,48 @@ impl Eval {
         let shape = result_shape(rhs);
         let elt = result_elt(rhs);
         match head {
+            "constant" if elt == "ui32" => {
+                let text = rest
+                    .split_once("dense<")
+                    .and_then(|(_, r)| r.split_once('>'))
+                    .map(|(v, _)| v.trim_matches(['[', ']']))
+                    .expect("a ui32 constant");
+                let words: Vec<u32> = text.split(", ").map(|v| v.parse().unwrap()).collect();
+                let n = shape.iter().product();
+                let words = if words.len() == 1 {
+                    vec![words[0]; n]
+                } else {
+                    words
+                };
+                Tensor::from_u32(shape, &words)
+            }
+            "shift_right_logical" | "and" | "or" if elt == "ui32" => {
+                let ops = operands(rest);
+                let (a, b) = (self.get(&ops[0]), self.get(&ops[1]));
+                let words: Vec<u32> = a
+                    .data
+                    .iter()
+                    .zip(&b.data)
+                    .map(|(x, y)| (x.to_bits(), y.to_bits()))
+                    .map(|(x, y)| match head {
+                        "and" => x & y,
+                        "or" => x | y,
+                        _ => x.checked_shr(y).unwrap_or(0),
+                    })
+                    .collect();
+                Tensor::from_u32(shape, &words)
+            }
+            "and" | "or" => {
+                let ops = operands(rest);
+                let (a, b) = (self.get(&ops[0]), self.get(&ops[1]));
+                let f: fn(f32, f32) -> f32 = if head == "and" { f32::min } else { f32::max };
+                let data = a.data.iter().zip(&b.data).map(|(&x, &y)| f(x, y)).collect();
+                Tensor::new(shape, data)
+            }
+            "convert" if rest.contains("ui32>) ->") => {
+                let x = self.get(&operands(rest)[0]);
+                Tensor::new(shape, x.data.iter().map(|v| v.to_bits() as f32).collect())
+            }
             "constant" if elt == "i32" => {
                 let v: i32 = rest
                     .split_once("dense<")
@@ -353,10 +407,11 @@ impl Eval {
                 }
                 Tensor::new(shape, out)
             }
-            "negate" | "exponential" | "rsqrt" => {
+            "negate" | "exponential" | "tanh" | "rsqrt" => {
                 let x = self.get(&operands(rest)[0]);
                 let f: fn(f32) -> f32 = match head {
                     "negate" => |v| -v,
+                    "tanh" => f32::tanh,
                     "rsqrt" => |v| v.sqrt().recip(),
                     _ => f32::exp,
                 };

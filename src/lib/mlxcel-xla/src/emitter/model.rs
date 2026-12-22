@@ -35,13 +35,13 @@
 
 use super::builder::{Builder, Precision, ProjectionLayout, Ty, Val, precision_from_env};
 use super::config::{
-    BcdtNorm, Config, DeepStackConfig, MoeScoring, MropeLayout, NormStyle, SsmConfig, SsmKind,
-    WeightScheme,
+    BcdtNorm, Config, DeepStackConfig, MoeScoring, MropeLayout, NormStyle, QuantConfig, SsmConfig,
+    SsmKind, WeightScheme,
 };
 use super::delta::{self, DeltaConfig};
 use super::delta_model;
 use super::layer_attn::{AttnWindow, LayerAttn, RopeTableId};
-use super::moe::{self, ExpertProj, MoeBiasW, MoeDispatch, MoeLayerW, MoeSharedW};
+use super::moe::{self, MoeBiasW, MoeDispatch, MoeLayerW, MoeSharedW, StoredWeight};
 use super::moe_packed::PackedProj;
 use super::rope;
 use super::ssm::{self, BcdtNormW, Mamba1MixerW, Mamba2MixerW, SsmLayerState, SsmMixerW};
@@ -454,8 +454,8 @@ fn take_abi_scalar_arg(
 /// the packed path off) this is a single f32 arg, byte-identical to before. For an
 /// MLX affine-quantized checkpoint with `MLXCEL_XLA_QUANT=packed` (issue #516) it is
 /// THREE args, the packed `[out, in_/(32/bits)]` `ui32` weight and its
-/// `[out, in_/group_size]` `scales` / `biases` (f16, or bf16 when the checkpoint
-/// stores bf16, `Config::quant_scale_dtype`, issue #603), reconstructed to the `[out, in_]`
+/// `[out, in_/group_size]` `scales` / `biases` (in the checkpoint's own dtype,
+/// `Config::quant_scale_dtype`, issue #603), reconstructed to the `[out, in_]`
 /// f32 weight IN THE GRAPH via [`Builder::dequant_affine`]. That reconstruction is
 /// bit-identical to the host `dequantize_affine`, so the downstream forward (and its
 /// optional f16 contraction demotion) is unchanged and stays token-exact. The three
@@ -1054,6 +1054,42 @@ fn take_layer_weights(
     plamo2::offset_layer_norms(b, c, lw)
 }
 
+/// Declare the MLX affine triple of a tensor the graph gathers or slices before
+/// dequantizing: the packed `ui32` weight, then its scales and biases. A routed
+/// expert bank (`experts = Some(E)`) is flattened to one expert per row, a plain
+/// matrix keeps `[out, cols]`.
+#[allow(clippy::too_many_arguments)]
+fn take_packed_proj(
+    decls: &mut Vec<ArgDecl>,
+    idx: &mut usize,
+    c: &Config,
+    qc: &QuantConfig,
+    experts: Option<usize>,
+    out: usize,
+    in_: usize,
+    loc: String,
+) -> PackedProj {
+    let shape = |cols: usize| match experts {
+        Some(e) => vec![e, out * cols],
+        None => vec![out, cols],
+    };
+    let packed_ty = Ty::new(shape(in_ * qc.bits / 32), "ui32");
+    let meta_ty = Ty::new(shape(in_ / qc.group_size), c.quant_scale_dtype.elt());
+    let packed = take_arg(decls, idx, packed_ty, loc.clone());
+    let scales = take_arg(decls, idx, meta_ty.clone(), format!("{loc}.scales"));
+    let biases = take_arg(decls, idx, meta_ty, format!("{loc}.biases"));
+    PackedProj {
+        packed,
+        scales,
+        biases,
+        experts,
+        out,
+        in_,
+        bits: qc.bits,
+        group_size: qc.group_size,
+    }
+}
+
 /// Append a MoE layer's expert-bank args (issue #500): the router `[E, H]`, the
 /// three stacked expert projections `[E, I, H]` / `[E, I, H]` / `[E, H, I]`, and,
 /// when the family has a shared expert, its `[Is, H]` / `[Is, H]` / `[H, Is]` SwiGLU
@@ -1089,39 +1125,10 @@ fn take_moe_weights(decls: &mut Vec<ArgDecl>, idx: &mut usize, c: &Config, li: u
                 Some(e) => vec![e, out, in_],
                 None => vec![out, in_],
             };
-            ExpertProj::Dense(take_arg(decls, idx, Ty::f32(shape), loc))
+            StoredWeight::Dense(take_arg(decls, idx, Ty::f32(shape), loc))
         }
         Some(qc) => {
-            let in_packed = in_ * qc.bits / 32;
-            let n_groups = in_ / qc.group_size;
-            let shape = |cols: usize| match experts {
-                Some(e) => vec![e, out * cols],
-                None => vec![out, cols],
-            };
-            let scale_elt = c.quant_scale_dtype.elt();
-            let packed = take_arg(decls, idx, Ty::new(shape(in_packed), "ui32"), loc.clone());
-            let scales = take_arg(
-                decls,
-                idx,
-                Ty::new(shape(n_groups), scale_elt),
-                format!("{loc}.scales"),
-            );
-            let biases = take_arg(
-                decls,
-                idx,
-                Ty::new(shape(n_groups), scale_elt),
-                format!("{loc}.biases"),
-            );
-            ExpertProj::Packed(PackedProj {
-                packed,
-                scales,
-                biases,
-                experts,
-                out,
-                in_,
-                bits: qc.bits,
-                group_size: qc.group_size,
-            })
+            StoredWeight::Packed(take_packed_proj(decls, idx, c, qc, experts, out, in_, loc))
         }
     };
     let router = take_arg(decls, idx, Ty::f32(vec![e, h]), p("moe_router"));
