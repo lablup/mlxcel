@@ -20,6 +20,10 @@
 //! orphan also kept the host-wide GPU lock held. On Linux every tool started
 //! through [`tool_command`] therefore dies with its parent and inherits no
 //! descriptor besides stdin, stdout and stderr.
+//!
+//! The `iree-compile` of the Python wheel is a script that runs the real
+//! compiler as its own child, and the kernel drops the death signal at that
+//! fork. [`tool_command`] starts the wheel's binary directly instead.
 
 use std::ffi::OsStr;
 use std::process::Command;
@@ -31,8 +35,19 @@ use std::process::Command;
 /// wait for the child on the spawning thread, as `Command::output` and
 /// `Command::status` do. Other platforms get a plain `Command`.
 pub(crate) fn tool_command(program: impl AsRef<OsStr>) -> Command {
-    #[allow(unused_mut)]
-    let mut command = Command::new(program);
+    #[cfg(not(target_os = "linux"))]
+    let command = Command::new(program);
+    #[cfg(target_os = "linux")]
+    let mut command = {
+        let program = program.as_ref();
+        // The wrapper lets `IREE_TOOL_PATH` pick another binary; keep that.
+        let binary = if std::env::var_os("IREE_TOOL_PATH").is_none_or(|path| path.is_empty()) {
+            linux::wheel_binary(program.as_ref())
+        } else {
+            None
+        };
+        binary.map_or_else(|| Command::new(program), Command::new)
+    };
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
@@ -47,12 +62,30 @@ pub(crate) fn tool_command(program: impl AsRef<OsStr>) -> Command {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::io::{Error, Result};
+    use std::io::{Error, Read, Result};
+    use std::path::{Path, PathBuf};
 
     /// First descriptor after stdin, stdout and stderr.
     const FIRST_NON_STDIO_FD: libc::c_uint = 3;
     /// Upper bound of the per-descriptor fallback for kernels before 5.11.
     const FALLBACK_FD_LIMIT: libc::c_int = 65_536;
+
+    /// The binary that a wheel's console script `<venv>/bin/<tool>` runs, or
+    /// `None` when `program` is not such a script.
+    pub(super) fn wheel_binary(program: &Path) -> Option<PathBuf> {
+        let mut magic = [0; 2];
+        std::fs::File::open(program)
+            .and_then(|mut file| file.read_exact(&mut magic))
+            .ok()?;
+        if magic != *b"#!" {
+            return None;
+        }
+        let tool = Path::new("site-packages/iree/compiler/_mlir_libs").join(program.file_name()?);
+        std::fs::read_dir(program.parent()?.parent()?.join("lib"))
+            .ok()?
+            .filter_map(|entry| Some(entry.ok()?.path().join(&tool)))
+            .find(|binary| binary.is_file())
+    }
 
     /// The `pre_exec` hook for a child of process `parent`.
     pub(super) fn isolate_child(parent: u32) -> impl FnMut() -> Result<()> + Send + Sync + 'static {

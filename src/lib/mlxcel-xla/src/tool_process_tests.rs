@@ -59,6 +59,28 @@ fn a_missing_tool_still_reports_not_found() {
     assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
 }
 
+/// The wheel's `iree-compile` script would run the compiler as a grandchild,
+/// which the death signal does not reach.
+#[test]
+fn a_wheel_script_resolves_to_the_binary_it_runs() {
+    let venv = tempfile::tempdir().expect("temporary venv");
+    let write = |path: &str, text: &str| {
+        let path = venv.path().join(path);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+        std::fs::write(&path, text).expect("file");
+        path
+    };
+    let script = write("bin/iree-compile", "#!/usr/bin/python3\n");
+    assert_eq!(super::linux::wheel_binary(&script), None, "no wheel");
+    let binary = write(
+        "lib/python3.12/site-packages/iree/compiler/_mlir_libs/iree-compile",
+        "ELF",
+    );
+    assert_eq!(super::linux::wheel_binary(&script), Some(binary));
+    let native = write("bin/iree-compile", "\x7fELF");
+    assert_eq!(super::linux::wheel_binary(&native), None, "not a script");
+}
+
 /// Not a check of its own: the process that
 /// `a_tool_dies_with_the_process_that_started_it` kills.
 #[test]

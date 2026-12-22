@@ -369,7 +369,7 @@ MLXCEL_XLA_PRECISION=f32 scripts/xla/validate_arch.sh --model $M --device metal 
 MLXCEL_XLA_PRECISION=f16 scripts/xla/validate_arch.sh --model $M --device metal --batch 4 --requests 8 --maxcap 24 --skip-structural
 
 # near-tie rule on one f16 stream
-$PY spike/openxla/oracle_continuation.py --model $M --out out/oracle.json --top2 \
+$PY spike/openxla/oracle_continuation.py --model $M --out out/oracle.json \
   --prompt "In computer science, a linked list is" --max-new 40
 MLXCEL_XLA_PRECISION=f16 target/release/examples/xla_oracle_check --model $M --oracle out/oracle.json --device metal
 MLXCEL_XLA_PRECISION=f16 MLXCEL_BACKEND=xla MLXCEL_XLA_DEVICE=metal target/release/mlxcel generate \
