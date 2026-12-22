@@ -3051,8 +3051,9 @@ fn whole_graph_shape(name: &str, shape: &[usize]) -> Vec<usize> {
     let depthwise_conv = name.ends_with("mixer.conv1d.weight")
         || name.ends_with("mamba.conv1d.weight")
         || name.ends_with("linear_attn.conv1d.weight")
-        // LFM2's short conv (issue #4200).
-        || name.ends_with("conv.conv.weight")
+        // LFM2's short conv (issue #4200). The leading `.` keeps Kimi
+        // Linear's `q_conv.conv.weight` (declared `[C, K, 1]`) out.
+        || name.ends_with(".conv.conv.weight")
         || name.ends_with("temporal_block.conv_1d.weight");
     match shape {
         [channels, kernel, 1]
@@ -5265,6 +5266,7 @@ mod whole_graph_shape_tests {
             "model.layers.3.mamba.conv1d.weight",
             "model.layers.1.temporal_block.conv_1d.weight",
             "model.layers.0.linear_attn.conv1d.weight",
+            "model.layers.0.conv.conv.weight",
         ] {
             assert_eq!(whole_graph_shape(name, &[40, 4, 1]), [40, 1, 4], "{name}");
             assert_eq!(whole_graph_shape(name, &[40, 1, 4]), [40, 1, 4], "{name}");
