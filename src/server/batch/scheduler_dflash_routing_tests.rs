@@ -335,7 +335,7 @@ fn a_long_prompt_does_not_join_a_short_requests_window() {
     let _runtime = crate::initialize_runtime();
     let block_size = 7;
     let long = vec![1; 4097];
-    for (head, left_queued) in [(vec![1, 2, 3], 1), (vec![2; 4097], 0)] {
+    for (head, left_queued) in [(vec![1, 2, 3], true), (vec![2; 4097], false)] {
         let model = super::scheduler_muse_glimmer_support::tiny_muse_model();
         model.text.seed_window_verdicts(4, block_size);
         let mut sched = scheduler_over(
@@ -344,13 +344,84 @@ fn a_long_prompt_does_not_join_a_short_requests_window() {
         );
         let first = enqueue_for(&mut sched, &head, SamplingConfig::greedy(), 4);
         let _second = enqueue_for(&mut sched, &long, SamplingConfig::greedy(), 4);
+        let _third = enqueue_for(&mut sched, &[3, 2], SamplingConfig::greedy(), 4);
         let BatchSchedulerAction::Prefill(id) = sched.decide_action() else {
-            panic!("two queued requests must schedule a prefill");
+            panic!("queued requests must schedule a prefill");
         };
         sched.execute_prefill_action(id);
         assert!(receive_error(&first).contains("Drafter load failed"));
-        assert_eq!(sched.prefill_queue.len(), left_queued, "{}", head.len());
+        // The short request behind the long one does not jump ahead of it.
+        let queued: Vec<usize> = sched
+            .prefill_queue
+            .iter()
+            .map(|seq| seq.prompt_tokens.len())
+            .collect();
+        let expected = if left_queued { vec![4097, 2] } else { vec![] };
+        assert_eq!(queued, expected, "{}", head.len());
     }
+}
+
+/// A window with a resident drafter answers each request with its own budget,
+/// and a request cancelled before its prefill ends without an error.
+#[test]
+fn a_glimmer_window_answers_each_row_and_drops_a_cancelled_one() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _runtime = crate::initialize_runtime();
+    let block_size = 7;
+    let model = super::scheduler_muse_glimmer_support::tiny_muse_model();
+    model.text.seed_window_verdicts(4, block_size);
+    let mut sched = scheduler_over(
+        LoadedModel::MuseGlimmerVLM(model),
+        Some(missing_drafter_dflash_dispatch(block_size as u32)),
+    );
+    sched.speculative_drafter_slot.restore_unused(Box::new(
+        crate::models::muse_glimmer::drafter_backoff_tests::ScriptedDrafter {
+            propose: Box::new(|_, _| 0),
+            cost: Duration::ZERO,
+            window: None,
+            seen: Default::default(),
+        },
+    ));
+    let answered = [
+        (
+            enqueue_for(&mut sched, &[1, 2, 3], SamplingConfig::greedy(), 4),
+            4,
+        ),
+        (
+            enqueue_for(&mut sched, &[3, 2, 1, 2, 3], SamplingConfig::greedy(), 7),
+            7,
+        ),
+    ];
+    let cancelled = enqueue_for(&mut sched, &[2, 2], SamplingConfig::greedy(), 5);
+    sched
+        .prefill_queue
+        .iter()
+        .nth(2)
+        .expect("three queued")
+        .cancelled
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let BatchSchedulerAction::Prefill(id) = sched.decide_action() else {
+        panic!("queued requests must schedule a prefill");
+    };
+    sched.execute_prefill_action(id);
+    assert!(sched.prefill_queue.is_empty(), "all three rode one window");
+    for (rx, budget) in answered {
+        let done = loop {
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(GenerateEvent::Done(result)) => break result,
+                Ok(GenerateEvent::Error(error)) => panic!("window failed: {error}"),
+                Ok(_) => {}
+                Err(err) => panic!("the window did not answer the row: {err}"),
+            }
+        };
+        assert_eq!(done.completion_tokens, budget);
+    }
+    assert!(
+        !cancelled
+            .try_iter()
+            .any(|event| matches!(event, GenerateEvent::Error(_) | GenerateEvent::Done(_))),
+        "a cancelled row is dropped quietly"
+    );
 }
 
 /// The rule stays off for every other DFlash target: a rectangular batched

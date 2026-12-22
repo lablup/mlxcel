@@ -24,7 +24,7 @@ use crate::models::embedding_test_support::mlx_test_guard;
 use crate::models::muse_glimmer::drafter_backoff_tests::{ScriptedDrafter, greedy_chain};
 use crate::models::muse_glimmer::speculative_tests::spec_model;
 use crate::server::SpeculativeDispatch;
-use crate::server::batch::dflash_target::run_dflash_on_target;
+use crate::server::batch::dflash_target::{row_window_admits_prompt, run_dflash_on_target};
 use mlxcel_core::prefill_plan::PrefillSplits;
 
 fn scripted(cost: Duration) -> Box<dyn Drafter> {
@@ -165,6 +165,16 @@ fn a_row_cancelled_before_its_prefill_is_skipped() {
         row.cancel.store(true, Ordering::Relaxed);
     }
     assert!(window(&target, &rows, scripted(Duration::ZERO)).is_empty());
+}
+
+/// Short prompts always join a window; past 4096 tokens a prompt joins only a
+/// head at least as long.
+#[test]
+fn a_window_admits_a_prompt_up_to_the_larger_of_4096_and_its_heads() {
+    assert!(row_window_admits_prompt(3, 4096));
+    assert!(!row_window_admits_prompt(3, 4097));
+    assert!(row_window_admits_prompt(5000, 5000));
+    assert!(!row_window_admits_prompt(5000, 5001));
 }
 
 /// Item 3 through the server runner: a drafter that does not pay leaves the

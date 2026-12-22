@@ -4,6 +4,8 @@ Issue #4260. After #4185 a Glimmer server with its assistant drafter beat classi
 
 Host: Mac Studio, M3 Ultra, 512 GB. Target `muse-glimmer-30b-4bit`, drafter `Muse-Glimmer-30B-assistant`, `mlxcel-server --parallel 4 --no-kv-unified -c 8192`, no `MLXCEL_MTP_ALLOW_INEXACT`. Classic is the same binary without `--model-draft`, run just before the drafter server in one GPU-locked session.
 
+The server measurements used a release build of the code committed as `5d65c4243` (built from the working tree before that commit). The later commits `118b226ae` (token bias in sampled verify rows) and `2b2c5e56f` (memory and prompt-length bounds of a window) were not benchmarked. No request here carries a token bias, and every prompt is far below the two bounds.
+
 ## Results
 
 Aggregate tok/s over the whole request (prefill included), mean of all rounds. "Before" is the #4185 record of 2026-12-22.

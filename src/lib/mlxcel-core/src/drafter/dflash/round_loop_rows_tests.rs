@@ -515,6 +515,46 @@ fn cancel_and_stop_tokens_end_one_row() {
     }
 }
 
+/// A window picks its tokens from logits that carry the request's token bias
+/// once, in drafted rounds and in classic steps (no width: never drafts). The
+/// target's one-hot logits lead by 1, so a bias of 0.6 changes nothing unless
+/// it is applied twice.
+#[test]
+fn a_window_applies_the_token_bias_once() {
+    let budgets = [30; 4];
+    let biased = chain(&prompts()[0], 30)[10];
+    for widths in [all_widths(), vec![Vec::new(); 5]] {
+        let cancel = [const { AtomicBool::new(false) }; 4];
+        let window = run_with(
+            &INSTANT,
+            RowDrafter::new(&prompts(), |_, _| 3),
+            &budgets,
+            &[],
+            &cancel,
+            |mut g| {
+                g.sampler.token_bias.insert(biased, 0.6);
+                g.with_adaptive_width(false)
+            },
+            widths,
+        )
+        .expect("window");
+        for (row, prompt) in prompts().iter().enumerate() {
+            assert_eq!(window.text(row), chain(prompt, budgets[row]), "row {row}");
+        }
+    }
+    // And the bias is applied: past the lead it decides the token.
+    let mut generator = DFlashRowsGenerator::new(
+        Box::new(RowDrafter::new(&prompts(), |_, _| 3)),
+        SamplingConfig::greedy(),
+        all_widths(),
+    );
+    generator.sampler.token_bias.insert(2, 1.5);
+    let logits = ffi::from_slice_f32(&[1.0, 0.0, 0.0], &[1, 1, 3]);
+    let token = generator.argmax(&logits);
+    ffi::eval(&token);
+    assert_eq!(ffi::item_i32(&token), 2);
+}
+
 /// Non-finite draft scores end drafting for the window, not its requests
 /// (issue #4172).
 #[test]
