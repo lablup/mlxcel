@@ -29,6 +29,10 @@
 //! here, so the gate half cannot be taken from one end on one backend and the
 //! other end on the other.
 
+//!
+//! An `mlx_lm.convert` export stores the split bank instead, as the stacked
+//! `switch_mlp.{gate,up,down}_proj` tensors ([`granitemoe_bank`], issue #4252).
+
 use std::ops::Range;
 
 /// The fused gate/up bank's stem under the layer's MoE prefix.
@@ -36,6 +40,43 @@ pub const GRANITEMOE_GATE_UP: &str = "input_linear";
 
 /// The down-projection bank's stem under the layer's MoE prefix.
 pub const GRANITEMOE_DOWN: &str = "output_linear";
+
+/// The stacked bank's stem under the layer's MoE prefix in an
+/// `mlx_lm.convert` export.
+pub const GRANITEMOE_SWITCH_MLP: &str = "switch_mlp";
+
+/// How a GraniteMoE checkpoint stores one layer's routed experts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraniteMoeBank {
+    /// The original release's [`GRANITEMOE_GATE_UP`] / [`GRANITEMOE_DOWN`] pair.
+    FusedGateUp,
+    /// The stacked [`GRANITEMOE_SWITCH_MLP`] `gate_proj` / `up_proj` /
+    /// `down_proj` tensors, quantized or not.
+    SwitchMlp,
+}
+
+/// The bank layout of the layer whose MoE prefix is `moe_prefix`
+/// (`model.layers.0.block_sparse_moe`), from the checkpoint's tensor names:
+/// the stacked layout when all three `switch_mlp` projections are present,
+/// else the fused one when its gate/up bank is. `None` when neither is.
+#[must_use]
+pub fn granitemoe_bank(
+    moe_prefix: &str,
+    has_tensor: impl Fn(&str) -> bool,
+) -> Option<GraniteMoeBank> {
+    let stacked = ["gate_proj", "up_proj", "down_proj"].iter().all(|proj| {
+        has_tensor(&format!(
+            "{moe_prefix}.{GRANITEMOE_SWITCH_MLP}.{proj}.weight"
+        ))
+    });
+    if stacked {
+        Some(GraniteMoeBank::SwitchMlp)
+    } else if has_tensor(&format!("{moe_prefix}.{GRANITEMOE_GATE_UP}.weight")) {
+        Some(GraniteMoeBank::FusedGateUp)
+    } else {
+        None
+    }
+}
 
 /// The rows of each expert's fused `[2 * intermediate, hidden]` slab that hold
 /// the gate and the up projection.
@@ -86,6 +127,30 @@ mod tests {
         assert_eq!(split.gate, 0..512);
         assert_eq!(split.up, 512..1024);
         assert_eq!(split, fused_gate_up_rows(512));
+    }
+
+    #[test]
+    fn the_bank_layout_follows_the_tensor_names() {
+        let prefix = "model.layers.0.block_sparse_moe";
+        let layout = |stems: &[&str]| {
+            let names: Vec<String> = stems
+                .iter()
+                .map(|stem| format!("{prefix}.{stem}.weight"))
+                .collect();
+            granitemoe_bank(prefix, |n| names.iter().any(|name| name == n))
+        };
+        let switch = [
+            "switch_mlp.gate_proj",
+            "switch_mlp.up_proj",
+            "switch_mlp.down_proj",
+        ];
+        assert_eq!(layout(&switch), Some(GraniteMoeBank::SwitchMlp));
+        assert_eq!(
+            layout(&["input_linear", "output_linear"]),
+            Some(GraniteMoeBank::FusedGateUp)
+        );
+        assert_eq!(layout(&switch[..2]), None, "an incomplete stacked bank");
+        assert_eq!(layout(&["router.layer"]), None);
     }
 
     #[test]

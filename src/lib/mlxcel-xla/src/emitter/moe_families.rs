@@ -25,11 +25,14 @@
 //! | GLM-4.5 (`glm4_moe`), dots.llm1 (`dots1`), DeepSeek-V3 (`deepseek_v3`), GLM-4.7-Flash (`glm4_moe_lite`) | grouped sigmoid with a correction bias | stacked, leading dense layers |
 //! | DeepSeek-V2 (`deepseek_v2`) | softmax top-k (`greedy`) | stacked, leading dense layers |
 //! | ERNIE-4.5-MoE (`ernie4_5_moe`) | softmax, corrected selection | stacked, a dense/MoE layer schedule |
-//! | GraniteMoE (`granitemoe`) | softmax top-k, renormalized | fused gate/up (`input_linear`) |
+//! | GraniteMoE (`granitemoe`) | softmax top-k, renormalized | fused gate/up (`input_linear`), or stacked `switch_mlp` in an `mlx_lm.convert` export |
 //! | gpt-oss (`gpt_oss`) | softmax top-k, renormalized, router bias | stacked `experts`, clamped SwiGLU with biases |
 //! | Gemma 4 26B-A4B (`gemma4_text`, `enable_moe_block`) | top-k on scaled-input logits, softmax over the picks, per-expert scale | stacked `experts.switch_glu` GeGLU beside the dense MLP |
 //! | Llama 4 (`llama4_text`) | top-k by raw logit, sigmoid scales the expert input | stacked `experts`, ungated shared expert, a dense/MoE layer schedule |
 
+use mlxcel_model_spec::fused_gate_up::{
+    GRANITEMOE_DOWN, GRANITEMOE_GATE_UP, GRANITEMOE_SWITCH_MLP, GraniteMoeBank, granitemoe_bank,
+};
 use mlxcel_model_spec::gemma4_moe;
 use serde_json::Value;
 
@@ -517,23 +520,15 @@ pub(super) const ERNIE_CORRECTION_BIAS: &str = "moe_statics.e_score_correction_b
 /// GraniteMoE (`granitemoe`): the top `num_experts_per_tok` router logits,
 /// softmaxed among themselves. That is the softmax over all experts
 /// renormalized over the selected ones, which the softmax router emits with
-/// `norm_topk_prob`. No shared expert; the reader takes the fused `input_linear`
-/// / `output_linear` pair only and refuses every quantized checkpoint: a packed
-/// fused bank cannot be split into gate and up, and the `switch_mlp` layout of
-/// an `mlx_lm.convert` export (which the MLX backend accepts) is not read yet.
-pub(super) fn granitemoe(v: &Value, quantized: bool) -> Result<MoeConfig, String> {
+/// `norm_topk_prob`. No shared expert. The bank is the original release's fused
+/// `input_linear` / `output_linear` pair until [`adopt_granitemoe_bank`] finds
+/// the stacked `switch_mlp` layout of an `mlx_lm.convert` export in the
+/// checkpoint.
+pub(super) fn granitemoe(v: &Value) -> Result<MoeConfig, String> {
     let f = Fields {
         v,
         family: "granitemoe",
     };
-    if quantized {
-        return Err(
-            "granitemoe: quantized checkpoints are not supported on the XLA backend, \
-                    which reads only the unquantized fused input_linear gate/up bank; serve \
-                    this checkpoint on the MLX backend or use the unquantized checkpoint"
-                .to_string(),
-        );
-    }
     let n_experts = f.usize("num_local_experts")?;
     let top_k = f.usize("num_experts_per_tok")?;
     let inter = f.usize("intermediate_size")?;
@@ -558,8 +553,8 @@ pub(super) fn granitemoe(v: &Value, quantized: bool) -> Result<MoeConfig, String
         names: MoeTensorNames {
             router: Some("router.layer"),
             bank: ExpertBank::FusedGateUp {
-                gate_up: mlxcel_model_spec::fused_gate_up::GRANITEMOE_GATE_UP,
-                down: mlxcel_model_spec::fused_gate_up::GRANITEMOE_DOWN,
+                gate_up: GRANITEMOE_GATE_UP,
+                down: GRANITEMOE_DOWN,
             },
             shared: None,
             correction_bias: "gate.e_score_correction_bias",
@@ -569,6 +564,73 @@ pub(super) fn granitemoe(v: &Value, quantized: bool) -> Result<MoeConfig, String
         expert_bias: false,
         parallel_dense: false,
     })
+}
+
+/// Adopt the GraniteMoE checkpoint's expert bank layout
+/// ([`mlxcel_model_spec::fused_gate_up::granitemoe_bank`], shared with the MLX
+/// loader): the stacked `switch_mlp` bank when every layer ships it, the fused
+/// gate/up bank when every layer ships that. A checkpoint with a layer that
+/// has neither, or with a mix, is refused by name. No-op for any other config,
+/// and for a directory without weights.
+pub(super) fn adopt_granitemoe_bank(
+    config: &mut Config,
+    model_dir: &std::path::Path,
+) -> Result<(), String> {
+    let n_layers = config.n_layers;
+    let Some(moe) = config.moe.as_mut() else {
+        return Ok(());
+    };
+    if !matches!(moe.names.bank, ExpertBank::FusedGateUp { .. }) {
+        return Ok(());
+    }
+    if !model_dir.join("model.safetensors").is_file()
+        && !model_dir.join("model.safetensors.index.json").is_file()
+    {
+        return Ok(());
+    }
+    let files = super::recurrent_checkpoint::checkpoint_files(model_dir)?;
+    let header = super::quant_plan::checkpoint_header(files)?;
+    let mut adopted: Option<GraniteMoeBank> = None;
+    for li in 0..n_layers {
+        let prefix = format!("model.layers.{li}.{}", moe.weight_prefix);
+        let bank = granitemoe_bank(&prefix, |name| header.contains_key(name)).ok_or_else(|| {
+            format!(
+                "{}: GraniteMoE layer {li} ships neither the \
+                 `{prefix}.{GRANITEMOE_SWITCH_MLP}.{{gate,up,down}}_proj.weight` bank nor \
+                 `{prefix}.{GRANITEMOE_GATE_UP}.weight`",
+                model_dir.display()
+            )
+        })?;
+        if adopted.is_some_and(|first| first != bank) {
+            return Err(format!(
+                "{}: GraniteMoE layers mix the fused {GRANITEMOE_GATE_UP} and the stacked \
+                 {GRANITEMOE_SWITCH_MLP} expert banks; expected one layout for every layer",
+                model_dir.display()
+            ));
+        }
+        adopted = Some(bank);
+    }
+    if adopted == Some(GraniteMoeBank::SwitchMlp) {
+        moe.names.bank = ExpertBank::Stacked(GRANITEMOE_SWITCH_MLP);
+    }
+    Ok(())
+}
+
+/// Refuse a quantized checkpoint whose expert bank is the fused gate/up
+/// tensor: a packed fused bank cannot be split into gate and up. Runs once the
+/// bank layout is final, so for a model directory after
+/// [`adopt_granitemoe_bank`].
+pub(super) fn refuse_quantized_fused_bank(config: &Config) -> Result<(), String> {
+    match config.moe.as_ref().map(|moe| moe.names.bank) {
+        Some(ExpertBank::FusedGateUp { gate_up, .. }) if config.quantization.is_some() => {
+            Err(format!(
+                "granitemoe: a quantized fused {gate_up} gate/up expert bank cannot be split \
+                 into gate and up; use an mlx_lm.convert export, whose stacked \
+                 {GRANITEMOE_SWITCH_MLP} bank is supported, or the unquantized checkpoint"
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Adopt the ERNIE-4.5-MoE checkpoint's router: the corrected router when
