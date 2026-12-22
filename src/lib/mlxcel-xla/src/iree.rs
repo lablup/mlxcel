@@ -2911,7 +2911,10 @@ where
                 let mut dims = [0i64; 4];
                 match &specs[i] {
                     WeightSpec::Whole(_) => {
-                        let shape = &whole_graph_shape(name, shape);
+                        let shape = &match ernie_bias_graph_shape(cfg, name, shape) {
+                            Some(shape) => shape,
+                            None => whole_graph_shape(name, shape),
+                        };
                         let rank = checked_ffi_int(shape.len(), &format!("weight {name} rank"))?;
                         for (k, &s) in shape.iter().enumerate() {
                             dims[k] = checked_ffi_i64(s, &format!("weight {name} dim {k}"))?;
@@ -3082,6 +3085,22 @@ where
 #[cfg(test)]
 #[path = "iree_checkpoint_tests.rs"]
 mod checkpoint_layout_tests;
+
+/// The `[1, E]` the ERNIE-4.5-MoE graph declares its correction bias with, for
+/// a checkpoint that stores it as `[E]` (issue #4245). `None` for any other
+/// tensor; the sigmoid-routed families declare theirs `[E]`.
+fn ernie_bias_graph_shape(cfg: &Config, name: &str, shape: &[usize]) -> Option<Vec<usize>> {
+    let moe = cfg.moe.as_ref()?;
+    match shape {
+        [experts]
+            if moe.scoring == crate::emitter::config::MoeScoring::SoftmaxCorrected
+                && name.ends_with(moe.names.correction_bias) =>
+        {
+            Some(vec![1, *experts])
+        }
+        _ => None,
+    }
+}
 
 /// The shape a whole-tensor weight is declared with in the graph. MLX
 /// conversions store a Mamba2 depthwise conv as `[C, K, 1]`, while the graph

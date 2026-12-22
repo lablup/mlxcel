@@ -462,3 +462,30 @@ fn granite_hybrid_checks_a_mixed_bit_router_at_its_declared_width() {
         .expect_err("an 8-bit router read at the 4-bit default");
     assert!(error.contains(router), "{error}");
 }
+
+/// LFM2-MoE renormalizes with its reference's `1e-6` (transformers
+/// `Lfm2MoeSparseMoeBlock`, mlx-lm `lfm2_moe.py`), not the `1e-20` of the
+/// DeepSeek-V3 router (issue #4245), and the constant reaches the graph.
+#[test]
+fn lfm2_moe_renormalizes_with_its_own_eps() {
+    let c = parse(LFM2_MOE);
+    let mut deepseek = c.clone();
+    let MoeScoring::Sigmoid { norm_eps, .. } = &mut deepseek.moe.as_mut().expect("moe").scoring
+    else {
+        panic!("sigmoid router");
+    };
+    assert_eq!(*norm_eps, 1e-6);
+    *norm_eps = 1e-20;
+    let decode = |c: &Config| emit_decode(c, true);
+    let (own, other) = (decode(&c), decode(&deepseek));
+    let changed: Vec<(&str, &str)> = own
+        .lines()
+        .zip(other.lines())
+        .filter(|(a, b)| a != b)
+        .collect();
+    assert_eq!(own.lines().count(), other.lines().count());
+    assert!(!changed.is_empty());
+    for (a, _) in changed {
+        assert!(a.contains("stablehlo.constant"), "{a}");
+    }
+}

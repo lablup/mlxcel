@@ -178,10 +178,25 @@ fn granite_hybrid_conv_and_projection_derivations() {
 }
 
 #[test]
-fn granite_hybrid_time_step_limit_defaults_to_ssm_update_default() {
-    // Granite passes no explicit limit, so it falls back to (0.001, 100.0).
+fn granite_hybrid_time_step_limit_defaults_to_no_clamp() {
+    // Granite passes no explicit limit, so `dt` is not clamped: transformers'
+    // `GraniteMoeHybridConfig.time_step_limit` and `mamba_ssm` `Mamba2`'s
+    // `dt_limit` both default to `(0, inf)`. mlx-lm uses `(0.001, 100.0)`.
     let args: ModelArgs = serde_json::from_str(GRANITE_4_350M_CONFIG).expect("parse config");
-    assert_eq!(args.time_step_limit, (0.001, 100.0));
+    assert_eq!(args.time_step_limit, (0.0, f32::INFINITY));
+}
+
+#[test]
+fn granite_hybrid_declared_time_step_limit_is_read() {
+    let mut config: serde_json::Value = serde_json::from_str(GRANITE_4_350M_CONFIG).unwrap();
+    for (declared, want) in [
+        (serde_json::json!([0.001, 100.0]), (0.001, 100.0)),
+        (serde_json::json!([0.0, "Infinity"]), (0.0, f32::INFINITY)),
+    ] {
+        config["time_step_limit"] = declared;
+        let args: ModelArgs = serde_json::from_value(config.clone()).expect("parse config");
+        assert_eq!(args.time_step_limit, want);
+    }
 }
 
 #[test]
@@ -557,14 +572,14 @@ fn granite_nested_yarn_rope_type_still_lifts_theta() {
 }
 
 #[test]
-fn granite_flat_rope_theta_wins_over_nested_rope_parameters() {
+fn granite_nested_rope_theta_wins_over_the_flat_one() {
     let mut config = granite_transformers5_config(serde_json::json!({
         "rope_theta": 10000000,
         "rope_type": "default"
     }));
     config["rope_theta"] = serde_json::json!(500_000);
     let args: ModelArgs = serde_json::from_value(config).unwrap();
-    assert_eq!(args.rope_theta, 500_000.0);
+    assert_eq!(args.rope_theta, 10_000_000.0);
 }
 
 pub(crate) fn batching_model() -> super::granitemoehybrid::GraniteMoeHybridModel {

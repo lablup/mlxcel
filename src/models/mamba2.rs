@@ -105,7 +105,11 @@ fn default_time_step_limit() -> (f32, f32) {
     (0.0, f32::INFINITY)
 }
 
-fn deserialize_time_step_limit<'de, D>(deserializer: D) -> Result<(f32, f32), D::Error>
+/// Read `time_step_limit`, whose upper bound a JSON writer may spell as a
+/// string or `null` for infinity.
+///
+/// Used by: Mamba2, GraniteMoeHybrid.
+pub(super) fn deserialize_time_step_limit<'de, D>(deserializer: D) -> Result<(f32, f32), D::Error>
 where
     D: serde::Deserializer<'de>,
 {

@@ -299,11 +299,31 @@ pub struct TextArgs {
     #[serde(default = "default_attn_scale")]
     pub attn_scale: f32,
 
+    /// Per layer, 1 when it rotates with RoPE and 0 when it is a NoPE layer.
+    #[serde(default)]
+    pub no_rope_layers: Option<Vec<u64>>,
+
+    /// Without `no_rope_layers`, every this-many-th layer is NoPE.
+    #[serde(default)]
+    pub no_rope_layer_interval: Option<usize>,
+
+    /// Per layer, `chunked_attention` or `full_attention`; the RoPE layers are
+    /// the chunked ones when absent.
+    #[serde(default)]
+    pub layer_types: Option<Vec<String>>,
+
     #[serde(default)]
     pub group_size: Option<i32>,
 
     #[serde(default)]
     pub bits: Option<i32>,
+}
+
+/// One layer's entry in the schedule of [`TextArgs::layer_schedule`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LayerSchedule {
+    pub(crate) uses_rope: bool,
+    pub(crate) chunked: bool,
 }
 
 mlxcel_core::impl_rope_lifting_deserialize!(TextArgs);
@@ -331,6 +351,29 @@ impl TextArgs {
 
     pub fn bits(&self) -> i32 {
         self.bits.unwrap_or(4)
+    }
+
+    /// Whether layer `layer_idx` rotates with RoPE and attends in chunks, by
+    /// the rules the OpenXLA reader shares ([`mlxcel_model_spec::llama4`]).
+    pub(crate) fn layer_schedule(&self, layer_idx: usize) -> Result<LayerSchedule, String> {
+        use mlxcel_model_spec::llama4::{chunked_layers, uses_rope_layers};
+        let uses_rope = uses_rope_layers(
+            self.no_rope_layers.as_deref(),
+            self.no_rope_layer_interval,
+            self.num_hidden_layers,
+        )?;
+        let layer_types: Option<Vec<&str>> = self
+            .layer_types
+            .as_ref()
+            .map(|types| types.iter().map(String::as_str).collect());
+        let chunked = chunked_layers(layer_types.as_deref(), &uses_rope)?;
+        match (uses_rope.get(layer_idx), chunked.get(layer_idx)) {
+            (Some(&uses_rope), Some(&chunked)) => Ok(LayerSchedule { uses_rope, chunked }),
+            _ => Err(format!(
+                "Llama 4 layer {layer_idx} is outside num_hidden_layers = {}",
+                self.num_hidden_layers
+            )),
+        }
     }
 }
 
@@ -632,6 +675,8 @@ pub struct CxxAttention {
     pub scale: f32,
     pub use_rope: bool,
     pub use_qk_norm: bool,
+    /// The eps of the weightless q/k norm: the config's `rms_norm_eps`.
+    pub qk_norm_eps: f32,
     /// Traditional, `rope_scaling`-aware rotation (#3120).
     pub(crate) rope: Llama4Rope,
     pub attn_temperature_tuning: i32,
@@ -678,8 +723,8 @@ impl CxxAttention {
         if self.use_qk_norm {
             let q_dtype = mlxcel_core::array_dtype(&q);
             let norm_weight = mlxcel_core::ones(&[self.head_dim], q_dtype);
-            q = mlxcel_core::fast_rms_norm(&q, &norm_weight, 1e-6);
-            k = mlxcel_core::fast_rms_norm(&k, &norm_weight, 1e-6);
+            q = mlxcel_core::fast_rms_norm(&q, &norm_weight, self.qk_norm_eps);
+            k = mlxcel_core::fast_rms_norm(&k, &norm_weight, self.qk_norm_eps);
         }
 
         // Temperature tuning for dense layers (no RoPE)
@@ -757,8 +802,8 @@ impl CxxAttention {
         if self.use_qk_norm {
             let q_dtype = mlxcel_core::array_dtype(&q);
             let norm_weight = mlxcel_core::ones(&[self.head_dim], q_dtype);
-            q = mlxcel_core::fast_rms_norm(&q, &norm_weight, 1e-6);
-            k = mlxcel_core::fast_rms_norm(&k, &norm_weight, 1e-6);
+            q = mlxcel_core::fast_rms_norm(&q, &norm_weight, self.qk_norm_eps);
+            k = mlxcel_core::fast_rms_norm(&k, &norm_weight, self.qk_norm_eps);
         }
 
         let attn_out = attend_batched_rows(&q, &k, &v, caches, self.scale, None);
@@ -802,8 +847,8 @@ impl CxxAttention {
         if self.use_qk_norm {
             let q_dtype = mlxcel_core::array_dtype(&q);
             let norm_weight = mlxcel_core::ones(&[self.head_dim], q_dtype);
-            q = mlxcel_core::fast_rms_norm(&q, &norm_weight, 1e-6);
-            k = mlxcel_core::fast_rms_norm(&k, &norm_weight, 1e-6);
+            q = mlxcel_core::fast_rms_norm(&q, &norm_weight, self.qk_norm_eps);
+            k = mlxcel_core::fast_rms_norm(&k, &norm_weight, self.qk_norm_eps);
         }
 
         if self.attn_temperature_tuning != 0 && !self.use_rope {
@@ -922,12 +967,12 @@ impl CxxAttention {
         if self.use_qk_norm {
             let q_dtype = mlxcel_core::array_dtype(&q);
             let norm_weight = mlxcel_core::ones(&[self.head_dim], q_dtype);
-            q = mlxcel_core::fast_rms_norm(&q, &norm_weight, 1e-6);
+            q = mlxcel_core::fast_rms_norm(&q, &norm_weight, self.qk_norm_eps);
             if check_nan("q_after_qknorm", &q) {
                 return q;
             }
 
-            k = mlxcel_core::fast_rms_norm(&k, &norm_weight, 1e-6);
+            k = mlxcel_core::fast_rms_norm(&k, &norm_weight, self.qk_norm_eps);
             if check_nan("k_after_qknorm", &k) {
                 return k;
             }
@@ -1000,6 +1045,11 @@ pub struct TransformerBlock {
     pub input_layernorm: RMSNorm,
     pub post_attention_layernorm: RMSNorm,
     pub layer_idx: usize,
+    /// Whether the layer attends in `attention_chunk_size` blocks and keeps a
+    /// `ChunkedKVCache`; the others attend to the whole context with a plain
+    /// `KVCache`. The cache builder, the masks and the storage report all read
+    /// this, so they cannot drift (issue #2790).
+    pub chunked: bool,
 }
 
 impl TransformerBlock {
@@ -1132,7 +1182,7 @@ pub struct Llama4CxxModel {
 }
 
 impl Llama4CxxModel {
-    /// The dense (global) layers' prefill mask: `None` for a decode row or
+    /// The full-attention layers' prefill mask: `None` for a decode row or
     /// where MLX's causal mode applies and fuses
     /// ([`mlxcel_core::utils::prefill_causal_mask`], #3072). Every layer
     /// shares one attention geometry.
@@ -1153,7 +1203,7 @@ impl Llama4CxxModel {
         mlxcel_core::utils::prefill_causal_mask(seq_len, offset, batch, attention, dtype)
     }
 
-    /// The MoE (chunked) layers' prefill mask. `None` for a decode row, and
+    /// The chunked layers' prefill mask. `None` for a decode row, and
     /// for a prefill where MLX's causal mode applies
     /// ([`mlxcel_core::utils::prefill_uses_causal_mode`]: one row, no
     /// speculative verify, `MLXCEL_PREFILL_CAUSAL_MODE` not `0`), where
@@ -1170,10 +1220,16 @@ impl Llama4CxxModel {
         if seq_len <= 1 || mlxcel_core::utils::prefill_uses_causal_mode(seq_len, batch, false) {
             return None;
         }
+        // The first chunked layer's cache: layer 0 can be a full-attention one,
+        // whose plain cache is never trimmed.
+        let (cache, _) = caches
+            .iter()
+            .zip(&self.layers)
+            .find(|(_, layer)| layer.chunked)?;
         Some(create_chunked_attention_mask(
             seq_len,
-            caches[0].start_position(),
-            caches[0].layer_offset(),
+            cache.start_position(),
+            cache.layer_offset(),
             self.attention_chunk_size,
         ))
     }
@@ -1194,25 +1250,24 @@ impl Llama4CxxModel {
 
         // Trim chunked caches before processing (like Python's maybe_trim_front)
         for (idx, cache) in caches.iter_mut().enumerate() {
-            if uses_chunked_cache(idx) {
+            if self.layers[idx].chunked {
                 cache.maybe_trim_front();
             }
         }
 
-        // The MoE (chunked) layers usually take no mask: their cache runs
+        // The chunked layers usually take no mask: their cache runs
         // the chunked attention per query chunk in MLX's causal mode (#3100).
         let chunk_mask = self.chunked_prefill_mask(seq_len, shape[0], caches);
         let offset = caches[0].layer_offset();
 
-        // Create global mask for dense layers. A single row leaves causality
+        // The full-attention layers' mask. A single row leaves causality
         // to MLX's causal mode where MLX fuses it (#3072); `KVCache::attend`
         // runs the causal helper for a mask-less multi-token step.
         let global_mask = self.global_prefill_mask(seq_len, offset, shape[0], &h);
 
         // Pass through transformer layers with appropriate masks
         for (idx, layer) in self.layers.iter().enumerate() {
-            // MoE layers use chunked attention, dense layers use global attention
-            let mask = if uses_chunked_cache(idx) {
+            let mask = if layer.chunked {
                 chunk_mask.as_deref()
             } else {
                 global_mask.as_deref()
@@ -1246,7 +1301,7 @@ impl Llama4CxxModel {
 
         // Trim chunked caches before processing
         for (idx, cache) in caches.iter_mut().enumerate() {
-            if uses_chunked_cache(idx) {
+            if self.layers[idx].chunked {
                 cache.maybe_trim_front();
             }
         }
@@ -1258,7 +1313,7 @@ impl Llama4CxxModel {
         let global_mask = self.global_prefill_mask(seq_len, offset, shape[0], &h);
 
         for (idx, layer) in self.layers.iter().enumerate() {
-            let mask = if uses_chunked_cache(idx) {
+            let mask = if layer.chunked {
                 chunk_mask.as_deref()
             } else {
                 global_mask.as_deref()
@@ -1310,7 +1365,7 @@ impl Llama4CxxModel {
 
         for caches in batch_caches.iter_mut() {
             for (idx, cache) in caches.iter_mut().enumerate() {
-                if uses_chunked_cache(idx) {
+                if self.layers[idx].chunked {
                     cache.maybe_trim_front();
                 }
             }
@@ -1443,7 +1498,7 @@ impl Llama4CxxModel {
     }
 
     /// Create Llama4 caches for iGQA pattern
-    /// MoE layers (non-4th) use ChunkedKVCache, dense layers (4th) use regular KVCache
+    /// Chunked layers use ChunkedKVCache, full-attention layers use regular KVCache
     pub fn make_llama4_caches(&self) -> Vec<Llama4Cache> {
         self.make_llama4_caches_with_modes(None)
     }
@@ -1456,29 +1511,19 @@ impl Llama4CxxModel {
         self.layers
             .iter()
             .enumerate()
-            .map(|(idx, _)| {
+            .map(|(idx, layer)| {
                 let mode = modes
                     .map(|modes| modes.mode_for_layer(idx))
                     .unwrap_or(KVCacheMode::Fp16);
-                if uses_chunked_cache(idx) {
-                    // MoE layer: use chunked cache
+                if layer.chunked {
                     warn_llama4_chunked_kv_mode_ignored(mode);
                     Llama4Cache::Chunked(ChunkedKVCache::new(chunk_size))
                 } else {
-                    // Dense layer: use regular cache
                     Llama4Cache::Regular(KVCache::new_with_mode(mode))
                 }
             })
             .collect()
     }
-}
-
-/// Whether layer `idx` is a chunked-attention (MoE) layer with a
-/// `ChunkedKVCache`; every fourth layer is dense with a plain `KVCache`. The
-/// cache builder, the masks and the storage report all ask this, so they
-/// cannot drift (issue #2790).
-pub(crate) fn uses_chunked_cache(idx: usize) -> bool {
-    !(idx + 1).is_multiple_of(4)
 }
 
 fn warn_llama4_chunked_kv_mode_ignored(mode: KVCacheMode) {
@@ -1537,6 +1582,7 @@ impl TransformerBlock {
             input_layernorm,
             post_attention_layernorm,
             layer_idx,
+            chunked: args.layer_schedule(layer_idx)?.chunked,
         })
     }
 }
@@ -1556,8 +1602,8 @@ impl CxxAttention {
         let v_proj = load_quantized_linear(weights, &format!("{}.v_proj", attn_prefix), args)?;
         let o_proj = load_quantized_linear(weights, &format!("{}.o_proj", attn_prefix), args)?;
 
-        // RoPE unused for dense layers (every 4th layer)
-        let use_rope = mlxcel_model_spec::llama4::default_uses_rope(layer_idx);
+        // A NoPE layer skips the rotation and the q/k norm.
+        let use_rope = args.layer_schedule(layer_idx)?.uses_rope;
         let rope = Llama4Rope::from_args(args);
 
         Ok(Self {
@@ -1571,6 +1617,7 @@ impl CxxAttention {
             scale: 1.0 / (args.head_dim as f32).sqrt(),
             use_rope,
             use_qk_norm: args.use_qk_norm && use_rope,
+            qk_norm_eps: args.rms_norm_eps,
             rope,
             attn_temperature_tuning: args.attn_temperature_tuning,
             floor_scale: args.floor_scale,
@@ -1780,10 +1827,10 @@ impl Llama4Wrapper {
         }
     }
 
-    /// What layer `layer_idx` keeps: a chunked cache on MoE layers or a full
-    /// cache on every fourth (dense) layer.
+    /// What layer `layer_idx` keeps: a chunked cache on chunked-attention
+    /// layers or a full cache on full-attention ones.
     fn layer_kind(model: &Llama4CxxModel, layer_idx: usize) -> LayerStateKind {
-        if uses_chunked_cache(layer_idx) {
+        if model.layers[layer_idx].chunked {
             LayerStateKind::Chunked {
                 chunk: model.attention_chunk_size as i32,
             }

@@ -353,6 +353,7 @@ fn sigmoid_route(
         topk_group,
         routed_scaling_factor,
         norm_topk_prob,
+        norm_eps,
     } = moe.scoring
     else {
         unreachable!("sigmoid_route called for a softmax router")
@@ -377,10 +378,11 @@ fn sigmoid_route(
         for value in &vals[1..] {
             denom = b.add(&denom, value);
         }
-        // HF/MLX add this guard before dividing. It is normally invisible for
-        // sigmoid scores, but keeps the graph defined when very negative f32
-        // logits underflow every selected score to zero.
-        let epsilon = b.const_f32(1e-20);
+        // HF/MLX add this guard before dividing, `1e-20` or LFM2-MoE's `1e-6`.
+        // `1e-20` is normally invisible for sigmoid scores, but keeps the graph
+        // defined when very negative f32 logits underflow every selected score
+        // to zero.
+        let epsilon = b.const_f32(norm_eps);
         let epsilon = b.broadcast(&epsilon, &[], vec![n]);
         denom = b.add(&denom, &epsilon);
         vals.iter()
