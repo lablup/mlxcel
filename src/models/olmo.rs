@@ -25,6 +25,10 @@ use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_deco
 use mlxcel_core::layers::{Embedding, KVCache, LayerNorm, UnifiedLinear};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
+use mlxcel_model_spec::dense_family::{
+    NormKind, OLMO, OLMO_DEFAULT_MLP_RATIO, OLMO_DEFAULT_ROPE_THETA, OLMO_NORM_EPS,
+    olmo_mlp_hidden_size,
+};
 use serde::Deserialize;
 use std::path::Path;
 
@@ -59,7 +63,7 @@ pub struct ModelArgs {
 mlxcel_core::impl_rope_lifting_deserialize!(ModelArgs);
 
 fn default_mlp_ratio() -> usize {
-    4
+    OLMO_DEFAULT_MLP_RATIO
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -69,7 +73,17 @@ pub struct Quantization {
 }
 
 fn default_rope_theta() -> f32 {
-    10000.0
+    OLMO_DEFAULT_ROPE_THETA
+}
+
+/// One of OLMo's norms. The family's LayerNorm has no learned parameters
+/// (`NormKind::NonParametricLayerNorm` in the shared family facts, which the
+/// OpenXLA emitter reads too, #4194), so the checkpoint has no norm tensors and
+/// the weight is ones.
+fn parameter_free_norm(d_model: usize) -> LayerNorm {
+    debug_assert_eq!(OLMO.norm, NormKind::NonParametricLayerNorm);
+    let weight = mlxcel_core::ones(&[d_model as i32], mlxcel_core::dtype::FLOAT32);
+    LayerNorm::new(weight, None, OLMO_NORM_EPS)
 }
 
 impl ModelArgs {
@@ -77,10 +91,10 @@ impl ModelArgs {
         self.d_model / self.n_heads
     }
 
-    /// Get mlp_hidden_size, calculating from d_model * mlp_ratio if not specified
-    pub fn get_mlp_hidden_size(&self) -> usize {
-        self.mlp_hidden_size
-            .unwrap_or(self.d_model * self.mlp_ratio)
+    /// Get mlp_hidden_size, calculating from d_model * mlp_ratio if not
+    /// specified; `None` when that product overflows.
+    pub fn get_mlp_hidden_size(&self) -> Option<usize> {
+        olmo_mlp_hidden_size(self.d_model, self.mlp_hidden_size, self.mlp_ratio)
     }
 
     pub fn group_size(&self) -> i32 {
@@ -332,13 +346,8 @@ impl OlmoTransformerBlock {
         let self_attn = OlmoAttention::from_weights(weights, args, &prefix)?;
         let mlp = OlmoMLP::from_weights(weights, args, &prefix)?;
 
-        // OLMo uses LayerNorm without affine parameters (no weight/bias in weights)
-        // Create identity LayerNorm with ones for weight and no bias
-        let att_norm_weight =
-            mlxcel_core::ones(&[args.d_model as i32], mlxcel_core::dtype::FLOAT32);
-        let att_norm = LayerNorm::new(att_norm_weight, None, 1e-5);
-        let ff_norm_weight = mlxcel_core::ones(&[args.d_model as i32], mlxcel_core::dtype::FLOAT32);
-        let ff_norm = LayerNorm::new(ff_norm_weight, None, 1e-5);
+        let att_norm = parameter_free_norm(args.d_model);
+        let ff_norm = parameter_free_norm(args.d_model);
 
         Ok(Self {
             self_attn,
@@ -457,9 +466,7 @@ impl OlmoModel {
             blocks.push(block);
         }
 
-        // Load final norm (without affine)
-        let norm_weight = mlxcel_core::ones(&[args.d_model as i32], mlxcel_core::dtype::FLOAT32);
-        let norm = LayerNorm::new(norm_weight, None, 1e-5);
+        let norm = parameter_free_norm(args.d_model);
 
         // Load output projection if not tied
         let ff_out = if !args.weight_tying {
@@ -534,8 +541,8 @@ impl LanguageModel for OlmoModel {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        // OLMo standard EOS token
-        vec![50279]
+        // `<|endoftext|>`, from the shared stop table (#4194).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("olmo")
     }
 }
 

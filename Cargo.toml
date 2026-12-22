@@ -5,12 +5,12 @@
 # `cargo build --release --target aarch64-apple-darwin --locked` included, which
 # would start compiling the default-off `mlxcel-xla` into every release build.
 #
-# The consequence is that a command must say `--workspace` to see all five
+# The consequence is that a command must say `--workspace` to see all six
 # members, and until #1007 the quality gate did not: `make verify-test` and
 # `make verify-clippy` covered the root package only, leaving 1754 tests across
 # the others (1354 of them mlxcel-core's) and the whole of their test-target
 # lint surface ungated. Both targets now pass `--workspace` explicitly. If you
-# add a sixth member, they pick it up with no change here.
+# add a seventh member, they pick it up with no change here.
 #
 # `mlxcel-mlx-pin` is a leaf with no production role: it hosts the unit tests
 # for the MLX-pin logic in `mlxcel-core/build_support/mlx_pin.rs` so that logic
@@ -22,6 +22,7 @@ members = [
     ".",
     "src/lib/mlxcel-core",
     "src/lib/mlxcel-mlx-pin",
+    "src/lib/mlxcel-model-spec",
     "src/lib/mlxcel-surgery",
     "src/lib/mlxcel-xla",
 ]
@@ -164,6 +165,9 @@ voicechat-mic = ["dep:cpal"]
 [dependencies]
 # MLX - mlxcel-core (direct C++ bindings via cxx)
 mlxcel-core = { path = "src/lib/mlxcel-core", default-features = false }
+
+# Backend-neutral model facts shared by the MLX and OpenXLA paths (#4203).
+mlxcel-model-spec = { path = "src/lib/mlxcel-model-spec" }
 
 # Axis A weight-load surgery — opt-in via the `surgery` feature above.
 mlxcel-surgery = { path = "src/lib/mlxcel-surgery", optional = true }

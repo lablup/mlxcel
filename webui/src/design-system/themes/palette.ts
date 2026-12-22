@@ -63,10 +63,10 @@ export interface ProductPalette {
 /** System fonts only: the WebUI loads nothing from another origin. */
 const SYSTEM_FONT = { family: '-apple-system', fallbacks: 'BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif' };
 
-/** The system font for every role, headings at 600. The sizes and line heights are `TYPE_SCALE`. */
+/** The system font for every role. Headings get 600 from the `--text-heading-*-weight` tokens; the sizes and line heights are `TYPE_SCALE`. */
 export const productTypography: DefineThemeInput['typography'] = {
   body: SYSTEM_FONT,
-  heading: { ...SYSTEM_FONT, weight: 'semibold' },
+  heading: SYSTEM_FONT,
   code: { family: 'ui-monospace', fallbacks: '"SF Mono", Monaco, Consolas, "Liberation Mono", "Courier New", monospace' },
 };
 

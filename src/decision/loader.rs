@@ -31,8 +31,9 @@
 //! Families: LiquidAI d1 (`lfm2_vl` with a `D1Model` auto_map, #2367),
 //! Decider-2b (`decider2`, #2359), Clef (`clef`, #2365), Laya (`laya`,
 //! #2363), LiquidAI d1-omni (`d1_omni`, #2368), LiquidAI d1 on LFM3
-//! (`lfm3_vl` and `lfm3_omni` with a `D1Model` marker, #3218), plus the
-//! `#[cfg(test)]` stub.
+//! (`lfm3_vl` and `lfm3_omni` with a `D1Model` marker, #3218), NVIDIA
+//! Nemotron 3.5 Decision (`ministral3` with a `NemotronForDecision`
+//! architecture or `auto_map`, #4162), plus the `#[cfg(test)]` stub.
 //!
 //! A checkpoint no arm recognizes fails with "<path> is not a decision
 //! checkpoint".
@@ -67,6 +68,9 @@ pub enum DecisionKind {
     /// LiquidAI d1-Omni-2B (`lfm3_omni` with a `D1Model` marker),
     /// `src/decision/d1_lfm3/`.
     D1Lfm3Omni,
+    /// NVIDIA Nemotron 3.5 Decision (`ministral3` with a
+    /// `NemotronForDecision` marker), `src/decision/nemotron_decision.rs`.
+    NemotronDecision,
     /// The deterministic test model in `src/decision/stub.rs`.
     #[cfg(test)]
     Stub,
@@ -84,6 +88,7 @@ impl DecisionKind {
             DecisionKind::D1Omni => "d1_omni",
             DecisionKind::D1Lfm3Vl => "d1_lfm3_vl",
             DecisionKind::D1Lfm3Omni => "d1_lfm3_omni",
+            DecisionKind::NemotronDecision => "nemotron_decision",
             #[cfg(test)]
             DecisionKind::Stub => "stub",
         }
@@ -115,6 +120,11 @@ pub fn detect_decision_kind(config: &Value) -> Result<DecisionKind> {
         .get("model_type")
         .and_then(Value::as_str)
         .unwrap_or("");
+    // Before the family arms: its `model_type` is the generator's
+    // `ministral3`, so only the architecture marker identifies it.
+    if super::nemotron_decision::is_nemotron_decision_config(config) {
+        return Ok(DecisionKind::NemotronDecision);
+    }
     if super::d1::is_d1_config(config) {
         return Ok(DecisionKind::D1);
     }
@@ -195,6 +205,9 @@ fn construct(kind: DecisionKind, model_dir: &Path) -> Result<Box<dyn DecisionMod
         DecisionKind::D1Lfm3Omni => Ok(Box::new(super::d1_lfm3::D1Lfm3OmniDecisionModel::load(
             model_dir,
         )?)),
+        DecisionKind::NemotronDecision => Ok(Box::new(
+            super::nemotron_decision::NemotronDecisionModel::load(model_dir)?,
+        )),
         #[cfg(test)]
         DecisionKind::Stub => Ok(Box::new(super::stub::StubDecisionModel::load(model_dir))),
     }

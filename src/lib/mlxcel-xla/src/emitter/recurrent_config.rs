@@ -52,6 +52,11 @@ pub enum MixerKind {
     /// Kimi-Linear's KDA mixer: the per-channel gated delta rule with its
     /// short conv and output gate (issue #3354).
     Kda,
+    /// LFM2's gated short convolution (issue #4200): `out_proj(C * conv(B * x))`
+    /// over `in_proj(x) = [B, C, x]`, carrying only the conv tail
+    /// ([`ShortConvConfig`](super::ssm_short_conv::ShortConvConfig)). The block
+    /// then runs its dense or MoE FFN.
+    ShortConv,
     /// A feed-forward-only block (no token mixer or persistent state).
     None,
 }
@@ -70,6 +75,7 @@ impl MixerKind {
                 | Self::RgLru
                 | Self::GatedDelta
                 | Self::Kda
+                | Self::ShortConv
         )
     }
 
@@ -92,6 +98,7 @@ impl MixerKind {
             MixerKind::RgLru => "recurrent_gemma",
             MixerKind::GatedDelta => "qwen3_next",
             MixerKind::Kda => "kimi_linear",
+            MixerKind::ShortConv => "lfm2",
             MixerKind::None => "ffn",
         }
     }
@@ -142,6 +149,11 @@ impl Config {
             WeightScheme::Qwen35 => li < self.n_layers,
             // Every Kimi-Linear block, KDA or MLA, ends in a dense or MoE FFN.
             WeightScheme::KimiLinear => li < self.n_layers,
+            // Every LFM2 / GraniteMoeHybrid block, recurrent or attention, ends
+            // in a dense or MoE FFN (issue #4200).
+            WeightScheme::Lfm2 | WeightScheme::Lfm2Moe | WeightScheme::GraniteMoeHybrid => {
+                li < self.n_layers
+            }
             _ => {
                 self.layer_mixer(li).has_attention()
                     || self.layer_mixer(li) == MixerKind::GatedDelta
@@ -220,7 +232,9 @@ impl Config {
     /// attention-only config. Mamba2 uses `ssm_h [L_ssm,H,P,N]`; Mamba1 uses
     /// `[L_ssm,D,N]`. Both then carry `ssm_conv [L_ssm,K-1,conv_dim]` in f32.
     /// RWKV7 threads `wkv_s [L,H,hd,hd]`, then the time-mix and channel-mix
-    /// token shifts `shift_attn [L,hidden]` and `shift_ffn [L,hidden]`.
+    /// token shifts `shift_attn [L,hidden]` and `shift_ffn [L,hidden]`. An
+    /// LFM2 short-conv hybrid threads only its conv tail
+    /// `short_conv [L_conv,K-1,hidden]` (issue #4200).
     #[must_use]
     pub fn state_tensors(&self) -> Vec<StateTensorSpec> {
         let layers = self.recurrent_layer_count();
@@ -245,6 +259,17 @@ impl Config {
         }
         if layers == 0 {
             return Vec::new();
+        }
+        // An LFM2 short-conv layer carries only its conv tail `[L, K-1, C]`
+        // (issue #4200), the one state tensor `RecurrentLayers` threads for it.
+        if let Some(sc) = &self.short_conv {
+            let mut dims = vec![layers];
+            dims.extend(sc.state_dims());
+            return vec![StateTensorSpec {
+                name: "short_conv",
+                dims,
+                elem: StateElem::F32,
+            }];
         }
         // A delta-rule hybrid (Qwen3-Next / Qwen3.5 GatedDeltaNet and Kimi-Linear
         // KDA, issues #3353/#3354) threads the delta-rule state
@@ -397,14 +422,15 @@ impl Config {
     }
 }
 
-// The HF `config.json` reader lives in `crate::hf_json` because the EOS lookup
-// and the CLI layer count need it without the `iree` feature.
+// The HF `config.json` reader lives in `mlxcel_model_spec::config` because the
+// EOS lookup and the CLI layer count need it without the `iree` feature, and the
+// MLX path reads the same module.
 
 /// A JSON number, or one of the quoted non-finite tokens
-/// [`quote_non_finite_json`] produces, or `null` for +inf.
+/// `quote_non_finite_json` (private to `mlxcel_model_spec::config::parse_hf_config_json`) produces, or `null` for +inf.
 /// A config float. Besides plain numbers this accepts the spellings HF uses
 /// for an unbounded limit: `null`, the bare `Infinity` token (quoted by
-/// [`quote_non_finite_json`] before parsing), and transformers 5's
+/// `quote_non_finite_json` (private to `mlxcel_model_spec::config::parse_hf_config_json`) before parsing), and transformers 5's
 /// `{"__float__": "Infinity"}` object.
 pub(super) fn json_f32(value: &serde_json::Value, what: &str) -> Result<f32, String> {
     if let Some(inner) = value.as_object().and_then(|object| object.get("__float__")) {
@@ -558,7 +584,6 @@ pub(super) fn mamba2_from_json(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hf_json::parse_hf_config_json;
 
     fn mamba2(n_groups: usize) -> Config {
         let text = format!(
@@ -567,15 +592,6 @@ mod tests {
             "n_groups": {n_groups}, "conv_kernel": 4, "expand": 2}}"#
         );
         Config::from_json_str(&text).expect("mamba2 parses")
-    }
-
-    #[test]
-    fn hf_config_parser_accepts_bare_infinity() {
-        let value = parse_hf_config_json(r#"{"time_step_limit": [0.0, Infinity], "n": 24}"#)
-            .expect("bare Infinity parses");
-        assert_eq!(value["n"], 24);
-        assert_eq!(value["time_step_limit"][1], "Infinity");
-        assert!(parse_hf_config_json("{not json").is_err());
     }
 
     #[test]

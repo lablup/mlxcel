@@ -187,11 +187,12 @@ impl SuRopeTable {
     /// that before constructing.
     fn new(factor: &[f64], rope_dims: usize, rope_base: f64, scale: f32) -> Self {
         let half_dims = rope_dims / 2;
-        let mut freqs = vec![0.0f32; half_dims];
-        for (i, freq) in freqs.iter_mut().enumerate() {
-            let exponent = (2 * i) as f64 / rope_dims as f64;
-            *freq = (factor[i] * rope_base.powf(exponent)) as f32;
-        }
+        // The divisor arithmetic is shared with the OpenXLA emitter (#4195).
+        let freqs: Vec<f32> =
+            mlxcel_core::rope_scaling_math::longrope_divisors(factor, rope_dims, rope_base)
+                .into_iter()
+                .map(|freq| freq as f32)
+                .collect();
         Self {
             freqs: mlxcel_core::from_slice_f32(&freqs, &[half_dims as i32]),
             scale,
@@ -359,16 +360,9 @@ impl SuRope {
 /// The attention-magnitude scale LongRoPE uses when the config overrides
 /// neither `short_mscale` nor `long_mscale`: `sqrt(1 + ln(M / L) / ln(L))`.
 fn default_su_scale(max_position_embeddings: usize, original_max: usize) -> f32 {
-    // `ln(L)` is the denominator, so `L <= 1` has no scale to compute.
-    if original_max <= 1 {
-        return 1.0;
-    }
-    let factor = max_position_embeddings as f64 / original_max as f64;
-    if factor <= 1.0 {
-        1.0
-    } else {
-        (1.0 + factor.ln() / (original_max as f64).ln()).sqrt() as f32
-    }
+    // Shared with the OpenXLA emitter (#4195).
+    mlxcel_core::rope_scaling_math::longrope_default_scale(max_position_embeddings, original_max)
+        as f32
 }
 
 // Phi3 Attention (with fused QKV).
@@ -1075,8 +1069,8 @@ impl LanguageModel for Phi3Model {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        // Phi3 EOS tokens
-        vec![32000, 32007] // <|end|>, <|endoftext|>
+        // The family stop table lives in the shared spec crate (#4190).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("phi3")
     }
 
     /// LongRoPE picks its table from the whole prompt length, so a cached

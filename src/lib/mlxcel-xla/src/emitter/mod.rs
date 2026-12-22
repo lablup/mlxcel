@@ -52,6 +52,8 @@ mod delta_chunk;
 mod delta_model;
 #[cfg(test)]
 mod delta_tests;
+mod dense_family;
+mod dense_family_readers;
 mod falcon_h1_config;
 mod gemma3n;
 mod gemma3n_audio_attention;
@@ -66,11 +68,18 @@ mod gemma3n_math;
 mod gemma3n_qmv;
 mod gemma3n_schema;
 mod gemma3n_weights;
+mod gemma4_config;
 mod jamba_config;
 mod kimi_linear_config;
+mod layer_attn;
+mod lfm2_config;
+mod llama4_config;
 mod mamba1_config;
+mod mla_config;
 mod model;
 mod moe;
+mod moe_families;
+mod moe_families_hybrid;
 mod moe_packed;
 mod moe_routing;
 mod molmo2_config;
@@ -84,6 +93,7 @@ pub(crate) mod numeric_ops;
 mod phi4_audio;
 mod plamo2_config;
 pub(crate) mod production_probe_ops;
+mod quant_plan;
 mod quant_scale;
 mod qwen2_5_vl;
 mod qwen2_vl;
@@ -95,13 +105,16 @@ mod recurrent_config;
 mod recurrent_gemma_checkpoint;
 mod recurrent_gemma_config;
 mod rope;
+mod rope_config;
 mod rwkv7_config;
+mod short_conv_checkpoint;
 mod ssm;
 mod ssm_mamba1;
 mod ssm_plamo2;
 mod ssm_rglru;
 mod ssm_rwkv7;
 mod ssm_scan;
+mod ssm_short_conv;
 #[cfg(test)]
 mod ssm_tests;
 mod vision;
@@ -114,9 +127,17 @@ mod context_tests;
 #[cfg(test)]
 mod falcon_h1_tests;
 #[cfg(test)]
+mod gpt_oss_tests;
+#[cfg(test)]
+mod hlo_eval_tests;
+#[cfg(test)]
 mod jamba_tests;
 #[cfg(test)]
 mod kimi_linear_tests;
+#[cfg(test)]
+mod moe_compile_tests;
+#[cfg(test)]
+mod moe_families_tests;
 #[cfg(test)]
 mod moe_packed_tests;
 #[cfg(test)]
@@ -130,12 +151,18 @@ mod recurrent_ragged_tests;
 #[cfg(test)]
 mod recurrent_tests;
 #[cfg(test)]
+mod rope_hf_reference;
+#[cfg(test)]
+mod rope_tests;
+#[cfg(test)]
 mod rwkv7_tests;
+#[cfg(test)]
+mod short_conv_tests;
 
 #[allow(unused_imports)]
 pub(crate) use config::{
-    Config, DeepStackConfig, MropeConfig, MropeLayout, NormStyle, Phi4LoraConfig, QkNorm,
-    QuantConfig, WeightScheme,
+    Config, DeepStackConfig, MlaConfig, MropeConfig, MropeLayout, NormStyle, Phi4LoraConfig,
+    QkNorm, QuantConfig, WeightScheme,
 };
 #[allow(unused_imports)]
 pub(crate) use gemma3n::{
@@ -195,6 +222,11 @@ pub(crate) use phi4_audio::{
     phi4_audio_weight_specs, validate_phi4_audio_weight_shapes,
 };
 #[allow(unused_imports)]
+pub(crate) use quant_plan::{
+    XLA_QUANT_MODES, check_global_scale, checkpoint_header, header_checkpoint_tensor,
+    resolve_header_tensor,
+};
+#[allow(unused_imports)]
 pub(crate) use quant_scale::{QuantScaleDtype, resolve_quant_scale_dtype};
 #[cfg(feature = "diagnostics")]
 pub(crate) use qwen2_5_vl::{Qwen25VlVisionDiagnosticLayout, emit_qwen2_5_vl_diagnostics};
@@ -219,6 +251,8 @@ pub(crate) use qwen3_vl::{
 // validation harness. `SharedExpertConfig` is only named in some build cfgs.
 #[allow(unused_imports)]
 pub(crate) use config::{ExpertAct, MoeConfig, MoeScoring, SharedExpertConfig};
+#[allow(unused_imports)]
+pub(crate) use moe_families::{ExpertBank, MoeTensorNames, SharedExpertLayout};
 // SSM mixer types (issue #3337), consumed by the probe runner and #3338.
 #[allow(unused_imports)]
 pub(crate) use config::{BcdtNorm, SSM_DEFAULT_CHUNK_SIZE, SsmConfig, SsmKind};
@@ -534,6 +568,9 @@ mod tests {
                 first_k_dense: 0,
                 layer_mask: None,
                 weight_prefix: "mlp",
+                names: crate::emitter::moe_families::MoeTensorNames::SWITCH_MLP,
+                expert_bias: false,
+                parallel_dense: false,
             }),
             // sliding_pattern (2), use_rope_layers, weight_scheme, and the #498
             // dense-arch-pack flags take their Llama defaults.
@@ -948,10 +985,7 @@ mod tests {
         c.projection_layout = ProjectionLayout::InOut;
         c.packed_args = true;
         c.native_head = true;
-        c.quantization = Some(super::config::QuantConfig {
-            bits: 4,
-            group_size: 64,
-        });
+        c.quantization = Some(super::config::QuantConfig::affine(4, 64));
         let native = Some(("#mlxcel_qmv_target = alias", "  source-block\n"));
         let shape = format!(
             "{}x{}x{}x{}",
@@ -1841,13 +1875,7 @@ mod tests {
                 max_visual_positions: 128,
             })
         );
-        assert_eq!(
-            cfg.quantization,
-            Some(QuantConfig {
-                bits: 4,
-                group_size: 64
-            })
-        );
+        assert_eq!(cfg.quantization, Some(QuantConfig::affine(4, 64)));
         assert_eq!(
             cfg.mrope.expect("Qwen3-VL M-RoPE").layout,
             MropeLayout::Interleaved
@@ -2107,10 +2135,7 @@ mod tests {
         c.projection_layout = ProjectionLayout::InOut;
         c.packed_args = true;
         c.native_head = true;
-        c.quantization = Some(super::config::QuantConfig {
-            bits: 4,
-            group_size: 64,
-        });
+        c.quantization = Some(super::config::QuantConfig::affine(4, 64));
         let mlir = emit_decode_with_native(
             &c,
             true,
@@ -2203,10 +2228,7 @@ mod tests {
         c.projection_layout = ProjectionLayout::InOut;
         c.packed_args = true;
         c.native_head = true;
-        c.quantization = Some(super::config::QuantConfig {
-            bits: 4,
-            group_size: 64,
-        });
+        c.quantization = Some(super::config::QuantConfig::affine(4, 64));
         let object = b"object";
         let (hip_alias, hip_source) = crate::native_qmv::module_parts(object, "gfx1151");
         let (cuda_alias, cuda_source) = crate::native_qmv::cuda_module_parts(object);
@@ -2235,10 +2257,7 @@ mod tests {
         let mut c = Config::llama_3_2_1b();
         c.projection_layout = ProjectionLayout::OutIn;
         c.packed_args = true;
-        c.quantization = Some(super::config::QuantConfig {
-            bits: 4,
-            group_size: 64,
-        });
+        c.quantization = Some(super::config::QuantConfig::affine(4, 64));
         let mlir = emit_decode_ragged_with_native(
             &c,
             8,
@@ -2388,13 +2407,14 @@ mod tests {
         );
     }
 
-    /// A MiniCPM checkpoint ships as `model_type = "llama"` but keeps `scale_emb` /
-    /// `scale_depth` / `dim_model_base`; detection keys on those fields (a plain
-    /// Llama has none, so it is unaffected). The residual multiplier is
+    /// A `model_type = "minicpm"` checkpoint applies `scale_emb` / `scale_depth`
+    /// / `dim_model_base`: the residual multiplier is
     /// `scale_depth / sqrt(num_layers)` and the logit divide is
-    /// `hidden / dim_model_base`.
+    /// `hidden / dim_model_base`. A "llama-format" MiniCPM conversion
+    /// (`model_type = "llama"`) has those scalars folded into its weights and
+    /// keeps the fields as leftovers, so it gets none of them (#4190).
     #[test]
-    fn minicpm_llama_config_detects_scalars() {
+    fn minicpm_config_detects_scalars() {
         let m = Config::from_json_str(MINICPM_CFG).expect("minicpm");
         assert_eq!(m.embedding_multiplier, Some(12.0)); // scale_emb
         // scale_depth 1.4 / sqrt(2 layers).
@@ -2402,21 +2422,30 @@ mod tests {
         assert_eq!(m.residual_multiplier, Some(want));
         assert_eq!(m.logit_div, Some(4.0)); // hidden 32 / dim_model_base 8
         assert!(!m.tie_word_embeddings);
+        // The llama-format conversion keeps the fields but folds the scalars.
+        let llama_format = MINICPM_CFG.replace(r#""minicpm""#, r#""llama""#);
+        let lf = Config::from_json_str(&llama_format).expect("llama-format minicpm");
+        assert!(lf.embedding_multiplier.is_none() && lf.residual_multiplier.is_none());
+        assert!(lf.logit_div.is_none());
         // A plain Llama (no scale_emb) gets none of these.
         let llama = Config::llama_3_2_1b();
         assert!(llama.embedding_multiplier.is_none() && llama.residual_multiplier.is_none());
         assert!(llama.logit_div.is_none());
     }
 
-    /// MiniCPM3 (MLA) is rejected with a clear follow-up message rather than
-    /// mis-emitted through the standard-attention core.
+    /// MiniCPM3 is an MLA family since #4197: a config without its MLA
+    /// dimensions is refused by the missing field rather than mis-emitted
+    /// through the standard-attention core.
     #[test]
-    fn from_json_rejects_minicpm3_mla() {
+    fn from_json_rejects_minicpm3_without_mla_dims() {
         let j = r#"{"model_type":"minicpm3","hidden_size":32,"num_attention_heads":4,
             "num_key_value_heads":4,"intermediate_size":64,"num_hidden_layers":2,
             "rms_norm_eps":1e-5,"rope_theta":1e4,"vocab_size":32}"#;
         let e = Config::from_json_str(j).unwrap_err();
-        assert!(e.contains("MiniCPM3") && e.contains("MLA"), "got: {e}");
+        assert!(
+            e.contains("minicpm3") && e.contains("kv_lora_rank"),
+            "got: {e}"
+        );
     }
 
     #[test]
@@ -2795,6 +2824,8 @@ mod tests {
             qk_norm: Some(QkNorm {
                 per_head: true,
                 one_plus: false,
+                weightless: false,
+                rope_layers_only: false,
             }),
             ..dense_base()
         }
@@ -2818,6 +2849,8 @@ mod tests {
             qk_norm: Some(QkNorm {
                 per_head: true,
                 one_plus: true,
+                weightless: false,
+                rope_layers_only: false,
             }),
             rope_local_base: Some(1e3),
             query_pre_attn_scalar: Some(4.0),
@@ -2833,6 +2866,8 @@ mod tests {
             qk_norm: Some(QkNorm {
                 per_head: false,
                 one_plus: false,
+                weightless: false,
+                rope_layers_only: false,
             }),
             tie_word_embeddings: false,
             ..dense_base()
@@ -3055,7 +3090,9 @@ mod tests {
             c.qk_norm,
             Some(QkNorm {
                 per_head: true,
-                one_plus: false
+                one_plus: false,
+                weightless: false,
+                rope_layers_only: false,
             })
         );
         assert!(!c.qkv_bias, "Qwen3 drops the Qwen2 bias");
@@ -3090,7 +3127,9 @@ mod tests {
             c.qk_norm,
             Some(QkNorm {
                 per_head: true,
-                one_plus: true
+                one_plus: true,
+                weightless: false,
+                rope_layers_only: false,
             })
         );
         assert_eq!(c.rope_local_base, Some(10000.0), "distinct local RoPE base");
@@ -3120,7 +3159,9 @@ mod tests {
             c.qk_norm,
             Some(QkNorm {
                 per_head: false,
-                one_plus: false
+                one_plus: false,
+                weightless: false,
+                rope_layers_only: false,
             })
         );
         assert!(!c.tie_word_embeddings);
@@ -3137,27 +3178,30 @@ mod tests {
             c.qk_norm,
             Some(QkNorm {
                 per_head: false,
-                one_plus: false
+                one_plus: false,
+                weightless: false,
+                rope_layers_only: false,
             })
         );
         assert_eq!(c.sliding_window, Some(4096));
         assert_eq!(c.sliding_pattern, 4, "3 sliding : 1 global");
     }
 
-    /// OLMo3 at full size uses yarn RoPE, which is rejected with a clear message
-    /// (the documented follow-up), rather than silently mis-emitted.
+    /// OLMo3 at full size uses yarn RoPE, which reads as the YaRN scheme
+    /// (#4195; this test asserted the refusal before YaRN was implemented).
     #[test]
-    fn from_json_rejects_yarn_olmo3() {
+    fn from_json_accepts_yarn_olmo3() {
         let olmo3_yarn = r#"{"model_type":"olmo3","hidden_size":5120,"num_attention_heads":40,
             "num_key_value_heads":8,"intermediate_size":27648,"num_hidden_layers":64,
             "rms_norm_eps":1e-6,"rope_theta":500000,"vocab_size":100278,"sliding_window":4096,
             "tie_word_embeddings":false,"rope_scaling":{"rope_type":"yarn","factor":8.0,
             "original_max_position_embeddings":8192}}"#;
         assert!(
-            Config::from_json_str(olmo3_yarn)
-                .unwrap_err()
-                .contains("rope_type"),
-            "yarn RoPE is rejected"
+            matches!(
+                Config::from_json_str(olmo3_yarn).unwrap().rope,
+                RopeScaling::Yarn { factor, orig_ctx, .. } if factor == 8.0 && orig_ctx == 8192.0
+            ),
+            "yarn RoPE is accepted"
         );
     }
 
@@ -3429,9 +3473,10 @@ mod tests {
 
     /// MoE families whose routing or attention the shared MoE FFN primitive / attention
     /// core does not reproduce are deferred with a specific message rather than
-    /// mis-emitted (issue #501): DeepSeek-V2/V3 (MLA attention), PhiMoE (sparsemixer
-    /// routing), GLM4-MoE / dots1 (grouped sigmoid routing), ERNIE-4.5-MoE (interleaved
-    /// RoPE), gpt-oss (attention sinks). Each error names its blocker.
+    /// mis-emitted: DeepSeek-V2/V3 without their MLA dimensions (served since
+    /// #4197 when present), PhiMoE (sparsemixer routing), Qwen4-MoE
+    /// (hyper-connections). GLM4-MoE, dots1 and ERNIE-4.5-MoE are served since
+    /// #4196, gpt-oss since #4198. Each error names its blocker.
     #[test]
     fn from_json_defers_unsupported_moe_families() {
         let base = |mt: &str| {
@@ -3442,13 +3487,10 @@ mod tests {
             )
         };
         for (mt, needle) in [
-            ("deepseek_v2", "latent attention"),
-            ("deepseek_v3", "latent attention"),
+            ("deepseek_v2", "kv_lora_rank"),
+            ("deepseek_v3", "kv_lora_rank"),
             ("phimoe", "sparsemixer"),
-            ("glm4_moe", "grouped"),
-            ("dots1", "sigmoid"),
-            ("ernie4_5_moe", "interleaved"),
-            ("gpt_oss", "attention sinks"),
+            ("qwen4_moe", "hyper-connections"),
         ] {
             let err = Config::from_json_str(&base(mt)).unwrap_err();
             assert!(

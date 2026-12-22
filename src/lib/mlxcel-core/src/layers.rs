@@ -2264,78 +2264,10 @@ impl Linear {
     }
 }
 
-/// Infer actual per-tensor quantization bits from weight and scales shapes.
-///
-/// MLX stores affine-quantized linears as:
-/// - `weight`: u32 packed, shape `(..., out_features, packed_in_features)`
-/// - `scales`: float, shape `(..., out_features, num_groups)`
-///
-/// with the invariant `packed_in_features * 32 == bits * num_groups * group_size`.
-///
-/// When `caller_bits` is consistent with the observed shapes, it is returned
-/// unchanged. When it is not (e.g. per-layer override where a gate is stored
-/// at 8-bit while the rest of the model is 4-bit), this infers the actual bits
-/// by trusting `group_size` and solving the invariant.
-///
-/// This mirrors the upstream `nn.quantize(class_predicate=...)` pattern used
-/// by mlx-lm/mlx-vlm, which emits per-path bit overrides in `config.quantization`
-/// (e.g. Qwen3.5/3.6 MoE router gates).
-///
-/// Returns an error only when the inferred bits are not in
-/// [`LOADABLE_AFFINE_BITS`] — in that case `group_size` itself is likely
-/// wrong.
-fn infer_quantization_bits(
-    weight_shape: &[i32],
-    scales_shape: &[i32],
-    group_size: i32,
-    caller_bits: i32,
-) -> Result<i32, String> {
-    if weight_shape.is_empty() || scales_shape.is_empty() || group_size <= 0 {
-        return Ok(caller_bits);
-    }
-    let packed_in = *weight_shape.last().unwrap();
-    let num_groups = *scales_shape.last().unwrap();
-    if packed_in <= 0 || num_groups <= 0 {
-        return Ok(caller_bits);
-    }
-
-    let numerator = packed_in.checked_mul(32).ok_or_else(|| {
-        format!(
-            "Quantized weight shape overflow: packed_in={}, weight.shape={:?}",
-            packed_in, weight_shape
-        )
-    })?;
-    let denominator = num_groups.checked_mul(group_size).ok_or_else(|| {
-        format!(
-            "Quantized scales shape overflow: num_groups={}, group_size={}",
-            num_groups, group_size
-        )
-    })?;
-    if denominator == 0 || numerator % denominator != 0 {
-        return Err(format!(
-            "Quantized weight shape inconsistency: weight.shape={:?}, scales.shape={:?}, \
-             group_size={}: cannot derive integer bits",
-            weight_shape, scales_shape, group_size
-        ));
-    }
-    let inferred_bits = numerator / denominator;
-    if inferred_bits == caller_bits {
-        return Ok(caller_bits);
-    }
-    if !LOADABLE_AFFINE_BITS.contains(&inferred_bits) {
-        let accepted = LOADABLE_AFFINE_BITS
-            .iter()
-            .map(i32::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        return Err(format!(
-            "Quantized weight shape inconsistency: inferred bits={} not in {{{}}}; \
-             weight.shape={:?}, scales.shape={:?}, group_size={}, caller_bits={}",
-            inferred_bits, accepted, weight_shape, scales_shape, group_size, caller_bits
-        ));
-    }
-    Ok(inferred_bits)
-}
+// Per-tensor affine bits solved from the weight / scales shapes. Shape-only,
+// so it lives in the shared spec crate (issue #4193), where the OpenXLA loader
+// applies the same rule to safetensors headers.
+use mlxcel_model_spec::quant::infer_quantization_bits;
 
 fn infer_quantization_group_size(
     weight_shape: &[i32],
@@ -2522,19 +2454,7 @@ pub fn validate_affine_quantization_group_size(group_size: i32) -> Result<(), St
     ))
 }
 
-/// Every quantization mode MLX accepts, in the order its own parser tests them.
-///
-/// This mirrors `string_to_quantization_mode` in
-/// [ml-explore/mlx `mlx/primitives.cpp`](https://github.com/ml-explore/mlx/blob/main/mlx/primitives.cpp),
-/// which is a closed four-value C++ enum with no interior values. Exposed so
-/// the family-level config guards (gemma4's `validate_quantization_scheme`)
-/// cannot keep a private copy that drifts from the one the loaders enforce.
-///
-/// Used by: [`validate_quantization_mode`], [`infer_quantization_mode`] (which
-///          returns only values from this set by construction), and
-///          `crate::models::gemma4::validate_quantization_scheme` in the
-///          consuming crate
-pub const SUPPORTED_QUANTIZATION_MODES: [&str; 4] = ["affine", "mxfp4", "mxfp8", "nvfp4"];
+pub use mlxcel_model_spec::quant::SUPPORTED_QUANTIZATION_MODES;
 
 /// Bit widths MLX's affine quantize kernel implements.
 ///
@@ -2574,15 +2494,9 @@ pub const SUPPORTED_AFFINE_BITS: [i32; 6] = [2, 3, 4, 5, 6, 8];
 pub const SUPPORTED_AFFINE_GROUP_SIZES: [i32; 3] = [32, 64, 128];
 
 /// Affine widths a loaded checkpoint may use: MLX's own set plus 1 bit, which
-/// mlxcel runs with its own kernels (issue #1370).
-///
-/// Kept apart from [`SUPPORTED_AFFINE_BITS`] because that constant answers a
-/// producer's question ("what can MLX's affine quantize kernel emit"), which
-/// 1 bit is not: `split-mtp` and gemma4's per-module override validation read
-/// it and must keep refusing a width nothing in the tree can produce.
-///
-/// Used by: [`infer_quantization_bits`]
-pub const LOADABLE_AFFINE_BITS: [i32; 7] = [1, 2, 3, 4, 5, 6, 8];
+/// mlxcel runs with its own kernels (issue #1370). Defined in the shared spec
+/// crate with [`infer_quantization_bits`] (issue #4193).
+pub use mlxcel_model_spec::quant::LOADABLE_AFFINE_BITS;
 
 /// Reject a 1-bit layout mlxcel's 1-bit kernels cannot run (issue #1370).
 ///
@@ -2621,63 +2535,7 @@ pub fn validate_one_bit_layout(
     Ok(())
 }
 
-/// Reject a declared quantization mode MLX cannot parse.
-///
-/// Unlike [`validate_quantization_params`] this is an allowlist, and the
-/// reasoning that made the `group_size` / `bits` guard a bounds check does not
-/// transfer. That guard stays permissive because mlxcel deliberately re-derives
-/// an effective bit width from the tensor shapes (see
-/// [`reconcile_quantization_layout`]), so an allowlist of the widths MLX
-/// supports would reject legitimate mixed-precision exports. There is no
-/// analogous re-derivation from the declared mode string:
-/// [`infer_quantization_mode`] derives a mode from bias presence and ignores
-/// the declaration entirely, and the accepted set is a closed four-value C++
-/// enum. Mirroring MLX's own parser is the whole check.
-///
-/// An unrecognized mode is not rejected and not silently defaulted anywhere
-/// else. On the shared loader path it takes the block-float branch of
-/// [`reconcile_quantization_layout`], which on a genuine affine tensor
-/// re-derives the group size back onto the declared value, so not even the
-/// divergence warning fires; the string is then stored verbatim and handed to
-/// `quantized_matmul` / `gather_qmm` / `dequantize` on every forward pass.
-/// Those cross the cxx bridge as `UniquePtr<MlxArray>` rather than `Result`, so
-/// MLX's `std::invalid_argument` is an uncatchable `std::terminate` at the
-/// FIRST forward pass rather than a load error (issue #973).
-///
-/// The comparison is exact: no trimming, no case folding, and an empty string
-/// is rejected rather than read as "not declared". The string compared here has
-/// to be byte-identical to the one MLX parses, because it is the same string:
-/// normalizing before the comparison would accept `" Affine"` and then store
-/// and forward the raw spelling, which is precisely the gap this exists to
-/// close. "Not declared" is expressed by the absence of the key, which every
-/// config reader already resolves to `"affine"` before calling here.
-///
-/// Used by: every quantizing family through [`reconcile_quantization_layout`]
-///          (dense projections and quantized embeddings); the by-hand
-///          constructor [`QuantizedWeight::new_with_mode`], which never reaches
-///          the reconciler; [`validate_quantization_biases`]; and in the
-///          consuming crate `crate::models::switch_layers::SwitchLinear`
-///          (MoE experts), `crate::models::gpt_oss` (which reads
-///          `quantization.mode` out of `config.json` at both
-///          `Quantization::validate` and `ExpertLinear::from_weights`),
-///          Jamba's `JambaModel::from_weights` (which reads the
-///          declared mode only to refuse anything its affine-only loaders would
-///          silently reinterpret),
-///          `QuantizationArgs::get_mode` in `models/config.rs`,
-///          the DeepSeekV4 config, the DeepSeekV41 config and Gemma4's
-///          `validate_quantization_scheme`.
-pub fn validate_quantization_mode(mode: &str) -> Result<(), String> {
-    if SUPPORTED_QUANTIZATION_MODES.contains(&mode) {
-        return Ok(());
-    }
-    let accepted = SUPPORTED_QUANTIZATION_MODES.join(", ");
-    Err(format!(
-        "quantization.mode ({mode:?}) must be one of {accepted}: MLX parses the mode with an \
-         exact, case-sensitive string comparison in string_to_quantization_mode and throws on \
-         anything else, and that throw crosses the cxx bridge as an uncatchable abort at the \
-         first forward pass rather than a load error"
-    ))
-}
+pub use mlxcel_model_spec::quant::validate_quantization_mode;
 
 /// Refuse a quantized layer whose mode the running backend has no kernel for
 /// (issue #1806).
@@ -2953,41 +2811,7 @@ pub fn infer_mla_quantization_params(
 /// the shape check that would have thrown.
 const MAX_QUANT_GROUP_SIZE: i32 = 1 << 20;
 
-/// Pick the quantization mode a `.biases`-carrying checkpoint implies.
-///
-/// Affine stores zero-point `biases`, so their absence means a block-float
-/// scheme (mxfp4 / nvfp4 / mxfp8) distinguished by bits and group size. Shared
-/// so the linear loader, the embedding loader, and the family-level weight
-/// validators cannot drift apart on which mode a given triple will load as.
-///
-/// Every arm returns a member of [`SUPPORTED_QUANTIZATION_MODES`] by
-/// construction, which is why a caller that goes through here can never trip
-/// [`validate_quantization_mode`] or [`validate_quantization_biases`].
-///
-/// Used by: [`infer_plane_quantization_mode`] (the linear and separate-QKV
-///          loaders), QuantizedEmbedding::from_weights,
-///          [`QuantizedMultiLinear::new`] and
-///          [`QuantizedMultiLinear::from_weights`] (MLA `embed_q` /
-///          `unembed_out`), BailingMoe weight validation, `kimi_linear`'s
-///          private `MultiLinear` in the consuming crate, and `kimi_k3`'s
-///          expert-plane probe (`expert_quantization`), plus the consuming
-///          crate's quantization-aware vision learned-parameter loaders and
-///          further family-level weight validators. The files that call it
-///          directly are too many to enumerate by name without going stale.
-///          Regenerate the exact list with
-///          `grep -rln '\binfer_quantization_mode(' src --include='*.rs'
-///          | grep -v 'tests\.rs$'`.
-pub fn infer_quantization_mode(has_biases: bool, group_size: i32, bits: i32) -> &'static str {
-    if has_biases {
-        "affine"
-    } else if bits == 8 {
-        "mxfp8"
-    } else if group_size == 16 {
-        "nvfp4"
-    } else {
-        "mxfp4"
-    }
-}
+pub use mlxcel_model_spec::quant::infer_quantization_mode;
 
 /// The `(mode, group_size, bits)` a bias-free block-float plane's shapes
 /// describe, or `None` when the scales are not the byte plane block-float
@@ -3010,20 +2834,13 @@ fn infer_plane_block_float_layout(
     weight: &MlxArray,
     scales: &MlxArray,
 ) -> Option<(&'static str, i32, i32)> {
-    if ffi::array_dtype(scales) != crate::dtype::UINT8 {
-        return None;
-    }
-    let words = *ffi::array_shape(weight).last()?;
-    let groups = *ffi::array_shape(scales).last()?;
-    if words < 1 || groups < 1 || words % groups != 0 {
-        return None;
-    }
-    match words / groups {
-        2 => Some(("nvfp4", 16, 4)),
-        4 => Some(("mxfp4", 32, 4)),
-        8 => Some(("mxfp8", 32, 8)),
-        _ => None,
-    }
+    // The rule reads only the scale dtype and the two shapes, so it is the
+    // shared spec crate's (issue #4193); this wrapper reads them off the arrays.
+    mlxcel_model_spec::quant::block_float_layout(
+        ffi::array_dtype(scales) == crate::dtype::UINT8,
+        &ffi::array_shape(weight),
+        &ffi::array_shape(scales),
+    )
 }
 
 /// [`infer_quantization_mode`] for a plane whose tensors are in `weights`.
@@ -8671,48 +8488,6 @@ mod tests {
         }
     }
 
-    /// The declared `mode` is the third value in the same `quantization` block
-    /// and, unlike `group_size` / `bits`, is bounded by an allowlist: MLX's
-    /// `string_to_quantization_mode` is a closed four-value enum and mlxcel
-    /// re-derives nothing from the declared string, so mirroring that parser is
-    /// the whole check (issue #973).
-    #[test]
-    fn quantization_mode_allowlist_mirrors_mlx_exactly() {
-        for mode in SUPPORTED_QUANTIZATION_MODES {
-            validate_quantization_mode(mode)
-                .unwrap_or_else(|e| panic!("MLX accepts {mode:?}, so mlxcel must too: {e}"));
-        }
-
-        // `infer_quantization_mode` is the only producer of a mode on the shared
-        // loader path, so every value it can return must be accepted or the
-        // guard would reject checkpoints that load today.
-        for has_biases in [true, false] {
-            for (group_size, bits) in [(64, 4), (32, 4), (16, 4), (64, 8)] {
-                let mode = infer_quantization_mode(has_biases, group_size, bits);
-                validate_quantization_mode(mode).unwrap_or_else(|e| {
-                    panic!("inferred mode {mode:?} must be in the allowlist: {e}")
-                });
-            }
-        }
-
-        // The comparison is exact on purpose: no trimming, no case folding, and
-        // an empty string is a declared value rather than "not declared". The
-        // string checked here is the same string MLX parses byte-for-byte, so
-        // normalizing would accept a spelling that is then stored and forwarded
-        // verbatim into the abort this exists to prevent.
-        for mode in [
-            "optiq", "gptq", "int4", "", "  ", "Affine", "AFFINE", " mxfp4", "mxfp4 ",
-        ] {
-            let Err(err) = validate_quantization_mode(mode) else {
-                panic!("MLX would throw on {mode:?}, so the load must fail first")
-            };
-            assert!(
-                err.contains("affine") && err.contains("nvfp4"),
-                "the message must name the accepted set: {err}"
-            );
-        }
-    }
-
     /// Mirrors `quantization_mode_allowlist_mirrors_mlx_exactly`, but for the
     /// group sizes MLX's `affine_quantize` implements rather than the mode
     /// string: every value in `SUPPORTED_AFFINE_GROUP_SIZES` must be accepted,
@@ -9344,16 +9119,6 @@ mod tests {
         };
         validate_quantized_packing("switch_mlp.gate_proj", &stacked, 64, 64, 4, "affine")
             .expect("a stacked expert plane must pass the same check");
-    }
-
-    #[test]
-    fn quantization_mode_inference_is_shared_by_the_linear_and_embedding_loaders() {
-        assert_eq!(infer_quantization_mode(true, 64, 4), "affine");
-        assert_eq!(infer_quantization_mode(true, 16, 8), "affine");
-        assert_eq!(infer_quantization_mode(false, 64, 8), "mxfp8");
-        assert_eq!(infer_quantization_mode(false, 16, 4), "nvfp4");
-        assert_eq!(infer_quantization_mode(false, 64, 4), "mxfp4");
-        assert_eq!(infer_quantization_mode(false, 32, 4), "mxfp4");
     }
 
     #[test]

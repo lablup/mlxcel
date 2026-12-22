@@ -128,18 +128,20 @@ fn sanitize_gemma3n_weights(raw_weights: WeightMap) -> WeightMap {
     let mut weights = WeightMap::new();
 
     for (key, value) in raw_weights {
-        let new_key = if let Some(stripped) = key.strip_prefix("model.") {
-            stripped.to_string()
-        } else {
-            key
-        };
+        // Strip the Hugging Face `model.` root with the rule the OpenXLA audio
+        // loader resolves too (#4191).
+        let new_key = mlxcel_model_spec::tensor_names::TensorFamily::Gemma3n.to_canonical(&key);
 
         let value = if needs_transpose {
             let shape = mlxcel_core::array_shape(&value);
+            // The PyTorch-to-MLX conv axes are shared with the OpenXLA audio
+            // loader (#4191).
+            let conv2d = mlxcel_model_spec::layout::TORCH_TO_MLX_CONV2D_AXES.map(|a| a as i32);
+            let conv1d = mlxcel_model_spec::layout::TORCH_TO_MLX_CONV1D_AXES.map(|a| a as i32);
             if shape.len() == 4 {
-                mlxcel_core::transpose_axes(&value, &[0, 2, 3, 1])
+                mlxcel_core::transpose_axes(&value, &conv2d)
             } else if shape.len() == 3 && new_key.ends_with(".lconv1d.depthwise_conv1d.weight") {
-                mlxcel_core::transpose_axes(&value, &[0, 2, 1])
+                mlxcel_core::transpose_axes(&value, &conv1d)
             } else {
                 mlxcel_core::copy(&value)
             }

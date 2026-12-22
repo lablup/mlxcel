@@ -56,13 +56,13 @@ use llguidance::{
 };
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-// `toktrie_hf_tokenizers` is pinned to `tokenizers = 0.21` upstream while
-// mlxcel itself uses `tokenizers = 0.22`. The two crate versions ship
-// incompatible `Tokenizer` types, so we cannot pass mlxcel's tokenizer
-// directly. The serialized JSON form is stable across these versions, so
-// we round-trip through `ByteTokenizer::from_json_bytes` to bridge the
-// gap. This is a one-time per-tokenizer cost paid behind the
-// `TOK_ENV_CACHE`.
+// `toktrie_hf_tokenizers` declares its own `tokenizers` requirement
+// (`^0.23.2` as of 1.11), independent of mlxcel's. When the two resolve to
+// different majors their `Tokenizer` types are incompatible, so we do not
+// pass mlxcel's tokenizer directly: we round-trip through the serialized
+// JSON form with `ByteTokenizer::from_json_bytes`, which keeps the adapter
+// working across such a split. This is a one-time per-tokenizer cost paid
+// behind the `TOK_ENV_CACHE`.
 use toktrie_hf_tokenizers::{ByteTokenizer, ByteTokenizerEnv};
 
 use crate::server::gbnf::{GbnfError, GbnfVocab, compile_gbnf};
