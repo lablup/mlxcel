@@ -19,6 +19,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use super::config_bounds::check_attention_heads;
 use crate::MOLMO_V1_MERGE_MODE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,11 +236,7 @@ impl MolmoVisionConfig {
         if !text_hidden.is_multiple_of(text_heads) {
             return Err("Molmo hidden_size must be divisible by num_attention_heads".to_string());
         }
-        if text_heads % text_kv_heads != 0 {
-            return Err(
-                "Molmo num_attention_heads must be divisible by num_key_value_heads".to_string(),
-            );
-        }
+        check_attention_heads("Molmo", text_heads, text_kv_heads)?;
         let fused_intermediate = positive(
             root.get("intermediate_size").and_then(Value::as_u64),
             37_888,

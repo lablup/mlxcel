@@ -313,3 +313,28 @@ fn embeddings_prefill_entries_refuse_per_layer_inputs() {
         assert!(err.contains("per-layer input embeddings"), "{err}");
     }
 }
+
+/// Zero query heads group over any KV head count, and a rotating row needs a
+/// nonzero width; a NoPE row builds no RoPE table and may keep any width
+/// (issue #4244).
+#[test]
+fn zero_query_heads_and_zero_rotary_widths_are_refused() {
+    let mut c = gemma4();
+    c.n_q = 0;
+    let error = c.validate_layer_attn().expect_err("no query heads");
+    assert!(error.contains("num_attention_heads 0"), "{error}");
+
+    let mut c = gemma4();
+    for row in c.layer_attn_table.as_mut().expect("stored table") {
+        row.rotary_width = 0;
+    }
+    let error = c.validate_layer_attn().expect_err("zero rotary width");
+    assert!(error.contains("layer 0: RoPE rotates 0"), "{error}");
+
+    for row in c.layer_attn_table.as_mut().expect("stored table") {
+        row.rope = None;
+    }
+    c.validate_layer_attn().expect("NoPE rows keep any width");
+    let llama4 = include_str!("../../assets/llama4-tiny/config.json");
+    Config::from_json_str(llama4).expect("the Llama 4 table validates");
+}

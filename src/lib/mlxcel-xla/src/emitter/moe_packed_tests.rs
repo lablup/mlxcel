@@ -263,6 +263,38 @@ fn prefill_chunk_budget() {
     assert_eq!(prefill_chunk_experts(&nano, 256, 2688, Some("x")), chunk);
 }
 
+/// A size that overflows takes one expert per chunk instead of wrapping into
+/// the whole bank, and an input-scaling router budgets its per-expert scaled
+/// input `[N, H]` (issue #4244).
+#[test]
+fn prefill_chunk_budget_is_checked_and_counts_the_scaled_input() {
+    let mut huge = config(QWEN2_PACKED, true).moe.expect("MoE config");
+    huge.n_experts = 128;
+    huge.intermediate = usize::MAX / 4;
+    assert_eq!(prefill_chunk_experts(&huge, 256, 2048, None), 1);
+    huge.intermediate = 64;
+    assert_eq!(prefill_chunk_experts(&huge, usize::MAX / 2, 2048, None), 1);
+
+    let llama4 = include_str!("../../assets/llama4-tiny/config.json");
+    let mut scaled = config(llama4, true).moe.expect("MoE config");
+    assert!(scaled.scoring.scales_input());
+    // A small expert under a long prefill, where the activations dominate.
+    (scaled.n_experts, scaled.intermediate) = (1 << 12, 64);
+    let mut plain = scaled.clone();
+    plain.scoring = MoeScoring::Softmax;
+    let (n, h) = (4096, 1024);
+    let bytes = |rows: usize| 4 * (3 * 64 * h + n * (2 * 64 + rows * h));
+    assert_eq!(
+        prefill_chunk_experts(&plain, n, h, None),
+        (PREFILL_CHUNK_BYTES / bytes(1)).max(1)
+    );
+    assert_eq!(
+        prefill_chunk_experts(&scaled, n, h, None),
+        (PREFILL_CHUNK_BYTES / bytes(2)).max(1)
+    );
+    assert!(bytes(2) > bytes(1));
+}
+
 /// The env switch: on by default off Metal, `dequant` turns it off, and Metal
 /// never packs the bank (its HAL faults on the packed dequant, issue #613).
 #[test]

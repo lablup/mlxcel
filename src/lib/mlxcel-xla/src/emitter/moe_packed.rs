@@ -139,7 +139,8 @@ fn packed(proj: &ExpertProj) -> &PackedProj {
 
 /// Experts per prefill chunk for an `n`-row prefill: as many as fit
 /// [`PREFILL_CHUNK_BYTES`] of f32 dequantized weights plus activations, at least
-/// one and at most the whole bank. `override_chunk` (the
+/// one and at most the whole bank. A size that overflows takes one expert per
+/// chunk, the smallest the graph can emit. `override_chunk` (the
 /// [`PREFILL_CHUNK_ENV`] value) replaces the budget when it is a positive integer.
 pub(crate) fn prefill_chunk_experts(
     moe: &MoeConfig,
@@ -155,10 +156,22 @@ pub(crate) fn prefill_chunk_experts(
     }
     let i = moe.intermediate;
     let projections = moe.expert_act.projections();
+    // The [N, H] activations: the down output, plus the scaled copy of the
+    // input that an input-scaling router (Llama 4) makes for each expert.
+    let hidden_rows = 1 + usize::from(moe.scoring.scales_input());
     // f32 bytes per expert: its dequantized weights and its [N, I] / [N, H]
-    // activations (two [N, I] for SwiGLU's gate and up, plus the down output).
-    let per_expert = 4 * (projections * i * h + n * ((projections - 1) * i + h));
-    (PREFILL_CHUNK_BYTES / per_expert.max(1)).clamp(1, e)
+    // activations (two [N, I] for SwiGLU's gate and up).
+    let per_expert = || -> Option<usize> {
+        let weights = projections.checked_mul(i)?.checked_mul(h)?;
+        let row = (projections - 1)
+            .checked_mul(i)?
+            .checked_add(hidden_rows.checked_mul(h)?)?;
+        weights.checked_add(n.checked_mul(row)?)?.checked_mul(4)
+    };
+    match per_expert() {
+        Some(bytes) => (PREFILL_CHUNK_BYTES / bytes.max(1)).clamp(1, e),
+        None => 1,
+    }
 }
 
 /// The routed experts' output `[N, H]` from a packed bank, by `dispatch`.

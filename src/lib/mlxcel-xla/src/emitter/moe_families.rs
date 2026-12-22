@@ -159,6 +159,15 @@ impl Fields<'_> {
     }
 }
 
+/// The most routed experts a config may declare (issue #4244); the largest
+/// shipping bank has 384. The emitter unrolls the bank in chunks, so an
+/// unbounded count is an unbounded graph.
+pub(super) const MAX_EXPERTS: usize = 1 << 12;
+
+/// The most experts per token a config may declare. The emitter unrolls the
+/// top-k selection, one step per pick.
+pub(super) const MAX_TOP_K: usize = 64;
+
 /// Check the routed-expert counts every reader shares.
 pub(super) fn check_counts(
     family: &str,
@@ -168,8 +177,20 @@ pub(super) fn check_counts(
 ) -> Result<(), String> {
     if n_experts == 0 || top_k == 0 || top_k > n_experts || inter == 0 {
         return Err(format!(
-            "{family} MoE requires 0 < experts-per-token <= experts and a positive expert \
-             width; got experts={n_experts}, top_k={top_k}, intermediate={inter}"
+            "{family} MoE requires 0 < experts-per-token (num_experts_per_tok) <= experts \
+             and a positive expert width; got experts={n_experts}, top_k={top_k}, \
+             intermediate={inter}"
+        ));
+    }
+    if n_experts > MAX_EXPERTS {
+        return Err(format!(
+            "{family} MoE expert count {n_experts} is above the supported {MAX_EXPERTS}"
+        ));
+    }
+    if top_k > MAX_TOP_K {
+        return Err(format!(
+            "{family} MoE experts-per-token count {top_k} (num_experts_per_tok) is above the \
+             supported {MAX_TOP_K}"
         ));
     }
     Ok(())
@@ -177,7 +198,7 @@ pub(super) fn check_counts(
 
 /// The concatenated shared-expert width `n_shared * inter`, refused by name
 /// when the config's product does not fit a `usize`.
-fn shared_width(family: &str, n_shared: usize, inter: usize) -> Result<usize, String> {
+pub(super) fn shared_width(family: &str, n_shared: usize, inter: usize) -> Result<usize, String> {
     n_shared.checked_mul(inter).ok_or_else(|| {
         format!("{family} n_shared_experts {n_shared} * moe_intermediate_size {inter} overflows")
     })

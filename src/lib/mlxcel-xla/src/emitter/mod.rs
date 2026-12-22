@@ -47,6 +47,7 @@
 
 mod builder;
 mod config;
+mod config_bounds;
 mod delta;
 mod delta_chunk;
 mod delta_model;

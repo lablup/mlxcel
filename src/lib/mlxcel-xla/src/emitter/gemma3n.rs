@@ -23,6 +23,7 @@
 use mlxcel_model_spec::kv_sharing::{first_kv_shared_layer, kv_donor};
 
 use super::config::QuantConfig;
+use super::config_bounds::check_attention_dims;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Gemma3nLayerType {
@@ -279,9 +280,7 @@ impl Gemma3nConfig {
                 self.activation_sparsity.len()
             ));
         }
-        if self.n_q == 0 || self.n_kv == 0 || !self.n_q.is_multiple_of(self.n_kv) {
-            return Err("Gemma3n attention heads require nonzero n_q divisible by n_kv".into());
-        }
+        check_attention_dims("Gemma3n", self.n_q, self.n_kv, self.head_dim)?;
         if self.num_kv_shared_layers >= self.n_layers {
             return Err("Gemma3n num_kv_shared_layers must be smaller than layer count".into());
         }
