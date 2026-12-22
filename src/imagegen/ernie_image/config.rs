@@ -74,8 +74,8 @@ impl Default for ErnieTransformerConfig {
 impl ErnieTransformerConfig {
     /// Parse `config.json` text and check it the way upstream's `from_dict` does.
     pub fn from_json(text: &str) -> Result<Self> {
-        let config: Self =
-            serde_json::from_str(text).context("invalid ERNIE-Image transformer config.json")?;
+        let config: Self = serde_json::from_str(&crate::models::sanitize_config_json(text))
+            .context("invalid ERNIE-Image transformer config.json")?;
         config.validate()?;
         Ok(config)
     }

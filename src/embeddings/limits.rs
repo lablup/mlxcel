@@ -67,7 +67,7 @@ impl EmbeddingLimits {
 /// malformed (a limit derivation never fails the load over a side file).
 pub fn read_json(path: &Path) -> Option<Value> {
     let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+    serde_json::from_str(&crate::models::sanitize_config_json(&raw)).ok()
 }
 
 /// Families whose position table is absolute and therefore caps the input

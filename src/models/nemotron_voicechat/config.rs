@@ -102,8 +102,8 @@ fn default_speaker() -> String {
 impl VoiceChatConfig {
     /// Parse and validate a `config.json` string.
     pub fn from_json(text: &str) -> Result<Self, String> {
-        let config: Self =
-            serde_json::from_str(text).map_err(|e| format!("nemotron_voicechat config: {e}"))?;
+        let config: Self = serde_json::from_str(&crate::models::sanitize_config_json(text))
+            .map_err(|e| format!("nemotron_voicechat config: {e}"))?;
         config.validate()?;
         Ok(config)
     }

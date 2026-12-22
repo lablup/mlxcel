@@ -258,9 +258,11 @@ fn read_config(path: &std::path::Path) -> Result<Value, DrafterError> {
         path: cfg_path.display().to_string(),
         source: e,
     })?;
-    serde_json::from_slice(&bytes).map_err(|e| DrafterError::ConfigParse {
-        path: cfg_path.display().to_string(),
-        source: e,
+    serde_json::from_slice(&crate::models::sanitize_config_json_bytes(&bytes)).map_err(|e| {
+        DrafterError::ConfigParse {
+            path: cfg_path.display().to_string(),
+            source: e,
+        }
     })
 }
 

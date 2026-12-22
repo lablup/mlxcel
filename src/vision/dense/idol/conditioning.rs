@@ -208,11 +208,12 @@ impl ImageEncoder {
         dinov3_dtype: i32,
         image_size: u32,
     ) -> Result<Self> {
-        let config: Dinov3Config = serde_json::from_slice(
-            &std::fs::read(dinov3.join("config.json"))
-                .with_context(|| format!("read {}", dinov3.join("config.json").display()))?,
-        )
-        .context("parse DINOv3 config.json")?;
+        let config: Dinov3Config =
+            serde_json::from_slice(&crate::models::sanitize_config_json_bytes(
+                &std::fs::read(dinov3.join("config.json"))
+                    .with_context(|| format!("read {}", dinov3.join("config.json").display()))?,
+            ))
+            .context("parse DINOv3 config.json")?;
         let body = config.body_config(image_size)?;
         let raw = mx::weights::load_weights_from_dir(dinov3)
             .map_err(anyhow::Error::msg)

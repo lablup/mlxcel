@@ -150,7 +150,7 @@ pub fn image_checkpoint_redirect_error(path: &Path) -> Option<anyhow::Error> {
 
 fn load_json_object(path: &Path) -> Option<Value> {
     let text = std::fs::read_to_string(path).ok()?;
-    let value: Value = serde_json::from_str(&text).ok()?;
+    let value: Value = serde_json::from_str(&crate::models::sanitize_config_json(&text)).ok()?;
     value.is_object().then_some(value)
 }
 

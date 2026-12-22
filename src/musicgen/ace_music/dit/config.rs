@@ -109,7 +109,7 @@ impl DitConfig {
     }
 
     pub fn parse(text: &str) -> Result<Self> {
-        let raw: RawConfig = serde_json::from_str(text)?;
+        let raw: RawConfig = serde_json::from_str(&crate::models::sanitize_config_json(text))?;
         if raw.patch_size != 1 {
             bail!("patch_size must be 1, got {}", raw.patch_size);
         }

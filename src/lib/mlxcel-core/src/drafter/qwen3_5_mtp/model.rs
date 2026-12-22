@@ -194,11 +194,13 @@ impl Qwen35MtpDraftModel {
             path: cfg_path.display().to_string(),
             source: e,
         })?;
-        let config: Qwen35MtpConfig =
-            serde_json::from_slice(&bytes).map_err(|e| DrafterError::ConfigParse {
-                path: cfg_path.display().to_string(),
-                source: e,
-            })?;
+        let config: Qwen35MtpConfig = serde_json::from_slice(
+            &mlxcel_model_spec::config::sanitize_config_json_bytes(&bytes),
+        )
+        .map_err(|e| DrafterError::ConfigParse {
+            path: cfg_path.display().to_string(),
+            source: e,
+        })?;
         let config = config.normalize().map_err(DrafterError::Config)?;
 
         let mut weights = crate::weights::load_weights_from_dir(path)
@@ -282,11 +284,13 @@ impl Qwen35MtpDraftModel {
             path: cfg_path.display().to_string(),
             source: e,
         })?;
-        let root: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|e| DrafterError::ConfigParse {
-                path: cfg_path.display().to_string(),
-                source: e,
-            })?;
+        let root: serde_json::Value = serde_json::from_slice(
+            &mlxcel_model_spec::config::sanitize_config_json_bytes(&bytes),
+        )
+        .map_err(|e| DrafterError::ConfigParse {
+            path: cfg_path.display().to_string(),
+            source: e,
+        })?;
         let model_type = root
             .get("model_type")
             .and_then(serde_json::Value::as_str)

@@ -260,7 +260,7 @@ impl PpDocLayoutV3Config {
     }
 
     pub fn from_json_str(json: &str) -> Result<Self, String> {
-        let mut config: Self = serde_json::from_str(json)
+        let mut config: Self = serde_json::from_str(&crate::models::sanitize_config_json(json))
             .map_err(|error| format!("PP-DocLayoutV3 config parse error: {error}"))?;
         if let Some(labels) = &config.id2label
             && !labels.is_empty()

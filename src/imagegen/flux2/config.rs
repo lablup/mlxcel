@@ -446,7 +446,7 @@ pub fn text_encoder_config(
 
 fn read_json(path: &Path) -> Option<Value> {
     let text = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&text).ok()
+    serde_json::from_str(&crate::models::sanitize_config_json(&text)).ok()
 }
 
 #[cfg(test)]

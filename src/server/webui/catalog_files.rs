@@ -141,7 +141,7 @@ fn python_json_sidecar(bytes: &[u8]) -> Option<PathBuf> {
     if !text.contains("NaN") && !text.contains("Infinity") {
         return None;
     }
-    let text = text.replace("Infinity", "1e38").replace("NaN", "0.0");
+    let text = crate::models::sanitize_config_json(text);
     nested_sidecar(&serde_json::from_str(&text).ok()?)
 }
 

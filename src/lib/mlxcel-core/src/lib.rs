@@ -5528,7 +5528,7 @@ pub use mlxcel_model_spec::falcon_h1_layout;
 // Tolerant HF `config.json` reader: rewrites Python's bare `Infinity` / `NaN`
 // so strict JSON accepts the document (#4207). Re-exported so crates that
 // depend on `mlxcel-core` (e.g. `mlxcel-surgery`) share the one sanitizer.
-pub use mlxcel_model_spec::config::sanitize_config_json;
+pub use mlxcel_model_spec::config::{sanitize_config_json, sanitize_config_json_bytes};
 
 // How many positions the sequence currently being prefilled will span, so a
 // model whose RoPE table is chosen from the whole prompt length can still make
