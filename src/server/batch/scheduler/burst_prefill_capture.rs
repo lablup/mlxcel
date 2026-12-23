@@ -27,21 +27,21 @@
 //! [`SnapshotOrigin::Boundary`].
 //!
 //! Covered: the Mellum, Nemotron-H, Qwen 3.5 and Qwen3.8-Flash-Next targets
-//! ([`mtp_prefill_captures_snapshots`]). The B>1 batched burst and the legacy
-//! run-to-completion burst (`MLXCEL_MTP_TICK_SLICE=0`) still store no boundary
-//! snapshot, except on Qwen3.8-Flash-Next, whose legacy MTP burst takes the
-//! same capture ([`legacy_burst_takes_prefill_capture`]). No burst chat turn
-//! with a boundary stores an end-of-generation entry (issue #3934); see
+//! ([`mtp_prefill_captures_snapshots`]). The B>1 batched burst still stores no
+//! boundary snapshot; the legacy run-to-completion burst
+//! (`MLXCEL_MTP_TICK_SLICE=0`) takes the same capture on every MTP arm
+//! ([`legacy_burst_takes_prefill_capture`], #4337). No burst chat turn with a
+//! boundary stores an end-of-generation entry (issue #3934); see
 //! `BatchScheduler::donate_finished_burst_cache`.
 //!
 //! A request without a history boundary (a first chat turn, a raw
 //! completion) stores the state at the prompt end on a classic finish
-//! ([`BatchScheduler::insert_prompt_end_snapshot`], #3040). On
-//! Qwen3.8-Flash-Next ([`mtp_prefill_captures_prompt_end`]) the burst captures
-//! that state too and donates no end-of-generation entry (#4228): the
-//! end-of-generation rows were written by verify and rollback, and the #1144
-//! warm-up that extends the longest stored entry to the next turn's history
-//! would otherwise restore them instead of the prompt end classic restores.
+//! ([`BatchScheduler::insert_prompt_end_snapshot`], #3040). Every capture
+//! family captures that state too ([`mtp_prefill_captures_prompt_end`]) and
+//! donates no end-of-generation entry (#4228, #4337): the end-of-generation
+//! rows were written by verify and rollback, and the #1144 warm-up that
+//! extends the longest stored entry to the next turn's history would otherwise
+//! restore them instead of the prompt end classic restores.
 
 use std::cell::RefCell;
 
@@ -81,11 +81,9 @@ pub(super) fn mtp_prefill_captures_snapshots(model: &LoadedModel) -> bool {
 }
 
 /// Whether the legacy run-to-completion B=1 burst hands the target adapter of
-/// `model` under `dispatch` a [`PrefillCapture`]. Only the Qwen3.8-Flash-Next
-/// arm of its MTP burst (`run_mtp_burst`) threads the capture into its
-/// adapter. The Mellum, Nemotron-H and Qwen 3.5 arms and the DFlash burst take
-/// none, so a capture built for them would copy the prompt prefix on every
-/// request and never be filled.
+/// `model` under `dispatch` a [`PrefillCapture`]. Every MTP arm of
+/// `run_mtp_burst` threads the capture into its adapter (#4337); the DFlash
+/// burst takes none.
 ///
 /// Used by: the legacy B=1 burst arm.
 pub(super) fn legacy_burst_takes_prefill_capture(
@@ -93,7 +91,7 @@ pub(super) fn legacy_burst_takes_prefill_capture(
     dispatch: &crate::server::SpeculativeDispatch,
 ) -> bool {
     matches!(dispatch, crate::server::SpeculativeDispatch::Mtp { .. })
-        && matches!(model, LoadedModel::Qwen4ExpVLM(_))
+        && mtp_prefill_captures_snapshots(model)
 }
 
 /// Whether a burst on `model` also captures the prompt-end state of a request
@@ -101,36 +99,12 @@ pub(super) fn legacy_burst_takes_prefill_capture(
 /// end-of-generation entry (#3040), and so donates no end-of-generation
 /// entry (#4228).
 ///
-/// Only Qwen3.8-Flash-Next opts in: the other capture families keep the
-/// end-of-generation entry of a turn without a boundary (#3934).
+/// Every snapshot capture family opts in (#4337): leaving it out stored the
+/// verify-written end-of-generation entry of a first turn (#4295).
 ///
 /// Used by: [`BatchScheduler::burst_prefill_capture`].
 pub(super) fn mtp_prefill_captures_prompt_end(model: &LoadedModel) -> bool {
-    #[cfg(test)]
-    if PROMPT_END_CAPTURE_FOR_TEST.with(std::cell::Cell::get) {
-        return true;
-    }
-    matches!(model, LoadedModel::Qwen4ExpVLM(_))
-}
-
-#[cfg(test)]
-thread_local! {
-    static PROMPT_END_CAPTURE_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Opt every capture family into the prompt-end capture on this thread until
-/// the guard drops, so the tiny Mellum fixture drives the Qwen3.8-Flash-Next
-/// rule through the scheduler.
-#[cfg(test)]
-pub(crate) fn opt_into_prompt_end_capture_for_test() -> impl Drop {
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            PROMPT_END_CAPTURE_FOR_TEST.with(|flag| flag.set(false));
-        }
-    }
-    PROMPT_END_CAPTURE_FOR_TEST.with(|flag| flag.set(true));
-    Reset
+    mtp_prefill_captures_snapshots(model)
 }
 
 /// Which classic snapshot a [`BurstPrefillCapture`] stands in for.
