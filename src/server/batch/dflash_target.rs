@@ -1575,7 +1575,8 @@ where
     let verify_out =
         target.prefill_forward_with_capture_layers(&prompt_arr, &mut caches, &capture_layer_ids);
 
-    // Per-row first bonus from the last prompt position's logits row.
+    // Per-row first bonus from the last prompt position's logits row, the one
+    // the row's own B = 1 burst takes (issue #4356).
     let logits = verify_out.logits();
     let logits_shape = mlxcel_core::array_shape(logits);
     let last_pos = prompt_len as i32 - 1;
@@ -1587,7 +1588,7 @@ where
         &[logits_shape[0], last_row + 1, vocab],
     );
     let first_bonus_per_row =
-        mlxcel_core::sampling::sample_seed_rows_keyed(&last_logits, sampling, prompts);
+        mlxcel_core::sampling::sample_seed_rows_alone(&last_logits, sampling, prompts);
     // Target prefill done, first bonus sampled: round 0 starts here.
     let prefill_end = Instant::now();
 
