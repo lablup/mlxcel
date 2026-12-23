@@ -325,8 +325,8 @@ impl LanguageModel for Inkling2Model {
     /// with them the grouped expert kernel (#3359), run on Inkling 2.
     ///
     /// Only with the row kernel on: without it the rewind still works, but a
-    /// verify block's logits differ from decode steps (issue #4205), and no
-    /// probe stands between prompt lookup and this flag.
+    /// verify block is not known to equal decode steps (on CUDA it does not,
+    /// issue #4205), and no probe stands between prompt lookup and this flag.
     fn supports_speculative_verify_rewind(&self) -> bool {
         self.row_kernel_enabled()
     }

@@ -190,6 +190,11 @@ fn the_verify_block_matches_the_chain_on_metal() {
     }
     for passes in [1, 3] {
         let model = model(passes, false);
+        // The claims that follow from it hold here too, unless
+        // `MLXCEL_INKLING2_KERNELS=0` (issue #4205).
+        let claimed = crate::models::inkling2::kernels::enabled();
+        assert_eq!(model.row_kernel_enabled(), claimed);
+        assert_eq!(model.exact_at_every_verify_width(), claimed);
         for width in [2, 4, 8] {
             let verdict = model.probe_block_chain_exactness(width);
             assert!(

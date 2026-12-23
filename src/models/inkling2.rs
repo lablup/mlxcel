@@ -84,8 +84,9 @@ pub struct Inkling2Model {
     /// Build dense products with the row-invariant kernel (issue #3280), so
     /// a verify block reproduces decode steps. Fixed at build time by
     /// [`kernels::KERNELS_ENV`], and off where the kernel is unavailable:
-    /// there a block differs from the steps, so the model refuses prompt
-    /// lookup and claims no width exact without a probe (issue #4205).
+    /// without it a block is not known to equal the steps (on CUDA it does
+    /// not), so the model refuses prompt lookup and claims no width exact
+    /// without a probe (issue #4205).
     row_kernel: bool,
     eos_token_ids: Vec<i32>,
     sequence_state: ModelOwnedSequenceState<InklingLayerCache>,

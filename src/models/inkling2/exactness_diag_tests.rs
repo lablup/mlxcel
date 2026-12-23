@@ -56,7 +56,7 @@ fn verify_block_vs_chain_per_visit() {
 }
 
 /// The same comparison and verdict on the synthetic model of `tiny_tests`,
-/// at every width a verify block may take (issue #4205).
+/// at the widths issue #4205 records.
 #[test]
 #[ignore = "diagnostic; run under the GPU lock"]
 fn tiny_verify_block_vs_chain_per_visit() {
