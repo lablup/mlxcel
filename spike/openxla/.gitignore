@@ -1,5 +1,8 @@
 # Standalone spike: keep source + lock, ignore env, weights, build artifacts
 .venv/
+# The same path as a symlink to a shared venv (a worktree); `.venv/` only
+# matches a directory.
+.venv
 models/
 artifacts/
 __pycache__/

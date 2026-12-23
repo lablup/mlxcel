@@ -27,12 +27,7 @@ use serde_json::Value;
 use super::builder::{Builder, Precision, Ty, Val};
 use super::numeric_ops::{exact_gelu, layer_norm_2d as layer_norm, quick_gelu, stable_softmax};
 
-/// Qualified flattened-patch capacities for the pinned Qwen2-VL image path.
-///
-/// Every capacity is divisible by `spatial_merge_size²` for the checkpoint's
-/// 2x2 merger. Larger grids fail explicitly instead of triggering an unbounded
-/// compile or falling back to the MLX vision encoder.
-pub(crate) const QWEN2_VL_PATCH_BUCKETS: [usize; 3] = [16, 64, 256];
+pub(crate) use crate::vision_capacity::QWEN2_VL_PATCH_BUCKETS;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum QwenVlVisionVariant {
@@ -159,8 +154,12 @@ impl Qwen2VlConfig {
     }
 
     pub(crate) fn from_json_str(text: &str) -> Result<Self, String> {
-        let root: Value =
-            serde_json::from_str(text).map_err(|error| format!("parse config.json: {error}"))?;
+        let (root, quoted_non_finite) =
+            mlxcel_model_spec::config::parse_hf_config_json_tracked(text)
+                .map_err(|error| format!("parse config.json: {error}"))?;
+        if quoted_non_finite {
+            return Err("config.json has a bare Infinity or NaN number, which the Qwen-VL vision reader does not accept".to_string());
+        }
         let model_type = root
             .get("model_type")
             .and_then(Value::as_str)
@@ -280,6 +279,11 @@ impl Qwen2VlConfig {
                 let object = value
                     .as_object()
                     .ok_or_else(|| "config.json quantization must be an object".to_string())?;
+                // The vision loader decodes affine only (issue #4193).
+                super::quant_plan::parse_affine_quantization(
+                    &serde_json::json!({"quantization": value}),
+                    "Qwen2-VL IREE vision",
+                )?;
                 let bits = positive_usize(object, "bits")
                     .map_err(|error| error.replace("vision_config.", "quantization."))?;
                 let group_size = positive_usize(object, "group_size")

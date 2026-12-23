@@ -609,6 +609,7 @@ impl OlmoeModel {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
@@ -795,8 +796,8 @@ impl LanguageModel for OlmoeModel {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        // OLMoE uses GPT-2/OLMo tokenizer with EOS token id 50279
-        vec![50279]
+        // The family stop table lives in the shared spec crate (#4190).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("olmoe")
     }
 
     fn forward_batched(

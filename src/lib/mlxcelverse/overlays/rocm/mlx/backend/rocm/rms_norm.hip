@@ -330,7 +330,12 @@ void RMSNorm::eval_gpu(
   }
 
   const array& xk = strided ? xin : x;
-  int64_t n_rows = out.size() / axis_size;
+  // The packed kernel walks the stored rows, and a packed output adopts the
+  // input layout and holds only x.data_size() elements. A broadcast input
+  // (row stride 0, data_size < size) stores fewer rows than it has, so
+  // counting out.size() rows read and wrote past both buffers
+  // (lablup/mlxcel#4118). The strided output is dense, so it counts every row.
+  int64_t n_rows = (strided ? out.size() : x.data_size()) / axis_size;
   int64_t w_stride = (w.ndim() == 1) ? w.strides()[0] : 0;
 
   int n_row_dims = ndim - 1;

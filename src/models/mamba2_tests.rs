@@ -144,7 +144,7 @@ fn affine_embedding_weights(prefix: &str) -> WeightMap {
     let mut weights = embedding_test_base_weights();
     weights.insert(
         format!("{prefix}.weight"),
-        mlxcel_core::from_slice_f32(&[0.0; 8], &[8, 1]),
+        mlxcel_core::from_slice_u32(&[0; 8], &[8, 1]),
     );
     weights.insert(
         format!("{prefix}.scales"),
@@ -166,11 +166,15 @@ fn block_float_embedding_weights(prefix: &str, packed_in: i32) -> WeightMap {
     let elems = 8 * packed_in as usize;
     weights.insert(
         format!("{prefix}.weight"),
-        mlxcel_core::from_slice_f32(&vec![0.0; elems], &[8, packed_in]),
+        mlxcel_core::from_slice_u32(&vec![0; elems], &[8, packed_in]),
     );
     weights.insert(
         format!("{prefix}.scales"),
-        mlxcel_core::from_slice_f32(&[1.0; 8], &[8, 1]),
+        // uint8, as MLX stores block-float scales: the loader refuses any
+        // other dtype on a bias-free table (issue #4119). One group per packed
+        // word keeps the word / group ratio off the 2 / 4 / 8 that would name
+        // a layout, so the declared pair decides the mode.
+        mlxcel_core::zeros(&[8, packed_in], mlxcel_core::dtype::UINT8),
     );
     weights
 }

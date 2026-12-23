@@ -38,6 +38,10 @@ pub struct ModelArgs {
     pub num_attention_heads: usize,
     pub num_key_value_heads: usize,
     pub rope_theta: f32,
+    #[serde(default)]
+    pub rope_scaling: Option<crate::models::rope_utils::RopeScalingSpec>,
+    #[serde(default = "default_max_position_embeddings")]
+    pub max_position_embeddings: usize,
     pub vocab_size: usize,
     pub layer_norm_eps: f32,
     pub logit_scale: f32,
@@ -57,6 +61,10 @@ pub struct ModelArgs {
 
 mlxcel_core::impl_rope_lifting_deserialize!(ModelArgs);
 
+fn default_max_position_embeddings() -> usize {
+    8192
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Quantization {
     pub group_size: i32,
@@ -66,6 +74,16 @@ pub struct Quantization {
 impl ModelArgs {
     pub fn head_dim(&self) -> usize {
         self.hidden_size / self.num_attention_heads
+    }
+
+    pub fn rope_scaling_kind(&self) -> crate::models::rope_utils::RopeScalingKind {
+        crate::models::rope_utils::RopeScalingKind::resolve(
+            self.rope_scaling.as_ref(),
+            self.head_dim(),
+            self.rope_theta,
+            Some(self.max_position_embeddings as f32),
+            &self.model_type,
+        )
     }
 
     pub fn group_size(&self) -> i32 {
@@ -126,9 +144,94 @@ pub struct Attention {
     pub scale: f32,
     pub rope_dims: i32,
     pub rope_base: f32,
+    pub rope: crate::models::rope_utils::RopeScalingKind,
 }
 
 impl Attention {
+    fn apply_rope(
+        &self,
+        q: &MlxArray,
+        k: &MlxArray,
+        offset: i32,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        let scale = self.rope.scale();
+        let mscale = self.rope.attn_scale();
+        let (q_scaled, k_scaled);
+        let (q, k): (&MlxArray, &MlxArray) = if mscale != 1.0 {
+            q_scaled = mlxcel_core::multiply_scalar(q, mscale);
+            k_scaled = mlxcel_core::multiply_scalar(k, mscale);
+            (&q_scaled, &k_scaled)
+        } else {
+            (q, k)
+        };
+        match self.rope.freqs() {
+            Some(freqs) => (
+                mlxcel_core::fast_rope_with_freqs(q, self.rope_dims, true, scale, offset, freqs),
+                mlxcel_core::fast_rope_with_freqs(k, self.rope_dims, true, scale, offset, freqs),
+            ),
+            None => (
+                mlxcel_core::fast_rope(q, self.rope_dims, true, self.rope_base, scale, offset),
+                mlxcel_core::fast_rope(k, self.rope_dims, true, self.rope_base, scale, offset),
+            ),
+        }
+    }
+
+    fn apply_rope_batched(
+        &self,
+        q: &MlxArray,
+        k: &MlxArray,
+        offsets: &[i32],
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        let scale = self.rope.scale();
+        let mscale = self.rope.attn_scale();
+        let (q_scaled, k_scaled);
+        let (q, k): (&MlxArray, &MlxArray) = if mscale != 1.0 {
+            q_scaled = mlxcel_core::multiply_scalar(q, mscale);
+            k_scaled = mlxcel_core::multiply_scalar(k, mscale);
+            (&q_scaled, &k_scaled)
+        } else {
+            (q, k)
+        };
+        match self.rope.freqs() {
+            Some(freqs) => (
+                mlxcel_core::fast_rope_batched_with_freqs(
+                    q,
+                    self.rope_dims,
+                    true,
+                    scale,
+                    offsets,
+                    freqs,
+                ),
+                mlxcel_core::fast_rope_batched_with_freqs(
+                    k,
+                    self.rope_dims,
+                    true,
+                    scale,
+                    offsets,
+                    freqs,
+                ),
+            ),
+            None => (
+                mlxcel_core::fast_rope_batched(
+                    q,
+                    self.rope_dims,
+                    true,
+                    self.rope_base,
+                    scale,
+                    offsets,
+                ),
+                mlxcel_core::fast_rope_batched(
+                    k,
+                    self.rope_dims,
+                    true,
+                    self.rope_base,
+                    scale,
+                    offsets,
+                ),
+            ),
+        }
+    }
+
     pub fn forward(
         &self,
         x: &MlxArray,
@@ -165,22 +268,9 @@ impl Attention {
         let offset = cache.offset;
 
         // Apply RoPE
-        q = mlxcel_core::fast_rope(
-            &q,
-            self.rope_dims,
-            true, // traditional=true for Cohere
-            self.rope_base,
-            1.0,
-            offset,
-        );
-        k = mlxcel_core::fast_rope(
-            &k,
-            self.rope_dims,
-            true, // traditional=true for Cohere
-            self.rope_base,
-            1.0,
-            offset,
-        );
+        let (q_rot, k_rot) = self.apply_rope(&q, &k, offset);
+        q = q_rot;
+        k = k_rot;
 
         // Update KV cache and get sliced views
         let (cache_k, cache_v) = cache.update_and_fetch(k, v);
@@ -257,7 +347,8 @@ impl Attention {
             head_dim,
             scale: 1.0 / (head_dim as f32).sqrt(),
             rope_dims: head_dim,
-            rope_base: args.rope_theta,
+            rope_base: crate::models::rope_overrides::resolve_base(args.rope_theta),
+            rope: args.rope_scaling_kind(),
         })
     }
 }
@@ -294,10 +385,7 @@ impl mlxcel_core::batched_decode::SplitAttention for Attention {
         k: &MlxArray,
         offsets: &[i32],
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
-        (
-            mlxcel_core::fast_rope_batched(q, self.rope_dims, true, self.rope_base, 1.0, offsets),
-            mlxcel_core::fast_rope_batched(k, self.rope_dims, true, self.rope_base, 1.0, offsets),
-        )
+        self.apply_rope_batched(q, k, offsets)
     }
 }
 
@@ -526,6 +614,7 @@ impl CohereModel {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
@@ -619,7 +708,8 @@ impl LanguageModel for CohereModel {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        vec![255001] // Cohere EOS token
+        // The family stop table lives in the shared spec crate (#4190).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("cohere")
     }
 
     fn forward_batched(

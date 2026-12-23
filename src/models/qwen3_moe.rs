@@ -1139,6 +1139,7 @@ impl Qwen3MoeModel {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let mut args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
         args.set_checkpoint_label(model_dir);
@@ -1336,8 +1337,8 @@ impl LanguageModel for Qwen3MoeModel {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        // Qwen3 MoE EOS token (same as Qwen3)
-        vec![151645]
+        // The family stop table lives in the shared spec crate (#4190).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("qwen3_moe")
     }
 
     fn supports_maskless_padded_prefill(&self) -> bool {

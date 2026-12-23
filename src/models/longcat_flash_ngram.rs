@@ -30,7 +30,9 @@ use crate::models::switch_layers::SwitchGLU;
 use mlxcel_core::cache::KVCacheMode;
 use mlxcel_core::dtype;
 use mlxcel_core::generate::LanguageModel;
-use mlxcel_core::layers::{KVCache, MultiLinear, RMSNorm, UnifiedEmbedding, UnifiedLinear};
+use mlxcel_core::layers::{
+    KVCache, MlaPlaneDims, MultiLinear, RMSNorm, UnifiedEmbedding, UnifiedLinear,
+};
 use mlxcel_core::utils::{slice_axis, stack_arrays};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
@@ -556,9 +558,18 @@ impl LongcatFlashMLA {
         let kv_a_layernorm = RMSNorm::new(kv_a_norm_w, args.rms_norm_eps);
 
         // MLA: embed_q and unembed_out (decomposed from kv_b_proj by sanitize_weights)
-        let embed_q = MultiLinear::from_weights(weights, &format!("{prefix}.embed_q"), gs, bits)?;
-        let unembed_out =
-            MultiLinear::from_weights(weights, &format!("{prefix}.unembed_out"), gs, bits)?;
+        let (embed_q, unembed_out) = MultiLinear::load_mla_pair(
+            weights,
+            prefix,
+            gs,
+            bits,
+            MlaPlaneDims {
+                heads: args.num_attention_heads,
+                kv_lora_rank: args.kv_lora_rank,
+                qk_nope: args.qk_nope_head_dim,
+                v_head: args.v_head_dim,
+            },
+        )?;
 
         let o_proj = UnifiedLinear::from_weights(weights, &format!("{prefix}.o_proj"), gs, bits)?;
 
@@ -1638,6 +1649,12 @@ pub fn sanitize_weights(
                         args.kv_lora_rank as i32,
                         &format!("{prefix}.kv_b_proj"),
                     )?;
+                // dequantize throws on a non-uint32 packed plane, an uncatchable
+                // abort; refuse it as a load error instead (issue #4119).
+                mlxcel_core::layers::check_packed_weight_dtype(
+                    &format!("{prefix}.kv_b_proj.weight"),
+                    mlxcel_core::array_dtype(&w),
+                )?;
 
                 unsafe {
                     mlxcel_core::dequantize(

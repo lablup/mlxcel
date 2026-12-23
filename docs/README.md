@@ -48,6 +48,31 @@ Current GitHub-facing docs:
 32. `releasing.md` - the maintainer checklist for cutting a release: `make bump-version`, the recipes registry snapshot, the changelog section, the release pointers to update, the annotated tag and the draft GitHub release, and what publishing the draft starts in `release.yml`.
 33. `music-generation.md` - `mlxcel generate-music` and `POST /v1/audio/music`: the ACE-Music checkpoints and language model variants, the options and request fields with their limits, status codes and cancellation, streaming, drafting, loudness, measured time and memory, and the license of the weights.
 34. [Choosing a checkpoint](choosing-a-checkpoint.md) - MLX exports, GGUF alternatives and a memory check before loading.
+35. [Running models from the command line](cli.md) - `mlxcel run`, `generate`, `inspect` and `split-mtp`: model names, chat commands, reasoning output, speculative decoding, runtime modifiers and memory estimates.
+36. [Image generation](image-generation.md) - `mlxcel generate-image`, `POST /v1/images/generations` and `POST /v1/images/edits`: registered diffusion families, probe rules, CLI options and image-only serving mode.
+37. [Nemotron VoiceChat](nemotron-voicechat.md) - full-duplex speech-to-speech serving over `/v1/realtime` WebSockets, codec details and example clients.
+38. [Runtime model surgery](model-surgery.md) - load-time weight operations (`--surgery` / `MLXCEL_SURGERY`): YAML schema, `scale` / `add` / `prune` / `replace` / `interpolate` operations, examples and troubleshooting.
+39. [LoRA adapters](lora.md) - directory and tensor contract, `adapter_config.json`, embedding/output-head pairs, CLI fused loading and server unfused/fused runtime behavior.
+40. [Language bias](lang-bias.md) - vocabulary-level logit steering (`--lang-bias`, `--lang-bias-config`), Conservative vs Strict inclusion policies, byte-fragment handling, cache and Prometheus metrics.
+41. [Anthropic Messages API](anthropic-messages.md) - `/v1/messages`, `/v1/messages/count_tokens`, `/api/hello`, content blocks, extended thinking, billing-stamp pinning and history compaction.
+42. [Prompt cache: design and operator guide](prompt-cache.md) - prefix KV cache architecture, cache keys, Automatic Prefix Caching (APC), session snapshots, reproducibility, metrics and troubleshooting.
+43. [Vision-language models](vision-language-models.md) - VLM pipeline, OCR/encoder-decoder families (Florence-2, Falcon-OCR, GOT-OCR 2.0, Nemotron-Parse), CLI/API image/video/audio inputs and the vision feature cache.
+44. [Tuning profiles](tuning-profiles.md) - process-wide serving knobs and per-row-bucket kernel tactics (`mlxcel tune --serving`, `mlxcel tune --kernels`, ROCm QMM profiles).
+45. [Sharing prompt prefixes with Mooncake Store](mooncake-store.md) - optional ADR 0011 external prefix adapter for sharing immutable KV chunks across local server processes.
+46. [Nemotron-H request memory admission](request-memory-admission.md) - Metal text-only Nemotron-H memory admission checks and single-row clamp behavior.
+47. [Model catalog](model-catalog.md) (`model-catalog.tsv`) - inventory of checkpoints in the benchmark store and their verification evidence.
+48. [OpenXLA / IREE backend](openxla-backend.md) - opt-in StableHLO compiler backend (`--features xla-backend` / `xla-iree`), target builds (`local-task`, `cuda`, `hip`, `metal`), model coverage and `MLXCEL_XLA_*` runtime switches.
+
+## Audits and investigation notes
+
+Focused engineering audits, reproducers and hardware benchmark notes live under [`notes/`](notes/README.md):
+
+- [`notes/f32-attention-widen-audit.md`](notes/f32-attention-widen-audit.md) - audit of float32 attention widening guards across model families.
+- [`notes/f32-promotion-audit.md`](notes/f32-promotion-audit.md) - audit of unintended float32 promotion from host scalar arrays.
+- [`notes/gelu-call-sites.md`](notes/gelu-call-sites.md) - inventory of GELU call sites and upstream activation matching.
+- [`notes/kv-contents-reproducer-spec.md`](notes/kv-contents-reproducer-spec.md) and [`notes/temperature-0-block-history-flip.md`](notes/temperature-0-block-history-flip.md) - specification and investigation of temperature-0 plain vs block-built KV history flips.
+- [`notes/rocm-cohort-prefill.md`](notes/rocm-cohort-prefill.md), [`notes/rocm-paired-benchmark.md`](notes/rocm-paired-benchmark.md) and [`notes/rocm-qmm-sweep.md`](notes/rocm-qmm-sweep.md) - ROCm `gfx1151` prefill, paired benchmark and quantized matmul sweep notes.
+- [`notes/sensenova-loop-row-2794.md`](notes/sensenova-loop-row-2794.md) - SenseNova-Loop-9B bf16 prefill-split sensitivity note.
 
 ## mlxcelverse maintenance
 
@@ -65,7 +90,7 @@ The [cuda-oxide feasibility review](mlxcelverse/cuda-oxide-feasibility.md) evalu
 
 ## The MkDocs manual
 
-The manual published at <https://mlxcel.lablup.ai/en/manual/> is not built from
+The manual published at <https://www.mlxcel.ai/en/manual/> (Korean: <https://www.mlxcel.ai/ko/manual/>; model recipes at <https://www.mlxcel.ai/en/recipes/>) is not built from
 this directory. Its sources (`docs/en`, `docs/ko`, `docs/shared`,
 `docs/requirements.txt`, `docs/scripts`) are maintained in a separate
 documentation tree and are not part of this repository.

@@ -582,10 +582,16 @@ fn deepseek_v32_expert_weights(quantized: bool) -> WeightMap {
     let mut weights = WeightMap::new();
     for expert_idx in 0..QUANT_EXPERTS {
         let base = format!("{QUANT_PREFIX}.{expert_idx}.{QUANT_WEIGHT_NAME}");
-        weights.insert(
-            format!("{base}.weight"),
-            f32_weight(&[QUANT_OUT, QUANT_PACKED_IN]),
-        );
+        // A quantized plane's packed codes are uint32, as MLX packs them; the
+        // loader refuses any other dtype (issue #4119).
+        let weight = if quantized {
+            let n = (QUANT_OUT * QUANT_PACKED_IN) as u32;
+            let codes: Vec<u32> = (0..n).map(|i| i + 1 + 100 * expert_idx as u32).collect();
+            mlxcel_core::from_slice_u32(&codes, &[QUANT_OUT, QUANT_PACKED_IN])
+        } else {
+            f32_weight(&[QUANT_OUT, QUANT_PACKED_IN])
+        };
+        weights.insert(format!("{base}.weight"), weight);
         if quantized {
             weights.insert(
                 format!("{base}.scales"),

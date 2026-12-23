@@ -367,6 +367,7 @@ impl Flux3Config {
         let path = dir.join("config.json");
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("cannot read {}", path.display()))?;
+        let text = crate::models::sanitize_config_json(&text);
         let metadata: Value = serde_json::from_str(&text)
             .with_context(|| format!("cannot parse {}", path.display()))?;
         if !is_flux3_config(&metadata) {

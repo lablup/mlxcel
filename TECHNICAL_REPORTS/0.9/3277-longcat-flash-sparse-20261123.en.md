@@ -1,7 +1,8 @@
-# PR #3277: Add LongCat-Flash-Lite-Sparse (`longcat_flash_sparse`)
+# Technical Report: PR #3277 - Add LongCat-Flash-Lite-Sparse (`longcat_flash_sparse`)
 
 **Date**: 2026-11-23
 **Status**: PR open as a draft (closes #2362). Unit suites pass serially; the 4-bit checkpoint is validated against mlx-vlm behind more than 2048 tokens, at fp16, int8 and int4 latent.
+**Languages**: Rust, Python
 **Risk Level**: Medium (shared LongCat MLA code was refactored; the ngram family's traces are byte-identical before and after)
 
 ## Executive Summary
@@ -52,7 +53,7 @@ The maintainer asked for the quantized latent modes to be accepted rather than r
 
 ### 3.4 Review fixes
 
-The reviewers found no correctness defect, and three robustness gaps that are fixed in `dd5e0011`:
+The reviewers found no correctness defect, and three memory, load-check, and config gaps that are fixed in `dd5e0011`:
 
 - **Indexer memory and precision.** The first version scored every head at once in the activation dtype, which on a long prompt materializes `[B, 16, L, S]` three times per indexer layer (about 25 GB transient for a 2048-row chunk at 128k keys). Scores are now float32, as upstream's Metal kernel computes them, and a step above 2^24 score elements adds the heads one at a time into one `[B, 1, L, S]` buffer. The sparse prefill mask is built once per layer, directly in the mask dtype, and shared by both sub-blocks.
 - **Abort paths at load.** The cxx ops do not return errors, so a weight whose shape the config does not describe used to abort the process in the first forward (or, for a one-row `weights_proj`, broadcast into a wrong selection). The indexer projections, `k_norm`, the fused `post_proj` and the per-embedder `oe_embed_proj` parts are now checked at load.

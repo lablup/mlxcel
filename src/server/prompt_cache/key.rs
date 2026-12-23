@@ -31,6 +31,10 @@
 //!   [`multimodal_digest`] on the post-resolved byte slices, so two requests
 //!   that share text but differ on image/audio bytes always produce different
 //!   bucket digests. See [`MultimodalDigest`].
+//! * `cache_salt_seed`   — optional per-request tenant seed derived from the
+//!   request's `cache_salt` (issue #4106, see [`super::cache_salt`]). A hard
+//!   identity dimension: salted and unsalted requests, or requests under two
+//!   different salts, never share a bucket on any reuse channel.
 //! * `tokens[..prefix_len]` — the actual prefix of token ids that the cache
 //!   bucket represents. Only the first `prefix_len` entries participate in
 //!   the bucket digest, so partially matching prefixes still map to
@@ -45,6 +49,8 @@ use std::fmt;
 
 use serde_json::{Map, Value};
 
+use super::block_hash::ApcBlockHash;
+use super::cache_salt::{CacheSaltSeed, apc_chain_seed};
 use crate::server::chat_template_kwargs::ChatTemplateKwargs;
 use crate::server::types::request::{Tool, ToolChoice};
 
@@ -268,6 +274,11 @@ pub struct PromptCacheKey<'a> {
     /// long one, and the reverse holds too, so the two must never land in the
     /// same bucket for any reuse channel (#1358).
     pub rope_regime: Option<u8>,
+    /// Seed derived from the request's `cache_salt` (issue #4106); `None` for
+    /// an unsalted request. Part of bucket identity (both bucket keys and the
+    /// digest) and the first APC block's parent, so a salted prefix is
+    /// reachable only by a request carrying the same salt.
+    pub cache_salt_seed: Option<CacheSaltSeed>,
     /// Prefix slice of token ids. Only the first `prefix_len` elements are
     /// hashed.
     pub tokens: &'a [i32],
@@ -298,6 +309,7 @@ impl<'a> PromptCacheKey<'a> {
             session_key,
             mm_digest,
             rope_regime: None,
+            cache_salt_seed: None,
             tokens,
             prefix_len: tokens.len(),
         }
@@ -324,6 +336,7 @@ impl<'a> PromptCacheKey<'a> {
             session_key,
             mm_digest,
             rope_regime: None,
+            cache_salt_seed: None,
             tokens,
             prefix_len: prefix_len.min(tokens.len()),
         }
@@ -347,7 +360,15 @@ impl<'a> PromptCacheKey<'a> {
     ///     mm_digest             (32 raw bytes from MultimodalDigest)
     ///     prefix_len            (u64 little-endian)
     ///     tokens[..prefix_len]  (each token as i32 little-endian)
+    ///     cache_salt_seed       (only when salted: tag + 32 raw bytes)
     /// ```
+    ///
+    /// The salt segment is appended only for a salted key, so every unsalted
+    /// digest (including the ones the external prefix tier has already
+    /// published) is byte-identical to the pre-#4106 layout. Appending after
+    /// the length-prefixed tokens keeps the two layouts unambiguous: for one
+    /// `prefix_len` a salted input is strictly longer, and a different
+    /// `prefix_len` already differs at the same offset.
     ///
     /// Length prefixes and the fixed `v2` tag keep the digest resistant to
     /// accidental collisions between fields with overlapping bytes, and make
@@ -391,6 +412,11 @@ impl<'a> PromptCacheKey<'a> {
         hasher.update(&(prefix_len as u64).to_le_bytes());
         hash_tokens(&mut hasher, &self.tokens[..prefix_len]);
 
+        if let Some(seed) = self.cache_salt_seed {
+            hasher.update(b"cache-salt");
+            hasher.update(seed.as_bytes());
+        }
+
         let mut out = [0u8; 32];
         hasher.finalize_xof().fill(&mut out);
         PromptCacheKeyDigest(out)
@@ -408,6 +434,21 @@ impl PromptCacheKey<'_> {
     pub fn with_rope_regime(mut self, rope_regime: Option<u8>) -> Self {
         self.rope_regime = rope_regime;
         self
+    }
+
+    /// Attach the request's `cache_salt` seed (issue #4106). Both constructors
+    /// default to `None`, the unsalted bucket every pre-#4106 key lives in.
+    #[must_use]
+    pub fn with_cache_salt_seed(mut self, seed: Option<CacheSaltSeed>) -> Self {
+        self.cache_salt_seed = seed;
+        self
+    }
+
+    /// The first APC block's parent hash for this key:
+    /// [`ApcBlockHash::ZERO`] unsalted, the salt seed otherwise.
+    #[must_use]
+    pub fn apc_seed(&self) -> ApcBlockHash {
+        apc_chain_seed(self.cache_salt_seed.as_ref())
     }
 }
 

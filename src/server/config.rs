@@ -207,6 +207,13 @@ pub struct PromptCacheRequestContext {
     /// next-turn warm-up, which prefills under this context alone, steers its
     /// sequence at the same level. `None` for a model that does not steer.
     pub model_reasoning_effort: Option<String>,
+
+    /// Seed derived from the request's `cache_salt` (issue #4106), or `None`
+    /// for an unsalted request. Only the seed travels past the route layer;
+    /// the salt itself does not. Every key the scheduler composes from this
+    /// context carries it, so lookups, donations, snapshots, warm-ups and
+    /// the external prefix tier all stay inside the salt's partition.
+    pub cache_salt_seed: Option<crate::server::prompt_cache::CacheSaltSeed>,
 }
 
 /// Bridge between server request params and `mlxcel-core` `SamplingConfig`.
@@ -376,6 +383,16 @@ pub struct ServerGenerateOptions {
     /// so by the time the scheduler sees this field it is already known to be
     /// on the supported ladder. Ignored by every non-Gemma-4 model.
     pub image_soft_tokens: Option<usize>,
+
+    /// Seed of the request's `cache_salt` (issue #4155), `None` when unsalted.
+    ///
+    /// Carried apart from [`Self::prompt_cache_ctx`] on purpose: that context
+    /// is withheld when the prompt cache is off or the request sets
+    /// `cache_prompt: false`, but the vision feature cache is still consulted
+    /// then, and a salted request must not share it. The scheduler folds the
+    /// seed into every vision feature cache key. `Debug` of the seed prints
+    /// nothing derived from the salt.
+    pub cache_salt_seed: Option<crate::server::prompt_cache::CacheSaltSeed>,
 
     /// Server-wide `--video-num-frames` (issue #2399), copied from
     /// [`ServerConfig::video_num_frames`].

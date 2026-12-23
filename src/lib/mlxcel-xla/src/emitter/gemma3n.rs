@@ -20,7 +20,10 @@
 //! vector per logical layer.  Keep that contract explicit so an unsupported or
 //! malformed checkpoint fails before graph compilation or buffer upload.
 
-use super::config::QuantConfig;
+use mlxcel_model_spec::kv_sharing::{first_kv_shared_layer, kv_donor};
+
+use super::config::{QuantConfig, check_layer_count};
+use super::config_bounds::check_attention_dims;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Gemma3nLayerType {
@@ -117,7 +120,7 @@ impl Gemma3nConfig {
                 .and_then(serde_json::Value::as_bool)
                 .ok_or_else(|| format!("Gemma3n text_config missing boolean `{key}`"))
         };
-        let n_layers = u("num_hidden_layers")?;
+        let n_layers = check_layer_count(u("num_hidden_layers")?)?;
         let vec_usize = |key: &str| -> Result<Vec<usize>, String> {
             text.get(key)
                 .and_then(serde_json::Value::as_array)
@@ -277,9 +280,7 @@ impl Gemma3nConfig {
                 self.activation_sparsity.len()
             ));
         }
-        if self.n_q == 0 || self.n_kv == 0 || !self.n_q.is_multiple_of(self.n_kv) {
-            return Err("Gemma3n attention heads require nonzero n_q divisible by n_kv".into());
-        }
+        check_attention_dims("Gemma3n", self.n_q, self.n_kv, self.head_dim)?;
         if self.num_kv_shared_layers >= self.n_layers {
             return Err("Gemma3n num_kv_shared_layers must be smaller than layer count".into());
         }
@@ -326,7 +327,7 @@ impl Gemma3nConfig {
         self.context_capacity
             .checked_mul(2)
             .ok_or("Gemma3n shared-query RoPE capacity overflows usize")?;
-        if let Some(q) = self.quantization {
+        if let Some(q) = &self.quantization {
             if !matches!(q.bits, 4 | 8) || q.group_size == 0 {
                 return Err(
                     "Gemma3n quantization requires 4/8 bits and a nonzero group_size".into(),
@@ -447,7 +448,7 @@ impl Gemma3nConfig {
     }
 
     pub(crate) fn kv_cache_layers(&self) -> usize {
-        self.n_layers - self.num_kv_shared_layers
+        first_kv_shared_layer(self.n_layers, self.num_kv_shared_layers)
     }
 
     pub(crate) fn layer_to_cache(&self) -> Result<Vec<usize>, String> {
@@ -455,30 +456,24 @@ impl Gemma3nConfig {
             .map(|contract| contract.logical_to_physical)
     }
 
+    /// The physical cache axis each logical layer reads. A layer below the
+    /// shared tail owns the slab of its own index; a shared layer reads its
+    /// donor's, by the rule Gemma 4 shares (`mlxcel_model_spec::kv_sharing`).
     pub(crate) fn kv_cache_contract(&self) -> Result<Gemma3nKvCacheContract, String> {
         let concrete = self.kv_cache_layers();
-        let mut last_full = None;
-        let mut last_sliding = None;
-        let mut out = Vec::with_capacity(self.n_layers);
-        for (index, &kind) in self.layer_types.iter().enumerate() {
-            if index < concrete {
-                match kind {
-                    Gemma3nLayerType::Full => last_full = Some(index),
-                    Gemma3nLayerType::Sliding => last_sliding = Some(index),
+        let out = self
+            .layer_types
+            .iter()
+            .enumerate()
+            .map(|(index, &kind)| {
+                if index < concrete {
+                    return Ok(index);
                 }
-                out.push(index);
-            } else {
-                out.push(
-                    match kind {
-                        Gemma3nLayerType::Full => last_full,
-                        Gemma3nLayerType::Sliding => last_sliding,
-                    }
-                    .ok_or_else(|| {
-                        format!("Gemma3n shared layer {index} has no matching KV source")
-                    })?,
-                );
-            }
-        }
+                kv_donor(concrete, |layer| self.layer_types[layer] == kind).ok_or_else(|| {
+                    format!("Gemma3n shared layer {index} has no matching KV source")
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         Ok(Gemma3nKvCacheContract {
             physical_layers: (0..concrete).collect(),
             logical_to_physical: out,
@@ -549,26 +544,15 @@ fn parse_quantization(
     text: &serde_json::Value,
 ) -> Result<Option<QuantConfig>, String> {
     // Match the MLX loader: the text-backbone contract is authoritative when
-    // both the multimodal root and nested text config carry quantization.
-    let value = text
-        .get("quantization")
-        .filter(|v| !v.is_null())
-        .or_else(|| root.get("quantization").filter(|v| !v.is_null()));
-    let Some(q) = value else {
-        return Ok(None);
+    // both the multimodal root and nested text config carry quantization. The
+    // shared descriptor reads it (issue #4193); the Gemma3n BF16 carriers are
+    // affine-only, so another mode is refused by name.
+    let scope = if text.get("quantization").is_some_and(|v| !v.is_null()) {
+        text
+    } else {
+        root
     };
-    let number = |key: &str| {
-        let value = q
-            .get(key)
-            .and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| format!("Gemma3n quantization missing integer `{key}`"))?;
-        usize::try_from(value)
-            .map_err(|_| format!("Gemma3n quantization integer `{key}` overflows usize"))
-    };
-    Ok(Some(QuantConfig {
-        bits: number("bits")?,
-        group_size: number("group_size")?,
-    }))
+    super::quant_plan::parse_affine_quantization(scope, "Gemma3n")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -668,17 +652,30 @@ mod tests {
         assert_eq!(cache.physical_layers, vec![0, 1]);
         assert_eq!(cache.logical_to_physical, vec![0, 1, 0, 1]);
         assert_eq!(cfg.layer_to_cache().unwrap(), cache.logical_to_physical);
-        assert_eq!(
-            cfg.quantization,
-            Some(QuantConfig {
-                bits: 4,
-                group_size: 2
-            })
-        );
+        assert_eq!(cfg.quantization, Some(QuantConfig::affine(4, 2)));
         assert_eq!(
             cfg.dense_ple_shape(),
             [crate::DEFAULT_CONTEXT_CAPACITY, 4, 2]
         );
+    }
+
+    /// Gemma 3n has its own entry point, so it calls the shared bounds itself
+    /// (issue #4244). The layer count sizes the per-layer arrays, so it is
+    /// checked before any is allocated.
+    #[test]
+    fn layer_and_head_counts_are_bounded() {
+        for (key, count) in [
+            ("num_hidden_layers", 1usize << 62),
+            ("num_key_value_heads", 0),
+            ("num_key_value_heads", 3),
+            ("num_attention_heads", 0),
+        ] {
+            let mut value: serde_json::Value = serde_json::from_str(&tiny_config()).unwrap();
+            value["text_config"][key] = serde_json::json!(count);
+            value["text_config"]["intermediate_size"] = serde_json::json!(16);
+            let error = Gemma3nConfig::from_json_str(&value.to_string()).expect_err(key);
+            assert!(error.contains(&count.to_string()), "{key}: {error}");
+        }
     }
 
     #[test]
@@ -688,13 +685,7 @@ mod tests {
         value["text_config"]["quantization"] = serde_json::json!({"bits": 4, "group_size": 2});
 
         let cfg = Gemma3nConfig::from_json_str(&value.to_string()).unwrap();
-        assert_eq!(
-            cfg.quantization,
-            Some(QuantConfig {
-                bits: 4,
-                group_size: 2
-            })
-        );
+        assert_eq!(cfg.quantization, Some(QuantConfig::affine(4, 2)));
     }
 
     #[test]
@@ -704,13 +695,7 @@ mod tests {
         value["text_config"]["quantization"] = serde_json::Value::Null;
 
         let cfg = Gemma3nConfig::from_json_str(&value.to_string()).unwrap();
-        assert_eq!(
-            cfg.quantization,
-            Some(QuantConfig {
-                bits: 4,
-                group_size: 2
-            })
-        );
+        assert_eq!(cfg.quantization, Some(QuantConfig::affine(4, 2)));
     }
 
     #[test]

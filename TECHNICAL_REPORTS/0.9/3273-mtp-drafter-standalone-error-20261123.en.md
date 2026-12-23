@@ -2,6 +2,7 @@
 
 **Date**: 2026-11-23
 **Status**: Open (written before merge)
+**Languages**: Rust
 **Risk Level**: Low (changes only the error returned for configs that already failed detection)
 
 ## Executive Summary

@@ -1,11 +1,8 @@
 # Technical Report: PR #2041 - /v1/realtime WebSocket for Nemotron VoiceChat
 
 **Date**: 2026-09-29
-
 **Status**: Implemented and validated on the 4-bit checkpoint (file client); live microphone exchange not verified; pending merge.
-
 **Languages**: Rust
-
 **Risk Level**: Medium. It touches the shared HTTP serving path: hyper connections now serve upgrades, and startup has a new model-type branch. It adds the first long-lived, stateful connection to the server.
 
 ## Executive Summary

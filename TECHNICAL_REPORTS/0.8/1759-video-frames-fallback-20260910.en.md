@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-10
 **Author**: mlxcel maintainers
-**Reviewer**: implementation plus review and security follow-up cycle
 **Status**: Completed (validated on Apple Silicon / Metal against `models/gemma-3-4b-it-4bit`, `models/lfm2-vl-450m-4bit`, `models/qwen2.5-vl-3b-instruct-4bit` and `models/gemma-4-e4b-it-4bit`; the `--workspace` gate was not run locally because the machine is shared, and the narrow scopes plus CI cover it)
 **Languages**: Rust, Markdown
 **Risk Level**: Medium (a refusal that stood for every family but a handful is lifted, one media-support flag splits in two, and a request is now rewritten in place before it renders)

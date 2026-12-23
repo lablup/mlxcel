@@ -17,7 +17,8 @@
 //! sampled output must have the joint distribution of plain sampling, and
 //! whose presence penalty must see the accepted drafts.
 
-use super::super::round_loop::{DFlashGenerator, SpeculativeTarget};
+use super::super::classic_steps::{ClassicRule, run_classic_steps};
+use super::super::round_loop::{DFlashGenerator, SpeculativeTarget, stream_must_reproduce};
 use crate::drafter::{Drafter, DrafterError, DrafterKind};
 use crate::ffi::{self, MlxArray};
 use crate::generate::{LanguageModel, SamplingConfig};
@@ -221,6 +222,67 @@ fn a_presence_penalty_sees_the_accepted_drafts() {
 }
 
 #[test]
+fn the_token_bias_is_applied_once_to_a_sampled_verify_row() {
+    // After token 0 the target prefers 0 over 1 by ln 3 = 1.10. A bias of 0.7
+    // on token 1 leaves 0 ahead; the same bias applied twice does not. A
+    // classic step applies it once, and the width policy may switch between the
+    // two at any round.
+    let mut sampler = SamplingConfig::greedy();
+    sampler.token_bias.insert(1, 0.7);
+    assert!(super::uses_sampled_verify(&StepDrafter, &sampler));
+    for width in [2, 4] {
+        assert_eq!(run_once(&sampler, width), [0, 0, 0], "width {width}");
+    }
+}
+
+/// The classic steps a width policy switches to pick their token by the same
+/// rule, so they apply the bias once too, under both rules.
+#[test]
+fn the_token_bias_is_applied_once_to_a_classic_step() {
+    let run = |bias: f32, sampled: bool| {
+        let mut sampler = SamplingConfig::greedy();
+        sampler.token_bias.insert(1, bias);
+        run_classic_steps(
+            &MarkovTarget,
+            &mut [],
+            &[],
+            0,
+            3,
+            &[],
+            &AtomicBool::new(false),
+            &crate::sampling::LogprobsConfig::default(),
+            ClassicRule {
+                sampler: &sampler,
+                sampled,
+                history: Vec::new(),
+                base_position: None,
+                reproducible: true,
+            },
+        )
+        .tokens
+    };
+    for sampled in [false, true] {
+        // 0.7 is short of the ln 3 lead of token 0; applied twice it is not.
+        assert_eq!(run(0.7, sampled), [0, 0, 0], "sampled {sampled}");
+        // And the bias does reach the step: ln 3 + 0.1 moves the first token.
+        assert_eq!(run(1.2, sampled)[0], 1, "sampled {sampled}");
+    }
+}
+
+/// Which streams keep the verify kernel in classic steps (issue #4260): the
+/// ones a repeat of the request should print again.
+#[test]
+fn greedy_and_seeded_streams_must_reproduce() {
+    assert!(stream_must_reproduce(&SamplingConfig::greedy()));
+    let unseeded = SamplingConfig::default();
+    assert!(!stream_must_reproduce(&unseeded));
+    assert!(stream_must_reproduce(&SamplingConfig {
+        seed: Some(7),
+        ..unseeded
+    }));
+}
+
+#[test]
 fn feedback_samplers_never_take_the_sampled_verify_rows() {
     // Each verify row samples statelessly, so a sampler whose state carries
     // from one token to the next (Mirostat's mu, adaptive-p's EMA) would
@@ -253,7 +315,7 @@ fn sampled_rows_report_the_penalty_adjusted_logits() {
         ..SamplingConfig::default()
     };
     let logits = ffi::zeros(&[1, 2, VOCAB as i32], crate::dtype::FLOAT32);
-    let (tokens, adjusted) = super::sample_verify_rows(&logits, &[], &sampler, vec![0]);
+    let (tokens, adjusted) = super::sample_verify_rows(&logits, &[], &sampler, vec![0], None);
     assert_eq!(tokens.len(), 1, "no draft: only the bonus row is sampled");
     assert_ne!(tokens[0], 0, "the penalized token is never drawn");
     assert_eq!(ffi::array_shape(&adjusted), vec![1, 1, VOCAB as i32]);

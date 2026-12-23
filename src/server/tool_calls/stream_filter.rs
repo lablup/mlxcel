@@ -41,6 +41,7 @@
 //!   (`stream_filter_granite.rs`)
 //! - ATEM (Muse/Onyx): `<atem:function_calls>` plus attribute-bearing
 //!   `<atem:invoke name=...>` / `<atem:parameter name=...>` tags
+//! - DeepSeek-V3.2 DSML: `<｜DSML｜function_calls>` / `</｜DSML｜function_calls>`
 //! - DeepSeek-V4 DSML: `<｜DSML｜tool_calls>` / `</｜DSML｜tool_calls>` (U+FF5C
 //!   fullwidth bars), suppressed whole like the Hermes block
 //! - gpt-oss Harmony: `<|channel|>NAME ...<|message|>` headers routed the way
@@ -59,8 +60,8 @@
 //!
 //! **Tool markup is never content (#1743):** a tool-call block is suppressed
 //! whether or not the request declared `tools` and whether or not it is closed
-//! by end of stream, and the non-streamed cleanup
-//! (`tool_calls::parser::clean_content_markers`) drops the same blocks, so both
+//! by end of stream. The non-streamed content is this filter replayed over
+//! the whole reply (`tool_calls::reply_content::final_reply`, #4082), so both
 //! shapes agree instead of echoing raw call syntax as text.
 //!
 //! **Whitespace around structure (#2394, #2464):** trailing whitespace of the
@@ -332,7 +333,8 @@ enum DelimiterAction {
     EnterBareFunctionary,
     /// The `</function>` that ends a bare block.
     ExitBareFunction,
-    /// A bare opener past `QWEN3_CODER_MAX_CALLS`: suppress the rest.
+    /// A bare opener past `QWEN3_CODER_MAX_CALLS`, or a tagged call block
+    /// past `TAGGED_MAX_CALLS` (#4147): suppress the rest.
     EnterBareCapped,
     /// A Granite `<response>` that wraps a JSON `<tool_call>` (#3973):
     /// strip it, and the next `</response>` in content.
@@ -342,6 +344,10 @@ enum DelimiterAction {
     /// A bare MiniMax M2 `<invoke name=` in a reply M2 owns (#3973):
     /// suppress the block through `</invoke>`.
     EnterMinimaxInvoke,
+    /// A bare MiniCPM5 `<function name="...">` in a reply MiniCPM5 owns:
+    /// suppress the block through `</function>`.
+    EnterMiniCPM5Function,
+    MiniCpmCdata(bool),
 }
 
 const ATEM_DYNAMIC_OPENERS: &[(&str, DelimiterAction)] = &[
@@ -366,14 +372,28 @@ const HARMONY_ASSISTANT_CHANNEL: &str = "<|start|>assistant<|channel|>";
 /// `<|end|>` is also Phi-3's end-of-turn token, which must keep passing through
 /// for every other family.
 const HARMONY_TERMINATORS: &[&str] = &["<|end|>", "<|return|>", "<|call|>"];
+/// The part every DeepSeek DSML block delimiter row spells (#3205, #4123).
+const DSML_MARK: &str = "｜DSML｜";
+
+/// Whether a delimiter row is a DSML block row (`<｜DSML｜...` or
+/// `</｜DSML｜...`). A byte comparison, not a substring search: this runs
+/// for every row on every filter step.
+fn is_dsml_row(delim: &str) -> bool {
+    let bytes = delim.as_bytes();
+    [1usize, 2].iter().any(|&at| {
+        bytes
+            .get(at..)
+            .is_some_and(|rest| rest.starts_with(DSML_MARK.as_bytes()))
+    })
+}
 
 /// GLM-4.1V-Thinking's answer wrapper: it follows `</think>` with
 /// `<answer>...</answer>`, both dedicated tokenizer tokens (ids 151347 /
 /// 151348). Unlike the `<|...|>` markers in [`CHAT_DELIMITERS`] these are
 /// ordinary text for every other model (prompts ask for `<answer>` tags), so
 /// they are stripped only under [`StreamFilter::with_answer_wrapper`], and
-/// only from content. Shared with `parser::strip_answer_wrapper`, the
-/// non-streamed counterpart. `<a` / `</a` stay distinct from every table entry
+/// only from content, streamed or replayed for a non-streamed reply
+/// (`reply_content::ReplyFilterConfig`). `<a` / `</a` stay distinct from every table entry
 /// at the byte where they could collide (`<atem:` diverges at byte 2).
 pub(super) const ANSWER_WRAPPER: &[&str] = &["<answer>", "</answer>"];
 
@@ -584,6 +604,12 @@ const CHAT_DELIMITERS: &[(&str, DelimiterAction)] = &[
     // bytes, under the longest delimiter, so `max_delim_len` is unchanged.
     ("</｜DSML｜tool_calls>", DelimiterAction::ExitToolCall),
     ("<｜DSML｜tool_calls>", DelimiterAction::EnterToolCall),
+    // DeepSeek-V3.2 DSML (#4123): the same grammar in a
+    // `<｜DSML｜function_calls>` block. It parts from the V4 rows after
+    // `<｜DSML｜` (`f` against `t`). Both DSML blocks end only at their own
+    // close (`wrappers::block_close`), as `try_deepseek_v4` ends them.
+    ("</｜DSML｜function_calls>", DelimiterAction::ExitToolCall),
+    ("<｜DSML｜function_calls>", DelimiterAction::EnterToolCall),
     // Kimi K3 XTML. Exit before enter, mirroring the Hermes convention above.
     // The `response` tags bracket the visible answer, so they are stripped
     // rather than suppressing what they contain.
@@ -809,6 +835,15 @@ pub struct StreamFilter {
     post_close_ws: Option<(usize, Option<usize>)>,
     /// Whether visible content has been emitted yet.
     content_started: bool,
+    /// Whether the reply itself has emitted visible text. Differs from
+    /// `content_started` only after an assistant prefill
+    /// ([`Self::with_content_started`]): the prefill started the content,
+    /// but the reply's first visible text can still open the lead-JSON hold
+    /// (#4084).
+    reply_started: bool,
+    /// Keep the whitespace in front of the reply's first visible text
+    /// ([`Self::with_plain_leading_whitespace`]). Off for every chat route.
+    keep_leading_whitespace: bool,
     /// A Harmony content message opened after earlier content: `try_harmony`
     /// joins message bodies with `\n`, so one is written before its first
     /// visible character (#2464).
@@ -863,8 +898,12 @@ pub struct StreamFilter {
     /// A bare block just ended at `</function>`: whitespace and a
     /// `</tool_call>` right after it still belong to it.
     bare_close_pending: bool,
-    /// Past the bare-call cap: everything left is suppressed.
+    /// Past the bare-call cap or the tagged-block cap: everything left is
+    /// suppressed.
     bare_capped: bool,
+    /// Tagged call blocks entered from content, against `TAGGED_MAX_CALLS`
+    /// (#4147); see `wrappers::opens_tagged_block`.
+    tagged_blocks: usize,
     /// The parser the first bare opener committed the reply to.
     bare_family: Option<BareFamily>,
     /// The body read so far (a partial invoke marker at most) of a DSML
@@ -909,6 +948,9 @@ pub struct StreamFilter {
     /// reads the reply in that block's format, never as one bare JSON value,
     /// so leading JSON is content ([`lead_json`], #4067).
     entered_call: bool,
+    /// A thinking close arrived in content and was stripped as a stray
+    /// marker. See [`Self::stripped_lone_close`].
+    lone_close_stripped: bool,
 }
 
 /// A Muse recipient header found by [`StreamFilter::scan_muse_boundary_header`]
@@ -1040,6 +1082,8 @@ impl StreamFilter {
             held_ws_positions: 0,
             post_close_ws: None,
             content_started: false,
+            reply_started: false,
+            keep_leading_whitespace: false,
             content_separator: false,
             harmony_reasoning: HarmonyReasoning::default(),
             leading_trim: LeadingTrim::None,
@@ -1056,6 +1100,7 @@ impl StreamFilter {
             bare_calls: 0,
             bare_close_pending: false,
             bare_capped: false,
+            tagged_blocks: 0,
             bare_family: None,
             dsml_scan: None,
             wrapper_peek: false,
@@ -1069,17 +1114,44 @@ impl StreamFilter {
             bare_spans: None,
             lead_json: None,
             entered_call: false,
+            lone_close_stripped: false,
         }
     }
 
     /// Also strip GLM-4.1V-Thinking's `<answer>` / `</answer>` wrapper from
     /// content (#2394). Callers enable it when the model's tokenizer defines
-    /// both as added tokens (`tool_calls::answer_wrapper_enabled`), and pair it
-    /// with `tool_calls::strip_answer_wrapper` on the non-streamed content so
-    /// both paths agree. Reasoning text keeps the tags on both paths.
+    /// both as added tokens (`tool_calls::answer_wrapper_enabled`). The
+    /// non-streamed content is replayed through a filter built the same way
+    /// (`reply_content::ReplyFilterConfig`), so both paths agree. Reasoning
+    /// text keeps the tags on both paths.
     #[must_use]
     pub fn with_answer_wrapper(mut self, enabled: bool) -> Self {
         self.answer_wrapper = enabled;
+        self
+    }
+
+    /// Start the filter after visible content the reply already has: an
+    /// assistant prefill the prompt continues (`"Hello"`, echoed to the
+    /// client or not, #1470). The continuation's leading whitespace is then
+    /// content (`" world"`) on the stream and in the non-streamed replay
+    /// alike (`reply_content::ReplyFilterConfig`, #4082). A continuation
+    /// that is one bare JSON call is still held and dropped from content, as
+    /// the final parse returns it as a call (#4084).
+    #[must_use]
+    pub fn with_content_started(mut self, started: bool) -> Self {
+        self.content_started |= started;
+        self
+    }
+
+    /// Keep the whitespace in front of the reply's first visible text when
+    /// no tool calls are parsed, for a raw-completion display that renders
+    /// plain text byte for byte (`reasoning_display::render_full`, paired
+    /// with [`Self::flush_preserving_plain_whitespace`]). Chat routes do not
+    /// set it: their content starts at the first visible character, streamed
+    /// or not (#4082).
+    #[must_use]
+    pub fn with_plain_leading_whitespace(mut self) -> Self {
+        self.keep_leading_whitespace = true;
         self
     }
 
@@ -1272,6 +1344,16 @@ impl StreamFilter {
             .match_indices(delim)
             .map(|(pos, _)| pos)
             .find(|&pos| !self.is_literal_at(pos))
+    }
+
+    /// Whether a thinking close marker arrived while the filter was in
+    /// content, with no block open, and was stripped as a stray marker
+    /// (Inkling's `<|end_message|>`, which also ends its answer messages,
+    /// counts). The non-streamed routes may read such a reply as one whose
+    /// prompt opened the block (`reply_content::final_reply`'s documented
+    /// exception).
+    pub(crate) fn stripped_lone_close(&self) -> bool {
+        self.lone_close_stripped
     }
 
     /// Flush any remaining buffered content at the end of generation.
@@ -1485,12 +1567,27 @@ impl StreamFilter {
                         canonical_thinking_pair(&self.buffer[..delim_len]);
                     let marker = bare::classify_marker(&self.buffer[..delim_len], action);
                     let close = wrappers::block_close(&self.buffer[..delim_len], action);
+                    let tagged = wrappers::opens_tagged_block(&self.buffer[..delim_len], action);
                     let granite = &self.buffer[..delim_len] == granite::TOOL_CALL_LIST;
                     self.buffer.drain(..delim_len);
                     let before = self.state;
                     let applied = self.apply_action(action);
+                    if applied
+                        && before == FilterState::Content
+                        && matches!(action, DelimiterAction::ExitThinking)
+                    {
+                        self.lone_close_stripped = true;
+                    }
                     if applied {
                         self.record_bare_span(before, action, delim_len);
+                    }
+                    if applied
+                        && tagged
+                        && before == FilterState::Content
+                        && self.state != FilterState::Content
+                        && self.counts_tagged_blocks()
+                    {
+                        self.tagged_blocks += 1;
                     }
                     if before == FilterState::Content
                         && matches!(
@@ -1748,14 +1845,16 @@ impl StreamFilter {
         // Only the reply's first visible text, or text after a held JSON
         // value's start, can go to the lead-JSON hold (#4067); everything
         // else is written straight into the output.
-        // A value that opens the lead-JSON hold is the reply's first visible
-        // text too: the hold is released as content, or dropped as a call,
-        // and either way the non-streamed content trims the whitespace in
-        // front of it, so it is dropped here, as after a call (#4072).
+        // The whitespace in front of the reply's first visible text is
+        // dropped, as after a call (#4078), including before a value that
+        // opens the lead-JSON hold (#4072): content starts at its first
+        // visible character on every chat route, with or without tools
+        // (#4082). Only the raw-completion display keeps it, and only on a
+        // filter that parses no calls (`with_plain_leading_whitespace`).
         let lead_json = self.lead_json_possible();
-        let opens_lead_json =
-            lead_json && self.lead_json.is_none() && self.buffer[..n].starts_with(['{', '[']);
-        let drop_ws = (self.hold_ws_after_call || opens_lead_json) && !self.content_started;
+        let keep_ws =
+            self.keep_leading_whitespace && !self.hold_ws_after_call && !self.bare_function_calls;
+        let drop_ws = !keep_ws && !self.content_started;
         if drop_ws {
             self.take_post_close_gap(acc);
             self.drop_held_ws(acc);
@@ -1788,6 +1887,7 @@ impl StreamFilter {
             acc.consumed_positions += positions;
         }
         self.content_started = true;
+        self.reply_started = true;
         self.muse_boundary = false;
         self.hold_ws(n - visible);
     }
@@ -1965,6 +2065,18 @@ impl StreamFilter {
         if self.state == FilterState::ToolCall
             && let Some(close) = self.tool_call_close
         {
+            if close == "]]>" {
+                return self
+                    .buffer
+                    .find(close)
+                    .map(|pos| (pos, close.len(), DelimiterAction::MiniCpmCdata(false)));
+            }
+            if close == super::formats::MINICPM5_FN_CLOSE
+                && let Some(pos) = self.buffer.find("<![CDATA[")
+                && !self.buffer[..pos].contains(close)
+            {
+                return Some((pos, "<![CDATA[".len(), DelimiterAction::MiniCpmCdata(true)));
+            }
             return self
                 .find_delimiter(close, DelimiterAction::ExitToolCall)
                 .map(|pos| (pos, close.len(), DelimiterAction::ExitToolCall));
@@ -1985,8 +2097,16 @@ impl StreamFilter {
             (CHAT_DELIMITERS, ATEM_DYNAMIC_OPENERS)
         };
 
+        // The four DSML rows share `｜DSML｜`; one search for it stands in for
+        // four full-buffer searches in the common reply that has none.
+        let mut dsml_present: Option<bool> = None;
         for &(delim, action) in chat_delimiters {
             if self.minimax_block_is_text(delim) {
+                continue;
+            }
+            if is_dsml_row(delim)
+                && !*dsml_present.get_or_insert_with(|| self.buffer.contains(DSML_MARK))
+            {
                 continue;
             }
             if let Some(pos) = self.find_delimiter(delim, action) {
@@ -2094,7 +2214,7 @@ impl StreamFilter {
             return None;
         }
 
-        earliest
+        earliest.map(|found| self.cap_tagged_block(found))
     }
 
     /// Find the first Harmony channel header, including the
@@ -2444,13 +2564,16 @@ impl StreamFilter {
                 .map_or(buf_len, |len| buf_len - len);
         }
 
-        if let Some(header) = self.unterminated_header_start() {
-            return header;
-        }
-        if let Some(safe) = self.bare_safe_emit_length() {
-            return safe;
-        }
-        if let Some(safe) = self.wrapper_safe_emit_length() {
+        // Each hold keeps the text from its own start, so the earliest one
+        // bounds what is safe: a header still waiting for its `<|message|>`
+        // must not release an undecided `<function=` opener in front of it,
+        // or the output would depend on where the fragments were cut (#4084).
+        let holds = [
+            self.unterminated_header_start(),
+            self.bare_safe_emit_length(),
+            self.wrapper_safe_emit_length(),
+        ];
+        if let Some(safe) = holds.into_iter().flatten().min() {
             return safe;
         }
 
@@ -2628,6 +2751,18 @@ impl StreamFilter {
             DelimiterAction::ExitGraniteWrapper => self.granite_open = false,
             DelimiterAction::EnterMinimaxInvoke => {
                 self.bare_family = Some(BareFamily::MinimaxM2);
+                self.bare_by_wrapper = false;
+                self.state = FilterState::ToolCall;
+            }
+            DelimiterAction::MiniCpmCdata(inside) => {
+                self.tool_call_close = Some(if inside {
+                    "]]>"
+                } else {
+                    super::formats::MINICPM5_FN_CLOSE
+                });
+            }
+            DelimiterAction::EnterMiniCPM5Function => {
+                self.bare_family = Some(BareFamily::MiniCPM5);
                 self.bare_by_wrapper = false;
                 self.state = FilterState::ToolCall;
             }

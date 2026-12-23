@@ -2,6 +2,7 @@
 
 **Date**: 2026-11-21
 **Status**: Completed
+**Languages**: Rust
 **Risk Level**: Medium (opt-in only; `auto` is the default and resolves exactly as before, but an explicit value stores latents the quality gate did not ship, including a new 4-bit latent and a split DSA key slot)
 
 ## Executive Summary

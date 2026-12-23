@@ -40,7 +40,7 @@ fn wrapped_blocks_keep_prose_before_between_and_after() {
     assert_no_markup(&r.content);
     let names: Vec<_> = r.tool_calls.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["f", "g"]);
-    assert_eq!(r.tool_calls[0].arguments, r#"{"x":1}"#);
+    assert_eq!(r.tool_calls[0].arguments, r#"{"x":"1"}"#);
     assert!(r.errors.is_empty());
 }
 
@@ -79,7 +79,7 @@ fn unterminated_last_call_still_consumes_the_rest() {
     let r = try_qwen3_coder(&text, None).unwrap();
     assert_eq!(r.content, "Before.\n\nMiddle.");
     assert_eq!(r.tool_calls.len(), 2);
-    assert_eq!(r.tool_calls[1].arguments, r#"{"y":2}"#);
+    assert_eq!(r.tool_calls[1].arguments, r#"{"y":"2"}"#);
 }
 
 #[test]

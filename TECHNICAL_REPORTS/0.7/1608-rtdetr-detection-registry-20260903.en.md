@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-03
 **Author**: mlxcel maintainers
-**Reviewer**: implementation, security, and finalization review cycle
 **Status**: Completed (focused Rust checks and hosted CI passed)
 **Languages**: Rust, JSON, Markdown
 **Risk Level**: Medium (the registry is a downstream recipes contract, and an inaccurate runtime claim can generate unusable commands)
@@ -149,4 +148,3 @@ Files of interest:
 - Add future standalone runtimes through the same static descriptor and collision tests.
 - Keep recipe builders tolerant of additive families while treating existing IDs and field meanings as stable.
 - Revalidate backend support when RT-DETRv2 receives backend-specific qualification data.
-

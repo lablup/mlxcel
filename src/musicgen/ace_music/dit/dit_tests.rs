@@ -132,19 +132,26 @@ fn reference_condition(refs: &WeightMap) -> EncodedCondition {
 /// result is. The bound is twice that floor, because kernels round differently
 /// between GPUs; a wrong term misses it by far more. The distance to the BF16
 /// result is printed only: it holds two independent rounding errors.
-fn assert_within_floor(name: &str, got: &MlxArray, refs: &WeightMap) {
+/// Returns the distance to upstream's BF16 result, which the quantized checks
+/// reuse as this GPU's kernel rounding gap.
+fn assert_within_floor(name: &str, got: &MlxArray, refs: &WeightMap) -> f64 {
     let floor = json()["bf16_floor"][name].as_f64().unwrap();
     let got = values(got);
     let native = rel_rms(&got, &values(&refs[name]));
     let wide = rel_rms(&got, &values(&refs[&format!("wide.{name}")]));
     println!("{name}: {native:.2e} to bf16, {wide:.2e} to f32, floor {floor:.2e}");
     assert!(wide < 2.0 * floor, "{name}: {wide} vs {floor}");
+    native
 }
 
 #[test]
 fn text_encoders_match_the_reference_at_each_precision() {
     let _guard = mlx_test_guard();
     let refs = refs();
+    // The quantized references come from upstream's BF16 kernels too, so the
+    // distance this GPU's BF16 path keeps from them carries over. The bound is
+    // 2e-2, or twice that gap where a GPU rounds further from upstream (ROCm).
+    let mut gap = std::collections::HashMap::new();
     for (precision, suffix) in [
         (TextEncoderPrecision::Bf16, ""),
         (TextEncoderPrecision::Bits8, ".8bit"),
@@ -153,11 +160,12 @@ fn text_encoders_match_the_reference_at_each_precision() {
         let encoded = model(precision).encode_ids(&ids()).unwrap();
         for (name, got) in [("caption", &encoded.caption), ("lyrics", &encoded.lyrics)] {
             if suffix.is_empty() {
-                assert_within_floor(name, got, &refs);
+                gap.insert(name, assert_within_floor(name, got, &refs));
             } else {
+                let bound = f64::max(2e-2, 2.0 * gap[name]);
                 let error = rel_rms(&values(got), &values(&refs[&format!("{name}{suffix}")]));
-                println!("{name}{suffix}: {error:.2e}");
-                assert!(error < 2e-2, "{name}{suffix}: {error}");
+                println!("{name}{suffix}: {error:.2e}, bound {bound:.2e}");
+                assert!(error < bound, "{name}{suffix}: {error} vs {bound}");
             }
         }
     }

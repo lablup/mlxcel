@@ -211,7 +211,10 @@ fn other_tables_keep_the_declared_layout() {
         );
     }
 
-    // Floating point scales belong to no block-float mode.
+    // Floating point scales belong to no block-float mode, and every loader
+    // refuses them on a bias-free plane: MLX throws "Scale type must be
+    // uint8" for a block-float plane at the first forward, an uncatchable
+    // abort (issues #4110, #4119).
     let weights = WeightMap::from([
         (
             "t.weight".to_string(),
@@ -222,16 +225,12 @@ fn other_tables_keep_the_declared_layout() {
             ffi::zeros(&[ROWS, 2], crate::dtype::FLOAT32),
         ),
     ]);
-    if quant_mode_support(QuantMode::Mxfp4) == QuantModeSupport::Native {
-        let table = QuantizedEmbedding::from_weights(&weights, "t", 32, 4).expect("declared");
-        assert_eq!(
-            (table.mode.as_str(), table.group_size, table.bits),
-            ("mxfp4", 32, 4)
-        );
-        let projection = QuantizedMultiLinear::from_weights(&weights, "t", 32, 4).expect("same");
-        assert_eq!(
-            (projection.mode, projection.group_size, projection.bits),
-            ("mxfp4", 32, 4)
-        );
-    }
+    let err = QuantizedEmbedding::from_weights(&weights, "t", 32, 4)
+        .err()
+        .expect("float scales on a bias-free table must be refused");
+    assert!(err.contains("t.scales") && err.contains("float32"), "{err}");
+    let err = QuantizedMultiLinear::from_weights(&weights, "t", 32, 4)
+        .err()
+        .expect("float scales on a bias-free MLA plane must be refused");
+    assert!(err.contains("t.scales") && err.contains("float32"), "{err}");
 }

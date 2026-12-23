@@ -1,7 +1,8 @@
-# Technical Report: PR #2672 — model-owned cache batching
+# Technical Report: PR #2672 - model-owned cache batching
 
 **Date**: 2026-10-27
 **Status**: Completed for measured checkpoints; Step3p5/Step3p7 synthetic validation only
+**Languages**: Rust, Python
 **Risk Level**: Medium
 
 ## Executive Summary

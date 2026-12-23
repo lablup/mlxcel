@@ -254,6 +254,8 @@ fn responses_api_atem_non_streaming_round_trip() {
     let parsed = parse_with_tools(&translated.chat_request, RAW_ATEM);
     let (visible, reasoning) = responses::split_reasoning(RAW_ATEM, Some(&parsed), false);
     let response = build_response_object(OutboundContext {
+        tool_names: None,
+        timings: None,
         response_id: "resp_muse".to_string(),
         model_id: MODEL.to_string(),
         created_at: 1.0,
@@ -309,6 +311,8 @@ fn responses_api_atem_non_streaming_round_trip() {
     );
     assert!(!final_parsed.has_tool_calls());
     let final_response = build_response_object(OutboundContext {
+        tool_names: None,
+        timings: None,
         response_id: "resp_final".to_string(),
         model_id: MODEL.to_string(),
         created_at: 3.0,

@@ -306,6 +306,7 @@ __global__ void fp_gather_qmv(
 constexpr int fp_qmv_tc_rows = 16;
 constexpr int fp_qmv_tc_k_step = 128;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ uint32_t fp_qmv_tc_e2m1x2_to_f16x2(uint32_t b) {
 #if (CUDART_VERSION >= 12080) && (__CUDA_ARCH__ >= 1000) && \
     defined(__CUDA_ARCH_SPECIFIC__)
@@ -360,6 +361,7 @@ __device__ __forceinline__ uint4 fp_qmv_tc_load_stream(const void* p) {
       : "l"(p));
   return r;
 }
+#endif
 
 // `nv` consecutive k steps go to one warp per iteration and their weights are
 // loaded before any is used, so each lane has `2 * nv` 16-byte loads in flight
@@ -374,6 +376,7 @@ __global__ __launch_bounds__(WARP_SIZE* warps) void fp_qmv_tc_single(
     T* __restrict__ out,
     int rows,
     int cols) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   extern __shared__ __align__(16) uint8_t fp_qmv_tc_smem[];
   __shared__ float partial[warps][fp_qmv_tc_rows];
   __shared__ float warp_max[warps];
@@ -506,6 +509,7 @@ __global__ __launch_bounds__(WARP_SIZE* warps) void fp_qmv_tc_single(
     }
     out[row0 + threadIdx.x] = static_cast<T>(v * inv_scale);
   }
+#endif
 }
 
 // [mlxcel] Multi-row variant for 2 to 8 bf16 input rows (a speculative verify
@@ -515,6 +519,7 @@ __global__ __launch_bounds__(WARP_SIZE* warps) void fp_qmv_tc_single(
 // significant bits), built with a byte-permute table, so x enters the mma as
 // bf16 with no conversion and no shared-memory stage. Lane (g, t) loads x row g
 // when g < rows_x.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void fp_qmv_tc_e2m1x8_to_bf16(
     uint32_t q,
     uint32_t r[4]) {
@@ -567,6 +572,7 @@ __device__ __forceinline__ void fp_qmv_tc_mma_bf16(
       : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
+#endif
 
 // NG groups of eight columns: up to 8 * NG input rows share each dequantized
 // A fragment, so the weights are read and unpacked once for all of them.
@@ -582,6 +588,7 @@ __global__ __launch_bounds__(WARP_SIZE* warps) void fp_qmv_tc_multi(
     int rows,
     int cols,
     int rows_x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   __shared__ float partial[warps][fp_qmv_tc_rows][8 * NG];
   const int lane = threadIdx.x % WARP_SIZE;
   const int warp = threadIdx.x / WARP_SIZE;
@@ -663,6 +670,7 @@ __global__ __launch_bounds__(WARP_SIZE* warps) void fp_qmv_tc_multi(
     }
     out[size_t(col) * rows + row0 + r] = __float2bfloat16(v);
   }
+#endif
 }
 
 } // namespace cu

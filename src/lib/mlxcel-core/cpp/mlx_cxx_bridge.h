@@ -507,6 +507,14 @@ std::unique_ptr<MlxArray> slice_update_dynamic(const MlxArray& src,
                                                const MlxArray& start,
                                                rust::Slice<const int32_t> axes);
 
+// Dynamic-start slice: the slice_size block of a at the offsets in the int
+// array start, along axes (the DynamicSlice primitive). Offsets are clamped to
+// where the block fits. Test-only entry point.
+std::unique_ptr<MlxArray> slice_dynamic(const MlxArray& a,
+                                        const MlxArray& start,
+                                        rust::Slice<const int32_t> axes,
+                                        rust::Slice<const int32_t> slice_size);
+
 // Argmax along axis
 std::unique_ptr<MlxArray> argmax(const MlxArray& a, int32_t axis, bool keepdims);
 
@@ -753,6 +761,14 @@ std::unique_ptr<MlxArray> row_invariant_matvec(
     const MlxArray& x,
     const MlxArray& w,
     int32_t output_dtype);
+bool row_invariant_qmv_available();
+std::unique_ptr<MlxArray> row_invariant_qmv(
+    const MlxArray& x,
+    const MlxArray& w,
+    const MlxArray& scales,
+    const MlxArray& biases,
+    int32_t group_size,
+    int32_t bits);
 bool gemv_rows_available();
 std::unique_ptr<MlxArray> gemv_rows(const MlxArray& x, const MlxArray& w);
 
@@ -1042,7 +1058,9 @@ std::unique_ptr<MlxArray> transformer_layer_forward(
 std::unique_ptr<MlxArray> take(const MlxArray& a, const MlxArray& indices, int32_t axis);
 
 // Gather elements using indices (multi-dimensional indexing)
-// indices can be a vector of index arrays for each dimension
+// indices can be a vector of index arrays for each dimension. Throws on
+// invalid axes, slice sizes or indices; the Rust binding returns Result, so
+// cxx turns the exception into an Err.
 std::unique_ptr<MlxArray> gather(
     const MlxArray& a,
     rust::Slice<const MlxArray* const> indices,
@@ -1115,6 +1133,12 @@ std::unique_ptr<MlxArray> cummin(const MlxArray& a, int32_t axis, bool reverse, 
 std::unique_ptr<MlxArray> cumprod(const MlxArray& a, int32_t axis, bool reverse, bool inclusive);
 
 // Scatter operations
+// Assigning scatter with one index array per entry of axes (MLX's
+// scatter(a, indices, updates, axes)). Test-only entry point.
+std::unique_ptr<MlxArray> scatter_indices(const MlxArray& a,
+                                          rust::Slice<const MlxArray* const> indices,
+                                          const MlxArray& updates,
+                                          rust::Slice<const int32_t> axes);
 std::unique_ptr<MlxArray> scatter(const MlxArray& a, const MlxArray& indices, const MlxArray& updates, int32_t axis);
 std::unique_ptr<MlxArray> scatter_add(const MlxArray& a, const MlxArray& indices, const MlxArray& updates, int32_t axis);
 std::unique_ptr<MlxArray> scatter_max(const MlxArray& a, const MlxArray& indices, const MlxArray& updates, int32_t axis);
@@ -1433,6 +1457,9 @@ std::unique_ptr<MlxArray> fast_scaled_dot_product_attention_causal(
     float scale
 );
 
+std::unique_ptr<MlxArray> try_cuda_causal_row_products(
+    const MlxArray& q, const MlxArray& k, const MlxArray& v, float scale);
+
 // Upstream MLX SDPA capability helpers for Metal/NAX instrumentation.
 bool sdpa_supports_fast_path(
     const MlxArray& q,
@@ -1723,6 +1750,23 @@ rust::Vec<uint64_t> rocm_dequant_cache_stats();
 // of a dirty shadow, in that order. Three zeros off ROCm; on Linux ROCm only
 // stream-ordered pool buffers are counted.
 rust::Vec<uint64_t> rocm_host_shadow_stats();
+
+// Counters of the hipBLASLt matmul handles (lablup/mlxcel#4117), as
+// `mlx::core::rocm::hipblaslt_handle_stats()` returns them: handles created,
+// handles destroyed, stream seats assigned, creates that failed, GEMMs whose
+// hipblasLtMatmul failed, seats per handle, in that order. Six zeros off
+// ROCm.
+rust::Vec<uint64_t> rocm_hipblaslt_handle_stats();
+
+// Counters of the ROCm command encoders (lablup/mlxcel#4256), as
+// `mlx::core::rocm::encoder_stats()` returns them: created, destroyed,
+// reused, idle, in that order. Four zeros off ROCm.
+rust::Vec<uint64_t> rocm_encoder_stats();
+
+// Test-only (lablup/mlxcel#4117): `mlx::core::clear_streams()`, which on ROCm
+// destroys every CommandEncoder and so releases each stream's hipBLASLt seat.
+// Later ops on any stream get a new encoder.
+void clear_streams_for_test();
 
 // Test-only (lablup/mlxcel#2643): element `index` of an evaluated,
 // row-contiguous float32 array through the bridge's read-only host path (the
@@ -2186,6 +2230,7 @@ std::unique_ptr<MlxArray> random_randint(int32_t low, int32_t high, rust::Slice<
 std::unique_ptr<MlxArray> random_truncated_normal(float lower, float upper, rust::Slice<const int32_t> shape, int32_t dtype, const MlxArray* key);
 std::unique_ptr<MlxArray> random_gumbel(rust::Slice<const int32_t> shape, int32_t dtype, const MlxArray* key);
 std::unique_ptr<MlxArray> random_bits(rust::Slice<const int32_t> shape, int32_t width, const MlxArray* key);
+std::unique_ptr<MlxArray> random_bits_row_keys(const MlxArray& keys, int32_t cols);
 std::unique_ptr<MlxArray> random_laplace(rust::Slice<const int32_t> shape, int32_t dtype, const MlxArray* key);
 std::unique_ptr<MlxArray> random_permutation(int32_t x, const MlxArray* key);
 std::unique_ptr<MlxArray> random_permutation_array(const MlxArray& a, int32_t axis, const MlxArray* key);

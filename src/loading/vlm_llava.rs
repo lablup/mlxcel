@@ -393,8 +393,10 @@ fn resolve_llava_host_text_config(vlm_config: &VLMConfig) -> serde_json::Map<Str
         .cloned()
         .unwrap_or_default();
     #[cfg(feature = "xla-backend")]
-    if mlxcel_xla::is_llava_text_defaults_wrapper(Some(vlm_config.model_type.as_str())) {
-        mlxcel_xla::apply_llava_text_config_defaults(&mut text_config);
+    if mlxcel_model_spec::config_defaults::is_llava_text_defaults_wrapper(Some(
+        vlm_config.model_type.as_str(),
+    )) {
+        mlxcel_model_spec::config_defaults::apply_llava_text_config_defaults(&mut text_config);
     }
     text_config
 }

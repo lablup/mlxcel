@@ -162,6 +162,11 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "MLXCEL_FREEZE_GOLDENS",
         "MLXCEL_FREEZE_MAMBA1",
         "MLXCEL_FREEZE_MOE",
+        "MLXCEL_FREEZE_MOE_FAMILIES",
+        "MLXCEL_FREEZE_DENSE_FAMILIES",
+        "MLXCEL_FREEZE_MLA_FAMILIES",
+        "MLXCEL_FREEZE_HYBRID_FAMILIES",
+        "MLXCEL_FREEZE_GEMMA3N",
     )),
     ("fixture-authoring: makes a #[cfg(test)] test in "
      "mlxcel-xla/src/emitter/nemotron_h_tests.rs rewrite the committed "
@@ -182,6 +187,23 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
      "mlxcel-xla/src/emitter/rwkv7_tests.rs rewrite the committed "
      "RWKV7 StableHLO goldens", (
         "MLXCEL_FREEZE_RWKV7",
+    )),
+    ("test-only: dump directory for the ignored Muse Glimmer 1.5 vision parity "
+     "test in src/loading/vlm_muse_glimmer_15_parity_tests.rs", (
+        "MLXCEL_GLIMMER15_DUMP_DIR",
+    )),
+    ("test-only: checkpoint path for the ignored Muse Glimmer batched DFlash "
+     "real-checkpoint test in src/models/muse_glimmer_batched_speculative_tests.rs", (
+        "MLXCEL_GLIMMER_CHECKPOINT",
+    )),
+    ("test-only: prefill lengths and rows x width shapes of the ignored Muse "
+     "Glimmer verify-step profile in src/models/muse_glimmer_verify_profile_tests.rs", (
+        "MLXCEL_PROFILE_PREFILLS",
+        "MLXCEL_PROFILE_SHAPES",
+    )),
+    ("test-only: stores the global layers in Q4 for the ignored Muse Glimmer "
+     "wide-verify survey in src/models/muse_glimmer_verify_rows_tests.rs", (
+        "MLXCEL_GLIMMER_Q4_KV",
     )),
     ("test-only: original checkpoint path for the ignored Falcon-H1 "
      "shape-validation test in mlxcel-xla/src/emitter/falcon_h1_tests.rs", (
@@ -236,6 +258,10 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
      "mlxcel-xla/src/emitter/gemma3n_emit.rs", (
         "MLXCEL_XLA_IREE_TEST_TARGET",
     )),
+    ("test-only: checkpoint directory for the #[ignore] tensor-shape sweep in "
+     "mlxcel-xla/src/iree_checkpoint_tests.rs", (
+        "MLXCEL_XLA_SHAPE_SWEEP_DIR",
+    )),
     ("internal diagnostic: expected prompt ids of the reference-parity "
      "harness, read only by xla-diagnostics server builds", (
         "MLXCEL_XLA_REFERENCE_EXPECT_UNEXPANDED_IDS",
@@ -273,6 +299,10 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "MLXCEL_SPEC_DIST_SAMPLES",
         "MLXCEL_TEST_GUMBEL_SAMPLES",
         "MLXCEL_TEST_REJECTION_SAMPLES",
+    )),
+    ("test-only: seed count of the stream vs final parity fuzz test in "
+     "stream_parity_fuzz_tests.rs (#4084)", (
+        "MLXCEL_FUZZ_SEEDS",
     )),
     ("test-only: fixture input and probe parameters of the #[ignore] Greedy "
      "margin probes in vlm_gemma3_margin_tests.rs and vlm_phi4mm_margin_tests.rs "
@@ -377,6 +407,10 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "MLXCEL_QWEN3_VL_STAGE_DUMP_DIR",
         "MLXCEL_QWEN3_VL_STAGE_DUMP_IMAGE",
         "MLXCEL_QWEN3_VL_STAGE_DUMP_MODEL",
+    )),
+    ("test-only: checkpoint path of the ignored Qwen4 ModelOpt NVFP4 "
+     "released-pack test in qwen4_exp_modelopt_tests.rs", (
+        "MLXCEL_QWEN4_NVFP4_MODEL",
     )),
     ("test-only: checkpoint inputs of the opt-in SAM 3 BF16 parity and affine "
      "4-bit loader tests in real_tests.rs", (

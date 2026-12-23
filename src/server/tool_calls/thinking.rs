@@ -303,25 +303,14 @@ pub(super) fn strip_thinking_with(
     primed: bool,
     mut bare: BareSpans<'_>,
 ) -> String {
-    let mut result = text.to_string();
     let lone_close_ends_block = lone_close_ends_block(text, primed, bare);
-    for &(open, close) in &THINKING_MARKER_PAIRS {
-        if !lone_close_ends_block {
-            break;
-        }
-        let bare_close = if primed {
-            result.find(close)
-        } else {
-            first_close_outside_calls(&result, close, bare)
-        };
-        if let Some(close_pos) = bare_close
-            && !result[..close_pos].contains(open)
-            && (open != "<|content_thinking|>" || has_inkling_primed_boundary(&result))
-        {
-            result = result[close_pos + close.len()..].to_string();
-            bare.advance(close_pos + close.len());
-        }
-    }
+    let cut = if lone_close_ends_block {
+        primed_block_end(text, primed, bare)
+    } else {
+        0
+    };
+    let mut result = text[cut..].to_string();
+    bare.advance(cut);
     for &(open, close) in &THINKING_MARKER_PAIRS {
         // A lone close the stream strips as a marker goes in the same pass,
         // while the bare spans still map onto the text (#4067). Inkling's
@@ -388,10 +377,60 @@ pub(super) fn strip_thinking_with(
     result
 }
 
+/// Where the text after a block the prompt opened starts: past each
+/// family's first close marker that has no open marker of its family before
+/// it, taken in [`THINKING_MARKER_PAIRS`] order, each from what the previous
+/// one left. `0` when there is no such close. A close inside a call block
+/// counts only when `primed`.
+fn primed_block_end(text: &str, primed: bool, mut bare: BareSpans<'_>) -> usize {
+    let mut cut = 0;
+    for &(open, close) in &THINKING_MARKER_PAIRS {
+        let rest = &text[cut..];
+        let bare_close = if primed {
+            rest.find(close)
+        } else {
+            first_close_outside_calls(rest, close, bare)
+        };
+        if let Some(close_pos) = bare_close
+            && !rest[..close_pos].contains(open)
+            && (open != "<|content_thinking|>" || has_inkling_primed_boundary(rest))
+        {
+            cut += close_pos + close.len();
+            bare.advance(close_pos + close.len());
+        }
+    }
+    cut
+}
+
+/// Whether the call parser cuts `text`, a reply whose prompt primed no
+/// thinking block, at a lone close: the reply holds no call block and has a
+/// close marker with no open before it ([`strip_thinking_with`]). The
+/// non-streamed content applies its lone-close exception to the same
+/// replies (`reply_content::final_reply`), so the content and the calls
+/// read the reply the same way. `tools` are the request's tools when it
+/// parses tool calls, for the bare call blocks the stream filter enters.
+pub(super) fn cuts_at_lone_close(text: &str, tools: Option<&[Tool]>) -> bool {
+    let spans = bare_call_spans(
+        text,
+        tools,
+        false,
+        crate::server::qwen4_output_markers::has_qwen4_tool_call_provenance(),
+    );
+    cuts_at_lone_close_in(text, &spans)
+}
+
+/// [`cuts_at_lone_close`] with the bare call blocks already known: `spans`
+/// are what [`bare_call_spans`] gives `text` unprimed, which the walk that
+/// produced the reply's content has recorded (`reply_content::ReplyWalk`).
+pub(super) fn cuts_at_lone_close_in(text: &str, spans: &[std::ops::Range<usize>]) -> bool {
+    let bare = BareSpans::new(spans);
+    lone_close_ends_block(text, false, bare) && primed_block_end(text, false, bare) > 0
+}
+
 /// The next `needle` of `text` at or after `pos`, searched again only once
 /// the scan has moved past the cached one (`cache`, `Some(None)` when there
 /// is none left), so each needle is read forward once.
-fn next_at(
+pub(super) fn next_at(
     text: &str,
     needle: &str,
     pos: usize,
@@ -429,21 +468,34 @@ pub(super) fn lone_close_ends_block(text: &str, primed: bool, bare: BareSpans<'_
 /// blocks the stream filter enters for them count as call blocks, as in the
 /// final parse, so a bare block the parse rejects (an undeclared name) does
 /// not turn its markup into reasoning (#4072).
-pub(crate) fn lone_think_close(text: &str, primed: bool, tools: Option<&[Tool]>) -> Option<usize> {
+///
+/// `spans` are those blocks when the caller holds them: the ones the parse's
+/// walk of `text` recorded (`parser::parse_tool_reply_with_spans`, #4144).
+/// With `None` the reply is replayed for them.
+pub(crate) fn lone_think_close_with_spans(
+    text: &str,
+    primed: bool,
+    tools: Option<&[Tool]>,
+    spans: Option<&[std::ops::Range<usize>]>,
+) -> Option<usize> {
     let (open, close) = THINKING_MARKER_PAIRS[0];
     // A primed reply ends at its first close wherever it is, so it needs no
     // spans (and its replay would record none).
-    let spans = if primed {
-        Vec::new()
-    } else {
-        bare_call_spans(
-            text,
-            tools,
-            false,
-            crate::server::qwen4_output_markers::has_qwen4_tool_call_provenance(),
-        )
+    let replayed;
+    let spans = match spans {
+        _ if primed => &[][..],
+        Some(spans) => spans,
+        None => {
+            replayed = bare_call_spans(
+                text,
+                tools,
+                false,
+                crate::server::qwen4_output_markers::has_qwen4_tool_call_provenance(),
+            );
+            &replayed[..]
+        }
     };
-    let bare = BareSpans::new(&spans);
+    let bare = BareSpans::new(spans);
     if !lone_close_ends_block(text, primed, bare) {
         return None;
     }

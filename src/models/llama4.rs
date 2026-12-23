@@ -317,11 +317,11 @@ fn default_attn_temperature_tuning() -> i32 {
 }
 
 fn default_floor_scale() -> usize {
-    8192
+    mlxcel_model_spec::llama4::DEFAULT_FLOOR_SCALE
 }
 
 fn default_attn_scale() -> f32 {
-    0.1
+    mlxcel_model_spec::llama4::DEFAULT_ATTN_SCALE
 }
 
 impl TextArgs {
@@ -1384,6 +1384,7 @@ impl Llama4CxxModel {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let config: serde_json::Value = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
@@ -1556,7 +1557,7 @@ impl CxxAttention {
         let o_proj = load_quantized_linear(weights, &format!("{}.o_proj", attn_prefix), args)?;
 
         // RoPE unused for dense layers (every 4th layer)
-        let use_rope = !(layer_idx + 1).is_multiple_of(4);
+        let use_rope = mlxcel_model_spec::llama4::default_uses_rope(layer_idx);
         let rope = Llama4Rope::from_args(args);
 
         Ok(Self {
@@ -1666,6 +1667,10 @@ impl SwitchLinear {
             validate_expert_quantization_params(prefix, group_size, bits)?;
             let scales = mlxcel_core::copy(weights.get(&scales_key).unwrap());
             let biases = get_weight_copy(weights, &format!("{}.biases", prefix))?;
+            // gather_qmm throws on a non-uint32 packed plane (issue #4119).
+            crate::models::switch_layers::check_expert_plane_dtypes(
+                prefix, &weight, &scales, true,
+            )?;
             let shape = mlxcel_core::array_shape(&weight);
             let num_experts = shape[0] as usize;
             Ok(Self::Quantized {

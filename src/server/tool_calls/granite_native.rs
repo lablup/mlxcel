@@ -38,14 +38,22 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use super::deepseek_v4::{DSML_BLOCK_CLOSE, DSML_BLOCK_OPEN};
-use super::formats::parse_hermes_json;
+use super::deepseek_v4::{
+    DSML_BLOCK_CLOSE, DSML_BLOCK_OPEN, DSML_V32_BLOCK_CLOSE, DSML_V32_BLOCK_OPEN,
+};
+use super::formats::{cap_errors, parse_hermes_json};
 pub(super) use super::json_calls::opens_value;
 use super::json_calls::{ArgsKey, cut_off_call, leading_value_is_call, list_parts, value_end};
 use super::types::{ToolCallFormat, ToolCallParseResult};
 
 /// The Granite 3.x tool-call special token (id 49154 in Granite 3.3).
 pub(super) const TOOL_CALL_LIST: &str = "<|tool_call|>";
+
+/// Defensive cap mirroring the other families' (`QWEN3_CODER_MAX_CALLS` and
+/// its siblings) on the list elements read from one reply, across all of its
+/// regions (#4147). Each element is one call or one error, and the
+/// incremental streamer stops at the same element.
+pub(super) const GRANITE_NATIVE_MAX_CALLS: usize = 1024;
 
 /// Openers that, seen before the first [`TOOL_CALL_LIST`], give the reply to
 /// another family: a `<tool_call>` block (Hermes, the Granite `<response>`
@@ -83,7 +91,7 @@ pub(super) enum BlockEnd {
 /// Other families' call blocks the stream filter enters, and where each
 /// ends. The filter reads a `<|tool_call|>` inside one as that block's
 /// payload, not as a Granite list.
-pub(super) const ENCLOSING_BLOCKS: [(&str, BlockEnd); 8] = [
+pub(super) const ENCLOSING_BLOCKS: [(&str, BlockEnd); 9] = [
     ("<tool_call>", BlockEnd::Marker("</tool_call>")),
     ("<|python_tag|>", BlockEnd::JsonValue),
     ("<|tool_call>", BlockEnd::Marker("<tool_call|>")),
@@ -96,6 +104,7 @@ pub(super) const ENCLOSING_BLOCKS: [(&str, BlockEnd); 8] = [
         BlockEnd::Marker("</longcat_tool_call>"),
     ),
     (DSML_BLOCK_OPEN, BlockEnd::Marker(DSML_BLOCK_CLOSE)),
+    (DSML_V32_BLOCK_OPEN, BlockEnd::Marker(DSML_V32_BLOCK_CLOSE)),
     (
         "<|tool_calls_section_begin|>",
         BlockEnd::Marker("<|tool_calls_section_end|>"),
@@ -299,8 +308,10 @@ fn leading_call(text: &str) -> bool {
 
 /// Add the calls of one region's value to `result`. A value the reply ends
 /// inside keeps its complete elements and the cut-off element the streamer
-/// has started ([`cut_off_call`], #4019).
-fn parse_value(result: &mut ToolCallParseResult, body: &str, complete: bool) {
+/// has started ([`cut_off_call`], #4019). `room` is how many more elements
+/// the reply may still read ([`GRANITE_NATIVE_MAX_CALLS`]); the elements
+/// read, the cut-off one included, are taken from it.
+fn parse_value(result: &mut ToolCallParseResult, body: &str, complete: bool, room: &mut usize) {
     let (elements, cut): (Vec<&str>, Option<&str>) = if !complete {
         result
             .errors
@@ -340,7 +351,10 @@ fn parse_value(result: &mut ToolCallParseResult, body: &str, complete: bool) {
     if complete && elements.is_empty() {
         result.errors.push("empty Granite tool call list".into());
     }
-    for raw in elements {
+    let cut = cut.filter(|_| elements.len() < *room);
+    let read = elements.len().min(*room);
+    *room -= read + usize::from(cut.is_some());
+    for raw in elements.into_iter().take(read) {
         match parse_hermes_json(raw) {
             Some(call) => result.tool_calls.push(call),
             None => result
@@ -354,30 +368,26 @@ fn parse_value(result: &mut ToolCallParseResult, body: &str, complete: bool) {
 }
 
 /// Parse a reply whose first call is a `<|tool_call|>` list ([`owns_reply`]).
-/// Every region's calls are returned in order, and the prose around the
-/// regions, cleaned by `clean`, is the content.
-pub(super) fn try_granite_native(
-    text: &str,
-    clean: impl Fn(&str) -> String,
-) -> Option<ToolCallParseResult> {
+/// Every region's calls are returned in order, up to
+/// [`GRANITE_NATIVE_MAX_CALLS`] calls plus errors. The content around the
+/// regions is the stream filter's (`reply_content::final_reply`), which the
+/// cap does not change.
+pub(super) fn try_granite_native(text: &str) -> Option<ToolCallParseResult> {
     if !owns_reply(text) {
         return None;
     }
     let mut result = ToolCallParseResult::none(String::new());
     result.format = Some(ToolCallFormat::Granite);
-    let mut prose = String::with_capacity(text.len());
-    let mut from = 0;
-    let tags = list_wrapper_tags(text);
-    let mut tags = tags.iter().peekable();
+    let mut room = GRANITE_NATIVE_MAX_CALLS;
     for region in owned_regions(text) {
-        push_without_tags(&mut prose, text, &mut tags, from..region.span.start);
-        from = region.span.end;
+        if room == 0 {
+            break;
+        }
         if let Some(value) = region.value {
-            parse_value(&mut result, &text[value], region.complete);
+            parse_value(&mut result, &text[value], region.complete, &mut room);
         }
     }
-    push_without_tags(&mut prose, text, &mut tags, from..text.len());
-    result.content = clean(&prose);
+    cap_errors(&mut result, GRANITE_NATIVE_MAX_CALLS);
     Some(result)
 }
 
@@ -393,43 +403,6 @@ fn owned_regions(text: &str) -> Vec<Region> {
     let mut out = vec![first];
     out.extend(regions_outside_blocks_from(text, rest));
     out
-}
-
-/// The `<response>` / `</response>` tags that wrap a `<|tool_call|>` list,
-/// which the stream strips as the list's wrapper (#4019). A wrapper around
-/// another family's `<tool_call>` block is text in a reply the list owns.
-fn list_wrapper_tags(text: &str) -> Vec<Range<usize>> {
-    use super::wrapper_tags::GRANITE_OPEN;
-    let mut wraps_list = false;
-    super::wrapper_tags::granite_tag_ranges(text, true)
-        .into_iter()
-        .filter(|tag| {
-            if text[tag.clone()] == *GRANITE_OPEN {
-                wraps_list = text[tag.end..].trim_start().starts_with(TOOL_CALL_LIST);
-            }
-            wraps_list
-        })
-        .collect()
-}
-
-/// Append `text[range]` to `prose` without Granite's `<response>` wrapper
-/// tags, which the stream strips in a reply the list owns (#4019).
-/// `tags` are the remaining tag ranges in order; the gaps come in order too,
-/// so each tag is visited once.
-fn push_without_tags<'a>(
-    prose: &mut String,
-    text: &str,
-    tags: &mut std::iter::Peekable<impl Iterator<Item = &'a Range<usize>>>,
-    range: Range<usize>,
-) {
-    let mut at = range.start;
-    while let Some(tag) = tags.next_if(|tag| tag.start < range.end) {
-        if tag.start >= at {
-            prose.push_str(&text[at..tag.start]);
-            at = tag.end.min(range.end);
-        }
-    }
-    prose.push_str(&text[at..range.end]);
 }
 
 #[cfg(test)]

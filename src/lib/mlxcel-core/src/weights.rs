@@ -91,6 +91,46 @@ pub fn parse_shard_index_with_total_size<P: AsRef<Path>>(dir: P) -> ShardIndexRe
     parse_shard_index_inner(dir)
 }
 
+/// Largest `model.safetensors.index.json` mlxcel will read. The GLM-5.3-Flash
+/// index is 11.5 MB with 113,446 entries (#3954).
+pub const MAX_SHARD_INDEX_BYTES: u64 = 100_000_000;
+
+/// Largest `config.json` mlxcel will read on the pre-load inspection paths.
+pub const MAX_CONFIG_JSON_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Read a whole regular file with a hard byte limit (#3954).
+///
+/// Requires a regular file, following symlinks the Hugging Face cache needs;
+/// a FIFO or a directory is refused before it can block. Reads at most
+/// `limit + 1` bytes so an oversized file is refused without being buffered,
+/// and the error names the file and the limit.
+pub fn read_regular_file_bounded(path: &Path, limit: u64) -> Result<String, String> {
+    use std::io::Read;
+
+    let metadata =
+        std::fs::metadata(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "Failed to read {}: not a regular file",
+            path.display()
+        ));
+    }
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!(
+            "{} exceeds the {} byte limit",
+            path.display(),
+            limit
+        ));
+    }
+    String::from_utf8(bytes).map_err(|e| format!("{} is not UTF-8: {e}", path.display()))
+}
+
 /// Internal implementation shared by [`parse_shard_index`] and
 /// [`parse_shard_index_with_total_size`].
 fn parse_shard_index_inner<P: AsRef<Path>>(dir: P) -> ShardIndexResult {
@@ -99,8 +139,8 @@ fn parse_shard_index_inner<P: AsRef<Path>>(dir: P) -> ShardIndexResult {
         return Ok(None);
     }
 
-    let content = std::fs::read_to_string(&index_path)
-        .map_err(|e| format!("Failed to read {}: {e}", index_path.display()))?;
+    // The helper's error already names the file and the limit.
+    let content = read_regular_file_bounded(&index_path, MAX_SHARD_INDEX_BYTES)?;
 
     let (shards, total_size) = extract_shards_and_total_size(&content)
         .map_err(|e| format!("Failed to parse {}: {e}", index_path.display()))?;
@@ -108,30 +148,181 @@ fn parse_shard_index_inner<P: AsRef<Path>>(dir: P) -> ShardIndexResult {
     Ok(Some((shards, total_size)))
 }
 
+/// The typed form of a Hugging Face index: only the two fields mlxcel reads.
+/// A `total_size` that is missing or not a `u64` stays `None` (#3954).
+#[derive(Debug, Default, serde::Deserialize)]
+struct ShardIndexFile {
+    #[serde(default)]
+    metadata: ShardIndexMetadata,
+    #[serde(default)]
+    weight_map: Option<std::collections::HashMap<String, String>>,
+}
+
+/// `metadata.total_size` when it is a `u64`, else `None`, as the
+/// `serde_json::Value` reader returned. Any other `metadata` value (a string,
+/// an array, `null`) is skipped with [`serde::de::IgnoredAny`] rather than
+/// built as a JSON tree, so a hostile value cannot amplify memory (#3954).
+#[derive(Debug, Default)]
+struct ShardIndexMetadata {
+    total_size: Option<u64>,
+}
+
+impl<'de> serde::Deserialize<'de> for ShardIndexMetadata {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MetadataVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for MetadataVisitor {
+            type Value = ShardIndexMetadata;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut total_size = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "total_size" {
+                        total_size = map.next_value::<LenientU64>()?.0;
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(ShardIndexMetadata { total_size })
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                serde::de::IgnoredAny.visit_seq(seq)?;
+                Ok(ShardIndexMetadata::default())
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ShardIndexMetadata::default())
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ShardIndexMetadata::default())
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ShardIndexMetadata::default())
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ShardIndexMetadata::default())
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ShardIndexMetadata::default())
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ShardIndexMetadata::default())
+            }
+        }
+
+        deserializer.deserialize_any(MetadataVisitor)
+    }
+}
+
+/// Any JSON value: only a `u64` becomes `Some`. Arrays and objects are
+/// skipped with [`serde::de::IgnoredAny`], never materialized (#3954).
+struct LenientU64(Option<u64>);
+
+impl<'de> serde::Deserialize<'de> for LenientU64 {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct U64Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for U64Visitor {
+            type Value = LenientU64;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(LenientU64(Some(v)))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(LenientU64(u64::try_from(v).ok()))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientU64(None))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientU64(None))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LenientU64(None))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientU64(None))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                serde::de::IgnoredAny.visit_seq(seq)?;
+                Ok(LenientU64(None))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                serde::de::IgnoredAny.visit_map(map)?;
+                Ok(LenientU64(None))
+            }
+        }
+
+        deserializer.deserialize_any(U64Visitor)
+    }
+}
+
+/// Read `model.safetensors.index.json` with the bounded helper and return its
+/// typed `weight_map` (#3954).
+///
+/// Parses straight into tensor name to shard file name, so a wrong-shaped
+/// value fails without being built as a JSON tree. Used by the loaders here
+/// and by model detection's index probes.
+pub fn read_index_weight_map(
+    index_path: &Path,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let raw = read_regular_file_bounded(index_path, MAX_SHARD_INDEX_BYTES)?;
+    let parsed: ShardIndexFile = serde_json::from_str(&raw)
+        .map_err(|e| format!("Failed to parse {}: {e}", index_path.display()))?;
+    parsed
+        .weight_map
+        .ok_or_else(|| format!("{}: missing weight_map object", index_path.display()))
+}
+
 /// Extract unique shard filenames and the optional `metadata.total_size` from
 /// a HuggingFace safetensors index JSON string.
 fn extract_shards_and_total_size(json: &str) -> Result<(Vec<String>, Option<u64>), String> {
-    let parsed: serde_json::Value =
+    let parsed: ShardIndexFile =
         serde_json::from_str(json).map_err(|e| format!("Invalid JSON: {e}"))?;
 
-    // Extract total_size from metadata block (may be absent in older models).
-    let total_size = parsed
-        .get("metadata")
-        .and_then(|m| m.get("total_size"))
-        .and_then(|v| v.as_u64());
-
+    let total_size = parsed.metadata.total_size;
     let weight_map = parsed
-        .get("weight_map")
-        .and_then(|v| v.as_object())
+        .weight_map
         .ok_or_else(|| "Missing \"weight_map\" key or not an object".to_string())?;
 
     let mut seen = std::collections::HashSet::new();
     let mut shards = Vec::new();
     for value in weight_map.values() {
-        if let Some(s) = value.as_str()
-            && seen.insert(s.to_string())
-        {
-            shards.push(s.to_string());
+        if seen.insert(value.clone()) {
+            shards.push(value.clone());
         }
     }
 
@@ -165,6 +356,86 @@ fn safetensors_dtype_itemsize(dtype: &str) -> Option<u64> {
     }
 }
 
+/// Largest safetensors header mlxcel will read, from the 8-byte length prefix.
+///
+/// MLX's loader refuses the same lengths, so no loadable checkpoint is lost:
+/// the largest header in GLM-5.3-Flash-4bit is 265,104 bytes (#3954).
+pub const MAX_SAFETENSORS_HEADER_BYTES: u64 = 100_000_000;
+
+/// One tensor entry of a safetensors header. Only the two fields mlxcel reads
+/// are kept; `data_offsets` and unknown entries are skipped while parsing, so
+/// a hostile header cannot be materialized as a JSON tree.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct SafetensorsTensorMeta {
+    #[serde(default)]
+    pub dtype: Option<String>,
+    #[serde(default)]
+    pub shape: Option<Vec<u64>>,
+}
+
+/// The safetensors header as tensor name → [`SafetensorsTensorMeta`].
+#[derive(Debug, Clone, Default)]
+pub struct SafetensorsHeader {
+    tensors: std::collections::HashMap<String, SafetensorsTensorMeta>,
+}
+
+impl SafetensorsHeader {
+    pub fn len(&self) -> usize {
+        self.tensors.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tensors.is_empty()
+    }
+
+    pub fn get(&self, name: &str) -> Option<&SafetensorsTensorMeta> {
+        self.tensors.get(name)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &SafetensorsTensorMeta)> {
+        self.tensors.iter()
+    }
+
+    pub fn contains_prefix(&self, prefixes: &[&str]) -> bool {
+        self.tensors
+            .keys()
+            .any(|name| prefixes.iter().any(|p| name.starts_with(p)))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for SafetensorsHeader {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct HeaderVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for HeaderVisitor {
+            type Value = SafetensorsHeader;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a safetensors header object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut tensors = std::collections::HashMap::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    // `__metadata__` holds free-form strings, not a tensor.
+                    if key == "__metadata__" {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                        continue;
+                    }
+                    let meta = map.next_value::<SafetensorsTensorMeta>()?;
+                    tensors.insert(key, meta);
+                }
+                Ok(SafetensorsHeader { tensors })
+            }
+        }
+
+        deserializer.deserialize_map(HeaderVisitor)
+    }
+}
+
 /// Read the safetensors binary header from a single `model.safetensors` file
 /// and return the exact total weight-byte count by summing dtype × shape-product
 /// for every tensor entry.
@@ -183,11 +454,12 @@ fn safetensors_dtype_itemsize(dtype: &str) -> Option<u64> {
 ///
 /// Returns `None` when the file does not exist or cannot be parsed; callers
 /// should fall back to the analytical estimate in that case.
-fn read_safetensors_header(path: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
+fn read_safetensors_header(path: &Path) -> Option<SafetensorsHeader> {
     use std::io::Read;
 
     // Opening a FIFO would block until something writes to it.
-    if !std::fs::metadata(path).ok()?.is_file() {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() {
         return None;
     }
     let mut f = std::fs::File::open(path).ok()?;
@@ -197,20 +469,26 @@ fn read_safetensors_header(path: &Path) -> Option<serde_json::Map<String, serde_
     f.read_exact(&mut len_buf).ok()?;
     let header_len = u64::from_le_bytes(len_buf);
 
-    // Sanity guard: reject absurdly large headers (> 256 MiB) to avoid OOM.
-    const MAX_HEADER_BYTES: u64 = 256 * 1024 * 1024;
-    if header_len == 0 || header_len > MAX_HEADER_BYTES {
+    // Refuse absurd lengths and lengths the file cannot back, before
+    // allocating the buffer (#3954).
+    if header_len == 0 || header_len >= MAX_SAFETENSORS_HEADER_BYTES {
+        return None;
+    }
+    let remaining = metadata.len().saturating_sub(8);
+    if header_len > remaining {
         return None;
     }
 
     let mut header_bytes = vec![0u8; header_len as usize];
     f.read_exact(&mut header_bytes).ok()?;
-    // Move the map out: the cap allows a hostile header whose parsed form is
-    // gigabytes, and a clone would hold it twice.
-    match serde_json::from_slice(&header_bytes).ok()? {
-        serde_json::Value::Object(header) => Some(header),
-        _ => None,
-    }
+    serde_json::from_slice(&header_bytes).ok()
+}
+
+/// Whether one safetensors file's header names any tensor under `prefixes`.
+///
+/// A FIFO or an unreadable header is `false` (#3954).
+pub fn safetensors_header_has_any_key_prefix(path: &Path, prefixes: &[&str]) -> bool {
+    read_safetensors_header(path).is_some_and(|header| header.contains_prefix(prefixes))
 }
 
 fn read_safetensors_header_bytes(path: &Path) -> Option<u64> {
@@ -223,19 +501,18 @@ fn read_safetensors_header_bytes(path: &Path) -> Option<u64> {
 /// Used by: the footprint functions here and the ACE-Music memory estimate,
 /// whose parts are held at different precisions.
 pub fn safetensors_bytes_where(path: &Path, mut keep: impl FnMut(&str) -> bool) -> Option<u64> {
-    let obj = read_safetensors_header(path)?;
+    let header = read_safetensors_header(path)?;
     let mut total: u64 = 0;
-    for (key, meta) in &obj {
-        // The special "__metadata__" key is not a tensor entry.
-        if key == "__metadata__" || !keep(key) {
+    for (key, meta) in header.iter() {
+        if !keep(key) {
             continue;
         }
-        let dtype = meta.get("dtype").and_then(|v| v.as_str())?;
-        let shape = meta.get("shape").and_then(|v| v.as_array())?;
+        let dtype = meta.dtype.as_deref()?;
+        let shape = meta.shape.as_ref()?;
         let itemsize = safetensors_dtype_itemsize(dtype)?;
         let mut numel: u64 = 1;
         for dim in shape {
-            numel = numel.saturating_mul(dim.as_u64()?);
+            numel = numel.saturating_mul(*dim);
         }
         total = total.saturating_add(numel.saturating_mul(itemsize));
     }
@@ -437,24 +714,14 @@ where
         return load_weights_from_dir_filtered(dir, keep);
     }
 
-    let raw = std::fs::read_to_string(&index_path)
-        .map_err(|error| format!("Failed to read {}: {error}", index_path.display()))?;
-    let value: serde_json::Value = serde_json::from_str(&raw)
-        .map_err(|error| format!("Failed to parse {}: {error}", index_path.display()))?;
-    let map = value
-        .get("weight_map")
-        .and_then(serde_json::Value::as_object)
-        .ok_or_else(|| format!("{}: missing weight_map object", index_path.display()))?;
+    let map = read_index_weight_map(&index_path)?;
 
     let mut indexed = std::collections::BTreeSet::new();
     let mut selected = std::collections::BTreeSet::new();
-    for (name, shard) in map {
-        let shard = shard
-            .as_str()
-            .ok_or_else(|| format!("{}: shard for {name} is not a string", index_path.display()))?;
-        indexed.insert(shard.to_string());
+    for (name, shard) in &map {
+        indexed.insert(shard.clone());
         if keep(name) {
-            selected.insert(shard.to_string());
+            selected.insert(shard.clone());
         }
     }
 
@@ -479,23 +746,13 @@ fn candidate_header_shards(
 ) -> Result<Vec<std::path::PathBuf>, String> {
     let index_path = dir.join("model.safetensors.index.json");
     if index_path.exists() {
-        let raw = std::fs::read_to_string(&index_path)
-            .map_err(|error| format!("Failed to read {}: {error}", index_path.display()))?;
-        let value: serde_json::Value = serde_json::from_str(&raw)
-            .map_err(|error| format!("Failed to parse {}: {error}", index_path.display()))?;
-        let map = value
-            .get("weight_map")
-            .and_then(serde_json::Value::as_object)
-            .ok_or_else(|| format!("{}: missing weight_map object", index_path.display()))?;
+        let map = read_index_weight_map(&index_path)?;
         let mut indexed = std::collections::BTreeSet::new();
         let mut selected = std::collections::BTreeSet::new();
-        for (name, shard) in map {
-            let shard = shard.as_str().ok_or_else(|| {
-                format!("{}: shard for {name} is not a string", index_path.display())
-            })?;
-            indexed.insert(shard.to_string());
+        for (name, shard) in &map {
+            indexed.insert(shard.clone());
             if matches(name) {
-                selected.insert(shard.to_string());
+                selected.insert(shard.clone());
             }
         }
         let mut paths = validate_index_shards(dir, &selected.into_iter().collect::<Vec<_>>())?;
@@ -508,31 +765,127 @@ fn candidate_header_shards(
     }
 }
 
-/// The safetensors dtype tag (`F32`, `BF16`, ...) of the first tensor whose
-/// name `matches` accepts, read from the shard headers without materializing
-/// tensor data. `None` when no tensor matches.
+/// Whether an index shard entry names a plain file directly under `dir`.
 ///
-/// Used by: GLM-5 Next state sizing (`execution::kv_arch`).
-pub fn dir_tensor_dtype<P, F>(dir: P, mut matches: F) -> Result<Option<String>, String>
+/// Entries with a path separator, a parent component, an absolute path or a
+/// NUL are never joined to the model directory, so a malicious index cannot
+/// make a header lookup open a file outside it.
+fn plain_shard_name(name: &str) -> bool {
+    let path = Path::new(name);
+    !name.is_empty()
+        && !name.contains('\0')
+        && !path.is_absolute()
+        && path.components().count() == 1
+        && path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// The safetensors dtype tag (`F32`, `BF16`, ...) of the first tensor accepted
+/// by each predicate, read from the shard headers without materializing tensor
+/// data. A predicate no tensor answers gets `None`.
+///
+/// The index is parsed once and every returned tag comes from one pass over the
+/// shard headers. Unlike [`dir_has_tensor_name`], the lookup tolerates what the
+/// loader tolerates (issue #3953): the indexed shards mapping a matching tensor
+/// are searched first, then the remaining top-level `*.safetensors`. A stale
+/// index (an invalid or missing indexed shard) falls back to every top-level
+/// `*.safetensors`, and an unreadable header is skipped. It errors only when no
+/// predicate was answered and some candidate header was unreadable; a predicate
+/// that stays unanswered beside an answered one gets `None`. An index entry that
+/// does not name a plain file in `dir` is never opened.
+///
+/// Used by: GLM-5 Next activation dtype sizing (`execution::kv_arch`).
+pub fn dir_tensor_dtype<P>(
+    dir: P,
+    predicates: &mut [&mut dyn FnMut(&str) -> bool],
+) -> Result<Vec<Option<String>>, String>
 where
     P: AsRef<Path>,
-    F: FnMut(&str) -> bool,
 {
-    for path in candidate_header_shards(dir.as_ref(), &mut matches)? {
-        let header = read_safetensors_header(&path)
-            .ok_or_else(|| format!("Failed to read safetensors header from {}", path.display()))?;
-        let found = header
-            .iter()
-            .find(|(name, _)| *name != "__metadata__" && matches(name));
-        if let Some((name, meta)) = found {
-            return meta
-                .get("dtype")
-                .and_then(serde_json::Value::as_str)
-                .map(|dtype| Some(dtype.to_string()))
-                .ok_or_else(|| format!("{}: {name} has no dtype", path.display()));
+    let dir = dir.as_ref();
+    let mut indexed_names = std::collections::BTreeSet::new();
+    let mut selected = std::collections::BTreeSet::new();
+    let index_path = dir.join("model.safetensors.index.json");
+    let has_index = index_path.is_file();
+    let mut index_usable = false;
+    // The bounded, typed reader (#3954); an unreadable or malformed index is
+    // treated like a stale one.
+    if has_index && let Ok(map) = read_index_weight_map(&index_path) {
+        let mut valid = true;
+        for (name, shard) in &map {
+            let shard = shard.as_str();
+            if !plain_shard_name(shard) {
+                valid = false;
+                break;
+            }
+            indexed_names.insert(shard.to_string());
+            if predicates.iter_mut().any(|p| p(name)) {
+                selected.insert(shard.to_string());
+            }
+        }
+        index_usable = valid
+            && indexed_names
+                .iter()
+                .all(|name| std::fs::symlink_metadata(dir.join(name)).is_ok());
+    }
+
+    let mut paths: Vec<std::path::PathBuf> = Vec::new();
+    let mut rest: Vec<std::path::PathBuf> = Vec::new();
+    if index_usable {
+        paths.extend(selected.iter().map(|name| dir.join(name)));
+        paths.sort();
+        paths.dedup();
+        for path in glob_safetensors(dir)? {
+            let indexed = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| indexed_names.contains(name));
+            if !indexed {
+                rest.push(path);
+            }
+        }
+        rest.sort();
+    } else {
+        // No index, or one the loader would treat as stale: search every
+        // top-level shard it can see.
+        paths = glob_safetensors(dir)?;
+    }
+
+    let mut answers: Vec<Option<String>> = vec![None; predicates.len()];
+    let mut unreadable: Option<String> = None;
+    for path in paths.into_iter().chain(rest) {
+        let Some(header) = read_safetensors_header(&path) else {
+            unreadable.get_or_insert_with(|| {
+                format!("Failed to read safetensors header from {}", path.display())
+            });
+            continue;
+        };
+        // The typed header is a hash map: visit names in order so the tag a
+        // predicate gets does not depend on hash order.
+        let mut entries: Vec<_> = header.iter().collect();
+        entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        for (name, meta) in entries {
+            for (slot, predicate) in predicates.iter_mut().enumerate() {
+                if answers[slot].is_some() || !predicate(name) {
+                    continue;
+                }
+                let Some(dtype) = meta.dtype.as_deref() else {
+                    return Err(format!("{}: {name} has no dtype", path.display()));
+                };
+                answers[slot] = Some(dtype.to_string());
+            }
+        }
+        if answers.iter().all(Option::is_some) {
+            return Ok(answers);
         }
     }
-    Ok(None)
+    if let Some(err) = unreadable
+        && !answers.iter().any(Option::is_some)
+    {
+        return Err(err);
+    }
+    Ok(answers)
 }
 
 /// Inspect safetensors headers for a tensor name without materializing tensor
@@ -545,10 +898,7 @@ where
     for path in candidate_header_shards(dir.as_ref(), &mut matches)? {
         let header = read_safetensors_header(&path)
             .ok_or_else(|| format!("Failed to read safetensors header from {}", path.display()))?;
-        if header
-            .keys()
-            .any(|name| name != "__metadata__" && matches(name))
-        {
+        if header.iter().any(|(name, _)| matches(name)) {
             return Ok(true);
         }
     }
@@ -790,26 +1140,16 @@ pub fn optiq_vision_sidecar_path(
 /// [`optiq_vision_sidecar_path`] to those bytes (`src/server/webui/catalog_files.rs`),
 /// so all of them accept exactly the entry the VLM loader merges (#2445, #2451).
 pub fn declared_optiq_vision_sidecar(dir: &Path) -> Option<std::path::PathBuf> {
-    use std::io::Read;
-
     // The read is bounded because model directories are not always trusted;
-    // real configs are well under 1 MiB. Callers that must also bound the
-    // number of JSON values (the WebUI catalog) do not call this function.
-    const MAX_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
-    let mut text = String::new();
-    std::fs::File::open(dir.join("config.json"))
-        .ok()?
-        .take(MAX_CONFIG_BYTES + 1)
-        .read_to_string(&mut text)
-        .ok()?;
-    if text.len() as u64 > MAX_CONFIG_BYTES {
-        return None;
-    }
+    // real configs are well under 1 MiB, and a FIFO named `config.json` is
+    // refused before it can block. Callers that must also bound the number of
+    // JSON values (the WebUI catalog) do not call this function.
+    let text = read_regular_file_bounded(&dir.join("config.json"), MAX_CONFIG_JSON_BYTES).ok()?;
     // Python's `json` writes `Infinity` / `NaN`, which serde rejects; replace
     // them the way the model loader's `sanitize_config_json` does, so such a
     // config still declares its sidecar here.
     Some(text)
-        .map(|text| text.replace("Infinity", "1e38").replace("NaN", "0.0"))
+        .map(|text| mlxcel_model_spec::config::sanitize_config_json(&text))
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .and_then(|config| optiq_vision_sidecar_path(&config).ok().flatten())
         .filter(|sidecar| sidecar.components().count() > 1)
@@ -848,14 +1188,8 @@ fn validate_index_shards(
         // Security: reject any shard name that is not a plain filename.
         // This prevents path traversal via entries like "../secret.safetensors"
         // or absolute paths in a malicious index.json from an untrusted model repo.
-        let shard_path = Path::new(name);
-        if shard_path.is_absolute()
-            || shard_path
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-            || name.contains('\0')
-            || shard_path.components().count() != 1
-        {
+        // The rule is shared with every other index reader (#4203).
+        if !mlxcel_model_spec::shard::is_plain_shard_name(name) {
             return Err(format!(
                 "Invalid shard filename in model.safetensors.index.json: \"{}\"\n\
                  Shard names must be plain filenames without path separators.",
@@ -956,9 +1290,9 @@ where
     // loadable by the current MLX build.
     let retained_names = read_safetensors_header(path).map(|header| {
         header
-            .into_iter()
-            .map(|(name, _)| name)
-            .filter(|name| name != "__metadata__" && keep(name))
+            .iter()
+            .map(|(name, _)| name.clone())
+            .filter(|name| keep(name))
             .collect::<std::collections::HashSet<_>>()
     });
     if retained_names
@@ -1520,6 +1854,15 @@ mod tests {
         f.write_all(header_bytes).unwrap();
     }
 
+    fn single_dtype(
+        dir: &Path,
+        matches: impl FnMut(&str) -> bool,
+    ) -> Result<Option<String>, String> {
+        let mut matches = matches;
+        let mut predicates: [&mut dyn FnMut(&str) -> bool; 1] = [&mut matches];
+        Ok(dir_tensor_dtype(dir, &mut predicates)?.pop().flatten())
+    }
+
     #[test]
     fn dir_tensor_dtype_reads_the_named_tensor() {
         let dir = tempfile::tempdir().unwrap();
@@ -1528,14 +1871,105 @@ mod tests {
             &file,
             r#"{"__metadata__":{"format":"mlx"},"a":{"dtype":"U32","shape":[1],"data_offsets":[0,4]},"b":{"dtype":"F32","shape":[1],"data_offsets":[4,8]},"c":{"shape":[1]}}"#,
         );
-        let dtype = |name: &str| dir_tensor_dtype(dir.path(), |key| key == name);
+        let dtype = |name: &str| single_dtype(dir.path(), |key| key == name);
         assert_eq!(dtype("b"), Ok(Some("F32".to_string())));
         assert_eq!(dtype("missing"), Ok(None));
         assert_eq!(dtype("__metadata__"), Ok(None));
         assert!(dtype("c").is_err(), "an entry without a dtype");
 
         std::fs::write(&file, b"short").unwrap();
-        assert!(dir_tensor_dtype(dir.path(), |key| key == "b").is_err());
+        assert!(single_dtype(dir.path(), |key| key == "b").is_err());
+    }
+
+    #[test]
+    fn dir_tensor_dtype_tolerates_a_stale_index_and_skips_unreadable_headers() {
+        // A stale index names a shard that is not on disk, while the tensor
+        // is in another top-level file (issue #3953).
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("model.safetensors.index.json"),
+            r#"{"weight_map": {"norm.weight": "model-00001-of-00002.safetensors"}}"#,
+        )
+        .unwrap();
+        write_safetensors_raw_header(
+            &dir.path().join("model-00002-of-00002.safetensors"),
+            r#"{"norm.weight":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#,
+        );
+        assert_eq!(
+            single_dtype(dir.path(), |name| name == "norm.weight"),
+            Ok(Some("F32".to_string())),
+            "stale index falls back to the on-disk shards"
+        );
+
+        // A valid index whose shard is good, beside an unreadable unindexed
+        // file that sorts before it: the unreadable header is skipped.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("model.safetensors.index.json"),
+            r#"{"weight_map": {"norm.weight": "model-00002-of-00002.safetensors"}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("a.safetensors"), b"not a header").unwrap();
+        write_safetensors_raw_header(
+            &dir.path().join("model-00002-of-00002.safetensors"),
+            r#"{"norm.weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}"#,
+        );
+        assert_eq!(
+            single_dtype(dir.path(), |name| name == "norm.weight"),
+            Ok(Some("BF16".to_string())),
+            "an unreadable unindexed file does not hide the indexed shard"
+        );
+
+        // An index entry that escapes the directory is never opened, and
+        // with no readable header holding the tensor the lookup errors.
+        let outside = tempfile::tempdir().unwrap();
+        write_safetensors_raw_header(
+            &outside.path().join("x.safetensors"),
+            r#"{"norm.weight":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#,
+        );
+        let escape = tempfile::tempdir().unwrap();
+        let target = outside.path().join("x.safetensors");
+        let index = serde_json::json!({"weight_map": {"norm.weight": target}});
+        std::fs::write(
+            escape.path().join("model.safetensors.index.json"),
+            index.to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            single_dtype(escape.path(), |name| name == "norm.weight"),
+            Ok(None),
+            "an index entry outside the directory is never opened"
+        );
+    }
+
+    #[test]
+    fn dir_tensor_dtype_answers_several_predicates_in_one_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("model.safetensors.index.json"),
+            r#"{"weight_map": {
+                "norm.weight": "model-00001-of-00002.safetensors",
+                "layers.0.self_attn.kv_a_proj_with_mqa.scales": "model-00002-of-00002.safetensors"
+            }}"#,
+        )
+        .unwrap();
+        write_safetensors_raw_header(
+            &dir.path().join("model-00001-of-00002.safetensors"),
+            r#"{"norm.weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}"#,
+        );
+        write_safetensors_raw_header(
+            &dir.path().join("model-00002-of-00002.safetensors"),
+            r#"{"layers.0.self_attn.kv_a_proj_with_mqa.scales":{"dtype":"F16","shape":[1],"data_offsets":[0,2]}}"#,
+        );
+        let mut norm = |name: &str| name == "norm.weight";
+        let mut scales = |name: &str| name.ends_with(".scales");
+        let mut missing = |name: &str| name == "absent.weight";
+        let answers = dir_tensor_dtype(dir.path(), &mut [&mut norm, &mut scales, &mut missing])
+            .expect("answers");
+        assert_eq!(
+            answers,
+            vec![Some("BF16".to_string()), Some("F16".to_string()), None,]
+        );
     }
 
     #[test]
@@ -1545,14 +1979,14 @@ mod tests {
         let nested = format!(r#"{{"a":{}{}}}"#, "[".repeat(100_000), "]".repeat(100_000));
         for header in ["null", "[]", nested.as_str()] {
             write_safetensors_raw_header(&file, header);
-            assert!(dir_tensor_dtype(dir.path(), |_| true).is_err());
+            assert!(single_dtype(dir.path(), |_| true).is_err());
         }
         // Lengths past the cap, and one under it that the file does not back.
         for len in [u64::MAX, 256 * 1024 * 1024 + 1, 1024] {
             let mut bytes = len.to_le_bytes().to_vec();
             bytes.extend(b"{}");
             std::fs::write(&file, bytes).unwrap();
-            assert!(dir_tensor_dtype(dir.path(), |_| true).is_err(), "{len}");
+            assert!(single_dtype(dir.path(), |_| true).is_err(), "{len}");
         }
     }
 
@@ -1568,7 +2002,7 @@ mod tests {
         // On another thread, so a regression fails instead of hanging.
         let (tx, rx) = std::sync::mpsc::channel();
         let path = dir.path().to_path_buf();
-        std::thread::spawn(move || tx.send(dir_tensor_dtype(path, |_| true)));
+        std::thread::spawn(move || tx.send(single_dtype(&path, |_| true)));
         let result = rx.recv_timeout(std::time::Duration::from_secs(10));
         assert!(result.expect("blocked on the FIFO").is_err());
     }
@@ -1805,5 +2239,201 @@ mod tests {
         let padded = declared.replacen('{', &format!("{{{}", " ".repeat(16 * 1024 * 1024)), 1);
         std::fs::write(dir.path().join("config.json"), padded).unwrap();
         assert_eq!(declared_optiq_vision_sidecar(dir.path()), None);
+    }
+}
+
+#[cfg(test)]
+mod header_bound_tests {
+    use super::*;
+
+    fn write_len_and_body(path: &std::path::Path, len: u64, body: &[u8]) {
+        use std::io::Write;
+        let mut f = std::fs::File::create(path).unwrap();
+        f.write_all(&len.to_le_bytes()).unwrap();
+        f.write_all(body).unwrap();
+    }
+
+    #[test]
+    fn a_header_padded_to_the_limit_is_refused() {
+        // Only the limit can refuse this: the JSON is valid and the file
+        // holds every byte the length prefix claims.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("model.safetensors");
+        let mut body = br#"{"a":{"dtype":"F32","shape":[1]}}"#.to_vec();
+        body.resize(MAX_SAFETENSORS_HEADER_BYTES as usize, b' ');
+        let len = body.len() as u64;
+        write_len_and_body(&file, len, &body);
+        assert!(dir_tensor_dtype(dir.path(), &mut [&mut |_: &str| true]).is_err());
+    }
+
+    #[test]
+    fn a_header_entry_that_is_an_array_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("model.safetensors");
+        let body = br#"{"a":[0,0,0]}"#;
+        write_len_and_body(&file, body.len() as u64, body);
+        assert!(dir_tensor_dtype(dir.path(), &mut [&mut |_: &str| true]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn safetensors_header_has_any_key_prefix_does_not_open_a_fifo() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("model.safetensors");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is a valid NUL-terminated path for the whole call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        // On another thread, so a regression fails instead of hanging.
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Pass the FIFO itself: a directory is refused before any open.
+        let path = fifo.clone();
+        std::thread::spawn(move || tx.send(safetensors_header_has_any_key_prefix(&path, &["a."])));
+        let result = rx.recv_timeout(std::time::Duration::from_secs(10));
+        assert!(!result.expect("blocked on the FIFO"));
+    }
+}
+
+#[cfg(test)]
+mod index_bound_tests {
+    use super::*;
+
+    #[test]
+    fn an_index_over_the_limit_is_refused_by_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = dir.path().join("model.safetensors.index.json");
+        let mut f = std::fs::File::create(&index).unwrap();
+        use std::io::Write;
+        // Sparse file: length claims past the limit, content is a valid index
+        // followed by spaces.
+        let head = br#"{"weight_map":{"a":"s.safetensors"}}"#;
+        f.write_all(head).unwrap();
+        f.set_len(MAX_SHARD_INDEX_BYTES + 1).unwrap();
+        let err = parse_shard_index(dir.path()).expect_err("over the limit");
+        assert!(err.contains("100000000"), "{err}");
+        assert!(err.contains("exceeds"), "{err}");
+    }
+
+    #[test]
+    fn an_index_with_a_float_total_size_still_returns_its_shards() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = dir.path().join("model.safetensors.index.json");
+        std::fs::write(
+            &index,
+            r#"{"metadata":{"total_size":12.5},"weight_map":{"a":"s.safetensors"}}"#,
+        )
+        .unwrap();
+        let (shards, total_size) = parse_shard_index_with_total_size(dir.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(shards, vec!["s.safetensors".to_string()]);
+        assert_eq!(total_size, None);
+    }
+
+    #[test]
+    fn index_metadata_of_any_shape_keeps_the_shards() {
+        // Each `metadata` the `serde_json::Value` reader accepted still
+        // parses, and only a `u64` `total_size` is kept (#3954).
+        for (metadata, expected) in [
+            (r#"{"total_size":42,"format":"pt"}"#, Some(42)),
+            (r#"{"total_size":-1}"#, None),
+            (r#"{"total_size":"42"}"#, None),
+            (r#"{"total_size":[0,0,0]}"#, None),
+            (r#"{"total_size":{"a":[0]}}"#, None),
+            (r#"{"total_size":null}"#, None),
+            (r#"{}"#, None),
+            (r#"null"#, None),
+            (r#""pt""#, None),
+            (r#"[0,0,0]"#, None),
+            (r#"7"#, None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("model.safetensors.index.json"),
+                format!(r#"{{"metadata":{metadata},"weight_map":{{"a":"s.safetensors"}}}}"#),
+            )
+            .unwrap();
+            let (shards, total_size) = parse_shard_index_with_total_size(dir.path())
+                .unwrap_or_else(|e| panic!("{metadata}: {e}"))
+                .unwrap();
+            assert_eq!(shards, vec!["s.safetensors".to_string()], "{metadata}");
+            assert_eq!(total_size, expected, "{metadata}");
+        }
+    }
+
+    #[test]
+    fn an_index_weight_map_value_that_is_not_a_string_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = dir.path().join("model.safetensors.index.json");
+        std::fs::write(&index, r#"{"weight_map":{"a":[0,0,0]}}"#).unwrap();
+        assert!(read_index_weight_map(&index).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_index_that_is_a_fifo_is_refused_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("model.safetensors.index.json");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is a valid NUL-terminated path for the whole call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(read_index_weight_map(&fifo).is_err()));
+        let refused = rx.recv_timeout(std::time::Duration::from_secs(10));
+        assert!(refused.expect("blocked on the FIFO"));
+    }
+}
+
+#[cfg(test)]
+mod header_memory_probe {
+    use super::*;
+
+    /// `cargo test -p mlxcel-core --lib header_memory_probe -- --ignored --nocapture`
+    /// prints the peak RSS for an array-of-zeros header just under the limit.
+    /// Issue #3954 asks the PR to record this before and after.
+    #[test]
+    #[ignore]
+    fn flat_zero_array_under_the_limit_peak_rss() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("model.safetensors");
+        let target = (MAX_SAFETENSORS_HEADER_BYTES as usize) - 64;
+        let mut body = Vec::with_capacity(target);
+        body.extend_from_slice(b"{\"a\":[");
+        while body.len() + 6 < target {
+            if body.last() != Some(&b'[') {
+                body.push(b',');
+            }
+            body.extend_from_slice(b"0");
+        }
+        body.extend_from_slice(b"]}");
+        let len = body.len() as u64;
+        assert!(len < MAX_SAFETENSORS_HEADER_BYTES);
+        use std::io::Write;
+        let mut f = std::fs::File::create(&file).unwrap();
+        f.write_all(&len.to_le_bytes()).unwrap();
+        f.write_all(&body).unwrap();
+        drop(f);
+        let started = std::time::Instant::now();
+        let result = dir_tensor_dtype(dir.path(), &mut [&mut |_: &str| true]);
+        println!(
+            "len={len} elapsed_ms={} result_is_err={} peak_rss_mib={}",
+            started.elapsed().as_millis(),
+            result.is_err(),
+            peak_rss_mib()
+        );
+    }
+
+    /// Peak RSS of this process in MiB. `ru_maxrss` is in KiB on Linux and in
+    /// bytes on macOS. It includes the header this test builds in memory.
+    fn peak_rss_mib() -> i64 {
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: `usage` is a valid out pointer for RUSAGE_SELF.
+        assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) }, 0);
+        if cfg!(target_os = "macos") {
+            usage.ru_maxrss / (1024 * 1024)
+        } else {
+            usage.ru_maxrss / 1024
+        }
     }
 }

@@ -34,9 +34,10 @@
 //! - a score ramp that drives a row's block max more than the rescale margin
 //!   above its frame, so the deferred rescale branch runs, still matching the
 //!   reference;
-//! - a throughput reproduction: the median per-call time of the 16K-key f16
-//!   call must reach the achieved TFLOP/s floor below. On gfx1151, both arms
-//!   the probe's median of 5 calls on an idle GPU: before the fix the call
+//! - a throughput reproduction: the fastest per-call time of the 16K-key f16
+//!   call must reach the achieved TFLOP/s floor below (see `THROUGHPUT_CALLS`
+//!   for why the fastest call and not the median). On gfx1151, both arms
+//!   were measured as the probe's median of 5 calls on an idle GPU: before the fix the call
 //!   measured 540.1 ms/call (0.95 TFLOP/s), after the fix 429.2 ms/call (1.20
 //!   TFLOP/s), 1.26x; the non-WMMA fallback arm (`MLX_SDPA_NO_WMMA=1`) is
 //!   another 3.5x slower (1516.8 ms/call, 0.34 TFLOP/s). A gate run under
@@ -66,6 +67,35 @@ const RESCALE_MARGIN: f32 = 10.0;
 /// idle gfx1151.
 const TFLOPS_FLOOR: f64 = 1.1;
 
+/// Untimed calls before each round, so the first timed call does not pay
+/// for kernel loading or allocator growth.
+const WARMUP_CALLS: usize = 3;
+
+/// Timed calls per round. The floor is checked against the fastest call,
+/// not the median: in the chunked full-suite run other test binaries share
+/// the GPU, and the median of 5 measured 1.08 TFLOP/s there while the test
+/// passed alone (issue #4184). Contention only ever adds time, so the
+/// fastest call is the closest to the kernel's own cost, and a slower kernel
+/// still makes every call slower, the fastest included.
+const THROUGHPUT_CALLS: usize = 5;
+
+/// Rounds before the floor fails. A round that reaches the floor ends the
+/// test; a burst of contention that covers a whole round gets two more
+/// chances. A regressed kernel misses the floor in every round. Contention
+/// that saturates the GPU for all three rounds still fails the floor: no
+/// throughput check can tell that apart from a slow kernel.
+const THROUGHPUT_ROUNDS: usize = 3;
+
+/// Held by every test in this binary. The harness runs them on parallel
+/// threads by default, and a correctness test at the 16K-key shape running
+/// beside the throughput test is the same kind of contention the floor must
+/// not measure. A poisoned lock only means another test failed.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn on_rocm() -> bool {
     mlxcel_core::hardware::gpu_backend_kind() == mlxcel_core::hardware::GpuBackendKind::Rocm
 }
@@ -80,16 +110,6 @@ fn pseudo_random(count: usize, seed: u32) -> Vec<f32> {
             ((state >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
         })
         .collect()
-}
-
-fn median(values: &mut [f64]) -> f64 {
-    values.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let n = values.len();
-    if n.is_multiple_of(2) {
-        (values[n / 2 - 1] + values[n / 2]) / 2.0
-    } else {
-        values[n / 2]
-    }
 }
 
 struct Inputs {
@@ -244,6 +264,7 @@ fn causal_prefill_shapes_match_reference() {
     if !on_rocm() {
         return;
     }
+    let _serial = serial();
     let _gpu = DefaultDeviceGuard::gpu();
     // The chunked-prefill shapes: a 2,048-query chunk against 2K and 16K keys.
     check_case(dtype::FLOAT16, "f16 2048q/2048k", 32, 8, 2048, 2048);
@@ -256,6 +277,7 @@ fn score_ramp_exercises_deferred_rescale() {
     if !on_rocm() {
         return;
     }
+    let _serial = serial();
     let _gpu = DefaultDeviceGuard::gpu();
     // Scores span 3x the margin across the key axis, so rows rescale several
     // times over the K/V loop; the result must still match the reference.
@@ -289,27 +311,37 @@ fn chunked_prefill_throughput_reaches_floor() {
     if !on_rocm() {
         return;
     }
+    let _serial = serial();
     let _gpu = DefaultDeviceGuard::gpu();
     let inp = Inputs::new(32, 8, 2048, 16384, 128, dtype::FLOAT16);
     let scale = 1.0 / (128.0_f32).sqrt();
-    for _ in 0..2 {
-        let out =
-            mlxcel_core::fast_scaled_dot_product_attention_causal(&inp.q, &inp.k, &inp.v, scale);
-        mlxcel_core::eval(&out);
-    }
-    let mut per_call: Vec<f64> = Vec::with_capacity(5);
-    for _ in 0..5 {
+    let call = || {
         let start = std::time::Instant::now();
         let out =
             mlxcel_core::fast_scaled_dot_product_attention_causal(&inp.q, &inp.k, &inp.v, scale);
         mlxcel_core::eval(&out);
-        per_call.push(start.elapsed().as_secs_f64());
+        start.elapsed().as_secs_f64()
+    };
+    let flops = causal_flops(32, 128, 2048, 16384);
+    let mut rounds: Vec<f64> = Vec::with_capacity(THROUGHPUT_ROUNDS);
+    for _ in 0..THROUGHPUT_ROUNDS {
+        for _ in 0..WARMUP_CALLS {
+            call();
+        }
+        let fastest = (0..THROUGHPUT_CALLS)
+            .map(|_| call())
+            .fold(f64::INFINITY, f64::min);
+        let tflops = flops / fastest / 1e12;
+        eprintln!(
+            "16K-key chunked-prefill call: fastest of {THROUGHPUT_CALLS} {:.1} ms/call, {tflops:.2} TFLOP/s",
+            fastest * 1e3
+        );
+        rounds.push(tflops);
+        if tflops >= TFLOPS_FLOOR {
+            return;
+        }
     }
-    let secs = median(&mut per_call);
-    let tflops = causal_flops(32, 128, 2048, 16384) / secs / 1e12;
-    assert!(
-        tflops >= TFLOPS_FLOOR,
-        "16K-key chunked-prefill call measured {tflops:.2} TFLOP/s ({:.1} ms/call), floor {TFLOPS_FLOOR}",
-        secs * 1e3
+    panic!(
+        "16K-key chunked-prefill call stayed below the {TFLOPS_FLOOR} TFLOP/s floor in every round: {rounds:.2?} TFLOP/s"
     );
 }

@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-02
 **Author**: mlxcel maintainers
-**Reviewer**: implementation review cycle
 **Status**: Implemented and unit-verified; real-checkpoint token parity above and below 4096 tokens is still outstanding
 **Languages**: Rust, Markdown
 **Risk Level**: Medium (changes the rotary frequencies every `longrope` Phi checkpoint uses below its trained context, and adds a cross-crate prefill hint consumed inside the attention hot path)
@@ -29,7 +28,7 @@ The attention-magnitude scale was always the default formula, computed from `sca
 
 ### 1.2 Existing Issues
 
-- **Every short prompt was rotated with the long table.** On Phi-3.5-mini the two lists diverge by more than an order of magnitude on the low-frequency pairs, so this is not a rounding-level difference; it is the wrong positional encoding for the regime the model was trained in.
+- **Every short prompt was rotated with the long table.** On Phi-3.5-mini the two lists diverge by more than an order of magnitude on the low-frequency pairs, so this goes well beyond a rounding-level difference and applies the wrong positional encoding for the regime the model was trained in.
 - **The defect is invisible to the usual smoke test.** A wrong-but-finite rotary table still produces fluent text, and a six-token greedy prompt cannot separate the two tables. Only a token-level comparison against an implementation that selects by position exposes it.
 - **mlx-lm cannot be used as the oracle for the fixed behavior.** Its `SuScaledRotaryEmbedding` takes `short_factor` and `short_mscale` as constructor arguments and then builds `self._freqs` from `long_factor` and `self.scale` from `long_mscale` alone. mlxcel's pre-#1358 behavior therefore matched mlx-lm exactly, which is presumably how it survived review; matching mlx-lm here means not matching the checkpoint.
 - **A verbatim reading of the issue's rule would have shipped a worse bug than the one it fixes.** See 2.1.
@@ -242,4 +241,4 @@ The real-checkpoint gates are outstanding and are run outside the implementation
 
 This change took three rounds, and each round's gap was the same shape one level out. Round one selected the table correctly per forward pass, which is right for an implementation that prefills a whole prompt at once and wrong for one that chunks. Round two announced the whole prompt's length at the chunked-prefill sites, which covers every path that encodes one prompt and misses the paths that restore KV encoded by another. Round three made cross-request reuse regime-aware. The invariant that was missing each time is the same: **everything that puts keys into one KV cache must agree on the table**, whether "everything" means the passes of one prefill, the several places one request reaches the model, or two different requests sharing a prefix. A fix that names only the paths the author happened to look at will keep being incomplete at the next boundary out.
 
-A defect of this class survives every test that asks "does the output read as text". The pre-change code matched its usual upstream reference exactly, which is normally the strongest evidence available in this tree, and was still wrong because that reference is itself incomplete for this feature. The property that separates the two implementations is not fluency and not RMS against mlx-lm; it is token identity against the implementation the checkpoint was trained and released with. Picking the oracle is part of the fix, not a step before it.
+A defect of this class survives every test that asks "does the output read as text". The pre-change code matched its usual upstream reference exactly, which is normally the strongest evidence available in this tree, and was still wrong because that reference is itself incomplete for this feature. The property that separates the two implementations is not fluency and not RMS against mlx-lm; it is token identity against the implementation the checkpoint was trained and released with. Selecting the right oracle is part of the fix.

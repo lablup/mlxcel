@@ -67,6 +67,7 @@ pub(crate) fn listed_mcp_servers(items: &[ResponseInputItem]) -> Vec<String> {
 
 fn function_call(call_id: &str, name: &str, arguments: &str) -> ResponseInputItem {
     ResponseInputItem::FunctionCall {
+        namespace: None,
         call_id: call_id.to_string(),
         name: name.to_string(),
         arguments: arguments.to_string(),

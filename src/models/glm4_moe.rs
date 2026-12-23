@@ -459,6 +459,10 @@ impl SwitchLinear {
             validate_expert_quantization_params(prefix, group_size, bits)?;
             let scales = mlxcel_core::copy(weights.get(&scales_key).unwrap());
             let biases = get_weight_copy(weights, &format!("{}.biases", prefix))?;
+            // gather_qmm throws on a non-uint32 packed plane (issue #4119).
+            crate::models::switch_layers::check_expert_plane_dtypes(
+                prefix, &weight, &scales, true,
+            )?;
             let shape = mlxcel_core::array_shape(&weight);
             let num_experts = shape[0] as usize;
             Ok(Self::Quantized {
@@ -523,6 +527,14 @@ impl SwitchLinear {
             let gate_biases = get_weight_ref(weights, &format!("{}.biases", gate_prefix))?;
             let up_biases = get_weight_ref(weights, &format!("{}.biases", up_prefix))?;
             let biases = mlxcel_core::concatenate(gate_biases, up_biases, EXPERT_OUT_AXIS);
+            // Checked on the fused plane that is stored: concatenation
+            // promotes, so a float gate or up half shows up here (issue #4119).
+            crate::models::switch_layers::check_expert_plane_dtypes(
+                gate_prefix,
+                &weight,
+                &scales,
+                true,
+            )?;
 
             Ok(Self::Quantized {
                 weight,
@@ -1090,6 +1102,7 @@ impl Glm4MoeModel {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
@@ -1755,19 +1768,19 @@ mod tests {
             );
         }
 
-        // A bf16 expert plane carries no packing at all, so the declared pair
-        // is irrelevant there and must not gate either non-quantized fallback.
+        // Unpacked weights must load even with invalid quantization settings.
+        let dtype = crate::models::switch_layers::test_expert_plane_dtype();
         let mut regular = WeightMap::new();
         for prefix in [DOWN_PREFIX, GATE_PREFIX, UP_PREFIX] {
             regular.insert(
                 format!("{prefix}.weight"),
-                mlxcel_core::ones(&[EXPERTS, OUT, PACKED_IN], mlxcel_core::dtype::BFLOAT16),
+                mlxcel_core::ones(&[EXPERTS, OUT, PACKED_IN], dtype),
             );
         }
         SwitchLinear::from_weights(&regular, &quant_args(0, 0), DOWN_PREFIX)
-            .expect("a bf16 expert plane must not be gated on quantization params");
+            .expect("an unpacked expert plane must not be gated on quantization params");
         SwitchLinear::from_separate_gate_up(&regular, &quant_args(0, 0), GATE_PREFIX, UP_PREFIX)
-            .expect("a bf16 fused expert plane must not be gated on quantization params");
+            .expect("an unpacked fused expert plane must not be gated on quantization params");
     }
     #[test]
     fn glm4_moe_last_row_logits_match_the_full_forward() {

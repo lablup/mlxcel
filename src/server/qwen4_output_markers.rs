@@ -67,7 +67,8 @@ mod literal_mask;
 #[cfg(test)]
 pub(crate) use literal_mask::{LiteralThinkMask, free_private_use_char};
 pub(crate) use literal_mask::{
-    ShapingText, has_qwen4_parse_provenance, has_qwen4_tool_call_provenance, unmask_xml_param,
+    ReplayProvenance, ShapingText, has_qwen4_parse_provenance, has_qwen4_tool_call_provenance,
+    replay_provenance, unmask_xml_param,
 };
 
 /// The two Qwen-style thinking markers.
@@ -290,8 +291,10 @@ pub(crate) fn append_structural_range(ranges: &mut Vec<Range<usize>>, range: Ran
     }
 }
 
-/// The controls to use for one request's stream, or `None` to keep plain
-/// marker matching.
+/// The controls to use for one request, streamed or not, or `None` to keep
+/// plain marker matching. The constraint below is the stream's, and the
+/// non-streamed routes apply the same rule so a request reads its markers
+/// the same way on both paths (#4084).
 ///
 /// A stop string that contains `<` or `>` can make the stop matcher hold a
 /// control marker's text (its head, or a tail such as `k>`) back and release

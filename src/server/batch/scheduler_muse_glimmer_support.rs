@@ -85,6 +85,8 @@ fn tiny_config() -> MuseGlimmerConfig {
 
     MuseGlimmerConfig {
         text_config: MuseGlimmerTextConfig {
+            residual_fp32: false,
+            numerics: Default::default(),
             model_type: "muse_glimmer_text".to_string(),
             hidden_size: 8,
             intermediate_size: 16,
@@ -235,7 +237,7 @@ fn tiny_weights(config: &MuseGlimmerConfig) -> WeightMap {
     weights
 }
 
-fn tiny_muse_model() -> MuseGlimmerVlmModel {
+pub(super) fn tiny_muse_model() -> MuseGlimmerVlmModel {
     let config = tiny_config();
     let weights = tiny_weights(&config);
     let text_model = match MuseGlimmerTextModel::from_weights(
@@ -321,6 +323,7 @@ pub(super) fn options(max_tokens: usize) -> ServerGenerateOptions {
         structured: None,
         grammar: None,
         image_soft_tokens: None,
+        cache_salt_seed: None,
         video_num_frames: None,
         video_min_frames: None,
         pre_rendered_prompt_tokens: None,

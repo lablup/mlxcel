@@ -1,6 +1,6 @@
-# PR #2789: OpenXLA 경로에 transformers Gemma 3 이미지 mask 적용
+# 기술 보고서: PR #2789 - OpenXLA 경로에 transformers Gemma 3 이미지 mask 적용
 
-**날짜**: 2026-10-31 (merge 전에 작성, 작성 시점의 PR은 open draft)
+**작성일**: 2026-10-31 (merge 전에 작성, 작성 시점의 PR은 open draft)
 **상태**: 리뷰 중
 **언어**: Rust
 **위험도**: 중간 (`MLXCEL_BACKEND=xla`의 모든 Gemma 3 이미지 요청이 다른 attention mask로 prefill되어 출력이 바뀌고, 이전 mask identity로 만든 compiled bundle은 거부됨. MLX 경로, token prefill, 다른 OpenXLA family는 그대로)

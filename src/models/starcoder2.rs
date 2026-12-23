@@ -26,6 +26,8 @@ use mlxcel_core::{MlxArray, UniquePtr};
 use serde::Deserialize;
 use std::path::Path;
 
+use crate::models::rope_utils::{RopeScalingKind, RopeScalingSpec};
+
 // Config.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(remote = "Self")]
@@ -40,6 +42,10 @@ pub struct StarCoder2Config {
     pub vocab_size: usize,
     #[serde(default = "default_rope_theta")]
     pub rope_theta: f32,
+    #[serde(default)]
+    pub rope_scaling: Option<RopeScalingSpec>,
+    #[serde(default = "default_max_position_embeddings")]
+    pub max_position_embeddings: usize,
     #[serde(default = "default_tie_word_embeddings")]
     pub tie_word_embeddings: bool,
     #[serde(default)]
@@ -58,6 +64,10 @@ fn default_rope_theta() -> f32 {
     100000.0
 }
 
+fn default_max_position_embeddings() -> usize {
+    4096
+}
+
 fn default_tie_word_embeddings() -> bool {
     true
 }
@@ -65,6 +75,16 @@ fn default_tie_word_embeddings() -> bool {
 impl StarCoder2Config {
     pub fn head_dim(&self) -> usize {
         self.hidden_size / self.num_attention_heads
+    }
+
+    pub fn rope_scaling_kind(&self) -> RopeScalingKind {
+        RopeScalingKind::resolve(
+            self.rope_scaling.as_ref(),
+            self.head_dim(),
+            self.rope_theta,
+            Some(self.max_position_embeddings as f32),
+            &self.model_type,
+        )
     }
 
     pub fn group_size(&self) -> i32 {
@@ -89,9 +109,94 @@ pub struct StarCoder2Attention {
     pub head_dim: i32,
     pub scale: f32,
     pub rope_base: f32,
+    pub rope: RopeScalingKind,
 }
 
 impl StarCoder2Attention {
+    fn apply_rope(
+        &self,
+        q: &MlxArray,
+        k: &MlxArray,
+        offset: i32,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        let mscale = self.rope.attn_scale();
+        let (q_scaled, k_scaled);
+        let (q, k): (&MlxArray, &MlxArray) = if mscale != 1.0 {
+            q_scaled = mlxcel_core::multiply_scalar(q, mscale);
+            k_scaled = mlxcel_core::multiply_scalar(k, mscale);
+            (&q_scaled, &k_scaled)
+        } else {
+            (q, k)
+        };
+        let scale = self.rope.scale();
+        match self.rope.freqs() {
+            Some(freqs) => (
+                mlxcel_core::fast_rope_with_freqs(q, self.head_dim, false, scale, offset, freqs),
+                mlxcel_core::fast_rope_with_freqs(k, self.head_dim, false, scale, offset, freqs),
+            ),
+            None => (
+                mlxcel_core::fast_rope(q, self.head_dim, false, self.rope_base, scale, offset),
+                mlxcel_core::fast_rope(k, self.head_dim, false, self.rope_base, scale, offset),
+            ),
+        }
+    }
+
+    fn apply_rope_batched(
+        &self,
+        q: &MlxArray,
+        k: &MlxArray,
+        offsets: &[i32],
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        let mscale = self.rope.attn_scale();
+        let (q_scaled, k_scaled);
+        let (q, k): (&MlxArray, &MlxArray) = if mscale != 1.0 {
+            q_scaled = mlxcel_core::multiply_scalar(q, mscale);
+            k_scaled = mlxcel_core::multiply_scalar(k, mscale);
+            (&q_scaled, &k_scaled)
+        } else {
+            (q, k)
+        };
+        let scale = self.rope.scale();
+        match self.rope.freqs() {
+            Some(freqs) => (
+                mlxcel_core::fast_rope_batched_with_freqs(
+                    q,
+                    self.head_dim,
+                    false,
+                    scale,
+                    offsets,
+                    freqs,
+                ),
+                mlxcel_core::fast_rope_batched_with_freqs(
+                    k,
+                    self.head_dim,
+                    false,
+                    scale,
+                    offsets,
+                    freqs,
+                ),
+            ),
+            None => (
+                mlxcel_core::fast_rope_batched(
+                    q,
+                    self.head_dim,
+                    false,
+                    self.rope_base,
+                    scale,
+                    offsets,
+                ),
+                mlxcel_core::fast_rope_batched(
+                    k,
+                    self.head_dim,
+                    false,
+                    self.rope_base,
+                    scale,
+                    offsets,
+                ),
+            ),
+        }
+    }
+
     pub fn from_weights(
         weights: &WeightMap,
         prefix: &str,
@@ -120,7 +225,8 @@ impl StarCoder2Attention {
             n_kv_heads,
             head_dim,
             scale: (head_dim as f32).powf(-0.5),
-            rope_base: cfg.rope_theta,
+            rope_base: crate::models::rope_overrides::resolve_base(cfg.rope_theta),
+            rope: cfg.rope_scaling_kind(),
         })
     }
 
@@ -150,8 +256,7 @@ impl StarCoder2Attention {
         let offset = cache.offset;
 
         // Apply RoPE using fast_rope directly
-        let q = mlxcel_core::fast_rope(&q, self.head_dim, false, self.rope_base, 1.0, offset);
-        let k = mlxcel_core::fast_rope(&k, self.head_dim, false, self.rope_base, 1.0, offset);
+        let (q, k) = self.apply_rope(&q, &k, offset);
 
         // Update KV cache and get sliced views
         let (cache_k, cache_v) = cache.update_and_fetch(k, v);
@@ -195,10 +300,7 @@ impl mlxcel_core::batched_decode::SplitAttention for StarCoder2Attention {
         k: &MlxArray,
         offsets: &[i32],
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
-        (
-            mlxcel_core::fast_rope_batched(q, self.head_dim, false, self.rope_base, 1.0, offsets),
-            mlxcel_core::fast_rope_batched(k, self.head_dim, false, self.rope_base, 1.0, offsets),
-        )
+        self.apply_rope_batched(q, k, offsets)
     }
 }
 
@@ -419,6 +521,7 @@ impl StarCoder2Model {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let config: StarCoder2Config = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
@@ -519,8 +622,8 @@ impl LanguageModel for StarCoder2Model {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        // StarCoder2 EOS token
-        vec![0] // <|endoftext|>
+        // The family stop table lives in the shared spec crate (#4190).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("starcoder2")
     }
 
     fn forward_batched(

@@ -105,7 +105,11 @@ pub fn decompose_kv_b_proj(
 
     let kv_b_key = format!("{attn_prefix}.kv_b_proj.weight");
     let embed_q_key = format!("{attn_prefix}.embed_q.weight");
-    if weights.contains_key(&embed_q_key) || !weights.contains_key(&kv_b_key) {
+    // The layout rule is shared with the OpenXLA loader (issue #4197): an
+    // `embed_q` prefix is already split, and only a fused one is decomposed.
+    if mlxcel_model_spec::mla::kv_layout(attn_prefix, |name| weights.contains_key(name))
+        != Some(mlxcel_model_spec::mla::KvLayout::Fused)
+    {
         return Ok(false);
     }
 
@@ -133,6 +137,12 @@ pub fn decompose_kv_b_proj(
             &ffi::array_shape(&s),
             kv_lora_rank,
             &format!("{attn_prefix}.kv_b_proj"),
+        )?;
+        // dequantize throws on a non-uint32 packed plane, an uncatchable
+        // abort; refuse it as a load error instead (issue #4119).
+        crate::layers::check_packed_weight_dtype(
+            &format!("{attn_prefix}.kv_b_proj.weight"),
+            ffi::array_dtype(&w),
         )?;
 
         // SAFETY: `w`, `s` and `b` are live UniquePtr-owned arrays taken out
@@ -284,5 +294,29 @@ mod tests {
         let err = decompose_kv_b_proj(&mut weights, "a", geometry(), "layer 0").unwrap_err();
         assert!(err.contains("scales but no biases"), "{err}");
         assert!(err.contains("a.kv_b_proj.biases"), "{err}");
+    }
+
+    /// `dequantize` throws on a non-uint32 packed plane, an uncatchable abort
+    /// at load; the split refuses it as a load error naming the tensor (issue
+    /// #4119).
+    #[test]
+    fn rejects_a_float_packed_kv_b_proj() {
+        let rows = HEADS * (NOPE + V);
+        let mut weights = WeightMap::new();
+        weights.insert(
+            "a.kv_b_proj.weight".to_string(),
+            ffi::zeros(&[rows, 2], crate::dtype::FLOAT32),
+        );
+        for leaf in ["scales", "biases"] {
+            weights.insert(
+                format!("a.kv_b_proj.{leaf}"),
+                ffi::zeros(&[rows, 1], crate::dtype::FLOAT32),
+            );
+        }
+        let err = decompose_kv_b_proj(&mut weights, "a", geometry(), "layer 0").unwrap_err();
+        assert!(
+            err.contains("a.kv_b_proj.weight") && err.contains("uint32"),
+            "{err}"
+        );
     }
 }

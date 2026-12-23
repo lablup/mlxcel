@@ -1,4 +1,4 @@
-# PR #2627: Split per-row softmax and norm grids past the HIP limit
+# Technical Report: PR #2627 - Split per-row softmax and norm grids past the HIP limit
 
 **Date**: 2026-10-26
 **Status**: Completed

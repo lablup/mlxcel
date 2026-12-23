@@ -1,9 +1,8 @@
-# PR #3461: Raon-1 mini decode, load and prompt-reuse performance (issue #3458)
+# Technical Report: PR #3461 - Raon-1 mini decode, load and prompt-reuse performance (issue #3458)
 
 **Date**: 2026-11-27
-
 **Status**: PR open (closes #3458). Measured on an M3 Ultra against `main` at `477564e2e`. 24 files, +2025 / -39. CUDA and ROCm were not run.
-
+**Languages**: Rust
 **Risk Level**: Medium (plain greedy text can change at a near tie; new model-owned cache snapshots; device-side NVFP4 transcode)
 
 ## Executive Summary

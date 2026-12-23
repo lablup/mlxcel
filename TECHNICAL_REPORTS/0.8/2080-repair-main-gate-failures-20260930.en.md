@@ -1,11 +1,8 @@
 # Technical Report: PR #2080 - Repair gate failures left by #2034 and #2037
 
 **Date**: 2026-09-30
-
 **Status**: Implemented and validated on the gfx1151 host; pending merge.
-
 **Languages**: Rust (tests, one constant), Python (fixture generator), PNG fixture
-
 **Risk Level**: Low (two test files, one fixture, its generator and one line of `FAMILY_ORDER`; no model, kernel or runtime code changes)
 
 ## Executive Summary

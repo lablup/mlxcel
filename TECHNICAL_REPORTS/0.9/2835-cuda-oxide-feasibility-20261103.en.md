@@ -1,4 +1,4 @@
-# PR #2835: Document cuda-oxide feasibility and initial experiment plan
+# Technical Report: PR #2835 - Document cuda-oxide feasibility and initial experiment plan
 
 **Date**: 2026-11-03
 **Status**: In review (documentation only; refs #2831, #2832, #2833, #2834)
@@ -43,7 +43,7 @@ The change was checked against the current tree rather than accepted from prose:
 |---|---|
 | All 11 local source links resolve | Each target exists, including `src/backend/mod.rs`, `src/backend/session.rs`, `src/lib/mlxcelverse/kernels/kernel_port.h`, `src/lib/mlxcelverse/kernels/fused_norm.cpp`, the CUDA `jit_module.cpp` and `device.cpp` overlays, and `src/lib/mlxcel-core/src/fused_norm_parity_tests.rs` |
 | Precompiled branch exists in the CUDA JIT loader | `jit_module.cpp` takes the precompiled blob at the `builder()` result and publishes it instead of compiling source |
-| Kernel ports are per-backend | `kernel_port.h` resolves a `CustomKernelFunction` per backend and treats a null entry as a first-class absent port |
+| Kernel ports are per-backend | `kernel_port.h` resolves a `CustomKernelFunction` per backend and treats a null entry directly as an absent port |
 | CUDA Graph ordering is backend-owned | `device.cpp` maintains captured-child-graph barriers (issue #2462) |
 | Evidence revisions are real | mlxcel `d771735d` is an ancestor of `main`; the MLX pin `7ca40033` is the `GIT_TAG` in `src/lib/mlxcelverse/CMakeLists.txt` |
 | External links resolve | All 12 GitHub and documentation URLs returned HTTP 200 at review time |

@@ -618,6 +618,12 @@ fn zeros(shape: &[i32]) -> UniquePtr<MlxArray> {
     mlxcel_core::from_slice_f32(&vec![0.0; n as usize], shape)
 }
 
+/// A packed quantized weight: `uint32`, as MLX packs it and the plane
+/// loader requires (issue #4119).
+fn packed(shape: &[i32]) -> UniquePtr<MlxArray> {
+    mlxcel_core::zeros(shape, mlxcel_core::dtype::UINT32)
+}
+
 fn identity(dim: i32) -> UniquePtr<MlxArray> {
     let mut data = vec![0.0f32; (dim * dim) as usize];
     for i in 0..dim {
@@ -1161,7 +1167,7 @@ fn a_quantized_projection_skips_the_packed_input_width_but_not_the_output_width(
     // `UnifiedLinear` reconciles the quantization layout itself. Shapes here
     // follow the 4-bit affine packing (8 values per u32).
     let mut weights = WeightMap::new();
-    weights.insert("q.weight".into(), zeros(&[24, 1]));
+    weights.insert("q.weight".into(), packed(&[24, 1]));
     weights.insert("q.scales".into(), ones(&[24, 1]));
     weights.insert("q.biases".into(), zeros(&[24, 1]));
 
@@ -1179,7 +1185,7 @@ fn a_quantized_projection_skips_the_packed_input_width_but_not_the_output_width(
     // `std::terminate` rather than a load error.
     for rows in [32, 16] {
         let mut weights = WeightMap::new();
-        weights.insert("q.weight".into(), zeros(&[rows, 1]));
+        weights.insert("q.weight".into(), packed(&[rows, 1]));
         weights.insert("q.scales".into(), ones(&[rows, 1]));
         weights.insert("q.biases".into(), zeros(&[rows, 1]));
 
@@ -1193,7 +1199,7 @@ fn a_quantized_projection_skips_the_packed_input_width_but_not_the_output_width(
     // A quantized projection's bias is a plain 1-D vector, so it is checked on
     // the packed path too.
     let mut weights = WeightMap::new();
-    weights.insert("q.weight".into(), zeros(&[24, 1]));
+    weights.insert("q.weight".into(), packed(&[24, 1]));
     weights.insert("q.scales".into(), ones(&[24, 1]));
     weights.insert("q.biases".into(), zeros(&[24, 1]));
     weights.insert("q.bias".into(), zeros(&[25]));

@@ -114,7 +114,9 @@ impl ProcessorConfig {
             let config_path = dir.join("config.json");
             if config_path.is_file()
                 && let Ok(s) = std::fs::read_to_string(&config_path)
-                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&s)
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(
+                    &crate::models::sanitize_config_json(&s),
+                )
                 && let Some(sz) = v.get("image_size").and_then(|x| x.as_u64())
             {
                 cfg.image_size = sz as usize;

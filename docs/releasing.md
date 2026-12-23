@@ -11,11 +11,11 @@ Maintainer checklist for cutting a release from `lablup/mlxcel`. Releases are ta
 
 All of these land in one `chore(release): prepare vX.Y.Z` commit on `main`.
 
-1. Bump the versions with `make bump-version VERSION=X.Y.Z`. It sets the root `mlxcel` crate, every version-tracking workspace crate (`mlxcel-core`, `mlxcel-mlx-pin`, `mlxcel-surgery`, `mlxcel-xla`) and the Helm chart's `version` and `appVersion`, then syncs `Cargo.lock`. `make verify-versions` checks the result.
+1. Bump the versions with `make bump-version VERSION=X.Y.Z`. It sets the root `mlxcel` crate, every version-tracking workspace crate (`mlxcel-core`, `mlxcel-mlx-pin`, `mlxcel-model-spec`, `mlxcel-surgery`, `mlxcel-xla`) and the Helm chart's `version` and `appVersion`, then syncs `Cargo.lock`. `make verify-versions` checks the result.
 2. Regenerate the recipes registry with a release build: `make recipes-registry` on macOS, `make recipes-registry RELEASE_FEATURES=cuda` on Linux (about 23 minutes on GB10). It writes `recipes/registry/<version>.json` from `mlxcel arch --json` and repoints `recipes/registry/CURRENT`. Compare the family list with the previous snapshot; a family that disappears needs an explanation.
 3. Add the `## [vX.Y.Z] - YYYY-MM-DD` section to `CHANGELOG.md` above the previous release, and its compare link (`[vX.Y.Z]: https://github.com/lablup/mlxcel/compare/<previous>...vX.Y.Z`) above the previous link at the bottom. Every Known Issues entry cites an open issue.
 4. Update the release pointers. Grep the tree for the previous tag and the previous minor line rather than trusting this list:
-   - `README.md`: the "current `main` branch is vX.Y.Z plus" line and the highlights list under it.
+   - [Current main highlights](../CHANGELOG.md#current-main-highlights): update the version and the highlights for the new release.
    - `CITATION.cff`: `version` and `date-released`.
    - `.github/ISSUE_TEMPLATE/bug_report.yml`: the version placeholder.
    - `docs/distributed.md` and `src/distributed/cluster_handshake.rs`: the note that the previous and new release cannot share a cluster.
@@ -30,4 +30,4 @@ All of these land in one `chore(release): prepare vX.Y.Z` commit on `main`.
 
 ## Publishing
 
-`.github/workflows/release.yml` runs when the release is published, not when the tag is pushed. Publishing the draft starts the macOS, Linux CUDA and Windows CUDA builds, attaches their archives (the macOS archive includes `mlx.metallib`, and the build fails if it is missing), generates the SBOM, and publishes the container images and the Helm chart. A run can also be started with `workflow_dispatch`; leaving `release_tag` empty builds without uploading.
+`.github/workflows/release.yml` runs when the release is published, not when the tag is pushed. Publishing the draft starts the macOS, Linux CUDA (`x86_64` and `aarch64`) and Linux ROCm (`x86_64`) builds, attaches their archives (the macOS archive includes `mlx.metallib`, and the build fails if it is missing), generates the SBOM, and publishes the container images and the Helm chart. A run can also be started with `workflow_dispatch`; leaving `release_tag` empty builds without uploading, and Windows CUDA/ROCm builds run only via `workflow_dispatch` with `windows: true` or `targets: windows`.

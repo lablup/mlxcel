@@ -76,6 +76,11 @@ fn load_unsupported<T>() -> Result<T> {
 /// `tokenizer.json`. This merges the crate's config ids, as the declared set,
 /// with [`crate::loading::read_eos_token_ids`], the same merge the LLaVA loader
 /// applies to its `text_config` ids, so both backends stop on the same tokens.
+/// That read also carries the family's chat turn-end tokens from the shared
+/// stop table (`mlxcel_model_spec::stop_tokens`, #4190), resolved through the
+/// checkpoint's tokenizer. The OpenXLA session cannot reach the MLX
+/// `eos_token_ids` overrides, and tokens without a reference id come only from
+/// this read.
 pub(crate) fn xla_stop_token_ids(model_path: &Path) -> Vec<i32> {
     crate::loading::merged_eos_token_ids(mlxcel_xla::config_eos_token_ids(model_path), model_path)
 }

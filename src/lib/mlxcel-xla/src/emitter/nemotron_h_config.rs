@@ -8,6 +8,8 @@ use super::config::{
     QuantConfig, RopeScaling, SSM_DEFAULT_CHUNK_SIZE, SharedExpertConfig, SsmConfig, SsmKind,
     WeightScheme, check_layer_count,
 };
+use super::config_bounds::check_attention_dims;
+use super::moe_families::check_counts;
 use super::recurrent_config::json_f32;
 use serde_json::Value;
 
@@ -109,13 +111,7 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
         "attention_head_dim",
         Some(uint("head_dim", Some(hidden / n_q))?),
     )?;
-    if head_dim == 0
-        || !n_q.is_multiple_of(n_kv)
-        || n_q.checked_mul(head_dim).is_none()
-        || n_kv.checked_mul(head_dim).is_none()
-    {
-        return Err("nemotron_h invalid attention dimensions".into());
-    }
+    check_attention_dims("nemotron_h", n_q, n_kv, head_dim)?;
     let n_heads = uint("mamba_num_heads", None)?;
     let ssm_head_dim = uint("mamba_head_dim", None)?;
     let n_groups = uint("n_groups", Some(1))?;
@@ -160,11 +156,7 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
         let intermediate = uint("moe_intermediate_size", Some(inter))?;
         let n_group = uint("n_group", Some(1))?;
         let topk_group = uint("topk_group", Some(n_group))?;
-        if n_experts == 0 || top_k == 0 || top_k > n_experts || intermediate == 0 {
-            return Err(format!(
-                "nemotron_h MoE requires positive expert dimensions with num_experts_per_tok <= n_routed_experts; got experts={n_experts}, top_k={top_k}, intermediate={intermediate}"
-            ));
-        }
+        check_counts("nemotron_h", n_experts, top_k, intermediate)?;
         if n_group == 0 || !n_experts.is_multiple_of(n_group) {
             return Err(format!(
                 "nemotron_h MoE n_routed_experts={n_experts} must be divisible by positive n_group={n_group}"
@@ -228,6 +220,9 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
             first_k_dense: 0,
             layer_mask: Some(moe_layer_mask),
             weight_prefix: "mixer",
+            names: crate::emitter::moe_families::MoeTensorNames::SWITCH_MLP,
+            expert_bias: false,
+            parallel_dense: false,
         })
     } else {
         None
@@ -271,6 +266,193 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
         dense_mlp_activation: DenseMlpActivation::Relu2,
         norm_style: NormStyle::Plain,
         weight_scheme: WeightScheme::NemotronH,
+        moe,
+        ssm: Some(ssm),
+        layer_mixers,
+        quantization,
+        ..Config::llama_3_2_1b()
+    })
+}
+
+/// GraniteMoeHybrid (`granitemoehybrid`, issue #4200) on the Nemotron-H hybrid
+/// layer loop: `layer_types` picks a Mamba2 mixer
+/// ([`mlxcel_model_spec::hybrid_layers::granite_hybrid_mamba_layers`]) or
+/// attention, NoPE when `position_embedding_type` is `nope`, for every layer,
+/// and every layer then runs a dense SwiGLU (`num_local_experts` 0) or the
+/// GraniteMoE-routed bank plus its fused `shared_mlp`
+/// ([`moe_families_hybrid::granite_hybrid_moe`](super::moe_families_hybrid)).
+/// Both residual branches are scaled by `residual_multiplier`, the embeddings
+/// by `embedding_multiplier` and the logits divided by `logits_scaling`; the
+/// attention scale is `attention_multiplier`.
+pub(super) fn granite_hybrid_from_json(
+    v: &Value,
+    quantization: Option<QuantConfig>,
+) -> Result<Config, String> {
+    let get = |key: &str| v.get(key).filter(|value| !value.is_null());
+    let uint = |key: &str, default: Option<usize>| -> Result<usize, String> {
+        match get(key) {
+            Some(x) => x
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| format!("granitemoehybrid `{key}` must be a non-negative integer")),
+            None => default.ok_or_else(|| format!("granitemoehybrid missing `{key}`")),
+        }
+    };
+    let boolean = |key: &str, default: bool| -> Result<bool, String> {
+        get(key).map_or(Ok(default), |x| {
+            x.as_bool()
+                .ok_or_else(|| format!("granitemoehybrid `{key}` must be a boolean"))
+        })
+    };
+    let number = |key: &str| -> Result<f32, String> {
+        get(key)
+            .ok_or_else(|| format!("granitemoehybrid missing `{key}`"))
+            .and_then(|x| json_f32(x, key))
+    };
+    for (key, expected) in [
+        ("normalization_function", "rmsnorm"),
+        ("hidden_act", "silu"),
+    ] {
+        if let Some(value) = get(key)
+            && value.as_str() != Some(expected)
+        {
+            return Err(format!(
+                "granitemoehybrid `{key}` must be {expected}, got {value}"
+            ));
+        }
+    }
+    if get("rope_scaling").is_some() {
+        return Err("granitemoehybrid rope_scaling is not supported (plain RoPE or NoPE)".into());
+    }
+    let mamba = mlxcel_model_spec::hybrid_layers::granite_hybrid_mamba_layers(v)?;
+    let n_layers = check_layer_count(mamba.len())?;
+    if n_layers == 0 || uint("num_hidden_layers", Some(n_layers))? != n_layers {
+        return Err(format!(
+            "granitemoehybrid layer_types has {n_layers} entries, which must be positive and \
+             match num_hidden_layers"
+        ));
+    }
+    let hidden = uint("hidden_size", None)?;
+    let vocab = uint("vocab_size", None)?;
+    let n_q = uint("num_attention_heads", None)?;
+    let n_kv = uint("num_key_value_heads", Some(n_q))?;
+    for (name, x) in [
+        ("hidden_size", hidden),
+        ("vocab_size", vocab),
+        ("num_attention_heads", n_q),
+        ("num_key_value_heads", n_kv),
+    ] {
+        if x == 0 {
+            return Err(format!("granitemoehybrid `{name}` must be positive"));
+        }
+    }
+    if !hidden.is_multiple_of(n_q) {
+        return Err(format!(
+            "granitemoehybrid hidden_size {hidden} must be a multiple of num_attention_heads {n_q}"
+        ));
+    }
+    check_attention_dims("granitemoehybrid", n_q, n_kv, hidden / n_q)?;
+    let moe = super::moe_families_hybrid::granite_hybrid_moe(v)?;
+    // A dense config runs the `shared_mlp` (split into `mlp` by the MLX
+    // sanitize) at `shared_intermediate_size`.
+    let inter = match uint("shared_intermediate_size", Some(0))? {
+        0 => uint("intermediate_size", None)?,
+        width => width,
+    };
+    if inter == 0 {
+        return Err("granitemoehybrid feed-forward width must be positive".into());
+    }
+    let n_heads = uint("mamba_n_heads", Some(128))?;
+    let ssm_head_dim = uint("mamba_d_head", Some(64))?;
+    let n_groups = uint("mamba_n_groups", Some(1))?;
+    let state_size = uint("mamba_d_state", Some(128))?;
+    if n_groups == 0 {
+        return Err("granitemoehybrid mamba_n_groups must be positive".into());
+    }
+    let d_inner = n_heads
+        .checked_mul(ssm_head_dim)
+        .ok_or("granitemoehybrid d_inner overflow")?;
+    let conv_dim = n_groups
+        .checked_mul(state_size)
+        .and_then(|n| n.checked_mul(2))
+        .and_then(|n| n.checked_add(d_inner))
+        .ok_or("granitemoehybrid conv_dim overflow")?;
+    let eps = number("rms_norm_eps")?;
+    let time_step_limit = match get("time_step_limit") {
+        // The transformers default (no clamp), not the mlx-lm `ssm_update` one.
+        None => mlxcel_model_spec::hybrid_layers::GRANITE_HYBRID_HF_TIME_STEP_LIMIT,
+        Some(Value::Array(pair)) if pair.len() == 2 => (
+            json_f32(&pair[0], "time_step_limit[0]")?,
+            json_f32(&pair[1], "time_step_limit[1]")?,
+        ),
+        _ => return Err("granitemoehybrid time_step_limit must be a pair".into()),
+    };
+    let ssm = SsmConfig {
+        kind: SsmKind::Mamba2,
+        n_heads,
+        head_dim: ssm_head_dim,
+        state_size,
+        n_groups,
+        conv_kernel: uint("mamba_d_conv", Some(4))?,
+        conv_dim,
+        use_conv_bias: boolean("mamba_conv_bias", true)?,
+        use_bias: boolean("mamba_proj_bias", false)?,
+        time_step_limit,
+        norm_eps: eps,
+        // The gated RMSNorm normalizes all of d_inner at once.
+        norm_group_size: d_inner,
+        chunk_size: SSM_DEFAULT_CHUNK_SIZE,
+    };
+    ssm.validate()?;
+    let nope = match get("position_embedding_type") {
+        None => false,
+        Some(kind) => match kind.as_str() {
+            Some("nope") => true,
+            Some("rope") => false,
+            _ => {
+                return Err(format!(
+                    "granitemoehybrid position_embedding_type {kind} is not rope or nope"
+                ));
+            }
+        },
+    };
+    let attention_bias = boolean("attention_bias", false)?;
+    let layer_mixers = mamba
+        .iter()
+        .map(|&m| {
+            if m {
+                MixerKind::Mamba2
+            } else {
+                MixerKind::Attention
+            }
+        })
+        .collect();
+    Ok(Config {
+        hidden,
+        inter,
+        vocab,
+        n_layers,
+        n_q,
+        n_kv,
+        head_dim: hidden / n_q,
+        eps,
+        rope_theta: get("rope_theta").map_or(Ok(10000.0), |x| json_f32(x, "rope_theta"))? as f64,
+        rope: RopeScaling::Plain,
+        use_rope_layers: nope.then(|| vec![false; n_layers]),
+        tie_word_embeddings: boolean("tie_word_embeddings", true)?,
+        qkv_bias: attention_bias,
+        attn_o_bias: attention_bias,
+        mlp_bias: boolean("mlp_bias", false)?,
+        attention_multiplier: Some(
+            get("attention_multiplier")
+                .and_then(Value::as_f64)
+                .ok_or("granitemoehybrid `attention_multiplier` must be a number")?,
+        ),
+        embedding_multiplier: Some(number("embedding_multiplier")?),
+        residual_multiplier: Some(number("residual_multiplier")?),
+        logit_div: Some(number("logits_scaling")?),
+        norm_style: NormStyle::Plain,
+        weight_scheme: WeightScheme::GraniteMoeHybrid,
         moe,
         ssm: Some(ssm),
         layer_mixers,

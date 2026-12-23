@@ -1,7 +1,9 @@
-# PR #3539: Record the Llama SDPA fixture and the Qwen3 cold/warm cache case
+# Technical Report: PR #3539 - Record the Llama SDPA fixture and the Qwen3 cold/warm cache case
 
 **Date**: 2026-11-29
 **Status**: PR open, draft (closes #2174 and #2175). Docs only. Nothing was re-run or rebuilt; every figure is the reporter's
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

@@ -1,4 +1,4 @@
-# PR #2624: Widen ROCm gather QMV output offsets to 64 bits
+# Technical Report: PR #2624 - Widen ROCm gather QMV output offsets to 64 bits
 
 **Date**: 2026-10-26
 **Status**: Completed

@@ -56,7 +56,7 @@ use mlxcel_core::generation_policy::{
     initial_token_history, merged_eos_token_ids, seed_rng_if_needed,
 };
 use mlxcel_core::lang_analyzer::LangBiasConfig;
-use mlxcel_core::sampling::{TokenBiasMap, sample_token_optimized};
+use mlxcel_core::sampling::{TokenBiasMap, sample_token_optimized_at};
 use mlxcel_core::sampling_token_bias::compose_token_bias;
 
 use mlxcel::cli::speculative_args::resolve_draft_block_size_for_target;
@@ -526,6 +526,11 @@ fn print_kv_cache_mode_banner(
             };
             println!("KV cache mode: int8 ({codec}){kv_cache_mode_suffix}");
         }
+        KVCacheMode::Q4 => {
+            println!(
+                "KV cache mode: q4 (4-bit K/V, group 32, global layers only){kv_cache_mode_suffix}"
+            );
+        }
         KVCacheMode::Turbo4Asym => {
             println!(
                 "KV cache mode: fp16+turbo4 (asymmetric Fp16-K + Turbo4-V, ~26% KV savings){kv_cache_mode_suffix}"
@@ -678,6 +683,8 @@ fn generate_pipeline_text(
     let mut token_history =
         initial_token_history(prompt_tokens, sampling_config.needs_token_history());
     let decode_start = Instant::now();
+    // The absolute position of the next draw, which keys a seeded row (#4135).
+    let mut position = prompt_tokens.len();
 
     let generated_tokens = collect_tokens_until_eos(max_tokens, &eos_token_ids, |previous| {
         if let Some(previous) = previous {
@@ -699,7 +706,8 @@ fn generate_pipeline_text(
             .as_ref()
             .ok_or_else(|| anyhow!("Pipeline worker loop returned no logits"))?;
         let (token_arr, _processed_logits) =
-            sample_token_optimized(logits, sampling_config, &token_history);
+            sample_token_optimized_at(logits, sampling_config, &token_history, position);
+        position += 1;
         mlxcel_core::eval(&token_arr);
         Ok(mlxcel_core::item_i32(&token_arr))
     })?;
@@ -795,21 +803,53 @@ pub(super) fn validate_muse_glimmer_cli_unsupported_options(
         args.model.adapter.is_none(),
         "Muse Glimmer VLM does not support LoRA/adapters; remove --adapter"
     );
+    // Offline drafting on Muse Glimmer is a DFlash2 drafter on the DFlash
+    // round loop (issue #4133); the Muse Glimmer assistant runs through
+    // mlxcel-server only.
+    match &args.model.draft_model {
+        None => ensure!(
+            args.speculative.draft_kind.is_none() && args.speculative.draft_block_size.is_none(),
+            "Muse Glimmer takes --draft-kind and --draft-block-size only together with \
+             --draft-model pointing at a Muse Glimmer DFlash2 drafter (architectures \
+             DFlash2DraftModel); remove them or add the drafter"
+        ),
+        Some(draft_model) => {
+            ensure!(
+                mlxcel_core::drafter::raon_dflash2::RaonDFlash2Config::is_raon_dflash2_dir(
+                    draft_model
+                ),
+                "`mlxcel generate` drafts Muse Glimmer only with a DFlash2 drafter \
+                 (architectures DFlash2DraftModel, for example z-lab/Muse-Glimmer-30B-DFlash2 \
+                 or meta-models/Muse-Glimmer-1.5-30B-INT4-assistant); {} is not one. The Muse \
+                 Glimmer assistant runs through mlxcel-server",
+                draft_model.display()
+            );
+            ensure!(
+                args.speculative
+                    .draft_kind
+                    .as_deref()
+                    .is_none_or(|kind| kind.eq_ignore_ascii_case("dflash")),
+                "Muse Glimmer runs its DFlash2 drafter on the DFlash round loop only; pass \
+                 --draft-kind dflash or leave it unset"
+            );
+        }
+    }
+    // Glimmer 1.5 declares a video processor (issue #4131); 1.0 does not.
     ensure!(
-        args.model.draft_model.is_none()
-            && args.speculative.draft_kind.is_none()
-            && args.speculative.draft_block_size.is_none(),
-        "Muse Glimmer VLM does not support speculative decoding or DFlash; remove \
-         --draft-model, --draft-kind, and --draft-block-size"
+        args.generation.video.is_empty()
+            || mlxcel::models::model_has_native_video(
+                mlxcel::models::ModelType::MuseGlimmerVLM,
+                &args.model.model
+            ),
+        "this Muse Glimmer checkpoint declares no video processor (only Glimmer 1.5 takes \
+         video); use --image for static images"
     );
+    // `q4` stores the global layers as 4-bit and keeps the sliding
+    // layers FP16 (issue #4134); the other quantized modes are not wired.
     ensure!(
-        args.generation.video.is_empty(),
-        "Muse Glimmer VLM does not support video input yet; use --image for static images"
-    );
-    ensure!(
-        kv_cache_mode == KVCacheMode::Fp16,
+        matches!(kv_cache_mode, KVCacheMode::Fp16 | KVCacheMode::Q4),
         "Muse Glimmer VLM does not support INT8/Turbo KV cache modes because it owns \
-         mixed sliding/full caches; use fp16 KV cache mode"
+         mixed sliding/full caches; use --kv-cache-mode fp16 or q4"
     );
     ensure!(
         !cli_pipeline_requested(args),
@@ -1215,6 +1255,12 @@ fn cli_video_content_part_count(model_path: &Path, num_videos: usize) -> usize {
             | mlxcel::models::ModelType::Qwen4ExpVLM
             | mlxcel::models::ModelType::Glm5NextVLM,
         ) => num_videos,
+        // Glimmer 1.5 renders a `<|video|>` part per clip (issue #4131).
+        Ok(model_type @ mlxcel::models::ModelType::MuseGlimmerVLM)
+            if mlxcel::models::model_has_native_video(model_type, model_path) =>
+        {
+            num_videos
+        }
         _ => 0,
     }
 }
@@ -1378,9 +1424,8 @@ fn tokenize_prompt(
     // template that embeds <bos>), skip add_special_tokens to avoid double-BOS.
     // Matches mlx-lm generate.py behaviour; the rule lives on the tokenizer so
     // the server paths tokenize identically.
-    let add_special = !tokenizer.prompt_carries_bos(prompt);
     let prompt_token_ids = tokenizer
-        .encode(prompt, add_special)
+        .encode_prompt(prompt)
         .map_err(|e| anyhow::anyhow!("Tokenization failed: {}", e))?;
     Ok(prompt_token_ids.iter().map(|&x| x as i32).collect())
 }
@@ -3801,6 +3846,14 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
         )
         .map_err(|err| anyhow!("--reasoning-effort: {err}"))?;
         if print_banner && !banner_before_load {
+            // A per-layer family (Muse Glimmer, issue #4134) reports Q4 only
+            // on the layers that store it once it holds the table the engine
+            // injects at the first sequence; hand it the same uniform table
+            // now so the banner counts those layers.
+            if kv_cache_mode == KVCacheMode::Q4 {
+                let n_layers = LanguageModel::num_layers(&model);
+                LanguageModel::set_kv_cache_layer_modes(&model, vec![KVCacheMode::Q4; n_layers]);
+            }
             let storage_modes = LanguageModel::kv_cache_storage_modes(&model);
             print_kv_cache_mode_banner(
                 &args,

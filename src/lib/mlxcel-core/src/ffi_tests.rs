@@ -4959,7 +4959,7 @@ fn qmv_matches_qmm_across_bits_and_group_sizes() {
 /// Metal few-row dense products keep each row's single-row result.
 ///
 /// On GPU generations 13 and 14 the matmul overlay runs up to
-/// `kDenseGemvDefaultRows` rows through the GEMV kernel as a batch. The grid
+/// `kDenseGemvDefaultRows` (2) rows through the GEMV kernel as a batch. The grid
 /// depth, the row stride and the fixed matrix stride all have to be right for
 /// a row to land where it belongs, so every row is compared with the same row
 /// computed alone: contiguous activations, a strided slice of a wider
@@ -4990,7 +4990,7 @@ fn metal_few_row_dense_matmul_matches_single_rows() {
                         crate::hardware::get_hardware().silicon_gen,
                         crate::hardware::AppleSiliconGen::M1 | crate::hardware::AppleSiliconGen::M2
                     );
-                    if narrow_gpu && rows <= 6 {
+                    if narrow_gpu && rows <= 2 {
                         let equal = array_equal(&together, &alone, false);
                         eval(&equal);
                         assert!(item_bool(&equal), "rows={rows} n={n} k={k}");
@@ -5695,6 +5695,7 @@ fn bf16_vector_matmul_matches_f32_reference_across_gemv_layouts() {
 /// other rows in the batch (each is its own mma column), which the last check
 /// compares against eight rows. Nine rows is past the kernel and goes to
 /// cuBLAS, held to the same bound.
+#[cfg(feature = "cuda")]
 #[test]
 fn skinny_matmul_rows_match_f32_reference() {
     random_seed(3652);
@@ -5740,11 +5741,63 @@ fn skinny_matmul_rows_match_f32_reference() {
     }
 }
 
+/// Restores the `qmv_wide` switch a test turned off. The flag is process-wide
+/// and is read at eval time, so the guard must outlive every eval of the
+/// products it pins.
+struct QmvWideRestore {
+    previous: bool,
+}
+
+impl QmvWideRestore {
+    fn narrow() -> Self {
+        let previous = qmv_wide_enabled();
+        set_qmv_wide(false);
+        Self { previous }
+    }
+}
+
+impl Drop for QmvWideRestore {
+    fn drop(&mut self) {
+        set_qmv_wide(self.previous);
+    }
+}
+
+/// A row of a 3-row NVFP4 product has the bytes of the 1-row product, with
+/// mixed-magnitude activations that make the summation order visible.
+///
+/// On CUDA this is a property of the kernels (#3650: the single- and
+/// multi-row `fp_qmv` kernels walk K in the same order) and holds as shipped.
+///
+/// On Metal it holds only with `qmv_wide` off, so the test runs there under
+/// that switch. By default `dispatch_qmv` sends `M >= 2` nvfp4 products
+/// without a global scale to `qmv_wide` on every GPU generation while
+/// `M == 1` takes `qmv`, and the two reduce over K with different lane counts
+/// (issue #4109; measured on an M3 Ultra). No Metal path assumes the default
+/// state is row-identical: MTP's block-vs-chain contract is measured per
+/// model by the runtime probe in `models::speculative_exactness`, which
+/// retries with `qmv_wide` off and declines MTP if the logits still differ,
+/// and batched decode is not batch-invariant on any backend
+/// (docs/CONTINUOUS_BATCHING.md). The narrow state is what that retry and
+/// `row_invariant::linear_whole_block` (with `MLXCEL_QMV_WIDE=0`) rely on,
+/// and this test pins it for nvfp4. ROCm and the CPU backend are unmeasured
+/// and skip.
 #[test]
 fn nvfp4_vector_and_multi_row_paths_sum_rows_identically() {
-    if !backend_runs_native_nvfp4("nvfp4_vector_and_multi_row_paths_sum_rows_identically") {
-        return;
-    }
+    use crate::hardware::{GpuBackendKind, gpu_backend_kind};
+    let backend = gpu_backend_kind();
+    let _narrow = match backend {
+        GpuBackendKind::Cuda => None,
+        GpuBackendKind::Metal => Some(QmvWideRestore::narrow()),
+        _ => {
+            eprintln!(
+                "skipping nvfp4_vector_and_multi_row_paths_sum_rows_identically: row \
+                 bit-identity of NVFP4 products is measured only on CUDA and on Metal with \
+                 qmv_wide off, not on the {} backend (issue #4109)",
+                backend.display_name()
+            );
+            return;
+        }
+    };
     random_seed(3650);
     let (group_size, bits, mode) = (16, 4, "nvfp4");
     let n = 512;

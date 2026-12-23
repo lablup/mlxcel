@@ -351,6 +351,11 @@ pub(crate) fn route_inventory(config: &crate::server::ServerConfig) -> Vec<Route
             get(routes::retrieve_response).delete(routes::delete_response),
         ),
         reg(
+            "/v1/responses/{id}/input_items",
+            Method::GET,
+            get(routes::response_input_items),
+        ),
+        reg(
             "/v1/responses/{id}/cancel",
             Method::POST,
             post(routes::cancel_response),

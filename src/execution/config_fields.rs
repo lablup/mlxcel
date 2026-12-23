@@ -102,7 +102,11 @@ pub(crate) fn nested_text_config(config: &Value) -> Option<&Value> {
 /// configs carry `time_step_limit: [0.0, Infinity]`), so the text is sanitized
 /// the way the model loaders sanitize it (#2445).
 pub(crate) fn read_config(model_dir: &Path) -> Option<Value> {
-    let text = std::fs::read_to_string(model_dir.join("config.json")).ok()?;
+    let text = mlxcel_core::weights::read_regular_file_bounded(
+        &model_dir.join("config.json"),
+        mlxcel_core::weights::MAX_CONFIG_JSON_BYTES,
+    )
+    .ok()?;
     serde_json::from_str(&crate::models::sanitize_config_json(&text)).ok()
 }
 
@@ -115,8 +119,8 @@ pub(crate) const LINEAR_STATE_DTYPE_KEY: &str = "linear_state_dtype";
 
 /// [`read_config`] for code that sizes per-layer state. A checkpoint whose
 /// loop is declared outside `config.json` comes back with one decoder layer
-/// per visit (#3938), and one that declares no dtype with its weights' dtype
-/// when the family's sizing depends on it (#3895).
+/// per visit (#3938), and a GLM-5 Next checkpoint gets its activation dtype
+/// from the weights' headers when the family's sizing depends on it (#3953).
 ///
 /// Used by: `execution::kv_arch`, `execution::memory_estimate`,
 /// `execution::quant_advisor`, `server::prompt_cache::snapshot_sizing`.

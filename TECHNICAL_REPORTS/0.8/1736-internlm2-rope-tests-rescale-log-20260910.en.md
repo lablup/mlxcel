@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-10
 **Author**: mlxcel maintainers
-**Reviewer**: implementation review cycle
 **Status**: Completed (module tests, clippy and fmt green; two real-checkpoint runs on `mlx-community/internlm2_5-7b-chat-4bit`; no corrected long-context reference exists for this family, so the rotation itself stays unverified)
 **Languages**: Rust
 **Risk Level**: Low (no arithmetic changed; the single hot-path edit is a level check guarding a debug-only diagnostic)

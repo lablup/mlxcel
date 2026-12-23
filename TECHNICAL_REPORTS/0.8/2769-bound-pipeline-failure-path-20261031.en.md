@@ -1,4 +1,4 @@
-# PR #2769: Bound the remote pipeline failure path and stage state
+# Technical Report: PR #2769 - Bound the remote pipeline failure path and stage state
 
 **Date**: 2026-10-31 (written before merge; the PR is open as a draft)
 **Status**: Implementation complete at 8993404e on top of base bebdd62c (behavior identical to main 5c8ef80a). The local gate in the PR body passed on GB10 (spark-102). At the time of writing a second local gate was running in the worktree and hosted CI was partly pending (`2-host logical`, `cargo-clippy`, `CPU-only link`, `OpenXLA feature compile`, `python tooling tests`, `WebUI bundle`, `WebUI installed artifact`)

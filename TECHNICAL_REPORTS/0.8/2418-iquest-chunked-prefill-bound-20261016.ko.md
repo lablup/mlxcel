@@ -1,7 +1,8 @@
-# PR #2418: iquestloop chunked prefill 허용 범위를 측정된 bf16 노이즈로 제한
+# 기술 보고서: PR #2418 - iquestloop chunked prefill 허용 범위를 측정된 bf16 노이즈로 제한
 
 **작성일**: 2026-10-16
 **상태**: 실제 40B 체크포인트로 CUDA(GB10)에서 구현 및 검증 완료. 전체 `make verify-test-cuda` 워크스페이스 게이트와 Metal은 실행하지 않음
+**언어**: Rust
 **위험도**: 낮음 (테스트 코드와 doc comment만 변경. 프로덕션 변경 없음)
 
 ## 요약

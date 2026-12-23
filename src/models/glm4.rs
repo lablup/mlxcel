@@ -68,11 +68,15 @@ pub struct Quantization {
 }
 
 fn default_attention_bias() -> bool {
-    true
+    mlxcel_model_spec::dense_family::GLM4_ATTENTION_BIAS_DEFAULT
 }
 
 fn default_rope_traditional() -> bool {
-    true
+    // GLM-4 rotates adjacent dimension pairs; the layout is a shared family
+    // fact the OpenXLA emitter reads too (#4194).
+    mlxcel_model_spec::dense_family::GLM4
+        .rope_layout
+        .mlx_traditional()
 }
 
 fn default_max_position_embeddings() -> usize {
@@ -331,11 +335,11 @@ impl TransformerBlock {
         let attn_out = self.post_self_attn_layernorm.forward(&attn_out);
         let h = mlxcel_core::add(x, &attn_out);
 
-        // Post-attention norm
-        let h = self.post_attention_layernorm.forward(&h);
-
-        // MLP
-        let mlp_out = self.mlp.forward(&h);
+        // `post_attention_layernorm` normalizes the MLP input only: the
+        // residual stays the un-normed `h`, as in transformers' Glm4DecoderLayer
+        // and mlx-lm's glm4.py.
+        let mlp_in = self.post_attention_layernorm.forward(&h);
+        let mlp_out = self.mlp.forward(&mlp_in);
         let mlp_out = self.post_mlp_layernorm.forward(&mlp_out);
         mlxcel_core::add(&h, &mlp_out)
     }
@@ -367,8 +371,8 @@ impl TransformerBlock {
         let attn = self.self_attn.o_proj.forward(&attn);
         let attn = self.post_self_attn_layernorm.forward(&attn);
         let h = mlxcel_core::add(x, &attn);
-        let h = self.post_attention_layernorm.forward(&h);
-        let mlp = self.mlp.forward(&h);
+        let mlp_in = self.post_attention_layernorm.forward(&h);
+        let mlp = self.mlp.forward(&mlp_in);
         let mlp = self.post_mlp_layernorm.forward(&mlp);
         mlxcel_core::add(&h, &mlp)
     }
@@ -488,6 +492,7 @@ impl Glm4Model {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
@@ -580,8 +585,9 @@ impl LanguageModel for Glm4Model {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        // GLM4 EOS tokens
-        vec![2, 151329, 151336, 151338] // </s>, <|endoftext|>, <|user|>, <|observation|>
+        // </s>, <|endoftext|>, <|user|>, <|observation|>, from the shared stop
+        // table (#4194).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("glm4")
     }
 
     fn forward_batched(

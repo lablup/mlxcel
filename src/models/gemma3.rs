@@ -1078,6 +1078,22 @@ fn sliding_prefill_plans_native<C: SlidingLayerCache>(
     window_sdpa::plan(&shape, window, WindowSdpaExtras::default()).is_native()
 }
 
+/// The Gemma 3 embedding scale, `sqrt(hidden_size)` rounded to bfloat16
+/// (nearest, ties to even).
+///
+/// Upstream computes `hidden_size ** 0.5` once in bfloat16 and uses it on both
+/// sides: the decoder multiplies every embedding by it and the image merge
+/// divides by it (`mlx_vlm/models/gemma3/language.py`). Rounding it once to a
+/// bf16-grid constant keeps the division an exact inverse of the multiply; a
+/// separately rounded reciprocal does not invert it (f16 at hidden 2560:
+/// 0.99974, bf16: 0.99866), and f32 runs would not round at all.
+pub(crate) fn embedding_scale(hidden_size: usize) -> f32 {
+    let x = (hidden_size as f32).sqrt();
+    let bits = x.to_bits();
+    let rounded = bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) & 0xffff_0000;
+    f32::from_bits(rounded)
+}
+
 /// The sliding-layer mask of a text-only prefill of `seq_len` rows after
 /// `sliding_live_len` live keys, or `None` when the attention kernels derive
 /// it themselves. Global layers never take a mask on this path: a plain
@@ -1187,7 +1203,7 @@ impl Gemma3Model {
     /// Used by: VisionModule for merging vision and text embeddings
     pub fn get_embed_tokens(&self, input_ids: &MlxArray) -> UniquePtr<MlxArray> {
         let h = self.embed_tokens.forward(input_ids);
-        let scale = (self.hidden_size as f32).sqrt();
+        let scale = embedding_scale(self.hidden_size);
         mlxcel_core::multiply_scalar(&h, scale)
     }
 
@@ -1251,7 +1267,7 @@ impl Gemma3Model {
             self.embed_tokens.forward(input_ids)
         };
         // Gemma scaling: h *= sqrt(hidden_size)
-        let scale = (self.hidden_size as f32).sqrt();
+        let scale = embedding_scale(self.hidden_size);
         h = mlxcel_core::multiply_scalar(&h, scale);
 
         let n = self.layers.len();
@@ -1383,7 +1399,7 @@ impl Gemma3Model {
         batch_caches: &mut [R],
     ) -> UniquePtr<MlxArray> {
         let mut h = self.embed_tokens.forward(input_ids);
-        let scale = (self.hidden_size as f32).sqrt();
+        let scale = embedding_scale(self.hidden_size);
         h = mlxcel_core::multiply_scalar(&h, scale);
 
         let n = self.layers.len();
@@ -1408,6 +1424,7 @@ impl Gemma3Model {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
@@ -1570,7 +1587,7 @@ impl Gemma3StageModel {
                 "stage does not host embeddings; hidden-state input required".to_string()
             })?
             .forward(input_ids);
-        hidden = mlxcel_core::multiply_scalar(&hidden, (self.hidden_size as f32).sqrt());
+        hidden = mlxcel_core::multiply_scalar(&hidden, embedding_scale(self.hidden_size));
         self.execute_hidden(hidden, caches, last_pos)
     }
 
@@ -2178,7 +2195,8 @@ impl mlxcel_core::generate::LanguageModel for Gemma3Wrapper {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        vec![0, 1, 106] // Gemma3: <pad> (0), <eos> (1), <end_of_turn> (106)
+        // The family stop table lives in the shared spec crate (#4190).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("gemma3")
     }
 }
 

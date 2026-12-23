@@ -57,7 +57,7 @@
 
 use std::collections::HashSet;
 
-use super::super::deepseek_v4::DSML_BLOCK_OPEN;
+use super::super::deepseek_v4::DSML_BLOCKS;
 use super::super::formats::{
     QWEN3_CODER_MAX_CALLS, decide_qwen_name, match_qwen_name, qwen_nameless_run,
 };
@@ -84,6 +84,9 @@ pub(super) enum BareFamily {
     /// MiniMax M2 claims the reply (#3973): bare blocks are text, and a
     /// bare `<invoke name=` is a call.
     MinimaxM2,
+    /// MiniCPM5 claims the reply: BOTH are text, and a bare
+    /// `<function name="...">` is a call suppressed through `</function>`.
+    MiniCPM5,
 }
 
 impl From<FunctionFamily> for BareFamily {
@@ -119,7 +122,9 @@ pub(super) fn classify_marker(marker: &str, action: DelimiterAction) -> Option<B
         DelimiterAction::EnterToolCall if marker == super::granite::TOOL_CALL_LIST => {
             Some(BareMarker::GraniteList)
         }
-        DelimiterAction::EnterToolCall if marker == DSML_BLOCK_OPEN => Some(BareMarker::Dsml),
+        DelimiterAction::EnterToolCall if DSML_BLOCKS.iter().any(|(open, _)| *open == marker) => {
+            Some(BareMarker::Dsml)
+        }
         DelimiterAction::EnterToolCall if LATER_FAMILY_OPENERS.contains(&marker) => None,
         DelimiterAction::EnterToolCall
         | DelimiterAction::EnterInklingInvoke
@@ -252,7 +257,7 @@ impl StreamFilter {
             && !self.bare_capped
             && !matches!(
                 self.bare_family,
-                Some(BareFamily::Foreign | BareFamily::MinimaxM2)
+                Some(BareFamily::Foreign | BareFamily::MinimaxM2 | BareFamily::MiniCPM5)
             )
             && self.state == FilterState::Content
             && !self.harmony_active
@@ -273,7 +278,9 @@ impl StreamFilter {
             let pos = from + rel;
             let rest = &self.buffer[pos + FUNCTION_OPEN.len()..];
             let family = match self.bare_family {
-                Some(BareFamily::Foreign | BareFamily::MinimaxM2) => return None,
+                Some(BareFamily::Foreign | BareFamily::MinimaxM2 | BareFamily::MiniCPM5) => {
+                    return None;
+                }
                 Some(family) => family,
                 None => {
                     match decide_bare(rest, end_of_stream, |name| self.tool_names.declares(name)) {
@@ -295,7 +302,7 @@ impl StreamFilter {
                     Some((DelimiterAction::EnterBareCapped, FUNCTION_OPEN.len()))
                 }
                 BareFamily::Qwen3Coder => qwen_opener(rest, end_of_stream),
-                BareFamily::Foreign | BareFamily::MinimaxM2 => None,
+                BareFamily::Foreign | BareFamily::MinimaxM2 | BareFamily::MiniCPM5 => None,
             };
             return Some(match decided {
                 Some((action, len)) => BareOpener::Delimiter(pos, len, action),

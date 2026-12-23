@@ -1,11 +1,8 @@
 # Technical Report: PR #2181 - Key ROCm Custom-Kernel JIT Modules by Their Generated Source
 
 **Date**: 2026-10-07
-
 **Status**: Implemented and verified on the gfx1151 host; head `b11b4cc5` (up to date with origin/main `b7116d1d` at verification), PR open, pending merge. Closes #2149 (part of #1801).
-
 **Languages**: C++ (the ROCm overlay's `custom_kernel.cpp`, the cxx bridge, comments in `turbo/paged_attention*.cpp`), Rust (mlxcel-core FFI wrapper, `tests/rocm_custom_kernel_jit_key.rs`), Python (`scripts/ci/check_kernel_dtype_keys.py` docstring and comments), Markdown (`LOCAL_FIXES.md`, `docs/code-guidelines.md`)
-
 **Risk Level**: Low. The production change is one module-name expression in the ROCm overlay, copied from upstream CUDA. A call whose source never varied gets the same module as before under a longer key; a call whose source varied now compiles its own module instead of reusing the wrong one.
 
 ## Executive Summary

@@ -1,6 +1,6 @@
-# PR #2684: 모든 cluster frame을 connection별 AEAD로 보호
+# 기술 보고서: PR #2684 - 모든 cluster frame을 connection별 AEAD로 보호
 
-**날짜**: 2026-10-27
+**작성일**: 2026-10-27
 **상태**: 검증 완료, PR은 draft로 열려 있음 (merge 전에 PR branch에서 작성한 보고서)
 **언어**: Rust, Markdown
 **위험도**: 중간 (보안에 민감한 transport 코드, wire 호환성 깨짐: handshake `PROTOCOL_VERSION` 2에서 3으로, stage protocol tensor bytes의 JSON 인코딩 변경)

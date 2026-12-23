@@ -39,6 +39,31 @@ pub const fn is_float(dtype: i32) -> bool {
     matches!(dtype, FLOAT16 | BFLOAT16 | FLOAT32)
 }
 
+/// Lower-case MLX name of a dtype code, for error messages; `"unknown"` for a
+/// code outside the enum.
+///
+/// Used by: `QuantizedEmbedding::from_weights_with_mode`
+#[must_use]
+pub const fn name(dtype: i32) -> &'static str {
+    match dtype {
+        BOOL => "bool",
+        UINT8 => "uint8",
+        UINT16 => "uint16",
+        UINT32 => "uint32",
+        UINT64 => "uint64",
+        INT8 => "int8",
+        INT16 => "int16",
+        INT32 => "int32",
+        INT64 => "int64",
+        FLOAT16 => "float16",
+        FLOAT32 => "float32",
+        FLOAT64 => "float64",
+        BFLOAT16 => "bfloat16",
+        COMPLEX64 => "complex64",
+        _ => "unknown",
+    }
+}
+
 /// Bytes per element for an MLX dtype code, or `None` for unknown codes.
 pub fn size_bytes(dtype: i32) -> Option<usize> {
     match dtype {
@@ -47,5 +72,25 @@ pub fn size_bytes(dtype: i32) -> Option<usize> {
         UINT32 | INT32 | FLOAT32 => Some(4),
         UINT64 | INT64 | FLOAT64 | COMPLEX64 => Some(8),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn name_maps_known_codes() {
+        assert_eq!(name(BOOL), "bool");
+        assert_eq!(name(UINT32), "uint32");
+        assert_eq!(name(FLOAT32), "float32");
+        assert_eq!(name(BFLOAT16), "bfloat16");
+        assert_eq!(name(COMPLEX64), "complex64");
+    }
+
+    #[test]
+    fn name_returns_unknown_for_unmapped_code() {
+        assert_eq!(name(-1), "unknown");
+        assert_eq!(name(9999), "unknown");
     }
 }

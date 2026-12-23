@@ -540,6 +540,7 @@ impl Inner {
                             template_sig: bucket.template_sig.clone(),
                             mm_digest: bucket.mm_digest,
                             rope_regime: bucket.rope_regime,
+                            cache_salt_seed: bucket.cache_salt_seed,
                         },
                         session_key: bucket.session_key,
                         origin: entry.origin,
@@ -1004,12 +1005,16 @@ impl PromptCacheStore {
         // payloads — should they ever land in the same bucket — diverge on
         // every block hash and lookup-time block verification will reject
         // the cross-payload candidate.
+        // The chain is seeded with the key's `cache_salt` seed (ZERO when
+        // unsalted, issue #4106), so the stored hashes match only a lookup
+        // under the same salt.
         let entry = if guard.config.apc_enabled() {
-            let chain = BlockHashChain::compute(
+            let chain = BlockHashChain::compute_seeded(
                 &entry.tokens,
                 guard.config.apc.block_size,
                 guard.config.apc.hash,
                 key.mm_digest.as_bytes(),
+                key.apc_seed(),
             );
             entry.with_apc_block_hashes(chain.hashes)
         } else {
@@ -1442,6 +1447,7 @@ impl PromptCacheStore {
                             block_size,
                             hash_algo,
                             key.mm_digest.as_bytes(),
+                            key.apc_seed(),
                             winner.matched,
                         );
                         apc_whole_entry_prefix_len(
@@ -1451,6 +1457,7 @@ impl PromptCacheStore {
                             block_size,
                             hash_algo,
                             key.mm_digest.as_bytes(),
+                            key.apc_seed(),
                             winner.matched,
                             floored,
                         )

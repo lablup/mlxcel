@@ -1,8 +1,7 @@
-# 기술 리포트: PR #1776 - fix(models): size sliding masks from visible_len, not seq_len
+# 기술 보고서: PR #1776 - fix(models): size sliding masks from visible_len, not seq_len
 
-**날짜**: 2026-09-11
+**작성일**: 2026-09-11
 **작성자**: mlxcel maintainers
-**리뷰어**: 구현 리뷰 사이클(구현 리뷰, 보안·성능 리뷰)
 **상태**: 완료(exaone_moe는 체크포인트가 없어 단위 가드로만 검증)
 **언어**: Rust
 **위험도**: 낮음(복원이나 디코드로 버퍼가 늘어난 FP16 회전 캐시의 마스크 폭; 실체크포인트 출력 불변)

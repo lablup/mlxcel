@@ -1,6 +1,6 @@
 # 기술 보고서: PR #1150 - feat(server): donate a history-boundary snapshot during prefill
 
-**날짜**: 2026-08-14
+**작성일**: 2026-08-14
 **작성자**: Jeongkyu Shin
 **상태**: 완료
 **언어**: Rust
@@ -35,10 +35,10 @@ snapshot-only 계열에서 `PromptCacheStore::lookup_snapshot_prefix`가 유일�
 
 | 위험 | 영향 | 가능성 |
 |---|---|---|
-| 13개 계열이 멀티턴 캐시에 전혀 적중하지 못하고 매 턴 전체 prefill을 지불 | 높음 | 확실 (변경 전) |
-| 추가 forward나 오프셋 전진이 prefill 경로(청크, 배치, 스펙큘러티브, VLM, 분산)를 오염 | 높음 | 낮음 (진입점 전수 추적, 거부 시 기존 prefill 유지) |
-| forward 하나를 둘로 쪼개며 근소 동률에서 greedy 출력이 이동 | 낮음 | 중간 (#203/#325/#326로 문서화된 클래스, 청크 prefill과 캐시 히트에서 이미 현상 유지) |
-| dense-KV 배포가 버려질 두 번째 렌더와 인코딩을 지불 | 낮음 | 확실 (수용, 후속 #1153) |
+| 13개 계열이 멀티턴 캐시에 전혀 적중하지 못하고 매 턴 전체 prefill을 지불한다 | 높음 | 확실 (변경 전) |
+| 추가 forward나 오프셋 전진이 prefill 경로(청크, 배치, 스펙큘러티브, VLM, 분산)를 오염시킨다 | 높음 | 낮음 (진입점 전수 추적, 거부 시 기존 prefill 유지) |
+| forward 하나를 둘로 쪼개면서 근소 동률에서 greedy 출력이 바뀐다 | 낮음 | 중간 (#203/#325/#326로 문서화된 클래스, 청크 prefill과 캐시 히트에서 이미 현상 유지) |
+| dense-KV 배포가 버려질 두 번째 렌더와 인코딩 비용을 지불한다 | 낮음 | 확실 (수용, 후속 #1153) |
 
 ---
 
@@ -106,19 +106,19 @@ snapshot-only 계열에서 `PromptCacheStore::lookup_snapshot_prefix`가 유일�
 ### 영역별 변경
 
 **`src/server/chat_template.rs`, `src/server/chat_request.rs`, `src/server/config.rs`**
-- 히스토리 렌더(`apply_history_with_kwargs` 계열), 게이트를 갖춘 `PreparedChatRequest::history_prompt`, 기존 prompt/토큰 분리를 그대로 따르는 `PromptCacheRequestContext::{history_prompt, history_prefix_tokens}`.
+- 히스토리 렌더(`apply_history_with_kwargs` 계열), 게이트를 갖춘 `PreparedChatRequest::history_prompt`, 기존 prompt/토큰 분리를 그대로 따르는 `PromptCacheRequestContext::{history_prompt, history_prefix_tokens}`를 추가했다.
 
 **`src/server/model_provider.rs`**
-- 디스패치 스레드가 같은 `tokenize_prompt_for_generation` 규약으로 히스토리 렌더를 프롬프트 옆에서 토크나이즈. 스케줄러 스레드는 어느 인코딩도 지불하지 않는다.
+- 디스패치 스레드가 같은 `tokenize_prompt_for_generation` 규약으로 히스토리 렌더를 프롬프트 옆에서 토크나이즈한다. 스케줄러 스레드는 어느 인코딩도 지불하지 않는다.
 
 **`src/server/batch/scheduler.rs`**
-- `resolve_history_boundary`, `capture_history_boundary_snapshot`, 기증 경로와 공유하는 `insert_model_state_snapshot`, 전체·청크 prefill이 함께 소비하는 `prefill_start_offset` 전진.
+- `resolve_history_boundary`, `capture_history_boundary_snapshot`, 기증 경로와 공유하는 `insert_model_state_snapshot`을 추가하고 전체·청크 prefill이 함께 소비하는 `prefill_start_offset`을 전진시켰다.
 
 **`src/server/prompt_cache/{entry,policy,store}.rs`**
-- 빌더로 지정하는 `SnapshotOrigin`과 origin 범위 supersede, policy의 킬 스위치.
+- 빌더로 지정하는 `SnapshotOrigin`과 origin 범위 supersede, policy의 킬 스위치를 추가했다.
 
 **`src/server/routes/{chat,responses,anthropic}.rs`, `src/server/batch/observability.rs`**
-- 여섯 호출부 전부에 연결된 `build_prompt_cache_request_context`, 분할 prefill에서도 `total_prefill_tokens`가 프롬프트 합과 일치하게 하는 `record_prefill_tokens`.
+- 여섯 호출부 전부에 연결된 `build_prompt_cache_request_context`와 분할 prefill에서도 `total_prefill_tokens`가 프롬프트 합과 일치하게 하는 `record_prefill_tokens`를 구현했다.
 
 ---
 
@@ -127,12 +127,12 @@ snapshot-only 계열에서 `PromptCacheStore::lookup_snapshot_prefix`가 유일�
 ### 통과
 
 - `cargo test --release --lib server::prompt_cache`(142), `server::chat_request`(80), `server::chat_template`(100), `server::batch::`(353), `server::routes::`(116), `server::model_provider`(51). `cargo clippy --release --lib --tests --features metal,accelerate -- -D warnings`, `cargo fmt --check`. 신규 테스트 중 `history_boundary_snapshot_hits_where_the_end_of_generation_one_cannot`이 에픽의 형태를 스토어 수준에서 부호화한다.
-- Apple M1 Ultra에서 실물 체크포인트 A/B, 두 팔 모두 프로덕션 `/v1/chat/completions` 경로, 기준선은 `main` 9c154ff3. 귀속은 자기 검증형이다. `snapshot_inserts`가 기준 팔에서는 턴당 1회, 수정 팔에서는 턴당 2회 오른다. qwen3.5-0.8b-4bit: 둘째 턴 `cached_tokens` 0/189에서 150/189, 셋째 턴 0/214에서 184/214, `snapshot_hits` 0에서 2. 히트 길이는 직전 턴의 히스토리 경계와 정확히 일치. dense-KV 대조군 llama-3.2-1b는 전 셀 동일.
+- Apple M1 Ultra에서 실물 체크포인트 A/B를 측정했고 두 팔 모두 프로덕션 `/v1/chat/completions` 경로를 사용했으며 기준선은 `main` 9c154ff3이다. 귀속은 자기 검증형이다. `snapshot_inserts`가 기준 팔에서는 턴당 1회, 수정 팔에서는 턴당 2회 오른다. qwen3.5-0.8b-4bit: 둘째 턴 `cached_tokens` 0/189에서 150/189, 셋째 턴 0/214에서 184/214, `snapshot_hits` 0에서 2. 히트 길이는 직전 턴의 히스토리 경계와 정확히 일치한다. dense-KV 대조군 llama-3.2-1b는 전 셀 동일하다.
 - greedy 결정성은 숨기지 않고 특성화했다. 킬 스위치 A/B에서 greedy 한 턴이 168자 동일 후 한 단어 갈라졌고, 각 팔은 세 번 반복에서 바이트 단위로 동일했다. forward 둘은 하나와 같은 순서로 리듀스되지 않는다. 문서화된 근소 동률 뒤집힘 클래스이며 `--prefill-chunk-size`와 캐시 히트에서 이미 현상 유지다.
 
 ### 미검증
 
-- 벽시계 지연과 TTFT. 측정 내내 로드 애버리지 22였던 박스라 절대 시간 주장은 성립할 수 없었고, 암시하는 대신 미측정으로 명시했다.
+- 벽시계 지연과 TTFT는 측정하지 않았다. 측정 내내 로드 애버리지 22였던 박스라 절대 시간 주장은 성립할 수 없었고, 암시하는 대신 미측정으로 명시했다.
 - 31B 규모의 피크 메모리, 동시 대화 예산 압력(#1146의 영역), 그리고 gemma-4-31b-it-4bit. 이 브랜치는 소형 체크포인트만 돌렸으므로 에픽 수준 검증에 넘겼다.
 - falcon-h1-tiny는 기록에는 있으나 이 변경의 귀속 증거가 아니다. 답변이 정준으로 재토크나이즈되어 기준 팔도 적중했다. 이미 적중하던 계열을 경계 스냅샷 추가가 깨지 않는다는 사실만 입증한다.
 

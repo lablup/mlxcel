@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-10
 **Author**: mlxcel maintainers
-**Reviewer**: implementation review cycle
 **Status**: Completed (validated on GB10 / CUDA against a transformers oracle; the metal+accelerate acceptance command is not runnable on this host and was not run)
 **Languages**: Rust
 **Risk Level**: Medium (one new VLM family; no shared code path changes behavior for existing families)

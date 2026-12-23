@@ -1,8 +1,9 @@
-# PR #2471: HashMap 순서 절의 인용을 현재 트리에 맞게 갱신
+# 기술 보고서: PR #2471 - HashMap 순서 절의 인용을 현재 트리에 맞게 갱신
 
 **작성일**: 2026-10-20
 **상태**: 구현 완료, PR 열림
-**위험도**: Low (문서 전용, `docs/code-guidelines.md`의 한 절)
+**언어**: Rust, Shell
+**위험도**: 낮음 (문서 전용, `docs/code-guidelines.md`의 한 절)
 
 ## 요약
 

@@ -1,7 +1,6 @@
-# PR #3869: Run the Nemotron-H bundled MTP head as a speculative drafter
+# Technical Report: PR #3869 - Run the Nemotron-H bundled MTP head as a speculative drafter
 
 **Date**: 2026-12-10
-**Reviewer**: -
 **Status**: Needs Follow-up (open draft at the time of writing; closes #3260)
 **Languages**: Rust
 **Risk Level**: Medium (new speculative path, plus a change to NVFP4 weight loading that the plain target also uses)

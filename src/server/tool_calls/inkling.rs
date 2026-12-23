@@ -149,23 +149,15 @@ fn parse_call(body: &str) -> Result<ParsedToolCall, String> {
     })
 }
 
-/// The text with every invoke message removed.
-pub(super) fn strip_invoke_messages(text: &str) -> String {
-    if !text.contains(INVOKE) {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut last = 0;
-    for message in invoke_messages(text) {
-        out.push_str(&text[last..message.span.start]);
-        last = message.span.end;
-    }
-    out.push_str(&text[last..]);
-    out
-}
+/// Defensive cap mirroring the other families' (`QWEN3_CODER_MAX_CALLS` and
+/// its siblings) on the framed invoke messages read from one reply, each of
+/// which is one call or one error. A message past the cap adds neither and is
+/// still removed from the visible text (#4147).
+pub(super) const INKLING_MAX_CALLS: usize = 1024;
 
 /// Extract calls in order from visible spans, preserving original body offsets.
-/// Return the remaining visible text and any errors for rejected invokes.
+/// Return the remaining visible text and any errors for rejected invokes. At
+/// most [`INKLING_MAX_CALLS`] calls plus errors are returned.
 pub(super) fn extract_calls<'a>(
     spans: impl IntoIterator<Item = (usize, &'a str)>,
     mut accept: impl FnMut(&mut ParsedToolCall, usize) -> bool,
@@ -179,6 +171,9 @@ pub(super) fn extract_calls<'a>(
             rest.push_str(&text[last..message.span.start]);
             last = message.span.end;
             let Some(body) = message.body else { continue };
+            if calls.len() + errors.len() >= INKLING_MAX_CALLS {
+                continue;
+            }
             if !message.closed {
                 errors.push("unterminated invoke message".into());
                 continue;

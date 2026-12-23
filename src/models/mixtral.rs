@@ -21,6 +21,7 @@
 //! - RMSNorm normalization
 //! - No shared expert (unlike Llama 4)
 
+use crate::models::rope_utils::{RopeScalingKind, RopeScalingSpec};
 use crate::models::switch_layers::SwitchGLU;
 use mlxcel_core::batched_decode::{SplitAttention, SplitAttentionShape, forward_split_attention};
 use mlxcel_core::cache::BatchedAttentionMetadata;
@@ -47,6 +48,12 @@ pub struct ModelArgs {
     pub rope_theta: f32,
 
     #[serde(default)]
+    pub rope_scaling: Option<RopeScalingSpec>,
+
+    #[serde(default = "default_max_position_embeddings")]
+    pub max_position_embeddings: usize,
+
+    #[serde(default)]
     pub num_key_value_heads: Option<usize>,
 
     #[serde(default)]
@@ -67,6 +74,10 @@ pub struct Quantization {
     pub bits: i32,
 }
 
+fn default_max_position_embeddings() -> usize {
+    131072
+}
+
 impl ModelArgs {
     pub fn num_kv_heads(&self) -> usize {
         self.num_key_value_heads.unwrap_or(self.num_attention_heads)
@@ -74,6 +85,16 @@ impl ModelArgs {
 
     pub fn head_dim(&self) -> usize {
         self.hidden_size / self.num_attention_heads
+    }
+
+    pub fn rope_scaling_kind(&self) -> RopeScalingKind {
+        RopeScalingKind::resolve(
+            self.rope_scaling.as_ref(),
+            self.head_dim(),
+            self.rope_theta,
+            Some(self.max_position_embeddings as f32),
+            &self.model_type,
+        )
     }
 
     pub fn group_size(&self) -> i32 {
@@ -179,10 +200,123 @@ pub struct Attention {
     pub scale: f32,
     pub rope_dims: i32,
     pub rope_base: f32,
+    pub rope: RopeScalingKind,
     pub rope_traditional: bool,
 }
 
 impl Attention {
+    fn apply_rope(
+        &self,
+        q: &MlxArray,
+        k: &MlxArray,
+        offset: i32,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        let mscale = self.rope.attn_scale();
+        let (q_scaled, k_scaled);
+        let (q, k): (&MlxArray, &MlxArray) = if mscale != 1.0 {
+            q_scaled = mlxcel_core::multiply_scalar(q, mscale);
+            k_scaled = mlxcel_core::multiply_scalar(k, mscale);
+            (&q_scaled, &k_scaled)
+        } else {
+            (q, k)
+        };
+        let scale = self.rope.scale();
+        match self.rope.freqs() {
+            Some(freqs) => (
+                mlxcel_core::fast_rope_with_freqs(
+                    q,
+                    self.rope_dims,
+                    self.rope_traditional,
+                    scale,
+                    offset,
+                    freqs,
+                ),
+                mlxcel_core::fast_rope_with_freqs(
+                    k,
+                    self.rope_dims,
+                    self.rope_traditional,
+                    scale,
+                    offset,
+                    freqs,
+                ),
+            ),
+            None => (
+                mlxcel_core::fast_rope(
+                    q,
+                    self.rope_dims,
+                    self.rope_traditional,
+                    self.rope_base,
+                    scale,
+                    offset,
+                ),
+                mlxcel_core::fast_rope(
+                    k,
+                    self.rope_dims,
+                    self.rope_traditional,
+                    self.rope_base,
+                    scale,
+                    offset,
+                ),
+            ),
+        }
+    }
+
+    fn apply_rope_batched(
+        &self,
+        q: &MlxArray,
+        k: &MlxArray,
+        offsets: &[i32],
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        let mscale = self.rope.attn_scale();
+        let (q_scaled, k_scaled);
+        let (q, k): (&MlxArray, &MlxArray) = if mscale != 1.0 {
+            q_scaled = mlxcel_core::multiply_scalar(q, mscale);
+            k_scaled = mlxcel_core::multiply_scalar(k, mscale);
+            (&q_scaled, &k_scaled)
+        } else {
+            (q, k)
+        };
+        let scale = self.rope.scale();
+        match self.rope.freqs() {
+            Some(freqs) => (
+                mlxcel_core::fast_rope_batched_with_freqs(
+                    q,
+                    self.rope_dims,
+                    self.rope_traditional,
+                    scale,
+                    offsets,
+                    freqs,
+                ),
+                mlxcel_core::fast_rope_batched_with_freqs(
+                    k,
+                    self.rope_dims,
+                    self.rope_traditional,
+                    scale,
+                    offsets,
+                    freqs,
+                ),
+            ),
+            None => (
+                mlxcel_core::fast_rope_batched(
+                    q,
+                    self.rope_dims,
+                    self.rope_traditional,
+                    self.rope_base,
+                    scale,
+                    offsets,
+                ),
+                mlxcel_core::fast_rope_batched(
+                    k,
+                    self.rope_dims,
+                    self.rope_traditional,
+                    self.rope_base,
+                    scale,
+                    offsets,
+                ),
+            ),
+        }
+    }
+
     pub fn forward(
         &self,
         x: &MlxArray,
@@ -211,22 +345,7 @@ impl Attention {
         let offset = cache.offset;
 
         // Apply RoPE
-        let q = mlxcel_core::fast_rope(
-            &q,
-            self.rope_dims,
-            self.rope_traditional,
-            self.rope_base,
-            1.0, // scale
-            offset,
-        );
-        let k = mlxcel_core::fast_rope(
-            &k,
-            self.rope_dims,
-            self.rope_traditional,
-            self.rope_base,
-            1.0, // scale
-            offset,
-        );
+        let (q, k) = self.apply_rope(&q, &k, offset);
 
         // Update KV cache and get sliced views
         let (cache_k, cache_v) = cache.update_and_fetch(k, v);
@@ -282,7 +401,8 @@ impl Attention {
             head_dim,
             scale: 1.0 / (head_dim as f32).sqrt(),
             rope_dims: head_dim,
-            rope_base: args.rope_theta,
+            rope_base: crate::models::rope_overrides::resolve_base(args.rope_theta),
+            rope: args.rope_scaling_kind(),
             rope_traditional: args.rope_traditional,
         })
     }
@@ -304,24 +424,7 @@ impl SplitAttention for Attention {
         k: &MlxArray,
         offsets: &[i32],
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
-        (
-            mlxcel_core::fast_rope_batched(
-                q,
-                self.rope_dims,
-                self.rope_traditional,
-                self.rope_base,
-                1.0,
-                offsets,
-            ),
-            mlxcel_core::fast_rope_batched(
-                k,
-                self.rope_dims,
-                self.rope_traditional,
-                self.rope_base,
-                1.0,
-                offsets,
-            ),
-        )
+        self.apply_rope_batched(q, k, offsets)
     }
 }
 
@@ -497,6 +600,7 @@ impl MixtralModel {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
@@ -572,7 +676,8 @@ impl SparseMoeBlock {
             &format!("{}.switch_mlp", prefix),
             args.group_size(),
             args.bits(),
-            ["w1", "w3", "w2"], // gate=w1, up=w3, down=w2
+            // gate=w1, up=w3, down=w2, the rule the OpenXLA restack reads too.
+            mlxcel_model_spec::expert_layout::MIXTRAL_EXPERT_LEAVES,
         )?;
 
         Ok(Self {
@@ -648,8 +753,8 @@ impl LanguageModel for MixtralModel {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        // Mixtral EOS token
-        vec![2]
+        // The family stop table lives in the shared spec crate (#4190).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("mixtral")
     }
 
     fn forward_batched(

@@ -1,4 +1,4 @@
-# PR #2662: Port Z-Image text-to-image and img2img
+# Technical Report: PR #2662 - Port Z-Image text-to-image and img2img
 
 **Date**: 2026-10-27
 **Status**: Complete on CUDA (GB10); Metal and ROCm runs not recorded

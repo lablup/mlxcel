@@ -1,7 +1,8 @@
-# PR #2434: embed_tokens의 mlx-lm LoRAEmbedding adapter 지원
+# 기술 보고서: PR #2434 - embed_tokens의 mlx-lm LoRAEmbedding adapter 지원
 
 **작성일**: 2026-10-17
 **상태**: 머지 전에 CUDA(GB10)에서 실제 체크포인트로 구현 및 검증 완료. 양자화된 embedding 테이블로의 fuse와 다른 tied 계열은 다루지 않음 (「미해결 사항」 참고)
+**언어**: Rust
 **위험도**: 중간 (embedding lookup과 tied head에 runtime LoRA term을 추가하고, Llama, Qwen2, Qwen3에 대한 #2416 거부를 해제함. 다른 계열은 거부 유지)
 
 ## 요약

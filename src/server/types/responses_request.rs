@@ -144,6 +144,15 @@ pub struct CreateResponseRequest {
     #[serde(default)]
     pub prompt_cache_key: Option<String>,
 
+    /// Prompt-cache tenant salt; same contract as
+    /// [`crate::server::types::request::ChatCompletionRequest::cache_salt`]
+    /// (issue #4106). Never echoed back in a response.
+    #[serde(
+        default,
+        deserialize_with = "crate::server::prompt_cache::cache_salt::deserialize_optional"
+    )]
+    pub cache_salt: Option<crate::server::prompt_cache::CacheSalt>,
+
     /// OpenAI-deprecated end-user identifier.
     #[serde(default)]
     pub user: Option<String>,
@@ -181,7 +190,8 @@ pub struct CreateResponseRequest {
     /// chat request, so `/v1/responses` refuses them the way
     /// `/v1/chat/completions` does (#3265). Everything else stays ignored.
     #[serde(default, flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
+    pub extra:
+        crate::server::prompt_cache::RedactCacheSalt<serde_json::Map<String, serde_json::Value>>,
 }
 
 /// `input` field discriminator: a bare string or an array of typed items.
@@ -292,6 +302,8 @@ pub enum ResponseInputItem {
     },
     /// Prior function call (typically rehydrated from a stored response).
     FunctionCall {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        namespace: Option<String>,
         call_id: String,
         name: String,
         arguments: String,
@@ -345,16 +357,18 @@ pub enum ResponseInputItem {
 }
 
 /// Wire form of [`ResponseInputItem`] once `type` is known to be present.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum TaggedInputItem {
     Message {
         role: ResponseInputRole,
         content: ResponseInputContent,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
     FunctionCall {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        namespace: Option<String>,
         call_id: String,
         name: String,
         arguments: String,
@@ -373,17 +387,17 @@ enum TaggedInputItem {
         server_label: String,
     },
     McpCall {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
         server_label: String,
         name: String,
         #[serde(default)]
         arguments: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         output: Option<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<serde_json::Value>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         approval_request_id: Option<String>,
     },
     McpApprovalRequest {
@@ -396,10 +410,94 @@ enum TaggedInputItem {
     McpApprovalResponse {
         approval_request_id: String,
         approve: bool,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
     CompactionTrigger {},
+}
+
+impl Serialize for ResponseInputItem {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        TaggedInputItem::from(self).serialize(serializer)
+    }
+}
+
+impl From<&ResponseInputItem> for TaggedInputItem {
+    fn from(item: &ResponseInputItem) -> Self {
+        match item {
+            ResponseInputItem::Message {
+                role,
+                content,
+                name,
+            } => Self::Message {
+                role: *role,
+                content: content.clone(),
+                name: name.clone(),
+            },
+            ResponseInputItem::FunctionCall {
+                namespace,
+                call_id,
+                name,
+                arguments,
+            } => Self::FunctionCall {
+                namespace: namespace.clone(),
+                call_id: call_id.clone(),
+                name: name.clone(),
+                arguments: arguments.clone(),
+            },
+            ResponseInputItem::FunctionCallOutput { call_id, output } => Self::FunctionCallOutput {
+                call_id: call_id.clone(),
+                output: output.clone(),
+            },
+            ResponseInputItem::Reasoning { content } => Self::Reasoning {
+                content: content.clone(),
+            },
+            ResponseInputItem::Compaction { encrypted_content } => Self::Compaction {
+                encrypted_content: encrypted_content.clone(),
+            },
+            ResponseInputItem::McpListTools { server_label } => Self::McpListTools {
+                server_label: server_label.clone(),
+            },
+            ResponseInputItem::McpCall {
+                id,
+                server_label,
+                name,
+                arguments,
+                output,
+                error,
+                approval_request_id,
+            } => Self::McpCall {
+                id: Some(id.clone()),
+                server_label: server_label.clone(),
+                name: name.clone(),
+                arguments: arguments.clone(),
+                output: output.clone(),
+                error: error.clone().map(serde_json::Value::String),
+                approval_request_id: approval_request_id.clone(),
+            },
+            ResponseInputItem::McpApprovalRequest {
+                id,
+                server_label,
+                name,
+                arguments,
+            } => Self::McpApprovalRequest {
+                id: id.clone(),
+                server_label: server_label.clone(),
+                name: name.clone(),
+                arguments: arguments.clone(),
+            },
+            ResponseInputItem::McpApprovalResponse {
+                approval_request_id,
+                approve,
+                reason,
+            } => Self::McpApprovalResponse {
+                approval_request_id: approval_request_id.clone(),
+                approve: *approve,
+                reason: reason.clone(),
+            },
+            ResponseInputItem::CompactionTrigger => Self::CompactionTrigger {},
+        }
+    }
 }
 
 impl TryFrom<serde_json::Value> for ResponseInputItem {
@@ -423,10 +521,12 @@ impl TryFrom<serde_json::Value> for ResponseInputItem {
                 name,
             },
             TaggedInputItem::FunctionCall {
+                namespace,
                 call_id,
                 name,
                 arguments,
             } => Self::FunctionCall {
+                namespace,
                 call_id,
                 name,
                 arguments,
@@ -488,7 +588,7 @@ impl TryFrom<serde_json::Value> for ResponseInputItem {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ReasoningContentPart {
     #[serde(rename = "type", default = "default_reasoning_type")]
     pub part_type: String,
@@ -500,7 +600,7 @@ fn default_reasoning_type() -> String {
 }
 
 /// Sender of an input message item.
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ResponseInputRole {
     User,
@@ -510,7 +610,7 @@ pub enum ResponseInputRole {
 }
 
 /// Content of an input message — bare string or typed parts.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum ResponseInputContent {
     Text(String),
@@ -535,7 +635,7 @@ impl ResponseInputContent {
     }
 }
 
-/// Tool declaration. Only `function` is supported in Phase 1.
+/// Client functions, grouped functions, and server-side MCP declarations.
 ///
 /// `Unsupported` is the catch-all the route layer rejects with a clean
 /// 400; the deserialiser keeps the original `type` string in
@@ -545,6 +645,7 @@ impl ResponseInputContent {
 pub enum ResponseTool {
     /// `{"type": "function", "name": ..., "description": ..., "parameters": ...}`
     Function(FunctionToolDefinition),
+    Namespace(NamespaceToolDefinition),
     /// `{"type": "mcp", "server_label": ...}`: tools of an MCP server the
     /// operator configured at startup, run by the server-side tool loop
     /// (issue #1457). Refused unless that loop is enabled.
@@ -553,6 +654,16 @@ pub enum ResponseTool {
     /// the raw object so the route can echo back the offending `type`.
     #[serde(other)]
     Unsupported,
+}
+
+/// Keep the inner definitions raw for explicit validation and lossless echo.
+#[derive(Debug, Clone, Deserialize)]
+pub struct NamespaceToolDefinition {
+    pub name: String,
+    #[serde(default)]
+    pub tools: serde_json::Value,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Function-tool definition. The Responses API flattens the fields under

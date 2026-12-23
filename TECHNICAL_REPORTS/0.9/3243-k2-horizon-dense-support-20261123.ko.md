@@ -1,7 +1,8 @@
 # 기술 보고서: PR #3243 - IFM K2-Horizon(`k2_horizon`) dense 지원
 
-**날짜**: 2026-11-23
+**작성일**: 2026-11-23
 **상태**: 열림 (draft PR, 머지 전에 작성)
+**언어**: Rust, Python
 **위험도**: 낮음 (공유 Llama decoder 위의 새 모델 타입. 공유 코드 변경은 다른 계열이 읽지 않는 `RopeScalingSpec`의 선택적 `attention_factor` 필드와 `yarn_get_mscale`의 `pub(crate)` 전환뿐이다)
 
 ## 요약

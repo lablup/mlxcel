@@ -60,7 +60,7 @@ Splitting the property is what makes the decision obvious. "Does axum keep the c
 
 ### 2.2 What Makes Forgetting Inexpressible
 
-`sse_response(stream, keepalive)` takes the keepalive by value, and the newtypes' inner `KeepAlive` is private, so there is no public path from one of these streams to a `Response` that does not pass through it. A route that wanted to skip the keepalive would have to construct `Sse` itself, which means importing it, which is now visibly not what any route does. The guarantee is not that it is impossible to write, it is that it cannot be done by omission.
+`sse_response(stream, keepalive)` takes the keepalive by value, and the newtypes' inner `KeepAlive` is private, so there is no public path from one of these streams to a `Response` that does not pass through it. A route that wanted to skip the keepalive would have to construct `Sse` itself, which means importing it, which is now visibly not what any route does. A route can still bypass it by importing `Sse` directly, so the guarantee prevents accidental omission rather than deliberate bypass.
 
 ### 2.3 The Last Public Route to a Raw `KeepAlive` Is Closed
 
@@ -92,7 +92,7 @@ Merging the three newtypes would have removed the duplication too, and would hav
 
 The issue names `src/server/routes/`. Its two sites are in `src/server/`, do not come from `sse_channel`, and build the newtype directly. Leaving them would have satisfied the criterion while leaving two hand-assembled `Sse::new` calls that a future edit could copy. Including them is what makes "one attach site" a property of the tree.
 
-### 3.4 The `TODO` Is Replaced, Not Just Deleted
+### 3.4 Replacing Instead of Deleting the `TODO`
 
 A bare deletion loses the reasoning, and the next reader notices the same coverage gap and re-proposes the same harness. The replacement note records that the hazard was removed structurally, and that the other half of the `TODO` tests upstream.
 

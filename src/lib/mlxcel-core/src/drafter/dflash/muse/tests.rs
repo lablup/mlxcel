@@ -17,7 +17,7 @@
 
 use super::*;
 use crate::cache::KVCache;
-use crate::drafter::{Drafter, DrafterError};
+use crate::drafter::{Drafter, DrafterError, RowDraftInput};
 use crate::ffi::{self, MlxArray};
 use crate::generate::{LanguageModel, SamplingConfig};
 use crate::layers::{Embedding, Linear, UnifiedEmbedding, UnifiedLinear};
@@ -513,4 +513,156 @@ fn config_rejects_a_sliding_window_a_context_cache_cannot_take() {
         assert!(err.contains("Muse Glimmer assistant"), "{err}");
         assert!(err.contains(&format!("got {window}")), "{err}");
     }
+}
+
+/// Hidden rows of one window row: `len` of them, seeded.
+fn row_hidden(len: i32, seed: usize) -> UniquePtr<MlxArray> {
+    varied(&[1, len, (TARGET_LAYERS * HIDDEN) as i32], seed)
+}
+
+fn draft_window(
+    drafter: &mut MuseAssistantDrafter,
+    rows: &[(usize, i32, &MlxArray)],
+) -> Result<(Vec<Vec<i32>>, Vec<i32>), DrafterError> {
+    let inputs: Vec<RowDraftInput<'_>> = rows
+        .iter()
+        .map(|&(row, last_bonus, hidden)| RowDraftInput {
+            row,
+            last_bonus,
+            skipped: 0,
+            hidden,
+        })
+        .collect();
+    draft_inputs(drafter, &inputs)
+}
+
+fn draft_inputs(
+    drafter: &mut MuseAssistantDrafter,
+    rows: &[RowDraftInput<'_>],
+) -> Result<(Vec<Vec<i32>>, Vec<i32>), DrafterError> {
+    let drafts = drafter.draft_rows(rows, 4, &greedy())?;
+    ffi::eval(&drafts.tokens);
+    ffi::eval(&drafts.finite);
+    let read = |array: &MlxArray, n| crate::drafter::dflash::materialize_argmax_i32_vec(array, n);
+    let tokens = read(&drafts.tokens, rows.len() * 3);
+    Ok((
+        tokens.chunks(3).map(<[i32]>::to_vec).collect(),
+        read(&drafts.finite, rows.len()),
+    ))
+}
+
+/// Issue #4260: rows with contexts of different lengths, past the window
+/// included, draft in one forward what each drafts alone, round after round,
+/// also once a row has left the window.
+#[test]
+fn a_ragged_window_drafts_what_each_row_drafts_alone() {
+    let target = StubTarget::muse();
+    let lens = [[3, 1], [WINDOW as i32 + 4, 3], [1, 2]];
+    let hidden: Vec<Vec<UniquePtr<MlxArray>>> = lens
+        .iter()
+        .enumerate()
+        .map(|(row, lens)| {
+            lens.iter()
+                .enumerate()
+                .map(|(round, &len)| row_hidden(len, 5 + 7 * row + round))
+                .collect()
+        })
+        .collect();
+    let alone = |row: usize| -> Vec<Vec<i32>> {
+        let mut drafter = MuseAssistantDrafter::from_model(tiny_model(WINDOW));
+        drafter.bind(&target).expect("bind");
+        (0..2)
+            .map(|round| {
+                drafter
+                    .draft_block(row as i32 + 1, Some(&hidden[row][round]), 4, &greedy())
+                    .expect("single draft")
+            })
+            .collect()
+    };
+
+    let mut drafter = MuseAssistantDrafter::from_model(tiny_model(WINDOW));
+    drafter.bind(&target).expect("bind");
+    drafter.begin_rows(3);
+    let first: Vec<_> = (0..3)
+        .map(|row| (row, row as i32 + 1, &*hidden[row][0]))
+        .collect();
+    let (tokens, finite) = draft_window(&mut drafter, &first).expect("first round");
+    assert_eq!(finite, [1, 1, 1]);
+    // Row 1 leaves; 0 and 2 go on.
+    let (later, _) = draft_window(
+        &mut drafter,
+        &[(0, 1, &*hidden[0][1]), (2, 3, &*hidden[2][1])],
+    )
+    .expect("second round");
+    for (row, first) in tokens.iter().enumerate() {
+        assert_eq!(first, &alone(row)[0], "row {row}, first round");
+    }
+    assert_eq!(later, vec![alone(0)[1].clone(), alone(2)[1].clone()]);
+    for (row, offset) in [(0, 4), (1, WINDOW as i32 + 4), (2, 3)] {
+        for cache in drafter.row_caches(row) {
+            assert_eq!(cache.offset, offset, "row {row}");
+            assert_eq!(cache.len(), offset.min(WINDOW as i32), "row {row}");
+        }
+    }
+}
+
+/// A row handed only the newest window of its context, with the count of the
+/// rows left out, drafts what it drafts from the whole context, on its first
+/// draft and on a later one.
+#[test]
+fn rows_past_the_context_window_may_be_left_out() {
+    let window = WINDOW as i32;
+    let full = [row_hidden(window + 6, 5), row_hidden(window + 3, 9)];
+    let run = |left_out: [i32; 2]| {
+        let mut drafter = MuseAssistantDrafter::from_model(tiny_model(WINDOW));
+        assert_eq!(drafter.context_window(), Some(WINDOW));
+        drafter.bind(&StubTarget::muse()).expect("bind");
+        drafter.begin_rows(1);
+        let drafts: Vec<_> = full
+            .iter()
+            .zip(left_out)
+            .map(|(hidden, skip)| {
+                let rows = ffi::array_shape(hidden)[1];
+                let input = RowDraftInput {
+                    row: 0,
+                    last_bonus: 1,
+                    skipped: skip as usize,
+                    hidden: &crate::utils::slice_axis(hidden, 1, skip, rows),
+                };
+                draft_inputs(&mut drafter, &[input]).expect("draft").0
+            })
+            .collect();
+        let offsets: Vec<i32> = drafter.row_caches(0).iter().map(|c| c.offset).collect();
+        (drafts, offsets)
+    };
+    assert_eq!(run([6, 3]), run([0, 0]));
+}
+
+#[test]
+fn draft_rows_refuses_an_unbound_drafter_and_unknown_rows() {
+    let mut drafter = MuseAssistantDrafter::from_model(tiny_model(WINDOW));
+    let hidden = row_hidden(3, 3);
+    let err = draft_window(&mut drafter, &[(0, 1, &*hidden)]).expect_err("unbound");
+    assert!(err.to_string().contains("before bind"), "{err}");
+    drafter.bind(&StubTarget::muse()).expect("bind");
+    drafter.begin_rows(2);
+    let err = draft_window(&mut drafter, &[(2, 1, &*hidden)]).expect_err("row 2 of 2");
+    assert!(err.to_string().contains("row 2 of a 2-row window"), "{err}");
+    let err = draft_window(&mut drafter, &[(1, 1, &*hidden), (0, 1, &*hidden)])
+        .expect_err("rows out of order");
+    assert!(err.to_string().contains("ascending"), "{err}");
+}
+
+/// A NaN in one row's context flags that row and no other.
+#[test]
+fn a_non_finite_context_flags_its_own_row() {
+    let mut drafter = MuseAssistantDrafter::from_model(tiny_model(WINDOW));
+    drafter.bind(&StubTarget::muse()).expect("bind");
+    drafter.begin_rows(2);
+    let width = (TARGET_LAYERS * HIDDEN) as i32;
+    let poisoned = ffi::from_slice_f32(&vec![f32::NAN; (2 * width) as usize], &[1, 2, width]);
+    let clean = row_hidden(3, 5);
+    let (_, finite) =
+        draft_window(&mut drafter, &[(0, 1, &*clean), (1, 2, &*poisoned)]).expect("draft");
+    assert_eq!(finite, [1, 0]);
 }

@@ -1,11 +1,8 @@
-# PR #2576: Video Depth Anything Dense Prediction 추가
+# 기술 보고서: PR #2576 - Video Depth Anything Dense Prediction 추가
 
 **작성일**: 2026-10-23
-
 **상태**: 최종 integration head `45e895ab`에서 구현 및 local 검증 완료, 현재 CI 대기 중
-
 **언어**: Rust, Python, Markdown
-
 **위험도**: 중간
 
 ## 요약
@@ -37,12 +34,12 @@ mlxcel에는 video decoding과 공용 DINOv2 backbone이 있었지만 `video_dep
 
 최종 integration base `f69dd301`부터 현재 head `45e895ab`까지 branch는 tracked file 71개를 변경하며 9,259 line을 추가하고 7 line을 삭제한다. Rebased VDA commit 6개는 다음과 같다.
 
-- `bcf6e2a7` — 구현 및 integration, runtime 검증 `3f01fb6a`와 patch-equivalent
-- `a00a9c0e` — 동등한 lint-only rewrite 3개
-- `0fa70ed6` — byte-equivalent predictor test 8개를 별도 file로 추출
-- `dc670ca3` — comment-only test license header
-- `e52a3ee2` — 실제 fixture, provenance와 binary policy update
-- `45e895ab` — CPU CLI parity evidence 및 checksum archive
+- `bcf6e2a7`: 구현 및 integration, runtime 검증 `3f01fb6a`와 patch-equivalent
+- `a00a9c0e`: 동등한 lint-only rewrite 3개
+- `0fa70ed6`: byte-equivalent predictor test 8개를 별도 file로 추출
+- `dc670ca3`: comment-only test license header
+- `e52a3ee2`: 실제 fixture, provenance와 binary policy update
+- `45e895ab`: CPU CLI parity evidence 및 checksum archive
 
 ## 3. 기술적 선택과 그 이유
 

@@ -1,9 +1,8 @@
-# PR #3491: Apply YaRN rope scaling in the Qwen 3.5 MTP drafter layer (issue #3479)
+# Technical Report: PR #3491 - Apply YaRN rope scaling in the Qwen 3.5 MTP drafter layer (issue #3479)
 
 **Date**: 2026-11-27
-
 **Status**: Merged as `944dbfc2d`. 15 files, +664 / -143. Validated locally on an M3 Ultra; remote CI was cancelled by maintainer decision. No YaRN Qwen 3.5 checkpoint was available, so the acceptance gain was not measured.
-
+**Languages**: Rust
 **Risk Level**: Low (output stays exact because the target verifies every token; non-YaRN configs are unchanged, checked by identical text and acceptance)
 
 ## Executive Summary

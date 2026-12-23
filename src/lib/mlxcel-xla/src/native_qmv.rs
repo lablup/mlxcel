@@ -343,7 +343,7 @@ fn export_block(
          \x20       layout({layout}) count(%device: !hal.device, %n: index) -> (index, index, index) {{\n\
          \x20     %c1 = arith.constant 1 : index\n\
          \x20     hal.return %n, %c1, %c1 : index, index, index\n\
-         \x20   }} attributes {{ workgroup_size = [{threads} : index, 1 : index, 1 : index] }}\n",
+         \x20   }} <{{ workgroup_size = [{threads} : index, 1 : index, 1 : index] }}>\n",
         layout = pipeline_layout(constants, readonly, writable),
         threads = THREADS_PER_BLOCK,
     )
@@ -394,14 +394,14 @@ fn executable_source_object(
     let mut dense = String::with_capacity(object.len() * 2);
     hex(object, &mut dense);
     let mut out = format!(
-        "  hal.executable.source private @{symbol} attributes {{\n\
+        "  hal.executable.source private @{symbol} <{{\n\
          \x20   objects = #hal.executable.objects<{{\n\
          \x20     #mlxcel_qmv_target = [#hal.executable.object<{{\n\
          \x20       path = \"{path}\",\n\
          \x20       data = dense<\"0x{dense}\"> : vector<{len}xi8>\n\
          \x20     }}>]\n\
          \x20   }}>\n\
-         \x20 }} {{\n",
+         \x20 }}> {{\n",
         len = object.len(),
     );
     for (name, ordinal, constants, readonly, writable) in exports {
@@ -919,6 +919,41 @@ mod tests {
             source,
             hip_source.replace("qmv4-gfx1151.hsaco", "qmv4_compute80.ptx")
         );
+    }
+
+    /// Issue #4192: the inherent `objects` (source) and `workgroup_size`
+    /// (export) attributes are written in the `<{...}>` properties form that
+    /// IREE 3.14 requires; the legacy `attributes {...}` dictionary no longer
+    /// parses.
+    #[test]
+    fn executable_blocks_use_the_properties_form() {
+        let (_, hip) = module_parts(&[0x00, 0xFF], "gfx1151");
+        let (_, cuda) = cuda_module_parts(&[0x00, 0xFF]);
+        for source in [hip, cuda] {
+            assert!(!source.contains("attributes {"), "{source}");
+            assert!(source.contains("hal.executable.source private @custom_qmv <{\n"));
+            assert!(source.contains("}> {\n    hal.executable.export public @qmv4_kernel"));
+            assert!(source.contains(&format!(
+                "}} <{{ workgroup_size = [{THREADS_PER_BLOCK} : index, 1 : index, 1 : index] }}>\n"
+            )));
+        }
+    }
+
+    /// The CUDA source blocks, with the real PTX, compile with the pinned
+    /// `iree-compile` (issue #4192). Skips when no pinned compiler is set.
+    #[cfg(xla_iree_cuda_ptx)]
+    #[test]
+    fn cuda_module_parts_compile_with_pinned_iree() {
+        let ptx = cuda_ptx().expect("a CUDA IREE build embeds the PTX");
+        let (alias, source) = cuda_module_parts(ptx);
+        let mlir = format!(
+            "{alias}module @native_qmv_probe {{\n{source}  \
+             func.func public @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {{\n    \
+             return %arg0 : tensor<4xf32>\n  }}\n}}\n"
+        );
+        if let Some(result) = crate::iree_compile_check::compile_for_cuda("native-qmv", &mlir) {
+            result.unwrap();
+        }
     }
 
     /// A build against a CUDA IREE runtime carries the PTX for every

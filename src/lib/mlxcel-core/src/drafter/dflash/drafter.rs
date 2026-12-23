@@ -172,11 +172,13 @@ pub fn read_drafter(
         path: config_path.display().to_string(),
         source: e,
     })?;
-    let config_json: serde_json::Value =
-        serde_json::from_slice(&config_bytes).map_err(|e| DrafterError::ConfigParse {
-            path: config_path.display().to_string(),
-            source: e,
-        })?;
+    let config_json: serde_json::Value = serde_json::from_slice(
+        &mlxcel_model_spec::config::sanitize_config_json_bytes(&config_bytes),
+    )
+    .map_err(|e| DrafterError::ConfigParse {
+        path: config_path.display().to_string(),
+        source: e,
+    })?;
     let config = DFlashConfig::from_json(&config_json).map_err(|e| DrafterError::ConfigParse {
         path: config_path.display().to_string(),
         source: serde::de::Error::custom(e),
@@ -897,7 +899,7 @@ impl Drafter for DFlashDrafter {
 /// slice for that position.
 ///
 /// Used by: `DFlashDrafter::draft_block_batched`.
-fn sample_block_per_position_batched(
+pub(crate) fn sample_block_per_position_batched(
     logits: &MlxArray,
     batch_size: usize,
     block_size: usize,

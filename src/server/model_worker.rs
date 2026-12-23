@@ -1337,8 +1337,9 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                     ) {
                         chat_unavailable.store(true, Ordering::Release);
                         tracing::error!(
-                            "--external-prefix-dir is not supported on a prefill-only or \
-                             decode-only node (--node-role)"
+                            "{} is not supported on a prefill-only or \
+                             decode-only node (--node-role)",
+                            config.directory_flag()
                         );
                         return;
                     }
@@ -1376,11 +1377,12 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 // #126 B3b2a: a non-hybrid `--node-role` runs the live disaggregated
                 // serving role rather than the standard single-node loop. The role loop
                 // binds this node's `--serving-bind` transport and drives prefill (or
-                // decode) over the B1 handoff hooks, returning only when the transport
-                // closes. A misconfigured role (no `--serving-bind`, or a prefill node
-                // without `--decode-peers`) logs an error and falls back to serving
-                // locally rather than hanging a half-configured node. `Hybrid` (the
-                // default) and `Router` run the standard loop, byte-identical to before
+                // decode) over the B1 handoff hooks, returning when the transport closes
+                // or the process shuts down (#4263). A misconfigured role (no
+                // `--serving-bind`, or a prefill node without `--decode-peers`) logs an
+                // error and falls back to serving locally rather than hanging a
+                // half-configured node. `Hybrid` (the default) and `Router` run the
+                // standard loop, byte-identical to before
                 // (the dedicated router front lands in a later step).
                 use crate::distributed::disaggregated::ServingMode;
                 match sched_config.serving_mode {
@@ -1392,10 +1394,8 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                                 adapters: &sched_config.lora_adapters,
                             },
                             &mut scheduler,
-                            sched_config.serving_mode,
-                            sched_config.serving_bind,
-                            &sched_config.decode_peers,
-                            sched_config.cluster_auth.clone(),
+                            &sched_config,
+                            &batch_metrics,
                         ) {
                             scheduler.serve();
                         }
@@ -1409,7 +1409,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 }
 
                 // The loop ends here unless the idle window expired. A serving
-                // role, whose own loop returns on transport close, never sleeps.
+                // role, whose own loop returns only to exit, never sleeps.
                 if !scheduler.idle_sleep_due() {
                     break;
                 }
@@ -1610,9 +1610,12 @@ fn log_kv_capacity(
 /// Binds this node's `serving_bind` role transport and runs the prefill or
 /// decode role loop ([`serve_prefill_role_networked_blocking`] /
 /// [`serve_decode_role_networked_blocking`]), which returns when the transport
-/// closes. Returns `false` without starting a loop when the role is
-/// misconfigured (no `serving_bind`, a prefill node with no `decode_peers`, or
-/// no `cluster_auth`), so the caller falls back to the standard single-node
+/// closes or the process is asked to stop: by the first SIGTERM or SIGINT, or
+/// by a `Shutdown` on the request channel (#4263). A [`RequestPump`] reads that
+/// channel while the loop runs.
+///
+/// Returns `false` without starting a loop when the role is misconfigured (see
+/// [`role_loop`]), so the caller falls back to the standard single-node
 /// scheduler loop rather than hanging a half-configured node or binding an
 /// unauthenticated role transport. A role-loop error is logged before the
 /// worker exits.
@@ -1623,53 +1626,52 @@ fn log_kv_capacity(
 ///
 /// [`serve_prefill_role_networked_blocking`]: crate::distributed::disaggregated::coordinator::serve_prefill_role_networked_blocking
 /// [`serve_decode_role_networked_blocking`]: crate::distributed::disaggregated::coordinator::serve_decode_role_networked_blocking
+/// [`RequestPump`]: crate::server::serving_role::RequestPump
+/// [`role_loop`]: crate::server::serving_role::role_loop
 fn run_disaggregated_serving_role(
     checkpoint: crate::distributed::disaggregated::Checkpoint<'_>,
     scheduler: &mut crate::server::batch::BatchScheduler,
-    serving_mode: crate::distributed::disaggregated::ServingMode,
-    serving_bind: Option<std::net::SocketAddr>,
-    decode_peers: &[std::net::SocketAddr],
-    cluster_auth: Option<Arc<crate::distributed::ClusterAuth>>,
+    config: &WorkerSchedulerConfig,
+    metrics: &Arc<BatchMetrics>,
 ) -> bool {
-    use crate::distributed::disaggregated::ServingMode;
     use crate::distributed::disaggregated::coordinator::{
-        disaggregated_role_transport_config, serve_decode_role_networked_blocking,
+        RoleShutdown, disaggregated_role_transport_config, serve_decode_role_networked_blocking,
         serve_prefill_role_networked_blocking,
     };
+    use crate::server::serving_role::{RequestPump, ServingRole, role_loop};
 
-    let Some(bind_addr) = serving_bind else {
-        tracing::error!(
-            serving_mode = %serving_mode,
-            "Disaggregated serving role requires --serving-bind; \
-             falling back to the single-node scheduler loop"
-        );
-        return false;
+    let role_loop = match role_loop(
+        config.serving_mode,
+        config.serving_bind,
+        &config.decode_peers,
+        config.cluster_auth.as_ref(),
+    ) {
+        Ok(Some(role_loop)) => role_loop,
+        Ok(None) => return false,
+        Err(reason) => {
+            tracing::error!(
+                serving_mode = %config.serving_mode,
+                "{reason}; falling back to the single-node scheduler loop"
+            );
+            return false;
+        }
     };
-    let Some(cluster_auth) = cluster_auth else {
-        // Startup fails closed before the worker exists, so this is a
-        // programming error rather than an operator one; still never bind an
-        // unauthenticated role transport.
-        tracing::error!(
-            serving_mode = %serving_mode,
-            "Disaggregated serving role has no cluster secret ({}); \
-             falling back to the single-node scheduler loop",
-            crate::distributed::CLUSTER_SECRET_SOURCES_HELP
-        );
-        return false;
+    let bind = disaggregated_role_transport_config(role_loop.bind, role_loop.cluster_auth);
+    let shutdown = RoleShutdown {
+        stop: crate::server::shutdown::child_token(),
+        drain: role_loop.role.drain(crate::server::shutdown::drain()),
     };
-    let bind = disaggregated_role_transport_config(bind_addr, cluster_auth);
+    let _pump = RequestPump::start(
+        role_loop.role,
+        scheduler.take_request_rx(),
+        shutdown.stop.clone(),
+        Arc::clone(metrics),
+    );
 
-    let result = match serving_mode {
-        ServingMode::PrefillOnly => {
-            let Some(decode_peer) = decode_peers.first() else {
-                tracing::error!(
-                    "--node-role prefill requires --decode-peers (the decode node to \
-                     hand KV off to); falling back to the single-node scheduler loop"
-                );
-                return false;
-            };
+    let result = match role_loop.role {
+        ServingRole::Prefill => {
             tracing::info!(
-                bind = %bind_addr, decode_peer = %decode_peer,
+                bind = %role_loop.bind, decode_peer = %config.decode_peers[0],
                 "Starting the disaggregated prefill serving role"
             );
             // Pass the configured decode peers: the first entry is the static
@@ -1678,25 +1680,28 @@ fn run_disaggregated_serving_role(
             // MLXCEL_DECODE_ALLOWLIST env input in the coordinator (issue #389).
             serve_prefill_role_networked_blocking(
                 bind,
-                decode_peers.to_vec(),
+                config.decode_peers.clone(),
                 scheduler,
                 checkpoint,
+                &shutdown,
                 None,
             )
         }
-        ServingMode::DecodeOnly => {
-            tracing::info!(bind = %bind_addr, "Starting the disaggregated decode serving role");
-            serve_decode_role_networked_blocking(bind, scheduler, checkpoint, None)
+        ServingRole::Decode => {
+            tracing::info!(
+                bind = %role_loop.bind,
+                "Starting the disaggregated decode serving role"
+            );
+            serve_decode_role_networked_blocking(bind, scheduler, checkpoint, &shutdown, None)
         }
-        // The caller only invokes this for a non-hybrid serving role.
-        ServingMode::Hybrid | ServingMode::Router => return false,
     };
 
-    if let Err(e) = result {
-        tracing::error!(
-            serving_mode = %serving_mode,
+    match result {
+        Ok(()) => tracing::info!("Disaggregated {} role stopped", role_loop.role.name()),
+        Err(e) => tracing::error!(
+            serving_mode = %config.serving_mode,
             "Disaggregated serving role loop exited with an error: {e:#}"
-        );
+        ),
     }
     true
 }
@@ -2404,6 +2409,11 @@ pub(crate) fn vision_cache_keys(
 /// against the supported ladder at the request boundary. Every non-Gemma-4
 /// family ignores it.
 ///
+/// `cache_salt_seed` is the request's `cache_salt` seed (issue #4155). It
+/// partitions every vision feature cache lookup and insert of this request, so
+/// a salted request neither reads nor feeds an entry another salt can reach;
+/// `None` keeps the unsalted keys byte-identical.
+///
 /// `video_knobs` carries the server-wide `--video-num-frames` /
 /// `--video-min-frames` knobs (issue #2399) into the native-video decode paths.
 /// Only the families that decode frames natively consume them; Inkling keeps
@@ -2419,6 +2429,7 @@ pub(crate) fn prepare_request_vlm_embeddings(
     videos: &[crate::server::media::ResolvedVideo],
     vision_caches: Option<&ModelVisionCaches>,
     image_soft_tokens: Option<usize>,
+    cache_salt_seed: Option<crate::server::prompt_cache::CacheSaltSeed>,
     video_knobs: crate::multimodal::video::VideoFrameKnobs,
     cancelled: &AtomicBool,
     observability: &BatchObservability,
@@ -2729,6 +2740,7 @@ pub(crate) fn prepare_request_vlm_embeddings(
                 Some(&image_cache_keys),
                 Some(caches),
                 image_soft_tokens,
+                cache_salt_seed,
                 |text, add_special| {
                     tokenizer
                         .encode(text, add_special)
@@ -4111,6 +4123,26 @@ fn prepare_request_video_embeddings(
         .map(Some);
     }
 
+    // Muse Glimmer 1.5 (issue #4131): timestamped frame pairs through the
+    // two-plane patch kernel, mixed with images in prompt order.
+    if let LoadedModel::MuseGlimmerVLM(glimmer) = model {
+        if video_knobs != video::VideoFrameKnobs::default()
+            || videos.iter().any(|resolved| resolved.fps.is_some())
+        {
+            tracing::warn!(
+                "Muse Glimmer samples video with its processor's fixed rule (2 fps, up to 600 \
+                 frames); per-video fps and the frame-count options are ignored"
+            );
+        }
+        return crate::server::muse_glimmer_video::prepare_muse_glimmer_video_embeddings(
+            glimmer,
+            tokenizer,
+            prompt_tokens,
+            images,
+            videos,
+        );
+    }
+
     // GLM-5 Next (issue #2403): per-temporal-group image blocks with the
     // group's source timestamp, sharing the image placeholder id.
     if let LoadedModel::Glm5NextVLM(glm) = model {
@@ -4659,6 +4691,7 @@ fn qwen_vl_embeddings_from_sampled_videos(
         &decoded_videos,
         timestamps.as_ref(),
         second_per_grid.as_deref(),
+        None,
         None,
         None,
     )?;

@@ -57,7 +57,6 @@ use crate::server::streaming_anthropic::{
 };
 use crate::server::thinking_budget::{pick_budget_alias, resolve_request_budget};
 use crate::server::tool_calls;
-use crate::server::tool_calls::stream_filter::StreamFilter;
 use crate::server::types::anthropic_request::AnthropicRequest;
 use crate::server::types::anthropic_response::{
     AnthropicErrorResponse, AnthropicMessageResponse, AnthropicUsage,
@@ -166,6 +165,9 @@ fn generation_error_to_response(err: anyhow::Error) -> Response {
             "api_error",
         )
         .into_response()
+    } else if let Some(message) = crate::server::serving_role::ServingRoleError::message_of(&err) {
+        AnthropicErrorResponse::new(StatusCode::SERVICE_UNAVAILABLE, message, "api_error")
+            .into_response()
     } else if is_client_generation_error(&err) {
         AnthropicErrorResponse::bad_request(err.to_string()).into_response()
     } else {
@@ -217,6 +219,10 @@ pub async fn anthropic_messages(
     let live = state.live();
     if let Some(response) = chat_unavailable_response(&state) {
         return response;
+    }
+    // See `super::generation_not_available`.
+    if let Err(refusal) = state.model_provider.ensure_generates_over_http() {
+        return generation_error_to_response(refusal);
     }
     let stream_owner = super::stream::request_stream_owner(&state, &headers);
     let conversation_id = request
@@ -460,6 +466,8 @@ fn non_stream_messages(
     let amplified = chat_carries_loop_amplifier(&translated.chat_request);
     let primed_open_thinking =
         is_prompt_primed_open_thinking(&state.thinking_markers, &prepared.prompt);
+    // A visible assistant prefill has started the content (#4082).
+    let content_started = prepared.continues_content();
     let mut options = build_generate_options_with_live(
         &translated.chat_request.params,
         &state.config,
@@ -485,7 +493,7 @@ fn non_stream_messages(
     options.priority = priority;
     // per-request Gemma 4 image soft-token budget, resolved and validated from
     // the translated `image_url` content parts. `None` when unset.
-    options.image_soft_tokens = prepared.image_soft_tokens;
+    prepared.install_media_options(&mut options);
     crate::server::model_provider::AdmissionNotification::install_expanded_check(
         &mut options,
         prepared.expanded_prompt_check.take(),
@@ -527,6 +535,12 @@ fn non_stream_messages(
 
     // Slot accounting (#1440): ties this request to a numbered slot for
     // GET /slots. Taken before `options` moves into the provider call.
+    // Qwen4 controls for this request (#3796), decided by the rule the
+    // streaming route uses, stop strings included (#4084).
+    let think_controls = crate::server::qwen4_output_markers::stream_controls(
+        crate::server::qwen4_output_markers::ThinkControls::for_state(&state).as_ref(),
+        options.stop_sequences.as_deref(),
+    );
     let slot = state.slots.begin(
         &prepared.prompt,
         super::slots::slot_params_json(&options, false),
@@ -565,7 +579,6 @@ fn non_stream_messages(
     // Parse tool calls and recover the visible/reasoning split using the
     // shared chat helpers.
     let parse_tools = tool_calls::should_parse_tool_calls(&translated.chat_request);
-    let think_controls = ThinkControls::for_state(&state);
     let shaping = ShapingText::new(
         think_controls.as_ref(),
         &state.tokenizer,
@@ -578,48 +591,47 @@ fn non_stream_messages(
         .then(|| tool_calls::inkling_output_at_limit(&shaping.text, &result.finish_reason))
         .flatten();
     let output = truncated.unwrap_or(&shaping.text);
-    let mut parsed_tools = if parse_tools {
-        let _scope = shaping.parse_scope();
-        let mut parsed = tool_calls::parse_tool_calls_with_context(
-            output,
-            translated.chat_request.tools.as_deref(),
-            primed_open_thinking,
-        );
+    // One stream filter configuration for the parse and the split, built
+    // from what the streaming route gives its filter (#4082). The replay
+    // reads a Qwen4 reply's provenance from the parse scope, so the scope
+    // covers a no-tools reply too.
+    let reply_config = tool_calls::ReplyFilterConfig::new(
+        translated
+            .chat_request
+            .tools
+            .as_deref()
+            .filter(|_| parse_tools),
+        primed_open_thinking,
+    )
+    .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer))
+    .with_content_started(content_started);
+    let scope = shaping.parse_scope();
+    // The parse walks the reply once and returns the filter's reasoning
+    // with its content (#4085).
+    let (mut parsed_tools, replayed, spans) = if parse_tools {
+        let (mut parsed, replayed, spans) =
+            tool_calls::parse_tool_reply_with_spans(output, &reply_config);
         if translated.chat_request.parallel_tool_calls == Some(false) {
             parsed.tool_calls.truncate(1);
         }
-        Some(parsed)
+        (Some(parsed), Some(replayed), spans)
     } else {
-        None
+        (None, None, None)
     };
-    // The raw reasoning fallback replays the bare call spans the parse saw,
-    // which a Qwen4 reply's tool-call provenance turns off, so it runs in the
-    // same parse scope (#4072).
-    let split_scope = parse_tools.then(|| shaping.parse_scope());
-    let (mut visible_text, mut reasoning_text) = if think_controls.is_some() {
-        super::responses::split_tool_reply_reasoning(
-            output,
-            parsed_tools.as_ref(),
-            primed_open_thinking,
-            translated
-                .chat_request
-                .tools
-                .as_deref()
-                .filter(|_| parse_tools),
-        )
-    } else {
-        split_tool_visible_reasoning(
-            output,
-            parsed_tools.as_ref(),
-            primed_open_thinking,
-            translated
-                .chat_request
-                .tools
-                .as_deref()
-                .filter(|_| parse_tools),
-        )
-    };
-    drop(split_scope);
+    let (mut visible_text, mut reasoning_text) = super::responses::split_reply_reasoning_with(
+        output,
+        parsed_tools
+            .as_ref()
+            .zip(replayed)
+            .map(|(parsed, replayed)| (parsed, replayed, spans.as_deref())),
+        &reply_config,
+        if think_controls.is_some() {
+            super::responses::ReasoningSources::ReplayFirst
+        } else {
+            super::responses::ReasoningSources::ParsedFirst
+        },
+    );
+    drop(scope);
     shaping.unmask_in_place(&mut visible_text);
     if let Some(reasoning) = &mut reasoning_text {
         shaping.unmask_in_place(reasoning);
@@ -640,14 +652,6 @@ fn non_stream_messages(
         .as_ref()
         .filter(|p| p.has_tool_calls())
         .map(|p| p.tool_calls.as_slice());
-
-    // #2394: GLM-4.1V-Thinking's `<answer>` wrapper, only for a tokenizer
-    // that defines it, as the streaming filter does.
-    let visible_text = if tool_calls::answer_wrapper_enabled(&state.tokenizer) {
-        tool_calls::strip_answer_wrapper(&visible_text)
-    } else {
-        visible_text
-    };
 
     // Anthropic stop sequences: the scheduler now truncates on a native stop
     // sequence and reports which one matched (issue #1466), so prefer its
@@ -748,6 +752,8 @@ async fn stream_messages(
     let amplified = chat_carries_loop_amplifier(&translated.chat_request);
     let primed_open_thinking =
         is_prompt_primed_open_thinking(&state.thinking_markers, &prepared.prompt);
+    // A visible assistant prefill has started the content (#4082).
+    let content_started = prepared.continues_content();
     let mut options = build_generate_options_with_live(
         &translated.chat_request.params,
         &state.config,
@@ -767,7 +773,7 @@ async fn stream_messages(
     options.priority = priority;
     // per-request Gemma 4 image soft-token budget, resolved and validated from
     // the translated `image_url` content parts. `None` when unset.
-    options.image_soft_tokens = prepared.image_soft_tokens;
+    prepared.install_media_options(&mut options);
     crate::server::model_provider::AdmissionNotification::install_expanded_check(
         &mut options,
         prepared.expanded_prompt_check.take(),
@@ -887,14 +893,15 @@ async fn stream_messages(
         );
         let mut raw_controls = Vec::new();
         let mut full_raw = String::new();
-        let mut stream_filter = if primed_open_thinking {
-            StreamFilter::new_primed_open_thinking()
-        } else {
-            StreamFilter::new()
-        }
+        // The configuration a non-streamed reply is replayed with (#4082):
+        // primed state, `<answer>` wrapper (#2394), tools when calls are parsed.
+        let mut stream_filter = crate::server::tool_calls::ReplyFilterConfig::new(
+            tools_for_parser.as_deref(),
+            primed_open_thinking,
+        )
         .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer))
-        // #3959: a bare `<function=` block is a call when tools are parsed.
-        .with_bare_function_calls(tools_for_parser.as_deref());
+        .with_content_started(content_started)
+        .stream_filter();
         let mut call_stream = tools_for_parser.as_deref().map(|tools| {
             AnthropicToolStream::new(tools, primed_open_thinking, allow_parallel_calls)
         });
@@ -1221,6 +1228,7 @@ pub async fn anthropic_count_tokens(
 /// request's primed state and `tools` as the streaming filter is, so a
 /// thinking marker inside a call is call text on both paths (#4067). A
 /// reply that holds no call falls back to the text before a primed close.
+#[cfg(test)]
 pub(crate) fn split_tool_visible_reasoning(
     raw: &str,
     parsed: Option<&tool_calls::ToolCallParseResult>,
@@ -1249,7 +1257,7 @@ pub(crate) fn split_visible_reasoning(
 /// The raw reasoning fallback with a close counted wherever it is.
 #[cfg(test)]
 fn extract_reasoning_from_raw(raw: &str) -> Option<String> {
-    super::responses::extract_reasoning_from_raw(raw, true, None)
+    super::responses::extract_reasoning_from_raw(raw, true, None, None)
 }
 
 #[cfg(test)]

@@ -52,6 +52,7 @@ use mlxcel_core::cache::{
 };
 use mlxcel_core::dtype;
 use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel};
+use mlxcel_core::layers::MlaPlaneDims;
 use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::utils::{silu, stack_arrays};
 use mlxcel_core::weights::WeightMap;
@@ -376,7 +377,7 @@ pub struct KimiK3Config {
 impl KimiK3Config {
     /// Parse and validate a top-level `config.json`.
     pub fn from_json_str(config_str: &str) -> Result<Self, String> {
-        let config: Self = serde_json::from_str(config_str)
+        let config: Self = serde_json::from_str(&crate::models::sanitize_config_json(config_str))
             .map_err(|e| format!("Failed to parse kimi_k3 config.json: {e}"))?;
         config.text_config.validate()?;
         Ok(config)
@@ -1629,9 +1630,18 @@ impl KimiK3MLAAttention {
             bits,
         )?;
         let kv_norm_weight = take_weight(weights, &format!("{prefix}.kv_a_layernorm.weight"))?;
-        let embed_q = MultiLinear::from_weights(weights, &format!("{prefix}.embed_q"), gs, bits)?;
-        let unembed_out =
-            MultiLinear::from_weights(weights, &format!("{prefix}.unembed_out"), gs, bits)?;
+        let (embed_q, unembed_out) = MultiLinear::load_mla_pair(
+            weights,
+            prefix,
+            gs,
+            bits,
+            MlaPlaneDims {
+                heads: spec.num_heads,
+                kv_lora_rank: spec.kv_lora_rank,
+                qk_nope: spec.qk_nope_head_dim,
+                v_head: spec.v_head_dim,
+            },
+        )?;
         let g_proj = if spec.use_output_gate {
             Some(UnifiedLinear::from_weights(
                 weights,

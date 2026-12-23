@@ -50,6 +50,80 @@ fn smart_resize_uses_28_pixel_grid_and_4096_visual_token_cap() {
     assert!((h as usize / 28) * (w as usize / 28) <= 4096);
 }
 
+/// The reference rule picks the floor/ceil grid closest to the image's aspect,
+/// below the cap too, and breaks exact ties in CPython set order. Expected
+/// values are the HF / mlx-vlm `smart_resize` (`list(set(product(...)))`,
+/// `min` by aspect error) run under CPython 3.14; the last twelve rows are
+/// tied cases, where the set order decides (issue #4130).
+#[test]
+fn smart_resize_matches_the_reference_grid_rule_and_tie_order() {
+    let p = processor();
+    for ((height, width), want) in [
+        ((300, 400), (308, 420)),
+        ((400, 300), (420, 308)),
+        ((1080, 1920), (1092, 1932)),
+        ((1920, 1080), (1932, 1092)),
+        ((9000, 1000), (5376, 588)),
+        ((1000, 9000), (588, 5376)),
+        ((5, 3000), (28, 3024)),
+        ((4000, 4000), (1792, 1792)),
+        ((448, 448), (448, 448)),
+        ((100, 100), (112, 112)),
+        ((720, 1280), (728, 1288)),
+        ((517, 913), (504, 896)),
+        ((35, 35), (28, 28)),
+        ((35, 42), (28, 28)),
+        ((42, 28), (28, 28)),
+        ((42, 35), (28, 28)),
+        ((42, 42), (28, 28)),
+        ((42, 49), (28, 28)),
+        ((42, 56), (28, 56)),
+        ((42, 112), (56, 112)),
+        ((42, 196), (28, 196)),
+        ((42, 224), (28, 224)),
+        ((42, 252), (56, 252)),
+        ((42, 364), (28, 364)),
+    ] {
+        assert_eq!(p.smart_resize(height, width), want, "{height}x{width}");
+    }
+}
+
+/// A strip whose aspect is above the cap leaves no floor/ceil candidate (the
+/// reference's `min` raises). The grid must still hold the token cap, and no
+/// image size may overflow the shape math.
+#[test]
+fn smart_resize_holds_the_cap_for_extreme_sizes_and_aspects() {
+    let cases = [
+        (0, 0),
+        (1, 1),
+        (0, u32::MAX),
+        (u32::MAX, 0),
+        (1, u32::MAX),
+        (u32::MAX, 1),
+        (u32::MAX, u32::MAX),
+        (40, 200_000),
+        (200_000, 40),
+        (4, 1_000_000),
+    ];
+    for max_tokens in [1usize, 16, 4096] {
+        for factor in [1u32, 28] {
+            for (height, width) in cases {
+                let (h, w) = smart_resize(height, width, factor, max_tokens);
+                assert!(h >= factor && w >= factor, "{height}x{width}: {h}x{w}");
+                assert_eq!((h % factor, w % factor), (0, 0), "{height}x{width}");
+                let cells = u64::from(h / factor) * u64::from(w / factor);
+                assert!(
+                    cells <= max_tokens as u64,
+                    "{height}x{width} cap {max_tokens} factor {factor}: {h}x{w} is {cells} cells"
+                );
+            }
+        }
+    }
+    // The long side keeps the cap and the short side one cell.
+    assert_eq!(smart_resize(40, 200_000, 28, 4096), (28, 4096 * 28));
+    assert_eq!(smart_resize(200_000, 40, 28, 4096), (4096 * 28, 28));
+}
+
 #[test]
 fn grid_and_placeholder_counts_match_merge_size() {
     let p = processor();

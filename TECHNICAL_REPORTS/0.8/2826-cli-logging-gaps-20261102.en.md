@@ -1,7 +1,9 @@
-# PR #2826: Recover offline CLI warnings and widen the startup-notice guard
+# Technical Report: PR #2826 - Recover offline CLI warnings and widen the startup-notice guard
 
 **Date**: 2026-11-02
 **Status**: Completed (PR open; closes #2725)
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

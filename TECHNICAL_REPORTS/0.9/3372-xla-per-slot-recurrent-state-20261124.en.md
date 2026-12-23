@@ -1,7 +1,9 @@
-# PR #3372: OpenXLA per-slot recurrent state in continuous batching; Mamba2 serves via mlxcel-server
+# Technical Report: PR #3372 - OpenXLA per-slot recurrent state in continuous batching; Mamba2 serves via mlxcel-server
 
 **Date**: 2026-11-24
 **Status**: PR open (closes #3340, epic #564 Phase 1 unit U4). Validated on ROCm gfx1151 with IREE `hip`. Attention-free recurrent models only: hybrids (attention plus recurrent layers) are still refused by the batch engine until #3344, and the prompt-cache guard is #3341.
+**Languages**: Rust, Shell
+**Risk Level**: Low
 
 ## Executive Summary
 
@@ -180,7 +182,7 @@ Static gates: `cargo fmt --check`; `cargo clippy --features xla-iree --all-targe
 
 - When per-slot state joins per-slot KV, put it under the same validity flag. Two flags create combinations (KV valid, state not) that no test enumerates; one flag cleared before the first copy and set after the last makes every partial store invalid by construction.
 - Starting every admit from a known zero state makes eviction free. If the admit path never reads a row's previous contents, cancel, disconnect and finish need no device work, and the isolation argument depends on one code path instead of every exit path.
-- The #3371 rule generalizes: whatever the native layer does on failure, a request refused above it never triggers that cleanup. Invalidating at the very top of each entry, before validation, is the robust form.
+- The #3371 rule generalizes: whatever the native layer does on failure, a request refused above it never triggers that cleanup. Invalidating at the very top of each entry, before validation, prevents stale state regardless of which check fails.
 - Recovery rules can differ by state kind on the same path. A KV row is append-only, so a retried step rewrites the same position; a recurrent row is a running summary, so continuing from a step of unknown progress cannot be checked by shape. Refusing every row until it is re-admitted is the rule that needs no reasoning about how far a failed step got.
 - A serve gate is also a precision gate. Comparing batched output against single-sequence output exercised more prompts and more tokens than the one-prompt oracle check in #3371, and showed the single-sequence reference itself was wrong at f16. The batched stream was right and the reference was not; checking both against the fp32 oracle is what separated the two.
 - A startup probe that runs on every checkpoint needs the most tolerant parser of any reader, and a strict check only where its result is consumed. The Gemma3n audio probe blocked Mamba2 serving without being related to it.

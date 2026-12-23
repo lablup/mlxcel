@@ -14,7 +14,7 @@
 
 //! ATEM tool-call parser used by Muse/Onyx chat templates.
 
-use super::types::{ParsedToolCall, ToolCallFormat, ToolCallParseResult};
+use super::types::{ParsedToolCall, ToolCallFormat, ToolCallParseResult, parser_content};
 
 const FUNCTION_CALLS_OPEN: &str = "<atem:function_calls>";
 const FUNCTION_CALLS_CLOSE: &str = "</atem:function_calls>";
@@ -81,7 +81,9 @@ pub fn try_atem(text: &str) -> Option<ToolCallParseResult> {
         format: Some(ToolCallFormat::Atem),
         tool_calls: calls,
         errors,
-        content: clean_atem_channel_text(&content),
+        // The reasoning channel is split out of the same text, so only the
+        // content's own cleanup can be skipped when nothing reads it.
+        content: parser_content(|| clean_atem_channel_text(&content)),
         reasoning_content,
     })
 }
@@ -232,27 +234,6 @@ fn append_channel_text(target: &mut String, text: &str) {
         target.push('\n');
     }
     target.push_str(text);
-}
-
-/// Remove ATEM control markup from user-visible content.
-pub fn strip_atem_markup(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut remaining = text;
-    while let Some(start) = remaining.find(FUNCTION_CALLS_OPEN) {
-        out.push_str(&remaining[..start]);
-        let body_start = start + FUNCTION_CALLS_OPEN.len();
-        match remaining[body_start..].find(FUNCTION_CALLS_CLOSE) {
-            Some(end) => {
-                remaining = &remaining[body_start + end + FUNCTION_CALLS_CLOSE.len()..];
-            }
-            None => {
-                remaining = "";
-                break;
-            }
-        }
-    }
-    out.push_str(remaining);
-    strip_stray_atem_tags(&out)
 }
 
 fn parse_invokes(body: &str, calls: &mut Vec<ParsedToolCall>, errors: &mut Vec<String>) {

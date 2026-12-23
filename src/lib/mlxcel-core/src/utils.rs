@@ -629,9 +629,10 @@ fn padding_mask_shape(mask: &MlxArray, builder: &str) -> (i32, i32) {
 /// padding tokens still see every real key, so no row is fully blocked and no
 /// softmax is NaN. Broadcasts against `[B, H, L, L]` scores.
 ///
-/// Used by: BERT and ModernBERT, and the embedding paths in EmbeddingGemma2,
-/// Gemma3-Embedding, LFM2, Ministral3-Embedding, Llama-Bidirec and
-/// Llama-Nemotron-VL-Embedding.
+/// Used by: BERT and ModernBERT, the embedding paths in EmbeddingGemma2,
+/// Gemma3-Embedding, LFM2, Llama-Bidirec and Llama-Nemotron-VL-Embedding,
+/// and `Ministral3`'s bidirectional forward (Nemotron-3-Embed and the
+/// Nemotron 3.5 Decision scorer).
 pub fn create_bidirectional_padding_mask(mask: &MlxArray) -> UniquePtr<MlxArray> {
     let (b, l) = padding_mask_shape(mask, "create_bidirectional_padding_mask");
     let zero_i32 = ffi::from_slice_i32(&[0], &[1, 1]);
@@ -697,7 +698,8 @@ pub fn create_causal_padding_mask(mask: &MlxArray, offset: i32) -> UniquePtr<Mlx
 /// has none keeps its own column so no softmax row is NaN.
 ///
 /// Used by: local-attention layers in ModernBERT, EmbeddingGemma2,
-/// Gemma3-Embedding and Ministral3-Embedding.
+/// Gemma3-Embedding and `Ministral3`'s bidirectional forward (Nemotron-3-Embed
+/// and the Nemotron 3.5 Decision scorer).
 pub fn create_bidirectional_window_mask(mask: &MlxArray, window: i32) -> UniquePtr<MlxArray> {
     let (b, l) = padding_mask_shape(mask, "create_bidirectional_window_mask");
     assert!(
@@ -1594,7 +1596,7 @@ pub fn softplus(x: &MlxArray) -> UniquePtr<MlxArray> {
 ///
 /// Used by: GPT-NeoX (`gpt_neox.rs`) and the Youtu-VL merger
 /// (`youtu_vl_merger.rs`). Calls spelled `mlxcel_core::gelu_approx` use the
-/// crate-root FFI function. See `docs/gelu-call-sites.md` for the upstream
+/// crate-root FFI function. See `docs/notes/gelu-call-sites.md` for the upstream
 /// formulas. Find the calls to this wrapper with
 /// `grep -rln '\butils::gelu_approx(' src --include='*.rs' | grep -v 'tests\.rs$'`.
 #[inline]

@@ -1,11 +1,8 @@
 # Technical Report: PR #2218 - Recalibrating the Joint Top-k + Top-p Rejection Vocab Cap on ROCm
 
 **Date**: 2026-10-08
-
 **Status**: Implemented and verified on the gfx1151 host (ROCm/HIP); code head `7d737d49` rebased on main `ae343d84`, PR open, pending merge. Closes #2157, part of #1801.
-
 **Languages**: C++ (`mlx_cxx_bridge.cpp`, `mlx_cxx_bridge.h`), Rust (`lib.rs`, `sampling_rejection_tests.rs`, `examples/rejection_sampling_microbench.rs`, `src/bin/bench_decode.rs`), shell (`scripts/bench_decode.sh`), Markdown (benchmark page, `installation.md`, `environment-variables.md`)
-
 **Risk Level**: Low. Only the value of one routing constant changes, and only in ROCm builds: a ROCm build now sends top-k together with top-p to the rejection kernel up to vocab 152064 instead of 32768. `MLXCEL_SAMPLING_REJECTION=0` restores the stock chain. Metal and CUDA builds keep 32768, but that arm was not run on this host.
 
 ## Executive Summary

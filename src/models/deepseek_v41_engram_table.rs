@@ -40,7 +40,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use mlxcel_core::{MlxArray, UniquePtr};
 
@@ -141,23 +141,16 @@ fn canonical(raw: &str) -> String {
 }
 
 /// Resolve a shard name from the index against the model directory, refusing
-/// names that escape it (an absolute path or a `..` component would let a
-/// malicious index read an arbitrary file).
+/// names that are not a single plain filename (an absolute path, a `..`
+/// component, a nested path or `.` would let a malicious index read another
+/// file than a shard in this directory; #4206).
 fn shard_path(model_dir: &Path, shard: &str) -> Result<PathBuf, String> {
-    let candidate = Path::new(shard);
-    if candidate.is_absolute()
-        || candidate.components().any(|component| {
-            matches!(
-                component,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        })
-    {
+    if !mlxcel_model_spec::shard::is_plain_shard_name(shard) {
         return Err(format!(
             "safetensors index shard {shard:?} escapes the model directory"
         ));
     }
-    Ok(model_dir.join(candidate))
+    Ok(model_dir.join(shard))
 }
 
 /// Canonical tensor name -> (shard filename, raw tensor name).
@@ -379,6 +372,21 @@ impl OffloadedEngramTable {
                 "{prefix}.biases has {} rows, but the weight has {rows}",
                 biases.rows
             ));
+        }
+        // A quantized table is dequantized on every lookup, and MLX's
+        // `dequantize` throws on a non-uint32 packed plane, or on non-uint8
+        // scales of a bias-free (block-float) one, mid-generation where the
+        // throw is an uncatchable abort. Refuse both at open (issue #4119).
+        if let Some(scales) = &scales {
+            let weight_name = format!("{prefix}.weight");
+            mlxcel_core::layers::check_packed_weight_dtype(&weight_name, weight.dtype)?;
+            if biases.is_none() {
+                mlxcel_core::layers::check_block_float_scales_dtype(
+                    &weight_name,
+                    &format!("{prefix}.scales"),
+                    scales.dtype,
+                )?;
+            }
         }
         // A packed plane stores `dims * bits / 32` uint32 per row.
         let dims = if scales.is_some() && weight.dtype == mlxcel_core::dtype::UINT32 {

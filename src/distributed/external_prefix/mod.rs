@@ -24,7 +24,11 @@ pub mod codec;
 pub mod config;
 pub mod fs_adapter;
 pub mod identity;
+#[cfg(unix)]
+pub(crate) mod lmcache;
 pub mod metrics;
+#[cfg(unix)]
+pub(crate) mod mooncake;
 pub mod worker;
 
 use crate::server::prompt_cache::{BlockHashChain, PromptCacheKey};
@@ -223,5 +227,54 @@ mod tests {
         let divergent = chunks(&[1, 2, 3, 9, 5]);
         assert_eq!(original[0], divergent[0]);
         assert_ne!(original[1], divergent[1]);
+    }
+
+    /// Issue #4106: a shard is named under the request's `cache_salt`, so a
+    /// salted prefix is never restored into another salt or an unsalted
+    /// request, while the unsalted names stay what they were.
+    #[test]
+    fn cache_salt_scopes_every_chunk_key() {
+        use crate::server::prompt_cache::CacheSalt;
+        let layout = codec::tests::layout();
+        let tokens: Vec<i32> = (0..8).map(|t| t * 31 + 5).collect();
+        let keys = |salt: Option<&str>| {
+            let seed = salt
+                .and_then(|s| CacheSalt::parse(s).unwrap())
+                .map(|s| s.seed());
+            let mm = MultimodalDigest::empty();
+            let prompt = PromptCacheKey::new_full("", None, "template", None, mm, &tokens)
+                .with_cache_salt_seed(seed);
+            let apc = BlockHashChain::compute_with_mm_seeded(
+                &tokens,
+                1,
+                ApcHashAlgo::Sha256,
+                &mm,
+                prompt.apc_seed(),
+            );
+            chunk_chain(codec::tests::identity(), layout, prompt, &apc, 4)
+                .unwrap()
+                .iter()
+                .map(ChunkSpec::key)
+                .collect::<Vec<_>>()
+        };
+        let unsalted_before = {
+            let mm = MultimodalDigest::empty();
+            let apc = BlockHashChain::compute_with_mm(&tokens, 1, ApcHashAlgo::Sha256, &mm);
+            let prompt = PromptCacheKey::new_full("", None, "template", None, mm, &tokens);
+            chunk_chain(codec::tests::identity(), layout, prompt, &apc, 4)
+                .unwrap()
+                .iter()
+                .map(ChunkSpec::key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(None), unsalted_before);
+        assert_eq!(keys(Some("org-a")), keys(Some("org-a")));
+        for (a, (b, plain)) in keys(Some("org-a"))
+            .iter()
+            .zip(keys(Some("org-b")).iter().zip(keys(None).iter()))
+        {
+            assert_ne!(a, b);
+            assert_ne!(a, plain);
+        }
     }
 }

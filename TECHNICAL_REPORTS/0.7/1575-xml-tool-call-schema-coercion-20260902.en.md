@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-02
 **Author**: mlxcel maintainers
-**Reviewer**: pending
 **Status**: Completed
 **Languages**: Rust
 **Risk Level**: Medium
@@ -115,7 +114,7 @@ The first commit removed every lenient rule the old guesser had (`yes`/`on` to t
 
 **Rationale:**
 
-The distinction that matters is not "lenient versus strict", it is whether the leniency has a declared type behind it. `yes` meaning `true` is a guess about English when nothing declares a type, and a reasonable reading when the schema says `boolean`. So `coerce_xml_param` applies the boolean word list only under a `boolean` declaration, and `null` yields JSON null everywhere except a plain `string` declaration, where the text is what the tool asked for. A nullable declaration (`{"type": ["string", "null"]}`) still takes the null, because there the schema says both are possible and the bare word is the only null these grammars can spell.
+Whether a lenient rule applies depends on whether a declared type justifies it. `yes` meaning `true` is a guess about English when nothing declares a type, and a reasonable reading when the schema says `boolean`. So `coerce_xml_param` applies the boolean word list only under a `boolean` declaration, and `null` yields JSON null everywhere except a plain `string` declaration, where the text is what the tool asked for. A nullable declaration (`{"type": ["string", "null"]}`) still takes the null, because there the schema says both are possible and the bare word is the only null these grammars can spell.
 
 **Trade-offs:**
 

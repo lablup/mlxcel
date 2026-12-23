@@ -160,8 +160,12 @@ impl YoutuVlVisionConfig {
     }
 
     pub(crate) fn from_json_str(text: &str) -> Result<Self, String> {
-        let root: Value =
-            serde_json::from_str(text).map_err(|error| format!("parse config.json: {error}"))?;
+        let (root, quoted_non_finite) =
+            mlxcel_model_spec::config::parse_hf_config_json_tracked(text)
+                .map_err(|error| format!("parse config.json: {error}"))?;
+        if quoted_non_finite {
+            return Err("config.json has a bare Infinity or NaN number, which the Youtu-VL vision reader does not accept".to_string());
+        }
         if root.get("model_type").and_then(Value::as_str) != Some("youtu_vl") {
             return Err("Youtu-VL IREE vision requires model_type=youtu_vl".to_string());
         }

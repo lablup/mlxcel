@@ -1,4 +1,4 @@
-# Technical Report: PR #1868 — Model catalog projection
+# Technical Report: PR #1868 - Model catalog projection
 
 **Date**: 2026-09-12
 **Status**: Open PR; final focused CPU validation plus prior root full-workspace and real-model gates complete; GB10 CI unavailable

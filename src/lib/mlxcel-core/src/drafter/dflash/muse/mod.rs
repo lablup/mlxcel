@@ -42,6 +42,7 @@ pub mod cache;
 pub mod config;
 pub mod drafter;
 pub mod model;
+mod rows;
 
 pub use attention::{
     MuseAssistantAttention, bidirectional_sliding_mask, bidirectional_sliding_mask_bool,

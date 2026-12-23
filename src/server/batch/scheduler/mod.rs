@@ -1397,6 +1397,10 @@ mod scheduler_whole_prompt_hit_tests;
 #[cfg(test)]
 #[path = "../scheduler_prompt_lookup_tests.rs"]
 mod scheduler_prompt_lookup_tests;
+#[cfg(test)]
+pub(crate) use scheduler_prompt_lookup_tests::{
+    chunked_cycle_llama_scheduler_for_tests, cycle_llama_scheduler_for_tests,
+};
 
 #[cfg(test)]
 #[path = "../scheduler_inkling_prompt_lookup_tests.rs"]
@@ -1469,6 +1473,10 @@ mod scheduler_decode_graphs_tests;
 #[cfg(test)]
 #[path = "../scheduler_prompt_cache_metrics_tests.rs"]
 mod scheduler_prompt_cache_metrics_tests;
+
+#[cfg(test)]
+#[path = "../scheduler_cache_salt_tests.rs"]
+mod scheduler_cache_salt_tests;
 
 /// Resolve a request's context-retention values against the server policy
 /// (#1472), pure so the arithmetic is unit-testable without a scheduler.

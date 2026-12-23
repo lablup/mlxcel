@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::last_row_logits_harness::last_row_case;
-use super::mixed_cache_batched_decode_tests::{dense_config, dense_weights, patterned};
+use super::mixed_cache_batched_decode_tests::{dense_config, dense_weights_with_hidden, patterned};
 use crate::loaded_model::LoadedModel;
 use mlxcel_core::weights::WeightMap;
 use serde_json::{Value, json};
@@ -32,15 +32,23 @@ fn config() -> Value {
     cfg
 }
 
-fn fixture_weights() -> WeightMap {
-    let mut weights = dense_weights();
+fn backbone(hidden: i32) -> WeightMap {
+    let mut weights = dense_weights_with_hidden(hidden);
     for layer in 0..2 {
         weights.insert(
             format!("model.layers.{layer}.self_attn.softmax_offset"),
             patterned(&[2], layer + 1),
         );
     }
-    let mlp = "model.layers.1.mlp";
+    weights
+        .into_iter()
+        .map(|(k, v)| (format!("language_model.{k}"), v))
+        .collect()
+}
+
+fn fixture_weights() -> WeightMap {
+    let mut weights = backbone(8);
+    let mlp = "language_model.model.layers.1.mlp";
     weights.insert(format!("{mlp}.gate.weight"), patterned(&[3, 8], 7));
     for e in 0..3 {
         for (name, shape) in [
@@ -55,9 +63,6 @@ fn fixture_weights() -> WeightMap {
         }
     }
     weights
-        .into_iter()
-        .map(|(k, v)| (format!("language_model.{k}"), v))
-        .collect()
 }
 
 fn detect(cfg: &Value) -> Result<super::ModelType, String> {
@@ -276,16 +281,26 @@ fn moe_block_forward_applies_the_routing_epsilon_and_fp32_accumulation() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use super::laguna::RouterScoreFunc;
     use super::laguna_layers::{MLPType, router_scores, router_select};
-    use super::switch_layers::moe_weighted_sum;
+    use super::switch_layers::{
+        HONEST_EXPERT_GROUP_SIZE, insert_honest_affine_swiglu_experts, moe_weighted_sum,
+    };
     use mlxcel_core::{MlxArray, array_equal, astype, dtype, eval, from_slice_f32, full_f32};
     let mut cfg = config();
     cfg["num_experts_per_tok"] = json!(2);
     cfg["norm_topk_prob"] = json!(true);
-    let mut w = fixture_weights();
-    // logits = -5.75 * sum(x) with every x near 1, about -46 (sigmoid near 1e-20).
+    // CPU gather_mm requires f32. Use affine experts via gather_qmm so
+    // the reduction still receives bf16 expert outputs.
+    let gpu = mlxcel_core::default_device_is_gpu();
+    let width = if gpu { 8 } else { HONEST_EXPERT_GROUP_SIZE };
+    let mut w = if gpu {
+        fixture_weights()
+    } else {
+        backbone(width)
+    };
+    // Keep logits near -46 (sigmoid near 1e-20) at either width.
     w.insert(
         "language_model.model.layers.1.mlp.gate.weight".into(),
-        full_f32(&[3, 8], -5.75, dtype::FLOAT32),
+        full_f32(&[3, width], -46.0 / width as f32, dtype::FLOAT32),
     );
     w.insert(
         "language_model.model.layers.1.mlp.expert_bias".into(),
@@ -295,6 +310,17 @@ fn moe_block_forward_applies_the_routing_epsilon_and_fp32_accumulation() {
         .into_iter()
         .map(|(key, a)| (key, astype(&a, dtype::BFLOAT16)))
         .collect();
+    if !gpu {
+        cfg["hidden_size"] = json!(width);
+        cfg["moe_intermediate_size"] = json!(width);
+        insert_honest_affine_swiglu_experts(
+            &mut w,
+            "language_model.model.layers.1.mlp.switch_mlp",
+            3,
+            width,
+            width,
+        );
+    }
     let LoadedModel::Flint(wrapper) = load(&cfg, &mut w).unwrap() else {
         unreachable!()
     };
@@ -302,7 +328,10 @@ fn moe_block_forward_applies_the_routing_epsilon_and_fp32_accumulation() {
         panic!("layer 1 is a MoE layer")
     };
     let x = astype(
-        &mlxcel_core::add(&patterned(&[4, 8], 5), &full_f32(&[1], 1.0, dtype::FLOAT32)),
+        &mlxcel_core::add(
+            &patterned(&[4, width], 5),
+            &full_f32(&[1], 1.0, dtype::FLOAT32),
+        ),
         dtype::BFLOAT16,
     );
     let out = block.forward(&x);
@@ -312,6 +341,7 @@ fn moe_block_forward_applies_the_routing_epsilon_and_fp32_accumulation() {
     let bias = block.e_score_correction_bias.as_deref();
     let (indices, _) = router_select(&scores, bias, 2, true, 1.0, 1e-20);
     let experts = block.switch_mlp.forward(&x, &indices);
+    assert_eq!(mlxcel_core::array_dtype(&experts), dtype::BFLOAT16);
     let combine = |epsilon: f32, fp32: bool| {
         let (_, weights) = router_select(&scores, bias, 2, true, 1.0, epsilon);
         let experts = if fp32 {
@@ -408,36 +438,34 @@ fn chunked_prefill_and_single_token_decode_match_all_full_prefill_rows() {
 fn bfloat16_activations_reach_an_fp32_output_head() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::{array_dtype, astype, dtype, eval, from_slice_i32};
-    let w = fixture_weights();
-    let mut weights = w
-        .into_iter()
-        .map(|(key, a)| (key, astype(&a, dtype::BFLOAT16)))
-        .collect();
-    let LoadedModel::Flint(wrapper) = load(&config(), &mut weights).unwrap() else {
-        unreachable!()
-    };
-    let model = &wrapper.model;
-    let logits =
-        model.forward_with_caches(&from_slice_i32(&[3], &[1, 1]), &mut model.make_caches());
-    eval(&logits);
-    assert_eq!(array_dtype(&logits), dtype::FLOAT32);
-
-    // A tied head projects through the embedding planes, also in FP32.
-    let mut cfg = config();
-    cfg["tie_word_embeddings"] = json!(true);
-    let mut weights: WeightMap = fixture_weights()
-        .into_iter()
-        .filter(|(key, _)| !key.contains("lm_head"))
-        .map(|(key, a)| (key, astype(&a, dtype::BFLOAT16)))
-        .collect();
-    let LoadedModel::Flint(wrapper) = load(&cfg, &mut weights).unwrap() else {
-        unreachable!()
-    };
-    let model = &wrapper.model;
-    let logits =
-        model.forward_with_caches(&from_slice_i32(&[3], &[1, 1]), &mut model.make_caches());
-    eval(&logits);
-    assert_eq!(array_dtype(&logits), dtype::FLOAT32);
+    for tied in [false, true] {
+        let mut cfg = config();
+        if tied {
+            cfg["tie_word_embeddings"] = json!(true);
+        }
+        // The fixture already includes dense weights for both layers.
+        // CPU gather_mm cannot execute bf16 experts.
+        if !mlxcel_core::default_device_is_gpu() {
+            cfg["mlp_only_layers"] = json!([0, 1]);
+        }
+        let mut weights: WeightMap = fixture_weights()
+            .into_iter()
+            .filter(|(key, _)| !tied || !key.contains("lm_head"))
+            .map(|(key, a)| (key, astype(&a, dtype::BFLOAT16)))
+            .collect();
+        let LoadedModel::Flint(wrapper) = load(&cfg, &mut weights).unwrap() else {
+            unreachable!()
+        };
+        let model = &wrapper.model;
+        let (logits, hidden) = model.forward_with_capture(
+            &from_slice_i32(&[3], &[1, 1]),
+            &mut model.make_caches(),
+            &[model.layers.len() - 1],
+        );
+        eval(&logits);
+        assert_eq!(array_dtype(&hidden[0]), dtype::BFLOAT16, "tied={tied}");
+        assert_eq!(array_dtype(&logits), dtype::FLOAT32, "tied={tied}");
+    }
 }
 
 #[test]

@@ -68,6 +68,7 @@ pub mod moondream2_prompt;
 pub mod moondream3_prompt;
 pub mod muse_glimmer_prompt;
 pub(crate) mod muse_glimmer_runtime;
+pub(crate) mod muse_glimmer_video_runtime;
 pub mod phi3v_prompt;
 pub mod phi4_siglip_prompt;
 pub mod phi4mm_prompt;
@@ -84,6 +85,8 @@ pub mod vlm_prompt;
 pub mod vlm_runtime;
 #[cfg(feature = "xla-backend")]
 pub mod xla_image_prefill;
+#[cfg(feature = "xla-backend")]
+pub(crate) mod xla_vision_capacity;
 pub mod youtu_vl_prompt;
 
 #[cfg(test)]

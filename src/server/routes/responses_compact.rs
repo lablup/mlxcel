@@ -34,6 +34,7 @@ use super::chat::{
     build_generate_options_with_live, build_prompt_cache_request_context,
     is_prompt_primed_open_thinking,
 };
+use super::chat_compaction::SummaryFit;
 use super::prompt_inspection::{count_prompt_tokens, render_chat_prompt};
 use super::responses_compact_media::MediaCache;
 use crate::server::request_options::resolve_server_max_tokens_with_live;
@@ -62,7 +63,7 @@ use crate::server::{AppState, LiveSettings};
 
 /// POST /v1/responses/compact and POST /responses/compact
 pub async fn compact_response(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
-    if let Some(response) = super::chat_not_available(&state) {
+    if let Some(response) = super::generation_not_available(&state) {
         return response.into_response();
     }
     match compact(&state, body).await {
@@ -323,6 +324,8 @@ fn compaction_response_object(
 ) -> crate::server::types::responses_response::ResponseObject {
     let usage = |pick: fn(&SummaryPass) -> usize| answer.map(|a| pick(&a.summary)).unwrap_or(0);
     let mut response = build_response_object(OutboundContext {
+        tool_names: None,
+        timings: None,
         response_id: frame.response_id,
         model_id: state.display_model_id().to_string(),
         created_at: frame.created_at,
@@ -425,6 +428,7 @@ fn stream_compaction_answer(
                     },
                     ResponseStreamEvent::Completed {
                         sequence_number: emitter.next_seq(),
+                        timings: completed.timings.clone(),
                         response: completed,
                     },
                 ]
@@ -614,11 +618,23 @@ impl CompactionBackend for ResponsesCompactionBackend<'_> {
         let (chat, prepared) = if let Some(fitting) = fitting {
             fitting
         } else {
-            let (chat, prepared, fits) = self.prepare_summary(head).await?;
-            if !fits {
-                return Err(CompactionError::ContextLengthExceeded(
-                    "the summary prompt and output budget exceed the active context window; original context preserved".into(),
-                ));
+            let (chat, mut prepared) = self.render_summary(head).await?;
+            // A media prompt's length is known only after the worker expands
+            // its media, so counting it here costs a second worker round trip.
+            // When the scheduler runs the expanded-prompt check, that check
+            // (installed on each attempt by `generate_prepared_summary`) is the
+            // guard: it refuses an over-window prompt after expansion. Without
+            // it (dedicated workers) the prompt is counted like a text one.
+            if prepared.carries_media() && self.state.model_provider.can_check_expanded_prompt() {
+                let context = self.state.effective_context_size();
+                prepared.expanded_prompt_check = Some(
+                    crate::server::model_provider::ExpandedPromptCheck::new(context, context),
+                );
+            } else {
+                let fit = self.summary_fit(&mut prepared).await?;
+                if !fit.fits() {
+                    return Err(fit.overflow_error());
+                }
             }
             (chat, prepared)
         };
@@ -631,7 +647,9 @@ impl CompactionBackend for ResponsesCompactionBackend<'_> {
     }
 
     async fn summary_fits(&self, head: &[ResponseInputItem]) -> Result<bool, CompactionError> {
-        let (chat, prepared, fits) = self.prepare_summary(head).await?;
+        let (chat, mut prepared) = self.render_summary(head).await?;
+        // The multi-pass search needs the number, so media is counted here.
+        let fits = self.summary_fit(&mut prepared).await?.fits();
         if fits {
             *self.fitting_summary.lock().unwrap() = Some((chat, prepared));
         }
@@ -640,30 +658,42 @@ impl CompactionBackend for ResponsesCompactionBackend<'_> {
 }
 
 impl ResponsesCompactionBackend<'_> {
-    async fn prepare_summary(
+    /// Render the summary request for `head` under the largest summary budget.
+    async fn render_summary(
         &self,
         head: &[ResponseInputItem],
     ) -> Result<
         (
             ChatCompletionRequest,
             crate::server::chat_request::PreparedChatRequest,
-            bool,
         ),
         CompactionError,
     > {
         let budget = self.retry_budget().unwrap_or(self.summary_tokens);
         let chat = self.summary_request(head, budget).await?;
-        let mut prepared = render_chat_prompt(self.state, self.live, chat.clone())
+        let prepared = render_chat_prompt(self.state, self.live, chat.clone())
             .await
             .map_err(CompactionError::Response)?;
-        let count =
-            super::chat_compaction::count_prepared(self.state, self.live, &mut prepared).await?;
+        Ok((chat, prepared))
+    }
+
+    /// Count a rendered summary prompt against the window.
+    async fn summary_fit(
+        &self,
+        prepared: &mut crate::server::chat_request::PreparedChatRequest,
+    ) -> Result<SummaryFit, CompactionError> {
+        let budget = self.retry_budget().unwrap_or(self.summary_tokens);
+        let prompt_tokens =
+            super::chat_compaction::count_prepared(self.state, self.live, prepared).await?;
         let max_tokens =
             resolve_server_max_tokens_with_live(&self.state.config, self.live, Some(budget));
         // The Responses summary budget is relative to the model window. The
         // worker checks how much KV the input actually needs at admission.
-        let fits = count.saturating_add(max_tokens) <= self.state.effective_context_size();
-        Ok((chat, prepared, fits))
+        Ok(SummaryFit {
+            prompt_tokens,
+            max_tokens,
+            context: self.state.effective_context_size(),
+        })
     }
 }
 
@@ -755,8 +785,15 @@ pub(super) async fn generate_prepared_summary(
         resolve_server_max_tokens_with_live(&state.config, live, chat.params.max_tokens);
     let primed_open_thinking =
         is_prompt_primed_open_thinking(&state.thinking_markers, &prepared.prompt);
+    let content_started = prepared.continues_content();
     let mut options = build_generate_options_with_live(&chat.params, &state.config, live, false);
-    options.image_soft_tokens = prepared.image_soft_tokens;
+    prepared.install_media_options(&mut options);
+    // A media prompt is bounded by the check after media expansion; a no-op
+    // for callers that counted the prompt instead.
+    crate::server::model_provider::AdmissionNotification::install_expanded_check(
+        &mut options,
+        prepared.expanded_prompt_check.take(),
+    );
     // The model-side reasoning effort (#3435); `None` unless the model steers.
     options.model_reasoning_effort = prepared.model_reasoning_effort.clone();
     options.pre_rendered_prompt_tokens = prepared.prompt_token_ids.take();
@@ -772,6 +809,12 @@ pub(super) async fn generate_prepared_summary(
         &prepared.image_data,
         &prepared.audio_data,
         prepared.boundary_renders(),
+    );
+    // Qwen4 controls for this request (#3796), decided by the rule the
+    // streaming route uses, stop strings included (#4084).
+    let think_controls = crate::server::qwen4_output_markers::stream_controls(
+        crate::server::qwen4_output_markers::ThinkControls::for_state(state).as_ref(),
+        options.stop_sequences.as_deref(),
     );
     let slot = state.slots.begin(
         &prepared.prompt,
@@ -826,7 +869,7 @@ pub(super) async fn generate_prepared_summary(
     let reached_budget = result.finish_reason == "length";
     // Qwen4 (#3796): a thinking marker the summary spells is text.
     let shaping = crate::server::qwen4_output_markers::ShapingText::new(
-        crate::server::qwen4_output_markers::ThinkControls::for_state(state).as_ref(),
+        think_controls.as_ref(),
         &state.tokenizer,
         &result.generated_token_ids,
         &result.text,
@@ -836,14 +879,14 @@ pub(super) async fn generate_prepared_summary(
             crate::server::model_provider::StopKind::Word(_)
         ),
     );
-    let (mut text, _reasoning) =
-        super::responses::split_reasoning(&shaping.text, None, primed_open_thinking);
-    shaping.unmask_in_place(&mut text);
-    let text = if tool_calls::answer_wrapper_enabled(&state.tokenizer) {
-        tool_calls::strip_answer_wrapper(&text)
-    } else {
-        text
+    let mut text = {
+        let config = tool_calls::ReplyFilterConfig::new(None, primed_open_thinking)
+            .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer))
+            .with_content_started(content_started);
+        let _scope = shaping.parse_scope();
+        tool_calls::final_reply(&shaping.text, &config).content
     };
+    shaping.unmask_in_place(&mut text);
     Ok(SummaryGeneration {
         pass: SummaryPass {
             text,

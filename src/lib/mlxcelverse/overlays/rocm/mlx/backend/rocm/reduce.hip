@@ -14,9 +14,12 @@ void Reduce::eval_gpu(const std::vector<array>& inputs, array& out) {
   assert(inputs.size() == 1);
   array in = inputs[0];
 
-  // Make sure no identity reductions trickle down here.
+  // Make sure no identity reductions trickle down here. Equal sizes are not
+  // one: an empty input reduces to an empty output (handled just below), and
+  // reducing size-1 axes keeps the size (the copy path further down). HIP
+  // objects are built without NDEBUG, so the upstream `out.size() !=
+  // in.size()` assert aborted the process on both.
   assert(!axes_.empty());
-  assert(out.size() != in.size());
 
   auto& s = stream();
   auto& encoder = rocm::get_command_encoder(s);

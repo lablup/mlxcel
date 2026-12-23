@@ -254,11 +254,53 @@ On an M1 Ultra (Llama-3.2-1B-Instruct, greedy) `f16` is ~1.9x the `f32` tok/s an
 token-exact with it. The same graph change also speeds up the CPU path. Weights
 are uploaded f32 and demoted in the graph. Keeping the resident weights small is
 the separate weight-quantization axis (`MLXCEL_XLA_QUANT=packed`, issue #516): an
-MLX 4/8-bit checkpoint uploads the packed `ui32` weight + f16 scales/biases and
+MLX 4/8-bit checkpoint uploads the packed `ui32` weight + its own f16, bf16 or f32 scales/biases and
 dequantizes in the graph. It is token-exact but off by default, because IREE does
 not fuse the in-graph dequant into the matmul on CUDA, so it regresses throughput
 (see "int8 packed dequant on GB10 / CUDA" below). This is a transferable,
 correctness-first lever; it does not close the gap to MLX (see the perf note above).
+
+### Checkpoint layouts (issue #4191)
+
+The weight upload addresses every shard of a checkpoint by tensor name (`src/checkpoint_shards.rs`), so a tensor and its quantization companions may sit in different shards (`olmo-3.1-32b-think-4bit` stores `up_proj.biases` in a later shard than the `.weight` and `.scales`). A name stored in two shards is refused when a graph weight reads it.
+
+Checkpoints that store MoE experts one tensor each (stock Mixtral `experts.{e}.{w1,w3,w2}` and Qwen1.5-MoE `experts.{e}.{gate,up,down}_proj`) load too: the upload stacks the per-expert tensors into the `[experts, ...]` bank the graph takes, in index order. Every expert must share one dtype and shape, the count must match the config, and a per-expert tensor stored in two shards is refused. The names come from `mlxcel_model_spec::expert_layout`, the rule the MLX loader stacks with.
+
+A checkpoint that nests a family's tensors under another root resolves once per checkpoint (`src/checkpoint_root.rs`, rules in `mlxcel_model_spec::tensor_names`): Qwen3.5 text under `model.language_model.`, `language_model.model.` (mlx-vlm) or bare `model.`, and Gemma 3n audio under `model.` or at the top level. A checkpoint under none of the known roots, or under two, fails naming the probe tensor.
+
+### Dense families (issue #4194)
+
+A dense decoder that differs from Llama only in configuration is one row of the table in `src/emitter/dense_family.rs`, keyed by the `config.json` `model_type`. The backend-neutral facts of each row (norm kind, block layout, query/key norm, RoPE layout and base, tie default) come from `mlxcel_model_spec::dense_family`, which the MLX `olmo`, `ernie4_5`, `glm4` and `hunyuan_v1_dense` models read too. The rows cover `llama`, `mistral`, `minicpm`, `seed_oss`, `mimo`, `internlm3`, `exaone`, `granite`, `cohere`, `cohere2`, `stablelm`, `starcoder2`, `ernie4_5`, `exaone4`, `hunyuan_v1_dense`, `olmo` and `glm4`. GraniteMoE (`granitemoe`) is not a row, but it takes its attention block from the `granite` row and its MoE FFN from `src/emitter/moe_families.rs`.
+
+A row refuses at load, naming the field, any variant the graph cannot reproduce. For the `mistral`, `ernie4_5`, `exaone4` and `olmo` rows this includes a non-null Mistral `sliding_window` (v0.1; v0.2 and later write `null`), ERNIE 4.5 `use_bias = true`, EXAONE 4 hybrid attention (`sliding_window_pattern`, or a `layer_types` entry other than `full_attention`) and the OLMo options listed in `src/emitter/dense_family_readers.rs` (for example `clip_qkv` or grouped key/value heads).
+
+### Per-layer attention table and Gemma 4 (issue #4199)
+
+The shared attention core reads each layer's attention shape from one `LayerAttn` row (`src/emitter/layer_attn.rs`): sliding or full, the window, the head size, the KV-head count, whether the value is the key projection, the RoPE table and rotated width, and the layer whose K/V it reads (Gemma 4 E2B / E4B, see the next section). A uniform family stores no table: `Config::layer_attn` builds its row from the global config fields, so its graphs are byte-identical to the ones emitted before the table existed. A family whose layers differ stores a table in `Config::layer_attn_table`.
+
+The KV cache stays one `[slabs, capacity, cache_heads, cache_dim]` tensor, one slab per layer that owns its K/V. When a stored table has a row whose KV shape differs from the global `[n_kv, head_dim]` (Gemma 4), a cache row is `[1, max(n_kv * head_dim)]`, and each layer reads and writes its own `n_kv * head_dim` prefix of it, so the runtime's cache contract is the one MLA already uses. A table whose rows all have the global shape (Llama 4) keeps the standard `[n_kv, head_dim]` row (`Config::table_flattens_cache`).
+
+A row's `kind` is `Full`, `Sliding` (key `s` iff `pos - s < window`) or `Chunked` (Llama 4: key `s` iff `s <= pos` and `s / window == pos / window`). Each graph builds one windowed key mask over its causal mask, sliding or chunked (`Config::attn_window`), and the windowed rows read it; a table that mixes sliding and chunked rows is refused. Whether a layer rotates with RoPE is its row's `rope` (`Config::layer_uses_rope`), for a stored table and for the rows a uniform family derives (SmolLM3's NoPE mask, Cohere2's full layers), so the NoPE gate is read in one place.
+
+Gemma 4 (`gemma4` and `gemma4_unified` wrappers, text decoders `gemma4_text` and `gemma4_unified_text`) is the first stored table. Its row in `src/emitter/dense_family.rs` uses the reader in `src/emitter/gemma4_config.rs`, and the layer facts come from `mlxcel_model_spec::gemma4_layout`, which the MLX Gemma 4 model reads too. Sliding layers use `head_dim` heads, `num_key_value_heads` and plain RoPE at the sliding base. Full layers use `global_head_dim` heads, `num_global_key_value_heads`, the key projection as the value (`attention_k_eq_v`, no `v_proj` tensor) and proportional partial RoPE (`RopeScaling::Proportional` in `src/emitter/rope.rs`: the exponents are normalized by the whole head and only the leading `partial_rotary_factor` of the pairs rotates). The block adds a weightless RMSNorm on each value head, a learned `[1]` scalar on each layer output, a unit attention scale and the final logit soft-cap. Only the text decoder is compiled; the vision and audio towers are not read.
+
+The 26B-A4B checkpoints (`enable_moe_block`, #4233) run on the shared MoE primitive. Every layer keeps its dense GeGLU MLP and adds a routed GeGLU bank beside it (`MoeConfig::parallel_dense`): `post_feedforward_layernorm(post_feedforward_layernorm_1(mlp(pre_feedforward_layernorm(x))) + post_feedforward_layernorm_2(experts(pre_feedforward_layernorm_2(x))))` over the post-attention residual `x`. The router (`MoeScoring::TopKSoftmax`) projects `rms_norm(x) * scale * hidden^-0.5`, takes the top `top_k_experts` raw logits with the single-result top-k, and weights them by the softmax over the picks times `per_expert_scale`. The experts use `ExpertAct::GeGlu`. The config fields and tensor names come from `mlxcel_model_spec::gemma4_moe`, which the MLX model reads too. An affine bank stays packed on device (`Config::packed_expert_bank`); the f32 bank of the 4-bit checkpoint would need about 91 GB.
+
+Refused at load, by name: a proportional sliding-layer RoPE. The quantized projection paths (`MLXCEL_XLA_QUANT=packed` and `native`) cover a stored table (#4250): a K=V layer declares no `v_proj` operand and reads its packed key projection as the value. `packed` is read by the single-sequence engine only, `native` needs f16 scales and biases (the mlx-community Gemma 4 conversions store bf16, so they fall back), and a projection with its own bits, or one left unquantized, dequantizes the whole set at load. The 26B-A4B checkpoints, like every MoE config, keep their attention and dense MLP projections dequantized. The `proportional` `rope_type` is accepted only for the Gemma 4 text decoders. The superseded uniform batched decode graph refuses a stored table; serving decodes through the ragged graph. ModelOpt NVFP4 checkpoints (`gemma-4-31b-it-nvfp4`) are refused by the quantization gate before the family reader runs.
+
+### Gemma 4 E2B / E4B: KV sharing and per-layer input embeddings (issue #4234)
+
+The E2B and E4B text decoders add three things to the Gemma 4 table, all read by `src/emitter/gemma4_config.rs`.
+
+- KV sharing. The last `num_kv_shared_layers` layers have no `k_proj`, `v_proj` or `k_norm`. Each reads the K/V of the last unshared layer of its own attention type (`LayerAttn::kv_source`; the donor rule is `mlxcel_model_spec::kv_sharing`, which the Gemma 3n emitter reads too). A shared layer projects, norms and rotates only its query and scores it against the donor's cache slab, under its own window mask (`src/emitter/model_kv_share.rs`). It writes nothing, so the cache's layer axis counts only the layers that own K/V: 15 slabs for E2B's 35 layers, 24 for E4B's 42. `Config::attn_layer_index` maps a shared layer to its donor's slab. A table without `kv_source` keeps one slab per layer.
+- Per-layer input embeddings (`Config::per_layer_input`). The input head gathers the token's row of `embed_tokens_per_layer`, adds the normed `per_layer_model_projection` of the input embedding, and gives one `hidden_size_per_layer_input`-wide slice per layer. Each layer gates its slice into the stream after the FFN residual and before the layer scalar. The op order lives in `src/emitter/ple.rs` and is shared with the Gemma 3n emitter, which passes its BF16 carrier ops in; the dense core's side is `src/emitter/model_ple.rs`. The embeddings are a function of the token ids, so the token prefill and both decode graphs build them, and the prepared-embeddings prefill entries refuse such a config by name.
+- Per-layer MLP width (`Config::layer_mlp_widths`). `use_double_wide_mlp` (E2B) doubles the MLP of the KV-shared layers. The table is stored only when a layer differs from `intermediate_size`.
+
+`embed_tokens_per_layer` holds `vocab_size_per_layer_input * num_hidden_layers * hidden_size_per_layer_input` values, about 9.4 GB of f32 for E2B and 11.3 GB for E4B. When the checkpoint stores it as an affine triple at the top-level bits and group size, it stays packed (`Config::packed_ple`, set by `src/iree_packed_ple.rs` in both loaders) and each graph gathers its tokens' rows and dequantizes only those (#4250). On `metal`, or when the table cannot be packed, it is dequantized at load like `embed`. Only the text decoder is compiled; the vision and audio towers, and with them the prepared-embeddings prefill, stay on the MLX backend. The `*-assistant-*` drafter checkpoints are a different model type and are not covered.
+
+On CUDA, a decode with per-layer input embeddings compiles with the IREE default flags, as the Gemma 3n decode does (#3363): under aggressive fusion IREE 3.14.0 pulls the scaled input embedding, which also feeds the first RMSNorm, into a reduction dispatch as a second result and fails to distribute it. Such a bundle has no embeddings prefill module (embeddings-entry kind 2 of the C shim), and a prepared-embeddings prefill on it is refused by name.
+
+Refused at load, by name: `num_kv_shared_layers >= num_hidden_layers`, a shared layer with no unshared layer of its type, and `hidden_size_per_layer_input > 0` without `vocab_size_per_layer_input`.
 
 ### Prefill from embeddings
 
@@ -302,6 +344,8 @@ eval "$(bash scripts/iree/setup-cuda.sh --env)"   # or setup-rocm.sh / setup-mac
 cargo test --release -p mlxcel-xla --lib --features iree
 ```
 
+A compile-dependent test skips when it finds no `iree-compile`, and libtest counts that as a pass. Set `MLXCEL_REQUIRE_IREE=1` to make it fail instead; the CUDA compiles then also need an NVIDIA driver, so set it only on an NVIDIA host. The `xla-compile` CI job runs this command with the variable set (#4247).
+
 The default-feature run (`cargo test -p mlxcel-xla --lib`) needs no IREE and works in any profile. The `--profile test-fast` build of the `iree` lib tests fails to link (undefined `iree_runtime_*` and `iree_hal_*` from `libxla_iree.a(xla_aux.o)`) for two reasons that combine. The IREE runtime recipe (whole-archive plus a link group) lives only in the root `mlxcel` `build.rs`, because link arguments emitted by a dependency's build script do not reach the binary that links it, so the `mlxcel-xla` lib test binary never receives the runtime archives. Release links anyway because fat LTO and `codegen-units = 1` drop the shim calls that no unit test reaches, so no reference to `xla_aux.o` survives; `test-fast` sets `lto = false`, keeps those references, and the link fails. A lib test that calls the shim (rather than the pure-Rust paths) would therefore fail in release too. Tests that need the real runtime belong in the root crate (`cargo test --features xla-iree`) or in an example, which get the recipe from the root `build.rs`.
 
 `xla_qwen25_vl_window_check` (`--features xla-diagnostics-cpu`) needs non-uniform input, and more than one image: its negative controls (full attention, identity permutation, zero vision positions) assert that the mutated run differs from the strict run, which a solid or patch-aligned repeating image cannot satisfy.
@@ -323,7 +367,7 @@ A recurrent model threads a short list of fixed-size state tensors through its g
 - A config that contains a bare `Infinity` or `NaN` is parsed only by the Mamba2 reader; any other architecture refuses it, because its optional-float readers would otherwise take the field default without an error.
 - The runtime refuses a `mamba2` config with `n_groups > 1` (Codestral Mamba, for example): its gated RMSNorm grouping is not settled against the reference those checkpoints were trained with.
 
-`MLXCEL_BACKEND=xla mlxcel generate -m models/hf/mamba2-130m` runs this path single-sequence and `MLXCEL_BACKEND=xla mlxcel-server -m models/hf/mamba2-130m` serves it batched; `scripts/xla/validate_arch.sh` runs both the oracle gate and the serve reference-equivalence gate on it. `tests/xla_ssm_single_seq.rs` covers the single-sequence handoff and `tests/xla_ssm_state_carry.rs` the per-slot carry (recycled slots, torn stores, refused requests, failed decodes, allocation counts) on a synthetic checkpoint. Recurrent configs are pinned to f32 on every device, the way MLA configs are (issue #3340), for both the single-sequence and the ragged bundles. f16 is not token-exact for recurrent models: on `hip` the f16 single-sequence decode of `AntonV/mamba2-130m-hf` departs from the HF fp32 oracle after about 16 tokens on some prompts ("In computer science, a linked list is"), while f32 matches it. An explicit `MLXCEL_XLA_PRECISION` (`f16`, `bf16`, `f32`) still overrides the pin for measurement. Mamba2 validates on IREE-Metal as well as on `hip` and `local-task`: the SSD prefill scan lowers without `reduce_window` (a log-depth shift-add prefix sum), the f32 gates are token-exact against the HF oracle, and the f16 stream is judged with the near-tie rule (`spike/openxla/near_tie_check.py`, oracle written with `oracle_continuation.py --top2`; see `spike/openxla/FINDINGS_ssm.md`).
+`MLXCEL_BACKEND=xla mlxcel generate -m models/hf/mamba2-130m` runs this path single-sequence and `MLXCEL_BACKEND=xla mlxcel-server -m models/hf/mamba2-130m` serves it batched; `scripts/xla/validate_arch.sh` runs both the oracle gate and the serve reference-equivalence gate on it. `tests/xla_ssm_single_seq.rs` covers the single-sequence handoff and `tests/xla_ssm_state_carry.rs` the per-slot carry (recycled slots, torn stores, refused requests, failed decodes, allocation counts) on a synthetic checkpoint. Recurrent configs are pinned to f32 on every device, the way MLA configs are (issue #3340), for both the single-sequence and the ragged bundles. f16 is not token-exact for recurrent models: on `hip` the f16 single-sequence decode of `AntonV/mamba2-130m-hf` departs from the HF fp32 oracle after about 16 tokens on some prompts ("In computer science, a linked list is"), while f32 matches it. An explicit `MLXCEL_XLA_PRECISION` (`f16`, `bf16`, `f32`) still overrides the pin for measurement. Mamba2 validates on IREE-Metal as well as on `hip` and `local-task`: the SSD prefill scan lowers without `reduce_window` (a log-depth shift-add prefix sum), the f32 gates are token-exact against the HF oracle, and the f16 stream is judged with the near-tie rule (`spike/openxla/near_tie_check.py`, oracle written with `oracle_continuation.py`; see `spike/openxla/FINDINGS_ssm.md`).
 
 ### RecurrentGemma (RG-LRU plus local sliding attention, issue #3356)
 
@@ -344,7 +388,7 @@ buffer in bfloat16. The structurally registered fixture is the synthetic tiny
 
 ### Kimi-Linear (KDA delta + MLA + sigmoid MoE, issue #3354)
 
-`model_type = "kimi_linear"` interleaves two token mixers on the same hybrid ABI: KDA (the per-channel gated delta rule) on the 1-based layers in `linear_attn_config.kda_layers`, and MLA on the rest, each followed by a dense or sigmoid-routed MoE FFN. The KDA mixer reuses the gated delta-rule primitive of #3352 (`DeltaGate::PerChannel`) after three short causal convs, and threads `delta_s [L_delta, Hv, Dk, Dv]` then `delta_conv [L_delta, K-1, 3*Hv*Dk]` in `Config::state_tensors` order; the `[q|k|v]` conv streams share one concatenated channel axis in the tail. The MLA layer reuses the DeepSeek-V3 attention path with `q_lora_rank = 0` (a direct query projection) and the split per-head `embed_q` / `unembed_out` expansion, at its compact attention row in the KV cache.
+`model_type = "kimi_linear"` interleaves two token mixers on the same hybrid ABI: KDA (the per-channel gated delta rule) on the 1-based layers in `linear_attn_config.kda_layers`, and MLA on the rest, each followed by a dense or sigmoid-routed MoE FFN. The KDA mixer reuses the gated delta-rule primitive of #3352 (`DeltaGate::PerChannel`) after three short causal convs, and threads `delta_s [L_delta, Hv, Dk, Dv]` then `delta_conv [L_delta, K-1, 3*Hv*Dk]` in `Config::state_tensors` order; the `[q|k|v]` conv streams share one concatenated channel axis in the tail. The MLA layer reuses the standard MLA attention path with no `q_lora_rank` (a direct query projection) and the split per-head `embed_q` / `unembed_out` expansion, at its compact attention row in the KV cache.
 
 The checkpoint is the MLX-converted layout (`src/models/kimi_linear.rs` after sanitize): flattened `A_log` / `dt_bias`, separate `q_conv.conv.weight` / `k_conv` / `v_conv`, the per-head `embed_q` / `unembed_out` pair, stacked `mlp.switch_mlp.*` experts, and `mlp.e_score_correction_bias`; `Config::validate_recurrent_checkpoint` cross-checks every shape. Only the 48B-A3B checkpoint exists and does not fit the 31 GiB host, so the evidence is a synthetic tiny checkpoint (4 layers, 3 KDA + 1 MLA, 8 experts top-2) plus mlxcel's own MLX eager model as the oracle, committed under `spike/openxla/kimi_linear_reference/` and regenerated by `cargo run --example xla_kimi_linear_oracle`. The synthetic checkpoint has no real-checkpoint proof; see `spike/openxla/FINDINGS_ssm.md`.
 
@@ -352,13 +396,75 @@ The per-channel prefill builds a `[chunks, Hv, chunk, chunk, Dk]` decay-ratio te
 
 ### Packed MoE expert bank (issue #3585)
 
-On an MLX affine-quantized MoE checkpoint the routed expert bank stays packed on the device (`ui32` weights plus the checkpoint's f16 or bf16 scales and biases) and is dequantized inside the graph, so Nemotron-3-Nano-30B-A3B 4-bit, whose f32 bank alone is about 111 GiB, loads in its packed size. The decision is `Config::packed_experts`, set once by `iree_packed_experts::resolve_packed_experts` in both loaders and read by the emitter (`Config::packed_expert_bank`) and by `weights::weight_specs`, so each expert projection's `Whole` spec becomes the `QuantRaw` packed, scales, biases triple in place and the graph arguments follow. The routed bank is uploaded as `[E, out * cols]` (rank 3 flattened) so the existing rank-2 gather, slice and `Builder::dequant_affine` apply; the shared expert stays rank 2; the router and the shared-expert gate stay f32. It is on by default on `cuda`, `hip` and `local-task` and never applies on `metal` (#613); `MLXCEL_XLA_QUANT_EXPERTS=dequant` restores the load-time f32 bank, whose graphs are byte-identical to an unquantized checkpoint's.
+On an MLX affine-quantized MoE checkpoint the routed expert bank stays packed on the device (`ui32` weights plus the checkpoint's f16, bf16 or f32 scales and biases) and is dequantized inside the graph, so Nemotron-3-Nano-30B-A3B 4-bit, whose f32 bank alone is about 111 GiB, loads in its packed size. The decision is `Config::packed_experts`, set once by `iree_packed_experts::resolve_packed_experts` in both loaders and read by the emitter (`Config::packed_expert_bank`) and by `weights::weight_specs`, so each expert projection's `Whole` spec becomes the `QuantRaw` packed, scales, biases triple in place and the graph arguments follow. The routed bank is uploaded as `[E, out * cols]` (rank 3 flattened) so the existing rank-2 gather, slice and `Builder::dequant_affine` apply; the shared expert stays rank 2; the router and the shared-expert gate stay f32. It is on by default on `cuda`, `hip` and `local-task` and never applies on `metal` (#613); `MLXCEL_XLA_QUANT_EXPERTS=dequant` restores the load-time f32 bank, whose graphs are byte-identical to an unquantized checkpoint's.
 
 - Decode graphs (single sequence, uniform batch, ragged continuous batching) gather only the top-k selected experts' packed rows (`stablehlo.gather` over `[N * k, 1]` expert ids), dequantize those `[N * k, out, in]` slices, run the expert MLP as a batched `dot_general`, and sum the k weighted results in pick order. No graph uses a scatter, which the CUDA backend rejects.
 - Prefill graphs run the masked-dense combine over the bank in chunks of `MLXCEL_XLA_MOE_PREFILL_CHUNK` experts (default: a 512 MiB f32 transient budget per chunk), slicing and dequantizing one chunk at a time, so no graph materializes the whole dequantized bank.
 - The grouped sigmoid router's first-index argmax reduces the non-negative reversed rank `E - i` with a `maximum`. The pinned IREE CUDA compiler pads a signed i32 `minimum` or `maximum` reduction with the unsigned identity once a row reaches 32 lanes, so the previous `minimum` against an `i32::MAX` sentinel returned `-1` for every router with 32 or more experts.
 
+When the bank ends up as f32 (a non-affine quantization such as mxfp4, an unquantized checkpoint, `MLXCEL_XLA_QUANT_EXPERTS=dequant`, Metal, or a bank the packed path cannot serve), `iree_packed_experts::refuse_unfittable_f32_bank` compares `Config::dequantized_expert_bank_bytes` with the host's physical memory (`MemTotal` on Linux, `hw.memsize` on macOS) and refuses the load by name before any graph is compiled or weight is read (#4243). Every load of either engine goes through that one function; a new reason to materialize the bank as f32 is a new `F32BankReason`. The limit is total physical memory, not what is available at load time, so a bank that fits an idle host can still run out of memory on a busy one, and a bank that stays packed is not checked. The size comes from the config, and the shape check below makes it the size that gets allocated. The developer-only `load_host_weights` (the SSM model check) keeps every weight as f32, so it passes the total of all weights to the same function.
+
+Before any tensor is restacked, widened or uploaded, `upload_weights_with_sink` compares every language-model tensor's shape in the safetensors header with the shape the config implies, and refuses a mismatch by name (#4272). The expected shapes are the graph's own argument declarations (`emitter::graph_weight_shapes`), so a new family needs no shape list: `checkpoint_shapes.rs` unpacks `U32` tensors through the shared quantization plan, requires the slices of a fused tensor to tile it exactly, and checks `.scales`, `.biases` and `.global_scale`. To check a directory of real checkpoints from their headers, run `MLXCEL_XLA_SHAPE_SWEEP_DIR=<dir> cargo test -p mlxcel-xla --features iree --release --lib shape_sweep -- --ignored --nocapture`.
+
 Measurements and the 30B gate are in `spike/openxla/FINDINGS_ssm.md` (#3585).
+
+### MoE family readers (issue #4196)
+
+GLM-4.5 (`glm4_moe`), dots.llm1 (`dots1`), ERNIE-4.5-MoE (`ernie4_5_moe`), GraniteMoE (`granitemoe`) and Qwen3.5-MoE (`qwen3_5_moe`) are config readers on the shared MoE FFN, packed expert bank and router; none carries routing math of its own. `emitter/moe_families.rs` maps each family's fields onto `MoeConfig`, and `MoeTensorNames` records where its router, bank, shared experts and correction bias live, which is all `weights::weight_specs` reads.
+
+- GLM-4.5 and dots.llm1 use the grouped sigmoid router with `e_score_correction_bias` (selection only), `routed_scaling_factor`, `n_shared_experts` ungated shared experts and `first_k_dense_replace` leading dense layers. GLM-4.5 adds a q/k/v bias and half-split partial RoPE (`partial_rotary_factor`, as HF `Glm4MoeAttention`); dots.llm1 the per-head q/k RMSNorm and the stacked `mlp.experts.*` bank. MTP layers past `num_hidden_layers` are not loaded.
+- ERNIE-4.5-MoE uses interleaved RoPE (`rope_interleaved`) and the one routing primitive this issue added, `MoeScoring::SoftmaxCorrected`: the `[1, E]` `moe_statics.e_score_correction_bias` is added to the softmax scores for selection only, and the picks are weighted by their uncorrected scores divided by `max(sum, 1e-12)`. `moe_layer_start_index` / `moe_layer_interval` / `moe_layer_end_index` become the leading-dense prefix or an exact layer mask. The mlx-community conversions drop `moe_statics`; `Config::from_json` then routes on the plain softmax router, which is what the MLX loader's zero bias computes.
+- GraniteMoE reuses the dense Granite arm (the four multipliers) and routes with the renormalized softmax top-k. Its fused `input_linear` `[E, 2I, H]` bank is split at upload by `WeightSpec::ExpertRows` with the rows of `mlxcel_model_spec::fused_gate_up`, the same rule the MLX sanitizer uses. A checkpoint that ships the stacked `switch_mlp` bank of an `mlx_lm.convert` export instead (`fused_gate_up::granitemoe_bank`, the layout rule both backends read) uses the shared stacked bank, quantized or not (#4252). mlx-lm keeps this family's expert `down_proj` at 8 bits beside the 4-bit `gate_proj` / `up_proj`, and such a mixed-width bank is dequantized to f32 at load; an export whose expert projections all use the top-level width can stay packed on device (`MLXCEL_XLA_QUANT_EXPERTS`). A quantized fused bank cannot be split and is refused, and so is a checkpoint that mixes the two layouts across layers.
+- Qwen3.5-MoE is the Qwen3.5 VLM wrapper over the GatedDeltaNet hybrid with a gated shared expert; an all-MoE text config needs no dense `intermediate_size`.
+
+Qwen4-MoE (hyper-connections, n-gram embeddings, a sparse attention indexer) and PhiMoE (sparsemixer) are refused while the config is read, each by name. The structural fixtures are `assets/{glm4-moe,dots1,ernie4-5-moe,granitemoe,qwen3-5-moe,gpt-oss,llama4}-tiny`.
+
+### gpt-oss (issue #4198)
+
+gpt-oss (`gpt_oss`) is a reader on two shared pieces this issue added, plus the YaRN tables of #4195 and the per-tensor quantization plan of #4193 (PR #4216; mxfp4 experts beside affine attention, router and embedding overrides). The backend-neutral facts (the SwiGLU `alpha` 1.702, the default `swiglu_limit` 7.0, the tensor names and the `layer_types` schedule) live in `mlxcel_model_spec::gpt_oss`, which the MLX model reads too.
+
+- **Attention sinks** (`Config::attn_sinks`). Each attention layer takes its `self_attn.sinks` `[n_q]` logits, and the shared attention core's softmax adds `exp(sink - m)` to the denominator with `m = max(max_k s_k, sink)`, which is `softmax([scores, sink])` with the sink column dropped. The one helper (`attention_probs`) serves the single-token decode, the ragged decode and prefill; `AttnLayout::sink_logits` maps query head `h = kv * g + j` onto each graph's score layout. The superseded uniform batched decode keeps its own attention and refuses a sink config.
+- **Clamped SwiGLU experts** (`ExpertAct::ClampedSwiGlu { limit, alpha }`, `MoeConfig::expert_bias`). `g = min(gate, limit)`, `u = clamp(up, -limit, limit)`, `out = (g * sigmoid(alpha * g)) * (u + 1)`. `moe::expert_activation` is the single activation of the masked-dense bank, both packed dispatches and the shared expert. The router bias `[E]` is added to the logits, and the stacked `gate_proj` / `up_proj` / `down_proj` biases are added per expert (gathered by expert id on the packed decode, sliced per chunk on packed prefill).
+- Routing is the renormalized softmax top-k (the softmax of the selected biased logits). The layers alternate sliding (window `sliding_window`) and full attention as `layer_types` declares; all-full attention is accepted too, and any other schedule is refused by name until the gpt-oss reader fills a per-layer attention table.
+- The packed expert bank runs the affine formula only, so an mxfp4 expert bank (gpt-oss-20b) is dequantized at load to f32, about 71 GiB for the 20B model's 24 layers; an affine bank (gpt-oss-120b-4bit) stays packed. Keeping an mxfp4 bank packed is a follow-up.
+
+### Llama 4 (issue #4201)
+
+Llama 4 (`llama4` wrapper, text decoder `llama4_text`) is a block row in `src/emitter/dense_family.rs` (outside `FAMILIES`, like GraniteMoE) with the reader in `src/emitter/llama4_config.rs` and the MoE reader `moe_families::llama4`. The layer schedules, defaults and the scalar temperature reference live in `mlxcel_model_spec::llama4`, which the MLX model reads too. Only the text decoder is compiled; the vision tower and projector are not read.
+
+- **Per-layer table.** A RoPE layer (`no_rope_layers[i] == 1`; without the list, or with an empty one, every layer `i` with `(i + 1) % no_rope_layer_interval != 0`, interval 4 by default, as in Hugging Face) is `AttnKind::Chunked` with window `attention_chunk_size` (default 8192); a NoPE layer attends to the whole causal context without RoPE. RoPE is interleaved (complex pairs) with the `llama3` scaling.
+- **q/k L2 norm** (`use_qk_norm`). `QkNorm { weightless, rope_layers_only }`: `x * rsqrt(mean(x^2) + rms_norm_eps)` per head after RoPE, on RoPE layers only, with no checkpoint tensor. MLX's model uses eps 1e-6 here where Hugging Face uses `rms_norm_eps` (1e-5 in Scout); the emitter follows Hugging Face.
+- **Temperature tuning** (`attn_temperature_tuning`, `Config::attn_temperature`). Every NoPE layer scales its queries by `log1p(floor((pos + 1) / floor_scale)) * attn_scale + 1`, computed once per graph from the RoPE positions (a scalar on decode, `[B]` on ragged decode, `[Lp]` on prefill). It stays 1 until `pos + 1` reaches `floor_scale` (position 8191 by default).
+- **Routing** (`MoeScoring::SigmoidInputScaled`). The router picks the top `num_experts_per_tok` raw logits (lower index on a tie) and each pick's `sigmoid(logit)` scales that expert's input, not its output: `shared_expert(x) + sum_k expert_k(x * w_k)`. The masked-dense bank, the packed decode gather and the packed prefill chunks all take the scaled input and sum the outputs through the 0/1 selection matrix. The shared expert is ungated and has the routed width (`intermediate_size`). `moe_layers` (else every `interleave_moe_layer_step`-th layer) are MoE; the other layers are dense `feed_forward` MLPs of `intermediate_size_mlp`.
+- Refused by name: a `layer_types` value that is not an array or holds an entry other than `chunked_attention` / `full_attention`, a `no_rope_layer_interval` that is not a positive integer below 2^31, an `attention_chunk_size` of 0 or `null` with chunked layers, a `floor_scale` that is not a positive integer while tuning is on, and `no_rope_layers` / `moe_layers` that do not fit the layer count.
+
+MoE configs keep their attention and shared-expert projections dequantized (the packed dense paths exclude MoE), and the affine expert bank stays packed. The structural fixture is `assets/llama4-tiny` (chunk 4, a NoPE layer, a dense layer, top-1 routing). `spike/openxla/oracle_continuation.py` maps an MLX Llama 4 conversion back to Hugging Face's `Llama4ForCausalLM` (the fused `gate_up_proj`, the text config) for the fp32 oracle.
+
+### MLA on the standard decoder (issue #4197)
+
+Multi-head latent attention is an attention variant of the standard decoder, not a family-local stack. `emitter/mla_config.rs` holds the one reader every MLA family calls (`parse_mla`, `mla_attention`), and the MoE FFN after it is the shared MoE primitive read by `emitter/moe_families.rs`. The families are Youtu-VL (`youtu_vl`, dense), MiniCPM3 (`minicpm3`, dense), GLM-4.7-Flash (`glm4_moe_lite`), DeepSeek-V2 (`deepseek_v2`) and DeepSeek-V3 (`deepseek_v3`).
+
+- The query is a LoRA pair (`q_a_proj`, `q_a_layernorm`, `q_b_proj`) when `q_lora_rank` is set, and a direct `q_proj` when it is null or absent (DeepSeek-V2-Lite). `MlaConfig.q_lora_rank` is an `Option`; Kimi-Linear's direct query is `None`.
+- The latent expansion is the fused `kv_b_proj` or the per-head `embed_q` / `unembed_out` pair that mlx-lm writes for GLM-4.7-Flash. `Config::from_json` reads the layout from the checkpoint's tensor names through `mlxcel_model_spec::mla::kv_layout`, the rule the MLX loader's `decompose_kv_b_proj` also uses, and refuses a layer that ships neither or mixes them, by name.
+- RoPE is interleaved for DeepSeek-V2, follows `rope_interleave` (default on) for DeepSeek-V3, GLM-4.7-Flash and Youtu-VL, and is half-split for MiniCPM3 (LongRoPE).
+- The softmax scale is `q_head_dim^-0.5`, times `mscale(factor, mscale_all_dim)^2` under DeepSeek YaRN (`mlxcel_model_spec::mla::softmax_mscale`, shared with the MLX DeepSeek-V3 model). The cos/sin `attention_factor` stays the mscale ratio, so the correction is applied once.
+- The latent RMSNorms (`q_a_layernorm`, `kv_a_layernorm`) use the references' fixed 1e-6 (`mlxcel_model_spec::mla::LATENT_NORM_EPS`), not `rms_norm_eps`; Kimi-Linear keeps its model eps.
+- DeepSeek-V2 routes with the softmax top-k (`greedy`, or a `group_limited_greedy` that keeps every group); with `norm_topk_prob` and `top_k > 1` the picks are renormalized and not scaled, otherwise they are scaled by `routed_scaling_factor`. A group limit that drops groups is refused by name. DeepSeek-V3 and GLM-4.7-Flash use the grouped sigmoid router with the correction bias.
+- MLA configs stay on f32 resident weights; the routed expert bank stays packed.
+- Decode absorbs the latent expansion (issue #4251, `emitter/model_mla.rs`, one implementation for every MLA family and both `kv_b_proj` and `embed_q` / `unembed_out`). The cache holds the latent `c`, and the expanded form rebuilds `W_UK c` and `W_UV c` for every cached position on every step, at a cost that grows with the context capacity. The absorbed form folds the factors into the query and the output instead: `q_nope . (W_UK c) == (W_UK^T q_nope) . c` and `attn @ (W_UV c) == (attn @ c) @ W_UV`. It applies to the single-sequence and the ragged decode graphs; prefill always expands, where one expansion serves the whole prompt. The weights, the graph arguments and the cache layout are the same in both forms. The two forms round differently, so a near-tie between two tokens can resolve differently. `MLXCEL_XLA_MLA_ABSORB=0` selects the expanded form.
+
+The structural fixture is `assets/deepseek-v3-tiny` (q LoRA, YaRN with the mscale correction, a leading dense layer, grouped sigmoid routing with a shared expert).
+
+### Short-conv and Mamba2 hybrids (issue #4200)
+
+LFM2 (`lfm2`), LFM2-MoE (`lfm2_moe`) and GraniteMoeHybrid (`granitemoehybrid`) run on the generic hybrid layer loop: every block is `x + mixer(norm(x))` followed by a separately normed dense or MoE FFN.
+
+- The LFM2 short-conv mixer is `MixerKind::ShortConv` (`emitter/ssm_short_conv.rs`): `in_proj` splits into `B, C, x` (`mlxcel_model_spec::hybrid_layers::short_conv_in_proj_rows`), a depthwise causal conv of kernel `conv_L_cache` runs over `B * x` with the Mamba conv helpers, and the output is `out_proj(C * conv)`. Its only state is the conv tail `short_conv [L_conv, K-1, hidden]` (f32), threaded like every other recurrent state tensor, so continuous batching carries it per slot. The layer pattern comes from `full_attn_idxs` or `layer_types`, and the dense width from `block_ff_dim` with the reference auto-adjust (`lfm2_ffn_dim`). `Config::validate_recurrent_checkpoint` checks every conv layer against its tensors, which bounds the state by the stored kernel.
+- LFM2-MoE reads onto the shared sigmoid router (`emitter/moe_families_hybrid.rs`): `expert_bias` steers the top-k only, the picks are renormalized when `norm_topk_prob`, and `num_dense_layers` leading layers keep a dense SwiGLU. The renormalization divides by `sum + 1e-20` where the reference adds `1e-6`.
+- GraniteMoeHybrid puts Mamba2 layers (the Nemotron-H mixer, `mamba.*` names, the full-width gated RMSNorm) beside NoPE attention, applies the four Granite multipliers (embedding, attention scale, residual on both branches, logits), and ends every block in a dense SwiGLU (`num_local_experts = 0`, at `shared_intermediate_size`) or the renormalized softmax top-k bank plus the fused `shared_mlp`. That fused `input_linear` is split at upload into its gate and up rows (`WeightSpec::StoredRows`, or `WeightSpec::QuantRawRows` when the bank stays packed).
+- A GraniteMoeHybrid config without `time_step_limit` gets the `transformers` default `(0, inf)` (`GRANITE_HYBRID_HF_TIME_STEP_LIMIT`), so `dt` is not clamped. The MLX model keeps the mlx-lm `(0.001, 100.0)` default. Granite 4.0-H has heads whose `softplus(dt_bias)` is far below `0.001`, so the two can produce different greedy tokens.
+
+The structural fixtures are `assets/{lfm2,lfm2-moe,granitemoehybrid}-tiny`. `tests/xla_short_conv_single_seq.rs` checks the short-conv prefill to decode handoff on the real IREE runtime with a synthetic LFM2 checkpoint. `spike/openxla/oracle_continuation.py` maps the mlx-lm tensors of these three families back to the transformers module tree for the fp32 oracle.
 
 ### LLaVA independent reference gate
 
@@ -558,8 +664,8 @@ form. It is the `src/validation.rs` module, run as a normal test:
 cargo test -p mlxcel-xla --lib validation
 ```
 
-`validation::REGISTERED` lists the fixtures (currently `llama-3.2-1b`, whose
-goldens live in `assets/llama-3.2-1b/`). The check honors `MLXCEL_XLA_PRECISION`:
+`validation::REGISTERED` lists the fixtures, each with its goldens in
+`assets/<arch>/` (the dense families included). The check honors `MLXCEL_XLA_PRECISION`:
 the goldens are the default `f32` graphs, so a byte-exact run under `f16` / `bf16`
 is rejected with a clear message instead of a confusing diff.
 
@@ -577,6 +683,10 @@ dequantizing an MLX 4-bit / 8-bit checkpoint offline first with the same affine
 formula as `src/weights.rs`), (2) runs `xla_oracle_check` (single-seq greedy ==
 HF oracle), and (3) runs `xla_batch_bench` (every batched request == its
 single-seq reference). It exits non-zero if any run gate fails.
+HF is a reference, not ground truth: a divergence is reported with the logit
+margins and candidates of both sides. A near-tie on both sides passes and
+anything else needs analysis (issue #4248, `spike/openxla/README.md`).
+`--require-hf-oracle` refuses to run without HF or on a repeating reference.
 `--structural-only` runs just the pure-Rust pre-gate (no IREE, no GPU).
 
 On a host without the HF oracle venv (e.g. macOS / Metal), the `xla_traj_dump`
@@ -595,7 +705,11 @@ MLXCEL_XLA_PRECISION=f16 MLXCEL_XLA_DEVICE=metal cargo run --release \
 
 ### Adding a family is turnkey
 
-1. Emit correctly: extend `Config::from_json` and the emitter for the
+1. Emit correctly: a dense family that differs from Llama only in configuration
+   is a facts row in `mlxcel_model_spec::dense_family` plus a table row in
+   `src/emitter/dense_family.rs`, with a reader in
+   `src/emitter/dense_family_readers.rs` only for fields no other family has.
+   Anything else extends `Config::from_json` and the emitter for the
    architecture (the structural invariant tests in `emitter/mod.rs` cover the new
    switches: RoPE kind, q/k/v bias, tied / untied head, soft-caps).
 2. Prove it: `scripts/xla/validate_arch.sh --model <checkpoint>` must report a
@@ -697,7 +811,8 @@ correctness-verified foundation for a fused quantized-matmul follow-up. It also
 carries the whole packed ABI (emitter dequant, per-dtype weight upload, the
 `ui32`/f16 device buffers) that a fused path reuses. The v1 packed path covers the
 standard Llama layout ([`Config::supports_packed_quant`]: non-fused-qkv,
-non-fused-gate-up, non-dense-MLP, non-MoE); embed / lm_head stay f32-resident.
+non-fused-gate-up, non-dense-MLP, non-MoE), with or without a per-layer attention
+table; embed / lm_head stay f32-resident.
 
 ### int8 fusion spike (#573): in-tree vs upstream on GB10
 
@@ -757,6 +872,9 @@ upstream fused quantized-matmul, rather than forcing an int8-beats-f16 win in-tr
 |------|---------|
 | `src/lib.rs` | `XlaInferenceSession`: the single-sequence `InferenceSession` impl + greedy drive loop. |
 | `src/iree.rs` | (feature `iree`) FFI to the shim; `IreeLlama` (single-seq) and `IreeRaggedLlama` (batched) load weights, compile + run the graphs. |
+| `src/checkpoint_shards.rs` | (feature `iree`) `Shards`: every shard mapped once and indexed by tensor name, with per-expert restacking (#4191). |
+| `src/checkpoint_root.rs` | `CheckpointRoot`: the per-family wrapper root a checkpoint uses, resolved once with the shared `mlxcel_model_spec::tensor_names` rule (#4191). |
+| `src/emitter/dense_family.rs` | (issue #4194) The declarative dense family table, one row per `model_type` family; `dense_family_readers.rs` holds the family-specific config readers. |
 | `src/batch.rs` | (feature `iree`) `XlaBatchEngine`: the continuous-batching engine (slots + queue + admit/decode/evict) and `XlaReferenceEngine` (single-seq reference for validation). The backend-neutral `Scheduler` bookkeeping is unit-tested without IREE. |
 | `src/validation.rs` | (issue #496) Reusable per-architecture structural harness: the `ArchFixture` registry + `check_arch` byte-exact golden gate + `emit_graphs` freeze primitive. Pure Rust; runs under `cargo test`. The execution tier lives in `scripts/xla/validate_arch.sh` + `spike/openxla/oracle_continuation.py`. |
 | `csrc/xla_iree.c` | C shim over the IREE runtime C API (one session, resident weights, threaded KV; single-seq `prefill`/`decode` plus the ragged `prefill_slot`/`decode_ragged` with a device-side per-slot KV write). |

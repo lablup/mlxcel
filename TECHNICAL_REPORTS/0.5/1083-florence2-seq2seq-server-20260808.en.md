@@ -2,7 +2,6 @@
 
 **Date**: 2026-08-08
 **Author**: mlxcel maintainers
-**Reviewer**: implementation and security review cycle
 **Status**: Completed (three request-boundary findings fixed in review; four shared single-stream-worker limitations recorded rather than fixed)
 **Languages**: Rust, Markdown
 **Risk Level**: Medium (a family that the server previously refused outright is now reachable over HTTP; every other family's wire shape and worker path is untouched)

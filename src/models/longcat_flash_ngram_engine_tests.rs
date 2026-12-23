@@ -108,21 +108,54 @@ pub(super) fn tiny_model_with_rank(model_type: &str, kv_lora: i32) -> LongcatFla
     tiny_model_with_rank_in(model_type, kv_lora, mlxcel_core::dtype::FLOAT32)
 }
 
-/// [`tiny_model_with_rank`] with every weight stored in `dtype`, so the
-/// activations run in it.
+/// [`tiny_model_with_rank`] with activations in `dtype`.
 pub(super) fn tiny_model_with_rank_in(
     model_type: &str,
     kv_lora: i32,
     dtype: i32,
 ) -> LongcatFlashNgramModel {
-    let args = tiny_config_with_rank(model_type, kv_lora);
-    let weights = tiny_weights(&args, kv_lora, dtype);
+    let mut args = tiny_config_with_rank(model_type, kv_lora);
+    // CPU gather_mm only accepts f32. Pack the routed experts for gather_qmm
+    // instead so the MoE shortcut stays in bf16. Each projection needs at
+    // least one complete quantization group along its input dimension.
+    let pack = dtype == mlxcel_core::dtype::BFLOAT16 && !mlxcel_core::default_device_is_gpu();
+    if pack {
+        args.hidden_size = args.group_size() as usize;
+        args.expert_ffn_hidden_size = args.group_size() as usize;
+    }
+    let mut weights = tiny_weights(&args, kv_lora, dtype);
+    if pack {
+        for layer in 0..args.num_layers {
+            for expert in 0..args.n_routed_experts {
+                for proj in ["gate_proj", "up_proj", "down_proj"] {
+                    let prefix = format!("model.layers.{layer}.mlp.experts.{expert}.{proj}");
+                    let key = format!("{prefix}.weight");
+                    let q = mlxcel_core::quantize_weights(
+                        &weights[&key],
+                        args.group_size(),
+                        args.bits(),
+                    );
+                    weights.insert(key, mlxcel_core::quantized_weights_w(&q));
+                    weights.insert(
+                        format!("{prefix}.scales"),
+                        mlxcel_core::quantized_weights_scales(&q),
+                    );
+                    weights.insert(
+                        format!("{prefix}.biases"),
+                        mlxcel_core::quantized_weights_biases(&q),
+                    );
+                }
+            }
+        }
+    }
     let weights = sanitize_weights(weights, &args).expect("sanitize tiny longcat weights");
     LongcatFlashNgramModel::from_weights(&weights, &args).expect("build tiny longcat")
 }
 
 /// Checkpoint-layout tiny weights for `args`, stored in `dtype`.
 fn tiny_weights(args: &LongcatFlashNgramConfig, kv_lora: i32, dtype: i32) -> WeightMap {
+    let hidden = args.hidden_size as i32;
+    let expert_ffn = args.expert_ffn_hidden_size as i32;
     let mut weights = WeightMap::new();
     let mut seed = 101u64;
     let mut put = |name: String, shape: &[i32], scale: f32| {
@@ -131,12 +164,12 @@ fn tiny_weights(args: &LongcatFlashNgramConfig, kv_lora: i32, dtype: i32) -> Wei
         let values = pseudo_random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), n as usize, scale);
         weights.insert(name, mlxcel_core::from_slice_f32(&values, shape));
     };
-    put("model.embed_tokens.weight".into(), &[VOCAB, HIDDEN], 0.8);
-    put("lm_head.weight".into(), &[VOCAB, HIDDEN], 0.6);
+    put("model.embed_tokens.weight".into(), &[VOCAB, hidden], 0.8);
+    put("lm_head.weight".into(), &[VOCAB, hidden], 0.6);
     if args.is_ngram_model() {
         let m = (args.ngram_vocab_size_ratio * args.vocab_size) as i32;
         let embedders = (args.emb_split_num * (args.emb_neighbor_num - 1)) as i32;
-        let emb_dim = HIDDEN / embedders;
+        let emb_dim = hidden / embedders;
         for i in 0..embedders {
             put(
                 format!("model.ngram_embeddings.embedders.{i}.weight"),
@@ -145,7 +178,7 @@ fn tiny_weights(args: &LongcatFlashNgramConfig, kv_lora: i32, dtype: i32) -> Wei
             );
             put(
                 format!("model.ngram_embeddings.post_projs.{i}.weight"),
-                &[HIDDEN, emb_dim],
+                &[hidden, emb_dim],
                 0.5,
             );
         }
@@ -154,7 +187,7 @@ fn tiny_weights(args: &LongcatFlashNgramConfig, kv_lora: i32, dtype: i32) -> Wei
         let p = format!("model.layers.{l}");
         for i in 0..2 {
             let a = format!("{p}.self_attn.{i}");
-            put(format!("{a}.q_a_proj.weight"), &[Q_LORA, HIDDEN], 0.5);
+            put(format!("{a}.q_a_proj.weight"), &[Q_LORA, hidden], 0.5);
             put(
                 format!("{a}.q_b_proj.weight"),
                 &[HEADS * (NOPE + ROPE), Q_LORA],
@@ -162,7 +195,7 @@ fn tiny_weights(args: &LongcatFlashNgramConfig, kv_lora: i32, dtype: i32) -> Wei
             );
             put(
                 format!("{a}.kv_a_proj_with_mqa.weight"),
-                &[kv_lora + ROPE, HIDDEN],
+                &[kv_lora + ROPE, hidden],
                 0.5,
             );
             put(
@@ -170,22 +203,22 @@ fn tiny_weights(args: &LongcatFlashNgramConfig, kv_lora: i32, dtype: i32) -> Wei
                 &[HEADS * (NOPE + V_DIM), kv_lora],
                 0.5,
             );
-            put(format!("{a}.o_proj.weight"), &[HIDDEN, HEADS * V_DIM], 0.4);
+            put(format!("{a}.o_proj.weight"), &[hidden, HEADS * V_DIM], 0.4);
             put(
                 format!("{p}.mlps.{i}.gate_proj.weight"),
-                &[FFN, HIDDEN],
+                &[FFN, hidden],
                 0.3,
             );
-            put(format!("{p}.mlps.{i}.up_proj.weight"), &[FFN, HIDDEN], 0.3);
+            put(format!("{p}.mlps.{i}.up_proj.weight"), &[FFN, hidden], 0.3);
             put(
                 format!("{p}.mlps.{i}.down_proj.weight"),
-                &[HIDDEN, FFN],
+                &[hidden, FFN],
                 0.3,
             );
         }
         put(
             format!("{p}.mlp.router.classifier.weight"),
-            &[ROUTED + ZERO, HIDDEN],
+            &[ROUTED + ZERO, hidden],
             0.8,
         );
         put(
@@ -195,20 +228,20 @@ fn tiny_weights(args: &LongcatFlashNgramConfig, kv_lora: i32, dtype: i32) -> Wei
         );
         for e in 0..ROUTED {
             let x = format!("{p}.mlp.experts.{e}");
-            put(format!("{x}.gate_proj.weight"), &[EXPERT_FFN, HIDDEN], 0.4);
-            put(format!("{x}.up_proj.weight"), &[EXPERT_FFN, HIDDEN], 0.4);
-            put(format!("{x}.down_proj.weight"), &[HIDDEN, EXPERT_FFN], 0.4);
+            put(format!("{x}.gate_proj.weight"), &[expert_ffn, hidden], 0.4);
+            put(format!("{x}.up_proj.weight"), &[expert_ffn, hidden], 0.4);
+            put(format!("{x}.down_proj.weight"), &[hidden, expert_ffn], 0.4);
         }
     }
 
-    let mut norm_names = vec![("model.norm.weight".to_string(), HIDDEN)];
+    let mut norm_names = vec![("model.norm.weight".to_string(), hidden)];
     for l in 0..args.num_layers {
         for i in 0..2 {
             let p = format!("model.layers.{l}");
             norm_names.push((format!("{p}.self_attn.{i}.q_a_layernorm.weight"), Q_LORA));
             norm_names.push((format!("{p}.self_attn.{i}.kv_a_layernorm.weight"), kv_lora));
-            norm_names.push((format!("{p}.input_layernorm.{i}.weight"), HIDDEN));
-            norm_names.push((format!("{p}.post_attention_layernorm.{i}.weight"), HIDDEN));
+            norm_names.push((format!("{p}.input_layernorm.{i}.weight"), hidden));
+            norm_names.push((format!("{p}.post_attention_layernorm.{i}.weight"), hidden));
         }
     }
     for (name, dim) in &norm_names {

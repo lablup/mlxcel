@@ -14,14 +14,27 @@
 
 use super::muse_glimmer_cache::MuseLayerCache;
 use super::muse_glimmer_config::MuseGlimmerTextConfig;
-use mlxcel_core::layers::UnifiedLinear;
+use super::muse_glimmer_kv_modes::rotary_groups_contiguous;
+use super::muse_glimmer_numerics::{
+    MuseLinear, MuseNumerics, fractional_q4_qdq, fractional_q4_qdq_rotary_halves, swiglu_fp32,
+};
+use super::speculative_verify_attention::attend_verify_rows;
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
+
+/// Widest verify block the row-wise attention serves. Every DFlash width the
+/// Glimmer drafters run at (the assistant's 4 rows, DFlash2's default 8 and
+/// operator widths to 16) fits; a wider block is a prompt chunk, never a
+/// verify, and keeps the fused kernel rather than one attention per row.
+const MAX_ROW_WISE_VERIFY: i32 = 32;
 
 pub struct MuseRmsNorm {
     weight: Option<UniquePtr<MlxArray>>,
     eps: f32,
     centered: bool,
+    /// Glimmer 1.5: normalize in FP32 (with an FP32 gain) and round the
+    /// output once to this dtype. `None` is the 1.0 norm.
+    out_dtype: Option<i32>,
 }
 
 impl MuseRmsNorm {
@@ -30,6 +43,7 @@ impl MuseRmsNorm {
             weight: None,
             eps,
             centered: false,
+            out_dtype: None,
         }
     }
 
@@ -38,6 +52,7 @@ impl MuseRmsNorm {
             weight: Some(weight),
             eps,
             centered: false,
+            out_dtype: None,
         }
     }
 
@@ -46,10 +61,51 @@ impl MuseRmsNorm {
             weight: Some(weight),
             eps,
             centered: true,
+            out_dtype: None,
+        }
+    }
+
+    /// The 1.0 norm when `out_dtype` is `None`; else the Glimmer 1.5 norm with
+    /// the FP32 gain `bf16(bf16(w) + 1)` (or `bf16(w)` uncentered), which
+    /// normalizes in FP32 and rounds once to `out_dtype`.
+    pub fn with_numerics(
+        weight: UniquePtr<MlxArray>,
+        eps: f32,
+        centered: bool,
+        out_dtype: Option<i32>,
+    ) -> Self {
+        match out_dtype {
+            None if centered => Self::centered(weight, eps),
+            None => Self::standard(weight, eps),
+            Some(dtype) => Self {
+                weight: Some(super::muse_glimmer_numerics::fp32_norm_gain(
+                    &weight, centered,
+                )),
+                eps,
+                centered: false,
+                out_dtype: Some(dtype),
+            },
+        }
+    }
+
+    /// The weightless norm, rounding its FP32 result once to `out_dtype`
+    /// when set.
+    pub fn no_weight_rounded(eps: f32, out_dtype: Option<i32>) -> Self {
+        Self {
+            out_dtype,
+            ..Self::no_weight(eps)
         }
     }
 
     pub fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
+        if let Some(dtype) = self.out_dtype {
+            let x32 = mlxcel_core::astype(x, mlxcel_core::dtype::FLOAT32);
+            let y = match &self.weight {
+                Some(gain) => mlxcel_core::fast_rms_norm(&x32, gain, self.eps),
+                None => mlxcel_core::fast_rms_norm_no_weight(&x32, self.eps),
+            };
+            return mlxcel_core::astype(&y, dtype);
+        }
         match (&self.weight, self.centered) {
             (Some(weight), false) => mlxcel_core::fast_rms_norm(x, weight, self.eps),
             (Some(weight), true) => {
@@ -66,11 +122,11 @@ impl MuseRmsNorm {
 }
 
 pub struct MuseGlimmerAttention {
-    q_proj: UnifiedLinear,
-    k_proj: UnifiedLinear,
-    v_proj: UnifiedLinear,
-    o_proj: UnifiedLinear,
-    gate_proj: UnifiedLinear,
+    q_proj: MuseLinear,
+    k_proj: MuseLinear,
+    v_proj: MuseLinear,
+    o_proj: MuseLinear,
+    gate_proj: MuseLinear,
     q_norm: MuseRmsNorm,
     k_norm: MuseRmsNorm,
     num_heads: i32,
@@ -86,6 +142,11 @@ pub struct MuseGlimmerAttention {
     /// YaRN attention-magnitude multiplier for Q and K; 1.0 otherwise.
     rope_mscale: f32,
     sliding_window: i32,
+    /// Glimmer 1.5: the query scale multiplied into the normed query (rounded
+    /// to its dtype) before RoPE; `scale` is then `1 / sqrt(head_dim)`.
+    query_prescale: Option<f32>,
+    /// Glimmer 1.5 global layers: the K/V fake-quant group size.
+    kv_fq4_group_size: Option<i32>,
 }
 
 impl MuseGlimmerAttention {
@@ -94,25 +155,91 @@ impl MuseGlimmerAttention {
         x: &MlxArray,
         cache: &mut C,
         mask: Option<&MlxArray>,
+        verify: bool,
     ) -> UniquePtr<MlxArray> {
-        let shape = mlxcel_core::array_shape(x);
-        let b = shape[0];
-        let l = shape[1];
-        let offset = cache.offset();
+        // Q, K, V and the output gate read one input; 1.5 quantizes it once.
+        let prepared = self.q_proj.prepare_input(x);
+        let x = prepared.as_deref().unwrap_or(x);
+        let (q, k, v) = self.project(x);
+        let attn_out = self.attend(q, k, v, cache, mask, verify);
+        self.project_output(&attn_out, x)
+    }
 
-        let q = self.q_proj.forward(x);
-        let k = self.k_proj.forward(x);
-        let v = self.v_proj.forward(x);
+    /// [`Self::forward`] for a verify block whose rows hold separate caches
+    /// (issue #4260): the projections run once over all rows, and row `r` is
+    /// placed, appended and attended on `caches[r]` alone, by the same calls a
+    /// `[1, L]` verify of that row makes.
+    fn forward_rows<C: MuseLayerCache>(
+        &self,
+        x: &MlxArray,
+        caches: &mut [&mut C],
+    ) -> UniquePtr<MlxArray> {
+        let prepared = self.q_proj.prepare_input(x);
+        let x = prepared.as_deref().unwrap_or(x);
+        let (q, k, v) = self.project(x);
+        let attended: Vec<UniquePtr<MlxArray>> = caches
+            .iter_mut()
+            .enumerate()
+            .map(|(r, cache)| {
+                let r = r as i32;
+                let row = |array: &MlxArray| mlxcel_core::utils::slice_axis(array, 0, r, r + 1);
+                self.attend(row(&q), row(&k), row(&v), *cache, None, true)
+            })
+            .collect();
+        let refs: Vec<&MlxArray> = attended.iter().map(|a| &**a).collect();
+        self.project_output(&mlxcel_core::concatenate_many(&refs, 0), x)
+    }
+
+    /// `[B, heads, L, head_dim]` normed Q, K and V of the prepared `[B, L,
+    /// hidden]` input, before RoPE.
+    fn project(
+        &self,
+        x: &MlxArray,
+    ) -> (
+        UniquePtr<MlxArray>,
+        UniquePtr<MlxArray>,
+        UniquePtr<MlxArray>,
+    ) {
+        let shape = mlxcel_core::array_shape(x);
+        let (b, l) = (shape[0], shape[1]);
+        let q = self.q_proj.forward_prepared(x);
+        let k = self.k_proj.forward_prepared(x);
+        let v = self.v_proj.forward_prepared(x);
 
         let q = mlxcel_core::reshape(&q, &[b, l, self.num_heads, self.head_dim]);
         let k = mlxcel_core::reshape(&k, &[b, l, self.num_kv_heads, self.head_dim]);
         let v = mlxcel_core::reshape(&v, &[b, l, self.num_kv_heads, self.head_dim]);
         let q = self.q_norm.forward(&q);
         let k = self.k_norm.forward(&k);
+        let q = match self.query_prescale {
+            Some(q_scale) => {
+                let q32 = mlxcel_core::astype(&q, mlxcel_core::dtype::FLOAT32);
+                mlxcel_core::astype(
+                    &mlxcel_core::multiply_scalar(&q32, q_scale),
+                    mlxcel_core::array_dtype(&q),
+                )
+            }
+            None => q,
+        };
         let q = mlxcel_core::transpose_axes(&q, &[0, 2, 1, 3]);
         let k = mlxcel_core::transpose_axes(&k, &[0, 2, 1, 3]);
         let v = mlxcel_core::transpose_axes(&v, &[0, 2, 1, 3]);
+        (q, k, v)
+    }
 
+    /// Place Q and K at the cache's offset, append K and V and attend.
+    /// Returns `[B, heads, L, head_dim]`.
+    fn attend<C: MuseLayerCache>(
+        &self,
+        q: UniquePtr<MlxArray>,
+        k: UniquePtr<MlxArray>,
+        v: UniquePtr<MlxArray>,
+        cache: &mut C,
+        mask: Option<&MlxArray>,
+        verify: bool,
+    ) -> UniquePtr<MlxArray> {
+        let l = mlxcel_core::array_shape(&q)[2];
+        let offset = cache.offset();
         let (q, k) = match (self.rope_theta, self.rope_freqs.as_ref()) {
             (None, _) => (q, k),
             (Some(_), Some(freqs)) => {
@@ -149,10 +276,96 @@ impl MuseGlimmerAttention {
             ),
         };
 
+        let (q, k, v) = match (self.kv_fq4_group_size, cache.stores_q4()) {
+            // The cache stores the reference's 4-bit K/V codes itself (issue
+            // #4134), so the round trip happens there. K's groups follow the
+            // reference's interleaved rows: Q and K take the same permutation,
+            // which leaves every Q.K dot product unchanged.
+            (Some(group), true) => (
+                rotary_groups_contiguous(&q, group),
+                rotary_groups_contiguous(&k, group),
+                v,
+            ),
+            // K groups as the reference's interleaved Q/K rows do.
+            (Some(group), false) => (
+                q,
+                fractional_q4_qdq_rotary_halves(&k, group),
+                fractional_q4_qdq(&v, group),
+            ),
+            (None, _) => (q, k, v),
+        };
+        let q4 = cache.stores_q4();
+        match cache.in_place_kv(l).filter(|_| mask.is_none()) {
+            Some(kv) => kv.update_and_q4_attention(&q, k, v, self.scale),
+            None => {
+                let out = self.fetch_and_attend(&q, k, v, cache, mask, verify);
+                if q4 && l > mlxcel_core::cache::Q4_ATTENTION_MAX_QUERY {
+                    // A Q4 prefill chunk attends over a dequantized copy of
+                    // the window. Lazily, the copies of every global layer
+                    // are in flight together (1.7 GB at 128k tokens on 1.0,
+                    // more than the 4-bit rows save), so finish this layer's
+                    // attention before the next one is built. One sync per
+                    // global layer per chunk is noise next to the chunk.
+                    mlxcel_core::eval(&out);
+                }
+                out
+            }
+        }
+    }
+
+    /// Gate the attention output by the prepared input `x` and project it.
+    fn project_output(&self, attn_out: &MlxArray, x: &MlxArray) -> UniquePtr<MlxArray> {
+        let shape = mlxcel_core::array_shape(x);
+        let (b, l) = (shape[0], shape[1]);
+        let attn_out = mlxcel_core::transpose_axes(attn_out, &[0, 2, 1, 3]);
+        let gate = self.gate_proj.forward_prepared(x);
+        let gate = mlxcel_core::reshape(&gate, &[b, l, self.num_heads, self.head_dim]);
+        let gate = mlxcel_core::sigmoid(&gate);
+        let attn_out = mlxcel_core::multiply(&attn_out, &gate);
+        let attn_out = mlxcel_core::reshape(&attn_out, &[b, l, self.num_heads * self.head_dim]);
+        self.o_proj.forward(&attn_out)
+    }
+
+    /// Append to the cache, fetch its window and run the fused SDPA: causal
+    /// (windowed on a sliding layer) without a mask, the masked kernel with
+    /// one. A speculative verify block (`verify`, no mask) instead attends
+    /// row by row through
+    /// [`attend_verify_rows`], each row over exactly the keys, in exactly
+    /// the physical order, its single-token decode step reduces over, so the
+    /// block's logits equal the decode chain's byte for byte (issue #4172).
+    fn fetch_and_attend<C: MuseLayerCache>(
+        &self,
+        q: &MlxArray,
+        k: UniquePtr<MlxArray>,
+        v: UniquePtr<MlxArray>,
+        cache: &mut C,
+        mask: Option<&MlxArray>,
+        verify: bool,
+    ) -> UniquePtr<MlxArray> {
+        let ring_cursor = cache.speculative_ring_cursor();
         let (cache_k, cache_v) = cache.update_and_fetch(k, v);
-        let attn_out = if mask.is_none() {
+        let query_len = mlxcel_core::array_shape(q)[2];
+        // One row counts too: a classic step on armed caches (the B = 1
+        // loop's budget fallback) must reduce over the decode ring's order
+        // once the window has wrapped; `attend_verify_rows` keeps the fused
+        // dispatch for a single row everywhere else.
+        if verify
+            && mask.is_none()
+            && (1..=MAX_ROW_WISE_VERIFY).contains(&query_len)
+            && let Some(rows) = attend_verify_rows(
+                q,
+                &cache_k,
+                &cache_v,
+                self.scale,
+                self.sliding_window,
+                ring_cursor,
+            )
+        {
+            return rows;
+        }
+        if mask.is_none() {
             mlxcel_core::causal_attention(
-                &q,
+                q,
                 &cache_k,
                 &cache_v,
                 self.scale,
@@ -166,7 +379,7 @@ impl MuseGlimmerAttention {
             // mask borrowed for the duration of this call.
             unsafe {
                 mlxcel_core::layers::attention_from_ptr(
-                    &q,
+                    q,
                     &cache_k,
                     &cache_v,
                     self.scale,
@@ -175,15 +388,7 @@ impl MuseGlimmerAttention {
                     self.sliding_window,
                 )
             }
-        };
-
-        let attn_out = mlxcel_core::transpose_axes(&attn_out, &[0, 2, 1, 3]);
-        let gate = self.gate_proj.forward(x);
-        let gate = mlxcel_core::reshape(&gate, &[b, l, self.num_heads, self.head_dim]);
-        let gate = mlxcel_core::sigmoid(&gate);
-        let attn_out = mlxcel_core::multiply(&attn_out, &gate);
-        let attn_out = mlxcel_core::reshape(&attn_out, &[b, l, self.num_heads * self.head_dim]);
-        self.o_proj.forward(&attn_out)
+        }
     }
 
     fn from_weights(
@@ -195,6 +400,8 @@ impl MuseGlimmerAttention {
     ) -> Result<Self, String> {
         let group_size = config.group_size();
         let bits = config.bits();
+        let numerics = config.numerics;
+        let sliding = config.is_sliding_layer(layer_idx);
         let rope = config.rope_scaling_kind_for_layer(layer_idx);
         let rope_theta = config
             .rope_theta_for_layer(layer_idx)
@@ -209,66 +416,80 @@ impl MuseGlimmerAttention {
             _ => None,
         };
         Ok(Self {
-            q_proj: UnifiedLinear::from_weights(
+            q_proj: MuseLinear::from_weights(
                 weights,
                 &format!("{prefix}.q_proj"),
                 group_size,
                 bits,
+                numerics,
             )?,
-            k_proj: UnifiedLinear::from_weights(
+            k_proj: MuseLinear::from_weights(
                 weights,
                 &format!("{prefix}.k_proj"),
                 group_size,
                 bits,
+                numerics,
             )?,
-            v_proj: UnifiedLinear::from_weights(
+            v_proj: MuseLinear::from_weights(
                 weights,
                 &format!("{prefix}.v_proj"),
                 group_size,
                 bits,
+                numerics,
             )?,
-            o_proj: UnifiedLinear::from_weights(
+            o_proj: MuseLinear::from_weights(
                 weights,
                 &format!("{prefix}.o_proj"),
                 group_size,
                 bits,
+                numerics,
             )?,
-            gate_proj: UnifiedLinear::from_weights(
+            gate_proj: MuseLinear::from_weights(
                 weights,
                 &format!("{prefix}.gate_proj"),
                 group_size,
                 bits,
+                numerics,
             )?,
             q_norm: MuseRmsNorm::no_weight(config.rms_norm_eps),
             k_norm: MuseRmsNorm::no_weight(config.rms_norm_eps),
             num_heads: config.num_attention_heads as i32,
             num_kv_heads: config.num_key_value_heads as i32,
             head_dim: config.head_dim as i32,
-            scale: (config.head_dim as f32).powf(-0.5) * config.qk_scale_factor,
+            scale: if numerics.query_prescale {
+                (config.head_dim as f32).powf(-0.5)
+            } else {
+                (config.head_dim as f32).powf(-0.5) * config.qk_scale_factor
+            },
             rope_theta,
             rope_scale,
             rope_freqs,
             rope_mscale,
-            sliding_window: if config.is_sliding_layer(layer_idx) {
-                sliding_cache_window
-            } else {
-                0
-            },
+            sliding_window: if sliding { sliding_cache_window } else { 0 },
+            query_prescale: numerics.query_prescale.then_some(config.qk_scale_factor),
+            kv_fq4_group_size: numerics.kv_fq4_group_for_layer(sliding),
         })
     }
 }
 
 pub struct MuseGlimmerMlp {
-    gate_proj: UnifiedLinear,
-    up_proj: UnifiedLinear,
-    down_proj: UnifiedLinear,
+    gate_proj: MuseLinear,
+    up_proj: MuseLinear,
+    down_proj: MuseLinear,
+    swiglu_fp32: bool,
 }
 
 impl MuseGlimmerMlp {
     fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
-        let gate = self.gate_proj.forward(x);
-        let up = self.up_proj.forward(x);
-        let activated = mlxcel_core::compiled_swiglu_activation(&gate, &up);
+        let prepared = self.gate_proj.prepare_input(x);
+        let x = prepared.as_deref().unwrap_or(x);
+        let gate = self.gate_proj.forward_prepared(x);
+        let up = self.up_proj.forward_prepared(x);
+        let activated = if self.swiglu_fp32 {
+            swiglu_fp32(&gate, &up)
+        } else {
+            mlxcel_core::compiled_swiglu_activation(&gate, &up)
+        };
         self.down_proj.forward(&activated)
     }
 
@@ -280,24 +501,28 @@ impl MuseGlimmerMlp {
         let group_size = config.group_size();
         let bits = config.bits();
         Ok(Self {
-            gate_proj: UnifiedLinear::from_weights(
+            gate_proj: MuseLinear::from_weights(
                 weights,
                 &format!("{prefix}.gate_proj"),
                 group_size,
                 bits,
+                config.numerics,
             )?,
-            up_proj: UnifiedLinear::from_weights(
+            up_proj: MuseLinear::from_weights(
                 weights,
                 &format!("{prefix}.up_proj"),
                 group_size,
                 bits,
+                config.numerics,
             )?,
-            down_proj: UnifiedLinear::from_weights(
+            down_proj: MuseLinear::from_weights(
                 weights,
                 &format!("{prefix}.down_proj"),
                 group_size,
                 bits,
+                config.numerics,
             )?,
+            swiglu_fp32: config.numerics.swiglu_fp32,
         })
     }
 }
@@ -319,9 +544,40 @@ impl MuseGlimmerDecoderLayer {
         cache: &mut C,
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
+        self.forward_with_verify(x, cache, mask, false)
+    }
+
+    /// [`Self::forward`], with `verify` set for a DFlash verify block: the
+    /// attention step then runs each query row as its own decode-shaped
+    /// attention (issue #4172). Prefill and decode pass `false`.
+    pub(crate) fn forward_with_verify<C: MuseLayerCache>(
+        &self,
+        x: &MlxArray,
+        cache: &mut C,
+        mask: Option<&MlxArray>,
+        verify: bool,
+    ) -> UniquePtr<MlxArray> {
+        self.forward_around(x, |h| self.self_attn.forward(h, cache, mask, verify))
+    }
+
+    /// The verify block of [`Self::forward_with_verify`] over rows that hold
+    /// separate caches (issue #4260).
+    pub(crate) fn forward_verify_rows<C: MuseLayerCache>(
+        &self,
+        x: &MlxArray,
+        caches: &mut [&mut C],
+    ) -> UniquePtr<MlxArray> {
+        self.forward_around(x, |h| self.self_attn.forward_rows(h, caches))
+    }
+
+    fn forward_around(
+        &self,
+        x: &MlxArray,
+        attention: impl FnOnce(&MlxArray) -> UniquePtr<MlxArray>,
+    ) -> UniquePtr<MlxArray> {
         let residual = mlxcel_core::copy(x);
         let h = self.input_layernorm.forward(x);
-        let h = self.self_attn.forward(&h, cache, mask);
+        let h = attention(&h);
         let h = self.post_attention_layernorm.forward(&h);
         let h = mlxcel_core::add(&residual, &h);
 
@@ -350,21 +606,34 @@ impl MuseGlimmerDecoderLayer {
         )?;
         let mlp = MuseGlimmerMlp::from_weights(weights, config, &format!("{prefix}.mlp"))?;
         let load = |suffix: &str| load_weight(weights, &format!("{prefix}.{suffix}.weight"));
+        let numerics: MuseNumerics = config.numerics;
+        let (pre, post) = (numerics.pre_norm_dtype(), numerics.post_norm_dtype());
         Ok(Self {
             self_attn,
             mlp,
-            input_layernorm: MuseRmsNorm::centered(load("input_layernorm")?, config.rms_norm_eps),
-            post_attention_layernorm: MuseRmsNorm::centered(
+            input_layernorm: MuseRmsNorm::with_numerics(
+                load("input_layernorm")?,
+                config.rms_norm_eps,
+                true,
+                pre,
+            ),
+            post_attention_layernorm: MuseRmsNorm::with_numerics(
                 load("post_attention_layernorm")?,
                 config.post_norm_eps,
+                true,
+                post,
             ),
-            pre_feedforward_layernorm: MuseRmsNorm::centered(
+            pre_feedforward_layernorm: MuseRmsNorm::with_numerics(
                 load("pre_feedforward_layernorm")?,
                 config.rms_norm_eps,
+                true,
+                pre,
             ),
-            post_feedforward_layernorm: MuseRmsNorm::centered(
+            post_feedforward_layernorm: MuseRmsNorm::with_numerics(
                 load("post_feedforward_layernorm")?,
                 config.post_norm_eps,
+                true,
+                post,
             ),
             use_sliding: config.is_sliding_layer(layer_idx),
         })

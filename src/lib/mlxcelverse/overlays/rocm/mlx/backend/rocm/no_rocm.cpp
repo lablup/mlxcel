@@ -87,6 +87,16 @@ HostShadowStats host_shadow_stats() {
   return HostShadowStats{};
 }
 
+HipblasltHandleStats hipblaslt_handle_stats() {
+  return HipblasltHandleStats{};
+}
+
+EncoderStats encoder_stats() {
+  return EncoderStats{};
+}
+
+void adopt_thread_stream(Stream) {}
+
 const void* host_read_ptr(const array& a) {
   return a.data<void>();
 }

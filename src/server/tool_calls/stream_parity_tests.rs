@@ -22,7 +22,7 @@
 
 use super::StreamFilter;
 use crate::server::tool_calls::{
-    ParsedToolCall, clean_structural_tokens_with, parse_tool_calls, strip_answer_wrapper,
+    ParsedToolCall, ReplyFilterConfig, final_reply, parse_tool_calls, parse_tool_reply,
 };
 use crate::server::types::request::{FunctionDefinition, Tool};
 
@@ -120,11 +120,10 @@ fn streamed_with(
     (content, reasoning, calls)
 }
 
-/// What a non-streaming client receives for the same text: the route's
-/// `clean_structural_tokens_with` on a no-tools request, `parse_tool_calls`
-/// otherwise. Reasoning is the parser's own (Harmony) when it has one, else the
-/// `StreamFilter` replay the route uses (`extract_tool_reply_reasoning`), which
-/// gets the request's tools as the streaming filter does (#4044).
+/// What a non-streaming client receives for the same text: the routes'
+/// `final_reply` on a no-tools request, `parse_tool_reply` otherwise, both
+/// with the configuration the streaming filter is built from. Reasoning is
+/// the parser's own (Harmony) when it has one, else the filter's.
 fn non_streamed(
     raw: &str,
     tools: Option<&[Tool]>,
@@ -132,38 +131,26 @@ fn non_streamed(
     non_streamed_with(raw, tools, false)
 }
 
-/// [`non_streamed`] with the routes' `strip_answer_wrapper` post-pass applied
-/// when `answer_wrapper` is set.
+/// [`non_streamed`] for a model with (`answer_wrapper`) or without the
+/// GLM-4.1V-Thinking `<answer>` tokens.
 fn non_streamed_with(
     raw: &str,
     tools: Option<&[Tool]>,
     answer_wrapper: bool,
 ) -> (String, String, Option<Vec<ParsedToolCall>>) {
-    let (content, reasoning, calls) = non_streamed_plain(raw, tools);
-    let content = if answer_wrapper {
-        strip_answer_wrapper(&content)
-    } else {
-        content
-    };
-    (content, reasoning, calls)
-}
-
-fn non_streamed_plain(
-    raw: &str,
-    tools: Option<&[Tool]>,
-) -> (String, String, Option<Vec<ParsedToolCall>>) {
-    let filter_reasoning =
-        crate::server::routes::chat::extract_tool_reply_reasoning(raw, false, tools)
-            .unwrap_or_default();
+    let config = ReplyFilterConfig::new(tools, false).with_answer_wrapper(answer_wrapper);
     match tools {
-        None => (
-            clean_structural_tokens_with(raw, false),
-            filter_reasoning,
-            None,
-        ),
-        Some(tools) => {
-            let parsed = parse_tool_calls(raw, Some(tools));
-            let reasoning = parsed.reasoning_content.clone().unwrap_or(filter_reasoning);
+        None => {
+            let reply = final_reply(raw, &config);
+            (reply.content, reply.reasoning.unwrap_or_default(), None)
+        }
+        Some(_) => {
+            let (parsed, filter_reasoning) = parse_tool_reply(raw, &config);
+            let reasoning = parsed
+                .reasoning_content
+                .clone()
+                .or(filter_reasoning)
+                .unwrap_or_default();
             (parsed.content, reasoning, Some(parsed.tool_calls))
         }
     }
@@ -1624,32 +1611,43 @@ fn bare_block_before_a_hermes_call_owns_the_reply_on_both_paths() {
 /// A Pythonic or Llama 3.x call region suppresses the stream through its end
 /// marker (or the end), before or after a bare block, so the content of the
 /// bare block's parser drops the same region instead of keeping its markup.
+/// The reply's calls are the ones a stream sends (#4084): a `<|python_tag|>`
+/// call that streams before the bare block is the reply's call, and the
+/// block after it is not one on either path.
 #[test]
 fn later_family_regions_around_bare_blocks_agree_streamed_and_non_streamed() {
     let tools = [tool("f"), tool("g")];
     let pythonic = "<|tool_call_start|>[g()]<|tool_call_end|>";
     let llama = r#"<|python_tag|>{"name": "g", "parameters": {}}"#;
     let cases = [
-        (format!("A {pythonic} B\n{BARE_F}\nC"), "A"),
+        (format!("A {pythonic} B\n{BARE_F}\nC"), "A", "f"),
         (
             format!("A {pythonic} B <function=f>{{\"x\": 1}}</function> C"),
             "A",
+            "f",
         ),
-        (format!("A\n{BARE_F}\nB {pythonic} C"), "A\n\nB"),
-        (format!("A {llama}<|eom_id|> B\n{BARE_F}\nC"), "A  B\n\nC"),
-        (format!("A {llama} B\n{BARE_F}\nC"), "A"),
-        (format!("A\n{BARE_F}\nB {llama}<|eom_id|> C"), "A\n\nB  C"),
+        (format!("A\n{BARE_F}\nB {pythonic} C"), "A\n\nB", "f"),
+        (
+            format!("A {llama}<|eom_id|> B\n{BARE_F}\nC"),
+            "A  B\n\nC",
+            "g",
+        ),
+        (format!("A {llama} B\n{BARE_F}\nC"), "A", "g"),
+        (
+            format!("A\n{BARE_F}\nB {llama}<|eom_id|> C"),
+            "A\n\nB  C",
+            "f",
+        ),
     ];
-    for (raw, want) in cases {
+    for (raw, want, name) in cases {
         let (content, _, calls) = assert_parity(&raw, Some(&tools));
         assert_eq!(content, want, "{raw:?}");
-        assert!(
-            calls
-                .unwrap_or_default()
-                .iter()
-                .any(|call| call.name == "f"),
-            "{raw:?}"
-        );
+        let names: Vec<String> = calls
+            .unwrap_or_default()
+            .into_iter()
+            .map(|call| call.name)
+            .collect();
+        assert_eq!(names, [name], "{raw:?}");
     }
 }
 
@@ -1731,6 +1729,39 @@ fn wrapped_openers_count_toward_the_call_cap_on_both_paths() {
         }
         assert!(expected.0.ends_with("middle"), "{raw:.40}");
         assert_eq!(expected.2.map(|c| c.len()), Some(QWEN3_CODER_MAX_CALLS));
+    }
+}
+
+/// Pythonic call lists are capped at `PYTHONIC_MAX_CALLS` on both paths
+/// (#4144), in one frame or across frames, and the text past the cap is
+/// what the stream filter emits: nothing from the first opener on. Fed
+/// whole and per character only.
+#[test]
+fn pythonic_calls_past_the_cap_agree_on_both_paths() {
+    use crate::server::tool_calls::formats::PYTHONIC_MAX_CALLS;
+    let tools = [tool("g")];
+    let over = PYTHONIC_MAX_CALLS + 6;
+    let frame = "<|tool_call_start|>[g()]<|tool_call_end|>";
+    let list = format!("[{}]", vec!["g()"; over].join(", "));
+    for raw in [
+        format!("Intro.\n<|tool_call_start|>{list}<|tool_call_end|>\nmiddle\n{frame}\ntail"),
+        format!("Intro.\n{}tail", format!("{frame}\nmiddle\n").repeat(over)),
+    ] {
+        let expected = non_streamed(&raw, Some(&tools));
+        let chars: Vec<String> = raw.chars().map(String::from).collect();
+        let per_char: Vec<&str> = chars.iter().map(String::as_str).collect();
+        for pieces in [vec![raw.as_str()], per_char] {
+            let got = streamed(&pieces, Some(&tools));
+            assert_eq!(
+                got.0,
+                expected.0,
+                "content differs ({} pieces)",
+                pieces.len()
+            );
+            assert_eq!(got.2, expected.2);
+        }
+        assert_eq!(expected.0, "Intro.", "{raw:.40}");
+        assert_eq!(expected.2.map(|c| c.len()), Some(PYTHONIC_MAX_CALLS));
     }
 }
 
@@ -2199,6 +2230,29 @@ fn granite_marker_inside_a_hermes_call_agrees_streamed_and_non_streamed() {
     }
 }
 
+/// #4084 item 2: a header still waiting for its `<|message|>` used to
+/// release the text in front of it, an undecided `<function=` opener and the
+/// markers after it included, so fed per character the reply kept a
+/// `<|eom_id|>` that the whole reply strips.
+#[test]
+fn an_undecided_bare_opener_is_held_ahead_of_a_pending_header() {
+    let tools = [tool("get_time")];
+    for (raw, want) in [
+        (
+            "<function=nope><|eom_id|>\n\n<|channel|>analysis<|message|>A",
+            "<function=nope>",
+        ),
+        (
+            "<function=nope><tool_call|><|start|>assistant<|channel|>final<|message|>A",
+            "<function=nope>\nA",
+        ),
+    ] {
+        let (content, _, calls) = assert_parity(raw, Some(&tools));
+        assert_eq!(content, want, "{raw:?}");
+        assert!(calls.unwrap_or_default().is_empty(), "{raw:?}");
+    }
+}
+
 #[path = "stream_parity_residual_tests.rs"]
 mod residual;
 
@@ -2213,3 +2267,9 @@ mod followup;
 
 #[path = "stream_parity_closing_tests.rs"]
 mod closing;
+
+#[path = "stream_parity_fuzz_tests.rs"]
+mod fuzz;
+
+#[path = "stream_parity_cap_tests.rs"]
+mod caps;

@@ -36,7 +36,12 @@ impl BatchScheduler {
     /// - DFlash: the burst's own pre-drafter gates
     ///   ([`crate::server::batch::speculative_burst::dflash_burst_would_engage`]).
     ///   The head then runs the B = 1 burst, or a batched window when
-    ///   [`Self::dispatch_runs_batched_window`] allows one;
+    ///   [`Self::dispatch_runs_batched_window`] allows one. A head whose B = 1
+    ///   burst would decline still takes the burst path when a queued window
+    ///   would engage on its own gate
+    ///   ([`crate::server::batch::dflash_target::batched_window_would_engage`]):
+    ///   Muse Glimmer on an M3 Ultra is exact only at a two-row verify, which
+    ///   its batched window runs and its B = 1 burst does not (issue #4132);
     /// - MTP: only when the batched MTP burst is enabled, so the head can lead
     ///   a window. With it off (the default) a queued window declines to
     ///   classic decode by design, so concurrent MTP requests keep classic
@@ -69,7 +74,16 @@ impl BatchScheduler {
                     &self.speculative_drafter_slot,
                     *block_size,
                     head,
-                )
+                ) || (self.prefill_queue.len() >= 2
+                    && self.active_batch.max_size() > 1
+                    && self.dispatch_runs_batched_window()
+                    && crate::server::batch::speculative_burst::can_join_batched_burst_window(head)
+                    && crate::server::batch::dflash_target::batched_window_would_engage(
+                        self.engine.model(),
+                        &self.speculative_drafter_slot,
+                        *block_size,
+                        head,
+                    ))
             }
             crate::server::SpeculativeDispatch::Mtp { .. } => {
                 crate::server::batch::speculative_burst::mtp_batched_burst_enabled()
@@ -169,7 +183,10 @@ impl BatchScheduler {
         // `seq`; siblings must (1) be speculative-eligible, (2) have the
         // same prompt length, (3) have the same `max_tokens`, and (4)
         // share the same sampling config — the batched round loop takes
-        // one sampler and one per-row budget for the whole window. B>1
+        // one sampler and one per-row budget for the whole window. A Muse
+        // Glimmer DFlash window drops (2) and (3): its rows keep their own
+        // caches and budgets (issue #4260), up to a prompt length bound
+        // (`row_window_admits_prompt`). B>1
         // also excludes requests whose response payloads need per-row
         // data that batched round loops do not return yet (for example
         // logprobs), leaving them on the B=1 burst arm. The window cap
@@ -189,6 +206,13 @@ impl BatchScheduler {
         // valid lengths so greedy parity is preserved.
         let allow_ragged =
             crate::server::batch::speculative_burst::mtp_batched_ragged_window_enabled();
+        let rows_may_differ = matches!(
+            self.speculative_dispatch,
+            crate::server::SpeculativeDispatch::DFlash { .. }
+        ) && crate::server::batch::dflash_target::row_window_serves(
+            self.engine.model(),
+            &self.speculative_drafter_slot,
+        );
         let collect_window =
             max_batch_size > 1 && head_can_join_batched && self.dispatch_runs_batched_window();
         let window: Vec<SequenceInfo> = if collect_window {
@@ -205,9 +229,15 @@ impl BatchScheduler {
             let extra =
                 self.prefill_queue
                     .drain_matching_window(head_lane, max_extra, |candidate| {
-                        (allow_ragged || candidate.prompt_tokens.len() == head_prompt_len)
+                        (allow_ragged
+                            || (rows_may_differ
+                                && crate::server::batch::dflash_target::row_window_admits_prompt(
+                                    head_prompt_len,
+                                    candidate.prompt_tokens.len(),
+                                ))
+                            || candidate.prompt_tokens.len() == head_prompt_len)
                         && candidate.lora_scales == head_lora
-                        && candidate.max_tokens == head_max_tokens
+                        && (rows_may_differ || candidate.max_tokens == head_max_tokens)
                         && crate::server::batch::speculative_burst::sampling_config_eq(
                             &candidate.sampling,
                             &head_sampling,

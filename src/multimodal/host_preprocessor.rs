@@ -396,7 +396,8 @@ pub fn xla_image_context_floor(model_path: &Path) -> Option<usize> {
 
 /// Read `config.json` without loading anything else.
 fn read_config_json(model_path: &Path) -> Option<serde_json::Value> {
-    serde_json::from_str(&std::fs::read_to_string(model_path.join("config.json")).ok()?).ok()
+    let text = std::fs::read_to_string(model_path.join("config.json")).ok()?;
+    serde_json::from_str(&crate::models::sanitize_config_json(&text)).ok()
 }
 
 /// Worst-case LLaVA image expansion.
@@ -443,6 +444,11 @@ fn llava_image_context_floor(model_path: &Path) -> Option<usize> {
 /// `Qwen2VLProcessor::new`, which never consults that file, so a `max_pixels`
 /// key in the checkpoint does not affect what this path admits and reading one
 /// would produce a floor the runtime does not honor.
+///
+/// With the OpenXLA crate the area is further capped at the vision graph's
+/// largest qualified patch bucket, the same cap the IREE host preprocessor
+/// resizes under (issue #4192), so the floor is the token count of one image at
+/// that capacity rather than at a resize the graph would refuse.
 fn qwen2_vl_image_context_floor(model_path: &Path) -> Option<usize> {
     let config = read_config_json(model_path)?;
     let vision = config.get("vision_config")?;
@@ -454,9 +460,28 @@ fn qwen2_vl_image_context_floor(model_path: &Path) -> Option<usize> {
     crate::vision::processors::qwen2_vl::max_image_tokens(
         patch_size,
         merge_size,
-        crate::vision::processors::qwen2_vl::DEFAULT_MAX_PIXELS,
+        qwen2_vl_xla_max_pixels(patch_size),
     )
     .filter(|count| *count > 0)
+}
+
+/// The largest resize area the OpenXLA Qwen2-VL host preprocessor admits: the
+/// processor default, capped at the vision graph's patch capacity exactly as
+/// `Qwen2VlIreeHostPreprocessor` caps it (issue #4192).
+#[cfg(feature = "xla-backend")]
+fn qwen2_vl_xla_max_pixels(patch_size: usize) -> usize {
+    crate::vision::processors::qwen2_vl::DEFAULT_MAX_PIXELS.min(
+        crate::multimodal::xla_vision_capacity::capacity_max_pixels(
+            patch_size,
+            mlxcel_xla::QWEN2_VL_MAX_IMAGE_PATCHES,
+        ),
+    )
+}
+
+/// Without the OpenXLA crate there is no capacity to cap at.
+#[cfg(not(feature = "xla-backend"))]
+fn qwen2_vl_xla_max_pixels(_patch_size: usize) -> usize {
+    crate::vision::processors::qwen2_vl::DEFAULT_MAX_PIXELS
 }
 
 /// Name of the variable that selects the static OpenXLA context shape.
@@ -1009,6 +1034,10 @@ impl Qwen2VlIreeHostPreprocessor {
                 projector.text_hidden()
             )));
         }
+        let processor = crate::multimodal::xla_vision_capacity::cap_processor(
+            processor,
+            mlxcel_xla::QWEN2_VL_MAX_IMAGE_PATCHES,
+        );
         Ok(Self {
             processor,
             text_embeddings,
@@ -1034,6 +1063,12 @@ impl Qwen2VlIreeHostPreprocessor {
                     .to_string(),
             ));
         }
+        crate::multimodal::xla_vision_capacity::log_capacity_resizes(
+            "Qwen2-VL",
+            &self.processor,
+            images,
+            mlxcel_xla::QWEN2_VL_MAX_IMAGE_PATCHES,
+        );
         let (patch_values, grids) = self.processor.preprocess_values_with_grid(images);
         let mut logical_tokens = token_ids.to_vec();
         let inserted = insert_qwen_vl_image_tokens(
@@ -1505,6 +1540,10 @@ impl Qwen3VlIreeHostPreprocessor {
                 "Qwen3-VL IREE requires at least one DeepStack branch".to_string(),
             ));
         }
+        let processor = crate::multimodal::xla_vision_capacity::cap_processor(
+            processor,
+            mlxcel_xla::QWEN3_VL_MAX_IMAGE_PATCHES,
+        );
         Ok(Self {
             processor,
             text_embeddings,
@@ -1531,6 +1570,12 @@ impl Qwen3VlIreeHostPreprocessor {
                     .to_string(),
             ));
         }
+        crate::multimodal::xla_vision_capacity::log_capacity_resizes(
+            "Qwen3-VL",
+            &self.processor,
+            images,
+            mlxcel_xla::QWEN3_VL_MAX_IMAGE_PATCHES,
+        );
         let (patch_values, grids) = self.processor.preprocess_values_with_grid(images);
         let mut logical_tokens = token_ids.to_vec();
         let inserted = insert_qwen_vl_image_tokens(

@@ -1,4 +1,4 @@
-# PR #2717: Port LLaDA-Image text, VQ and edit generation
+# Technical Report: PR #2717 - Port LLaDA-Image text, VQ and edit generation
 
 **Date**: 2026-10-29
 **Status**: Complete on CUDA (GB10) with an accepted parity exception; Metal and ROCm not run

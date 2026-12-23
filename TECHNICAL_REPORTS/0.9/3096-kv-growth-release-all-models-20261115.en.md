@@ -2,6 +2,7 @@
 
 **Date**: 2026-11-15
 **Status**: Completed
+**Languages**: Rust
 **Risk Level**: Medium (shared cache path for every dense-cache model)
 
 ## Executive Summary

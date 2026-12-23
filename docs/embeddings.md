@@ -10,8 +10,8 @@ Relevance scoring lives on the same page, under [Reranking](#reranking-v1rerank-
 
 | Method | Path | Description |
 |--------|------|-------------|
-| POST | `/v1/embeddings` | Embed a string, a list of strings, a token-id array, a list of token-id arrays, or a list of typed parts. |
-| POST | `/embeddings` | Alias without the `/v1` prefix. |
+| POST | `/v1/embeddings` | Embed a string, a list of strings, a token-id array, a list of token-id arrays, or a list of typed parts (OpenAI schema). |
+| POST | `/embeddings` | Native `llama-server`-compatible embeddings endpoint (distinct from the OpenAI `/v1/embeddings` schema; see [Server features](server-features.md#http-surfaces)). |
 | POST | `/v1/rerank` | Score a query against a document list. Cohere and Jina compatible; see [Reranking](#reranking-v1rerank-and-mlxcel-rerank). |
 | POST | `/rerank` | Alias without the `/v1` prefix. |
 | POST | `/v1/reranking` | llama-server alias for `/v1/rerank`. |

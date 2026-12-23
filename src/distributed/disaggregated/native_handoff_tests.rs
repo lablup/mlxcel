@@ -88,6 +88,7 @@ fn offer(id: u64) -> Offer {
         attempt: 1,
         receiver_epoch: 2,
         version: 1,
+        profile: None,
         model_layout: [3; 32],
         prompt_tokens: 5,
         payload_bytes: 8,
@@ -437,6 +438,21 @@ async fn tcp_grant_binds_authenticated_sender_and_imports_once() {
 
 #[tokio::test]
 async fn negotiate_over_tcp_preserves_queued_request_and_ignores_old_ack() {
+    exercise_grants(Policy::Tcp, Policy::Tcp, false, 10).await;
+}
+
+#[tokio::test]
+async fn preferred_nixl_falls_back_before_registration() {
+    exercise_grants(Policy::Prefer, Policy::Tcp, false, 10).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MLXCEL_NIXL_PYTHON with qualified Linux aarch64 NIXL wheel"]
+async fn authenticated_grants_move_only_descriptors_over_control() {
+    exercise_grants(Policy::Required, Policy::Required, true, 90).await;
+}
+
+async fn exercise_grants(sender_policy: Policy, receiver_policy: Policy, bulk: bool, timeout: u64) {
     let auth = Arc::new(ClusterAuth::new(&ClusterSecret::random()));
     let bind = || disaggregated_role_transport_config("127.0.0.1:0".parse().unwrap(), auth.clone());
     let p = TcpTransport::bind(bind()).await.unwrap();
@@ -466,7 +482,10 @@ async fn negotiate_over_tcp_preserves_queued_request_and_ignores_old_ack() {
                 feedback: None,
                 bytes: data.clone(),
             };
-            transfer.send(&p, &dest, &mut inbox).await.unwrap();
+            transfer
+                .send(&p, &dest, &mut inbox, sender_policy)
+                .await
+                .unwrap();
         }
         assert_eq!(inbox.len(), 1);
         let (_, TransportMessage::Control { payload, .. }) = inbox.pop_front().unwrap() else {
@@ -480,6 +499,7 @@ async fn negotiate_over_tcp_preserves_queued_request_and_ignores_old_ack() {
     };
     let receiver = async {
         let mut leases = Reservations::new(2, [3; 32], 2, 1, 8);
+        leases.policy = receiver_policy;
         for id in 1..=2 {
             for stage in 0..2 {
                 let (peer, frame) = d.recv().await.unwrap();
@@ -496,10 +516,23 @@ async fn negotiate_over_tcp_preserves_queued_request_and_ignores_old_ack() {
                 }
             }
             let (peer, frame) = d.recv().await.unwrap();
+            let frame = if bulk {
+                let Control::Read(t, desc) = Control::decode(frame).unwrap() else {
+                    panic!("TCP fallback")
+                };
+                leases.start(&peer, t, desc).unwrap();
+                let (from, grant, bytes) = leases.completion().await;
+                assert_eq!(from, peer);
+                assert_eq!(grant, t);
+                grant.payload(bytes.unwrap())
+            } else {
+                frame
+            };
             let TransportMessage::TensorData { ref tensor_id, .. } = frame else {
                 panic!()
             };
             let (ticket, header) = leases.metadata(&peer, tensor_id).unwrap();
+            assert_eq!(leases.uses_nixl(ticket), bulk);
             let (ack, row) = leases
                 .import(&peer, &header, frame, Instant::now(), |m, kv, n| {
                     assert_eq!(m.meta.request_id, id);
@@ -522,7 +555,7 @@ async fn negotiate_over_tcp_preserves_queued_request_and_ignores_old_ack() {
             }
         }
     };
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(timeout), async {
         tokio::join!(sender, receiver)
     })
     .await
@@ -695,6 +728,7 @@ fn advertised_ceiling_includes_actual_tcp_tensor_header() {
     let mut r = Reservations::live(Endpoint {
         layout: [3; 32],
         max_frame: 512,
+        policy: Policy::Tcp,
     });
     let now = Instant::now();
     let Control::Capabilities(_, epoch, _, max) =
@@ -714,4 +748,188 @@ fn advertised_ceiling_includes_actual_tcp_tensor_header() {
     let frame = ticket.payload(vec![0; max as usize].into());
     let (_, encoded) = crate::distributed::tcp_frame::serialize_message(&frame);
     assert_eq!(encoded.len(), 512);
+}
+
+#[test]
+fn nixl_negotiation_never_downgrades_required_peers() {
+    let local = "127.0.0.1:9876";
+    let mut r = Reservations::new(2, [3; 32], 2, 1, nixl::LIMIT + 1);
+    let probe = |size, allow| {
+        Control::BulkProbe(1, Profile::Host, size, allow)
+            .encode()
+            .unwrap()
+    };
+    assert!(matches!(
+        r.handle(local, probe(8, true)),
+        Ok(Control::Capabilities(..))
+    ));
+    assert!(matches!(
+        r.handle(local, probe(8, false)),
+        Ok(Control::Reject(1))
+    ));
+    r.policy = Policy::Required;
+    assert!(matches!(
+        r.control(local, Control::Probe(1)),
+        Ok(Control::Reject(1))
+    ));
+    assert!(matches!(
+        r.handle(local, probe(nixl::LIMIT, true)),
+        Ok(Control::BulkCapabilities(
+            1,
+            2,
+            _,
+            nixl::LIMIT,
+            Profile::Host
+        ))
+    ));
+    for (peer, size) in [(local, 0), (local, nixl::LIMIT + 1), ("192.0.2.1:9876", 8)] {
+        assert!(matches!(
+            r.handle(peer, probe(size, true)),
+            Ok(Control::Reject(1))
+        ));
+    }
+    r.policy = Policy::Prefer;
+    assert!(matches!(
+        r.handle(local, probe(nixl::LIMIT + 1, true)),
+        Ok(Control::Capabilities(..))
+    ));
+    assert!(matches!(
+        r.handle(local, probe(nixl::LIMIT + 1, false)),
+        Ok(Control::Reject(1))
+    ));
+}
+
+#[tokio::test]
+async fn nixl_requires_bound_grant_and_quarantines_cancelled_read() {
+    let local = "127.0.0.1:9876";
+    let now = Instant::now();
+    let mut r = Reservations::new(2, [3; 32], 2, 1, 8);
+    let (mut a, meta, data) = prepared();
+    a.expires_ms = 31000;
+    r.policy = Policy::Required;
+    assert!(r.prepare(local, a.clone(), 1000, now).is_err());
+    a.profile = Some(Profile::Host);
+    assert!(r.prepare(local, a.clone(), 1000, now).is_err());
+    a.version = 2;
+    let Control::Status(t, Phase::Reserved) = r.prepare(local, a, 1000, now).unwrap() else {
+        panic!()
+    };
+    assert!(r.uses_nixl(t));
+    assert!(r.start("127.0.0.1:9877", t, String::new()).is_err());
+    assert!(
+        r.start(
+            local,
+            Ticket {
+                nonce: t.nonce ^ 1,
+                ..t
+            },
+            String::new()
+        )
+        .is_err()
+    );
+    r.start(local, t, "!".into()).unwrap();
+    assert!(r.start(local, t, "!".into()).is_err());
+    r.transition(local, t, Phase::Cancelled, now).unwrap();
+    assert!(r.pending.is_some());
+    let (owner, grant, read) = r.completion().await;
+    assert_eq!(owner, local);
+    assert_eq!(grant, t);
+    assert!(read.is_err() && r.pending.is_none());
+    assert!(r.start(local, t, "!".into()).is_err());
+    let header = serde_json::to_vec(&meta).unwrap();
+    assert!(
+        r.import(
+            local,
+            &header,
+            t.payload(data),
+            now,
+            |_, _, _| -> anyhow::Result<()> { panic!("cancelled read reached restore") }
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires MLXCEL_NIXL_PYTHON with qualified Linux aarch64 NIXL wheel"]
+async fn nixl_registered_host_roundtrip() {
+    tokio::time::timeout(Duration::from_secs(45), async {
+        let data = vec![0xab; 281512];
+        let mut source = nixl::Source::new(data.len() as u64).unwrap();
+        let descriptor = source.register(&data).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let bytes = nixl::read(data.len() as u64, descriptor, deadline)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], data.as_slice());
+        source.finish(true).await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn reserve_nixl_slot_before_sender_registers_and_until_reader_drains() {
+    let peer = "127.0.0.1:9876";
+    let now = Instant::now();
+    let mut r = Reservations::new(2, [3; 32], 4, 4, 32);
+    r.policy = Policy::Prefer;
+    let bulk = |id| Offer {
+        version: 2,
+        profile: Some(Profile::Host),
+        expires_ms: 31000,
+        ..offer(id)
+    };
+    let Control::Status(t, Phase::Reserved) = r.prepare(peer, bulk(1), 1000, now).unwrap() else {
+        panic!()
+    };
+    // A duplicate grant is idempotent. A competing source must not be
+    // instructed to allocate and register a buffer the receiver cannot read.
+    assert!(matches!(
+        r.prepare(peer, bulk(1), 1000, now),
+        Ok(Control::Status(replay, Phase::Reserved)) if replay == t
+    ));
+    assert!(r.prepare(peer, bulk(2), 1000, now).is_err());
+    r.start(peer, t, "!".into()).unwrap();
+    r.transition(peer, t, Phase::Cancelled, now).unwrap();
+    assert!(r.prepare(peer, bulk(2), 1000, now).is_err());
+    // TCP uses the existing aggregate budget, not the NIXL registration.
+    assert!(r.prepare(peer, offer(3), 1000, now).is_ok());
+    assert!(r.completion().await.2.is_err());
+    assert!(matches!(
+        r.prepare(peer, bulk(2), 1000, now),
+        Ok(Control::Status(_, Phase::Reserved))
+    ));
+}
+
+#[tokio::test]
+async fn draining_reader_still_counts_against_tcp_admission() {
+    let peer = "127.0.0.1:9876";
+    for (slots, bytes, expire) in [(2, 8, false), (1, 16, false), (2, 8, true)] {
+        let now = Instant::now();
+        let mut r = Reservations::new(2, [3; 32], 4, slots, bytes);
+        r.policy = Policy::Prefer;
+        let bulk = Offer {
+            version: 2,
+            profile: Some(Profile::Host),
+            expires_ms: 31000,
+            ..offer(1)
+        };
+        let Control::Status(t, Phase::Reserved) = r.prepare(peer, bulk, 1000, now).unwrap() else {
+            panic!()
+        };
+        r.start(peer, t, "!".into()).unwrap();
+        let later = if expire {
+            now + Duration::from_secs(31)
+        } else {
+            r.transition(peer, t, Phase::Cancelled, now).unwrap();
+            now
+        };
+        let tcp = Offer {
+            expires_ms: 41000,
+            ..offer(2)
+        };
+        assert!(r.prepare(peer, tcp.clone(), 32000, later).is_err());
+        assert!(r.completion().await.2.is_err());
+        assert!(r.prepare(peer, tcp, 32000, later).is_ok());
+    }
 }

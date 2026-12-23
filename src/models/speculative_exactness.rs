@@ -34,6 +34,12 @@
 //!   diverges from `M = 2` on an M5 Max (generation 17+). An mxfp4
 //!   projection diverges from `M = 2` on **both**, by 1 to 11 bytes of
 //!   10240 rather than the 39% the affine row moves once it breaks.
+//!   nvfp4 without a global scale takes the same split on every
+//!   generation, so a row of an `M = 3` product differs from the `M = 1`
+//!   product on an M3 Ultra and matches it once `qmv_wide` is off (issue
+//!   #4109; `nvfp4_vector_and_multi_row_paths_sum_rows_identically` in
+//!   `mlxcel-core` pins the narrow state on Metal and the shipped kernels
+//!   on CUDA).
 //! - `get_qmv_batch_limit` decides where the matrix-matrix kernel takes
 //!   over, and it is 10, 12, 18 or 32 depending on architecture size and
 //!   generation, not one number. With both operands above 4096 it is 12
@@ -182,6 +188,21 @@ struct CachedDecision {
 fn verdict_cache() -> &'static Mutex<HashMap<ProbeKey, CachedDecision>> {
     static CACHE: OnceLock<Mutex<HashMap<ProbeKey, CachedDecision>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The memoized gate decision for `key`, without running a probe: `None`
+/// when no gate run (or test seed) has recorded one yet. The decision
+/// already folds in the `qmv_wide` retry and `MLXCEL_MTP_ALLOW_INEXACT`,
+/// exactly as [`mtp_exactness_gate`] returned it.
+///
+/// Used by: the request-time batched DFlash width lookup, which must never
+/// probe on the model worker while requests wait (issue #4172).
+pub fn cached_exactness_verdict(key: ProbeKey) -> Option<bool> {
+    verdict_cache()
+        .lock()
+        .ok()?
+        .get(&key)
+        .map(|cached| cached.decision)
 }
 
 /// Record `decision` as the memoized gate outcome for `key`, bypassing the

@@ -29,6 +29,13 @@ caller text, a state longer than ``max_len``, non-string instructions and
 state, and the budget failure, plus the full ``predict`` answers of the
 README request and a mixed request. ``src/decision/laya_tests.rs`` and
 ``src/decision/laya_parity_tests.rs`` read it.
+
+The answers depend on the MLX backend: f16 kernels on CUDA and Metal round
+differently, and mlx-vlm's own mixed request moves by up to 6e-3 between
+them (#4122). A CUDA run writes them to ``expected``, a Metal run to
+``expected_metal``, each with its backend string; a run keeps the other
+backend's answers already in ``out_path``, so regenerate on CUDA and then
+on Apple Silicon. The token ids and markers are backend independent.
 """
 
 import json
@@ -141,17 +148,37 @@ requests = [
         },
     },
 ]
+metal = mx.metal.is_available()
+if mx.default_device().type != mx.gpu:
+    # A CPU run has no answer set of its own (and overflows f16 on the mixed
+    # request), so it must not be written under the CUDA key.
+    sys.exit(f"{mx.default_device()} is not a GPU; run on CUDA or Metal")
+key, backend_key = ("expected_metal", "metal_backend") if metal else ("expected", "backend")
+other, other_backend = ("expected", "backend") if metal else ("expected_metal", "metal_backend")
+try:
+    with open(out_path, encoding="utf-8") as f:
+        previous = json.load(f)
+except FileNotFoundError:
+    previous = {}
+kept = {r["name"]: r[other] for r in previous.get("requests", []) if other in r}
 for request in requests:
-    request["expected"] = predict(model, processor, request["state"], request["questions"])
+    request["expected"] = kept.get(request["name"]) if metal else None
+    request["expected_metal"] = None if metal else kept.get(request["name"])
+    request[key] = predict(model, processor, request["state"], request["questions"])
+    for name in ("expected", "expected_metal"):
+        if request[name] is None:
+            del request[name]
 
 fixture = {
     "generator": "mlx-vlm 0.8.1 mlx_vlm.models.laya (Laya._sequence and mlx_vlm.decision.predict)",
-    "backend": str(mx.default_device()),
+    backend_key: f"{mx.default_device()} {'Metal' if metal else 'CUDA'}, mlx {mx.__version__}",
     "checkpoint": "nativ-community/laya",
     "sequences": sequences,
     "requests": requests,
 }
+if other_backend in previous:
+    fixture[other_backend] = previous[other_backend]
 with open(out_path, "w", encoding="utf-8") as f:
     json.dump(fixture, f, ensure_ascii=False, indent=1)
     f.write("\n")
-print(json.dumps([r["expected"] for r in requests], ensure_ascii=False, indent=1))
+print(json.dumps([r[key] for r in requests], ensure_ascii=False, indent=1))

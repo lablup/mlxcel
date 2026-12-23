@@ -29,7 +29,13 @@ pub mod incremental;
 mod inkling;
 mod json_calls;
 mod json_scan;
+#[cfg(test)]
+mod minicpm5_tool_tests;
 pub mod parser;
+pub(crate) mod reply_content;
+#[cfg(test)]
+mod reply_walk_tests;
+mod stream_commit;
 pub mod stream_filter;
 mod thinking;
 pub mod types;
@@ -39,13 +45,18 @@ pub use atem::render_muse_channels_for_display;
 pub(crate) use inkling::{
     END_MESSAGE as INKLING_END_MESSAGE, inkling_invoke_end_offsets, inkling_output_at_limit,
 };
-pub(crate) use parser::parse_tool_calls_for_stream;
 pub use parser::{
     clean_structural_tokens, clean_structural_tokens_with, content_with_thinking_block,
-    generate_tool_call_id, parse_tool_calls, parse_tool_calls_with_context, strip_answer_wrapper,
-    thinking_marker_pair, thinking_marker_pair_for_close,
+    generate_tool_call_id, parse_tool_calls, parse_tool_calls_with_context, thinking_marker_pair,
+    thinking_marker_pair_for_close,
 };
-pub(crate) use thinking::lone_think_close;
+#[cfg(test)]
+pub(crate) use parser::{parse_tool_calls_for_stream, parse_tool_calls_for_stream_with};
+pub(crate) use parser::{parse_tool_calls_only, parse_tool_reply, parse_tool_reply_with_spans};
+#[cfg(test)]
+pub(crate) use reply_content::filtered_reply;
+pub(crate) use reply_content::{FilteredReply, ReplyFilterConfig, final_reply};
+pub(crate) use thinking::lone_think_close_with_spans;
 pub use types::{ParsedToolCall, ToolCallFormat, ToolCallParseResult};
 
 use super::types::request::{ChatCompletionRequest, Tool, ToolChoice};
@@ -66,9 +77,15 @@ pub fn infer_default_tool_call_format(
         || model_id.is_some_and(is_muse_glimmer_identity)
     {
         Some(ToolCallFormat::Atem)
-    } else if model_type == Some("deepseek_v4") {
+    } else if model_type == Some("minicpm5_moe")
+        || template_source.is_some_and(template_uses_minicpm5_tools)
+    {
+        Some(ToolCallFormat::MiniCPM5)
+    } else if matches!(model_type, Some("deepseek_v4" | "deepseek_v32")) {
         // The native DeepSeek-V4 encoder teaches the model DSML (#3205); the
-        // analogue of mlx-vlm's `DeepseekV4Processor.tool_parser_type`.
+        // analogue of mlx-vlm's `DeepseekV4Processor.tool_parser_type`. The
+        // native DeepSeek-V3.2 template teaches the same invokes in a
+        // `function_calls` block, which the same parser reads (#4123).
         Some(ToolCallFormat::DeepSeekV4)
     } else if template_source.is_some_and(|t| {
         t.contains("macro flint_text(") && t.contains("<arg_key>") && t.contains("<arg_value>")
@@ -87,6 +104,11 @@ pub fn resolve_tool_call_format(
     template_source: Option<&str>,
 ) -> Option<ToolCallFormat> {
     explicit.or_else(|| infer_default_tool_call_format(model_id, model_type, template_source))
+}
+
+fn template_uses_minicpm5_tools(template: &str) -> bool {
+    template.contains("<function name=\"function-name\"><param name=\"param-name\">")
+        || (template.contains("<param name=\"param-name\">") && template.contains("</function>"))
 }
 
 fn template_uses_atem(template: &str) -> bool {
@@ -383,8 +405,8 @@ pub fn special_token_id(tokenizer: &crate::tokenizer::MlxcelTokenizer, text: &st
 /// Whether the loaded model wraps its answer in GLM-4.1V-Thinking's
 /// `<answer>` / `</answer>` (#2394): true when the tokenizer defines both as
 /// added tokens, as the GLM-4.1V checkpoints do. Gates
-/// [`stream_filter::StreamFilter::with_answer_wrapper`] and
-/// [`strip_answer_wrapper`], so a model whose tags are ordinary text keeps
+/// [`stream_filter::StreamFilter::with_answer_wrapper`] through
+/// [`ReplyFilterConfig`], so a model whose tags are ordinary text keeps
 /// them on both the streamed and the non-streamed path.
 // Used by: routes/chat, routes/responses, routes/anthropic, router_front, in_process
 pub fn answer_wrapper_enabled(tokenizer: &crate::tokenizer::MlxcelTokenizer) -> bool {
@@ -528,6 +550,9 @@ pub fn build_tool_call_responses(
         })
         .collect()
 }
+
+#[cfg(test)]
+mod call_cap_tests;
 
 #[cfg(test)]
 mod qwen3_coder_content_tests;

@@ -100,7 +100,7 @@ impl StreamFilter {
     /// tools whose bare JSON the final parse reads.
     pub(super) fn lead_json_possible(&self) -> bool {
         self.lead_json.is_some()
-            || (!self.content_started
+            || (!self.reply_started
                 && !self.entered_call
                 && self.bare_function_calls
                 && !self.literal_tool_calls

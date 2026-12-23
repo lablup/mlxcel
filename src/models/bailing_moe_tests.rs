@@ -1083,7 +1083,10 @@ fn norm_head_refuses_a_quantized_output_head() {
     let vocab = args.vocab_size as i32;
     let cols = args.hidden_size as i32 / args.group_size();
     let packed_in = args.hidden_size as i32 * args.bits() / 32;
-    weights.insert("lm_head.weight".into(), ones(&[vocab, packed_in]));
+    weights.insert(
+        "lm_head.weight".into(),
+        mlxcel_core::zeros(&[vocab, packed_in], mlxcel_core::dtype::UINT32),
+    );
     weights.insert("lm_head.scales".into(), filled(&[vocab, cols]));
     weights.insert("lm_head.biases".into(), filled(&[vocab, cols]));
 

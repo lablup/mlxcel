@@ -171,6 +171,8 @@ impl ToolLoop<'_> {
         let run = self.run;
         let reasoning_text = self.events.reasoning_text();
         let mut response = build_response_object(OutboundContext {
+            tool_names: None,
+            timings: None,
             response_id: run.response_id.clone(),
             model_id: run.state.display_model_id().to_string(),
             created_at: run.created_at,
@@ -391,11 +393,14 @@ impl ToolLoop<'_> {
                 );
                 let mut parsed = {
                     let _scope = shaping.parse_scope();
-                    tool_calls::parse_tool_calls_with_context(
+                    tool_calls::parse_tool_calls_only(
                         &shaping.text,
-                        chat.tools.as_deref(),
-                        round.primed_open_thinking,
+                        &tool_calls::ReplyFilterConfig::new(
+                            chat.tools.as_deref(),
+                            round.primed_open_thinking,
+                        ),
                     )
+                    .0
                 };
                 shaping.unmask_parsed(&mut parsed);
                 parsed.tool_calls
@@ -419,7 +424,8 @@ impl ToolLoop<'_> {
                         .id
                         .clone()
                         .unwrap_or_else(|| format!("call_{}", short_uuid()));
-                    self.function_call(&call_id, &call.name, &call.arguments);
+                    let (namespace, name) = run.translated.tool_names.resolve(&call.name);
+                    self.function_call(&call_id, namespace, &name, &call.arguments);
                     turn_calls.push(assistant_call(&call_id, &call.name, &call.arguments));
                     hands_back = true;
                     continue;
@@ -573,6 +579,7 @@ impl ToolLoop<'_> {
             },
             _ => ResponseStreamEvent::Completed {
                 sequence_number,
+                timings: response.timings.clone(),
                 response,
             },
         });

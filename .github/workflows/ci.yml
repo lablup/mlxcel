@@ -32,6 +32,8 @@
 #     run the same clippy command as the `clippy` job below as well; that step
 #     was removed once `clippy` covered every Rust PR, because on those paths
 #     it was the same lint pass twice.
+#   - `xla-compile` below runs the `mlxcel-xla` lib tests with the `iree` feature
+#     and one IREE integration test, on changes to the OpenXLA crates (#4247).
 #   - nightly-verify.yml runs the full `make verify` (fmt + clippy + test) once
 #     a day on the self-hosted Apple Silicon runner and files an issue when it
 #     fails. It is a backstop against a red `main`, not a PR gate; see #939 for
@@ -116,6 +118,7 @@ jobs:
       deps: ${{ steps.filter.outputs.deps }}
       mlx_pin: ${{ steps.filter.outputs.mlx_pin }}
       xla_link: ${{ steps.filter.outputs.xla_link }}
+      xla_tests: ${{ steps.filter.outputs.xla_tests }}
       cuda_arch: ${{ steps.filter.outputs.cuda_arch }}
       rocm: ${{ steps.filter.outputs.rocm }}
       windows_build: ${{ steps.filter.outputs.windows_build }}
@@ -194,6 +197,28 @@ jobs:
               # of them libmlx.a needs. See the `xla-link` job comment.
               - 'src/lib/mlxcel-core/build.rs'
               - 'src/lib/mlxcelverse/CMakeLists.txt'
+            # What the iree-gated test steps of `xla-compile` run: the OpenXLA
+            # crate, the spec crate it reads configs through, the integration
+            # test, the IREE pin and link recipe, and the dependency and
+            # toolchain pins. The job starts on this filter or on `rust`,
+            # because `rust` misses the C shim and the committed goldens. Of
+            # what the crate uses from `mlxcel-core`, `cache.rs` is left out: it
+            # changes often and the crate calls only `cache_window` there.
+            xla_tests:
+              - 'src/lib/mlxcel-xla/**'
+              - '!src/lib/mlxcel-xla/**/*.md'
+              - 'src/lib/mlxcel-model-spec/**'
+              - 'src/lib/mlxcel-core/src/session.rs'
+              - 'src/lib/mlxcel-core/src/private_dir.rs'
+              - 'src/lib/mlxcel-core/src/rope_parameters.rs'
+              - 'src/lib/mlxcel-core/src/rope_scaling_math.rs'
+              - 'tests/fixtures/phi4mm_audio_parity.json'
+              - 'tests/xla_short_conv_single_seq.rs'
+              - 'scripts/iree/**'
+              - 'build.rs'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
             # Everything that can compile differently per CUDA architecture: the
             # MLX overlays and mlxcel kernels, the pinned MLX commit, and the
             # build scripts that hand CMake the architecture list. Rust sources
@@ -859,8 +884,8 @@ jobs:
     # the Rust or Python trees would match. Before #2150 only the header suite
     # ran in CI (inside license-headers); the other suites under tests/ ran
     # nowhere, so a script change could break its tests and merge green.
-    # python.yml's pytest step covers `python/tests` only. The suites are
-    # stdlib unittest and need no GPU, model or network.
+    # python.yml's pytest step covers `python/tests` only. The suites need no
+    # GPU or model, and those under tests/ only the standard library.
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -870,6 +895,15 @@ jobs:
           persist-credentials: false
       - name: Run the tests/ Python suites
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+      # The oracle of the OpenXLA gates (#4248). The pins are those of
+      # spike/openxla/requirements.lock; the one test that needs torch skips.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Run the OpenXLA oracle suites
+        run: |
+          python -m pip install $(grep -E '^(numpy|tokenizers|safetensors)==' spike/openxla/requirements.lock)
+          python -m unittest spike/openxla/test_oracle_continuation.py spike/openxla/test_near_tie_check.py -v
 
   llama-compat-manifest:
     name: llama-compat manifest
@@ -925,7 +959,7 @@ jobs:
         with:
           node-version: '26.5.1'
       - name: Install pnpm
-        run: npm install --global pnpm@12.29.0
+        run: npm install --global pnpm@12.30.1
       - name: Install WebUI dependencies
         run: pnpm --dir webui install --frozen-lockfile
       - name: Typecheck WebUI
@@ -1083,7 +1117,7 @@ jobs:
         with:
           node-version: '26.5.1'
       - name: Install pnpm
-        run: npm install --global pnpm@12.29.0
+        run: npm install --global pnpm@12.30.1
       - name: Install WebUI dependencies
         run: pnpm --dir webui install --frozen-lockfile
       # The bundle is not committed (#3683): build it before Cargo embeds it.
@@ -1459,7 +1493,7 @@ jobs:
           python3 scripts/ci/check_cross_repo_refs.py
 
   # ============================================================================
-  # OpenXLA feature compile (self-hosted GB10)
+  # OpenXLA feature compile and iree-gated tests (self-hosted GB10)
   # ============================================================================
   # Nothing else in CI compiles any XLA feature. `deny`, `fmt` and the other
   # jobs here never build the crate, `pipeline-parallel-ci.yml` runs clippy on
@@ -1479,22 +1513,42 @@ jobs:
   # `xla-diagnostics` additionally implies `cuda`, which points at the same
   # runner.
   #
+  # Tests it runs (#4247), on changes the `xla_tests` filter names or under
+  # `ci:full`, because they need release builds that the other steps do not:
+  #   - The `mlxcel-xla` lib tests with the `iree` feature. No other job builds
+  #     that feature's test code. They include `whole_graph_shape_tests`,
+  #     `packed_experts`, `moe_compile_tests` and the Gemma 3n and Gemma 4 E2B
+  #     CUDA decode compiles. `MLXCEL_REQUIRE_IREE=1` makes a test that finds
+  #     no `iree-compile`, NVIDIA driver or CUDA backend fail instead of skip.
+  #   - `tests/xla_short_conv_single_seq.rs`, which executes a synthetic LFM2 on
+  #     the IREE CPU device (`local-task`).
+  # Neither allocates GPU memory: the CUDA graphs are only compiled, and the lib
+  # test binary does not link the IREE runtime. So no step takes the host
+  # `gpu-lock`. The lib tests need the release profile: only its fat LTO drops
+  # the shim calls that no lib test reaches, and that binary has no IREE runtime
+  # to link them against. The integration test does link the runtime, so it uses
+  # `test-fast`, which spares the root crate and its binaries, which cargo builds
+  # with any integration test, a fat LTO pass each.
+  #
   # Deliberately NOT covered, so the gap is recorded rather than assumed shut:
-  #   - Linking. `cargo check` never invokes the linker, so a regression in the
-  #     IREE link recipe in `build.rs` (see #1274/#1275) is invisible here. The
-  #     `xla-link` job immediately below closes that gap for the CUDA/IREE
-  #     recipe; see its comment for what it covers and what it still does not.
-  #   - `cargo test`. This is a compile gate; running the XLA suites needs a
-  #     GPU that is not contended with development work on the same host.
+  #   - The CUDA/IREE link. The two test steps link without the `cuda` feature, and `cargo check` never invokes the linker, so a
+  #     regression in the combined recipe in `build.rs` (see #1274/#1275) is
+  #     invisible here. The `xla-link` job immediately below closes that gap;
+  #     see its comment for what it covers and what it still does not.
+  #   - The other `tests/xla_*.rs` suites, left out to keep this job short. Some
+  #     build a synthetic model and could run on `local-task` here too; others
+  #     need checkpoints or oracle fixtures.
+  #   - Every run on the CUDA device, which needs a GPU that is not contended
+  #     with development work on the same host.
   #   - The path dependencies' own test targets. There is no `default-members`
   #     (see the note at the top of `Cargo.toml`), so `cargo check` run here
   #     resolves to `-p mlxcel` and `--all-targets` expands within that package
-  #     only. `mlxcel-core`, `mlxcel-surgery` and `mlxcel-xla` are compiled as
-  #     plain library dependencies, so their `#[cfg(test)]` modules are never
-  #     built. That leaves `mlxcel-xla`'s unit tests ungated by every job,
-  #     because the `clippy` job above builds default features and the crate is
-  #     default-off there. `cargo clippy -p mlxcel-xla --all-targets` covers
-  #     them, but only by hand.
+  #     only. `mlxcel-core`, `mlxcel-model-spec`, `mlxcel-surgery` and `mlxcel-xla` are compiled as
+  #     plain library dependencies, so the check and clippy steps never build
+  #     their `#[cfg(test)]` modules. The lib test step above is the exception,
+  #     for `mlxcel-xla` alone, and it applies rustc's lints but not clippy's.
+  #     `cargo clippy -p mlxcel-xla --features iree --lib --tests` covers those,
+  #     but only by hand.
   #   - macOS and `IREE_DIST` builds of the same features. Neither has a runner
   #     with the required distribution.
   xla-compile:
@@ -1504,7 +1558,7 @@ jobs:
       github.repository == 'lablup/mlxcel'
       && (github.event_name != 'pull_request'
           || github.event.pull_request.head.repo.full_name == github.repository)
-      && (needs.changes.outputs.rust == 'true' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
+      && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.xla_tests == 'true' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
     runs-on: GB10
     permissions:
       contents: read
@@ -1523,7 +1577,7 @@ jobs:
       # cleared it. The Clippy steps below also check Clippy-specific lints.
       #
       # Blast radius, deliberately: `RUSTFLAGS` reaches every unit cargo builds
-      # from a path, so the `mlxcel-core`, `mlxcel-surgery` and `mlxcel-xla`
+      # from a path, so the `mlxcel-core`, `mlxcel-model-spec`, `mlxcel-surgery` and `mlxcel-xla`
       # library units and the build scripts are gated here too, and a warning in
       # any of them reds a job named for OpenXLA. Registry and git dependencies
       # cannot, because cargo compiles those with `--cap-lints allow`. The
@@ -1570,6 +1624,20 @@ jobs:
       - name: Lint the CUDA IREE backend with test utilities
         run: cargo clippy --features cuda,xla-iree,test-utils --all-targets -- -D warnings
 
+      - name: Run the iree-gated OpenXLA lib tests
+        if: needs.changes.outputs.xla_tests == 'true' || contains(github.event.pull_request.labels.*.name, 'ci:full')
+        env:
+          MLXCEL_REQUIRE_IREE: '1'
+        run: cargo test --release -p mlxcel-xla --features iree --lib -- --test-threads=1
+
+      - name: Run the short-conv IREE integration test
+        if: needs.changes.outputs.xla_tests == 'true' || contains(github.event.pull_request.labels.*.name, 'ci:full')
+        env:
+          MLXCEL_XLA_DEVICE: local-task
+          # Emptied for every job, so no vmfb an earlier run compiled is reused.
+          MLXCEL_CACHE_DIR: ${{ runner.temp }}/xla-short-conv-cache
+        run: cargo test --profile test-fast --features xla-iree,test-utils --test xla_short_conv_single_seq -- --include-ignored --test-threads=1
+
   # ============================================================================
   # OpenXLA feature link (self-hosted GB10)
   # ============================================================================
@@ -1590,7 +1658,7 @@ jobs:
   # does, and an integration test is the direct reproducer because #1274 was an
   # integration-test link failure. Cargo also builds the package's `[[bin]]`
   # targets whenever an integration test is selected, so `mlxcel-server` and
-  # the other three binaries are linked here as well; the costs measured below
+  # the package's other binaries are linked here as well; the costs measured below
   # already include them, which makes `cargo build --release --features
   # cuda,xla-iree --bin mlxcel-server` a strict subset of this command rather
   # than a cheaper alternative to it. `--no-run` links without executing, so
@@ -1669,8 +1737,8 @@ jobs:
   #     a path the filter does not name (a new dependency pulling in a
   #     conflicting native library, for instance) is still not caught at PR
   #     time.
-  #   - GPU execution. `--no-run` links only; the XLA test suites still have no
-  #     CI coverage, per the `xla-compile` comment above.
+  #   - GPU execution. `--no-run` links only. `xla-compile` runs the tests that
+  #     need no GPU; the rest have no CI coverage, per its comment above.
   #   - A run where cargo finds nothing to redo. The target directory persists
   #     across PRs, so a green run does not by itself prove a link happened:
   #     this job's own first run on the PR that added it finished in 12 seconds
@@ -1691,9 +1759,8 @@ jobs:
     runs-on: GB10
     permissions:
       contents: read
-    # The other jobs on this runner are seconds warm; this one is minutes, so
-    # it is the first here that can hold GB10 long enough to matter. Without a
-    # group, three pushes to a `build.rs` PR queue three link jobs of up to
+    # This job is minutes even warm, so it can hold GB10 long enough to matter.
+    # Without a group, three pushes to a `build.rs` PR queue three link jobs of up to
     # 120 minutes each on the one runner that also serves clippy for every Rust
     # PR and the release build. Keyed per PR, so PRs never cancel each other.
     #
@@ -1921,11 +1988,10 @@ jobs:
   # `__CUDA_ARCH_SPECIFIC__`, and so the tests that were supposed to cover
   # block-float quantization exercised only the scalar CUTLASS fallback.
   #
-  # It also proves the converter reached *only* there. The architecture lists
-  # stay plain and `src/lib/mlxcelverse/CMakeLists.txt` gives the extra image to
-  # `fp_quantize.cu` alone, so an architecture-specific image anywhere else
-  # means the injection was replaced by a target-level list and every kernel on
-  # every Blackwell host now runs different machine code. `cuda-arch-lists`
+  # Only two sources get an extra image: fp_quantize.cu for conversion and,
+  # since #3650, fp_qmv.cu for hardware NVFP4 unpack on decode. An extra
+  # image anywhere else could mean a target-wide architecture list changed
+  # the machine code for every kernel on Blackwell. `cuda-arch-lists`
   # above catches that spelling in the YAML; this catches it in the artifact,
   # which also covers a list that never reaches CMake at all (build.rs
   # auto-detects and falls back to `90a` when it cannot see the host). That
@@ -2057,24 +2123,31 @@ jobs:
           # at all" read differently from "the fp4 gate is off".
           echo "F2FP.SATFINITE.E4M3 occurrences (ungated control): $(grep -c 'F2FP.SATFINITE.E4M3' "$WORK/sass.txt" || true)"
 
-          # 2. The converter is compiled ONLY there. This is the half that separates the
-          #    per-source injection from naming Blackwell `121a` in the architecture
-          #    list. The list form gives every object an architecture-specific image, and
-          #    on a matching device that is the image the driver loads, so every kernel
-          #    on every Blackwell host would run different machine code than it does
-          #    today. Decode is supposed to be untouched by a converter fix.
-          for obj in qmv.cu.o fp_qmv.cu.o; do
-            IMAGES=$("$CUOBJDUMP" --list-elf "$WORK/$obj" | grep -oE 'sm_[0-9]+[af]?' | sort -u | tr '\n' ' ')
+          # 2. Check both opt-ins and a plain decode control. The archive count
+          # rules out a third opt-in even in an object we did not extract.
+          for obj in fp_quantize.cu.o fp_qmv.cu.o qmv.cu.o; do
+            EXPECTED="sm_121 sm_121a"
+            if [ "$obj" = qmv.cu.o ]; then
+              EXPECTED="sm_121"
+            fi
+            IMAGES=$("$CUOBJDUMP" --list-elf "$WORK/$obj" | grep -oE 'sm_[0-9]+[af]?' | sort | paste -sd ' ' -)
             echo "$obj images: $IMAGES"
-            if printf '%s' "$IMAGES" | grep -qE 'sm_[0-9]+[af]'; then
-              echo "$obj carries an architecture-specific image; decode was not supposed to change (issue #1934)" >&2
+            if [ "$IMAGES" != "$EXPECTED" ]; then
+              echo "expected $EXPECTED in $obj, found $IMAGES" >&2
               exit 1
             fi
           done
-          ARCH_SPECIFIC=$("$CUOBJDUMP" --list-elf "$LIB" | grep -cE 'sm_[0-9]+a' || true)
+          "$CUOBJDUMP" --list-elf "$LIB" > "$WORK/images.txt"
+          ARCH_SPECIFIC=$(grep -cE 'sm_[0-9]+[af]' "$WORK/images.txt" || true)
           echo "architecture-specific cubin images in the whole archive: $ARCH_SPECIFIC"
-          if [ "$ARCH_SPECIFIC" -ne 1 ]; then
-            echo "expected exactly one architecture-specific image in libmlx.a, the one in fp_quantize.cu.o, found $ARCH_SPECIFIC" >&2
+          if [ "$ARCH_SPECIFIC" -ne 2 ]; then
+            echo "expected exactly two architecture-specific images (fp_quantize.cu.o and fp_qmv.cu.o)" >&2
+            exit 1
+          fi
+          # A second image alone does not prove the hardware unpack survived.
+          "$CUOBJDUMP" --dump-sass "$WORK/fp_qmv.cu.o" > "$WORK/decode.txt"
+          if ! grep -Fq 'F2FP.F16.E2M1.UNPACK' "$WORK/decode.txt"; then
+            echo "no hardware e2m1 unpack in fp_qmv.cu.o" >&2
             exit 1
           fi
 
@@ -2088,11 +2161,7 @@ jobs:
             exit 1
           fi
 
-          # 4. The assumption the per-source injection rests on: `nvfp4_quantize.cuh` is
-          #    the only place in MLX that gates code on an architecture-specific target.
-          #    If a pin bump adds another, a quantized GEMM say, the injection silently
-          #    stops covering the arch-specific surface, and this is the only place that
-          #    would notice.
+          # 4. A new guard may require another per-source opt-in in CMake.
           MLX_SRC="$BUILD_DIR/_deps/mlx-src/mlx"
           if [ ! -d "$MLX_SRC" ]; then
             echo "MLX source tree not found at $MLX_SRC; cannot check the arch-specific surface" >&2
@@ -2100,8 +2169,8 @@ jobs:
           fi
           GATED=$(grep -rl '__CUDA_ARCH_SPECIFIC__\|__CUDA_ARCH_FAMILY_SPECIFIC__' "$MLX_SRC" | sed "s|$MLX_SRC/||" | sort | tr '\n' ' ' | sed 's/ $//')
           echo "MLX files gated on an architecture-specific target: $GATED"
-          if [ "$GATED" != "backend/cuda/quantized/nvfp4_quantize.cuh" ]; then
-            echo "the arch-specific surface of the pinned MLX has changed; the per-source injection in src/lib/mlxcelverse/CMakeLists.txt covers only fp_quantize.cu, so decide whether to extend it or move to a target-level architecture list (issue #1934)" >&2
+          if [ "$GATED" != "backend/cuda/quantized/nvfp4_quantize.cuh backend/cuda/quantized/qmm/fp_qmv.cu" ]; then
+            echo "MLX architecture guards changed; review per-source flags in src/lib/mlxcelverse/CMakeLists.txt" >&2
             exit 1
           fi
           rm -rf "$WORK"

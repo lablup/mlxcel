@@ -34,6 +34,7 @@ use crate::engine::{Engine, EngineError, StepBatch, StepRow, StepRowHooks, fused
 use crate::ffi::MlxArray;
 use crate::generate::LanguageModel;
 use crate::sampling::{FusedSampleParams, TokenBiasMap, batched_fused_sample_tokens};
+use crate::sampling_keyed::KeyedDraw;
 use crate::step_graph::{
     DecodeGraphMode, PendingTokens, StepGraph, StepWalk, capture_error_is_fatal,
 };
@@ -745,17 +746,24 @@ pub fn greedy_draw(params: &FusedSampleParams) -> bool {
 /// step never replayed. Here the key is the next word of the host key stream
 /// ([`crate::ffi::next_sample_key`], reseeded by `random_seed`), staged into
 /// the step-input buffer like the token ids, so the graph reads a fresh key
-/// at the same address on every replay. Greedy draws stage nothing.
+/// at the same address on every replay. Greedy draws stage nothing. A step
+/// whose every row draws seed-and-position keyed noise (#4135) still takes
+/// its word, so the host key stream advances as it does for any stochastic
+/// step, but stages nothing: no sampler would read the key, which would then
+/// be left unevaluated.
 ///
 /// Used by: `Engine::graph_step`, `Engine::submit_graph_padded`
 pub(crate) struct SampleKeyScope(bool);
 
 impl SampleKeyScope {
-    pub(crate) fn enter(params: &FusedSampleParams) -> Self {
+    pub(crate) fn enter(params: &FusedSampleParams, keyed: &[Option<KeyedDraw>]) -> Self {
         if greedy_draw(params) {
             return Self(false);
         }
         let word = crate::ffi::next_sample_key();
+        if crate::sampling_keyed::every_row_keyed(params, keyed) {
+            return Self(false);
+        }
         // Two uint32 Philox words, carried as int32 in the staging buffer.
         let words = [word as u32 as i32, (word >> 32) as u32 as i32];
         let key = step_inputs::stage_i32(&words, &[2]);
@@ -850,6 +858,7 @@ impl<M: LanguageModel> Engine<M> {
         batch: &StepBatch<'_>,
         params: &FusedSampleParams,
         biases: &[&TokenBiasMap],
+        keyed: &[Option<KeyedDraw>],
         pad_ids: &[SequenceId],
     ) -> Result<Option<GraphSubmit>, EngineError> {
         if !self.decode_graphs.as_ref().is_some_and(|g| g.armed) {
@@ -873,8 +882,8 @@ impl<M: LanguageModel> Engine<M> {
         let mut biases = biases.to_vec();
         biases.resize(bucket, &unbiased);
         let tokens = {
-            let _key = SampleKeyScope::enter(params);
-            batched_fused_sample_tokens(&logits, params, &biases)
+            let _key = SampleKeyScope::enter(params, keyed);
+            batched_fused_sample_tokens(&logits, params, &biases, keyed)
         };
         drop(biases);
         let notes = scope.notes();

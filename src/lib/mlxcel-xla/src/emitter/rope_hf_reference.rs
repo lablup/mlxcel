@@ -1,0 +1,322 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Reference values for the YaRN / LongRoPE tests (#4195).
+//!
+//! The `config.json` texts are the local checkpoints' own files
+//! (`olmo-3.1-32b-think-4bit`, `phi-3.5-mini-instruct-4bit`,
+//! `deepseek-v2-lite-4bit`, `ministral-3-3b-instruct-2512-4bit`). The
+//! `inv_freq` and attention factors were computed from those files with
+//! transformers 5.12.1 (torch 2.12.1, CPU): `ROPE_INIT_FUNCTIONS["yarn"]` for
+//! `Olmo3Config`, `DeepseekV2Config` and `Ministral3Config` (the `text_config`),
+//! and `ROPE_INIT_FUNCTIONS["longrope"]` for `Phi3Config` at `seq_len` 100
+//! (short) and 8192 (long).
+
+/// `olmo-3.1-32b-think-4bit/config.json`.
+pub(super) const OLMO31_CONFIG: &str = r#"{"architectures":["Olmo3ForCausalLM"],"attention_bias":false,"attention_dropout":0.0,"dtype":"bfloat16","eos_token_id":100257,"hidden_act":"silu","hidden_size":5120,"initializer_range":0.02,"intermediate_size":27648,"layer_types":["sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention","full_attention"],"max_position_embeddings":65536,"model_type":"olmo3","num_attention_heads":40,"num_hidden_layers":64,"num_key_value_heads":8,"pad_token_id":100277,"quantization":{"group_size":64,"bits":4,"mode":"affine"},"quantization_config":{"group_size":64,"bits":4,"mode":"affine"},"rms_norm_eps":1e-06,"rope_scaling":{"attention_factor":1.2079441541679836,"beta_fast":32.0,"beta_slow":1.0,"factor":8.0,"original_max_position_embeddings":8192,"rope_type":"yarn"},"rope_theta":500000,"sliding_window":4096,"tie_word_embeddings":false,"transformers_version":"4.57.1","use_cache":false,"vocab_size":100278}"#;
+
+/// `phi-3.5-mini-instruct-4bit/config.json`.
+pub(super) const PHI35_CONFIG: &str = r#"{"architectures":["Phi3ForCausalLM"],"attention_bias":false,"attention_dropout":0.0,"auto_map":{"AutoConfig":"configuration_phi3.Phi3Config","AutoModelForCausalLM":"modeling_phi3.Phi3ForCausalLM"},"bos_token_id":1,"embd_pdrop":0.0,"eos_token_id":32000,"hidden_act":"silu","hidden_size":3072,"initializer_range":0.02,"intermediate_size":8192,"max_position_embeddings":131072,"model_type":"phi3","num_attention_heads":32,"num_hidden_layers":32,"num_key_value_heads":32,"original_max_position_embeddings":4096,"pad_token_id":32000,"quantization":{"group_size":64,"bits":4},"resid_pdrop":0.0,"rms_norm_eps":1e-05,"rope_scaling":{"long_factor":[1.0800000429153442,1.1100000143051147,1.1399999856948853,1.340000033378601,1.5899999141693115,1.600000023841858,1.6200000047683716,2.620000123977661,3.2300000190734863,3.2300000190734863,4.789999961853027,7.400000095367432,7.700000286102295,9.09000015258789,12.199999809265137,17.670000076293945,24.46000099182129,28.57000160217285,30.420001983642578,30.840002059936523,32.590003967285156,32.93000411987305,42.320003509521484,44.96000289916992,50.340003967285156,50.45000457763672,57.55000305175781,57.93000411987305,58.21000289916992,60.1400032043457,62.61000442504883,62.62000274658203,62.71000289916992,63.1400032043457,63.1400032043457,63.77000427246094,63.93000411987305,63.96000289916992,63.970001220703125,64.02999877929688,64.06999969482422,64.08000183105469,64.12000274658203,64.41000366210938,64.4800033569336,64.51000213623047,64.52999877929688,64.83999633789062],"short_factor":[1.0,1.0199999809265137,1.0299999713897705,1.0299999713897705,1.0499999523162842,1.0499999523162842,1.0499999523162842,1.0499999523162842,1.0499999523162842,1.0699999332427979,1.0999999046325684,1.1099998950958252,1.1599998474121094,1.1599998474121094,1.1699998378753662,1.2899998426437378,1.339999794960022,1.679999828338623,1.7899998426437378,1.8199998140335083,1.8499997854232788,1.8799997568130493,1.9099997282028198,1.9399996995925903,1.9899996519088745,2.0199997425079346,2.0199997425079346,2.0199997425079346,2.0199997425079346,2.0199997425079346,2.0199997425079346,2.0299997329711914,2.0299997329711914,2.0299997329711914,2.0299997329711914,2.0299997329711914,2.0299997329711914,2.0299997329711914,2.0299997329711914,2.0299997329711914,2.0799996852874756,2.0899996757507324,2.189999580383301,2.2199995517730713,2.5899994373321533,2.729999542236328,2.749999523162842,2.8399994373321533],"type":"longrope"},"rope_theta":10000.0,"sliding_window":262144,"tie_word_embeddings":false,"torch_dtype":"bfloat16","transformers_version":"4.43.3","use_cache":true,"vocab_size":32064}"#;
+
+/// `deepseek-v2-lite-4bit/config.json`.
+pub(super) const DEEPSEEK_V2_LITE_CONFIG: &str = r#"{"architectures":["DeepseekV2ForCausalLM"],"attention_bias":false,"attention_dropout":0.0,"auto_map":{"AutoConfig":"configuration_deepseek.DeepseekV2Config","AutoModel":"modeling_deepseek.DeepseekV2Model","AutoModelForCausalLM":"modeling_deepseek.DeepseekV2ForCausalLM"},"aux_loss_alpha":0.001,"bos_token_id":100000,"eos_token_id":100001,"first_k_dense_replace":1,"hidden_act":"silu","hidden_size":2048,"initializer_range":0.02,"intermediate_size":10944,"kv_lora_rank":512,"max_position_embeddings":163840,"model_type":"deepseek_v2","moe_intermediate_size":1408,"moe_layer_freq":1,"n_group":1,"n_routed_experts":64,"n_shared_experts":2,"norm_topk_prob":false,"num_attention_heads":16,"num_experts_per_tok":6,"num_hidden_layers":27,"num_key_value_heads":16,"pretraining_tp":1,"q_lora_rank":null,"qk_nope_head_dim":128,"qk_rope_head_dim":64,"quantization":{"group_size":64,"bits":4},"rms_norm_eps":1e-06,"rope_scaling":{"beta_fast":32,"beta_slow":1,"factor":40,"mscale":0.707,"mscale_all_dim":0.707,"original_max_position_embeddings":4096,"type":"yarn"},"rope_theta":10000,"routed_scaling_factor":1.0,"scoring_func":"softmax","seq_aux":true,"tie_word_embeddings":false,"topk_group":1,"topk_method":"greedy","torch_dtype":"bfloat16","transformers_version":"4.33.1","use_cache":true,"v_head_dim":128,"vocab_size":102400}"#;
+
+/// `ministral-3-3b-instruct-2512-4bit/config.json`.
+pub(super) const MINISTRAL3_CONFIG: &str = r#"{"architectures":["Mistral3ForConditionalGeneration"],"dtype":"bfloat16","image_token_index":10,"model_type":"mistral3","multimodal_projector_bias":false,"projector_hidden_act":"gelu","quantization":{"group_size":64,"bits":4,"mode":"affine"},"quantization_config":{"group_size":64,"bits":4,"mode":"affine"},"spatial_merge_size":2,"text_config":{"attention_dropout":0.0,"head_dim":128,"hidden_act":"silu","hidden_size":3072,"initializer_range":0.02,"intermediate_size":9216,"max_position_embeddings":262144,"model_type":"ministral3","num_attention_heads":32,"num_hidden_layers":26,"num_key_value_heads":8,"rms_norm_eps":1e-05,"rope_parameters":{"beta_fast":32.0,"beta_slow":1.0,"factor":16.0,"llama_4_scaling_beta":0.1,"mscale":1.0,"mscale_all_dim":1.0,"original_max_position_embeddings":16384,"rope_theta":1000000.0,"rope_type":"yarn","type":"yarn"},"sliding_window":null,"tie_word_embeddings":true,"use_cache":true,"vocab_size":131072},"transformers_version":"5.0.0.dev0","vision_config":{"attention_dropout":0.0,"head_dim":64,"hidden_act":"silu","hidden_size":1024,"image_size":1540,"initializer_range":0.02,"intermediate_size":4096,"model_type":"pixtral","num_attention_heads":16,"num_channels":3,"num_hidden_layers":24,"patch_size":14,"rope_parameters":{"rope_theta":10000.0,"rope_type":"default"}},"vision_feature_layer":-1}"#;
+
+/// HF `inv_freq` (64 entries).
+pub(super) const OLMO31_INV_FREQ: [f64; 64] = [
+    1.0,
+    0.8146172165870667,
+    0.663601279258728,
+    0.5405809879302979,
+    0.44036662578582764,
+    0.3587302267551422,
+    0.2922278344631195,
+    0.2380538135766983,
+    0.193922758102417,
+    0.1579728126525879,
+    0.12868738174438477,
+    0.10483095049858093,
+    0.08539710193872452,
+    0.06956595182418823,
+    0.05666961893439293,
+    0.046164050698280334,
+    0.03760603070259094,
+    0.030634520575404167,
+    0.02495540864765644,
+    0.019282754510641098,
+    0.01485569030046463,
+    0.011407339945435524,
+    0.008726978674530983,
+    0.006648368202149868,
+    0.005040518473833799,
+    0.003800320206210017,
+    0.002846718532964587,
+    0.0021160743199288845,
+    0.001558495918288827,
+    0.001134925289079547,
+    0.000814839790109545,
+    0.0005744271911680698,
+    0.00039514785748906434,
+    0.0002625979541335255,
+    0.00016561303345952183,
+    9.556212171446532e-05,
+    7.784655463183299e-05,
+    6.341514381347224e-05,
+    5.165906986803748e-05,
+    4.208236714475788e-05,
+    3.428102354519069e-05,
+    2.7925909307668917e-05,
+    2.2748929040972143e-05,
+    1.8531669411459006e-05,
+    1.5096217794052791e-05,
+    1.2297638932068367e-05,
+    1.0017868589784484e-05,
+    8.160727702488657e-06,
+    6.647869668086059e-06,
+    5.415469331637723e-06,
+    4.411534519022098e-06,
+    3.593711880967021e-06,
+    2.927499735960737e-06,
+    2.3847917418606812e-06,
+    1.9426925064180978e-06,
+    1.5825507944100536e-06,
+    1.289173155782919e-06,
+    1.050182618200779e-06,
+    8.554969213037111e-07,
+    6.969025321268418e-07,
+    5.677088097399974e-07,
+    4.6246537976912805e-07,
+    3.76732259610435e-07,
+    3.068925877869333e-07,
+];
+/// HF attention factor.
+pub(super) const OLMO31_ATTENTION_FACTOR: f64 = 1.2079441541679836;
+
+/// HF `inv_freq` (32 entries).
+pub(super) const DEEPSEEK_V2_LITE_INV_FREQ: [f64; 32] = [
+    1.0,
+    0.7498942017555237,
+    0.5623413324356079,
+    0.4216965138912201,
+    0.3162277638912201,
+    0.23713736236095428,
+    0.17782793939113617,
+    0.1333521455526352,
+    0.10000000149011612,
+    0.07498941570520401,
+    0.05623412877321243,
+    0.039006926119327545,
+    0.026879360899329185,
+    0.01837814413011074,
+    0.012447956018149853,
+    0.0083345090970397,
+    0.005500000435858965,
+    0.0035619973205029964,
+    0.002249365206807852,
+    0.0013705134624615312,
+    0.0007905694073997438,
+    0.0004149904125370085,
+    0.00017782794020604342,
+    3.333803397254087e-05,
+    2.499999936844688e-05,
+    1.8747354260995053e-05,
+    1.4058532542549074e-05,
+    1.0542412383074407e-05,
+    7.905694474175107e-06,
+    5.928434347879374e-06,
+    4.445698323252145e-06,
+    3.3338035336782923e-06,
+];
+/// HF attention factor.
+pub(super) const DEEPSEEK_V2_LITE_ATTENTION_FACTOR: f64 = 1.0;
+
+/// HF `inv_freq` (64 entries).
+pub(super) const MINISTRAL3_INV_FREQ: [f64; 64] = [
+    1.0,
+    0.8058422207832336,
+    0.6493816375732422,
+    0.5232991576194763,
+    0.4216965138912201,
+    0.33982083201408386,
+    0.2738419771194458,
+    0.22067339718341827,
+    0.17782793939113617,
+    0.14330126345157623,
+    0.11547820270061493,
+    0.09305720031261444,
+    0.07498941570520401,
+    0.0604296438395977,
+    0.04869675263762474,
+    0.03924189880490303,
+    0.03162277862429619,
+    0.025482967495918274,
+    0.02053525112569332,
+    0.016548171639442444,
+    0.01333521492779255,
+    0.010153464041650295,
+    0.007704535499215126,
+    0.005823807325214148,
+    0.004382954444736242,
+    0.0032820659689605236,
+    0.0024434446822851896,
+    0.001806747866794467,
+    0.0013251795899122953,
+    0.0009625019156374037,
+    0.0006907022907398641,
+    0.00048816303024068475,
+    0.0003382352879270911,
+    0.00022812443785369396,
+    0.00014802081568632275,
+    9.042300371220335e-05,
+    4.9611349822953343e-05,
+    2.123880221915897e-05,
+    1.7115122318500653e-05,
+    1.379208879370708e-05,
+    1.1114246262877714e-05,
+    8.956329111242667e-06,
+    7.217387064883951e-06,
+    5.816075372422347e-06,
+    4.686839019996114e-06,
+    3.7768522815895267e-06,
+    3.0435471671808045e-06,
+    2.45261867348745e-06,
+    1.9764233911701012e-06,
+    1.592685407558747e-06,
+    1.2834531162297935e-06,
+    1.034260662891029e-06,
+    8.334508834195731e-07,
+    6.716298912579077e-07,
+    5.412277346295014e-07,
+    4.361441483524686e-07,
+    3.5146334198543627e-07,
+    2.832239829331229e-07,
+    2.282338300574338e-07,
+    1.8392044864867785e-07,
+    1.4821085869698436e-07,
+    1.1943456001972663e-07,
+    9.624540808772508e-08,
+    7.75586102008674e-08,
+];
+/// HF attention factor.
+pub(super) const MINISTRAL3_ATTENTION_FACTOR: f64 = 1.0;
+
+/// HF `inv_freq` (48 entries).
+pub(super) const PHI35_SHORT_INV_FREQ: [f64; 48] = [
+    1.0,
+    0.8092197775840759,
+    0.6614486575126648,
+    0.5459624528884888,
+    0.4420561194419861,
+    0.3648749589920044,
+    0.3011693060398102,
+    0.24858640134334564,
+    0.20518426597118378,
+    0.166194349527359,
+    0.13343630731105804,
+    0.10914663970470428,
+    0.08620690554380417,
+    0.07115554064512253,
+    0.05823010951280594,
+    0.04359235614538193,
+    0.034638721495866776,
+    0.022804688662290573,
+    0.01766635850071907,
+    0.014341522939503193,
+    0.011645596474409103,
+    0.0094589339569211,
+    0.007684813812375069,
+    0.006244989577680826,
+    0.005025126505643129,
+    0.004086160566657782,
+    0.0033727330155670643,
+    0.0027838682290166616,
+    0.0022978170309215784,
+    0.0018966268980875611,
+    0.0015654843300580978,
+    0.0012857920955866575,
+    0.0010612978367134929,
+    0.0008759998017922044,
+    0.0007230540504679084,
+    0.0005968115874566138,
+    0.0004926109104417264,
+    0.00040660318336449564,
+    0.00033561181044206023,
+    0.00027701546787284315,
+    0.00022315338719636202,
+    0.0001833103597164154,
+    0.00014439626829698682,
+    0.00011757469474105164,
+    8.318280742969364e-05,
+    6.513845437439159e-05,
+    5.337453694664873e-05,
+    4.2659426981117576e-05,
+];
+/// HF attention factor.
+pub(super) const PHI35_SHORT_ATTENTION_FACTOR: f64 = 1.1902380714238083;
+
+/// HF `inv_freq` (48 entries).
+pub(super) const PHI35_LONG_INV_FREQ: [f64; 48] = [
+    0.9259259104728699,
+    0.7436072826385498,
+    0.5976245999336243,
+    0.4196576774120331,
+    0.291923850774765,
+    0.2394491583108902,
+    0.1952023208141327,
+    0.09962431341409683,
+    0.0667007565498352,
+    0.05505509302020073,
+    0.03064299188554287,
+    0.016371993348002434,
+    0.012987012974917889,
+    0.009080354124307632,
+    0.0055843619629740715,
+    0.0031824635807424784,
+    0.0018976239953190088,
+    0.0013409823877736926,
+    0.001039538998156786,
+    0.0008463543490506709,
+    0.0006610723794437945,
+    0.0005400179652497172,
+    0.0003468334034550935,
+    0.0002694679133128375,
+    0.0001986491697607562,
+    0.00016360837616957724,
+    0.00011838260979857296,
+    9.707255230750889e-05,
+    7.973869651323184e-05,
+    6.370445771608502e-05,
+    5.050754771218635e-05,
+    4.168249142821878e-05,
+    3.4355511161265895e-05,
+    2.816407140926458e-05,
+    2.3246746422955766e-05,
+    1.899838935059961e-05,
+    1.5642108337488025e-05,
+    1.2905007679364644e-05,
+    1.065017841028748e-05,
+    8.782466466072947e-06,
+    7.244560038088821e-06,
+    5.978754870739067e-06,
+    4.931811417918652e-06,
+    4.052410531585338e-06,
+    3.3412441098334966e-06,
+    2.756594994934858e-06,
+    2.274600319651654e-06,
+    1.868487856881984e-06,
+];
+/// HF attention factor.
+pub(super) const PHI35_LONG_ATTENTION_FACTOR: f64 = 1.1902380714238083;

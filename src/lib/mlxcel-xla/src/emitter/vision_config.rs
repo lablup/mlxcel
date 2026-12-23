@@ -399,8 +399,12 @@ impl LlavaVisionConfig {
     }
 
     pub(crate) fn from_json_str(text: &str) -> Result<Self, String> {
-        let root: Value =
-            serde_json::from_str(text).map_err(|error| format!("parse config.json: {error}"))?;
+        let (root, quoted_non_finite) =
+            mlxcel_model_spec::config::parse_hf_config_json_tracked(text)
+                .map_err(|error| format!("parse config.json: {error}"))?;
+        if quoted_non_finite {
+            return Err("config.json has a bare Infinity or NaN number, which the vision reader does not accept".to_string());
+        }
         let model_type = root
             .get("model_type")
             .and_then(Value::as_str)
@@ -492,15 +496,17 @@ impl LlavaVisionConfig {
             }
         }
         let mut text_config = object(&root, "text_config")?.clone();
-        if crate::llava_text_defaults::is_llava_text_defaults_wrapper(Some(model_type)) {
-            crate::llava_text_defaults::apply_llava_text_config_defaults(&mut text_config);
+        if mlxcel_model_spec::config_defaults::is_llava_text_defaults_wrapper(Some(model_type)) {
+            mlxcel_model_spec::config_defaults::apply_llava_text_config_defaults(&mut text_config);
         }
         let text_hidden = text_config
             .get("hidden_size")
             .and_then(Value::as_u64)
             .ok_or_else(|| {
-                if crate::llava_text_defaults::is_llava_text_defaults_wrapper(Some(model_type)) {
-                    crate::llava_text_defaults::llava_text_field_missing(
+                if mlxcel_model_spec::config_defaults::is_llava_text_defaults_wrapper(Some(
+                    model_type,
+                )) {
+                    mlxcel_model_spec::config_defaults::llava_text_field_missing(
                         "hidden_size",
                         &text_config,
                     )

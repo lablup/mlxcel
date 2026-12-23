@@ -741,7 +741,7 @@ impl BatchScheduler {
             }
         };
         let input = mlxcel_core::step_inputs::stage_i32(&last_tokens, &[seq_ids.len() as i32, 1]);
-        match self.prime_lookahead_with_input(seq_ids, &input, &params) {
+        match self.prime_lookahead_with_input(seq_ids, &input, &params, 0) {
             Ok(next) => self.decode_lookahead = next,
             Err(msg) => self.fail_lookahead_rows(seq_ids, 1, &msg),
         }
@@ -754,11 +754,16 @@ impl BatchScheduler {
     /// [`Self::apply_lookahead_trim`]). Returns `Err` when a graph failure
     /// disables replay, leaving the caller to unwind all outstanding appends
     /// before failing the affected rows.
+    ///
+    /// `in_flight` counts the tokens already drawn for every row but not yet
+    /// committed to its stream (1 while a previous lookahead step is unread),
+    /// so a seeded row keys this step's draw at its true position (#4135).
     pub(super) fn prime_lookahead_with_input(
         &mut self,
         seq_ids: &[SequenceId],
         input: &mlxcel_core::MlxArray,
         params: &FusedSampleParams,
+        in_flight: usize,
     ) -> Result<Option<DecodeLookahead>, String> {
         // Pad rows that bring the step to its bucket size (#3667); none
         // outside the pooled CUDA path.
@@ -780,6 +785,7 @@ impl BatchScheduler {
         let Some(biases) = biases else {
             return Ok(None);
         };
+        let keyed = self.lookahead_keyed_draws(seq_ids, in_flight);
         let replaying = self.decode_graphs_armed()
             && self
                 .engine
@@ -794,7 +800,7 @@ impl BatchScheduler {
         // the step is not one after all and is submitted the ordinary way.
         let submitted = match self
             .engine
-            .submit_graph_padded(&batch, params, &biases, &pad_rows)
+            .submit_graph_padded(&batch, params, &biases, &keyed, &pad_rows)
         {
             Ok(Some(graph)) => Ok((
                 graph.tokens,
@@ -816,7 +822,7 @@ impl BatchScheduler {
             }
             Ok(None) => self
                 .engine
-                .submit_padded(&batch, params, &biases, &pad_rows)
+                .submit_padded(&batch, params, &biases, &keyed, &pad_rows)
                 .map(|tokens| (tokens, graph_pipeline::LookaheadRead::Lazy)),
             Err(err) => Err(err),
         };
@@ -914,7 +920,9 @@ impl BatchScheduler {
             match self.begin_step_inputs() {
                 Ok(_step_inputs) => {
                     let next_input = self.lookahead_feed_input(&la);
-                    match self.prime_lookahead_with_input(seq_ids, &next_input, params) {
+                    // Step n's tokens are still in flight, so step n+1 draws
+                    // one position past each row's committed stream.
+                    match self.prime_lookahead_with_input(seq_ids, &next_input, params, 1) {
                         Ok(next) => next,
                         Err(msg) => {
                             // The failed launch drained the stream. Quiesce the
@@ -1090,6 +1098,30 @@ impl BatchScheduler {
         self.active_batch
             .get(*seq_id)
             .is_some_and(|seq| seq.generated_tokens.len().saturating_add(1) >= seq.max_tokens)
+    }
+
+    /// Each row's seed-and-position keyed draw for a lookahead step that
+    /// samples `in_flight` tokens past its committed stream (#4135), the same
+    /// position the synchronous step would key: empty when no row is keyed.
+    fn lookahead_keyed_draws(
+        &self,
+        seq_ids: &[SequenceId],
+        in_flight: usize,
+    ) -> Vec<Option<mlxcel_core::sampling_keyed::KeyedDraw>> {
+        let keyed: Vec<_> = seq_ids
+            .iter()
+            .map(|&seq_id| {
+                self.active_batch.get(seq_id).and_then(|seq| {
+                    let position = seq.prompt_tokens.len() + seq.generated_tokens.len() + in_flight;
+                    mlxcel_core::sampling_keyed::KeyedDraw::for_row(&seq.sampling, position)
+                })
+            })
+            .collect();
+        if keyed.iter().all(Option::is_none) {
+            Vec::new()
+        } else {
+            keyed
+        }
     }
 
     /// Batched decode: one engine step for all active sequences.

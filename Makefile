@@ -434,9 +434,9 @@ WEBUI_SOURCE_ARG = $(if $(filter-out undefined default file,$(origin MODEL)),--m
 
 # The compiled WebUI bundle is generated into src/webui/assets/ and never
 # committed (issue #3683). Without it, Cargo embeds the placeholder page in
-# src/webui/placeholder/. Needs Node 26.5.1 and pnpm 12.29.0.
+# src/webui/placeholder/. Needs Node 26.5.1 and pnpm 12.30.1.
 .PHONY: webui
-webui: ## Build the WebUI bundle into src/webui/assets/ so Cargo embeds it (Node 26.5.1, pnpm 12.29.0)
+webui: ## Build the WebUI bundle into src/webui/assets/ so Cargo embeds it (Node 26.5.1, pnpm 12.30.1)
 	@echo "$(CYAN)Building the WebUI bundle into src/webui/assets/ ...$(RESET)"
 	@pnpm --dir webui install --frozen-lockfile
 	@$(WEBUI_BUNDLE_PY) scripts/webui/build_bundle.py
@@ -513,8 +513,8 @@ info: ## Show project information
 	@echo "  - Server: OpenAI-compatible API, streaming support"
 	@echo ""
 	@echo "$(CYAN)Documentation:$(RESET)"
-	@echo "  - docs/model_implementations.md : Supported models"
-	@echo "  - docs/ARCHITECTURE.md          : System architecture"
+	@echo "  - docs/supported-models.md      : Supported models"
+	@echo "  - docs/architecture.md          : System architecture"
 	@echo ""
 
 .PHONY: models
@@ -613,12 +613,12 @@ pre-commit: fmt clippy test ## Pre-commit checks
 #      reproduces only under release LTO or single-unit codegen; use
 #      `cargo test --release --features metal,accelerate` by hand when you
 #      are chasing one.
-#   4. `--workspace`: all five members, not just the root package. The
+#   4. `--workspace`: all six members, not just the root package. The
 #      workspace root IS the `mlxcel` package, so a bare `cargo test` or
 #      `cargo clippy` resolves to `-p mlxcel` and never builds mlxcel-core,
-#      mlxcel-mlx-pin, mlxcel-surgery or mlxcel-xla, let alone their test
-#      targets. 1754 tests
-#      were invisible on that basis, mlxcel-core's 1354 of them, and so was
+#      mlxcel-mlx-pin, mlxcel-model-spec, mlxcel-surgery or mlxcel-xla, let
+#      alone their test targets. 1754 tests were invisible on that basis,
+#      mlxcel-core's 1354 of them, and so was
 #      test-only lint debt: six clippy errors sat in mlxcel-xla's lib-test
 #      target while the root gate passed clean, and during #973 five
 #      `Debug`-bound compile errors in new mlxcel-core tests passed both of the
@@ -637,8 +637,8 @@ pre-commit: fmt clippy test ## Pre-commit checks
 #
 #      What `--workspace` covers is each member at the feature set the root
 #      selects: mlxcel-core resolves to metal + accelerate through the root's
-#      forwarding, while mlxcel-mlx-pin, mlxcel-surgery and mlxcel-xla resolve
-#      to their (empty) defaults. mlxcel-mlx-pin is a leaf with no production
+#      forwarding, while mlxcel-mlx-pin, mlxcel-model-spec, mlxcel-surgery and
+#      mlxcel-xla resolve to their (empty) defaults. mlxcel-mlx-pin is a leaf with no production
 #      role: it hosts the unit tests for the MLX-pin logic in
 #      mlxcel-core/build_support/mlx_pin.rs, and it costs the gate almost
 #      nothing because it does not depend on mlxcel-core and so never triggers

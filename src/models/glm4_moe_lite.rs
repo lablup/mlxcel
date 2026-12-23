@@ -26,7 +26,9 @@ use crate::models::model_owned::{KvCacheLayerModes, ModelOwnedSequenceState};
 use crate::models::switch_layers::validate_expert_quantization_params;
 use mlxcel_core::cache::{KVCacheMode, SequenceId};
 use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode};
-use mlxcel_core::layers::{KVCache, MultiLinear, RMSNorm, UnifiedEmbedding, UnifiedLinear};
+use mlxcel_core::layers::{
+    KVCache, MlaPlaneDims, MultiLinear, RMSNorm, UnifiedEmbedding, UnifiedLinear,
+};
 use mlxcel_core::utils::slice_axis;
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
@@ -581,13 +583,17 @@ impl MlaAttention {
         let kv_a_layernorm = RMSNorm::new(kv_a_ln_weight, args.rms_norm_eps);
 
         // MLA per-head projections (embed_q and unembed_out)
-        let embed_q =
-            MultiLinear::from_weights(weights, &format!("{}.embed_q", prefix), group_size, bits)?;
-        let unembed_out = MultiLinear::from_weights(
+        let (embed_q, unembed_out) = MultiLinear::load_mla_pair(
             weights,
-            &format!("{}.unembed_out", prefix),
+            prefix,
             group_size,
             bits,
+            MlaPlaneDims {
+                heads: args.num_attention_heads,
+                kv_lora_rank: args.kv_lora_rank,
+                qk_nope: args.qk_nope_head_dim,
+                v_head: args.v_head_dim,
+            },
         )?;
 
         // Output projection
@@ -748,6 +754,10 @@ impl SwitchLinear {
             validate_expert_quantization_params(prefix, group_size, bits)?;
             let scales = mlxcel_core::copy(weights.get(&scales_key).unwrap());
             let biases = get_weight_copy(weights, &format!("{}.biases", prefix))?;
+            // gather_qmm throws on a non-uint32 packed plane (issue #4119).
+            crate::models::switch_layers::check_expert_plane_dtypes(
+                prefix, &weight, &scales, true,
+            )?;
             Ok(Self::Quantized {
                 weight,
                 scales,
@@ -1239,6 +1249,7 @@ impl Glm4MoeLiteModel {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 

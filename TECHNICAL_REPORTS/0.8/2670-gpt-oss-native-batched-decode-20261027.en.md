@@ -1,7 +1,8 @@
-# Technical Report: PR #2670 — GPT-OSS native batched decode
+# Technical Report: PR #2670 - GPT-OSS native batched decode
 
 **Date**: 2026-10-27
 **Status**: Completed for the measured 20B checkpoint
+**Languages**: Python
 **Risk Level**: Medium
 
 ## Executive Summary

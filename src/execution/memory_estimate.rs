@@ -832,8 +832,13 @@ struct ActivationDims {
 /// function does not means a model reports a real KV figure next to a zero
 /// activation reserve.
 fn activation_dims_from_path(model_dir: &Path) -> Option<ActivationDims> {
-    let config: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(model_dir.join("config.json")).ok()?).ok()?;
+    let text = mlxcel_core::weights::read_regular_file_bounded(
+        &model_dir.join("config.json"),
+        mlxcel_core::weights::MAX_CONFIG_JSON_BYTES,
+    )
+    .ok()?;
+    let text = crate::models::sanitize_config_json(&text);
+    let config: serde_json::Value = serde_json::from_str(&text).ok()?;
     let text = config_fields::text_config(&config);
     let hidden = config_fields::get_u64(text, config_fields::HIDDEN_SIZE_KEYS)?;
     let intermediate = config_fields::get_u64(text, config_fields::INTERMEDIATE_SIZE_KEYS)
@@ -1202,8 +1207,12 @@ pub fn inspect_per_slot_overhead_bytes(model_dir: &Path, batch: u64) -> Option<u
 }
 
 fn read_model_config(model_dir: &Path) -> Option<serde_json::Value> {
-    let config_str = std::fs::read_to_string(model_dir.join("config.json")).ok()?;
-    serde_json::from_str(&config_str).ok()
+    let config_str = mlxcel_core::weights::read_regular_file_bounded(
+        &model_dir.join("config.json"),
+        mlxcel_core::weights::MAX_CONFIG_JSON_BYTES,
+    )
+    .ok()?;
+    serde_json::from_str(&crate::models::sanitize_config_json(&config_str)).ok()
 }
 
 fn model_type_uses_default_paged_decode(model_type: ModelType) -> bool {
@@ -1392,6 +1401,7 @@ fn inspect_registry_id(model_type: ModelType) -> &'static str {
         ModelType::TeleChat3 => "telechat3",
         ModelType::MiniCPM => "minicpm",
         ModelType::MiniCPM3 => "minicpm3",
+        ModelType::MiniCPM5Moe => "minicpm5_moe",
         ModelType::StableLM => "stablelm",
         ModelType::SmolLM3 => "smollm3",
         ModelType::Ministral3 => "ministral3",

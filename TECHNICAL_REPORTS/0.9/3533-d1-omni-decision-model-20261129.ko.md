@@ -1,10 +1,9 @@
-# PR #3533: LiquidAI d1-omni-600M 결정 모델 지원 (이슈 #2368)
+# 기술 보고서: PR #3533 - LiquidAI d1-omni-600M 결정 모델 지원 (이슈 #2368)
 
-**Date**: 2026-11-29
-
-**Status**: 스쿼시 머지 전에 작성되어 머지에 포함됨. 커밋 6개, 파일 35개. GB10(CUDA) 호스트에서 양쪽 모두 `MLX_ENABLE_TF32=0`으로 `mlx-cuda-13` 위의 mlx-vlm 0.8.1과 비교해 검증. Metal과 `-MLX-fp16` export는 실행하지 않음.
-
-**Risk Level**: Medium (새 결정 계열이지만 공유 LFM2 코드와 Nemotron-H Nano Omni 오디오 코드에 opt-in 경로를 추가함. 공유 코드 변경은 모두 추가만 하거나 기본값이 꺼져 있음)
+**작성일**: 2026-11-29
+**상태**: 스쿼시 머지 전에 작성되어 머지에 포함됨. 커밋 6개, 파일 35개. GB10(CUDA) 호스트에서 양쪽 모두 `MLX_ENABLE_TF32=0`으로 `mlx-cuda-13` 위의 mlx-vlm 0.8.1과 비교해 검증. Metal과 `-MLX-fp16` export는 실행하지 않음.
+**언어**: Rust
+**위험도**: 중간 (새 결정 계열이지만 공유 LFM2 코드와 Nemotron-H Nano Omni 오디오 코드에 opt-in 경로를 추가함. 공유 코드 변경은 모두 추가만 하거나 기본값이 꺼져 있음)
 
 ## 요약
 

@@ -23,7 +23,7 @@ use super::gemma3n::{Gemma3nConfig, Gemma3nLayerType};
 use super::gemma3n_emit_ops::{
     Constants, altup_correct, altup_predict, apply_sliding_window, attention, bf16_scalar,
     causal_mask, constants, dense_ple_input_head, geglu, linear_bf16, linear_seq_bf16,
-    mean_planes_bf16, normalize_to, rms_last_bf16, round_bf16, sparse_gelu,
+    mean_planes_bf16, normalize_to, ple_layer_gate, rms_last_bf16, round_bf16, sparse_gelu,
 };
 use super::gemma3n_qmv;
 use super::gemma3n_schema::{Args, Decl, Input, Weights, build_schema};
@@ -378,15 +378,7 @@ fn emit_inner(
             corrected_active = b.multiply(&corrected_active, &scale);
             corrected_active = round_bf16(&mut b, &corrected_active);
         }
-        let ple = b.slice(
-            &dense_ple,
-            &[(0, lp), (layer, layer + 1), (0, c.hidden_per_layer_input)],
-        );
-        let ple = b.reshape(&ple, vec![lp, c.hidden_per_layer_input]);
-        let ple_gate = linear_seq_bf16(&mut b, &corrected_active, &lw.ple_gate);
-        let injected = geglu(&mut b, &ple_gate, &ple);
-        let injected = linear_seq_bf16(&mut b, &injected, &lw.ple_projection);
-        let injected = rms_last_bf16(&mut b, &injected, Some(&lw.ple_norm), &k.eps, &k.zero);
+        let injected = ple_layer_gate(&mut b, &k, &dense_ple, layer, &corrected_active, lw);
         for (plane, value) in planes.iter_mut().enumerate() {
             if plane != c.altup_active_idx {
                 *value = b.add(value, &injected);
@@ -712,7 +704,7 @@ fn render_module(
 mod tests {
     use super::*;
 
-    fn tiny() -> Gemma3nConfig {
+    pub(super) fn tiny() -> Gemma3nConfig {
         Gemma3nConfig::from_json_str(
             &serde_json::json!({
                 "model_type": "gemma3n_text",
@@ -785,7 +777,7 @@ mod tests {
                     ),
                 ),
             ] {
-                assert!(graph.contains("gemma3n-qmv:kernel-v8:abi-v6:min-sm80"));
+                assert!(graph.contains("gemma3n-qmv:kernel-v8:abi-v7:min-sm80"));
                 assert!(graph.contains("hal.executable.source private @custom_qmv"));
                 for export in [
                     "gemma3n_qmv",
@@ -973,7 +965,7 @@ mod tests {
             let input = std::env::temp_dir().join(format!("{stem}.mlir"));
             let output = std::env::temp_dir().join(format!("{stem}.vmfb"));
             std::fs::write(&input, graph).unwrap();
-            let mut command = std::process::Command::new(&compiler);
+            let mut command = crate::tool_process::tool_command(&compiler);
             command.arg("--iree-input-type=stablehlo");
             if target == "cuda" {
                 command.arg("--iree-hal-target-device=cuda");
@@ -993,3 +985,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "gemma3n_golden_tests.rs"]
+mod golden_tests;

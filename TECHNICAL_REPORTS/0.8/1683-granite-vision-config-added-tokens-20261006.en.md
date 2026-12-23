@@ -1,12 +1,9 @@
 # Technical Report: Issue #1683 - Granite Vision descriptive prompts drew a refusal
 
 **Date**: 2026-10-06
-
 **Status**: Implemented and validated on GB10 (CUDA), awaiting merge. Apple Silicon run not done on this host.
-
-**Language**: Rust (tokenizer loader, Granite Vision prompt expansion, CLI summary, tests)
-
-**Risk**: Low to medium (tokenization changes for any `tokenizer.json` checkpoint whose `tokenizer_config.json` declares extra added tokens; 3 of 172 local checkpoints carry such entries and only 2 change)
+**Languages**: Rust (tokenizer loader, Granite Vision prompt expansion, CLI summary, tests)
+**Risk Level**: Low to medium (tokenization changes for any `tokenizer.json` checkpoint whose `tokenizer_config.json` declares extra added tokens; 3 of 172 local checkpoints carry such entries and only 2 change)
 
 ## Summary
 

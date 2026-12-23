@@ -1,9 +1,8 @@
-# PR #3445: Raon-1 mini reasoning-effort steering (issue #3435)
+# Technical Report: PR #3445 - Raon-1 mini reasoning-effort steering (issue #3435)
 
 **Date**: 2026-11-26
-
 **Status**: PR open (closes #3435). Validated on an M3 Ultra. 63 files, +2103 / -116.
-
+**Languages**: Rust, Python
 **Risk Level**: Medium (adds a per-sequence channel to `LanguageModel` and the scheduler; no-op for every other family)
 
 ## Executive Summary

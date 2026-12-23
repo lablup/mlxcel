@@ -17,7 +17,7 @@
 //! Used by: tool_calls::incremental
 
 use super::{Family, IncrementalToolCallStreamer};
-use crate::server::tool_calls::types::ParsedToolCall;
+use crate::server::tool_calls::types::{ParsedToolCall, ToolCallFormat};
 
 /// How the end-of-generation emission handles one parsed call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,7 +63,7 @@ impl IncrementalToolCallStreamer {
         inkling_starts: &[usize],
         request_id: &str,
     ) -> FinalPlan {
-        self.reconcile(parsed, inkling_starts, request_id, true)
+        self.reconcile(parsed, inkling_starts, request_id, true, true)
     }
 
     /// Reconcile buffered Inkling fragments for Chat and Messages against the
@@ -76,7 +76,36 @@ impl IncrementalToolCallStreamer {
         inkling_starts: &[usize],
         request_id: &str,
     ) -> FinalPlan {
-        self.reconcile(parsed, inkling_starts, request_id, true)
+        self.reconcile(parsed, inkling_starts, request_id, true, true)
+    }
+
+    /// [`Self::plan_final_with_origins`] without its diagnostics and without
+    /// adopting the streamed ids: the binding of a parse to the calls a
+    /// stream sent reads the plan before any route does (#4084).
+    pub(crate) fn plan_quiet(
+        &self,
+        parsed: &[ParsedToolCall],
+        inkling_starts: &[usize],
+    ) -> FinalPlan {
+        self.reconcile(&mut parsed.to_vec(), inkling_starts, "", true, false)
+    }
+
+    /// The wire index of a start the streamer discarded, if any.
+    pub(crate) fn discarded_index(&self) -> Option<usize> {
+        self.discarded_index
+    }
+
+    /// The format of the family the stream committed to with its first call.
+    pub(crate) fn committed_format(&self) -> Option<ToolCallFormat> {
+        self.family.map(|family| match family {
+            Family::HermesJson => ToolCallFormat::Hermes,
+            Family::Inkling => ToolCallFormat::Inkling,
+            Family::Qwen3Coder => ToolCallFormat::Qwen3Coder,
+            Family::Mistral => ToolCallFormat::Mistral,
+            Family::Llama3 => ToolCallFormat::Llama3,
+            Family::DeepSeekV4 => ToolCallFormat::DeepSeekV4,
+            Family::Granite => ToolCallFormat::Granite,
+        })
     }
 
     fn reconcile(
@@ -85,6 +114,7 @@ impl IncrementalToolCallStreamer {
         inkling_starts: &[usize],
         request_id: &str,
         preserve_wire_spelling: bool,
+        log: bool,
     ) -> FinalPlan {
         let mut matched = vec![false; self.calls.len()];
         let reserved = usize::from(self.discarded_index.is_some());
@@ -133,7 +163,7 @@ impl IncrementalToolCallStreamer {
                         .arguments
                         .strip_prefix(sent.as_str())
                         .map(str::to_string);
-                    if remainder.is_none() {
+                    if remainder.is_none() && log {
                         tracing::warn!(
                             target: "mlxcel::tool_calls",
                             request_id,
@@ -151,15 +181,17 @@ impl IncrementalToolCallStreamer {
                     }
                 }
                 Some(pos) => {
-                    tracing::warn!(
-                        target: "mlxcel::tool_calls",
-                        request_id,
-                        index = i,
-                        streamed_name = %self.calls[pos].name,
-                        parsed_name = %call.name,
-                        "streamed tool-call name disagrees with the final parse; \
-                         emitting the parsed call under a new index"
-                    );
+                    if log {
+                        tracing::warn!(
+                            target: "mlxcel::tool_calls",
+                            request_id,
+                            index = i,
+                            streamed_name = %self.calls[pos].name,
+                            parsed_name = %call.name,
+                            "streamed tool-call name disagrees with the final parse; \
+                             emitting the parsed call under a new index"
+                        );
+                    }
                     next_free += 1;
                     FinalCallPlan {
                         parsed_index: i,
@@ -180,7 +212,7 @@ impl IncrementalToolCallStreamer {
         for (pos, matched) in matched.iter().enumerate() {
             if !matched {
                 let call = &self.calls[pos];
-                if Some(call.index) == self.discarded_index || call.index >= parsed.len() {
+                if log && (Some(call.index) == self.discarded_index || call.index >= parsed.len()) {
                     tracing::warn!(
                         target: "mlxcel::tool_calls",
                         request_id,

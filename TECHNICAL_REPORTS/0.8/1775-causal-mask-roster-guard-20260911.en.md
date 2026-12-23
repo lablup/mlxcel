@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-11
 **Author**: mlxcel maintainers
-**Reviewer**: implementation review cycle (implementation review, security and performance review)
 **Status**: Completed
 **Languages**: Rust (doc comments and a unit test), Markdown
 **Risk Level**: Low (no production code path changes; the new test is `#[cfg(test)]` only)

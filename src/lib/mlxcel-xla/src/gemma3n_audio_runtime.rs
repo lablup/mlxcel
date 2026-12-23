@@ -25,6 +25,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use memmap2::Mmap;
+use safetensors::tensor::TensorView;
 use safetensors::{Dtype, SafeTensors};
 use sha2::{Digest, Sha256};
 
@@ -33,8 +34,9 @@ use crate::auxiliary::{
     AuxiliaryInput, AuxiliaryOutput, AuxiliaryTensorDType, AuxiliaryWeight, AuxiliaryWeightDType,
     AuxiliaryWeightStorage, IreeAuxiliaryModule,
 };
+use crate::checkpoint_shapes::unpacked_shape;
 use crate::emitter::{
-    Gemma3nAudioGraphWeightSpec, Gemma3nConfig, Precision, emit_gemma3n_audio_encode,
+    Gemma3nAudioGraphWeightSpec, Gemma3nConfig, Precision, QuantConfig, emit_gemma3n_audio_encode,
     emit_gemma3n_audio_merge_ple, gemma3n_audio_encoder_weights, gemma3n_audio_merge_weights,
 };
 use crate::iree::{cached_vmfb_path, compile_one_to, iree_compile_bin, target_flags};
@@ -298,23 +300,64 @@ fn safetensor_files(model_dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
+/// The logical shape of a stored tensor, from its header alone: a packed `U32`
+/// weight's last axis unpacked at the config's width, any other as stored.
+fn logical_shape(
+    checkpoint_name: &str,
+    tensor: &TensorView<'_>,
+    quant: Option<&QuantConfig>,
+) -> Result<Vec<usize>, String> {
+    if tensor.dtype() != Dtype::U32 {
+        return Ok(tensor.shape().to_vec());
+    }
+    let quant = quant.ok_or_else(|| {
+        format!("weight {checkpoint_name} is U32 (quantized) but config.json has no `quantization`")
+    })?;
+    if tensor.shape().len() != 2 {
+        return Err(format!(
+            "quantized tensor {checkpoint_name} rank {} is not 2",
+            tensor.shape().len()
+        ));
+    }
+    unpacked_shape(checkpoint_name, tensor.shape(), quant.top_affine())
+}
+
+/// Decode one checkpoint tensor to f32 in the graph's layout. Its logical shape
+/// is compared with the graph's before any data is decoded (issue #4272).
 fn decode_weight(
     tensors: &SafeTensors<'_>,
     checkpoint_name: &str,
     spec: &Gemma3nAudioGraphWeightSpec,
-    quant_bits: usize,
-    quant_group: usize,
+    quant: Option<&QuantConfig>,
     observer: &mut CheckpointSourceObserver,
 ) -> Result<Vec<f32>, String> {
     let tensor = tensors
         .tensor(checkpoint_name)
         .map_err(|error| format!("read {checkpoint_name}: {error}"))?;
+    let shape = logical_shape(checkpoint_name, &tensor, quant)?;
+    // A raw Hugging Face export stores the convs in the PyTorch orientation;
+    // they move to the MLX layout the graph declares below (#4191).
+    let torch_conv = shape != spec.shape
+        && mlxcel_model_spec::layout::torch_conv_shape(&spec.shape).is_some_and(|t| t == shape);
+    if shape != spec.shape && !torch_conv {
+        return Err(format!(
+            "weight {} has logical shape {shape:?}, expected {:?}",
+            spec.name, spec.shape
+        ));
+    }
     observe_float_tensor(observer, tensor.dtype())?;
-    let (values, shape) = match tensor.dtype() {
-        Dtype::BF16 => (bf16_to_f32(tensor.data()), tensor.shape().to_vec()),
-        Dtype::F16 => (f16_to_f32(tensor.data()), tensor.shape().to_vec()),
-        Dtype::F32 => (f32_le_to_f32(tensor.data()), tensor.shape().to_vec()),
+    let values = match tensor.dtype() {
+        Dtype::BF16 => bf16_to_f32(tensor.data()),
+        Dtype::F16 => f16_to_f32(tensor.data()),
+        Dtype::F32 => f32_le_to_f32(tensor.data()),
         Dtype::U32 => {
+            let &QuantConfig {
+                bits: quant_bits,
+                group_size: quant_group,
+                ..
+            } = quant.ok_or_else(|| {
+                format!("weight {checkpoint_name} is U32 (quantized) but config.json has no `quantization`")
+            })?;
             let prefix = checkpoint_name
                 .strip_suffix(".weight")
                 .ok_or_else(|| format!("quantized tensor {checkpoint_name} is not a weight"))?;
@@ -334,17 +377,20 @@ fn decode_weight(
                 ));
             }
             observer.observe_affine(quant_bits, quant_group, NumericDType::Bf16)?;
-            let packed = tensor.shape();
-            if packed.len() != 2 {
-                return Err(format!(
-                    "quantized tensor {checkpoint_name} rank {} is not 2",
-                    packed.len()
-                ));
+            let groups = [
+                shape[0],
+                shape[1].checked_div(quant_group).unwrap_or_default(),
+            ];
+            for (name, part) in [(&scales_name, &scales), (&biases_name, &biases)] {
+                if part.shape() != groups {
+                    return Err(format!(
+                        "affine metadata {name} has shape {:?}, expected {groups:?}",
+                        part.shape()
+                    ));
+                }
             }
-            let logical_columns = packed[1]
-                .checked_mul(32 / quant_bits)
-                .ok_or_else(|| format!("{checkpoint_name} logical width overflows"))?;
-            let values = match GEMMA3N_AUDIO_AFFINE {
+            let packed = tensor.shape();
+            match GEMMA3N_AUDIO_AFFINE {
                 AffineExecution::HostBf16Sequential => dequantize_affine_bf16_sequential(
                     tensor.data(),
                     scales.data(),
@@ -368,8 +414,7 @@ fn decode_weight(
                     Err("Gemma3n audio graphs take dense weights only".to_string())
                 }
             }
-            .map_err(|error| format!("dequantize {checkpoint_name}: {error}"))?;
-            (values, vec![packed[0], logical_columns])
+            .map_err(|error| format!("dequantize {checkpoint_name}: {error}"))?
         }
         dtype => {
             return Err(format!(
@@ -377,14 +422,41 @@ fn decode_weight(
             ));
         }
     };
-    if shape != spec.shape {
-        return Err(format!(
-            "weight {} has logical shape {shape:?}, expected {:?}",
-            spec.name, spec.shape
-        ));
-    }
+    let values = if torch_conv {
+        let axes = mlxcel_model_spec::layout::torch_to_mlx_conv_axes(shape.len())
+            .expect("a conv shape has rank 3 or 4");
+        permute_f32(&values, &shape, axes)
+    } else {
+        values
+    };
     validate_finite_values(&format!("Gemma3n auxiliary weight {}", spec.name), &values)?;
     Ok(values)
+}
+
+/// Row-major `values` of `shape` with its axes permuted by `axes`
+/// (`out.shape[i] = shape[axes[i]]`).
+fn permute_f32(values: &[f32], shape: &[usize], axes: &[usize]) -> Vec<f32> {
+    let rank = shape.len();
+    let out_shape: Vec<usize> = axes.iter().map(|&a| shape[a]).collect();
+    let mut in_strides = vec![1usize; rank];
+    for i in (0..rank.saturating_sub(1)).rev() {
+        in_strides[i] = in_strides[i + 1] * shape[i + 1];
+    }
+    let strides: Vec<usize> = axes.iter().map(|&a| in_strides[a]).collect();
+    let mut out = Vec::with_capacity(values.len());
+    let mut index = vec![0usize; rank];
+    for _ in 0..values.len() {
+        let offset: usize = index.iter().zip(&strides).map(|(i, s)| i * s).sum();
+        out.push(values[offset]);
+        for axis in (0..rank).rev() {
+            index[axis] += 1;
+            if index[axis] < out_shape[axis] {
+                break;
+            }
+            index[axis] = 0;
+        }
+    }
+    out
 }
 
 fn validate_finite_values(label: &str, values: &[f32]) -> Result<(), String> {
@@ -406,9 +478,12 @@ fn load_weights(
     text: &Gemma3nConfig,
     observer: &mut CheckpointSourceObserver,
 ) -> Result<Vec<AuxiliaryWeight>, String> {
-    let quant = text
-        .quantization
-        .ok_or_else(|| "Gemma3n audio runtime requires the pinned Q4 config".to_string())?;
+    // A raw Hugging Face export (gemma-3n-e4b-bf16) is unquantized; only an
+    // affine-packed tensor needs the quantization config (#4191).
+    let quant = text.quantization.as_ref();
+    // The audio towers sit under `model.` in the Hugging Face export and at
+    // the top level in mlx-vlm conversions; resolve the root once (#4191).
+    let root = crate::gemma3n_audio_weights::gemma3n_audio_root_of(model_dir)?;
     let mut loaded = (0..specs.len()).map(|_| None).collect::<Vec<_>>();
     for path in safetensor_files(model_dir)? {
         let file =
@@ -419,14 +494,20 @@ fn load_weights(
         let tensors = SafeTensors::deserialize(&mapping)
             .map_err(|error| format!("parse {}: {error}", path.display()))?;
         for (index, spec) in specs.iter().enumerate() {
-            let canonical = tensors.tensor(&spec.name).is_ok();
+            let rooted =
+                if spec.name.starts_with("audio_tower.") || spec.name.starts_with("embed_audio.") {
+                    root.name(&spec.name)
+                } else {
+                    spec.name.clone()
+                };
+            let canonical = tensors.tensor(&rooted).is_ok();
             let alias = checkpoint_alias(&spec.name);
             let repackaged = alias
                 .as_deref()
                 .is_some_and(|name| tensors.tensor(name).is_ok());
             let checkpoint_name = match (canonical, repackaged) {
                 (false, false) => continue,
-                (true, false) => spec.name.clone(),
+                (true, false) => rooted,
                 (false, true) => alias.expect("repackaged presence requires an alias"),
                 (true, true) => {
                     return Err(format!(
@@ -442,14 +523,7 @@ fn load_weights(
                     spec.name
                 ));
             }
-            let values = decode_weight(
-                &tensors,
-                &checkpoint_name,
-                spec,
-                quant.bits,
-                quant.group_size,
-                observer,
-            )?;
+            let values = decode_weight(&tensors, &checkpoint_name, spec, quant, observer)?;
             loaded[index] = Some(AuxiliaryWeight {
                 name: spec.name.clone(),
                 storage: AuxiliaryWeightStorage::Float32(values),
@@ -1108,6 +1182,91 @@ mod tests {
         std::fs::remove_file(auxiliary_manifest_path(&vmfb)).ok();
         std::fs::remove_file(vmfb).ok();
         std::fs::remove_file(compiler).ok();
+    }
+
+    /// Decode `tensors[0]` against a graph weight of shape `want`.
+    fn decode_first(
+        tensors: &[crate::checkpoint_shards::tests::RawTensor],
+        want: &[usize],
+    ) -> Result<Vec<f32>, String> {
+        let dir = crate::checkpoint_shards::tests::temp_dir("audio-decode");
+        let path = dir.join("model.safetensors");
+        crate::checkpoint_shards::tests::write_shard(&path, tensors);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        let spec = Gemma3nAudioGraphWeightSpec {
+            name: tensors[0].0.clone(),
+            shape: want.to_vec(),
+            projection: false,
+        };
+        decode_weight(
+            &SafeTensors::deserialize(&bytes).unwrap(),
+            &tensors[0].0,
+            &spec,
+            Some(&QuantConfig::affine(4, 32)),
+            &mut CheckpointSourceObserver::default(),
+        )
+    }
+
+    /// The shape comes from the header, so a mismatch is reported even when
+    /// decoding could not start: the packed tensor here has no companions
+    /// (issue #4272).
+    #[test]
+    fn a_mismatched_audio_weight_is_refused_before_decoding() {
+        let packed = |rows: usize| {
+            (
+                "w.weight".to_string(),
+                "U32",
+                vec![rows, 4],
+                vec![0; rows * 16],
+            )
+        };
+        let error = decode_first(&[packed(4)], &[2, 32]).unwrap_err();
+        assert_eq!(
+            error,
+            "weight w.weight has logical shape [4, 32], expected [2, 32]"
+        );
+        let error = decode_first(&[packed(2)], &[2, 32]).unwrap_err();
+        assert!(error.contains("w.scales"), "{error}");
+
+        let part =
+            |name: &str, rows: usize| (name.to_string(), "BF16", vec![rows, 1], vec![0; rows * 2]);
+        let values = decode_first(
+            &[packed(2), part("w.scales", 2), part("w.biases", 2)],
+            &[2, 32],
+        )
+        .unwrap();
+        assert_eq!(values, [0.0; 64]);
+        let error = decode_first(
+            &[packed(2), part("w.scales", 2), part("w.biases", 4)],
+            &[2, 32],
+        )
+        .unwrap_err();
+        assert!(error.contains("w.biases has shape [4, 1]"), "{error}");
+    }
+
+    /// A conv loads from the MLX orientation as stored and from the PyTorch one
+    /// permuted; another shape is refused.
+    #[test]
+    fn both_conv_orientations_decode_to_the_graph_layout() {
+        let conv = |shape: Vec<usize>, values: &[f32]| {
+            let bytes = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            ("conv.weight".to_string(), "F32", shape, bytes)
+        };
+        // `[O, H, W, I]` in the graph, `[O, I, H, W]` in a PyTorch export.
+        let mlx = [0.0, 10.0, 1.0, 11.0, 2.0, 12.0];
+        let torch = [0.0, 1.0, 2.0, 10.0, 11.0, 12.0];
+        let want = [1, 3, 1, 2];
+        assert_eq!(
+            decode_first(&[conv(vec![1, 3, 1, 2], &mlx)], &want).unwrap(),
+            mlx
+        );
+        assert_eq!(
+            decode_first(&[conv(vec![1, 2, 3, 1], &torch)], &want).unwrap(),
+            mlx
+        );
+        let error = decode_first(&[conv(vec![2, 3, 1, 1], &mlx)], &want).unwrap_err();
+        assert!(error.contains("logical shape [2, 3, 1, 1]"), "{error}");
     }
 
     #[test]

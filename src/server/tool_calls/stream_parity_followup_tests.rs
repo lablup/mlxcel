@@ -262,7 +262,10 @@ fn lone_closes_between_bare_calls_keep_inner_blocks_in_linear_time() {
         "{:?}",
         started.elapsed()
     );
-    assert_eq!(parsed.tool_calls.len(), 10_000);
+    assert_eq!(
+        parsed.tool_calls.len(),
+        crate::server::tool_calls::formats::TAGGED_MAX_CALLS
+    );
     assert!(
         parsed
             .tool_calls
@@ -315,6 +318,11 @@ fn a_huge_leading_json_value_is_released_past_the_hold_bound() {
 /// Item 4: removing many whitespace-separated thinking markers (lone closes,
 /// or empty blocks) checks the Granite seam without rescanning the growing
 /// whitespace run, so the cleanup stays linear.
+///
+/// The bound is loose on purpose: 2 MiB of markers takes a few seconds on an
+/// M1-class host (measured 2.1-4.0 s), while the quadratic scan this guards
+/// against takes minutes at the same size. A tighter absolute bound failed the
+/// macOS nightly on slower runners (#3877).
 #[test]
 fn many_whitespace_separated_markers_are_removed_in_linear_time() {
     let tools = two_tools();
@@ -326,7 +334,7 @@ fn many_whitespace_separated_markers_are_removed_in_linear_time() {
         let elapsed = started.elapsed();
         assert_eq!(names(&parsed.tool_calls), ["get_time"], "{marker:?}");
         assert!(
-            elapsed < std::time::Duration::from_secs(2),
+            elapsed < std::time::Duration::from_secs(10),
             "{marker:?} x {} took {elapsed:?}",
             (2 << 20) / marker.len()
         );

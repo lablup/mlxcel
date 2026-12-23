@@ -24,14 +24,13 @@
 
 use crate::models::gated_delta::{QK_L2NORM_EPS, gated_delta_update, normalize_qk};
 use crate::models::switch_layers::SwitchGLU;
-use crate::models::switch_layers::validate_expert_quantization_params;
 use mlxcel_core::cache::{
     KVCacheMode, LayerState, LayerStateEncoding, LayerStateForward, LayerStateKind,
     LayerStateSnapshotSpec, RecurrentState, SequenceId,
 };
 use mlxcel_core::dtype;
 use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel};
-use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
+use mlxcel_core::layers::{KVCache, MlaPlaneDims, RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::utils::{silu, stack_arrays};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, concatenate};
@@ -215,23 +214,32 @@ impl MultiLinear {
         }
     }
 
-    /// Load a per-head MLA projection, resolving its quantization mode from the
-    /// planes present rather than assuming affine.
+    /// Load a per-head MLA projection.
     ///
-    /// The mode is inferred with
-    /// [`mlxcel_core::layers::infer_quantization_mode`] on `.biases` presence,
-    /// the same rule the shared `UnifiedLinear` / `UnifiedEmbedding` loaders
-    /// use, rather than read from `config.json`: KimiLinear's local
-    /// `Quantization` carries only `group_size` and `bits`, and every other
-    /// layer in this family already infers, so reading a declared mode here
-    /// alone would make one projection disagree with the rest of the model.
+    /// A plane that carries `.scales` is loaded through
+    /// [`mlxcel_core::layers::QuantizedMultiLinear::from_weights`], the loader
+    /// DeepSeek V3 and its siblings use, and its resolved weight, scales,
+    /// biases, `group_size`, `bits` and mode are moved into this struct. That
+    /// loader owns every check on the pair `forward` hands `quantized_matmul`:
+    /// the `group_size` / `bits` bound (issue #958) and its refusal of 1-bit
+    /// planes, the scales and biases leading axes against the weight's (issue
+    /// #4107, an out-of-bounds GPU read otherwise), a `uint32` packed weight,
+    /// the packed width against
+    /// the scales width with the affine width solved from the shapes (issue
+    /// #2356), a bias-free plane's `uint8` scales and block-float layout read
+    /// from its shapes (issues #4061, #4110), the mode/biases pairing (issue
+    /// #1026) and the running backend's kernel support (issue #1806). Every
+    /// one of those, missed, is a C++ throw inside `quantized_matmul`, which
+    /// crosses the cxx bridge as `UniquePtr<MlxArray>` rather than `Result`,
+    /// so it is an uncatchable abort at the first MLA forward rather than a
+    /// load error. Delegating rather than copying the checks keeps this
+    /// loader from drifting behind the core one again (issue #4113).
     ///
-    /// Storing `"affine"` unconditionally, as this did, is what MLX's
-    /// `validate_mode_with_type` throws `Biases must be provided for affine
-    /// quantization` on when the plane carries no zero points, and
-    /// `quantized_matmul` crosses the cxx bridge as `UniquePtr<MlxArray>`
-    /// rather than `Result`, so that throw is an uncatchable `std::terminate`
-    /// at the first MLA forward rather than a load error (issue #1026).
+    /// The mode is inferred from `.biases` presence rather than read from
+    /// `config.json`: KimiLinear's local `Quantization` carries only
+    /// `group_size` and `bits`, and every other layer in this family already
+    /// infers, so a declared mode here alone would make one projection
+    /// disagree with the rest of the model.
     ///
     /// This path is reachable today, not merely defended against a future
     /// sanitizer change. `sanitize_weights` only inserts a dense
@@ -246,66 +254,87 @@ impl MultiLinear {
     /// `embed_q.weight` plus `embed_q.scales` (and the matching pair for
     /// `unembed_out`) with no `kv_b_proj.weight` to decompose from lands
     /// here with `is_quantized == true`. Do not delete this branch as dead
-    /// code: it is live for that checkpoint shape, and removing it
-    /// reintroduces the same uncatchable abort described above, just reached
-    /// from a checkpoint layout other than the one issue #1026 was filed
-    /// against. `src/models/gpt_oss.rs` `ExpertLinear::from_weights` is the
-    /// in-tree precedent for the shape of it.
+    /// code: it is live for that checkpoint shape.
     pub(crate) fn from_weights(
         weights: &WeightMap,
         prefix: &str,
         group_size: i32,
         bits: i32,
     ) -> Result<Self, String> {
+        if weights.contains_key(&format!("{prefix}.scales")) {
+            let q = mlxcel_core::layers::QuantizedMultiLinear::from_weights(
+                weights, prefix, group_size, bits,
+            )?;
+            return Ok(Self {
+                weight: q.weight,
+                scales: Some(q.scales),
+                biases: q.biases,
+                group_size: q.group_size,
+                bits: q.bits,
+                is_quantized: true,
+                mode: q.mode,
+            });
+        }
+
         let weight = weights
             .get(&format!("{}.weight", prefix))
             .map(|w| mlxcel_core::copy(w))
             .ok_or_else(|| format!("Missing MultiLinear weight: {}", prefix))?;
+        // A 1-D, 2-D or integer plane throws inside `swap_axes` / `matmul` at
+        // the first forward, uncatchably (issue #4115).
+        mlxcel_core::layers::check_dense_mla_plane(prefix, &weight)?;
 
-        let scales = weights
-            .get(&format!("{}.scales", prefix))
-            .map(|w| mlxcel_core::copy(w));
-        let biases = weights
-            .get(&format!("{}.biases", prefix))
-            .map(|w| mlxcel_core::copy(w));
-
-        let is_quantized = scales.is_some();
-        // Inert on the dense `matmul` path, so it must not be resolved (or
-        // enforced) for a projection that carries no packing at all.
-        let mut mode = "affine";
-        if is_quantized {
-            // KimiLinear keeps a private `MultiLinear` rather than using
-            // `mlxcel_core::layers::MultiLinear`, so it does not inherit the
-            // bound that loader now carries. The stored pair goes straight to
-            // `quantized_matmul` on every MLA forward (issue #958).
-            validate_expert_quantization_params(prefix, group_size, bits)?;
-
-            mode = mlxcel_core::layers::infer_quantization_mode(biases.is_some(), group_size, bits);
-            // Consistent by construction with the line above, which keys the
-            // mode on the same `biases.is_some()` this re-checks, so it cannot
-            // fire as written. It is here because it is the assertion that
-            // couples the two helpers: the day the mode comes from anywhere
-            // else (a declared `quantization.mode`, a per-prefix override),
-            // the contradiction is caught at the point the mode is stored
-            // instead of inside `quantized_matmul`, where it is an uncatchable
-            // abort. The same pairing on a genuinely declared mode is
-            // `gpt_oss.rs` `ExpertLinear::from_weights`.
-            mlxcel_core::layers::validate_quantization_biases(mode, biases.is_some())
-                .map_err(|e| format!("{prefix}: {e}"))?;
-            // A mode the running backend has no kernel for (issue #1806).
-            mlxcel_core::layers::validate_quantization_mode_for_running_backend(mode)
-                .map_err(|e| format!("{prefix}: {e}"))?;
-        }
-
+        // The pair and the mode are inert on the dense `matmul` path, so they
+        // are neither resolved nor enforced for a projection with no packing.
         Ok(Self {
             weight,
-            scales,
-            biases,
+            scales: None,
+            biases: None,
             group_size,
             bits,
-            is_quantized,
-            mode,
+            is_quantized: false,
+            mode: "affine",
         })
+    }
+}
+
+impl MultiLinear {
+    /// Check the loaded plane against the `[heads, out, in]` the config
+    /// implies, `in` unpacked at the resolved bits for a quantized plane
+    /// (issue #4115). The same check the core `MultiLinear::check_dims` runs.
+    pub(crate) fn check_dims(
+        &self,
+        prefix: &str,
+        heads: usize,
+        out: usize,
+        input: usize,
+    ) -> Result<(), String> {
+        let shape = mlxcel_core::array_shape(&self.weight);
+        let packed_bits = self.is_quantized.then_some(self.bits);
+        mlxcel_core::layers::check_mla_plane_dims(prefix, &shape, packed_bits, heads, out, input)
+    }
+
+    /// Load `{prefix}.embed_q` and `{prefix}.unembed_out` and check each
+    /// against `dims`, as the core `MultiLinear::load_mla_pair` does.
+    ///
+    /// Used by: KimiLinear, Kimi K3 and Raon1Mini / Raon1Nano (through
+    /// `KimiK3MLAAttention::from_spec`), GLM-5 Next
+    pub(crate) fn load_mla_pair(
+        weights: &WeightMap,
+        prefix: &str,
+        group_size: i32,
+        bits: i32,
+        dims: MlaPlaneDims,
+    ) -> Result<(Self, Self), String> {
+        let embed_prefix = format!("{prefix}.embed_q");
+        let unembed_prefix = format!("{prefix}.unembed_out");
+        let embed_q = Self::from_weights(weights, &embed_prefix, group_size, bits)?;
+        let (h, o, i) = dims.embed_q();
+        embed_q.check_dims(&embed_prefix, h, o, i)?;
+        let unembed_out = Self::from_weights(weights, &unembed_prefix, group_size, bits)?;
+        let (h, o, i) = dims.unembed_out();
+        unembed_out.check_dims(&unembed_prefix, h, o, i)?;
+        Ok((embed_q, unembed_out))
     }
 }
 
@@ -837,9 +866,18 @@ impl KimiMLAAttention {
             .map(|w| mlxcel_core::copy(w))
             .ok_or_else(|| format!("Missing kv_a_layernorm weight: {}", prefix))?;
 
-        let embed_q = MultiLinear::from_weights(weights, &format!("{}.embed_q", prefix), gs, bits)?;
-        let unembed_out =
-            MultiLinear::from_weights(weights, &format!("{}.unembed_out", prefix), gs, bits)?;
+        let (embed_q, unembed_out) = MultiLinear::load_mla_pair(
+            weights,
+            prefix,
+            gs,
+            bits,
+            MlaPlaneDims {
+                heads: config.num_attention_heads,
+                kv_lora_rank: config.kv_lora_rank,
+                qk_nope: config.qk_nope(),
+                v_head: config.v_head(),
+            },
+        )?;
         let o_proj = UnifiedLinear::from_weights(weights, &format!("{}.o_proj", prefix), gs, bits)?;
 
         Ok(Self {
@@ -1444,6 +1482,12 @@ pub(crate) fn decompose_kv_b_proj(
             kv_lora_rank,
             &format!("{attn_prefix}.kv_b_proj"),
         )?;
+        // dequantize throws on a non-uint32 packed plane, an uncatchable
+        // abort; refuse it as a load error instead (issue #4119).
+        mlxcel_core::layers::check_packed_weight_dtype(
+            &format!("{attn_prefix}.kv_b_proj.weight"),
+            mlxcel_core::array_dtype(&w),
+        )?;
         unsafe {
             mlxcel_core::dequantize(
                 &w,
@@ -1785,6 +1829,7 @@ impl KimiLinearModel {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let config: KimiLinearConfig = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
@@ -2306,3 +2351,7 @@ mod tests;
 #[cfg(test)]
 #[path = "kimi_linear_latent_tests.rs"]
 mod latent_tests;
+
+#[cfg(test)]
+#[path = "kimi_linear_plane_dims_tests.rs"]
+mod plane_dims_tests;

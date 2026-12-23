@@ -1,7 +1,6 @@
 # Technical Report: PR #3056 - update(models): use MLX causal mode for purely causal hybrid prefill
 
 **Date**: 2026-11-15
-**Reviewer**: -
 **Status**: Verified on M3 Ultra and M5 Max
 **Languages**: Rust, Bash, Markdown
 **Risk Level**: Medium

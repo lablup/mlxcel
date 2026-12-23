@@ -149,11 +149,13 @@ impl Glm4MoeLiteMtpDraftModel {
             path: cfg_path.display().to_string(),
             source: e,
         })?;
-        let raw: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|e| DrafterError::ConfigParse {
-                path: cfg_path.display().to_string(),
-                source: e,
-            })?;
+        let raw: serde_json::Value = serde_json::from_slice(
+            &crate::models::sanitize_config_json_bytes(&bytes),
+        )
+        .map_err(|e| DrafterError::ConfigParse {
+            path: cfg_path.display().to_string(),
+            source: e,
+        })?;
         let config: Glm4MoeLiteMtpConfig =
             serde_json::from_value(raw.clone()).map_err(|e| DrafterError::ConfigParse {
                 path: cfg_path.display().to_string(),

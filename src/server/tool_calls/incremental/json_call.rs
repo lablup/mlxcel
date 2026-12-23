@@ -28,8 +28,17 @@
 //! after it. An element dropped that way gives its index back. A call the
 //! reply ends inside is kept by the final parse (`json_calls::cut_off_call`).
 //!
+//! Bare JSON (no `<|python_tag|>`) is read but never streamed (#4084): the
+//! final parse takes it as calls only when it is the whole reply
+//! (`formats::try_llama3`), and any later fragment can still add text after
+//! it. The stream filter holds the same value back as content until end of
+//! stream (`stream_filter_lead_json`), and the final emission sends the
+//! calls once the reply is known to be only that value.
+//!
 //! Used by: tool_calls::incremental
 
+use super::super::formats::{LLAMA3_MAX_CALLS, MISTRAL_MAX_CALLS};
+use super::super::granite_native::GRANITE_NATIVE_MAX_CALLS;
 use super::super::json_calls::CallObject;
 use super::super::json_scan::{ObjectStep, ObjectWalker, ValueKind};
 use super::{
@@ -139,7 +148,13 @@ impl JsonCallState {
             walker: ObjectWalker::new(),
             family,
             container,
-            ctx: CallCtx::default(),
+            // Bare JSON is a call only as the whole reply, which is known
+            // at end of stream alone: its calls are never streamed, and the
+            // final emission sends them (#4084). They keep their index.
+            ctx: CallCtx {
+                suppressed: gate_on_args && family == JsonFamily::Llama3,
+                ..CallCtx::default()
+            },
             member: Member::Other,
             sink: Sink::None,
             args_key: None,
@@ -580,8 +595,26 @@ impl ListState {
     }
 }
 
+/// Count a list element against its family's cap. The final parse reads
+/// that many elements of a reply's lists and no more (`formats::try_llama3`,
+/// `granite_native::try_granite_native`, `formats::try_mistral_nemo`), so
+/// streaming ends at the element past the cap (#4147).
+fn admit_element(st: &mut IncrementalToolCallStreamer, family: JsonFamily) -> bool {
+    let max = match family {
+        JsonFamily::Llama3 => LLAMA3_MAX_CALLS,
+        JsonFamily::Granite => GRANITE_NATIVE_MAX_CALLS,
+        JsonFamily::MistralList => MISTRAL_MAX_CALLS,
+        JsonFamily::Hermes | JsonFamily::Inkling => return true,
+    };
+    if st.list_elements >= max {
+        return false;
+    }
+    st.list_elements += 1;
+    true
+}
+
 pub(super) fn step_list(
-    _st: &mut IncrementalToolCallStreamer,
+    st: &mut IncrementalToolCallStreamer,
     mut list: ListState,
     s: &str,
 ) -> (Mode, Progress) {
@@ -589,6 +622,12 @@ pub(super) fn step_list(
     let Some(&b) = s.as_bytes().get(lead) else {
         return (Mode::List(list), Progress::Consumed(lead));
     };
+    if b == b'{'
+        && matches!(list.phase, ListPhase::Lead | ListPhase::Element)
+        && !admit_element(st, list.family)
+    {
+        return (Mode::Done, Progress::Consumed(s.len()));
+    }
     match (list.phase, b) {
         (ListPhase::Lead, b'{') => {
             let container = if list.reopen {

@@ -190,11 +190,25 @@ fn a_state_whose_offset_outruns_its_buffer_is_refused() {
 /// The fixture model with every weight cast to bf16, so its activations (and
 /// the keys the indexer pools) are bf16 like a released checkpoint's weights.
 fn load_bf16_model() -> Glm5NextModel {
+    let mut config = text_config();
+    let cpu = !mlxcel_core::default_device_is_gpu();
+    // CPU gather_mm cannot run bf16 routed experts. Use each MoE layer's
+    // own shared MLP as its dense FFN, leaving attention and pooling intact.
+    if cpu {
+        config.mlp_layer_types = Some(vec!["dense".into(); config.num_hidden_layers]);
+    }
     let weights = sanitized_fixture_weights()
         .into_iter()
-        .map(|(name, w)| (name, mlxcel_core::astype(&w, dtype::BFLOAT16)))
+        .map(|(name, w)| {
+            let name = if cpu {
+                name.replace(".mlp.shared_experts.", ".mlp.")
+            } else {
+                name
+            };
+            (name, mlxcel_core::astype(&w, dtype::BFLOAT16))
+        })
         .collect();
-    Glm5NextModel::from_weights(&weights, &text_config()).expect("load bf16 model")
+    Glm5NextModel::from_weights(&weights, &config).expect("load bf16 model")
 }
 
 /// Issue #3895: scoring reads the pools in float32, so a bf16 buffer was cast
@@ -245,4 +259,59 @@ fn pooled_keys_are_stored_in_float32() {
     let rounded = to_f32(&mlxcel_core::astype(pooled, dtype::BFLOAT16));
     assert_eq!(to_f32(pooled), rounded, "pools keep their bf16 values");
     assert!(rounded.iter().any(|v| *v != 0.0), "pools were written");
+}
+
+/// Issue #3953: the standard Metal gated-delta kernel stores the recurrent
+/// state in the dtype of `q`, so a bf16-activation checkpoint leaves every KDA
+/// layer's `ssm` slot bf16 after prefill and decode. The ops fallback (CUDA,
+/// CPU) keeps it in float32. The conv window follows the activation dtype on
+/// every backend. These are the widths `kv_arch_glm5_next::fixed_state_bytes`
+/// charges.
+#[test]
+fn kda_state_is_stored_at_the_width_the_sizing_charges() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _rt = crate::initialize_runtime();
+    let ssm_dtype = if mlxcel_core::gated_delta_kernel_available() {
+        dtype::BFLOAT16
+    } else {
+        dtype::FLOAT32
+    };
+    let model = load_bf16_model();
+    let (prompt, decode) = prompt_tokens();
+    let mut state = model.make_layer_state().expect("layer state");
+    let ids = mlxcel_core::from_slice_i32(&prompt, &[1, prompt.len() as i32]);
+    let request = mlxcel_core::cache::LayerStateForward::tokens(&ids);
+    mlxcel_core::eval(
+        &model
+            .forward_layer_state(&request, &mut [&mut state])
+            .expect("prefill"),
+    );
+    let ids = mlxcel_core::from_slice_i32(&[decode[0]], &[1, 1]);
+    let request = mlxcel_core::cache::LayerStateForward::tokens(&ids);
+    mlxcel_core::eval(
+        &model
+            .forward_layer_state(&request, &mut [&mut state])
+            .expect("decode"),
+    );
+    let mut kda_layers = 0;
+    for (layer, mixer) in state.iter().zip(model.mixers.iter()) {
+        if !matches!(mixer, super::Glm5NextMixer::Linear) {
+            continue;
+        }
+        kda_layers += 1;
+        let rec = layer.as_recurrent().expect("recurrent");
+        assert_eq!(
+            rec.get(super::LINEAR_SLOTS[1])
+                .map(mlxcel_core::array_dtype),
+            Some(ssm_dtype),
+            "ssm dtype"
+        );
+        assert_eq!(
+            rec.get(super::LINEAR_SLOTS[0])
+                .map(mlxcel_core::array_dtype),
+            Some(dtype::BFLOAT16),
+            "conv dtype"
+        );
+    }
+    assert_eq!(kda_layers, 2, "the fixture has two KDA layers");
 }

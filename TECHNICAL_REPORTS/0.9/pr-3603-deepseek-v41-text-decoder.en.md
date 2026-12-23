@@ -1,7 +1,9 @@
-# PR #3603: Add the DeepSeek-V4.1 text decoder (deepseek_v41)
+# Technical Report: PR #3603 - Add the DeepSeek-V4.1 text decoder (deepseek_v41)
 
 **Date**: 2026-12-01
 **Status**: PR open (closes #2386). Unit and static verification passed; no real-checkpoint validation (the smallest pack is ~239 GB and is not in the local store).
+**Languages**: Rust, Python
+**Risk Level**: Low
 
 ## Executive Summary
 

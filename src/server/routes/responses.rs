@@ -114,7 +114,7 @@ pub async fn create_response(
         Err(error) => return error.into_response(),
     };
     let live = state.live();
-    if let Some(response) = super::chat_not_available(&state) {
+    if let Some(response) = super::generation_not_available(&state) {
         return response.into_response();
     }
     // `context_management` (issue #2397) is validated before any work.
@@ -421,6 +421,8 @@ async fn non_stream_create_response(
     let amplified = chat_carries_loop_amplifier(&translated.chat_request);
     let primed_open_thinking =
         is_prompt_primed_open_thinking(&state.thinking_markers, &prepared.prompt);
+    // A visible assistant prefill has started the content (#4082).
+    let content_started = prepared.continues_content();
     let mut options = build_generate_options_with_live(
         &translated.chat_request.params,
         &state.config,
@@ -437,7 +439,7 @@ async fn non_stream_create_response(
     options.priority = priority;
     // per-request Gemma 4 image soft-token budget, resolved and validated from
     // the translated `image_url` content parts. `None` when unset.
-    options.image_soft_tokens = prepared.image_soft_tokens;
+    prepared.install_media_options(&mut options);
     // The model-side reasoning effort (#3435); `None` unless the model steers.
     options.model_reasoning_effort = prepared.model_reasoning_effort.clone();
     // A native chat renderer (Kimi K3's XTML format, #1338) produced the
@@ -476,6 +478,12 @@ async fn non_stream_create_response(
 
     // Slot accounting (#1440): ties this request to a numbered slot for
     // GET /slots. Taken before `options` moves into the provider call.
+    // Qwen4 controls for this request (#3796), decided by the rule the
+    // streaming route uses, stop strings included (#4084).
+    let think_controls = crate::server::qwen4_output_markers::stream_controls(
+        crate::server::qwen4_output_markers::ThinkControls::for_state(&state).as_ref(),
+        options.stop_sequences.as_deref(),
+    );
     let slot = state.slots.begin(
         &prepared.prompt,
         super::slots::slot_params_json(&options, false),
@@ -516,7 +524,7 @@ async fn non_stream_create_response(
     // Qwen4 (#3796): only control-produced thinking markers are structural;
     // the shaping below reads a masked reply and its outputs are unmasked.
     let shaping = crate::server::qwen4_output_markers::ShapingText::new(
-        crate::server::qwen4_output_markers::ThinkControls::for_state(&state).as_ref(),
+        think_controls.as_ref(),
         &state.tokenizer,
         &result.generated_token_ids,
         &result.text,
@@ -533,33 +541,49 @@ async fn non_stream_create_response(
         .flatten();
     let parse_text = complete_prefix.unwrap_or(&shaping.text);
     let at_limit = stopped_at_limit(auto.as_ref(), &result.finish_reason, parse_tools);
-    let mut parsed_tools = if parse_tools {
-        Some({
-            let _scope = shaping.parse_scope();
-            tool_calls::parse_tool_calls_with_context(
-                parse_text,
-                translated.chat_request.tools.as_deref(),
-                primed_open_thinking,
-            )
-        })
-    } else {
-        None
-    };
-    // The raw reasoning fallback replays the bare call spans the parse saw,
-    // which a Qwen4 reply's tool-call provenance turns off, so it runs in the
-    // same parse scope (#4072).
-    let (mut visible_text, mut reasoning_text) = {
-        let _scope = parse_tools.then(|| shaping.parse_scope());
-        split_tool_reply_reasoning(
-            parse_text,
-            parsed_tools.as_ref(),
-            primed_open_thinking,
+    // One stream filter configuration for the parse and the split, built
+    // from what the streaming route gives its filter (#4082): the request's
+    // tools when it parses calls, the primed state, and GLM-4.1V-Thinking's
+    // `<answer>` wrapper for a tokenizer that defines it (#2394). The replay
+    // reads a Qwen4 reply's provenance from the parse scope, so the scope
+    // covers a no-tools reply too.
+    let (mut parsed_tools, mut visible_text, mut reasoning_text) = {
+        let reply_config = tool_calls::ReplyFilterConfig::new(
             translated
                 .chat_request
                 .tools
                 .as_deref()
                 .filter(|_| parse_tools),
+            primed_open_thinking,
         )
+        .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer))
+        .with_content_started(content_started)
+        .with_specific_function(
+            translated
+                .chat_request
+                .tool_choice
+                .as_ref()
+                .and_then(|choice| choice.specific_function()),
+        );
+        let _scope = shaping.parse_scope();
+        // The parse walks the reply once and returns the filter's reasoning
+        // with its content (#4085).
+        let (parsed_tools, replayed, spans) = match parse_tools
+            .then(|| tool_calls::parse_tool_reply_with_spans(parse_text, &reply_config))
+        {
+            Some((parsed, replayed, spans)) => (Some(parsed), Some(replayed), spans),
+            None => (None, None, None),
+        };
+        let (visible_text, reasoning_text) = split_reply_reasoning_with(
+            parse_text,
+            parsed_tools
+                .as_ref()
+                .zip(replayed)
+                .map(|(parsed, replayed)| (parsed, replayed, spans.as_deref())),
+            &reply_config,
+            ReasoningSources::ReplayFirst,
+        );
+        (parsed_tools, visible_text, reasoning_text)
     };
     shaping.unmask_in_place(&mut visible_text);
     if let Some(reasoning) = reasoning_text.as_mut() {
@@ -570,13 +594,6 @@ async fn non_stream_create_response(
     }
     let reasoning_tokens =
         count_reasoning_tokens_off_executor(&state.tokenizer, reasoning_text.as_deref()).await;
-    // #2394: GLM-4.1V-Thinking's `<answer>` wrapper, only for a tokenizer
-    // that defines it, as the streaming filter does.
-    let visible_text = if tool_calls::answer_wrapper_enabled(&state.tokenizer) {
-        tool_calls::strip_answer_wrapper(&visible_text)
-    } else {
-        visible_text
-    };
     // Remember the `reasoning` item this reply carries for a follow-up that
     // echoes only the message item (#2118). A tool-calling turn is echoed back
     // with its function calls, which the store never fills.
@@ -598,6 +615,10 @@ async fn non_stream_create_response(
         final_status(at_limit)
     };
     let mut response = build_response_object(OutboundContext {
+        tool_names: Some(&translated.tool_names),
+        timings: Some(crate::server::types::native_completion::response_timings(
+            &result,
+        )),
         response_id: response_id.clone(),
         model_id: model_id.clone(),
         created_at,
@@ -683,6 +704,47 @@ async fn stream_create_response(
     sse_response(stream, keepalive)
 }
 
+fn response_storage_disabled() -> Response {
+    ErrorResponse::new(
+            "response storage is disabled on this server; restart with --responses-store-max-entries > 0",
+            "invalid_request_error",
+        )
+        .into_response()
+}
+
+/// GET /v1/responses/:id/input_items returns only the saved turn's inputs.
+pub async fn response_input_items(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(store) = state.responses_store.as_ref() else {
+        return response_storage_disabled();
+    };
+    // A `store: true` background response is listable before it is stored,
+    // like retrieve; a `store: false` one never is.
+    let items = store
+        .get(&id)
+        .map(|stored| stored.input_items)
+        .or_else(|| store.background_input_items(&id));
+    let Some(items) = items else {
+        return response_not_found(&id);
+    };
+    let Ok(serde_json::Value::Array(data)) = serde_json::to_value(&items) else {
+        return ErrorResponse::internal_server_error("could not serialize response input items")
+            .into_response();
+    };
+    let first_id = data.first().and_then(|item| item.get("id"));
+    let last_id = data.last().and_then(|item| item.get("id"));
+    Json(serde_json::json!({
+        "object": "list",
+        "first_id": first_id,
+        "last_id": last_id,
+        "has_more": false,
+        "data": data,
+    }))
+    .into_response()
+}
+
 /// GET /v1/responses/:id
 ///
 /// With `?stream=true` it replays and tails the events of a streamed
@@ -693,11 +755,7 @@ pub async fn retrieve_response(
     Query(query): Query<super::responses_background_stream::RetrieveResponseQuery>,
 ) -> Response {
     let Some(store) = state.responses_store.as_ref() else {
-        return ErrorResponse::new(
-            "response storage is disabled on this server; restart with --responses-store-max-entries > 0",
-            "invalid_request_error",
-        )
-        .into_response();
+        return response_storage_disabled();
     };
     if let Some(response) =
         super::responses_background_stream::resume_stream(&state, store, &id, &query)
@@ -849,7 +907,9 @@ fn translate_error_to_response(err: ResponsesTranslateError) -> ErrorResponse {
 ///   have identical text and token counts in both response modes. The parser
 ///   and close-only extraction remain fallbacks for unsupported marker forms.
 ///
-/// Used by: non-streamed Responses requests and response parity tests.
+/// Used by: response parity tests. The routes call
+/// [`split_reply_reasoning_with`] with their whole filter configuration.
+#[cfg(test)]
 pub(crate) fn split_reasoning(
     raw: &str,
     parsed: Option<&crate::server::tool_calls::types::ToolCallParseResult>,
@@ -861,6 +921,7 @@ pub(crate) fn split_reasoning(
 /// [`split_reasoning`] for a request that parses tool calls with `tools`,
 /// whose reasoning replay treats bare call blocks as the streaming filter
 /// does (`chat::extract_tool_reply_reasoning`, #4044).
+#[cfg(test)]
 pub(crate) fn split_tool_reply_reasoning(
     raw: &str,
     parsed: Option<&crate::server::tool_calls::types::ToolCallParseResult>,
@@ -893,13 +954,14 @@ pub(crate) enum ReasoningSources {
 /// Responses and Anthropic routes, which differ only in the order of the
 /// reasoning sources (`sources`).
 ///
-/// Visible text is the parser's `content` when tool parsing ran, else the
-/// structural cleanup with the request's primed state; a primed block that
-/// never closed leaves it empty, as on the stream. Reasoning that neither
+/// Visible text is the stream filter's content for the reply
+/// (`tool_calls::final_reply`, #4082), which the parser's `content` is too
+/// when tool parsing ran. Reasoning that neither
 /// the replay nor the parser has falls back to the text before a lone close
 /// (`extract_reasoning_from_raw`), unless the reply holds calls: the
 /// fallback would cut at a `</think>` that is argument text on the stream
 /// (#4044).
+#[cfg(test)]
 pub(crate) fn split_reply_reasoning(
     raw: &str,
     parsed: Option<&crate::server::tool_calls::types::ToolCallParseResult>,
@@ -907,18 +969,56 @@ pub(crate) fn split_reply_reasoning(
     tools: Option<&[crate::server::types::request::Tool]>,
     sources: ReasoningSources,
 ) -> (String, Option<String>) {
-    // Recover the reasoning chunk from the *raw* output before any
-    // thinking-block stripping. `clean_structural_tokens` (and the tool
-    // parser's internal `strip_thinking`) erase `<think>...</think>`
-    // entirely, which would otherwise mask reasoning from this helper.
+    let config = tool_calls::ReplyFilterConfig::new(tools, primed_open_thinking);
+    // The filter reasoning `parse_tool_reply` returns with a parse.
+    let replayed = parsed.map(|_| tool_calls::filtered_reply(raw, &config).reasoning);
+    split_reply_reasoning_with(
+        raw,
+        parsed
+            .zip(replayed)
+            .map(|(parsed, replayed)| (parsed, replayed, None)),
+        &config,
+        sources,
+    )
+}
+
+/// [`split_reply_reasoning`] with the route's whole stream filter
+/// configuration (`config.answer_wrapper` included). `parsed`, when given,
+/// is what `tool_calls::parse_tool_reply_with_spans` returned for `raw` with
+/// the same `config`: the parse, the stream filter's reasoning, and the bare
+/// call blocks the walk recorded. All come from the parse's one walk of the
+/// reply, so nothing is replayed here (#4085), and the raw reasoning fallback
+/// reads the blocks instead of replaying for them when the walk recorded
+/// them (#4144).
+pub(crate) fn split_reply_reasoning_with(
+    raw: &str,
+    parsed: Option<(
+        &crate::server::tool_calls::types::ToolCallParseResult,
+        Option<String>,
+        Option<&[std::ops::Range<usize>]>,
+    )>,
+    config: &tool_calls::ReplyFilterConfig<'_>,
+    sources: ReasoningSources,
+) -> (String, Option<String>) {
+    let (primed_open_thinking, tools) = (config.primed_open_thinking, config.tools);
+    // Visible text and replayed reasoning are the stream filter's
+    // (`tool_calls::final_reply`, #4082). The parser's `content` is that
+    // same replay; without a parse one replay gives both channels.
+    let (parsed, visible, replayed, spans) = match parsed {
+        Some((p, replayed, spans)) => (Some(p), p.content.clone(), replayed, spans),
+        None => {
+            let reply = tool_calls::final_reply(raw, config);
+            (None, reply.content, reply.reasoning, None)
+        }
+    };
     let holds_calls = tools.is_some() && parsed.is_some_and(|p| !p.tool_calls.is_empty());
-    let replay = || super::chat::extract_tool_reply_reasoning(raw, primed_open_thinking, tools);
+    let replay = || replayed;
     let parser = || parsed.and_then(|p| p.reasoning_content.clone());
     let raw_fallback = || {
         if holds_calls {
             None
         } else {
-            extract_reasoning_from_raw(raw, primed_open_thinking, tools)
+            extract_reasoning_from_raw(raw, primed_open_thinking, tools, spans)
         }
     };
     let trimmed = |r: String| Some(r.trim().to_string()).filter(|r| !r.is_empty());
@@ -931,25 +1031,6 @@ pub(crate) fn split_reply_reasoning(
             .or_else(|| replay().and_then(trimmed))
             .or_else(raw_fallback),
     };
-    let visible_source = match parsed {
-        Some(p) => p.content.clone(),
-        None => tool_calls::clean_structural_tokens_with(raw, primed_open_thinking),
-    };
-    // A primed thinking block that never closed is reasoning only: the
-    // StreamFilter fallback above already returns all of it, so the visible
-    // text must be empty, as in the chat route and the streamed reply.
-    let visible_source =
-        super::chat::strip_unclosed_primed_thinking(visible_source, raw, primed_open_thinking);
-    // If the visible source still carries a `</think>` close tag (the
-    // open-primed-close-only case, where `clean_structural_tokens` does not
-    // strip a bare close marker), keep only the chunk after it. Any
-    // reasoning before the close tag was already captured by
-    // `extract_reasoning_from_raw`.
-    let visible = if let Some((_, after_close)) = visible_source.split_once("</think>") {
-        after_close.trim_start().to_string()
-    } else {
-        visible_source.trim_start().to_string()
-    };
     (visible, reasoning)
 }
 
@@ -959,13 +1040,16 @@ pub(crate) fn split_reply_reasoning(
 /// can be recovered.
 ///
 /// The close-only form ends where the content cleanup cuts the reply
-/// (`tool_calls::lone_think_close`): with `primed` false, a close inside a
+/// (`tool_calls::lone_think_close_with_spans`): with `primed` false, a close inside a
 /// call block is call text, not the end of reasoning (#4067), and so is one
 /// after a bare call block the stream filter enters for `tools` (#4072).
+/// `spans` are those blocks when the parse's walk recorded them (#4144);
+/// with `None` the reply is replayed for them.
 pub(super) fn extract_reasoning_from_raw(
     raw: &str,
     primed: bool,
     tools: Option<&[crate::server::types::request::Tool]>,
+    spans: Option<&[std::ops::Range<usize>]>,
 ) -> Option<String> {
     // Inline `<think>...</think>` block.
     if let Some(rest) = raw.strip_prefix("<think>")
@@ -982,7 +1066,7 @@ pub(super) fn extract_reasoning_from_raw(
     // emitted text begins with the reasoning trace followed by
     // `</think>`. Anything before the close tag is the reasoning chunk;
     // we ignore content past the tag (the visible text path handles it).
-    if let Some(end) = tool_calls::lone_think_close(raw, primed, tools) {
+    if let Some(end) = tool_calls::lone_think_close_with_spans(raw, primed, tools, spans) {
         let reason = raw[..end].trim();
         return if reason.is_empty() {
             None
@@ -1274,6 +1358,8 @@ mod tests {
         let tokenizer = word_tokenizer();
         let reasoning_tokens = count_reasoning_tokens(&tokenizer, reasoning_text.as_deref());
         let response = build_response_object(OutboundContext {
+            tool_names: None,
+            timings: None,
             response_id: "resp_1".to_string(),
             model_id: "m".to_string(),
             created_at: 0.0,
@@ -1362,8 +1448,9 @@ mod tests {
         assert_eq!(visible, "");
         assert_eq!(reasoning.as_deref(), Some(raw));
         assert_eq!(streamed_reasoning(raw, true).as_deref(), Some(raw));
+        // The route parses with the primed state it splits with.
         let tools = [weather_tool()];
-        let parsed = tool_calls::parse_tool_calls(raw, Some(&tools));
+        let parsed = tool_calls::parse_tool_calls_with_context(raw, Some(&tools), true);
         let (visible, reasoning) = split_reasoning(raw, Some(&parsed), true);
         assert_eq!(visible, "");
         assert_eq!(reasoning.as_deref(), Some(raw));

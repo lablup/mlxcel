@@ -68,6 +68,9 @@ pub struct ModelArgs {
     pub rope_theta: f32,
 
     #[serde(default)]
+    pub rope_scaling: Option<crate::models::rope_utils::RopeScalingSpec>,
+
+    #[serde(default)]
     pub quantization: Option<Quantization>,
 }
 
@@ -124,6 +127,16 @@ impl ModelArgs {
         (self.partial_rotary_factor * self.head_dim() as f32) as i32
     }
 
+    pub fn rope_scaling_kind(&self) -> crate::models::rope_utils::RopeScalingKind {
+        crate::models::rope_utils::RopeScalingKind::resolve(
+            self.rope_scaling.as_ref(),
+            self.rope_dims() as usize,
+            self.rope_theta,
+            Some(self.max_position_embeddings as f32),
+            &self.model_type,
+        )
+    }
+
     pub fn group_size(&self) -> i32 {
         self.quantization
             .as_ref()
@@ -148,9 +161,94 @@ pub struct Attention {
     pub scale: f32,
     pub rope_dims: i32, // Partial RoPE dimensions
     pub rope_base: f32,
+    pub rope: crate::models::rope_utils::RopeScalingKind,
 }
 
 impl Attention {
+    fn apply_rope(
+        &self,
+        q: &MlxArray,
+        k: &MlxArray,
+        offset: i32,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        let scale = self.rope.scale();
+        let mscale = self.rope.attn_scale();
+        let (q_scaled, k_scaled);
+        let (q, k): (&MlxArray, &MlxArray) = if mscale != 1.0 {
+            q_scaled = crate::models::rope_utils::scale_rotary_prefix(q, self.rope_dims, mscale);
+            k_scaled = crate::models::rope_utils::scale_rotary_prefix(k, self.rope_dims, mscale);
+            (&q_scaled, &k_scaled)
+        } else {
+            (q, k)
+        };
+        match self.rope.freqs() {
+            Some(freqs) => (
+                mlxcel_core::fast_rope_with_freqs(q, self.rope_dims, false, scale, offset, freqs),
+                mlxcel_core::fast_rope_with_freqs(k, self.rope_dims, false, scale, offset, freqs),
+            ),
+            None => (
+                mlxcel_core::fast_rope(q, self.rope_dims, false, self.rope_base, scale, offset),
+                mlxcel_core::fast_rope(k, self.rope_dims, false, self.rope_base, scale, offset),
+            ),
+        }
+    }
+
+    fn apply_rope_batched(
+        &self,
+        q: &MlxArray,
+        k: &MlxArray,
+        offsets: &[i32],
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        let scale = self.rope.scale();
+        let mscale = self.rope.attn_scale();
+        let (q_scaled, k_scaled);
+        let (q, k): (&MlxArray, &MlxArray) = if mscale != 1.0 {
+            q_scaled = crate::models::rope_utils::scale_rotary_prefix(q, self.rope_dims, mscale);
+            k_scaled = crate::models::rope_utils::scale_rotary_prefix(k, self.rope_dims, mscale);
+            (&q_scaled, &k_scaled)
+        } else {
+            (q, k)
+        };
+        match self.rope.freqs() {
+            Some(freqs) => (
+                mlxcel_core::fast_rope_batched_with_freqs(
+                    q,
+                    self.rope_dims,
+                    false,
+                    scale,
+                    offsets,
+                    freqs,
+                ),
+                mlxcel_core::fast_rope_batched_with_freqs(
+                    k,
+                    self.rope_dims,
+                    false,
+                    scale,
+                    offsets,
+                    freqs,
+                ),
+            ),
+            None => (
+                mlxcel_core::fast_rope_batched(
+                    q,
+                    self.rope_dims,
+                    false,
+                    self.rope_base,
+                    scale,
+                    offsets,
+                ),
+                mlxcel_core::fast_rope_batched(
+                    k,
+                    self.rope_dims,
+                    false,
+                    self.rope_base,
+                    scale,
+                    offsets,
+                ),
+            ),
+        }
+    }
+
     pub fn forward(
         &self,
         x: &MlxArray,
@@ -179,8 +277,7 @@ impl Attention {
         let offset = cache.offset;
 
         // Apply partial RoPE (only to first rope_dims dimensions)
-        q = mlxcel_core::fast_rope(&q, self.rope_dims, false, self.rope_base, 1.0, offset);
-        k = mlxcel_core::fast_rope(&k, self.rope_dims, false, self.rope_base, 1.0, offset);
+        let (q, k) = self.apply_rope(&q, &k, offset);
 
         // Update KV cache and get sliced views
         let (cache_k, cache_v) = cache.update_and_fetch(k, v);
@@ -251,7 +348,8 @@ impl Attention {
             head_dim,
             scale: 1.0 / (head_dim as f32).sqrt(),
             rope_dims: args.rope_dims(),
-            rope_base: args.rope_theta,
+            rope_base: crate::models::rope_overrides::resolve_base(args.rope_theta),
+            rope: args.rope_scaling_kind(),
         })
     }
 }
@@ -271,10 +369,7 @@ impl SplitAttention for Attention {
         k: &MlxArray,
         offsets: &[i32],
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
-        (
-            mlxcel_core::fast_rope_batched(q, self.rope_dims, false, self.rope_base, 1.0, offsets),
-            mlxcel_core::fast_rope_batched(k, self.rope_dims, false, self.rope_base, 1.0, offsets),
-        )
+        self.apply_rope_batched(q, k, offsets)
     }
     fn custom_row_attend(&self) -> bool {
         true
@@ -473,6 +568,7 @@ impl PhiModel {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 

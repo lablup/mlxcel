@@ -1,11 +1,8 @@
 # Technical Report: PR #2056 - ROCm Support in the Benchmark Harness and a gfx1151 Baseline
 
 **Date**: 2026-09-30
-
 **Status**: Implemented and validated on the gfx1151 host; pending merge.
-
 **Languages**: Bash (benchmark harness), Python (mlx-lm harness, CSV comparison, tests), Markdown, CSV
-
 **Risk Level**: Low (benchmark scripts, docs, CSVs and Python tests only; no Rust, C++, kernel or build path changes. The Metal and CUDA code paths in `bench_decode.sh` were reordered, not changed in output, and were not exercised on those hosts)
 
 ## Executive Summary

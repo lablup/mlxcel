@@ -39,7 +39,7 @@ use crate::server::routes::chat_generation::{
     ChatGeneration, admit_chat_request, prepare_chat_generation,
 };
 use crate::server::tool_calls;
-use crate::server::tool_calls::stream_filter::{FilterOutput, StreamFilter};
+use crate::server::tool_calls::stream_filter::FilterOutput;
 use crate::server::types::{ChatCompletionRequest, CompletionRequest, ErrorResponse};
 use crate::server::{LiveSettings, ServerConfig, ServerGenerateOptions};
 
@@ -249,15 +249,16 @@ impl InProcessServer {
 
         let skip_chat_parsing = state.config.skip_chat_parsing;
         let parse_tools = !skip_chat_parsing && tool_calls::should_parse_tool_calls(&request);
-        let mut filter = if primed_open_thinking {
-            StreamFilter::new_primed_open_thinking()
-        } else {
-            StreamFilter::new()
-        }
-        // #2394: GLM-4.1V-Thinking's `<answer>` wrapper, as on the HTTP routes.
+        // The configuration a non-streamed reply is replayed with (#4082):
+        // primed state, `<answer>` wrapper (#2394), tools when calls are
+        // parsed, and a visible assistant prefill's started content.
+        let mut filter = crate::server::tool_calls::ReplyFilterConfig::new(
+            request.tools.as_deref().filter(|_| parse_tools),
+            primed_open_thinking,
+        )
         .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer))
-        // #3959: a bare `<function=` block is a call when tools are parsed.
-        .with_bare_function_calls(request.tools.as_deref().filter(|_| parse_tools));
+        .with_content_started(prepared.continues_content())
+        .stream_filter();
         let mut text = TurnText {
             raw: String::new(),
             content: String::new(),
@@ -327,11 +328,17 @@ impl InProcessServer {
                 &raw_controls,
             );
             let _scope = shaping.parse_scope();
-            let mut parsed = tool_calls::parse_tool_calls_with_context(
-                &shaping.text,
-                request.tools.as_deref(),
-                primed_open_thinking,
-            );
+            // A named `tool_choice` binds the parse only to the chosen
+            // function's calls, as on the HTTP routes (#4084).
+            let config =
+                tool_calls::ReplyFilterConfig::new(request.tools.as_deref(), primed_open_thinking)
+                    .with_specific_function(
+                        request
+                            .tool_choice
+                            .as_ref()
+                            .and_then(|choice| choice.specific_function()),
+                    );
+            let mut parsed = tool_calls::parse_tool_calls_only(&shaping.text, &config).0;
             shaping.unmask_parsed(&mut parsed);
             if parsed.has_tool_calls() {
                 let specific = request
@@ -402,11 +409,19 @@ impl InProcessServer {
             anyhow::bail!(reason);
         }
         let live = state.live();
+        // Same resolution as the HTTP route (#4106): a nested
+        // `extra_body.cache_salt` counts, and a malformed one is an error
+        // rather than an unsalted request.
+        let cache_salt = request.resolve_cache_salt()?;
         let options = completion_options(
             &request,
             &state.config,
             &live,
-            crate::server::routes::chat::build_raw_prompt_cache_context(state, None),
+            crate::server::routes::chat::build_raw_prompt_cache_context(
+                state,
+                None,
+                cache_salt.as_ref(),
+            ),
         );
         let mut text = TurnText {
             raw: String::new(),

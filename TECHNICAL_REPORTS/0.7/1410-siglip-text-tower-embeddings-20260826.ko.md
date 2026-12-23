@@ -4,7 +4,7 @@
 **작성자**: mlxcel contributors
 **상태**: 완료
 **언어**: Rust, Markdown
-**위험도**: Low
+**위험도**: 낮음
 
 ---
 

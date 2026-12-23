@@ -1,8 +1,9 @@
-# PR #3426: classic-decode fallback for Inkling MTP, exact prompt lookup throughput, Inkling server lookup tests
+# Technical Report: PR #3426 - classic-decode fallback for Inkling MTP, exact prompt lookup throughput, Inkling server lookup tests
 
 **Date**: 2026-11-25
-
 **Status**: Draft PR open (closes #3425). Validated on an M3 Ultra (512 GB). The narrow lib suites, the ignored server e2e test, clippy and the contract checks pass. One acceptance criterion of item 3 is unmet.
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

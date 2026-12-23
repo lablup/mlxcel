@@ -147,5 +147,5 @@ The two OpenXLA CI jobs, which need CUDA. Not relevant to this diff.
 - When three values could serve as a predicate and one of them is the value that lies, the fix is choosing correctly among them, not adding a check. Look for an in-tree precedent that already made the same choice for the same reason; there were two here.
 - Guard count and test count matching is not coverage. Check that each test maps to a distinct guard, and specifically that deleting each guard fails at least one test. A test can be green for a reason unrelated to the guard it appears to cover.
 - A counterfactual check is only as complete as the guard-to-test mapping it walks. This one validated four guards and silently skipped the fifth.
-- Measure the characteristic failure of the fix, not just the failure being fixed. For a gate that declines work, that means proving the work still happens where it should.
+- Measure the characteristic failure mode of the fix alongside the failure being fixed. For a gate that declines work, that means proving the work still happens where it should.
 - State defense-in-depth claims precisely. "Any one of these five stops it" was false for two of the five, and an inaccurate safety claim is worse than a modest one, because the next reader may remove a term believing another covers it.

@@ -1,10 +1,9 @@
-# Technical report: PR #2295 — Qwen3-Next chunked-prefill opt-out
+# Technical Report: PR #2295 - Qwen3-Next chunked-prefill opt-out
 
 **Date**: 2026-10-14
-
 **Status**: Completed
-
-**Risk level**: Medium
+**Languages**: Rust
+**Risk Level**: Medium
 
 ## Executive summary
 

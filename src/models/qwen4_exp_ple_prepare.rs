@@ -74,7 +74,7 @@ pub struct PrepareReport {
 pub(super) fn read_json(path: &Path) -> Result<Value> {
     let text =
         fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-    let text = text.replace("Infinity", "1e38").replace("NaN", "0.0");
+    let text = crate::models::sanitize_config_json(&text);
     serde_json::from_str(&text).with_context(|| format!("invalid JSON in {}", path.display()))
 }
 
@@ -373,9 +373,17 @@ pub fn prepare_external_ple_model(
     // The manifest records rows exactly as the shards store them, and an FP8
     // table's rows are E4M3 bytes that only mean something times their
     // per-tensor weight_scale (issue #3768).
-    if super::fp8::declares_fp8(&config) {
+    // A ModelOpt NVFP4 pack stores the same table (issue #4163).
+    let raw_table = if super::fp8::declares_fp8(&config) {
+        Some("an FP8")
+    } else if super::modelopt::declares_modelopt(&config) {
+        Some("a ModelOpt NVFP4")
+    } else {
+        None
+    };
+    if let Some(kind) = raw_table {
         bail!(
-            "{} is an FP8 checkpoint: its n-gram table is E4M3 with a per-tensor weight_scale, \
+            "{} is {kind} checkpoint: its n-gram table is E4M3 with a per-tensor weight_scale, \
              which an external PLE table cannot carry; load it without ple_storage (the table is \
              requantized to mxfp8 at load) or convert it to an MLX quantization first",
             source.display()

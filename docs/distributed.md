@@ -821,6 +821,13 @@ prefill work runs, and the node keeps serving subsequent requests (issue
 #708). See [continuous batching and disaggregated serving](CONTINUOUS_BATCHING.md#scope-and-limitations)
 for the full scope and limitations list.
 
+The KV handoff frame is versioned separately from the handshake. Format version
+3 carries tensor bytes raw after the JSON metadata; versions 1 and 2 wrote them
+into the JSON as number arrays, several characters per byte. A decode node
+reads version 1 and 2 frames on the unticketed handoff, but a decode node older
+than version 3 refuses a version 3 frame with `unsupported cache format
+version: 3`, so upgrade the prefill and decode nodes of a cluster together.
+
 A `--node-role router` front balances independent prefill and decode pools. It
 picks both the prefill node and the decode node per request (round-robin over
 the nodes the registry marks online), ships the chosen decode node to the
@@ -842,6 +849,130 @@ for the flags and behavior.
 The front serves chat and text completions only. `POST /v1/responses` returns
 a 400 that says to send Responses API requests, background mode included, to a
 serving node; see [`responses-api.md`](responses-api.md#serving-roles).
+
+### HTTP on a prefill or decode node
+
+A prefill or decode node generates only for its role transport. Its HTTP port
+serves `/health`, `/metrics` and the other endpoints that need no generation. A
+request that would generate from the node's model (chat and text completions,
+infill, Responses, Anthropic Messages) gets an immediate HTTP 503 whose message
+names the node's role and says to use the router. This holds from the moment
+the port opens, so a request that arrives while the model still loads is not
+queued:
+
+```json
+{"error":{"message":"This server is a disaggregated decode node (--node-role decode) and does not generate over HTTP; send the request to the cluster's router (--node-role router).","type":"server_error","code":null}}
+```
+
+`/v1/messages` answers the same message as a 503 `api_error` in the Anthropic
+envelope. The startup warmup is skipped on these nodes with an info log line,
+so the first request routed to a node pays the warmup cost; `--no-warmup` is
+not needed. Like a single node started with `--no-warmup`, a role node opens its
+HTTP port while the model loads, and `/health` answers 503 until the load is
+done. The role transport opens after that, once the node has hashed the
+checkpoint, so probe `--serving-bind` (or the router's `/router/stats`) to learn
+when handoffs work.
+
+A role node that logs `falling back to the single-node scheduler loop` because a
+required flag is missing serves HTTP generation and warms up like a single node.
+So does one with `--no-batch`, which has no role loop.
+
+### Stopping a role node
+
+Prefill, decode and router nodes stop on SIGTERM and SIGINT and exit `0`; a
+second signal exits `1` at once
+([graceful shutdown](server-features.md#graceful-shutdown)). An idle prefill or
+decode node exits within a few seconds. With work in progress:
+
+- **Decode**: new handoffs, and handoffs whose KV has not arrived, are refused
+  at once, so the router gets an error instead of a timeout. Active streams
+  keep decoding for up to `--shutdown-timeout` seconds (default `30`, `0` ends
+  them at once), capped at 90. A stream still active then ends with an error
+  result.
+- **Prefill**: the prompt being computed gets up to `--shutdown-timeout` seconds,
+  capped at 30, and then ends with an error result. A prompt that finishes in
+  time is handed off, or its handoff failure is reported to the router.
+  `--shutdown-timeout` does not shorten the handoff, which has its own limits (10
+  seconds to reach the decode node, then 55 seconds for the transfer). Requests
+  received but not started get an error result at once.
+
+The two caps keep the exit inside the 120-second limit on the model worker's
+shutdown, past which the node exits `1` and the router waits out its own timeout
+for the request. A prompt can only end between two chunks of
+`--prefill-chunk-size` tokens (default `2048`). With chunking off
+(`--prefill-chunk-size 0`), or a model that prefills in one pass, the prompt runs
+to its end however long that takes, so a very long one can still reach that
+limit.
+
+To take a node out without failing requests, stop sending it traffic first: the
+router does not retry a request that a stopping node refused. Set the
+supervisor's grace period above `--shutdown-timeout` (after the cap) plus 15
+seconds for a decode node. A prefill node needs another 65 seconds to cover a
+handoff to a decode node that has stopped responding, plus the time of two
+prefill chunks.
+
+### Optional NIXL host handoff
+
+The default provider, `tcp`, needs no Python installation. The optional
+provider changes only the KV payload path between native prefill and decode
+workers. It is a correctness profile for a **single trusted host**, not a
+performance mode. Each transfer starts two short-lived Python processes.
+
+**Trust boundary:** the cluster handshake and encrypted frame suite protect
+the control messages, including the registration descriptor. They do **not**
+authenticate or encrypt UCX traffic. Only run this profile where all local
+processes and cluster members are trusted and isolated from other tenants.
+The registration metadata grants access to memory; do not log or forward
+it. A payload digest detects corruption, not a malicious cluster member.
+
+Use the [three-process localhost example](CONTINUOUS_BATCHING.md#example-three-processes-on-localhost)
+with the same checkpoint and paged storage on both workers. Keep the router
+unchanged. Use numeric loopback addresses for all role connections, a shared
+cluster secret file and the default encrypted frame suite. Set these on the
+prefill and decode processes:
+
+```bash
+export MLXCEL_NIXL_PYTHON=/opt/nixl/bin/python
+export MLXCEL_HANDOFF_PROVIDER=nixl
+```
+
+Point to the absolute interpreter path **inside** a dedicated virtual
+environment. The helper runs with isolated Python and a clean environment.
+The pinned profile uses Linux aarch64, CPython 3.12, `nixl-cu13==1.6.0`,
+NumPy 2.2.6 and PyTorch 2.10.0+cpu. The helper checks the mapped UCX plugin
+and libucp 1.23.0 against the SHA-256 values in
+`scripts/nixl_handoff.py` before registering memory. A different build,
+including a different wheel for the same release, can fail these checks.
+
+- `nixl` requires a matching peer. `prefer-nixl` permits TCP when negotiating
+  with a TCP-only worker of this release or when the payload exceeds the
+  NIXL limit but fits the TCP limit. Upgrade both workers before opting in.
+  Neither mode retries a failed registration or partial read over TCP.
+- The grant binds the transport peer, receiver epoch, request, attempt,
+  layout, payload size and digests. The receiver allows one outstanding
+  registered transfer, at most 64 MiB and subject to the existing frame,
+  cache and aggregate admission limits. This bounds payload bytes, not RSS.
+- After the source device fence, serialized host bytes pass through a pipe
+  into a registered DRAM buffer. The receiver issues a UCX READ into a second
+  DRAM buffer (`UCX_TLS=tcp,cuda_copy`, `UCX_NET_DEVICES=lo`). Only after
+  completion does the helper deregister and pipe bytes back to the worker.
+  The worker validates the grant and digest, restores KV and synchronizes
+  before acknowledging import and scheduling decode. This is neither RDMA
+  nor direct GPU transfer.
+- A cancelled read retains its budget while draining. The receiver discards
+  late data and reaps a timed-out reader before returning capacity. The
+  source holds its registration until import acknowledgement or kills
+  the helper on failure. It waits for exit before the next registration.
+  No helper buffers are pooled. After failure,
+  retry as a new request, not by replaying a descriptor.
+
+To check the effective path, run the same deterministic completion with
+`tcp` and `nixl`. Temporarily enable
+`RUST_LOG=info,mlxcel::distributed::disaggregated::native_handoff=debug`
+on decode. Compare the output and the byte count and BLAKE3 digest in
+`native KV restored`; expect `tcp` then `nixl-ucx-tcp-lo-dram`. Keep these
+logs private: matching digests can reveal repeated inputs. A restore log
+alone does not establish that the request completed.
 
 ### Security and trust model
 

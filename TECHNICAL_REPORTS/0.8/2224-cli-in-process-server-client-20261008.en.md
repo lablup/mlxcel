@@ -1,11 +1,8 @@
 # Technical Report: PR #2224 - `mlxcel run` and chat as in-process server clients
 
 **Date**: 2026-10-08
-
 **Status**: Implemented and verified on GB10; pending merge.
-
 **Languages**: Rust, Markdown (docs)
-
 **Risk Level**: Medium. The CLI's interactive paths change their engine, their defaults (per the ADR 0007 table) and some display behaviour, and the production HTTP chat handler was refactored into shared functions. The HTTP validation order and messages are unchanged, `run -p` and the server give identical greedy output on two real checkpoints, and the REPL was driven end to end on a text model and a VLM.
 
 ## Executive Summary

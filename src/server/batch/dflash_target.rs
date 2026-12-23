@@ -36,7 +36,12 @@
 //! - Muse Glimmer (assistant, issue #1343): fresh `MuseCache`s with the
 //!   sliding ones armed with a speculative buffer, every prompt row as the
 //!   first draft input, the exactness probe as a gate, a drafter-family
-//!   requirement (the Muse assistant only), and B = 1 only.
+//!   requirement (the Muse assistant only), and windows of rows that keep
+//!   their own caches (issue #4260, `super::dflash_rows`) behind a per-row
+//!   exactness probe (`MLXCEL_DFLASH_GLIMMER_BATCH=0` keeps B = 1). Since
+//!   issue #4133 it also admits the `DFlash2DraftModel` drafters
+//!   ([`DFlashTargetModel::also_admits_drafter_family`]), which run B = 1
+//!   only (`Drafter::drafts_batched`).
 //!
 //! The `impl` is not the whole cost, and the count is worth stating plainly
 //! before a fifth family is added. Each family also touches three match
@@ -73,6 +78,7 @@ use mlxcel_core::generate::{LanguageModel, SamplingConfig};
 use mlxcel_core::sampling::TokenLogprobData;
 use mlxcel_core::{MlxArray, UniquePtr};
 
+use super::dflash_batched_width::batched_window_is_exact;
 use super::speculative_burst::{BurstOutcome, WorkerDrafterSlot};
 use crate::models::MuseGlimmerTextWrapper;
 use crate::models::dense_speculative::DenseSpeculativeTarget;
@@ -347,6 +353,16 @@ pub(crate) trait DFlashTargetModel:
         None
     }
 
+    /// A second family the target admits beside
+    /// [`Self::required_drafter_family`]: Muse Glimmer takes its assistant
+    /// and, since issue #4133, the `DFlash2DraftModel` drafters, which report
+    /// themselves as [`DFlashDrafterFamily::MixedHiddenDFlash2`] (one hidden
+    /// row per tap layer); their own width checks refuse the `qwen4_exp` one.
+    fn also_admits_drafter_family(family: DFlashDrafterFamily) -> bool {
+        let _ = family;
+        false
+    }
+
     /// Why `drafter` cannot drive this target, from what the target itself
     /// knows (its depth and vocabulary), or `None` when it has no objection.
     ///
@@ -366,14 +382,25 @@ pub(crate) trait DFlashTargetModel:
     /// `true` for Qwen 3.5, whose target implements the per-row batched
     /// rollback and whose drafter drafts batched. `false` for LFM2 (its
     /// drafter has no batched draft and its short-conv state no per-row
-    /// rollback) and for Muse Glimmer (its drafter is B = 1 and its rotating
-    /// caches have no per-row rewind). A `false` here keeps the scheduler
+    /// rollback). Muse Glimmer runs windows of rows that each keep their own
+    /// caches (`super::dflash_rows`, issue #4260) unless
+    /// `MLXCEL_DFLASH_GLIMMER_BATCH=0`. A `false` here keeps the scheduler
     /// from collecting a window, so a queued head runs the B = 1 burst
     /// (#2442), and a window that reaches the batched variant gate anyway
     /// declines to classic decode. An associated function for the same
     /// reason as `first_hidden_rows`.
     fn supports_batched() -> bool {
         true
+    }
+
+    /// The verify widths the B = 1 exactness gate measured for a burst at
+    /// `block_size` (`dflash2` for a DFlash2 drafter, which verifies at the
+    /// requested width alone), handed to the round loop so a budget-narrowed
+    /// width outside them finishes with classic steps (issue #4172). `None`,
+    /// the default, keeps every width the loop picks.
+    fn b1_probed_widths(block_size: usize, dflash2: bool) -> Option<Vec<usize>> {
+        let _ = (block_size, dflash2);
+        None
     }
 }
 
@@ -539,8 +566,18 @@ impl DFlashTargetModel for MuseGlimmerTextWrapper {
     fn required_drafter_family() -> Option<DFlashDrafterFamily> {
         Some(DFlashDrafterFamily::MuseAssistant)
     }
+    fn also_admits_drafter_family(family: DFlashDrafterFamily) -> bool {
+        family == DFlashDrafterFamily::MixedHiddenDFlash2
+    }
     fn supports_batched() -> bool {
-        false
+        crate::models::muse_glimmer::batched_dflash_enabled()
+    }
+    fn b1_probed_widths(block_size: usize, dflash2: bool) -> Option<Vec<usize>> {
+        Some(if dflash2 {
+            vec![block_size]
+        } else {
+            crate::models::muse_glimmer::probed_verify_widths(block_size)
+        })
     }
 }
 
@@ -776,8 +813,103 @@ impl DFlashTargetModel for crate::vision::MuseGlimmerVlmModel {
     fn required_drafter_family() -> Option<DFlashDrafterFamily> {
         Some(DFlashDrafterFamily::MuseAssistant)
     }
+    fn also_admits_drafter_family(family: DFlashDrafterFamily) -> bool {
+        family == DFlashDrafterFamily::MixedHiddenDFlash2
+    }
     fn supports_batched() -> bool {
-        false
+        <MuseGlimmerTextWrapper as DFlashTargetModel>::supports_batched()
+    }
+    fn b1_probed_widths(block_size: usize, dflash2: bool) -> Option<Vec<usize>> {
+        <MuseGlimmerTextWrapper as DFlashTargetModel>::b1_probed_widths(block_size, dflash2)
+    }
+}
+
+/// Whether a queued window led by `head` would pass the batched burst's
+/// gates before drafter IO: a target that runs batched, an exact width at two
+/// rows ([`batched_window_is_exact`], from the verdicts the startup warm
+/// memoized, never a probe on the worker), no adopted prefix, and none of the
+/// drafter-specific sampler declines [`super::speculative_burst::dflash_burst_would_engage`]
+/// applies. Two rows stand in for the window, whose size is known only once
+/// it is collected; a larger window that fails its own probe declines to
+/// classic decode there.
+///
+/// Used by: the scheduler's prefill routing
+/// (`BatchScheduler::queued_head_takes_speculative_burst`).
+pub(crate) fn batched_window_would_engage(
+    model: &crate::LoadedModel,
+    drafter_slot: &WorkerDrafterSlot,
+    block_size: u32,
+    head: &super::sequence::SequenceInfo,
+) -> bool {
+    head.prefill_start_offset == 0
+        && super::speculative_burst::dflash_target_supports_batched(model) == Some(true)
+        && slot_drafts_batched(drafter_slot)
+        && batched_window_is_exact(model, 2, block_size)
+        && !(drafter_slot.drafter_ref().is_some_and(|d| d.greedy_only())
+            && !mlxcel_core::drafter::dflash::drafter::sampler_is_greedy(&head.sampling))
+        && !(drafter_slot
+            .drafter_ref()
+            .is_some_and(|d| d.supports_sampled_verify())
+            && !mlxcel_core::drafter::dflash::sampled_verify::sampled_verify_serves(&head.sampling))
+}
+
+/// Whether the slot's drafter serves a B > 1 window: the resident drafter's
+/// [`Drafter::drafts_batched`], or, before the first load, whether the path
+/// is a DFlash2 drafter (B = 1, issue #4133), so a Muse Glimmer head with one
+/// runs its B = 1 burst rather than a window that would decline to classic.
+pub(super) fn slot_drafts_batched(drafter_slot: &WorkerDrafterSlot) -> bool {
+    match drafter_slot.drafter_ref() {
+        Some(drafter) => drafter.drafts_batched(),
+        None => !drafter_slot.is_dflash2_drafter(),
+    }
+}
+
+/// Whether a DFlash window on `model` may mix prompt lengths and budgets: a
+/// target whose rows keep their own caches (Muse Glimmer) with a drafter that
+/// serves windows.
+///
+/// Used by: the scheduler's window collector.
+pub(crate) fn row_window_serves(
+    model: &crate::LoadedModel,
+    drafter_slot: &WorkerDrafterSlot,
+) -> bool {
+    super::dflash_batched_width::row_window_target(model).is_some()
+        && slot_drafts_batched(drafter_slot)
+}
+
+/// Prompt length every row window takes, whatever its head's length.
+const ROW_WINDOW_SHORT_PROMPT: usize = 4096;
+
+/// Whether a `prompt_len`-token request may join a row window led by a
+/// `head_len`-token one. The rows are prefilled one after another before the
+/// first shared round, so the head waits for every prompt that joins it: a
+/// prompt longer than both the head's and [`ROW_WINDOW_SHORT_PROMPT`] stays
+/// queued and leads the next burst, instead of holding a short request behind
+/// a prefill it would not have waited for on its own.
+///
+/// Used by: the scheduler's window collector.
+pub(crate) fn row_window_admits_prompt(head_len: usize, prompt_len: usize) -> bool {
+    prompt_len <= head_len.max(ROW_WINDOW_SHORT_PROMPT)
+}
+
+/// The most new tokens a batched window may generate under the scheduler's
+/// context bound: a row stops at the first token with
+/// `prompt + generated + 1 >= bound`, so the round loop is told that count
+/// and narrows its last blocks to fit instead of verifying positions the
+/// stream would discard. Unbounded (or shifting) contexts keep `max_tokens`.
+///
+/// Used by: `speculative_burst::run_dflash_burst_batched` and
+/// `dflash_rows::run_row_window`, per row.
+pub(crate) fn batched_max_tokens_within_context(
+    max_tokens: usize,
+    prompt_len: usize,
+    bound: super::finish::ContextBound,
+) -> usize {
+    match bound.max_kv_size {
+        Some(max) if !bound.context_shift => max
+            .saturating_sub(prompt_len + 1)
+            .clamp(1, max_tokens.max(1)),
+        _ => max_tokens.max(1),
     }
 }
 
@@ -801,12 +933,27 @@ pub(crate) struct DFlashTargetRun {
 
 /// Concatenate the captured hidden slabs along the feature axis:
 /// `[B, L, num_layers * hidden]`.
-fn concat_captured_hidden(slabs: &[UniquePtr<MlxArray>]) -> UniquePtr<MlxArray> {
+pub(super) fn concat_captured_hidden(slabs: &[UniquePtr<MlxArray>]) -> UniquePtr<MlxArray> {
     let refs: Vec<&MlxArray> = slabs
         .iter()
         .map(|slab| slab.as_ref().expect("hidden state must be non-null"))
         .collect();
     mlxcel_core::concatenate_many(&refs, -1)
+}
+
+/// [`required_family_pairing_error`] for target `T` and `drafter`, with the
+/// target's second admitted family
+/// ([`DFlashTargetModel::also_admits_drafter_family`]) let through.
+///
+/// Used by: [`run_dflash_on_target`], [`run_dflash_batched_on_target`].
+pub(super) fn target_family_pairing_error<T: DFlashTargetModel>(
+    drafter: &dyn Drafter,
+) -> Option<String> {
+    let family = DFlashDrafterFamily::of(drafter);
+    if T::also_admits_drafter_family(family) {
+        return None;
+    }
+    required_family_pairing_error(T::required_drafter_family(), family)
 }
 
 /// Whether a target that admits one drafter family got it, as the
@@ -835,7 +982,8 @@ fn required_family_pairing_error(
         DFlashDrafterFamily::DeepseekV41DSpark => "the DSpark drafter bundled with DeepSeek-V4.1",
         DFlashDrafterFamily::RaonDFlash2 => "the Raon-1 mini DFlash2 drafter",
         DFlashDrafterFamily::MixedHiddenDFlash2 => {
-            "a mixed-hidden DFlash2 drafter (one trained on a qwen4_exp target)"
+            "a DFlash2 drafter that reads one hidden row per tap layer (a qwen4_exp or Muse \
+             Glimmer one)"
         }
     };
     Some(match required {
@@ -852,12 +1000,14 @@ fn required_family_pairing_error(
         ),
         DFlashDrafterFamily::MuseAssistant => format!(
             "the target is a Muse Glimmer checkpoint and the drafter passed to --model-draft is \
-             {got}, not the Muse Glimmer assistant. A Muse Glimmer target can only be paired \
-             with meta-models/Muse-Glimmer-30B-assistant (model_type muse_glimmer_assistant): \
+             {got}, not the Muse Glimmer assistant or a Muse Glimmer DFlash2 drafter. A Muse \
+             Glimmer target can only be paired with meta-models/Muse-Glimmer-30B-assistant \
+             (model_type muse_glimmer_assistant) or a DFlash2DraftModel drafter trained on it \
+             (z-lab/Muse-Glimmer-30B-DFlash2, meta-models/Muse-Glimmer-1.5-30B-INT4-assistant): \
              another drafter's fc projection reads the residual streams it was trained on, at \
              a width this target does not produce, and its mask token id indexes a different \
-             vocabulary. Point --model-draft at the Muse Glimmer assistant, or drop it to \
-             serve this model with classic decode."
+             vocabulary. Point --model-draft at one of those, or drop it to serve this model \
+             with classic decode."
         ),
         DFlashDrafterFamily::Laguna => format!(
             "the target is a Laguna checkpoint and the drafter passed to --model-draft is \
@@ -1032,10 +1182,7 @@ where
     // cannot run. Past this point the mismatch is an MLX shape throw inside
     // the drafter forward, and an MLX C++ exception crossing the cxx bridge
     // aborts the process rather than failing the request.
-    if let Some(reason) = required_family_pairing_error(
-        T::required_drafter_family(),
-        DFlashDrafterFamily::of(owned_drafter.as_ref()),
-    ) {
+    if let Some(reason) = target_family_pairing_error::<T>(owned_drafter.as_ref()) {
         drafter_slot.restore_unused(owned_drafter);
         return Err(BurstOutcome::Error(format!(
             "DFlash drafter incompatible with target: {reason}"
@@ -1094,7 +1241,12 @@ where
         &[logits_shape[0], last_row + 1, vocab],
     );
     let (first_bonus_arr, first_bonus_adjusted_logits) =
-        mlxcel_core::sampling::sample_token_optimized(&last_logits, sampling, token_history);
+        mlxcel_core::sampling::sample_token_optimized_at(
+            &last_logits,
+            sampling,
+            token_history,
+            prompt_tokens.len(),
+        );
     mlxcel_core::eval(&first_bonus_arr);
     let first_bonus = mlxcel_core::item_i32(&first_bonus_arr);
     let first_bonus_lp = mlxcel_core::sampling::compute_logprobs(
@@ -1140,7 +1292,13 @@ where
     );
     // A sampled verify row reads the history classic decode would (#3436).
     generator.set_token_history(token_history.to_vec());
+    generator.set_prompt_len(prompt_tokens.len());
     generator.set_first_context_start(first_context_start);
+    if let Some(widths) =
+        T::b1_probed_widths(block_size as usize, drafter_slot.is_dflash2_drafter())
+    {
+        generator.set_probed_widths(widths);
+    }
     let result = generator.run(
         target,
         target as &dyn LanguageModel,
@@ -1285,10 +1443,7 @@ where
         )));
     }
     // Family half of the same gate, as on the B = 1 arm.
-    if let Some(reason) = required_family_pairing_error(
-        T::required_drafter_family(),
-        DFlashDrafterFamily::of(owned_drafter.as_ref()),
-    ) {
+    if let Some(reason) = target_family_pairing_error::<T>(owned_drafter.as_ref()) {
         drafter_slot.restore_unused(owned_drafter);
         return Err(BurstOutcome::Error(format!(
             "DFlash drafter incompatible with target: {reason}"
@@ -1302,14 +1457,13 @@ where
         )));
     }
 
-    let mut caches: Vec<T::Cache> = target.make_dflash_caches();
-    target.enable_speculative_buffers(&mut caches, block_size as usize);
-
     let capture_layer_ids = owned_drafter
         .dflash_target_layer_ids()
         .filter(|ids| !ids.is_empty())
         .map(<[usize]>::to_vec)
         .unwrap_or_else(|| target.capture_layer_ids().to_vec());
+    let mut caches: Vec<T::Cache> = target.make_dflash_caches();
+    target.enable_speculative_buffers(&mut caches, block_size as usize);
     let mut flat_prompt: Vec<i32> = Vec::with_capacity(batch_size * prompt_len);
     for row in prompts {
         flat_prompt.extend_from_slice(row);
@@ -1319,19 +1473,19 @@ where
     let verify_out =
         target.prefill_forward_with_capture_layers(&prompt_arr, &mut caches, &capture_layer_ids);
 
-    // Per-row first bonus from the `[B, prompt_len, vocab]` last-position
-    // logits.
+    // Per-row first bonus from the last prompt position's logits row.
     let logits = verify_out.logits();
     let logits_shape = mlxcel_core::array_shape(logits);
     let last_pos = prompt_len as i32 - 1;
+    let last_row = logits_shape[1] - 1;
     let vocab = logits_shape[2];
     let last_logits = mlxcel_core::slice(
         logits,
-        &[0, last_pos, 0],
-        &[logits_shape[0], last_pos + 1, vocab],
+        &[0, last_row, 0],
+        &[logits_shape[0], last_row + 1, vocab],
     );
     let first_bonus_per_row =
-        mlxcel_core::sampling::sample_seed_rows(&last_logits, sampling, prompts);
+        mlxcel_core::sampling::sample_seed_rows_keyed(&last_logits, sampling, prompts);
     // Target prefill done, first bonus sampled: round 0 starts here.
     let prefill_end = Instant::now();
 
@@ -1374,9 +1528,21 @@ where
     match run {
         Ok(output) => {
             debug_assert_eq!(output.tokens.len(), batch_size);
+            let rounds = output.accept_lens.first().map_or(0, Vec::len);
+            let committed: u32 = output.committed_accept_lens.iter().flatten().sum();
+            tracing::info!(
+                batch_size,
+                block_size,
+                rounds,
+                clamped_rounds = output.clamped_rounds,
+                emitted_tokens = output.stats.generated_tokens,
+                committed_accepts = committed,
+                decode_ms = output.stats.decode_time_ms,
+                "DFlash batched diagnostics"
+            );
             tracing::debug!(
                 batch_size,
-                rounds = output.accept_lens.first().map_or(0, Vec::len),
+                rounds,
                 clamped_rounds = output.clamped_rounds,
                 accept_lens = ?output.accept_lens,
                 committed_accept_lens = ?output.committed_accept_lens,
@@ -1560,10 +1726,76 @@ mod tests {
         assert!(reason.contains("plain DFlash drafter"), "{reason}");
         let reason = required_family_pairing_error(Some(RaonDFlash2), MixedHiddenDFlash2)
             .expect("a Raon target with the qwen4_exp drafter must decline");
-        assert!(reason.contains("mixed-hidden DFlash2 drafter"), "{reason}");
+        assert!(reason.contains("one hidden row per tap layer"), "{reason}");
         assert!(
             required_family_pairing_error(Some(MixedHiddenDFlash2), MixedHiddenDFlash2).is_none()
         );
+    }
+
+    /// Issue #4133: both Muse Glimmer targets admit their assistant and the
+    /// DFlash2 drafters (which report the one-row-per-tap family), and still
+    /// decline every other family by name. A Raon target does not take the
+    /// second family.
+    #[test]
+    fn muse_glimmer_targets_admit_the_dflash2_drafters_too() {
+        use DFlashDrafterFamily::{DSpark, Dflash, MixedHiddenDFlash2, MuseAssistant, RaonDFlash2};
+        fn admitted<T: DFlashTargetModel>(family: DFlashDrafterFamily) -> bool {
+            T::also_admits_drafter_family(family)
+                || required_family_pairing_error(T::required_drafter_family(), family).is_none()
+        }
+        for family in [MuseAssistant, MixedHiddenDFlash2] {
+            assert!(admitted::<crate::models::MuseGlimmerTextWrapper>(family));
+            assert!(admitted::<crate::vision::MuseGlimmerVlmModel>(family));
+        }
+        for family in [Dflash, DSpark, RaonDFlash2] {
+            assert!(!admitted::<crate::models::MuseGlimmerTextWrapper>(family));
+            assert!(!admitted::<crate::vision::MuseGlimmerVlmModel>(family));
+        }
+        assert!(!admitted::<crate::models::Raon1MiniModel>(
+            MixedHiddenDFlash2
+        ));
+        let reason = required_family_pairing_error(Some(MuseAssistant), DSpark)
+            .expect("a Muse target with a DSpark drafter must decline");
+        assert!(reason.contains("DFlash2"), "{reason}");
+    }
+
+    /// Issue #4133: before the first drafter load, a slot whose path is a
+    /// DFlash2 drafter does not draft a B > 1 window (so
+    /// [`batched_window_would_engage`] declines and the head runs its B = 1
+    /// burst), while a slot with any other path, or none, still does.
+    #[test]
+    fn an_unloaded_dflash2_drafter_slot_does_not_draft_batched() {
+        fn dispatch(path: &std::path::Path) -> crate::server::SpeculativeDispatch {
+            crate::server::SpeculativeDispatch::DFlash {
+                draft_model_path: path.to_path_buf(),
+                block_size: 8,
+                block_size_source: crate::cli::draft_block_policy::BlockSizeSource::Override,
+                user_requested_explicit_kind: true,
+            }
+        }
+        let dflash2 = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            dflash2.path().join("config.json"),
+            r#"{"architectures": ["DFlash2DraftModel"]}"#,
+        )
+        .expect("config");
+        let plain = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            plain.path().join("config.json"),
+            r#"{"architectures": ["Qwen3ForCausalLM"]}"#,
+        )
+        .expect("config");
+
+        let slot = WorkerDrafterSlot::from_dispatch(&dispatch(dflash2.path()));
+        assert!(slot.drafter_ref().is_none());
+        assert!(!slot_drafts_batched(&slot));
+        let slot = WorkerDrafterSlot::from_dispatch(&dispatch(plain.path()));
+        assert!(slot_drafts_batched(&slot));
+        // A path with no readable config is not a DFlash2 drafter either.
+        let slot = WorkerDrafterSlot::from_dispatch(&dispatch(std::path::Path::new(
+            "/nonexistent-dflash-drafter",
+        )));
+        assert!(slot_drafts_batched(&slot));
     }
 
     /// Issue #3262: a DeepSeek-V4.1 target requires its own bundled DSpark
@@ -1601,16 +1833,23 @@ mod tests {
     }
 
     /// The batched variant gate reads its policy off the trait (issue
-    /// #1343): Qwen 3.5 runs the B > 1 burst, LFM2 and Muse Glimmer decline
-    /// the window to classic decode.
+    /// #1343): Qwen 3.5 and Muse Glimmer (issue #4132, switchable) run the
+    /// B > 1 burst, LFM2 declines the window to classic decode.
     #[test]
-    fn supports_batched_is_a_qwen_only_policy() {
+    fn supports_batched_follows_each_family_policy() {
         assert!(<crate::models::Qwen35Model as DFlashTargetModel>::supports_batched());
         assert!(<crate::vision::Qwen35VLModel as DFlashTargetModel>::supports_batched());
         assert!(!<crate::models::Lfm2Model as DFlashTargetModel>::supports_batched());
         assert!(!<crate::vision::Lfm2VlModel as DFlashTargetModel>::supports_batched());
-        assert!(!<crate::models::MuseGlimmerTextWrapper as DFlashTargetModel>::supports_batched());
-        assert!(!<crate::vision::MuseGlimmerVlmModel as DFlashTargetModel>::supports_batched());
+        let glimmer = crate::models::muse_glimmer::batched_dflash_enabled();
+        assert_eq!(
+            <crate::models::MuseGlimmerTextWrapper as DFlashTargetModel>::supports_batched(),
+            glimmer
+        );
+        assert_eq!(
+            <crate::vision::MuseGlimmerVlmModel as DFlashTargetModel>::supports_batched(),
+            glimmer
+        );
         assert!(!<crate::models::LagunaWrapper as DFlashTargetModel>::supports_batched());
     }
 

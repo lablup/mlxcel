@@ -1,11 +1,8 @@
 # Technical Report: Issue #2111 - WebUI Activity gate waits for the host GPU lock; CPU-only link job
 
 **Date**: 2026-10-05
-
 **Status**: Implemented; control flow validated locally against the real `gpu-lock` script on a private lock directory. Based on origin/main `6ddbb579`, pending the PR's own GB10 CI run and merge.
-
 **Languages**: GitHub Actions YAML and bash (`.github/workflows/ci.yml`), Markdown (`docs/webui-integration-matrix.md`, `docs/installation.md`)
-
 **Risk Level**: Low (CI-only; the gate keeps failing closed, and a runner without `gpu-lock` runs the unchanged body)
 
 ## Executive Summary

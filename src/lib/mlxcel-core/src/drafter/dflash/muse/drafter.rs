@@ -18,7 +18,7 @@
 
 use std::path::Path;
 
-use crate::drafter::{Drafter, DrafterError, DrafterKind};
+use crate::drafter::{Drafter, DrafterError, DrafterKind, RowDraftInput, RowDrafts};
 use crate::ffi::{self, MlxArray};
 use crate::generate::{LanguageModel, SamplingConfig};
 use crate::weights::WeightMap;
@@ -27,6 +27,7 @@ use cxx::UniquePtr;
 use super::cache::MuseAssistantContextCache;
 use super::config::{MUSE_ASSISTANT_INITIAL_BLOCK_SIZE, MuseAssistantConfig};
 use super::model::{MuseAssistantModel, block_input};
+use super::rows::{block_input_rows, finite_row_flags};
 use crate::drafter::dflash::drafter::{
     apply_drafter_load_dtype_policy, sample_block_per_position_array,
 };
@@ -36,6 +37,9 @@ use crate::drafter::dflash::drafter::{
 pub struct MuseAssistantDrafter {
     pub model: MuseAssistantModel,
     caches: Vec<MuseAssistantContextCache>,
+    /// The per-layer context windows of each row of a window
+    /// ([`Drafter::begin_rows`]); empty outside one.
+    row_caches: Vec<Vec<MuseAssistantContextCache>>,
     bound: bool,
 }
 
@@ -49,11 +53,13 @@ impl MuseAssistantDrafter {
             path: config_path.display().to_string(),
             source: e,
         })?;
-        let config_json: serde_json::Value =
-            serde_json::from_slice(&config_bytes).map_err(|e| DrafterError::ConfigParse {
-                path: config_path.display().to_string(),
-                source: e,
-            })?;
+        let config_json: serde_json::Value = serde_json::from_slice(
+            &mlxcel_model_spec::config::sanitize_config_json_bytes(&config_bytes),
+        )
+        .map_err(|e| DrafterError::ConfigParse {
+            path: config_path.display().to_string(),
+            source: e,
+        })?;
         let config = MuseAssistantConfig::from_json(&config_json).map_err(|e| {
             DrafterError::ConfigParse {
                 path: config_path.display().to_string(),
@@ -76,6 +82,7 @@ impl MuseAssistantDrafter {
         Self {
             model,
             caches,
+            row_caches: Vec::new(),
             bound: false,
         }
     }
@@ -88,6 +95,12 @@ impl MuseAssistantDrafter {
     /// invariant.
     pub fn caches(&self) -> &[MuseAssistantContextCache] {
         &self.caches
+    }
+
+    /// Row `row`'s context windows, for tests.
+    #[cfg(test)]
+    pub(super) fn row_caches(&self, row: usize) -> &[MuseAssistantContextCache] {
+        &self.row_caches[row]
     }
 
     fn ensure_block_size(block_size: usize) -> Result<(), DrafterError> {
@@ -269,6 +282,7 @@ impl Drafter for MuseAssistantDrafter {
     fn reset(&mut self, target: &dyn LanguageModel) -> Result<(), DrafterError> {
         self.bind(target)?;
         self.caches = self.model.make_caches();
+        self.row_caches.clear();
         Ok(())
     }
 
@@ -316,6 +330,73 @@ impl Drafter for MuseAssistantDrafter {
     ) -> Result<UniquePtr<MlxArray>, DrafterError> {
         let logits = self.logits_for(last_bonus, hidden, block_size)?;
         sample_block_per_position_array(&logits, block_size, sampler)
+    }
+
+    fn drafts_rows(&self) -> bool {
+        true
+    }
+
+    fn context_window(&self) -> Option<usize> {
+        self.caches
+            .first()
+            .and_then(|cache| usize::try_from(cache.window()).ok())
+    }
+
+    fn begin_rows(&mut self, rows: usize) {
+        self.row_caches = (0..rows).map(|_| self.model.make_caches()).collect();
+    }
+
+    fn draft_rows(
+        &mut self,
+        rows: &[RowDraftInput<'_>],
+        block_size: usize,
+        sampler: &SamplingConfig,
+    ) -> Result<RowDrafts, DrafterError> {
+        Self::ensure_block_size(block_size)?;
+        let refuse = |reason: String| Err(DrafterError::DraftFailed { reason });
+        if !self.bound {
+            return refuse("Muse Glimmer assistant draft_rows called before bind".to_string());
+        }
+        if rows.is_empty() || !rows.windows(2).all(|pair| pair[0].row < pair[1].row) {
+            return refuse("Muse Glimmer assistant draft_rows needs ascending row ids".to_string());
+        }
+        if let Some(input) = rows.iter().find(|input| input.row >= self.row_caches.len()) {
+            return refuse(format!(
+                "Muse Glimmer assistant draft_rows got row {} of a {}-row window",
+                input.row,
+                self.row_caches.len()
+            ));
+        }
+        let block = block_input_rows(
+            rows.iter().map(|input| input.last_bonus),
+            self.model.config.mask_token_id,
+            block_size,
+        );
+        let hidden: Vec<&MlxArray> = rows.iter().map(|input| input.hidden).collect();
+        let mut caches: Vec<&mut Vec<MuseAssistantContextCache>> = self
+            .row_caches
+            .iter_mut()
+            .enumerate()
+            .filter(|(row, _)| rows.iter().any(|input| input.row == *row))
+            .map(|(_, caches)| caches)
+            .collect();
+        for (caches, input) in caches.iter_mut().zip(rows) {
+            for cache in caches.iter_mut() {
+                cache.skip(input.skipped as i32);
+            }
+        }
+        let logits = self.model.forward_rows(&block, &hidden, &mut caches);
+        let tokens = (0..rows.len() as i32)
+            .map(|r| {
+                let row = crate::utils::slice_axis(&logits, 0, r, r + 1);
+                sample_block_per_position_array(&row, block_size, sampler)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let refs: Vec<&MlxArray> = tokens.iter().map(|t| &**t).collect();
+        Ok(RowDrafts {
+            tokens: ffi::astype(&crate::concatenate_many(&refs, 0), crate::dtype::INT32),
+            finite: finite_row_flags(&logits),
+        })
     }
 
     fn sanitize(&mut self, weights: &mut WeightMap) -> Result<(), DrafterError> {

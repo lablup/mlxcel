@@ -442,6 +442,7 @@ impl Row {
             sampling: &self.sampling,
             token_history: &mut self.history,
             generated: &mut self.generated,
+            prompt_len: 0,
             eos: &self.eos,
             max_tokens: self.max_tokens,
             logprobs: &self.logprobs,
@@ -876,7 +877,7 @@ fn submit_then_finish_rows_is_one_pipelined_step() {
     let params = crate::sampling::FusedSampleParams::from_config(&rows[0].sampling);
     let biases: Vec<&crate::sampling::TokenBiasMap> =
         rows.iter().map(|r| &r.sampling.token_bias).collect();
-    let tokens = engine.submit(&batch, &params, &biases).unwrap();
+    let tokens = engine.submit(&batch, &params, &biases, &[]).unwrap();
     let host = tokens_to_host(&tokens).expect("test token readback must succeed");
     assert_eq!(host, vec![2, 7]);
     // The speculative appends are in place until the caller decides.
@@ -904,9 +905,15 @@ fn speculative_step_is_undone_by_unwind_appends() {
     };
     let params = crate::sampling::FusedSampleParams::from_config(&SamplingConfig::greedy());
     let bias = crate::sampling::TokenBiasMap::default();
-    engine.submit(&batch, &params, &[&bias, &bias]).unwrap();
-    engine.submit(&batch, &params, &[&bias, &bias]).unwrap();
-    engine.submit(&batch, &params, &[&bias, &bias]).unwrap();
+    engine
+        .submit(&batch, &params, &[&bias, &bias], &[])
+        .unwrap();
+    engine
+        .submit(&batch, &params, &[&bias, &bias], &[])
+        .unwrap();
+    engine
+        .submit(&batch, &params, &[&bias, &bias], &[])
+        .unwrap();
     assert_eq!(seq_len(&engine, a), 3);
     engine.unwind_appends(a, 2).unwrap();
     engine.unwind_appends(b, 1).unwrap();

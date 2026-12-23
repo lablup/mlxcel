@@ -199,6 +199,7 @@ pub(super) fn validate_rank_file(
 /// `vocab_size` from `config.json`: top level, else `text_config`.
 fn declared_vocab_size(model_path: &Path) -> Option<u64> {
     let content = std::fs::read_to_string(model_path.join("config.json")).ok()?;
+    let content = crate::models::sanitize_config_json(&content);
     let config: serde_json::Value = serde_json::from_str(&content).ok()?;
     config
         .get("vocab_size")

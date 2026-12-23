@@ -49,6 +49,12 @@ pub struct ModelArgs {
     pub rope_traditional: bool,
 
     #[serde(default)]
+    pub rope_scaling: Option<crate::models::rope_utils::RopeScalingSpec>,
+
+    #[serde(default = "default_max_position_embeddings")]
+    pub max_position_embeddings: usize,
+
+    #[serde(default)]
     pub quantization: Option<Quantization>,
 }
 
@@ -64,7 +70,21 @@ fn default_rope_theta() -> f32 {
     10000.0
 }
 
+fn default_max_position_embeddings() -> usize {
+    8192
+}
+
 impl ModelArgs {
+    pub fn rope_scaling_kind(&self) -> crate::models::rope_utils::RopeScalingKind {
+        crate::models::rope_utils::RopeScalingKind::resolve(
+            self.rope_scaling.as_ref(),
+            self.head_dim,
+            self.rope_theta,
+            Some(self.max_position_embeddings as f32),
+            &self.model_type,
+        )
+    }
+
     pub fn group_size(&self) -> i32 {
         self.quantization
             .as_ref()
@@ -137,9 +157,123 @@ pub struct Attention {
     pub head_dim: i32,
     pub scale: f32,
     pub rope_base: f32,
+    pub rope_traditional: bool,
+    pub rope: crate::models::rope_utils::RopeScalingKind,
 }
 
 impl Attention {
+    fn apply_rope(
+        &self,
+        q: &MlxArray,
+        k: &MlxArray,
+        offset: i32,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        let scale = self.rope.scale();
+        let mscale = self.rope.attn_scale();
+        let (q_scaled, k_scaled);
+        let (q, k): (&MlxArray, &MlxArray) = if mscale != 1.0 {
+            q_scaled = mlxcel_core::multiply_scalar(q, mscale);
+            k_scaled = mlxcel_core::multiply_scalar(k, mscale);
+            (&q_scaled, &k_scaled)
+        } else {
+            (q, k)
+        };
+        match self.rope.freqs() {
+            Some(freqs) => (
+                mlxcel_core::fast_rope_with_freqs(
+                    q,
+                    self.head_dim,
+                    self.rope_traditional,
+                    scale,
+                    offset,
+                    freqs,
+                ),
+                mlxcel_core::fast_rope_with_freqs(
+                    k,
+                    self.head_dim,
+                    self.rope_traditional,
+                    scale,
+                    offset,
+                    freqs,
+                ),
+            ),
+            None => (
+                mlxcel_core::fast_rope(
+                    q,
+                    self.head_dim,
+                    self.rope_traditional,
+                    self.rope_base,
+                    scale,
+                    offset,
+                ),
+                mlxcel_core::fast_rope(
+                    k,
+                    self.head_dim,
+                    self.rope_traditional,
+                    self.rope_base,
+                    scale,
+                    offset,
+                ),
+            ),
+        }
+    }
+
+    fn apply_rope_batched(
+        &self,
+        q: &MlxArray,
+        k: &MlxArray,
+        offsets: &[i32],
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        let scale = self.rope.scale();
+        let mscale = self.rope.attn_scale();
+        let (q_scaled, k_scaled);
+        let (q, k): (&MlxArray, &MlxArray) = if mscale != 1.0 {
+            q_scaled = mlxcel_core::multiply_scalar(q, mscale);
+            k_scaled = mlxcel_core::multiply_scalar(k, mscale);
+            (&q_scaled, &k_scaled)
+        } else {
+            (q, k)
+        };
+        match self.rope.freqs() {
+            Some(freqs) => (
+                mlxcel_core::fast_rope_batched_with_freqs(
+                    q,
+                    self.head_dim,
+                    self.rope_traditional,
+                    scale,
+                    offsets,
+                    freqs,
+                ),
+                mlxcel_core::fast_rope_batched_with_freqs(
+                    k,
+                    self.head_dim,
+                    self.rope_traditional,
+                    scale,
+                    offsets,
+                    freqs,
+                ),
+            ),
+            None => (
+                mlxcel_core::fast_rope_batched(
+                    q,
+                    self.head_dim,
+                    self.rope_traditional,
+                    self.rope_base,
+                    scale,
+                    offsets,
+                ),
+                mlxcel_core::fast_rope_batched(
+                    k,
+                    self.head_dim,
+                    self.rope_traditional,
+                    self.rope_base,
+                    scale,
+                    offsets,
+                ),
+            ),
+        }
+    }
+
     pub fn forward(
         &self,
         x: &MlxArray,
@@ -166,15 +300,7 @@ impl Attention {
         let offset = cache.offset;
 
         // Apply RoPE
-        let q = mlxcel_core::fast_rope(
-            &q,
-            self.head_dim,
-            false, // not traditional
-            self.rope_base,
-            1.0,
-            offset,
-        );
-        let k = mlxcel_core::fast_rope(&k, self.head_dim, false, self.rope_base, 1.0, offset);
+        let (q, k) = self.apply_rope(&q, &k, offset);
 
         // Update KV cache
         let (cache_k, cache_v) = cache.update_and_fetch(k, v);
@@ -232,7 +358,9 @@ impl Attention {
             num_kv_heads,
             head_dim,
             scale: 1.0 / (head_dim as f32).sqrt(),
-            rope_base: args.rope_theta,
+            rope_base: crate::models::rope_overrides::resolve_base(args.rope_theta),
+            rope_traditional: args.rope_traditional,
+            rope: args.rope_scaling_kind(),
         })
     }
 }
@@ -253,10 +381,7 @@ impl mlxcel_core::batched_decode::SplitAttention for Attention {
         k: &MlxArray,
         offsets: &[i32],
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
-        (
-            mlxcel_core::fast_rope_batched(q, self.head_dim, false, self.rope_base, 1.0, offsets),
-            mlxcel_core::fast_rope_batched(k, self.head_dim, false, self.rope_base, 1.0, offsets),
-        )
+        self.apply_rope_batched(q, k, offsets)
     }
 }
 
@@ -552,6 +677,7 @@ impl GemmaModel {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
@@ -662,8 +788,8 @@ impl LanguageModel for GemmaModel {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        // Gemma EOS token
-        vec![1, 107] // <eos>, <end_of_turn>
+        // The family stop table lives in the shared spec crate (#4190).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("gemma")
     }
 
     fn supports_maskless_padded_prefill(&self) -> bool {

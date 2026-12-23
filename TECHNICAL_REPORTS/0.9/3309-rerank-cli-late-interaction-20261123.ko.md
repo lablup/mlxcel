@@ -1,7 +1,9 @@
-# PR #3309: `mlxcel rerank`에서 multi-vector 임베더로 리랭킹
+# 기술 보고서: PR #3309 - `mlxcel rerank`에서 multi-vector 임베더로 리랭킹
 
-**날짜**: 2026-11-23
+**작성일**: 2026-11-23
 **상태**: PR 열림 (#3300 해결). 단위 테스트와 실제 체크포인트 테스트 통과. M3 Ultra에서 LFM2.5-ColBERT-350M과 병합된 colSmol-256M 모두 CLI 점수와 `/v1/rerank` 점수가 비트 단위로 일치
+**언어**: Rust, Python
+**위험도**: 낮음
 
 ## 요약
 

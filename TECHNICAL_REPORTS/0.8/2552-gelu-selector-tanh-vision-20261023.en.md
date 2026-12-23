@@ -1,7 +1,9 @@
-# PR #2552: Add an explicit GELU selector and use tanh where the checkpoint declares it
+# Technical Report: PR #2552 - Add an explicit GELU selector and use tanh where the checkpoint declares it
 
 **Date**: 2026-10-23
 **Status**: PR open; Refs #2423, which stays open (remaining families in #2548, the mlx-vlm prompt-length mismatch in #2547)
+**Languages**: Rust, C++, MLIR
+**Risk Level**: Low
 
 ## Executive Summary
 

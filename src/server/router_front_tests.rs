@@ -24,6 +24,7 @@
 //! usage chunk is sent at all (issue #398).
 
 use super::*;
+use crate::server::tool_calls::ReplyFilterConfig;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
@@ -2054,8 +2055,11 @@ async fn prompt_tokens_details_falls_back_to_the_router_flag_for_an_older_worker
 
 /// #2715: the router's non-stream chat reply goes through single node's
 /// no-tools shaping, so the SentencePiece leading space of `" Café"` is
-/// trimmed exactly as single node trims it. The streamed reply is not
-/// shaped on either side, so its concatenated content keeps the space.
+/// trimmed exactly as single node trims it. Since #4082 that shaping is the
+/// stream filter replayed over the reply, and the filter drops the
+/// whitespace in front of the first visible text with or without tools, so
+/// the streamed reply is trimmed the same way on the router and on single
+/// node.
 #[tokio::test]
 async fn router_non_stream_chat_content_is_shaped_like_single_node() {
     let (state, prefill) = router_with_fake_prefill(&[" Café"], None, true).await;
@@ -2088,7 +2092,17 @@ async fn router_non_stream_chat_content_is_shaped_like_single_node() {
         .iter()
         .filter_map(|c| c["choices"][0]["delta"]["content"].as_str())
         .collect();
-    assert_eq!(streamed, " Café");
+    assert_eq!(
+        streamed, "Café",
+        "the router stream drops the leading space"
+    );
+    // The single-node stream for the same reply, through the filter its
+    // route builds for a request without tools.
+    let mut single_node =
+        crate::server::tool_calls::ReplyFilterConfig::new(None, false).stream_filter();
+    let mut single_node_stream = single_node.feed(" Café").content.unwrap_or_default();
+    single_node_stream.push_str(single_node.flush().content.as_deref().unwrap_or(""));
+    assert_eq!(single_node_stream, streamed);
 
     prefill.shutdown().await.unwrap();
     state.transport.shutdown().await.unwrap();
@@ -2105,8 +2119,7 @@ fn shape_router_chat_reply_matches_the_single_node_shaping() {
         None,
         &[],
         true,
-        false,
-        false,
+        &ReplyFilterConfig::new(None, false),
         ReasoningFormat::DeepSeek,
     );
     assert_eq!(skipped.content, " Café");
@@ -2117,8 +2130,7 @@ fn shape_router_chat_reply_matches_the_single_node_shaping() {
         None,
         &[],
         false,
-        false,
-        false,
+        &ReplyFilterConfig::new(None, false),
         ReasoningFormat::DeepSeek,
     );
     assert_eq!(shaped.content, "Café");
@@ -2131,7 +2143,14 @@ fn shape_router_chat_reply_matches_the_single_node_shaping() {
         ReasoningFormat::DeepSeekLegacy,
     ] {
         assert_eq!(
-            shape_router_chat_reply(raw, None, &[], false, false, false, format),
+            shape_router_chat_reply(
+                raw,
+                None,
+                &[],
+                false,
+                &ReplyFilterConfig::new(None, false),
+                format
+            ),
             crate::server::routes::chat::shape_plain_chat_reply(raw, false, false, format),
             "{format:?}"
         );
@@ -2141,8 +2160,7 @@ fn shape_router_chat_reply_matches_the_single_node_shaping() {
         None,
         &[],
         false,
-        false,
-        false,
+        &ReplyFilterConfig::new(None, false),
         ReasoningFormat::DeepSeek,
     );
     assert_eq!(split.content, "4");

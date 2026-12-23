@@ -1,7 +1,6 @@
-# PR #4028 - Close the remaining exit-time cache-clear races on CUDA and ROCm
+# Technical Report: PR #4028 - Close the remaining exit-time cache-clear races on CUDA and ROCm
 
 **Date**: 2026-12-14
-**Reviewer**: -
 **Status**: Needs Follow-up (open PR at the time of writing; closes #3962; the ROCm change is unbuilt and unverified)
 **Languages**: Rust, C++ (CUDA and ROCm allocator overlays), Markdown
 **Risk Level**: Low (test-only Rust changes; allocator exit-path changes guarded by an atomic flag and a bounded lock)
@@ -86,7 +85,7 @@ No public API change. The new environment variable `MLXCEL_TEST_CLEAR_CACHE_HOLD
 
 ### 3.2 Wait for watchers in test providers only
 
-**Context:** The watcher must be joined for the test binary to exit cleanly, but blocking `Drop` in production could stall a server shutdown path.
+**Context:** The watcher must be joined for the test binary to exit without aborting, but blocking `Drop` in production could stall a server shutdown path.
 
 **Rationale:** A `#[cfg(test)]` flag keeps production drop non-blocking and puts the wait only where the leak was recorded. Hand-rolled providers that do not start a worker keep the default.
 
@@ -195,7 +194,7 @@ The hold test requires the child to run at least 5 s, so it cannot pass if the h
 Run on GB10 (CUDA, `--profile test-fast --features cuda`, under gpu-lock, `--test-threads=1`):
 
 - New `server::model_provider::drop_tests` (3): fail with the flag off, pass with it.
-- New `a_clear_that_does_not_finish_does_not_hold_exit`: with an untimed gate the child was still running at the 30 s deadline; with the timed gate it exits cleanly after the 5 s bound.
+- New `a_clear_that_does_not_finish_does_not_hold_exit`: with an untimed gate the child was still running at the 30 s deadline; with the timed gate it exits 0 after the 5 s bound.
 - `--lib prompt_cache` 436 passed, `--lib model_provider` 94 passed, `--lib memory` 194 passed, `--test cuda_clear_cache_at_exit` 2 passed. No "dropped before its worker-exit watcher" lines.
 - clippy `-D warnings` (lib and tests), `cargo fmt --check`, `rocm_overlay.py records`, env-var, used-by and cross-repo checks.
 

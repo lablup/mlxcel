@@ -1,5 +1,10 @@
 # Technical Report: PR #1268 - A supported read interface for the settled MTP verdict
 
+**Date**: 2026-08-21
+**Status**: Completed
+**Languages**: Rust
+**Risk Level**: Low
+
 ## Executive Summary
 
 `MtpPolicy` (issue #333) settles a per-pairing MTP verdict on the actual machine and persists it as a `PolicyHint` under `${MLXCEL_CACHE_DIR:-$HOME/.cache/mlxcel}/mtp-policy/<hash>.json`. That verdict is the only machine-specific answer to "does MTP help for this pairing here", and a host application wants to show it. There was no API, so Backend.AI GO (lablup/backend.ai-go#4441) shipped a reader that parses mlxcel's private cache files from another process.

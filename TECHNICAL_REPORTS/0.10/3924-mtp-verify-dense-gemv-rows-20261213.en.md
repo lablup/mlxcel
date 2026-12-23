@@ -1,7 +1,6 @@
-# PR #3924 - Batch dense projections in the MTP block verify
+# Technical Report: PR #3924 - Batch dense projections in the MTP block verify
 
 **Date**: 2026-12-13
-**Reviewer**: -
 **Status**: Needs Follow-up (open at the time of writing; closes #3912; measured on GB10 sm_121 only, `mlxcel-server --model-draft` not rerun)
 **Languages**: Rust, C++ (CUDA custom kernel through MLX `fast::cuda_kernel`), Python and shell (one CI check)
 **Risk Level**: Medium (a new CUDA kernel produces the logits of every Mellum and Nemotron-H block verify; the startup byte-identity probe still decides per checkpoint and `MLXCEL_GEMV_ROWS=0` restores the previous plan)

@@ -247,7 +247,7 @@ fn mtp_verify_argmax_matches_the_incremental_target_chain() {
     let sampler = mlxcel_core::generate::SamplingConfig::greedy();
     let logprobs = LogprobsConfig::default();
     let _ = adapter.prefill_and_seed(&prompt, &sampler, &prompt, &logprobs);
-    let verify = adapter.verify_forward(&verify_input, &sampler, &logprobs);
+    let verify = adapter.verify_forward(&verify_input, &sampler, &logprobs, 0);
 
     let classic = tiny_model();
     let _ = classic.make_caches();
@@ -281,7 +281,7 @@ fn mtp_partial_accept_restores_then_replays_kv_and_conv_state_exactly() {
     let sampler = mlxcel_core::generate::SamplingConfig::greedy();
     let logprobs = LogprobsConfig::default();
     let _ = adapter.prefill_and_seed(&prompt, &sampler, &prompt, &logprobs);
-    let verify = adapter.verify_forward(&verify_input, &sampler, &logprobs);
+    let verify = adapter.verify_forward(&verify_input, &sampler, &logprobs, 0);
     let finalized = adapter.verify_finalize(accepted, verify_input.len(), verify.captured);
     assert_eq!(finalized.kv_offset, prompt.len() + accepted + 1);
 
@@ -334,7 +334,7 @@ fn mtp_partial_accept_keeps_the_single_token_chain_state_on_metal() {
             let adapter =
                 crate::models::inkling_mtp_target::InklingMtpTargetAdapter::new(&model, None);
             let _ = adapter.prefill_and_seed(&prompt, &sampler, &prompt, &logprobs);
-            let verify = adapter.verify_forward(&verify_input, &sampler, &logprobs);
+            let verify = adapter.verify_forward(&verify_input, &sampler, &logprobs, 0);
             let finalized = adapter.verify_finalize(accepted, width, verify.captured);
             assert_eq!(finalized.kv_offset, prompt.len() + accepted + 1);
 
@@ -492,6 +492,26 @@ fn real_checkpoint_probe_fails_without_row_invariant_and_passes_with_it() {
             "width {width} with row_invariant, long prompts"
         );
     }
+}
+
+/// Off Metal the row-invariant kernel cannot run and a verify block is not
+/// the single-token chain (on CUDA the probe diverges at layer 0 or 1 at
+/// every width even with the products forced on), so a loaded model keeps
+/// the row kernel off whatever `MLXCEL_INKLING_ROW_INVARIANT` says, and
+/// prompt lookup and the every-width MTP claim stay refused.
+#[test]
+fn the_row_kernel_stays_off_where_the_kernel_is_unavailable() {
+    use mlxcel_core::speculative::prompt_lookup::prompt_lookup_unsupported_reason as reason;
+    if mlxcel_core::row_invariant::available() {
+        eprintln!("skipping: the row-invariant kernel is available here");
+        return;
+    }
+    let model = tiny_model();
+    assert!(!model.row_kernel_enabled());
+    assert!(!model.supports_speculative_verify_rewind());
+    assert!(reason(&model).is_some());
+    let adapter = crate::models::inkling_mtp_target::InklingMtpTargetAdapter::new(&model, None);
+    assert!(!adapter.exact_at_every_verify_width());
 }
 
 /// Issue #3422: prompt lookup takes Inkling only with the row kernel on.

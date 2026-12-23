@@ -1,11 +1,8 @@
 # Technical Report: PR #2047 - Enforce CORS origin policy on /v1/realtime upgrade
 
 **Date**: 2026-09-29
-
 **Status**: Implemented and validated with fake-engine tests; pending merge.
-
 **Languages**: Rust
-
 **Risk Level**: Low. The change is confined to the realtime route and one `CorsPolicy` method. The default `--cors-origins *` posture is unchanged.
 
 ## Executive Summary

@@ -1,4 +1,4 @@
-# PR #2684: Protect every cluster frame with per-connection AEAD
+# Technical Report: PR #2684 - Protect every cluster frame with per-connection AEAD
 
 **Date**: 2026-10-27
 **Status**: Validation complete; PR open as a draft (report written on the PR branch before merge)

@@ -1415,3 +1415,31 @@ fn a_gemma3_mlp_preserves_each_projection_global_scale() {
     }
     assert!(failed.is_empty(), "MLP global-scale mismatches: {failed:?}");
 }
+
+#[test]
+fn embedding_scale_matches_the_upstream_bf16_grid_values() {
+    use super::embedding_scale;
+    assert_eq!(embedding_scale(2560), 50.5);
+    assert_eq!(embedding_scale(3840), 62.0);
+    assert_eq!(embedding_scale(5376), 73.5);
+    // The value sits on the bf16 grid, so a BFLOAT16 round trip keeps its bits.
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    for hidden in [2560usize, 3840, 5376] {
+        let scale = embedding_scale(hidden);
+        assert_eq!(
+            scale.to_bits() & 0xffff,
+            0,
+            "embedding_scale({hidden}) is not bf16"
+        );
+        let x = mlxcel_core::from_slice_f32(&[scale], &[1]);
+        let bf = mlxcel_core::astype(&x, mlxcel_core::dtype::BFLOAT16);
+        let back = mlxcel_core::astype(&bf, mlxcel_core::dtype::FLOAT32);
+        mlxcel_core::eval(&back);
+        let round_tripped = mlxcel_core::utils::array_to_vec_f32(&back)[0];
+        assert_eq!(
+            round_tripped.to_bits(),
+            scale.to_bits(),
+            "embedding_scale({hidden}) changed across a BFLOAT16 round trip"
+        );
+    }
+}

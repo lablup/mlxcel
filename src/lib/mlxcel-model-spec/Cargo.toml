@@ -1,0 +1,21 @@
+# Backend-neutral, per-family model facts shared by the MLX path (mlxcel-core and
+# the root crate) and the OpenXLA backend (mlxcel-xla), issue #4203.
+#
+# A leaf on purpose: it depends on serde_json only, never on MLX or
+# mlxcel-core, so mlxcel-xla can read the same facts the MLX loaders use without
+# either side keeping a second copy, and `cargo test -p mlxcel-model-spec` runs
+# in seconds without building MLX C++.
+[package]
+name = "mlxcel-model-spec"
+version = "0.10.0-beta.2"
+edition = "2024"
+description = "Backend-neutral model facts shared by the mlxcel MLX and OpenXLA paths"
+repository = "https://github.com/lablup/mlxcel"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+serde_json = "1"

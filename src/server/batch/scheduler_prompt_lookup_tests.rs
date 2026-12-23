@@ -53,6 +53,36 @@ pub(super) fn cycle_llama() -> crate::models::Llama3Model {
     walk_llama(|t| (t + 1) % VOCAB)
 }
 
+/// A paged scheduler over [`cycle_llama`], for the role-loop tests (#4263).
+pub(crate) fn cycle_llama_scheduler_for_tests() -> BatchScheduler {
+    chunked_cycle_llama_scheduler_for_tests(512).0
+}
+
+/// [`cycle_llama_scheduler_for_tests`] with its prefill chunk size, and the
+/// counters that show how far a prefill has come.
+pub(crate) fn chunked_cycle_llama_scheduler_for_tests(
+    prefill_chunk_size: usize,
+) -> (BatchScheduler, Arc<BatchObservability>) {
+    let observability = Arc::new(BatchObservability::new());
+    let sched = BatchScheduler::with_config(
+        LoadedModel::Llama(cycle_llama()),
+        MlxcelTokenizer::stub_all_byte_fallback(),
+        Vec::new(),
+        mpsc::channel().1,
+        4,
+        8,
+        Arc::new(BatchMetrics::new()),
+        Arc::clone(&observability),
+        prefill_chunk_size,
+        false,
+        PreemptionPolicy::default(),
+        1,
+        DecodeStorageBackend::Paged,
+    );
+    install_thread_local_default_stream(sched.generation_stream.as_ref());
+    (sched, observability)
+}
+
 /// A dense Llama whose greedy continuation of token `t` is `next(t)`.
 fn walk_llama(next: impl Fn(usize) -> usize) -> crate::models::Llama3Model {
     let args: crate::models::llama3::ModelArgs = serde_json::from_value(serde_json::json!({
@@ -205,6 +235,7 @@ fn enqueue_with_sampling(
         structured: None,
         grammar: None,
         image_soft_tokens: None,
+        cache_salt_seed: None,
         video_num_frames: None,
         video_min_frames: None,
         pre_rendered_prompt_tokens: None,

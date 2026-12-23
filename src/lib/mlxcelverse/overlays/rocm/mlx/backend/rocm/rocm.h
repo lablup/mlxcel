@@ -127,6 +127,47 @@ struct HostShadowStats {
 
 MLX_API HostShadowStats host_shadow_stats();
 
+// Matmul handles of the hipBLASLt GEMM route (lablup/mlxcel#4117), counted
+// since process start over every device. Each handle is shared by up to 64
+// streams, the Stream-K flag regions a hipBLASLt handle has, and costs about
+// 34 MiB of device memory. `created` and `destroyed` count hipblasLtCreate and
+// hipblasLtDestroy calls on these handles (live = created - destroyed; the
+// device handle used for heuristic probes is not counted), `streams_assigned`
+// the seats handed out (one per stream, never reused), and `create_failures`
+// the GEMMs that fell back to the device handle because a create failed, and
+// `matmul_failures` the GEMMs whose hipblasLtMatmul failed even after its
+// retry (the dense matmul callers then rerun them on rocBLAS, so this is the
+// only trace of, for example, a handle out of flag regions). All zero without
+// ROCm.
+struct HipblasltHandleStats {
+  uint64_t created;
+  uint64_t destroyed;
+  uint64_t streams_assigned;
+  uint64_t create_failures;
+  uint64_t matmul_failures;
+  uint64_t streams_per_handle; // seats per handle in effect (64 unless overridden)
+};
+
+MLX_API HipblasltHandleStats hipblaslt_handle_stats();
+
+// Command encoders over every device (lablup/mlxcel#4256). Each owns one HIP
+// stream and one worker thread. `created - destroyed` are alive; `idle` of
+// those served a thread that has exited and are free for the next stream,
+// which `reused` counts. All zero without ROCm.
+struct EncoderStats {
+  uint64_t created;
+  uint64_t destroyed;
+  uint64_t reused;
+  uint64_t idle;
+};
+
+MLX_API EncoderStats encoder_stats();
+
+// Makes the calling thread the owner of a GPU stream MLX created for it
+// implicitly, so the stream's encoder is freed for reuse when the thread
+// exits. A no-op for a CPU stream and without ROCm.
+void adopt_thread_stream(Stream s);
+
 // Read-only host pointer to an evaluated array's bytes, the counterpart of
 // `array::data<T>()` for a caller that will not write. `data<T>()` cannot tell
 // a reader from a writer (its const overload casts to the non-const one), so

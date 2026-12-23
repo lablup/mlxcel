@@ -118,18 +118,69 @@ async fn text_beside_a_real_call_is_kept_on_every_route() {
     }
 }
 
-/// A stop string with an angle bracket drops the controls for a streamed
-/// request (`stream_controls`), so its delimiters keep text matching: the
-/// quoted call is parsed, as before #3933.
+/// A stop string with an angle bracket drops the controls for the request
+/// (`stream_controls`), so its delimiters keep text matching: the quoted
+/// call is parsed, as before #3933. The non-streamed reply follows the same
+/// rule, so both paths return the same call and body (#4084); main dropped
+/// the controls on the stream only.
 #[tokio::test]
-async fn an_angle_bracket_stop_string_keeps_text_matching_when_streamed() {
+async fn an_angle_bracket_stop_string_keeps_text_matching_on_both_paths() {
     let stops = ["</answer>"];
     for route in Route::ALL {
-        let label = format!("{route:?}");
-        let (reply, _) = reply(QUOTED_JSON, route, true, &stops).await;
-        let names: Vec<&str> = reply.calls.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, ["get_weather"], "{label}: {reply:?}");
-        assert_eq!(reply.calls[0].1, json!({"city": "Seoul"}), "{label}");
+        let mut bodies = Vec::new();
+        for stream in [true, false] {
+            let label = format!("{route:?} stream={stream}");
+            let (reply, _) = reply(QUOTED_JSON, route, stream, &stops).await;
+            let names: Vec<&str> = reply.calls.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(names, ["get_weather"], "{label}: {reply:?}");
+            assert_eq!(reply.calls[0].1, json!({"city": "Seoul"}), "{label}");
+            // Responses trims the non-streamed reasoning summary; that is
+            // not part of the content and call parity checked here.
+            bodies.push((reply.body, reply.reasoning.trim().to_string()));
+        }
+        assert_eq!(bodies[0], bodies[1], "{route:?}");
+    }
+}
+
+/// A Qwen4 reply that spells no marker at all still has provenance (#4084):
+/// no control token produced a call, so another family's grammar is text on
+/// every route, streamed or not. Main shaped such a non-streamed reply
+/// without provenance and returned the call.
+#[tokio::test]
+async fn a_reply_without_any_marker_keeps_other_grammars_as_text() {
+    for answer in [
+        r#"{"name": "get_weather", "arguments": {"city": "Seoul"}}"#,
+        r#"[TOOL_CALLS][{"name": "get_weather", "arguments": {"city": "Seoul"}}]"#,
+        r#"[TOOL_CALLS]get_weather[ARGS]{"city": "Seoul"}"#,
+    ] {
+        for route in Route::ALL {
+            for stream in [false, true] {
+                let label = format!("{route:?} stream={stream} answer={answer:?}");
+                let body = request_body(route, "weather?", Effort::Off, stream, 2048);
+                let state = super::scripted_answer_state(answer, &[]);
+                let raw = post(state, route.path(), &body).await;
+                let reply = normalize(route, stream, &raw);
+                assert!(reply.calls.is_empty(), "{label}: {:?}", reply.calls);
+                assert_eq!(reply.body, answer, "{label}");
+                assert_no_tool_finish(&raw, &label);
+            }
+        }
+    }
+}
+
+/// With real control ids the same reply shape still calls, on both paths.
+#[tokio::test]
+async fn a_reply_without_reasoning_still_parses_a_real_call() {
+    let answer = real_call(REAL_BODY);
+    for route in Route::ALL {
+        for stream in [false, true] {
+            let label = format!("{route:?} stream={stream}");
+            let body = request_body(route, "weather?", Effort::Off, stream, 2048);
+            let state = super::scripted_answer_state(&answer, &[]);
+            let reply = normalize(route, stream, &post(state, route.path(), &body).await);
+            let names: Vec<&str> = reply.calls.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(names, ["get_weather"], "{label}: {reply:?}");
+        }
     }
 }
 

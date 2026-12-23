@@ -199,6 +199,20 @@ fn muse_glimmer_startup_rejects_quantized_kv_modes() {
     );
 }
 
+/// `q4` is the one quantized mode the family stores (issue #4134): global
+/// layers in affine 4-bit, sliding layers FP16.
+#[test]
+fn muse_glimmer_startup_accepts_q4_kv_mode() {
+    // Reads `MLXCEL_BACKEND`; see the baseline test above.
+    let _env_guard = crate::test_support::env_lock::env_lock();
+    let model_dir = muse_model_dir();
+    let mut startup = startup_for(model_dir.path());
+    startup.kv_cache_mode = KVCacheMode::Q4;
+    if let Err(err) = validate_muse_glimmer_unsupported_startup(&startup) {
+        panic!("Muse Glimmer startup should accept --kv-cache-mode q4: {err}");
+    }
+}
+
 #[test]
 fn muse_glimmer_startup_rejects_parallel_and_distributed_modes() {
     assert_rejected(|startup| startup.tp_size = 2, "tensor-parallel");
@@ -245,10 +259,11 @@ fn muse_glimmer_startup_rejects_xla_backend_selection() {
 }
 
 /// A flat, text-only Muse Glimmer directory (no `vision_config`, #2384) loads
-/// as `ModelType::MuseGlimmer`, which has no DFlash target arm, so even the
-/// assistant drafter is refused at startup instead of being silently ignored.
+/// as `ModelType::MuseGlimmer`, which has a DFlash target arm since issue
+/// #4133, so its drafters are admitted like the VLM's; an unrelated drafter
+/// is still refused.
 #[test]
-fn text_only_muse_glimmer_refuses_a_drafter() {
+fn text_only_muse_glimmer_accepts_its_drafters() {
     let _env_guard = crate::test_support::env_lock::env_lock();
     let model_dir = match tempfile::tempdir() {
         Ok(dir) => dir,
@@ -266,9 +281,144 @@ fn text_only_muse_glimmer_refuses_a_drafter() {
     }
     let drafter = drafter_dir("muse_glimmer_assistant");
     startup.draft_model_path = Some(drafter.path().to_path_buf());
+    if let Err(err) = validate_muse_glimmer_unsupported_startup(&startup) {
+        panic!("text-only Muse Glimmer must accept its assistant drafter: {err}");
+    }
+    let other = drafter_dir("gemma4_assistant");
+    startup.draft_model_path = Some(other.path().to_path_buf());
     let err = match validate_muse_glimmer_unsupported_startup(&startup) {
-        Ok(()) => panic!("text-only Muse Glimmer must refuse a drafter"),
+        Ok(()) => panic!("text-only Muse Glimmer must refuse an unrelated drafter"),
         Err(err) => err.to_string(),
     };
-    assert!(err.contains("text-only Muse Glimmer"), "{err}");
+    assert!(err.contains("DFlash2DraftModel"), "{err}");
+}
+
+/// The Glimmer DFlash2 drafters (`DFlash2DraftModel`, model_type `qwen3`:
+/// z-lab/Muse-Glimmer-30B-DFlash2, the Glimmer 1.5 assistants) are admitted
+/// on both Muse paths (issue #4133), and only on the DFlash round loop.
+#[test]
+fn muse_glimmer_accepts_a_dflash2_drafter() {
+    let _env_guard = crate::test_support::env_lock::env_lock();
+    let drafter = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(err) => panic!("failed to create temp drafter dir: {err}"),
+    };
+    if let Err(err) = std::fs::write(
+        drafter.path().join("config.json"),
+        r#"{"architectures":["DFlash2DraftModel"],"model_type":"qwen3","dflash_config":{"block_size":16}}"#,
+    ) {
+        panic!("failed to write drafter config: {err}");
+    }
+    let vlm = muse_model_dir();
+    let text = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(err) => panic!("failed to create temp model dir: {err}"),
+    };
+    if let Err(err) = std::fs::write(
+        text.path().join("config.json"),
+        r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"},"quantization_config":{"quant_method":"fractional_q4","bits":4,"group_size":256}}"#,
+    ) {
+        panic!("failed to write Muse Glimmer config: {err}");
+    }
+    for model_dir in [vlm.path(), text.path()] {
+        let mut startup = startup_for(model_dir);
+        startup.draft_model_path = Some(drafter.path().to_path_buf());
+        if let Err(err) = validate_muse_glimmer_unsupported_startup(&startup) {
+            panic!("Muse Glimmer must accept a DFlash2 drafter: {err}");
+        }
+        startup.draft_kind = Some("mtp".to_string());
+        let err = match validate_muse_glimmer_unsupported_startup(&startup) {
+            Ok(()) => panic!("Muse Glimmer must refuse a DFlash2 drafter under --draft-kind mtp"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("DFlash round loop only"), "{err}");
+    }
+}
+
+/// The Glimmer 1.5 VLM (#4130) takes its DFlash2 assistant (issue #4133) but
+/// refuses the 1.0 assistant, which was trained against the 1.0 target, and
+/// draft knobs without a drafter.
+#[test]
+fn muse_glimmer_1_5_vlm_takes_only_its_dflash2_drafter() {
+    let _env_guard = crate::test_support::env_lock::env_lock();
+    let model = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(err) => panic!("failed to create temp model dir: {err}"),
+    };
+    if let Err(err) = std::fs::write(
+        model.path().join("config.json"),
+        r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"},"vision_config":{"model_type":"muse_glimmer_vision"},"quantization_config":{"quant_method":"fractional_q4","bits":4,"group_size":256}}"#,
+    ) {
+        panic!("failed to write Muse Glimmer config: {err}");
+    }
+    assert!(matches!(
+        crate::models::get_model_type(model.path()),
+        Ok(crate::models::ModelType::MuseGlimmerVLM)
+    ));
+    let assistant = drafter_dir("muse_glimmer_assistant");
+    let mut startup = startup_for(model.path());
+    startup.draft_model_path = Some(assistant.path().to_path_buf());
+    let err = match validate_muse_glimmer_unsupported_startup(&startup) {
+        Ok(()) => panic!("Glimmer 1.5 must refuse the 1.0 assistant"),
+        Err(err) => err.to_string(),
+    };
+    assert!(err.contains("Muse Glimmer 1.0"), "{err}");
+
+    let dflash2 = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(err) => panic!("failed to create temp drafter dir: {err}"),
+    };
+    if let Err(err) = std::fs::write(
+        dflash2.path().join("config.json"),
+        r#"{"architectures":["DFlash2DraftModel"],"model_type":"qwen3"}"#,
+    ) {
+        panic!("failed to write drafter config: {err}");
+    }
+    let mut paired = startup_for(model.path());
+    paired.draft_model_path = Some(dflash2.path().to_path_buf());
+    if let Err(err) = validate_muse_glimmer_unsupported_startup(&paired) {
+        panic!("Glimmer 1.5 must accept its DFlash2 assistant: {err}");
+    }
+
+    let mut knobs_only = startup_for(model.path());
+    knobs_only.draft_block_size = Some(4);
+    let err = match validate_muse_glimmer_unsupported_startup(&knobs_only) {
+        Ok(()) => panic!("Glimmer 1.5 must refuse draft knobs without a drafter"),
+        Err(err) => err.to_string(),
+    };
+    assert!(err.contains("only together with"), "{err}");
+
+    // 1.0 still accepts its assistant.
+    let v10 = muse_model_dir();
+    let mut accepted = startup_for(v10.path());
+    accepted.draft_model_path = Some(assistant.path().to_path_buf());
+    assert!(validate_muse_glimmer_unsupported_startup(&accepted).is_ok());
+}
+
+/// Glimmer 1.5 declares a video processor and advertises native video
+/// (issue #4131); 1.0 (above) keeps video off.
+#[test]
+fn muse_glimmer_1_5_advertises_native_video() {
+    let _env_guard = crate::test_support::env_lock::env_lock();
+    let model = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(err) => panic!("failed to create temp model dir: {err}"),
+    };
+    for (name, body) in [
+        (
+            "config.json",
+            r#"{"model_type":"muse_glimmer","vision_config":{"model_type":"muse_glimmer_vision"}}"#,
+        ),
+        (
+            "processor_config.json",
+            r#"{"video_processor":{"patch_size":14,"merge_size":2,"temporal_patch_size":2,"video_compression_ratio":4}}"#,
+        ),
+    ] {
+        if let Err(err) = std::fs::write(model.path().join(name), body) {
+            panic!("failed to write {name}: {err}");
+        }
+    }
+    let media = detect_model_media_support(model.path());
+    assert!(media.video_native && media.video());
+    assert!(!media.video_frames_fallback);
 }

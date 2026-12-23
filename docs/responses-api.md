@@ -1,9 +1,11 @@
 # OpenAI Responses API subset (`/v1/responses`)
 
-`mlxcel serve` and `mlxcel-server` expose a Phase-1 subset of OpenAI's
-Responses API. Basic `client.responses.create(...)` and streaming flows can be
-used with the OpenAI Python SDK when `base_url` points at the mlxcel server, but
-this is not a full implementation of every OpenAI Responses feature.
+`mlxcel serve` and `mlxcel-server` expose a substantial subset of OpenAI's
+Responses API — synchronous and streaming `client.responses.create(...)`,
+background jobs with replayable SSE streams, conversation compaction
+(`/v1/responses/compact` and automatic compaction), `input_items`/`input_tokens`,
+and a server-side MCP tool loop — when `base_url` points at the mlxcel server,
+though it is not a full implementation of every OpenAI Responses feature.
 
 Implementation source map:
 
@@ -32,19 +34,18 @@ Implementation source map:
 |--------|------|-------------|
 | POST | `/v1/responses` | Create a response: non-streaming, streaming, or as a background job (`background: true`, see [Background mode](#background-mode)). |
 | GET | `/v1/responses/{id}` | Retrieve a stored response, or poll a background response. |
+| GET | `/v1/responses/{id}/input_items` | List the stored inputs for this turn. Pass the returned `data` array back as `input`. The list has `has_more: false`; `first_id` and `last_id` are null when the corresponding items have no id. |
 | GET | `/v1/responses/{id}?stream=true&starting_after=N` | Replay and tail the events of a streamed background response after `sequence_number` `N` (all of them without `starting_after`); see [Streaming and resuming](#streaming-and-resuming). |
 | DELETE | `/v1/responses/{id}` | Delete a stored response. A background response that has not finished returns `400`; cancel it first. |
 | POST | `/v1/responses/{id}/cancel` | Cancel a background job or an in-flight foreground stream. A background job answers with its full final Response object (`status: "cancelled"`), the same object a following `GET` and a repeated cancel return; see [Background mode](#background-mode). A foreground stream answers with a minimal `{id, object, status: "cancelled"}` envelope and ends with `response.completed` whose `response.status` is `cancelled`; once stored, a repeated cancel returns the stored object. A response that already finished otherwise returns `400 invalid_request_error` and keeps its result. |
 | POST | `/v1/responses/compact` | Summarize older turns into a `compaction` item; see [Conversation compaction](#conversation-compaction). |
 | POST | `/v1/responses/input_tokens` | Count the prompt tokens a body would prefill; see `docs/llama-server-compat.md`. |
 
-Aliases without `/v1` are also mounted for the same implemented routes:
+The following aliases are also mounted without `/v1`:
 `/responses`, `/responses/{id}`, `/responses/{id}/cancel`,
 `/responses/compact`, and `/responses/input_tokens`.
 
-The following OpenAI-style surface is **not mounted** in this implementation:
-
-- `GET /v1/responses/{id}/input_items`
+The `input_items` route requires the `/v1` prefix. It returns 404 for an unknown response and 400 when storage is disabled. A `store: true` background response lists its inputs while it is `queued` or `in_progress`; a `store: false` one returns 404. The route always returns every item of the turn in stored order: the OpenAI list parameters `limit`, `order`, `after` and `include` are accepted but ignored.
 
 ## Quickstart
 
@@ -54,7 +55,7 @@ from openai import OpenAI
 client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="sk-local")
 
 resp = client.responses.create(
-    model="qwen3-0.6b-4bit",
+    model="gemma-4-E2B-it-qat-4bit",
     input="Reply with: hello",
     max_output_tokens=64,
 )
@@ -62,7 +63,7 @@ print(resp.status)
 print(resp.output_text)
 
 with client.responses.stream(
-    model="qwen3-0.6b-4bit",
+    model="gemma-4-E2B-it-qat-4bit",
     input="Count to 5.",
     max_output_tokens=64,
 ) as stream:
@@ -79,7 +80,7 @@ with client.responses.stream(
 | `model` | required | Must match the loaded model alias/path accepted by the server. |
 | `input` | supported | String or typed input item array. |
 | `instructions` | supported | Prepended as a system-style message; not inherited through `previous_response_id`. |
-| `tools` | function, `mcp` opt-in | `{"type":"function", ...}` is always accepted. `{"type":"mcp", ...}` is accepted when the server runs with `--mcp-tools`; see [MCP tools](#mcp-tools-server-side-tool-loop). |
+| `tools` | function, namespace, `mcp` opt-in | `{"type":"function", ...}` is always accepted. `{"type":"mcp", ...}` is accepted when the server runs with `--mcp-tools`; see [MCP tools](#mcp-tools-server-side-tool-loop). |
 | `tool_choice` | supported | `auto`, `none`, `required`, or a named function. `required` and the named form are enforced, not just accepted; see [Tool choice enforcement](#tool-choice-enforcement). |
 | `parallel_tool_calls` | accepted | Forwarded to existing tool-call handling. |
 | `text.format` | supported subset | `text` and `json_schema` shapes are handled through existing structured-output code. |
@@ -93,11 +94,19 @@ with client.responses.stream(
 | `temperature`, `top_p`, `top_logprobs` | supported subset | Mapped to chat-completions sampling fields. |
 | `metadata` | supported | Maximum 16 entries. |
 | `prompt_cache_key` | accepted | Forwarded to prompt-cache plumbing. |
+| `cache_salt` | supported | Partitions prompt-prefix reuse by tenant; see [Tenant isolation with `cache_salt`](server-features.md#tenant-isolation-with-cache_salt). Never echoed in the response object. |
 | `user`, `safety_identifier` | accepted | `user` is used when both are present; `safety_identifier` is used as a fallback. |
 | `background` | supported | `true` returns a `queued` response at once and runs the generation as a job; see [Background mode](#background-mode). With `stream: true` the events are streamed and can be resumed. |
 | `truncation` | only `disabled` | Other values, including `auto`, return 400. |
 | `service_tier` | accepted | Echoed/ignored; no scheduling tier is implemented. |
 | `context_management` | supported subset | `[{"type":"compaction","compact_threshold":N}]` enables automatic compaction; see [Automatic compaction](#automatic-compaction). `[]` or `null` disables it. |
+
+A namespace groups client functions. For example,
+`{"type":"namespace","name":"ns","tools":[{"type":"function","name":"a"}]}`
+exposes `ns__a` to the model. The returned function call has `name: "a"` and
+`namespace: "ns"`, even at the output limit. Preserve both when replaying it.
+A non-array `tools` value or two different origins for the same flattened
+name yield a 400 error.
 
 ## Input items
 
@@ -183,6 +192,16 @@ surface, not as proof that every echoed field changes runtime behavior.
 
 mlxcel adds a small number of non-OpenAI fields to its response bodies. Each is optional and omitted (`skip_serializing_if`) unless the loaded model produces it. The convention started with `reasoning_content` on Chat Completions (mirroring vLLM), which now also carries an identical `reasoning` alias by default for OpenRouter-style clients. The alias is limited to Chat Completions and can be disabled with `--reasoning-alias-field none` or `MLXCEL_REASONING_ALIAS_FIELD=none`; Responses API reasoning continues to use its native `response.reasoning_text.delta` events and is unchanged. The extension convention also covers:
 
+- A generated Response reports `timings` with prompt, cached and generated
+  token counts, durations, rates and MLX `peak_memory` in decimal GB.
+  `peak_memory` is the process-wide MLX high-water mark since the server
+  started (model load and concurrent requests included), not a
+  per-response figure. Draft
+  counters appear only when a drafter ran. The stored response preserves
+  the block, and `response.completed` also carries it at the event level.
+  Queued and initial objects have no timings. The server does not report
+  single-generation timings for the server-side MCP tool loop or for
+  compaction responses.
 - `choices[0].message.florence2_result` on non-streaming
   `POST /v1/chat/completions` (issue #1073): the structured form of a
   Florence-2 task answer, present only when the loaded model is Florence-2.
@@ -223,7 +242,7 @@ Reasoning streams as `response.reasoning_text.delta` events inside a `reasoning`
 
 Harmony (GPT-OSS) replies surface their `analysis` channel as the same `reasoning` output item, with or without tool calls, and `usage.output_tokens_details.reasoning_tokens` is the token count of that reasoning text, identical for streaming and non-streaming requests. Multiple analysis or `<think>` segments are accumulated through the same streaming filter in both response modes, without parser-added separators or dropped later segments. It is 0 when the reply has no reasoning.
 
-On a request that declares `tools`, a non-streamed reply splits its reasoning with the same bare-call rules as the stream (#4044): a `<think>...</think>` block inside a bare `<function=` or `<invoke name=` call that owns the reply stays in the call's arguments and is not a `reasoning` item, and on a request whose prompt did not prime an open thinking block a lone `</think>` inside a call's arguments is argument text. A request without `tools` uses the same primed-state rule for its close marker (#4067). A bare block the stream suppresses as a call but the parse rejects, such as an undeclared `<function=nope>` before a lone `</think>`, is not a `reasoning` item either (#4072).
+On a request that declares `tools`, a non-streamed reply splits its reasoning with the same bare-call rules as the stream (#4044): a `<think>...</think>` block inside a bare `<function=` or `<invoke name=` call that owns the reply stays in the call's arguments and is not a `reasoning` item, and on a request whose prompt did not prime an open thinking block a lone `</think>` inside a call's arguments is argument text. A request without `tools` uses the same primed-state rule for its close marker (#4067). A bare block the stream suppresses as a call but the parse rejects, such as an undeclared `<function=nope>` before a lone `</think>`, is not a `reasoning` item either (#4072). A `<tool_call>` wrapping a `<function=` block with no `</function>` ends at its `</tool_call>`, so the text after it is part of the output text on both paths, and with `tools` declared the stream drops whitespace in front of the first output text as the non-streamed reply trims it (#4078). A literal `</tool_call>` spelled inside the arguments of a `<tool_call>`-wrapped call (Functionary or Qwen3-Coder body) ends the block on the final parse, as it already did on the stream and for Hermes JSON calls, so such a call is cut where it used to parse (Qwen4 is unaffected, its spelled markers are masked before the parse). Since #4082 the non-streamed output text is the stream's filter run over the whole reply, so it matches the concatenated `response.output_text.delta` events; on a request without `tools` the stream now drops the whitespace in front of the first output text too, as the non-streamed reply trims it. The one exception is an unprimed reply with a lone `</think>` and no call block, whose non-streamed text starts after the close.
 
 Function calls stream while they are generated for the formats `/v1/chat/completions` streams incrementally (Hermes / Qwen JSON, Mistral `[ARGS]` and JSON list, Llama 3 JSON, Granite `<|tool_call|>` lists, Qwen3-Coder XML, DeepSeek-V4 DSML; see `docs/server-features.md`). Once a call's name is complete, any open reasoning or message item is closed and a `function_call` item is added with `status: "in_progress"` and empty `arguments`; `response.function_call_arguments.delta` events then carry the argument fragments. After generation, `response.function_call_arguments.done` and `response.output_item.done` carry the authoritative parsed arguments, and the call keeps its streamed `call_id` in the completed response. For a streamed request that parses tool calls, `response.completed` (and the copy stored for `previous_response_id`) is built from the items the stream sent: same item ids and `output_index` order, each message segment as its own `message` item (prose before and after a call are two items), function calls with their streamed `fc_` id, `call_id` and parsed arguments, and `output_text` as the concatenation of the message segments. If the streamer panics on a fragment, it is contained and the remaining arguments arrive from the final parse. Non-streaming responses are unchanged. A turn cut off at the output limit has status `incomplete`, and a JSON-family call it ended inside is listed with the arguments the stream sent, which may not be valid JSON; the MCP tool loop does not run such a call. For Hermes, Granite, Mistral and Llama 3, object `arguments` are the model's raw JSON text, not a re-serialization. A streamed call that the final parse does not confirm is logged at `warn` with the response id and closed as `incomplete`; the parsed calls are then emitted as separate items. Other formats emit each call as one `output_item.added`, one argument delta, `.done`, and `output_item.done` after generation, as before.
 
@@ -318,7 +337,7 @@ A response, running or stored, lives in the memory of the one process and the on
 
 Because the limits are per loaded model, the router can retain up to `--models-max` times the single-server amount: `--models-max` x (`--responses-store-max-bytes` + `--responses-background-max-jobs` x `--responses-background-event-log-bytes`). With the defaults (4 models, 256 MiB store, 64 jobs, 4 MiB event log) that is 4 x (256 MiB + 256 MiB) = 2 GiB in the worst case, and up to 4 x 64 = 256 background generation threads. `--models-max 0` (unlimited) removes the model-count factor, so lower the per-store flags when you run an unbounded pool.
 
-- `GET` and `DELETE /v1/responses/{id}` and `POST /v1/responses/{id}/cancel` (and the `/responses/...` aliases) need no `model`: the router asks each loaded model's store whether it knows the id and forwards the request to the one that does. This covers every form of retrieve, including `?stream=true` and `starting_after`, and it covers stored foreground responses and a foreground stream being cancelled as well as background jobs. The OpenAI SDK calls `client.responses.retrieve(id)`, `.cancel(id)` and `.delete(id)` therefore work unchanged.
+- `GET` and `DELETE /v1/responses/{id}`, `GET /v1/responses/{id}/input_items` and `POST /v1/responses/{id}/cancel` (and the `/responses/...` aliases) need no `model`: the router asks each loaded model's store whether it knows the id and forwards the request to the one that does. This covers every form of retrieve, including `?stream=true` and `starting_after`, and it covers stored foreground responses and a foreground stream being cancelled as well as background jobs. The OpenAI SDK calls `client.responses.retrieve(id)`, `.cancel(id)`, `.delete(id)` and `.input_items.list(id)` therefore work unchanged.
 - The lookup is in-process and read-only: it does not refresh a stored response's LRU position, does not load a model, and touches at most the loaded models, which `--models-max` bounds. Ids are random, so two models holding the same id is not expected; if it happens the first model in name order answers.
 - An id no loaded model knows returns `404` with `error.type: "not_found"`, the same body the single-model server returns, instead of the router's `model name is missing from the request` 400.
 - `?model=<name>` still works and skips the lookup: the named model answers, with `404` if it does not hold the id. On the cancel route the router accepts `?model=` in the query as well as `model` in a JSON body.
@@ -620,7 +639,18 @@ split proceeds unchanged if it still fits. A latest turn that fills the
 window or a handoff that fails to reduce the prompt produces an HTTP error
 before the stream opens. Chat Completions reports `context_length_exceeded`
 for an unfit context. Messages reports an Anthropic `invalid_request_error`
-for the same condition.
+for the same condition. A summary request that does not fit names its figures:
+`the summary request needs N prompt tokens plus M output tokens, above the
+W-token context window; original context preserved`. A summary prompt with media
+is counted after the worker expands it when the scheduler can check expanded
+prompts; otherwise the prompt is counted before the summary runs, and the
+message is the same.
+
+To check these routes against a running server, start one with a small window and
+run `./scripts/server_compaction_smoke.sh --port 8080` (add `--ctx-size 2048` when
+`/props` does not report the window). It sends a history of about 1.5 times the
+window to both routes, JSON and streaming, and expects a reply; it then repeats
+the requests with `"context_management": []` and expects the route's normal 400.
 
 The compacted prompt belongs to that request. Every later request supplies
 its own messages. JSON and SSE carry the normal assistant reply and its

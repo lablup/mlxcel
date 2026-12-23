@@ -48,14 +48,27 @@
 //! is missing ends its scan, because no later one could close either, so a
 //! run of unclosed openers is not searched to the end once per opener.
 //!
+//! DeepSeek-V3.2 (`server::deepseek_v32_chat`, #4123) teaches the same invoke
+//! and parameter grammar inside a `<｜DSML｜function_calls>` block. The two
+//! block spellings are the entries of [`DSML_BLOCKS`]: either opens a block,
+//! and a block ends only at the close of its own spelling.
+//!
 //! Used by: tool_calls::parser, tool_calls::incremental (the header matcher).
 
 use serde_json::{Map, Value};
 
-use super::types::{ParsedToolCall, ToolCallFormat, ToolCallParseResult};
+use super::types::{ParsedToolCall, ToolCallFormat, ToolCallParseResult, content_is_read};
 
 pub(super) const DSML_BLOCK_OPEN: &str = "<｜DSML｜tool_calls>";
 pub(super) const DSML_BLOCK_CLOSE: &str = "</｜DSML｜tool_calls>";
+/// DeepSeek-V3.2's outer block (`deepseek_v32_chat`, #4123).
+pub(super) const DSML_V32_BLOCK_OPEN: &str = "<｜DSML｜function_calls>";
+pub(super) const DSML_V32_BLOCK_CLOSE: &str = "</｜DSML｜function_calls>";
+/// Every `(open, close)` block spelling, V4 first.
+pub(super) const DSML_BLOCKS: [(&str, &str); 2] = [
+    (DSML_BLOCK_OPEN, DSML_BLOCK_CLOSE),
+    (DSML_V32_BLOCK_OPEN, DSML_V32_BLOCK_CLOSE),
+];
 pub(super) const DSML_INVOKE_OPEN: &str = "<｜DSML｜invoke";
 pub(super) const DSML_INVOKE_CLOSE: &str = "</｜DSML｜invoke>";
 pub(super) const DSML_PARAM_OPEN: &str = "<｜DSML｜parameter";
@@ -70,25 +83,32 @@ pub(super) const DSML_MAX_ARGUMENT_BYTES: usize = 64 * 1024;
 
 /// Parse DeepSeek-V4 DSML tool calls.
 ///
-/// `content` is the text outside every `<｜DSML｜tool_calls>` block, trimmed.
-/// A block with no closing `</｜DSML｜tool_calls>` runs to the end of the
-/// output and still yields its complete invokes. Returns `None` when there is
-/// no DSML opener, or when the blocks contain no invoke opener.
+/// `content` is the text outside every DSML block (either spelling of
+/// [`DSML_BLOCKS`]), trimmed. A block with no close of its own spelling runs
+/// to the end of the output and still yields its complete invokes. Returns
+/// `None` when there is no DSML opener, or when the blocks contain no invoke
+/// opener.
 pub fn try_deepseek_v4(text: &str) -> Option<ToolCallParseResult> {
-    let first = capped_prefix(text, DSML_MAX_INPUT_BYTES).find(DSML_BLOCK_OPEN)?;
+    let (first, _) = find_block_open(capped_prefix(text, DSML_MAX_INPUT_BYTES))?;
     let mut calls = Vec::new();
     let mut errors = Vec::new();
-    let mut content = String::with_capacity(text.len().min(4096));
-    content.push_str(&text[..first]);
+    let keep_content = content_is_read();
+    let mut content = String::new();
+    if keep_content {
+        content.reserve(text.len().min(4096));
+        content.push_str(&text[..first]);
+    }
 
     let mut remaining = &text[first..];
-    while let Some(start) = remaining.find(DSML_BLOCK_OPEN) {
-        content.push_str(&remaining[..start]);
-        let body_start = start + DSML_BLOCK_OPEN.len();
-        let (body, next) = match remaining[body_start..].find(DSML_BLOCK_CLOSE) {
+    while let Some((start, (open, close))) = find_block_open(remaining) {
+        if keep_content {
+            content.push_str(&remaining[..start]);
+        }
+        let body_start = start + open.len();
+        let (body, next) = match remaining[body_start..].find(close) {
             Some(end) => (
                 &remaining[body_start..body_start + end],
-                body_start + end + DSML_BLOCK_CLOSE.len(),
+                body_start + end + close.len(),
             ),
             None => (&remaining[body_start..], remaining.len()),
         };
@@ -101,15 +121,19 @@ pub fn try_deepseek_v4(text: &str) -> Option<ToolCallParseResult> {
         }
         remaining = &remaining[next..];
     }
-    content.push_str(remaining);
+    if keep_content {
+        content.push_str(remaining);
+    }
 
     if calls.is_empty() && errors.is_empty() {
         return None;
     }
     // A stray block close outside every block is a delimiter the stream
-    // filter drops, and `clean_content_markers` drops it on the no-call path.
-    if content.contains(DSML_BLOCK_CLOSE) {
-        content = content.replace(DSML_BLOCK_CLOSE, "");
+    // filter drops, and the non-streamed content is that filter's replay.
+    for (_, close) in DSML_BLOCKS {
+        if content.contains(close) {
+            content = content.replace(close, "");
+        }
     }
     Some(ToolCallParseResult {
         format: Some(ToolCallFormat::DeepSeekV4),
@@ -117,6 +141,20 @@ pub fn try_deepseek_v4(text: &str) -> Option<ToolCallParseResult> {
         errors,
         content: content.trim().to_string(),
         reasoning_content: None,
+    })
+}
+
+/// The earliest DSML block opener of either spelling and its block pair.
+///
+/// Both openers start with `<｜DSML｜`, so each occurrence of that prefix is
+/// checked once against the two spellings: one pass, linear in `text`.
+pub(super) fn find_block_open(text: &str) -> Option<(usize, (&'static str, &'static str))> {
+    const PREFIX: &str = "<｜DSML｜";
+    text.match_indices(PREFIX).find_map(|(at, _)| {
+        DSML_BLOCKS
+            .iter()
+            .find(|(open, _)| text[at..].starts_with(open))
+            .map(|&pair| (at, pair))
     })
 }
 
@@ -343,3 +381,7 @@ pub(super) fn capped_prefix(text: &str, max_bytes: usize) -> &str {
 #[cfg(test)]
 #[path = "deepseek_v4_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "deepseek_v32_dsml_tests.rs"]
+mod v32_tests;

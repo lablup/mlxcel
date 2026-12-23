@@ -17,10 +17,17 @@
 //! Tries each known format in sequence. If tools were requested and the
 //! output matches a known pattern, structured tool calls are extracted.
 //!
+//! The parser owns the calls (and the reasoning of the families that carry
+//! it inline: Harmony, Muse). The `content` it returns is not built here: it
+//! is the stream filter replayed over the reply
+//! ([`super::reply_content::final_reply`], #4082), so a non-streamed reply
+//! shows the content a streamed one does.
+//!
 //! Used by: routes/chat, tool_calls::mod
 
+use super::reply_content::{ReplyFilterConfig, ReplyWalk, final_reply};
 use super::thinking::{self, SeamScope, without_seams};
-use super::types::{ToolCallFormat, ToolCallParseResult};
+use super::types::{ToolCallFormat, ToolCallParseResult, UnreadContent};
 use super::{atem, deepseek_v4, formats, function_tags, granite_native, inkling, wrapper_tags};
 use crate::server::types::request::Tool;
 
@@ -84,213 +91,6 @@ fn strip_thinking(text: &str) -> String {
     thinking::strip_thinking_with(text, None, true, thinking::BareSpans::default())
 }
 
-/// Remove model-specific structural markers from content text.
-///
-/// Called when tool-call parsing was attempted but no tool calls were found,
-/// or when cleaning content extracted alongside tool calls.  Strips markers
-/// that would otherwise leak into the response content.
-///
-/// Note that matched `<|channel>...<channel|>` blocks are removed earlier
-/// by [`strip_thinking`]; this function only cleans *stray* markers (e.g.
-/// a dangling `<channel|>` the model emits without a matching open tag,
-/// which happens with Gemma 4 non-thinking mode).
-///
-/// Used by: tool_calls::parser
-pub(super) fn clean_content_markers(text: &str) -> String {
-    let text = atem::strip_atem_markup(text);
-    // Only a structural `<tool_call>` block is call syntax in a Qwen4 reply
-    // with tool-call provenance (#3933), and spelled ones are masked. Other
-    // families' call blocks there are text the model wrote, which the stream
-    // filter delivers as content too, so they are kept.
-    let text = if crate::server::qwen4_output_markers::has_qwen4_tool_call_provenance() {
-        strip_hermes_tool_blocks(&text)
-    } else {
-        strip_tool_blocks(&text)
-            .replace("<|tool_call>", "")
-            .replace("<tool_call|>", "")
-    };
-    without_seams(&text)
-        .replace("<turn|>", "")
-        .replace("<|turn>", "")
-        .replace("<|think|>", "")
-        .replace("<channel|>", "")
-        .replace("<|channel>", "")
-        .replace("<|message_model|>", "")
-        .replace("<|content_text|>", "")
-        .replace("<|end_message|>", "")
-        // Kimi K3: a stray `response` tag when the model closed the channel
-        // without opening it, or opened it without closing, and the outer
-        // per-turn `message` close, which the model always emits (#1743
-        // security review: it is in no strip table upstream of this one and
-        // was reaching `message.content` verbatim).
-        .replace("<|open|>response<|sep|>", "")
-        .replace("<|close|>response<|sep|>", "")
-        .replace("<|close|>message<|sep|>", "")
-        // Answer wrappers (#2394): Aya Vision `<|START_RESPONSE|>` /
-        // `<|END_RESPONSE|>`, GLM-4.xV `<|begin_of_box|>` / `<|end_of_box|>`.
-        // Mirrors the `Strip` rows in the streaming `CHAT_DELIMITERS`.
-        .replace("<|START_RESPONSE|>", "")
-        .replace("<|END_RESPONSE|>", "")
-        .replace("<|begin_of_box|>", "")
-        .replace("<|end_of_box|>", "")
-        .replace("<|eom|>", "")
-        .replace("<|eot|>", "")
-        .trim()
-        .to_string()
-}
-
-/// Drop every family's tool-call block that did not become a call, as the
-/// streaming filter suppresses it (see [`clean_content_markers`]).
-fn strip_tool_blocks(text: &str) -> String {
-    // Kimi K3: a leftover tool-call block, contents included, reaches this
-    // pass on the no-tools request path (`should_parse_tool_calls` is false,
-    // so `try_kimi_k3` never runs) or when the claim predicate in
-    // `formats::try_kimi_k3` declined. Dropped whole so it agrees with what
-    // the streaming `CHAT_DELIMITERS` table suppresses for the same markers
-    // (#1743 security review).
-    let text = formats::strip_kimi_k3_tools_block(text);
-    // Hermes: a `<tool_call>` block that reached this pass was not parsed into
-    // a call (no-tools request, unknown function, malformed or unclosed JSON).
-    // The streaming filter suppresses it in every one of those cases, so the
-    // non-streamed content drops it too instead of echoing call syntax (#2394,
-    // the #1743 rule).
-    // MiniMax M3: a namespaced block `try_minimax_m3` did not turn into a call
-    // (no-tools request, unknown function). Dropped before the Hermes pass,
-    // which would otherwise keep the `]<]minimax[>[` token in front of the
-    // embedded `<tool_call>` as content (#2464).
-    let text = strip_blocks(&text, MINIMAX_M3_TOOL_OPEN, MINIMAX_M3_TOOL_CLOSE);
-    // DeepSeek-V4 DSML (#3205): a `<｜DSML｜tool_calls>` block that did not
-    // become a call (no-tools request, undeclared tool, malformed or
-    // unterminated invoke) is dropped whole, contents included, for the same
-    // reason as the Hermes block below. The streaming `CHAT_DELIMITERS` table
-    // suppresses the same block.
-    let text = strip_blocks(
-        &text,
-        deepseek_v4::DSML_BLOCK_OPEN,
-        deepseek_v4::DSML_BLOCK_CLOSE,
-    );
-    // Hermes and MiniMax M2 blocks in one pass: each runs to its own close,
-    // as the stream filter ends it (#3973).
-    let text = strip_block_pairs(
-        &text,
-        &[
-            (
-                wrapper_tags::MINIMAX_BLOCK_OPEN,
-                wrapper_tags::MINIMAX_BLOCK_CLOSE,
-            ),
-            ("<tool_call>", "</tool_call>"),
-        ],
-    );
-    // Llama 3.x: a `<|python_tag|>` call `try_llama3` did not parse (no-tools
-    // request, unknown function, malformed JSON), dropped for the same reason
-    // as the Hermes block above (#2470).
-    let text = strip_python_tag_blocks(&text);
-    // Granite 3.x: a `<|tool_call|>` list that did not become a call, through
-    // the end of its JSON value, as the stream filter suppresses it (#4018).
-    let text = granite_native::strip_regions(&text);
-    // Inkling: an invoke message that did not become a call (no-tools
-    // request, unknown function, malformed body) is dropped whole, as the
-    // streaming filter suppresses it.
-    inkling::strip_invoke_messages(&text)
-}
-
-/// Strip GLM-4.1V-Thinking's `<answer>` / `</answer>` wrapper from cleaned
-/// content (#2394), the non-streamed counterpart of
-/// [`StreamFilter::with_answer_wrapper`](super::stream_filter::StreamFilter::with_answer_wrapper).
-///
-/// Not part of [`clean_structural_tokens`]: for every other model the tags are
-/// ordinary text a prompt may ask for, so callers apply this only when
-/// [`super::answer_wrapper_enabled`] holds for the loaded tokenizer.
-#[must_use]
-pub fn strip_answer_wrapper(content: &str) -> String {
-    let markers = super::stream_filter::ANSWER_WRAPPER;
-    if !markers.iter().any(|marker| content.contains(marker)) {
-        return content.to_string();
-    }
-    let mut out = content.to_string();
-    for marker in markers {
-        out = out.replace(marker, "");
-    }
-    out.trim().to_string()
-}
-
-/// MiniMax M3's namespaced tool-call block tags; the streaming
-/// `CHAT_DELIMITERS` table carries the same two rows.
-const MINIMAX_M3_TOOL_OPEN: &str = "]<]minimax[>[<tool_call>";
-const MINIMAX_M3_TOOL_CLOSE: &str = "]<]minimax[>[</tool_call>";
-
-/// Drop every `open...close` block, and an unclosed one through the end of the
-/// text, plus any stray `close`.
-fn strip_blocks(text: &str, open: &str, close: &str) -> String {
-    if !text.contains(open) && !text.contains(close) {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find(open) {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + open.len()..];
-        rest = match after.find(close) {
-            Some(end) => &after[end + close.len()..],
-            None => "",
-        };
-    }
-    out.push_str(rest);
-    out.replace(close, "")
-}
-
-/// Drop every `open...close` block of `pairs`, each through its own close
-/// (or the end of the text when unclosed), plus any stray close, in one pass
-/// over the `<` bytes.
-fn strip_block_pairs(text: &str, pairs: &[(&str, &str)]) -> String {
-    if !pairs
-        .iter()
-        .any(|(open, close)| text.contains(open) || text.contains(close))
-    {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut from = 0;
-    let mut at = 0;
-    while let Some(rel) = text[at..].find('<') {
-        let pos = at + rel;
-        let rest = &text[pos..];
-        if let Some((open, close)) = pairs.iter().find(|(open, _)| rest.starts_with(open)) {
-            out.push_str(&text[from..pos]);
-            let body = pos + open.len();
-            match text[body..].find(close) {
-                Some(end) => {
-                    at = body + end + close.len();
-                    from = at;
-                }
-                None => return out,
-            }
-            continue;
-        }
-        if let Some((_, close)) = pairs.iter().find(|(_, close)| rest.starts_with(close)) {
-            out.push_str(&text[from..pos]);
-            at = pos + close.len();
-            from = at;
-            continue;
-        }
-        at = pos + 1;
-    }
-    out.push_str(&text[from..]);
-    out
-}
-
-/// Drop every Hermes `<tool_call>...</tool_call>` block, and an unclosed one
-/// through the end of the text, plus any stray close tag.
-fn strip_hermes_tool_blocks(text: &str) -> String {
-    strip_blocks(text, "<tool_call>", "</tool_call>")
-}
-
-/// Drop every Llama 3.x `<|python_tag|>` call through its `<|eom_id|>` close,
-/// or through the end of the text when unclosed, plus any stray close.
-fn strip_python_tag_blocks(text: &str) -> String {
-    strip_blocks(text, "<|python_tag|>", "<|eom_id|>")
-}
-
 /// Strip all known structural tokens (thinking blocks and stray turn/think
 /// markers) from a raw model output.
 ///
@@ -301,11 +101,13 @@ fn strip_python_tag_blocks(text: &str) -> String {
 /// `<channel|>`, `<turn|>`, and related markers into plain chat content when
 /// no tools are present in the request.
 ///
-/// This form does not know whether the prompt primed a thinking block, so a
-/// bare close counts wherever it is; the routes, which know, call
+/// This form does not know whether the prompt primed a thinking block. It
+/// reads the reply as one whose prompt primed none, where a lone close in a
+/// reply without a call block still ends a block the prompt opened
+/// ([`final_reply`]'s documented exception); the routes, which know, call
 /// [`clean_structural_tokens_with`].
 pub fn clean_structural_tokens(raw: &str) -> String {
-    clean_structural_tokens_with(raw, true)
+    clean_structural_tokens_with(raw, false)
 }
 
 /// [`clean_structural_tokens`] with the request's primed state, as the
@@ -315,20 +117,7 @@ pub fn clean_structural_tokens(raw: &str) -> String {
 // Used by: routes/chat, routes/responses, routes/anthropic (non-streaming,
 // no tool parsing)
 pub fn clean_structural_tokens_with(raw: &str, primed_open_thinking: bool) -> String {
-    // Harmony (gpt-oss) owns its whole channel stream, exactly as on the
-    // tool-call path in `parse_tool_calls`; without this the `analysis`
-    // channel and its markup reached a no-tools `message.content` (#2394).
-    let without_thinking = thinking::strip_thinking_with(
-        raw,
-        None,
-        primed_open_thinking,
-        thinking::BareSpans::default(),
-    );
-    if let Some(result) = formats::try_harmony(without_thinking.trim()) {
-        return result.content;
-    }
-    let (content, _) = atem::split_muse_channels(&without_thinking);
-    clean_content_markers(&content)
+    final_reply(raw, &ReplyFilterConfig::new(None, primed_open_thinking)).content
 }
 
 /// The open/close marker pair `raw` used for its thinking block, if any.
@@ -377,7 +166,7 @@ pub fn thinking_marker_pair_for_close(close: &str) -> Option<(&'static str, &'st
 /// restoring it would report the same call twice, once as `message.content`
 /// and once as `message.tool_calls`. Reconstructing from the extracted
 /// `reasoning` also preserves the Gemma 4 `<|channel>` delimiters, which
-/// [`clean_content_markers`] strips out of the raw form.
+/// the stream filter strips out of the content.
 ///
 /// Falls back to `answer` unchanged when the generation carried no thinking
 /// block or no recognizable marker pair, which is what both placements want:
@@ -392,28 +181,34 @@ pub fn thinking_marker_pair_for_close(close: &str) -> Option<(&'static str, &'st
 pub fn content_with_thinking_block(raw: &str, answer: &str, reasoning: Option<&str>) -> String {
     match (thinking_marker_pair(raw), reasoning) {
         (Some((open, close)), Some(thoughts)) => {
-            let gap = post_close_whitespace(raw, close);
+            let gap = post_close_whitespace(raw, close, answer);
             format!("{open}{thoughts}{close}{gap}{answer}")
         }
         _ => answer.to_owned(),
     }
 }
 
-/// The whitespace the model emitted between its close marker and its answer.
+/// The whitespace the model emitted between its close marker and its answer
+/// that `answer` does not carry.
 ///
-/// `answer` comes from the parser, which trims it, so rebuilding from
-/// `{open}{thoughts}{close}{answer}` alone drops that run (#1470). It is real
-/// model output, and `--reasoning-format none` exists to keep the generation
-/// unparsed, so the streamed form (which passes the bytes through verbatim)
-/// and the non-streaming form disagreed by exactly those bytes: a model
-/// answering `</think>\n\n2 plus 2 equals 4.` streamed the two newlines and
-/// reported the answer without them.
-fn post_close_whitespace<'a>(raw: &'a str, close: &str) -> &'a str {
+/// `answer` is the stream filter's content, which drops the newlines right
+/// after a close (and, on a request with tools, all whitespace in front of
+/// the first visible text), so rebuilding from `{open}{thoughts}{close}{answer}`
+/// alone drops that run (#1470). It is real model output, and
+/// `--reasoning-format none` exists to keep the generation unparsed, so the
+/// streamed form (which passes the bytes through verbatim) and the
+/// non-streaming form disagreed by exactly those bytes: a model answering
+/// `</think>\n\n2 plus 2 equals 4.` streamed the two newlines and reported
+/// the answer without them. Whitespace the answer still starts with
+/// (`</think>  \nB` on a request without tools) is not repeated.
+fn post_close_whitespace<'a>(raw: &'a str, close: &str, answer: &str) -> &'a str {
     let Some(start) = raw.find(close).map(|i| i + close.len()) else {
         return "";
     };
     let rest = &raw[start..];
-    &rest[..rest.len() - rest.trim_start().len()]
+    let run = &rest[..rest.len() - rest.trim_start().len()];
+    let kept = &answer[..answer.len() - answer.trim_start().len()];
+    run.strip_suffix(kept).unwrap_or(run)
 }
 
 /// One entry of the ordered format table [`parse_tool_calls`] walks.
@@ -666,20 +461,105 @@ pub fn parse_tool_calls_with_context(
     tools: Option<&[Tool]>,
     primed_open_thinking: bool,
 ) -> ToolCallParseResult {
-    parse_with_origins(raw_output, tools, primed_open_thinking, |_| {})
+    parse_tool_reply(
+        raw_output,
+        &ReplyFilterConfig::new(tools, primed_open_thinking),
+    )
+    .0
 }
 
-/// Streaming routes keep origins alongside the final parse, not in the public call records.
+/// [`parse_tool_calls_with_context`] for a route that knows its whole stream
+/// filter configuration (`config.answer_wrapper` included), plus the
+/// reasoning the stream filter gives the reply.
+///
+/// The calls come from the format parsers. `content` is
+/// [`final_reply`]'s: the stream filter replayed over the reply with
+/// `config`, so it is the content a streaming client receives (#4082).
+/// `reasoning_content` stays the parser's own (Harmony, Muse); the returned
+/// reasoning is the filter's, which the routes use for every other family.
+/// The reply is walked once for all of it (#4085), so a route passes the
+/// returned reasoning on instead of replaying for it.
+pub(crate) fn parse_tool_reply(
+    raw_output: &str,
+    config: &ReplyFilterConfig<'_>,
+) -> (ToolCallParseResult, Option<String>) {
+    let (result, reasoning, _) = parse_tool_reply_with_spans(raw_output, config);
+    (result, reasoning)
+}
+
+/// [`parse_tool_reply`] with the bare call blocks its walk recorded: the
+/// ranges `stream_filter::bare_call_spans` returns for the reply, unprimed or
+/// primed as `config` is, or `None` when the walk recorded none (a reply
+/// without both a bare opener and a thinking marker, provenance, an
+/// `<answer>` wrapper, started content). The routes hand them to the raw
+/// reasoning fallback (`tool_calls::lone_think_close_with_spans`), so it
+/// does not replay the reply for them (#4144).
+pub(crate) fn parse_tool_reply_with_spans(
+    raw_output: &str,
+    config: &ReplyFilterConfig<'_>,
+) -> (
+    ToolCallParseResult,
+    Option<String>,
+    Option<Vec<std::ops::Range<usize>>>,
+) {
+    let parse = parse_with_origins(raw_output, config, true);
+    (parse.result, parse.reasoning, parse.walk_spans)
+}
+
+/// The calls of a reply whose content the caller does not read: the end of
+/// a stream, whose filter has already sent the content, the in-process
+/// chat, and the MCP tool loop. `content` is empty, and the stream filter is
+/// not replayed for it (#4085); everything else is [`parse_tool_reply`]'s.
+/// The origins are the Inkling frame origins of the calls, which the
+/// streaming routes keep alongside the final parse, not in the public call
+/// records.
+pub(crate) fn parse_tool_calls_only(
+    raw_output: &str,
+    config: &ReplyFilterConfig<'_>,
+) -> (ToolCallParseResult, Vec<usize>) {
+    let parse = parse_with_origins(raw_output, config, false);
+    (parse.result, parse.origins)
+}
+
+/// The end-of-stream parse the streaming routes run
+/// ([`parse_tool_calls_only`]) with the content their stream filter sent
+/// ([`final_reply`]), for the tests that compare the end of a stream with
+/// the non-streamed parse. The calls come from the production calls-only
+/// path, so those tests exercise it (#4085).
+#[cfg(test)]
 pub(crate) fn parse_tool_calls_for_stream(
     raw_output: &str,
     tools: Option<&[Tool]>,
     primed_open_thinking: bool,
 ) -> (ToolCallParseResult, Vec<usize>) {
-    let mut origins = Vec::new();
-    let parsed = parse_with_origins(raw_output, tools, primed_open_thinking, |start| {
-        origins.push(start);
-    });
+    parse_tool_calls_for_stream_with(
+        raw_output,
+        &ReplyFilterConfig::new(tools, primed_open_thinking),
+    )
+}
+
+/// [`parse_tool_calls_for_stream`] with a route's whole stream filter
+/// configuration, so the content is what its stream filter emitted
+/// (`content_started`, `answer_wrapper`; #4084).
+#[cfg(test)]
+pub(crate) fn parse_tool_calls_for_stream_with(
+    raw_output: &str,
+    config: &ReplyFilterConfig<'_>,
+) -> (ToolCallParseResult, Vec<usize>) {
+    let (mut parsed, origins) = parse_tool_calls_only(raw_output, config);
+    parsed.content = final_reply(raw_output, config).content;
     (parsed, origins)
+}
+
+/// [`parse_tool_reply`]'s parse with the Inkling frame origins of its calls,
+/// for the tests that compare it with [`parse_tool_calls_only`].
+#[cfg(test)]
+pub(crate) fn parse_tool_reply_with_origins(
+    raw_output: &str,
+    config: &ReplyFilterConfig<'_>,
+) -> (ToolCallParseResult, Vec<usize>) {
+    let parse = parse_with_origins(raw_output, config, true);
+    (parse.result, parse.origins)
 }
 
 /// Split Qwen4's masked output into visible spans before scanning for Inkling
@@ -708,15 +588,89 @@ fn qwen4_inkling_spans(text: &str, primed: bool) -> Vec<(usize, &str)> {
     spans
 }
 
+/// The parse every route reads: the dispatcher's calls, bound to the calls a
+/// streaming client holds (`stream_commit`, #4084), the stream filter's
+/// content and reasoning, and the Inkling frame origins of the calls.
+///
+/// The reply is walked once ([`ReplyWalk`], #4085): the walk gives the
+/// content and reasoning, the streamed calls the parse is bound to, and the
+/// bare call blocks the dispatcher's thinking pass keeps. Without
+/// `with_content` the content and reasoning are left empty and the filter
+/// runs only when the dispatcher needs those blocks.
 fn parse_with_origins(
     raw_output: &str,
-    tools: Option<&[Tool]>,
-    primed_open_thinking: bool,
-    record_origin: impl FnMut(usize),
-) -> ToolCallParseResult {
-    let mut result = parse_reply(raw_output, tools, primed_open_thinking, record_origin);
+    config: &ReplyFilterConfig<'_>,
+    with_content: bool,
+) -> ReplyParse {
+    let qwen4_tool_calls = crate::server::qwen4_output_markers::has_qwen4_tool_call_provenance();
+    let needs_spans = needs_bare_call_spans(raw_output, config.tools, qwen4_tool_calls);
+    let walk = if with_content {
+        ReplyWalk::new(raw_output, config, true)
+    } else {
+        ReplyWalk::calls_only(raw_output, config, needs_spans)
+    };
+    // A walk that could not record the blocks (a Qwen4 reply's provenance,
+    // an `<answer>` wrapper, started content) leaves them to their own
+    // replay.
+    let own_spans;
+    let bare_spans = match walk.bare_spans() {
+        _ if !needs_spans => &[][..],
+        Some(spans) => spans,
+        None => {
+            own_spans = bare_call_spans(
+                raw_output,
+                config.tools,
+                config.primed_open_thinking,
+                qwen4_tool_calls,
+            );
+            &own_spans[..]
+        }
+    };
+    let mut origins = Vec::new();
+    let mut result = parse_reply(
+        raw_output,
+        config.tools,
+        config.primed_open_thinking,
+        bare_spans,
+        |start| origins.push(start),
+    );
     keep_cut_off_whitespace(raw_output, &mut result);
-    result
+    if let Some(streamer) = walk.streamer() {
+        super::stream_commit::bind_streamed_calls(
+            streamer,
+            config.specific_function,
+            &mut result,
+            &mut origins,
+        );
+    }
+    if !with_content {
+        result.content.clear();
+        return ReplyParse {
+            result,
+            reasoning: None,
+            origins,
+            walk_spans: None,
+        };
+    }
+    let walk_spans = walk.bare_spans().map(<[_]>::to_vec);
+    let reply = walk.into_final(raw_output, config);
+    result.content = reply.content;
+    ReplyParse {
+        result,
+        reasoning: reply.reasoning,
+        origins,
+        walk_spans,
+    }
+}
+
+/// What [`parse_with_origins`] returns: the parse, the filter's reasoning
+/// (with content only), the Inkling frame origins of the calls, and the
+/// bare call blocks the walk recorded (with content only).
+struct ReplyParse {
+    result: ToolCallParseResult,
+    reasoning: Option<String>,
+    origins: Vec<usize>,
+    walk_spans: Option<Vec<std::ops::Range<usize>>>,
 }
 
 /// Give a call the reply ends inside the whitespace the reply ends with
@@ -744,8 +698,12 @@ fn parse_reply(
     raw_output: &str,
     tools: Option<&[Tool]>,
     primed_open_thinking: bool,
+    bare_spans: &[std::ops::Range<usize>],
     mut record_origin: impl FnMut(usize),
 ) -> ToolCallParseResult {
+    // The caller replaces the content with the stream filter's, or reads
+    // none (`parse_with_origins`), so no parser builds its own (#4085).
+    let _unread = UnreadContent::enter();
     // Inkling (#3228) closes thinking and invoke messages with the same
     // `<|end_message|>`, so its calls are taken from the raw output before the
     // thinking pass, which would otherwise pair a thinking open with the
@@ -780,7 +738,8 @@ fn parse_reply(
                     errors,
                     format: Some(ToolCallFormat::Inkling),
                     tool_calls: calls,
-                    content: clean_content_markers(strip_thinking(&rest).trim()),
+                    // Replaced by the stream filter's (`parse_with_origins`).
+                    content: String::new(),
                     reasoning_content: None,
                 },
                 tools,
@@ -795,14 +754,13 @@ fn parse_reply(
     // The seam is a character the reply does not contain, so the cleanup
     // never drops a character the model wrote (#4019, #4040).
     let seam = thinking::seam_for(raw_output);
-    let bare_spans = bare_call_spans(raw_output, tools, primed_open_thinking, qwen4_tool_calls);
     let cleaned = match qwen4_visible {
         Some(visible) => strip_thinking(&visible),
         None => strip_reasoning(
             raw_output,
             primed_open_thinking,
             seam,
-            thinking::BareSpans::new(&bare_spans),
+            thinking::BareSpans::new(bare_spans),
         ),
     };
     let _seams = SeamScope::enter(seam.filter(|&seam| cleaned.contains(seam)));
@@ -861,13 +819,10 @@ fn parse_reply(
     // a call nor content (#4019). The prose before it is content (#4038).
     if !qwen4_tool_calls
         && let Some(at) = formats::mistral_call_start(text)
-        && let Some(mut result) = formats::try_mistral_bracket(&text[at..])
+        && let Some(result) = formats::try_mistral_bracket(&text[at..])
             .or_else(|| formats::try_mistral_nemo(&text[at..]))
             .filter(ToolCallParseResult::has_tool_calls)
     {
-        let region = &text[at + formats::TOOL_CALLS_MARKER.len()..];
-        let after = function_tags::later_family_region_end(region).map_or("", |end| &region[end..]);
-        result.content = clean_content_markers(&format!("{}{after}", &text[..at]));
         return finish_parse(result, tools);
     }
 
@@ -886,6 +841,7 @@ fn parse_reply(
         Plain(formats::try_function_gemma), // <start_function_call>call:... (distinct markers from Gemma 4)
         Wrapper(&Plain(formats::try_hermes)), // <tool_call>: Hermes/Qwen/DeepSeek
         Wrapper(&MINIMAX_M2), // <invoke name=...><parameter name=...>...</parameter></invoke>
+        WithTools(formats::try_minicpm5), // <function name=...><param name=...>...</param></function>
         Plain(formats::try_kimi_k2), // <|tool_calls_section_begin|>...<|tool_calls_section_end|>
         // [TOOL_CALLS]NAME[ARGS]{json}; declines (returns None) without [ARGS], so the
         // older JSON-array format below still falls through to try_mistral_nemo.
@@ -954,9 +910,7 @@ fn parse_reply(
             }
         }
         let parsed = match parser {
-            GraniteNative if granite_first => {
-                granite_native::try_granite_native(full_text, clean_content_markers)
-            }
+            GraniteNative if granite_first => granite_native::try_granite_native(full_text),
             GraniteNative => None,
             _ => parser.run(text, tools),
         };
@@ -973,10 +927,10 @@ fn parse_reply(
         return result;
     }
 
-    // No tool calls found: return cleaned content (thinking blocks and
-    // model-specific markers stripped) so callers never see raw control tokens.
-    let (content, reasoning_content) = atem::split_muse_channels(text);
-    let mut result = ToolCallParseResult::none(clean_content_markers(&content));
+    // No tool calls found. The content is the stream filter's
+    // (`parse_with_origins`); Muse keeps its own reasoning channel.
+    let (_, reasoning_content) = atem::split_muse_channels(text);
+    let mut result = ToolCallParseResult::none(String::new());
     result.reasoning_content = reasoning_content;
     result
 }
@@ -999,7 +953,6 @@ fn minimax_m2_names_a_declared_tool(text: &str, tools: Option<&[Tool]>) -> bool 
 
 /// Apply request-level validation and log diagnostics once, after format selection.
 fn finish_parse(mut result: ToolCallParseResult, tools: Option<&[Tool]>) -> ToolCallParseResult {
-    result.content = owner_content(result.content);
     // A seam can land inside a call's text (a `<think>` block in an argument
     // string): the call keeps what the model wrote around the block.
     if thinking::parse_is_seamed() {
@@ -1029,30 +982,6 @@ fn finish_parse(mut result: ToolCallParseResult, tools: Option<&[Tool]>) -> Tool
     report_errors(result, tools)
 }
 
-/// The owning family's content without what the stream filter suppresses
-/// whichever family owns the reply (#4019): a DeepSeek-V4 DSML block that
-/// held no DSML call (outside Qwen4 tool-call provenance, where it is text
-/// the model wrote), and any thinking seam ([`thinking::seam_for`]).
-fn owner_content(content: String) -> String {
-    let dsml = !crate::server::qwen4_output_markers::has_qwen4_tool_call_provenance()
-        && (content.contains(deepseek_v4::DSML_BLOCK_OPEN)
-            || content.contains(deepseek_v4::DSML_BLOCK_CLOSE));
-    let content = match without_seams(&content) {
-        std::borrow::Cow::Owned(clean) => clean,
-        std::borrow::Cow::Borrowed(_) => content,
-    };
-    if !dsml {
-        return content;
-    }
-    strip_blocks(
-        &content,
-        deepseek_v4::DSML_BLOCK_OPEN,
-        deepseek_v4::DSML_BLOCK_CLOSE,
-    )
-    .trim()
-    .to_string()
-}
-
 /// The bare call blocks the stream filter enters in `raw` for a request
 /// with `tools` (#4044): a thinking marker inside one is call text on the
 /// stream, so the thinking pass keeps it. Only a reply that has both a bare
@@ -1064,18 +993,31 @@ pub(super) fn bare_call_spans(
     primed: bool,
     qwen4_tool_calls: bool,
 ) -> Vec<std::ops::Range<usize>> {
-    let Some(tools) = tools else {
-        return Vec::new();
-    };
+    match tools {
+        Some(tools) if needs_bare_call_spans(raw, Some(tools), qwen4_tool_calls) => {
+            super::stream_filter::bare_call_spans(raw, tools, primed)
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Whether [`bare_call_spans`] replays `raw` at all: only a reply that has
+/// both a bare opener and a thinking marker can hold a thinking marker
+/// inside a bare call block.
+pub(super) fn needs_bare_call_spans(
+    raw: &str,
+    tools: Option<&[Tool]>,
+    qwen4_tool_calls: bool,
+) -> bool {
+    if tools.is_none() || qwen4_tool_calls {
+        return false;
+    }
     let has_bare_opener =
         raw.contains(function_tags::FUNCTION_OPEN) || raw.contains(wrapper_tags::INVOKE_OPEN);
-    let has_thinking_marker = THINKING_MARKER_PAIRS
-        .iter()
-        .any(|(open, close)| raw.contains(open) || raw.contains(close));
-    if qwen4_tool_calls || !has_bare_opener || !has_thinking_marker {
-        return Vec::new();
-    }
-    super::stream_filter::bare_call_spans(raw, tools, primed)
+    has_bare_opener
+        && THINKING_MARKER_PAIRS
+            .iter()
+            .any(|(open, close)| raw.contains(open) || raw.contains(close))
 }
 
 fn declares_tools(tools: Option<&[Tool]>) -> bool {
@@ -1133,7 +1075,8 @@ mod tests {
     use crate::server::types::request::{FunctionDefinition, Tool};
 
     #[test]
-    fn strip_hermes_blocks_drops_closed_unclosed_and_stray_tags() {
+    fn hermes_blocks_are_dropped_closed_unclosed_and_stray() {
+        let strip_hermes_tool_blocks = |raw: &str| clean_structural_tokens_with(raw, false);
         assert_eq!(strip_hermes_tool_blocks("plain text"), "plain text");
         assert_eq!(
             strip_hermes_tool_blocks("a<tool_call>{}</tool_call>b"),
@@ -1661,30 +1604,28 @@ mod tests {
     }
 
     #[test]
-    fn clean_content_markers_strips_all() {
+    fn structural_markers_are_stripped_from_content() {
         let input = "<|turn>content<turn|><|think|>";
-        let result = clean_content_markers(input);
+        let result = clean_structural_tokens_with(input, false);
         assert_eq!(result, "content");
     }
 
-    /// #3933: the Qwen4 provenance carve-out in `clean_content_markers` must
-    /// leave every other family unchanged, so without provenance each
-    /// family's unparsed call block is still dropped from the content.
+    /// #3933: the Qwen4 provenance carve-out must leave every other family
+    /// unchanged, so without provenance each family's unparsed call block is
+    /// still dropped from the content.
     #[test]
-    fn clean_content_markers_still_drops_every_family_tool_block_without_provenance() {
+    fn every_family_tool_block_is_dropped_without_provenance() {
         assert!(!crate::server::qwen4_output_markers::has_qwen4_tool_call_provenance());
+        let cleaned = |raw: &str| clean_structural_tokens_with(raw, false);
         assert_eq!(
-            clean_content_markers(r#"a <tool_call>{"name": "f"}</tool_call> b"#),
+            cleaned(r#"a <tool_call>{"name": "f"}</tool_call> b"#),
             "a  b"
         );
         assert_eq!(
-            clean_content_markers(r#"a <|python_tag|>{"name": "f", "parameters": {}}"#),
+            cleaned(r#"a <|python_tag|>{"name": "f", "parameters": {}}"#),
             "a"
         );
-        assert_eq!(
-            clean_content_markers("a <|tool_call>call:f{}<tool_call|> b"),
-            "a call:f{} b"
-        );
+        assert_eq!(cleaned("a <|tool_call>call:f{}<tool_call|> b"), "a  b");
     }
 
     /// #1743 security review: the outer per-turn `<|close|>message<|sep|>`
@@ -1693,9 +1634,9 @@ mod tests {
     /// here the way it does inside `formats::strip_kimi_k3_markers`, so
     /// leaving it out of this table let it survive verbatim).
     #[test]
-    fn clean_content_markers_strips_kimi_k3_message_close() {
+    fn the_kimi_k3_message_close_is_stripped_from_content() {
         let input = "the answer<|close|>message<|sep|>";
-        assert_eq!(clean_content_markers(input), "the answer");
+        assert_eq!(clean_structural_tokens_with(input, false), "the answer");
     }
 
     /// #1743 security review: a no-tools request (`should_parse_tool_calls`
@@ -2051,15 +1992,17 @@ mod tests {
     }
 
     #[test]
-    fn qwen3_coder_single_call_multiple_params_with_type_coercion() {
+    fn qwen3_coder_single_call_multiple_params_keep_untyped_text() {
+        // A tool registered without `parameters` leaves `limit` and `fuzzy` as
+        // the text the model wrote (upstream Qwen3-Coder keeps untyped text).
         let output = "<tool_call><function=search><parameter=query>rust async</parameter><parameter=limit>5</parameter><parameter=fuzzy>true</parameter></function></tool_call>";
         let tools = vec![make_tool("search")];
         let result = parse_tool_calls(output, Some(&tools));
         assert!(result.has_tool_calls());
         let args = arg_obj(&result.tool_calls[0]);
         assert_eq!(args["query"], "rust async");
-        assert_eq!(args["limit"], 5); // coerced to integer
-        assert_eq!(args["fuzzy"], true); // coerced to boolean
+        assert_eq!(args["limit"], "5");
+        assert_eq!(args["fuzzy"], "true");
     }
 
     #[test]
@@ -2328,6 +2271,27 @@ mod tests {
                 parameters: Some(schema),
             },
         }
+    }
+
+    #[test]
+    fn parse_laguna_resolves_to_glm47_and_reads_the_function_name_tag() {
+        use std::str::FromStr;
+
+        assert_eq!(
+            ToolCallFormat::from_str("laguna"),
+            Ok(ToolCallFormat::Glm47)
+        );
+        assert_eq!(ToolCallFormat::Glm47.as_str(), "glm47");
+
+        let body = "<tool_call><function_name>set_config</function_name>\
+                    <arg_key>note</arg_key><arg_value>plain</arg_value></tool_call>";
+        let result = parse_tool_calls(body, None);
+        assert_eq!(result.format, Some(ToolCallFormat::Glm47));
+        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(result.tool_calls[0].name, "set_config");
+        let args: serde_json::Value =
+            serde_json::from_str(&result.tool_calls[0].arguments).unwrap();
+        assert_eq!(args["note"], "plain");
     }
 
     #[test]

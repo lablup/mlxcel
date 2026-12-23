@@ -87,7 +87,7 @@ impl Default for RfDetrConfig {
 impl RfDetrConfig {
     /// Parse and validate a checkpoint `config.json` document.
     pub fn from_json_str(json: &str) -> Result<Self, String> {
-        let config: Self = serde_json::from_str(json)
+        let config: Self = serde_json::from_str(&crate::models::sanitize_config_json(json))
             .map_err(|error| format!("RF-DETR config parse error: {error}"))?;
         config.validate()?;
         Ok(config)

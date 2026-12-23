@@ -204,6 +204,13 @@ fn native_lists_report_the_granite_format() {
 fn no_tools_and_unknown_tools_keep_the_list_out_of_content() {
     for (raw, content, _) in CASES {
         let parsed = parse_tool_calls(raw, None);
+        // Without tools a bare `<function=` block is text the model wrote,
+        // on the stream and so in the content (#4082); only the list goes.
+        if raw.contains("<function=") {
+            assert!(!parsed.content.contains("<|tool_call|>"), "{raw:?}");
+            assert!(parsed.content.starts_with("<function="), "{raw:?}");
+            continue;
+        }
         assert_eq!(parsed.content, *content, "{raw:?}");
     }
     let only_time = &tools()[1..];

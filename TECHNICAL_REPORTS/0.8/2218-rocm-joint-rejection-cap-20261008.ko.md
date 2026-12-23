@@ -1,11 +1,8 @@
 # 기술 보고서: PR #2218 - ROCm에서 top-k + top-p 결합 rejection 어휘 상한 재보정
 
-**날짜**: 2026-10-08
-
+**작성일**: 2026-10-08
 **상태**: gfx1151 호스트(ROCm/HIP)에서 구현 및 검증 완료. 코드 head `7d737d49`, main `ae343d84` 기준으로 리베이스, PR 열림, 머지 대기. #2157 종료, #1801의 일부.
-
 **언어**: C++(`mlx_cxx_bridge.cpp`, `mlx_cxx_bridge.h`), Rust(`lib.rs`, `sampling_rejection_tests.rs`, `examples/rejection_sampling_microbench.rs`, `src/bin/bench_decode.rs`), 셸(`scripts/bench_decode.sh`), Markdown(벤치마크 페이지, `installation.md`, `environment-variables.md`)
-
 **위험도**: 낮음. 상수 하나의 값만 바뀌고, 그것도 ROCm 빌드에서만 바뀐다. ROCm 빌드는 이제 top-k와 top-p를 함께 쓰는 경우를 어휘 크기 32768 대신 152064까지 rejection 커널로 보낸다. `MLXCEL_SAMPLING_REJECTION=0`으로 기존 체인으로 돌아간다. Metal과 CUDA 빌드는 32768을 유지하지만, 이 호스트에서는 그 경로를 실행하지 못했다.
 
 ## 요약

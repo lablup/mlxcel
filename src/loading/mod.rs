@@ -45,8 +45,12 @@ use mlxcel_core::weights::WeightMap;
 
 pub(crate) mod config_backed;
 mod materialize;
+pub(crate) mod muse_glimmer_dflash2;
+pub(crate) mod muse_glimmer_fractional_q4;
+pub(crate) mod muse_glimmer_vision_packed;
 pub(crate) mod nonstandard;
 pub(crate) mod special;
+mod stop_tokens;
 mod vlm;
 
 use self::config_backed::{
@@ -245,6 +249,23 @@ fn tokenizer_json_eos_token_ids(
     model_dir: &Path,
     tokenizer_config: &serde_json::Value,
 ) -> Vec<i32> {
+    let Some(eos_token) = tokenizer_eos_token_content(tokenizer_config) else {
+        return Vec::new();
+    };
+    tokenizer_json_added_tokens(model_dir)
+        .into_iter()
+        .filter(|(content, _)| content == eos_token)
+        .map(|(_, id)| id)
+        .collect()
+}
+
+/// The `added_tokens` of `tokenizer.json` as `(content, id)` pairs, in file
+/// order. Only `added_tokens` is deserialized; the vocabulary, which is most
+/// of the file, is skipped. Entries without content or with an id outside
+/// `0..=i32::MAX` are dropped; a missing or malformed file yields nothing.
+///
+/// Used by: [`tokenizer_json_eos_token_ids`], `stop_tokens::with_family_stop_ids`
+fn tokenizer_json_added_tokens(model_dir: &Path) -> Vec<(String, i32)> {
     // Optional fields: one entry of an unexpected shape must not discard the
     // whole list.
     #[derive(serde::Deserialize)]
@@ -260,9 +281,6 @@ fn tokenizer_json_eos_token_ids(
         added_tokens: Vec<AddedToken>,
     }
 
-    let Some(eos_token) = tokenizer_eos_token_content(tokenizer_config) else {
-        return Vec::new();
-    };
     let Ok(content) = std::fs::read_to_string(model_dir.join("tokenizer.json")) else {
         return Vec::new();
     };
@@ -272,10 +290,10 @@ fn tokenizer_json_eos_token_ids(
     tokenizer
         .added_tokens
         .into_iter()
-        .filter(|token| token.content.as_deref() == Some(eos_token))
-        .filter_map(|token| token.id)
-        .filter(|id| *id >= 0)
-        .filter_map(|id| i32::try_from(id).ok())
+        .filter_map(|token| {
+            let id = i32::try_from(token.id?).ok().filter(|id| *id >= 0)?;
+            Some((token.content?, id))
+        })
         .collect()
 }
 
@@ -347,7 +365,12 @@ fn parse_i32_field(config: &serde_json::Value, key: &str) -> Option<i32> {
 }
 
 pub(super) fn parse_model_config<T: DeserializeOwned>(config_str: &str) -> Result<T> {
-    serde_json::from_str(config_str).map_err(|e| anyhow::anyhow!("Failed to parse config: {}", e))
+    // Published `config.json` files carry Python's bare `Infinity` / `NaN`
+    // (for example Nemotron's `time_step_limit: [0.0, Infinity]`), which
+    // strict JSON rejects. Sanitize here so every caller is tolerant; the
+    // rewrite is idempotent for callers that already sanitized (#4207).
+    let sanitized = sanitize_config_json(config_str);
+    serde_json::from_str(&sanitized).map_err(|e| anyhow::anyhow!("Failed to parse config: {}", e))
 }
 
 /// Layout-detection guard for conv weights loaded from a checkpoint.
@@ -637,7 +660,9 @@ pub fn read_generation_config_defaults(model_dir: &Path) -> GenerationConfigDefa
 /// integer or an array of integers. Tokenizer configs that declare only an
 /// `eos_token` string are resolved through `added_tokens_decoder`, or through
 /// the `added_tokens` of `tokenizer.json` when that table is absent or does
-/// not list the token. Returns an empty vec if no source declares an id.
+/// not list the token. The family's turn-end tokens from the shared stop table
+/// (`mlxcel_model_spec::stop_tokens`, #4190) follow, resolved through the
+/// tokenizer. Returns an empty vec if no source declares an id.
 pub fn read_eos_token_ids(model_dir: &Path) -> Vec<i32> {
     let model_dir = resolve_model_dir(model_dir);
     let mut ids = read_generation_config_defaults(&model_dir).eos_token_ids;
@@ -654,6 +679,11 @@ pub fn read_eos_token_ids(model_dir: &Path) -> Vec<i32> {
         let Ok(content) = std::fs::read_to_string(model_dir.join(file_name)) else {
             continue;
         };
+        let content = if file_name == "config.json" {
+            sanitize_config_json(&content)
+        } else {
+            content
+        };
         let Ok(config) = serde_json::from_str::<serde_json::Value>(&content) else {
             continue;
         };
@@ -668,7 +698,10 @@ pub fn read_eos_token_ids(model_dir: &Path) -> Vec<i32> {
         }
     }
 
-    ids
+    // The family's chat turn-end tokens (#4190): a Gemma 3 or ChatML
+    // checkpoint whose sidecars name only `<eos>` or `<|endoftext|>` still
+    // stops at `<end_of_turn>` or `<|im_end|>`.
+    stop_tokens::with_family_stop_ids(&model_dir, ids)
 }
 
 /// The EOS ids a model reports when its args declare `declared` (#2729): the

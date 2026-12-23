@@ -3082,6 +3082,77 @@ void fast::ConvertFP8::eval_gpu(
   unary_op_gpu(inputs, out, name(), stream());
 }
 
+// mlxcel (lablup/mlxcel#4185): the row-invariant affine product, reached
+// through the `RowInvariantQmv` primitive (mlxcelverse
+// kernels/row_invariant_qmv.cpp) rather than through `QuantizedMatmul`, so
+// only the products a caller marks take it, and the qmv_wide switch, the
+// qmv_mma row threshold and `get_qmv_batch_limit` keep serving everything
+// else.
+//
+// The kernel is chosen from the weight alone, never from the row count:
+//
+// - `qmv_mma` when it can read the weight (K % 128 == 0, N % 16 == 0, an
+//   aligned weight, no NAX). Its 8-row MMA tiles reduce each row along K in
+//   an order the other rows do not touch, so row r of an M-row product
+//   equals the one-row product of that row bit for bit for M = 1 to 16 (one
+//   or two row tiles), and the cost is nearly flat in M: a Glimmer 30B
+//   verify block of 8 rows costs 1.3x a one-row step instead of 2.9x on
+//   `qmv`.
+// - `qmv_wide` otherwise, every row count included (the nv_1 tile in
+//   kernels/quantized.metal): `qmv_wide_impl` keeps one accumulator per
+//   streamed vector over a fixed k_lanes, so its rows do not depend on M or
+//   on the tile split either.
+//
+// At most 16 rows per product (`qmv_mma`'s two row tiles); the caller
+// splits taller blocks, which changes no result bit.
+//
+// Offered on GPU generation 15 and later, where MLX's own multi-row routes
+// are these kernels; earlier generations keep `qmv` on both sides.
+bool mlxcel_row_invariant_qmv_available(void) {
+  auto& d = metal::device(Device::gpu);
+  return d.get_architecture_gen() >= 15;
+}
+
+void mlxcel_row_invariant_qmv(
+    const std::vector<array>& inputs,
+    array& out,
+    int group_size,
+    int bits,
+    const Stream& s) {
+  auto& d = metal::device(s.device);
+  out.set_data(allocator::malloc(out.nbytes()));
+  if (out.size() == 0) {
+    return;
+  }
+  // Rows fold into M, so x has to be fully row-contiguous, and `qmv_mma`
+  // reads it in aligned 8-element vectors: an unaligned view is copied, so
+  // the kernel never depends on where a block's rows happen to start.
+  array x = ensure_row_contiguous(inputs[0], d, s);
+  if (x.offset() % (8 * x.itemsize()) != 0) {
+    x = contiguous_copy_gpu(x, s);
+    metal::get_command_encoder(s).add_temporary(x);
+  }
+  array w = ensure_row_contiguous_matrix(inputs[1], d, s);
+  array scales = ensure_row_contiguous_matrix(inputs[2], d, s);
+  array biases = ensure_row_contiguous_matrix(inputs[3], d, s);
+  int K = x.shape(-1);
+  int M = x.size() / K;
+  int N = out.shape(-1);
+  if (M > 16) {
+    throw std::invalid_argument(
+        "[row_invariant_qmv] at most 16 rows per product");
+  }
+  bool mma = !metal::is_nax_available() && bits >= 2 && bits != 7 &&
+      K % 128 == 0 && N % 16 == 0 && w.offset() % 16 == 0 &&
+      scales.offset() % 2 == 0;
+  if (mma) {
+    qmv_mma(x, w, scales, biases, out, group_size, bits, M, N, K, d, s, "affine");
+  } else {
+    qmv_wide(
+        x, w, scales, biases, out, group_size, bits, M, N, K, d, s, "affine");
+  }
+}
+
 // mlxcel: runtime entry point for the qmv_wide off-switch, called through
 // the cxx bridge (mlxcel_core::set_qmv_wide). Declared here rather than in a
 // header because upstream owns every header in this tree and an overlay that

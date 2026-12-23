@@ -1,7 +1,8 @@
-# PR #3554: chart를 GHCR에 publish하고 Docker와 Kubernetes 문서 추가
+# 기술 보고서: PR #3554 - chart를 GHCR에 publish하고 Docker와 Kubernetes 문서 추가
 
-**날짜**: 2026-11-29
+**작성일**: 2026-11-29
 **상태**: 머지됨 (closes #3487), squash 커밋 `1c55de0b`. 에픽 #3488의 마지막 단위. 패키징은 로컬 OCI registry와 kind로 확인했으며, GHCR push와 chart attestation은 아직 실행되지 않음
+**언어**: Python, Shell, YAML
 **위험도**: 낮음~중간 (registry 쓰기 권한을 가진 릴리스 워크플로 변경과 사용자 문서, 제품 코드 변경 없음)
 
 ## 요약

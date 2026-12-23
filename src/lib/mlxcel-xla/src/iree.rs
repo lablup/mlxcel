@@ -51,21 +51,21 @@ use std::hash::{Hash, Hasher};
 use std::os::raw::{c_char, c_int, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use memmap2::Mmap;
 use mlxcel_core::session::PreparedPrefill;
 use safetensors::{Dtype, SafeTensors};
 
 use crate::emitter::{
-    Config, DeepStackConfig, Gemma3nConfig, Gemma3nWeightSpec, LlavaVisionConfig, Precision,
-    ProjectionLayout, QuantConfig, QuantScaleDtype, StateTensorSpec, VisionProjector, WeightScheme,
+    Config, DeepStackConfig, Gemma3nConfig, LlavaVisionConfig, Precision, ProjectionLayout,
+    QuantConfig, QuantScaleDtype, StateTensorSpec, VisionProjector, WeightScheme,
     check_packed_supported, emit_decode_ragged_with_native, emit_decode_with_native,
     emit_gemma3n_decode_ragged_with_qmv, emit_gemma3n_decode_with_qmv,
     emit_gemma3n_prefill_embeddings_ple_with_qmv, emit_gemma3n_prefill_with_qmv,
     emit_prefill_embeddings_deepstack_with, emit_prefill_embeddings_with, emit_prefill_with,
-    gemma3n_qmv_artifact_identity, gemma3n_qmv_is_available, gemma3n_weight_specs, quant_in_graph,
-    resolve_pinned_precision_with_override, resolve_quant_scale_dtype,
+    gemma3n_qmv_artifact_identity, gemma3n_qmv_is_available, gemma3n_weight_specs,
+    mla_absorb_requested, quant_in_graph, resolve_pinned_precision_with_override,
+    resolve_quant_scale_dtype,
 };
 #[cfg(feature = "diagnostics")]
 use crate::emitter::{
@@ -88,18 +88,19 @@ use crate::{DeepStackFeatures, DeepStackPreparedPrefill, Gemma3nDensePle, Gemma3
 // (issue #499 naming schemes) and covers the #498 dense pack (LayerNorm / o_proj /
 // MLP biases, the dense StarCoder2 MLP, and the row-sliced fused Phi3 projections)
 // and the #500 MoE expert bank (the stacked `switch_mlp` weights, dequantized with
-// `dequantize_affine_stacked`). Both are pure-Rust and unit-tested without `iree`.
+// `dequantize_affine_stacked`, called per tensor spec from `iree_quant_load`).
+// Both are pure-Rust and unit-tested without `iree`.
+use crate::checkpoint_shapes::whole_graph_shape;
 use crate::weights::{
-    QuantPart, WeightSpec, bf16_to_f32, dequantize_affine, dequantize_affine_bf16_sequential,
-    dequantize_affine_f32, dequantize_affine_stacked, f16_to_f32, f32_le_to_f32, pack_f16,
-    slice_rows, transpose_projection, weight_specs,
+    QuantPart, WeightSpec, bf16_to_f32, f16_to_f32, f32_le_to_f32, pack_f16, slice_rows,
+    transpose_projection, weight_specs,
 };
 
 /// Weight-buffer element dtype passed to the C shim (issue #516 per-weight ABI):
 /// f32 (a widened / dequantized weight), or f16 / packed-U32 for the raw parts of an
 /// MLX affine-quantized projection on the packed path. Kept in sync with the
 /// `switch` in `csrc/xla_iree.c`. The packed path's scales/biases take
-/// [`QuantScaleDtype::weight_dtype_code`] instead (1 f16 or 3 bf16, issue #603).
+/// [`QuantScaleDtype::weight_dtype_code`] instead (1 f16, 3 bf16 or 0 f32, issue #603).
 const WDT_F32: c_int = 0;
 const WDT_F16: c_int = 1;
 const WDT_U32: c_int = 2;
@@ -186,7 +187,7 @@ impl XlaTensorDesc {
 /// A resident-weight host buffer, kept alive until the shim copies it to the device.
 /// f32 values (a widened / dequantized weight, the proven path), f16 values (an
 /// f16-resident projection, issue #572), or raw bytes (an MLX packed-U32 weight or
-/// its f16 scales / biases, issue #516 packed path).
+/// its f16, bf16 or f32 scales / biases, issue #516 packed path).
 enum WeightBuf {
     F32(Vec<f32>),
     F16(Vec<u16>),
@@ -522,8 +523,18 @@ unsafe extern "C" {
         attention_bias: *const XlaTensorDesc,
         real_len: c_int,
         vocab: c_int,
+        kv_layer_rows: *const c_int,
         kv_width: c_int,
         out_logits: *mut f32,
+        out_kv: *mut f32,
+    ) -> c_int;
+    #[cfg(feature = "test-support")]
+    fn xla_llama_read_slot_kv(
+        c: *mut XlaCtx,
+        slot: c_int,
+        kv_layer_rows: *const c_int,
+        real_len: c_int,
+        kv_width: c_int,
         out_kv: *mut f32,
     ) -> c_int;
     fn xla_llama_prefill_embeddings_ple(
@@ -763,30 +774,14 @@ fn native_ragged_supported(cfg: &RuntimeConfig) -> bool {
     }
 }
 
-/// The dtype of one checkpoint tensor, from the safetensors header only.
-fn checkpoint_tensor_dtype(model_dir: &Path, tensor: &str) -> Result<Option<Dtype>, String> {
-    let single = model_dir.join("model.safetensors");
-    let shards = if single.exists() {
-        vec![single]
-    } else {
-        checkpoint_candidate_shards(model_dir)?
-    };
-    let wrapped = language_model_tensor_name(tensor);
-    for shard in shards {
-        let file =
-            File::open(&shard).map_err(|error| format!("open {}: {error}", shard.display()))?;
-        // Safety: the header is read-only for the lifetime of this scan.
-        let mmap = unsafe { Mmap::map(&file) }
-            .map_err(|error| format!("mmap {}: {error}", shard.display()))?;
-        let tensors = SafeTensors::deserialize(&mmap)
-            .map_err(|error| format!("parse {}: {error}", shard.display()))?;
-        for name in [tensor, wrapped.as_str()] {
-            if let Ok(t) = tensors.tensor(name) {
-                return Ok(Some(t.dtype()));
-            }
-        }
-    }
-    Ok(None)
+/// The dtype of one checkpoint tensor, from the safetensors header only. The
+/// name is resolved like [`checkpoint_tensor_dtypes`] resolves it.
+fn checkpoint_tensor_dtype(
+    model_dir: &Path,
+    cfg: &RuntimeConfig,
+    tensor: &str,
+) -> Result<Option<Dtype>, String> {
+    Ok(checkpoint_tensor_dtypes(model_dir, cfg, &[tensor.to_string()])?.remove(tensor))
 }
 
 /// Whether the checkpoint's LM head tensor is MLX-quantized, so the native
@@ -804,7 +799,7 @@ fn native_head_supported(model_dir: &Path, cfg: &RuntimeConfig) -> Result<bool, 
         names.lm_head
     };
     Ok(matches!(
-        checkpoint_tensor_dtype(model_dir, tensor)?,
+        checkpoint_tensor_dtype(model_dir, cfg, tensor)?,
         Some(Dtype::U32)
     ))
 }
@@ -815,50 +810,69 @@ fn native_head_supported(model_dir: &Path, cfg: &RuntimeConfig) -> Result<bool, 
 /// misinterpreted rather than rejected. The caller falls back to the f16 weight
 /// path on an error.
 fn native_scale_dtype_check(model_dir: &Path, cfg: &RuntimeConfig) -> Result<(), String> {
-    match packed_scale_dtype(model_dir, cfg) {
+    match packed_experts::packed_parts_scale_dtype(model_dir, cfg) {
         Ok(QuantScaleDtype::F16) => Ok(()),
-        Ok(QuantScaleDtype::Bf16) => Err(
-            "MLXCEL_XLA_QUANT=native needs f16 scales/biases and this checkpoint stores bf16"
-                .to_string(),
-        ),
+        Ok(dtype @ (QuantScaleDtype::Bf16 | QuantScaleDtype::F32)) => Err(format!(
+            "MLXCEL_XLA_QUANT=native needs f16 scales/biases and this checkpoint stores {}",
+            dtype.elt()
+        )),
         Err(error) => Err(format!(
             "MLXCEL_XLA_QUANT=native cannot read this checkpoint's affine metadata ({error})"
         )),
     }
 }
 
-/// The dtypes of the named checkpoint tensors (canonical or language-model
-/// wrapped name), from one pass over every shard's safetensors header. A name
-/// absent from every shard is absent from the map.
+/// The packed parts both engines keep whatever `MLXCEL_XLA_QUANT` says: the
+/// per-layer embedding table (issue #4250) and a quantized MoE expert bank
+/// (issue #3585), whose host-memory refusal is the error. Runs after the
+/// projection decision, so the metadata dtype covers every packed part.
+fn resolve_packed_parts(
+    model_dir: &Path,
+    cfg: &mut RuntimeConfig,
+    device: &str,
+) -> Result<(), String> {
+    packed_ple::resolve_packed_ple(model_dir, cfg, device);
+    packed_experts::resolve_packed_experts(model_dir, cfg, device)
+}
+
+/// The dtypes of the named checkpoint tensors, from one pass over every
+/// shard's safetensors header. Each name is resolved as the upload resolves it
+/// ([`resolve_dense_checkpoint_names`]): rewritten to the checkpoint root of
+/// `cfg`'s weight scheme (#4191), then tried canonical and language-model
+/// wrapped. A name absent from every shard is absent from the map; a
+/// checkpoint under no known root keeps the names as written, so its probes
+/// come back absent and the upload reports the missing tensor by name.
 fn checkpoint_tensor_dtypes(
     model_dir: &Path,
+    cfg: &RuntimeConfig,
     wanted: &[String],
 ) -> Result<std::collections::HashMap<String, Dtype>, String> {
-    let single = model_dir.join("model.safetensors");
-    let shards = if single.exists() {
-        vec![single]
-    } else {
-        checkpoint_candidate_shards(model_dir)?
+    let paths = checkpoint_shard_paths(model_dir, &[])?;
+    let maps = crate::checkpoint_shards::map_shards(&paths)?;
+    let shards = crate::checkpoint_shards::Shards::new(&paths, &maps)?;
+    let root = match cfg {
+        RuntimeConfig::Dense(config) => {
+            crate::checkpoint_root::CheckpointRoot::resolve(config.weight_scheme, &|n| {
+                shards.has(n)
+            })
+            .unwrap_or(crate::checkpoint_root::CheckpointRoot::IDENTITY)
+        }
+        RuntimeConfig::Gemma3n(_) => crate::checkpoint_root::CheckpointRoot::IDENTITY,
     };
     let mut found: std::collections::HashMap<String, Dtype> = std::collections::HashMap::new();
-    for shard in shards {
-        let file =
-            File::open(&shard).map_err(|error| format!("open {}: {error}", shard.display()))?;
-        // Safety: the header is read-only for the lifetime of this scan.
-        let mmap = unsafe { Mmap::map(&file) }
-            .map_err(|error| format!("mmap {}: {error}", shard.display()))?;
-        let tensors = SafeTensors::deserialize(&mmap)
-            .map_err(|error| format!("parse {}: {error}", shard.display()))?;
-        for name in wanted {
-            if found.contains_key(name) {
-                continue;
-            }
-            let wrapped = language_model_tensor_name(name);
-            if let Some(t) = [name.as_str(), wrapped.as_str()]
-                .into_iter()
-                .find_map(|candidate| tensors.tensor(candidate).ok())
-            {
+    for name in wanted {
+        let rooted = root.name(name);
+        let wrapped = language_model_tensor_name(&rooted);
+        for candidate in [rooted.as_str(), wrapped.as_str()] {
+            // A per-expert checkpoint stacks into the named bank at upload
+            // (#4191); its dtype is the experts' dtype.
+            let source = match shards.expert_sources(candidate, None)? {
+                Some(sources) => sources[0].clone(),
+                None => candidate.to_string(),
+            };
+            if let Ok(t) = shards.tensor(&source) {
                 found.insert(name.clone(), t.dtype());
+                break;
             }
         }
     }
@@ -868,25 +882,24 @@ fn checkpoint_tensor_dtypes(
 /// The element type of the affine `scales` / `biases` the packed path uploads
 /// raw (issue #603), read from the safetensors headers of every shard. `cfg`
 /// must already have its packed flags set, so the probed tensors are exactly
-/// the `QuantRaw` specs the loader will upload. An error (mixed f16 / bf16
-/// metadata, or another dtype) means the packed path cannot serve this
+/// the `QuantRaw` specs the loader will upload. An error (mixed
+/// f16 / bf16 / f32 metadata, or another dtype) means the packed path cannot serve this
 /// checkpoint; callers fall back to the dequant-at-load path.
 fn packed_scale_dtype(model_dir: &Path, cfg: &RuntimeConfig) -> Result<QuantScaleDtype, String> {
+    // The packed paths run the top-level affine pair only (issue #4193).
+    quant_load::packed_parts_match_top_level(model_dir, cfg)?;
     let wanted: Vec<String> = cfg
         .weight_specs()
         .into_iter()
-        .filter_map(|spec| match spec {
-            WeightSpec::QuantRaw {
-                name,
-                part: QuantPart::Scales | QuantPart::Biases,
-            } => Some(name),
+        .filter_map(|spec| match spec.quant_raw_part() {
+            Some((name, QuantPart::Scales | QuantPart::Biases)) => Some(name.to_string()),
             _ => None,
         })
         .collect();
     if wanted.is_empty() {
         return Ok(QuantScaleDtype::default());
     }
-    let found = checkpoint_tensor_dtypes(model_dir, &wanted)?;
+    let found = checkpoint_tensor_dtypes(model_dir, cfg, &wanted)?;
     let mut parts = Vec::with_capacity(wanted.len());
     for name in &wanted {
         let dtype = found
@@ -895,6 +908,7 @@ fn packed_scale_dtype(model_dir: &Path, cfg: &RuntimeConfig) -> Result<QuantScal
         let resolved = match dtype {
             Dtype::F16 => Some(QuantScaleDtype::F16),
             Dtype::BF16 => Some(QuantScaleDtype::Bf16),
+            Dtype::F32 => Some(QuantScaleDtype::F32),
             _ => None,
         };
         parts.push((name.as_str(), resolved, format!("{dtype:?}")));
@@ -992,7 +1006,12 @@ impl RuntimeConfig {
                 .map(Self::Gemma3n)
                 .map_err(|error| format!("{}: {error}", path.display()));
         }
-        let config = Config::from_json(model_dir)?;
+        let mut config = Config::from_json(model_dir)?;
+        // Both engines load through here, so their decode graphs agree on the
+        // MLA form (issue #4251).
+        if let Some(mla) = config.mla.as_mut() {
+            mla.absorb_decode = mla_absorb_requested();
+        }
         // Issue #3339: refuse a Mamba2 grouping whose gated-norm reference is
         // not settled rather than emit silently different output.
         config.check_ssm_norm_grouping()?;
@@ -1045,19 +1064,19 @@ impl RuntimeConfig {
         }
     }
 
-    /// Whether the checkpoint's MoE expert bank can stay packed (issue #3585).
-    fn supports_packed_experts(&self) -> bool {
-        match self {
-            Self::Dense(config) => config.supports_packed_experts(),
-            Self::Gemma3n(_) => false,
-        }
-    }
-
     /// Keep the MoE expert bank packed (issue #3585); see
     /// `iree_packed_experts::resolve_packed_experts`.
     fn set_packed_experts(&mut self, packed: bool) {
         if let Self::Dense(config) = self {
             config.packed_experts = packed;
+        }
+    }
+
+    /// Keep `embed_tokens_per_layer` packed (issue #4250); see
+    /// `iree_packed_ple::resolve_packed_ple`.
+    fn set_packed_ple(&mut self, packed: bool) {
+        if let Self::Dense(config) = self {
+            config.packed_ple = packed;
         }
     }
 
@@ -1116,6 +1135,13 @@ impl RuntimeConfig {
         }
     }
 
+    fn final_logit_softcap(&self) -> Option<f32> {
+        match self {
+            Self::Dense(config) => config.final_logit_softcap,
+            Self::Gemma3n(config) => config.final_logit_softcap,
+        }
+    }
+
     fn n_layers(&self) -> usize {
         match self {
             Self::Dense(config) => config.n_layers,
@@ -1123,10 +1149,27 @@ impl RuntimeConfig {
         }
     }
 
+    /// The KV cache row each decoder layer reads, in layer order: its own, or
+    /// its donor's for a KV-shared layer (issue #4248).
+    ///
+    /// # Errors
+    ///
+    /// Names the first layer that reads no K/V, such as an SSM block.
+    #[cfg(any(feature = "test-support", feature = "diagnostics"))]
+    fn kv_layer_rows(&self) -> Result<Vec<c_int>, String> {
+        let rows = match self {
+            Self::Dense(config) => config.kv_layer_rows()?,
+            Self::Gemma3n(config) => config.layer_to_cache()?,
+        };
+        rows.into_iter()
+            .map(|row| checked_ffi_int(row, "KV cache row"))
+            .collect()
+    }
+
     fn quantization(&self) -> Option<QuantConfig> {
         match self {
-            Self::Dense(config) => config.quantization,
-            Self::Gemma3n(config) => config.quantization,
+            Self::Dense(config) => config.quantization.clone(),
+            Self::Gemma3n(config) => config.quantization.clone(),
         }
     }
 
@@ -1135,11 +1178,25 @@ impl RuntimeConfig {
             Self::Dense(config) => weight_specs(config),
             Self::Gemma3n(config) => gemma3n_weight_specs(config)
                 .into_iter()
-                .map(|spec| match spec {
-                    Gemma3nWeightSpec::Tensor(name) => WeightSpec::Whole(name),
-                    Gemma3nWeightSpec::Projection(name) => WeightSpec::Proj(name),
-                })
+                .map(Into::into)
                 .collect(),
+        }
+    }
+
+    /// Every weight the loader reads with its logical checkpoint shape, from
+    /// the graph's argument declarations (issue #4272).
+    fn graph_weight_shapes(&self) -> Result<Vec<(WeightSpec, Vec<usize>)>, String> {
+        match self {
+            Self::Dense(config) => crate::emitter::graph_weight_shapes(config),
+            Self::Gemma3n(config) => crate::emitter::gemma3n_graph_weight_shapes(config),
+        }
+    }
+
+    /// The routed expert count a per-expert checkpoint must match.
+    fn experts(&self) -> Option<usize> {
+        match self {
+            Self::Dense(config) => config.moe.as_ref().map(|moe| moe.n_experts),
+            Self::Gemma3n(_) => None,
         }
     }
 
@@ -1156,6 +1213,19 @@ impl RuntimeConfig {
 
     fn supports_f16_resident(&self) -> bool {
         matches!(self, Self::Dense(config) if config.supports_f16_resident())
+    }
+
+    /// The shim's embeddings-entry kind: 0 the ordinary
+    /// `prefill_embeddings.main`, 1 Gemma3n's `prefill_embeddings_ple.main`
+    /// with its dense PLE argument, 2 no embeddings entry because the graphs
+    /// build their per-layer input embeddings from the token ids (Gemma 4
+    /// E2B / E4B, issue #4234).
+    fn prefill_embeddings_kind(&self) -> c_int {
+        match self {
+            Self::Dense(config) if config.per_layer_input.is_some() => 2,
+            Self::Dense(_) => 0,
+            Self::Gemma3n(_) => 1,
+        }
     }
 
     fn dense_ple_shape(&self) -> Option<[usize; 3]> {
@@ -1424,8 +1494,11 @@ fn gemma3n_native_qmv_eligibility(
 }
 
 fn gemma3n_native_qmv(device: &str, config: &Gemma3nConfig) -> Result<bool, String> {
-    let enabled =
-        gemma3n_native_qmv_eligibility(device, config.quantization, gemma3n_qmv_is_available())?;
+    let enabled = gemma3n_native_qmv_eligibility(
+        device,
+        config.quantization.clone(),
+        gemma3n_qmv_is_available(),
+    )?;
     if enabled {
         config.validate_native_cuda_dispatches()?;
     }
@@ -1436,46 +1509,31 @@ fn gemma3n_native_qmv(device: &str, config: &Gemma3nConfig) -> Result<bool, Stri
 mod gemma3n_qmv_eligibility_tests {
     use super::*;
 
-    const Q4_GROUP64: Option<QuantConfig> = Some(QuantConfig {
-        bits: 4,
-        group_size: 64,
-    });
+    fn q4_group64() -> Option<QuantConfig> {
+        Some(QuantConfig::affine(4, 64))
+    }
 
     #[test]
     fn cuda_q4_requires_native_qmv_and_exact_group_contract() {
-        assert!(gemma3n_native_qmv_eligibility("cuda", Q4_GROUP64, true).unwrap());
+        assert!(gemma3n_native_qmv_eligibility("cuda", q4_group64(), true).unwrap());
         assert!(
-            gemma3n_native_qmv_eligibility("cuda", Q4_GROUP64, false)
+            gemma3n_native_qmv_eligibility("cuda", q4_group64(), false)
                 .unwrap_err()
                 .contains("refusing the numerically different dot fallback")
         );
         assert!(
-            gemma3n_native_qmv_eligibility(
-                "cuda",
-                Some(QuantConfig {
-                    bits: 4,
-                    group_size: 32,
-                }),
-                true,
-            )
-            .unwrap_err()
-            .contains("group_size=64")
+            gemma3n_native_qmv_eligibility("cuda", Some(QuantConfig::affine(4, 32)), true,)
+                .unwrap_err()
+                .contains("group_size=64")
         );
     }
 
     #[test]
     fn only_cuda_q4_selects_native_qmv() {
-        assert!(!gemma3n_native_qmv_eligibility("local-task", Q4_GROUP64, true).unwrap());
+        assert!(!gemma3n_native_qmv_eligibility("local-task", q4_group64(), true).unwrap());
         assert!(
-            !gemma3n_native_qmv_eligibility(
-                "cuda",
-                Some(QuantConfig {
-                    bits: 8,
-                    group_size: 64,
-                }),
-                true,
-            )
-            .unwrap()
+            !gemma3n_native_qmv_eligibility("cuda", Some(QuantConfig::affine(8, 64)), true,)
+                .unwrap()
         );
         assert!(!gemma3n_native_qmv_eligibility("cuda", None, true).unwrap());
     }
@@ -1634,7 +1692,7 @@ pub(crate) fn compile_one_to<S: AsRef<str>>(
     // Atomic and owner-only: the compiler reads this file back, so it must not
     // be written through an entry planted at its name (#3248).
     crate::cache_dir::write_private_atomic(&mlir_path, mlir.as_bytes())?;
-    let mut cmd = Command::new(iree_compile);
+    let mut cmd = crate::tool_process::tool_command(iree_compile);
     cmd.arg("--iree-input-type=stablehlo");
     for flag in flags {
         cmd.arg(flag.as_ref());
@@ -1761,10 +1819,37 @@ const AGGRESSIVE_FUSION_FLAG: &str = "--iree-dispatch-creation-enable-aggressive
 /// (IREE 3.12.0rc20260721). The Jamba, Qwen2-MoE and OLMoE ragged decode goldens
 /// all fail that way with the flag and compile without it. Sigmoid routing
 /// (#3411) already uses a single-result argmax and keeps the flag.
-fn decode_compile_flags(cfg: &RuntimeConfig, flags: &[String]) -> Vec<String> {
+///
+/// issue #4196: a multi-row decode (the ragged continuous-batching graph)
+/// whose MoE routes more than six experts per token stays on the defaults as
+/// well ([`Config::multi_row_decode_needs_default_fusion`]). The routers pick their top-k with one
+/// argmax-and-mask step per expert, and with aggressive fusion and two or more
+/// rows iree-compile's CUDA compile time grows without bound in k. On the
+/// GLM-4.5-Air graph (3 layers, 128 experts) at top-k 8 or 7 it did not finish
+/// in 170 s at any batch of 2 to 8, where top-k 6 compiles in 10 s at batch 8
+/// and the default flags compile every case in about 6 s (IREE 3.14.0). The
+/// single-row decode compiles in 2 s at top-k 8 and keeps the flag. The rule
+/// reads only top-k, so it also moves GLM-4.5 (top-8) and Kimi-Linear (top-8
+/// sigmoid) ragged decodes to the defaults; Nemotron-H and dots.llm1 (top-6)
+/// keep the flag.
+///
+/// issue #4234: a decode with per-layer input embeddings (Gemma 4 E2B / E4B)
+/// stays on the defaults, for the reason Gemma3n does. The scaled input
+/// embedding feeds both the first layer's RMSNorm and the per-layer
+/// projection, and aggressive fusion pulls that multi-use producer into the
+/// RMSNorm reduction dispatch as a second, unreduced result, which the CUDA
+/// `VectorDistribute` pipeline cannot distribute (`'func.func' op failed to
+/// distribute` on the `[1536]` reduction of gemma-4-e2b, single-row and
+/// ragged; IREE 3.14.0). The tiny fixture compiles either way, so the guard is
+/// `decode_flags_tests::gemma4_e2b_cuda_decode_compiles` on the checkpoint's
+/// own config.
+fn decode_compile_flags(cfg: &RuntimeConfig, decode_rows: usize, flags: &[String]) -> Vec<String> {
     let mut decode_flags = flags.to_vec();
     match cfg {
         RuntimeConfig::Dense(config) if config.has_softmax_moe() => {}
+        RuntimeConfig::Dense(config)
+            if config.multi_row_decode_needs_default_fusion(decode_rows) => {}
+        RuntimeConfig::Dense(config) if config.per_layer_input.is_some() => {}
         RuntimeConfig::Dense(_) => decode_flags.push(AGGRESSIVE_FUSION_FLAG.to_string()),
         RuntimeConfig::Gemma3n(_) => {}
     }
@@ -1773,6 +1858,10 @@ fn decode_compile_flags(cfg: &RuntimeConfig, flags: &[String]) -> Vec<String> {
 
 #[path = "iree_packed_experts.rs"]
 mod packed_experts;
+#[path = "iree_packed_ple.rs"]
+mod packed_ple;
+#[path = "iree_quant_load.rs"]
+mod quant_load;
 
 #[cfg(test)]
 #[path = "iree_decode_flags_tests.rs"]
@@ -1807,6 +1896,7 @@ fn compile_bundle(
     prefill_embeddings_deepstack: Option<(&str, &str)>,
     decode_mlir: &str,
     decode_tag: &str,
+    decode_rows: usize,
 ) -> Result<CompiledBundle, String> {
     let iree_compile = iree_compile_bin()?;
     if !iree_compile.exists() {
@@ -1817,7 +1907,7 @@ fn compile_bundle(
     }
     let cache = crate::cache_dir::xla_cache_dir(crate::cache_dir::XlaCache::Vmfb)?;
     let flags = bundle_compile_flags(device, cfg, gemma3n_qmv || native_cuda_ptx, &cache)?;
-    let decode_flags = decode_compile_flags(cfg, &flags);
+    let decode_flags = decode_compile_flags(cfg, decode_rows, &flags);
     let pre = compile_one(
         &iree_compile,
         prefill_mlir,
@@ -1906,11 +1996,14 @@ fn compile_vmfbs(
             // Issue #3339 (carry-over from #3338): the embeddings prefill has no
             // recurrent-state contract and refuses a recurrent config, so a
             // recurrent bundle is the token prefill plus the decode only.
-            let prefill_embeddings = if config.has_recurrent_state() {
-                None
-            } else {
-                Some(emit_prefill_embeddings_with(config, true, precision)?)
-            };
+            // A per-layer-input config (Gemma 4 E2B / E4B, #4234) has none
+            // either: its per-layer embeddings come from the token ids.
+            let prefill_embeddings =
+                if config.has_recurrent_state() || config.per_layer_input.is_some() {
+                    None
+                } else {
+                    Some(emit_prefill_embeddings_with(config, true, precision)?)
+                };
             (
                 emit_prefill_with(config, true, precision),
                 prefill_embeddings,
@@ -1947,6 +2040,7 @@ fn compile_vmfbs(
             .map(|mlir| (mlir, "prefill_embeddings_deepstack")),
         &decode,
         "decode",
+        1,
     )
 }
 
@@ -2039,64 +2133,71 @@ fn merge_dense_name_scheme(
     }
 }
 
-/// Resolve dense-language weights from either a standalone checkpoint or the
-/// `language_model.*` namespace used by LLaVA wrappers.
-///
-/// A single-file checkpoint defers namespace detection until its safetensors
-/// header is open. A sharded checkpoint scans every shard named by the index
-/// instead of trusting an individual `weight_map` entry: the pinned Youtu-VL
-/// index points `model.embed_tokens.weight` at the wrong shard even though the
-/// tensor itself is present. The scan still rejects missing, duplicate, or
-/// mixed-namespace tensors.
-fn resolve_dense_weight_sources(
-    model_dir: &Path,
-    names: &[String],
-) -> Result<(Vec<PathBuf>, Option<DenseCheckpointNames>), String> {
+/// The shard files a checkpoint's tensors may live in: the single
+/// `model.safetensors` when present, else every shard the index names (or the
+/// directory's shards for a stale index), plus any `extra` shard a family
+/// resolver found its tensors in.
+fn checkpoint_shard_paths(model_dir: &Path, extra: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let single = model_dir.join("model.safetensors");
-    if single.exists() {
-        return Ok((vec![single; names.len()], None));
-    }
-    let candidate_shards = checkpoint_candidate_shards(model_dir)?;
-    let mut resolved: Vec<Option<PathBuf>> = vec![None; names.len()];
+    let mut paths = if single.exists() {
+        vec![single]
+    } else {
+        checkpoint_candidate_shards(model_dir)?
+    };
+    paths.extend(extra.iter().cloned());
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
+/// Resolve the checkpoint name of each dense-language weight: a standalone
+/// checkpoint, the `language_model.*` namespace used by LLaVA wrappers, and
+/// the scheme's own wrapper roots (`root`, #4191). A stacked MoE expert bank
+/// also resolves when the checkpoint stores its experts one tensor each.
+///
+/// Every shard is indexed by name instead of trusting an individual
+/// `weight_map` entry: the pinned Youtu-VL index points
+/// `model.embed_tokens.weight` at the wrong shard even though the tensor
+/// itself is present. Missing, duplicate, or mixed-namespace tensors are
+/// still refused, naming the expected tensor.
+fn resolve_dense_checkpoint_names(
+    shards: &crate::checkpoint_shards::Shards<'_>,
+    names: &[String],
+    root: crate::checkpoint_root::CheckpointRoot,
+    experts: Option<usize>,
+) -> Result<Vec<String>, String> {
+    let mut resolved: Vec<Option<String>> = vec![None; names.len()];
     let mut scheme = None;
-    for shard in candidate_shards {
-        let file =
-            File::open(&shard).map_err(|error| format!("open {}: {error}", shard.display()))?;
-        // Safety: the file is read-only for the lifetime of this header scan.
-        let mmap = unsafe { Mmap::map(&file) }
-            .map_err(|error| format!("mmap {}: {error}", shard.display()))?;
-        let tensors = SafeTensors::deserialize(&mmap)
-            .map_err(|error| format!("parse {}: {error}", shard.display()))?;
-        for (index, canonical) in names.iter().enumerate() {
-            let wrapped = language_model_tensor_name(canonical);
-            let has_canonical = tensors.tensor(canonical).is_ok();
-            let has_wrapped = tensors.tensor(&wrapped).is_ok();
-            let observed = match (has_canonical, has_wrapped) {
-                (false, false) => continue,
-                (true, false) => DenseCheckpointNames::Canonical,
-                (false, true) => DenseCheckpointNames::LanguageModelPrefixed,
-                (true, true) => {
-                    return Err(format!(
-                        "dense checkpoint {} contains both `{canonical}` and `{wrapped}`",
-                        shard.display()
-                    ));
-                }
-            };
-            if let Some(previous) = &resolved[index] {
+    for (index, expected) in names.iter().enumerate() {
+        let canonical = root.name(expected);
+        let wrapped = language_model_tensor_name(&canonical);
+        let has_canonical = shards.resolves(&canonical, experts)?;
+        let has_wrapped = shards.resolves(&wrapped, experts)?;
+        let (observed, name) = match (has_canonical, has_wrapped) {
+            (false, false) => continue,
+            (true, false) => (DenseCheckpointNames::Canonical, canonical),
+            (false, true) => (DenseCheckpointNames::LanguageModelPrefixed, wrapped),
+            (true, true) => {
                 return Err(format!(
-                    "dense tensor `{canonical}` is duplicated in {} and {}",
-                    previous.display(),
-                    shard.display()
+                    "dense checkpoint contains both `{canonical}` and `{wrapped}`"
                 ));
             }
-            resolved[index] = Some(shard.clone());
-            scheme = merge_dense_name_scheme(scheme, observed)?;
+        };
+        if let Some((first, second)) = shards.duplicate(&name) {
+            return Err(format!(
+                "dense tensor `{name}` is duplicated in {} and {}",
+                first.display(),
+                second.display()
+            ));
         }
+        resolved[index] = Some(name);
+        scheme = merge_dense_name_scheme(scheme, observed)?;
     }
     let missing = resolved
         .iter()
         .zip(names)
-        .filter_map(|(path, name)| path.is_none().then_some(name.as_str()))
+        .filter(|(name, _)| name.is_none())
+        .map(|(_, expected)| root.name(expected))
         .collect::<Vec<_>>();
     if !missing.is_empty() {
         return Err(format!(
@@ -2105,19 +2206,18 @@ fn resolve_dense_weight_sources(
             missing
                 .iter()
                 .take(8)
-                .copied()
+                .cloned()
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
     }
-    let scheme = scheme.ok_or_else(|| "dense checkpoint has no graph weights".to_string())?;
-    Ok((
-        resolved
-            .into_iter()
-            .map(|path| path.expect("missing paths rejected above"))
-            .collect(),
-        Some(scheme),
-    ))
+    if scheme.is_none() {
+        return Err("dense checkpoint has no graph weights".to_string());
+    }
+    Ok(resolved
+        .into_iter()
+        .map(|name| name.expect("missing names rejected above"))
+        .collect())
 }
 
 fn resolve_molmo2_weight_sources(
@@ -2430,6 +2530,25 @@ mod checkpoint_name_tests {
         }
     }
 
+    /// The runtime config is where the switch reaches the decode graphs of both
+    /// engines (issue #4251); a parsed config alone expands.
+    #[test]
+    fn the_runtime_config_applies_the_mla_absorb_switch() {
+        let json = include_str!("../assets/deepseek-v3-tiny/config.json");
+        let parsed = Config::from_json_str(json).unwrap();
+        assert!(!parsed.mla.unwrap().absorb_decode);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), json).unwrap();
+        let RuntimeConfig::Dense(config) = RuntimeConfig::from_json(dir.path(), 8).unwrap() else {
+            panic!("a dense config");
+        };
+        assert_eq!(
+            config.mla.unwrap().absorb_decode,
+            mla_absorb_requested(),
+            "the loader applies the switch"
+        );
+    }
+
     #[test]
     fn recurrent_runtime_pins_f32_unless_precision_is_explicit() {
         // Issue #3340: an f16 Mamba2 state drifts from the HF fp32 reference on
@@ -2629,6 +2748,98 @@ mod checkpoint_name_tests {
     }
 }
 
+/// The shard files `cfg`'s language weights `names` are read from, and their
+/// checkpoint names when the family has its own resolver (Gemma3n, Molmo2).
+fn language_shard_paths(
+    model_dir: &Path,
+    cfg: &RuntimeConfig,
+    names: &[String],
+) -> Result<(Vec<PathBuf>, Option<Vec<String>>), String> {
+    let (family_paths, family_names) = match cfg {
+        RuntimeConfig::Gemma3n(_) => {
+            let (paths, scheme) = resolve_gemma3n_weight_sources(model_dir, names)?;
+            let checkpoint = names
+                .iter()
+                .map(|name| checkpoint_tensor_name(Some(scheme), name))
+                .collect::<Result<Vec<_>, _>>()?;
+            (paths, Some(checkpoint))
+        }
+        RuntimeConfig::Dense(config) if config.weight_scheme == WeightScheme::Molmo2 => (
+            resolve_molmo2_weight_sources(model_dir, names)?,
+            Some(
+                names
+                    .iter()
+                    .map(|n| language_model_tensor_name(n))
+                    .collect(),
+            ),
+        ),
+        RuntimeConfig::Dense(_) => (Vec::new(), None),
+    };
+    Ok((
+        checkpoint_shard_paths(model_dir, &family_paths)?,
+        family_names,
+    ))
+}
+
+/// The checkpoint name of each of `cfg`'s language weights `names`:
+/// `family_names` when [`language_shard_paths`] resolved them, else the dense
+/// resolution over `shards`.
+fn resolve_checkpoint_names(
+    cfg: &RuntimeConfig,
+    shards: &crate::checkpoint_shards::Shards<'_>,
+    names: &[String],
+    family_names: Option<Vec<String>>,
+) -> Result<Vec<String>, String> {
+    match (family_names, cfg) {
+        (Some(names), _) => Ok(names),
+        (None, RuntimeConfig::Dense(config)) => {
+            let root =
+                crate::checkpoint_root::CheckpointRoot::resolve(config.weight_scheme, &|n| {
+                    shards.has(n)
+                })?;
+            resolve_dense_checkpoint_names(shards, names, root, cfg.experts())
+        }
+        (None, RuntimeConfig::Gemma3n(_)) => unreachable!("Gemma3n names resolve above"),
+    }
+}
+
+/// Compare the header shape of every language weight with the shape `cfg`'s
+/// graph declares for it ([`crate::checkpoint_shapes`], issue #4272).
+/// `checkpoint_names` holds the resolved name of each of `names`.
+fn check_checkpoint_shapes(
+    cfg: &RuntimeConfig,
+    shards: &crate::checkpoint_shards::Shards<'_>,
+    names: &[String],
+    checkpoint_names: &[String],
+) -> Result<(), String> {
+    let resolved: std::collections::HashMap<&str, &str> = names
+        .iter()
+        .map(String::as_str)
+        .zip(checkpoint_names.iter().map(String::as_str))
+        .collect();
+    let experts = cfg.experts();
+    // A raw packed upload copies the companions whatever the weight's dtype,
+    // and the shape check reads companions of `U32` weights only.
+    for spec in cfg.weight_specs() {
+        if let Some((name, QuantPart::Packed)) = spec.quant_raw_part()
+            && let Some((dtype, _)) = shards.header_or_restack(resolved[name], experts)?
+            && dtype != Dtype::U32
+        {
+            return Err(format!("quant part {name} dtype {dtype:?}, expected U32"));
+        }
+    }
+    crate::checkpoint_shapes::check_weight_shapes(
+        &cfg.graph_weight_shapes()?,
+        cfg.quantization().as_ref(),
+        &resolved,
+        &|name| {
+            Ok(shards
+                .header_or_restack(name, experts)?
+                .map(|(dtype, shape)| (format!("{dtype:?}"), shape)))
+        },
+    )
+}
+
 /// Load the weights bf16 -> f32 in the emitter's arg order, returning the owned
 /// f32 buffers (kept alive until the shim copies them) plus the flat (ptr, rank,
 /// dims) arrays the C ABI takes. `cfg` fixes the layer count and weight order.
@@ -2680,203 +2891,61 @@ where
     }
     let specs = cfg.weight_specs();
     let names: Vec<String> = specs.iter().map(|s| s.tensor_name().to_string()).collect();
-    let (shard_paths, mut dense_name_scheme, gemma3n_name_scheme) = match cfg {
-        RuntimeConfig::Gemma3n(_) => {
-            let (paths, scheme) = resolve_gemma3n_weight_sources(model_dir, &names)?;
-            (paths, None, Some(scheme))
-        }
-        RuntimeConfig::Dense(config) => {
-            if config.weight_scheme == WeightScheme::Molmo2 {
-                (
-                    resolve_molmo2_weight_sources(model_dir, &names)?,
-                    Some(DenseCheckpointNames::LanguageModelPrefixed),
-                    None,
-                )
-            } else {
-                let (paths, scheme) = resolve_dense_weight_sources(model_dir, &names)?;
-                (paths, scheme, None)
-            }
-        }
-    };
+    // Resolve every graph weight to its checkpoint name first, then read each
+    // tensor and its quantization companions by name from whichever shard
+    // stores it (#4191): companions are not always in their weight's shard.
+    let (shard_paths, family_names) = language_shard_paths(model_dir, cfg, &names)?;
+    let shard_maps = crate::checkpoint_shards::map_shards(&shard_paths)?;
+    let shards = crate::checkpoint_shards::Shards::new(&shard_paths, &shard_maps)?;
+    let experts = cfg.experts();
+    let checkpoint_names = resolve_checkpoint_names(cfg, &shards, &names, family_names)?;
+    // Headers only: a tensor whose shape disagrees with the config is refused
+    // before any tensor is restacked, widened or uploaded (#4272).
+    check_checkpoint_shapes(cfg, &shards, &names, &checkpoint_names)?;
 
-    // Group weight indices by shard so each shard file is opened/mmap'd once; the
-    // results are placed by index, preserving the emitter's arg order.
-    let mut by_shard: std::collections::BTreeMap<&Path, Vec<usize>> =
+    // Group weight indices by checkpoint tensor so a fused tensor (`qkv_proj`,
+    // `gate_up_proj`, `att_proj`, `ff_proj`) is dequantized once per layer
+    // instead of once per slice, visiting tensors shard by shard. The results
+    // are placed by index, preserving the emitter's arg order.
+    let mut by_tensor: std::collections::BTreeMap<(Option<&Path>, &str), Vec<usize>> =
         std::collections::BTreeMap::new();
-    for (i, p) in shard_paths.iter().enumerate() {
-        by_shard.entry(p.as_path()).or_default().push(i);
+    for (i, checkpoint_name) in checkpoint_names.iter().enumerate() {
+        by_tensor
+            .entry((shards.shard_of(checkpoint_name), checkpoint_name.as_str()))
+            .or_default()
+            .push(i);
     }
-
-    for (shard, idxs) in by_shard {
-        let file = File::open(shard).map_err(|e| format!("open {}: {e}", shard.display()))?;
-        // Safety: the file is read-only for the lifetime of the mmap below.
-        let mmap =
-            unsafe { Mmap::map(&file) }.map_err(|e| format!("mmap {}: {e}", shard.display()))?;
-        let st = SafeTensors::deserialize(&mmap)
-            .map_err(|e| format!("parse {}: {e}", shard.display()))?;
-        let mut by_tensor: std::collections::BTreeMap<&str, Vec<usize>> =
-            std::collections::BTreeMap::new();
-        for &i in &idxs {
-            by_tensor.entry(names[i].as_str()).or_default().push(i);
-        }
-        for (name, tensor_idxs) in by_tensor {
-            let (checkpoint_name, t) = match cfg {
-                RuntimeConfig::Gemma3n(_) => {
-                    let checkpoint_name = checkpoint_tensor_name(gemma3n_name_scheme, name)?;
-                    let tensor = st.tensor(&checkpoint_name).map_err(|error| {
-                        format!(
-                            "resolved weight {checkpoint_name} (canonical {name}) in {}: {error}",
-                            shard.display()
-                        )
-                    })?;
-                    (checkpoint_name, tensor)
-                }
-                RuntimeConfig::Dense(_) => {
-                    let checkpoint_name = match dense_name_scheme {
-                        Some(DenseCheckpointNames::Canonical) => name.to_string(),
-                        Some(DenseCheckpointNames::LanguageModelPrefixed) => {
-                            language_model_tensor_name(name)
-                        }
-                        None => {
-                            if st.tensor(name).is_ok() {
-                                dense_name_scheme = Some(DenseCheckpointNames::Canonical);
-                                name.to_string()
-                            } else {
-                                let wrapped = language_model_tensor_name(name);
-                                st.tensor(&wrapped).map_err(|error| {
-                                    format!(
-                                        "resolved neither canonical weight {name} nor wrapped \
-                                         weight {wrapped} in {}: {error}",
-                                        shard.display()
-                                    )
-                                })?;
-                                dense_name_scheme =
-                                    Some(DenseCheckpointNames::LanguageModelPrefixed);
-                                wrapped
-                            }
-                        }
-                    };
-                    let tensor = st.tensor(&checkpoint_name).map_err(|error| {
-                        format!(
-                            "resolved weight {checkpoint_name} (canonical {name}) in {}: {error}",
-                            shard.display()
-                        )
-                    })?;
-                    (checkpoint_name, tensor)
-                }
-            };
+    {
+        for ((_, checkpoint_name), tensor_idxs) in by_tensor {
+            let name = names[tensor_idxs[0]].as_str();
+            let checkpoint_name = checkpoint_name.to_string();
+            let t = shards
+                .tensor_or_restack(&checkpoint_name, experts)
+                .map_err(|error| {
+                    format!("resolved weight {checkpoint_name} (canonical {name}): {error}")
+                })?;
 
             let needs_widened = tensor_idxs
                 .iter()
-                .any(|&i| !matches!(specs[i], WeightSpec::QuantRaw { .. }));
+                .any(|&i| specs[i].quant_raw_part().is_none());
             let widen_started = std::time::Instant::now();
             let widened: Option<(Vec<f32>, Vec<usize>)> = if needs_widened {
                 // Widen the whole tensor to row-major `[out, in]` (or `[out]`) f32 (the
                 // graph's dtype): an MLX affine `U32`-packed weight is dequantized (the
                 // layernorms / biases are not quantized and take the widen path).
                 Some(if t.dtype() == Dtype::U32 {
-                    let qc = cfg.quantization().ok_or_else(|| {
-                        format!(
-                            "weight {name} is U32 (quantized) but config.json has no `quantization`"
-                        )
-                    })?;
-                    let prefix = checkpoint_name.strip_suffix(".weight").ok_or_else(|| {
-                        format!("quantized weight {checkpoint_name} does not end in `.weight`")
-                    })?;
-                    let scales_name = format!("{prefix}.scales");
-                    let biases_name = format!("{prefix}.biases");
-                    let scales = st.tensor(&scales_name).map_err(|e| {
-                        format!("{scales_name} (for {name}) in {}: {e}", shard.display())
-                    })?;
-                    let biases = st.tensor(&biases_name).map_err(|e| {
-                        format!("{biases_name} (for {name}) in {}: {e}", shard.display())
-                    })?;
-                    let sb_dtype = match (scales.dtype(), biases.dtype()) {
-                        (Dtype::F16, Dtype::F16) => Dtype::F16,
-                        (Dtype::BF16, Dtype::BF16) => Dtype::BF16,
-                        (Dtype::F32, Dtype::F32)
-                            if matches!(
-                                cfg,
-                                RuntimeConfig::Dense(config)
-                                    if config.weight_scheme == WeightScheme::Molmo2
-                            ) =>
-                        {
-                            Dtype::F32
-                        }
-                        (s, b) => {
-                            return Err(format!(
-                                "{prefix} scales/biases dtype {s:?}/{b:?}, expected a matching F16/BF16 pair or Molmo2 F32 pair"
-                            ));
-                        }
-                    };
-                    let shape = t.shape();
-                    match shape.len() {
-                        2 => {
-                            let (out, in_packed) = (shape[0], shape[1]);
-                            let in_ = in_packed * (32 / qc.bits);
-                            let d = if matches!(cfg, RuntimeConfig::Gemma3n(_)) {
-                                if sb_dtype != Dtype::BF16 {
-                                    return Err(format!(
-                                        "{prefix} uses F16 affine scales/biases, but Gemma3n requires BF16 affine metadata"
-                                    ));
-                                }
-                                dequantize_affine_bf16_sequential(
-                                    t.data(),
-                                    scales.data(),
-                                    biases.data(),
-                                    out,
-                                    in_packed,
-                                    qc.bits,
-                                    qc.group_size,
-                                )
-                            } else if sb_dtype == Dtype::F32 {
-                                dequantize_affine_f32(
-                                    t.data(),
-                                    scales.data(),
-                                    biases.data(),
-                                    out,
-                                    in_packed,
-                                    qc.bits,
-                                    qc.group_size,
-                                )
-                            } else {
-                                dequantize_affine(
-                                    t.data(),
-                                    scales.data(),
-                                    biases.data(),
-                                    out,
-                                    in_packed,
-                                    qc.bits,
-                                    qc.group_size,
-                                    sb_dtype == Dtype::BF16,
-                                )
-                            }
-                            .map_err(|e| format!("dequantize {name}: {e}"))?;
-                            (d, vec![out, in_])
-                        }
-                        3 => {
-                            let (experts, out, in_packed) = (shape[0], shape[1], shape[2]);
-                            let in_ = in_packed * (32 / qc.bits);
-                            let d = dequantize_affine_stacked(
-                                t.data(),
-                                scales.data(),
-                                biases.data(),
-                                experts,
-                                out,
-                                in_packed,
-                                qc.bits,
-                                qc.group_size,
-                                sb_dtype == Dtype::BF16,
-                            )
-                            .map_err(|e| format!("dequantize stacked {name}: {e}"))?;
-                            (d, vec![experts, out, in_])
-                        }
-                        r => {
-                            return Err(format!(
-                                "quantized weight {name} rank {r} not in {{2, 3}}"
-                            ));
-                        }
-                    }
+                    // Each packed tensor resolves to its own spec from its
+                    // header through the shared plan (issue #4193), with the
+                    // tensor and its companions read by name from any shard
+                    // (or restacked from per-expert tensors, #4191).
+                    quant_load::dequantize_packed(
+                        cfg,
+                        &shards,
+                        experts,
+                        name,
+                        &checkpoint_name,
+                        &t,
+                    )?
                 } else {
                     let d = match t.dtype() {
                         Dtype::BF16 => bf16_to_f32(t.data()),
@@ -2904,7 +2973,13 @@ where
             let mut owned_widened = widened;
             for i in tensor_idxs {
                 remaining -= 1;
-                if let WeightSpec::QuantRaw { part, .. } = &specs[i] {
+                if let Some((_, part)) = specs[i].quant_raw_part() {
+                    // A row band of a fused projection (issue #4200) uploads
+                    // rows `[start, end)` of the part.
+                    let band = match &specs[i] {
+                        WeightSpec::QuantRawRows { start, end, .. } => Some((*start, *end)),
+                        _ => None,
+                    };
                     let (code, expect) = match part {
                         QuantPart::Packed => (WDT_U32, Dtype::U32),
                         // issue #603: the dtype the emitter declared for this arg.
@@ -2913,6 +2988,7 @@ where
                             let expect = match dtype {
                                 QuantScaleDtype::F16 => Dtype::F16,
                                 QuantScaleDtype::Bf16 => Dtype::BF16,
+                                QuantScaleDtype::F32 => Dtype::F32,
                             };
                             (dtype.weight_dtype_code() as c_int, expect)
                         }
@@ -2929,7 +3005,7 @@ where
                     // shape `take_moe_weights` declares (one expert per row).
                     let shape = match t.shape() {
                         [rows, cols] => [*rows, *cols],
-                        [experts, out, cols] => [*experts, out * cols],
+                        [experts, out, cols] if band.is_none() => [*experts, out * cols],
                         other => {
                             return Err(format!(
                                 "quant part {name} is rank {} (expected 2, or 3 for an expert bank)",
@@ -2937,10 +3013,30 @@ where
                             ));
                         }
                     };
+                    let (bytes, shape) = match band {
+                        None => (t.data().to_vec(), shape),
+                        Some((start, end)) => {
+                            let row_bytes = t
+                                .data()
+                                .len()
+                                .checked_div(shape[0])
+                                .ok_or_else(|| format!("quant part {name} has no rows"))?;
+                            let band = (start < end && end <= shape[0])
+                                .then(|| t.data().get(start * row_bytes..end * row_bytes))
+                                .flatten()
+                                .ok_or_else(|| {
+                                    format!(
+                                        "quant part {name}: rows {start}..{end} are outside its {} rows",
+                                        shape[0]
+                                    )
+                                })?;
+                            (band.to_vec(), [end - start, shape[1]])
+                        }
+                    };
                     let mut dims = [0i64; 4];
                     dims[0] = checked_ffi_i64(shape[0], &format!("weight {name} dim 0"))?;
                     dims[1] = checked_ffi_i64(shape[1], &format!("weight {name} dim 1"))?;
-                    emit_weight!(i, WeightBuf::Raw(t.data().to_vec()), code, 2, dims)?;
+                    emit_weight!(i, WeightBuf::Raw(bytes), code, 2, dims)?;
                     continue;
                 }
 
@@ -3038,6 +3134,31 @@ where
                             emit_weight!(i, WeightBuf::F32(data), WDT_F32, 2, dims)?;
                         }
                     }
+                    WeightSpec::ExpertRows { start, end, .. } => {
+                        // A fused expert bank's row band (issue #4196): f32
+                        // `[E, end - start, in]`, uploaded as stored like `Whole`.
+                        // The band must be the gate or the up half the shared
+                        // split rule gives for this checkpoint shape.
+                        let split = mlxcel_model_spec::fused_gate_up::split_fused_gate_up(shape)
+                            .map_err(|e| format!("weight {name}: {e}"))?;
+                        if ![&split.gate, &split.up].contains(&&(*start..*end)) {
+                            return Err(format!(
+                                "weight {name} has shape {shape:?}, whose gate/up halves are \
+                                 {:?} / {:?}; the config expects rows {start}..{end}",
+                                split.gate, split.up
+                            ));
+                        }
+                        let sliced =
+                            crate::weights::slice_expert_rows(data_ref, shape, *start, *end)
+                                .map_err(|e| format!("expert row slice {name}: {e}"))?;
+                        dims[0] = checked_ffi_i64(shape[0], &format!("weight {name} experts"))?;
+                        dims[1] = checked_ffi_i64(*end - *start, &format!("weight {name} rows"))?;
+                        dims[2] = checked_ffi_i64(shape[2], &format!("weight {name} cols"))?;
+                        if remaining == 0 {
+                            drop(owned_widened.take());
+                        }
+                        emit_weight!(i, WeightBuf::F32(sliced), WDT_F32, 3, dims)?;
+                    }
                     WeightSpec::Elements { start, end, .. } => {
                         if shape.len() != 1 {
                             return Err(format!(
@@ -3062,7 +3183,23 @@ where
                         }
                         emit_weight!(i, buf, WDT_F32, 1, dims)?;
                     }
-                    WeightSpec::QuantRaw { .. } => {
+                    WeightSpec::StoredRows { start, end, .. } => {
+                        if shape.len() != 2 {
+                            return Err(format!(
+                                "row-band weight {name} is rank {} (expected 2)",
+                                shape.len()
+                            ));
+                        }
+                        let sliced = slice_rows(data_ref, shape[0], *start, *end)
+                            .map_err(|e| format!("row band {name}: {e}"))?;
+                        dims[0] = checked_ffi_i64(*end - *start, &format!("weight {name} rows"))?;
+                        dims[1] = checked_ffi_i64(shape[1], &format!("weight {name} cols"))?;
+                        if remaining == 0 {
+                            drop(owned_widened.take());
+                        }
+                        emit_weight!(i, WeightBuf::F32(sliced), WDT_F32, 2, dims)?;
+                    }
+                    WeightSpec::QuantRaw { .. } | WeightSpec::QuantRawRows { .. } => {
                         unreachable!("QuantRaw is handled by the early-continue above")
                     }
                 }
@@ -3077,35 +3214,9 @@ where
     Ok(())
 }
 
-/// The shape a whole-tensor weight is declared with in the graph. MLX
-/// conversions store a Mamba2 depthwise conv as `[C, K, 1]`, while the graph
-/// declares torch's `[C, 1, K]` (issue #3338); both are the same row-major
-/// bytes, so only the dims change. Falcon-H1 and Jamba name the same conv
-/// `mamba.conv1d`, RecurrentGemma `temporal_block.conv_1d` (#3806); their
-/// checkpoint checks accept both layouts too. Kimi Linear's short convs are
-/// not listed: its graph takes the MLX `[C, K, 1]` layout as stored.
-fn whole_graph_shape(name: &str, shape: &[usize]) -> Vec<usize> {
-    let depthwise_conv = name.ends_with("mixer.conv1d.weight")
-        || name.ends_with("mamba.conv1d.weight")
-        || name.ends_with("temporal_block.conv_1d.weight");
-    match shape {
-        [channels, kernel, 1] if depthwise_conv && *kernel > 1 => {
-            vec![*channels, 1, *kernel]
-        }
-        // RWKV7's time-mix shift vectors are `[1, 1, hidden]` in the fla-hub
-        // export (issue #3355) while the graph declares a rank-1 `[hidden]`;
-        // the rows are the same contiguous bytes.
-        [1, 1, width]
-            if name.starts_with("model.layers.")
-                && name.rsplit_once(".attn.").is_some_and(|(_, t)| {
-                    matches!(t, "x_r" | "x_w" | "x_k" | "x_v" | "x_a" | "x_g")
-                }) =>
-        {
-            vec![*width]
-        }
-        _ => shape.to_vec(),
-    }
-}
+#[cfg(test)]
+#[path = "iree_checkpoint_tests.rs"]
+mod checkpoint_layout_tests;
 
 /// One host weight read by [`load_host_weights`].
 pub(crate) enum HostWeight {
@@ -3118,13 +3229,41 @@ pub(crate) enum HostWeight {
 /// order, with their graph shapes, through the same loader the runtime uploads
 /// from: the config's projection layout, and f16 projections when
 /// `resident_f16` (the runtime's rule for an f16 graph). The SSM model check
-/// (issue #3338) feeds these to the auxiliary module.
+/// (issue #3338) feeds these to the auxiliary module. All of them stay in host
+/// memory at once, so a config whose weights exceed it as f32 is refused first.
 pub(crate) fn load_host_weights(
     model_dir: &Path,
     cfg: &Config,
     resident_f16: bool,
 ) -> Result<Vec<(HostWeight, Vec<usize>)>, String> {
+    load_host_weights_with_host(
+        model_dir,
+        cfg,
+        resident_f16,
+        packed_experts::host_total_memory_bytes(),
+    )
+}
+
+/// [`load_host_weights`] with the host's physical memory passed in (`None` when
+/// unknown, which keeps loading), so unit tests cover the refusal.
+fn load_host_weights_with_host(
+    model_dir: &Path,
+    cfg: &Config,
+    resident_f16: bool,
+    host_bytes: Option<u128>,
+) -> Result<Vec<(HostWeight, Vec<usize>)>, String> {
     let runtime = RuntimeConfig::Dense(Box::new(cfg.clone()));
+    let shapes = runtime.graph_weight_shapes()?;
+    // An `InOut` graph reads a tied embedding (the first weight) a second time,
+    // as its transposed head.
+    let tied_head = cfg.tie_word_embeddings && cfg.projection_layout == ProjectionLayout::InOut;
+    let head = &shapes[..usize::from(tied_head)];
+    packed_experts::refuse_unfittable_f32_bank(
+        &packed_experts::F32BankReason::ModelCheck,
+        crate::checkpoint_shapes::f32_bytes(&shapes)
+            .saturating_add(crate::checkpoint_shapes::f32_bytes(head)),
+        host_bytes,
+    )?;
     let mut slots: Vec<Option<(HostWeight, Vec<usize>)>> =
         (0..runtime.weight_specs().len()).map(|_| None).collect();
     upload_weights_with_sink(
@@ -3358,7 +3497,7 @@ fn create_ctx_with_diagnostics(
             ffi.context_capacity,
             ffi.hidden,
             cfg.position_mode().ffi_code(),
-            i32::from(cfg.dense_ple_shape().is_some()),
+            cfg.prefill_embeddings_kind(),
             ffi.dense_ple_layers,
             ffi.dense_ple_hidden,
             ffi.model_layers,
@@ -3524,10 +3663,10 @@ impl IreeLlama {
             }
         } else if quant_in_graph() {
             cfg.set_packed_args(true);
-            // issue #603: declare and upload the checkpoint's own f16 or bf16
-            // affine metadata; a checkpoint the packed path cannot serve (mixed
+            // issue #603: declare and upload the checkpoint's own f16, bf16 or
+            // f32 affine metadata; a checkpoint the packed path cannot serve (mixed
             // or another dtype) dequantizes at load instead.
-            match packed_scale_dtype(model_dir, &cfg) {
+            match packed_experts::packed_parts_scale_dtype(model_dir, &cfg) {
                 Ok(dtype) => cfg.set_quant_scale_dtype(dtype),
                 Err(error) => {
                     eprintln!(
@@ -3538,9 +3677,7 @@ impl IreeLlama {
                 }
             }
         }
-        // issue #3585: keep a quantized MoE expert bank packed, after the
-        // projection decision so the metadata dtype covers every packed part.
-        packed_experts::resolve_packed_experts(model_dir, &mut cfg, device);
+        resolve_packed_parts(model_dir, &mut cfg, device)?;
         report_load_timing("language-config", load_started);
         runtime_ffi_dimensions(&cfg, cfg.weight_specs().len())?;
         let gemma3_vlm_contract = gemma3_vlm_compatibility(model_dir, &cfg)?;
@@ -4063,8 +4200,10 @@ pub struct IreeRaggedLlama {
     #[cfg(feature = "test-support")]
     n_weights: usize,
     has_adapter_modes: bool,
-    #[cfg(feature = "diagnostics")]
-    model_layers: usize,
+    final_logit_softcap: Option<f32>,
+    /// The KV cache row each layer reads, or why the model has no such map.
+    #[cfg(any(feature = "test-support", feature = "diagnostics"))]
+    kv_layer_rows: Result<Vec<c_int>, String>,
     dense_ple_shape: Option<[usize; 3]>,
     position_mode: PreparedPositionMode,
     deepstack_schema: Option<DeepStackConfig>,
@@ -4234,9 +4373,7 @@ impl IreeRaggedLlama {
                 }
             }
         }
-        // issue #3585: the ragged engine keeps the bank packed exactly as the
-        // single-sequence engine does, so their graphs and uploads match.
-        packed_experts::resolve_packed_experts(model_dir, &mut cfg, device);
+        resolve_packed_parts(model_dir, &mut cfg, device)?;
         runtime_ffi_dimensions(&cfg, cfg.weight_specs().len())?;
         report_load_timing("ragged-config", load_started);
         // Emit the logits prefill + the ragged decode graph for this model + b_max
@@ -4263,11 +4400,13 @@ impl IreeRaggedLlama {
                     )?;
                     // A recurrent bundle has no embeddings prefill (its graph
                     // has no state contract), as on the single-sequence path.
-                    let prefill_embeddings = if config.has_recurrent_state() {
-                        None
-                    } else {
-                        Some(emit_prefill_embeddings_with(config, false, precision)?)
-                    };
+                    // Neither has a per-layer-input config (#4234).
+                    let prefill_embeddings =
+                        if config.has_recurrent_state() || config.per_layer_input.is_some() {
+                            None
+                        } else {
+                            Some(emit_prefill_embeddings_with(config, false, precision)?)
+                        };
                     (
                         emit_prefill_with(config, false, precision),
                         prefill_embeddings,
@@ -4317,6 +4456,7 @@ impl IreeRaggedLlama {
                 .map(|mlir| (mlir, "prefill_embeddings_deepstack_logits")),
             &decode_mlir,
             &format!("decode_ragged_logits_b{b_max}"),
+            b_max,
         )?;
         report_load_timing("ragged-compile", compile_started);
         #[cfg(feature = "diagnostics")]
@@ -4380,8 +4520,9 @@ impl IreeRaggedLlama {
             #[cfg(feature = "test-support")]
             n_weights: cfg.weight_specs().len(),
             has_adapter_modes: cfg.has_adapter_modes(),
-            #[cfg(feature = "diagnostics")]
-            model_layers: cfg.n_layers(),
+            final_logit_softcap: cfg.final_logit_softcap(),
+            #[cfg(any(feature = "test-support", feature = "diagnostics"))]
+            kv_layer_rows: cfg.kv_layer_rows(),
             dense_ple_shape: cfg.dense_ple_shape(),
             position_mode: cfg.position_mode(),
             deepstack_schema: cfg.deepstack().cloned(),
@@ -4623,10 +4764,8 @@ impl IreeRaggedLlama {
         self.hidden_size
     }
 
-    #[cfg(feature = "diagnostics")]
-    #[must_use]
-    pub fn model_layers(&self) -> usize {
-        self.model_layers
+    pub(crate) const fn final_logit_softcap(&self) -> Option<f32> {
+        self.final_logit_softcap
     }
 
     pub(crate) const fn position_mode(&self) -> PreparedPositionMode {
@@ -4863,13 +5002,10 @@ impl IreeRaggedLlama {
         let slot = checked_ffi_int(slot, "slot")?;
         let vocab = checked_ffi_int(self.vocab, "vocab_size")?;
         let kv_width_ffi = checked_ffi_int(kv_width, "diagnostic KV width")?;
-        let layers = self.model_layers();
-        let kv_len = layers
-            .checked_mul(2)
-            .and_then(|value| value.checked_mul(kv_width))
-            .ok_or_else(|| "diagnostic KV output length overflows".to_string())?;
+        let kv_layer_rows = self.kv_layer_rows.clone()?;
+        let layers = kv_layer_rows.len();
         let mut logits = vec![0.0; self.vocab];
-        let mut kv = vec![0.0; kv_len];
+        let mut kv = vec![0.0; selected_kv_len(layers, kv_width)?];
         // Safety: descriptors and output buffers outlive the call. The C shim
         // validates their exact runtime dimensions before any readback and uses
         // the same production prefill call before extracting selected KV rows.
@@ -4884,6 +5020,7 @@ impl IreeRaggedLlama {
                 &attention_bias,
                 real_len,
                 vocab,
+                kv_layer_rows.as_ptr(),
                 kv_width_ffi,
                 logits.as_mut_ptr(),
                 kv.as_mut_ptr(),
@@ -4900,6 +5037,57 @@ impl IreeRaggedLlama {
             layers,
             kv_width,
         })
+    }
+
+    /// The K/V every decoder layer reads at 0-based `position` of prefilled
+    /// slot `slot`: `[layers, 2 (K,V), kv_width]`, head zero of each cache row.
+    /// A KV-shared layer (Gemma 4 E2B / E4B) returns its donor's row.
+    ///
+    /// Test support (issue #4248): it works after any slot prefill, including
+    /// the token prefill of a bundle without an embeddings entry.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a slot without a prefill, a position outside the context, a
+    /// width wider than a cache row, and a model with KV-free layers.
+    #[cfg(feature = "test-support")]
+    pub fn read_slot_kv(
+        &mut self,
+        slot: usize,
+        position: usize,
+        kv_width: usize,
+    ) -> Result<Vec<f32>, String> {
+        let kv_layer_rows = self.kv_layer_rows.clone()?;
+        if position >= self.context_capacity {
+            return Err(format!(
+                "KV position {position} is outside context_capacity={}",
+                self.context_capacity
+            ));
+        }
+        if kv_width == 0 {
+            return Err("diagnostic KV width must be greater than zero".to_string());
+        }
+        let mut kv = vec![0.0; selected_kv_len(kv_layer_rows.len(), kv_width)?];
+        let slot = checked_ffi_int(slot, "slot")?;
+        let real_len = checked_ffi_int(position + 1, "KV position")?;
+        let kv_width = checked_ffi_int(kv_width, "diagnostic KV width")?;
+        // Safety: `kv_layer_rows` has one entry per decoder layer and `kv` two
+        // rows of `kv_width` per layer; the shim checks the slot, every cache
+        // row and the width against the resident cache before it reads.
+        let rc = unsafe {
+            xla_llama_read_slot_kv(
+                self.ctx,
+                slot,
+                kv_layer_rows.as_ptr(),
+                real_len,
+                kv_width,
+                kv.as_mut_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(format!("xla_llama_read_slot_kv failed (status {rc})"));
+        }
+        Ok(kv)
     }
 
     /// Seed one batch slot through the sparse DeepStack prefill entry.
@@ -5274,40 +5462,13 @@ impl Drop for IreeRaggedLlama {
     }
 }
 
-#[cfg(test)]
-mod whole_graph_shape_tests {
-    use super::whole_graph_shape;
-
-    /// An MLX `[C, K, 1]` depthwise conv uploads with the graph's torch
-    /// `[C, 1, K]` dims under every recurrent stem whose checkpoint check
-    /// accepts it: Mamba2 / Nemotron-H `mixer.conv1d`, Falcon-H1 / Jamba
-    /// `mamba.conv1d` and RecurrentGemma `temporal_block.conv_1d` (#3806;
-    /// before, a Falcon-H1 mlx-lm conversion failed the prefill's `1792x1x4`
-    /// input assertion, and the RecurrentGemma name was not remapped either).
-    #[test]
-    fn mlx_depthwise_conv_takes_the_graph_layout_on_every_stem() {
-        for name in [
-            "backbone.layers.0.mixer.conv1d.weight",
-            "model.layers.3.mamba.conv1d.weight",
-            "model.layers.1.temporal_block.conv_1d.weight",
-        ] {
-            assert_eq!(whole_graph_shape(name, &[40, 4, 1]), [40, 1, 4], "{name}");
-            assert_eq!(whole_graph_shape(name, &[40, 1, 4]), [40, 1, 4], "{name}");
-            // K = 1 is already both layouts.
-            assert_eq!(whole_graph_shape(name, &[40, 1, 1]), [40, 1, 1], "{name}");
-        }
-        // Other tensors keep their checkpoint dims: Qwen3-Next's delta conv,
-        // a projection, and Kimi Linear's short conv, whose graph declares the
-        // MLX `[C, K, 1]` itself.
-        for name in [
-            "model.layers.0.linear_attn.conv1d.weight",
-            "model.layers.0.mamba.in_proj.weight",
-            "model.layers.0.self_attn.q_conv.conv.weight",
-            "model.layers.1.temporal_block.conv_1d.bias",
-        ] {
-            assert_eq!(whole_graph_shape(name, &[40, 4, 1]), [40, 4, 1], "{name}");
-        }
-    }
+/// Length of a `[layers, 2 (K,V), kv_width]` diagnostic readback.
+#[cfg(any(feature = "test-support", feature = "diagnostics"))]
+fn selected_kv_len(layers: usize, kv_width: usize) -> Result<usize, String> {
+    layers
+        .checked_mul(2)
+        .and_then(|value| value.checked_mul(kv_width))
+        .ok_or_else(|| "diagnostic KV output length overflows".to_string())
 }
 
 #[cfg(test)]

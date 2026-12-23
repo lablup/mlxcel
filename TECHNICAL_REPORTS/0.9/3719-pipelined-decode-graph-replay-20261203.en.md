@@ -1,9 +1,9 @@
-# PR #3719: Pipelined decode-graph replays on the lookahead pipeline on CUDA
+# Technical Report: PR #3719 - Pipelined decode-graph replays on the lookahead pipeline on CUDA
 
 **Date**: 2026-12-03
 **Status**: Open draft (part 1 of #3669, which stays open; part of epic #3671)
-**Language**: Rust (scheduler tick routing, a new `graph_pipeline` scheduler module, engine submit path, metrics), C++ (asynchronous graph launch with pinned readback, device-fed step-input staging), Markdown (scheduler and env-var docs)
-**Risk**: Medium. On CUDA, a decode-graph tick that the #632 lookahead pipeline can run now launches step n+1's graph before step n's tokens are read, and the arrays of that launch are marked evaluated before their kernels have run. That is sound only for consumers on the same stream, so every path that drops an in-flight step has to wait for it first; review found four drop sites that did not wait (one MEDIUM finding), and they were fixed. The PR also changes the default routing: multi-row ticks that used to run on the eager lookahead pipeline now run as pipelined graph replays, and the replayable step structure does not always round like the eager one. Kill switch: `MLXCEL_DECODE_GRAPH_PIPELINE=0` restores #3668's routing exactly. Metal, ROCm and CPU cannot reach any of this.
+**Languages**: Rust (scheduler tick routing, a new `graph_pipeline` scheduler module, engine submit path, metrics), C++ (asynchronous graph launch with pinned readback, device-fed step-input staging), Markdown (scheduler and env-var docs)
+**Risk Level**: Medium. On CUDA, a decode-graph tick that the #632 lookahead pipeline can run now launches step n+1's graph before step n's tokens are read, and the arrays of that launch are marked evaluated before their kernels have run. That is sound only for consumers on the same stream, so every path that drops an in-flight step has to wait for it first; review found four drop sites that did not wait (one MEDIUM finding), and they were fixed. The PR also changes the default routing: multi-row ticks that used to run on the eager lookahead pipeline now run as pipelined graph replays, and the replayable step structure does not always round like the eager one. Kill switch: `MLXCEL_DECODE_GRAPH_PIPELINE=0` restores #3668's routing exactly. Metal, ROCm and CPU cannot reach any of this.
 
 ## Summary
 

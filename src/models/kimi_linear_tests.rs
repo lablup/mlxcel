@@ -15,15 +15,17 @@
 //! Regression tests for the two quantization bounds on KimiLinear's MLA path:
 //! the bound on declared quantization params that
 //! `kimi_linear::MultiLinear::from_weights` applies before it stores them on a
-//! quantized per-head projection (issue #958), and the rejection of a
-//! `kv_b_proj` plane that carries `.scales` with no `.biases` (issue #1026).
+//! quantized per-head projection (issue #958), the plane-shape and dtype
+//! checks it inherits from the core MLA loader (issue #4113), and the
+//! rejection of a `kv_b_proj` plane that carries `.scales` with no `.biases`
+//! (issue #1026).
 
 use super::{
     KimiDeltaCache, KimiLinearCache, KimiLinearConfig, KimiLinearModel, KimiMLAAttention,
     LinearAttnConfig, MultiLinear, apply_mla_causal_mask,
 };
 use crate::models::model_owned::ModelOwnedSequenceState;
-use crate::models::switch_layers::{HOSTILE_QUANT_PARAMS, insert_stacked_quantized_expert_plane};
+use crate::models::switch_layers::HOSTILE_QUANT_PARAMS;
 use mlxcel_core::cache::SequenceId;
 use mlxcel_core::generate::LanguageModel;
 use mlxcel_core::layers::KVCache;
@@ -32,9 +34,8 @@ use mlxcel_core::weights::WeightMap;
 
 /// Honest 4-bit geometry: `packed_in * 32 == bits * num_groups * group_size`
 /// (8 * 32 == 4 * 1 * 64), so the positive control below is a projection MLX can
-/// actually describe. `MultiLinear` is a per-head projection rather than an
-/// expert plane, but its tensors carry the same `[heads, out, packed_in]` /
-/// `[heads, out, num_groups]` shapes the shared fixture helper builds.
+/// actually describe. [`insert_mla_plane`] builds the `[heads, out, packed_in]`
+/// / `[heads, out, num_groups]` planes from these.
 const HEADS: i32 = 3;
 const OUT: i32 = 4;
 const PACKED_IN: i32 = 8;
@@ -49,6 +50,35 @@ fn insert_zero_weight(weights: &mut WeightMap, prefix: &str, shape: &[i32]) {
         format!("{prefix}.weight"),
         mlxcel_core::zeros(shape, mlxcel_core::dtype::FLOAT32),
     );
+}
+
+/// Insert one quantized per-head plane as a converter writes it: a `uint32`
+/// `[HEADS, OUT, packed_in]` packed weight with `[HEADS, OUT, num_groups]`
+/// scales. An affine plane carries float scales and zero points; a bias-free
+/// (block-float) plane carries `uint8` scales and no `.biases`.
+fn insert_mla_plane(weights: &mut WeightMap, packed_in: i32, num_groups: i32, affine: bool) {
+    use mlxcel_core::dtype::{FLOAT32, UINT8, UINT32};
+    weights.insert(
+        format!("{PREFIX}.weight"),
+        mlxcel_core::zeros(&[HEADS, OUT, packed_in], UINT32),
+    );
+    let scales_dtype = if affine { FLOAT32 } else { UINT8 };
+    weights.insert(
+        format!("{PREFIX}.scales"),
+        mlxcel_core::ones(&[HEADS, OUT, num_groups], scales_dtype),
+    );
+    if affine {
+        weights.insert(
+            format!("{PREFIX}.biases"),
+            mlxcel_core::zeros(&[HEADS, OUT, num_groups], FLOAT32),
+        );
+    }
+}
+
+fn mla_plane(packed_in: i32, num_groups: i32, affine: bool) -> WeightMap {
+    let mut weights = WeightMap::new();
+    insert_mla_plane(&mut weights, packed_in, num_groups, affine);
+    weights
 }
 
 fn zero_mla_attention() -> KimiMLAAttention {
@@ -249,8 +279,7 @@ fn kimi_mla_rope_folded_prefill_matches_the_manual_score_path() {
 /// here instead of aborting the test binary.
 #[test]
 fn kimi_linear_multi_linear_rejects_quantization_params_that_would_abort_quantized_matmul() {
-    let mut weights = WeightMap::new();
-    insert_stacked_quantized_expert_plane(&mut weights, PREFIX, HEADS, OUT, PACKED_IN, NUM_GROUPS);
+    let weights = mla_plane(PACKED_IN, NUM_GROUPS, true);
 
     // Positive control first, so a guard that rejected every quantized
     // projection could not pass this test.
@@ -628,55 +657,52 @@ fn kimi_linear_sanitize_rejects_a_kv_b_proj_with_scales_and_no_biases() {
 /// without constructing that checkpoint shape end to end.
 #[test]
 fn kimi_linear_multi_linear_infers_its_quantization_mode_from_the_biases_plane() {
-    let load = |group_size: i32, bits: i32, with_biases: bool| {
-        let mut weights = WeightMap::new();
-        insert_stacked_quantized_expert_plane(
-            &mut weights,
-            PREFIX,
-            HEADS,
-            OUT,
-            PACKED_IN,
-            NUM_GROUPS,
-        );
-        if !with_biases {
-            weights.remove(&format!("{PREFIX}.biases"));
-        }
-        MultiLinear::from_weights(&weights, PREFIX, group_size, bits)
-            .unwrap_or_else(|e| panic!("({group_size}, {bits}, {with_biases}) must load: {e}"))
-    };
+    use mlxcel_core::hardware::{QuantMode, QuantModeSupport, quant_mode_support};
 
     // Zero points present is the only signal for affine, and it outranks the
-    // pair: a `.biases`-carrying plane stays affine at every group_size / bits.
-    assert_eq!(load(GROUP_SIZE, BITS, true).mode, "affine");
-    assert_eq!(load(16, 4, true).mode, "affine");
-    assert_eq!(load(64, 8, true).mode, "affine");
-
-    // With no zero points the pair picks which block-float mode it is, on the
-    // same rule the shared `UnifiedLinear` / `UnifiedEmbedding` loaders use.
-    assert_eq!(load(GROUP_SIZE, BITS, false).mode, "mxfp4");
-    assert_eq!(load(64, 8, false).mode, "mxfp8");
-    // nvfp4 loads only where the backend can run it; elsewhere the load is
-    // refused naming the layer (issue #1806).
+    // pair: a `.biases`-carrying plane stays affine at every honest geometry
+    // (packed_in * 32 == bits * num_groups * group_size).
+    for (packed_in, num_groups, group_size, bits) in [(8, 1, 64, 4), (8, 4, 16, 4), (16, 1, 64, 8)]
     {
-        use mlxcel_core::hardware::{QuantMode, QuantModeSupport, quant_mode_support};
-        if quant_mode_support(QuantMode::Nvfp4) == QuantModeSupport::Native {
-            assert_eq!(load(16, 4, false).mode, "nvfp4");
-        } else {
-            let mut weights = WeightMap::new();
-            insert_stacked_quantized_expert_plane(
-                &mut weights,
-                PREFIX,
-                HEADS,
-                OUT,
-                PACKED_IN,
-                NUM_GROUPS,
-            );
-            weights.remove(&format!("{PREFIX}.biases"));
-            let err = MultiLinear::from_weights(&weights, PREFIX, 16, 4)
-                .err()
-                .expect("nvfp4 must be refused on this backend");
-            assert!(err.contains(PREFIX) && err.contains("nvfp4"), "{err}");
+        let loaded = MultiLinear::from_weights(
+            &mla_plane(packed_in, num_groups, true),
+            PREFIX,
+            group_size,
+            bits,
+        )
+        .unwrap_or_else(|e| panic!("affine ({group_size}, {bits}) must load: {e}"));
+        assert_eq!(loaded.mode, "affine");
+        assert_eq!((loaded.group_size, loaded.bits), (group_size, bits));
+    }
+
+    // A per-path override stores an affine plane at a width the top-level
+    // block does not declare; the width is solved from the shapes (#2356).
+    let solved = MultiLinear::from_weights(&mla_plane(16, 1, true), PREFIX, 64, 4)
+        .expect("an 8-bit affine plane under a 4-bit default must load");
+    assert_eq!((solved.mode, solved.bits), ("affine", 8));
+
+    // With no zero points the shapes name the block-float layout, whatever
+    // pair is declared (#4061): 4 words per group of 32 is mxfp4, 8 is mxfp8,
+    // 2 per group of 16 is nvfp4.
+    for (packed_in, num_groups, expected, group_size, bits) in [
+        (8, 2, "mxfp4", 32, 4),
+        (8, 1, "mxfp8", 32, 8),
+        (8, 4, "nvfp4", 16, 4),
+    ] {
+        let result =
+            MultiLinear::from_weights(&mla_plane(packed_in, num_groups, false), PREFIX, 64, 4);
+        let runnable = QuantMode::from_mlx_name(expected).map(quant_mode_support)
+            == Some(QuantModeSupport::Native);
+        if !runnable {
+            // A mode the backend cannot run is refused naming the layer (#1806).
+            let err = result.err().expect("a non-runnable mode must be refused");
+            assert!(err.contains(PREFIX) && err.contains(expected), "{err}");
+            continue;
         }
+        let loaded = result.unwrap_or_else(|e| panic!("{expected} must load: {e}"));
+        assert_eq!(loaded.mode, expected);
+        assert_eq!((loaded.group_size, loaded.bits), (group_size, bits));
+        assert!(loaded.biases.is_none());
     }
 
     // A dense projection never reaches `quantized_matmul`, so the mode is inert
@@ -691,6 +717,127 @@ fn kimi_linear_multi_linear_infers_its_quantization_mode_from_the_biases_plane()
         .expect("a non-quantized per-head projection must load with an unset pair");
     assert!(!loaded.is_quantized);
     assert_eq!(loaded.mode, "affine");
+}
+
+/// Load `weights` and return the refusal, panicking if the plane loads.
+fn refusal(weights: &WeightMap, group_size: i32, bits: i32, case: &str) -> String {
+    match MultiLinear::from_weights(weights, PREFIX, group_size, bits) {
+        Ok(_) => panic!("{case} must be refused at load, not stored for quantized_matmul"),
+        Err(e) => e,
+    }
+}
+
+/// Issue #4113: `quantized_matmul` indexes `.scales` by head and output row,
+/// so a plane with fewer heads than `.weight` reads past the scales buffer on
+/// the GPU. The kimi_linear loader (also Kimi K3 and GLM-5 Next) skipped the
+/// leading-axes check the core MLA loader carries since #4108.
+#[test]
+fn kimi_linear_multi_linear_refuses_a_short_scales_leading_axis() {
+    let mut weights = mla_plane(PACKED_IN, NUM_GROUPS, true);
+    weights.insert(
+        format!("{PREFIX}.scales"),
+        mlxcel_core::ones(&[HEADS - 1, OUT, NUM_GROUPS], mlxcel_core::dtype::FLOAT32),
+    );
+    let err = refusal(&weights, GROUP_SIZE, BITS, "a scales plane short one head");
+    assert!(err.contains(PREFIX) && err.contains("scales"), "{err}");
+}
+
+/// The `.biases` plane is indexed the same way as `.scales` (issue #4113).
+#[test]
+fn kimi_linear_multi_linear_refuses_a_short_biases_leading_axis() {
+    let mut weights = mla_plane(PACKED_IN, NUM_GROUPS, true);
+    weights.insert(
+        format!("{PREFIX}.biases"),
+        mlxcel_core::zeros(&[HEADS, OUT - 1, NUM_GROUPS], mlxcel_core::dtype::FLOAT32),
+    );
+    let err = refusal(&weights, GROUP_SIZE, BITS, "a biases plane short one row");
+    assert!(err.contains(PREFIX) && err.contains("biases"), "{err}");
+}
+
+/// MLX refuses a packed plane that is not `uint32` inside `quantized_matmul`,
+/// an uncatchable abort at the first MLA forward (issue #4113).
+#[test]
+fn kimi_linear_multi_linear_refuses_a_packed_weight_that_is_not_uint32() {
+    let mut weights = mla_plane(PACKED_IN, NUM_GROUPS, true);
+    weights.insert(
+        format!("{PREFIX}.weight"),
+        mlxcel_core::zeros(&[HEADS, OUT, PACKED_IN], mlxcel_core::dtype::FLOAT32),
+    );
+    let err = refusal(&weights, GROUP_SIZE, BITS, "a float32 packed weight");
+    assert!(err.contains(PREFIX) && err.contains("uint32"), "{err}");
+}
+
+/// Three scale groups cannot describe 8 packed words at any loadable width,
+/// so MLX's shape check would throw inside `quantized_matmul` (issue #4113).
+#[test]
+fn kimi_linear_multi_linear_refuses_a_packed_width_the_scales_do_not_describe() {
+    let weights = mla_plane(PACKED_IN, 3, true);
+    let err = refusal(&weights, GROUP_SIZE, BITS, "a packed/scales width mismatch");
+    assert!(
+        err.contains(PREFIX) && err.contains("cannot derive integer bits"),
+        "{err}"
+    );
+}
+
+/// A bias-free plane is block-float, whose scales MLX requires to be `uint8`;
+/// float scales throw "Scale type must be uint8" at the first forward (#4113).
+#[test]
+fn kimi_linear_multi_linear_refuses_a_bias_free_plane_with_float_scales() {
+    let mut weights = mla_plane(8, 2, false);
+    weights.insert(
+        format!("{PREFIX}.scales"),
+        mlxcel_core::ones(&[HEADS, OUT, 2], mlxcel_core::dtype::FLOAT32),
+    );
+    let err = refusal(&weights, 32, 4, "a bias-free plane with float32 scales");
+    assert!(err.contains(PREFIX) && err.contains("uint8"), "{err}");
+}
+
+/// MLX has block-float kernels only for mxfp4, nvfp4 and mxfp8; 12 packed
+/// words per scale group names none of them (issue #4113).
+#[test]
+fn kimi_linear_multi_linear_refuses_a_bias_free_plane_with_no_block_float_layout() {
+    let weights = mla_plane(12, 1, false);
+    let err = refusal(&weights, 32, 4, "a bias-free plane naming no layout");
+    assert!(err.contains(PREFIX) && err.contains("block-float"), "{err}");
+}
+
+/// Positive control for the refusals above: an honest affine 4-bit plane and
+/// an honest bias-free mxfp4 plane load and run a forward pass through
+/// `quantized_matmul`, so the delegation did not refuse real checkpoints.
+#[test]
+fn kimi_linear_multi_linear_honest_quantized_planes_load_and_run_forward() {
+    use mlxcel_core::hardware::{QuantMode, QuantModeSupport, quant_mode_support};
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+
+    let mut cases = vec![(
+        "affine",
+        mla_plane(PACKED_IN, NUM_GROUPS, true),
+        GROUP_SIZE,
+        BITS,
+    )];
+    if quant_mode_support(QuantMode::Mxfp4) == QuantModeSupport::Native {
+        cases.push(("mxfp4", mla_plane(8, 2, false), 32, 4));
+    }
+    for (expected, weights, group_size, bits) in cases {
+        let layer = MultiLinear::from_weights(&weights, PREFIX, group_size, bits)
+            .unwrap_or_else(|e| panic!("an honest {expected} plane must load: {e}"));
+        assert!(layer.is_quantized);
+        assert_eq!(layer.mode, expected);
+
+        // 8 packed uint32 words at 4 bits unpack to 64 input columns.
+        let input = 8 * 32 / bits;
+        let x = mlxcel_core::from_slice_f32(
+            &vec![1.0f32; (HEADS * input) as usize],
+            &[1, HEADS, 1, input],
+        );
+        let out = layer.forward(&x, true);
+        mlxcel_core::eval(&out);
+        assert_eq!(mlxcel_core::array_shape(&out), vec![1, HEADS, 1, OUT]);
+        assert!(
+            array_to_vec_f32(&out).iter().all(|v| v.is_finite()),
+            "{expected} forward must produce finite values"
+        );
+    }
 }
 
 fn mixed_kimi_caches() -> Vec<KimiLinearCache> {

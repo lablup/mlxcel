@@ -347,7 +347,7 @@ The five prompts are the #3340 set: "The capital of France is", "In computer sci
 
 There is one f16 divergence from the oracle, and it is a near-tie. On "In computer science, a linked list is" the single-sequence f16 stream (`mlxcel generate` and `xla_oracle_check`) leaves the oracle at token 14: the oracle picks id 187 (a newline) and the stream picks the runner-up id 380, where the oracle's top-2 logit gap is 0.004593, below the 0.01 tolerance. The batched f16 stream for the same prompt (server) follows the oracle for all 24 tokens, which is why that one server stream differs from its CLI stream. This is the same prompt and the same batched versus single-sequence f16 rounding that #3340 recorded on `hip`; at f32 both paths are exact. The smallest top-2 gaps of the other four oracles over 40 tokens are 0.047, 0.057, 0.100 and 0.034, and no f16 stream diverged on them.
 
-The gap comes from `oracle_continuation.py --top2`, which writes `ref_top2_ids` and `ref_top2_gaps` into the oracle JSON. `near_tie_check.py` applies the rule to a stream (only the first divergence counts), and `xla_oracle_check` prints the gap at its first divergence while keeping its strict exit status.
+The gap came from the oracle JSON, and this verdict used the rule of that time, which looked at the oracle's margin only. Since issue #4248 a near-tie also needs the stream's own margin and the same two candidates, with a threshold of 0.05 on both sides, so `near_tie_check.py` needs the stream as an `xla_traj_dump` JSON.
 
 Reproduce (after `eval "$(scripts/iree/setup-macos.sh --env)"`):
 
@@ -369,12 +369,16 @@ MLXCEL_XLA_PRECISION=f32 scripts/xla/validate_arch.sh --model $M --device metal 
 MLXCEL_XLA_PRECISION=f16 scripts/xla/validate_arch.sh --model $M --device metal --batch 4 --requests 8 --maxcap 24 --skip-structural
 
 # near-tie rule on one f16 stream
-$PY spike/openxla/oracle_continuation.py --model $M --out out/oracle.json --top2 \
+$PY spike/openxla/oracle_continuation.py --model $M --out out/oracle.json \
   --prompt "In computer science, a linked list is" --max-new 40
 MLXCEL_XLA_PRECISION=f16 target/release/examples/xla_oracle_check --model $M --oracle out/oracle.json --device metal
 MLXCEL_XLA_PRECISION=f16 MLXCEL_BACKEND=xla MLXCEL_XLA_DEVICE=metal target/release/mlxcel generate \
   -m $M -p "In computer science, a linked list is" -n 40 > out/cli.txt
+# exact or not; text carries no logits, so a divergence here is not judged
 $PY spike/openxla/near_tie_check.py --oracle out/oracle.json --model $M --text-file out/cli.txt --mlxcel-cli
+MLXCEL_XLA_PRECISION=f16 target/release/examples/xla_traj_dump --model $M --device metal \
+  --prompt "In computer science, a linked list is" --max-new 40 --out out/f16.json
+$PY spike/openxla/near_tie_check.py --oracle out/oracle.json --ids-json out/f16.json
 ```
 
 ## CUDA and ROCm re-validation of the shifted-add prefix sum (PR #3434)

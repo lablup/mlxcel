@@ -1,4 +1,4 @@
-# PR #2756: classic draft-model 경로 제거
+# 기술 보고서: PR #2756 - classic draft-model 경로 제거
 
 **작성일**: 2026-11-01 (머지 전 작성, 당시 PR은 열려 있었음)
 **상태**: 리뷰 중

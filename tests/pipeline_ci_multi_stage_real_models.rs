@@ -279,6 +279,7 @@ fn assert_multi_stage_coordinator_matches_dense_baseline(
         structured: None,
         grammar: None,
         image_soft_tokens: None,
+        cache_salt_seed: None,
         video_num_frames: None,
         video_min_frames: None,
         pre_rendered_prompt_tokens: None,

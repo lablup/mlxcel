@@ -32,15 +32,17 @@ void init() {
 
 void new_stream(Stream s) {
   // Bind the stream's device FIRST (creates/selects its Device + context), then
-  // warm the event pool on that device — creating the HipEvent before binding
+  // warm the event pool on that device: creating the HipEvent before binding
   // would put it (and its queue interaction) on whatever device is current.
-  rocm::get_command_encoder(s);
+  // The encoder comes last: once it is open nothing here can throw and leave
+  // it without the owner stream.cpp gives it.
+  rocm::device(s.device).make_current();
   rocm::HipEvent(hipEventDefault);
+  rocm::open_command_encoder(s);
 }
 
 void new_thread_unsafe_stream(Stream s) {
-  rocm::get_command_encoder(s);
-  rocm::HipEvent(hipEventDefault);
+  new_stream(s);
 }
 
 // Ops whose kernels corrupt when batched into a multi-node HIP graph with
@@ -118,11 +120,30 @@ void eval(array& arr) {
   }
 }
 
+namespace {
+
+// Ends the calling thread's borrow of |s| on return, throw included: finalize
+// and synchronize leave no open batch and are the last use of the encoder in
+// an eval, so a stream whose thread has exited may give its encoder away.
+// If Event::signal throws in eval's epilogue, MLX skips finalize for the streams
+// after it and their borrows stay open until this thread next finalizes them or
+// exits. It throws when the device has failed or an event cannot be created.
+struct EndBorrow {
+  Stream s;
+  ~EndBorrow() {
+    rocm::end_encoder_borrow(s);
+  }
+};
+
+} // namespace
+
 void finalize(Stream s) {
+  EndBorrow end{s};
   rocm::get_command_encoder(s).commit_and_throttle();
 }
 
 void synchronize(Stream s) {
+  EndBorrow end{s};
   rocm::get_command_encoder(s).synchronize();
 }
 

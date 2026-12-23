@@ -48,6 +48,10 @@ pub(crate) mod popular_dense_batched_decode_tests;
 #[cfg(test)]
 pub(crate) mod qwen_vl_batched_decode_test_support;
 #[cfg(test)]
+mod rope_scaling_families_tests;
+#[cfg(test)]
+mod row_invariant_qmv_glimmer_tests;
+#[cfg(test)]
 pub(crate) mod vlm_family_batched_decode_test_support;
 #[cfg(test)]
 mod vlm_family_batched_decode_tests;
@@ -308,6 +312,7 @@ pub mod mimo_v2_flash;
 pub(crate) mod mimo_v2_weights;
 pub mod minicpm;
 pub mod minicpm3;
+pub mod minicpm5_moe;
 pub mod minimax;
 pub mod minimax_m3;
 pub mod ministral3;
@@ -330,7 +335,9 @@ pub(crate) mod mtp_verify_subop_survey;
 pub mod muse_glimmer;
 pub(crate) mod muse_glimmer_cache;
 pub mod muse_glimmer_config;
+pub(crate) mod muse_glimmer_kv_modes;
 pub(crate) mod muse_glimmer_layers;
+pub mod muse_glimmer_numerics;
 pub mod nanbeige;
 pub mod nanochat;
 pub mod nemotron;
@@ -411,6 +418,7 @@ pub mod speculative_exactness_diag;
 pub mod speculative_exactness_draws;
 #[cfg(test)]
 mod speculative_exactness_survey_tests;
+pub(crate) mod speculative_verify_attention;
 pub(crate) mod ssm_layer_state;
 #[cfg(test)]
 mod ssm_layer_state_tests;
@@ -463,7 +471,10 @@ pub(crate) use detection::{
     config_has_embedding_architecture, detect_model_type_with_probes,
     embedding_variant_for_model_type, is_encoder_only_model_type, modules_json_value_has_pooling,
 };
-pub use detection::{get_model_type, model_type_has_native_video, model_type_is_vision_capable};
+pub use detection::{
+    get_model_type, model_has_native_video, model_type_has_native_video,
+    model_type_is_vision_capable,
+};
 pub use diffusion_gemma::DiffusionGemmaModel;
 pub use dots1::Dots1Model;
 pub use ernie4_5::Ernie45Model;
@@ -536,6 +547,7 @@ pub use mimo::MiMoModel;
 pub use mimo_v2_flash::MiMoV2FlashModel;
 pub use minicpm::MiniCPMModel;
 pub use minicpm3::MiniCPM3Model;
+pub use minicpm5_moe::MiniCPM5MoeModel;
 pub use minimax::MiniMaxModel;
 pub use minimax_m3::MiniMaxM3Model;
 pub use ministral3::{Ministral3Model, Ministral3Wrapper};
@@ -622,8 +634,8 @@ pub(crate) use sanitize::f8_e4m3_to_f32;
 pub(crate) use sanitize::load_weights_from_dir_with_filter;
 pub use sanitize::{
     bf16_to_f16_at_load, convert_bf16_weights, convert_bf16_weights_with_keep, gemma3n_bf16_key,
-    load_and_sanitize_weights, load_text_weights, sanitize_config_json, sanitize_tied_embeddings,
-    warn_bf16_precision,
+    load_and_sanitize_weights, load_text_weights, sanitize_config_json, sanitize_config_json_bytes,
+    sanitize_tied_embeddings, warn_bf16_precision,
 };
 pub use seed_oss::SeedOssModel;
 pub use siglip_text::{SigLipTextArgs, SigLipTextModel};
@@ -911,6 +923,7 @@ pub enum ModelType {
     TeleChat3, // TeleAI TeleChat3 (Llama-shaped dense decoder with YaRN RoPE scaling)
     MiniCPM,
     MiniCPM3,
+    MiniCPM5Moe,
     StableLM,
     SmolLM3,
     Ministral3,
@@ -1227,6 +1240,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::TeleChat3,
     ModelType::MiniCPM,
     ModelType::MiniCPM3,
+    ModelType::MiniCPM5Moe,
     ModelType::StableLM,
     ModelType::SmolLM3,
     ModelType::Ministral3,
@@ -1729,6 +1743,7 @@ impl ModelType {
             ModelType::Baichuan => ("Baichuan", "Specialized"),
             ModelType::MiniCPM => ("MiniCPM 1", "Specialized"),
             ModelType::MiniCPM3 => ("MiniCPM 3", "Specialized"),
+            ModelType::MiniCPM5Moe => ("MiniCPM5 MoE", "Specialized"),
             ModelType::SmolLM3 => ("SmolLM 3", "Specialized"),
             ModelType::MiMo => ("MiMo (multi-token prediction)", "Specialized"),
             ModelType::MiMoV2Flash => (
@@ -2057,6 +2072,7 @@ mod metadata_tests {
             TeleChat3,
             MiniCPM,
             MiniCPM3,
+            MiniCPM5Moe,
             StableLM,
             SmolLM3,
             Ministral3,

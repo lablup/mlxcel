@@ -1,11 +1,8 @@
 # Technical Report: PR #2179 - Refuse Wave32-Only Kernel Ports on Wave64 Devices
 
 **Date**: 2026-10-07
-
 **Status**: Implemented and verified on the gfx1151 host; head `1dc419c6` (up to date with origin/main `08e22698`), PR open, pending merge. Closes #2147 (part of #1801).
-
 **Languages**: C++ (`turbo/kernel_port.*`, `turbo/gpu_backend.*`, the ROCm overlay, `mlx_cxx_kernels.cpp`, the cxx bridge), Rust (mlxcel-core FFI and tests, Mamba, Jamba, BitNet, two integration tests), Python and shell (`scripts/ci/check_kernel_port_dispatch.py` and its negative test), Markdown (`LOCAL_FIXES.md`, `docs/installation.md`, CONTRIBUTING)
-
 **Risk Level**: Low on RDNA (gfx1151 selects the same ports and produces the same output); medium on CDNA, where ten fused HIP kernels stop being selected and BitNet stops loading. That behavior has not been run on a wave64 device.
 
 ## Executive Summary

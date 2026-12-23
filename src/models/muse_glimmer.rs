@@ -39,7 +39,9 @@ pub use super::muse_glimmer_config::{
     DEFAULT_IMAGE_TOKEN_ID, DEFAULT_PAD_TOKEN_ID, DEFAULT_VIDEO_TOKEN_ID, MuseGlimmerConfig,
     MuseGlimmerTextConfig, MuseGlimmerVisionConfig,
 };
+use super::muse_glimmer_kv_modes::MuseKvModes;
 pub(crate) use super::muse_glimmer_layers::{MuseGlimmerDecoderLayer, MuseRmsNorm};
+use super::muse_glimmer_numerics::{MuseLinear, MuseNumerics};
 
 /// DFlash speculative-decoding target hooks (issue #1343): the verify
 /// forward with residual-stream capture, the trim rollback over the mixed
@@ -48,14 +50,23 @@ pub(crate) use super::muse_glimmer_layers::{MuseGlimmerDecoderLayer, MuseRmsNorm
 /// model fields without widening their visibility.
 #[path = "muse_glimmer_speculative.rs"]
 mod speculative;
+pub(crate) use speculative::probed_verify_widths;
 pub use speculative::{VerifyOutput, speculative_buffer_size};
+
+/// Window (B > 1) DFlash target hooks (issue #4260): one forward over rows
+/// with separate caches, and its per-row exactness probe. A child module for
+/// the same reason as `speculative`.
+#[path = "muse_glimmer_batched_speculative.rs"]
+mod batched_speculative;
+pub(crate) use batched_speculative::owned_copy;
+pub use batched_speculative::{batched_dflash_enabled, batched_verify_widths};
 
 pub struct MuseGlimmerTextModel {
     embed_tokens: UnifiedEmbedding,
     embed_norm: MuseRmsNorm,
     layers: Vec<MuseGlimmerDecoderLayer>,
     norm: MuseRmsNorm,
-    lm_head: UnifiedLinear,
+    lm_head: MuseLinear,
     sliding_cache_window: i32,
     hidden_size: usize,
     vocab_size: usize,
@@ -63,6 +74,22 @@ pub struct MuseGlimmerTextModel {
     suppressed_token_ids: Vec<i32>,
     output_multiplier: f32,
     final_logit_softcapping: Option<f32>,
+    /// Injected per-layer KV modes: Q4 global layers under
+    /// `--kv-cache-mode q4` (issue #4134).
+    kv_modes: MuseKvModes,
+    numerics: MuseNumerics,
+    /// Whether the speculative forwards (verify blocks and the one-row steps
+    /// of a burst and of the exactness probes) run the row-invariant
+    /// quantized kernel (issue #4185). Armed by the DFlash exactness gate.
+    /// Classic decode keeps MLX's one-row `qmv` unless
+    /// `MLXCEL_GLIMMER_ROW_INVARIANT=always`, which arms the target at load
+    /// and routes its classic forwards too.
+    row_invariant_products: std::cell::Cell<bool>,
+    /// Decode-chain logits the exactness probes already computed, shared by
+    /// every width and window size the startup warm measures (issue #4185).
+    probe_chains: speculative::ProbeChains,
+    /// Prefilled caches of the row-window probe (issue #4260).
+    probe_row_caches: batched_speculative::ProbeRowCaches,
 }
 
 impl MuseGlimmerTextModel {
@@ -88,9 +115,18 @@ impl MuseGlimmerTextModel {
         mask: Option<&MlxArray>,
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
+        // Classic decode keeps MLX's one-row `qmv` unless the operator asked
+        // every forward to match the speculative ones (issue #4185).
+        let _row_invariant = super::muse_glimmer_numerics::verify_rows::RowInvariantScope::enter(
+            self.row_invariant_products.get()
+                && speculative::RowInvariantMode::from_env()
+                    == speculative::RowInvariantMode::Always,
+        );
         let mut h = match input_embeddings {
-            Some(embeds) => mlxcel_core::copy(embeds),
-            None => self.embed_input_ids(input_ids),
+            Some(embeds) => self.numerics.residual_input(mlxcel_core::copy(embeds)),
+            None => self
+                .numerics
+                .residual_input(self.embed_input_ids(input_ids)),
         };
         for (idx, layer) in self.layers.iter().enumerate() {
             h = layer.forward(&h, &mut caches[idx], mask);
@@ -133,14 +169,21 @@ impl MuseGlimmerTextModel {
     pub fn make_muse_caches(&self) -> Vec<MuseCache> {
         self.layers
             .iter()
-            .map(|layer| {
+            .enumerate()
+            .map(|(idx, layer)| {
                 if layer.use_sliding {
                     MuseCache::Rotating(RotatingKVCache::new(self.sliding_cache_window))
                 } else {
-                    MuseCache::Standard(KVCache::new())
+                    MuseCache::Standard(KVCache::new_with_mode(self.layer_kv_mode(idx)))
                 }
             })
             .collect()
+    }
+
+    /// The KV mode layer `layer_idx` stores under the injected table.
+    pub(crate) fn layer_kv_mode(&self, layer_idx: usize) -> KVCacheMode {
+        self.kv_modes
+            .layer_mode(layer_idx, self.layers[layer_idx].use_sliding)
     }
 
     pub fn from_weights(
@@ -164,7 +207,12 @@ impl MuseGlimmerTextModel {
             config.group_size(),
             config.bits(),
         )?;
-        let embed_norm = MuseRmsNorm::no_weight(config.rms_norm_eps);
+        // 1.5 rounds the normed FP32 embedding lookup once to BF16, as the
+        // reference's `embed_text` does even when the residual stream is FP32
+        // (`residual_input` then upcasts it).
+        let numerics = config.numerics;
+        let embed_norm =
+            MuseRmsNorm::no_weight_rounded(config.rms_norm_eps, numerics.pre_norm_dtype());
         let sliding_cache_window = config.validated_sliding_window()?;
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for i in 0..config.num_hidden_layers {
@@ -177,15 +225,18 @@ impl MuseGlimmerTextModel {
                 sliding_cache_window,
             )?);
         }
-        let norm = MuseRmsNorm::standard(
+        let norm = MuseRmsNorm::with_numerics(
             get_weight_copy(weights, &format!("{model_prefix}.norm.weight"))?,
             config.rms_norm_eps,
+            false,
+            numerics.pre_norm_dtype(),
         );
-        let lm_head = UnifiedLinear::from_weights(
+        let lm_head = MuseLinear::lm_head_from_weights(
             weights,
             lm_head_prefix,
             config.group_size(),
             config.bits(),
+            numerics,
         )?;
 
         Ok(Self {
@@ -201,6 +252,17 @@ impl MuseGlimmerTextModel {
             suppressed_token_ids,
             output_multiplier: config.output_multiplier,
             final_logit_softcapping: config.final_logit_softcapping,
+            kv_modes: MuseKvModes::new(
+                config.head_dim as i32,
+                config.numerics.kv_fq4_group_for_layer(false),
+            ),
+            numerics,
+            row_invariant_products: std::cell::Cell::new(
+                speculative::RowInvariantMode::from_env() == speculative::RowInvariantMode::Always
+                    && mlxcel_core::row_invariant::quantized_available(),
+            ),
+            probe_chains: Default::default(),
+            probe_row_caches: Default::default(),
         })
     }
 
@@ -208,15 +270,27 @@ impl MuseGlimmerTextModel {
         let model_dir = model_dir.as_ref();
         let config_str = std::fs::read_to_string(model_dir.join("config.json"))
             .map_err(|e| format!("Failed to read config.json: {e}"))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let mut config_value: serde_json::Value = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {e}"))?;
+        let numerics = crate::loading::muse_glimmer_fractional_q4::prepare_glimmer_15_config(
+            model_dir,
+            &mut config_value,
+        )
+        .map_err(|err| err.to_string())?;
         inherit_muse_text_quantization(&mut config_value)?;
-        let config: MuseGlimmerConfig = serde_json::from_value(config_value)
+        let mut config: MuseGlimmerConfig = serde_json::from_value(config_value)
             .map_err(|e| format!("Failed to parse config.json: {e}"))?;
-        let weights = crate::loading::normalize_muse_glimmer_weights(
+        let mut weights = crate::loading::normalize_muse_glimmer_weights(
             crate::models::load_text_weights(model_dir, None)?,
         )
         .map_err(|err| err.to_string())?;
+        if let Some(numerics) = numerics {
+            config.text_config.numerics = numerics;
+            weights =
+                crate::loading::muse_glimmer_fractional_q4::convert_fractional_q4_weights(weights)
+                    .map_err(|err| err.to_string())?;
+        }
         crate::loading::ensure_supported_muse_weight_map(&weights, &config)
             .map_err(|err| err.to_string())?;
         let eos_token_ids = crate::loading::read_eos_token_ids(model_dir);
@@ -297,7 +371,8 @@ impl MuseGlimmerTextWrapper {
     fn build_layer_state(model: &MuseGlimmerTextModel) -> Vec<LayerState> {
         Self::layer_kinds_for(model)
             .into_iter()
-            .map(|kind| LayerState::new(&kind, KVCacheMode::Fp16))
+            .enumerate()
+            .map(|(idx, kind)| LayerState::new(&kind, model.layer_kv_mode(idx)))
             .collect()
     }
 
@@ -490,12 +565,25 @@ impl LanguageModel for MuseGlimmerTextWrapper {
         result.ok_or_else(|| "Muse Glimmer forward: empty batch".to_string())
     }
 
-    /// No mode table: report the real storage so the server does not fall back to the configured
-    /// table (issue #2790). Every layer keeps an FP16 `KVCache` or `RotatingKVCache`.
+    /// Global layers store Q4 under an injected `q4` table and FP16 otherwise;
+    /// sliding layers always keep an FP16 ring (issue #4134).
+    fn set_kv_cache_layer_modes(&self, modes: Vec<KVCacheMode>) {
+        self.model.kv_modes.set(modes);
+        self.reset_fallback();
+    }
+
+    fn kv_cache_layer_modes(&self) -> Option<Vec<KVCacheMode>> {
+        self.model.kv_modes.injected()
+    }
+
+    /// The real storage of every layer, so the server neither falls back to
+    /// the configured table (issue #2790) nor counts a sliding layer as Q4.
     fn kv_cache_storage_modes(&self) -> Option<Vec<Option<KVCacheMode>>> {
-        crate::models::model_owned::table_less_storage_modes(self.model.layers.len(), |_| {
-            LayerStateKind::Full
-        })
+        Some(
+            (0..self.model.layers.len())
+                .map(|idx| Some(self.model.layer_kv_mode(idx)))
+                .collect(),
+        )
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
@@ -522,7 +610,13 @@ impl LanguageModel for MuseGlimmerTextWrapper {
     /// `final_logit_softcapping` behind it; those stay on the target's own
     /// verify logits.
     fn lm_head_module(&self) -> Option<UnifiedLinear> {
-        Some(self.model.lm_head.clone_shared())
+        Some(self.model.lm_head.inner().clone_shared())
+    }
+
+    /// The `DFlash2DraftModel` drafters read each tap layer's residual output
+    /// and run their whole trained block (issue #4133).
+    fn feeds_dflash2_layer_outputs(&self) -> bool {
+        true
     }
 
     fn reset_runtime_state(&self) {
@@ -583,4 +677,16 @@ pub(crate) mod tests;
 
 #[cfg(test)]
 #[path = "muse_glimmer_speculative_tests.rs"]
-mod speculative_tests;
+pub(crate) mod speculative_tests;
+
+#[cfg(test)]
+#[path = "muse_glimmer_drafter_backoff_tests.rs"]
+pub(crate) mod drafter_backoff_tests;
+
+#[cfg(test)]
+#[path = "muse_glimmer_verify_rows_tests.rs"]
+mod verify_rows_tests;
+
+#[cfg(test)]
+#[path = "muse_glimmer_verify_profile_tests.rs"]
+mod verify_profile_tests;

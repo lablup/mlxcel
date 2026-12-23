@@ -1195,6 +1195,7 @@ impl OlmoHybridModel {
         tracing::info!("[OlmoHybrid] Loading config...");
         let config_str = std::fs::read_to_string(model_dir.join("config.json"))
             .map_err(|e| format!("Failed to read config.json: {e}"))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let config: OlmoHybridConfig = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {e}"))?;
         config.validate()?;

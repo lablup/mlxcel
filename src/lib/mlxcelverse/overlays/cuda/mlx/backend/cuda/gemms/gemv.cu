@@ -621,6 +621,9 @@ __global__ __launch_bounds__(WARPS * WARP_SIZE) void gemv_mma_rows(
 // Shared-memory rows are 32 16-byte units, XOR-swizzled by (row % 8) * 4 so
 // the eight lanes of a quarter warp (two rows, four units each) hit distinct
 // banks. Weight copies carry an L2 evict_first hint.
+// The host dispatch rejects pre-Ampere devices, but nvcc still instantiates
+// these kernels for every requested architecture, including sm_70.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ uint32_t smem_u32(const void* p) {
   return static_cast<uint32_t>(__cvta_generic_to_shared(p));
 }
@@ -648,6 +651,7 @@ template <int N>
 __device__ __forceinline__ void cp_async_wait() {
   asm volatile("cp.async.wait_group %0;" ::"n"(N));
 }
+#endif
 
 constexpr int kCpCols = 32;
 constexpr int kCpKt = 256;
@@ -666,6 +670,7 @@ __global__ __launch_bounds__(kCpThreads) void gemm_rows_cp(
     int N,
     int K,
     int M) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   extern __shared__ uint4 smem[];
   uint4* sa = smem;
   uint4* sb = smem + S * kCpCols * kCpUnits;
@@ -755,6 +760,7 @@ __global__ __launch_bounds__(kCpThreads) void gemm_rows_cp(
       out[size_t(row) * N + col0 + col] = static_cast<T>(s);
     }
   }
+#endif
 }
 
 template <int S>

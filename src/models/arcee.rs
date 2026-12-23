@@ -451,30 +451,15 @@ impl ArceeConfig {
     }
 }
 
-/// transformers' `_compute_yarn_parameters` attention factor: a declared
-/// `attention_factor` wins; otherwise the `mscale` / `mscale_all_dim` ratio
-/// when both are set and non-zero; otherwise `0.1 * ln(factor) + 1`.
-pub(crate) fn transformers_yarn_attention_factor(
-    factor: f32,
-    attention_factor: Option<f32>,
-    mscale: Option<f32>,
-    mscale_all_dim: Option<f32>,
-) -> f32 {
-    if let Some(declared) = attention_factor {
-        return declared;
-    }
-    match (mscale, mscale_all_dim) {
-        (Some(m), Some(all)) if m != 0.0 && all != 0.0 => {
-            yarn_get_mscale(factor, m) / yarn_get_mscale(factor, all)
-        }
-        _ => yarn_get_mscale(factor, 1.0),
-    }
-}
+/// transformers' `_compute_yarn_parameters` attention factor, shared with the
+/// OpenXLA emitter through `mlxcel_core::rope_scaling_math` (#4195).
+pub(crate) use mlxcel_core::rope_scaling_math::transformers_yarn_attention_factor;
 
 /// Parse and screen an Arcee `config.json`.
 pub fn parse_config(config_str: &str) -> Result<ArceeConfig, String> {
-    let config: ArceeConfig = serde_json::from_str(config_str)
-        .map_err(|e| format!("Failed to parse Arcee config.json: {e}"))?;
+    let config: ArceeConfig =
+        serde_json::from_str(&crate::models::sanitize_config_json(config_str))
+            .map_err(|e| format!("Failed to parse Arcee config.json: {e}"))?;
     config.validate()?;
     Ok(config)
 }

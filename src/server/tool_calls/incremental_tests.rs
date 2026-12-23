@@ -406,6 +406,52 @@ fn qwen3_coder_string_and_integer_parameters_stream_as_compact_json() {
 }
 
 #[test]
+fn qwen3_coder_untyped_parameters_stream_like_final() {
+    // #4086: an untyped Qwen3-Coder parameter keeps scalar text and decodes a
+    // JSON object/array only when its `properties` entry exists; the
+    // incremental streamer and the final parse must produce the same arguments
+    // for both shapes.
+    let cases = [
+        (
+            "absent_scalar",
+            "<function=get_weather>\n<parameter=n>\n5\n</parameter>\n</function>",
+        ),
+        (
+            "absent_container",
+            "<function=get_weather>\n<parameter=payload>\n{\"a\": 1}\n</parameter>\n</function>",
+        ),
+        (
+            "absent_string",
+            "<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>",
+        ),
+    ];
+    for (name, body) in cases {
+        let text = format!("<tool_call>\n{body}\n</tool_call>");
+        let calls = assert_streams_like_final(&text, None, false);
+        assert!(!calls.is_empty(), "{name}: no streamed call");
+    }
+    // An untyped entry in `properties` (`count: {}`) keeps scalar text; a
+    // declared string keeps text too.
+    let tools = vec![tool(
+        "get_weather",
+        json!({"type": "object", "properties": {"count": {}, "payload": {}, "city": {"type": "string"}}}),
+    )];
+    let text = "<tool_call>\n<function=get_weather>\n<parameter=count>\n3\n</parameter>\n<parameter=payload>\n{\"a\": 1}\n</parameter>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+    let parsed = crate::server::tool_calls::parse_tool_calls(text, Some(&tools));
+    let args: serde_json::Value = serde_json::from_str(&parsed.tool_calls[0].arguments).unwrap();
+    assert_eq!(args["count"], "3");
+    assert_eq!(args["payload"], json!({"a": 1}));
+    assert_eq!(args["city"], "Paris");
+    let mut streamer = IncrementalToolCallStreamer::new(&tools, None, false);
+    let mut events = Vec::new();
+    for piece in per_char(text) {
+        events.extend(streamer.feed(piece));
+    }
+    let calls = collect(&events);
+    assert_eq!(calls[&0].arguments, parsed.tool_calls[0].arguments);
+}
+
+#[test]
 fn named_tool_choice_never_streams_the_other_call() {
     let text = concat!(
         "<tool_call>{\"name\": \"get_time\", \"arguments\": {\"tz\": \"UTC\"}}</tool_call>\n",
@@ -458,22 +504,23 @@ fn mistral_list_uses_an_id_that_arrives_before_the_name() {
 }
 
 #[test]
-fn llama3_python_tag_and_bare_json_stream() {
+fn llama3_python_tag_json_streams() {
     let tagged =
         r#"Let me check.<|python_tag|>{"name": "get_weather", "parameters": {"city": "Seoul"}}"#;
     let calls = assert_streams_like_final(tagged, None, false);
     assert_eq!(calls[&0].arguments, r#"{"city": "Seoul"}"#);
-
-    let bare = r#"{"name": "get_weather", "parameters": {"city": "Seoul"}}"#;
-    let calls = assert_streams_like_final(bare, None, false);
-    assert_eq!(calls[&0].arguments, r#"{"city": "Seoul"}"#);
 }
 
-/// A reply that is one bare JSON value streams every call the final parse
-/// returns, in every shape the stream filter holds as a call (#4067).
+/// Bare JSON is a call only as the whole reply, which no fragment can
+/// confirm: its calls are never streamed, and the final plan sends every
+/// one of them under its parsed index (#4084, #4067 for the shapes).
 #[test]
-fn whole_reply_bare_json_streams_every_final_call() {
+fn whole_reply_bare_json_is_sent_by_the_final_plan() {
     for (text, count) in [
+        (
+            r#"{"name": "get_weather", "parameters": {"city": "Seoul"}}"#,
+            1,
+        ),
         (r#"{"name": "get_time", "arguments": {"tz": "UTC"}}"#, 1),
         (
             r#"  {"name": "get_time", "parameters": {"tz": "UTC"}}  "#,
@@ -488,8 +535,61 @@ fn whole_reply_bare_json_streams_every_final_call() {
             1,
         ),
     ] {
-        let calls = assert_streams_like_final(text, None, false);
-        assert_eq!(calls.len(), count, "{text}");
+        let tools = tools();
+        let parsed = parse_tool_calls(text, Some(&tools));
+        assert_eq!(parsed.tool_calls.len(), count, "{text}");
+        for pieces in chunkings(text) {
+            let (streamer, events) = feed_pieces(&pieces, &tools, None, false);
+            assert!(events.is_empty(), "{pieces:?}: {events:?}");
+            let plan = streamer.plan_final(&mut parsed.tool_calls.clone(), "req");
+            assert!(plan.orphans.is_empty(), "{pieces:?}");
+            let sent: Vec<(usize, Option<usize>)> = plan
+                .calls
+                .iter()
+                .map(|entry| (entry.index, entry.streamed))
+                .collect();
+            let expected: Vec<(usize, Option<usize>)> = (0..count).map(|i| (i, None)).collect();
+            assert_eq!(sent, expected, "{pieces:?}");
+        }
+    }
+}
+
+/// Item 1 of #4084: a leading bare JSON call followed by anything else is
+/// not a call to the final parse, so the stream must not have started it.
+#[test]
+fn a_leading_bare_json_call_with_text_after_it_never_streams() {
+    let call = r#"{"name": "get_time", "arguments": {"tz": "UTC"}}"#;
+    for rest in [
+        " and then prose",
+        r#"{"tz": "UTC"}"#,
+        "<function=nope>",
+        "<function=get_time>",
+        r#"<tool_call>{"name": "get_weather", "arguments": {"city": "P"}}</tool_call>"#,
+        r#"<function=get_weather>{"city": "P"}</function>"#,
+        "</think>\n<tool_call> ",
+    ] {
+        let text = format!("{call}{rest}");
+        assert_no_orphan(&text);
+        let tools = tools();
+        let parsed = parse_tool_calls(&text, Some(&tools));
+        for pieces in chunkings(&text) {
+            let (streamer, events) = feed_pieces(&pieces, &tools, None, false);
+            for (index, streamed) in collect(&events) {
+                let final_call = &parsed.tool_calls[index];
+                assert_eq!(
+                    (&streamed.name, &streamed.arguments),
+                    (&final_call.name, &final_call.arguments),
+                    "{pieces:?}"
+                );
+            }
+            let plan = streamer.plan_final(&mut parsed.tool_calls.clone(), "req");
+            assert!(
+                plan.calls
+                    .iter()
+                    .all(|entry| entry.streamed.is_none() || entry.remainder.is_some()),
+                "{pieces:?}: {plan:?}"
+            );
+        }
     }
 }
 
@@ -625,7 +725,11 @@ fn raw_string_predicate_matches_coerce_xml_param() {
         if xml_param_keeps_raw_string(Some(schema)) {
             for raw in ["null", "true", "12", "[1]", "{\"a\":1}", "text", "yes"] {
                 assert_eq!(
-                    coerce_xml_param(raw, Some(schema)),
+                    coerce_xml_param(
+                        raw,
+                        Some(schema),
+                        crate::server::tool_calls::formats::UntypedPolicy::KeepText
+                    ),
                     serde_json::Value::String(raw.to_string()),
                     "{schema} / {raw}"
                 );

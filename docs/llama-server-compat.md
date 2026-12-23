@@ -8,6 +8,23 @@ compat/llama-server/b10621/
 
 The manifest is the authority. This page explains how to read it, how it is enforced, and how to regenerate it. Epic #1431 tracks the work of widening the boundary; issue #1443 introduced the manifest.
 
+## Contents
+
+- [Frozen reference](#frozen-reference)
+- [Reading the manifest](#reading-the-manifest)
+- [Migrating: what changed to reach b10621](#migrating-what-changed-to-reach-b10621)
+- [Sharding](#sharding)
+- [Enforcement](#enforcement)
+- [Model sources](#model-sources)
+- [GGML runtime, placement, and memory options](#ggml-runtime-placement-and-memory-options)
+- [Chat templates, reasoning, and output parsing](#chat-templates-reasoning-and-output-parsing)
+- [Multimodal projectors and request media](#multimodal-projectors-and-request-media)
+- [Audio transcription](#audio-transcription)
+- [Regeneration](#regeneration)
+- [RoPE and YaRN runtime overrides](#rope-and-yarn-runtime-overrides)
+- [Prompt caching and continuous batching](#prompt-caching-and-continuous-batching)
+- [Logging, introspection, and built-in presets](#logging-introspection-and-built-in-presets)
+
 ## Frozen reference
 
 | Item | Value |
@@ -708,7 +725,7 @@ The sixth argument is the context established before each traced forward, and th
 
 `--max-num-batched-tokens N` (env `MLXCEL_MAX_NUM_BATCHED_TOKENS`, #3670) is mlxcel-only and has no b10621 spelling, so there is no alias. It is named after vLLM's `max_num_batched_tokens`: each step decodes every running sequence and spends the rest of the budget on prefill in the same step. Upstream's closest knob, `-b/--batch-size`, is the logical prefill batch and already maps to `--prefill-chunk-size`, which under a budget caps each prompt's piece per step. See [`CONTINUOUS_BATCHING.md`](CONTINUOUS_BATCHING.md#a-per-step-token-budget---max-num-batched-tokens).
 
-Per request, the chat-shaped routes honor b10621's `cache_prompt`. Sending `false` withholds that request's cache context, which is the single handle the scheduler reaches the store through for both the prefix lookup and the donate-back, so the request is prefilled cold and leaves every entry another request might reuse untouched. It arrives at the request root, through the flattened OpenAI-SDK `extra_body`, or nested inside `extra_body`. Native `/completion` declares the field too and treats `false` the same way (see the `--cache-prompt` section above).
+Per request, the chat-shaped routes honor b10621's `cache_prompt`. Sending `false` withholds that request's cache context, which is the single handle the scheduler reaches the store through for both the prefix lookup and the donate-back, so the request is prefilled cold and leaves every entry another request might reuse untouched. It arrives at the request root, through the flattened OpenAI-SDK `extra_body`, or nested inside `extra_body`. Native `/completion` declares the field too and treats `false` the same way (see the `--cache-prompt` section above). Native `/completion` and `/infill` also take the mlxcel and vLLM `cache_salt` field, which b10621 does not have, with the same rules as the OpenAI-compatible routes; see [Tenant isolation with `cache_salt`](server-features.md#tenant-isolation-with-cache_salt).
 
 ### Why `--cache-reuse` refuses instead of accepting the number
 

@@ -1,11 +1,8 @@
 # Technical Report: PR #2039 - Nemotron VoiceChat Cache-Aware Online Session
 
 **Date**: 2026-09-29
-
 **Status**: Implemented and validated on the 4-bit checkpoint; pending merge.
-
 **Languages**: Rust
-
 **Risk Level**: Low. The PR only adds code: streaming entry points beside the offline ones, a new session module, and CLI flags that only the VoiceChat path reads.
 
 ## Executive Summary

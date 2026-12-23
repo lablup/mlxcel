@@ -617,8 +617,9 @@ mod ffi {
         /// offsets held in the int array `start`, one per entry of `axes`
         /// (MLX's `slice_update(src, update, start, axes)`, which builds the
         /// `DynamicSliceUpdate` primitive). Each offset is clamped to where
-        /// the update fits, since the GPU writes at it unchecked; an axis out
-        /// of range or a `start` length other than `axes.len()` is an `Err`.
+        /// the update fits, since the GPU writes at it unchecked; an in-range
+        /// `start` reaches the primitive in its own layout. An axis out of
+        /// range or a `start` length other than `axes.len()` is an `Err`.
         /// Test-only entry point: no model
         /// path uses it; `tests/rocm_slice_update_source.rs` drives the ROCm
         /// `DynamicSliceUpdate::eval_gpu` through it.
@@ -627,6 +628,24 @@ mod ffi {
             update: &MlxArray,
             start: &MlxArray,
             axes: &[i32],
+        ) -> Result<UniquePtr<MlxArray>>;
+
+        /// Dynamic-start slice: the `slice_size` block of `a` at the offsets
+        /// held in the int array `start`, one per entry of `axes` (MLX's
+        /// `slice(a, start, axes, slice_size)`, which builds the
+        /// `DynamicSlice` primitive). Each offset is clamped to where the
+        /// block fits, since the GPU reads at it unchecked; an in-range
+        /// `start` reaches the primitive in its own layout. An axis out of
+        /// range, a `start` length other than `axes.len()`, a negative
+        /// `slice_size` extent, or a `slice_size` length other than `a`'s
+        /// rank is an `Err`. Test-only entry point:
+        /// no model path uses it; `dynamic_slice_start_layout_tests.rs`
+        /// drives `DynamicSlice::eval_gpu` through it.
+        fn slice_dynamic(
+            a: &MlxArray,
+            start: &MlxArray,
+            axes: &[i32],
+            slice_size: &[i32],
         ) -> Result<UniquePtr<MlxArray>>;
 
         /// Argmax along axis
@@ -1030,6 +1049,22 @@ mod ffi {
             output_dtype: i32,
         ) -> Result<UniquePtr<MlxArray>>;
 
+        /// Whether the row-invariant affine quantized product can run (Metal,
+        /// GPU generation 15 and later). Used by: `row_invariant::quantized_available`.
+        fn row_invariant_qmv_available() -> bool;
+
+        /// Row-invariant affine quantized `x [.., K] @ w^T` (#4185): see
+        /// `row_invariant::quantized`. `-> Result` as above.
+        /// Used by: `row_invariant::quantized`.
+        fn row_invariant_qmv(
+            x: &MlxArray,
+            w: &MlxArray,
+            scales: &MlxArray,
+            biases: &MlxArray,
+            group_size: i32,
+            bits: i32,
+        ) -> Result<UniquePtr<MlxArray>>;
+
         /// Whether the multi-row CUDA gemv can run (CUDA default device, MLX's
         /// one-row gemv dispatch in place).
         /// Used by: `gemv_rows::available`.
@@ -1274,13 +1309,20 @@ mod ffi {
         /// Take elements along axis using indices
         fn take(a: &MlxArray, indices: &MlxArray, axis: i32) -> UniquePtr<MlxArray>;
 
-        /// Gather elements using multi-dimensional indexing
+        /// Gather elements using multi-dimensional indexing (MLX's
+        /// `gather(a, indices, axes, slice_sizes)`). The op layer's checks
+        /// on the axes, the slice sizes and the index arrays surface as an
+        /// `Err` instead of aborting across the FFI boundary.
+        ///
+        /// # Safety
+        ///
+        /// Every pointer in `indices` must point to a live `MlxArray`.
         unsafe fn gather(
             a: &MlxArray,
             indices: &[*const MlxArray],
             axes: &[i32],
             slice_sizes: &[i32],
-        ) -> UniquePtr<MlxArray>;
+        ) -> Result<UniquePtr<MlxArray>>;
 
         /// Take along axis (like numpy.take_along_axis)
         fn take_along_axis(a: &MlxArray, indices: &MlxArray, axis: i32) -> UniquePtr<MlxArray>;
@@ -1421,6 +1463,23 @@ mod ffi {
         fn cumprod(a: &MlxArray, axis: i32, reverse: bool, inclusive: bool) -> UniquePtr<MlxArray>;
 
         // Scatter operations
+        /// Assigning scatter with one index array per entry of `axes` (MLX's
+        /// `scatter(a, indices, updates, axes)`, the general `Scatter`
+        /// primitive). The op layer's shape, axis and dtype checks surface as
+        /// an `Err`. Test-only entry point: no model path uses it;
+        /// `index_bounds_tests.rs` drives `Scatter::eval_gpu` with five to
+        /// eight index arrays through it.
+        ///
+        /// # Safety
+        ///
+        /// Every pointer in `indices` must point to a live `MlxArray`.
+        unsafe fn scatter_indices(
+            a: &MlxArray,
+            indices: &[*const MlxArray],
+            updates: &MlxArray,
+            axes: &[i32],
+        ) -> Result<UniquePtr<MlxArray>>;
+
         /// Scatter updates into array at indices
         fn scatter(
             a: &MlxArray,
@@ -1865,6 +1924,13 @@ mod ffi {
             scale: f32,
             mask: *const MlxArray,
             sinks: *const MlxArray,
+        ) -> UniquePtr<MlxArray>;
+
+        fn try_cuda_causal_row_products(
+            q: &MlxArray,
+            k: &MlxArray,
+            v: &MlxArray,
+            scale: f32,
         ) -> UniquePtr<MlxArray>;
 
         /// SDPA with explicit causal masking for prefill
@@ -3431,6 +3497,24 @@ mod ffi {
         /// [`crate::rocm_host_shadow::host_shadow_stats`].
         fn rocm_host_shadow_stats() -> Vec<u64>;
 
+        /// Raw counters of the ROCm hipBLASLt matmul handles (issue
+        /// #4117): handles created, handles destroyed, stream seats
+        /// assigned, failed creates, failed GEMMs, seats per handle. Six
+        /// zeros off ROCm.
+        /// Prefer [`crate::rocm_hipblaslt_handles::handle_stats`].
+        fn rocm_hipblaslt_handle_stats() -> Vec<u64>;
+
+        /// Raw counters of the ROCm command encoders (issue #4256): created,
+        /// destroyed, reused, idle. Four zeros off ROCm. Prefer
+        /// [`crate::rocm_encoders::encoder_stats`].
+        fn rocm_encoder_stats() -> Vec<u64>;
+
+        /// Test-only (issue #4117): `mlx::core::clear_streams()`. On ROCm it
+        /// destroys every command encoder, releasing each stream's hipBLASLt
+        /// handle seat; later ops get new encoders. Prefer
+        /// [`crate::rocm_hipblaslt_handles::clear_streams_for_test`].
+        fn clear_streams_for_test();
+
         /// Test-only (issue #2643): one element of an evaluated,
         /// row-contiguous float32 array through the bridge's read-only host
         /// path. Errors for another dtype, a non-contiguous array or an
@@ -4217,6 +4301,11 @@ mod ffi {
             width: i32,
             key: *const MlxArray,
         ) -> UniquePtr<MlxArray>;
+
+        /// Raw uint32 words `[rows, cols]` with one key per row: `keys` is
+        /// `[rows, 2]` uint32, row `r` is drawn from key `r` alone with the
+        /// column as its counter, independent of `rows` (issue #4135).
+        fn random_bits_row_keys(keys: &MlxArray, cols: i32) -> UniquePtr<MlxArray>;
 
         /// Gumbel random samples
         unsafe fn random_gumbel(
@@ -5097,11 +5186,15 @@ pub fn causal_attention(
     ffi::ffi_fast_scaled_dot_product_attention_causal(q, k, v, scale)
 }
 
-/// A multi-row causal prefill on CUDA, run as one row whose heads are the
+/// A multi-row causal prefill on CUDA normally runs as one row whose heads are the
 /// rows' heads side by side: `[B, H, L, D]` becomes `[1, B*H, L, D]`, and the
 /// keys and values `[1, B*Hkv, L, D]`. Query head `b*H + h` then reads key head
-/// `b*Hkv + h/(H/Hkv)`, the same GQA pairing each row had, so the result is
-/// bit-identical. cuDNN's SDPA took 5 to 12x longer at `B = 4` than one row
+/// `b*Hkv + h/(H/Hkv)`, the same GQA pairing each row had. In the wide
+/// single-KV fallback, folding can change the reduction order despite that
+/// pairing. Keep QK and PV row-sized there, sharing the mask and softmax
+/// only for small score matrices.
+///
+/// cuDNN's SDPA took 5 to 12x longer at `B = 4` than one row
 /// over the same total work (a 526-token Gemma 4 cohort: 388 against 71 us at
 /// head_dim 256, 540 against 245 us at head_dim 512, Gemma 4 sm_100 report
 /// Step 71). `None` off CUDA, for one row, and for a single query.
@@ -5126,8 +5219,26 @@ fn batch_folded_causal_attention(
     if hardware::gpu_backend_kind() != hardware::GpuBackendKind::Cuda {
         return None;
     }
+    // The wide CUDA fallback uses FP32 products whose reduction order
+    // can depend on the batch size. Keep each row's GEMM shape for both products.
+    let row_products = ks.len() == 4
+        && vs.len() == 4
+        && ks[0] == qs[0]
+        && vs[0] == qs[0]
+        && ks[1] == 1
+        && vs[1] == 1
+        && qs[3] > 128
+        && matches!(ffi::array_dtype(q), dtype::BFLOAT16 | dtype::FLOAT16)
+        && ffi::array_dtype(q) == ffi::array_dtype(k)
+        && ffi::array_dtype(q) == ffi::array_dtype(v);
     let fold = |a: &MlxArray, s: &[i32]| reshape(a, &[1, s[0] * s[1], s[2], s[3]]);
     let folded = |q: &MlxArray, k: &MlxArray, v: &MlxArray, rows: i32| {
+        if row_products && rows > 1 {
+            let out = ffi::try_cuda_causal_row_products(q, k, v, scale);
+            if !out.is_null() {
+                return out;
+            }
+        }
         let out = ffi::ffi_fast_scaled_dot_product_attention_causal(
             &fold(q, &[rows, qs[1], qs[2], qs[3]]),
             &fold(k, &[rows, ks[1], ks[2], ks[3]]),
@@ -5212,8 +5323,8 @@ fn fold_pow2_disabled() -> bool {
     *OFF.get_or_init(|| std::env::var("MLXCEL_SDPA_FOLD_POW2").as_deref() == Ok("0"))
 }
 
-/// `MLXCEL_SDPA_BATCH_FOLD=0` keeps a multi-row causal prefill as one cuDNN
-/// call over the batch axis, for A/B traces of
+/// `MLXCEL_SDPA_BATCH_FOLD=0` bypasses both folding and row-wise products
+/// to run the original batched SDPA, for A/B traces of
 /// [`batch_folded_causal_attention`].
 fn batch_fold_disabled() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -5223,6 +5334,9 @@ fn batch_fold_disabled() -> bool {
 #[cfg(test)]
 #[path = "causal_attention_batch_fold_tests.rs"]
 mod causal_attention_batch_fold_tests;
+#[cfg(test)]
+#[path = "cpu_parity_tests.rs"]
+mod cpu_parity_tests;
 #[cfg(test)]
 #[path = "strided_copy_tests.rs"]
 mod strided_copy_tests;
@@ -5364,6 +5478,11 @@ pub mod sampling;
 // CLI decode loops and the server scheduler (#2169, ADR 0007).
 pub mod sampling_row_step;
 
+// Seed-and-position keyed Gumbel noise for batch-invariant seeded sampling
+// (#4135): a seeded, unfiltered row draws noise keyed by (seed, position,
+// token id) instead of the global key sequence.
+pub mod sampling_keyed;
+
 // The one token-bias composition (request bias, language bias, output
 // suppression) the CLI and the server both call once per request (#2169).
 pub mod sampling_token_bias;
@@ -5413,6 +5532,14 @@ pub mod rocm_arch;
 // Counters of the ROCm QuantizedMatmul dequantized-weight cache (#2151), for
 // tests and memory diagnostics.
 pub mod rocm_qmm_cache;
+
+// Counters of the ROCm hipBLASLt matmul handles, shared by up to 64 streams
+// each (issue #4117).
+pub mod rocm_hipblaslt_handles;
+
+// Counters of the ROCm command encoders, which an exiting thread leaves for
+// the next stream (issue #4256).
+pub mod rocm_encoders;
 
 // Counters of the Windows ROCm host shadows (#2643): the pinned bytes they
 // hold, read into `memory::snapshot`, and the copy counts
@@ -5471,13 +5598,24 @@ pub mod rope_lanes;
 // reads the flat `rope_theta` / `rope_scaling` keys (#2443).
 pub mod rope_parameters;
 
+// Backend-neutral YaRN / LongRoPE table arithmetic shared by the MLX model
+// crate and the OpenXLA emitter (#4195).
+pub mod rope_scaling_math;
+
 // Gemma 4 `per_layer_config` (transformers 5.15+), resolved once for the
 // target config in the model crate and the MTP drafter config here (#3215).
-pub mod gemma4_per_layer;
+// The rule and the per-layer attention facts live in the spec crate, which
+// the OpenXLA emitter reads too (#4199).
+pub use mlxcel_model_spec::{gemma4_layout, gemma4_per_layer};
 
 // Falcon-H1 checkpoint layout (raw Hugging Face vs mlx-lm conversion), read
 // from the conv1d shapes by the MLX loader and the OpenXLA emitter (#3806).
-pub mod falcon_h1_layout;
+pub use mlxcel_model_spec::falcon_h1_layout;
+
+// Tolerant HF `config.json` reader: rewrites Python's bare `Infinity` / `NaN`
+// so strict JSON accepts the document (#4207). Re-exported so crates that
+// depend on `mlxcel-core` (e.g. `mlxcel-surgery`) share the one sanitizer.
+pub use mlxcel_model_spec::config::{sanitize_config_json, sanitize_config_json_bytes};
 
 // How many positions the sequence currently being prefilled will span, so a
 // model whose RoPE table is chosen from the whole prompt length can still make
@@ -5723,6 +5861,30 @@ mod sampling_rejection_tests;
 #[path = "sampling_topk_tests.rs"]
 mod sampling_topk_tests;
 
+// Axis-0 row gathers with a broadcast or column-major index (#4118): the
+// rows come back in logical order on every backend.
+#[cfg(test)]
+#[path = "gather_index_layout_tests.rs"]
+mod gather_index_layout_tests;
+
+// Dynamic-slice start offsets held in a broadcast or strided view (#4157):
+// DynamicSlice and DynamicSliceUpdate use the logical offsets on every backend.
+#[cfg(test)]
+#[path = "dynamic_slice_start_layout_tests.rs"]
+mod dynamic_slice_start_layout_tests;
+
+// Out-of-range gather and scatter indices on ROCm (#4157): gathers clamp the
+// index into the source and scatters drop the write.
+#[cfg(all(test, feature = "rocm"))]
+#[path = "index_bounds_tests.rs"]
+mod index_bounds_tests;
+
+// [#4184] `ffi::gather` surfaces MLX's op-layer validation as an `Err`
+// instead of aborting across the FFI boundary.
+#[cfg(test)]
+#[path = "gather_binding_tests.rs"]
+mod gather_binding_tests;
+
 // Fixed-key and graph-parity tests shared by every port of the two sampler
 // kernels (#2064): the kernel's draw recomputed from the key it consumed, and a
 // two-sample test against the graph sampler. GPU-only; they skip without a port.
@@ -5838,6 +6000,12 @@ mod ssm_update_parity_tests;
 #[cfg(test)]
 #[path = "rms_norm_small_axis_tests.rs"]
 mod rms_norm_small_axis_tests;
+
+// `fast::rms_norm` over a broadcast input (#4118): the ROCm packed path
+// counts the stored rows, not the logical ones. GPU-only.
+#[cfg(test)]
+#[path = "rms_norm_broadcast_input_tests.rs"]
+mod rms_norm_broadcast_input_tests;
 
 // The wavefront rule every ROCm port table lookup applies (#2147). Pure, so
 // it runs on every backend; the device-level tests are in the root crate's

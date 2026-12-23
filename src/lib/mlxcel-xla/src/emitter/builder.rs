@@ -124,7 +124,7 @@ pub fn precision_from_env() -> Precision {
 }
 
 /// Whether to keep MLX-quantized weights packed and dequantize them IN THE GRAPH
-/// (issue #516: resident packed `ui32` + f16 scales/biases, unpacked via
+/// (issue #516: resident packed `ui32` + its own scales/biases, unpacked via
 /// [`Builder::dequant_affine`]) instead of dequantizing them to f32 at load. Off by
 /// default, since the load-time dequant is the proven, device-agnostic path;
 /// `MLXCEL_XLA_QUANT=packed` opts in. Read at emit time (like the precision env)
@@ -151,10 +151,12 @@ pub fn packed_experts_default(device: &str) -> bool {
     device != "metal"
 }
 
-/// [`packed_experts_requested`] with the raw [`PACKED_EXPERTS_ENV`] value passed
-/// in, so unit tests cover every branch without mutating the process env. An
+/// Whether the loader should try to keep a quantized MoE expert bank packed on
+/// `device` (issue #3585), given the raw [`PACKED_EXPERTS_ENV`] value. An
 /// explicit `packed` never overrides the Metal exclusion; an unrecognised value
-/// keeps the device default.
+/// keeps the device default. The loader still falls back to the dequant-at-load
+/// bank when the checkpoint's expert tensors are not all packed with one
+/// metadata dtype.
 #[must_use]
 pub fn packed_experts_with_override(device: &str, raw: Option<&str>) -> bool {
     match raw.map(str::trim) {
@@ -162,16 +164,6 @@ pub fn packed_experts_with_override(device: &str, raw: Option<&str>) -> bool {
         Some("dequant") => false,
         _ => packed_experts_default(device),
     }
-}
-
-/// Whether the loader should try to keep a quantized MoE expert bank packed on
-/// `device` (issue #3585), from [`PACKED_EXPERTS_ENV`]. The loader still falls
-/// back to the dequant-at-load bank when the checkpoint's expert tensors are not
-/// all packed with one metadata dtype.
-#[must_use]
-pub fn packed_experts_requested(device: &str) -> bool {
-    let raw = std::env::var(PACKED_EXPERTS_ENV).ok();
-    packed_experts_with_override(device, raw.as_deref())
 }
 
 /// The default contraction precision for a HAL device when `MLXCEL_XLA_PRECISION`
@@ -278,7 +270,7 @@ pub fn resolve_pinned_precision_with_override(
 /// to execute (issue #613, `metal_device.m`, "Metal command buffer failed"), where
 /// the same graph runs token-exact on CUDA. So packed does not run on `metal`; it
 /// runs on CUDA and the CPU targets. Pure (no env / no Config), so it is unit-testable.
-fn packed_runs_on(device: &str, packed_active: bool) -> bool {
+pub(crate) fn packed_runs_on(device: &str, packed_active: bool) -> bool {
     !(device == "metal" && packed_active)
 }
 
@@ -1256,7 +1248,7 @@ impl Builder {
     /// Reconstruct a row-major `[out, in]` f32 weight from an MLX affine-quantized
     /// triple, entirely in the graph (issue #516): `packed` is `[out, in_packed]`
     /// `ui32` (`in_packed = in * bits / 32`), `scales` / `biases` are
-    /// `[out, in / group_size]` `f16`. Mirrors [`weights::dequantize_affine`]
+    /// `[out, in / group_size]` `f16`, `bf16` or `f32`. Mirrors [`weights::dequantize_affine`]
     /// (`weights.rs`) exactly, so the in-graph f32 weight is bit-identical to the
     /// host dequant (hence token-exact with the f32 path):
     ///
@@ -1266,7 +1258,7 @@ impl Builder {
     /// ```
     ///
     /// where `per_u32 = 32 / bits`. The RESIDENT device weight stays packed
-    /// (4/8-bit + f16 or bf16 scales/biases), the memory-bandwidth lever the OpenXLA path
+    /// (4/8-bit + f16, bf16 or f32 scales/biases), the memory-bandwidth lever the OpenXLA path
     /// carries to an int-native target; whether IREE folds the unpack+dequant into
     /// the following matmul is target-dependent (the #513 / ADR-0004 open question).
     pub fn dequant_affine(
@@ -1297,15 +1289,20 @@ impl Builder {
         // scale/bias: [out, n_groups] f16 or bf16 -> f32 (both widen exactly, so
         // the bf16 form issue #603 adds matches the host bf16 dequant bit for
         // bit), each group repeated across its group_size input columns ->
-        // [out, in], then w = q*scale + bias.
+        // [out, in], then w = q*scale + bias. f32 metadata (issue #4250) is
+        // already the arithmetic type and needs no widening.
         assert!(
-            matches!(scales.ty.elt, "f16" | "bf16") && scales.ty.elt == biases.ty.elt,
-            "affine metadata must be a matching f16 or bf16 pair, got {} / {}",
+            matches!(scales.ty.elt, "f16" | "bf16" | "f32") && scales.ty.elt == biases.ty.elt,
+            "affine metadata must be a matching f16 or bf16 pair, or an f32 pair, got {} / {}",
             scales.ty.elt,
             biases.ty.elt
         );
-        let s_f32 = self.convert(scales, "f32");
-        let b_f32 = self.convert(biases, "f32");
+        let widen = |b: &mut Self, x: &Val| match x.ty.elt {
+            "f32" => x.clone(),
+            _ => b.convert(x, "f32"),
+        };
+        let s_f32 = widen(self, scales);
+        let b_f32 = widen(self, biases);
         let s_b = self.broadcast_groups(&s_f32, group_size, in_);
         let b_b = self.broadcast_groups(&b_f32, group_size, in_);
         let scaled = self.multiply(&q_f32, &s_b);
@@ -1977,6 +1974,28 @@ impl Builder {
 
     // --- dot_general -------------------------------------------------------
 
+    /// The operand `x` as [`Self::dot_general`] contracts it: converted to the
+    /// narrow dot type when the graph precision demotes matmuls and `x` is f32,
+    /// otherwise `x` itself (no op emitted). `dot_general` demotes each operand
+    /// through this, so a caller that feeds one value to several contractions
+    /// can demote it once up front and pass the narrow value instead.
+    ///
+    /// That matters when the value also reaches a dot through a reshape or a
+    /// broadcast (issue #4189): the single-token MoE decode reshapes the hidden
+    /// `[H] -> [1, H]`, then converts it once for the router dot and again
+    /// after a `[1, H] -> [E, 1, H]` broadcast for the expert dots. IREE folds
+    /// the convert of the broadcast and drops the unit dim, leaving an
+    /// `unrealized_conversion_cast` chain `tensor<1xHxf32> -> tensor<1xHxf16> ->
+    /// tensor<Hxf16>` that fails with "failed to legalize unresolved source
+    /// materialization". Converting once and broadcasting the f16 value
+    /// compiles, and is exact: a convert commutes with a broadcast or reshape.
+    pub fn dot_operand(&mut self, x: &Val) -> Val {
+        match self.precision.dot_elt() {
+            Some(elt) if x.ty.elt == "f32" => self.convert(x, elt),
+            _ => x.clone(),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn dot_general(
         &mut self,
@@ -1991,24 +2010,9 @@ impl Builder {
         // Low-precision mode: demote the f32 contraction inputs to the narrow
         // type, keeping the f32 accumulate + output (`ty` below stays f32). Only
         // matmuls change; norm/softmax/RoPE stay f32. No-op under `Precision::F32`.
-        let lhs_demoted;
-        let rhs_demoted;
-        let (lhs, rhs) = match self.precision.dot_elt() {
-            Some(elt) => {
-                lhs_demoted = if lhs.ty.elt == "f32" {
-                    self.convert(lhs, elt)
-                } else {
-                    lhs.clone()
-                };
-                rhs_demoted = if rhs.ty.elt == "f32" {
-                    self.convert(rhs, elt)
-                } else {
-                    rhs.clone()
-                };
-                (&lhs_demoted, &rhs_demoted)
-            }
-            None => (lhs, rhs),
-        };
+        let lhs = self.dot_operand(lhs);
+        let rhs = self.dot_operand(rhs);
+        let (lhs, rhs) = (&lhs, &rhs);
         let ty = Ty::new(out_shape, "f32");
         let r = self.fresh();
         let batch = if lhs_batch.is_empty() && rhs_batch.is_empty() {
@@ -2162,9 +2166,17 @@ impl Builder {
     ///
     /// With a packed operand this takes the multi-row native GEMV (issue #2922),
     /// which reduces every activation row against one weight read; otherwise
-    /// the dense sequence contraction.
+    /// the dense sequence contraction. In the single-sequence layout the packed
+    /// path has only the one-row kernel, so a `[1, K]` activation (the
+    /// per-layer input head of a decode step) runs through it.
     pub fn linear_seq_proj(&mut self, x: &Val, w: &Val) -> Val {
         if let Some(operand) = self.packed_operands.get(&w.name).cloned() {
+            if matches!(self.projection_layout, ProjectionLayout::InOut) {
+                assert_eq!(x.ty.shape[0], 1, "the InOut native GEMV runs one row");
+                let row = self.reshape(x, vec![operand.input]);
+                let y = self.native_qmv(&row, &operand);
+                return self.reshape(&y, vec![1, operand.out]);
+            }
             return self
                 .native_qmv_rows(x, std::slice::from_ref(&operand))
                 .pop()
@@ -2761,6 +2773,39 @@ mod tests {
         let b16 = Builder::arg(2, Ty::new(vec![2, 1], "f16"));
         f.dequant_affine(&packed, &s16, &b16, 4, 8);
         assert_eq!(f.body().replace("xf16>", "xbf16>"), body);
+    }
+
+    /// f32 metadata (issue #4250) needs no widening, and on values f16 holds
+    /// exactly the reconstructed weight equals the f16 form's.
+    #[test]
+    fn dequant_affine_f32_metadata_matches_the_f16_form() {
+        use super::super::hlo_eval_tests::{Eval, Tensor};
+        let words = [0x7654_3210_u32, 0xFEDC_BA98, 0x0F1E_2D3C, 0x89AB_CDEF];
+        let eval = |elt: &'static str| {
+            let mut b = Builder::new();
+            // [out=2, in_packed=2] ui32 -> in=16; two groups of eight per row.
+            let packed = Builder::arg(0, Ty::new(vec![2, 2], "ui32"));
+            let scales = Builder::arg(1, Ty::new(vec![2, 2], elt));
+            let biases = Builder::arg(2, Ty::new(vec![2, 2], elt));
+            let w = b.dequant_affine(&packed, &scales, &biases, 4, 8);
+            assert_eq!((w.ty.shape.as_slice(), w.ty.elt), (&[2, 16][..], "f32"));
+            let args = vec![
+                Tensor::from_u32(vec![2, 2], &words),
+                Tensor::new(vec![2, 2], vec![0.5, -0.25, 2.0, 0.125]),
+                Tensor::new(vec![2, 2], vec![-1.0, 0.75, 0.0, 3.5]),
+            ];
+            (
+                Eval::new(b.body(), args).get(&w.name),
+                b.body().matches("stablehlo.convert").count(),
+            )
+        };
+        let (wide, wide_converts) = eval("f32");
+        let (narrow, narrow_converts) = eval("f16");
+        assert_eq!(wide, narrow);
+        assert_eq!(wide.data[..3], [-1.0, -0.5, 0.0]);
+        assert_eq!(wide.data[8..10], [-1.25, -1.5]);
+        // Only the unpacked lanes convert; the f16 form also widens the pair.
+        assert_eq!((wide_converts, narrow_converts), (1, 3));
     }
 
     #[test]

@@ -177,6 +177,7 @@ impl Sapiens2Config {
         let config_path = path.join("config.json");
         let raw = std::fs::read_to_string(&config_path)
             .with_context(|| format!("read {}", config_path.display()))?;
+        let raw = crate::models::sanitize_config_json(&raw);
         let raw: RawConfig = serde_json::from_str(&raw)
             .with_context(|| format!("parse {}", config_path.display()))?;
         Self::from_raw(raw)

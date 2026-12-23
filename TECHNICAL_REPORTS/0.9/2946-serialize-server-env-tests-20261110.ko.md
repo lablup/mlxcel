@@ -1,7 +1,9 @@
-# PR #2946: mlxcel-server env 테스트 직렬화와 lock poison 연쇄 실패 제거
+# 기술 보고서: PR #2946 - mlxcel-server env 테스트 직렬화와 lock poison 연쇄 실패 제거
 
 **작성일**: 2026-11-10
 **상태**: 완료 (PR은 draft로 열려 있고 #2937을 닫음. 이 보고서를 작성할 때 전체 `make verify-test` 실행은 아직 진행 중이었음)
+**언어**: Rust
+**위험도**: 낮음
 
 ## 요약
 

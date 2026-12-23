@@ -43,7 +43,6 @@ use crate::server::streaming_responses::{
     CancellationToken, ResponseStreamEmitter, ResponseStreamSender,
 };
 use crate::server::tool_calls;
-use crate::server::tool_calls::stream_filter::StreamFilter;
 use crate::server::types::ErrorResponse;
 use crate::server::types::responses_request::CreateResponseRequest;
 use crate::server::types::responses_response::{
@@ -57,9 +56,7 @@ use super::chat::{
     build_generate_options_with_live, build_prompt_cache_request_context,
     is_prompt_primed_open_thinking,
 };
-use super::responses::{
-    count_reasoning_tokens, persist_response, split_reasoning, tool_parse_error,
-};
+use super::responses::{count_reasoning_tokens, persist_response, tool_parse_error};
 use super::responses_auto_compact::{
     AutoCompaction, cap_output_tokens, clamp_reasoning_budget, final_status,
     mark_incomplete_output, prepend_compaction_item, send_compaction_events, stopped_at_limit,
@@ -206,7 +203,7 @@ pub(crate) async fn prepare_generation(
     options.priority = priority;
     // per-request Gemma 4 image soft-token budget, resolved and validated from
     // the translated `image_url` content parts. `None` when unset.
-    options.image_soft_tokens = prepared.image_soft_tokens;
+    prepared.install_media_options(&mut options);
     // The model-side reasoning effort (#3435); `None` unless the model steers.
     options.model_reasoning_effort = prepared.model_reasoning_effort.clone();
     // A native chat renderer (Kimi K3's XTML format, #1338) produced the
@@ -422,6 +419,8 @@ pub(crate) fn drive_response_run(
 
     let mut emitter = ResponseStreamEmitter::starting_at(background_opening.unwrap_or(0));
     let initial_response = build_response_object(OutboundContext {
+        tool_names: None,
+        timings: None,
         response_id: response_id.clone(),
         model_id: model_id.clone(),
         created_at,
@@ -486,16 +485,20 @@ pub(crate) fn drive_response_run(
     // A primed prompt starts the filter inside the thinking block, so the
     // close-only trace streams as reasoning rather than answer text
     // (#2123), matching the non-streaming split.
+    // The configuration a non-streamed reply is replayed with (#4082):
+    // primed state, `<answer>` wrapper (#2394), the tools when calls are
+    // parsed (#3959), and a visible assistant prefill's started content.
+    // The end-of-stream parse reads the same one (#4084).
+    let answer_wrapper = tool_calls::answer_wrapper_enabled(&state.tokenizer);
+    let content_started = prepared.continues_content();
     let stream_filter = Arc::new(std::sync::Mutex::new(
-        if primed_open_thinking {
-            StreamFilter::new_primed_open_thinking()
-        } else {
-            StreamFilter::new()
-        }
-        // #2394: GLM-4.1V-Thinking's `<answer>` wrapper, as non-streamed.
-        .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer))
-        // #3959: a bare `<function=` block is a call when tools are parsed.
-        .with_bare_function_calls(tools_for_parser.as_deref()),
+        crate::server::tool_calls::ReplyFilterConfig::new(
+            tools_for_parser.as_deref(),
+            primed_open_thinking,
+        )
+        .with_answer_wrapper(answer_wrapper)
+        .with_content_started(content_started)
+        .stream_filter(),
     ));
     let filter_for_callback = stream_filter.clone();
     // Incremental tool-call argument streaming (#2396), when tool calls
@@ -503,7 +506,7 @@ pub(crate) fn drive_response_run(
     // authoritative.
     let tool_stream = tools_for_parser.as_deref().map(|tools| {
         Arc::new(std::sync::Mutex::new(
-            super::tool_call_stream::ResponsesToolCallStream::new(
+            super::tool_call_stream::ResponsesToolCallStream::with_names(
                 tools,
                 translated
                     .chat_request
@@ -511,6 +514,7 @@ pub(crate) fn drive_response_run(
                     .as_ref()
                     .and_then(|choice| choice.specific_function()),
                 primed_open_thinking,
+                translated.tool_names.clone(),
             ),
         ))
     });
@@ -812,6 +816,8 @@ pub(crate) fn drive_response_run(
             // turn produced no output.
             if cancel_acknowledged {
                 let mut response = build_response_object(OutboundContext {
+                    tool_names: None,
+                    timings: None,
                     response_id: response_id.clone(),
                     model_id,
                     created_at,
@@ -840,6 +846,7 @@ pub(crate) fn drive_response_run(
                     let sequence_number = em.next_seq();
                     events.emit(&ResponseStreamEvent::Completed {
                         sequence_number,
+                        timings: response.timings.clone(),
                         response,
                     });
                 }
@@ -890,19 +897,24 @@ pub(crate) fn drive_response_run(
         .flatten();
     let parse_text = complete_prefix.unwrap_or(&shaping.text);
     let at_limit = stopped_at_limit(auto.as_ref(), &result.finish_reason, parse_tools);
-    let mut masked_parsed = None;
+    let reply_config =
+        tool_calls::ReplyFilterConfig::new(tools_for_parser.as_deref(), primed_open_thinking)
+            .with_answer_wrapper(answer_wrapper)
+            .with_content_started(content_started)
+            .with_specific_function(
+                translated
+                    .chat_request
+                    .tool_choice
+                    .as_ref()
+                    .and_then(|choice| choice.specific_function()),
+            );
     let (mut parsed_tools, origins) = if parse_tools {
         let (mut parsed, origins) = {
             let _scope = shaping.parse_scope();
-            tool_calls::parse_tool_calls_for_stream(
-                parse_text,
-                tools_for_parser.as_deref(),
-                primed_open_thinking,
-            )
+            // The stream filter has sent the content; only a failed
+            // response replays it, below (#4085).
+            tool_calls::parse_tool_calls_only(parse_text, &reply_config)
         };
-        // The failed-status split below reads the masked parse with the
-        // masked text; everything else gets the unmasked one.
-        masked_parsed = shaping.mask.is_some().then(|| parsed.clone());
         shaping.unmask_parsed(&mut parsed);
         let origins = origins
             .into_iter()
@@ -1043,17 +1055,18 @@ pub(crate) fn drive_response_run(
     };
     // Streamed deltas are provisional. A failed object's text must come
     // from the parser, which removed the rejected regions.
+    // The text is the stream filter's for the route's configuration, the
+    // prefill's started content included (#4084).
     let message_text = if status == ResponseStatus::Failed {
-        match shaping.mask {
-            Some(mask) => mask.unmask(
-                &split_reasoning(parse_text, masked_parsed.as_ref(), primed_open_thinking).0,
-            ),
-            None => split_reasoning(parse_text, parsed_tools.as_ref(), primed_open_thinking).0,
-        }
+        failed_message_text(&shaping, parse_text, &reply_config)
     } else {
         message_text
     };
     let mut final_response = build_response_object(OutboundContext {
+        tool_names: Some(&translated.tool_names),
+        timings: Some(crate::server::types::native_completion::response_timings(
+            &result,
+        )),
         response_id: response_id.clone(),
         model_id,
         created_at,
@@ -1113,6 +1126,7 @@ pub(crate) fn drive_response_run(
         },
         _ => ResponseStreamEvent::Completed {
             sequence_number: seq,
+            timings: final_response.timings.clone(),
             response: final_response,
         },
     });
@@ -1268,6 +1282,21 @@ impl ResponseEventSink for SseResponseSink {
     fn generation_finished(&self) {
         self.generation_over.store(true, Ordering::Release);
     }
+}
+
+/// The message text of a failed streamed response: the stream filter's
+/// replay of `parse_text` (the masked reply when `shaping` masked one), read
+/// with the configuration the route streamed with, so a prefill continuation
+/// keeps its leading whitespace as the deltas did (#4084).
+pub(crate) fn failed_message_text(
+    shaping: &crate::server::qwen4_output_markers::ShapingText<'_>,
+    parse_text: &str,
+    config: &tool_calls::ReplyFilterConfig<'_>,
+) -> String {
+    let _scope = shaping.parse_scope();
+    let mut text = tool_calls::final_reply(parse_text, config).content;
+    shaping.unmask_in_place(&mut text);
+    text
 }
 
 #[cfg(test)]

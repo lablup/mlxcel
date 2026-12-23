@@ -386,9 +386,17 @@ MLA one takes `Option<biases>` and derives the mode from it with the same
 `infer_quantization_mode` call the loader uses (issue #1028), so it can describe
 every plane layout the loader can and cannot store a mode that contradicts them.
 Both entry points also bound the declared `group_size` / `bits` pair, which
-matters more here than elsewhere because this is the one shared quantized loader
-that stores the declared pair verbatim rather than reconciling it against the
-tensor shapes.
+matters more here than elsewhere because this loader does not reconcile a
+plane against the model's declared pair the way `reconcile_quantization_layout`
+does. `from_weights` also checks the tensors themselves: the packed weight must
+be `uint32`, and a bias-free plane must carry `uint8` scales whose shapes name a
+block-float layout MLX runs (mxfp4 32/4, nvfp4 16/4, mxfp8 32/8). Anything else
+is a load error, because MLX would otherwise abort at the first MLA forward.
+A family that keeps its own per-head projection type (KimiLinear's private
+`MultiLinear`, shared by Kimi K3 and GLM-5 Next) loads its quantized branch
+through `QuantizedMultiLinear::from_weights` and moves the fields over, rather
+than repeating these checks (issue #4113).
+A per-head MLA plane (`embed_q`, `unembed_out`) is also checked against the config dims: load it through `MultiLinear::load_mla_pair`, or call `MultiLinear::check_dims` on a plane you built yourself, so a checkpoint whose head count or widths disagree with the config is a load error instead of an MLX abort at the first forward (issue #4115).
 
 What you must do yourself:
 
@@ -409,6 +417,10 @@ with a positive control so a guard cannot pass by rejecting everything quantized
 `switch_layers::insert_stacked_quantized_expert_plane` and
 `switch_layers::HOSTILE_QUANT_PARAMS` are the shared test fixtures; see any
 `src/models/*_tests.rs` guard test for the shape.
+
+## Packed Plane Dtypes
+
+A packed quantized weight plane must be `uint32`, and the scales of a bias-free (block-float: mxfp4, nvfp4, mxfp8) plane must be `uint8`. MLX aborts the process at the first forward when either is wrong, so a mistyped checkpoint has to be refused at load. `UnifiedLinear`, `QuantizedEmbedding`, `FusedQKVLinear`, `QuantizedMultiLinear` and `SwitchLinear` already check this. A family-local expert or linear loader that builds its own quantized planes must call `check_packed_weight_dtype` and `check_block_float_scales_dtype` (from `mlxcel_core::layers`), or `switch_layers::check_expert_plane_dtypes` for stacked expert planes, and add a hostile-dtype test next to its positive control.
 
 ## Where Regressions Usually Happen
 

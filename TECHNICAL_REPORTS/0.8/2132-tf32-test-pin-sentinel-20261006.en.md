@@ -1,12 +1,9 @@
 # Technical Report: PR #2132 - Guard the TF32 test pin and record its decode impact (Issue #1065)
 
 **Date**: 2026-10-06
-
 **Status**: Implemented and validated on GB10, awaiting merge.
-
-**Language**: Rust (tests and doc comments), Markdown
-
-**Risk**: Low (no runtime code change)
+**Languages**: Rust (tests and doc comments), Markdown
+**Risk Level**: Low (no runtime code change)
 
 ## Summary
 

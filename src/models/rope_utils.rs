@@ -428,63 +428,31 @@ pub fn llama3_rope_freqs(
     Ok(freqs)
 }
 
-/// YaRN's attention-magnitude helper: `0.1 * mscale * ln(scale) + 1`, and `1`
-/// at or below unit scale.
-///
-/// The same function serves as numerator and denominator of the DeepSeek-style
-/// `mscale / mscale_all_dim` correction; with the defaults (`mscale = 1`,
-/// `mscale_all_dim = 0`) it reduces to YaRN's own `sqrt(t) = 0.1 ln(s) + 1`.
-/// Mirrors `yarn_get_mscale` in `src/models/deepseek_v2.rs` and b10621's
-/// `get_mscale`
-/// ([`src/llama-context.cpp`](https://github.com/ggml-org/llama.cpp/blob/c1d0e7a004015f23bc0233470b747b596f29b264/src/llama-context.cpp)).
-pub(crate) fn yarn_get_mscale(scale: f32, mscale: f32) -> f32 {
-    if scale <= 1.0 {
-        1.0
-    } else {
-        0.1 * mscale * scale.ln() + 1.0
-    }
-}
+#[cfg(test)]
+use mlxcel_core::rope_scaling_math::yarn_find_correction_dim;
+/// YaRN's attention-magnitude helper, `0.1 * mscale * ln(scale) + 1`; the
+/// backend-neutral definition lives in `mlxcel_core::rope_scaling_math` so the
+/// OpenXLA emitter shares it (#4195).
+pub(crate) use mlxcel_core::rope_scaling_math::yarn_get_mscale;
 
-/// The pair index at which `num_rotations` full rotations fit into `max_pos`.
+/// Multiply only the rotated prefix of `x` (its first `dims` lanes) by the
+/// YaRN magnitude `mscale`, leaving any pass-through lanes untouched.
 ///
-/// Mirrors `yarn_find_correction_dim` in `src/models/deepseek_v2.rs` and
-/// ggml's `ggml_rope_yarn_corr_dim`.
-fn yarn_find_correction_dim(num_rotations: f32, dims: usize, base: f32, max_pos: f32) -> f32 {
-    let dims_f = dims as f32;
-    (dims_f * (max_pos / (num_rotations * 2.0 * std::f32::consts::PI)).ln()) / (2.0 * base.ln())
-}
-
-/// The YaRN correction band `[low, high]` in pair-index space, clamped to
-/// `[0, dims - 1]` exactly as ggml's `ggml_rope_yarn_corr_dims` clamps it.
-///
-/// With `truncate` the bounds are floored and ceiled to whole pair indices,
-/// which is what this function always did; without it the fractional bounds
-/// are kept, as upstream `YarnRoPE` does since ml-explore/mlx-lm#1931. A NaN
-/// bound (a base of exactly 1) reads as 0, which is what the integer cast
-/// this replaced produced.
-fn yarn_find_correction_range(
-    beta_fast: f32,
-    beta_slow: f32,
-    dims: usize,
-    base: f32,
-    max_pos: f32,
-    truncate: bool,
-) -> (f32, f32) {
-    let mut low = yarn_find_correction_dim(beta_fast, dims, base, max_pos);
-    let mut high = yarn_find_correction_dim(beta_slow, dims, base, max_pos);
-    if truncate {
-        low = low.floor();
-        high = high.ceil();
+/// Port of upstream `YarnRoPE.__call__`, which scales `x[..., :dims]` rather
+/// than the whole head (`mlx_lm/models/rope_utils.py`). A family with partial
+/// RoPE (stablelm, phi) hands `fast_rope` the full head and rotates only the
+/// first `dims` lanes; multiplying the whole head would scale the
+/// pass-through lanes too and change the logits. When `dims` covers the whole
+/// last axis this is a plain scalar multiply.
+pub(crate) fn scale_rotary_prefix(x: &MlxArray, dims: i32, mscale: f32) -> UniquePtr<MlxArray> {
+    let last = mlxcel_core::array_shape(x).last().copied().unwrap_or(dims);
+    if dims >= last {
+        return mlxcel_core::multiply_scalar(x, mscale);
     }
-    let top = dims.saturating_sub(1) as f32;
-    let clamp = |bound: f32| {
-        if bound.is_nan() {
-            0.0
-        } else {
-            bound.clamp(0.0, top)
-        }
-    };
-    (clamp(low), clamp(high))
+    let rotated = mlxcel_core::slice_last_dim(x, 0, dims);
+    let pass = mlxcel_core::slice_last_dim(x, dims, last);
+    let rotated = mlxcel_core::multiply_scalar(&rotated, mscale);
+    mlxcel_core::concatenate(&rotated, &pass, -1)
 }
 
 /// The resolved YaRN parameters a table is built from.
@@ -623,47 +591,20 @@ pub(crate) fn yarn_rope_setup(
 ) -> Result<(UniquePtr<MlxArray>, f32), String> {
     let params = YarnParams::resolve(spec, train_ctx)?;
 
-    let (low, mut high) = yarn_find_correction_range(
-        params.beta_fast,
-        params.beta_slow,
+    // The table arithmetic is shared with the OpenXLA emitter (#4195).
+    let freq_vals = mlxcel_core::rope_scaling_math::yarn_divisors(
         dims,
         base,
-        params.original_ctx,
-        params.truncate,
+        &mlxcel_core::rope_scaling_math::YarnTableParams {
+            factor: params.factor,
+            original_ctx: params.original_ctx,
+            beta_fast: params.beta_fast,
+            beta_slow: params.beta_slow,
+            truncate: params.truncate,
+            ext_factor: params.ext_factor,
+        },
     );
-    if high == low {
-        // Upstream's guard against a zero-width band.
-        high += 0.001;
-    }
-
     let half_dims = dims / 2;
-    let mut freq_vals = Vec::with_capacity(half_dims);
-    for i in 0..half_dims {
-        let exp = (2 * i) as f32 / dims as f32;
-        let fe = base.powf(exp);
-        let fi = params.factor * fe;
-
-        // The correction ramp, `1` below the band (extrapolate), `0` above it
-        // (interpolate), linear inside. Mirrors `YarnRoPE`'s
-        // `yarn_linear_ramp_mask` and deepseek_v2.rs's `freq_mask`. The two
-        // outer arms are what upstream's `clip` gives for `low <= high`; they
-        // are spelled out so an inverted band (`beta_fast < beta_slow`, or a
-        // band wholly above the table) keeps stepping at `low` as it did
-        // before the bounds became f32, where upstream's `clip` would invert
-        // the ramp.
-        let pair = i as f32;
-        let ramp = if pair < low {
-            1.0
-        } else if pair > high {
-            0.0
-        } else {
-            let t = (pair - low) / (high - low);
-            1.0 - t.clamp(0.0, 1.0)
-        };
-        let mix = ramp * params.ext_factor;
-
-        freq_vals.push((fi * fe) / (fi * mix + fe * (1.0 - mix)));
-    }
 
     let mscale = if params.ext_factor != 0.0 {
         yarn_get_mscale(params.factor, params.mscale)

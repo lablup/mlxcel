@@ -70,10 +70,20 @@ pub struct AnthropicRequest {
     /// Controls the generated output, including reasoning effort.
     #[serde(default)]
     pub output_config: Option<AnthropicOutputConfig>,
+    /// Prompt-cache tenant salt; same contract as
+    /// [`crate::server::types::request::ChatCompletionRequest::cache_salt`]
+    /// (issue #4106). Never echoed back in a response.
+    #[serde(
+        default,
+        deserialize_with = "crate::server::prompt_cache::cache_salt::deserialize_optional"
+    )]
+    pub cache_salt: Option<crate::server::prompt_cache::CacheSalt>,
+
     /// Extra fields are tolerated (metadata, container, etc.) so SDK callers
     /// that send richer payloads do not get 400s.
     #[serde(default, flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
+    pub extra:
+        crate::server::prompt_cache::RedactCacheSalt<serde_json::Map<String, serde_json::Value>>,
 }
 
 /// `system` may be a plain string or an array of typed content blocks.

@@ -52,6 +52,14 @@ use mlxcel_core::session::{InferenceSession, PreparedPrefill, SessionCapabilitie
 // Owner-private locations for the compiled-artifact caches (#3248).
 #[cfg_attr(not(feature = "iree"), allow(dead_code))]
 mod cache_dir;
+mod checkpoint_root;
+#[cfg(feature = "iree")]
+mod checkpoint_shards;
+// The tensor-shape check the loader runs before it widens anything (#4272).
+// Pure Rust, so its tests run without an IREE distribution.
+#[cfg(any(feature = "iree", test))]
+#[cfg_attr(not(feature = "iree"), allow(dead_code))]
+mod checkpoint_shapes;
 mod context;
 #[cfg(any(feature = "diagnostics", test))]
 mod diagnostic_flags;
@@ -104,13 +112,29 @@ mod molmo_vision_runtime;
 // the loader and the emitter-side checkpoint cross-check.
 #[cfg(any(feature = "iree", test))]
 mod shard_path;
-// Always compiled: the emitter reads its workgroup-shape constants, and the
-// module itself has no IREE dependency. Without the runtime only the tests use it.
-mod hf_json;
-mod llava_text_defaults;
-pub use llava_text_defaults::{
+// HF text-config defaults and the tolerant `config.json` reader live in the
+// backend-neutral spec crate (#4203); re-exported here so existing callers keep
+// their `mlxcel_xla::` paths.
+pub use mlxcel_model_spec::config_defaults::{
     apply_llava_text_config_defaults, is_llava_text_defaults_wrapper, llava_text_field_missing,
 };
+#[cfg(test)]
+mod iree_compile_check;
+// Judges a token divergence from a reference by its logit margin (#4248).
+mod divergence;
+pub use divergence::{
+    DEFAULT_NEAR_TIE_MARGIN, Divergence, EXIT_NEEDS_ANALYSIS, NearTieRule, REPORTED_CANDIDATES,
+    ReferenceStream, Verdict, follow_reference, gate_exit_code, judge_divergence, judge_stream,
+    longest_decode_run, same_top_two, top_candidates, uninformative_reference,
+};
+// Starts `iree-compile` so it dies with this process and holds none of its
+// descriptors, such as the `gpu-lock` flock (#4248).
+#[cfg_attr(not(feature = "iree"), allow(dead_code))]
+mod tool_process;
+// Qualified Qwen-VL vision capacities, readable without the IREE runtime (#4192).
+#[cfg_attr(not(feature = "iree"), allow(dead_code))]
+mod vision_capacity;
+pub use vision_capacity::{QWEN2_VL_MAX_IMAGE_PATCHES, QWEN3_VL_MAX_IMAGE_PATCHES};
 #[cfg_attr(not(feature = "iree"), allow(dead_code))]
 mod native_qmv;
 #[cfg(feature = "iree")]
@@ -174,6 +198,12 @@ mod sampler;
 #[cfg_attr(not(feature = "iree"), allow(dead_code))]
 mod weights;
 
+// Load-time MXFP4 / NVFP4 dequantization beside the affine decoder in
+// `weights` (issue #4193).
+#[cfg(any(feature = "iree", test))]
+#[cfg_attr(not(feature = "iree"), allow(dead_code))]
+mod weights_block_float;
+
 // Per-architecture checkpoint tensor naming (#449 M3 Stage 2d; generalized in
 // #499). Pure Rust; present under `iree` (the loader orders weights with it) and
 // under `test` (the naming schemes are unit-tested without the IREE runtime).
@@ -210,7 +240,10 @@ pub use batch::XlaBucketSet;
 ))]
 pub use batch::XlaPreparedPrefillLogits;
 #[cfg(feature = "iree")]
-pub use batch::{EngineEvent, FinishReason, XlaAdmissionError, XlaBatchEngine, XlaReferenceEngine};
+pub use batch::{
+    EngineEvent, FinishReason, XlaAdmissionError, XlaBatchEngine, XlaReferenceEngine,
+    XlaTeacherForcedLogits,
+};
 #[cfg(feature = "diagnostics")]
 pub use batch::{
     Gemma3nAllLayerDiagnosticRun, Gemma3nCanonicalDiagnosticRun, Gemma3nPrefixDecodeDiagnosticRun,
@@ -438,7 +471,7 @@ pub use gemma3n_audio_weights::{
     Gemma3nAudioCheckpointError, Gemma3nAudioCheckpointTensorSpec, gemma3n_audio_checkpoint_specs,
     validate_gemma3n_audio_checkpoint,
 };
-pub use hf_json::parse_hf_config_json;
+pub use mlxcel_model_spec::config::parse_hf_config_json;
 #[cfg(feature = "iree")]
 pub use prepared::PreparedInputError;
 pub use prepared_deepstack::{DeepStackFeatures, DeepStackInputError, DeepStackPreparedPrefill};
@@ -535,7 +568,9 @@ pub fn config_eos_token_ids(model_path: &Path) -> Vec<i32> {
 /// not support is `Err`; the caller then falls back to its own family list.
 #[cfg(any(feature = "iree", test))]
 pub fn config_json_has_recurrent_state(text: &str) -> Result<bool, String> {
-    emitter::Config::from_json_str(text).map(|config| config.has_recurrent_state())
+    // The answer does not depend on the checkpoint's tensor layout, so a config
+    // that only `Config::from_json` can accept still gets one (issue #4252).
+    emitter::Config::read_checked(text).map(|config| config.has_recurrent_state())
 }
 
 /// Read the model's EOS token ids (see [`config_eos_token_ids`]). Only

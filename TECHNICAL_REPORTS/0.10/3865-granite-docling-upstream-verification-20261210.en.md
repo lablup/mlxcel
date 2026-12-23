@@ -1,4 +1,4 @@
-# PR #3865: Verify Granite Docling against upstream fixtures and real checkpoints
+# Technical Report: PR #3865 - Verify Granite Docling against upstream fixtures and real checkpoints
 
 **Date**: 2026-12-10
 **Status**: Open draft at the time of writing (closes #3229)

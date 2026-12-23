@@ -904,6 +904,67 @@ impl Ministral3Model {
         if final_norm { self.norm.forward(&h) } else { h }
     }
 
+    /// One bidirectional pass over `input_ids` with the final norm applied:
+    /// `[B, L, hidden_size]`, no head.
+    ///
+    /// `attention_mask` is the `[B, L]` int32 padding mask (`1` = real
+    /// token). Every full-attention layer sees
+    /// `create_bidirectional_padding_mask`, and a declared
+    /// `sliding_attention` layer sees `create_bidirectional_window_mask`
+    /// over the validated `sliding_cache_window`. The Llama 4 attention scale
+    /// is computed at offset 0 and the caches are fresh, so every call is one
+    /// prefill starting at position 0 and a right-padded batch reproduces the
+    /// unpadded single row.
+    ///
+    /// Used by: Nemotron-3-Embed (`ministral3_embedding.rs`) and the
+    /// Nemotron 3.5 Decision scorer (`crate::decision::nemotron_decision`).
+    pub(crate) fn forward_bidirectional_hidden(
+        &self,
+        input_ids: &MlxArray,
+        attention_mask: &MlxArray,
+    ) -> UniquePtr<MlxArray> {
+        let mut h = self.embed_tokens.forward(input_ids);
+        let seq_len = mlxcel_core::array_shape(&h)[1];
+
+        // Offset 0: one prefill per call, so position `i` is token `i`.
+        let attn_scale = match &self.rope_params {
+            Some(params) => get_llama4_attn_scale(
+                seq_len,
+                0,
+                params.llama_4_scaling_beta,
+                params.original_max_position_embeddings,
+            ),
+            None => vec![1.0; seq_len as usize],
+        };
+
+        let full_mask = mlxcel_core::utils::create_bidirectional_padding_mask(attention_mask);
+        let has_sliding = self.layers.iter().any(|layer| layer.use_sliding);
+        // The window was validated by `Self::from_weights`, so the band reuses
+        // that `i32` rather than casting the raw config value (issue #2798).
+        let window_mask = has_sliding.then(|| {
+            mlxcel_core::utils::create_bidirectional_window_mask(
+                attention_mask,
+                self.sliding_cache_window,
+            )
+        });
+
+        let mut caches = self.make_caches();
+        for (i, layer) in self.layers.iter().enumerate() {
+            let mask: &MlxArray = if layer.use_sliding {
+                window_mask.as_deref().unwrap_or(&full_mask)
+            } else {
+                &full_mask
+            };
+            h = layer.forward(
+                &h,
+                &attn_scale,
+                layer_state_as_interface(&mut caches[i]),
+                Some(mask),
+            );
+        }
+        self.norm.forward(&h)
+    }
+
     /// Create KV caches for all layers
     pub fn make_caches(&self) -> Vec<LayerState> {
         self.make_caches_with_modes(None)
@@ -933,6 +994,7 @@ impl Ministral3Model {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let mut config: serde_json::Value = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
         let per_tensor_fp8 = crate::models::per_tensor_fp8_declared(&config);
@@ -962,6 +1024,7 @@ impl Ministral3Model {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let config: serde_json::Value = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 

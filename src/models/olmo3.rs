@@ -704,6 +704,7 @@ impl OLMo3Model {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let config: OLMo3Config = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
@@ -836,8 +837,8 @@ impl LanguageModel for OLMo3Model {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        // OLMo3 uses standard EOS token
-        vec![100257] // <|endoftext|>
+        // The family stop table lives in the shared spec crate (#4190).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("olmo3")
     }
 
     fn forward_batched(

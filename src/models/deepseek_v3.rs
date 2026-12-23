@@ -27,7 +27,9 @@ use crate::models::switch_layers::{
     EXPERT_PLANE_LEAVES, refuse_mismatched_expert_parts, stack_expert_leaf,
 };
 use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode};
-use mlxcel_core::layers::{KVCache, MultiLinear, RMSNorm, UnifiedEmbedding, UnifiedLinear};
+use mlxcel_core::layers::{
+    KVCache, MlaPlaneDims, MultiLinear, RMSNorm, UnifiedEmbedding, UnifiedLinear,
+};
 use mlxcel_core::utils::slice_axis;
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
@@ -184,16 +186,15 @@ impl DeepSeekV3Config {
         let q_head_dim = self.q_head_dim() as f32;
         let mut scale = q_head_dim.powf(-0.5);
 
-        // Adjust scale for mscale_all_dim
+        // Adjust scale for mscale_all_dim; the rule is shared with the
+        // OpenXLA emitter through the spec crate (issue #4197).
         if let Some(ref rope_scaling) = self.rope_scaling
-            && let (Some(mscale_all_dim), Some(factor)) = (
+            && let Some(s) = mlxcel_model_spec::mla::softmax_mscale(
                 rope_scaling.get("mscale_all_dim").and_then(|v| v.as_f64()),
                 rope_scaling.get("factor").and_then(|v| v.as_f64()),
             )
-            && mscale_all_dim > 0.0
-            && factor > 1.0
         {
-            let s = (0.1 * mscale_all_dim * factor.ln() + 1.0) as f32;
+            let s = s as f32;
             scale = scale * s * s;
         }
 
@@ -710,13 +711,17 @@ impl DeepSeekV3Attention {
             UnifiedLinear::from_weights(weights, &format!("{}.o_proj", prefix), group_size, bits)?;
 
         // Load embed_q and unembed_out (decomposed from kv_b_proj by sanitize_weights)
-        let embed_q =
-            MultiLinear::from_weights(weights, &format!("{}.embed_q", prefix), group_size, bits)?;
-        let unembed_out = MultiLinear::from_weights(
+        let (embed_q, unembed_out) = MultiLinear::load_mla_pair(
             weights,
-            &format!("{}.unembed_out", prefix),
+            prefix,
             group_size,
             bits,
+            MlaPlaneDims {
+                heads: args.num_attention_heads,
+                kv_lora_rank: args.kv_lora_rank,
+                qk_nope: args.qk_nope_head_dim,
+                v_head: args.v_head_dim,
+            },
         )?;
 
         let kv_a_norm_weight =
@@ -1126,6 +1131,19 @@ impl QuantizedSwitchGLU {
         let gate_bits = plane_bits("gate_proj", &gate_weight, &gate_scales)?;
         let up_bits = plane_bits("up_proj", &up_weight, &up_scales)?;
         let down_bits = plane_bits("down_proj", &down_weight, &down_scales)?;
+        // gather_qmm throws on a non-uint32 packed plane (issue #4119).
+        for (proj, w, s) in [
+            ("gate_proj", &gate_weight, &gate_scales),
+            ("up_proj", &up_weight, &up_scales),
+            ("down_proj", &down_weight, &down_scales),
+        ] {
+            crate::models::switch_layers::check_expert_plane_dtypes(
+                &format!("{prefix}.{proj}"),
+                w,
+                s,
+                true,
+            )?;
+        }
 
         Ok(Self {
             gate_weight,
@@ -1600,6 +1618,7 @@ impl DeepSeekV3Model {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let config: DeepSeekV3Config = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
@@ -1807,6 +1826,12 @@ impl DeepSeekV3Model {
                         config.kv_lora_rank as i32,
                         &format!("{prefix}.kv_b_proj"),
                     )?;
+                // dequantize throws on a non-uint32 packed plane, an uncatchable
+                // abort; refuse it as a load error instead (issue #4119).
+                mlxcel_core::layers::check_packed_weight_dtype(
+                    &format!("{prefix}.kv_b_proj.weight"),
+                    mlxcel_core::array_dtype(&w),
+                )?;
 
                 unsafe {
                     mlxcel_core::dequantize(

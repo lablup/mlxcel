@@ -20,10 +20,8 @@
 use std::fmt::Write as _;
 #[cfg(all(feature = "diagnostics", xla_iree_cuda))]
 use std::path::PathBuf;
-#[cfg(all(feature = "diagnostics", xla_iree_cuda))]
-use std::process::Command;
 
-pub(crate) const GEMMA3N_QMV_ABI_VERSION: u32 = 6;
+pub(crate) const GEMMA3N_QMV_ABI_VERSION: u32 = 7;
 pub(crate) const GEMMA3N_QMV_KERNEL_VERSION: u32 = 8;
 pub(crate) const GEMMA3N_QMV_MIN_SM: u32 = 80;
 
@@ -78,9 +76,9 @@ fn sdpa_vector_export() -> &'static str {
      (index, index, index) {\n\
      \x20     %c1 = arith.constant 1 : index\n\
      \x20     hal.return %query_heads, %c1, %c1 : index, index, index\n\
-     \x20   } attributes {\n\
+     \x20   } <{\n\
      \x20     workgroup_size = [1024 : index, 1 : index, 1 : index]\n\
-     \x20   }\n"
+     \x20   }>\n"
 }
 
 pub(crate) fn executable_source() -> String {
@@ -90,19 +88,25 @@ pub(crate) fn executable_source() -> String {
     );
     let bytes = ptx();
     assert!(!bytes.is_empty(), "Gemma3n native QMV PTX is empty");
+    format_executable_source(bytes)
+}
+
+/// Render the `hal.executable.source` text around `bytes`. Split out so the
+/// text shape can be checked without a compiled PTX.
+fn format_executable_source(bytes: &[u8]) -> String {
     let mut dense = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         let _ = write!(dense, "{byte:02X}");
     }
     format!(
-        "  // {identity}\n  hal.executable.source private @custom_qmv attributes {{\n\
+        "  // {identity}\n  hal.executable.source private @custom_qmv <{{\n\
          \x20   objects = #hal.executable.objects<{{\n\
          \x20     #gemma3n_qmv_target = [#hal.executable.object<{{\n\
          \x20       path = \"gemma3n_qmv_compute80.ptx\",\n\
          \x20       data = dense<\"0x{dense}\"> : vector<{byte_len}xi8>\n\
          \x20     }}>]\n\
          \x20   }}>\n\
-         \x20 }} {{\n\
+         \x20 }}> {{\n\
          \x20   hal.executable.export public @gemma3n_qmv ordinal(0)\n\
          \x20       layout(#hal.pipeline.layout<constants = 3, bindings = [\n\
          \x20         #hal.pipeline.binding<storage_buffer, ReadOnly>,\n\
@@ -113,9 +117,9 @@ pub(crate) fn executable_source() -> String {
          \x20     %x = affine.apply affine_map<()[s0] -> (s0 ceildiv 8)>()[%n]\n\
          \x20     %c1 = arith.constant 1 : index\n\
          \x20     hal.return %x, %m, %c1 : index, index, index\n\
-         \x20   }} attributes {{\n\
+         \x20   }} <{{\n\
          \x20     workgroup_size = [32 : index, 8 : index, 1 : index]\n\
-         \x20   }}\n\
+         \x20   }}>\n\
          \x20   hal.executable.export public @gemma3n_tanh ordinal(1)\n\
          \x20       layout(#hal.pipeline.layout<constants = 1, bindings = [\n\
          \x20         #hal.pipeline.binding<storage_buffer, ReadOnly>,\n\
@@ -125,9 +129,9 @@ pub(crate) fn executable_source() -> String {
          \x20     %x = affine.apply affine_map<()[s0] -> (s0 ceildiv 256)>()[%length]\n\
          \x20     %c1 = arith.constant 1 : index\n\
          \x20     hal.return %x, %c1, %c1 : index, index, index\n\
-         \x20   }} attributes {{\n\
+         \x20   }} <{{\n\
          \x20     workgroup_size = [256 : index, 1 : index, 1 : index]\n\
-         \x20   }}\n\
+         \x20   }}>\n\
          \x20   hal.executable.export public @gemma3n_altup_coeff ordinal(2)\n\
          \x20       layout(#hal.pipeline.layout<constants = 3, bindings = [\n\
          \x20         #hal.pipeline.binding<storage_buffer, ReadOnly>,\n\
@@ -139,9 +143,9 @@ pub(crate) fn executable_source() -> String {
          \x20     %x = affine.apply affine_map<()[s0] -> (s0 ceildiv 256)>()[%length]\n\
          \x20     %c1 = arith.constant 1 : index\n\
          \x20     hal.return %x, %c1, %c1 : index, index, index\n\
-         \x20   }} attributes {{\n\
+         \x20   }} <{{\n\
          \x20     workgroup_size = [256 : index, 1 : index, 1 : index]\n\
-         \x20   }}\n\
+         \x20   }}>\n\
          \x20   hal.executable.export public @gemma3n_altup_predict ordinal(3)\n\
          \x20       layout(#hal.pipeline.layout<constants = 3, bindings = [\n\
          \x20         #hal.pipeline.binding<storage_buffer, ReadOnly>,\n\
@@ -152,9 +156,9 @@ pub(crate) fn executable_source() -> String {
          \x20     %x = affine.apply affine_map<()[s0] -> (s0 ceildiv 16)>()[%hidden]\n\
          \x20     %c1 = arith.constant 1 : index\n\
          \x20     hal.return %x, %rows, %c1 : index, index, index\n\
-         \x20   }} attributes {{\n\
+         \x20   }} <{{\n\
          \x20     workgroup_size = [32 : index, 1 : index, 1 : index]\n\
-         \x20   }}\n\
+         \x20   }}>\n\
          \x20   hal.executable.export public @gemma3n_geglu_bf16 ordinal(4)\n\
          \x20       layout(#hal.pipeline.layout<constants = 1, bindings = [\n\
          \x20         #hal.pipeline.binding<storage_buffer, ReadOnly>,\n\
@@ -165,9 +169,9 @@ pub(crate) fn executable_source() -> String {
          \x20     %x = affine.apply affine_map<()[s0] -> (s0 ceildiv 256)>()[%length]\n\
          \x20     %c1 = arith.constant 1 : index\n\
          \x20     hal.return %x, %c1, %c1 : index, index, index\n\
-         \x20   }} attributes {{\n\
+         \x20   }} <{{\n\
          \x20     workgroup_size = [256 : index, 1 : index, 1 : index]\n\
-         \x20   }}\n\
+         \x20   }}>\n\
          {sdpa_vector_export}\
          \x20 }}\n",
         identity = artifact_identity(),
@@ -225,7 +229,7 @@ fn run_cuda_stablehlo_probe(
             )
             .map_err(|error| format!("write {}: {error}", path.display()))?;
         }
-        let compiled = Command::new(&compiler)
+        let compiled = crate::tool_process::tool_command(&compiler)
             .arg("--iree-input-type=stablehlo")
             .arg("--iree-hal-target-device=cuda")
             .arg("--iree-cuda-target=sm_80")
@@ -240,7 +244,7 @@ fn run_cuda_stablehlo_probe(
                 String::from_utf8_lossy(&compiled.stderr)
             ));
         }
-        let mut command = Command::new(&runner);
+        let mut command = crate::tool_process::tool_command(&runner);
         command
             .arg("--device=cuda")
             .arg(format!("--module={}", vmfb_path.display()))
@@ -1874,8 +1878,6 @@ mod tests {
     use crate::weights::round_bf16_f32;
     #[cfg(xla_iree_cuda_ptx)]
     use std::path::PathBuf;
-    #[cfg(xla_iree_cuda_ptx)]
-    use std::process::Command;
 
     fn reference_qmv(input: &[f32], weight: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
         assert_eq!(input.len(), m * k);
@@ -2008,7 +2010,7 @@ mod tests {
     fn metadata_identity_pins_numerical_abi() {
         let identity = artifact_identity();
         assert!(identity.contains("kernel-v8"));
-        assert!(identity.contains("abi-v6"));
+        assert!(identity.contains("abi-v7"));
         assert!(identity.contains("min-sm80"));
         assert!(identity.contains("ptx-fnv1a64="));
     }
@@ -2088,7 +2090,7 @@ mod tests {
         let mlir_path = std::env::temp_dir().join(format!("{stem}.mlir"));
         let vmfb_path = std::env::temp_dir().join(format!("{stem}.vmfb"));
         std::fs::write(&mlir_path, sdpa_dynamic_position_probe_mlir()).unwrap();
-        let compiled = Command::new(&compiler)
+        let compiled = crate::tool_process::tool_command(&compiler)
             .arg("--iree-input-type=stablehlo")
             .arg("--iree-hal-target-device=cuda")
             .arg("--iree-cuda-target=sm_80")
@@ -2155,6 +2157,32 @@ mod tests {
         assert!(source.contains("(s0 ceildiv 16)>()[%hidden]"));
         assert!(source.contains("hal.return %x, %rows, %c1"));
         assert!(source.contains("workgroup_size = [32 : index, 1 : index, 1 : index]"));
+    }
+
+    /// Issue #4192: IREE 3.14 parses the inherent `objects` and
+    /// `workgroup_size` attributes only in the `<{...}>` properties form, so
+    /// the emitted source must compile with the pinned `iree-compile`. Skips
+    /// when no pinned compiler is configured.
+    #[cfg(xla_iree_cuda_ptx)]
+    #[test]
+    fn emitted_executable_source_compiles_with_pinned_iree() {
+        if let Some(result) =
+            crate::iree_compile_check::compile_for_cuda("gemma3n-qmv", &probe_mlir(2, 9, 576))
+        {
+            result.unwrap();
+        }
+    }
+
+    /// Issue #4192: the properties form must hold even in builds without PTX.
+    #[test]
+    fn executable_source_text_uses_the_properties_form() {
+        let source = format_executable_source(&[0x01, 0xAB]);
+        assert!(
+            !source.contains("attributes {"),
+            "inherent attributes must use the properties form"
+        );
+        assert!(source.contains("hal.executable.source private @custom_qmv <{"));
+        assert!(source.contains("dense<\"0x01AB\"> : vector<2xi8>"));
     }
 
     #[test]
@@ -2232,7 +2260,7 @@ mod tests {
                 .collect::<Vec<_>>(),
         )
         .unwrap();
-        let compile = Command::new(&compiler)
+        let compile = crate::tool_process::tool_command(&compiler)
             .arg("--iree-input-type=stablehlo")
             .arg("--iree-hal-target-device=cuda")
             .arg("--iree-cuda-target=sm_80")
@@ -2246,7 +2274,7 @@ mod tests {
             "iree-compile failed:\n{}",
             String::from_utf8_lossy(&compile.stderr)
         );
-        let run = Command::new(&runner)
+        let run = crate::tool_process::tool_command(&runner)
             .arg("--device=cuda")
             .arg(format!("--module={}", vmfb_path.display()))
             .arg("--function=main")

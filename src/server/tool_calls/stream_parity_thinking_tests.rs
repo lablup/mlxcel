@@ -96,7 +96,10 @@ fn many_bare_calls_with_think_blocks_parse_in_one_pass() {
     let call = r#"<function=get_time>{"tz": "<think>x</think>UTC"}</function>"#;
     let raw = format!("A {}", format!("{call}<think>r</think>").repeat(10_000));
     let parsed = parse_tool_calls(&raw, Some(&tools));
-    assert_eq!(parsed.tool_calls.len(), 10_000);
+    assert_eq!(
+        parsed.tool_calls.len(),
+        crate::server::tool_calls::formats::TAGGED_MAX_CALLS
+    );
     assert!(
         parsed
             .tool_calls
@@ -106,5 +109,9 @@ fn many_bare_calls_with_think_blocks_parse_in_one_pass() {
     let reasoning =
         crate::server::routes::chat::extract_tool_reply_reasoning(&raw, false, Some(&tools))
             .unwrap_or_default();
-    assert_eq!(reasoning, "r".repeat(10_000));
+    // The reply past the call cap is dropped, its reasoning blocks included.
+    assert_eq!(
+        reasoning,
+        "r".repeat(crate::server::tool_calls::formats::TAGGED_MAX_CALLS)
+    );
 }

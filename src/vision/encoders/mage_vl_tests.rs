@@ -431,7 +431,14 @@ fn mage_layer_norm_rounds_once_from_f32() {
         }
 
         // The shared kernel in half precision rounds the normalized value
-        // before the affine, so it must land elsewhere for this input.
+        // before the affine, so it must land elsewhere for this input. On ROCm
+        // the bf16 kernel was measured to equal the reference on every element
+        // of this input, so only f16 is checked there.
+        let rocm = mlxcel_core::hardware::gpu_backend_kind()
+            == mlxcel_core::hardware::GpuBackendKind::Rocm;
+        if rocm && dtype == mlxcel_core::dtype::BFLOAT16 {
+            continue;
+        }
         let today = half_bits(&ln.forward(&x), dtype);
         let differing = today.iter().zip(&expected).filter(|(a, b)| a != b).count();
         assert!(

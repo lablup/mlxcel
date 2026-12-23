@@ -49,7 +49,7 @@ use mlxcel_core::drafter::dflash::SpeculativeTarget;
 use mlxcel_core::drafter::dflash::muse::MUSE_ASSISTANT_INITIAL_BLOCK_SIZE;
 use mlxcel_core::{MlxArray, UniquePtr};
 
-use super::{MuseCache, MuseGlimmerTextModel, MuseGlimmerTextWrapper};
+use super::{MuseCache, MuseGlimmerDecoderLayer, MuseGlimmerTextModel, MuseGlimmerTextWrapper};
 use crate::models::speculative_exactness::{
     BlockChainExactness, ProbeKey, compare_block_against_chain, mtp_exactness_gate,
 };
@@ -164,6 +164,14 @@ impl MuseGlimmerTextModel {
     /// the probe below measures whether the kernels honour it at this block
     /// width.
     ///
+    /// `verify` marks a verify block (the burst's verify and the probe's
+    /// block arm): its attention runs row by row so each row reproduces its
+    /// single-token decode step's kernel and key order (issue #4172).
+    /// Prefill and the probe's chain arm pass `false`, so they stay the
+    /// generation forward exactly, except that an armed target
+    /// ([`Self::arm_row_invariant_products`]) runs every one-row step here on
+    /// the row-invariant kernel its verify blocks run (issue #4185).
+    ///
     /// Used by: `SpeculativeTarget::verify_forward_with_capture_layers`,
     /// `SpeculativeTarget::prefill_forward_with_capture_layers`,
     /// [`Self::probe_block_chain_exactness`].
@@ -172,15 +180,128 @@ impl MuseGlimmerTextModel {
         input_ids: &MlxArray,
         caches: &mut [MuseCache],
         capture_layer_ids: &[usize],
+        verify: bool,
     ) -> VerifyOutput {
-        let mut h = self.embed_input_ids(input_ids);
+        self.forward_speculative_on(
+            input_ids,
+            caches,
+            capture_layer_ids,
+            verify,
+            self.row_invariant_products.get(),
+        )
+    }
+
+    /// One classic decode step inside a burst (issue #4260), `[1, 1]` input.
+    ///
+    /// `reproducible` keeps it on the kernel the verify rows run, so a stream
+    /// the width policy moves between drafted rounds and classic steps prints
+    /// one text whatever the timings were (33.2 ms on an M3 Ultra).
+    /// Otherwise it is the step classic decode runs without a drafter: MLX's
+    /// one-row `qmv` and fused attention (28.0 ms), unless
+    /// `MLXCEL_GLIMMER_ROW_INVARIANT=always` put classic decode on the
+    /// row-invariant kernel too.
+    ///
+    /// Used by: `SpeculativeTarget::classic_step_forward`.
+    pub fn forward_classic_step(
+        &self,
+        input_ids: &MlxArray,
+        caches: &mut [MuseCache],
+        capture_layer_ids: &[usize],
+        reproducible: bool,
+    ) -> VerifyOutput {
+        let row_invariant = self.row_invariant_products.get()
+            && (reproducible || RowInvariantMode::from_env() == RowInvariantMode::Always);
+        self.forward_speculative_on(
+            input_ids,
+            caches,
+            capture_layer_ids,
+            reproducible,
+            row_invariant,
+        )
+    }
+
+    fn forward_speculative_on(
+        &self,
+        input_ids: &MlxArray,
+        caches: &mut [MuseCache],
+        capture_layer_ids: &[usize],
+        verify: bool,
+        row_invariant: bool,
+    ) -> VerifyOutput {
+        let out = self.forward_layers(
+            input_ids,
+            capture_layer_ids,
+            verify,
+            row_invariant,
+            |idx, layer, h| layer.forward_with_verify(h, &mut caches[idx], None, verify),
+        );
+        // A multi-row prefill reaches classic decode's ring as one block, so
+        // the row-wise verify that follows must take its key order from there.
+        if !verify && mlxcel_core::array_shape(input_ids)[1] > 1 {
+            for cache in caches.iter_mut() {
+                cache.reanchor_speculative_ring_after_prefill();
+            }
+        }
+        out
+    }
+
+    /// One verify forward over `[rows, L]` tokens in which row `r` continues
+    /// its own cache vector `rows[r]` (issue #4260). The rows share the
+    /// embedding, the weight products and the head; positions, cache updates
+    /// and attention are per row, so rows may sit at different offsets.
+    ///
+    /// Every row equals its own `[1, L]` verify bit for bit where the shared
+    /// products do not depend on the row count, which
+    /// [`Self::dflash_batched_exactness_allows`] measures per `(rows, L)`.
+    ///
+    /// Used by: `RowSpeculativeTarget::verify_forward_rows`, the row-window
+    /// exactness probe.
+    pub fn forward_speculative_rows(
+        &self,
+        input_ids: &MlxArray,
+        rows: &mut [&mut [MuseCache]],
+        capture_layer_ids: &[usize],
+    ) -> VerifyOutput {
+        self.forward_layers(
+            input_ids,
+            capture_layer_ids,
+            true,
+            self.row_invariant_products.get(),
+            |idx, layer, h| {
+                let mut caches: Vec<&mut MuseCache> =
+                    rows.iter_mut().map(|row| &mut row[idx]).collect();
+                layer.forward_verify_rows(h, &mut caches)
+            },
+        )
+    }
+
+    /// The body of the speculative forwards: `step(idx, layer, h)` runs one
+    /// decoder layer on the caller's caches.
+    fn forward_layers(
+        &self,
+        input_ids: &MlxArray,
+        capture_layer_ids: &[usize],
+        verify: bool,
+        row_invariant: bool,
+        mut step: impl FnMut(usize, &MuseGlimmerDecoderLayer, &MlxArray) -> UniquePtr<MlxArray>,
+    ) -> VerifyOutput {
+        // Verify projections stay byte-equal to decode: row-invariant once
+        // armed (issue #4185), else in row chunks `qmv` serves (issue #4172).
+        let _row_invariant =
+            crate::models::muse_glimmer_numerics::verify_rows::RowInvariantScope::enter(
+                row_invariant,
+            );
+        let _row_chunks = crate::models::muse_glimmer_numerics::verify_rows::Scope::enter(verify);
+        let mut h = self
+            .numerics
+            .residual_input(self.embed_input_ids(input_ids));
         let shape = mlxcel_core::array_shape(&h);
         let hidden_dtype = mlxcel_core::array_dtype(&h);
         let mut hidden_slots: Vec<Option<UniquePtr<MlxArray>>> =
             (0..capture_layer_ids.len()).map(|_| None).collect();
 
         for (idx, layer) in self.layers.iter().enumerate() {
-            h = layer.forward(&h, &mut caches[idx], None);
+            h = step(idx, layer, &h);
             for (slot, &want) in capture_layer_ids.iter().enumerate() {
                 if want == idx {
                     hidden_slots[slot] = Some(mlxcel_core::copy(&h));
@@ -274,12 +395,113 @@ impl MuseGlimmerTextModel {
     ///
     /// Used by: [`Self::dflash_exactness_allows_every_width`].
     pub fn dflash_exactness_allows(&self, block_size: usize) -> bool {
-        let key = ProbeKey {
+        self.arm_row_invariant_products();
+        mtp_exactness_gate(self.single_probe_key(block_size), || {
+            self.probe_block_chain_exactness(block_size)
+        })
+    }
+
+    /// Route this target's speculative forwards ([`Self::forward_speculative`]:
+    /// verify blocks, and the one-row steps of a burst and of the probes'
+    /// chains) through the row-invariant quantized kernel from now on (issue
+    /// #4185), when the host offers it and `MLXCEL_GLIMMER_ROW_INVARIANT` does
+    /// not opt out. Called before every exactness probe and by the gate, so
+    /// the probe measures the products serving will run. Classic decode is
+    /// not affected (it keeps MLX's faster one-row `qmv`) unless the mode is
+    /// `always`. Idempotent; never disarms, since caches filled since then
+    /// hold its results.
+    ///
+    /// Used by: [`Self::dflash_exactness_allows`],
+    /// [`Self::probe_block_chain_exactness_at`] and the batched probe.
+    pub(crate) fn arm_row_invariant_products(&self) {
+        if self.row_invariant_products.get()
+            || RowInvariantMode::from_env() == RowInvariantMode::Off
+            || !mlxcel_core::row_invariant::quantized_available()
+        {
+            return;
+        }
+        self.row_invariant_products.set(true);
+        tracing::info!(
+            "Muse Glimmer: speculative forwards now run the row-invariant quantized \
+             kernel where it takes the weights, so their verify blocks need no qmv_wide \
+             switch (issue #4185)"
+        );
+    }
+
+    /// The logits of `block`'s single-token decode steps after `prompt`, on
+    /// plain caches as classic decode runs them, one raw-byte row per token:
+    /// the chain arm of every exactness probe.
+    ///
+    /// The probes draw each row's prompt and block from a salt, and a block
+    /// is a prefix of every wider block from the same salt, so the B = 1
+    /// probe, every width and every window size ask for the same chains
+    /// again. Those come from [`ProbeChains`], computed once per kernel state
+    /// (the chain depends on `qmv_wide` and on the row-invariant products,
+    /// never on the width or the row count); the long past-window prefills
+    /// they would repeat were most of the startup warm (issue #4185).
+    ///
+    /// Used by: the B = 1 and the batched probe draws.
+    /// `chain_block` is `block` extended to [`PROBE_CHAIN_HORIZON`] tokens
+    /// from the same salt (`block` itself when it is longer), so the narrower
+    /// widths the warm measures first already compute the wider widths'
+    /// chains.
+    pub(super) fn probe_chain_positions(
+        &self,
+        prompt: &[i32],
+        block: &[i32],
+        chain_block: &[i32],
+    ) -> Vec<Vec<u8>> {
+        debug_assert!(chain_block.starts_with(block));
+        let key = ProbeChainKey::new(
+            prompt.to_vec(),
+            mlxcel_core::qmv_wide_enabled(),
+            self.row_invariant_products.get(),
+        );
+        if let Some(positions) = self.probe_chains.get(&key, block) {
+            return positions;
+        }
+        let as_input =
+            |tokens: &[i32]| mlxcel_core::from_slice_i32(tokens, &[1, tokens.len() as i32]);
+        let mut caches = self.make_muse_caches();
+        let _ = self.forward_speculative(&as_input(prompt), &mut caches, &[], false);
+        let positions: Vec<Vec<u8>> = chain_block
+            .iter()
+            .map(|token| {
+                let out = self.forward_speculative(&as_input(&[*token]), &mut caches, &[], false);
+                let logits = out.logits.as_ref().expect("probe logits");
+                let shape = mlxcel_core::array_shape(logits);
+                let row = mlxcel_core::slice(logits, &[0, 0, 0], &[1, 1, shape[2]]);
+                mlxcel_core::array_to_raw_bytes(&row)
+            })
+            .collect();
+        self.probe_chains.insert(key, chain_block, &positions);
+        positions[..block.len()].to_vec()
+    }
+
+    /// Drop the memoized probe chains once the gates have every verdict
+    /// they need; a probe run later recomputes what it asks for.
+    ///
+    /// Used by: `MuseGlimmerTextWrapper::release_probe_chains`.
+    pub fn release_probe_chains(&self) {
+        self.probe_chains.clear();
+        self.probe_row_caches.clear();
+    }
+
+    /// Whether [`Self::arm_row_invariant_products`] has armed this target.
+    ///
+    /// Used by: the verify-rows and verify-profile tests.
+    #[cfg(test)]
+    pub(crate) fn row_invariant_products(&self) -> bool {
+        self.row_invariant_products.get()
+    }
+
+    /// The verdict-cache key of the B = 1 probe at `block_size`.
+    pub(super) fn single_probe_key(&self, block_size: usize) -> ProbeKey {
+        ProbeKey {
             block_size: block_size as u32,
             hidden_size: self.hidden_size as u32,
             num_hidden_layers: self.layers.len() as u32,
-        };
-        mtp_exactness_gate(key, || self.probe_block_chain_exactness(block_size))
+        }
     }
 
     /// Whether the DFlash burst may engage with `block_size` as its verify
@@ -321,7 +543,7 @@ impl MuseGlimmerTextModel {
     /// a verify block's rows and the decode steps stop seeing the same keys
     /// unless the model accounts for it (issue #3409). `None` without a
     /// sliding layer.
-    fn probe_long_context(&self) -> Option<usize> {
+    pub(super) fn probe_long_context(&self) -> Option<usize> {
         self.make_muse_caches()
             .iter()
             .any(|cache| matches!(cache, MuseCache::Rotating(_)))
@@ -344,6 +566,7 @@ impl MuseGlimmerTextModel {
         if vocab < 2 {
             return BlockChainExactness::NotRun("degenerate vocabulary");
         }
+        self.arm_row_invariant_products();
         draws::run_draws(prompt_lengths, |draw, prompt_len| {
             self.probe_one_draw(block_size, vocab, draw, prompt_len)
         })
@@ -360,7 +583,10 @@ impl MuseGlimmerTextModel {
         let wrap =
             |i: usize, stride: usize, offset: usize| ((i * stride + offset + salt) % vocab) as i32;
         let prompt: Vec<i32> = (0..prompt_len).map(|i| wrap(i, 7, 1)).collect();
-        let block: Vec<i32> = (0..block_size).map(|i| wrap(i, 13, 3)).collect();
+        let chain_block: Vec<i32> = (0..block_size.max(PROBE_CHAIN_HORIZON))
+            .map(|i| wrap(i, 13, 3))
+            .collect();
+        let block = &chain_block[..block_size];
 
         let as_input =
             |tokens: &[i32]| mlxcel_core::from_slice_i32(tokens, &[1, tokens.len() as i32]);
@@ -370,18 +596,12 @@ impl MuseGlimmerTextModel {
             mlxcel_core::array_to_raw_bytes(&row)
         };
 
-        let mut chain_caches = self.make_muse_caches();
-        let _ = self.forward_speculative(&as_input(&prompt), &mut chain_caches, &[]);
-        let mut chain_positions: Vec<Vec<u8>> = Vec::with_capacity(block_size);
-        for token in &block {
-            let out = self.forward_speculative(&as_input(&[*token]), &mut chain_caches, &[]);
-            chain_positions.push(position_bytes(&out.logits, 0));
-        }
+        let chain_positions = self.probe_chain_positions(&prompt, block, &chain_block);
 
         let mut block_caches = self.make_muse_caches();
         self.enable_speculative_buffers(&mut block_caches, speculative_buffer_size(block_size));
-        let _ = self.forward_speculative(&as_input(&prompt), &mut block_caches, &[]);
-        let out = self.forward_speculative(&as_input(&block), &mut block_caches, &[]);
+        let _ = self.forward_speculative(&as_input(&prompt), &mut block_caches, &[], false);
+        let out = self.forward_speculative(&as_input(block), &mut block_caches, &[], true);
         let block_positions: Vec<Vec<u8>> = (0..block_size)
             .map(|i| position_bytes(&out.logits, i as i32))
             .collect();
@@ -400,12 +620,25 @@ impl MuseGlimmerTextWrapper {
         self.model.make_speculative_caches()
     }
 
+    /// Used by: `dflash_batched_width::release_probe_chains` (after the
+    /// server warm) and `generate_dflash_glimmer` (after the CLI gate).
+    pub fn release_probe_chains(&self) {
+        self.model.release_probe_chains();
+    }
+
     pub fn enable_speculative_buffers(&self, caches: &mut [MuseCache], buffer_size: i32) {
         self.model.enable_speculative_buffers(caches, buffer_size);
     }
 
     pub fn dflash_exactness_allows_every_width(&self, block_size: usize) -> bool {
         self.model.dflash_exactness_allows_every_width(block_size)
+    }
+
+    /// The probe at `block_size` alone, for a drafter that verifies at the
+    /// requested width every round (a DFlash2 drafter, issue #4133), where
+    /// the assistant's 4-row warm-up width is never run.
+    pub fn dflash_exactness_allows(&self, block_size: usize) -> bool {
+        self.model.dflash_exactness_allows(block_size)
     }
 }
 
@@ -426,7 +659,8 @@ impl SpeculativeTarget for MuseGlimmerTextWrapper {
         verify_input: &MlxArray,
         caches: &mut [Self::Cache],
     ) -> Self::VerifyOut {
-        self.model.forward_speculative(verify_input, caches, &[])
+        self.model
+            .forward_speculative(verify_input, caches, &[], true)
     }
 
     fn verify_forward_with_capture_layers(
@@ -436,7 +670,36 @@ impl SpeculativeTarget for MuseGlimmerTextWrapper {
         capture_layer_ids: &[usize],
     ) -> Self::VerifyOut {
         self.model
-            .forward_speculative(verify_input, caches, capture_layer_ids)
+            .forward_speculative(verify_input, caches, capture_layer_ids, true)
+    }
+
+    /// The prompt prefill is not a verify block: it keeps the generation
+    /// forward's fused attention (issue #4172).
+    fn prefill_forward_with_capture_layers(
+        &self,
+        verify_input: &MlxArray,
+        caches: &mut [Self::Cache],
+        capture_layer_ids: &[usize],
+    ) -> Self::VerifyOut {
+        self.model
+            .forward_speculative(verify_input, caches, capture_layer_ids, false)
+    }
+
+    /// The gate measures the widths in [`probed_verify_widths`], not every
+    /// width, so the policy picks among those (issue #4260).
+    fn adapts_over_probed_widths(&self) -> bool {
+        true
+    }
+
+    fn classic_step_forward(
+        &self,
+        input: &MlxArray,
+        caches: &mut [Self::Cache],
+        capture_layer_ids: &[usize],
+        reproducible: bool,
+    ) -> Self::VerifyOut {
+        self.model
+            .forward_classic_step(input, caches, capture_layer_ids, reproducible)
     }
 
     fn rollback_partial(
@@ -484,5 +747,99 @@ impl MuseGlimmerTextModel {
             self.output_multiplier,
             self.final_logit_softcapping,
         )
+    }
+}
+
+/// When a Muse Glimmer target routes its one-row and verify products
+/// through the row-invariant kernel (`MLXCEL_GLIMMER_ROW_INVARIANT`, issue
+/// #4185).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowInvariantMode {
+    /// Never: the verify stays on MLX's `qmv` with `qmv_wide` off, as
+    /// before #4185 (`0`, `false`, `no`, `off`).
+    Off,
+    /// Once a drafter asks for the exactness gate (the default).
+    Drafter,
+    /// From load, drafter or not (`always`), so a target served without a
+    /// drafter runs the kernels a drafter's verify does and prints the same
+    /// greedy text.
+    Always,
+}
+
+impl RowInvariantMode {
+    pub(crate) fn parse(value: Option<&str>) -> Self {
+        match value.map(|v| v.trim().to_ascii_lowercase()) {
+            Some(v) if matches!(v.as_str(), "0" | "false" | "no" | "off") => Self::Off,
+            Some(v) if v == "always" => Self::Always,
+            _ => Self::Drafter,
+        }
+    }
+
+    /// The process setting, read once.
+    pub(crate) fn from_env() -> Self {
+        static MODE: std::sync::OnceLock<RowInvariantMode> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| {
+            Self::parse(
+                std::env::var("MLXCEL_GLIMMER_ROW_INVARIANT")
+                    .ok()
+                    .as_deref(),
+            )
+        })
+    }
+}
+
+/// Tokens every probe chain runs, so the narrow widths the warm measures
+/// first leave the chains of the wider ones (the B = 1 gate's widths and the
+/// batched widths up to the default ceiling) in [`ProbeChains`].
+pub(super) const PROBE_CHAIN_HORIZON: usize = 8;
+
+/// What a probe chain depends on besides its block: the prompt and the
+/// process-wide kernel state its single-token steps ran under.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct ProbeChainKey {
+    prompt: Vec<i32>,
+    qmv_wide: bool,
+    row_invariant: bool,
+}
+
+impl ProbeChainKey {
+    pub(super) fn new(prompt: Vec<i32>, qmv_wide: bool, row_invariant: bool) -> Self {
+        Self {
+            prompt,
+            qmv_wide,
+            row_invariant,
+        }
+    }
+}
+
+/// Memoized probe chains: per [`ProbeChainKey`], the block the chain ran and
+/// its logits rows. A shorter block that is a prefix of the stored one reads
+/// the leading rows; a longer or different block recomputes and replaces it.
+///
+/// Used by: [`MuseGlimmerTextModel::probe_chain_positions`].
+#[derive(Default)]
+pub(crate) struct ProbeChains(
+    std::sync::Mutex<std::collections::HashMap<ProbeChainKey, (Vec<i32>, Vec<Vec<u8>>)>>,
+);
+
+impl ProbeChains {
+    pub(super) fn get(&self, key: &ProbeChainKey, block: &[i32]) -> Option<Vec<Vec<u8>>> {
+        let chains = self.0.lock().ok()?;
+        let (stored, positions) = chains.get(key)?;
+        stored
+            .starts_with(block)
+            .then(|| positions[..block.len()].to_vec())
+    }
+
+    pub(super) fn insert(&self, key: ProbeChainKey, block: &[i32], positions: &[Vec<u8>]) {
+        if let Ok(mut chains) = self.0.lock() {
+            chains.insert(key, (block.to_vec(), positions.to_vec()));
+        }
+    }
+
+    pub(super) fn clear(&self) {
+        if let Ok(mut chains) = self.0.lock() {
+            chains.clear();
+        }
     }
 }

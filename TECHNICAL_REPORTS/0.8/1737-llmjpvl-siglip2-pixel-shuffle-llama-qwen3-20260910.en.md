@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-10
 **Author**: mlxcel maintainers
-**Reviewer**: implementation and validation cycle
 **Status**: Completed
 **Languages**: Rust, Markdown
 **Risk Level**: Medium (new model family reusing an existing runtime; four silent-failure divergences from that runtime; validated against both released checkpoints and their own reference implementation)

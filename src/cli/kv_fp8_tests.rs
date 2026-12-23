@@ -189,6 +189,50 @@ fn reads_modelopt_kv_scales_from_the_index() {
 }
 
 #[test]
+fn a_scale_entry_naming_a_path_outside_the_model_is_ignored() {
+    let root = tempfile::tempdir().unwrap();
+    // A real safetensors at each non-plain location; the old reader opened it
+    // and returned its scale, the fixed one leaves the layer at 1.0.
+    let scale_tensor = |dir: &Path| {
+        write_safetensors(
+            dir,
+            &[(
+                "model.layers.0.self_attn.k_proj.k_scale",
+                "F32",
+                2.5f32.to_le_bytes().to_vec(),
+            )],
+        );
+    };
+    let model = root.path().join("model");
+    std::fs::create_dir_all(&model).unwrap();
+    for bad in ["../outside.safetensors", "sub/x.safetensors"] {
+        let target = model.join(bad);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        scale_tensor(&target);
+        let index = serde_json::json!({
+            "weight_map": {"model.layers.0.self_attn.k_proj.k_scale": bad}
+        });
+        std::fs::write(
+            model.join("model.safetensors.index.json"),
+            serde_json::to_vec(&index).unwrap(),
+        )
+        .unwrap();
+        assert!(read_checkpoint_kv_scales(&model, 2).is_none(), "{bad}");
+    }
+    for bad in ["/etc/passwd", "."] {
+        let index = serde_json::json!({
+            "weight_map": {"model.layers.0.self_attn.k_proj.k_scale": bad}
+        });
+        std::fs::write(
+            model.join("model.safetensors.index.json"),
+            serde_json::to_vec(&index).unwrap(),
+        )
+        .unwrap();
+        assert!(read_checkpoint_kv_scales(&model, 2).is_none(), "{bad}");
+    }
+}
+
+#[test]
 fn no_scale_tensors_means_unit_scales() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(

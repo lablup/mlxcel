@@ -85,6 +85,7 @@ fn sample_options() -> crate::server::ServerGenerateOptions {
         structured: None,
         grammar: None,
         image_soft_tokens: None,
+        cache_salt_seed: None,
         video_num_frames: None,
         video_min_frames: None,
         pre_rendered_prompt_tokens: None,
@@ -1117,6 +1118,47 @@ fn shutdown_and_wait_joins_a_cooperative_worker_and_is_idempotent() {
         .shutdown_and_wait(Duration::from_secs(5))
         .expect("a second shutdown is a no-op");
     assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+/// A role loop leaves the request channel to the pump (#4263), which must
+/// still answer a request and hear the shutdown; before it existed both hung.
+#[test]
+fn a_role_node_refuses_generation_and_hears_the_shutdown() {
+    use crate::server::serving_role::{RequestPump, ServingRole, ServingRoleError};
+
+    let (request_tx, request_rx) = mpsc::channel::<ModelRequest>();
+    let worker = std::thread::spawn(move || {
+        let stop = tokio_util::sync::CancellationToken::new();
+        // This provider was built without the role, so it queues the request
+        // below and the pump has to answer it.
+        let _pump = RequestPump::start(
+            ServingRole::Decode,
+            request_rx,
+            stop.clone(),
+            Arc::new(BatchMetrics::new()),
+        );
+        futures::executor::block_on(stop.cancelled());
+    });
+    let provider = provider_with_worker(request_tx, worker);
+    let raced = provider
+        .generate("hello".into(), sample_options())
+        .unwrap_err();
+    assert!(ServingRoleError::message_of(&raced).is_some(), "{raced:#}");
+
+    provider
+        .batch_metrics
+        .publish_serving_role(Some(ServingRole::Decode));
+    let refused = provider
+        .generate("hello".into(), sample_options())
+        .unwrap_err();
+    assert!(refused.is::<ServingRoleError>());
+    // The call every streaming route makes before its SSE headers.
+    let refused = provider.reserve_single_stream_queue_slot().err().unwrap();
+    assert!(refused.is::<ServingRoleError>());
+
+    provider
+        .shutdown_and_wait(Duration::from_secs(5))
+        .expect("the pump turns the shutdown into a stop");
 }
 
 #[test]

@@ -287,6 +287,14 @@ impl ExpertLinear {
             // A mode the running backend has no kernel for (issue #1806).
             mlxcel_core::layers::validate_quantization_mode_for_running_backend(mode)
                 .map_err(|e| format!("{prefix}: {e}"))?;
+            // A non-uint32 packed plane, or float scales on the bias-free
+            // mxfp4 plane, throw inside gather_qmm (issue #4119).
+            crate::models::switch_layers::check_expert_plane_dtypes(
+                prefix,
+                &weight,
+                &scales,
+                quant_biases.is_some(),
+            )?;
 
             Ok(Self::Quantized {
                 weight,
@@ -332,7 +340,7 @@ pub(crate) fn gpt_oss_swiglu(
     }
 
     let input_dtype = mlxcel_core::array_dtype(x_linear);
-    let alpha = 1.702f32;
+    let alpha = mlxcel_model_spec::gpt_oss::SWIGLU_ALPHA;
 
     // Clamp values
     let neg_limit = mlxcel_core::full_f32(&[1], -limit, input_dtype);

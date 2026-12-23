@@ -28,6 +28,14 @@ fn final_names(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// How many of `calls` final calls the stream starts for `text`: none of a
+/// bare JSON reply, whose calls the final plan sends (#4084).
+fn streamed(text: &str, calls: usize) -> usize {
+    let bare =
+        text.starts_with('{') || (text.starts_with('[') && !text.starts_with("[TOOL_CALLS]"));
+    if bare { 0 } else { calls }
+}
+
 /// Assert no orphan, the final calls, and how many calls the stream starts.
 fn assert_calls(text: &str, names: &[&str], streams: usize) {
     assert_eq!(final_names(text), names, "{text}");
@@ -114,7 +122,7 @@ fn a_truncated_json_call_keeps_the_started_call() {
             &["get_time", "get_weather"],
         ),
     ] {
-        assert_calls(&text, names, names.len());
+        assert_calls(&text, names, streamed(&text, names.len()));
         let parsed = parse_tool_calls(&text, Some(&tools()));
         let last = parsed.tool_calls.last().unwrap();
         assert_eq!(last.arguments, r#"{"city": "Pa"#, "{text}");
@@ -149,7 +157,7 @@ fn an_element_without_object_arguments_shifts_no_index() {
         r#"<|tool_call|>[{"name": "get_weather"}, {"name": "get_time", "arguments": {}}]"#.into(),
         r#"[TOOL_CALLS]get_weather[ARGS]"oops"get_time[ARGS]{}"#.into(),
     ] {
-        assert_calls(&text, &["get_time"], 1);
+        assert_calls(&text, &["get_time"], streamed(&text, 1));
     }
     // A string that encodes an object is the arguments, sent at its close.
     assert_calls(
@@ -206,7 +214,7 @@ fn a_truncated_call_ending_in_whitespace_keeps_the_streamed_arguments() {
             "{\"city\": \"Pa",
         ),
     ] {
-        assert_calls(text, &["get_weather"], 1);
+        assert_calls(text, &["get_weather"], streamed(text, 1));
         let parsed = parse_tool_calls(text, Some(&tools()));
         let tail = &text[text.trim_end().len()..];
         assert_eq!(
@@ -303,4 +311,92 @@ fn mistral_calls_after_prose_and_repeated_markers_stream_without_orphans() {
     assert_calls(&format!("Checking now. {paris}"), &["get_weather"], 1);
     // Another family's opener first keeps the reply.
     assert_calls(&format!("{HERMES_TIME} {paris}"), &["get_time"], 1);
+}
+
+/// #4084 item 1: text after a streamed call can hand the reply to a parser
+/// the dispatcher prefers (a Harmony header, another family's block), which
+/// used to drop the call or change its arguments after the stream had sent
+/// it. The calls a stream sends are the reply's calls on both paths.
+#[test]
+fn a_streamed_call_binds_the_final_parse_against_later_markup() {
+    const PYTHON_TIME: &str = r#"<|python_tag|>{"name": "get_time", "parameters": {}}"#;
+    const QWEN_TIME: &str = "<function=get_time><parameter=tz>UTC</parameter></function>";
+    for (text, arguments) in [
+        // A Harmony header owned the whole reply and returned no call.
+        (
+            format!("{PYTHON_TIME} a<|channel|>analysis<|message|> "),
+            "{}",
+        ),
+        (
+            "[TOOL_CALLS]get_time[ARGS]{}<|end|>A<|channel|>final<|message|>".to_string(),
+            "{}",
+        ),
+        (
+            r#"<|channel|>final<|message|><|tool_call|>[{"name": "get_time", "arguments": {}}]"#
+                .to_string(),
+            "{}",
+        ),
+        // Another family's call replaced the streamed one's arguments.
+        (
+            format!("{QWEN_TIME}<|tool_call>call:get_time{{}}<tool_call|>"),
+            r#"{"tz":"UTC"}"#,
+        ),
+        (
+            format!(
+                r#"{PYTHON_TIME}<invoke name="get_time"><parameter name="tz">UTC</parameter></invoke>"#
+            ),
+            "{}",
+        ),
+    ] {
+        assert_calls(&text, &["get_time"], 1);
+        let parsed = parse_tool_calls(&text, Some(&tools()));
+        assert_eq!(parsed.tool_calls[0].arguments, arguments, "{text}");
+    }
+}
+
+/// #4084 item 1: a reply written in one format is not rebound, and a reply
+/// whose stream sends nothing keeps the dispatcher's calls.
+#[test]
+fn a_single_format_reply_keeps_the_dispatcher_calls() {
+    for text in [
+        HERMES_TIME.to_string(),
+        format!("{HERMES_TIME}{HERMES_TIME}"),
+        r#"{"name": "get_time", "parameters": {"tz": "UTC"}}"#.to_string(),
+        "<|tool_call_start|>[get_time(tz=\"UTC\")]<|tool_call_end|>".to_string(),
+    ] {
+        let parsed = parse_tool_calls(&text, Some(&tools()));
+        assert!(parsed.errors.is_empty(), "{text}: {:?}", parsed.errors);
+        assert!(!parsed.tool_calls.is_empty(), "{text}");
+        assert_no_orphan(&text);
+    }
+}
+
+/// #4084 item 1: a streamed call that another family's markup cut off before
+/// it closed sent an unfinished fragment (`{"tz":"UTC"`, then the foreign
+/// markup as argument text). It must not bind the parse: the reply's calls
+/// never carry arguments that are not one whole JSON value, and the
+/// dispatcher's reading of the reply stays.
+#[test]
+fn an_unfinished_streamed_fragment_does_not_bind_the_final_parse() {
+    for text in [
+        "<function=get_time><parameter=tz>UTC</parameter><|channel|>final<|message|>A",
+        "<function=get_time><parameter=tz>UT<|channel|>final<|message|>A",
+        r#"<tool_call>{"name": "get_time", "arguments": {"tz": "UTC"<|channel|>analysis<|message|>x"#,
+        r#"[TOOL_CALLS]get_time[ARGS]{"tz": "UTC"<|channel|>final<|message|>x"#,
+        r#"<|python_tag|>{"name": "get_time", "parameters": {"tz": "UTC"<|channel|>final<|message|>x"#,
+    ] {
+        let parsed = parse_tool_calls(text, Some(&tools()));
+        for call in &parsed.tool_calls {
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&call.arguments).is_ok(),
+                "{text}: {call:?}"
+            );
+        }
+        assert_eq!(
+            parsed.format,
+            Some(crate::server::tool_calls::ToolCallFormat::Harmony),
+            "{text}"
+        );
+        assert!(parsed.tool_calls.is_empty(), "{text}: {parsed:?}");
+    }
 }

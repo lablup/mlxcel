@@ -1,8 +1,7 @@
 # 기술 보고서: PR #1739 - feat(models): add the Laguna family with compressed-tensors NVFP4 experts
 
-**날짜**: 2026-09-10
-**작성**: mlxcel 메인테이너
-**검토**: 구현 및 보안 리뷰 사이클
+**작성일**: 2026-09-10
+**작성자**: mlxcel 메인테이너
 **상태**: 완료 (계열 테스트 21개, `models::` 스위트, clippy, fmt, CI 모두 통과. M5 Max에서 공개 체크포인트 두 개 실행. 이 계열에는 외부 토큰 일치 레퍼런스가 없고 Laguna S 2.1은 내려받지 않았다)
 **언어**: Rust, Markdown
 **위험도**: 중간 (새 계열에 더해, 다른 모든 계열이 함께 쓰는 코드 두 곳을 건드렸다. `SwitchLinear`의 전문가별 출력 배수와, 이제 여덟 개 토크나이즈 지점이 직접 적는 대신 호출하는 BOS 규칙이다)

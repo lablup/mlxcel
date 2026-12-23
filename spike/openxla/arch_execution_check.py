@@ -40,8 +40,10 @@ Exit 0 = forward parity PASS.
 from __future__ import annotations
 
 import argparse
+import atexit
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -254,6 +256,8 @@ def main() -> int:
         raw_cfg = json.load(f)
 
     work = tempfile.mkdtemp(prefix="arch_exec_")
+    # Always this script's own directory; it holds the dequantized f32 copy.
+    atexit.register(shutil.rmtree, work, ignore_errors=True)
     # 1. Dequant (if needed) + HF fp32 oracle.
     quant = oc.read_quantization(args.model)
     dequant_dir = args.model
@@ -264,7 +268,7 @@ def main() -> int:
             f"group_size={quant['group_size']}) -> {dequant_dir}",
             flush=True,
         )
-        oc.dequant_checkpoint(args.model, dequant_dir, quant["bits"], quant["group_size"])
+        oc.dequant_checkpoint(args.model, dequant_dir, quant)
     # Use the in-tree architecture class, not the checkpoint's bundled custom code:
     # strip `auto_map` from the temp dequant config (safe only on the copy we made).
     if dequant_dir != args.model:

@@ -1,11 +1,8 @@
 # Technical Report: PR #2055 - Make the Kernel Dtype-Key Checker's Scope Fail-Closed
 
 **Date**: 2026-09-30
-
 **Status**: Implemented and validated on the gfx1151 host; pending merge.
-
 **Languages**: Python (CI checker), Bash (companion test), Makefile, GitHub Actions YAML, Markdown
-
 **Risk Level**: Low (CI scripts and docs only; no source, kernel or build path changes. The new failure modes are all in the checker, and the current tree passes)
 
 ## Executive Summary

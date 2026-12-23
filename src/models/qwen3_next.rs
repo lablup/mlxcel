@@ -1496,6 +1496,10 @@ impl SwitchLinear {
                 .get(&format!("{}.biases", prefix))
                 .map(|w| mlxcel_core::copy(w))
                 .ok_or_else(|| format!("Missing biases: {}", prefix))?;
+            // gather_qmm throws on a non-uint32 packed plane (issue #4119).
+            crate::models::switch_layers::check_expert_plane_dtypes(
+                prefix, &weight, &scales, true,
+            )?;
             Ok(Self::Quantized {
                 weight,
                 scales,
@@ -2286,6 +2290,7 @@ impl Qwen3NextModel {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let config: Qwen3NextConfig = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
@@ -2675,7 +2680,8 @@ impl LanguageModel for Qwen3NextModel {
     // uses the trait default and no longer needs the no-ID chunked-prefill
     // opt-out #2295 added while the reset existed.
     fn eos_token_ids(&self) -> Vec<i32> {
-        vec![151645] // Qwen3 EOS token
+        // The family stop table lives in the shared spec crate (#4190).
+        mlxcel_model_spec::stop_tokens::canonical_stop_ids("qwen3_next")
     }
 }
 
@@ -2729,6 +2735,7 @@ impl Qwen3NextStageModel {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let config: Qwen3NextConfig = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 

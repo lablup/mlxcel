@@ -1402,7 +1402,9 @@ pub(crate) fn detect_model_media_support(model_path: &Path) -> ModelMediaSupport
     // used by CLI prompt expansion (#1166). The list itself lives next to
     // `get_model_type` so the CLI's `--video` handling reads the same one
     // (issue #1322).
-    let video_native = crate::models::model_type_has_native_video(model_type);
+    // Muse Glimmer 1.5 declares a video processor and takes video natively
+    // (issue #4131); 1.0 shares the model type and declares none.
+    let video_native = crate::models::model_has_native_video(model_type, model_path);
     if video_native {
         tracing::info!(
             "model_type={:?}: enabling native video_url content block support",
@@ -1431,11 +1433,9 @@ pub(crate) fn detect_model_media_support(model_path: &Path) -> ModelMediaSupport
     // new VLM gains the fallback the day it lands, and gated on
     // `!video_native` so a family that grows a real temporal path silently
     // stops using the substitute rather than doing both.
-    // Muse Glimmer is the one exclusion: the CLI refuses `--video` for it by
-    // name (`validate_muse_glimmer_cli_unsupported_options`), and admitting
-    // the clip on the HTTP boundary alone would leave the two fronts
-    // disagreeing about the same checkpoint. Lift both guards together when
-    // the family is qualified for multi-image prompts.
+    // Muse Glimmer is the one exclusion: 1.5 takes video natively (above), and
+    // the CLI refuses `--video` on 1.0 (`validate_muse_glimmer_cli_unsupported_options`),
+    // so the HTTP boundary refuses it there too rather than sending frames.
     let video_frames_fallback = multimodal
         && !video_native
         && !matches!(
@@ -1608,40 +1608,45 @@ pub(super) fn validate_muse_glimmer_unsupported_startup(
         startup.adapter_path.is_none(),
         "Muse Glimmer VLM does not support LoRA/adapters; remove --adapter/--lora"
     );
-    // The DFlash round loop below is wired for the VLM wrapper only; the
-    // text-only Muse Glimmer model (a flat config or no vision tower, #2384)
-    // has no speculative target arm, so refuse a drafter rather than accept
-    // it and silently decode without it.
-    if matches!(
-        crate::models::get_model_type(&startup.model_path),
-        Ok(crate::models::ModelType::MuseGlimmer)
-    ) {
+    // The 1.0 v1 assistant was trained against the 1.0 target; a Glimmer 1.5
+    // target (#4130) drafts with its own DFlash2 assistant (issue #4133).
+    if let Some(draft_model_path) = &startup.draft_model_path
+        && crate::loading::muse_glimmer_fractional_q4::is_glimmer_15_dir(&startup.model_path)
+    {
         anyhow::ensure!(
-            startup.draft_model_path.is_none()
-                && startup.draft_kind.is_none()
-                && startup.draft_block_size.is_none(),
-            "text-only Muse Glimmer does not support speculative decoding yet; remove \
-             --draft-model/--model-draft, --draft-kind and --draft-block-size"
+            !mlxcel_core::drafter::dflash::is_muse_assistant_dir(draft_model_path),
+            "the Muse Glimmer assistant ({}) was trained against Muse Glimmer 1.0; a Muse \
+             Glimmer 1.5 target drafts with a DFlash2 drafter such as \
+             meta-models/Muse-Glimmer-1.5-30B-INT4-assistant",
+            draft_model_path.display()
         );
     }
     // Speculative decoding on Muse Glimmer is the DFlash round loop with the
-    // Muse Glimmer assistant drafter only (issue #1343): no MTP drafter
-    // exists for the family, and any other DFlash-family drafter reads
-    // residual streams of a width this target does not produce.
+    // Muse Glimmer assistant drafter (issue #1343) or a `DFlash2DraftModel`
+    // drafter (issue #4133: z-lab/Muse-Glimmer-30B-DFlash2, the Glimmer 1.5
+    // assistants), on the VLM wrapper and the text-only model alike. No MTP
+    // drafter exists for the family, and any other DFlash-family drafter
+    // reads residual streams of a width this target does not produce.
     match &startup.draft_model_path {
         None => anyhow::ensure!(
             startup.draft_kind.is_none() && startup.draft_block_size.is_none(),
-            "Muse Glimmer VLM takes --draft-kind and --draft-block-size only together with \
+            "Muse Glimmer takes --draft-kind and --draft-block-size only together with \
              --draft-model/--model-draft pointing at the Muse Glimmer assistant drafter \
-             (model_type muse_glimmer_assistant); remove them or add the drafter"
+             (model_type muse_glimmer_assistant) or a Muse Glimmer DFlash2 drafter \
+             (architectures DFlash2DraftModel); remove them or add the drafter"
         ),
         Some(draft_model_path) => {
             anyhow::ensure!(
-                mlxcel_core::drafter::dflash::is_muse_assistant_dir(draft_model_path),
-                "Muse Glimmer VLM supports speculative decoding only with the Muse Glimmer \
+                mlxcel_core::drafter::dflash::is_muse_assistant_dir(draft_model_path)
+                    || mlxcel_core::drafter::raon_dflash2::RaonDFlash2Config::is_raon_dflash2_dir(
+                        draft_model_path
+                    ),
+                "Muse Glimmer supports speculative decoding only with the Muse Glimmer \
                  assistant drafter (model_type muse_glimmer_assistant, for example \
-                 meta-models/Muse-Glimmer-30B-assistant); {} does not declare it. Point \
-                 --draft-model/--model-draft at that drafter or remove it",
+                 meta-models/Muse-Glimmer-30B-assistant) or a DFlash2 drafter (architectures \
+                 DFlash2DraftModel, for example z-lab/Muse-Glimmer-30B-DFlash2 or \
+                 meta-models/Muse-Glimmer-1.5-30B-INT4-assistant); {} declares neither. Point \
+                 --draft-model/--model-draft at one of those or remove it",
                 draft_model_path.display()
             );
             anyhow::ensure!(
@@ -1649,19 +1654,22 @@ pub(super) fn validate_muse_glimmer_unsupported_startup(
                     .draft_kind
                     .as_deref()
                     .is_none_or(|kind| kind.eq_ignore_ascii_case("dflash")),
-                "Muse Glimmer VLM runs its assistant drafter on the DFlash round loop only; \
-                 --draft-kind {:?} is not a Muse Glimmer pairing, pass --draft-kind dflash \
-                 or leave it unset",
+                "Muse Glimmer runs its drafters on the DFlash round loop only; --draft-kind \
+                 {:?} is not a Muse Glimmer pairing, pass --draft-kind dflash or leave it unset",
                 startup.draft_kind.as_deref().unwrap_or_default()
             );
         }
     }
+    // `q4` stores the global layers as 4-bit and keeps the sliding
+    // layers FP16 (issue #4134); the other quantized modes are not wired.
     anyhow::ensure!(
-        startup.kv_cache_mode == mlxcel_core::cache::KVCacheMode::Fp16
-            && !startup.batch_kv_quant.is_enabled(),
+        matches!(
+            startup.kv_cache_mode,
+            mlxcel_core::cache::KVCacheMode::Fp16 | mlxcel_core::cache::KVCacheMode::Q4
+        ) && !startup.batch_kv_quant.is_enabled(),
         "Muse Glimmer VLM does not support INT8/Turbo KV cache modes or batch KV \
-         quantization because it owns mixed sliding/full caches; use fp16 KV cache \
-         mode and leave --kv-bits 0"
+         quantization because it owns mixed sliding/full caches; use --kv-cache-mode \
+         fp16 or q4 and leave --kv-bits 0"
     );
     anyhow::ensure!(
         startup.tp_size == 1,
@@ -2443,10 +2451,18 @@ pub(crate) fn startup_warmup_skip_reason(
 }
 
 /// Run the startup one-token warmup for the chat model at `model_path`,
-/// unless [`startup_warmup_skip_reason`] says its family cannot take it. A
-/// failed warmup is logged and never fatal: the first real request pays the
-/// cost instead.
+/// unless [`startup_warmup_skip_reason`] says its family cannot take it or the
+/// node runs a disaggregated role loop, which generates nothing over the
+/// request channel the warmup uses (#4263). A failed warmup is logged and never
+/// fatal: the first real request pays the cost instead.
 pub(crate) fn run_startup_warmup(model_path: &Path, model_provider: &ModelProvider) {
+    if let Some(role) = model_provider.serving_role() {
+        tracing::info!(
+            "Skipping text warmup on a disaggregated {} node; its first request warms the model",
+            role.name()
+        );
+        return;
+    }
     let model_type = crate::models::get_model_type(model_path).ok();
     if let Some(reason) = startup_warmup_skip_reason(model_type) {
         tracing::info!("{reason}");
@@ -2498,6 +2514,7 @@ pub(crate) fn warmup_model(model_provider: &ModelProvider) -> Result<()> {
             grammar: None,
             // Warmup is text-only; no image budget to override.
             image_soft_tokens: None,
+            cache_salt_seed: None,
             // Warmup carries no media, so the frame knobs never apply.
             video_num_frames: None,
             video_min_frames: None,
@@ -3920,6 +3937,7 @@ pub async fn start_server(mut startup: ServerStartupConfig) -> Result<()> {
     // and the listener returns at once instead of the process dying on the
     // default action or, as a container's PID 1, ignoring the signal.
     let _ = crate::server::shutdown::install();
+    crate::server::shutdown::set_drain(std::time::Duration::from_secs(startup.shutdown_timeout));
     log_startup_notices(&startup);
     // The model worker reads it when it plans CUDA memory (#3664).
     crate::server::memory_plan::install_gpu_memory_utilization(startup.gpu_memory_utilization);

@@ -414,7 +414,9 @@ fn find_last_user_index(messages: &[DsMessage]) -> Option<usize> {
 /// `str.format` for the fixed templates above: every `{name}` is replaced in
 /// one left-to-right pass, so a substituted value is never re-scanned (a tool
 /// schema containing `{dsml_token}` stays literal, as in Python).
-fn format_template(template: &str, values: &[(&str, &str)]) -> String {
+///
+/// Used by: this module and `server::deepseek_v32_chat`.
+pub(crate) fn format_template(template: &str, values: &[(&str, &str)]) -> String {
     let mut out = String::with_capacity(template.len() + 64);
     let mut rest = template;
     while let Some(open) = rest.find('{') {
@@ -470,7 +472,10 @@ fn render_tools(tools: &[Tool]) -> Result<String> {
 /// but are not an object (`[1, 2]`, `3`) make the reference raise
 /// (`AttributeError` on `.items()`); they take the unparseable branch here, so
 /// a client that sent them still gets a prompt.
-fn encode_arguments_to_dsml(arguments: &str) -> Result<String> {
+///
+/// DeepSeek-V3.2's `encode_arguments_to_dsml` is the same function with the
+/// same parameter template, so `server::deepseek_v32_chat` calls this one.
+pub(crate) fn encode_arguments_to_dsml(arguments: &str) -> Result<String> {
     let entries: Vec<(String, Value)> = match serde_json::from_str::<Value>(arguments) {
         Ok(Value::Object(map)) => map.into_iter().collect(),
         _ => vec![(
