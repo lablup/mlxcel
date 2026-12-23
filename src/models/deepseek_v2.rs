@@ -22,7 +22,9 @@
 //! - MoE with group-limited greedy routing
 //! - Shared experts plus routed experts
 
-use crate::models::switch_layers::validate_expert_quantization_params;
+use crate::models::switch_layers::{
+    GroupMaskFill, GroupScore, group_mask_scores_by, validate_expert_quantization_params,
+};
 use mlxcel_core::cache::attend_batched;
 use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode};
 use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
@@ -31,7 +33,7 @@ use mlxcel_core::row_invariant::linear_whole_block as row_linear;
 use mlxcel_core::utils::{repeat_kv, silu, slice_axis};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, concatenate};
-use mlxcel_model_spec::moe_router::TopKWeights;
+use mlxcel_model_spec::moe_router::{ExpertSelection, TopKWeights};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
@@ -69,6 +71,17 @@ pub struct ModelArgs {
 
     #[serde(default)]
     pub n_routed_experts: Option<usize>,
+
+    /// Resolve the routing method only for MoE layers. Dense checkpoints can
+    /// also declare `model_type: "deepseek_v2"` (Youtu-LLM).
+    #[serde(default)]
+    pub topk_method: Option<String>,
+
+    #[serde(default)]
+    pub n_group: Option<usize>,
+
+    #[serde(default)]
+    pub topk_group: Option<usize>,
 
     #[serde(default = "default_routed_scaling_factor")]
     pub routed_scaling_factor: f32,
@@ -868,6 +881,7 @@ impl DenseMLP {
 struct MoEGate {
     weight: UniquePtr<MlxArray>,
     top_k: usize,
+    selection: ExpertSelection,
     weights: TopKWeights,
 }
 
@@ -876,6 +890,27 @@ impl MoEGate {
         // gates = x @ weight.T (row-invariant inside the model's scope, #3421)
         let gates = mlxcel_core::row_invariant::dense(x, &self.weight);
         let scores = mlxcel_core::softmax(&gates, -1);
+        // The decoder can pass [batch, length, hidden]. Mask each token
+        // separately, then select and gather from the same masked scores.
+        let scores = match self.selection {
+            ExpertSelection::Greedy => scores,
+            ExpertSelection::GroupLimited {
+                n_group,
+                topk_group,
+            } => {
+                let shape = mlxcel_core::array_shape(&scores);
+                let n_experts = shape.last().copied().unwrap_or(1);
+                let flat = mlxcel_core::reshape(&scores, &[-1, n_experts]);
+                let masked = group_mask_scores_by(
+                    &flat,
+                    n_group as i32,
+                    topk_group as i32,
+                    GroupScore::Max,
+                    GroupMaskFill::Zero,
+                );
+                mlxcel_core::reshape(&masked, &shape)
+            }
+        };
 
         // Top-k selection
         let k = self.top_k as i32;
@@ -1502,11 +1537,37 @@ fn load_moe_block(weights: &WeightMap, args: &ModelArgs, prefix: &str) -> Result
     let bits = args.bits();
     let n_routed = args.n_routed_experts.unwrap_or(1);
 
-    let gate_weight = get_weight_copy(weights, &format!("{}.gate.weight", prefix))?;
     let top_k = args.num_experts_per_tok.unwrap_or(1);
+    let selection = match args.topk_method.as_deref().unwrap_or("greedy") {
+        // deepseek-ai/deepseek-vl2 (27B) uses a sigmoid noaux_tc router.
+        // Preserve its existing MLX softmax path until that router is implemented.
+        "noaux_tc" => ExpertSelection::Greedy,
+        method => ExpertSelection::deepseek_v2(
+            method,
+            args.n_group.unwrap_or(1),
+            args.topk_group.unwrap_or(1),
+            n_routed,
+            top_k,
+        )?,
+    };
+    if top_k == 0 || top_k > n_routed {
+        return Err(format!(
+            "{prefix} num_experts_per_tok {top_k} must be positive and at most n_routed_experts {n_routed}"
+        ));
+    }
+    // Match the gate's actual score width to the validated group geometry.
+    // This also bounds top_k and both active group counts by an MLX dimension.
+    let gate_weight = get_weight_copy(weights, &format!("{prefix}.gate.weight"))?;
+    let shape = mlxcel_core::array_shape(&gate_weight);
+    if !matches!(shape.as_slice(), [experts, _] if *experts as usize == n_routed) {
+        return Err(format!(
+            "{prefix}.gate.weight shape {shape:?} must have n_routed_experts {n_routed} rows"
+        ));
+    }
     let gate = MoEGate {
         weight: gate_weight,
         top_k,
+        selection,
         weights: TopKWeights::deepseek_v2(
             args.norm_topk_prob,
             top_k,

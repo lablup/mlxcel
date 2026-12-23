@@ -34,7 +34,7 @@ use mlxcel_model_spec::fused_gate_up::{
     GRANITEMOE_DOWN, GRANITEMOE_GATE_UP, GRANITEMOE_SWITCH_MLP, GraniteMoeBank, granitemoe_bank,
 };
 use mlxcel_model_spec::gemma4_moe;
-use mlxcel_model_spec::moe_router::{self, TopKWeights};
+use mlxcel_model_spec::moe_router::{self, ExpertSelection, TopKWeights};
 use serde_json::Value;
 
 use super::config::{Config, ExpertAct, MoeConfig, MoeScoring, SharedExpertConfig};
@@ -356,25 +356,6 @@ pub(super) fn deepseek_v2_moe(v: &Value) -> Result<MoeConfig, String> {
             "{family} scoring_func {scoring:?} is not supported (the router is softmax)"
         ));
     }
-    let n_group = f.opt_usize("n_group")?.unwrap_or(1);
-    let topk_group = f.opt_usize("topk_group")?.unwrap_or(1);
-    match f.str_or("topk_method", "greedy")? {
-        "greedy" => {}
-        "group_limited_greedy" if topk_group >= n_group => {}
-        "group_limited_greedy" => {
-            return Err(format!(
-                "{family} topk_method \"group_limited_greedy\" with topk_group \
-                 {topk_group} < n_group {n_group} is not supported (the shared softmax \
-                 router has no per-group expert mask)"
-            ));
-        }
-        other => {
-            return Err(format!(
-                "{family} topk_method {other:?} is not supported (the router is the \
-                 softmax greedy top-k)"
-            ));
-        }
-    }
     if f.opt_usize("moe_layer_freq")?.unwrap_or(1) != 1 {
         return Err(format!(
             "{family} moe_layer_freq other than 1 is not supported (every layer past \
@@ -385,6 +366,24 @@ pub(super) fn deepseek_v2_moe(v: &Value) -> Result<MoeConfig, String> {
     let top_k = f.usize("num_experts_per_tok")?;
     let inter = f.usize("moe_intermediate_size")?;
     check_counts(family, n_experts, top_k, inter)?;
+    let selection = ExpertSelection::deepseek_v2(
+        f.str_or("topk_method", "greedy")?,
+        f.opt_usize("n_group")?.unwrap_or(1),
+        f.opt_usize("topk_group")?.unwrap_or(1),
+        n_experts,
+        top_k,
+    )?;
+    if let ExpertSelection::GroupLimited {
+        n_group,
+        topk_group,
+    } = selection
+    {
+        return Err(format!(
+            "{family} topk_method \"group_limited_greedy\" with topk_group \
+             {topk_group} < n_group {n_group} is not supported (the shared softmax \
+             router has no per-group expert mask)"
+        ));
+    }
     let routed_scaling_factor = f.f64_or("routed_scaling_factor", 1.0)?;
     if !routed_scaling_factor.is_finite() {
         return Err(format!(

@@ -31,6 +31,8 @@ use super::partition::LayerAdjacencyGroup;
 
 /// Populate the per-layer byte vector, accounting for MoE expert layers
 /// and Gemma 4's double-wide MLP on KV-shared consumers.
+///
+/// Used by: all pipeline model profiles through [`super::partition_profile::build_profile_from_json`].
 pub(super) fn build_per_layer_bytes(
     root: &Value,
     text: Option<&Value>,
@@ -130,15 +132,26 @@ pub(super) fn build_per_layer_bytes(
             }
         }
         "llama4" | "llama4_vlm" => {
+            use mlxcel_model_spec::llama4::{interleaved_moe_layer, moe_layer_mask};
+
             let experts = expert_count(text, root);
-            let step = text
-                .and_then(|t| t.get("interleave_moe_layer_step"))
-                .and_then(|v| v.as_u64())
-                .or_else(|| {
-                    root.get("interleave_moe_layer_step")
-                        .and_then(|v| v.as_u64())
-                })
+            // Both loaders read the whole schedule from the text config.
+            let schedule = text.unwrap_or(root);
+            let step = schedule
+                .get("interleave_moe_layer_step")
+                .and_then(Value::as_u64)
                 .unwrap_or(1) as usize;
+            // A malformed list invalidates the whole override. The loader
+            // reports the error, while this estimate uses the stride.
+            let declared = schedule
+                .get("moe_layers")
+                .and_then(Value::as_array)
+                .and_then(|list| list.iter().map(Value::as_u64).collect::<Option<Vec<_>>>());
+            let mask = moe_layer_mask(declared.as_deref(), step, num_layers).unwrap_or_else(|_| {
+                (0..num_layers)
+                    .map(|i| interleaved_moe_layer(i, step))
+                    .collect()
+            });
             let moe_intermediate = text
                 .and_then(|t| t.get("intermediate_size"))
                 .and_then(|v| v.as_u64())
@@ -151,9 +164,8 @@ pub(super) fn build_per_layer_bytes(
                 moe_expert_block_bytes(hidden_size, moe_intermediate, experts, bits_per_weight);
             let dense_mlp_only = dense_mlp_bytes(hidden_size, dense_intermediate, bits_per_weight);
             let moe_mlp_only = dense_mlp_bytes(hidden_size, moe_intermediate, bits_per_weight);
-            for (i, slot) in out.iter_mut().enumerate() {
-                let is_moe_step = step > 0 && (i % step) == (step - 1);
-                if is_moe_step {
+            for (slot, is_moe) in out.iter_mut().zip(mask) {
+                if is_moe {
                     *slot = dense_layer_bytes
                         .saturating_sub(moe_mlp_only)
                         .saturating_add(expert_block);

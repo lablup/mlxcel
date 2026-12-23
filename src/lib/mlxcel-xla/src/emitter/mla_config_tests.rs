@@ -221,9 +221,9 @@ fn deepseek_v2_lite_reads_direct_q_softmax_routing_and_the_yarn_scale() {
     assert!(!c.is_moe_layer(0) && c.is_moe_layer(1) && c.is_moe_layer(26));
 }
 
-/// The V2 reference renormalizes or scales the picks, never both; a
-/// `group_limited_greedy` that drops groups, a `moe_layer_freq` above 1 and a
-/// sigmoid router are refused by name.
+/// `MoEGate.forward` in DeepSeek-V2's `modeling_deepseek.py` renormalizes
+/// or scales the picks. OpenXLA validates the groups before refusing a mask
+/// that drops groups, a `moe_layer_freq` above 1 or a sigmoid router by name.
 #[test]
 fn deepseek_v2_routing_variants() {
     let base: Value =
@@ -254,6 +254,15 @@ fn deepseek_v2_routing_variants() {
         ("topk_group", json!(8)),
     ]);
     assert!(keeps_all.is_ok(), "an all-groups limit is greedy");
+    for (groups, keep, field) in [(3, 1, "n_routed_experts"), (16, 1, "num_experts_per_tok")] {
+        let error = with(&[
+            ("topk_method", json!("group_limited_greedy")),
+            ("n_group", json!(groups)),
+            ("topk_group", json!(keep)),
+        ])
+        .expect_err("invalid group geometry");
+        assert!(error.contains(field), "{field}: {error}");
+    }
     let refused: [(Vec<(&str, Value)>, &str); 4] = [
         (
             vec![

@@ -80,6 +80,27 @@ pub(super) fn tiny_config_with_rank(model_type: &str, kv_lora: i32) -> LongcatFl
     serde_json::from_str(&json).expect("parse tiny longcat config")
 }
 
+/// LongCat-Flash-Chat's `modeling_longcat_flash.py` builds both latent
+/// LongcatFlashRMSNorms with the class default, even when the residual
+/// stream uses the checkpoint's larger epsilon.
+#[test]
+fn longcat_latent_norms_keep_their_own_eps() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut args = tiny_config("longcat_flash");
+    args.rms_norm_eps = 1e-5;
+    let weights = tiny_weights(&args, KV_LORA, mlxcel_core::dtype::FLOAT32);
+    let weights = sanitize_weights(weights, &args).expect("sanitize tiny LongCat weights");
+    let model = LongcatFlashNgramModel::from_weights(&weights, &args).expect("load tiny LongCat");
+    let layer = &model.layers[0];
+    for (i, attn) in layer.self_attn.iter().enumerate() {
+        assert_eq!(attn.q_a_layernorm.as_ref().expect("q_a norm").eps, 1e-6);
+        assert_eq!(attn.kv_a_layernorm.eps, 1e-6);
+        assert_eq!(layer.input_layernorm[i].eps, 1e-5);
+        assert_eq!(layer.post_attention_layernorm[i].eps, 1e-5);
+    }
+    assert_eq!(model.norm.eps, 1e-5);
+}
+
 /// Byte-reproducible fixture values, independent of MLX's RNG.
 fn pseudo_random(seed: u64, n: usize, scale: f32) -> Vec<f32> {
     let mut state = seed | 1;

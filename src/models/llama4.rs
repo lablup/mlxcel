@@ -273,7 +273,11 @@ pub struct TextArgs {
     pub head_dim: usize,
     pub max_position_embeddings: usize,
     pub attention_chunk_size: usize,
+    #[serde(default = "default_interleave_moe_layer_step")]
     pub interleave_moe_layer_step: usize,
+    /// Explicit MoE layer indices override the stride. An empty list is all dense.
+    #[serde(default)]
+    pub moe_layers: Option<Vec<u64>>,
     pub num_local_experts: usize,
     pub num_experts_per_tok: usize,
 
@@ -329,6 +333,10 @@ pub(crate) struct LayerSchedule {
 
 mlxcel_core::impl_rope_lifting_deserialize!(TextArgs);
 
+fn default_interleave_moe_layer_step() -> usize {
+    1
+}
+
 fn default_rope_theta() -> f32 {
     500000.0
 }
@@ -352,6 +360,21 @@ impl TextArgs {
 
     pub fn bits(&self) -> i32 {
         self.bits.unwrap_or(4)
+    }
+
+    /// Resolve the same MoE schedule for the full decoder and pipeline stages.
+    fn is_moe_layer(&self, layer_idx: usize) -> Result<bool, String> {
+        let mask = mlxcel_model_spec::llama4::moe_layer_mask(
+            self.moe_layers.as_deref(),
+            self.interleave_moe_layer_step,
+            self.num_hidden_layers,
+        )?;
+        mask.get(layer_idx).copied().ok_or_else(|| {
+            format!(
+                "Llama 4 layer {layer_idx} is outside num_hidden_layers = {}",
+                self.num_hidden_layers
+            )
+        })
     }
 
     /// Whether layer `layer_idx` rotates with RoPE and attends in chunks, by
@@ -1179,7 +1202,6 @@ pub struct Llama4CxxModel {
     pub norm: RMSNorm,
     pub lm_head: UnifiedLinear,
     pub attention_chunk_size: usize,
-    pub interleave_moe_layer_step: usize,
 }
 
 impl Llama4CxxModel {
@@ -1488,7 +1510,6 @@ impl Llama4CxxModel {
             norm,
             lm_head,
             attention_chunk_size: args.attention_chunk_size,
-            interleave_moe_layer_step: args.interleave_moe_layer_step,
         })
     }
 
@@ -1552,13 +1573,7 @@ impl TransformerBlock {
         // Load attention
         let self_attn = CxxAttention::from_weights(weights, args, &prefix, layer_idx)?;
 
-        // Load feed-forward (MLP or MoE based on layer index)
-        // Python: is_moe_layer = (layer_idx % step) == (step - 1)
-        // For step=1: all layers are MoE
-        // For step=4: layers 3, 7, 11, ... are MoE
-        let is_moe_layer =
-            (layer_idx % args.interleave_moe_layer_step) == (args.interleave_moe_layer_step - 1);
-        let feed_forward = if is_moe_layer {
+        let feed_forward = if args.is_moe_layer(layer_idx)? {
             FeedForward::MoE(MoE::from_weights(weights, args, &prefix)?)
         } else {
             FeedForward::Dense(MLP::from_weights(weights, args, &prefix)?)
@@ -1634,7 +1649,16 @@ impl MLP {
         args: &TextArgs,
         prefix: &str,
     ) -> Result<Self, String> {
-        let mlp_prefix = format!("{}.mlp", prefix);
+        // Llama 4 names both dense and routed blocks `feed_forward`. Keep
+        // accepting the `mlp` layout supported by the original loader.
+        let mlp_prefix = if !weights
+            .contains_key(&format!("{prefix}.feed_forward.gate_proj.weight"))
+            && weights.contains_key(&format!("{prefix}.mlp.gate_proj.weight"))
+        {
+            format!("{prefix}.mlp")
+        } else {
+            format!("{prefix}.feed_forward")
+        };
 
         Ok(Self {
             gate_proj: load_quantized_linear(weights, &format!("{}.gate_proj", mlp_prefix), args)?,

@@ -37,6 +37,51 @@ fn build_profile_for_llama_style_config() {
     assert!(profile.adjacency.is_empty());
 }
 
+/// Transformers' `Llama4TextConfig` lets `moe_layers` override the step.
+/// The estimator falls back to the step if `moe_layer_mask` rejects a list.
+#[test]
+fn build_profile_prices_llama4_moe_layers_by_list() {
+    let mut config = json!({
+        "model_type": "llama4",
+        "text_config": {
+            "num_hidden_layers": 4,
+            "hidden_size": 512,
+            "intermediate_size": 512,
+            "intermediate_size_mlp": 1024,
+            "num_local_experts": 8,
+            "interleave_moe_layer_step": 2,
+        },
+    });
+    let prices = |config: &Value| build_profile_from_json(config, 4).layer_bytes.unwrap();
+    let stride = prices(&config);
+    let (dense, moe) = (stride[0], stride[1]);
+    assert!(moe > dense);
+    assert_eq!(stride, [dense, moe, dense, moe]);
+    // The wrapper's schedule cannot override the nested Llama4TextConfig.
+    let mut wrapper = config.clone();
+    wrapper["moe_layers"] = json!([]);
+    assert_eq!(prices(&wrapper), stride);
+    wrapper["text_config"]
+        .as_object_mut()
+        .unwrap()
+        .remove("interleave_moe_layer_step");
+    wrapper["interleave_moe_layer_step"] = json!(0);
+    assert_eq!(prices(&wrapper), [moe; 4]);
+    config["text_config"]["moe_layers"] = json!([0, 2]);
+    assert_eq!(prices(&config), [moe, dense, moe, dense]);
+    config["text_config"]["moe_layers"] = json!([]);
+    assert_eq!(prices(&config), [dense; 4]);
+    for invalid in [json!([0, 7]), json!([0, "bad"])] {
+        config["text_config"]["moe_layers"] = invalid;
+        assert_eq!(prices(&config), stride);
+    }
+    config["text_config"]["interleave_moe_layer_step"] = json!(0);
+    config["text_config"]["moe_layers"] = json!([1, 2]);
+    assert_eq!(prices(&config), [dense, moe, moe, dense]);
+    config["text_config"]["moe_layers"] = Value::Null;
+    assert_eq!(prices(&config), [dense; 4]);
+}
+
 #[test]
 fn build_profile_marks_moe_layers_heavier() {
     // Mixtral-style: every layer is MoE. Expect MoE layers to dwarf the

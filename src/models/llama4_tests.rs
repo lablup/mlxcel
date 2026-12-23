@@ -123,7 +123,7 @@ mod snapshot_prompt_cache {
     /// grouping lint that `1335_01` does.
     const SEQ_BASE: u64 = 1_335_000;
 
-    use super::super::{Llama4Cache, Llama4CxxModel, Llama4Wrapper, TextArgs};
+    use super::super::{FeedForward, Llama4Cache, Llama4CxxModel, Llama4Wrapper, MLP, TextArgs};
     use crate::models::pooled_model::Pooled;
     use mlxcel_core::cache::{KVCacheMode, SequenceId};
     use mlxcel_core::generate::{LanguageModel, ModelStateSnapshot};
@@ -163,8 +163,8 @@ mod snapshot_prompt_cache {
         mlxcel_core::from_slice_f32(&vec![1.0_f32; len], shape)
     }
 
-    fn synthetic_args(layers: usize) -> TextArgs {
-        serde_json::from_value(serde_json::json!({
+    fn synthetic_config(layers: usize) -> serde_json::Value {
+        serde_json::json!({
             "model_type": "llama4",
             "hidden_size": HIDDEN,
             "num_hidden_layers": layers,
@@ -177,11 +177,15 @@ mod snapshot_prompt_cache {
             "head_dim": HEAD_DIM,
             "max_position_embeddings": 64,
             "attention_chunk_size": CHUNK,
-            "interleave_moe_layer_step": 1,
             "num_local_experts": EXPERTS,
             "num_experts_per_tok": 1,
-        }))
-        .expect("synthetic Llama 4 config must parse")
+        })
+    }
+
+    fn synthetic_args(layers: usize) -> TextArgs {
+        let mut config = synthetic_config(layers);
+        config["interleave_moe_layer_step"] = serde_json::json!(1);
+        serde_json::from_value(config).expect("synthetic Llama 4 config must parse")
     }
 
     fn synthetic_weights(layers: usize) -> WeightMap {
@@ -253,6 +257,106 @@ mod snapshot_prompt_cache {
             );
         }
         w
+    }
+
+    fn insert_dense_mlp(weights: &mut WeightMap, prefix: &str, width: i32) {
+        for proj in ["gate_proj", "up_proj"] {
+            weights.insert(format!("{prefix}.{proj}.weight"), ones(&[width, HIDDEN]));
+        }
+        weights.insert(format!("{prefix}.down_proj.weight"), ones(&[HIDDEN, width]));
+    }
+
+    // Supply both sets of projections so the selected layer kind depends only
+    // on the deserialized config, even when it disagrees with the stride.
+    fn load_moe_schedule(step: Option<usize>, listed: Option<&[u64]>) -> Result<Vec<bool>, String> {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+        let mut config = synthetic_config(LAYERS);
+        if let Some(step) = step {
+            config["interleave_moe_layer_step"] = serde_json::json!(step);
+        }
+        if let Some(listed) = listed {
+            config["moe_layers"] = serde_json::json!(listed);
+        }
+        let args = serde_json::from_value(config).expect("synthetic Llama 4 config must parse");
+        let mut weights = synthetic_weights(LAYERS);
+        for layer in 0..LAYERS {
+            let prefix = format!("language_model.model.layers.{layer}.feed_forward");
+            insert_dense_mlp(&mut weights, &prefix, INTER);
+        }
+        let model = Llama4CxxModel::from_weights(&weights, &args)?;
+        Ok(model
+            .layers
+            .iter()
+            .map(|layer| matches!(layer.feed_forward, FeedForward::MoE(_)))
+            .collect())
+    }
+
+    /// Transformers' `Llama4TextConfig` and `Llama4TextDecoderLayer` use
+    /// membership in `moe_layers` even when it overrides the entire stride.
+    #[test]
+    fn llama4_moe_layers_override_the_stride() {
+        assert_eq!(
+            load_moe_schedule(Some(1), Some(&[0, 2])).unwrap(),
+            [true, false, true, false]
+        );
+        assert_eq!(
+            load_moe_schedule(Some(1), Some(&[])).unwrap(),
+            [false; LAYERS]
+        );
+    }
+
+    /// vLLM's Llama 4 zero-step convention, shared with OpenXLA through
+    /// `mlxcel_model_spec::llama4::moe_layer_mask`, leaves every layer dense.
+    #[test]
+    fn llama4_zero_step_without_moe_layers_is_dense() {
+        assert_eq!(load_moe_schedule(Some(0), None).unwrap(), [false; LAYERS]);
+    }
+
+    /// Transformers' `Llama4TextConfig` only derives indices from the step
+    /// when there is no explicit `moe_layers` list.
+    #[test]
+    fn llama4_moe_layers_override_a_zero_step() {
+        assert_eq!(
+            load_moe_schedule(Some(0), Some(&[1, 3])).unwrap(),
+            [false, true, false, true]
+        );
+    }
+
+    /// Transformers' `Llama4TextConfig` defaults the interleave step to one.
+    #[test]
+    fn llama4_missing_moe_step_defaults_to_one() {
+        assert_eq!(load_moe_schedule(None, None).unwrap(), [true; LAYERS]);
+        assert_eq!(
+            load_moe_schedule(Some(2), None).unwrap(),
+            [false, true, false, true]
+        );
+    }
+
+    /// As in OpenXLA, `mlxcel_model_spec::llama4::moe_layer_mask` rejects
+    /// indices outside the decoder instead of silently ignoring the list.
+    #[test]
+    fn llama4_rejects_out_of_range_moe_layers() {
+        let err = load_moe_schedule(Some(1), Some(&[7])).unwrap_err();
+        assert!(err.contains("moe_layers") && err.contains('7'), "{err}");
+    }
+
+    /// Transformers' `Llama4TextDecoderLayer` names the dense MLP
+    /// `feed_forward`. Older mlxcel loaders looked under `mlp`.
+    #[test]
+    fn llama4_dense_mlp_prefers_feed_forward_and_accepts_legacy_mlp() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+        let args = synthetic_args(1);
+        let prefix = "language_model.model.layers.0";
+        let mut weights = WeightMap::new();
+        for (name, width) in [("mlp", INTER), ("feed_forward", 2 * INTER)] {
+            insert_dense_mlp(&mut weights, &format!("{prefix}.{name}"), width);
+            let mlp = MLP::from_weights(&weights, &args, prefix).unwrap();
+            assert_eq!(
+                mlxcel_core::array_shape(&mlp.gate_proj.dequantized_weight()),
+                [width, HIDDEN],
+                "expected {name} projections"
+            );
+        }
     }
 
     pub(super) fn build_wrapper() -> Pooled<Llama4Wrapper> {

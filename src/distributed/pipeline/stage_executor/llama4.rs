@@ -25,10 +25,11 @@
 //!   .embed_tokens`, `language_model.model.layers.{i}.*`,
 //!   `language_model.model.norm.weight`, `language_model.lm_head.*`). These
 //!   prefixes are already understood by the partial-loading filter.
-//! - The decoder block mixes dense and MoE MLPs via
-//!   `interleave_moe_layer_step`, plus iGQA with a chunked attention cache
-//!   on every layer but the full-attention ones (by default every fourth). The Llama-4–specific caches belong to the
-//!   full-model `Llama4Wrapper`; in pipeline mode we use the legacy
+//! - The decoder block mixes dense and MoE MLPs according to `moe_layers`
+//!   or, if absent, `interleave_moe_layer_step`. It uses iGQA with a chunked
+//!   attention cache on every layer but the full-attention ones (by default
+//!   every fourth). The Llama-4–specific caches belong to the full-model
+//!   `Llama4Wrapper`. In pipeline mode we use the legacy
 //!   `TransformerBlock::forward(x, cache, mask)` path that takes the shared
 //!   [`KVCache`](mlxcel_core::layers::KVCache). This intentionally trades
 //!   the iGQA optimisation for a transport-compatible cache layout — the

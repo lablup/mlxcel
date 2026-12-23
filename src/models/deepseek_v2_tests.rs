@@ -532,7 +532,10 @@ fn a_bf16_layer_keeps_bf16_over_an_int8_latent() {
 
 /// One dense MLA layer over a 16-token vocabulary.
 fn tiny_harness_model() -> super::DeepSeekV2Model {
-    let mut args = mla_test_args();
+    tiny_dense_model(mla_test_args())
+}
+
+fn tiny_dense_model(mut args: ModelArgs) -> super::DeepSeekV2Model {
     args.vocab_size = 16;
     args.intermediate_size = 64;
     args.n_routed_experts = None;
@@ -567,6 +570,26 @@ fn tiny_harness_model() -> super::DeepSeekV2Model {
         );
     }
     super::DeepSeekV2Model::from_weights(&weights, &args).expect("tiny model loads")
+}
+
+/// `mlx-community/Youtu-LLM-2B-4bit/config.json` labels a dense decoder
+/// `deepseek_v2`. Only a routed block needs to interpret `topk_method`.
+#[test]
+fn deepseek_v2_resolves_routing_only_for_moe_blocks() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut args = mla_test_args();
+    args.topk_method = Some("unknown_router".to_string());
+    tiny_dense_model(args.clone());
+
+    args.n_routed_experts = Some(4);
+    let weights = gate_test_weights(&[0.; 8]);
+    let Err(error) = super::load_moe_block(&weights, &args, MLP_PREFIX) else {
+        panic!("an unknown topk_method must fail on a routed block");
+    };
+    assert!(
+        error.contains("topk_method") && error.contains("unknown_router"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -697,20 +720,14 @@ fn deepseek_v2_last_row_logits_match_the_full_forward() {
     );
 }
 
-/// The gate weights of the shipped `modeling_deepseek.py` (`MoEGate.forward`,
-/// issue #4245): with `norm_topk_prob` the picks are divided by their sum and
-/// `routed_scaling_factor` is not applied; without it, or with one expert per
-/// token, they are scaled only. transformers and mlx-lm always scale.
-#[test]
-fn deepseek_v2_gate_renormalizes_or_scales_the_picks() {
-    let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    let prefix = "model.layers.0.mlp";
+const MLP_PREFIX: &str = "model.layers.0.mlp";
+
+fn gate_test_weights(gate: &[f32; 8]) -> WeightMap {
     let (experts, hidden, inter) = (4, 2, 2);
     let mut weights = WeightMap::new();
-    // Logits 2, 1, 0, -1 for the input `[1, 0]`.
     weights.insert(
-        format!("{prefix}.gate.weight"),
-        mlxcel_core::from_slice_f32(&[2., 0., 1., 0., 0., 0., -1., 0.], &[experts, hidden]),
+        format!("{MLP_PREFIX}.gate.weight"),
+        mlxcel_core::from_slice_f32(gate, &[experts, hidden]),
     );
     for (name, shape) in [
         ("gate_proj", [experts, inter, hidden]),
@@ -718,11 +735,23 @@ fn deepseek_v2_gate_renormalizes_or_scales_the_picks() {
         ("down_proj", [experts, hidden, inter]),
     ] {
         weights.insert(
-            format!("{prefix}.switch_mlp.{name}.weight"),
+            format!("{MLP_PREFIX}.switch_mlp.{name}.weight"),
             mlxcel_core::ones(&shape, mlxcel_core::dtype::FLOAT32),
         );
     }
-    let x = mlxcel_core::from_slice_f32(&[1., 0.], &[1, 1, hidden]);
+    weights
+}
+
+/// The gate weights of the shipped `modeling_deepseek.py` (`MoEGate.forward`,
+/// issue #4245): with `norm_topk_prob` the picks are divided by their sum and
+/// `routed_scaling_factor` is not applied; without it, or with one expert per
+/// token, they are scaled only. transformers and mlx-lm always scale.
+#[test]
+fn deepseek_v2_gate_renormalizes_or_scales_the_picks() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    // Logits 2, 1, 0, -1 for the input `[1, 0]`.
+    let weights = gate_test_weights(&[2., 0., 1., 0., 0., 0., -1., 0.]);
+    let x = mlxcel_core::from_slice_f32(&[1., 0.], &[1, 1, 2]);
     let total = 2f32.exp() + 1f32.exp() + 1.0 + (-1f32).exp();
     let (p0, p1) = (2f32.exp() / total, 1f32.exp() / total);
 
@@ -732,11 +761,11 @@ fn deepseek_v2_gate_renormalizes_or_scales_the_picks() {
         (true, 1, vec![2.5 * p0]),
     ] {
         let mut args = mla_test_args();
-        args.n_routed_experts = Some(experts as usize);
+        args.n_routed_experts = Some(4);
         args.num_experts_per_tok = Some(top_k);
         args.routed_scaling_factor = 2.5;
         args.norm_topk_prob = norm_topk_prob;
-        let block = super::load_moe_block(&weights, &args, prefix).expect("MoE block loads");
+        let block = super::load_moe_block(&weights, &args, MLP_PREFIX).expect("MoE block loads");
         let (_, scores) = block.gate.forward(&x);
         let mut got = to_vec_f32(&scores);
         got.sort_by(f32::total_cmp);
@@ -747,6 +776,97 @@ fn deepseek_v2_gate_renormalizes_or_scales_the_picks() {
                 "norm_topk_prob={norm_topk_prob} top_k={top_k}: {got:?} != {want:?}"
             );
         }
+    }
+}
+
+/// `MoEGate.forward` in deepseek-ai/DeepSeek-V2's `modeling_deepseek.py`
+/// ranks groups by their maximum softmax score. For [2, -1, 1.7, 1.6] this
+/// picks {0, 1}, global top-k picks {0, 2}, and V3's top-two sum picks {2, 3}.
+#[test]
+fn deepseek_v2_gate_group_limited_greedy_uses_the_max_per_token() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args: ModelArgs = serde_json::from_str(
+        r#"{"hidden_size": 2, "n_routed_experts": 4, "num_experts_per_tok": 2,
+            "topk_method": "group_limited_greedy", "n_group": 2, "topk_group": 1,
+            "norm_topk_prob": false, "routed_scaling_factor": 2.5}"#,
+    )
+    .unwrap();
+    // The second input swaps the two groups so a broadcast mask cannot pass.
+    let weights = gate_test_weights(&[2., 1.7, -1., 1.6, 1.7, 2., 1.6, -1.]);
+    let block = super::load_moe_block(&weights, &args, MLP_PREFIX).expect("MoE block loads");
+    let total = 2f32.exp() + (-1f32).exp() + 1.7f32.exp() + 1.6f32.exp();
+    let want = [2.5 * 2f32.exp() / total, 2.5 * (-1f32).exp() / total];
+    for shape in [&[2, 2][..], &[1, 2, 2][..]] {
+        let x = mlxcel_core::from_slice_f32(&[1., 0., 0., 1.], shape);
+        let (indices, scores) = block.gate.forward(&x);
+        assert_eq!(mlxcel_core::array_shape(&indices), shape);
+        assert_eq!(mlxcel_core::array_shape(&scores), shape);
+        let mut picks: Vec<_> = to_vec_f32(&indices)
+            .into_iter()
+            .zip(to_vec_f32(&scores))
+            .collect();
+        for (token, row) in picks.chunks_exact_mut(2).enumerate() {
+            row.sort_by(|a, b| a.0.total_cmp(&b.0));
+            assert_eq!(
+                [row[0].0, row[1].0],
+                [(2 * token) as f32, (2 * token + 1) as f32]
+            );
+            for ((_, score), expected) in row.iter().zip(want) {
+                assert!((score - expected).abs() < 1e-5, "{row:?} != {want:?}");
+            }
+        }
+    }
+}
+
+/// The default follows `deepseek-ai/DeepSeek-V2-Lite/config.json`.
+/// `deepseek-ai/deepseek-vl2/config.json` declares a sigmoid `noaux_tc`
+/// language router, which keeps its existing MLX softmax fallback.
+#[test]
+fn deepseek_v2_gate_defaults_and_vl2_keep_global_top_k() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let weights = gate_test_weights(&[2., 0., -1., 0., 1.7, 0., 1.6, 0.]);
+    let x = mlxcel_core::from_slice_f32(&[1., 0.], &[1, 2]);
+    for config in [
+        r#"{}"#,
+        r#"{"topk_method":null,"n_group":2,"topk_group":1}"#,
+        r#"{"topk_method":"group_limited_greedy","n_group":null,"topk_group":null}"#,
+        r#"{"topk_method":"group_limited_greedy","n_group":2,"topk_group":2}"#,
+        r#"{"topk_method":"noaux_tc","scoring_func":"sigmoid","n_group":1,"topk_group":1}"#,
+    ] {
+        let mut args: ModelArgs = serde_json::from_str(config).unwrap();
+        args.n_routed_experts = Some(4);
+        args.num_experts_per_tok = Some(2);
+        let block = super::load_moe_block(&weights, &args, MLP_PREFIX).expect("MoE block loads");
+        let (indices, _) = block.gate.forward(&x);
+        let mut picked = to_vec_f32(&indices);
+        picked.sort_by(f32::total_cmp);
+        assert_eq!(picked, [0., 2.], "{config}");
+    }
+}
+
+/// DeepSeek-V2's `modeling_deepseek.py` defines one gate row per routed
+/// expert and selects `num_experts_per_tok` from the groups that survive.
+#[test]
+fn deepseek_v2_gate_rejects_invalid_counts_at_load() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let weights = gate_test_weights(&[0.; 8]);
+    let mut args = mla_test_args();
+    args.topk_method = Some("group_limited_greedy".to_string());
+    args.n_group = Some(2);
+    for (experts, keep, top_k, field) in [
+        (4, 0, 2, "topk_group"),
+        (4, 1, 0, "num_experts_per_tok"),
+        (4, 1, 3, "num_experts_per_tok"),
+        (4, 2, 5, "num_experts_per_tok"),
+        (6, 1, 2, "gate.weight"),
+    ] {
+        args.n_routed_experts = Some(experts);
+        args.topk_group = Some(keep);
+        args.num_experts_per_tok = Some(top_k);
+        let Err(error) = super::load_moe_block(&weights, &args, MLP_PREFIX) else {
+            panic!("accepted invalid {field}");
+        };
+        assert!(error.contains(field), "{field}: {error}");
     }
 }
 
