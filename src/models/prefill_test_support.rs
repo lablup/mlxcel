@@ -16,9 +16,14 @@
 //! what each prefill forward was given, and a client that leaves while one
 //! runs (issues #4308 and #4354).
 //!
-//! Every speculative forward that is not a verify block calls
-//! [`record_prefill_forward`]. The record is per thread, so tests that run
-//! in parallel do not see each other's forwards.
+//! Muse Glimmer, Qwen3, Llama, Raon-1 mini and Inkling 2 call
+//! [`record_prefill_forward`] in every speculative forward that is not a
+//! verify block, and Qwen4 for every piece of its prefill. The other targets
+//! record nothing, so an empty record says nothing about them.
+//!
+//! The record is per thread and grows until it is taken: call
+//! [`take_prefill_forwards`] before [`cancel_during_prefill_forward`], which
+//! counts from its start.
 
 use std::cell::RefCell;
 use std::sync::Arc;
