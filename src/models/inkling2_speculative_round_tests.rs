@@ -201,7 +201,13 @@ fn classic_steps_keep_the_text_and_feed_the_drafter_every_row() {
     let reference = greedy_reference(&model, &prompt, n + BLOCK);
     let (tokens, run) = burst(&model, &prompt, &reference, n, true);
     assert_eq!(tokens, reference[..tokens.len()]);
-    assert!(run.classic_steps >= 1, "widths {:?}", run.widths);
+    if mlxcel_core::row_invariant::available() && crate::models::inkling2::kernels::enabled() {
+        assert!(run.classic_steps >= 1, "widths {:?}", run.widths);
+    } else {
+        // Off Metal the opt-in is refused and no round runs undrafted
+        // (issue #4205).
+        assert_eq!(run.classic_steps, 0, "widths {:?}", run.widths);
+    }
     assert_eq!(
         run.classic_steps,
         run.widths.iter().filter(|&&w| w == 1).count()
