@@ -2987,20 +2987,28 @@ impl PagedBlockPool {
         if let Some(&row) = self.block_rows[layer_idx].get(&block_id) {
             return Ok(row);
         }
-        let row = match self.free_rows[layer_idx].pop() {
-            Some(row) => row,
+        let (row, minted_row) = match self.free_rows[layer_idx].pop() {
+            Some(row) => (row, false),
             None => {
                 let row = self.next_row[layer_idx];
                 self.next_row[layer_idx] += 1;
-                row
+                (row, true)
             }
         };
         if row
             >= self.pool_meta[layer_idx]
                 .map(|m| m.capacity_blocks)
                 .unwrap_or(0)
+            && let Err(err) = self.ensure_layer_capacity(layer_idx, row + 1)
         {
-            self.ensure_layer_capacity(layer_idx, row + 1)?;
+            // Give the row back so a later attempt (after the scheduler
+            // reclaimed blocks) lands on the same row (issue #4314).
+            if minted_row {
+                self.next_row[layer_idx] -= 1;
+            } else {
+                self.free_rows[layer_idx].push(row);
+            }
+            return Err(err);
         }
         self.block_rows[layer_idx].insert(block_id, row);
         // A block that previously had no row now has one, so any cached CSR
@@ -3011,6 +3019,10 @@ impl PagedBlockPool {
 
     /// Ensure the layer can hold at least `min_capacity` rows by APPENDING
     /// fresh [`POOL_SLAB_BLOCKS`]-row slabs (#235).
+    ///
+    /// On planned slabs ([`Self::set_layer_slab_blocks`]) with a block budget,
+    /// an append that would take the slab rows of all layers past the budget
+    /// is refused with a `block budget exhausted` error (issue #4314).
     ///
     /// Existing slabs are never reallocated or copied, so growth costs only
     /// the new slabs' allocation: no transient old+new pair (the #224
@@ -3031,6 +3043,32 @@ impl PagedBlockPool {
         let target_slabs = min_capacity.div_ceil(per_slab);
         let block_size = self.layout.block_size as i32;
         let shape = [per_slab as i32, block_size, meta.n_kv_heads, meta.head_dim];
+        if self.planned_slabs
+            && let Some(max) = self.block_budget
+        {
+            // The planned slabs are the KV memory the startup plan budgeted
+            // (issue #3664), so a miss must not grow the pool past the block
+            // budget the scheduler admits against: one appended slab is a
+            // whole planned slab, hundreds of MiB per layer on a large model
+            // (issue #4314). Every slab row can hold one block, so the rows
+            // allocated across all layers are held to the same budget. The
+            // error carries the message of a refused mint, which the
+            // scheduler already handles.
+            let allocated_rows: usize = self
+                .pool_meta
+                .iter()
+                .flatten()
+                .map(|m| m.capacity_blocks)
+                .sum();
+            let added_rows = (target_slabs - self.pool_k[layer_idx].len()) * per_slab;
+            if allocated_rows + added_rows > max {
+                return Err(format!(
+                    "PagedBlockPool: block budget exhausted (layer {layer_idx} outgrew its \
+                     planned {per_slab}-block slab; appending {added_rows} rows to the \
+                     {allocated_rows} allocated would pass the {max}-block budget)"
+                ));
+            }
+        }
         if self.planned_slabs && !self.slab_miss_logged[layer_idx] {
             // The startup plan sized this layer's slab for the configured
             // batch and context (issue #3664); outgrowing it means the plan
