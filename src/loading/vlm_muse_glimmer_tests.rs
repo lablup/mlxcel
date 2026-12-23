@@ -71,7 +71,9 @@ fn tiny_config() -> MuseGlimmerConfig {
             head_dim: 8,
             rms_norm_eps: 1e-6,
             post_norm_eps: 1e-8,
-            vocab_size: 16,
+            // The released size: the runtime embeds the control ids it inserts
+            // (200080 to 200092) before media features replace their slots.
+            vocab_size: 202_048,
             tie_word_embeddings: false,
             layer_types: Vec::new(),
             sliding_window: 8,
@@ -218,6 +220,19 @@ fn with_temp_muse_config_dir(test: impl FnOnce(&Path)) {
     }
 }
 
+/// Every id of an expanded prompt must have an embedding row. The CUDA `gather`
+/// kernel has no bounds check, so an id past the table aborts the process when
+/// the embeddings are evaluated; call this before evaluating them.
+fn assert_ids_in_vocab(ids: &[i32]) {
+    let vocab = tiny_config().text_config.vocab_size;
+    for &id in ids {
+        assert!(
+            usize::try_from(id).is_ok_and(|id| id < vocab),
+            "token id {id} is outside the fixture's embedding table of {vocab} rows"
+        );
+    }
+}
+
 fn to_vec_f32(a: &mlxcel_core::MlxArray) -> Vec<f32> {
     let f = mlxcel_core::astype(a, mlxcel_core::dtype::FLOAT32);
     mlxcel_core::eval(&f);
@@ -335,6 +350,7 @@ fn muse_glimmer_text_only_request_bypasses_vision_cleanly() {
 
 #[test]
 fn muse_glimmer_image_request_expands_and_scatters_shared_runtime_embeddings() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let loaded = LoadedModel::MuseGlimmerVLM(tiny_vlm_model(vec![7, 8]));
     let mut prompt_tokens = vec![1, DEFAULT_IMAGE_PLACEHOLDER_TOKEN_ID, 2];
     let prepared = match crate::vlm_runtime::prepare_vlm_embeddings(
@@ -359,6 +375,10 @@ fn muse_glimmer_image_request_expands_and_scatters_shared_runtime_embeddings() {
             2,
         ]
     );
+    assert_ids_in_vocab(&prompt_tokens);
+    let rows = to_vec_f32(&prepared.embeddings.inputs_embeds);
+    assert_eq!(rows.len(), prompt_tokens.len() * 8);
+    assert!(rows.iter().all(|value| value.is_finite()));
     assert_muse_summary(prepared, 1, 1, 5);
 }
 
@@ -501,9 +521,10 @@ fn muse_quantization_contract_accepts_text_sidecars_and_rejects_unsafe_layouts()
         group_size: 64,
         bits: 4,
     });
+    let vocab = config.text_config.vocab_size as i32;
     let mut weights = tiny_weights(&config);
-    put(&mut weights, "lm_head.scales", &[16, 1], 0.1);
-    put(&mut weights, "lm_head.biases", &[16, 1], 0.0);
+    put(&mut weights, "lm_head.scales", &[vocab, 1], 0.1);
+    put(&mut weights, "lm_head.biases", &[vocab, 1], 0.0);
     put(
         &mut weights,
         "model.vision_adapter.fc1.scales",
@@ -677,15 +698,16 @@ fn muse_affine_quantization_rejects_missing_biases_and_global_scale() {
         group_size: 64,
         bits: 4,
     });
+    let vocab = config.text_config.vocab_size as i32;
     let mut weights = tiny_weights(&config);
-    put(&mut weights, "lm_head.scales", &[16, 1], 0.1);
+    put(&mut weights, "lm_head.scales", &[vocab, 1], 0.1);
 
     let err = ensure_supported_muse_weight_map(&weights, &config)
         .map(|_| "unexpected success".to_string())
         .unwrap_or_else(|err| err.to_string());
     assert!(err.contains("no matching lm_head.biases"));
 
-    put(&mut weights, "lm_head.biases", &[16, 1], 0.0);
+    put(&mut weights, "lm_head.biases", &[vocab, 1], 0.0);
     put(&mut weights, "lm_head.global_scale", &[1], 1.0);
     let err = ensure_supported_muse_weight_map(&weights, &config)
         .map(|_| "unexpected success".to_string())
@@ -840,6 +862,7 @@ fn muse_glimmer_video_markers_expand_to_timestamped_pair_blocks() {
         mlxcel_core::array_shape(&embeddings.inputs_embeds),
         vec![1, prompt.len() as i32, 8]
     );
+    assert_ids_in_vocab(&prompt);
     // Each slot holds its own media's features, in prompt order.
     let rows = to_vec_f32(&embeddings.inputs_embeds);
     let row = |at: usize| rows[at * 8..(at + 1) * 8].to_vec();
