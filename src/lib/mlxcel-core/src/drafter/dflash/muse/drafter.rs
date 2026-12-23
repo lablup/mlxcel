@@ -355,6 +355,15 @@ impl Drafter for MuseAssistantDrafter {
             .and_then(|cache| usize::try_from(cache.window()).ok())
     }
 
+    /// Every layer's context window counts the prompt rows the target left
+    /// out, so the rows that follow keep their absolute positions.
+    fn skip_context(&mut self, positions: usize) {
+        let positions = i32::try_from(positions).unwrap_or(i32::MAX);
+        for cache in &mut self.caches {
+            cache.skip(positions);
+        }
+    }
+
     fn begin_rows(&mut self, rows: usize) {
         self.row_caches = (0..rows).map(|_| self.model.make_caches()).collect();
     }

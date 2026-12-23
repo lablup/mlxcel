@@ -53,12 +53,17 @@ mod speculative;
 pub(crate) use speculative::probed_verify_widths;
 pub use speculative::{VerifyOutput, speculative_buffer_size};
 
+/// The burst's prompt prefill over classic decode's pieces (issue #4308).
+#[path = "muse_glimmer_prefill.rs"]
+mod prefill;
+#[cfg(test)]
+pub(crate) use prefill::{cancel_during_prefill_forward, take_prefill_forwards};
+
 /// Window (B > 1) DFlash target hooks (issue #4260): one forward over rows
 /// with separate caches, and its per-row exactness probe. A child module for
 /// the same reason as `speculative`.
 #[path = "muse_glimmer_batched_speculative.rs"]
 mod batched_speculative;
-pub(crate) use batched_speculative::owned_copy;
 pub use batched_speculative::{batched_dflash_enabled, batched_verify_widths};
 
 pub struct MuseGlimmerTextModel {
