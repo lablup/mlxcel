@@ -1814,10 +1814,11 @@ const AGGRESSIVE_FUSION_FLAG: &str = "--iree-dispatch-creation-enable-aggressive
 /// unreduced result (`main_dispatch_10_reduction_2048_f32` on gemma-3n-e2b),
 /// and the CUDA `VectorDistribute` pipeline cannot distribute that extra store,
 /// so iree-compile fails with `'func.func' op failed to distribute` (IREE
-/// 3.12.0rc20260721; local-task compiles it). The flag was only ever measured
-/// on the Dense graph, so the exemption covers the Gemma3n family on every
-/// device. Revisit it on an IREE upgrade by compiling the Gemma3n decode with
-/// the flag (`decode_flags_tests::gemma3n_cuda_decode_compiles`).
+/// 3.12.0rc20260721, and still 3.14.0 in issue #4255; local-task compiles it).
+/// The flag was only ever measured on the Dense graph, so the exemption covers
+/// the Gemma3n family on every device. Revisit it on an IREE upgrade by
+/// compiling the Gemma3n decode with the flag
+/// (`decode_flags_tests::gemma3n_cuda_decode_compiles`).
 ///
 /// issue #3349: a softmax-routed MoE decode stays on the defaults too. Its
 /// router feeds the softmax probabilities to the tuple-reduction top-k
@@ -1839,7 +1840,8 @@ const AGGRESSIVE_FUSION_FLAG: &str = "--iree-dispatch-creation-enable-aggressive
 /// single-row decode compiles in 2 s at top-k 8 and keeps the flag. The rule
 /// reads only top-k, so it also moves GLM-4.5 (top-8) and Kimi-Linear (top-8
 /// sigmoid) ragged decodes to the defaults; Nemotron-H and dots.llm1 (top-6)
-/// keep the flag.
+/// keep the flag. Issue #4255 gave the full GLM-4.5-Air graph 600 s with the
+/// flag at batch 4 and 8 and neither finished, so the rule stays.
 ///
 /// issue #4234: a decode with per-layer input embeddings (Gemma 4 E2B / E4B)
 /// stays on the defaults, for the reason Gemma3n does. The scaled input
