@@ -329,6 +329,7 @@ pub(super) fn run_row_window(
                 prefill_boundary: PrefillSplits::NONE,
                 context_bound,
                 prefill_boundaries: Vec::new(),
+                prefill_capture: None,
             };
             if let Err(err) = seq.state.transition_to(SequenceState::Prefilling) {
                 finished.push(failed_row(&seq));
