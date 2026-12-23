@@ -1504,10 +1504,8 @@ fn run_startup_memory_plan(
     let Some(geometry) = geometry.filter(|g| g.len() == model.num_layers()) else {
         return Ok(None);
     };
-    if !matches!(
-        sched_config.kv_cache_budget,
-        Some(crate::memory_estimate::PagedBudgetDirective::Auto)
-    ) || matches!(
+    if memory_plan::startup_plan_kv_cap(sched_config.kv_cache_budget).is_none()
+        || matches!(
         sched_config.decode_storage_backend,
         crate::server::DecodeStorageBackend::Dense
     ) || std::env::var_os(crate::memory_estimate::PAGED_SLAB_BLOCKS_ENV).is_some()

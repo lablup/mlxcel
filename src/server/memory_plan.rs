@@ -44,6 +44,8 @@ use std::sync::OnceLock;
 use mlxcel_core::generate::LanguageModel;
 use mlxcel_core::hardware::GpuBackendKind;
 
+use crate::memory_estimate::PagedBudgetDirective;
+
 /// Environment spelling of `--gpu-memory-utilization`.
 pub const GPU_MEMORY_UTILIZATION_ENV: &str = "MLXCEL_GPU_MEMORY_UTILIZATION";
 
@@ -155,6 +157,10 @@ pub struct MemoryPlanInputs {
     /// Bytes the per-layer slabs need for `--parallel` sequences at the
     /// per-slot context.
     pub kv_need_bytes: u64,
+    /// Cap on the KV budget from an explicit `--kv-cache-budget BYTES`, as
+    /// [`explicit_kv_budget_cap_bytes`] converts it; `None` under `auto`
+    /// (issue #4313).
+    pub kv_budget_cap_bytes: Option<u64>,
 }
 
 impl MemoryPlanInputs {
@@ -201,6 +207,31 @@ impl MemoryPlan {
 
 fn gib(bytes: u64) -> f64 {
     bytes as f64 / GIB as f64
+}
+
+/// Whether the startup plan runs for this `--kv-cache-budget` directive, and
+/// the explicit byte cap it then applies: `None` when the plan does not run,
+/// `Some(None)` for `auto` (issue #4313).
+#[must_use]
+pub fn startup_plan_kv_cap(directive: Option<PagedBudgetDirective>) -> Option<Option<u64>> {
+    match directive {
+        Some(PagedBudgetDirective::Auto) => Some(None),
+        _ => None,
+    }
+}
+
+/// The KV budget cap an explicit `--kv-cache-budget BYTES` sets on the plan.
+///
+/// Without the plan, `BYTES` less the v2 workspace reserve is the paged pool
+/// (`resolve_worker_paged_block_budget`); the plan's KV budget also covers the
+/// sliding layers kept outside the pool. Capping it at `BYTES - workspace +
+/// dense` therefore gives the pool the size the same flag gave it without the
+/// plan, whenever the plan has that much room (issue #4313).
+#[must_use]
+pub fn explicit_kv_budget_cap_bytes(bytes: u64, workspace_bytes: u64, dense_kv_bytes: u64) -> u64 {
+    bytes
+        .saturating_sub(workspace_bytes)
+        .saturating_add(dense_kv_bytes)
 }
 
 /// Compute the plan, or the startup error when the KV slabs do not fit.
@@ -400,6 +431,7 @@ pub(crate) fn plan_worker_memory<M: LanguageModel + ?Sized>(
         workspace_bytes,
         cache_limit_bytes,
         kv_need_bytes,
+        kv_budget_cap_bytes: None,
     })?;
     plan.dense_kv_bytes = dense_bytes;
     if cache_override.is_none() {
