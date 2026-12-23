@@ -331,6 +331,20 @@ impl TextConfig {
         Ok(())
     }
 
+    /// Refuse a `layer_types` list that does not name every layer, by the rule
+    /// the OpenXLA reader applies
+    /// ([`mlxcel_model_spec::kv_sharing::check_layer_types_len`]).
+    ///
+    /// Used by: [`ModelArgs::validate_text_config`] and DiffusionGemma
+    /// (`diffusion_gemma::ModelArgs::text_args`).
+    pub(crate) fn check_layer_count(&self) -> Result<(), String> {
+        mlxcel_model_spec::kv_sharing::check_layer_types_len(
+            "Gemma 4",
+            self.layer_types.len(),
+            self.num_hidden_layers,
+        )
+    }
+
     /// Restate `per_layer_config` as one entry per full-attention layer
     /// carrying the current `global_head_dim` / `num_global_key_value_heads`.
     /// A config without the block is left alone.
@@ -567,6 +581,7 @@ impl ModelArgs {
     /// Check what [`Self::text_args`] would panic on: a `text_config` that
     /// does not parse, or a `per_layer_config` this model cannot represent
     /// (the upstream message, see [`TextConfig::apply_per_layer_config`]).
+    /// Also refuses a `layer_types` list that does not name every layer.
     ///
     /// Used by: `Gemma4Model::load`, `Gemma4Model::from_weights`,
     /// `Gemma4StageModel::from_filtered_weights`, the Gemma 4 VLM and
@@ -575,6 +590,7 @@ impl ModelArgs {
     pub fn validate_text_config(&self) -> Result<(), String> {
         let mut config: TextConfig = serde_json::from_value(self.text_config.clone())
             .map_err(|e| format!("Failed to parse text_config: {e}"))?;
+        config.check_layer_count()?;
         config.apply_per_layer_config()?;
         // The MoE block's required fields (#4233), from the spec copy the
         // OpenXLA reader uses too.

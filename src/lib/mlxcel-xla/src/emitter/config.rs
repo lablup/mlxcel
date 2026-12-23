@@ -1116,8 +1116,9 @@ pub struct Config {
     /// The RG-LRU mixer parameters of a RecurrentGemma config (issue #3356);
     /// `None` for every other family.
     pub rglru: Option<super::recurrent_gemma_config::RgLruConfig>,
-    /// The per-layer attention table of a family whose layers differ in head
-    /// size, KV-head count, value projection or RoPE table (Gemma 4, #4199).
+    /// The per-layer attention table of a family whose layers differ in shape
+    /// (Gemma 4, #4199) or in schedule (Llama 4, and gpt-oss when its
+    /// `layer_types` do not alternate).
     /// `None` for every uniform family, whose rows
     /// [`Config::layer_attn`] builds from the global fields above, so their
     /// graphs are byte-identical. Read through [`Config::layer_attn`].
@@ -1709,7 +1710,8 @@ impl Config {
         let mut attn_sinks = false;
         let mut mla: Option<MlaConfig> = None;
         // The per-layer attention table and block extras of a heterogeneous
-        // family (Gemma 4, #4199); set only through a dense family row.
+        // family (Gemma 4, #4199), set through its dense family row. gpt-oss
+        // stores a table for a schedule that does not alternate.
         let mut layer_attn_table = None;
         let mut value_norm = false;
         let mut layer_scalar = false;
@@ -2095,8 +2097,15 @@ impl Config {
                 attn_o_bias = ab;
                 attn_sinks = true;
                 tie_default = false;
-                (sliding_window, sliding_pattern) =
-                    super::moe_families::gpt_oss_attention_schedule(v, n_layers)?;
+                let schedule = super::moe_families::gpt_oss_attention_schedule(
+                    v,
+                    n_layers,
+                    u("num_key_value_heads")?,
+                    head_dim,
+                )?;
+                sliding_window = schedule.sliding_window;
+                sliding_pattern = schedule.sliding_pattern;
+                layer_attn_table = schedule.table;
             }
             other => {
                 // The table families are listed from the table itself, so a

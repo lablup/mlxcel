@@ -26,6 +26,31 @@
 //! The MLX `SwitchLinear` loader stacks them at load; the OpenXLA loader
 //! synthesizes the stacked tensor at upload. Both name the sources with the
 //! rules here. `part` is `weight`, `scales`, or `biases`.
+//!
+//! Some families' conversions keep the stacked bank under another stem;
+//! [`stacked_bank_stem`] names it per family.
+
+/// The stem mlx-lm gives a stacked expert bank under the layer's MoE prefix.
+pub const SWITCH_MLP_BANK: &str = "switch_mlp";
+
+/// The stem of the conversions that keep the stacked bank under the original
+/// module name.
+pub const EXPERTS_BANK: &str = "experts";
+
+/// The stacked expert bank stem of a `config.json` `model_type`: `experts` for
+/// dots.llm1, gpt-oss and Llama 4, `switch_mlp` for every other family. Gemma
+/// 4 nests its bank deeper ([`crate::gemma4_moe::EXPERT_BANK`]) and does not
+/// use this rule.
+///
+/// Used by: the `mlxcel-xla` DeepSeek-style MoE reader and the MLX dots.llm1
+/// model (`src/models/dots1.rs`).
+#[must_use]
+pub fn stacked_bank_stem(model_type: &str) -> &'static str {
+    match model_type {
+        "dots1" | "gpt_oss" | "llama4" | "llama4_text" => EXPERTS_BANK,
+        _ => SWITCH_MLP_BANK,
+    }
+}
 
 /// Mixtral's per-expert leaf names for the stacked `[gate, up, down]`
 /// projections.
@@ -122,6 +147,18 @@ mod tests {
     fn has(names: Vec<String>) -> impl Fn(&str) -> bool {
         let set: HashSet<String> = names.into_iter().collect();
         move |name| set.contains(name)
+    }
+
+    #[test]
+    fn the_bank_stem_follows_the_family() {
+        assert_eq!(stacked_bank_stem("dots1"), "experts");
+        assert_eq!(stacked_bank_stem("glm4_moe"), "switch_mlp");
+        assert_eq!(stacked_bank_stem("gpt_oss"), crate::gpt_oss::EXPERTS);
+        assert_eq!(stacked_bank_stem("llama4"), crate::llama4::EXPERTS);
+        assert_eq!(
+            stacked_bank_stem("granitemoe"),
+            crate::fused_gate_up::GRANITEMOE_SWITCH_MLP
+        );
     }
 
     #[test]

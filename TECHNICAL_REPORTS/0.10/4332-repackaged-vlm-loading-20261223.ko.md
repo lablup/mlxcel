@@ -55,7 +55,7 @@ GB10, OpenXLA CUDA에서 확인했다.
 
 ## 5. 주의 사항과 후속 작업
 
-- **Qwen3-VL 8B가 원래 크기의 테스트 이미지를 잘못 읽는 것은 MLX 백엔드가 아니라 모델 자체의 동작이다.** `qwen3-vl-8b-4bit`로 생성한 테스트 이미지 5장을 MLX는 모두 틀렸고, OpenXLA는 입력한 2장을 모두 맞혔다. 원본 weight를 HF transformers로 실행해도 같은 원래 크기 이미지 5장을 모두 틀린다. OpenXLA가 이 이미지들을 줄이는 크기인 352x352로 입력하면 MLX도 글자를 읽는다. 이와 별개로 30B-A3B MoE 모델의 MLX 이미지 경로에 있는 결함은 #4334에서 추적한다.
+- **Qwen3-VL 8B가 원래 크기의 테스트 이미지를 잘못 읽는 것은 MLX 백엔드가 아니라 모델 자체의 동작이다.** `qwen3-vl-8b-4bit`로 생성한 테스트 이미지 5장을 MLX는 모두 틀렸고, OpenXLA는 입력한 2장을 모두 맞혔다. 원본 weight를 HF transformers로 실행해도 같은 원래 크기 이미지 5장을 모두 틀린다. OpenXLA가 이 이미지들을 줄이는 크기인 352x352로 입력하면 MLX도 글자를 읽는다. 30B-A3B도 마찬가지다. 원본 weight를 HF로 실행하면 실패하는 800x800 이미지에서 MLX와 같은 틀린 토큰으로 시작하며, 글이 많은 일반 문서는 MLX도 정확히 읽는다(모델 자체의 동작으로 보고 #4334를 닫음).
 - 두 가지 bit 폭이나 group 크기를 섞은 Qwen vision tower는 여전히 거부하며, 이제 해당 tensor 이름을 알려준다.
 - Phi-4 shard 두 곳에 저장된 audio tensor는 거부한다. 이전에는 index가 하나를 골랐다.
 - `llava-1.5-7b-4bit`는 올바르게 답하지만, center-crop 전처리가 IREE 경로에 없어 vision tower가 host에서 실행된다.

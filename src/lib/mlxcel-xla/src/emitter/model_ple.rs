@@ -159,8 +159,8 @@ impl PleOps for DenseOps<'_> {
         let (c, k) = (self.c, self.k);
         let weight = norm_w(b, weight, c, k, c.hidden);
         match x.ty.shape.as_slice() {
-            [_] => normalize(b, c, k, x, &weight, None, c.hidden),
-            shape => normalize_seq(b, c, k, x, &weight, None, shape[0], c.hidden),
+            [_] => normalize(b, c, k, x, Some(&weight), None, c.hidden),
+            shape => normalize_seq(b, c, k, x, Some(&weight), None, shape[0], c.hidden),
         }
     }
 }

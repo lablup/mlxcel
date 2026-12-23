@@ -19,6 +19,7 @@
 use super::builder::{Builder, Ty, Val};
 use super::config::{Config, ExpertAct, MoeScoring, RopeScaling};
 use super::hlo_eval_tests::{Eval, Tensor};
+use super::layer_attn::AttnKind;
 use super::model::{
     ScoreLayoutForTests, attention_probs_for_tests, attn_softmax, consts_for_tests,
 };
@@ -116,13 +117,6 @@ fn gpt_oss_refuses_what_the_primitives_do_not_compute() {
     };
     let cases = [
         (
-            with(
-                "layer_types",
-                json!(["full_attention", "sliding_attention"]),
-            ),
-            "per-layer attention table",
-        ),
-        (
             with("layer_types", json!(["sliding_attention"])),
             "1 entries for 2 layers",
         ),
@@ -143,6 +137,49 @@ fn gpt_oss_refuses_what_the_primitives_do_not_compute() {
     // The superseded uniform batched decode keeps its own attention.
     let err = emit_decode_batched(&tiny(), 2, false).unwrap_err();
     assert!(err.contains("attention sinks"), "{err}");
+}
+
+/// A schedule that does not alternate is stored as a per-layer table. Its rows
+/// emit exactly the graph the period-2 schedule emits when the kinds agree, so
+/// the table changes only which layers are windowed.
+#[test]
+fn gpt_oss_reads_any_layer_types_schedule_into_the_table() {
+    assert!(tiny().layer_attn_table.is_none(), "the released schedule");
+    let json = TINY
+        .replace("\"num_hidden_layers\": 2", "\"num_hidden_layers\": 3")
+        .replace(
+            "[\"sliding_attention\", \"full_attention\"]",
+            "[\"full_attention\", \"sliding_attention\", \"sliding_attention\"]",
+        );
+    let c = Config::from_json_str(&json).unwrap_or_else(|e| panic!("parses: {e}"));
+    assert_eq!(c.sliding_window, Some(4));
+    let table = c.layer_attn_table.as_ref().expect("a stored table");
+    let kinds: Vec<_> = table.iter().map(|row| (row.kind, row.window)).collect();
+    assert_eq!(
+        kinds,
+        [
+            (AttnKind::Full, None),
+            (AttnKind::Sliding, Some(4)),
+            (AttnKind::Sliding, Some(4)),
+        ]
+    );
+    assert!(!c.table_flattens_cache(), "the cache keeps its row");
+
+    // The same rows as a table and as the period-2 pattern: equal graphs.
+    let pattern = tiny();
+    let mut stored = pattern.clone();
+    stored.layer_attn_table = Some(pattern.attn_table());
+    stored.validate_layer_attn().expect("a valid table");
+    assert_eq!(emit_prefill(&stored, false), emit_prefill(&pattern, false));
+    assert_eq!(emit_decode(&stored, false), emit_decode(&pattern, false));
+    assert_eq!(
+        emit_decode_ragged(&stored, 2, false).unwrap(),
+        emit_decode_ragged(&pattern, 2, false).unwrap()
+    );
+    // Swapping the kinds changes the graph.
+    let table = stored.layer_attn_table.as_mut().expect("stored above");
+    table.swap(0, 1);
+    assert_ne!(emit_prefill(&stored, false), emit_prefill(&pattern, false));
 }
 
 #[test]
