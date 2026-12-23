@@ -1,11 +1,8 @@
 # 기술 보고서: PR #2256 - 엔진 B=1 클라이언트에서 penalty와 DRY 요청 pipelining
 
 **작성일**: 2026-10-10
-
 **상태**: GB10에서 구현하고 검증했으며 머지 대기 중이다.
-
 **언어**: Rust, Markdown(ADR, CHANGELOG)
-
 **위험도**: 중간. history penalty, DRY, mirostat, adaptive-p, extended chain을 쓰는 `mlxcel generate` 요청이 모두 동기 루프에서 새 pipelined 루프로 옮겨 간다. 단위 테스트와 여섯 모델 계열의 실제 체크포인트에서 출력이 동기 루프와 토큰 단위로 같고, `MLXCEL_FORCE_SYNC=1`은 여전히 이전 루프를 고른다. 처리량은 #2255와 함께 실행 마지막에 측정한다.
 
 ## 요약

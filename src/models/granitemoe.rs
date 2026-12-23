@@ -61,7 +61,9 @@ use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::utils::slice_axis;
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
-use mlxcel_model_spec::fused_gate_up::{GRANITEMOE_DOWN, GRANITEMOE_GATE_UP, split_fused_gate_up};
+use mlxcel_model_spec::fused_gate_up::{
+    GRANITEMOE_DOWN, GRANITEMOE_GATE_UP, GraniteMoeBank, granitemoe_bank, split_fused_gate_up,
+};
 use serde::Deserialize;
 use std::path::Path;
 
@@ -411,7 +413,10 @@ pub(crate) fn sanitize_weights(weights: &mut WeightMap, args: &ModelArgs) -> Res
     for l in 0..args.base.num_hidden_layers {
         let prefix = format!("model.layers.{l}.block_sparse_moe");
         let input_key = format!("{prefix}.{GRANITEMOE_GATE_UP}.weight");
-        if !weights.contains_key(&input_key) {
+        // Which layout the layer ships is shared with the OpenXLA loader (#4252).
+        if granitemoe_bank(&prefix, |name| weights.contains_key(name))
+            != Some(GraniteMoeBank::FusedGateUp)
+        {
             continue;
         }
         if weights.contains_key(&format!("{prefix}.{GRANITEMOE_GATE_UP}.scales")) {

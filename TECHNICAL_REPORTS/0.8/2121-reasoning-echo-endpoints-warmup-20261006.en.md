@@ -1,12 +1,9 @@
 # Technical Report: PR #2121 - Extend reasoning re-injection to /v1/responses, /v1/messages and the warm-up
 
 **Date**: 2026-10-06
-
 **Status**: Implemented and validated on GB10, awaiting merge.
-
-**Language**: Rust (Responses and Anthropic routes, chat route warm-up, next-turn history render, tests), Markdown
-
-**Risk**: Low to medium (content-only assistant turns on two more endpoints may now render with the reasoning the server returned for them, as on `/v1/chat/completions` since #2116; the chat warm-up now renders the reply with its reasoning and through the raw-JSON path when the history carries reasoning or tool fields)
+**Languages**: Rust (Responses and Anthropic routes, chat route warm-up, next-turn history render, tests), Markdown
+**Risk Level**: Low to medium (content-only assistant turns on two more endpoints may now render with the reasoning the server returned for them, as on `/v1/chat/completions` since #2116; the chat warm-up now renders the reply with its reasoning and through the raw-JSON path when the history carries reasoning or tool fields)
 
 ## Summary
 

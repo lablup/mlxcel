@@ -1,11 +1,8 @@
 # Technical Report: PR #2034 - Port Nemotron-Parse on the seq2seq worker
 
 **Date**: 2026-09-29
-
 **Status**: Implemented and validated on real checkpoints; pending merge.
-
 **Languages**: Rust (model, loader, CLI, server), Python (oracle and fixture generator, not shipped)
-
 **Risk Level**: Medium (one change reaches every `tokenizer.json` model)
 
 ## Executive Summary

@@ -1,10 +1,9 @@
-# PR #3514: ModernBERT 기반 Laya 결정 모델 지원 (이슈 #2363)
+# 기술 보고서: PR #3514 - ModernBERT 기반 Laya 결정 모델 지원 (이슈 #2363)
 
-**Date**: 2026-11-29
-
-**Status**: 스쿼시 머지 전에 작성되어 머지에 포함됨. 커밋 4개, 파일 약 20개. GB10(CUDA) 호스트에서 `mlx-cuda-13` 위의 mlx-vlm 0.8.1과 비교해 검증. Metal은 실행하지 않음.
-
-**Risk Level**: Low (자체 `model_type` 뒤에 있는 새 결정 계열. 공유 ModernBERT, Clef, decision 코드 경로는 기존 동작을 유지하며, ModernBERT 변경은 opt-in 하나뿐)
+**작성일**: 2026-11-29
+**상태**: 스쿼시 머지 전에 작성되어 머지에 포함됨. 커밋 4개, 파일 약 20개. GB10(CUDA) 호스트에서 `mlx-cuda-13` 위의 mlx-vlm 0.8.1과 비교해 검증. Metal은 실행하지 않음.
+**언어**: Rust
+**위험도**: 낮음 (자체 `model_type` 뒤에 있는 새 결정 계열. 공유 ModernBERT, Clef, decision 코드 경로는 기존 동작을 유지하며, ModernBERT 변경은 opt-in 하나뿐)
 
 ## 요약
 

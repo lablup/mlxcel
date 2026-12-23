@@ -1,7 +1,6 @@
-# PR #3936: CUDA에서 Nemotron-H B=1 MTP burst를 기본으로 켬
+# 기술 보고서: PR #3936 - CUDA에서 Nemotron-H B=1 MTP burst를 기본으로 켬
 
 **작성일**: 2026-12-13
-**리뷰어**: -
 **상태**: 후속 조치 필요 (작성 시점에 열려 있음; #3929를 닫음; GB10 sm_121에서만 측정; `MLXCEL_SDPA_DETERMINISTIC=1` 없이 adaptive profiling window를 거친 서버에서 마지막 두 토큰이 달라지는 원인은 밝혀지지 않음)
 **언어**: Rust, Markdown
 **위험도**: 중간 (기본값이 바뀐다: CUDA에서 Nemotron-H drafter와 함께 띄운 서버가 classic decode 대신 speculative burst를 실행한다; 모든 호스트의 저장된 MTP hint가 한 번 무효화됨)

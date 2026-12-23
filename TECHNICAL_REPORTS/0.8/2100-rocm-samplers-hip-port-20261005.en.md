@@ -1,11 +1,8 @@
 # Technical Report: PR #2100 - Port the Gumbel-max and rejection samplers to HIP
 
 **Date**: 2026-10-05
-
 **Status**: Implemented and measured on the gfx1151 host; head `74624ea7` on origin/main `57d8ed29`, pending merge.
-
 **Languages**: C++ (HIP kernel sources, kernel holders, support predicate, bridge functions, vendored ROCm overlay), Rust (fixed-key and two-sample tests, kill-switch tests, snapshot bound), Bash (`bench_decode.sh` options, dtype-key checker test), Markdown (environment variables, installation, benchmarks, LOCAL_FIXES, benchmark results), CSV (bench rows)
-
 **Risk Level**: Medium (it changes the default sampled-decode path on ROCm for every model, patches the vendored `fast::hip_kernel` argument layout that every HIP custom kernel goes through, and touches the rejection predicate, bridge functions and a snapshot bound that Metal and CUDA share, neither of which could be run on the development host)
 
 ## Executive Summary

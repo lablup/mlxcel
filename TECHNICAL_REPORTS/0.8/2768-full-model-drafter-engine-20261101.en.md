@@ -1,4 +1,4 @@
-# PR #2768: Run an ordinary full model as a drafter on the engine
+# Technical Report: PR #2768 - Run an ordinary full model as a drafter on the engine
 
 **Date**: 2026-11-01 (generated before merge; the PR was open at the time)
 **Status**: In review

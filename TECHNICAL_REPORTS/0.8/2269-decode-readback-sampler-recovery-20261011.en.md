@@ -1,11 +1,8 @@
-# Technical Report: PR #2269 — Contain Decode Readback Failures and Preserve Sampler State
+# Technical Report: PR #2269 - Contain Decode Readback Failures and Preserve Sampler State
 
 **Date**: 2026-10-11
-
 **Status**: Implementation and required local validation completed. CI remains pending at report preparation.
-
 **Languages**: Rust, C++
-
 **Risk Level**: High. Changes cross the lazy GPU graph, CXX error boundary, speculative KV teardown, and mutable sampler/RNG state.
 
 ## Executive Summary

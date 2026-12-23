@@ -1,7 +1,9 @@
-# PR #3360: HF fp32 오라클과 측정된 prefill lowering을 갖춘 OpenXLA SSM scan primitive
+# 기술 보고서: PR #3360 - HF fp32 오라클과 측정된 prefill lowering을 갖춘 OpenXLA SSM scan primitive
 
-**날짜**: 2026-11-24
+**작성일**: 2026-11-24
 **상태**: PR 열림(#3337을 닫음, epic #564 Phase 1 단위 U1). ROCm gfx1151에서 IREE `local-task`와 `hip`으로 검증했다. `generate`에서는 아직 닿지 않는다. 모델 그래프 연결은 #3338, shim 상태 버퍼와 generate 경로는 #3339와 #3340이다.
+**언어**: Rust, Python, Shell, MLIR
+**위험도**: 낮음
 
 ## 요약
 

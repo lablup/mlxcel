@@ -1,7 +1,6 @@
-# PR #4035 - Scope the Nemotron-H B=1 MTP default to the measured plan
+# Technical Report: PR #4035 - Scope the Nemotron-H B=1 MTP default to the measured plan
 
 **Date**: 2026-12-14
-**Reviewer**: -
 **Status**: Partial (open PR at the time of writing; refs #3960, which stays open; the re-measurement and the positions 255/256 root cause are not done)
 **Languages**: Rust, Markdown
 **Risk Level**: Low (narrows a default and adds a hint field; no kernel or numeric change)

@@ -55,6 +55,11 @@ mod cache_dir;
 mod checkpoint_root;
 #[cfg(feature = "iree")]
 mod checkpoint_shards;
+// The tensor-shape check the loader runs before it widens anything (#4272).
+// Pure Rust, so its tests run without an IREE distribution.
+#[cfg(any(feature = "iree", test))]
+#[cfg_attr(not(feature = "iree"), allow(dead_code))]
+mod checkpoint_shapes;
 mod context;
 #[cfg(any(feature = "diagnostics", test))]
 mod diagnostic_flags;
@@ -563,7 +568,9 @@ pub fn config_eos_token_ids(model_path: &Path) -> Vec<i32> {
 /// not support is `Err`; the caller then falls back to its own family list.
 #[cfg(any(feature = "iree", test))]
 pub fn config_json_has_recurrent_state(text: &str) -> Result<bool, String> {
-    emitter::Config::from_json_str(text).map(|config| config.has_recurrent_state())
+    // The answer does not depend on the checkpoint's tensor layout, so a config
+    // that only `Config::from_json` can accept still gets one (issue #4252).
+    emitter::Config::read_checked(text).map(|config| config.has_recurrent_state())
 }
 
 /// Read the model's EOS token ids (see [`config_eos_token_ids`]). Only

@@ -1,4 +1,4 @@
-# PR #2651: Run Windows CUDA builds from a relocatable runtime bundle
+# Technical Report: PR #2651 - Run Windows CUDA builds from a relocatable runtime bundle
 
 **Date**: 2026-10-27
 **Status**: Build-verified on Windows x64 without an NVIDIA GPU; runs on NVIDIA hardware still open

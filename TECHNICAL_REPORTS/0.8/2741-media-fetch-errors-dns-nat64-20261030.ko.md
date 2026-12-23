@@ -1,6 +1,6 @@
-# PR #2741: 미디어 fetch 오류, DNS 상한, NAT64 prefix 강화
+# 기술 보고서: PR #2741 - 미디어 fetch 오류, DNS 상한, NAT64 prefix 강화
 
-**날짜**: 2026-10-30 (머지 전 작성, PR은 draft 상태로 열려 있음)
+**작성일**: 2026-10-30 (머지 전 작성, PR은 draft 상태로 열려 있음)
 **상태**: b0c76bed에서 구현 완료(커밋 420c3a7c, c7c65f85, d1596463과 060b5051 시점 main의 merge). PR 본문에 따르면 대상 `server::media` 테스트, clippy, fmt, 문서 검증기 두 개가 GB10(spark-102)에서 통과함. 작성 시점에 호스팅 fast check는 통과했고 `cargo-clippy`, `CPU-only link`, `WebUI installed artifact`, `OpenXLA feature compile`은 대기 중이었으며, worktree에서 사전 머지 로컬 게이트가 실행 중이었음
 **언어**: Rust, Markdown
 **위험도**: 낮음 (시작 동작 변경 하나: `MLXCEL_MEDIA_NAT64_PREFIXES`가 이제 `2000::/3`과 `64:ff9b:1::/48` 밖의 prefix를 거부함. 미디어 DNS 조회가 이제 32개 permit 풀을 공유함)

@@ -91,7 +91,7 @@ The implementation review found no unresolved correctness issues after the integ
 
 ### 4.2 Security and Performance Review
 
-The security review identified one HIGH cardinality mismatch and two MEDIUM robustness issues involving unchecked image-token arithmetic and zero-dimension inputs. Commit `ec5736feb` added exact placeholder validation, checked arithmetic, runtime feature-count verification, and the blank-tile invariant. No unresolved CRITICAL or HIGH security or performance findings remain.
+The security review identified one HIGH cardinality mismatch and two MEDIUM boundary-handling issues involving unchecked image-token arithmetic and zero-dimension inputs. Commit `ec5736feb` added exact placeholder validation, checked arithmetic, runtime feature-count verification, and the blank-tile invariant. No unresolved CRITICAL or HIGH security or performance findings remain.
 
 ### 4.3 Compatibility
 

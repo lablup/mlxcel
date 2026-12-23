@@ -1,4 +1,4 @@
-# PR #4177 - Muse Glimmer 1.5 vision encoder
+# Technical Report: PR #4177 - Muse Glimmer 1.5 vision encoder
 
 **Date**: 2026-12-21
 **Status**: Complete (closes #4130, part of epic #4136)

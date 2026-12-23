@@ -1,4 +1,4 @@
-# PR #3284: Decider-2b (decider2) 결정 모델 추가
+# 기술 보고서: PR #3284 - Decider-2b (decider2) 결정 모델 추가
 
 **작성일**: 2026-11-23
 **상태**: PR 열림 (draft, #2359 종료 예정, #2375의 일부). 단위, 로더, 실제 체크포인트 parity, 요청 한도 테스트 통과. `models/decider-2b`로 end-to-end 확인

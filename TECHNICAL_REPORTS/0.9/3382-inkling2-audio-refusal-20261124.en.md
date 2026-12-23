@@ -1,7 +1,9 @@
-# PR #3382: Refuse audio input for Inkling 2
+# Technical Report: PR #3382 - Refuse audio input for Inkling 2
 
 **Date**: 2026-11-24
 **Status**: Draft PR open (closes #3376). Narrow suites pass; checked on `models/inkling-2-mini` through the CLI and the server
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

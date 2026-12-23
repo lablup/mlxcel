@@ -1,4 +1,4 @@
-# Technical Report: PR #2022, Fix dead docs/model_tests.md and docs/testing.md pointers
+# Technical Report: PR #2022 - Fix dead docs/model_tests.md and docs/testing.md pointers
 
 **Date**: 2026-09-28
 **Status**: Completed

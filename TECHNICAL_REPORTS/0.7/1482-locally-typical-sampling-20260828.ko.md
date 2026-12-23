@@ -1,12 +1,9 @@
 # 기술 보고서: PR #1482 - Locally typical sampling (typical_p)
 
 **작성일**: 2026-08-28
-
 **상태**: 완료
-
 **언어**: Rust
-
-**위험도**: Medium
+**위험도**: 중간
 
 ## 요약
 

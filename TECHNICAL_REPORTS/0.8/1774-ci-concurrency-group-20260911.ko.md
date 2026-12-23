@@ -1,8 +1,7 @@
-# 기술 리포트: PR #1780 - chore(ci): add a concurrency group so superseded runs stop stacking
+# 기술 보고서: PR #1780 - chore(ci): add a concurrency group so superseded runs stop stacking (이슈 #1774)
 
-**날짜**: 2026-09-11
+**작성일**: 2026-09-11
 **작성자**: mlxcel maintainers
-**리뷰어**: 구현 리뷰 사이클
 **상태**: 완료
 **언어**: YAML(GitHub Actions 워크플로)
 **위험도**: 중간(모든 기여자가 의존하는 공용 CI 인프라; 제품 코드는 건드리지 않음)

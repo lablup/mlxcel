@@ -2,6 +2,7 @@
 
 **Date**: 2026-11-16
 **Status**: Completed
+**Languages**: Rust
 **Risk Level**: Low (measurement harness only; no model or runtime code changed)
 
 ## Executive Summary

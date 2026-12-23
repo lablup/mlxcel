@@ -1,7 +1,9 @@
-# PR #3537: Rebuild the WebUI shell and shared primitives
+# Technical Report: PR #3537 - Rebuild the WebUI shell and shared primitives
 
 **Date**: 2026-11-29
 **Status**: Draft PR, open (closes #3520; second sub-issue of epic #3526). Gates listed in the PR body pass; validated against a real `mlxcel-server --webui` release binary at 390, 1024 and 1440 px
+**Languages**: Python, TypeScript
+**Risk Level**: Low
 
 ## Executive Summary
 

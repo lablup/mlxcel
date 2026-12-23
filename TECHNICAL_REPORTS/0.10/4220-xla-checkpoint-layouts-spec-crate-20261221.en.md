@@ -1,4 +1,4 @@
-# PR #4220 - Resolve OpenXLA checkpoint layouts through the shared spec crate
+# Technical Report: PR #4220 - Resolve OpenXLA checkpoint layouts through the shared spec crate
 
 **Date**: 2026-12-21
 **Status**: Complete, report recorded before merge (closes #4191, part of epic #4202)

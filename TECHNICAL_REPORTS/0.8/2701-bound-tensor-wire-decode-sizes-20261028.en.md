@@ -1,4 +1,4 @@
-# PR #2701: Bound tensor wire decode sizes and fix int16 decode
+# Technical Report: PR #2701 - Bound tensor wire decode sizes and fix int16 decode
 
 **Date**: 2026-10-28
 **Status**: Validation complete; PR open as a draft (report written on the PR branch before merge)
@@ -63,13 +63,13 @@ The decoder honors the header's flags rather than what an honest sender would pr
 
 Calling `decompress_into` on the block body, rather than `decompress_size_prepended`, is what moves the allocation under our control: the library function allocates from the inner prefix before any of our checks could run. The 256:1 bound comes from the LZ4 block format, which spends at least one byte per 255 bytes of match length; it ties the allocation to the received block without rejecting valid data. The `decompress_round_trips_64_mib_of_zeros` test pins that claim with the most compressible input and also checks that `max_len - 1` is rejected.
 
-Requiring prefix agreement has a side effect worth knowing: `compress` writes the inner prefix through `compress_prepend_size`, which stores a u32. An input of 4 GiB or more would get a truncated inner prefix; before this PR the receiver silently decoded a truncated tensor, now it reports a prefix mismatch. Honest tensors that large are not compressed today, so this was not exercised.
+Requiring prefix agreement has a side effect: `compress` writes the inner prefix through `compress_prepend_size`, which stores a u32. An input of 4 GiB or more would get a truncated inner prefix; before this PR the receiver silently decoded a truncated tensor, now it reports a prefix mismatch. Honest tensors that large are not compressed today, so this was not exercised.
 
 ### 2.3 Header-derived limit, with a 4 GiB constant on top
 
 `deserialize_tensor` passes `min(max_decoded_payload_len(header), MAX_DECODED_TENSOR_BYTES)`. The header bound is the exact data size for an unquantized tensor (`div_ceil(2)` for Int4) and the largest valid layout for a quantized one: `int8_payload_max_len(n) = 8 + 3n` and `int4_payload_max_len(n) = 8 + 2n + ceil(n / 2)`, which cover every `group_size >= 1`. The same two helpers bound `reassemble_layer_payload` in the streamed KV path, so the bounds are written once.
 
-`MAX_DECODED_TENSOR_BYTES = 1 << 32` equals the u32 limit of the inner prefix. Because step 2 above already forces `declared <= u32::MAX`, the constant never binds on its own today. It is kept as an explicit, named ceiling next to `MAX_METADATA_LEN` so a future change of the prefix format cannot quietly lift the limit, and so callers have one value to cite. The effective guard is the combination of the header bound and the 256:1 rule: with a consistent header, a stage still allocates up to about 4 GiB from a frame of about 16 MiB, which the security review recorded as accepted under the issue's caps.
+`MAX_DECODED_TENSOR_BYTES = 1 << 32` equals the u32 limit of the inner prefix. Because step 2 above already forces `declared <= u32::MAX`, the constant never binds on its own today. It is kept as an explicit, named ceiling next to `MAX_METADATA_LEN` so a future change of the prefix format cannot quietly lift the limit, and so callers have one value to cite. In practice, the guard is the combination of the header bound and the 256:1 rule: with a consistent header, a stage still allocates up to about 4 GiB from a frame of about 16 MiB, which the security review recorded as accepted under the issue's caps.
 
 ### 2.4 Reuse `validate_data_size` at the end of `deserialize_tensor`
 
@@ -182,7 +182,7 @@ No performance measurement was taken. The uncompressed, unquantized activation p
 
 ### 8.1 Validate before allocate, and make the allocation a function of received bytes
 
-A header field that sizes a buffer is input, not metadata. The robust pattern is to derive an exact expected length from the header, require the payload to equal it, and only then allocate an output that is a fixed multiple of the payload. A lower-bound check plus a fallback value (`unwrap_or(u64::MAX)`, `vec![0; n]` on failure) turns a parse error into an amplified allocation and wrong data at once.
+Treat a header field that sizes a buffer as untrusted input: derive an exact expected length from the header, require the payload to equal it, and only then allocate an output that is a fixed multiple of the payload. A lower-bound check plus a fallback value (`unwrap_or(u64::MAX)`, `vec![0; n]` on failure) turns a parse error into an amplified allocation and wrong data at once.
 
 ```rust
 let expected_len = num_groups
@@ -201,7 +201,7 @@ let mut out = Vec::with_capacity(out_len); // at most 2x the payload
 
 ### 8.3 Decoders honor flags that honest senders never set
 
-Honest stages never compress or quantize activations, so the vulnerable branches had no coverage from real runs. Failing-first tests built hand-made wire buffers (`hand_built_wire`, `framed`) to reach those branches directly. When auditing a decoder, enumerate every flag combination the header can express, not only the ones the encoder emits.
+Honest stages never compress or quantize activations, so the vulnerable branches had no coverage from real runs. Failing-first tests built hand-made wire buffers (`hand_built_wire`, `framed`) to reach those branches directly. When auditing a decoder, enumerate every flag combination the header can express, including combinations the encoder never emits.
 
 ### 8.4 An FFI function without an error channel needs a gatekeeper
 

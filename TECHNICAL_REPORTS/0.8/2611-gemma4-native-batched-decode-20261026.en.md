@@ -1,4 +1,4 @@
-# PR #2611: Native batched decode for Gemma 4
+# Technical Report: PR #2611 - Native batched decode for Gemma 4
 
 **Date**: 2026-10-26
 **Status**: Complete on Metal; ROCm and CUDA performance remain unmeasured

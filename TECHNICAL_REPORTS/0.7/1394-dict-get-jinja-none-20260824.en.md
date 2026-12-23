@@ -1,13 +1,9 @@
 # Technical Report: PR #1394 - Return None for Missing Template Map Keys
 
 **Date**: 2026-08-24
-
 **Author**: Jeongkyu Shin
-
 **Status**: Completed
-
 **Languages**: Rust, Jinja
-
 **Risk Level**: Medium
 
 ## Executive Summary

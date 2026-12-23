@@ -1,8 +1,9 @@
-# PR #2436: Report the expanded media prompt length on the xla-iree loop
+# Technical Report: PR #2436 - Report the expanded media prompt length on the xla-iree loop
 
 **Date**: 2026-10-17
 **Status**: Implemented and verified on CUDA (GB10) with gemma-3-4b-it-4bit through the XLA backend; Phi4MM audio was not run on a real checkpoint (see "Not verified and follow-up")
-**Risk**: Medium (changes the prompt count that `usage`, the count routes and `message_start` report for media bodies on the `xla-iree` loop, and adds a new `Prefill` event to that loop)
+**Languages**: Rust
+**Risk Level**: Medium (changes the prompt count that `usage`, the count routes and `message_start` report for media bodies on the `xla-iree` loop, and adds a new `Prefill` event to that loop)
 
 ## Summary
 

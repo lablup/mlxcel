@@ -1,10 +1,9 @@
-# PR #3612: OpenXLA용 Kimi-Linear: KDA delta mixer, MLA, sigmoid MoE
+# 기술 보고서: PR #3612 - OpenXLA용 Kimi-Linear: KDA delta mixer, MLA, sigmoid MoE
 
 **작성일**: 2026-12-01
-**리뷰어**: -
 **상태**: PR open (closes #3354, epic #564). `.keep-reports`에 따라 커밋되는 pre-merge 리포트. 커밋된 합성 체크포인트로 IREE `local-task`와 `hip`에서 검증했다. 실제 체크포인트 게이트는 없다. 48B-A3B 체크포인트만 존재하고 31 GiB 호스트에 들어가지 않기 때문이다. production 폭의 prefill도 현재로는 들어가지 않는다(5절).
 **언어**: Rust, StableHLO, Python
-**위험도**: Medium
+**위험도**: 중간
 
 ## 요약
 

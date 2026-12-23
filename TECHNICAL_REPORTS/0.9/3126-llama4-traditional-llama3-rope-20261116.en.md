@@ -2,6 +2,7 @@
 
 **Date**: 2026-11-16
 **Status**: Completed (VLM image prompts and multi-node runs share the fixed attention but were not run)
+**Languages**: Rust
 **Risk Level**: High (changes every Llama 4 output, toward the reference)
 
 ## Executive Summary

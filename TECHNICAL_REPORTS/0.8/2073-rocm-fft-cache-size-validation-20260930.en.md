@@ -1,11 +1,8 @@
 # Technical Report: PR #2073 - Validate MLX_ROCM_FFT_CACHE_SIZE on ROCm
 
 **Date**: 2026-09-30
-
 **Status**: Implemented and validated on the gfx1151 host; pending merge.
-
 **Languages**: C++ (ROCm overlay header), Rust (integration test), Markdown
-
 **Risk Level**: Low (one header-only parsing function and two constructor guards in the ROCm overlay, a comment in `fft.hip`, a new ROCm-gated test and docs; Metal and CUDA builds never copy `patches-rocm/`)
 
 ## Executive Summary
@@ -92,7 +89,7 @@ Orchestrator verification (gfx1151, branch on origin/main `2cee9cf4`):
 
 ## 5. Learning Points
 
-- **A custom build command without header dependencies makes header fixes invisible.** The overlay compiles each `.hip` file through `add_custom_command(... DEPENDS ${hip_src})`, so CMake knows nothing about the headers a HIP object includes. A header-only fix builds cleanly, the old object is linked, and the first test run reports the old behavior, which looks like the fix is wrong. Here the first test run with the `lru_cache.h` fix still failed, and it passed only once `fft.hip` changed and was recompiled. Until #2075 lands (for example with `DEPFILE` and `-MD`, or `IMPLICIT_DEPENDS`), any change to an overlay header needs a clean build of the HIP objects or an edit to every `.hip` file that includes it, and a "fixed" result on a warm build should be confirmed to come from a recompiled object. `lru_cache.h` alone reaches 37 HIP sources through `device.h`.
+- **A custom build command without header dependencies makes header fixes invisible.** The overlay compiles each `.hip` file through `add_custom_command(... DEPENDS ${hip_src})`, so CMake knows nothing about the headers a HIP object includes. A header-only fix builds without error, the old object is linked, and the first test run reports the old behavior, which looks like the fix is wrong. Here the first test run with the `lru_cache.h` fix still failed, and it passed only once `fft.hip` changed and was recompiled. Until #2075 lands (for example with `DEPFILE` and `-MD`, or `IMPLICIT_DEPENDS`), any change to an overlay header needs a clean build of the HIP objects or an edit to every `.hip` file that includes it, and a "fixed" result on a warm build should be confirmed to come from a recompiled object. `lru_cache.h` alone reaches 37 HIP sources through `device.h`.
 - **An exception out of a static's initializer repeats forever.** C++ retries a function-local static's initialization after a throw, so a bad environment value turned into a failure on every FFT for the life of the process. Returning a default from a validated parse is what makes the warning print once.
 - **Say which variable is wrong.** `std::stoul`'s `what()` is the function name. The new line names the variable, quotes the raw value and states the fallback, which is what a user needs to fix the setting.
 - **Copy a sibling's convention, not the upstream's.** Upstream CUDA's `atoi` handling fails on `0` and accepts `-1`. The overlay's own watchdog variable already had a better rule, and reusing it keeps the ROCm variables consistent.

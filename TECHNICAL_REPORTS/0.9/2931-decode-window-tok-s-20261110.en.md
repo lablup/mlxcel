@@ -1,7 +1,9 @@
-# PR #2931: Count only decode-window tokens in decode tok/s
+# Technical Report: PR #2931 - Count only decode-window tokens in decode tok/s
 
 **Date**: 2026-11-10
 **Status**: Completed (merged 2026-11-10; closes #2929)
+**Languages**: Rust, Python, Shell
+**Risk Level**: Low
 
 ## Executive Summary
 

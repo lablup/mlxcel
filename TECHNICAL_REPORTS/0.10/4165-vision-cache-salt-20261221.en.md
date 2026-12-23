@@ -1,4 +1,4 @@
-# PR #4165 - cache_salt partitions the vision feature cache
+# Technical Report: PR #4165 - cache_salt partitions the vision feature cache
 
 **Date**: 2026-12-21
 **Status**: Complete (closes #4155, the follow-up to #4149)

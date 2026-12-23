@@ -1,13 +1,9 @@
 # Technical Report: PR #1397 - Derive Cross-Repository Reference Boundaries Live
 
 **Date**: 2026-08-24
-
 **Author**: Jeongkyu Shin
-
 **Status**: Completed
-
 **Languages**: Python, Bash, YAML, Markdown
-
 **Risk Level**: Medium
 
 ## Executive Summary

@@ -1,7 +1,8 @@
-# PR #2433: Settings > Server 값을 표시용 텍스트로 변환
+# 기술 보고서: PR #2433 - Settings > Server 값을 표시용 텍스트로 변환
 
 **작성일**: 2026-10-17
 **상태**: 머지 전에 CUDA(GB10)에서 실제 체크포인트로 구현 및 검증 완료
+**언어**: Rust, Python, TypeScript
 **위험도**: 낮음 (WebUI 문구, 테스트 fixture, Rust 테스트 코드만 변경. 서빙 경로와 `/settings` 응답은 변경 없음)
 
 ## 요약
@@ -30,12 +31,12 @@
 
 ## 변경 내용
 
-- `webui/src/features/settings/value-text.ts`(신규), `startup-strings.ts`, `strings.ts`: 포매터, 값 라벨, 병합.
-- `webui/src/features/settings/server-settings.tsx`, `setting-control.tsx`: 읽기 전용 행과 server-value 힌트가 포매터를 사용하고, 알 수 없는 표기는 접기 영역으로 이동.
-- `tests/fixtures/settings/read-only-fields.json`, `src/server/runtime_settings_values_tests.rs`: `enum_values`와 enum 드리프트 테스트.
-- `startup-labels.test.ts`, `startup-values.test.tsx`, `setting-control.test.tsx`, `webui/tests/settings.spec.ts`: 라벨 커버리지, enum, 알 수 없는 표기, boolean, 리스트 케이스(en, ko)와 실서버 케이스.
-- `tests/fixtures/webui/strings.json`, `docs/webui/settings.md`: fixture 동기화와 문서.
-- `src/webui/assets`: `scripts/webui/build_bundle.py`로 재빌드.
+- `webui/src/features/settings/value-text.ts`(신규), `startup-strings.ts`, `strings.ts`: 포매터, 값 라벨, 병합을 추가했다.
+- `webui/src/features/settings/server-settings.tsx`, `setting-control.tsx`: 읽기 전용 행과 server-value 힌트가 포매터를 사용하고, 알 수 없는 표기는 접기 영역으로 이동한다.
+- `tests/fixtures/settings/read-only-fields.json`, `src/server/runtime_settings_values_tests.rs`: `enum_values`와 enum 드리프트 테스트를 추가했다.
+- `startup-labels.test.ts`, `startup-values.test.tsx`, `setting-control.test.tsx`, `webui/tests/settings.spec.ts`: 라벨 커버리지, enum, 알 수 없는 표기, boolean, 리스트 케이스(en, ko)와 실서버 케이스를 추가했다.
+- `tests/fixtures/webui/strings.json`, `docs/webui/settings.md`: fixture를 동기화하고 문서를 갱신했다.
+- `src/webui/assets`: `scripts/webui/build_bundle.py`로 재빌드했다.
 
 ## 동작 변경
 

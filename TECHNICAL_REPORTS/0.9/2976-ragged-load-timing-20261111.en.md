@@ -1,7 +1,9 @@
-# PR #2976: Split the ragged load timing and restore decode-only benchmark throughput
+# Technical Report: PR #2976 - Split the ragged load timing and restore decode-only benchmark throughput
 
 **Date**: 2026-11-11
 **Status**: Completed (draft PR; closes #2961)
+**Languages**: Shell
+**Risk Level**: Low
 
 ## Executive Summary
 

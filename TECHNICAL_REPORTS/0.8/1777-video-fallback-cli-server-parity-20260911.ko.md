@@ -1,8 +1,7 @@
-# 기술 리포트: PR #1777 - fix(video): align the CLI and server video-frames fallback
+# 기술 보고서: PR #1777 - fix(video): align the CLI and server video-frames fallback
 
-**날짜**: 2026-09-11
+**작성일**: 2026-09-11
 **작성자**: mlxcel maintainers
-**리뷰어**: 구현 리뷰 사이클(구현 리뷰, 보안·성능 리뷰)
 **상태**: 완료
 **언어**: Rust
 **위험도**: 중하(CLI 프롬프트 배치, 서버 시작 상태, 채팅 경로 셋을 건드림; 실측으로 동등성 확인)

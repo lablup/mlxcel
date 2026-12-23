@@ -1,7 +1,9 @@
-# PR #2446: Close loader and LoRA follow-ups from #2438 and #2439
+# Technical Report: PR #2446 - Close loader and LoRA follow-ups from #2438 and #2439
 
 **Date**: 2026-10-19
 **Status**: Implemented and verified on CUDA (GB10) with real checkpoints; PR open. The items under "Not addressed" remain open
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Summary
 

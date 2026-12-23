@@ -1,7 +1,6 @@
 # Technical Report: PR #3622 - test(xla): validate Phase 4 families on IREE-CUDA
 
 **Date**: 2026-12-01
-**Reviewer**: -
 **Status**: Completed (validation unit; PR open, closes #3357)
 **Languages**: Python, Bash (measurement tooling); no Rust change
 **Risk Level**: Low

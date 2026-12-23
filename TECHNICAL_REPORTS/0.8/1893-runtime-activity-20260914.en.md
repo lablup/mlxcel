@@ -1,12 +1,9 @@
-# Technical Report: PR #1893 — Runtime observation and Activity
+# Technical Report: PR #1893 - Runtime observation and Activity
 
 **Date**: 2026-09-14
-
 **Status**: Implementation and scoped production acceptance complete; native hidden-host performance and final integrated manual acceptance remain outstanding.
-
 **Languages**: Rust, TypeScript/React, JavaScript, OpenAPI/JSON Schema
-
-**Risk level**: Medium
+**Risk Level**: Medium
 
 ## Executive summary
 

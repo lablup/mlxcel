@@ -1,9 +1,8 @@
-# PR #3514: Support the Laya decision model on ModernBERT (issue #2363)
+# Technical Report: PR #3514 - Support the Laya decision model on ModernBERT (issue #2363)
 
 **Date**: 2026-11-29
-
 **Status**: Written before the squash merge and included in it. 4 commits, about 20 files. Validated on a GB10 (CUDA) host against mlx-vlm 0.8.1 on `mlx-cuda-13`; Metal was not run.
-
+**Languages**: Rust
 **Risk Level**: Low (a new decision family behind its own `model_type`; the shared ModernBERT, Clef and decision code paths keep their previous behavior, and the one ModernBERT change is opt-in)
 
 ## Executive Summary

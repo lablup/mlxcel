@@ -1,8 +1,9 @@
-# Technical Report: PR #2313 — Update rustls for four advisories
+# Technical Report: PR #2313 - Update rustls for four advisories
 
-**Date:** 2026-10-15
-**Issue:** #2312
-**Scope:** Lockfile-only dependency security patch; no manifest, feature, provider, API, error-behavior, or inference change.
+**Date**: 2026-10-15
+**Status**: Completed
+**Languages**: C++
+**Risk Level**: Low
 
 ## Summary
 

@@ -1,7 +1,6 @@
 # 기술 보고서: PR #2908 - feat(speculative): wire the native MTP head and rollback for qwen4_exp
 
 **작성일**: 2026-11-10
-**리뷰어**: -
 **상태**: 후속 조치 필요
 **언어**: Rust
 **위험도**: 중간

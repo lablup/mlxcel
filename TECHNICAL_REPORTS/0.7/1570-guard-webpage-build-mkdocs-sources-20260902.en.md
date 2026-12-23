@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-02
 **Author**: mlxcel maintainers
-**Reviewer**: automated pr-reviewer and pr-security-checker passes
 **Status**: Completed
 **Languages**: Makefile (GNU Make, POSIX shell)
 **Risk Level**: Low

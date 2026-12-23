@@ -1,4 +1,4 @@
-# PR #4068 - Refuse DFlash drafters that do not fit their target
+# Technical Report: PR #4068 - Refuse DFlash drafters that do not fit their target
 
 **Date**: 2026-12-15
 **Status**: Complete (closes #4061; no real NVFP4 or MXFP8 embedding table was loaded)

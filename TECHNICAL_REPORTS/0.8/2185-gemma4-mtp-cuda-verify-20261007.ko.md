@@ -1,7 +1,8 @@
-# PR #2185: CUDA에서 Gemma 4 MTP verify를 decode와 바이트 단위로 일치시키기
+# 기술 보고서: PR #2185 - CUDA에서 Gemma 4 MTP verify를 decode와 바이트 단위로 일치시키기
 
-**날짜**: 2026-10-07
+**작성일**: 2026-10-07
 **상태**: CUDA(GB10)에서 구현 및 검증 완료, Metal 검증은 #2158에서 진행 예정
+**언어**: C++
 **위험도**: 중간 (두 Gemma 4 페어의 CUDA verify 경로 변경. history-boundary prefill 분할과 `attend` 게이트 리팩터링은 Metal 31B 서빙에도 적용됨)
 
 ## 요약

@@ -1,4 +1,4 @@
-# PR #2748: Keep NemotronNAS and LongCat caches model-owned
+# Technical Report: PR #2748 - Keep NemotronNAS and LongCat caches model-owned
 
 **Date**: 2026-10-30 (generated before merge; the PR was an open draft at the time)
 **Status**: In review

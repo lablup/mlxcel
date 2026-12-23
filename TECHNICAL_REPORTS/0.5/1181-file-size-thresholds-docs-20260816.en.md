@@ -1,7 +1,6 @@
 # Technical Report: PR #1181 - docs: surface file-size and module-split thresholds in code-guidelines
 
 **Date**: 2026-08-16
-**Author**: AI Code Reviewer
 **Status**: Completed
 **Languages**: Markdown
 **Risk Level**: Low
@@ -150,7 +149,7 @@ The `llama4` entry was recast at the same time. It has a helpers file, so it is 
 - [ ] None for this repository; all four acceptance criteria are met
 
 ### Open across repositories
-- The threshold table still exists in `lablup/mlxcel-internal`, which tracks `.claude/skills/mlxcel-code-structure/SKILL.md` (17 tracked files under `.claude/`). Within `lablup/mlxcel` the numbers now live in exactly one tracked place, but across the two repositories they exist twice, which is the drift this issue set out to prevent. Editing that copy to link at `docs/code-guidelines.md` is a change to a different repository and was deliberately left out of scope. The equivalent edit was applied to this machine's untracked working copy and saved to the session scratchpad, but it is not durable: the internal repository is the source of truth and will overwrite it.
+- The threshold table still exists in the private internal repository, which tracks `.claude/skills/mlxcel-code-structure/SKILL.md` (17 tracked files under `.claude/`). Within `lablup/mlxcel` the numbers now live in exactly one tracked place, but across the two repositories they exist twice, which is the drift this issue set out to prevent. Editing that copy to link at `docs/code-guidelines.md` is a change to a different repository and was deliberately left out of scope. The equivalent edit was applied to this machine's untracked working copy and saved to the session scratchpad, but it is not durable: the internal repository is the source of truth and will overwrite it.
 
 ### Future Improvements
 - The 1,500+ row says "consider a directory module" without the source's "3+ files or 2+ distinct concerns" trigger, so it is less actionable than the other rows.
@@ -183,5 +182,5 @@ The diff was confirmed to touch only markdown: three files, all `.md`, none outs
 ### C. References
 - Issue #1178, PR #1173 and commit `0adb53c5` (the "500-line limit" symptom), the #1159 / #1160 / #1161 chain that surfaced it
 - `docs/code-guidelines.md` (the new authoritative section), `CONTRIBUTING.md`, `docs/README.md`
-- `.claude/skills/mlxcel-code-structure/SKILL.md` (the origin of the guidance, untracked here, tracked in `lablup/mlxcel-internal`)
+- `.claude/skills/mlxcel-code-structure/SKILL.md` (the origin of the guidance, untracked in the public repository)
 - PR #1181 review comments

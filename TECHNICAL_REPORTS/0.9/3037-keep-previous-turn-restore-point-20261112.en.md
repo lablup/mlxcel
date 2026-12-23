@@ -1,7 +1,8 @@
-# PR #3037: Keep the previous turn's restore point
+# Technical Report: PR #3037 - Keep the previous turn's restore point
 
 **Date**: 2026-11-12
 **Status**: Completed (closes #3035, refs #2885)
+**Languages**: Rust
 **Risk Level**: Low (opt-in switch, default behavior unchanged)
 
 ## Executive Summary

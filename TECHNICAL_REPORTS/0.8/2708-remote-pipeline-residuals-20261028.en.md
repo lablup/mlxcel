@@ -1,4 +1,4 @@
-# PR #2708: Remote pipeline residuals from #2671, #2680 and #2684
+# Technical Report: PR #2708 - Remote pipeline residuals from #2671, #2680 and #2684
 
 **Date**: 2026-10-28 (written before merge; the PR is open as a draft)
 **Status**: Implementation complete; the security and performance review at 00bb4723 found no CRITICAL, HIGH or MEDIUM issues, and two of its four LOW findings were fixed in 7c8d340a; the local gate passed on GB10 (spark-102) at 7c8d340a; hosted CI in progress at the time of writing

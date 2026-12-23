@@ -1,10 +1,9 @@
 # 기술 보고서: PR #1170 - fix(cli): reject a DFlash drafter before the offline standalone load
 
 **작성일**: 2026-08-16
-**작성자**: AI Code Reviewer
 **상태**: 완료
 **언어**: Rust
-**위험도**: Low
+**위험도**: 낮음
 
 ---
 
@@ -30,9 +29,9 @@
 
 | 위험 | 영향도 | 발생 가능성 |
 |-----|-------|-----------|
-| offline DFlash `--draft-model`이 오도하는 오류 메시지와 함께 영구적으로 동작 불능 상태로 남음 | Medium (모든 DFlash drafter, 모든 target) | 수정 전 확정적 |
-| 잘못된 판별 기준으로 거부하면 classic 소형 모델 drafter 워크플로가 깨짐 | High (판별 기준을 잘못 잡을 경우) | 체크포인트 구조를 기준으로 판별해 회피, 전용 control 테스트로 확인 |
-| 공유 `TMPDIR` 환경에서 예측 가능한 임시 디렉터리 fixture가 선점되거나 심볼릭 링크로 악용됨 (M3) | Low (테스트 전용, 프로덕션 표면 없음) | Low이지만 공유 Linux CI 러너에서는 실재 |
+| offline DFlash `--draft-model`이 원인을 가리는 오류 메시지와 함께 영구적으로 동작 불능 상태로 남는다 | Medium (모든 DFlash drafter, 모든 target) | 수정 전 확정적 |
+| 잘못된 판별 기준으로 거부하면 classic 소형 모델 drafter 워크플로가 깨진다 | High (판별 기준을 잘못 잡을 경우) | 체크포인트 구조를 기준으로 판별해 회피하고 전용 control 테스트로 확인했다 |
+| 공유 `TMPDIR` 환경에서 예측 가능한 임시 디렉터리 fixture가 선점되거나 심볼릭 링크로 악용된다 (M3) | Low (테스트 전용, 프로덕션 표면 없음) | Low이지만 공유 Linux CI 러너에서는 실재한다 |
 
 ---
 
@@ -76,8 +75,8 @@
 
 | 옵션 | 장점 | 단점 |
 |-----|-----|-----|
-| `DrafterKind::Dflash`가 resolve되면 거부 | 코드가 적고 기존 resolve 로직을 재사용 | classic 소형 full model drafter 워크플로도 기본값으로 `Dflash`에 resolve되므로 이를 깨뜨림 |
-| **선택: `config.json`에서 `dflash_config`와 `architectures: ["DFlashDraftModel"]` 존재 여부를 확인** | `DFlashConfig::from_json`과 HuggingFace `AutoModel` dispatch가 실제로 읽는 값과 정확히 일치. 평범한 full model에는 둘 다 없음 | resolve된 enum 값 하나 대신 독립적인 마커 두 개를 확인해야 함 |
+| `DrafterKind::Dflash`가 resolve되면 거부한다 | 코드가 적고 기존 resolve 로직을 재사용한다 | classic 소형 full model drafter 워크플로도 기본값으로 `Dflash`에 resolve되므로 이를 깨뜨린다 |
+| **선택: `config.json`에서 `dflash_config`와 `architectures: ["DFlashDraftModel"]` 존재 여부를 확인한다** | `DFlashConfig::from_json`과 HuggingFace `AutoModel` dispatch가 실제로 읽는 값과 정확히 일치한다. 평범한 full model에는 둘 다 없다 | resolve된 enum 값 하나 대신 독립적인 마커 두 개를 확인해야 한다 |
 
 **선택 이유**: resolve된 kind는 체크포인트에 대한 구조적 사실이 아니라 fallback 기본값일 뿐이다. 체크포인트 자체의 마커는 DFlash 로더와 HuggingFace 생태계 양쪽이 이미 권위 있는 값으로 취급하는 정보이므로, 이를 기준으로 삼으면 평범한 drafter를 오분류할 수 없다.
 
@@ -162,7 +161,7 @@ fn drafter_fixture_dir(config: &str) -> tempfile::TempDir {
 
 ### 완료 필요
 
-- [ ] 없음. 리뷰와 보안 검토에서 CRITICAL이나 HIGH 항목은 보고되지 않았고, MEDIUM 항목(M3) 하나는 이번 finalization에서 수정했다.
+- [ ] 없다. 리뷰와 보안 검토에서 CRITICAL이나 HIGH 항목은 보고되지 않았고, MEDIUM 항목(M3) 하나는 이번 finalization에서 수정했다.
 
 ### 향후 개선 사항 (알려진 제약으로 기록, 이번 PR에서는 수정하지 않음)
 
@@ -190,6 +189,6 @@ fn drafter_fixture_dir(config: &str) -> tempfile::TempDir {
 ### B. 참고 자료
 
 - 이슈 #1168 (사양)
-- 이슈 #1172 (선재하던, 이 PR과 무관한 ffmpeg 9 `-vsync` 회귀. 전체 workspace 테스트 실행 중 드러남)
+- 이슈 #1172 (선재하던, 이 PR과 무관한 ffmpeg 9 `-vsync` 회귀로 전체 workspace 테스트 실행 중 드러났다)
 - `src/lib/mlxcel-core/src/drafter/dflash/config.rs` (구조적 프로브), `src/models/detection.rs` (`get_model_type` 거부), `src/commands/generate.rs` (`reject_dflash_drafter_offline`)
 - PR #1170의 리뷰·보안 코멘트

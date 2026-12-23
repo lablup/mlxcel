@@ -1,7 +1,6 @@
-# PR #2575: SAM 3.1 multiplex tracking 추가
+# 기술 보고서: PR #2575 - SAM 3.1 multiplex tracking 추가
 
 **작성일**: 2026-10-23
-**리뷰어**: -
 **상태**: 부분 완료 (구현, 중앙 통합, ROCm parity, CLI 검증, clippy, repository contract 완료; 최종 PR CI 대기)
 **언어**: Rust, Python, Markdown
 **위험도**: 높음
@@ -10,7 +9,7 @@
 
 PR #2575는 mlxcel에 native SAM 3.1 open-vocabulary detection, prompt 기반 image segmentation, Object Multiplex video tracking을 추가한다. SAM 3 ViT backbone, CLIP text path, DETR detector, geometry와 mask component, 공용 FPN 구현, prompt 처리, instance-mask output contract를 재사용하면서 SAM 3.1 three-branch neck, multiplex mask decoder, decoupled memory attention, 제한된 tracker state를 추가한다.
 
-고정된 Linux ROCm gfx1151 환경에서 라이브러리와 실제 checkpoint 검증을 완료했다. 배포된 `mlx-community/sam3.1-bf16` checkpoint에는 BF16 tensor가 아니라 F32 tensor 1,961개가 들어 있으며 mlxcel은 이 F32 parameter와 F32 input을 유지한다. 실제 3-frame traffic test는 자동차 9대를 비어 있지 않은 mask 27개로 tracking하고, 안정적인 ID를 유지하며, 모든 object와 frame에서 mask IoU 0.95 이상을 달성하고, object 수와 무관하게 `track_step`을 정확히 두 번 호출한다. CLI image/video artifact, architecture dispatch, generation redirect, warning을 error로 처리한 clippy, repository contract 8개, formatting, diff check가 passed했다. 최종 branch는 VDA 및 MoGe와 통합되었고, 통합 library test와 짧은 실제 CLI smoke도 passed했다. 최종 PR CI는 아직 대기 중이다.
+고정된 Linux ROCm gfx1151 환경에서 라이브러리와 실제 checkpoint 검증을 완료했다. 배포된 `mlx-community/sam3.1-bf16` checkpoint에는 BF16 tensor가 아니라 F32 tensor 1,961개가 들어 있으며 mlxcel은 이 F32 parameter와 F32 input을 유지한다. 실제 3-frame traffic test는 자동차 9대를 비어 있지 않은 mask 27개로 tracking하고, 안정적인 ID를 유지하며, 모든 object와 frame에서 mask IoU 0.95 이상을 달성하고, object 수와 무관하게 `track_step`을 정확히 두 번 호출한다. CLI image/video artifact, architecture dispatch, generation redirect, warning을 error로 처리한 clippy, repository contract 8개, formatting, diff check가 통과했다. 최종 branch는 VDA 및 MoGe와 통합되었고, 통합 library test와 짧은 실제 CLI smoke도 통과했다. 최종 PR CI는 아직 대기 중이다.
 
 ## 1. 문제 정의
 
@@ -87,9 +86,9 @@ Frame-0 detection을 통과한 결과가 없는 video는 frame metadata와 함�
 |---|---|
 | SAM 3.1 focused unit suite | 14 passed, 0 failed, 실제 checkpoint test 2개 ignored |
 | Registry focus | Model alias 두 개와 mask capability를 포함해 4 passed |
-| Multiplex size | Object 3, 16, 17개의 round-trip 및 padding 검사 passed |
-| Conditioning | Closest-frame 선택과 고정된 temporal sine-position literal passed |
-| Edge case | Empty detection, single-frame tracking, non-finite output 거부, Pillow mode-F mask resize, memory-bound 검사 passed |
+| Multiplex size | Object 3, 16, 17개의 round-trip 및 padding 검사 통과 |
+| Conditioning | Closest-frame 선택과 고정된 temporal sine-position literal 통과 |
+| Edge case | Empty detection, single-frame tracking, non-finite output 거부, Pillow mode-F mask resize, memory-bound 검사 통과 |
 
 ### 5.2 실제 F32 cat segmentation
 
@@ -99,11 +98,11 @@ Frame-0 detection을 통과한 결과가 없는 video는 frame metadata와 함�
 
 3-frame 640x360 traffic fixture는 실제 자동차 9대를 초기화하고 instance row 27개와 비어 있지 않은 mask 27개를 생성한다. 모든 frame에 object 9개가 모두 있으며, 안정적인 `object_id` 값, 0.01 이내의 score, 2 pixel 이내의 box, mask별 IoU 0.95 이상이 고정된 upstream reference와 일치한다. 모든 reference foreground count는 0보다 크고, 실제 mask는 각 reference와 양의 overlap을 가지므로 비어 있지 않다.
 
-Tracker는 frame 0 이후 각 frame에 한 번씩, object별 호출이 아니라 정확히 두 번의 `track_step` 호출을 기록한다. 같은 실제 test는 single-frame contract와 empty-threshold contract도 검증한다. 이 test는 통합 head에서 31.60초에 passed했다.
+Tracker는 frame 0 이후 각 frame에 한 번씩, object별 호출이 아니라 정확히 두 번의 `track_step` 호출을 기록한다. 같은 실제 test는 single-frame contract와 empty-threshold contract도 검증한다. 이 test는 통합 head에서 31.60초에 통과했다.
 
 ### 5.4 기존 SAM 3 regression
 
-최종 binary는 focused run에서 accelerator 기반 case 6개를 ignored한 채 focused SAM 3 unit test 15개를 passed했다. 이어서 기존 실제 BF16 reference case 네 개를 모두 34.69초에 passed했다. 대상은 24-layer text parity, text-only cat segmentation, box-prompt segmentation, three-frame video tracking이다. Cat mask IoU는 1.0과 1.0을 유지하고, box-prompt mask IoU는 0.9999825와 1.0을 유지하며, text projection은 BF16 동작을 유지한다.
+최종 binary는 focused run에서 accelerator 기반 case 6개를 ignored한 채 focused SAM 3 unit test 15개를 통과했다. 이어서 기존 실제 BF16 reference case 네 개를 모두 34.69초에 통과했다. 대상은 24-layer text parity, text-only cat segmentation, box-prompt segmentation, three-frame video tracking이다. Cat mask IoU는 1.0과 1.0을 유지하고, box-prompt mask IoU는 0.9999825와 1.0을 유지하며, text projection은 BF16 동작을 유지한다.
 
 실제 affine 4-bit checkpoint도 로드되어 6.38초에 prompt 기반 segmentation을 완료했다. 이는 공용 detector, FPN, validation, loader 변경이 BF16과 quantized SAM 3 path를 모두 보존함을 확인한다.
 
@@ -112,18 +111,18 @@ Tracker는 frame 0 이후 각 frame에 한 번씩, object별 호출이 아니라
 | Log | 근거 |
 |---|---|
 | `issue-2430-integrated-test-compile.log` | 통합 test-fast library 및 CLI test harness를 함께 build했으며 15분 43초에 exit 0 |
-| `issue-2430-integrated-gpu-tests.log` | 하나의 guarded batch에서 binary sampling 2개, prefix policy 1개, registry 4개, redirect 1개, SAM 3.1 unit 14개, SAM 3 unit 15개 및 모든 실제 SAM 3.1/SAM 3 case passed |
-| `issue-2430-integrated-dense-main-tests.log` | 통합 VDA module 13개와 MoGe 3 module 8개 passed |
-| `issue-2430-integrated-fast-contracts.log` | 통합 source의 repository contract check 8개 모두 passed |
-| `issue-2430-integrated-cli-build.log` | 통합 ROCm CLI binary가 6분 10초에 성공적으로 built |
+| `issue-2430-integrated-gpu-tests.log` | 하나의 guarded batch에서 binary sampling 2개, prefix policy 1개, registry 4개, redirect 1개, SAM 3.1 unit 14개, SAM 3 unit 15개 및 모든 실제 SAM 3.1/SAM 3 case 통과 |
+| `issue-2430-integrated-dense-main-tests.log` | 통합 VDA module 13개와 MoGe 3 module 8개 통과 |
+| `issue-2430-integrated-fast-contracts.log` | 통합 source의 repository contract check 8개 모두 통과 |
+| `issue-2430-integrated-cli-build.log` | 통합 ROCm CLI binary가 6분 10초에 빌드됐다 |
 | `issue-2430-integrated-cli-smoke.log` | Guarded SAM 3.1 및 VDA 짧은 실제 CLI prediction; exit 0 |
 | `issue-2430-integrated-cli-metrics.json` | Source commit, binary hash, 선택한 source frame, JSON/tensor shape, SAM mask parity, VDA finite/nonconstant output 검사; exit 0 |
 | `issue-2430-integrated-arch.json` | 예상된 modality, runtime, output kind를 가진 고유 VDA, MoGe 3, SAM 3.1 family |
-| `issue-2430-clippy-v2.log` | 통합 전 issue head `cargo clippy --lib --tests -- -D warnings`; 21분 4초에 passed |
+| `issue-2430-clippy-v2.log` | 통합 전 issue head `cargo clippy --lib --tests -- -D warnings`; 21분 4초에 통과 |
 
 통합 전 V6 runtime proof는 `.cache/epic-2382/sam31-reference/runtime-proof` 아래에 보존했다. 해당 test binary의 SHA-256은 `a7af693e828828b5f7b5d32b2949f9881c061aec9729d9711b077cec2ce7718c`였고, lint fix 이후 CLI binary의 SHA-256은 `c8dd6bb4d56a7fc447895ebfbe93790476c10e7d4a0ba4ae6be815b1a81a4bfb`였다. 이 근거를 이후 source revision에 다시 연결하지 않았다.
 
-중앙 통합 후 source commit `1fa3d7854d7e2fdbc29d6ededa8bd5b789a6abde`는 SHA-256 `2af2e335512cfd06872fbdc367c7edcec869bc27a963ac16c181139bc56b5d09`인 library test binary `target/test-fast/deps/mlxcel-d5e762440845331a`와 SHA-256 `4878babc21ab7d631b1371c96087d3d619b83b3245ada6900f64d04520919243`인 CLI binary `target/test-fast/mlxcel`을 생성했다. 이 source에서 `cargo fmt --all -- --check`, `git diff --check`, fast repository contract 8개가 모두 passed했다. 독립적인 구현 review와 security/performance review는 issue 구현에서 finding 없이 종료됐으며, 독립적인 최종 통합 review도 VDA, MoGe 3, SAM 3.1 union에서 production issue를 찾지 못했다.
+중앙 통합 후 source commit `1fa3d7854d7e2fdbc29d6ededa8bd5b789a6abde`는 SHA-256 `2af2e335512cfd06872fbdc367c7edcec869bc27a963ac16c181139bc56b5d09`인 library test binary `target/test-fast/deps/mlxcel-d5e762440845331a`와 SHA-256 `4878babc21ab7d631b1371c96087d3d619b83b3245ada6900f64d04520919243`인 CLI binary `target/test-fast/mlxcel`을 생성했다. 이 source에서 `cargo fmt --all -- --check`, `git diff --check`, fast repository contract 8개가 모두 통과했다. 독립적인 구현 review와 security/performance review는 issue 구현에서 finding 없이 종료됐으며, 독립적인 최종 통합 review도 VDA, MoGe 3, SAM 3.1 union에서 production issue를 찾지 못했다.
 
 ### 5.6 CLI artifact 및 dispatch 검증
 
@@ -137,7 +136,7 @@ VDA 및 MoGe 3 통합 후 최종 CLI binary는 source frame 0과 1을 사용하�
 
 ### 5.7 최종 통합 근거
 
-Video Depth Anything 및 MoGe 3와의 중앙 통합은 source commit `1fa3d7854d7e2fdbc29d6ededa8bd5b789a6abde`에서 완료됐다. 통합 test binary는 binary sampling selector, 공용 consecutive-prefix policy, dense registry와 redirect 검사, SAM 3.1 및 SAM 3 unit suite, 고정된 모든 실제 SAM 3.1 및 SAM 3 checkpoint case, focused VDA 및 MoGe 3 module suite를 passed했다. 통합 CLI binary도 짧은 실제 SAM 3.1 및 VDA smoke와 architecture dispatch 검사를 passed했다.
+Video Depth Anything 및 MoGe 3와의 중앙 통합은 source commit `1fa3d7854d7e2fdbc29d6ededa8bd5b789a6abde`에서 완료됐다. 통합 test binary는 binary sampling selector, 공용 consecutive-prefix policy, dense registry와 redirect 검사, SAM 3.1 및 SAM 3 unit suite, 고정된 모든 실제 SAM 3.1 및 SAM 3 checkpoint case, focused VDA 및 MoGe 3 module suite를 통과했다. 통합 CLI binary도 짧은 실제 SAM 3.1 및 VDA smoke와 architecture dispatch 검사를 통과했다.
 
 최종 PR #2575 CI는 아직 대기 중이며 이 보고서에서 완료된 근거로 주장하지 않는다.
 

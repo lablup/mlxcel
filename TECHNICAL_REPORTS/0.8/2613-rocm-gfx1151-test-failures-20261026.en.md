@@ -1,4 +1,4 @@
-# PR #2613: Clear the nine gfx1151 test failures in verify-rocm
+# Technical Report: PR #2613 - Clear the nine gfx1151 test failures in verify-rocm
 
 **Date**: 2026-10-26
 **Status**: Implemented and verified locally on gfx1151 (draft PR, not yet merged)

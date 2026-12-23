@@ -1,6 +1,9 @@
-# RoPE FMA numerics restored on CUDA
+# Technical Report: PR #3827 - RoPE FMA numerics restored on CUDA
 
-[PR #3827](https://github.com/lablup/mlxcel/pull/3827) · December 6, 2026 · Issue #3825
+**Date**: 2026-12-06
+**Status**: Completed
+**Languages**: Rust, C++
+**Risk Level**: Low
 
 ## Summary
 

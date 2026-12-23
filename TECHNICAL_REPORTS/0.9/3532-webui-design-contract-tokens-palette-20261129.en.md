@@ -1,7 +1,9 @@
-# PR #3532: Rewrite the WebUI design contract, tokens and mlxcel palette
+# Technical Report: PR #3532 - Rewrite the WebUI design contract, tokens and mlxcel palette
 
 **Date**: 2026-11-29
 **Status**: Draft PR, open (closes #3519; first sub-issue of epic #3526). Gates listed in the PR body pass; validated against the real `mlxcel-server --webui` binary at 390, 1024 and 1440 px
+**Languages**: Python, TypeScript
+**Risk Level**: Low
 
 ## Executive Summary
 

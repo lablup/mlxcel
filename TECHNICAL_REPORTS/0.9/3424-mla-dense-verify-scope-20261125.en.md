@@ -1,7 +1,9 @@
-# PR #3424: Exact token-only verify for the remaining MLA and dense families
+# Technical Report: PR #3424 - Exact token-only verify for the remaining MLA and dense families
 
 **Date**: 2026-11-25
 **Status**: Draft PR open (closes #3421). Validated on an M3 Ultra (512 GB) with `deepseek-v2-lite-chat-4bit-mlx`, `afm-4.5b`, `k2-horizon-0.9b`, `olmoe-1b-7b-0125-4bit`, `kimi-linear-48b-a3b-instruct-4bit` and both `longcat-flash-lite` checkpoints; narrow lib suites, clippy and the contract checks pass
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

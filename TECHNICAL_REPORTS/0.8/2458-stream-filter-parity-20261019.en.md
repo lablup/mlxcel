@@ -1,7 +1,9 @@
-# PR #2458: Align streamed tool-call and marker cleanup with non-streamed output
+# Technical Report: PR #2458 - Align streamed tool-call and marker cleanup with non-streamed output
 
 **Date**: 2026-10-19
 **Status**: Implemented and verified on CUDA (GB10) with gpt-oss-20b, Aya Vision, GLM-4.1V-Thinking and Kimi-VL on `mlxcel-server`; PR open
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Summary
 

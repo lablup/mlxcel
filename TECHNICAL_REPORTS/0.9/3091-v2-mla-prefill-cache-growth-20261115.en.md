@@ -2,6 +2,7 @@
 
 **Date**: 2026-11-15
 **Status**: Completed (the remaining gap is V2's decompressed cache layout)
+**Languages**: Rust
 **Risk Level**: Medium
 
 ## Executive Summary

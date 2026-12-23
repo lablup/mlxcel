@@ -1,9 +1,9 @@
-# PR #2516: repair the three contract breakages left by PR #2505
+# Technical Report: PR #2516 - repair the three contract breakages left by PR #2505
 
 **Date**: 2026-10-21
 **Status**: Completed
-**Risk Level**: High (contract/FFI)
 **Languages**: Rust, C++
+**Risk Level**: High (contract/FFI)
 
 ---
 
@@ -42,7 +42,7 @@ Clean. The two new port tables are `static const` function-local (immutable afte
 
 ### 2.2 Performance
 
-Negligible. The `select_kernel_port` success path is one read of the once-resolved static backend enum plus a switch — the same holder access the old direct call performed; `std::string` construction exists only on the throw path. Side benefit: non-Metal hosts no longer touch the Metal holder at all (the old direct call registered `fast::metal_kernel(...)` unconditionally, which was both the crash source and wasted work).
+Negligible. The `select_kernel_port` success path is one read of the once-resolved static backend enum plus a switch, the same holder access the old direct call performed; `std::string` construction exists only on the throw path. Side benefit: non-Metal hosts no longer touch the Metal holder at all (the old direct call registered `fast::metal_kernel(...)` unconditionally, which was both the crash source and wasted work).
 
 ### 2.3 Compatibility & Dependencies
 
@@ -66,7 +66,7 @@ Negligible. The `select_kernel_port` success path is one read of the once-resolv
 
 ### 3.2 Call sites fall back on `Err`
 
-Route: `is_ok().then_some((idx, wk, g))` with the `None` arm falling back to `route_weights` (the pre-kernel graph routing chain); null UniquePtrs are moved into an eagerly-built tuple that `then_some` discards — no dereference, no leak. Down-combine: `.is_ok().then(|| reshape(&out, ...))` is lazy, so `reshape` never evaluates on `Err`; falls back to `forward_with_expert_scales` + `moe_weighted_sum`. The direct-call test gate-then-expects per the `kernel_port.h:81-82` contract.
+Route: `is_ok().then_some((idx, wk, g))` with the `None` arm falling back to `route_weights` (the pre-kernel graph routing chain); null UniquePtrs are moved into an eagerly-built tuple that `then_some` discards: no dereference, no leak. Down-combine: `.is_ok().then(|| reshape(&out, ...))` is lazy, so `reshape` never evaluates on `Err`; falls back to `forward_with_expert_scales` + `moe_weighted_sum`. The direct-call test gate-then-expects per the `kernel_port.h:81-82` contract.
 
 ### 3.3 Down-combine gates on actual fast-route success (review adoption)
 
@@ -80,15 +80,15 @@ The down-combine dispatch initially gated on the env+backend gate (`route_kernel
 
 ## 4. Implementation Details
 
-**File: `src/lib/mlxcel-core/cpp/mlx_cxx_kernels.cpp`** — `inkling_route_ports()` and `inkling_down_combine_ports()` (`.metal` set, `.cuda = nullptr, .rocm = nullptr` explicit, `turbo4_delegated_ports` template); both direct holder calls replaced with `mlxcel::select_kernel_port`.
+**File: `src/lib/mlxcel-core/cpp/mlx_cxx_kernels.cpp`**: `inkling_route_ports()` and `inkling_down_combine_ports()` (`.metal` set, `.cuda = nullptr, .rocm = nullptr` explicit, `turbo4_delegated_ports` template); both direct holder calls replaced with `mlxcel::select_kernel_port`.
 
-**File: `src/lib/mlxcel-core/src/lib.rs`** — both bridge declarations `-> Result<()>`; launcher docs state the Err-reaches-production-through-fallback contract.
+**File: `src/lib/mlxcel-core/src/lib.rs`**: both bridge declarations `-> Result<()>`; launcher docs state the Err-reaches-production-through-fallback contract.
 
-**File: `src/models/inkling/mlp.rs`** — route call restructured with the `route_weights` fallback; down-combine falls back to the gather path; `down_parts` gates on `fast_route_ok`; the direct-call test gate-then-expects.
+**File: `src/models/inkling/mlp.rs`**: route call restructured with the `route_weights` fallback; down-combine falls back to the gather path; `down_parts` gates on `fast_route_ok`; the direct-call test gate-then-expects.
 
-**File: `docs/environment-variables.md`** — `MLXCEL_INKLING_MOE_KERNEL` row in "Hardware and kernel diagnostic variables".
+**File: `docs/environment-variables.md`**: `MLXCEL_INKLING_MOE_KERNEL` row in "Hardware and kernel diagnostic variables".
 
-**File: `src/models/switch_layers.rs`** — whitespace-only reflow.
+**File: `src/models/switch_layers.rs`**: whitespace-only reflow.
 
 ---
 

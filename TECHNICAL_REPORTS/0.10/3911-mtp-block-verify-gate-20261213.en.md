@@ -1,7 +1,6 @@
-# PR #3911 - Gate a block MTP verify for Mellum and Nemotron-H
+# Technical Report: PR #3911 - Gate a block MTP verify for Mellum and Nemotron-H
 
 **Date**: 2026-12-13
-**Reviewer**: -
 **Status**: Needs Follow-up (open draft at the time of writing; closes #3878; the throughput goal is a documented negative result, follow-up #3912)
 **Languages**: Rust
 **Risk Level**: Medium (changes the verify forward of two shipped drafters; every block width is guarded by a byte-identity probe and `MLXCEL_MTP_VERIFY_BLOCK=0` restores the old path)

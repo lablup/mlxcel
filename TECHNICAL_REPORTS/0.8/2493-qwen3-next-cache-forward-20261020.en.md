@@ -1,9 +1,9 @@
-# PR #2493: Qwen3-Next multi-token cache-forward fix
+# Technical Report: PR #2493 - Qwen3-Next multi-token cache-forward fix
 
 **Date**: 2026-10-20
 **Status**: Completed
-**Risk Level**: Medium
 **Languages**: Rust
+**Risk Level**: Medium
 
 ---
 

@@ -1,7 +1,8 @@
-# PR #1863 WebUI design system and provider integration report
+# Technical Report: PR #1863 - WebUI design system and provider integration report
 
 **Date**: 2026-09-13
 **Status**: Provider-backed shell plus approved 4185 macOS 27 style candidate implemented; Safari/VoiceOver/native-zoom targeted recheck and unavailable GB10 CI remain outside local validation
+**Languages**: Rust
 **Risk Level**: Medium
 
 ## Executive summary
@@ -57,7 +58,7 @@ At `62c4f259`, the branch incorporates the merged startup/security backend witho
 
 The pinned Playwright heading-level helper prioritizes native `h3` over explicit `aria-level`; direct Chromium AX inspection proves level 2, the expected name and non-ignored visibility across repeated common Tabs remounts. Browser and supplied-server CSP tests now assert that actual tree, and StrictMode units cover remounts. This is Chromium evidence, not native Safari proof.
 
-Hosted run 34801765896 passed 19 browser cases and failed only the old States screenshot. The new measured-progress example is grouped with unknown progress in its existing cell, lifecycle label casing is preserved, and only the independently reviewed Darwin/Linux States baselines are updated with exact provenance. All other baselines and strict thresholds are unchanged; the full hosted rerun remains pending at this documentation checkpoint. Root-owned actual secured-CSP execution and a targeted user Safari/VoiceOver recheck for the migrated DOM remain separate pending gates. Local bounded browser diagnostics ended cleanly before the root runtime build; no MLX/GPU tests were run by this unit.
+Hosted run 34801765896 passed 19 browser cases and failed only the old States screenshot. The new measured-progress example is grouped with unknown progress in its existing cell, lifecycle label casing is preserved, and only the independently reviewed Darwin/Linux States baselines are updated with exact provenance. All other baselines and strict thresholds are unchanged; the full hosted rerun remains pending at this documentation checkpoint. Root-owned actual secured-CSP execution and a targeted user Safari/VoiceOver recheck for the migrated DOM remain separate pending gates. Local bounded browser diagnostics completed before the root runtime build; no MLX/GPU tests were run by this unit.
 
 ### Migration gate results
 

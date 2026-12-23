@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-03
 **Author**: mlxcel maintainers
-**Reviewer**: implementation review cycle
 **Status**: Completed (CLI, library, clippy, and local real-checkpoint smoke are recorded in the PR; merge and broader integrated gates remain on the normal PR path)
 **Languages**: Rust, Markdown
 **Risk Level**: Medium (`mlxcel inspect` gains a new machine-readable contract, and resolver behavior now differs between text and JSON modes on cache misses)
@@ -31,7 +30,7 @@ The repository already had a unified memory estimator behind `mlxcel inspect`, `
 
 ### 1.3 Risk of leaving it unfixed
 
-Without a structured surface, every downstream integration would have to duplicate fragile parsing logic and would break on presentation-only CLI changes. More importantly, a partially machine-readable command is worse than none at all: once stdout carries both data and resolver chatter, automation cannot safely distinguish success from noise.
+Without a structured surface, every downstream integration would have to duplicate fragile parsing logic and would break on presentation-only CLI changes. In addition, a partially machine-readable command is worse than none at all: once stdout carries both data and resolver chatter, automation cannot safely distinguish success from noise.
 
 ---
 
@@ -77,7 +76,7 @@ The initial JSON branch would have slugified the raw `model_type`, but that woul
 
 The estimator already encoded the authoritative totals and fit decision. Reusing that state avoids dual logic and guarantees that the machine-readable and human-readable paths answer the same sizing question.
 
-The rejected alternative was parsing or reformatting the existing banner. That would have left two sources of truth and made wording-only text changes risky for automation.
+The rejected alternative was parsing or reformatting the existing banner. That would have duplicated the sizing logic and made wording-only text changes risky for automation.
 
 ### 3.2 Keep stdout pure by making JSON mode quiet and offline
 

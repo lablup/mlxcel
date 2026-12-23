@@ -12,7 +12,7 @@
 
 The SSE keepalive interval was declared three times, once per streaming surface. The compile-time assertion that gives the number its meaning, that it stays under the 60-second reverse-proxy idle default, named only one of the three. `/v1/responses` and the Anthropic-compatible surface could be raised past a proxy timeout and the build would not notice.
 
-This is not a case of three constants that happened to agree. It is one invariant with one enforcement point and two surfaces outside it. The fix keeps one definition, moves the assertion next to it so coverage follows from where it sits rather than from who remembered to import it, and routes the two `KeepAlive::default()` sites in `router_front.rs` through the newtype they were supposed to use.
+The three declarations encode one invariant, with one enforcement point and two surfaces left outside it. The fix keeps one definition, moves the assertion next to it so coverage follows from where it sits rather than from who remembered to import it, and routes the two `KeepAlive::default()` sites in `router_front.rs` through the newtype they were supposed to use.
 
 ---
 
@@ -26,7 +26,7 @@ Three surfaces stream: the chat and completion routes through `SseKeepAlive`, `/
 
 ### 1.2 Existing Issues
 
-- **The guard covered a third of what it described.** `const _: () = assert!(SSE_KEEPALIVE_INTERVAL_SECS < 60, ...)` lived in `streaming_tests.rs` and named the `streaming.rs` constant. The other two were file-private and unnamed by anything. Setting either to 61 compiled cleanly.
+- **The guard covered a third of what it described.** `const _: () = assert!(SSE_KEEPALIVE_INTERVAL_SECS < 60, ...)` lived in `streaming_tests.rs` and named the `streaming.rs` constant. The other two were file-private and unnamed by anything. Setting either to 61 compiled without error.
 - **The narrow coverage was drift, not scoping.** The module docs state the invariant for SSE generally, and the assertion's own message talks about "most reverse proxies", not about one route family. Nothing in the code said the Responses and Anthropic surfaces were deliberately exempt.
 - **`router_front.rs` bypassed the design.** Two sites built their responses with `KeepAlive::default()`. Under axum 0.7.9 that is 15 seconds, so it was not a live bug, but `streaming.rs` states plainly why the inner `KeepAlive` is private: "to prevent callers from constructing a mismatched keepalive independently". These two sites were exactly that. Lowering the shared constant for proxy compatibility would have left them at 15 with no diagnostic.
 - **A test module was load-bearing for a production invariant.** The assertion is a compile-time check, so putting it in `streaming_tests.rs` worked, but it made the guard's existence depend on a `#[cfg(test)]`-adjacent file that a reader auditing the constant would not think to open.
@@ -53,7 +53,7 @@ The obvious next step, collapsing the three newtypes into one, is wrong and the 
 
 ### 2.3 The `router_front.rs` Sites Are the Same Defect Seen From the Other End
 
-`KeepAlive::default()` is not a third copy of the constant, it is the absence of one: it takes whatever axum's default happens to be. That it currently equals 15 is a coincidence of the pinned version, not a property anyone chose. Routing both through `SseKeepAlive::default_for_long_prefill()` ties them to the same definition as everything else, and leaves no way to construct an SSE keepalive in `src/server/` that is not derived from `SSE_KEEPALIVE_INTERVAL_SECS`.
+`KeepAlive::default()` does not copy the constant; it inherits whatever axum's default happens to be. That it currently equals 15 is a coincidence of the pinned version, not a property anyone chose. Routing both through `SseKeepAlive::default_for_long_prefill()` ties them to the same definition as everything else, and leaves no way to construct an SSE keepalive in `src/server/` that is not derived from `SSE_KEEPALIVE_INTERVAL_SECS`.
 
 ### 2.4 Verifying the Guard Is Not Vacuous
 
@@ -64,7 +64,7 @@ error[E0080]: evaluation panicked: SSE keepalive interval must be less than the 
   --> src/server/streaming.rs:77:15
 ```
 
-Setting the constant to 61 fails the build at the assertion, by name, with the message intact. The value was reverted immediately. The point of running it is that before this change the same edit to either of the other two constants compiled cleanly, so the guard's reach is what changed, not its wording.
+Setting the constant to 61 fails the build at the assertion, by name, with the message intact. The value was reverted immediately. The point of running it is that before this change the same edit to either of the other two constants compiled without error, so the guard's reach is what changed, not its wording.
 
 The reach widened on a second axis that was not obvious going in. `streaming_tests.rs` is included as `#[cfg(test)] #[path = "streaming_tests.rs"] mod tests;`, so the assertion was const-evaluated only in test builds. As a module-level `const _` in `streaming.rs` it is evaluated in every build, which is why the check above reproduces under a plain `cargo check --lib`. The guard now covers three surfaces instead of one and all profiles instead of test-only.
 
