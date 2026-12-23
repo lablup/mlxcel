@@ -971,13 +971,7 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
         // the emitted args, so the loaded buffers line up with the graph.
         if moe_layer {
             let m = cfg.moe.as_ref().expect("a MoE layer has a MoeConfig");
-            // `{p}{prefix}.` under the MoE prefix; Gemma 4's MoE tensors sit
-            // directly under the layer (an empty prefix, #4233).
-            let mp = if m.weight_prefix.is_empty() {
-                p.clone()
-            } else {
-                format!("{p}{}.", m.weight_prefix)
-            };
+            let mp = crate::weight_names::moe_tensor_prefix(&p, m.weight_prefix);
             let expert = |out: &mut Vec<WeightSpec>, name: String| push_expert(out, cfg, name);
             let names = m.names;
             let router = names

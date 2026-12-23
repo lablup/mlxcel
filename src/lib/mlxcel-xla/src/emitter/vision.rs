@@ -415,18 +415,15 @@ pub(crate) fn emit_vision_diagnostics(config: &LlavaVisionConfig) -> String {
 mod tests {
     use super::*;
 
-    fn pinned() -> Option<LlavaVisionConfig> {
-        let path = std::path::Path::new("/tmp/mlxcel-llava-hf-1090956d");
-        path.join("config.json")
-            .is_file()
-            .then(|| LlavaVisionConfig::from_model_dir(path).unwrap())
+    fn pinned() -> LlavaVisionConfig {
+        let path = std::env::var_os("LLAVA_HF_MODEL_DIR").expect("LLAVA_HF_MODEL_DIR");
+        LlavaVisionConfig::from_model_dir(std::path::Path::new(&path)).unwrap()
     }
 
     #[test]
+    #[ignore = "requires LLAVA_HF_MODEL_DIR pointing at a llava-hf/llava-interleave-qwen-0.5b checkpoint"]
     fn pinned_siglip_graph_has_exact_unbatched_output_contract() {
-        let Some(config) = pinned() else {
-            return;
-        };
+        let config = pinned();
         let mlir = emit_vision(&config);
         assert!(mlir.contains("stablehlo.convolution"));
         assert!(mlir.contains("stablehlo.reduce"));
@@ -470,10 +467,9 @@ mod tests {
 
     #[cfg(feature = "iree")]
     #[test]
+    #[ignore = "requires LLAVA_HF_MODEL_DIR pointing at a llava-hf/llava-interleave-qwen-0.5b checkpoint"]
     fn pinned_siglip_graph_compiles_for_cpu() {
-        let Some(config) = pinned() else {
-            return;
-        };
+        let config = pinned();
         let mlir = emit_vision(&config);
         let compiler = crate::iree::iree_compile_bin().unwrap();
         let cache = std::env::temp_dir().join("mlxcel-xla-vision-emitter-test");

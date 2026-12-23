@@ -172,6 +172,21 @@ fn tiny_model() -> Gemma3nLanguageModel {
     Gemma3nLanguageModel::from_weights(&tiny_weights(), &config, "lm").expect("tiny model loads")
 }
 
+/// A `layer_types` list that does not name every layer is a load error (#4254).
+#[test]
+fn a_layer_types_list_of_another_length_is_refused() {
+    let mut config: TextConfig = serde_json::from_str(TINY_CONFIG).expect("tiny config parses");
+    config.layer_types.push("full_attention".to_string());
+    let err = match Gemma3nLanguageModel::from_weights(&tiny_weights(), &config, "lm") {
+        Ok(_) => panic!("5 layer_types for 4 layers loaded"),
+        Err(err) => err,
+    };
+    assert!(
+        err.contains("`layer_types` has 5 entries for `num_hidden_layers = 4`"),
+        "{err}"
+    );
+}
+
 fn tiny_batched_model(num_kv_shared_layers: usize) -> Gemma3nModel {
     let mut config: serde_json::Value =
         serde_json::from_str(TINY_CONFIG).expect("tiny config JSON parses");

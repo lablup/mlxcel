@@ -378,7 +378,8 @@ impl LayerW {
 
 struct Args {
     embed: Val,
-    final_norm: Val,
+    /// `None` for a norm without a weight (`Config::norm_weightless`).
+    final_norm: Option<Val>,
     /// Final-norm affine bias (`Some` for a LayerNorm arch, #498).
     final_norm_bias: Option<Val>,
     /// Untied LM head (`None` when tied; the tail then reuses `embed`).
@@ -702,22 +703,15 @@ fn head_weight<'a>(embed: &'a Val, lm_head: &'a Option<Val>) -> &'a Val {
 
 /// Take a block or final norm weight (`[hidden]`). A non-parametric LayerNorm
 /// (`Config::norm_weightless`, OLMo, #4194) has no such tensor, so no argument is
-/// declared and the norm multiplies by a constant one; `weights::weight_specs`
-/// skips the same tensors. Every other config declares the argument exactly as
-/// before, byte-identical.
+/// declared and the norm has no scale to multiply by; `weights::weight_specs`
+/// skips the same tensors.
 fn take_norm_weight(
-    b: &mut Builder,
     decls: &mut Vec<ArgDecl>,
     idx: &mut usize,
     c: &Config,
     loc: String,
-) -> Val {
-    if c.norm_weightless {
-        let one = b.const_f32(1.0);
-        b.broadcast(&one, &[], vec![c.hidden])
-    } else {
-        take_arg(decls, idx, Ty::f32(vec![c.hidden]), loc)
-    }
+) -> Option<Val> {
+    (!c.norm_weightless).then(|| take_arg(decls, idx, Ty::f32(vec![c.hidden]), loc))
 }
 
 /// Take the final-norm affine bias `params['final_norm_bias']` (`[H]`) for a
@@ -802,8 +796,11 @@ fn take_layer_weights(
     // input_layernorm: present unless the reordered (OLMo) post-norm drops it.
     let in_ln = c
         .has_input_norm()
-        .then(|| take_norm_weight(b, decls, idx, c, p("in_ln")));
-    let post_ln = has_post.then(|| take_norm_weight(b, decls, idx, c, p("post_ln")));
+        .then(|| take_norm_weight(decls, idx, c, p("in_ln")))
+        .flatten();
+    let post_ln = has_post
+        .then(|| take_norm_weight(decls, idx, c, p("post_ln")))
+        .flatten();
     let up = dense_mlp.then(|| take_weight(b, decls, idx, c, inter, h, p("up")));
     let (wk, wo, wq, wv, mla) = if !has_attn {
         (None, None, None, None, None)
@@ -919,10 +916,12 @@ fn take_layer_weights(
     // Feed-forward norms. Gemma2/3 add pre AND post; OLMo2/3 add post only.
     let pre_ff_ln = c
         .has_pre_ff_norm()
-        .then(|| take_norm_weight(b, decls, idx, c, p("pre_ff_ln")));
+        .then(|| take_norm_weight(decls, idx, c, p("pre_ff_ln")))
+        .flatten();
     let post_ff_ln = c
         .has_post_ff_norm()
-        .then(|| take_norm_weight(b, decls, idx, c, p("post_ff_ln")));
+        .then(|| take_norm_weight(decls, idx, c, p("post_ff_ln")))
+        .flatten();
     // #498 optional handles, appended after the feed-forward norms in the canonical
     // order `weight_specs` (`weights.rs`) mirrors: the LayerNorm affine biases (in_ln
     // then, when present, post_ln), the o_proj bias, then the MLP biases (down, gate,
@@ -1275,8 +1274,8 @@ fn build_arg_schema(b: &mut Builder, c: &Config, scalar_abi: bool) -> (Vec<ArgDe
         Ty::f32(vec![v, h]),
         "params['embed']".into(),
     );
-    let final_norm = take_norm_weight(b, &mut decls, &mut idx, c, "params['final_norm']".into());
-    let final_norm = plamo2::offset_final_norm(b, c, final_norm);
+    let final_norm = take_norm_weight(&mut decls, &mut idx, c, "params['final_norm']".into());
+    let final_norm = final_norm.map(|w| plamo2::offset_final_norm(b, c, w));
     let final_norm_bias = take_final_norm_bias(&mut decls, &mut idx, c);
     let lm_head = take_lm_head(&mut decls, &mut idx, c, b);
     // Model-level per-layer input embedding weights (#4234), after the head
@@ -1519,7 +1518,8 @@ fn emit_consts(b: &mut Builder, c: &Config) -> Consts {
 }
 
 /// RMSNorm: x * rsqrt(mean(x*x) + eps) * w, all over the single feature axis.
-fn rms_norm(b: &mut Builder, x: &Val, w: &Val, k: &Consts, hidden: usize) -> Val {
+/// `w` is `None` for a norm without a weight, which has nothing to multiply by.
+fn rms_norm(b: &mut Builder, x: &Val, w: Option<&Val>, k: &Consts, hidden: usize) -> Val {
     let sq = b.multiply(x, x);
     let ssum = b.reduce_add(&sq, 0, &k.zero); // scalar
     let mean = b.divide(&ssum, &k.hidden_f); // scalar
@@ -1527,7 +1527,10 @@ fn rms_norm(b: &mut Builder, x: &Val, w: &Val, k: &Consts, hidden: usize) -> Val
     let r = b.rsqrt(&meps);
     let rb = b.broadcast(&r, &[], vec![hidden]);
     let xr = b.multiply(x, &rb);
-    b.multiply(&xr, w)
+    match w {
+        Some(w) => b.multiply(&xr, w),
+        None => xr,
+    }
 }
 
 /// Gemma `(1 + weight)` norm scale (`weight + 1` over a `[dim]` feature axis).
@@ -1549,6 +1552,16 @@ fn norm_w(b: &mut Builder, w: &Val, c: &Config, k: &Consts, hidden: usize) -> Va
     }
 }
 
+/// [`norm_w`] of a norm the config places in the block, or of the final norm:
+/// `None` for a norm without a weight ([`Config::norm_weightless`]).
+fn scale_norm_w(b: &mut Builder, w: &Option<Val>, c: &Config, k: &Consts) -> Option<Val> {
+    assert!(
+        w.is_some() || c.norm_weightless,
+        "a norm with a weight has its argument"
+    );
+    w.as_ref().map(|w| norm_w(b, w, c, k, c.hidden))
+}
+
 /// Single-token (`[hidden]`) normalization: RMSNorm (the Llama family, byte-exact
 /// `rms_norm`) or, for a LayerNorm arch (`c.layernorm`, issue #498), mean-subtract
 /// LayerNorm `w * (x - mean) * rsqrt(var + eps)` with an optional affine `bias`.
@@ -1559,7 +1572,7 @@ fn normalize(
     c: &Config,
     k: &Consts,
     x: &Val,
-    w: &Val,
+    w: Option<&Val>,
     bias: Option<&Val>,
     hidden: usize,
 ) -> Val {
@@ -1577,7 +1590,10 @@ fn normalize(
     let r = b.rsqrt(&veps);
     let rb = b.broadcast(&r, &[], vec![hidden]);
     let xn = b.multiply(&xc, &rb);
-    let out = b.multiply(&xn, w);
+    let out = match w {
+        Some(w) => b.multiply(&xn, w),
+        None => xn,
+    };
     match bias {
         Some(bb) => b.add(&out, bb),
         None => out,
@@ -1592,7 +1608,7 @@ fn normalize_seq(
     c: &Config,
     k: &Consts,
     x: &Val,
-    w: &Val,
+    w: Option<&Val>,
     bias: Option<&Val>,
     n: usize,
     hidden: usize,
@@ -1613,8 +1629,13 @@ fn normalize_seq(
     let r = b.rsqrt(&veps); // [n]
     let rb = b.broadcast(&r, &[0], vec![n, hidden]);
     let xn = b.multiply(&xc, &rb);
-    let wb = b.broadcast(w, &[1], vec![n, hidden]);
-    let out = b.multiply(&xn, &wb);
+    let out = match w {
+        Some(w) => {
+            let wb = b.broadcast(w, &[1], vec![n, hidden]);
+            b.multiply(&xn, &wb)
+        }
+        None => xn,
+    };
     match bias {
         Some(bb) => {
             let bbc = b.broadcast(bb, &[1], vec![n, hidden]);
@@ -1903,14 +1924,8 @@ fn emit_mlp_body(
         return down;
     }
     if c.has_post_ff_norm() {
-        let w = norm_w(
-            b,
-            lw.post_ff_ln.as_ref().expect("post_ff_ln"),
-            c,
-            k,
-            c.hidden,
-        );
-        layout.norm(b, c, k, &down, &w, None)
+        let w = scale_norm_w(b, &lw.post_ff_ln, c, k);
+        layout.norm(b, c, k, &down, w.as_ref(), None)
     } else {
         down
     }
@@ -2126,23 +2141,15 @@ fn emit_parallel_moe_ffn(
     let h = c.hidden;
     let dense = emit_mlp_core(b, c, k, layout, hn, lw);
     let w = norm_w(b, post_dense, c, k, h);
-    let h1 = layout.norm(b, c, k, &dense, &w, None);
+    let h1 = layout.norm(b, c, k, &dense, Some(&w), None);
     let w = norm_w(b, pre_experts, c, k, h);
-    let experts_in = layout.norm(b, c, k, x, &w, None);
+    let experts_in = layout.norm(b, c, k, x, Some(&w), None);
     let routed = emit_moe_rows(b, c, k, layout, &experts_in, Some(x), lw);
     let w = norm_w(b, post_experts, c, k, h);
-    let h2 = layout.norm(b, c, k, &routed, &w, None);
+    let h2 = layout.norm(b, c, k, &routed, Some(&w), None);
     let sum = b.add(&h1, &h2);
-    let w = norm_w(
-        b,
-        lw.post_ff_ln
-            .as_ref()
-            .expect("a parallel MoE layer has post_ff_ln"),
-        c,
-        k,
-        h,
-    );
-    layout.norm(b, c, k, &sum, &w, None)
+    let w = scale_norm_w(b, &lw.post_ff_ln, c, k);
+    layout.norm(b, c, k, &sum, w.as_ref(), None)
 }
 
 /// The sequential MLP's pre-norm at the layout's rank: the RAW residual for the
@@ -2431,7 +2438,7 @@ impl AttnLayout {
         c: &Config,
         k: &Consts,
         x: &Val,
-        w: &Val,
+        w: Option<&Val>,
         bias: Option<&Val>,
     ) -> Val {
         match self {
@@ -3663,8 +3670,9 @@ fn emit_mla_attention(
 
 /// The input RMSNorm applied at a layout's rank: the Gemma `(1 + w)` weight offset
 /// (a no-op handle-copy for the non-Gemma families) followed by the layout's
-/// rank-appropriate RMSNorm. The OLMo reordered post-norm has NO input norm
+/// rank-appropriate norm. The OLMo2/3 reordered post-norm has NO input norm
 /// (`w_raw` is `None`), so the attention projects the raw residual unchanged.
+/// OLMo's norms are there but have no weight (`Config::norm_weightless`).
 fn arch_norm(
     b: &mut Builder,
     c: &Config,
@@ -3674,13 +3682,12 @@ fn arch_norm(
     w_raw: &Option<Val>,
     bias: Option<&Val>,
 ) -> Val {
-    match w_raw {
-        Some(w_raw) => {
-            let w = norm_w(b, w_raw, c, k, c.hidden);
-            layout.norm(b, c, k, x, &w, bias)
-        }
-        None => x.clone(),
+    let weightless = c.norm_weightless && c.has_input_norm();
+    if w_raw.is_none() && !weightless {
+        return x.clone();
     }
+    let w = scale_norm_w(b, w_raw, c, k);
+    layout.norm(b, c, k, x, w.as_ref(), bias)
 }
 
 /// The post-attention RMSNorm on the attention output before the residual, for the
@@ -3696,12 +3703,8 @@ fn post_attn_norm(
     lw: &LayerW,
 ) -> Val {
     if c.has_post_attn_norm() {
-        let post_ln = lw
-            .post_ln
-            .as_ref()
-            .expect("post-attn norm arch has post_ln");
-        let w = norm_w(b, post_ln, c, k, c.hidden);
-        layout.norm(b, c, k, &attn_out, &w, None)
+        let w = scale_norm_w(b, &lw.post_ln, c, k);
+        layout.norm(b, c, k, &attn_out, w.as_ref(), None)
     } else {
         attn_out
     }
@@ -4317,8 +4320,16 @@ fn emit_decode_impl(
     // --- tail: final norm (+ LayerNorm bias) + LM head (tied embed or untied
     // lm_head), the arch's final logit scaling (Gemma soft-cap / Cohere multiply /
     // Granite / MiniCPM divide), then optional on-device argmax ---
-    let final_w = norm_w(&mut b, &a.final_norm, c, &k, h);
-    let xf = normalize(&mut b, c, &k, &x, &final_w, a.final_norm_bias.as_ref(), h);
+    let final_w = scale_norm_w(&mut b, &a.final_norm, c, &k);
+    let xf = normalize(
+        &mut b,
+        c,
+        &k,
+        &x,
+        final_w.as_ref(),
+        a.final_norm_bias.as_ref(),
+        h,
+    );
     let logits = b.linear_proj(&xf, head_weight(&a.embed, &a.lm_head)); // [V]
     let logits = apply_logit_scale(&mut b, c, logits);
     let (out_val, out_ty) = if sample {
@@ -4397,7 +4408,8 @@ fn emit_decode_impl(
 
 struct BatchedArgs {
     embed: Val,
-    final_norm: Val,
+    /// `None` for a norm without a weight (`Config::norm_weightless`).
+    final_norm: Option<Val>,
     final_norm_bias: Option<Val>,
     lm_head: Option<Val>,
     layers: Vec<LayerW>,
@@ -4426,8 +4438,8 @@ fn build_batched_arg_schema(
         Ty::f32(vec![v, h]),
         "params['embed']".into(),
     );
-    let final_norm = take_norm_weight(b, &mut decls, &mut idx, c, "params['final_norm']".into());
-    let final_norm = plamo2::offset_final_norm(b, c, final_norm);
+    let final_norm = take_norm_weight(&mut decls, &mut idx, c, "params['final_norm']".into());
+    let final_norm = final_norm.map(|w| plamo2::offset_final_norm(b, c, w));
     let final_norm_bias = take_final_norm_bias(&mut decls, &mut idx, c);
     let lm_head = take_lm_head(&mut decls, &mut idx, c, b);
 
@@ -4544,7 +4556,7 @@ pub fn emit_decode_batched_with(
     if c.layer_attn_table.is_some() {
         return Err(
             "the OpenXLA uniform batched decode graph does not support per-layer \
-             attention shapes (Gemma 4) or schedules (Llama 4); use the ragged decode graph"
+             attention shapes (Gemma 4) or schedules (Llama 4, gpt-oss); use the ragged decode graph"
                 .to_string(),
         );
     }
@@ -4552,6 +4564,13 @@ pub fn emit_decode_batched_with(
         return Err(
             "uniform batched decode keeps its own attention, which has no \
                     attention sinks; use the ragged decode for this model"
+                .to_string(),
+        );
+    }
+    if c.norm_weightless {
+        return Err(
+            "the OpenXLA uniform batched decode graph has no LayerNorm without a \
+             weight (OLMo); use the ragged decode graph"
                 .to_string(),
         );
     }
@@ -4625,7 +4644,7 @@ fn emit_decode_batched_impl(c: &Config, bsz: usize, sample: bool, precision: Pre
             .in_ln
             .as_ref()
             .expect("uniform-B batched decode is emitted only for pre-norm archs");
-        let hn = rms_norm_seq(&mut b, &x, in_ln, &k, bsz, h); // [B, H]
+        let hn = rms_norm_seq(&mut b, &x, Some(in_ln), &k, bsz, h); // [B, H]
         let q = b.linear_seq_proj(&hn, lw.wq.as_ref().expect("ordinary q projection")); // [B, qd]
         let q = add_proj_bias_seq(&mut b, q, &lw.bq, bsz, nq * d);
         let q = b.reshape(&q, vec![bsz, nq, d]);
@@ -4720,7 +4739,7 @@ fn emit_decode_batched_impl(c: &Config, bsz: usize, sample: bool, precision: Pre
             let hn2 = rms_norm_seq(
                 &mut b,
                 &x,
-                lw.post_ln.as_ref().expect("batched decode: post_ln"),
+                Some(lw.post_ln.as_ref().expect("batched decode: post_ln")),
                 &k,
                 bsz,
                 h,
@@ -4732,7 +4751,7 @@ fn emit_decode_batched_impl(c: &Config, bsz: usize, sample: bool, precision: Pre
             let hn2 = rms_norm_seq(
                 &mut b,
                 &x,
-                lw.post_ln.as_ref().expect("batched decode: post_ln"),
+                Some(lw.post_ln.as_ref().expect("batched decode: post_ln")),
                 &k,
                 bsz,
                 h,
@@ -4753,7 +4772,7 @@ fn emit_decode_batched_impl(c: &Config, bsz: usize, sample: bool, precision: Pre
 
     // --- tail: final norm + LM head (tied embed or untied lm_head) -> [B, V],
     // optional per-row argmax ---
-    let xf = rms_norm_seq(&mut b, &x, &a.final_norm, &k, bsz, h); // [B, H]
+    let xf = rms_norm_seq(&mut b, &x, a.final_norm.as_ref(), &k, bsz, h); // [B, H]
     let logits = b.linear_seq_proj(&xf, head_weight(&a.embed, &a.lm_head)); // [B, V]
     let (out_val, out_ty) = if sample {
         let tok = b.argmax_batched(&logits);
@@ -4799,7 +4818,8 @@ fn emit_decode_batched_impl(c: &Config, bsz: usize, sample: bool, precision: Pre
 
 struct RaggedArgs {
     embed: Val,
-    final_norm: Val,
+    /// `None` for a norm without a weight (`Config::norm_weightless`).
+    final_norm: Option<Val>,
     final_norm_bias: Option<Val>,
     lm_head: Option<Val>,
     /// The model-level per-layer input embedding weights (#4234).
@@ -4830,8 +4850,8 @@ fn build_ragged_arg_schema(b: &mut Builder, c: &Config, bsz: usize) -> (Vec<ArgD
         Ty::f32(vec![v, h]),
         "params['embed']".into(),
     );
-    let final_norm = take_norm_weight(b, &mut decls, &mut idx, c, "params['final_norm']".into());
-    let final_norm = plamo2::offset_final_norm(b, c, final_norm);
+    let final_norm = take_norm_weight(&mut decls, &mut idx, c, "params['final_norm']".into());
+    let final_norm = final_norm.map(|w| plamo2::offset_final_norm(b, c, w));
     let final_norm_bias = take_final_norm_bias(&mut decls, &mut idx, c);
     let lm_head = take_lm_head(&mut decls, &mut idx, c, b);
     // Model-level per-layer input embedding weights (#4234), after the head
@@ -5054,13 +5074,13 @@ fn emit_decode_ragged_impl(
         );
     }
 
-    let final_w = norm_w(&mut b, &a.final_norm, c, &k, h);
+    let final_w = scale_norm_w(&mut b, &a.final_norm, c, &k);
     let xf = normalize_seq(
         &mut b,
         c,
         &k,
         &x,
-        &final_w,
+        final_w.as_ref(),
         a.final_norm_bias.as_ref(),
         bsz,
         h,
@@ -5155,7 +5175,8 @@ struct DeepStackPrefillInput {
 /// - embeddings: `embeddings`, `positions`, `real_len`, `attention_bias`.
 struct PrefillArgs {
     embed: Val,
-    final_norm: Val,
+    /// `None` for a norm without a weight (`Config::norm_weightless`).
+    final_norm: Option<Val>,
     final_norm_bias: Option<Val>,
     lm_head: Option<Val>,
     /// The model-level per-layer input embedding weights (#4234).
@@ -5185,8 +5206,8 @@ fn build_prefill_arg_schema(
         Ty::f32(vec![v, h]),
         "params['embed']".into(),
     );
-    let final_norm = take_norm_weight(b, &mut decls, &mut idx, c, "params['final_norm']".into());
-    let final_norm = plamo2::offset_final_norm(b, c, final_norm);
+    let final_norm = take_norm_weight(&mut decls, &mut idx, c, "params['final_norm']".into());
+    let final_norm = final_norm.map(|w| plamo2::offset_final_norm(b, c, w));
     let final_norm_bias = take_final_norm_bias(&mut decls, &mut idx, c);
     let lm_head = take_lm_head(&mut decls, &mut idx, c, b);
     // Model-level per-layer input embedding weights (#4234), after the head
@@ -5319,7 +5340,15 @@ fn build_prefill_arg_schema(
 }
 
 /// RMSNorm over a sequence: x:[Lp, H] -> per-row x * rsqrt(mean(x*x)+eps) * w.
-fn rms_norm_seq(b: &mut Builder, x: &Val, w: &Val, k: &Consts, lp: usize, hidden: usize) -> Val {
+/// `w` is `None` for a norm without a weight.
+fn rms_norm_seq(
+    b: &mut Builder,
+    x: &Val,
+    w: Option<&Val>,
+    k: &Consts,
+    lp: usize,
+    hidden: usize,
+) -> Val {
     let sq = b.multiply(x, x);
     let ssum = b.reduce_add(&sq, 1, &k.zero); // [Lp]
     let hb = b.broadcast(&k.hidden_f, &[], vec![lp]);
@@ -5329,6 +5358,9 @@ fn rms_norm_seq(b: &mut Builder, x: &Val, w: &Val, k: &Consts, lp: usize, hidden
     let r = b.rsqrt(&meps); // [Lp]
     let rb = b.broadcast(&r, &[0], vec![lp, hidden]); // [Lp, H]
     let xr = b.multiply(x, &rb);
+    let Some(w) = w else {
+        return xr;
+    };
     let wb = b.broadcast(w, &[1], vec![lp, hidden]); // [H] -> [Lp, H]
     b.multiply(&xr, &wb)
 }
@@ -5829,13 +5861,13 @@ fn emit_prefill_module(
 
     // --- tail: final norm (+ LayerNorm bias), take the row at real_len-1, LM head
     // (tied embed or untied lm_head), then the arch's final logit scaling ---
-    let final_w = norm_w(&mut b, &a.final_norm, c, &k, h);
+    let final_w = scale_norm_w(&mut b, &a.final_norm, c, &k);
     let xf = normalize_seq(
         &mut b,
         c,
         &k,
         &x,
-        &final_w,
+        final_w.as_ref(),
         a.final_norm_bias.as_ref(),
         lp,
         h,

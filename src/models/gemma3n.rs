@@ -40,6 +40,7 @@ use mlxcel_core::utils::{
 use mlxcel_core::utils::{create_causal_mask, create_sliding_window_prefill_mask_dense};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
+use mlxcel_model_spec::kv_sharing::{check_layer_types_len, first_kv_shared_layer};
 use serde::Deserialize;
 use std::path::Path;
 
@@ -95,7 +96,7 @@ impl TextConfig {
     }
 
     pub fn first_kv_shared_layer_idx(&self) -> usize {
-        self.num_hidden_layers - self.num_kv_shared_layers
+        first_kv_shared_layer(self.num_hidden_layers, self.num_kv_shared_layers)
     }
 }
 
@@ -1944,6 +1945,11 @@ impl Gemma3nLanguageModel {
             .map(|q| q.bits as i32)
             .unwrap_or(4);
 
+        check_layer_types_len(
+            "Gemma3n",
+            config.layer_types.len(),
+            config.num_hidden_layers,
+        )?;
         let first_kv_shared = config.first_kv_shared_layer_idx();
 
         // Embeddings

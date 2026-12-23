@@ -494,7 +494,7 @@ impl Config {
                     .moe
                     .as_ref()
                     .ok_or("a Nemotron-H E block has no MoE configuration")?;
-                let mp = format!("{p}{}.", moe.weight_prefix);
+                let mp = crate::weight_names::moe_tensor_prefix(&p, moe.weight_prefix);
                 let router = moe
                     .names
                     .router

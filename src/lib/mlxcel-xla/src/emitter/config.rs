@@ -1701,7 +1701,8 @@ impl Config {
         let mut attn_sinks = false;
         let mut mla: Option<MlaConfig> = None;
         // The per-layer attention table and block extras of a heterogeneous
-        // family (Gemma 4, #4199); set only through a dense family row.
+        // family (Gemma 4, #4199), set through its dense family row. gpt-oss
+        // stores a table for a schedule that does not alternate.
         let mut layer_attn_table = None;
         let mut value_norm = false;
         let mut layer_scalar = false;
@@ -2087,8 +2088,15 @@ impl Config {
                 attn_o_bias = ab;
                 attn_sinks = true;
                 tie_default = false;
-                (sliding_window, sliding_pattern) =
-                    super::moe_families::gpt_oss_attention_schedule(v, n_layers)?;
+                let schedule = super::moe_families::gpt_oss_attention_schedule(
+                    v,
+                    n_layers,
+                    u("num_key_value_heads")?,
+                    head_dim,
+                )?;
+                sliding_window = schedule.sliding_window;
+                sliding_pattern = schedule.sliding_pattern;
+                layer_attn_table = schedule.table;
             }
             other => {
                 // The table families are listed from the table itself, so a

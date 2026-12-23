@@ -452,6 +452,20 @@ pub(crate) fn moe_router_stem(scheme: WeightScheme) -> &'static str {
     }
 }
 
+/// The dotted prefix of a layer's MoE tensors: `{layer}{weight_prefix}.`, or
+/// the layer prefix itself for an empty `weight_prefix` (Gemma 4 keeps its MoE
+/// tensors directly under the layer, #4233). `layer` ends with a dot.
+///
+/// Used by: `weights::weight_specs` and the recurrent checkpoint validator
+/// (`emitter/recurrent_checkpoint.rs`).
+pub(crate) fn moe_tensor_prefix(layer: &str, weight_prefix: &str) -> String {
+    if weight_prefix.is_empty() {
+        layer.to_string()
+    } else {
+        format!("{layer}{weight_prefix}.")
+    }
+}
+
 /// The checkpoint tensor names in the emitter's exact arg order for `cfg`, matching
 /// `take_lm_head` / `take_layer_weights` in `emitter/model.rs`. This is the flat
 /// name view of the single ordering authority
@@ -485,6 +499,16 @@ mod tests {
         c.qkv_bias = qkv_bias;
         c.weight_scheme = scheme;
         c
+    }
+
+    #[test]
+    fn moe_tensor_prefix_joins_and_skips_an_empty_prefix() {
+        let layer = "backbone.layers.2.";
+        assert_eq!(
+            moe_tensor_prefix(layer, "mixer"),
+            "backbone.layers.2.mixer."
+        );
+        assert_eq!(moe_tensor_prefix(layer, ""), layer);
     }
 
     /// The Llama scheme reproduces the exact standard HF names the loader has
