@@ -267,17 +267,51 @@ pub fn serialize_cache_pool_sequence(
         .ok_or_else(|| anyhow::anyhow!("CachePool: sequence {id} not found"))?;
     let mut state = serialize_sequence_cache_set(cache_set, sampling_state, token_history);
 
-    state.paged_blocks = cache_pool
+    let contents = cache_pool
         .extract_paged_blocks(id)
-        .map_err(anyhow::Error::msg)?
-        .into_iter()
-        .map(|content| SerializablePagedBlock {
-            block_id: content.block_id.as_u64(),
-            layer_idx: content.layer_idx,
-            keys: extract_mlx_array_data(&content.keys),
-            values: extract_mlx_array_data(&content.values),
-        })
-        .collect();
+        .map_err(anyhow::Error::msg)?;
+    state.paged_blocks.reserve_exact(contents.len());
+    for batch in contents.chunks(BLOCKS_PER_EVAL) {
+        extract_paged_blocks_data(batch, &mut state.paged_blocks)?;
+    }
 
     Ok(state)
+}
+
+/// Blocks evaluated together. Evaluating each slab alone costs one GPU round
+/// trip per slab, which for a prompt of thousands of tokens took longer than
+/// computing and sending its KV (#4304). The bound limits the slab copies that
+/// are live at once.
+const BLOCKS_PER_EVAL: usize = 128;
+
+/// Read `contents` to the host in one evaluation.
+fn extract_paged_blocks_data(
+    contents: &[mlxcel_core::cache::PagedBlockContents],
+    blocks: &mut Vec<SerializablePagedBlock>,
+) -> Result<()> {
+    let slabs: Vec<_> = contents
+        .iter()
+        .flat_map(|content| [&content.keys, &content.values])
+        .map(|slab| mlxcel_core::contiguous(slab, false))
+        .collect();
+    let refs: Vec<&mlxcel_core::MlxArray> = slabs.iter().map(|slab| &**slab).collect();
+    mlxcel_core::try_eval_all(&refs).context("evaluate the paged KV blocks")?;
+    let read = |slab: &mlxcel_core::MlxArray| -> Result<RawTensorData> {
+        let mut data = vec![0; mlxcel_core::array_nbytes(slab)];
+        mlxcel_core::array_copy_bytes(slab, &mut data).context("read a paged KV block")?;
+        Ok(RawTensorData {
+            data,
+            shape: mlxcel_core::array_shape(slab),
+            dtype: mlxcel_core::array_dtype(slab),
+        })
+    };
+    for (content, slabs) in contents.iter().zip(slabs.chunks_exact(2)) {
+        blocks.push(SerializablePagedBlock {
+            block_id: content.block_id.as_u64(),
+            layer_idx: content.layer_idx,
+            keys: read(&slabs[0])?,
+            values: read(&slabs[1])?,
+        });
+    }
+    Ok(())
 }

@@ -611,6 +611,10 @@ pub fn validate_raw_tensor(tensor: &RawTensorData) -> anyhow::Result<()> {
 pub struct CacheIngestLimits {
     /// Maximum accepted wire frame size in bytes (whole buffer + metadata len).
     pub max_frame_bytes: usize,
+    /// Maximum JSON metadata size in bytes, checked before parsing: small JSON
+    /// expands a lot in memory. An unticketed version 1 or 2 frame is exempt,
+    /// because its tensors are inside the JSON.
+    pub max_metadata_bytes: usize,
     /// Maximum number of transferred paged blocks in one handoff.
     pub max_paged_blocks: usize,
     /// Maximum bytes for a single block slab (one K or one V slab).
@@ -623,6 +627,9 @@ impl Default for CacheIngestLimits {
             // 16 GiB: rejects absurd payloads while leaving headroom for a
             // large model / long context handoff, older JSON-framed versions included.
             max_frame_bytes: 16 << 30,
+            // 256 MiB: a block costs about 150 bytes of metadata, so this is
+            // several times what a 16 GiB payload of a small model needs.
+            max_metadata_bytes: 256 << 20,
             // 1,048,576 per-layer blocks: far above any realistic single-sequence
             // block table; the decode pool's block budget is the real bound.
             max_paged_blocks: 1 << 20,

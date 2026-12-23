@@ -236,6 +236,11 @@ mod ffi {
         /// Used by: the #632 lookahead decode pipeline.
         fn array_evaluated_bytes(arr: &MlxArray) -> Result<Vec<u8>>;
 
+        /// [`array_evaluated_bytes`] as one `memcpy` into `out`, for large
+        /// arrays. `out` must hold exactly `array_nbytes(arr)` bytes.
+        /// Used by: KV cache serialization for disaggregated inference
+        fn array_copy_bytes(arr: &MlxArray, out: &mut [u8]) -> Result<()>;
+
         /// Test-only. Build an evaluated uint32 array whose real, signalled
         /// event carries a synthetic backend error. Each call owns an
         /// independent error so tests can exercise consuming read boundaries.
@@ -283,6 +288,9 @@ mod ffi {
 
         /// Evaluate multiple arrays at once
         unsafe fn eval_all(arrays: &[*const MlxArray]);
+
+        /// Fallible counterpart of [`eval_all`]; use [`crate::try_eval_all`].
+        unsafe fn try_eval_all(arrays: &[*const MlxArray]) -> Result<()>;
 
         // Element-wise binary operations.
         /// Element-wise addition
@@ -4563,7 +4571,7 @@ pub use ffi::*;
 
 mod deferred_eval;
 // Shadows the glob-exported FFI `try_eval`: see `deferred_eval`.
-pub use deferred_eval::{EvalError, take_deferred_eval_error, try_eval};
+pub use deferred_eval::{EvalError, take_deferred_eval_error, try_eval, try_eval_all};
 
 /// The sorted flags of one `GatherMM` or `GatherQMM` node, as the primitive
 /// carries them (issue #2241).

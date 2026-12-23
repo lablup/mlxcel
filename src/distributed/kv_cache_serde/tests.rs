@@ -1261,3 +1261,115 @@ fn deserialize_cache_state_rejects_forged_metadata_length() {
         .to_string();
     assert!(err.contains("exceeds frame limit"), "{err}");
 }
+
+/// Metadata is parsed into much more memory than it takes on the wire, so its
+/// length is checked first. Tensors inside the JSON of an old unticketed frame
+/// do not count.
+#[test]
+fn metadata_is_bounded_before_it_is_parsed() {
+    let frame = |version: u8, json: &[u8]| {
+        let mut buf = vec![version, CacheType::Standard as u8];
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        buf.extend_from_slice(json);
+        buf
+    };
+    let limits = CacheIngestLimits {
+        max_metadata_bytes: 64,
+        ..CacheIngestLimits::default()
+    };
+    let refusal = |frame: &[u8], ticketed| {
+        let error = deserialize::decode_cache_frame(frame, &limits, ticketed).unwrap_err();
+        format!("{error:#}")
+    };
+    let invalid = [b'?'; 65];
+    for ticketed in [false, true] {
+        let error = refusal(&frame(CACHE_FORMAT_VERSION_V3, &invalid), ticketed);
+        assert!(error.contains("65 bytes, exceeds limit 64"), "{error}");
+        let error = refusal(&frame(CACHE_FORMAT_VERSION_V3, &invalid[..64]), ticketed);
+        assert!(error.contains("JSON"), "{error}");
+    }
+    for old in [CACHE_FORMAT_VERSION_V1, CACHE_FORMAT_VERSION_V2] {
+        let error = refusal(&frame(old, &invalid), false);
+        assert!(error.contains("JSON"), "{error}");
+        let error = refusal(&frame(old, &invalid), true);
+        assert!(error.contains("must have version 3"), "{error}");
+    }
+}
+
+/// Blocks are read in batches of 128. Each keeps its own id, layer, shape,
+/// dtype and bytes, also past the first batch.
+#[test]
+fn a_pool_sequence_of_several_batches_keeps_every_block() {
+    use mlxcel_core::cache::{CachePool, KVCache, PagedKvLayout, SequenceStateLayout};
+    struct Stub;
+    impl mlxcel_core::generate::LanguageModel for Stub {
+        fn forward(
+            &self,
+            _: &ffi::MlxArray,
+            _: &mut [KVCache],
+            _: Option<&ffi::MlxArray>,
+        ) -> ffi::UniquePtr<ffi::MlxArray> {
+            unreachable!("the test never runs the model")
+        }
+        fn make_caches(&self) -> Vec<KVCache> {
+            vec![KVCache::new(), KVCache::new()]
+        }
+        fn num_layers(&self) -> usize {
+            2
+        }
+        fn eos_token_ids(&self) -> Vec<i32> {
+            Vec::new()
+        }
+    }
+
+    const PER_LAYER: u64 = 70;
+    let mut payload = coherent_paged_payload();
+    payload.paged_blocks.clear();
+    let table = payload.paged_state.as_mut().unwrap();
+    for (layer, state) in table.layers.iter_mut().enumerate() {
+        state.block_ids = (0..PER_LAYER).map(|i| 1000 * layer as u64 + i).collect();
+        state.len = PER_LAYER as usize * HARDEN_BS;
+        for &id in &state.block_ids {
+            let mut block = harden_block(id, layer);
+            // Finite f16 values that differ in every block, K and V.
+            for (slab, sign) in [(&mut block.keys, 0x00), (&mut block.values, 0x80)] {
+                for (i, value) in slab.data.chunks_exact_mut(2).enumerate() {
+                    value[0] = (id % 1000) as u8;
+                    value[1] = sign | (layer as u8) << 5 | (i % 32) as u8;
+                }
+            }
+            payload.paged_blocks.push(block);
+        }
+    }
+    let tokens = PER_LAYER as usize * HARDEN_BS;
+    payload.metadata.prompt_len = tokens;
+    payload.metadata.current_offset = tokens as i32;
+    let sent = payload.paged_blocks.clone();
+
+    let mut pool = CachePool::new(1);
+    let layout = PagedKvLayout::uniform(2, HARDEN_BS, HARDEN_BS).unwrap();
+    let id = pool
+        .allocate_with_layout(&Stub, Some(SequenceStateLayout::paged_kv_cache(layout)))
+        .unwrap();
+    restore_into_cache_pool_sequence(payload, &mut pool, id).unwrap();
+    let read = serialize_cache_pool_sequence(&pool, id, None, Vec::new()).unwrap();
+
+    let table = &read.paged_state.as_ref().unwrap().layers;
+    let ids: Vec<(u64, usize)> = table
+        .iter()
+        .enumerate()
+        .flat_map(|(layer, state)| state.block_ids.iter().map(move |&id| (id, layer)))
+        .collect();
+    assert_eq!(ids.len(), 2 * PER_LAYER as usize);
+    assert_eq!(read.paged_blocks.len(), sent.len());
+    // The pool gave the blocks ids of its own and kept their order.
+    for ((block, sent), id) in read.paged_blocks.iter().zip(&sent).zip(ids) {
+        assert_eq!((block.block_id, block.layer_idx), id);
+        assert_eq!(block.layer_idx, sent.layer_idx);
+        for (got, want) in [(&block.keys, &sent.keys), (&block.values, &sent.values)] {
+            assert_eq!((&got.shape, got.dtype), (&want.shape, want.dtype));
+            assert_eq!(got.data, want.data);
+        }
+    }
+}

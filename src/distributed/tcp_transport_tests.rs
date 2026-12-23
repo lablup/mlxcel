@@ -126,6 +126,100 @@ async fn tcp_transport_send_recv_tensor_data() {
     recv_transport.shutdown().await.unwrap();
 }
 
+/// A server that reads frames of at most `frame` payload bytes, and a client.
+async fn small_frame_pair(frame: usize) -> (TcpTransport, TcpTransport, String) {
+    let config = TcpTransportConfig {
+        bind_address: "127.0.0.1:0".to_string(),
+        ..Default::default()
+    };
+    let client = TcpTransport::bind(config.clone()).await.unwrap();
+    let server = TcpTransport::bind(TcpTransportConfig {
+        max_frame_size: frame,
+        ..config
+    })
+    .await
+    .unwrap();
+    let address = server.local_addr().unwrap();
+    (server, client, address)
+}
+
+/// A message whose frame payload is exactly `frame` bytes.
+fn full_frame(id: u8, frame: usize) -> TransportMessage {
+    let message = TransportMessage::Control {
+        operation: "x".to_string(),
+        payload: vec![id; frame - 5].into(),
+    };
+    assert_eq!(serialize_message(&message).1.len(), frame);
+    message
+}
+
+/// Wait until `ready`, and then long enough for what must not follow it.
+async fn settle(ready: impl AsyncFn() -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while !ready().await {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the queue never filled");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+}
+
+/// Frames nobody receives are bounded by bytes, not only by count (#4304), and
+/// none is lost or reordered.
+#[tokio::test]
+async fn unreceived_frames_stay_inside_the_byte_budget() {
+    // Not a multiple of the budget's unit.
+    const FRAME: usize = 100_001;
+    let (server, client, address) = small_frame_pair(FRAME).await;
+    let send = async {
+        for id in 0..10 {
+            client.send(&address, full_frame(id, FRAME)).await.unwrap();
+        }
+    };
+    let receive = async {
+        let queued = async || server.inbound_rx.lock().await.len();
+        settle(async || queued().await == INBOUND_BUDGET_FRAMES).await;
+        assert_eq!(queued().await, INBOUND_BUDGET_FRAMES);
+        for id in 0..10 {
+            let (_, message) = server.recv().await.unwrap();
+            let TransportMessage::Control { payload, .. } = message else {
+                panic!("expected a control message")
+            };
+            assert!(payload.len() == FRAME - 5 && payload.iter().all(|&b| b == id));
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::join!(send, receive)
+    })
+    .await
+    .expect("a maximum frame always fits");
+    let all = INBOUND_BUDGET_FRAMES * inbound_permits(FRAME) as usize;
+    assert_eq!(server.inbound_budget.available_permits(), all);
+}
+
+/// A connection that waits for room in the queue ends at the shutdown, though
+/// nobody makes room.
+#[tokio::test]
+async fn shutdown_ends_a_connection_that_waits_for_the_budget() {
+    const FRAME: usize = 4096;
+    let (server, client, address) = small_frame_pair(FRAME).await;
+    for id in 0..3 {
+        client.send(&address, full_frame(id, FRAME)).await.unwrap();
+    }
+    settle(async || server.inbound_rx.lock().await.len() == INBOUND_BUDGET_FRAMES).await;
+    server.shutdown().await.unwrap();
+    // Every connection task holds a sender of the queue.
+    let ended = async {
+        while server.inbound_tx.strong_count() > 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), ended)
+        .await
+        .expect("the connection task still waits");
+}
+
 #[test]
 fn serialize_deserialize_roundtrip_control() {
     let msg = TransportMessage::Control {

@@ -199,10 +199,6 @@ impl BatchScheduler {
         )
     }
 
-    /// Decode role: reconstruct a handed-off sequence from `bytes` onto a fresh
-    /// pool-backed slot, anchored to this worker model's real block geometry,
-    /// and return the new local sequence id. The geometry probe runs once on
-    /// the first call and is cached in `paged_handoff_geometry`.
     /// Return this worker model's paged block geometry for handoff restores,
     /// probing it once on the first call and caching it in
     /// `paged_handoff_geometry`. `ExpectedBlockGeometry` is `Copy`, so the
@@ -221,6 +217,26 @@ impl BatchScheduler {
         Ok(probed)
     }
 
+    /// A lower bound of the handoff payload of a `prompt_tokens`-token prompt:
+    /// its KV in whole blocks, which is what the payload carries. The
+    /// payload's metadata (well under 1%) comes on top.
+    pub(crate) fn min_handoff_bytes(&mut self, prompt_tokens: usize) -> anyhow::Result<u64> {
+        let g = self.ensure_handoff_geometry()?;
+        let slab = g
+            .slab_shape()
+            .iter()
+            .fold(1u64, |n, &dim| n.saturating_mul(dim.max(0) as u64));
+        let element = crate::distributed::kv_cache_serde::types::mlx_dtype_element_size(g.dtype)?;
+        let blocks = prompt_tokens.div_ceil(g.block_size.max(1)) as u64;
+        Ok([2, g.num_layers as u64, blocks, element as u64]
+            .iter()
+            .fold(slab, |n, &factor| n.saturating_mul(factor)))
+    }
+
+    /// Decode role: reconstruct a handed-off sequence from `bytes` onto a fresh
+    /// pool-backed slot, anchored to this worker model's real block geometry,
+    /// and return the new local sequence id. The geometry probe runs once on
+    /// the first call and is cached in `paged_handoff_geometry`.
     #[allow(dead_code)]
     pub(crate) fn ingest_sequence_handoff(&mut self, bytes: &[u8]) -> anyhow::Result<SequenceId> {
         let geometry = self.ensure_handoff_geometry()?;
@@ -499,7 +515,7 @@ impl BatchScheduler {
     #[allow(dead_code)]
     pub(crate) fn ingest_handoff_as_active(
         &mut self,
-        bytes: &[u8],
+        bytes: impl AsRef<[u8]>,
         max_tokens: usize,
         sampling: mlxcel_core::generate::SamplingConfig,
         reasoning_budget: i32,
@@ -520,10 +536,13 @@ impl BatchScheduler {
     /// A ticketed transfer must end at exactly the advertised prompt and
     /// carry only the token already emitted by prefill. Check this before
     /// restoring any KV blocks. Unticketed transports keep their old contract.
+    ///
+    /// An owned `bytes` is freed before the restore, which needs memory for the
+    /// same KV twice more.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ingest_bound_handoff(
         &mut self,
-        bytes: &[u8],
+        bytes: impl AsRef<[u8]>,
         max_tokens: usize,
         sampling: mlxcel_core::generate::SamplingConfig,
         reasoning_budget: i32,
@@ -537,10 +556,11 @@ impl BatchScheduler {
         // request context (prompt token history + the prefill node's generated
         // tokens) seeds the live decode sequence.
         let state = crate::distributed::kv_cache_serde::deserialize::decode_cache_frame(
-            bytes,
+            bytes.as_ref(),
             &limits,
             boundary.is_some(),
         )?;
+        drop(bytes);
         let sampler = if let Some((n, feedback)) = boundary {
             anyhow::ensure!(
                 n != 0
@@ -570,7 +590,7 @@ impl BatchScheduler {
             crate::distributed::disaggregated::handoff_impl::ingest_sequence_handoff_state(
                 pool,
                 model,
-                &state,
+                state,
                 &limits,
                 &geometry,
                 DEFAULT_PAGED_BLOCK_SIZE,

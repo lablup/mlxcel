@@ -279,7 +279,7 @@ fn bad_payload_releases_capacity_and_stale_grants_cannot_consume_new_attempts() 
     else {
         panic!()
     };
-    let reject = |_, _: &[u8], _| -> anyhow::Result<()> { panic!("must not import") };
+    let reject = |_, _: Bytes, _| -> anyhow::Result<()> { panic!("must not import") };
     assert!(
         r.import("q", &meta, old.payload(data.clone()), now, reject)
             .is_err()
@@ -481,6 +481,7 @@ async fn exercise_grants(sender_policy: Policy, receiver_policy: Policy, bulk: b
                 metadata: &header,
                 feedback: None,
                 bytes: data.clone(),
+                max_frame: 256 << 20,
             };
             transfer
                 .send(&p, &dest, &mut inbox, sender_policy)
@@ -728,6 +729,7 @@ fn advertised_ceiling_includes_actual_tcp_tensor_header() {
     let mut r = Reservations::live(Endpoint {
         layout: [3; 32],
         max_frame: 512,
+        ceiling: 16 << 30,
         policy: Policy::Tcp,
     });
     let now = Instant::now();

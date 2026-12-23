@@ -87,6 +87,10 @@ pub(crate) fn decode_cache_frame(
         );
     }
 
+    if ticketed && version != CACHE_FORMAT_VERSION {
+        bail!("a ticketed cache frame must have version {CACHE_FORMAT_VERSION}, got {version}");
+    }
+
     let _cache_type = CacheType::try_from(buf[1]).context("invalid cache type discriminant")?;
 
     let num_layers = u32::from_le_bytes(buf[2..6].try_into()?) as usize;
@@ -97,6 +101,12 @@ pub(crate) fn decode_cache_frame(
             "cache metadata length {} exceeds frame limit {}",
             metadata_len,
             limits.max_frame_bytes
+        );
+    }
+    if version == CACHE_FORMAT_VERSION_V3 && metadata_len > limits.max_metadata_bytes {
+        bail!(
+            "cache metadata is {metadata_len} bytes, exceeds limit {}",
+            limits.max_metadata_bytes
         );
     }
 
@@ -153,19 +163,15 @@ pub(crate) fn decode_cache_frame(
     }
 
     if ticketed {
-        if version != CACHE_FORMAT_VERSION || buf[1] != state.cache_type as u8 {
+        if buf[1] != state.cache_type as u8 {
             bail!("inconsistent ticketed cache header");
         }
         let flags = state
             .entries
             .iter()
             .map(|entry| u8::from(entry.keys.is_some() && entry.values.is_some()));
-        // The tensors after a version 3 frame's flags were checked above.
-        let written = if version == CACHE_FORMAT_VERSION_V3 {
-            buf.get(metadata_end..metadata_end + num_layers)
-        } else {
-            buf.get(metadata_end..)
-        };
+        // The tensors after the flags were checked above.
+        let written = buf.get(metadata_end..metadata_end + num_layers);
         if !written.is_some_and(|written| written.iter().copied().eq(flags)) {
             bail!("missing or inconsistent cache layer flags");
         }
@@ -445,7 +451,7 @@ pub fn validate_paged_payload(
 /// [`restore_into_cache_pool_sequence_anchored`] on the live disaggregated path
 /// so transferred slabs are pinned to the decode model.
 pub fn restore_into_cache_pool_sequence(
-    state: &SerializableCacheState,
+    state: SerializableCacheState,
     cache_pool: &mut mlxcel_core::cache::CachePool,
     seq_id: mlxcel_core::cache::SequenceId,
 ) -> Result<()> {
@@ -460,19 +466,20 @@ pub fn restore_into_cache_pool_sequence(
 
 /// Restore serialized cache state into an active `CachePool` slot, validating
 /// the payload against `limits` and (when supplied) the decode model's real KV
-/// geometry before any pool block is acquired.
+/// geometry before any pool block is acquired. It takes the state so that each
+/// block's bytes are freed once their array exists.
 ///
 /// Used by: decode-side distributed cache ingestion where paged allocator
 /// bookkeeping must be rebuilt alongside the sequence state, and the untrusted
 /// wire payload must be anchored to the local model.
 pub fn restore_into_cache_pool_sequence_anchored(
-    state: &SerializableCacheState,
+    state: SerializableCacheState,
     cache_pool: &mut mlxcel_core::cache::CachePool,
     seq_id: mlxcel_core::cache::SequenceId,
     limits: &CacheIngestLimits,
     expected: Option<&ExpectedBlockGeometry>,
 ) -> Result<()> {
-    validate_paged_payload(state, limits, expected)?;
+    validate_paged_payload(&state, limits, expected)?;
 
     // A true pool-backed cross-node handoff carries the pool block CONTENTS in
     // `paged_blocks` (#125). That path materializes fresh pool blocks rather
@@ -489,7 +496,7 @@ pub fn restore_into_cache_pool_sequence_anchored(
         // empty) and `restore_paged_state_with_contents` sets their RoPE
         // offsets, so restoring dense buffers here would only zero those offsets.
         if !content_path && (!state.entries.is_empty() || !cache_set.caches.is_empty()) {
-            restore_into_kv_caches(state, &mut cache_set.caches)?;
+            restore_into_kv_caches(&state, &mut cache_set.caches)?;
         }
         cache_set.prompt_len = state.metadata.prompt_len;
         cache_set.current_offset = state.metadata.current_offset;
@@ -504,7 +511,7 @@ pub fn restore_into_cache_pool_sequence_anchored(
             })?
             .to_runtime()?;
         let mut contents = Vec::with_capacity(state.paged_blocks.len());
-        for (i, block) in state.paged_blocks.iter().enumerate() {
+        for (i, block) in state.paged_blocks.into_iter().enumerate() {
             let keys = reconstruct_mlx_array(&block.keys)
                 .with_context(|| format!("paged block {i} keys"))?;
             let values = reconstruct_mlx_array(&block.values)
