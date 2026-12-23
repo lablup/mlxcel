@@ -850,6 +850,37 @@ The front serves chat and text completions only. `POST /v1/responses` returns
 a 400 that says to send Responses API requests, background mode included, to a
 serving node; see [`responses-api.md`](responses-api.md#serving-roles).
 
+### Handoff size limits
+
+A handoff carries the KV of the whole prompt, in blocks of 32 tokens. Its size is
+`layers x 2 x kv_heads x head_dim x 2` bytes per token at Fp16, plus well under
+1% of metadata:
+
+| Model | KV per token | KV of 8,192 tokens |
+|---|---|---|
+| Qwen3 0.6B | 114,688 bytes | 0.88 GiB |
+| Llama 3.1 8B | 131,072 bytes | 1.0 GiB |
+
+- **One frame**: a transport frame holds at most 256 MiB, about 2,300 tokens of
+  Qwen3 0.6B or 2,000 of Llama 3.1 8B. A larger payload goes as ordered 32 MiB
+  parts under the same grant (issue #4304). The decode node acknowledges each
+  part before the next one is sent, runs a decode step for its active streams in
+  between, and imports the KV only after the size and the digest of the whole
+  payload match.
+- **One handoff**: at most 16 GiB. The prefill node refuses a prompt over this
+  limit before it computes anything, with an error that names both sizes. The
+  same 16 GiB also bounds all handoffs in flight on a decode node together, so a
+  very large one can be refused while others are running.
+- **Time**: a transfer has 55 seconds, whatever its size, so the link sets the
+  practical limit: 1 GiB needs about 20 MB/s, 16 GiB about 320 MB/s. A decode node
+  takes at most one part between two decode steps, so active streams slow a
+  transfer down. One that runs out of time fails its request with `the KV transfer
+  timed out after 55 s`.
+- **Mixed versions**: a decode node that predates multi-part handoffs keeps the
+  one-frame limit. A newer prefill node learns this before it sends anything and
+  fails the request with an error that says so. An older prefill node refuses a
+  payload above one frame as before.
+
 ### HTTP on a prefill or decode node
 
 A prefill or decode node generates only for its role transport. Its HTTP port
@@ -946,7 +977,9 @@ including a different wheel for the same release, can fail these checks.
 
 - `nixl` requires a matching peer. `prefer-nixl` permits TCP when negotiating
   with a TCP-only worker of this release or when the payload exceeds the
-  NIXL limit but fits the TCP limit. Upgrade both workers before opting in.
+  64 MiB NIXL limit; above one transport frame it then goes in
+  [parts](#handoff-size-limits). `nixl` refuses such a prompt. Upgrade both
+  workers before opting in.
   Neither mode retries a failed registration or partial read over TCP.
 - The grant binds the transport peer, receiver epoch, request, attempt,
   layout, payload size and digests. The receiver allows one outstanding

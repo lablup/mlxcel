@@ -481,6 +481,7 @@ async fn exercise_grants(sender_policy: Policy, receiver_policy: Policy, bulk: b
                 metadata: &header,
                 feedback: None,
                 bytes: data.clone(),
+                max_frame: 256 << 20,
             };
             transfer
                 .send(&p, &dest, &mut inbox, sender_policy)
@@ -728,6 +729,7 @@ fn advertised_ceiling_includes_actual_tcp_tensor_header() {
     let mut r = Reservations::live(Endpoint {
         layout: [3; 32],
         max_frame: 512,
+        ceiling: 16 << 30,
         policy: Policy::Tcp,
     });
     let now = Instant::now();
