@@ -59,6 +59,7 @@ use mlxcel_core::speculative::mtp::tree::DraftTree;
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use crate::models::gemma4_mtp_target::Gemma4MtpTargetAdapter;
+use crate::models::mtp_prefill_capture::PrefillCapture;
 use crate::models::qwen4_exp::Qwen4ExpModel;
 
 pub struct Qwen4ExpMtpTargetAdapter<'a> {
@@ -81,6 +82,10 @@ pub struct Qwen4ExpMtpTargetAdapter<'a> {
     /// off Metal each piece is its own GatedDeltaNet chunked scan). Empty
     /// for the offline CLI, whose classic prefill has no prompt cache.
     prefill_boundary: mlxcel_core::prefill_plan::PrefillSplits,
+    /// Prompt positions the scheduler copies the state at during the prefill
+    /// (issue #3922): the history boundary, or the prompt end of a request
+    /// without one, as classic serving stores them (#4228).
+    prefill_capture: Option<PrefillCapture<'a>>,
 }
 
 impl<'a> Qwen4ExpMtpTargetAdapter<'a> {
@@ -94,6 +99,7 @@ impl<'a> Qwen4ExpMtpTargetAdapter<'a> {
             prefill_start_offset: 0,
             prefill_chunk_size: mlxcel_core::prefill_plan::PrefillChunk::process_default(),
             prefill_boundary: mlxcel_core::prefill_plan::PrefillSplits::NONE,
+            prefill_capture: None,
         }
     }
 
@@ -111,6 +117,7 @@ impl<'a> Qwen4ExpMtpTargetAdapter<'a> {
             prefill_start_offset: 0,
             prefill_chunk_size: mlxcel_core::prefill_plan::PrefillChunk::process_default(),
             prefill_boundary: mlxcel_core::prefill_plan::PrefillSplits::NONE,
+            prefill_capture: None,
         }
     }
 
@@ -139,6 +146,15 @@ impl<'a> Qwen4ExpMtpTargetAdapter<'a> {
         boundary: impl Into<mlxcel_core::prefill_plan::PrefillSplits>,
     ) -> Self {
         self.prefill_boundary = boundary.into();
+        self
+    }
+
+    /// Copy the sequence state at the capture's positions during the prefill
+    /// (issue #3922). Only the scheduler's pool state is captured; the
+    /// offline fallback slot has no prompt cache.
+    #[must_use]
+    pub fn with_prefill_capture(mut self, capture: Option<PrefillCapture<'a>>) -> Self {
+        self.prefill_capture = capture;
         self
     }
 
@@ -185,6 +201,7 @@ impl<'a> MtpTarget for Qwen4ExpMtpTargetAdapter<'a> {
             mlxcel_core::from_slice_i32(forward_tokens, &[1, forward_tokens.len() as i32]);
         let (logits, streams) = {
             let mut state = self.state.borrow_mut();
+            let capture = self.prefill_capture.as_ref().filter(|_| state.is_some());
             self.model.forward_prefill_split_with_streams_for_sequence(
                 &prompt_arr,
                 self.seq_id,
@@ -192,6 +209,7 @@ impl<'a> MtpTarget for Qwen4ExpMtpTargetAdapter<'a> {
                 offset,
                 self.prefill_boundary,
                 self.prefill_chunk_size,
+                capture,
             )
         };
 

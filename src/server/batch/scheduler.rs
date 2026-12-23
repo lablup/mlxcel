@@ -281,7 +281,8 @@ impl BatchScheduler {
         // The classic idle-tick chunk the session's prefill mirrors (#3052).
         let prefill_chunk = self.speculative_prefill_chunk();
         // The history-boundary snapshot classic prefill would store (#3922),
-        // copied by the target adapters that take a capture. Built before the
+        // or on Qwen3.8-Flash-Next the prompt-end one of a request without a
+        // boundary (#4228), copied by the target adapters that take a capture. Built before the
         // pool is borrowed; stored once the adapter has released it.
         let mut burst_capture = self.burst_prefill_capture(&seq);
         let prefill_capture = burst_capture
@@ -444,7 +445,8 @@ impl BatchScheduler {
                     )
                     .with_prefill_start_offset(prefill_start_offset)
                     .with_prefill_chunk_size(prefill_chunk)
-                    .with_prefill_boundary(prefill_boundary);
+                    .with_prefill_boundary(prefill_boundary)
+                    .with_prefill_capture(prefill_capture);
                 Ok(
                     crate::server::batch::speculative_slice::begin_slice_session(
                         adapter,

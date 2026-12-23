@@ -1246,6 +1246,9 @@ pub(crate) struct BurstContext<'a> {
     /// The same split for each row of a batched window, in window order
     /// (issue #2190); empty for B=1 bursts.
     pub(crate) prefill_boundaries: Vec<mlxcel_core::prefill_plan::PrefillSplits>,
+    /// The prompt-cache capture of the B=1 prefill (issues #3922, #4228),
+    /// taken by the Qwen3.8-Flash-Next arm; `None` for batched bursts.
+    pub(crate) prefill_capture: Option<crate::models::mtp_prefill_capture::PrefillCapture<'a>>,
 }
 
 impl<'a> BurstContext<'a> {
@@ -1266,6 +1269,7 @@ impl<'a> BurstContext<'a> {
             prefill_boundary: self.prefill_boundary,
             context_bound: self.context_bound,
             prefill_boundaries: self.prefill_boundaries.clone(),
+            prefill_capture: self.prefill_capture,
         }
     }
 }
@@ -1671,7 +1675,8 @@ fn run_mtp_burst(
                 )
                 .with_prefill_start_offset(prefill_start_offset)
                 .with_prefill_chunk_size(ctx.prefill_chunk_size)
-                .with_prefill_boundary(ctx.prefill_boundary);
+                .with_prefill_boundary(ctx.prefill_boundary)
+                .with_prefill_capture(ctx.prefill_capture);
             drive_mtp_generator(
                 adapter,
                 owned_drafter,

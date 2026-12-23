@@ -1256,6 +1256,7 @@ impl Qwen4ExpModel {
             0,
             mlxcel_core::prefill_plan::PrefillSplits::NONE,
             chunk,
+            None,
         )
     }
 
@@ -1267,7 +1268,15 @@ impl Qwen4ExpModel {
     /// different cut changes the state and, at temperature 0, can change the
     /// tokens (#4228).
     ///
+    /// `capture` copies the state right after a piece that ends on one of its
+    /// positions (the scheduler's history boundary or prompt end, issue
+    /// #3922), so the prompt cache holds the state classic serving stores.
+    /// Each capture point ends a piece of the same plan, and the copy only
+    /// reads the state, so the forwarded arithmetic is the same with or
+    /// without it.
+    ///
     /// Used by: `Qwen4ExpMtpTargetAdapter::prefill_and_seed`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_prefill_split_with_streams_for_sequence(
         &self,
         input_ids: &MlxArray,
@@ -1276,6 +1285,7 @@ impl Qwen4ExpModel {
         adopted: usize,
         splits: impl Into<mlxcel_core::prefill_plan::PrefillSplits>,
         chunk: impl Into<mlxcel_core::prefill_plan::PrefillChunk>,
+        capture: Option<&crate::models::mtp_prefill_capture::PrefillCapture<'_>>,
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         let ids_shape = mlxcel_core::array_shape(input_ids);
         self.with_rollback_log(seq_id, RollbackLog::clear);
@@ -1305,6 +1315,13 @@ impl Qwen4ExpModel {
                     attention_offset_of(caches),
                 );
                 let streams = self.forward_hidden_streams(&ids, None, caches, positions, None);
+                if let Some(capture) = capture.filter(|c| c.captures_at(piece.range.end)) {
+                    // Materialize the piece before the copy, as classic
+                    // prefill evaluates the piece that ends on a snapshot
+                    // boundary.
+                    mlxcel_core::eval(&streams);
+                    capture.take(piece.range.end, caches);
+                }
                 if index + 1 == pieces.len() {
                     let hidden = self.collapse_streams(&streams, false);
                     let shape = mlxcel_core::array_shape(&hidden);

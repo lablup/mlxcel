@@ -161,7 +161,7 @@ impl BatchScheduler {
     /// The classic prefill stores the state at the chat history boundary
     /// (#1143), and the next chat turn of a snapshot family resumes there. A
     /// burst runs its prefill inside the drafter target. A B=1 slice on a
-    /// target whose prefill takes a capture (Mellum, Nemotron-H, Qwen 3.5)
+    /// target whose prefill takes a capture (Mellum, Nemotron-H, Qwen 3.5, Qwen3.8-Flash-Next)
     /// stores the boundary snapshot during that prefill (issue #3922) and is
     /// recorded in `burst_boundary_captured`, so it does not log. The B>1
     /// batched burst, the legacy run-to-completion burst and the other

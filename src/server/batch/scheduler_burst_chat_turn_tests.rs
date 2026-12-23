@@ -71,6 +71,49 @@ fn raw_completion_burst_chain_adopts_its_end_of_generation_entry() {
     assert_eq!(second.cached_tokens, matched);
 }
 
+/// On a family that captures the prompt end (Qwen3.8-Flash-Next, #4228), a
+/// burst without a history boundary stores what a classic finish stores
+/// (`insert_prompt_end_snapshot`, #3040): the prompt-end state, keyed by the
+/// prompt alone, and no end-of-generation entry. The #1144 warm-up for the
+/// next turn then restores the prompt end, as on a classic server, instead of
+/// the verify-written reply rows.
+#[test]
+fn prompt_end_capture_burst_stores_the_prompt_end_and_no_end_of_generation_entry() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _tail = crate::server::prompt_cache::decoded_tail::override_decoded_tail_for_test(false);
+    let _opt_in = super::burst_prefill_capture::opt_into_prompt_end_capture_for_test();
+    let dir = mellum_checkpoint();
+    let store = test_store();
+    let mut sched = mellum_burst_scheduler(store.clone(), dir.path());
+
+    let first_prompt = prompt(16);
+    let first = run_mellum_chat(&mut sched, &first_prompt, None, 8);
+    assert!(
+        first.speculative.is_some(),
+        "the request runs as an MTP burst"
+    );
+    assert!(
+        sched.prompt_cache_prompt_end_stored.is_empty(),
+        "the finish consumed the prompt-end bookkeeping"
+    );
+
+    let mut next = first_prompt.clone();
+    next.extend_from_slice(&first.generated_token_ids);
+    next.extend([4, 3]);
+    assert_eq!(
+        peek_origin(&sched, &store, &next),
+        Some((SnapshotOrigin::Completion, first_prompt.len())),
+        "the longest stored prefix is the prompt end, not prompt + reply"
+    );
+    assert_eq!(
+        sched
+            .batch_observability
+            .snapshot()
+            .prompt_cache_reject_state_offset_mismatch,
+        0
+    );
+}
+
 /// The #1144 warm-up for the next turn restores the burst turn's boundary
 /// snapshot. Before #3934 it restored the turn's `Completion` entry, the
 /// longest stored prefix of the next turn's history, and re-stored its

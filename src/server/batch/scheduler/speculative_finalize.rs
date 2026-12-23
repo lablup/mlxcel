@@ -330,6 +330,7 @@ impl BatchScheduler {
                 prefill_boundary: mlxcel_core::prefill_plan::PrefillSplits::NONE,
                 context_bound,
                 prefill_boundaries,
+                prefill_capture: None,
             };
             match crate::server::batch::speculative_burst::try_run_burst_batched(ctx, window) {
                 Ok(crate::server::batch::speculative_burst::BatchedBurstFinalized { rows }) => {
@@ -435,6 +436,13 @@ impl BatchScheduler {
             let prefill_boundary = self.snapshot_splits(&seq);
             let context_bound = self.context_bound();
             let prefill_chunk_size = self.speculative_prefill_chunk();
+            // The prompt-cache capture classic prefill would store (#3922,
+            // #4228); only the Qwen3.8-Flash-Next arm of the legacy burst
+            // takes it. Stored once the burst has released the pool.
+            let mut burst_capture = self.burst_prefill_capture(&seq);
+            let prefill_capture = burst_capture
+                .as_ref()
+                .map(super::burst_prefill_capture::BurstPrefillCapture::as_prefill_capture);
             let (model, pool) = self.engine.parts_mut();
             let ctx = crate::server::batch::speculative_burst::BurstContext {
                 model,
@@ -455,9 +463,13 @@ impl BatchScheduler {
                 prefill_boundary,
                 context_bound,
                 prefill_boundaries: Vec::new(),
+                prefill_capture,
             };
             match crate::server::batch::speculative_burst::try_run_burst_b1(ctx, seq) {
                 Ok(finalized) => {
+                    if let Some(capture) = burst_capture.take() {
+                        self.store_burst_prefill_capture(capture);
+                    }
                     self.finish_speculative_b1(finalized);
                     None
                 }

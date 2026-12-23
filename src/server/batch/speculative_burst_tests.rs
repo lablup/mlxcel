@@ -308,6 +308,7 @@ fn gemma31b_batched_mtp_declines_before_drafter_io_and_preserves_requests() {
         prefill_boundary: mlxcel_core::prefill_plan::PrefillSplits::NONE,
         context_bound: Default::default(),
         prefill_boundaries: Vec::new(),
+        prefill_capture: None,
     };
     let requests = match super::speculative_burst::try_run_burst_batched(ctx, vec![first, second]) {
         Err(requests) => requests,
@@ -388,6 +389,7 @@ fn qwen35_batched_dflash_declines_a_failing_exactness_verdict_before_drafter_io(
         prefill_boundary: mlxcel_core::prefill_plan::PrefillSplits::NONE,
         context_bound: Default::default(),
         prefill_boundaries: Vec::new(),
+        prefill_capture: None,
     };
     let requests = match super::speculative_burst::try_run_burst_batched(ctx, vec![first, second]) {
         Err(requests) => requests,

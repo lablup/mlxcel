@@ -920,6 +920,7 @@ fn mtp_prefill_splits_at_the_classic_snapshot_boundaries() {
             adopted,
             splits,
             0,
+            None,
         );
         let pieces = super::trace::take()
             .iter()
