@@ -55,12 +55,20 @@ fn verify_block_vs_chain_per_visit() {
     );
 }
 
-/// The same comparison on the synthetic model of `tiny_tests`.
+/// The same comparison and verdict on the synthetic model of `tiny_tests`,
+/// at every width a verify block may take (issue #4205).
 #[test]
 #[ignore = "diagnostic; run under the GPU lock"]
 fn tiny_verify_block_vs_chain_per_visit() {
     for passes in [1, 3] {
-        report(&super::tiny_tests::model(passes, false), "tiny", 2, true);
+        let model = super::tiny_tests::model(passes, false);
+        for width in [2, 4, 8, 16] {
+            report(&model, &format!("tiny passes {passes}"), width, true);
+            println!(
+                "probe_block_chain_exactness({width}): {:?}",
+                model.probe_block_chain_exactness(width)
+            );
+        }
     }
 }
 
