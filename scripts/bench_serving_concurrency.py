@@ -217,6 +217,13 @@ def stream_request(
                 event = json.loads(data)
             except ValueError:
                 continue
+            # Once streaming starts, generation errors arrive inside HTTP 200.
+            # Discard partial output so it cannot inflate successful throughput.
+            error = event.get("error")
+            if error is not None:
+                message = error.get("message", error) if isinstance(error, dict) else error
+                conn.close()
+                return RequestResult(ok=False, error=f"chat stream error: {message}"[:200])
             usage = event.get("usage")
             if isinstance(usage, dict) and usage.get("completion_tokens") is not None:
                 try:
@@ -231,6 +238,9 @@ def stream_request(
                     # fallback count.
                     pass
             for choice in event.get("choices", []) or []:
+                if choice.get("finish_reason") == "error":
+                    conn.close()
+                    return RequestResult(ok=False, error="chat stream finished with an error")
                 delta = choice.get("delta") or {}
                 # Reasoning models stream their thinking channel as
                 # `reasoning_content` deltas; counting only `content` would
@@ -468,7 +478,7 @@ async def _amain(args: argparse.Namespace) -> int:
         summaries.append(summary)
 
     print_table(summaries)
-    # Non-zero exit if every request at some level failed (server likely down).
+    # Exit nonzero only when every request across the sweep failed.
     any_ok = any(s.ok_count > 0 for s in summaries)
     return 0 if any_ok else 1
 
