@@ -499,14 +499,15 @@ fn glimmer_bursts_forward_each_requests_classic_plan() {
 /// A Muse Glimmer request cancelled between two pieces of its prefill ends as
 /// a classic one does (issue #4308): no token and no result, its slot released,
 /// nothing of it in the prompt cache, and the drafter kept for the next burst.
-/// A window answers its other rows.
+/// A window answers its other rows. The same request left to finish is the
+/// control: it reaches the prompt-cache donation.
 #[test]
 fn a_glimmer_request_cancelled_during_its_prefill_leaves_nothing_behind() {
     use super::scheduler_model_owned_cache_tests::{cache_ctx, prompt, test_store};
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     let block_size = 7;
-    for rows in [1, 3] {
+    for (rows, leaves) in [(1, false), (1, true), (3, true)] {
         let model = super::scheduler_muse_glimmer_support::tiny_muse_model();
         model.text.seed_window_verdicts(4, block_size);
         let store = test_store();
@@ -538,7 +539,9 @@ fn a_glimmer_request_cancelled_during_its_prefill_leaves_nothing_behind() {
         // shows what it donates.
         sched.prompt_cache_seq_ctx.insert(ids[0], cache_ctx());
         crate::models::muse_glimmer::take_prefill_forwards();
-        crate::models::muse_glimmer::cancel_during_prefill_forward(2, flags[0].clone());
+        if leaves {
+            crate::models::muse_glimmer::cancel_during_prefill_forward(2, flags[0].clone());
+        }
         let BatchSchedulerAction::Prefill(id) = sched.decide_action() else {
             panic!("queued requests must schedule a prefill");
         };
@@ -546,11 +549,22 @@ fn a_glimmer_request_cancelled_during_its_prefill_leaves_nothing_behind() {
         let forwards = crate::models::muse_glimmer::take_prefill_forwards();
         assert_eq!(forwards[..2], [10, 10]);
         if rows == 1 {
-            assert_eq!(forwards.len(), 2, "no piece after the cancel");
+            let pieces = if leaves { 2 } else { 4 };
+            assert_eq!(forwards.len(), pieces, "no piece after the cancel");
         }
         assert!(sched.prefill_queue.is_empty());
         assert!(sched.active_batch.is_empty());
-        assert_eq!(store.stats().entries, 0);
+        let stats = store.stats();
+        assert_eq!((stats.entries, stats.snapshot_entries), (0, 0));
+        // A burst's own caches are not the sequence's, so a finished one
+        // stores no entry either: the donation declines it and counts that.
+        // A cancelled request never gets that far.
+        let obs = sched.batch_observability.snapshot();
+        assert_eq!(
+            obs.prompt_cache_reject_state_offset_mismatch,
+            u64::from(!leaves),
+            "rows {rows}, leaves {leaves}"
+        );
         assert!(sched.prompt_cache_seq_ctx.is_empty());
         for id in ids {
             assert!(sched.engine.pool().get(id).is_none(), "{id} holds a slot");
@@ -568,8 +582,9 @@ fn a_glimmer_request_cancelled_during_its_prefill_leaves_nothing_behind() {
             let done = events
                 .iter()
                 .any(|event| matches!(event, GenerateEvent::Done(_)));
-            assert_eq!(done, row > 0, "row {row} of {rows}");
-            if row == 0 {
+            let cancelled = leaves && row == 0;
+            assert_eq!(done, !cancelled, "row {row} of {rows}");
+            if cancelled {
                 assert!(
                     events
                         .iter()
