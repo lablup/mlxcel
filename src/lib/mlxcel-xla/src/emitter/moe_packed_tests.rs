@@ -25,9 +25,11 @@ use crate::weights::{QuantPart, WeightSpec, weight_specs};
 const QWEN2_PACKED: &str = include_str!("../../assets/qwen2-moe-packed-tiny/config.json");
 const NEMOTRON_PACKED: &str = include_str!("../../assets/nemotron-h-packed-tiny/config.json");
 
+const GPT_OSS_MXFP4: &str = include_str!("../../assets/gpt-oss-mxfp4-tiny/config.json");
+
 fn config(json: &str, packed: bool) -> Config {
     let mut c = Config::from_json_str(json).expect("fixture config parses");
-    c.packed_experts = packed;
+    c.declare_packed_experts(packed);
     c
 }
 
@@ -56,11 +58,7 @@ fn graphs(c: &Config) -> Vec<String> {
 /// the shared expert's.
 fn packed_projections(c: &Config) -> usize {
     let m = c.moe.as_ref().expect("MoE config");
-    let per_bank = if m.expert_act == ExpertAct::SwiGlu {
-        3
-    } else {
-        2
-    };
+    let per_bank = m.expert_act.projections();
     let moe_layers = (0..c.n_layers).filter(|&li| c.is_moe_layer(li)).count();
     moe_layers * per_bank * (1 + usize::from(m.shared.is_some()))
 }
@@ -70,7 +68,7 @@ fn packed_projections(c: &Config) -> usize {
 /// every quantized MoE checkpoint run with the feature off is unchanged.
 #[test]
 fn flag_off_quantized_moe_is_byte_identical_to_the_f32_bank() {
-    for json in [QWEN2_PACKED, NEMOTRON_PACKED] {
+    for json in [QWEN2_PACKED, NEMOTRON_PACKED, GPT_OSS_MXFP4] {
         let off = config(json, false);
         assert!(!off.packed_expert_bank());
         for (q, f) in graphs(&off).iter().zip(graphs(&unquantized(json))) {
@@ -96,14 +94,14 @@ fn gate_requires_a_quantized_moe_config() {
     assert!(!packed.supports_packed_quant());
 }
 
-/// The emitter's args and the loader's specs grow by the same two extra parts per
-/// packed projection, so the uploaded buffers line up with the graph.
+/// The emitter's args and the loader's specs grow by the same extra parts per
+/// packed projection (scales and biases, or mxfp4 scales alone), so the uploaded buffers line up with the graph.
 #[test]
 fn packed_args_mirror_the_loader_specs() {
-    for json in [QWEN2_PACKED, NEMOTRON_PACKED] {
+    for (json, parts) in [(QWEN2_PACKED, 2), (NEMOTRON_PACKED, 2), (GPT_OSS_MXFP4, 1)] {
         let on = config(json, true);
         let off = config(json, false);
-        let extra = 2 * packed_projections(&on);
+        let extra = parts * packed_projections(&on);
         assert_eq!(weight_specs(&on).len() - weight_specs(&off).len(), extra);
         for (a, b) in graphs(&on).iter().zip(graphs(&off)) {
             assert_eq!(arg_count(a) - arg_count(&b), extra);

@@ -20,7 +20,7 @@
 //! from its header (so a mixed-bit export gets each tensor's bits and a
 //! gpt-oss-style export its per-module mode), then decoded with the affine or
 //! block-float decoder for that spec. [`packed_parts_match_top_level`] keeps
-//! the packed in-graph paths, which run only the top-level affine pair, off
+//! the packed in-graph paths, which run only the top-level spec, off
 //! any tensor whose own spec differs.
 //!
 //! The tensor and its companions (`.scales`, `.biases`, `.global_scale`) are
@@ -282,8 +282,10 @@ fn dequantize_affine_tensor(
 }
 
 /// Refuse the packed in-graph paths when a tensor they would keep packed has
-/// a spec other than the top-level affine pair they run (a 6-bit override in
-/// a 4-bit export, an mxfp4 expert bank): the caller then dequantizes at load.
+/// a spec other than the top-level one they run (a 6-bit override in a 4-bit
+/// export, an affine expert in an mxfp4 bank): the caller then dequantizes at
+/// load. Only a MoE expert bank packs under a non-affine top level
+/// (`Config::supports_packed_experts`).
 pub(super) fn packed_parts_match_top_level(
     model_dir: &Path,
     cfg: &RuntimeConfig,
@@ -291,9 +293,14 @@ pub(super) fn packed_parts_match_top_level(
     let Some(quant) = cfg.quantization() else {
         return Ok(());
     };
-    if !quant.is_affine() {
+    // Only an expert bank runs mxfp4; the projections and the per-layer table
+    // of a dense mxfp4 checkpoint are affine-only.
+    let packs_bank =
+        matches!(cfg, RuntimeConfig::Dense(config) if config.supports_packed_experts());
+    if !quant.is_affine() && !packs_bank {
         return Err(format!(
-            "the top-level quantization is {}, and the packed path runs affine only",
+            "the top-level quantization is {}, and the packed path runs affine only, or mxfp4 \
+             for a MoE expert bank",
             quant.mode()
         ));
     }
@@ -309,7 +316,7 @@ pub(super) fn packed_parts_match_top_level(
         return Ok(());
     }
     quant.check_packed_width()?;
-    let top = quant.top_affine();
+    let top = quant.packed_spec();
     // The shard set and name resolution the dtype probes and the upload use
     // (#4191): a wrapper root, a `language_model.` prefix, or per-expert
     // tensors restacked into the bank, with companions from any shard.

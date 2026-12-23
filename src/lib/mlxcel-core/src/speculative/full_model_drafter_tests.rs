@@ -275,6 +275,33 @@ fn an_eos_proposal_ends_the_block() {
     assert_aligned(drafter.state, 1 + 1 + 1);
 }
 
+/// A proposal that ends the target's turn ends the block too, when only the
+/// sampler's stop list carries it (a turn-end token the draft model does not
+/// report itself, #4301). An empty stop list leaves the block at full length.
+#[test]
+fn a_target_stop_token_proposal_ends_the_block() {
+    let model = Walk::new(1);
+    let hidden = ffi::from_slice_i32(&[0], &[1]);
+    for (stop_token_ids, expected, cached) in [
+        (vec![0], vec![5, 0], 1 + 1 + 1),
+        (Vec::new(), vec![5, 0, 1, 2], 1 + 1 + 3),
+    ] {
+        let sampling = SamplingConfig {
+            stop_token_ids,
+            ..SamplingConfig::greedy()
+        };
+        let mut state = DraftModelState::new(&model).unwrap();
+        let mut drafter = FullModelDrafter::new(&model, &mut state);
+        drafter
+            .prefill_from_target_hidden(&[3], &hidden, 4, &sampling)
+            .unwrap();
+        let draft = drafter.draft_block(4, None, 4, &sampling).unwrap();
+        assert_eq!(draft, expected);
+        assert_aligned(drafter.state, cached);
+        assert_eq!(drafter.stats().draft_forwards, expected.len());
+    }
+}
+
 /// The one shared rule (#2495): a model whose state a trim cannot roll back
 /// is refused before any forward, with the same reason a target gets.
 #[test]

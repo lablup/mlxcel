@@ -65,7 +65,7 @@ Compiled VMFB artifacts are cached per user under `${MLXCEL_CACHE_DIR:-$HOME/.ca
 ## Supported targets and quantization
 
 - **Targets**: CPU (`local-task`), NVIDIA CUDA (`cuda`), AMD ROCm/HIP (`hip`, qualified on `gfx1151` including single-sequence decode, ragged continuous batching via `XlaBatchEngine`, and HTTP serving) and Apple Silicon Metal (`metal`, development path).
-- **Quantization**: The loader resolves checkpoint quantization through the shared `mlxcel-model-spec` `QuantPlan` (affine 2-to-8-bit, MXFP4 and NVFP4 dequantized at load, plus packed in-graph affine and native 4-bit projection GEMV via `MLXCEL_XLA_QUANT=native` on HIP and single-sequence CUDA). MoE expert banks and the Gemma 4 E2B/E4B per-layer embedding table stay packed by default off Metal. Unsupported `quant_method` formats are refused by name before weights load.
+- **Quantization**: The loader resolves checkpoint quantization through the shared `mlxcel-model-spec` `QuantPlan` (affine 2-to-8-bit, MXFP4 and NVFP4 dequantized at load, plus packed in-graph affine and native 4-bit projection GEMV via `MLXCEL_XLA_QUANT=native` on HIP and single-sequence CUDA). MoE expert banks (affine or MXFP4) and the Gemma 4 E2B/E4B per-layer embedding table stay packed by default off Metal. Unsupported `quant_method` formats are refused by name before weights load.
 
 ---
 

@@ -47,6 +47,7 @@ fn requests() -> Vec<RowRequest> {
     .into_iter()
     .map(|(prompt, max_tokens)| RowRequest {
         prompt,
+        prefill_splits: PrefillSplits::NONE,
         max_tokens,
         cancel: Arc::default(),
     })
@@ -75,6 +76,7 @@ fn window_under(
         sampling,
         &[],
         drafter,
+        PrefillChunk::process_default(),
         16,
         vec![vec![2, 3, 4]; rows.len() + 1],
         &mut slot,
