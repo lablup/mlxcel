@@ -232,7 +232,10 @@ impl Gemma4VLModel {
             (self.text_model.hidden_size() as f32).sqrt(),
         );
 
-        // Build per-layer inputs, masking out both image and audio tokens
+        // Token part of the per-layer inputs: the id lookup masks out both
+        // image and audio tokens (placeholder -> id 0). The context projection
+        // runs after every merge instead, on the merged embeddings, so image,
+        // video and audio rows project their real features like transformers.
         let image_token = mlxcel_core::from_slice_i32(&[self.image_token_id], &[1]);
         let is_image = mlxcel_core::equal(input_ids, &image_token);
 
@@ -246,14 +249,7 @@ impl Gemma4VLModel {
 
         let zero_ids = mlxcel_core::zeros_like(input_ids);
         let per_layer_token_ids = mlxcel_core::where_cond(&is_multimodal, &zero_ids, input_ids);
-        let per_layer_inputs = self
-            .text_model
-            .get_per_layer_inputs(&per_layer_token_ids)
-            .map(|per_layer| {
-                self.text_model
-                    .project_per_layer_inputs(&inputs_embeds, Some(per_layer.as_ref().unwrap()))
-                    .expect("Gemma4 projected per-layer inputs")
-            });
+        let per_layer_tokens = self.text_model.get_per_layer_inputs(&per_layer_token_ids);
 
         // Vision features — consult the per-image cache first when enabled.
         //
@@ -357,6 +353,19 @@ impl Gemma4VLModel {
             let scattered = masked_scatter(current_embeds, &audio_mask_expanded, &audio_encodings);
             result_embeds.inputs_embeds = scattered;
         }
+
+        // Context part of the per-layer inputs: project the merged embeddings
+        // (image, video and audio rows already scattered) so those positions
+        // carry their features rather than the placeholder embedding
+        // (transformers `modeling_gemma4.py:1617-1620`).
+        let per_layer_inputs = per_layer_tokens.map(|per_layer| {
+            self.text_model
+                .project_per_layer_inputs(
+                    &result_embeds.inputs_embeds,
+                    Some(per_layer.as_ref().unwrap()),
+                )
+                .expect("Gemma4 projected per-layer inputs")
+        });
 
         // park the freshly projected tensor in the
         // container's fallback slot. The scheduler binds it to a
