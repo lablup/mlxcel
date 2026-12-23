@@ -303,7 +303,7 @@ impl MuseGlimmerTextModel {
         let shape = mlxcel_core::array_shape(&h);
         #[cfg(test)]
         if !verify {
-            super::prefill::record_prefill_forward(shape[1] as usize);
+            crate::models::prefill_test_support::record_prefill_forward(shape[1] as usize);
         }
         let hidden_dtype = mlxcel_core::array_dtype(&h);
         let mut hidden_slots: Vec<Option<UniquePtr<MlxArray>>> =

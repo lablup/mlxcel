@@ -176,42 +176,5 @@ fn eval_with_caches<'a>(
 }
 
 #[cfg(test)]
-thread_local! {
-    /// Input length of every speculative forward on this thread that was not
-    /// a verify block, for tests that pin the prefill's partition.
-    static PREFILL_FORWARDS: std::cell::RefCell<Vec<usize>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-    /// A flag to set during the forward that brings the record to a length.
-    static CANCEL_AT: std::cell::RefCell<Option<(usize, std::sync::Arc<AtomicBool>)>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Record a forward of `rows` input rows.
-#[cfg(test)]
-pub(super) fn record_prefill_forward(rows: usize) {
-    let seen = PREFILL_FORWARDS.with_borrow_mut(|seen| {
-        seen.push(rows);
-        seen.len()
-    });
-    let due = CANCEL_AT.with_borrow_mut(|cancel| cancel.take_if(|(at, _)| *at == seen));
-    if let Some((_, flag)) = due {
-        flag.store(true, Ordering::Relaxed);
-    }
-}
-
-/// Set `flag` during the `forward`-th forward of the record, as a client that
-/// leaves while that piece runs.
-#[cfg(test)]
-pub(crate) fn cancel_during_prefill_forward(forward: usize, flag: std::sync::Arc<AtomicBool>) {
-    CANCEL_AT.set(Some((forward, flag)));
-}
-
-/// The recorded lengths since the last call.
-#[cfg(test)]
-pub(crate) fn take_prefill_forwards() -> Vec<usize> {
-    PREFILL_FORWARDS.take()
-}
-
-#[cfg(test)]
 #[path = "muse_glimmer_prefill_tests.rs"]
 mod tests;

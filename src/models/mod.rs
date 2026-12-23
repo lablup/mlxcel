@@ -76,6 +76,8 @@ pub(crate) mod model_owned;
 pub(crate) mod modelopt_mixed_precision;
 pub mod multimodal_placeholders;
 pub mod pooled_model;
+#[cfg(test)]
+pub(crate) mod prefill_test_support;
 pub(crate) mod qwen_mrope_state;
 pub(crate) mod recurrent_batch;
 pub(crate) mod recurrent_snapshot;
@@ -2331,7 +2333,7 @@ mod limite_tests;
 mod laguna_dflash_tests;
 #[cfg(test)]
 #[path = "laguna_tests.rs"]
-mod laguna_tests;
+pub(crate) mod laguna_tests;
 
 #[cfg(test)]
 #[path = "granitemoehybrid_tests.rs"]

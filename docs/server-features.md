@@ -627,9 +627,10 @@ A streaming request with `X-Conversation-Id` is retained for resumable delivery.
 `DELETE /v1/stream?conv_id=...` cancels and removes it. Without that header, and
 for non-streaming requests, a client disconnect cancels the generation; a
 [background response](responses-api.md#background-mode) keeps running. A
-speculative burst stops within one round (a Muse Glimmer burst that is still
-prefilling, before its next prefill piece), and requests that share its window keep
-their output.
+speculative burst stops within one round, and requests that share its window keep
+their output. A DFlash burst that is still prefilling stops before its next prefill
+piece on Muse Glimmer, Qwen3, Llama, Raon-1 mini, Qwen4 and Inkling 2; the other
+DFlash targets prefill in one forward, which runs to its end.
 
 `--sleep-idle-seconds N` frees the model worker and prompt cache after the idle
 window. Health and inspection routes remain available while sleeping; the next
