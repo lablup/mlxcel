@@ -31,8 +31,9 @@
 //! gpt-oss-120b mxfp4 about 458 GB when dequantized; Llama 4 Scout 4-bit under
 //! `MLXCEL_XLA_QUANT_EXPERTS=dequant` about 410 GB, issue #4243). A new way to
 //! end up with an f32 bank is a new [`F32BankReason`], not a new guard. The bank
-//! is sized from the config, so the guard relies on the checkpoint's expert
-//! tensors having the shapes the config declares.
+//! is sized from the config; the loader's shape check (`checkpoint_shapes`, issue
+//! #4272) refuses a checkpoint whose tensors do not have the shapes the config
+//! declares, so the config's size is the size that gets allocated.
 
 use std::path::Path;
 
@@ -119,7 +120,7 @@ fn resolve_with_host(
 
 /// Why the loader materializes the MoE expert bank as f32.
 #[derive(Debug)]
-enum F32BankReason {
+pub(super) enum F32BankReason {
     /// The packed bank does not compute the top-level quantization mode
     /// (nvfp4).
     UnpackableMode(QuantMode),
@@ -136,6 +137,9 @@ enum F32BankReason {
     /// text names the tensor and its spec (for a mixed-width export, the tensor
     /// stored at a width other than the top-level one).
     CannotPack(String),
+    /// The SSM model check (`load_host_weights`, issue #4272) keeps every
+    /// weight of the model, not only the bank, in host memory as f32.
+    ModelCheck,
 }
 
 impl F32BankReason {
@@ -168,6 +172,9 @@ impl F32BankReason {
                 "the MoE expert bank cannot stay packed: {why}. {ONE_FORMAT}, and the bank is \
                  dequantized at load instead"
             ),
+            Self::ModelCheck => {
+                "the model check holds every weight as f32 in host memory".to_string()
+            }
         }
     }
 
@@ -192,6 +199,9 @@ impl F32BankReason {
                  f16, bf16 or f32 scales, or in mxfp4"
                     .to_string()
             }
+            Self::ModelCheck => {
+                "run the check on a smaller checkpoint or on a host with more memory".to_string()
+            }
         }
     }
 }
@@ -201,7 +211,7 @@ impl F32BankReason {
 /// host's physical memory (`host_bytes`; `None` when unknown, which keeps
 /// loading). The limit is the total, not what is available now, so the answer
 /// for a checkpoint does not depend on what else the host is running.
-fn refuse_unfittable_f32_bank(
+pub(super) fn refuse_unfittable_f32_bank(
     reason: &F32BankReason,
     bank_bytes: u128,
     host_bytes: Option<u128>,
@@ -242,7 +252,7 @@ fn meminfo_total_bytes(meminfo: &str) -> Option<u128> {
 
 /// The host's physical memory: `MemTotal` on Linux, `hw.memsize` on macOS (the
 /// only host of the `metal` device); `None` elsewhere.
-fn host_total_memory_bytes() -> Option<u128> {
+pub(super) fn host_total_memory_bytes() -> Option<u128> {
     std::fs::read_to_string("/proc/meminfo")
         .ok()
         .as_deref()

@@ -69,6 +69,13 @@ pub(crate) fn map_shards(paths: &[PathBuf]) -> Result<Vec<Mmap>, String> {
         .collect()
 }
 
+/// The per-expert tensors that stack into one `[experts, ...]` bank.
+struct ExpertStack {
+    sources: Vec<String>,
+    dtype: Dtype,
+    shape: Vec<usize>,
+}
+
 /// All shards of a checkpoint with a name index over them.
 pub(crate) struct Shards<'a> {
     paths: &'a [PathBuf],
@@ -152,31 +159,19 @@ impl<'a> Shards<'a> {
         mlxcel_model_spec::expert_layout::per_expert_sources(name, experts, &|n| self.has(n))
     }
 
-    /// The tensor `name`, or the `[experts, ...]` stack of its per-expert
-    /// sources when the checkpoint stores experts one tensor each. Every
-    /// source must share one dtype and shape; `experts` is the config's
+    /// The checked per-expert stack behind `name`, from headers alone, or
+    /// `None` when [`Self::expert_sources`] finds none. No source may be
+    /// stored twice, and all must share one dtype and shape; `experts` is the config's
     /// expert count, checked against the sources found.
-    pub(crate) fn tensor_or_restack(
+    fn expert_stack(
         &self,
         name: &str,
         experts: Option<usize>,
-    ) -> Result<TensorRef<'a>, String> {
+    ) -> Result<Option<ExpertStack>, String> {
         let Some(sources) = self.expert_sources(name, experts)? else {
-            return self.tensor(name);
+            return Ok(None);
         };
         let first = self.tensor(&sources[0])?;
-        let capacity = first
-            .data()
-            .len()
-            .checked_mul(sources.len())
-            .ok_or_else(|| {
-                format!(
-                    "{name}: stacking {} experts of {} bytes each overflows the buffer size",
-                    sources.len(),
-                    first.data().len()
-                )
-            })?;
-        let mut data = Vec::with_capacity(capacity);
         for source in &sources {
             if let Some((a, b)) = self.duplicate(source) {
                 return Err(format!(
@@ -198,14 +193,59 @@ impl<'a> Shards<'a> {
                     first.shape()
                 ));
             }
-            data.extend_from_slice(part.data());
         }
         let mut shape = Vec::with_capacity(first.shape().len() + 1);
         shape.push(sources.len());
         shape.extend_from_slice(first.shape());
-        Ok(TensorRef {
+        Ok(Some(ExpertStack {
             dtype: first.dtype(),
             shape,
+            sources,
+        }))
+    }
+
+    /// The dtype and shape [`Self::tensor_or_restack`] would return for `name`,
+    /// from headers alone: no tensor data is read or copied. `None` when the
+    /// checkpoint has no such tensor in either form.
+    pub(crate) fn header_or_restack(
+        &self,
+        name: &str,
+        experts: Option<usize>,
+    ) -> Result<Option<(Dtype, Vec<usize>)>, String> {
+        if self.has(name) {
+            let t = self.tensor(name)?;
+            return Ok(Some((t.dtype, t.shape)));
+        }
+        Ok(self
+            .expert_stack(name, experts)?
+            .map(|stack| (stack.dtype, stack.shape)))
+    }
+
+    /// The tensor `name`, or the `[experts, ...]` stack of its per-expert
+    /// sources when the checkpoint stores experts one tensor each, under the
+    /// checks of [`Self::expert_stack`].
+    pub(crate) fn tensor_or_restack(
+        &self,
+        name: &str,
+        experts: Option<usize>,
+    ) -> Result<TensorRef<'a>, String> {
+        let Some(stack) = self.expert_stack(name, experts)? else {
+            return self.tensor(name);
+        };
+        let per_expert = self.tensor(&stack.sources[0])?.data().len();
+        let capacity = per_expert.checked_mul(stack.sources.len()).ok_or_else(|| {
+            format!(
+                "{name}: stacking {} experts of {per_expert} bytes each overflows the buffer size",
+                stack.sources.len()
+            )
+        })?;
+        let mut data = Vec::with_capacity(capacity);
+        for source in &stack.sources {
+            data.extend_from_slice(self.tensor(source)?.data());
+        }
+        Ok(TensorRef {
+            dtype: stack.dtype,
+            shape: stack.shape,
             data: Cow::Owned(data),
         })
     }

@@ -1364,6 +1364,47 @@ fn build_arg_schema(b: &mut Builder, c: &Config, scalar_abi: bool) -> (Vec<ArgDe
     )
 }
 
+/// The checkpoint shape of every weight the loader reads for `c`, in
+/// [`weight_specs`](crate::weights::weight_specs) order, taken from the graphs'
+/// own argument declarations (issue #4272). The shapes are the logical
+/// (unpacked) ones in the checkpoint's `[out, in]` layout whatever packing or
+/// projection layout `c` selected; a row-band spec gets its band's shape.
+///
+/// # Errors
+/// When the graph declares fewer arguments than there are specs.
+pub(crate) fn graph_weight_shapes(
+    c: &Config,
+) -> Result<Vec<(crate::weights::WeightSpec, Vec<usize>)>, String> {
+    let mut logical = c.clone();
+    logical.projection_layout = ProjectionLayout::OutIn;
+    logical.packed_args = false;
+    logical.packed_experts = false;
+    logical.packed_ple = false;
+    logical.native_head = false;
+    let mut b = Builder::new().with_projection_layout(ProjectionLayout::OutIn);
+    let (decls, _) = build_arg_schema(&mut b, &logical, false);
+    pair_weight_shapes(
+        crate::weights::weight_specs(&logical),
+        decls.into_iter().map(|decl| decl.ty.shape).collect(),
+    )
+}
+
+/// Pair each spec with the shape of the argument at its position. Arguments
+/// past the weights (token, positions, caches) are dropped.
+pub(super) fn pair_weight_shapes(
+    specs: Vec<crate::weights::WeightSpec>,
+    shapes: Vec<Vec<usize>>,
+) -> Result<Vec<(crate::weights::WeightSpec, Vec<usize>)>, String> {
+    if shapes.len() < specs.len() {
+        return Err(format!(
+            "the graph declares {} arguments for {} checkpoint weights",
+            shapes.len(),
+            specs.len()
+        ));
+    }
+    Ok(specs.into_iter().zip(shapes).collect())
+}
+
 fn render_signature(decls: &[ArgDecl]) -> String {
     let parts: Vec<String> = decls
         .iter()
