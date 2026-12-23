@@ -437,9 +437,16 @@ impl BatchScheduler {
             let context_bound = self.context_bound();
             let prefill_chunk_size = self.speculative_prefill_chunk();
             // The prompt-cache capture classic prefill would store (#3922,
-            // #4228); only the Qwen3.8-Flash-Next arm of the legacy burst
-            // takes it. Stored once the burst has released the pool.
-            let mut burst_capture = self.burst_prefill_capture(&seq);
+            // #4228), built only when this burst's adapter takes it (the
+            // Qwen3.8-Flash-Next MTP arm). Stored once the burst has
+            // released the pool.
+            let mut burst_capture =
+                super::burst_prefill_capture::legacy_burst_takes_prefill_capture(
+                    self.engine.model(),
+                    &self.speculative_dispatch,
+                )
+                .then(|| self.burst_prefill_capture(&seq))
+                .flatten();
             let prefill_capture = burst_capture
                 .as_ref()
                 .map(super::burst_prefill_capture::BurstPrefillCapture::as_prefill_capture);

@@ -39,6 +39,49 @@ fn mellum_checkpoint() -> tempfile::TempDir {
     dir
 }
 
+/// The legacy run-to-completion burst builds a prefill capture only where its
+/// adapter takes it: the Qwen3.8-Flash-Next MTP arm. Mellum is a capture
+/// family on the B=1 slice, whose adapter fills it, but the legacy burst's
+/// Mellum arm does not, and neither does the DFlash burst on any target.
+#[test]
+fn legacy_burst_takes_the_prefill_capture_only_for_the_qwen4_mtp_arm() {
+    use super::burst_prefill_capture::{
+        legacy_burst_takes_prefill_capture, mtp_prefill_captures_snapshots,
+    };
+    use crate::models::qwen4_exp::parity_tests::{fixture, tiny_model};
+
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let dir = mellum_checkpoint();
+    let sched = mellum_burst_scheduler(test_store(), dir.path());
+    let mtp = &sched.speculative_dispatch;
+    assert!(mtp_prefill_captures_snapshots(sched.engine.model()));
+    assert!(!legacy_burst_takes_prefill_capture(
+        sched.engine.model(),
+        mtp
+    ));
+
+    let qwen4 = LoadedModel::Qwen4ExpVLM(crate::vision::Qwen4ExpVLModel {
+        text_model: tiny_model(&fixture("model")),
+        vision_encoder: None,
+        text_only_path: None,
+        processor: crate::vision::processors::qwen2_vl::Qwen2VLProcessor::new_with_norm(
+            16, 2, 2, [0.5; 3], [0.5; 3],
+        ),
+        image_token_id: 0,
+        video_token_id: 0,
+        vision_start_token_id: 0,
+        spatial_merge_size: 2,
+    });
+    assert!(legacy_burst_takes_prefill_capture(&qwen4, mtp));
+    let dflash = crate::server::SpeculativeDispatch::DFlash {
+        draft_model_path: dir.path().to_path_buf(),
+        block_size: 2,
+        block_size_source: crate::cli::draft_block_policy::BlockSizeSource::Override,
+        user_requested_explicit_kind: true,
+    };
+    assert!(!legacy_burst_takes_prefill_capture(&qwen4, &dflash));
+}
+
 /// A raw completion chain keeps the end-of-generation entry: the next prompt
 /// extends `prompt + reply`, and adopts it.
 #[test]

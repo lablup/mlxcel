@@ -29,9 +29,10 @@
 //! Covered: the Mellum, Nemotron-H, Qwen 3.5 and Qwen3.8-Flash-Next targets
 //! ([`mtp_prefill_captures_snapshots`]). The B>1 batched burst and the legacy
 //! run-to-completion burst (`MLXCEL_MTP_TICK_SLICE=0`) still store no boundary
-//! snapshot, except on Qwen3.8-Flash-Next, whose legacy burst takes the same
-//! capture. No burst chat turn with a boundary stores an end-of-generation
-//! entry (issue #3934); see `BatchScheduler::donate_finished_burst_cache`.
+//! snapshot, except on Qwen3.8-Flash-Next, whose legacy MTP burst takes the
+//! same capture ([`legacy_burst_takes_prefill_capture`]). No burst chat turn
+//! with a boundary stores an end-of-generation entry (issue #3934); see
+//! `BatchScheduler::donate_finished_burst_cache`.
 //!
 //! A request without a history boundary (a first chat turn, a raw
 //! completion) stores the state at the prompt end on a classic finish
@@ -77,6 +78,22 @@ pub(super) fn mtp_prefill_captures_snapshots(model: &LoadedModel) -> bool {
             | LoadedModel::Qwen35MoeVLM(_)
             | LoadedModel::Qwen4ExpVLM(_)
     )
+}
+
+/// Whether the legacy run-to-completion B=1 burst hands the target adapter of
+/// `model` under `dispatch` a [`PrefillCapture`]. Only the Qwen3.8-Flash-Next
+/// arm of its MTP burst (`run_mtp_burst`) threads the capture into its
+/// adapter. The Mellum, Nemotron-H and Qwen 3.5 arms and the DFlash burst take
+/// none, so a capture built for them would copy the prompt prefix on every
+/// request and never be filled.
+///
+/// Used by: the legacy B=1 burst arm.
+pub(super) fn legacy_burst_takes_prefill_capture(
+    model: &LoadedModel,
+    dispatch: &crate::server::SpeculativeDispatch,
+) -> bool {
+    matches!(dispatch, crate::server::SpeculativeDispatch::Mtp { .. })
+        && matches!(model, LoadedModel::Qwen4ExpVLM(_))
 }
 
 /// Whether a burst on `model` also captures the prompt-end state of a request
