@@ -71,7 +71,7 @@
 //! which is the ceiling.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use mlxcel_core::drafter::Drafter;
@@ -309,8 +309,9 @@ pub(crate) trait DFlashTargetModel:
     /// `SpeculativeTarget::prefill_forward_with_capture_layers`.
     ///
     /// `None` means `cancel` was set before the last piece ran: `caches` then
-    /// hold part of the prompt and the caller drops them. Muse Glimmer reads
-    /// the flag before each piece; the other targets do not read it.
+    /// hold part of the prompt and the caller drops them. A target that
+    /// prefills in pieces reads the flag before each one; the default reads it
+    /// once, before its only forward.
     ///
     /// Used by: [`run_dflash_on_target`] and, per row of a window,
     /// `dflash_rows::run_dflash_rows_on_target`.
@@ -325,7 +326,10 @@ pub(crate) trait DFlashTargetModel:
         context_rows: Option<usize>,
         cancel: &AtomicBool,
     ) -> Option<Self::VerifyOut> {
-        let _ = (chunk, boundary, context_rows, cancel);
+        let _ = (chunk, boundary, context_rows);
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         Some(self.prefill_forward_with_capture_layers(prompt, caches, capture_layer_ids))
     }
 
@@ -497,16 +501,17 @@ impl DFlashTargetModel for crate::models::Qwen3Model {
         chunk: mlxcel_core::prefill_plan::PrefillChunk,
         boundary: mlxcel_core::prefill_plan::PrefillSplits,
         _context_rows: Option<usize>,
-        _cancel: &AtomicBool,
+        cancel: &AtomicBool,
     ) -> Option<Self::VerifyOut> {
-        Some(crate::models::dense_speculative::prefill_planned(
+        crate::models::dense_speculative::prefill_planned(
             self,
             prompt,
             caches,
             capture_layer_ids,
             chunk,
             boundary,
-        ))
+            cancel,
+        )
     }
     fn exactness_allows(&self, block_size: usize) -> bool {
         DenseSpeculativeTarget::dflash_exactness_allows(self, block_size)
@@ -537,16 +542,17 @@ impl DFlashTargetModel for crate::models::Llama3Model {
         chunk: mlxcel_core::prefill_plan::PrefillChunk,
         boundary: mlxcel_core::prefill_plan::PrefillSplits,
         _context_rows: Option<usize>,
-        _cancel: &AtomicBool,
+        cancel: &AtomicBool,
     ) -> Option<Self::VerifyOut> {
-        Some(crate::models::dense_speculative::prefill_planned(
+        crate::models::dense_speculative::prefill_planned(
             self,
             prompt,
             caches,
             capture_layer_ids,
             chunk,
             boundary,
-        ))
+            cancel,
+        )
     }
     fn exactness_allows(&self, block_size: usize) -> bool {
         DenseSpeculativeTarget::dflash_exactness_allows(self, block_size)
@@ -689,9 +695,9 @@ impl DFlashTargetModel for crate::models::Raon1MiniModel {
         chunk: mlxcel_core::prefill_plan::PrefillChunk,
         boundary: mlxcel_core::prefill_plan::PrefillSplits,
         _context_rows: Option<usize>,
-        _cancel: &AtomicBool,
+        cancel: &AtomicBool,
     ) -> Option<Self::VerifyOut> {
-        Some(self.prefill_speculative_planned(prompt, caches, capture_layer_ids, chunk, boundary))
+        self.prefill_speculative_planned(prompt, caches, capture_layer_ids, chunk, boundary, cancel)
     }
     fn first_hidden_rows() -> FirstHiddenRows {
         FirstHiddenRows::EveryPromptRow
@@ -733,12 +739,10 @@ impl DFlashTargetModel for crate::vision::Qwen4ExpVLModel {
         chunk: mlxcel_core::prefill_plan::PrefillChunk,
         boundary: mlxcel_core::prefill_plan::PrefillSplits,
         _context_rows: Option<usize>,
-        _cancel: &AtomicBool,
+        cancel: &AtomicBool,
     ) -> Option<Self::VerifyOut> {
-        Some(
-            self.text_model
-                .dflash_prefill(prompt, caches, capture_layer_ids, chunk, boundary),
-        )
+        self.text_model
+            .dflash_prefill(prompt, caches, capture_layer_ids, chunk, boundary, cancel)
     }
     fn first_hidden_rows() -> FirstHiddenRows {
         FirstHiddenRows::EveryPromptRow
@@ -775,19 +779,20 @@ impl DFlashTargetModel for crate::vision::Inkling2VlModel {
         chunk: mlxcel_core::prefill_plan::PrefillChunk,
         boundary: mlxcel_core::prefill_plan::PrefillSplits,
         _context_rows: Option<usize>,
-        _cancel: &AtomicBool,
+        cancel: &AtomicBool,
     ) -> Option<Self::VerifyOut> {
         let suppressed = crate::models::inkling2::speculative::suppression_map(
             &LanguageModel::output_suppressed_token_ids(self),
         );
-        Some(self.text.prefill_speculative_planned(
+        self.text.prefill_speculative_planned(
             prompt,
             caches,
             capture_layer_ids,
             &suppressed,
             chunk,
             boundary,
-        ))
+            cancel,
+        )
     }
     fn exactness_allows(&self, block_size: usize) -> bool {
         self.text.dflash_exactness_allows(block_size)
@@ -1194,9 +1199,9 @@ pub(super) fn first_context_start(
 /// bonus is byte-identical to the classic decode path. A drafter using
 /// sampled verify also needs this history for its later verify rows.
 ///
-/// `cancel` is checked once per round, and between the prefill's pieces where
-/// the target reads it ([`DFlashTargetModel::prefill_burst`]), so a
-/// disconnected client's burst stops occupying the worker thread.
+/// `cancel` is checked once per round, and before each piece of the prefill
+/// ([`DFlashTargetModel::prefill_burst`]), so a disconnected client's burst
+/// stops occupying the worker thread.
 /// `logprobs_config` controls per-token log-probability capture: the
 /// first-bonus logprob is computed here from the same penalty-adjusted logits
 /// the bonus was sampled from, and the round-loop tokens' logprobs come back

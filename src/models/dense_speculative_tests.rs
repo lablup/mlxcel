@@ -32,6 +32,9 @@ use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::*;
+use crate::models::prefill_test_support::{
+    assert_prefill_stops_between_pieces, take_prefill_forwards,
+};
 
 pub(crate) const VOCAB: i32 = 96;
 pub(crate) const HIDDEN: i32 = 64;
@@ -617,7 +620,9 @@ fn the_planned_prefill_covers_every_prompt_row() {
             &TAPS,
             0,
             PrefillSplits::default(),
-        );
+            &AtomicBool::new(false),
+        )
+        .expect("not cancelled");
         assert!(caches.iter().all(|c| c.offset == 23));
         // One row of logits, however long the prompt: the head never
         // projects the whole prompt through the vocabulary.
@@ -633,7 +638,9 @@ fn the_planned_prefill_covers_every_prompt_row() {
             &TAPS,
             chunk,
             PrefillSplits::default(),
-        );
+            &AtomicBool::new(false),
+        )
+        .expect("not cancelled");
         assert!(caches.iter().all(|c| c.offset == 23), "chunk {chunk}");
         assert_eq!(out.hidden_states.len(), 2);
         for (slab, want) in out.hidden_states.iter().zip(&single.hidden_states) {
@@ -659,7 +666,9 @@ fn the_planned_prefill_covers_every_prompt_row() {
         &TAPS,
         4096,
         PrefillSplits::from_points(&[9]),
-    );
+        &AtomicBool::new(false),
+    )
+    .expect("not cancelled");
     assert_eq!(
         mlxcel_core::array_shape(&out.hidden_states[0]),
         vec![1, 23, HIDDEN]
@@ -673,7 +682,9 @@ fn the_planned_prefill_covers_every_prompt_row() {
         &TAPS,
         2048,
         PrefillSplits::default(),
-    );
+        &AtomicBool::new(false),
+    )
+    .expect("not cancelled");
     assert_eq!(
         mlxcel_core::array_shape(&out.hidden_states[0]),
         vec![1, 1, HIDDEN]
@@ -982,4 +993,29 @@ fn a_sampling_request_is_refused_by_the_drafter() {
             .draft_block(5, Some(&hidden), 1, &SamplingConfig::greedy())
             .is_err()
     );
+}
+
+/// A cancelled request's prefill forwards no further piece (issue #4354), for
+/// a prompt of several pieces and for one of a single piece.
+#[test]
+fn a_cancelled_prefill_stops_at_the_next_piece() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let model = tiny_llama();
+    let prompt: Vec<i32> = (0..23).map(|i| (i * 7 + 3) % VOCAB).collect();
+    let run = |prompt: &[i32], cancel: &AtomicBool| {
+        let mut caches = model.make_caches();
+        prefill_planned(
+            &model,
+            &input(prompt),
+            &mut caches,
+            &TAPS,
+            10,
+            PrefillSplits::default(),
+            cancel,
+        )
+        .is_some()
+    };
+    assert_prefill_stops_between_pieces(&[10, 10, 3], |cancel| run(&prompt, cancel));
+    assert!(!run(&prompt[..4], &AtomicBool::new(true)), "one piece");
+    assert!(take_prefill_forwards().is_empty(), "one piece");
 }
