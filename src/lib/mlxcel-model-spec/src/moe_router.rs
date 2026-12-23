@@ -13,9 +13,11 @@
 // limitations under the License.
 
 //! MoE router facts the MLX models and the OpenXLA emitter must agree on
-//! (issue #4245): how the scores of the selected experts become combine
-//! weights, and where a checkpoint keeps ERNIE-4.5-MoE's correction bias.
+//! (issue #4245): which experts a router may pick, how the scores of the
+//! selected experts become combine weights, and where a checkpoint keeps
+//! ERNIE-4.5-MoE's correction bias.
 //!
+//! - [`ExpertSelection`]: DeepSeek-V2's plain or group-limited top-k.
 //! - [`TopKWeights`]: DeepSeek-V2's renormalize-or-scale rule.
 //! - [`SIGMOID_RENORM_EPS`] and [`LFM2_MOE_RENORM_EPS`]: what the
 //!   sigmoid-routed families add to the sum they renormalize by.
@@ -65,6 +67,78 @@ impl TopKWeights {
         } else {
             Self::Scale(routed_scaling_factor)
         }
+    }
+}
+
+/// Which experts a softmax router's top-k may pick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertSelection {
+    /// The `top_k` best scores over all experts.
+    Greedy,
+    /// The `top_k` best scores within the `topk_group` best of `n_group`
+    /// equal expert groups, where a group ranks by its largest score.
+    GroupLimited { n_group: usize, topk_group: usize },
+}
+
+impl ExpertSelection {
+    /// The DeepSeek-V2 rule (issue #4302). `MoEGate.forward` in the
+    /// `modeling_deepseek.py` that DeepSeek-V2 and V2.5-1210 ship:
+    ///
+    /// ```python
+    /// if self.topk_method == "greedy":
+    ///     topk_weight, topk_idx = torch.topk(scores, k=self.top_k, ...)
+    /// elif self.topk_method == "group_limited_greedy":
+    ///     group_scores = scores.view(bsz * seq_len, self.n_group, -1).max(dim=-1).values
+    ///     group_idx = torch.topk(group_scores, k=self.topk_group, ...)[1]
+    ///     ...
+    ///     tmp_scores = scores.masked_fill(~score_mask.bool(), 0.0)
+    ///     topk_weight, topk_idx = torch.topk(tmp_scores, k=self.top_k, ...)
+    /// ```
+    ///
+    /// DeepSeek-V3 ranks a group by the sum of its two largest scores
+    /// instead. A limit that keeps every group is `Greedy`.
+    ///
+    /// # Errors
+    /// When `topk_method` is neither `greedy` nor `group_limited_greedy`, or a
+    /// group limit has a `topk_group` of 0, an `n_group` that does not divide
+    /// `n_experts`, or fewer than `top_k` experts in the groups it keeps.
+    pub fn deepseek_v2(
+        topk_method: &str,
+        n_group: usize,
+        topk_group: usize,
+        n_experts: usize,
+        top_k: usize,
+    ) -> Result<Self, String> {
+        match topk_method {
+            "greedy" => return Ok(Self::Greedy),
+            "group_limited_greedy" if topk_group >= n_group => return Ok(Self::Greedy),
+            "group_limited_greedy" => {}
+            other => {
+                return Err(format!(
+                    "deepseek_v2 topk_method {other:?} is not supported (the router is the \
+                     softmax greedy or group_limited_greedy top-k)"
+                ));
+            }
+        }
+        if topk_group == 0 {
+            return Err("deepseek_v2 topk_group must be at least 1".to_string());
+        }
+        if !n_experts.is_multiple_of(n_group) {
+            return Err(format!(
+                "deepseek_v2 n_group {n_group} does not divide n_routed_experts {n_experts}"
+            ));
+        }
+        let kept = topk_group * (n_experts / n_group);
+        if kept < top_k {
+            return Err(format!(
+                "deepseek_v2 topk_group {topk_group} of n_group {n_group} keeps {kept} experts, \
+                 fewer than num_experts_per_tok {top_k}"
+            ));
+        }
+        Ok(Self::GroupLimited {
+            n_group,
+            topk_group,
+        })
     }
 }
 
@@ -158,6 +232,53 @@ mod tests {
             TopKWeights::deepseek_v2(true, 1, 16.0),
             TopKWeights::Scale(16.0)
         );
+    }
+
+    /// The published full-size V2 routing (`n_group` 8, `topk_group` 3, 160
+    /// experts, 6 per token), and the limits that keep every group.
+    #[test]
+    fn deepseek_v2_selection_follows_topk_method() {
+        let select = ExpertSelection::deepseek_v2;
+        assert_eq!(select("greedy", 1, 1, 64, 6), Ok(ExpertSelection::Greedy));
+        assert_eq!(
+            select("greedy", 8, 3, 160, 6),
+            Ok(ExpertSelection::Greedy),
+            "greedy ignores the groups"
+        );
+        assert_eq!(
+            select("group_limited_greedy", 8, 3, 160, 6),
+            Ok(ExpertSelection::GroupLimited {
+                n_group: 8,
+                topk_group: 3
+            })
+        );
+        for topk_group in [8, 9] {
+            assert_eq!(
+                select("group_limited_greedy", 8, topk_group, 160, 6),
+                Ok(ExpertSelection::Greedy)
+            );
+        }
+    }
+
+    #[test]
+    fn deepseek_v2_selection_errors_name_the_field() {
+        for (method, n_group, topk_group, n_experts, top_k, needle) in [
+            ("group_limited_greedy", 8, 0, 160, 6, "topk_group"),
+            ("group_limited_greedy", 7, 3, 160, 6, "n_group 7"),
+            (
+                "group_limited_greedy",
+                80,
+                2,
+                160,
+                6,
+                "num_experts_per_tok 6",
+            ),
+            ("noaux_tc", 1, 1, 64, 6, "noaux_tc"),
+        ] {
+            let err = ExpertSelection::deepseek_v2(method, n_group, topk_group, n_experts, top_k)
+                .unwrap_err();
+            assert!(err.contains(needle), "{needle}: {err}");
+        }
     }
 
     #[test]

@@ -179,6 +179,46 @@ fn build_profile_follows_qwen3_moe_sparse_step_and_mlp_only_layers() {
 }
 
 #[test]
+fn build_profile_follows_llama4_moe_layers() {
+    // Llama 4 (#4302): `moe_layers` wins over the interleave step, as in the
+    // loader. The base step 2 makes the odd layers MoE.
+    let moe = |edit: &[(&str, serde_json::Value)]| -> Vec<bool> {
+        let mut text = json!({
+            "num_hidden_layers": 4,
+            "hidden_size": 512,
+            "intermediate_size": 1024,
+            "intermediate_size_mlp": 1024,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 4,
+            "head_dim": 64,
+            "vocab_size": 2048,
+            "num_local_experts": 16,
+            "interleave_moe_layer_step": 2,
+        });
+        for (key, value) in edit {
+            text[*key] = value.clone();
+        }
+        let config = json!({"model_type": "llama4", "text_config": text});
+        let layers = build_profile_from_json(&config, 4).layer_bytes.unwrap();
+        // 16 experts of the dense width outweigh a dense layer several times.
+        let dense_max = 512 * 1024 * 3 * 2 * 4;
+        layers.iter().map(|&b| b > dense_max).collect()
+    };
+    let odd = [false, true, false, true];
+    assert_eq!(moe(&[]), odd);
+    assert_eq!(
+        moe(&[("moe_layers", json!([0, 1]))]),
+        [true, true, false, false]
+    );
+    assert_eq!(moe(&[("moe_layers", json!([]))]), [false; 4]);
+    assert_eq!(moe(&[("interleave_moe_layer_step", json!(0))]), [false; 4]);
+    // A list the loader refuses falls back to the step here.
+    for bad in [json!([7]), json!(["x"]), json!(null)] {
+        assert_eq!(moe(&[("moe_layers", bad)]), odd);
+    }
+}
+
+#[test]
 fn build_profile_kimi_k3_distinguishes_kda_mla_and_moe_layers() {
     // Kimi K3: layer 0 dense KDA, layers 1..3 MoE, layer 3 (1-based 4) MLA.
     // The text geometry sits under `text_config`; the routed experts are
