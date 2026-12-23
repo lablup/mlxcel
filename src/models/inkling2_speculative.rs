@@ -31,6 +31,7 @@
 //! its own visit caches.
 
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mlxcel_core::cache::DecodeLookaheadAppendScope;
 use mlxcel_core::drafter::dflash::SpeculativeTarget;
@@ -91,6 +92,12 @@ impl Inkling2Model {
         verify: bool,
         suppressed: &TokenBiasMap,
     ) -> Inkling2VerifyOutput {
+        #[cfg(test)]
+        if !verify {
+            crate::models::prefill_test_support::record_prefill_forward(
+                mlxcel_core::array_shape(embeddings)[1] as usize,
+            );
+        }
         let _scope = verify.then(DecodeLookaheadAppendScope::enter);
         let (hidden, hidden_states) = self.hidden_with_captures(embeddings, caches, capture_ids);
         let logits = self.project(&hidden);
@@ -275,7 +282,9 @@ impl Inkling2Model {
             capture_layer_ids,
             suppressed,
             &ranges,
+            &AtomicBool::new(false),
         )
+        .expect("never cancelled")
     }
 
     /// The server burst's prefill: the scheduler's classic partition, its
@@ -284,7 +293,10 @@ impl Inkling2Model {
     /// size otherwise left caches classic decode never builds for a prompt
     /// longer than one chunk.
     ///
+    /// `None` means `cancel` was set before the last piece ran.
+    ///
     /// Used by: the server DFlash burst (`DFlashTargetModel::prefill_burst`).
+    #[allow(clippy::too_many_arguments)]
     pub fn prefill_speculative_planned(
         &self,
         verify_input: &MlxArray,
@@ -293,7 +305,8 @@ impl Inkling2Model {
         suppressed: &TokenBiasMap,
         chunk: impl Into<mlxcel_core::prefill_plan::PrefillChunk>,
         boundary: PrefillSplits,
-    ) -> Inkling2VerifyOutput {
+        cancel: &AtomicBool,
+    ) -> Option<Inkling2VerifyOutput> {
         let ranges = self.classic_prefill_ranges(verify_input, chunk, boundary);
         self.prefill_speculative_ranges(
             verify_input,
@@ -301,6 +314,7 @@ impl Inkling2Model {
             capture_layer_ids,
             suppressed,
             &ranges,
+            cancel,
         )
     }
 
@@ -322,6 +336,10 @@ impl Inkling2Model {
     /// prompt sums its attention in another order. Only the last range's
     /// logits are kept (the round loop samples the last row); the captures
     /// are concatenated.
+    ///
+    /// `cancel` is read before each range, the first included: once it is set
+    /// no further forward runs, and the result is `None`, with `caches`
+    /// holding only part of the prompt.
     fn prefill_speculative_ranges(
         &self,
         verify_input: &MlxArray,
@@ -329,19 +347,19 @@ impl Inkling2Model {
         capture_layer_ids: &[usize],
         suppressed: &TokenBiasMap,
         ranges: &[Range<usize>],
-    ) -> Inkling2VerifyOutput {
+        cancel: &AtomicBool,
+    ) -> Option<Inkling2VerifyOutput> {
         if ranges.len() <= 1 {
-            return self.forward_speculative(
-                verify_input,
-                caches,
-                capture_layer_ids,
-                false,
-                suppressed,
-            );
+            return (!cancel.load(Ordering::Relaxed)).then(|| {
+                self.forward_speculative(verify_input, caches, capture_layer_ids, false, suppressed)
+            });
         }
         let mut parts: Vec<Vec<UniquePtr<MlxArray>>> = Vec::new();
         let mut logits = None;
         for range in ranges {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
             let piece = mlxcel_core::utils::slice_axis(
                 verify_input,
                 1,
@@ -369,10 +387,10 @@ impl Inkling2Model {
                 mlxcel_core::concatenate_many(&refs, 1)
             })
             .collect();
-        Inkling2VerifyOutput {
+        Some(Inkling2VerifyOutput {
             logits: logits.expect("a prompt longer than one chunk has a chunk"),
             hidden_states,
-        }
+        })
     }
 }
 

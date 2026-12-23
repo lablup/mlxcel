@@ -2305,8 +2305,9 @@ fn run_dflash_burst(
     // Cooperative-cancellation flag plumbed into the round-loop driver.
     // The burst owns the worker thread for its full lifetime; on a
     // client disconnect mid-burst the request side sets `seq.cancelled`
-    // and the generator bails out after the current round instead of
-    // running the whole `max_tokens` budget.
+    // and the generator bails out after the current round, or before the
+    // next piece of a prefill that has pieces, instead of running the
+    // whole `max_tokens` budget.
     let cancel: &AtomicBool = &seq.cancelled;
     // Per-token log-probability capture control. When enabled, the
     // burst returns one logprob entry per emitted token; the burst

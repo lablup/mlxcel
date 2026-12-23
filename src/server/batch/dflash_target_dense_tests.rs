@@ -17,12 +17,17 @@
 //! declare. Run on real (tiny) targets, so the depth and the vocabulary are
 //! the loaded model's own.
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
 use mlxcel_core::MlxArray;
 use mlxcel_core::drafter::{Drafter, DrafterKind};
 use mlxcel_core::generate::{LanguageModel, SamplingConfig};
+use mlxcel_core::prefill_plan::{PrefillChunk, PrefillSplits};
 
 use super::{
-    DFlashDrafterFamily, DFlashTargetModel, FirstHiddenRows, required_family_pairing_error,
+    BurstOutcome, DFlashDrafterFamily, DFlashTargetModel, FirstHiddenRows, WorkerDrafterSlot,
+    required_family_pairing_error, run_dflash_on_target,
 };
 
 /// A drafter that reports only what the target's gate reads: a family,
@@ -199,4 +204,76 @@ fn qwen3_and_llama_targets_run_the_dspark_burst_policy() {
     .expect("a Muse target with a DSpark drafter must decline");
     assert!(reason.contains("a DSpark drafter"), "{reason}");
     assert!(!reason.contains("LFM2 DSpark drafter"), "{reason}");
+}
+
+/// A dense burst whose client leaves while its prompt is prefilled stops at
+/// the next piece (issue #4354): the request ends with the cancellation error
+/// and the drafter is back in its slot.
+#[test]
+fn a_dense_burst_cancelled_during_its_prefill_stops_at_the_next_piece() {
+    use crate::models::dense_speculative::tests::{VOCAB, tiny_llama, tiny_qwen3};
+    use crate::models::prefill_test_support::{
+        cancel_during_prefill_forward, take_prefill_forwards,
+    };
+
+    fn check(target: &impl DFlashTargetModel) {
+        let prompt: Vec<i32> = (0..23).map(|i| (i * 7 + 3) % VOCAB).collect();
+        let drafter = GateDrafter {
+            dspark: true,
+            taps: vec![1],
+            vocab: Some(VOCAB as usize),
+        };
+        let mut slot =
+            WorkerDrafterSlot::from_dispatch(&crate::server::SpeculativeDispatch::Disabled);
+        let cancel = Arc::new(AtomicBool::new(false));
+        take_prefill_forwards();
+        cancel_during_prefill_forward(2, cancel.clone());
+        let run = run_dflash_on_target(
+            target,
+            &prompt,
+            &SamplingConfig::greedy(),
+            &[],
+            &[],
+            Box::new(drafter),
+            4,
+            6,
+            &mut slot,
+            &cancel,
+            &Default::default(),
+            (PrefillChunk::fixed(5), PrefillSplits::NONE),
+            None,
+        );
+        assert!(matches!(run, Err(BurstOutcome::Error(reason)) if reason.contains("cancelled")));
+        assert_eq!(take_prefill_forwards(), [5, 5]);
+        assert!(slot.take().is_some(), "the drafter is back in its slot");
+    }
+
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _runtime = crate::initialize_runtime();
+    check(&tiny_qwen3());
+    check(&tiny_llama());
+}
+
+/// A target that prefills in one forward does not start it for a request that
+/// is already cancelled (issue #4354).
+#[test]
+fn a_one_forward_prefill_does_not_start_for_a_cancelled_request() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _runtime = crate::initialize_runtime();
+    let target = crate::models::LagunaWrapper::new(crate::models::laguna_tests::tiny_model().0);
+    for cancelled in [true, false] {
+        let mut caches = target.make_dflash_caches();
+        let out = target.prefill_burst(
+            &mlxcel_core::from_slice_i32(&[1, 2, 3], &[1, 3]),
+            &mut caches,
+            &[0],
+            PrefillChunk::fixed(0),
+            PrefillSplits::NONE,
+            None,
+            &AtomicBool::new(cancelled),
+        );
+        assert_eq!(out.is_none(), cancelled);
+        let forwarded = if cancelled { 0 } else { 3 };
+        assert!(caches.iter().all(|cache| cache.offset() == forwarded));
+    }
 }

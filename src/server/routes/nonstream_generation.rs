@@ -24,6 +24,7 @@ use std::sync::Arc;
 use crate::server::config::ServerGenerateOptions;
 use crate::server::media::{MediaRequestMetadata, ResolvedVideo};
 use crate::server::model_provider::{CancelOnDrop, GenerationResult};
+use crate::server::panic_report::report_join_error;
 use crate::server::slots_state::SlotHandle;
 use crate::server::{AppState, LiveSettings};
 
@@ -94,8 +95,7 @@ pub(super) async fn generate_while_connected(
 /// to the log only; the client gets a fixed one, as from the other routes that
 /// wait on a blocking task.
 fn task_failure(join_err: &tokio::task::JoinError) -> anyhow::Error {
-    tracing::error!("generation task panicked: {join_err}");
-    anyhow::anyhow!("the generation task failed")
+    anyhow::anyhow!(report_join_error("generation task", join_err))
 }
 
 #[cfg(test)]

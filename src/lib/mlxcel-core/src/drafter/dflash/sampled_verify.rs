@@ -35,7 +35,7 @@ use crate::drafter::dflash::drafter::sampler_is_greedy;
 use crate::ffi::{self, MlxArray};
 use crate::generate::SamplingConfig;
 use crate::sampling::{SamplerState, try_sample_token_optimized_with_state};
-use crate::sampling_keyed::KeyedDraw;
+use crate::sampling_keyed::{KeyedDraw, draws_from_key_sequence};
 use cxx::UniquePtr;
 
 /// Whether the round loop samples the verify rows for `drafter` under
@@ -127,7 +127,8 @@ pub(super) fn sample_with_state(
 /// absolute position `base_position`; returns the tokens only. Every draw is
 /// [`sample_window_token`]'s.
 ///
-/// Used by: `DFlashRowsGenerator::drafted_round`.
+/// Used by: `DFlashRowsGenerator::drafted_round`, the equal-length loop
+/// (`DFlashBatchedGenerator::run_batched_with_prompt_tokens`).
 pub(super) fn sample_window_row(
     logits: &MlxArray,
     draft: &[i32],
@@ -146,10 +147,11 @@ pub(super) fn sample_window_row(
 ///
 /// A seeded sampler outside the keyed scope (a truncation filter, XTC) reads
 /// the global key sequence. A window's rows would share that sequence, and how
-/// many keys a row takes before its neighbour does depends on whether the
-/// round drafted, which the width policy decides from measured times. So the
-/// sequence restarts from the seed and the position before each such draw: the
-/// token depends on the row alone, and a repeated request prints it again.
+/// many keys a row takes before its neighbour does depends on how many drafts
+/// were accepted and on whether the round drafted, which the width policy
+/// decides from measured times. So the sequence restarts from the seed and the
+/// position before each such draw: the token depends on the row alone, and a
+/// repeated request prints it again.
 ///
 /// Used by: [`sample_window_row`], `DFlashRowsGenerator::classic_run`.
 pub(super) fn sample_window_token(
@@ -160,7 +162,7 @@ pub(super) fn sample_window_token(
     position: usize,
 ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
     if let Some(seed) = sampler.seed
-        && KeyedDraw::for_row(sampler, position).is_none()
+        && draws_from_key_sequence(sampler)
     {
         let draw = KeyedDraw {
             seed,
