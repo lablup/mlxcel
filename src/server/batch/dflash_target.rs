@@ -34,8 +34,10 @@
 //!   exactness probe as a gate, no required drafter family (as on Qwen 3.5)
 //!   but a tap-depth and vocabulary check of their own, and B = 1 only.
 //! - Muse Glimmer (assistant, issue #1343): fresh `MuseCache`s with the
-//!   sliding ones armed with a speculative buffer, every prompt row as the
-//!   first draft input, the exactness probe as a gate, a drafter-family
+//!   sliding ones armed with a speculative buffer, the classic prefill
+//!   partition (issue #4308), the newest prompt rows the drafter's window
+//!   holds as the first draft input, the exactness probe as a gate, a
+//!   drafter-family
 //!   requirement (the Muse assistant only), and windows of rows that keep
 //!   their own caches (issue #4260, `super::dflash_rows`) behind a per-row
 //!   exactness probe (`MLXCEL_DFLASH_GLIMMER_BATCH=0` keeps B = 1). Since

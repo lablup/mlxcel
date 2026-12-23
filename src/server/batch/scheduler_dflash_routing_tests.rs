@@ -424,6 +424,78 @@ fn a_glimmer_window_answers_each_row_and_drops_a_cancelled_one() {
     );
 }
 
+/// Issue #4308: what a Muse Glimmer request forwards behind a drafter is the
+/// scheduler's own classic plan for it, chunk size and history-boundary split
+/// included, as a B = 1 burst and as each row of a window.
+#[test]
+fn glimmer_bursts_forward_each_requests_classic_plan() {
+    use super::scheduler_model_owned_cache_tests::{cache_ctx, prompt, test_store};
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _runtime = crate::initialize_runtime();
+    let block_size = 7;
+    // (prompt length, history boundary): the rows of a window split differently.
+    let requests = [(23, None), (40, Some(36)), (25, Some(12))];
+    for served in [&requests[1..2], &requests[..]] {
+        let model = super::scheduler_muse_glimmer_support::tiny_muse_model();
+        model.text.seed_window_verdicts(4, block_size);
+        let mut sched = scheduler_over(
+            LoadedModel::MuseGlimmerVLM(model),
+            Some(missing_drafter_dflash_dispatch(block_size as u32)),
+        )
+        .with_prefill_chunk_policy(mlxcel_core::prefill_plan::PrefillChunkPolicy::resolve(
+            Some(10),
+        ))
+        .with_prompt_cache(Some(test_store()));
+        sched.speculative_drafter_slot.restore_unused(Box::new(
+            crate::models::muse_glimmer::drafter_backoff_tests::ScriptedDrafter {
+                propose: Box::new(|_, _| 0),
+                cost: Duration::ZERO,
+                window: Some(6),
+                seen: Default::default(),
+            },
+        ));
+        let mut answers = Vec::new();
+        let mut planned = Vec::new();
+        for &(len, history) in served {
+            let tokens = prompt(len);
+            answers.push(enqueue_for(
+                &mut sched,
+                &tokens,
+                SamplingConfig::greedy(),
+                3,
+            ));
+            let id = sched.prefill_queue.iter().last().expect("queued").seq_id;
+            let mut ctx = cache_ctx();
+            ctx.history_prefix_tokens = history.map(|end| tokens[..end].to_vec());
+            sched.prompt_cache_seq_ctx.insert(id, ctx);
+            let seq = sched.prefill_queue.iter().last().expect("queued");
+            let plan = sched.prefill_plan_for(seq).ranges();
+            assert!(plan.len() > 2, "{plan:?}");
+            assert!(history.is_none_or(|end| plan.iter().any(|piece| piece.end == end)));
+            planned.extend(plan.iter().map(ExactSizeIterator::len));
+        }
+        crate::models::muse_glimmer::take_prefill_forwards();
+        let BatchSchedulerAction::Prefill(id) = sched.decide_action() else {
+            panic!("queued requests must schedule a prefill");
+        };
+        sched.execute_prefill_action(id);
+        assert_eq!(
+            crate::models::muse_glimmer::take_prefill_forwards(),
+            planned,
+            "{} requests",
+            served.len()
+        );
+        assert!(sched.prefill_queue.is_empty());
+        for rx in answers {
+            assert!(
+                rx.try_iter()
+                    .any(|event| matches!(event, GenerateEvent::Done(_))),
+                "the burst answers every request"
+            );
+        }
+    }
+}
+
 /// The rule stays off for every other DFlash target: a rectangular batched
 /// cache needs one prompt length and one budget.
 #[test]
