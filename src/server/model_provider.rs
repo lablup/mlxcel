@@ -2554,8 +2554,8 @@ impl ModelProvider {
 
     /// Generate text with streaming callback and cancellation support.
     ///
-    /// Like `generate_streaming` but accepts a `cancelled` token that the SSE
-    /// sender sets when the client disconnects.
+    /// Like `generate_streaming` but accepts a `cancelled` token that the
+    /// request side sets when the client disconnects.
     ///
     /// Used by: chat.rs, completions.rs, native_completion.rs (streaming routes)
     pub fn generate_streaming_cancellable<F>(
@@ -2583,7 +2583,7 @@ impl ModelProvider {
     /// support.
     ///
     /// Like `generate_streaming_with_logprobs` but accepts a `cancelled` token
-    /// that the SSE sender sets when the client disconnects.
+    /// that the request side sets when the client disconnects.
     ///
     /// Used by: chat.rs, completions.rs (streaming routes)
     pub fn generate_streaming_with_logprobs_cancellable<F>(
@@ -3015,8 +3015,8 @@ impl ModelProvider {
 
     /// Send a generation request with an explicit cancellation token.
     ///
-    /// The cancellation token is an `Arc<AtomicBool>` shared with the SSE
-    /// sender. When the client disconnects the token is set to `true`, and the
+    /// The cancellation token is an `Arc<AtomicBool>` shared with the request
+    /// side. When the client disconnects the token is set to `true`, and the
     /// `BatchScheduler` will abort the corresponding sequence.
     fn send_generate_request_with_cancellation(
         &self,
