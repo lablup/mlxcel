@@ -233,8 +233,9 @@ pub(crate) use phi4_audio::{
 };
 #[allow(unused_imports)]
 pub(crate) use quant_plan::{
-    HeaderEntry, XLA_QUANT_MODES, check_global_scale, checkpoint_header, header_checkpoint_tensor,
-    header_tensor, parse_quantization, resolve_header_tensor,
+    HeaderEntry, XLA_QUANT_MODES, check_global_scale, check_packed_spec, checkpoint_header,
+    header_checkpoint_tensor, header_tensor, packed_spec_biases, parse_quantization,
+    resolve_header_tensor,
 };
 #[allow(unused_imports)]
 pub(crate) use quant_scale::{QuantScaleDtype, resolve_quant_scale_dtype};
@@ -263,6 +264,8 @@ pub(crate) use qwen3_vl::{
 pub(crate) use config::{ExpertAct, MoeConfig, MoeScoring, SharedExpertConfig};
 #[allow(unused_imports)]
 pub(crate) use moe_families::{ExpertBank, MoeTensorNames, SharedExpertLayout};
+#[allow(unused_imports)]
+pub(crate) use moe_packed::{ExpertSlot, PackedExpertSpecs};
 // SSM mixer types (issue #3337), consumed by the probe runner and #3338.
 #[allow(unused_imports)]
 pub(crate) use config::{BcdtNorm, SSM_DEFAULT_CHUNK_SIZE, SsmConfig, SsmKind};

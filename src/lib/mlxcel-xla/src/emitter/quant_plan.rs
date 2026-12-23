@@ -83,15 +83,9 @@ impl QuantConfig {
         matches!(self.mode(), QuantMode::Affine | QuantMode::Mxfp4)
     }
 
-    /// Whether a tensor packed under [`Self::packed_spec`] has a `biases` part.
-    /// The block-float modes have none.
-    #[must_use]
-    pub fn packed_biases(&self) -> bool {
-        self.is_affine()
-    }
-
-    /// The spec a packed tensor stays packed under: the top-level mode, width
-    /// and group.
+    /// The top-level mode, width and group: the spec of every packed tensor
+    /// except an expert the loader resolved to its own
+    /// ([`Config::packed_expert_spec`]).
     #[must_use]
     pub fn packed_spec(&self) -> QuantSpec {
         QuantSpec {
@@ -101,20 +95,27 @@ impl QuantConfig {
             global_scale: false,
         }
     }
+}
 
-    /// Whether the packed in-graph paths can run the top-level width.
-    /// `Builder::dequant_affine` splits each u32 word into `32 / bits` lanes,
-    /// so a width whose values straddle words (3, 5, 6 bits) would emit a
-    /// mis-shaped graph; the loader dequantizes those at load instead.
-    pub fn check_packed_width(&self) -> Result<(), String> {
-        if self.bits == 0 || !32usize.is_multiple_of(self.bits) {
-            return Err(format!(
-                "the packed path unpacks whole u32 words, and {}-bit values straddle them",
-                self.bits
-            ));
-        }
-        Ok(())
+/// Whether the packed in-graph paths can dequantize a tensor of `spec`.
+/// `Builder::dequant_affine` splits each u32 word into `32 / bits` lanes, so a
+/// width whose values straddle words (3, 5, 6, 7 bits) would emit a mis-shaped
+/// graph; the loader dequantizes those at load instead. MXFP4 has its own
+/// decoder, which only a MoE expert bank uses.
+pub(crate) fn check_packed_spec(spec: QuantSpec) -> Result<(), String> {
+    match (spec.mode, spec.bits) {
+        (QuantMode::Affine, 1 | 2 | 4 | 8) | (QuantMode::Mxfp4, _) => Ok(()),
+        (QuantMode::Affine, bits) => Err(format!(
+            "the packed path unpacks whole u32 words, and {bits}-bit values straddle them"
+        )),
+        (mode, _) => Err(format!("the packed path does not compute {mode}")),
     }
+}
+
+/// Whether a tensor packed under `spec` has a `biases` part. The block-float
+/// modes have none.
+pub(crate) fn packed_spec_biases(spec: QuantSpec) -> bool {
+    spec.mode == QuantMode::Affine
 }
 
 /// Refuse a quantization the OpenXLA backend cannot load, by name.

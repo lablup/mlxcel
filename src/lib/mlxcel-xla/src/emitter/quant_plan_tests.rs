@@ -194,9 +194,9 @@ fn header_resolution_restacks_per_expert_tensors() {
 #[test]
 fn packed_paths_take_only_word_aligned_affine_widths() {
     for bits in [1, 2, 4, 8] {
-        assert_eq!(QuantConfig::affine(bits, 64).check_packed_width(), Ok(()));
+        assert_eq!(check_packed_spec(QuantSpec::affine(bits, 64)), Ok(()));
     }
     for bits in [3, 5, 6] {
-        assert!(QuantConfig::affine(bits, 64).check_packed_width().is_err());
+        assert!(check_packed_spec(QuantSpec::affine(bits, 64)).is_err());
     }
 }
