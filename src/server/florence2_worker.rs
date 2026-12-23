@@ -261,6 +261,7 @@ pub(crate) fn florence2_generation_result(
         // No isolated decode window to count tokens in.
         decode_window_tokens: None,
         finish_reason: finish_reason.to_string(),
+        ran_to_end: false,
         // Florence-2 has no string stop sequences: the task decode is
         // model-owned and ends on EOS or the token budget (issue #1466).
         stop_kind: if finish_reason == "length" {

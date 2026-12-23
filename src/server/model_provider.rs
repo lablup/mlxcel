@@ -756,6 +756,13 @@ pub struct GenerationResult {
     /// histogram skip the request rather than record a wall-time rate.
     pub decode_window_tokens: Option<usize>,
     pub finish_reason: String,
+    /// Whether the generation reached an end of its own (a stop token or
+    /// string, a length bound, the repetition guard) rather than being cut
+    /// short by its cancellation token. The token can be set after that end,
+    /// while the last tokens are still being delivered, so it alone cannot
+    /// tell the two apart (#4307). `false` from a producer that does not
+    /// report it.
+    pub ran_to_end: bool,
     /// Why generation ended, distinguishing a string stop-sequence match from
     /// an EOS token and from the length limit (issue #1466). `finish_reason`
     /// stays the OpenAI string and cannot express that three-way split.
@@ -2426,36 +2433,9 @@ impl ModelProvider {
         )
     }
 
-    /// Prepared HTTP generation with one captured live-settings snapshot and
-    /// a prefill-progress observer for `/slots` accounting.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn generate_with_media_and_videos_declared_live_with_prefill<P>(
-        &self,
-        prompt: String,
-        options: ServerGenerateOptions,
-        images: Vec<Vec<u8>>,
-        audio: Vec<Vec<u8>>,
-        videos: Vec<ResolvedVideo>,
-        media: MediaRequestMetadata,
-        live: &crate::server::LiveSettings,
-        on_prefill: P,
-    ) -> Result<GenerationResult>
-    where
-        P: FnMut(PrefillStats),
-    {
-        self.generate_with_media_and_videos_declared_runtime(
-            prompt,
-            options,
-            images,
-            audio,
-            videos,
-            media,
-            Some(RequestRuntimeDefaults::from_live(live)),
-            None,
-            on_prefill,
-        )
-    }
-
+    /// Prepared HTTP generation with one captured live-settings snapshot, a
+    /// cancellation token and a prefill-progress observer for `/slots`
+    /// accounting.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn generate_with_media_and_videos_declared_live_cancellable<P>(
         &self,

@@ -134,6 +134,7 @@ pub(crate) fn nemotron_parse_generation_result(
         // No isolated decode window to count tokens in.
         decode_window_tokens: None,
         finish_reason: finish_reason.to_string(),
+        ran_to_end: false,
         stop_kind: if finish_reason == "length" {
             StopKind::Limit
         } else {

@@ -296,5 +296,5 @@ impl ResponseEventSink for BackgroundSink {
             .finish_in_flight(&self.recorder.response_id)
     }
 
-    fn generation_finished(&self) {}
+    fn generation_finished(&self, _ran_to_end: bool) {}
 }

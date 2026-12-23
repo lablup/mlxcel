@@ -674,6 +674,15 @@ impl SequenceInfo {
                 .map(|word| (word.to_string(), self.stop_matcher.emitted_len())),
             context_exhausted: self.retention.context_exhausted,
             bound: self.bounds.fired(),
+            ran_to_end: matches!(
+                self.state,
+                SequenceState::Finished(
+                    FinishReason::Stop
+                        | FinishReason::StopSequence
+                        | FinishReason::Length
+                        | FinishReason::RepetitionLoop
+                )
+            ),
             generated_token_ids: self.generated_tokens.clone(),
             speculative,
         }
@@ -695,6 +704,10 @@ pub(crate) struct ResultTemplate {
     stopped_by: Option<(String, usize)>,
     context_exhausted: bool,
     bound: Option<BoundStop>,
+    /// See [`GenerationResult::ran_to_end`].
+    ///
+    /// [`GenerationResult::ran_to_end`]: crate::server::model_provider::GenerationResult::ran_to_end
+    ran_to_end: bool,
     generated_token_ids: Vec<i32>,
     speculative: Option<SpeculativeStats>,
 }
@@ -768,6 +781,7 @@ impl ResultTemplate {
         // The drafter acceptance summary the caller's round loop produced
         // (#1314), or `None` on every classic-decode path.
         result.speculative = self.speculative;
+        result.ran_to_end = self.ran_to_end;
         result
     }
 }

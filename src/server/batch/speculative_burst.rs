@@ -212,7 +212,8 @@
 //! operator can correct a typo'd path without restarting the server.
 
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 // `load_drafter` is the binary-crate wrapper (issue #1326): the
@@ -1473,7 +1474,7 @@ fn run_mtp_burst(
 
     // Cooperative-cancellation flag plumbed into the round-loop driver.
     // The burst owns the worker thread for its full lifetime; on a
-    // client disconnect mid-burst the scheduler flips `seq.cancelled`
+    // client disconnect mid-burst the request side sets `seq.cancelled`
     // and the generator bails out after the current round instead of
     // running the whole `max_tokens` budget.
     let cancel: &AtomicBool = &seq.cancelled;
@@ -2275,7 +2276,7 @@ fn run_dflash_burst(
 
     // Cooperative-cancellation flag plumbed into the round-loop driver.
     // The burst owns the worker thread for its full lifetime; on a
-    // client disconnect mid-burst the scheduler flips `seq.cancelled`
+    // client disconnect mid-burst the request side sets `seq.cancelled`
     // and the generator bails out after the current round instead of
     // running the whole `max_tokens` budget.
     let cancel: &AtomicBool = &seq.cancelled;
@@ -2621,6 +2622,9 @@ pub(crate) fn finalize_burst_stream(
         FinishReason::StopSequence
     } else if let Some(cause) = stream.finish {
         finish_reason_for(&mut seq, cause)
+    } else if seq.cancelled.load(Ordering::Relaxed) {
+        // The round loop stopped because the client left.
+        FinishReason::Cancelled
     } else {
         // The drafter / round loop bailed early without hitting EOS or
         // the budget — surface as Stop so the client sees a clean end
@@ -2648,6 +2652,7 @@ pub(crate) fn finalize_burst_stream(
                 | FinishReason::RepetitionLoop
                 | FinishReason::Cancelled
         );
+    let cancelled = finish_reason == FinishReason::Cancelled;
     if let Err(err) = seq
         .state
         .transition_to(SequenceState::Finished(finish_reason))
@@ -2668,6 +2673,7 @@ pub(crate) fn finalize_burst_stream(
         prompt_tokens = seq.prompt_tokens.len(),
         generated_tokens = tokens_generated,
         burst_ms = result.generation_time_ms,
+        cancelled,
         "Speculative burst completed"
     );
     let _ = seq.response_tx.send(GenerateEvent::Done(result));
@@ -3218,6 +3224,7 @@ fn run_mtp_burst_batched(
     let prompts: Vec<Vec<i32>> = seqs.iter().map(|s| s.prompt_tokens.clone()).collect();
     let sampling = seqs[0].sampling.clone();
     let max_tokens = seqs[0].max_tokens.max(1);
+    let row_cancel = seqs.iter().map(|s| s.cancelled.clone()).collect();
 
     let (tokens_per_row, decode_ms, recovered_drafter) = match ctx.model {
         LoadedModel::Gemma4(wrapper) => {
@@ -3232,6 +3239,7 @@ fn run_mtp_burst_batched(
                 max_tokens,
                 &sampling,
                 block_size,
+                row_cancel,
             )?
         }
         LoadedModel::Gemma4VLM(vlm) => {
@@ -3246,6 +3254,7 @@ fn run_mtp_burst_batched(
                 max_tokens,
                 &sampling,
                 block_size,
+                row_cancel,
             )?
         }
         LoadedModel::Gemma4Unified(unified) => {
@@ -3261,6 +3270,7 @@ fn run_mtp_burst_batched(
                 max_tokens,
                 &sampling,
                 block_size,
+                row_cancel,
             )?
         }
         _ => {
@@ -3295,11 +3305,13 @@ fn drive_mtp_batched_generator<T>(
     max_tokens: usize,
     sampling: &SamplingConfig,
     block_size: usize,
+    row_cancel: Vec<Arc<AtomicBool>>,
 ) -> Result<(BatchedBurstTokens, f64, Box<dyn Drafter>), BurstOutcome>
 where
     T: mlxcel_core::speculative::mtp::target::MtpTarget,
 {
-    let mut generator = MtpBatchedGenerator::new(target, drafter, block_size);
+    let mut generator =
+        MtpBatchedGenerator::new(target, drafter, block_size).with_row_cancel(row_cancel);
     let run = generator
         .run_batched(prompts, sampling, max_tokens)
         .map_err(|e| BurstOutcome::Error(format!("MTP batched round loop failed: {e}")))?;
@@ -3425,6 +3437,7 @@ fn run_dflash_burst_batched(
                 owned_drafter,
                 block_size,
                 max_tokens,
+                seqs.iter().map(|s| s.cancelled.clone()).collect(),
                 ctx.drafter_slot,
             )
         };
