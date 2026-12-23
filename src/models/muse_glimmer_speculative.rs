@@ -26,8 +26,9 @@
 //!   on the full layers, `RotatingKVCache::trim` on the sliding ones
 //!   ([`MuseGlimmerTextModel::rollback_speculative_cache`]);
 //! - the sliding caches armed with a speculative buffer before the first
-//!   round, so a verify block that crosses the ring boundary can be
-//!   appended and rewound without overwriting still-visible window entries
+//!   round (`muse_glimmer_prefill.rs` arms them right after the prompt), so a
+//!   verify block that crosses the ring boundary can be appended and rewound
+//!   without overwriting still-visible window entries
 //!   ([`MuseGlimmerTextModel::enable_speculative_buffers`]);
 //! - the block-versus-chain exactness probe that decides whether a `bs`-row
 //!   verify block reproduces `bs` single-token decode steps on this host
@@ -35,10 +36,10 @@
 //!   the adaptive round loop can settle on
 //!   ([`MuseGlimmerTextModel::dflash_exactness_allows_every_width`]).
 //!
-//! `prefill_forward_with_capture_layers` keeps the trait default on
-//! purpose. LFM2 overrides it to skip prompt-sized short-conv snapshots; a
-//! Muse verify output carries no rollback state at all (the trim reads only
-//! the cache offsets), so there is nothing prompt-sized to skip.
+//! The prompt itself goes through `muse_glimmer_prefill.rs`: the pieces of
+//! classic decode's prefill plan, one [`MuseGlimmerTextModel::forward_speculative`]
+//! each (issue #4308). A forward that is not a verify block computes logits
+//! for its last row only.
 //!
 //! A child of `muse_glimmer.rs` so it can reach the private model fields;
 //! the server reaches it through
@@ -72,7 +73,8 @@ const PROBE_PROMPT_LEN: usize = 8;
 ///
 /// Used by: the DFlash round loop, the server DFlash burst.
 pub struct VerifyOutput {
-    /// `[B, bs, vocab]` softcapped logits for every verify row.
+    /// `[B, bs, vocab]` softcapped logits for every verify row; `[B, 1,
+    /// vocab]`, the last row, for a prefill or a one-row step.
     pub logits: UniquePtr<MlxArray>,
     /// One `[B, bs, hidden]` post-layer residual stream per requested layer.
     pub hidden_states: Vec<UniquePtr<MlxArray>>,
@@ -137,7 +139,7 @@ impl MuseGlimmerTextModel {
 
     /// Arm every sliding cache with a `buffer_size`-row speculative buffer
     /// so a verify block appended past the ring boundary can be rewound.
-    /// Runs on fresh caches before the prefill; the full-layer caches need
+    /// Runs on fresh caches or on prefilled ones; the full-layer caches need
     /// nothing.
     ///
     /// Used by: `DFlashTargetModel::enable_speculative_buffers`,
@@ -170,7 +172,9 @@ impl MuseGlimmerTextModel {
     /// Prefill and the probe's chain arm pass `false`, so they stay the
     /// generation forward exactly, except that an armed target
     /// ([`Self::arm_row_invariant_products`]) runs every one-row step here on
-    /// the row-invariant kernel its verify blocks run (issue #4185).
+    /// the row-invariant kernel its verify blocks run (issue #4185). Only a
+    /// verify block's logits are read row by row, so with `false` the norm and
+    /// the head see the last row alone, as in the generation forward (#3070).
     ///
     /// Used by: `SpeculativeTarget::verify_forward_with_capture_layers`,
     /// `SpeculativeTarget::prefill_forward_with_capture_layers`,
@@ -276,7 +280,8 @@ impl MuseGlimmerTextModel {
     }
 
     /// The body of the speculative forwards: `step(idx, layer, h)` runs one
-    /// decoder layer on the caller's caches.
+    /// decoder layer on the caller's caches. Logits cover every row of a
+    /// `verify` block and the last row otherwise.
     fn forward_layers(
         &self,
         input_ids: &MlxArray,
@@ -296,6 +301,10 @@ impl MuseGlimmerTextModel {
             .numerics
             .residual_input(self.embed_input_ids(input_ids));
         let shape = mlxcel_core::array_shape(&h);
+        #[cfg(test)]
+        if !verify {
+            super::prefill::record_prefill_forward(shape[1] as usize);
+        }
         let hidden_dtype = mlxcel_core::array_dtype(&h);
         let mut hidden_slots: Vec<Option<UniquePtr<MlxArray>>> =
             (0..capture_layer_ids.len()).map(|_| None).collect();
@@ -332,7 +341,10 @@ impl MuseGlimmerTextModel {
             })
             .collect();
 
-        let h = self.norm.forward(&h);
+        let last_row = (!verify).then(|| (shape[1].max(1) - 1) as usize);
+        let h = self
+            .norm
+            .forward(&mlxcel_core::generate::select_row(h, last_row));
         let logits = self.lm_head.forward(&h);
         let logits = Self::softcap_logits(
             &logits,
@@ -532,7 +544,7 @@ impl MuseGlimmerTextModel {
     /// byte-identical to `block_size` single-token decode steps from the
     /// same state, over [`PROBE_DRAWS`] synthetic inputs. The chain arm runs
     /// on plain caches, as classic decode does; the block arm runs on caches
-    /// armed the way the burst arms them.
+    /// prefilled and armed the way the burst's are.
     pub fn probe_block_chain_exactness(&self, block_size: usize) -> BlockChainExactness {
         let lengths =
             draws::prompt_lengths(PROBE_PROMPT_LEN, PROBE_DRAWS, self.probe_long_context());
@@ -600,7 +612,15 @@ impl MuseGlimmerTextModel {
 
         let mut block_caches = self.make_muse_caches();
         self.enable_speculative_buffers(&mut block_caches, speculative_buffer_size(block_size));
-        let _ = self.forward_speculative(&as_input(&prompt), &mut block_caches, &[], false);
+        let whole = 0..prompt.len();
+        let _ = self.prefill_speculative_ranges(
+            &as_input(&prompt),
+            &mut block_caches,
+            &[],
+            std::slice::from_ref(&whole),
+            None,
+            &std::sync::atomic::AtomicBool::new(false),
+        );
         let out = self.forward_speculative(&as_input(block), &mut block_caches, &[], true);
         let block_positions: Vec<Vec<u8>> = (0..block_size)
             .map(|i| position_bytes(&out.logits, i as i32))
