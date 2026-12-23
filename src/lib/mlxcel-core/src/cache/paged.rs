@@ -2189,7 +2189,7 @@ impl PagedBlockPool {
     /// `[block_size, n_kv_heads, head_dim]` slab that [`Self::write_block`]
     /// accepts. The WHOLE block (including any trailing padding slots) is
     /// returned, so a decode node can reconstruct a byte-identical block via
-    /// [`Self::acquire_and_write_block`].
+    /// [`Self::write_block`].
     pub fn read_block_contents(
         &self,
         block_id: PagedBlockId,
@@ -2210,7 +2210,7 @@ impl PagedBlockPool {
         let block_size = self.layout.block_size as i32;
 
         // Slice the source row's [block_size, H, D] slab out of K and V (the bare
-        // layout-A slab convention `write_block`/`acquire_and_write_block` accept).
+        // layout-A slab convention `write_block` accepts).
         let slab = |pool: &MlxArray| -> UniquePtr<MlxArray> {
             let window = ffi::slice(
                 pool,
@@ -2227,8 +2227,9 @@ impl PagedBlockPool {
     /// Acquire a fresh block on `layer_idx` and write `k_block`/`v_block` (bare
     /// layout-A `[block_size, n_kv_heads, head_dim]` slabs, as produced by
     /// [`Self::read_block_contents`]) into it at slot 0. The returned block
-    /// starts at refcount 1. Used by the decode node to materialize a
-    /// transferred block on a fresh physical row (#125).
+    /// starts at refcount 1. Only for tests: a decode node takes all blocks of a
+    /// transfer first (`CachePool::begin_paged_restore`).
+    #[cfg(test)]
     pub fn acquire_and_write_block(
         &mut self,
         layer_idx: usize,

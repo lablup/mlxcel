@@ -1179,7 +1179,9 @@ impl ServingCoordinator {
                             .filter_map(|(_, (_, meta))| refuse_incomplete_handoff(meta))
                             .collect()
                     };
-                    // All are bounded by the same limit.
+                    // The grants and the refusals after them share one limit, so
+                    // that a dead peer costs the active streams no more of the
+                    // drain than the earlier answers do.
                     let grants = granting.take();
                     let refusals = async {
                         if let Some(grants) = grants {
@@ -1187,7 +1189,8 @@ impl ServingCoordinator {
                         }
                         self.send_answers(refused).await;
                     };
-                    tokio::join!(refusals, async {
+                    let refusals = tokio::time::timeout(role_shutdown::ANSWER_LIMIT, refusals);
+                    let _ = tokio::join!(refusals, async {
                         if let Some(earlier) = answering.take() {
                             earlier.await;
                         }

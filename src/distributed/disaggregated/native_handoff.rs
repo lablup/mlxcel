@@ -571,7 +571,8 @@ pub(super) enum Control {
     Reserve(Offer, String),
     Reject(u128),
     /// A refused reservation: no decode row became free within this many
-    /// seconds, or, with 0, too many others wait for one already. Only a sender that sets [`Offer::explain`] gets it.
+    /// seconds, or, with 0, too many others wait for one already. Only a sender
+    /// that sets [`Offer::explain`] gets it.
     NoSlot(u128, u32),
     Status(Ticket, Phase),
     /// A part arrived, and with it this many bytes of the payload.
@@ -1446,7 +1447,14 @@ impl Reservations {
             let repeat = w.peer == peer && w.offer == offer;
             return Ok((!repeat).then_some(Control::Reject(attempt)));
         }
-        let Ok(admission) = self.check(peer, &offer, wall_ms()?, now) else {
+        let wall = wall_ms()?;
+        let mut checked = self.check(peer, &offer, wall, now);
+        if matches!(checked, Err(BUSY)) {
+            // What is in the way may be an earlier grant of this peer.
+            self.supersede(peer);
+            checked = self.check(peer, &offer, wall, now);
+        }
+        let Ok(admission) = checked else {
             return Ok(Some(Control::Reject(attempt)));
         };
         let until = match admission {

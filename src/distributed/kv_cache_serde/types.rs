@@ -676,7 +676,7 @@ pub struct ExpectedBlockGeometry {
 
 impl ExpectedBlockGeometry {
     /// The canonical bare layout-A slab shape `[block_size, n_kv_heads, head_dim]`
-    /// that `read_block_contents` produces and `acquire_and_write_block` accepts.
+    /// that `read_block_contents` produces and `write_block` accepts.
     pub fn slab_shape(&self) -> [i32; 3] {
         [self.block_size as i32, self.n_kv_heads, self.head_dim]
     }

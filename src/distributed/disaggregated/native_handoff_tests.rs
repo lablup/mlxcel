@@ -1242,3 +1242,29 @@ fn a_direct_read_waits_for_a_row_and_holds_it() {
     assert_eq!(grants(leases.serve_waiting(wall(), now)), [3]);
     assert_eq!(leases.spare_rows(), 0);
 }
+
+/// Only one direct read is granted at a time. A prefill node that restarted
+/// after its grant must not be locked out by it, but another node must wait.
+#[test]
+fn a_restarted_node_replaces_its_own_direct_read_grant() {
+    let mut leases = Reservations::new(2, [3; 32], 8, 8, 1 << 20);
+    leases.policy = Policy::Prefer;
+    let nixl = |leases: &mut Reservations, id: u64, peer: &str| {
+        ask_with(leases, id, peer, |offer| {
+            offer.version = VERSION_NIXL;
+            offer.profile = Some(Profile::Host);
+        })
+    };
+    let peer = "127.0.0.1:4";
+    let Some(Control::Status(lost, Phase::Reserved)) = nixl(&mut leases, 1, peer) else {
+        panic!("no grant");
+    };
+    let other = nixl(&mut leases, 2, "127.0.0.1:5");
+    assert!(matches!(other, Some(Control::Reject(_))));
+    assert!(leases.is_reserved(lost, Instant::now()));
+
+    let again = nixl(&mut leases, 3, peer);
+    assert!(matches!(again, Some(Control::Status(_, Phase::Reserved))));
+    assert!(!leases.is_reserved(lost, Instant::now()));
+    assert_eq!(leases.take_refused().len(), 1);
+}
