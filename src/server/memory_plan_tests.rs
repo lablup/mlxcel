@@ -28,6 +28,7 @@ fn inputs() -> MemoryPlanInputs {
         workspace_bytes: GB / 32,
         cache_limit_bytes: 5 * GB,
         kv_need_bytes: 50 * GB,
+        unified: false,
     }
 }
 
@@ -88,12 +89,13 @@ fn budget_is_the_utilization_cap_minus_everything_committed() {
 
 #[test]
 fn free_memory_bounds_the_budget_on_a_shared_host() {
-    // A unified-memory host where other tenants already hold memory: the free
-    // figure, not the utilization cap, decides.
+    // A discrete device whose free figure is already below the utilization cap:
+    // the free bound, with the (1 - utilization) * total margin, decides.
     let plan = compute_memory_plan(MemoryPlanInputs {
         total_bytes: 120 * GB,
         free_bytes: 80 * GB,
         kv_need_bytes: 40 * GB,
+        unified: false,
         ..inputs()
     })
     .expect("fits");
@@ -122,6 +124,56 @@ fn a_plan_that_cannot_fit_the_slabs_is_a_startup_error_naming_the_numbers() {
     ] {
         assert!(err.contains(needle), "{needle} missing from: {err}");
     }
+}
+
+#[test]
+fn unified_memory_margin_is_taken_against_reachable_memory() {
+    // Shapes from the GB10 log in issue #4312: other processes hold ~68 GiB,
+    // so `free` is 34.36 GiB and the old margin (1 - 0.75) * 119.70 GiB
+    // double-counted them and left only 2.40 GiB for a 12.82 GiB need.
+    let gb = |g: f64| (g * GB as f64) as u64;
+    let base = MemoryPlanInputs {
+        total_bytes: gb(119.70),
+        free_bytes: gb(34.36),
+        unified: true,
+        active_after_load_bytes: gb(17.66),
+        activation_peak_bytes: gb(0.91),
+        workspace_bytes: gb(0.04),
+        cache_limit_bytes: gb(2.00),
+        kv_need_bytes: gb(12.82),
+        utilization: 0.75,
+    };
+    let plan = compute_memory_plan(base).expect("the 0.75 plan fits what is free");
+    let plan_090 = compute_memory_plan(MemoryPlanInputs {
+        utilization: 0.90,
+        ..base
+    })
+    .expect("the 0.90 plan fits");
+    assert!(plan.kv_budget_bytes >= base.kv_need_bytes);
+    assert!(plan.kv_budget_bytes < plan_090.kv_budget_bytes);
+}
+
+#[test]
+fn unified_and_discrete_budgets_agree_when_nothing_else_holds_memory() {
+    // Nothing else on the host: free = total - active.
+    let total = 120 * GB;
+    let active = 20 * GB;
+    let shared = MemoryPlanInputs {
+        total_bytes: total,
+        free_bytes: total - active,
+        unified: true,
+        utilization: 0.75,
+        active_after_load_bytes: active,
+        kv_need_bytes: 10 * GB,
+        ..inputs()
+    };
+    let discrete = MemoryPlanInputs {
+        unified: false,
+        ..shared
+    };
+    let a = compute_memory_plan(shared).expect("fits");
+    let b = compute_memory_plan(discrete).expect("fits");
+    assert_eq!(a.kv_budget_bytes, b.kv_budget_bytes);
 }
 
 #[test]

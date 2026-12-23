@@ -155,6 +155,12 @@ pub struct MemoryPlanInputs {
     /// Bytes the per-layer slabs need for `--parallel` sequences at the
     /// per-slot context.
     pub kv_need_bytes: u64,
+    /// True when the device shares memory with the host (unified memory).
+    /// On such a device `free_bytes` already excludes what the OS and other
+    /// processes hold, so the utilization margin must be a share of what the
+    /// server can reach (`free + active`), not of the whole device (issue
+    /// #4312).
+    pub unified: bool,
 }
 
 impl MemoryPlanInputs {
@@ -178,8 +184,8 @@ pub struct MemoryPlan {
     pub utilization_cap_bytes: u64,
     /// KV bytes left under the utilization cap.
     pub kv_from_utilization_bytes: u64,
-    /// KV bytes left in what is actually free, keeping the same
-    /// `(1 - utilization) * total` margin; `None` when free memory is unknown.
+    /// KV bytes left in what is actually free, keeping the utilization margin;
+    /// `None` when free memory is unknown.
     pub kv_from_free_bytes: Option<u64>,
     /// The KV byte budget: the smaller of the two.
     pub kv_budget_bytes: u64,
@@ -214,7 +220,19 @@ pub fn compute_memory_plan(inputs: MemoryPlanInputs) -> Result<MemoryPlan, Strin
         .saturating_add(inputs.workspace_bytes);
     let kv_from_utilization_bytes = utilization_cap_bytes.saturating_sub(committed);
     let kv_from_free_bytes = (inputs.free_bytes > 0).then(|| {
-        let margin = inputs.total_bytes.saturating_sub(utilization_cap_bytes);
+        let margin = if inputs.unified {
+            // Other processes' memory is already excluded from `free_bytes`,
+            // so take the margin against the memory this server can reach
+            // (`free + active`), capped at the device total. With nothing
+            // else holding memory this equals the discrete margin.
+            let reachable = inputs
+                .free_bytes
+                .saturating_add(inputs.active_after_load_bytes)
+                .min(inputs.total_bytes);
+            reachable.saturating_sub((reachable as f64 * utilization).floor() as u64)
+        } else {
+            inputs.total_bytes.saturating_sub(utilization_cap_bytes)
+        };
         inputs
             .free_bytes
             .saturating_sub(transient)
@@ -400,6 +418,7 @@ pub(crate) fn plan_worker_memory<M: LanguageModel + ?Sized>(
         workspace_bytes,
         cache_limit_bytes,
         kv_need_bytes,
+        unified,
     })?;
     plan.dense_kv_bytes = dense_bytes;
     if cache_override.is_none() {
