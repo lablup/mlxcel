@@ -180,28 +180,26 @@ fn validate_finite_values(label: &str, values: &[f32]) -> Result<(), String> {
     Ok(())
 }
 
+/// The shard storing each of `names`, located by the shard headers over the
+/// files the language loader reads, so a stale index does not matter (#4309).
 fn resolve_weight_shards(model_dir: &Path, names: &[String]) -> Result<Vec<PathBuf>, String> {
-    let single = model_dir.join("model.safetensors");
-    if single.is_file() {
-        return Ok(vec![single; names.len()]);
-    }
-    let index = model_dir.join("model.safetensors.index.json");
-    let text = std::fs::read_to_string(&index)
-        .map_err(|error| format!("read {}: {error}", index.display()))?;
-    let value: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|error| format!("parse {}: {error}", index.display()))?;
-    let map = value
-        .get("weight_map")
-        .and_then(serde_json::Value::as_object)
-        .ok_or_else(|| format!("{} is missing object `weight_map`", index.display()))?;
+    let paths = crate::shard_path::required_shard_files(model_dir)?;
+    let maps = crate::checkpoint_shards::map_shards(&paths)?;
+    let shards = crate::checkpoint_shards::Shards::new(&paths, &maps)?;
     names
         .iter()
         .map(|name| {
-            let file = map
-                .get(name)
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| format!("{} has no entry for `{name}`", index.display()))?;
-            crate::iree::index_shard_path(model_dir, &index, file)
+            if let Some((first, second)) = shards.duplicate(name) {
+                return Err(format!(
+                    "Phi4MM audio weight `{name}` is duplicated in {} and {}",
+                    first.display(),
+                    second.display()
+                ));
+            }
+            shards
+                .shard_of(name)
+                .map(Path::to_path_buf)
+                .ok_or_else(|| format!("{} has no tensor `{name}`", model_dir.display()))
         })
         .collect()
 }

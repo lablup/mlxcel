@@ -81,6 +81,7 @@ use crate::prepared_gemma3::{
     GEMMA3_VLM_NEWLINE_WRAPPER_TOKEN_ID, Gemma3VlmCompatibilityContract,
     bind_gemma3_vlm_compatibility,
 };
+use crate::shard_path::required_shard_files;
 use crate::state_ffi::StateFfi;
 use crate::{DeepStackFeatures, DeepStackPreparedPrefill, Gemma3nDensePle, Gemma3nPreparedPrefill};
 // The loader reads the per-architecture checkpoint-weight order from
@@ -2133,17 +2134,11 @@ fn merge_dense_name_scheme(
     }
 }
 
-/// The shard files a checkpoint's tensors may live in: the single
-/// `model.safetensors` when present, else every shard the index names (or the
-/// directory's shards for a stale index), plus any `extra` shard a family
-/// resolver found its tensors in.
+/// The shard files a checkpoint's tensors may live in
+/// ([`required_shard_files`], the list the config probes read), plus any
+/// `extra` shard a family resolver found its tensors in.
 fn checkpoint_shard_paths(model_dir: &Path, extra: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
-    let single = model_dir.join("model.safetensors");
-    let mut paths = if single.exists() {
-        vec![single]
-    } else {
-        checkpoint_candidate_shards(model_dir)?
-    };
+    let mut paths = required_shard_files(model_dir)?;
     paths.extend(extra.iter().cloned());
     paths.sort();
     paths.dedup();
@@ -2312,67 +2307,11 @@ fn merge_gemma3n_name_scheme(
     }
 }
 
-pub(crate) use crate::shard_path::index_shard_path;
-
-fn checkpoint_candidate_shards(model_dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let index = model_dir.join("model.safetensors.index.json");
-    let mut hostile_index = false;
-    let indexed = std::fs::read_to_string(&index)
-        .map_err(|error| format!("read {}: {error}", index.display()))
-        .and_then(|text| {
-            let value: serde_json::Value = serde_json::from_str(&text)
-                .map_err(|error| format!("parse {}: {error}", index.display()))?;
-            let weight_map = value
-                .get("weight_map")
-                .and_then(serde_json::Value::as_object)
-                .ok_or_else(|| format!("{}: missing object `weight_map`", index.display()))?;
-            let mut paths = weight_map
-                .values()
-                .filter_map(serde_json::Value::as_str)
-                .map(|file| index_shard_path(model_dir, &index, file))
-                .collect::<Result<Vec<_>, _>>()
-                .inspect_err(|_| hostile_index = true)?;
-            paths.sort();
-            paths.dedup();
-            if paths.is_empty() || paths.iter().any(|path| !path.is_file()) {
-                return Err(format!(
-                    "{} does not name a complete set of existing safetensors shards",
-                    index.display()
-                ));
-            }
-            Ok(paths)
-        });
-    let indexed_error = match indexed {
-        Ok(paths) => return Ok(paths),
-        // A traversal entry is a hostile index, not a stale one: fail the load
-        // rather than quietly scanning the directory instead.
-        Err(error) if hostile_index => return Err(error),
-        Err(error) => error,
-    };
-    let mut actual: Vec<PathBuf> = std::fs::read_dir(model_dir)
-        .map_err(|error| format!("read {}: {error}", model_dir.display()))?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_file()
-                && path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.ends_with(".safetensors"))
-        })
-        .collect();
-    actual.sort();
-    if actual.is_empty() {
-        return Err(indexed_error);
-    }
-    Ok(actual)
-}
-
 fn resolve_gemma3n_weight_sources(
     model_dir: &Path,
     names: &[String],
 ) -> Result<(Vec<PathBuf>, Gemma3nCheckpointNames), String> {
-    let candidate_shards = checkpoint_candidate_shards(model_dir)?;
+    let candidate_shards = required_shard_files(model_dir)?;
     let mut resolved: Vec<Option<PathBuf>> = vec![None; names.len()];
     let mut scheme = None;
     for shard in candidate_shards {
@@ -2451,6 +2390,7 @@ fn checkpoint_tensor_name(
 #[cfg(test)]
 mod checkpoint_name_tests {
     use super::*;
+    use crate::shard_path::index_shard_path;
 
     fn tiny_gemma3n_runtime() -> RuntimeConfig {
         RuntimeConfig::Gemma3n(Box::new(
@@ -2678,7 +2618,7 @@ mod checkpoint_name_tests {
         .unwrap();
 
         assert_eq!(
-            checkpoint_candidate_shards(&model_dir).unwrap(),
+            required_shard_files(&model_dir).unwrap(),
             vec![first, second]
         );
         std::fs::remove_dir_all(model_dir).unwrap();
@@ -2720,7 +2660,7 @@ mod checkpoint_name_tests {
                 .to_string(),
             )
             .unwrap();
-            let error = checkpoint_candidate_shards(&model_dir).unwrap_err();
+            let error = required_shard_files(&model_dir).unwrap_err();
             assert!(error.contains("plain file names"), "{hostile}: {error}");
         }
         let index = model_dir.join("model.safetensors.index.json");

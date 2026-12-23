@@ -22,10 +22,10 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::config::{Config, ExpertAct, MoeScoring, QuantConfig, SsmKind, WeightScheme};
-use crate::shard_path::index_shard_path;
+use crate::shard_path::required_shard_files;
 use mlxcel_model_spec::falcon_h1_layout::{FalconH1ConvDims, FalconH1Layout, falcon_h1_layout};
 
 /// Largest safetensors header this check reads (the format caps it at 100 MB).
@@ -147,42 +147,6 @@ pub(super) fn header_tensors(path: &Path) -> Result<HashMap<String, (String, Vec
     Ok(shapes)
 }
 
-/// The checkpoint files of `model_dir`: the single `model.safetensors`, or the
-/// shards an index names, each a plain file name inside `model_dir`
-/// ([`index_shard_path`], the loader's rule).
-pub(super) fn checkpoint_files(model_dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let single = model_dir.join("model.safetensors");
-    if single.is_file() {
-        return Ok(vec![single]);
-    }
-    let index_path = model_dir.join("model.safetensors.index.json");
-    let text = std::fs::read_to_string(&index_path).map_err(|e| {
-        format!(
-            "{}: no model.safetensors and no readable index ({e})",
-            model_dir.display()
-        )
-    })?;
-    let index: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", index_path.display()))?;
-    let map = index
-        .get("weight_map")
-        .and_then(serde_json::Value::as_object)
-        .ok_or_else(|| format!("{} has no weight_map", index_path.display()))?;
-    // A set, not `Vec::contains`: a hostile index may list a million names.
-    let mut seen = std::collections::BTreeSet::new();
-    let mut files: Vec<PathBuf> = Vec::new();
-    for shard in map.values() {
-        let shard = shard
-            .as_str()
-            .ok_or_else(|| format!("{} maps a tensor to a non-string", index_path.display()))?;
-        let path = index_shard_path(model_dir, &index_path, shard)?;
-        if seen.insert(path.clone()) {
-            files.push(path);
-        }
-    }
-    Ok(files)
-}
-
 /// Whether `shape` is a `[out, in]` projection, plain or MLX affine-packed.
 pub(super) fn is_projection(
     shape: &[usize],
@@ -286,7 +250,7 @@ impl Config {
                 ));
             }
             let mut shapes = HashMap::new();
-            for file in checkpoint_files(model_dir)? {
+            for file in required_shard_files(model_dir)? {
                 shapes.extend(header_shapes(&file)?);
             }
             return super::rwkv7_config::validate_checkpoint(self, &shapes).map(|()| None);
@@ -296,7 +260,7 @@ impl Config {
                 return Ok(None);
             }
             let mut shapes = HashMap::new();
-            for file in checkpoint_files(model_dir)? {
+            for file in required_shard_files(model_dir)? {
                 shapes.extend(header_shapes(&file)?);
             }
             return super::recurrent_gemma_checkpoint::validate_checkpoint(self, &shapes)
@@ -308,7 +272,7 @@ impl Config {
         // Llama / Qwen35 and would otherwise mis-handle a KimiLinear config.
         if self.weight_scheme == WeightScheme::KimiLinear {
             let mut shapes = HashMap::new();
-            for file in checkpoint_files(model_dir)? {
+            for file in required_shard_files(model_dir)? {
                 shapes.extend(header_shapes(&file)?);
             }
             return super::kimi_linear_config::validate_checkpoint(self, &shapes).map(|()| None);
@@ -317,7 +281,7 @@ impl Config {
         // the threaded state (issue #4200).
         if self.short_conv.is_some() && self.has_recurrent_state() {
             let mut shapes = HashMap::new();
-            for file in checkpoint_files(model_dir)? {
+            for file in required_shard_files(model_dir)? {
                 shapes.extend(header_shapes(&file)?);
             }
             return super::short_conv_checkpoint::validate_checkpoint(self, &shapes).map(|()| None);
@@ -351,7 +315,7 @@ impl Config {
             ));
         }
         let mut shapes = HashMap::new();
-        for file in checkpoint_files(model_dir)? {
+        for file in required_shard_files(model_dir)? {
             shapes.extend(header_shapes(&file)?);
         }
         if self.weight_scheme == WeightScheme::Plamo2 {
@@ -693,7 +657,7 @@ impl Config {
             ));
         }
         let mut shapes = HashMap::new();
-        for file in checkpoint_files(model_dir)? {
+        for file in required_shard_files(model_dir)? {
             shapes.extend(header_shapes(&file)?);
         }
         let scheme = crate::weight_names::scheme_names(self.weight_scheme);
@@ -819,7 +783,7 @@ pub(crate) fn adopt_delta_norm_layout(config: &mut Config, model_dir: &Path) -> 
     }
     let mut raw = false;
     let mut convs = 0usize;
-    for file in checkpoint_files(model_dir)? {
+    for file in required_shard_files(model_dir)? {
         for (name, shape) in header_shapes(&file)? {
             if name.ends_with("linear_attn.conv1d.weight") {
                 convs += 1;

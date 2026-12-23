@@ -41,7 +41,8 @@ use crate::emitter::{
     emit_qwen3_vl_diagnostics,
 };
 use crate::emitter::{
-    Qwen3VlConfig, Qwen3VlHostInputs, prepare_qwen3_vl_host_inputs, qwen3_vl_vision_precision,
+    Qwen3VlConfig, Qwen3VlHostInputs, checkpoint_header, prepare_qwen3_vl_host_inputs,
+    qwen3_vl_vision_precision, vision_tensor_packing,
 };
 use crate::iree::{cached_vmfb_path, compile_one_to, iree_compile_bin, target_flags};
 use crate::iree_identity::{
@@ -381,13 +382,14 @@ fn quant_sibling(name: &str, suffix: &str) -> Result<String, String> {
     Ok(format!("{stem}.{suffix}"))
 }
 
-fn load_weights(
+pub(crate) fn load_weights(
     model_dir: &Path,
     config: &Qwen3VlConfig,
     observer: &mut CheckpointSourceObserver,
 ) -> Result<(Vec<AuxiliaryWeight>, String), String> {
     let specs = config.weight_specs();
     let locations = tensor_locations(model_dir)?;
+    let header = checkpoint_header(model_shards(model_dir)?)?;
     let required = specs
         .iter()
         .map(|spec| spec.name.as_str())
@@ -473,30 +475,15 @@ fn load_weights(
                         spec.shape[1]
                     ),
                 )
-            } else if source_dtype == Dtype::U32 {
-                let Some((bits, group_size)) = config.quantization else {
-                    return Err(format!(
-                        "{} is U32 affine-quantized but config.json has no quantization contract",
-                        spec.name
-                    ));
-                };
-                if spec.shape.len() != 2 {
-                    return Err(format!(
-                        "{} is quantized but logical shape {:?} is not rank 2",
-                        spec.name, spec.shape
-                    ));
-                }
-                let out = spec.shape[0];
-                let in_packed = spec.shape[1]
-                    .checked_mul(bits)
-                    .ok_or_else(|| format!("{} packed width overflowed", spec.name))?
-                    / 32;
-                if source_shape != [out, in_packed] {
-                    return Err(format!(
-                        "{} has packed shape {source_shape:?}, expected [{out}, {in_packed}]",
-                        spec.name
-                    ));
-                }
+            } else if let Some(packing) = vision_tensor_packing(
+                config.quantization.as_ref(),
+                &header,
+                &spec.name,
+                &spec.shape,
+            )? {
+                let (bits, group_size) = (packing.bits, packing.group_size);
+                // `vision_tensor_packing` checked the packed shape is this rank 2.
+                let (out, in_packed) = (source_shape[0], source_shape[1]);
                 let scales_name = quant_sibling(&spec.name, "scales")?;
                 let biases_name = quant_sibling(&spec.name, "biases")?;
                 for sibling in [&scales_name, &biases_name] {

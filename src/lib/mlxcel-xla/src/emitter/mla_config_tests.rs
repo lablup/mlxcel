@@ -467,6 +467,15 @@ fn kv_layout_is_adopted_from_the_checkpoint() {
         .flat_map(|li| [attn(li, "embed_q.weight"), attn(li, "unembed_out.weight")])
         .collect();
     assert_eq!(adopt(&split), Ok(KvLayout::Split));
+    // The loader also finds the model under `language_model.` (#4309).
+    let wrap = |names: &[String]| -> Vec<String> {
+        names
+            .iter()
+            .map(|n| format!("language_model.{n}"))
+            .collect()
+    };
+    assert_eq!(adopt(&wrap(&fused)), Ok(KvLayout::Fused));
+    assert_eq!(adopt(&wrap(&split)), Ok(KvLayout::Split));
     let error = adopt(&fused[..2]).expect_err("layer 2 has no expansion");
     assert!(error.contains("MLA layer 2 ships neither"), "{error}");
     let mut lone = split.clone();
