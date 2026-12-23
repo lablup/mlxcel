@@ -1670,15 +1670,6 @@ fn filter_reasoning_for_display(
     generated_text: &str,
     show_reasoning: bool,
 ) -> String {
-    let dim = io::stdout().is_terminal();
-    if let Some(rendered) = mlxcel::server::tool_calls::render_muse_channels_for_display(
-        generated_text,
-        show_reasoning,
-        dim,
-    ) {
-        return rendered;
-    }
-
     let markers = mlxcel::server::chat_front::thinking_markers_for_model(model_path, tokenizer);
     // When the rendered prompt primed an open thinking marker (`<think>\n` for
     // Qwen-style, `<|channel>thought\n` for a thinking-on Gemma-4 channel) the
@@ -1686,7 +1677,31 @@ fn filter_reasoning_for_display(
     // start the filter in the reasoning state to keep the primed thought body
     // and its raw close marker off the terminal.
     let primed = mlxcel::reasoning_display::prompt_primed_open_thinking(&markers, prompt);
-    mlxcel::reasoning_display::render_full(generated_text, primed, show_reasoning, dim)
+    render_reply_for_display(
+        generated_text,
+        primed,
+        show_reasoning,
+        io::stdout().is_terminal(),
+    )
+}
+
+/// Render a complete decoded reply for the terminal. Muse envelopes keep their
+/// own renderer (it puts a newline between shown reasoning and content); every
+/// other reply, Harmony included, goes through the shared `StreamFilter`.
+fn render_reply_for_display(
+    generated_text: &str,
+    primed: bool,
+    show_reasoning: bool,
+    dim: bool,
+) -> String {
+    mlxcel::server::tool_calls::render_muse_channels_for_display(
+        generated_text,
+        show_reasoning,
+        dim,
+    )
+    .unwrap_or_else(|| {
+        mlxcel::reasoning_display::render_full(generated_text, primed, show_reasoning, dim)
+    })
 }
 
 /// Print the generation and its timing line.
