@@ -422,6 +422,10 @@ pub enum MoeScoring {
         topk_group: usize,
         routed_scaling_factor: f32,
         norm_topk_prob: bool,
+        /// What the renormalization adds to the sum of the picks' scores: the
+        /// family's reference value from [`mlxcel_model_spec::moe_router`]
+        /// (issue #4245). Unused without `norm_topk_prob`.
+        norm_eps: f32,
     },
     /// Gemma 4 26B-A4B (issue #4233): the top-k is taken on the raw router
     /// logits, and each pick's weight is the softmax over the k picked logits
@@ -1535,17 +1539,18 @@ impl Config {
         // block (ministral-3, the per-layer-type OLMo 3 form). Lift it into the
         // flat `rope_theta` / `partial_rotary_factor` / `rope_scaling` /
         // `rope_local_base_freq` keys with the lift the MLX configs use (#4195).
-        // Flat keys that are present win. Only the dense reader below sees the
-        // lifted copy; the family readers above parse their own blocks.
+        // The nested values win over flat ones (#4245). Only the dense reader
+        // below sees this copy; the family readers above lift or parse their own
+        // blocks.
         let lifted = {
-            // A family with its own field names (OLMo) is rewritten into the
-            // Hugging Face Llama names first.
-            let mut lifted = match family.and_then(|f| f.canonicalize) {
-                Some(canonicalize) => canonicalize(&v)?,
-                None => v.clone(),
-            };
+            let mut lifted = v.clone();
             mlxcel_core::rope_parameters::lift_rope_parameters(&mut lifted);
-            lifted
+            // A family with its own field names (OLMo) is then rewritten into
+            // the Hugging Face Llama names, which keep only the flat base.
+            match family.and_then(|f| f.canonicalize) {
+                Some(canonicalize) => canonicalize(&lifted)?,
+                None => lifted,
+            }
         };
         let v = &lifted;
         let u = |k: &str| -> Result<usize, String> {
@@ -2027,9 +2032,12 @@ impl Config {
                 }
             }
             Some("glm4_moe") => {
-                // GLM-4.5: q/k/v bias, half-split RoPE over the first
-                // `partial_rotary_factor` of each head (HF `Glm4MoeAttention`), and
-                // an optional per-head q/k RMSNorm. Untied by default.
+                // GLM-4.5: q/k/v bias, RoPE over the first
+                // `partial_rotary_factor` of each head in the layout the MLX
+                // model shares, and an optional per-head q/k RMSNorm. Untied by
+                // default.
+                rope_interleaved =
+                    mlxcel_model_spec::dense_family::GLM4_MOE_ROPE_LAYOUT.mlx_traditional();
                 qkv_bias = ob("attention_bias").unwrap_or(false);
                 rotary_dim = partial_rotary(1.0);
                 if ob("use_qk_norm") == Some(true) {

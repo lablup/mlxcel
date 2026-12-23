@@ -31,6 +31,7 @@ use mlxcel_core::row_invariant::linear_whole_block as row_linear;
 use mlxcel_core::utils::{repeat_kv, silu, slice_axis};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, concatenate};
+use mlxcel_model_spec::moe_router::TopKWeights;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
@@ -71,6 +72,11 @@ pub struct ModelArgs {
 
     #[serde(default = "default_routed_scaling_factor")]
     pub routed_scaling_factor: f32,
+
+    /// Renormalize the selected scores instead of scaling them; see
+    /// [`TopKWeights::deepseek_v2`].
+    #[serde(default)]
+    pub norm_topk_prob: bool,
 
     #[serde(default = "default_kv_lora_rank")]
     pub kv_lora_rank: usize,
@@ -862,7 +868,7 @@ impl DenseMLP {
 struct MoEGate {
     weight: UniquePtr<MlxArray>,
     top_k: usize,
-    routed_scaling_factor: f32,
+    weights: TopKWeights,
 }
 
 impl MoEGate {
@@ -878,7 +884,13 @@ impl MoEGate {
         let topk_indices = slice_axis(&indices, -1, 0, k);
 
         let topk_scores = mlxcel_core::take_along_axis(&scores, &topk_indices, -1);
-        let topk_scores = mlxcel_core::multiply_scalar(&topk_scores, self.routed_scaling_factor);
+        let topk_scores = match self.weights {
+            TopKWeights::Renormalize => {
+                let sum = mlxcel_core::sum_axis(&topk_scores, -1, true);
+                mlxcel_core::divide(&topk_scores, &sum)
+            }
+            TopKWeights::Scale(factor) => mlxcel_core::multiply_scalar(&topk_scores, factor as f32),
+        };
 
         (topk_indices, topk_scores)
     }
@@ -1371,7 +1383,7 @@ fn load_mla_attention(
             )?),
             Some(RMSNorm::new(
                 get_weight_copy(weights, &format!("{}.q_a_layernorm.weight", prefix))?,
-                1e-6,
+                mlxcel_model_spec::mla::LATENT_NORM_EPS,
             )),
             Some(UnifiedLinear::from_weights(
                 weights,
@@ -1426,7 +1438,7 @@ fn load_mla_attention(
         )?,
         kv_a_layernorm: RMSNorm::new(
             get_weight_copy(weights, &format!("{}.kv_a_layernorm.weight", prefix))?,
-            1e-6,
+            mlxcel_model_spec::mla::LATENT_NORM_EPS,
         ),
         kv_b_proj,
         absorbed,
@@ -1491,10 +1503,15 @@ fn load_moe_block(weights: &WeightMap, args: &ModelArgs, prefix: &str) -> Result
     let n_routed = args.n_routed_experts.unwrap_or(1);
 
     let gate_weight = get_weight_copy(weights, &format!("{}.gate.weight", prefix))?;
+    let top_k = args.num_experts_per_tok.unwrap_or(1);
     let gate = MoEGate {
         weight: gate_weight,
-        top_k: args.num_experts_per_tok.unwrap_or(1),
-        routed_scaling_factor: args.routed_scaling_factor,
+        top_k,
+        weights: TopKWeights::deepseek_v2(
+            args.norm_topk_prob,
+            top_k,
+            f64::from(args.routed_scaling_factor),
+        ),
     };
 
     let experts = load_switch_glu(

@@ -423,14 +423,14 @@ fn nested_yarn_rope_type_lands_in_rope_scaling() {
 }
 
 #[test]
-fn flat_rope_theta_wins_over_nested_rope_parameters() {
+fn nested_rope_theta_wins_over_the_flat_one() {
     let mut config = transformers5_config(serde_json::json!({
         "rope_theta": 5000000,
         "rope_type": "default"
     }));
     config["rope_theta"] = serde_json::json!(1_000_000);
     let args: ModelArgs = serde_json::from_value(config).unwrap();
-    assert_eq!(args.rope_theta, 1_000_000.0);
+    assert_eq!(args.rope_theta, 5_000_000.0);
 }
 
 /// A ModelOpt-only config (`quantization_config` with `quant_method:
