@@ -28,9 +28,9 @@ The docs and several comments said that 1.0 has no video processor, which is tru
 |---|---|
 | Read every missing ratio as 1 | Rejected: a 1.5 checkpoint that lost its ratio would silently get the 1.0 method |
 | Decide by `video_processor_type` | Not enough: 1.0 and 1.5 name the same class |
-| **Chosen: the ratio selects the method; a missing one needs 1.0's class and `config.json`** | 1.5 is recognized by `fractional_q4` weights or `use_ij_pos_encoding`, which a re-quantized 1.5 keeps |
+| **Chosen: the ratio selects the method; `config.json` settles a missing one (1.0 means 1, 1.5 means 4)** | 1.5 is recognized by `fractional_q4` weights or `use_ij_pos_encoding`, which a re-quantized 1.5 keeps |
 
-A malformed or unsupported ratio fails the load by name, as an unsupported one did before. A 1.5 config without a ratio used to load and is now refused; declaring the ratio fixes it.
+A malformed or unsupported ratio fails the load by name, as an unsupported one did before. So does a missing ratio with an unknown processor class. A 1.5 config without a ratio keeps the 1.5 method.
 
 ## 3. Implementation Details
 

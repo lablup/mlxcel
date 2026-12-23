@@ -35,7 +35,8 @@
 //!   block before the usual 2x2 pixel shuffle; with ratio 1 it goes to the
 //!   pixel shuffle directly, as an image does.
 //! - The 1.0 release declares no ratio, and 1.0 and 1.5 name the same
-//!   processor class, so an absent ratio means 1 only on a 1.0 model config.
+//!   processor class, so the model config settles an absent ratio: 1 on a 1.0
+//!   config, 4 on a 1.5 one.
 //!   MLX conversions that ship no `video_processor` take no video.
 //! - Request budgets: 20 MiB of encoded media, at most 8 images and 8 videos,
 //!   16 Mi resized pixels for still images, and 96 Mi resized pixels for
@@ -145,8 +146,7 @@ impl MuseGlimmerVideoProcessor {
         let compression_ratio = match &video.video_compression_ratio {
             Some(declared) => declared_compression_ratio(declared)?,
             None => {
-                ensure_glimmer_1_0_video(model_path, video.video_processor_type.as_deref())?;
-                1
+                undeclared_compression_ratio(model_path, video.video_processor_type.as_deref())?
             }
         };
         Self::from_raw(video, compression_ratio, image).map(Some)
@@ -337,20 +337,21 @@ fn declared_compression_ratio(declared: &Value) -> Result<usize, String> {
     }
 }
 
-/// Check that a `video_processor` without `video_compression_ratio` is
-/// Glimmer 1.0's. The 1.5 release names the same class and differs only by
-/// declaring the ratio, so the model config decides: 1.5 is recognized by its
-/// packed `fractional_q4` weights or its `ij` position table, which a
-/// re-quantized 1.5 conversion keeps.
-fn ensure_glimmer_1_0_video(model_path: &Path, class: Option<&str>) -> Result<(), String> {
+/// The ratio of a `video_processor` that declares none: 1 on Glimmer 1.0, 4 on
+/// 1.5. Both releases name the same class, so the model config decides: 1.5 is
+/// recognized by its packed `fractional_q4` weights or its `ij` position
+/// table, which a re-quantized 1.5 conversion keeps. A class of another name,
+/// or a config that is not Muse Glimmer's, leaves the method unknown and is
+/// refused.
+fn undeclared_compression_ratio(model_path: &Path, class: Option<&str>) -> Result<usize, String> {
     let refuse = |why: String| {
         Err(format!(
             "Muse Glimmer processor_config.json declares a video_processor without \
-             video_compression_ratio, which only Glimmer 1.0 does, but {why}; declare \
-             the ratio the checkpoint was trained with (Glimmer 1.5 uses 4)"
+             video_compression_ratio, and {why}, so the ratio is unknown; declare it \
+             (Glimmer 1.0 uses 1, Glimmer 1.5 uses 4)"
         ))
     };
-    if class != Some(VIDEO_PROCESSOR_CLASS) {
+    if class.is_some_and(|class| class != VIDEO_PROCESSOR_CLASS) {
         return refuse(format!(
             "its video_processor_type is {} instead of {VIDEO_PROCESSOR_CLASS}",
             quoted(class)
@@ -381,9 +382,9 @@ fn ensure_glimmer_1_0_video(model_path: &Path, class: Option<&str>) -> Result<()
         .and_then(Value::as_bool)
         == Some(true);
     if ij_positions || crate::loading::muse_glimmer_fractional_q4::declares_fractional_q4(&config) {
-        return refuse("config.json is a Glimmer 1.5 one".to_string());
+        return Ok(4);
     }
-    Ok(())
+    Ok(1)
 }
 
 /// Why the checkpoint at `model_path` takes no video, or `None` when it does:

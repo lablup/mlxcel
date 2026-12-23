@@ -182,20 +182,33 @@ fn the_released_1_0_processor_uses_the_28_pixel_grid_without_compression() {
     assert_eq!((bare.num_frames, bare.max_frame_tokens), (96, 144));
 }
 
-/// 1.0 and 1.5 name the same processor class, so a missing ratio is read as
-/// 1.0's only when the model config is 1.0's; anything else is refused.
+/// 1.0 and 1.5 name the same processor class, so the model config settles a
+/// missing ratio: 1.5 keeps the method it always had, 1.0 gets its own.
 #[test]
-fn a_missing_ratio_is_refused_off_glimmer_1_0() {
+fn a_missing_ratio_follows_the_recognized_version() {
+    let undeclared_15 = GLIMMER_15_VIDEO.replace(
+        r#""temporal_patch_size": 2,
+                      "video_compression_ratio": 4"#,
+        r#""temporal_patch_size": 2"#,
+    );
+    assert!(!undeclared_15.contains("video_compression_ratio"));
+    for config in [
+        r#"{"model_type": "muse_glimmer",
+            "quantization_config": {"quant_method": "fractional_q4"}}"#,
+        r#"{"model_type": "muse_glimmer", "vision_config": {"use_ij_pos_encoding": true}}"#,
+    ] {
+        let video = processor_with_config(&undeclared_15, config).unwrap();
+        assert_eq!(video, Some(glimmer_15()), "{config}");
+        let named = processor_with_config(GLIMMER_10_VIDEO, config).unwrap();
+        assert_eq!(named.map(|v| (v.compression_ratio, v.cell)), Some((4, 56)));
+    }
+    let video = processor_with_config(GLIMMER_10_VIDEO, GLIMMER_10_CONFIG).unwrap();
+    assert_eq!(video.map(|v| (v.compression_ratio, v.cell)), Some((1, 28)));
+}
+
+#[test]
+fn a_missing_ratio_of_an_unknown_version_is_refused() {
     for (config, why) in [
-        (
-            r#"{"model_type": "muse_glimmer",
-                "quantization_config": {"quant_method": "fractional_q4"}}"#,
-            "Glimmer 1.5",
-        ),
-        (
-            r#"{"model_type": "muse_glimmer", "vision_config": {"use_ij_pos_encoding": true}}"#,
-            "Glimmer 1.5",
-        ),
         (r#"{"model_type": "qwen2_vl"}"#, "qwen2_vl"),
         ("{", "not readable"),
     ] {
@@ -205,7 +218,6 @@ fn a_missing_ratio_is_refused_off_glimmer_1_0() {
             "{config}: {err}"
         );
     }
-    // No config.json at all, and a class that is not 1.0's.
     assert!(processor_from(GLIMMER_10_VIDEO).is_err());
     let other = GLIMMER_10_VIDEO.replace("MuseGlimmerVideoProcessor", "OtherVideoProcessor");
     let err = processor_with_config(&other, GLIMMER_10_CONFIG).unwrap_err();
