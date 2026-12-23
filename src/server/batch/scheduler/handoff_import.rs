@@ -27,10 +27,10 @@ use std::collections::HashMap;
 use bytes::Bytes;
 
 use super::*;
-use crate::distributed::disaggregated::handoff_impl::allocate_handoff_sequence;
+use crate::distributed::disaggregated::handoff_impl::{HandoffShape, allocate_handoff_sequence};
 use crate::distributed::kv_cache_serde::{
-    CacheIngestLimits, CacheMetadata, ExpectedBlockGeometry, RawTensorData, deserialize,
-    reconstruct_mlx_array, validate_paged_payload, validate_raw_tensor,
+    CacheIngestLimits, CacheMetadata, RawTensorData, deserialize, reconstruct_mlx_array,
+    validate_paged_payload, validate_raw_tensor,
 };
 use crate::server::batch::generation_bounds::GenerationBounds;
 use mlxcel_core::cache::{PagedRestore, PagedSequenceState};
@@ -40,6 +40,8 @@ use mlxcel_core::sampling_row_step::AcceptedFeedback;
 /// for about as long as the arrival of one payload part does. Tests write one
 /// block per step, since the KV of their models is tiny.
 const STEP_BYTES: usize = if cfg!(test) { 1 } else { 32 << 20 };
+
+const LOST_BLOCKS: &str = "an active request needed the KV blocks of the handoff";
 
 #[cfg(test)]
 thread_local! {
@@ -61,13 +63,14 @@ pub(crate) struct ParsedHandoff {
 }
 
 impl ParsedHandoff {
-    /// Parse `payload` and check all of it against this node's `geometry`.
+    /// Parse `payload` and check all of it against what this node's model takes.
     ///
-    /// A ticketed transfer names its prompt length in `prompt`. It must end at
-    /// exactly that prompt and carry only the token already emitted by prefill.
+    /// A ticketed transfer names its prompt length in `prompt`. Its KV must
+    /// cover exactly that prompt, and it carries only the token already emitted
+    /// by prefill.
     pub(crate) fn parse(
         payload: &Bytes,
-        geometry: &ExpectedBlockGeometry,
+        shape: &HandoffShape,
         prompt: Option<u32>,
     ) -> anyhow::Result<Self> {
         let limits = CacheIngestLimits::default();
@@ -78,12 +81,36 @@ impl ParsedHandoff {
                 && state.generated_tokens.len() == 1),
             "ticket does not match the prefill boundary"
         );
-        validate_paged_payload(&state, &limits, Some(geometry))?;
+        // Out-of-range ids would index past the embedding and the logits.
+        anyhow::ensure!(
+            state
+                .token_history
+                .iter()
+                .chain(&state.generated_tokens)
+                .all(|id| (0..shape.vocab).contains(id)),
+            "the handoff carries a token id outside the vocabulary"
+        );
+        validate_paged_payload(&state, &limits, Some(&shape.geometry))?;
         let table = state
             .paged_state
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("the handoff carries no paged KV"))?
             .to_runtime()?;
+        let mut metadata = state.metadata;
+        if prompt.is_some() {
+            let prompt = state.token_history.len();
+            let blocks = prompt.div_ceil(shape.geometry.block_size);
+            for (layer, kept) in table.layers.iter().zip(shape.kept_layers.iter()) {
+                let (len, blocks) = if *kept { (prompt, blocks) } else { (0, 0) };
+                anyhow::ensure!(
+                    layer.len == len && layer.logical_start == 0 && layer.block_ids.len() == blocks,
+                    "the KV of the handoff does not cover the prompt"
+                );
+            }
+            // What a finished prefill records.
+            metadata.prompt_len = prompt;
+            metadata.current_offset = i32::try_from(prompt)?.saturating_add(1);
+        }
         let blocks = state
             .paged_blocks
             .into_iter()
@@ -96,7 +123,7 @@ impl ParsedHandoff {
         Ok(Self {
             table,
             blocks,
-            metadata: state.metadata,
+            metadata,
             prompt_tokens: state.token_history,
             generated_tokens: state.generated_tokens,
             ticketed: prompt.is_some(),
@@ -116,7 +143,7 @@ pub(crate) struct HandoffRequest {
     pub feedback: Option<AcceptedFeedback>,
 }
 
-/// A sequence whose KV is being written. It owns every block written so far,
+/// A sequence whose KV is being written. It owns all its blocks from the start,
 /// and is not in the batch.
 #[must_use = "finish or abort the import, or its blocks leak"]
 pub(crate) struct HandoffImport {
@@ -127,7 +154,10 @@ pub(crate) struct HandoffImport {
 }
 
 impl BatchScheduler {
-    /// Allocate the sequence of `parsed`. It has no KV yet.
+    /// Allocate the sequence of `parsed` with all its blocks. It has no KV yet.
+    ///
+    /// The budget must have room for these blocks and for the next token of
+    /// every row. Cached prefixes make way for that, active rows do not.
     pub(crate) fn begin_handoff_import(
         &mut self,
         parsed: ParsedHandoff,
@@ -150,6 +180,10 @@ impl BatchScheduler {
         } else {
             RowSampler::new(&request.sampling)
         };
+        anyhow::ensure!(
+            self.pending_import.is_none(),
+            "another handoff import is in progress"
+        );
         // Validate the wire budget and rebuild its phase before allocating
         // anything, so malformed per-request metadata cannot leak a newly
         // allocated decode sequence.
@@ -160,6 +194,7 @@ impl BatchScheduler {
             request.thinking_enter_block_on_start,
             &generated_tokens,
         )?;
+        self.reserve_import_blocks(&table)?;
         let (model, pool) = self.engine.parts_mut();
         let seq_id = allocate_handoff_sequence(pool, model, DEFAULT_PAGED_BLOCK_SIZE)?;
         let restore = match pool.begin_paged_restore(seq_id, table) {
@@ -244,12 +279,63 @@ impl BatchScheduler {
             thinking,
             structured: None,
         });
+        self.pending_import = Some(seq_id);
         Ok(HandoffImport {
             seq,
             restore,
             blocks,
             metadata,
         })
+    }
+
+    /// Make room in the block budget for `table`, its first new token, and the
+    /// next token of every active row.
+    fn reserve_import_blocks(&mut self, table: &PagedSequenceState) -> anyhow::Result<()> {
+        let own: usize = table
+            .layers
+            .iter()
+            .filter(|layer| layer.len > 0)
+            .map(|layer| {
+                let next = (layer.len + 1).div_ceil(table.block_size.max(1));
+                layer.block_ids.len().max(next)
+            })
+            .sum();
+        let need = |scheduler: &Self| {
+            let rows = scheduler.active_batch.sequence_ids();
+            own + block_reclaim::decode_block_need(scheduler, &rows, 1)
+        };
+        let fits = |scheduler: &Self| {
+            let free = scheduler.available_paged_blocks();
+            free.is_none_or(|free| free >= need(scheduler))
+        };
+        if fits(self) {
+            return Ok(());
+        }
+        self.discard_lookahead();
+        let wanted = need(self);
+        block_reclaim::reclaim_blocks(self, wanted, usize::MAX, None, false);
+        anyhow::ensure!(
+            fits(self),
+            "the decode node's KV cache budget has no room for the handoff"
+        );
+        Ok(())
+    }
+
+    /// End the import in progress so that an active row gets its blocks. The
+    /// import finds out at its next step.
+    pub(super) fn cancel_handoff_import(&mut self) -> bool {
+        let Some(id) = self.pending_import.take() else {
+            return false;
+        };
+        tracing::warn!("handoff import of sequence {id} given up: an active row needs its blocks");
+        self.release_sequence_caches(id);
+        true
+    }
+
+    /// Stop tracking `id` as the import in progress. `false` if it was
+    /// cancelled, which released it.
+    fn take_pending_import(&mut self, id: SequenceId) -> bool {
+        self.pending_import.take_if(|p| *p == id).is_some()
     }
 
     /// Write the next blocks of `import`, about [`STEP_BYTES`] of them, and
@@ -263,6 +349,7 @@ impl BatchScheduler {
         #[cfg(test)]
         BEFORE_STEP.with_borrow_mut(|hook| hook.iter_mut().for_each(|hook| hook()));
         let id = import.seq.seq_id;
+        anyhow::ensure!(self.pending_import == Some(id), LOST_BLOCKS);
         let pool = self.engine.parts_mut().1;
         let slabs = |pool: &mlxcel_core::cache::CachePool, layer| {
             pool.paged_pool_ref().map(|p| p.slab_count(layer))
@@ -316,6 +403,7 @@ impl BatchScheduler {
             ..
         } = import;
         let id = seq.seq_id;
+        anyhow::ensure!(self.take_pending_import(id), LOST_BLOCKS);
         let admitted = self.admit_import(*seq, restore, &metadata);
         if admitted.is_err() {
             self.release_sequence_caches(id);
@@ -354,8 +442,8 @@ impl BatchScheduler {
         prompt: Option<u32>,
         request: HandoffRequest,
     ) -> anyhow::Result<SequenceId> {
-        let geometry = self.ensure_handoff_geometry()?;
-        let parsed = ParsedHandoff::parse(payload, &geometry, prompt)?;
+        let shape = self.ensure_handoff_shape()?;
+        let parsed = ParsedHandoff::parse(payload, &shape, prompt)?;
         let mut import = self.begin_handoff_import(parsed, request)?;
         loop {
             match self.step_handoff_import(&mut import) {
@@ -374,8 +462,15 @@ impl BatchScheduler {
         self.engine.parts_mut().1
     }
 
-    /// Drop `import` with every block it wrote.
+    /// Drop `import` with all its blocks.
     pub(crate) fn abort_handoff_import(&mut self, import: HandoffImport) {
-        self.release_sequence_caches(import.seq.seq_id);
+        let id = import.seq.seq_id;
+        if self.take_pending_import(id) {
+            self.release_sequence_caches(id);
+        }
     }
 }
+
+#[cfg(test)]
+#[path = "handoff_import_tests.rs"]
+mod tests;

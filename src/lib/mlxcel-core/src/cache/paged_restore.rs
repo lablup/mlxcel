@@ -15,10 +15,10 @@
 //! Restoring a transferred paged sequence block by block (#4353), so that a
 //! decode node can run steps for its active streams in between.
 //!
-//! Every block goes into the sequence's own block table as soon as it is
-//! acquired. The sequence is therefore the only owner at any point of the
-//! restore, and [`CachePool::release`] frees whatever is there. The table's
-//! lengths and the caches' offsets stay at zero until
+//! The sequence's own block table gets every block before the first write.
+//! The pool therefore counts the whole restore as in use from the start, and
+//! [`CachePool::release`] frees all of it at any point. The table's lengths
+//! and the caches' offsets stay at zero until
 //! [`CachePool::finish_paged_restore`], so an unfinished sequence shows no
 //! tokens.
 
@@ -79,7 +79,8 @@ impl CachePool {
     }
 
     /// Start rebuilding `table` on fresh blocks of sequence `id`, whose own
-    /// blocks are released first.
+    /// blocks are released first. Takes every block of the table, or none if the
+    /// block budget has too few.
     ///
     /// Used by: `Self::restore_paged_state_with_contents`, the decode role's
     /// handoff import (`BatchScheduler::begin_handoff_import`)
@@ -103,7 +104,21 @@ impl CachePool {
             ));
         }
         self.ensure_paged_pool(&layout)?;
-        self.with_pool_and_state(id, |pool, state| pool.release_sequence(state))?;
+        self.with_pool_and_state(id, |pool, state| {
+            pool.release_sequence(state)?;
+            for (index, layer) in table.layers.iter().enumerate() {
+                for _ in &layer.block_ids {
+                    match pool.acquire_block(index) {
+                        Ok(block) => state.layers[index].block_ids.push(block),
+                        Err(error) => {
+                            pool.release_sequence(state)?;
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
         let mut restore = PagedRestore {
             table,
             layer: 0,
@@ -113,10 +128,10 @@ impl CachePool {
         Ok(restore)
     }
 
-    /// Write the contents of [`PagedRestore::next_block`] to a fresh block of
+    /// Write the contents of [`PagedRestore::next_block`] to its block in
     /// sequence `id`. The write stays lazy until
-    /// [`super::PagedBlockPool::try_eval_layers`]. After an error the sequence
-    /// keeps the blocks before this one: release it, or start over.
+    /// [`super::PagedBlockPool::try_eval_layers`]. After an error, release the
+    /// sequence or start over.
     ///
     /// Used by: `Self::restore_paged_state_with_contents`, the decode role's
     /// handoff import (`BatchScheduler::step_handoff_import`)
@@ -131,9 +146,9 @@ impl CachePool {
             .next_block()
             .ok_or_else(|| format!("CachePool: sequence {id} has every block already"))?;
         self.with_pool_and_state(id, |pool, state| {
-            let fresh = pool.acquire_and_write_block(layer, keys, values)?;
-            state.layers[layer].block_ids.push(fresh);
-            Ok(())
+            let block = state.layers[layer].block_ids.get(restore.block);
+            let block = *block.ok_or("CachePool: the restored sequence lost its blocks")?;
+            pool.write_block(block, layer, 0, keys, values)
         })?;
         restore.block += 1;
         restore.settle();

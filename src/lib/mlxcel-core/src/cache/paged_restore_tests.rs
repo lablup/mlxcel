@@ -95,8 +95,8 @@ fn a_stepped_restore_rebuilds_the_sequence_and_shows_it_only_at_the_end() {
     let mut restore = pool
         .begin_paged_restore(id, table(&origin, origin_id))
         .unwrap();
-    for (written, content) in contents.iter().enumerate() {
-        assert_eq!(live(&pool), written);
+    for content in &contents {
+        assert_eq!(live(&pool), contents.len());
         assert!(table(&pool, id).layers.iter().all(|l| l.len == 0));
         assert_eq!(
             restore.next_block(),
@@ -126,8 +126,8 @@ fn a_stepped_restore_rebuilds_the_sequence_and_shows_it_only_at_the_end() {
     assert_eq!(live(&pool), 0);
 }
 
-/// The sequence owns every block from the moment it is acquired, so releasing it
-/// halfway frees them all, and an incomplete restore cannot be finished.
+/// The sequence owns every block from the start, so releasing it halfway frees
+/// them all, and an incomplete restore cannot be finished.
 #[test]
 fn releasing_a_half_restored_sequence_frees_its_blocks() {
     let (origin, origin_id, contents) = transferred();
@@ -139,14 +139,30 @@ fn releasing_a_half_restored_sequence_frees_its_blocks() {
         pool.restore_next_block(id, &mut restore, &content.keys, &content.values)
             .unwrap();
     }
-    // A slab of the wrong shape takes no block.
+    // A slab of the wrong shape leaves the block unwritten.
     let bad = ffi::from_slice_f32(&[0.0; 3], &[1, 1, 3]);
     assert!(
         pool.restore_next_block(id, &mut restore, &bad, &bad)
             .is_err()
     );
-    assert_eq!(live(&pool), 3);
+    assert_eq!(live(&pool), contents.len());
     assert!(pool.finish_paged_restore(id, restore).is_err());
     pool.release(id);
     assert_eq!(live(&pool), 0);
+}
+
+/// A restore that does not fit the budget takes nothing, even though its first
+/// layer would have fitted.
+#[test]
+fn a_restore_over_the_block_budget_takes_no_block() {
+    let (origin, origin_id, contents) = transferred();
+    let (mut pool, id) = sequence();
+    pool.set_paged_block_budget(Some(contents.len() - 1));
+    let refused = pool.begin_paged_restore(id, table(&origin, origin_id));
+    assert!(refused.is_err_and(|error| error.contains("block budget exhausted")));
+    assert_eq!(live(&pool), 0);
+    pool.set_paged_block_budget(Some(contents.len()));
+    pool.begin_paged_restore(id, table(&origin, origin_id))
+        .unwrap();
+    assert_eq!(live(&pool), contents.len());
 }

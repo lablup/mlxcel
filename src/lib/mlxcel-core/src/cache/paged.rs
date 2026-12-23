@@ -3083,7 +3083,10 @@ impl PagedBlockPool {
         Ok(())
     }
 
-    fn acquire_block(&mut self, layer_idx: usize) -> Result<PagedBlockId, String> {
+    /// Take a free block of `layer_idx`, or mint one within the budget.
+    ///
+    /// Used by: this pool's writes, `CachePool::begin_paged_restore`
+    pub(super) fn acquire_block(&mut self, layer_idx: usize) -> Result<PagedBlockId, String> {
         self.validate_layer(layer_idx)?;
         if let Some(block_id) = self.free_lists[layer_idx].pop() {
             let record = self

@@ -200,21 +200,25 @@ impl BatchScheduler {
         )
     }
 
-    /// Return this worker model's paged block geometry for handoff restores,
-    /// probing it once on the first call and caching it in
-    /// `paged_handoff_geometry`. `ExpectedBlockGeometry` is `Copy`, so the
-    /// cached value is returned by value and leaves no borrow on `self`.
+    /// This worker model's paged block geometry for handoff restores.
     pub(crate) fn ensure_handoff_geometry(
         &mut self,
     ) -> anyhow::Result<crate::distributed::kv_cache_serde::ExpectedBlockGeometry> {
-        if let Some(geometry) = self.paged_handoff_geometry {
-            return Ok(geometry);
+        Ok(self.ensure_handoff_shape()?.geometry)
+    }
+
+    /// The shape of the payloads this model takes, probed on the first call.
+    pub(crate) fn ensure_handoff_shape(
+        &mut self,
+    ) -> anyhow::Result<crate::distributed::disaggregated::handoff_impl::HandoffShape> {
+        if let Some(shape) = &self.handoff_shape {
+            return Ok(shape.clone());
         }
-        let probed = crate::distributed::disaggregated::handoff_impl::probe_block_geometry(
+        let probed = crate::distributed::disaggregated::handoff_impl::probe_handoff_shape(
             self.engine.model(),
             DEFAULT_PAGED_BLOCK_SIZE,
         )?;
-        self.paged_handoff_geometry = Some(probed);
+        self.handoff_shape = Some(probed.clone());
         Ok(probed)
     }
 
@@ -237,7 +241,7 @@ impl BatchScheduler {
     /// Decode role: reconstruct a handed-off sequence from `bytes` onto a fresh
     /// pool-backed slot, anchored to this worker model's real block geometry,
     /// and return the new local sequence id. The geometry probe runs once on
-    /// the first call and is cached in `paged_handoff_geometry`.
+    /// the first call and is cached in `handoff_shape`.
     #[allow(dead_code)]
     pub(crate) fn ingest_sequence_handoff(&mut self, bytes: &[u8]) -> anyhow::Result<SequenceId> {
         let geometry = self.ensure_handoff_geometry()?;
@@ -568,7 +572,8 @@ impl BatchScheduler {
 
     /// One decode tick of the handoff drive loop (issue #199): run a single
     /// `execute_decode_step` + `finalize_completed` over the active batch and
-    /// report whether any sequence remains. The networked decode role calls
+    /// report whether any sequence remains. A row preempted by that step ends
+    /// with an error. The networked decode role calls
     /// this per tick so it can drain and ship newly produced tokens
     /// incrementally instead of buffering the whole continuation.
     ///
@@ -583,6 +588,14 @@ impl BatchScheduler {
         let ids = self.active_batch.sequence_ids();
         self.execute_decode_step(&ids);
         self.finalize_completed();
+        // This loop admits nothing from the queue, and a new prefill would
+        // repeat tokens the client already has.
+        while let Some(preempted) = self.prefill_queue.dequeue() {
+            self.abort_sequence(
+                preempted,
+                "the decode node's KV cache budget has no room to continue this request",
+            );
+        }
         !self.active_batch.is_empty()
     }
 }

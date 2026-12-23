@@ -972,7 +972,7 @@ pub struct BatchScheduler {
     speculative_slice_yielded: bool,
 
     // -- Disaggregated serving-role handoff --
-    /// Cached decode-model paged block geometry for cross-node KV handoff
+    /// Cached shape of the payloads this model takes in a cross-node KV handoff
     /// ([`crate::distributed::disaggregated::handoff_impl`]).
     ///
     /// Lazily probed on the first [`Self::ingest_sequence_handoff`] and reused
@@ -981,7 +981,11 @@ pub struct BatchScheduler {
     /// the disaggregated decode serving role (a later step); the hooks below are
     /// the in-crate seam it builds on.
     #[allow(dead_code)]
-    paged_handoff_geometry: Option<crate::distributed::kv_cache_serde::ExpectedBlockGeometry>,
+    handoff_shape: Option<crate::distributed::disaggregated::handoff_impl::HandoffShape>,
+    /// The sequence of the handoff import in progress. It holds all its blocks
+    /// but is not in the batch, and gives them up before an active row loses
+    /// its own (#4353).
+    pending_import: Option<SequenceId>,
 
     // -- Lookahead async_eval decode pipeline (issue #632) --
     /// Prebuilt next-step tokens for the active decode batch, scheduled with

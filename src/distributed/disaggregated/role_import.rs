@@ -112,7 +112,7 @@ impl Imports {
         if self.current.is_some() || self.queue.is_empty() {
             return Ok(());
         }
-        let geometry = scheduler.ensure_handoff_geometry()?;
+        let shape = scheduler.ensure_handoff_shape()?;
         let Some((peer, import)) = self.queue.pop_front() else {
             return Ok(());
         };
@@ -136,7 +136,7 @@ impl Imports {
         };
         let task = tokio::task::spawn_blocking(move || {
             import.verify()?;
-            ParsedHandoff::parse(&import.data, &geometry, Some(import.prompt))
+            ParsedHandoff::parse(&import.data, &shape, Some(import.prompt))
         });
         self.current = Some(Job {
             peer,

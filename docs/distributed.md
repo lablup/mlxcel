@@ -872,12 +872,14 @@ of metadata:
 | Time without a new part | about 20 seconds | The decode node drops the handoff. |
 | Decode slots | `--max-batch-size` | The reservation waits for a slot, before any KV is sent. |
 | Wait for a decode slot | about 20 seconds, 64 reservations | The request fails with `the decode node had no free batch slot within 20 s`. |
+| KV blocks of the decode node | its KV cache budget | The request fails. Unused cached prefixes are evicted first, and no active stream gives up blocks for it. |
 
 The decode node acknowledges each part before the next one is sent, runs a decode
 step for its active streams in between, and imports the KV only after the size
 and the digest of the whole payload match. A grant holds a slot of the decode
 batch from the reservation until the handoff ends, so a granted handoff is never
-refused for a full batch.
+refused for a full batch. The KV must cover exactly the reserved prompt, and
+every token id must be inside the vocabulary of the model.
 
 Plan for these when prompts are long:
 
@@ -895,7 +897,8 @@ Plan for these when prompts are long:
   On an M1 Ultra with other work running, the longest pause was typically about
   0.06 seconds at both 0.3 and 0.8 GiB (0.17 at worst), where the same runs
   without steps paused for up to 0.5 and 0.7 seconds. A decode node imports one
-  handoff at a time.
+  handoff at a time. An import takes all its KV blocks at the start. If an active
+  stream then needs a block and none is left, the import ends with an error.
 - **Full decode batch**: waiting reservations get slots in arrival order. A
   prefill node serves one request at a time, so one that waits holds up the
   requests behind it. Size `--max-batch-size` for the expected streams.

@@ -313,7 +313,9 @@ fn an_import_that_ends_halfway_releases_everything() {
                     send_kv(&prefill, ticket, &kv).await;
                 } else {
                     send_kv(&prefill, ticket, &kv).await;
-                    midway.notified().await;
+                    if end != End::FullPool {
+                        midway.notified().await;
+                    }
                 }
                 match end {
                     End::Sender => {
@@ -347,7 +349,7 @@ fn an_import_that_ends_halfway_releases_everything() {
             status.expect("a requested stop is not an error");
         });
         match end {
-            End::Corrupt => assert_eq!(steps.get(), 0),
+            End::Corrupt | End::FullPool => assert_eq!(steps.get(), 0, "{end:?}"),
             _ => assert!((3..STEPS).contains(&steps.get()), "{end:?}: {steps:?}"),
         }
         assert_eq!(live_blocks(&mut scheduler), before, "{end:?}");
