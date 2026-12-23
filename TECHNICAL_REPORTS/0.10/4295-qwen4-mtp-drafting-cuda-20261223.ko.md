@@ -72,17 +72,20 @@ Qwen3.8-Flash-Next와 Qwen4-35B-A3B (`qwen4_exp`)의 MTP 드래프팅과 prompt 
 | oQ4e tick-slice, 양쪽 모두 warm-up 끔(`MLXCEL_DISABLE_CACHE_WARMUP=1`) | 3 | 0, 34, 138 | 모든 턴 동일 |
 | NVFP4 tick-slice, 대화 A | 3 | 0, 62, 115 | 모든 턴 동일 |
 | oQ4e legacy burst 대 warm-up을 끈 classic | 3 | 0, 34, 138 | 모든 턴 동일(2회 실행) |
+| 턴 사이 3초 대기 클라이언트, oQ4e tick-slice, 대화 A와 B | 3 + 3 | A: 0, 85, 275, B: 0, 32, 273 | 모든 턴 동일 |
+| 턴 사이 3초 대기 클라이언트, oQ4e legacy burst, 대화 A와 B | 3 + 3 | A: 0, 85, 275, B: 0, 32, 273 | 모든 턴 동일 |
 
-  모든 MTP 서버가 턴마다 `Speculative burst completed`를 기록했고, debug 로그의 snapshot 구성은 classic 서버와 같습니다(34에서 prompt end, warm-up `restored=34 delta=51`, 138에서 boundary). warm-up을 켠 classic 서버와 비교하면 legacy burst의 2턴은 85토큰 warm-up 항목 대신 34토큰 prompt end에서 이어졌습니다. warm-up이 2턴 admit보다 2ms 먼저 제출됐지만 서버가 idle일 때만 실행되어, warm-up이 먼저 실행된 classic 2턴과 응답이 달랐습니다. warm-up이 실행되지 않은 classic 서버와는 응답이 같습니다.
+  모든 MTP 서버가 턴마다 `Speculative burst completed`를 기록했고, debug 로그의 snapshot 구성은 classic 서버와 같습니다(34에서 prompt end, warm-up `restored=34 delta=51`, 138에서 boundary). 대기 클라이언트에서는 세 서버 모두 모든 warm-up이 다음 턴보다 먼저 실행됐고, 3턴은 MTP prefill이 capture한 boundary snapshot 위에 만든 275토큰 warm-up 항목에서 이어졌습니다. 대기 없이 보내면 legacy burst의 2턴은 85토큰 warm-up 항목 대신 34토큰 prompt end에서 이어졌습니다(warm-up이 2턴 admit보다 2ms 먼저 제출됐지만 서버가 idle일 때만 실행됨). 그래서 warm-up이 실행된 classic 2턴과 응답이 달랐고, warm-up을 끈 classic 서버와는 같습니다.
 - 새 테스트: `qwen4_exp_prefill_capture_reads_the_boundary_state`, `qwen4_exp_prefill_capture_reads_the_prompt_end_state`(복사본이 capture한 prefix 직후의 상태와 같고, chunk 여부와 관계없이 capture가 prefill 결과를 바꾸지 않음), `prompt_end_capture_burst_stores_the_prompt_end_and_no_end_of_generation_entry`(prompt-end 규칙의 scheduler burst가 prompt end를 저장하고 prompt와 응답을 합친 항목은 저장하지 않음).
 - CLI `mlxcel generate --draft-model`은 수정 전에도 코드 재작성 프롬프트에서 classic CLI 실행과 같았습니다. CLI의 classic prefill에는 prompt cache도 snapshot 경계도 없기 때문입니다. 후속 턴 수정 뒤에도 oQ4e의 CLI MTP와 `--prompt-lookup` 텍스트는 세 프롬프트에서 classic과 바이트 단위로 같습니다(첫 프롬프트 `[MTP acceptance: rounds=46 proposed=138 accepted=73 ...]`).
 - `cargo clippy --release --features cuda --lib --tests --bin speculative_bench -- -D warnings`, `cargo fmt --check`, `check_used_by.py`, `check_env_var_docs.py`가 통과합니다.
 
 ## 5. 알려진 한계
 
-- legacy burst(`MLXCEL_MTP_TICK_SLICE=0`)에서는 다음 턴 warm-up이 다음 턴 admit 뒤에 실행될 수 있어, 그 턴이 classic 서버보다 이른 snapshot에서 이어지고 응답이 달라질 수 있습니다. 저장된 상태는 classic과 같으며, warm-up의 idle 전용 규칙과 다음 턴을 곧바로 보내는 클라이언트가 만나서 생기는 순서 차이입니다.
+- 후속 턴이 어느 cached prefix에서 이어지는지는 그 턴의 #1144 warm-up이 턴 도착 전에 실행됐는지에 달려 있고, classic 서버도 마찬가지입니다(대기 없이 보낸 classic 대화 B의 2턴은 prompt end에서, 모든 3턴은 자기 boundary에서 이어짐). 양쪽 서버가 같은 prefix에서 이어지면 응답은 항상 classic과 같았습니다. 대기 없이 보낸 경우 2턴에서 legacy burst는 이 경쟁에서 졌고 classic 서버는 이겨서 응답이 달랐습니다.
+- Metal: 두 capture 조건 모두 모든 백엔드에서 `qwen4_exp`를 받으므로, Metal의 Qwen4 MTP 턴도 이제 classic과 같은 snapshot 구성을 저장합니다. 코드로 판단했고 실행하지 않았습니다. `insert_prompt_end_snapshot`과 burst donation에는 백엔드 조건이 없고, warm-up은 origin과 관계없이 가장 긴 저장 prefix를 복원하며, #3040은 M3 Ultra의 `Qwen3.8-Flash-Next-OptiQ-2bit`에서 decode가 쓴 행이 cold 실행과 갈라지는 것을 측정했습니다(`qwen4_exp_decode_tail_tests::a_decode_written_tail_differs_from_a_prefill_of_the_same_tokens`가 고정). 따라서 end-of-generation 항목의 차이는 Metal에도 있습니다.
 - 다른 prefill-capture 계열(Mellum, Nemotron-H, Qwen 3.5)은 history boundary가 없는 요청의 end-of-generation 항목을 여전히 저장하므로(#3934), 첫 chat 턴 뒤 warm-up이 그곳에서는 verify가 쓴 행을 복원합니다. 코드에서 읽은 내용이며 측정하지 않았습니다. 여기서 Qwen4에 대해 고친 것과 같은 메커니즘입니다.
-- Metal에서는 아무것도 실행하지 않았습니다. Metal 경로는 precise 커널과 단일 호출 projection을 유지하지만, 넓힌 rollback 테스트, 벤치의 새 probe, 서버 prefill 분할(이제 classic 서빙의 분할과 같음)은 Apple Silicon에서 확인이 필요합니다.
+- Metal에서는 아무것도 실행하지 않았습니다. Metal 경로는 precise 커널과 단일 호출 projection을 유지하지만, 넓힌 rollback 테스트, 벤치의 새 probe, 서버 prefill 분할(이제 classic 서빙의 분할과 같음), MTP 턴의 prompt-cache snapshot 구성은 Apple Silicon에서 확인이 필요합니다.
 - 7행 묶음은 sm_121에서만 측정했습니다. 다른 CUDA GPU에서는 probe가 폭마다 판정합니다.
 - legacy burst gate는 실제 모델의 폭 33 실행으로만 확인했고 단위 테스트는 없습니다.
 - prompt lookup 서버 실행은 응답 일치와 probe 통과를 보여 줄 뿐, 두 프롬프트에서 verify 라운드가 실제로 실행됐다는 로그는 없습니다.
