@@ -40,18 +40,6 @@ fn processor() -> MuseGlimmerVideoProcessor {
     }
 }
 
-/// Glimmer 1.0: no compression, 28-pixel cells, 144 tokens per pair.
-fn processor_1_0() -> MuseGlimmerVideoProcessor {
-    MuseGlimmerVideoProcessor {
-        num_frames: 96,
-        max_frame_tokens: 144,
-        compression_ratio: 1,
-        cell: 28,
-        image_max_tokens: 4096,
-        ..processor()
-    }
-}
-
 fn frame(value: u8) -> DynamicImage {
     DynamicImage::ImageRgb8(RgbImage::from_pixel(2, 2, image::Rgb([value; 3])))
 }
@@ -105,7 +93,7 @@ fn downscaled_frames_keep_the_clip_frame_size() {
 /// are downscaled while decoding and must still land on their own grid.
 #[test]
 fn downscaled_1_0_frames_keep_the_clip_frame_size() {
-    let processor = processor_1_0();
+    let processor = crate::vision::processors::muse_glimmer_video::tests::glimmer_10();
     let geometry = MuseGlimmerGeometry(&processor);
     let budget = VideoDecodeBudget::for_server_request(usize::MAX);
     let target = muse_glimmer_pixel_target(&processor);

@@ -843,7 +843,7 @@ pub(super) fn validate_muse_glimmer_cli_unsupported_options(
                 &args.model.model,
             )
     {
-        return Err(anyhow!("{reason}; use --image for static images"));
+        return Err(anyhow!(reason));
     }
     // `q4` stores the global layers as 4-bit and keeps the sliding
     // layers FP16 (issue #4134); the other quantized modes are not wired.
@@ -1256,7 +1256,7 @@ fn cli_video_content_part_count(model_path: &Path, num_videos: usize) -> usize {
             | mlxcel::models::ModelType::Qwen4ExpVLM
             | mlxcel::models::ModelType::Glm5NextVLM,
         ) => num_videos,
-        // Glimmer 1.5 renders a `<|video|>` part per clip (issue #4131).
+        // Muse Glimmer renders a `<|video|>` part per clip (issue #4131).
         Ok(model_type @ mlxcel::models::ModelType::MuseGlimmerVLM)
             if mlxcel::models::model_has_native_video(model_type, model_path) =>
         {

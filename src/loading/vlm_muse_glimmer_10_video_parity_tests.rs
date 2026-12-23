@@ -29,6 +29,7 @@ use super::*;
 use crate::models::embedding_test_support::mlx_test_guard;
 use crate::vision::processors::muse_glimmer::MuseGlimmerImageProcessor;
 use crate::vision::processors::muse_glimmer_video::MuseGlimmerVideoProcessor;
+use crate::vision::processors::muse_glimmer_video::tests::glimmer_10;
 
 const FIXTURE: &str = include_str!("../../tests/fixtures/muse_glimmer/video_reference.json");
 const PATCH_DIM: usize = 2 * 3 * 14 * 14;
@@ -60,25 +61,11 @@ struct ResizedRow {
     levels: Vec<i32>,
 }
 
-/// The released 1.0 processors, from the values of its config.
-fn processors() -> (MuseGlimmerImageProcessor, MuseGlimmerVideoProcessor) {
-    let image = MuseGlimmerImageProcessor::from_vision_config(&Default::default());
-    let video = MuseGlimmerVideoProcessor {
-        fps: 2.0,
-        num_frames: 96,
-        max_frame_tokens: 144,
-        compression_ratio: 1,
-        cell: 28,
-        patch_size: 14,
-        image_max_tokens: image.max_image_tokens,
-    };
-    (image, video)
-}
-
 #[test]
 fn glimmer_10_video_preprocessing_matches_transformers() {
     let fixture: Fixture = serde_json::from_str(FIXTURE).unwrap();
-    let (image, video) = processors();
+    let image = MuseGlimmerImageProcessor::from_vision_config(&Default::default());
+    let video = glimmer_10();
     for clip in &fixture.resized {
         let (h, w) = video.frame_size(clip.height, clip.width);
         assert_eq!([clip.pairs.len() as u32, h / 14, w / 14], clip.grid);
@@ -130,13 +117,29 @@ fn glimmer_10_video_pairs_match_transformers() {
     let video = MuseGlimmerVideoProcessor::from_model_dir(&dir, &image)
         .unwrap()
         .unwrap();
-    assert_eq!(video, processors().1);
+    assert_eq!(video, glimmer_10());
     let weights = normalize_muse_glimmer_weights(
         load_vlm_weights_common_filtered(&dir, None, keep_vision_weight).unwrap(),
     )
     .unwrap();
-    let tower = MuseGlimmerVisionTower::from_weights(&weights, &config.vision_config).unwrap();
-    let fusion = MuseGlimmerVisionFusion::from_weights(&weights, &config).unwrap();
+    // The reference ran in FP32. FP32 copies of the bf16 weights check the
+    // method; the weights as loaded add only bf16 rounding.
+    let wide: WeightMap = weights
+        .iter()
+        .map(|(key, value)| {
+            let value = mlxcel_core::astype(value, mlxcel_core::dtype::FLOAT32);
+            (key.clone(), value)
+        })
+        .collect();
+    let encoders = [
+        ("fp32", &wide, 1e-4, 0.99999),
+        ("as loaded", &weights, 2e-2, 0.999),
+    ]
+    .map(|(name, weights, projection, cosine)| {
+        let tower = MuseGlimmerVisionTower::from_weights(weights, &config.vision_config).unwrap();
+        let fusion = MuseGlimmerVisionFusion::from_weights(weights, &config).unwrap();
+        (name, tower, fusion, projection, cosine)
+    });
     for (index, case) in fixture.cases.iter().enumerate() {
         let (h, w) = (case.height, case.width);
         assert_eq!(video.frame_size(h, w), (h, w));
@@ -152,15 +155,17 @@ fn glimmer_10_video_pairs_match_transformers() {
         let [t, gh, gw] = case.grid;
         let pixels = mlxcel_core::from_slice_f32(&values, &[gh * gw, PATCH_DIM as i32]);
         let grid = [(t, gh, gw)];
-        let features = fusion
-            .forward(&tower.forward(&pixels, &grid).unwrap(), &grid)
-            .unwrap();
-        let got = agreement(case, &to_f32(&features));
-        eprintln!(
-            "pair {index}: worst projection error {:.2e}, worst sampled cosine {:.8}",
-            got.worst_projection, got.worst_cosine
-        );
-        assert!(got.worst_projection < 1e-2, "{:.2e}", got.worst_projection);
-        assert!(got.worst_cosine > 0.999, "{}", got.worst_cosine);
+        for (name, tower, fusion, projection, cosine) in &encoders {
+            let features = fusion
+                .forward(&tower.forward(&pixels, &grid).unwrap(), &grid)
+                .unwrap();
+            let got = agreement(case, &to_f32(&features));
+            eprintln!(
+                "pair {index} {name}: worst projection error {:.2e}, worst sampled cosine {:.8}",
+                got.worst_projection, got.worst_cosine
+            );
+            assert!(got.worst_projection < *projection, "{name}");
+            assert!(got.worst_cosine > *cosine, "{name}");
+        }
     }
 }

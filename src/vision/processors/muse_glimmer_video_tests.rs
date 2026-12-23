@@ -58,7 +58,8 @@ fn processor_with_config(
     MuseGlimmerVideoProcessor::from_model_dir(dir.path(), &image_processor())
 }
 
-fn glimmer_10() -> MuseGlimmerVideoProcessor {
+/// The released 1.0 processor, read the way the loader reads it.
+pub(crate) fn glimmer_10() -> MuseGlimmerVideoProcessor {
     processor_with_config(GLIMMER_10_VIDEO, GLIMMER_10_CONFIG)
         .unwrap()
         .unwrap()
@@ -228,6 +229,15 @@ fn a_malformed_or_unsupported_ratio_is_refused_by_name() {
             "{ratio}: {reason}"
         );
     }
+    // An oversized value is cut in the message.
+    let huge = GLIMMER_10_VIDEO.replace(
+        r#""fps": 2.0"#,
+        &format!(
+            r#""fps": 2.0, "video_compression_ratio": "{}""#,
+            "x".repeat(100_000)
+        ),
+    );
+    assert!(processor_from(&huge).unwrap_err().len() < 400);
     // A declared 1 is Glimmer 1.0's method spelled out.
     let one = GLIMMER_10_VIDEO.replace(
         r#""fps": 2.0"#,

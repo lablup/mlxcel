@@ -366,7 +366,8 @@ reading a reply.
 
 **Native video** means the family consumes the clip as a clip: a 3D patch grid,
 adjacent-frame temporal planes, or per-frame scatter into video placeholders.
-Gemma 4 VL, Gemma 4 Unified, Inkling, Kimi-VL / Kimi-VL 2.5 and the Qwen-VL
+Gemma 4 VL, Gemma 4 Unified, Inkling, Kimi-VL / Kimi-VL 2.5, Muse Glimmer (the
+original 1.0 and 1.5 releases) and the Qwen-VL
 families (Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen3-VL MoE, Qwen3.5/3.6/3.8-VL) all
 do this, each through its own processor, and none of them is affected by the
 paragraph below. The Qwen3-VL, Qwen3-VL MoE and Qwen3.5/3.6/3.8-VL processors

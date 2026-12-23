@@ -311,11 +311,29 @@ fn unsupported_ratio(declared: &dyn std::fmt::Display) -> String {
     )
 }
 
+/// A config string or JSON value for an error message, cut to a readable
+/// length: the file is untrusted and may hold megabytes in one field.
+fn excerpt(text: &str) -> String {
+    const MAX_CHARS: usize = 64;
+    let mut out: String = text.chars().take(MAX_CHARS).collect();
+    if out.len() < text.len() {
+        out.push_str("...");
+    }
+    out
+}
+
+fn quoted(text: Option<&str>) -> String {
+    text.map_or_else(
+        || "absent".to_string(),
+        |text| format!("{:?}", excerpt(text)),
+    )
+}
+
 fn declared_compression_ratio(declared: &Value) -> Result<usize, String> {
     match declared.as_u64() {
         Some(1) => Ok(1),
         Some(4) => Ok(4),
-        _ => Err(unsupported_ratio(declared)),
+        _ => Err(unsupported_ratio(&excerpt(&declared.to_string()))),
     }
 }
 
@@ -328,13 +346,14 @@ fn ensure_glimmer_1_0_video(model_path: &Path, class: Option<&str>) -> Result<()
     let refuse = |why: String| {
         Err(format!(
             "Muse Glimmer processor_config.json declares a video_processor without \
-             video_compression_ratio, which only Glimmer 1.0 does, but {why}"
+             video_compression_ratio, which only Glimmer 1.0 does, but {why}; declare \
+             the ratio the checkpoint was trained with (Glimmer 1.5 uses 4)"
         ))
     };
     if class != Some(VIDEO_PROCESSOR_CLASS) {
         return refuse(format!(
             "its video_processor_type is {} instead of {VIDEO_PROCESSOR_CLASS}",
-            class.unwrap_or("absent")
+            quoted(class)
         ));
     }
     let config = mlxcel_core::weights::read_regular_file_bounded(
@@ -354,7 +373,7 @@ fn ensure_glimmer_1_0_video(model_path: &Path, class: Option<&str>) -> Result<()
     if model_type != Some("muse_glimmer") {
         return refuse(format!(
             "config.json declares model_type {}",
-            model_type.unwrap_or("absent")
+            quoted(model_type)
         ));
     }
     let ij_positions = config
@@ -375,7 +394,7 @@ pub fn muse_glimmer_video_refusal(model_path: &Path) -> Option<String> {
         .and_then(|image| MuseGlimmerVideoProcessor::from_model_dir(model_path, &image));
     match video {
         Ok(Some(_)) => None,
-        Ok(None) => Some(NO_VIDEO_PROCESSOR.to_string()),
+        Ok(None) => Some(format!("{NO_VIDEO_PROCESSOR}; send images instead")),
         Err(err) => Some(err),
     }
 }
@@ -389,4 +408,4 @@ pub fn muse_glimmer_supports_video(model_path: &Path) -> bool {
 
 #[cfg(test)]
 #[path = "muse_glimmer_video_tests.rs"]
-mod tests;
+pub(crate) mod tests;

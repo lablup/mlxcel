@@ -58,7 +58,7 @@ impl MuseGlimmerVlmModel {
     ) -> Result<Self, String> {
         if config.vision_config.patch_temporal != 2 {
             return Err(format!(
-                "Muse Glimmer VLM supports static image duplication only; got patch_temporal {}",
+                "Muse Glimmer VLM supports a temporal patch size of 2 only; got patch_temporal {}",
                 config.vision_config.patch_temporal
             ));
         }
