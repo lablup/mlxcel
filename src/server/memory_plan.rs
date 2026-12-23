@@ -216,7 +216,8 @@ fn gib(bytes: u64) -> f64 {
 pub fn startup_plan_kv_cap(directive: Option<PagedBudgetDirective>) -> Option<Option<u64>> {
     match directive {
         Some(PagedBudgetDirective::Auto) => Some(None),
-        _ => None,
+        Some(PagedBudgetDirective::Bytes(bytes)) => Some(Some(bytes)),
+        Some(PagedBudgetDirective::Disabled) | None => None,
     }
 }
 
@@ -255,14 +256,30 @@ pub fn compute_memory_plan(inputs: MemoryPlanInputs) -> Result<MemoryPlan, Strin
     let kv_budget_bytes = kv_from_free_bytes.map_or(kv_from_utilization_bytes, |free| {
         free.min(kv_from_utilization_bytes)
     });
+    // An explicit --kv-cache-budget caps the budget without turning the plan
+    // off: the cache and allocator limits are still installed (issue #4313).
+    let kv_budget_bytes = inputs
+        .kv_budget_cap_bytes
+        .map_or(kv_budget_bytes, |cap| cap.min(kv_budget_bytes));
+    if let Some(cap) = inputs.kv_budget_cap_bytes
+        && inputs.kv_need_bytes > cap
+    {
+        return Err(format!(
+            "startup memory plan: the paged KV slabs need {:.2} GiB but --kv-cache-budget caps \
+             the KV budget at {:.2} GiB. Lower --parallel or --ctx-size, raise \
+             --kv-cache-budget, or pass --kv-cache-budget none to skip the plan",
+            gib(inputs.kv_need_bytes),
+            gib(cap),
+        ));
+    }
     if inputs.kv_need_bytes > kv_budget_bytes {
         return Err(format!(
             "startup memory plan: the paged KV slabs need {:.2} GiB but only {:.2} GiB is \
              available (weights {:.2} GiB, activation peak {:.2} GiB, v2 workspace {:.2} GiB, \
              cache limit {:.2} GiB, device total {:.2} GiB at --gpu-memory-utilization {:.2}, \
              free after load {:.2} GiB). Lower --parallel or --ctx-size, raise \
-             --gpu-memory-utilization, set MLXCEL_CACHE_LIMIT, or pass an explicit \
-             --kv-cache-budget",
+             --gpu-memory-utilization, set MLXCEL_CACHE_LIMIT, or pass --kv-cache-budget none \
+             to skip the plan",
             gib(inputs.kv_need_bytes),
             gib(kv_budget_bytes),
             gib(inputs.active_after_load_bytes),
@@ -291,7 +308,7 @@ impl MemoryPlan {
     pub fn summary(&self) -> String {
         format!(
             "weights {:.2} GiB, activation peak {:.2} GiB, cache limit {:.2} GiB, KV need {:.2} \
-             GiB, KV budget {:.2} GiB (utilization cap {:.2} GiB, free-memory cap {}), \
+             GiB, KV budget {:.2} GiB (utilization cap {:.2} GiB, free-memory cap {}{}), \
              allocator limit {:.2} GiB",
             gib(self.inputs.active_after_load_bytes),
             gib(self.inputs.activation_peak_bytes),
@@ -301,6 +318,12 @@ impl MemoryPlan {
             gib(self.kv_from_utilization_bytes),
             self.kv_from_free_bytes
                 .map_or_else(|| "unknown".to_string(), |b| format!("{:.2} GiB", gib(b))),
+            self.inputs
+                .kv_budget_cap_bytes
+                .map_or_else(String::new, |cap| format!(
+                    ", capped by --kv-cache-budget at {:.2} GiB",
+                    gib(cap)
+                )),
             gib(self.memory_limit_bytes),
         )
     }
@@ -359,6 +382,8 @@ pub(crate) struct WorkerPlanRequest<'a> {
     /// The pool stores FP8 E4M3, one byte per element (issue #3666). Layers
     /// outside the pool keep f16 whatever this says.
     pub pool_one_byte: bool,
+    /// An explicit `--kv-cache-budget BYTES`; `None` under `auto` (#4313).
+    pub kv_cache_budget_bytes: Option<u64>,
 }
 
 /// Run the startup plan on the worker thread: profile, read memory, compute,
@@ -431,7 +456,9 @@ pub(crate) fn plan_worker_memory<M: LanguageModel + ?Sized>(
         workspace_bytes,
         cache_limit_bytes,
         kv_need_bytes,
-        kv_budget_cap_bytes: None,
+        kv_budget_cap_bytes: request
+            .kv_cache_budget_bytes
+            .map(|bytes| explicit_kv_budget_cap_bytes(bytes, workspace_bytes, dense_bytes)),
     })?;
     plan.dense_kv_bytes = dense_bytes;
     if cache_override.is_none() {

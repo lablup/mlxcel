@@ -633,7 +633,7 @@ spreads the same chunk count over more requests and amortizes the merge pass.
 
 #### Startup memory plan on CUDA
 
-On a CUDA server with `--kv-cache-budget auto` (the default), a model that reports per-layer KV geometry (Gemma 4 today) has its memory planned once at startup, the way vLLM and SGLang do it (issue #3664):
+On a CUDA server with `--kv-cache-budget auto` (the default) or an explicit `--kv-cache-budget BYTES`, a model that reports per-layer KV geometry (Gemma 4 today) has its memory planned once at startup, the way vLLM and SGLang do it (issue #3664):
 
 1. After the weights load, the worker records the active memory, runs one profile prefill of `min(--prefill-chunk-size, --max-batch-prefill-tokens)` tokens on throwaway caches, and takes the activation peak above the weights, minus the KV and logits the profile itself leaves alive.
 2. It reads total and free device memory. On a unified-memory device (GB10, Jetson Thor and Orin) the driver's free figure is free system RAM, so the kernel's `MemAvailable` is used when it is larger (page cache from reading the checkpoint is reclaimable).
@@ -649,7 +649,7 @@ Paged KV slabs: 10 full layers x 8192 blocks, 50 dense (outside the pool) layers
 KV capacity: 262144 full-attention tokens (32 sequences at 8192 tokens per slot), sliding layers sized for 32 sequences
 ```
 
-An explicit `--kv-cache-budget BYTES` (or `none`) skips the plan and keeps the previous behaviour, as does `MLXCEL_PAGED_SLAB_BLOCKS` (a benchmark override). Families without per-layer geometry keep the uniform sizing. Metal and ROCm never run the plan. A layer that still outgrows its planned slab appends a second one, as before, and logs one `paged KV planning miss` warning; the fused decode path then declines that layer.
+An explicit `--kv-cache-budget BYTES` keeps the plan and caps its KV budget (issue #4313): the budget is the smaller of the planned one and the pool size the same flag gives without the plan (`BYTES` less the v2 workspace, plus the sliding layers kept outside the pool), the buffer-cache bound and the allocator limit are still installed, and the allocator limit shrinks with the budget. Startup refuses when the KV need is above the cap, the same way it refuses when it is above the planned budget. Use it on a shared host to keep the pool from taking the whole planned budget. `--kv-cache-budget none` skips the plan and leaves the pool unbounded, as does `MLXCEL_PAGED_SLAB_BLOCKS` (a benchmark override), which keeps its uniform slab size. Families without per-layer geometry keep the uniform sizing. Metal and ROCm never run the plan. A layer that still outgrows its planned slab appends a second one, as before, and logs one `paged KV planning miss` warning; the fused decode path then declines that layer.
 
 With an FP8 pool (`--cache-type-k fp8 --cache-type-v fp8`, or a checkpoint that declares `kv_cache_quant_algo: FP8`; issue #3666) every pooled layer costs one byte per element in the plan, the block budget and the prompt-cache rows, so the same byte budget holds twice the blocks; layers kept in dense ring caches are still reserved at f16, and so is every layer of a model whose caches stay dense on the current path (Gemma 4 with `MLXCEL_PAGED_SLIDING=0`). The `KV capacity` line carries `kv_pool_dtype=fp8_e4m3` when the pool is planned at one byte. See [turbo-kv-cache.md](turbo-kv-cache.md#fp8-paged-kv-pool).
 

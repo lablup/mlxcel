@@ -142,12 +142,18 @@ fn transient_reserve_is_the_larger_of_peak_and_cache_bound() {
 
 #[test]
 fn an_explicit_kv_cache_budget_keeps_the_plan() {
-    assert_eq!(startup_plan_kv_cap(Some(PagedBudgetDirective::Auto)), Some(None));
+    assert_eq!(
+        startup_plan_kv_cap(Some(PagedBudgetDirective::Auto)),
+        Some(None)
+    );
     assert_eq!(
         startup_plan_kv_cap(Some(PagedBudgetDirective::Bytes(8 * GB))),
         Some(Some(8 * GB))
     );
-    assert_eq!(startup_plan_kv_cap(Some(PagedBudgetDirective::Disabled)), None);
+    assert_eq!(
+        startup_plan_kv_cap(Some(PagedBudgetDirective::Disabled)),
+        None
+    );
     assert_eq!(startup_plan_kv_cap(None), None);
 }
 
@@ -195,7 +201,10 @@ fn an_explicit_cap_below_the_need_refuses_to_start() {
 fn the_explicit_cap_keeps_the_pool_size_the_flag_gave_without_the_plan() {
     // Pool = BYTES - workspace without the plan; the plan adds the dense
     // layers back because its budget covers them too.
-    assert_eq!(explicit_kv_budget_cap_bytes(10 * GB, GB / 32, 0), 10 * GB - GB / 32);
+    assert_eq!(
+        explicit_kv_budget_cap_bytes(10 * GB, GB / 32, 0),
+        10 * GB - GB / 32
+    );
     assert_eq!(
         explicit_kv_budget_cap_bytes(10 * GB, GB / 32, 2 * GB),
         12 * GB - GB / 32

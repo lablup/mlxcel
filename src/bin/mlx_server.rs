@@ -1227,8 +1227,9 @@ struct ServerArgs {
     /// models under the paged decode backend (the `--parallel > 1` default);
     /// dense-backend workers ignore it. Defaults to `auto` so the batched-decode
     /// default cannot run concurrent full-context sequences into an OOM abort;
-    /// admission returns clean backpressure instead. Also reads
-    /// `MLXCEL_KV_CACHE_BUDGET`.
+    /// admission returns clean backpressure instead. On CUDA with the
+    /// startup memory plan, a byte count caps the planned KV budget and keeps
+    /// the plan (#4313). Also reads `MLXCEL_KV_CACHE_BUDGET`.
     #[arg(
         long = "kv-cache-budget",
         env = "MLXCEL_KV_CACHE_BUDGET",

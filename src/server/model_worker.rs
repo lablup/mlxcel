@@ -1162,6 +1162,8 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                         profile_tokens: piece
                             .max(max_batch_prefill_tokens.unwrap_or(0).div_ceil(batch)),
                         pool_one_byte,
+                        // The ROCm slab plan takes its budget separately.
+                        kv_cache_budget_bytes: None,
                     };
                     match rocm_slabs::plan(request, paged_block_budget) {
                         Ok(plan) => plan,
@@ -1504,8 +1506,12 @@ fn run_startup_memory_plan(
     let Some(geometry) = geometry.filter(|g| g.len() == model.num_layers()) else {
         return Ok(None);
     };
-    if memory_plan::startup_plan_kv_cap(sched_config.kv_cache_budget).is_none()
-        || matches!(
+    let Some(kv_cache_budget_bytes) =
+        memory_plan::startup_plan_kv_cap(sched_config.kv_cache_budget)
+    else {
+        return Ok(None);
+    };
+    if matches!(
         sched_config.decode_storage_backend,
         crate::server::DecodeStorageBackend::Dense
     ) || std::env::var_os(crate::memory_estimate::PAGED_SLAB_BLOCKS_ENV).is_some()
@@ -1533,6 +1539,7 @@ fn run_startup_memory_plan(
             sliding_extra_rows,
             profile_tokens,
             pool_one_byte,
+            kv_cache_budget_bytes,
         },
     )?;
     tracing::info!(
