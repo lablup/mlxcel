@@ -303,6 +303,8 @@ rust::Vec<uint8_t> try_array_to_raw_bytes(const MlxArray& arr);
 // if the array is not row-contiguous it falls back to the safe
 // `array_to_raw_bytes` contiguous copy rather than reading past the allocation.
 rust::Vec<uint8_t> array_evaluated_bytes(const MlxArray& arr);
+// Same read, as one `memcpy` into `out`, whose length must be `arr.nbytes()`.
+void array_copy_bytes(const MlxArray& arr, rust::Slice<uint8_t> out);
 
 // Test-only. Return an evaluated uint32 array whose signalled event carries a
 // synthetic backend error. The error outlives the returned event.
@@ -326,6 +328,9 @@ void eval(const MlxArray& arr);
 // catches any thrown MLX exception at the FFI boundary instead of aborting.
 void try_eval(const MlxArray& arr);
 void eval_all(rust::Slice<const MlxArray* const> arrays);
+// Same body as `eval_all`, declared `-> Result<()>` in the bridge so cxx
+// converts a thrown MLX exception into a Rust `Err`.
+void try_eval_all(rust::Slice<const MlxArray* const> arrays);
 
 // Element-wise binary operations.
 std::unique_ptr<MlxArray> add(const MlxArray& a, const MlxArray& b);

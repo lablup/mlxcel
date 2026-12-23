@@ -294,13 +294,13 @@ fn extract_paged_blocks_data(
         .flat_map(|content| [&content.keys, &content.values])
         .map(|slab| mlxcel_core::contiguous(slab, false))
         .collect();
-    let pointers: Vec<*const mlxcel_core::MlxArray> =
-        slabs.iter().map(|slab| slab.as_ptr()).collect();
-    // SAFETY: every pointer is to an array that `slabs` owns past this call.
-    unsafe { mlxcel_core::eval_all(&pointers) };
+    let refs: Vec<&mlxcel_core::MlxArray> = slabs.iter().map(|slab| &**slab).collect();
+    mlxcel_core::try_eval_all(&refs).context("evaluate the paged KV blocks")?;
     let read = |slab: &mlxcel_core::MlxArray| -> Result<RawTensorData> {
+        let mut data = vec![0; mlxcel_core::array_nbytes(slab)];
+        mlxcel_core::array_copy_bytes(slab, &mut data).context("read a paged KV block")?;
         Ok(RawTensorData {
-            data: mlxcel_core::array_evaluated_bytes(slab).context("read a paged KV block")?,
+            data,
             shape: mlxcel_core::array_shape(slab),
             dtype: mlxcel_core::array_dtype(slab),
         })

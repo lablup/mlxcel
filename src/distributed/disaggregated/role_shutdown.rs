@@ -191,7 +191,7 @@ impl ServingCoordinator {
         let sends = by_peer.into_iter().map(|(peer, messages)| async move {
             for message in messages {
                 if let Err(e) = send_reply(self.transport(), &peer, message).await {
-                    tracing::warn!(%peer, "serving role: shutdown answer not delivered: {e:#}");
+                    tracing::warn!(%peer, "serving role: answer not delivered: {e:#}");
                     return;
                 }
             }
@@ -200,7 +200,7 @@ impl ServingCoordinator {
             .await
             .is_err()
         {
-            tracing::warn!("serving role: some shutdown answers were not delivered in time");
+            tracing::warn!("serving role: some answers were not delivered in time");
         }
     }
 }

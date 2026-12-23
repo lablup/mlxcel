@@ -15,6 +15,9 @@
 //! Payloads that go in several parts (#4304): the assembly on the decode side,
 //! the negotiation, and what the sender puts on the wire.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::*;
 use crate::distributed::disaggregated::handoff_parts::PART_BYTES;
 use crate::distributed::disaggregated::serving_protocol::{
@@ -26,6 +29,11 @@ use mlxcel_core::generate::SamplingConfig;
 /// What one frame carries in these tests, and the payload that needs three.
 const FRAME: usize = 8;
 const TOTAL: usize = 24;
+/// The largest part these tests' node takes.
+const PART: usize = 12;
+/// How long a [`grant`] lives. Some calls read the real clock, so this is far
+/// longer than any test runs.
+const TTL: Duration = Duration::from_secs(30);
 
 fn metadata(request_id: u64) -> DecodeMetaFrame {
     DecodeMetaFrame {
@@ -41,6 +49,7 @@ fn metadata(request_id: u64) -> DecodeMetaFrame {
 fn node() -> Reservations {
     let mut leases = Reservations::new(2, [3; 32], 8, 1, TOTAL as u64);
     leases.payload_limit = FRAME as u64;
+    leases.part_limit = PART;
     leases
 }
 
@@ -80,7 +89,7 @@ fn grant(leases: &mut Reservations, id: u64, now: Instant) -> anyhow::Result<Gra
         payload_bytes: TOTAL as u64,
         payload_digest: *blake3::hash(&data).as_bytes(),
         metadata_digest: *blake3::hash(&header).as_bytes(),
-        expires_ms: 1_100,
+        expires_ms: 1_000 + TTL.as_millis() as u64,
     };
     let Control::Status(ticket, Phase::Reserved) = leases.prepare("p", offer, 1_000, now)? else {
         anyhow::bail!("not reserved")
@@ -124,7 +133,7 @@ fn complete(leases: &mut Reservations, grant: &Grant, now: Instant) {
     let (ack, row) = leases
         .import("p", &grant.header, payload, now, |_, kv, prompt| {
             assert_eq!(prompt, 5);
-            Ok(kv.to_vec())
+            Ok(kv)
         })
         .unwrap();
     assert!(matches!(ack, Control::Status(t, Phase::Imported) if t == grant.ticket));
@@ -150,7 +159,7 @@ fn parts_assemble_into_the_payload_and_import_once() {
 fn a_part_out_of_place_cancels_the_grant() {
     type Bad = (&'static str, fn(&Grant) -> TransportMessage);
     let whole_frame = |g: &Grant| g.ticket.payload(g.data.slice(8..16));
-    let cases: [Bad; 8] = [
+    let cases: [Bad; 9] = [
         ("duplicate", |g| g.part(0..8, 0)),
         ("out of order", |g| g.part(16..24, 16)),
         ("overlapping", |g| g.part(4..12, 4)),
@@ -164,6 +173,7 @@ fn a_part_out_of_place_cancels_the_grant() {
             }
             frame
         }),
+        ("one byte above the part limit", |g| g.part(8..9 + PART, 8)),
         ("oversize", |g| TransportMessage::TensorData {
             tensor_id: g.ticket.tag(),
             shape: vec![TOTAL - 7, 8],
@@ -180,7 +190,6 @@ fn a_part_out_of_place_cancels_the_grant() {
         assert!(receive(&mut leases, &g, &bad(&g), now).is_err(), "{name}");
         assert_eq!(entry(&leases, &g), (Phase::Cancelled, false), "{name}");
         assert!(receive(&mut leases, &g, &g.part(8..16, 8), now).is_err());
-        leases.entries.clear();
         let next = grant(&mut leases, id + 1, now).expect(name);
         complete(&mut leases, &next, now);
         leases.entries.clear();
@@ -248,9 +257,7 @@ fn an_interrupted_transfer_frees_its_parts() {
         ("drain", |r, _, _| {
             assert_eq!(r.cancel_reserved(), [("p".to_owned(), 1)]);
         }),
-        ("expiry", |r, _, now| {
-            r.expire(now + Duration::from_millis(100))
-        }),
+        ("expiry", |r, _, now| r.expire(now + TTL)),
     ];
     for (name, end) in ends {
         let now = Instant::now();
@@ -278,8 +285,11 @@ fn a_part_after_the_deadline_is_refused() {
     let mut leases = node();
     let g = grant(&mut leases, 1, now).unwrap();
     held(receive(&mut leases, &g, &g.part(0..8, 0), now));
-    let late = now + Duration::from_millis(100);
-    assert!(receive(&mut leases, &g, &g.part(8..16, 8), late).is_err());
+    assert!(receive(&mut leases, &g, &g.part(8..16, 8), now + TTL).is_err());
+    assert_eq!(entry(&leases, &g), (Phase::Cancelled, false));
+    // The role loop rejects a refused part itself.
+    leases.sweep(now + TTL);
+    assert_eq!(leases.take_refused(), []);
 }
 
 /// The claimed size buys no memory: the buffer follows what arrived, and stays
@@ -291,11 +301,120 @@ fn the_buffer_grows_with_the_parts() {
     let part = [1; 1000];
     let mut held = 0;
     while held < total {
-        let now = assembly.append(&[1000, held], &part, total as u64).unwrap() as usize;
+        let now = assembly
+            .append(&[1000, held], &part, 1000, total as u64)
+            .unwrap() as usize;
         assert!(assembly.capacity() <= (2 * held).max(now).min(total));
         held = now;
     }
     assert_eq!(assembly.finish().bytes.len(), total);
+}
+
+/// The peer chooses the shape, up to a whole frame of dimensions, and the
+/// error is logged.
+#[test]
+fn a_refused_part_is_described_in_a_bounded_message() {
+    let error = Assembly::default()
+        .append(&vec![usize::MAX; 100_000], &[1], 8, 24)
+        .unwrap_err()
+        .to_string();
+    assert!(error.len() < 256, "{} bytes", error.len());
+    assert!(error.contains("100000-dimensional"), "{error}");
+}
+
+/// A sender that stops loses its grant long before the ticket expires, one that
+/// keeps sending does not, and each lost grant is rejected exactly once.
+#[test]
+fn a_grant_without_new_parts_is_cancelled() {
+    let now = Instant::now();
+    let mut leases = node();
+    let g = grant(&mut leases, 1, now).unwrap();
+    for start in [0, 8] {
+        for _ in 0..MAX_IDLE_SWEEPS {
+            leases.sweep(now);
+        }
+        held(receive(
+            &mut leases,
+            &g,
+            &g.part(start..start + 8, start),
+            now,
+        ));
+    }
+    for _ in 0..MAX_IDLE_SWEEPS {
+        leases.sweep(now);
+    }
+    assert_eq!(entry(&leases, &g), (Phase::Reserved, true));
+    assert_eq!(leases.take_refused(), []);
+    leases.sweep(now);
+    assert_eq!(entry(&leases, &g), (Phase::Cancelled, false));
+    leases.sweep(now + TTL);
+    assert_eq!(leases.take_refused(), [("p".to_owned(), 1)]);
+    let next = grant(&mut leases, 2, now).expect("the budget is free");
+    complete(&mut leases, &next, now);
+
+    // One frame has no parts to wait for between grant and payload.
+    let mut leases = node();
+    let g = grant(&mut leases, 1, now).unwrap();
+    let e = leases.entries.get_mut(&g.ticket.request).unwrap();
+    e.offer.version = VERSION_FRAME;
+    for _ in 0..=MAX_IDLE_SWEEPS {
+        leases.sweep(now);
+    }
+    assert_eq!(entry(&leases, &g).0, Phase::Reserved);
+}
+
+/// Expiry also runs while another control frame is handled. The rejection it
+/// owes waits for the next sweep.
+#[test]
+fn an_expired_grant_is_still_rejected_after_other_control() {
+    let now = Instant::now();
+    let mut leases = node();
+    grant(&mut leases, 1, now).unwrap();
+    let mut next = leases.entries.values().next().unwrap().offer.clone();
+    next.request.id = 2;
+    next.expires_ms += TTL.as_millis() as u64;
+    let later = now + TTL;
+    let wall = 1_000 + TTL.as_millis() as u64;
+    leases.prepare("q", next, wall, later).expect("budget");
+    assert_eq!(leases.take_refused(), [("p".to_owned(), 1)]);
+    assert_eq!(leases.take_refused(), []);
+    // What a drain cancels joins what was owed.
+    leases.expire(later + TTL);
+    assert_eq!(leases.cancel_reserved(), [("q".to_owned(), 1)]);
+}
+
+/// The restore gets the only reference to the payload, so it can free the bytes
+/// before it allocates.
+#[test]
+fn the_restore_owns_the_payload() {
+    struct Owner(Vec<u8>, Arc<AtomicBool>);
+    impl AsRef<[u8]> for Owner {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            self.1.store(true, Ordering::Relaxed);
+        }
+    }
+    let now = Instant::now();
+    let mut leases = node();
+    let g = grant(&mut leases, 1, now).unwrap();
+    let e = leases.entries.get_mut(&g.ticket.request).unwrap();
+    e.offer.version = VERSION_FRAME;
+    let freed = Arc::new(AtomicBool::new(false));
+    let owner = Owner(g.data.to_vec(), Arc::clone(&freed));
+    let frame = g.ticket.payload(Bytes::from_owner(owner));
+    leases
+        .import("p", &g.header, frame, now, |_, kv, _| {
+            assert!(!freed.load(Ordering::Relaxed));
+            drop(kv);
+            let freed = freed.load(Ordering::Relaxed);
+            assert!(freed, "another reference keeps the payload");
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]
@@ -327,7 +446,7 @@ fn an_offer_uses_the_limit_of_its_own_transfer_mode() {
     let probe = |size| Control::BulkProbe(1, Profile::Host, size, true);
     assert!(matches!(
         leases.control("p", probe(9)),
-        Ok(Control::PartsCapabilities(1, 2, _, 24))
+        Ok(Control::PartsCapabilities(1, 2, _, 24, 12))
     ));
     assert!(matches!(
         leases.control("p", probe(8)),
@@ -404,8 +523,8 @@ async fn serve(
             } else {
                 frame.into()
             };
-            let restore = |_, kv: &[u8], _| {
-                assert!(kv == want.as_ref(), "the payload changed on the way");
+            let restore = |_, kv: Bytes, _| {
+                assert!(kv == want, "the payload changed on the way");
                 Ok(())
             };
             leases
@@ -479,6 +598,100 @@ async fn payloads_above_one_frame_go_in_parts() {
     let (prefill, _decode) = pair().await;
     let refused = send(&prefill, vec![0; big].into(), small_cap, Policy::Required).await;
     assert!(refused.unwrap_err().to_string().contains("64 MiB"));
+}
+
+/// Parts work between nodes of different NIXL policies and frame caps, and a
+/// node that requires NIXL refuses them.
+#[tokio::test]
+async fn parts_cross_policies_and_frame_caps() {
+    let bytes: Bytes = (0..=255).cycle().take(1000).collect::<Vec<u8>>().into();
+    for (sender, receiver, caps, part) in [
+        (Policy::Prefer, Policy::Tcp, (512, 512), 403),
+        (Policy::Tcp, Policy::Prefer, (512, 512), 403),
+        // The smaller part limit wins in both directions.
+        (Policy::Tcp, Policy::Tcp, (512, 300), 191),
+        (Policy::Tcp, Policy::Tcp, (300, 512), 191),
+    ] {
+        let (prefill, decode) = pair().await;
+        let (sent, (version, shapes)) = tokio::join!(
+            send(&prefill, bytes.clone(), caps.0, sender),
+            serve(&decode, caps.1, receiver, &bytes)
+        );
+        sent.unwrap();
+        assert_eq!(version, VERSION_PARTS);
+        assert_eq!(shapes[0], [part, 0], "{sender:?} to {receiver:?} {caps:?}");
+    }
+    let (prefill, decode) = pair().await;
+    let required = async {
+        let mut leases = Reservations::live(Endpoint {
+            layout: [3; 32],
+            max_frame: 512,
+            ceiling: 16 << 30,
+            policy: Policy::Required,
+        });
+        let (peer, probe) = decode.recv().await.unwrap();
+        let answer = leases.handle(&peer, probe).unwrap();
+        assert!(matches!(answer, Control::Reject(_)));
+        decode.send(&peer, answer.encode().unwrap()).await.unwrap();
+    };
+    let (sent, ()) = tokio::join!(send(&prefill, bytes, 512, Policy::Tcp), required);
+    assert!(sent.unwrap_err().to_string().contains("refused"));
+    assert_eq!(prefill.sent_count(), 1, "nothing followed the probe");
+}
+
+/// An answer that does not fit the transfer ends it, and the sender cancels its
+/// grant.
+#[tokio::test]
+async fn a_wrong_answer_ends_the_transfer_and_cancels_the_grant() {
+    type Answer = fn(Ticket, u64) -> Control;
+    // 1000 bytes in parts of 403: the answer comes after `parts` of them.
+    let cases: [(&str, usize, Answer); 5] = [
+        ("too much", 1, |t, held| Control::Received(t, held + 1)),
+        ("too little", 2, |t, _| Control::Received(t, 403)),
+        ("partial at the end", 3, Control::Received),
+        ("early import", 1, |t, _| {
+            Control::Status(t, Phase::Imported)
+        }),
+        ("rejection", 2, |t, _| Control::Reject(t.attempt)),
+    ];
+    for (name, parts, answer) in cases {
+        let (prefill, decode) = pair().await;
+        let peer = async {
+            let mut leases = Reservations::live(Endpoint {
+                layout: [3; 32],
+                max_frame: 512,
+                ceiling: 16 << 30,
+                policy: Policy::Tcp,
+            });
+            let mut held = 0;
+            for received in 0.. {
+                let (peer, frame) = decode.recv().await.unwrap();
+                let reply = if let TransportMessage::TensorData { data, .. } = &frame {
+                    held += data.len() as u64;
+                    let ticket = leases.entries.values().next().unwrap().ticket;
+                    // The probe and the reservation came first.
+                    if received - 1 == parts {
+                        answer(ticket, held)
+                    } else {
+                        Control::Received(ticket, held)
+                    }
+                } else {
+                    let reply = leases.handle(&peer, frame).unwrap();
+                    if matches!(reply, Control::Status(_, Phase::Cancelled)) {
+                        assert_eq!(received, parts + 2, "{name}: sent on");
+                        return;
+                    }
+                    reply
+                };
+                decode.send(&peer, reply.encode().unwrap()).await.unwrap();
+            }
+        };
+        let transfer = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(send(&prefill, vec![0; 1000].into(), 512, Policy::Tcp), peer)
+        });
+        let (sent, ()) = transfer.await.expect(name);
+        assert!(sent.is_err(), "{name}");
+    }
 }
 
 /// The wire of a payload that fits one frame, byte for byte what older nodes
@@ -585,9 +798,16 @@ async fn a_stalled_transfer_times_out_and_cancels_its_grant() {
             let reply = leases.handle(&peer, frame).unwrap();
             decode.send(&peer, reply.encode().unwrap()).await.unwrap();
         }
-        let (_, part) = decode.recv().await.unwrap();
-        assert!(matches!(part, TransportMessage::TensorData { .. }));
-        // One part is out; the next waits for the acknowledgement.
+        let ticket = leases.entries.values().next().unwrap().ticket;
+        for part in 0..2 {
+            let (_, frame) = decode.recv().await.unwrap();
+            assert!(matches!(frame, TransportMessage::TensorData { .. }));
+            // The second part is never acknowledged, so the third waits.
+            if part == 0 {
+                let ack = Control::Received(ticket, 403).encode().unwrap();
+                decode.send(PREFILL, ack).await.unwrap();
+            }
+        }
         let (peer, cancel) = decode.recv().await.unwrap();
         assert!(matches!(
             leases.handle(&peer, cancel).unwrap(),
@@ -600,7 +820,7 @@ async fn a_stalled_transfer_times_out_and_cancels_its_grant() {
     );
     let error = sent.unwrap_err().to_string();
     assert!(
-        error.contains("timed out after 55 s (403 of 1000 bytes sent)"),
+        error.contains("timed out after 55 s (403 of 1000 bytes acknowledged)"),
         "{error}"
     );
 }

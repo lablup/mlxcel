@@ -107,9 +107,9 @@ impl Policy {
     }
 }
 
-// Callers must run on a thread that outlives the helper (e.g., the persistent
-// current-thread role runtime) because Linux PR_SET_PDEATHSIG binds to the
-// spawning thread's lifetime.
+// Callers must run on a thread that outlives the helper, because Linux
+// PR_SET_PDEATHSIG binds to the spawning thread's lifetime. Both callers are
+// polled by a role loop, which `block_on` keeps on the scheduler's thread.
 fn spawn(role: &str, size: u64) -> Result<Child> {
     ensure!(
         (1..=LIMIT).contains(&size),

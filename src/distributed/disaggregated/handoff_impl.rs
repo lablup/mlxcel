@@ -215,7 +215,7 @@ pub fn ingest_sequence_handoff(
     block_size: usize,
 ) -> Result<SequenceId> {
     let state = deserialize_cache_state_with_limits(bytes, limits)?;
-    ingest_sequence_handoff_state(cache_pool, model, &state, limits, geometry, block_size)
+    ingest_sequence_handoff_state(cache_pool, model, state, limits, geometry, block_size)
 }
 
 /// Decode side, pre-deserialized variant: reconstruct a sequence from an already
@@ -229,7 +229,7 @@ pub fn ingest_sequence_handoff(
 pub fn ingest_sequence_handoff_state(
     cache_pool: &mut CachePool,
     model: &dyn LanguageModel,
-    state: &SerializableCacheState,
+    state: SerializableCacheState,
     limits: &CacheIngestLimits,
     geometry: &ExpectedBlockGeometry,
     block_size: usize,

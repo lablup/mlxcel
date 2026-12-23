@@ -279,7 +279,7 @@ fn bad_payload_releases_capacity_and_stale_grants_cannot_consume_new_attempts() 
     else {
         panic!()
     };
-    let reject = |_, _: &[u8], _| -> anyhow::Result<()> { panic!("must not import") };
+    let reject = |_, _: Bytes, _| -> anyhow::Result<()> { panic!("must not import") };
     assert!(
         r.import("q", &meta, old.payload(data.clone()), now, reject)
             .is_err()

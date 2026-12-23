@@ -871,15 +871,31 @@ A handoff carries the KV of the whole prompt, in blocks of 32 tokens. Its size i
   limit before it computes anything, with an error that names both sizes. The
   same 16 GiB also bounds all handoffs in flight on a decode node together, so a
   very large one can be refused while others are running.
+- **Memory**: beside the KV in its own pool, a prefill node holds one serialized
+  copy of the payload for the whole handoff, and a second one while it builds it.
+  A decode node holds the arriving bytes, then at the import two copies for a
+  moment. Plan for the largest prompt: 8,192 tokens of Llama 3.1 8B are 1 GiB per
+  copy. Frames that wait for the role loop add at most 512 MiB, plus the one each
+  connection is reading. The 16 GiB limit counts payload bytes only.
+- **Import pause**: the import runs between two decode steps and holds every
+  active stream. On an M1 Ultra with other work running, one active stream paused
+  for 0.2 to 0.5 seconds at 0.3 GiB and 0.4 to 0.6 seconds at 0.8 GiB.
+- **Full decode batch**: a decode node checks for a free slot at the import. If
+  its batch is full, it refuses the handoff only after the whole transfer.
 - **Time**: a transfer has 55 seconds, whatever its size, so the link sets the
   practical limit: 1 GiB needs about 20 MB/s, 16 GiB about 320 MB/s. A decode node
   takes at most one part between two decode steps, so active streams slow a
   transfer down. One that runs out of time fails its request with `the KV transfer
-  timed out after 55 s`.
+  timed out after 55 s` and the number of bytes the decode node acknowledged. A
+  decode node also drops a multi-part handoff that brings no part for about 20
+  seconds.
 - **Mixed versions**: a decode node that predates multi-part handoffs keeps the
-  one-frame limit. A newer prefill node learns this before it sends anything and
-  fails the request with an error that says so. An older prefill node refuses a
-  payload above one frame as before.
+  one-frame limit. A newer prefill node learns this before it sends any KV, but
+  after it has computed the prompt, and fails the request with an error that says
+  so. An older prefill node refuses a payload above one frame as before. Releases
+  up to v0.10.0-beta.2 predate the acknowledged handoff itself: such a decode node
+  never answers, so every handoff to it fails after 10 seconds. Upgrade prefill
+  and decode nodes together.
 
 ### HTTP on a prefill or decode node
 

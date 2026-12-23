@@ -39,6 +39,7 @@ use super::serving_protocol::{
     DecodeMetaFrame, PrefillRequestFrame, ResultFrame, ResultPhase, control_parts,
     sampling_from_serializable,
 };
+use crate::distributed::handshake_warn::{HandshakeWarnClass, handshake_warn_allowed};
 use crate::distributed::tcp_transport::{TcpTransport, TcpTransportConfig};
 use crate::distributed::transport::{Transport, TransportMessage};
 use crate::server::batch::BatchScheduler;
@@ -567,10 +568,11 @@ impl ServingCoordinator {
                 }
             };
             let admitted = match self.native {
-                Some(endpoint) => scheduler
+                // One token ends here: nothing is handed off.
+                Some(endpoint) if request.max_tokens > 1 => scheduler
                     .min_handoff_bytes(prompt_len)
                     .and_then(|kv| endpoint.admit(kv, prompt_len)),
-                None => Ok(()),
+                _ => Ok(()),
             };
             let prefilled = admitted.and_then(|()| {
                 scheduler.prefill_text_request_for_handoff(
@@ -740,10 +742,11 @@ impl ServingCoordinator {
                                 token_ids: Vec::new(),
                                 start_sequence: 0,
                                 done: true,
-                                error: Some(format!(
-                                    "decode_target {target} is not in this prefill node's \
+                                error: Some(
+                                    "the chosen decode node is not in this prefill node's \
                                      decode allowlist; rejecting the KV handoff"
-                                )),
+                                        .to_owned(),
+                                ),
                                 generated_tokens: None,
                                 prompt_cache_enabled: None,
                             };
@@ -798,7 +801,9 @@ impl ServingCoordinator {
                         token_ids: Vec::new(),
                         start_sequence: 0,
                         done: true,
-                        error: Some(format!("decode handoff to {decode_peer} failed: {e}")),
+                        // This reaches the client: the address and the causes
+                        // that name it stay in the log.
+                        error: Some(format!("decode handoff failed: {e}")),
                         generated_tokens: None,
                         prompt_cache_enabled: None,
                     };
@@ -961,7 +966,11 @@ impl ServingCoordinator {
                     }
                     Ok(Progress::Complete(payload)) => payload,
                     Err(e) => {
-                        tracing::warn!("native handoff part refused: {e:#}");
+                        if handshake_warn_allowed(HandshakeWarnClass::HandoffPart) {
+                            tracing::warn!("native handoff part refused: {e:#}");
+                        } else {
+                            tracing::debug!("native handoff part refused: {e:#}");
+                        }
                         self.native_reply(&peer, Control::Reject(ticket.attempt))
                             .await;
                         return;
@@ -1111,6 +1120,9 @@ impl ServingCoordinator {
         let mut leases = self.native.map(Reservations::live);
         let mut sweep = tokio::time::interval(std::time::Duration::from_secs(1));
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Rejections of abandoned grants. Their peers may be gone, and waiting
+        // for one would hold the active streams.
+        let mut answering: Option<futures::future::LocalBoxFuture<'_, ()>> = None;
         let mut intake_result = None;
         let incoming = self.next_decode_handoff();
         tokio::pin!(incoming);
@@ -1150,13 +1162,7 @@ impl ServingCoordinator {
                         shutdown.drain.as_secs()
                     );
                     let refused = if let Some(leases) = &mut leases {
-                        leases
-                            .cancel_reserved()
-                            .into_iter()
-                            .filter_map(|(peer, attempt)| {
-                                Some((peer, Control::Reject(attempt).encode().ok()?))
-                            })
-                            .collect()
+                        rejections(leases.cancel_reserved())
                     } else {
                         // Dropping the pinned intake releases its lock and the
                         // frame wait; the fresh future is never polled.
@@ -1168,13 +1174,28 @@ impl ServingCoordinator {
                             .filter_map(|(_, (_, meta))| refuse_incomplete_handoff(meta))
                             .collect()
                     };
-                    self.send_answers(refused).await;
+                    // Both are bounded by the same limit.
+                    tokio::join!(self.send_answers(refused), async {
+                        if let Some(earlier) = answering.take() {
+                            earlier.await;
+                        }
+                    });
                     continue;
                 }
                 _ = sweep.tick(), if leases.is_some() => {
                     if let Some(r) = &mut leases {
-                        r.expire(std::time::Instant::now());
+                        r.sweep(std::time::Instant::now());
+                        if answering.is_none() {
+                            let refused = rejections(r.take_refused());
+                            if !refused.is_empty() {
+                                answering = Some(Box::pin(self.send_answers(refused)));
+                            }
+                        }
                     }
+                    if streams.is_empty() { continue; }
+                }
+                () = async { answering.as_mut().expect("rejections").await }, if answering.is_some() => {
+                    answering = None;
                     if streams.is_empty() { continue; }
                 }
                 (peer, ticket, result) = async {
@@ -1232,7 +1253,7 @@ impl ServingCoordinator {
                         next_sequence: 1, // prefill owns sequence zero
                     };
                     match scheduler.ingest_handoff_as_active(
-                        &bytes,
+                        bytes,
                         meta.max_tokens as usize,
                         sampling_from_serializable(&meta.sampling),
                         meta.sampling.reasoning_budget,
@@ -1293,6 +1314,14 @@ impl ServingCoordinator {
             }
         }
     }
+}
+
+/// The rejection each `(peer, attempt)` is owed.
+fn rejections(refused: Vec<(String, u128)>) -> Vec<(String, TransportMessage)> {
+    refused
+        .into_iter()
+        .filter_map(|(peer, attempt)| Some((peer, Control::Reject(attempt).encode().ok()?)))
+        .collect()
 }
 
 // Role loops run on the scheduler thread. A peer that stops reading

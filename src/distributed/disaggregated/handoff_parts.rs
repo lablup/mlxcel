@@ -21,7 +21,7 @@
 //! and it keeps the parts in order even if two of them travel on different
 //! pooled connections.
 
-use anyhow::ensure;
+use anyhow::{Context, ensure};
 use bytes::Bytes;
 
 use crate::distributed::transport::TransportMessage;
@@ -58,12 +58,28 @@ pub(super) struct Assembly {
 
 impl Assembly {
     /// Append the part at `shape`, `[bytes, offset]`, and return how much of
-    /// the `total` is here. Only the next expected part is accepted.
-    pub fn append(&mut self, shape: &[usize], part: &[u8], total: u64) -> anyhow::Result<u64> {
+    /// the `total` is here. Only the next expected part of at most `limit` bytes
+    /// is accepted.
+    pub fn append(
+        &mut self,
+        shape: &[usize],
+        part: &[u8],
+        limit: usize,
+        total: u64,
+    ) -> anyhow::Result<u64> {
         let held = self.bytes.len();
+        // The peer chooses the shape's length, so print a bounded piece of it.
         ensure!(
             shape == [part.len(), held] && !part.is_empty(),
-            "expected the part at byte {held}, got shape {shape:?}"
+            "expected the part at byte {held}, got {} bytes with a {}-dimensional shape {:?}",
+            part.len(),
+            shape.len(),
+            &shape[..shape.len().min(2)]
+        );
+        ensure!(
+            part.len() <= limit,
+            "a part of {} bytes exceeds the limit of {limit} bytes",
+            part.len()
         );
         let end = held + part.len();
         ensure!(
@@ -74,7 +90,9 @@ impl Assembly {
             // Doubling keeps the copies linear, and the clamp keeps the buffer
             // inside the budget the grant charged.
             let target = end.max((2 * held).min(total as usize));
-            self.bytes.reserve_exact(target - held);
+            self.bytes
+                .try_reserve_exact(target - held)
+                .context("no memory for the KV parts")?;
         }
         self.bytes.extend_from_slice(part);
         self.hasher.update(part);

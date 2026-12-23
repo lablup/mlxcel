@@ -14,7 +14,7 @@
 
 //! Decode-side admission for native TCP. The coordinator supplies the peer
 //! reported by the transport, not a peer name read from a control frame.
-use super::handoff_parts::{Assembly, Outgoing, Payload, frame_payload, part_payload};
+use super::handoff_parts::{Assembly, Outgoing, PART_BYTES, Payload, frame_payload, part_payload};
 use super::nixl::{self, Policy, Profile};
 use super::serving_protocol::{DecodeMetaFrame, PrefillRequestFrame, ResultFrame, ResultPhase};
 use crate::distributed::kv_cache_serde::CacheIngestLimits;
@@ -68,6 +68,8 @@ struct Entry {
     metadata: Bytes,
     /// The parts received so far. Only a reserved grant holds any.
     assembly: Option<Box<Assembly>>,
+    /// Sweeps since the grant or its last part.
+    idle: u32,
 }
 
 impl Entry {
@@ -91,6 +93,13 @@ pub(super) enum Progress {
     Complete(Payload),
 }
 
+/// A parts grant that gets no part for this many one-second sweeps is cancelled,
+/// so that a dead sender does not hold its budget until the ticket expires. A
+/// payload in parts exceeds 256 MiB and has 55 s, so a link that can carry it at
+/// all needs under 7 s per part. Sweeps count only while the role loop runs:
+/// its own long import does not make a waiting sender idle.
+const MAX_IDLE_SWEEPS: u32 = 20;
+
 type Completion = (String, Ticket, anyhow::Result<Bytes>);
 
 struct PendingRead {
@@ -110,6 +119,10 @@ pub(super) struct Reservations {
     /// Largest payload in one frame, and largest payload in parts.
     payload_limit: u64,
     parts_limit: u64,
+    /// Largest single part.
+    part_limit: usize,
+    /// The peer and attempt of each grant that ended here with nobody told.
+    refused: Vec<(String, u128)>,
     entries: HashMap<Request, Entry>,
     cancelled: HashMap<Request, Instant>,
     clock: Option<(Instant, u64)>,
@@ -133,6 +146,8 @@ impl Reservations {
             byte_limit,
             payload_limit: byte_limit,
             parts_limit: byte_limit,
+            part_limit: PART_BYTES,
+            refused: Vec::new(),
             entries: HashMap::new(),
             cancelled: HashMap::new(),
             clock: None,
@@ -140,11 +155,40 @@ impl Reservations {
     }
 
     // Keep terminal records through ticket expiry. Never evict an unexpired
-    // replay fence to make room for a new request.
+    // replay fence to make room for a new request. A grant whose KV never came
+    // is owed a rejection: see `take_refused`.
     pub fn expire(&mut self, now: Instant) {
         self.cancelled.retain(|_, until| now < *until);
-        self.entries
-            .retain(|_, e| e.phase == Phase::Active || now < e.until);
+        let refused = &mut self.refused;
+        self.entries.retain(|_, e| {
+            let live = e.phase == Phase::Active || now < e.until;
+            if !live && e.phase == Phase::Reserved {
+                refused.push((e.peer.clone(), e.offer.attempt));
+            }
+            live
+        });
+    }
+
+    /// The role loop's one-second housekeeping: expire grants, and cancel those
+    /// whose sender stopped sending parts.
+    pub fn sweep(&mut self, now: Instant) {
+        self.expire(now);
+        for e in self.entries.values_mut() {
+            if e.phase != Phase::Reserved || e.offer.version != VERSION_PARTS {
+                continue;
+            }
+            e.idle += 1;
+            if e.idle > MAX_IDLE_SWEEPS {
+                e.enter(Phase::Cancelled);
+                self.refused.push((e.peer.clone(), e.offer.attempt));
+            }
+        }
+    }
+
+    /// The rejections owed since the last call. The prefill node serves one
+    /// request at a time and would otherwise wait out its own deadline.
+    pub fn take_refused(&mut self) -> Vec<(String, u128)> {
+        std::mem::take(&mut self.refused)
     }
 
     fn reserve(
@@ -241,6 +285,7 @@ impl Reservations {
                 until: now + Duration::from_millis(ttl),
                 phase: Phase::Reserved,
                 assembly: None,
+                idle: 0,
             },
         );
         Ok(Phase::Reserved)
@@ -298,8 +343,9 @@ pub(super) enum Control {
     Read(Ticket, String),
     Capabilities(u128, u128, [u8; 32], u64),
     /// The answer to a probe that names a payload above one frame, from a node
-    /// that assembles parts. An older node answers `Capabilities`.
-    PartsCapabilities(u128, u128, [u8; 32], u64),
+    /// that assembles parts: its payload limit, and its limit per part. An older
+    /// node answers `Capabilities`.
+    PartsCapabilities(u128, u128, [u8; 32], u64, u64),
     Reserve(Offer, String),
     Reject(u128),
     Status(Ticket, Phase),
@@ -380,17 +426,20 @@ impl Reservations {
     }
 
     /// Cancel every grant whose KV has not been imported, and return the peer
-    /// and attempt each one owes a rejection (#4263). A payload that still
+    /// and attempt of each rejection now owed (#4263). A payload that still
     /// arrives for one of them is rejected by [`Self::import`].
     pub fn cancel_reserved(&mut self) -> Vec<(String, u128)> {
-        self.entries
-            .values_mut()
-            .filter(|e| e.phase == Phase::Reserved)
-            .map(|e| {
-                e.enter(Phase::Cancelled);
-                (e.peer.clone(), e.offer.attempt)
-            })
-            .collect()
+        let mut refused = self.take_refused();
+        refused.extend(
+            self.entries
+                .values_mut()
+                .filter(|e| e.phase == Phase::Reserved)
+                .map(|e| {
+                    e.enter(Phase::Cancelled);
+                    (e.peer.clone(), e.offer.attempt)
+                }),
+        );
+        refused
     }
 
     pub fn takes_parts(&self, t: Ticket) -> bool {
@@ -400,8 +449,8 @@ impl Reservations {
     }
 
     /// Take the next part of `ticket`'s payload, to [`Self::import`] once it is
-    /// whole. A part that is not the expected one cancels the grant. One that arrives
-    /// after the grant left `Reserved` changes nothing.
+    /// whole. A part that is not the expected one, or is late, cancels the grant.
+    /// One that arrives after the grant left `Reserved` changes nothing.
     pub fn receive_part(
         &mut self,
         peer: &str,
@@ -422,13 +471,16 @@ impl Reservations {
             .get_mut(&ticket.request)
             .filter(|e| e.ticket == ticket && e.peer == peer)
             .context("unreserved payload")?;
-        ensure!(
-            now < e.until && e.phase == Phase::Reserved,
-            "inactive ticket"
-        );
+        ensure!(e.phase == Phase::Reserved, "inactive ticket");
+        if now >= e.until {
+            // The caller answers this one, so the sweep must not.
+            e.enter(Phase::Cancelled);
+            anyhow::bail!("expired ticket");
+        }
+        e.idle = 0;
         let total = e.offer.payload_bytes;
         let assembly = e.assembly.get_or_insert_default();
-        match assembly.append(shape, data, total) {
+        match assembly.append(shape, data, self.part_limit, total) {
             Ok(held) if held < total => Ok(Progress::More(Control::Received(ticket, held))),
             Ok(_) => {
                 let assembly = e.assembly.take().context("missing parts")?;
@@ -448,13 +500,14 @@ impl Reservations {
     // successful restore as Imported. Duplicate deliveries return the prior
     // status without allocating another sequence. The caller must roll back
     // an imported sequence on ACK failure, before returning to intake.
+    // `restore` gets the only reference to the payload, to free it early.
     pub fn import<T>(
         &mut self,
         peer: &str,
         metadata: &[u8],
         payload: impl Into<Payload>,
         now: Instant,
-        restore: impl FnOnce(Header<DecodeMetaFrame>, &[u8], u32) -> anyhow::Result<T>,
+        restore: impl FnOnce(Header<DecodeMetaFrame>, Bytes, u32) -> anyhow::Result<T>,
     ) -> anyhow::Result<(Control, Option<T>)> {
         // `digest` is `None` for a frame, whose bytes are hashed below, once
         // the ticket and the size are known to be right.
@@ -502,9 +555,10 @@ impl Reservations {
         }
         let digest = e.offer.payload_digest;
         let profile = e.offer.profile;
+        let size = data.len();
         match restore(
             meta.context("missing metadata")?,
-            &data,
+            data,
             e.offer.prompt_tokens,
         ) {
             Ok(id) => {
@@ -514,7 +568,7 @@ impl Reservations {
                 } else {
                     "tcp"
                 };
-                tracing::debug!(provider, size = data.len(), digest = %blake3::Hash::from_bytes(digest), "native KV restored");
+                tracing::debug!(provider, size, digest = %blake3::Hash::from_bytes(digest), "native KV restored");
                 Ok((Control::Status(ticket, Phase::Imported), Some(id)))
             }
             Err(err) => {
@@ -686,6 +740,17 @@ pub(super) struct Transfer<'a> {
     pub max_frame: usize,
 }
 
+/// The transport's error names the peer's address. The outermost message of a
+/// failed handoff reaches the client, so it must not.
+async fn deliver(
+    transport: &dyn Transport,
+    peer: &str,
+    message: TransportMessage,
+) -> anyhow::Result<()> {
+    let sent = transport.send(peer, message).await;
+    sent.context("the decode node could not be reached")
+}
+
 const PROBE_LIMIT: Duration = Duration::from_secs(10);
 const TRANSFER_LIMIT: Duration = Duration::from_secs(55);
 
@@ -717,13 +782,18 @@ impl Transfer<'_> {
         } else {
             Control::Probe(attempt)
         };
+        let mut part = part_payload(self.max_frame);
         let (epoch, layout, max_payload, version) = tokio::time::timeout(PROBE_LIMIT, async {
-            transport.send(peer, probe.encode()?).await?;
+            deliver(transport, peer, probe.encode()?).await?;
             match reply(transport, peer, inbox, attempt).await? {
                 Control::Capabilities(_, epoch, layout, max) if policy != Policy::Required => {
                     Ok((epoch, layout, max, VERSION_FRAME))
                 }
-                Control::PartsCapabilities(_, epoch, layout, max) if policy != Policy::Required => {
+                Control::PartsCapabilities(_, epoch, layout, max, limit)
+                    if policy != Policy::Required =>
+                {
+                    part = part.min(usize::try_from(limit).unwrap_or(usize::MAX));
+                    ensure!(part > 0, "the decode node takes no KV parts");
                     Ok((epoch, layout, max, VERSION_PARTS))
                 }
                 Control::BulkCapabilities(_, epoch, layout, max, Profile::Host) if bulk => {
@@ -762,9 +832,7 @@ impl Transfer<'_> {
         };
         let deadline = tokio::time::Instant::now() + TRANSFER_LIMIT;
         let ticket = tokio::time::timeout_at(deadline, async {
-            transport
-                .send(peer, Control::Reserve(offer, metadata).encode()?)
-                .await?;
+            deliver(transport, peer, Control::Reserve(offer, metadata).encode()?).await?;
             let Control::Status(ticket, Phase::Reserved) =
                 reply(transport, peer, inbox, attempt).await?
             else {
@@ -782,18 +850,17 @@ impl Transfer<'_> {
         let mut source = None;
         let mut outgoing = Outgoing::new(
             self.bytes.clone(),
-            (version == VERSION_PARTS).then(|| part_payload(self.max_frame)),
+            (version == VERSION_PARTS).then_some(part),
         );
+        let mut acknowledged = 0;
         let result = tokio::time::timeout_at(deadline, async {
             if nixl {
                 mlxcel_core::synchronize_default();
                 let helper = source.insert(nixl::Source::new(size)?);
                 let descriptor = helper.register(&self.bytes).await?;
-                transport
-                    .send(peer, Control::Read(ticket, descriptor).encode()?)
-                    .await?;
+                deliver(transport, peer, Control::Read(ticket, descriptor).encode()?).await?;
             } else if let Some(frame) = outgoing.next(ticket.tag()) {
-                transport.send(peer, frame).await?;
+                deliver(transport, peer, frame).await?;
             }
             loop {
                 match reply(transport, peer, inbox, attempt).await? {
@@ -804,10 +871,11 @@ impl Transfer<'_> {
                             t == ticket && held == outgoing.sent(),
                             "wrong part acknowledgement"
                         );
+                        acknowledged = held;
                         let frame = outgoing
                             .next(ticket.tag())
                             .context("the decode node acknowledged the last part as partial")?;
-                        transport.send(peer, frame).await?;
+                        deliver(transport, peer, frame).await?;
                     }
                     Control::Status(t, Phase::Imported) => {
                         ensure!(
@@ -823,8 +891,7 @@ impl Transfer<'_> {
         .await
         .with_context(|| {
             format!(
-                "the KV transfer timed out after 55 s ({} of {size} bytes sent)",
-                if nixl { 0 } else { outgoing.sent() }
+                "the KV transfer timed out after 55 s ({acknowledged} of {size} bytes acknowledged)"
             )
         })
         .and_then(|r| r);
@@ -893,6 +960,7 @@ impl Reservations {
         );
         leases.policy = endpoint.policy;
         leases.parts_limit = endpoint.ceiling;
+        leases.part_limit = part_payload(endpoint.max_frame);
         leases.payload_limit = endpoint
             .ceiling
             .min(frame_payload(endpoint.max_frame) as u64);
@@ -1022,9 +1090,15 @@ impl Reservations {
                 Ok(Control::Reject(a))
             }
             // Only a sender that can split its payload names one this large.
-            Control::BulkProbe(a, _, size, _) if size > self.payload_limit => Ok(
-                Control::PartsCapabilities(a, self.epoch, self.model_layout, self.parts_limit),
-            ),
+            Control::BulkProbe(a, _, size, _) if size > self.payload_limit => {
+                Ok(Control::PartsCapabilities(
+                    a,
+                    self.epoch,
+                    self.model_layout,
+                    self.parts_limit,
+                    self.part_limit as u64,
+                ))
+            }
             Control::Probe(a) | Control::BulkProbe(a, ..) => Ok(Control::Capabilities(
                 a,
                 self.epoch,

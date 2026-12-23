@@ -515,7 +515,7 @@ impl BatchScheduler {
     #[allow(dead_code)]
     pub(crate) fn ingest_handoff_as_active(
         &mut self,
-        bytes: &[u8],
+        bytes: impl AsRef<[u8]>,
         max_tokens: usize,
         sampling: mlxcel_core::generate::SamplingConfig,
         reasoning_budget: i32,
@@ -536,10 +536,13 @@ impl BatchScheduler {
     /// A ticketed transfer must end at exactly the advertised prompt and
     /// carry only the token already emitted by prefill. Check this before
     /// restoring any KV blocks. Unticketed transports keep their old contract.
+    ///
+    /// An owned `bytes` is freed before the restore, which needs memory for the
+    /// same KV twice more.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ingest_bound_handoff(
         &mut self,
-        bytes: &[u8],
+        bytes: impl AsRef<[u8]>,
         max_tokens: usize,
         sampling: mlxcel_core::generate::SamplingConfig,
         reasoning_budget: i32,
@@ -553,10 +556,11 @@ impl BatchScheduler {
         // request context (prompt token history + the prefill node's generated
         // tokens) seeds the live decode sequence.
         let state = crate::distributed::kv_cache_serde::deserialize::decode_cache_frame(
-            bytes,
+            bytes.as_ref(),
             &limits,
             boundary.is_some(),
         )?;
+        drop(bytes);
         let sampler = if let Some((n, feedback)) = boundary {
             anyhow::ensure!(
                 n != 0
@@ -586,7 +590,7 @@ impl BatchScheduler {
             crate::distributed::disaggregated::handoff_impl::ingest_sequence_handoff_state(
                 pool,
                 model,
-                &state,
+                state,
                 &limits,
                 &geometry,
                 DEFAULT_PAGED_BLOCK_SIZE,
