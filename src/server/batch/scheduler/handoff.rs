@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::handoff_import::HandoffRequest;
 use super::*;
 use crate::server::batch::generation_bounds::GenerationBounds;
 use mlxcel_core::sampling_row_step::AcceptedFeedback;
@@ -515,176 +516,22 @@ impl BatchScheduler {
     #[allow(dead_code)]
     pub(crate) fn ingest_handoff_as_active(
         &mut self,
-        bytes: impl AsRef<[u8]>,
+        bytes: impl Into<bytes::Bytes>,
         max_tokens: usize,
         sampling: mlxcel_core::generate::SamplingConfig,
         reasoning_budget: i32,
         thinking_enter_block_on_start: bool,
         response_tx: mpsc::Sender<GenerateEvent>,
     ) -> anyhow::Result<SequenceId> {
-        self.ingest_bound_handoff(
-            bytes,
+        let request = HandoffRequest {
             max_tokens,
             sampling,
             reasoning_budget,
             thinking_enter_block_on_start,
             response_tx,
-            None,
-        )
-    }
-
-    /// A ticketed transfer must end at exactly the advertised prompt and
-    /// carry only the token already emitted by prefill. Check this before
-    /// restoring any KV blocks. Unticketed transports keep their old contract.
-    ///
-    /// An owned `bytes` is freed before the restore, which needs memory for the
-    /// same KV twice more.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn ingest_bound_handoff(
-        &mut self,
-        bytes: impl AsRef<[u8]>,
-        max_tokens: usize,
-        sampling: mlxcel_core::generate::SamplingConfig,
-        reasoning_budget: i32,
-        thinking_enter_block_on_start: bool,
-        response_tx: mpsc::Sender<GenerateEvent>,
-        boundary: Option<(u32, Option<AcceptedFeedback>)>,
-    ) -> anyhow::Result<SequenceId> {
-        let geometry = self.ensure_handoff_geometry()?;
-        let limits = crate::distributed::kv_cache_serde::CacheIngestLimits::default();
-        // Deserialize once: the restore below consumes the KV blocks, and the
-        // request context (prompt token history + the prefill node's generated
-        // tokens) seeds the live decode sequence.
-        let state = crate::distributed::kv_cache_serde::deserialize::decode_cache_frame(
-            bytes.as_ref(),
-            &limits,
-            boundary.is_some(),
-        )?;
-        drop(bytes);
-        let sampler = if let Some((n, feedback)) = boundary {
-            anyhow::ensure!(
-                n != 0
-                    && state.token_history.len() == n as usize
-                    && state.generated_tokens.len() == 1
-                    && max_tokens > 1,
-                "ticket does not match the prefill boundary"
-            );
-            RowSampler::resume(&sampling, feedback).map_err(anyhow::Error::msg)?
-        } else {
-            RowSampler::new(&sampling)
+            feedback: None,
         };
-        let prompt_tokens = state.token_history.clone();
-        let generated_tokens = state.generated_tokens.clone();
-        // Validate the wire budget and rebuild its phase before restoring any
-        // cache blocks, so malformed per-request metadata cannot leak a
-        // newly allocated decode sequence.
-        let thinking = build_handoff_thinking_state(
-            self.thinking_token_ids,
-            reasoning_budget,
-            max_tokens,
-            thinking_enter_block_on_start,
-            &generated_tokens,
-        )?;
-        let (model, pool) = self.engine.parts_mut();
-        let seq_id =
-            crate::distributed::disaggregated::handoff_impl::ingest_sequence_handoff_state(
-                pool,
-                model,
-                state,
-                &limits,
-                &geometry,
-                DEFAULT_PAGED_BLOCK_SIZE,
-            )?;
-
-        // Merge the model's configured stop tokens (`config.json` EOS) into the
-        // request sampling exactly as single-node intake and the prefill
-        // handoff do. The wire sampling carries only the request's own stop
-        // ids (the router sends none), and a model whose built-in
-        // `eos_token_ids()` cannot see the checkpoint's EOS (MiniCPM-2B in
-        // llama format loads as `Llama3Model`) would otherwise decode past
-        // `</s>` until the token budget runs out (#2695).
-        let sampling = merge_config_stop_tokens(sampling, &self.config_eos);
-        let needs_history = sampling.needs_token_history();
-        // Rebuild the penalty history exactly as a single-node run would have it
-        // after prefill: prompt prefix (when penalties need it) plus whatever the
-        // prefill node already generated.
-        let mut token_history = initial_token_history(&prompt_tokens, needs_history);
-        if needs_history {
-            token_history.extend_from_slice(&generated_tokens);
-        }
-        let merged_eos = merged_eos_token_ids(
-            self.engine.model().eos_token_ids(),
-            &sampling.stop_token_ids,
-        );
-        // Seed the incremental detokenizer with everything already produced (the
-        // prompt plus the handed-off tokens) so the decode node's text continues
-        // from the correct boundary.
-        let detok_seed: Vec<i32> = prompt_tokens
-            .iter()
-            .chain(generated_tokens.iter())
-            .copied()
-            .collect();
-        let decode_state = StreamingDecodeState::new(&self.tokenizer, &detok_seed);
-        let prefill_offset = prompt_tokens.len();
-
-        let seq = SequenceInfo {
-            routed: None,
-            retention: Default::default(),
-            seq_id,
-            state: SequenceState::Decoding,
-            prompt_tokens,
-            sampling,
-            max_tokens,
-            eos_token_ids: self.config_eos.clone(),
-            // Disaggregated handoffs carry no snapshot; the scheduler
-            // resolves the server default at application time (#1439).
-            lora_scales: None,
-            // The handoff wire format carries neither generation bound, so a
-            // disaggregated request is served without them rather than with a
-            // guessed value (#1477).
-            bounds: GenerationBounds::default(),
-            priority: RequestPriority::default(),
-            logprobs_config: mlxcel_core::sampling::LogprobsConfig::default(),
-            vlm_embeddings: None,
-            images: Vec::new(),
-            audio: Vec::new(),
-            generated_tokens,
-            generated_text: String::new(),
-            decode_state,
-            // The decode-role ingest is driven by the handoff frame, which
-            // carries no string stop sequences (#126 B2c scope).
-            stop_matcher: StopMatcher::default(),
-            prefill_offset,
-            prefill_start_offset: 0,
-            already_cached_tokens: 0,
-            eos_terminated: false,
-            response_tx,
-            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            created_at: Instant::now(),
-            prefill_start: None,
-            token_only: None,
-            first_token_time: Some(Instant::now()),
-            token_history,
-            sampler,
-            merged_eos,
-            thinking,
-            structured: None,
-        };
-
-        if !self.lora_compatible_with_active(seq.lora_scales.as_ref()) {
-            self.release_sequence_caches(seq_id);
-            anyhow::bail!(
-                "handoff decode admission failed: the active batch runs a different LoRA \
-                 adapter configuration"
-            );
-        }
-        if self.active_batch.add(seq).is_err() {
-            // No room in the active batch: release the restored KV so the rejected
-            // handoff does not leak a sequence or its pool blocks.
-            self.release_sequence_caches(seq_id);
-            anyhow::bail!("handoff decode admission failed: active batch is full");
-        }
-        Ok(seq_id)
+        self.import_handoff(&bytes.into(), None, request)
     }
 
     /// Decode role (#126 B2b): drive every active sequence to completion, reusing
@@ -699,6 +546,14 @@ impl BatchScheduler {
     /// Leave queued handoffs on the transport until a decode slot is free.
     pub(crate) fn can_admit_handoff(&self) -> bool {
         !self.active_batch.is_full()
+    }
+
+    /// The decode rows no active sequence uses. An import in progress is not
+    /// counted: its grant holds the row.
+    pub(crate) fn free_handoff_rows(&self) -> usize {
+        self.active_batch
+            .max_size()
+            .saturating_sub(self.active_batch.len())
     }
 
     /// A dropped reply path cancels only its own row. Use the normal cleanup

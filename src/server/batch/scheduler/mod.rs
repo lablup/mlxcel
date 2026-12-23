@@ -1301,6 +1301,7 @@ mod external_prefix_publish;
 mod external_prefix_restore;
 mod graph_pipeline;
 mod handoff;
+pub(crate) mod handoff_import;
 #[path = "../scheduler.rs"]
 mod mtp_dispatch;
 mod output_routing;

@@ -1,0 +1,544 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Imports beside active streams, and decode rows held by grants (#4353),
+//! through the real role loop on the synthetic model of `role_shutdown_tests`.
+//! An import writes one block per step here.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use mlxcel_core::generate::SamplingConfig;
+use tokio::sync::Notify;
+
+use super::role_parts_tests::{
+    Prefilled, control_among_results, native, request, run_paused, start_stream_within,
+};
+use super::role_shutdown::RoleShutdown;
+use super::role_shutdown_tests::{
+    ENDLESS, endpoint, metadata, next_control, node, prefilled, reserve, run, terminal,
+};
+use super::{Control, Phase, ResultFrame, Ticket, control_parts, native_handoff};
+use crate::distributed::disaggregated::nixl::Policy;
+use crate::distributed::disaggregated::serving::ServingMode;
+use crate::distributed::disaggregated::serving_protocol::CANCEL_REQUEST;
+use crate::distributed::mock_transport::MockTransport;
+use crate::distributed::transport::{Transport, TransportMessage};
+use crate::server::batch::BatchScheduler;
+use crate::server::batch::scheduler::handoff_import::BEFORE_STEP;
+use crate::server::batch::scheduler::{
+    chunked_cycle_llama_scheduler_for_tests, cycle_llama_scheduler_for_tests,
+};
+
+const LAYOUT: [u8; 32] = [7; 32];
+const FRAME: usize = 64 << 20;
+/// The rows of the synthetic scheduler's batch.
+const ROWS: u64 = 4;
+const LONG_PROMPT: usize = 300;
+/// The blocks of [`LONG_PROMPT`], and so the steps of its import.
+const STEPS: usize = LONG_PROMPT.div_ceil(32);
+
+fn long_prefilled(scheduler: &mut BatchScheduler) -> Prefilled {
+    let (tx, _rx) = std::sync::mpsc::channel();
+    scheduler
+        .prefill_text_request_for_handoff(
+            (0..LONG_PROMPT as i32).map(|i| i % 16).collect(),
+            SamplingConfig::greedy(),
+            8,
+            -1,
+            false,
+            tx,
+            Default::default(),
+            &mut || false,
+        )
+        .unwrap()
+        .unwrap()
+}
+
+/// Runs `hook` before each step of an import, until it is dropped.
+struct StepHook;
+
+impl StepHook {
+    fn set(hook: impl FnMut() + 'static) -> Self {
+        BEFORE_STEP.set(Some(Box::new(hook)));
+        Self
+    }
+
+    /// Notify at the third step, with most of the blocks still to come.
+    fn midway() -> (Self, Rc<Notify>) {
+        let midway = Rc::new(Notify::new());
+        let (notify, mut steps) = (Rc::clone(&midway), 0);
+        let hook = Self::set(move || {
+            steps += 1;
+            if steps == 3 {
+                notify.notify_one();
+            }
+        });
+        (hook, midway)
+    }
+}
+
+impl Drop for StepHook {
+    fn drop(&mut self) {
+        BEFORE_STEP.set(None);
+    }
+}
+
+fn live_blocks(scheduler: &mut BatchScheduler) -> usize {
+    let pool = scheduler.pool_for_tests();
+    pool.paged_pool_ref().map_or(0, |p| p.live_block_count())
+}
+
+async fn epoch(peer: &MockTransport) -> u128 {
+    let probe = Control::Probe(1).encode().unwrap();
+    peer.send("decode", probe).await.unwrap();
+    let Control::Capabilities(1, epoch, ..) = control_among_results(peer).await else {
+        panic!("expected capabilities")
+    };
+    epoch
+}
+
+/// Ask for a one-frame transfer of the long prompt, as request and attempt `id`.
+async fn ask(peer: &MockTransport, epoch: u128, id: u64, kv: &Prefilled, explain: bool) {
+    ask_until(peer, epoch, id, kv, explain, 50_000).await;
+}
+
+async fn ask_until(
+    peer: &MockTransport,
+    epoch: u128,
+    id: u64,
+    (kv, feedback): &Prefilled,
+    explain: bool,
+    ttl_ms: u64,
+) {
+    let control = reserve(request(id), id.into(), epoch, LAYOUT, 1, (kv, *feedback));
+    let Control::Reserve(mut offer, metadata) = control else {
+        unreachable!()
+    };
+    offer.prompt_tokens = LONG_PROMPT as u32;
+    offer.expires_ms -= 50_000 - ttl_ms;
+    offer.explain = explain;
+    let control = Control::Reserve(offer, metadata).encode().unwrap();
+    peer.send("decode", control).await.unwrap();
+}
+
+async fn granted(peer: &MockTransport) -> Ticket {
+    match control_among_results(peer).await {
+        Control::Status(ticket, Phase::Reserved) => ticket,
+        other => panic!("expected a grant, got {other:?}"),
+    }
+}
+
+async fn send_kv(peer: &MockTransport, ticket: Ticket, (kv, _): &Prefilled) {
+    let payload = TransportMessage::TensorData {
+        tensor_id: ticket.tag(),
+        shape: vec![kv.len()],
+        data: kv.clone().into(),
+    };
+    peer.send("decode", payload).await.unwrap();
+}
+
+async fn cancel_from_router(router: &MockTransport, id: u64) {
+    let mut payload = 9u64.to_le_bytes().to_vec();
+    payload.extend_from_slice(&id.to_le_bytes());
+    let cancel = TransportMessage::Control {
+        operation: CANCEL_REQUEST.to_owned(),
+        payload: payload.into(),
+    };
+    router.send("decode", cancel).await.unwrap();
+}
+
+/// Whether nothing arrives at `peer` while the decode loop answers a probe of
+/// `other`, so the loop had its turn.
+async fn silent(peer: &MockTransport, other: &MockTransport) -> bool {
+    epoch(other).await;
+    tokio::select! {
+        biased;
+        _ = peer.recv() => false,
+        () = std::future::ready(()) => true,
+    }
+}
+
+/// The active stream gets a token between any two steps of a long import. The
+/// row starts only after the last one, and continues the prompt correctly.
+#[test]
+fn an_active_stream_advances_between_the_import_steps() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let (mut scheduler, progress) = chunked_cycle_llama_scheduler_for_tests(512);
+    let short = prefilled(&mut scheduler);
+    let long = long_prefilled(&mut scheduler);
+    let at_step = Rc::new(RefCell::new(Vec::new()));
+    run(async {
+        let net = Default::default();
+        let router = endpoint(&net, "router").await;
+        let prefill = endpoint(&net, "prefill").await;
+        let mut decode = node(&net, ServingMode::DecodeOnly, "decode").await;
+        decode.native = Some(native(FRAME));
+        let shutdown = RoleShutdown::default();
+        let peers = async {
+            start_stream_within(&prefill, &short, ENDLESS, FRAME).await;
+            let (steps, progress) = (Rc::clone(&at_step), Arc::clone(&progress));
+            let _hook = StepHook::set(move || {
+                let decoded = progress.decode_steps_processed.load(Ordering::Relaxed);
+                steps.borrow_mut().push(decoded);
+            });
+            let epoch = epoch(&prefill).await;
+            ask(&prefill, epoch, 2, &long, true).await;
+            let ticket = granted(&prefill).await;
+            send_kv(&prefill, ticket, &long).await;
+            let mut reply = Vec::new();
+            loop {
+                let (_, frame) = router.recv().await.unwrap();
+                let result = ResultFrame::decode(&control_parts(frame).unwrap().1).unwrap();
+                assert_eq!(result.error, None);
+                if result.request_id == 1 {
+                    continue;
+                }
+                assert_eq!(at_step.borrow().len(), STEPS, "an incomplete row ran");
+                reply.extend(result.token_ids);
+                if result.done {
+                    break;
+                }
+            }
+            // The prompt ends at 299 % 16 = 11 and prefill emitted 12.
+            assert_eq!(reply, [13, 14, 15, 0, 1, 2, 3]);
+            assert!(matches!(
+                next_control(&prefill).await,
+                Control::Status(t, Phase::Imported) if t == ticket
+            ));
+            shutdown.stop.cancel();
+            terminal(&router, 1).await;
+        };
+        let (status, ()) = tokio::join!(
+            decode.run_decode_role_networked(&mut scheduler, &shutdown),
+            peers
+        );
+        status.expect("a requested stop is not an error");
+    });
+    let at_step = at_step.borrow();
+    assert!(at_step.windows(2).all(|w| w[1] == w[0] + 1), "{at_step:?}");
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End {
+    Sender,
+    Router,
+    Expiry,
+    Stop,
+    FullPool,
+    Evaluation,
+    Corrupt,
+}
+
+/// Whatever ends an import halfway, its blocks, its row and its bytes are free
+/// again and the sender hears of it.
+#[test]
+fn an_import_that_ends_halfway_releases_everything() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    // The blocks of a prefill stay in its pool, where an import would reuse them
+    // without a look at the budget.
+    let kv = long_prefilled(&mut cycle_llama_scheduler_for_tests());
+    for end in [
+        End::Sender,
+        End::Router,
+        End::Expiry,
+        End::Stop,
+        End::FullPool,
+        End::Evaluation,
+        End::Corrupt,
+    ] {
+        let mut scheduler = cycle_llama_scheduler_for_tests();
+        // The pool exists from the first sequence on.
+        prefilled(&mut scheduler);
+        let before = live_blocks(&mut scheduler);
+        if end == End::FullPool {
+            let pool = scheduler.pool_for_tests();
+            let mut pool = pool.paged_pool_mut().unwrap();
+            let taken = pool.allocated_block_count();
+            pool.set_block_budget(Some(taken + 3));
+        }
+        let steps = Rc::new(Cell::new(0));
+        run(async {
+            let net = Default::default();
+            let router = endpoint(&net, "router").await;
+            let prefill = endpoint(&net, "prefill").await;
+            let mut decode = node(&net, ServingMode::DecodeOnly, "decode").await;
+            decode.native = Some(native(FRAME));
+            let shutdown = RoleShutdown::default();
+            let midway = Rc::new(Notify::new());
+            let expires = std::time::Instant::now() + Duration::from_secs(3);
+            let hook = {
+                let (steps, midway) = (Rc::clone(&steps), Rc::clone(&midway));
+                StepHook::set(move || {
+                    steps.set(steps.get() + 1);
+                    if steps.get() != 3 {
+                        return;
+                    }
+                    midway.notify_one();
+                    if end == End::Expiry {
+                        let left = expires.saturating_duration_since(std::time::Instant::now());
+                        std::thread::sleep(left + Duration::from_millis(50));
+                    }
+                    if end == End::Evaluation {
+                        // 16 TiB: no backend can allocate it.
+                        let one = mlxcel_core::from_slice_f32(&[1.0], &[1]);
+                        let huge = mlxcel_core::broadcast_to(&one, &[1 << 20, 1 << 22]);
+                        let huge = mlxcel_core::contiguous(&huge, false);
+                        mlxcel_core::utils::schedule_prefill_state(&huge, i32::MAX);
+                    }
+                })
+            };
+            let peers = async {
+                let epoch = epoch(&prefill).await;
+                let ttl = if end == End::Expiry { 2_900 } else { 50_000 };
+                ask_until(&prefill, epoch, 2, &kv, true, ttl).await;
+                let ticket = granted(&prefill).await;
+                if end == End::Corrupt {
+                    let mut kv = kv.clone();
+                    *kv.0.last_mut().unwrap() ^= 1;
+                    send_kv(&prefill, ticket, &kv).await;
+                } else {
+                    send_kv(&prefill, ticket, &kv).await;
+                    midway.notified().await;
+                }
+                match end {
+                    End::Sender => {
+                        let cancel = Control::Cancel(ticket).encode().unwrap();
+                        prefill.send("decode", cancel).await.unwrap();
+                    }
+                    End::Router => cancel_from_router(&router, 2).await,
+                    End::Stop => shutdown.stop.cancel(),
+                    _ => {}
+                }
+                let answer = next_control(&prefill).await;
+                if end == End::Sender {
+                    assert!(matches!(answer, Control::Status(t, Phase::Cancelled) if t == ticket));
+                } else {
+                    assert!(matches!(answer, Control::Reject(2)), "{end:?}: {answer:?}");
+                }
+                drop(hook);
+                if end != End::Stop {
+                    for id in 10..10 + ROWS {
+                        ask(&prefill, epoch, id, &kv, true).await;
+                        granted(&prefill).await;
+                    }
+                    shutdown.stop.cancel();
+                }
+                assert_eq!(router.received_count(), 0);
+            };
+            let (status, ()) = tokio::join!(
+                decode.run_decode_role_networked(&mut scheduler, &shutdown),
+                peers
+            );
+            status.expect("a requested stop is not an error");
+        });
+        match end {
+            End::Corrupt => assert_eq!(steps.get(), 0),
+            _ => assert!((3..STEPS).contains(&steps.get()), "{end:?}: {steps:?}"),
+        }
+        assert_eq!(live_blocks(&mut scheduler), before, "{end:?}");
+        assert!(!scheduler.decode_handoff_step(), "a row was left active");
+    }
+}
+
+/// The payload and the reservation may be repeated while the import runs.
+/// Neither starts another import or ends this one.
+#[test]
+fn repeats_during_an_import_change_nothing() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut scheduler = cycle_llama_scheduler_for_tests();
+    let kv = long_prefilled(&mut scheduler);
+    run(async {
+        let net = Default::default();
+        let router = endpoint(&net, "router").await;
+        let prefill = endpoint(&net, "prefill").await;
+        let mut decode = node(&net, ServingMode::DecodeOnly, "decode").await;
+        decode.native = Some(native(FRAME));
+        let shutdown = RoleShutdown::default();
+        let (_hook, midway) = StepHook::midway();
+        let peers = async {
+            let epoch = epoch(&prefill).await;
+            ask(&prefill, epoch, 2, &kv, true).await;
+            let ticket = granted(&prefill).await;
+            send_kv(&prefill, ticket, &kv).await;
+            midway.notified().await;
+            send_kv(&prefill, ticket, &kv).await;
+            assert!(matches!(
+                next_control(&prefill).await,
+                Control::Status(t, Phase::Imported) if t == ticket
+            ));
+            let finished = terminal(&router, 2).await;
+            assert_eq!((finished.error, finished.generated_tokens), (None, Some(7)));
+            assert!(silent(&prefill, &router).await);
+            shutdown.stop.cancel();
+        };
+        let (status, ()) = tokio::join!(
+            decode.run_decode_role_networked(&mut scheduler, &shutdown),
+            peers
+        );
+        status.expect("a requested stop is not an error");
+    });
+    assert!(!scheduler.decode_handoff_step(), "a row was left active");
+}
+
+/// Grants and active rows share the batch. A reservation beyond it waits, takes
+/// the row of the first stream that ends, and its import succeeds.
+#[test]
+fn a_reservation_waits_for_a_row_and_a_grant_keeps_one() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut scheduler = cycle_llama_scheduler_for_tests();
+    let short = prefilled(&mut scheduler);
+    let kv = long_prefilled(&mut scheduler);
+    run(async {
+        let net = Default::default();
+        let router = endpoint(&net, "router").await;
+        let prefill = endpoint(&net, "prefill").await;
+        let late = endpoint(&net, "late").await;
+        let other = endpoint(&net, "other").await;
+        let mut decode = node(&net, ServingMode::DecodeOnly, "decode").await;
+        decode.native = Some(native(FRAME));
+        let shutdown = RoleShutdown::default();
+        let peers = async {
+            start_stream_within(&prefill, &short, ENDLESS, FRAME).await;
+            let epoch = epoch(&prefill).await;
+            // The stream has one row; these take the others.
+            let mut tickets = Vec::new();
+            for id in 2..=ROWS {
+                ask(&prefill, epoch, id, &kv, true).await;
+                tickets.push(granted(&prefill).await);
+            }
+            ask(&late, epoch, 9, &kv, true).await;
+            assert!(silent(&late, &other).await);
+            // Every grant is honored, though all rows are spoken for.
+            for ticket in tickets {
+                send_kv(&prefill, ticket, &kv).await;
+                assert!(matches!(
+                    next_control(&prefill).await,
+                    Control::Status(t, Phase::Imported) if t == ticket
+                ));
+            }
+            cancel_from_router(&router, 1).await;
+            let ticket = granted(&late).await;
+            send_kv(&late, ticket, &kv).await;
+            assert!(matches!(
+                next_control(&late).await,
+                Control::Status(t, Phase::Imported) if t == ticket
+            ));
+            let finished = terminal(&router, 9).await;
+            assert_eq!((finished.error, finished.generated_tokens), (None, Some(7)));
+            shutdown.stop.cancel();
+        };
+        let (status, ()) = tokio::join!(
+            decode.run_decode_role_networked(&mut scheduler, &shutdown),
+            peers
+        );
+        status.expect("a requested stop is not an error");
+    });
+}
+
+/// A full node refuses after a bounded wait. A current sender turns that into an
+/// error a client understands, and an older one gets the refusal it knows.
+#[test]
+fn a_full_batch_refuses_the_reservation_after_a_bounded_wait() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut scheduler = cycle_llama_scheduler_for_tests();
+    let kv = long_prefilled(&mut scheduler);
+    run_paused(async {
+        let net = Default::default();
+        let _router = endpoint(&net, "router").await;
+        let holder = endpoint(&net, "holder").await;
+        let older = endpoint(&net, "older").await;
+        let prefill = endpoint(&net, "prefill").await;
+        let mut decode = node(&net, ServingMode::DecodeOnly, "decode").await;
+        decode.native = Some(native(FRAME));
+        let shutdown = RoleShutdown::default();
+        let peers = async {
+            let epoch = epoch(&holder).await;
+            for id in 1..=ROWS {
+                ask(&holder, epoch, id, &kv, true).await;
+                granted(&holder).await;
+            }
+            let start = tokio::time::Instant::now();
+            ask(&older, epoch, 8, &kv, false).await;
+            let refused = async {
+                assert!(matches!(next_control(&older).await, Control::Reject(8)));
+                start.elapsed().as_secs()
+            };
+            let meta = metadata(9, 8);
+            let mut inbox = native_handoff::Inbox::new();
+            let transfer = native_handoff::Transfer {
+                request: request(9),
+                layout: LAYOUT,
+                prompt: LONG_PROMPT as u32,
+                metadata: &meta,
+                feedback: kv.1,
+                bytes: kv.0.clone().into(),
+                max_frame: FRAME,
+            }
+            .send(&prefill, "decode", &mut inbox, Policy::Tcp);
+            let (waited, sent) = tokio::join!(refused, transfer);
+            assert!((19..=22).contains(&waited), "{waited} s");
+            let error = format!("{:#}", sent.unwrap_err());
+            assert!(error.contains("no free batch slot within 20 s"), "{error}");
+            assert_eq!(holder.received_count(), 1 + ROWS);
+            shutdown.stop.cancel();
+        };
+        let (status, ()) = tokio::join!(
+            decode.run_decode_role_networked(&mut scheduler, &shutdown),
+            peers
+        );
+        status.expect("a requested stop is not an error");
+    });
+}
+
+/// A stop and a router cancellation refuse a waiting reservation at once.
+#[test]
+fn a_waiting_reservation_hears_a_cancellation_and_a_stop() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut scheduler = cycle_llama_scheduler_for_tests();
+    let kv = long_prefilled(&mut scheduler);
+    run(async {
+        let net = Default::default();
+        let router = endpoint(&net, "router").await;
+        let holder = endpoint(&net, "holder").await;
+        let late = endpoint(&net, "late").await;
+        let mut decode = node(&net, ServingMode::DecodeOnly, "decode").await;
+        decode.native = Some(native(FRAME));
+        let shutdown = RoleShutdown::default();
+        let peers = async {
+            let epoch = epoch(&holder).await;
+            for id in 1..=ROWS {
+                ask(&holder, epoch, id, &kv, true).await;
+                granted(&holder).await;
+            }
+            ask(&late, epoch, 8, &kv, true).await;
+            ask(&late, epoch, 9, &kv, true).await;
+            assert!(silent(&late, &router).await);
+            let start = std::time::Instant::now();
+            cancel_from_router(&router, 8).await;
+            assert!(matches!(next_control(&late).await, Control::Reject(8)));
+            shutdown.stop.cancel();
+            assert!(matches!(next_control(&late).await, Control::Reject(9)));
+            assert!(start.elapsed() < Duration::from_secs(10), "waited it out");
+        };
+        let (status, ()) = tokio::join!(
+            decode.run_decode_role_networked(&mut scheduler, &shutdown),
+            peers
+        );
+        status.expect("a requested stop is not an error");
+    });
+}

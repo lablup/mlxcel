@@ -218,6 +218,19 @@ pub fn ingest_sequence_handoff(
     ingest_sequence_handoff_state(cache_pool, model, state, limits, geometry, block_size)
 }
 
+/// Allocate a pool-backed Fp16 paged sequence of `model`, for a handoff to
+/// restore into.
+pub(crate) fn allocate_handoff_sequence(
+    cache_pool: &mut CachePool,
+    model: &dyn LanguageModel,
+    block_size: usize,
+) -> Result<SequenceId> {
+    let layout = handoff_paged_layout(model.num_layers(), block_size)?;
+    cache_pool
+        .allocate_with_layout(model, Some(layout))
+        .map_err(|e| anyhow!("handoff ingest: allocate decode sequence: {e}"))
+}
+
 /// Decode side, pre-deserialized variant: reconstruct a sequence from an already
 /// parsed [`SerializableCacheState`] (otherwise identical to
 /// [`ingest_sequence_handoff`]).
@@ -234,10 +247,7 @@ pub fn ingest_sequence_handoff_state(
     geometry: &ExpectedBlockGeometry,
     block_size: usize,
 ) -> Result<SequenceId> {
-    let layout = handoff_paged_layout(model.num_layers(), block_size)?;
-    let seq_id = cache_pool
-        .allocate_with_layout(model, Some(layout))
-        .map_err(|e| anyhow!("handoff ingest: allocate decode sequence: {e}"))?;
+    let seq_id = allocate_handoff_sequence(cache_pool, model, block_size)?;
 
     if let Err(e) =
         restore_into_cache_pool_sequence_anchored(state, cache_pool, seq_id, limits, Some(geometry))

@@ -27,12 +27,12 @@ fn make_entry(num_elements: usize) -> SerializableCacheEntry {
     }
     SerializableCacheEntry {
         keys: Some(RawTensorData {
-            data: data.clone(),
+            data: data.clone().into(),
             shape: vec![1, 1, num_elements as i32, 1],
             dtype: 9,
         }),
         values: Some(RawTensorData {
-            data,
+            data: data.into(),
             shape: vec![1, 1, num_elements as i32, 1],
             dtype: 9,
         }),

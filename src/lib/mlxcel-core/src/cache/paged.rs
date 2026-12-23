@@ -1957,6 +1957,21 @@ impl PagedBlockPool {
         }
     }
 
+    /// Evaluate the slabs of `layers` and wait for them, reporting a failure
+    /// instead of aborting.
+    ///
+    /// Used by: the decode role's handoff import
+    /// (`BatchScheduler::step_handoff_import`)
+    pub fn try_eval_layers(&self, layers: std::ops::RangeInclusive<usize>) -> Result<(), String> {
+        let slabs: Vec<&MlxArray> = [&self.pool_k, &self.pool_v]
+            .into_iter()
+            .flat_map(|side| side.get(layers.clone()).unwrap_or_default())
+            .flatten()
+            .filter_map(|slab| slab.as_ref())
+            .collect();
+        crate::try_eval_all(&slabs).map_err(|e| e.what().to_string())
+    }
+
     /// [`Self::write_prefill`]'s multi-block span written as runs: blocks
     /// whose rows follow each other in one slab form one contiguous range of
     /// the slab's token-row view (`[slab_blocks * block_size, Hkv, D]`), and

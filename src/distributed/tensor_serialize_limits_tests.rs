@@ -142,7 +142,7 @@ fn float16_scalar_round_trips_and_empty_scalar_is_rejected() {
     assert!(tensor.shape.is_empty());
     assert_eq!(tensor.data, bits);
     let arr = reconstruct_mlx_array(&RawTensorData {
-        data: tensor.data,
+        data: tensor.data.into(),
         shape: Vec::new(),
         dtype: mlxcel_core::dtype::FLOAT16,
     })

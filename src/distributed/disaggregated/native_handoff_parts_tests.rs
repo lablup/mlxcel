@@ -90,6 +90,7 @@ fn grant(leases: &mut Reservations, id: u64, now: Instant) -> anyhow::Result<Gra
         payload_digest: *blake3::hash(&data).as_bytes(),
         metadata_digest: *blake3::hash(&header).as_bytes(),
         expires_ms: 1_000 + TTL.as_millis() as u64,
+        explain: true,
     };
     let Control::Status(ticket, Phase::Reserved) = leases.prepare("p", offer, 1_000, now)? else {
         anyhow::bail!("not reserved")
@@ -441,16 +442,16 @@ fn an_offer_uses_the_limit_of_its_own_transfer_mode() {
     // An older sender asks with a plain probe and gets the one-frame limit.
     assert!(matches!(
         leases.control("p", Control::Probe(1)),
-        Ok(Control::Capabilities(1, 2, _, 8))
+        Ok(Some(Control::Capabilities(1, 2, _, 8)))
     ));
     let probe = |size| Control::BulkProbe(1, Profile::Host, size, true);
     assert!(matches!(
         leases.control("p", probe(9)),
-        Ok(Control::PartsCapabilities(1, 2, _, 24, 12))
+        Ok(Some(Control::PartsCapabilities(1, 2, _, 24, 12)))
     ));
     assert!(matches!(
         leases.control("p", probe(8)),
-        Ok(Control::Capabilities(1, 2, _, 8))
+        Ok(Some(Control::Capabilities(1, 2, _, 8)))
     ));
 }
 

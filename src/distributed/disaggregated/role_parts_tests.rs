@@ -41,9 +41,9 @@ const LAYOUT: [u8; 32] = [7; 32];
 /// A frame cap the tiny model's KV exceeds several times over.
 const SMALL_FRAME: usize = 512;
 
-type Prefilled = (Vec<u8>, Option<AcceptedFeedback>);
+pub(super) type Prefilled = (Vec<u8>, Option<AcceptedFeedback>);
 
-fn native(max_frame: usize) -> native_handoff::Endpoint {
+pub(super) fn native(max_frame: usize) -> native_handoff::Endpoint {
     native_handoff::Endpoint {
         layout: LAYOUT,
         max_frame,
@@ -52,7 +52,7 @@ fn native(max_frame: usize) -> native_handoff::Endpoint {
     }
 }
 
-fn request(id: u64) -> native_handoff::Request {
+pub(super) fn request(id: u64) -> native_handoff::Request {
     native_handoff::Request {
         router_epoch: 9,
         id,
@@ -66,7 +66,17 @@ fn split(kv: &[u8], ticket: super::Ticket) -> Vec<TransportMessage> {
 }
 
 /// Hand off `kv` as request 1 with an endless budget, so it stays active.
-async fn start_stream(peer: &MockTransport, (kv, feedback): &Prefilled, max_tokens: u64) {
+async fn start_stream(peer: &MockTransport, kv: &Prefilled, max_tokens: u64) {
+    start_stream_within(peer, kv, max_tokens, SMALL_FRAME).await;
+}
+
+/// [`start_stream`] to a decode node with another frame cap.
+pub(super) async fn start_stream_within(
+    peer: &MockTransport,
+    (kv, feedback): &Prefilled,
+    max_tokens: u64,
+    max_frame: usize,
+) {
     native_handoff::Transfer {
         request: request(1),
         layout: LAYOUT,
@@ -74,7 +84,7 @@ async fn start_stream(peer: &MockTransport, (kv, feedback): &Prefilled, max_toke
         metadata: &metadata(1, max_tokens),
         feedback: *feedback,
         bytes: kv.clone().into(),
-        max_frame: SMALL_FRAME,
+        max_frame,
     }
     .send(
         peer,
@@ -114,7 +124,7 @@ async fn reserve_parts(peer: &MockTransport, (kv, feedback): &Prefilled) -> supe
 }
 
 /// The next handoff control, past any result frame.
-async fn control_among_results(peer: &MockTransport) -> Control {
+pub(super) async fn control_among_results(peer: &MockTransport) -> Control {
     loop {
         if let Ok(control) = Control::decode(peer.recv().await.unwrap().1) {
             return control;
@@ -221,7 +231,7 @@ fn a_decode_node_serves_on_after_a_refused_part() {
 
 /// Drive a decode node beside `peers` on a paused clock, which jumps to the
 /// next timer whenever every task waits.
-fn run_paused(test: impl Future<Output = ()>) {
+pub(super) fn run_paused(test: impl Future<Output = ()>) {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .start_paused(true)
@@ -389,44 +399,6 @@ fn a_failed_handoff_does_not_name_the_decode_address() {
             status.expect("a requested stop is not an error");
         });
     }
-}
-
-/// The payload is freed before the restore allocates anything.
-#[test]
-fn a_restore_frees_the_payload_first() {
-    struct Payload(Vec<u8>, std::rc::Rc<std::cell::Cell<Option<u64>>>);
-    impl AsRef<[u8]> for Payload {
-        fn as_ref(&self) -> &[u8] {
-            &self.0
-        }
-    }
-    impl Drop for Payload {
-        fn drop(&mut self) {
-            self.1.set(Some(mlxcel_core::memory::peak_memory()));
-        }
-    }
-    let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    let mut scheduler = cycle_llama_scheduler_for_tests();
-    let (kv, feedback) = prefilled(&mut scheduler);
-    scheduler.ensure_handoff_geometry().unwrap();
-    mlxcel_core::memory::reset_peak_memory();
-    let before = mlxcel_core::memory::peak_memory();
-    let at_drop = std::rc::Rc::default();
-    let (tx, _rx) = std::sync::mpsc::channel();
-    let id = scheduler
-        .ingest_bound_handoff(
-            Payload(kv, std::rc::Rc::clone(&at_drop)),
-            8,
-            mlxcel_core::generate::SamplingConfig::greedy(),
-            -1,
-            false,
-            tx,
-            Some((4, feedback)),
-        )
-        .unwrap();
-    assert_eq!(at_drop.get(), Some(before));
-    assert!(mlxcel_core::memory::peak_memory() > before);
-    scheduler.cancel_handoff(id);
 }
 
 /// A stop in the middle of a transfer rejects it at once. An active stream

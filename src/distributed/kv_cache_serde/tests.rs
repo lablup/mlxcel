@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use bytes::Bytes;
 use mlxcel_core as ffi;
 
 // ---------------------------------------------------------------------------
@@ -54,7 +55,7 @@ fn cache_type_invalid_discriminant() {
 #[test]
 fn raw_tensor_data_serde_round_trip() {
     let tensor = RawTensorData {
-        data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        data: vec![1, 2, 3, 4, 5, 6, 7, 8].into(),
         shape: vec![1, 1, 2, 1],
         dtype: mlxcel_core::dtype::FLOAT32,
     };
@@ -142,7 +143,7 @@ fn reconstruct_mlx_array_round_trips_16bit_floats() {
         ffi::eval(&orig);
         // Build the RawTensorData exactly as the serialize path does.
         let raw = RawTensorData {
-            data: ffi::array_to_raw_bytes(&orig),
+            data: ffi::array_to_raw_bytes(&orig).into(),
             shape: ffi::array_shape(&orig),
             dtype: ffi::array_dtype(&orig),
         };
@@ -154,6 +155,16 @@ fn reconstruct_mlx_array_round_trips_16bit_floats() {
             raw.data,
             "reconstruct_mlx_array must reproduce the exact 16-bit bytes (dtype {dt})"
         );
+        // A view of a received frame starts at any address, odd ones included.
+        let frame: Bytes = [&[0, 0], &*raw.data].concat().into();
+        for start in 1..=2 {
+            let view = RawTensorData {
+                data: frame.slice(start..start + raw.data.len()),
+                ..raw.clone()
+            };
+            let recon = reconstruct_mlx_array(&view).unwrap();
+            assert_eq!(ffi::array_to_raw_bytes(&recon), view.data, "start {start}");
+        }
     }
 }
 
@@ -306,7 +317,8 @@ fn multi_layer_state_round_trip() {
     assert_eq!(recovered.sequence_id, 7);
 
     let limits = CacheIngestLimits::default();
-    let strict = |frame: &[u8]| deserialize::decode_cache_frame(frame, &limits, true);
+    let strict =
+        |frame: &[u8]| deserialize::decode_cache_frame(&frame.to_vec().into(), &limits, true);
     strict(&bytes).unwrap();
     // A version 3 frame ends with its tensors, so no reader takes a cut one.
     let mut partial = bytes.clone();
@@ -592,7 +604,7 @@ fn rotating_cache_extract_round_trip() {
 #[test]
 fn validate_raw_tensor_valid_float32() {
     let tensor = RawTensorData {
-        data: vec![0u8; 4 * 2 * 3], // 6 f32 elements
+        data: vec![0u8; 4 * 2 * 3].into(), // 6 f32 elements
         shape: vec![2, 3],
         dtype: mlxcel_core::dtype::FLOAT32,
     };
@@ -602,7 +614,7 @@ fn validate_raw_tensor_valid_float32() {
 #[test]
 fn validate_raw_tensor_size_mismatch() {
     let tensor = RawTensorData {
-        data: vec![0u8; 10], // wrong size for 2x3 f32
+        data: vec![0u8; 10].into(), // wrong size for 2x3 f32
         shape: vec![2, 3],
         dtype: mlxcel_core::dtype::FLOAT32,
     };
@@ -613,7 +625,7 @@ fn validate_raw_tensor_size_mismatch() {
 #[test]
 fn validate_raw_tensor_negative_shape() {
     let tensor = RawTensorData {
-        data: vec![],
+        data: vec![].into(),
         shape: vec![2, -1],
         dtype: mlxcel_core::dtype::FLOAT32,
     };
@@ -628,7 +640,7 @@ fn validate_raw_tensor_negative_shape() {
 fn validate_raw_tensor_rejects_float64_and_complex64() {
     for code in [mlxcel_core::dtype::FLOAT64, mlxcel_core::dtype::COMPLEX64] {
         let tensor = RawTensorData {
-            data: vec![0u8; 8 * 2 * 3],
+            data: vec![0u8; 8 * 2 * 3].into(),
             shape: vec![2, 3],
             dtype: code,
         };
@@ -651,7 +663,7 @@ fn reconstruct_mlx_array_round_trips_16bit_integers() {
         let arr = ffi::astype(&values, code);
         ffi::eval(&arr);
         let tensor = RawTensorData {
-            data: ffi::array_to_raw_bytes(&arr),
+            data: ffi::array_to_raw_bytes(&arr).into(),
             shape: ffi::array_shape(&arr),
             dtype: code,
         };
@@ -670,7 +682,7 @@ fn reconstruct_mlx_array_round_trips_16bit_integers() {
 fn validate_raw_tensor_scalar() {
     // Scalar tensor: shape=[], 1 element of f32 = 4 bytes
     let tensor = RawTensorData {
-        data: vec![0u8; 4],
+        data: vec![0u8; 4].into(),
         shape: vec![],
         dtype: mlxcel_core::dtype::FLOAT32,
     };
@@ -891,7 +903,7 @@ fn harden_slab() -> RawTensorData {
     let elements = HARDEN_BS * HARDEN_H as usize * HARDEN_D as usize;
     let bytes = elements * types::mlx_dtype_element_size(dt).unwrap();
     RawTensorData {
-        data: vec![0u8; bytes],
+        data: vec![0u8; bytes].into(),
         shape: vec![HARDEN_BS as i32, HARDEN_H, HARDEN_D],
         dtype: dt,
     }
@@ -1081,6 +1093,23 @@ fn validate_paged_payload_rejects_cross_layer_block() {
     assert!(err.contains("declare layer"), "{err}");
 }
 
+/// Each reference and each content takes a pool block of its own, so a repeat
+/// would leave one that no table owns.
+#[test]
+fn validate_paged_payload_rejects_a_repeated_block() {
+    let limits = CacheIngestLimits::default();
+    let mut payload = coherent_paged_payload();
+    payload.paged_blocks.push(harden_block(10, 0));
+    let error = validate_paged_payload(&payload, &limits, None).unwrap_err();
+    assert!(error.to_string().contains("supplied twice"), "{error}");
+
+    let mut payload = coherent_paged_payload();
+    payload.paged_state.as_mut().unwrap().layers[0].block_ids = vec![10, 10];
+    payload.paged_blocks.remove(1);
+    let error = validate_paged_payload(&payload, &limits, None).unwrap_err();
+    assert!(error.to_string().contains("referenced twice"), "{error}");
+}
+
 #[test]
 fn validate_paged_payload_rejects_orphan_contents() {
     let mut payload = coherent_paged_payload();
@@ -1194,6 +1223,13 @@ fn version_3_frame_carries_tensor_bytes_outside_the_metadata() {
         assert_eq!((&sent.shape, sent.dtype), (&received.shape, received.dtype));
     }
 
+    // Reading a frame does not copy its KV.
+    let frame = Bytes::from(bytes.clone());
+    let limits = CacheIngestLimits::default();
+    let shared = deserialize::decode_cache_frame(&frame, &limits, false).unwrap();
+    let range = frame.as_ptr_range();
+    assert!(shared.tensors().all(|t| range.contains(&t.data.as_ptr())));
+
     // A frame cut inside its tensors, or with bytes after them, is refused.
     let cut = deserialize_cache_state(&bytes[..bytes.len() - 1]).unwrap_err();
     assert!(cut.to_string().contains("too short"), "{cut}");
@@ -1279,7 +1315,8 @@ fn metadata_is_bounded_before_it_is_parsed() {
         ..CacheIngestLimits::default()
     };
     let refusal = |frame: &[u8], ticketed| {
-        let error = deserialize::decode_cache_frame(frame, &limits, ticketed).unwrap_err();
+        let error =
+            deserialize::decode_cache_frame(&frame.to_vec().into(), &limits, ticketed).unwrap_err();
         format!("{error:#}")
     };
     let invalid = [b'?'; 65];
@@ -1334,10 +1371,12 @@ fn a_pool_sequence_of_several_batches_keeps_every_block() {
             let mut block = harden_block(id, layer);
             // Finite f16 values that differ in every block, K and V.
             for (slab, sign) in [(&mut block.keys, 0x00), (&mut block.values, 0x80)] {
-                for (i, value) in slab.data.chunks_exact_mut(2).enumerate() {
+                let mut data = slab.data.to_vec();
+                for (i, value) in data.chunks_exact_mut(2).enumerate() {
                     value[0] = (id % 1000) as u8;
                     value[1] = sign | (layer as u8) << 5 | (i % 32) as u8;
                 }
+                slab.data = data.into();
             }
             payload.paged_blocks.push(block);
         }

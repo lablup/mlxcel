@@ -95,6 +95,7 @@ fn offer(id: u64) -> Offer {
         payload_digest: [4; 32],
         metadata_digest: [6; 32],
         expires_ms: 1100,
+        explain: false,
     }
 }
 
@@ -772,7 +773,7 @@ fn nixl_negotiation_never_downgrades_required_peers() {
     r.policy = Policy::Required;
     assert!(matches!(
         r.control(local, Control::Probe(1)),
-        Ok(Control::Reject(1))
+        Ok(Some(Control::Reject(1)))
     ));
     assert!(matches!(
         r.handle(local, probe(nixl::LIMIT, true)),
@@ -934,4 +935,114 @@ async fn draining_reader_still_counts_against_tcp_admission() {
         assert!(r.completion().await.2.is_err());
         assert!(r.prepare(peer, tcp, 32000, later).is_ok());
     }
+}
+
+fn ask(leases: &mut Reservations, id: u64, peer: &str) -> Option<Control> {
+    let (mut offer, mut meta, _) = prepared();
+    offer.request.id = id;
+    meta.request_id = id;
+    offer.attempt = id.into();
+    let metadata = serde_json::to_string(&meta).unwrap();
+    offer.request.tenant = *blake3::hash(meta.reply_to.as_bytes()).as_bytes();
+    offer.metadata_digest = *blake3::hash(metadata.as_bytes()).as_bytes();
+    offer.expires_ms = wall_ms().unwrap() + 30_000;
+    offer.explain = true;
+    leases
+        .control(peer, Control::Reserve(offer, metadata))
+        .unwrap()
+}
+
+fn grants(answers: Vec<(String, Control)>) -> Vec<u128> {
+    let grants = answers.into_iter().map(|(_, answer)| match answer {
+        Control::Status(ticket, Phase::Reserved) => ticket.attempt,
+        other => panic!("{other:?}"),
+    });
+    grants.collect()
+}
+
+/// Reservations beyond the free rows wait in arrival order without a share of
+/// the byte budget, and nobody overtakes them.
+#[test]
+fn waiting_reservations_are_granted_in_order_and_hold_no_budget() {
+    // Room for two payloads of eight bytes.
+    let mut leases = Reservations::new(2, [3; 32], 8, 8, 16);
+    leases.set_free_rows(1);
+    assert!(matches!(
+        ask(&mut leases, 1, "p"),
+        Some(Control::Status(_, Phase::Reserved))
+    ));
+    for id in 2..=5 {
+        assert!(ask(&mut leases, id, "p").is_none());
+    }
+    // A repeat keeps its place, and another peer cannot take the request over.
+    assert!(ask(&mut leases, 3, "p").is_none());
+    assert!(matches!(ask(&mut leases, 3, "q"), Some(Control::Reject(3))));
+    let now = Instant::now();
+    assert!(leases.serve_waiting(now).unwrap().is_empty());
+    leases.set_free_rows(2);
+    assert_eq!(grants(leases.serve_waiting(now).unwrap()), [2]);
+    // Rows are free, but two grants hold all the bytes.
+    leases.set_free_rows(8);
+    assert!(leases.serve_waiting(now).unwrap().is_empty());
+    let granted = leases.entries.values().find(|e| e.offer.request.id == 1);
+    let ticket = granted.unwrap().ticket;
+    leases.control("p", Control::Cancel(ticket)).unwrap();
+    // The new one gets behind those that wait, though it would fit.
+    assert!(ask(&mut leases, 6, "p").is_none());
+    assert_eq!(grants(leases.serve_waiting(now).unwrap()), [3]);
+    let refused: Vec<_> = leases.cancel_reserved().into_iter().map(|r| r.1).collect();
+    assert_eq!(refused.len(), 5);
+    assert!((2..=6).all(|attempt| refused.contains(&attempt)));
+    assert!(leases.waiting.is_empty());
+}
+
+/// The wait is bounded in count, in time and by the offer's own expiry, and a
+/// router cancellation ends it.
+#[test]
+fn waiting_for_a_row_is_bounded() {
+    let mut leases = Reservations::new(2, [3; 32], 256, 256, 1 << 20);
+    leases.set_free_rows(0);
+    for id in 1..=MAX_WAITING as u64 {
+        assert!(ask(&mut leases, id, "p").is_none());
+    }
+    assert!(matches!(
+        ask(&mut leases, 100, "p"),
+        Some(Control::NoSlot(100, 0))
+    ));
+    let mut cancel = 10u64.to_le_bytes().to_vec();
+    cancel.extend_from_slice(&1u64.to_le_bytes());
+    assert!(leases.cancel_router("router", &cancel).unwrap().is_none());
+    let now = Instant::now();
+    assert_eq!(leases.take_refused(), [("p".to_owned(), 1)]);
+    assert_eq!(leases.waiting.len(), MAX_WAITING - 1);
+    for _ in 0..MAX_ROW_WAIT_SWEEPS {
+        leases.sweep(now);
+    }
+    assert!(leases.serve_waiting(now).unwrap().is_empty());
+    leases.sweep(now);
+    let answers = leases.serve_waiting(now).unwrap();
+    assert_eq!(answers.len(), MAX_WAITING - 1);
+    assert!(
+        answers
+            .iter()
+            .all(|(_, a)| matches!(a, Control::NoSlot(_, MAX_ROW_WAIT_SWEEPS)))
+    );
+
+    assert!(ask(&mut leases, 200, "p").is_none());
+    leases.expire(now + Duration::from_secs(70));
+    assert_eq!(leases.take_refused(), [("p".to_owned(), 200)]);
+    assert!(leases.waiting.is_empty());
+}
+
+/// An older node knows neither the new field nor the new answer. It never sees
+/// the answer, and its own offers have no field.
+#[test]
+fn offers_and_refusals_stay_readable_across_versions() {
+    let mut offer = offer(1);
+    let old = serde_json::to_value(&offer).unwrap();
+    assert!(old.get("explain").is_none());
+    assert!(!serde_json::from_value::<Offer>(old).unwrap().explain);
+    assert!(matches!(no_slot(&offer, 20), Control::Reject(1)));
+    offer.explain = true;
+    assert!(matches!(no_slot(&offer, 20), Control::NoSlot(1, 20)));
 }
