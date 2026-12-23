@@ -54,8 +54,9 @@ impl GenerationInput {
 /// Generate a full answer, cancelling the generation when this future is
 /// dropped before it is ready.
 ///
-/// `slot` is shared with the generating thread: after a cancel it is released
-/// when the generation stops, not when the client leaves.
+/// `slot` is shared with the waiting thread. After a cancel it is released when
+/// that thread sees the token, which it polls every 100 ms; the worker itself
+/// stops at its next check.
 ///
 /// Used by: the non-streaming chat, completion, native completion, Responses
 /// and Messages routes, and the compaction summary.

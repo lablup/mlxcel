@@ -379,7 +379,7 @@ pub struct SequenceInfo {
     pub response_tx: mpsc::Sender<GenerateEvent>,
 
     // -- Cancellation --
-    /// Shared flag set to `true` by the SSE sender when the client disconnects.
+    /// Shared flag the request side sets when the client disconnects.
     /// The `BatchScheduler` checks this flag in `finalize_completed()` and
     /// transitions the sequence to `Finished(Cancelled)`.
     pub cancelled: Arc<AtomicBool>,

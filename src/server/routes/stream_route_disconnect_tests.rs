@@ -112,15 +112,22 @@ async fn a_dropped_stream_cancels_its_generation_with_no_send_in_flight() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dropped_handler_cancels_its_non_streaming_generation() {
     for (path, body) in routes(false) {
-        let (app, handle, _options) = scripted_app(ServerConfig::default());
+        let (app, handle, _options, state) = scripted_app_with_state(ServerConfig::default());
+        let slots = state.slots.clone();
         let request = tokio::spawn(app.oneshot(post(path, &body, None)));
         let flag = dispatched(&handle, 0).await;
         handle.token("alpha");
         assert!(!flag.load(Ordering::Acquire), "{path}");
         request.abort();
         assert_cancelled(path, &flag).await;
-        handle.finish();
         assert!(request.await.expect_err("aborted").is_cancelled(), "{path}");
+        // The generating thread sees the token by itself and gives the slot
+        // back, though the worker has not answered yet.
+        wait_until("the slot is released", || {
+            slots.idle_count() == slots.total()
+        })
+        .await;
+        handle.finish();
     }
 }
 

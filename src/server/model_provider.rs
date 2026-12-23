@@ -105,7 +105,7 @@ pub(crate) enum ModelRequest {
         /// drop this as soon as the request is dequeued.
         queue_reservation: Option<SingleStreamQueueReservation>,
         response_tx: mpsc::Sender<GenerateEvent>,
-        /// Cancellation flag set by the SSE sender when the client disconnects.
+        /// Cancellation flag the request side sets when the client disconnects.
         /// The `BatchScheduler` polls this to abort orphaned sequences.
         cancelled: Arc<AtomicBool>,
     },
@@ -760,8 +760,7 @@ pub struct GenerationResult {
     /// string, a length bound, the repetition guard) rather than being cut
     /// short by its cancellation token. The token can be set after that end,
     /// while the last tokens are still being delivered, so it alone cannot
-    /// tell the two apart (#4307). `false` from a producer that does not
-    /// report it.
+    /// tell the two apart (#4307).
     pub ran_to_end: bool,
     /// Why generation ended, distinguishing a string stop-sequence match from
     /// an EOS token and from the length limit (issue #1466). `finish_reason`

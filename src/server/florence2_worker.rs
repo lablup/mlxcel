@@ -247,6 +247,7 @@ pub(crate) fn florence2_generation_result(
     generated_tokens: usize,
     max_new_tokens: usize,
     elapsed_ms: u64,
+    ran_to_end: bool,
     structured: serde_json::Value,
 ) -> GenerationResult {
     let finish_reason = florence2_finish_reason(generated_tokens, max_new_tokens);
@@ -261,7 +262,7 @@ pub(crate) fn florence2_generation_result(
         // No isolated decode window to count tokens in.
         decode_window_tokens: None,
         finish_reason: finish_reason.to_string(),
-        ran_to_end: false,
+        ran_to_end,
         // Florence-2 has no string stop sequences: the task decode is
         // model-owned and ends on EOS or the token budget (issue #1466).
         stop_kind: if finish_reason == "length" {
@@ -430,6 +431,8 @@ fn handle_florence2_request(
             return;
         }
     };
+    // The decode polls the flag, so a clear one here means it was not cut short.
+    let ran_to_end = !cancelled.load(Ordering::Relaxed);
     let elapsed_ms = start.elapsed().as_millis() as u64;
 
     let rendered = render_task_result(&run.output.result, &run.output.raw_text);
@@ -460,6 +463,7 @@ fn handle_florence2_request(
         run.generated_tokens,
         max_new_tokens,
         elapsed_ms,
+        ran_to_end,
         structured,
     )));
 
