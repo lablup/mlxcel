@@ -1,6 +1,9 @@
-# Nemotron VoiceChat의 top-p 샘플링
+# 기술 보고서: PR #3635 - Nemotron VoiceChat의 top-p 샘플링
 
-[PR #3635](https://github.com/lablup/mlxcel/pull/3635) · 2026-12-01
+**작성일**: 2026-12-01
+**상태**: 완료
+**언어**: Rust
+**위험도**: 낮음
 
 ## 요약
 

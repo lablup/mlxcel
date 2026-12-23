@@ -1,7 +1,9 @@
-# PR #3247: Typed decision-model API (/v1/decisions, --decision-model, mlxcel decide)
+# Technical Report: PR #3247 - Typed decision-model API (/v1/decisions, --decision-model, mlxcel decide)
 
 **Date**: 2026-11-23
 **Status**: Draft PR, not merged (closes #2343, part of #2375); verified with unit tests and on an M3 Ultra without a real decision checkpoint
+**Languages**: Rust, Python
+**Risk Level**: Low
 
 ## Executive Summary
 

@@ -1,13 +1,9 @@
 # Technical Report: PR #1540 - Inkling native MTP
 
 **Date**: 2026-08-31
-
 **Author**: mlxcel maintainers
-
 **Status**: Implementation and deterministic validation completed; real-checkpoint validation remains deferred
-
 **Languages**: Rust, Markdown
-
 **Risk Level**: High
 
 ---

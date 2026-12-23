@@ -48,6 +48,13 @@ fn scheduler(
     model: crate::models::Qwen35Model,
     dispatch: Option<crate::server::SpeculativeDispatch>,
 ) -> BatchScheduler {
+    scheduler_over(LoadedModel::Qwen35(model), dispatch)
+}
+
+pub(super) fn scheduler_over(
+    model: LoadedModel,
+    dispatch: Option<crate::server::SpeculativeDispatch>,
+) -> BatchScheduler {
     let max_batch_prefill = ServerConfig::default().max_batch_prefill;
     assert!(
         max_batch_prefill > 1,
@@ -55,7 +62,7 @@ fn scheduler(
     );
     let (_tx, rx) = mpsc::channel();
     let mut sched = BatchScheduler::with_config(
-        LoadedModel::Qwen35(model),
+        model,
         MlxcelTokenizer::stub(),
         Vec::new(),
         rx,
@@ -85,6 +92,15 @@ fn enqueue_with(
     prompt: &[i32],
     sampling: SamplingConfig,
 ) -> mpsc::Receiver<GenerateEvent> {
+    enqueue_for(sched, prompt, sampling, 4)
+}
+
+pub(super) fn enqueue_for(
+    sched: &mut BatchScheduler,
+    prompt: &[i32],
+    sampling: SamplingConfig,
+    max_tokens: usize,
+) -> mpsc::Receiver<GenerateEvent> {
     let options = ServerGenerateOptions {
         diffusion: Default::default(),
         n_indent: 0,
@@ -95,7 +111,7 @@ fn enqueue_with(
         logit_bias: Vec::new(),
         logit_bias_texts: Vec::new(),
         post_sampling_probs: false,
-        max_tokens: 4,
+        max_tokens,
         sampling,
         stop_sequences: None,
         ignore_eos: false,
@@ -273,4 +289,328 @@ fn queued_dflash_requests_keep_batched_prefill_while_classic_rows_decode() {
     for rx in rows.iter().chain(std::iter::once(&classic)) {
         assert!(!matches!(rx.try_recv(), Ok(GenerateEvent::Error(_))));
     }
+}
+
+/// Two queued requests with different prompt lengths and token budgets.
+fn prefill_two_mixed(sched: &mut BatchScheduler) -> [mpsc::Receiver<GenerateEvent>; 2] {
+    let first = enqueue_for(sched, &[1, 2, 3], SamplingConfig::greedy(), 4);
+    let second = enqueue_for(sched, &[3, 2, 1, 2, 3], SamplingConfig::greedy(), 7);
+    let BatchSchedulerAction::Prefill(id) = sched.decide_action() else {
+        panic!("two queued requests must schedule a prefill");
+    };
+    sched.execute_prefill_action(id);
+    [first, second]
+}
+
+/// Issue #4260 item 2: Muse Glimmer rows keep their own caches and budgets, so
+/// requests that differ in both share one window. Both reach the window's
+/// drafter load in one tick.
+#[test]
+fn mixed_length_glimmer_requests_share_one_window() {
+    let _runtime = crate::initialize_runtime();
+    let block_size = 7;
+    let model = super::scheduler_muse_glimmer_support::tiny_muse_model();
+    model.text.seed_window_verdicts(4, block_size);
+    let mut sched = scheduler_over(
+        LoadedModel::MuseGlimmerVLM(model),
+        Some(missing_drafter_dflash_dispatch(block_size as u32)),
+    );
+    let rows = prefill_two_mixed(&mut sched);
+    assert!(sched.active_batch.is_empty());
+    assert!(
+        sched.prefill_queue.is_empty(),
+        "both rows must ride one window, not a B = 1 burst for the head"
+    );
+    for rx in &rows {
+        let error = receive_error(rx);
+        assert!(error.contains("Drafter load failed"), "{error}");
+    }
+}
+
+/// The head of a row window waits for every prompt that joins it, so a long
+/// prompt behind a short one waits for the next burst; a head that is as long
+/// itself takes it.
+#[test]
+fn a_long_prompt_does_not_join_a_short_requests_window() {
+    let _runtime = crate::initialize_runtime();
+    let block_size = 7;
+    let long = vec![1; 4097];
+    for (head, left_queued) in [(vec![1, 2, 3], true), (vec![2; 4097], false)] {
+        let model = super::scheduler_muse_glimmer_support::tiny_muse_model();
+        model.text.seed_window_verdicts(4, block_size);
+        let mut sched = scheduler_over(
+            LoadedModel::MuseGlimmerVLM(model),
+            Some(missing_drafter_dflash_dispatch(block_size as u32)),
+        );
+        let first = enqueue_for(&mut sched, &head, SamplingConfig::greedy(), 4);
+        let _second = enqueue_for(&mut sched, &long, SamplingConfig::greedy(), 4);
+        let _third = enqueue_for(&mut sched, &[3, 2], SamplingConfig::greedy(), 4);
+        let BatchSchedulerAction::Prefill(id) = sched.decide_action() else {
+            panic!("queued requests must schedule a prefill");
+        };
+        sched.execute_prefill_action(id);
+        assert!(receive_error(&first).contains("Drafter load failed"));
+        // The short request behind the long one does not jump ahead of it.
+        let queued: Vec<usize> = sched
+            .prefill_queue
+            .iter()
+            .map(|seq| seq.prompt_tokens.len())
+            .collect();
+        let expected = if left_queued { vec![4097, 2] } else { vec![] };
+        assert_eq!(queued, expected, "{}", head.len());
+    }
+}
+
+/// A window with a resident drafter answers each request with its own budget,
+/// and a request cancelled before its prefill ends without an error.
+#[test]
+fn a_glimmer_window_answers_each_row_and_drops_a_cancelled_one() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _runtime = crate::initialize_runtime();
+    let block_size = 7;
+    let model = super::scheduler_muse_glimmer_support::tiny_muse_model();
+    model.text.seed_window_verdicts(4, block_size);
+    let mut sched = scheduler_over(
+        LoadedModel::MuseGlimmerVLM(model),
+        Some(missing_drafter_dflash_dispatch(block_size as u32)),
+    );
+    sched.speculative_drafter_slot.restore_unused(Box::new(
+        crate::models::muse_glimmer::drafter_backoff_tests::ScriptedDrafter {
+            propose: Box::new(|_, _| 0),
+            cost: Duration::ZERO,
+            window: None,
+            seen: Default::default(),
+        },
+    ));
+    let answered = [
+        (
+            enqueue_for(&mut sched, &[1, 2, 3], SamplingConfig::greedy(), 4),
+            4,
+        ),
+        (
+            enqueue_for(&mut sched, &[3, 2, 1, 2, 3], SamplingConfig::greedy(), 7),
+            7,
+        ),
+    ];
+    let cancelled = enqueue_for(&mut sched, &[2, 2], SamplingConfig::greedy(), 5);
+    sched
+        .prefill_queue
+        .iter()
+        .nth(2)
+        .expect("three queued")
+        .cancelled
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let BatchSchedulerAction::Prefill(id) = sched.decide_action() else {
+        panic!("queued requests must schedule a prefill");
+    };
+    sched.execute_prefill_action(id);
+    assert!(sched.prefill_queue.is_empty(), "all three rode one window");
+    for (rx, budget) in answered {
+        let done = loop {
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(GenerateEvent::Done(result)) => break result,
+                Ok(GenerateEvent::Error(error)) => panic!("window failed: {error}"),
+                Ok(_) => {}
+                Err(err) => panic!("the window did not answer the row: {err}"),
+            }
+        };
+        assert_eq!(done.completion_tokens, budget);
+    }
+    assert!(
+        !cancelled
+            .try_iter()
+            .any(|event| matches!(event, GenerateEvent::Error(_) | GenerateEvent::Done(_))),
+        "a cancelled row is dropped quietly"
+    );
+}
+
+/// Issue #4308: what a Muse Glimmer request forwards behind a drafter is the
+/// scheduler's own classic plan for it, chunk size and history-boundary split
+/// included, as a B = 1 burst and as each row of a window.
+#[test]
+fn glimmer_bursts_forward_each_requests_classic_plan() {
+    use super::scheduler_model_owned_cache_tests::{cache_ctx, prompt, test_store};
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _runtime = crate::initialize_runtime();
+    let block_size = 7;
+    // (prompt length, history boundary): the rows of a window split differently.
+    let requests = [(23, None), (40, Some(36)), (25, Some(12))];
+    for served in [&requests[1..2], &requests[..]] {
+        let model = super::scheduler_muse_glimmer_support::tiny_muse_model();
+        model.text.seed_window_verdicts(4, block_size);
+        let mut sched = scheduler_over(
+            LoadedModel::MuseGlimmerVLM(model),
+            Some(missing_drafter_dflash_dispatch(block_size as u32)),
+        )
+        .with_prefill_chunk_policy(mlxcel_core::prefill_plan::PrefillChunkPolicy::resolve(
+            Some(10),
+        ))
+        .with_prompt_cache(Some(test_store()));
+        sched.speculative_drafter_slot.restore_unused(Box::new(
+            crate::models::muse_glimmer::drafter_backoff_tests::ScriptedDrafter {
+                propose: Box::new(|_, _| 0),
+                cost: Duration::ZERO,
+                window: Some(6),
+                seen: Default::default(),
+            },
+        ));
+        let mut answers = Vec::new();
+        let mut planned = Vec::new();
+        for &(len, history) in served {
+            let tokens = prompt(len);
+            answers.push(enqueue_for(
+                &mut sched,
+                &tokens,
+                SamplingConfig::greedy(),
+                3,
+            ));
+            let id = sched.prefill_queue.iter().last().expect("queued").seq_id;
+            let mut ctx = cache_ctx();
+            ctx.history_prefix_tokens = history.map(|end| tokens[..end].to_vec());
+            sched.prompt_cache_seq_ctx.insert(id, ctx);
+            let seq = sched.prefill_queue.iter().last().expect("queued");
+            let plan = sched.prefill_plan_for(seq).ranges();
+            assert!(plan.len() > 2, "{plan:?}");
+            assert!(history.is_none_or(|end| plan.iter().any(|piece| piece.end == end)));
+            planned.extend(plan.iter().map(ExactSizeIterator::len));
+        }
+        crate::models::muse_glimmer::take_prefill_forwards();
+        let BatchSchedulerAction::Prefill(id) = sched.decide_action() else {
+            panic!("queued requests must schedule a prefill");
+        };
+        sched.execute_prefill_action(id);
+        assert_eq!(
+            crate::models::muse_glimmer::take_prefill_forwards(),
+            planned,
+            "{} requests",
+            served.len()
+        );
+        assert!(sched.prefill_queue.is_empty());
+        for rx in answers {
+            assert!(
+                rx.try_iter()
+                    .any(|event| matches!(event, GenerateEvent::Done(_))),
+                "the burst answers every request"
+            );
+        }
+    }
+}
+
+/// A Muse Glimmer request cancelled between two pieces of its prefill ends as
+/// a classic one does (issue #4308): no token and no result, its slot released,
+/// nothing of it in the prompt cache, and the drafter kept for the next burst.
+/// A window answers its other rows. The same request left to finish is the
+/// control: it reaches the prompt-cache donation.
+#[test]
+fn a_glimmer_request_cancelled_during_its_prefill_leaves_nothing_behind() {
+    use super::scheduler_model_owned_cache_tests::{cache_ctx, prompt, test_store};
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _runtime = crate::initialize_runtime();
+    let block_size = 7;
+    for (rows, leaves) in [(1, false), (1, true), (3, true)] {
+        let model = super::scheduler_muse_glimmer_support::tiny_muse_model();
+        model.text.seed_window_verdicts(4, block_size);
+        let store = test_store();
+        let mut sched = scheduler_over(
+            LoadedModel::MuseGlimmerVLM(model),
+            Some(missing_drafter_dflash_dispatch(block_size as u32)),
+        )
+        .with_prefill_chunk_policy(mlxcel_core::prefill_plan::PrefillChunkPolicy::resolve(
+            Some(10),
+        ))
+        .with_prompt_cache(Some(store.clone()));
+        sched.speculative_drafter_slot.restore_unused(Box::new(
+            crate::models::muse_glimmer::drafter_backoff_tests::ScriptedDrafter {
+                propose: Box::new(|_, _| 0),
+                cost: Duration::ZERO,
+                window: Some(6),
+                seen: Default::default(),
+            },
+        ));
+        let answers: Vec<_> = (0..rows)
+            .map(|row| enqueue_for(&mut sched, &prompt(40 + row), SamplingConfig::greedy(), 3))
+            .collect();
+        let (ids, flags): (Vec<_>, Vec<_>) = sched
+            .prefill_queue
+            .iter()
+            .map(|seq| (seq.seq_id, seq.cancelled.clone()))
+            .unzip();
+        // Only the leaving request may use the prompt cache, so the store
+        // shows what it donates.
+        sched.prompt_cache_seq_ctx.insert(ids[0], cache_ctx());
+        crate::models::muse_glimmer::take_prefill_forwards();
+        if leaves {
+            crate::models::muse_glimmer::cancel_during_prefill_forward(2, flags[0].clone());
+        }
+        let BatchSchedulerAction::Prefill(id) = sched.decide_action() else {
+            panic!("queued requests must schedule a prefill");
+        };
+        sched.execute_prefill_action(id);
+        let forwards = crate::models::muse_glimmer::take_prefill_forwards();
+        assert_eq!(forwards[..2], [10, 10]);
+        if rows == 1 {
+            let pieces = if leaves { 2 } else { 4 };
+            assert_eq!(forwards.len(), pieces, "no piece after the cancel");
+        }
+        assert!(sched.prefill_queue.is_empty());
+        assert!(sched.active_batch.is_empty());
+        let stats = store.stats();
+        assert_eq!((stats.entries, stats.snapshot_entries), (0, 0));
+        // A burst's own caches are not the sequence's, so a finished one
+        // stores no entry either: the donation declines it and counts that.
+        // A cancelled request never gets that far.
+        let obs = sched.batch_observability.snapshot();
+        assert_eq!(
+            obs.prompt_cache_reject_state_offset_mismatch,
+            u64::from(!leaves),
+            "rows {rows}, leaves {leaves}"
+        );
+        assert!(sched.prompt_cache_seq_ctx.is_empty());
+        for id in ids {
+            assert!(sched.engine.pool().get(id).is_none(), "{id} holds a slot");
+        }
+        assert_eq!(
+            sched
+                .batch_observability
+                .sequences_completed
+                .load(std::sync::atomic::Ordering::Relaxed),
+            rows as u64
+        );
+        assert!(sched.speculative_drafter_slot.take().is_some());
+        for (row, rx) in answers.iter().enumerate() {
+            let events: Vec<_> = rx.try_iter().collect();
+            let done = events
+                .iter()
+                .any(|event| matches!(event, GenerateEvent::Done(_)));
+            let cancelled = leaves && row == 0;
+            assert_eq!(done, !cancelled, "row {row} of {rows}");
+            if cancelled {
+                assert!(
+                    events
+                        .iter()
+                        .all(|event| matches!(event, GenerateEvent::Error(_))),
+                    "a cancelled request emits no token"
+                );
+            }
+        }
+    }
+}
+
+/// The rule stays off for every other DFlash target: a rectangular batched
+/// cache needs one prompt length and one budget.
+#[test]
+fn mixed_length_qwen35_requests_keep_separate_bursts() {
+    let _runtime = crate::initialize_runtime();
+    let block_size = 15;
+    let qwen = crate::models::qwen3_5_tests::two_layer_model();
+    seed_qwen35_exactness_verdict(&qwen, block_size, true);
+    let mut sched = scheduler(qwen, Some(missing_drafter_dflash_dispatch(block_size)));
+    let [first, second] = prefill_two_mixed(&mut sched);
+    assert!(receive_error(&first).contains("Drafter load failed"));
+    assert_eq!(
+        sched.prefill_queue.len(),
+        1,
+        "the second row waits its turn"
+    );
+    assert!(second.try_recv().is_err());
 }

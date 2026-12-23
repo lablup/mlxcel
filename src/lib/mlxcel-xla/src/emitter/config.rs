@@ -218,6 +218,12 @@ pub struct MlaConfig {
     /// `true` the DeepSeek-style references' fixed
     /// [`LATENT_NORM_EPS`](mlxcel_model_spec::mla::LATENT_NORM_EPS).
     pub fixed_latent_eps: bool,
+    /// Whether the decode graphs attend over the cached latent instead of
+    /// expanding it to per-head keys and values (issue #4251). The loader sets
+    /// it from `MLXCEL_XLA_MLA_ABSORB`
+    /// ([`mla_absorb_requested`](super::mla_config::mla_absorb_requested)); off
+    /// for every parsed config, so the committed goldens stay byte-identical.
+    pub absorb_decode: bool,
     pub kv_lora_rank: usize,
     pub qk_nope_head_dim: usize,
     pub qk_rope_head_dim: usize,
@@ -231,6 +237,52 @@ impl MlaConfig {
 
     pub fn cache_dim(self) -> usize {
         self.kv_lora_rank + self.qk_rope_head_dim
+    }
+
+    /// Refuse a zero width, and any width whose sum or per-head product over
+    /// `n_q` query heads the emitter and the loader could not form exactly
+    /// (issue #4244). Call it before [`Self::q_head_dim`] or
+    /// [`Self::cache_dim`], which add unchecked.
+    pub fn validate(self, n_q: usize) -> Result<(), String> {
+        let (rank, nope, rope, v) = (
+            self.kv_lora_rank,
+            self.qk_nope_head_dim,
+            self.qk_rope_head_dim,
+            self.v_head_dim,
+        );
+        for (name, value) in [
+            ("num_attention_heads", n_q),
+            ("q_lora_rank", self.q_lora_rank.unwrap_or(1)),
+            ("kv_lora_rank", rank),
+            ("qk_nope_head_dim", nope),
+            ("qk_rope_head_dim", rope),
+            ("v_head_dim", v),
+        ] {
+            if value == 0 {
+                return Err(format!("MLA `{name}` must be positive, got 0"));
+            }
+        }
+        // The bound `mlxcel_core::mla::MlaGeometry::check` puts on the latent.
+        if i32::try_from(rank).is_err() {
+            return Err(format!("MLA `kv_lora_rank` {rank} does not fit an i32"));
+        }
+        if rank.checked_add(rope).is_none() {
+            return Err(format!(
+                "MLA cache width kv_lora_rank {rank} + qk_rope_head_dim {rope} overflows"
+            ));
+        }
+        for (names, a, b) in [
+            ("qk_nope_head_dim + qk_rope_head_dim", nope, rope),
+            ("qk_nope_head_dim + v_head_dim", nope, v),
+        ] {
+            if a.checked_add(b).and_then(|w| w.checked_mul(n_q)).is_none() {
+                return Err(format!(
+                    "MLA num_attention_heads {n_q} * ({names} = {a} + {b}) overflows"
+                ));
+            }
+        }
+        // `n_q * v_head_dim` is below the second product, which has passed.
+        Ok(())
     }
 }
 
@@ -329,7 +381,8 @@ pub enum WeightScheme {
 /// width, or the MXFP4 / NVFP4 block-float decode.
 ///
 /// `bits` / `group_size` are the top-level pair, which the packed in-graph
-/// paths run when the top-level mode is affine ([`QuantConfig::is_affine`]).
+/// paths run when the top-level mode is affine ([`QuantConfig::is_affine`]),
+/// and a MoE expert bank also when it is MXFP4 ([`QuantConfig::packs_experts`]).
 /// Built by [`QuantConfig::affine`] or from `config.json`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuantConfig {
@@ -370,6 +423,10 @@ pub enum MoeScoring {
         topk_group: usize,
         routed_scaling_factor: f32,
         norm_topk_prob: bool,
+        /// What the renormalization adds to the sum of the picks' scores: the
+        /// family's reference value from [`mlxcel_model_spec::moe_router`]
+        /// (issue #4245). Unused without `norm_topk_prob`.
+        norm_eps: f32,
     },
     /// Gemma 4 26B-A4B (issue #4233): the top-k is taken on the raw router
     /// logits, and each pick's weight is the softmax over the k picked logits
@@ -993,13 +1050,20 @@ pub struct Config {
     /// the loader from `MLXCEL_XLA_QUANT`; off for every test config, so the
     /// committed goldens stay byte-identical.
     pub packed_args: bool,
-    /// Whether the MoE expert bank keeps the checkpoint's packed affine tensors
+    /// Whether the MoE expert bank keeps the checkpoint's packed affine or MXFP4 tensors
     /// resident and dequantizes them in the graph (issue #3585). Set by the
-    /// loader (`builder::packed_experts_requested`, on by default for a quantized
+    /// loader (`builder::packed_experts_with_override`, on by default for a quantized
     /// MoE checkpoint off Metal) after it confirms every expert tensor is packed;
     /// off for every parsed config, so the committed goldens stay byte-identical.
     /// Read only through [`Config::packed_expert_bank`].
     pub packed_experts: bool,
+    /// Whether `embed_tokens_per_layer` keeps the checkpoint's packed affine
+    /// tensors resident, so a graph dequantizes only the rows its tokens gather
+    /// (issue #4250). Set by the loader (`iree_packed_ple`, on for a quantized
+    /// per-layer-input checkpoint off Metal); off for every parsed config, so
+    /// the committed goldens stay byte-identical. Read only through
+    /// [`Config::packed_ple_table`].
+    pub packed_ple: bool,
     /// Whether the LM head is also declared packed (issue #2891): the checkpoint
     /// stores it 4-bit, so the native decode graph reads it through the GEMV and
     /// prefill dequantizes the same tensors in the graph. Set by the loader after
@@ -1007,7 +1071,7 @@ pub struct Config {
     pub native_head: bool,
     /// Element type of the packed `scales` / `biases` args (issue #603). The
     /// loader resolves it from the safetensors header when it turns on
-    /// `packed_args`, and reads it again for the upload dtype, so the declared
+    /// `packed_args`, `packed_ple` or `packed_experts`, and reads it again for the upload dtype, so the declared
     /// arg and the uploaded buffer share one source. f16 everywhere else.
     pub quant_scale_dtype: super::QuantScaleDtype,
     /// The selective state-space mixer parameters (`Some` for a model with a
@@ -1185,6 +1249,7 @@ impl Config {
             projection_layout: ProjectionLayout::OutIn,
             packed_args: false,
             packed_experts: false,
+            packed_ple: false,
             native_head: false,
             quant_scale_dtype: super::QuantScaleDtype::F16,
             ssm: None,
@@ -1220,7 +1285,30 @@ impl Config {
     /// unsupported activation, an o_proj / MLP bias on an arch with no emit for it,
     /// a `rope_scaling` scheme the emitter does not implement (see
     /// [`rope_config`](super::rope_config)), or MiniCPM3's MLA attention.
+    ///
+    /// Every family reader's result passes [`Config::validate_dimensions`]
+    /// (issue #4244).
+    ///
+    /// The text alone does not say how the checkpoint stores its tensors, so a
+    /// quantized GraniteMoE config is read as the fused layout and refused;
+    /// [`Config::from_json`] accepts it when the checkpoint ships the stacked
+    /// one (issue #4252).
     pub fn from_json_str(s: &str) -> Result<Self, String> {
+        let config = Self::read_checked(s)?;
+        super::moe_families::refuse_quantized_fused_bank(&config)?;
+        Ok(config)
+    }
+
+    /// The family reader's result with its dimensions checked, before the
+    /// checks that depend on the checkpoint's tensor layout.
+    pub(crate) fn read_checked(s: &str) -> Result<Self, String> {
+        let config = Self::read_json_str(s)?;
+        config.validate_dimensions()?;
+        Ok(config)
+    }
+
+    /// Dispatch to the family reader, without the shared dimension checks.
+    fn read_json_str(s: &str) -> Result<Self, String> {
         // HF writes Python's bare `Infinity` into some configs (Mamba2's
         // `time_step_limit`); quote it only when the strict parse fails, so
         // every other config is parsed from its unchanged text.
@@ -1452,17 +1540,18 @@ impl Config {
         // block (ministral-3, the per-layer-type OLMo 3 form). Lift it into the
         // flat `rope_theta` / `partial_rotary_factor` / `rope_scaling` /
         // `rope_local_base_freq` keys with the lift the MLX configs use (#4195).
-        // Flat keys that are present win. Only the dense reader below sees the
-        // lifted copy; the family readers above parse their own blocks.
+        // The nested values win over flat ones (#4245). Only the dense reader
+        // below sees this copy; the family readers above lift or parse their own
+        // blocks.
         let lifted = {
-            // A family with its own field names (OLMo) is rewritten into the
-            // Hugging Face Llama names first.
-            let mut lifted = match family.and_then(|f| f.canonicalize) {
-                Some(canonicalize) => canonicalize(&v)?,
-                None => v.clone(),
-            };
+            let mut lifted = v.clone();
             mlxcel_core::rope_parameters::lift_rope_parameters(&mut lifted);
-            lifted
+            // A family with its own field names (OLMo) is then rewritten into
+            // the Hugging Face Llama names, which keep only the flat base.
+            match family.and_then(|f| f.canonicalize) {
+                Some(canonicalize) => canonicalize(&lifted)?,
+                None => lifted,
+            }
         };
         let v = &lifted;
         let u = |k: &str| -> Result<usize, String> {
@@ -1944,9 +2033,12 @@ impl Config {
                 }
             }
             Some("glm4_moe") => {
-                // GLM-4.5: q/k/v bias, half-split RoPE over the first
-                // `partial_rotary_factor` of each head (HF `Glm4MoeAttention`), and
-                // an optional per-head q/k RMSNorm. Untied by default.
+                // GLM-4.5: q/k/v bias, RoPE over the first
+                // `partial_rotary_factor` of each head in the layout the MLX
+                // model shares, and an optional per-head q/k RMSNorm. Untied by
+                // default.
+                rope_interleaved =
+                    mlxcel_model_spec::dense_family::GLM4_MOE_ROPE_LAYOUT.mlx_traditional();
                 qkv_bias = ob("attention_bias").unwrap_or(false);
                 rotary_dim = partial_rotary(1.0);
                 if ob("use_qk_norm") == Some(true) {
@@ -2294,7 +2386,7 @@ impl Config {
             )?),
             Some("deepseek_v2") => Some(super::moe_families::deepseek_v2_moe(v)?),
             Some("ernie4_5_moe") => Some(super::moe_families::ernie4_5_moe(v, n_layers)?),
-            Some("granitemoe") => Some(super::moe_families::granitemoe(v, quantization.is_some())?),
+            Some("granitemoe") => Some(super::moe_families::granitemoe(v)?),
             Some("gpt_oss") => Some(super::moe_families::gpt_oss(v)?),
             Some("llama4_text") => Some(super::moe_families::llama4(v, n_layers)?),
             _ => family_moe,
@@ -2363,7 +2455,7 @@ impl Config {
             intermediate
         };
 
-        let config = Config {
+        Ok(Config {
             context_capacity: crate::DEFAULT_CONTEXT_CAPACITY,
             hidden,
             inter: intermediate,
@@ -2419,6 +2511,7 @@ impl Config {
             projection_layout: ProjectionLayout::OutIn,
             packed_args: false,
             packed_experts: false,
+            packed_ple: false,
             native_head: false,
             quant_scale_dtype: super::QuantScaleDtype::F16,
             ssm: None,
@@ -2438,10 +2531,7 @@ impl Config {
             layer_mlp_widths,
             short_conv: None,
             attn_temperature,
-        };
-        config.validate_layer_attn()?;
-        config.validate_layer_extras()?;
-        Ok(config)
+        })
     }
 
     /// Read and parse a model's `config.json` from its directory.
@@ -2454,7 +2544,12 @@ impl Config {
         let p = model_dir.join("config.json");
         let s = std::fs::read_to_string(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
         refuse_looped_qwen3_5(model_dir, &s)?;
-        let mut config = Self::from_json_str(&s).map_err(|e| format!("{}: {e}", p.display()))?;
+        let mut config = Self::read_checked(&s).map_err(|e| format!("{}: {e}", p.display()))?;
+        // GraniteMoE ships a fused gate/up bank or, in an mlx-lm export, a
+        // stacked one; only the stacked bank can be quantized (#4252).
+        super::moe_families::adopt_granitemoe_bank(&mut config, model_dir)?;
+        super::moe_families::refuse_quantized_fused_bank(&config)
+            .map_err(|e| format!("{}: {e}", p.display()))?;
         // ERNIE-4.5-MoE routes on its checkpoint's correction bias, if any (#4196).
         super::moe_families::adopt_ernie_correction_bias(&mut config, model_dir)?;
         // An MLA family declares the latent expansion its checkpoint ships:
@@ -2507,22 +2602,30 @@ impl Config {
             && self.ssm.is_none()
             && self.rglru.is_none()
             && self.delta.is_none()
-            // A per-layer table (#4199) has K=V layers with no value
-            // projection, which the fused q/k/v dispatch does not cover.
-            && self.layer_attn_table.is_none()
             && self.short_conv.is_none()
     }
 
-    /// Whether an MLX affine-quantized MoE expert bank can stay packed on device
-    /// (issue #3585): a quantized checkpoint with a MoE config. Independent of
+    /// Whether an MLX affine or MXFP4 MoE expert bank can stay packed on device
+    /// (issues #3585, #4249): a quantized checkpoint with a MoE config, in a
+    /// mode the graph dequantizes ([`QuantConfig::packs_experts`]). Independent of
     /// [`Self::supports_packed_quant`], which excludes MoE and SSM configs for the
     /// attention / MLP projections; the expert bank is a separate gate so a hybrid
     /// such as Nemotron-H keeps its other weights f32 while the bank stays packed.
     pub(crate) fn supports_packed_experts(&self) -> bool {
         self.quantization
             .as_ref()
-            .is_some_and(QuantConfig::is_affine)
+            .is_some_and(QuantConfig::packs_experts)
             && self.moe.is_some()
+    }
+
+    /// The quantization of `embed_tokens_per_layer` when the table stays packed,
+    /// `None` when it is an f32 table (issue #4250). The single decision both
+    /// the emitter (`model_ple.rs`) and the loader (`weights::weight_specs`)
+    /// read, independent of the projection and expert-bank gates.
+    pub(crate) fn packed_ple_table(&self) -> Option<&QuantConfig> {
+        self.quantization
+            .as_ref()
+            .filter(|quant| self.packed_ple && quant.is_affine() && self.per_layer_input.is_some())
     }
 
     /// The single expert-bank packing decision both the emitter
@@ -2530,6 +2633,25 @@ impl Config {
     /// declared args and the uploaded buffers always agree (issue #3585).
     pub(crate) fn packed_expert_bank(&self) -> bool {
         self.packed_experts && self.supports_packed_experts()
+    }
+
+    /// Set [`Self::packed_experts`] with the scale type its mode implies: uint8
+    /// for an MXFP4 bank, unchanged for an affine one. For a config that no
+    /// checkpoint backs (a fixture or a graph dump); the loader reads the type
+    /// from the tensors instead.
+    pub(crate) fn declare_packed_experts(&mut self, packed: bool) {
+        self.packed_experts = packed;
+        if self.packed_expert_bank() && !self.packed_bank_biases() {
+            self.quant_scale_dtype = super::QuantScaleDtype::U8;
+        }
+    }
+
+    /// Whether a packed expert projection has a `biases` part: an affine bank
+    /// does, an MXFP4 one does not (issue #4249).
+    pub(crate) fn packed_bank_biases(&self) -> bool {
+        self.quantization
+            .as_ref()
+            .is_some_and(QuantConfig::packed_biases)
     }
 
     /// Whether the checkpoint's packing matches the native ROCm GEMV kernel

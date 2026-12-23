@@ -1,5 +1,10 @@
 # Technical Report: PR #1290 - Recording the HashMap iteration order class, and declining to gate it
 
+**Date**: 2026-08-22
+**Status**: Completed
+**Languages**: Rust, Python, Shell
+**Risk Level**: Low
+
 ## Executive Summary
 
 Seven instances of one defect class were found and fixed in a three-day sweep. This PR writes the class down in `docs/code-guidelines.md` and records, with numbers, the decision not to enforce it with a static check. No Rust changed.

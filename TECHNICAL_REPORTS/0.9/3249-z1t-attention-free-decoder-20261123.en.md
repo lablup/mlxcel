@@ -1,7 +1,6 @@
 # Technical Report: PR #3249 - Z1T-0 (z1t) attention-free AFT-conv decoder
 
 **Date**: 2026-11-23
-**Reviewer**: -
 **Status**: PR open (closes #2364); verified on M3 Ultra against the vendored mlx-vlm z1t module
 **Languages**: Rust
 **Risk Level**: Low (new model family; shared code touched only in registries, memory classification and `Used by:` annotations)

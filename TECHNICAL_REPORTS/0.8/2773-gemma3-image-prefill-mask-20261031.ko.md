@@ -1,6 +1,6 @@
-# PR #2773: Gemma 3 이미지 prefill에 transformers mask 적용
+# 기술 보고서: PR #2773 - Gemma 3 이미지 prefill에 transformers mask 적용
 
-**날짜**: 2026-10-31 (merge 전에 작성, 작성 시점의 PR은 open draft)
+**작성일**: 2026-10-31 (merge 전에 작성, 작성 시점의 PR은 open draft)
 **상태**: 리뷰 중
 **언어**: Rust, Python
 **위험도**: 중간 (모든 Gemma 3 이미지 요청이 다른 attention mask로 prefill되므로 Gemma 3 이미지 출력이 바뀜. PaliGemma와 text-only Gemma 3 경로는 그대로)

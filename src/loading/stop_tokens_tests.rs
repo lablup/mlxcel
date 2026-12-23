@@ -152,3 +152,55 @@ fn families_without_resolvable_tokens_add_nothing() {
     ]);
     assert_eq!(read_eos_token_ids(smollm3.path()), vec![128012]);
 }
+
+/// The converted InternLM checkpoints ship no `generation_config.json` and
+/// declare only `</s>`; the chat turn end `<|im_end|>` comes from the family
+/// table through `added_tokens_decoder` (#4293).
+#[test]
+fn internlm_checkpoints_stop_at_im_end() {
+    for (model_type, im_end) in [("internlm3", 128131), ("internlm2", 92542)] {
+        let config = format!(r#"{{"model_type": "{model_type}", "eos_token_id": 2}}"#);
+        let tokenizer_config = format!(
+            r#"{{"eos_token": "</s>", "added_tokens_decoder": {{
+                "2": {{"content": "</s>"}}, "{im_end}": {{"content": "<|im_end|>"}}}}}}"#
+        );
+        let dir = checkpoint(&[
+            ("config.json", &config),
+            ("tokenizer_config.json", &tokenizer_config),
+        ]);
+        assert_eq!(read_eos_token_ids(dir.path()), vec![2, im_end]);
+        // The OpenXLA stop set (`xla_stop_token_ids`) merges over the same read.
+        assert_eq!(merged_eos_token_ids(vec![2], dir.path()), vec![2, im_end]);
+    }
+}
+
+/// An InternLM tokenizer without `<|im_end|>` keeps `</s>` alone, and a
+/// checkpoint that declares the turn end in `generation_config.json` does not
+/// get it twice.
+#[test]
+fn internlm_im_end_is_neither_invented_nor_duplicated() {
+    let base = checkpoint(&[
+        (
+            "config.json",
+            r#"{"model_type": "internlm2", "eos_token_id": 2}"#,
+        ),
+        (
+            "tokenizer_config.json",
+            r#"{"eos_token": "</s>", "added_tokens_decoder": {"2": {"content": "</s>"}}}"#,
+        ),
+    ]);
+    assert_eq!(read_eos_token_ids(base.path()), vec![2]);
+    let declared = checkpoint(&[
+        (
+            "config.json",
+            r#"{"model_type": "internlm3", "eos_token_id": 2}"#,
+        ),
+        ("generation_config.json", r#"{"eos_token_id": [2, 128131]}"#),
+        (
+            "tokenizer_config.json",
+            r#"{"eos_token": "</s>", "added_tokens_decoder": {
+                "2": {"content": "</s>"}, "128131": {"content": "<|im_end|>"}}}"#,
+        ),
+    ]);
+    assert_eq!(read_eos_token_ids(declared.path()), vec![2, 128131]);
+}

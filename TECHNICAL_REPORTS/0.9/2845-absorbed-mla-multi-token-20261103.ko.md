@@ -25,7 +25,7 @@ DeepSeek 계열 MLA는 K와 V를 `kv_lora_rank` 폭의 단일 latent `c`와 공�
 
 - **문제 1**: 모든 multi-token step이 쿼리 수와 무관하게 `O(T)` 비용으로 latent window 전체에 걸쳐 K와 V를 materialize했다.
 - **문제 2**: `l == 1` gate가 "decode"와 "쿼리 하나"를 혼동했다. 1024 cached token 뒤의 width 4 또는 16 verify block이 16 토큰짜리 cold prefill과 같은 경로를 탔다.
-- **문제 3**: absorbed 경로가 multi-token width에서 실제로 사용됐다는 증거가 없었다. 이슈 #899에서 이미 한 번도 활성화되지 않은 fused decode 경로를 출시했고, 벤치마크가 fallback끼리 비교되어 깔끔해 보이는 null 결과를 냈다.
+- **문제 3**: absorbed 경로가 multi-token width에서 실제로 사용됐다는 증거가 없었다. 이슈 #899에서 이미 한 번도 활성화되지 않은 fused decode 경로를 출시했고, 벤치마크가 fallback끼리 비교되어 정상처럼 보이는 null 결과를 냈다.
 - **문제 4**: 각 MLA family가 경로 선택을 로컬에서 재구현했으므로 정책을 바꾸려면 일곱 파일을 동시에 수정해야 했다.
 
 ### 1.3 위험성
@@ -94,7 +94,7 @@ Absorbed는 `L < r*d / (r*d/T + 2*r - d)`일 때 이긴다. `T`가 커지면 bou
 | `l == 1`을 유지하고 모델별 예외 추가 | 최소 diff | 일곱 개로 갈라지는 정책, 원리적 경계 없음 |
 | upstream 부등식을 각 모델에 복사 | cross-crate 의존 없음 | 중복 공식, 한 곳만 고치기 쉬움 |
 | 모델별 경험적 threshold | 측정 하드웨어에 fit 가능 | geometry나 하드웨어에 이식 불가 |
-| **선택: `mla/mod.rs`의 하나의 helper** | 단일 진실 공급원, 독립 테스트 가능, upstream과 일치 | 모든 family가 core MLA 모듈에 의존 |
+| **선택: `mla/mod.rs`의 하나의 helper** | 단일 기준, 독립 테스트 가능, upstream과 일치 | 모든 family가 core MLA 모듈에 의존 |
 
 **선택 이유:**
 이 부등식은 하드웨어 휴리스틱이 아니라 닫힌 형식의 FLOP 비교다. upstream이 이미 Blaizzy/mlx-vlm#2150(mlx-lm 대응은 ml-explore/mlx-lm#1817)에서 이를 도입했으므로 upstream 형태와 맞추면 port가 정렬된다. helper의 doc comment는 공식, 두 배포 geometry의 점근 bound, cold-cache 축소, 그리고 공유 함수 규칙이 요구하는 `Used by:` 목록을 담는다.
@@ -298,7 +298,7 @@ trace 비교는 MLA rope score를 2배로 키운 control 바이너리에 대해�
 
 ### 관련 PR/이슈
 
-- Issue #2408: `perf: Use absorbed MLA attention for multi-token steps below crossover` — 이 PR이 종료하는 이슈.
+- Issue #2408: `perf: Use absorbed MLA attention for multi-token steps below crossover`: 이 PR이 종료하는 이슈.
 - PR #907: compressed-latent 캐시 위의 matrix-absorbed MLA decode를 도입했고 `stats` 카운터를 포함한다.
 - Issue #899: 한 번도 활성화되지 않은 fused decode 경로. 경로 카운터의 동기.
 - Issue #898: Stage 2 split-KV가 사용하는 `paged_attention_merge_states`.
@@ -408,6 +408,6 @@ MTP speculative-decode 벤치마크는 명시적으로 불확정이다. 첫 afte
 
 ### D. 참고 자료
 
-- `docs/mla-absorbed-decode.md` — absorbed MLA 설계와 개정된 multi-token 섹션.
-- `docs/benchmarks.md` — `MLXCEL_TRACE_MLA_STATS`와 chunked-prefill trace 사용법.
+- `docs/mla-absorbed-decode.md`: absorbed MLA 설계와 개정된 multi-token 섹션.
+- `docs/benchmarks.md`: `MLXCEL_TRACE_MLA_STATS`와 chunked-prefill trace 사용법.
 - Issue #2408 및 upstream Blaizzy/mlx-vlm#2150, ml-explore/mlx-lm#1817.

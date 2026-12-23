@@ -1,4 +1,4 @@
-# PR #2630: Clear VLM fallback state when admission aborts
+# Technical Report: PR #2630 - Clear VLM fallback state when admission aborts
 
 **Date**: 2026-10-26
 **Status**: Complete on Metal (M1 Ultra) for Qwen3-VL; other families validated by unit tests only

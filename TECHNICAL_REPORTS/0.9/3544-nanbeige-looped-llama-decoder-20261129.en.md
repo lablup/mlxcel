@@ -1,7 +1,9 @@
-# PR #3544: Add Nanbeige4.2 (nanbeige) looped Llama decoder
+# Technical Report: PR #3544 - Add Nanbeige4.2 (nanbeige) looped Llama decoder
 
 **Date**: 2026-11-29
 **Status**: PR open, draft (closes #2373). Verified on GB10 CUDA only; Metal was not run and the workspace-wide test suite was not run
+**Languages**: Rust, Python
+**Risk Level**: Low
 
 ## Executive Summary
 

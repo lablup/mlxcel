@@ -1,7 +1,6 @@
-# PR #3908: Size Nemotron-H and Mellum prompt-cache snapshots, log cache bypasses, and explain Mellum temperature-0 differences
+# Technical Report: PR #3908 - Size Nemotron-H and Mellum prompt-cache snapshots, log cache bypasses, and explain Mellum temperature-0 differences
 
 **Date**: 2026-12-13
-**Reviewer**: -
 **Status**: Needs Follow-up (open draft at the time of writing; closes #3898)
 **Languages**: Rust
 **Risk Level**: Low (store sizing and log lines only; no change to what is cached or adopted)

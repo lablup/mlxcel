@@ -1,7 +1,6 @@
 # 기술 보고서: PR #2912 - feat(moe): stream qwen4_exp routed experts from the SSD
 
 **작성일**: 2026-11-10
-**리뷰어**: -
 **상태**: 후속 조치 필요
 **언어**: Rust
 **위험도**: 중간

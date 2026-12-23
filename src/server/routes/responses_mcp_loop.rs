@@ -377,7 +377,9 @@ impl ToolLoop<'_> {
             self.totals.prompt_tokens += round.result.prompt_tokens;
             self.totals.completion_tokens += round.result.completion_tokens;
             self.totals.cached_tokens += round.result.cached_tokens;
-            if self.is_cancelled() {
+            // A client that left while the tokens of a finished turn were being
+            // delivered cancels only what would run next.
+            if self.is_cancelled() && !round.result.ran_to_end {
                 return Stop::Cancelled;
             }
             // A turn cut off at its output limit is not acted on: a call it
@@ -409,6 +411,9 @@ impl ToolLoop<'_> {
             };
             if calls.is_empty() {
                 return Stop::Finished;
+            }
+            if self.is_cancelled() {
+                return Stop::Cancelled;
             }
 
             let rounds_spent = self.usage.tool_rounds >= limits.max_tool_rounds;
@@ -541,7 +546,7 @@ impl ToolLoop<'_> {
     /// Decide the final status, store the response and its approval
     /// requests, and send the terminal event.
     fn finish(mut self, stop: Stop, sink: &dyn ResponseEventSink) {
-        sink.generation_finished();
+        sink.generation_finished(matches!(stop, Stop::Finished | Stop::Bound(_)));
         let cancel_acknowledged = sink.finish_registration();
         let (status, incomplete_reason) = match stop {
             Stop::Failed { code, message } if !cancel_acknowledged => {

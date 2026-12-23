@@ -105,7 +105,7 @@ pub(crate) enum ModelRequest {
         /// drop this as soon as the request is dequeued.
         queue_reservation: Option<SingleStreamQueueReservation>,
         response_tx: mpsc::Sender<GenerateEvent>,
-        /// Cancellation flag set by the SSE sender when the client disconnects.
+        /// Cancellation flag the request side sets when the client disconnects.
         /// The `BatchScheduler` polls this to abort orphaned sequences.
         cancelled: Arc<AtomicBool>,
     },
@@ -756,6 +756,12 @@ pub struct GenerationResult {
     /// histogram skip the request rather than record a wall-time rate.
     pub decode_window_tokens: Option<usize>,
     pub finish_reason: String,
+    /// Whether the generation reached an end of its own (a stop token or
+    /// string, a length bound, the repetition guard) rather than being cut
+    /// short by its cancellation token. The token can be set after that end,
+    /// while the last tokens are still being delivered, so it alone cannot
+    /// tell the two apart (#4307).
+    pub ran_to_end: bool,
     /// Why generation ended, distinguishing a string stop-sequence match from
     /// an EOS token and from the length limit (issue #1466). `finish_reason`
     /// stays the OpenAI string and cannot express that three-way split.
@@ -2028,6 +2034,21 @@ impl ModelProvider {
             nld_diffusion,
         };
 
+        // Refuse HTTP generation from the first request on (#4263): the
+        // listener opens while the model loads, and a request queued then would
+        // wait out the load, a streaming one behind a 200. The single-stream
+        // workers have no role loop and generate under every `--node-role`.
+        if !single_stream_queue_admission.load(Ordering::Acquire)
+            && let Ok(Some(role_loop)) = super::serving_role::role_loop(
+                sched_config.serving_mode,
+                sched_config.serving_bind,
+                &sched_config.decode_peers,
+                sched_config.cluster_auth.as_ref(),
+            )
+        {
+            batch_metrics.publish_serving_role(Some(role_loop.role));
+        }
+
         let request_memory_admission = uses_request_memory_admission(&model_path, &sched_config);
         let worker_handle = model_worker::spawn_model_worker_with_batch_config(
             model_path,
@@ -2220,10 +2241,12 @@ impl ModelProvider {
     /// Streaming HTTP routes call this before constructing the SSE response so
     /// the final race-safe admission check can still surface as a route-level
     /// overload response. BatchScheduler and XLA paths return `None` because
-    /// they maintain the same metric internally.
+    /// they maintain the same metric internally. The same call refuses every
+    /// streaming request on a disaggregated role node (#4263).
     pub(crate) fn reserve_single_stream_queue_slot(
         &self,
     ) -> Result<Option<SingleStreamQueueReservation>> {
+        self.ensure_generates_over_http()?;
         if self.single_stream_queue_admission.load(Ordering::Acquire) {
             Ok(Some(SingleStreamQueueReservation::try_new(
                 self.batch_metrics.clone(),
@@ -2231,6 +2254,22 @@ impl ModelProvider {
             )?))
         } else {
             Ok(None)
+        }
+    }
+
+    /// The disaggregated role this node serves instead of HTTP generation.
+    pub(crate) fn serving_role(&self) -> Option<super::serving_role::ServingRole> {
+        self.batch_metrics.serving_role()
+    }
+
+    /// Fail on a node that only serves its disaggregated role (#4263).
+    ///
+    /// Every generation request passes this check. A route calls it itself only
+    /// when it has work to skip or a response to commit before that.
+    pub(crate) fn ensure_generates_over_http(&self) -> Result<()> {
+        match self.serving_role() {
+            Some(role) => Err(super::serving_role::ServingRoleError(role).into()),
+            None => Ok(()),
         }
     }
 
@@ -2393,36 +2432,9 @@ impl ModelProvider {
         )
     }
 
-    /// Prepared HTTP generation with one captured live-settings snapshot and
-    /// a prefill-progress observer for `/slots` accounting.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn generate_with_media_and_videos_declared_live_with_prefill<P>(
-        &self,
-        prompt: String,
-        options: ServerGenerateOptions,
-        images: Vec<Vec<u8>>,
-        audio: Vec<Vec<u8>>,
-        videos: Vec<ResolvedVideo>,
-        media: MediaRequestMetadata,
-        live: &crate::server::LiveSettings,
-        on_prefill: P,
-    ) -> Result<GenerationResult>
-    where
-        P: FnMut(PrefillStats),
-    {
-        self.generate_with_media_and_videos_declared_runtime(
-            prompt,
-            options,
-            images,
-            audio,
-            videos,
-            media,
-            Some(RequestRuntimeDefaults::from_live(live)),
-            None,
-            on_prefill,
-        )
-    }
-
+    /// Prepared HTTP generation with one captured live-settings snapshot, a
+    /// cancellation token and a prefill-progress observer for `/slots`
+    /// accounting.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn generate_with_media_and_videos_declared_live_cancellable<P>(
         &self,
@@ -2542,8 +2554,8 @@ impl ModelProvider {
 
     /// Generate text with streaming callback and cancellation support.
     ///
-    /// Like `generate_streaming` but accepts a `cancelled` token that the SSE
-    /// sender sets when the client disconnects.
+    /// Like `generate_streaming` but accepts a `cancelled` token that the
+    /// request side sets when the client disconnects.
     ///
     /// Used by: chat.rs, completions.rs, native_completion.rs (streaming routes)
     pub fn generate_streaming_cancellable<F>(
@@ -2571,7 +2583,7 @@ impl ModelProvider {
     /// support.
     ///
     /// Like `generate_streaming_with_logprobs` but accepts a `cancelled` token
-    /// that the SSE sender sets when the client disconnects.
+    /// that the request side sets when the client disconnects.
     ///
     /// Used by: chat.rs, completions.rs (streaming routes)
     pub fn generate_streaming_with_logprobs_cancellable<F>(
@@ -3003,8 +3015,8 @@ impl ModelProvider {
 
     /// Send a generation request with an explicit cancellation token.
     ///
-    /// The cancellation token is an `Arc<AtomicBool>` shared with the SSE
-    /// sender. When the client disconnects the token is set to `true`, and the
+    /// The cancellation token is an `Arc<AtomicBool>` shared with the request
+    /// side. When the client disconnects the token is set to `true`, and the
     /// `BatchScheduler` will abort the corresponding sequence.
     fn send_generate_request_with_cancellation(
         &self,
@@ -3102,6 +3114,7 @@ impl ModelProvider {
         runtime: Option<RequestRuntimeDefaults>,
         queue_reservation_mode: QueueReservationMode,
     ) -> Result<mpsc::Receiver<GenerateEvent>> {
+        self.ensure_generates_over_http()?;
         let mut options = options;
         let wait_for_admission = self.request_memory_admission
             && images.is_empty()
@@ -3291,8 +3304,7 @@ pub(crate) fn tokenize_prompt_for_generation_with_ordered_media(
     } else {
         std::borrow::Cow::Borrowed(prompt)
     };
-    let add_special = !tokenizer.prompt_carries_bos(&plain_prompt);
-    let ids = tokenizer.encode(&plain_prompt, add_special)?;
+    let ids = tokenizer.encode_prompt(&plain_prompt)?;
     Ok(ids.iter().map(|&x| x as i32).collect())
 }
 

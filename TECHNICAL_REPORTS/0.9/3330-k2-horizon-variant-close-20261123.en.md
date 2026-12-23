@@ -1,7 +1,9 @@
-# PR #3330: Force the K2-Horizon budget close that matches the opened variant
+# Technical Report: PR #3330 - Force the K2-Horizon budget close that matches the opened variant
 
 **Date**: 2026-11-23
 **Status**: PR open (closes #3321). Unit suites pass; verified on `models/k2-horizon-0.9b` through `mlxcel-server` on an M3 Ultra
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

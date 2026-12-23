@@ -1,12 +1,12 @@
-# macOS memory guardrails for large resident models
+# Technical Report: PR #2909 - macOS memory guardrails for large resident models
 
-- **PR**: #2909 (open, not merged)
-- **Issue**: #2883 (closes)
-- **Date**: 2026-11-10 (generation date; the PR is open)
-- **Branch**: `feature/issue-2883-macos-memory-guardrails`
-- **Author**: Jeongkyu Shin
-- **Reviewer**: not yet assigned
-- **Measurement status**: no soak and no timed measurement has been run for this change.
+**Date**: 2026-11-10 (generation date; the PR is open)
+**Author**: Jeongkyu Shin
+**Status**: Completed
+**Languages**: Rust, C++, Shell
+**Risk Level**: Low
+**Branch**: `feature/issue-2883-macos-memory-guardrails`
+**Measurement status**: no soak and no timed measurement has been run for this change.
 
 ## Executive Summary
 

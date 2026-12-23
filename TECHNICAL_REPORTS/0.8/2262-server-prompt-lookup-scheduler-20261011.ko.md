@@ -1,11 +1,8 @@
 # 기술 보고서: PR #2262 - 일반 디코드를 느리게 하지 않는 서버 prompt lookup
 
 **작성일**: 2026-10-11
-
 **상태**: GB10에서 구현하고 검증했으며 머지 대기 중이다. 속도 기준과 임시 상수 두 개는 실행 마지막 측정으로 정한다.
-
 **언어**: Rust, Python(벤치마크 클라이언트), Markdown(ADR, 문서, CHANGELOG)
-
 **위험도**: 중간. 기능은 선택형(`--draft-kind prompt-lookup`)이지만 batch scheduler의 lookahead gate를 바꾸고, pipelined tick 옆에 두 번째 tick 형태(동기 verify tick)를 추가한다. 실제 체크포인트에서 출력은 정확한 logit 동점을 빼면 플래그를 끈 서버와 같다. lookahead와 append 소유 규칙은 불변식으로 문서화하고 테스트로 고정했다.
 
 ## 요약

@@ -1,7 +1,8 @@
-# Technical Report: PR #2678 — Mamba2 native batched decode
+# Technical Report: PR #2678 - Mamba2 native batched decode
 
 **Date**: 2026-10-27
 **Status**: Validation complete; awaiting merge
+**Languages**: Rust
 **Risk Level**: Medium
 
 ## Executive Summary

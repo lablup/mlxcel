@@ -47,6 +47,7 @@
 
 mod builder;
 mod config;
+mod config_bounds;
 mod delta;
 mod delta_chunk;
 mod delta_model;
@@ -136,6 +137,8 @@ mod jamba_tests;
 #[cfg(test)]
 mod kimi_linear_tests;
 #[cfg(test)]
+mod mla_absorb_tests;
+#[cfg(test)]
 mod moe_compile_tests;
 #[cfg(test)]
 mod moe_families_tests;
@@ -143,6 +146,8 @@ mod moe_families_tests;
 mod moe_packed_tests;
 #[cfg(test)]
 mod nemotron_h_tests;
+#[cfg(test)]
+mod packed_layer_tests;
 #[cfg(test)]
 mod plamo2_tests;
 #[cfg(test)]
@@ -215,7 +220,11 @@ pub use gemma3n_qmv::{
     run_sdpa_vector_context_diagnostic_probe as run_gemma3n_sdpa_vector_context_diagnostic_probe,
 };
 #[allow(unused_imports)]
+pub(crate) use gemma3n_schema::gemma3n_graph_weight_shapes;
+#[allow(unused_imports)]
 pub(crate) use gemma3n_weights::{Gemma3nWeightSpec, gemma3n_weight_specs};
+#[allow(unused_imports)]
+pub(crate) use mla_config::mla_absorb_requested;
 #[allow(unused_imports)]
 pub(crate) use phi4_audio::{
     Phi4AudioConfig, Phi4AudioDiagnosticSpec, Phi4AudioWeightSpec, emit_phi4_audio,
@@ -224,8 +233,8 @@ pub(crate) use phi4_audio::{
 };
 #[allow(unused_imports)]
 pub(crate) use quant_plan::{
-    XLA_QUANT_MODES, check_global_scale, checkpoint_header, header_checkpoint_tensor,
-    resolve_header_tensor,
+    HeaderEntry, XLA_QUANT_MODES, check_global_scale, checkpoint_header, header_checkpoint_tensor,
+    header_tensor, parse_quantization, resolve_header_tensor,
 };
 #[allow(unused_imports)]
 pub(crate) use quant_scale::{QuantScaleDtype, resolve_quant_scale_dtype};
@@ -277,9 +286,9 @@ pub(crate) use delta::{DELTA_DEFAULT_CHUNK, DeltaConfig, DeltaGate};
 #[allow(unused_imports)]
 pub(crate) use builder::{
     PACKED_EXPERTS_ENV, Precision, ProjectionLayout, check_packed_supported, default_precision,
-    packed_experts_requested, precision_env_override, quant_in_graph,
-    resolve_pinned_precision_with_override, resolve_precision, resolve_precision_checked,
-    target_flags_with_rocm_target,
+    packed_experts_default, packed_experts_with_override, packed_runs_on, precision_env_override,
+    quant_in_graph, resolve_pinned_precision_with_override, resolve_precision,
+    resolve_precision_checked, target_flags_with_rocm_target,
 };
 /// Test support only (issue #3060): toggle the single-sequence decode scalar ABI
 /// per thread so the device gate can compile and run both the scalar and the
@@ -295,7 +304,7 @@ pub(crate) use model::{
     emit_delta_probe_with, emit_moe_probe, emit_moe_probe_with, emit_prefill,
     emit_prefill_embeddings, emit_prefill_embeddings_deepstack_diagnostics_with,
     emit_prefill_embeddings_deepstack_with, emit_prefill_embeddings_with, emit_prefill_with,
-    emit_ssm_probe, emit_ssm_probe_with, mrope_axis_selector,
+    emit_ssm_probe, emit_ssm_probe_with, graph_weight_shapes, mrope_axis_selector,
     validate_prefill_embeddings_attention_bias, validate_prefill_embeddings_metadata,
 };
 #[allow(unused_imports)]
@@ -2509,7 +2518,7 @@ mod tests {
             let mlir_path = directory.join(format!("{name}.mlir"));
             let vmfb_path = directory.join(format!("{name}.vmfb"));
             std::fs::write(&mlir_path, graph).unwrap();
-            let output = std::process::Command::new(&compiler)
+            let output = crate::tool_process::tool_command(&compiler)
                 .arg(&mlir_path)
                 .args([
                     "--iree-hal-target-device=local",
@@ -3541,7 +3550,9 @@ mod tests {
             .unwrap_or(4);
         let text = std::fs::read_to_string(&cfg_path).expect("read MLXCEL_DUMP_CONFIG");
         let mut cfg = Config::from_json_str(&text).expect("parse MoE config.json");
-        cfg.packed_experts = std::env::var("MLXCEL_DUMP_PACKED_EXPERTS").as_deref() == Ok("1");
+        cfg.declare_packed_experts(
+            std::env::var("MLXCEL_DUMP_PACKED_EXPERTS").as_deref() == Ok("1"),
+        );
         let dispatch = match std::env::var("MLXCEL_MOE_DISPATCH").as_deref() {
             Ok("decode") => moe::MoeDispatch::Decode,
             _ => moe::MoeDispatch::Prefill { chunk: None },

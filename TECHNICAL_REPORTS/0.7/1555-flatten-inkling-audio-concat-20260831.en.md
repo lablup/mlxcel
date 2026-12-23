@@ -73,7 +73,7 @@ A reference function is not independent when it calls the production primitive u
 
 ## 5. Review and Validation
 
-Independent quality review found no remaining findings. Security and performance review found no CRITICAL, HIGH, or MEDIUM issue. Its LOW observation—that a tolerance stored only in JSON could be increased together with the expected data—was resolved by pinning `2e-6` in the Rust test. Finalization found no remaining correctness, coverage, provenance, or file-size blocker.
+Independent quality review found no remaining findings. Security and performance review found no CRITICAL, HIGH, or MEDIUM issue. Its LOW observation (that a tolerance stored only in JSON could be increased together with the expected data) was resolved by pinning `2e-6` in the Rust test. Finalization found no remaining correctness, coverage, provenance, or file-size blocker.
 
 | Gate | Result |
 | --- | --- |

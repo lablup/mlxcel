@@ -1,4 +1,4 @@
-# PR #2771: Cap media DNS per domain, redact hop schemes, check the NAT64 registry
+# Technical Report: PR #2771 - Cap media DNS per domain, redact hop schemes, check the NAT64 registry
 
 **Date**: 2026-10-31 (written before merge; the PR is open as a draft)
 **Status**: Implementation complete at a955fe97 (commits fdc89ca2 and 72d5fc54, plus a merge of main). The targeted `server::media` tests, clippy, fmt and the two doc verifiers passed on GB10 (spark-102) per the PR body, and a real `mlxcel-server` check covered the NAT64 startup refusal and the hop-scheme redaction. At the time of writing every hosted check except `license/cla` was pending and a pre-merge local gate was running in the worktree

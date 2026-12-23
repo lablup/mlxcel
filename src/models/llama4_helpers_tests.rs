@@ -93,6 +93,9 @@ fn text_args_quantization_defaults_are_available_to_helpers() {
         attn_temperature_tuning: 0,
         floor_scale: 1,
         attn_scale: 1.0,
+        no_rope_layers: None,
+        no_rope_layer_interval: None,
+        layer_types: None,
         group_size: None,
         bits: None,
     };

@@ -1,4 +1,4 @@
-# PR #2674: Cap pre-auth handshake slots, type handshake rejections, authenticate disaggregated roles
+# Technical Report: PR #2674 - Cap pre-auth handshake slots, type handshake rejections, authenticate disaggregated roles
 
 **Date**: 2026-10-27
 **Status**: Completed (report written on the PR branch before merge)

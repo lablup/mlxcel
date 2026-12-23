@@ -193,7 +193,7 @@ pub async fn completions(
         }
     };
     let live = state.live();
-    if let Some(response) = super::chat_not_available(&state) {
+    if let Some(response) = super::generation_not_available(&state) {
         return response.into_response();
     }
 
@@ -349,18 +349,20 @@ async fn non_stream_completion(
 
     // Slot accounting (#1440): ties this request to a numbered slot for
     // GET /slots. Taken before `options` moves into the provider call.
-    let slot = state.slots.begin(
+    let slot = std::sync::Arc::new(state.slots.begin(
         &prompt,
         super::slots::slot_params_json(&options, false),
         Some(options.max_tokens as i64),
-    );
-    // Generate (blocking call handled by model provider's worker thread)
-    let result = state
-        .model_provider
-        .generate_with_live_with_prefill(prompt, options, &live, |stats| {
-            slot.on_prefill_progress(stats.prompt_tokens, stats.cached_tokens, stats.processed);
-        })
-        .map_err(generation_error_to_response)?;
+    ));
+    // Generate on the model provider's worker thread.
+    let result = super::nonstream_generation::generate_while_connected(
+        &state,
+        &live,
+        &slot,
+        super::nonstream_generation::GenerationInput::text(prompt, options),
+    )
+    .await
+    .map_err(generation_error_to_response)?;
     slot.finish(
         result.prompt_tokens,
         result.cached_tokens,
@@ -593,6 +595,8 @@ async fn stream_completion(
                     );
                 },
             );
+        // From here a client disconnect is not a cancel.
+        finish_events.generation_finished(result.as_ref().is_ok_and(|r| r.ran_to_end));
 
         if let Ok(r) = &result {
             slot.finish(

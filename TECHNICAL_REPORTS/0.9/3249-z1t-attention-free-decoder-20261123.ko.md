@@ -1,10 +1,9 @@
-# 기술 리포트: PR #3249 - Z1T-0 (z1t) attention-free AFT-conv 디코더
+# 기술 보고서: PR #3249 - Z1T-0 (z1t) attention-free AFT-conv 디코더
 
 **작성일**: 2026-11-23
-**리뷰어**: -
 **상태**: PR 열림 (closes #2364), M3 Ultra에서 vendored mlx-vlm z1t 모듈과 대조 검증
 **언어**: Rust
-**위험도**: Low (새 모델 패밀리이며, 공유 코드는 레지스트리, 메모리 분류, `Used by:` 주석만 수정)
+**위험도**: 낮음 (새 모델 패밀리이며, 공유 코드는 레지스트리, 메모리 분류, `Used by:` 주석만 수정)
 
 ---
 

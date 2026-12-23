@@ -1,8 +1,9 @@
-# PR #2472: Correct the sink attention Used by comment
+# Technical Report: PR #2472 - Correct the sink attention Used by comment
 
 **Date**: 2026-10-20
 **Status**: Implemented; PR open
-**Risk**: Low (six comment lines in the cxx bridge; no code change)
+**Languages**: Rust, C++
+**Risk Level**: Low (six comment lines in the cxx bridge; no code change)
 
 ## Summary
 

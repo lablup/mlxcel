@@ -1,7 +1,8 @@
-# PR #3549: Add Helm chart for mlxcel-server
+# Technical Report: PR #3549 - Add Helm chart for mlxcel-server
 
 **Date**: 2026-11-29
 **Status**: Merged (closes #3486), squash commit `0ecb30f4`. Part of epic #3488. Validated by lint, template checks and kind admission only; no pod ran mlxcel and no GPU node was available
+**Languages**: Python, Shell, YAML
 **Risk Level**: Medium (new deployment surface; no Rust code changed)
 
 ## Executive Summary

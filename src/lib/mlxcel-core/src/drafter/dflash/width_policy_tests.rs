@@ -255,3 +255,107 @@ fn a_winning_retry_resets_the_probe_period() {
     assert_eq!(policy.probe_period(), PROBE_AFTER_CLASSIC);
     assert!(policy.decide(1000) > 1);
 }
+
+/// Muse Glimmer 1.0 on an M3 Ultra (issue #4260): a one-row step on the
+/// verify kernel, then the drafted rounds at the two probed widths.
+fn glimmer_cost(width: usize) -> f64 {
+    match width {
+        1 => 33.2,
+        4 => 40.0,
+        16 => 62.0,
+        other => panic!("width {other} was never probed"),
+    }
+}
+
+fn drive_over_widths(
+    policy: &mut ExpectedThroughputWidth,
+    rounds: usize,
+    cost: impl Fn(usize) -> f64,
+    accepts: impl Fn(usize) -> bool,
+) -> Vec<usize> {
+    (0..rounds)
+        .map(|_| {
+            let width = policy.decide(1000);
+            if width == 1 {
+                let steps = policy.classic_run_len();
+                policy.record_classic_steps(steps, Some(cost(1)));
+            } else {
+                let accepted = (1..width).take_while(|&j| accepts(j)).count();
+                policy.record_round(width, accepted, cost(width));
+            }
+            width
+        })
+        .collect()
+}
+
+#[test]
+fn over_widths_starts_at_the_depth_and_never_leaves_the_list() {
+    let mut policy = ExpectedThroughputWidth::over_widths(&[4, 16], 4);
+    assert_eq!(policy.classic_run_len(), CLASSIC_MEASURE_STEPS);
+    let widths = drive_over_widths(&mut policy, 60, glimmer_cost, |_| true);
+    assert_eq!(widths[..3], [4, 4, 1], "warm-up, cost sample, classic run");
+    assert!(widths.iter().all(|w| [1, 4, 16].contains(w)), "{widths:?}");
+    assert!(
+        widths[10..].iter().all(|&w| w == 16),
+        "a drafter that is always right widens to the ceiling: {widths:?}"
+    );
+}
+
+#[test]
+fn over_widths_backs_off_a_drafter_that_never_pays() {
+    let mut policy = ExpectedThroughputWidth::over_widths(&[4, 16], 4);
+    let widths = drive_over_widths(&mut policy, 40, glimmer_cost, |_| false);
+    assert!(widths.iter().all(|&w| w != 16), "{widths:?}");
+    assert_eq!(policy.probe_period(), OVER_WIDTHS_PROBE_CAP);
+    let classic_steps = policy.rounds_at[0];
+    let drafted = policy.rounds_at[3];
+    assert!(
+        classic_steps > 40 * drafted,
+        "{classic_steps} classic steps against {drafted} drafted rounds"
+    );
+}
+
+#[test]
+fn over_widths_finishes_a_budget_below_every_candidate_classically() {
+    let policy = ExpectedThroughputWidth::over_widths(&[4, 16], 4);
+    assert_eq!(policy.decide(16), 4);
+    assert_eq!(policy.decide(3), 1);
+    assert_eq!(policy.decide(1), 1);
+    // A drafter that insists on its width starts there; an unusable list
+    // leaves classic steps only.
+    assert_eq!(ExpectedThroughputWidth::over_widths(&[8], 8).decide(100), 8);
+    assert_eq!(ExpectedThroughputWidth::over_widths(&[8], 4).decide(100), 8);
+    assert_eq!(ExpectedThroughputWidth::over_widths(&[], 4).decide(100), 1);
+}
+
+#[test]
+fn over_widths_extends_the_cost_line_past_the_widest_measured_width() {
+    let mut policy = ExpectedThroughputWidth::over_widths(&[4, 16], 4);
+    policy.record_round(4, 3, 40.0);
+    policy.record_round(4, 3, 40.0);
+    policy.record_classic_steps(3, Some(34.0));
+    assert_eq!(policy.cost_estimate(16), Some(64.0));
+    // The full-range policy keeps the flat estimate.
+    let mut flat = ExpectedThroughputWidth::new(8);
+    flat.record_classic_steps(1, Some(34.0));
+    assert_eq!(flat.cost_estimate(8), Some(34.0));
+}
+
+#[test]
+fn a_short_classic_run_over_widths_is_costed_by_its_whole_time() {
+    // Issue #4260: three pipelined 29 ms steps read as 17 ms each from the
+    // first read-back on, which made a drafter worth 1.2x look like a loss.
+    let measured = (3, 90.0, Some(17.3));
+    let mut policy = ExpectedThroughputWidth::over_widths(&[4, 16], 4);
+    policy.record_round(4, 1, 230.0);
+    policy.record_round(4, 1, 43.5);
+    let (steps, elapsed, steady) = measured;
+    let sample = policy.classic_cost_sample(steps, elapsed, steady);
+    assert_eq!(sample, Some(30.0));
+    policy.record_classic_steps(steps, sample);
+    assert_eq!(policy.decide(100), 4, "drafting pays: {}", policy.summary());
+
+    // The policy over every width keeps the steady time of its longer runs.
+    let every = ExpectedThroughputWidth::new(8);
+    assert_eq!(every.classic_cost_sample(steps, elapsed, steady), steady);
+}

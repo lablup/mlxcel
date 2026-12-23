@@ -1,4 +1,4 @@
-# PR #4239 - Llama 4 chunked attention and top-1 routed MoE on OpenXLA
+# Technical Report: PR #4239 - Llama 4 chunked attention and top-1 routed MoE on OpenXLA
 
 **Date**: 2026-12-22
 **Status**: Complete, report recorded before merge (closes #4201, part of epic #4202)

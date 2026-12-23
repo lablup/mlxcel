@@ -1,7 +1,9 @@
-# PR #3530: Let the ROCm hsaco disk cache trust a container volume root
+# Technical Report: PR #3530 - Let the ROCm hsaco disk cache trust a container volume root
 
 **Date**: 2026-11-29
 **Status**: Merged as `76599fcab` (closes #3527; part of epic #3488). 18 files, +1246 / -47. Validated on one ROCm host (gfx1151) with user-owned volume roots; root-owned roots, Windows, CUDA and Metal builds of the bridge change, multi-architecture hosts and a Kubernetes pod were not run
+**Languages**: Rust, C++, Python, Shell
+**Risk Level**: Low
 
 ## Executive Summary
 

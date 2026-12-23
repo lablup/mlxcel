@@ -2,6 +2,7 @@
 
 **Date**: 2026-11-23
 **Status**: Completed
+**Languages**: Rust
 **Risk Level**: Low (metrics bookkeeping only; no request-path behavior, cache contents, metric names or HELP text change)
 
 ## Executive Summary

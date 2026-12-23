@@ -1,4 +1,4 @@
-# PR #2818: Prune raw logs from benchmark data
+# Technical Report: PR #2818 - Prune raw logs from benchmark data
 
 **Date**: 2026-11-01 (generated before merge)
 **Status**: In review

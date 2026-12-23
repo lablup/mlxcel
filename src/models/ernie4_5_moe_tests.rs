@@ -544,3 +544,34 @@ fn checkpoint_layout_refuses_malformed_numbered_experts() {
     let err = load_err(&long);
     assert!(err.contains("expected 3 experts"), "{err}");
 }
+
+/// The model load applies the rule the OpenXLA reader shares (issue #4245):
+/// the correction bias on every MoE layer or on none. The shipped
+/// `modeling_ernie4_5_moe.py` creates `moe_statics` on all of them or none.
+#[test]
+fn model_load_refuses_a_correction_bias_on_some_moe_layers() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut args = tiny_routed_args();
+    args.num_hidden_layers += 1;
+    args.moe_layer_end_index = None;
+    let moe: Vec<usize> = (0..args.num_hidden_layers)
+        .filter(|&li| args.is_moe_layer(li))
+        .collect();
+    assert!(moe.len() > 1, "a partial set needs two MoE layers");
+    let experts = args.moe_num_experts as i32;
+    let bias = |li: usize| format!("model.layers.{li}.mlp.moe_statics.e_score_correction_bias");
+    let load = |layers: &[usize]| {
+        let mut weights = tiny_routed_weights(&args);
+        for &li in layers {
+            weights.insert(bias(li), mlxcel_core::zeros(&[1, experts], dtype::FLOAT32));
+        }
+        Ernie45MoeModel::from_weights(&weights, &args).map(|_| ())
+    };
+    load(&[]).expect("no bias loads");
+    load(&moe).expect("a bias on every MoE layer loads");
+    let err = load(&moe[..1]).expect_err("a partial set is refused");
+    assert!(
+        err.contains(&format!("on 1 of its {} MoE layers", moe.len())),
+        "{err}"
+    );
+}

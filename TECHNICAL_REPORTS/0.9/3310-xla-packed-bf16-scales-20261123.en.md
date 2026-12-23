@@ -1,7 +1,9 @@
-# PR #3310: Accept bf16 scales and biases on the OpenXLA packed quant path
+# Technical Report: PR #3310 - Accept bf16 scales and biases on the OpenXLA packed quant path
 
 **Date**: 2026-11-23
 **Status**: PR open (closes #603). Validated on ROCm gfx1151 with IREE `hip`. The CUDA run on GB10 (`MLXCEL_XLA_DEVICE=cuda`, qwen3-0.6b-4bit packed against dequant-at-load) is pending.
+**Languages**: Rust, C++, MLIR
+**Risk Level**: Low
 
 ## Executive Summary
 

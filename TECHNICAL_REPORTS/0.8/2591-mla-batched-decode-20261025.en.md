@@ -1,8 +1,9 @@
-# Technical Report: PR #2591 — MLA batched decode
+# Technical Report: PR #2591 - MLA batched decode
 
-**Date:** 2026-10-25
-
-**Related issues:** #2560, #2566, #2587
+**Date**: 2026-10-25
+**Status**: Completed
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

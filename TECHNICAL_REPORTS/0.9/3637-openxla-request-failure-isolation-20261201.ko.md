@@ -1,4 +1,9 @@
-# PR #3637 — OpenXLA 요청 오류 격리
+# 기술 보고서: PR #3637 - OpenXLA 요청 오류 격리
+
+**작성일**: 2026-12-01
+**상태**: 완료
+**언어**: Rust
+**위험도**: 낮음
 
 2026-12-01 · [PR #3637](https://github.com/lablup/mlxcel/pull/3637) · [이슈 #3395](https://github.com/lablup/mlxcel/issues/3395)
 

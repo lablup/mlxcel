@@ -2,6 +2,7 @@
 
 **Date**: 2026-11-23
 **Status**: Completed
+**Languages**: Rust, Python
 **Risk Level**: Low (active only when the served embedder is multi-vector and no reranker is configured; the probability reranker kinds keep their existing checks)
 
 ## Executive Summary
@@ -10,7 +11,7 @@ When the served embedding model is multi-vector (LFM2.5-ColBERT, ColIdefics3, Co
 
 ## 1. Problem Statement
 
-#1414 added `crate::embeddings::maxsim`, and `mlxcel embed` printed a MaxSim matrix for the col* embedders. HTTP had no scoring endpoint. A client that wanted "which document answers this query" had to download every document's `[num_tokens, 128]` matrix from `/v1/embeddings` (1776 rows for the two-page ColIdefics3 example) and run MaxSim itself. #3245 added LFM2.5-ColBERT, a text-only multi-vector embedder that is cheap enough to serve as a reranker, which made the gap more visible.
+#1414 added `crate::embeddings::maxsim`, and `mlxcel embed` printed a MaxSim matrix for the col* embedders. HTTP had no scoring endpoint. A client that wanted "which document answers this query" had to download every document's `[num_tokens, 128]` matrix from `/v1/embeddings` (1776 rows for the two-page ColIdefics3 example) and run MaxSim itself. #3245 added LFM2.5-ColBERT, a text-only multi-vector embedder that is cheap enough to run as a reranker, which made the gap more visible.
 
 ## 2. What Changed
 

@@ -1,8 +1,9 @@
-# PR #2277: Atomic and exclusive `split-mtp` output
+# Technical Report: PR #2277 - Atomic and exclusive `split-mtp` output
 
 **Date**: 2026-10-12
 **Status**: Implemented, reviewed, and verified with the original GLM-4.7-Flash checkpoint
-**Risk**: Medium (checkpoint output commit semantics and a byte-compatible safetensors writer)
+**Languages**: Rust
+**Risk Level**: Medium (checkpoint output commit semantics and a byte-compatible safetensors writer)
 
 ## Summary
 

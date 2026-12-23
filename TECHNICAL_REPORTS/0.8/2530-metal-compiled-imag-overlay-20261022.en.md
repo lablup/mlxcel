@@ -1,7 +1,9 @@
-# PR #2530: Drop the Metal compiled.cpp overlay that zeroed fused imag()
+# Technical Report: PR #2530 - Drop the Metal compiled.cpp overlay that zeroed fused imag()
 
 **Date**: 2026-10-22
 **Status**: Completed (PR open, closes #2333)
+**Languages**: Rust, C++
+**Risk Level**: Low
 
 ## Executive Summary
 

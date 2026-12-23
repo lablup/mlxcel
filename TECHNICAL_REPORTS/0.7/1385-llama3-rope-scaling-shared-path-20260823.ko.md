@@ -1,9 +1,9 @@
 # 기술 보고서: PR #1385 - 공유 Llama 경로에 llama3 rope_scaling 적용
 
-**날짜**: 2026-08-23
+**작성일**: 2026-08-23
 **작성자**: 신정규
 **상태**: 완료
-**언어/기술**: Rust (MLX FFI), Metal (fused 런처 게이팅)
+**언어**: Rust (MLX FFI), Metal (fused 런처 게이팅)
 **위험도**: 높음 (하나의 어텐션 구현을 공유하는 Llama 3.x, Qwen2, VLM 8계열의 디코드 수치가 바뀐다)
 
 ---

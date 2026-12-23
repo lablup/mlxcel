@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-12
 **Author**: mlxcel maintainers
-**Reviewer**: implementation review cycle (implementation review, security and performance review)
 **Status**: Completed (the pinned b10621 executable was unavailable for direct comparison)
 **Languages**: Rust, JSON, Markdown
 **Risk Level**: Medium (cross-route observability and shared slot state; inference arithmetic is unchanged)
@@ -58,7 +57,7 @@ The provider already owns the synchronous event-drain boundary used by streaming
 
 ### Cache effective context in `AppState`
 
-The first implementation reused the correct checkpoint-resolution function but called it on every metadata request. Because `/slots` is commonly polled, that made an observability endpoint reread and parse `config.json` repeatedly. Startup resolution preserves the same fallback chain—explicit per-slot value, checkpoint context, then 4096—while reducing endpoint access to a field read.
+The first implementation reused the correct checkpoint-resolution function but called it on every metadata request. Because `/slots` is commonly polled, that made an observability endpoint reread and parse `config.json` repeatedly. Startup resolution preserves the same fallback chain (explicit per-slot value, checkpoint context, then 4096) while reducing endpoint access to a field read.
 
 ---
 
@@ -83,9 +82,9 @@ Prefill observations perform constant-size counter updates under the existing sl
 
 - Full workspace gate on the primary implementation commit: `cargo test --workspace --profile test-fast --features metal,accelerate` exited successfully with zero failures.
 - Final review commit:
-  - `RUSTC_WRAPPER= cargo test --profile test-fast ctx_size_zero` — 3 matching route tests passed.
-  - `RUSTC_WRAPPER= cargo clippy --all-targets --features metal,accelerate -- -D warnings` — passed.
-  - `cargo fmt --check` and `git diff --check` — passed.
+  - `RUSTC_WRAPPER= cargo test --profile test-fast ctx_size_zero`: 3 matching route tests passed.
+  - `RUSTC_WRAPPER= cargo clippy --all-targets --features metal,accelerate -- -D warnings`: passed.
+  - `cargo fmt --check` and `git diff --check`: passed.
   - Final GitHub CI: crate versions, kernel dtype keys, license headers, compatibility manifest, cross-repository references, cargo-deny, cargo-fmt, cargo-clippy, and OpenXLA feature compile passed.
 - Focused slot/provider/manifest suites passed, including prefill observation forwarding and queued-request isolation.
 - Real checkpoint `models/gemma-3-1b-it-4bit`:
@@ -109,4 +108,3 @@ The exact pinned llama-server b10621 runtime measurement could not be repeated b
 
 - Unified KV budgeting and auto-`--parallel` context geometry remain explicitly out of scope and are tracked by issue #1815.
 - Re-run the long-prompt parallel 1/2 comparison if the pinned b10621 executable becomes available; do not use a later llama-server build as a silent substitute.
-

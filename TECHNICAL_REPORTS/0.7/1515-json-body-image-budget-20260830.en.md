@@ -27,7 +27,7 @@ The derived limit is applied as the default extractor limit for the route table.
 
 ### 2.3 Bound extreme configurations
 
-Zero-image configurations keep Axum's 2 MiB default rather than shrinking ordinary JSON capacity. Arithmetic overflow and extreme operator values clamp to a 2 GiB ceiling instead of creating an effectively unbounded buffered JSON allocation path. Per-image payload, count, dimension, and decoder allocation checks still run after parsing and enforce the exact configured media limits.
+Zero-image configurations keep Axum's 2 MiB default rather than shrinking ordinary JSON capacity. Arithmetic overflow and extreme operator values clamp to a 2 GiB ceiling instead of leaving buffered JSON allocations unbounded. Per-image payload, count, dimension, and decoder allocation checks still run after parsing and enforce the exact configured media limits.
 
 ### 2.4 Normalize extractor 413 responses
 

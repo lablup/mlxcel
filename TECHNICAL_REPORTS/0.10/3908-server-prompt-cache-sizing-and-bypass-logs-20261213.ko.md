@@ -1,7 +1,6 @@
-# PR #3908: Nemotron-H와 Mellum prompt-cache snapshot 크기 산정, cache 우회 로그, Mellum temperature 0 차이 원인 정리
+# 기술 보고서: PR #3908 - Nemotron-H와 Mellum prompt-cache snapshot 크기 산정, cache 우회 로그, Mellum temperature 0 차이 원인 정리
 
 **작성일**: 2026-12-13
-**리뷰어**: -
 **상태**: 후속 조치 필요 (작성 시점에 open draft, #3898 종료 예정)
 **언어**: Rust
 **위험도**: 낮음 (store 크기 산정과 로그 줄만 변경, 무엇을 cache하고 adopt하는지는 바꾸지 않음)

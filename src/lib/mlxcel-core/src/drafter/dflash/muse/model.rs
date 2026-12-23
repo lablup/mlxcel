@@ -58,6 +58,24 @@ impl MuseAssistantDecoderLayer {
         ffi::add(&h, &mlp)
     }
 
+    /// [`Self::forward`] for rows with separate contexts; see
+    /// [`MuseAssistantAttention::forward_rows`].
+    fn forward_rows(
+        &self,
+        x: &MlxArray,
+        context: &MlxArray,
+        context_rows: &[i32],
+        caches: &mut [&mut MuseAssistantContextCache],
+    ) -> UniquePtr<MlxArray> {
+        let normed = self.input_layernorm.forward(x);
+        let attn = self
+            .self_attn
+            .forward_rows(&normed, context, context_rows, caches);
+        let h = ffi::add(x, &attn);
+        let normed = self.post_attention_layernorm.forward(&h);
+        ffi::add(&h, &self.mlp.forward(&normed))
+    }
+
     fn from_weights(
         weights: &WeightMap,
         prefix: &str,
@@ -292,20 +310,7 @@ impl MuseAssistantModel {
         // `[1, S, 5 * 6656]` slab alone is 1.1 GB in f16, and projecting all
         // of it to throw away seven eighths cost that again in the cast and
         // in `fc`'s output.
-        let window = self.sliding_cache_window;
-        let incoming = ffi::array_shape(target_hidden);
-        let target_hidden = if incoming.len() == 3 && incoming[1] > window {
-            for cache in caches.iter_mut() {
-                cache.skip(incoming[1] - window);
-            }
-            ffi::slice(
-                target_hidden,
-                &[0, incoming[1] - window, 0],
-                &[incoming[0], incoming[1], incoming[2]],
-            )
-        } else {
-            ffi::copy(target_hidden)
-        };
+        let target_hidden = self.within_window(target_hidden, caches);
 
         // Both inputs come from the target: the residual streams and the
         // embedding lookup. Cast them to the drafter's own dtype so the
@@ -327,6 +332,61 @@ impl MuseAssistantModel {
         }
         let h = self.norm.forward(&h);
         self.head().forward(&h)
+    }
+
+    /// The newest `window` rows of `[B, S, dim]` `target_hidden`, telling
+    /// `caches` about the rows dropped.
+    fn within_window(
+        &self,
+        target_hidden: &MlxArray,
+        caches: &mut [MuseAssistantContextCache],
+    ) -> UniquePtr<MlxArray> {
+        let window = self.sliding_cache_window;
+        let incoming = ffi::array_shape(target_hidden);
+        if incoming.len() != 3 || incoming[1] <= window {
+            return ffi::copy(target_hidden);
+        }
+        for cache in caches.iter_mut() {
+            cache.skip(incoming[1] - window);
+        }
+        ffi::slice(
+            target_hidden,
+            &[0, incoming[1] - window, 0],
+            &[incoming[0], incoming[1], incoming[2]],
+        )
+    }
+
+    /// [`Self::forward`] for a window of rows with separate contexts (issue
+    /// #4260): `block` is `[rows, bs]`, `target_hidden[r]` is row `r`'s
+    /// `[1, S_r, dim]` new context (`S_r >= 1`) and `caches[r]` its per-layer
+    /// windows. Row `r` of the `[rows, bs, vocab]` result is what `forward`
+    /// computes for that row alone, up to the kernels' row-count rounding.
+    pub fn forward_rows(
+        &self,
+        block: &MlxArray,
+        target_hidden: &[&MlxArray],
+        caches: &mut [&mut Vec<MuseAssistantContextCache>],
+    ) -> UniquePtr<MlxArray> {
+        let hidden: Vec<UniquePtr<MlxArray>> = target_hidden
+            .iter()
+            .zip(caches.iter_mut())
+            .map(|(hidden, caches)| self.within_window(hidden, caches))
+            .collect();
+        let context_rows: Vec<i32> = hidden.iter().map(|h| ffi::array_shape(h)[1]).collect();
+        let refs: Vec<&MlxArray> = hidden.iter().map(|h| &**h).collect();
+        let packed = crate::concatenate_many(&refs, 1);
+        let embedded = self.embed().forward(block);
+        let (mut h, packed) = match self.dense_dtype() {
+            Some(dtype) => (ffi::astype(&embedded, dtype), ffi::astype(&packed, dtype)),
+            None => (embedded, packed),
+        };
+        let context = self.output_norm_enc.forward(&self.fc.forward(&packed));
+        for (idx, layer) in self.layers.iter().enumerate() {
+            let mut layer_caches: Vec<&mut MuseAssistantContextCache> =
+                caches.iter_mut().map(|row| &mut row[idx]).collect();
+            h = layer.forward_rows(&h, &context, &context_rows, &mut layer_caches);
+        }
+        self.head().forward(&self.norm.forward(&h))
     }
 
     /// Greedy draft: `block_size - 1` argmax proposals for the masked

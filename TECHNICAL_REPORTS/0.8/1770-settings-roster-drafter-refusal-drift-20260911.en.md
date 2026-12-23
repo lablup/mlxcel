@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-11
 **Author**: mlxcel maintainers
-**Reviewer**: post-merge workspace gate on main `58dc9693`
 **Status**: Pre-merge (both repaired suites pass under their own filters, clippy and fmt clean; the workspace gate is re-run on main after this merges and is expected to report only #1769)
 **Languages**: Rust
 **Risk Level**: Low (no arithmetic and no request path; two roster entries, three match arms, one assertion substring, one test rename)
@@ -25,7 +24,7 @@ The third failure, `fp8_block_requantize_matches_direct_path`, is not drift. It 
 
 `src/server/runtime_settings.rs` publishes the management settings surface behind `GET /v1/settings` and `GET /settings`. `schema()` does not reflect over `ServerConfig`. It iterates `CLASSIFIED_SERVER_CONFIG_FIELDS`, a hand-maintained `&[&str]` whose doc comment states the intent plainly: every field declared on `ServerConfig`, in source order, so that "a future field cannot silently miss the settings schema."
 
-The word doing the work is *silently*. Because `schema()` iterates the roster rather than the struct, a field absent from the roster is not an error at any level; it is simply not published. A server started with `--video-max-frames 8` answers `GET /v1/settings` with a schema and a current-values map that never mention the flag the operator set, and nothing in the process says so.
+The word doing the work is *silently*. Because `schema()` iterates the roster rather than the struct, a field absent from the roster produces no error and is omitted from the published schema. A server started with `--video-max-frames 8` answers `GET /v1/settings` with a schema and a current-values map that never mention the flag the operator set, and nothing in the process says so.
 
 `server_config_schema_classifies_all_105_fields` is the guard for that. It re-reads `config.rs` at compile time through `include_str!`, parses the `pub` field names out of the `ServerConfig` declaration, and asserts three things: the declared count, the roster equal to the declared list including order, and the schema's own name list equal to the roster mapped through `api_name`. #1759 pushed the declared count to 107 while the roster stayed at 105, and the first assertion fired with the message it was written to give, `ServerConfig field count changed`.
 
@@ -157,4 +156,4 @@ Refs #1322, #1339, #1343, #1769. Repairs drift introduced by #1759 (`41a0adc9`) 
 
 A test correctly scoped to a diff cannot, in principle, cover the contract that diff breaks somewhere else. The two failures here are the two ways that plays out: one test was in the right target under the wrong filter, the other in a target the invocation never built. Both authors ran a defensible scope and both defects reached main anyway, because what they violated was not a property of either branch. It was a property of the merged tree, which neither branch had.
 
-So a wide gate is not redundancy over the narrow ones; it measures a different object. The narrow run answers whether the change works. The wide run on merged main is the only one that answers whether the tree still agrees with itself, and it is the cheapest place to learn that two knobs are missing from an API before an operator finds out by setting one.
+A wide gate therefore measures a different property than the narrow ones rather than duplicating them. The narrow run answers whether the change works. The wide run on merged main is the only one that answers whether the tree still agrees with itself, and it is the cheapest place to learn that two knobs are missing from an API before an operator finds out by setting one.

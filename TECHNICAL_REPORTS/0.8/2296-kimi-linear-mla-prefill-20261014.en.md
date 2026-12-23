@@ -1,10 +1,9 @@
-# PR #2296: Restore finite Kimi Linear MLA prefill
+# Technical Report: PR #2296 - Restore finite Kimi Linear MLA prefill
 
 **Date**: 2026-10-14
-
 **Status**: Implemented and independently reviewed; focused and pinned-checkpoint validation passed
-
-**Risk**: Medium (causal masking in Kimi Linear's full-attention layers)
+**Languages**: Rust
+**Risk Level**: Medium (causal masking in Kimi Linear's full-attention layers)
 
 ## Summary
 

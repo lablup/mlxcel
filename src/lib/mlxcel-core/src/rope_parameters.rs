@@ -29,12 +29,16 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
 /// Copy a nested `rope_parameters` block into the flat `rope_theta`,
-/// `partial_rotary_factor` and `rope_scaling` keys, when the flat keys are
-/// absent.
+/// `partial_rotary_factor` and `rope_scaling` keys.
 ///
-/// A flat key that is present and non-null always wins over the nested one.
+/// A nested base or factor replaces the flat one (#4245), the order
+/// transformers 5 documents in `convert_rope_params_to_dict`: the
+/// `rope_parameters` values first, then the flat keys. The exception is its
+/// legacy case: a non-empty flat `rope_scaling` replaces a one-block
+/// `rope_parameters` as a whole there, so a flat base or factor stays when both
+/// are present, and a nested one only fills a missing flat key.
 ///
-/// `rope_scaling` is filled (unless the config already has a non-null one)
+/// `rope_scaling` is filled (unless the config already has a non-empty one)
 /// when the block names a non-default scheme or carries keys beyond the base
 /// and the scheme name, such as the MRoPE `mrope_section` that transformers 4
 /// kept in `rope_scaling` and transformers 5 moved here. It is the block
@@ -76,20 +80,34 @@ pub fn lift_rope_parameters(config: &mut Value) {
         (params.clone(), None, None)
     };
 
-    copy_number_if_absent(obj, "rope_theta", main.get("rope_theta"));
-    copy_number_if_absent(
-        obj,
-        "partial_rotary_factor",
-        main.get("partial_rotary_factor"),
-    );
+    let legacy_scaling = obj
+        .get("rope_scaling")
+        .and_then(Value::as_object)
+        .is_some_and(|scaling| !scaling.is_empty());
+    let keep_flat = legacy_scaling && !per_layer_type;
+    for key in ["rope_theta", "partial_rotary_factor"] {
+        copy_number(obj, key, main.get(key), keep_flat);
+    }
     if let Some(sliding) = &sliding {
-        copy_number_if_absent(obj, "rope_local_base_freq", sliding.get("rope_theta"));
+        copy_number(
+            obj,
+            "rope_local_base_freq",
+            sliding.get("rope_theta"),
+            false,
+        );
     }
     if let Some(compress) = &compress {
-        copy_number_if_absent(obj, "compress_rope_theta", compress.get("rope_theta"));
+        copy_number(
+            obj,
+            "compress_rope_theta",
+            compress.get("rope_theta"),
+            false,
+        );
     }
 
-    if obj.get("rope_scaling").is_some_and(|v| !v.is_null()) {
+    // An empty `rope_scaling` counts as absent, as it does for the base above.
+    let empty = |v: &Value| v.is_null() || v.as_object().is_some_and(Map::is_empty);
+    if obj.get("rope_scaling").is_some_and(|v| !empty(v)) {
         return;
     }
     if let Some(scaling) = scaling_block(main).or_else(|| compress.and_then(scaling_block)) {
@@ -123,8 +141,10 @@ fn scaling_block(mut block: Map<String, Value>) -> Option<Map<String, Value>> {
     Some(block)
 }
 
-fn copy_number_if_absent(obj: &mut Map<String, Value>, key: &str, nested: Option<&Value>) {
-    if obj.get(key).is_none_or(Value::is_null)
+/// Write a nested number to the flat `key`, over a flat value unless
+/// `keep_flat`.
+fn copy_number(obj: &mut Map<String, Value>, key: &str, nested: Option<&Value>, keep_flat: bool) {
+    if (!keep_flat || obj.get(key).is_none_or(Value::is_null))
         && let Some(value) = nested.filter(|v| v.is_number())
     {
         obj.insert(key.to_string(), value.clone());

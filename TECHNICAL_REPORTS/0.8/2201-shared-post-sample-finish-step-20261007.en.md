@@ -1,11 +1,8 @@
 # Technical Report: PR #2201 - One post-sample finish step for every CLI and server decode site
 
 **Date**: 2026-10-07
-
 **Status**: Implemented and verified on GB10; pending merge.
-
 **Languages**: Rust
-
 **Risk Level**: Medium. Every decode site now finishes through one function. Greedy output is byte-identical before and after on two real checkpoints. Four small, disclosed ordering or cadence changes remain, and they are unreachable or have no effect under default settings.
 
 ## Executive Summary

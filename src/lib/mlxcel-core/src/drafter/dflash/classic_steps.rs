@@ -22,6 +22,13 @@
 //! decode is: step `i + 1` is built on the lazy argmax of step `i` and
 //! queued before step `i` is read back. Each step's captured hidden row is
 //! kept for the next draft.
+//!
+//! A step picks its token by the rule the drafted rounds of the same run use
+//! (issue #4260): the argmax of the biased logits, or the request's sampler
+//! where the round loop samples its verify rows
+//! ([`super::sampled_verify::uses_sampled_verify`]). A sampler that reads the
+//! token history needs each token on the host before the next draw, so such a
+//! run is not pipelined.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -30,7 +37,8 @@ use cxx::UniquePtr;
 
 use super::round_loop::{SpeculativeTarget, argmax_logits_to_array, per_position_logprobs};
 use crate::ffi::{self, MlxArray};
-use crate::sampling::{LogprobsConfig, TokenLogprobData};
+use crate::generate::SamplingConfig;
+use crate::sampling::{LogprobsConfig, SamplerState, TokenLogprobData};
 
 /// What a run of classic steps produced.
 pub(super) struct ClassicRun {
@@ -50,6 +58,89 @@ pub(super) struct ClassicRun {
     pub(super) step_ms: Option<f64>,
 }
 
+/// How a classic step turns its logits row into a token, and which forward it
+/// runs.
+pub(super) struct ClassicRule<'a> {
+    /// The request's sampler; its token bias applies under both rules.
+    pub(super) sampler: &'a SamplingConfig,
+    /// Draw from `sampler` (the drafted rounds sample their verify rows)
+    /// instead of taking the argmax.
+    pub(super) sampled: bool,
+    /// The tokens before the first step's draw, `bonus` included. Read only by
+    /// a sampled step whose sampler needs history.
+    pub(super) history: Vec<i32>,
+    /// The run's penalty state ([`super::sampled_verify::sample_verify_rows`]).
+    pub(super) state: &'a mut Option<SamplerState>,
+    /// Absolute position of the first step's token, for a keyed draw (#4135).
+    pub(super) base_position: Option<usize>,
+    /// Passed to [`SpeculativeTarget::classic_step_forward`].
+    pub(super) reproducible: bool,
+}
+
+impl ClassicRule<'_> {
+    fn serial(&self) -> bool {
+        self.sampled && self.sampler.needs_token_history()
+    }
+
+    /// The step's lazy token (`int32`) and the logits its log-probability is
+    /// reported from, both of step `step`.
+    fn pick(
+        &mut self,
+        logits: &MlxArray,
+        step: usize,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        if self.sampled {
+            let (token, adjusted) = super::sampled_verify::sample_with_state(
+                logits,
+                self.sampler,
+                &self.history,
+                self.state,
+                self.base_position.map(|base| base + step),
+            );
+            let vocab = ffi::array_shape(logits)[2];
+            return (
+                ffi::astype(&token, crate::dtype::INT32),
+                ffi::reshape(&adjusted, &[1, 1, vocab]),
+            );
+        }
+        let logits = if self.sampler.token_bias.is_empty() {
+            crate::copy(logits)
+        } else {
+            crate::sampling::apply_token_bias(logits, &self.sampler.token_bias)
+        };
+        let token = ffi::astype(&argmax_logits_to_array(&logits, 1), crate::dtype::INT32);
+        (token, logits)
+    }
+}
+
+/// One launched step: its lazy token, the logits row it came from and the
+/// drafter's hidden row.
+struct InFlight {
+    token: UniquePtr<MlxArray>,
+    logits: UniquePtr<MlxArray>,
+    hidden: UniquePtr<MlxArray>,
+}
+
+impl ClassicRun {
+    /// Read `step` back and commit it. Returns whether it was an EOS.
+    fn commit(
+        &mut self,
+        step: InFlight,
+        eos_token_ids: &[i32],
+        logprobs_config: &LogprobsConfig,
+    ) -> bool {
+        let value = super::materialize_argmax_i32_vec(&step.token, 1)[0];
+        if logprobs_config.enabled {
+            let lp = per_position_logprobs(&step.logits, &[value], logprobs_config);
+            self.logprobs.push(lp.and_then(|v| v.into_iter().next()));
+        }
+        self.tokens.push(value);
+        self.hidden.push(step.hidden);
+        self.hit_eos = eos_token_ids.contains(&value);
+        self.hit_eos
+    }
+}
+
 /// Run up to `steps` classic steps from `bonus`, stopping after an EOS
 /// token or once `cancel` is set. A step queued past an EOS is dropped
 /// unread; generation ends there, so the row it appended is never used.
@@ -63,6 +154,7 @@ pub(super) fn run_classic_steps<T: SpeculativeTarget>(
     eos_token_ids: &[i32],
     cancel: &AtomicBool,
     logprobs_config: &LogprobsConfig,
+    mut rule: ClassicRule<'_>,
 ) -> ClassicRun {
     let started = Instant::now();
     let mut run = ClassicRun {
@@ -75,14 +167,21 @@ pub(super) fn run_classic_steps<T: SpeculativeTarget>(
     };
     let mut first_read: Option<Instant> = None;
     let mut input = ffi::from_slice_i32(&[bonus], &[1, 1]);
-    let mut in_flight: Option<(T::VerifyOut, UniquePtr<MlxArray>, UniquePtr<MlxArray>)> = None;
+    let serial = rule.serial();
+    let mut in_flight: Option<InFlight> = None;
     for step in 0..=steps {
+        if serial && let Some(previous) = in_flight.take() {
+            let eos = run.commit(previous, eos_token_ids, logprobs_config);
+            first_read.get_or_insert_with(Instant::now);
+            rule.history.extend(run.tokens.last());
+            if eos {
+                break;
+            }
+        }
         let launched = (step < steps && !cancel.load(Ordering::Relaxed)).then(|| {
-            let out = target.verify_forward_with_capture_layers(&input, caches, capture_layer_ids);
-            let token = ffi::astype(
-                &argmax_logits_to_array(target.verify_logits(&out), 1),
-                crate::dtype::INT32,
-            );
+            let out =
+                target.classic_step_forward(&input, caches, capture_layer_ids, rule.reproducible);
+            let (token, logits) = rule.pick(target.verify_logits(&out), step);
             let hidden = target.concat_hidden_for_drafter(&out);
             // SAFETY: both arrays live until this closure returns, and the
             // bridge consumes the pointer slice synchronously.
@@ -91,20 +190,16 @@ pub(super) fn run_classic_steps<T: SpeculativeTarget>(
                 ffi::async_eval_all(&evals);
             }
             input = ffi::reshape(&token, &[1, 1]);
-            (out, token, hidden)
-        });
-        if let Some((out, token, hidden)) = in_flight.take() {
-            let value = super::materialize_argmax_i32_vec(&token, 1)[0];
-            first_read.get_or_insert_with(Instant::now);
-            if logprobs_config.enabled {
-                let lp =
-                    per_position_logprobs(target.verify_logits(&out), &[value], logprobs_config);
-                run.logprobs.push(lp.and_then(|v| v.into_iter().next()));
+            InFlight {
+                token,
+                logits,
+                hidden,
             }
-            run.tokens.push(value);
-            run.hidden.push(hidden);
-            if eos_token_ids.contains(&value) {
-                run.hit_eos = true;
+        });
+        if let Some(previous) = in_flight.take() {
+            let eos = run.commit(previous, eos_token_ids, logprobs_config);
+            first_read.get_or_insert_with(Instant::now);
+            if eos {
                 break;
             }
         }

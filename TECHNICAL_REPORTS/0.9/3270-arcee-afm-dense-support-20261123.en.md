@@ -2,6 +2,7 @@
 
 **Date**: 2026-11-23
 **Status**: Open (draft PR, written before merge)
+**Languages**: Rust, Python
 **Risk Level**: Low (a new model type; shared code changes are documentation-only `/// Used by:` and roster lines)
 
 ## Executive Summary

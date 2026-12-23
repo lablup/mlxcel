@@ -1,4 +1,4 @@
-# PR #4126 - Honor `chat_template_type` and render DeepSeek V3.2 natively
+# Technical Report: PR #4126 - Honor `chat_template_type` and render DeepSeek V3.2 natively
 
 **Date**: 2026-12-19
 **Status**: Complete (closes #4123; real DeepSeek V3.2 4-bit checkpoint answers correctly)

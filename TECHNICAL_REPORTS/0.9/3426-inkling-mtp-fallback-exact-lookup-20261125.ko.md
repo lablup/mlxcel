@@ -1,8 +1,9 @@
-# PR #3426: Inkling MTP classic decode fallback, exact prompt lookup 처리량, Inkling 서버 lookup 테스트
+# 기술 보고서: PR #3426 - Inkling MTP classic decode fallback, exact prompt lookup 처리량, Inkling 서버 lookup 테스트
 
-**날짜**: 2026-11-25
-
+**작성일**: 2026-11-25
 **상태**: draft PR(#3425를 닫는다). M3 Ultra(512 GB)에서 검증했다. 좁은 lib 테스트, ignored 서버 e2e 테스트, clippy, contract check를 통과했다. 항목 3의 수용 기준 하나는 충족하지 못했다.
+**언어**: Rust
+**위험도**: 낮음
 
 ## 요약
 

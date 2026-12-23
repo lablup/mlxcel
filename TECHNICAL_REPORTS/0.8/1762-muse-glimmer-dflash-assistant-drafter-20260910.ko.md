@@ -2,10 +2,9 @@
 
 **작성일**: 2026-09-10
 **작성자**: mlxcel maintainers
-**리뷰어**: 구현 및 머지 전 리뷰 라운드
 **상태**: 완료 (Apple M5 Max / Metal에서 `models/muse-glimmer-30b-4bit`와 `models/muse-glimmer-30b-assistant-bf16`를 짝지어 검증. 공용 머신이라 `--workspace` 게이트는 로컬에서 돌리지 않았고, 좁은 범위 실행과 CI가 그 자리를 대신한다)
 **언어**: Rust, Markdown
-**위험도**: Medium (세 번째 계열이 DFlash 라운드 루프에 합류하고, 루프의 verify 폭이 처음으로 고정값을 벗어나며, 그동안 모든 `--draft-*` 플래그를 거부하던 계열이 drafter 하나를 받아들이게 된다)
+**위험도**: 중간 (세 번째 계열이 DFlash 라운드 루프에 합류하고, 루프의 verify 폭이 처음으로 고정값을 벗어나며, 그동안 모든 `--draft-*` 플래그를 거부하던 계열이 drafter 하나를 받아들이게 된다)
 
 ---
 

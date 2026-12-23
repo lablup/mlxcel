@@ -1,4 +1,4 @@
-# PR #4149 - Per-request cache_salt isolates prompt-prefix reuse between tenants
+# Technical Report: PR #4149 - Per-request cache_salt isolates prompt-prefix reuse between tenants
 
 **Date**: 2026-12-20
 **Status**: Complete (closes #4106; vision feature cache and nested-salt Debug redaction follow up in #4155)

@@ -1,11 +1,8 @@
 # Technical Report: PR #2103 - Port paged attention (v1, v2 partial, merge) to HIP
 
 **Date**: 2026-10-05
-
 **Status**: Implemented and measured on the gfx1151 host; head `0bf1c97c` on origin/main `c05d5438`, pending merge.
-
 **Languages**: C++ (HIP kernel sources, kernel holders, port tables, launcher shape checks), Rust (`PagedDecodeBackend::Rocm`, dispatch selector and memo key, `gridDim.z` guard, autotune runner labels, kernel bench example, unit tests), CMake and `build.rs` (header registration), Markdown (environment variables, installation, benchmark results), Makefile (comment)
-
 **Risk Level**: Medium (it changes the default paged decode path on ROCm for the server's batched decode, MLA split-KV and sparse paged decode, and it adds host-side shape refusals and a holder refactor on Metal and CUDA, neither of which could be run on the development host)
 
 ## Executive Summary

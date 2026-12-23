@@ -2,10 +2,9 @@
 
 **작성일**: 2026-09-03
 **작성자**: mlxcel maintainers
-**리뷰어**: implementation and security review cycle
 **상태**: 완료 (가중치 없이 두 체크포인트의 템플릿 렌더 일치를 검증함. 실제 가중치를 쓰는 HTTP 게이트는 중앙에서 실행)
 **언어**: Rust, Markdown
-**위험도**: Medium (`tools is defined` 또는 `tools is not none`으로 분기하는 모든 체크포인트에서 렌더된 프롬프트가, 따라서 프롬프트 캐시 접두어가 바뀐다)
+**위험도**: 중간 (`tools is defined` 또는 `tools is not none`으로 분기하는 모든 체크포인트에서 렌더된 프롬프트가, 따라서 프롬프트 캐시 접두어가 바뀐다)
 
 ---
 

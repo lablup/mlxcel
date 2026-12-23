@@ -18,6 +18,7 @@
 use super::config::{Config, MixerKind, MoeScoring, WeightScheme};
 use super::model::{emit_decode, emit_decode_ragged, emit_prefill};
 use super::recurrent_tests::write_safetensors;
+use super::ssm_short_conv::{MAX_SHORT_CONV_KERNEL, ShortConvConfig};
 use crate::weights::{QuantPart, WeightSpec, weight_specs_q};
 
 const LFM2: &str = include_str!("../../assets/lfm2-tiny/config.json");
@@ -294,6 +295,32 @@ fn unsupported_variants_are_refused_with_a_reason() {
     assert!(error.contains("layer_types"), "{error}");
 }
 
+/// The conv dimensions are bounded and their widths checked (issue #4244).
+#[test]
+fn short_conv_dimensions_are_bounded() {
+    let sc = |kernel: usize, channels: usize| ShortConvConfig {
+        kernel,
+        channels,
+        bias: false,
+    };
+    sc(3, 2048).validate().expect("LFM2");
+    sc(MAX_SHORT_CONV_KERNEL, 2048)
+        .validate()
+        .expect("at the bound");
+    let error = sc(1 << 20, 2048).validate().unwrap_err();
+    assert!(error.contains("conv_L_cache = 1048576"), "{error}");
+    let error = sc(3, usize::MAX / 2).validate().unwrap_err();
+    assert!(error.contains("overflows"), "{error}");
+    // 3 * channels fits here, the 63-row carried state does not.
+    let error = sc(64, usize::MAX / 8).validate().unwrap_err();
+    assert!(error.contains("overflows"), "{error}");
+    let error = Config::from_json_str(&edit(LFM2, |o| {
+        o.insert("conv_L_cache".into(), (1 << 20).into());
+    }))
+    .unwrap_err();
+    assert!(error.contains("conv_L_cache"), "{error}");
+}
+
 /// The tensors of the tiny Granite hybrid: two Mamba2 layers around a NoPE
 /// attention layer, each ending in a dense FFN (`experts == 0`) or the expert
 /// bank plus the fused `shared_mlp`.
@@ -434,4 +461,31 @@ fn granite_hybrid_checks_a_mixed_bit_router_at_its_declared_width() {
         .validate_recurrent_checkpoint(dir.path())
         .expect_err("an 8-bit router read at the 4-bit default");
     assert!(error.contains(router), "{error}");
+}
+
+/// LFM2-MoE renormalizes with its reference's `1e-6` (transformers
+/// `Lfm2MoeSparseMoeBlock`, mlx-lm `lfm2_moe.py`), not the `1e-20` of the
+/// DeepSeek-V3 router (issue #4245), and the constant reaches the graph.
+#[test]
+fn lfm2_moe_renormalizes_with_its_own_eps() {
+    let c = parse(LFM2_MOE);
+    let mut deepseek = c.clone();
+    let MoeScoring::Sigmoid { norm_eps, .. } = &mut deepseek.moe.as_mut().expect("moe").scoring
+    else {
+        panic!("sigmoid router");
+    };
+    assert_eq!(*norm_eps, 1e-6);
+    *norm_eps = 1e-20;
+    let decode = |c: &Config| emit_decode(c, true);
+    let (own, other) = (decode(&c), decode(&deepseek));
+    let changed: Vec<(&str, &str)> = own
+        .lines()
+        .zip(other.lines())
+        .filter(|(a, b)| a != b)
+        .collect();
+    assert_eq!(own.lines().count(), other.lines().count());
+    assert!(!changed.is_empty());
+    for (a, _) in changed {
+        assert!(a.contains("stablehlo.constant"), "{a}");
+    }
 }

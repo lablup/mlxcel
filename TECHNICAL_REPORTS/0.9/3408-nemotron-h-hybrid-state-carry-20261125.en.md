@@ -1,8 +1,9 @@
-# PR #3408: Nemotron-H hybrid state carry
+# Technical Report: PR #3408 - Nemotron-H hybrid state carry
 
 **Date**: 2026-11-25
-
 **Status**: CUDA and ROCm acceptance passed
+**Languages**: MLIR
+**Risk Level**: Low
 
 ## Executive Summary
 

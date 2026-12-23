@@ -1,4 +1,4 @@
-# PR #2773: Use the transformers mask for Gemma 3 image prefill
+# Technical Report: PR #2773 - Use the transformers mask for Gemma 3 image prefill
 
 **Date**: 2026-10-31 (generated before merge; the PR was an open draft at the time)
 **Status**: In review

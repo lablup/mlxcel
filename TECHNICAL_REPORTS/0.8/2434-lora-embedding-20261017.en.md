@@ -1,8 +1,9 @@
-# PR #2434: Support mlx-lm LoRAEmbedding adapters on embed_tokens
+# Technical Report: PR #2434 - Support mlx-lm LoRAEmbedding adapters on embed_tokens
 
 **Date**: 2026-10-17
 **Status**: Implemented and verified on CUDA (GB10) with real checkpoints before merge; fusing into a quantized embedding table and other tied families are not covered (see "Not addressed")
-**Risk**: Medium (adds a runtime LoRA term to the embedding lookup and to the tied head, and lifts the #2416 refusal for Llama, Qwen2 and Qwen3; other families keep the refusal)
+**Languages**: Rust
+**Risk Level**: Medium (adds a runtime LoRA term to the embedding lookup and to the tied head, and lifts the #2416 refusal for Llama, Qwen2 and Qwen3; other families keep the refusal)
 
 ## Summary
 

@@ -1,7 +1,6 @@
-# PR #3870: 비동기 외부 prefix 복원, donation, 제한된 SSD 오프로드
+# 기술 보고서: PR #3870 - 비동기 외부 prefix 복원, donation, 제한된 SSD 오프로드
 
 **작성일**: 2026-12-10
-**리뷰어**: -
 **상태**: 후속 조치 필요 (작성 시점에 open draft, #3699 종료 예정, 수용 기준 체크박스 하나는 메인테이너 판단 대기)
 **언어**: Rust
 **위험도**: 중간 (스케줄러의 새 admission/donation 경로, 새 디스크 신뢰 표면, `--external-prefix-dir`을 주지 않으면 비활성)
@@ -116,7 +115,7 @@ GB10, `mlxcel-server`, Qwen2.5-0.5B-Instruct-bf16, C = 256, pool block 32, greed
 
 **컨텍스트:** 여러 프로세스가 한 디렉터리를 공유하고 어느 시점에서든 죽을 수 있다.
 
-**선택 이유:** 각 shard는 temp 파일에 쓰고 fsync한 뒤 rename한다. manifest는 마지막에 hard link하고 절대 교체하지 않으므로, manifest를 본 reader는 완전한 shard를 본다. 같은 chain의 두 writer는 수렴하거나 깔끔하게 충돌한다. open 시 temp 파일과 manifest 없는 generation을 수거하고 손상된 chunk를 복구한다. 제거는 바이트 quota에 대한 LRU와 TTL로 한다.
+**선택 이유:** 각 shard는 temp 파일에 쓰고 fsync한 뒤 rename한다. manifest는 마지막에 hard link하고 절대 교체하지 않으므로, manifest를 본 reader는 완전한 shard를 본다. 같은 chain의 두 writer는 수렴하거나 기존 항목을 덮어쓰지 않고 충돌한다. open 시 temp 파일과 manifest 없는 generation을 수거하고 손상된 chunk를 복구한다. 제거는 바이트 quota에 대한 LRU와 TTL로 한다.
 
 **트레이드오프:** 가장 오래된 manifest부터 제거하므로, 한 chain보다 작은 quota는 쓰는 중인 chain의 루트를 제거할 수 있고, 저장소를 공유하는 프로세스는 각각 chunk 하나 정도 quota를 넘을 수 있다.
 

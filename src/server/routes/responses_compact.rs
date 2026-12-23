@@ -63,7 +63,7 @@ use crate::server::{AppState, LiveSettings};
 
 /// POST /v1/responses/compact and POST /responses/compact
 pub async fn compact_response(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
-    if let Some(response) = super::chat_not_available(&state) {
+    if let Some(response) = super::generation_not_available(&state) {
         return response.into_response();
     }
     match compact(&state, body).await {
@@ -816,43 +816,25 @@ pub(super) async fn generate_prepared_summary(
         crate::server::qwen4_output_markers::ThinkControls::for_state(state).as_ref(),
         options.stop_sequences.as_deref(),
     );
-    let slot = state.slots.begin(
+    let slot = std::sync::Arc::new(state.slots.begin(
         &prepared.prompt,
         super::slots::slot_params_json(&options, false),
         Some(options.max_tokens as i64),
-    );
-    let provider = state.model_provider.clone();
-    let live = live.clone();
-    let cancellation = crate::server::model_provider::CancelOnDrop::default();
-    let cancelled = cancellation.token();
-    let result = tokio::task::spawn_blocking(move || {
-        let result = provider.generate_with_media_and_videos_declared_live_cancellable(
-            prepared.prompt,
+    ));
+    let result = super::nonstream_generation::generate_while_connected(
+        state,
+        live,
+        &slot,
+        super::nonstream_generation::GenerationInput {
+            prompt: prepared.prompt,
             options,
-            prepared.image_data,
-            prepared.audio_data,
-            prepared.videos,
-            prepared.media,
-            &live,
-            cancelled,
-            |stats| {
-                slot.on_prefill_progress(stats.prompt_tokens, stats.cached_tokens, stats.processed);
-            },
-        )?;
-        slot.finish(
-            result.prompt_tokens,
-            result.cached_tokens,
-            result.completion_tokens,
-            &result.text,
-        );
-        Ok(result)
-    })
+            images: prepared.image_data,
+            audio: prepared.audio_data,
+            videos: prepared.videos,
+            media: prepared.media,
+        },
+    )
     .await
-    .map_err(|err| {
-        CompactionError::Response(ErrorResponse::internal_server_error(format!(
-            "Compaction summary task failed: {err}"
-        )))
-    })?
     .map_err(|err| {
         let response = super::generation_error_to_response(err);
         if response.error.error_type == "exceed_context_size_error" {
@@ -861,6 +843,13 @@ pub(super) async fn generate_prepared_summary(
             CompactionError::Response(response)
         }
     })?;
+    slot.finish(
+        result.prompt_tokens,
+        result.cached_tokens,
+        result.completion_tokens,
+        &result.text,
+    );
+    drop(slot);
     state.metrics.record_request(
         result.prompt_tokens,
         result.completion_tokens,

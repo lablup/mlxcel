@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-10
 **Author**: mlxcel maintainers
-**Reviewer**: implementation and validation cycle
 **Status**: Completed
 **Languages**: Rust, Markdown
 **Risk Level**: Medium (new model family, no tensor-parallel or pipeline-parallel support, one tokenizer gap shared with the sibling family and deliberately left in place, and one acceptance criterion this checkpoint makes unmeasurable)

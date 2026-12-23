@@ -1,7 +1,9 @@
-# PR #3411: Sigmoid grouped MoE routing
+# Technical Report: PR #3411 - Sigmoid grouped MoE routing
 
 **Date**: 2026-11-25
 **Status**: Validated for #3345; real 30B acceptance belongs to #3350.
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

@@ -1,8 +1,9 @@
-# PR #2140: Sequence-aware pad trim for model-owned families
+# Technical Report: PR #2140 - Sequence-aware pad trim for model-owned families
 
 **Date**: 2026-10-06
 **Status**: Implemented and verified on CUDA (GB10) with forced tile alignment; M5 manual check pending
-**Risk**: Medium (changes every scheduler prefill pad-trim site; the padded path itself only runs on M5 or with `MLXCEL_FORCE_PADDED_PREFILL`)
+**Languages**: Rust
+**Risk Level**: Medium (changes every scheduler prefill pad-trim site; the padded path itself only runs on M5 or with `MLXCEL_FORCE_PADDED_PREFILL`)
 
 ## Summary
 

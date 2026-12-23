@@ -25,9 +25,11 @@ use crate::weights::{QuantPart, WeightSpec, weight_specs};
 const QWEN2_PACKED: &str = include_str!("../../assets/qwen2-moe-packed-tiny/config.json");
 const NEMOTRON_PACKED: &str = include_str!("../../assets/nemotron-h-packed-tiny/config.json");
 
+const GPT_OSS_MXFP4: &str = include_str!("../../assets/gpt-oss-mxfp4-tiny/config.json");
+
 fn config(json: &str, packed: bool) -> Config {
     let mut c = Config::from_json_str(json).expect("fixture config parses");
-    c.packed_experts = packed;
+    c.declare_packed_experts(packed);
     c
 }
 
@@ -56,11 +58,7 @@ fn graphs(c: &Config) -> Vec<String> {
 /// the shared expert's.
 fn packed_projections(c: &Config) -> usize {
     let m = c.moe.as_ref().expect("MoE config");
-    let per_bank = if m.expert_act == ExpertAct::SwiGlu {
-        3
-    } else {
-        2
-    };
+    let per_bank = m.expert_act.projections();
     let moe_layers = (0..c.n_layers).filter(|&li| c.is_moe_layer(li)).count();
     moe_layers * per_bank * (1 + usize::from(m.shared.is_some()))
 }
@@ -70,7 +68,7 @@ fn packed_projections(c: &Config) -> usize {
 /// every quantized MoE checkpoint run with the feature off is unchanged.
 #[test]
 fn flag_off_quantized_moe_is_byte_identical_to_the_f32_bank() {
-    for json in [QWEN2_PACKED, NEMOTRON_PACKED] {
+    for json in [QWEN2_PACKED, NEMOTRON_PACKED, GPT_OSS_MXFP4] {
         let off = config(json, false);
         assert!(!off.packed_expert_bank());
         for (q, f) in graphs(&off).iter().zip(graphs(&unquantized(json))) {
@@ -96,14 +94,14 @@ fn gate_requires_a_quantized_moe_config() {
     assert!(!packed.supports_packed_quant());
 }
 
-/// The emitter's args and the loader's specs grow by the same two extra parts per
-/// packed projection, so the uploaded buffers line up with the graph.
+/// The emitter's args and the loader's specs grow by the same extra parts per
+/// packed projection (scales and biases, or mxfp4 scales alone), so the uploaded buffers line up with the graph.
 #[test]
 fn packed_args_mirror_the_loader_specs() {
-    for json in [QWEN2_PACKED, NEMOTRON_PACKED] {
+    for (json, parts) in [(QWEN2_PACKED, 2), (NEMOTRON_PACKED, 2), (GPT_OSS_MXFP4, 1)] {
         let on = config(json, true);
         let off = config(json, false);
-        let extra = 2 * packed_projections(&on);
+        let extra = parts * packed_projections(&on);
         assert_eq!(weight_specs(&on).len() - weight_specs(&off).len(), extra);
         for (a, b) in graphs(&on).iter().zip(graphs(&off)) {
             assert_eq!(arg_count(a) - arg_count(&b), extra);
@@ -261,6 +259,38 @@ fn prefill_chunk_budget() {
     assert_eq!(prefill_chunk_experts(&nano, 256, 2688, Some("999")), 128);
     assert_eq!(prefill_chunk_experts(&nano, 256, 2688, Some("0")), chunk);
     assert_eq!(prefill_chunk_experts(&nano, 256, 2688, Some("x")), chunk);
+}
+
+/// A size that overflows takes one expert per chunk instead of wrapping into
+/// the whole bank, and an input-scaling router budgets its per-expert scaled
+/// input `[N, H]` (issue #4244).
+#[test]
+fn prefill_chunk_budget_is_checked_and_counts_the_scaled_input() {
+    let mut huge = config(QWEN2_PACKED, true).moe.expect("MoE config");
+    huge.n_experts = 128;
+    huge.intermediate = usize::MAX / 4;
+    assert_eq!(prefill_chunk_experts(&huge, 256, 2048, None), 1);
+    huge.intermediate = 64;
+    assert_eq!(prefill_chunk_experts(&huge, usize::MAX / 2, 2048, None), 1);
+
+    let llama4 = include_str!("../../assets/llama4-tiny/config.json");
+    let mut scaled = config(llama4, true).moe.expect("MoE config");
+    assert!(scaled.scoring.scales_input());
+    // A small expert under a long prefill, where the activations dominate.
+    (scaled.n_experts, scaled.intermediate) = (1 << 12, 64);
+    let mut plain = scaled.clone();
+    plain.scoring = MoeScoring::Softmax;
+    let (n, h) = (4096, 1024);
+    let bytes = |rows: usize| 4 * (3 * 64 * h + n * (2 * 64 + rows * h));
+    assert_eq!(
+        prefill_chunk_experts(&plain, n, h, None),
+        (PREFILL_CHUNK_BYTES / bytes(1)).max(1)
+    );
+    assert_eq!(
+        prefill_chunk_experts(&scaled, n, h, None),
+        (PREFILL_CHUNK_BYTES / bytes(2)).max(1)
+    );
+    assert!(prefill_chunk_experts(&scaled, n, h, None) < prefill_chunk_experts(&plain, n, h, None));
 }
 
 /// The env switch: on by default off Metal, `dequant` turns it off, and Metal

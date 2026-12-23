@@ -1,7 +1,8 @@
-# Technical Report: PR #2736 — Popular-model ROCm measurements
+# Technical Report: PR #2736 - Popular-model ROCm measurements
 
 **Date**: 2026-10-30
 **Status**: Completed
+**Languages**: Rust
 **Risk Level**: Low
 
 ## Executive Summary

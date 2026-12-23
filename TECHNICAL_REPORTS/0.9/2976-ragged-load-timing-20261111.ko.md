@@ -1,7 +1,9 @@
-# PR #2976: ragged load timing 분리와 decode-only 벤치 처리량 복원
+# 기술 보고서: PR #2976 - ragged load timing 분리와 decode-only 벤치 처리량 복원
 
 **작성일**: 2026-11-11
 **상태**: 완료 (draft PR, #2961 close)
+**언어**: Shell
+**위험도**: 낮음
 
 ## 요약
 

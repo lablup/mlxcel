@@ -1397,10 +1397,18 @@ mod scheduler_whole_prompt_hit_tests;
 #[cfg(test)]
 #[path = "../scheduler_prompt_lookup_tests.rs"]
 mod scheduler_prompt_lookup_tests;
+#[cfg(test)]
+pub(crate) use scheduler_prompt_lookup_tests::{
+    chunked_cycle_llama_scheduler_for_tests, cycle_llama_scheduler_for_tests,
+};
 
 #[cfg(test)]
 #[path = "../scheduler_inkling_prompt_lookup_tests.rs"]
 mod scheduler_inkling_prompt_lookup_tests;
+
+#[cfg(test)]
+#[path = "../scheduler_burst_cancel_tests.rs"]
+mod scheduler_burst_cancel_tests;
 
 #[cfg(test)]
 #[path = "../scheduler_dflash_routing_tests.rs"]

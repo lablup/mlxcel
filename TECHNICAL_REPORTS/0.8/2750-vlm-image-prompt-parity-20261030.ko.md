@@ -1,6 +1,6 @@
-# PR #2750: InternVL, MiniCPM-V 4.6, Gemma 3 이미지 prompt를 reference processor와 일치시킴
+# 기술 보고서: PR #2750 - InternVL, MiniCPM-V 4.6, Gemma 3 이미지 prompt를 reference processor와 일치시킴
 
-**날짜**: 2026-10-30 (merge 전에 작성, 작성 시점의 PR은 open draft)
+**작성일**: 2026-10-30 (merge 전에 작성, 작성 시점의 PR은 open draft)
 **상태**: 리뷰 중
 **언어**: Rust, Python
 **위험도**: 중간 (InternVL, MiniCPM-V 4.6, Gemma 3의 모든 이미지 요청이 다른 token 시퀀스를 읽게 되고, template이 없는 MiniCPM-V 4.6 / MiniCPM-o checkpoint는 text-only 요청을 포함해 server prompt가 달라짐)

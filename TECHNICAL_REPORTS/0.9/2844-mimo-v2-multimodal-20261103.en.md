@@ -1,7 +1,8 @@
-# PR #2844: MiMo-V2.6 multimodal support
+# Technical Report: PR #2844 - MiMo-V2.6 multimodal support
 
 **Date**: 2026-11-03
 **Status**: Partial (open PR; closes #2409)
+**Languages**: Rust
 **Risk Level**: High
 
 ## Executive Summary

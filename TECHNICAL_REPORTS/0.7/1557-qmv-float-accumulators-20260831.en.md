@@ -1,10 +1,10 @@
 # Technical Report: PR #1557 - float accumulators for qmv below Ampere
 
 **Date**: 2026-08-31
-
 **Author**: mlxcel maintainers
-
 **Status**: Completed with one acceptance criterion deliberately unticked, and one pre-existing defect surfaced. sm_80-and-later runtime validation deferred to a GB10 host.
+**Languages**: Rust, C++
+**Risk Level**: Low
 
 ---
 
@@ -79,7 +79,7 @@ The criterion was not achievable by this change and should not have been written
 
 Recording this as an unmet criterion rather than quietly relaxing it is the point. The number to carry forward is 14.80%.
 
-One consequence worth noting: the 4-bit against 8-bit inversion that #1538 documented falls from 1.886x to **1.074x**. The workaround this change replaces is now nearly moot on dense checkpoints.
+As a result, the 4-bit against 8-bit inversion that #1538 documented falls from 1.886x to **1.074x**. The workaround this change replaces is now nearly moot on dense checkpoints.
 
 ### 5.2 Quantized prefill on sm_70 is not bitwise reproducible, and was not before this change
 

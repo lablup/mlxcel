@@ -1,7 +1,9 @@
-# PR #2947: /metrics decode 히스토그램에서 decode window 안의 토큰만 계산
+# 기술 보고서: PR #2947 - /metrics decode 히스토그램에서 decode window 안의 토큰만 계산
 
 **작성일**: 2026-11-11
 **상태**: 완료 (#2938을 닫음. `make verify-test`와 workspace clippy 통과)
+**언어**: Rust
+**위험도**: 낮음
 
 ## 요약
 

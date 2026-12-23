@@ -1,4 +1,4 @@
-# PR #4031 - Keep float32 hidden states across ACE-Music loop entries on CUDA
+# Technical Report: PR #4031 - Keep float32 hidden states across ACE-Music loop entries on CUDA
 
 **Date**: 2026-12-15
 **Status**: Complete (closes #4007; B200 and ROCm not run)

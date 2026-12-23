@@ -1,4 +1,4 @@
-# PR #2671: Keep remote pipeline stages on the dense kernel path
+# Technical Report: PR #2671 - Keep remote pipeline stages on the dense kernel path
 
 **Date**: 2026-10-27
 **Status**: Completed (report written on the PR branch before merge)

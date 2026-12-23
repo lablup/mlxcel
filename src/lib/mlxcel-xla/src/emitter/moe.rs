@@ -50,8 +50,8 @@
 //!
 //! # Packed selected-expert dispatch (issue #3585)
 //!
-//! An MLX affine-quantized expert bank can stay packed on device instead
-//! ([`ExpertProj::Packed`], gated by `Config::packed_expert_bank`). The packed
+//! An MLX affine or MXFP4 expert bank can stay packed on device instead
+//! ([`StoredWeight::Packed`], gated by `Config::packed_expert_bank`). The packed
 //! dispatch (`moe_packed.rs`) dequantizes in the graph and, on the decode graphs,
 //! gathers and computes only the `top_k` selected experts. The f32 bank keeps
 //! the masked-dense dispatch here, byte-for-byte unchanged.
@@ -77,17 +77,18 @@ pub(crate) enum MoeDispatch {
     Prefill { chunk: Option<usize> },
 }
 
-/// One routed-bank or shared-expert projection operand.
-pub(crate) enum ExpertProj {
+/// A weight operand in the form the loader left it: a routed-bank or
+/// shared-expert projection, or the per-layer token embedding table.
+pub(crate) enum StoredWeight {
     /// The f32 weight the loader dequantized or widened: `[E, out, in]` for a
-    /// routed bank, `[out, in]` for a shared-expert projection.
+    /// routed bank, `[out, in]` for a plain matrix.
     Dense(Val),
-    /// The MLX affine-quantized weight kept packed (issue #3585).
+    /// The MLX affine or MXFP4 weight kept packed (issues #3585, #4249).
     Packed(PackedProj),
 }
 
-impl ExpertProj {
-    /// The f32 operand of a [`ExpertProj::Dense`] projection.
+impl StoredWeight {
+    /// The f32 operand of a [`StoredWeight::Dense`] projection.
     pub(crate) fn dense(&self) -> &Val {
         match self {
             Self::Dense(w) => w,
@@ -103,17 +104,26 @@ impl ExpertProj {
             Self::Packed(p) => p.dequant_matrix(b),
         }
     }
+
+    /// The rows `idx` (`[M, 1]` i32) of a plain matrix as f32. Only the
+    /// gathered rows of a packed matrix are dequantized (issue #4250).
+    pub(crate) fn gather_rows(&self, b: &mut Builder, idx: &Val) -> Val {
+        match self {
+            Self::Dense(table) => b.gather(table, idx),
+            Self::Packed(table) => table.gather_matrix_rows(b, idx),
+        }
+    }
 }
 
 /// One MoE layer's shared-expert weight handles (Qwen2-MoE / DeepSeek), taken in
 /// `emitter/model.rs` (which owns the arg schema) and consumed here.
 pub(crate) struct MoeSharedW {
     /// Shared-expert gate projection `[Is, H]`.
-    pub gate: Option<ExpertProj>,
+    pub gate: Option<StoredWeight>,
     /// Shared-expert up projection `[Is, H]`.
-    pub up: ExpertProj,
+    pub up: StoredWeight,
     /// Shared-expert down projection `[H, Is]`.
-    pub down: ExpertProj,
+    pub down: StoredWeight,
     /// The sigmoid gate weight `[1, H]` (Qwen2-MoE `shared_expert_gate`); `None`
     /// for an ungated shared expert (DeepSeek).
     pub expert_gate: Option<Val>,
@@ -142,11 +152,11 @@ pub(crate) struct MoeLayerW {
     /// Selection-only score correction `[E]` for biased sigmoid routing.
     pub correction_bias: Option<Val>,
     /// Stacked expert gate projection `[E, I, H]`.
-    pub w_gate: Option<ExpertProj>,
+    pub w_gate: Option<StoredWeight>,
     /// Stacked expert up projection `[E, I, H]`.
-    pub w_up: ExpertProj,
+    pub w_up: StoredWeight,
     /// Stacked expert down projection `[E, H, I]`.
-    pub w_down: ExpertProj,
+    pub w_down: StoredWeight,
     /// The shared-expert branch, when the family has one.
     pub shared: Option<MoeSharedW>,
     /// The router and expert biases, when the family has them.
@@ -428,7 +438,7 @@ pub(crate) fn moe_block(
         None => logits,
     };
     let route = moe_routing::route(b, moe, mw, k, &logits, n);
-    let routed = if matches!(mw.w_up, ExpertProj::Packed(_)) {
+    let routed = if matches!(mw.w_up, StoredWeight::Packed(_)) {
         moe_packed::routed_experts(b, moe, mw, k, hn, &route, n, h, dispatch)
     } else if moe.scoring.scales_input() {
         // The `[N, E]` weights scale each expert's input; the outputs are

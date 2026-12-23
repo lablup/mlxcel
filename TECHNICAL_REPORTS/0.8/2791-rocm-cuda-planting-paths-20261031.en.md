@@ -1,4 +1,4 @@
-# PR #2791: Close the ROCm and CUDA DLL and kernel-cache planting paths
+# Technical Report: PR #2791 - Close the ROCm and CUDA DLL and kernel-cache planting paths
 
 **Date**: 2026-10-31 (generated before merge)
 **Status**: In review

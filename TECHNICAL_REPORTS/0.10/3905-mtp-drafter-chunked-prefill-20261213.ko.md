@@ -1,7 +1,6 @@
-# PR #3905: Mellum과 Nemotron-H MTP drafter prefill 청크 분할, speculative_bench에 Mellum decline 적용
+# 기술 보고서: PR #3905 - Mellum과 Nemotron-H MTP drafter prefill 청크 분할, speculative_bench에 Mellum decline 적용
 
 **작성일**: 2026-12-13
-**리뷰어**: -
 **상태**: 후속 조치 필요 (작성 시점에 open draft, #3900 종료 예정)
 **언어**: Rust
 **위험도**: 낮음 (drafter prefill만 변경, verify 경로는 건드리지 않음)

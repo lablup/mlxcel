@@ -1,8 +1,9 @@
-# Technical report: PR #2279 — maintained YAML parser
+# Technical Report: PR #2279 - maintained YAML parser
 
 **Date**: 2026-10-12
 **Status**: Verified
-**Risk level**: Medium
+**Languages**: Rust
+**Risk Level**: Medium
 
 ## Executive summary
 

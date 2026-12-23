@@ -1,13 +1,13 @@
-# PR #2746: 원격 stage 상태, RPC 응답, 텐서 축의 상한 설정
+# 기술 보고서: PR #2746 - 원격 stage 상태, RPC 응답, 텐서 축의 상한 설정
 
-**날짜**: 2026-10-30 (머지 전 작성, PR은 draft 상태로 열려 있음)
+**작성일**: 2026-10-30 (머지 전 작성, PR은 draft 상태로 열려 있음)
 **상태**: 4a18642b에서 구현 완료, c46934f4에서 origin/main을 병합함. 보안 리뷰가 공백 하나(길이 제한 없이 준비된 request id를 저장하므로 개수 상한이 메모리를 제한하지 못함)를 찾았고 4a18642b에서 고침. PR 본문의 로컬 게이트는 4a18642b에서 GB10(spark-102) 기준 통과. 작성 시점에 병합된 head에서 두 번째 로컬 게이트가 실행 중이었고 호스팅 CI는 일부 대기 중이었음(`2-host logical`, `cargo-clippy`, `CPU-only link`, `OpenXLA feature compile`, `WebUI installed artifact`)
 **언어**: Rust, Markdown
 **위험도**: 낮음 (wire 버전 변경 없음. stage가 준비되지 않은 id의 `RunEntry`와 activation, 그리고 4096개를 넘는 새 prepare를 거부함. 공개 타입 `DimBound`와 `ShapeBound::Uniform`에 variant와 필드가 추가됨)
 
 ## 요약
 
-PR #2746(#2726 해결)은 #2720, #2721, #2723이 원격 파이프라인 stage 서비스, 텐서 디코드 한도, TCP 전송 계층에 남긴 LOW 보안 잔여 문제 네 가지와 같은 모듈의 견고성 항목 하나를 처리한다. 원격 stage는 이제 어느 코디네이터도 자신에게 준비하지 않은 id의 `RunEntry`와 forward activation을 거부하고, 소유된 시퀀스를 최대 `MAX_STAGE_SEQUENCES`(4096)개까지만 보유한다. 이 두 규칙이 함께 모든 시퀀스별 맵을 제한한다. `PrepareSequence`는 `RequestId::from_string`이 거부하는 id도 거부하므로, 상한은 항목 수뿐 아니라 메모리도 제한한다. 원격 코디네이터의 request id에는 CSPRNG 접미사가 붙어(`pp-seq-{n}-{16자리 hex}`), 두 번째 secret 보유자가 다음 id를 미리 점유할 수 없다. `rpc_call`은 256 MiB 프레임 한도 대신 1 MiB 상한으로 응답을 읽고, 시퀀스 축과 mask 축은 길이 0을 거부하며, 재연결 backoff에는 jitter가 붙고 서버의 at-capacity 경고는 rate limit이 걸린 경고 예산으로 옮겨진다.
+PR #2746(#2726 해결)은 #2720, #2721, #2723이 원격 파이프라인 stage 서비스, 텐서 디코드 한도, TCP 전송 계층에 남긴 LOW 보안 잔여 문제 네 가지와 같은 모듈의 재연결·로그 안정성 항목 하나를 처리한다. 원격 stage는 이제 어느 코디네이터도 자신에게 준비하지 않은 id의 `RunEntry`와 forward activation을 거부하고, 소유된 시퀀스를 최대 `MAX_STAGE_SEQUENCES`(4096)개까지만 보유한다. 이 두 규칙이 함께 모든 시퀀스별 맵을 제한한다. `PrepareSequence`는 `RequestId::from_string`이 거부하는 id도 거부하므로, 상한은 항목 수뿐 아니라 메모리도 제한한다. 원격 코디네이터의 request id에는 CSPRNG 접미사가 붙어(`pp-seq-{n}-{16자리 hex}`), 두 번째 secret 보유자가 다음 id를 미리 점유할 수 없다. `rpc_call`은 256 MiB 프레임 한도 대신 1 MiB 상한으로 응답을 읽고, 시퀀스 축과 mask 축은 길이 0을 거부하며, 재연결 backoff에는 jitter가 붙고 서버의 at-capacity 경고는 rate limit이 걸린 경고 예산으로 옮겨진다.
 
 항목 1에서 4는 클러스터 secret을 가진 peer만 도달할 수 있다(항목 3은 경로상 공격자도 가능). 어느 항목도 secret이 없는 쪽이 프레임을 읽거나 주입할 수 있게 하지 않는다.
 
@@ -21,7 +21,7 @@ PR #2746(#2726 해결)은 #2720, #2721, #2723이 원격 파이프라인 stage �
 
 ### 1.2 순차적인 원격 request id는 예측 가능했다 (LOW, secret 보유자)
 
-`request_id_for_sequence`는 스케줄러의 순차 `SequenceId`로 `pp-seq-{N}`을 만들었다. #2723이 시퀀스별 소유권을 도입한 뒤로, `pp-seq-{N+1}`을 먼저 준비한 secret 보유자는 코디네이터 자신의 prepare를 "prepared by another coordinator identity"로 실패시킬 수 있었다. #2723은 이 실패를 깔끔하게 만들었지만(요청이 실패하고 코디네이터는 살아남음), 미리 점유된 id마다 요청 하나가 여전히 거부되었다. #2723 보고서는 이를 첫 번째 남은 공백으로 적었다.
+`request_id_for_sequence`는 스케줄러의 순차 `SequenceId`로 `pp-seq-{N}`을 만들었다. #2723이 시퀀스별 소유권을 도입한 뒤로, `pp-seq-{N+1}`을 먼저 준비한 secret 보유자는 코디네이터 자신의 prepare를 "prepared by another coordinator identity"로 실패시킬 수 있었다. #2723은 이 실패 시 요청만 실패시키고 코디네이터는 살아남도록 만들었지만, 미리 점유된 id마다 요청 하나가 여전히 거부되었다. #2723 보고서는 이를 첫 번째 남은 공백으로 적었다.
 
 ### 1.3 `rpc_call` 응답을 전체 프레임 한도로 읽었다 (LOW, secret 보유자 또는 경로상 공격자)
 
@@ -31,7 +31,7 @@ PR #2746(#2726 해결)은 #2720, #2721, #2723이 원격 파이프라인 stage �
 
 `DimBound::AtMost(n)`은 0을 허용하므로, hidden state `[1, 0, width]`, id `[1, 0]`, logits `[1, 0, vocab]`이 `StageWireLimits`를 통과해 executor에 도달했다. `ShapeBound::Uniform`은 길이 0인 mask 축을 허용했다. 정상적인 코디네이터나 stage는 빈 시퀀스 축을 만들지 않는다. 그런 텐서는 그 경우를 고려하지 않고 작성된 모델 코드 경로에만 도달한다.
 
-### 1.5 동시에 일어나는 재연결과 rate limit 없는 capacity 경고 (견고성)
+### 1.5 동시에 일어나는 재연결과 rate limit 없는 capacity 경고 (안정성)
 
 `connect_with_retry`는 연결 거부, 타임아웃, at-capacity verdict 뒤에 고정된 두 배 증가 지연만큼 잤으므로, 함께 거부된 클라이언트는 함께 재시도했다. 포화된 peer에 대한 N개의 동시 acquire는 최대 6N번의 핸드셰이크(`PoolConfig::router()`에서는 3N)를 만들었고, 각각이 rate limit 없는 서버 경고("max connections (N) reached")를 남겼다.
 
@@ -163,7 +163,7 @@ c46934f4는 origin/main(060b5051)을 브랜치에 병합한다. 위 게이트는
 
 ## 5. 남은 공백과 위험
 
-- **secret 보유자가 상한을 채울 수 있다 (LOW, 가용성).** `MAX_STAGE_SEQUENCES`는 identity 사이에 공유되고, 소유된 항목은 해제, 완료, 종료 때만 빠진다. 코디네이터 matcher를 통과하는 peer는 id 4096개를 준비해 붙잡아 둘 수 있고, 그 뒤로 그 stage의 정상 prepare는 요청 단위로 깔끔하게 실패한다. identity별 할당량이나 소유된 시퀀스의 유휴 만료가 이를 막을 수 있다.
+- **secret 보유자가 상한을 채울 수 있다 (LOW, 가용성).** `MAX_STAGE_SEQUENCES`는 identity 사이에 공유되고, 소유된 항목은 해제, 완료, 종료 때만 빠진다. 코디네이터 matcher를 통과하는 peer는 id 4096개를 준비해 붙잡아 둘 수 있고, 그 뒤로 그 stage의 정상 prepare는 요청 단위 오류를 반환하며 실패한다. identity별 할당량이나 소유된 시퀀스의 유휴 만료가 이를 막을 수 있다.
 - **상한은 상수다.** 4096은 현재 코디네이터의 스케줄러 캐시 pool보다 훨씬 크지만, 여러 코디네이터가 stage 하나를 공유하거나 캐시 pool이 훨씬 커지면 올릴 방법 없이 상한에 걸린다. 이슈는 의도적으로 "설정 불가"를 선택했다.
 - **`rpc_call`은 1 MiB를 넘는 응답을 실을 수 없다.** 지연시간 벤치마크에는 충분하다. 더 큰 응답이 필요한 미래의 호출자는 새 경로나 매개변수가 필요하다.
 - **공유되는 경고 예산.** 서버의 capacity 줄과 클라이언트의 at-capacity 줄이 `HandshakeWarnClass::AtCapacity`를 공유하므로, 같은 프로세스에서 바쁜 클라이언트 쪽이 서버 줄을 debug로 밀어낼 수 있다. 분당 요약은 여전히 억제된 개수를 보고한다.
@@ -206,5 +206,5 @@ if !self.sequence_owners.contains_key(&request_id)
 - 이슈 #2726: bound remote pipeline stage state, RPC replies and tensor shapes
 - PR #2723 (이슈 #2714): 시퀀스별 소유권과 실패 가능한 prepare. 그 보고서의 "미리 점유된 id"와 "sequence_owners에 상한 없음" 공백을 여기서 닫는다
 - PR #2721 (이슈 #2716): stage 텐서 디코드 한도. 항목 4가 하한을 추가한다
-- PR #2720 (이슈 #2712): 전송 계층 견고성 후속 작업(backoff를 둔 capacity 재시도, 같은 연결에서 받는 `rpc_call` 응답). 항목 5가 그 backoff에 jitter를 준다
+- PR #2720 (이슈 #2712): 전송 계층 안정성 후속 작업(backoff를 둔 capacity 재시도, 같은 연결에서 받는 `rpc_call` 응답). 항목 5가 그 backoff에 jitter를 준다
 - `docs/distributed.md`, "What the secret protects"와 "Residual risks"

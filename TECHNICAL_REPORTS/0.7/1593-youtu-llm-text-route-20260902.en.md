@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-02
 **Author**: mlxcel maintainers
-**Reviewer**: implementation review cycle, plus a stage-by-stage numerical diff against an mlx-lm oracle
 **Status**: Completed (unit coverage green; the real-checkpoint parity numbers in Appendix C were measured during review and are reproducible from the commands there)
 **Languages**: Rust
 **Risk Level**: Low (purely additive: two previously rejected `model_type` labels gain a route; every existing route is untouched)

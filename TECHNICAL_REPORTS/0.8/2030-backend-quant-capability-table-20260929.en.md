@@ -1,11 +1,8 @@
 # Technical Report: PR #2030 - Backend Quantization Capability Table and NVFP4 Load Policy
 
 **Date**: 2026-09-29
-
 **Status**: Implemented and validated on the gfx1151 host; pending merge.
-
 **Languages**: Rust
-
 **Risk Level**: Medium (changes the NVFP4 load route selection on every backend; Metal and CUDA are held to their previous routes by unit tests, not by a run on those backends)
 
 ## Executive Summary

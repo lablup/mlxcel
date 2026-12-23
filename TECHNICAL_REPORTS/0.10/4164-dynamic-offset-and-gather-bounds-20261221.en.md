@@ -1,4 +1,4 @@
-# PR #4164 - Read dynamic-slice offsets through a copy and bound gather and scatter indices
+# Technical Report: PR #4164 - Read dynamic-slice offsets through a copy and bound gather and scatter indices
 
 **Date**: 2026-12-21
 **Status**: Complete (closes #4157)

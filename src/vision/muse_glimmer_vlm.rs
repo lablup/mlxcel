@@ -20,7 +20,7 @@
 
 use image::DynamicImage;
 use mlxcel_core::cache::{CachePool, SequenceId, SequenceStateLayout};
-use mlxcel_core::drafter::dflash::SpeculativeTarget;
+use mlxcel_core::drafter::dflash::{RowSpeculativeTarget, SpeculativeTarget};
 use mlxcel_core::generate::{LanguageModel, ModelStateSnapshot};
 use mlxcel_core::layers::{KVCache, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::{MlxArray, UniquePtr};
@@ -425,6 +425,26 @@ impl SpeculativeTarget for MuseGlimmerVlmModel {
         )
     }
 
+    fn adapts_over_probed_widths(&self) -> bool {
+        SpeculativeTarget::adapts_over_probed_widths(&self.text)
+    }
+
+    fn classic_step_forward(
+        &self,
+        input: &MlxArray,
+        caches: &mut [Self::Cache],
+        capture_layer_ids: &[usize],
+        reproducible: bool,
+    ) -> Self::VerifyOut {
+        SpeculativeTarget::classic_step_forward(
+            &self.text,
+            input,
+            caches,
+            capture_layer_ids,
+            reproducible,
+        )
+    }
+
     fn rollback_partial(
         &self,
         caches: &mut [Self::Cache],
@@ -435,23 +455,35 @@ impl SpeculativeTarget for MuseGlimmerVlmModel {
         SpeculativeTarget::rollback_partial(&self.text, caches, verify_out, accepted, block_size);
     }
 
-    fn rollback_partial_batched(
-        &self,
-        caches: &mut [Self::Cache],
-        verify_out: &Self::VerifyOut,
-        accepted: &[i32],
-        block_size: i32,
-    ) {
-        SpeculativeTarget::rollback_partial_batched(
-            &self.text, caches, verify_out, accepted, block_size,
-        );
-    }
-
     fn concat_hidden_for_drafter(&self, verify_out: &Self::VerifyOut) -> UniquePtr<MlxArray> {
         SpeculativeTarget::concat_hidden_for_drafter(&self.text, verify_out)
     }
 
     fn verify_logits<'a>(&self, verify_out: &'a Self::VerifyOut) -> &'a MlxArray {
         SpeculativeTarget::verify_logits(&self.text, verify_out)
+    }
+}
+
+/// A window of text-only requests runs on the text wrapper (issue #4260).
+impl RowSpeculativeTarget for MuseGlimmerVlmModel {
+    fn verify_forward_rows(
+        &self,
+        input: &MlxArray,
+        rows: &mut [&mut [Self::Cache]],
+        capture_layer_ids: &[usize],
+    ) -> Self::VerifyOut {
+        self.text
+            .verify_forward_rows(input, rows, capture_layer_ids)
+    }
+
+    fn classic_step_rows(
+        &self,
+        input: &MlxArray,
+        rows: &mut [&mut [Self::Cache]],
+        capture_layer_ids: &[usize],
+        reproducible: bool,
+    ) -> Self::VerifyOut {
+        self.text
+            .classic_step_rows(input, rows, capture_layer_ids, reproducible)
     }
 }

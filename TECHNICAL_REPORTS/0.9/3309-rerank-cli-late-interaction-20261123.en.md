@@ -1,7 +1,9 @@
-# PR #3309: Rerank with a multi-vector embedder in `mlxcel rerank`
+# Technical Report: PR #3309 - Rerank with a multi-vector embedder in `mlxcel rerank`
 
 **Date**: 2026-11-23
 **Status**: PR open (closes #3300). Unit and real-checkpoint suites pass; CLI and `/v1/rerank` scores are bit-identical on LFM2.5-ColBERT-350M and the merged colSmol-256M on an M3 Ultra
+**Languages**: Rust, Python
+**Risk Level**: Low
 
 ## Executive Summary
 

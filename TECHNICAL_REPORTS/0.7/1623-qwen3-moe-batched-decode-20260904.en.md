@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-04
 **Author**: mlxcel maintainers
-**Reviewer**: implementation review cycle
 **Status**: Completed (attributed and measured on M1 Ultra; the M5 Max re-run is pending on that host)
 **Languages**: Rust
 **Risk Level**: Medium (decode path for one family; B=1 is routed to the pre-existing single-sequence graph by construction)

@@ -3,7 +3,7 @@
 **작성일**: 2026-08-10
 **상태**: 완료
 **언어**: Rust
-**위험도**: Medium
+**위험도**: 중간
 
 ## 요약
 
@@ -61,4 +61,3 @@ Buffer의 각 decoded fragment는 남은 byte 길이와 token 위치 계산 여�
 
 - Issue #890: Gemma 4 reasoning marker 문제의 서버 측 후속 작업.
 - Issue #884: `<|channel>thought` 전체를 하나의 opener로 소비하도록 한 이전 CLI 수정.
-

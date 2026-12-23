@@ -197,3 +197,32 @@ fn a_rejecting_draft_model_costs_forwards_and_changes_nothing() {
     );
     assert!(run.rounds.proposed_draft_tokens >= 3 * (run.rounds.drafted_rounds - 1));
 }
+
+/// A stop id that only the target's sampler carries (#4301) ends the block and
+/// leaves the stream equal to plain decode, both when the target confirms the
+/// stop (`GREEDY_TARGET` drafting for itself) and when it rejects one proposed
+/// mid-reply (`MIXED_DRAFT` proposes `3, 1` after token 4).
+#[test]
+fn a_target_only_stop_id_ends_the_block_and_keeps_the_stream() {
+    const N: usize = 24;
+    const BLOCK: usize = 8;
+    let config = SamplingConfig {
+        stop_token_ids: vec![1],
+        ..SamplingConfig::greedy()
+    };
+    let plain = DirectEngine::new(GREEDY_TARGET, 512)
+        .generate(&DirectRequest::text(&[2], N, &config), |_| true)
+        .expect("plain decode");
+    assert!(plain.tokens.starts_with(&[3, 4, 5, 0]));
+    assert!(plain.tokens.len() < N, "the stop ends the reply");
+    for draft in [GREEDY_TARGET, MIXED_DRAFT] {
+        let mut state = DraftModelState::new(&draft).unwrap();
+        let run = run_full_model(GREEDY_TARGET, &draft, &mut state, N, BLOCK, &config);
+        assert_eq!(run.run.tokens, plain.tokens);
+    }
+    // `[4, 5, 0, 1]` after the first token 3, and nothing past the stop.
+    let mut state = DraftModelState::new(&GREEDY_TARGET).unwrap();
+    let run = run_full_model(GREEDY_TARGET, &GREEDY_TARGET, &mut state, N, BLOCK, &config);
+    assert_eq!(run.rounds.drafted_rounds, 1);
+    assert_eq!(state.stats().draft_forwards, 4);
+}

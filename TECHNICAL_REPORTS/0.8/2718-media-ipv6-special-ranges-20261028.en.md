@@ -1,4 +1,4 @@
-# PR #2718: Refuse special-purpose IPv6 ranges in the media URL policy
+# Technical Report: PR #2718 - Refuse special-purpose IPv6 ranges in the media URL policy
 
 **Date**: 2026-10-28 (generated before merge; the PR was an open draft at the time)
 **Status**: In review
@@ -53,7 +53,7 @@ Teredo `2001::/32` carries the server's IPv4 in bits 32..64 and the client's IPv
 
 ### Move the predicate to `media_net_address.rs`
 
-`media_net.rs` was 533 lines before this change grew the predicate further, and the predicate is pure apart from reading the configured NAT64 list, so it splits cleanly from the resolver, URL-shape and environment code around it. `is_public_address`, `is_public_address_with`, `embedded_ipv4` and the new helper moved to `src/server/media_net_address.rs` (185 lines), mounted with `#[path]` as `media_net_nat64.rs` and `media_net_redirect.rs` already are. `media_net.rs` is now 425 lines. Only `is_public_address` is re-exported for production; `is_public_address_with` and `Nat64Prefix` are re-exported under `#[cfg(test)]`, because no production caller outside the submodules needs them.
+`media_net.rs` was 533 lines before this change grew the predicate further, and the predicate is pure apart from reading the configured NAT64 list, so it separates from the resolver, URL-shape and environment code around it. `is_public_address`, `is_public_address_with`, `embedded_ipv4` and the new helper moved to `src/server/media_net_address.rs` (185 lines), mounted with `#[path]` as `media_net_nat64.rs` and `media_net_redirect.rs` already are. `media_net.rs` is now 425 lines. Only `is_public_address` is re-exported for production; `is_public_address_with` and `Nat64Prefix` are re-exported under `#[cfg(test)]`, because no production caller outside the submodules needs them.
 
 ### One place renders a refusal
 

@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-12
 **Author**: mlxcel maintainers
-**Reviewer**: implementation review cycle (implementation review, security and performance review)
 **Status**: Completed (the exact QAT checkpoint named by the issue was unavailable; a same-family local checkpoint was used)
 **Languages**: Rust, JSON, Markdown
 **Risk Level**: Medium-high (scheduler admission and decode limits change; inference arithmetic is unchanged)

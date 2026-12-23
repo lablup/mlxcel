@@ -1,7 +1,9 @@
-# PR #2933: Native 4-bit GEMV in the ragged batch engine
+# Technical Report: PR #2933 - Native 4-bit GEMV in the ragged batch engine
 
 **Date**: 2026-11-10
 **Status**: Completed (PR open as a draft; closes #2922)
+**Languages**: Rust, C++, Shell
+**Risk Level**: Low
 
 ## Executive Summary
 
@@ -79,7 +81,7 @@ The batch engine would otherwise multiply the q/k/v and gate/up launch count by 
 - `cargo fmt --all -- --check`, `cargo check -p mlxcel-xla --features iree --lib --tests`, and `cargo clippy -p mlxcel-xla --features iree --lib --tests -- -D warnings` are clean at the final tip. The `iree` feature has to be built from the root crate; the crate alone cannot link it.
 - `hipcc --genco -O3 --offload-arch=gfx1151 csrc/qmv4.hip` compiles and the resulting HSACO contains all twelve symbols, including the six multi-row kernels.
 - Not verified: the OpenXLA serve worker end to end with native mode at B>1. The bench harness is the same engine, but the worker admission path was not exercised in this run.
-- `mistral-7b-instruct-v0.3-4bit` could not serve as a second checkpoint check because the OpenXLA emitter rejects `model_type = "mistral"` before any weight handling. Qwen2.5-7B-Instruct-4bit was used for the untied check instead.
+- `mistral-7b-instruct-v0.3-4bit` could not be used as a second checkpoint check because the OpenXLA emitter rejects `model_type = "mistral"` before any weight handling. Qwen2.5-7B-Instruct-4bit was used for the untied check instead.
 
 ## 6. Change Summary
 

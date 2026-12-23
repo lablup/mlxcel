@@ -1,7 +1,6 @@
-# PR #3949: Read each KV row once in the deterministic decode SDPA
+# Technical Report: PR #3949 - Read each KV row once in the deterministic decode SDPA
 
 **Date**: 2026-12-13
-**Reviewer**: -
 **Status**: Needs Follow-up (open at the time of writing; Refs #3928, which stays open because acceptance criterion 1 is not met: Qwen3-4B at 3K keys is 1.8 percent behind the default; the default is not flipped; measured on GB10 sm_121 only, on base `85a9a7f0e` plus the change and not re-measured on the current base `eeeadb5bf`; Metal not run)
 **Languages**: CUDA C++, C++, Rust (tests), Python (tooling)
 **Risk Level**: Low (the new kernel gives the bits of the upstream pass, so output does not change for any caller; throughput changes for every one-row two-pass caller of `sdpa_vector` with a whole group of 2, 4 or 8 query heads per KV head, with `MLXCEL_SDPA_VECTOR_GQA=0` as the kill switch)

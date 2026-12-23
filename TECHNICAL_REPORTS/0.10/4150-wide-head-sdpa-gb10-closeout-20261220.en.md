@@ -1,4 +1,4 @@
-# PR #4150 - Record the wide-head SDPA f32 fallback and close #3824 on GB10
+# Technical Report: PR #4150 - Record the wide-head SDPA f32 fallback and close #3824 on GB10
 
 **Date**: 2026-12-20
 **Status**: Complete (closes #3824; sm_90 and sm_120 follow up in #4151)

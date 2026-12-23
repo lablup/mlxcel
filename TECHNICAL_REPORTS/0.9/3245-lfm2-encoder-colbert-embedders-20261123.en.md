@@ -2,6 +2,7 @@
 
 **Date**: 2026-11-23
 **Status**: Completed
+**Languages**: Rust
 **Risk Level**: Low (new checkpoints only; LFM2.5-Embedding takes the same path as before, and every new layout is validated at load)
 
 ## Executive Summary

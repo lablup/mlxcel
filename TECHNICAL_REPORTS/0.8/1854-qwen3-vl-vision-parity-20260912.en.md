@@ -103,7 +103,7 @@ No Critical or High findings remain. The production performance change is limite
 
 Local gates passed:
 
-- `cargo test --profile test-fast --features metal,accelerate --lib vision::encoders::qwen3_vl::` — 8 passed, 1 ignored.
+- `cargo test --profile test-fast --features metal,accelerate --lib vision::encoders::qwen3_vl::` (8 passed, 1 ignored).
 - The ignored `dump_north_micro_vision_stage_tensors` test ran against the real checkpoint and produced the manifest consumed by the oracle helper.
 - `/private/tmp/qwen3vl-oracle-1738/bin/python scripts/tools/qwen3_vl_stage_oracle_compare.py compare --model models/North-Micro-Vision-Instruct-4bit-f32 --rust-dump /private/tmp/qwen3vl-stage-1738-final --model-dtype f32 --input-dtype f32` reproduced the measurements in Section 3 and verified oracle provenance.
 - `cargo check --lib --tests --features metal,accelerate`.

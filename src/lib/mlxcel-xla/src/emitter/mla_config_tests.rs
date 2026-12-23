@@ -298,6 +298,7 @@ fn glm4_moe_lite_reads_the_deepseek_v3_router() {
             topk_group: 1,
             routed_scaling_factor: 1.8,
             norm_topk_prob: true,
+            norm_eps: 1e-20,
         }
     );
     assert_eq!(moe.shared.map(|s| s.intermediate), Some(1536));
@@ -495,4 +496,68 @@ fn kimi_linear_keeps_its_mla_layout() {
         (m.q_lora_rank, m.kv_layout, m.fixed_latent_eps),
         (None, KvLayout::Split, false)
     );
+}
+
+/// Dimensions whose sums or per-head products wrap are refused while the
+/// config is read (issue #4244).
+#[test]
+fn overflowing_mla_dimensions_are_refused() {
+    let lite = super::super::rope_hf_reference::DEEPSEEK_V2_LITE_CONFIG;
+    for (key, value) in [
+        ("kv_lora_rank", usize::MAX),
+        ("kv_lora_rank", 1 << 40),
+        ("qk_nope_head_dim", usize::MAX),
+        ("qk_rope_head_dim", usize::MAX - 1),
+        ("v_head_dim", usize::MAX / 4),
+    ] {
+        let mut v: Value = serde_json::from_str(lite).unwrap();
+        v[key] = json!(value);
+        let error = Config::from_json_str(&v.to_string()).expect_err(key);
+        assert!(
+            error.starts_with("deepseek_v2 MLA") && error.contains(key),
+            "{key}: {error}"
+        );
+    }
+}
+
+#[test]
+fn mla_validate_refuses_zero_widths() {
+    let m = parse_mla(&dims(), "deepseek_v3").unwrap().unwrap();
+    m.validate(2).expect("the fixture dims");
+    assert!(m.validate(0).unwrap_err().contains("num_attention_heads"));
+    let zeroed: [(&str, MlaConfig); 5] = [
+        (
+            "q_lora_rank",
+            MlaConfig {
+                q_lora_rank: Some(0),
+                ..m
+            },
+        ),
+        (
+            "kv_lora_rank",
+            MlaConfig {
+                kv_lora_rank: 0,
+                ..m
+            },
+        ),
+        (
+            "qk_nope_head_dim",
+            MlaConfig {
+                qk_nope_head_dim: 0,
+                ..m
+            },
+        ),
+        (
+            "qk_rope_head_dim",
+            MlaConfig {
+                qk_rope_head_dim: 0,
+                ..m
+            },
+        ),
+        ("v_head_dim", MlaConfig { v_head_dim: 0, ..m }),
+    ];
+    for (key, m) in zeroed {
+        let error = m.validate(2).unwrap_err();
+        assert!(error.contains(key), "{key}: {error}");
+    }
 }

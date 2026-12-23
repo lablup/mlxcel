@@ -1,4 +1,4 @@
-# PR #2550: Sapiens2 pose 및 dense prediction 포팅
+# 기술 보고서: PR #2550 - Sapiens2 pose 및 dense prediction 포팅
 
 **작성일**: 2026-10-23
 **상태**: 로컬 완료 (새 PR CI 대기 중)

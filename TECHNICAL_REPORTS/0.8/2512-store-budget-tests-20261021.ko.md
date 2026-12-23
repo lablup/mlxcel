@@ -1,7 +1,9 @@
-# PR #2512: store_budget helper 단위 테스트
+# 기술 보고서: PR #2512 - store_budget helper 단위 테스트
 
-**Date**: 2026-10-21
-**Status**: Completed (PR open)
+**작성일**: 2026-10-21
+**상태**: Completed (PR open)
+**언어**: Rust
+**위험도**: 낮음
 
 ## 요약
 

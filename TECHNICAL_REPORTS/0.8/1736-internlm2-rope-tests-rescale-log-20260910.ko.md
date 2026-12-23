@@ -1,8 +1,7 @@
 # 기술 보고서: PR #1736 - fix(internlm2): InternLM2 계열 rope_scaling 테스트와 NTK 재계산 로그 추가
 
-**날짜**: 2026-09-10
-**작성**: mlxcel maintainers
-**검토**: 구현 리뷰 사이클
+**작성일**: 2026-09-10
+**작성자**: mlxcel maintainers
 **상태**: 완료 (모듈 테스트, clippy, fmt 통과. `mlx-community/internlm2_5-7b-chat-4bit`으로 실제 체크포인트 두 번 실행. 이 계열에는 교정된 롱컨텍스트 레퍼런스가 없어 회전 자체는 검증하지 못했다)
 **언어**: Rust
 **위험도**: 낮음 (연산은 하나도 바뀌지 않았다. 핫 패스에 들어간 유일한 변경은 디버그 진단을 감싸는 레벨 검사 하나다)

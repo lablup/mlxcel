@@ -1,4 +1,4 @@
-# PR #2679: Expert-batched NVFP4 sorted-gather prefill on ROCm, validated on Nemotron-H
+# Technical Report: PR #2679 - Expert-batched NVFP4 sorted-gather prefill on ROCm, validated on Nemotron-H
 
 **Date**: 2026-10-27
 **Status**: Complete on Linux gfx1151 (ROCm 7.15)

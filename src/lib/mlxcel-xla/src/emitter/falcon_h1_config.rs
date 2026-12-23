@@ -18,6 +18,7 @@ use super::config::{
     Config, MixerKind, QuantConfig, RopeScaling, SsmConfig, SsmKind, WeightScheme,
     check_layer_count,
 };
+use super::config_bounds::check_attention_dims;
 use super::recurrent_config::json_f32;
 use super::ssm::{scale, to_f32};
 use mlxcel_model_spec::falcon_h1_layout::FalconH1Layout;
@@ -133,13 +134,9 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
     let n_q = uint("num_attention_heads", None)?;
     let n_kv = uint("num_key_value_heads", Some(n_q))?;
     let head_dim = uint("head_dim", Some(hidden / n_q))?;
-    if head_dim == 0
-        || !head_dim.is_multiple_of(2)
-        || !n_q.is_multiple_of(n_kv)
-        || n_q.checked_mul(head_dim).is_none()
-        || n_kv.checked_mul(head_dim).is_none()
-    {
-        return Err("falcon_h1 invalid attention dimensions".into());
+    check_attention_dims("falcon_h1", n_q, n_kv, head_dim)?;
+    if !head_dim.is_multiple_of(2) {
+        return Err(format!("falcon_h1 head_dim {head_dim} must be even"));
     }
     let d_inner = match get("mamba_d_ssm") {
         Some(_) => uint("mamba_d_ssm", None)?,
