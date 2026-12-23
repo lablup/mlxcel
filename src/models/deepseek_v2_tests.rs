@@ -750,6 +750,134 @@ fn deepseek_v2_gate_renormalizes_or_scales_the_picks() {
     }
 }
 
+/// DeepSeek-V2-Lite ships `topk_method: greedy`, while full DeepSeek-V2 ships
+/// `group_limited_greedy`: each group is ranked by its **highest** softmax
+/// score, the weakest groups are zeroed, and the top-k is taken inside what
+/// remains (`modeling_deepseek.py` `MoEGate.forward`). This score layout
+/// distinguishes all three rules: greedy picks {0, 2}, the top-two-sum mask
+/// picks {2, 3}, and `group_limited_greedy` picks {0, 1}. Run for rank-3
+/// `[1, 1, hidden]` and `[1, 2, hidden]` inputs: the mask call has to flatten
+/// the scores to `[tokens, n_experts]` and reshape back, or the group mask
+/// silently skips and greedy returns {0, 2}.
+#[test]
+fn deepseek_v2_group_limited_greedy_masks_by_group_maximum() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let prefix = "model.layers.0.mlp";
+    let (experts, hidden, inter) = (4, 2, 2);
+    let mut weights = WeightMap::new();
+    // Logits 2, -1, 1.7, 1.6 for the input `[0, 1]`.
+    weights.insert(
+        format!("{prefix}.gate.weight"),
+        mlxcel_core::from_slice_f32(&[0., 2., 0., -1., 0., 1.7, 0., 1.6], &[experts, hidden]),
+    );
+    for (name, shape) in [
+        ("gate_proj", [experts, inter, hidden]),
+        ("up_proj", [experts, inter, hidden]),
+        ("down_proj", [experts, hidden, inter]),
+    ] {
+        weights.insert(
+            format!("{prefix}.switch_mlp.{name}.weight"),
+            mlxcel_core::ones(&shape, mlxcel_core::dtype::FLOAT32),
+        );
+    }
+
+    let mut args = mla_test_args();
+    args.n_routed_experts = Some(experts as usize);
+    args.num_experts_per_tok = Some(2);
+    args.norm_topk_prob = false;
+    args.routed_scaling_factor = 2.5;
+    args.topk_method = Some("group_limited_greedy".to_string());
+    args.n_group = Some(2);
+    args.topk_group = Some(1);
+
+    let block = super::load_moe_block(&weights, &args, prefix).expect("MoE block loads");
+    let total = 2f32.exp() + (-1f32).exp() + 1.7f32.exp() + 1.6f32.exp();
+    let (p0, p1) = (2f32.exp() / total, (-1f32).exp() / total);
+
+    for (rows, x) in [
+        (1, mlxcel_core::from_slice_f32(&[0., 1.], &[1, 1, hidden])),
+        (
+            2,
+            mlxcel_core::from_slice_f32(&[0., 1., 0., 1.], &[1, 2, hidden]),
+        ),
+    ] {
+        let (indices, scores) = block.gate.forward(&x);
+        let flat = mlxcel_core::astype(&indices, mlxcel_core::dtype::FLOAT32);
+        let picked: Vec<i32> = mlxcel_core::utils::array_to_vec_f32(&flat)
+            .into_iter()
+            .map(|value| value as i32)
+            .collect();
+        assert_eq!(picked.len(), rows * 2, "one top-k row per token");
+        for row in picked.chunks(2) {
+            let mut sorted = row.to_vec();
+            sorted.sort_unstable();
+            assert_eq!(
+                sorted,
+                vec![0, 1],
+                "group 0 holds the highest score and group 1 the next, so {{0, 1}}; \
+                 greedy gives {{0, 2}} and the top-two-sum mask gives {{2, 3}}"
+            );
+        }
+        let got = to_vec_f32(&scores);
+        let mut want = vec![p1 * 2.5, p0 * 2.5];
+        want.sort_by(f32::total_cmp);
+        assert_eq!(got.len(), rows * 2, "one top-k weight per token");
+        for row in got.chunks(2) {
+            let mut sorted = row.to_vec();
+            sorted.sort_by(f32::total_cmp);
+            for (g, w) in sorted.iter().zip(&want) {
+                assert!(
+                    (g - w).abs() < 1e-5,
+                    "weights are the masked softmax scores times routed_scaling_factor: \
+                     {sorted:?} != {want:?}"
+                );
+            }
+        }
+    }
+}
+
+/// DeepSeek-VL2 27B (`scoring_func: sigmoid`, `topk_method: noaux_tc`) is a
+/// router this decoder does not implement; its config must load on the
+/// existing greedy softmax path instead of being refused (#4302).
+#[test]
+fn deepseek_v2_keeps_noaux_tc_on_the_existing_path() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let prefix = "model.layers.0.mlp";
+    let (experts, hidden, inter) = (4, 2, 2);
+    let mut weights = WeightMap::new();
+    weights.insert(
+        format!("{prefix}.gate.weight"),
+        mlxcel_core::from_slice_f32(&[0., 2., 0., -1., 0., 1.7, 0., 1.6], &[experts, hidden]),
+    );
+    for (name, shape) in [
+        ("gate_proj", [experts, inter, hidden]),
+        ("up_proj", [experts, inter, hidden]),
+        ("down_proj", [experts, hidden, inter]),
+    ] {
+        weights.insert(
+            format!("{prefix}.switch_mlp.{name}.weight"),
+            mlxcel_core::ones(&shape, mlxcel_core::dtype::FLOAT32),
+        );
+    }
+    let mut args = mla_test_args();
+    args.n_routed_experts = Some(experts as usize);
+    args.num_experts_per_tok = Some(2);
+    args.topk_method = Some("noaux_tc".to_string());
+    args.n_group = Some(8);
+    args.topk_group = Some(3);
+
+    let block = super::load_moe_block(&weights, &args, prefix).expect("noaux_tc stays loadable");
+    let x = mlxcel_core::from_slice_f32(&[0., 1.], &[1, 1, hidden]);
+    let (indices, _) = block.gate.forward(&x);
+    let flat = mlxcel_core::astype(&indices, mlxcel_core::dtype::FLOAT32);
+    let mut picked: Vec<i32> = mlxcel_core::utils::array_to_vec_f32(&flat)
+        .into_iter()
+        .map(|value| value as i32)
+        .collect();
+    picked.sort_unstable();
+    assert_eq!(picked, vec![0, 2], "the existing greedy softmax path");
+}
+
 /// The shipped `DeepseekV2Attention` multiplies `softmax_scale` by the square
 /// of `yarn_get_mscale(factor, mscale_all_dim)`, and the attention scale is the
 /// helper the OpenXLA reader uses.

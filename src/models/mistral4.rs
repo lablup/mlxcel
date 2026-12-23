@@ -29,6 +29,7 @@ use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::utils::{PrefillAttention, prefill_causal_mask, slice_axis};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
+use mlxcel_model_spec::mla::LATENT_NORM_EPS;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
@@ -449,7 +450,7 @@ impl Mistral4Attention {
                 bits,
             )?;
             let q_a_norm_w = get_weight_copy(weights, &format!("{prefix}.q_a_layernorm.weight"))?;
-            let q_a_norm = RMSNorm::new(q_a_norm_w, 1e-6);
+            let q_a_norm = RMSNorm::new(q_a_norm_w, LATENT_NORM_EPS);
             let q_b = UnifiedLinear::from_weights(
                 weights,
                 &format!("{prefix}.q_b_proj"),
@@ -466,7 +467,7 @@ impl Mistral4Attention {
             bits,
         )?;
         let kv_a_norm_w = get_weight_copy(weights, &format!("{prefix}.kv_a_layernorm.weight"))?;
-        let kv_a_layernorm = RMSNorm::new(kv_a_norm_w, args.rms_norm_eps);
+        let kv_a_layernorm = RMSNorm::new(kv_a_norm_w, LATENT_NORM_EPS);
 
         let kv_b_proj =
             UnifiedLinear::from_weights(weights, &format!("{prefix}.kv_b_proj"), group_size, bits)?;
@@ -1489,6 +1490,87 @@ mod batched_decode_tests {
             put(&mut weights, &format!("{p}.mlp.{proj}.weight"), &[8, 8]);
         }
         Mistral4Model::from_weights(&weights, &config).expect("tiny Mistral4 loads")
+    }
+
+    /// The latent norms take the references' fixed 1e-6 whatever
+    /// `rms_norm_eps` says (issue #4245): `q_a_layernorm` and
+    /// `kv_a_layernorm` are built at the class default, and only the block
+    /// and final norms get the config eps. Mistral 4's fixture config says
+    /// 1e-6, so the test raises it to 1e-5 and checks the latent norms stay.
+    #[test]
+    fn mistral4_latent_norms_keep_their_own_eps() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+        let config = Mistral4Config {
+            model_type: "mistral4".to_string(),
+            vocab_size: 16,
+            hidden_size: 8,
+            intermediate_size: 8,
+            num_hidden_layers: 1,
+            num_attention_heads: 2,
+            num_key_value_heads: Some(2),
+            rms_norm_eps: 1e-5,
+            q_lora_rank: Some(8),
+            kv_lora_rank: 4,
+            qk_rope_head_dim: 2,
+            qk_nope_head_dim: 2,
+            v_head_dim: 4,
+            n_routed_experts: None,
+            n_shared_experts: None,
+            num_experts_per_tok: 1,
+            moe_intermediate_size: None,
+            norm_topk_prob: true,
+            routed_scaling_factor: 1.0,
+            first_k_dense_replace: 0,
+            max_position_embeddings: 64,
+            rope_theta: Some(10_000.0),
+            rope_parameters: None,
+            attention_bias: false,
+            tie_word_embeddings: true,
+            quantization: None,
+            quantization_config: None,
+        };
+        // `q_lora_rank` turns on the `q_a_proj -> q_a_layernorm -> q_b_proj`
+        // chain; the shared `tiny_model` fixture uses the direct `q_proj`.
+        let mut weights = WeightMap::new();
+        put(&mut weights, "model.embed_tokens.weight", &[16, 8]);
+        put(&mut weights, "model.norm.weight", &[8]);
+        let p = "model.layers.0";
+        put(&mut weights, &format!("{p}.input_layernorm.weight"), &[8]);
+        put(
+            &mut weights,
+            &format!("{p}.post_attention_layernorm.weight"),
+            &[8],
+        );
+        let a = format!("{p}.self_attn");
+        put(&mut weights, &format!("{a}.q_a_proj.weight"), &[8, 8]);
+        put(&mut weights, &format!("{a}.q_a_layernorm.weight"), &[8]);
+        put(&mut weights, &format!("{a}.q_b_proj.weight"), &[8, 8]);
+        put(
+            &mut weights,
+            &format!("{a}.kv_a_proj_with_mqa.weight"),
+            &[6, 8],
+        );
+        put(&mut weights, &format!("{a}.kv_a_layernorm.weight"), &[4]);
+        put(&mut weights, &format!("{a}.kv_b_proj.weight"), &[12, 4]);
+        put(&mut weights, &format!("{a}.o_proj.weight"), &[8, 8]);
+        for proj in ["gate_proj", "up_proj", "down_proj"] {
+            put(&mut weights, &format!("{p}.mlp.{proj}.weight"), &[8, 8]);
+        }
+        let model = Mistral4Model::from_weights(&weights, &config).expect("tiny Mistral4 loads");
+        let layer = &model.layers[0];
+        assert_eq!(
+            layer
+                .self_attn
+                .q_a_layernorm
+                .as_ref()
+                .expect("q_a norm")
+                .eps,
+            1e-6
+        );
+        assert_eq!(layer.self_attn.kv_a_layernorm.eps, 1e-6);
+        assert_eq!(layer.input_layernorm.eps, 1e-5);
+        assert_eq!(layer.post_attention_layernorm.eps, 1e-5);
+        assert_eq!(model.norm.eps, 1e-5);
     }
 
     #[test]

@@ -574,6 +574,36 @@ fn longcat_flash_ngram_yarn_block_reaches_every_attention() {
     assert!(worst <= 1e-3, "YaRN incremental decode diverged: {worst}");
 }
 
+/// The latent norms take a fixed 1e-6 whatever `rms_norm_eps` says (issue
+/// #4245): the reference MLA backbones build `q_a_layernorm` and
+/// `kv_a_layernorm` at the class default, and only the block norms get the
+/// config eps. LongCat's fixture config says 1e-6, so the test raises the
+/// config to 1e-5 and checks the two norms still read 1e-6 on both
+/// sub-attentions of every layer.
+#[test]
+fn longcat_latent_norms_keep_their_own_eps() {
+    let mut args = tiny_config("longcat_flash");
+    args.rms_norm_eps = 1e-5;
+    let weights = tiny_weights(&args, KV_LORA, mlxcel_core::dtype::FLOAT32);
+    let weights = sanitize_weights(weights, &args).expect("sanitize tiny longcat weights");
+    let model = LongcatFlashNgramModel::from_weights(&weights, &args).expect("build");
+    for layer in &model.layers {
+        for attn in &layer.self_attn {
+            let q_a = attn.q_a_layernorm.as_ref().expect("q_a norm");
+            assert_eq!(q_a.eps, 1e-6);
+            assert_eq!(attn.kv_a_layernorm.eps, 1e-6);
+        }
+        for norm in layer
+            .input_layernorm
+            .iter()
+            .chain(&layer.post_attention_layernorm)
+        {
+            assert_eq!(norm.eps, 1e-5, "the block norms follow rms_norm_eps");
+        }
+    }
+    assert_eq!(model.norm.eps, 1e-5, "the final norm follows rms_norm_eps");
+}
+
 /// The token-only verify round (prompt lookup, a full-model drafter) refuses
 /// both LongCat variants: one model-owned state slot, and pad or rejected
 /// positions land in caches and the n-gram tail no trim reaches. So neither

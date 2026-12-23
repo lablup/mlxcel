@@ -68,6 +68,91 @@ impl TopKWeights {
     }
 }
 
+/// How a DeepSeek-V2 softmax router selects its `top_k` experts.
+///
+/// The shipped `modeling_deepseek.py` `MoEGate` reads `topk_method`:
+/// `greedy` takes the global top-k, `group_limited_greedy` keeps the best
+/// `topk_group` groups (ranked by each group's **highest** softmax score),
+/// zeroes the other groups, and then takes the top-k. transformers and
+/// mlx-lm follow the same rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertSelection {
+    /// Global top-k over the softmax scores.
+    Greedy,
+    /// Keep the best `topk_group` of `n_group` groups, ranked by maximum
+    /// score, and take the top-k inside them.
+    GroupLimited { n_group: usize, topk_group: usize },
+}
+
+impl ExpertSelection {
+    /// Resolve the DeepSeek-V2 router from the checkpoint's `topk_method`,
+    /// `n_group` and `topk_group` (absent or null means `greedy`, 1, 1).
+    ///
+    /// `group_limited_greedy` with `topk_group >= n_group` keeps every group
+    /// and is therefore `Greedy`. `topk_group == 0`, a group count that does
+    /// not divide `n_experts`, or kept groups holding fewer than `top_k`
+    /// experts are errors naming the field.
+    ///
+    /// # Errors
+    /// When the method is unknown, or the group counts cannot yield a
+    /// well-defined mask.
+    pub fn deepseek_v2(
+        topk_method: &str,
+        n_group: usize,
+        topk_group: usize,
+        n_experts: usize,
+        top_k: usize,
+    ) -> Result<Self, String> {
+        match topk_method {
+            "greedy" => Ok(Self::Greedy),
+            "group_limited_greedy" if topk_group >= n_group => Ok(Self::Greedy),
+            "group_limited_greedy" => {
+                if topk_group == 0 {
+                    return Err("topk_group must be at least 1".to_string());
+                }
+                if n_group == 0 || !n_experts.is_multiple_of(n_group) {
+                    return Err(format!(
+                        "n_group {n_group} must divide n_routed_experts {n_experts}"
+                    ));
+                }
+                if topk_group * (n_experts / n_group) < top_k {
+                    return Err(format!(
+                        "topk_group {topk_group} keeps {} experts, fewer than top_k {top_k}",
+                        topk_group * (n_experts / n_group)
+                    ));
+                }
+                Ok(Self::GroupLimited {
+                    n_group,
+                    topk_group,
+                })
+            }
+            other => Err(format!(
+                "topk_method {other:?} is not supported (greedy or group_limited_greedy)"
+            )),
+        }
+    }
+
+    /// The `(n_group, topk_group)` pair as the router kernels take it, or
+    /// `None` for [`Greedy`](Self::Greedy). Called at load so an oversized
+    /// count fails there instead of at the first forward pass.
+    ///
+    /// # Errors
+    /// When a count does not fit `i32`.
+    pub fn group_mask_i32(self) -> Result<Option<(i32, i32)>, String> {
+        match self {
+            Self::Greedy => Ok(None),
+            Self::GroupLimited {
+                n_group,
+                topk_group,
+            } => Ok(Some((
+                i32::try_from(n_group).map_err(|_| format!("n_group {n_group} exceeds i32"))?,
+                i32::try_from(topk_group)
+                    .map_err(|_| format!("topk_group {topk_group} exceeds i32"))?,
+            ))),
+        }
+    }
+}
+
 /// The names ERNIE-4.5-MoE's correction bias has under a layer's `mlp`
 /// prefix, in the order they are looked up: a conversion that flattened
 /// `moe_statics` first, then the published name.
@@ -158,6 +243,47 @@ mod tests {
             TopKWeights::deepseek_v2(true, 1, 16.0),
             TopKWeights::Scale(16.0)
         );
+    }
+
+    #[test]
+    fn deepseek_v2_selection_resolves_greedy_and_group_limited() {
+        assert_eq!(
+            ExpertSelection::deepseek_v2("greedy", 1, 1, 64, 6),
+            Ok(ExpertSelection::Greedy)
+        );
+        assert_eq!(
+            ExpertSelection::deepseek_v2("group_limited_greedy", 8, 8, 64, 6),
+            Ok(ExpertSelection::Greedy),
+            "keeping every group is greedy"
+        );
+        assert_eq!(
+            ExpertSelection::deepseek_v2("group_limited_greedy", 8, 3, 64, 6),
+            Ok(ExpertSelection::GroupLimited {
+                n_group: 8,
+                topk_group: 3
+            })
+        );
+    }
+
+    #[test]
+    fn deepseek_v2_selection_refuses_bad_group_counts() {
+        for (n_group, topk_group, n_experts, top_k, needle) in [
+            (8, 0, 64, 6, "topk_group"),
+            (5, 2, 64, 3, "n_group"),
+            (8, 1, 16, 6, "top_k"),
+        ] {
+            let err = ExpertSelection::deepseek_v2(
+                "group_limited_greedy",
+                n_group,
+                topk_group,
+                n_experts,
+                top_k,
+            )
+            .unwrap_err();
+            assert!(err.contains(needle), "{n_group}/{topk_group}: {err}");
+        }
+        let err = ExpertSelection::deepseek_v2("noaux_tc", 8, 3, 64, 6).unwrap_err();
+        assert!(err.contains("noaux_tc"), "{err}");
     }
 
     #[test]

@@ -22,7 +22,9 @@
 //! - MoE with group-limited greedy routing
 //! - Shared experts plus routed experts
 
-use crate::models::switch_layers::validate_expert_quantization_params;
+use crate::models::switch_layers::{
+    GroupMaskFill, GroupScoreRule, validate_expert_quantization_params,
+};
 use mlxcel_core::cache::attend_batched;
 use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode};
 use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
@@ -31,7 +33,7 @@ use mlxcel_core::row_invariant::linear_whole_block as row_linear;
 use mlxcel_core::utils::{repeat_kv, silu, slice_axis};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, concatenate};
-use mlxcel_model_spec::moe_router::TopKWeights;
+use mlxcel_model_spec::moe_router::{ExpertSelection, TopKWeights};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
@@ -77,6 +79,19 @@ pub struct ModelArgs {
     /// [`TopKWeights::deepseek_v2`].
     #[serde(default)]
     pub norm_topk_prob: bool,
+
+    /// Router selection rule; see [`ExpertSelection::deepseek_v2`].
+    /// Absent or null means `greedy`, as the OpenXLA reader reads it.
+    #[serde(default)]
+    pub topk_method: Option<String>,
+
+    /// Routed-expert groups; absent or null means 1.
+    #[serde(default)]
+    pub n_group: Option<usize>,
+
+    /// Groups kept by `group_limited_greedy`; absent or null means 1.
+    #[serde(default)]
+    pub topk_group: Option<usize>,
 
     #[serde(default = "default_kv_lora_rank")]
     pub kv_lora_rank: usize,
@@ -869,6 +884,8 @@ struct MoEGate {
     weight: UniquePtr<MlxArray>,
     top_k: usize,
     weights: TopKWeights,
+    /// `(n_group, topk_group)` for `group_limited_greedy`, `None` for greedy.
+    group_mask: Option<(i32, i32)>,
 }
 
 impl MoEGate {
@@ -876,6 +893,30 @@ impl MoEGate {
         // gates = x @ weight.T (row-invariant inside the model's scope, #3421)
         let gates = mlxcel_core::row_invariant::dense(x, &self.weight);
         let scores = mlxcel_core::softmax(&gates, -1);
+
+        // `group_limited_greedy` keeps the best `topk_group` groups by their
+        // highest softmax score and zeroes the rest before the global top-k,
+        // as `modeling_deepseek.py` `MoEGate.forward` does. `group_mask_scores_ruled`
+        // takes `[tokens, num_experts]`; the gate receives `[B, L, hidden]`, so
+        // the scores are flattened around the call and reshaped back, as
+        // DeepSeek-V3's gate does. Unflattened, rank-3 scores were skipped
+        // with a warning and every token routed as if no groups were declared.
+        let scores = match self.group_mask {
+            None => scores,
+            Some((n_group, topk_group)) => {
+                let shape = mlxcel_core::array_shape(&scores);
+                let n_experts = shape.last().copied().unwrap_or(1);
+                let flat = mlxcel_core::reshape(&scores, &[-1, n_experts]);
+                let masked = super::switch_layers::group_mask_scores_ruled(
+                    &flat,
+                    n_group,
+                    topk_group,
+                    GroupMaskFill::Zero,
+                    GroupScoreRule::Max,
+                );
+                mlxcel_core::reshape(&masked, &shape)
+            }
+        };
 
         // Top-k selection
         let k = self.top_k as i32;
@@ -1504,6 +1545,22 @@ fn load_moe_block(weights: &WeightMap, args: &ModelArgs, prefix: &str) -> Result
 
     let gate_weight = get_weight_copy(weights, &format!("{}.gate.weight", prefix))?;
     let top_k = args.num_experts_per_tok.unwrap_or(1);
+    let topk_method = args.topk_method.as_deref().unwrap_or("greedy");
+    // DeepSeek-VL2 27B ships `scoring_func: sigmoid` with `topk_method:
+    // noaux_tc`, neither of which this decoder implements. Keep that config on
+    // the existing greedy softmax path instead of refusing it here (#4302).
+    let selection = if topk_method == "noaux_tc" {
+        ExpertSelection::Greedy
+    } else {
+        ExpertSelection::deepseek_v2(
+            topk_method,
+            args.n_group.unwrap_or(1),
+            args.topk_group.unwrap_or(1),
+            n_routed,
+            top_k,
+        )?
+    };
+    let group_mask = selection.group_mask_i32()?;
     let gate = MoEGate {
         weight: gate_weight,
         top_k,
@@ -1512,6 +1569,7 @@ fn load_moe_block(weights: &WeightMap, args: &ModelArgs, prefix: &str) -> Result
             top_k,
             f64::from(args.routed_scaling_factor),
         ),
+        group_mask,
     };
 
     let experts = load_switch_glu(

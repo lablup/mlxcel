@@ -2703,6 +2703,16 @@ pub enum GroupMaskFill {
     NegInf,
 }
 
+/// How [`group_mask_scores_with_fill`] ranks a group of experts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GroupScoreRule {
+    /// Sum of the group's two highest scores (the DeepSeek-V3 rule).
+    #[default]
+    TopTwoSum,
+    /// The group's highest score (the DeepSeek-V2 `group_limited_greedy` rule).
+    Max,
+}
+
 /// Group-based expert masking for MoE gates with n_group > 1.
 ///
 /// Selects the top `topk_group` expert groups (by sum of up to two highest scores per group)
@@ -2759,6 +2769,25 @@ pub fn group_mask_scores_with_fill(
     topk_group: i32,
     fill: GroupMaskFill,
 ) -> UniquePtr<MlxArray> {
+    group_mask_scores_ruled(scores, n_group, topk_group, fill, GroupScoreRule::TopTwoSum)
+}
+
+/// [`group_mask_scores_with_fill`] with a caller-chosen group-ranking rule.
+///
+/// [`GroupScoreRule::TopTwoSum`] is the DeepSeek-V3 rule every existing caller
+/// uses; [`GroupScoreRule::Max`] is the DeepSeek-V2 `group_limited_greedy` rule,
+/// which ranks each group by its highest score rather than the sum of its top
+/// two.
+///
+/// Used by: [`group_mask_scores`], [`group_mask_scores_with_fill`], and the
+/// DeepSeek-V2 `group_limited_greedy` router.
+pub fn group_mask_scores_ruled(
+    scores: &MlxArray,
+    n_group: i32,
+    topk_group: i32,
+    fill: GroupMaskFill,
+    rule: GroupScoreRule,
+) -> UniquePtr<MlxArray> {
     let shape = mlxcel_core::array_shape(scores);
     let experts_per_group = match group_mask_plan(&shape, n_group, topk_group) {
         Ok(experts_per_group) => experts_per_group,
@@ -2775,9 +2804,12 @@ pub fn group_mask_scores_with_fill(
     // Unflatten: [n, n_experts] -> [n, n_group, experts_per_group]
     let grouped = mlxcel_core::reshape(scores, &[n, n_group, experts_per_group]);
 
-    // A singleton already is its group's score. For wider groups, sum the top two.
+    // A singleton already is its group's score. For wider groups, sum the top
+    // two under TopTwoSum, or take the group's maximum under Max.
     let group_scores = if experts_per_group == 1 {
         mlxcel_core::copy(&grouped)
+    } else if rule == GroupScoreRule::Max {
+        mlxcel_core::max_axis(&grouped, -1, true)
     } else {
         let neg_grouped = mlxcel_core::negative(&grouped);
         let part_idx = mlxcel_core::argpartition(&neg_grouped, 1, -1);
@@ -3980,6 +4012,24 @@ mod tests {
         (0..shape[1])
             .map(|i| mlxcel_core::item_f32(&mlxcel_core::slice(x, &[0, i], &[1, i + 1])))
             .collect()
+    }
+
+    /// `GroupScoreRule::Max` ranks each group by its highest score (the
+    /// DeepSeek-V2 `group_limited_greedy` rule) instead of the top-two sum.
+    #[test]
+    fn group_mask_max_rule_keeps_the_groups_with_the_highest_single_score() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+        let scores = grouped_scores_16();
+        let masked =
+            group_mask_scores_ruled(&scores, 4, 2, GroupMaskFill::Zero, GroupScoreRule::Max);
+        #[rustfmt::skip]
+        let keep_groups_1_and_2 = vec![
+            0.0, 0.0, 0.0, 0.0,
+            9.0, 0.0, 0.0, 0.0,
+            20.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0,
+        ];
+        assert_eq!(row_f32(&masked), keep_groups_1_and_2);
     }
 
     /// The masked row for an in-range `(n_group, topk_group)`. Pinned here as

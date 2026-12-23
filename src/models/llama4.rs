@@ -273,7 +273,12 @@ pub struct TextArgs {
     pub head_dim: usize,
     pub max_position_embeddings: usize,
     pub attention_chunk_size: usize,
+    #[serde(default = "default_interleave_moe_layer_step")]
     pub interleave_moe_layer_step: usize,
+    /// Explicit MoE-layer indices that override `interleave_moe_layer_step`
+    /// (Hugging Face `Llama4TextConfig.moe_layers`).
+    #[serde(default)]
+    pub moe_layers: Option<Vec<u64>>,
     pub num_local_experts: usize,
     pub num_experts_per_tok: usize,
 
@@ -333,6 +338,10 @@ fn default_rope_theta() -> f32 {
     500000.0
 }
 
+fn default_interleave_moe_layer_step() -> usize {
+    1
+}
+
 fn default_attn_temperature_tuning() -> i32 {
     4
 }
@@ -352,6 +361,18 @@ impl TextArgs {
 
     pub fn bits(&self) -> i32 {
         self.bits.unwrap_or(4)
+    }
+
+    /// Whether each layer is a MoE layer, by the rule the OpenXLA reader
+    /// shares ([`mlxcel_model_spec::llama4::moe_layer_mask`]): the declared
+    /// `moe_layers` indices when present, else the interleave schedule of
+    /// `interleave_moe_layer_step` (a zero step has no MoE layer).
+    pub(crate) fn moe_layer_mask(&self) -> Result<Vec<bool>, String> {
+        mlxcel_model_spec::llama4::moe_layer_mask(
+            self.moe_layers.as_deref(),
+            self.interleave_moe_layer_step,
+            self.num_hidden_layers,
+        )
     }
 
     /// Whether layer `layer_idx` rotates with RoPE and attends in chunks, by
@@ -1031,6 +1052,12 @@ pub enum FeedForward {
 }
 
 impl FeedForward {
+    /// Whether this block loaded a MoE (`feed_forward`) or a dense (`mlp`)
+    /// feed-forward; the loader picks it from `TextArgs::moe_layer_mask`.
+    pub fn is_moe(&self) -> bool {
+        matches!(self, Self::MoE(_))
+    }
+
     pub fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
         match self {
             FeedForward::Dense(mlp) => mlp.forward(x),
@@ -1179,7 +1206,6 @@ pub struct Llama4CxxModel {
     pub norm: RMSNorm,
     pub lm_head: UnifiedLinear,
     pub attention_chunk_size: usize,
-    pub interleave_moe_layer_step: usize,
 }
 
 impl Llama4CxxModel {
@@ -1488,7 +1514,6 @@ impl Llama4CxxModel {
             norm,
             lm_head,
             attention_chunk_size: args.attention_chunk_size,
-            interleave_moe_layer_step: args.interleave_moe_layer_step,
         })
     }
 
@@ -1553,11 +1578,18 @@ impl TransformerBlock {
         let self_attn = CxxAttention::from_weights(weights, args, &prefix, layer_idx)?;
 
         // Load feed-forward (MLP or MoE based on layer index)
-        // Python: is_moe_layer = (layer_idx % step) == (step - 1)
-        // For step=1: all layers are MoE
-        // For step=4: layers 3, 7, 11, ... are MoE
-        let is_moe_layer =
-            (layer_idx % args.interleave_moe_layer_step) == (args.interleave_moe_layer_step - 1);
+        // Python: is_moe_layer = layer_idx in moe_layers, or
+        // (layer_idx % step) == (step - 1) when no list is declared.
+        let is_moe_layer = args
+            .moe_layer_mask()?
+            .get(layer_idx)
+            .copied()
+            .ok_or_else(|| {
+                format!(
+                    "Llama 4 layer {layer_idx} is outside num_hidden_layers = {}",
+                    args.num_hidden_layers
+                )
+            })?;
         let feed_forward = if is_moe_layer {
             FeedForward::MoE(MoE::from_weights(weights, args, &prefix)?)
         } else {

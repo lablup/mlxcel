@@ -34,7 +34,7 @@ use mlxcel_model_spec::fused_gate_up::{
     GRANITEMOE_DOWN, GRANITEMOE_GATE_UP, GRANITEMOE_SWITCH_MLP, GraniteMoeBank, granitemoe_bank,
 };
 use mlxcel_model_spec::gemma4_moe;
-use mlxcel_model_spec::moe_router::{self, TopKWeights};
+use mlxcel_model_spec::moe_router::{self, ExpertSelection, TopKWeights};
 use serde_json::Value;
 
 use super::config::{Config, ExpertAct, MoeConfig, MoeScoring, SharedExpertConfig};
@@ -358,22 +358,30 @@ pub(super) fn deepseek_v2_moe(v: &Value) -> Result<MoeConfig, String> {
     }
     let n_group = f.opt_usize("n_group")?.unwrap_or(1);
     let topk_group = f.opt_usize("topk_group")?.unwrap_or(1);
-    match f.str_or("topk_method", "greedy")? {
-        "greedy" => {}
-        "group_limited_greedy" if topk_group >= n_group => {}
-        "group_limited_greedy" => {
+    let n_experts = f.usize("n_routed_experts")?;
+    let top_k = f.usize("num_experts_per_tok")?;
+    // The shared DeepSeek-V2 selector decides the rule; the OpenXLA graph
+    // emits only the greedy router, so a group limit that drops groups is
+    // still refused here by name until the graph gains the per-group mask.
+    match ExpertSelection::deepseek_v2(
+        f.str_or("topk_method", "greedy")?,
+        n_group,
+        topk_group,
+        n_experts,
+        top_k,
+    ) {
+        Ok(ExpertSelection::Greedy) => {}
+        Ok(ExpertSelection::GroupLimited {
+            n_group,
+            topk_group,
+        }) => {
             return Err(format!(
                 "{family} topk_method \"group_limited_greedy\" with topk_group \
                  {topk_group} < n_group {n_group} is not supported (the shared softmax \
                  router has no per-group expert mask)"
             ));
         }
-        other => {
-            return Err(format!(
-                "{family} topk_method {other:?} is not supported (the router is the \
-                 softmax greedy top-k)"
-            ));
-        }
+        Err(message) => return Err(format!("{family} {message}")),
     }
     if f.opt_usize("moe_layer_freq")?.unwrap_or(1) != 1 {
         return Err(format!(
@@ -381,8 +389,6 @@ pub(super) fn deepseek_v2_moe(v: &Value) -> Result<MoeConfig, String> {
              first_k_dense_replace is MoE)"
         ));
     }
-    let n_experts = f.usize("n_routed_experts")?;
-    let top_k = f.usize("num_experts_per_tok")?;
     let inter = f.usize("moe_intermediate_size")?;
     check_counts(family, n_experts, top_k, inter)?;
     let routed_scaling_factor = f.f64_or("routed_scaling_factor", 1.0)?;

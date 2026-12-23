@@ -434,3 +434,61 @@ fn glm_moe_dsa_without_indexshare_keys_emits_no_adjacency() {
     bad["indexer_types"] = json!(["full", "shared"]);
     assert!(build_profile_from_json(&bad, 8).adjacency.is_empty());
 }
+
+/// Llama 4's MoE layers follow `moe_layers` when declared (Hugging Face
+/// `Llama4TextConfig`), else `interleave_moe_layer_step`; a zero step with no
+/// list leaves every layer dense instead of dividing by zero.
+#[test]
+fn llama4_partition_profile_follows_moe_layers_and_a_zero_step() {
+    let config = |extra: serde_json::Value| {
+        let mut c = json!({
+            "model_type": "llama4",
+            "num_hidden_layers": 4,
+            "hidden_size": 512,
+            "intermediate_size": 1024,
+            "intermediate_size_mlp": 1024,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 8,
+            "head_dim": 64,
+            "vocab_size": 2048,
+            "num_local_experts": 8,
+            "num_experts_per_tok": 1,
+        });
+        for (k, v) in extra.as_object().expect("object") {
+            c[k] = v.clone();
+        }
+        c
+    };
+
+    let listed = build_profile_from_json(&config(json!({"moe_layers": [0, 2]})), 4);
+    let layers = listed.layer_bytes.expect("layer bytes");
+    assert_eq!(layers.len(), 4);
+    assert_eq!(layers[0], layers[2], "the listed MoE layers match");
+    assert_eq!(layers[1], layers[3], "the listed dense layers match");
+    assert!(
+        layers[0] > layers[1],
+        "a MoE layer is heavier than a dense one"
+    );
+
+    let zero = build_profile_from_json(&config(json!({"interleave_moe_layer_step": 0})), 4);
+    let zero_layers = zero.layer_bytes.expect("layer bytes");
+    assert!(
+        zero_layers.iter().all(|&b| b == zero_layers[0]),
+        "a zero step with no list makes every layer dense: {zero_layers:?}"
+    );
+
+    let zero_listed = build_profile_from_json(
+        &config(json!({"interleave_moe_layer_step": 0, "moe_layers": [1, 3]})),
+        4,
+    );
+    let zl = zero_listed.layer_bytes.expect("layer bytes");
+    assert!(zl[1] > zl[0], "the declared list still wins: {zl:?}");
+    assert_eq!(zl[1], zl[3]);
+
+    let stepped = build_profile_from_json(&config(json!({"interleave_moe_layer_step": 4})), 4);
+    let stepped_layers = stepped.layer_bytes.expect("layer bytes");
+    assert!(
+        stepped_layers[3] > stepped_layers[0],
+        "step 4 marks layer 3 as the only MoE layer: {stepped_layers:?}"
+    );
+}

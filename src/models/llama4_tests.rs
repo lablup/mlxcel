@@ -246,6 +246,22 @@ mod snapshot_prompt_cache {
                 tensor(&[HIDDEN, INTER], seed + 10),
             );
 
+            // Dense layers (`interleave_moe_layer_step` / `moe_layers`) read
+            // `{prefix}.mlp.{gate,up,down}_proj`; a MoE layer ignores these.
+            let mlp = format!("{prefix}.mlp");
+            w.insert(
+                format!("{mlp}.gate_proj.weight"),
+                tensor(&[INTER, HIDDEN], seed + 11),
+            );
+            w.insert(
+                format!("{mlp}.up_proj.weight"),
+                tensor(&[INTER, HIDDEN], seed + 12),
+            );
+            w.insert(
+                format!("{mlp}.down_proj.weight"),
+                tensor(&[HIDDEN, INTER], seed + 13),
+            );
+
             w.insert(format!("{prefix}.input_layernorm.weight"), ones(&[HIDDEN]));
             w.insert(
                 format!("{prefix}.post_attention_layernorm.weight"),
@@ -499,6 +515,51 @@ mod snapshot_prompt_cache {
         for (s, w) in stepped.iter().zip(&whole) {
             assert!((s - w).abs() < 2e-3, "{s} != {w}");
         }
+    }
+
+    /// Hugging Face `Llama4TextConfig` reads an explicit `moe_layers` list
+    /// ahead of `interleave_moe_layer_step`; a zero step with no list means
+    /// every layer is dense, never a divide-by-zero. Pinned here as well as in
+    /// the OpenXLA reader (`mlxcel_model_spec::llama4::moe_layer_mask`) so
+    /// the two cannot drift.
+    #[test]
+    fn llama4_moe_layers_override_the_interleave_step() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+        let is_moe = |args: &TextArgs| {
+            Llama4CxxModel::from_weights(&synthetic_weights(4), args)
+                .expect("loads")
+                .layers
+                .iter()
+                .map(|l| l.feed_forward.is_moe())
+                .collect::<Vec<_>>()
+        };
+        let build = |edit: &dyn Fn(&mut TextArgs)| {
+            let mut args = synthetic_args(4);
+            edit(&mut args);
+            args
+        };
+
+        let listed = build(&|args| {
+            args.interleave_moe_layer_step = 1;
+            args.moe_layers = Some(vec![0, 2]);
+        });
+        assert_eq!(is_moe(&listed), [true, false, true, false], "the list wins");
+
+        let zero = build(&|args| args.interleave_moe_layer_step = 0);
+        assert_eq!(is_moe(&zero), [false; 4], "a zero step has no MoE layer");
+
+        let zero_listed = build(&|args| {
+            args.interleave_moe_layer_step = 0;
+            args.moe_layers = Some(vec![1, 3]);
+        });
+        assert_eq!(is_moe(&zero_listed), [false, true, false, true]);
+
+        let out_of_range = build(&|args| args.moe_layers = Some(vec![7]));
+        let err = match Llama4CxxModel::from_weights(&synthetic_weights(4), &out_of_range) {
+            Err(err) => err,
+            Ok(_) => panic!("an out-of-range moe_layers index must be a load error"),
+        };
+        assert!(err.contains("moe_layers"), "{err}");
     }
 
     #[test]

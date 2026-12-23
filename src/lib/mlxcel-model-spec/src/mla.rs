@@ -42,7 +42,7 @@ pub const UNEMBED_OUT: &str = "unembed_out.weight";
 /// The epsilon of the MLA latent RMSNorms (`q_a_layernorm`, `kv_a_layernorm`)
 /// in the DeepSeek-style references: they construct those norms without an
 /// eps, so they take the RMSNorm default `1e-6` whatever `rms_norm_eps` says
-/// (DeepSeek-V2/V3, GLM-4.7-Flash, MiniCPM3).
+/// (DeepSeek-V2/V3, GLM-4.7-Flash, MiniCPM3, LongCat-Flash and Mistral 4).
 pub const LATENT_NORM_EPS: f32 = 1e-6;
 
 /// How a checkpoint ships an MLA layer's latent-to-key/value expansion.

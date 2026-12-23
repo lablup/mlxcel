@@ -139,6 +139,20 @@ pub(super) fn build_per_layer_bytes(
                         .and_then(|v| v.as_u64())
                 })
                 .unwrap_or(1) as usize;
+            let declared: Option<Vec<u64>> = text
+                .and_then(|t| t.get("moe_layers"))
+                .or_else(|| root.get("moe_layers"))
+                .and_then(|v| v.as_array())
+                .map(|layers| layers.iter().filter_map(|v| v.as_u64()).collect());
+            // This function only estimates sizes and returns no error: a
+            // malformed `moe_layers` falls back to the interleave schedule,
+            // and the loader reports the error (`TextArgs::moe_layer_mask`).
+            let mask =
+                mlxcel_model_spec::llama4::moe_layer_mask(declared.as_deref(), step, num_layers)
+                    .unwrap_or_else(|_| {
+                        mlxcel_model_spec::llama4::moe_layer_mask(None, step, num_layers)
+                            .expect("interleave schedule is total")
+                    });
             let moe_intermediate = text
                 .and_then(|t| t.get("intermediate_size"))
                 .and_then(|v| v.as_u64())
@@ -152,8 +166,7 @@ pub(super) fn build_per_layer_bytes(
             let dense_mlp_only = dense_mlp_bytes(hidden_size, dense_intermediate, bits_per_weight);
             let moe_mlp_only = dense_mlp_bytes(hidden_size, moe_intermediate, bits_per_weight);
             for (i, slot) in out.iter_mut().enumerate() {
-                let is_moe_step = step > 0 && (i % step) == (step - 1);
-                if is_moe_step {
+                if mask[i] {
                     *slot = dense_layer_bytes
                         .saturating_sub(moe_mlp_only)
                         .saturating_add(expert_block);
