@@ -887,16 +887,22 @@ struct MoEGate {
 impl MoEGate {
     fn forward(&self, x: &MlxArray) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         // gates = x @ weight.T (row-invariant inside the model's scope, #3421)
-        let gates = mlxcel_core::row_invariant::dense(x, &self.weight);
-        let scores = mlxcel_core::softmax(&gates, -1);
         let scores = match self.selection {
-            ExpertSelection::Greedy => scores,
-            // The mask takes `[tokens, n_experts]`; the decoder hands this
-            // gate `[B, L, hidden]`.
+            ExpertSelection::Greedy => {
+                let gates = mlxcel_core::row_invariant::dense(x, &self.weight);
+                mlxcel_core::softmax(&gates, -1)
+            }
             ExpertSelection::GroupLimited {
                 n_group,
                 topk_group,
             } => {
+                // The shipped gate scores in f32. Half precision rounds close
+                // scores together, which here can also drop a whole group.
+                let f32 = |a: &MlxArray| mlxcel_core::astype(a, mlxcel_core::dtype::FLOAT32);
+                let gates = mlxcel_core::row_invariant::dense(&f32(x), &f32(&self.weight));
+                let scores = mlxcel_core::softmax(&gates, -1);
+                // The mask takes `[tokens, n_experts]`; the decoder hands this
+                // gate `[B, L, hidden]`.
                 let shape = mlxcel_core::array_shape(&scores);
                 let n_experts = shape.last().copied().unwrap_or(1);
                 let flat = mlxcel_core::reshape(&scores, &[-1, n_experts]);
@@ -924,6 +930,13 @@ impl MoEGate {
                 mlxcel_core::divide(&topk_scores, &sum)
             }
             TopKWeights::Scale(factor) => mlxcel_core::multiply_scalar(&topk_scores, factor as f32),
+        };
+        // Weights in f32 would promote the expert outputs and the residual.
+        let topk_scores = match self.selection {
+            ExpertSelection::Greedy => topk_scores,
+            ExpertSelection::GroupLimited { .. } => {
+                mlxcel_core::astype(&topk_scores, mlxcel_core::array_dtype(x))
+            }
         };
 
         (topk_indices, topk_scores)
@@ -1538,6 +1551,13 @@ fn load_moe_block(weights: &WeightMap, args: &ModelArgs, prefix: &str) -> Result
 
     let gate_weight = get_weight_copy(weights, &format!("{}.gate.weight", prefix))?;
     let top_k = args.num_experts_per_tok.unwrap_or(1);
+    // `argpartition` throws past the bridge on a pick count out of range.
+    if !(1..=n_routed).contains(&top_k) {
+        return Err(format!(
+            "deepseek_v2 num_experts_per_tok {top_k} must be between 1 and n_routed_experts \
+             {n_routed}"
+        ));
+    }
     let selection = match args.topk_method.as_deref() {
         // DeepSeek-VL2 27B: a sigmoid router with a correction bias, which
         // this gate does not implement. It keeps the plain top-k (#4303).

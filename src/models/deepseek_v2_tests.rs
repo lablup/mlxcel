@@ -843,6 +843,50 @@ fn deepseek_v2_group_limited_greedy_picks_from_the_best_group() {
     assert!(err.is_some_and(|e| e.contains("topk_group")));
 }
 
+/// The group-limited gate scores in f32, as the shipped one does, and returns
+/// weights in the activation dtype. The two groups' best logits are 8 +- 0.001,
+/// which f16 rounds to a tie, and the two inputs favor opposite groups.
+#[test]
+fn deepseek_v2_group_limited_greedy_scores_in_f32() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let f16 = mlxcel_core::dtype::FLOAT16;
+    let weight = [8., 0.001, 0., 0., 8., -0.001, 0., 0.];
+    let gate = super::MoEGate {
+        weight: mlxcel_core::astype(&mlxcel_core::from_slice_f32(&weight, &[4, 2]), f16),
+        top_k: 2,
+        selection: ExpertSelection::GroupLimited {
+            n_group: 2,
+            topk_group: 1,
+        },
+        weights: TopKWeights::Scale(1.0),
+    };
+    for (sign, want) in [(1., [0, 1]), (-1., [2, 3])] {
+        let x = mlxcel_core::from_slice_f32(&[1., sign], &[1, 1, 2]);
+        let (indices, scores) = gate.forward(&mlxcel_core::astype(&x, f16));
+        assert_eq!(mlxcel_core::array_dtype(&scores), f16);
+        let indices = mlxcel_core::astype(&indices, mlxcel_core::dtype::FLOAT32);
+        let mut picks: Vec<i32> = to_vec_f32(&indices).iter().map(|i| *i as i32).collect();
+        picks.sort_unstable();
+        assert_eq!(picks, want);
+    }
+}
+
+/// A pick count MLX cannot partition by is a load error, not an abort at the
+/// first forward.
+#[test]
+fn deepseek_v2_refuses_a_pick_count_out_of_range() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let prefix = "model.layers.0.mlp";
+    let weights = four_expert_weights(prefix, &[0.; 8]);
+    for top_k in [0, 5] {
+        let mut args = mla_test_args();
+        args.n_routed_experts = Some(4);
+        args.num_experts_per_tok = Some(top_k);
+        let err = super::load_moe_block(&weights, &args, prefix).err();
+        assert!(err.is_some_and(|e| e.contains("num_experts_per_tok")));
+    }
+}
+
 /// The published full-size routing (160 experts, `n_group` 8, `topk_group` 3,
 /// 6 picks) against the picks the `MoEGate` class of V2.5-1210's
 /// `modeling_deepseek.py` returns for the same weights. The plain top-k picks
