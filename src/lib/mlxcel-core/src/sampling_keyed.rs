@@ -117,6 +117,24 @@ pub fn keyed_draw_eligible(config: &SamplingConfig) -> bool {
         && params_unfiltered(&FusedSampleParams::from_config(config))
 }
 
+/// Whether a row sampled under `config` draws from MLX's global key sequence:
+/// a stochastic sampler outside the keyed scope ([`keyed_draw_eligible`]) or
+/// without a seed. At temperature 0 a sampler draws nothing, unless XTC or a sampler of
+/// the extended chain (dynamic temperature) gates it by a random number.
+///
+/// A seeded row for which this holds repeats only when the sequence is
+/// restarted from its seed before the draw (issue #4356).
+///
+/// Used by: `sampled_verify::sample_window_token`,
+/// [`crate::sampling::sample_seed_rows_alone`]
+#[must_use]
+pub fn draws_from_key_sequence(config: &SamplingConfig) -> bool {
+    KeyedDraw::for_row(config, 0).is_none()
+        && (config.temperature > 0.0
+            || config.xtc_probability > 0.0
+            || config.needs_extended_chain())
+}
+
 /// Whether `params` describe a stochastic draw with no truncation filter.
 ///
 /// Used by: [`keyed_draw_eligible`], [`keyed_batch_tokens`]
