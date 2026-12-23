@@ -376,6 +376,22 @@ pub(super) fn build_schema(
     )
 }
 
+/// The checkpoint shape of every weight the loader reads for `c`, from the
+/// graph's argument declarations: the Gemma3n source of
+/// [`graph_weight_shapes`](super::model::graph_weight_shapes) (issue #4272).
+pub(crate) fn gemma3n_graph_weight_shapes(
+    c: &Gemma3nConfig,
+) -> Result<Vec<(crate::weights::WeightSpec, Vec<usize>)>, String> {
+    let (decls, _) = build_schema(c, false, 1, false, false);
+    super::model::pair_weight_shapes(
+        super::gemma3n_weights::gemma3n_weight_specs(c)
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+        decls.into_iter().map(|decl| decl.ty.shape).collect(),
+    )
+}
+
 fn norm(decls: &mut Vec<Decl>, index: &mut usize, width: usize, name: String) -> Val {
     take(decls, index, Ty::f32(vec![width]), name)
 }
