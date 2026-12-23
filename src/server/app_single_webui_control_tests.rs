@@ -249,3 +249,16 @@ async fn mounted_single_controls_keep_declared_and_chunked_two_mib_limits() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_catalog_task_panic_message_stays_out_of_the_response() {
+    let err = crate::server::panic_report::tests::panicked_task().await;
+    let response = super::projection_task_failure("catalog projection", &err);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = json(response).await;
+    assert_eq!(body["error"]["code"], "unavailable");
+    assert_eq!(
+        body["error"]["message"],
+        "catalog projection task failed: the catalog read failed"
+    );
+}

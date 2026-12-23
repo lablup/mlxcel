@@ -727,3 +727,14 @@ async fn chat_input_tokens_count_the_native_deepseek_v4_prompt() {
         "{counted}"
     );
 }
+
+#[tokio::test]
+async fn a_count_task_panic_message_stays_out_of_the_response() {
+    let err = crate::server::panic_report::tests::panicked_task().await;
+    let response = super::count_task_failure(&err).into_error_response();
+    assert_eq!(response.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        response.error.message,
+        "Generation error: prompt count task failed: the token count failed"
+    );
+}

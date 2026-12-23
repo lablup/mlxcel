@@ -60,6 +60,7 @@ use crate::server::decision_model::{
 use crate::server::model_provider::{
     WorkerExitObserver, enqueue_shutdown_command, observe_worker_exit, wait_for_worker_exit,
 };
+use crate::server::panic_report::panic_text;
 
 /// Reported when a request cannot reach the worker thread.
 const WORKER_GONE: &str = "decision worker thread is no longer running";
@@ -272,16 +273,12 @@ fn worker_loop<L>(
                 drop(temp_files);
                 let result = match outcome {
                     Ok(result) => result.map_err(DecisionProviderError::from),
-                    Err(payload) => {
-                        let detail = payload
-                            .downcast_ref::<&str>()
-                            .map(|s| (*s).to_string())
-                            .or_else(|| payload.downcast_ref::<String>().cloned())
-                            .unwrap_or_else(|| "decision request panicked".to_string());
-                        Err(DecisionProviderError::Internal(format!(
-                            "decision worker recovered from panic: {detail}"
-                        )))
-                    }
+                    // `decision_error_response` logs this message and answers
+                    // with a fixed one.
+                    Err(payload) => Err(DecisionProviderError::Internal(format!(
+                        "decision worker recovered from panic: {}",
+                        panic_text(payload.as_ref())
+                    ))),
                 };
                 let _ = respond.send(result);
                 // A long prefill leaves large freed buffers; release them here,
