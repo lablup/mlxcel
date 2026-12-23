@@ -8,9 +8,11 @@
 //     cap itself is upstream's (`large_tiles ? 128 : 64`): #637's 128 cap on
 //     sm_120/121 was dropped at this pin, because after ml-explore/mlx#4851 it
 //     no longer sped up 2048- or 8192-token prefill on GB10 (lablup/mlxcel#3517);
-// (2) #910: bump the JIT module name to "qmm_sm80_r2" so PTX caches compiled
-//     from the pre-fix device/qmm_sm80.cuh (shared-memory epilogue race) are
-//     never reused (the cache is keyed by module name only, not source hash).
+// (2) a revision in the JIT module names, "qmm_sm80_r3" and
+//     "gather_qmm_rhs_sm80_r2", because the PTX cache is keyed by module name
+//     only, not by a source hash. Raise it with every change of
+//     device/qmm_sm80.cuh: #910 (shared-memory epilogue race) and #4369 (loads
+//     past the last K tile) must not be served from an older cache.
 
 #include "mlx/backend/cuda/device/qmm_sm80.cuh"
 
@@ -133,12 +135,10 @@ void qmm_sm80(
       : tile_override.any()            ? override_tile_tag(cta_tiler)
                                        : std::to_string(tile_m);
 
-  // [mlxcel #910] The "r2" revision marker invalidates PTX caches compiled
-  // from the pre-fix kernel source: the on-disk JIT cache is keyed by module
-  // name only (no source hash), so without the marker a stale cached PTX
-  // would keep serving the epilogue-race kernel after an upgrade.
+  // [mlxcel #910, #4369] The revision marker invalidates PTX caches compiled
+  // from an earlier kernel source; see change (2) in the file header.
   std::string module_name = fmt::format(
-      "qmm_sm80_r2_tn_{}_m{}_b{}_g{}_{}",
+      "qmm_sm80_r3_tn_{}_m{}_b{}_g{}_{}",
       dtype_to_string(x.dtype()),
       tile_tag,
       bits,
@@ -279,7 +279,7 @@ void gather_qmm_rhs_sm80(
       : std::to_string(cute::size<0>(cta_tiler));
 
   std::string module_name = fmt::format(
-      "gather_qmm_rhs_sm80_tn_{}_m{}_b{}_g{}_{}",
+      "gather_qmm_rhs_sm80_r2_tn_{}_m{}_b{}_g{}_{}",
       dtype_to_string(x.dtype()),
       tile_tag,
       bits,
