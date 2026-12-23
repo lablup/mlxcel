@@ -68,6 +68,7 @@
 //! comparator between the two. The burst still hands in one `block_size`,
 //! which is the ceiling.
 
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
@@ -75,6 +76,7 @@ use mlxcel_core::drafter::Drafter;
 use mlxcel_core::drafter::DrafterKind;
 use mlxcel_core::drafter::dflash::{DFlashBatchedGenerator, DFlashGenerator, SpeculativeTarget};
 use mlxcel_core::generate::{LanguageModel, SamplingConfig};
+use mlxcel_core::generation_policy::seed_rng_if_needed;
 use mlxcel_core::sampling::TokenLogprobData;
 use mlxcel_core::{MlxArray, UniquePtr};
 
@@ -1225,7 +1227,11 @@ where
 
     // First bonus from the last-position logits, under the request's
     // sampler and penalty history so it matches the classic path's first
-    // token byte for byte.
+    // token byte for byte. Every token of the burst, this one first, takes one
+    // draw from the global key sequence unless its noise is keyed (#4135), so
+    // seeding it here, as `finish_prefill` does (#347), gives a seeded request
+    // classic decode's draws (issue #4306).
+    seed_rng_if_needed(sampling);
     let first_bonus_start = Instant::now();
     let last_pos = prompt_tokens.len() as i32 - 1;
     let logits = verify_out.logits();
@@ -1403,7 +1409,8 @@ pub(crate) type BatchedBurstTokens = Vec<Vec<i32>>;
 /// Mirrors [`run_dflash_on_target`] for the B > 1 path. The prompts are
 /// equal length (window-collector contract) so the `[B, L]` prefill is
 /// byte-identical to B separate `[1, L]` prefills. The drafter binds inside
-/// `run_batched`, as on the B = 1 path.
+/// `run_batched`, as on the B = 1 path. `row_cancel` holds one flag per row,
+/// or nothing when no row can be cancelled.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_dflash_batched_on_target<T>(
     target: &T,
@@ -1413,6 +1420,7 @@ pub(crate) fn run_dflash_batched_on_target<T>(
     owned_drafter: Box<dyn Drafter>,
     block_size: u32,
     max_tokens: usize,
+    row_cancel: Vec<Arc<AtomicBool>>,
     drafter_slot: &mut WorkerDrafterSlot,
 ) -> Result<(BatchedBurstTokens, Instant), BurstOutcome>
 where
@@ -1510,7 +1518,8 @@ where
         sampling.clone(),
         block_size,
         mlxcel_core::drafter::dflash::round_loop::DEFAULT_MASK_TOKEN_ID,
-    );
+    )
+    .with_row_cancel(row_cancel);
     let run = generator.run_batched_with_prompt_tokens(
         target,
         target as &dyn LanguageModel,

@@ -207,12 +207,15 @@ impl ModelArgs {
         self.hidden_size / self.num_attention_heads
     }
 
-    /// RoPE base of the attention layers: the top-level `rope_theta` when
-    /// present, else `rope_parameters.rope_theta`, else the 1e6 default of
-    /// the first LFM2 release.
+    /// RoPE base of the attention layers: `rope_parameters.rope_theta` when
+    /// present, else the top-level `rope_theta` (the order of
+    /// [`mlxcel_core::rope_parameters`]), else the 1e6 default of the first
+    /// LFM2 release.
     pub fn rope_theta(&self) -> f32 {
-        self.rope_theta_top_level
-            .or_else(|| self.rope_parameters.as_ref().and_then(|p| p.rope_theta))
+        self.rope_parameters
+            .as_ref()
+            .and_then(|p| p.rope_theta)
+            .or(self.rope_theta_top_level)
             .unwrap_or_else(default_rope_theta)
     }
 
@@ -804,7 +807,11 @@ impl Lfm2MoeSparseMoeBlock {
 
         if self.norm_topk_prob {
             let sum = mlxcel_core::sum_axis(&scores, -1, true);
-            let eps = mlxcel_core::full_f32(&[1], 1e-6, mlxcel_core::array_dtype(&sum));
+            let eps = mlxcel_core::full_f32(
+                &[1],
+                mlxcel_model_spec::moe_router::LFM2_MOE_RENORM_EPS,
+                mlxcel_core::array_dtype(&sum),
+            );
             let denom = mlxcel_core::add(&sum, &eps);
             scores = mlxcel_core::divide(&scores, &denom);
         }

@@ -179,9 +179,7 @@ pub(crate) fn validate_checkpoint_quantization(
         if !seen.insert(canonical.to_string()) {
             continue;
         }
-        let Some((name, (dtype, shape))) =
-            header_checkpoint_tensor(&probe.header, probe.root, canonical, experts)?
-        else {
+        let Some((name, (dtype, shape))) = probe.tensor(canonical, experts)? else {
             continue;
         };
         let Some(prefix) = name.strip_suffix(".weight") else {
@@ -242,10 +240,19 @@ impl HeaderProbe {
         Ok(Some(Self { header, root }))
     }
 
-    /// Whether the loader would find the expected weight `name`
-    /// ([`header_checkpoint_tensor`]).
+    /// The checkpoint name and header entry the loader would read the expected
+    /// weight `name` from ([`header_checkpoint_tensor`]).
+    pub(super) fn tensor(
+        &self,
+        name: &str,
+        experts: Option<usize>,
+    ) -> Result<Option<(String, HeaderEntry)>, String> {
+        header_checkpoint_tensor(&self.header, self.root, name, experts)
+    }
+
+    /// Whether the loader would find the expected weight `name`.
     pub(super) fn has(&self, name: &str, experts: Option<usize>) -> Result<bool, String> {
-        Ok(header_checkpoint_tensor(&self.header, self.root, name, experts)?.is_some())
+        Ok(self.tensor(name, experts)?.is_some())
     }
 
     /// Run a shared layout rule that takes a plain name test over

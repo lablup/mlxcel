@@ -141,6 +141,7 @@ fn batched_presence_penalty_matches_two_single_bursts() {
         Box::new(ConstantDrafter),
         3,
         5,
+        Vec::new(),
         &mut slot,
     )
     .unwrap_or_else(|e| burst_failure(e));

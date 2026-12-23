@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use mlxcel_model_spec::quant::{QuantMode, QuantSpec};
 
-use crate::emitter::{HeaderEntry, QuantConfig, resolve_header_tensor};
+use crate::emitter::{HeaderEntry, MoeConfig, MoeScoring, QuantConfig, resolve_header_tensor};
 use crate::weights::{WeightSpec, affine_in_dim};
 
 /// Reads the safetensors dtype name and shape of a checkpoint tensor (stacked
@@ -45,7 +45,7 @@ pub(crate) type HeaderLookup<'a> = dyn Fn(&str) -> Result<Option<HeaderEntry>, S
 /// `expected` is every weight with its logical shape
 /// ([`graph_weight_shapes`](crate::emitter::graph_weight_shapes)),
 /// `checkpoint_names` maps each spec's tensor name to its name in the
-/// checkpoint, and `quant` is the config's quantization.
+/// checkpoint, and `quant` and `moe` are the config's.
 ///
 /// # Errors
 /// Names the tensor, its shape and the implied shape; or why a packed tensor
@@ -53,6 +53,7 @@ pub(crate) type HeaderLookup<'a> = dyn Fn(&str) -> Result<Option<HeaderEntry>, S
 pub(crate) fn check_weight_shapes(
     expected: &[(WeightSpec, Vec<usize>)],
     quant: Option<&QuantConfig>,
+    moe: Option<&MoeConfig>,
     checkpoint_names: &HashMap<&str, &str>,
     lookup: &HeaderLookup<'_>,
 ) -> Result<(), String> {
@@ -73,7 +74,7 @@ pub(crate) fn check_weight_shapes(
         };
         for Wanted { shape, whole } in wanted {
             let got = if whole {
-                whole_graph_shape(name, &logical)
+                whole_graph_shape(moe, name, &logical)
             } else {
                 logical.clone()
             };
@@ -304,7 +305,16 @@ pub(crate) fn unpacked_shape(
 /// `mamba.conv1d`, RecurrentGemma `temporal_block.conv_1d` (#3806); their
 /// checkpoint checks accept both layouts too. Kimi Linear's short convs are
 /// not listed: its graph takes the MLX `[C, K, 1]` layout as stored.
-pub(crate) fn whole_graph_shape(name: &str, shape: &[usize]) -> Vec<usize> {
+///
+/// `moe` is the config's: an ERNIE-4.5-MoE graph declares its correction bias
+/// `[1, E]`, and a checkpoint may store it as `[E]` (issue #4245). The
+/// sigmoid-routed families declare theirs `[E]`, one of them under the same
+/// name.
+pub(crate) fn whole_graph_shape(
+    moe: Option<&MoeConfig>,
+    name: &str,
+    shape: &[usize],
+) -> Vec<usize> {
     // Qwen3-Next / Qwen3.5 name their gated-delta conv `linear_attn.conv1d`
     // (#4191). The orientation is the shared shape rule the MLX sanitize reads.
     let depthwise_conv = name.ends_with("mixer.conv1d.weight")
@@ -322,6 +332,14 @@ pub(crate) fn whole_graph_shape(name: &str, shape: &[usize]) -> Vec<usize> {
                     == Some(mlxcel_model_spec::layout::ConvOrientation::Mlx) =>
         {
             vec![*channels, 1, *kernel]
+        }
+        [experts]
+            if moe.is_some_and(|moe| {
+                moe.scoring == MoeScoring::SoftmaxCorrected
+                    && name.ends_with(moe.names.correction_bias)
+            }) =>
+        {
+            vec![1, *experts]
         }
         // RWKV7's time-mix shift vectors are `[1, 1, hidden]` in the fla-hub
         // export (issue #3355) while the graph declares a rank-1 `[hidden]`;

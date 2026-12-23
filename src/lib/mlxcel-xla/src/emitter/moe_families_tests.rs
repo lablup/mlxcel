@@ -50,6 +50,7 @@ fn glm4_moe_reads_grouped_sigmoid_routing_and_a_leading_dense_layer() {
             topk_group: 1,
             routed_scaling_factor: 1.5,
             norm_topk_prob: true,
+            norm_eps: 1e-20,
         }
     );
     assert_eq!((m.n_experts, m.top_k, m.intermediate), (8, 2, 6));
@@ -90,6 +91,7 @@ fn dots1_reads_the_experts_bank_and_qk_norm() {
             topk_group: 1,
             routed_scaling_factor,
             norm_topk_prob: true,
+            norm_eps: _,
         } if routed_scaling_factor == 2.5
     ));
     assert_eq!(
@@ -550,6 +552,75 @@ fn ernie_correction_bias_is_adopted_from_the_checkpoint() {
     );
     let err = scoring(&[bias(1)]).expect_err("partial bias refused");
     assert!(err.contains("on 1 of its 2 MoE layers"), "{err}");
+}
+
+/// A conversion that flattened `moe_statics` keeps the corrected router under
+/// its own tensor name, the alias list the MLX loader reads (issue #4245). Its
+/// `[E]` bias uploads as the `[1, E]` arg.
+#[test]
+fn ernie_flattened_correction_bias_is_adopted_by_name() {
+    use super::moe_families::adopt_ernie_correction_bias;
+    let bias = |li: usize| format!("model.layers.{li}.mlp.e_score_correction_bias");
+    let dir = tempfile::tempdir().unwrap();
+    write_checkpoint(dir.path(), &[bias(1), bias(2)]);
+    let mut c = parse(ERNIE);
+    adopt_ernie_correction_bias(&mut c, dir.path()).expect("every MoE layer has it");
+    assert_eq!(
+        c.moe.as_ref().unwrap().scoring,
+        MoeScoring::SoftmaxCorrected
+    );
+    let n = names(&c);
+    for li in [1, 2] {
+        assert!(n.contains(&bias(li)), "{} in {n:?}", bias(li));
+    }
+
+    // A bias that does not cover the experts is refused by name.
+    c.moe.as_mut().unwrap().n_experts = 5;
+    let err = adopt_ernie_correction_bias(&mut c, dir.path()).expect_err("wrong width");
+    assert!(err.contains(&bias(1)) && err.contains("[1, 5]"), "{err}");
+}
+
+/// The dense reader and the MLX configs share one lift, so a config with both a
+/// flat base and a `rope_parameters` one runs at the nested base on both
+/// backends (issue #4245). The per-family readers that parse their own block
+/// follow the same order.
+#[test]
+fn nested_rope_theta_wins_over_the_flat_one() {
+    for (name, json) in [
+        ("glm4_moe", GLM),
+        ("lfm2", include_str!("../../assets/lfm2-tiny/config.json")),
+        (
+            "falcon_h1",
+            include_str!("../../assets/falcon_h1/config.json"),
+        ),
+        (
+            "granitemoehybrid",
+            include_str!("../../assets/granitemoehybrid-tiny/config.json"),
+        ),
+        (
+            "recurrent_gemma",
+            include_str!("../../assets/recurrent_gemma/config.json"),
+        ),
+        ("olmo", include_str!("../../assets/olmo/config.json")),
+    ] {
+        let mut v: serde_json::Value = serde_json::from_str(json).unwrap();
+        v["rope_theta"] = serde_json::json!(500000.0);
+        assert_eq!(parse(&v.to_string()).rope_theta, 500000.0, "{name} flat");
+        v["rope_parameters"] = serde_json::json!({"rope_theta": 123456.0, "rope_type": "default"});
+        assert_eq!(parse(&v.to_string()).rope_theta, 123456.0, "{name} both");
+        v.as_object_mut().unwrap().remove("rope_theta");
+        assert_eq!(parse(&v.to_string()).rope_theta, 123456.0, "{name} nested");
+    }
+    // Qwen3.5 (the Qwen3-Next reader) nests its own base and rotary fraction.
+    let mut v: serde_json::Value = serde_json::from_str(QWEN35).unwrap();
+    let nested = parse(QWEN35);
+    v["text_config"]["rope_theta"] = serde_json::json!(500000.0);
+    v["text_config"]["partial_rotary_factor"] = serde_json::json!(1.0);
+    let both = parse(&v.to_string());
+    assert_eq!(
+        (both.rope_theta, both.rotary_dim),
+        (nested.rope_theta, nested.rotary_dim)
+    );
 }
 
 /// Issue #4196: a multi-row decode whose MoE routes more than six experts per

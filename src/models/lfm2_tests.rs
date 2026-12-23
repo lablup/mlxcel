@@ -112,7 +112,7 @@ fn lfm2_rope_theta_reads_the_nested_rope_parameters_layout() {
         r#""rope_theta": 1000000.0, "rope_parameters": {"rope_theta": 10000000.0},"#,
     );
     let args: ModelArgs = serde_json::from_str(&both).expect("parse config with both keys");
-    assert_eq!(args.rope_theta(), 1_000_000.0, "the top-level key wins");
+    assert_eq!(args.rope_theta(), 10_000_000.0, "the nested key wins");
 
     let neither = LFM2_350M_CONFIG.replace(r#""rope_theta": 1000000.0,"#, "");
     let args: ModelArgs = serde_json::from_str(&neither).expect("parse config without rope keys");

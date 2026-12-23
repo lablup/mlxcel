@@ -164,7 +164,10 @@ where
 /// config text (bare literals and these tag strings alike) to `1e38` / `0.0`
 /// before parsing, so a sanitized tag arrives as `{"__float__": "1e38"}`,
 /// the same value a bare `Infinity` literal becomes.
-fn time_step_limit_element(value: &serde_json::Value) -> Result<f32, String> {
+///
+/// Used by: NemotronH, and Mamba2 / GraniteMoeHybrid through
+/// `mamba2::deserialize_time_step_limit`.
+pub(super) fn time_step_limit_element(value: &serde_json::Value) -> Result<f32, String> {
     let malformed = || {
         format!(
             "time_step_limit element {value} is not a number or a \

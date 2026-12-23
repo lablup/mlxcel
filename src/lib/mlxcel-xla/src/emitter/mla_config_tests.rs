@@ -298,6 +298,7 @@ fn glm4_moe_lite_reads_the_deepseek_v3_router() {
             topk_group: 1,
             routed_scaling_factor: 1.8,
             norm_topk_prob: true,
+            norm_eps: 1e-20,
         }
     );
     assert_eq!(moe.shared.map(|s| s.intermediate), Some(1536));

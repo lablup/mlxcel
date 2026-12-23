@@ -13,8 +13,8 @@
 // limitations under the License.
 
 //! Every config struct that reads the flat `rope_theta` must also read a
-//! transformers 5 `rope_parameters` block, and a flat key must still win
-//! (#2443).
+//! transformers 5 `rope_parameters` block, whose base wins over a flat one
+//! (#2443, #4245).
 //!
 //! The table holds one parse function per struct. Rather than a hand-written
 //! minimal config per family, [`fill_required_fields`] grows a config from
@@ -167,7 +167,7 @@ fn cases() -> Vec<(&'static str, ParseTheta)> {
         case!(starcoder2::StarCoder2Config),
         case!(step3p5::Step3p5Config),
         case!(telechat3::ModelArgs),
-        // Families whose own resolver used to let the nested base win.
+        // Families with their own rope_parameters resolver.
         case!(exaone_moe::ModelArgs, |c| Some(f64::from(
             c.get_rope_theta()
         ))),
@@ -292,7 +292,7 @@ fn fill_required_fields(parse: ParseTheta, mut config: Value) -> Result<Value, S
 }
 
 #[test]
-fn every_flat_rope_theta_config_lifts_rope_parameters_and_flat_wins() {
+fn every_flat_rope_theta_config_lifts_rope_parameters_and_nested_wins() {
     let mut failures = Vec::new();
     for (name, parse) in cases() {
         let nested_only = json!({
@@ -311,8 +311,8 @@ fn every_flat_rope_theta_config_lifts_rope_parameters_and_flat_wins() {
         }
         config["rope_theta"] = json!(500000.0);
         let both = parse(config);
-        if both != Ok(Some(500000.0)) {
-            failures.push(format!("{name}: flat + nested base {both:?}, want 500000"));
+        if both != Ok(Some(123456.0)) {
+            failures.push(format!("{name}: flat + nested base {both:?}, want 123456"));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));

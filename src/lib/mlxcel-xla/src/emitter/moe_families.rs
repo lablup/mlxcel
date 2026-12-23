@@ -34,6 +34,7 @@ use mlxcel_model_spec::fused_gate_up::{
     GRANITEMOE_DOWN, GRANITEMOE_GATE_UP, GRANITEMOE_SWITCH_MLP, GraniteMoeBank, granitemoe_bank,
 };
 use mlxcel_model_spec::gemma4_moe;
+use mlxcel_model_spec::moe_router::{self, TopKWeights};
 use serde_json::Value;
 
 use super::config::{Config, ExpertAct, MoeConfig, MoeScoring, SharedExpertConfig};
@@ -305,6 +306,7 @@ pub(super) fn deepseek_sigmoid_moe(v: &Value, family: &'static str) -> Result<Mo
             // HF renormalizes only when asked; with one expert per token the
             // renormalized weight is exactly 1 either way.
             norm_topk_prob,
+            norm_eps: mlxcel_model_spec::moe_router::SIGMOID_RENORM_EPS,
         },
         expert_act: ExpertAct::SwiGlu,
         shared: (n_shared > 0).then_some(SharedExpertConfig {
@@ -389,18 +391,21 @@ pub(super) fn deepseek_v2_moe(v: &Value) -> Result<MoeConfig, String> {
             "{family} routed_scaling_factor {routed_scaling_factor} must be finite"
         ));
     }
-    let renormalize = f.bool_or("norm_topk_prob", false)? && top_k > 1;
+    let (renormalize, scale) = match TopKWeights::deepseek_v2(
+        f.bool_or("norm_topk_prob", false)?,
+        top_k,
+        routed_scaling_factor,
+    ) {
+        TopKWeights::Renormalize => (true, 1.0),
+        TopKWeights::Scale(factor) => (false, factor),
+    };
     let n_shared = f.opt_usize("n_shared_experts")?.unwrap_or(0);
     Ok(MoeConfig {
         n_experts,
         top_k,
         intermediate: inter,
         norm_topk_prob: renormalize,
-        routed_scaling_factor: if renormalize {
-            1.0
-        } else {
-            routed_scaling_factor
-        },
+        routed_scaling_factor: scale,
         scoring: MoeScoring::Softmax,
         expert_act: ExpertAct::SwiGlu,
         shared: (n_shared > 0).then_some(SharedExpertConfig {
@@ -434,12 +439,12 @@ const ERNIE_NORM_MIN: f64 = 1e-12;
 /// `[moe_layer_start_index, moe_layer_end_index]`; the shared experts are one
 /// ungated SwiGLU of `moe_num_shared_experts * moe_intermediate_size`.
 ///
-/// HF `Ernie4_5_MoeTopKRouter` always adds `moe_statics` (zero-initialized
-/// when a checkpoint has none) and no config field switches it off, so the
-/// reader always selects the corrected router. A checkpoint that ships no bias
-/// (the mlx-community conversions drop `moe_statics`) routes on the plain
-/// scores, which a zero bias reproduces exactly; `Config::from_json` adopts
-/// that from the checkpoint. The renormalization floor is fixed at HF's
+/// The reader selects the corrected router, as HF `Ernie4_5_MoeTopKRouter`
+/// always does (with a zero bias when a checkpoint has none). The checkpoint
+/// decides, not the config: the shipped modeling code creates `moe_statics`
+/// only with `moe_use_aux_free`, but the mlx-community conversions drop the
+/// bias and keep that flag. Without a bias the plain scores route, which a zero
+/// bias reproduces exactly; `Config::from_json` adopts that. The renormalization floor is fixed at HF's
 /// default `moe_norm_min = 1e-12`, and any other value is refused.
 pub(super) fn ernie4_5_moe(v: &Value, n_layers: usize) -> Result<MoeConfig, String> {
     let f = Fields {
@@ -504,7 +509,7 @@ pub(super) fn ernie4_5_moe(v: &Value, n_layers: usize) -> Result<MoeConfig, Stri
             router: Some("gate"),
             bank: ExpertBank::Stacked("switch_mlp"),
             shared: Some("shared_experts"),
-            correction_bias: ERNIE_CORRECTION_BIAS,
+            correction_bias: ERNIE_PUBLISHED_BIAS,
             shared_layout: SharedExpertLayout::Split,
             ..MoeTensorNames::SWITCH_MLP
         },
@@ -513,9 +518,9 @@ pub(super) fn ernie4_5_moe(v: &Value, n_layers: usize) -> Result<MoeConfig, Stri
     })
 }
 
-/// ERNIE-4.5-MoE's correction bias under the layer's `mlp` prefix, stored
-/// `[1, E]`.
-pub(super) const ERNIE_CORRECTION_BIAS: &str = "moe_statics.e_score_correction_bias";
+/// The published name of ERNIE-4.5-MoE's correction bias, which a config
+/// read without its checkpoint assumes ([`adopt_ernie_correction_bias`]).
+const ERNIE_PUBLISHED_BIAS: &str = moe_router::ERNIE_CORRECTION_BIAS_NAMES[1];
 
 /// GraniteMoE (`granitemoe`): the top `num_experts_per_tok` router logits,
 /// softmaxed among themselves. That is the softmax over all experts
@@ -640,11 +645,12 @@ pub(super) fn refuse_quantized_fused_bank(config: &Config) -> Result<(), String>
 }
 
 /// Adopt the ERNIE-4.5-MoE checkpoint's router: the corrected router when
-/// every MoE layer ships its `moe_statics` bias, the plain softmax router when
-/// none does (the mlx-community conversions drop it; the MLX loader then uses
-/// a zero bias, which selects and weights exactly as the plain router). A
-/// checkpoint with the bias on some MoE layers only is refused by name.
-/// No-op for any other config, and for a directory without weights.
+/// every MoE layer ships its bias, the plain softmax router when none does (the
+/// MLX loader then uses a zero bias, which selects and weights exactly as the
+/// plain router). [`moe_router::ernie_correction_bias`] is the rule both
+/// backends share: it names the bias tensors and refuses a checkpoint with the
+/// bias on some MoE layers only. No-op for any other config, and for a
+/// directory without weights.
 pub(super) fn adopt_ernie_correction_bias(
     config: &mut Config,
     model_dir: &std::path::Path,
@@ -667,21 +673,29 @@ pub(super) fn adopt_ernie_correction_bias(
                 .unwrap_or(li >= moe.first_k_dense)
         })
         .collect();
-    let mut with_bias = 0;
-    for li in &moe_layers {
-        let bias = format!("model.layers.{li}.mlp.{ERNIE_CORRECTION_BIAS}");
-        with_bias += usize::from(probe.has(&bias, None)?);
-    }
-    if with_bias == 0 {
+    let bias = probe
+        .apply(None, |has| {
+            moe_router::ernie_correction_bias(moe_layers.iter().copied(), has)
+        })?
+        .map_err(|e| format!("{}: {e}", model_dir.display()))?;
+    let Some(bias) = bias else {
         moe.scoring = MoeScoring::Softmax;
-    } else if with_bias != moe_layers.len() {
-        return Err(format!(
-            "{}: ERNIE-4.5-MoE checkpoint ships {ERNIE_CORRECTION_BIAS} on {with_bias} of \
-             its {} MoE layers; expected all or none",
-            model_dir.display(),
-            moe_layers.len()
-        ));
+        return Ok(());
+    };
+    for li in moe_layers {
+        let name = format!("model.layers.{li}.mlp.{bias}");
+        let shape = probe
+            .tensor(&name, None)?
+            .map_or_else(Vec::new, |(_, (_, shape))| shape);
+        if shape != [moe.n_experts] && shape != [1, moe.n_experts] {
+            return Err(format!(
+                "{}: {name} has shape {shape:?}; expected [{e}] or [1, {e}]",
+                model_dir.display(),
+                e = moe.n_experts
+            ));
+        }
     }
+    moe.names.correction_bias = bias;
     Ok(())
 }
 

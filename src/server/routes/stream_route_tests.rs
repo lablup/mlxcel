@@ -303,11 +303,8 @@ async fn plain_stream_without_conversation_id_still_cancels_on_disconnect() {
     read_until(&mut body, &mut bytes, "A").await;
     drop(body);
 
-    // The next send attempts hit the dropped receiver and flip the flag.
     let flag = handle.cancellation_flag(0).expect("one generation");
-    handle.token("B");
     wait_until("disconnect cancels the plain stream", || {
-        handle.token("C");
         flag.load(std::sync::atomic::Ordering::Acquire)
     })
     .await;
@@ -716,6 +713,10 @@ async fn reasoning_end_on_an_unarmed_completion_reports_not_enabled() {
 /// through the same router and helpers as the lifecycle tests above.
 #[path = "stream_route_metrics_tests.rs"]
 mod metrics_tests;
+
+/// What a client leaving does to its generation (#4307).
+#[path = "stream_route_disconnect_tests.rs"]
+mod disconnect_tests;
 
 // -- Streaming failures (#2877) --
 

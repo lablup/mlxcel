@@ -47,6 +47,7 @@ pub mod models;
 pub mod mtp_policy;
 mod music;
 pub mod native_completion;
+mod nonstream_generation;
 pub mod prompt_inspection;
 pub mod props;
 pub mod realtime;
