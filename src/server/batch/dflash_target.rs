@@ -744,7 +744,10 @@ impl DFlashTargetModel for crate::vision::Qwen4ExpVLModel {
         FirstHiddenRows::EveryPromptRow
     }
     fn exactness_allows(&self, block_size: usize) -> bool {
-        self.text_model.mtp_exactness_allows(block_size)
+        // Metal-only for now: the MTP probe passing on CUDA (#4228) covers the
+        // MTP verify forward, not the DFlash side-branch tap captures, which
+        // have not been measured off Metal. Qwen4 DFlash on CUDA is #4291.
+        mlxcel_core::metal_is_available() && self.text_model.mtp_exactness_allows(block_size)
     }
     fn required_drafter_family() -> Option<DFlashDrafterFamily> {
         Some(DFlashDrafterFamily::MixedHiddenDFlash2)
