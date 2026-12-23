@@ -16,6 +16,7 @@ use super::{
     CHAIN_PARITY_SEQUENTIAL_MAX_T, GatedDeltaCache, GatedDeltaOptions, RMSNormGated,
     chain_parity_forfeited_by_shape, compute_g, gated_delta_chunked, gated_delta_ops,
     gated_delta_ops_with_parity, gated_delta_step, gated_delta_update,
+    gated_delta_update_chain_parity_with_options, gated_delta_update_precise,
     gated_delta_update_with_lower_bound, gated_delta_update_with_options, precise_swiglu_gate,
     restore_dtype, scaled_beta, supports_metal_gated_delta_kernel,
 };
@@ -824,4 +825,247 @@ fn beta_scale_two_changes_the_output() {
         !mlxcel_core::item_bool(&close),
         "beta_scale = 2.0 produced the default output"
     );
+}
+
+/// Raw `(q, k, v, a, b)` for a `T`-row block in the Qwen4-Exp regime: bf16
+/// activations, unit-scale q and k, and float32 `a_log` / `dt_bias`. `dk = 16`
+/// is outside the Metal kernel contract, so every call runs the ops fallback.
+struct PreciseBlock {
+    q: mlxcel_core::UniquePtr<mlxcel_core::MlxArray>,
+    k: mlxcel_core::UniquePtr<mlxcel_core::MlxArray>,
+    v: mlxcel_core::UniquePtr<mlxcel_core::MlxArray>,
+    a: mlxcel_core::UniquePtr<mlxcel_core::MlxArray>,
+    b: mlxcel_core::UniquePtr<mlxcel_core::MlxArray>,
+    a_log: mlxcel_core::UniquePtr<mlxcel_core::MlxArray>,
+    dt_bias: mlxcel_core::UniquePtr<mlxcel_core::MlxArray>,
+    state0: mlxcel_core::UniquePtr<mlxcel_core::MlxArray>,
+    t: i32,
+}
+
+const PRECISE_H: i32 = 4;
+const PRECISE_DK: i32 = 16;
+const PRECISE_DV: i32 = 16;
+
+/// The options Qwen4-Exp's verify block and rollback replay pass (#4228).
+const PRECISE_OPTIONS: GatedDeltaOptions = GatedDeltaOptions {
+    preserve_precision: true,
+    lower_bound: None,
+    beta_scale: 1.0,
+};
+
+impl PreciseBlock {
+    fn new(t: i32) -> Self {
+        let (b, h, dk, dv) = (1, PRECISE_H, PRECISE_DK, PRECISE_DV);
+        let bf16 = dtype::BFLOAT16;
+        Self {
+            q: mlxcel_core::astype(&synth(&[b, t, h, dk], 0.2, 0.0), bf16),
+            k: mlxcel_core::astype(&synth(&[b, t, h, dk], 0.2, 1.0), bf16),
+            v: mlxcel_core::astype(&synth(&[b, t, h, dv], 0.5, 2.0), bf16),
+            a: mlxcel_core::astype(&synth(&[b, t, h], 1.0, 3.0), bf16),
+            b: mlxcel_core::astype(&synth(&[b, t, h], 1.5, 4.0), bf16),
+            a_log: synth(&[h], 0.5, 6.0),
+            dt_bias: synth(&[h], 0.5, 7.0),
+            state0: synth(&[b, h, dv, dk], 0.1, 5.0),
+            t,
+        }
+    }
+
+    fn rows(
+        &self,
+        x: &mlxcel_core::MlxArray,
+        start: i32,
+        stop: i32,
+    ) -> mlxcel_core::UniquePtr<mlxcel_core::MlxArray> {
+        let shape = mlxcel_core::array_shape(x);
+        let mut lo = vec![0; shape.len()];
+        let mut hi = shape.clone();
+        lo[1] = start;
+        hi[1] = stop;
+        mlxcel_core::slice(x, &lo, &hi)
+    }
+
+    /// The verify block through the chain-parity route.
+    fn chain_parity_block(
+        &self,
+    ) -> (
+        mlxcel_core::UniquePtr<mlxcel_core::MlxArray>,
+        mlxcel_core::UniquePtr<mlxcel_core::MlxArray>,
+    ) {
+        gated_delta_update_chain_parity_with_options(
+            &self.q,
+            &self.k,
+            &self.v,
+            &self.a,
+            &self.b,
+            &self.a_log,
+            &self.dt_bias,
+            Some(&self.state0),
+            None,
+            PRECISE_OPTIONS,
+        )
+    }
+
+    /// The same block through the prefill entry (`chain_parity = false`).
+    fn precise_block(
+        &self,
+    ) -> (
+        mlxcel_core::UniquePtr<mlxcel_core::MlxArray>,
+        mlxcel_core::UniquePtr<mlxcel_core::MlxArray>,
+    ) {
+        gated_delta_update_precise(
+            &self.q,
+            &self.k,
+            &self.v,
+            &self.a,
+            &self.b,
+            &self.a_log,
+            &self.dt_bias,
+            Some(&self.state0),
+            None,
+        )
+    }
+
+    /// The classic decode chain: `T` single-row precise calls.
+    fn precise_chain(
+        &self,
+    ) -> (
+        mlxcel_core::UniquePtr<mlxcel_core::MlxArray>,
+        mlxcel_core::UniquePtr<mlxcel_core::MlxArray>,
+    ) {
+        let mut state = mlxcel_core::copy(&self.state0);
+        let mut ys = Vec::with_capacity(self.t as usize);
+        for ti in 0..self.t {
+            let (y, next) = gated_delta_update_precise(
+                &self.rows(&self.q, ti, ti + 1),
+                &self.rows(&self.k, ti, ti + 1),
+                &self.rows(&self.v, ti, ti + 1),
+                &self.rows(&self.a, ti, ti + 1),
+                &self.rows(&self.b, ti, ti + 1),
+                &self.a_log,
+                &self.dt_bias,
+                Some(&state),
+                None,
+            );
+            ys.push(y);
+            state = next;
+        }
+        let refs: Vec<&mlxcel_core::MlxArray> = ys.iter().map(|y| y.as_ref().unwrap()).collect();
+        (mlxcel_core::concatenate_many(&refs, 1), state)
+    }
+}
+
+/// Largest element-wise difference, in float32.
+fn max_abs_diff(actual: &mlxcel_core::MlxArray, expected: &mlxcel_core::MlxArray) -> f32 {
+    let a = mlxcel_core::astype(actual, dtype::FLOAT32);
+    let e = mlxcel_core::astype(expected, dtype::FLOAT32);
+    mlxcel_core::item_f32(&mlxcel_core::max_all(&mlxcel_core::abs(
+        &mlxcel_core::subtract(&a, &e),
+    )))
+}
+
+/// Issue #4228: on the ops fallback (CUDA / CPU) the Qwen4-Exp speculative
+/// route, chain parity with `preserve_precision`, makes a verify block of
+/// `T <= CHAIN_PARITY_SEQUENTIAL_MAX_T` rows equal `T` chained single-row
+/// `gated_delta_update_precise` calls (the classic decode chain) bit for bit,
+/// output and float32 state. The prefill entry on the same block takes the
+/// chunked scan and is not bit-equal, which is why the verify block cannot
+/// use it.
+#[test]
+fn precise_chain_parity_block_matches_precise_single_steps_bit_exactly_on_ops_path() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if mlxcel_core::gated_delta_kernel_available() {
+        // The precise Metal kernel owns this contract there.
+        return;
+    }
+    assert!(!supports_metal_gated_delta_kernel(
+        PRECISE_H, PRECISE_H, PRECISE_DK, PRECISE_DV
+    ));
+    for t in (2..=8).chain([CHAIN_PARITY_SEQUENTIAL_MAX_T as i32]) {
+        let block = PreciseBlock::new(t);
+        let (y_ref, s_ref) = block.precise_chain();
+        let rms = |a: &mlxcel_core::MlxArray| {
+            let f = mlxcel_core::astype(a, dtype::FLOAT32);
+            mlxcel_core::item_f32(&mlxcel_core::mean_all(&mlxcel_core::square(&f))).sqrt()
+        };
+        let (y_rms, s_rms) = (rms(&y_ref), rms(&s_ref));
+        assert!(
+            y_rms > 1e-3 && s_rms > 1e-3,
+            "T = {t}: reference is degenerate: rms(y)={y_rms}, rms(state)={s_rms}"
+        );
+        assert_eq!(
+            mlxcel_core::array_dtype(&s_ref),
+            dtype::FLOAT32,
+            "T = {t}: the precise chain keeps a float32 state"
+        );
+        let (y_block, s_block) = block.chain_parity_block();
+        assert_bit_equal(
+            &y_block,
+            &y_ref,
+            &format!("T = {t}: chain-parity block output"),
+        );
+        assert_bit_equal(
+            &s_block,
+            &s_ref,
+            &format!("T = {t}: chain-parity block state"),
+        );
+
+        // Measured on GB10 (CUDA, sm_121): the chunked scan's float32 state
+        // differs from the chain at every width (max |dstate| 3.7e-9 at
+        // T = 3 up to 2.2e-8 at T = 8), while its bf16 output rounds to the
+        // chain's bytes at T = 2..=8 and differs only at T = 32 (max 9.3e-10).
+        // The state is what the next block reads, so it is asserted at every
+        // width; the output difference is printed, not asserted, since where
+        // the bf16 rounding of the output first differs is backend-specific.
+        let (y_precise, s_precise) = block.precise_block();
+        let (dy, ds) = (
+            max_abs_diff(&y_precise, &y_ref),
+            max_abs_diff(&s_precise, &s_ref),
+        );
+        eprintln!("T = {t}: precise block vs chain: max |dy| = {dy}, max |dstate| = {ds}");
+        assert!(
+            ds > 0.0,
+            "T = {t}: gated_delta_update_precise on the block now leaves the chain's state bit for bit"
+        );
+    }
+}
+
+/// The edges of the chain-parity route on the ops fallback: a `T = 1` block
+/// is the decode step itself, and a block wider than
+/// `CHAIN_PARITY_SEQUENTIAL_MAX_T` falls back to the chunked scan, so it is
+/// not bit-equal to the chain and the MTP exactness probe has to decline
+/// that width.
+#[test]
+fn precise_chain_parity_edges_on_ops_path() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if mlxcel_core::gated_delta_kernel_available() {
+        return;
+    }
+    let single = PreciseBlock::new(1);
+    let (y_ref, s_ref) = single.precise_chain();
+    let (y_block, s_block) = single.chain_parity_block();
+    assert_bit_equal(&y_block, &y_ref, "T = 1: chain-parity output");
+    assert_bit_equal(&s_block, &s_ref, "T = 1: chain-parity state");
+
+    let wide = PreciseBlock::new(CHAIN_PARITY_SEQUENTIAL_MAX_T as i32 + 1);
+    let (y_ref, s_ref) = wide.precise_chain();
+    let (y_block, s_block) = wide.chain_parity_block();
+    let (dy, ds) = (
+        max_abs_diff(&y_block, &y_ref),
+        max_abs_diff(&s_block, &s_ref),
+    );
+    eprintln!(
+        "T = {}: chain-parity block vs chain: max |dy| = {dy}, max |dstate| = {ds}",
+        wide.t
+    );
+    assert!(
+        dy > 0.0 || ds > 0.0,
+        "T = {}: a block past the sequential limit should take the chunked scan",
+        wide.t
+    );
+    // Still the chunked scan's float32 accuracy, not garbage.
+    let drift = rms_rel(
+        &mlxcel_core::astype(&y_block, dtype::FLOAT32),
+        &mlxcel_core::astype(&y_ref, dtype::FLOAT32),
+    );
+    assert!(drift < 1e-2, "T = {}: rms_rel = {drift}", wide.t);
 }

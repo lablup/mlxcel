@@ -713,11 +713,15 @@ impl PleLayer {
             }
         });
         let embeddings = self.embed(tokens, cache);
-        let keys = mlxcel_core::reshape(
-            &self.norm_key.forward(&self.key_proj.forward(&embeddings)),
-            &streams,
-        );
-        let values = self.value_proj.forward(&embeddings);
+        let project = |linear: &UnifiedLinear| {
+            if decode_equivalent {
+                super::linear::verify_rows_projection(linear, &embeddings)
+            } else {
+                linear.forward(&embeddings)
+            }
+        };
+        let keys = mlxcel_core::reshape(&self.norm_key.forward(&project(&self.key_proj)), &streams);
+        let values = project(&self.value_proj);
         let queries = mlxcel_core::reshape(&self.norm_query.forward(hidden), &streams);
 
         let gate =
