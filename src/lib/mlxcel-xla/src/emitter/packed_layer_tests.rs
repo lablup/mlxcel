@@ -347,9 +347,13 @@ fn the_packed_ple_table_matches_the_f32_lookup() {
         super::builder::Builder::arg(i, super::builder::Ty::new(shape, elt))
     };
     let table = super::moe_packed::PackedProj {
-        packed: arg(0, vec![vocab, 3], "ui32"),
-        scales: arg(1, vec![vocab, 3], "f16"),
-        biases: arg(2, vec![vocab, 3], "f16"),
+        parts: super::moe_packed::PackedParts {
+            packed: arg(0, vec![vocab, 3], "ui32"),
+            scales: arg(1, vec![vocab, 3], "f16"),
+            format: super::moe_packed::PackedFormat::Affine {
+                biases: arg(2, vec![vocab, 3], "f16"),
+            },
+        },
         experts: None,
         out: vocab,
         in_: width,

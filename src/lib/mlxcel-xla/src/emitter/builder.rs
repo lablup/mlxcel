@@ -25,6 +25,8 @@
 
 use std::fmt::Write as _;
 
+use mlxcel_model_spec::quant::{e8m0_to_f32, fp4_e2m1_to_f32};
+
 use super::gemma3n::{checked_native_i32_dim, checked_native_i32_product};
 
 /// Tensor type: shape plus element type ("f32" | "i32" | "i1").
@@ -370,6 +372,8 @@ pub struct Builder {
     projection_layout: ProjectionLayout,
     native_proj: bool,
     packed_operands: std::collections::HashMap<String, PackedOperand>,
+    /// The E2M1 value and E8M0 scale tables, once a graph dequantizes MXFP4.
+    mxfp4_tables: Option<[Val; 2]>,
 }
 
 /// The packed tensors behind a projection weight that the graph leaves packed
@@ -457,6 +461,7 @@ impl Builder {
             projection_layout: ProjectionLayout::OutIn,
             native_proj: false,
             packed_operands: std::collections::HashMap::new(),
+            mxfp4_tables: None,
         }
     }
 
@@ -1245,6 +1250,26 @@ impl Builder {
         self.reshape(&xb, vec![out, in_])
     }
 
+    /// Unpack the `bits`-wide lanes of a `[out, in_packed]` `ui32` weight, lowest
+    /// lane first, to `[out, in]` `ui32` codes (`in = in_packed * 32 / bits`).
+    fn unpack_lanes(&mut self, packed: &Val, bits: usize) -> Val {
+        let out = packed.ty.shape[0];
+        let in_packed = packed.ty.shape[1];
+        let per_u32 = 32 / bits;
+        let mask = (1u32 << bits) - 1;
+        // Unpack all `per_u32` lanes at once: broadcast packed over a new lane axis
+        // [out, in_packed, per_u32], right-shift lane j by j*bits, mask to `bits`
+        // wide, then reshape to [out, in] (row-major (o,p,j) -> column p*per_u32+j).
+        let packed_b = self.broadcast(packed, &[0, 1], vec![out, in_packed, per_u32]);
+        let shift_vals: Vec<u32> = (0..per_u32).map(|j| (bits * j) as u32).collect();
+        let shifts = self.const_u32_vec(&shift_vals);
+        let shifts_b = self.broadcast(&shifts, &[2], vec![out, in_packed, per_u32]);
+        let shifted = self.shift_right_logical(&packed_b, &shifts_b);
+        let mask_c = self.const_splat_u32(mask, vec![out, in_packed, per_u32]);
+        let q = self.and(&shifted, &mask_c);
+        self.reshape(&q, vec![out, in_packed * per_u32])
+    }
+
     /// Reconstruct a row-major `[out, in]` f32 weight from an MLX affine-quantized
     /// triple, entirely in the graph (issue #516): `packed` is `[out, in_packed]`
     /// `ui32` (`in_packed = in * bits / 32`), `scales` / `biases` are
@@ -1269,22 +1294,8 @@ impl Builder {
         bits: usize,
         group_size: usize,
     ) -> Val {
-        let out = packed.ty.shape[0];
-        let in_packed = packed.ty.shape[1];
-        let per_u32 = 32 / bits;
-        let in_ = in_packed * per_u32;
-        let mask = (1u32 << bits) - 1;
-        // Unpack all `per_u32` lanes at once: broadcast packed over a new lane axis
-        // [out, in_packed, per_u32], right-shift lane j by j*bits, mask to `bits`
-        // wide, then reshape to [out, in] (row-major (o,p,j) -> column p*per_u32+j).
-        let packed_b = self.broadcast(packed, &[0, 1], vec![out, in_packed, per_u32]);
-        let shift_vals: Vec<u32> = (0..per_u32).map(|j| (bits * j) as u32).collect();
-        let shifts = self.const_u32_vec(&shift_vals);
-        let shifts_b = self.broadcast(&shifts, &[2], vec![out, in_packed, per_u32]);
-        let shifted = self.shift_right_logical(&packed_b, &shifts_b);
-        let mask_c = self.const_splat_u32(mask, vec![out, in_packed, per_u32]);
-        let q = self.and(&shifted, &mask_c);
-        let q_flat = self.reshape(&q, vec![out, in_]);
+        let q_flat = self.unpack_lanes(packed, bits);
+        let in_ = q_flat.ty.shape[1];
         let q_f32 = self.convert(&q_flat, "f32");
         // scale/bias: [out, n_groups] f16 or bf16 -> f32 (both widen exactly, so
         // the bf16 form issue #603 adds matches the host bf16 dequant bit for
@@ -1307,6 +1318,48 @@ impl Builder {
         let b_b = self.broadcast_groups(&b_f32, group_size, in_);
         let scaled = self.multiply(&q_f32, &s_b);
         self.add(&scaled, &b_b)
+    }
+
+    /// The `[16, 1]` E2M1 and `[256, 1]` E8M0 decode tables, emitted at the first
+    /// use: a prefill graph dequantizes thousands of expert chunks. A graph is one
+    /// straight-line block, so the first definition dominates every later use.
+    fn mxfp4_tables(&mut self) -> [Val; 2] {
+        if self.mxfp4_tables.is_none() {
+            let values: Vec<f32> = (0..16).map(fp4_e2m1_to_f32).collect();
+            let scales: Vec<f32> = (0..=u8::MAX).map(e8m0_to_f32).collect();
+            let tables = [values, scales].map(|t| self.const_tensor_f32(&t, vec![t.len(), 1]));
+            self.mxfp4_tables = Some(tables);
+        }
+        self.mxfp4_tables.clone().expect("set above")
+    }
+
+    /// Look up every integer code of `codes` in the `[N, 1]` f32 `table`.
+    fn lookup(&mut self, table: &Val, codes: &Val) -> Val {
+        let n = codes.ty.shape.iter().product();
+        let idx = self.convert(codes, "i32");
+        let idx = self.reshape(&idx, vec![n, 1]);
+        let values = self.gather_rows_nd(table, &idx);
+        self.reshape(&values, codes.ty.shape.clone())
+    }
+
+    /// Reconstruct a row-major `[out, in]` f32 weight from an MLX MXFP4 pair in
+    /// the graph (issue #4249): `packed` is `[out, in / 8]` `ui32` holding E2M1
+    /// nibbles, lowest first, and `scales` is `[out, in / group_size]` `ui8`
+    /// holding one E8M0 exponent per group. There are no biases. Bit-identical to
+    /// the host decode (`weights_block_float::dequantize_block_float`):
+    ///
+    /// ```text
+    /// w[o,i] = e2m1(nibble[o,i]) * 2^(scale[o, i / group_size] - 127)
+    /// ```
+    pub fn dequant_mxfp4(&mut self, packed: &Val, scales: &Val, group_size: usize) -> Val {
+        assert_eq!(scales.ty.elt, "ui8", "mxfp4 scales are E8M0 bytes");
+        let codes = self.unpack_lanes(packed, 4);
+        let in_ = codes.ty.shape[1];
+        let [value_table, scale_table] = self.mxfp4_tables();
+        let values = self.lookup(&value_table, &codes);
+        let scales = self.lookup(&scale_table, scales);
+        let scales = self.broadcast_groups(&scales, group_size, in_);
+        self.multiply(&values, &scales)
     }
 
     /// Static slice. `ranges` is (start, limit) per dim, stride 1.
@@ -2816,6 +2869,52 @@ mod tests {
         let scales = Builder::arg(1, Ty::new(vec![2, 1], "bf16"));
         let biases = Builder::arg(2, Ty::new(vec![2, 1], "f16"));
         b.dequant_affine(&packed, &scales, &biases, 4, 8);
+    }
+
+    /// The in-graph MXFP4 decode is the host decode bit for bit (issue #4249):
+    /// a `[2, 64]` weight holding every nibble in each of its four groups, under
+    /// every E8M0 byte (a real gpt-oss-20b bank uses 115 to 136). Zeros keep
+    /// their sign, and the byte 255 is NaN.
+    #[test]
+    fn dequant_mxfp4_matches_the_host_decode() {
+        use super::super::hlo_eval_tests::{Eval, Tensor};
+        use crate::weights_block_float::dequantize_block_float;
+        use mlxcel_model_spec::quant::{QuantMode, QuantSpec};
+        let mut b = Builder::new();
+        let packed = Builder::arg(0, Ty::new(vec![2, 8], "ui32"));
+        let scales = Builder::arg(1, Ty::new(vec![2, 2], "ui8"));
+        let w = b.dequant_mxfp4(&packed, &scales, 32);
+        assert_eq!((w.ty.shape.as_slice(), w.ty.elt), (&[2, 64][..], "f32"));
+        // Each four-word group holds every nibble twice, in its own order.
+        let words: Vec<u32> = [
+            [0x7654_3210, 0xFEDC_BA98, 0x0123_4567, 0x89AB_CDEF],
+            [0xFEDC_BA98, 0x7654_3210, 0x89AB_CDEF, 0x0123_4567],
+            [0x0F1E_2D3C, 0x4B5A_6978, 0x8796_A5B4, 0xC3D2_E1F0],
+            [0xC3D2_E1F0, 0x8796_A5B4, 0x4B5A_6978, 0x0F1E_2D3C],
+        ]
+        .concat();
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let spec = QuantSpec {
+            mode: QuantMode::Mxfp4,
+            bits: 4,
+            group_size: 32,
+            global_scale: false,
+        };
+        let mut checked = std::collections::HashSet::new();
+        for group in (0..=u8::MAX).collect::<Vec<_>>().chunks_exact(4) {
+            let host = dequantize_block_float(&bytes, group, 2, 8, spec, None).unwrap();
+            let args = vec![
+                Tensor::from_u32(vec![2, 8], &words),
+                Tensor::new(vec![2, 2], group.iter().map(|&s| f32::from(s)).collect()),
+            ];
+            let got = Eval::new(b.body(), args).get(&w.name);
+            for (i, (g, h)) in got.data.iter().zip(&host).enumerate() {
+                let same = g.to_bits() == h.to_bits() || (g.is_nan() && h.is_nan());
+                assert!(same, "scales {group:?} at {i}: {g} is not {h}");
+            }
+            checked.extend(host.iter().map(|v| v.to_bits()));
+        }
+        assert!(checked.contains(&6.0f32.to_bits()) && checked.contains(&(-0.0f32).to_bits()));
     }
 
     /// 8-bit affine dequant-in-graph: `per_u32 = 4` lanes (shifts 0,8,16,24; mask

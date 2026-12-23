@@ -99,9 +99,9 @@ use crate::weights::{
 
 /// Weight-buffer element dtype passed to the C shim (issue #516 per-weight ABI):
 /// f32 (a widened / dequantized weight), or f16 / packed-U32 for the raw parts of an
-/// MLX affine-quantized projection on the packed path. Kept in sync with the
+/// MLX-quantized projection on the packed path. Kept in sync with the
 /// `switch` in `csrc/xla_iree.c`. The packed path's scales/biases take
-/// [`QuantScaleDtype::weight_dtype_code`] instead (1 f16, 3 bf16 or 0 f32, issue #603).
+/// [`QuantScaleDtype::weight_dtype_code`] instead (1 f16, 3 bf16, 0 f32 or 4 uint8, issue #603).
 const WDT_F32: c_int = 0;
 const WDT_F16: c_int = 1;
 const WDT_U32: c_int = 2;
@@ -188,7 +188,7 @@ impl XlaTensorDesc {
 /// A resident-weight host buffer, kept alive until the shim copies it to the device.
 /// f32 values (a widened / dequantized weight, the proven path), f16 values (an
 /// f16-resident projection, issue #572), or raw bytes (an MLX packed-U32 weight or
-/// its f16, bf16 or f32 scales / biases, issue #516 packed path).
+/// its f16, bf16, f32 or uint8 scales / biases, issue #516 packed path).
 enum WeightBuf {
     F32(Vec<f32>),
     F16(Vec<u16>),
@@ -813,10 +813,12 @@ fn native_head_supported(model_dir: &Path, cfg: &RuntimeConfig) -> Result<bool, 
 fn native_scale_dtype_check(model_dir: &Path, cfg: &RuntimeConfig) -> Result<(), String> {
     match packed_experts::packed_parts_scale_dtype(model_dir, cfg) {
         Ok(QuantScaleDtype::F16) => Ok(()),
-        Ok(dtype @ (QuantScaleDtype::Bf16 | QuantScaleDtype::F32)) => Err(format!(
-            "MLXCEL_XLA_QUANT=native needs f16 scales/biases and this checkpoint stores {}",
-            dtype.elt()
-        )),
+        Ok(dtype @ (QuantScaleDtype::Bf16 | QuantScaleDtype::F32 | QuantScaleDtype::U8)) => {
+            Err(format!(
+                "MLXCEL_XLA_QUANT=native needs f16 scales/biases and this checkpoint stores {}",
+                dtype.elt()
+            ))
+        }
         Err(error) => Err(format!(
             "MLXCEL_XLA_QUANT=native cannot read this checkpoint's affine metadata ({error})"
         )),
@@ -880,14 +882,14 @@ fn checkpoint_tensor_dtypes(
     Ok(found)
 }
 
-/// The element type of the affine `scales` / `biases` the packed path uploads
+/// The element type of the `scales` / `biases` the packed path uploads
 /// raw (issue #603), read from the safetensors headers of every shard. `cfg`
 /// must already have its packed flags set, so the probed tensors are exactly
 /// the `QuantRaw` specs the loader will upload. An error (mixed
-/// f16 / bf16 / f32 metadata, or another dtype) means the packed path cannot serve this
+/// metadata dtypes, or an unsupported one) means the packed path cannot serve this
 /// checkpoint; callers fall back to the dequant-at-load path.
 fn packed_scale_dtype(model_dir: &Path, cfg: &RuntimeConfig) -> Result<QuantScaleDtype, String> {
-    // The packed paths run the top-level affine pair only (issue #4193).
+    // The packed paths run the top-level spec only (issue #4193).
     quant_load::packed_parts_match_top_level(model_dir, cfg)?;
     let wanted: Vec<String> = cfg
         .weight_specs()
@@ -910,6 +912,8 @@ fn packed_scale_dtype(model_dir: &Path, cfg: &RuntimeConfig) -> Result<QuantScal
             Dtype::F16 => Some(QuantScaleDtype::F16),
             Dtype::BF16 => Some(QuantScaleDtype::Bf16),
             Dtype::F32 => Some(QuantScaleDtype::F32),
+            // Block-float scales; the spec check above ties them to an MXFP4 bank.
+            Dtype::U8 => Some(QuantScaleDtype::U8),
             _ => None,
         };
         parts.push((name.as_str(), resolved, format!("{dtype:?}")));
@@ -2924,6 +2928,7 @@ where
                                 QuantScaleDtype::F16 => Dtype::F16,
                                 QuantScaleDtype::Bf16 => Dtype::BF16,
                                 QuantScaleDtype::F32 => Dtype::F32,
+                                QuantScaleDtype::U8 => Dtype::U8,
                             };
                             (dtype.weight_dtype_code() as c_int, expect)
                         }

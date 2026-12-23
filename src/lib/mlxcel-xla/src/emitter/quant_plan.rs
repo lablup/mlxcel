@@ -17,7 +17,8 @@
 //! `config.json` is read into an [`mlxcel_model_spec::quant::QuantPlan`], the
 //! same descriptor and rules the MLX loaders follow, and this module decides
 //! which of it the OpenXLA backend can run: MLX affine (dequantized at load or
-//! kept packed), and MXFP4 / NVFP4 dequantized at load. Anything else (a
+//! kept packed), MXFP4 (the same, packed for a MoE expert bank only), and NVFP4
+//! dequantized at load. Anything else (a
 //! Hugging Face `quant_method` such as ModelOpt or fp8, MXFP8, an unknown mode)
 //! is refused by name while the config is read, before any weight loads.
 
@@ -66,19 +67,39 @@ impl QuantConfig {
         self.plan.top().map_or(QuantMode::Affine, |top| top.mode)
     }
 
-    /// Whether the top-level spec is MLX affine. The packed in-graph paths
-    /// (issues #516, #3585, #2889) implement affine only, so they read this
-    /// before keeping anything packed; a per-tensor override that differs from
-    /// the top level is caught per tensor by the loader.
+    /// Whether the top-level spec is MLX affine. The packed projections and
+    /// per-layer table (issues #516, #2889, #4250) implement affine only, so
+    /// they read this before keeping anything packed; a per-tensor override that
+    /// differs from the top level is caught per tensor by the loader.
     #[must_use]
     pub fn is_affine(&self) -> bool {
         self.mode() == QuantMode::Affine
     }
 
-    /// The spec a packed tensor stays packed under: the top-level affine pair.
+    /// Whether a MoE expert bank in the top-level mode can stay packed: affine
+    /// (issue #3585) or MXFP4 (issue #4249).
     #[must_use]
-    pub fn top_affine(&self) -> QuantSpec {
-        QuantSpec::affine(self.bits, self.group_size)
+    pub fn packs_experts(&self) -> bool {
+        matches!(self.mode(), QuantMode::Affine | QuantMode::Mxfp4)
+    }
+
+    /// Whether a tensor packed under [`Self::packed_spec`] has a `biases` part.
+    /// The block-float modes have none.
+    #[must_use]
+    pub fn packed_biases(&self) -> bool {
+        self.is_affine()
+    }
+
+    /// The spec a packed tensor stays packed under: the top-level mode, width
+    /// and group.
+    #[must_use]
+    pub fn packed_spec(&self) -> QuantSpec {
+        QuantSpec {
+            mode: self.mode(),
+            bits: self.bits,
+            group_size: self.group_size,
+            global_scale: false,
+        }
     }
 
     /// Whether the packed in-graph paths can run the top-level width.

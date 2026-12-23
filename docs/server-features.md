@@ -627,7 +627,8 @@ A streaming request with `X-Conversation-Id` is retained for resumable delivery.
 `DELETE /v1/stream?conv_id=...` cancels and removes it. Without that header, and
 for non-streaming requests, a client disconnect cancels the generation; a
 [background response](responses-api.md#background-mode) keeps running. A
-speculative burst stops within one round, and requests that share its window keep
+speculative burst stops within one round (a Muse Glimmer burst that is still
+prefilling, before its next prefill piece), and requests that share its window keep
 their output.
 
 `--sleep-idle-seconds N` frees the model worker and prompt cache after the idle

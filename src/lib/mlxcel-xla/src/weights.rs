@@ -65,12 +65,13 @@ pub(crate) enum WeightSpec {
         start: usize,
         end: usize,
     },
-    /// Upload one part of an MLX affine-quantized projection as RAW bytes without
+    /// Upload one part of an MLX-quantized projection as RAW bytes without
     /// dequantizing (issue #516 packed path): the packed `[out, in_packed]` U32
     /// weight, or its `[out, in/group_size]` `scales` / `biases`. The graph
     /// dequants it in-place ([`Builder::dequant_affine`]). `name` is the exact
     /// tensor (`X.weight` / `X.scales` / `X.biases`). Emitted as three consecutive
-    /// specs per projection, matching the emitter's packed / scales / biases args.
+    /// specs per projection, matching the emitter's packed / scales / biases args;
+    /// an MXFP4 expert bank (issue #4249) has no biases and takes two.
     QuantRaw { name: String, part: QuantPart },
     /// Load rows `[start, end)` of the checkpoint tensor `name`, widened to f32
     /// and uploaded as stored (`[end - start, in]`, never transposed or
@@ -92,7 +93,7 @@ pub(crate) enum WeightSpec {
     },
 }
 
-/// Which part of an MLX affine-quantized projection a [`WeightSpec::QuantRaw`]
+/// Which part of an MLX-quantized projection a [`WeightSpec::QuantRaw`]
 /// uploads (issue #516): the packed U32 weight, or its scales / biases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum QuantPart {
@@ -166,38 +167,48 @@ pub(crate) fn weight_specs(cfg: &Config) -> Vec<WeightSpec> {
 /// 1-or-3 args per projection.
 fn push_proj(out: &mut Vec<WeightSpec>, name: String, quant: bool) {
     if quant {
-        let stem = name.strip_suffix(".weight").unwrap_or(&name).to_string();
-        out.push(WeightSpec::QuantRaw {
-            name,
-            part: QuantPart::Packed,
-        });
-        out.push(WeightSpec::QuantRaw {
-            name: format!("{stem}.scales"),
-            part: QuantPart::Scales,
-        });
-        out.push(WeightSpec::QuantRaw {
-            name: format!("{stem}.biases"),
-            part: QuantPart::Biases,
-        });
+        for (part, name) in raw_parts(&name, true) {
+            out.push(WeightSpec::QuantRaw { name, part });
+        }
     } else {
         out.push(WeightSpec::Proj(name));
     }
 }
 
+/// The parts of the packed weight `name` (`X.weight`) and their tensors, in the
+/// emitter's arg order. `biases` is false for a block-float weight.
+fn raw_parts(name: &str, biases: bool) -> impl Iterator<Item = (QuantPart, String)> {
+    let stem = name.strip_suffix(".weight").unwrap_or(name);
+    [
+        Some((QuantPart::Packed, name.to_string())),
+        Some((QuantPart::Scales, format!("{stem}.scales"))),
+        biases.then(|| (QuantPart::Biases, format!("{stem}.biases"))),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+/// Push a routed or shared-expert projection (issue #3585): its raw parts when
+/// the bank stays packed ([`Config::packed_expert_bank`]), else one f32 `Whole`.
+fn push_expert(out: &mut Vec<WeightSpec>, cfg: &Config, name: String) {
+    if cfg.packed_expert_bank() {
+        for (part, name) in raw_parts(&name, cfg.packed_bank_biases()) {
+            out.push(WeightSpec::QuantRaw { name, part });
+        }
+    } else {
+        out.push(WeightSpec::Whole(name));
+    }
+}
+
 /// Push rows `[start, end)` of the projection `name` (`X.weight`) for an arg
-/// the emitter declares like a shared-expert projection: the three raw
+/// the emitter declares like a shared-expert projection: the raw
 /// [`WeightSpec::QuantRawRows`] parts when the bank stays packed, else one f32
 /// [`WeightSpec::StoredRows`] band in the checkpoint's `[out, in]` layout.
-fn push_proj_rows(out: &mut Vec<WeightSpec>, name: &str, start: usize, end: usize, packed: bool) {
-    if packed {
-        let stem = name.strip_suffix(".weight").unwrap_or(name);
-        for (part, tensor) in [
-            (QuantPart::Packed, name.to_string()),
-            (QuantPart::Scales, format!("{stem}.scales")),
-            (QuantPart::Biases, format!("{stem}.biases")),
-        ] {
+fn push_expert_rows(out: &mut Vec<WeightSpec>, cfg: &Config, name: &str, start: usize, end: usize) {
+    if cfg.packed_expert_bank() {
+        for (part, name) in raw_parts(name, cfg.packed_bank_biases()) {
             out.push(WeightSpec::QuantRawRows {
-                name: tensor,
+                name,
                 part,
                 start,
                 end,
@@ -542,13 +553,7 @@ fn push_kimi_layer_specs_for(
         let mp = format!("{p}mlp.");
         out.push(WeightSpec::Whole(format!("{mp}gate.weight")));
         out.push(WeightSpec::Whole(format!("{mp}e_score_correction_bias")));
-        let expert = |out: &mut Vec<WeightSpec>, name: String| {
-            if cfg.packed_expert_bank() {
-                push_proj(out, name, true);
-            } else {
-                out.push(WeightSpec::Whole(name));
-            }
-        };
+        let expert = |out: &mut Vec<WeightSpec>, name: String| push_expert(out, cfg, name);
         expert(out, format!("{mp}switch_mlp.gate_proj.weight"));
         expert(out, format!("{mp}switch_mlp.up_proj.weight"));
         expert(out, format!("{mp}switch_mlp.down_proj.weight"));
@@ -973,16 +978,7 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
             } else {
                 format!("{p}{}.", m.weight_prefix)
             };
-            // issue #3585: the routed and shared-expert projections are the raw
-            // affine triple when the bank stays packed, else one f32 `Whole`.
-            let packed = cfg.packed_expert_bank();
-            let expert = |out: &mut Vec<WeightSpec>, name: String| {
-                if packed {
-                    push_proj(out, name, true);
-                } else {
-                    out.push(WeightSpec::Whole(name));
-                }
-            };
+            let expert = |out: &mut Vec<WeightSpec>, name: String| push_expert(out, cfg, name);
             let names = m.names;
             let router = names
                 .router
@@ -1056,7 +1052,7 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
                 let rows = mlxcel_model_spec::fused_gate_up::fused_gate_up_rows(sh.intermediate);
                 let fused = format!("{p}{gate_up}.weight");
                 for range in [rows.gate, rows.up] {
-                    push_proj_rows(&mut out, &fused, range.start, range.end, packed);
+                    push_expert_rows(&mut out, cfg, &fused, range.start, range.end);
                 }
                 expert(&mut out, format!("{p}{down}.weight"));
             } else if let Some(sh) = m.shared {

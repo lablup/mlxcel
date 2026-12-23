@@ -34,7 +34,7 @@ use crate::iree_compile_check::{compiler_or_skip, cuda_compiler_or_skip};
 /// The tiny softmax-routed MoE fixtures, each with whether its expert bank
 /// stays packed. The sigmoid-routed GLM-4.5 / dots.llm1 fixtures (#4196)
 /// decode with aggressive fusion, which this check does not model.
-const FIXTURES: [(&str, &str, bool); 9] = [
+const FIXTURES: [(&str, &str, bool); 10] = [
     (
         "qwen2-moe-tiny",
         include_str!("../../assets/qwen2-moe-tiny/config.json"),
@@ -80,6 +80,11 @@ const FIXTURES: [(&str, &str, bool); 9] = [
         include_str!("../../assets/gpt-oss-packed-tiny/config.json"),
         true,
     ),
+    (
+        "gpt-oss-mxfp4-tiny",
+        include_str!("../../assets/gpt-oss-mxfp4-tiny/config.json"),
+        true,
+    ),
 ];
 
 const CONTEXT_CAPACITY: usize = 16;
@@ -90,7 +95,7 @@ fn fixture_config(json: &str, packed: bool) -> Config {
         .expect("fixture config parses")
         .with_context_capacity(CONTEXT_CAPACITY)
         .expect("fixture context capacity");
-    config.packed_experts = packed;
+    config.declare_packed_experts(packed);
     config
 }
 
