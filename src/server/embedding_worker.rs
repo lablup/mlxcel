@@ -49,6 +49,7 @@ use crate::server::embedding_model::{EmbeddingError, EmbeddingModelProvider};
 use crate::server::model_provider::{
     WorkerExitObserver, enqueue_shutdown_command, observe_worker_exit, wait_for_worker_exit,
 };
+use crate::server::panic_report::report_panic;
 
 /// Reported when a request cannot reach the worker thread because it has
 /// already exited.
@@ -392,22 +393,10 @@ where
     synchronize_thread_local_stream(stream);
     match outcome {
         Ok(result) => result,
-        Err(payload) => {
-            let detail = if let Some(s) = payload.downcast_ref::<&str>() {
-                (*s).to_string()
-            } else if let Some(s) = payload.downcast_ref::<String>() {
-                s.clone()
-            } else {
-                "embedding request panicked".to_string()
-            };
-            tracing::error!(
-                target: "mlxcel::embeddings",
-                "embedding worker recovered from panic: {detail}"
-            );
-            Err(EmbeddingError::Internal(format!(
-                "embedding worker recovered from panic: {detail}"
-            )))
-        }
+        Err(payload) => Err(EmbeddingError::Internal(report_panic(
+            "embedding request",
+            payload.as_ref(),
+        ))),
     }
 }
 

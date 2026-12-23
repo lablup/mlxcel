@@ -46,6 +46,7 @@ use crate::models::nemotron_voicechat::streaming::VoiceChatError;
 use crate::server::model_provider::{
     WorkerExitObserver, observe_worker_exit, wait_for_worker_exit,
 };
+use crate::server::panic_report::{panic_text, report_panic};
 use crate::server::realtime_protocol::{ServerEvent, serialize_event};
 pub use crate::server::realtime_session::{
     RealtimeModel, RealtimeSession, RealtimeSessionConfig, RealtimeSessionInfo,
@@ -62,7 +63,8 @@ pub enum RealtimeEngineError {
     NotActive,
     /// The session rejected the call (bad input, context limit, model error).
     Session(VoiceChatError),
-    /// A session call panicked; the session was dropped.
+    /// A session call panicked; the session was dropped. Holds the client
+    /// message, not the panic message, which is logged.
     Panicked(String),
     /// The engine thread has exited.
     WorkerGone,
@@ -367,9 +369,9 @@ fn worker_loop<M, L>(
             return;
         }
         Err(payload) => {
-            let _ = ready.send(Err(crate::server::audio_worker::panic_message(
-                payload.as_ref(),
-                "model load",
+            let _ = ready.send(Err(format!(
+                "model load panicked: {}",
+                panic_text(payload.as_ref())
             )));
             return;
         }
@@ -396,9 +398,10 @@ fn worker_loop<M, L>(
         synchronize_thread_local_stream(stream.as_ref());
         let result = outcome.unwrap_or_else(|payload| {
             active = None;
-            let message = crate::server::audio_worker::panic_message(payload.as_ref(), "realtime");
-            tracing::error!("realtime VoiceChat session panicked: {message}");
-            Err(RealtimeEngineError::Panicked(message))
+            Err(RealtimeEngineError::Panicked(report_panic(
+                "realtime command",
+                payload.as_ref(),
+            )))
         });
         if let Err(err) = &result {
             tracing::warn!("realtime VoiceChat command failed: {err}");

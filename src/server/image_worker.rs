@@ -48,6 +48,7 @@ use crate::server::image_model::{ImageError, ImageModelProvider};
 use crate::server::model_provider::{
     WorkerExitObserver, enqueue_shutdown_command, observe_worker_exit, wait_for_worker_exit,
 };
+use crate::server::panic_report::report_panic;
 
 /// Default bound on queued requests (one more is running).
 pub const DEFAULT_IMAGE_QUEUE_DEPTH: usize = 8;
@@ -304,22 +305,10 @@ where
     synchronize_thread_local_stream(stream);
     match outcome {
         Ok(result) => result,
-        Err(payload) => {
-            let detail = if let Some(s) = payload.downcast_ref::<&str>() {
-                (*s).to_string()
-            } else if let Some(s) = payload.downcast_ref::<String>() {
-                s.clone()
-            } else {
-                "image request panicked".to_string()
-            };
-            tracing::error!(
-                target: "mlxcel::imagegen",
-                "image worker recovered from panic: {detail}"
-            );
-            Err(ImageError::Internal(format!(
-                "image worker recovered from panic: {detail}"
-            )))
-        }
+        Err(payload) => Err(ImageError::Internal(report_panic(
+            "image request",
+            payload.as_ref(),
+        ))),
     }
 }
 
