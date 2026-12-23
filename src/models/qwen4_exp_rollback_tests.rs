@@ -962,6 +962,47 @@ fn mtp_prefill_splits_at_the_classic_snapshot_boundaries() {
         "one-piece suffix prefill leaves the split prefill's logits: {}",
         whole == split
     );
+
+    // Two boundaries give three pieces, whose residual streams are joined by
+    // one concat: each must be the stream its own call returns, in order.
+    let second = 31usize;
+    let prefill_streams = |seq: u64, ranges: &[std::ops::Range<usize>], splits: &[usize]| {
+        let seq = SequenceId::from_raw(seq);
+        let mut state = model.make_layer_state().expect("layer state");
+        let _ = model.forward_prefill_with_streams_for_sequence(
+            &ids(&prompt[..adopted]),
+            Some(seq),
+            Some(&mut state),
+            0,
+        );
+        let mut joined = Vec::new();
+        for range in ranges {
+            let (_, streams) = model.forward_prefill_split_with_streams_for_sequence(
+                &ids(&prompt[range.clone()]),
+                Some(seq),
+                Some(&mut state),
+                range.start,
+                splits,
+                0,
+                None,
+            );
+            // Batch 1, so joining along the positions is joining the bytes.
+            joined.extend(bytes(&streams));
+        }
+        model.release_sequence_state_by_id(seq);
+        joined
+    };
+    let len = prompt.len();
+    let in_one_call = prefill_streams(
+        43,
+        std::slice::from_ref(&(adopted..len)),
+        &[boundary, second],
+    );
+    let per_piece = prefill_streams(44, &[adopted..boundary, boundary..second, second..len], &[]);
+    assert!(
+        in_one_call == per_piece,
+        "the joined streams differ from the pieces' own streams"
+    );
 }
 
 /// The adapter prefills in the chunk the server configures, not the process
