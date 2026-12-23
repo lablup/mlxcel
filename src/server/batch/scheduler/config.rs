@@ -66,7 +66,10 @@ impl BatchScheduler {
         max_batch_prefill: usize,
         decode_storage_backend: DecodeStorageBackend,
     ) -> Self {
-        let generation_stream = new_thread_local_generation_stream();
+        // The model worker builds a scheduler per idle-sleep wake on a thread
+        // that lives as long as the server, so a fresh handle here would leave
+        // a stream behind each time (#4357).
+        let generation_stream = shared_thread_local_generation_stream();
         let max_batch_size = max_batch_size.max(1);
         let effective_decode_storage = effective_decode_storage_backend(
             decode_storage_backend,

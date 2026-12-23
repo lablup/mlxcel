@@ -124,10 +124,11 @@ void synchronize_stream(const MlxStream& stream);
 //
 // The returned handle is safe to share across threads: each calling
 // thread sees its own per-thread MLX stream when it calls
-// `stream_from_thread_local_stream`. Used by the generation stream
-// owners so that decoding and synchronization always happen on the
-// same per-thread stream, even if the owner is later moved between
-// threads.
+// `stream_from_thread_local_stream`, so decoding and synchronization
+// always happen on the same per-thread stream even if the owner is
+// later moved between threads. A thread keeps the stream of every handle
+// it resolves until it exits, so an owner that is rebuilt on a long-lived
+// thread must use `shared_thread_local_stream_gpu` instead.
 std::unique_ptr<MlxThreadLocalStream> new_thread_local_stream_gpu();
 
 // Process-wide thread-local stream handle on the GPU, created once and
