@@ -1,4 +1,4 @@
-# PR #2776: Honor KV mode, KV bound and release for model-owned caches
+# Technical Report: PR #2776 - Honor KV mode, KV bound and release for model-owned caches
 
 **Date**: 2026-10-31 (generated before merge; the PR was an open draft at the time)
 **Status**: In review

@@ -1,7 +1,9 @@
-# PR #3384: Inkling 2 내장 DSpark drafter
+# 기술 보고서: PR #3384 - Inkling 2 내장 DSpark drafter
 
-**날짜**: 2026-11-24
+**작성일**: 2026-11-24
 **상태**: Draft PR 열림 (#3374 종료). 좁은 테스트 묶음 통과, M3 Ultra (512 GB)에서 `models/inkling-2-mini`로 mlx-vlm 466069f5와 비교 검증. Inkling 2 Small은 보류.
+**언어**: Rust, Python
+**위험도**: 낮음
 
 ## 요약
 

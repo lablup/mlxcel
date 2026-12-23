@@ -1,12 +1,9 @@
-# Technical Report: PR (issue #2088), residual paged-budget gaps after #2077
+# Technical Report: Issue #2088 - residual paged-budget gaps after #2077
 
 **Date**: 2026-10-02
-
 **Status**: Implemented and validated on GB10 with meta-llama-3.1-8b-instruct-4bit under a forced 4444-block budget; not yet merged.
-
 **Languages**: Rust
-
-**Risk level**: Medium (changes paged admission and reclaim decisions; adds a default-on admission watermark of 0.01)
+**Risk Level**: Medium (changes paged admission and reclaim decisions; adds a default-on admission watermark of 0.01)
 
 ## Executive summary
 

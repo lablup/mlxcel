@@ -1,7 +1,6 @@
 # Technical Report: PR #2911 - prompt-cache snapshots for qwen4_exp
 
 **Date**: 2026-11-10
-**Reviewer**: -
 **Status**: Needs Follow-up
 **Languages**: Rust
 **Risk Level**: Medium

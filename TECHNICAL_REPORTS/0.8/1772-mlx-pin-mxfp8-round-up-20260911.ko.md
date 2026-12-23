@@ -1,8 +1,7 @@
-# 기술 리포트: PR #1772 - fix(mlx): bump MLX pin to 81ba1c6a so mxfp8 block scales round up
+# 기술 보고서: PR #1772 - fix(mlx): bump MLX pin to 81ba1c6a so mxfp8 block scales round up
 
-**날짜**: 2026-09-11
+**작성일**: 2026-09-11
 **작성자**: mlxcel maintainers
-**리뷰어**: 구현 리뷰 사이클(구현 리뷰, 보안·성능 리뷰, 마무리)
 **상태**: Metal(M1 Ultra)에서 완료. CUDA는 CI에서 컴파일·링크 확인(GB10, sm_121); CUDA 테스트나 추론은 돌리지 않음. M5 Max 미측정.
 **언어**: C++, Rust, CMake, YAML
 **위험도**: 중상(MLX가 소유한 모든 커널과 호스트 경로가 업스트림 99커밋만큼 움직임; 한 GPU 세대에서만 측정)

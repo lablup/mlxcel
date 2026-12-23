@@ -1,11 +1,8 @@
 # Technical Report: PR #2208 - Make hipBLASLt GEMM State Safe Across Threads and Streams
 
 **Date**: 2026-10-07
-
 **Status**: Implemented and verified on the gfx1151 host (ROCm/HIP); code head `df8bc628` on origin/main `5976af8d`, PR open, pending merge. Closes #2200 (part of #1801).
-
 **Languages**: C++ and HIP (ROCm overlay `gemms/hipblaslt_gemm.cpp`, `gemms/hipblaslt_gemm.h`, `device.cpp`), Rust (new `tests/rocm_hipblaslt_concurrency.rs`, edited `tests/rocm_rocblas_handle_concurrency.rs`), Markdown (`patches-rocm/LOCAL_FIXES.md`)
-
 **Risk Level**: Medium. No GEMM argument or result changes, but the pipe cache moves from one process-wide map to one map per thread, and workspace buffers move from one per device to one per (device, stream) and are now freed by `~CommandEncoder`. The per-stream workspace path never ran on the test host (the heuristics asked for no workspace), so it is covered by construction only. Metal and CUDA code paths are untouched.
 
 ## Executive Summary

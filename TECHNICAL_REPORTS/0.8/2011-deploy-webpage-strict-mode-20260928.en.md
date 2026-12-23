@@ -1,12 +1,9 @@
-# Technical Report: PR #2011, harden deploy_webpage.sh with set -euo pipefail
+# Technical Report: PR #2011 - harden deploy_webpage.sh with set -euo pipefail
 
 **Date**: 2026-09-28
-
 **Status**: Implemented and syntax-checked; pending merge. The script was not executed, since a real run pushes to the `mlxcel-releases` remote.
-
 **Languages**: Bash
-
-**Risk level**: Low
+**Risk Level**: Low
 
 ## Executive summary
 

@@ -1,7 +1,9 @@
-# PR #3371: OpenXLA shim의 단일 시퀀스 순환 상태 전달, xla에서 Mamba2 생성
+# 기술 보고서: PR #3371 - OpenXLA shim의 단일 시퀀스 순환 상태 전달, xla에서 Mamba2 생성
 
-**날짜**: 2026-11-24
+**작성일**: 2026-11-24
 **상태**: PR 열림(#3339를 닫음, epic #564 Phase 1 단위 U3). ROCm gfx1151에서 IREE `hip`과 `local-task`로 검증했다. 단일 시퀀스만 지원한다. 순환 모델의 continuous batching과 `mlxcel-server`는 #3340이다.
+**언어**: Rust, Python, Shell
+**위험도**: 낮음
 
 ## 요약
 
@@ -109,7 +111,7 @@ Mamba2의 레이아웃은 `ssm_h [L, H, P, N]` 다음 `ssm_conv [L, K-1, conv_di
 | 따옴표 처리된 bare `Infinity`/`NaN`이 attention reader에 닿아 조용히 기본값이 됨 | LOW | 수정: Mamba2가 아닌 타입에서 거부. `attention_config_refuses_a_quoted_non_finite_number` |
 | `decode_step.main`이 step 중간에 실패하면 `sscache`는 남은 채 global이 일부 진행될 수 있어, 같은 요청 안의 재시도 decode가 거기서 이어감 | LOW | 열림. 다음 요청은 다시 import하므로 요청 간 격리는 유지된다. dense KV도 같은 동작 |
 
-변경 없이 확인한 사항: `xla_set_state_contract`는 `state_dims`를 읽기 전에 rank를 검증하고 `sum(ranks)`개만 읽으며 바이트 곱을 제한하므로 `xla_state_elements`는 overflow할 수 없다. prefill의 모든 실패 경로는 상태를 버리는 하나의 정리 코드를 지난다. 상태 결과는 shape가 검증되므로 짧거나 맞지 않는 결과 목록은 깔끔하게 실패한다. 테스트 hook은 `MLXCEL_XLA_TEST_SUPPORT`에서만 컴파일된다. `quote_non_finite_json`은 문자열 내용을 건드리지 않고 엄격 파싱이 실패한 뒤에만 돈다. 각 수정의 테스트는 수정을 되돌리면 실패한다.
+변경 없이 확인한 사항: `xla_set_state_contract`는 `state_dims`를 읽기 전에 rank를 검증하고 `sum(ranks)`개만 읽으며 바이트 곱을 제한하므로 `xla_state_elements`는 overflow할 수 없다. prefill의 모든 실패 경로는 상태를 버리는 하나의 정리 코드를 지난다. 상태 결과는 shape가 검증되므로 짧거나 맞지 않는 결과 목록은 오류를 반환하며 실패한다. 테스트 hook은 `MLXCEL_XLA_TEST_SUPPORT`에서만 컴파일된다. `quote_non_finite_json`은 문자열 내용을 건드리지 않고 엄격 파싱이 실패한 뒤에만 돈다. 각 수정의 테스트는 수정을 되돌리면 실패한다.
 
 **#3370에서 이월된 항목**의 처리:
 

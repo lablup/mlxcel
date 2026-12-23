@@ -1,7 +1,9 @@
-# PR #2828: headed WebKit 내비게이션 피드백 예산 보정
+# 기술 보고서: PR #2828 - headed WebKit 내비게이션 피드백 예산 보정
 
-**Date**: 2026-11-02
-**Status**: Completed (PR open; closes #2821)
+**작성일**: 2026-11-02
+**상태**: Completed (PR open; closes #2821)
+**언어**: TypeScript
+**위험도**: 낮음
 
 ## 요약
 

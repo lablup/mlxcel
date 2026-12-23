@@ -1,4 +1,4 @@
-# PR #3866: Add SenseNova-Loop-9B (sensenova_loop) support
+# Technical Report: PR #3866 - Add SenseNova-Loop-9B (sensenova_loop) support
 
 **Date**: 2026-12-10
 **Status**: Open draft at the time of writing (closes #3217); quantized arm, literal left-padded batch and video not validated

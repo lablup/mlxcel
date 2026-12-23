@@ -1,7 +1,9 @@
-# PR #3251: Paradigma Limite text model port
+# Technical Report: PR #3251 - Paradigma Limite text model port
 
 **Date**: 2026-11-23
 **Status**: PR open as draft (closes #2360); verified on M3 Ultra with the real checkpoint
+**Languages**: Rust, Python
+**Risk Level**: Low
 
 ## Executive Summary
 

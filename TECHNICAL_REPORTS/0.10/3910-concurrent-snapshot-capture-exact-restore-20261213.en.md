@@ -1,7 +1,6 @@
-# PR #3910: Pin exact restore of a prompt-cache snapshot captured beside another decoding row
+# Technical Report: PR #3910 - Pin exact restore of a prompt-cache snapshot captured beside another decoding row
 
 **Date**: 2026-12-13
-**Reviewer**: -
 **Status**: Needs Follow-up (open draft at the time of writing; closes #3907)
 **Languages**: Rust, Markdown
 **Risk Level**: Low (two tests and a documentation paragraph; no runtime change)

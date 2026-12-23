@@ -2,6 +2,7 @@
 
 **Date**: 2026-11-16
 **Status**: Completed (a decode-side chunk-boundary bug was found and filed as #3105)
+**Languages**: Rust
 **Risk Level**: Medium
 
 ## Executive Summary

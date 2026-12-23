@@ -2,6 +2,7 @@
 
 **Date**: 2026-11-16
 **Status**: Completed (always-absorbed families covered by unit tests only; the DeepSeek V2 default switch is left for a separate change)
+**Languages**: Rust
 **Risk Level**: Medium (new Metal kernel on the decode hot path of every absorbed MLA model)
 
 ## Executive Summary

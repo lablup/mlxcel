@@ -1,11 +1,8 @@
 # 기술 보고서: PR #2121 - reasoning 재주입을 /v1/responses, /v1/messages, warm-up으로 확장
 
 **작성일**: 2026-10-06
-
 **상태**: GB10에서 구현 및 검증 완료, 머지 대기.
-
 **언어**: Rust (Responses 및 Anthropic route, chat route warm-up, 다음 턴 history 렌더링, 테스트), Markdown
-
 **위험도**: 낮음에서 중간 (두 엔드포인트에서도 content만 있는 assistant 턴이 서버가 반환한 reasoning과 함께 렌더링될 수 있음. #2116 이후의 `/v1/chat/completions`와 같다. chat warm-up은 이제 응답을 reasoning과 함께, history에 reasoning이나 tool 필드가 있으면 raw-JSON 경로로 렌더링한다)
 
 ## 요약

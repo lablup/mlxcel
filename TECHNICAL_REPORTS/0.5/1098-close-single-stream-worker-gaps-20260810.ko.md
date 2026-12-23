@@ -3,7 +3,7 @@
 **작성일**: 2026-08-10
 **상태**: 열린 PR 기준 작성 완료
 **언어**: Rust, Markdown
-**위험도**: Medium
+**위험도**: 중간
 
 ## 요약
 
@@ -28,7 +28,7 @@ Florence-2에는 별도의 정확성 문제도 있었다. `usage.prompt_tokens`�
 
 `src/server/model_provider.rs`, `src/server/state.rs`는 shared queue-depth gauge 위에 RAII 기반 `SingleStreamQueueReservation`을 추가했다. DiffusionGemma, LLaDA-2 MoE, Florence-2는 이제 enqueue 전에 reserve하고 dequeue 또는 send 실패 시 release한다. 이로써 route-level admission과 observability가 "대충 본 큐 깊이"가 아니라 실제 pending depth를 반영하게 됐다.
 
-그 다음 chat, Anthropic, Responses route를 streaming 작업 시작 전에 reserve하도록 연결해, 실패 모드가 "SSE를 연 뒤 overload 발견"에서 "route 경계에서 깔끔한 HTTP `503 Service Unavailable` 반환"으로 바뀌었다.
+그 다음 chat, Anthropic, Responses route를 streaming 작업 시작 전에 reserve하도록 연결해, 실패 모드가 "SSE를 연 뒤 overload 발견"에서 "route 경계에서 즉시 HTTP `503 Service Unavailable` 반환"으로 바뀌었다.
 
 ### 2.2 request preparation 경계의 공용 image-cardinality 검증
 
@@ -106,10 +106,10 @@ head commit `cd3af51e`는 이 구멍을 다음 방식으로 닫는다.
 - `license/cla`: pass
 - `MLX pin extraction`: skipped
 
-### 정직한 unavailable gate 구분
+### 실행하지 못한 gate 구분
 
 - 이번 보고서 패스에서는 full CUDA qualification을 실행하지 않았다. 이 저장소의 의미 있는 CUDA gate는 hardware/backend 의존성이 강하므로, 여기서는 full-CUDA 통과를 주장하지 않는다.
-- Florence-2, DiffusionGemma, LLaDA-2 real-checkpoint 검증은 로컬에서 불가능했다. 이 머신에 필요한 family checkpoint가 없어서 live checkpoint pass는 수행하지 않았고, 따라서 주장하지 않는다.
+- Florence-2, DiffusionGemma, LLaDA-2 real-checkpoint 검증은 로컬에서 불가능했다. 이 머신에 필요한 family checkpoint가 없어서 live checkpoint pass는 수행하지 않았고, 따라서 검증 완료로 보지 않는다.
 
 ## 7. 핵심 기술적 교훈
 

@@ -1,9 +1,8 @@
-# 기술 보고서: PR #2295 — Qwen3-Next chunked-prefill opt-out
+# 기술 보고서: PR #2295 - Qwen3-Next chunked-prefill opt-out
 
 **작성일**: 2026-10-14
-
 **상태**: 완료
-
+**언어**: Rust
 **위험도**: 중간
 
 ## 요약
@@ -28,7 +27,7 @@ Qwen3-Next가 이제 `supports_chunked_prefill() == false`를 명시한다. 이�
 
 ## 검증
 
-CUDA `mlxcel` 및 `mlxcel-surgery` library test graph가 성공적으로 빌드됐다. GPU lock 아래 focused `qwen3_next_loaded_model_chunking_contract_is_safe` test가 0.99초에 1/1 통과했다. Rust formatting과 diff check가 통과했으며 독립 implementation review에서 correctness 문제가 없었다.
+CUDA `mlxcel` 및 `mlxcel-surgery` library test graph가 빌드됐다. GPU lock 아래 focused `qwen3_next_loaded_model_chunking_contract_is_safe` test가 0.99초에 1/1 통과했다. Rust formatting과 diff check가 통과했으며 독립 implementation review에서 correctness 문제가 없었다.
 
 필수 repository contract가 모두 통과했으며 Python test 123개와 WebUI contract test 49개를 포함한다. 최초 timing-sensitive GPU guard sample은 native compile이 동시에 진행되는 동안 짧은 foreign process를 놓쳤지만, 코드 변경 없이 isolated guard retry와 broad contract rerun이 통과했다.
 

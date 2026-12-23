@@ -1,7 +1,9 @@
-# PR #3397: Inkling 2 Small on the real checkpoint
+# Technical Report: PR #3397 - Inkling 2 Small on the real checkpoint
 
 **Date**: 2026-11-24
 **Status**: Draft PR open (closes #3373). Narrow suites pass; validated on an M3 Ultra (512 GB) on `models/inkling-2-small` against mlx-vlm 466069f5
+**Languages**: Rust, Python
+**Risk Level**: Low
 
 ## Executive Summary
 

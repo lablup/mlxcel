@@ -1,4 +1,4 @@
-# PR #2706: Port Qwen-Image-2.1 generation and editing (qwen_image)
+# Technical Report: PR #2706 - Port Qwen-Image-2.1 generation and editing (qwen_image)
 
 **Date**: 2026-10-28
 **Status**: Complete on CUDA (GB10); Metal and ROCm not run

@@ -1,4 +1,4 @@
-# PR #2816: Fix batched decode losses found by the M1 Ultra acceptance
+# Technical Report: PR #2816 - Fix batched decode losses found by the M1 Ultra acceptance
 
 **Date**: 2026-11-01
 **Status**: Completed

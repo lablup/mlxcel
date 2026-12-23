@@ -1,8 +1,7 @@
-# PR #3606: Add RecurrentGemma RG-LRU and sliding attention to the XLA backend
+# Technical Report: PR #3606 - Add RecurrentGemma RG-LRU and sliding attention to the XLA backend
 
 **Date**: 2026-12-01
 **Status**: Open PR (closes #3356, a unit of epic #564). Pre-merge report, two commits on the branch, no merge commit yet
-**Reviewer**: -
 **Languages**: Rust, StableHLO
 **Risk Level**: Medium (new architecture on the OpenXLA path, plus a threading refactor that touches every existing SSM family; no change to the MLX backends)
 

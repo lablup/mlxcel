@@ -1,4 +1,4 @@
-# PR #4235 - Cheap exact verify rows for the Muse Glimmer drafter
+# Technical Report: PR #4235 - Cheap exact verify rows for the Muse Glimmer drafter
 
 **Date**: 2026-12-23
 **Status**: Complete (closes #4185, part of epic #4136)

@@ -1,11 +1,8 @@
 # Technical Report: PR #2196 - Lock the ROCm JIT Module Cache and the HIP Event Pool
 
 **Date**: 2026-10-07
-
 **Status**: Implemented and verified on the gfx1151 host (ROCm/HIP); code head `c8bf6cf3` on origin/main `84d3a7bc`, PR open, pending merge. Closes #2183 (part of #1801).
-
 **Languages**: C++ and HIP (ROCm overlay `jit_module.cpp`, `jit_module.h`, `event.hip`; bridge `mlx_cxx_bridge.cpp`/`.h`), Rust (`src/lib/mlxcel-core/src/lib.rs`, `rocm_faults.rs`, new `tests/rocm_jit_module_concurrency.rs`), Markdown (`patches-rocm/LOCAL_FIXES.md`)
-
 **Risk Level**: Low to medium. The change adds locks to two process-globals on the ROCm launch path and does not change any kernel, key or result. The cost is serialization: hiprtc compiles now run one at a time and block other threads' cache lookups while they run, and every `HipEvent` construction and destruction takes a mutex. That cost was not measured. Metal and CUDA code paths are untouched; the bridge fixture compiles to a throwing stub off ROCm.
 
 ## Executive Summary
@@ -70,7 +67,7 @@ A per-key `std::once_flag` or future would let compiles of different keys run in
 
 Upstream CUDA's `CudaEventPool` (`mlx/backend/cuda/event.cu` at the pin) avoids the same race differently: it caches events only on the thread that first used the pool, and every other thread creates and destroys a fresh event each time. The PR did not copy that, and this is the one place it departs from upstream:
 
-- In mlxcel's server, decode runs on worker threads (the batch scheduler and the per-model workers), not on the thread that first touched the pool. Under the first-thread rule, the hot path would create and destroy a `hipEvent_t` for every event, so pooling would effectively be off exactly where it matters.
+- In mlxcel's server, decode runs on worker threads (the batch scheduler and the per-model workers), not on the thread that first touched the pool. Under the first-thread rule, the hot path would create and destroy a `hipEvent_t` for every event, so pooling would be off where decode actually runs.
 - A `std::mutex` around `cache_for(...)` push and pop keeps pooling on every thread. The critical section is a map lookup and a vector push or pop. `hipEventCreateWithFlags` on a miss runs after the lock is released, so a slow driver call never holds other threads up.
 - With one evaluating thread, the lock is uncontended.
 
@@ -135,7 +132,7 @@ Both end with the fork-policy wording: "Applies to the fork; kept in mlxcelverse
 Each was found while working on or reviewing this PR and is pre-existing on main:
 
 - **#2197, the `rocm::device()` map.** `device()` does an unlocked `find`/`try_emplace` on a process-global `std::unordered_map<int, Device>`, read on every launch. Latent and multi-GPU only: every insert comes from stream creation under the `all_streams()` lock, and on one GPU the only key is inserted before any thread holds a stream. It becomes reachable once a stream is placed on GPU 1 (#486, #488). The issue also covers the event pool's map being a destructible static, so a `HipEvent` released during static teardown pushes into a destroyed map; leaking it as the JIT cache is leaked would fix that.
-- **#2198, rocBLAS handle init and stream rebind.** `Device::get_rocblas_handle()` sets its initialized flag before creating the handle, so a second thread can get a null handle; and every rocBLAS GEMM calls `set_rocblas_stream` on one shared handle unlocked, so thread B's rebind between thread A's rebind and A's GEMM puts A's GEMM on B's stream. Reachable on one GPU with two models served at once; the rebind race is open on every rocBLAS GEMM, not just the first.
+- **#2198, rocBLAS handle init and stream rebind.** `Device::get_rocblas_handle()` sets its initialized flag before creating the handle, so a second thread can get a null handle; and every rocBLAS GEMM calls `set_rocblas_stream` on one shared handle unlocked, so thread B's rebind between thread A's rebind and A's GEMM puts A's GEMM on B's stream. Reachable on one GPU with two models served at once; every rocBLAS GEMM is exposed to the rebind race, including calls after initialization.
 - **#2200, hipBLASLt shared state.** One 32 MB workspace per device is shared by every stream (two concurrent GEMMs needing workspace corrupt each other's output), `ensure_workspace` frees and reallocates it unlocked, the init path publishes `initialized` before the handle and workspace exist, and a failed cached-pipe matmul destroys and erases a `GemmPipe` another thread may still be passing to `hipblasLtMatmul`. hipBLASLt is the default route for bf16 and fp16 GEMMs, so this is reachable on one GPU.
 
 A smaller note from review: a moved-from `HipEvent` would return a null handle to the pool. Nothing moves one today.

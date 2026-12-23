@@ -1,7 +1,9 @@
-# PR #3242: Bind operator numeric contracts into production auxiliary artifacts
+# Technical Report: PR #3242 - Bind operator numeric contracts into production auxiliary artifacts
 
 **Date**: 2026-11-23
 **Status**: PR open (closes #3211; part of #932 and epic #566). Unit suites pass; real checkpoints verified on GB10 for six vision runtimes on CUDA and Gemma3n audio on `local-task`
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

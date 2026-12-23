@@ -1,11 +1,9 @@
 # 기술 보고서: PR #1571 - docs: correct stale "not a server knob" claim in turbo-kv-cache.md
 
 **작성일**: 2026-09-02
-**작성자**: AI Code Reviewer
-**리뷰어**: (지정 예정)
 **상태**: 완료
 **언어**: Markdown (문서 전용 변경)
-**위험도**: Low
+**위험도**: 낮음
 
 ---
 

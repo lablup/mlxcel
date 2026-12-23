@@ -1,7 +1,9 @@
-# PR #3508: Drain gracefully on SIGTERM and SIGINT
+# Technical Report: PR #3508 - Drain gracefully on SIGTERM and SIGINT
 
 **Date**: 2026-11-29
 **Status**: Merged as `42a391c6b` (closes #3483; part of epic #3488). 19 files, +1552 / -82. Validated on M1 Ultra before merge; Linux CUDA was not validated at merge time (see Section 4)
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

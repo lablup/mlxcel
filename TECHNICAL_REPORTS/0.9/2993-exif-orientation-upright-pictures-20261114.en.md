@@ -1,7 +1,9 @@
-# PR #2993: Turn pictures upright by their EXIF orientation
+# Technical Report: PR #2993 - Turn pictures upright by their EXIF orientation
 
 **Date**: 2026-11-14
 **Status**: Completed (PR open at report time; closes #2992)
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

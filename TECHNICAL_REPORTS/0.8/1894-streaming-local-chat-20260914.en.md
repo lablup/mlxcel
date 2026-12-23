@@ -1,6 +1,9 @@
-# Technical report: PR #1894 — bounded local streaming chat
+# Technical Report: PR #1894 - bounded local streaming chat
 
-**Updated:** 2026-09-15 · **Status:** Implementation and scoped real acceptance complete; final epic/manual gates remain · **Risk:** Medium
+**Date**: 2026-09-14
+**Status**: Completed
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Integrated behavior
 

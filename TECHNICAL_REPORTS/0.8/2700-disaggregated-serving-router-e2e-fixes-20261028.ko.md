@@ -1,6 +1,6 @@
-# PR #2700: disaggregated serving과 router e2e suite 통과시키기
+# 기술 보고서: PR #2700 - disaggregated serving과 router e2e suite 통과시키기
 
-**날짜**: 2026-10-28
+**작성일**: 2026-10-28
 **상태**: 검증 완료, PR은 draft로 열려 있음 (merge 전에 PR branch에서 작성한 보고서)
 **언어**: Rust, Markdown
 **위험도**: 중간 (모든 cluster transport가 쓰는 connection pool과 decode node의 stop token 집합을 건드림, wire와 설정 변경은 없음)

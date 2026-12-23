@@ -1,13 +1,8 @@
-# PR #3952: Run the ACE-Music looped language model
+# Technical Report: PR #3952 - Run the ACE-Music looped language model
 
 **Date**: 2026-12-14
-
-**Reviewer**: -
-
 **Status**: Completed (Closes #3938; the model runs as a plain text model, and music generation needs #3939 and #3942)
-
 **Languages**: Rust, Python (fixture generator and CI checks)
-
 **Risk Level**: Medium (the Qwen 3.5 visit walker that SenseNova-Loop uses was generalized, and the config reader behind all memory estimates changed; SenseNova-Loop was checked by its unedited unit tests, not on a real checkpoint)
 
 ## Executive Summary

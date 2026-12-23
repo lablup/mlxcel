@@ -1,12 +1,9 @@
 # 기술 보고서: PR #1517 - shared-audio-fft
 
 **작성일**: 2026-08-30
-
 **상태**: Benchmark 및 real-hardware validation 한계가 있는 구현 완료
-
 **언어**: Rust
-
-**위험도**: Medium
+**위험도**: 중간
 
 ## 요약
 

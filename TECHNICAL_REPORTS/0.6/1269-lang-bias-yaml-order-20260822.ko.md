@@ -1,5 +1,10 @@
 # 기술 보고서: PR #1269 - YAML bias 블록에서 결정적인 언어 우선순위
 
+**작성일**: 2026-08-22
+**상태**: 완료
+**언어**: Rust
+**위험도**: 낮음
+
 ## 요약
 
 `LangBiasSet.ordered`는 "pairs in priority order (index 0 = highest priority)"로 문서화돼 있고, 소비자 `to_token_bias`는 공유 토큰을 first-language-wins로 해소한다. 그런데 YAML 설정 경로가 그 순서를 `HashMap` 순회로 만들고 있었다. 즉 우선순위를 `RandomState`가 정했다. Han 문자는 `ja`, `zh`, `ko`가 공유하므로, CJK 언어를 둘 이상 적은 `--lang-bias-config` 파일은 공유 토큰마다 실행할 때마다 다른 바이어스를 배정했다. 조용히.

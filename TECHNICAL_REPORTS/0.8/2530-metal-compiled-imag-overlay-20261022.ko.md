@@ -1,7 +1,9 @@
-# PR #2530: fused imag()를 0으로 만들던 Metal compiled.cpp overlay 제거
+# 기술 보고서: PR #2530 - fused imag()를 0으로 만들던 Metal compiled.cpp overlay 제거
 
-**Date**: 2026-10-22
-**Status**: Completed (PR open, #2333 close 예정)
+**작성일**: 2026-10-22
+**상태**: Completed (PR open, #2333 close 예정)
+**언어**: Rust, C++
+**위험도**: 낮음
 
 ## 요약
 

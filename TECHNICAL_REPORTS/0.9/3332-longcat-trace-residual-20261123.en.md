@@ -1,7 +1,8 @@
-# PR #3332: Trace the LongCat-Flash residual to mlx-lm's kv_b_proj requantization
+# Technical Report: PR #3332 - Trace the LongCat-Flash residual to mlx-lm's kv_b_proj requantization
 
 **Date**: 2026-11-23
 **Status**: Draft PR (closes #3318). Documentation and a script docstring only; real-checkpoint arms recorded below.
+**Languages**: Python
 **Risk Level**: Low (no runtime code changes)
 
 ## Executive Summary

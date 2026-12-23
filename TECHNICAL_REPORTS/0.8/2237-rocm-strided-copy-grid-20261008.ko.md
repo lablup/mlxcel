@@ -1,11 +1,8 @@
 # 기술 보고서: PR #2237 - ROCm에서 2^32개 이상 원소의 strided 복사
 
-**날짜**: 2026-10-08
-
+**작성일**: 2026-10-08
 **상태**: gfx1151 호스트(ROCm/HIP)에서 구현 및 검증 완료. 코드 head `e5f4419c`, main `2aa5211f` 기준, PR 열림, 머지 대기. #2184 종료.
-
 **언어**: C++/HIP(ROCm 오버레이 `copy/*.hip`, `copy/copy.hpp`), Rust(신규 `tests/rocm_strided_copy_grid.rs`), Markdown(`patches-rocm/LOCAL_FIXES.md`)
-
 **위험도**: 낮음. 256스레드 블록 65535개(16.7M 원소) 아래에서는 각 복사 커널 인스턴스가 기존의 원소당 스레드 하나 본문 그대로이고, 4M 원소 전치는 main과 잡음 범위 안에서 같았다. 동작이 바뀌는 곳은 상한을 넘어 루프를 도는 복사와, 목적지 전체 대신 복사 영역으로 launch 크기를 정하게 된 dynamic 복사다. `copy_contiguous`는 `INT32_MAX` 위에서 인덱스 폭이 바뀐다. 일반 복사 커널 4개의 인스턴스 수는 두 배가 된다. Metal과 CUDA 코드 경로는 건드리지 않는다.
 
 ## 요약

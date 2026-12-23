@@ -1,7 +1,9 @@
-# PR #2449: Close NVFP4 global-scale load gaps in QKV, VLM and DeepSeek
+# Technical Report: PR #2449 - Close NVFP4 global-scale load gaps in QKV, VLM and DeepSeek
 
 **Date**: 2026-10-19
 **Status**: Implemented and verified on CUDA (GB10) with real checkpoints; PR open. The items under "Not addressed" remain open
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Summary
 
@@ -49,7 +51,7 @@ GB10, CUDA, every GPU run under `gpu-lock`.
 
 Both are pre-existing.
 
-- The Kimi K3 VLM loader bypasses `finish_vlm_weights_common`, so a flagged export is refused cleanly at `SwitchLinear`.
+- The Kimi K3 VLM loader bypasses `finish_vlm_weights_common`, so a flagged export is refused with an error at `SwitchLinear`.
 - A dense `.global_scale` is not shape-validated, which is the same as `o_proj` and MLP on main.
 
 The issue also lists the O(planes x keys) sidecar scan cost as out of scope.

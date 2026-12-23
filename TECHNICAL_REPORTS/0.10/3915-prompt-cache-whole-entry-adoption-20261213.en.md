@@ -1,7 +1,6 @@
-# PR #3915: Adopt non-16-aligned whole prompt-cache entries, guard the paged multimodal floor, and log the chat-after-MTP-burst reuse gap
+# Technical Report: PR #3915 - Adopt non-16-aligned whole prompt-cache entries, guard the paged multimodal floor, and log the chat-after-MTP-burst reuse gap
 
 **Date**: 2026-12-13
-**Reviewer**: -
 **Status**: Needs Follow-up (open draft at the time of writing; closes #3909)
 **Languages**: Rust
 **Risk Level**: Medium (changes the match length the store reports for every APC lookup that extends a non-aligned whole entry, and therefore where a dense-KV hit splits a text prompt)

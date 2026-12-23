@@ -1,4 +1,4 @@
-# PR #2787: Fast-fail silent pipeline stages and sanitize stage logs
+# Technical Report: PR #2787 - Fast-fail silent pipeline stages and sanitize stage logs
 
 **Date**: 2026-10-31 (written before merge; the PR is open as a draft)
 **Status**: Implementation complete at 487634ea on top of main 9f06fef2. The local gate in the PR body passed on GB10 (spark-102). At the time of writing a second local gate was running in the worktree, and the hosted `2-host logical` job had failed once at 487634ea on a timing bound in one of the new tests (see 4.3); `CPU-only link` and `WebUI installed artifact` were pending
@@ -150,7 +150,7 @@ The manual `--pp-auto 2` check with `kill -STOP` on a stage was not run; the pro
 - **Attribution.** A `RunEntry` timeout names the entry stage until the first probe names the silent one, and a probe names only the first stage in order that fails. Per-stage attribution is out of scope.
 - **Hosted CI timing bound.** See 4.3.
 - **The `teardown-ack` budget is process-wide.** Several coordinators in one process share the 5-per-minute window; the rollover summary still reports the suppressed count.
-- **The gate opens on any `exchange` error,** including a send failure, not only an elapsed timeout. This matches the intent but the docs phrase it as "reaches the stage timeout".
+- **The gate opens on any `exchange` error,** whether from a timeout or a send failure. This matches the intent but the docs phrase it as "reaches the stage timeout".
 
 ## 6. Learning Points
 

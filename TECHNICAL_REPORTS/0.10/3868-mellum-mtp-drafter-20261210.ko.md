@@ -1,10 +1,9 @@
-# PR #3868: Mellum 내장 MTP head를 speculative drafter로 실행
+# 기술 보고서: PR #3868 - Mellum 내장 MTP head를 speculative drafter로 실행
 
 **작성일**: 2026-12-10
-**리뷰어**: -
 **상태**: 후속 조치 필요 (작성 시점에는 open draft, #3263을 닫음)
 **언어**: Rust
-**위험도**: Medium (새 speculative 경로. 타깃 로더 변경은 `mtp.*` 텐서를 버리는 것에 한정)
+**위험도**: 중간 (새 speculative 경로. 타깃 로더 변경은 `mtp.*` 텐서를 버리는 것에 한정)
 
 ## 요약
 

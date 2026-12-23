@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-11
 **Author**: mlxcel maintainers
-**Reviewer**: implementation review cycle (implementation review, security and performance review)
 **Status**: Completed
 **Languages**: Rust
 **Risk Level**: Low-Medium (touches the CLI prompt layout, server startup state and three chat routes; real-run parity verified)

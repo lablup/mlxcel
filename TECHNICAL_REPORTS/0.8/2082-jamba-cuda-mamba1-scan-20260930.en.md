@@ -1,11 +1,8 @@
 # Technical Report: PR #2082 - Fuse the Jamba Mamba scan on CUDA, bit-exact to the graph
 
 **Date**: 2026-09-30
-
 **Status**: Implemented and validated on GB10; pending merge.
-
 **Languages**: C++ (mlxcel-core bridge, CUDA JIT source), Rust, Markdown
-
 **Risk Level**: Low to medium. Jamba on CUDA switches from the per-step graph scan to a custom kernel. The kernel is bit-identical to the graph scan for uniform-dtype inputs and falls back to the graph scan otherwise. Metal behavior is unchanged; Mamba and Falcon-Mamba on CUDA are unchanged.
 
 ## Executive Summary

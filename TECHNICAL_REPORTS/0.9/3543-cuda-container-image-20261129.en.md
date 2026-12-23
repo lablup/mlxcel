@@ -1,7 +1,8 @@
-# PR #3543: Add CUDA container image for mlxcel and mlxcel-server
+# Technical Report: PR #3543 - Add CUDA container image for mlxcel and mlxcel-server
 
 **Date**: 2026-11-29
 **Status**: Merged (closes #3484), squash commit `66c13292`. Part of epic #3488. GPU runs were done on a GB10 (arm64) only; the amd64 image was built but never run
+**Languages**: Rust, C++, Shell
 **Risk Level**: Medium (new build and distribution surface with license obligations; no change to the Rust code)
 
 ## Executive Summary

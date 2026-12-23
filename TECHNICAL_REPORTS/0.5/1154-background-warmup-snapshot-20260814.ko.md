@@ -1,6 +1,6 @@
 # 기술 보고서: PR #1154 - feat(server): warm the next turn's history prefix in the background
 
-**날짜**: 2026-08-14
+**작성일**: 2026-08-14
 **작성자**: Jeongkyu Shin
 **상태**: 완료
 **언어**: Rust

@@ -1,10 +1,9 @@
-# PR #3601: Prism Hadamard Qwen3.5(prism_hadamard_qwen35) 지원 추가
+# 기술 보고서: PR #3601 - Prism Hadamard Qwen3.5(prism_hadamard_qwen35) 지원 추가
 
 **작성일**: 2026-12-01
 **상태**: PR 열림(draft), 아직 병합되지 않음. 실제 2B 체크포인트로 검증했으나 27B 팩과 실제 text-only 팩은 검증하지 못함.
-**리뷰어**: -
 **언어**: Rust
-**위험도**: Medium
+**위험도**: 중간
 
 ## 요약
 

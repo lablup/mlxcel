@@ -1,4 +1,4 @@
-# PR #2628: Native batched decode for Gemma 3n
+# Technical Report: PR #2628 - Native batched decode for Gemma 3n
 
 **Date**: 2026-10-27
 **Status**: Completed; known baseline vision-test failures documented
@@ -39,7 +39,7 @@ The trade-off is that attention still contains a per-row portion. This is delibe
 
 ### 3.2 Treat KV sharing as read-only ownership mapping
 
-Later Gemma 3n layers do not own caches. The batched path uses `layer_idx_to_cache_idx` for every row, reads the owner's live K/V tensors, and applies the owner's logical offset to RoPE without calling cache update. Centralizing this in one helper prevents each shared layer from reimplementing the row loop and, critically, avoids appending the same token more than once to an owner cache.
+Later Gemma 3n layers do not own caches. The batched path uses `layer_idx_to_cache_idx` for every row, reads the owner's live K/V tensors, and applies the owner's logical offset to RoPE without calling cache update. Centralizing this in one helper prevents each shared layer from reimplementing the row loop and avoids appending the same token more than once to an owner cache.
 
 ### 3.3 Preserve B=1 through routing, not approximate parity
 
@@ -70,7 +70,7 @@ The native regression runs three rows with distinct prompt lengths below, at, an
 - E2B and E4B greedy output and complete B=1 trace files are byte-identical to main `1cb18ccc`; candidate source is `f01241ba`, and both builds use MLX `7ca40033`.
 - B=4 versus B=1 traces: E2B 2/256 top-1 disagreements, 0/147 decided; E4B 4/256 top-1 disagreements, 0/150 decided. Every disagreement has reference gap at most 0.125. The batched graph is not bit-identical; maximum reference-token logit deltas are 6.25 and 10.9375.
 - Both checkpoint startup logs report `decode path: native batched forward`.
-- E2B C=1/2/4 aggregate tok/s: main 87.6/124.3/128.6, native 88.3/146.0/221.5. E4B: main 68.5/97.9/100.2, native 68.4/110.8/162.8. C=1 is effectively unchanged in this single-run sample (+0.8%/-0.15%).
+- E2B C=1/2/4 aggregate tok/s: main 87.6/124.3/128.6, native 88.3/146.0/221.5. E4B: main 68.5/97.9/100.2, native 68.4/110.8/162.8. C=1 is nearly unchanged in this single-run sample (+0.8%/-0.15%).
 
 See [the benchmark record](../../docs/benchmark_results/versions/v0.8.0.md#gemma3n-native-batched-decode-2026-10-27) for conditions, perplexity differences, failure classification and measurement limits. CUDA/ROCm performance was not measured; optional server metrics were unavailable.
 

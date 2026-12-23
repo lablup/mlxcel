@@ -1,7 +1,9 @@
-# PR #2474: Pinned 메모리 스테이징과 eager 가중치 로드
+# 기술 보고서: PR #2474 - Pinned 메모리 스테이징과 eager 가중치 로드
 
 **작성일**: 2026-10-20
 **상태**: 완료 (PR 열림 상태, 미검증 항목은 5절 참고)
+**언어**: Rust, C++, Shell
+**위험도**: 낮음
 
 ## 요약
 
@@ -28,7 +30,7 @@ MLX `Load` 배열은 lazy다. `load_safetensors`는 평가되지 않은 배열�
 | 테스트 | `weight_materialize_tests.rs`(355줄), `ttft_profile_tests.rs` |
 | 문서 | 벤치마크 기록, `docs/environment-variables.md`, `CHANGELOG.md`, overlay README |
 
-18개 파일, +1582/-7. 커밋: `e56456258`(feat), `054792a5b`(벤치마크 기록), `4a23cfbfd`(weak reference), `8b5179819`(chunking 테스트와 오류 호출명 표기).
+18개 파일(+1582/-7)을 변경했다. 커밋: `e56456258`(feat), `054792a5b`(벤치마크 기록), `4a23cfbfd`(weak reference), `8b5179819`(chunking 테스트와 오류 호출명 표기).
 
 ## 3. 기술적 선택과 그 이유
 
@@ -95,7 +97,7 @@ OLMoE-1B-7B(raw bf16, expert 텐서 3,072개 전부를 loader가 재적층): pea
 
 `gfx1151`에서 PR을 검증하는 과정에서 ROCm 전용 격차 2건을 확인하고 함께 해결했다.
 1. **ROCm overlay의 `mlx/io/safetensors.cpp`가 기본 `Load` stream 선택 시 `cu::is_available()`만 검사.** ROCm에서는 `load_safetensors`가 `Device::cpu`(`Load::eval_cpu`)로 빠져 `Load::eval_gpu`를 우회하고, loader가 `Load` 배열로부터 파생 텐서를 만들 때 CPU→GPU stream 간 fence가 발생했다. `cu::is_available() || rocm::is_available()`로 수정해 `Load`를 `Device::gpu`에 스케줄한다.
-2. **`mlx/backend/rocm/load.cpp`의 텐서별 `hipHostMalloc` + `hipLaunchHostFunc(hipHostFree)`.** eager `eval_all` 아래에서는 텐서마다 페이지 pinning이 반복되면서 `gfx1151` 기준 2 GiB당 413 ms의 KFD 페이지 pinning 비용이 발생했고(16 × 128 MiB = 2 GiB 단독 HIP 벤치마크: 총 617.22 ms — `hipHostMalloc` 297.26 ms, `pread` 156.37 ms, `hipMemcpyAsync` 47.67 ms, `hipHostFree` 115.91 ms — 대 4 × 64 MiB `StagingPool` 재사용 시 **162.98 ms**, **3.79배 단축**), 배치 완료 전까지 디바이스 가중치와 중복되는 pinned 스테이징 버퍼가 메모리에 남았다. `mlx/backend/rocm/load.cpp`와 `load_staging.h`도 CUDA와 동일하게 4 × 64 MiB pinned `StagingPool`(`hipHostMallocPortable` + `hipEventDisableTiming`)과 `LoadTransferStats` 카운터를 사용하며, `MLXCEL_ROCM_PINNED_LOAD=0`(또는 `MLXCEL_CUDA_PINNED_LOAD=0`)으로 pageable fallback을 선택할 수 있다.
+2. **`mlx/backend/rocm/load.cpp`의 텐서별 `hipHostMalloc` + `hipLaunchHostFunc(hipHostFree)`.** eager `eval_all` 아래에서는 텐서마다 페이지 pinning이 반복되면서 `gfx1151` 기준 2 GiB당 413 ms의 KFD 페이지 pinning 비용이 발생했고(16 × 128 MiB = 2 GiB 단독 HIP 벤치마크: 총 617.22 ms(`hipHostMalloc` 297.26 ms, `pread` 156.37 ms, `hipMemcpyAsync` 47.67 ms, `hipHostFree` 115.91 ms) 대 4 × 64 MiB `StagingPool` 재사용 시 **162.98 ms**, **3.79배 단축**), 배치 완료 전까지 디바이스 가중치와 중복되는 pinned 스테이징 버퍼가 메모리에 남았다. `mlx/backend/rocm/load.cpp`와 `load_staging.h`도 CUDA와 동일하게 4 × 64 MiB pinned `StagingPool`(`hipHostMallocPortable` + `hipEventDisableTiming`)과 `LoadTransferStats` 카운터를 사용하며, `MLXCEL_ROCM_PINNED_LOAD=0`(또는 `MLXCEL_CUDA_PINNED_LOAD=0`)으로 pageable fallback을 선택할 수 있다.
 
 `gfx1151` 종단간 warm-cache 측정 결과 (`--no-chat-template -p "The capital of France is" -n 16 --temp 0 --seed 0 --profile`, 프롬프트 5토큰):
 

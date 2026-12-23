@@ -1,8 +1,7 @@
-# 기술 리포트: PR #1828 - fix: share auto parallel context budget
+# 기술 보고서: PR #1828 - fix: share auto parallel context budget
 
-**날짜**: 2026-09-12
+**작성일**: 2026-09-12
 **작성자**: mlxcel maintainers
-**리뷰어**: 구현 리뷰 사이클(구현 리뷰, 보안·성능 리뷰)
 **상태**: 완료(이슈가 지정한 정확한 QAT 체크포인트가 없어 같은 계열의 로컬 체크포인트를 사용함)
 **언어**: Rust, JSON, Markdown
 **위험도**: 중상(스케줄러 admission 및 decode 제한 변경; 추론 산술은 바뀌지 않음)

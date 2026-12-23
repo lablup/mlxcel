@@ -1,11 +1,8 @@
 # Technical Report: PR #2057 - Committed mxfp4 Regression Tests and a Native-Route Load Log on ROCm
 
 **Date**: 2026-09-30
-
 **Status**: Implemented and validated on the gfx1151 host; pending merge.
-
 **Languages**: Rust (tests, loader helper), Markdown
-
 **Risk Level**: Low (no kernel, overlay or build change; one new integration test gated on `feature = "rocm"`, one load-time helper that adds a stderr line on ROCm only, and a doc update. The loader call sites are shared with Metal and CUDA, which were not run)
 
 ## Executive Summary

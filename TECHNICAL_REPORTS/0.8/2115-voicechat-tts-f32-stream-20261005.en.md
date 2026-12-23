@@ -1,11 +1,8 @@
 # Technical Report: PR #2115 - Keep the VoiceChat TTS backbone stream f32 on CUDA (issue #2109)
 
 **Date**: 2026-10-05
-
 **Status**: Implemented and validated on GB10 (`--features cuda`) with synthetic weights; pending merge.
-
 **Languages**: Rust (Nemotron VoiceChat EAR-TTS loader, Gemma 3 backbone, tests)
-
 **Risk Level**: Low (exact widenings only; no real checkpoint available for validation)
 
 ## Executive Summary

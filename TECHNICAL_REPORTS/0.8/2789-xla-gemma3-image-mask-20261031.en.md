@@ -1,4 +1,4 @@
-# PR #2789: Use the transformers Gemma 3 image mask on the OpenXLA path
+# Technical Report: PR #2789 - Use the transformers Gemma 3 image mask on the OpenXLA path
 
 **Date**: 2026-10-31 (generated before merge; the PR was an open draft at the time)
 **Status**: In review

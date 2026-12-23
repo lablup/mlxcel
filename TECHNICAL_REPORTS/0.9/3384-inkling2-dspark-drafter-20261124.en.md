@@ -1,7 +1,9 @@
-# PR #3384: Inkling 2 bundled DSpark drafter
+# Technical Report: PR #3384 - Inkling 2 bundled DSpark drafter
 
 **Date**: 2026-11-24
 **Status**: Draft PR open (closes #3374). Narrow suites pass; validated on an M3 Ultra (512 GB) on `models/inkling-2-mini` against mlx-vlm 466069f5. Inkling 2 Small is deferred.
+**Languages**: Rust, Python
+**Risk Level**: Low
 
 ## Executive Summary
 

@@ -1,9 +1,9 @@
-# PR #3786: Qualify the Qwen4-35B-A3B embedded MTP head as a drafter
+# Technical Report: PR #3786 - Qualify the Qwen4-35B-A3B embedded MTP head as a drafter
 
 **Date**: 2026-12-04
 **Status**: Open draft (closes #3769)
-**Language**: Rust (config guards, new test modules), Markdown (docs)
-**Risk**: Low. No decode path changed. Two new config refusals fire only on a head configuration that no released checkpoint uses. The MTP gate behavior for the family is pinned by a test, not changed.
+**Languages**: Rust (config guards, new test modules), Markdown (docs)
+**Risk Level**: Low. No decode path changed. Two new config refusals fire only on a head configuration that no released checkpoint uses. The MTP gate behavior for the family is pinned by a test, not changed.
 
 ## Summary
 

@@ -1,11 +1,8 @@
 # Technical Report: PR #2098 - HIP ports of the fused MoE decode kernels
 
 **Date**: 2026-10-05
-
 **Status**: Implemented and measured on the gfx1151 host; head `eade24a1` on origin/main `57d8ed29`, PR open, pending merge.
-
 **Languages**: C++ (HIP kernel sources through `fast::hip_kernel`, port tables, predicates), Rust (backend gates in `switch_layers.rs` and `nemotron_h.rs`, FFI, parity tests), Bash (idle-GPU guard), Python (guard unit test), Markdown, TSV/CSV (logit traces, bench rows)
-
 **Risk Level**: Medium (ROCm single-token MoE decode now runs new GPU kernels by default on every SwitchGLU family, and Nemotron-H on ROCm changes path. Metal is untouched; on CUDA the only behavior change is that `MLXCEL_FUSED_MOE_RELU2` declines instead of panicking. Wave64 parts are untested)
 
 ## Executive Summary

@@ -1,4 +1,4 @@
-# PR #2649: Stop disclosing internal DNS in media URL errors
+# Technical Report: PR #2649 - Stop disclosing internal DNS in media URL errors
 
 **Date**: 2026-10-27
 **Status**: Completed

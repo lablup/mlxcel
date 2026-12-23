@@ -1,7 +1,9 @@
-# PR #3381: Inkling 2 CLI 보완 (reasoning effort, 배너 개수, 4-bit trace)
+# 기술 보고서: PR #3381 - Inkling 2 CLI 보완 (reasoning effort, 배너 개수, 4-bit trace)
 
-**날짜**: 2026-11-24
+**작성일**: 2026-11-24
 **상태**: Draft PR 공개 (#3378 종료). 범위를 좁힌 테스트 통과, M3 Ultra (512 GB)에서 Inkling 2 Mini 체크포인트 두 개로 검증
+**언어**: Rust, Python
+**위험도**: 낮음
 
 ## 요약
 

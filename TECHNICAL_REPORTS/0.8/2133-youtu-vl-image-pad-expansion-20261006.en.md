@@ -2,7 +2,6 @@
 
 **Date**: 2026-10-06
 **Author**: mlxcel maintainers
-**Reviewer**: implementation review cycle
 **Status**: Completed (validated on the real checkpoint on CUDA through the CLI and mlxcel-server)
 **Languages**: Rust
 **Risk Level**: Low (one family's prompt preparation; the new mismatch check turns a silent truncation into a request error)

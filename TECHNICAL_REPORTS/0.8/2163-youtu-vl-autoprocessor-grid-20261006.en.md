@@ -1,8 +1,9 @@
-# PR #2163: Youtu-VL patch grid matches AutoProcessor
+# Technical Report: PR #2163 - Youtu-VL patch grid matches AutoProcessor
 
 **Date**: 2026-10-06
 **Status**: Implemented and verified on CUDA (GB10). Metal memory at the cap is unverified.
-**Risk**: Medium. Large images now produce up to 9x more vision tokens than the old 4096-patch cap allowed.
+**Languages**: Rust, Python
+**Risk Level**: Medium. Large images now produce up to 9x more vision tokens than the old 4096-patch cap allowed.
 
 ## Summary
 

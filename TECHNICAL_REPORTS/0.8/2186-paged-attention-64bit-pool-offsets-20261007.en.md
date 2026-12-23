@@ -1,11 +1,8 @@
 # Technical Report: PR #2186 - Use 64-Bit Pool Offsets in the Fused Paged-Attention Kernels
 
 **Date**: 2026-10-07
-
 **Status**: Implemented and verified on the gfx1151 host (ROCm/HIP); head `c3fef346` (up to date with origin/main `9c0ae2e9`), PR open, pending merge. Closes #2153.
-
 **Languages**: C++ (embedded Metal, CUDA and HIP kernel sources in `turbo/paged_attention*.cpp` and `paged_attention_hip.h`, the merge launcher), Rust (mlxcel-core `paged_v2/plan.rs`, new `cache/paged_pool_offset_tests.rs`, `plan_tests.rs`), Markdown (`docs/environment-variables.md`)
-
 **Risk Level**: Low. Each kernel body changes one declaration: the pool base becomes 64-bit with the row widened before the multiply. Template args, grid shape, JIT names and dtype keys are unchanged. The two new refusals (merge launcher and plan validation) apply only to sizes far above anything the partial workspace reaches in practice, and both send the batch to the existing gather path.
 
 ## Executive Summary

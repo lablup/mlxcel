@@ -1,4 +1,4 @@
-# PR #3866: SenseNova-Loop-9B (sensenova_loop) 지원 추가
+# 기술 보고서: PR #3866 - SenseNova-Loop-9B (sensenova_loop) 지원 추가
 
 **작성일**: 2026-12-10
 **상태**: 작성 시점에 열린 draft (#3217 종료 예정). 양자화 arm, 실제 left-padded 배치, 비디오는 미검증

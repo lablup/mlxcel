@@ -2,6 +2,7 @@
 
 **Date**: 2026-11-20
 **Status**: Completed
+**Languages**: Rust
 **Risk Level**: Medium (two hybrid families gain an opt-in int8 latent; a bf16 dtype promotion bug was found and fixed during measurement)
 
 ## Executive Summary

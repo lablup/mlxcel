@@ -1,9 +1,9 @@
-# PR #3793: Share DSA top-k selections across GLM-5.2 IndexShare layers
+# Technical Report: PR #3793 - Share DSA top-k selections across GLM-5.2 IndexShare layers
 
 **Date**: 2026-12-05
 **Status**: Open, pre-merge report (head `739ba2893`, part of #2964)
-**Language**: Rust (`deepseek_v32` MLA attention, latent window, verify block, batched decode, `glm_moe_dsa` config and loader, pipeline stage loader, KV sizing), Python (fixture generator, binary-asset budget), Markdown (docs)
-**Risk**: Medium. A wrong schedule or a selection handed to the wrong layer would load and run without error and only change the logits, so the schedule is checked against the reference derivation and the forward against mlx-lm logits on a tiny fixture. No real GLM-5.2 checkpoint has been run. DeepSeek-V3.2 and Hy4 configs are unaffected (`indexer_types` is never read from their `config.json`). GLM-5 is affected by one change outside IndexShare: its stop ids now come from `config.json`.
+**Languages**: Rust (`deepseek_v32` MLA attention, latent window, verify block, batched decode, `glm_moe_dsa` config and loader, pipeline stage loader, KV sizing), Python (fixture generator, binary-asset budget), Markdown (docs)
+**Risk Level**: Medium. A wrong schedule or a selection handed to the wrong layer would load and run without error and only change the logits, so the schedule is checked against the reference derivation and the forward against mlx-lm logits on a tiny fixture. No real GLM-5.2 checkpoint has been run. DeepSeek-V3.2 and Hy4 configs are unaffected (`indexer_types` is never read from their `config.json`). GLM-5 is affected by one change outside IndexShare: its stop ids now come from `config.json`.
 
 ## Summary
 

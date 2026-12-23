@@ -1,4 +1,4 @@
-# PR #2721: Tighten tensor decode limits to the model shape
+# Technical Report: PR #2721 - Tighten tensor decode limits to the model shape
 
 **Date**: 2026-10-28 (written before merge; the PR is open as a draft)
 **Status**: Implementation complete at aaa4daa7. The implementation review found one HIGH item (a stale test expectation), fixed in a91c64a8; the security and performance review found no CRITICAL, HIGH or MEDIUM issues. The local gate passed on GB10 (spark-102) at aaa4daa7. main was merged in at 2f137091 (bringing #2719 and #2720); the pre-merge gate on the merged tree and hosted CI were still running at the time of writing
@@ -68,7 +68,7 @@ The only production caller of `deserialize_tensor` was the pipeline activation p
 | Tests added | 21 `#[test]`/`#[tokio::test]` functions in 7 files, including the new `tensor_serialize_limits_tests.rs` and `gemma4_stage_width_tests.rs`; 3 existing tests adjusted (`test_header_num_elements_empty_shape_is_zero` renamed to `..._is_one`, `forward_rejects_logits_with_wrong_vocab_dimension`, and the `validate_logits_shape` case list) |
 | Commits | 27ac0f02 (the six items), a91c64a8 (logits test expectation), aaa4daa7 (precomputed peer limits, docs, `validate_logits_shape` case), 2f137091 (merge of main) |
 
-The merge of main (2f137091) brings in #2719 and #2720. #2720 rewrote the failure paths of `RemoteStageService::handle_activation`; git merged `remote_service.rs` cleanly, and the only conflict was in `remote_service_tests.rs`, where both PRs appended tests at the end of the file. The resolution keeps #2716's two limit tests and #2720's two error-routing tests. Section 5 covers how the two changes interact.
+The merge of main (2f137091) brings in #2719 and #2720. #2720 rewrote the failure paths of `RemoteStageService::handle_activation`; git merged `remote_service.rs` without conflicts, and the only conflict was in `remote_service_tests.rs`, where both PRs appended tests at the end of the file. The resolution keeps #2716's two limit tests and #2720's two error-routing tests. Section 5 covers how the two changes interact.
 
 ## 3. Technical Decisions
 

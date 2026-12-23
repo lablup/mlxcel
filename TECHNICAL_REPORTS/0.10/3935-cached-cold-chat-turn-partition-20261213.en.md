@@ -1,7 +1,6 @@
-# PR #3935: Explain the cached versus cold chat turn 2 difference
+# Technical Report: PR #3935 - Explain the cached versus cold chat turn 2 difference
 
 **Date**: 2026-12-13
-**Reviewer**: -
 **Status**: Needs Follow-up (open at the time of writing; closes #3930; the issue's original prompt was not reproduced)
 **Languages**: Rust, Markdown
 **Risk Level**: Low (no behavior change: one debug log line, two tests, test helper visibility, and a documentation paragraph)

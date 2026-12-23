@@ -1,7 +1,9 @@
-# PR #3573: Take mlx_test_guard in every batched-decode harness test
+# Technical Report: PR #3573 - Take mlx_test_guard in every batched-decode harness test
 
 **Date**: 2026-11-30
 **Status**: PR open (closes #3567). Criteria 1 and 2 met; criterion 3 moved to #3574
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

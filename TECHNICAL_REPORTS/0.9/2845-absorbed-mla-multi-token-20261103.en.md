@@ -94,7 +94,7 @@ Seven model files carried the same `l == 1` gate, and the correct crossover depe
 | Keep `l == 1` and add model-specific exceptions | Minimal diff | Seven divergent policies; no principled boundary |
 | Copy the upstream inequality into each model | No cross-crate dependency | Duplicate formula, easy to fix in one place only |
 | Empirical per-model thresholds | Could fit measured hardware | Not portable across geometry or hardware |
-| **Chosen: one helper in `mla/mod.rs`** | Single source of truth; testable in isolation; mirrors upstream | Every family depends on core MLA module |
+| **Chosen: one helper in `mla/mod.rs`** | One shared policy; testable in isolation; mirrors upstream | Every family depends on core MLA module |
 
 **Rationale:**
 The inequality is a closed-form FLOP comparison, not a hardware heuristic. Upstream already landed it in Blaizzy/mlx-vlm#2150 (with the mlx-lm counterpart ml-explore/mlx-lm#1817), so matching the upstream form keeps the port aligned. The helper's doc comment carries the formula, the asymptotic bounds for both shipped geometries, the cold-cache reduction, and the `Used by:` list required by the shared-function rule.
@@ -298,7 +298,7 @@ The trace comparison was run against a control binary with its MLA rope score sc
 
 ### Related PRs/Issues
 
-- Issue #2408: `perf: Use absorbed MLA attention for multi-token steps below crossover` — the issue this PR closes.
+- Issue #2408: `perf: Use absorbed MLA attention for multi-token steps below crossover` (the issue this PR closes).
 - PR #907: introduced matrix-absorbed MLA decode over a compressed-latent cache, including the `stats` counters.
 - Issue #899: a fused decode path that never activated; the motivation for path counters.
 - Issue #898: `paged_attention_merge_states`, used by Stage 2 split-KV.
@@ -408,6 +408,6 @@ The MTP speculative-decode benchmark is explicitly inconclusive: the first after
 
 ### D. References
 
-- `docs/mla-absorbed-decode.md` — absorbed MLA design and the revised multi-token section.
-- `docs/benchmarks.md` — `MLXCEL_TRACE_MLA_STATS` and chunked-prefill trace usage.
+- `docs/mla-absorbed-decode.md`: absorbed MLA design and the revised multi-token section.
+- `docs/benchmarks.md`: `MLXCEL_TRACE_MLA_STATS` and chunked-prefill trace usage.
 - Issue #2408 and upstream Blaizzy/mlx-vlm#2150, ml-explore/mlx-lm#1817.

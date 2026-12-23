@@ -1,8 +1,8 @@
-# 기술 리포트: PR #2680 - --pp-peer 프로세스로 stage assignment push
+# 기술 보고서: PR #2680 - -pp-peer 프로세스로 stage assignment push
 
-**작성일**: 2026-10-27  
-**상태**: 완료 (머지 전 작성; PR은 draft 상태로 열려 있음)  
-**언어**: Rust  
+**작성일**: 2026-10-27
+**상태**: 완료 (머지 전 작성; PR은 draft 상태로 열려 있음)
+**언어**: Rust
 **위험도**: 중간
 
 ## 요약

@@ -13,7 +13,7 @@
 
 ### 1.1 Background
 
-`ci.yml` grew substantially since the CONTRIBUTING.md paragraph was last accurate: a `clippy` job was re-added at PR time (`#1285`, after `#21`/`#23` had dropped it for cost reasons), and separate jobs now cover CUDA/MLX overlay compilation, the WebUI bundle and its installed-artifact smoke test, the pinned MLX commit parsers, a parked ROCm gate, and several toolchain-free consistency checks. None of that growth was reflected back into the contributor-facing doc, so a contributor who trusted the paragraph would be surprised by a red `clippy` check on their PR.
+`ci.yml` grew since the CONTRIBUTING.md paragraph was last accurate: a `clippy` job was re-added at PR time (`#1285`, after `#21`/`#23` had dropped it for cost reasons), and separate jobs now cover CUDA/MLX overlay compilation, the WebUI bundle and its installed-artifact smoke test, the pinned MLX commit parsers, a parked ROCm gate, and several toolchain-free consistency checks. None of that growth was reflected back into the contributor-facing doc, so a contributor who trusted the paragraph would be surprised by a red `clippy` check on their PR.
 
 ### 1.2 Existing Issue
 

@@ -2,7 +2,6 @@
 
 **Date**: 2026-08-07
 **Author**: mlxcel maintainers
-**Reviewer**: implementation and security review cycle
 **Status**: Completed
 **Languages**: Rust doc comments, Markdown
 **Risk Level**: Low (documentation only; the investigation cleared the kernel)

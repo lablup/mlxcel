@@ -1,5 +1,10 @@
 # Technical Report: PR #1266 - Deterministic seeding for synthetic model fixtures
 
+**Date**: 2026-08-21
+**Status**: Completed
+**Languages**: Rust, Shell
+**Risk Level**: Low
+
 ## Executive Summary
 
 Issue #1265 reported that `models::klear::tests::the_prefill_is_causal_without_being_handed_a_mask` produced a different result on every run on GB10, at both precision settings, and that under MLX's default precision the spread straddled the test's own 1e-3 tolerance and failed 8 runs in 10. The issue's leading hypothesis was nondeterministic fp32 accumulation order in the quantized MoE path.

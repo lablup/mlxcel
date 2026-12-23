@@ -1,10 +1,8 @@
 # Technical Report: PR #1180 - fix(test): gate the loading-side pinned Muse Glimmer guard on MLXCEL_REQUIRE_PINNED_CHECKPOINTS
 
 **Date**: 2026-08-16
-**Author**: AI Code Reviewer
 **Status**: Completed
 **Languages**: Rust, Markdown
-
 **Risk Level**: Low
 
 ---
