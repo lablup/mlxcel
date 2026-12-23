@@ -1,4 +1,4 @@
-# PR #4219 - NVIDIA Nemotron 3.5 Decision 8B as a decision family
+# Technical Report: PR #4219 - NVIDIA Nemotron 3.5 Decision 8B as a decision family
 
 **Date**: 2026-12-21
 **Status**: Complete (closes #4162)

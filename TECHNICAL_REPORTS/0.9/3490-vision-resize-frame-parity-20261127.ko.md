@@ -1,9 +1,8 @@
-# PR #3490: 남은 vision resize와 frame sampling parity 차이 정리 (issue #3478)
+# 기술 보고서: PR #3490 - 남은 vision resize와 frame sampling parity 차이 정리 (issue #3478)
 
 **작성일**: 2026-11-27
-
 **상태**: `e705ac818`로 머지. 파일 8개, +312 / -65. M3 Ultra에서 로컬 검증했고, 원격 CI는 메인테이너 결정으로 취소했다. ERNIE와 Hunyuan-VL 체크포인트로 end to end 실행은 하지 않았다.
-
+**언어**: Rust, Python
 **위험도**: Low~Medium (얇은 이미지, 극단적 종횡비, 정확히 `.5`에 걸린 frame 위치에서 patch grid와 선택 frame이 바뀐다. 나머지는 그대로다)
 
 ## 요약

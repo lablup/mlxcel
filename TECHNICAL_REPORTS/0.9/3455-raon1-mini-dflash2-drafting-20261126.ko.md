@@ -1,9 +1,8 @@
-# PR #3455: Raon-1 mini DFlash2 speculative drafting (이슈 #3436)
+# 기술 보고서: PR #3455 - Raon-1 mini DFlash2 speculative drafting (이슈 #3436)
 
 **작성일**: 2026-11-26
-
 **상태**: PR 열림(#3436을 닫음). M3 Ultra에서 검증. 34개 파일, +3794 / -33.
-
+**언어**: Rust
 **위험도**: 중간(새 drafter와 target capture 추가. drafter를 넘기면 출시된 모델의 verify forward가 바뀌며, exactness gate가 이를 막는다)
 
 ## 요약

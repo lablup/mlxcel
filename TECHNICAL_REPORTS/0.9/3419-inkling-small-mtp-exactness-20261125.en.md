@@ -1,7 +1,9 @@
-# PR #3419: Inkling-Small MTP exact at every width, and why it is still not faster
+# Technical Report: PR #3419 - Inkling-Small MTP exact at every width, and why it is still not faster
 
 **Date**: 2026-11-25
 **Status**: Draft PR open (closes #3280). Validated on an M3 Ultra (512 GB) with `inkling-small-mlx-4bit` and the native bf16 MTP head; narrow lib suites, clippy and the contract checks pass
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

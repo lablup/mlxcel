@@ -1,4 +1,4 @@
-# 기술 리포트: PR #3335 - 패밀리별 MoE expert stacking에서 shape가 다른 expert 거부
+# 기술 보고서: PR #3335 - 패밀리별 MoE expert stacking에서 shape가 다른 expert 거부
 
 **작성일**: 2026-11-23
 **상태**: PR 열림 (#3320 종료). 단위 테스트 통과, 로컬 체크포인트 4개가 기존과 동일하게 로드 및 생성

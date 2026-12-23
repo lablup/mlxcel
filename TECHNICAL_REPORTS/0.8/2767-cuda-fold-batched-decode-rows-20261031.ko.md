@@ -1,4 +1,4 @@
-# PR #2767: CUDA QuantizedMatmul의 배치 디코드 행 폴드
+# 기술 보고서: PR #2767 - CUDA QuantizedMatmul의 배치 디코드 행 폴드
 
 **작성일**: 2026-10-31 (머지 전 작성)
 **상태**: 리뷰 중

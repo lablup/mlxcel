@@ -1,9 +1,9 @@
-# PR #3695: Host-built inputs removed from the CUDA decode step
+# Technical Report: PR #3695 - Host-built inputs removed from the CUDA decode step
 
 **Date**: 2026-12-02
 **Status**: Open draft (closes #3667, part of epic #3671)
-**Language**: Rust, C++ (bridge, a CUDA staging module and an allocator overlay change)
-**Risk**: Medium. Every CUDA decode step now reads its small integer inputs from one persistent device buffer, and pooled steps run extra pad rows. Both are on by default on CUDA and have kill switches (`MLXCEL_STEP_INPUTS=0`, `MLXCEL_DECODE_PADDING=0`). Metal, ROCm and CPU are unchanged and cannot be switched on.
+**Languages**: Rust, C++ (bridge, a CUDA staging module and an allocator overlay change)
+**Risk Level**: Medium. Every CUDA decode step now reads its small integer inputs from one persistent device buffer, and pooled steps run extra pad rows. Both are on by default on CUDA and have kill switches (`MLXCEL_STEP_INPUTS=0`, `MLXCEL_DECODE_PADDING=0`). Metal, ROCm and CPU are unchanged and cannot be switched on.
 
 ## Summary
 

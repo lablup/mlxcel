@@ -1,4 +1,4 @@
-# PR #4213 - Parse Gemma3n QMV on IREE 3.14 and fit large Qwen-VL images
+# Technical Report: PR #4213 - Parse Gemma3n QMV on IREE 3.14 and fit large Qwen-VL images
 
 **Date**: 2026-12-21
 **Status**: Complete, report recorded before merge (closes #4192, part of epic #4202)

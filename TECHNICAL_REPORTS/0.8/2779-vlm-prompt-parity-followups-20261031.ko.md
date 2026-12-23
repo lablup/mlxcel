@@ -1,6 +1,6 @@
-# PR #2779: #2750 VLM prompt parity 후속 작업 마무리
+# 기술 보고서: PR #2779 - #2750 VLM prompt parity 후속 작업 마무리
 
-**날짜**: 2026-10-31 (merge 전에 작성, 작성 시점의 PR은 open draft)
+**작성일**: 2026-10-31 (merge 전에 작성, 작성 시점의 PR은 open draft)
 **상태**: 리뷰 중
 **언어**: Rust, Python
 **위험도**: 낮음 (OpenXLA backend의 Gemma 3 이미지 prompt가 273 token에서 272 token으로 줄어 그 backend의 Gemma 3 이미지 출력이 바뀜. MLX 경로는 이전과 같은 id를 만들고, 나머지는 trace harness, 문서, 테스트)
@@ -135,12 +135,12 @@ thinking 스위치를 쓴 trace `# prompt_tokens`:
 
 ## 6. 학습 포인트
 
-- 두 backend가 같은 변환을 구현하면 같은 단계를 두 호출부에 두지 말고 함수 하나를 주어라. OpenXLA 차이는 #2750이 MLX 호출부를 고쳤고 다른 호출부가 그 테스트 범위 밖에 있었기 때문에 생겼다. 공용 helper와 두 layout을 비교하는 테스트가 있으면 어긋남은 compile 또는 테스트 실패가 된다.
-- 소유 타입이 feature 아래에서만 존재하면, feature-gated 로직을 `cfg(any(feature = "...", test))` 아래 free function으로 두어라. 그러면 기본 테스트 build가 무거운 의존성 없이 그 로직을 검증한다.
-- tokenizer에서 파생되는 모델별 상수는 cache하고, 실패는 cache를 채우는 순간에 드러나게 하라. cache는 요청별 약한 실패를 고정된 실패로 바꾸므로 경고는 채우는 시점에 있어야 한다.
-- prompt 길이를 비교하기 전에 설정 차이와 processor 버그를 분리하라. reference 설정(`enable_thinking` off)에 맞추는 harness 스위치 하나로 설명되지 않던 7 token 차이가 동일한 id로 바뀌었고, 고칠 버그가 없다는 것이 드러났다.
+- 두 backend가 같은 변환을 구현하면 같은 단계를 두 호출부에 두지 말고 함수 하나를 둔다. OpenXLA 차이는 #2750이 MLX 호출부를 고쳤고 다른 호출부가 그 테스트 범위 밖에 있었기 때문에 생겼다. 공용 helper와 두 layout을 비교하는 테스트가 있으면 어긋남은 compile 또는 테스트 실패가 된다.
+- 소유 타입이 feature 아래에서만 존재하면, feature-gated 로직을 `cfg(any(feature = "...", test))` 아래 free function으로 둔다. 그러면 기본 테스트 build가 무거운 의존성 없이 그 로직을 검증한다.
+- tokenizer에서 파생되는 모델별 상수는 cache하고, 실패는 cache를 채우는 순간에 드러내야 한다. cache는 요청별 약한 실패를 고정된 실패로 바꾸므로 경고는 채우는 시점에 있어야 한다.
+- prompt 길이를 비교하기 전에 설정 차이와 processor 버그를 분리해야 한다. reference 설정(`enable_thinking` off)에 맞추는 harness 스위치 하나로 설명되지 않던 7 token 차이가 동일한 id로 바뀌었고, 고칠 버그가 없다는 것이 드러났다.
 - mutation check는 테스트가 실제로 어느 진입점을 고정하는지 보여 준다. render가 field를 읽기 때문에 getter를 강제해도 아무것도 바뀌지 않았고, 그래서 테스트에 getter assertion이 추가되었다.
-- 실제 checkpoint에서 테스트 fixture를 만들 때는 store에 수동 사본을 유지하지 말고 symlink와 다시 쓴 config로 만들어라. fixture가 배포된 checkpoint와 동기화되고 디스크 비용도 없다.
+- 실제 checkpoint에서 테스트 fixture를 만들 때는 store에 수동 사본을 유지하지 말고 symlink와 다시 쓴 config로 만들어야 한다. fixture가 배포된 checkpoint와 동기화되고 디스크 비용도 없다.
 
 ## 7. 관련 항목
 

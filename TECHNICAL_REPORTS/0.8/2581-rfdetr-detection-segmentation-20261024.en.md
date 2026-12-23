@@ -1,4 +1,9 @@
-# Technical Report: PR #2581 — Native RF-DETR detection and instance masks
+# Technical Report: PR #2581 - Native RF-DETR detection and instance masks
+
+**Date**: 2026-10-24
+**Status**: Completed
+**Languages**: Rust, Shell
+**Risk Level**: Low
 
 > The RF implementation and all local integrated source, runtime, CLI, unit, architecture, contract, format, fixture, and lint gates pass. This report remains Partial until its report-bearing head completes CI and the merge identity is recorded.
 

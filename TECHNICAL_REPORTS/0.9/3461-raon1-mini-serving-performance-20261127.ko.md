@@ -1,9 +1,8 @@
-# PR #3461: Raon-1 mini decode, 로드, prompt 재사용 성능 (이슈 #3458)
+# 기술 보고서: PR #3461 - Raon-1 mini decode, 로드, prompt 재사용 성능 (이슈 #3458)
 
 **작성일**: 2026-11-27
-
 **상태**: PR 열림(#3458을 닫음). M3 Ultra에서 `main` `477564e2e` 기준으로 측정. 24개 파일, +2025 / -39. CUDA와 ROCm은 실행하지 않았다.
-
+**언어**: Rust
 **위험도**: 중간(near tie에서 plain greedy 텍스트가 바뀔 수 있음, 새 모델 소유 cache snapshot, 장치 쪽 NVFP4 transcode)
 
 ## 요약

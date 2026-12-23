@@ -1,11 +1,8 @@
 # Technical Report: PR #2083 - Complete the #1809 matrix rows with Metal M5 traces
 
 **Date**: 2026-09-30
-
 **Status**: Traces and comparison committed on `update/issue-1809-metal-m5-rows`; pending merge.
-
 **Languages**: Markdown (correctness doc, trace README), TSV logit traces with their metadata
-
 **Risk Level**: Low (trace data and documentation only; no model, kernel, script or runtime code changes)
 
 ## Executive Summary

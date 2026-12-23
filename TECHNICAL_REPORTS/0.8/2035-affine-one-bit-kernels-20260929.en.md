@@ -1,11 +1,8 @@
 # Technical Report: PR #2035 - Run Affine 1-bit Checkpoints with Fused Metal Kernels
 
 **Date**: 2026-09-29
-
 **Status**: Implemented and validated on Apple M1 Ultra (Metal); pending merge.
-
 **Languages**: C++ (Metal kernels, bridge routing), Rust (loader validation, layer routing, tests)
-
 **Risk Level**: Medium
 
 ## Executive Summary

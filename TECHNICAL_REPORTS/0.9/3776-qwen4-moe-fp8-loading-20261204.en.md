@@ -1,9 +1,9 @@
-# PR #3776: Load the Qwen4-35B-A3B FP8 checkpoint on the qwen4_exp path
+# Technical Report: PR #3776 - Load the Qwen4-35B-A3B FP8 checkpoint on the qwen4_exp path
 
 **Date**: 2026-12-04
 **Status**: Merged (`7a066edc4`, closes #3768)
-**Language**: Rust (`qwen4_exp` FP8 pass, sanitize, PLE lookup, MTP drafter, expert streaming, prepare commands, shared vendor FP8 route), Markdown (docs)
-**Risk**: Medium. A wrongly scaled n-gram table or a mis-reconstructed expert would load without error and degrade output, so the decisions are pinned by unit tests and a negative-control trace. Every path that would read the FP8 bytes directly (expert streaming, `prepare-expert-stream`, `prepare-external-ple`) is refused by name. Non-FP8 checkpoints are unaffected except that `apply_ngram_weight_scale` now refuses a non-unit scale it has nowhere to apply.
+**Languages**: Rust (`qwen4_exp` FP8 pass, sanitize, PLE lookup, MTP drafter, expert streaming, prepare commands, shared vendor FP8 route), Markdown (docs)
+**Risk Level**: Medium. A wrongly scaled n-gram table or a mis-reconstructed expert would load without error and degrade output, so the decisions are pinned by unit tests and a negative-control trace. Every path that would read the FP8 bytes directly (expert streaming, `prepare-expert-stream`, `prepare-external-ple`) is refused by name. Non-FP8 checkpoints are unaffected except that `apply_ngram_weight_scale` now refuses a non-unit scale it has nowhere to apply.
 
 ## Summary
 

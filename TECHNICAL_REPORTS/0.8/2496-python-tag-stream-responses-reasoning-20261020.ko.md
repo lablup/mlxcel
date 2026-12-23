@@ -1,7 +1,9 @@
-# PR #2496: 스트림에서 Llama 3.x python_tag 호출 숨김, Responses reasoning 추가
+# 기술 보고서: PR #2496 - 스트림에서 Llama 3.x python_tag 호출 숨김, Responses reasoning 추가
 
-**Date**: 2026-10-20
-**Status**: Completed (PR open, 미검증 항목은 5절에 정리)
+**작성일**: 2026-10-20
+**상태**: Completed (PR open, 미검증 항목은 5절에 정리)
+**언어**: Rust
+**위험도**: 낮음
 
 ## 요약
 

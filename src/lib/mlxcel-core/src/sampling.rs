@@ -498,7 +498,7 @@ fn sample_token_optimized_core(
 /// speculative round's draft count. Every other config samples exactly as
 /// [`sample_token_optimized`] does.
 ///
-/// Used by: the DFlash sampled verify rows and first bonus (CLI and server),
+/// Used by: the DFlash first bonus (CLI and server),
 /// [`sample_seed_rows_keyed`], the pipeline CLI decode loop, the MTP targets'
 /// first bonus (#4154)
 pub fn sample_token_optimized_at(
@@ -640,7 +640,8 @@ pub fn try_sample_token_with_state_and_distribution(
     Ok((token, adjusted, probs))
 }
 
-/// Fallible stateful sampling for the engine's per-row chain.
+/// Fallible stateful sampling for the engine's per-row chain and the DFlash
+/// sampled verify rows and classic steps.
 pub fn try_sample_token_optimized_with_state(
     logits: &MlxArray,
     config: &SamplingConfig,

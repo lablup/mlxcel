@@ -1,5 +1,10 @@
 # Technical Report: PR #1299 - A total order for the four LRU eviction victim selections
 
+**Date**: 2026-08-22
+**Status**: Completed
+**Languages**: Rust
+**Risk Level**: Low
+
 ## Executive Summary
 
 Four LRU eviction sites picked their victim with `min_by_key` directly over a `HashMap`. `Iterator::min_by_key` returns the first minimum, so entries sharing a timestamp were separated by `HashMap` iteration order, which `RandomState` randomizes per map instance. Each now selects through a total order by appending the map key.

@@ -1,4 +1,4 @@
-# PR #2928: Support background Responses across serving roles
+# Technical Report: PR #2928 - Support background Responses across serving roles
 
 **Date**: 2026-11-10
 **Status**: Completed (PR open as draft; closes #2901, part of epic #2903)

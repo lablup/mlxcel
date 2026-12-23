@@ -1,12 +1,10 @@
 # Technical Report: PR #2037 - Nemotron VoiceChat Offline Duplex Inference
 
 **Date**: 2026-09-29
-
 **Status**: Implemented and validated on the 4-bit checkpoint; pending merge.
-
 **Languages**: Rust
-
 **Risk Level**: Low. The new family sits behind its own detection arm. The only shared-code changes are:
+
 - two additive `NemotronHModel` methods
 - a prefix-parameterized Gemma 3 block loader
 - a new `--extra-decoding-seconds` flag

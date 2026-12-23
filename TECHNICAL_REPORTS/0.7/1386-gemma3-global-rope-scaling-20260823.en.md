@@ -12,7 +12,7 @@
 
 Gemma 3 checkpoints from 4B up declare `rope_scaling: {"rope_type": "linear", "factor": 8.0}`, which applies to the global-attention layers only; the sliding layers keep an unscaled RoPE at `rope_local_base_freq`. mlxcel parsed the block and never read it, so every layer rotated at `scale = 1.0` and the global layers saw positions eight times larger than the model was trained with.
 
-This is the third instance of the same defect class in this batch, after the shared Llama decoder (#1355) and with Qwen3 filed as a fourth (#1388). The interesting content here is not the fix, which is small, but three decisions around it: reusing rather than re-deriving the machinery #1355 built two hours earlier, choosing a cross-family C++ signature change over the cheaper fallback that would have cost a supported family its fused kernel, and a validation near-miss where the probe was too weak to distinguish the broken binary from the fixed one.
+This is the third instance of the same defect class in this batch, after the shared Llama decoder (#1355) and with Qwen3 filed as a fourth (#1388). The fix itself is small; the main work was three decisions around it: reusing rather than re-deriving the machinery #1355 built two hours earlier, choosing a cross-family C++ signature change over the cheaper fallback that would have cost a supported family its fused kernel, and a validation near-miss where the probe was too weak to distinguish the broken binary from the fixed one.
 
 ## 1. Problem Statement
 
@@ -33,7 +33,7 @@ Same signature as its siblings: fluent output at every prompt length, no error, 
 
 ### 1.3 Risk Assessment
 
-Medium-high, driven by the enabling change rather than the fix. The fused quantized launcher `fused_qkv_project_split_norm_rope` had no scale parameter at all, so honoring the block on the fused path required editing a cxx bridge signature shared by Gemma3, Qwen3 and Qwen3-MoE. A transposed scalar there would compile cleanly and silently corrupt three families.
+Medium-high, driven by the enabling change rather than the fix. The fused quantized launcher `fused_qkv_project_split_norm_rope` had no scale parameter at all, so honoring the block on the fused path required editing a cxx bridge signature shared by Gemma3, Qwen3 and Qwen3-MoE. A transposed scalar there would compile without warnings and silently corrupt three families.
 
 ## 2. Change Summary
 
@@ -108,7 +108,7 @@ The exactness is analytic as well as empirical. An absent block returns `Ok(1.0)
 
 Nothing above MEDIUM. Four applied: the docs entry above, the shared-predicate reuse above, a rustdoc heading split across two lines (which rendered as a heading plus a stray paragraph), and an unnecessary `pub(crate)`.
 
-Three declined with reasons. A positional `(bool, f32, f32)` return of two same-typed floats is the same swap-and-still-compile hazard one level up, but it is pinned by a test asserting base and scale separately for all twelve layers, and refactoring near numerics late in review carries its own risk. A pathological `factor: 1e30` passes the positive-and-finite screen and yields effectively positionless attention; upstream screens nothing at all here and no real checkpoint does it, so the boundary is left where #1385 put it. And the misleading Qwen3 comments were filed as #1388 rather than fixed in a Gemma PR.
+Three declined with reasons. A positional `(bool, f32, f32)` return of two same-typed floats is the same swap-and-still-compile hazard one level up, but it is pinned by a test asserting base and scale separately for all twelve layers, and refactoring near numerics late in review carries its own risk. A pathological `factor: 1e30` passes the positive-and-finite screen and collapses attention positions to near zero; upstream screens nothing at all here and no real checkpoint does it, so the boundary is left where #1385 put it. And the misleading Qwen3 comments were filed as #1388 rather than fixed in a Gemma PR.
 
 ## 6. Adjacent Issues Filed
 
@@ -120,7 +120,7 @@ Three declined with reasons. A positional `(bool, f32, f32)` return of two same-
 
 Gemma 3 12B and 27B are not present locally; only 4B and 1B were exercised. The pipeline stage executor and the tensor-parallel runtime were verified by inspection (the stage executor has no RoPE call of its own, and `local_gemma3_args` clones `rope_scaling`), not by a multi-device run.
 
-One pre-existing gap recorded so nobody later assumes this PR covered it: `Gemma3StageModel::load` parses the top-level `config.json` into `ModelArgs`, so on a Gemma 3 VLM checkpoint it never sees `text_config.rope_scaling`. That path is effectively unreachable today, because `ModelArgs` is `#[serde(default)]` and would already mis-read every other text field from a VLM-shaped config.
+One pre-existing gap recorded so nobody later assumes this PR covered it: `Gemma3StageModel::load` parses the top-level `config.json` into `ModelArgs`, so on a Gemma 3 VLM checkpoint it never sees `text_config.rope_scaling`. That path is unreachable in practice today, because `ModelArgs` is `#[serde(default)]` and would already mis-read every other text field from a VLM-shaped config.
 
 ## 8. Learning Points
 

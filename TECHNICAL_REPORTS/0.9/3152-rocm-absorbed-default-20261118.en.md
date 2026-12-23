@@ -2,6 +2,7 @@
 
 **Date**: 2026-11-18
 **Status**: Completed
+**Languages**: Rust
 **Risk Level**: Medium (changes the default cache layout for every DeepSeek V2 user on ROCm)
 
 ## Executive Summary

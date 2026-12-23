@@ -1,7 +1,6 @@
-# PR #3923: Capture the chat history-boundary snapshot inside the MTP drafter prefill
+# Technical Report: PR #3923 - Capture the chat history-boundary snapshot inside the MTP drafter prefill
 
 **Date**: 2026-12-13
-**Reviewer**: -
 **Status**: Needs Follow-up (open at the time of writing; closes #3922; Qwen 3.5 and Nemotron-H are verified on tiny fixtures only)
 **Languages**: Rust
 **Risk Level**: Medium (moves the burst prefill partition of Nemotron-H and Qwen 3.5 chat prompts onto the classic snapshot boundaries, and adds a prompt-cache insert from slice 0 of every covered B=1 MTP slice)

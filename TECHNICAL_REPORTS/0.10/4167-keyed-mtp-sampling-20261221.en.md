@@ -1,4 +1,4 @@
-# PR #4167 - Seeded MTP sampling keyed by absolute position
+# Technical Report: PR #4167 - Seeded MTP sampling keyed by absolute position
 
 **Date**: 2026-12-21
 **Status**: Complete (closes #4154; Metal and ROCm verification follow up in #4168, MTP verify gaps in #4169)

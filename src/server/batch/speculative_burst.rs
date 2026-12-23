@@ -174,11 +174,17 @@
 //! - **B > 1 batched** declines an adopted prefix via
 //!   [`can_join_batched_burst_window`], routing it to the B = 1 arm.
 //!
-//! History-dependent sampling penalties (repetition / frequency /
-//! presence / DRY) are **not** a gate: the burst threads
-//! `initial_token_history(&prompt, ..)` into the first-bonus sample so a
-//! penalty-bearing request's first bonus is byte-identical to the
-//! classic decode path.
+//! Sampling and history-dependent penalties (repetition / frequency /
+//! presence / DRY) are **not** a gate. The burst threads
+//! `initial_token_history(&prompt, ..)` into the first-bonus sample, so that
+//! token always follows the request's settings. The later tokens do under a
+//! drafter with [`Drafter::supports_sampled_verify`] (the Muse Glimmer
+//! assistant, the DFlash2 drafters), which samples every verify row and
+//! classic step from its own history. On the argmax-against-argmax paths
+//! (MTP, Qwen 3.5 DFlash) they do not: the rest of the burst is the target's
+//! argmax with the token bias applied, and temperature and penalties reach the
+//! first token only, except that a seeded, unfiltered MTP request samples
+//! every token (#4154). See `docs/speculative-acceptance.md`.
 //!
 //! Logprobs are **not** a gate: the burst threads `logprobs_config`
 //! through `MtpGenerator::generate` / `DFlashGenerator::run` and emits

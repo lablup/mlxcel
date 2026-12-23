@@ -1,7 +1,6 @@
 # Technical Report: PR #1157 - test: skip pinned muse_glimmer checkpoint tests and fix MLXCEL_BACKEND race
 
 **Date**: 2026-08-15
-**Author**: AI Code Reviewer
 **Status**: Completed
 **Languages**: Rust
 **Risk Level**: Low
@@ -10,7 +9,7 @@
 
 ## Executive Summary
 
-Three muse_glimmer tests introduced with #1116 broke the full `cargo test --release --features metal,accelerate --lib` run on any machine without the pinned `models/mlx/muse-glimmer-30b` checkpoint: two panicked on the missing index file and one failed intermittently because a sibling test mutates `MLXCEL_BACKEND` process-wide. This PR makes the two checkpoint-pinned tests skip gracefully when the index is absent and serializes the racing test through the crate-wide `test_support::env_lock`, restoring a green suite (5621 passed / 0 failed) on checkpoint-less machines. Test-only change; no production code is touched.
+Three muse_glimmer tests introduced with #1116 broke the full `cargo test --release --features metal,accelerate --lib` run on any machine without the pinned `models/mlx/muse-glimmer-30b` checkpoint: two panicked on the missing index file and one failed intermittently because a sibling test mutates `MLXCEL_BACKEND` process-wide. This PR makes the two checkpoint-pinned tests skip with a printed message when the index is absent and serializes the racing test through the crate-wide `test_support::env_lock`, restoring a green suite (5621 passed / 0 failed) on checkpoint-less machines. Test-only change; no production code is touched.
 
 ---
 
@@ -67,7 +66,7 @@ The added mutex acquisition serializes exactly two tests in one module; the effe
 
 ## 3. Technical Decisions
 
-### 3.1 Graceful skip (`eprintln` + early return) over `#[ignore]`
+### 3.1 Explicit skip (`eprintln` + early return) over `#[ignore]`
 
 **Context:** The two checkpoint-pinned contract tests must still run automatically on the machine that owns the checkpoint, but must not fail elsewhere.
 
@@ -111,7 +110,7 @@ if !index_path.exists() {
 }
 ```
 
-**Reason for change:** converts a hard environment dependency into a graceful skip while preserving the full shape-contract assertions when the checkpoint is present. `src/loading/vlm_muse_glimmer_tests.rs` receives the same guard shape ahead of its index read.
+**Reason for change:** converts a hard environment dependency into an explicit skip while preserving the full shape-contract assertions when the checkpoint is present. `src/loading/vlm_muse_glimmer_tests.rs` receives the same guard shape ahead of its index read.
 
 **File: `src/server/muse_glimmer_startup_guard_tests.rs`**
 ```rust
@@ -137,7 +136,7 @@ let _env_guard = crate::test_support::env_lock::env_lock();
 
 | Category | Count | Summary |
 |----------|-------|---------|
-| Code Quality | 3 | Two graceful checkpoint-skip guards, one env-lock acquisition |
+| Code Quality | 3 | Two explicit checkpoint-skip guards, one env-lock acquisition |
 
 ### Related Commits
 | Hash | Type | Message |

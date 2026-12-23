@@ -1,7 +1,8 @@
-# PR #2441: mlx-lm NVFP4 per-expert global_scale 네이티브 로딩
+# 기술 보고서: PR #2441 - mlx-lm NVFP4 per-expert global_scale 네이티브 로딩
 
 **작성일**: 2026-10-17
 **상태**: CUDA(GB10)에서 실제 체크포인트로 구현 및 검증 완료. Metal은 Metal nightly에서 검증하며, 「미해결 사항」의 항목은 남아 있음
+**언어**: Rust, C++, Python
 **위험도**: 중간 (`gather_qmm` FFI 시그니처, `SwitchLinear`의 scale 처리, Laguna sidecar 키를 변경하고, 모든 text 계열에 대해 ModelOpt NVFP4 repack을 활성화함)
 
 ## 요약

@@ -1,4 +1,4 @@
-# PR #4116 - Check MLA per-head planes against config dims at load
+# Technical Report: PR #4116 - Check MLA per-head planes against config dims at load
 
 **Date**: 2026-12-19
 **Status**: Complete (closes #4115; ten real checkpoints loaded, none for Bailing or Omoikane)

@@ -1,11 +1,8 @@
 # Technical Report: PR #2029 - Finish the Kernel Port Standardization
 
 **Date**: 2026-09-29
-
 **Status**: Implemented and validated on the gfx1151 host; pending merge.
-
 **Languages**: C++ (kernel dispatch), Rust (gates and bridge), Python (CI checker)
-
 **Risk Level**: Low
 
 ## Executive Summary

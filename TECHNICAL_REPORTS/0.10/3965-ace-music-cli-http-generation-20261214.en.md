@@ -1,13 +1,8 @@
-# PR #3965: Generate songs with ACE-Music from the CLI and HTTP
+# Technical Report: PR #3965 - Generate songs with ACE-Music from the CLI and HTTP
 
 **Date**: 2026-12-14
-
-**Reviewer**: -
-
 **Status**: Completed (Closes #3942; nobody has listened to any output, and what to do about replies held by slow readers needs a maintainer decision)
-
 **Languages**: Rust, TypeScript (WebUI strings), Python (CI check)
-
 **Risk Level**: Medium (music is new and opt-in, but the audio worker, the attention budget lookup in `mlxcel-core` and the server's no-chat-model mode are shared with existing features)
 
 ## Executive Summary

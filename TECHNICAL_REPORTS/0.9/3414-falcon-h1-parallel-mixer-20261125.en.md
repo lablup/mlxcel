@@ -1,8 +1,9 @@
-# PR #3414: Falcon-H1 parallel mixer and exact plain CLI output
+# Technical Report: PR #3414 - Falcon-H1 parallel mixer and exact plain CLI output
 
 **Date**: 2026-11-25
-
 **Status**: Integrated CPU/CUDA acceptance passed; final-head ROCm replay pending externally
+**Languages**: Python, Shell
+**Risk Level**: Low
 
 ## Executive Summary
 

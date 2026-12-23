@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-02
 **Author**: mlxcel maintainers
-**Reviewer**: implementation review cycle
 **Status**: Completed (unit level verified locally; the shipped-binary gates are listed in the PR and remain open)
 **Languages**: Rust
 **Risk Level**: Medium (touches the load path of three Qwen-VL consumers; the conversion path is a proven no-op)
@@ -172,7 +171,7 @@ The remap runs after `strip_language_model_prefix`, not before. That ordering ma
 
 ## 5. Validation
 
-The permutation is checked against the real converter, not only against itself. Reading the bf16 `visual.patch_embed.proj.weight` from the local `Qwen/Qwen2.5-VL-3B-Instruct` snapshot (`[1280, 3, 2, 14, 14]`), transposing it with axes `[0, 2, 3, 4, 1]`, and comparing 20000 randomly sampled elements at f16 resolution against `mlx-community/Qwen2.5-VL-3B-Instruct-4bit`'s `vision_tower.patch_embed.proj.weight` (`[1280, 2, 14, 14, 3]`, f16) gives 20000/20000 exact matches, max absolute difference 0.0. Reading the same buffer without permuting, which is what the pre-fix loader effectively did, is off by up to 1.09e-01. That is the numerical statement the issue was making, measured rather than assumed.
+The permutation is checked against the real converter, not only against itself. Reading the bf16 `visual.patch_embed.proj.weight` from the local `Qwen/Qwen2.5-VL-3B-Instruct` snapshot (`[1280, 3, 2, 14, 14]`), transposing it with axes `[0, 2, 3, 4, 1]`, and comparing 20000 randomly sampled elements at f16 resolution against `mlx-community/Qwen2.5-VL-3B-Instruct-4bit`'s `vision_tower.patch_embed.proj.weight` (`[1280, 2, 14, 14, 3]`, f16) gives 20000/20000 exact matches, max absolute difference 0.0. Reading the same buffer without permuting, as the pre-fix loader did, is off by up to 1.09e-01. That is the numerical statement the issue was making, measured rather than assumed.
 
 Test commands run on this branch:
 

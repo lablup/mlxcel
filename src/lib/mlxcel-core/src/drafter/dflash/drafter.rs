@@ -1039,7 +1039,7 @@ pub(crate) fn sample_block_per_position(
 /// is outside the hot path optimized.
 ///
 /// Used by: `DFlashDrafter::draft_block_array`,
-/// `MuseAssistantDrafter::draft_block` / `draft_block_array` (issue #1343).
+/// `LagunaDFlashDrafter::draft_block_array`.
 pub(crate) fn sample_block_per_position_array(
     logits: &MlxArray,
     block_size: usize,

@@ -1,10 +1,10 @@
 # 기술 보고서: PR #1551 - CUDA compute capability 프로브
 
 **작성일**: 2026-08-31
-
 **작성자**: mlxcel maintainers
-
 **상태**: 구현과 sm_70 검증 완료. sm_80 이상 검증은 GB10 호스트로 이월
+**언어**: Rust, YAML
+**위험도**: 낮음
 
 ---
 

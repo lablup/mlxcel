@@ -1,9 +1,9 @@
-# PR #3772: Support Qwen4-35B-A3B (qwen4_moe) on the qwen4_exp path
+# Technical Report: PR #3772 - Support Qwen4-35B-A3B (qwen4_moe) on the qwen4_exp path
 
 **Date**: 2026-12-04
 **Status**: Merged (`f680e62a2`, closes #3767)
-**Language**: Rust (`qwen4_exp` loader, layout detection, config, server chat path, tokenizer), Python (fixture generator, mlx-vlm logit trace arm), Markdown (docs), JSON and safetensors fixtures
-**Risk**: Medium. The load decision that matters most, whether the zero-centered norms are stored as `w` or as `1 + w`, is made from tensor key layout, and a wrong decision produces fluent output with no error. Ambiguous layouts are refused by name instead of guessed, and the decision is covered by fixtures in both upstream layouts and by real-checkpoint traces. The server change touches only Qwen4 requests whose message text spells a control token.
+**Languages**: Rust (`qwen4_exp` loader, layout detection, config, server chat path, tokenizer), Python (fixture generator, mlx-vlm logit trace arm), Markdown (docs), JSON and safetensors fixtures
+**Risk Level**: Medium. The load decision that matters most, whether the zero-centered norms are stored as `w` or as `1 + w`, is made from tensor key layout, and a wrong decision produces fluent output with no error. Ambiguous layouts are refused by name instead of guessed, and the decision is covered by fixtures in both upstream layouts and by real-checkpoint traces. The server change touches only Qwen4 requests whose message text spells a control token.
 
 ## Summary
 

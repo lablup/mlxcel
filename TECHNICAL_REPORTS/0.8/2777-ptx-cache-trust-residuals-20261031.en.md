@@ -1,4 +1,4 @@
-# PR #2777: Close the PTX cache trust residuals from #2743
+# Technical Report: PR #2777 - Close the PTX cache trust residuals from #2743
 
 **Date**: 2026-10-31 (generated before merge; the PR was an open draft at the time)
 **Status**: In review
@@ -53,7 +53,7 @@ The issue asked for "owned by `geteuid()`". Commit 7237b94b relaxed this to the 
 
 ### `O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK` on the repair open
 
-`repair_dir` now opens through `OpenOptions::custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)`. A non-directory or a symlink fails the open, and `O_NONBLOCK` ensures that even the FIFO case returns immediately. The device and inode comparison with the earlier `lstat` stays as the second guard, and the mode change still goes through the descriptor (`fchmod`).
+`repair_dir` now opens through `OpenOptions::custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)`. A non-directory or a symlink fails the open, and `O_NONBLOCK` makes even the FIFO case return immediately. The device and inode comparison with the earlier `lstat` stays as the second guard, and the mode change still goes through the descriptor (`fchmod`).
 
 ### Gate the test hook on the Cargo profile directory, not on `PROFILE` or a feature
 

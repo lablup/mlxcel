@@ -32,9 +32,12 @@
 //!    block in a single batched forward, returning per-position logits,
 //!    fresh per-layer captured hidden states, and GDN rollback snapshots
 //!    (Qwen 3.5 hybrid linear-attention state).
-//! 3. The walk accepts the longest prefix where the target's greedy
-//!    argmax matches the drafter's proposal, plus one **bonus token** at
-//!    the divergence position from the target.
+//! 3. The walk accepts the longest prefix where the target's token
+//!    matches the drafter's proposal, plus one **bonus token** at
+//!    the divergence position from the target. The target's token is its
+//!    greedy argmax under the request's token bias, or, for a request that
+//!    samples or carries penalties and a drafter that supports it, a draw from
+//!    the request's own sampler ([`super::sampled_verify`]).
 //! 4. On partial acceptance, the target's `rollback_speculative_cache`
 //!    trims both KV caches (attention layers) AND replays the GDN state
 //!    to the accepted position (linear-attention layers). This dual
@@ -814,10 +817,11 @@ impl DFlashGenerator {
     ///   [`DFlashRunOutput::logprobs`] vec is empty (zero-overhead
     ///   path); when true it carries one `Option<TokenLogprobData>` per
     ///   emitted token, index-aligned with [`DFlashRunOutput::tokens`].
-    ///   The round loop is greedy-only today, so the per-position logits
-    ///   ARE the penalty-adjusted logits the classic decode path feeds
-    ///   `compute_logprobs` — making the resulting logprobs
-    ///   byte-identical to the classic path for greedy sampling.
+    ///   They are computed from the logits the token was picked from, as
+    ///   classic decode's are: the sampler-adjusted rows (token bias,
+    ///   penalties) where the run samples its verify rows
+    ///   ([`super::sampled_verify`]), else the biased verify logits, which
+    ///   carry no penalty.
     ///
     /// # Returns
     ///
@@ -958,6 +962,7 @@ impl DFlashGenerator {
         let reproducible = stream_must_reproduce(&self.sampler);
         let sampled_verify =
             super::sampled_verify::uses_sampled_verify(self.drafter.as_ref(), &self.sampler);
+        let mut sampler_state = None;
         let mut bonus = first_bonus;
         // Committed target hidden rows the drafter has not consumed yet: the
         // last drafted round's accepted rows, then one row per classic step.
@@ -1049,6 +1054,7 @@ impl DFlashGenerator {
                         } else {
                             Vec::new()
                         },
+                        state: &mut sampler_state,
                         base_position: self
                             .prompt_len
                             .map(|len| len + 1 + self.generated_tokens.len()),
@@ -1128,9 +1134,10 @@ impl DFlashGenerator {
             );
             diagnostics.verify_time_ms += phase_start.elapsed().as_secs_f64() * 1000.0;
 
-            // ---- Argmax sample of target's per-position logits ----
-            // Greedy at temp=0.0 / top_k=1 — the only mode this sub-issue
-            // gates parity on. Stochastic sampling for DFlash is sub-9.
+            // ---- Argmax of the target's per-position logits ----
+            // The target tokens of a greedy request, and of any request whose
+            // drafter does not support sampled verify; a sampled run replaces
+            // them below.
             let verify_logits = target.verify_logits(&verify_out);
             let phase_start = Instant::now();
             // The request's token bias first, as classic decode applies it,
@@ -1187,6 +1194,7 @@ impl DFlashGenerator {
                     &draft_tokens,
                     &self.sampler,
                     history,
+                    &mut sampler_state,
                     base_position,
                 );
                 (tokens, Some(adjusted))
@@ -1197,11 +1205,7 @@ impl DFlashGenerator {
 
             // Per-position log-probability data, aligned 1:1 with
             // `target_tokens`. `None` (zero-overhead — no slicing, no
-            // log-softmax) when logprobs are disabled. Greedy-only round
-            // loop ⇒ the per-position verify logits ARE the
-            // penalty-adjusted logits the classic decode path feeds
-            // `compute_logprobs`, so these logprobs are byte-identical
-            // to the classic path for greedy sampling.
+            // log-softmax) when logprobs are disabled.
             let phase_start = Instant::now();
             // Sampled rows report from the sampler-adjusted logits, as
             // plain decode does (penalties and bias applied, issue #3436).
@@ -1389,8 +1393,9 @@ impl DFlashGenerator {
 /// Per-position argmax over `logits` of shape `[1, seq_len, vocab]`.
 ///
 /// Equivalent to upstream `sampler(verify_out.logits)` with the greedy
-/// `sampler = argmax(axis=-1)`. Stochastic samplers are out of scope
-/// for this sub-issue (sub-9 covers stochastic DFlash parity).
+/// `sampler = argmax(axis=-1)`. A request that samples or carries penalties
+/// draws its verify rows through [`super::sampled_verify`] instead, when its
+/// drafter supports that.
 ///
 /// This argmax is raw: it applies no token bias. The round loop's verify
 /// step applies the request's bias before calling it (issue #350; Muse
@@ -1438,13 +1443,10 @@ fn materialize_draft_and_target_tokens(
 /// `[1, seq_len, vocab]` verify-logits tensor, one entry per position
 /// aligned 1:1 with `target_tokens`.
 ///
-/// The DFlash round loop is greedy-only today (`temperature == 0`, pure
-/// argmax — see [`argmax_logits_to_array`]), so the per-position verify
-/// logits ARE the penalty-adjusted logits the classic decode path feeds
-/// `compute_logprobs`: no temperature scaling, no history-dependent
-/// penalty applied during verify. That makes the resulting logprobs
-/// byte-identical to the classic path's decode-token logprobs for
-/// greedy sampling.
+/// `logits` must be the row each token was picked from, as classic decode
+/// passes to `compute_logprobs`: the sampler-adjusted rows of a sampled
+/// verify (token bias and penalties applied, no temperature), or the biased
+/// verify logits where the target token is their argmax.
 ///
 /// Returns `None` when `logprobs_config.enabled` is false (the
 /// zero-overhead path — no slicing, no log-softmax).

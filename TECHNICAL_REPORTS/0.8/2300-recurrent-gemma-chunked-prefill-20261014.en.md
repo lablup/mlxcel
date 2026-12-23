@@ -1,10 +1,9 @@
-# PR #2300: Correct the RecurrentGemma no-ID prefill contract
+# Technical Report: PR #2300 - Correct the RecurrentGemma no-ID prefill contract
 
 **Date**: 2026-10-14
-
 **Status**: Complete
-
-**Risk**: Medium (prefill policy and long-prompt transient memory)
+**Languages**: Rust
+**Risk Level**: Medium (prefill policy and long-prompt transient memory)
 
 ## Summary
 

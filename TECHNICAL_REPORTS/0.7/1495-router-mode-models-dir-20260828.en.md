@@ -1,11 +1,8 @@
 # Technical Report: PR #1495 - Router mode and the models-dir migration
 
 **Date**: 2026-08-28
-
 **Status**: Completed
-
 **Languages**: Rust
-
 **Risk Level**: High (breaking flag semantics)
 
 ## Executive Summary

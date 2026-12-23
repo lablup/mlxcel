@@ -1,4 +1,4 @@
-# PR #4051 - Limit how long one client can hold the music worker
+# Technical Report: PR #4051 - Limit how long one client can hold the music worker
 
 **Date**: 2026-12-15
 **Status**: Complete (closes #4049; requests per client are left to a reverse proxy)

@@ -1,4 +1,4 @@
-# PR #2707: Dequantize NVFP4 on the GPU and add a WMMA expert prefill (ROCm)
+# Technical Report: PR #2707 - Dequantize NVFP4 on the GPU and add a WMMA expert prefill (ROCm)
 
 **Date**: 2026-10-28 (written before merge; PR open at `3cd30dbf`)
 **Status**: Verified on gfx1151 only; wave64 and multi-arch fat builds not built

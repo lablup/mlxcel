@@ -1,8 +1,7 @@
 # 기술 보고서: PR #1770 - test: settings 스키마 로스터와 drafter 거부 메시지 drift 수정
 
-**날짜**: 2026-09-11
-**작성**: mlxcel maintainers
-**검토**: main `58dc9693`에서 돌린 머지 후 workspace 게이트
+**작성일**: 2026-09-11
+**작성자**: mlxcel maintainers
 **상태**: 머지 전 (수리한 두 스위트가 각자의 필터에서 통과했고 clippy와 fmt도 통과했다. workspace 게이트는 이 PR이 머지된 뒤 main에서 다시 돌리며 #1769 하나만 보고할 것으로 본다)
 **언어**: Rust
 **위험도**: 낮음 (연산도 요청 경로도 건드리지 않았다. 로스터 항목 두 개, match 분기 세 개, assertion 부분 문자열 하나, 테스트 이름 하나다)

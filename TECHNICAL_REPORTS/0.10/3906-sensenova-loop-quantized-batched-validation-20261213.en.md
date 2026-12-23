@@ -1,4 +1,4 @@
-# PR #3906: Validate SenseNova-Loop-9B 4-bit and unequal-length batched decode
+# Technical Report: PR #3906 - Validate SenseNova-Loop-9B 4-bit and unequal-length batched decode
 
 **Date**: 2026-12-13
 **Status**: Open draft at the time of writing (closes #3899)

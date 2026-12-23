@@ -1,12 +1,9 @@
 # Technical Report: PR #2094 - Forward echoed reasoning under `reasoning_content` too
 
 **Date**: 2026-10-02
-
 **Status**: Implemented and validated on GB10, awaiting merge.
-
-**Language**: Rust (chat request rendering, tests), Markdown
-
-**Risk**: Low (the raw-JSON message passed to chat templates gains a `reasoning_content` key carrying the same value as the existing `reasoning` key, only when a client echoed a trace)
+**Languages**: Rust (chat request rendering, tests), Markdown
+**Risk Level**: Low (the raw-JSON message passed to chat templates gains a `reasoning_content` key carrying the same value as the existing `reasoning` key, only when a client echoed a trace)
 
 ## Summary
 

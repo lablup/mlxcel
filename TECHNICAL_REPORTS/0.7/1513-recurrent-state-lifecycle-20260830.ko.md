@@ -1,12 +1,9 @@
 # 기술 보고서: PR #1513 - recurrent-state-lifecycle
 
 **작성일**: 2026-08-30
-
 **상태**: Synthetic validation 한계가 있는 구현 완료
-
 **언어**: Rust
-
-**위험도**: High
+**위험도**: 높음
 
 ## 요약
 

@@ -1,4 +1,4 @@
-# PR #2746: Bound remote stage state, RPC replies and tensor axes
+# Technical Report: PR #2746 - Bound remote stage state, RPC replies and tensor axes
 
 **Date**: 2026-10-30 (written before merge; the PR is open as a draft)
 **Status**: Implementation complete at 4a18642b, with origin/main merged in at c46934f4. The security review found one gap (prepared request ids of any length were stored, so the count cap did not bound their memory), fixed in 4a18642b. The local gate in the PR body passed on GB10 (spark-102) at 4a18642b. At the time of writing, a second local gate was running on the merged head and hosted CI was partly pending (`2-host logical`, `cargo-clippy`, `CPU-only link`, `OpenXLA feature compile`, `WebUI installed artifact`)
@@ -7,7 +7,7 @@
 
 ## Executive Summary
 
-PR #2746 (closes #2726) closes four LOW security residuals that #2720, #2721 and #2723 left in the remote pipeline stage service, its tensor decode bounds and the TCP transport, plus one robustness item from the same module. A remote stage now refuses `RunEntry` and forward activations for any id no coordinator prepared on it, and holds at most `MAX_STAGE_SEQUENCES` (4096) owned sequences; together those two rules bound every per-sequence map. `PrepareSequence` also refuses ids that `RequestId::from_string` rejects, so the cap bounds memory, not only entry count. The remote coordinator's request ids gain a CSPRNG suffix (`pp-seq-{n}-{16 hex}`), so a second secret holder can no longer pre-claim the next id. `rpc_call` reads replies under a 1 MiB cap instead of the 256 MiB frame limit, sequence and mask axes refuse zero length, and reconnect backoff is jittered with the server's at-capacity warning moved onto the rate-limited warning budget.
+PR #2746 (closes #2726) closes four LOW security residuals that #2720, #2721 and #2723 left in the remote pipeline stage service, its tensor decode bounds and the TCP transport, plus one retry-and-logging fix in the same module. A remote stage now refuses `RunEntry` and forward activations for any id no coordinator prepared on it, and holds at most `MAX_STAGE_SEQUENCES` (4096) owned sequences; together those two rules bound every per-sequence map. `PrepareSequence` also refuses ids that `RequestId::from_string` rejects, so the cap bounds memory as well as entry count. The remote coordinator's request ids gain a CSPRNG suffix (`pp-seq-{n}-{16 hex}`), so a second secret holder can no longer pre-claim the next id. `rpc_call` reads replies under a 1 MiB cap instead of the 256 MiB frame limit, sequence and mask axes refuse zero length, and reconnect backoff is jittered with the server's at-capacity warning moved onto the rate-limited warning budget.
 
 Items 1 to 4 are reachable only by a peer holding the cluster secret (item 3 also by an on-path party). None of them lets a party without the secret read or inject frames.
 
@@ -31,7 +31,7 @@ Items 1 to 4 are reachable only by a peer holding the cluster secret (item 3 als
 
 `DimBound::AtMost(n)` admits 0, so hidden states `[1, 0, width]`, ids `[1, 0]` and logits `[1, 0, vocab]` passed `StageWireLimits` and reached the executor. `ShapeBound::Uniform` admitted zero mask axes. No honest coordinator or stage produces an empty sequence axis; such a tensor only reaches model code paths that were never written for it.
 
-### 1.5 Lockstep reconnects and an unrated capacity warning (robustness)
+### 1.5 Lockstep reconnects and an unrated capacity warning (retry and logging)
 
 `connect_with_retry` slept a fixed doubling delay after refused connects, timeouts and the at-capacity verdict, so clients refused together retried together. N concurrent acquires against a full peer made up to 6N handshakes (3N with `PoolConfig::router()`), and each wrote an unrated server warn ("max connections (N) reached").
 
@@ -50,7 +50,7 @@ Items 1 to 4 are reachable only by a peer holding the cluster secret (item 3 als
 | 5 | `connection_pool.rs` | `fn jittered(delay) -> Duration` returns a uniform value in `[delay/2, delay]` from `ring::rand::SystemRandom`, falling back to `delay` if the RNG fails. `connect_with_retry` draws it once per attempt, logs it in the at-capacity debug line and sleeps it; the doubling of `delay` is unchanged. |
 | 5 | `tcp_transport.rs` | The accept loop's `ConnectionLimitReached` branch logs at warn only when `handshake_warn_allowed(HandshakeWarnClass::AtCapacity)` allows it, otherwise at debug, like the neighbouring handshake-failure branches. |
 | Docs | `docs/distributed.md` | "What the secret protects" describes the unowned-command refusal, the 4096 cap, the id validation and the random id suffix; the tensor bounds read "between 1 and 2^20"; the backoff paragraph mentions the jitter and the rate-limited capacity line; the residual-risk list notes the 1 MiB `rpc_call` cap. There is no Korean counterpart of this document. |
-| Tests | 6 test files and `runtime.rs` | 8 new tests, 1 rewritten, several adjusted (section 4.1). `LogBuf` in `tcp_transport_frame_tests.rs` became `pub(super)` so the robustness tests can capture logs. |
+| Tests | 6 test files and `runtime.rs` | 8 new tests, 1 rewritten, several adjusted (section 4.1). `LogBuf` in `tcp_transport_frame_tests.rs` became `pub(super)` so `tcp_transport_robustness_tests.rs` can capture logs. |
 
 ### Statistics
 
@@ -163,7 +163,7 @@ c46934f4 merges origin/main (060b5051) into the branch. The gate above predates 
 
 ## 5. Remaining Gaps and Risks
 
-- **The cap can be filled by a secret holder (LOW, availability).** `MAX_STAGE_SEQUENCES` is shared across identities, and owned entries only leave on release, finish or shutdown. A peer that passes the coordinator matcher can prepare 4096 ids and hold them, after which honest prepares on that stage fail cleanly per request. Per-identity quotas or idle expiry of owned sequences would close it.
+- **The cap can be filled by a secret holder (LOW, availability).** `MAX_STAGE_SEQUENCES` is shared across identities, and owned entries only leave on release, finish or shutdown. A peer that passes the coordinator matcher can prepare 4096 ids and hold them, after which honest prepares on that stage fail per request. Per-identity quotas or idle expiry of owned sequences would close it.
 - **The cap is a constant.** 4096 is far above a coordinator's scheduler cache pool today, but several coordinators sharing one stage, or a much larger cache pool, would hit it with no knob to raise it. The issue chose "not configurable" deliberately.
 - **`rpc_call` cannot carry replies over 1 MiB.** Fine for the latency benchmark; a future caller with larger replies needs a new path or a parameter.
 - **Shared warning budget.** The server's capacity line and the client's at-capacity line share `HandshakeWarnClass::AtCapacity`, so a busy client side can push the server's line to debug in the same process. The per-minute summary still reports suppressed counts.
@@ -206,5 +206,5 @@ Uniform jitter over `[delay/2, delay]` desynchronizes clients that were refused 
 - Issue #2726: bound remote pipeline stage state, RPC replies and tensor shapes
 - PR #2723 (issue #2714): per-sequence ownership and fallible prepare; its "pre-claimed ids" and "sequence_owners has no cap" gaps are closed here
 - PR #2721 (issue #2716): stage tensor decode limits; item 4 adds the lower bound
-- PR #2720 (issue #2712): transport robustness follow-ups (capacity retry with backoff, `rpc_call` response on the same connection); item 5 jitters that backoff
+- PR #2720 (issue #2712): transport retry and RPC follow-ups (capacity retry with backoff, `rpc_call` response on the same connection); item 5 jitters that backoff
 - `docs/distributed.md`, "What the secret protects" and "Residual risks"

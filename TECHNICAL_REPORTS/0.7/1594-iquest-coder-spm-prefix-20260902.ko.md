@@ -2,7 +2,6 @@
 
 **작성일**: 2026-09-02
 **작성자**: mlxcel maintainers
-**리뷰어**: 구현 리뷰 사이클, 그리고 동일 가중치에 대한 mlx-lm 0.31.3 오라클과의 5개 프롬프트 그리디 비교
 **상태**: 완료 (단위 테스트 통과. 부록 A와 B의 실제 체크포인트 수치는 `models/mlx/iquest-coder-v1-7b-instruct-8bit`에서 측정했고 부록 C의 명령으로 재현된다)
 **언어**: Rust
 **위험도**: 모델 경로는 Low (순수 추가. 거부되던 `model_type` 하나가 경로를 얻을 뿐 기존 arm은 건드리지 않는다). 토크나이저 변경은 공유 코드라 Medium이며, `tokenizer_config.json`에 `"add_prefix_space": false`를 명시한 체크포인트로만 범위가 좁혀져 있다는 점이 위험도를 낮추는 근거다.

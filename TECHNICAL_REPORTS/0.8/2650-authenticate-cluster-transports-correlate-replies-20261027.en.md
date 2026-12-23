@@ -1,4 +1,4 @@
-# PR #2650: Authenticate cluster transports and correlate stage replies
+# Technical Report: PR #2650 - Authenticate cluster transports and correlate stage replies
 
 **Date**: 2026-10-27
 **Status**: Completed (report written on the PR branch before merge)
@@ -86,7 +86,7 @@ The connect side deliberately does not bind the server's advertised identity to 
 
 ### Response correlation in the coordinator
 
-`RemoteStageRequest` gained a `nonce: u64` drawn fresh from the CSPRNG per exchange (`ClusterAuth::random_u64`), and every `RemoteStageResponse` variant (`Ack`, `RunResult`, `State`, `Error`) echoes it, so forged acks and errors are rejected too, not only forged results. The entry stage stores the nonce in `PendingEntryReply` so the `RunResult` it sends after the reverse path carries the right value.
+`RemoteStageRequest` gained a `nonce: u64` drawn fresh from the CSPRNG per exchange (`ClusterAuth::random_u64`), and every `RemoteStageResponse` variant (`Ack`, `RunResult`, `State`, `Error`) echoes it, so forged acks and errors are rejected along with forged results. The entry stage stores the nonce in `PendingEntryReply` so the `RunResult` it sends after the reverse path carries the right value.
 
 `exchange` now accepts a frame only when `ExchangeMatch::reject_reason` returns `None`:
 
@@ -197,7 +197,7 @@ The review follow-ups were checked the same way: `verifier_rejects_non_ascii_mac
 **Loopback E2E.** Coordinator on 127.0.0.1:19370, stages on 19371 and 19372, HTTP on 19380 to 19382, using the `target/test-fast` binaries:
 
 - Shared `secret_file`: `/v1/chat/completions` returned HTTP 200 with a completion, and no handshake warnings were logged for liveness probes.
-- Stage-1 with a different secret: stage-1 exited at startup with `cluster authentication with peer 127.0.0.1:19371 failed: ... (secret mismatch)` (it detected its correct-secret upstream's rejection), stage-0 logged `Rejecting connection from 127.0.0.1: cluster handshake failed`, and the coordinator could not reach the exited stage (HTTP 503). In the first run, before the two robustness changes (the `exited` select and debug-level logging of liveness probes), the stages logged the mismatch in both directions and the coordinator logged `Failed to load model: cluster authentication with peer 127.0.0.1:19372 failed` and answered HTTP 501 from the no-model path.
+- Stage-1 with a different secret: stage-1 exited at startup with `cluster authentication with peer 127.0.0.1:19371 failed: ... (secret mismatch)` (it detected its correct-secret upstream's rejection), stage-0 logged `Rejecting connection from 127.0.0.1: cluster handshake failed`, and the coordinator could not reach the exited stage (HTTP 503). In the first run, before adding the `exited` select and debug-level logging of liveness probes, the stages logged the mismatch in both directions and the coordinator logged `Failed to load model: cluster authentication with peer 127.0.0.1:19372 failed` and answered HTTP 501 from the no-model path.
 - No secret from any source: the coordinator exited 1 with the message naming `--cluster-secret-file`, both env vars and `secret_file`.
 
 These real-model and E2E runs were repeated after the review changes with the rebuilt binary, with the same outcomes.

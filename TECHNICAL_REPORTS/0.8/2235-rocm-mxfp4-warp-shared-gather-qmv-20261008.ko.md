@@ -1,11 +1,8 @@
 # 기술 보고서: PR #2235 - warp-shared gather_qmv 커널에 mxfp4 경로 추가
 
-**날짜**: 2026-10-08
-
+**작성일**: 2026-10-08
 **상태**: gfx1151 호스트(ROCm/HIP)에서 구현 및 검증 완료. 코드 head `16be6bf9`, main `6cd0139d` 기준, PR 열림, 머지 대기. #2178 종료.
-
 **언어**: C++/HIP(ROCm 오버레이 `qmm.hip`), Rust(`tests/rocm_mxfp4_quant.rs`의 신규 테스트, 수정 `tests/rocm_gather_qmm_expert_batched.rs`), Markdown(`patches-rocm/LOCAL_FIXES.md`, 벤치마크 페이지)
-
 **위험도**: 낮음에서 중간. 새 경로는 그룹 크기 32이고 `K % 32 == 0`인 bf16 mxfp4 `gather_qmm`에 기본으로 켜지므로 gpt-oss의 모든 디코드 스텝이 이 경로를 탄다. 합산 순서가 행별 커널과 달라 일부 bf16 출력이 마지막 비트에서 다르다. `MLX_ROCM_GATHER_QMV_USE_WARP=0`으로 이전 커널로 돌아간다. f16과 f32 mxfp4, mxfp8, affine 디스패치는 바뀌지 않는다. Metal과 CUDA 코드 경로는 건드리지 않는다.
 
 ## 요약

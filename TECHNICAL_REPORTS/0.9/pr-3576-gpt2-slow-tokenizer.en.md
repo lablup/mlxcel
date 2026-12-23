@@ -1,7 +1,9 @@
-# PR #3576: Build a tokenizer from GPT-2 slow files (vocab.json + merges.txt)
+# Technical Report: PR #3576 - Build a tokenizer from GPT-2 slow files (vocab.json + merges.txt)
 
 **Date**: 2026-11-30
 **Status**: PR open (closes #3569). CPU and CUDA verification on spark-102 (GB10); the Metal build was not run
+**Languages**: Rust, Python
+**Risk Level**: Low
 
 ## Executive Summary
 

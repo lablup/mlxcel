@@ -1,12 +1,10 @@
 # Technical Report: PR #2205 - One prefill plan and one trim hook for the CLI and the server
 
 **Date**: 2026-10-07
-
 **Status**: Implemented and verified on GB10; pending merge.
-
 **Languages**: Rust, Markdown
-
 **Risk Level**: Medium.
+
 - Every CLI and server prefill now executes one plan, and the server's default prefill chunk changes from 512 to 2048.
 - Greedy output on three real checkpoints is unchanged before and after.
 - The new default's effect on concurrent decode latency is not measured yet; the epic's end-of-run benchmark covers it.

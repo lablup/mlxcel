@@ -1,6 +1,9 @@
-# CUDA RoPE FMA 수치 복원
+# 기술 보고서: PR #3827 - CUDA RoPE FMA 수치 복원
 
-[PR #3827](https://github.com/lablup/mlxcel/pull/3827) · 2026년 12월 6일 · 이슈 #3825
+**작성일**: 2026-12-06
+**상태**: 완료
+**언어**: Rust, C++
+**위험도**: 낮음
 
 ## 요약
 

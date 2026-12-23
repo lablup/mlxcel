@@ -1,7 +1,9 @@
-# PR #3370: OpenXLA Mamba2 config, mixer schedule and state-threaded graphs
+# Technical Report: PR #3370 - OpenXLA Mamba2 config, mixer schedule and state-threaded graphs
 
 **Date**: 2026-11-24
 **Status**: PR open (closes #3338, epic #564 Phase 1 unit U2). Validated on ROCm gfx1151 with IREE `local-task` and `hip`. Not reachable from `generate`: the shim state buffers and the runtime are #3339, ragged decode with per-slot state is #3340.
+**Languages**: Rust, Python, Shell
+**Risk Level**: Low
 
 ## Executive Summary
 
@@ -157,9 +159,9 @@ Unit tests: 16 in `emitter/recurrent_tests.rs` (config parse and state ABI, atte
 
 ## 7. Learning Points
 
-- Make a schedule the single source of layer structure and let shared code ask questions of it (`has_kv_cache`, `is_recurrent`, `state_tensors`). With every existing config defaulting to the old answers, byte-identical goldens fall out, and hybrids need data rather than new branches.
+- Store layer structure once in the schedule and let shared code query it (`has_kv_cache`, `is_recurrent`, `state_tensors`). With every existing config defaulting to the old answers, byte-identical goldens fall out, and hybrids need data rather than new branches.
 - A fallible emitter is a better refusal than a panic or a degraded graph: the caller decides whether to skip the entry or fail, and the message names the model type.
 - A safetensors header is a claim, not evidence. Shapes from a header only bound a config when each entry is backed by its exact byte span in the file; otherwise a few-KB file can request arbitrary graph sizes.
-- Bound products of untrusted dims, not just the factors. `H*P` and `G*N` were each tied to a tensor shape, but the state `H*P*N` was not until it was tied to the `in_proj` element count.
+- Bound products of untrusted dims as well as individual factors. `H*P` and `G*N` were each tied to a tensor shape, but the state `H*P*N` was not until it was tied to the `in_proj` element count.
 - When a precision gate fails, reproduce the error inside the reference before changing the graph. Rounding HF's own `nn.Linear` inputs to f16 reproduced the drift, located it in `in_proj`, and showed no graph-side fix exists.
 - Check the configuration the runtime will actually use. The model check first ran the config's projection layout, not the `InOut` layout `IreeLlama` emits; the numbers happened to match, but the check would not have covered #3339's path.

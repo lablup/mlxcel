@@ -1,4 +1,4 @@
-# 기술 리포트: PR #3678 - feat: load ModelOpt MIXED_PRECISION FP8 layers as mxfp8
+# 기술 보고서: PR #3678 - feat: load ModelOpt MIXED_PRECISION FP8 layers as mxfp8
 
 **작성일**: 2026-12-02
 **상태**: 검토 중 (open PR, #3201 close 예정)

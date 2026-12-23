@@ -1,4 +1,4 @@
-# PR #2749: Add a barrier to MLX CUDA layer_norm block reductions
+# Technical Report: PR #2749 - Add a barrier to MLX CUDA layer_norm block reductions
 
 **Date**: 2026-10-30 (report written pre-merge; the PR was open and in draft at the time)
 **Status**: Open PR, validated on CUDA (GB10, sm_121) only. Other CUDA architectures were not run; Metal and ROCm do not compile this file

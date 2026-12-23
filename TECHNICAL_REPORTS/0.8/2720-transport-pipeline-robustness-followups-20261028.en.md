@@ -1,4 +1,4 @@
-# PR #2720: Transport and remote pipeline robustness follow-ups
+# Technical Report: PR #2720 - Transport and remote pipeline robustness follow-ups
 
 **Date**: 2026-10-28 (written before merge; the PR is open as a draft)
 **Status**: Implementation complete at 89f5c196; the implementation review and the security and performance review both found no CRITICAL, HIGH or MEDIUM issues; the local gate passed on GB10 (spark-102); main merged in at 1ecb25cc; hosted CI pending at the time of writing

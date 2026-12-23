@@ -4,7 +4,7 @@
 **작성자**: mlxcel contributors
 **상태**: 문서화된 parity 후속 과제를 포함해 완료
 **언어**: Rust, Markdown
-**위험도**: Medium
+**위험도**: 중간
 
 ---
 

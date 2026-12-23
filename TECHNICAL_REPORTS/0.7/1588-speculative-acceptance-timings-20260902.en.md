@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-02
 **Author**: mlxcel maintainers
-**Reviewer**: implementation and security review cycle
 **Status**: Completed (unit and route coverage green; the real target/drafter end-to-end check is run by the merge orchestrator, see Appendix C)
 **Languages**: Rust
 **Risk Level**: Low (additive optional response fields; the non-speculative decode path is unchanged in both cost and wire shape)

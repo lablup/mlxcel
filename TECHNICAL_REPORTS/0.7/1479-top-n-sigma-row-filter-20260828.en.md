@@ -1,11 +1,8 @@
 # Technical Report: PR #1479 - Top-n-sigma logit filtering with a row-filter hook
 
 **Date**: 2026-08-28
-
 **Status**: Completed
-
 **Languages**: Rust
-
 **Risk Level**: Medium
 
 ## Executive Summary

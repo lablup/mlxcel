@@ -2,7 +2,6 @@
 
 **Date**: 2026-08-07
 **Author**: mlxcel maintainers
-**Reviewer**: implementation and security review cycle
 **Status**: Partial (the class is swept and guarded; the minimal ordered test pair issue #1054 asks for is not delivered and is not guessed at)
 **Languages**: C++, Python, YAML, Markdown
 **Risk Level**: High (one of the three swept sites is reachable in production sampling, CUDA only)

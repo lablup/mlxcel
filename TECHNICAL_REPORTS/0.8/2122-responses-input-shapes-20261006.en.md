@@ -1,12 +1,9 @@
 # Technical Report: Issue #2122 - Accept untyped items and output_text parts in /v1/responses input
 
 **Date**: 2026-10-06
-
 **Status**: Implemented and validated on GB10, awaiting merge.
-
-**Language**: Rust (Responses request types, input translator, tests), Markdown
-
-**Risk**: Low (input is only accepted where it was previously a 422 or a 400; typed inputs parse and lower exactly as before)
+**Languages**: Rust (Responses request types, input translator, tests), Markdown
+**Risk Level**: Low (input is only accepted where it was previously a 422 or a 400; typed inputs parse and lower exactly as before)
 
 ## Summary
 

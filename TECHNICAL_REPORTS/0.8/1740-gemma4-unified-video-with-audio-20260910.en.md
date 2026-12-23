@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-10
 **Author**: mlxcel maintainers
-**Reviewer**: implementation plus review follow-up cycle
 **Status**: Completed (validated on Apple Silicon / Metal against `models/gemma-4-12b-it-4bit`; the `--workspace` gate was not run locally because the machine is shared, and the narrow scopes plus CI cover it)
 **Languages**: Rust, Markdown
 **Risk Level**: Medium (one family gains a capability, a refusal every generation route shared moves to the HTTP boundary, and two non-generating fronts gain a media gate they never had)
@@ -13,7 +12,7 @@
 
 `Gemma4UnifiedModel::merge_multimodal` has always taken images, video frames, audio features and an audio mask in one call. Neither entry point would hand it all four: the CLI errored on `--video` with `--audio`, and the server refused twice, once in `prepare_chat_request_with_cache` and again in the worker. A clip with its soundtrack is the natural input for an encoder-free unified checkpoint, so the refusal is lifted for `gemma4_unified` and kept, byte for byte, for every other family.
 
-The interesting part is not the lifting, it is where the check had to end up. Request preparation renders a template and never sees the loaded model, so it cannot separate a checkpoint that merges both modalities from one that consumes each alone. Moving the check into `media_capability_rejection` at the HTTP boundary put it in front of a fetch, and that immediately exposed two fronts that render a chat body without ever calling the boundary: the disaggregated router and the three prompt-inspection routes. The third commit closes both. Along the way the audio decode moved ahead of the video decode, because a few kilobytes of malformed audio should not buy a full ffmpeg decode of every clip plus a patch projection over every sampled frame.
+The main complication came from where the check had to end up. Request preparation renders a template and never sees the loaded model, so it cannot separate a checkpoint that merges both modalities from one that consumes each alone. Moving the check into `media_capability_rejection` at the HTTP boundary put it in front of a fetch, and that immediately exposed two fronts that render a chat body without ever calling the boundary: the disaggregated router and the three prompt-inspection routes. The third commit closes both. Along the way the audio decode moved ahead of the video decode, because a few kilobytes of malformed audio should not buy a full ffmpeg decode of every clip plus a patch projection over every sampled frame.
 
 The cleanest evidence that the two expansions coexist is arithmetic: the combined prompt is 637 tokens, which is exactly 537 (video only) plus 95 for the audio run plus the 5 extra text tokens the longer prompt contributes.
 

@@ -1,11 +1,8 @@
 # Technical Report: PR #2164 - Batch Sorted mxfp4 gather_qmm Prefill by Expert
 
 **Date**: 2026-10-07
-
 **Status**: Implemented and verified on the gfx1151 host; head `e87ffa7d` (up to date with origin/main `5c851fc4`), PR open, pending merge.
-
 **Languages**: HIP C++ (`src/lib/mlx-cpp/patches-rocm/mlx/backend/rocm/quantized/qmm.hip`), Rust (`tests/rocm_gather_qmm_expert_batched.rs`), Markdown (`LOCAL_FIXES.md`, two benchmark pages)
-
 **Risk Level**: Low to medium (one kernel arm and one dispatch condition in the ROCm overlay, on by default; no Metal or CUDA file is touched, and `MLX_ROCM_GATHER_QMV_EXPERT_BATCHED=0` restores the previous dispatch)
 
 ## Executive Summary

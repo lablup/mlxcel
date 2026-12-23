@@ -1,4 +1,4 @@
-# PR #4114 - Validate kimi_linear MLA quantized planes through the core loader
+# Technical Report: PR #4114 - Validate kimi_linear MLA quantized planes through the core loader
 
 **Date**: 2026-12-19
 **Status**: Complete (closes #4113; no real Kimi or GLM-5 Next checkpoint was loaded)
