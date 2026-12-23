@@ -366,7 +366,7 @@ fn ensure_supported_muse_vlm_config(config: &MuseGlimmerConfig) -> Result<()> {
     config.validate().map_err(anyhow::Error::msg)?;
     if config.vision_config.patch_temporal != 2 {
         return Err(anyhow::anyhow!(
-            "Muse Glimmer VLM supports a temporal patch size of 2 only; got patch_temporal {}",
+            "Muse Glimmer VLM supports patch_temporal 2 only, got {}; other video temporal layouts are not supported",
             config.vision_config.patch_temporal
         ));
     }
