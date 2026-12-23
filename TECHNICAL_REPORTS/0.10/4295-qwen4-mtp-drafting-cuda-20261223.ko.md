@@ -88,6 +88,8 @@ Qwen3.8-Flash-Next와 Qwen4-35B-A3B (`qwen4_exp`)의 MTP 드래프팅과 prompt 
 - CLI `mlxcel generate --draft-model`은 수정 전에도 코드 재작성 프롬프트에서 classic CLI 실행과 같았습니다. CLI의 classic prefill에는 prompt cache도 snapshot 경계도 없기 때문입니다. 후속 턴 수정 뒤에도 oQ4e의 CLI MTP와 `--prompt-lookup` 텍스트는 세 프롬프트에서 classic과 바이트 단위로 같습니다(첫 프롬프트 `[MTP acceptance: rounds=46 proposed=138 accepted=73 ...]`).
 - `cargo clippy --release --features cuda --lib --tests --bin speculative_bench -- -D warnings`, `cargo fmt --check`, `check_used_by.py`, `check_env_var_docs.py`가 통과합니다.
 
+**병합 게이트(오케스트레이터, main 병합 후).** main이 새 `prefill_capture` 필드 없이 배치 DFlash 행 컨텍스트(`dflash_rows.rs`, #4322)를 추가했기에, 모든 배치 burst처럼 `None`을 넘기도록 고쳤습니다. 그 head에서 계약 검사 네 개, fmt, clippy(`--lib --tests --bin speculative_bench -D warnings`)가 통과했습니다. 128 토큰 코드 프롬프트는 MTP에서 oQ4e(35 rounds, acceptance 0.876)와 NVFP4(39 rounds, 0.761), prompt lookup에서 oQ4e(drafted 17 rounds) 모두 classic과 바이트 단위로 같았습니다. lib 필터 `qwen4_exp gated_delta speculative mtp_prefill_capture scheduler_burst burst_prefill_capture dflash`를 ignored 테스트까지 포함해 실행하면 684개 중 681개가 통과합니다. 실패 세 개는 opt-in 테스트입니다. 두 개는 자체 체크포인트 변수가 필요하며(NVFP4 팩 테스트는 변수를 주면 통과), Muse Glimmer 배치 검증 조사 테스트(#4322)는 이 PR이 바꾸지 않는 코드를 다룹니다.
+
 ## 5. 알려진 한계
 
 - 후속 턴이 어느 cached prefix에서 이어지는지는 그 턴의 #1144 warm-up이 턴 도착 전에 실행됐는지에 달려 있고, classic 서버도 마찬가지입니다(대기 없이 보낸 classic 대화 B의 2턴은 prompt end에서, 모든 3턴은 자기 boundary에서 이어짐). 양쪽 서버가 같은 prefix에서 이어지면 응답은 항상 classic과 같았습니다. 대기 없이 보낸 경우 2턴에서 legacy burst는 이 경쟁에서 졌고 classic 서버는 이겨서 응답이 달랐습니다.
