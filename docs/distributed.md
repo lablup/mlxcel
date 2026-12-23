@@ -870,10 +870,14 @@ of metadata:
 | All handoffs in flight on one decode node | 16 GiB | The decode node refuses the new handoff. |
 | Transfer time | 55 seconds, whatever the size | The request fails with `the KV transfer timed out after 55 s` and the number of acknowledged bytes. |
 | Time without a new part | about 20 seconds | The decode node drops the handoff. |
+| Decode slots | `--max-batch-size` | The reservation waits for a slot, before any KV is sent. |
+| Wait for a decode slot | about 20 seconds, 64 reservations | The request fails with `the decode node had no free batch slot within 20 s`. |
 
 The decode node acknowledges each part before the next one is sent, runs a decode
 step for its active streams in between, and imports the KV only after the size
-and the digest of the whole payload match.
+and the digest of the whole payload match. A grant holds a slot of the decode
+batch from the reservation until the handoff ends, so a granted handoff is never
+refused for a full batch.
 
 Plan for these when prompts are long:
 
@@ -882,20 +886,27 @@ Plan for these when prompts are long:
   node slow a transfer down, because it takes at most one part per decode step.
 - **Memory**: beside the KV in its own pool, a prefill node holds one serialized
   copy of the payload for the whole handoff, and a second one while it builds it.
-  A decode node holds the arriving bytes, then two copies for a moment at the
-  import. Frames that wait for the role loop add at most 512 MiB, plus the one
-  each connection is reading.
-- **Import pause**: the import runs between two decode steps and holds every
-  active stream. On an M1 Ultra with other work running, one active stream paused
-  for 0.2 to 0.5 seconds at 0.3 GiB and 0.4 to 0.6 seconds at 0.8 GiB.
-- **Full decode batch**: a decode node checks for a free slot at the import, so a
-  full batch refuses the handoff only after the whole transfer.
+  A decode node holds the arriving bytes until the end of the import. Frames
+  that wait for the role loop add at most 512 MiB, plus the one each connection
+  is reading.
+- **Import**: the decode node writes the KV into its pool in steps of about
+  32 MiB, with a decode step for its active streams after each (issue #4353). The
+  pause of an active stream therefore depends on the step and not on the prompt.
+  On an M1 Ultra with other work running, the longest pause was typically about
+  0.06 seconds at both 0.3 and 0.8 GiB (0.17 at worst), where the same runs
+  without steps paused for up to 0.5 and 0.7 seconds. A decode node imports one
+  handoff at a time.
+- **Full decode batch**: waiting reservations get slots in arrival order. A
+  prefill node serves one request at a time, so one that waits holds up the
+  requests behind it. Size `--max-batch-size` for the expected streams.
 
 Upgrade prefill and decode nodes together. A decode node without multi-part
 handoffs keeps the one-frame limit, which a newer prefill node learns after it has
 computed the prompt but before it sends any KV; the request then fails with an
 error that says so. Releases up to v0.10.0-beta.2 never answer the handoff
-request, so every handoff to such a decode node fails after 10 seconds.
+request, so every handoff to such a decode node fails after 10 seconds. An older
+prefill node waits for a decode slot too, but reports the refusal as
+`handoff refused`.
 
 ### HTTP on a prefill or decode node
 
@@ -931,8 +942,9 @@ second signal exits `1` at once
 ([graceful shutdown](server-features.md#graceful-shutdown)). An idle prefill or
 decode node exits within a few seconds. With work in progress:
 
-- **Decode**: new handoffs, and handoffs whose KV has not arrived, are refused
-  at once, so the router gets an error instead of a timeout. Active streams
+- **Decode**: new handoffs, and handoffs whose KV has not arrived or is not
+  completely imported, are refused at once, so the router gets an error instead
+  of a timeout. So are reservations that wait for a decode slot. Active streams
   keep decoding for up to `--shutdown-timeout` seconds (default `30`, `0` ends
   them at once), capped at 90. A stream still active then ends with an error
   result.

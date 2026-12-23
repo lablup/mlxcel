@@ -825,3 +825,32 @@ async fn a_stalled_transfer_times_out_and_cancels_its_grant() {
         "{error}"
     );
 }
+
+/// A repeat of the payload joins the running import, and the sender is not
+/// idle while it waits for the end of a long one.
+#[test]
+fn a_running_import_keeps_its_grant_and_takes_no_repeat() -> anyhow::Result<()> {
+    let now = Instant::now();
+    let mut leases = Reservations::new(2, [3; 32], 4, 4, 1 << 20);
+    let grant = grant(&mut leases, 1, now)?;
+    let deliver = |leases: &mut Reservations| {
+        let frame = TransportMessage::TensorData {
+            tensor_id: grant.ticket.tag(),
+            shape: vec![TOTAL],
+            data: grant.data.clone(),
+        };
+        leases.begin_import("p", &grant.header, frame, now)
+    };
+    assert!(matches!(deliver(&mut leases)?, Arrival::Import(_)));
+    assert!(matches!(deliver(&mut leases)?, Arrival::Running));
+    for _ in 0..60 {
+        leases.sweep(now);
+    }
+    assert_eq!(leases.take_refused(), []);
+    leases.imported("p", grant.ticket, now)?;
+    assert!(matches!(
+        deliver(&mut leases)?,
+        Arrival::Duplicate(Control::Status(_, Phase::Imported))
+    ));
+    Ok(())
+}

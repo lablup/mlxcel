@@ -57,6 +57,8 @@ struct Job {
     /// Keeps the payload until the import is over: see [`discard`].
     payload: Bytes,
     stage: Stage,
+    started: Instant,
+    steps: u32,
 }
 
 enum Stage {
@@ -142,6 +144,8 @@ impl Imports {
             stream,
             payload,
             stage: Stage::Parsing(task, request),
+            started: now,
+            steps: 0,
         });
         Ok(())
     }
@@ -209,11 +213,13 @@ impl ServingCoordinator {
     ) {
         let Some(Job {
             stage: Stage::Writing(import),
+            steps,
             ..
         }) = &mut imports.current
         else {
             return;
         };
+        *steps += 1;
         let step = scheduler.step_handoff_import(import);
         if matches!(step, Ok(false)) {
             return;
@@ -225,6 +231,12 @@ impl ServingCoordinator {
             return;
         };
         let (peer, ticket) = (job.peer, job.ticket);
+        tracing::debug!(
+            request_id = job.stream.request_id,
+            steps = job.steps,
+            elapsed = ?job.started.elapsed(),
+            "native handoff import ended"
+        );
         let row = match step {
             Ok(_) => scheduler.finish_handoff_import(import),
             Err(error) => {
