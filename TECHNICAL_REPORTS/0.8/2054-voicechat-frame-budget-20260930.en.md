@@ -1,11 +1,8 @@
 # Technical Report: PR #2054 - VoiceChat streaming under the 80 ms frame budget
 
 **Date**: 2026-09-30
-
 **Status**: Implemented and validated on the Apple M1 Ultra with both the 4-bit and 8-bit checkpoints; pending merge.
-
 **Languages**: Rust
-
 **Risk Level**: Low. Output is byte-identical to the previous binary; the only runtime cost is about 2.7 GB of extra resident memory.
 
 ## Executive Summary

@@ -1,7 +1,6 @@
 # Technical Report: PR #2918 - feat(speculative): use a qwen4_exp checkpoint's own mtp.* head as the drafter
 
 **Date**: 2026-11-10
-**Reviewer**: -
 **Status**: Completed
 **Languages**: Rust
 **Risk Level**: Low

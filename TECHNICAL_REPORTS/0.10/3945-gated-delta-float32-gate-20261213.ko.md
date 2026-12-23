@@ -1,7 +1,6 @@
-# PR #3945: CUDA에서 gated-delta decay gate를 float32로 유지
+# 기술 보고서: PR #3945 - CUDA에서 gated-delta decay gate를 float32로 유지
 
 **작성일**: 2026-12-13
-**리뷰어**: -
 **상태**: 후속 조치 필요 (작성 시점에 열려 있음; #3931을 닫음; GB10 sm_121에서만 측정; Metal은 실행하지 않음; bf16 trace에서 chunk 1, position 746에 새로 생긴 불일치 하나는 원인 미상; CUDA single-token decode는 여전히 gated-delta state를 bf16으로 유지)
 **언어**: Rust
 **위험도**: 중간 (모든 `compute_g` 호출자의 CUDA 수치와 그에 따른 greedy 출력이 바뀐다: Qwen3Next, SenseNova Loop를 포함한 Qwen3.5, KimiLinear, lower bound 없는 KimiK3, OlmoHybrid)
@@ -63,7 +62,7 @@ GB10, `MLX_ENABLE_TF32=0`, mlx-vlm `4a59281a`, `fdca3e58d` 시점의 corpus, `20
 | bf16 수정 전 | 2 / 3294 | 418 | +0.62% | 0.097 | 0.00004 |
 | bf16 수정 후 | 1 / 3294 | 143 | +0.12% | 0.032 | 0.00003 |
 
-#3866 bf16 baseline은 2 / 3298, +0.41%, 0.0953이었고 두 arm 모두 그 안에 있다. top-1 차이가 두 arm에서 약 3분의 2씩 줄었는데, 이는 한 row를 고친 것이 아니라 체계적 오차를 없앤 것과 맞는다.
+#3866 bf16 baseline은 2 / 3298, +0.41%, 0.0953이었고 두 arm 모두 그 안에 있다. top-1 차이가 두 arm에서 약 3분의 2씩 줄었는데, 이는 한 row만 고친 것이 아니라 전반적인 반올림 오차를 없앤 것과 맞는다.
 
 bf16 decided disagreement 하나가 새로 생겼다: chunk 1, position 746(NLL 수정 전 0.0003, 수정 후 2.53, reference gap 7.9). 이 위치에서는 reference가 불안정하다: mlx-vlm bf16은 4096 폭 단일 forward에서 7.06, 8192 폭에서 0.003이고, float32는 0.005다. 4096 폭 단일 mlxcel forward는 0.002이므로 뒤집힘은 mlxcel의 2048 + 2048 분할에서만 나타난다. mlx-vlm 자체의 분할 실행은 0.005이므로 이 row는 해명되지 않았고 후속 조치에 올린다.
 

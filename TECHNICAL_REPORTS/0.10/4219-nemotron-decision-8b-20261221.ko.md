@@ -1,9 +1,9 @@
-# PR #4219 - NVIDIA Nemotron 3.5 Decision 8B 결정 패밀리 지원
+# 기술 보고서: PR #4219 - NVIDIA Nemotron 3.5 Decision 8B 결정 패밀리 지원
 
-**Date**: 2026-12-21
-**Status**: Complete (closes #4162)
-**Languages**: Rust, Python (fixture 생성기), Markdown
-**Risk Level**: Medium (Nemotron-3-Embed의 양방향 루프를 `Ministral3Model`로 옮기고, 공용 decision worker의 캐시 및 취소 동작을 바꿈)
+**작성일**: 2026-12-21
+**상태**: Complete (closes #4162)
+**언어**: Rust, Python (fixture 생성기), Markdown
+**위험도**: 중간 (Nemotron-3-Embed의 양방향 루프를 `Ministral3Model`로 옮기고, 공용 decision worker의 캐시 및 취소 동작을 바꿈)
 
 ## Executive Summary
 

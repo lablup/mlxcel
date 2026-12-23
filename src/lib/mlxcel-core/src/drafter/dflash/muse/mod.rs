@@ -33,16 +33,17 @@
 //!   `vocab_size`, both checked against the bound target instead
 //!   ([`config`]).
 //!
-//! The first draft round consumes EVERY prompt row (the drafter's context
-//! window holds the prompt), so the server pairs it with
-//! `FirstHiddenRows::EveryPromptRow`, like the LFM2 DSpark drafter.
+//! The first draft round consumes every prompt row the context window holds,
+//! so the server pairs it with `FirstHiddenRows::EveryPromptRow`, like the
+//! LFM2 DSpark drafter. The rows of a longer prompt that the target did not
+//! capture are counted through `Drafter::skip_context` (issue #4308).
 
 pub mod attention;
-mod batched;
 pub mod cache;
 pub mod config;
 pub mod drafter;
 pub mod model;
+mod rows;
 
 pub use attention::{
     MuseAssistantAttention, bidirectional_sliding_mask, bidirectional_sliding_mask_bool,

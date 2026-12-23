@@ -1,8 +1,9 @@
-# PR #2331: Stop printing internal state as WebUI user copy
+# Technical Report: PR #2331 - Stop printing internal state as WebUI user copy
 
 **Date**: 2026-10-16
 **Status**: Implemented and verified on CUDA (GB10) with a real checkpoint before merge; sub-row labels are still raw field names (see "Not verified and follow-up")
-**Risk**: Low to medium (the opt-in `/settings` response shape changes; `/ui-api/v1` and the serving path do not)
+**Languages**: Rust, TypeScript
+**Risk Level**: Low to medium (the opt-in `/settings` response shape changes; `/ui-api/v1` and the serving path do not)
 
 ## Summary
 

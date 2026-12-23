@@ -1,11 +1,8 @@
-# PR #4292 - Load InternLM3 token ids from tokenizer.model
+# Technical Report: PR #4292 - Load InternLM3 token ids from tokenizer.model
 
 **Date**: 2026-12-23
-
 **Status**: Complete, report recorded before merge (closes #4264, part of epic #4242)
-
 **Languages**: Rust (tokenizer), Markdown (supported-models docs)
-
 **Risk Level**: Medium (a re-saved InternLM3 directory changes tokenizer backend and loses structured outputs and `--lang-bias`)
 
 ## Executive Summary

@@ -298,17 +298,15 @@ mod tests {
     /// One real gpt-oss-20b-mxfp4 expert (expert 0 of layer 0's `down_proj`
     /// bank), resolved by the shared plan from its header and dequantized
     /// through the XLA path, must match MLX's own `dequantize` of the same
-    /// bytes, which is what the MLX loader runs. Skips when the checkpoint is
-    /// not present (CI).
+    /// bytes, which is what the MLX loader runs.
     #[test]
+    #[ignore = "requires the gpt-oss-20b-mxfp4 checkpoint under models/"]
     fn real_gpt_oss_mxfp4_expert_matches_mlx_dequantize() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../models/gpt-oss-20b-mxfp4");
         let index = dir.join("model.safetensors.index.json");
-        let Ok(index_text) = std::fs::read_to_string(&index) else {
-            eprintln!("skipping: {} is not present", dir.display());
-            return;
-        };
+        let index_text = std::fs::read_to_string(&index)
+            .unwrap_or_else(|e| panic!("read {}: {e}", index.display()));
         let index: serde_json::Value = serde_json::from_str(&index_text).unwrap();
         let prefix = "model.layers.0.mlp.experts.down_proj";
         let shard = dir.join(

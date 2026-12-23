@@ -89,8 +89,10 @@ pub(crate) trait ResponseEventSink: Send + Sync {
     fn record_terminal(&self, response: &ResponseObject);
     /// Retire cancel registration; true when a cancel was acknowledged (replaces finish_in_flight).
     fn finish_registration(&self) -> bool;
-    /// Generation is over: a reader leaving from here on is not a cancel.
-    fn generation_finished(&self);
+    /// Generation is over: a reader leaving from here on is not a cancel, nor
+    /// was one that left while the tokens of a generation that `ran_to_end`
+    /// were still being delivered.
+    fn generation_finished(&self, ran_to_end: bool);
 }
 
 /// Everything the blocking generation task needs, produced by
@@ -372,8 +374,8 @@ impl ResponseEventSink for RunEvents {
         self.sink.finish_registration()
     }
 
-    fn generation_finished(&self) {
-        self.sink.generation_finished();
+    fn generation_finished(&self, ran_to_end: bool) {
+        self.sink.generation_finished(ran_to_end);
     }
 }
 
@@ -713,7 +715,7 @@ pub(crate) fn drive_response_run(
             },
         );
     // Generation is over: from here a client disconnect is not a cancel.
-    events.generation_finished();
+    events.generation_finished(result.as_ref().is_ok_and(|r| r.ran_to_end));
     // A background run that produced a result without any progress callback
     // still opens its stream before the items below.
     if background_opening.is_some() && result.is_ok() {
@@ -1156,13 +1158,10 @@ pub(super) fn streamed_output_text(items: &[ResponseOutputItem]) -> String {
 /// response is persisted the way the streaming route always has, and the
 /// in-flight cancel registration is the response store's.
 pub(crate) struct SseResponseSink {
-    /// The sender used while generation runs: a closed channel flips the
-    /// request's cancellation token, so a disconnect aborts generation.
+    /// While generation runs, a disconnect flips the request's cancellation
+    /// token and aborts it; after [`ResponseStreamSender::generation_finished`]
+    /// it cancels nothing.
     sender: ResponseStreamSender,
-    /// The sender for the events after generation, whose closed channel
-    /// cancels nothing ([`ResponseStreamSender::after_generation`]).
-    after_generation: ResponseStreamSender,
-    generation_over: AtomicBool,
     state: AppState,
     request: Arc<CreateResponseRequest>,
     translated: Arc<TranslatedRequest>,
@@ -1227,9 +1226,7 @@ impl SseResponseSink {
             }
         }
         Self {
-            after_generation: sender.after_generation(),
             sender,
-            generation_over: AtomicBool::new(false),
             state: state.clone(),
             request,
             translated,
@@ -1240,12 +1237,7 @@ impl SseResponseSink {
 
 impl ResponseEventSink for SseResponseSink {
     fn emit(&self, event: &ResponseStreamEvent) {
-        let sender = if self.generation_over.load(Ordering::Acquire) {
-            &self.after_generation
-        } else {
-            &self.sender
-        };
-        let _ = sender.send_event(event);
+        let _ = self.sender.send_event(event);
     }
 
     fn on_started(&self) {}
@@ -1279,8 +1271,8 @@ impl ResponseEventSink for SseResponseSink {
             .is_some_and(|store| store.finish_in_flight(&self.response_id))
     }
 
-    fn generation_finished(&self) {
-        self.generation_over.store(true, Ordering::Release);
+    fn generation_finished(&self, ran_to_end: bool) {
+        self.sender.generation_finished(ran_to_end);
     }
 }
 

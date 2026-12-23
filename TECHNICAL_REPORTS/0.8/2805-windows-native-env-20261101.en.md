@@ -1,4 +1,4 @@
-# PR #2805: Make environment set from Rust reach MLX's getenv on Windows
+# Technical Report: PR #2805 - Make environment set from Rust reach MLX's getenv on Windows
 
 **Date**: 2026-11-01 (generated before merge)
 **Status**: In review

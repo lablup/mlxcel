@@ -1,7 +1,8 @@
-# PR #3554: Publish the chart to GHCR and add Docker and Kubernetes docs
+# Technical Report: PR #3554 - Publish the chart to GHCR and add Docker and Kubernetes docs
 
 **Date**: 2026-11-29
 **Status**: Merged (closes #3487), squash commit `1c55de0b`. Last unit of epic #3488. Packaging was checked against a local OCI registry and kind; the GHCR push and the chart attestation have not run yet
+**Languages**: Python, Shell, YAML
 **Risk Level**: Low to Medium (release workflow change with registry write permissions, plus user documentation; no product code changed)
 
 ## Executive Summary

@@ -1219,7 +1219,6 @@ mod tests {
     use std::fs::File;
     use std::io::Read;
     use std::path::PathBuf;
-    use std::process::Command;
 
     use super::*;
 
@@ -1280,7 +1279,7 @@ mod tests {
         let input = std::env::temp_dir().join(format!("{stem}.mlir"));
         let output = std::env::temp_dir().join(format!("{stem}.vmfb"));
         std::fs::write(&input, graph).expect("write temporary StableHLO");
-        let result = Command::new(compiler)
+        let result = crate::tool_process::tool_command(compiler)
             .arg("--iree-input-type=stablehlo")
             .arg("--iree-hal-target-device=local")
             .arg("--iree-hal-local-target-device-backends=llvm-cpu")

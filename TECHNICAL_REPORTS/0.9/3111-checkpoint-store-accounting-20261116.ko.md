@@ -1,10 +1,9 @@
-# 기술 리포트: PR #3111 - state checkpoint 집계와 orphan sweep 범위 제한
+# 기술 보고서: PR #3111 - state checkpoint 집계와 orphan sweep 범위 제한
 
 **작성일**: 2026-11-16
 **상태**: PR 열림 (#3058 해결)
-**검토자**: 독립 검토, CRITICAL/HIGH/MEDIUM 없음
 **언어**: Rust
-**위험도**: Low
+**위험도**: 낮음
 
 ---
 

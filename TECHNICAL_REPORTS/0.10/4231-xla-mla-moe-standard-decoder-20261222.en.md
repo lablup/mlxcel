@@ -1,4 +1,4 @@
-# PR #4231 - MLA with MoE on the OpenXLA standard decoder path
+# Technical Report: PR #4231 - MLA with MoE on the OpenXLA standard decoder path
 
 **Date**: 2026-12-22
 **Status**: Complete, report recorded before merge (closes #4197, part of epic #4202)

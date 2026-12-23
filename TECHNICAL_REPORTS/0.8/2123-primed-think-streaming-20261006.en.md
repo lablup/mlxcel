@@ -1,12 +1,9 @@
 # Technical Report: Issue #2123 - Route primed-think reasoning on streaming /v1/responses and /v1/messages
 
 **Date**: 2026-10-06
-
 **Status**: Implemented and validated on GB10, awaiting merge.
-
-**Language**: Rust (Responses and Anthropic routes, route tests), Markdown
-
-**Risk**: Low to medium (client-visible: on a template that primes an open thinking block, streamed reasoning moves out of the answer text into reasoning events or a thinking block; unprimed prompts are unchanged)
+**Languages**: Rust (Responses and Anthropic routes, route tests), Markdown
+**Risk Level**: Low to medium (client-visible: on a template that primes an open thinking block, streamed reasoning moves out of the answer text into reasoning events or a thinking block; unprimed prompts are unchanged)
 
 ## Summary
 

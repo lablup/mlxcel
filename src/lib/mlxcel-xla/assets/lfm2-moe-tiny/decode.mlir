@@ -247,7 +247,7 @@ module @decode_step {
     %241 = stablehlo.select %236, %182, %238 : tensor<1x4xi1>, tensor<1x4xf32>
     %242 = stablehlo.reduce(%241 init: %14) applies stablehlo.add across dimensions = [1] : (tensor<1x4xf32>, tensor<f32>) -> tensor<1xf32>
     %243 = stablehlo.add %240, %242 : tensor<1xf32>
-    %244 = stablehlo.constant dense<0x1E3CE508> : tensor<f32>
+    %244 = stablehlo.constant dense<0x358637BD> : tensor<f32>
     %245 = stablehlo.broadcast_in_dim %244, dims = [] : (tensor<f32>) -> tensor<1xf32>
     %246 = stablehlo.add %243, %245 : tensor<1xf32>
     %247 = stablehlo.divide %240, %246 : tensor<1xf32>
@@ -376,7 +376,7 @@ module @decode_step {
     %370 = stablehlo.select %365, %311, %367 : tensor<1x4xi1>, tensor<1x4xf32>
     %371 = stablehlo.reduce(%370 init: %14) applies stablehlo.add across dimensions = [1] : (tensor<1x4xf32>, tensor<f32>) -> tensor<1xf32>
     %372 = stablehlo.add %369, %371 : tensor<1xf32>
-    %373 = stablehlo.constant dense<0x1E3CE508> : tensor<f32>
+    %373 = stablehlo.constant dense<0x358637BD> : tensor<f32>
     %374 = stablehlo.broadcast_in_dim %373, dims = [] : (tensor<f32>) -> tensor<1xf32>
     %375 = stablehlo.add %372, %374 : tensor<1xf32>
     %376 = stablehlo.divide %369, %375 : tensor<1xf32>
@@ -505,7 +505,7 @@ module @decode_step {
     %499 = stablehlo.select %494, %440, %496 : tensor<1x4xi1>, tensor<1x4xf32>
     %500 = stablehlo.reduce(%499 init: %14) applies stablehlo.add across dimensions = [1] : (tensor<1x4xf32>, tensor<f32>) -> tensor<1xf32>
     %501 = stablehlo.add %498, %500 : tensor<1xf32>
-    %502 = stablehlo.constant dense<0x1E3CE508> : tensor<f32>
+    %502 = stablehlo.constant dense<0x358637BD> : tensor<f32>
     %503 = stablehlo.broadcast_in_dim %502, dims = [] : (tensor<f32>) -> tensor<1xf32>
     %504 = stablehlo.add %501, %503 : tensor<1xf32>
     %505 = stablehlo.divide %498, %504 : tensor<1xf32>

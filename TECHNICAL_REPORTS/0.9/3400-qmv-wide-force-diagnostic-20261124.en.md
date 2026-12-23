@@ -2,6 +2,7 @@
 
 **Date**: 2026-11-24
 **Status**: Open (written before merge)
+**Languages**: Rust, C++
 **Risk Level**: Low (a new opt-in value; unset, `0` and `1` are unchanged)
 
 ## Executive Summary

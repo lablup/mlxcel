@@ -1,4 +1,4 @@
-# Issue #2784: Record the MoE expert overlap and decline a grouped kernel
+# Technical Report: Issue #2784 - Record the MoE expert overlap and decline a grouped kernel
 
 **Date**: 2026-10-31 (generated before merge)
 **Status**: In review

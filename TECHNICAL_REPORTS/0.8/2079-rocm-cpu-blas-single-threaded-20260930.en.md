@@ -1,11 +1,8 @@
 # Technical Report: PR #2079 - Run CPU-stream BLAS single-threaded over fine-grained memory
 
 **Date**: 2026-09-30
-
 **Status**: Implemented and validated on the gfx1151 host; pending merge.
-
 **Languages**: C++ (ROCm overlay allocator), Rust (test), Markdown
-
 **Risk Level**: Low for correctness, medium for CPU-stream speed (one allocator hook; GPU kernels are unchanged. CPU-stream BLAS becomes about 7x slower on the measured gemv. Metal and CUDA builds never copy `patches-rocm/`)
 
 ## Executive Summary

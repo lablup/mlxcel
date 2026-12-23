@@ -1,7 +1,9 @@
-# PR #3379: Recurrent models stay out of prefix-hash caches on OpenXLA and MLX
+# Technical Report: PR #3379 - Recurrent models stay out of prefix-hash caches on OpenXLA and MLX
 
 **Date**: 2026-11-24
 **Status**: PR open (closes #3341, epic #564 Phase 1 unit U5). Validated on ROCm gfx1151: the OpenXLA server with IREE `hip` on `mamba2-130m`, and the MLX ROCm server on `qwen3.5-0.8b-4bit` and `granite-4.0-h-tiny-4bit`. Falcon-H1 and PLaMo 2 are covered by config-detection unit tests only, since no local checkpoint exists.
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

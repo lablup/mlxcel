@@ -1,4 +1,9 @@
-# PR #1860 / Issue #1839 — Router lifecycle coordinator and worker-exit gating
+# Technical Report: PR #1860 - Router lifecycle coordinator and worker-exit gating (Issue #1839)
+
+**Date**: 2026-09-12
+**Status**: Completed
+**Languages**: Python
+**Risk Level**: Low
 
 ## Summary
 

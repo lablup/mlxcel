@@ -1,9 +1,9 @@
-# PR #2513: Gemma 3n emitter moved to the shared-layer query offset
+# Technical Report: PR #2513 - Gemma 3n emitter moved to the shared-layer query offset
 
 **Date**: 2026-10-21
 **Status**: Completed
-**Risk Level**: Medium
 **Languages**: Rust
+**Risk Level**: Medium
 
 ---
 
@@ -78,13 +78,13 @@ The prefill gap the issue targets is resolved (token-prefill logits max_abs 1.93
 
 ## 4. Implementation Details
 
-**File: `src/lib/mlxcel-xla/src/emitter/gemma3n_emit_ops.rs`** — `constants()` shrinks the rope table; `attention()` drops the real_len parameter and the shared-layer offset block; `attention_decode_traced()` removes the shared-layer per-step block.
+**File: `src/lib/mlxcel-xla/src/emitter/gemma3n_emit_ops.rs`**: `constants()` shrinks the rope table; `attention()` drops the real_len parameter and the shared-layer offset block; `attention_decode_traced()` removes the shared-layer per-step block.
 
-**File: `src/lib/mlxcel-xla/src/emitter/gemma3n_emit.rs`** — call site drops `&args.real_len`; `args.real_len` still feeds the last-token dynamic slice.
+**File: `src/lib/mlxcel-xla/src/emitter/gemma3n_emit.rs`**: call site drops `&args.real_len`; `args.real_len` still feeds the last-token dynamic slice.
 
-**File: `src/models/gemma3n.rs`** — pin refreshes and provenance comments inside the `#[cfg(all(test, feature = "xla-diagnostics"))]` module; no production change; diagnostics call sites compiled clean.
+**File: `src/models/gemma3n.rs`**: pin refreshes and provenance comments inside the `#[cfg(all(test, feature = "xla-diagnostics"))]` module; no production change; diagnostics call sites compiled clean.
 
-**File: `tests/xla_gemma3n_prefill.rs`** — full-capacity comment refreshed.
+**File: `tests/xla_gemma3n_prefill.rs`**: full-capacity comment refreshed.
 
 ---
 

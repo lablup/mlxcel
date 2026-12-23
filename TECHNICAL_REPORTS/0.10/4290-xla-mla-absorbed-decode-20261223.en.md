@@ -1,4 +1,4 @@
-# PR #4290 - Absorbed MLA decode on OpenXLA
+# Technical Report: PR #4290 - Absorbed MLA decode on OpenXLA
 
 **Date**: 2026-12-23
 **Status**: Complete, report recorded before merge (closes #4251, part of epic #4242)

@@ -1,11 +1,8 @@
 # Technical Report: PR #2188 - Scope the Lang-Bias Counter Arming to the Test Thread
 
 **Date**: 2026-10-07
-
 **Status**: Implemented and verified on the gfx1151 host (ROCm/HIP); head `c0a70f60` (rebased onto origin/main `97f35bca`), PR open, pending merge. Closes #2187.
-
 **Languages**: Rust (mlxcel-core new `lang_bias_counters.rs`, `lib.rs`, `sampling.rs`; mlxcel `sampling_observability_tests.rs`), Markdown (`docs/environment-variables.md`)
-
 **Risk Level**: Low. The production gate keeps its exact semantics: the same variable, the same parse, the same process-wide `OnceLock`. The only new runtime behavior is a thread-local override that is `None` unless a test sets it, so production reads one thread-local `Cell` before the cached value. All other changes are in tests and docs.
 
 ## Executive Summary

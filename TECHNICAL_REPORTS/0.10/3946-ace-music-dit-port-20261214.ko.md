@@ -1,13 +1,8 @@
-# PR #3946: 음악 토큰을 latent로 바꾸는 ACE-Music DiT 포팅
+# 기술 보고서: PR #3946 - 음악 토큰을 latent로 바꾸는 ACE-Music DiT 포팅
 
 **작성일**: 2026-12-14
-
-**리뷰어**: -
-
 **상태**: 완료 (Closes #3940. 아직 아무도 호출하지 않는 라이브러리 함수이며 #3942와 #3943에서 연결한다. CUDA와 실제 음악 토큰으로는 실행하지 않았고, 출력을 들어 본 사람도 없다)
-
 **언어**: Rust, Python(fixture 생성기)
-
 **위험도**: 중간 (아직 호출하는 곳이 없는 새 모델. 공용 코드 변경은 `Qwen3NextAttention`에서 분리한 projection 헬퍼, `RMSNorm`의 새 생성자, LLaDA-Image와 Sapiens2의 자체 구현을 대체하는 `addmm` 메서드 하나)
 
 ## 요약

@@ -1,8 +1,9 @@
-# PR #2439: Accept upstream config shapes, aliases and key layouts
+# Technical Report: PR #2439 - Accept upstream config shapes, aliases and key layouts
 
 **Date**: 2026-10-17
 **Status**: Implemented and verified on CUDA (GB10) with real checkpoints; two follow-ups not done (see "Not addressed")
-**Risk**: Medium (touches config parsing for Qwen3, GraniteMoeHybrid, Nemotron-H, Muse Glimmer, LFM2-VL, Moondream3 and the EOS id reader; Qwen3 and GraniteMoeHybrid previously decoded with a wrong theta without any error)
+**Languages**: Rust
+**Risk Level**: Medium (touches config parsing for Qwen3, GraniteMoeHybrid, Nemotron-H, Muse Glimmer, LFM2-VL, Moondream3 and the EOS id reader; Qwen3 and GraniteMoeHybrid previously decoded with a wrong theta without any error)
 
 ## Summary
 

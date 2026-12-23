@@ -1,7 +1,9 @@
-# PR #2456: 토큰 분류와 span 추출 (mlxcel tag, mlxcel extract)
+# 기술 보고서: PR #2456 - 토큰 분류와 span 추출 (mlxcel tag, mlxcel extract)
 
 **작성일**: 2026-10-19
 **상태**: Rampart 체크포인트로 CUDA (GB10)에서 구현 및 검증 완료, PR 열림
+**언어**: Rust
+**위험도**: 낮음
 
 ## 요약
 

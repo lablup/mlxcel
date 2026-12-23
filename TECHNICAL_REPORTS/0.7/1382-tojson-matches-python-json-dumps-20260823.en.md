@@ -12,7 +12,7 @@
 
 mlxcel rendered chat templates with minijinja's builtin `tojson`. Chat templates published on HuggingFace are written against `transformers`, where Jinja's `tojson` is CPython `json.dumps` with `ensure_ascii=False` prefilled. The two are not the same filter, and the gap produced two distinct failures: templates calling `tojson` with `json.dumps` keyword arguments aborted the render entirely and fell back to a generic prompt with no tools, and templates calling it bare produced JSON that differed from the provider's own tokenization by whitespace.
 
-This PR replaces the builtin with an mlxcel-owned filter that reproduces `json.dumps` byte for byte. The interesting part of the change is not the filter, it is what verifying "byte for byte" required and what that verification then found. Three points are worth carrying forward: the issue's prescribed implementation could not satisfy the issue's own acceptance criteria, the correct nesting-depth ceiling is counterintuitively *higher* than the value it appears to want to match, and reconstructing the changed test fixtures in a reference renderer proved both that the change was correct and that a separate defect had been baked into those fixtures all along.
+This PR replaces the builtin with an mlxcel-owned filter that reproduces `json.dumps` byte for byte. Verifying that equivalence turned up three findings worth carrying forward: the issue's prescribed implementation could not satisfy the issue's own acceptance criteria, the correct nesting-depth ceiling is counterintuitively *higher* than the value it appears to want to match, and reconstructing the changed test fixtures in a reference renderer proved both that the change was correct and that a separate defect had been baked into those fixtures all along.
 
 ## 1. Problem Statement
 
@@ -107,7 +107,7 @@ Three limits were added after review: `indent` clamped to 64 columns, output cap
 
 `indent` in particular is clamped rather than rejected, for the same reason: a template asking for generous indentation wants pretty output, and refusing it outright would cost more than honoring it at 64 columns.
 
-The output cap matters more than it first appears. `tojson(indent=4)` is not a hypothetical: the Llama 3.1, Llama 4 Scout, Granite 3.3 and Granite Vision templates all call it, and two of those are on the project's own recommended-test-checkpoint list. Pretty-printing a deeply nested structure amplifies its input substantially, and `ensure_ascii` expands non-ASCII text about sixfold on top of that.
+The output cap matters more than it first appears. `tojson(indent=4)` is not a hypothetical: the Llama 3.1, Llama 4 Scout, Granite 3.3 and Granite Vision templates all call it, and two of those are on the project's own recommended-test-checkpoint list. Pretty-printing a deeply nested structure multiplies its byte size, and `ensure_ascii` expands non-ASCII text about sixfold on top of that.
 
 ## 4. Verification
 
@@ -136,7 +136,7 @@ The `--workspace` scope is worth stating explicitly rather than assuming: the wo
 
 Five findings, all MEDIUM or below, all applied: the `indent` clamp and the reserved padding fill, the output ceiling, the depth headroom, an arity check on `separators` that no longer collects the whole sequence first, and a code comment recording the one known divergence from CPython (`sort_keys` sorts the stringified keys, while CPython sorts the original key objects, so numeric keys order differently).
 
-One finding was accepted and not fixed. Sequences are materialized into a `Vec<Value>` before writing, where the builtin streamed through serde, so a template serializing an enormous lazy range allocates before emitting. It is not reachable from client JSON, only from a template that authors such a range, and the fix reshapes `write_array`'s signature in a way that interacts with both new bounds. It is recorded as a known limitation instead.
+One finding was accepted and not fixed. Sequences are materialized into a `Vec<Value>` before writing, where the builtin streamed through serde, so a template serializing an enormous lazy range allocates before emitting. Only a template that authors such a range can trigger it (client JSON cannot), and the fix reshapes `write_array`'s signature in a way that interacts with both new bounds. It is recorded as a known limitation instead.
 
 ## 6. Adjacent Defects Found, Filed Separately
 

@@ -25,15 +25,21 @@
 //! | GLM-4.5 (`glm4_moe`), dots.llm1 (`dots1`), DeepSeek-V3 (`deepseek_v3`), GLM-4.7-Flash (`glm4_moe_lite`) | grouped sigmoid with a correction bias | stacked, leading dense layers |
 //! | DeepSeek-V2 (`deepseek_v2`) | softmax top-k (`greedy`) | stacked, leading dense layers |
 //! | ERNIE-4.5-MoE (`ernie4_5_moe`) | softmax, corrected selection | stacked, a dense/MoE layer schedule |
-//! | GraniteMoE (`granitemoe`) | softmax top-k, renormalized | fused gate/up (`input_linear`) |
+//! | GraniteMoE (`granitemoe`) | softmax top-k, renormalized | fused gate/up (`input_linear`), or stacked `switch_mlp` in an `mlx_lm.convert` export |
 //! | gpt-oss (`gpt_oss`) | softmax top-k, renormalized, router bias | stacked `experts`, clamped SwiGLU with biases |
 //! | Gemma 4 26B-A4B (`gemma4_text`, `enable_moe_block`) | top-k on scaled-input logits, softmax over the picks, per-expert scale | stacked `experts.switch_glu` GeGLU beside the dense MLP |
 //! | Llama 4 (`llama4_text`) | top-k by raw logit, sigmoid scales the expert input | stacked `experts`, ungated shared expert, a dense/MoE layer schedule |
 
+use mlxcel_model_spec::expert_layout::{SWITCH_MLP_BANK, stacked_bank_stem};
+use mlxcel_model_spec::fused_gate_up::{
+    GRANITEMOE_DOWN, GRANITEMOE_GATE_UP, GRANITEMOE_SWITCH_MLP, GraniteMoeBank, granitemoe_bank,
+};
 use mlxcel_model_spec::gemma4_moe;
+use mlxcel_model_spec::moe_router::{self, TopKWeights};
 use serde_json::Value;
 
 use super::config::{Config, ExpertAct, MoeConfig, MoeScoring, SharedExpertConfig};
+use super::layer_attn::{AttnKind, LayerAttn, RopeTableId};
 
 /// Where a family's routed bank lives under the layer's MoE prefix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,7 +104,7 @@ impl MoeTensorNames {
     /// asks for them names them itself, as Gemma 4 does.
     pub const SWITCH_MLP: Self = Self {
         router: None,
-        bank: ExpertBank::Stacked("switch_mlp"),
+        bank: ExpertBank::Stacked(SWITCH_MLP_BANK),
         shared: None,
         correction_bias: "gate.e_score_correction_bias",
         shared_layout: SharedExpertLayout::Split,
@@ -302,6 +308,7 @@ pub(super) fn deepseek_sigmoid_moe(v: &Value, family: &'static str) -> Result<Mo
             // HF renormalizes only when asked; with one expert per token the
             // renormalized weight is exactly 1 either way.
             norm_topk_prob,
+            norm_eps: mlxcel_model_spec::moe_router::SIGMOID_RENORM_EPS,
         },
         expert_act: ExpertAct::SwiGlu,
         shared: (n_shared > 0).then_some(SharedExpertConfig {
@@ -313,13 +320,7 @@ pub(super) fn deepseek_sigmoid_moe(v: &Value, family: &'static str) -> Result<Mo
         weight_prefix: "mlp",
         names: MoeTensorNames {
             router: Some("gate"),
-            // mlx-lm stacks GLM-4.5's experts into `switch_mlp`; dots.llm1
-            // conversions keep the stacked bank under `experts`.
-            bank: ExpertBank::Stacked(if family == "dots1" {
-                "experts"
-            } else {
-                "switch_mlp"
-            }),
+            bank: ExpertBank::Stacked(stacked_bank_stem(family)),
             shared: Some("shared_experts"),
             correction_bias: "gate.e_score_correction_bias",
             shared_layout: SharedExpertLayout::Split,
@@ -386,18 +387,21 @@ pub(super) fn deepseek_v2_moe(v: &Value) -> Result<MoeConfig, String> {
             "{family} routed_scaling_factor {routed_scaling_factor} must be finite"
         ));
     }
-    let renormalize = f.bool_or("norm_topk_prob", false)? && top_k > 1;
+    let (renormalize, scale) = match TopKWeights::deepseek_v2(
+        f.bool_or("norm_topk_prob", false)?,
+        top_k,
+        routed_scaling_factor,
+    ) {
+        TopKWeights::Renormalize => (true, 1.0),
+        TopKWeights::Scale(factor) => (false, factor),
+    };
     let n_shared = f.opt_usize("n_shared_experts")?.unwrap_or(0);
     Ok(MoeConfig {
         n_experts,
         top_k,
         intermediate: inter,
         norm_topk_prob: renormalize,
-        routed_scaling_factor: if renormalize {
-            1.0
-        } else {
-            routed_scaling_factor
-        },
+        routed_scaling_factor: scale,
         scoring: MoeScoring::Softmax,
         expert_act: ExpertAct::SwiGlu,
         shared: (n_shared > 0).then_some(SharedExpertConfig {
@@ -409,7 +413,7 @@ pub(super) fn deepseek_v2_moe(v: &Value) -> Result<MoeConfig, String> {
         weight_prefix: "mlp",
         names: MoeTensorNames {
             router: Some("gate"),
-            bank: ExpertBank::Stacked("switch_mlp"),
+            bank: ExpertBank::Stacked(SWITCH_MLP_BANK),
             shared: Some("shared_experts"),
             correction_bias: "gate.e_score_correction_bias",
             shared_layout: SharedExpertLayout::Split,
@@ -431,12 +435,12 @@ const ERNIE_NORM_MIN: f64 = 1e-12;
 /// `[moe_layer_start_index, moe_layer_end_index]`; the shared experts are one
 /// ungated SwiGLU of `moe_num_shared_experts * moe_intermediate_size`.
 ///
-/// HF `Ernie4_5_MoeTopKRouter` always adds `moe_statics` (zero-initialized
-/// when a checkpoint has none) and no config field switches it off, so the
-/// reader always selects the corrected router. A checkpoint that ships no bias
-/// (the mlx-community conversions drop `moe_statics`) routes on the plain
-/// scores, which a zero bias reproduces exactly; `Config::from_json` adopts
-/// that from the checkpoint. The renormalization floor is fixed at HF's
+/// The reader selects the corrected router, as HF `Ernie4_5_MoeTopKRouter`
+/// always does (with a zero bias when a checkpoint has none). The checkpoint
+/// decides, not the config: the shipped modeling code creates `moe_statics`
+/// only with `moe_use_aux_free`, but the mlx-community conversions drop the
+/// bias and keep that flag. Without a bias the plain scores route, which a zero
+/// bias reproduces exactly; `Config::from_json` adopts that. The renormalization floor is fixed at HF's
 /// default `moe_norm_min = 1e-12`, and any other value is refused.
 pub(super) fn ernie4_5_moe(v: &Value, n_layers: usize) -> Result<MoeConfig, String> {
     let f = Fields {
@@ -499,9 +503,9 @@ pub(super) fn ernie4_5_moe(v: &Value, n_layers: usize) -> Result<MoeConfig, Stri
         weight_prefix: "mlp",
         names: MoeTensorNames {
             router: Some("gate"),
-            bank: ExpertBank::Stacked("switch_mlp"),
+            bank: ExpertBank::Stacked(SWITCH_MLP_BANK),
             shared: Some("shared_experts"),
-            correction_bias: ERNIE_CORRECTION_BIAS,
+            correction_bias: ERNIE_PUBLISHED_BIAS,
             shared_layout: SharedExpertLayout::Split,
             ..MoeTensorNames::SWITCH_MLP
         },
@@ -510,34 +514,35 @@ pub(super) fn ernie4_5_moe(v: &Value, n_layers: usize) -> Result<MoeConfig, Stri
     })
 }
 
-/// ERNIE-4.5-MoE's correction bias under the layer's `mlp` prefix, stored
-/// `[1, E]`.
-pub(super) const ERNIE_CORRECTION_BIAS: &str = "moe_statics.e_score_correction_bias";
+/// The published name of ERNIE-4.5-MoE's correction bias, which a config
+/// read without its checkpoint assumes ([`adopt_ernie_correction_bias`]).
+const ERNIE_PUBLISHED_BIAS: &str = moe_router::ERNIE_CORRECTION_BIAS_NAMES[1];
+
+/// The router fields GraniteMoE and GraniteMoeHybrid share: `(n_experts,
+/// top_k, intermediate)` from `num_local_experts`, `num_experts_per_tok` and
+/// `intermediate_size`, checked by [`check_counts`]. Both route with the
+/// renormalized softmax top-k.
+pub(super) fn granite_router(f: &Fields) -> Result<(usize, usize, usize), String> {
+    let n_experts = f.usize("num_local_experts")?;
+    let top_k = f.usize("num_experts_per_tok")?;
+    let inter = f.usize("intermediate_size")?;
+    check_counts(f.family, n_experts, top_k, inter)?;
+    Ok((n_experts, top_k, inter))
+}
 
 /// GraniteMoE (`granitemoe`): the top `num_experts_per_tok` router logits,
 /// softmaxed among themselves. That is the softmax over all experts
 /// renormalized over the selected ones, which the softmax router emits with
-/// `norm_topk_prob`. No shared expert; the reader takes the fused `input_linear`
-/// / `output_linear` pair only and refuses every quantized checkpoint: a packed
-/// fused bank cannot be split into gate and up, and the `switch_mlp` layout of
-/// an `mlx_lm.convert` export (which the MLX backend accepts) is not read yet.
-pub(super) fn granitemoe(v: &Value, quantized: bool) -> Result<MoeConfig, String> {
+/// `norm_topk_prob`. No shared expert. The bank is the original release's fused
+/// `input_linear` / `output_linear` pair until [`adopt_granitemoe_bank`] finds
+/// the stacked `switch_mlp` layout of an `mlx_lm.convert` export in the
+/// checkpoint.
+pub(super) fn granitemoe(v: &Value) -> Result<MoeConfig, String> {
     let f = Fields {
         v,
         family: "granitemoe",
     };
-    if quantized {
-        return Err(
-            "granitemoe: quantized checkpoints are not supported on the XLA backend, \
-                    which reads only the unquantized fused input_linear gate/up bank; serve \
-                    this checkpoint on the MLX backend or use the unquantized checkpoint"
-                .to_string(),
-        );
-    }
-    let n_experts = f.usize("num_local_experts")?;
-    let top_k = f.usize("num_experts_per_tok")?;
-    let inter = f.usize("intermediate_size")?;
-    check_counts("granitemoe", n_experts, top_k, inter)?;
+    let (n_experts, top_k, inter) = granite_router(&f)?;
     if inter.checked_mul(2).is_none() {
         return Err(format!(
             "granitemoe intermediate_size {inter} overflows the fused gate/up bank"
@@ -558,8 +563,8 @@ pub(super) fn granitemoe(v: &Value, quantized: bool) -> Result<MoeConfig, String
         names: MoeTensorNames {
             router: Some("router.layer"),
             bank: ExpertBank::FusedGateUp {
-                gate_up: mlxcel_model_spec::fused_gate_up::GRANITEMOE_GATE_UP,
-                down: mlxcel_model_spec::fused_gate_up::GRANITEMOE_DOWN,
+                gate_up: GRANITEMOE_GATE_UP,
+                down: GRANITEMOE_DOWN,
             },
             shared: None,
             correction_bias: "gate.e_score_correction_bias",
@@ -571,30 +576,100 @@ pub(super) fn granitemoe(v: &Value, quantized: bool) -> Result<MoeConfig, String
     })
 }
 
+/// Adopt the GraniteMoE checkpoint's expert bank layout
+/// ([`mlxcel_model_spec::fused_gate_up::granitemoe_bank`], shared with the MLX
+/// loader): the stacked `switch_mlp` bank when every layer ships it, the fused
+/// gate/up bank when every layer ships that. A checkpoint with a layer that
+/// has neither, or with a mix, is refused by name. No-op for any other config,
+/// and for a directory without weights.
+pub(super) fn adopt_granitemoe_bank(
+    config: &mut Config,
+    model_dir: &std::path::Path,
+) -> Result<(), String> {
+    let (n_layers, scheme) = (config.n_layers, config.weight_scheme);
+    let Some(moe) = config.moe.as_mut() else {
+        return Ok(());
+    };
+    if !matches!(moe.names.bank, ExpertBank::FusedGateUp { .. }) {
+        return Ok(());
+    }
+    let Some(probe) = super::quant_plan::HeaderProbe::open(model_dir, scheme)? else {
+        return Ok(());
+    };
+    let experts = Some(moe.n_experts);
+    let mut adopted: Option<GraniteMoeBank> = None;
+    for li in 0..n_layers {
+        let prefix = format!("model.layers.{li}.{}", moe.weight_prefix);
+        let bank = probe.apply(experts, |has| granitemoe_bank(&prefix, has))?;
+        let bank = bank.ok_or_else(|| {
+            format!(
+                "{}: GraniteMoE layer {li} ships neither the \
+                 `{prefix}.{GRANITEMOE_SWITCH_MLP}.{{gate,up,down}}_proj.weight` bank nor \
+                 `{prefix}.{GRANITEMOE_GATE_UP}.weight`",
+                model_dir.display()
+            )
+        })?;
+        let down = format!("{prefix}.{GRANITEMOE_DOWN}.weight");
+        if bank == GraniteMoeBank::FusedGateUp && !probe.has(&down, None)? {
+            return Err(format!(
+                "{}: GraniteMoE layer {li} ships `{prefix}.{GRANITEMOE_GATE_UP}.weight` \
+                 without its `{down}`",
+                model_dir.display()
+            ));
+        }
+        if adopted.is_some_and(|first| first != bank) {
+            return Err(format!(
+                "{}: GraniteMoE layers mix the fused {GRANITEMOE_GATE_UP} and the stacked \
+                 {GRANITEMOE_SWITCH_MLP} expert banks; expected one layout for every layer",
+                model_dir.display()
+            ));
+        }
+        adopted = Some(bank);
+    }
+    if adopted == Some(GraniteMoeBank::SwitchMlp) {
+        moe.names.bank = ExpertBank::Stacked(GRANITEMOE_SWITCH_MLP);
+    }
+    Ok(())
+}
+
+/// Refuse a quantized config whose expert bank is read as the fused gate/up
+/// tensor, which cannot be split into gate and up once packed. Runs once the
+/// bank layout is final, so for a model directory after
+/// [`adopt_granitemoe_bank`].
+pub(super) fn refuse_quantized_fused_bank(config: &Config) -> Result<(), String> {
+    match config.moe.as_ref().map(|moe| moe.names.bank) {
+        Some(ExpertBank::FusedGateUp { gate_up, .. }) if config.quantization.is_some() => {
+            Err(format!(
+                "granitemoe: a quantized checkpoint is supported only as an mlx_lm.convert \
+                 export, whose stacked {GRANITEMOE_SWITCH_MLP} expert bank was not found; a \
+                 quantized fused {gate_up} gate/up bank cannot be split into gate and up"
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Adopt the ERNIE-4.5-MoE checkpoint's router: the corrected router when
-/// every MoE layer ships its `moe_statics` bias, the plain softmax router when
-/// none does (the mlx-community conversions drop it; the MLX loader then uses
-/// a zero bias, which selects and weights exactly as the plain router). A
-/// checkpoint with the bias on some MoE layers only is refused by name.
-/// No-op for any other config, and for a directory without weights.
+/// every MoE layer ships its bias, the plain softmax router when none does (the
+/// MLX loader then uses a zero bias, which selects and weights exactly as the
+/// plain router). [`moe_router::ernie_correction_bias`] is the rule both
+/// backends share: it names the bias tensors and refuses a checkpoint with the
+/// bias on some MoE layers only. No-op for any other config, and for a
+/// directory without weights.
 pub(super) fn adopt_ernie_correction_bias(
     config: &mut Config,
     model_dir: &std::path::Path,
 ) -> Result<(), String> {
-    let n_layers = config.n_layers;
+    let (n_layers, scheme) = (config.n_layers, config.weight_scheme);
     let Some(moe) = config.moe.as_mut() else {
         return Ok(());
     };
     if moe.scoring != MoeScoring::SoftmaxCorrected {
         return Ok(());
     }
-    if !model_dir.join("model.safetensors").is_file()
-        && !model_dir.join("model.safetensors.index.json").is_file()
-    {
+    let Some(probe) = super::quant_plan::HeaderProbe::open(model_dir, scheme)? else {
         return Ok(());
-    }
-    let files = super::recurrent_checkpoint::checkpoint_files(model_dir)?;
-    let header = super::quant_plan::checkpoint_header(files)?;
+    };
     let moe_layers: Vec<usize> = (0..n_layers)
         .filter(|&li| {
             moe.layer_mask
@@ -603,22 +678,29 @@ pub(super) fn adopt_ernie_correction_bias(
                 .unwrap_or(li >= moe.first_k_dense)
         })
         .collect();
-    let with_bias = moe_layers
-        .iter()
-        .filter(|&&li| {
-            header.contains_key(&format!("model.layers.{li}.mlp.{ERNIE_CORRECTION_BIAS}"))
-        })
-        .count();
-    if with_bias == 0 {
+    let bias = probe
+        .apply(None, |has| {
+            moe_router::ernie_correction_bias(moe_layers.iter().copied(), has)
+        })?
+        .map_err(|e| format!("{}: {e}", model_dir.display()))?;
+    let Some(bias) = bias else {
         moe.scoring = MoeScoring::Softmax;
-    } else if with_bias != moe_layers.len() {
-        return Err(format!(
-            "{}: ERNIE-4.5-MoE checkpoint ships {ERNIE_CORRECTION_BIAS} on {with_bias} of \
-             its {} MoE layers; expected all or none",
-            model_dir.display(),
-            moe_layers.len()
-        ));
+        return Ok(());
+    };
+    for li in moe_layers {
+        let name = format!("model.layers.{li}.mlp.{bias}");
+        let shape = probe
+            .tensor(&name, None)?
+            .map_or_else(Vec::new, |(_, (_, shape))| shape);
+        if shape != [moe.n_experts] && shape != [1, moe.n_experts] {
+            return Err(format!(
+                "{}: {name} has shape {shape:?}; expected [{e}] or [1, {e}]",
+                model_dir.display(),
+                e = moe.n_experts
+            ));
+        }
     }
+    moe.names.correction_bias = bias;
     Ok(())
 }
 
@@ -732,16 +814,26 @@ pub(super) fn gemma4_parallel_moe(text_config: &Value) -> Result<Option<MoeConfi
     }))
 }
 
-/// gpt-oss's sliding-window schedule (issue #4198) as the emitter's
-/// `(sliding_window, sliding_pattern)`: the `layer_types` kinds
-/// ([`mlxcel_model_spec::gpt_oss::layer_types`]) must be the released
-/// alternation (even layers sliding, odd layers full), which is the period-2
-/// schedule; an all-full list needs no window. Any other schedule is refused
-/// by name, since the per-layer attention table is not shared yet.
+/// gpt-oss's attention schedule in the emitter's terms.
+pub(super) struct GptOssAttention {
+    pub(super) sliding_window: Option<usize>,
+    pub(super) sliding_pattern: usize,
+    /// One row per layer for a schedule the period-2 pattern cannot express.
+    pub(super) table: Option<Vec<LayerAttn>>,
+}
+
+/// gpt-oss's attention schedule (issue #4198) from its `layer_types` kinds
+/// ([`mlxcel_model_spec::gpt_oss::layer_types`]). The released alternation
+/// (even layers sliding, odd layers full) is the period-2 schedule and an
+/// all-full list needs no window. Any other schedule is stored as a
+/// per-layer attention table whose rows differ only in their kind: every layer
+/// keeps the global `[n_kv, head_dim]` shape and RoPE table.
 pub(super) fn gpt_oss_attention_schedule(
     v: &Value,
     n_layers: usize,
-) -> Result<(Option<usize>, usize), String> {
+    n_kv: usize,
+    head_dim: usize,
+) -> Result<GptOssAttention, String> {
     use mlxcel_model_spec::gpt_oss::{AttentionKind, layer_types};
     let declared: Option<Vec<&str>> = match v.get("layer_types").filter(|x| !x.is_null()) {
         None => None,
@@ -758,27 +850,44 @@ pub(super) fn gpt_oss_attention_schedule(
     };
     let kinds = layer_types(declared.as_deref(), n_layers)?;
     if kinds.iter().all(|&k| k == AttentionKind::Full) {
-        return Ok((None, 2));
+        return Ok(GptOssAttention {
+            sliding_window: None,
+            sliding_pattern: 2,
+            table: None,
+        });
     }
     let alternating = kinds
         .iter()
         .enumerate()
         .all(|(i, &k)| (k == AttentionKind::Full) == (i + 1).is_multiple_of(2));
-    if !alternating {
-        return Err(
-            "gpt_oss layer_types must alternate sliding_attention / full_attention starting \
-             with a sliding layer (or be all full_attention); another schedule needs the \
-             per-layer attention table, which the OpenXLA emitter does not share yet"
-                .to_string(),
-        );
-    }
     let window = Fields {
         v,
         family: "gpt_oss",
     }
     .usize("sliding_window")?;
     mlxcel_core::cache::cache_window("gpt-oss", window, true)?;
-    Ok((Some(window), 2))
+    let row = |kind: AttentionKind| {
+        let sliding = kind == AttentionKind::Sliding;
+        LayerAttn {
+            kind: if sliding {
+                AttnKind::Sliding
+            } else {
+                AttnKind::Full
+            },
+            window: sliding.then_some(window),
+            head_dim,
+            n_kv,
+            k_eq_v: false,
+            rope: Some(RopeTableId::Global),
+            rotary_width: head_dim,
+            kv_source: None,
+        }
+    };
+    Ok(GptOssAttention {
+        sliding_window: Some(window),
+        sliding_pattern: 2,
+        table: (!alternating).then(|| kinds.iter().map(|&kind| row(kind)).collect()),
+    })
 }
 
 /// Llama 4 (`llama4_text`, issue #4201): `Llama4TextMoe`. The router picks

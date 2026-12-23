@@ -456,35 +456,50 @@ static iree_status_t xla_read_logits(xla_ctx* c, iree_hal_buffer_view_t* out,
       iree_infinite_timeout());
 }
 
+static int xla_validate_kv_pair(xla_ctx* c, iree_hal_buffer_view_t* kc,
+                                iree_hal_buffer_view_t* vc,
+                                iree_host_size_t rank,
+                                iree_host_size_t context_axis);
+
 // Diagnostics-only readback of one compact K/V slice per decoder layer.
 //
 // The normal prefill graph already returns the complete rank-4 caches
-// [layers, sequence, kv_heads, head_dim]. Reading the final effective prompt
+// [rows, sequence, kv_heads, head_dim]. Reading the final effective prompt
 // position, head zero, and a caller-bounded prefix of head_dim lets the LLaVA
 // reference harness compare every layer without compiling a second decoder or
 // copying the full caches to host. Production callers pass kv_width=0 and never
 // enter this branch.
+//
+// `slot` is -1 for a rank-4 prefill result, else the batch slot of the rank-5
+// [slots, rows, sequence, kv_heads, head_dim] cache to read.
+// `layer_rows[model_layers]` names the cache row each decoder layer reads: its
+// own, or its donor's when the layer shares K/V and owns no row (issue #4248).
 static int xla_read_selected_kv(xla_ctx* c, iree_hal_buffer_view_t* kc,
-                                iree_hal_buffer_view_t* vc, int32_t real_len,
+                                iree_hal_buffer_view_t* vc, int32_t slot,
+                                const int32_t* layer_rows, int32_t real_len,
                                 int32_t kv_width, float* out_kv) {
   if (kv_width == 0 && out_kv == NULL) return 0;
-  if (kv_width <= 0 || !out_kv || real_len <= 0 ||
+  if (kv_width <= 0 || !out_kv || !layer_rows || real_len <= 0 ||
       real_len > c->context_capacity) {
     fprintf(stderr, "xla_iree: invalid selected KV diagnostic contract\n");
     return 1;
   }
-  iree_hal_dim_t layers = iree_hal_buffer_view_shape_dim(kc, 0);
-  iree_hal_dim_t sequence = iree_hal_buffer_view_shape_dim(kc, 1);
-  iree_hal_dim_t kv_heads = iree_hal_buffer_view_shape_dim(kc, 2);
-  iree_hal_dim_t head_dim = iree_hal_buffer_view_shape_dim(kc, 3);
-  if (layers != (iree_hal_dim_t)c->model_layers ||
-      sequence != (iree_hal_dim_t)c->context_capacity || kv_heads <= 0 ||
-      (iree_hal_dim_t)kv_width > head_dim) {
+  iree_host_size_t axis = slot < 0 ? 0 : 1;
+  if (xla_validate_kv_pair(c, kc, vc, 4 + axis, 1 + axis) != 0) return 1;
+  iree_hal_dim_t slots = slot < 0 ? 1 : iree_hal_buffer_view_shape_dim(kc, 0);
+  iree_hal_dim_t rows = iree_hal_buffer_view_shape_dim(kc, axis);
+  iree_hal_dim_t sequence = iree_hal_buffer_view_shape_dim(kc, axis + 1);
+  iree_hal_dim_t kv_heads = iree_hal_buffer_view_shape_dim(kc, axis + 2);
+  iree_hal_dim_t head_dim = iree_hal_buffer_view_shape_dim(kc, axis + 3);
+  iree_hal_dim_t first_row = slot < 0 ? 0 : (iree_hal_dim_t)slot * rows;
+  if ((slot >= 0 && (iree_hal_dim_t)slot >= slots) || rows <= 0 ||
+      kv_heads <= 0 || (iree_hal_dim_t)kv_width > head_dim) {
     fprintf(stderr,
             "xla_iree: selected KV dimensions disagree with runtime "
-            "(layers=%lld sequence=%lld heads=%lld head_dim=%lld width=%d)\n",
-            (long long)layers, (long long)sequence, (long long)kv_heads,
-            (long long)head_dim, kv_width);
+            "(slot=%d slots=%lld rows=%lld sequence=%lld heads=%lld "
+            "head_dim=%lld width=%d)\n",
+            slot, (long long)slots, (long long)rows, (long long)sequence,
+            (long long)kv_heads, (long long)head_dim, kv_width);
     return 1;
   }
 
@@ -492,8 +507,15 @@ static int xla_read_selected_kv(xla_ctx* c, iree_hal_buffer_view_t* kc,
       iree_hal_buffer_view_buffer(kc),
       iree_hal_buffer_view_buffer(vc),
   };
-  for (iree_hal_dim_t layer = 0; layer < layers; ++layer) {
-    uint64_t element_offset = (uint64_t)layer;
+  for (int32_t layer = 0; layer < c->model_layers; ++layer) {
+    if (layer_rows[layer] < 0 || (iree_hal_dim_t)layer_rows[layer] >= rows) {
+      fprintf(stderr,
+              "xla_iree: selected KV layer %d maps to cache row %d of %lld\n",
+              layer, layer_rows[layer], (long long)rows);
+      return 1;
+    }
+    uint64_t element_offset =
+        (uint64_t)first_row + (uint64_t)layer_rows[layer];
     if (element_offset > UINT64_MAX / (uint64_t)sequence) {
       fprintf(stderr, "xla_iree: selected KV layer offset overflowed\n");
       return 1;
@@ -530,9 +552,9 @@ static int xla_read_selected_kv(xla_ctx* c, iree_hal_buffer_view_t* kc,
       if (!iree_status_is_ok(status)) {
         int code = (int)iree_status_code(status);
         fprintf(stderr,
-                "xla_iree: selected KV d2h failed at layer=%lld kind=%d "
+                "xla_iree: selected KV d2h failed at layer=%d kind=%d "
                 "(status %d):\n",
-                (long long)layer, kind, code);
+                layer, kind, code);
         iree_status_fprint(stderr, status);
         iree_status_ignore(status);
         return code ? code : 1;
@@ -1353,9 +1375,9 @@ static iree_status_t xla_upload_one_weight_impl(
     nelem *= (iree_host_size_t)dim;
   }
   // issue #516 per-weight dtype: f32 (0, a widened / dequantized weight) or the
-  // raw parts of an MLX affine-quantized projection, f16 (1) or bf16 (3, issue
-  // #603) scales / biases or a packed U32 (2) weight the graph dequantizes in
-  // place. The codes mirror `WDT_*` and `QuantScaleDtype::weight_dtype_code` in
+  // raw parts of an MLX-quantized projection, f16 (1) or bf16 (3, issue #603)
+  // scales / biases, uint8 (4, issue #4249) mxfp4 scales or a packed U32 (2)
+  // weight the graph dequantizes in place. The codes mirror `WDT_*` and `QuantScaleDtype::weight_dtype_code` in
   // the Rust loader.
   iree_hal_element_type_t elt;
   iree_host_size_t esize;
@@ -1375,6 +1397,10 @@ static iree_status_t xla_upload_one_weight_impl(
     case 3:
       elt = IREE_HAL_ELEMENT_TYPE_BFLOAT_16;
       esize = 2;
+      break;
+    case 4:
+      elt = IREE_HAL_ELEMENT_TYPE_UINT_8;
+      esize = 1;
       break;
     default:
       return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
@@ -1561,7 +1587,8 @@ int xla_llama_upload_weight(xla_ctx* c, int32_t i, const void* weight_data,
       elements *= (iree_host_size_t)weight_dims[d];
     }
     const iree_host_size_t esize =
-        (weight_dtype == 1 || weight_dtype == 3) ? 2 : 4;  // f16 / bf16, else f32 / U32
+        weight_dtype == 4 ? 1  // uint8, f16 / bf16, else f32 / U32
+        : (weight_dtype == 1 || weight_dtype == 3) ? 2 : 4;
     xla_test_weight_upload_calls += 1;
     xla_test_weight_upload_bytes += (uint64_t)(elements * esize);
   }
@@ -1571,8 +1598,8 @@ int xla_llama_upload_weight(xla_ctx* c, int32_t i, const void* weight_data,
 
 // Create the execution context. `device_uri` is "local-task" (CPU) or another
 // registered HAL driver. `weight_data[i]` points at `prod(weight_dims[i*4..])`
-// elements of dtype `weight_dtypes[i]` (0 f32, 1 f16, 2 packed U32, 3 bf16;
-// issues #516 / #603) laid out row-major; the shim copies them into resident
+// elements of dtype `weight_dtypes[i]` (0 f32, 1 f16, 2 packed U32, 3 bf16,
+// 4 uint8; issues #516 / #603 / #4249) laid out row-major; the shim copies them into resident
 // device buffers, so the caller may free them after this returns. Returns NULL on failure (after printing
 // a diagnostic).
 
@@ -2672,7 +2699,7 @@ static int xla_llama_prefill_embeddings_impl(
     const xla_tensor_desc* dense_ple,
     const xla_tensor_desc* positions, const xla_tensor_desc* attention_bias,
     int32_t real_len, int32_t vocab, int32_t* out_token, float* out_logits,
-    int32_t kv_width, float* out_kv) {
+    const int32_t* kv_layer_rows, int32_t kv_width, float* out_kv) {
   if (!c || real_len <= 0 || real_len > c->context_capacity ||
       position_mode != c->position_mode) {
     fprintf(stderr,
@@ -2799,7 +2826,8 @@ static int xla_llama_prefill_embeddings_impl(
     XLA_CHECK_GOTO(
         xla_read_logits(c, output, out_logits, (iree_host_size_t)vocab),
         cleanup, rc);
-    rc = xla_read_selected_kv(c, kc, vc, real_len, kv_width, out_kv);
+    rc = xla_read_selected_kv(c, kc, vc, -1, kv_layer_rows, real_len, kv_width,
+                              out_kv);
     if (rc != 0) goto cleanup;
     rc = xla_store_prefill_slot(c, slot, kc, vc, NULL);
   } else {
@@ -2836,7 +2864,7 @@ int xla_llama_prefill_embeddings(
     int32_t real_len, int32_t* out_token) {
   return xla_llama_prefill_embeddings_impl(
       c, -1, adapter_mode, position_mode, embeddings, NULL, positions,
-      attention_bias, real_len, 0, out_token, NULL, 0, NULL);
+      attention_bias, real_len, 0, out_token, NULL, NULL, 0, NULL);
 }
 
 int xla_llama_prefill_embeddings_slot_logits(
@@ -2846,18 +2874,36 @@ int xla_llama_prefill_embeddings_slot_logits(
     int32_t real_len, int32_t vocab, float* out_logits) {
   return xla_llama_prefill_embeddings_impl(
       c, slot, adapter_mode, position_mode, embeddings, NULL, positions,
-      attention_bias, real_len, vocab, NULL, out_logits, 0, NULL);
+      attention_bias, real_len, vocab, NULL, out_logits, NULL, 0, NULL);
 }
 
 int xla_llama_prefill_embeddings_slot_diagnostics(
     xla_ctx* c, int32_t slot, int32_t adapter_mode, int32_t position_mode,
     const xla_tensor_desc* embeddings,
     const xla_tensor_desc* positions, const xla_tensor_desc* attention_bias,
-    int32_t real_len, int32_t vocab, int32_t kv_width, float* out_logits,
-    float* out_kv) {
+    int32_t real_len, int32_t vocab, const int32_t* kv_layer_rows,
+    int32_t kv_width, float* out_logits, float* out_kv) {
   return xla_llama_prefill_embeddings_impl(
       c, slot, adapter_mode, position_mode, embeddings, NULL, positions,
-      attention_bias, real_len, vocab, NULL, out_logits, kv_width, out_kv);
+      attention_bias, real_len, vocab, NULL, out_logits, kv_layer_rows,
+      kv_width, out_kv);
+}
+
+// Diagnostics-only: the K/V slice at 0-based position `real_len - 1` that every
+// decoder layer reads from a prefilled batch slot. Unlike the entry above it
+// also serves bundles without an embeddings prefill (Gemma 4 E2B / E4B), whose
+// slots are seeded by the token prefill (issue #4248).
+int xla_llama_read_slot_kv(xla_ctx* c, int32_t slot,
+                           const int32_t* kv_layer_rows, int32_t real_len,
+                           int32_t kv_width, float* out_kv) {
+  if (!c || !out_kv || slot < 0 || slot >= c->rg_bsz || !c->rg_valid ||
+      !c->rg_valid[slot] || !c->kcache_b || !c->vcache_b) {
+    fprintf(stderr,
+            "xla_llama_read_slot_kv: slot %d holds no prefilled KV\n", slot);
+    return 1;
+  }
+  return xla_read_selected_kv(c, c->kcache_b, c->vcache_b, slot, kv_layer_rows,
+                              real_len, kv_width, out_kv);
 }
 
 int xla_llama_prefill_embeddings_ple(
@@ -2868,7 +2914,7 @@ int xla_llama_prefill_embeddings_ple(
     int32_t* out_token) {
   return xla_llama_prefill_embeddings_impl(
       c, -1, adapter_mode, position_mode, embeddings, dense_ple, positions,
-      attention_bias, real_len, 0, out_token, NULL, 0, NULL);
+      attention_bias, real_len, 0, out_token, NULL, NULL, 0, NULL);
 }
 
 int xla_llama_prefill_embeddings_ple_slot_logits(
@@ -2879,7 +2925,7 @@ int xla_llama_prefill_embeddings_ple_slot_logits(
     float* out_logits) {
   return xla_llama_prefill_embeddings_impl(
       c, slot, adapter_mode, position_mode, embeddings, dense_ple, positions,
-      attention_bias, real_len, vocab, NULL, out_logits, 0, NULL);
+      attention_bias, real_len, vocab, NULL, out_logits, NULL, 0, NULL);
 }
 
 static int xla_llama_prefill_embeddings_deepstack_impl(

@@ -1,9 +1,9 @@
-# PR #2535: classic speculative walk에서 model-owned 패밀리 거부
+# 기술 보고서: PR #2535 - classic speculative walk에서 model-owned 패밀리 거부
 
 **작성일**: 2026-10-22
 **상태**: 완료
-**위험도**: Medium
 **언어**: Rust
+**위험도**: 중간
 
 ---
 

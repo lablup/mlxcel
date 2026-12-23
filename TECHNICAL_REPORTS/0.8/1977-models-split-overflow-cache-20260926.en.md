@@ -1,12 +1,9 @@
-# Technical Report: PR #1977, Models screen split, overflow hook and format cache
+# Technical Report: PR #1977 - Models screen split, overflow hook and format cache
 
 **Date**: 2026-09-26
-
 **Status**: Implemented, reviewed and validated locally; merged by the chain run that produced it.
-
 **Languages**: TypeScript/React
-
-**Risk level**: Low
+**Risk Level**: Low
 
 ## Executive summary
 

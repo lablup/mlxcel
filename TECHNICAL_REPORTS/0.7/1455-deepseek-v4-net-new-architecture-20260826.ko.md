@@ -4,13 +4,13 @@
 **작성자**: mlxcel maintainers
 **상태**: 완료. `mlx-community/DeepSeek-V4-Flash-4bit`에서 실제 체크포인트 게이트 3개가 모두 통과했고, 리뷰 보강 전후의 생성 텍스트가 바이트 단위로 같다
 **언어**: Rust, Markdown
-**위험도**: Medium
+**위험도**: 중간
 
 ---
 
 ## 요약
 
-PR #1455는 이슈 #523을 구현한다. 저장소 안의 레퍼런스 `references/mlx-vlm/mlx_vlm/models/deepseek_v4/`를 기준으로 DeepSeek-V4를 이식했다. `src/models/deepseek_v4*.rs` 열 개 파일과 실제 체크포인트 통합 테스트, 그리고 등록 경로를 추가한다.
+PR #1455는 이슈 #523을 구현한다. 업스트림 `mlx-vlm` (`https://github.com/Neywa-Labs/mlx-vlm/tree/main/mlx_vlm/models/deepseek_v4`)을 기준으로 DeepSeek-V4를 이식했다. `src/models/deepseek_v4*.rs` 열 개 파일과 실제 체크포인트 통합 테스트, 그리고 등록 경로를 추가한다.
 
 여기서 남길 만한 기록은 "모델을 하나 추가했다"가 아니다. 같은 이슈의 첫 시도가 왜 성립할 수 없었는지, 그리고 코드를 쓰기 전에 계열을 어떻게 분류해야 하는지가 핵심이다. PR #592는 V4를 V3의 변종으로 보고 `DeepSeekV4Model`을 `DeepSeekV3Model` 위의 얇은 래퍼에 델타 두 개를 얹은 형태로 만들었다. 머지되지 못하고 닫혔다. V4는 V3와 구조를 거의 공유하지 않는다. 잔차 연결을 바꾸고, MLA를 바꾸고, 라우팅 규칙을 바꾸고, 블록 사이로 흐르는 은닉 상태의 랭크까지 바꾼다. 래퍼로는 실제 V4 체크포인트를 적재조차 할 수 없다.
 
@@ -196,7 +196,7 @@ test result: ok. 3 passed; 0 failed; finished in 80.37s
 ## 참고
 
 - 이슈 #523, 그리고 그 전제를 바로잡은 닫힌 PR #592
-- 레퍼런스 구현: `references/mlx-vlm/mlx_vlm/models/deepseek_v4/`
-- `PoolingCache` 레퍼런스: `references/mlx-vlm/mlx_vlm/models/cache.py`
+- 레퍼런스 구현: https://github.com/Neywa-Labs/mlx-vlm/tree/main/mlx_vlm/models/deepseek_v4
+- `PoolingCache` 레퍼런스: https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/cache.py
 - `docs/adding-models.md`의 Text Model Checklist와 Quantization Parameter Bounds
 - `docs/supported-models.md`의 `deepseek_v4` 항목

@@ -1,11 +1,8 @@
 # Technical Report: PR #1489 - Control-vector explicit rejection
 
 **Date**: 2026-08-28
-
 **Status**: Completed
-
 **Languages**: Rust
-
 **Risk Level**: Low
 
 ## Executive Summary

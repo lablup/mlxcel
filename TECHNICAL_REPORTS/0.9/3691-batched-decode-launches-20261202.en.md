@@ -1,9 +1,9 @@
-# PR #3691: Batched RoPE and paged KV write launches in batched decode
+# Technical Report: PR #3691 - Batched RoPE and paged KV write launches in batched decode
 
 **Date**: 2026-12-02
 **Status**: Merged (closes #3665, part of epic #3671)
-**Language**: Rust, C++ (bridge and a CUDA JIT kernel)
-**Risk**: Medium. It changes the CUDA batched decode path: RoPE kernel selection and a new in-place indexed KV write. Metal, ROCm and CPU keep the per-row code by default.
+**Languages**: Rust, C++ (bridge and a CUDA JIT kernel)
+**Risk Level**: Medium. It changes the CUDA batched decode path: RoPE kernel selection and a new in-place indexed KV write. Metal, ROCm and CPU keep the per-row code by default.
 
 ## Summary
 

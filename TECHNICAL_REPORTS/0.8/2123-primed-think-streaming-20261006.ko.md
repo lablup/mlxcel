@@ -1,11 +1,8 @@
-# 기술 보고서: Issue #2123 - 스트리밍 /v1/responses와 /v1/messages에서 primed think reasoning 분리
+# 기술 보고서: 이슈 #2123 - 스트리밍 /v1/responses와 /v1/messages에서 primed think reasoning 분리
 
 **작성일**: 2026-10-06
-
 **상태**: GB10에서 구현 및 검증 완료, 머지 대기.
-
 **언어**: Rust (Responses 및 Anthropic route, route 테스트), Markdown
-
 **위험도**: 낮음에서 중간 (클라이언트에 보이는 변경: 열린 thinking 블록을 prime하는 템플릿에서 스트리밍 reasoning이 답변 텍스트에서 reasoning 이벤트나 thinking 블록으로 옮겨간다. prime되지 않은 프롬프트는 그대로다)
 
 ## 요약

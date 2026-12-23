@@ -1,7 +1,9 @@
-# PR #3575: Validate scales and biases rows in QuantizedEmbedding loading
+# Technical Report: PR #3575 - Validate scales and biases rows in QuantizedEmbedding loading
 
 **Date**: 2026-11-30
 **Status**: PR open (closes #3568; the embedding half of #3457). Verified on GB10 CUDA; Metal was not run
+**Languages**: Rust, C++, Python
+**Risk Level**: Low
 
 ## Executive Summary
 

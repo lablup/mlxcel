@@ -197,9 +197,8 @@ fn load_cli_prompt(
 fn tokenize_prompt(tokenizer: &MlxcelTokenizer, prompt: &str) -> Result<Vec<i32>> {
     // Matches the CLI generate path: chat templates that render a BOS token
     // should not receive a duplicate special token from the tokenizer.
-    let add_special = !tokenizer.prompt_carries_bos(prompt);
     let ids = tokenizer
-        .encode(prompt, add_special)
+        .encode_prompt(prompt)
         .map_err(|err| anyhow::anyhow!("tokenization failed: {err}"))?;
     Ok(ids.into_iter().map(|id| id as i32).collect())
 }

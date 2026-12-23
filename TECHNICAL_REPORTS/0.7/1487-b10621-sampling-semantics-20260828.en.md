@@ -1,11 +1,8 @@
 # Technical Report: PR #1487 - b10621 sampling semantics and windows
 
 **Date**: 2026-08-28
-
 **Status**: Completed
-
 **Languages**: Rust
-
 **Risk Level**: High
 
 ## Executive Summary

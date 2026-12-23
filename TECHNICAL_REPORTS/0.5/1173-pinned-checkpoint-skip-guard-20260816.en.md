@@ -1,7 +1,6 @@
 # Technical Report: PR #1173 - fix(test): skip partial Muse Glimmer checkpoints instead of panicking
 
 **Date**: 2026-08-16
-**Author**: AI Code Reviewer
 **Status**: Completed
 **Languages**: Rust
 **Risk Level**: Low
@@ -10,7 +9,7 @@
 
 ## Executive Summary
 
-`pinned_post_tower_weight_roots_and_shapes_match_published_contract` skipped gracefully only when the pinned checkpoint's index file was absent. With the index present but anything else missing or corrupt, an interrupted `hf download` or `mlxcel download`, it panicked on an opaque `unwrap` instead of skipping with a reason. This PR adds an availability pre-check that skips with a message naming the offending file, while keeping every genuine contract violation a hard failure.
+`pinned_post_tower_weight_roots_and_shapes_match_published_contract` skipped only when the pinned checkpoint's index file was absent. With the index present but anything else missing or corrupt, an interrupted `hf download` or `mlxcel download`, it panicked on an opaque `unwrap` instead of skipping with a reason. This PR adds an availability pre-check that skips with a message naming the offending file, while keeping every genuine contract violation a hard failure.
 
 The governing constraint was that turning a wrong checkpoint into a silent skip would be strictly worse than the panic being fixed, because it would permanently disable the contract this test exists to enforce. The implementation separates the two categories structurally rather than by convention: `load_pinned_checkpoint` may only veto on availability, and `assert_post_tower_contract` holds the assertions with no skip path except for an unreadable shard header.
 
@@ -151,7 +150,7 @@ let mut header = vec![0u8; header_len as usize];
 
 | Category | Count | Summary |
 |----------|-------|---------|
-| Test Robustness | 1 | Partial checkpoints skip with a named reason instead of panicking |
+| Test Reliability | 1 | Partial checkpoints skip with a named reason instead of panicking |
 | Test Correctness | 4 | Contract violations proven still failing; two `should_panic` tests tightened |
 | Security | 1 | Absolute ceiling on the declared safetensors header before allocation |
 | Tooling | 1 | `MLXCEL_REQUIRE_PINNED_CHECKPOINTS=1` turns skips into failures |

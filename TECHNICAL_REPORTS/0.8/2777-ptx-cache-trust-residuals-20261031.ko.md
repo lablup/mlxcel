@@ -1,6 +1,6 @@
-# PR #2777: #2743의 PTX 캐시 신뢰 검사 잔여 항목 마무리
+# 기술 보고서: PR #2777 - #2743의 PTX 캐시 신뢰 검사 잔여 항목 마무리
 
-**날짜**: 2026-10-31 (merge 전에 작성, 작성 시점의 PR은 open draft)
+**작성일**: 2026-10-31 (merge 전에 작성, 작성 시점의 PR은 open draft)
 **상태**: 리뷰 중
 **언어**: C++ (CUDA overlay), Rust, CMake
 **위험도**: 낮음 (#2743이 이미 디렉터리를 보호하는 캐시에 대한 다층 방어다. 눈에 보이는 변화는 group-writable이거나 symlink인 캐시 항목이 한 번 다시 컴파일되어 교체된다는 점, 그리고 `--release` 바이너리가 `MLXCEL_PTX_CACHE_TEST_TMP_SUFFIX`를 무시한다는 점이다)

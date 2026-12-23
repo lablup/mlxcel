@@ -1,4 +1,4 @@
-# PR #2710: Port Ming-Image-0.1-Design RGBA text-to-image (ming_image)
+# Technical Report: PR #2710 - Port Ming-Image-0.1-Design RGBA text-to-image (ming_image)
 
 **Date**: 2026-10-29
 **Status**: Complete on CUDA (GB10), with a maintainer-accepted parity exception for the gen case; Metal and ROCm not run

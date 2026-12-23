@@ -1,7 +1,6 @@
-# PR #3949: 결정적 decode SDPA에서 KV 행을 한 번만 읽기
+# 기술 보고서: PR #3949 - 결정적 decode SDPA에서 KV 행을 한 번만 읽기
 
 **작성일**: 2026-12-13
-**리뷰어**: -
 **상태**: 후속 조치 필요 (작성 시점 기준 open; Refs #3928이며, 수용 기준 1을 충족하지 못해 이슈는 열린 상태로 유지: Qwen3-4B 3K 키에서 기본값보다 1.8퍼센트 느림; 기본값은 바꾸지 않음; GB10 sm_121에서만 측정했고 기준 커밋은 `85a9a7f0e`에 변경을 더한 것이며 현재 base `eeeadb5bf`에서 다시 측정하지 않음; Metal 미실행)
 **언어**: CUDA C++, C++, Rust (테스트), Python (도구)
 **위험도**: 낮음 (새 커널은 upstream pass와 같은 비트를 내므로 어떤 호출자에서도 출력이 바뀌지 않음; KV head당 query head가 2, 4, 8개로 그룹이 딱 나누어지는 `sdpa_vector`의 one-row two-pass 호출자 모두에서 처리량이 바뀌며, kill switch는 `MLXCEL_SDPA_VECTOR_GQA=0`)

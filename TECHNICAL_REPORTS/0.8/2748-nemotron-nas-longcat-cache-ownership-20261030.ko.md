@@ -1,6 +1,6 @@
-# PR #2748: NemotronNAS와 LongCat의 cache를 모델이 소유하도록 수정
+# 기술 보고서: PR #2748 - NemotronNAS와 LongCat의 cache를 모델이 소유하도록 수정
 
-**날짜**: 2026-10-30 (merge 전에 작성, 작성 시점의 PR은 open draft)
+**작성일**: 2026-10-30 (merge 전에 작성, 작성 시점의 PR은 open draft)
 **상태**: 리뷰 중
 **언어**: Rust, Markdown
 **위험도**: 낮음에서 중간 (두 family 모두 이전에는 engine 경로에서 쓸 수 없었으므로 동작하던 기능이 퇴행할 여지는 없다. 다만 두 모델에 지속되는 sequence 단위 상태가 추가되고, LongCat의 MoE router와 n-gram embedding 계산이 바뀐다)

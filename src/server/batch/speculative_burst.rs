@@ -108,8 +108,9 @@
 //!   `SpeculativeDispatch::DFlash` variant. The sliding caches are armed
 //!   with a speculative buffer before the prefill and the burst is gated on
 //!   the exactness probe (`MuseGlimmerTextModel::dflash_exactness_allows`).
-//!   Equal-length concurrent requests share a batched window (issue #4132,
-//!   `MuseGlimmerTextModel::dflash_batched_exactness_allows`). Since issue
+//!   Concurrent requests share a window of rows with separate caches, whose
+//!   prompt lengths and budgets may differ (issue #4260, `super::dflash_rows`,
+//!   gated by `MuseGlimmerTextModel::dflash_batched_exactness_allows`). Since issue
 //!   #4133 the text-only [`crate::LoadedModel::MuseGlimmer`] (the 1.5 INT4
 //!   release) runs the same burst, and both also take a `DFlash2DraftModel`
 //!   drafter (the Raon DFlash2 module, B = 1, whole trained block per round).
@@ -173,11 +174,17 @@
 //! - **B > 1 batched** declines an adopted prefix via
 //!   [`can_join_batched_burst_window`], routing it to the B = 1 arm.
 //!
-//! History-dependent sampling penalties (repetition / frequency /
-//! presence / DRY) are **not** a gate: the burst threads
-//! `initial_token_history(&prompt, ..)` into the first-bonus sample so a
-//! penalty-bearing request's first bonus is byte-identical to the
-//! classic decode path.
+//! Sampling and history-dependent penalties (repetition / frequency /
+//! presence / DRY) are **not** a gate. The burst threads
+//! `initial_token_history(&prompt, ..)` into the first-bonus sample, so that
+//! token always follows the request's settings. The later tokens do under a
+//! drafter with [`Drafter::supports_sampled_verify`] (the Muse Glimmer
+//! assistant, the DFlash2 drafters), which samples every verify row and
+//! classic step from its own history. On the argmax-against-argmax paths
+//! (MTP, Qwen 3.5 DFlash) they do not: the rest of the burst is the target's
+//! argmax with the token bias applied, and temperature and penalties reach the
+//! first token only, except that a seeded, unfiltered MTP request samples
+//! every token (#4154). See `docs/speculative-acceptance.md`.
 //!
 //! Logprobs are **not** a gate: the burst threads `logprobs_config`
 //! through `MtpGenerator::generate` / `DFlashGenerator::run` and emits
@@ -211,7 +218,8 @@
 //! operator can correct a typo'd path without restarting the server.
 
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 // `load_drafter` is the binary-crate wrapper (issue #1326): the
@@ -842,7 +850,8 @@ pub(crate) fn mtp_capable_target(model: &LoadedModel, block_size: usize) -> bool
             vlm.text_model.mtp_exactness_allows(block_size)
         }
         // Qwen3.8-Flash-Next (`qwen4_exp`, #2880) paired with the native
-        // `qwen4_exp_mtp` head: Metal plus the measured block-vs-chain probe.
+        // `qwen4_exp_mtp` head: the measured block-vs-chain probe on every
+        // backend (#4228).
         LoadedModel::Qwen4ExpVLM(vlm) => vlm.text_model.mtp_exactness_allows(block_size),
         // Inkling (issue #1549): admitted unconditionally before, which on
         // Apple GPU generation 15+ served temperature-0 streams that differed
@@ -1245,6 +1254,9 @@ pub(crate) struct BurstContext<'a> {
     /// The same split for each row of a batched window, in window order
     /// (issue #2190); empty for B=1 bursts.
     pub(crate) prefill_boundaries: Vec<mlxcel_core::prefill_plan::PrefillSplits>,
+    /// The prompt-cache capture of the B=1 prefill (issues #3922, #4228),
+    /// taken by the Qwen3.8-Flash-Next arm; `None` for batched bursts.
+    pub(crate) prefill_capture: Option<crate::models::mtp_prefill_capture::PrefillCapture<'a>>,
 }
 
 impl<'a> BurstContext<'a> {
@@ -1253,7 +1265,7 @@ impl<'a> BurstContext<'a> {
     /// drafter slot while leaving every other field as an immutable
     /// re-borrow. Used by the dispatch match-arms in
     /// [`try_run_burst_b1`].
-    fn reborrow(&mut self) -> BurstContext<'_> {
+    pub(super) fn reborrow(&mut self) -> BurstContext<'_> {
         BurstContext {
             model: self.model,
             layer_state: self.layer_state.as_deref_mut(),
@@ -1265,6 +1277,7 @@ impl<'a> BurstContext<'a> {
             prefill_boundary: self.prefill_boundary,
             context_bound: self.context_bound,
             prefill_boundaries: self.prefill_boundaries.clone(),
+            prefill_capture: self.prefill_capture,
         }
     }
 }
@@ -1343,15 +1356,8 @@ fn run_mtp_burst(
         LoadedModel::Qwen35VLM(vlm) | LoadedModel::Qwen35MoeVLM(vlm) => vlm as &dyn LanguageModel,
         // Qwen3.8-Flash-Next (#2880) pairs with the native `qwen4_exp_mtp`
         // head; the wrapper exposes the text backbone's embed_tokens and
-        // lm_head. Metal-only for the same kind of reason as Qwen 3.5.
-        LoadedModel::Qwen4ExpVLM(_) if !mlxcel_core::metal_is_available() => {
-            tracing::warn!(
-                "MTP speculative dispatch declined: Qwen4-Exp MTP requires the Metal \
-                 backend (its temperature-0 exactness rests on the Metal precise \
-                 gated-delta kernel); falling back to classic decode"
-            );
-            return Err(BurstOutcome::DeclineToClassic);
-        }
+        // lm_head. Every backend: the block-vs-chain probe below gates it per
+        // block width (#4228).
         LoadedModel::Qwen4ExpVLM(vlm) => vlm as &dyn LanguageModel,
         LoadedModel::Inkling(inkling) => inkling as &dyn LanguageModel,
         LoadedModel::InklingVLM(vlm) => &vlm.text as &dyn LanguageModel,
@@ -1375,6 +1381,28 @@ fn run_mtp_burst(
             return Err(BurstOutcome::DeclineToClassic);
         }
     };
+
+    // The exactness gate at this width. The tick-slice start
+    // (`BatchScheduler::start_mtp_slice_b1`) checks it before slice 0; the
+    // legacy run-to-completion burst (`MLXCEL_MTP_TICK_SLICE=0`) reaches here
+    // without that check, so it is made here for every family (#4228: the
+    // Qwen3.8-Flash-Next / Qwen4 arm above no longer declines off Metal on
+    // its own). Memoized per (model, width) and warmed at worker startup, so
+    // a repeat costs a lookup.
+    if !mtp_capable_target(ctx.model, block_size) {
+        static DECLINE_LOGGED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !DECLINE_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                block_size,
+                "MTP speculative dispatch declined: the exactness gate declined {} at \
+                 this block size on this hardware; falling back to classic decode (logged \
+                 once per process)",
+                model_variant_label(ctx.model),
+            );
+        }
+        return Err(BurstOutcome::DeclineToClassic);
+    }
 
     // Adopted prompt-cache prefix (issue #518): resolve where the suffix
     // prefill starts. `None` means the whole prompt is already cached
@@ -1472,7 +1500,7 @@ fn run_mtp_burst(
 
     // Cooperative-cancellation flag plumbed into the round-loop driver.
     // The burst owns the worker thread for its full lifetime; on a
-    // client disconnect mid-burst the scheduler flips `seq.cancelled`
+    // client disconnect mid-burst the request side sets `seq.cancelled`
     // and the generator bails out after the current round instead of
     // running the whole `max_tokens` budget.
     let cancel: &AtomicBool = &seq.cancelled;
@@ -1654,7 +1682,9 @@ fn run_mtp_burst(
                     Some(layer_state),
                 )
                 .with_prefill_start_offset(prefill_start_offset)
-                .with_prefill_chunk_size(ctx.prefill_chunk_size);
+                .with_prefill_chunk_size(ctx.prefill_chunk_size)
+                .with_prefill_boundary(ctx.prefill_boundary)
+                .with_prefill_capture(ctx.prefill_capture);
             drive_mtp_generator(
                 adapter,
                 owned_drafter,
@@ -2274,7 +2304,7 @@ fn run_dflash_burst(
 
     // Cooperative-cancellation flag plumbed into the round-loop driver.
     // The burst owns the worker thread for its full lifetime; on a
-    // client disconnect mid-burst the scheduler flips `seq.cancelled`
+    // client disconnect mid-burst the request side sets `seq.cancelled`
     // and the generator bails out after the current round instead of
     // running the whole `max_tokens` budget.
     let cancel: &AtomicBool = &seq.cancelled;
@@ -2421,7 +2451,7 @@ pub(crate) fn apply_burst_thinking_budget(
 /// the token vectors + flag to call `donate_finished_sequence_cache`
 /// exactly as `finalize_completed` does for the classic
 /// path.
-fn finalize_burst_success(
+pub(super) fn finalize_burst_success(
     ctx: BurstContext<'_>,
     mut seq: SequenceInfo,
     tokens: Vec<i32>,
@@ -2620,6 +2650,9 @@ pub(crate) fn finalize_burst_stream(
         FinishReason::StopSequence
     } else if let Some(cause) = stream.finish {
         finish_reason_for(&mut seq, cause)
+    } else if seq.cancelled.load(Ordering::Relaxed) {
+        // The round loop stopped because the client left.
+        FinishReason::Cancelled
     } else {
         // The drafter / round loop bailed early without hitting EOS or
         // the budget — surface as Stop so the client sees a clean end
@@ -2647,6 +2680,7 @@ pub(crate) fn finalize_burst_stream(
                 | FinishReason::RepetitionLoop
                 | FinishReason::Cancelled
         );
+    let cancelled = finish_reason == FinishReason::Cancelled;
     if let Err(err) = seq
         .state
         .transition_to(SequenceState::Finished(finish_reason))
@@ -2667,6 +2701,7 @@ pub(crate) fn finalize_burst_stream(
         prompt_tokens = seq.prompt_tokens.len(),
         generated_tokens = tokens_generated,
         burst_ms = result.generation_time_ms,
+        cancelled,
         "Speculative burst completed"
     );
     let _ = seq.response_tx.send(GenerateEvent::Done(result));
@@ -2694,7 +2729,7 @@ pub(crate) fn finalize_burst_stream(
 ///   slot via [`crate::server::batch::scheduler::BatchScheduler::release_sequence_caches`].
 ///   We don't take a `&mut Scheduler` here so this module stays
 ///   dependency-free of the scheduler internals.
-fn emit_error_and_finalize(_ctx: BurstContext<'_>, seq: SequenceInfo, msg: &str) {
+pub(super) fn emit_error_and_finalize(_ctx: BurstContext<'_>, seq: SequenceInfo, msg: &str) {
     let _ = seq
         .response_tx
         .send(GenerateEvent::Error(format!("Speculative burst: {msg}")));
@@ -2791,8 +2826,9 @@ pub(crate) struct BatchedBurstFinalized {
 /// same-length MTP path, every `prompt_tokens.len()` MUST be identical (the
 /// rectangular `[B, L]` prefill requirement). Variable-length MTP windows are
 /// admitted only when [`mtp_batched_ragged_window_enabled`] is set; the MTP
-/// adapter then left-pads the rows to `max_prompt_len`. The scheduler's window
-/// collector enforces the matching length policy.
+/// adapter then left-pads the rows to `max_prompt_len`. A Muse Glimmer DFlash
+/// window may mix prompt lengths and budgets (`super::dflash_rows`). The
+/// scheduler's window collector enforces the matching length policy.
 //
 // `result_large_err`: the `Err` variant carries the full window so the
 // scheduler can route every rejected sequence into the classic prefill
@@ -2809,11 +2845,19 @@ pub(crate) fn try_run_burst_batched(
     // Defensive: every row must have a non-empty prompt. Equal prompt length
     // is required for every path EXCEPT the variable-length MTP window (gated
     // by `MLXCEL_ENABLE_MTP_BATCH_RAGGED`), where the MTP adapter left-pads to
-    // `max_prompt_len`. DFlash never supports ragged prompts, so it keeps the
-    // strict equality. Re-asserting here makes a future window-collector bug
+    // `max_prompt_len`. The rectangular DFlash burst does not support ragged
+    // prompts, so it keeps the strict equality. Re-asserting here makes a future window-collector bug
     // fail loudly (re-enqueue via `Err`) rather than corrupting a verify
     // forward.
     let any_empty = seqs.iter().any(|s| s.prompt_tokens.is_empty());
+    // A Muse Glimmer DFlash window: rows with their own caches, prompt lengths
+    // and budgets (issue #4260), so none of the rectangular rules below apply.
+    if let crate::server::SpeculativeDispatch::DFlash { block_size, .. } = ctx.dispatch
+        && !any_empty
+        && super::dflash_batched_width::row_window_target(ctx.model).is_some()
+    {
+        return super::dflash_rows::run_row_window(ctx, seqs, *block_size, burst_start);
+    }
     let prompt_len = seqs[0].prompt_tokens.len();
     let ragged = seqs.iter().any(|s| s.prompt_tokens.len() != prompt_len);
     let ragged_mtp_allowed = ragged
@@ -3208,6 +3252,7 @@ fn run_mtp_burst_batched(
     let prompts: Vec<Vec<i32>> = seqs.iter().map(|s| s.prompt_tokens.clone()).collect();
     let sampling = seqs[0].sampling.clone();
     let max_tokens = seqs[0].max_tokens.max(1);
+    let row_cancel = seqs.iter().map(|s| s.cancelled.clone()).collect();
 
     let (tokens_per_row, decode_ms, recovered_drafter) = match ctx.model {
         LoadedModel::Gemma4(wrapper) => {
@@ -3222,6 +3267,7 @@ fn run_mtp_burst_batched(
                 max_tokens,
                 &sampling,
                 block_size,
+                row_cancel,
             )?
         }
         LoadedModel::Gemma4VLM(vlm) => {
@@ -3236,6 +3282,7 @@ fn run_mtp_burst_batched(
                 max_tokens,
                 &sampling,
                 block_size,
+                row_cancel,
             )?
         }
         LoadedModel::Gemma4Unified(unified) => {
@@ -3251,6 +3298,7 @@ fn run_mtp_burst_batched(
                 max_tokens,
                 &sampling,
                 block_size,
+                row_cancel,
             )?
         }
         _ => {
@@ -3285,11 +3333,13 @@ fn drive_mtp_batched_generator<T>(
     max_tokens: usize,
     sampling: &SamplingConfig,
     block_size: usize,
+    row_cancel: Vec<Arc<AtomicBool>>,
 ) -> Result<(BatchedBurstTokens, f64, Box<dyn Drafter>), BurstOutcome>
 where
     T: mlxcel_core::speculative::mtp::target::MtpTarget,
 {
-    let mut generator = MtpBatchedGenerator::new(target, drafter, block_size);
+    let mut generator =
+        MtpBatchedGenerator::new(target, drafter, block_size).with_row_cancel(row_cancel);
     let run = generator
         .run_batched(prompts, sampling, max_tokens)
         .map_err(|e| BurstOutcome::Error(format!("MTP batched round loop failed: {e}")))?;
@@ -3315,9 +3365,8 @@ where
 /// Whether a family runs batched is the target's own policy
 /// ([`DFlashTargetModel::supports_batched`]): LFM2 DSpark (issue #1339) is
 /// B = 1 only, so its windows decline here and their rows are served
-/// classically. Muse Glimmer runs batched (issue #4132) at its own width
-/// ([`DFlashTargetModel::batched_verify_widths`]) behind its per-row batched
-/// probe ([`DFlashTargetModel::batched_exactness_allows`]).
+/// classically. Muse Glimmer windows never get here: [`try_run_burst_batched`]
+/// hands them to `super::dflash_rows` (issue #4260).
 fn run_dflash_burst_batched(
     ctx: BurstContext<'_>,
     seqs: &mut [SequenceInfo],
@@ -3342,8 +3391,7 @@ fn run_dflash_burst_batched(
     let Some(batched_supported) = dflash_target_supports_batched(ctx.model) else {
         tracing::warn!(
             "DFlash batched speculative dispatch declined: target is {:?}, expected \
-             Qwen 3.5 text or VLM-wrapped text-only, or Muse Glimmer text-only; falling \
-             back to classic decode",
+             Qwen 3.5 text or VLM-wrapped text-only; falling back to classic decode",
             model_variant_label(ctx.model),
         );
         return Err(BurstOutcome::DeclineToClassic);
@@ -3357,36 +3405,21 @@ fn run_dflash_burst_batched(
         return Err(BurstOutcome::DeclineToClassic);
     }
 
-    // The family's batched width and its exactness gate, also before drafter
-    // IO (#2442): a window whose rows each verify a block owes the same
-    // temperature-0 contract a single row does. Muse Glimmer tries its
-    // drafter's depth down to two rows and runs at the widest width whose
-    // per-row batched probe passes (issue #4132); every other family runs at
-    // the requested ceiling behind its B = 1 gate.
-    let requested_block_size = block_size;
-    // Memoized verdicts only (issue #4172): the startup warm measured every
-    // window size the worker can form, and a probe here would stall every
-    // queued request behind its past-window draw.
-    let exact_width = super::dflash_batched_width::batched_exact_width_for(
-        ctx.model,
-        seqs.len(),
-        block_size,
-        super::dflash_batched_width::GateMode::CachedOnly,
-    );
-    let Some(block_size) = exact_width else {
-        let block_size = requested_block_size;
+    // The family's exactness gate, also before drafter IO (#2442): a window
+    // whose rows each verify a block owes the same temperature-0 contract a
+    // single row does.
+    if !super::dflash_batched_width::batched_window_is_exact(ctx.model, seqs.len(), block_size) {
         let ids: Vec<String> = seqs.iter().map(|seq| seq.seq_id.to_string()).collect();
         tracing::warn!(
             "DFlash batched speculative dispatch declined for seqs [{}]: the \
-             block-versus-chain exactness probe did not pass at block_size={block_size} (or at \
-             any narrower width the target offers) on this host, or this window size has no \
-             verdict from the startup warm, so a verify block would not reproduce classic \
-             decode's tokens; falling back to classic decode (see the probe verdict logged \
-             above; MLXCEL_MTP_ALLOW_INEXACT=1 engages anyway and forfeits the contract)",
+             block-versus-chain exactness probe did not pass at block_size={block_size} on this \
+             host, so a verify block would not reproduce classic decode's tokens; falling back \
+             to classic decode (see the probe verdict logged above; MLXCEL_MTP_ALLOW_INEXACT=1 \
+             engages anyway and forfeits the contract)",
             ids.join(", "),
         );
         return Err(BurstOutcome::DeclineToClassic);
-    };
+    }
 
     if let Some(load) = ctx
         .drafter_slot
@@ -3401,9 +3434,7 @@ fn run_dflash_burst_batched(
         .drafter_slot
         .take()
         .ok_or_else(|| BurstOutcome::Error("drafter slot empty after ensure_loaded".to_string()))?;
-    // A B = 1 drafter on a target that batches another one (a DFlash2 drafter
-    // on Muse Glimmer, issue #4133). The scheduler's window gate reads the
-    // same flag once the drafter is resident, so this is the first window.
+    // A drafter that drafts one sequence at a time.
     if !owned_drafter.drafts_batched() {
         ctx.drafter_slot.restore_unused(owned_drafter);
         tracing::info!(
@@ -3434,6 +3465,7 @@ fn run_dflash_burst_batched(
                 owned_drafter,
                 block_size,
                 max_tokens,
+                seqs.iter().map(|s| s.cancelled.clone()).collect(),
                 ctx.drafter_slot,
             )
         };
@@ -3441,8 +3473,6 @@ fn run_dflash_burst_batched(
     match ctx.model {
         LoadedModel::Qwen35(m) | LoadedModel::Qwen35Moe(m) => drive!(m),
         LoadedModel::Qwen35VLM(m) | LoadedModel::Qwen35MoeVLM(m) => drive!(m),
-        LoadedModel::MuseGlimmerVLM(m) => drive!(m),
-        LoadedModel::MuseGlimmer(m) => drive!(m),
         _ => {
             // Defensive: unreachable per the variant gate above. Restore
             // the drafter to the slot since we took it without using it.

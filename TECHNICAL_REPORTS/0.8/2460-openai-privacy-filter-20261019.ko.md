@@ -1,7 +1,9 @@
-# PR #2460: OpenAI Privacy Filter (openai_privacy_filter) PII tagger
+# 기술 보고서: PR #2460 - OpenAI Privacy Filter (openai_privacy_filter) PII tagger
 
 **작성일**: 2026-10-19
 **상태**: mlx-community bf16과 8-bit 체크포인트로 CUDA (GB10)에서 구현 및 검증 완료, PR 열림
+**언어**: Rust, C++
+**위험도**: 낮음
 
 ## 요약
 

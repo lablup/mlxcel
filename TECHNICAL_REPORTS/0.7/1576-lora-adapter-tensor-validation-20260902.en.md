@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-02
 **Author**: mlxcel maintainers
-**Reviewer**: n/a
 **Status**: Completed
 **Languages**: Rust
 **Risk Level**: Medium

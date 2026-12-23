@@ -1849,7 +1849,10 @@ pub(crate) fn strip_gemma4_kv_shared_weights(
         return;
     }
 
-    let first_kv_shared = num_hidden_layers.saturating_sub(num_kv_shared_layers);
+    let first_kv_shared = mlxcel_model_spec::kv_sharing::first_kv_shared_layer(
+        num_hidden_layers,
+        num_kv_shared_layers,
+    );
 
     // Suffixes that must not exist for language-model KV-shared layers.
     const KV_PROJ_SUFFIXES: &[&str] = &[

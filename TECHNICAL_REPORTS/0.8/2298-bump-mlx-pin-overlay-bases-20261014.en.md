@@ -1,8 +1,9 @@
 # Technical Report: PR #2298 - Bump MLX Pin and Declare Overlay Bases
 
-- **Date**: 2026-10-14
-- **Status**: Completed; implementation reviewed and all contract gates passed
-- **Risk Level**: Low (all upstream changes 3-way merged, all 32 overlays verified at 0 drift, local ROCm overlay and unit test suites green)
+**Date**: 2026-10-14
+**Status**: Completed; implementation reviewed and all contract gates passed
+**Languages**: C++, Shell
+**Risk Level**: Low (all upstream changes 3-way merged, all 32 overlays verified at 0 drift, local ROCm overlay and unit test suites green)
 
 ## Executive Summary
 

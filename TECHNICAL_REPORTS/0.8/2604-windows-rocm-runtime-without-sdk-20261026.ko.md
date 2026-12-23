@@ -1,6 +1,6 @@
-# PR #2604: Windows ROCm 빌드를 PATH와 ROCM_PATH 없이 실행
+# 기술 보고서: PR #2604 - Windows ROCm 빌드를 PATH와 ROCM_PATH 없이 실행
 
-**날짜**: 2026-10-26
+**작성일**: 2026-10-26
 **상태**: Windows에서 완료. Linux ROCm은 실행하지 않음(CI ROCm 잡 중단 상태)
 **언어**: Rust, C++, CMake, Markdown
 **위험도**: 중간

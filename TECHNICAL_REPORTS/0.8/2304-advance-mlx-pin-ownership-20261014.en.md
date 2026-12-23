@@ -1,8 +1,9 @@
 # Technical Report: PR #2304 - Advance MLX Pin and Reconcile Backend Ownership
 
-- **Date**: 2026-10-14
-- **Status**: Implementation and available hardware validation completed; ordinary PR CI is pending and the expanded coordinated integration gate is deferred
-- **Risk Level**: High (a 111-commit dependency update changes CPU, CUDA, Metal, and ROCm integration, and ROCm hardware validation is unavailable)
+**Date**: 2026-10-14
+**Status**: Implementation and available hardware validation completed; ordinary PR CI is pending and the expanded coordinated integration gate is deferred
+**Languages**: C++, Shell
+**Risk Level**: High (a 111-commit dependency update changes CPU, CUDA, Metal, and ROCm integration, and ROCm hardware validation is unavailable)
 
 ## Executive Summary
 

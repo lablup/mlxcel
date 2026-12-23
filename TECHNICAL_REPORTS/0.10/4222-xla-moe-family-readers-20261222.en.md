@@ -1,4 +1,4 @@
-# PR #4222 - OpenXLA MoE family readers on the shared MoE and routing primitives
+# Technical Report: PR #4222 - OpenXLA MoE family readers on the shared MoE and routing primitives
 
 **Date**: 2026-12-22
 **Status**: Needs Follow-up, report recorded before merge (closes #4196, part of epic #4202)

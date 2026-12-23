@@ -222,13 +222,18 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
                 topk_group,
                 routed_scaling_factor: f32_or("routed_scaling_factor", 1.0)?,
                 norm_topk_prob: bool_or("moe_renormalize", true)?,
+                norm_eps: mlxcel_model_spec::moe_router::SIGMOID_RENORM_EPS,
             },
             expert_act: ExpertAct::SwiGlu,
             shared,
             first_k_dense,
             layer_mask: Some(layer_mask),
             weight_prefix: "mlp",
-            names: crate::emitter::moe_families::MoeTensorNames::SWITCH_MLP,
+            // The MLX-converted layout names the shared branch in the plural.
+            names: crate::emitter::moe_families::MoeTensorNames {
+                shared: Some("shared_experts"),
+                ..crate::emitter::moe_families::MoeTensorNames::SWITCH_MLP
+            },
             expert_bias: false,
             parallel_dense: false,
         })

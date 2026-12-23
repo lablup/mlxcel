@@ -1,8 +1,9 @@
-# PR #2469: List every declared Cargo feature in the installation feature table
+# Technical Report: PR #2469 - List every declared Cargo feature in the installation feature table
 
 **Date**: 2026-10-20
 **Status**: Implemented; PR open
-**Risk**: Low (documentation and one manifest comment; no code or feature semantics change)
+**Languages**: Python
+**Risk Level**: Low (documentation and one manifest comment; no code or feature semantics change)
 
 ## Summary
 

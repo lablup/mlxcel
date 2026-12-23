@@ -4100,15 +4100,15 @@ fn prepare_request_video_embeddings(
         .map(Some);
     }
 
-    // Muse Glimmer 1.5 (issue #4131): timestamped frame pairs through the
+    // Muse Glimmer (issue #4131): timestamped frame pairs through the
     // two-plane patch kernel, mixed with images in prompt order.
     if let LoadedModel::MuseGlimmerVLM(glimmer) = model {
         if video_knobs != video::VideoFrameKnobs::default()
             || videos.iter().any(|resolved| resolved.fps.is_some())
         {
             tracing::warn!(
-                "Muse Glimmer samples video with its processor's fixed rule (2 fps, up to 600 \
-                 frames); per-video fps and the frame-count options are ignored"
+                "Muse Glimmer samples video with the fps and frame limit of the checkpoint's \
+                 video processor; per-video fps and the frame-count options are ignored"
             );
         }
         return crate::server::muse_glimmer_video::prepare_muse_glimmer_video_embeddings(
@@ -5133,6 +5133,10 @@ pub(crate) fn build_generation_result_with_cache(
         // work, not an exact one, and it does not reach the histogram.
         decode_window_tokens: Some(completion_tokens.saturating_sub(1)),
         finish_reason: finish_reason.to_string(),
+        // The scheduler and the XLA worker build a result only for a request
+        // that ended on its own, except where the scheduler's template says
+        // otherwise. The diffusion worker overrides this for a cut-off run.
+        ran_to_end: true,
         // The EOS-or-length split this function has always made. A string
         // stop-sequence match cannot be seen from the token counts, so the
         // scheduler overrides this through `finish_stopped_by_word`

@@ -1,4 +1,4 @@
-# PR #4208 - Demote the MoE hidden once so f16 decode graphs compile on IREE
+# Technical Report: PR #4208 - Demote the MoE hidden once so f16 decode graphs compile on IREE
 
 **Date**: 2026-12-21
 **Status**: Complete (closes #4189, part of epic #4202)

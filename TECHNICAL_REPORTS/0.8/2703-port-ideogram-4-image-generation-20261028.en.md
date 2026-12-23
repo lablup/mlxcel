@@ -1,4 +1,4 @@
-# PR #2703: Port Ideogram 4 text-to-image with per-row FP8 weights
+# Technical Report: PR #2703 - Port Ideogram 4 text-to-image with per-row FP8 weights
 
 **Date**: 2026-10-28
 **Status**: Complete on CUDA (GB10); Metal marked Partial (not run), ROCm not run

@@ -1,13 +1,8 @@
-# PR #3946: Port the ACE-Music DiT from music tokens to latents
+# Technical Report: PR #3946 - Port the ACE-Music DiT from music tokens to latents
 
 **Date**: 2026-12-14
-
-**Reviewer**: -
-
 **Status**: Completed (Closes #3940; a library function that nothing calls yet, wired up by #3942 and #3943; not run on CUDA or with real music tokens, and nobody has listened to its output)
-
 **Languages**: Rust, Python (fixture generator)
-
 **Risk Level**: Medium (a new model with no caller yet; shared code changes are a projection helper split out of `Qwen3NextAttention`, a new constructor on `RMSNorm`, and one `addmm` method that replaces private copies in LLaDA-Image and Sapiens2)
 
 ## Executive Summary

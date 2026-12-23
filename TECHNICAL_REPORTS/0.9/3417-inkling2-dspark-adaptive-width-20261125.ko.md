@@ -1,4 +1,9 @@
-# PR #3417: Inkling 2 DSpark의 acceptance 기반 verify 폭
+# 기술 보고서: PR #3417 - Inkling 2 DSpark의 acceptance 기반 verify 폭
+
+**작성일**: 2026-11-25
+**상태**: 완료
+**언어**: Rust
+**위험도**: 낮음
 
 이슈 #3410, #3280 / PR #3405의 후속이다.
 

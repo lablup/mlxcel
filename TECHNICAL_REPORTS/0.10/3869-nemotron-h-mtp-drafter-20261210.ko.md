@@ -1,7 +1,6 @@
-# PR #3869: Nemotron-H 번들 MTP head를 speculative drafter로 실행
+# 기술 보고서: PR #3869 - Nemotron-H 번들 MTP head를 speculative drafter로 실행
 
 **작성일**: 2026-12-10
-**리뷰어**: -
 **상태**: 후속 조치 필요 (작성 시점에 open draft, #3260 종료 예정)
 **언어**: Rust
 **위험도**: 중간 (새 speculative 경로, 그리고 plain target도 쓰는 NVFP4 weight 로딩 변경)

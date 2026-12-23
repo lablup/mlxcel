@@ -1,7 +1,6 @@
-# PR #4034 - Keep the gated-delta decode state float32 on CUDA
+# Technical Report: PR #4034 - Keep the gated-delta decode state float32 on CUDA
 
 **Date**: 2026-12-14
-**Reviewer**: -
 **Status**: Partial (open PR at the time of writing; refs #3961, which stays open for the position 746 item; Metal and ROCm not run)
 **Languages**: Rust, C++ (MLX bridge), Markdown
 **Risk Level**: Medium (CUDA greedy decode output changes for every family that uses the step)

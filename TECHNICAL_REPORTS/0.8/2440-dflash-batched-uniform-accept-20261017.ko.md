@@ -1,7 +1,8 @@
-# PR #2440: 배치 DFlash의 행별 accept 개수를 하나로 맞춤(clamp)
+# 기술 보고서: PR #2440 - 배치 DFlash의 행별 accept 개수를 하나로 맞춤(clamp)
 
 **작성일**: 2026-10-17
 **상태**: CUDA(GB10)에서 실제 체크포인트로 구현 및 검증 완료. Qwen 3.5의 행별 RoPE / divergent mask 포팅은 다루지 않음 ("미해결 항목" 참조)
+**언어**: Rust
 **위험도**: 중간 (Qwen 3.5 배치 DFlash 라운드마다 확정되는 accept 개수가 바뀌고, 행별 zero-tail 롤백이 제거됨)
 
 ## 요약

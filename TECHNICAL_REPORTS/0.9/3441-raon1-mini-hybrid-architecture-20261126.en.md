@@ -1,8 +1,9 @@
-# PR #3441: Raon-1 mini (raon1_mini) hybrid architecture (issue #3225)
+# Technical Report: PR #3441 - Raon-1 mini (raon1_mini) hybrid architecture (issue #3225)
 
 **Date**: 2026-11-26
-
 **Status**: PR open (closes #3225). Validated on an M3 Ultra. 33 files, +4324 / -42.
+**Languages**: Rust, Python
+**Risk Level**: Low
 
 ## Executive Summary
 

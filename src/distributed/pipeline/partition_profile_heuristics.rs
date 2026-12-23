@@ -23,6 +23,7 @@
 //! Used by: `super::partition_profile::build_per_layer_bytes`,
 //! `super::partition_profile::build_adjacency`
 
+use mlxcel_model_spec::kv_sharing::{first_kv_shared_layer, kv_donor};
 use serde_json::Value;
 
 use crate::models::deepseek_v32::IndexerType;
@@ -217,7 +218,7 @@ pub(super) fn build_per_layer_bytes(
                 let mlp_base = dense_mlp_bytes(hidden_size, intermediate, bits_per_weight);
                 let mlp_double =
                     dense_mlp_bytes(hidden_size, intermediate.saturating_mul(2), bits_per_weight);
-                let first_shared = num_layers.saturating_sub(num_shared);
+                let first_shared = first_kv_shared_layer(num_layers, num_shared);
                 for (i, slot) in out.iter_mut().enumerate() {
                     if i >= first_shared {
                         *slot = dense_layer_bytes
@@ -410,11 +411,10 @@ pub(super) fn build_adjacency(
     if layer_types.len() < num_layers {
         return out;
     }
-    let first_shared = num_layers.saturating_sub(num_shared);
+    let first_shared = first_kv_shared_layer(num_layers, num_shared);
     for consumer in first_shared..num_layers {
         let ltype = &layer_types[consumer];
-        if let Some(source_rel) = layer_types[..first_shared].iter().rposition(|t| t == ltype) {
-            let source = source_rel;
+        if let Some(source) = kv_donor(first_shared, |layer| &layer_types[layer] == ltype) {
             out.push(LayerAdjacencyGroup {
                 layers: source..(consumer + 1),
                 reason: format!(

@@ -3,7 +3,7 @@
 **작성일**: 2026-08-14
 **상태**: 완료
 **언어**: Rust, Markdown
-**위험도**: Low
+**위험도**: 낮음
 
 ---
 
@@ -28,7 +28,7 @@ PR #1134는 이슈 #1114를 해결한다. 해석할 수 없는 `-m/--model` 값�
 3. 단일 bare 세그먼트, `<$MLXCEL_DEFAULT_ORG>/<segment>`로 확장(기본 `mlx-community`)
 4. 그 외에는 `not_a_model_error`
 
-3번은 일급 형식이다. 모듈 문서가 설명하고, `README.md`는 quick start에 `mlxcel run Qwen3.5-0.8B-4bit`와 "Bare name resolves to mlx-community/<name>" 주석을 넣어 두었다. 오류는 1번과 2번만 언급했다.
+3번은 기본 지원 형식이다. 모듈 문서가 설명하고, `README.md`는 quick start에 `mlxcel run Qwen3.5-0.8B-4bit`와 "Bare name resolves to mlx-community/<name>" 주석을 넣어 두었다. 오류는 1번과 2번만 언급했다.
 
 ### 1.2 기존 문제점
 
@@ -41,9 +41,9 @@ PR #1134는 이슈 #1114를 해결한다. 해석할 수 없는 `-m/--model` 값�
 
 | 위험 | 영향도 | 발생 가능성 |
 |---|---|---|
-| README가 광고하는 bare 이름 사용을 사용자가 포기 | Low | High |
-| 오타 난 bare 이름을 지원하지 않는 문법으로 오해 | Medium | Medium |
-| 목록을 고정하는 장치가 없어 향후 수정에서 형식이 다시 누락 | Low | Medium |
+| README가 안내하는 bare 이름 사용을 사용자가 포기한다 | Low | High |
+| 오타 난 bare 이름을 지원하지 않는 문법으로 오해한다 | Medium | Medium |
+| 목록을 고정하는 장치가 없어 향후 수정에서 형식이 다시 누락된다 | Low | Medium |
 
 ---
 
@@ -110,9 +110,9 @@ repo-id or bare name is auto-downloaded.
 
 | 영역 | 파일 | 요약 |
 |---|---|---|
-| 해석기 | `src/downloader/resolver.rs` | `not_a_model_error`가 세 형식을 모두 명시하고 문자 클래스와 기본 org를 밝힘. 주석은 이 갈래에서 bare 이름 형식이 왜 지배적인지 설명 |
-| 테스트 | `src/downloader/resolver_tests.rs` | 옛 부분 문자열 단언 두 곳 갱신. 첫 번째는 세 형식, 클래스, org 변수, 예시까지 고정 |
-| 문서 | `CHANGELOG.md` | `## [Unreleased]` / `### Fixed` 항목 |
+| 해석기 | `src/downloader/resolver.rs` | `not_a_model_error`가 세 형식을 모두 명시하고 문자 클래스와 기본 org를 밝힌다. 주석은 이 갈래에서 bare 이름 형식이 왜 지배적인지 설명한다 |
+| 테스트 | `src/downloader/resolver_tests.rs` | 옛 부분 문자열 단언 두 곳을 갱신했다. 첫 번째는 세 형식, 클래스, org 변수, 예시까지 고정한다 |
+| 문서 | `CHANGELOG.md` | `## [Unreleased]` / `### Fixed` 항목을 추가했다 |
 
 ### 관련 커밋
 
@@ -127,11 +127,11 @@ repo-id or bare name is auto-downloaded.
 ### 통과
 
 - `cargo test --profile test-fast --features cuda --lib downloader::resolver`: 33 passed, 0 failed.
-- `cargo clippy --profile test-fast --features cuda --lib --tests -- -D warnings`: 통과(파이프라인이 아니라 종료 코드를 직접 확인).
-- `cargo fmt --all -- --check`: 통과.
+- `cargo clippy --profile test-fast --features cuda --lib --tests -- -D warnings`: 통과했다(파이프라인이 아니라 종료 코드를 직접 확인했다).
+- `cargo fmt --all -- --check`: 통과했다.
 - 빌드된 바이너리 기준: `mlxcel generate -m "Qwen3 4B"`가 세 형식 메시지를 출력한다. 이슈의 재현 예시 그대로다. `no/such/nested/path`도 같은 메시지에 도달해 다중 세그먼트 갈래가 그대로임을 확인했다.
-- `grep -rn "neither an existing path" src/ tests/ docs/ README.md`: 시나리오를 설명하는 테스트 주석 하나 외에 옛 텍스트 참조 없음.
+- `grep -rn "neither an existing path" src/ tests/ docs/ README.md`: 시나리오를 설명하는 테스트 주석 하나 외에 옛 텍스트 참조가 없다.
 
 ### 후속 후보
 
-- **오류 메시지의 열거를 그것이 설명하는 코드에 묶어 두는 테스트가 없다.** 이 메시지는 3번 형식이 생긴 이래로 계속 해석기와 어긋나 있었고, 이번 수정도 손으로 쓴 단언 목록이다. 같은 종류의 drift를 플래그 표면에 대해서는 `tests/cli_help_consistency.rs`가 처리하는데, 오류 메시지 불변식에는 대응하는 거처가 없다.
+- **오류 메시지의 열거를 그것이 설명하는 코드에 묶어 두는 테스트가 없다.** 이 메시지는 3번 형식이 생긴 이래로 계속 해석기와 어긋나 있었고, 이번 수정도 손으로 쓴 단언 목록이다. 같은 종류의 drift를 플래그 표면에 대해서는 `tests/cli_help_consistency.rs`가 처리하는데, 오류 메시지 불변식에는 대응하는 검증 장치가 없다.

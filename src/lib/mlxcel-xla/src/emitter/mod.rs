@@ -220,6 +220,8 @@ pub use gemma3n_qmv::{
     run_sdpa_vector_context_diagnostic_probe as run_gemma3n_sdpa_vector_context_diagnostic_probe,
 };
 #[allow(unused_imports)]
+pub(crate) use gemma3n_schema::gemma3n_graph_weight_shapes;
+#[allow(unused_imports)]
 pub(crate) use gemma3n_weights::{Gemma3nWeightSpec, gemma3n_weight_specs};
 #[allow(unused_imports)]
 pub(crate) use mla_config::mla_absorb_requested;
@@ -231,8 +233,9 @@ pub(crate) use phi4_audio::{
 };
 #[allow(unused_imports)]
 pub(crate) use quant_plan::{
-    XLA_QUANT_MODES, check_global_scale, checkpoint_header, header_checkpoint_tensor,
-    resolve_header_tensor,
+    HeaderEntry, HeaderProbe, XLA_QUANT_MODES, check_global_scale, check_packed_spec,
+    checkpoint_header, header_checkpoint_tensor, header_tensor, packed_spec_biases,
+    parse_quantization, resolve_header_tensor, vision_tensor_packing,
 };
 #[allow(unused_imports)]
 pub(crate) use quant_scale::{QuantScaleDtype, resolve_quant_scale_dtype};
@@ -261,6 +264,8 @@ pub(crate) use qwen3_vl::{
 pub(crate) use config::{ExpertAct, MoeConfig, MoeScoring, SharedExpertConfig};
 #[allow(unused_imports)]
 pub(crate) use moe_families::{ExpertBank, MoeTensorNames, SharedExpertLayout};
+#[allow(unused_imports)]
+pub(crate) use moe_packed::{ExpertSlot, PackedExpertSpecs};
 // SSM mixer types (issue #3337), consumed by the probe runner and #3338.
 #[allow(unused_imports)]
 pub(crate) use config::{BcdtNorm, SSM_DEFAULT_CHUNK_SIZE, SsmConfig, SsmKind};
@@ -302,7 +307,7 @@ pub(crate) use model::{
     emit_delta_probe_with, emit_moe_probe, emit_moe_probe_with, emit_prefill,
     emit_prefill_embeddings, emit_prefill_embeddings_deepstack_diagnostics_with,
     emit_prefill_embeddings_deepstack_with, emit_prefill_embeddings_with, emit_prefill_with,
-    emit_ssm_probe, emit_ssm_probe_with, mrope_axis_selector,
+    emit_ssm_probe, emit_ssm_probe_with, graph_weight_shapes, mrope_axis_selector,
     validate_prefill_embeddings_attention_bias, validate_prefill_embeddings_metadata,
 };
 #[allow(unused_imports)]
@@ -2516,7 +2521,7 @@ mod tests {
             let mlir_path = directory.join(format!("{name}.mlir"));
             let vmfb_path = directory.join(format!("{name}.vmfb"));
             std::fs::write(&mlir_path, graph).unwrap();
-            let output = std::process::Command::new(&compiler)
+            let output = crate::tool_process::tool_command(&compiler)
                 .arg(&mlir_path)
                 .args([
                     "--iree-hal-target-device=local",
@@ -3548,7 +3553,9 @@ mod tests {
             .unwrap_or(4);
         let text = std::fs::read_to_string(&cfg_path).expect("read MLXCEL_DUMP_CONFIG");
         let mut cfg = Config::from_json_str(&text).expect("parse MoE config.json");
-        cfg.packed_experts = std::env::var("MLXCEL_DUMP_PACKED_EXPERTS").as_deref() == Ok("1");
+        cfg.declare_packed_experts(
+            std::env::var("MLXCEL_DUMP_PACKED_EXPERTS").as_deref() == Ok("1"),
+        );
         let dispatch = match std::env::var("MLXCEL_MOE_DISPATCH").as_deref() {
             Ok("decode") => moe::MoeDispatch::Decode,
             _ => moe::MoeDispatch::Prefill { chunk: None },

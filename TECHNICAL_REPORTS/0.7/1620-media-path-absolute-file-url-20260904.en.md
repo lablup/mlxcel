@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-04
 **Author**: mlxcel maintainers
-**Reviewer**: implementation review cycle
 **Status**: Completed (A/B validated against a live server on both builds, at six URL spellings)
 **Languages**: Rust
 **Risk Level**: Low-Medium (touches a confinement boundary; the change only converts refusals into acceptances or into more accurate refusals, and adds no second containment path)

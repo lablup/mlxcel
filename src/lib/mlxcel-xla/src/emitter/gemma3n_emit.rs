@@ -965,7 +965,7 @@ mod tests {
             let input = std::env::temp_dir().join(format!("{stem}.mlir"));
             let output = std::env::temp_dir().join(format!("{stem}.vmfb"));
             std::fs::write(&input, graph).unwrap();
-            let mut command = std::process::Command::new(&compiler);
+            let mut command = crate::tool_process::tool_command(&compiler);
             command.arg("--iree-input-type=stablehlo");
             if target == "cuda" {
                 command.arg("--iree-hal-target-device=cuda");

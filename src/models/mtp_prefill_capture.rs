@@ -63,6 +63,14 @@ impl<'a> PrefillCapture<'a> {
         self.sink.capture(end, state);
     }
 
+    /// Whether `end` is one of the capture positions.
+    ///
+    /// Used by: `Qwen4ExpModel::forward_prefill_split_with_streams_for_sequence`,
+    /// which cuts its prefill pieces itself.
+    pub fn captures_at(&self, end: usize) -> bool {
+        self.points.contains(&end)
+    }
+
     /// Group `ranges` into consecutive runs that each end at a capture point,
     /// the last run ending at the last range. Each run is paired with the
     /// point it ends at, or `None` for a trailing run that ends at none.

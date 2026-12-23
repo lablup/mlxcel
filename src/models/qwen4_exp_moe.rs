@@ -186,16 +186,17 @@ impl Qwen4ExpMoeBlock {
         // unquantized; a verify block runs it one row at a time so each row
         // takes the single-row kernels decode takes.
         let shared = if decode_equivalent && tokens > 1 {
-            let mut rows: Option<UniquePtr<MlxArray>> = None;
-            for row in 0..tokens {
-                let x_row = mlxcel_core::slice(&x_flat, &[row, 0], &[row + 1, hidden]);
-                let out = self.shared_expert.forward(&x_row);
-                rows = Some(match rows {
-                    None => out,
-                    Some(previous) => mlxcel_core::concatenate(&previous, &out, 0),
-                });
-            }
-            rows.expect("at least one row")
+            let rows: Vec<UniquePtr<MlxArray>> = (0..tokens)
+                .map(|row| {
+                    let x_row = mlxcel_core::slice(&x_flat, &[row, 0], &[row + 1, hidden]);
+                    self.shared_expert.forward(&x_row)
+                })
+                .collect();
+            let parts: Vec<&MlxArray> = rows
+                .iter()
+                .map(|row| row.as_ref().expect("a shared-expert row"))
+                .collect();
+            mlxcel_core::concatenate_many(&parts, 0)
         } else {
             self.shared_expert.forward(&x_flat)
         };

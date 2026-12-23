@@ -5668,6 +5668,12 @@ mod compiled_dtype_cast_tests;
 #[path = "conv_no_plan_tests.rs"]
 mod conv_no_plan_tests;
 
+// A quantized plane with one group per row takes a CUDA kernel instead of
+// throwing "No implementation" at eval (issue #4173).
+#[cfg(test)]
+#[path = "one_group_plane_tests.rs"]
+mod one_group_plane_tests;
+
 // Reductions whose output dtype differs from the input's (a mask sum, `any`
 // and `all` over a non-bool input) return the same values as on the CPU.
 #[cfg(test)]

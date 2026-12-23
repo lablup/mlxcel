@@ -105,7 +105,7 @@ pub(crate) enum ModelRequest {
         /// drop this as soon as the request is dequeued.
         queue_reservation: Option<SingleStreamQueueReservation>,
         response_tx: mpsc::Sender<GenerateEvent>,
-        /// Cancellation flag set by the SSE sender when the client disconnects.
+        /// Cancellation flag the request side sets when the client disconnects.
         /// The `BatchScheduler` polls this to abort orphaned sequences.
         cancelled: Arc<AtomicBool>,
     },
@@ -756,6 +756,12 @@ pub struct GenerationResult {
     /// histogram skip the request rather than record a wall-time rate.
     pub decode_window_tokens: Option<usize>,
     pub finish_reason: String,
+    /// Whether the generation reached an end of its own (a stop token or
+    /// string, a length bound, the repetition guard) rather than being cut
+    /// short by its cancellation token. The token can be set after that end,
+    /// while the last tokens are still being delivered, so it alone cannot
+    /// tell the two apart (#4307).
+    pub ran_to_end: bool,
     /// Why generation ended, distinguishing a string stop-sequence match from
     /// an EOS token and from the length limit (issue #1466). `finish_reason`
     /// stays the OpenAI string and cannot express that three-way split.
@@ -2426,36 +2432,9 @@ impl ModelProvider {
         )
     }
 
-    /// Prepared HTTP generation with one captured live-settings snapshot and
-    /// a prefill-progress observer for `/slots` accounting.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn generate_with_media_and_videos_declared_live_with_prefill<P>(
-        &self,
-        prompt: String,
-        options: ServerGenerateOptions,
-        images: Vec<Vec<u8>>,
-        audio: Vec<Vec<u8>>,
-        videos: Vec<ResolvedVideo>,
-        media: MediaRequestMetadata,
-        live: &crate::server::LiveSettings,
-        on_prefill: P,
-    ) -> Result<GenerationResult>
-    where
-        P: FnMut(PrefillStats),
-    {
-        self.generate_with_media_and_videos_declared_runtime(
-            prompt,
-            options,
-            images,
-            audio,
-            videos,
-            media,
-            Some(RequestRuntimeDefaults::from_live(live)),
-            None,
-            on_prefill,
-        )
-    }
-
+    /// Prepared HTTP generation with one captured live-settings snapshot, a
+    /// cancellation token and a prefill-progress observer for `/slots`
+    /// accounting.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn generate_with_media_and_videos_declared_live_cancellable<P>(
         &self,
@@ -2575,8 +2554,8 @@ impl ModelProvider {
 
     /// Generate text with streaming callback and cancellation support.
     ///
-    /// Like `generate_streaming` but accepts a `cancelled` token that the SSE
-    /// sender sets when the client disconnects.
+    /// Like `generate_streaming` but accepts a `cancelled` token that the
+    /// request side sets when the client disconnects.
     ///
     /// Used by: chat.rs, completions.rs, native_completion.rs (streaming routes)
     pub fn generate_streaming_cancellable<F>(
@@ -2604,7 +2583,7 @@ impl ModelProvider {
     /// support.
     ///
     /// Like `generate_streaming_with_logprobs` but accepts a `cancelled` token
-    /// that the SSE sender sets when the client disconnects.
+    /// that the request side sets when the client disconnects.
     ///
     /// Used by: chat.rs, completions.rs (streaming routes)
     pub fn generate_streaming_with_logprobs_cancellable<F>(
@@ -3036,8 +3015,8 @@ impl ModelProvider {
 
     /// Send a generation request with an explicit cancellation token.
     ///
-    /// The cancellation token is an `Arc<AtomicBool>` shared with the SSE
-    /// sender. When the client disconnects the token is set to `true`, and the
+    /// The cancellation token is an `Arc<AtomicBool>` shared with the request
+    /// side. When the client disconnects the token is set to `true`, and the
     /// `BatchScheduler` will abort the corresponding sequence.
     fn send_generate_request_with_cancellation(
         &self,
@@ -3325,8 +3304,7 @@ pub(crate) fn tokenize_prompt_for_generation_with_ordered_media(
     } else {
         std::borrow::Cow::Borrowed(prompt)
     };
-    let add_special = !tokenizer.prompt_carries_bos(&plain_prompt);
-    let ids = tokenizer.encode(&plain_prompt, add_special)?;
+    let ids = tokenizer.encode_prompt(&plain_prompt)?;
     Ok(ids.iter().map(|&x| x as i32).collect())
 }
 

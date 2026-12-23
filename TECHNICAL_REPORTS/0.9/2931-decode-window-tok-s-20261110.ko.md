@@ -1,7 +1,9 @@
-# PR #2931: decode tok/s에서 디코드 윈도 안의 토큰만 세기
+# 기술 보고서: PR #2931 - decode tok/s에서 디코드 윈도 안의 토큰만 세기
 
 **작성일**: 2026-11-10
 **상태**: 완료 (2026-11-10 머지, #2929를 닫음)
+**언어**: Rust, Python, Shell
+**위험도**: 낮음
 
 ## 요약
 
@@ -11,7 +13,7 @@ mlxcel의 생성 경로 대부분은 첫 토큰을 prefill 중에, 즉 디코드
 
 디코드 속도는 개수를 시간으로 나눈 값이고, 분자와 분모는 같은 구간을 기술해야 한다. direct 엔진에서 `complete_prefill`은 이미 샘플링과 평가가 끝난 첫 토큰을 반환하고, `decode_start`는 그 뒤에 기록된다. 따라서 `decode_ms`가 재는 윈도에는 2번부터 N번 토큰까지의 forward 스텝만 들어 있다. N을 이 윈도로 나누면 윈도가 만들지 않은 토큰 하나를 윈도의 몫으로 계산하게 된다.
 
-오차는 작지만(N/(N-1)) 체계적이었고, 경로마다 달랐다.
+오차는 작지만(N/(N-1)) 일정하게 발생했고, 경로마다 달랐다.
 
 - speculative 엔진은 prefill 토큰을 제외한 `decode_count`로 이미 나누고 있었다.
 - engine direct completion(`mlxcel-bench-decode`, `bench_decode.sh`, 일반 `generate`), MTP 단일 및 배치, `generate`의 MTP와 DFlash 재계산, `mlxcel-bench-engine` 서버 프로브는 N으로 나눴다.

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Muse Glimmer 1.5 mixed image and video prompts (issue #4131).
+//! Muse Glimmer mixed image and video prompts (issue #4131).
 //!
 //! The chat template renders one `<|video|>` marker per video part. Each
 //! marker expands the way the reference's `prompt_preparation.cpp` lays a
@@ -32,7 +32,7 @@ use super::muse_glimmer_prompt::{
 use crate::vision::MuseGlimmerVlmModel;
 use crate::vision::merge::InputEmbeddings;
 use crate::vision::processors::muse_glimmer_video::{
-    MAX_IMAGE_PIXELS, MAX_MEDIA_PER_PROMPT, MAX_VIDEO_PIXELS,
+    MAX_IMAGE_PIXELS, MAX_MEDIA_PER_PROMPT, MAX_VIDEO_PIXELS, NO_VIDEO_PROCESSOR,
 };
 
 pub(crate) const VIDEO_START_TOKEN_ID: i32 = 200_082;
@@ -115,7 +115,7 @@ where
     let video = model
         .video_processor
         .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("this Muse Glimmer checkpoint does not support video"))?;
+        .ok_or_else(|| anyhow::anyhow!(NO_VIDEO_PROCESSOR))?;
     let sizes: Vec<_> = videos
         .iter()
         .map(|clip| (clip.height, clip.width, clip.pairs.len()))

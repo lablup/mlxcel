@@ -1,7 +1,6 @@
-# PR #4055 - gemm_rows_cp ring을 GB10 shared memory에 맞추고 burst 거부를 로그로 남김
+# 기술 보고서: PR #4055 - gemm_rows_cp ring을 GB10 shared memory에 맞추고 burst 거부를 로그로 남김
 
 **작성일**: 2026-12-15
-**리뷰어**: -
 **상태**: 부분 완료 (작성 시점에 PR은 열려 있음; #4036을 닫으며, #3960 재측정 항목은 #3960에 남음; ROCm과 Metal은 실행하지 않음)
 **언어**: CUDA C++ (MLX overlay), Rust, Markdown
 **위험도**: 중간 (모든 sm_80+ 장치의 multi-row bf16/f16 matmul 실행 경로; 출력은 의도적으로 변하지 않음)

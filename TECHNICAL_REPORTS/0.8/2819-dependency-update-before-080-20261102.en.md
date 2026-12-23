@@ -1,4 +1,4 @@
-# PR #2819: Bring Rust, web and pnpm dependencies to latest
+# Technical Report: PR #2819 - Bring Rust, web and pnpm dependencies to latest
 
 **Date**: 2026-11-02 (generated before merge)
 **Status**: In review

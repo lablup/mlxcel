@@ -32,9 +32,12 @@
 //!    block in a single batched forward, returning per-position logits,
 //!    fresh per-layer captured hidden states, and GDN rollback snapshots
 //!    (Qwen 3.5 hybrid linear-attention state).
-//! 3. The walk accepts the longest prefix where the target's greedy
-//!    argmax matches the drafter's proposal, plus one **bonus token** at
-//!    the divergence position from the target.
+//! 3. The walk accepts the longest prefix where the target's token
+//!    matches the drafter's proposal, plus one **bonus token** at
+//!    the divergence position from the target. The target's token is its
+//!    greedy argmax under the request's token bias, or, for a request that
+//!    samples or carries penalties and a drafter that supports it, a draw from
+//!    the request's own sampler ([`super::sampled_verify`]).
 //! 4. On partial acceptance, the target's `rollback_speculative_cache`
 //!    trims both KV caches (attention layers) AND replays the GDN state
 //!    to the accepted position (linear-attention layers). This dual
@@ -220,6 +223,41 @@ pub trait SpeculativeTarget {
     /// round's width; the default keeps the requested width.
     fn exact_at_every_verify_width(&self) -> bool {
         false
+    }
+
+    /// Whether the acceptance-aware width policy may choose among the widths
+    /// this target's exactness gate measured, plus a one-row classic step
+    /// (issue #4260).
+    ///
+    /// Weaker than [`Self::exact_at_every_verify_width`], and enough for a
+    /// target whose gate probes a list: the policy's drafted candidates are
+    /// exactly the list the caller passes to
+    /// [`DFlashGenerator::set_probed_widths`], so no width the gate did not
+    /// measure is ever verified, and without a list the policy stays off. A
+    /// one-row step is the decode chain the gate compares against, so width 1
+    /// needs no measurement of its own.
+    fn adapts_over_probed_widths(&self) -> bool {
+        false
+    }
+
+    /// One classic decode step (`[1, 1]` input) inside the round loop.
+    ///
+    /// `reproducible` says the stream's text must not depend on when the
+    /// policy switches between drafted rounds and classic steps, which it
+    /// decides from measured times: a greedy stream, and one that carries a
+    /// seed. The step must then compute what a verify row computes. Without
+    /// it (an unseeded sampled stream) a target may run a cheaper decode step
+    /// whose logits differ in the last bits. The default runs the verify
+    /// forward for both.
+    fn classic_step_forward(
+        &self,
+        input: &MlxArray,
+        caches: &mut [Self::Cache],
+        capture_layer_ids: &[usize],
+        reproducible: bool,
+    ) -> Self::VerifyOut {
+        let _ = reproducible;
+        self.verify_forward_with_capture_layers(input, caches, capture_layer_ids)
     }
 
     /// Rewind the target's caches to the accepted-prefix position.
@@ -557,6 +595,17 @@ impl DFlashGenerator {
         self.drafter
     }
 
+    /// The history a sampled draw after the emitted tokens reads: the caller's
+    /// ([`Self::set_token_history`]), the first bonus, then the emitted tokens.
+    fn history_from(&self, first_bonus: i32) -> Vec<i32> {
+        self.token_history
+            .iter()
+            .copied()
+            .chain(std::iter::once(first_bonus))
+            .chain(self.generated_tokens.iter().copied())
+            .collect()
+    }
+
     /// Resets per-run state on the generator (token buffer + accept-len
     /// history). Does NOT reset the drafter — that is the caller's
     /// responsibility via [`Drafter::reset`] because reset needs a
@@ -768,10 +817,11 @@ impl DFlashGenerator {
     ///   [`DFlashRunOutput::logprobs`] vec is empty (zero-overhead
     ///   path); when true it carries one `Option<TokenLogprobData>` per
     ///   emitted token, index-aligned with [`DFlashRunOutput::tokens`].
-    ///   The round loop is greedy-only today, so the per-position logits
-    ///   ARE the penalty-adjusted logits the classic decode path feeds
-    ///   `compute_logprobs` — making the resulting logprobs
-    ///   byte-identical to the classic path for greedy sampling.
+    ///   They are computed from the logits the token was picked from, as
+    ///   classic decode's are: the sampler-adjusted rows (token bias,
+    ///   penalties) where the run samples its verify rows
+    ///   ([`super::sampled_verify`]), else the biased verify logits, which
+    ///   carry no penalty.
     ///
     /// # Returns
     ///
@@ -853,7 +903,9 @@ impl DFlashGenerator {
         // block measures below classic decode on natural text (1.9 accepted
         // per round, 13 to 18 tok/s against 18) and 2x above it at 4 rows
         // (34 to 41 tok/s), while repetitive text accepts 14 of 15 at 16 rows
-        // (94 tok/s), so neither fixed width is right. The Qwen 3.5 DFlash
+        // (94 tok/s), so neither fixed width is right. Since issue #4260 the
+        // width policy below replaces this comparator for Glimmer unless
+        // `MLXCEL_DFLASH_ADAPTIVE_WIDTH=0`. The Qwen 3.5 DFlash
         // drafter declares no depth and the DSpark drafter prefers its
         // requested width, so both keep running at `block_size` unchanged.
         let mut width_controller = if self.drafter.prefer_requested_block_size() {
@@ -876,15 +928,41 @@ impl DFlashGenerator {
         // Acceptance-aware width (issue #3410): for a target exact at every
         // width, each round's width maximizes expected tokens per measured
         // millisecond, down to a one-row classic step when no draft pays.
-        let mut width_policy = (target.exact_at_every_verify_width()
-            && super::width_policy::adaptive_width_enabled()
-            && block_size_cfg > 1)
-            .then(|| {
-                width_controller = None;
-                super::width_policy::ExpectedThroughputWidth::new(block_size_cfg)
-            });
+        let adaptive = super::width_policy::adaptive_width_enabled() && block_size_cfg > 1;
+        let mut width_policy = if !adaptive {
+            None
+        } else if target.exact_at_every_verify_width() {
+            Some(super::width_policy::ExpectedThroughputWidth::new(
+                block_size_cfg,
+            ))
+        } else if target.adapts_over_probed_widths() {
+            // Only the widths the gate measured, starting at the depth the
+            // comparator above would start at (issue #4260).
+            self.probed_widths.as_deref().map(|widths| {
+                let widths: Vec<usize> = widths
+                    .iter()
+                    .copied()
+                    .filter(|&w| w <= block_size_cfg)
+                    .collect();
+                let start = if self.drafter.prefer_requested_block_size() {
+                    block_size_cfg
+                } else {
+                    self.drafter
+                        .configured_block_size()
+                        .unwrap_or(block_size_cfg)
+                };
+                super::width_policy::ExpectedThroughputWidth::over_widths(&widths, start)
+            })
+        } else {
+            None
+        };
+        if width_policy.is_some() {
+            width_controller = None;
+        }
+        let reproducible = stream_must_reproduce(&self.sampler);
         let sampled_verify =
             super::sampled_verify::uses_sampled_verify(self.drafter.as_ref(), &self.sampler);
+        let mut sampler_state = None;
         let mut bonus = first_bonus;
         // Committed target hidden rows the drafter has not consumed yet: the
         // last drafted round's accepted rows, then one row per classic step.
@@ -968,6 +1046,20 @@ impl DFlashGenerator {
                     eos_token_ids,
                     cancel,
                     logprobs_config,
+                    super::classic_steps::ClassicRule {
+                        sampler: &self.sampler,
+                        sampled: sampled_verify,
+                        history: if sampled_verify && self.sampler.needs_token_history() {
+                            self.history_from(first_bonus)
+                        } else {
+                            Vec::new()
+                        },
+                        state: &mut sampler_state,
+                        base_position: self
+                            .prompt_len
+                            .map(|len| len + 1 + self.generated_tokens.len()),
+                        reproducible,
+                    },
                 );
                 diagnostics.verify_time_ms += run.elapsed_ms;
                 let ran = run.tokens.len();
@@ -976,7 +1068,8 @@ impl DFlashGenerator {
                 diagnostics.zero_accept_rounds += ran;
                 self.accept_lens.extend(std::iter::repeat_n(0, ran));
                 if let Some(policy) = &mut width_policy {
-                    policy.record_classic_steps(ran, run.step_ms);
+                    let step_ms = policy.classic_cost_sample(ran, run.elapsed_ms, run.step_ms);
+                    policy.record_classic_steps(ran, step_ms);
                 }
                 classic_hidden.extend(run.hidden);
                 if logprobs_config.enabled {
@@ -1041,9 +1134,10 @@ impl DFlashGenerator {
             );
             diagnostics.verify_time_ms += phase_start.elapsed().as_secs_f64() * 1000.0;
 
-            // ---- Argmax sample of target's per-position logits ----
-            // Greedy at temp=0.0 / top_k=1 — the only mode this sub-issue
-            // gates parity on. Stochastic sampling for DFlash is sub-9.
+            // ---- Argmax of the target's per-position logits ----
+            // The target tokens of a greedy request, and of any request whose
+            // drafter does not support sampled verify; a sampled run replaces
+            // them below.
             let verify_logits = target.verify_logits(&verify_out);
             let phase_start = Instant::now();
             // The request's token bias first, as classic decode applies it,
@@ -1081,15 +1175,13 @@ impl DFlashGenerator {
             );
             // A deterministic draft under sampling: the target tokens are
             // the sampler's draws, so the walk keeps plain sampling's
-            // distribution (issue #3436).
+            // distribution (issue #3436). The sampler applies the token bias
+            // itself, so it reads the raw logits, as a classic step's does: a
+            // bias applied twice here and once there would let the time the
+            // width policy switches change the text (issue #4260).
             let (target_tokens, sampled_logits) = if sampled_verify {
                 let history: Vec<i32> = if self.sampler.needs_token_history() {
-                    self.token_history
-                        .iter()
-                        .copied()
-                        .chain(std::iter::once(first_bonus))
-                        .chain(self.generated_tokens.iter().copied())
-                        .collect()
+                    self.history_from(first_bonus)
                 } else {
                     Vec::new()
                 };
@@ -1098,10 +1190,11 @@ impl DFlashGenerator {
                     .prompt_len
                     .map(|len| len + 1 + self.generated_tokens.len());
                 let (tokens, adjusted) = super::sampled_verify::sample_verify_rows(
-                    verify_logits,
+                    target.verify_logits(&verify_out),
                     &draft_tokens,
                     &self.sampler,
                     history,
+                    &mut sampler_state,
                     base_position,
                 );
                 (tokens, Some(adjusted))
@@ -1112,11 +1205,7 @@ impl DFlashGenerator {
 
             // Per-position log-probability data, aligned 1:1 with
             // `target_tokens`. `None` (zero-overhead — no slicing, no
-            // log-softmax) when logprobs are disabled. Greedy-only round
-            // loop ⇒ the per-position verify logits ARE the
-            // penalty-adjusted logits the classic decode path feeds
-            // `compute_logprobs`, so these logprobs are byte-identical
-            // to the classic path for greedy sampling.
+            // log-softmax) when logprobs are disabled.
             let phase_start = Instant::now();
             // Sampled rows report from the sampler-adjusted logits, as
             // plain decode does (penalties and bias applied, issue #3436).
@@ -1304,21 +1393,27 @@ impl DFlashGenerator {
 /// Per-position argmax over `logits` of shape `[1, seq_len, vocab]`.
 ///
 /// Equivalent to upstream `sampler(verify_out.logits)` with the greedy
-/// `sampler = argmax(axis=-1)`. Stochastic samplers are out of scope
-/// for this sub-issue (sub-9 covers stochastic DFlash parity).
+/// `sampler = argmax(axis=-1)`. A request that samples or carries penalties
+/// draws its verify rows through [`super::sampled_verify`] instead, when its
+/// drafter supports that.
 ///
 /// This argmax is raw: it applies no token bias. The round loop's verify
 /// step applies the request's bias before calling it (issue #350; Muse
 /// Glimmer suppresses its multimodal placeholder ids and runs this loop,
 /// issue #4132), so a suppressed id cannot win a verify position. The
-/// classic steps in `classic_steps.rs` still call it raw; they run only for a
-/// target that declares every verify width exact, which no target with a
-/// suppressed-id set does today.
+/// classic steps in `classic_steps.rs` apply it the same way.
 pub(super) fn argmax_logits_to_array(logits: &MlxArray, seq_len: i32) -> UniquePtr<MlxArray> {
     let shape = ffi::array_shape(logits);
     debug_assert!(shape.len() == 3, "expected [1, seq_len, vocab] logits");
     debug_assert_eq!(shape[1], seq_len, "logits seq dim must match block_size");
     ffi::argmax_last_axis(logits)
+}
+
+/// Whether a stream's text must not depend on when the width policy switches
+/// kernels (see [`SpeculativeTarget::classic_step_forward`]): it is greedy, or
+/// it carries a seed and a repeat of the request should print the same text.
+pub(super) fn stream_must_reproduce(sampler: &SamplingConfig) -> bool {
+    super::drafter::sampler_is_greedy(sampler) || sampler.seed.is_some()
 }
 
 /// Materialize draft and target tokens with one combined device→host copy.
@@ -1348,13 +1443,10 @@ fn materialize_draft_and_target_tokens(
 /// `[1, seq_len, vocab]` verify-logits tensor, one entry per position
 /// aligned 1:1 with `target_tokens`.
 ///
-/// The DFlash round loop is greedy-only today (`temperature == 0`, pure
-/// argmax — see [`argmax_logits_to_array`]), so the per-position verify
-/// logits ARE the penalty-adjusted logits the classic decode path feeds
-/// `compute_logprobs`: no temperature scaling, no history-dependent
-/// penalty applied during verify. That makes the resulting logprobs
-/// byte-identical to the classic path's decode-token logprobs for
-/// greedy sampling.
+/// `logits` must be the row each token was picked from, as classic decode
+/// passes to `compute_logprobs`: the sampler-adjusted rows of a sampled
+/// verify (token bias and penalties applied, no temperature), or the biased
+/// verify logits where the target token is their argmax.
 ///
 /// Returns `None` when `logprobs_config.enabled` is false (the
 /// zero-overhead path — no slicing, no log-softmax).
@@ -2559,5 +2651,40 @@ mod tests {
             "no verify at an unprobed width: {lens:?}"
         );
         assert_eq!(lens[lens.len() - 2..], [1, 1], "{lens:?}");
+    }
+
+    /// Issue #4307: a burst whose flag is set during a round ends after that
+    /// round, with that round's tokens.
+    #[test]
+    fn a_burst_stops_within_one_round_of_its_cancel() {
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let client = cancel.clone();
+        let mut round = 0;
+        let drafter = SyntheticDrafter::new(move |bonus, bs| {
+            round += 1;
+            if round == 2 {
+                client.store(true, Ordering::Relaxed);
+            }
+            (1..bs as i32).map(|s| bonus + s).collect()
+        });
+        let target = SyntheticTarget::new(vec![1, 8, 15, 22, 29], 5 * 8, |_s, prev| prev + 1);
+        let mut caches: Vec<SyntheticCache> = (0..3).map(|_| SyntheticCache::default()).collect();
+        let mut r#gen = DFlashGenerator::with_drafter(Box::new(drafter), SamplingConfig::greedy());
+        r#gen.block_size = 4;
+        let out = r#gen
+            .run(
+                &target,
+                &EmbedOnlyLm,
+                &mut caches,
+                0,
+                ffi::zeros(&[1, 1, 5 * 8], crate::dtype::FLOAT32),
+                &[],
+                1000,
+                &cancel,
+                &crate::sampling::LogprobsConfig::default(),
+            )
+            .expect("synthetic round loop must not fail");
+        assert_eq!(target.verify_call_lens(), [4, 4]);
+        assert_eq!(out.tokens, (1..=8).collect::<Vec<i32>>());
     }
 }

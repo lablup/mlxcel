@@ -1,6 +1,6 @@
 # 기술 보고서: PR #1151 - feat(server): supersede session snapshot chains and expose the budget
 
-**날짜**: 2026-08-14
+**작성일**: 2026-08-14
 **작성자**: Jeongkyu Shin
 **상태**: 완료
 **언어**: Rust

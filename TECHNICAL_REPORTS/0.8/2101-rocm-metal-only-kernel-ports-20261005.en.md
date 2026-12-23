@@ -1,11 +1,8 @@
 # Technical Report: PR #2101 - HIP ports of the four Metal-only kernels
 
 **Date**: 2026-10-05
-
 **Status**: Implemented and tested on the gfx1151 host; branch head `3833998b` (measured binary `800e23dc`) on origin/main `6668031c`, PR open, pending merge.
-
 **Languages**: C++ (HIP kernel sources through `fast::hip_kernel`, port tables, predicates), Rust (model gates in `apertus.rs`, `layers.rs`, `mamba.rs`, `nemotron_h.rs`, FFI, parity tests, a new integration test binary), Markdown, TSV/CSV (logit traces, bench rows)
-
 **Risk Level**: Medium (on ROCm, Apertus, Cohere2, Mamba, Falcon-Mamba and Jamba now run new GPU kernels by default, and none of those families has a checkpoint on the test host, so they are covered by kernel tests only. The Mamba1 port carries its state in float32, so Mamba-family output on ROCm changes relative to the graph scan. Nemotron-H's default path is byte-identical to main; its opt-in `MLXCEL_FUSED_MOE_RELU2` path is not byte-identical in greedy text. Metal and CUDA were not run; Metal's predicates gained a GPU-device term)
 
 ## Executive Summary
