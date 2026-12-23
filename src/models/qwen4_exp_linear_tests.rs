@@ -165,3 +165,40 @@ fn dense_verify_rows_match_single_row_calls_off_metal() {
         }
     }
 }
+
+/// The row groups are consecutive calls of `chunk` rows with a shorter last
+/// one, and their outputs come back in row order. Independent of the backend:
+/// the projection only copies, so the output must equal the input.
+#[test]
+fn row_chunks_call_consecutive_groups_and_keep_row_order() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    const WIDTH: i32 = 3;
+    for rows in [2, 7, 8, 15, 16] {
+        // Every value differs, so a reordered or repeated group shows.
+        let data: Vec<f32> = (0..rows * WIDTH).map(|i| i as f32).collect();
+        let x = mlxcel_core::from_slice_f32(&data, &[1, rows, WIDTH]);
+        for chunk in [1, 7] {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let out = super::in_row_chunks(&x, chunk, |group| {
+                calls.borrow_mut().push(mlxcel_core::array_shape(group)[1]);
+                mlxcel_core::copy(group)
+            });
+            let mut expected = vec![chunk; (rows / chunk) as usize];
+            if rows % chunk != 0 {
+                expected.push(rows % chunk);
+            }
+            assert_eq!(
+                calls.into_inner(),
+                expected,
+                "{rows} rows, chunks of {chunk}"
+            );
+            assert_eq!(mlxcel_core::array_shape(&out), vec![1, rows, WIDTH]);
+            for row in 0..rows {
+                assert!(
+                    row_bytes(&out, row) == row_bytes(&x, row),
+                    "{rows} rows, chunks of {chunk}: row {row} moved"
+                );
+            }
+        }
+    }
+}

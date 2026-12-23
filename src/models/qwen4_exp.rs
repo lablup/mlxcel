@@ -1300,7 +1300,9 @@ impl Qwen4ExpModel {
         let pieces = plan.pieces();
         self.with_layer_state(state, |caches| {
             let mut logits = None;
-            let mut all_streams: Option<UniquePtr<MlxArray>> = None;
+            // Joined once after the loop: a prefill cut at the snapshot
+            // boundaries has several pieces.
+            let mut piece_streams: Vec<UniquePtr<MlxArray>> = Vec::with_capacity(pieces.len());
             for (index, piece) in pieces.iter().enumerate() {
                 let (start, stop) = (
                     (piece.range.start - adopted) as i32,
@@ -1333,15 +1335,21 @@ impl Qwen4ExpModel {
                     mlxcel_core::eval(&streams);
                     mlxcel_core::clear_memory_cache();
                 }
-                all_streams = Some(match all_streams {
-                    None => streams,
-                    Some(previous) => mlxcel_core::concatenate(&previous, &streams, 1),
-                });
+                piece_streams.push(streams);
             }
-            (
-                logits.expect("a prefill has at least one piece"),
-                all_streams.expect("a prefill has at least one piece"),
-            )
+            let logits = logits.expect("a prefill has at least one piece");
+            let all_streams = if piece_streams.len() <= 1 {
+                piece_streams
+                    .pop()
+                    .expect("a prefill has at least one piece")
+            } else {
+                let parts: Vec<&MlxArray> = piece_streams
+                    .iter()
+                    .map(|streams| streams.as_ref().expect("a prefill piece's streams"))
+                    .collect();
+                mlxcel_core::concatenate_many(&parts, 1)
+            };
+            (logits, all_streams)
         })
     }
 

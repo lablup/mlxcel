@@ -116,7 +116,8 @@ fn quantized_rows_decode_equivalent(
 }
 
 /// `project` applied to consecutive chunks of at most `chunk` rows of `x`
-/// (axis -2), concatenated back in order.
+/// (axis -2), concatenated back in order by one op, so each row is copied
+/// once however many chunks there are.
 fn in_row_chunks(
     x: &MlxArray,
     chunk: i32,
@@ -125,7 +126,7 @@ fn in_row_chunks(
     let shape = mlxcel_core::array_shape(x);
     let axis = shape.len() - 2;
     let rows = shape[axis];
-    let mut out: Option<UniquePtr<MlxArray>> = None;
+    let mut out: Vec<UniquePtr<MlxArray>> = Vec::new();
     let mut row = 0;
     while row < rows {
         let stop_row = (row + chunk).min(rows);
@@ -133,14 +134,17 @@ fn in_row_chunks(
         let mut stop = shape.clone();
         start[axis] = row;
         stop[axis] = stop_row;
-        let projected = project(&mlxcel_core::slice(x, &start, &stop));
-        out = Some(match out {
-            None => projected,
-            Some(previous) => mlxcel_core::concatenate(&previous, &projected, axis as i32),
-        });
+        out.push(project(&mlxcel_core::slice(x, &start, &stop)));
         row = stop_row;
     }
-    out.expect("at least one row")
+    if out.len() <= 1 {
+        return out.pop().expect("at least one row");
+    }
+    let parts: Vec<&MlxArray> = out
+        .iter()
+        .map(|part| part.as_ref().expect("a projected chunk"))
+        .collect();
+    mlxcel_core::concatenate_many(&parts, axis as i32)
 }
 
 /// Match mlx-vlm's `_row_invariant_quantized_projection`: each prefill token
