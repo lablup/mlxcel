@@ -323,8 +323,12 @@ impl LanguageModel for Inkling2Model {
     /// margin in `attention.rs`), so [`Self::rewind_decode_appends`] can stop
     /// anywhere inside it. This is what lets prompt-lookup verify rounds, and
     /// with them the grouped expert kernel (#3359), run on Inkling 2.
+    ///
+    /// Only with the row kernel on: without it the rewind still works, but a
+    /// verify block is not known to equal decode steps (on CUDA it does not,
+    /// issue #4205), and no probe stands between prompt lookup and this flag.
     fn supports_speculative_verify_rewind(&self) -> bool {
-        true
+        self.row_kernel_enabled()
     }
 
     /// Unwind the newest `n` positions of `seq_id` through [`Self::trim_state`],

@@ -117,6 +117,7 @@ use super::{KVCache, MLAAttention, ModelArgs, load_mla_attention};
 mod latent_option;
 use mlxcel_core::mla::{MlaAbsorbedProjections, MlaGeometry};
 use mlxcel_core::{MlxArray, UniquePtr};
+use mlxcel_model_spec::moe_router::{ExpertSelection, TopKWeights};
 
 const HIDDEN: usize = 64;
 const ATTN_PREFIX: &str = "model.layers.0.self_attn";
@@ -697,20 +698,14 @@ fn deepseek_v2_last_row_logits_match_the_full_forward() {
     );
 }
 
-/// The gate weights of the shipped `modeling_deepseek.py` (`MoEGate.forward`,
-/// issue #4245): with `norm_topk_prob` the picks are divided by their sum and
-/// `routed_scaling_factor` is not applied; without it, or with one expert per
-/// token, they are scaled only. transformers and mlx-lm always scale.
-#[test]
-fn deepseek_v2_gate_renormalizes_or_scales_the_picks() {
-    let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    let prefix = "model.layers.0.mlp";
+/// A MoE block of four experts over a hidden width of 2, routed by `gate`
+/// (`[4, 2]`, one row per expert).
+fn four_expert_weights(prefix: &str, gate: &[f32; 8]) -> WeightMap {
     let (experts, hidden, inter) = (4, 2, 2);
     let mut weights = WeightMap::new();
-    // Logits 2, 1, 0, -1 for the input `[1, 0]`.
     weights.insert(
         format!("{prefix}.gate.weight"),
-        mlxcel_core::from_slice_f32(&[2., 0., 1., 0., 0., 0., -1., 0.], &[experts, hidden]),
+        mlxcel_core::from_slice_f32(gate, &[experts, hidden]),
     );
     for (name, shape) in [
         ("gate_proj", [experts, inter, hidden]),
@@ -722,6 +717,20 @@ fn deepseek_v2_gate_renormalizes_or_scales_the_picks() {
             mlxcel_core::ones(&shape, mlxcel_core::dtype::FLOAT32),
         );
     }
+    weights
+}
+
+/// The gate weights of the shipped `modeling_deepseek.py` (`MoEGate.forward`,
+/// issue #4245): with `norm_topk_prob` the picks are divided by their sum and
+/// `routed_scaling_factor` is not applied; without it, or with one expert per
+/// token, they are scaled only. transformers and mlx-lm always scale.
+#[test]
+fn deepseek_v2_gate_renormalizes_or_scales_the_picks() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let prefix = "model.layers.0.mlp";
+    let (experts, hidden) = (4, 2);
+    // Logits 2, 1, 0, -1 for the input `[1, 0]`.
+    let weights = four_expert_weights(prefix, &[2., 0., 1., 0., 0., 0., -1., 0.]);
     let x = mlxcel_core::from_slice_f32(&[1., 0.], &[1, 1, hidden]);
     let total = 2f32.exp() + 1f32.exp() + 1.0 + (-1f32).exp();
     let (p0, p1) = (2f32.exp() / total, 1f32.exp() / total);
@@ -748,6 +757,168 @@ fn deepseek_v2_gate_renormalizes_or_scales_the_picks() {
             );
         }
     }
+}
+
+/// `group_limited_greedy` routing of the shipped `modeling_deepseek.py`
+/// (`MoEGate.forward` in DeepSeek-V2 and V2.5-1210, issue #4302): the groups
+/// rank by their largest score, and the picks come from the kept groups. Each
+/// row separates that rule from the plain top-k and from DeepSeek-V3's
+/// top-two sum:
+///
+/// | logits | shipped | plain top-k | top-two sum |
+/// |---|---|---|---|
+/// | 2, -1, 1.7, 1.6 | 0, 1 | 0, 2 | 2, 3 |
+/// | 1.6, 1.7, -1, 2 | 2, 3 | 1, 3 | 0, 1 |
+#[test]
+fn deepseek_v2_group_limited_greedy_picks_from_the_best_group() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let prefix = "model.layers.0.mlp";
+    let rows = [[2f32, -1., 1.7, 1.6], [1.6, 1.7, -1., 2.]];
+    // The inputs `[1, 0]` and `[0, 1]` select the two logit rows.
+    let mut gate = [0f32; 8];
+    for expert in 0..4 {
+        gate[2 * expert] = rows[0][expert];
+        gate[2 * expert + 1] = rows[1][expert];
+    }
+    let weights = four_expert_weights(prefix, &gate);
+    let load = |method: serde_json::Value, topk_group: usize| {
+        let args: ModelArgs = serde_json::from_value(serde_json::json!({
+            "n_routed_experts": 4,
+            "num_experts_per_tok": 2,
+            "routed_scaling_factor": 2.5,
+            "topk_method": method,
+            "n_group": 2,
+            "topk_group": topk_group
+        }))
+        .expect("gate args");
+        super::load_moe_block(&weights, &args, prefix)
+    };
+    // Each token's picks and combine weights, in expert order.
+    let picks = |block: &super::MoEBlock, x: &[f32], tokens: usize| {
+        let x = mlxcel_core::from_slice_f32(x, &[1, tokens as i32, 2]);
+        let (indices, scores) = block.gate.forward(&x);
+        assert_eq!(mlxcel_core::array_shape(&scores), [1, tokens as i32, 2]);
+        let indices = mlxcel_core::astype(&indices, mlxcel_core::dtype::FLOAT32);
+        let pairs: Vec<(usize, f32)> = to_vec_f32(&indices)
+            .into_iter()
+            .map(|i| i as usize)
+            .zip(to_vec_f32(&scores))
+            .collect();
+        pairs
+            .chunks(2)
+            .map(|token| {
+                let mut token = token.to_vec();
+                token.sort_by_key(|(expert, _)| *expert);
+                token
+            })
+            .collect::<Vec<_>>()
+    };
+    let check = |got: &[(usize, f32)], logits: &[f32; 4], want: [usize; 2]| {
+        let total: f32 = logits.iter().map(|l| l.exp()).sum();
+        for ((expert, weight), want) in got.iter().zip(want) {
+            assert_eq!(*expert, want, "{got:?}");
+            let expected = 2.5 * logits[want].exp() / total;
+            assert!((weight - expected).abs() < 1e-5, "{weight} != {expected}");
+        }
+    };
+
+    let grouped = load("group_limited_greedy".into(), 1).expect("MoE block loads");
+    check(&picks(&grouped, &[1., 0.], 1)[0], &rows[0], [0, 1]);
+    let both = picks(&grouped, &[1., 0., 0., 1.], 2);
+    check(&both[0], &rows[0], [0, 1]);
+    check(&both[1], &rows[1], [2, 3]);
+
+    // A limit that keeps both groups, an absent method and DeepSeek-VL2 27B's
+    // `noaux_tc` take the plain top-k.
+    for (method, topk_group) in [
+        ("group_limited_greedy".into(), 2),
+        ("greedy".into(), 1),
+        (serde_json::Value::Null, 1),
+        ("noaux_tc".into(), 1),
+    ] {
+        let block = load(method, topk_group).expect("MoE block loads");
+        check(&picks(&block, &[1., 0.], 1)[0], &rows[0], [0, 2]);
+    }
+    let err = load("group_limited_greedy".into(), 0).err();
+    assert!(err.is_some_and(|e| e.contains("topk_group")));
+}
+
+/// The group-limited gate scores in f32, as the shipped one does, and returns
+/// weights in the activation dtype. The two groups' best logits are 8 +- 0.001,
+/// which f16 rounds to a tie, and the two inputs favor opposite groups.
+#[test]
+fn deepseek_v2_group_limited_greedy_scores_in_f32() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let f16 = mlxcel_core::dtype::FLOAT16;
+    let weight = [8., 0.001, 0., 0., 8., -0.001, 0., 0.];
+    let gate = super::MoEGate {
+        weight: mlxcel_core::astype(&mlxcel_core::from_slice_f32(&weight, &[4, 2]), f16),
+        top_k: 2,
+        selection: ExpertSelection::GroupLimited {
+            n_group: 2,
+            topk_group: 1,
+        },
+        weights: TopKWeights::Scale(1.0),
+    };
+    for (sign, want) in [(1., [0, 1]), (-1., [2, 3])] {
+        let x = mlxcel_core::from_slice_f32(&[1., sign], &[1, 1, 2]);
+        let (indices, scores) = gate.forward(&mlxcel_core::astype(&x, f16));
+        assert_eq!(mlxcel_core::array_dtype(&scores), f16);
+        let indices = mlxcel_core::astype(&indices, mlxcel_core::dtype::FLOAT32);
+        let mut picks: Vec<i32> = to_vec_f32(&indices).iter().map(|i| *i as i32).collect();
+        picks.sort_unstable();
+        assert_eq!(picks, want);
+    }
+}
+
+/// A pick count MLX cannot partition by is a load error, not an abort at the
+/// first forward.
+#[test]
+fn deepseek_v2_refuses_a_pick_count_out_of_range() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let prefix = "model.layers.0.mlp";
+    let weights = four_expert_weights(prefix, &[0.; 8]);
+    for top_k in [0, 5] {
+        let mut args = mla_test_args();
+        args.n_routed_experts = Some(4);
+        args.num_experts_per_tok = Some(top_k);
+        let err = super::load_moe_block(&weights, &args, prefix).err();
+        assert!(err.is_some_and(|e| e.contains("num_experts_per_tok")));
+    }
+}
+
+/// The published full-size routing (160 experts, `n_group` 8, `topk_group` 3,
+/// 6 picks) against the picks the `MoEGate` class of V2.5-1210's
+/// `modeling_deepseek.py` returns for the same weights. The plain top-k picks
+/// 131 instead of 61, and the top-two sum picks 131 instead of 159.
+#[test]
+fn deepseek_v2_group_limited_greedy_matches_the_shipped_gate() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    // 2 is a primitive root modulo 163, so the logits are distinct.
+    let mut power = 1u32;
+    let logits: Vec<f32> = (0..183)
+        .map(|_| {
+            let logit = power as f32 * 0.02;
+            power = power * 2 % 163;
+            logit
+        })
+        .skip(23)
+        .collect();
+    let gate = super::MoEGate {
+        weight: mlxcel_core::from_slice_f32(&logits, &[160, 1]),
+        top_k: 6,
+        selection: ExpertSelection::deepseek_v2("group_limited_greedy", 8, 3, 160, 6)
+            .expect("published routing"),
+        weights: TopKWeights::Scale(16.0),
+    };
+    let x = mlxcel_core::from_slice_f32(&[1.], &[1, 1, 1]);
+    let (indices, scores) = gate.forward(&x);
+    let indices = mlxcel_core::astype(&indices, mlxcel_core::dtype::FLOAT32);
+    let mut picks: Vec<i32> = to_vec_f32(&indices).iter().map(|i| *i as i32).collect();
+    picks.sort_unstable();
+    assert_eq!(picks, [58, 59, 60, 61, 73, 159]);
+    let sum: f32 = to_vec_f32(&scores).iter().sum();
+    assert!((sum - 1.939_566_6).abs() < 1e-4, "{sum}");
 }
 
 /// The shipped `DeepseekV2Attention` multiplies `softmax_scale` by the square

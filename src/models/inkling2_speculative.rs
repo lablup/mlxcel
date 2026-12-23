@@ -434,9 +434,12 @@ impl SpeculativeTarget for Inkling2Model {
     }
 
     fn exact_at_every_verify_width(&self) -> bool {
-        // Every product is row-invariant for 1 to 16 rows (#3280), so any
-        // width up to the drafter's 8, a single row included, is exact.
-        true
+        // With the row kernel every product is row-invariant for 1 to 16
+        // rows (#3280), so any width up to the drafter's 8, a single row
+        // included, is exact. Without it only the requested width is probed,
+        // and the round loop keeps that width until the token budget narrows
+        // the last blocks (#4205).
+        self.row_kernel_enabled()
     }
 
     fn rollback_partial(

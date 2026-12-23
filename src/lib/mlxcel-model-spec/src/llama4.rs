@@ -57,7 +57,7 @@ pub const DEFAULT_INTERMEDIATE_SIZE_MLP: usize = 16384;
 /// `no_rope_layers` list.
 pub const NO_ROPE_LAYER_INTERVAL: usize = 4;
 
-/// The MoE FFN prefix under a decoder layer.
+/// The FFN prefix under a decoder layer, MoE or dense.
 pub const FEED_FORWARD: &str = "feed_forward";
 
 /// The router stem under [`FEED_FORWARD`] (`router.weight`).
