@@ -122,9 +122,8 @@ fn default_rope_theta() -> f32 {
 
 impl ModelArgs {
     pub fn get_rope_theta(&self) -> f32 {
-        // The `Deserialize` impl lifts `rope_parameters.rope_theta` into the
-        // flat field when the flat key is absent, so a flat key wins, matching
-        // every other family (#2443).
+        // The `Deserialize` impl lifts `rope_parameters.rope_theta` into this
+        // field, over a flat key (#4245).
         self.rope_theta
     }
 

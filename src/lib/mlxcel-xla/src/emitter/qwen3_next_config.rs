@@ -74,11 +74,11 @@ pub(super) fn from_json(
     // conversions) or inside transformers 5's `rope_parameters` block.
     let rope_params = get("rope_parameters").filter(|value| value.is_object());
     let rope_f = |key: &str, default: Option<f64>| -> Result<f64, String> {
-        let value = get(key).and_then(Value::as_f64).or_else(|| {
-            rope_params
-                .and_then(|params| params.get(key))
-                .and_then(Value::as_f64)
-        });
+        // The nested value wins, as in `mlxcel_core::rope_parameters` (#4245).
+        let value = rope_params
+            .and_then(|params| params.get(key))
+            .and_then(Value::as_f64)
+            .or_else(|| get(key).and_then(Value::as_f64));
         match (value, default) {
             (Some(x), _) => Ok(x),
             (None, Some(x)) => Ok(x),

@@ -5133,6 +5133,10 @@ pub(crate) fn build_generation_result_with_cache(
         // work, not an exact one, and it does not reach the histogram.
         decode_window_tokens: Some(completion_tokens.saturating_sub(1)),
         finish_reason: finish_reason.to_string(),
+        // The scheduler and the XLA worker build a result only for a request
+        // that ended on its own, except where the scheduler's template says
+        // otherwise. The diffusion worker overrides this for a cut-off run.
+        ran_to_end: true,
         // The EOS-or-length split this function has always made. A string
         // stop-sequence match cannot be seen from the token counts, so the
         // scheduler overrides this through `finish_stopped_by_word`

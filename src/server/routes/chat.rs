@@ -747,7 +747,7 @@ pub(crate) async fn non_stream_chat_completion(
     let content_started = prepared.continues_content();
     let prompt_cache_enabled = state.prompt_cache.is_some();
 
-    // Generate (blocking call handled by model provider's worker thread).
+    // Generate on the model provider's worker thread.
     // forward resolved video paths alongside images and audio.
     // For non-video models the route guard above already rejected the
     // request, so `prepared.videos` is always empty here unless the
@@ -760,32 +760,32 @@ pub(crate) async fn non_stream_chat_completion(
     );
     // Slot accounting (#1440): ties this request to a numbered slot for
     // GET /slots. Taken before `options` moves into the provider call.
-    let slot = state.slots.begin(
+    let slot = std::sync::Arc::new(state.slots.begin(
         &prepared.prompt,
         super::slots::slot_params_json(&options, false),
         Some(options.max_tokens as i64),
-    );
+    ));
     // b10621 `echo` (#1470): `echo_prefill` (resolved with the render above)
     // leads the response as literal text, as the stream sends it in its own
     // delta ahead of the filter: the generated text alone goes through
     // tool-call parsing, the reasoning split and the `--reasoning-format`
     // placement, and the prefill is put in front of the shaped content
     // (#4084). A prefill that spells `<tool_call>` hides nothing.
-    let mut result = state
-        .model_provider
-        .generate_with_media_and_videos_declared_live_with_prefill(
-            prepared.prompt,
+    let mut result = super::nonstream_generation::generate_while_connected(
+        &state,
+        &live,
+        &slot,
+        super::nonstream_generation::GenerationInput {
+            prompt: prepared.prompt,
             options,
-            prepared.image_data,
-            prepared.audio_data,
-            prepared.videos,
-            prepared.media,
-            &live,
-            |stats| {
-                slot.on_prefill_progress(stats.prompt_tokens, stats.cached_tokens, stats.processed);
-            },
-        )
-        .map_err(generation_error_to_response)?;
+            images: prepared.image_data,
+            audio: prepared.audio_data,
+            videos: prepared.videos,
+            media: prepared.media,
+        },
+    )
+    .await
+    .map_err(generation_error_to_response)?;
 
     let echo_len = echo_prefill.as_deref().map_or(0, str::len);
     if let Some(prefill) = echo_prefill.as_deref() {
@@ -1455,6 +1455,9 @@ pub(crate) async fn stream_asr_completion(
                 },
             );
 
+        // From here a client disconnect is not a cancel.
+        events.generation_finished(result.as_ref().is_ok_and(|r| r.ran_to_end));
+
         // Whatever the filter was still holding for delimiter matching.
         if !skip_chat_parsing
             && let Ok(mut f) = filter.lock()
@@ -2062,6 +2065,7 @@ async fn stream_chat_completion(
                     );
                 },
             );
+        finish_events.generation_finished(result.as_ref().is_ok_and(|r| r.ran_to_end));
 
         // Previews are revisions, not generated tokens. Only the committed
         // result participates in tool parsing, warm-up and reasoning records.
@@ -2199,8 +2203,8 @@ async fn stream_chat_completion(
         // `X-Conversation-Id`, `DELETE /v1/stream`, or session replacement) is
         // not a completion. The worker still answers `Ok` with the partial
         // count after an abort, so the flag is what tells the two apart. A
-        // resumable stream whose client only disconnected keeps generating,
-        // leaves the flag clear and is counted.
+        // client that leaves once the generation has ended, and one that
+        // leaves a resumable stream, leave the flag clear and are counted.
         if let Ok(r) = &result
             && !cancelled.load(Ordering::Acquire)
         {

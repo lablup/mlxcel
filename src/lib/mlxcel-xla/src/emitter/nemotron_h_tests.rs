@@ -248,6 +248,7 @@ fn nemotron_h_moe_schedule_router_and_weight_schema() {
             topk_group: 1,
             routed_scaling_factor: 1.25,
             norm_topk_prob: true,
+            norm_eps: 1e-20,
         }
     );
     assert_eq!(moe.shared.unwrap().intermediate, 20);

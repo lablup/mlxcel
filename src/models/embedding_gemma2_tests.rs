@@ -238,6 +238,26 @@ fn detection_accepts_embedding_gemma2_variants_and_preserves_bf16() {
 }
 
 #[test]
+fn nested_sliding_rope_theta_wins_over_the_flat_one() {
+    let mut raw = json!({
+        "model_type": "embedding_gemma2",
+        "text_config": {
+            "num_hidden_layers": 1,
+            "layer_types": ["sliding_attention"],
+            "rope_theta": 500000.0
+        }
+    });
+    let theta = |raw: &serde_json::Value| {
+        let cfg = EmbeddingGemma2Config::from_json(raw, None).expect("config parses");
+        assert!(cfg.layers[0].is_sliding);
+        cfg.layers[0].rope_theta
+    };
+    assert_eq!(theta(&raw), 500_000.0);
+    raw["text_config"]["rope_parameters"] = json!({"sliding_attention": {"rope_theta": 20000.0}});
+    assert_eq!(theta(&raw), 20_000.0);
+}
+
+#[test]
 fn per_layer_config_resolves_local_and_global_layers() {
     let raw = json!({
         "model_type": "embedding_gemma2",

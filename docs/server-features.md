@@ -624,8 +624,11 @@ same rules apply on `/v1/messages`. A `{"type": "tool"}` without a `name`, or a
 A streaming request with `X-Conversation-Id` is retained for resumable delivery.
 `GET /v1/stream?conv_id=...&from=N` replays and follows it,
 `POST /v1/streams/lookup` reports known ids, and
-`DELETE /v1/stream?conv_id=...` cancels and removes it. Without that header, a
-client disconnect continues to cancel generation normally.
+`DELETE /v1/stream?conv_id=...` cancels and removes it. Without that header, and
+for non-streaming requests, a client disconnect cancels the generation; a
+[background response](responses-api.md#background-mode) keeps running. A
+speculative burst stops within one round, and requests that share its window keep
+their output.
 
 `--sleep-idle-seconds N` frees the model worker and prompt cache after the idle
 window. Health and inspection routes remain available while sleeping; the next

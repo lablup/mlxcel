@@ -122,6 +122,7 @@ mod store_budget;
 pub(crate) mod stream_session;
 mod streaming;
 pub mod streaming_anthropic;
+mod streaming_disconnect;
 pub mod streaming_responses;
 pub mod structured;
 pub mod thinking_budget;
