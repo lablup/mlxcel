@@ -47,15 +47,33 @@ fn argmax(logits: &mlxcel_core::MlxArray) -> i32 {
 /// Per-sequence classic greedy decode: the scheduler's prefill (chunks of
 /// `prefill_chunk_len`, last row through the LM head) and one-token decode
 /// steps on the sequence's own cache.
+///
+/// Gemma 4's state is scheduler-owned, so the caller holds the layer state and
+/// every forward goes through `forward_layer_state`. The state is the model's
+/// dense one (`make_layer_state`), the caches the batched adapter's row-wise
+/// verify reproduces. A `CachePool` sequence would hold paged sliding blocks,
+/// whose one-token decode runs a different attention kernel.
 fn classic_greedy(
     wrapper: &mlxcel::models::Gemma4Wrapper,
     seq_raw: u64,
     prompt: &[i32],
     eos: &[i32],
 ) -> Vec<i32> {
+    use mlxcel_core::cache::{LayerStateForward, SequenceId};
     use mlxcel_core::generate::LanguageModel;
-    let seq = mlxcel_core::cache::SequenceId::from_raw(seq_raw);
+    let seq = SequenceId::from_raw(seq_raw);
     wrapper.prepare_sequence_state(seq);
+    let mut state = wrapper.make_layer_state().expect("Gemma 4 layer state");
+    let mut forward = |tokens: &[i32], last_pos: Option<usize>| {
+        let input = mlxcel_core::from_slice_i32(tokens, &[1, tokens.len() as i32]);
+        let ids = [seq];
+        let request = LayerStateForward::tokens(&input)
+            .with_last_pos(last_pos)
+            .with_seq_ids(Some(&ids));
+        wrapper
+            .forward_layer_state(&request, &mut [&mut state])
+            .expect("Gemma 4 forward")
+    };
     // Classic decode's pieces, short-tail merge included (#3052): the plan the
     // batched adapter's row-wise prefill mirrors.
     let caps = mlxcel_core::prefill_plan::PrefillCaps::for_model(wrapper, false);
@@ -67,14 +85,7 @@ fn classic_greedy(
     .ranges();
     let mut logits = None;
     for part in ranges.into_iter().map(|range| &prompt[range]) {
-        let input = mlxcel_core::from_slice_i32(part, &[1, part.len() as i32]);
-        let out = wrapper.forward_last_logits_with_sequence_id(
-            &input,
-            Some(seq),
-            &mut [],
-            None,
-            part.len() - 1,
-        );
+        let out = forward(part, Some(part.len() - 1));
         mlxcel_core::eval(&out);
         logits = Some(out);
     }
@@ -85,9 +96,7 @@ fn classic_greedy(
         if eos.contains(&next) || tokens.len() >= MAX_TOKENS {
             break;
         }
-        let input = mlxcel_core::from_slice_i32(&[next], &[1, 1]);
-        let out = wrapper.forward_with_sequence_id(&input, Some(seq), &mut [], None);
-        next = argmax(&out);
+        next = argmax(&forward(&[next], None));
     }
     wrapper.release_sequence_state_by_id(seq);
     tokens
