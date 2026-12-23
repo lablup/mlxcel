@@ -23,11 +23,12 @@ use super::{
     build_cli_sampling_config_with_flags, cli_pipeline_requested, cli_video_content_part_count,
     collect_tokens_until_eos, ensure_mtp_prompt_not_empty, estimate_delta_label_and_bytes,
     generated_suffix, generation_stats_from_duration, kv_cache_mode_banner_suffix,
-    memory_preflight_ctx_len, repl_drafter, resolve_cli_pipeline_assignments, resolve_cli_prompt,
-    resolve_offline_draft_route, should_route_offline_mtp, strip_trailing_eos,
-    validate_cli_reasoning_effort, validate_muse_glimmer_cli_unsupported_options,
-    validate_pipeline_parallel_args, validate_prompt_lookup_args, validate_tensor_parallel_args,
-    validate_xla_cli_image_cardinality, validate_xla_output_audio,
+    memory_preflight_ctx_len, render_reply_for_display, repl_drafter,
+    resolve_cli_pipeline_assignments, resolve_cli_prompt, resolve_offline_draft_route,
+    should_route_offline_mtp, strip_trailing_eos, validate_cli_reasoning_effort,
+    validate_muse_glimmer_cli_unsupported_options, validate_pipeline_parallel_args,
+    validate_prompt_lookup_args, validate_tensor_parallel_args, validate_xla_cli_image_cardinality,
+    validate_xla_output_audio,
 };
 use mlxcel::server::chat_template::{ChatMessage, ChatTemplateProcessor, flatten_template_text};
 use mlxcel::server::chat_template_kwargs::ChatTemplateKwargs;
@@ -2146,5 +2147,48 @@ fn cli_prompt_renders_through_the_configured_chat_template_type() {
     assert!(
         prompt.ends_with("<\u{ff5c}Assistant\u{ff5c}><think>"),
         "{prompt:?}"
+    );
+}
+
+/// A complete Harmony reply holds `<|start|>assistant`, which the Muse
+/// renderer's gate used to accept, printing the analysis block with its raw
+/// markers (#4328).
+#[test]
+fn complete_harmony_replies_render_without_reasoning_or_markers() {
+    let answer = concat!(
+        "<|channel|>analysis<|message|>The user asks.<|end|>",
+        "<|start|>assistant<|channel|>final<|message|>Paris.<|return|>"
+    );
+    // The recipient may sit in the channel header or in the role header.
+    let channel_call = concat!(
+        "<|channel|>analysis<|message|>Need weather.<|end|>",
+        "<|start|>assistant<|channel|>commentary to=functions.get_weather ",
+        "<|constrain|>json<|message|>{\"city\":\"Seoul\"}<|call|>"
+    );
+    let role_call = concat!(
+        "<|channel|>analysis<|message|>Need weather.<|end|>",
+        "<|start|>assistant to=functions.get_weather<|channel|>commentary ",
+        "json<|message|>{\"city\":\"Seoul\"}<|call|>"
+    );
+    for (text, hidden, shown) in [
+        (answer, "Paris.", "The user asks.Paris."),
+        (channel_call, "", "Need weather."),
+        (role_call, "", "Need weather."),
+    ] {
+        assert_eq!(render_reply_for_display(text, false, false, false), hidden);
+        assert_eq!(render_reply_for_display(text, false, true, false), shown);
+    }
+}
+
+#[test]
+fn muse_replies_keep_a_newline_between_shown_reasoning_and_content() {
+    let text = concat!(
+        " to=self<|message|>Think first.<|eom|>",
+        "<|start|>assistant to=user<|message|>Done.<|eot|>"
+    );
+    assert_eq!(render_reply_for_display(text, false, false, false), "Done.");
+    assert_eq!(
+        render_reply_for_display(text, false, true, false),
+        "Think first.\nDone."
     );
 }

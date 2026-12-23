@@ -823,8 +823,8 @@ thinking checkpoint's raw channel markers and chain-of-thought would otherwise
 print to the terminal as if they were the answer. Both commands now hide the
 reasoning channel by default and print only the final answer, for both Gemma
 4's `<|channel>thought` / `<channel|>` pair and Qwen-style `<think>` /
-`</think>` models. Pass `--show-reasoning` to also print the reasoning body
-(dimmed on a terminal); the raw channel markers never print either way. This
+`</think>` models, as well as gpt-oss Harmony and Muse Glimmer channels. Pass
+`--show-reasoning` to also print the reasoning body (dimmed on a terminal); the raw channel markers never print either way. This
 is a separate axis from `enable_thinking` / `chat_template_kwargs` above: that
 controls whether the model generates reasoning at all, while
 `--show-reasoning` only controls whether the CLI displays reasoning the model
