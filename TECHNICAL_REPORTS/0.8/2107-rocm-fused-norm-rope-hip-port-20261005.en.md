@@ -1,11 +1,8 @@
 # Technical Report: PR #2107 - Port fused_add_rms_norm and fused_rope_qk_append to HIP
 
 **Date**: 2026-10-05
-
 **Status**: Implemented and measured on the gfx1151 host; head `c6592780` on origin/main `33c45053`, pending merge.
-
 **Languages**: C++ (two HIP kernel sources, kernel holders, port tables, support predicates, launcher refusals), Rust (gate caching, eligibility checks, parity tests, CPU-device gate test), `build.rs` (header tracking), Markdown (results page, environment variables, installation, README, correctness page), CSV and TSV (benchmark rows, logit traces)
-
 **Risk Level**: Low to medium (both fusions stay off by default on every backend, so the default decode path does not change; the predicate and empty-input changes also reach Metal and CUDA, which could not be run on the development host)
 
 ## Executive Summary

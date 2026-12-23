@@ -1,11 +1,8 @@
 # Technical Report: PR #2048 - VoiceChat mic check, front-end quantization, attention dedup
 
 **Date**: 2026-09-30
-
 **Status**: Implemented and validated on the 4-bit checkpoint; the live microphone exchange is not verified; pending merge.
-
 **Languages**: Rust
-
 **Risk Level**: Low. Loader signatures gain a parameter, and the attention refactor keeps the existing parity guards green.
 
 ## Executive Summary

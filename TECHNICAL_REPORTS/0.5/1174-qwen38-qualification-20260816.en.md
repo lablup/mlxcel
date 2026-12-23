@@ -1,7 +1,6 @@
 # Technical Report: PR #1174 - feat(models): qualify Qwen3.8-27B on the qwen3_5 path
 
 **Date**: 2026-08-16
-**Author**: AI Code Reviewer
 **Status**: Completed
 **Languages**: Rust
 **Risk Level**: Low

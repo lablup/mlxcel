@@ -1,7 +1,6 @@
 # Technical Report: PR #1158 - test: derive prompt_cache_e2e slack from the paged block size
 
 **Date**: 2026-08-15
-**Author**: AI Code Reviewer
 **Status**: Completed
 **Languages**: Rust
 **Risk Level**: Low
@@ -24,7 +23,7 @@ Issue #1156 was filed from epic #1148's integration verification. A two-arm meas
 
 - **Issue 1**: At turn 3, `cached_tokens` is 64 against a previous prompt length of 73, and the assertion `cached + 4 >= prev_prompt_len` fails: the 4-token slack does not cover block flooring.
 - **Issue 2**: The mechanism: APC lookup credits only whole verified blocks (`apc_consistent_prefix_len` returns `consistent_blocks * block_size`, `src/server/prompt_cache/apc_lookup.rs`), and the dense adopt path truncates to exactly that. With `max_tokens=16` the qwen3 thinking model emits empty assistant content (all 16 tokens go to the unterminated think block), so the history re-render diverges right at the previous prompt boundary and the flooring loss is fully exposed: worst case `block_size - 1 = 15` tokens, which exceeds 4.
-- **Issue 3** (found during review): the spawned server inherited the parent environment, and `mlxcel-server` falls back to `APC_BLOCK_SIZE`/`APC_ENABLED` env vars when the flags are absent — an exported `APC_BLOCK_SIZE` would silently change the server's block size while the assertion kept using the compile-time constant.
+- **Issue 3** (found during review): the spawned server inherited the parent environment, and `mlxcel-server` falls back to `APC_BLOCK_SIZE`/`APC_ENABLED` env vars when the flags are absent; an exported `APC_BLOCK_SIZE` would silently change the server's block size while the assertion kept using the compile-time constant.
 
 ### 1.3 Risk Assessment
 
@@ -44,10 +43,10 @@ No security surface (test-only). The security pass verified 15 is the tight boun
 **Issues Found:**
 | Issue | Severity | Status |
 |-------|----------|--------|
-| False justification comment: claimed the crate constant was unimportable (root package "has no lib target") — it does, and a sibling test already imports the exact path | High | Fixed (`203d1118`) |
-| Mechanism misattribution in the comment: credited "dense-trie flooring"/"whole-block donation"; donation stores exact tokens and the trie returns an exact LCP — the floor is at APC lookup | Medium | Fixed (`203d1118`) |
+| False justification comment: claimed the crate constant was unimportable (root package "has no lib target"), yet it does, and a sibling test already imports the exact path | High | Fixed (`203d1118`) |
+| Mechanism misattribution in the comment: credited "dense-trie flooring"/"whole-block donation"; donation stores exact tokens and the trie returns an exact LCP; the floor is at APC lookup | Medium | Fixed (`203d1118`) |
 | Inherited `APC_BLOCK_SIZE`/`APC_ENABLED` env vars could break the assertion's premise both ways (32 → false failure; 8 → over-permissive) | Medium | Fixed (`45d8757c`) |
-| Pre-existing doc bug in `apc_lookup.rs:46` ("input matched_len is preserved" — false, return is always block-floored) | Low | Open (production doc, out of scope; flagged on the PR) |
+| Pre-existing doc bug in `apc_lookup.rs:46` ("input matched_len is preserved", which is false because the return is always block-floored) | Low | Open (production doc, out of scope; flagged on the PR) |
 
 ### 2.2 Performance
 
@@ -56,14 +55,14 @@ None; assertion arithmetic only. The prefill-latency assertion continued to pass
 ### 2.3 Compatibility & Dependencies
 
 - **Breaking Changes**: none
-- **New Dependencies**: none — the lib import adds no build surface (18 other files under `tests/` already import from the `mlxcel` lib)
+- **New Dependencies**: none; the lib import adds no build surface (18 other files under `tests/` already import from the `mlxcel` lib)
 - **Compatibility**: valid only for the Dense decode backend (`--batch-size 1`); the paged backend applies a coarser 32-token floor (`DEFAULT_PAGED_BLOCK_SIZE`), now documented on the constant
 
 ### 2.4 Code Quality
 
 - **Test Coverage**: the previously always-red manual test is now a usable regression gate
 - **Code Complexity**: one imported constant, one assertion change, two env removals
-- **Technical Debt**: decreased (magic number replaced with the source-of-truth constant; env-dependent premise closed)
+- **Technical Debt**: decreased (magic number replaced with the server's constant; env-dependent premise closed)
 
 ---
 
@@ -77,9 +76,9 @@ None; assertion arithmetic only. The prefill-latency assertion continued to pass
 |--------|------|------|
 | Raise the literal to 15 | Minimal diff | Silently diverges if the block size changes |
 | Change the fixture (non-thinking model or larger `max_tokens`) | Avoids the empty-content divergence | Hides rather than accommodates the mechanism; the flooring loss still exists for any divergence at a non-aligned boundary |
-| **Chosen: import `DEFAULT_APC_BLOCK_SIZE`, slack = block size - 1** | Assertion tracks the source of truth; 15 is provably the tight bound | Requires the (correct) importability of the crate constant |
+| **Chosen: import `DEFAULT_APC_BLOCK_SIZE`, slack = block size - 1** | Assertion tracks the server constant; 15 is provably the tight bound | Requires the (correct) importability of the crate constant |
 
-**Rationale:** The acceptance criteria preferred derivation from the constant. The review pass proved 15 is exactly tight: a one-block regression gives `cached <= P - 16`, so `cached + 15 <= P - 1` and the assertion still fires — a full block is the smallest loss the dense APC path can express. All observed values match `floor(P/16)*16` exactly (48/64/96/112 against 50/73/96/119), confirming the flooring model empirically.
+**Rationale:** The acceptance criteria preferred derivation from the constant. The review pass proved 15 is exactly tight: a one-block regression gives `cached <= P - 16`, so `cached + 15 <= P - 1` and the assertion still fires: a full block is the smallest loss the dense APC path can express. All observed values match `floor(P/16)*16` exactly (48/64/96/112 against 50/73/96/119), confirming the flooring model empirically.
 
 ### 3.2 Scrub env fallbacks in `spawn_server` rather than pass `--apc-block-size` at each call site
 
@@ -144,7 +143,7 @@ assert!(
 - [ ] None; all three acceptance criteria are met with real-model evidence
 
 ### Future Improvements
-- Fix the `apc_lookup.rs:46` doc comment ("input matched_len is preserved" is false; the return is always `consistent_blocks * block_size`) — pre-existing production doc bug flagged on the PR
+- Fix the `apc_lookup.rs:46` doc comment ("input matched_len is preserved" is false; the return is always `consistent_blocks * block_size`), a pre-existing production doc bug flagged on the PR
 - If the test ever raises `--batch-size`, the slack must widen to `DEFAULT_PAGED_BLOCK_SIZE - 1` (documented on the constant)
 
 ---

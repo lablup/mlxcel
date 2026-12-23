@@ -1,11 +1,8 @@
 # Technical Report: PR #2092 - Gate CUDA prompt-lookup drafting on shadow probes
 
 **Date**: 2026-10-02
-
 **Status**: Implemented and measured on GB10; pending merge. Issue #2091 stays open: one of its eight write and story targets (Qwen3-8B email, 0.97x against 0.98x) is not met, and Apple Silicon was not measured.
-
 **Languages**: Rust (prompt-lookup governor and decode loop, CLI flag, tests, one example), Python (benchmark harness), Markdown and JSON (benchmark record)
-
 **Risk Level**: Low. Only CUDA builds change behavior; the Metal and ROCm path makes exactly PR #2074's decisions. Output distribution is unchanged on every path (the acceptance rule is untouched); greedy output can differ from plain decoding only at near-ties, as before.
 
 ## Executive Summary

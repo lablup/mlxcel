@@ -1,7 +1,9 @@
-# PR #3399: Round the Molmo v1 vision tower at eager's F16 boundaries
+# Technical Report: PR #3399 - Round the Molmo v1 vision tower at eager's F16 boundaries
 
 **Date**: 2026-11-24
 **Status**: PR open (closes #3390; part of #932 and epic #566). Unit suites pass; verified on GB10 CUDA against eager MLX on a real Molmo-7B checkpoint
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

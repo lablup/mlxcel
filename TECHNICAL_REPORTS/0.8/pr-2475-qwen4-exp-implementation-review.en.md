@@ -1,4 +1,8 @@
-# PR #2475: Implementation review of Qwen3.8-Flash-Next (qwen4_exp) support
+# Technical Report: PR #2475 - Implementation review of Qwen3.8-Flash-Next (qwen4_exp) support
+
+**Status**: Completed
+**Languages**: Rust, Python
+**Risk Level**: Low
 
 > **Hardening update, 2026-10-23:** The sections below preserve the original 2026-10-20 review and its then-open items. Those runtime limitations have since been addressed: anonymous batches retain independent rows; OptiQ folded norm scales load correctly; bf16 reductions, recurrent precision, native indexed QSA and MRoPE match the updated reference. The real 80.8 GB checkpoint now passes CLI and server text/image/video/long-context checks, streaming, 13,308 tests, and paired performance measurements on M3 Ultra. See the [current validation report](../../docs/benchmark_results/qwen4-exp-m3-ultra-2026-10-23.md) for results, raw data, source revisions and remaining feature exclusions.
 

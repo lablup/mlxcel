@@ -11,7 +11,7 @@ this file is stale.
 
 ## Index
 
-242 reports.
+243 reports.
 
 | # | Title | Date | English | Korean |
 |---|-------|------|---------|--------|
@@ -39,7 +39,7 @@ this file is stale.
 | [#3678](https://github.com/lablup/mlxcel/pull/3678) | feat: load ModelOpt MIXED_PRECISION FP8 layers as mxfp8 | 2026-12-02 | [en](3678-modelopt-mixed-precision-fp8-20261202.en.md) | [ko](3678-modelopt-mixed-precision-fp8-20261202.ko.md) |
 | [#3677](https://github.com/lablup/mlxcel/pull/3677) | Add a serving comparison harness against vLLM and SGLang | 2026-12-02 | [en](3677-serving-comparison-harness-20261202.en.md) | [ko](3677-serving-comparison-harness-20261202.ko.md) |
 | [#3673](https://github.com/lablup/mlxcel/pull/3673) | feat: load a Qwen 3.5 base checkpoint's bundled MTP head | 2026-12-02 | [en](3673-bundled-qwen35-mtp-head-20261202.en.md) | [ko](3673-bundled-qwen35-mtp-head-20261202.ko.md) |
-| [#3651](https://github.com/lablup/mlxcel/pull/3651) | · LLaVA-OneVision image and video support | - | [en](pr-3651-llava-onevision.en.md) | [ko](pr-3651-llava-onevision.ko.md) |
+| [#3651](https://github.com/lablup/mlxcel/pull/3651) | LLaVA-OneVision image and video support | 2026-12-02 | [en](pr-3651-llava-onevision.en.md) | [ko](pr-3651-llava-onevision.ko.md) |
 | [#3638](https://github.com/lablup/mlxcel/pull/3638) | Loading Hugging Face InternVL 3.5 checkpoints | 2026-12-01 | [en](3638-internvl-hf-loader-20261201.en.md) | [ko](3638-internvl-hf-loader-20261201.ko.md) |
 | [#3637](https://github.com/lablup/mlxcel/pull/3637) | OpenXLA request failure isolation | 2026-12-01 | [en](3637-openxla-request-failure-isolation-20261201.en.md) | [ko](3637-openxla-request-failure-isolation-20261201.ko.md) |
 | [#3636](https://github.com/lablup/mlxcel/pull/3636) | · Clippy coverage for OpenXLA | 2026-12-01 | [en](3636-xla-clippy-coverage-20261201.en.md) | [ko](3636-xla-clippy-coverage-20261201.ko.md) |
@@ -92,6 +92,7 @@ this file is stale.
 | [#3448](https://github.com/lablup/mlxcel/pull/3448) | Jamba hybrid (Mamba1 + attention + softmax MoE) on OpenXLA/IREE | 2026-11-26 | [en](3448-jamba-hybrid-20261126.en.md) | [ko](3448-jamba-hybrid-20261126.ko.md) |
 | [#3445](https://github.com/lablup/mlxcel/pull/3445) | Raon-1 mini reasoning-effort steering | 2026-11-26 | [en](3445-raon1-mini-effort-steering-20261126.en.md) | [ko](3445-raon1-mini-effort-steering-20261126.ko.md) |
 | [#3441](https://github.com/lablup/mlxcel/pull/3441) | Raon-1 mini (raon1_mini) hybrid architecture | 2026-11-26 | [en](3441-raon1-mini-hybrid-architecture-20261126.en.md) | [ko](3441-raon1-mini-hybrid-architecture-20261126.ko.md) |
+| [#3434](https://github.com/lablup/mlxcel/pull/3434) | Replace the reduce_window cumsum in the Mamba2 SSD scan | 2026-11-26 | [en](3434-mamba2-metal-ssd-prefix-sum-20261126.en.md) | [ko](3434-mamba2-metal-ssd-prefix-sum-20261126.ko.md) |
 | [#3432](https://github.com/lablup/mlxcel/pull/3432) | pipelined classic steps keep the decode overlap | 2026-11-25 | [en](3432-pipelined-classic-step-readback-20261125.en.md) | [ko](3432-pipelined-classic-step-readback-20261125.ko.md) |
 | [#3426](https://github.com/lablup/mlxcel/pull/3426) | classic-decode fallback for Inkling MTP, exact prompt lookup throughput, Inkling server lookup tests | 2026-11-25 | [en](3426-inkling-mtp-fallback-exact-lookup-20261125.en.md) | [ko](3426-inkling-mtp-fallback-exact-lookup-20261125.ko.md) |
 | [#3424](https://github.com/lablup/mlxcel/pull/3424) | Exact token-only verify for the remaining MLA and dense families | 2026-11-25 | [en](3424-mla-dense-verify-scope-20261125.en.md) | [ko](3424-mla-dense-verify-scope-20261125.ko.md) |
@@ -135,7 +136,7 @@ this file is stale.
 | [#3289](https://github.com/lablup/mlxcel/pull/3289) | Make the XLA artifact caches private to the user | 2026-11-23 | [en](3289-private-xla-artifact-caches-20261123.en.md) | [ko](3289-private-xla-artifact-caches-20261123.ko.md) |
 | [#3288](https://github.com/lablup/mlxcel/pull/3288) | Add Clef and Clef-Flash (clef) decision models | 2026-11-23 | [en](3288-clef-decision-model-20261123.en.md) | [ko](3288-clef-decision-model-20261123.ko.md) |
 | [#3284](https://github.com/lablup/mlxcel/pull/3284) | Add Decider-2b (decider2) decision model | 2026-11-23 | [en](3284-decider2-decision-model-20261123.en.md) | [ko](3284-decider2-decision-model-20261123.ko.md) |
-| [#3283](https://github.com/lablup/mlxcel/pull/3283) | --ctx-checkpoints and --checkpoint-min-step with ring-only state checkpoints for Gemma 3, Gemma 4 and AFMoE | 2026-11-23 | [en](3283-ctx-checkpoints-sliding-window-families-20261123.en.md) | [ko](3283-ctx-checkpoints-sliding-window-families-20261123.ko.md) |
+| [#3283](https://github.com/lablup/mlxcel/pull/3283) | -ctx-checkpoints and --checkpoint-min-step with ring-only state checkpoints for Gemma 3, Gemma 4 and AFMoE | 2026-11-23 | [en](3283-ctx-checkpoints-sliding-window-families-20261123.en.md) | [ko](3283-ctx-checkpoints-sliding-window-families-20261123.ko.md) |
 | [#3282](https://github.com/lablup/mlxcel/pull/3282) | LiquidAI d1-3B decisions (`lfm2_vl` D1Model) | 2026-11-23 | [en](3282-d1-3b-decisions-20261123.en.md) | [ko](3282-d1-3b-decisions-20261123.ko.md) |
 | [#3281](https://github.com/lablup/mlxcel/pull/3281) | Add Hy4 (`hy_v4`) support | 2026-11-23 | [en](3281-hy-v4-20261123.en.md) | [ko](3281-hy-v4-20261123.ko.md) |
 | [#3279](https://github.com/lablup/mlxcel/pull/3279) | Apply YaRN RoPE in DeepSeek V3.2 attention and indexer | 2026-11-23 | [en](3279-deepseek-v32-yarn-rope-20261123.en.md) | [ko](3279-deepseek-v32-yarn-rope-20261123.ko.md) |

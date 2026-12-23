@@ -1,7 +1,8 @@
-# PR #3271: Server-side MCP tool loop on /v1/responses
+# Technical Report: PR #3271 - Server-side MCP tool loop on /v1/responses
 
 **Date**: 2026-11-23
 **Status**: PR open as a draft (closes #1457). Unit and route suites pass against a scripted stdio MCP server; a two-round tool task ran on `qwen3.5-4b-4bit` on an M3 Ultra in streaming, non-streaming, and approval modes
+**Languages**: Rust, Python
 **Risk Level**: High (the server now spawns child processes that inherit its privileges)
 
 ## Executive Summary

@@ -1,4 +1,4 @@
-# Technical Report: PR #1872 — Safe WebUI model library operations
+# Technical Report: PR #1872 - Safe WebUI model library operations
 
 **Date**: 2026-09-13
 **Status**: Open PR / status:review; source `84f1aeb2` passed full, strict real-model and hosted acceptance; pending central merge
@@ -108,7 +108,7 @@ Statistics after repair checkpoint `d688ea4f`: the latest cycle-2 source commit 
 
 ## 7. Learning Points and Follow-up
 
-A WebUI library action is an authority boundary, not just a button over an existing helper. Admission must be cheap and bounded, network and disk work must occur outside pool locks, and the final write/delete step must recheck the filesystem identity it is about to mutate.
+A WebUI library action crosses an authority boundary. Admission must be cheap and bounded, network and disk work must occur outside pool locks, and the final write/delete step must recheck the filesystem identity it is about to mutate.
 
 The remaining follow-up is acceptance, not hidden implementation work in this report: root should run the pinned small SmolLM real download/load/generate/delete driver, the CI-faithful full workspace gate, workspace all-target clippy, and any available CUDA/GB10 checks or document the runner outage waiver. The page layer should provide the visible deletion confirmation and distinguish unload from disk deletion without changing this backend wire contract.
 

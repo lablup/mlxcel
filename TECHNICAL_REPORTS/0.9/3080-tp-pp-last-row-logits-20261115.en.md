@@ -2,6 +2,7 @@
 
 **Date**: 2026-11-15
 **Status**: Completed (pipeline families with their own stage logic remain, see Follow-up)
+**Languages**: Rust
 **Risk Level**: Medium
 
 ## Executive Summary

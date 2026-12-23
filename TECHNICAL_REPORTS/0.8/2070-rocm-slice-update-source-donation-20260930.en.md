@@ -1,11 +1,8 @@
 # Technical Report: PR #2070 - Stop ROCm SliceUpdate from donating a still-referenced source
 
 **Date**: 2026-09-30
-
 **Status**: Implemented and validated on the gfx1151 host; pending merge.
-
 **Languages**: C++ and HIP (ROCm overlay), C++ (cxx bridge), Rust (tests), Markdown
-
 **Risk Level**: Medium (two overlay primitives change their buffer-reuse rule on a path every KV cache write takes; the model-visible effect is a correctness fix, and decode throughput was measured unchanged. Metal and CUDA builds never copy `patches-rocm/`)
 
 ## Executive Summary

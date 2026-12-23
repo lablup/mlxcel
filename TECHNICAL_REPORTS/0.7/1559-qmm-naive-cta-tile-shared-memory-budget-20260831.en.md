@@ -1,10 +1,10 @@
 # Technical Report: PR #1559 - sizing the qmm_naive CTA tile from the shared-memory budget
 
 **Date**: 2026-08-31
-
 **Author**: mlxcel maintainers
-
 **Status**: Completed. The performance hypothesis the issue was filed on is refuted by measurement and the tile width is unchanged; three latent defects the old predicate was hiding are fixed, and one acceptance criterion that epic #1536 deferred to GB10 hardware is closed here instead. sm_80-and-later runtime validation deferred to a GB10 host.
+**Languages**: Rust, C++
+**Risk Level**: Low
 
 ---
 
@@ -67,7 +67,7 @@ The issue's shared-memory arithmetic is correct and the conclusion drawn from it
 
 Shared memory is not the limiter at either width: two blocks of the wide tile occupy 49,152 bytes of the SM's 98,304, and even six would fit. Registers are: 224 x 128 = 28,672 and 255 x 128 = 32,640 against 65,536 per SM, which floors both at two blocks.
 
-That the two widths reach the same occupancy is what makes the result clean. The wide tile is not trading occupancy for arithmetic intensity, it is simply doing twice the work per CTA in a grid that already does not fill an 80-SM part, and halving the CTA count costs more than the halved A-tile traffic saves. `qmm_naive` at a 106-token prompt: 19.9928 s against 29.8846 s over an identical 497 instances.
+That the two widths reach the same occupancy is what makes the result clean. The wide tile does not trade occupancy for arithmetic intensity; it does twice the work per CTA in a grid that already does not fill an 80-SM part, and halving the CTA count costs more than the halved A-tile traffic saves. `qmm_naive` at a 106-token prompt: 19.9928 s against 29.8846 s over an identical 497 instances.
 
 There is no crossover to wait for, and that is structural. `DEFAULT_PREFILL_CHUNK` is 2,048, so a longer prompt is fed through in 2,048-token pieces and `m` is capped, which caps the M extent of the grid at `2048 / 64 = 32` blocks. The 1,906-token rung is close to the best case this workload can present, and the wide tile still loses there by 1.7%; at 4,106 tokens the deficit widens back to 2.2% because the trailing chunk is 10 tokens, the worst case for a wide tile.
 

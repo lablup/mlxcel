@@ -1,4 +1,4 @@
-# PR #2612: Read LLAMA_ARG_* toggle pair variables after parsing
+# Technical Report: PR #2612 - Read LLAMA_ARG_* toggle pair variables after parsing
 
 **Date**: 2026-10-26
 **Status**: Implemented and verified locally (draft PR, not yet merged)

@@ -1,11 +1,8 @@
 # Technical Report: PR #2076 - Rebuild ROCm HIP objects when an included header changes
 
 **Date**: 2026-09-30
-
 **Status**: Implemented and validated on the gfx1151 host; pending merge.
-
 **Languages**: CMake (ROCm overlay), Markdown
-
 **Risk Level**: Low (build glue only; no kernel or runtime code changes. The first build after the change recompiles every HIP object once. Metal and CUDA builds never copy `patches-rocm/`)
 
 ## Executive Summary

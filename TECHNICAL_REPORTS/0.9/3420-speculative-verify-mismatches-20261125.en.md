@@ -1,7 +1,9 @@
-# PR #3420: Tracing the last two speculative verify mismatches
+# Technical Report: PR #3420 - Tracing the last two speculative verify mismatches
 
 **Date**: 2026-11-25
 **Status**: Draft PR open (closes #3418). Validated on an M3 Ultra (512 GB) with `gemma-4-26b-a4b-it-4bit`, the gigachat3 bf16 and 8-bit checkpoints, Kimi-VL, moonlight, Xing4.0 and GLM-4.7-Flash; narrow lib suites, clippy and the contract checks pass
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

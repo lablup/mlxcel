@@ -2,6 +2,7 @@
 
 **작성일**: 2026-11-16
 **상태**: 완료 (KimiLinear, LongcatFlashNgram, GLM4MoeLite pipeline stage는 unit test로만 확인)
+**언어**: Rust
 **위험도**: 중간
 
 ## 요약

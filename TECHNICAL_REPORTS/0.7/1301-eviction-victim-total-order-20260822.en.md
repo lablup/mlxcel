@@ -1,5 +1,10 @@
 # Technical Report: PR #1301 - A total order for preemption victim selection
 
+**Date**: 2026-08-22
+**Status**: Completed
+**Languages**: Rust
+**Risk Level**: Low
+
 ## Executive Summary
 
 `BatchScheduler::select_eviction_victim` chose which in-flight sequence to preempt with `max_by_key` on `generated_tokens.len()` under `LongestFirst`, and `min_by` on priority-then-length under `LowestPriority`. Both ran over `ActiveBatch::iter_sequences`, which is `HashMap::values`, so ties fell through to hash order.
@@ -10,7 +15,7 @@ This is the eighth instance of the class recorded in `docs/code-guidelines.md`, 
 
 Nothing was corrupted and the policy's stated intent was never violated: any tied-longest sequence does satisfy "evict the longest". What was lost is reproducibility of which user's request was sacrificed, which is exactly what someone investigating a preemption needs.
 
-The reachability is what separates this from #1291's four sites, whose keys are `Instant` values stamped once per call and therefore effectively never collide. Here the key is a small integer that collides routinely.
+The reachability is what separates this from #1291's four sites, whose keys are `Instant` values stamped once per call and therefore never collide in practice. Here the key is a small integer that collides routinely.
 
 ## 2. Technical Decisions
 

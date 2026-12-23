@@ -1,6 +1,6 @@
 # 기술 보고서: PR #1152 - feat(models): restore Gemma 4 snapshots at the longest common prefix
 
-**날짜**: 2026-08-14
+**작성일**: 2026-08-14
 **작성자**: Jeongkyu Shin
 **상태**: 완료
 **언어**: Rust

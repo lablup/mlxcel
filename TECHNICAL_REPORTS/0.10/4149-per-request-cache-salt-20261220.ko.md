@@ -1,6 +1,6 @@
-# PR #4149 - 요청별 cache_salt로 tenant 간 prompt prefix 재사용 격리
+# 기술 보고서: PR #4149 - 요청별 cache_salt로 tenant 간 prompt prefix 재사용 격리
 
-**날짜**: 2026-12-20
+**작성일**: 2026-12-20
 **상태**: 완료 (closes #4106, vision feature cache와 중첩 salt의 Debug 가림은 #4155에서 후속)
 **언어**: Rust, Markdown
 **위험도**: 중간 (보안 경계다. 모든 prompt cache key와 APC chain seed에 salt 차원이 추가되며, salt가 없는 key는 바이트 단위로 그대로다)

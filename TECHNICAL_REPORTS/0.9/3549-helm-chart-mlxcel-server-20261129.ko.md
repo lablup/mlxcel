@@ -1,7 +1,8 @@
-# PR #3549: mlxcel-server용 Helm chart 추가
+# 기술 보고서: PR #3549 - mlxcel-server용 Helm chart 추가
 
-**날짜**: 2026-11-29
+**작성일**: 2026-11-29
 **상태**: 머지됨 (closes #3486), squash 커밋 `0ecb30f4`. 에픽 #3488의 일부. lint, template 검사, kind admission으로만 검증했으며, mlxcel을 실행한 pod는 없고 GPU 노드도 없었음
+**언어**: Python, Shell, YAML
 **위험도**: 중간 (새 배포 표면, Rust 코드 변경 없음)
 
 ## 요약

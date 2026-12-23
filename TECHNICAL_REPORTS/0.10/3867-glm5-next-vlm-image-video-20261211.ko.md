@@ -1,10 +1,9 @@
-# PR #3867: 이미지와 비디오 입력을 지원하는 GLM-5 Next VLM 추가
+# 기술 보고서: PR #3867 - 이미지와 비디오 입력을 지원하는 GLM-5 Next VLM 추가
 
 **작성일**: 2026-12-11
-**리뷰어**: -
 **상태**: 완료 (#2403을 닫음. 후속 작업은 #3879, #3880으로 분리)
 **언어**: Rust, Python(fixture 생성기와 oracle 스크립트), Jinja
-**위험도**: Medium (새 모델 계열. 공용 코드 변경은 Kimi K3의 `KdaSpec` 추출, chat template 분기 하나, `Used by:` 주석에 한정)
+**위험도**: 중간 (새 모델 계열. 공용 코드 변경은 Kimi K3의 `KdaSpec` 추출, chat template 분기 하나, `Used by:` 주석에 한정)
 
 ## 요약
 

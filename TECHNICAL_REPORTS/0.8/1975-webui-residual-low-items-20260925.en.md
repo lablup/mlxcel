@@ -1,12 +1,9 @@
-# Technical Report: PR #1975, residual LOW items in the Models and Activity pages
+# Technical Report: PR #1975 - residual LOW items in the Models and Activity pages
 
 **Date**: 2026-09-25
-
 **Status**: Implemented, reviewed and validated locally and against a real served binary; merged by the chain run that produced it.
-
 **Languages**: TypeScript/React
-
-**Risk level**: Low
+**Risk Level**: Low
 
 ## Executive summary
 

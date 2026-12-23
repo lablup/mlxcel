@@ -1,5 +1,10 @@
 # Technical Report: PR #1280 - Image context floors for LLaVA and Qwen2-VL
 
+**Date**: 2026-08-22
+**Status**: Completed
+**Languages**: Rust
+**Risk Level**: Low
+
 ## Executive Summary
 
 `xla_image_context_floor` predicts, from config alone, the largest number of prompt tokens one image can expand into, so the OpenXLA startup guard can reject a graph shape that could never admit an image. Only Molmo2 had a formula, leaving LLaVA and Qwen2-VL unguarded.

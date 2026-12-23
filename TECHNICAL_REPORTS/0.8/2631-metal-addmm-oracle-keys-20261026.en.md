@@ -1,4 +1,4 @@
-# PR #2631: Key the bf16 addmm and vision oracles on what each backend computes
+# Technical Report: PR #2631 - Key the bf16 addmm and vision oracles on what each backend computes
 
 **Date**: 2026-10-26
 **Status**: Complete on Metal (M1 Ultra); ROCm, CUDA and Metal M3+ expectations are source-derived and unmeasured

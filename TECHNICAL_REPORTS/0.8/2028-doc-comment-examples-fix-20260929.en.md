@@ -58,7 +58,7 @@ Low. Both changes are confined to `///` doc comments on `Commands` enum variants
 
 ## 4. Validation
 
-- `mlxcel inspect -m models/llama-3.2-1b-instruct-4bit`: parses cleanly, no "unexpected argument" error; proceeds to model resolution and exits 1 with a download 404, expected since the example path in the doc comment is not a real local checkpoint or HuggingFace repository in this environment.
+- `mlxcel inspect -m models/llama-3.2-1b-instruct-4bit`: parses with no "unexpected argument" error; proceeds to model resolution and exits 1 with a download 404, expected since the example path in the doc comment is not a real local checkpoint or HuggingFace repository in this environment.
 - `mlxcel inspect --help`: Examples block now shows `-m` in all three lines.
 - `mlxcel-server --help`: `download` summary now ends with a trailing period (`Download a HuggingFace model repository snapshot.`).
 - `mlxcel-server download --help`: full extended paragraph renders, followed by the existing shared Examples section.

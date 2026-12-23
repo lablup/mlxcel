@@ -3,7 +3,6 @@
 **작성일**: 2026-10-12
 **상태**: CUDA(GB10)에서 구현 및 검증 완료
 **언어**: Rust, Python, shell
-**PR**: [#2274](https://github.com/lablup/mlxcel/pull/2274)
 **위험도**: 중간
 
 ## 요약

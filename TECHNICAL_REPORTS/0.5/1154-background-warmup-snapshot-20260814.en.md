@@ -80,7 +80,7 @@ The streaming path accumulates filtered `delta.content` only when a warm-up is p
 
 ### 3.4 The Fixture Choice Was Forced, and Documented
 
-qwen3.5-0.8b with `enable_thinking = false` is divergence class (a) and therefore the only small checkpoint where the boundary snapshot is the sole thing a turn can hit, making warm-up gains cleanly attributable. The 4b default-thinking variant was unusable at this size: the 0.8b model never closes its `<think>` block within any tried token budget, so `content` comes back empty and there is no reply to warm. falcon-h1-tiny appears in the record but is not evidence: its replies re-tokenize canonically, leaving the warm-up a 2-token delta.
+qwen3.5-0.8b with `enable_thinking = false` is divergence class (a) and therefore the only small checkpoint where the boundary snapshot is the sole thing a turn can hit, making warm-up gains directly attributable. The 4b default-thinking variant was unusable at this size: the 0.8b model never closes its `<think>` block within any tried token budget, so `content` comes back empty and there is no reply to warm. falcon-h1-tiny appears in the record but is not evidence: its replies re-tokenize canonically, leaving the warm-up a 2-token delta.
 
 ---
 

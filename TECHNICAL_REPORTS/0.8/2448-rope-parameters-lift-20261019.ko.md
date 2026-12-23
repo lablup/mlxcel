@@ -1,7 +1,9 @@
-# PR #2448: 모든 모델 계열에서 transformers 5 rope_parameters 끌어올리기
+# 기술 보고서: PR #2448 - 모든 모델 계열에서 transformers 5 rope_parameters 끌어올리기
 
 **작성일**: 2026-10-19
 **상태**: CUDA(GB10)에서 실제 체크포인트로 구현 및 검증 완료. PR은 열려 있음. "미해결 사항"의 항목은 계속 열려 있음
+**언어**: Rust
+**위험도**: 낮음
 
 ## 요약
 

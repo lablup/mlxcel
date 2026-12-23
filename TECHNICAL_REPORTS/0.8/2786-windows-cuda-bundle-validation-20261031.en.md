@@ -1,4 +1,4 @@
-# PR #2786: Record the Windows CUDA runtime bundle validation on N1X
+# Technical Report: PR #2786 - Record the Windows CUDA runtime bundle validation on N1X
 
 **Date**: 2026-10-31 (generated before merge)
 **Status**: In review

@@ -1,7 +1,9 @@
-# PR #2828: Calibrate the headed WebKit navigation feedback budget
+# Technical Report: PR #2828 - Calibrate the headed WebKit navigation feedback budget
 
 **Date**: 2026-11-02
 **Status**: Completed (PR open; closes #2821)
+**Languages**: TypeScript
+**Risk Level**: Low
 
 ## Executive Summary
 

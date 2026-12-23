@@ -1,4 +1,4 @@
-# PR #2545: Dense prediction 출력 기반 추가
+# 기술 보고서: PR #2545 - Dense prediction 출력 기반 추가
 
 **작성일**: 2026-10-23
 **상태**: 부분 완료 (PR 열림; 전체 ROCm workspace 게이트와 CI 재실행 대기 중)

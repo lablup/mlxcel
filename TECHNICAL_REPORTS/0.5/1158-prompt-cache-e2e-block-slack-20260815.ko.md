@@ -1,10 +1,9 @@
 # 기술 보고서: PR #1158 - test: derive prompt_cache_e2e slack from the paged block size
 
 **작성일**: 2026-08-15
-**작성자**: AI Code Reviewer
 **상태**: 완료
 **언어**: Rust
-**위험도**: Low
+**위험도**: 낮음
 
 ---
 
@@ -22,16 +21,16 @@
 
 ### 1.2 기존 문제점
 
-- **문제 1**: turn 3에서 `cached_tokens`가 64인데 이전 프롬프트 길이가 73이고, 어서션 `cached + 4 >= prev_prompt_len`이 실패. 4토큰 slack은 블록 flooring을 감당하지 못한다.
-- **문제 2**: 메커니즘. APC lookup은 검증된 전체 블록만 인정하고(`apc_consistent_prefix_len`이 `consistent_blocks * block_size` 반환, `src/server/prompt_cache/apc_lookup.rs`), dense adopt 경로는 정확히 그 값으로 잘라낸다. `max_tokens=16`이면 qwen3 thinking 모델의 assistant content가 비어(16토큰 전부 미종결 think 블록으로 소진), 히스토리 재렌더가 이전 프롬프트 경계 바로 그 지점에서 갈라져 flooring 손실이 그대로 노출된다: 최악 `block_size - 1 = 15`토큰으로 4를 초과.
+- **문제 1**: turn 3에서 `cached_tokens`가 64인데 이전 프롬프트 길이가 73이고, 어서션 `cached + 4 >= prev_prompt_len`이 실패한다. 4토큰 slack은 블록 flooring을 감당하지 못한다.
+- **문제 2**: 메커니즘. APC lookup은 검증된 전체 블록만 인정하고(`apc_consistent_prefix_len`이 `consistent_blocks * block_size` 반환, `src/server/prompt_cache/apc_lookup.rs`), dense adopt 경로는 정확히 그 값으로 잘라낸다. `max_tokens=16`이면 qwen3 thinking 모델의 assistant content가 비어(16토큰 전부 미종결 think 블록으로 소진), 히스토리 재렌더가 이전 프롬프트 경계 바로 그 지점에서 갈라져 flooring 손실이 그대로 노출된다. 최악의 경우 `block_size - 1 = 15`토큰으로 4를 초과한다.
 - **문제 3** (리뷰 중 발견): spawn된 서버가 부모 환경을 상속하는데 `mlxcel-server`는 플래그 부재 시 `APC_BLOCK_SIZE`/`APC_ENABLED` env var로 폴백한다. 셸에 export된 `APC_BLOCK_SIZE`가 있으면 어서션은 컴파일 타임 상수를 쓰는데 서버 블록 크기는 조용히 달라진다.
 
 ### 1.3 위험성
 
 | 위험 | 영향도 | 발생 가능성 |
 |-----|-------|-----------|
-| 결정적 거짓 실패가 항상 붉은 테스트 뒤로 실제 캐시 회귀를 숨김 | Medium | High (매 실행 turn 3 실패) |
-| 하드코딩 slack이 블록 크기 상수 변경 시 조용히 어긋남 | Low | Low |
+| 결정적 거짓 실패가 항상 실패하는 테스트 뒤로 실제 캐시 회귀를 숨긴다 | Medium | High (매 실행 turn 3에서 실패한다) |
+| 하드코딩된 slack이 블록 크기 상수 변경 시 조용히 어긋난다 | Low | Low |
 
 ---
 
@@ -44,26 +43,26 @@
 **발견된 이슈:**
 | 이슈 | 심각도 | 상태 |
 |-----|-------|-----|
-| 거짓 정당화 주석: crate 상수를 import할 수 없다고 주장(루트 패키지에 "lib 타깃 없음") — 실제로는 있고, 형제 테스트가 이미 같은 경로를 import | High | Fixed (`203d1118`) |
-| 주석의 메커니즘 오귀속: "dense-trie flooring"/"전체 블록 donation" — donation은 정확한 토큰을 저장하고 trie는 정확한 LCP를 반환하며, floor는 APC lookup에 있다 | Medium | Fixed (`203d1118`) |
-| 상속된 `APC_BLOCK_SIZE`/`APC_ENABLED`가 어서션 전제를 양방향으로 깨뜨림(32 → 거짓 실패, 8 → 과잉 허용) | Medium | Fixed (`45d8757c`) |
-| `apc_lookup.rs:46`의 선재 doc 결함("input matched_len은 보존된다" — 거짓, 반환은 항상 블록 내림) | Low | Open (프로덕션 doc, 스코프 밖, PR에 기록) |
+| 거짓 정당화 주석: crate 상수를 import할 수 없다고 주장(루트 패키지에 "lib 타깃 없음"). 실제로는 있고, 형제 테스트가 이미 같은 경로를 import한다 | High | Fixed (`203d1118`) |
+| 주석의 메커니즘 오귀속: "dense-trie flooring"/"전체 블록 donation"이라 적었지만, donation은 정확한 토큰을 저장하고 trie는 정확한 LCP를 반환하며 floor는 APC lookup에 있다 | Medium | Fixed (`203d1118`) |
+| 상속된 `APC_BLOCK_SIZE`/`APC_ENABLED`가 어서션 전제를 양방향으로 깨뜨린다(32 → 거짓 실패, 8 → 과잉 허용) | Medium | Fixed (`45d8757c`) |
+| `apc_lookup.rs:46`의 선재 doc 결함("input matched_len은 보존된다"는 거짓이며, 반환은 항상 블록 내림이다) | Low | Open (프로덕션 doc, 스코프 밖, PR에 기록) |
 
 ### 2.2 성능 관점
 
-없음. 어서션 산술만 변경. prefill-latency 어서션은 매 실측에서 통과(비율 0.37~0.50, 상한 1.3).
+없다. 어서션 산술만 변경했다. prefill-latency 어서션은 매 실측에서 통과했다(비율 0.37~0.50, 상한 1.3).
 
 ### 2.3 호환성/의존성 관점
 
-- **Breaking Changes**: 없음
-- **새로운 의존성**: 없음. lib import는 빌드 표면을 추가하지 않는다(`tests/` 아래 18개 파일이 이미 `mlxcel` lib을 import)
-- **호환성**: Dense 디코드 백엔드(`--batch-size 1`) 전제에서만 유효. paged 백엔드는 더 굵은 32토큰 floor(`DEFAULT_PAGED_BLOCK_SIZE`)를 적용하며, 상수 주석에 문서화됨
+- **Breaking Changes**: 없다.
+- **새로운 의존성**: 없다. lib import는 빌드 표면을 추가하지 않는다(`tests/` 아래 18개 파일이 이미 `mlxcel` lib을 import한다).
+- **호환성**: Dense 디코드 백엔드(`--batch-size 1`) 전제에서만 유효하다. paged 백엔드는 더 큰 32토큰 floor(`DEFAULT_PAGED_BLOCK_SIZE`)를 적용하며, 상수 주석에 문서화됐다.
 
 ### 2.4 코드 품질 관점
 
-- **테스트 커버리지**: 항상 붉던 수동 테스트가 사용 가능한 회귀 게이트로 복원됨
-- **코드 복잡도**: 상수 import 1건, 어서션 변경 1건, env 제거 2건
-- **기술 부채**: 감소 (매직 넘버를 source-of-truth 상수로 대체, env 의존 전제 봉쇄)
+- **테스트 커버리지**: 항상 실패하던 수동 테스트가 사용 가능한 회귀 게이트로 복원됐다.
+- **코드 복잡도**: 상수 import 1건, 어서션 변경 1건, env 제거 2건으로 단순하다.
+- **기술 부채**: 감소했다(매직 넘버를 단일 기준 상수로 대체하고 env 의존 전제를 봉쇄했다).
 
 ---
 
@@ -75,9 +74,9 @@
 
 | 옵션 | 장점 | 단점 |
 |-----|-----|-----|
-| 리터럴을 15로 확대 | 최소 diff | 블록 크기 상수가 바뀌면 조용히 어긋남 |
-| fixture 변경(non-thinking 모델 또는 더 큰 `max_tokens`) | empty-content 분기 회피 | 메커니즘을 수용하는 대신 숨김. 비정렬 경계에서 갈라지는 어떤 경우에도 flooring 손실은 여전히 존재 |
-| **선택: `DEFAULT_APC_BLOCK_SIZE` import, slack = block size - 1** | 어서션이 source of truth를 추적. 15가 tight bound임을 증명 가능 | crate 상수의 (실제로 성립하는) import 가능성 필요 |
+| 리터럴을 15로 확대한다 | diff가 최소다 | 블록 크기 상수가 바뀌면 조용히 어긋난다 |
+| fixture를 변경한다(non-thinking 모델 또는 더 큰 `max_tokens`) | empty-content 분기를 회피한다 | 메커니즘을 반영하는 대신 숨긴다. 비정렬 경계에서 갈라지는 어떤 경우에도 flooring 손실은 여전히 존재한다 |
+| **선택: `DEFAULT_APC_BLOCK_SIZE` import, slack = block size - 1** | 어서션이 원본 상수를 추적한다. 15가 tight bound임을 증명할 수 있다 | crate 상수의 import 가능성(실제로 성립한다)이 필요하다 |
 
 **선택 이유:** 수용 기준이 상수 유도를 선호했다. 리뷰 단계에서 15가 정확히 tight함을 증명했다: 블록 하나를 잃는 회귀는 `cached <= P - 16`이므로 `cached + 15 <= P - 1`이 되어 어서션이 여전히 발화하며, 전체 블록 하나가 dense APC 경로가 표현할 수 있는 최소 손실이다. 관측된 모든 값이 `floor(P/16)*16`과 정확히 일치(50→48, 73→64, 96→96, 119→112)해 flooring 모델이 실증적으로 확인됐다.
 
@@ -141,11 +140,11 @@ assert!(
 ## 8. 후속 조치
 
 ### 완료 필요
-- [ ] 없음. 세 수용 기준 모두 실물 모델 증거로 충족
+- [ ] 없다. 세 수용 기준 모두 실물 모델 증거로 충족했다.
 
 ### 향후 개선 사항
-- `apc_lookup.rs:46` doc 주석 수정("input matched_len은 보존된다"는 거짓, 반환은 항상 `consistent_blocks * block_size`) — PR에 기록된 선재 프로덕션 doc 결함
-- 테스트가 `--batch-size`를 올리게 되면 slack을 `DEFAULT_PAGED_BLOCK_SIZE - 1`로 넓혀야 함(상수 주석에 문서화됨)
+- `apc_lookup.rs:46` doc 주석 수정("input matched_len은 보존된다"는 거짓이며, 반환은 항상 `consistent_blocks * block_size`다). PR에 기록된 선재 프로덕션 doc 결함이다.
+- 테스트가 `--batch-size`를 올리게 되면 slack을 `DEFAULT_PAGED_BLOCK_SIZE - 1`로 넓혀야 한다(상수 주석에 문서화됐다).
 
 ---
 
@@ -163,7 +162,7 @@ assert!(
 | 4 | 119 | 96 | floor(96/16)*16 = 96 |
 | 5 | 142 | 112 | floor(119/16)*16 = 112 |
 
-턴별 slack 소비량: 허용 15 중 2/9/0/7. 엄격 어서션(turn 2부터 cached > 0, 단조 증가)은 불변·통과.
+턴별 slack 소비량: 허용 15 중 2/9/0/7이다. 엄격 어서션(turn 2부터 cached > 0, 단조 증가)은 변함없이 통과했다.
 
 ### C. 참고 자료
 - 이슈 #1156 (사양), 에픽 #1148 (통합 검증, 요약 코멘트에 전체 턴 테이블)

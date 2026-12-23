@@ -1,4 +1,4 @@
-# 기술 리포트: PR #2022, 존재하지 않는 docs/model_tests.md, docs/testing.md 참조 수정
+# 기술 보고서: PR #2022 - 존재하지 않는 docs/model_tests.md, docs/testing.md 참조 수정
 
 **작성일**: 2026-09-28
 **상태**: 완료

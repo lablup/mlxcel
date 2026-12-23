@@ -1,7 +1,8 @@
-# PR #2438: 양자화된 linear base에서 runtime LoRA term 너비 고정
+# 기술 보고서: PR #2438 - 양자화된 linear base에서 runtime LoRA term 너비 고정
 
 **작성일**: 2026-10-17
 **상태**: CUDA(GB10)에서 실제 체크포인트(qwen3-0.6b-4bit)로 구현 및 검증 완료. dequantize된 base로의 fuse는 추가하지 않음 (「미해결 사항」 참고)
+**언어**: Rust
 **위험도**: 낮음에서 중간 (linear claim 시점에 너비 검사를 추가하고, 양자화된 linear base에 대한 fused 경로의 로드 시점 거부를 새로 추가함)
 
 ## 요약

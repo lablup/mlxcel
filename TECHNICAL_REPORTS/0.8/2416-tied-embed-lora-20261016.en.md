@@ -1,8 +1,9 @@
-# PR #2416: Refuse an embed_tokens LoRA pair on a tied checkpoint
+# Technical Report: PR #2416 - Refuse an embed_tokens LoRA pair on a tied checkpoint
 
 **Date**: 2026-10-16
 **Status**: Implemented and verified on CUDA (GB10) with real checkpoints before merge; mlx-lm's embedding-adapter semantics are not implemented (see "Not addressed and follow-up")
-**Risk**: Low (a load-time refusal in one verdict function shared by three load paths; untied checkpoints and base runs are unchanged)
+**Languages**: Rust, Python
+**Risk Level**: Low (a load-time refusal in one verdict function shared by three load paths; untied checkpoints and base runs are unchanged)
 
 ## Summary
 

@@ -1,7 +1,9 @@
-# PR #3336: Round the Qwen3-VL vision tower at eager's BF16 boundaries
+# Technical Report: PR #3336 - Round the Qwen3-VL vision tower at eager's BF16 boundaries
 
 **Date**: 2026-11-24
 **Status**: PR open (closes #3291; blocked by #3290, found in #3212; part of #932 and epic #566). Unit suites pass; verified on GB10 CUDA against eager MLX on a real Qwen3-VL checkpoint
+**Languages**: Rust, C++
+**Risk Level**: Low
 
 ## Executive Summary
 

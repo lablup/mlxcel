@@ -1,13 +1,8 @@
-# PR #3956: Generate the ACE-Music plan, ABC score and music tokens
+# Technical Report: PR #3956 - Generate the ACE-Music plan, ABC score and music tokens
 
 **Date**: 2026-12-14
-
-**Reviewer**: -
-
 **Status**: Completed (Closes #3939; a library API with no CLI or server entry until #3942, and nobody has listened to any output)
-
 **Languages**: Rust, Python (fixture generator and CI checks)
-
 **Risk Level**: Medium (the stages are new and unreachable from the CLI and server, but the logits forward of every Qwen 3.5 model now shares its layer walk with the hidden-state entry points)
 
 ## Executive Summary
@@ -126,7 +121,7 @@ Upstream without its drafter ran the music stage at 126 tokens/s with the prefil
 
 ### 3.3 Share one stage, not the stage order
 
-**Context:** The issue asked whether a multi-stage driver separates cleanly.
+**Context:** The issue asked whether a generic multi-stage driver can be separated from the ACE-Music rules.
 
 **Rationale:** Sampling one stage until a marker, a stop token or a limit is neutral and lives in `src/musicgen/stage_decode.rs` behind a model trait and a text trait. Which stage follows, what a retry changes and how a score is repaired are ACE-Music rules and stay in `stages/driver.rs`.
 

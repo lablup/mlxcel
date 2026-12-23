@@ -1,7 +1,9 @@
-# PR #2504: Chat과 Responses에서 tool-call 인자를 증분 스트리밍
+# 기술 보고서: PR #2504 - Chat과 Responses에서 tool-call 인자를 증분 스트리밍
 
-**Date**: 2026-10-21
-**Status**: Completed (PR open, 미검증 항목은 5절에 정리)
+**작성일**: 2026-10-21
+**상태**: Completed (PR open, 미검증 항목은 5절에 정리)
+**언어**: Rust
+**위험도**: 낮음
 
 ## 요약
 

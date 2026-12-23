@@ -2,7 +2,6 @@
 
 **Date**: 2026-08-11
 **Author**: mlxcel maintainers
-**Reviewer**: implementation, security, and finalizer review cycle
 **Status**: Completed for an open PR
 **Languages**: Rust, Markdown
 **Risk Level**: Medium
@@ -11,7 +10,7 @@
 
 ## Executive Summary
 
-PR #1099 fixes the Molmo v1 seams behind issue #1087: image-conditioned generation from `molmo-7b` was incoherent on a real COCO cats photo while `molmo2-4b` answered correctly on the same setup. The root cause was not the server path, BOS insertion, or feature scatter. It was two model-family seams in the Molmo v1 decode stack: flat configs that omit `rope_impl` were falling back to a stale local default that selected MLX traditional interleave RoPE instead of the checkpoint's effective LLaMA rotate-half layout, and the image preprocessor was deviating from reference behavior by padding in normalized space and collapsing fractional patch coverage to booleans.
+PR #1099 fixes the Molmo v1 seams behind issue #1087: image-conditioned generation from `molmo-7b` was incoherent on a real COCO cats photo while `molmo2-4b` answered correctly on the same setup. The root cause was two model-family seams in the Molmo v1 decode stack, rather than the server path, BOS insertion, or feature scatter: flat configs that omit `rope_impl` were falling back to a stale local default that selected MLX traditional interleave RoPE instead of the checkpoint's effective LLaMA rotate-half layout, and the image preprocessor was deviating from reference behavior by padding in normalized space and collapsing fractional patch coverage to booleans.
 
 The PR fixes both seams in `src/models/molmo.rs` and `src/vision/processors/molmo.rs`, adds targeted regression coverage, and was validated on the real NVIDIA GB10 CUDA path that originally reproduced the bug. The pre-fix CLI run reproduced the reported garbage output byte-for-byte at `prompt_tokens=749`; the fixed CLI and the normal BatchScheduler-backed server path both returned the same coherent description of two cats sleeping on a red couch under a pink blanket. Two independent review passes reported no further findings, and the finalizer pass judged the PR merge-ready.
 
@@ -39,7 +38,7 @@ Two independent seams were confirmed.
 
 ### 2.1 Omitted `rope_impl` selected the wrong RoPE layout
 
-Molmo v1 flat configs can omit `rope_impl`. The released checkpoint still effectively expects the LLaMA rotate-half layout, but the local dataclass default treated the omission as MLX traditional interleave RoPE. That mismatch corrupts positional rotation before any image-conditioned reasoning happens, so decoding becomes nonsensical even when the prompt, server path, and image features are otherwise correct.
+Molmo v1 flat configs can omit `rope_impl`. The released checkpoint still expects the LLaMA rotate-half layout, but the local dataclass default treated the omission as MLX traditional interleave RoPE. That mismatch corrupts positional rotation before any image-conditioned reasoning happens, so decoding becomes nonsensical even when the prompt, server path, and image features are otherwise correct.
 
 The fix makes omitted Molmo v1 `rope_impl` default to the checkpoint's effective LLaMA layout while preserving explicit `interleave` as the MLX traditional path.
 

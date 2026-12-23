@@ -1,7 +1,8 @@
-# PR #3283: --ctx-checkpoints and --checkpoint-min-step with ring-only state checkpoints for Gemma 3, Gemma 4 and AFMoE
+# Technical Report: PR #3283 - -ctx-checkpoints and --checkpoint-min-step with ring-only state checkpoints for Gemma 3, Gemma 4 and AFMoE
 
 **Date**: 2026-11-23
 **Status**: Draft PR, not merged (closes #3255, part of #3259); verified with unit tests and an end-to-end replay of `gemma-4-12b-it-4bit` on GB10
+**Languages**: Rust, Python, Shell
 **Risk Level**: Medium
 
 ## Executive Summary
@@ -134,7 +135,7 @@ The implementation review found one MEDIUM (lineage, fixed in `6343b7aa`) and on
 - **AFMoE** has hooks and sizing tests but no benchmark with a real checkpoint.
 - **Gemma 3 and the Gemma 4 VL wrapper** have no end-to-end benchmark. Only the Unified 12B text path was replayed.
 - **Parallel CUDA-graph aborts.** Combined runs of the `gemma3` and `gemma4` test filters at full or 4-thread width abort intermittently with `cudaStreamEndCapture ... previous error during capture`, the parallel capture failure the Makefile serializes the CUDA gate for. The same filter set passed once at full width (1,051 passed), every member passes in smaller groups or alone, and a serialized run of the changed areas passed 483 with 0 failures. Remote CI was cancelled for this epic, so no CI run covers the PR.
-- **Open decisions and follow-ups.** Whether to default keep-previous-turn for the sliding-window families; the window-trimmed ring capture that would reopen item 5; a per-branch cap with #3254; a ring at a boundary that never wrapped stores no checkpoint even after that boundary's whole snapshot is superseded (as specified); with `M` larger than a turn the spacing rule leaves one state checkpoint per conversation, so `N` is effectively 1 (as specified).
+- **Open decisions and follow-ups.** Whether to default keep-previous-turn for the sliding-window families; the window-trimmed ring capture that would reopen item 5; a per-branch cap with #3254; a ring at a boundary that never wrapped stores no checkpoint even after that boundary's whole snapshot is superseded (as specified); with `M` larger than a turn the spacing rule leaves one state checkpoint per conversation, so at most 1 state checkpoint is kept regardless of `N` (as specified).
 
 ## 7. Learning Points
 

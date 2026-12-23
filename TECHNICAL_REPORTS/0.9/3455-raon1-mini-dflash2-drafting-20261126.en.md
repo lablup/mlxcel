@@ -1,9 +1,8 @@
-# PR #3455: Raon-1 mini DFlash2 speculative drafting (issue #3436)
+# Technical Report: PR #3455 - Raon-1 mini DFlash2 speculative drafting (issue #3436)
 
 **Date**: 2026-11-26
-
 **Status**: PR open (closes #3436). Validated on an M3 Ultra. 34 files, +3794 / -33.
-
+**Languages**: Rust
 **Risk Level**: Medium (new drafter and target capture; the verify forward of a shipped model changes when a drafter is passed, guarded by the exactness gate)
 
 ## Executive Summary

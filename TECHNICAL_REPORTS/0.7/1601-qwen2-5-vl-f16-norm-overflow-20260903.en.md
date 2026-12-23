@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-03
 **Author**: mlxcel maintainers
-**Reviewer**: implementation review cycle
 **Status**: Completed (localized against a transformers float32 oracle at two image sizes; validated end to end on both local Qwen2.5-VL checkpoints; the full workspace gate runs centrally)
 **Languages**: Rust, Python, Markdown
 **Risk Level**: Medium (changes the numerics of every Qwen2.5-VL and ColQwen2.5 image forward, and the token order of the merged vision tokens at any non-involution grid)
@@ -59,7 +58,7 @@ Running the identical tower with float32 activations (float16 weights, MLX type 
 
 Intra-block taps on blocks 15, 16 and 17 put the first divergence inside `norm1`, not in attention or the MLP. At block 16, `max|diff|` on the norm output was 11.56 against a `max|.|` of 12.10, which is a full-magnitude error on some rows rather than a rounding error on all of them.
 
-Inspecting those rows in the float16 dump: **15 rows of 1024 came out of block 16's `norm1` as exact zeros, and 21 at block 17.** Their sum of squares at the norm's input separates cleanly on the float16 ceiling:
+Inspecting those rows in the float16 dump: **15 rows of 1024 came out of block 16's `norm1` as exact zeros, and 21 at block 17.** Their sum of squares at the norm's input separates directly on the float16 ceiling:
 
 | | `sum(x * x)` over the 1280-wide axis |
 |---|---|

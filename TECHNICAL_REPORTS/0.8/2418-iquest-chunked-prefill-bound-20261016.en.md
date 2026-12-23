@@ -1,8 +1,9 @@
-# PR #2418: Bound iquestloop chunked prefill by measured bf16 noise
+# Technical Report: PR #2418 - Bound iquestloop chunked prefill by measured bf16 noise
 
 **Date**: 2026-10-16
 **Status**: Implemented and verified on CUDA (GB10) with the real 40B checkpoint; the full `make verify-test-cuda` workspace gate and Metal were not run
-**Risk**: Low (test code and doc comments only; no production change)
+**Languages**: Rust
+**Risk Level**: Low (test code and doc comments only; no production change)
 
 ## Summary
 

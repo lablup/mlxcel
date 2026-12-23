@@ -1,8 +1,9 @@
-# 기술 보고서: PR #2596 — VLM 계열 배치 디코드
+# 기술 보고서: PR #2596 - VLM 계열 배치 디코드
 
-**날짜:** 2026-10-25
-
-**관련 이슈:** #2563, #2566, #2567, #2587
+**작성일**: 2026-10-25
+**상태**: 완료
+**언어**: Rust
+**위험도**: 낮음
 
 ## 요약
 
@@ -12,7 +13,7 @@ Sequence-aware VLM text tower 6개가 native grouped decode를 실행한다. 대
 
 ## 문제 정의
 
-이 VLM tower들은 batching에 필요한 sequence state를 가지고 있었지만 serving decode에서는 여전히 per-row forward를 상속했다. 단순히 행을 concatenate하면 올바르지 않다. 각 행의 MRoPE delta가 다를 수 있고, plain text와 multimodal row가 서로 다른 rotary path를 요구하며, cache history 길이도 다르고, scheduler는 grouping 순서가 아니라 원래 요청 순서의 logits를 기대하기 때문이다.
+이 VLM tower들은 batching에 필요한 sequence state를 가지고 있었지만 serving decode에서는 여전히 per-row forward를 상속했다. 행을 그대로 concatenate하면 올바르지 않다. 각 행의 MRoPE delta가 다를 수 있고, plain text와 multimodal row가 서로 다른 rotary path를 요구하며, cache history 길이도 다르고, scheduler는 grouping 순서가 아니라 원래 요청 순서의 logits를 기대하기 때문이다.
 
 계열별 차이도 크다. Hunyuan은 RoPE 뒤에 learned Q/K normalization을 적용하고 position axis 4개를 사용한다. GLM은 설정된 prefix만 회전하며 even/odd 또는 half-split rotary pairing을 보존해야 한다. ERNIE는 interleaved 3D MRoPE와 분리된 text·multimodal expert bank를 사용한다. Compass는 full과 sliding-window attention, layer type별 optional RoPE, 아직 sequence 격리되지 않은 model-global visual/DeepStack state를 함께 사용한다.
 
@@ -38,7 +39,7 @@ Compass DeepStack input은 여전히 model-global state로 저장된다. 이 sta
 
 Tower/configuration 테스트 9개는 tower 6개와 Compass sliding-NoPE, full-layer-MRoPE, global-DeepStack fallback variant를 다룬다. 실제 wrapper fixture 7개는 각 concrete wrapper를 실행한다. 모든 synthetic tower fixture는 유의미한 weight와 서로 다른 길이의 prompt history 3개 이상을 사용하고, plain row, sequence별 서로 다른 delta, mixed group/scatter order, stored-position fallback, exact B=1 dispatch, B=0을 검증한다.
 
-ERNIE expert-bank guard의 focused test 1개가 통과했다. Qwen regression은 공통 helper 테스트 2개, Qwen 3 VL MoE tower 테스트 1개, wrapper 5개 통합 테스트 1개가 통과했다. 최종 classification ledger 9개와 logit-trace example 7개가 통과했고, library test suite는 `--no-run`으로 성공적으로 compile됐다. Format과 diff 검사도 통과했다.
+ERNIE expert-bank guard의 focused test 1개가 통과했다. Qwen regression은 공통 helper 테스트 2개, Qwen 3 VL MoE tower 테스트 1개, wrapper 5개 통합 테스트 1개가 통과했다. 최종 classification ledger 9개와 logit-trace example 7개가 통과했고, library test suite는 `--no-run`으로 compile됐다. Format과 diff 검사도 통과했다.
 
 Workspace crate version, 320개 `MLXCEL_*` 이름의 문서 coverage, environment-documentation 테스트 15개, Llama compatibility manifest와 모든 validator case에 대한 repository source gate가 통과했다. Warnings-denied 전체 workspace·all-target Clippy는 2분 5초에 통과했다. Compass rotary-table 수정을 반영한 최종 architecture, correctness, security, performance 리뷰에는 지적 사항이 없었다.
 

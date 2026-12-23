@@ -2,6 +2,7 @@
 
 **Date**: 2026-11-23
 **Status**: Open (draft PR, written before merge)
+**Languages**: Rust, Python
 **Risk Level**: Low (a new model type on the shared Llama decoder; the only shared-code changes are an optional `attention_factor` field on `RopeScalingSpec` that no other family reads and `yarn_get_mscale` becoming `pub(crate)`)
 
 ## Executive Summary

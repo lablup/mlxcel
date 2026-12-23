@@ -1,11 +1,8 @@
 # Technical Report: PR #1488 - b10621 speculative flag mapping
 
 **Date**: 2026-08-28
-
 **Status**: Completed
-
 **Languages**: Rust
-
 **Risk Level**: Medium
 
 ## Executive Summary

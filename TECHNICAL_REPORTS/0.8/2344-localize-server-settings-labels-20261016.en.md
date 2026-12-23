@@ -1,8 +1,9 @@
-# PR #2344: Localize Server settings sub-row labels
+# Technical Report: PR #2344 - Localize Server settings sub-row labels
 
 **Date**: 2026-10-16
 **Status**: Implemented and verified on CUDA (GB10) with a real checkpoint before merge; values (as opposed to labels) still show wire spellings (see "Not verified and follow-up")
-**Risk**: Low (WebUI copy, a test fixture and Rust test code; no change to the serving path or the `/settings` response)
+**Languages**: Rust, Python, TypeScript
+**Risk Level**: Low (WebUI copy, a test fixture and Rust test code; no change to the serving path or the `/settings` response)
 
 ## Summary
 

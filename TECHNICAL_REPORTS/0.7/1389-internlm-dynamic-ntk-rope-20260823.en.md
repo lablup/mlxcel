@@ -14,7 +14,7 @@
 
 The fix itself is small. What makes this change worth a report is the reference it had to replace, and what verifying that reference turned up.
 
-**The existing parity test was pinning the defect.** `INTERNLM3_REF_OUT` was captured from a reference that applied the same wrong `scale = 2.0`, and `docs/supported-models.md` advertised the family as token-exact against it. The green check was not weak evidence of correctness; it was positive evidence of the bug wearing a passing badge, and it had been that way since the port landed.
+**The existing parity test was pinning the defect.** `INTERNLM3_REF_OUT` was captured from a reference that applied the same wrong `scale = 2.0`, and `docs/supported-models.md` advertised the family as token-exact against it. Rather than confirming correctness, the green check enforced the bug and had done so since the port landed.
 
 **And the obvious way to fix that would have re-set the same trap.** The orchestrator's instruction was to re-pin from the mlx-lm oracle and never from mlxcel's own output. That instruction was wrong: mlx-lm 0.31.3 carries the identical defect, so stock mlx-lm reproduces the old, defective pin exactly, 24 of 24 ids. The reference had to come from somewhere neither implementation could contaminate.
 
@@ -30,7 +30,7 @@ self.rope_scaling.as_ref()
     .unwrap_or(2.0)
 ```
 
-Both an absent block and `rope_type == "dynamic"` fall through to `2.0`. `fast_rope` multiplies every position by `scale` before computing the rotation angle, so the token at absolute position `p` was rotated as if it sat at `2p`. Relative angles between any two tokens were doubled as well, so attention differed from training everywhere, not only in the long-context regime the scheme exists for.
+Both an absent block and `rope_type == "dynamic"` fall through to `2.0`. `fast_rope` multiplies every position by `scale` before computing the rotation angle, so the token at absolute position `p` was rotated as if it sat at `2p`. Relative angles between any two tokens were doubled as well, so attention differed from training at all context lengths, rather than only in the long-context regime the scheme exists for.
 
 `compute_dynamic_ntk_base` was already correct and was moved rather than rewritten.
 
@@ -76,7 +76,7 @@ The doc comment explained the construction well enough to reconstruct. That is s
 
 ### 3.3 internlm2 was wired up rather than deferred
 
-The issue described the helper as one "that internlm2 will reuse", which understated the work: internlm2 was not ignoring a parsed block, it was never parsing one.
+The issue described the helper as one "that internlm2 will reuse", which understated the work: internlm2 never parsed a `rope_scaling` block at all, rather than parsing and ignoring one.
 
 Shipping a helper shaped for a family that still drops its own config was not worth deferring. Everything inside `max_position_embeddings` is bit-identical, and that is confirmed rather than asserted: the position scale was already a correct hardcoded `1.0`, `Dynamic` returns `1.0`, and at `factor = 2.0` the base is exactly `rope_theta` below the clamp, so `models/internlm2-7b-4bit` generates byte-identical output pre and post.
 

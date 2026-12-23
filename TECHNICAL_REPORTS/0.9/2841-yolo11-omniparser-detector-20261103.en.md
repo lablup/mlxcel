@@ -1,7 +1,9 @@
-# PR #2841: YOLO11 detector for OmniParser v2 icon detection
+# Technical Report: PR #2841 - YOLO11 detector for OmniParser v2 icon detection
 
 **Date**: 2026-11-03
 **Status**: Completed (merged; closes #2413)
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

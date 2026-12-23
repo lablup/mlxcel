@@ -28,7 +28,7 @@ The resolver's precedence has three accepted forms and one error arm:
 3. a bare single segment, expanded to `<$MLXCEL_DEFAULT_ORG>/<segment>` (default `mlx-community`);
 4. otherwise `not_a_model_error`.
 
-Form 3 is first-class: the module docs describe it, and `README.md` puts it in the quick start as `mlxcel run Qwen3.5-0.8B-4bit` with the note "Bare name resolves to mlx-community/<name>". The error named only forms 1 and 2.
+Form 3 is a supported input form: the module docs describe it, and `README.md` puts it in the quick start as `mlxcel run Qwen3.5-0.8B-4bit` with the note "Bare name resolves to mlx-community/<name>". The error named only forms 1 and 2.
 
 ### 1.2 Existing Issues
 

@@ -1,11 +1,8 @@
 # 기술 보고서: PR #2225 - 엔진 위의 `mlxcel generate`, CxxGenerator 제거
 
 **작성일**: 2026-10-08
-
 **상태**: GB10에서 구현하고 검증했으며 머지 대기 중이다.
-
 **언어**: Rust, Markdown(ADR, 문서, CHANGELOG), shell
-
 **위험도**: 높음. CLI의 모든 decode(`generate`, `--profile`, `--prompt-lookup`, inference session, decode 벤치마크)가 새 클라이언트로 옮겨 가고, decode 루프 네 개를 담은 3,000줄짜리 `CxxGenerator`가 사라진다. 확인한 체크포인트에서 greedy 출력은 그대로이고, 여섯 모델 계열에서 pipelined 실행과 동기 실행 결과가 같으며, 패리티 arm도 모두 일치한다. 다만 처리량은 epic 마지막에야 측정한다.
 
 ## 요약

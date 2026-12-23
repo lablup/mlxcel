@@ -2,7 +2,6 @@
 
 **Date**: 2026-10-06
 **Author**: mlxcel maintainers
-**Reviewer**: implementation review cycle
 **Status**: Completed (graph and greedy-output gates validated on CUDA; Metal throughput not measured)
 **Languages**: Rust, C++ (one bridge function)
 **Risk Level**: Low (graph-shape change in a shared helper; the kernels receive identical index values)

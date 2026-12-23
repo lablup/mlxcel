@@ -1,7 +1,9 @@
-# PR #3279: Apply YaRN RoPE in DeepSeek V3.2 attention and indexer
+# Technical Report: PR #3279 - Apply YaRN RoPE in DeepSeek V3.2 attention and indexer
 
 **Date**: 2026-11-23
 **Status**: PR open (closes #3178). Unit tests run on ROCm gfx1151 only. The long-context perplexity re-run on DeepSeek-V3.2-4bit is pending on an M3 Ultra and has not been done.
+**Languages**: Rust, Python
+**Risk Level**: Low
 
 ## Executive Summary
 

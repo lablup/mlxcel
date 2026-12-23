@@ -1,4 +1,4 @@
-# Technical Report: PR #2015, Add ErrorResponse::internal_server_error
+# Technical Report: PR #2015 - Add ErrorResponse::internal_server_error
 
 **Date**: 2026-09-28
 **Status**: Completed

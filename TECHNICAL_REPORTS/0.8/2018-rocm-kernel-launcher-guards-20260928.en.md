@@ -1,12 +1,9 @@
-# Technical Report: PR #2018, guard the four remaining custom-kernel launchers on ROCm
+# Technical Report: PR #2018 - guard the four remaining custom-kernel launchers on ROCm
 
 **Date**: 2026-09-28
-
 **Status**: Implemented and validated on the gfx1151 host; pending merge. Metal and CUDA were not exercised, since neither is available here; the argument that they are unaffected is by reachability and is stated below rather than measured.
-
 **Languages**: C++ (HIP/CUDA/Metal dispatch), Rust (cxx bridge and callers)
-
-**Risk level**: Medium. The diff reaches seven production model files, though every new code path is unreachable on Metal and CUDA.
+**Risk Level**: Medium. The diff reaches seven production model files, though every new code path is unreachable on Metal and CUDA.
 
 ## Executive summary
 

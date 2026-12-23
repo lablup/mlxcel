@@ -1,7 +1,6 @@
-# PR #3905: Chunk MTP drafter prefill for Mellum and Nemotron-H, gate speculative_bench on Mellum's decline
+# Technical Report: PR #3905 - Chunk MTP drafter prefill for Mellum and Nemotron-H, gate speculative_bench on Mellum's decline
 
 **Date**: 2026-12-13
-**Reviewer**: -
 **Status**: Needs Follow-up (open draft at the time of writing; closes #3900)
 **Languages**: Rust
 **Risk Level**: Low (drafter prefill only; neither verify path is touched)

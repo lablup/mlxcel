@@ -1,11 +1,8 @@
 # Technical Report: PR #2237 - Strided Copies Past 2^32 Elements on ROCm
 
 **Date**: 2026-10-08
-
 **Status**: Implemented and verified on the gfx1151 host (ROCm/HIP); code head `e5f4419c` on main `2aa5211f`, PR open, pending merge. Closes #2184.
-
 **Languages**: C++/HIP (ROCm overlay `copy/*.hip`, `copy/copy.hpp`), Rust (new `tests/rocm_strided_copy_grid.rs`), Markdown (`patches-rocm/LOCAL_FIXES.md`)
-
 **Risk Level**: Low. Below 65535 blocks of 256 threads (16.7M elements) each copy kernel instantiation is the old one-thread-per-element body, and a 4M-element transpose measured within noise of main. The behaviour change is for copies past that cap, which loop, and for dynamic copies, whose launch now covers the copied region instead of the whole destination. `copy_contiguous` changes its index width above `INT32_MAX`. The four general copy kernels now have twice the instantiations. Metal and CUDA code paths are untouched.
 
 ## Executive Summary

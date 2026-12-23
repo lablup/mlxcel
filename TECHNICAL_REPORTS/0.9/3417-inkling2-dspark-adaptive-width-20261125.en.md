@@ -1,4 +1,9 @@
-# PR #3417: Acceptance-aware DSpark verify width for Inkling 2
+# Technical Report: PR #3417 - Acceptance-aware DSpark verify width for Inkling 2
+
+**Date**: 2026-11-25
+**Status**: Completed
+**Languages**: Rust
+**Risk Level**: Low
 
 Issue #3410, follow-up to #3280 / PR #3405.
 

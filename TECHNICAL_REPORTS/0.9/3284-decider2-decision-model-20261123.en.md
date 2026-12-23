@@ -1,4 +1,4 @@
-# PR #3284: Add Decider-2b (decider2) decision model
+# Technical Report: PR #3284 - Add Decider-2b (decider2) decision model
 
 **Date**: 2026-11-23
 **Status**: PR open (draft, closes #2359; part of #2375). Unit, loader, real-checkpoint parity and request-limit tests pass; end-to-end checked on `models/decider-2b`
@@ -123,7 +123,7 @@ Request flow: `predict` renders the state and questions, `plan_rows` expands iso
 
 ### 5.1 Classification by restricted head
 
-A causal LM can serve as a calibrated classifier without generation: put the options behind single-token labels, end the prompt at an open slot (`"\nAnswer: ("`), and softmax only the label logits at that position with a fitted temperature. With tied embeddings the restricted head is a gather of embedding rows, computed once at load.
+A causal LM can operate as a calibrated classifier without generation: put the options behind single-token labels, end the prompt at an open slot (`"\nAnswer: ("`), and softmax only the label logits at that position with a fitted temperature. With tied embeddings the restricted head is a gather of embedding rows, computed once at load.
 
 ### 5.2 Tokenizer boundaries decide parity
 

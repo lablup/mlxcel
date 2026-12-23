@@ -1,10 +1,9 @@
-# 기술 보고서: PR #1864 — 공유 WebUI 클라이언트와 상태 관리 경계
+# 기술 보고서: PR #1864 - 공유 WebUI 클라이언트와 상태 관리 경계
 
-**날짜**: 2026-09-12
-**갱신**: 2026-09-13 — 웨이브 2 통합 검증
+**작성일**: 2026-09-12
 **상태**: 머지 전 구현 리뷰 완료, 후속 애플리케이션 통합은 남아 있음
 **언어**: TypeScript, TSX, Rust, Python, JSON 호환 YAML
-**위험 수준**: 중간
+**위험도**: 중간
 **관련 항목**: [PR #1864](https://github.com/lablup/mlxcel/pull/1864), [이슈 #1842](https://github.com/lablup/mlxcel/issues/1842), [에픽 #1834](https://github.com/lablup/mlxcel/issues/1834)
 
 ## 요약

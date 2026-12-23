@@ -1,7 +1,9 @@
-# PR #3540: Make the NVRTC JIT need only redistributable CUDA headers
+# Technical Report: PR #3540 - Make the NVRTC JIT need only redistributable CUDA headers
 
 **Date**: 2026-11-29
 **Status**: Merged as `15e63955f` (closes #3538; part of epic #3488). 24 files, +2055 / -59. Validated on GB10 with NVRTC 13.0 on Linux aarch64; other NVRTC versions, a run with only the allow-listed headers present, and some kernels' device output were not validated
+**Languages**: C++, Python, Shell, YAML
+**Risk Level**: Low
 
 ## Executive Summary
 

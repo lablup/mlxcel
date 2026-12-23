@@ -1,8 +1,9 @@
-# Technical report: PR #1892 — Scoped WebUI settings
+# Technical Report: PR #1892 - Scoped WebUI settings
 
-**Date:** 2026-09-15
-
-**Status:** Implementation reviewed; CPU/model-free and automated browser gates passed. Root-owned isolated actual Settings acceptance passed. The maintainer explicitly deferred GPU recovery root-cause investigation; its unknown cause is not treated as a WebUI merge blocker, and no unexecuted feature assertion is marked passed.
+**Date**: 2026-09-15
+**Status**: Implementation reviewed; CPU/model-free and automated browser gates passed. Root-owned isolated actual Settings acceptance passed. The maintainer explicitly deferred GPU recovery root-cause investigation; its unknown cause is not treated as a WebUI merge blocker, and no unexecuted feature assertion is marked passed.
+**Languages**: TypeScript
+**Risk Level**: Low
 
 **Source checkpoint:** `8308a79fcc18e273cd2153f7fc6d01dc581e13f7` (cfg-only repair after the separately identified `153d3c73` gates).
 
@@ -60,7 +61,7 @@ The isolated production run passed at `8308a79fcc18e273cd2153f7fc6d01dc581e13f7`
 | Granite 4.0 H Tiny 4-bit | Profile context 1024, parallel 1, KV fp16 | `n_ctx=1024`, slots 1, fp16 | Nonempty greeting and assistance response |
 | CLI precedence, Llama | CLI 2048/1/fp16 versus conflicting profile 1024/2/int8 | 2048/1/fp16; all three fields present in `overridden_by_cli` | `Hello.` |
 
-A mixed live PATCH accepted `default_temperature=0.25`, rejected `ctx_size=4096`, and returned/refetched consistent current values without hot geometry changes. Explicit unload observed worker exit before reload. Both temporary servers exited gracefully with code zero; neither required force termination.
+A mixed live PATCH accepted `default_temperature=0.25`, rejected `ctx_size=4096`, and returned/refetched consistent current values without hot geometry changes. Explicit unload observed worker exit before reload. Both temporary servers exited with code zero; neither required force termination.
 
 Actual ready-Llama browser checks passed at 1440/light and 390/dark under the production CSP: zero axe violations, actual props/live controls, browser-only profile save without server mutation, verified live PATCH, Escape/focus behavior, no viewport overflow and no secret persistence. These are additional production checks, distinct from the earlier fixture-backed 21/22-case suites.
 

@@ -1,20 +1,20 @@
 # 기술 보고서: PR #1381 - OpenXLA 경고 백로그 정리 후 CI에서 모든 경고 거부
 
-**날짜**: 2026-08-22
+**작성일**: 2026-08-22
 **작성자**: Jeongkyu Shin
 **상태**: 완료
-**언어/기술**: Rust, YAML (GitHub Actions)
+**언어**: Rust, YAML (GitHub Actions)
 **위험도**: 낮음 (린트와 가시성 변경, 런타임 동작 변화 없음)
 
 ---
 
 ## 요약
 
-`xla-compile` CI job은 모든 경고가 아니라 `unused_imports` 하나만 거부하고 있었다. 의도적인 선택이었다. OpenXLA 기능 조합에 dead-code와 clippy 백로그가 쌓여 있었고, 착륙하는 날부터 빨간 job은 우회당한 뒤 무시되기 때문이다.
+`xla-compile` CI job은 모든 경고가 아니라 `unused_imports` 하나만 거부하고 있었다. 의도적인 선택이었다. OpenXLA 기능 조합에 dead-code와 clippy 백로그가 쌓여 있었고, 착륙하는 날부터 실패하는 job은 우회당한 뒤 무시되기 때문이다.
 
-이 PR은 백로그를 정리하고 게이트를 `RUSTFLAGS: "-D warnings"`로 확대한다. 두 크레이트에 걸친 14건을 처리했다. 하나는 삭제, 나머지는 cfg 게이트와 무엇이 그 항목을 살려두는지 이름을 적은 범위 한정 `#[allow]`, 그리고 기계적 수정 세 건이다. 14건 중 4건은 이슈 목록에 아예 없었다. 시작 전에 백로그를 다시 측정했기 때문에 찾았고, 이슈 목록은 작성 시점 이후 실제와 어긋나 있었다.
+이 PR은 백로그를 정리하고 게이트를 `RUSTFLAGS: "-D warnings"`로 확대한다. 두 크레이트에 걸친 14건을 처리했다. 하나는 삭제했고, 나머지는 cfg 게이트, 무엇이 그 항목을 살려두는지 이름을 적은 범위 한정 `#[allow]`, 그리고 기계적 수정 세 건으로 처리했다. 14건 중 4건은 이슈 목록에 아예 없었다. 시작 전에 백로그를 다시 측정했기 때문에 찾았고, 이슈 목록은 작성 시점 이후 실제와 어긋나 있었다.
 
-검증은 확대된 게이트가 확대를 수행하는 바로 그 PR에서 초록으로 도는 것으로 이루어졌다. `OpenXLA feature compile`이 새 플래그 아래 7분 44초짜리 실제 재빌드를 수행하고 통과했다.
+검증은 확대된 게이트가 확대를 수행하는 바로 그 PR에서 통과하는 것으로 이루어졌다. `OpenXLA feature compile`이 새 플래그 아래 7분 44초짜리 실제 재빌드를 수행하고 통과했다.
 
 ## 1. 문제 정의
 
@@ -36,15 +36,15 @@ PR #1282가 `RUSTFLAGS: "-D unused_imports"`로 `xla-compile`을 추가했다. �
 
 | 파일 | 처리 |
 |---|---|
-| `mlxcel-xla/src/aux.rs` | `Float16`, `Uint32`: `cfg_attr(not(micro-oracle), allow(dead_code))` |
-| `mlxcel-xla/src/aux_manifest.rs` | collapsible `if`를 edition 2024 let chain으로 재작성 |
-| `mlxcel-xla/src/iree.rs` | `decode_ragged_logits`를 `diagnostics`로 cfg 게이트, `decode_ragged_mrope_logits` 삭제, 떨어져 나간 doc 주석 원위치 |
-| `mlxcel-xla/src/phi4_audio.rs` | 범위 한정 `allow(clippy::too_many_arguments)` |
-| `src/loading/vlm.rs`, `src/models/sanitize.rs` | `cfg_attr(not(surgery), allow(clippy::needless_match))` |
-| `src/server/batch/xla_audio_preprocess.rs` | `cfg_attr(not(test), allow(dead_code))` 일곱 건, 각각 호출자 명시 |
-| `src/server/batch/xla_worker_admission.rs` | 사유를 적은 `allow(clippy::while_let_loop)` |
-| `src/server/media.rs` | cfg_attr 조건을 `any(not(xla-iree), not(test))`로 확장 |
-| `.github/workflows/ci.yml` | `RUSTFLAGS`를 `-D warnings`로, 정책 주석 교체, 커버리지 공백 두 건 기록 |
+| `mlxcel-xla/src/aux.rs` | `Float16`, `Uint32`에 `cfg_attr(not(micro-oracle), allow(dead_code))`를 적용했다 |
+| `mlxcel-xla/src/aux_manifest.rs` | collapsible `if`를 edition 2024 let chain으로 재작성했다 |
+| `mlxcel-xla/src/iree.rs` | `decode_ragged_logits`를 `diagnostics`로 cfg 게이트하고, `decode_ragged_mrope_logits`를 삭제했으며, 떨어져 나간 doc 주석을 원위치했다 |
+| `mlxcel-xla/src/phi4_audio.rs` | 범위 한정 `allow(clippy::too_many_arguments)`를 추가했다 |
+| `src/loading/vlm.rs`, `src/models/sanitize.rs` | `cfg_attr(not(surgery), allow(clippy::needless_match))`를 적용했다 |
+| `src/server/batch/xla_audio_preprocess.rs` | `cfg_attr(not(test), allow(dead_code))` 일곱 건을 추가하고 각각 호출자를 명시했다 |
+| `src/server/batch/xla_worker_admission.rs` | 사유를 적은 `allow(clippy::while_let_loop)`를 추가했다 |
+| `src/server/media.rs` | cfg_attr 조건을 `any(not(xla-iree), not(test))`로 확장했다 |
+| `.github/workflows/ci.yml` | `RUSTFLAGS`를 `-D warnings`로 바꾸고 정책 주석을 교체했으며 커버리지 공백 두 건을 기록했다 |
 
 ## 3. 기술적 선택과 그 이유
 
@@ -74,7 +74,7 @@ let resolved_transform = match transform {
 };
 ```
 
-`--no-default-features`에서는 `surgery` 팔이 컴파일에서 빠지고 `None` 팔이 `None`으로 무너지며, clippy는 정확하게 이 match를 무의미하다고 보고하면서 "`transform`으로 바꿔라"라고 제안한다. 그 제안을 받아들이면 `default = ["surgery"]`인 기본 빌드에서 active pipeline 해석이 사라진다.
+`--no-default-features`에서는 `surgery` 분기가 컴파일에서 빠지고 `None` 분기가 `None`으로 축소되며, clippy는 이 match를 무의미하다고 보고하면서 "`transform`으로 바꿔라"라고 제안한다. 그 제안을 받아들이면 `default = ["surgery"]`인 기본 빌드에서 active pipeline 해석이 사라진다.
 
 해법은 `let` 문에 붙인 `#[cfg_attr(not(feature = "surgery"), allow(clippy::needless_match))]`다. 무너진 형태를 보는 빌드에서만 정확히 침묵시키고, 기본 빌드에서는 계속 린트한다. 동작을 바꾸는 수정은 틀린 수정이라는 이슈의 규칙이 구체화된 사례다.
 
@@ -113,11 +113,11 @@ let resolved_transform = match transform {
 | `cargo clippy -p mlxcel-xla --lib --features iree,micro-oracle --all-targets -- -D warnings` | exit 0 |
 | 이 PR의 `OpenXLA feature compile` | 성공, 새 플래그 아래 7분 44초 실제 재빌드 |
 
-`cargo check` 두 줄은 clippy 줄과 중복이 아니다. `cargo clippy -- -D warnings`는 플래그를 primary 패키지에만 적용하지만 `RUSTFLAGS`는 path로 빌드되는 모든 유닛에 도달한다. 따라서 `mlxcel-core`나 `mlxcel-surgery`의 경고는 어떤 clippy 실행에도 나타나지 않은 채 job을 빨갛게 만들 수 있다. 인수 조건만 검증했다면 job이 초록이 되는지는 알 수 없었다.
+`cargo check` 두 줄은 clippy 줄과 중복이 아니다. `cargo clippy -- -D warnings`는 플래그를 primary 패키지에만 적용하지만 `RUSTFLAGS`는 path로 빌드되는 모든 유닛에 도달한다. 따라서 `mlxcel-core`나 `mlxcel-surgery`의 경고는 어떤 clippy 실행에도 나타나지 않은 채 job을 실패시킬 수 있다. 인수 조건만 검증했다면 job이 통과하는지는 알 수 없었다.
 
 ### 5.2 게이트가 정확히 무엇을 덮는가
 
-`RUSTFLAGS`는 `mlxcel-core`, `mlxcel-surgery`, `mlxcel-xla`와 빌드 스크립트에 도달한다. 그래서 `mlxcel-core`의 CUDA 전용 경고가 OpenXLA 이름을 단 job을 빨갛게 만든다. 레지스트리와 git 의존성은 그럴 수 없다. cargo가 `--cap-lints allow`로 컴파일하기 때문이다. `rust-toolchain.toml`은 `stable`을 따라가지 않고 `1.97.1`을 정확히 고정하므로, 새 rustc 릴리스가 혼자서 job을 빨갛게 만들 수 없다. 비용은 의도적으로 핀 상향 시점으로 옮겨진다.
+`RUSTFLAGS`는 `mlxcel-core`, `mlxcel-surgery`, `mlxcel-xla`와 빌드 스크립트에 도달한다. 그래서 `mlxcel-core`의 CUDA 전용 경고가 OpenXLA 이름을 단 job을 실패시킨다. 레지스트리와 git 의존성은 그럴 수 없다. cargo가 `--cap-lints allow`로 컴파일하기 때문이다. `rust-toolchain.toml`은 `stable`을 따라가지 않고 `1.97.1`을 정확히 고정하므로, 새 rustc 릴리스가 혼자서 job을 실패시킬 수 없다. 비용은 의도적으로 핀 상향 시점으로 옮겨진다.
 
 `default-members`가 없으므로 여기서 `cargo check`는 `-p mlxcel`로 해석되고 `--all-targets`는 그 패키지 안에서만 전개된다. 따라서 `mlxcel-xla`의 `#[cfg(test)]` 모듈 23개는 어떤 job도 게이트하지 않는다. 이 PR의 테스트 계획은 `-p mlxcel-xla --all-targets`를 수동으로 돌렸지만 CI는 돌리지 않는다.
 
@@ -127,10 +127,10 @@ let resolved_transform = match transform {
 
 ## 6. 학습 포인트
 
-1. **작성 시점에 측정된 백로그는 명세가 아니라 스냅숏이다.** 그것으로 작업하기 전에 다시 측정할 것. 여기서는 40퍼센트가 어긋나 있었고, 어긋난 항목 중 하나가 동작 회귀를 일으켰을 함정이었다.
-2. **인수 조건을 검증하는 것과 산출물을 검증하는 것은 다르다.** 조건은 clippy를 지목했지만 job은 `RUSTFLAGS`와 함께 `cargo check`를 돌리고, 영향 범위가 더 넓다. 산출물이 실제로 실행할 것을 실행할 것.
+1. **작성 시점에 측정된 백로그는 명세가 아니라 스냅숏이다.** 그것으로 작업하기 전에 다시 측정해야 한다. 여기서는 40퍼센트가 어긋나 있었고, 어긋난 항목 중 하나가 동작 회귀를 일으켰을 함정이었다.
+2. **인수 조건을 검증하는 것과 산출물을 검증하는 것은 다르다.** 조건은 clippy를 지목했지만 job은 `RUSTFLAGS`와 함께 `cargo check`를 돌리고, 영향 범위가 더 넓다. 산출물이 실제로 실행할 것을 실행해야 한다.
 3. **`#[allow]`는 린트를 억제할 뿐 심볼을 살아 있게 표시하지 않는다.** 접근자를 allow해도 그것이 읽는 필드는 따로 경고한다.
-4. **억제에는 만료 조건을 걸 것.** `not(test)`는 테스트 빌드에서 린트를 살려두므로, 근거가 사라진 억제는 근거보다 오래 살아남는 대신 다시 빨개진다.
+4. **억제에는 만료 조건을 걸어야 한다.** `not(test)`는 테스트 빌드에서 린트를 살려두므로, 근거가 사라진 억제는 근거보다 오래 살아남는 대신 다시 경고를 낸다.
 5. **clippy 제안은 clippy가 실행된 그 구성에 대한 제안이다.** `cfg`로 갈라진 코드에서는, 제안을 적용하면 clippy가 본 적 없는 구성에만 존재하는 동작을 지울 수 있다.
 
 ## 7. 후속 작업
@@ -138,7 +138,7 @@ let resolved_transform = match transform {
 - **`mlxcel-xla`의 테스트 모듈은 어떤 CI job도 게이트하지 않는다.** 워크플로 제외 목록에 기록했다. 닫으려면 패키지를 명시적으로 선택하거나 `default-members`를 추가해야 한다.
 - **이 기능 조합들 아래 clippy 전용 린트는 여전히 게이트되지 않으므로** 백로그의 그 절반은 다시 자랄 수 있다. 닫으려면 이 job에서 clippy를 돌려야 한다.
 - **`media_tests.rs`는 `validate_xla_raw_counts_with_audio`에 `supports_audio = false` 래퍼로만 도달하므로** `true` 분기에 직접적인 단위 테스트가 없고, 그 플래그의 부호가 보안상 의미 있는 비트다.
-- **`iree.rs:2296-2305`의 기존 doc 주석 이탈.** 이 PR이 `:1819`에서 고친 것과 같은 결함으로, intra-doc 링크 두 개가 깨져 있다. 이 브랜치 이전부터 있었고 빈 줄이 없어 경고를 내지 않는다.
+- **`iree.rs:2296-2305`의 기존 doc 주석 이탈이 남아 있다.** 이 PR이 `:1819`에서 고친 것과 같은 결함으로, intra-doc 링크 두 개가 깨져 있다. 이 브랜치 이전부터 있었고 빈 줄이 없어 경고를 내지 않는다.
 
 ## 참고
 

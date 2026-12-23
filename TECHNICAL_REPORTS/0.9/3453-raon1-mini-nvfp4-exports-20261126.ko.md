@@ -1,9 +1,8 @@
-# PR #3453: Raon-1 mini MLX 및 ModelOpt NVFP4 export 로딩 (이슈 #3437)
+# 기술 보고서: PR #3453 - Raon-1 mini MLX 및 ModelOpt NVFP4 export 로딩 (이슈 #3437)
 
 **작성일**: 2026-11-26
-
 **상태**: PR 열림(#3437을 닫음). M3 Ultra에서 검증. 17개 파일, +1618 / -100.
-
+**언어**: Rust, Python
 **위험도**: 중간(공용 ModelOpt NVFP4 감지기 확장, 신뢰할 수 없는 양자화 plane의 로드 시 검증 추가)
 
 ## 요약

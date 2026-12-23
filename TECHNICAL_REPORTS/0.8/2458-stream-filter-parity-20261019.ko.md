@@ -1,7 +1,9 @@
-# PR #2458: 스트리밍 tool-call과 marker 정리를 비스트리밍 출력과 일치시킴
+# 기술 보고서: PR #2458 - 스트리밍 tool-call과 marker 정리를 비스트리밍 출력과 일치시킴
 
 **작성일**: 2026-10-19
 **상태**: `mlxcel-server`에서 gpt-oss-20b, Aya Vision, GLM-4.1V-Thinking, Kimi-VL로 CUDA (GB10) 구현 및 검증 완료, PR 열림
+**언어**: Rust
+**위험도**: 낮음
 
 ## 요약
 

@@ -1,11 +1,8 @@
 # Technical Report: PR #2053 - Make the ROCm `slice_update_op_kernel` Grid-Stride
 
 **Date**: 2026-09-30
-
 **Status**: Implemented and validated on the gfx1151 host; pending merge.
-
 **Languages**: HIP C++ (ROCm overlay kernel), C++ and Rust (cxx bridge), Rust (integration test), Markdown
-
 **Risk Level**: Low (one kernel in the ROCm-only overlay, rewritten as a loop around its unchanged body; one test-only bridge function that calls upstream MLX functions present on every backend; no model path reaches the reduce kernel today)
 
 ## Executive Summary

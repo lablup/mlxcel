@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-10
 **Author**: mlxcel maintainers
-**Reviewer**: implementation and security review cycle
 **Status**: Pre-merge (25 family tests plus the shared-module suites, clippy and fmt clean; two layer-truncated local copies load, prefill, decode and trace finite logits on an M5 Max; the full 93-layer model is not reachable on any hardware this project has, and the tokenizer is #1338)
 **Languages**: Rust, Markdown
 **Risk Level**: Medium (a new family, plus three edits inside code other families share: the gated-delta gate, `SwitchGLU`'s activation, and `kimi_linear`'s `kv_b_proj` decomposition, which this PR lifts out of that module and puts a guard in front of)
