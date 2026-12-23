@@ -5049,6 +5049,17 @@ pub fn causal_attention(
     if q_len == 1 && !needs_window_mask && use_single_query_maskless_path() {
         return layers::attention(q, k, v, scale, None, softcap, window_size);
     }
+    // A verify block that must reproduce the decode steps (#4324) takes the
+    // path above once per row.
+    if q_len > 1
+        && !needs_window_mask
+        && use_single_query_maskless_path()
+        && let Some(out) = row_invariant::attention_rows(q, k, v, |q, k, v| {
+            layers::attention(q, k, v, scale, None, softcap, window_size)
+        })
+    {
+        return out;
+    }
 
     if softcap > 0.0 || window_size > 0 {
         // A multi-token prefill that exceeds the window must NOT slice K/V to

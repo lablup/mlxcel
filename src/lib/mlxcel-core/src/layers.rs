@@ -492,7 +492,8 @@ impl QuantizedEmbedding {
 
     /// Use embedding as linear projection (for tied embeddings/lm_head)
     pub fn as_linear(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
-        let y = unsafe {
+        // A verify block may need its rows on the decode step's kernel (#4324).
+        let y = crate::row_invariant::quantized_rows(x, |x| unsafe {
             ffi::quantized_linear_forward(
                 x,
                 &self.weight,
@@ -503,7 +504,7 @@ impl QuantizedEmbedding {
                 self.bits,
                 &self.mode,
             )
-        };
+        });
         match &self.runtime_loras {
             Some(terms) => terms.apply_head(x, y),
             None => y,
@@ -3668,7 +3669,13 @@ impl UnifiedLinear {
 
     /// Forward pass
     pub fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
-        let y = self.forward_inner(x);
+        // A verify block may need its rows on the decode step's kernel (#4324).
+        let y = match self {
+            Self::Quantized { .. } | Self::HadamardQuantized { .. } => {
+                crate::row_invariant::quantized_rows(x, |x| self.forward_inner(x))
+            }
+            Self::Regular(_) => self.forward_inner(x),
+        };
         // Unfused LoRA terms on a quantized base (issue #1439). The Regular
         // variant applies its own terms inside `Linear::forward`, so only
         // the quantized arm adds them here. With every scale at zero the

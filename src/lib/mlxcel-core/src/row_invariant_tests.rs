@@ -375,3 +375,83 @@ fn quantized_takes_empty_and_strided_inputs() {
         );
     }
 }
+
+/// Issue #4324. The kernels are CUDA's, but the split itself is plain slicing
+/// and holds on every backend: outside the scope nothing changes, inside it
+/// no chunk is wider than the rows `qmv` takes and the rows keep their order.
+#[test]
+fn quantized_rows_splits_only_inside_a_decode_rows_scope() {
+    let x = crate::reshape(&array(16, 8, 9, FLOAT32), &[1, 16, 8]);
+    let widths = std::cell::RefCell::new(Vec::new());
+    let f = |x: &MlxArray| {
+        widths.borrow_mut().push(crate::array_shape(x)[1]);
+        crate::copy(x)
+    };
+    quantized_rows(&x, f);
+    assert_eq!(widths.take(), [16], "no scope: one product");
+
+    let scope = DecodeRowsScope::open();
+    let y = quantized_rows(&x, f);
+    assert_eq!(widths.take(), [7, 7, 2]);
+    assert_eq!(bytes(&y), bytes(&x));
+    quantized_rows(&crate::utils::slice_axis(&x, 1, 0, 7), f);
+    assert_eq!(widths.take(), [7], "7 rows already run on qmv");
+    // Two sequences are not a verify block.
+    quantized_rows(&crate::reshape(&x, &[2, 8, 8]), f);
+    assert_eq!(widths.take(), [8]);
+    drop(scope);
+    quantized_rows(&x, f);
+    assert_eq!(widths.take(), [16], "the scope restores the previous state");
+}
+
+/// Row r of a block attends over exactly the keys its decode step has: the
+/// cached ones and the block's own up to r.
+#[test]
+fn attention_rows_gives_each_row_the_keys_of_its_decode_step() {
+    let (rows, keys) = (4, 11);
+    let q = crate::reshape(&array(rows, 8, 3, FLOAT32), &[1, 1, rows, 8]);
+    let k = crate::reshape(&array(keys, 8, 4, FLOAT32), &[1, 1, keys, 8]);
+    let v = crate::reshape(&array(keys, 8, 5, FLOAT32), &[1, 1, keys, 8]);
+    let one_row = |q: &MlxArray, k: &MlxArray, v: &MlxArray| {
+        crate::layers::attention(q, k, v, 0.35, None, 0.0, 0)
+    };
+    assert!(attention_rows(&q, &k, &v, one_row).is_none(), "no scope");
+
+    let _scope = DecodeRowsScope::open();
+    let seen = std::cell::RefCell::new(Vec::new());
+    let block = attention_rows(&q, &k, &v, |q, k, v| {
+        let shapes = (crate::array_shape(q), crate::array_shape(v));
+        seen.borrow_mut().push((shapes.0[2], shapes.1[2]));
+        one_row(q, k, v)
+    })
+    .expect("a block of one sequence");
+    assert_eq!(seen.take(), [(1, 8), (1, 9), (1, 10), (1, 11)]);
+    assert_eq!(crate::array_shape(&block), [1, 1, rows, 8]);
+
+    // The public entry takes the same route, and the values are causal
+    // attention's.
+    let entry = crate::causal_attention(&q, &k, &v, 0.35, 0.0, 0);
+    assert_eq!(bytes(&entry), bytes(&block));
+    drop(_scope);
+    let whole = array_to_vec_f32(&crate::causal_attention(&q, &k, &v, 0.35, 0.0, 0));
+    for (got, want) in array_to_vec_f32(&block).iter().zip(&whole) {
+        assert!((got - want).abs() < 1e-4, "{got} vs {want}");
+    }
+}
+
+#[test]
+fn the_decode_rows_switch_reads_the_variable_as_mlx_does() {
+    for on in ["1", "2", " 1 ", "+1", "-1", "1x"] {
+        assert!(deterministic_from(Some(on)), "{on:?}");
+    }
+    for off in [
+        None,
+        Some(""),
+        Some("0"),
+        Some("00"),
+        Some("true"),
+        Some("x1"),
+    ] {
+        assert!(!deterministic_from(off), "{off:?}");
+    }
+}
