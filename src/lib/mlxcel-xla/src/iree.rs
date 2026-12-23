@@ -2219,17 +2219,7 @@ fn resolve_molmo2_weight_sources(
     model_dir: &Path,
     names: &[String],
 ) -> Result<Vec<PathBuf>, String> {
-    let mut shards = std::fs::read_dir(model_dir)
-        .map_err(|error| format!("read {}: {error}", model_dir.display()))?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.ends_with(".safetensors"))
-        })
-        .collect::<Vec<_>>();
-    shards.sort();
+    let shards = required_shard_files(model_dir)?;
     let mut resolved = vec![None::<PathBuf>; names.len()];
     for shard in shards {
         let file =

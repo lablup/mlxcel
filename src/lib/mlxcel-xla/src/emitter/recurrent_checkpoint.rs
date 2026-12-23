@@ -35,7 +35,8 @@ const MAX_HEADER_BYTES: u64 = 100 * 1024 * 1024;
 /// not know (and so cannot size).
 fn dtype_bits(dtype: &str) -> Option<u64> {
     Some(match dtype {
-        "BOOL" | "U8" | "I8" | "F8_E5M2" | "F8_E4M3" | "F8_E8M0" => 8,
+        "BOOL" | "U8" | "I8" | "F8_E5M2" | "F8_E4M3" | "F8_E8M0" | "F8_E5M2FNUZ"
+        | "F8_E4M3FNUZ" => 8,
         "F4" => 4,
         "F6_E2M3" | "F6_E3M2" => 6,
         "U16" | "I16" | "F16" | "BF16" => 16,

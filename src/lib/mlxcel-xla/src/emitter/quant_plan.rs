@@ -357,8 +357,9 @@ pub(crate) fn resolve_header_tensor(
 /// judging the tower by it: a conversion may leave the whole tower in floating
 /// point under a quantized config, at widths no group size divides (#4309).
 /// Whether a tensor is packed, and under what spec, is
-/// [`vision_tensor_packing`]'s call. A mode or `quant_method` the backend
-/// cannot load at all is refused here ([`parse_quantization`]).
+/// [`vision_tensor_packing`]'s call. A mode the backend cannot load at all is
+/// refused here ([`parse_quantization`]); a Hugging Face `quant_method` is
+/// refused by the text config, which reads the whole `config.json`.
 pub(crate) fn parse_vision_quantization(
     block: Option<&Value>,
 ) -> Result<Option<QuantConfig>, String> {

@@ -738,6 +738,42 @@ mod tests {
         }
     }
 
+    /// Issue #4309: tensors are found by shard header past a stale index; one
+    /// stored twice or nowhere is refused by name.
+    #[test]
+    fn weight_shards_are_located_by_header() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let write = |file: &str, names: &[&str]| {
+            let view = safetensors::tensor::TensorView::new(Dtype::F32, vec![1], &[0; 4]).unwrap();
+            let tensors = names.iter().map(|name| (*name, view.clone()));
+            let bytes = safetensors::serialize(tensors, None).unwrap();
+            std::fs::write(dir.join(file), bytes).unwrap();
+        };
+        let (first, second) = ("model-1.safetensors", "model-2.safetensors");
+        write(first, &["a", "both"]);
+        write(second, &["b", "both"]);
+        std::fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"a":"model-1-of-9.safetensors"}}"#,
+        )
+        .unwrap();
+        let resolve = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(ToString::to_string).collect();
+            resolve_weight_shards(dir, &names)
+        };
+        assert_eq!(
+            resolve(&["b", "a"]),
+            Ok(vec![dir.join(second), dir.join(first)])
+        );
+        assert!(
+            resolve(&["both"])
+                .unwrap_err()
+                .contains("`both` is duplicated")
+        );
+        assert!(resolve(&["c"]).unwrap_err().contains("no tensor `c`"));
+    }
+
     fn temporary_audio_path(suffix: &str) -> PathBuf {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

@@ -510,15 +510,17 @@ pub(crate) fn load_weights(
                         ));
                     }
                 };
-                observer.observe_affine(
-                    bits,
-                    group_size,
-                    if scales_bf16 {
-                        NumericDType::Bf16
-                    } else {
-                        NumericDType::F16
-                    },
-                )?;
+                observer
+                    .observe_affine(
+                        bits,
+                        group_size,
+                        if scales_bf16 {
+                            NumericDType::Bf16
+                        } else {
+                            NumericDType::F16
+                        },
+                    )
+                    .map_err(|error| format!("{}: {error}", spec.name))?;
                 let values = dequantize_affine(
                     tensor.data(),
                     scales.data(),
