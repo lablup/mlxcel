@@ -46,7 +46,7 @@ use mlxcel_core::sampling::{FusedSampleParams, TokenBiasMap};
 use mlxcel_core::sampling_row_step::{LogitMask, RowSampler};
 use mlxcel_core::sampling_token_bias::compose_token_bias;
 use mlxcel_core::streams::{
-    install_thread_local_default_stream, new_thread_local_generation_stream,
+    install_thread_local_default_stream, shared_thread_local_generation_stream,
 };
 use mlxcel_core::utils::create_padded_prefill_mask;
 use mlxcel_core::{FinishCause, MlxThreadLocalStream, UniquePtr};
@@ -474,10 +474,11 @@ pub struct BatchScheduler {
 
     // -- Generation infrastructure --
     //
-    // Thread-local generation stream owned by this scheduler. The TLS
-    // handle resolves to a per-thread `MlxStream` on demand, which
-    // keeps dispatch and synchronization paired on the same thread even
-    // if construction and execution happen on different threads.
+    // Thread-local generation stream, shared by every scheduler and
+    // `DirectEngine` that runs on the same thread. The TLS handle resolves
+    // to a per-thread `MlxStream` on demand, which keeps dispatch and
+    // synchronization paired on the same thread even if construction and
+    // execution happen on different threads.
     // Currently constructed and run on the same thread; the TLS design
     // leaves room to separate them in the future if needed.
     // See `mlxcel_core::streams` and.
@@ -1533,6 +1534,9 @@ fn context_shift_trim_depth(live_len: i32, excess: i32, keep: i32, requested_dis
 
 #[cfg(test)]
 mod request_memory_tests;
+
+#[cfg(test)]
+mod generation_stream_tests;
 
 #[cfg(test)]
 mod prompt_count_tests;
