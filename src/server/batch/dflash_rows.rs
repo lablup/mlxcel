@@ -18,8 +18,10 @@
 //! The rows are prefilled one after another, each as its own B = 1 burst
 //! prefills, and then share one draft and one verify forward per round
 //! (`mlxcel_core::drafter::dflash::round_loop_rows`). A request's text is the
-//! text of its B = 1 burst. Each row is finalized the moment it ends, so a
-//! short request is answered while the longer ones go on.
+//! text of its B = 1 burst, sampled and penalized requests included, except a
+//! seeded one with a truncation filter (issue #4306). Each row is finalized
+//! the moment it ends, so a short request is answered while the longer ones
+//! go on.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,7 +30,9 @@ use std::time::Instant;
 use mlxcel_core::drafter::dflash::{DFlashRow, DFlashRowsGenerator, RowSpeculativeTarget};
 use mlxcel_core::drafter::{Drafter, DrafterKind};
 use mlxcel_core::generate::{LanguageModel, SamplingConfig};
-use mlxcel_core::generation_policy::merged_eos_token_ids;
+use mlxcel_core::generation_policy::{
+    initial_token_history, merged_eos_token_ids, seed_rng_if_needed,
+};
 
 use super::dflash_batched_width::{row_window_target, row_window_widths};
 use super::dflash_target::{
@@ -143,7 +147,10 @@ where
             mlxcel_core::eval(&last);
             mlxcel_core::eval(&hidden);
             // `last` pins the whole `[1, L, vocab]` slab it was cut from; the
-            // owned row lets it go before the next prompt is prefilled.
+            // owned row lets it go before the next prompt is prefilled. The
+            // global key sequence starts from the row's seed at its first
+            // draw, as in `finish_prefill` (#347).
+            seed_rng_if_needed(sampling);
             let first = mlxcel_core::sampling::sample_seed_rows_keyed(
                 &owned_copy(&last),
                 sampling,
@@ -152,6 +159,8 @@ where
             DFlashRow {
                 caches,
                 first_bonus: first[0],
+                prompt_len: row.prompt.len(),
+                history: initial_token_history(&row.prompt, sampling.needs_token_history()),
                 first_hidden: hidden,
                 first_hidden_start,
                 max_tokens: row.max_tokens,

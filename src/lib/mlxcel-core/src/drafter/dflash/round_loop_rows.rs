@@ -37,7 +37,12 @@
 //!
 //! What a row emits is its own B = 1 text: at temperature 0 every token is
 //! the argmax of a row whose logits equal that request's decode chain, at any
-//! row count and width the gate passed.
+//! row count and width the gate passed. Under a sampler (temperature,
+//! penalties) every row is sampled as its own request would be, from its own
+//! history and positions, by the rule of [`super::sampled_verify`] (issue
+//! #4306). The one difference is a seeded request with a truncation filter:
+//! it draws from the seed and the token's position instead of the global key
+//! sequence, so its text repeats but is not the B = 1 text.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -45,6 +50,9 @@ use std::time::Instant;
 use cxx::UniquePtr;
 
 use super::round_loop::{SpeculativeTarget, speculative_walk, stream_must_reproduce};
+use super::sampled_verify::{
+    sample_window_row, sample_window_token, sampled_verify_serves, uses_sampled_verify,
+};
 use super::width_policy::{ExpectedThroughputWidth, adaptive_width_enabled};
 use crate::drafter::{Drafter, DrafterError, RowDraftInput};
 use crate::ffi::{self, MlxArray};
@@ -83,6 +91,12 @@ pub struct DFlashRow<'a, C> {
     pub caches: Vec<C>,
     /// The token sampled from the prompt's last logits; the caller emits it.
     pub first_bonus: i32,
+    /// The prompt's token count, `first_bonus` excluded: a sampled draw is
+    /// placed by its absolute position.
+    pub prompt_len: usize,
+    /// The history before `first_bonus`: the prompt when the sampler reads
+    /// history (penalties, DRY), empty otherwise.
+    pub history: Vec<i32>,
     /// `[1, S, dim]` captured prompt hidden rows for the drafter's context:
     /// every row, or at least the newest [`Drafter::context_window`].
     pub first_hidden: UniquePtr<MlxArray>,
@@ -124,6 +138,10 @@ struct LiveRow<'a, C> {
     index: usize,
     caches: Vec<C>,
     bonus: i32,
+    /// Absolute position of the next token.
+    position: usize,
+    /// Every token before the next one, kept only for a sampler that reads it.
+    history: Option<Vec<i32>>,
     /// Committed hidden rows the drafter has not consumed, oldest first.
     pending_hidden: Vec<UniquePtr<MlxArray>>,
     /// Committed rows dropped before the oldest pending one.
@@ -145,6 +163,10 @@ impl<C> LiveRow<'_, C> {
             }
             self.out.tokens.push(token);
             self.bonus = token;
+            self.position += 1;
+            if let Some(history) = &mut self.history {
+                history.push(token);
+            }
             self.remaining -= 1;
             self.done = self.remaining == 0 || stop_tokens.contains(&token);
         }
@@ -225,13 +247,21 @@ impl DFlashRowsGenerator {
         stop_tokens: &[i32],
         on_finished: &mut dyn FnMut(usize, DFlashRowOutput),
     ) -> Result<DFlashRowsSummary, DrafterError> {
-        if !self.drafter.drafts_rows()
-            || super::sampled_verify::uses_sampled_verify(self.drafter.as_ref(), &self.sampler)
-        {
+        if !self.drafter.drafts_rows() {
             return Err(DrafterError::DraftFailed {
                 reason: "this drafter does not draft a window of separate rows".to_string(),
             });
         }
+        // The server never forms such a window; the argmax walk would serve it
+        // as a greedy request.
+        if self.drafter.supports_sampled_verify() && !sampled_verify_serves(&self.sampler) {
+            return Err(DrafterError::DraftFailed {
+                reason: "a window cannot carry a feedback sampler's state (Mirostat, adaptive-p)"
+                    .to_string(),
+            });
+        }
+        let sampled = uses_sampled_verify(self.drafter.as_ref(), &self.sampler);
+        let keeps_history = sampled && self.sampler.needs_token_history();
         self.drafter.bind(target_lm)?;
         self.drafter.reset(target_lm)?;
         self.drafter.begin_rows(rows.len());
@@ -251,6 +281,12 @@ impl DFlashRowsGenerator {
                 index,
                 caches: row.caches,
                 bonus: row.first_bonus,
+                position: row.prompt_len + 1,
+                history: keeps_history.then(|| {
+                    let mut history = row.history;
+                    history.push(row.first_bonus);
+                    history
+                }),
                 pending_hidden: vec![row.first_hidden],
                 skipped: row.first_hidden_start,
                 remaining: row.max_tokens.saturating_sub(1),
@@ -306,6 +342,7 @@ impl DFlashRowsGenerator {
                     steps,
                     stop_tokens,
                     drafting,
+                    sampled,
                 );
                 let elapsed_ms = run_started.elapsed().as_secs_f64() * 1000.0;
                 let step_ms = policy.classic_cost_sample(ran, elapsed_ms, None);
@@ -318,8 +355,14 @@ impl DFlashRowsGenerator {
                 }
             } else {
                 let round_started = Instant::now();
-                let (accepted, finite) =
-                    self.drafted_round(target, &mut live, &capture_layer_ids, width, stop_tokens)?;
+                let (accepted, finite) = self.drafted_round(
+                    target,
+                    &mut live,
+                    &capture_layer_ids,
+                    width,
+                    stop_tokens,
+                    sampled,
+                )?;
                 policy.record_rows(
                     width,
                     &accepted,
@@ -386,6 +429,7 @@ impl DFlashRowsGenerator {
         capture_layer_ids: &[usize],
         width: usize,
         stop_tokens: &[i32],
+        sampled: bool,
     ) -> Result<(Vec<usize>, bool), DrafterError> {
         let rows = live.len();
         let hidden: Vec<UniquePtr<MlxArray>> = live
@@ -423,24 +467,38 @@ impl DFlashRowsGenerator {
                 .collect();
             target.verify_forward_rows(&input, &mut caches, capture_layer_ids)
         };
-        let target_tokens = self.argmax(target.verify_logits(&out));
+        let logits = target.verify_logits(&out);
+        let target_tokens = (!sampled).then(|| self.argmax(logits));
         let full_hidden = target.concat_hidden_for_drafter(&out);
         eval_together(&[
             &*drafts.tokens,
             &*drafts.finite,
-            &*target_tokens,
+            target_tokens.as_deref().unwrap_or(logits),
             &*full_hidden,
         ]);
         let read = |array: &MlxArray, len: usize| super::materialize_argmax_i32_vec(array, len);
         let finite = read(&drafts.finite, rows).iter().all(|&ok| ok != 0);
         let drafted = read(&drafts.tokens, rows * (width - 1));
-        let verified = read(&target_tokens, rows * width);
+        let verified = target_tokens.map(|tokens| read(&tokens, rows * width));
 
         let dim = ffi::array_shape(&full_hidden)[2];
         let mut accepted_rows = Vec::with_capacity(rows);
         for (r, row) in live.iter_mut().enumerate() {
             let draft = &drafted[r * (width - 1)..(r + 1) * (width - 1)];
-            let target_row = &verified[r * width..(r + 1) * width];
+            let drawn: Vec<i32>;
+            let target_row = match &verified {
+                Some(verified) => &verified[r * width..(r + 1) * width],
+                None => {
+                    drawn = sample_window_row(
+                        &crate::utils::slice_axis(logits, 0, r as i32, r as i32 + 1),
+                        draft,
+                        &self.sampler,
+                        row.history.clone().unwrap_or_default(),
+                        row.position,
+                    );
+                    &drawn
+                }
+            };
             let (accepted, tokens) = speculative_walk(draft, target_row, row.remaining);
             row.emit(&tokens, stop_tokens);
             row.out.drafted_rounds += 1;
@@ -467,6 +525,11 @@ impl DFlashRowsGenerator {
     /// [`super::classic_steps`]: step `i + 1` is queued on the lazy tokens of
     /// step `i` before step `i` is read. The run stops once a row does, after
     /// committing the step already queued for the rest. Returns the steps run.
+    ///
+    /// `sampled` draws every row from the request's sampler, as the drafted
+    /// rounds do. A sampler that reads history needs each token on the host
+    /// before the next draw, so such a run is not pipelined.
+    #[allow(clippy::too_many_arguments)]
     fn classic_run<T: RowSpeculativeTarget>(
         &self,
         target: &T,
@@ -475,16 +538,22 @@ impl DFlashRowsGenerator {
         steps: usize,
         stop_tokens: &[i32],
         keep_hidden: bool,
+        sampled: bool,
     ) -> usize {
         let rows = live.len() as i32;
         let reproducible = stream_must_reproduce(&self.sampler);
         let bonus: Vec<i32> = live.iter().map(|row| row.bonus).collect();
         let mut input = ffi::from_slice_i32(&bonus, &[rows, 1]);
-        let mut queued: Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)> = None;
+        let serial = live.iter().any(|row| row.history.is_some());
+        let mut queued: Option<QueuedStep> = None;
         let mut ran = 0;
         let mut launched = 0;
         let mut stop = false;
         loop {
+            if serial && let Some(step) = queued.take() {
+                step.commit(live, stop_tokens, keep_hidden);
+                ran += 1;
+            }
             stop |= live
                 .iter()
                 .any(|row| row.done || row.cancel.load(Ordering::Relaxed));
@@ -495,26 +564,22 @@ impl DFlashRowsGenerator {
                     .collect();
                 let out =
                     target.classic_step_rows(&input, &mut caches, capture_layer_ids, reproducible);
-                let tokens = self.argmax(target.verify_logits(&out));
+                let logits = target.verify_logits(&out);
+                let tokens = if sampled {
+                    // A step still queued holds the token before this one.
+                    self.draw(logits, live, usize::from(queued.is_some()))
+                } else {
+                    self.argmax(logits)
+                };
                 let hidden = target.concat_hidden_for_drafter(&out);
                 eval_together(&[&*tokens, &*hidden]);
                 input = ffi::reshape(&tokens, &[rows, 1]);
                 launched += 1;
-                (tokens, hidden)
+                QueuedStep { tokens, hidden }
             });
-            if let Some((tokens, hidden)) = queued.take() {
-                let tokens = super::materialize_argmax_i32_vec(&tokens, rows as usize);
+            if let Some(step) = queued.take() {
+                step.commit(live, stop_tokens, keep_hidden);
                 ran += 1;
-                let dim = ffi::array_shape(&hidden)[2];
-                for (r, row) in live.iter_mut().enumerate().filter(|(_, row)| !row.done) {
-                    row.emit(&tokens[r..=r], stop_tokens);
-                    row.out.classic_steps += 1;
-                    if keep_hidden {
-                        let r = r as i32;
-                        row.pending_hidden
-                            .push(ffi::slice(&hidden, &[r, 0, 0], &[r + 1, 1, dim]));
-                    }
-                }
             }
             match next {
                 Some(step) => queued = Some(step),
@@ -522,6 +587,32 @@ impl DFlashRowsGenerator {
             }
         }
         ran
+    }
+
+    /// Lazy `int32` draws `[rows, 1]` from `[rows, 1, vocab]` logits: row `r`
+    /// from its own history, `ahead` positions past its next one.
+    fn draw<C>(
+        &self,
+        logits: &MlxArray,
+        live: &[LiveRow<'_, C>],
+        ahead: usize,
+    ) -> UniquePtr<MlxArray> {
+        let tokens: Vec<UniquePtr<MlxArray>> = live
+            .iter()
+            .enumerate()
+            .map(|(r, row)| {
+                let r = r as i32;
+                let (token, _) = sample_window_token(
+                    &crate::utils::slice_axis(logits, 0, r, r + 1),
+                    &self.sampler,
+                    row.history.as_deref().unwrap_or_default(),
+                    row.position + ahead,
+                );
+                ffi::reshape(&token, &[1, 1])
+            })
+            .collect();
+        let refs: Vec<&MlxArray> = tokens.iter().map(|token| &**token).collect();
+        ffi::astype(&crate::concatenate_many(&refs, 0), crate::dtype::INT32)
     }
 
     /// Lazy `int32` argmax of `[rows, width, vocab]` logits under the
@@ -536,6 +627,29 @@ impl DFlashRowsGenerator {
             ))
         };
         ffi::astype(&argmax, crate::dtype::INT32)
+    }
+}
+
+/// One classic step of the window, queued: its lazy tokens and hidden rows.
+struct QueuedStep {
+    tokens: UniquePtr<MlxArray>,
+    hidden: UniquePtr<MlxArray>,
+}
+
+impl QueuedStep {
+    /// Read the tokens back and emit each row's.
+    fn commit<C>(self, live: &mut [LiveRow<'_, C>], stop_tokens: &[i32], keep_hidden: bool) {
+        let tokens = super::materialize_argmax_i32_vec(&self.tokens, live.len());
+        let dim = ffi::array_shape(&self.hidden)[2];
+        for (r, row) in live.iter_mut().enumerate().filter(|(_, row)| !row.done) {
+            row.emit(&tokens[r..=r], stop_tokens);
+            row.out.classic_steps += 1;
+            if keep_hidden {
+                let r = r as i32;
+                row.pending_hidden
+                    .push(ffi::slice(&self.hidden, &[r, 0, 0], &[r + 1, 1, dim]));
+            }
+        }
     }
 }
 

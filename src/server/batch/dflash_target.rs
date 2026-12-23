@@ -75,6 +75,7 @@ use mlxcel_core::drafter::Drafter;
 use mlxcel_core::drafter::DrafterKind;
 use mlxcel_core::drafter::dflash::{DFlashBatchedGenerator, DFlashGenerator, SpeculativeTarget};
 use mlxcel_core::generate::{LanguageModel, SamplingConfig};
+use mlxcel_core::generation_policy::seed_rng_if_needed;
 use mlxcel_core::sampling::TokenLogprobData;
 use mlxcel_core::{MlxArray, UniquePtr};
 
@@ -1225,7 +1226,11 @@ where
 
     // First bonus from the last-position logits, under the request's
     // sampler and penalty history so it matches the classic path's first
-    // token byte for byte.
+    // token byte for byte. Every token of the burst, this one first, takes one
+    // draw from the global key sequence unless its noise is keyed (#4135), so
+    // seeding it here, as `finish_prefill` does (#347), gives a seeded request
+    // classic decode's draws (issue #4306).
+    seed_rng_if_needed(sampling);
     let first_bonus_start = Instant::now();
     let last_pos = prompt_tokens.len() as i32 - 1;
     let logits = verify_out.logits();

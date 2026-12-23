@@ -227,12 +227,98 @@ fn the_token_bias_is_applied_once_to_a_sampled_verify_row() {
     // on token 1 leaves 0 ahead; the same bias applied twice does not. A
     // classic step applies it once, and the width policy may switch between the
     // two at any round.
-    let mut sampler = SamplingConfig::greedy();
+    // The faint penalty is what puts a greedy request on the sampled rows.
+    let mut sampler = SamplingConfig {
+        presence_penalty: 1e-3,
+        ..SamplingConfig::greedy()
+    };
     sampler.token_bias.insert(1, 0.7);
     assert!(super::uses_sampled_verify(&StepDrafter, &sampler));
     for width in [2, 4] {
         assert_eq!(run_once(&sampler, width), [0, 0, 0], "width {width}");
     }
+}
+
+/// A greedy request whose only edit is a token bias keeps the block argmax
+/// (issue #4306): every Muse Glimmer request carries one, and row-by-row draws
+/// would slow it for the same tokens. Whatever makes a greedy draw more than
+/// that argmax leaves it.
+#[test]
+fn a_token_bias_alone_keeps_a_greedy_request_on_the_block_argmax() {
+    let mut biased = SamplingConfig::greedy();
+    biased.token_bias.insert(1, 0.7);
+    assert!(!super::uses_sampled_verify(&StepDrafter, &biased));
+    for width in [2, 4] {
+        assert_eq!(run_once(&biased, width), [0, 0, 0], "width {width}");
+    }
+    biased.token_bias.insert(1, 1.2);
+    assert_eq!(run_once(&biased, 4)[0], 1, "the bias reaches the argmax");
+    for edited in [
+        SamplingConfig {
+            presence_penalty: 0.5,
+            ..biased.clone()
+        },
+        SamplingConfig {
+            dry_multiplier: 0.5,
+            ..biased.clone()
+        },
+        SamplingConfig {
+            xtc_probability: 0.5,
+            ..biased.clone()
+        },
+        SamplingConfig {
+            temperature: 0.7,
+            top_k: 40,
+            ..biased.clone()
+        },
+    ] {
+        assert!(super::uses_sampled_verify(&StepDrafter, &edited));
+    }
+}
+
+/// A seeded request with a truncation filter takes one draw from the global
+/// key sequence per token, whatever the verify width, and so does a classic
+/// step: from one seed, every mix of the two prints plain decode's text.
+#[test]
+fn a_filtered_seeded_burst_draws_once_per_token() {
+    let sampler = SamplingConfig {
+        top_k: 3,
+        seed: Some(9),
+        ..SamplingConfig::default()
+    };
+    ffi::random_seed(9);
+    let mut expected = vec![0];
+    for _ in 0..3 {
+        let last = expected[expected.len() - 1] as usize;
+        let logits = TABLE[last].map(f32::ln);
+        let logits = ffi::from_slice_f32(&logits, &[1, 1, VOCAB as i32]);
+        let (token, _) = crate::sampling::sample_token_optimized(&logits, &sampler, &[]);
+        ffi::eval(&token);
+        expected.push(ffi::item_i32(&token));
+    }
+    for width in [2, 3, 4] {
+        ffi::random_seed(9);
+        assert_eq!(run_once(&sampler, width), expected[1..], "width {width}");
+    }
+    ffi::random_seed(9);
+    let steps = run_classic_steps(
+        &MarkovTarget,
+        &mut [],
+        &[],
+        0,
+        3,
+        &[],
+        &AtomicBool::new(false),
+        &crate::sampling::LogprobsConfig::default(),
+        ClassicRule {
+            sampler: &sampler,
+            sampled: true,
+            history: Vec::new(),
+            base_position: None,
+            reproducible: true,
+        },
+    );
+    assert_eq!(steps.tokens, expected[1..], "classic steps");
 }
 
 /// The classic steps a width policy switches to pick their token by the same

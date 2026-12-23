@@ -311,6 +311,8 @@ fn run_with(
             let hidden: Vec<f32> = prompt.iter().map(|&t| t as f32).collect();
             DFlashRow {
                 first_bonus: next_token(&prompt),
+                prompt_len: prompt.len(),
+                history: Vec::new(),
                 first_hidden: ffi::from_slice_f32(&hidden, &[1, prompt.len() as i32, 1]),
                 first_hidden_start: 0,
                 caches: vec![prompt],
@@ -595,3 +597,6 @@ fn a_drafter_without_row_drafts_is_refused() {
     );
     assert!(result.is_err());
 }
+
+#[path = "round_loop_rows_sampled_tests.rs"]
+mod sampled;
