@@ -44,10 +44,12 @@
 use super::builder::ProjectionLayout;
 use super::mamba1_config::mamba1_from_json;
 use super::moe_families::MoeTensorNames;
+use super::moe_packed::{ExpertSlot, PackedExpertSpecs};
 use super::recurrent_config::mamba2_from_json;
 pub use super::recurrent_config::{MixerKind, StateElem, StateTensorSpec};
 use super::recurrent_gemma_config::recurrent_gemma_from_json;
 use mlxcel_model_spec::config::parse_hf_config_json_tracked;
+use mlxcel_model_spec::quant::QuantSpec;
 
 /// The largest MoE top-k whose multi-row decode keeps aggressive fusion
 /// ([`Config::multi_row_decode_needs_default_fusion`], issue #4196).
@@ -1057,6 +1059,11 @@ pub struct Config {
     /// off for every parsed config, so the committed goldens stay byte-identical.
     /// Read only through [`Config::packed_expert_bank`].
     pub packed_experts: bool,
+    /// The quantization of each packed expert projection (issue #4298), set by
+    /// the loader together with `packed_experts` from the tensors themselves;
+    /// empty for every parsed config. Read only through
+    /// [`Config::packed_expert_spec`].
+    pub packed_expert_specs: PackedExpertSpecs,
     /// Whether `embed_tokens_per_layer` keeps the checkpoint's packed affine
     /// tensors resident, so a graph dequantizes only the rows its tokens gather
     /// (issue #4250). Set by the loader (`iree_packed_ple`, on for a quantized
@@ -1249,6 +1256,7 @@ impl Config {
             projection_layout: ProjectionLayout::OutIn,
             packed_args: false,
             packed_experts: false,
+            packed_expert_specs: PackedExpertSpecs::new(),
             packed_ple: false,
             native_head: false,
             quant_scale_dtype: super::QuantScaleDtype::F16,
@@ -2511,6 +2519,7 @@ impl Config {
             projection_layout: ProjectionLayout::OutIn,
             packed_args: false,
             packed_experts: false,
+            packed_expert_specs: PackedExpertSpecs::new(),
             packed_ple: false,
             native_head: false,
             quant_scale_dtype: super::QuantScaleDtype::F16,
@@ -2635,23 +2644,38 @@ impl Config {
         self.packed_experts && self.supports_packed_experts()
     }
 
-    /// Set [`Self::packed_experts`] with the scale type its mode implies: uint8
-    /// for an MXFP4 bank, unchanged for an affine one. For a config that no
-    /// checkpoint backs (a fixture or a graph dump); the loader reads the type
-    /// from the tensors instead.
-    pub(crate) fn declare_packed_experts(&mut self, packed: bool) {
-        self.packed_experts = packed;
-        if self.packed_expert_bank() && !self.packed_bank_biases() {
-            self.quant_scale_dtype = super::QuantScaleDtype::U8;
-        }
+    /// The quantization the packed projection `slot` of `layer` is declared,
+    /// uploaded and dequantized with, `None` when the bank is not packed: the
+    /// spec the loader resolved for the tensor, else the top-level one.
+    pub(crate) fn packed_expert_spec(&self, layer: usize, slot: ExpertSlot) -> Option<QuantSpec> {
+        let quant = self
+            .quantization
+            .as_ref()
+            .filter(|_| self.packed_expert_bank())?;
+        let resolved = self.packed_expert_specs.get(&(layer, slot)).copied();
+        Some(resolved.unwrap_or_else(|| quant.packed_spec()))
     }
 
-    /// Whether a packed expert projection has a `biases` part: an affine bank
-    /// does, an MXFP4 one does not (issue #4249).
-    pub(crate) fn packed_bank_biases(&self) -> bool {
-        self.quantization
+    /// Keep the expert bank packed with these per-tensor specs, or (`None`)
+    /// as f32. Sets the flag and the table together, so they agree.
+    pub(crate) fn set_packed_experts(&mut self, specs: Option<PackedExpertSpecs>) {
+        self.packed_experts = specs.is_some();
+        self.packed_expert_specs = specs.unwrap_or_default();
+    }
+
+    /// Set [`Self::packed_experts`] with every projection in the top-level spec
+    /// and the scale type its mode implies: uint8 for an MXFP4 bank, unchanged
+    /// for an affine one. For a config that no checkpoint backs (a fixture or a
+    /// graph dump); the loader reads both from the tensors instead.
+    pub(crate) fn declare_packed_experts(&mut self, packed: bool) {
+        self.set_packed_experts(packed.then(PackedExpertSpecs::new));
+        let affine = self
+            .quantization
             .as_ref()
-            .is_some_and(QuantConfig::packed_biases)
+            .is_some_and(QuantConfig::is_affine);
+        if self.packed_expert_bank() && !affine {
+            self.quant_scale_dtype = super::QuantScaleDtype::U8;
+        }
     }
 
     /// Whether the checkpoint's packing matches the native ROCm GEMV kernel

@@ -159,7 +159,15 @@ fn expected_shapes_are_logical_whatever_the_packing_decision() {
     for name in ["qwen2-moe-packed-tiny", "gemma4-e2b"] {
         let (config, expected) = dense(name);
         let mut packed = config.clone();
-        packed.packed_experts = true;
+        // Every expert at its own 8-bit width (issue #4298).
+        let specs = (0..packed.n_layers)
+            .flat_map(|li| {
+                crate::weights::moe_projection_names(&packed, li)
+                    .into_iter()
+                    .map(move |(slot, _)| ((li, slot), QuantSpec::affine(8, 32)))
+            })
+            .collect();
+        packed.set_packed_experts(Some(specs));
         packed.packed_ple = true;
         packed.packed_args = true;
         packed.native_head = true;

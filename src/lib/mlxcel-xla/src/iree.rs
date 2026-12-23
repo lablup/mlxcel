@@ -57,8 +57,8 @@ use mlxcel_core::session::PreparedPrefill;
 use safetensors::{Dtype, SafeTensors};
 
 use crate::emitter::{
-    Config, DeepStackConfig, Gemma3nConfig, LlavaVisionConfig, Precision, ProjectionLayout,
-    QuantConfig, QuantScaleDtype, StateTensorSpec, VisionProjector, WeightScheme,
+    Config, DeepStackConfig, Gemma3nConfig, LlavaVisionConfig, PackedExpertSpecs, Precision,
+    ProjectionLayout, QuantConfig, QuantScaleDtype, StateTensorSpec, VisionProjector, WeightScheme,
     check_packed_supported, emit_decode_ragged_with_native, emit_decode_with_native,
     emit_gemma3n_decode_ragged_with_qmv, emit_gemma3n_decode_with_qmv,
     emit_gemma3n_prefill_embeddings_ple_with_qmv, emit_gemma3n_prefill_with_qmv,
@@ -884,13 +884,11 @@ fn checkpoint_tensor_dtypes(
 
 /// The element type of the `scales` / `biases` the packed path uploads
 /// raw (issue #603), read from the safetensors headers of every shard. `cfg`
-/// must already have its packed flags set, so the probed tensors are exactly
-/// the `QuantRaw` specs the loader will upload. An error (mixed
+/// must already have its packed flags and expert specs set, so the probed
+/// tensors are exactly the `QuantRaw` specs the loader will upload. An error (mixed
 /// metadata dtypes, or an unsupported one) means the packed path cannot serve this
 /// checkpoint; callers fall back to the dequant-at-load path.
 fn packed_scale_dtype(model_dir: &Path, cfg: &RuntimeConfig) -> Result<QuantScaleDtype, String> {
-    // The packed paths run the top-level spec only (issue #4193).
-    quant_load::packed_parts_match_top_level(model_dir, cfg)?;
     let wanted: Vec<String> = cfg
         .weight_specs()
         .into_iter()
@@ -912,7 +910,7 @@ fn packed_scale_dtype(model_dir: &Path, cfg: &RuntimeConfig) -> Result<QuantScal
             Dtype::F16 => Some(QuantScaleDtype::F16),
             Dtype::BF16 => Some(QuantScaleDtype::Bf16),
             Dtype::F32 => Some(QuantScaleDtype::F32),
-            // Block-float scales; the spec check above ties them to an MXFP4 bank.
+            // Block-float scales; `resolve_packed_specs` ties them to an MXFP4 bank.
             Dtype::U8 => Some(QuantScaleDtype::U8),
             _ => None,
         };
@@ -1069,11 +1067,12 @@ impl RuntimeConfig {
         }
     }
 
-    /// Keep the MoE expert bank packed (issue #3585); see
+    /// Keep the MoE expert bank packed with these per-tensor specs, or
+    /// (`None`) as f32 (issues #3585, #4298); see
     /// `iree_packed_experts::resolve_packed_experts`.
-    fn set_packed_experts(&mut self, packed: bool) {
+    fn set_packed_experts(&mut self, specs: Option<PackedExpertSpecs>) {
         if let Self::Dense(config) = self {
-            config.packed_experts = packed;
+            config.set_packed_experts(specs);
         }
     }
 

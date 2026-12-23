@@ -23,7 +23,9 @@
 use std::collections::HashMap;
 
 use super::config::{Config, WeightScheme};
-use super::recurrent_checkpoint::{is_packed_projection, is_projection, validate_affine_metadata};
+use super::recurrent_checkpoint::{
+    is_packed_projection, is_projection, module_quant, validate_affine_metadata,
+};
 use super::recurrent_config::MixerKind;
 
 /// Check every short-conv layer's `conv.*` tensors against the config.
@@ -58,6 +60,8 @@ pub(super) fn validate_checkpoint(
     };
     let proj = |name: &str, out: usize, in_: usize| -> Result<(), String> {
         let got = shape(name)?;
+        let quant = module_quant(quant, name);
+        let quant = quant.as_ref();
         if !is_projection(got, out, in_, quant) {
             return Err(format!(
                 "checkpoint tensor {name} has shape {got:?}, config.json implies [{out}, {in_}]"

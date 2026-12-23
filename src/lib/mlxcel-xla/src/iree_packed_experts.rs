@@ -18,10 +18,12 @@
 //! Both engines (`IreeLlama::load` and the ragged batch loader) call
 //! [`resolve_packed_experts`] once, after the projection packing decision and
 //! before the argument list is fixed, so the emitted graphs and the uploaded
-//! buffers read the same `Config::packed_experts` flag. The bank stays packed only
-//! when every expert tensor the specs name is an MLX `U32` weight in the top-level
-//! format: affine with f16, bf16 or f32 metadata that agrees with any other packed
-//! projection, or MXFP4 with uint8 scales (issue #4249); otherwise the loader
+//! buffers read the same `Config::packed_experts` flag and the same per-tensor
+//! `Config::packed_expert_specs`. The bank stays packed only when every expert
+//! tensor the specs name is an MLX `U32` weight the graph can unpack: affine at 1,
+//! 2, 4 or 8 bits, whatever the other experts and the top level have (issue
+//! #4298), with f16, bf16 or f32 metadata that agrees with every other packed
+//! part, or all MXFP4 with uint8 scales (issue #4249); otherwise the loader
 //! materializes the bank as f32, for one of the reasons in [`F32BankReason`].
 //!
 //! Every f32 outcome goes through [`refuse_unfittable_f32_bank`] before any
@@ -40,12 +42,19 @@ use std::path::Path;
 use mlxcel_model_spec::quant::QuantMode;
 use safetensors::Dtype;
 
-use super::{RuntimeConfig, checkpoint_tensor_dtypes, packed_scale_dtype};
-use crate::emitter::{PACKED_EXPERTS_ENV, packed_experts_default, packed_experts_with_override};
+use super::{RuntimeConfig, checkpoint_tensor_dtypes, packed_scale_dtype, quant_load};
+use crate::emitter::{
+    PACKED_EXPERTS_ENV, PackedExpertSpecs, QuantScaleDtype, packed_experts_default,
+    packed_experts_with_override,
+};
 use crate::weights::QuantPart;
 
+/// What the packed bank runs, for the messages of a bank it cannot.
+const PACKABLE: &str = "The packed bank runs affine experts of 1, 2, 4 or 8 bits that share one \
+                        f16, bf16 or f32 scale dtype, or mxfp4 experts only";
+
 /// Decide the packed expert bank for `cfg` on `device` and record it (with the
-/// metadata dtype it implies) in the config.
+/// tensors' specs and the metadata dtype) in the config.
 ///
 /// # Errors
 /// When the bank ends up as f32 and would not fit in host memory
@@ -90,8 +99,8 @@ fn resolve_with_host(
         }
     } else if packed_experts_with_override(device, raw) {
         match probe_packed_bank(model_dir, cfg) {
-            Ok(dtype) => {
-                cfg.set_packed_experts(true);
+            Ok((dtype, specs)) => {
+                cfg.set_packed_experts(Some(specs));
                 cfg.set_quant_scale_dtype(dtype);
                 return Ok(());
             }
@@ -111,8 +120,8 @@ fn resolve_with_host(
     refuse_unfittable_f32_bank(&reason, bank_bytes, host_bytes)?;
     if let F32BankReason::CannotPack(blocker) = &reason {
         eprintln!(
-            "mlxcel: cannot keep the MoE expert bank packed ({blocker}); dequantizing it at \
-             load instead (set {PACKED_EXPERTS_ENV}=dequant to skip this check)"
+            "mlxcel: cannot keep the MoE expert bank packed ({blocker}). {PACKABLE}; \
+             dequantizing it at load instead (set {PACKED_EXPERTS_ENV}=dequant to skip this check)"
         );
     }
     Ok(())
@@ -134,8 +143,8 @@ pub(super) enum F32BankReason {
         blocker: Option<String>,
     },
     /// The packed bank was requested and cannot serve this checkpoint. The
-    /// text names the tensor and its spec (for a mixed-width export, the tensor
-    /// stored at a width other than the top-level one).
+    /// text names the tensor and its spec (for a mixed 4/6-bit export, the
+    /// 6-bit tensor).
     CannotPack(String),
     /// The SSM model check (`load_host_weights`, issue #4272) keeps every
     /// weight of the model, not only the bank, in host memory as f32.
@@ -145,9 +154,6 @@ pub(super) enum F32BankReason {
 impl F32BankReason {
     /// The refusal's opening clause: what the bank is and why it becomes f32.
     fn cause(&self) -> String {
-        const ONE_FORMAT: &str = "The packed bank runs one format, either one affine width with f16, \
-                                  bf16 or f32 scales or mxfp4, so a mixed-width expert bank is not \
-                                  supported";
         match self {
             Self::UnpackableMode(mode) => format!(
                 "the MoE expert bank is {} quantized, and the packed expert bank computes the \
@@ -164,12 +170,12 @@ impl F32BankReason {
                     format!("the packed expert bank is not available on {device}")
                 };
                 let blocker = blocker.as_ref().map_or_else(String::new, |why| {
-                    format!(", and it could not stay packed either: {why}. {ONE_FORMAT}")
+                    format!(", and it could not stay packed either: {why}. {PACKABLE}")
                 });
                 format!("the MoE expert bank is dequantized at load because {switch}{blocker}")
             }
             Self::CannotPack(why) => format!(
-                "the MoE expert bank cannot stay packed: {why}. {ONE_FORMAT}, and the bank is \
+                "the MoE expert bank cannot stay packed: {why}. {PACKABLE}, and the bank is \
                  dequantized at load instead"
             ),
             Self::ModelCheck => {
@@ -195,8 +201,8 @@ impl F32BankReason {
                 "serve this checkpoint on the MLX backend".to_string()
             }
             Self::NotRequested { .. } | Self::CannotPack(_) => {
-                "serve this checkpoint on the MLX backend or re-export it at one expert width with \
-                 f16, bf16 or f32 scales, or in mxfp4"
+                "serve this checkpoint on the MLX backend or re-export its experts at 1, 2, 4 or 8 \
+                 bits with one f16, bf16 or f32 scale dtype, or in mxfp4"
                     .to_string()
             }
             Self::ModelCheck => {
@@ -263,26 +269,37 @@ pub(super) fn host_total_memory_bytes() -> Option<u128> {
         })
 }
 
-/// [`packed_parts_scale_dtype`] of `cfg` with its bank declared packed. Leaves
-/// the bank undeclared: the caller records the decision.
+/// The scale dtype of `cfg` with its bank declared packed, and the spec of each
+/// expert tensor. Leaves the bank undeclared: the caller records the decision.
 fn probe_packed_bank(
     model_dir: &Path,
     cfg: &mut RuntimeConfig,
-) -> Result<crate::emitter::QuantScaleDtype, String> {
-    cfg.set_packed_experts(true);
-    let dtype = packed_parts_scale_dtype(model_dir, cfg);
-    cfg.set_packed_experts(false);
-    dtype
+) -> Result<(QuantScaleDtype, PackedExpertSpecs), String> {
+    cfg.set_packed_experts(Some(PackedExpertSpecs::new()));
+    let probed = packed_parts_specs(model_dir, cfg).and_then(|specs| {
+        // The specs decide which experts have biases, so they come first.
+        cfg.set_packed_experts(Some(specs.clone()));
+        Ok((packed_scale_dtype(model_dir, cfg)?, specs))
+    });
+    cfg.set_packed_experts(None);
+    probed
 }
 
-/// The single scale dtype of every part `cfg` declares packed (the expert bank,
-/// the per-layer embedding table, the projections), or why they cannot all stay
-/// packed: a packed weight that is not `U32`, or metadata that is missing, of
-/// an unsupported dtype, or mixed.
+/// The single scale dtype of every part `cfg` declares packed outside the expert
+/// bank (the per-layer embedding table, the projections), or why they cannot all
+/// stay packed: a packed weight that is not `U32` or not in the top-level spec,
+/// or metadata that is missing, of an unsupported dtype, or mixed.
 pub(super) fn packed_parts_scale_dtype(
     model_dir: &Path,
     cfg: &RuntimeConfig,
-) -> Result<crate::emitter::QuantScaleDtype, String> {
+) -> Result<QuantScaleDtype, String> {
+    packed_parts_specs(model_dir, cfg)?;
+    packed_scale_dtype(model_dir, cfg)
+}
+
+/// [`quant_load::resolve_packed_specs`] once every weight `cfg` declares packed
+/// is known to be an MLX `U32` tensor.
+fn packed_parts_specs(model_dir: &Path, cfg: &RuntimeConfig) -> Result<PackedExpertSpecs, String> {
     let packed: Vec<String> = cfg
         .weight_specs()
         .into_iter()
@@ -299,14 +316,15 @@ pub(super) fn packed_parts_scale_dtype(
             None => return Err(format!("{name} is missing from the checkpoint")),
         }
     }
-    packed_scale_dtype(model_dir, cfg)
+    quant_load::resolve_packed_specs(model_dir, cfg)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::checkpoint_shards::tests::{RawTensor, temp_dir, write_shard};
-    use crate::emitter::{Config, QuantConfig};
+    use crate::emitter::{Config, ExpertSlot, QuantConfig};
+    use mlxcel_model_spec::quant::QuantSpec;
 
     const DOTS1: &str = include_str!("../assets/dots1-tiny/config.json");
     const LLAMA4: &str = include_str!("../assets/llama4-tiny/config.json");
@@ -361,12 +379,14 @@ mod tests {
         cfg
     }
 
-    /// A tiny dots1 config whose groups fit its widths, and a directory with
-    /// its expert bank in 4-bit except `six_bit`, stored in 6-bit, with `meta`
-    /// scales and biases.
+    /// A tiny dots1 config whose groups fit its widths, and a directory with its
+    /// expert bank at `bits` in groups of 32 with `meta` scales and biases. Each
+    /// `(pattern, bits, group)` of `differs` overrides the projections whose
+    /// name contains `pattern`, in the config and in the tensors.
     fn dots1_checkpoint(
         tag: &str,
-        six_bit: Option<&str>,
+        bits: usize,
+        differs: &[(&str, usize, usize)],
         meta: &'static str,
     ) -> (std::path::PathBuf, RuntimeConfig) {
         let json = with_keys(
@@ -378,30 +398,22 @@ mod tests {
             ],
         );
         let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        value["quantization"] = serde_json::json!({"group_size": 32, "bits": 4});
-        if let Some(name) = six_bit {
-            let prefix = name.strip_suffix(".weight").unwrap();
-            value["quantization"][prefix] = serde_json::json!({"group_size": 32, "bits": 6});
-        }
-        let cfg =
-            RuntimeConfig::Dense(Box::new(Config::from_json_str(&value.to_string()).unwrap()));
-        let mut packed = cfg.clone();
-        packed.set_packed_experts(true);
-        let RuntimeConfig::Dense(config) = &packed else {
-            unreachable!()
-        };
-        let experts = config.moe.as_ref().unwrap().n_experts;
+        value["quantization"] = serde_json::json!({"group_size": 32, "bits": bits});
+        let mut packed = Config::from_json_str(&value.to_string()).unwrap();
+        packed.declare_packed_experts(true);
+        let experts = packed.moe.as_ref().unwrap().n_experts;
         let mut tensors: Vec<RawTensor> = Vec::new();
-        for spec in packed.weight_specs() {
+        for spec in crate::weights::weight_specs(&packed) {
             let Some((name, part)) = spec.quant_raw_part() else {
                 continue;
             };
             let stem = name.rsplit_once('.').unwrap().0;
-            let bits = if six_bit.is_some_and(|n| n.strip_suffix(".weight") == Some(stem)) {
-                6
-            } else {
-                4
-            };
+            let differs = differs.iter().find(|(pattern, ..)| stem.contains(pattern));
+            let (bits, group) = differs.map_or((bits, 32), |&(_, bits, group)| (bits, group));
+            if differs.is_some() {
+                value["quantization"][stem] =
+                    serde_json::json!({"group_size": group, "bits": bits});
+            }
             let (rows, cols) = match stem.contains("shared_experts") {
                 true if stem.ends_with("down_proj") => (32, 64),
                 true => (64, 32),
@@ -410,7 +422,7 @@ mod tests {
             let (dtype, width, size) = match part {
                 QuantPart::Packed => ("U32", cols * bits / 32, 4),
                 QuantPart::Scales | QuantPart::Biases => {
-                    (meta, cols / 32, if meta == "F32" { 4 } else { 2 })
+                    (meta, cols / group, if meta == "F32" { 4 } else { 2 })
                 }
             };
             let mut shape = vec![rows, width];
@@ -422,7 +434,100 @@ mod tests {
         }
         let dir = temp_dir(tag);
         write_shard(&dir.join("model.safetensors"), &tensors);
-        (dir, cfg)
+        let config = Config::from_json_str(&value.to_string()).unwrap();
+        (dir, RuntimeConfig::Dense(Box::new(config)))
+    }
+
+    /// The spec the config records for each expert projection of its MoE layers.
+    fn recorded(cfg: &RuntimeConfig) -> Vec<(usize, ExpertSlot, QuantSpec)> {
+        let RuntimeConfig::Dense(config) = cfg else {
+            unreachable!()
+        };
+        (0..config.n_layers)
+            .flat_map(|layer| {
+                crate::weights::moe_projection_names(config, layer)
+                    .into_iter()
+                    .map(move |(slot, _)| (layer, slot))
+            })
+            .map(|(layer, slot)| {
+                assert!(config.packed_expert_specs.contains_key(&(layer, slot)));
+                (layer, slot, config.packed_expert_spec(layer, slot).unwrap())
+            })
+            .collect()
+    }
+
+    /// Affine experts of 1, 2, 4 and 8 bits stay packed whatever the other
+    /// experts and the top level have, and the config records each tensor's own
+    /// spec (issue #4298). The f32 bank would not fit, so a fallback would be
+    /// refused.
+    #[test]
+    fn a_bank_of_word_aligned_widths_stays_packed() {
+        type Differs = &'static [(&'static str, usize, usize)];
+        type Want = fn(usize, ExpertSlot) -> (usize, usize);
+        let cases: [(&str, usize, Differs, Want); 6] = [
+            // mlx-lm's default GraniteMoE export.
+            ("down", 4, &[(".experts.down_proj", 8, 32)], |_, slot| {
+                (if slot == ExpertSlot::Down { 8 } else { 4 }, 32)
+            }),
+            // An OptiQ-style export: one sensitive layer.
+            ("layer", 4, &[("layers.2.", 8, 32)], |layer, _| {
+                (if layer == 2 { 8 } else { 4 }, 32)
+            }),
+            // A uniform bank that only differs from the top level.
+            ("uniform", 8, &[("experts.", 4, 32)], |_, _| (4, 32)),
+            // The top level itself could not pack.
+            ("top", 6, &[("experts.", 4, 32)], |_, _| (4, 32)),
+            ("shared", 4, &[(".shared_experts.", 8, 16)], |_, slot| {
+                if slot.is_shared() { (8, 16) } else { (4, 32) }
+            }),
+            (
+                "narrow",
+                4,
+                &[(".experts.up_proj", 2, 16), (".experts.gate_proj", 1, 32)],
+                |_, slot| match slot {
+                    ExpertSlot::Up => (2, 16),
+                    ExpertSlot::Gate => (1, 32),
+                    _ => (4, 32),
+                },
+            ),
+        ];
+        for (tag, bits, differs, want) in cases {
+            let (dir, mut cfg) = dots1_checkpoint(&format!("mixed-{tag}"), bits, differs, "BF16");
+            let host = Some(bank_bytes(&cfg) - 1);
+            resolve_with_host(&dir, &mut cfg, "cuda", None, host)
+                .unwrap_or_else(|e| panic!("{tag}: {e}"));
+            assert!(is_packed(&cfg), "{tag}");
+            assert_eq!(cfg.quant_scale_dtype(), QuantScaleDtype::Bf16, "{tag}");
+            let specs = recorded(&cfg);
+            assert_eq!(specs.len(), 2 * 6, "{tag}: two MoE layers");
+            for (layer, slot, spec) in specs {
+                let (bits, group) = want(layer, slot);
+                assert_eq!(
+                    spec,
+                    QuantSpec::affine(bits, group),
+                    "{tag} {layer} {slot:?}"
+                );
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// The graph sizes a packed bank from config.json, so a tensor of another
+    /// width is named here instead of reaching the compiler.
+    #[test]
+    fn a_bank_of_another_width_than_the_config_does_not_pack() {
+        let (dir, mut cfg) = dots1_checkpoint("other-width", 4, &[], "BF16");
+        let RuntimeConfig::Dense(config) = &mut cfg else {
+            unreachable!()
+        };
+        config.moe.as_mut().unwrap().intermediate = 64;
+        cfg.set_packed_experts(Some(PackedExpertSpecs::new()));
+        let err = quant_load::resolve_packed_specs(&dir, &cfg).unwrap_err();
+        assert!(
+            err.contains("experts.down_proj.weight") && err.contains("input width 64"),
+            "{err}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A quantized bank that is not requested packed is dequantized, so an
@@ -457,7 +562,7 @@ mod tests {
     /// can stay packed, and the device runs the packed bank.
     #[test]
     fn a_refusal_suggests_the_packed_bank_only_where_it_works() {
-        let (dir, mut cfg) = dots1_checkpoint("guard-one-width", None, "F16");
+        let (dir, mut cfg) = dots1_checkpoint("guard-one-width", 4, &[], "F16");
         let host = Some(bank_bytes(&cfg) - 1);
         let mut refuse = |device: &str| {
             resolve_with_host(&dir, &mut cfg, device, Some("dequant"), host).unwrap_err()
@@ -476,7 +581,7 @@ mod tests {
     /// are declared f32 (issue #4250).
     #[test]
     fn a_bank_with_f32_scales_stays_packed() {
-        let (dir, mut cfg) = dots1_checkpoint("f32-scales", None, "F32");
+        let (dir, mut cfg) = dots1_checkpoint("f32-scales", 4, &[], "F32");
         // The f32 bank would not fit, so a fallback would be refused.
         let host = Some(bank_bytes(&cfg) - 1);
         resolve_with_host(&dir, &mut cfg, "cuda", None, host).unwrap();
@@ -568,6 +673,26 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// An all-mxfp4 bank stays packed under an affine top level too: the tensors
+    /// decide the format, not the config.
+    #[test]
+    fn an_mxfp4_bank_under_an_affine_top_level_stays_packed() {
+        let (dir, moe) = mxfp4_checkpoint("mxfp4-affine-top", None);
+        let RuntimeConfig::Dense(mut config) = moe else {
+            unreachable!()
+        };
+        config.quantization = Some(QuantConfig::affine(8, 64));
+        let mut cfg = RuntimeConfig::Dense(config);
+        let host = Some(bank_bytes(&cfg) - 1);
+        resolve_with_host(&dir, &mut cfg, "cuda", None, host).unwrap();
+        assert!(is_packed(&cfg));
+        assert_eq!(cfg.quant_scale_dtype(), QuantScaleDtype::U8);
+        for (_, _, spec) in recorded(&cfg) {
+            assert_eq!(spec.mode, QuantMode::Mxfp4);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Only an expert bank packs as mxfp4: a dense mxfp4 checkpoint is refused by
     /// name, so `MLXCEL_XLA_QUANT=packed` reports that it dequantizes at load.
     #[test]
@@ -623,12 +748,12 @@ mod tests {
     #[test]
     fn an_unfittable_dequantized_bank_is_refused_by_name() {
         let why = "model.layers.1.mlp.experts.down_proj.weight is affine 6-bit group 64, \
-                   but the packed path runs the top-level affine 4-bit group 64";
+                   and the packed path unpacks whole u32 words, and 6-bit values straddle them";
         let host = Some(121u128 << 30);
         let reason = F32BankReason::CannotPack(why.to_string());
         let err = refuse_unfittable_f32_bank(&reason, 550u128 << 30, host).unwrap_err();
         for needle in [
-            "mixed-width expert bank is not supported",
+            "affine experts of 1, 2, 4 or 8 bits",
             "experts.down_proj.weight",
             "6-bit",
             "550.0 GiB",
@@ -641,12 +766,13 @@ mod tests {
 
         // The same export is refused by the same tensor when the packed bank is
         // requested, switched off, or unavailable on the device (issue #4243).
-        let six_bit = "model.layers.1.mlp.experts.down_proj.weight";
-        let (dir, mut cfg) = dots1_checkpoint("guard-mixed-width", Some(six_bit), "F16");
+        let stem = "model.layers.1.mlp.experts.down_proj";
+        let six_bit = &format!("{stem}.weight");
+        let (dir, mut cfg) = dots1_checkpoint("guard-mixed-width", 4, &[(stem, 6, 32)], "F16");
         let bank = bank_bytes(&cfg);
         for (device, raw) in [("cuda", None), ("cuda", Some("dequant")), ("metal", None)] {
             let err = resolve_with_host(&dir, &mut cfg, device, raw, Some(bank - 1)).unwrap_err();
-            for needle in [six_bit, "6-bit", "mixed-width expert bank is not supported"] {
+            for needle in [six_bit, "6-bit", "affine experts of 1, 2, 4 or 8 bits"] {
                 assert!(err.contains(needle), "{device} {raw:?}: {needle} in {err}");
             }
             resolve_with_host(&dir, &mut cfg, device, raw, Some(bank)).unwrap();

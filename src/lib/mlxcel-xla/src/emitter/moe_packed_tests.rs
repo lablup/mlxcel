@@ -12,15 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Structural tests for the packed MoE expert bank (issue #3585).
+//! Structural tests for the packed MoE expert bank (issue #3585) and its
+//! per-tensor widths (issue #4298).
 
-use super::builder::{PACKED_EXPERTS_ENV, Precision, packed_experts_with_override};
+use mlxcel_model_spec::quant::QuantSpec;
+
+use super::builder::{Builder, PACKED_EXPERTS_ENV, Precision, Ty, packed_experts_with_override};
 use super::config::{Config, ExpertAct, MoeConfig, MoeScoring};
+use super::hlo_eval_tests::{Eval, Tensor};
 use super::model::emit_moe_probe_dispatch;
 use super::moe::MoeDispatch;
-use super::moe_packed::{PREFILL_CHUNK_BYTES, prefill_chunk_experts};
+use super::moe_packed::{
+    ExpertSlot, PREFILL_CHUNK_BYTES, PackedFormat, PackedParts, PackedProj, prefill_chunk_experts,
+};
+use super::packed_layer_tests::{f16_values, host_dequant_at, metadata, signature, words};
 use super::{emit_decode, emit_decode_ragged, emit_prefill};
-use crate::weights::{QuantPart, WeightSpec, weight_specs};
+use crate::weights::{QuantPart, WeightSpec, moe_projection_names, weight_specs};
 
 const QWEN2_PACKED: &str = include_str!("../../assets/qwen2-moe-packed-tiny/config.json");
 const NEMOTRON_PACKED: &str = include_str!("../../assets/nemotron-h-packed-tiny/config.json");
@@ -37,6 +44,21 @@ fn config(json: &str, packed: bool) -> Config {
 fn unquantized(json: &str) -> Config {
     let mut c = Config::from_json_str(json).expect("fixture config parses");
     c.quantization = None;
+    c
+}
+
+/// `json` with a packed bank whose projections have the specs `spec` gives, as
+/// the loader records them.
+fn with_specs(json: &str, spec: impl Fn(usize, ExpertSlot) -> QuantSpec) -> Config {
+    let mut c = config(json, true);
+    let mut specs = super::PackedExpertSpecs::new();
+    for layer in 0..c.n_layers {
+        for (slot, _) in moe_projection_names(&c, layer) {
+            specs.insert((layer, slot), spec(layer, slot));
+        }
+    }
+    assert!(!specs.is_empty());
+    c.set_packed_experts(Some(specs));
     c
 }
 
@@ -306,4 +328,131 @@ fn packed_experts_env_switch() {
     }
     assert!(!packed_experts_with_override("metal", None));
     assert!(!packed_experts_with_override("metal", Some("packed")));
+}
+
+/// A bank with its table filled in with the top-level spec emits the bytes of a
+/// bank with an empty table, so the uniform goldens hold for a loaded config.
+#[test]
+fn a_filled_uniform_table_emits_the_same_bytes() {
+    for json in [QWEN2_PACKED, NEMOTRON_PACKED, GPT_OSS_MXFP4] {
+        let empty = config(json, true);
+        let top = empty
+            .quantization
+            .as_ref()
+            .expect("quantized")
+            .packed_spec();
+        let filled = with_specs(json, |_, _| top);
+        assert_eq!(graphs(&filled), graphs(&empty));
+        assert_eq!(weight_specs(&filled), weight_specs(&empty));
+    }
+}
+
+/// Each projection is declared at its own width and group: an 8-bit `down` has
+/// twice the packed columns of the 4-bit `gate` and `up`, and the 0xFF mask of
+/// an 8-bit unpack appears only in the mixed graph (issue #4298).
+#[test]
+fn a_mixed_width_bank_declares_each_projection_at_its_own_width() {
+    // Layer 1 is uniform; the shared `up` has a group of its own.
+    let spec = |layer, slot| match (layer, slot) {
+        (0, ExpertSlot::Down) => QuantSpec::affine(8, 64),
+        (0, ExpertSlot::SharedUp) => QuantSpec::affine(4, 32),
+        _ => QuantSpec::affine(4, 64),
+    };
+    let mixed = with_specs(QWEN2_PACKED, spec);
+    let uniform = config(QWEN2_PACKED, true);
+    assert_eq!(weight_specs(&mixed), weight_specs(&uniform));
+    for (g, plain) in graphs(&mixed).iter().zip(graphs(&uniform)) {
+        let args = signature(g);
+        let shape = |layer: usize, arg: &str| {
+            let loc = format!("params['layers'][{layer}]['{arg}");
+            let found = args.iter().find(|(_, _, l)| *l == loc);
+            found.unwrap_or_else(|| panic!("no {loc}")).0.clone()
+        };
+        // Four experts, 64 x 64 projections.
+        assert_eq!(shape(0, "moe_down']"), [4, 64 * 16]);
+        assert_eq!(shape(0, "moe_down'].scales"), [4, 64]);
+        for (layer, arg) in [(0, "moe_gate']"), (0, "moe_up']"), (1, "moe_down']")] {
+            assert_eq!(shape(layer, arg), [4, 64 * 8], "{layer} {arg}");
+        }
+        assert_eq!(shape(0, "moe_shared_up']"), [64, 8]);
+        assert_eq!(shape(0, "moe_shared_up'].biases"), [64, 2]);
+        assert_eq!(shape(0, "moe_shared_down'].biases"), [64, 1]);
+        let byte_masks = |mlir: &str| {
+            mlir.lines()
+                .filter(|l| l.contains("dense<255>") && l.contains("x4xui32>"))
+                .count()
+        };
+        assert!(byte_masks(g) > 0 && byte_masks(&plain) == 0);
+    }
+}
+
+/// The rows both dispatches read from a 4-bit and an 8-bit bank are the host
+/// decoder's, bit for bit. This is a regression check on the unpack: the test
+/// above covers which width each projection gets.
+#[test]
+fn mixed_width_rows_equal_the_host_dequant() {
+    // Four experts of [3, 32], and the experts to gather, with a repeat.
+    let (experts, out, in_) = (4usize, 3usize, 32usize);
+    let picks = [2usize, 0, 3, 2];
+    for (stem, bits, group) in [("gate", 4, 16), ("down", 8, 8)] {
+        let (cols, groups) = (in_ * bits / 32, in_ / group);
+        let mut b = Builder::new();
+        let row = |cols: usize| vec![experts, out * cols];
+        let bank = PackedProj {
+            parts: PackedParts {
+                packed: Builder::arg(0, Ty::new(row(cols), "ui32")),
+                scales: Builder::arg(1, Ty::new(row(groups), "f16")),
+                format: PackedFormat::Affine {
+                    biases: Builder::arg(2, Ty::new(row(groups), "f16")),
+                },
+            },
+            experts: Some(experts),
+            out,
+            in_,
+            bits,
+            group_size: group,
+        };
+        let idx = Builder::arg(3, Ty::new(vec![picks.len(), 1], "i32"));
+        let gathered = bank.gather(&mut b, &idx);
+        let sliced = bank.slice(&mut b, 1, 3);
+        let meta = |part: &str| {
+            let values = f16_values(&metadata(&format!("{stem}.{part}"), experts * out * groups));
+            Tensor::new(row(groups), values)
+        };
+        let packed = words(&format!("{stem}.weight"), experts * out * cols);
+        let args = vec![
+            Tensor::from_u32(row(cols), &packed),
+            meta("scales"),
+            meta("biases"),
+            Tensor::new(vec![4, 1], picks.iter().map(|&e| e as f32).collect()),
+        ];
+        let host = host_dequant_at(stem, experts * out, in_, bits, group);
+        let mut eval = Eval::new(b.body(), args);
+        for (value, chosen) in [(gathered, &picks[..]), (sliced, &[1, 2][..])] {
+            let want: Vec<u32> = chosen
+                .iter()
+                .flat_map(|&e| &host[e * out * in_..][..out * in_])
+                .map(|v| v.to_bits())
+                .collect();
+            let got = eval.get(&value.name);
+            assert_eq!(got.shape, [chosen.len(), out, in_]);
+            let got: Vec<u32> = got.data.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(got, want, "{bits}-bit experts {chosen:?}");
+        }
+    }
+}
+
+/// GraniteMoeHybrid's fused shared projection is one tensor behind two slots,
+/// so both resolve to its one spec.
+#[test]
+fn a_fused_shared_projection_names_one_tensor_for_both_slots() {
+    let c = config(
+        include_str!("../../assets/granitemoehybrid-tiny/config.json"),
+        false,
+    );
+    let names = moe_projection_names(&c, 0);
+    let of = |slot| &names.iter().find(|(s, _)| *s == slot).expect("a slot").1;
+    assert_eq!(of(ExpertSlot::SharedGate), of(ExpertSlot::SharedUp));
+    assert_ne!(of(ExpertSlot::SharedUp), of(ExpertSlot::SharedDown));
+    assert_ne!(of(ExpertSlot::Gate), of(ExpertSlot::Up));
 }

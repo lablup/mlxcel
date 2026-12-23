@@ -148,6 +148,22 @@ pub(super) fn header_tensors(path: &Path) -> Result<HashMap<String, (String, Vec
     Ok(shapes)
 }
 
+/// The quantization `config.json` declares for the module of tensor `name`. A
+/// mixed-width export packs some modules (an MoE router, a few layers' experts
+/// or mixer projections) at their own width (issues #4200 and #4298), so each
+/// tensor is checked at its module's spec. `None` means the module is dense.
+pub(super) fn module_quant(quant: Option<&QuantConfig>, name: &str) -> Option<QuantConfig> {
+    let q = quant?;
+    match name
+        .strip_suffix(".weight")
+        .map(|m| q.plan().declared_for(m))
+    {
+        Some(Ok(Some(spec))) => Some(QuantConfig::affine(spec.bits, spec.group_size)),
+        Some(Ok(None)) => None,
+        _ => Some(q.clone()),
+    }
+}
+
 /// Whether `shape` is a `[out, in]` projection, plain or MLX affine-packed.
 pub(super) fn is_projection(
     shape: &[usize],
@@ -340,23 +356,9 @@ impl Config {
                 ))
             }
         };
-        // A mixed-bit export packs some modules (an MoE router) at their own
-        // width (issue #4200), so each projection is checked at the spec
-        // config.json declares for its module.
-        let module_quant = |name: &str| -> Option<QuantConfig> {
-            let q = quant?;
-            match name
-                .strip_suffix(".weight")
-                .map(|m| q.plan().declared_for(m))
-            {
-                Some(Ok(Some(spec))) => Some(QuantConfig::affine(spec.bits, spec.group_size)),
-                Some(Ok(None)) => None,
-                _ => Some(q.clone()),
-            }
-        };
         let proj = |name: &str, out: usize, in_: usize| -> Result<(), String> {
             let got = shape(name)?;
-            let quant = module_quant(name);
+            let quant = module_quant(quant, name);
             let quant = quant.as_ref();
             let packed = is_packed_projection(got, &[], out, in_, quant);
             expect(
@@ -372,6 +374,8 @@ impl Config {
         let stacked_proj =
             |name: &str, experts: usize, out: usize, in_: usize| -> Result<(), String> {
                 let got = shape(name)?;
+                let quant = module_quant(quant, name);
+                let quant = quant.as_ref();
                 let packed = is_packed_projection(got, &[experts], out, in_, quant);
                 let plain = got.as_slice() == [experts, out, in_];
                 expect(name, plain || packed, format!("[{experts}, {out}, {in_}]"))?;
@@ -692,9 +696,10 @@ impl Config {
         };
         let proj = |name: String, out: usize, in_: usize| -> Result<(), String> {
             let got = shape(&name)?;
+            let quant = module_quant(quant, &name);
             expect(
                 &name,
-                is_projection(got, out, in_, quant),
+                is_projection(got, out, in_, quant.as_ref()),
                 format!("[{out}, {in_}]"),
             )
         };
@@ -849,5 +854,63 @@ mod tests {
         shapes.insert(format!("{stem}.scales"), vec![8, 12, 1]);
         let error = validate_affine_metadata(&shapes, name, &[8], 12, 16, &quant).unwrap_err();
         assert!(error.contains("scales") && error.contains("[8, 12, 2]"));
+    }
+
+    /// An OptiQ Qwen3.5 export stores some `linear_attn` projections at 8 bits
+    /// under a 4-bit default (issue #4298).
+    #[test]
+    fn a_mixed_width_delta_projection_is_checked_at_its_declared_width() {
+        let module = "language_model.model.layers.0.linear_attn.in_proj_qkv";
+        let config = |declared: bool| {
+            let mut v: serde_json::Value =
+                serde_json::from_str(include_str!("../../assets/qwen3-5-moe-tiny/config.json"))
+                    .unwrap();
+            v["quantization"] = serde_json::json!({"bits": 4, "group_size": 8});
+            if declared {
+                v["quantization"][module] = serde_json::json!({"bits": 8, "group_size": 8});
+            }
+            Config::from_json_str(&v.to_string()).unwrap()
+        };
+        let m = "language_model.model.layers.0.linear_attn.";
+        let mut shapes: Vec<(String, Vec<usize>)> = [
+            ("in_proj_qkv.weight", vec![16, 2]),
+            ("in_proj_z.weight", vec![8, 1]),
+            ("in_proj_b.weight", vec![2, 1]),
+            ("in_proj_a.weight", vec![2, 1]),
+            ("conv1d.weight", vec![16, 4, 1]),
+            ("dt_bias", vec![2]),
+            ("A_log", vec![2]),
+            ("norm.weight", vec![4]),
+            ("out_proj.weight", vec![8, 1]),
+        ]
+        .into_iter()
+        .map(|(name, shape)| (format!("{m}{name}"), shape))
+        .collect();
+        let embed = "language_model.model.embed_tokens.weight";
+        shapes.push((embed.to_string(), vec![10, 8]));
+        let attention = [
+            ("q_proj", vec![16, 1]),
+            ("k_proj", vec![4, 1]),
+            ("v_proj", vec![4, 1]),
+            ("o_proj", vec![8, 1]),
+            ("q_norm", vec![4]),
+            ("k_norm", vec![4]),
+        ];
+        for (name, shape) in attention {
+            let name = format!("language_model.model.layers.1.self_attn.{name}.weight");
+            shapes.push((name, shape));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        super::super::recurrent_tests::write_safetensors(
+            &dir.path().join("model.safetensors"),
+            &shapes,
+        );
+        config(true)
+            .validate_recurrent_checkpoint(dir.path())
+            .expect("the declared width is honored");
+        let error = config(false)
+            .validate_recurrent_checkpoint(dir.path())
+            .unwrap_err();
+        assert!(error.contains(module), "{error}");
     }
 }
