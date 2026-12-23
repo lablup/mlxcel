@@ -222,6 +222,7 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
                 topk_group,
                 routed_scaling_factor: f32_or("routed_scaling_factor", 1.0)?,
                 norm_topk_prob: bool_or("moe_renormalize", true)?,
+                norm_eps: mlxcel_model_spec::moe_router::SIGMOID_RENORM_EPS,
             },
             expert_act: ExpertAct::SwiGlu,
             shared,

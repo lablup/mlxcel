@@ -1260,9 +1260,11 @@ fn drop_extra_text_layers(weights: &mut mlxcel_core::weights::WeightMap, num_hid
 /// object already exists. GLM-OCR nests it under `rope_parameters` (not
 /// `rope_scaling`), so feeding the config through unchanged silently yields the
 /// wrong sections. The top-level `partial_rotary_factor` and `rope_theta` come
-/// from the shared transformers 5 lift in `Glm4vTextConfig`'s `Deserialize`
-/// (#2443).
+/// from the shared transformers 5 lift (#2443).
 fn normalize_glm_ocr_rope(text_config: &mut serde_json::Value) -> Result<()> {
+    // Lift before `rope_scaling` is filled below: a config that has one of its
+    // own keeps its flat base over the nested one.
+    mlxcel_core::rope_parameters::lift_rope_parameters(text_config);
     let obj = super::require_object_mut(text_config, "GLM-OCR text_config")?;
     let Some(rp) = obj.get("rope_parameters").cloned() else {
         return Ok(());
@@ -1727,6 +1729,32 @@ mod glm_ocr_loader_tests {
             vec![16, 24, 24]
         );
         assert_eq!(parsed.eos_token_id, Some(vec![59246, 59253]));
+    }
+
+    /// The injected `rope_scaling` must not make the flat base win (#4245).
+    #[test]
+    fn normalize_lets_the_nested_base_win_over_a_flat_one() {
+        let mut cfg = serde_json::json!({
+            "hidden_size": 1536,
+            "num_hidden_layers": 16,
+            "intermediate_size": 4608,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 8,
+            "vocab_size": 59392,
+            "partial_rotary_factor": 0.5,
+            "rope_theta": 500000.0,
+            "rope_parameters": {
+                "rope_type": "default",
+                "mrope_section": [16, 24, 24],
+                "partial_rotary_factor": 1.0,
+                "rope_theta": 10000.0
+            }
+        });
+        normalize_glm_ocr_rope(&mut cfg).unwrap();
+        let parsed: Glm4vTextConfig = serde_json::from_value(cfg).unwrap();
+        assert_eq!(parsed.partial_rotary_factor, 1.0);
+        assert_eq!(parsed.rope_theta, 10000.0);
+        assert_eq!(parsed.rope_scaling.unwrap().mrope_section, [16, 24, 24]);
     }
 
     #[test]

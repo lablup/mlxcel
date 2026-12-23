@@ -399,9 +399,9 @@ mod snapshot_prompt_cache {
         assert!(!Llama4Cache::snapshot_truncatable_to(&after, "layer0", 4));
     }
 
-    /// Issue #2790: the chunked (MoE) layers build `ChunkedKVCache`s, which
-    /// store FP16 whatever the table says, so under `int8` only the dense
-    /// layers (every fourth: 3 and 7 of 8) report `Int8`.
+    /// Issue #2790: the chunked layers build `ChunkedKVCache`s, which store
+    /// FP16 whatever the table says, so under `int8` only the full-attention
+    /// layers (by default every fourth: 3 and 7 of 8) report `Int8`.
     #[test]
     fn llama4_chunked_layers_report_fp16_storage_under_int8() {
         let wrapper = build_wrapper_with_layers(8);
@@ -416,6 +416,89 @@ mod snapshot_prompt_cache {
             })
             .collect();
         assert_eq!(wrapper.kv_cache_storage_modes(), Some(expected));
+    }
+
+    /// The NoPE schedule and the q/k norm eps come from the config (issue
+    /// #4245): transformers' `Llama4TextAttention` reads
+    /// `config.no_rope_layers[layer_idx]` and builds
+    /// `Llama4TextL2Norm(config.rms_norm_eps)`, and Meta's `model.py` takes
+    /// `nope_layer_interval` and `norm_eps` from its `ModelArgs`. mlx-lm
+    /// hard-codes every fourth layer and 1e-6. The OpenXLA reader's
+    /// `llama4_tests` expect the same layer sets.
+    #[test]
+    fn llama4_layer_schedule_and_qk_norm_eps_follow_the_config() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+        let build = |edit: &dyn Fn(&mut TextArgs)| {
+            let mut args = synthetic_args(4);
+            args.use_qk_norm = true;
+            args.rms_norm_eps = 1e-3;
+            edit(&mut args);
+            Llama4CxxModel::from_weights(&synthetic_weights(4), &args)
+        };
+        let rope = |model: &Llama4CxxModel| -> Vec<bool> {
+            model.layers.iter().map(|l| l.self_attn.use_rope).collect()
+        };
+
+        let default = build(&|_| {}).expect("loads");
+        assert_eq!(rope(&default), [true, true, true, false]);
+        let interval = build(&|args| args.no_rope_layer_interval = Some(2)).expect("loads");
+        assert_eq!(rope(&interval), [true, false, true, false]);
+        let listed = build(&|args| {
+            args.no_rope_layer_interval = Some(2);
+            args.no_rope_layers = Some(vec![0, 1, 1, 0]);
+        })
+        .expect("loads");
+        assert_eq!(rope(&listed), [false, true, true, false], "the list wins");
+        for layer in &listed.layers {
+            assert_eq!(layer.self_attn.qk_norm_eps, 1e-3);
+            assert_eq!(layer.self_attn.use_qk_norm, layer.self_attn.use_rope);
+            assert_eq!(layer.chunked, layer.self_attn.use_rope);
+        }
+        let typed = build(&|args| {
+            args.layer_types = Some(
+                ["full_attention", "chunked_attention"]
+                    .iter()
+                    .cycle()
+                    .take(4)
+                    .map(ToString::to_string)
+                    .collect(),
+            );
+        })
+        .expect("loads");
+        let chunked: Vec<bool> = typed.layers.iter().map(|l| l.chunked).collect();
+        assert_eq!(chunked, [false, true, false, true]);
+
+        for edit in [
+            (&|args: &mut TextArgs| args.no_rope_layers = Some(vec![1, 0]))
+                as &dyn Fn(&mut TextArgs),
+            &|args| args.no_rope_layer_interval = Some(0),
+        ] {
+            assert!(build(edit).is_err());
+        }
+
+        // With a full-attention layer 0, decoding past the chunked caches'
+        // front trim still matches a prefill of the same tokens.
+        let wrapper = Pooled::new(Llama4Wrapper::new(listed));
+        let tokens = ids(0..(CHUNK * 2 + 3));
+        let (head, tail) = tokens.split_at(tokens.len() - 5);
+        prefill(&wrapper, SequenceId::from_raw(1), head);
+        let (mut stepped, mut whole) = (Vec::new(), Vec::new());
+        for &token in tail {
+            stepped = decode(&wrapper, SequenceId::from_raw(1), token);
+        }
+        prefill(
+            &wrapper,
+            SequenceId::from_raw(2),
+            &tokens[..tokens.len() - 1],
+        );
+        whole.extend(decode(
+            &wrapper,
+            SequenceId::from_raw(2),
+            tokens[tokens.len() - 1],
+        ));
+        for (s, w) in stepped.iter().zip(&whole) {
+            assert!((s - w).abs() < 2e-3, "{s} != {w}");
+        }
     }
 
     #[test]
@@ -519,6 +602,30 @@ mod snapshot_prompt_cache {
         let len = 2 * CHUNK + 3;
         assert!(model.chunked_prefill_mask(len, 1, &caches).is_none());
         assert!(model.chunked_prefill_mask(len, 2, &caches).is_some());
+    }
+
+    /// The chunked mask spans the keys a chunked layer still holds. A
+    /// full-attention layer 0 is never trimmed, so its cache must not size the
+    /// mask (issue #4245).
+    #[test]
+    fn the_chunk_mask_follows_a_trimmed_cache_behind_a_full_layer_0() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+        let mut args = synthetic_args(2);
+        args.layer_types = Some(vec!["full_attention".into(), "chunked_attention".into()]);
+        let model = Llama4CxxModel::from_weights(&synthetic_weights(2), &args).expect("loads");
+        let mut caches = model.make_llama4_caches();
+        let len = CHUNK + 3;
+        let prompt: Vec<i32> = (0..2 * len).map(|i| i % VOCAB).collect();
+        let prompt = mlxcel_core::from_slice_i32(&prompt, &[2, len]);
+        let _ = model.forward_igqa(&prompt, &mut caches, None);
+        caches[1].maybe_trim_front();
+        assert_eq!(caches[0].start_position(), 0);
+        let start = caches[1].start_position();
+        assert!(start > 0, "the chunked cache was trimmed");
+
+        let mask = model.chunked_prefill_mask(3, 2, &caches).expect("a mask");
+        let shape = mlxcel_core::array_shape(&mask);
+        assert_eq!(shape[shape.len() - 2..], [3, len + 3 - start]);
     }
 
     #[test]
