@@ -714,6 +714,7 @@ impl DFlashBatchedGenerator {
                             &draft_tokens_per_row[r],
                             &self.sampler,
                             history,
+                            &mut None,
                             base_position,
                         )
                         .0

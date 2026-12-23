@@ -38,7 +38,7 @@ use cxx::UniquePtr;
 use super::round_loop::{SpeculativeTarget, argmax_logits_to_array, per_position_logprobs};
 use crate::ffi::{self, MlxArray};
 use crate::generate::SamplingConfig;
-use crate::sampling::{LogprobsConfig, TokenLogprobData};
+use crate::sampling::{LogprobsConfig, SamplerState, TokenLogprobData};
 
 /// What a run of classic steps produced.
 pub(super) struct ClassicRun {
@@ -69,6 +69,8 @@ pub(super) struct ClassicRule<'a> {
     /// The tokens before the first step's draw, `bonus` included. Read only by
     /// a sampled step whose sampler needs history.
     pub(super) history: Vec<i32>,
+    /// The run's penalty state ([`super::sampled_verify::sample_verify_rows`]).
+    pub(super) state: &'a mut Option<SamplerState>,
     /// Absolute position of the first step's token, for a keyed draw (#4135).
     pub(super) base_position: Option<usize>,
     /// Passed to [`SpeculativeTarget::classic_step_forward`].
@@ -82,19 +84,19 @@ impl ClassicRule<'_> {
 
     /// The step's lazy token (`int32`) and the logits its log-probability is
     /// reported from, both of step `step`.
-    fn pick(&self, logits: &MlxArray, step: usize) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+    fn pick(
+        &mut self,
+        logits: &MlxArray,
+        step: usize,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         if self.sampled {
-            let (token, adjusted) = match self.base_position {
-                Some(base) => crate::sampling::sample_token_optimized_at(
-                    logits,
-                    self.sampler,
-                    &self.history,
-                    base + step,
-                ),
-                None => {
-                    crate::sampling::sample_token_optimized(logits, self.sampler, &self.history)
-                }
-            };
+            let (token, adjusted) = super::sampled_verify::sample_with_state(
+                logits,
+                self.sampler,
+                &self.history,
+                self.state,
+                self.base_position.map(|base| base + step),
+            );
             let vocab = ffi::array_shape(logits)[2];
             return (
                 ffi::astype(&token, crate::dtype::INT32),

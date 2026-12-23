@@ -962,6 +962,7 @@ impl DFlashGenerator {
         let reproducible = stream_must_reproduce(&self.sampler);
         let sampled_verify =
             super::sampled_verify::uses_sampled_verify(self.drafter.as_ref(), &self.sampler);
+        let mut sampler_state = None;
         let mut bonus = first_bonus;
         // Committed target hidden rows the drafter has not consumed yet: the
         // last drafted round's accepted rows, then one row per classic step.
@@ -1053,6 +1054,7 @@ impl DFlashGenerator {
                         } else {
                             Vec::new()
                         },
+                        state: &mut sampler_state,
                         base_position: self
                             .prompt_len
                             .map(|len| len + 1 + self.generated_tokens.len()),
@@ -1192,6 +1194,7 @@ impl DFlashGenerator {
                     &draft_tokens,
                     &self.sampler,
                     history,
+                    &mut sampler_state,
                     base_position,
                 );
                 (tokens, Some(adjusted))

@@ -57,6 +57,7 @@ use super::width_policy::{ExpectedThroughputWidth, adaptive_width_enabled};
 use crate::drafter::{Drafter, DrafterError, RowDraftInput};
 use crate::ffi::{self, MlxArray};
 use crate::generate::{LanguageModel, SamplingConfig};
+use crate::sampling::SamplerState;
 
 /// A [`SpeculativeTarget`] that verifies rows holding separate caches in one
 /// forward.
@@ -142,6 +143,8 @@ struct LiveRow<'a, C> {
     position: usize,
     /// Every token before the next one, kept only for a sampler that reads it.
     history: Option<Vec<i32>>,
+    /// The row's own penalty state, following `history`.
+    sampler_state: Option<SamplerState>,
     /// Committed hidden rows the drafter has not consumed, oldest first.
     pending_hidden: Vec<UniquePtr<MlxArray>>,
     /// Committed rows dropped before the oldest pending one.
@@ -287,6 +290,7 @@ impl DFlashRowsGenerator {
                     history.push(row.first_bonus);
                     history
                 }),
+                sampler_state: None,
                 pending_hidden: vec![row.first_hidden],
                 skipped: row.first_hidden_start,
                 remaining: row.max_tokens.saturating_sub(1),
@@ -494,6 +498,7 @@ impl DFlashRowsGenerator {
                         draft,
                         &self.sampler,
                         row.history.clone().unwrap_or_default(),
+                        &mut row.sampler_state,
                         row.position,
                     );
                     &drawn
@@ -594,11 +599,11 @@ impl DFlashRowsGenerator {
     fn draw<C>(
         &self,
         logits: &MlxArray,
-        live: &[LiveRow<'_, C>],
+        live: &mut [LiveRow<'_, C>],
         ahead: usize,
     ) -> UniquePtr<MlxArray> {
         let tokens: Vec<UniquePtr<MlxArray>> = live
-            .iter()
+            .iter_mut()
             .enumerate()
             .map(|(r, row)| {
                 let r = r as i32;
@@ -606,6 +611,7 @@ impl DFlashRowsGenerator {
                     &crate::utils::slice_axis(logits, 0, r, r + 1),
                     &self.sampler,
                     row.history.as_deref().unwrap_or_default(),
+                    &mut row.sampler_state,
                     row.position + ahead,
                 );
                 ffi::reshape(&token, &[1, 1])

@@ -34,6 +34,7 @@ use crate::drafter::Drafter;
 use crate::drafter::dflash::drafter::sampler_is_greedy;
 use crate::ffi::{self, MlxArray};
 use crate::generate::SamplingConfig;
+use crate::sampling::{SamplerState, try_sample_token_optimized_with_state};
 use crate::sampling_keyed::KeyedDraw;
 use cxx::UniquePtr;
 
@@ -85,25 +86,41 @@ pub fn sampled_verify_serves(sampler: &SamplingConfig) -> bool {
 /// `base_position + i`, so a seeded, unfiltered sampler takes the keyed draw
 /// plain decode takes at that position and acceptance is "the draft equals the
 /// target's keyed draw" (#4135). `None` keeps the unkeyed draw.
+///
+/// `state` is the sequence's penalty state, kept from block to block. The
+/// history only grows by committed tokens (a rejected draft never enters it),
+/// so a full-history penalty absorbs the new tokens, as plain decode does,
+/// instead of reading the whole prompt again for every draw.
 pub(crate) fn sample_verify_rows(
     logits: &MlxArray,
     draft: &[i32],
     sampler: &SamplingConfig,
     history: Vec<i32>,
+    state: &mut Option<SamplerState>,
     base_position: Option<usize>,
 ) -> (Vec<i32>, UniquePtr<MlxArray>) {
-    sample_rows_with(
-        logits,
-        draft,
-        sampler,
-        history,
-        |row, history, i| match base_position {
-            Some(base) => {
-                crate::sampling::sample_token_optimized_at(row, sampler, history, base + i)
-            }
-            None => crate::sampling::sample_token_optimized(row, sampler, history),
-        },
-    )
+    sample_rows_with(logits, draft, sampler, history, |row, history, i| {
+        sample_with_state(row, sampler, history, state, base_position.map(|b| b + i))
+    })
+}
+
+/// One lazy draw after `history` with the sequence's penalty state, keyed when
+/// `position` is given and the sampler is in the keyed scope.
+///
+/// Used by: [`sample_verify_rows`], [`sample_window_token`],
+/// `ClassicRule::pick`.
+pub(super) fn sample_with_state(
+    logits: &MlxArray,
+    sampler: &SamplingConfig,
+    history: &[i32],
+    state: &mut Option<SamplerState>,
+    position: Option<usize>,
+) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+    let keyed = position.and_then(|position| KeyedDraw::for_row(sampler, position));
+    // Only a feedback sampler reads the host here, and none gets this far
+    // ([`sampled_verify_serves`]).
+    try_sample_token_optimized_with_state(logits, sampler, history, state, keyed)
+        .unwrap_or_else(|e| panic!("sampler host read failed: {e}"))
 }
 
 /// [`sample_verify_rows`] for one row of a window, whose first token takes
@@ -116,10 +133,11 @@ pub(super) fn sample_window_row(
     draft: &[i32],
     sampler: &SamplingConfig,
     history: Vec<i32>,
+    state: &mut Option<SamplerState>,
     base_position: usize,
 ) -> Vec<i32> {
     sample_rows_with(logits, draft, sampler, history, |row, history, i| {
-        sample_window_token(row, sampler, history, base_position + i)
+        sample_window_token(row, sampler, history, state, base_position + i)
     })
     .0
 }
@@ -138,6 +156,7 @@ pub(super) fn sample_window_token(
     logits: &MlxArray,
     sampler: &SamplingConfig,
     history: &[i32],
+    state: &mut Option<SamplerState>,
     position: usize,
 ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
     if let Some(seed) = sampler.seed
@@ -150,7 +169,7 @@ pub(super) fn sample_window_token(
         let [high, low] = draw.key_words();
         ffi::random_seed(u64::from(high) << 32 | u64::from(low));
     }
-    crate::sampling::sample_token_optimized_at(logits, sampler, history, position)
+    sample_with_state(logits, sampler, history, state, Some(position))
 }
 
 /// The walk both variants share; `draw(row, history, i)` samples row `i`.
@@ -159,7 +178,7 @@ fn sample_rows_with(
     draft: &[i32],
     sampler: &SamplingConfig,
     history: Vec<i32>,
-    draw: impl Fn(&MlxArray, &[i32], usize) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>),
+    mut draw: impl FnMut(&MlxArray, &[i32], usize) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>),
 ) -> (Vec<i32>, UniquePtr<MlxArray>) {
     let shape = ffi::array_shape(logits);
     let rows = shape[1] as usize;

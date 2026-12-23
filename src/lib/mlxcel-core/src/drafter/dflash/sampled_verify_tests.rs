@@ -314,6 +314,7 @@ fn a_filtered_seeded_burst_draws_once_per_token() {
             sampler: &sampler,
             sampled: true,
             history: Vec::new(),
+            state: &mut None,
             base_position: None,
             reproducible: true,
         },
@@ -341,6 +342,7 @@ fn the_token_bias_is_applied_once_to_a_classic_step() {
                 sampler: &sampler,
                 sampled,
                 history: Vec::new(),
+                state: &mut None,
                 base_position: None,
                 reproducible: true,
             },
@@ -401,7 +403,8 @@ fn sampled_rows_report_the_penalty_adjusted_logits() {
         ..SamplingConfig::default()
     };
     let logits = ffi::zeros(&[1, 2, VOCAB as i32], crate::dtype::FLOAT32);
-    let (tokens, adjusted) = super::sample_verify_rows(&logits, &[], &sampler, vec![0], None);
+    let (tokens, adjusted) =
+        super::sample_verify_rows(&logits, &[], &sampler, vec![0], &mut None, None);
     assert_eq!(tokens.len(), 1, "no draft: only the bonus row is sampled");
     assert_ne!(tokens[0], 0, "the penalized token is never drawn");
     assert_eq!(ffi::array_shape(&adjusted), vec![1, 1, VOCAB as i32]);
@@ -411,4 +414,44 @@ fn sampled_rows_report_the_penalty_adjusted_logits() {
         "token 0 carries the presence penalty: {row:?}"
     );
     assert!(row[1..].iter().all(|&v| v.abs() < 1e-6), "{row:?}");
+}
+
+/// A full-history penalty follows the sequence through one state that absorbs
+/// each new token once: block after block draws what a rebuild over the whole
+/// history draws, with the rejected drafts left out.
+#[test]
+fn a_full_history_penalty_carries_its_state_from_block_to_block() {
+    let sampler = SamplingConfig {
+        repetition_penalty: 1.7,
+        presence_penalty: 0.4,
+        frequency_penalty: 0.3,
+        ..SamplingConfig::greedy()
+    };
+    assert!(sampler.penalty_last_n < 0);
+    let mut state = None;
+    let mut history = vec![2, 2, 0];
+    for block in 0..12 {
+        let logits: Vec<f32> = (0..3)
+            .flat_map(|i| TABLE[(block + i) % VOCAB].map(|p| 2.0 + p.ln()))
+            .collect();
+        let logits = ffi::from_slice_f32(&logits, &[1, 3, VOCAB as i32]);
+        // The first draft is what the target draws, the second is not.
+        let (first, _) =
+            super::sample_verify_rows(&logits, &[], &sampler, history.clone(), &mut None, None);
+        let draft = [first[0], -1];
+        let sample = |state: &mut _| {
+            super::sample_verify_rows(&logits, &draft, &sampler, history.clone(), state, None)
+        };
+        let (rebuilt, rebuilt_rows) = sample(&mut None);
+        let (tokens, rows) = sample(&mut state);
+        assert_eq!(tokens.len(), 2, "one draft accepted, then the bonus");
+        assert_eq!(tokens, rebuilt, "block {block}");
+        assert_eq!(
+            crate::utils::array_to_vec_f32(&rows),
+            crate::utils::array_to_vec_f32(&rebuilt_rows),
+            "block {block}"
+        );
+        history.extend(tokens);
+    }
+    assert!(state.is_some(), "the state is kept between blocks");
 }
