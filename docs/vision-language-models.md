@@ -414,7 +414,7 @@ What the fallback costs and what it does not provide:
 - Frames count against the per-request image budget (`--max-images`, default 16). A request that goes over it is refused before decoding, and the refusal names the frame count, the caller's own image count and the limit.
 - There is no temporal encoding. The model sees an ordered set of pictures and the sentence saying they are one video, with no timestamps and no motion between frames.
 
-Muse Glimmer refuses `--video` and `video_url` on both front ends. A checkpoint with no vision tower refuses video. `GET /props` reports `video: true` for both native and fallback families; the server log line `model <id> has no native video path; sending K of N sampled frames from <file> as ordered images` shows that the fallback was used.
+Muse Glimmer does not use this fallback: the original 1.0 and 1.5 releases take video natively, and a conversion whose `processor_config.json` declares no `video_processor` refuses `--video` and `video_url` on both front ends. A checkpoint with no vision tower refuses video. `GET /props` reports `video: true` for both native and fallback families; the server log line `model <id> has no native video path; sending K of N sampled frames from <file> as ordered images` shows that the fallback was used.
 
 ---
 

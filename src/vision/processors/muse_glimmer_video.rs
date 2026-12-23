@@ -12,22 +12,31 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Muse Glimmer 1.5 video preprocessing (issue #4131).
+//! Muse Glimmer video preprocessing: 1.5 (issue #4131) and the original 1.0
+//! release (issue #4323).
 //!
-//! Follows the ExecuTorch reference at 3c0b0e2a0c
+//! 1.5 follows the ExecuTorch reference at 3c0b0e2a0c
 //! (`runtime/engine/muse_glimmer_video_sampling.h`, `vision/preprocess.h`,
-//! `vision/precompute.py`, `runtime/prompt_preparation.cpp`):
+//! `vision/precompute.py`, `runtime/prompt_preparation.cpp`), 1.0 the
+//! transformers one at fe275240 (`video_processing_muse_glimmer.py`,
+//! `processing_muse_glimmer.py`). Sampling, labels and prompt layout are the
+//! same; `video_compression_ratio` selects how a pair becomes tokens:
 //!
 //! - A clip of `n` frames lasting `d` seconds takes
 //!   `max(2, floor(min(num_frames, n, d * fps) / 2) * 2)` samples at source
 //!   indices `k * (n - 1) / (samples - 1)`, paired in order. Each pair is
 //!   labelled `Time: {t:.1}s` with `t` its first frame's index times `d / n`.
-//! - Every pair of a clip shares one grid: the image rule on 56-pixel cells
-//!   (`2 * patch * merge`) under `min(max_video_frame_tokens, max_image_tokens
-//!   / video_compression_ratio)` cells, one output token per cell.
+//! - Every pair of a clip shares one grid: the image rule on cells of `patch *
+//!   merge * sqrt(ratio)` pixels under `min(max_video_frame_tokens,
+//!   max_image_tokens / ratio)` cells, one output token per cell. The cell is
+//!   56 pixels on 1.5 (ratio 4) and the image path's 28 on 1.0 (ratio 1).
 //! - A pair fills the two temporal slots of the patch kernel (first frame in
-//!   slot 0); the tower output is averaged over each 2x2 patch block before
-//!   the usual 2x2 pixel shuffle, so `video_compression_ratio` is 4.
+//!   slot 0). With ratio 4 the tower output is averaged over each 2x2 patch
+//!   block before the usual 2x2 pixel shuffle; with ratio 1 it goes to the
+//!   pixel shuffle directly, as an image does.
+//! - The 1.0 release declares no ratio, and 1.0 and 1.5 name the same
+//!   processor class, so an absent ratio means 1 only on a 1.0 model config.
+//!   MLX conversions that ship no `video_processor` take no video.
 //! - Request budgets: 20 MiB of encoded media, at most 8 images and 8 videos,
 //!   16 Mi resized pixels for still images, and 96 Mi resized pixels for
 //!   images and every sampled video frame together. A clip may not exceed
@@ -37,10 +46,15 @@ use std::path::Path;
 
 use image::DynamicImage;
 use image::imageops::FilterType;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 
 use super::muse_glimmer::{MuseGlimmerImageProcessor, smart_resize};
 
+/// The refusal for a checkpoint without a `video_processor`.
+pub(crate) const NO_VIDEO_PROCESSOR: &str = "this Muse Glimmer checkpoint declares no video \
+     processor in processor_config.json (the original Glimmer 1.0 and 1.5 releases do; some \
+     MLX conversions drop it)";
 /// Encoded image and video bytes per prompt.
 pub const MAX_MEDIA_BYTES: u64 = 20 * 1024 * 1024;
 /// Images, and separately videos, per prompt.
@@ -54,14 +68,20 @@ pub const MAX_SOURCE_FRAMES: usize = 18_000;
 
 const TIMESTAMP_PREFIX: &str = "Time: ";
 
+/// The class both releases name in `video_processor_type`.
+const VIDEO_PROCESSOR_CLASS: &str = "MuseGlimmerVideoProcessor";
+
 /// The `video_processor` block of `processor_config.json`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MuseGlimmerVideoProcessor {
     pub fps: f64,
     pub num_frames: usize,
     pub max_frame_tokens: usize,
+    /// Patch-grid pooling before the pixel shuffle: 1 (none, Glimmer 1.0) or
+    /// 4 (2x2 mean, Glimmer 1.5).
     pub compression_ratio: usize,
-    /// Pixel cell of one output token: `2 * patch_size * merge_size`.
+    /// Pixel cell of one output token: `patch_size * merge_size *
+    /// sqrt(compression_ratio)`.
     pub cell: usize,
     pub patch_size: usize,
     pub image_max_tokens: usize,
@@ -77,10 +97,18 @@ struct RawVideoProcessor {
     fps: Option<f64>,
     num_frames: Option<usize>,
     max_video_frame_tokens: Option<usize>,
-    video_compression_ratio: Option<usize>,
+    video_processor_type: Option<String>,
+    /// Kept raw, so a declared `null` or non-integer is refused by name
+    /// instead of reading as absent.
+    #[serde(default, deserialize_with = "declared_value")]
+    video_compression_ratio: Option<Value>,
     patch_size: Option<usize>,
     merge_size: Option<usize>,
     temporal_patch_size: Option<usize>,
+}
+
+fn declared_value<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 /// One sampled pair of a clip: source frame indices and the timestamp label.
@@ -93,8 +121,9 @@ pub struct MuseGlimmerVideoPair {
 
 impl MuseGlimmerVideoProcessor {
     /// The checkpoint's video processor, or `None` when its
-    /// `processor_config.json` declares none (Glimmer 1.0). A declared one
-    /// this runtime does not reproduce is an error.
+    /// `processor_config.json` declares none (MLX conversions such as the
+    /// 1.0 `-4bit` ones). A declared one this runtime does not reproduce is an
+    /// error.
     pub fn from_model_dir(
         model_path: &Path,
         image: &MuseGlimmerImageProcessor,
@@ -113,25 +142,41 @@ impl MuseGlimmerVideoProcessor {
         let Some(video) = parsed.video_processor else {
             return Ok(None);
         };
-        Self::from_raw(video, image).map(Some)
+        let compression_ratio = match &video.video_compression_ratio {
+            Some(declared) => declared_compression_ratio(declared)?,
+            None => {
+                ensure_glimmer_1_0_video(model_path, video.video_processor_type.as_deref())?;
+                1
+            }
+        };
+        Self::from_raw(video, compression_ratio, image).map(Some)
     }
 
-    fn from_raw(raw: RawVideoProcessor, image: &MuseGlimmerImageProcessor) -> Result<Self, String> {
+    fn from_raw(
+        raw: RawVideoProcessor,
+        compression_ratio: usize,
+        image: &MuseGlimmerImageProcessor,
+    ) -> Result<Self, String> {
         let patch_size = raw.patch_size.unwrap_or(image.patch_size);
         let merge = raw.merge_size.unwrap_or(image.merge_size);
         let temporal = raw.temporal_patch_size.unwrap_or(image.temporal_patch_size);
-        let compression_ratio = raw.video_compression_ratio.unwrap_or(4);
-        if patch_size != image.patch_size || merge != 2 || temporal != 2 || compression_ratio != 4 {
+        if patch_size != image.patch_size || merge != 2 || temporal != 2 {
             return Err(format!(
-                "Muse Glimmer video supports the 1.5 layout (patch {}, merge 2, temporal 2, \
-                 compression 4); processor_config.json declares patch {patch_size}, merge \
-                 {merge}, temporal {temporal}, compression {compression_ratio}",
+                "Muse Glimmer video supports patch {}, merge 2, temporal 2; \
+                 processor_config.json declares patch {patch_size}, merge {merge}, temporal \
+                 {temporal}",
                 image.patch_size
             ));
         }
+        // The side of the pooled patch block, and the release's own defaults.
+        let (pool, default_frames, default_tokens) = match compression_ratio {
+            1 => (1, 96, 144),
+            4 => (2, 600, 256),
+            other => return Err(unsupported_ratio(&other)),
+        };
         let fps = raw.fps.unwrap_or(2.0);
-        let num_frames = raw.num_frames.unwrap_or(600);
-        let max_frame_tokens = raw.max_video_frame_tokens.unwrap_or(256);
+        let num_frames = raw.num_frames.unwrap_or(default_frames);
+        let max_frame_tokens = raw.max_video_frame_tokens.unwrap_or(default_tokens);
         if !(fps.is_finite() && fps > 0.0) || num_frames < 2 || max_frame_tokens == 0 {
             return Err(format!(
                 "Muse Glimmer video processor needs fps > 0, num_frames >= 2 and \
@@ -143,7 +188,7 @@ impl MuseGlimmerVideoProcessor {
             num_frames,
             max_frame_tokens,
             compression_ratio,
-            cell: 2 * patch_size * merge,
+            cell: patch_size * merge * pool,
             patch_size,
             image_max_tokens: image.max_image_tokens,
         })
@@ -259,18 +304,87 @@ impl MuseGlimmerVideoProcessor {
     }
 }
 
-/// Whether the checkpoint at `model_path` declares the Glimmer 1.5 video
-/// processor. An unreadable or invalid one is not video-capable.
-pub fn muse_glimmer_supports_video(model_path: &Path) -> bool {
-    // The checkpoint's own image processor, as the loader uses it.
-    let Ok(image) = MuseGlimmerImageProcessor::from_model_dir(model_path, &Default::default())
-    else {
-        return false;
-    };
-    matches!(
-        MuseGlimmerVideoProcessor::from_model_dir(model_path, &image),
-        Ok(Some(_))
+fn unsupported_ratio(declared: &dyn std::fmt::Display) -> String {
+    format!(
+        "Muse Glimmer video supports video_compression_ratio 1 (Glimmer 1.0) and 4 (Glimmer \
+         1.5); processor_config.json declares compression {declared}"
     )
+}
+
+fn declared_compression_ratio(declared: &Value) -> Result<usize, String> {
+    match declared.as_u64() {
+        Some(1) => Ok(1),
+        Some(4) => Ok(4),
+        _ => Err(unsupported_ratio(declared)),
+    }
+}
+
+/// Check that a `video_processor` without `video_compression_ratio` is
+/// Glimmer 1.0's. The 1.5 release names the same class and differs only by
+/// declaring the ratio, so the model config decides: 1.5 is recognized by its
+/// packed `fractional_q4` weights or its `ij` position table, which a
+/// re-quantized 1.5 conversion keeps.
+fn ensure_glimmer_1_0_video(model_path: &Path, class: Option<&str>) -> Result<(), String> {
+    let refuse = |why: String| {
+        Err(format!(
+            "Muse Glimmer processor_config.json declares a video_processor without \
+             video_compression_ratio, which only Glimmer 1.0 does, but {why}"
+        ))
+    };
+    if class != Some(VIDEO_PROCESSOR_CLASS) {
+        return refuse(format!(
+            "its video_processor_type is {} instead of {VIDEO_PROCESSOR_CLASS}",
+            class.unwrap_or("absent")
+        ));
+    }
+    let config = mlxcel_core::weights::read_regular_file_bounded(
+        &model_path.join("config.json"),
+        mlxcel_core::weights::MAX_CONFIG_JSON_BYTES,
+    )
+    .map_err(|e| e.to_string())
+    .and_then(|raw| {
+        serde_json::from_str::<Value>(&crate::models::sanitize_config_json(&raw))
+            .map_err(|e| e.to_string())
+    });
+    let config = match config {
+        Ok(config) => config,
+        Err(err) => return refuse(format!("config.json is not readable: {err}")),
+    };
+    let model_type = config.get("model_type").and_then(Value::as_str);
+    if model_type != Some("muse_glimmer") {
+        return refuse(format!(
+            "config.json declares model_type {}",
+            model_type.unwrap_or("absent")
+        ));
+    }
+    let ij_positions = config
+        .pointer("/vision_config/use_ij_pos_encoding")
+        .and_then(Value::as_bool)
+        == Some(true);
+    if ij_positions || crate::loading::muse_glimmer_fractional_q4::declares_fractional_q4(&config) {
+        return refuse("config.json is a Glimmer 1.5 one".to_string());
+    }
+    Ok(())
+}
+
+/// Why the checkpoint at `model_path` takes no video, or `None` when it does:
+/// it declares no video processor, or one this runtime refuses.
+pub fn muse_glimmer_video_refusal(model_path: &Path) -> Option<String> {
+    // The checkpoint's own image processor, as the loader uses it.
+    let video = MuseGlimmerImageProcessor::from_model_dir(model_path, &Default::default())
+        .and_then(|image| MuseGlimmerVideoProcessor::from_model_dir(model_path, &image));
+    match video {
+        Ok(Some(_)) => None,
+        Ok(None) => Some(NO_VIDEO_PROCESSOR.to_string()),
+        Err(err) => Some(err),
+    }
+}
+
+/// Whether the checkpoint at `model_path` declares a video processor this
+/// runtime reproduces (Glimmer 1.0 or 1.5). An unreadable or invalid one is
+/// not video-capable.
+pub fn muse_glimmer_supports_video(model_path: &Path) -> bool {
+    muse_glimmer_video_refusal(model_path).is_none()
 }
 
 #[cfg(test)]

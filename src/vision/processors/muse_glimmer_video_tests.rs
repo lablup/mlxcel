@@ -23,6 +23,21 @@ const GLIMMER_15_VIDEO: &str = r#"{
                       "video_compression_ratio": 4}
 }"#;
 
+/// The `video_processor` block of `meta-models/Muse-Glimmer-30B`, verbatim.
+const GLIMMER_10_VIDEO: &str = r#"{
+  "video_processor": {
+    "do_convert_rgb": true, "do_normalize": true, "do_rescale": true, "do_resize": true,
+    "do_sample_frames": true, "fps": 2.0, "image_mean": [0.5, 0.5, 0.5],
+    "image_std": [0.5, 0.5, 0.5], "max_video_frame_tokens": 144, "merge_size": 2,
+    "num_frames": 96, "patch_size": 14, "resample": 1, "rescale_factor": 0.00392156862745098,
+    "return_metadata": true, "temporal_patch_size": 2,
+    "video_processor_type": "MuseGlimmerVideoProcessor"
+  }
+}"#;
+
+const GLIMMER_10_CONFIG: &str =
+    r#"{"model_type": "muse_glimmer", "vision_config": {"model_type": "muse_glimmer_vision"}}"#;
+
 fn image_processor() -> MuseGlimmerImageProcessor {
     MuseGlimmerImageProcessor::from_vision_config(&Default::default())
 }
@@ -33,6 +48,22 @@ fn processor_from(config: &str) -> Result<Option<MuseGlimmerVideoProcessor>, Str
     MuseGlimmerVideoProcessor::from_model_dir(dir.path(), &image_processor())
 }
 
+fn processor_with_config(
+    processor: &str,
+    config: &str,
+) -> Result<Option<MuseGlimmerVideoProcessor>, String> {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("processor_config.json"), processor).unwrap();
+    std::fs::write(dir.path().join("config.json"), config).unwrap();
+    MuseGlimmerVideoProcessor::from_model_dir(dir.path(), &image_processor())
+}
+
+fn glimmer_10() -> MuseGlimmerVideoProcessor {
+    processor_with_config(GLIMMER_10_VIDEO, GLIMMER_10_CONFIG)
+        .unwrap()
+        .unwrap()
+}
+
 fn glimmer_15() -> MuseGlimmerVideoProcessor {
     processor_from(GLIMMER_15_VIDEO).unwrap().unwrap()
 }
@@ -41,7 +72,7 @@ fn glimmer_15() -> MuseGlimmerVideoProcessor {
 fn only_a_declared_1_5_video_processor_enables_video() {
     let video = glimmer_15();
     assert_eq!((video.cell, video.max_pair_tokens()), (56, 256));
-    // Glimmer 1.0 ships an image processor only.
+    // An MLX conversion that ships an image processor only.
     assert_eq!(
         processor_from(r#"{"image_processor": {"patch_size": 14}}"#).unwrap(),
         None
@@ -119,4 +150,88 @@ fn a_pair_fills_both_temporal_slots_in_order() {
     let first = &rows[..patch_dim];
     assert!(first[..patch_dim / 2].iter().all(|&v| v == 1.0));
     assert!(first[patch_dim / 2..].iter().all(|&v| v == -1.0));
+}
+
+/// Expected sizes are transformers' `smart_resize(h, w, 28, 144)` at
+/// fe275240 (issue #4323).
+#[test]
+fn the_released_1_0_processor_uses_the_28_pixel_grid_without_compression() {
+    let video = glimmer_10();
+    assert_eq!((video.compression_ratio, video.cell), (1, 28));
+    assert_eq!((video.fps, video.num_frames), (2.0, 96));
+    assert_eq!(video.max_pair_tokens(), 144);
+    for ((h, w), want, tokens) in [
+        ((360, 640), (252, 448), 144),
+        ((720, 1280), (252, 448), 144),
+        ((224, 224), (224, 224), 64),
+        ((480, 640), (280, 364), 130),
+        ((1280, 720), (448, 252), 144),
+    ] {
+        let size = video.frame_size(h, w);
+        assert_eq!(size, want, "{w}x{h}");
+        assert_eq!(video.pair_tokens(size.0, size.1), tokens, "{w}x{h}");
+    }
+    // The clip limit is the checkpoint's 96 frames, not 1.5's 600.
+    assert_eq!(video.sample_indices(3000, 100.0).unwrap().len(), 96);
+    // Fields 1.0 leaves out take its class defaults, not 1.5's.
+    let bare = r#"{"video_processor": {"video_processor_type": "MuseGlimmerVideoProcessor"}}"#;
+    let bare = processor_with_config(bare, GLIMMER_10_CONFIG)
+        .unwrap()
+        .unwrap();
+    assert_eq!((bare.num_frames, bare.max_frame_tokens), (96, 144));
+}
+
+/// 1.0 and 1.5 name the same processor class, so a missing ratio is read as
+/// 1.0's only when the model config is 1.0's; anything else is refused.
+#[test]
+fn a_missing_ratio_is_refused_off_glimmer_1_0() {
+    for (config, why) in [
+        (
+            r#"{"model_type": "muse_glimmer",
+                "quantization_config": {"quant_method": "fractional_q4"}}"#,
+            "Glimmer 1.5",
+        ),
+        (
+            r#"{"model_type": "muse_glimmer", "vision_config": {"use_ij_pos_encoding": true}}"#,
+            "Glimmer 1.5",
+        ),
+        (r#"{"model_type": "qwen2_vl"}"#, "qwen2_vl"),
+        ("{", "not readable"),
+    ] {
+        let err = processor_with_config(GLIMMER_10_VIDEO, config).unwrap_err();
+        assert!(
+            err.contains("video_compression_ratio") && err.contains(why),
+            "{config}: {err}"
+        );
+    }
+    // No config.json at all, and a class that is not 1.0's.
+    assert!(processor_from(GLIMMER_10_VIDEO).is_err());
+    let other = GLIMMER_10_VIDEO.replace("MuseGlimmerVideoProcessor", "OtherVideoProcessor");
+    let err = processor_with_config(&other, GLIMMER_10_CONFIG).unwrap_err();
+    assert!(err.contains("OtherVideoProcessor"), "{err}");
+}
+
+#[test]
+fn a_malformed_or_unsupported_ratio_is_refused_by_name() {
+    for ratio in ["null", "\"4\"", "4.0", "-1", "0", "2", "16", "true"] {
+        let processor = GLIMMER_10_VIDEO.replace(
+            r#""fps": 2.0"#,
+            &format!(r#""fps": 2.0, "video_compression_ratio": {ratio}"#),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("processor_config.json"), processor).unwrap();
+        std::fs::write(dir.path().join("config.json"), GLIMMER_10_CONFIG).unwrap();
+        assert!(!muse_glimmer_supports_video(dir.path()), "{ratio}");
+        let reason = muse_glimmer_video_refusal(dir.path()).unwrap();
+        assert!(
+            reason.contains("video_compression_ratio") && reason.contains(ratio),
+            "{ratio}: {reason}"
+        );
+    }
+    // A declared 1 is Glimmer 1.0's method spelled out.
+    let one = GLIMMER_10_VIDEO.replace(
+        r#""fps": 2.0"#,
+        r#""fps": 2.0, "video_compression_ratio": 1"#,
+    );
+    assert_eq!(processor_from(&one).unwrap().unwrap(), glimmer_10());
 }
