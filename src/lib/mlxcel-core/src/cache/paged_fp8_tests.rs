@@ -398,6 +398,73 @@ fn paged_decode_split_matches_the_gathered_window() {
     }
 }
 
+/// The bf16 split read rounds once, to nearest: at Gemma 4's score range its
+/// output is the f32 attention rounded to bf16, except where f32 rounding
+/// moves a value across a bf16 rounding boundary. The dense decode kernel is
+/// held to the same limit, so a paged greedy stream that parts from a dense
+/// one is not a fault of the paged read (issue #4331). The RMS limit of the tests above would pass a truncating
+/// cast; that would miss about half of the values here.
+#[test]
+fn paged_decode_split_rounds_the_f32_attention_to_nearest() {
+    if !ffi::paged_attention_kernels_available() || !ffi::default_device_is_gpu() {
+        return;
+    }
+    if crate::hardware::gpu_backend_kind() != crate::hardware::GpuBackendKind::Cuda {
+        return;
+    }
+    for (hq, hkv, d) in [(32, 16, 256), (32, 4, 512), (16, 8, 256), (16, 1, 512)] {
+        for n in [17usize, 140, 1024] {
+            let k = random(40 + n as u32, hkv, n as i32, d, dtype::BFLOAT16);
+            let v = random(60 + n as u32, hkv, n as i32, d, dtype::BFLOAT16);
+            let q = random(7, hq, 1, d, dtype::BFLOAT16);
+            let scale = 10.0 / (d as f32).sqrt();
+            let mut p = pool(1, PagedKvDtype::Native);
+            p.set_slab_blocks(128).unwrap();
+            let mut state = PagedSequenceState::new(p.layout());
+            p.write_prefill(&mut state, 0, &k, &v).unwrap();
+            let (pk, pv) = p.single_slab_tensors(0).expect("single slab");
+            assert!(ffi::paged_decode_split_eligible(&q, pk, pv));
+            let (paged, outcome) = p
+                .paged_decode_batched_with_floor(&q, &[&state], 0, scale, 0)
+                .unwrap();
+            let paged = paged.unwrap_or_else(|| panic!("fused decode declined: {outcome:?}"));
+            // SAFETY: a null mask means no mask; the arrays outlive the call.
+            let dense = unsafe {
+                ffi::fast_scaled_dot_product_attention(&q, &k, &v, scale, std::ptr::null())
+            };
+
+            let wide = |x: &MlxArray| ffi::astype(&ffi::repeat(x, hq / hkv, 1), dtype::FLOAT32);
+            let scores = ffi::multiply(
+                &ffi::matmul(
+                    &ffi::astype(&q, dtype::FLOAT32),
+                    &ffi::transpose_axes(&wide(&k), &[0, 1, 3, 2]),
+                ),
+                &ffi::full_f32(&[1], scale, dtype::FLOAT32),
+            );
+            let exact = ffi::matmul(&ffi::softmax(&scores, -1), &wide(&v));
+            let nearest = to_f32(&ffi::astype(&exact, dtype::BFLOAT16));
+            let missed = |out: &MlxArray| {
+                assert_eq!(ffi::array_dtype(out), dtype::BFLOAT16);
+                let out = to_f32(out);
+                let wrong = out.iter().zip(&nearest).filter(|(a, b)| a != b).count();
+                wrong as f64 / nearest.len() as f64
+            };
+            let (paged, dense) = (missed(&paged), missed(&dense));
+            eprintln!(
+                "{hq}/{hkv} heads d {d} n {n}: not nearest, paged {paged:.5} dense {dense:.5}"
+            );
+            assert!(paged < 0.01, "paged d {d} n {n}: {paged} of the values");
+            // The dense decode kernel serves groups of up to 8 query heads. At
+            // 16 (Gemma 4 12B's global layers) MLX's unfused fallback rounds
+            // the scores and weights to bf16 as well, so only the paged read
+            // is held to the limit there.
+            if hq / hkv <= 8 {
+                assert!(dense < 0.01, "dense d {d} n {n}: {dense} of the values");
+            }
+        }
+    }
+}
+
 /// Forty rows put more than one wave of CTAs on a B200 at both head dims
 /// (640 sliding, 160 global), which takes the narrow four-warp ring
 /// (Report Step 84) instead of the eight-warp one. It must still give the

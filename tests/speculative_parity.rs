@@ -112,6 +112,15 @@ use common::{repo_binary_path, repo_model_dir};
 #[path = "speculative_parity/gemma4_batched.rs"]
 mod gemma4_batched;
 
+/// The near-tie rule of `mlxcel-xla`, compiled from its source: that crate is
+/// optional and this target builds without it.
+#[allow(dead_code)]
+#[path = "../src/lib/mlxcel-xla/src/divergence.rs"]
+mod divergence;
+
+#[path = "speculative_parity/gemma4_paged.rs"]
+mod gemma4_paged;
+
 #[path = "speculative_parity/qwen35_dflash_harness.rs"]
 mod qwen35_dflash_harness;
 

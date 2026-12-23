@@ -5620,8 +5620,21 @@ pub struct Gemma4Model {
 
 impl Gemma4Model {
     pub fn load<P: AsRef<Path>>(model_dir: P) -> Result<(Self, ModelArgs), String> {
-        let model_dir = model_dir.as_ref();
+        Self::load_weights_as(model_dir.as_ref(), false)
+    }
 
+    /// [`Self::load`] with every 16-bit float weight widened to f32, so the
+    /// whole forward and its KV cache run in f32: a reference that tells bf16
+    /// rounding from a defect. Widening the input alone does not do it, since
+    /// MLX's CUDA build promotes bf16 with f32 to bf16.
+    ///
+    /// Used by: the paged classic decode parity test (issue #4331).
+    #[doc(hidden)]
+    pub fn load_widened_to_f32<P: AsRef<Path>>(model_dir: P) -> Result<(Self, ModelArgs), String> {
+        Self::load_weights_as(model_dir.as_ref(), true)
+    }
+
+    fn load_weights_as(model_dir: &Path, widen_to_f32: bool) -> Result<(Self, ModelArgs), String> {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
@@ -5656,6 +5669,18 @@ impl Gemma4Model {
         // benefit from the strip already embedded in that function.
         crate::models::strip_gemma4_kv_shared_weights(&mut weights, &config_value);
         crate::models::sanitize_tied_embeddings(&mut weights, &config_value);
+        if widen_to_f32 {
+            use mlxcel_core::dtype;
+            for weight in weights.values_mut() {
+                if matches!(
+                    mlxcel_core::array_dtype(weight),
+                    dtype::BFLOAT16 | dtype::FLOAT16
+                ) {
+                    *weight = mlxcel_core::astype(weight, dtype::FLOAT32);
+                    mlxcel_core::eval(weight);
+                }
+            }
+        }
         let mut model = Self::from_weights(&weights, &args)?;
         model._weight_backing = weight_backing;
 
