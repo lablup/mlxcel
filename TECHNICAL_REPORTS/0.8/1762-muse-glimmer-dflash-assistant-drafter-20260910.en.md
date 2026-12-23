@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-10
 **Author**: mlxcel maintainers
-**Reviewer**: implementation plus a pre-merge review round
 **Status**: Completed (validated on Apple M5 Max / Metal against `models/muse-glimmer-30b-4bit` paired with `models/muse-glimmer-30b-assistant-bf16`; the `--workspace` gate was not run locally because the machine is shared, and the narrow scopes plus CI cover it)
 **Languages**: Rust, Markdown
 **Risk Level**: Medium (a third family joins the DFlash round loop, the loop's verify width stops being fixed for the first time, and a family that previously rejected every `--draft-*` flag now accepts one drafter)

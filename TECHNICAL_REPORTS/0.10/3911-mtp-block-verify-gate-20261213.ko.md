@@ -1,7 +1,6 @@
-# PR #3911 - Mellum과 Nemotron-H의 블록 MTP verify를 게이트로 제공
+# 기술 보고서: PR #3911 - Mellum과 Nemotron-H의 블록 MTP verify를 게이트로 제공
 
 **작성일**: 2026-12-13
-**리뷰어**: -
 **상태**: 후속 조치 필요 (작성 시점에 draft로 열려 있음; #3878을 닫음; 처리량 목표는 문서화된 음성 결과이며 후속은 #3912)
 **언어**: Rust
 **위험도**: 중간 (출시된 두 drafter의 verify forward를 변경함; 모든 블록 폭은 바이트 동일성 probe로 보호되고 `MLXCEL_MTP_VERIFY_BLOCK=0`으로 기존 경로를 복원할 수 있음)

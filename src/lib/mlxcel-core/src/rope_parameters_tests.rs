@@ -28,15 +28,54 @@ fn nested_theta_and_partial_factor_fill_absent_flat_keys() {
 }
 
 #[test]
-fn flat_keys_win_and_null_flat_keys_do_not() {
+fn nested_values_replace_flat_ones() {
+    // transformers 5 `convert_rope_params_to_dict`: `rope_parameters` values
+    // first, then the flat keys (#4245).
     let mut config = json!({
         "rope_theta": 500000.0,
         "partial_rotary_factor": null,
         "rope_parameters": {"rope_theta": 123456.0, "partial_rotary_factor": 0.5}
     });
     lift_rope_parameters(&mut config);
-    assert_eq!(config["rope_theta"], 500000.0);
+    assert_eq!(config["rope_theta"], 123456.0);
     assert_eq!(config["partial_rotary_factor"], 0.5);
+}
+
+/// A non-empty legacy `rope_scaling` replaces the whole `rope_parameters` block
+/// in transformers 5 (`rope_scaling or self.rope_parameters`), so the flat base
+/// applies. An empty one, or a per-layer-type block, does not.
+#[test]
+fn legacy_rope_scaling_keeps_the_flat_base() {
+    let mut config = json!({
+        "rope_theta": 500000.0,
+        "rope_scaling": {"type": "linear", "factor": 2.0},
+        "rope_parameters": {"rope_theta": 123456.0, "rope_type": "default"}
+    });
+    lift_rope_parameters(&mut config);
+    assert_eq!(config["rope_theta"], 500000.0);
+    assert_eq!(
+        config["rope_scaling"],
+        json!({"type": "linear", "factor": 2.0})
+    );
+
+    config["rope_scaling"] = json!({});
+    config["rope_parameters"] = json!({
+        "rope_theta": 123456.0, "rope_type": "linear", "factor": 4.0
+    });
+    lift_rope_parameters(&mut config);
+    assert_eq!(config["rope_theta"], 123456.0);
+    assert_eq!(
+        config["rope_scaling"],
+        json!({"type": "linear", "factor": 4.0})
+    );
+
+    let mut per_layer = json!({
+        "rope_theta": 500000.0,
+        "rope_scaling": {"type": "linear", "factor": 2.0},
+        "rope_parameters": {"full_attention": {"rope_theta": 123456.0, "rope_type": "default"}}
+    });
+    lift_rope_parameters(&mut per_layer);
+    assert_eq!(per_layer["rope_theta"], 123456.0);
 }
 
 #[test]

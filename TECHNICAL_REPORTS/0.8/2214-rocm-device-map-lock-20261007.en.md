@@ -1,11 +1,8 @@
 # Technical Report: PR #2214 - Lock the Device Map in rocm::device()
 
 **Date**: 2026-10-07
-
 **Status**: Implemented and verified on the gfx1151 host (ROCm/HIP); code head `05368e26` on main `454500b9`, PR open, pending merge. Closes #2197 (part of #1801).
-
 **Languages**: C++ and HIP (ROCm overlay `device.cpp`, `device.h`, `event.hip`), Rust (new `tests/rocm_device_map_concurrency.rs`), Markdown (`patches-rocm/LOCAL_FIXES.md`)
-
 **Risk Level**: Low. The race is latent on every host that exists today, the change adds one uncontended shared lock to the per-primitive lookup, and no kernel, argument or result changes. The one new behavior is that `Device` objects and the HIP event pool are now leaked, so their destructors no longer run at exit. Metal and CUDA code paths are untouched.
 
 ## Executive Summary

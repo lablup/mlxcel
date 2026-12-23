@@ -9,7 +9,7 @@
 
 ## Executive Summary
 
-PR #1101 adds first-class Meta Muse Glimmer 30B support to mlxcel for the pinned dense BF16 checkpoint. It integrates the mixed-cache text decoder, vision preprocessing and fusion, CLI and continuous-batching server routes, Muse recipient/reasoning channels, and bounded ATEM tool calls while rejecting unsupported execution modes at startup.
+PR #1101 adds Meta Muse Glimmer 30B support to mlxcel for the pinned dense BF16 checkpoint. It integrates the mixed-cache text decoder, vision preprocessing and fusion, CLI and continuous-batching server routes, Muse recipient/reasoning channels, and bounded ATEM tool calls while rejecting unsupported execution modes at startup.
 
 The final review found one stale CLI help assertion after the documented GB10 qualification replaced the earlier pending-qualification message. Commit `d4ba28ac` aligns that contract test; no blocking correctness, security, or performance issue remains in the Muse scope.
 
@@ -133,7 +133,7 @@ The implementation also adds model detection and metadata, checkpoint fixtures, 
 
 ### 5.1 Cache Shape Is Part of the Model Architecture
 
-Mixed sliding/full attention is not only a memory optimization. It changes state lifetime and therefore must be represented in batching, sequence identity, snapshot, restore, and long-context tests.
+Mixed sliding/full attention changes state lifetime as well as memory footprint, so it must be represented in batching, sequence identity, snapshot, restore, and long-context tests.
 
 ### 5.2 Stream Filtering Must Preserve Position Accounting
 

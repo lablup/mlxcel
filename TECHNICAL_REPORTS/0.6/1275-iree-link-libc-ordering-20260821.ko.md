@@ -1,5 +1,10 @@
 # 기술 보고서: PR #1275 - IREE 아카이브 뒤에 libc 링크
 
+**작성일**: 2026-08-21
+**상태**: 완료
+**언어**: Rust
+**위험도**: 낮음
+
 ## 요약
 
 `--features cuda,xla-iree`로는 통합 테스트를 하나도 링크할 수 없었다. CUDA 호스트에서 OpenXLA 백엔드를 쓰는 가장 자연스러운 feature 조합인데도 그랬다. IREE 런타임 아카이브가 참조하는 `__stack_chk_guard`가 미해결로 남고, ld는 동적 링커를 "DSO missing from command line"으로 지목했다. 수정은 한 항목이다. `build.rs`의 `IREE_CUDA_HOME` 레시피에서 IREE 아카이브 **뒤에** `-lc`를 다시 놓는다.

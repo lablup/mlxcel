@@ -1,11 +1,8 @@
 # Technical Report: PR #2038 - nanochat Text Model
 
 **Date**: 2026-09-29
-
 **Status**: Implemented and validated locally on M1 Ultra against a HuggingFace oracle; pending merge (GB10 CI runner unavailable).
-
 **Languages**: Rust
-
 **Risk Level**: Low (new model family; the only shared change is a load-time dtype exclusion keyed on `model_type == "nanochat"`)
 
 ## Executive Summary

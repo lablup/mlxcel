@@ -1,11 +1,8 @@
 # Technical Report: PR #2235 - An mxfp4 Arm for the Warp-Shared gather_qmv Kernel
 
 **Date**: 2026-10-08
-
 **Status**: Implemented and verified on the gfx1151 host (ROCm/HIP); code head `16be6bf9` on main `6cd0139d`, PR open, pending merge. Closes #2178.
-
 **Languages**: C++/HIP (ROCm overlay `qmm.hip`), Rust (new test in `tests/rocm_mxfp4_quant.rs`, edited `tests/rocm_gather_qmm_expert_batched.rs`), Markdown (`patches-rocm/LOCAL_FIXES.md`, benchmark page)
-
 **Risk Level**: Low to medium. The new path is on by default for bf16 mxfp4 `gather_qmm` at group size 32 with `K % 32 == 0`, so every gpt-oss decode step runs it. It sums in a different order than the per-row kernel, so a few bf16 outputs differ in the last bit. `MLX_ROCM_GATHER_QMV_USE_WARP=0` restores the previous kernel. f16 and f32 mxfp4, mxfp8 and affine dispatch are unchanged. Metal and CUDA code paths are untouched.
 
 ## Executive Summary

@@ -1,7 +1,9 @@
-# PR #2947: Count only decode-window tokens in the /metrics decode histogram
+# Technical Report: PR #2947 - Count only decode-window tokens in the /metrics decode histogram
 
 **Date**: 2026-11-11
 **Status**: Completed (closes #2938; `make verify-test` and workspace clippy pass)
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

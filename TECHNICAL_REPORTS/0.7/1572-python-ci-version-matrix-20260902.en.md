@@ -161,8 +161,8 @@ Local validation (uv-managed interpreters, prior to pushing to CI):
 
 | Interpreter | `pip install -e "python[dev]"` | `pytest python/tests -m "not e2e" -q` |
 |---|---|---|
-| 3.9.6 (system CPython) | Resolved cleanly | 43 passed, 2 deselected |
-| 3.11.10 (uv-managed) | Resolved cleanly | 43 passed, 2 deselected |
-| 3.13.5 (uv-managed) | Resolved cleanly | 43 passed, 2 deselected |
+| 3.9.6 (system CPython) | Resolved without errors | 43 passed, 2 deselected |
+| 3.11.10 (uv-managed) | Resolved without errors | 43 passed, 2 deselected |
+| 3.13.5 (uv-managed) | Resolved without errors | 43 passed, 2 deselected |
 
 `ruff check`, `ruff format --check`, and `mypy python/src` were additionally run against the 3.11 environment and passed with no findings.

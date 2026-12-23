@@ -1,7 +1,6 @@
 # Technical Report: PR #3054 - fix(inference): bound the Qwen 3.5 long-prompt prefill peak
 
 **Date**: 2026-11-15
-**Reviewer**: -
 **Status**: Completed
 **Languages**: Rust, Bash, Markdown
 **Risk Level**: Medium

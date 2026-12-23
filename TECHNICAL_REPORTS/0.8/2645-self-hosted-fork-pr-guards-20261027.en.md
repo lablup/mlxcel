@@ -1,4 +1,4 @@
-# PR #2645: Skip self-hosted CI jobs for pull requests from forks
+# Technical Report: PR #2645 - Skip self-hosted CI jobs for pull requests from forks
 
 **Date**: 2026-10-27
 **Status**: Completed

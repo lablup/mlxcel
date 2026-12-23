@@ -1,7 +1,9 @@
-# PR #2972: Preserve float32 precision in CUDA multivariate_normal and Rust reference top_p_filter
+# Technical Report: PR #2972 - Preserve float32 precision in CUDA multivariate_normal and Rust reference top_p_filter
 
-- **Date**: 2026-11-12
-- **Status**: Completed (closes #2971)
+**Date**: 2026-11-12
+**Status**: Completed (closes #2971)
+**Languages**: Rust, C++
+**Risk Level**: Low
 
 ## Executive Summary
 

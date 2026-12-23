@@ -1,8 +1,9 @@
-# PR #2324: Ship the WebUI release docs and list --webui in --help
+# Technical Report: PR #2324 - Ship the WebUI release docs and list --webui in --help
 
 **Date**: 2026-10-16
 **Status**: Implemented and verified on CUDA (GB10) with a real checkpoint before merge; reverse proxy and part of the integration matrix are not verified (see "Not verified and follow-up")
-**Risk**: Low (help output, docs, NOTICE and one test tightening; no runtime serving path changes)
+**Languages**: Rust, Python
+**Risk Level**: Low (help output, docs, NOTICE and one test tightening; no runtime serving path changes)
 
 ## Summary
 

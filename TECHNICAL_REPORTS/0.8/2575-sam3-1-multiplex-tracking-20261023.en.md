@@ -1,7 +1,6 @@
-# PR #2575: Add SAM 3.1 multiplex tracking
+# Technical Report: PR #2575 - Add SAM 3.1 multiplex tracking
 
 **Date**: 2026-10-23
-**Reviewer**: -
 **Status**: Partial (implementation, central integration, ROCm parity, CLI validation, clippy, and repository contracts complete; final PR CI pending)
 **Languages**: Rust, Python, Markdown
 **Risk Level**: High
@@ -49,7 +48,7 @@ Unit coverage exercises 3 objects with padding, a full 16-object bucket, and 17 
 
 The pinned `mlx-community/sam3.1-bf16` revision contains 1,961 F32 tensors. Runtime probes confirm that all 1,961 loaded parameters remain F32, preprocessed inputs are F32, and tracker logits and scores are F32. The loader therefore preserves the data actually stored in the checkpoint instead of coercing it based on the repository name.
 
-This differs from the SAM 3 BF16 acceptance path, which remains covered independently. The PR also reruns real affine 4-bit SAM 3 inference to ensure that the shared loader and detector refactor did not break quantized weights.
+This differs from the SAM 3 BF16 acceptance path, which remains covered independently. The PR also reruns real affine 4-bit SAM 3 inference to verify that the shared loader and detector refactor did not break quantized weights.
 
 ### 3.4 Bound failure before allocation-heavy transforms
 

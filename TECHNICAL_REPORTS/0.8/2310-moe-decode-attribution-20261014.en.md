@@ -1,8 +1,9 @@
-# PR #2310: Attribute the MoE Decode Gap at the M = 1 Expert Gather
+# Technical Report: PR #2310 - Attribute the MoE Decode Gap at the M = 1 Expert Gather
 
-- **Date**: 2026-10-14
-- **Status**: Implemented, reviewed, formatted, and verified
-- **Risk**: Low (benchmark attribution document, Inkling single-token fused MoE routing, and DeepSeek-V4 gather-index sharing)
+**Date**: 2026-10-14
+**Status**: Implemented, reviewed, formatted, and verified
+**Languages**: Rust, C++
+**Risk Level**: Low (benchmark attribution document, Inkling single-token fused MoE routing, and DeepSeek-V4 gather-index sharing)
 
 ## Summary
 

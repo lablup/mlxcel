@@ -1,4 +1,4 @@
-# PR #4258 - Bounds and overflow checks on config dimensions in the OpenXLA readers
+# Technical Report: PR #4258 - Bounds and overflow checks on config dimensions in the OpenXLA readers
 
 **Date**: 2026-12-23
 **Status**: Complete, report recorded before merge (closes #4244, part of epic #4242)

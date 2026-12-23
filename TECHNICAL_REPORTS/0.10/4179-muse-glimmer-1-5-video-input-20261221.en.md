@@ -1,4 +1,4 @@
-# PR #4179 - Muse Glimmer 1.5 video input
+# Technical Report: PR #4179 - Muse Glimmer 1.5 video input
 
 **Date**: 2026-12-21
 **Status**: Complete (closes #4131, part of epic #4136)

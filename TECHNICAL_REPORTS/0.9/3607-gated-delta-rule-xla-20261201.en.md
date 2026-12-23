@@ -1,7 +1,6 @@
-# PR #3607: A gated delta-rule primitive for the OpenXLA backend, gated against HF fp32
+# Technical Report: PR #3607 - A gated delta-rule primitive for the OpenXLA backend, gated against HF fp32
 
 **Date**: 2026-12-01
-**Reviewer**: -
 **Status**: PR open (closes #3352, epic #564). Validated on IREE `local-task` (llvm-cpu on a GB10 host) and `hip` (gfx1151). Not reachable from any model graph: wiring is #3353 and #3354.
 **Languages**: Rust, Python, Bash
 **Risk Level**: Low

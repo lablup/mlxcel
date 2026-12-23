@@ -2,7 +2,6 @@
 
 **Date**: 2026-11-15
 **Status**: PR open (draft, closes #3047)
-**Reviewer**: -
 **Languages**: Rust
 **Risk Level**: Medium
 

@@ -1,5 +1,10 @@
 # Technical Report: PR #1273 - Handle PromptCacheWarmup in the OpenXLA worker
 
+**Date**: 2026-08-21
+**Status**: Completed
+**Languages**: Rust, YAML
+**Risk Level**: Low
+
 ## Executive Summary
 
 `main` did not compile under `--features xla-iree`. PR #1154 added the `ModelRequest::PromptCacheWarmup` variant and updated the three workers it knew about, but not the OpenXLA one, leaving a non-exhaustive `match`. The fix is a five-line arm that drops the job.

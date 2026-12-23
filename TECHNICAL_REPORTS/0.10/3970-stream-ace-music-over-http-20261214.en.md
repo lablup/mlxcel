@@ -1,13 +1,8 @@
-# PR #3970: Stream ACE-Music songs over HTTP while they are written
+# Technical Report: PR #3970 - Stream ACE-Music songs over HTTP while they are written
 
 **Date**: 2026-12-14
-
-**Reviewer**: -
-
 **Status**: Completed (Closes #3943; nobody has listened to any output, and whether one client should be limited needs a maintainer decision)
-
 **Languages**: Rust, Python (CI allowlist)
-
 **Risk Level**: Medium (streaming is opt-in, but the finished WAV of `POST /v1/audio/music` now goes through the new reply too, and a slow reader can hold the only music worker)
 
 ## Executive Summary

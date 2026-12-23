@@ -1,8 +1,9 @@
-# PR #2207: Qwen 3.5 DFlash verify byte-identical to decode on CUDA
+# Technical Report: PR #2207 - Qwen 3.5 DFlash verify byte-identical to decode on CUDA
 
 **Date**: 2026-10-07
 **Status**: Implemented and verified on CUDA (GB10); Metal unchanged by construction
-**Risk**: Medium (the CUDA DFlash verify path and the CUDA exactness probe for the Qwen 3.5 family; removes a CUDA-wide decline)
+**Languages**: C++
+**Risk Level**: Medium (the CUDA DFlash verify path and the CUDA exactness probe for the Qwen 3.5 family; removes a CUDA-wide decline)
 
 ## Summary
 

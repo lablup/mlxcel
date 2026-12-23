@@ -696,3 +696,76 @@ fn deepseek_v2_last_row_logits_match_the_full_forward() {
         crate::models::last_row_logits_harness::TOKENS,
     );
 }
+
+/// The gate weights of the shipped `modeling_deepseek.py` (`MoEGate.forward`,
+/// issue #4245): with `norm_topk_prob` the picks are divided by their sum and
+/// `routed_scaling_factor` is not applied; without it, or with one expert per
+/// token, they are scaled only. transformers and mlx-lm always scale.
+#[test]
+fn deepseek_v2_gate_renormalizes_or_scales_the_picks() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let prefix = "model.layers.0.mlp";
+    let (experts, hidden, inter) = (4, 2, 2);
+    let mut weights = WeightMap::new();
+    // Logits 2, 1, 0, -1 for the input `[1, 0]`.
+    weights.insert(
+        format!("{prefix}.gate.weight"),
+        mlxcel_core::from_slice_f32(&[2., 0., 1., 0., 0., 0., -1., 0.], &[experts, hidden]),
+    );
+    for (name, shape) in [
+        ("gate_proj", [experts, inter, hidden]),
+        ("up_proj", [experts, inter, hidden]),
+        ("down_proj", [experts, hidden, inter]),
+    ] {
+        weights.insert(
+            format!("{prefix}.switch_mlp.{name}.weight"),
+            mlxcel_core::ones(&shape, mlxcel_core::dtype::FLOAT32),
+        );
+    }
+    let x = mlxcel_core::from_slice_f32(&[1., 0.], &[1, 1, hidden]);
+    let total = 2f32.exp() + 1f32.exp() + 1.0 + (-1f32).exp();
+    let (p0, p1) = (2f32.exp() / total, 1f32.exp() / total);
+
+    for (norm_topk_prob, top_k, want) in [
+        (true, 2, vec![p1 / (p0 + p1), p0 / (p0 + p1)]),
+        (false, 2, vec![2.5 * p1, 2.5 * p0]),
+        (true, 1, vec![2.5 * p0]),
+    ] {
+        let mut args = mla_test_args();
+        args.n_routed_experts = Some(experts as usize);
+        args.num_experts_per_tok = Some(top_k);
+        args.routed_scaling_factor = 2.5;
+        args.norm_topk_prob = norm_topk_prob;
+        let block = super::load_moe_block(&weights, &args, prefix).expect("MoE block loads");
+        let (_, scores) = block.gate.forward(&x);
+        let mut got = to_vec_f32(&scores);
+        got.sort_by(f32::total_cmp);
+        assert_eq!(got.len(), want.len());
+        for (g, w) in got.iter().zip(&want) {
+            assert!(
+                (g - w).abs() < 1e-5,
+                "norm_topk_prob={norm_topk_prob} top_k={top_k}: {got:?} != {want:?}"
+            );
+        }
+    }
+}
+
+/// The shipped `DeepseekV2Attention` multiplies `softmax_scale` by the square
+/// of `yarn_get_mscale(factor, mscale_all_dim)`, and the attention scale is the
+/// helper the OpenXLA reader uses.
+#[test]
+fn deepseek_v2_attention_scale_applies_the_yarn_mscale_squared() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut args = mla_test_args();
+    // DeepSeek-V2-Lite's `rope_scaling`.
+    args.rope_scaling = serde_json::from_str(
+        r#"{"beta_fast": 32, "beta_slow": 1, "factor": 40, "mscale": 0.707,
+            "mscale_all_dim": 0.707, "original_max_position_embeddings": 4096, "type": "yarn"}"#,
+    )
+    .expect("rope_scaling parses");
+    let attn = super::load_mla_attention(&mla_test_weights(&args, 7), &args, ATTN_PREFIX)
+        .expect("attention loads");
+    let mscale = 0.1 * 0.707 * 40f32.ln() + 1.0;
+    let want = (args.q_head_dim() as f32).powf(-0.5) * mscale * mscale;
+    assert!((attn.scale - want).abs() < 1e-6, "{} != {want}", attn.scale);
+}

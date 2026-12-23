@@ -1,9 +1,9 @@
-# PR #3778: Serve the Qwen4-35B-A3B DFlash2 drafter on qwen4_exp targets
+# Technical Report: PR #3778 - Serve the Qwen4-35B-A3B DFlash2 drafter on qwen4_exp targets
 
 **Date**: 2026-12-04
 **Status**: Open draft (closes #3771; review findings fixed, one acceptance criterion reported as unmet)
-**Language**: Rust (DFlash2 drafter config and attention in `mlxcel-core`, the `qwen4_exp` DFlash target, server DFlash dispatch), Markdown (`docs/supported-models.md`)
-**Risk**: Medium. Output stays byte-identical to classic decode because every draft is verified, so a wrong capture or pairing costs acceptance and speed, not text. The risk is a silent slowdown: a mismatched drafter that binds without an error.
+**Languages**: Rust (DFlash2 drafter config and attention in `mlxcel-core`, the `qwen4_exp` DFlash target, server DFlash dispatch), Markdown (`docs/supported-models.md`)
+**Risk Level**: Medium. Output stays byte-identical to classic decode because every draft is verified, so a wrong capture or pairing costs acceptance and speed, not text. The risk is a silent slowdown: a mismatched drafter that binds without an error.
 
 ## Summary
 

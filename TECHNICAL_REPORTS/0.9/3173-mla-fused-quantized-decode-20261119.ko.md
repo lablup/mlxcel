@@ -1,7 +1,8 @@
 # 기술 보고서: PR #3173 - fused Metal decode 커널이 int8 MLA latent를 직접 읽도록 변경
 
-**날짜**: 2026-11-19
+**작성일**: 2026-11-19
 **상태**: 완료
+**언어**: Rust
 **위험도**: 낮음 (Metal, int8 latent, 2048 key 이하 window에만 적용되고 나머지는 #3155 composed 경로를 그대로 씀)
 
 ## 요약

@@ -1,8 +1,9 @@
-# PR #1878: Reliable FFT numeric and plan-cache probes
+# Technical Report: PR #1878 - Reliable FFT numeric and plan-cache probes
 
 **Date**: 2026-10-15
 **Status**: Implemented and validated on CUDA
-**Risk**: Low; standalone diagnostic example only
+**Languages**: Rust
+**Risk Level**: Low; standalone diagnostic example only
 
 ## Summary
 

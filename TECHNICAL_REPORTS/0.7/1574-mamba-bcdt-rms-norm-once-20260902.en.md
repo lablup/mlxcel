@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-02
 **Author**: mlxcel maintainers
-**Reviewer**: pending
 **Status**: Completed
 **Languages**: Rust
 **Risk Level**: Low
@@ -23,7 +22,7 @@
 
 ### 1.2 Existing Issues
 
-- **Double normalization**: `ssm_step` called `self.mixer_norm(&self.mixer_norm(&x))` for each of `delta`, `B`, `C`, doubling the norm launches over what the architecture calls for. The result is not simply "twice as expensive for the same answer": renormalizing an already near-unit-RMS tensor rescales it again by roughly `1/sqrt(1+eps)`, so the second pass is a small additional numerical perturbation on top of the correct value, not a true no-op.
+- **Double normalization**: `ssm_step` called `self.mixer_norm(&self.mixer_norm(&x))` for each of `delta`, `B`, `C`, doubling the norm launches over what the architecture calls for. Renormalizing an already near-unit-RMS tensor rescales it again by roughly `1/sqrt(1+eps)`, so the second pass adds a small numerical perturbation on top of the extra cost instead of acting as a no-op.
 - **Per-call allocation**: the old `rms_norm_no_scale` helper built a fresh `ones` array shaped to the tensor's last dimension on every call, purely to reuse the weighted `fast_rms_norm` kernel. The bridge already exposes a weight-less variant (`fast_rms_norm_no_weight`) that needs no such allocation, and other model families (`gemma3n.rs`, `gemma4.rs`, `falcon_ocr.rs`) already use it.
 
 ### 1.3 Risk Assessment
@@ -83,7 +82,7 @@ The issue's own diagnosis states that applying the weight-less RMS norm twice is
 | Option | Pros | Cons |
 |--------|------|------|
 | Option A: `allclose`-based tolerance check between "once" and "twice" outputs | Simple, matches existing test style elsewhere in the codebase | Not tight enough to catch the actual regression; a `1e-5`-scale tolerance would likely swallow the `~5e-7` difference |
-| Option B: full `ssm_step`-level numerical test with hand-computed expected values (as sketched in the issue) | Exercises the real call path end-to-end | Requires constructing a full `MambaBlock` with real `x_proj`/`dt_proj` weights and working through the softplus/state-update math by hand; substantially more test code for the same regression coverage |
+| Option B: full `ssm_step`-level numerical test with hand-computed expected values (as sketched in the issue) | Exercises the real call path end-to-end | Requires constructing a full `MambaBlock` with real `x_proj`/`dt_proj` weights and working through the softplus/state-update math by hand; much more test code for the same regression coverage |
 | **Chosen: Option C: `array_equal` (bit-exact) at the `mixer_norm` boundary** | Directly and reliably distinguishes "applied once" from "applied twice" regardless of how numerically close the two results are, since a second kernel pass introduces at least ULP-level differences; minimal test scaffolding | Does not exercise the full `ssm_step` numerical pipeline (softplus, state update); relies on the assumption that two independent kernel evaluations are not bit-identical, which held in local verification |
 
 **Rationale:**

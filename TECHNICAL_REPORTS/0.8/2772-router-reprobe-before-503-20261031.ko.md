@@ -1,6 +1,6 @@
-# PR #2772: 503 응답 전에 down 상태의 prefill peer를 다시 probe하기
+# 기술 보고서: PR #2772 - 503 응답 전에 down 상태의 prefill peer를 다시 probe하기
 
-**날짜**: 2026-10-31 (머지 전 작성, PR은 draft 상태로 열려 있음)
+**작성일**: 2026-10-31 (머지 전 작성, PR은 draft 상태로 열려 있음)
 **상태**: base bebdd62c 위에서 7726ef31로 구현 완료, 이후 57b9f9e5에서 origin/main과 머지(ab7b8509의 #2769를 가져오며, 이 PR의 코드는 건드리지 않음). PR 본문의 로컬 게이트는 7726ef31 기준으로 GB10(spark-102)에서 통과. 작성 시점에 worktree에서 두 번째 로컬 게이트가 실행 중이었고 호스팅 CI는 일부 대기 중이었음(`cargo-fmt`, `cargo-clippy`, `cargo-deny`, `CPU-only link`, `OpenXLA feature compile`, `python tooling tests`, `WebUI bundle`, `WebUI installed artifact` 포함)
 **언어**: Rust, Markdown
 **위험도**: 낮음 (wire, API, 플래그 변경 없음. `/health`와 503 메시지는 그대로. prefill 호스트가 연결 시도를 응답 없이 버리는 경우 거절 응답이 re-probe를 최대 500 ms 기다릴 수 있음)

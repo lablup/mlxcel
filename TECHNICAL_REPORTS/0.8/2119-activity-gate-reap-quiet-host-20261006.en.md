@@ -1,11 +1,8 @@
 # Technical Report: PR #2119 - Reap leaked Activity gate servers and wait for a quiet host
 
 **Date**: 2026-10-06
-
 **Status**: Implemented and verified on the GB10 CI runner; pending merge.
-
 **Languages**: Python (gate host helper, verifier), YAML (workflow)
-
 **Risk Level**: Low. The change touches one CI job. It signals only processes that carry the job's identity and have no controlling terminal, and the passing path's graceful shutdown requirement is unchanged.
 
 ## Executive Summary
@@ -40,7 +37,7 @@ The WebUI Activity performance gate on the GB10 runner leaked its server wheneve
 - a working directory in a verifier run directory;
 - a `HOME` in a verifier run directory.
 
-`HOME` is the only handle that reaches Chromium. Playwright launches the browser `detached`, so it sits in its own process group with the repository as its working directory, but it inherits the verifier's environment, which sets `HOME=<run dir>/home`. `GITHUB_*` variables cannot serve as a handle, because `clean_env` drops them. A process counts as a leak from an earlier run when it is orphaned or its run directory is gone. The runner empties `RUNNER_TEMP` between jobs, which is why the leaked server read `(deleted)` for both its executable and its working directory.
+`HOME` is the only handle that reaches Chromium. Playwright launches the browser `detached`, so it sits in its own process group with the repository as its working directory, but it inherits the verifier's environment, which sets `HOME=<run dir>/home`. `GITHUB_*` variables cannot be used as a handle, because `clean_env` drops them. A process counts as a leak from an earlier run when it is orphaned or its run directory is gone. The runner empties `RUNNER_TEMP` between jobs, which is why the leaked server read `(deleted)` for both its executable and its working directory.
 
 **Signal narrowly, because the runner is shared.** Developers log into the runner as the same uid, so EPERM protects nothing. The security review showed that the first version would have SIGKILLed the whole process group of a developer's shell sitting in a run directory. Three rules prevent this:
 - Processes with a controlling terminal are skipped.

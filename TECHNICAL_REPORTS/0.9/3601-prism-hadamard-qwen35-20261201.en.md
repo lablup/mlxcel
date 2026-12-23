@@ -1,8 +1,7 @@
-# PR #3601: Add Prism Hadamard Qwen3.5 (prism_hadamard_qwen35) support
+# Technical Report: PR #3601 - Add Prism Hadamard Qwen3.5 (prism_hadamard_qwen35) support
 
 **Date**: 2026-12-01
 **Status**: PR open (draft), not yet merged. Validated against a real 2B checkpoint; the 27B pack and a real text-only pack remain unvalidated.
-**Reviewer**: -
 **Languages**: Rust
 **Risk Level**: Medium
 

@@ -1,11 +1,8 @@
 # Technical Report: Issue #1373 - Hyperparameter-Free p-less Sampling
 
 **Date**: 2026-09-29
-
 **Status**: Implemented and validated locally on Apple Silicon; pending merge.
-
 **Languages**: Rust
-
 **Risk Level**: Low (off by default, byte-identical when disabled)
 
 ## Executive Summary

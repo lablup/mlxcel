@@ -1,4 +1,4 @@
-# Technical Report: PR #1987, Restore Gemma 4 31B MTP exactness
+# Technical Report: PR #1987 - Restore Gemma 4 31B MTP exactness
 
 **Date**: 2026-09-26
 **Status**: Implemented, reviewed and validated locally; pending merge.

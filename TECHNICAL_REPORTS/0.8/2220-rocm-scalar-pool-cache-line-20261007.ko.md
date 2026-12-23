@@ -1,11 +1,8 @@
 # 기술 보고서: PR #2220 - 스칼라 풀의 모든 슬롯에 자기만의 캐시 라인 부여
 
-**날짜**: 2026-10-07
-
+**작성일**: 2026-10-07
 **상태**: gfx1151 호스트(ROCm/HIP)에서 구현 및 검증 완료. 코드 head `a7c85a73`, main `8ac65bd8` 기준, PR 열림, 머지 대기. #2213 종료.
-
 **언어**: C++(ROCm 오버레이 `allocator.cpp`, `allocator.h`), Rust(신규 `tests/rocm_scalar_pool_concurrency.rs`, 수정 `tests/rocm_device_map_concurrency.rs`), Markdown(`patches-rocm/LOCAL_FIXES.md`)
-
 **위험도**: 낮음. 8192개 스칼라 슬롯의 간격을 8바이트에서 128바이트로 늘리고 풀을 64 KB에서 1 MB로 키울 뿐이다. 커널, 인자, 할당기 락은 바뀌지 않는다. Metal과 CUDA 코드 경로는 건드리지 않는다.
 
 ## 요약

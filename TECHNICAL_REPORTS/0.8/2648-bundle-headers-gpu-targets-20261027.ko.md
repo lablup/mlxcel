@@ -1,6 +1,6 @@
-# PR #2648: Windows ROCm 번들 헤더를 HIP_PATH보다 우선하고 GPU 타깃 추가
+# 기술 보고서: PR #2648 - Windows ROCm 번들 헤더를 HIP_PATH보다 우선하고 GPU 타깃 추가
 
-**날짜**: 2026-10-27
+**작성일**: 2026-10-27
 **상태**: Windows(gfx1151)에서 완료. 나머지 여섯 타깃은 빌드만 검증
 **언어**: C++, CMake, Python, Markdown
 **위험도**: 낮음

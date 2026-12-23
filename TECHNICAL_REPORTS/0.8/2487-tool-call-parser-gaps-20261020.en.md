@@ -1,7 +1,9 @@
-# PR #2487: Repair qwen3_coder, Mistral and pythonic tool-call parser gaps
+# Technical Report: PR #2487 - Repair qwen3_coder, Mistral and pythonic tool-call parser gaps
 
 **Date**: 2026-10-20
 **Status**: Completed (PR open; unverified items listed in section 5)
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

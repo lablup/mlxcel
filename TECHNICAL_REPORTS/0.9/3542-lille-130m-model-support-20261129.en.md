@@ -1,7 +1,9 @@
-# PR #3542: Add Lille 130M (lille-130m) fused-QKV GQA text model
+# Technical Report: PR #3542 - Add Lille 130M (lille-130m) fused-QKV GQA text model
 
 **Date**: 2026-11-29
 **Status**: PR open, draft (closes #1363). Verified on GB10 CUDA only; Metal, batched decode on a real checkpoint, the bf16 pack, the base model and workspace-wide tests were not run
+**Languages**: Rust, Python
+**Risk Level**: Low
 
 ## Executive Summary
 

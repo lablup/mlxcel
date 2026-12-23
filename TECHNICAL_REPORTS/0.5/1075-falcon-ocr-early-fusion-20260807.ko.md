@@ -1,8 +1,7 @@
 # 기술 보고서: PR #1075 - feat(models): add Falcon-OCR (falcon_ocr) early-fusion VLM support
 
-**날짜**: 2026-08-07
-**작성**: Jeongkyu Shin
-**검토**: 구현 및 보안 리뷰 사이클
+**작성일**: 2026-08-07
+**작성자**: Jeongkyu Shin
 **상태**: 완료 (레이아웃 탐지 자체는 범위 밖으로 남는다. 5절 참고)
 **언어**: Rust, Markdown
 **위험도**: 중간 (새 모델 계열이며 `falcon_ocr`에 국한된다. 리뷰 과정에서 서버 경로의 디코더 전체를 조용히 건너뛰는 결함을 찾아 병합 전에 고쳤다)

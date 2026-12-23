@@ -1,7 +1,9 @@
-# PR #3279: DeepSeek V3.2 어텐션과 인덱서에 YaRN RoPE 적용
+# 기술 보고서: PR #3279 - DeepSeek V3.2 어텐션과 인덱서에 YaRN RoPE 적용
 
-**날짜**: 2026-11-23
+**작성일**: 2026-11-23
 **상태**: PR 열림(#3178을 닫음). 단위 테스트는 ROCm gfx1151에서만 돌렸다. DeepSeek-V3.2-4bit의 긴 문맥 perplexity 재측정은 M3 Ultra에서 할 예정이며 아직 하지 않았다.
+**언어**: Rust, Python
+**위험도**: 낮음
 
 ## 요약
 

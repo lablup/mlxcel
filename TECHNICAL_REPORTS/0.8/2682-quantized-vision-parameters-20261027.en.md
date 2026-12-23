@@ -1,7 +1,8 @@
-# Technical Report: PR #2682 — quantized vision parameters
+# Technical Report: PR #2682 - quantized vision parameters
 
 **Date**: 2026-10-27
 **Status**: Implementation complete; verification results below
+**Languages**: Rust
 **Risk Level**: Medium
 
 ## Executive Summary

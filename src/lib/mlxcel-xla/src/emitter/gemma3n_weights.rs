@@ -30,6 +30,15 @@ impl Gemma3nWeightSpec {
     }
 }
 
+impl From<Gemma3nWeightSpec> for crate::weights::WeightSpec {
+    fn from(spec: Gemma3nWeightSpec) -> Self {
+        match spec {
+            Gemma3nWeightSpec::Tensor(name) => Self::Whole(name),
+            Gemma3nWeightSpec::Projection(name) => Self::Proj(name),
+        }
+    }
+}
+
 fn tensor(out: &mut Vec<Gemma3nWeightSpec>, name: impl Into<String>) {
     out.push(Gemma3nWeightSpec::Tensor(name.into()));
 }

@@ -1,7 +1,9 @@
-# PR #3406: paged attention execution overhead
+# Technical Report: PR #3406 - paged attention execution overhead
 
 **Date**: 2026-11-25
 **Status**: Completed implementation; platform validation limits below
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

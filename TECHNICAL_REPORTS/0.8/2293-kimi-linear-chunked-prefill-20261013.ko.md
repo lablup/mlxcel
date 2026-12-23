@@ -1,9 +1,8 @@
-# 기술 보고서: PR #2293 — Kimi Linear chunked-prefill opt-out
+# 기술 보고서: PR #2293 - Kimi Linear chunked-prefill opt-out
 
 **작성일**: 2026-10-13
-
 **상태**: 런타임 후속 조치가 있는 검증 완료
-
+**언어**: Rust
 **위험도**: 중간
 
 ## 요약

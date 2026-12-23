@@ -1,7 +1,6 @@
 # Technical Report: PR #2912 - feat(moe): stream qwen4_exp routed experts from the SSD
 
 **Date**: 2026-11-10
-**Reviewer**: -
 **Status**: Needs Follow-up
 **Languages**: Rust
 **Risk Level**: Medium

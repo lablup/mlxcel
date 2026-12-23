@@ -1,9 +1,8 @@
-# PR #3533: Support the LiquidAI d1-omni-600M decision model (issue #2368)
+# Technical Report: PR #3533 - Support the LiquidAI d1-omni-600M decision model (issue #2368)
 
 **Date**: 2026-11-29
-
 **Status**: Written before the squash merge and included in it. 6 commits, 35 files. Validated on a GB10 (CUDA) host against mlx-vlm 0.8.1 on `mlx-cuda-13` with `MLX_ENABLE_TF32=0` on both sides; Metal and the `-MLX-fp16` export were not run.
-
+**Languages**: Rust
 **Risk Level**: Medium (a new decision family, but it adds opt-in paths to shared LFM2 and Nemotron-H Nano Omni audio code; every shared change is additive or off by default)
 
 ## Executive Summary

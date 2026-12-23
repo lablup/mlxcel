@@ -1,4 +1,4 @@
-# PR #2744: Clear the 11 CUDA lib test failures on GB10
+# Technical Report: PR #2744 - Clear the 11 CUDA lib test failures on GB10
 
 **Date**: 2026-10-30 (report written pre-merge; the PR was open and in draft at the time)
 **Status**: Open PR, validated on CUDA (GB10, sm_121) only. No Metal host was available, so the Metal run requested for items 1, 2 and 4 did not happen

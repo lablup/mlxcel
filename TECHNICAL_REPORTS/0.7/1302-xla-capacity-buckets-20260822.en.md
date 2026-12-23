@@ -1,5 +1,10 @@
 # Technical Report: PR #1302 - Capacity buckets for the OpenXLA engine
 
+**Date**: 2026-08-22
+**Status**: Completed
+**Languages**: Rust
+**Risk Level**: Low
+
 ## Executive Summary
 
 The OpenXLA context capacity is a compiled graph shape and also the sequence length every decode step attends over, so it trades image capability against text throughput and no single value wins. The engine now holds one shape per capacity and routes each request to the smallest that admits it. On the pinned Molmo2 4B checkpoint, text-only decode returns to the small-shape speed while images continue to be served from the same process.

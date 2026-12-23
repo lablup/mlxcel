@@ -1,4 +1,4 @@
-# PR #4153 - Key seeded Gumbel noise by seed and position
+# Technical Report: PR #4153 - Key seeded Gumbel noise by seed and position
 
 **Date**: 2026-12-20
 **Status**: Complete (closes #4135; MTP and Metal/ROCm verification follow up in #4154)

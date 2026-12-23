@@ -1,8 +1,9 @@
-# PR #2435: Use the attention dtype for mixed bf16/fp16 paths
+# Technical Report: PR #2435 - Use the attention dtype for mixed bf16/fp16 paths
 
 **Date**: 2026-10-17
 **Status**: Implemented and verified on CUDA (GB10) with real checkpoints before merge
-**Risk**: Low (every changed decision is the same as before whenever q, k and v share a dtype; the snapshot change turns a silent no-op into a refusal; seven tests added)
+**Languages**: Rust, C++
+**Risk Level**: Low (every changed decision is the same as before whenever q, k and v share a dtype; the snapshot change turns a silent no-op into a refusal; seven tests added)
 
 ## Summary
 

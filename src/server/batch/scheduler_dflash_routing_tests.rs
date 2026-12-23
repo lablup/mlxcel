@@ -51,7 +51,7 @@ fn scheduler(
     scheduler_over(LoadedModel::Qwen35(model), dispatch)
 }
 
-fn scheduler_over(
+pub(super) fn scheduler_over(
     model: LoadedModel,
     dispatch: Option<crate::server::SpeculativeDispatch>,
 ) -> BatchScheduler {
@@ -95,7 +95,7 @@ fn enqueue_with(
     enqueue_for(sched, prompt, sampling, 4)
 }
 
-fn enqueue_for(
+pub(super) fn enqueue_for(
     sched: &mut BatchScheduler,
     prompt: &[i32],
     sampling: SamplingConfig,

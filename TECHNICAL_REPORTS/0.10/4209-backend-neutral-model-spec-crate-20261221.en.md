@@ -1,4 +1,4 @@
-# PR #4209 - Add the backend-neutral mlxcel-model-spec crate
+# Technical Report: PR #4209 - Add the backend-neutral mlxcel-model-spec crate
 
 **Date**: 2026-12-21
 **Status**: Complete (closes #4203, phase 1 of epic #4202; follow-up #4206)

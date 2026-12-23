@@ -1,4 +1,4 @@
-# PR #3865: Granite Docling을 upstream fixture와 실제 체크포인트로 검증
+# 기술 보고서: PR #3865 - Granite Docling을 upstream fixture와 실제 체크포인트로 검증
 
 **작성일**: 2026-12-10
 **상태**: 작성 시점에 열린 draft (#3229 종료 예정)

@@ -422,6 +422,10 @@ pub enum MoeScoring {
         topk_group: usize,
         routed_scaling_factor: f32,
         norm_topk_prob: bool,
+        /// What the renormalization adds to the sum of the picks' scores: the
+        /// family's reference value from [`mlxcel_model_spec::moe_router`]
+        /// (issue #4245). Unused without `norm_topk_prob`.
+        norm_eps: f32,
     },
     /// Gemma 4 26B-A4B (issue #4233): the top-k is taken on the raw router
     /// logits, and each pick's weight is the softmax over the k picked logits
@@ -1283,7 +1287,20 @@ impl Config {
     ///
     /// Every family reader's result passes [`Config::validate_dimensions`]
     /// (issue #4244).
+    ///
+    /// The text alone does not say how the checkpoint stores its tensors, so a
+    /// quantized GraniteMoE config is read as the fused layout and refused;
+    /// [`Config::from_json`] accepts it when the checkpoint ships the stacked
+    /// one (issue #4252).
     pub fn from_json_str(s: &str) -> Result<Self, String> {
+        let config = Self::read_checked(s)?;
+        super::moe_families::refuse_quantized_fused_bank(&config)?;
+        Ok(config)
+    }
+
+    /// The family reader's result with its dimensions checked, before the
+    /// checks that depend on the checkpoint's tensor layout.
+    pub(crate) fn read_checked(s: &str) -> Result<Self, String> {
         let config = Self::read_json_str(s)?;
         config.validate_dimensions()?;
         Ok(config)
@@ -1522,17 +1539,18 @@ impl Config {
         // block (ministral-3, the per-layer-type OLMo 3 form). Lift it into the
         // flat `rope_theta` / `partial_rotary_factor` / `rope_scaling` /
         // `rope_local_base_freq` keys with the lift the MLX configs use (#4195).
-        // Flat keys that are present win. Only the dense reader below sees the
-        // lifted copy; the family readers above parse their own blocks.
+        // The nested values win over flat ones (#4245). Only the dense reader
+        // below sees this copy; the family readers above lift or parse their own
+        // blocks.
         let lifted = {
-            // A family with its own field names (OLMo) is rewritten into the
-            // Hugging Face Llama names first.
-            let mut lifted = match family.and_then(|f| f.canonicalize) {
-                Some(canonicalize) => canonicalize(&v)?,
-                None => v.clone(),
-            };
+            let mut lifted = v.clone();
             mlxcel_core::rope_parameters::lift_rope_parameters(&mut lifted);
-            lifted
+            // A family with its own field names (OLMo) is then rewritten into
+            // the Hugging Face Llama names, which keep only the flat base.
+            match family.and_then(|f| f.canonicalize) {
+                Some(canonicalize) => canonicalize(&lifted)?,
+                None => lifted,
+            }
         };
         let v = &lifted;
         let u = |k: &str| -> Result<usize, String> {
@@ -2014,9 +2032,12 @@ impl Config {
                 }
             }
             Some("glm4_moe") => {
-                // GLM-4.5: q/k/v bias, half-split RoPE over the first
-                // `partial_rotary_factor` of each head (HF `Glm4MoeAttention`), and
-                // an optional per-head q/k RMSNorm. Untied by default.
+                // GLM-4.5: q/k/v bias, RoPE over the first
+                // `partial_rotary_factor` of each head in the layout the MLX
+                // model shares, and an optional per-head q/k RMSNorm. Untied by
+                // default.
+                rope_interleaved =
+                    mlxcel_model_spec::dense_family::GLM4_MOE_ROPE_LAYOUT.mlx_traditional();
                 qkv_bias = ob("attention_bias").unwrap_or(false);
                 rotary_dim = partial_rotary(1.0);
                 if ob("use_qk_norm") == Some(true) {
@@ -2364,7 +2385,7 @@ impl Config {
             )?),
             Some("deepseek_v2") => Some(super::moe_families::deepseek_v2_moe(v)?),
             Some("ernie4_5_moe") => Some(super::moe_families::ernie4_5_moe(v, n_layers)?),
-            Some("granitemoe") => Some(super::moe_families::granitemoe(v, quantization.is_some())?),
+            Some("granitemoe") => Some(super::moe_families::granitemoe(v)?),
             Some("gpt_oss") => Some(super::moe_families::gpt_oss(v)?),
             Some("llama4_text") => Some(super::moe_families::llama4(v, n_layers)?),
             _ => family_moe,
@@ -2522,7 +2543,12 @@ impl Config {
         let p = model_dir.join("config.json");
         let s = std::fs::read_to_string(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
         refuse_looped_qwen3_5(model_dir, &s)?;
-        let mut config = Self::from_json_str(&s).map_err(|e| format!("{}: {e}", p.display()))?;
+        let mut config = Self::read_checked(&s).map_err(|e| format!("{}: {e}", p.display()))?;
+        // GraniteMoE ships a fused gate/up bank or, in an mlx-lm export, a
+        // stacked one; only the stacked bank can be quantized (#4252).
+        super::moe_families::adopt_granitemoe_bank(&mut config, model_dir)?;
+        super::moe_families::refuse_quantized_fused_bank(&config)
+            .map_err(|e| format!("{}: {e}", p.display()))?;
         // ERNIE-4.5-MoE routes on its checkpoint's correction bias, if any (#4196).
         super::moe_families::adopt_ernie_correction_bias(&mut config, model_dir)?;
         // An MLA family declares the latent expansion its checkpoint ships:

@@ -695,3 +695,6 @@ fn a_non_finite_context_flags_its_own_row() {
         draft_window(&mut drafter, &[(0, 1, &*clean), (1, 2, &*poisoned)]).expect("draft");
     assert_eq!(finite, [1, 0]);
 }
+
+#[path = "sampled_tests.rs"]
+mod sampled;

@@ -1,7 +1,9 @@
-# PR #3516: Add Spark-X2.5 (spark2_5) sliding/full hybrid decoder
+# Technical Report: PR #3516 - Add Spark-X2.5 (spark2_5) sliding/full hybrid decoder
 
 **Date**: 2026-11-29
 **Status**: PR open, draft (closes #2372). Verified on GB10 CUDA only; Metal, the OptiQ pack and the full workspace test suite were not run
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

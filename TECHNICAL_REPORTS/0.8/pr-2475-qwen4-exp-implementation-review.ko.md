@@ -1,4 +1,8 @@
-# PR #2475: Qwen3.8-Flash-Next (qwen4_exp) 지원 구현 리뷰
+# 기술 보고서: PR #2475 - Qwen3.8-Flash-Next (qwen4_exp) 지원 구현 리뷰
+
+**상태**: 완료
+**언어**: Rust, Python
+**위험도**: 낮음
 
 > **2026-10-23 하드닝 업데이트:** 아래는 2026-10-20 당시의 리뷰와 미완료 항목을 보존한 기록이다. 이후 익명 배치의 행별 상태, OptiQ의 이미 보정된 norm 가중치, bf16 reduction과 recurrent state 정밀도, 네이티브 QSA·MRoPE를 수정했다. 실제 80.8 GB 체크포인트로 CLI·서버의 텍스트·이미지·영상·긴 문맥과 스트리밍을 검증했고, 전체 테스트 13,308개 및 M3 Ultra의 레퍼런스 성능 비교를 통과했다. 최신 결과·원시 데이터·레퍼런스 리비전·제외 기능은 [검증 보고서](../../docs/benchmark_results/qwen4-exp-m3-ultra-2026-10-23.md)를 참조한다.
 

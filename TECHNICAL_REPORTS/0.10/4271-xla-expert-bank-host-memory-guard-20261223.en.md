@@ -1,4 +1,4 @@
-# PR #4271 - Host-memory guard on every f32 expert-bank load path on OpenXLA
+# Technical Report: PR #4271 - Host-memory guard on every f32 expert-bank load path on OpenXLA
 
 **Date**: 2026-12-23
 **Status**: Complete, report recorded before merge (closes #4243, part of #4242)

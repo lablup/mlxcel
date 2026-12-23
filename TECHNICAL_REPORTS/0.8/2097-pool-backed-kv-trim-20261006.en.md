@@ -1,8 +1,9 @@
-# PR #2097: Pool-backed `KVCache::trim` rewinds the block table
+# Technical Report: PR #2097 - Pool-backed `KVCache::trim` rewinds the block table
 
 **Date**: 2026-10-06
 **Status**: Reviewed and verified on CUDA (GB10); M5 tile-aligned path verified by the contributor only
-**Risk**: Low
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Summary
 

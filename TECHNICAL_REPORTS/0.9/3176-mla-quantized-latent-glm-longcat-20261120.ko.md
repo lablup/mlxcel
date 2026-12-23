@@ -1,7 +1,8 @@
 # 기술 보고서: PR #3176 - LongCat-Flash의 양자화 MLA latent, GLM-4.7-Flash는 이식 후 비활성 유지
 
-**날짜**: 2026-11-20
+**작성일**: 2026-11-20
 **상태**: 완료
+**언어**: Rust
 **위험도**: 중간 (LongCat에 opt-in int8 latent가 추가되고 로딩 자체가 가능해짐, GLM은 목록에 없는 opt-in 뒤에 이식)
 
 ## 요약

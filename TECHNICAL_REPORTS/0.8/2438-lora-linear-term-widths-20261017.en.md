@@ -1,8 +1,9 @@
-# PR #2438: Pin runtime LoRA term widths on quantized linear bases
+# Technical Report: PR #2438 - Pin runtime LoRA term widths on quantized linear bases
 
 **Date**: 2026-10-17
 **Status**: Implemented and verified on CUDA (GB10) with a real checkpoint (qwen3-0.6b-4bit); fusing into a dequantized base is not added (see "Not addressed")
-**Risk**: Low to Medium (adds a width check at linear claim time and a new load-time refusal on the fused path for quantized linear bases)
+**Languages**: Rust
+**Risk Level**: Low to Medium (adds a width check at linear claim time and a new load-time refusal on the fused path for quantized linear bases)
 
 ## Summary
 

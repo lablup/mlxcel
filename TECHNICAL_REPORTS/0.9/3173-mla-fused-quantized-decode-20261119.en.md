@@ -2,6 +2,7 @@
 
 **Date**: 2026-11-19
 **Status**: Completed
+**Languages**: Rust
 **Risk Level**: Low (Metal only, int8 latent only, windows up to 2048 keys; every other case keeps the #3155 composed path)
 
 ## Executive Summary

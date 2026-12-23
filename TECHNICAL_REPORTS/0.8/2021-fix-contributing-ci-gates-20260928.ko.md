@@ -1,4 +1,4 @@
-# 기술 리포트: PR #2021 - CONTRIBUTING의 PR 시점 CI 게이트 목록을 ci.yml에 맞게 수정
+# 기술 보고서: PR #2021 - CONTRIBUTING의 PR 시점 CI 게이트 목록을 ci.yml에 맞게 수정
 
 **작성일**: 2026-09-28
 **상태**: 완료

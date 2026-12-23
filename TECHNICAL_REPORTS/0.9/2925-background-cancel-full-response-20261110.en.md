@@ -1,7 +1,9 @@
-# PR #2925: Return the full Response from background cancel
+# Technical Report: PR #2925 - Return the full Response from background cancel
 
 **Date**: 2026-11-10
 **Status**: Completed (PR open; closes #2899, part of epic #2903)
+**Languages**: Rust, Python
+**Risk Level**: Low
 
 ## Executive Summary
 
@@ -93,4 +95,4 @@ When the route recorded `cancelled` first, the driver's later terminal write is 
 - A status check and the write that depends on it belong in one critical section. Recording `cancelled` for a queued job inside `cancel_background` removes the window in which the job could start generating.
 - A flag that means "the client asked" must be separate from a token that several code paths set. `AdmissionWaiter::drop` sets the token on refused admission, so reading it as a cancel misclassifies a panic.
 - Freeing a bounded resource (the job slot) must stop the work that resource bounded. Racing pre-generation work against the terminal write with `select!` ties the two together, as a client disconnect does in the foreground path.
-- A wait that serves as a fallback needs an injectable duration so the timeout branch can be tested in 50 ms instead of 5 s.
+- A fallback wait needs an injectable duration so the timeout branch can be tested in 50 ms instead of 5 s.

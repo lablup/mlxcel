@@ -83,7 +83,7 @@ One subtlety is handled explicitly: if the root projection were quantized and th
 
 ### 3.1 The ColQwen2.5 document prompt
 
-The issue specifies `<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>Describe the image.<|im_end|><|im_start|>assistant\n`. The reference `ColQwen2_5_Processor.visual_prompt_prefix` ends with `<|endoftext|>` instead, on both the current `colpali-engine` main branch and the 0.3.x line the `v0.2` checkpoint was trained under, and `vidore/colqwen2.5-v0.2` ships an `additional_chat_templates/sentence_transformers.jinja` that emits the same string. Nothing is generated after a retrieved page, so an assistant header is not merely different, it is a turn opening the model never saw in training.
+The issue specifies `<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>Describe the image.<|im_end|><|im_start|>assistant\n`. The reference `ColQwen2_5_Processor.visual_prompt_prefix` ends with `<|endoftext|>` instead, on both the current `colpali-engine` main branch and the 0.3.x line the `v0.2` checkpoint was trained under, and `vidore/colqwen2.5-v0.2` ships an `additional_chat_templates/sentence_transformers.jinja` that emits the same string. Nothing is generated after a retrieved page, so an assistant header adds a turn opening the model never saw in training.
 
 ### 3.2 The raw HuggingFace patch-embedding layout
 

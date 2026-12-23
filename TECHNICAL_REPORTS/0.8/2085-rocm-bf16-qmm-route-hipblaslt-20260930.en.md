@@ -1,11 +1,8 @@
 # Technical Report: PR #2085 - Route large bf16 qmm to hipBLASLt and gate dense prefill on ROCm
 
 **Date**: 2026-09-30
-
 **Status**: Implemented and validated on the gfx1151 host; head `c15ff36d` on origin/main `7278397a`, pending merge.
-
 **Languages**: C++/HIP (ROCm overlay: `QuantizedMatmul` dispatch, exported route predicate), C++ (cxx bridge), Rust (dense-prefill eligibility, test), Markdown
-
 **Risk Level**: Medium (the default kernel for every bf16 affine GEMM of 128 rows or more changes on the RDNA 3.5 tier, which covers prefill of every bf16-scale 4-bit checkpoint there; other ROCm tiers keep their dispatch unless an environment variable sets a ceiling, and on Metal and CUDA the new bridge call answers true, so their eligibility is unchanged)
 
 ## Executive Summary

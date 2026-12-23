@@ -1,11 +1,8 @@
 # Technical Report: PR #2049 - Set ROCm Blocking-Sync Before the First HIP Queue, Restore the FFT Plan Cache to 128
 
 **Date**: 2026-09-30
-
 **Status**: Implemented and validated on the gfx1151 host; pending merge.
-
 **Languages**: C++ (HIP runtime calls in the ROCm overlay), Rust (integration test), Markdown
-
 **Risk Level**: Medium (changes when every ROCm process sets its device wait mode, on the allocator's hot path; ROCm-only overlay plus a `#![cfg(feature = "rocm")]` test, Metal and CUDA never copy `patches-rocm/`)
 
 ## Executive Summary

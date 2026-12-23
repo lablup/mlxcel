@@ -1,8 +1,9 @@
-# PR #2328: Validate the quantization scheme in the Qwen 3.5 MTP drafter loader
+# Technical Report: PR #2328 - Validate the quantization scheme in the Qwen 3.5 MTP drafter loader
 
 **Date**: 2026-10-16
 **Status**: Implemented; unit revert check and real-checkpoint load verified on CUDA (GB10) before merge; end-to-end MTP speculative generation and the 5-bit Markov path on a real drafter not verified (see "Not verified and follow-up")
-**Risk**: Low (a validation step on a load path that previously aborted, and one bit-depth list replaced by the shared constant)
+**Languages**: Rust
+**Risk Level**: Low (a validation step on a load path that previously aborted, and one bit-depth list replaced by the shared constant)
 
 ## Summary
 

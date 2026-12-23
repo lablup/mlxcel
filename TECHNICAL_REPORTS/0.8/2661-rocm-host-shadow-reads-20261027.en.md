@@ -1,4 +1,4 @@
-# PR #2661: Skip host-shadow flushes after CPU reads and count shadow memory
+# Technical Report: PR #2661 - Skip host-shadow flushes after CPU reads and count shadow memory
 
 **Date**: 2026-10-27
 **Status**: Complete on Windows gfx1151; Linux pool-buffer path covered by reasoning and unit guards only

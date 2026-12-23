@@ -1,4 +1,4 @@
-# PR #2635: Write the layer_norm VJP bias gradient on ROCm
+# Technical Report: PR #2635 - Write the layer_norm VJP bias gradient on ROCm
 
 **Date**: 2026-10-26
 **Status**: Completed

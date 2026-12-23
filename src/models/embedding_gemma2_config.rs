@@ -94,16 +94,14 @@ impl EmbeddingGemma2Config {
             .or_else(|| i32_field(config, "head_dim"))
             .unwrap_or(256)
             .max(1);
-        let default_rope_theta = f32_field(tc, "rope_theta")
+        // The nested base wins over a flat one (#4245).
+        let default_rope_theta = tc
+            .get("rope_parameters")
+            .or_else(|| config.get("rope_parameters"))
+            .and_then(|rp| rp.get("sliding_attention"))
+            .and_then(|sa| f32_field(sa, "rope_theta"))
+            .or_else(|| f32_field(tc, "rope_theta"))
             .or_else(|| f32_field(config, "rope_theta"))
-            .or_else(|| {
-                tc.get("rope_parameters")
-                    .or_else(|| config.get("rope_parameters"))?
-                    .get("sliding_attention")?
-                    .get("rope_theta")?
-                    .as_f64()
-                    .map(|v| v as f32)
-            })
             .unwrap_or(10_000.0);
         let rms_norm_eps = f32_field(tc, "rms_norm_eps")
             .or_else(|| f32_field(config, "rms_norm_eps"))

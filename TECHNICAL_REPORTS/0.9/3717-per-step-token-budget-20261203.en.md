@@ -1,9 +1,9 @@
-# PR #3717: A per-step token budget that mixes decode and chunked prefill
+# Technical Report: PR #3717 - A per-step token budget that mixes decode and chunked prefill
 
 **Date**: 2026-12-03
 **Status**: Open draft (closes #3670, part of epic #3671)
-**Language**: Rust (tick policy, a new scheduler executor module, CLI and config plumbing, metrics), Markdown (new ADR 0014, ADR 0005 amendment, scheduler and env-var docs), TypeScript (one WebUI settings strings file)
-**Risk**: Low with the flag unset, medium with it set. Unset is the default on every backend, and the unset dispatcher is proven equal to `decide_tick` over its whole state space, so a default launch runs the scheduler as before. The one shared-path change is that the admission core of `execute_prefill` moved into `admit_queue_head`. With `--max-num-batched-tokens` set, a new run-loop arm decodes, continues the parked prefill and admits queued prompts in one tick, which changes admission order timing and how a parked prompt competes for paged KV blocks. The way out is to leave the flag unset.
+**Languages**: Rust (tick policy, a new scheduler executor module, CLI and config plumbing, metrics), Markdown (new ADR 0014, ADR 0005 amendment, scheduler and env-var docs), TypeScript (one WebUI settings strings file)
+**Risk Level**: Low with the flag unset, medium with it set. Unset is the default on every backend, and the unset dispatcher is proven equal to `decide_tick` over its whole state space, so a default launch runs the scheduler as before. The one shared-path change is that the admission core of `execute_prefill` moved into `admit_queue_head`. With `--max-num-batched-tokens` set, a new run-loop arm decodes, continues the parked prefill and admits queued prompts in one tick, which changes admission order timing and how a parked prompt competes for paged KV blocks. The way out is to leave the flag unset.
 
 ## Summary
 

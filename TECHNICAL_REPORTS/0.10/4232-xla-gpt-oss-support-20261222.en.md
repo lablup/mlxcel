@@ -1,4 +1,4 @@
-# PR #4232 - gpt-oss on the OpenXLA backend: attention sinks, clamped SwiGLU experts with biases, mxfp4
+# Technical Report: PR #4232 - gpt-oss on the OpenXLA backend: attention sinks, clamped SwiGLU experts with biases, mxfp4
 
 **Date**: 2026-12-22
 **Status**: Needs Follow-up, report recorded before merge (closes #4198, part of epic #4202)

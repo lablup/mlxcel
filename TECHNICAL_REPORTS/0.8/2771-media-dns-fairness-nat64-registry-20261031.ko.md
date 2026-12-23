@@ -1,6 +1,6 @@
-# PR #2771: 미디어 DNS 도메인별 상한, hop scheme 비공개, NAT64 레지스트리 검사
+# 기술 보고서: PR #2771 - 미디어 DNS 도메인별 상한, hop scheme 비공개, NAT64 레지스트리 검사
 
-**날짜**: 2026-10-31 (머지 전 작성, PR은 draft 상태로 열려 있음)
+**작성일**: 2026-10-31 (머지 전 작성, PR은 draft 상태로 열려 있음)
 **상태**: a955fe97에서 구현 완료(커밋 fdc89ca2, 72d5fc54와 main merge). PR 본문에 따르면 대상 `server::media` 테스트, clippy, fmt, 문서 검증기 두 개가 GB10(spark-102)에서 통과했고, 실제 `mlxcel-server`로 NAT64 시작 거부와 hop scheme 비공개를 확인함. 작성 시점에 `license/cla`를 제외한 호스팅 check는 모두 대기 중이었고, worktree에서 사전 머지 로컬 게이트가 실행 중이었음
 **언어**: Rust, Markdown
 **위험도**: 낮음 (시작 동작 변경 하나: `MLXCEL_MEDIA_NAT64_PREFIXES`가 IANA special-purpose 블록 네 곳 안의 prefix를 거부함. 미디어 DNS 조회 한 번의 최악 시간이 5초에서 7초로 늘어남)

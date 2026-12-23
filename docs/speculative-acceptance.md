@@ -27,20 +27,23 @@ probability is `sum_x p(x) q(x)`.
 Sampler-match where the sampler happens to be `argmax`. Lossless by the same
 argument; it is exactly greedy target decoding.
 
-### Argmax-against-argmax (MTP, DFlash, DSpark and the Muse Glimmer assistant)
+The Muse Glimmer assistant drafter (#1343) runs under sampler-match on the DFlash
+round loop, at B = 1 and in windows of concurrent requests (#4306), as the
+DFlash2 drafters do (#3436). It proposes the argmax of each masked slot whatever
+the request's sampler is, so its draft is a function of the context alone. Each
+verify row is then sampled with the request's sampler, from the logits, history
+and position plain decode would have there, and the draft is accepted while it
+equals that draw. Temperature, truncation filters, penalties, `logit_bias` and
+`seed` therefore hold on every token, and loading the drafter changes speed only.
+Its acceptance probability is `p(d)` for the drafted token `d`. A greedy request
+whose only edit is a token bias takes the block argmax instead, which is the same
+token: every Glimmer request carries a bias that suppresses its placeholder ids.
+Mirostat and adaptive-p carry state from token to token and decline to classic
+decode.
 
-Accept iff the drafted token equals `argmax(target_logits)`, regardless of
-temperature; emit the argmax on mismatch. **Not lossless** at `temperature > 0`:
-the served stream is the target's greedy stream, not a sample from `p`. Its
-acceptance probability is `q(argmax p)`.
-
-The Muse Glimmer assistant drafter (#1343) runs on the same DFlash round loop
-under this rule, with no dispatch difference from the Qwen 3.5 DFlash drafter:
-its proposals are sampled per masked slot under the request's sampler and
-accepted against the target's argmax. At `temperature == 0` it is exactly
-greedy target decoding, subject to the block-versus-chain exactness probe
-below, including past the 2048-token sliding window of the target's rotating
-caches.
+At `temperature == 0` the Muse Glimmer assistant's stream is exactly greedy
+target decoding, subject to the block-versus-chain exactness probe below,
+including past the 2048-token sliding window of the target's rotating caches.
 
 Its verify width is adaptive, so the probe runs more than once: the round loop
 starts at the drafter's declared depth of four rows and each round picks among
@@ -52,6 +55,16 @@ rows, and among the B = 1 widths once one row is left. Probing the ceiling alone
 is not a formality: the forward width selects which quantized-matmul kernel MLX
 dispatches, and `docs/benchmarks.md` records the same comparison reading
 20.6 percent disagreement at width 8 and 0.0 percent at width 32.
+
+### Argmax-against-argmax (MTP, DFlash and DSpark)
+
+Accept iff the drafted token equals `argmax(target_logits)`, regardless of
+temperature; emit the argmax on mismatch. **Not lossless** at `temperature > 0`:
+the served stream is the target's greedy stream, not a sample from `p`. Its
+acceptance probability is `q(argmax p)`.
+
+A path on this rule also ignores penalties and DRY after the first token, at any
+temperature.
 
 The LFM2 DSpark drafter runs on the DFlash round loop and therefore this rule,
 with one difference in dispatch: it is greedy-only. The drafter's Markov head
@@ -97,9 +110,9 @@ acceptance-optimal rule: see the next section.
 | DFlash round loop (LFM2 DSpark drafter) | argmax (lossless here, probe-gated) | declines to classic decode |
 | DFlash round loop (Speculators or OpenBMB DSpark drafter on a dense Qwen3 or Llama target, #3261) | argmax (lossless here, probe-gated) | refused offline, declines to classic decode in the server |
 | DFlash round loop (Inkling 2 bundled DSpark drafter, #3374) | argmax (lossless here, probe-gated) | refused offline, declines to classic decode in the server |
-| DFlash round loop (Muse Glimmer assistant drafter) | argmax (lossless here, probe-gated) | argmax-against-argmax (**biased**) |
+| DFlash round loop (Muse Glimmer assistant drafter, #4306) | argmax (lossless here, probe-gated); sampled verify rows when the request sets penalties | **sampler-match** (lossless, probe-gated): the drafter proposes its own argmax, the target's draw decides |
 
-"Classic decode" on this page means plain non-speculative decoding. The MTP and DFlash verify paths select the target token with
+"Classic decode" on this page means plain non-speculative decoding. The verify paths marked biased select the target token with
 `argmax_per_position` / `argmax_logits_to_array` regardless of the sampler, and
 their drafters return token ids without the distribution they were drawn from
 (`Drafter::draft_block` returns `Vec<i32>`). Making them lossless requires
@@ -227,14 +240,15 @@ On Metal a Glimmer target can verify a drafter's block in two ways, and the swit
 Cost and speed, measured on an M3 Ultra with Glimmer 1.0 (`muse-glimmer-30b-4bit`, `docs/benchmark_results/muse-glimmer-row-invariant-verify-m3ultra-2026-12-22.md`):
 
 - Default: one verify step of 4 rows costs 35.6 ms and 8 rows 42.5 ms, against 27.9 ms for a classic step. Since issue #4260 the server decodes equal-length prompts at 46.8, 72.9 and 107.9 tok/s at B = 1, 2 and 4 against 36.0, 42.2 and 46.5 classic, and chat prompts of different lengths at 50.2, 76.7 and 97.1 against 36.1, 42.3 and 47.3 (`docs/benchmark_results/muse-glimmer-drafter-backoff-m3ultra-2026-12-23.md`). A drafter-less server's text can differ from the drafter's after a few hundred characters.
-- `always`: classic decode loses 12 to 14% at B = 1 and 24% at B = 4. With the drafter, greedy equal-length prompts run about as fast as under the default (46.8 and 108.2 tok/s at B = 1 and 4), and sampled B = 1 drops from 36.6 to 33.2 (record of 2026-12-23).
+- `always`: classic decode loses 12 to 14% at B = 1 and 24% at B = 4. With the drafter, greedy equal-length prompts run about as fast as under the default (46.8 and 108.2 tok/s at B = 1 and 4), and sampled B = 1 dropped from 36.6 to 33.2 (record of 2026-12-23, measured before #4306 changed what a sampled request prints).
 - `0`: every extra verify row costs about 7 ms, so drafting rarely pays. The burst falls back to classic steps, which here cost the same as default classic decode: 35.9 tok/s at B = 1 and 79.6 at B = 4 on the equal-length prompts.
 
 Classic steps inside a burst (issue #4260). A burst whose drafter does not pay runs classic steps instead of drafted rounds. When that switch happens depends on measured times, so it must not change what the stream prints:
 
 - Greedy requests, and requests with a `seed`, run those steps on the same kernel as the verify rows. Their text is the one in the table above, wherever the burst switches. With the default value such a step costs 33.2 ms against 28.0 ms for a decode step without a drafter, so a greedy burst that stops drafting runs at the speed of an `always` server's classic decode, not of a drafter-less one (0.86x default classic when nearly every round is a classic step; no prompt in the record above came to that).
-- Requests with `temperature > 0` and no `seed` have no text to reproduce (their first token is a fresh draw, whatever [acceptance rule](#argmax-against-argmax-mtp-dflash-dspark-and-the-muse-glimmer-assistant) the drafter runs under), so a B = 1 burst takes MLX's one-row `qmv` there, at the cost of plain classic decode. `always` keeps them on the row-invariant product.
-- Requests that share a window (up to `--parallel` rows, prompt lengths and `max_tokens` may differ) print the text of their own B = 1 burst. The rows share one weight product per step, which is exact at every row count and width the startup gate passed; the loop uses no other.
+- Requests with `temperature > 0` and no `seed` have no text to reproduce (every token is a fresh draw from the target, see [sampler-match](#sampler-match-the-default-at-temperature--0)), so a B = 1 burst takes MLX's one-row `qmv` there, at the cost of plain classic decode. `always` keeps them on the row-invariant product.
+- A seeded request at B = 1 takes the draws classic decode takes, so its text is the one in the table above, with or without a truncation filter.
+- Requests that share a window (up to `--parallel` rows, prompt lengths and `max_tokens` may differ) print the text of their own B = 1 burst. The exception is a seeded request with a truncation filter (`top_k`, `top_p`, `min_p`; the server's defaults count): classic batches share one key sequence for such rows, so there is no text to match. In a window each of its draws after the first is keyed by the seed and the token's position, so the text does not depend on the other rows or on when the window drafts, but it is not the B = 1 text. The rows share one weight product per step, which is exact at every row count and width the startup gate passed; the loop uses no other.
 
 Notes:
 
@@ -360,6 +374,12 @@ engine's token-only verify loop:
   tolerance on greedy output.
 * `acceptance_accounting_is_exact_in_both_deterministic_regimes`: the
   `SpeculativeRounds` counters in the all-reject and all-accept regimes.
+
+The DFlash round loop has its own joint-distribution tests over a target whose
+exact stream probabilities are known: `drafter/dflash/sampled_verify_tests.rs`
+(B = 1), `round_loop_rows_sampled_tests.rs` (every row of a window with
+different prompt lengths) and `muse/sampled_tests.rs` (both, with the Muse
+Glimmer assistant module drafting).
 
 `engine/verify_round_rollback_tests.rs` (`kv_cache_length_is_exact_in_both_acceptance_regimes`,
 `kv_cache_stays_consistent_across_mixed_accept_reject_rounds`) pins that after

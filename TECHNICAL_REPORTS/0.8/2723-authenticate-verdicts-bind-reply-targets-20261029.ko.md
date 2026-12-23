@@ -1,6 +1,6 @@
-# PR #2723: 핸드셰이크 verdict 인증과 응답 대상 바인딩
+# 기술 보고서: PR #2723 - 핸드셰이크 verdict 인증과 응답 대상 바인딩
 
-**날짜**: 2026-10-29 (머지 전 작성, PR은 draft 상태로 열려 있음)
+**작성일**: 2026-10-29 (머지 전 작성, PR은 draft 상태로 열려 있음)
 **상태**: 71a8c6e0에서 구현 완료. 구현 리뷰는 CRITICAL, HIGH 이슈를 찾지 못함. 보안 및 성능 리뷰가 HIGH 이슈 하나(두 번째 secret 보유자가 코디네이터의 다음 시퀀스 id에 KV 상태를 미리 심을 수 있음)를 찾았고 71a8c6e0에서 고침. 71a8c6e0에서 GB10(spark-102) 로컬 게이트 통과. 작성 시점에 사전 머지 테스트 실행이 진행 중이었고 호스팅 CI는 일부 대기 중이었음. 호스팅 `Pipeline Parallel CI / 2-host logical` job은 다른 브랜치에서도 나타나는 프로세스 종료 시 abort로 실패함(4.3절)
 **언어**: Rust, Markdown
 **위험도**: 중간 (wire 호환성 깨짐: `PROTOCOL_VERSION` 4에서 5로, 클러스터의 모든 노드를 함께 업그레이드해야 함. stage가 이전에는 받아들이던 identity의 시퀀스 명령을 거부함. `PipelineModelRuntime::prepare_sequence_state`의 시그니처가 바뀜)
@@ -165,7 +165,7 @@ GB10 spark-102, 71a8c6e0, `--profile test-fast`, `gpu-lock` 아래 `--test-threa
 
 ## 5. 남은 공백과 위험
 
-- **미리 점유된 id는 여전히 요청을 실패시킨다 (LOW, 가용성).** 코디네이터 matcher를 통과하는 secret 보유자는 코디네이터보다 먼저 다음 `pp-seq-N` id들에 `PrepareSequence`를 보낼 수 있다. 이제 그런 요청은 코디네이터를 중단시키지 않고 오류와 함께 깔끔하게 실패하지만, 실패하는 것은 같다. 순차적이지 않은(무작위) request id로 막을 수 있으며, 이는 모든 stage와 코디네이터가 공유하는 id 체계를 바꾼다.
+- **미리 점유된 id는 여전히 요청을 실패시킨다 (LOW, 가용성).** 코디네이터 matcher를 통과하는 secret 보유자는 코디네이터보다 먼저 다음 `pp-seq-N` id들에 `PrepareSequence`를 보낼 수 있다. 이제 그런 요청은 코디네이터를 중단시키지 않고 오류를 반환하며 실패하지만, 실패하는 것은 같다. 순차적이지 않은(무작위) request id로 막을 수 있으며, 이는 모든 stage와 코디네이터가 공유하는 id 체계를 바꾼다.
 - **`sequence_owners`에 상한이 없다 (LOW).** 이 맵이 대응하는 `caches_by_request`와 마찬가지로, 코디네이터 matcher를 통과하는 peer가 준비하는 id마다 커지고 종료나 shutdown에서만 줄어든다. 소유되지 않은 `RunEntry` 명령은 여전히 prepare나 종료가 지울 때까지 임의의 id 아래 캐시를 만들 수 있다.
 - **prepare 실패 정리는 best effort다 (LOW).** `broadcast_ack(ReleaseSequence)`는 첫 오류에서 멈추고, 응답하지 않는 stage마다 모델 워커 스레드에서 `stage_timeout`을 다 기다린다. prepare를 적용했지만 `Ack`를 잃어 타임아웃이 난 stage는 shutdown까지 시퀀스를 보유한다. `release_sequence_state_by_id`도 같은 의미를 가진다.
 - **클라이언트가 오해하기 쉬운 오류 레이블을 본다 (LOW).** 거부된 prepare는 API 클라이언트에 `Server busy: open: prepare sequence state ...: remote stage <addr> failed request: ...`로 전달된다. 용량 문제가 아니며, 메시지에 내부 stage 주소가 들어 있다. 이 PR 전에는 같은 조건이 프로세스를 중단시켰다.

@@ -1,8 +1,7 @@
 # 기술 보고서: PR #1070 - feat(models): add LocateAnything (locateanything) VLM support
 
-**날짜**: 2026-08-07
-**작성**: mlxcel 메인테이너
-**검토**: 구현 및 보안 리뷰 사이클
+**작성일**: 2026-08-07
+**작성자**: mlxcel 메인테이너
 **상태**: 완료 (`pbd` 병렬 박스 디코딩 경로와 좌표 토큰-박스 후처리는 명시적으로 후속 과제로 미룬다)
 **언어**: Rust, Markdown
 **위험도**: 중간 (신규 모델 계열이며 로더 크래시, 프로세스 abort, 쿼드라틱 DoS를 머지 전에 발견해 수정했다)
@@ -57,8 +56,8 @@ pub enum MoonViTMlpActivation {
 |------|------|------------|
 | `mixed_4_8` 체크포인트가 알아보기 힘든 MLX shape 에러로 로드 실패 | 높음 | 이 체크포인트에서는 확실. 공유 fused-QKV 로더를 쓰는 다른 계열에도 잠재 |
 | `tokenizer.json`이 없는 모델 디렉터리가 아예 로드 불가 | 높음 | 이 체크포인트(NVIDIA 원본과 모든 MLX 변환본 전부)에서 확실 |
-| 잘못된 `config.json`이나 `preprocessor_config.json`이 깨끗한 `Err` 대신 패닉이나 무제한 할당을 일으킴 | 높음 | 리뷰 중 4가지 별개 방식으로 실제 발생(0 나눗셈, 커넥터 폭 절단, 무제한 리사이즈, `in_token_limit` 상한 부재) |
-| 큰 `added_tokens_decoder`가 에러도 타임아웃도 없이 로더를 묶어둠 | 높음 | 리뷰 중 실제 발생. 두 배씩 늘 때마다 비용이 4배씩 뛰는 깔끔한 쿼드라틱 |
+| 잘못된 `config.json`이나 `preprocessor_config.json`이 `Err` 반환 대신 패닉이나 무제한 할당을 일으킴 | 높음 | 리뷰 중 4가지 별개 방식으로 실제 발생(0 나눗셈, 커넥터 폭 절단, 무제한 리사이즈, `in_token_limit` 상한 부재) |
+| 큰 `added_tokens_decoder`가 에러도 타임아웃도 없이 로더를 묶어둠 | 높음 | 리뷰 중 실제 발생. 두 배씩 늘 때마다 비용이 4배씩 뛰는 전형적인 `O(N^2)` 비용 증가 |
 | `special` 기본값이 뒤집혀 있어 added token이 `skip_special_tokens` 디코드에서 조용히 사라짐 | 중간 | `added_tokens.json`만 갖고 있는 다른 Qwen2 계열 체크포인트에 잠재. LocateAnything 자체는 영향 없음(자기 디코더 전체에 플래그를 명시하기 때문) |
 
 ---
@@ -97,13 +96,13 @@ fn is_qwen2_slow_tokenizer_dir(model_path: &Path) -> bool {
 
 `vocab.json` + `merges.txt`는 GPT-2 계열이 공통으로 쓰는 slow-tokenizer 파일 쌍이라 class 검사가 존재하는 이유는 명확하다. 다른 계열이 같은 파일 쌍을 배포한다고 해서 Qwen2 규칙으로 조용히 토크나이즈되면 안 된다. 이건 가정이 아니다. 실제 `moondream2` 체크포인트 디렉터리가 정확히 이 GPT-2 파일 쌍을 갖고 있으면서 `tokenizer_class`에는 `CodeGenTokenizer`를 선언하고 있어서 두 번 걸러진다. 한 번은 class 불일치로, 또 한 번은 `load_tokenizer`에서 이 검사보다 앞서 있는 `tokenizer.json` 분기가 무조건 먼저 반환하기 때문이다. 이건 코드만 읽고 유추한 게 아니라 실제 로컬 `moondream2` 모델 디렉터리를 놓고 확인한 사실이다. `load_tokenizer` 안에서 새 분기는 `tokenizer.json`, `tokenizer.model`, tiktoken 계열, `tokenizer.jsonl` 뒤 맨 마지막에 자리한다.
 
-added token은 오름차순 id로 등록한 뒤 체크포인트가 선언한 id와 대조해 검증한다. `tokenizers`가 added token id를 base vocab 크기부터 순차 할당하기 때문에 어긋남이 하나라도 있으면 뒤따르는 모든 토큰이 조용히 밀린다. LocateAnything의 added token 1038개 안에는 박스 출력을 담당하는 좌표 토큰 1001개가 들어 있어서 여기서 한 자리만 밀려도 시끄럽게 실패하는 대신 모든 박스가 조용히 망가진다. 이 구성은 실제 체크포인트 디렉터리로 만든 `transformers` `Qwen2Tokenizer` 오라클을 상대로 7개 케이스에 걸쳐 검증했다. 렌더링된 ChatML 프롬프트, `<ref>`/`<box>` grounding 문자열, 반복되는 공백과 줄바꿈, 탭, CJK와 악센트 붙은 라틴 문자, 그리고 정규식이 특별 취급하는 아포스트로피 축약형까지 7개 전부 encode가 토큰 단위로 일치했고 decode 왕복도 완전히 맞았다.
+added token은 오름차순 id로 등록한 뒤 체크포인트가 선언한 id와 대조해 검증한다. `tokenizers`가 added token id를 base vocab 크기부터 순차 할당하기 때문에 어긋남이 하나라도 있으면 뒤따르는 모든 토큰이 조용히 밀린다. LocateAnything의 added token 1038개 안에는 박스 출력을 담당하는 좌표 토큰 1001개가 들어 있어서 여기서 한 자리만 밀려도 오류를 내고 멈추는 대신 모든 박스가 조용히 망가진다. 이 구성은 실제 체크포인트 디렉터리로 만든 `transformers` `Qwen2Tokenizer` 오라클을 상대로 7개 케이스에 걸쳐 검증했다. 렌더링된 ChatML 프롬프트, `<ref>`/`<box>` grounding 문자열, 반복되는 공백과 줄바꿈, 탭, CJK와 악센트 붙은 라틴 문자, 그리고 정규식이 특별 취급하는 아포스트로피 축약형까지 7개 전부 encode가 토큰 단위로 일치했고 decode 왕복도 완전히 맞았다.
 
 ### 2.3 이미지 토큰 스플라이스와 제어 플레인 배선
 
 `<image-N>`은 채팅 템플릿이 렌더링하는 결과물이지 vocabulary 토큰이 아니라 평범한 텍스트다. 그래서 `multimodal::locateanything_prompt`는 렌더링된 프롬프트를 `<img> + <IMG_CONTEXT> * (grid_h * grid_w / merge_length) + </img>`로 다시 쓰고 재인코딩한다. upstream의 `re.sub`와 같은 동작이다. `--no-chat-template`로 도는 경우는 토큰 레벨 스플라이스가 대신 맡는다. 런타임은 그다음 인코딩된 스트림이 타워가 뽑아낼 feature row 수만큼 정확히 `<IMG_CONTEXT>` id를 담고 있는지 `vision::merge::merge_llava`로 흩뿌리기 전에 확인하므로 어긋남이 생겨도 이미지 feature가 조용히 텍스트 위치에 섞여 들어가지 못한다.
 
-`src/models/detection.rs` 최상위 레벨에서는 `"locateanything"`이 범용 `"qwen2"` 분기보다 먼저 이겨야 한다. LocateAnything의 텍스트 서브 config도 `model_type: "qwen2"`를 선언하기 때문에 전용 분기가 없으면 grounding VLM이 텍스트 전용 Qwen2로 감지되고 만다. TP arch-string 테이블(`src/distributed/tensor_parallel/inference.rs`)에서 LocateAnything의 백본은 `llama` 계열로 잡는데 어차피 VLM류 모델은 텐서 병렬이 그보다 앞서 거부되므로 이 항목은 새 기능을 여는 게 아니라 dispatch 테이블을 빠짐없이 채우는 역할만 한다.
+`src/models/detection.rs` 최상위 레벨에서는 `"locateanything"`이 범용 `"qwen2"` 분기보다 우선해야 한다. LocateAnything의 텍스트 서브 config도 `model_type: "qwen2"`를 선언하기 때문에 전용 분기가 없으면 grounding VLM이 텍스트 전용 Qwen2로 감지되고 만다. TP arch-string 테이블(`src/distributed/tensor_parallel/inference.rs`)에서 LocateAnything의 백본은 `llama` 계열로 잡는데 어차피 VLM류 모델은 텐서 병렬이 그보다 앞서 거부되므로 이 항목은 새 기능을 여는 게 아니라 dispatch 테이블을 빠짐없이 채우는 역할만 한다.
 
 ### 2.4 호환성
 
@@ -139,7 +138,7 @@ added token은 오름차순 id로 등록한 뒤 체크포인트가 선언한 id�
 
 ### 3.4 HIGH: 쿼드라틱 토크나이저 등록(서비스 거부)
 
-`build_qwen2_bpe_tokenizer`는 원래 added token을 하나씩 한 번에 하나씩 등록했다. `Tokenizer::add_tokens`/`add_special_tokens` 호출은 매번 `AddedVocabulary::refresh_added_tokens`로 끝나는데 이 함수가 지금까지 쌓인 토큰 전체를 놓고 Aho-Corasick 오토마톤 두 개를 다시 만들고 `add_tokens`는 거기다 기존 토큰 집합 전체를 먼저 복제까지 한다. N번 따로 호출하면 N번 완전 재구축이 드는 셈이라 깔끔하게 쿼드라틱이다. 고정된 `tokenizers` 0.22.2에서 release 빌드로 재보니 두 배씩 늘 때마다 비용이 4배씩 뛰었다(500개 46.9ms, 1000개 162ms, 2000개 609ms, 4000개 2.42s, 8000개 10.1s, 16000개 46.1s). 이 곡선을 10만 개짜리 `added_tokens_decoder`까지 그대로 늘려보면(악의적인 `tokenizer_config.json`이 그런 값을 선언하는 걸 막을 방법이 딱히 없었다) 에러도 타임아웃도 없이 대략 30분 규모로 걸린다. LocateAnything 자기 것인 1038개 토큰조차 원래 0.5ms면 될 걸 175ms를 냈다. main 대비 리그레션이기도 했는데 이전에는 added token이 `tokenizer.json`을 통해서만 들어왔고 그 역직렬화기는 한 번에 배치로 처리했기 때문이다.
+`build_qwen2_bpe_tokenizer`는 원래 added token을 하나씩 한 번에 하나씩 등록했다. `Tokenizer::add_tokens`/`add_special_tokens` 호출은 매번 `AddedVocabulary::refresh_added_tokens`로 끝나는데 이 함수가 지금까지 쌓인 토큰 전체를 놓고 Aho-Corasick 오토마톤 두 개를 다시 만들고 `add_tokens`는 거기다 기존 토큰 집합 전체를 먼저 복제까지 한다. N번 따로 호출하면 N번 완전 재구축이 드는 셈이라 비용이 이차(`O(N^2)`)로 증가한다. 고정된 `tokenizers` 0.22.2에서 release 빌드로 재보니 두 배씩 늘 때마다 비용이 4배씩 뛰었다(500개 46.9ms, 1000개 162ms, 2000개 609ms, 4000개 2.42s, 8000개 10.1s, 16000개 46.1s). 이 곡선을 10만 개짜리 `added_tokens_decoder`까지 그대로 늘려보면(악의적인 `tokenizer_config.json`이 그런 값을 선언하는 걸 막을 방법이 딱히 없었다) 에러도 타임아웃도 없이 대략 30분 규모로 걸린다. LocateAnything 자기 것인 1038개 토큰조차 원래 0.5ms면 될 걸 175ms를 냈다. main 대비 리그레션이기도 했는데 이전에는 added token이 `tokenizer.json`을 통해서만 들어왔고 그 역직렬화기는 한 번에 배치로 처리했기 때문이다.
 
 수정은 special 플래그가 같은 연속 구간(run) 단위로 등록을 묶는다. special 그룹 하나 더하기 normal 그룹 하나로 나누는 게 아니다. `tokenizers`가 토큰을 넘겨받은 순서대로 id를 배분하기 때문에 재그룹화는 id를 보존하지 못한다(7, 8, 9로 선언된 `[A(special), B(normal), C(special)]`을 두 그룹으로 나누면 A=7, C=8, B=9로 나와버린다). run 단위로 묶으면 정렬 순서가 그대로 유지되어서 대부분이 균일하게 special인 체크포인트(LocateAnything이 그렇고 일반적인 경우도 대체로 그렇다)는 호출 한 번으로 끝나고 완벽하게 번갈아 나오는 극단적인 시퀀스만 이전 토큰당 비용으로 되돌아가되 id는 하나도 밀리지 않는다. 로더를 통째로 놓고 합성 체크포인트로 재봤을 때 1038개 토큰이 197.6ms에서 1.5ms로, 4000개가 2.54s에서 4.8ms로, 16000개가 44.0s에서 23.3ms로 줄었고 결과로 나온 added-token 테이블과 인코딩은 매번 동일했다. run 배칭은 기존 토큰당 루프를 상대로 33가지 플래그 패턴에 걸쳐 id 단위로 동일한지 검증했다. 전부 special, 전부 plain, 두 가지 교대 패턴, `[special, normal, special]` 함정, 섞인 run, 실제 LocateAnything의 1038개 토큰 모양, 시드를 고정한 무작위 시퀀스 24개까지다.
 
@@ -166,7 +165,7 @@ let b_ptr = weights
 let dense = unsafe { mlxcel_core::dequantize(w, s, b_ptr, group_size, bits, mode) };
 ```
 
-트리 다른 곳에 17곳 넘게 있는 확립된 cxx nullable-`biases` 브리지 패턴이다. `b.as_ref()`는 null `UniquePtr`를 만나면 `None`을 내놓으니 이게 매달린 포인터가 아니라 진짜 null 포인터로 이어진다. `w`와 `s`는 호출이 지속되는 동안 살아 있는 `WeightMap` 엔트리에서 빌려온다. `dequantize_plane_in_place`에 도달하기 전에 `reconcile_quantization_layout`이 `group_size`, `bits`, `mode` 문자열을 검증하기 때문에 혼합 레이어가 잘못된 체크포인트라면 검증되지 않은 입력이 이 호출까지 오는 대신 그 전에 깨끗한 `Err`가 난다. 새로 생긴 안전성 취약 지점은 없다.
+트리 다른 곳에 17곳 넘게 있는 확립된 cxx nullable-`biases` 브리지 패턴이다. `b.as_ref()`는 null `UniquePtr`를 만나면 `None`을 내놓으니 이게 매달린 포인터가 아니라 진짜 null 포인터로 이어진다. `w`와 `s`는 호출이 지속되는 동안 살아 있는 `WeightMap` 엔트리에서 빌려온다. `dequantize_plane_in_place`에 도달하기 전에 `reconcile_quantization_layout`이 `group_size`, `bits`, `mode` 문자열을 검증하기 때문에 혼합 레이어가 잘못된 체크포인트라면 검증되지 않은 입력이 이 호출까지 오는 대신 그 전에 `Err`를 반환한다. 새로 생긴 안전성 취약 지점은 없다.
 
 ---
 
@@ -191,7 +190,7 @@ LocateAnything: inserted 1 image block(s) (414 total image tokens)
 
 ### 5.3 전체 테스트 스위트와 머지 게이트
 
-머지 시점 영역별 스위트 카운트는 다음과 같다. `locateanything` 53 passed, `tokenizer` 75 passed(5 ignored), `kimi_vl` 25 passed, `detection` 80 passed, `model_metadata` 8 passed, `loading::` 255 passed, `vision::` 314 passed(17 ignored), `multimodal::` 187 passed(17 ignored), `kimi_vl_parity` 3 passed. `cargo clippy --features cuda --lib --tests -- -D warnings`는 깨끗했고 `cargo fmt --all`도 깨끗했다.
+머지 시점 영역별 스위트 카운트는 다음과 같다. `locateanything` 53 passed, `tokenizer` 75 passed(5 ignored), `kimi_vl` 25 passed, `detection` 80 passed, `model_metadata` 8 passed, `loading::` 255 passed, `vision::` 314 passed(17 ignored), `multimodal::` 187 passed(17 ignored), `kimi_vl_parity` 3 passed. `cargo clippy --features cuda --lib --tests -- -D warnings`는 경고 없이 통과했고 `cargo fmt --all`도 통과했다.
 
 머지 후보를 놓고 돌린 전체 CUDA 머지 게이트는 7365 passed, 5 failed로 나왔는데 같은 5개가 main에서도 똑같이 실패해서 main에서 컨트롤로 다시 돌려 확인했다(4개는 `MLX_ENABLE_TF32=0`이면 통과하는 TF32 아티팩트이고 1개는 `resolve_paged_block_budget`에 있던 기존 정수 언더플로다). 이 PR이 순증한 통과 테스트는 20개다.
 
@@ -210,5 +209,5 @@ LocateAnything: inserted 1 image block(s) (414 total image tokens)
 
 - **합성 패리티 하네스를 통과한 체크포인트도 로드 자체가 안 될 수 있다.** 이 PR을 규정한 두 가지 격차(4/8비트 혼합 양자화, 사라진 `tokenizer.json`)는 잘 만들어진 합성 config로 짠 테스트로는 애초에 보이지 않았다. 실제로 배포된 체크포인트를 로드했을 때만 표면으로 드러났다.
 - **두 패스가 각자 올바르다고 순서까지 저절로 맞는 건 아니다.** bf16 순서 버그는 `densify_mixed_precision_qkv`나 bf16-to-f16 변환 어느 쪽의 로직 오류도 아니었다. 둘 다 따로 놓고 보면 옳았다. 문제는 순전히 어느 게 먼저 도느냐였고 그게 로더 자신의 문서가 명시적으로 M5 JIT 크래시를 피하려고 존재한다고 밝힌 안전장치를 조용히 무력화했다.
-- **upstream 라이브러리 관례를 뒤집는 기본값은 중립적이지 않다.** `AddedToken::special`이 HuggingFace의 `false` 대신 `true`를 기본값으로 삼은 건 이 PR 자체의 체크포인트(디코더 전체에 플래그가 명시돼 있다)에는 아무 영향이 없었지만 같은 코드 경로를 타는 다른 모든 체크포인트에는 살아 있는 버그였다. 게다가 insert-only인 `special_tokens_set` 때문에 한번 걸리면 되돌릴 수도 없었다. 단순히 틀린 정도가 아니었다.
+- **upstream 라이브러리 관례를 뒤집는 기본값은 중립적이지 않다.** `AddedToken::special`이 HuggingFace의 `false` 대신 `true`를 기본값으로 삼은 건 이 PR 자체의 체크포인트(디코더 전체에 플래그가 명시돼 있다)에는 아무 영향이 없었지만 같은 코드 경로를 타는 다른 모든 체크포인트에는 살아 있는 버그였다. 게다가 insert-only인 `special_tokens_set` 때문에 한번 걸리면 되돌릴 수도 없었다. 실사용 경로에 그대로 남는 결함이었다.
 - **정사각형이고 0도 아닌 값도 오버플로할 수 있다.** `merge_kernel_size: [65536, 65536]`는 기형적인 merge 커널을 잡으려고 써둔 가드(비정사각형, 0)를 전부 통과했다. 그 가드들이 좁혀 캐스팅의 오버플로까지 염두에 두고 쓰인 게 아니었기 때문이다.

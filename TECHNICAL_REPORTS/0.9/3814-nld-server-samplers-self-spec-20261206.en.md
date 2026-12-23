@@ -1,6 +1,9 @@
-# Nemotron-Labs-Diffusion server modes, samplers, self-speculative decoding and ar_weight
+# Technical Report: PR #3814 - Nemotron-Labs-Diffusion server modes, samplers, self-speculative decoding and ar_weight
 
-[PR #3814](https://github.com/lablup/mlxcel/pull/3814) · December 6, 2026 · Issue #3792 (follow-up to #3758 / PR #3759)
+**Date**: 2026-12-06
+**Status**: Completed
+**Languages**: Rust, C++, Python, TypeScript
+**Risk Level**: Low
 
 ## Summary
 

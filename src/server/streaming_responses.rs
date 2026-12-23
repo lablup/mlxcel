@@ -39,7 +39,7 @@
 
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use axum::response::sse::{Event, KeepAlive};
@@ -50,6 +50,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::server::streaming::IntoKeepAlive;
 #[cfg(test)]
 use crate::server::streaming::SSE_KEEPALIVE_INTERVAL_SECS;
+use crate::server::streaming_disconnect::DisconnectCancel;
 use crate::server::types::responses_stream::{ResponseStreamEvent, SequenceCounter};
 
 /// Cancellation token shared with the scheduler for client-disconnect detection.
@@ -66,7 +67,9 @@ struct ResponseFrame {
 #[derive(Clone)]
 pub struct ResponseStreamSender {
     tx: mpsc::Sender<Result<ResponseFrame, Infallible>>,
-    cancelled: CancellationToken,
+    /// Sets the request's cancellation token when a send finds the client
+    /// gone. The response stream holds a clone that does the same on drop.
+    disconnect: DisconnectCancel,
     /// Resumable-stream tee (#1444): frames are also appended, in their
     /// on-wire `event:`/`data:` framing, to the conversation's session
     /// buffer for replay via `GET /v1/stream`. While attached, a client
@@ -76,23 +79,9 @@ pub struct ResponseStreamSender {
 }
 
 impl ResponseStreamSender {
-    /// A sender for the events that follow the end of generation. A client
-    /// hanging up at that point has no generation left to abort, so it must
-    /// not flip the request's cancellation token and turn a finished response
-    /// into a cancelled one.
-    ///
-    /// Used by: [`crate::server::routes::responses_run::SseResponseSink`].
-    pub(crate) fn after_generation(&self) -> Self {
-        Self {
-            cancelled: Arc::default(),
-            ..self.clone()
-        }
-    }
-
-    /// Send a typed Responses-API event. Silently drops the event when
-    /// the receiver has been dropped (client disconnected), in which
-    /// case the cancellation token is also flipped so the scheduler
-    /// can abort the underlying sequence.
+    /// Send a typed Responses-API event. Silently drops the event when the
+    /// client disconnected; while the generation runs, that also flips the
+    /// cancellation token so the scheduler can abort the underlying sequence.
     pub fn send_event(&self, event: &ResponseStreamEvent) -> Result<(), serde_json::Error> {
         let payload = serde_json::to_string(event)?;
         let frame = ResponseFrame {
@@ -102,10 +91,17 @@ impl ResponseStreamSender {
         if let Some(ref tee) = self.tee {
             tee.write_event(frame.name, &frame.data);
         }
-        if self.tx.blocking_send(Ok(frame)).is_err() && self.tee.is_none() {
-            self.cancelled.store(true, Ordering::Relaxed);
+        if self.tx.blocking_send(Ok(frame)).is_err() {
+            self.disconnect.client_gone();
         }
         Ok(())
+    }
+
+    /// The generation is over: a client leaving from here on has nothing left
+    /// to abort, so it must not turn a finished response into a cancelled one.
+    /// See [`DisconnectCancel::generation_finished`].
+    pub(crate) fn generation_finished(&self, ran_to_end: bool) {
+        self.disconnect.generation_finished(ran_to_end);
     }
 }
 
@@ -131,8 +127,9 @@ impl IntoKeepAlive for ResponseSseKeepAlive {
 /// Returns `(sender, stream, cancelled, keepalive)`. The pair is handed to
 /// [`crate::server::streaming::sse_response`], which attaches the keepalive.
 /// The sender accepts [`ResponseStreamEvent`] values from a blocking
-/// generation task. The cancellation token flips when the receiver is
-/// dropped so the scheduler can abort orphaned sequences.
+/// generation task. The cancellation token flips when the returned stream is
+/// dropped before [`ResponseStreamSender::generation_finished`], so the
+/// scheduler can abort orphaned sequences.
 pub fn responses_sse_channel(
     buffer: usize,
     ping_interval: Option<Duration>,
@@ -159,17 +156,10 @@ pub(crate) fn responses_sse_channel_resumable(
     CancellationToken,
     ResponseSseKeepAlive,
 ) {
-    let (cancelled, tee) = match session {
-        Some(session) => (
-            session.cancellation_token(),
-            Some(Arc::new(crate::server::stream_session::ResumeTee::new(
-                session,
-            ))),
-        ),
-        None => (Arc::new(AtomicBool::new(false)) as CancellationToken, None),
-    };
+    let (disconnect, tee) = DisconnectCancel::for_session(session);
+    let cancelled = disconnect.token();
     let (tx, rx) = mpsc::channel::<Result<ResponseFrame, Infallible>>(buffer);
-    let stream = ReceiverStream::new(rx).map(|frame| {
+    let stream = disconnect.watch(ReceiverStream::new(rx).map(|frame| {
         frame.map(|f| {
             // `Event::default().event(name).data(data)` produces an SSE
             // frame of the form:
@@ -178,10 +168,10 @@ pub(crate) fn responses_sse_channel_resumable(
             //     <blank line>
             Event::default().event(f.name).data(f.data)
         })
-    });
+    }));
     let sender = ResponseStreamSender {
         tx,
-        cancelled: cancelled.clone(),
+        disconnect: disconnect.clone(),
         tee,
     };
     (

@@ -1,6 +1,9 @@
-# Bundled DeepSeek-V4.1 DSpark decoding
+# Technical Report: PR #3686 - Bundled DeepSeek-V4.1 DSpark decoding
 
-[PR #3686](https://github.com/lablup/mlxcel/pull/3686) implements the text-generation path in [issue #3262](https://github.com/lablup/mlxcel/issues/3262). A checkpoint containing the final MTP stage's Markov head can serve as its own drafter. The CLI and server use the binary-side loader, and packed Markov factors and MoE expert weights retain their scales and biases. Each speculative verification step records the target cache so rejecting a suffix restores the state after the accepted prefix.
+**Date**: 2026-12-04
+**Status**: Completed
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Real-checkpoint validation
 

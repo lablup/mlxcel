@@ -1,10 +1,10 @@
 # 기술 보고서: PR #1559 - qmm_naive CTA 타일을 공유 메모리 예산으로 결정하기
 
 **작성일**: 2026-08-31
-
 **작성자**: mlxcel maintainers
-
 **상태**: 완료. 이슈가 세운 성능 가설은 측정으로 반증됐고 타일 폭은 그대로 둔다. 대신 기존 술어가 가리고 있던 잠재 결함 세 개를 고쳤고, 에픽 #1536이 GB10 하드웨어로 미뤄둔 수용 기준 하나를 여기서 닫았다. sm_80 이상 런타임 검증은 GB10 호스트로 이월.
+**언어**: Rust, C++
+**위험도**: 낮음
 
 ---
 
@@ -67,7 +67,7 @@ inline auto make_cta_tiler(int itemsize, int m, int group_size, bool sm80) {
 
 어느 폭에서도 공유 메모리는 제약이 아니다. 넓은 타일 블록 두 개가 SM의 98,304바이트 중 49,152를 쓰고, 여섯 개라도 들어간다. 제약은 레지스터다. 224 x 128 = 28,672, 255 x 128 = 32,640이 SM당 65,536과 만나 둘 다 블록 2개로 눌린다.
 
-두 폭이 같은 점유율에 도달한다는 사실이 결과를 깔끔하게 만든다. 넓은 타일은 점유율을 팔아 연산 밀도를 사는 게 아니라, 80 SM을 채우지도 못하는 그리드에서 CTA당 일만 두 배로 늘리는 것이고, CTA 개수가 반으로 줄어드는 손해가 A 타일 트래픽이 반으로 주는 이득보다 크다. 106토큰 프롬프트에서 `qmm_naive`는 19.9928초 대 29.8846초, 실행 횟수는 양쪽 다 497이다.
+두 폭이 같은 점유율에 도달하므로 원인이 분명하다. 넓은 타일은 점유율을 팔아 연산 밀도를 사는 게 아니라, 80 SM을 채우지도 못하는 그리드에서 CTA당 일만 두 배로 늘리는 것이고, CTA 개수가 반으로 줄어드는 손해가 A 타일 트래픽이 반으로 주는 이득보다 크다. 106토큰 프롬프트에서 `qmm_naive`는 19.9928초 대 29.8846초, 실행 횟수는 양쪽 다 497이다.
 
 기다릴 교차점도 없고 그건 구조적이다. `DEFAULT_PREFILL_CHUNK`가 2,048이라 더 긴 프롬프트는 2,048토큰 조각으로 들어가고 `m`이 거기서 막힌다. 그리드의 M 방향은 `2048 / 64 = 32` 블록이 상한이다. 1,906토큰 단은 이 워크로드가 제시할 수 있는 최선에 가깝고 거기서도 넓은 타일이 1.7% 진다. 4,106토큰에서는 마지막 조각이 10토큰이라 넓은 타일에 최악이고, 격차가 2.2%로 다시 벌어진다.
 
@@ -114,7 +114,7 @@ CuTe도 CUDA도 MLX도 없이 `qmm_naive_tile.h`로 뽑아낸 게 그걸 가능�
 
 **커밋된 베이스라인 재현**: 단일 패스 단들에 대한 적합은 프롬프트 토큰당 122.92 ms (베이스라인 125.07), 절편 19.66초 (베이스라인 18.41초)로 둘 다 베이스라인이 정한 10% 밴드 안이다. dense 쌍에서 `qmv` 대조군은 39,151 인스턴스에 6.5626초로 #1539의 6.5654초를 0.04%로 재현한다.
 
-**테스트**: `cargo test --release --features cuda -p mlxcel-core --lib qmm_naive`가 9개 통과, 0개 실패. 호스트 측 타일러 8개와 GPU 패리티 1개. `qmm_naive.cu`는 프로덕션 플래그로 `compute_70`, `compute_80`, `compute_121`에서 깨끗이 컴파일된다. `cargo clippy -p mlxcel-core --lib --all-features -- -D warnings`와 `cargo fmt --check` 통과. `cuobjdump --list-elf libmlx.a`는 큐빈 96개 전부 sm_70.
+**테스트**: `cargo test --release --features cuda -p mlxcel-core --lib qmm_naive`가 9개 통과, 0개 실패. 호스트 측 타일러 8개와 GPU 패리티 1개. `qmm_naive.cu`는 프로덕션 플래그로 `compute_70`, `compute_80`, `compute_121`에서 경고 없이 컴파일된다. `cargo clippy -p mlxcel-core --lib --all-features -- -D warnings`와 `cargo fmt --check` 통과. `cuobjdump --list-elf libmlx.a`는 큐빈 96개 전부 sm_70.
 
 **출하 선택 하드웨어 확인**: 기본 빌드에서 `MLXCEL_TRACE_QMM_TILE=1`이 `tile 64x64x64 ... regs 224 spill 0 B blocks/SM 2`를 출력하고, 566토큰 프롬프트 프리필이 85,535.8 ms 대 `MLXCEL_QMM_NAIVE_TILE_N=64`의 85,672.5 ms로 같다.
 

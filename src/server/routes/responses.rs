@@ -484,25 +484,25 @@ async fn non_stream_create_response(
         crate::server::qwen4_output_markers::ThinkControls::for_state(&state).as_ref(),
         options.stop_sequences.as_deref(),
     );
-    let slot = state.slots.begin(
+    let slot = std::sync::Arc::new(state.slots.begin(
         &prepared.prompt,
         super::slots::slot_params_json(&options, false),
         Some(options.max_tokens as i64),
-    );
-    let result = state
-        .model_provider
-        .generate_with_media_and_videos_declared_live_with_prefill(
-            prepared.prompt,
+    ));
+    let result = super::nonstream_generation::generate_while_connected(
+        &state,
+        &live,
+        &slot,
+        super::nonstream_generation::GenerationInput {
+            prompt: prepared.prompt,
             options,
-            prepared.image_data,
-            prepared.audio_data,
-            prepared.videos,
-            prepared.media,
-            &live,
-            |stats| {
-                slot.on_prefill_progress(stats.prompt_tokens, stats.cached_tokens, stats.processed);
-            },
-        );
+            images: prepared.image_data,
+            audio: prepared.audio_data,
+            videos: prepared.videos,
+            media: prepared.media,
+        },
+    )
+    .await;
 
     let result = match result {
         Ok(r) => r,

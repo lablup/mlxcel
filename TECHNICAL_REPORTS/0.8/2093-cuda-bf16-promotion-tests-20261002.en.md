@@ -1,11 +1,8 @@
 # Technical Report: PR #2093 - Cast bf16 tables explicitly where the CUDA overlay demotes (issue #2087)
 
 **Date**: 2026-10-02
-
 **Status**: Implemented and validated on GB10 (`--features cuda`) and on a CPU-only Linux build; pending merge.
-
 **Languages**: Rust (production code in the Nemotron VoiceChat TTS head, tests)
-
 **Risk Level**: Low (two exact `astype` casts in the TTS path, no-ops on non-CUDA builds; the rest is test code)
 
 ## Executive Summary

@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-02
 **Author**: mlxcel maintainers
-**Reviewer**: (pending)
 **Status**: Completed
 **Languages**: Markdown (documentation only)
 **Risk Level**: Low

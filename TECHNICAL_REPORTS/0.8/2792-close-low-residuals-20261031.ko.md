@@ -1,6 +1,6 @@
-# PR #2792: #2787, #2788, #2789가 남긴 LOW 잔여 항목 해소
+# 기술 보고서: PR #2792 - #2787, #2788, #2789가 남긴 LOW 잔여 항목 해소
 
-**날짜**: 2026-10-31 (merge 전에 작성, 작성 시점의 PR은 open draft)
+**작성일**: 2026-10-31 (merge 전에 작성, 작성 시점의 PR은 open draft)
 **상태**: main 1a257bcd 위 498bac80에서 구현 완료 (커밋 3개). PR 본문의 로컬 게이트는 GB10(spark-102)에서 통과했다. 작성 시점에 worktree에서 추가 로컬 게이트가 돌고 있었고, 호스팅 check(`cargo-clippy`, `OpenXLA feature link`, `OpenXLA feature compile`, `CPU-only link`, `2-host logical`, WebUI job들)는 pending 상태였다
 **언어**: Rust, C, Markdown, YAML
 **위험도**: 낮음에서 중간 (다섯 항목 중 넷은 보고, 검증, 테스트 gating만 바꾼다. IREE `local-task` device는 이제 IREE factory 대신 우리 C 코드가 만들므로 production device 경로에 새 native 코드가 들어가고, `PipelineUnavailable.stage`의 타입이 바뀐다)

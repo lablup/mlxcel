@@ -209,6 +209,15 @@ pub const GLM4: DenseFamilyFacts = DenseFamilyFacts {
     ..LLAMA
 };
 
+/// GLM-4.5 (`glm4_moe`) rotates the half-split pairs of the first
+/// `partial_rotary_factor` of each head, unlike [`GLM4`], which interleaves.
+///
+/// The GLM-4.5 repositories ship no modeling code, so transformers'
+/// `Glm4MoeAttention` is the reference: its `rotate_half` splits at `d / 2`,
+/// where `Glm4Attention`'s takes `x[..., 0::2]` and `x[..., 1::2]`. mlx-lm
+/// `glm4_moe.py` (`traditional=False`), vLLM and SGLang agree with it.
+pub const GLM4_MOE_ROPE_LAYOUT: RopeLayout = RopeLayout::HalfSplit;
+
 /// Gemma 4 text decoder: sandwich blocks (a norm on each sublayer's input and
 /// output), plain-weight RMSNorm and a per-head query/key RMSNorm before
 /// RoPE. Its per-layer attention shapes are [`crate::gemma4_layout`].

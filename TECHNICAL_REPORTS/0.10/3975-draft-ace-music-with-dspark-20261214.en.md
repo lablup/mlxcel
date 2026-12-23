@@ -1,13 +1,8 @@
-# PR #3975: Draft ACE-Music's language model with DSpark
+# Technical Report: PR #3975 - Draft ACE-Music's language model with DSpark
 
 **Date**: 2026-12-14
-
-**Reviewer**: -
-
 **Status**: Completed (Closes #3944; nobody has listened to the songs, and speed was not measured again after the review fixes and the merges of main)
-
 **Languages**: Rust, Python (CI allowlist)
-
 **Risk Level**: Medium (drafting is on by default when the checkpoint has a drafter that fits, and it can change which song a seed gives)
 
 ## Executive Summary

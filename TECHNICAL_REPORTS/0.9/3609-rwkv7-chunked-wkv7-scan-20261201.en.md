@@ -1,7 +1,6 @@
-# PR #3609: RWKV7 on the OpenXLA backend, with a chunked WKV7 scan and token-shift state
+# Technical Report: PR #3609 - RWKV7 on the OpenXLA backend, with a chunked WKV7 scan and token-shift state
 
 **Date**: 2026-12-01
-**Reviewer**: -
 **Status**: PR open (closes #3355, epic #564). Pre-merge report, committed under `.keep-reports`. Validated on IREE `hip` (gfx1151) with the real checkpoint and on IREE `local-task` with the committed synthetic fixture. No CUDA run.
 **Languages**: Rust, Python, Bash
 **Risk Level**: Medium

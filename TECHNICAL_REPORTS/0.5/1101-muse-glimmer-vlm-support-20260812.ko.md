@@ -3,13 +3,13 @@
 **작성일**: 2026-08-12
 **상태**: 완료
 **언어**: Rust, C++, Markdown
-**위험도**: Medium
+**위험도**: 중간
 
 ---
 
 ## 요약
 
-PR #1101은 고정된 dense BF16 체크포인트를 대상으로 Meta Muse Glimmer 30B를 mlxcel에 일급 모델로 추가한다. mixed-cache text decoder, vision 전처리와 fusion, CLI 및 continuous-batching server 경로, Muse recipient/reasoning channel, bounded ATEM tool call을 통합하고 검증되지 않은 실행 모드는 시작 단계에서 거부한다.
+PR #1101은 고정된 dense BF16 체크포인트를 대상으로 Meta Muse Glimmer 30B를 mlxcel의 기본 지원 모델로 추가한다. mixed-cache text decoder, vision 전처리와 fusion, CLI 및 continuous-batching server 경로, Muse recipient/reasoning channel, bounded ATEM tool call을 통합하고 검증되지 않은 실행 모드는 시작 단계에서 거부한다.
 
 최종 리뷰에서 실제 GB10 검증 후 도움말 문구가 변경됐지만 기존 pending 문구를 계속 기대하던 CLI 테스트 1건을 발견했다. `d4ba28ac`에서 이 계약 테스트를 현재 지원 문구에 맞췄으며, Muse 범위에 남은 차단급 correctness, security, performance 문제는 없다.
 
@@ -133,7 +133,7 @@ CLI / continuous scheduler --> generation --> recipient/reasoning split
 
 ### 5.1 Cache Shape은 Model Architecture의 일부다
 
-sliding/full attention 혼합은 단순한 메모리 최적화가 아니다. state lifetime을 바꾸므로 batching, sequence identity, snapshot, restore, long-context test에서 직접 표현해야 한다.
+sliding/full attention 혼합은 메모리 절약에만 그치지 않고 state lifetime을 바꾸므로 batching, sequence identity, snapshot, restore, long-context test에서 직접 표현해야 한다.
 
 ### 5.2 Stream Filtering은 Position Accounting을 보존해야 한다
 

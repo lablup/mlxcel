@@ -1,10 +1,9 @@
-# PR #2316: Support EmbeddingGemma 2 (embedding_gemma2) multimodal embedder
+# Technical Report: PR #2316 - Support EmbeddingGemma 2 (embedding_gemma2) multimodal embedder
 
 **Date**: 2026-10-15
-
 **Status**: Implemented and independently reviewed; unit and integration test suite passing
-
-**Risk**: Medium (attention masking, per-layer geometry overrides, and projection-only PLE in bidirectional Gemma 4 stack)
+**Languages**: Rust
+**Risk Level**: Medium (attention masking, per-layer geometry overrides, and projection-only PLE in bidirectional Gemma 4 stack)
 
 ---
 
@@ -32,7 +31,7 @@ Google DeepMind released EmbeddingGemma 2 (`embedding_gemma2`, `embedding_gemma2
 
 ## 2. Technical Review & Findings
 
-### 2.1 Security & Robustness
+### 2.1 Security & Failure Handling
 
 - Weight key sanitization strips untrusted or superfluous weights (`lm_head.*`, rotary tables, position IDs) and normalizes Hugging Face and MLX key paths to canonical names.
 - Zero-length image inputs or missing tower configurations fail safely without panicking.
@@ -41,7 +40,7 @@ Google DeepMind released EmbeddingGemma 2 (`embedding_gemma2`, `embedding_gemma2
 
 1. **Corrupted Placeholder in `format_text` (High)**:
    - *Issue*: `format_text` returned a corrupted string `"<|image><|image|><image|>"` on empty input. For image embeddings via `embed_image`, this emitted malformed subword tokens, bypassed the `else` branch in `expand_image_tokens`, and corrupted the input sequence.
-   - *Fix*: Replaced `format_text` with clean identity formatting (`text.to_string()`) and ensured the `else` branch of `expand_image_tokens` preserves leading tokens (such as BOS) before appending `boi_token_id + image_tokens + eoi_token_id`.
+   - *Fix*: Replaced `format_text` with identity formatting (`text.to_string()`) and updated the `else` branch of `expand_image_tokens` to preserve leading tokens (such as BOS) before appending `boi_token_id + image_tokens + eoi_token_id`.
 2. **Fallback Geometry in `per_layer_config` (High)**:
    - *Issue*: In `EmbeddingGemma2Config::from_json`, non-sliding layers defaulted to `fallback_global_kv_heads` and `fallback_global_head_dim` only if `per_layer_map.is_none()`. If `per_layer_config` was present but an entry omitted those specific fields, it fell back to local layer geometry (`head_dim: 256`, `kv_heads: 2`).
    - *Fix*: Made non-sliding fallback unconditionally use `fallback_global_kv_heads` (1) and `fallback_global_head_dim` (512), matching the `rope_theta` schedule.
@@ -58,7 +57,7 @@ Google DeepMind released EmbeddingGemma 2 (`embedding_gemma2`, `embedding_gemma2
    - *Issue*: `quant_params_for_prefix` only checked `override_val.as_object()`, ignoring boolean `false` overrides (e.g., `"language_model.ple": false`). It fell through to the default group-64 4-bit quantization `(64, 4)`, treating unquantized modules as quantized and corrupting weights during load.
    - *Fix*: Handled `override_val.as_bool() == Some(false)` to return `(0, 0)` (unquantized), inspected both `text_config` and root `config`, and mapped `"ple"` / `"language_model.ple"` to `.ple_block`.
 7. **Quadratic Window Mask Memory Allocation on Short Sequences (High)**:
-   - *Issue*: `sliding_window = 512` means for any sequence with `L <= 513`, every token pair satisfies `|q - k| <= 512`. Generating an `[B, 1, L, L]` float32 tensor (up to 268 MB) for short sequences caused significant unnecessary VRAM allocation and graph overhead.
+   - *Issue*: `sliding_window = 512` means for any sequence with `L <= 513`, every token pair satisfies `|q - k| <= 512`. Generating an `[B, 1, L, L]` float32 tensor (up to 268 MB) for short sequences caused unnecessary VRAM allocation and graph overhead.
    - *Fix*: Checked `has_sliding && l > sliding_window + 1`, falling back to broadcasting the `[B, 1, 1, L]` full bidirectional mask when `L <= sliding_window + 1`.
 8. **In-Loop Scalar Transfers & Cloning Overhead (Medium)**:
    - *Issue*: `layer_scalar` created temporary host vectors and performed redundant dtype conversions via `from_slice_f32` and `astype`.

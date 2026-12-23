@@ -1,4 +1,4 @@
-# PR #4217 - Resolve chat turn-end stop tokens from a shared table
+# Technical Report: PR #4217 - Resolve chat turn-end stop tokens from a shared table
 
 **Date**: 2026-12-21
 **Status**: Complete (closes #4190, part of epic #4202; builds on the spec crate from #4209)
