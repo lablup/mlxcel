@@ -184,7 +184,11 @@ fn idle_sleep_wakes_reuse_one_stream() {
     }
     for samples in [&awake, &asleep] {
         let first = &samples[1];
-        assert!(first.live_encoders > 0 && first.os_threads > 0, "{first:?}");
+        assert!(first.live_encoders > 0, "{first:?}");
+        // The thread count comes from `/proc`, so it stays 0 on other systems.
+        if cfg!(target_os = "linux") {
+            assert!(first.os_threads > 0, "{first:?}");
+        }
         for (cycle, sample) in samples.iter().enumerate().skip(2) {
             assert_eq!(
                 (sample.live_encoders, sample.os_threads),

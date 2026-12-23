@@ -104,6 +104,7 @@ pub fn shared_thread_local_generation_stream() -> Option<UniquePtr<MlxThreadLoca
 /// and install it as the default stream for that thread.
 ///
 /// This is the worker-thread-side counterpart of
+/// [`shared_thread_local_generation_stream`] and
 /// [`new_thread_local_generation_stream`]: the generator owner is
 /// typically constructed on a control thread, then later runs on a
 /// dedicated worker thread. Calling this method **on the worker thread**
