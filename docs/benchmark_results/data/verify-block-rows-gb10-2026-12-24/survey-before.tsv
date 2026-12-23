@@ -1,0 +1,340 @@
+SURVEY	ernie-4.5-0.3b-4bit	engine	2	8	wide	equal
+SURVEY	ernie-4.5-0.3b-4bit	engine	2	250	wide	equal
+SURVEY	ernie-4.5-0.3b-4bit	engine	2	600	wide	equal
+SURVEY	ernie-4.5-0.3b-4bit	engine	2	1020	wide	equal
+SURVEY	ernie-4.5-0.3b-4bit	engine	2	2100	wide	equal
+SURVEY	ernie-4.5-0.3b-4bit	engine	3	8	wide	equal
+SURVEY	ernie-4.5-0.3b-4bit	engine	3	250	wide	equal
+SURVEY	ernie-4.5-0.3b-4bit	engine	3	600	wide	equal
+SURVEY	ernie-4.5-0.3b-4bit	engine	3	1020	wide	equal
+SURVEY	ernie-4.5-0.3b-4bit	engine	3	2100	wide	equal
+SURVEY	ernie-4.5-0.3b-4bit	engine	4	8	wide	verify block position 0 differs from the single-token chain in 103334 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-4bit	engine	4	8	narrow	verify block position 0 differs from the single-token chain in 103334 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-4bit	engine	4	8	first divergence: layer 0 (ernie4_5) sdpa at position 0
+SURVEY	ernie-4.5-0.3b-4bit	engine	4	250	wide	verify block position 0 differs from the single-token chain in 83675 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-4bit	engine	4	250	narrow	verify block position 0 differs from the single-token chain in 83675 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-4bit	engine	4	250	first divergence: layer 0 (ernie4_5) sdpa at position 0
+SURVEY	ernie-4.5-0.3b-4bit	engine	4	600	wide	verify block position 0 differs from the single-token chain in 90657 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-4bit	engine	4	600	narrow	verify block position 0 differs from the single-token chain in 90657 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-4bit	engine	4	600	first divergence: layer 0 (ernie4_5) sdpa at position 0
+SURVEY	ernie-4.5-0.3b-4bit	engine	4	1020	wide	verify block position 0 differs from the single-token chain in 101214 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-4bit	engine	4	1020	narrow	verify block position 0 differs from the single-token chain in 101214 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-4bit	engine	4	1020	first divergence: layer 0 (ernie4_5) sdpa at position 0
+SURVEY	ernie-4.5-0.3b-4bit	engine	4	2100	wide	verify block position 0 differs from the single-token chain in 87686 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-4bit	engine	4	2100	narrow	verify block position 0 differs from the single-token chain in 87686 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-4bit	engine	4	2100	first divergence: layer 0 (ernie4_5) sdpa at position 0
+SURVEY	ernie-4.5-0.3b-4bit	engine	7	8	wide	verify block position 0 differs from the single-token chain in 103334 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-4bit	engine	7	8	narrow	verify block position 0 differs from the single-token chain in 103334 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-4bit	engine	7	8	first divergence: layer 0 (ernie4_5) sdpa at position 0
+SURVEY	ernie-4.5-0.3b-4bit	engine	7	250	wide	verify block position 0 differs from the single-token chain in 83675 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-4bit	engine	7	250	narrow	verify block position 0 differs from the single-token chain in 83675 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-4bit	engine	7	250	first divergence: layer 0 (ernie4_5) sdpa at position 0
+SURVEY	ernie-4.5-0.3b-4bit	engine	7	600	wide	verify block position 0 differs from the single-token chain in 90657 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-4bit	engine	7	600	narrow	verify block position 0 differs from the single-token chain in 90657 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-4bit	engine	7	600	first divergence: layer 0 (ernie4_5) sdpa at position 0
+SURVEY	ernie-4.5-0.3b-4bit	engine	7	1020	wide	verify block position 0 differs from the single-token chain in 95940 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-4bit	engine	7	1020	narrow	verify block position 0 differs from the single-token chain in 95940 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-4bit	engine	7	1020	first divergence: layer 0 (ernie4_5) sdpa at position 0
+SURVEY	ernie-4.5-0.3b-4bit	engine	7	2100	wide	verify block position 0 differs from the single-token chain in 85229 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-4bit	engine	7	2100	narrow	verify block position 0 differs from the single-token chain in 85229 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-4bit	engine	7	2100	first divergence: layer 0 (ernie4_5) sdpa at position 0
+SURVEY	ernie-4.5-0.3b-4bit	engine	8	8	wide	verify block position 0 differs from the single-token chain in 98013 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-4bit	engine	8	8	narrow	verify block position 0 differs from the single-token chain in 98013 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-4bit	engine	8	8	first divergence: layer 0 (ernie4_5) q_proj at position 0
+SURVEY	ernie-4.5-0.3b-4bit	engine	8	250	wide	verify block position 0 differs from the single-token chain in 87527 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-4bit	engine	8	250	narrow	verify block position 0 differs from the single-token chain in 87527 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-4bit	engine	8	250	first divergence: layer 0 (ernie4_5) q_proj at position 0
+SURVEY	ernie-4.5-0.3b-4bit	engine	8	600	wide	verify block position 0 differs from the single-token chain in 87935 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-4bit	engine	8	600	narrow	verify block position 0 differs from the single-token chain in 87935 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-4bit	engine	8	600	first divergence: layer 0 (ernie4_5) q_proj at position 0
+SURVEY	ernie-4.5-0.3b-4bit	engine	8	1020	wide	verify block position 0 differs from the single-token chain in 92332 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-4bit	engine	8	1020	narrow	verify block position 0 differs from the single-token chain in 92332 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-4bit	engine	8	1020	first divergence: layer 0 (ernie4_5) q_proj at position 0
+SURVEY	ernie-4.5-0.3b-4bit	engine	8	2100	wide	verify block position 0 differs from the single-token chain in 86298 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-4bit	engine	8	2100	narrow	verify block position 0 differs from the single-token chain in 86298 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-4bit	engine	8	2100	first divergence: layer 0 (ernie4_5) q_proj at position 0
+SURVEY	ernie-4.5-0.3b-4bit	engine	9	8	wide	verify block position 0 differs from the single-token chain in 98013 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-4bit	engine	9	8	narrow	verify block position 0 differs from the single-token chain in 98013 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-4bit	engine	9	8	first divergence: layer 0 (ernie4_5) q_proj at position 0
+SURVEY	ernie-4.5-0.3b-4bit	engine	9	250	wide	verify block position 0 differs from the single-token chain in 87527 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-4bit	engine	9	250	narrow	verify block position 0 differs from the single-token chain in 87527 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-4bit	engine	9	250	first divergence: layer 0 (ernie4_5) q_proj at position 0
+SURVEY	ernie-4.5-0.3b-4bit	engine	9	600	wide	verify block position 0 differs from the single-token chain in 88371 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-4bit	engine	9	600	narrow	verify block position 0 differs from the single-token chain in 88371 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-4bit	engine	9	600	first divergence: layer 0 (ernie4_5) q_proj at position 0
+SURVEY	ernie-4.5-0.3b-4bit	engine	9	1020	wide	verify block position 0 differs from the single-token chain in 92680 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-4bit	engine	9	1020	narrow	verify block position 0 differs from the single-token chain in 92680 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-4bit	engine	9	1020	first divergence: layer 0 (ernie4_5) q_proj at position 0
+SURVEY	ernie-4.5-0.3b-4bit	engine	9	2100	wide	verify block position 0 differs from the single-token chain in 89058 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-4bit	engine	9	2100	narrow	verify block position 0 differs from the single-token chain in 89058 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-4bit	engine	9	2100	first divergence: layer 0 (ernie4_5) q_proj at position 0
+SURVEY	ernie-4.5-0.3b-4bit	engine	16	8	wide	verify block position 0 differs from the single-token chain in 98013 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-4bit	engine	16	8	narrow	verify block position 0 differs from the single-token chain in 98013 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-4bit	engine	16	8	first divergence: layer 0 (ernie4_5) q_proj at position 0
+SURVEY	ernie-4.5-0.3b-4bit	engine	16	250	wide	verify block position 0 differs from the single-token chain in 87527 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-4bit	engine	16	250	narrow	verify block position 0 differs from the single-token chain in 87527 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-4bit	engine	16	250	first divergence: layer 0 (ernie4_5) q_proj at position 0
+SURVEY	ernie-4.5-0.3b-4bit	engine	16	600	wide	verify block position 0 differs from the single-token chain in 87935 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-4bit	engine	16	600	narrow	verify block position 0 differs from the single-token chain in 87935 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-4bit	engine	16	600	first divergence: layer 0 (ernie4_5) q_proj at position 0
+SURVEY	ernie-4.5-0.3b-4bit	engine	16	1020	wide	verify block position 0 differs from the single-token chain in 91970 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-4bit	engine	16	1020	narrow	verify block position 0 differs from the single-token chain in 91970 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-4bit	engine	16	1020	first divergence: layer 0 (ernie4_5) q_proj at position 0
+SURVEY	ernie-4.5-0.3b-4bit	engine	16	2100	wide	verify block position 0 differs from the single-token chain in 86298 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-4bit	engine	16	2100	narrow	verify block position 0 differs from the single-token chain in 86298 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-4bit	engine	16	2100	first divergence: layer 0 (ernie4_5) q_proj at position 0
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	2	8	wide	equal
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	2	250	wide	equal
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	2	600	wide	equal
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	2	1020	wide	equal
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	2	2100	wide	equal
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	3	8	wide	equal
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	3	250	wide	equal
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	3	600	wide	equal
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	3	1020	wide	equal
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	3	2100	wide	equal
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	4	8	wide	verify block position 0 differs from the single-token chain in 103334 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	4	8	narrow	verify block position 0 differs from the single-token chain in 103334 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-pt-4bit	engine	4	8	first divergence: layer 0 (ernie4_5) sdpa at position 0
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	4	250	wide	verify block position 0 differs from the single-token chain in 83675 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	4	250	narrow	verify block position 0 differs from the single-token chain in 83675 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-pt-4bit	engine	4	250	first divergence: layer 0 (ernie4_5) sdpa at position 0
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	4	600	wide	verify block position 0 differs from the single-token chain in 90657 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	4	600	narrow	verify block position 0 differs from the single-token chain in 90657 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-pt-4bit	engine	4	600	first divergence: layer 0 (ernie4_5) sdpa at position 0
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	4	1020	wide	verify block position 0 differs from the single-token chain in 101214 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	4	1020	narrow	verify block position 0 differs from the single-token chain in 101214 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-pt-4bit	engine	4	1020	first divergence: layer 0 (ernie4_5) sdpa at position 0
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	4	2100	wide	verify block position 0 differs from the single-token chain in 87686 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	4	2100	narrow	verify block position 0 differs from the single-token chain in 87686 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-pt-4bit	engine	4	2100	first divergence: layer 0 (ernie4_5) sdpa at position 0
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	7	8	wide	verify block position 0 differs from the single-token chain in 103334 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	7	8	narrow	verify block position 0 differs from the single-token chain in 103334 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-pt-4bit	engine	7	8	first divergence: layer 0 (ernie4_5) sdpa at position 0
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	7	250	wide	verify block position 0 differs from the single-token chain in 83675 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	7	250	narrow	verify block position 0 differs from the single-token chain in 83675 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-pt-4bit	engine	7	250	first divergence: layer 0 (ernie4_5) sdpa at position 0
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	7	600	wide	verify block position 0 differs from the single-token chain in 90657 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	7	600	narrow	verify block position 0 differs from the single-token chain in 90657 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-pt-4bit	engine	7	600	first divergence: layer 0 (ernie4_5) sdpa at position 0
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	7	1020	wide	verify block position 0 differs from the single-token chain in 95940 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	7	1020	narrow	verify block position 0 differs from the single-token chain in 95940 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-pt-4bit	engine	7	1020	first divergence: layer 0 (ernie4_5) sdpa at position 0
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	7	2100	wide	verify block position 0 differs from the single-token chain in 85229 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	7	2100	narrow	verify block position 0 differs from the single-token chain in 85229 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-pt-4bit	engine	7	2100	first divergence: layer 0 (ernie4_5) sdpa at position 0
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	8	8	wide	verify block position 0 differs from the single-token chain in 98013 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	8	8	narrow	verify block position 0 differs from the single-token chain in 98013 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-pt-4bit	engine	8	8	first divergence: layer 0 (ernie4_5) q_proj at position 0
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	8	250	wide	verify block position 0 differs from the single-token chain in 87527 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	8	250	narrow	verify block position 0 differs from the single-token chain in 87527 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-pt-4bit	engine	8	250	first divergence: layer 0 (ernie4_5) q_proj at position 0
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	8	600	wide	verify block position 0 differs from the single-token chain in 87935 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	8	600	narrow	verify block position 0 differs from the single-token chain in 87935 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-pt-4bit	engine	8	600	first divergence: layer 0 (ernie4_5) q_proj at position 0
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	8	1020	wide	verify block position 0 differs from the single-token chain in 92332 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	8	1020	narrow	verify block position 0 differs from the single-token chain in 92332 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-pt-4bit	engine	8	1020	first divergence: layer 0 (ernie4_5) q_proj at position 0
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	8	2100	wide	verify block position 0 differs from the single-token chain in 86298 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	8	2100	narrow	verify block position 0 differs from the single-token chain in 86298 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-pt-4bit	engine	8	2100	first divergence: layer 0 (ernie4_5) q_proj at position 0
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	9	8	wide	verify block position 0 differs from the single-token chain in 98013 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	9	8	narrow	verify block position 0 differs from the single-token chain in 98013 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-pt-4bit	engine	9	8	first divergence: layer 0 (ernie4_5) q_proj at position 0
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	9	250	wide	verify block position 0 differs from the single-token chain in 87527 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	9	250	narrow	verify block position 0 differs from the single-token chain in 87527 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-pt-4bit	engine	9	250	first divergence: layer 0 (ernie4_5) q_proj at position 0
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	9	600	wide	verify block position 0 differs from the single-token chain in 88371 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	9	600	narrow	verify block position 0 differs from the single-token chain in 88371 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-pt-4bit	engine	9	600	first divergence: layer 0 (ernie4_5) q_proj at position 0
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	9	1020	wide	verify block position 0 differs from the single-token chain in 92680 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	9	1020	narrow	verify block position 0 differs from the single-token chain in 92680 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-pt-4bit	engine	9	1020	first divergence: layer 0 (ernie4_5) q_proj at position 0
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	9	2100	wide	verify block position 0 differs from the single-token chain in 89058 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	9	2100	narrow	verify block position 0 differs from the single-token chain in 89058 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-pt-4bit	engine	9	2100	first divergence: layer 0 (ernie4_5) q_proj at position 0
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	16	8	wide	verify block position 0 differs from the single-token chain in 98013 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	16	8	narrow	verify block position 0 differs from the single-token chain in 98013 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-pt-4bit	engine	16	8	first divergence: layer 0 (ernie4_5) q_proj at position 0
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	16	250	wide	verify block position 0 differs from the single-token chain in 87527 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	16	250	narrow	verify block position 0 differs from the single-token chain in 87527 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-pt-4bit	engine	16	250	first divergence: layer 0 (ernie4_5) q_proj at position 0
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	16	600	wide	verify block position 0 differs from the single-token chain in 87935 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	16	600	narrow	verify block position 0 differs from the single-token chain in 87935 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-pt-4bit	engine	16	600	first divergence: layer 0 (ernie4_5) q_proj at position 0
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	16	1020	wide	verify block position 0 differs from the single-token chain in 91970 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	16	1020	narrow	verify block position 0 differs from the single-token chain in 91970 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-pt-4bit	engine	16	1020	first divergence: layer 0 (ernie4_5) q_proj at position 0
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	16	2100	wide	verify block position 0 differs from the single-token chain in 86298 of 206848 logit bytes
+SURVEY	ernie-4.5-0.3b-pt-4bit	engine	16	2100	narrow	verify block position 0 differs from the single-token chain in 86298 of 206848 logit bytes
+DIAG	ernie-4.5-0.3b-pt-4bit	engine	16	2100	first divergence: layer 0 (ernie4_5) q_proj at position 0
+SURVEY	qwen3-0.6b-4bit	engine	2	8	wide	equal
+SURVEY	qwen3-0.6b-4bit	engine	2	250	wide	equal
+SURVEY	qwen3-0.6b-4bit	engine	2	600	wide	equal
+SURVEY	qwen3-0.6b-4bit	engine	2	1020	wide	equal
+SURVEY	qwen3-0.6b-4bit	engine	2	2100	wide	equal
+SURVEY	qwen3-0.6b-4bit	engine	3	8	wide	equal
+SURVEY	qwen3-0.6b-4bit	engine	3	250	wide	equal
+SURVEY	qwen3-0.6b-4bit	engine	3	600	wide	equal
+SURVEY	qwen3-0.6b-4bit	engine	3	1020	wide	equal
+SURVEY	qwen3-0.6b-4bit	engine	3	2100	wide	equal
+SURVEY	qwen3-0.6b-4bit	engine	4	8	wide	verify block position 0 differs from the single-token chain in 136460 of 303872 logit bytes
+SURVEY	qwen3-0.6b-4bit	engine	4	8	narrow	verify block position 0 differs from the single-token chain in 136460 of 303872 logit bytes
+DIAG	qwen3-0.6b-4bit	engine	4	8	first divergence: layer 0 (qwen3) sdpa at position 0
+SURVEY	qwen3-0.6b-4bit	engine	4	250	wide	verify block position 0 differs from the single-token chain in 161267 of 303872 logit bytes
+SURVEY	qwen3-0.6b-4bit	engine	4	250	narrow	verify block position 0 differs from the single-token chain in 161267 of 303872 logit bytes
+DIAG	qwen3-0.6b-4bit	engine	4	250	first divergence: layer 0 (qwen3) sdpa at position 0
+SURVEY	qwen3-0.6b-4bit	engine	4	600	wide	verify block position 0 differs from the single-token chain in 141613 of 303872 logit bytes
+SURVEY	qwen3-0.6b-4bit	engine	4	600	narrow	verify block position 0 differs from the single-token chain in 141613 of 303872 logit bytes
+DIAG	qwen3-0.6b-4bit	engine	4	600	first divergence: layer 0 (qwen3) sdpa at position 0
+SURVEY	qwen3-0.6b-4bit	engine	4	1020	wide	verify block position 0 differs from the single-token chain in 153026 of 303872 logit bytes
+SURVEY	qwen3-0.6b-4bit	engine	4	1020	narrow	verify block position 0 differs from the single-token chain in 153026 of 303872 logit bytes
+DIAG	qwen3-0.6b-4bit	engine	4	1020	first divergence: layer 0 (qwen3) sdpa at position 0
+SURVEY	qwen3-0.6b-4bit	engine	4	2100	wide	verify block position 0 differs from the single-token chain in 146245 of 303872 logit bytes
+SURVEY	qwen3-0.6b-4bit	engine	4	2100	narrow	verify block position 0 differs from the single-token chain in 146245 of 303872 logit bytes
+DIAG	qwen3-0.6b-4bit	engine	4	2100	first divergence: layer 0 (qwen3) sdpa at position 0
+SURVEY	qwen3-0.6b-4bit	engine	7	8	wide	verify block position 0 differs from the single-token chain in 136460 of 303872 logit bytes
+SURVEY	qwen3-0.6b-4bit	engine	7	8	narrow	verify block position 0 differs from the single-token chain in 136460 of 303872 logit bytes
+DIAG	qwen3-0.6b-4bit	engine	7	8	first divergence: layer 0 (qwen3) sdpa at position 0
+SURVEY	qwen3-0.6b-4bit	engine	7	250	wide	verify block position 0 differs from the single-token chain in 162332 of 303872 logit bytes
+SURVEY	qwen3-0.6b-4bit	engine	7	250	narrow	verify block position 0 differs from the single-token chain in 162332 of 303872 logit bytes
+DIAG	qwen3-0.6b-4bit	engine	7	250	first divergence: layer 0 (qwen3) sdpa at position 0
+SURVEY	qwen3-0.6b-4bit	engine	7	600	wide	verify block position 0 differs from the single-token chain in 142997 of 303872 logit bytes
+SURVEY	qwen3-0.6b-4bit	engine	7	600	narrow	verify block position 0 differs from the single-token chain in 142997 of 303872 logit bytes
+DIAG	qwen3-0.6b-4bit	engine	7	600	first divergence: layer 0 (qwen3) sdpa at position 0
+SURVEY	qwen3-0.6b-4bit	engine	7	1020	wide	verify block position 0 differs from the single-token chain in 137168 of 303872 logit bytes
+SURVEY	qwen3-0.6b-4bit	engine	7	1020	narrow	verify block position 0 differs from the single-token chain in 137168 of 303872 logit bytes
+DIAG	qwen3-0.6b-4bit	engine	7	1020	first divergence: layer 0 (qwen3) sdpa at position 0
+SURVEY	qwen3-0.6b-4bit	engine	7	2100	wide	verify block position 0 differs from the single-token chain in 149574 of 303872 logit bytes
+SURVEY	qwen3-0.6b-4bit	engine	7	2100	narrow	verify block position 0 differs from the single-token chain in 149574 of 303872 logit bytes
+DIAG	qwen3-0.6b-4bit	engine	7	2100	first divergence: layer 0 (qwen3) sdpa at position 0
+SURVEY	qwen3-0.6b-4bit	engine	8	8	wide	verify block position 0 differs from the single-token chain in 148188 of 303872 logit bytes
+SURVEY	qwen3-0.6b-4bit	engine	8	8	narrow	verify block position 0 differs from the single-token chain in 148188 of 303872 logit bytes
+DIAG	qwen3-0.6b-4bit	engine	8	8	first divergence: layer 0 (qwen3) keys at position 0
+SURVEY	qwen3-0.6b-4bit	engine	8	250	wide	verify block position 0 differs from the single-token chain in 160943 of 303872 logit bytes
+SURVEY	qwen3-0.6b-4bit	engine	8	250	narrow	verify block position 0 differs from the single-token chain in 160943 of 303872 logit bytes
+DIAG	qwen3-0.6b-4bit	engine	8	250	first divergence: layer 0 (qwen3) keys at position 0
+SURVEY	qwen3-0.6b-4bit	engine	8	600	wide	verify block position 0 differs from the single-token chain in 137498 of 303872 logit bytes
+SURVEY	qwen3-0.6b-4bit	engine	8	600	narrow	verify block position 0 differs from the single-token chain in 137498 of 303872 logit bytes
+DIAG	qwen3-0.6b-4bit	engine	8	600	first divergence: layer 0 (qwen3) keys at position 0
+SURVEY	qwen3-0.6b-4bit	engine	8	1020	wide	verify block position 0 differs from the single-token chain in 137331 of 303872 logit bytes
+SURVEY	qwen3-0.6b-4bit	engine	8	1020	narrow	verify block position 0 differs from the single-token chain in 137331 of 303872 logit bytes
+DIAG	qwen3-0.6b-4bit	engine	8	1020	first divergence: layer 0 (qwen3) keys at position 0
+SURVEY	qwen3-0.6b-4bit	engine	8	2100	wide	verify block position 0 differs from the single-token chain in 144640 of 303872 logit bytes
+SURVEY	qwen3-0.6b-4bit	engine	8	2100	narrow	verify block position 0 differs from the single-token chain in 144640 of 303872 logit bytes
+DIAG	qwen3-0.6b-4bit	engine	8	2100	first divergence: layer 0 (qwen3) keys at position 0
+SURVEY	qwen3-0.6b-4bit	engine	9	8	wide	verify block position 0 differs from the single-token chain in 148188 of 303872 logit bytes
+SURVEY	qwen3-0.6b-4bit	engine	9	8	narrow	verify block position 0 differs from the single-token chain in 148188 of 303872 logit bytes
+DIAG	qwen3-0.6b-4bit	engine	9	8	first divergence: layer 0 (qwen3) keys at position 0
+SURVEY	qwen3-0.6b-4bit	engine	9	250	wide	verify block position 0 differs from the single-token chain in 160943 of 303872 logit bytes
+SURVEY	qwen3-0.6b-4bit	engine	9	250	narrow	verify block position 0 differs from the single-token chain in 160943 of 303872 logit bytes
+DIAG	qwen3-0.6b-4bit	engine	9	250	first divergence: layer 0 (qwen3) keys at position 0
+SURVEY	qwen3-0.6b-4bit	engine	9	600	wide	verify block position 0 differs from the single-token chain in 139324 of 303872 logit bytes
+SURVEY	qwen3-0.6b-4bit	engine	9	600	narrow	verify block position 0 differs from the single-token chain in 139324 of 303872 logit bytes
+DIAG	qwen3-0.6b-4bit	engine	9	600	first divergence: layer 0 (qwen3) keys at position 0
+SURVEY	qwen3-0.6b-4bit	engine	9	1020	wide	verify block position 0 differs from the single-token chain in 141732 of 303872 logit bytes
+SURVEY	qwen3-0.6b-4bit	engine	9	1020	narrow	verify block position 0 differs from the single-token chain in 141732 of 303872 logit bytes
+DIAG	qwen3-0.6b-4bit	engine	9	1020	first divergence: layer 0 (qwen3) keys at position 0
+SURVEY	qwen3-0.6b-4bit	engine	9	2100	wide	verify block position 0 differs from the single-token chain in 149676 of 303872 logit bytes
+SURVEY	qwen3-0.6b-4bit	engine	9	2100	narrow	verify block position 0 differs from the single-token chain in 149676 of 303872 logit bytes
+DIAG	qwen3-0.6b-4bit	engine	9	2100	first divergence: layer 0 (qwen3) keys at position 0
+SURVEY	qwen3-0.6b-4bit	engine	16	8	wide	verify block position 0 differs from the single-token chain in 148188 of 303872 logit bytes
+SURVEY	qwen3-0.6b-4bit	engine	16	8	narrow	verify block position 0 differs from the single-token chain in 148188 of 303872 logit bytes
+DIAG	qwen3-0.6b-4bit	engine	16	8	first divergence: layer 0 (qwen3) keys at position 0
+SURVEY	qwen3-0.6b-4bit	engine	16	250	wide	verify block position 0 differs from the single-token chain in 160943 of 303872 logit bytes
+SURVEY	qwen3-0.6b-4bit	engine	16	250	narrow	verify block position 0 differs from the single-token chain in 160943 of 303872 logit bytes
+DIAG	qwen3-0.6b-4bit	engine	16	250	first divergence: layer 0 (qwen3) keys at position 0
+SURVEY	qwen3-0.6b-4bit	engine	16	600	wide	verify block position 0 differs from the single-token chain in 149506 of 303872 logit bytes
+SURVEY	qwen3-0.6b-4bit	engine	16	600	narrow	verify block position 0 differs from the single-token chain in 149506 of 303872 logit bytes
+DIAG	qwen3-0.6b-4bit	engine	16	600	first divergence: layer 0 (qwen3) keys at position 0
+SURVEY	qwen3-0.6b-4bit	engine	16	1020	wide	verify block position 0 differs from the single-token chain in 137331 of 303872 logit bytes
+SURVEY	qwen3-0.6b-4bit	engine	16	1020	narrow	verify block position 0 differs from the single-token chain in 137331 of 303872 logit bytes
+DIAG	qwen3-0.6b-4bit	engine	16	1020	first divergence: layer 0 (qwen3) keys at position 0
+SURVEY	qwen3-0.6b-4bit	engine	16	2100	wide	verify block position 0 differs from the single-token chain in 148959 of 303872 logit bytes
+SURVEY	qwen3-0.6b-4bit	engine	16	2100	narrow	verify block position 0 differs from the single-token chain in 148959 of 303872 logit bytes
+DIAG	qwen3-0.6b-4bit	engine	16	2100	first divergence: layer 0 (qwen3) keys at position 0
+SURVEY	llama-3.2-1b-4bit	engine	2	8	wide	equal
+SURVEY	llama-3.2-1b-4bit	engine	2	250	wide	equal
+SURVEY	llama-3.2-1b-4bit	engine	2	600	wide	equal
+SURVEY	llama-3.2-1b-4bit	engine	2	1020	wide	equal
+SURVEY	llama-3.2-1b-4bit	engine	2	2100	wide	equal
+SURVEY	llama-3.2-1b-4bit	engine	3	8	wide	equal
+SURVEY	llama-3.2-1b-4bit	engine	3	250	wide	equal
+SURVEY	llama-3.2-1b-4bit	engine	3	600	wide	equal
+SURVEY	llama-3.2-1b-4bit	engine	3	1020	wide	equal
+SURVEY	llama-3.2-1b-4bit	engine	3	2100	wide	equal
+SURVEY	llama-3.2-1b-4bit	engine	4	8	wide	verify block position 0 differs from the single-token chain in 124856 of 256512 logit bytes
+SURVEY	llama-3.2-1b-4bit	engine	4	8	narrow	verify block position 0 differs from the single-token chain in 124856 of 256512 logit bytes
+DIAG	llama-3.2-1b-4bit	engine	4	8	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-4bit	engine	4	250	wide	verify block position 0 differs from the single-token chain in 116787 of 256512 logit bytes
+SURVEY	llama-3.2-1b-4bit	engine	4	250	narrow	verify block position 0 differs from the single-token chain in 116787 of 256512 logit bytes
+DIAG	llama-3.2-1b-4bit	engine	4	250	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-4bit	engine	4	600	wide	verify block position 0 differs from the single-token chain in 104194 of 256512 logit bytes
+SURVEY	llama-3.2-1b-4bit	engine	4	600	narrow	verify block position 0 differs from the single-token chain in 104194 of 256512 logit bytes
+DIAG	llama-3.2-1b-4bit	engine	4	600	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-4bit	engine	4	1020	wide	verify block position 0 differs from the single-token chain in 105783 of 256512 logit bytes
+SURVEY	llama-3.2-1b-4bit	engine	4	1020	narrow	verify block position 0 differs from the single-token chain in 105783 of 256512 logit bytes
+DIAG	llama-3.2-1b-4bit	engine	4	1020	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-4bit	engine	4	2100	wide	verify block position 0 differs from the single-token chain in 104480 of 256512 logit bytes
+SURVEY	llama-3.2-1b-4bit	engine	4	2100	narrow	verify block position 0 differs from the single-token chain in 104480 of 256512 logit bytes
+DIAG	llama-3.2-1b-4bit	engine	4	2100	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-4bit	engine	7	8	wide	verify block position 0 differs from the single-token chain in 124856 of 256512 logit bytes
+SURVEY	llama-3.2-1b-4bit	engine	7	8	narrow	verify block position 0 differs from the single-token chain in 124856 of 256512 logit bytes
+DIAG	llama-3.2-1b-4bit	engine	7	8	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-4bit	engine	7	250	wide	verify block position 0 differs from the single-token chain in 105710 of 256512 logit bytes
+SURVEY	llama-3.2-1b-4bit	engine	7	250	narrow	verify block position 0 differs from the single-token chain in 105710 of 256512 logit bytes
+DIAG	llama-3.2-1b-4bit	engine	7	250	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-4bit	engine	7	600	wide	verify block position 0 differs from the single-token chain in 103571 of 256512 logit bytes
+SURVEY	llama-3.2-1b-4bit	engine	7	600	narrow	verify block position 0 differs from the single-token chain in 103571 of 256512 logit bytes
+DIAG	llama-3.2-1b-4bit	engine	7	600	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-4bit	engine	7	1020	wide	verify block position 0 differs from the single-token chain in 113151 of 256512 logit bytes
+SURVEY	llama-3.2-1b-4bit	engine	7	1020	narrow	verify block position 0 differs from the single-token chain in 113151 of 256512 logit bytes
+DIAG	llama-3.2-1b-4bit	engine	7	1020	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-4bit	engine	7	2100	wide	verify block position 0 differs from the single-token chain in 114836 of 256512 logit bytes
+SURVEY	llama-3.2-1b-4bit	engine	7	2100	narrow	verify block position 0 differs from the single-token chain in 114836 of 256512 logit bytes
+DIAG	llama-3.2-1b-4bit	engine	7	2100	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-4bit	engine	8	8	wide	verify block position 0 differs from the single-token chain in 111328 of 256512 logit bytes
+SURVEY	llama-3.2-1b-4bit	engine	8	8	narrow	verify block position 0 differs from the single-token chain in 111328 of 256512 logit bytes
+DIAG	llama-3.2-1b-4bit	engine	8	8	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-4bit	engine	8	250	wide	verify block position 0 differs from the single-token chain in 116150 of 256512 logit bytes
+SURVEY	llama-3.2-1b-4bit	engine	8	250	narrow	verify block position 0 differs from the single-token chain in 116150 of 256512 logit bytes
+DIAG	llama-3.2-1b-4bit	engine	8	250	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-4bit	engine	8	600	wide	verify block position 0 differs from the single-token chain in 108142 of 256512 logit bytes
+SURVEY	llama-3.2-1b-4bit	engine	8	600	narrow	verify block position 0 differs from the single-token chain in 108142 of 256512 logit bytes
+DIAG	llama-3.2-1b-4bit	engine	8	600	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-4bit	engine	8	1020	wide	verify block position 0 differs from the single-token chain in 113706 of 256512 logit bytes
+SURVEY	llama-3.2-1b-4bit	engine	8	1020	narrow	verify block position 0 differs from the single-token chain in 113706 of 256512 logit bytes
+DIAG	llama-3.2-1b-4bit	engine	8	1020	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-4bit	engine	8	2100	wide	verify block position 0 differs from the single-token chain in 103951 of 256512 logit bytes
+SURVEY	llama-3.2-1b-4bit	engine	8	2100	narrow	verify block position 0 differs from the single-token chain in 103951 of 256512 logit bytes
+DIAG	llama-3.2-1b-4bit	engine	8	2100	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-4bit	engine	9	8	wide	verify block position 0 differs from the single-token chain in 111328 of 256512 logit bytes
+SURVEY	llama-3.2-1b-4bit	engine	9	8	narrow	verify block position 0 differs from the single-token chain in 111328 of 256512 logit bytes
+DIAG	llama-3.2-1b-4bit	engine	9	8	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-4bit	engine	9	250	wide	verify block position 0 differs from the single-token chain in 107952 of 256512 logit bytes
+SURVEY	llama-3.2-1b-4bit	engine	9	250	narrow	verify block position 0 differs from the single-token chain in 107952 of 256512 logit bytes
+DIAG	llama-3.2-1b-4bit	engine	9	250	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-4bit	engine	9	600	wide	verify block position 0 differs from the single-token chain in 104731 of 256512 logit bytes
+SURVEY	llama-3.2-1b-4bit	engine	9	600	narrow	verify block position 0 differs from the single-token chain in 104731 of 256512 logit bytes
+DIAG	llama-3.2-1b-4bit	engine	9	600	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-4bit	engine	9	1020	wide	verify block position 0 differs from the single-token chain in 108025 of 256512 logit bytes
+SURVEY	llama-3.2-1b-4bit	engine	9	1020	narrow	verify block position 0 differs from the single-token chain in 108025 of 256512 logit bytes
+DIAG	llama-3.2-1b-4bit	engine	9	1020	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-4bit	engine	9	2100	wide	verify block position 0 differs from the single-token chain in 106368 of 256512 logit bytes
+SURVEY	llama-3.2-1b-4bit	engine	9	2100	narrow	verify block position 0 differs from the single-token chain in 106368 of 256512 logit bytes
+DIAG	llama-3.2-1b-4bit	engine	9	2100	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-4bit	engine	16	8	wide	verify block position 0 differs from the single-token chain in 111328 of 256512 logit bytes
+SURVEY	llama-3.2-1b-4bit	engine	16	8	narrow	verify block position 0 differs from the single-token chain in 111328 of 256512 logit bytes
+DIAG	llama-3.2-1b-4bit	engine	16	8	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-4bit	engine	16	250	wide	verify block position 0 differs from the single-token chain in 114878 of 256512 logit bytes
+SURVEY	llama-3.2-1b-4bit	engine	16	250	narrow	verify block position 0 differs from the single-token chain in 114878 of 256512 logit bytes
+DIAG	llama-3.2-1b-4bit	engine	16	250	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-4bit	engine	16	600	wide	verify block position 0 differs from the single-token chain in 103807 of 256512 logit bytes
+SURVEY	llama-3.2-1b-4bit	engine	16	600	narrow	verify block position 0 differs from the single-token chain in 103807 of 256512 logit bytes
+DIAG	llama-3.2-1b-4bit	engine	16	600	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-4bit	engine	16	1020	wide	verify block position 0 differs from the single-token chain in 104360 of 256512 logit bytes
+SURVEY	llama-3.2-1b-4bit	engine	16	1020	narrow	verify block position 0 differs from the single-token chain in 104360 of 256512 logit bytes
+DIAG	llama-3.2-1b-4bit	engine	16	1020	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-4bit	engine	16	2100	wide	verify block position 0 differs from the single-token chain in 103926 of 256512 logit bytes
+SURVEY	llama-3.2-1b-4bit	engine	16	2100	narrow	verify block position 0 differs from the single-token chain in 103926 of 256512 logit bytes
+DIAG	llama-3.2-1b-4bit	engine	16	2100	first divergence: layer 0 (llama3) layer output at position 0

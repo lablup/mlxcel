@@ -173,7 +173,9 @@ Gemma 4 assistant loader; `glm4_moe_lite` points at `mlxcel split-mtp`.
 Greedy exactness is the token-only loop's, which does not reach the bar the MTP
 and DFlash paths reach through their block-versus-chain probe: at temperature 0
 the stream is the target's own argmax at every position, but it is not guaranteed
-byte-identical to plain decode, and nothing gates on the difference. On the
+byte-identical to plain decode, and nothing gates on the difference. The
+exception is CUDA with `MLXCEL_SDPA_DETERMINISTIC=1`, where quantized dense
+decoders are byte-identical (#4324, see the table below). On the
 M1 Ultra record for #2757, 32 of 36 real-pair runs matched plain decode. The other
 four come from the target alone: `--prompt-lookup`, which has no draft model and
 no draft caches, emits the same divergent streams on the same prompts, and a
@@ -197,8 +199,11 @@ Issue #3418 traced where a token-only verify block parts from single-token decod
 | Kimi Linear, Kimi K3, LongCat (both variants) | Not reached: the token-only round refuses these models (model-owned recurrent or n-gram state that a cache trim cannot roll back), so no verify block forms | Out of scope (#3421). Kimi Linear's KDA layers never see a token-only block, so their block-versus-chain behavior is not measured |
 | Arcee, K2 Horizon (Llama-class, bf16) | Layer 0 output (layer 1 in one Arcee cell): gemv against gemm in the shared dense projections, the compiled MLP and the block SDPA | The same switch (#3421): `Llama3Model` and `ArceeModel` enter the scope, the projections take the row-invariant kernel, the fused rope and MLP launchers give way to the composed graph inside it, and a verify block attends one row at a time. Equal on the wide kernel in all 9 cells |
 | OLMoE (4-bit) | Layer 0 output, on both quantized kernels: the fused single-token MoE kernel against the block's `gather_qmm`, and the block SDPA | The same switch (#3421): a verify block routes and runs the experts one position at a time and attends one row at a time. Equal with `MLXCEL_QMV_WIDE=0` in all 9 cells |
+| ERNIE 4.5 dense, Qwen3 dense, Llama 3.2 (4-bit), **CUDA only** | None at 2 and 3 rows. From 4 rows layer 0 attention: `sdpa_vector` takes fewer than 4 query rows. From 8 rows the layer 0 projections: `qmv` gives way to `qmm_sm80` | `MLXCEL_SDPA_DETERMINISTIC=1` makes the block byte-identical (#4324): `Engine::verify` splits quantized projections into chunks of at most 7 rows and unwindowed causal attention into single rows, in the shared layers. Equal at widths 2, 3, 4, 7, 8, 9 and 16. Off by default, where near-tie tokens can flip. Unquantized products and MoE layers are not covered |
 
-With the switch on and the narrow kernel, `--prompt-lookup` text equalled plain decode on six of six checkpoint and prompt pairs on an M3 Ultra (gigachat3 8-bit, Kimi-VL, moonlight; a copy prompt and a 2.5K-token prompt each); with it off, two of the six diverged. On the bf16 checkpoint both settings matched plain decode on both prompts.
+The other rows were measured on Metal. The CUDA row is recorded in [verify-block-rows-gb10-2026-12-24.md](benchmark_results/verify-block-rows-gb10-2026-12-24.md): with the switch on, `ernie-4.5-0.3b-4bit` drafting for itself gives the plain greedy text on both prompts of #4324, at 3.3% less drafter throughput (medians of 12 runs, overlapping ranges).
+
+With `MLXCEL_MLA_ROW_INVARIANT=1` and the narrow kernel, `--prompt-lookup` text equalled plain decode on six of six checkpoint and prompt pairs on an M3 Ultra (gigachat3 8-bit, Kimi-VL, moonlight; a copy prompt and a 2.5K-token prompt each); with it off, two of the six diverged. On the bf16 checkpoint both settings matched plain decode on both prompts.
 
 On the #3421 families (issue #3425) exact lookup stays faster than plain decode on a copy-heavy reply (OLMoE 1.15x, DeepSeek V2 1.46x, K2 Horizon 1.09x, Arcee 3.23x), though the switch takes 34% of OLMoE's lookup throughput there. On prose, where acceptance is under 0.1, prompt lookup is slower than plain decode on **DeepSeek V2** (`deepseek-v2-lite-chat-4bit-mlx`, 146.3 against 173.2 tok/s with the switch on) and **OLMoE** (`olmoe-1b-7b-0125-4bit`, 353.8 against 414.4), with the switch on or off; on Arcee and K2 Horizon it is within 3% of plain decode. Section 4 of the follow-up page has the table.
 

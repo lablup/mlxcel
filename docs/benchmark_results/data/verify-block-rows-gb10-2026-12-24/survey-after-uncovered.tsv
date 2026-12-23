@@ -1,0 +1,72 @@
+SURVEY	llama-3.2-1b-instruct-bf16	engine	2	8	wide	verify block position 0 differs from the single-token chain in 114202 of 256512 logit bytes
+SURVEY	llama-3.2-1b-instruct-bf16	engine	2	8	narrow	verify block position 0 differs from the single-token chain in 114202 of 256512 logit bytes
+DIAG	llama-3.2-1b-instruct-bf16	engine	2	8	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-instruct-bf16	engine	2	600	wide	verify block position 0 differs from the single-token chain in 99609 of 256512 logit bytes
+SURVEY	llama-3.2-1b-instruct-bf16	engine	2	600	narrow	verify block position 0 differs from the single-token chain in 99609 of 256512 logit bytes
+DIAG	llama-3.2-1b-instruct-bf16	engine	2	600	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-instruct-bf16	engine	4	8	wide	verify block position 0 differs from the single-token chain in 114202 of 256512 logit bytes
+SURVEY	llama-3.2-1b-instruct-bf16	engine	4	8	narrow	verify block position 0 differs from the single-token chain in 114202 of 256512 logit bytes
+DIAG	llama-3.2-1b-instruct-bf16	engine	4	8	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-instruct-bf16	engine	4	600	wide	verify block position 0 differs from the single-token chain in 99609 of 256512 logit bytes
+SURVEY	llama-3.2-1b-instruct-bf16	engine	4	600	narrow	verify block position 0 differs from the single-token chain in 99609 of 256512 logit bytes
+DIAG	llama-3.2-1b-instruct-bf16	engine	4	600	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-instruct-bf16	engine	8	8	wide	verify block position 0 differs from the single-token chain in 114202 of 256512 logit bytes
+SURVEY	llama-3.2-1b-instruct-bf16	engine	8	8	narrow	verify block position 0 differs from the single-token chain in 114202 of 256512 logit bytes
+DIAG	llama-3.2-1b-instruct-bf16	engine	8	8	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-instruct-bf16	engine	8	600	wide	verify block position 0 differs from the single-token chain in 99609 of 256512 logit bytes
+SURVEY	llama-3.2-1b-instruct-bf16	engine	8	600	narrow	verify block position 0 differs from the single-token chain in 99609 of 256512 logit bytes
+DIAG	llama-3.2-1b-instruct-bf16	engine	8	600	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-instruct-bf16	engine	9	8	wide	verify block position 0 differs from the single-token chain in 113578 of 256512 logit bytes
+SURVEY	llama-3.2-1b-instruct-bf16	engine	9	8	narrow	verify block position 0 differs from the single-token chain in 113578 of 256512 logit bytes
+DIAG	llama-3.2-1b-instruct-bf16	engine	9	8	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	llama-3.2-1b-instruct-bf16	engine	9	600	wide	verify block position 0 differs from the single-token chain in 103825 of 256512 logit bytes
+SURVEY	llama-3.2-1b-instruct-bf16	engine	9	600	narrow	verify block position 0 differs from the single-token chain in 103825 of 256512 logit bytes
+DIAG	llama-3.2-1b-instruct-bf16	engine	9	600	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	ernie-4.5-21b-a3b-pt-4bit	engine	2	8	wide	verify block position 0 differs from the single-token chain in 88573 of 206848 logit bytes
+SURVEY	ernie-4.5-21b-a3b-pt-4bit	engine	2	8	narrow	verify block position 0 differs from the single-token chain in 88573 of 206848 logit bytes
+DIAG	ernie-4.5-21b-a3b-pt-4bit	engine	2	8	no localization: probe trace stage counts differ or are empty
+SURVEY	ernie-4.5-21b-a3b-pt-4bit	engine	2	600	wide	verify block position 0 differs from the single-token chain in 99450 of 206848 logit bytes
+SURVEY	ernie-4.5-21b-a3b-pt-4bit	engine	2	600	narrow	verify block position 0 differs from the single-token chain in 99450 of 206848 logit bytes
+DIAG	ernie-4.5-21b-a3b-pt-4bit	engine	2	600	no localization: probe trace stage counts differ or are empty
+SURVEY	ernie-4.5-21b-a3b-pt-4bit	engine	4	8	wide	verify block position 0 differs from the single-token chain in 88573 of 206848 logit bytes
+SURVEY	ernie-4.5-21b-a3b-pt-4bit	engine	4	8	narrow	verify block position 0 differs from the single-token chain in 88573 of 206848 logit bytes
+DIAG	ernie-4.5-21b-a3b-pt-4bit	engine	4	8	no localization: probe trace stage counts differ or are empty
+SURVEY	ernie-4.5-21b-a3b-pt-4bit	engine	4	600	wide	verify block position 0 differs from the single-token chain in 99450 of 206848 logit bytes
+SURVEY	ernie-4.5-21b-a3b-pt-4bit	engine	4	600	narrow	verify block position 0 differs from the single-token chain in 99450 of 206848 logit bytes
+DIAG	ernie-4.5-21b-a3b-pt-4bit	engine	4	600	no localization: probe trace stage counts differ or are empty
+SURVEY	ernie-4.5-21b-a3b-pt-4bit	engine	8	8	wide	verify block position 0 differs from the single-token chain in 88573 of 206848 logit bytes
+SURVEY	ernie-4.5-21b-a3b-pt-4bit	engine	8	8	narrow	verify block position 0 differs from the single-token chain in 88573 of 206848 logit bytes
+DIAG	ernie-4.5-21b-a3b-pt-4bit	engine	8	8	no localization: probe trace stage counts differ or are empty
+SURVEY	ernie-4.5-21b-a3b-pt-4bit	engine	8	600	wide	verify block position 0 differs from the single-token chain in 99450 of 206848 logit bytes
+SURVEY	ernie-4.5-21b-a3b-pt-4bit	engine	8	600	narrow	verify block position 0 differs from the single-token chain in 99450 of 206848 logit bytes
+DIAG	ernie-4.5-21b-a3b-pt-4bit	engine	8	600	no localization: probe trace stage counts differ or are empty
+SURVEY	ernie-4.5-21b-a3b-pt-4bit	engine	9	8	wide	verify block position 0 differs from the single-token chain in 88573 of 206848 logit bytes
+SURVEY	ernie-4.5-21b-a3b-pt-4bit	engine	9	8	narrow	verify block position 0 differs from the single-token chain in 88573 of 206848 logit bytes
+DIAG	ernie-4.5-21b-a3b-pt-4bit	engine	9	8	no localization: probe trace stage counts differ or are empty
+SURVEY	ernie-4.5-21b-a3b-pt-4bit	engine	9	600	wide	verify block position 0 differs from the single-token chain in 99450 of 206848 logit bytes
+SURVEY	ernie-4.5-21b-a3b-pt-4bit	engine	9	600	narrow	verify block position 0 differs from the single-token chain in 99450 of 206848 logit bytes
+DIAG	ernie-4.5-21b-a3b-pt-4bit	engine	9	600	no localization: probe trace stage counts differ or are empty
+SURVEY	qwen3-8b-nvfp4	engine	2	8	wide	verify block position 0 differs from the single-token chain in 32 of 303872 logit bytes
+SURVEY	qwen3-8b-nvfp4	engine	2	8	narrow	verify block position 0 differs from the single-token chain in 32 of 303872 logit bytes
+DIAG	qwen3-8b-nvfp4	engine	2	8	no captured stage differs
+SURVEY	qwen3-8b-nvfp4	engine	2	600	wide	verify block position 0 differs from the single-token chain in 27 of 303872 logit bytes
+SURVEY	qwen3-8b-nvfp4	engine	2	600	narrow	verify block position 0 differs from the single-token chain in 27 of 303872 logit bytes
+DIAG	qwen3-8b-nvfp4	engine	2	600	no captured stage differs
+SURVEY	qwen3-8b-nvfp4	engine	4	8	wide	verify block position 0 differs from the single-token chain in 32 of 303872 logit bytes
+SURVEY	qwen3-8b-nvfp4	engine	4	8	narrow	verify block position 0 differs from the single-token chain in 32 of 303872 logit bytes
+DIAG	qwen3-8b-nvfp4	engine	4	8	no captured stage differs
+SURVEY	qwen3-8b-nvfp4	engine	4	600	wide	verify block position 0 differs from the single-token chain in 27 of 303872 logit bytes
+SURVEY	qwen3-8b-nvfp4	engine	4	600	narrow	verify block position 0 differs from the single-token chain in 27 of 303872 logit bytes
+DIAG	qwen3-8b-nvfp4	engine	4	600	no captured stage differs
+SURVEY	qwen3-8b-nvfp4	engine	8	8	wide	verify block position 0 differs from the single-token chain in 32 of 303872 logit bytes
+SURVEY	qwen3-8b-nvfp4	engine	8	8	narrow	verify block position 0 differs from the single-token chain in 32 of 303872 logit bytes
+DIAG	qwen3-8b-nvfp4	engine	8	8	no captured stage differs
+SURVEY	qwen3-8b-nvfp4	engine	8	600	wide	verify block position 0 differs from the single-token chain in 27 of 303872 logit bytes
+SURVEY	qwen3-8b-nvfp4	engine	8	600	narrow	verify block position 0 differs from the single-token chain in 27 of 303872 logit bytes
+DIAG	qwen3-8b-nvfp4	engine	8	600	no captured stage differs
+SURVEY	qwen3-8b-nvfp4	engine	9	8	wide	verify block position 0 differs from the single-token chain in 131 of 303872 logit bytes
+SURVEY	qwen3-8b-nvfp4	engine	9	8	narrow	verify block position 0 differs from the single-token chain in 131 of 303872 logit bytes
+DIAG	qwen3-8b-nvfp4	engine	9	8	no captured stage differs
+SURVEY	qwen3-8b-nvfp4	engine	9	600	wide	verify block position 0 differs from the single-token chain in 113 of 303872 logit bytes
+SURVEY	qwen3-8b-nvfp4	engine	9	600	narrow	verify block position 0 differs from the single-token chain in 113 of 303872 logit bytes
+DIAG	qwen3-8b-nvfp4	engine	9	600	no captured stage differs
