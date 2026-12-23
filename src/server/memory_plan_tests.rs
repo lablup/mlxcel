@@ -28,6 +28,7 @@ fn inputs() -> MemoryPlanInputs {
         workspace_bytes: GB / 32,
         cache_limit_bytes: 5 * GB,
         kv_need_bytes: 50 * GB,
+        unified_memory: false,
     }
 }
 
@@ -88,7 +89,7 @@ fn budget_is_the_utilization_cap_minus_everything_committed() {
 
 #[test]
 fn free_memory_bounds_the_budget_on_a_shared_host() {
-    // A unified-memory host where other tenants already hold memory: the free
+    // A discrete device where other processes already hold memory: the free
     // figure, not the utilization cap, decides.
     let plan = compute_memory_plan(MemoryPlanInputs {
         total_bytes: 120 * GB,
@@ -133,4 +134,63 @@ fn transient_reserve_is_the_larger_of_peak_and_cache_bound() {
         ..base
     };
     assert_eq!(unbounded.transient_bytes(), 4 * GB);
+}
+
+/// GB10-shaped inputs, rounded from a measured startup: 120 GiB of unified
+/// memory, of which the OS and other processes already hold about 68 GiB, so
+/// 34 GiB is free after an 18 GiB model loaded.
+fn shared_unified_host(utilization: f64) -> MemoryPlanInputs {
+    MemoryPlanInputs {
+        total_bytes: 120 * GB,
+        free_bytes: 34 * GB,
+        utilization,
+        active_after_load_bytes: 18 * GB,
+        activation_peak_bytes: GB,
+        workspace_bytes: GB / 32,
+        cache_limit_bytes: 2 * GB,
+        kv_need_bytes: 13 * GB,
+        unified_memory: true,
+    }
+}
+
+#[test]
+fn unified_margin_does_not_charge_other_processes_twice() {
+    // On unified memory the free figure already leaves out what other
+    // processes hold. Keeping a further `(1 - u) * total` margin out of it
+    // charged their share twice: at u = 0.75 the 30 GiB margin left under
+    // 2 GiB for a 13 GiB KV need and the server refused to start. The margin
+    // is `(1 - u)` of the memory this server can reach (free plus its own
+    // resident bytes), so it still keeps headroom for the host.
+    let plan = compute_memory_plan(shared_unified_host(0.75)).expect("13 GiB of KV fits");
+    let reachable = 34 * GB + 18 * GB;
+    let margin = reachable - (reachable as f64 * 0.75).floor() as u64;
+    let from_free = 34 * GB - 2 * GB - GB / 32 - margin;
+    assert_eq!(plan.kv_from_free_bytes, Some(from_free));
+    assert_eq!(plan.kv_budget_bytes, from_free);
+}
+
+#[test]
+fn lowering_utilization_on_unified_memory_shrinks_the_budget_but_still_starts() {
+    let low = compute_memory_plan(shared_unified_host(0.75)).expect("fits at 0.75");
+    let high = compute_memory_plan(shared_unified_host(0.90)).expect("fits at 0.90");
+    assert!(low.kv_budget_bytes < high.kv_budget_bytes);
+    assert!(low.kv_budget_bytes >= 13 * GB);
+}
+
+#[test]
+fn unified_margin_matches_the_device_margin_when_nothing_else_holds_memory() {
+    // Free plus this server's resident bytes is the whole device: the
+    // unified margin is the same `(1 - u) * total` a discrete device keeps.
+    let alone = MemoryPlanInputs {
+        free_bytes: 102 * GB,
+        ..shared_unified_host(0.90)
+    };
+    let discrete = MemoryPlanInputs {
+        unified_memory: false,
+        ..alone
+    };
+    assert_eq!(
+        compute_memory_plan(alone).expect("fits").kv_budget_bytes,
+        compute_memory_plan(discrete).expect("fits").kv_budget_bytes
+    );
 }

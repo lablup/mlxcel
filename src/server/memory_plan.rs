@@ -155,6 +155,9 @@ pub struct MemoryPlanInputs {
     /// Bytes the per-layer slabs need for `--parallel` sequences at the
     /// per-slot context.
     pub kv_need_bytes: u64,
+    /// The device shares memory with the host ([`is_unified_memory_cuda_device`]),
+    /// so `free_bytes` already excludes what the OS and other processes hold.
+    pub unified_memory: bool,
 }
 
 impl MemoryPlanInputs {
@@ -400,6 +403,7 @@ pub(crate) fn plan_worker_memory<M: LanguageModel + ?Sized>(
         workspace_bytes,
         cache_limit_bytes,
         kv_need_bytes,
+        unified_memory: unified,
     })?;
     plan.dense_kv_bytes = dense_bytes;
     if cache_override.is_none() {
