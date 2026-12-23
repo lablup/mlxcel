@@ -2652,4 +2652,39 @@ mod tests {
         );
         assert_eq!(lens[lens.len() - 2..], [1, 1], "{lens:?}");
     }
+
+    /// Issue #4307: a burst whose flag is set during a round ends after that
+    /// round, with that round's tokens.
+    #[test]
+    fn a_burst_stops_within_one_round_of_its_cancel() {
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let client = cancel.clone();
+        let mut round = 0;
+        let drafter = SyntheticDrafter::new(move |bonus, bs| {
+            round += 1;
+            if round == 2 {
+                client.store(true, Ordering::Relaxed);
+            }
+            (1..bs as i32).map(|s| bonus + s).collect()
+        });
+        let target = SyntheticTarget::new(vec![1, 8, 15, 22, 29], 5 * 8, |_s, prev| prev + 1);
+        let mut caches: Vec<SyntheticCache> = (0..3).map(|_| SyntheticCache::default()).collect();
+        let mut r#gen = DFlashGenerator::with_drafter(Box::new(drafter), SamplingConfig::greedy());
+        r#gen.block_size = 4;
+        let out = r#gen
+            .run(
+                &target,
+                &EmbedOnlyLm,
+                &mut caches,
+                0,
+                ffi::zeros(&[1, 1, 5 * 8], crate::dtype::FLOAT32),
+                &[],
+                1000,
+                &cancel,
+                &crate::sampling::LogprobsConfig::default(),
+            )
+            .expect("synthetic round loop must not fail");
+        assert_eq!(target.verify_call_lens(), [4, 4]);
+        assert_eq!(out.tokens, (1..=8).collect::<Vec<i32>>());
+    }
 }

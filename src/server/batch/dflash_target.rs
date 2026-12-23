@@ -68,6 +68,7 @@
 //! comparator between the two. The burst still hands in one `block_size`,
 //! which is the ceiling.
 
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
@@ -1408,7 +1409,8 @@ pub(crate) type BatchedBurstTokens = Vec<Vec<i32>>;
 /// Mirrors [`run_dflash_on_target`] for the B > 1 path. The prompts are
 /// equal length (window-collector contract) so the `[B, L]` prefill is
 /// byte-identical to B separate `[1, L]` prefills. The drafter binds inside
-/// `run_batched`, as on the B = 1 path.
+/// `run_batched`, as on the B = 1 path. `row_cancel` holds one flag per row,
+/// or nothing when no row can be cancelled.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_dflash_batched_on_target<T>(
     target: &T,
@@ -1418,6 +1420,7 @@ pub(crate) fn run_dflash_batched_on_target<T>(
     owned_drafter: Box<dyn Drafter>,
     block_size: u32,
     max_tokens: usize,
+    row_cancel: Vec<Arc<AtomicBool>>,
     drafter_slot: &mut WorkerDrafterSlot,
 ) -> Result<(BatchedBurstTokens, Instant), BurstOutcome>
 where
@@ -1515,7 +1518,8 @@ where
         sampling.clone(),
         block_size,
         mlxcel_core::drafter::dflash::round_loop::DEFAULT_MASK_TOKEN_ID,
-    );
+    )
+    .with_row_cancel(row_cancel);
     let run = generator.run_batched_with_prompt_tokens(
         target,
         target as &dyn LanguageModel,

@@ -236,6 +236,7 @@ impl ModelProvider {
                             generation_only_ms: 0,
                             decode_window_tokens: Some(0),
                             finish_reason: "stop".to_string(),
+                            ran_to_end: true,
                             stop_kind,
                             logprobs: None,
                             cached_tokens: 0,
@@ -428,6 +429,8 @@ impl ModelProvider {
         let cancellation_flags: Arc<std::sync::Mutex<Vec<Arc<AtomicBool>>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let flags_for_worker = cancellation_flags.clone();
+        let answered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let answered_by_worker = answered.clone();
         let loaded = Arc::new(AtomicBool::new(true));
         let batch_metrics = Arc::new(BatchMetrics::new());
         if matches!(admission, Some(ScriptedAdmission::Expanded(_))) {
@@ -539,6 +542,7 @@ impl ModelProvider {
                             generation_only_ms: 1,
                             decode_window_tokens: Some(tokens_emitted.saturating_sub(1)),
                             finish_reason: finish_reason.to_string(),
+                            ran_to_end: !aborted,
                             stop_kind,
                             logprobs: None,
                             cached_tokens: 0,
@@ -552,6 +556,7 @@ impl ModelProvider {
                             structured_output: None,
                             speculative,
                         }));
+                        answered_by_worker.fetch_add(1, std::sync::atomic::Ordering::Release);
                     }
                     ModelRequest::PromptCacheWarmup { .. } => continue,
                     ModelRequest::Shutdown => break,
@@ -585,6 +590,7 @@ impl ModelProvider {
             ScriptedStreamHandle {
                 step_tx,
                 cancellation_flags,
+                answered,
             },
         )
     }
@@ -627,6 +633,8 @@ pub(crate) struct ScriptedStreamHandle {
     /// scheduler cancellation token, so tests can assert whether a disconnect
     /// or a `DELETE /v1/stream` aborted the generation.
     cancellation_flags: Arc<std::sync::Mutex<Vec<Arc<AtomicBool>>>>,
+    /// Generations the worker has ended with a result.
+    answered: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl ScriptedStreamHandle {
@@ -685,6 +693,12 @@ impl ScriptedStreamHandle {
             finish_reason,
             stop_kind,
         });
+    }
+
+    /// Generations the worker has ended with a result, whether or not the
+    /// route has received it yet.
+    pub(crate) fn answered(&self) -> usize {
+        self.answered.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The cancellation token of the `index`-th dispatched generation.

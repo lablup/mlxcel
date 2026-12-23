@@ -415,3 +415,33 @@ fn nld_media_and_finish_reasons() {
     assert_eq!(nld::nld_finish_reason_str(NldFinishReason::Stop), "stop");
     assert_eq!(nld::nld_finish_reason_str(NldFinishReason::Aborted), "stop");
 }
+
+/// Only a run its cancellation flag cut short did not run to its end (#4307).
+#[test]
+fn a_run_reports_whether_its_cancel_cut_it_short() {
+    let tokenizer = MlxcelTokenizer::stub_all_byte_fallback();
+    for leaves_at in [None, Some(1)] {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        serve_streaming_request(&tokenizer, &[], 8, &tx, &cancelled, false, |on_token| {
+            for (index, byte) in b"abc".iter().enumerate() {
+                if leaves_at == Some(index) {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
+                if !on_token(i32::from(*byte)) {
+                    break;
+                }
+            }
+            Ok("stop")
+        });
+        let result = rx
+            .try_iter()
+            .find_map(|event| match event {
+                GenerateEvent::Done(result) => Some(result),
+                _ => None,
+            })
+            .expect("the run is answered");
+        assert_eq!(result.ran_to_end, leaves_at.is_none());
+        assert_eq!(result.text, if leaves_at.is_none() { "abc" } else { "ab" });
+    }
+}
