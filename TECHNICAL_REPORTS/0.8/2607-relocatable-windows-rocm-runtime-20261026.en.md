@@ -1,4 +1,4 @@
-# PR #2607: Load the Windows ROCm runtime from a relocatable directory
+# Technical Report: PR #2607 - Load the Windows ROCm runtime from a relocatable directory
 
 **Date**: 2026-10-26
 **Status**: Complete on Windows (gfx1151, ROCm 10.1.0); other GPUs and drivers not exercised

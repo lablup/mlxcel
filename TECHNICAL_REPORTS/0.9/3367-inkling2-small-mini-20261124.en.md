@@ -1,7 +1,9 @@
-# PR #3367: Inkling 2 Small and Mini (`inkling2`, `inkling2_loop`)
+# Technical Report: PR #3367 - Inkling 2 Small and Mini (`inkling2`, `inkling2_loop`)
 
 **Date**: 2026-11-24
 **Status**: Draft PR open (closes #3228). Narrow unit suites pass; validated on an M3 Ultra (512 GB) against mlx-vlm 466069f5 on both Inkling 2 Mini checkpoints
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

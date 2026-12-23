@@ -1,7 +1,9 @@
-# PR #2512: Unit tests for the store_budget helpers
+# Technical Report: PR #2512 - Unit tests for the store_budget helpers
 
 **Date**: 2026-10-21
 **Status**: Completed (PR open)
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

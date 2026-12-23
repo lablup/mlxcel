@@ -1,7 +1,9 @@
-# PR #2934: Tune the GQA decode score matmul on ROCm
+# Technical Report: PR #2934 - Tune the GQA decode score matmul on ROCm
 
 **Date**: 2026-11-10
 **Status**: Completed (PR open as a draft; closes #2921)
+**Languages**: Rust, Shell, MLIR
+**Risk Level**: Low
 
 ## Executive Summary
 

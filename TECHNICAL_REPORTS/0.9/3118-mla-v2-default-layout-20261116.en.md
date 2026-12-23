@@ -2,6 +2,7 @@
 
 **Date**: 2026-11-16
 **Status**: Completed (decision recorded; no model code changed)
+**Languages**: Rust
 **Risk Level**: Low
 
 ## Executive Summary

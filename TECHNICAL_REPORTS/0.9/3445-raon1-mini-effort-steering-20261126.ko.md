@@ -1,9 +1,8 @@
-# PR #3445: Raon-1 mini reasoning-effort steering (이슈 #3435)
+# 기술 보고서: PR #3445 - Raon-1 mini reasoning-effort steering (이슈 #3435)
 
 **작성일**: 2026-11-26
-
 **상태**: PR 열림(#3435를 닫음). M3 Ultra에서 검증. 63개 파일, +2103 / -116.
-
+**언어**: Rust, Python
 **위험도**: 중간(`LanguageModel`과 스케줄러에 시퀀스별 채널 추가, 다른 모델 계열에는 no-op)
 
 ## 요약

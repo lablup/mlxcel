@@ -1,4 +1,4 @@
-# PR #2723: Authenticate handshake verdicts and bind reply targets
+# Technical Report: PR #2723 - Authenticate handshake verdicts and bind reply targets
 
 **Date**: 2026-10-29 (written before merge; the PR is open as a draft)
 **Status**: Implementation complete at 71a8c6e0. The implementation review found no CRITICAL or HIGH issue. The security and performance review found one HIGH issue (a second secret holder could pre-seed the KV state of the coordinator's next sequence id), fixed in 71a8c6e0. The local gate passed on GB10 (spark-102) at 71a8c6e0. At the time of writing, a pre-merge test run was in progress and hosted CI was partly pending; the hosted `Pipeline Parallel CI / 2-host logical` job failed with a process-exit abort that also appears on other branches (section 4.3)
@@ -89,7 +89,7 @@ The owner is the authenticated `from` of the `PrepareSequence` (the identity the
 
 ### 3.3 The first prepare discards unowned state (review fix)
 
-The security review found that ownership protected only ids that already had an owner. A rogue that passes the coordinator matcher could send `RunEntry { pp-seq-N+1 }` before the coordinator prepared that id; the stage built caches under it, and the coordinator's later `PrepareSequence` reused them through `caches_by_request.entry(id).or_insert_with(..)`. The rogue's tokens became a hidden KV prefix of another client's request: an integrity problem, not only availability. 71a8c6e0 makes the first `PrepareSequence` release any caches stored under the id before recording the owner. The owner's own re-prepare (owner already recorded) keeps its caches, so the existing re-prepare semantics are unchanged.
+The security review found that ownership protected only ids that already had an owner. A rogue that passes the coordinator matcher could send `RunEntry { pp-seq-N+1 }` before the coordinator prepared that id; the stage built caches under it, and the coordinator's later `PrepareSequence` reused them through `caches_by_request.entry(id).or_insert_with(..)`. The rogue's tokens became a hidden KV prefix of another client's request, affecting integrity as well as availability. 71a8c6e0 makes the first `PrepareSequence` release any caches stored under the id before recording the owner. The owner's own re-prepare (owner already recorded) keeps its caches, so the existing re-prepare semantics are unchanged.
 
 ### 3.4 Router result-sender port stays a claim
 
@@ -165,7 +165,7 @@ On 71a8c6e0 (and 666a851f), `Pipeline Parallel CI / 2-host logical (ubuntu-lates
 
 ## 5. Remaining Gaps and Risks
 
-- **Pre-claimed ids still fail requests (LOW, availability).** A secret holder that passes the coordinator matcher can `PrepareSequence` the next `pp-seq-N` ids before the coordinator does. Each such request now fails cleanly with an error instead of aborting the coordinator, but it still fails. Non-sequential (random) request ids would close this; they would change the id scheme every stage and the coordinator share.
+- **Pre-claimed ids still fail requests (LOW, availability).** A secret holder that passes the coordinator matcher can `PrepareSequence` the next `pp-seq-N` ids before the coordinator does. Each such request now fails with an error instead of aborting the coordinator, though it still fails. Non-sequential (random) request ids would close this; they would change the id scheme every stage and the coordinator share.
 - **`sequence_owners` has no cap (LOW).** Like `caches_by_request`, which it mirrors, the map grows with every id a coordinator-matching peer prepares and only shrinks on finish or shutdown. Unowned `RunEntry` commands can still create caches under arbitrary ids until a prepare or finish removes them.
 - **Prepare-failure cleanup is best effort (LOW).** `broadcast_ack(ReleaseSequence)` stops at the first error and waits a full `stage_timeout` per unresponsive stage on the model-worker thread. If a prepare timed out on a stage that applied it but lost its `Ack`, that stage keeps the sequence until shutdown. `release_sequence_state_by_id` has the same semantics.
 - **The client sees a misleading error label (LOW).** A refused prepare reaches the API client as `Server busy: open: prepare sequence state ...: remote stage <addr> failed request: ...`. It is not a capacity condition, and the text names an internal stage address. Before this PR the same condition aborted the process.

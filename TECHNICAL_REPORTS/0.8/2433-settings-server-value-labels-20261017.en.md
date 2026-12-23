@@ -1,8 +1,9 @@
-# PR #2433: Show Settings > Server values as display text
+# Technical Report: PR #2433 - Show Settings > Server values as display text
 
 **Date**: 2026-10-17
 **Status**: Implemented and verified on CUDA (GB10) with a real checkpoint before merge
-**Risk**: Low (WebUI copy, a test fixture and Rust test code; no change to the serving path or the `/settings` response)
+**Languages**: Rust, Python, TypeScript
+**Risk Level**: Low (WebUI copy, a test fixture and Rust test code; no change to the serving path or the `/settings` response)
 
 ## Summary
 

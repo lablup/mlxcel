@@ -1,8 +1,9 @@
-# PR #3413: Mamba1 and Falcon-Mamba selective scan
+# Technical Report: PR #3413 - Mamba1 and Falcon-Mamba selective scan
 
 **Date**: 2026-11-25
-
 **Status**: Integrated CUDA acceptance passed; ROCm acceptance passed at the pre-integration source SHA
+**Languages**: MLIR
+**Risk Level**: Low
 
 ## Executive Summary
 

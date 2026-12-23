@@ -1,14 +1,10 @@
 # 기술 보고서: PR #1397 - Cross-Repository Reference 경계 동적 산출
 
 **작성일**: 2026-08-24
-
 **작성자**: 신정규
-
 **상태**: 완료
-
 **언어**: Python, Bash, YAML, Markdown
-
-**위험도**: Medium
+**위험도**: 중간
 
 ## 요약
 
@@ -55,7 +51,7 @@ Shell companion은 임시 Git 저장소와 fake `gh` binary를 만들어 network
 - 합성 PR #1386 replay: #1340과 #1355가 `Likely UPSTREAM` 밖에 유지됨.
 - 과거 `fb1e909cc~1...fb1e909cc` replay: 숫자 규칙만으로 발생한 same-repository false positive 28개가 사라지고, 이슈가 허용한 경계와 같이 명시적 upstream 문맥이 있는 세 줄만 upstream signal로 남음.
 - Live endpoint 확인에서 현재 PR 번호 1397을 저장소 경계로 반환.
-- Hosted `cross-repo refs`는 상속 토큰 fixture 수정 후 companion suite와 production classifier를 모두 성공적으로 실행.
+- Hosted `cross-repo refs`는 상속 토큰 fixture 수정 후 companion suite와 production classifier를 모두 실행해 통과.
 - Formatting, Clippy, cargo-deny, MLX-pin extraction, OpenXLA compile, 저장소 metadata 검사, CLA 통과. 최종 OpenXLA link job은 보고서 작성 시점에 pending이며 merge 전에 terminal 상태에 도달해야 함.
 - 정확성, 보안/성능, finalization 리뷰는 fork-token 제한 후 미해결 문제를 발견하지 못함.
 

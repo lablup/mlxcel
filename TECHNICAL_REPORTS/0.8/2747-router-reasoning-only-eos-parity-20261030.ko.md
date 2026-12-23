@@ -1,6 +1,6 @@
-# PR #2747: Router reasoning_only 및 응답 parity, LLaVA와 TP Llama의 EOS id
+# 기술 보고서: PR #2747 - Router reasoning_only 및 응답 parity, LLaVA와 TP Llama의 EOS id
 
-**날짜**: 2026-10-30 (merge 전에 작성, 작성 시점의 PR은 open draft)
+**작성일**: 2026-10-30 (merge 전에 작성, 작성 시점의 PR은 open draft)
 **상태**: 리뷰 중
 **언어**: Rust
 **위험도**: 낮음 (router 응답에 필드 하나를 추가하는 변경이며, LLaVA의 Llama backbone checkpoint와 tensor-parallel Llama runtime의 모델 수준 EOS 목록이 늘어남)

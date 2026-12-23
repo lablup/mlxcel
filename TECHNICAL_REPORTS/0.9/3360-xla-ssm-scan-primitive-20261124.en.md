@@ -1,7 +1,9 @@
-# PR #3360: OpenXLA SSM scan primitive with an HF fp32 oracle and a measured prefill lowering
+# Technical Report: PR #3360 - OpenXLA SSM scan primitive with an HF fp32 oracle and a measured prefill lowering
 
 **Date**: 2026-11-24
 **Status**: PR open (closes #3337, epic #564 Phase 1 unit U1). Validated on ROCm gfx1151 with IREE `local-task` and `hip`. Not reachable from `generate`: wiring into a model graph is #3338, shim state buffers and the generate path are #3339 and #3340.
+**Languages**: Rust, Python, Shell, MLIR
+**Risk Level**: Low
 
 ## Executive Summary
 

@@ -1,6 +1,6 @@
-# PR #2719: #2700에서 남은 disaggregated router parity 잔여 항목 해소
+# 기술 보고서: PR #2719 - #2700에서 남은 disaggregated router parity 잔여 항목 해소
 
-**날짜**: 2026-10-28 (merge 전에 작성, 작성 시점의 PR은 open draft)
+**작성일**: 2026-10-28 (merge 전에 작성, 작성 시점의 PR은 open draft)
 **상태**: 리뷰 중
 **언어**: Rust, Markdown
 **위험도**: 낮음에서 중간 (wire 필드 하나를 추가하는 변경이며, `LoadedModel::Llama`로 로드되는 모든 checkpoint의 모델 수준 EOS 목록이 바뀜)

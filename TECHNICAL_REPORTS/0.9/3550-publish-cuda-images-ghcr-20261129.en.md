@@ -1,7 +1,8 @@
-# PR #3550: Publish multi-arch CUDA images to GHCR
+# Technical Report: PR #3550 - Publish multi-arch CUDA images to GHCR
 
 **Date**: 2026-11-29
 **Status**: Merged (closes #3485), squash commit `29b2d651`. Part of epic #3488. The build flags were exercised against a loopback registry; the real GHCR push has not run yet
+**Languages**: C++, Python, Shell, YAML
 **Risk Level**: Medium (release workflow change with write permissions to the registry; no product code changed)
 
 ## Executive Summary

@@ -1,9 +1,9 @@
-# 기술 리포트: PR #2973 - 선택형 주기적 prefill checkpoint
+# 기술 보고서: PR #2973 - 선택형 주기적 prefill checkpoint
 
 **작성일**: 2026-11-12
 **상태**: 완료 (#2885 Part B의 일부; 간격 기반 eviction은 남음)
 **언어**: Rust, Python
-**위험도**: Medium
+**위험도**: 중간
 
 ## 요약
 

@@ -1,8 +1,7 @@
 # 기술 보고서: PR #1061 - docs(moe): record that fused decode-MoE byte-identity is checkpoint-dependent
 
-**날짜**: 2026-08-07
-**작성**: mlxcel 메인테이너
-**검토**: 구현 및 보안 리뷰 사이클
+**작성일**: 2026-08-07
+**작성자**: mlxcel 메인테이너
 **상태**: 완료
 **언어**: Rust 문서 주석, Markdown
 **위험도**: 낮음 (문서 변경만, 조사 결과 커널은 무혐의)

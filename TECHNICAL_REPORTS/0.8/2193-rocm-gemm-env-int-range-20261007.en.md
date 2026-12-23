@@ -1,11 +1,8 @@
 # Technical Report: PR #2193 - Range-Check ROCm GEMM Env Integers and Fix a Stale Graph Comment
 
 **Date**: 2026-10-07
-
 **Status**: Implemented on the gfx1151 host (ROCm/HIP) in code commits `92de1604` and `e54ffc1e` on origin/main `bbd05099`, plus this report. Merged after the full ROCm gate (`make verify-rocm`) passed. Closes #2152.
-
 **Languages**: C++/HIP (ROCm overlay under `src/lib/mlx-cpp/patches-rocm/`: new `env_int.h`, `gemms/rocblas_gemm.{cpp,h}`, `matmul.cpp`, `quantized/qmm.hip`, `device.cpp`), Rust (new `tests/rocm_qmm_env.rs`), Markdown (`LOCAL_FIXES.md`, overlay README, `docs/environment-variables.md`)
-
 **Risk Level**: Low. Only invalid values behave differently: they now warn and take the default instead of wrapping or being dropped silently. Valid values and unset variables give the same result as before. Metal and CUDA builds never copy the ROCm overlay.
 
 ## Executive Summary

@@ -1,4 +1,4 @@
-# PR #2785: Settle the GELU formula for the families #2423 left open
+# Technical Report: PR #2785 - Settle the GELU formula for the families #2423 left open
 
 **Date**: 2026-10-31 (generated before merge; the PR was open at the time)
 **Status**: In review

@@ -1,8 +1,9 @@
-# Technical Report: PR #2017 (Cover the `_common.py` URL normalization helpers)
+# Technical Report: PR #2017 - (Cover the `_common.py` URL normalization helpers)
 
-**Date:** 2026-09-28
-**Issue:** #1674
-**Scope:** Test-only addition; no production code changed.
+**Date**: 2026-09-28
+**Status**: Completed
+**Languages**: Python
+**Risk Level**: Low
 
 ## Problem and decision
 

@@ -1,12 +1,9 @@
 # Technical Report: PR #2116 - Re-inject generated reasoning into content-only history
 
 **Date**: 2026-10-05
-
 **Status**: Implemented and validated on GB10, awaiting merge.
-
-**Language**: Rust (chat route, new bounded store, tests), Markdown
-
-**Risk**: Low to medium (a content-only assistant turn may now render with the reasoning the server generated for it, exactly as if the client had echoed `reasoning_content`; only while the prompt cache is on)
+**Languages**: Rust (chat route, new bounded store, tests), Markdown
+**Risk Level**: Low to medium (a content-only assistant turn may now render with the reasoning the server generated for it, exactly as if the client had echoed `reasoning_content`; only while the prompt cache is on)
 
 ## Summary
 

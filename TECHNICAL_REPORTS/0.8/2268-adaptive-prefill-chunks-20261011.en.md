@@ -1,9 +1,9 @@
-# PR #2268: Adaptive Server Prefill Chunks
+# Technical Report: PR #2268 - Adaptive Server Prefill Chunks
 
 **Date**: 2026-10-11
 **Status**: Complete; performance acceptance and full integration validation passed
 **Languages**: Rust, Markdown
-**Risk**: Medium (changes live batch scheduling, prefill partitioning, and CLI precedence)
+**Risk Level**: Medium (changes live batch scheduling, prefill partitioning, and CLI precedence)
 
 ## Executive Summary
 

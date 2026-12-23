@@ -1,10 +1,9 @@
-# Technical report: PR #2293 — Kimi Linear chunked-prefill opt-out
+# Technical Report: PR #2293 - Kimi Linear chunked-prefill opt-out
 
 **Date**: 2026-10-13
-
 **Status**: Verified with runtime follow-up
-
-**Risk level**: Medium
+**Languages**: Rust
+**Risk Level**: Medium
 
 ## Executive summary
 

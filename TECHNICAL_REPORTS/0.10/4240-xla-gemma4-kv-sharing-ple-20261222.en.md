@@ -1,4 +1,4 @@
-# PR #4240 - Gemma 4 E2B/E4B KV sharing and per-layer input embeddings on OpenXLA
+# Technical Report: PR #4240 - Gemma 4 E2B/E4B KV sharing and per-layer input embeddings on OpenXLA
 
 **Date**: 2026-12-22
 **Status**: Complete, report recorded before merge (closes #4234, part of epic #4202)

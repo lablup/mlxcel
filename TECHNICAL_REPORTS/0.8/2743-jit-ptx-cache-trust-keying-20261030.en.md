@@ -1,4 +1,4 @@
-# PR #2743: Harden the JIT PTX disk cache's trust and keying
+# Technical Report: PR #2743 - Harden the JIT PTX disk cache's trust and keying
 
 **Date**: 2026-10-30 (generated before merge; the PR was an open draft at the time)
 **Status**: In review

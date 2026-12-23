@@ -1,4 +1,4 @@
-# PR #4262 - Load ERNIE-4.5 token ids from tokenizer.model
+# Technical Report: PR #4262 - Load ERNIE-4.5 token ids from tokenizer.model
 
 **Date**: 2026-12-23
 **Status**: Complete, report recorded before merge (closes #4246, part of epic #4242)

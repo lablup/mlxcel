@@ -1,6 +1,6 @@
-# PR #2788: #2776이 남긴 KV mode 보고 공백 해소
+# 기술 보고서: PR #2788 - #2776이 남긴 KV mode 보고 공백 해소
 
-**날짜**: 2026-10-31 (merge 전에 작성, 작성 시점의 PR은 open draft)
+**작성일**: 2026-10-31 (merge 전에 작성, 작성 시점의 PR은 open draft)
 **상태**: 리뷰 중
 **언어**: Rust, Markdown
 **위험도**: 낮음 (보고와 metadata 변경, startup panic 하나를 FP16 fallback으로 바꿈, 경고가 모델마다 출력됨. aligned 경우나 Turbo가 아닌 mode에서 cache가 저장하는 내용은 바뀌지 않는다)

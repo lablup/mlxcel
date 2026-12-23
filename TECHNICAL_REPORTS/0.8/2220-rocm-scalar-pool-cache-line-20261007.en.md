@@ -1,11 +1,8 @@
 # Technical Report: PR #2220 - Give Every Scalar-Pool Slot Its Own Cache Line
 
 **Date**: 2026-10-07
-
 **Status**: Implemented and verified on the gfx1151 host (ROCm/HIP); code head `a7c85a73` on main `8ac65bd8`, PR open, pending merge. Closes #2213.
-
 **Languages**: C++ (ROCm overlay `allocator.cpp`, `allocator.h`), Rust (new `tests/rocm_scalar_pool_concurrency.rs`, edited `tests/rocm_device_map_concurrency.rs`), Markdown (`patches-rocm/LOCAL_FIXES.md`)
-
 **Risk Level**: Low. The change moves the 8192 scalar slots from 8 bytes apart to 128 bytes apart and grows the pool from 64 KB to 1 MB. No kernel, argument or allocator locking changes. Metal and CUDA code paths are untouched.
 
 ## Executive Summary

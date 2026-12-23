@@ -1,9 +1,8 @@
-# PR #3489: Upgrade jiff to 1.x and honour the strftime_now format and zone (issue #3480)
+# Technical Report: PR #3489 - Upgrade jiff to 1.x and honour the strftime_now format and zone (issue #3480)
 
 **Date**: 2026-11-27
-
 **Status**: Merged as `9d8949cd7`. 5 files, +137 / -44. Validated locally on an M3 Ultra; remote CI was cancelled by maintainer decision. The Windows build was not run.
-
+**Languages**: Rust
 **Risk Level**: Low (one chat-template helper changes output; every other timestamp is byte-identical)
 
 ## Executive Summary

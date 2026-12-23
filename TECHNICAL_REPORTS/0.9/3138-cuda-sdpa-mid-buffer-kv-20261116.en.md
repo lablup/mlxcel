@@ -2,6 +2,7 @@
 
 **Date**: 2026-11-16
 **Status**: Completed
+**Languages**: Rust, C++
 **Risk Level**: Low (one extra comparison in the CUDA overlay's dispatch test; affected calls fall back to MLX's own SDPA kernels)
 
 ## Executive Summary

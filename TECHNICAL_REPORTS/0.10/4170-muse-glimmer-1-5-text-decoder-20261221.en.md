@@ -1,4 +1,4 @@
-# PR #4170 - Muse Glimmer 1.5 text decoder
+# Technical Report: PR #4170 - Muse Glimmer 1.5 text decoder
 
 **Date**: 2026-12-21
 **Status**: Complete (closes #4129, part of epic #4136)

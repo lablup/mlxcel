@@ -190,12 +190,9 @@ pub(crate) fn validate_checkpoint_quantization(
     };
     // A config read without its weights (a unit fixture, or a directory being
     // assembled) has nothing to resolve yet; the loader checks again per tensor.
-    if !model_dir.join("model.safetensors").is_file()
-        && !model_dir.join("model.safetensors.index.json").is_file()
-    {
+    let Some(header) = checkpoint_header_if_present(model_dir)? else {
         return Ok(());
-    }
-    let header = checkpoint_header(super::recurrent_checkpoint::checkpoint_files(model_dir)?)?;
+    };
     // Names resolve as the loader resolves them (#4191): the scheme's wrapper
     // root, a `language_model.` prefix, and a stacked expert bank stored one
     // tensor per expert.
@@ -243,6 +240,20 @@ pub(crate) fn checkpoint_header(
         header.extend(super::recurrent_checkpoint::header_tensors(&file)?);
     }
     Ok(header)
+}
+
+/// [`checkpoint_header`] of the checkpoint in `model_dir`, or `None` for a
+/// directory without weights (a unit fixture, or one being assembled).
+pub(super) fn checkpoint_header_if_present(
+    model_dir: &Path,
+) -> Result<Option<HashMap<String, HeaderEntry>>, String> {
+    if !model_dir.join("model.safetensors").is_file()
+        && !model_dir.join("model.safetensors.index.json").is_file()
+    {
+        return Ok(None);
+    }
+    let files = super::recurrent_checkpoint::checkpoint_files(model_dir)?;
+    checkpoint_header(files).map(Some)
 }
 
 /// One tensor's safetensors dtype name and shape, as [`checkpoint_header`]

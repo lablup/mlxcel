@@ -1,4 +1,4 @@
-# Technical Report: PR #1857 — Reproducible WebUI bundle
+# Technical Report: PR #1857 - Reproducible WebUI bundle
 
 **Date**: 2026-09-12
 **Status**: Pre-merge; local bundle/static-router validation complete, CI and downstream production integration pending

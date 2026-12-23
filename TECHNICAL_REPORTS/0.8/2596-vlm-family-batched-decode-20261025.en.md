@@ -1,8 +1,9 @@
-# Technical Report: PR #2596 — VLM family batched decode
+# Technical Report: PR #2596 - VLM family batched decode
 
-**Date:** 2026-10-25
-
-**Related issues:** #2563, #2566, #2567, #2587
+**Date**: 2026-10-25
+**Status**: Completed
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

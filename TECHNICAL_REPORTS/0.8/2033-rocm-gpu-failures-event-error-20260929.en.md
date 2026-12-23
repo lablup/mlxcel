@@ -1,11 +1,8 @@
 # Technical Report: PR #2033 - Surface ROCm GPU Failures Through Event::error
 
 **Date**: 2026-09-29
-
 **Status**: Implemented and validated on the gfx1151 host; pending merge.
-
 **Languages**: C++ (HIP), Rust
-
 **Risk Level**: Medium (touches every ROCm wait and adds a check after every primitive launch; overlay-only, so Metal and CUDA are unchanged by construction but were not run)
 
 ## Executive Summary

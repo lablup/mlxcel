@@ -1,5 +1,10 @@
 # Technical Report: PR #916 - Molmo2 indexed attention pooling on OpenXLA
 
+**Date**: 2026-08-21
+**Status**: Completed
+**Languages**: Rust, C++, MLIR
+**Risk Level**: Low
+
 ## Executive Summary
 
 PR #916 (issue #871) brings the Molmo2 vision path to StableHLO/IREE: linear patch embedding, selected-layer concatenation, indexed attention pooling with signed sentinels, and a SwiGLU projector merged additively at scanned image-patch positions.

@@ -1,4 +1,4 @@
-# PR #4052 - Refuse DFlash drafters with wrong tensor shapes at load
+# Technical Report: PR #4052 - Refuse DFlash drafters with wrong tensor shapes at load
 
 **Date**: 2026-12-15
 **Status**: Complete (closes #4048)

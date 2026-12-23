@@ -1,21 +1,21 @@
-# PR #4258 - OpenXLA reader의 config 차원 상한과 overflow 검사
+# 기술 보고서: PR #4258 - OpenXLA reader의 config 차원 상한과 overflow 검사
 
-**날짜**: 2026-12-23
+**작성일**: 2026-12-23
 **상태**: 완료, 머지 전 보고서 기록 (#4244를 닫음, epic #4242의 일부)
 **언어**: Rust (OpenXLA emitter와 config reader)
 **위험도**: 중간 (모든 family reader의 결과가 검증을 한 번 더 거침. local checkpoint config 352개는 main과 똑같이 parse됨)
 
 ## 요약
 
-OpenXLA config reader들은 신뢰할 수 없는 `config.json`의 차원을 일반 `usize`로 곱했습니다. release build는 조용히 wrap하므로, 터무니없는 config가 문제를 알려 주는 거부 대신 잘못된 shape나 끝없이 커지는 graph로 emitter에 도달할 수 있었습니다.
+OpenXLA config reader들은 신뢰할 수 없는 `config.json`의 차원을 일반 `usize`로 곱했다. release build는 조용히 wrap하므로, 터무니없는 config가 문제를 알려 주는 거부 대신 잘못된 shape나 끝없이 커지는 graph로 emitter에 도달할 수 있었다.
 
-이 PR은 `Config::from_json_str`이 weight를 읽기 전에 모든 family reader의 결과에 실행하는 공유 pass `Config::validate_dimensions`를 추가하고, emitter가 unroll하는 개수에 상한을 두며, prefill chunk 크기 계산을 checked 연산으로 바꿉니다. 기존 기대값과 golden은 바뀌지 않았습니다. 성능은 측정하지 않았습니다.
+이 PR은 `Config::from_json_str`이 weight를 읽기 전에 모든 family reader의 결과에 실행하는 공유 pass `Config::validate_dimensions`를 추가하고, emitter가 unroll하는 개수에 상한을 두며, prefill chunk 크기 계산을 checked 연산으로 바꾼다. 기존 기대값과 golden은 바뀌지 않았다. 성능은 측정하지 않았다.
 
 ## 1. 문제 정의
 
 ### 1.1 배경
 
-`config.json`은 checkpoint에서 오는 신뢰할 수 없는 입력입니다. 그 안의 개수와 폭이 emitter와 loader의 graph shape, weight read, per-layer 배열, unroll loop의 크기를 정합니다. issue #4244는 이 값들에 상한이 없거나 검사 없이 곱해지는 곳 여섯 군데를 정리했습니다.
+`config.json`은 checkpoint에서 오는 신뢰할 수 없는 입력이다. 그 안의 개수와 폭이 emitter와 loader의 graph shape, weight read, per-layer 배열, unroll loop의 크기를 정한다. issue #4244는 이 값들에 상한이 없거나 검사 없이 곱해지는 곳 여섯 군데를 정리했다.
 
 ### 1.2 기존 문제점
 
@@ -28,7 +28,7 @@ OpenXLA config reader들은 신뢰할 수 없는 `config.json`의 차원을 일�
 | `ShortConvConfig::validate` | `kernel >= 2`와 `channels > 0`만 검사 |
 | Per-layer attention table | query head 0, 그리고 회전하는 행의 rotary 폭 0을 받아들임 |
 
-issue는 모든 family reader가 이미 `check_counts`를 호출한다고 적었지만 사실이 아니었습니다. Mixtral, Qwen2-MoE, Qwen3-MoE, OLMoE reader는 아무것도 검사하지 않았고, Qwen3-Next, Jamba, Nemotron-H, Kimi-Linear는 상한 없는 자체 사본을 갖고 있었습니다.
+issue는 모든 family reader가 이미 `check_counts`를 호출한다고 적었지만 사실이 아니었다. Mixtral, Qwen2-MoE, Qwen3-MoE, OLMoE reader는 아무것도 검사하지 않았고, Qwen3-Next, Jamba, Nemotron-H, Kimi-Linear는 상한 없는 자체 사본을 갖고 있었다.
 
 ### 1.3 위험성
 
@@ -42,7 +42,7 @@ issue는 모든 family reader가 이미 `check_counts`를 호출한다고 적었
 
 ### 2.1 보안 관점
 
-신뢰할 수 없는 파일의 입력 검증입니다. 모든 거부는 config parsing이 돌려주는 `Err(String)`입니다.
+신뢰할 수 없는 파일의 입력 검증이다. 모든 거부는 config parsing이 돌려주는 `Err(String)`이다.
 
 | 차원 | 규칙 |
 |---|---|
@@ -56,7 +56,7 @@ issue는 모든 family reader가 이미 `check_counts`를 호출한다고 적었
 | Per-layer table 밖의 rotary 폭 | 회전하는 attention layer가 있는 config에서 양의 짝수이며 head 크기 이하 |
 | Per-layer table | query head 0과 회전하는 행의 rotary 폭 0을 거부 |
 
-공유 pass의 첫 version 이후 리뷰에서 발견한 문제입니다.
+공유 pass의 첫 version 이후 리뷰에서 발견한 문제이다.
 
 | 발견 사항 | 상태 |
 |---|---|
@@ -67,41 +67,41 @@ issue는 모든 family reader가 이미 `check_counts`를 호출한다고 적었
 
 ### 2.2 성능 관점
 
-측정하지 않았습니다. 검사는 config parsing 때 한 번 실행됩니다. `prefill_chunk_experts`는 이제 input을 scale하는 router가 expert마다 만드는 scaled input을 예산에 넣습니다. Llama 4 Scout는 기본 예산에서 이미 chunk당 expert 하나로 동작하므로 graph가 바뀌지 않습니다.
+측정하지 않았다. 검사는 config parsing 때 한 번 실행된다. `prefill_chunk_experts`는 이제 input을 scale하는 router가 expert마다 만드는 scaled input을 예산에 넣는다. Llama 4 Scout는 기본 예산에서 이미 chunk당 expert 하나로 동작하므로 graph가 바뀌지 않는다.
 
 ### 2.3 호환성/의존성 관점
 
-- **동작 변화**: 위 범위를 벗어난 config는 이제 parsing에서 거부됩니다.
-- **실제 config**: local model store의 모든 `config.json`(지원 여부와 무관하게 checkpoint 352개)이 `from_json_str`과 `from_json` 양쪽에서 main과 같은 `Config` 또는 같은 오류를 냅니다.
-- **새 의존성**: 없음. `MlaConfig::validate`는 `mlxcel_core::mla::MlaGeometry::check`의 검사를 그 crate에 의존하지 않고 따라 구현합니다.
+- **동작 변화**: 위 범위를 벗어난 config는 이제 parsing에서 거부된다.
+- **실제 config**: local model store의 모든 `config.json`(지원 여부와 무관하게 checkpoint 352개)이 `from_json_str`과 `from_json` 양쪽에서 main과 같은 `Config` 또는 같은 오류를 낸다.
+- **새 의존성**: 없음. `MlaConfig::validate`는 `mlxcel_core::mla::MlaGeometry::check`의 검사를 그 crate에 의존하지 않고 따라 구현한다.
 
 ### 2.4 코드 품질 관점
 
-- family마다 있던 head와 expert 수 검사 사본이 공유 helper를 호출합니다.
-- test 17개를 추가했습니다. 검사를 끄면 여섯 항목 모두의 새 test가 실패합니다.
+- family마다 있던 head와 expert 수 검사 사본이 공유 helper를 호출한다.
+- test 17개를 추가했다. 검사를 끄면 여섯 항목 모두의 새 test가 실패한다.
 
 ## 3. 기술적 선택과 그 이유
 
 ### 3.1 reader별 검사 대신 공유 pass 하나
 
-**컨텍스트:** reader마다 검사가 달랐습니다. 일부는 head와 expert 수를 자체 사본으로 검사했고 일부는 아무것도 검사하지 않았습니다.
+**컨텍스트:** reader마다 검사가 달랐다. 일부는 head와 expert 수를 자체 사본으로 검사했고 일부는 아무것도 검사하지 않았다.
 
 | 선택지 | 장점 | 단점 |
 |---|---|---|
 | reader마다 빠진 검사를 추가 | 오류가 parsing 코드 옆에 남음 | MoE reader 네 개처럼 새 reader가 빠뜨릴 수 있음 |
 | **선택: 모든 reader 결과에 `validate_dimensions` 실행** | 모든 `from_json_str` 결과가 지나는 한 곳 | reader 뒤에 실행되므로, 차원에서 값을 먼저 유도하는 reader는 helper를 직접 호출해야 함 |
 
-**선택 이유:** `from_json_str`은 이제 dispatch(`read_json_str`) 뒤에 `validate_dimensions`를 실행하는 wrapper이므로, family reader는 자체 호출 없이도 검사를 받습니다. reader가 `check_attention_dims`나 `check_counts`를 직접 호출하는 것은 차원에서 값을 먼저 유도하거나 오류에 family 이름을 담을 때뿐입니다. `validate_layer_attn`과 `validate_layer_extras`는 dense reader에서 이 pass로 옮겼습니다.
+**선택 이유:** `from_json_str`은 이제 dispatch(`read_json_str`) 뒤에 `validate_dimensions`를 실행하는 wrapper이므로, family reader는 자체 호출 없이도 검사를 받는다. reader가 `check_attention_dims`나 `check_counts`를 직접 호출하는 것은 차원에서 값을 먼저 유도하거나 오류에 family 이름을 담을 때뿐이다. `validate_layer_attn`과 `validate_layer_extras`는 dense reader에서 이 pass로 옮겼다.
 
-Gemma 3n은 진입점이 따로 있어 `check_layer_count`와 `check_attention_dims`를 직접 호출합니다. attention이 없는 family는 검사할 head가 없습니다.
+Gemma 3n은 진입점이 따로 있어 `check_layer_count`와 `check_attention_dims`를 직접 호출한다. attention이 없는 family는 검사할 head가 없다.
 
 ### 3.2 오류는 family별 config key를 가리킴
 
-family마다 expert 수의 이름이 다릅니다(`num_local_experts`, `moe_num_experts`, `n_routed_experts` 등). `count_keys(family)`가 family를 key에 대응시키므로, 거부 메시지는 그 family의 `config.json`에 있는 key를 가리킵니다.
+family마다 expert 수의 이름이 다르다(`num_local_experts`, `moe_num_experts`, `n_routed_experts` 등). `count_keys(family)`가 family를 key에 대응시키므로, 거부 메시지는 그 family의 `config.json`에 있는 key를 가리킨다.
 
 ### 3.3 prefill 크기가 overflow하면 chunk당 expert 하나
 
-`prefill_chunk_experts`는 expert당 byte 수를 `checked_mul`과 `checked_add`로 계산하고, overflow하면 graph가 emit할 수 있는 가장 작은 chunk인 1을 돌려줍니다.
+`prefill_chunk_experts`는 expert당 byte 수를 `checked_mul`과 `checked_add`로 계산하고, overflow하면 graph가 emit할 수 있는 가장 작은 chunk인 1을 돌려준다.
 
 ## 4. 구현 상세
 
@@ -127,13 +127,13 @@ from_json_str -> read_json_str (family reader) -> Config::validate_dimensions
 
 ## 5. 검증
 
-PR 본문에 기록된 내용입니다.
+PR 본문에 기록된 내용이다.
 
-- `cargo test -p mlxcel-xla --lib`: 802 통과. 기존 기대값과 golden은 바뀌지 않았습니다.
-- `cargo clippy -p mlxcel-xla --release --features iree --lib --tests -- -D warnings`는 경고가 없습니다.
+- `cargo test -p mlxcel-xla --lib`: 802 통과. 기존 기대값과 golden은 바뀌지 않았다.
+- `cargo clippy -p mlxcel-xla --release --features iree --lib --tests -- -D warnings`는 경고가 없다.
 - 2.3절의 config 352개 비교.
 
-**실제 checkpoint**는 GB10, `MLXCEL_BACKEND=xla MLXCEL_XLA_DEVICE=cuda`, greedy, prompt "The capital of France is"로 실행했습니다.
+**실제 checkpoint**는 GB10, `MLXCEL_BACKEND=xla MLXCEL_XLA_DEVICE=cuda`, greedy, prompt "The capital of France is"로 실행했다.
 
 | Checkpoint | 결과 |
 |---|---|
@@ -143,13 +143,13 @@ PR 본문에 기록된 내용입니다.
 | `lfm2-8b-a1b-4bit` | "The capital of France is **Paris**." |
 | `gemma-4-e2b-it-4bit` | load 성공, 정상 답변 |
 
-실제 checkpoint 실행은 main과의 마지막 merge 전 tree에서 했습니다. crate test와 clippy는 merge 후 다시 실행했습니다.
+실제 checkpoint 실행은 main과의 마지막 merge 전 tree에서 했다. crate test와 clippy는 merge 후 다시 실행했다.
 
 ## 6. 학습 포인트
 
-- release build에서 검사 없는 `usize` 곱은 아무 신호 없이 wrap하므로, 신뢰할 수 없는 차원의 상한은 첫 곱셈 전인 parsing 단계에 두어야 합니다.
-- unroll loop를 구동하는 개수에는 자체 상한이 필요합니다. 다른 개수와 비교만 하면 graph가 config를 따라 커집니다.
-- 모든 호출자가 이미 공유 검사를 실행한다는 주장은 확인할 가치가 있습니다. MoE reader 네 개는 `check_counts`를 호출하지 않았습니다.
+- release build에서 검사 없는 `usize` 곱은 아무 신호 없이 wrap하므로, 신뢰할 수 없는 차원의 상한은 첫 곱셈 전인 parsing 단계에 두어야 한다.
+- unroll loop를 구동하는 개수에는 자체 상한이 필요하다. 다른 개수와 비교만 하면 graph가 config를 따라 커진다.
+- 모든 호출자가 이미 공유 검사를 실행한다는 주장은 확인할 가치가 있다. MoE reader 네 개는 `check_counts`를 호출하지 않았다.
 
 ## 7. 변경 요약
 
@@ -165,10 +165,10 @@ PR 본문에 기록된 내용입니다.
 | `c23102bd3` | fix | bound and overflow-check config dimensions in readers |
 | `df66f4e47` | fix | close the dimension gaps found in review |
 
-branch에는 origin/main merge commit 세 개(`0c6ea9344`, `d15ad94bc`, `a0db8ee46`)도 있습니다.
+branch에는 origin/main merge commit 세 개(`0c6ea9344`, `d15ad94bc`, `a0db8ee46`)도 있다.
 
 ## 8. 후속 조치와 주의 사항
 
-- 성능은 측정하지 않았습니다.
-- 실제 checkpoint 실행은 main과의 마지막 merge 후 반복하지 않았습니다.
-- config 352개 비교는 local model store만 다룹니다. 그 밖의 공개 config가 상한을 넘으면 key와 값이 담긴 오류로 거부됩니다.
+- 성능은 측정하지 않았다.
+- 실제 checkpoint 실행은 main과의 마지막 merge 후 반복하지 않았다.
+- config 352개 비교는 local model store만 다룬다. 그 밖의 공개 config가 상한을 넘으면 key와 값이 담긴 오류로 거부된다.

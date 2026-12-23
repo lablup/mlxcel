@@ -1,7 +1,9 @@
-# PR #3423: prompt lookup verify rounds on first-generation Inkling
+# Technical Report: PR #3423 - prompt lookup verify rounds on first-generation Inkling
 
 **Date**: 2026-11-25
 **Status**: Draft PR open (closes #3422). Validated on an M3 Ultra (512 GB) with `inkling-0.6b-a0.6b` and `inkling-small-mlx-4bit`. The narrow lib suites, clippy and the contract checks pass.
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

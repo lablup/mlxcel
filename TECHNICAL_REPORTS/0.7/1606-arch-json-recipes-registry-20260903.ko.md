@@ -2,10 +2,9 @@
 
 **작성일**: 2026-09-03
 **작성자**: mlxcel maintainers
-**리뷰어**: implementation review cycle
 **상태**: 완료 (머지된 PR에 Rust, CLI, clippy, registry rebuild 검증이 기록돼 있고, 후속 fix 커밋 두 개가 레지스트리 계약 불일치와 아티팩트 손상 위험까지 마감했다)
 **언어**: Rust, Markdown, JSON
-**위험도**: Medium (`mlxcel arch --json`이 하위 소비자 계약이 되고 큰 생성 산출물을 커밋하므로, 단순 CLI 추가보다 스키마 드리프트와 재생성 안전성이 더 중요하다)
+**위험도**: 중간 (`mlxcel arch --json`이 하위 소비자 계약이 되고 큰 생성 산출물을 커밋하므로, 단순 CLI 추가보다 스키마 드리프트와 재생성 안전성이 더 중요하다)
 
 ---
 

@@ -1,7 +1,9 @@
-# PR #2487: qwen3_coder, Mistral, pythonic tool-call 파서 결함 수정
+# 기술 보고서: PR #2487 - qwen3_coder, Mistral, pythonic tool-call 파서 결함 수정
 
-**Date**: 2026-10-20
-**Status**: Completed (PR open, 미검증 항목은 5절에 정리)
+**작성일**: 2026-10-20
+**상태**: Completed (PR open, 미검증 항목은 5절에 정리)
+**언어**: Rust
+**위험도**: 낮음
 
 ## 요약
 

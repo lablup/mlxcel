@@ -1,11 +1,8 @@
-# 기술 보고서: PR #2011, deploy_webpage.sh를 set -euo pipefail로 강화
+# 기술 보고서: PR #2011 - deploy_webpage.sh를 set -euo pipefail로 강화
 
 **작성일**: 2026-09-28
-
 **상태**: 구현 및 문법 검사 완료. 머지 대기 중. 스크립트는 실행하지 않았다. 실제로 실행하면 `mlxcel-releases` 원격 저장소로 push되기 때문이다.
-
 **언어**: Bash
-
 **위험도**: 낮음
 
 ## 요약

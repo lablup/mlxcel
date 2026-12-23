@@ -1,4 +1,4 @@
-# 기술 리포트: PR #2012 - measure_sparse_v_skip_rate.sh에서 MLXCEL_BIN, MODEL 환경변수 오버라이드 지원
+# 기술 보고서: PR #2012 - measure_sparse_v_skip_rate.sh에서 MLXCEL_BIN, MODEL 환경변수 오버라이드 지원
 
 **작성일**: 2026-09-28
 **상태**: 완료

@@ -1,9 +1,9 @@
-# PR #2507: PhiMoE norm epsilon key and SAM antialiased bicubic a
+# Technical Report: PR #2507 - PhiMoE norm epsilon key and SAM antialiased bicubic a
 
 **Date**: 2026-10-21
 **Status**: Completed
-**Risk Level**: Low
 **Languages**: Rust
+**Risk Level**: Low
 
 ---
 
@@ -77,13 +77,13 @@ Public `cubic()` still delegates to `cubic_convolution(x, -0.75)`; kimi_vl's Moo
 
 ## 4. Implementation Details
 
-**File: `src/models/phimoe.rs`** — `layer_norm_eps` gains `alias = "rms_norm_eps"`; doc comment records the checkpoint spelling (the key mlx-lm's `phimoe.py` reads).
+**File: `src/models/phimoe.rs`**: `layer_norm_eps` gains `alias = "rms_norm_eps"`; doc comment records the checkpoint spelling (the key mlx-lm's `phimoe.py` reads).
 
-**File: `src/vision/encoders/resample_matrix.rs`** — `interp_matrix` selects `a = -0.5` when `kernel == Cubic && antialias`, else `-0.75`; module docs updated.
+**File: `src/vision/encoders/resample_matrix.rs`**: `interp_matrix` selects `a = -0.5` when `kernel == Cubic && antialias`, else `-0.75`; module docs updated.
 
 **Tests:** `src/models/phimoe_tests.rs` (2 new tests + checkpoint-spelling fixture), `src/vision/encoders/resample_matrix_tests.rs` (3 new tests incl. fixture consumption via `include_str!`).
 
-**Fixture:** `tests/fixtures/deepseekocr_sam/{reference.json, generate_reference.py}` — AA cubic interp matrices for 16→5/8/24, SAM grid resamples at (5,5), (5,7), (24,24); cross-checks recorded: mlx-vlm vs torch max abs diff 9.76e-07, separable vs direct 2.38e-07. Generated with torch 2.14.1+cpu and mlx-vlm 0.7.8 (commit 73d366ecf9...).
+**Fixture:** `tests/fixtures/deepseekocr_sam/{reference.json, generate_reference.py}`: AA cubic interp matrices for 16→5/8/24, SAM grid resamples at (5,5), (5,7), (24,24); cross-checks recorded: mlx-vlm vs torch max abs diff 9.76e-07, separable vs direct 2.38e-07. Generated with torch 2.14.1+cpu and mlx-vlm 0.7.8 (commit 73d366ecf9...).
 
 ---
 

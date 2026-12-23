@@ -4,7 +4,7 @@
 **작성자**: mlxcel maintainers
 **상태**: 완료. `BAAI/bge-reranker-v2-m3`는 모델 카드와 2.6e-5까지 일치하고, 나머지 네 체크포인트는 공개된 레퍼런스가 없어 순위와 여유폭으로 게이트를 잡았다
 **언어**: Rust, Markdown
-**위험도**: Medium
+**위험도**: 중간
 
 ---
 
@@ -71,7 +71,7 @@ PR #1417은 이슈 #1356을 구현한다. 임베딩 에픽 #1348의 마지막 �
 
 `BertSequenceClassifier`는 이제 `classifier.weight`(BERT) 또는 `classifier.out_proj.weight`(XLM-RoBERTa)의 행 수를 읽고, `config.json`이 다르면 경고를 남긴다. ModernBERT의 `classifier_rows`가 이미 하던 것과 같다. `require_single_label`은 config가 아니라 그 숫자를 검사한다.
 
-양자화는 입력 축을 묶고 출력 축은 절대 묶지 않으므로, 행 수는 dense 경로와 양자화 경로 모두에서 `num_labels`다. 그래서 안전한 진실의 출처다. config는 아니다. `id2label` 갱신을 잊은 재-export는 `num_labels()`가 `logits`의 실제 모양에 대해 거짓말하게 만들고, 리랭커는 여러 클래스 중 하나의 logit에 `sigmoid`를 씌우면서도 알아채지 못한다. 유닛 테스트는 1-label 가중치를 만들고 args의 `num_labels`를 7로 세팅한 뒤, head가 1을 보고하고 `[1, 1]`을 내는지 단언한다.
+양자화는 입력 축을 묶고 출력 축은 절대 묶지 않으므로, 행 수는 dense 경로와 양자화 경로 모두에서 `num_labels`다. 그래서 안전한 기준이다. config는 아니다. `id2label` 갱신을 잊은 재-export는 `num_labels()`가 `logits`의 실제 모양에 대해 거짓말하게 만들고, 리랭커는 여러 클래스 중 하나의 logit에 `sigmoid`를 씌우면서도 알아채지 못한다. 유닛 테스트는 1-label 가중치를 만들고 args의 `num_labels`를 7로 세팅한 뒤, head가 1을 보고하고 `[1, 1]`을 내는지 단언한다.
 
 ### 2.3 크로스 인코더 쌍 절단은 토크나이저에 맡긴다
 
@@ -201,7 +201,7 @@ h            = text_model.forward_hidden(ids, Some(merged), fresh caches, Some(c
 - `src/main.rs`의 `FAMILY_ORDER`에 `"Embedding"` 바로 뒤로 `"Reranker"` 추가. `mlxcel arch`가 결정적으로 묶는다.
 - `src/model_metadata.rs`의 `ModelKind::Reranker`와 `is_reranker_model_type`, 그리고 adapter를 설명과 함께 거부하는 등록 행.
 - `load_model`은 리랭커 kind에서 임베딩 체크포인트나 Whisper에 쓰는 것과 같은 모양의 메시지로 bail한다. 그래서 `mlxcel generate -m <크로스 인코더>`는 없는 텐서에서 실패하는 대신 `/v1/rerank`를 지목한다.
-- tensor-parallel 디스패치 테이블의 `fallback_architecture`에 `"reranker"` 자리표시자를 넣어 match를 총체적으로 유지한다.
+- tensor-parallel 디스패치 테이블의 `fallback_architecture`에 `"reranker"` 자리표시자를 넣어 match를 빠짐없이 유지한다.
 
 ### 3.5 HTTP 표면
 

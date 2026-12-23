@@ -1,4 +1,4 @@
-# PR #2599: Build and run mlxcel natively on Windows with CUDA
+# Technical Report: PR #2599 - Build and run mlxcel natively on Windows with CUDA
 
 **Date**: 2026-10-25
 **Status**: Complete locally (Linux/macOS CI pending at this snapshot)

@@ -1,4 +1,4 @@
-# PR #2719: Close the disaggregated router parity residuals from #2700
+# Technical Report: PR #2719 - Close the disaggregated router parity residuals from #2700
 
 **Date**: 2026-10-28 (generated before merge; the PR was an open draft at the time)
 **Status**: In review
@@ -62,7 +62,7 @@ The rejected alternative was to document the router flag as the contract. Operat
 ## 4. Trade-offs and Residuals
 
 - **Model-level EOS lists change.** A Llama 3.1 Instruct checkpoint declares `[128001, 128008, 128009]`, so `Llama3Model` now also reports 128008 (`<|eom_id|>`). The in-tree generation paths already merged it from the sidecar files, so only the non-merging consumers (llava-family backbones, the TP runtime) see a difference, and it brings them in line with the checkpoint. A Llama 3 derivative with a resized vocabulary (anything other than 128256) no longer gets 128001/128009 appended and reports only what its config declares.
-- **An empty list is possible.** A llama-format checkpoint with no `eos_token_id` in `config.json` and a non-Llama-3 vocabulary now reports `[]`. The vision wrapper and the TP runtime still do not merge `generation_config.json` or tokenizer EOS ids, so for such a checkpoint they stop only at `max_tokens`, as they effectively did before. Making those consumers merge sidecar ids is outside this PR.
+- **An empty list is possible.** A llama-format checkpoint with no `eos_token_id` in `config.json` and a non-Llama-3 vocabulary now reports `[]`. The vision wrapper and the TP runtime still do not merge `generation_config.json` or tokenizer EOS ids, so for such a checkpoint they stop only at `max_tokens`, as they did in practice before. Making those consumers merge sidecar ids is outside this PR.
 - **Prefill decides for the pair.** Only the prefill node reports its setting. If a prefill node and a decode node disagree on `--no-prompt-cache`, the prefill node's setting decides `prompt_tokens_details`. Single node has one store, so there is no single-node behavior to match for that split.
 - **Router non-stream `--reasoning-format none` and `deepseek-legacy` now follow single node's non-stream form.** The old branch used `ThinkingDelimiterEcho` so the router's two response shapes agreed (#2464); the new branch rebuilds the thoughts with `content_with_thinking_block`, as single node's non-stream path does. The router's stream and non-stream forms now agree exactly as far as single node's do.
 - **`reasoning_only` is not emitted.** Single node's non-stream reply carries the `reasoning_only: true` extension when the whole reply is reasoning; the router does not. The PR body records this as a follow-up.

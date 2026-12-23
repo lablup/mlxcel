@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-03
 **Author**: mlxcel maintainers
-**Reviewer**: implementation review cycle
 **Status**: Completed (the merged PR records focused Rust, CLI, clippy, and registry rebuild validation; the later fix commits also closed a registry-contract mismatch and an artifact-corruption risk)
 **Languages**: Rust, Markdown, JSON
 **Risk Level**: Medium (`mlxcel arch --json` becomes a downstream contract and commits a large generated snapshot, so schema drift and rebuild safety matter more than the CLI surface alone)
@@ -88,7 +87,7 @@ These are not cosmetic adjustments. They close the two highest-value gaps in a m
 
 The chosen approach maps every `ModelType` through capability helpers and serializes the result. That keeps the exported registry close to the execution model and avoids a second manual registry that would inevitably drift.
 
-The rejected alternative was to curate a separate recipes JSON by hand or from docs prose. That would have created two sources of truth and delayed every family update until both code and content were edited.
+The rejected alternative was to curate a separate recipes JSON by hand or from docs prose. That would have duplicated the family catalog and delayed every family update until both code and content were edited.
 
 ### 3.2 Treat registry IDs as stable product identifiers
 
@@ -98,7 +97,7 @@ The trade-off is maintenance overhead whenever new families or alias spellings a
 
 ### 3.3 Validate exported KV modes against runtime resolution
 
-The follow-up KV-mode fix effectively establishes a rule: the registry may only advertise modes the runtime can actually honor for that family. This is the right boundary. A registry that merely reflects optimistic capability tables is less useful than one grounded in effective runtime behavior.
+The follow-up KV-mode fix establishes a rule: the registry may only advertise modes the runtime can actually honor for that family. This is the right boundary. A registry that merely reflects optimistic capability tables is less useful than one grounded in effective runtime behavior.
 
 ### 3.4 Make generated artifacts atomic
 
@@ -167,7 +166,7 @@ This validation is aligned with the real risk surface. It checks both the export
 
 **Capability export should follow effective runtime behavior, not abstract optimism.** The DeepSeek V3/V3.2 correction is a concrete example: if runtime downgrades a mode, the registry must say so.
 
-**Large generated artifacts need failure semantics, not just success semantics.** The atomic Makefile rewrite prevents stale or partial state from masquerading as a successful rebuild.
+**Large generated artifacts need defined failure behavior.** The atomic Makefile rewrite prevents stale or partial state from masquerading as a successful rebuild.
 
 ---
 

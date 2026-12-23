@@ -1,7 +1,8 @@
-# PR #2439: 업스트림 config 형태, alias, key 레이아웃 수용
+# 기술 보고서: PR #2439 - 업스트림 config 형태, alias, key 레이아웃 수용
 
 **작성일**: 2026-10-17
 **상태**: CUDA(GB10)에서 실제 체크포인트로 구현 및 검증 완료. 후속 작업 두 건은 미수행 (「미해결 사항」 참조)
+**언어**: Rust
 **위험도**: 중간 (Qwen3, GraniteMoeHybrid, Nemotron-H, Muse Glimmer, LFM2-VL, Moondream3, EOS id 읽기의 config 파싱을 변경함. Qwen3와 GraniteMoeHybrid는 이전에 오류 없이 잘못된 theta로 디코딩했음)
 
 ## 요약

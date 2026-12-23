@@ -1,7 +1,6 @@
-# PR #3910: 다른 decode row 옆에서 capture한 prompt-cache snapshot의 정확한 복원을 테스트로 고정
+# 기술 보고서: PR #3910 - 다른 decode row 옆에서 capture한 prompt-cache snapshot의 정확한 복원을 테스트로 고정
 
 **작성일**: 2026-12-13
-**리뷰어**: -
 **상태**: 후속 조치 필요 (작성 시점에 open draft, #3907 종료 예정)
 **언어**: Rust, Markdown
 **위험도**: 낮음 (테스트 두 개와 문서 문단만 추가, 런타임 변경 없음)

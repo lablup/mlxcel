@@ -1,7 +1,6 @@
-# PR #3964: burst chat 턴이 decode로 쓰인 스냅샷을 저장하지 않게 하기
+# 기술 보고서: PR #3964 - burst chat 턴이 decode로 쓰인 스냅샷을 저장하지 않게 하기
 
 **작성일**: 2026-12-14
-**리뷰어**: -
 **상태**: 완료 (작성 시점 기준 draft PR, open; #3934를 닫음; GB10 sm_121에서만 검증; 수정 전 main에서의 replay 대조군 없음)
 **언어**: Rust (scheduler, 테스트), Python (bench 스크립트), Markdown (문서)
 **위험도**: 낮음 (코드 변경은 `donate_finished_burst_cache`의 앞부분 분기 하나이며 classic #3040의 bookkeeping을 그대로 재사용함; 대가는 경계를 capture하지 않는 speculative 경로에서 잘라 쓰던 재사용이 사라지는 것으로, #3040이 classic serving에서 택한 것과 같은 trade-off)

@@ -17,7 +17,7 @@ PR #2019 fixes `mlxcel embed` accepting whitespace-only prompts (`-p "   "`) whi
 
 ### 1.2 Existing Issue
 
-- **Inconsistent validation**: `mlxcel embed -p "   "` passed the guard and proceeded to load a model and run a forward pass on an effectively empty input, while the same input to `mlxcel rerank -d "   "` failed fast with a clear error.
+- **Inconsistent validation**: `mlxcel embed -p "   "` passed the guard and proceeded to load a model and run a forward pass on a whitespace-only input, while the same input to `mlxcel rerank -d "   "` failed fast with a clear error.
 - **Misleading binding name**: `args.prompts.iter().position(String::is_empty)` bound its result as `empty`, though `Iterator::position` returns an index, not a boolean. The resulting `bail!("prompt {empty} is empty")` read as if `empty` were a flag.
 
 ### 1.3 Risk Assessment
@@ -49,7 +49,7 @@ Low. The change only tightens a CLI validation guard that runs before any model 
 
 **Context**: `run_embed`'s validation (empty-input check, the whitespace guard, image-existence check) runs before any model resolution or MLX runtime initialization.
 
-**Rationale**: Because the bail happens first, the test calls `run_embed` with a hand-built `EmbedArgs` and asserts on the returned `Err` directly, exercising the real CLI entry point rather than a pulled-out helper function. No tempdir, network access, or model checkpoint is required, and the test completes in effectively 0ms.
+**Rationale**: Because the bail happens first, the test calls `run_embed` with a hand-built `EmbedArgs` and asserts on the returned `Err` directly, exercising the real CLI entry point rather than a pulled-out helper function. No tempdir, network access, or model checkpoint is required, and the test completes in ~0ms.
 
 ## 4. Validation
 

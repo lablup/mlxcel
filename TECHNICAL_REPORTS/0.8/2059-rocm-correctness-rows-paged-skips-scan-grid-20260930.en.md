@@ -1,11 +1,8 @@
 # Technical Report: PR #2059 - ROCm Correctness Matrix Rows, Paged-Attention Port Predicates, and a Strided-Scan Grid Fix
 
 **Date**: 2026-09-30
-
 **Status**: Implemented and validated on the gfx1151 host; pending merge.
-
 **Languages**: C++ (ROCm overlay header, paged-attention launchers, cxx bridge), Rust (production gates, tests), Python (CI checker), Markdown, TSV traces
-
 **Risk Level**: Low to medium. The overlay change alters the launch grid of every strided scan on ROCm, which is a correctness fix but touches a hot primitive. The production gate changes answer the same on every backend today by construction. Metal and CUDA were not run.
 
 ## Executive Summary

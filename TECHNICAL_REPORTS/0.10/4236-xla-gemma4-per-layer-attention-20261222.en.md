@@ -1,4 +1,4 @@
-# PR #4236 - Per-layer attention table and Gemma 4 dense decoders on OpenXLA
+# Technical Report: PR #4236 - Per-layer attention table and Gemma 4 dense decoders on OpenXLA
 
 **Date**: 2026-12-22
 **Status**: Complete, report recorded before merge (closes #4199 stage 1, part of epic #4202; stages 2 and 3 split to #4233 and #4234)

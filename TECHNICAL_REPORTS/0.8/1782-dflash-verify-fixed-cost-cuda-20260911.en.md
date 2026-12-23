@@ -1,4 +1,9 @@
-# Where the fixed cost of a multi-row speculative verify goes on GB10, and the two fixes
+# Technical Report: PR #1782 - Where the fixed cost of a multi-row speculative verify goes on GB10, and the two fixes
+
+**Date**: 2026-09-11
+**Status**: Completed
+**Languages**: Rust
+**Risk Level**: Low
 
 Issue #1782. Host GB10 (sm_121), MLX pin `81ba1c6a`, CUDA release build. Full measurement record: `docs/benchmark_results/versions/v0.8.0.md#dflash-verify-fixed-cost-gb10-2026-09-11`.
 

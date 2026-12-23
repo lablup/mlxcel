@@ -1,10 +1,9 @@
-# PR #3883: GLM-5 Next sparse layer cache 사전 할당과 kv_arch 크기 산정
+# 기술 보고서: PR #3883 - GLM-5 Next sparse layer cache 사전 할당과 kv_arch 크기 산정
 
 **작성일**: 2026-12-11
-**리뷰어**: -
 **상태**: 완료 (#3880을 닫음)
 **언어**: Rust
-**위험도**: Low (in-place 쓰기는 검증된 `KVCache` 방식을 재사용. `mlxcel-core`의 공용 변경은 기존 증가 코드의 이동)
+**위험도**: 낮음 (in-place 쓰기는 검증된 `KVCache` 방식을 재사용. `mlxcel-core`의 공용 변경은 기존 증가 코드의 이동)
 
 ## 요약
 

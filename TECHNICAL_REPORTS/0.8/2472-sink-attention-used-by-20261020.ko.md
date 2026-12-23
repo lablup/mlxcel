@@ -1,8 +1,9 @@
-# PR #2472: sink attention의 Used by 주석 바로잡기
+# 기술 보고서: PR #2472 - sink attention의 Used by 주석 바로잡기
 
 **작성일**: 2026-10-20
 **상태**: 구현 완료, PR 열림
-**위험도**: Low (cxx bridge의 주석 여섯 줄, 코드 변경 없음)
+**언어**: Rust, C++
+**위험도**: 낮음 (cxx bridge의 주석 여섯 줄, 코드 변경 없음)
 
 ## 요약
 

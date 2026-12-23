@@ -4,7 +4,7 @@
 **작성자**: mlxcel 기여자
 **상태**: 완료
 **언어**: Rust, Markdown
-**위험도**: Medium
+**위험도**: 중간
 
 ---
 
@@ -45,7 +45,7 @@ ModernBERT는 하이퍼파라미터만 다른 BERT 변형이 아니다. 기존 �
 
 ### 2.1 마스크만이 아니라 RoPE base도 함께 교대
 
-`ModernBertArgs::is_local_layer`와 `ModernBertArgs::rope_base`를 층 생성 시점에 참조하는 단일 진실 공급원으로 두었다. 마스크만 이식한 사람은 로드되고 실행되며 유한한 단위 노름 벡터를 반환하지만 검색 품질이 눈에 띄게 나쁜 모델을 만들게 된다. `layer_parity_selects_local_and_global_rope_base`가 아홉 개 층 인덱스에서 두 측면을 함께 고정하고, 상위 구현의 `if config.local_rope_theta is not None`에 해당하는 `local_rope_theta: null` 시 global base 폴백도 함께 검증한다.
+`ModernBertArgs::is_local_layer`와 `ModernBertArgs::rope_base`를 층 생성 시점에 참조하는 단일 기준으로 두었다. 마스크만 이식한 사람은 로드되고 실행되며 유한한 단위 노름 벡터를 반환하지만 검색 품질이 눈에 띄게 나쁜 모델을 만들게 된다. `layer_parity_selects_local_and_global_rope_base`가 아홉 개 층 인덱스에서 두 측면을 함께 고정하고, 상위 구현의 `if config.local_rope_theta is not None`에 해당하는 `local_rope_theta: null` 시 global base 폴백도 함께 검증한다.
 
 ### 2.2 융합 projection은 matmul 이후에 분리하고 weight는 건드리지 않음
 

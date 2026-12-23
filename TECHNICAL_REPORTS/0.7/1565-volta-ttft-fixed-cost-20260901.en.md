@@ -1,10 +1,10 @@
 # Technical Report: PR #1565 - what the Volta fixed first-token cost is actually made of
 
 **Date**: 2026-09-01
-
 **Author**: mlxcel maintainers
-
 **Status**: Completed as findings and instrumentation, with no performance fix. Every lever issue #1545 named was measured and none of them is where the time is. The cost was found, named, and attributed to a mechanism the issue did not suspect, a follow-up was filed outside epic #1536, and the two GB10 acceptance criteria stay unticked because this host has no sm_80 or later device.
+**Languages**: Rust, C++
+**Risk Level**: Low
 
 ---
 
@@ -16,7 +16,7 @@ Issue #1545 was filed on a CUDA API table. On a 24-token `qwen3.8-27B-4bit` run 
 
 **12.08 s of that, 77.8% of the whole first token, is materializing the language model's 15.13 GB of weights.** MLX's `load_safetensors()` returns unevaluated `Load` arrays, so nothing reaches the device until the first `eval`, which sits inside the prefill window. The CLI already says so and it is easy to read past: `Model loaded in 0.98s` is printed immediately above `resident: 0.00 GB`. The cost splits into 7.40 s of host staging (a `malloc`, a page-cache read, and a `free` per tensor) that no CUDA profiler can see, 4.19 s of pageable host-to-device copy at 3.61 GB/s, and 0.49 s of device allocation.
 
-The 1,847 `cudaMemcpyAsync` calls the audit found are not a measurement but a structural constant. The checkpoint's index holds 2,180 tensors: 1,847 under `language_model.` and 333 under `vision_tower.`, and a text-only run touches exactly the language model. The audit measured 1,847, #1538 re-measured 1,847 on a different build, and this work measures 1,847 at `-n 1`, `-n 8` and `-n 40`. One copy per weight, paid once.
+The 1,847 `cudaMemcpyAsync` calls the audit found are a structural constant. The checkpoint's index holds 2,180 tensors: 1,847 under `language_model.` and 333 under `vision_tower.`, and a text-only run touches exactly the language model. The audit measured 1,847, #1538 re-measured 1,847 on a different build, and this work measures 1,847 at `-n 1`, `-n 8` and `-n 40`. One copy per weight, paid once.
 
 **Everything the issue title names is small.** CUDA graph instantiation is 0.10 s and saturates at 196 distinct graphs against a 2,000-entry cache, so there is no re-instantiation and no thrashing. Setting `MLX_USE_CUDA_GRAPHS=0`, which removes graph construction entirely, changes the first token by less than the default configuration's own repeat spread. Warm `cuModuleLoadDataEx` is 61 ms over 6 calls, 0.4% of the first token.
 
@@ -30,7 +30,7 @@ The baseline record `volta-sm70-baseline-2026-08-31.md` measured a large prompt-
 
 The questions: what the fixed cost is made of, whether the JIT cache is working, and why there are 72,539 `cudaGraphAddKernelNode` calls against 4,387 `cudaGraphLaunch` calls. The branch point: whether any of this is Volta-specific, because graph construction is host-side and should look the same on GB10, and if it is general then the issue does not belong to epic #1536 at all.
 
-Two prior findings complicated the starting point. #1538 reconciled the audit's ~13 s against its own 24.94 s arithmetically and said plainly that the confirming test had not been run. #1539 changed decode substantially (qwen 220 to 117.83 ms/token), which moves any slope fit and therefore any intercept, so nothing pre-#1539 could be quoted.
+Two prior findings complicated the starting point. #1538 reconciled the audit's ~13 s against its own 24.94 s arithmetically and said plainly that the confirming test had not been run. #1539 reduced decode time (qwen 220 to 117.83 ms/token), which moves any slope fit and therefore any intercept, so nothing pre-#1539 could be quoted.
 
 The instrumentation available was insufficient by the issue's own account: `MLXCEL_PROFILE_PIPELINE` reports per-token pipeline time only and does not cover the pre-first-token phase at all, so extending it was named as possibly part of the work.
 

@@ -1,7 +1,9 @@
-# PR #2456: Token classification and span extraction (mlxcel tag, mlxcel extract)
+# Technical Report: PR #2456 - Token classification and span extraction (mlxcel tag, mlxcel extract)
 
 **Date**: 2026-10-19
 **Status**: Implemented and verified on CUDA (GB10) with the Rampart checkpoints; PR open
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Summary
 

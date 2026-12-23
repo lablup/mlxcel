@@ -1,4 +1,4 @@
-# PR #4259 - Reuse the ROCm command encoders of exited threads
+# Technical Report: PR #4259 - Reuse the ROCm command encoders of exited threads
 
 **Date**: 2026-12-23
 **Status**: Complete (closes #4256)

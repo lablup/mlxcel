@@ -1,4 +1,9 @@
-# Exempt `main` from the two job-level `cancel-in-progress` flags
+# Technical Report: PR #1781 - Exempt `main` from the two job-level `cancel-in-progress` flags
+
+**Date**: 2026-09-11
+**Status**: Completed
+**Languages**: YAML
+**Risk Level**: Low
 
 ## Context
 

@@ -1,11 +1,8 @@
 # Technical Report: PR #2161 - Serialize rocm_gpu_guard.sh Runs with a Host-Wide Lock
 
 **Date**: 2026-10-06
-
 **Status**: Implemented and verified on the gfx1151 host; head `06e0abff` (up to date with origin/main `1e561f1e`), PR open, pending merge.
-
 **Languages**: Bash (`scripts/rocm_gpu_guard.sh`), Python (`tests/test_rocm_decode_profile.py`), Markdown (`docs/benchmarks.md`)
-
 **Risk Level**: Low (benchmark tooling only; no Rust, HIP, Metal or CUDA code changes. One behavior change for callers: `--max-wait` is now a single budget for the whole guard run)
 
 ## Executive Summary

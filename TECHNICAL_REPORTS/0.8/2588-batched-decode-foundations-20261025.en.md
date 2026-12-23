@@ -1,6 +1,9 @@
-# Technical Report: PR #2588 — Batched decode foundations
+# Technical Report: PR #2588 - Batched decode foundations
 
-**Date:** 2026-10-25 · **Status:** Implementation reviewed; integrated Metal acceptance tracked in #2587 · **Related issues:** #2555, #2566, #2587
+**Date**: 2026-10-25 · **Status:** Implementation reviewed; integrated Metal acceptance tracked in #2587 · **Related issues:** #2555, #2566, #2587
+**Status**: Completed
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

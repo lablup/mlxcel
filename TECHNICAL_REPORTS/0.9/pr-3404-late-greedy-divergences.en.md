@@ -1,7 +1,9 @@
-# PR #3404: Resolve the late XLA vs eager greedy divergences (Gemma3, Phi4MM vision, Gemma3n pin)
+# Technical Report: PR #3404 - Resolve the late XLA vs eager greedy divergences (Gemma3, Phi4MM vision, Gemma3n pin)
 
 **Date**: 2026-11-26
 **Status**: PR open (closes #3391; part of #932 and epic #566). Probes pass on the pinned checkpoints on GB10 CUDA; margins recorded at both assert sites
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

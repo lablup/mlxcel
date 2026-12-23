@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-04
 **Author**: mlxcel maintainers
-**Reviewer**: implementation review cycle
 **Status**: Completed (validated on the real checkpoint at three fixture sizes; one further defect in the same path remains open as #1618)
 **Languages**: Rust
 **Risk Level**: Low (single-family preprocessing path; the divergence was provable inside the repository without an external oracle)

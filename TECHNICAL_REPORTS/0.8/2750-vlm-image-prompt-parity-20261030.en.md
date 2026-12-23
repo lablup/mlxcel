@@ -1,4 +1,4 @@
-# PR #2750: Align InternVL, MiniCPM-V 4.6 and Gemma 3 image prompts with the reference processors
+# Technical Report: PR #2750 - Align InternVL, MiniCPM-V 4.6 and Gemma 3 image prompts with the reference processors
 
 **Date**: 2026-10-30 (generated before merge; the PR was an open draft at the time)
 **Status**: In review

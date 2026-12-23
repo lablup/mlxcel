@@ -17,7 +17,7 @@ PR #2849 re-measures the `moe_switch_gate_up` Metal kernel at true batch-decode 
 
 ### 1.1 Background
 
-PR #2514 added `moe_switch_gate_up`, a direct-dequant Metal kernel for the routed gate/up pair, to the shared `SwitchGLU`. It is wired into Inkling's decode through `forward_activated` and into `SwitchGLU::forward`, the path the other MoE families take at multi-token batch decode. At B >= 2 the #268 fused single-token kernel never fires, so the switch gate/up kernel is the only custom candidate and `MLXCEL_FUSED_MOE=0` isolates it cleanly.
+PR #2514 added `moe_switch_gate_up`, a direct-dequant Metal kernel for the routed gate/up pair, to the shared `SwitchGLU`. It is wired into Inkling's decode through `forward_activated` and into `SwitchGLU::forward`, the path the other MoE families take at multi-token batch decode. At B >= 2 the #268 fused single-token kernel never fires, so the switch gate/up kernel is the only custom candidate and `MLXCEL_FUSED_MOE=0` isolates it.
 
 Issue #2515 asked for a real-checkpoint batch-decode measurement, a parity statement for the two paths at batch shapes, and a gate adjustment if the kernel regressed. It stays open until this PR merges.
 
@@ -145,7 +145,7 @@ The change touches kernel selection inside the MoE forward pass. It adds no inpu
 | Per-generation table for M4/M5 | Could preserve an unmeasured win | No positive multi-token measurement exists; more code and a larger test matrix for no evidence |
 | **Chosen: `tokens == 1` for every generation** | Matches every measured cell; one rule; uniform behavior | Gives up any unmeasured multi-token win on M4 and M5 |
 
-**Rationale:** The kernel loses at every measured multi-token size, not only at the cell the earlier proposal targeted. At B = 2 it is 233.0 against 241.8 tok/s per stream, a 3.6% loss, and the focused `--parallel 4` replication reads -4.3% (271.6 against 283.9). The loss extends through B = 7, so a `total < 24` carve-out would have to exclude nearly the whole multi-token range to be useful. Once those cells are excluded, the remaining rule is one token. The corrected geometry also shows that route count is not the axis: B = 3 has 24 routes and is the worst cell at -7.6%, while the 64-route B = 8 control sits at the noise floor. Inkling is unaffected because `forward_activated` calls the kernel directly and does not pass through this gate.
+**Rationale:** The kernel loses at every measured multi-token size, including B = 2. At B = 2 it is 233.0 against 241.8 tok/s per stream, a 3.6% loss, and the focused `--parallel 4` replication reads -4.3% (271.6 against 283.9). The loss extends through B = 7, so a `total < 24` carve-out would have to exclude nearly the whole multi-token range to be useful. Once those cells are excluded, the remaining rule is one token. The corrected geometry also shows that route count is not the axis: B = 3 has 24 routes and is the worst cell at -7.6%, while the 64-route B = 8 control sits at the noise floor. Inkling is unaffected because `forward_activated` calls the kernel directly and does not pass through this gate.
 
 **Trade-offs:** M4 and M5 are now declined without their own measurement. A future host with a positive multi-token cell would need the gate reopened for that generation, which is a small, local change.
 
@@ -254,7 +254,7 @@ None. The PR adds two committed result files, `decode.csv` (42 rows, three runs 
 
 **Concept:** A/B protocols accumulate bias from boot order, thermal state, and background load. A cell where both arms execute the same code measures that bias directly.
 
-**Application in this PR:** At B = 8 both arms take the sorted path, so the +0.6% per-stream delta is the protocol's noise floor. Every measured loss at B = 2 to 7 is several times larger, which makes the sign of the result robust even though individual cells differ in magnitude.
+**Application in this PR:** At B = 8 both arms take the sorted path, so the +0.6% per-stream delta is the protocol's noise floor. Every measured loss at B = 2 to 7 is several times larger, so the sign of the result holds even though individual cells differ in magnitude.
 
 ### 5.3 Teacher-Forced Parity at Batch Widths
 

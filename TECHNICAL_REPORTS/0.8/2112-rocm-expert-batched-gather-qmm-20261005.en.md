@@ -1,11 +1,8 @@
 # Technical Report: PR #2112 - Fix and Enable the Expert-Batched gather_qmm Prefill Kernel
 
 **Date**: 2026-10-05
-
 **Status**: Implemented and measured on the gfx1151 host; code head `c587178e` rebased onto origin/main `df05f1f9` (which contains #2107, `022067ad`), pending merge.
-
 **Languages**: HIP C++ (the ROCm overlay's `quantized/qmm.hip`), Rust (a new ROCm integration test, one doc comment), Markdown (results page, `LOCAL_FIXES.md` item 9, the upstream packaging table)
-
 **Risk Level**: Medium (a ROCm default changes: sorted affine bf16 and f16 MoE prefill with at most 64 experts now runs a rewritten kernel; Metal and CUDA builds never copy `patches-rocm/` and are untouched)
 
 ## Executive Summary

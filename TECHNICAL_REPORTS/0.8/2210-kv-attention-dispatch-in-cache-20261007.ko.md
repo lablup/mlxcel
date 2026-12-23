@@ -1,11 +1,8 @@
 # 기술 보고서: PR #2210 - KV attention 분기를 캐시 안으로
 
 **작성일**: 2026-10-07
-
 **상태**: GB10에서 구현하고 검증했으며 머지 대기 중이다.
-
 **언어**: Rust, Markdown(ADR, 문서)
-
 **위험도**: 중간. Qwen3, Llama 3, Helium, DeepSeek V2의 attention 단계가 모두 캐시의 진입점 하나를 거친다. FP16 dense 경로와 pool 기반 경로는 이전과 같은 연산을 수행하고, 실제 체크포인트 패리티도 그대로다. 배치 경로 두 곳(FP16이 아닌 paged 레이아웃에서 FP16로 남는 경계 층, Turbo 행)은 같은 attention을 다른 연산 순서로 계산한다.
 
 ## 요약

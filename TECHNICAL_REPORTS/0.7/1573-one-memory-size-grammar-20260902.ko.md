@@ -2,10 +2,9 @@
 
 **작성일**: 2026-09-02
 **작성자**: mlxcel maintainers
-**리뷰어**: 구현 및 단위 테스트 사이클
 **상태**: 완료 (단위 테스트로 검증. 실제 바이너리 preflight 수용 실행은 머지 오케스트레이터에 인계, 4.2절 참조)
 **언어**: Rust, Markdown
-**위험도**: Medium (공유 파서가 `MLXCEL_WIRED_LIMIT`과 `MLXCEL_CACHE_LIMIT`도 관장하므로, 결함이 보고된 추정 경로뿐 아니라 모든 실행의 allocator cap 경로 위에 있다)
+**위험도**: 중간 (공유 파서가 `MLXCEL_WIRED_LIMIT`과 `MLXCEL_CACHE_LIMIT`도 관장하므로, 결함이 보고된 추정 경로뿐 아니라 모든 실행의 allocator cap 경로 위에 있다)
 
 ---
 
