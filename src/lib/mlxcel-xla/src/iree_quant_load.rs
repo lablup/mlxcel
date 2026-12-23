@@ -36,7 +36,7 @@ use std::path::Path;
 use mlxcel_model_spec::quant::{QuantMode, QuantSpec};
 use safetensors::Dtype;
 
-use super::{RuntimeConfig, checkpoint_shard_paths};
+use super::RuntimeConfig;
 use crate::checkpoint_shards::{Shards, TensorRef};
 use crate::emitter::{
     ExpertSlot, PackedExpertSpecs, QuantConfig, check_global_scale, check_packed_spec,
@@ -347,36 +347,18 @@ pub(super) fn resolve_packed_specs(
     if bank.is_empty() && others.is_empty() {
         return Ok(specs);
     }
-    // The shard set and name resolution the dtype probes and the upload use
-    // (#4191): a wrapper root, a `language_model.` prefix, or per-expert
-    // tensors restacked into the bank, with companions from any shard.
-    let header = crate::emitter::checkpoint_header(checkpoint_shard_paths(model_dir, &[])?)?;
-    let (root, experts) = match cfg {
+    // The shard set and name resolution of the upload (#4191): a wrapper root,
+    // a `language_model.` prefix, or per-expert tensors restacked into the bank.
+    let (scheme, experts) = match cfg {
         RuntimeConfig::Dense(config) => (
-            crate::checkpoint_root::CheckpointRoot::resolve(config.weight_scheme, &|n| {
-                header.contains_key(n)
-            })
-            .unwrap_or(crate::checkpoint_root::CheckpointRoot::IDENTITY),
+            Some(config.weight_scheme),
             config.moe.as_ref().map(|moe| moe.n_experts),
         ),
-        RuntimeConfig::Gemma3n(_) => (crate::checkpoint_root::CheckpointRoot::IDENTITY, None),
+        RuntimeConfig::Gemma3n(_) => (None, None),
     };
-    // The checkpoint name, spec and packed `u32` columns of a packed tensor;
-    // `None` when it is absent.
-    let resolve = |name: &str| -> Result<Option<(String, QuantSpec, usize)>, String> {
-        let Some((checkpoint, (_, shape))) =
-            crate::emitter::header_checkpoint_tensor(&header, root, name, experts)?
-        else {
-            return Ok(None);
-        };
-        let Some(prefix) = checkpoint.strip_suffix(".weight") else {
-            return Ok(None);
-        };
-        let spec =
-            crate::emitter::resolve_header_tensor(quant.plan(), &header, prefix, &shape, experts)?;
-        let cols = shape.last().copied().unwrap_or(0);
-        Ok(Some((checkpoint, spec, cols)))
-    };
+    let probe = crate::emitter::HeaderProbe::open(model_dir, scheme)?
+        .ok_or_else(|| format!("{}: no safetensors weights found", model_dir.display()))?;
+    let resolve = |name: &str| probe.packed_tensor(quant.plan(), name, experts);
     let top = quant.packed_spec();
     if !others.is_empty() {
         check_packed_spec(top)?;

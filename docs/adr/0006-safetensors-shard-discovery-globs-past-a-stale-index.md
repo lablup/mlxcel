@@ -71,6 +71,8 @@ Detection of the state is available outside the loader. `scripts/checkpoint_fing
 
 The tolerance is not uniform across load paths. `identify_required_shards` in the pipeline-parallel partial loader builds its path list from the index without checking that those files exist, so an affected checkpoint is not usable under pipeline parallel. Nothing in the benchmark set exercises that combination today, which is why it is recorded here rather than fixed here.
 
+The OpenXLA backend follows the same policy in `checkpoint_shard_files` (`src/lib/mlxcel-xla/src/shard_path.rs`, #4309), with two differences: an index entry that is not a plain file name is refused instead of scanned past, and the fallback prints no warning.
+
 ## What reopens this
 
 - A shard-selective load path that needs the index for a checkpoint whose index is stale. The glob returns the whole directory, so it cannot answer "which shard holds this tensor". The fix is to rebuild the mapping by reading each shard's SafeTensors header rather than to reinstate a hard failure.

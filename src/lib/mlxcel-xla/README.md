@@ -408,6 +408,10 @@ When the bank ends up as f32 (an nvfp4 quantization, an unquantized checkpoint, 
 
 Before any tensor is restacked, widened or uploaded, `upload_weights_with_sink` compares every language-model tensor's shape in the safetensors header with the shape the config implies, and refuses a mismatch by name (#4272). The expected shapes are the graph's own argument declarations (`emitter::graph_weight_shapes`), so a new family needs no shape list: `checkpoint_shapes.rs` unpacks `U32` tensors through the shared quantization plan, requires the slices of a fused tensor to tile it exactly, and checks `.scales`, `.biases` and `.global_scale`. To check a directory of real checkpoints from their headers, run `MLXCEL_XLA_SHAPE_SWEEP_DIR=<dir> cargo test -p mlxcel-xla --features iree --release --lib shape_sweep -- --ignored --nocapture`.
 
+The config probes and the weight loader take a checkpoint's files from one function, `shard_path::checkpoint_shard_files` (#4309): `model.safetensors` if present, else the shards `model.safetensors.index.json` names if all of them exist, else every `*.safetensors` file in the directory. Repackaged conversions often ship the source repository's index (ADR 0006), so a new reader must call this function rather than parse `weight_map`. An index entry that is not a plain file name is refused, not scanned past. Probes that look up tensor names go through `quant_plan::HeaderProbe`, which finds the same wrapped or per-expert names the loader does.
+
+The Qwen2-VL, Qwen2.5-VL and Qwen3-VL vision loaders decide per tensor, from the header, whether a weight is packed (`quant_plan::vision_tensor_packing`). A top-level `quantization` does not mean the vision tower is quantized. All packed tensors of one tower must still share one bit width and group size, because the artifact's numeric contract names a single affine layout. LLaVA and Molmo2 towers load in floating point only, and Molmo v1 requires a packed tower.
+
 Measurements and the 30B gate are in `spike/openxla/FINDINGS_ssm.md` (#3585).
 
 ### MoE family readers (issue #4196)
