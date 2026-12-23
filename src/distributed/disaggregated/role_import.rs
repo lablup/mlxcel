@@ -35,6 +35,7 @@ use super::{
     BatchScheduler, Control, DecodeStream, Phase, ServingCoordinator, Ticket,
     sampling_from_serializable,
 };
+use crate::distributed::disaggregated::handoff_impl::HandoffShape;
 use crate::server::batch::scheduler::handoff_import::{
     HandoffImport, HandoffRequest, ParsedHandoff,
 };
@@ -63,20 +64,29 @@ struct Job {
 
 enum Stage {
     Parsing(JoinHandle<anyhow::Result<ParsedHandoff>>, HandoffRequest),
+    /// The grant ended during the parse, which cannot be interrupted. Its bytes
+    /// stay charged, and no other parse starts, until it is over.
+    Abandoned(JoinHandle<anyhow::Result<ParsedHandoff>>),
     Writing(HandoffImport),
 }
 
-/// Free a payload off the role loop: unmapping gigabytes takes a while on some
-/// systems.
-fn discard(payload: Bytes) {
+#[cfg(test)]
+thread_local! {
+    /// Runs on the parse thread before the next parse that this thread starts.
+    pub(super) static BEFORE_PARSE: std::cell::Cell<Option<Box<dyn FnOnce() + Send>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Free what holds a payload off the role loop: unmapping gigabytes takes a
+/// while on some systems.
+fn discard(payload: impl Send + 'static) {
     drop(tokio::task::spawn_blocking(move || drop(payload)));
 }
 
 impl Job {
     fn abort(self, scheduler: &mut BatchScheduler) {
         match self.stage {
-            // The task cannot be interrupted. It drops its result itself.
-            Stage::Parsing(..) => {}
+            Stage::Parsing(task, _) | Stage::Abandoned(task) => discard(task),
             Stage::Writing(import) => scheduler.abort_handoff_import(import),
         }
         discard(self.payload);
@@ -94,28 +104,38 @@ impl Imports {
     pub fn settle(
         &mut self,
         scheduler: &mut BatchScheduler,
-        leases: &Reservations,
-    ) -> anyhow::Result<()> {
+        leases: &mut Reservations,
+        shape: &HandoffShape,
+    ) {
         let now = Instant::now();
-        if let Some(job) = self
-            .current
-            .take_if(|job| !leases.is_reserved(job.ticket, now))
-        {
+        if let Some(mut job) = self.current.take_if(|job| {
+            !matches!(job.stage, Stage::Abandoned(_)) && !leases.is_reserved(job.ticket, now)
+        }) {
             tracing::warn!(
                 request_id = job.stream.request_id,
                 "native handoff import given up: its grant ended"
             );
-            job.abort(scheduler);
+            if let Stage::Parsing(task, _) = job.stage {
+                job.stage = Stage::Abandoned(task);
+                self.current = Some(job);
+            } else {
+                job.abort(scheduler);
+            }
         }
-        self.queue
-            .retain(|(_, import)| leases.is_reserved(import.ticket, now));
-        if self.current.is_some() || self.queue.is_empty() {
-            return Ok(());
+        for (peer, import) in std::mem::take(&mut self.queue) {
+            if leases.is_reserved(import.ticket, now) {
+                self.queue.push_back((peer, import));
+            } else {
+                discard(import);
+            }
         }
-        let shape = scheduler.ensure_handoff_shape()?;
+        if self.current.is_some() {
+            return;
+        }
         let Some((peer, import)) = self.queue.pop_front() else {
-            return Ok(());
+            return;
         };
+        leases.parsing(&import);
         let meta = &import.header.meta;
         let (response_tx, rx) = mpsc::channel();
         let request = HandoffRequest {
@@ -134,7 +154,12 @@ impl Imports {
             next_sequence: 1,
             grant: Some((peer.clone(), ticket)),
         };
+        let shape = shape.clone();
+        #[cfg(test)]
+        let before = BEFORE_PARSE.take();
         let task = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            before.into_iter().for_each(|before| before());
             import.verify()?;
             ParsedHandoff::parse(&import.data, &shape, Some(import.prompt))
         });
@@ -147,13 +172,15 @@ impl Imports {
             started: now,
             steps: 0,
         });
-        Ok(())
     }
 
-    /// The parsed payload of the current import. Never ready without one.
+    /// The parsed payload of the current import, abandoned or not. Never ready
+    /// without one.
     pub async fn parsed(&mut self) -> anyhow::Result<ParsedHandoff> {
         match self.current.as_mut().map(|job| &mut job.stage) {
-            Some(Stage::Parsing(task, _)) => task.await.context("parse the handoff")?,
+            Some(Stage::Parsing(task, _) | Stage::Abandoned(task)) => {
+                task.await.context("parse the handoff")?
+            }
             _ => std::future::pending().await,
         }
     }
@@ -166,7 +193,7 @@ impl Imports {
 
     /// Drop everything, for a role loop that ends.
     pub fn clear(&mut self, scheduler: &mut BatchScheduler) {
-        self.queue.clear();
+        discard(std::mem::take(&mut self.queue));
         if let Some(job) = self.current.take() {
             job.abort(scheduler);
         }
@@ -185,8 +212,10 @@ impl ServingCoordinator {
         let Some(mut job) = imports.current.take() else {
             return;
         };
+        leases.parsed();
         let Stage::Parsing(_, request) = job.stage else {
-            imports.current = Some(job);
+            // Abandoned: whoever ended the grant has answered.
+            discard((parsed, job.payload));
             return;
         };
         match parsed.and_then(|parsed| scheduler.begin_handoff_import(parsed, request)) {
@@ -213,12 +242,17 @@ impl ServingCoordinator {
     ) {
         let Some(Job {
             stage: Stage::Writing(import),
+            ticket,
             steps,
             ..
         }) = &mut imports.current
         else {
             return;
         };
+        // The grant may have ended in this very turn.
+        if !leases.is_reserved(*ticket, Instant::now()) {
+            return;
+        }
         *steps += 1;
         let step = scheduler.step_handoff_import(import);
         if matches!(step, Ok(false)) {
@@ -261,6 +295,8 @@ impl ServingCoordinator {
         }
     }
 
+    /// End the grant of `ticket` and tell its peer, unless the grant has ended
+    /// already: then whoever ended it tells the peer.
     async fn refuse_import(
         &self,
         leases: &mut Reservations,
@@ -269,9 +305,11 @@ impl ServingCoordinator {
         error: &anyhow::Error,
     ) {
         tracing::warn!("native handoff import failed: {error:#}");
-        let _ = leases.transition(peer, ticket, Phase::Cancelled, Instant::now());
-        self.native_reply(peer, Control::Reject(ticket.attempt))
-            .await;
+        let ended = leases.transition(peer, ticket, Phase::Cancelled, Instant::now());
+        if matches!(ended, Ok(true)) {
+            self.native_reply(peer, Control::Reject(ticket.attempt))
+                .await;
+        }
     }
 
     /// Send the import acknowledgement `answer` and hand the row to the decode

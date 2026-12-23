@@ -938,6 +938,19 @@ async fn draining_reader_still_counts_against_tcp_admission() {
 }
 
 fn ask(leases: &mut Reservations, id: u64, peer: &str) -> Option<Control> {
+    ask_with(leases, id, peer, |_| {})
+}
+
+fn ask_sized(leases: &mut Reservations, id: u64, peer: &str, bytes: u64) -> Option<Control> {
+    ask_with(leases, id, peer, |offer| offer.payload_bytes = bytes)
+}
+
+fn ask_with(
+    leases: &mut Reservations,
+    id: u64,
+    peer: &str,
+    change: impl FnOnce(&mut Offer),
+) -> Option<Control> {
     let (mut offer, mut meta, _) = prepared();
     offer.request.id = id;
     meta.request_id = id;
@@ -947,6 +960,7 @@ fn ask(leases: &mut Reservations, id: u64, peer: &str) -> Option<Control> {
     offer.metadata_digest = *blake3::hash(metadata.as_bytes()).as_bytes();
     offer.expires_ms = wall_ms().unwrap() + 30_000;
     offer.explain = true;
+    change(&mut offer);
     leases
         .control(peer, Control::Reserve(offer, metadata))
         .unwrap()
@@ -958,6 +972,10 @@ fn grants(answers: Vec<(String, Control)>) -> Vec<u128> {
         other => panic!("{other:?}"),
     });
     grants.collect()
+}
+
+fn wall() -> Option<u64> {
+    wall_ms().ok()
 }
 
 /// Reservations beyond the free rows wait in arrival order without a share of
@@ -972,24 +990,24 @@ fn waiting_reservations_are_granted_in_order_and_hold_no_budget() {
         Some(Control::Status(_, Phase::Reserved))
     ));
     for id in 2..=5 {
-        assert!(ask(&mut leases, id, "p").is_none());
+        assert!(ask(&mut leases, id, &format!("p{id}")).is_none());
     }
     // A repeat keeps its place, and another peer cannot take the request over.
-    assert!(ask(&mut leases, 3, "p").is_none());
+    assert!(ask(&mut leases, 3, "p3").is_none());
     assert!(matches!(ask(&mut leases, 3, "q"), Some(Control::Reject(3))));
     let now = Instant::now();
-    assert!(leases.serve_waiting(now).unwrap().is_empty());
+    assert!(leases.serve_waiting(wall(), now).is_empty());
     leases.set_free_rows(2);
-    assert_eq!(grants(leases.serve_waiting(now).unwrap()), [2]);
+    assert_eq!(grants(leases.serve_waiting(wall(), now)), [2]);
     // Rows are free, but two grants hold all the bytes.
     leases.set_free_rows(8);
-    assert!(leases.serve_waiting(now).unwrap().is_empty());
+    assert!(leases.serve_waiting(wall(), now).is_empty());
     let granted = leases.entries.values().find(|e| e.offer.request.id == 1);
     let ticket = granted.unwrap().ticket;
     leases.control("p", Control::Cancel(ticket)).unwrap();
     // The new one gets behind those that wait, though it would fit.
-    assert!(ask(&mut leases, 6, "p").is_none());
-    assert_eq!(grants(leases.serve_waiting(now).unwrap()), [3]);
+    assert!(ask(&mut leases, 6, "p6").is_none());
+    assert_eq!(grants(leases.serve_waiting(wall(), now)), [3]);
     let refused: Vec<_> = leases.cancel_reserved().into_iter().map(|r| r.1).collect();
     assert_eq!(refused.len(), 5);
     assert!((2..=6).all(|attempt| refused.contains(&attempt)));
@@ -1003,7 +1021,7 @@ fn waiting_for_a_row_is_bounded() {
     let mut leases = Reservations::new(2, [3; 32], 256, 256, 1 << 20);
     leases.set_free_rows(0);
     for id in 1..=MAX_WAITING as u64 {
-        assert!(ask(&mut leases, id, "p").is_none());
+        assert!(ask(&mut leases, id, &format!("p{id}")).is_none());
     }
     assert!(matches!(
         ask(&mut leases, 100, "p"),
@@ -1013,14 +1031,14 @@ fn waiting_for_a_row_is_bounded() {
     cancel.extend_from_slice(&1u64.to_le_bytes());
     assert!(leases.cancel_router("router", &cancel).unwrap().is_none());
     let now = Instant::now();
-    assert_eq!(leases.take_refused(), [("p".to_owned(), 1)]);
+    assert_eq!(leases.take_refused(), [("p1".to_owned(), 1)]);
     assert_eq!(leases.waiting.len(), MAX_WAITING - 1);
     for _ in 0..MAX_ROW_WAIT_SWEEPS {
         leases.sweep(now);
     }
-    assert!(leases.serve_waiting(now).unwrap().is_empty());
+    assert!(leases.serve_waiting(wall(), now).is_empty());
     leases.sweep(now);
-    let answers = leases.serve_waiting(now).unwrap();
+    let answers = leases.serve_waiting(wall(), now);
     assert_eq!(answers.len(), MAX_WAITING - 1);
     assert!(
         answers
@@ -1045,4 +1063,182 @@ fn offers_and_refusals_stay_readable_across_versions() {
     assert!(matches!(no_slot(&offer, 20), Control::Reject(1)));
     offer.explain = true;
     assert!(matches!(no_slot(&offer, 20), Control::NoSlot(1, 20)));
+}
+
+/// A prefill node waits for one row at most. Its new reservation replaces the
+/// old one, and also a grant whose payload never came, so that a restarted node
+/// does not wait for the row it still holds itself.
+#[test]
+fn a_new_reservation_of_a_peer_replaces_what_it_held() {
+    let mut leases = Reservations::new(2, [3; 32], 8, 8, 1 << 20);
+    leases.set_free_rows(1);
+    assert!(ask(&mut leases, 1, "p").is_some());
+    assert!(ask(&mut leases, 2, "q").is_none());
+    assert!(ask(&mut leases, 3, "q").is_none());
+    assert_eq!(leases.take_refused(), [("q".to_owned(), 2)]);
+    assert_eq!(leases.waiting.len(), 1);
+    let now = Instant::now();
+    assert!(leases.serve_waiting(wall(), now).is_empty());
+
+    assert!(ask(&mut leases, 4, "p").is_none());
+    assert_eq!(leases.take_refused(), [("p".to_owned(), 1)]);
+    // The row goes to the one that waited longest.
+    assert_eq!(grants(leases.serve_waiting(wall(), now)), [3]);
+    assert_eq!(leases.waiting.len(), 1);
+
+    // With a row to spare, nothing is taken from anybody.
+    leases.set_free_rows(3);
+    assert_eq!(grants(leases.serve_waiting(wall(), now)), [4]);
+    assert!(ask(&mut leases, 5, "p").is_some());
+    assert_eq!(leases.take_refused(), []);
+}
+
+/// A payload that does not fit yet lets smaller ones pass, keeps its place, and
+/// still ends with the wait bound.
+#[test]
+fn a_waiting_payload_that_does_not_fit_blocks_nobody() {
+    let mut leases = Reservations::new(2, [3; 32], 8, 8, 24);
+    leases.set_free_rows(0);
+    assert!(ask(&mut leases, 1, "p1").is_none());
+    assert!(ask_sized(&mut leases, 2, "p2", 24).is_none());
+    assert!(ask(&mut leases, 3, "p3").is_none());
+    assert!(ask_sized(&mut leases, 4, "p4", 24).is_none());
+    let now = Instant::now();
+    leases.set_free_rows(1);
+    assert_eq!(grants(leases.serve_waiting(wall(), now)), [1]);
+    leases.set_free_rows(8);
+    assert_eq!(grants(leases.serve_waiting(wall(), now)), [3]);
+    let order: Vec<_> = leases.waiting.iter().map(|w| w.offer.attempt).collect();
+    assert_eq!(order, [2, 4]);
+    for _ in 0..=MAX_ROW_WAIT_SWEEPS {
+        leases.sweep(now);
+    }
+    let ended = leases.serve_waiting(wall(), now);
+    assert!(matches!(
+        ended.as_slice(),
+        [(_, Control::Reject(2)), (_, Control::Reject(4))]
+    ));
+}
+
+/// Without a wall clock nothing is granted and nothing is lost, and the waits
+/// still end.
+#[test]
+fn an_unreadable_clock_only_delays_waiting_reservations() {
+    let mut leases = Reservations::new(2, [3; 32], 8, 8, 1 << 20);
+    leases.set_free_rows(0);
+    assert!(ask(&mut leases, 1, "p").is_none());
+    leases.set_free_rows(1);
+    let now = Instant::now();
+    assert!(leases.serve_waiting(None, now).is_empty());
+    assert_eq!(leases.waiting.len(), 1);
+    for _ in 0..=MAX_ROW_WAIT_SWEEPS {
+        leases.sweep(now);
+    }
+    let ended = leases.serve_waiting(None, now);
+    assert!(matches!(ended.as_slice(), [(_, Control::Reject(1))]));
+}
+
+/// The bytes of a payload that is being parsed stay charged after its grant
+/// ended, once.
+#[test]
+fn an_abandoned_parse_keeps_its_bytes_charged() {
+    let mut leases = Reservations::new(2, [3; 32], 8, 8, 16);
+    let Some(Control::Status(ticket, _)) = ask(&mut leases, 1, "p1") else {
+        panic!("no grant");
+    };
+    let (_, meta, data) = prepared();
+    let metadata = serde_json::to_vec(&meta).unwrap();
+    let now = Instant::now();
+    let arrival = leases.begin_import("p1", &metadata, ticket.payload(data), now);
+    let Ok(Arrival::Import(import)) = arrival else {
+        panic!("no import");
+    };
+    leases.parsing(&import);
+    // While the grant lives, its bytes count once.
+    assert!(matches!(
+        ask(&mut leases, 2, "p2"),
+        Some(Control::Status(..))
+    ));
+    leases.control("p1", Control::Cancel(ticket)).unwrap();
+    assert!(matches!(
+        ask(&mut leases, 3, "p3"),
+        Some(Control::Reject(3))
+    ));
+    leases.parsed();
+    assert!(matches!(
+        ask(&mut leases, 3, "p3"),
+        Some(Control::Status(..))
+    ));
+}
+
+/// A payload that comes after the deadline is refused once: by its caller, and
+/// not again by the sweep.
+#[test]
+fn a_late_payload_is_refused_once() {
+    let mut leases = Reservations::new(2, [3; 32], 8, 8, 16);
+    let Some(Control::Status(ticket, _)) = ask(&mut leases, 1, "p") else {
+        panic!("no grant");
+    };
+    let (_, meta, data) = prepared();
+    let metadata = serde_json::to_vec(&meta).unwrap();
+    let late = Instant::now() + Duration::from_secs(70);
+    let arrival = leases.begin_import("p", &metadata, ticket.payload(data), late);
+    assert!(arrival.is_err_and(|e| e.to_string().contains("expired")));
+    leases.expire(late);
+    assert_eq!(leases.take_refused(), []);
+}
+
+/// A second delivery of a frame gets the state of its grant. The loop does not
+/// hash the frame to find out, and so accepts any bytes of the right size.
+#[test]
+fn a_repeated_frame_is_answered_without_hashing_it() {
+    let now = Instant::now();
+    let mut leases = Reservations::new(2, [3; 32], 8, 8, 16);
+    let Some(Control::Status(ticket, _)) = ask(&mut leases, 1, "p") else {
+        panic!("no grant");
+    };
+    let (_, meta, data) = prepared();
+    let metadata = serde_json::to_vec(&meta).unwrap();
+    leases
+        .import("p", &metadata, ticket.payload(data), now, |_, _, _| Ok(()))
+        .unwrap();
+    let mut repeat = |bytes: &'static [u8]| {
+        let bytes = Bytes::from_static(bytes);
+        leases.begin_import("p", &metadata, ticket.payload(bytes), now)
+    };
+    assert!(matches!(
+        repeat(b"ABCDEFGH"),
+        Ok(Arrival::Duplicate(Control::Status(_, Phase::Imported)))
+    ));
+    assert!(repeat(b"short").is_err());
+}
+
+/// A grant for a direct read holds a row like any other, and waits for one.
+#[test]
+fn a_direct_read_waits_for_a_row_and_holds_it() {
+    let mut leases = Reservations::new(2, [3; 32], 8, 8, 1 << 20);
+    leases.policy = Policy::Prefer;
+    leases.set_free_rows(1);
+    let peer = "127.0.0.1:4";
+    let nixl = |leases: &mut Reservations, id: u64, peer: &str| {
+        ask_with(leases, id, peer, |offer| {
+            offer.version = VERSION_NIXL;
+            offer.profile = Some(Profile::Host);
+        })
+    };
+    let Some(Control::Status(first, Phase::Reserved)) = nixl(&mut leases, 1, peer) else {
+        panic!("no grant");
+    };
+    assert!(leases.uses_nixl(first));
+    assert_eq!(leases.spare_rows(), 0);
+    assert!(ask(&mut leases, 2, "p2").is_none());
+    let now = Instant::now();
+    assert!(leases.serve_waiting(wall(), now).is_empty());
+    leases.control(peer, Control::Cancel(first)).unwrap();
+    assert_eq!(grants(leases.serve_waiting(wall(), now)), [2]);
+
+    assert!(nixl(&mut leases, 3, peer).is_none());
+    leases.set_free_rows(2);
+    assert_eq!(grants(leases.serve_waiting(wall(), now)), [3]);
+    assert_eq!(leases.spare_rows(), 0);
 }

@@ -118,7 +118,8 @@ struct Waiting {
 /// 55 s. The bound also limits how long a full decode node holds a prefill node,
 /// which serves one request at a time.
 const MAX_ROW_WAIT_SWEEPS: u32 = 20;
-/// Waiting reservations. A prefill node has at most one.
+/// Waiting reservations. A prefill node has at most one: see
+/// [`Reservations::supersede`].
 const MAX_WAITING: usize = 64;
 
 /// The payload of a grant, handed out to be verified, restored and then
@@ -177,6 +178,9 @@ struct PendingRead {
 pub(super) struct Reservations {
     policy: Policy,
     pending: Option<PendingRead>,
+    /// The payload being hashed and parsed, with its size. The task cannot be
+    /// interrupted, so this outlives the grant.
+    parsing: Option<(Ticket, u64)>,
     epoch: u128,
     model_layout: [u8; 32],
     max_entries: usize,
@@ -210,6 +214,7 @@ impl Reservations {
         Self {
             policy: Policy::Tcp,
             pending: None,
+            parsing: None,
             epoch,
             model_layout,
             max_entries,
@@ -289,26 +294,36 @@ impl Reservations {
     }
 
     /// Answer the waiting reservations that can be answered now, in arrival
-    /// order: with a grant, or with a refusal once the wait is over.
-    pub fn serve_waiting(&mut self, now: Instant) -> anyhow::Result<Vec<(String, Control)>> {
+    /// order: with a grant, or with a refusal once the wait is over. One whose
+    /// payload does not fit yet lets the others pass, and keeps its place.
+    ///
+    /// `wall` is `None` while the wall clock cannot be read. Nothing is granted
+    /// then, and the waits still end.
+    pub fn serve_waiting(&mut self, wall: Option<u64>, now: Instant) -> Vec<(String, Control)> {
+        // `check` expires too, which must not move the queue below.
+        self.expire(now);
         let mut answers = Vec::new();
-        if self.waiting.is_empty() {
-            return Ok(answers);
-        }
-        let wall = wall_ms()?;
-        while let Some(next) = self.waiting.pop_front() {
+        let mut place = 0;
+        while let Some(next) = self.waiting.get(place) {
             let over = next.sweeps > MAX_ROW_WAIT_SWEEPS;
             let row = self.spare_rows() > 0;
-            if !over && !row {
-                self.waiting.push_front(next);
+            if !over && (!row || wall.is_none()) {
                 break;
             }
-            let answer = match self.check(&next.peer, &next.offer, wall, now) {
+            let Some(next) = self.waiting.remove(place) else {
+                break;
+            };
+            let checked = match wall {
+                Some(wall) => self.check(&next.peer, &next.offer, wall, now),
+                None => Err("no wall clock"),
+            };
+            let answer = match checked {
                 _ if !row => no_slot(&next.offer, MAX_ROW_WAIT_SWEEPS),
                 // What another handoff holds may still be freed in time.
                 Err(BUSY) if !over => {
-                    self.waiting.push_front(next);
-                    break;
+                    self.waiting.insert(place, next);
+                    place += 1;
+                    continue;
                 }
                 Ok(Admission::New(until)) => {
                     self.insert(&next.peer, next.offer, next.metadata.into(), until)
@@ -318,7 +333,37 @@ impl Reservations {
             };
             answers.push((next.peer, answer));
         }
-        Ok(answers)
+        answers
+    }
+
+    /// Give up what `peer` still holds or waits for. A prefill node serves one
+    /// request at a time, so its new reservation proves that it has ended the
+    /// earlier one, even if its cancellation never came or it has restarted.
+    fn supersede(&mut self, peer: &str) {
+        let refused = &mut self.refused;
+        self.waiting.retain(|w| {
+            let other = w.peer != peer;
+            if !other {
+                refused.push((w.peer.clone(), w.offer.attempt));
+            }
+            other
+        });
+        for e in self.entries.values_mut() {
+            if e.peer == peer && e.phase == Phase::Reserved {
+                e.enter(Phase::Cancelled);
+                refused.push((e.peer.clone(), e.offer.attempt));
+            }
+        }
+    }
+
+    /// Record that the payload of `import` is being hashed and parsed, which
+    /// keeps its bytes charged until [`Self::parsed`].
+    pub fn parsing(&mut self, import: &Import) {
+        self.parsing = Some((import.ticket, import.data.len() as u64));
+    }
+
+    pub fn parsed(&mut self) {
+        self.parsing = None;
     }
 
     #[cfg(test)]
@@ -403,6 +448,11 @@ impl Reservations {
             slots -= 1;
             read.ticket
         });
+        let parsing = self.parsing.map(|(ticket, size)| {
+            remaining -= size;
+            slots -= 1;
+            ticket
+        });
         for e in self
             .entries
             .values()
@@ -413,6 +463,9 @@ impl Reservations {
             }
             if offer.profile.is_some() && e.offer.profile.is_some() {
                 return Err(BUSY);
+            }
+            if Some(e.ticket) == parsing {
+                continue;
             }
             remaining -= e.offer.payload_bytes;
             slots -= 1;
@@ -518,7 +571,7 @@ pub(super) enum Control {
     Reserve(Offer, String),
     Reject(u128),
     /// A refused reservation: no decode row became free within this many
-    /// seconds. Only a sender that sets [`Offer::explain`] gets it.
+    /// seconds, or, with 0, too many others wait for one already. Only a sender that sets [`Offer::explain`] gets it.
     NoSlot(u128, u32),
     Status(Ticket, Phase),
     /// A part arrived, and with it this many bytes of the payload.
@@ -715,10 +768,14 @@ impl Reservations {
             .values_mut()
             .find(|e| e.peer == peer && Some(e.ticket.nonce) == nonce)
             .context("unreserved payload")?;
-        ensure!(
-            now < e.until && e.phase != Phase::Cancelled,
-            "inactive ticket"
-        );
+        ensure!(e.phase != Phase::Cancelled, "inactive ticket");
+        if now >= e.until {
+            if e.phase == Phase::Reserved {
+                // The caller answers this one, so the sweep must not.
+                e.enter(Phase::Cancelled);
+            }
+            anyhow::bail!("expired ticket");
+        }
         if e.importing {
             return Ok(Arrival::Running);
         }
@@ -738,7 +795,9 @@ impl Reservations {
             digest,
         });
         if e.phase != Phase::Reserved {
-            let same = import.is_some_and(|import| import.verify().is_ok());
+            // A frame is not hashed here, on the role loop: the answer tells the
+            // state of the grant and uses none of these bytes.
+            let same = import.is_some_and(|i| i.digest.is_none() || i.verify().is_ok());
             ensure!(same, "conflicting duplicate");
             return Ok(Arrival::Duplicate(Control::Status(e.ticket, e.phase)));
         }
@@ -858,7 +917,7 @@ pub(super) fn layout(
     Ok(*hash.finalize().as_bytes())
 }
 
-fn wall_ms() -> anyhow::Result<u64> {
+pub(super) fn wall_ms() -> anyhow::Result<u64> {
     Ok(std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis()
@@ -925,6 +984,9 @@ async fn reply(
         }
         match Control::decode(frame)? {
             Control::Reject(a) if a == attempt => anyhow::bail!("handoff refused"),
+            Control::NoSlot(a, 0) if a == attempt => {
+                anyhow::bail!("too many requests wait for a batch slot of the decode node")
+            }
             Control::NoSlot(a, waited) if a == attempt => {
                 anyhow::bail!("the decode node had no free batch slot within {waited} s")
             }
@@ -1181,7 +1243,7 @@ impl Reservations {
             endpoint.layout,
             4096,
             64,
-            CacheIngestLimits::default().max_frame_bytes as u64,
+            endpoint.ceiling,
         );
         leases.policy = endpoint.policy;
         leases.parts_limit = endpoint.ceiling;
@@ -1391,8 +1453,9 @@ impl Reservations {
             Admission::New(until) => until,
             Admission::Known(status) => return Ok(Some(status)),
         };
-        // Arrival order: nobody overtakes a waiting reservation.
+        // Arrival order: a new reservation does not overtake a waiting one.
         if !self.waiting.is_empty() || self.spare_rows() == 0 {
+            self.supersede(peer);
             if self.waiting.len() >= MAX_WAITING {
                 return Ok(Some(no_slot(&offer, 0)));
             }

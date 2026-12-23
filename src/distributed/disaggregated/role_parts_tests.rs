@@ -60,7 +60,7 @@ pub(super) fn request(id: u64) -> native_handoff::Request {
     }
 }
 
-fn split(kv: &[u8], ticket: super::Ticket) -> Vec<TransportMessage> {
+pub(super) fn split(kv: &[u8], ticket: super::Ticket) -> Vec<TransportMessage> {
     let mut outgoing = Outgoing::new(kv.to_vec().into(), Some(part_payload(SMALL_FRAME)));
     std::iter::from_fn(|| outgoing.next(ticket.tag())).collect()
 }

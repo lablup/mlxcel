@@ -868,10 +868,12 @@ of metadata:
 | One transport frame | 256 MiB | The payload goes in ordered 32 MiB parts under the same grant (issue #4304). |
 | One handoff | 16 GiB | The prefill node refuses the prompt before it computes anything, with an error that names both sizes. |
 | All handoffs in flight on one decode node | 16 GiB | The decode node refuses the new handoff. |
-| Transfer time | 55 seconds, whatever the size | The request fails with `the KV transfer timed out after 55 s` and the number of acknowledged bytes. |
+| Transfer time, with the wait for a decode slot | 55 seconds, whatever the size | The request fails with `the KV transfer timed out after 55 s` and the number of acknowledged bytes. |
 | Time without a new part | about 20 seconds | The decode node drops the handoff. |
+| Time without the payload, if it is not sent in parts | up to 58 seconds | The decode node drops the handoff. See "Lost prefill node" below. |
 | Decode slots | `--max-batch-size` | The reservation waits for a slot, before any KV is sent. |
-| Wait for a decode slot | about 20 seconds, 64 reservations | The request fails with `the decode node had no free batch slot within 20 s`. |
+| Wait for a decode slot | about 20 seconds | The request fails with `the decode node had no free batch slot within 20 s`. |
+| Prefill nodes waiting for a slot of one decode node | 64, with one reservation each | The request fails with `too many requests wait for a batch slot of the decode node`. |
 | KV blocks of the decode node | its KV cache budget | The request fails. Unused cached prefixes are evicted first, and no active stream gives up blocks for it. |
 
 The decode node acknowledges each part before the next one is sent, runs a decode
@@ -893,15 +895,29 @@ Plan for these when prompts are long:
   is reading.
 - **Import**: the decode node writes the KV into its pool in steps of about
   32 MiB, with a decode step for its active streams after each (issue #4353). The
-  pause of an active stream therefore depends on the step and not on the prompt.
-  On an M1 Ultra with other work running, the longest pause was typically about
-  0.06 seconds at both 0.3 and 0.8 GiB (0.17 at worst), where the same runs
-  without steps paused for up to 0.5 and 0.7 seconds. A decode node imports one
-  handoff at a time. An import takes all its KV blocks at the start. If an active
-  stream then needs a block and none is left, the import ends with an error.
+  pause of an active stream therefore does not grow with the prompt. On an M1
+  Ultra with other work running, the longest pause was typically about 0.06
+  seconds at both 0.3 and 0.8 GiB (0.17 at worst), where the same runs without
+  steps paused for up to 0.5 and 0.7 seconds. The pause does grow with the storage
+  of the KV pool, which covers `--ctx-size` and the number of slots, because a
+  step can cost a copy of the storage of each layer it writes. For 0.8 GiB on the
+  same machine, storage for 327,680 tokens instead of 16,384 raised the longest
+  pause from about 0.03 to 0.04 seconds and the import from about 0.3 to 0.75
+  seconds.
+- **One import at a time**: a decode node imports one handoff at a time. An
+  import takes all its KV blocks at the start. If an active stream then needs a
+  block and none is left, the import ends with an error.
 - **Full decode batch**: waiting reservations get slots in arrival order. A
   prefill node serves one request at a time, so one that waits holds up the
-  requests behind it. Size `--max-batch-size` for the expected streams.
+  requests behind it. The 55 seconds start before the reservation, so a transfer
+  that waited 20 seconds has 35 left. A slot that frees up after more than 20
+  seconds comes too late, even for a payload whose transfer takes longer than
+  that. Size `--max-batch-size` for the expected streams.
+- **Lost prefill node**: a decode node cannot tell a slow link from a prefill node
+  that died after its reservation, because a payload in one frame (or read
+  directly through NIXL) shows no progress before it is complete. The reservation
+  therefore keeps its slot until it expires. It ends sooner if the same prefill
+  node, for example after a restart, asks for a slot while none is free.
 
 Upgrade prefill and decode nodes together. A decode node without multi-part
 handoffs keeps the one-frame limit, which a newer prefill node learns after it has
