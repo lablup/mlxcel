@@ -82,6 +82,7 @@ pub mod model_provider;
 pub mod model_source;
 pub(crate) mod muse_glimmer_video;
 pub(crate) mod nemotron_parse_worker;
+pub(crate) mod panic_report;
 pub mod prompt_cache;
 mod read_budget;
 pub mod realtime_engine;

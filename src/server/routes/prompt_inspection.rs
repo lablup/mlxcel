@@ -53,6 +53,7 @@ use axum::{
 use crate::server::chat_request::{
     PreparedChatRequest, prepare_chat_request_with_cache_and_video_allowlist,
 };
+use crate::server::panic_report::report_join_error;
 use crate::server::request_options::{
     RequestOptionOverrides, build_server_generate_options_with_live,
 };
@@ -282,8 +283,16 @@ pub(crate) async fn count_prompt_tokens(
         )
     })
     .await
-    .map_err(|err| PromptCountError::Worker(anyhow::anyhow!("prompt count task failed: {err}")))?
+    .map_err(|err| count_task_failure(&err))?
     .map_err(PromptCountError::Worker)
+}
+
+/// The error of a counting task that did not return.
+fn count_task_failure(err: &tokio::task::JoinError) -> PromptCountError {
+    PromptCountError::Worker(anyhow::anyhow!(
+        "prompt count task failed: {}",
+        report_join_error("token count", err)
+    ))
 }
 
 /// POST /apply-template

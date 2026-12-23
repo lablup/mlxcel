@@ -62,6 +62,7 @@ use crate::server::audio_reply::{AudioReply, REPLY_LIMITS, ReplyProducer};
 use crate::server::model_provider::{
     WorkerExitObserver, enqueue_shutdown_command, observe_worker_exit, wait_for_worker_exit,
 };
+use crate::server::panic_report::report_panic;
 
 /// Reported when a request cannot reach the worker thread because it has
 /// already exited (a load that failed late, or a panic mid-request).
@@ -608,10 +609,10 @@ fn worker_loop<E, L>(
 /// MLX stream, returning the call's `Result` or a recovered-panic error.
 ///
 /// `label` names the work ("transcription", "synthesis", ...) for the log and
-/// fallback message; it never carries request input. The happy path forwards
-/// the engine's `Ok`/`Err` unchanged, so non-panicking behavior is identical to
-/// calling the engine directly. On a caught panic the payload string (if any) is
-/// surfaced as [`AudioModelError::Inference`].
+/// the error; it never carries request input. The happy path forwards the
+/// engine's `Ok`/`Err` unchanged, so non-panicking behavior is identical to
+/// calling the engine directly. A caught panic is logged and becomes an
+/// [`AudioModelError::Inference`] without the panic message.
 fn run_guarded<T, F>(
     label: &str,
     stream: Option<&mlxcel_core::UniquePtr<mlxcel_core::MlxThreadLocalStream>>,
@@ -628,27 +629,10 @@ where
     synchronize_thread_local_stream(stream);
     match outcome {
         Ok(result) => result,
-        Err(payload) => {
-            let detail = panic_message(payload.as_ref(), label);
-            // A recovered panic is a real fault worth surfacing; log it without
-            // any request input content.
-            tracing::error!(target: "mlxcel::audio", "audio worker recovered from panic during {label}: {detail}");
-            Err(AudioModelError::Inference(format!(
-                "audio worker recovered from panic: {detail}"
-            )))
-        }
-    }
-}
-
-/// Extract a human-readable message from a caught panic payload, falling back to
-/// a generic per-direction message when the payload is not a string.
-pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send), label: &str) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        (*s).to_string()
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        format!("{label} panicked")
+        Err(payload) => Err(AudioModelError::Inference(report_panic(
+            label,
+            payload.as_ref(),
+        ))),
     }
 }
 
@@ -810,14 +794,7 @@ mod tests {
             .expect_err("panicking request returns an error");
         match err {
             AudioModelError::Inference(message) => {
-                assert_ne!(
-                    message, WORKER_GONE,
-                    "a recovered panic must not be reported as a dead worker"
-                );
-                assert!(
-                    message.contains("panic"),
-                    "recovered-panic error should mention the panic, got: {message}"
-                );
+                assert_eq!(message, "the transcription failed");
             }
             other => panic!("expected an Inference error, got: {other:?}"),
         }
@@ -829,6 +806,17 @@ mod tests {
             .expect("worker still serves after recovering from a panic");
         assert_eq!(out.text, "ok:4");
         assert_eq!(out.language.as_deref(), Some("en"));
+    }
+
+    #[test]
+    fn an_ordinary_error_keeps_its_message() {
+        let result = run_guarded::<(), _>("synthesis", None, || {
+            Err(AudioModelError::Inference("bad shape [3]".to_string()))
+        });
+        match result {
+            Err(AudioModelError::Inference(message)) => assert_eq!(message, "bad shape [3]"),
+            other => panic!("expected Inference, got {:?}", other.err()),
+        }
     }
 
     /// A bounded command queue rejects admission once it is full. The single
