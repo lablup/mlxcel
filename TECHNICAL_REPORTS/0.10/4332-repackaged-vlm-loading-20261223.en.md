@@ -55,7 +55,7 @@ One expectation changed type, not value: `quantization` is compared with `QuantC
 
 ## 5. Caveats and Follow-ups
 
-- **The MLX backend misreads images on Qwen3-VL.** With `qwen3-vl-8b-4bit`, MLX answered wrongly on five of five generated test images, while OpenXLA read both images it was given. This PR does not touch MLX; the problem is tracked separately.
+- **Qwen3-VL 8B misreads the full-size test images on its own, not because of the MLX backend.** With `qwen3-vl-8b-4bit`, MLX answered wrongly on five of five generated test images, while OpenXLA read both images it was given. The original weights in HF transformers fail on the same five full-size images, and MLX reads the text when the image is 352x352, the size OpenXLA reduces these images to. The 30B-A3B behaves the same way: with its original weights, HF starts with the same wrong token as MLX on a failing 800x800 image, while MLX transcribes ordinary text pages correctly (#4334, closed as model behavior).
 - A Qwen vision tower that mixes two bit widths or group sizes is still refused, now naming the tensor.
 - An audio tensor stored in two Phi-4 shards is refused, where the index used to pick one.
 - `llava-1.5-7b-4bit` answers correctly, but its vision tower runs on the host because its center-crop preprocessing is outside the IREE path.

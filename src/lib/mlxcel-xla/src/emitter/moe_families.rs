@@ -30,6 +30,7 @@
 //! | Gemma 4 26B-A4B (`gemma4_text`, `enable_moe_block`) | top-k on scaled-input logits, softmax over the picks, per-expert scale | stacked `experts.switch_glu` GeGLU beside the dense MLP |
 //! | Llama 4 (`llama4_text`) | top-k by raw logit, sigmoid scales the expert input | stacked `experts`, ungated shared expert, a dense/MoE layer schedule |
 
+use mlxcel_model_spec::expert_layout::{SWITCH_MLP_BANK, stacked_bank_stem};
 use mlxcel_model_spec::fused_gate_up::{
     GRANITEMOE_DOWN, GRANITEMOE_GATE_UP, GRANITEMOE_SWITCH_MLP, GraniteMoeBank, granitemoe_bank,
 };
@@ -38,6 +39,7 @@ use mlxcel_model_spec::moe_router::{self, TopKWeights};
 use serde_json::Value;
 
 use super::config::{Config, ExpertAct, MoeConfig, MoeScoring, SharedExpertConfig};
+use super::layer_attn::{AttnKind, LayerAttn, RopeTableId};
 
 /// Where a family's routed bank lives under the layer's MoE prefix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,7 +104,7 @@ impl MoeTensorNames {
     /// asks for them names them itself, as Gemma 4 does.
     pub const SWITCH_MLP: Self = Self {
         router: None,
-        bank: ExpertBank::Stacked("switch_mlp"),
+        bank: ExpertBank::Stacked(SWITCH_MLP_BANK),
         shared: None,
         correction_bias: "gate.e_score_correction_bias",
         shared_layout: SharedExpertLayout::Split,
@@ -318,13 +320,7 @@ pub(super) fn deepseek_sigmoid_moe(v: &Value, family: &'static str) -> Result<Mo
         weight_prefix: "mlp",
         names: MoeTensorNames {
             router: Some("gate"),
-            // mlx-lm stacks GLM-4.5's experts into `switch_mlp`; dots.llm1
-            // conversions keep the stacked bank under `experts`.
-            bank: ExpertBank::Stacked(if family == "dots1" {
-                "experts"
-            } else {
-                "switch_mlp"
-            }),
+            bank: ExpertBank::Stacked(stacked_bank_stem(family)),
             shared: Some("shared_experts"),
             correction_bias: "gate.e_score_correction_bias",
             shared_layout: SharedExpertLayout::Split,
@@ -417,7 +413,7 @@ pub(super) fn deepseek_v2_moe(v: &Value) -> Result<MoeConfig, String> {
         weight_prefix: "mlp",
         names: MoeTensorNames {
             router: Some("gate"),
-            bank: ExpertBank::Stacked("switch_mlp"),
+            bank: ExpertBank::Stacked(SWITCH_MLP_BANK),
             shared: Some("shared_experts"),
             correction_bias: "gate.e_score_correction_bias",
             shared_layout: SharedExpertLayout::Split,
@@ -507,7 +503,7 @@ pub(super) fn ernie4_5_moe(v: &Value, n_layers: usize) -> Result<MoeConfig, Stri
         weight_prefix: "mlp",
         names: MoeTensorNames {
             router: Some("gate"),
-            bank: ExpertBank::Stacked("switch_mlp"),
+            bank: ExpertBank::Stacked(SWITCH_MLP_BANK),
             shared: Some("shared_experts"),
             correction_bias: ERNIE_PUBLISHED_BIAS,
             shared_layout: SharedExpertLayout::Split,
@@ -522,6 +518,18 @@ pub(super) fn ernie4_5_moe(v: &Value, n_layers: usize) -> Result<MoeConfig, Stri
 /// read without its checkpoint assumes ([`adopt_ernie_correction_bias`]).
 const ERNIE_PUBLISHED_BIAS: &str = moe_router::ERNIE_CORRECTION_BIAS_NAMES[1];
 
+/// The router fields GraniteMoE and GraniteMoeHybrid share: `(n_experts,
+/// top_k, intermediate)` from `num_local_experts`, `num_experts_per_tok` and
+/// `intermediate_size`, checked by [`check_counts`]. Both route with the
+/// renormalized softmax top-k.
+pub(super) fn granite_router(f: &Fields) -> Result<(usize, usize, usize), String> {
+    let n_experts = f.usize("num_local_experts")?;
+    let top_k = f.usize("num_experts_per_tok")?;
+    let inter = f.usize("intermediate_size")?;
+    check_counts(f.family, n_experts, top_k, inter)?;
+    Ok((n_experts, top_k, inter))
+}
+
 /// GraniteMoE (`granitemoe`): the top `num_experts_per_tok` router logits,
 /// softmaxed among themselves. That is the softmax over all experts
 /// renormalized over the selected ones, which the softmax router emits with
@@ -534,10 +542,7 @@ pub(super) fn granitemoe(v: &Value) -> Result<MoeConfig, String> {
         v,
         family: "granitemoe",
     };
-    let n_experts = f.usize("num_local_experts")?;
-    let top_k = f.usize("num_experts_per_tok")?;
-    let inter = f.usize("intermediate_size")?;
-    check_counts("granitemoe", n_experts, top_k, inter)?;
+    let (n_experts, top_k, inter) = granite_router(&f)?;
     if inter.checked_mul(2).is_none() {
         return Err(format!(
             "granitemoe intermediate_size {inter} overflows the fused gate/up bank"
@@ -809,16 +814,26 @@ pub(super) fn gemma4_parallel_moe(text_config: &Value) -> Result<Option<MoeConfi
     }))
 }
 
-/// gpt-oss's sliding-window schedule (issue #4198) as the emitter's
-/// `(sliding_window, sliding_pattern)`: the `layer_types` kinds
-/// ([`mlxcel_model_spec::gpt_oss::layer_types`]) must be the released
-/// alternation (even layers sliding, odd layers full), which is the period-2
-/// schedule; an all-full list needs no window. Any other schedule is refused
-/// by name, since the per-layer attention table is not shared yet.
+/// gpt-oss's attention schedule in the emitter's terms.
+pub(super) struct GptOssAttention {
+    pub(super) sliding_window: Option<usize>,
+    pub(super) sliding_pattern: usize,
+    /// One row per layer for a schedule the period-2 pattern cannot express.
+    pub(super) table: Option<Vec<LayerAttn>>,
+}
+
+/// gpt-oss's attention schedule (issue #4198) from its `layer_types` kinds
+/// ([`mlxcel_model_spec::gpt_oss::layer_types`]). The released alternation
+/// (even layers sliding, odd layers full) is the period-2 schedule and an
+/// all-full list needs no window. Any other schedule is stored as a
+/// per-layer attention table whose rows differ only in their kind: every layer
+/// keeps the global `[n_kv, head_dim]` shape and RoPE table.
 pub(super) fn gpt_oss_attention_schedule(
     v: &Value,
     n_layers: usize,
-) -> Result<(Option<usize>, usize), String> {
+    n_kv: usize,
+    head_dim: usize,
+) -> Result<GptOssAttention, String> {
     use mlxcel_model_spec::gpt_oss::{AttentionKind, layer_types};
     let declared: Option<Vec<&str>> = match v.get("layer_types").filter(|x| !x.is_null()) {
         None => None,
@@ -835,27 +850,44 @@ pub(super) fn gpt_oss_attention_schedule(
     };
     let kinds = layer_types(declared.as_deref(), n_layers)?;
     if kinds.iter().all(|&k| k == AttentionKind::Full) {
-        return Ok((None, 2));
+        return Ok(GptOssAttention {
+            sliding_window: None,
+            sliding_pattern: 2,
+            table: None,
+        });
     }
     let alternating = kinds
         .iter()
         .enumerate()
         .all(|(i, &k)| (k == AttentionKind::Full) == (i + 1).is_multiple_of(2));
-    if !alternating {
-        return Err(
-            "gpt_oss layer_types must alternate sliding_attention / full_attention starting \
-             with a sliding layer (or be all full_attention); another schedule needs the \
-             per-layer attention table, which the OpenXLA emitter does not share yet"
-                .to_string(),
-        );
-    }
     let window = Fields {
         v,
         family: "gpt_oss",
     }
     .usize("sliding_window")?;
     mlxcel_core::cache::cache_window("gpt-oss", window, true)?;
-    Ok((Some(window), 2))
+    let row = |kind: AttentionKind| {
+        let sliding = kind == AttentionKind::Sliding;
+        LayerAttn {
+            kind: if sliding {
+                AttnKind::Sliding
+            } else {
+                AttnKind::Full
+            },
+            window: sliding.then_some(window),
+            head_dim,
+            n_kv,
+            k_eq_v: false,
+            rope: Some(RopeTableId::Global),
+            rotary_width: head_dim,
+            kv_source: None,
+        }
+    };
+    Ok(GptOssAttention {
+        sliding_window: Some(window),
+        sliding_pattern: 2,
+        table: (!alternating).then(|| kinds.iter().map(|&kind| row(kind)).collect()),
+    })
 }
 
 /// Llama 4 (`llama4_text`, issue #4201): `Llama4TextMoe`. The router picks

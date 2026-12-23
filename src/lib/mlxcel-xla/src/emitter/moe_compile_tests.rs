@@ -25,9 +25,11 @@
 
 use std::path::Path;
 
+use mlxcel_model_spec::quant::QuantSpec;
+
 use super::{
-    Config, Precision, emit_decode_ragged_with_native, emit_decode_with_native, emit_prefill_with,
-    target_flags_with_rocm_target,
+    Config, ExpertSlot, Precision, emit_decode_ragged_with_native, emit_decode_with_native,
+    emit_prefill_with, target_flags_with_rocm_target,
 };
 use crate::iree_compile_check::{compiler_or_skip, cuda_compiler_or_skip};
 
@@ -99,6 +101,19 @@ fn fixture_config(json: &str, packed: bool) -> Config {
     config
 }
 
+/// `qwen2-moe-packed-tiny` as an mlx-lm GraniteMoE export stores a bank: the
+/// expert `down_proj` at 8 bits beside 4-bit `gate_proj` / `up_proj` (issue
+/// #4298).
+fn mixed_width_config() -> Config {
+    let json = include_str!("../../assets/qwen2-moe-packed-tiny/config.json");
+    let mut config = fixture_config(json, true);
+    let specs = (0..config.n_layers)
+        .map(|layer| ((layer, ExpertSlot::Down), QuantSpec::affine(8, 64)))
+        .collect();
+    config.set_packed_experts(Some(specs));
+    config
+}
+
 /// Compile `mlir` for `device`, returning the head of the compiler's error.
 fn compile(compiler: &Path, device: &str, dir: &Path, tag: &str, mlir: &str) -> Result<(), String> {
     let input = dir.join(format!("{tag}.mlir"));
@@ -129,8 +144,11 @@ fn compile(compiler: &Path, device: &str, dir: &Path, tag: &str, mlir: &str) -> 
 /// `decode_flags_tests::softmax_moe_decode_drops_aggressive_fusion`).
 fn compile_failures(compiler: &Path, device: &str) -> Vec<String> {
     let mut failures = Vec::new();
-    for (name, json, packed) in FIXTURES {
-        let config = fixture_config(json, packed);
+    let configs = FIXTURES
+        .map(|(name, json, packed)| (name, fixture_config(json, packed), packed))
+        .into_iter()
+        .chain([("mixed-width-experts", mixed_width_config(), true)]);
+    for (name, config, packed) in configs {
         assert!(config.has_softmax_moe(), "{name} is a softmax MoE");
         assert_eq!(config.packed_expert_bank(), packed, "{name} bank layout");
         let scratch = tempfile::tempdir().expect("create the scratch directory");

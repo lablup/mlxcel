@@ -229,7 +229,11 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
             first_k_dense,
             layer_mask: Some(layer_mask),
             weight_prefix: "mlp",
-            names: crate::emitter::moe_families::MoeTensorNames::SWITCH_MLP,
+            // The MLX-converted layout names the shared branch in the plural.
+            names: crate::emitter::moe_families::MoeTensorNames {
+                shared: Some("shared_experts"),
+                ..crate::emitter::moe_families::MoeTensorNames::SWITCH_MLP
+            },
             expert_bias: false,
             parallel_dense: false,
         })

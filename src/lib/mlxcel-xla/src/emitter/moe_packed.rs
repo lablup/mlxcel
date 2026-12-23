@@ -27,6 +27,9 @@
 //! and [`Builder::dequant_mxfp4`]. [`PackedFormat`] is the only difference; the
 //! dispatches below do not depend on it.
 //!
+//! Every projection carries its own width and group ([`PackedExpertSpecs`], issue
+//! #4298), so a bank may mix 1, 2, 4 and 8-bit affine projections or layers.
+//!
 //! Two dispatches, chosen per graph kind ([`MoeDispatch`]):
 //!
 //! - **Decode** (single-token, ragged, uniform batched): gather only the `N * top_k`
@@ -44,6 +47,10 @@
 //! `dequantize_block_float`, so the only numeric difference from the f32 bank is
 //! the order the selected experts are summed in.
 
+use std::collections::BTreeMap;
+
+use mlxcel_model_spec::quant::QuantSpec;
+
 use super::builder::{Builder, Val};
 use super::config::MoeConfig;
 use super::model::Consts;
@@ -57,6 +64,35 @@ pub(crate) const PREFILL_CHUNK_ENV: &str = "MLXCEL_XLA_MOE_PREFILL_CHUNK";
 /// weights plus its activations (issue #3585). 512 MiB keeps the Nemotron-3-Nano
 /// 30B prefill near ten experts per chunk at the default context capacity.
 pub(crate) const PREFILL_CHUNK_BYTES: usize = 512 << 20;
+
+/// One expert projection of a MoE layer. A relu2 expert has no gate: its `fc1`
+/// is `Up` and its `fc2` is `Down`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ExpertSlot {
+    /// The routed experts' gate projection.
+    Gate,
+    /// The routed experts' up projection.
+    Up,
+    /// The routed experts' down projection.
+    Down,
+    /// The shared expert's gate projection.
+    SharedGate,
+    /// The shared expert's up projection.
+    SharedUp,
+    /// The shared expert's down projection.
+    SharedDown,
+}
+
+impl ExpertSlot {
+    /// Whether the projection belongs to the shared expert, not the routed bank.
+    pub(crate) fn is_shared(self) -> bool {
+        matches!(self, Self::SharedGate | Self::SharedUp | Self::SharedDown)
+    }
+}
+
+/// The quantization of each packed expert projection, by layer, as the loader
+/// resolved it from the checkpoint's headers (issue #4298).
+pub type PackedExpertSpecs = BTreeMap<(usize, ExpertSlot), QuantSpec>;
 
 /// How the packed parts of a projection encode its weight.
 pub(crate) enum PackedFormat {
@@ -147,7 +183,7 @@ impl PackedProj {
     }
 
     /// The selected experts' `[M, out, in]` f32 weights for `idx` (`[M, 1]` i32).
-    fn gather(&self, b: &mut Builder, idx: &Val) -> Val {
+    pub(crate) fn gather(&self, b: &mut Builder, idx: &Val) -> Val {
         let rows = self.parts.map(|t| b.gather_rows_nd(t, idx));
         self.dequant_rows(b, &rows, idx.ty.shape[0])
     }
@@ -161,7 +197,7 @@ impl PackedProj {
     }
 
     /// Experts `[e0, e1)` of the bank as `[e1 - e0, out, in]` f32 weights.
-    fn slice(&self, b: &mut Builder, e0: usize, e1: usize) -> Val {
+    pub(crate) fn slice(&self, b: &mut Builder, e0: usize, e1: usize) -> Val {
         let rows = self.parts.map(|t| {
             let cols = t.ty.shape[1];
             b.slice(t, &[(e0, e1), (0, cols)])
