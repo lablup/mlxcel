@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-10
 **Author**: mlxcel maintainers
-**Reviewer**: implementation and security review cycle
 **Status**: Completed (21 family tests, the `models::` suite, clippy, fmt and CI green; two published checkpoints run on an M5 Max; no external token-exact reference exists for this family, and Laguna S 2.1 was not downloaded)
 **Languages**: Rust, Markdown
 **Risk Level**: Medium (a new family, plus two edits inside code every other family shares: a per-expert output multiplier in `SwitchLinear`, and a BOS rule that eight tokenize sites now call instead of spelling out)

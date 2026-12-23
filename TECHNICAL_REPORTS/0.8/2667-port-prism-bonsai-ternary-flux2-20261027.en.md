@@ -1,4 +1,4 @@
-# PR #2667: Port Prism Bonsai ternary 2-bit FLUX.2
+# Technical Report: PR #2667 - Port Prism Bonsai ternary 2-bit FLUX.2
 
 **Date**: 2026-10-27
 **Status**: Complete on CUDA (GB10); Metal runs and the Metal megakernel comparison not verifiable on this host
@@ -28,7 +28,7 @@ Bonsai's `model_index.json` names `Flux2KleinPipeline`, but its checkpoint layou
 
 ## 3. Technical Decisions
 
-### 3.1 Treat `quantized_modules` as the source of truth
+### 3.1 Treat `quantized_modules` as authoritative
 
 Upstream treats any linear with a sibling `.scales` tensor as packed and never consults `quantized_modules` or `skip_patterns`. The port uses the list and errors when the list and the file disagree in either direction. On the real checkpoint the 100 modules with `.scales` are exactly the 100 listed, so behavior is the same for valid checkpoints while a corrupted or mismatched export fails at load with the module name.
 

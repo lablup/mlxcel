@@ -1,8 +1,9 @@
-# PR #2297: Correct the RWKV7 no-ID chunked prefill contract
+# Technical Report: PR #2297 - Correct the RWKV7 no-ID chunked prefill contract
 
 **Date**: 2026-10-14
 **Status**: Implemented; CUDA build and focused GPU validation passed
-**Risk**: Medium (prefill policy plus a recurrent output-shape correction)
+**Languages**: Rust
+**Risk Level**: Medium (prefill policy plus a recurrent output-shape correction)
 
 ## Summary
 

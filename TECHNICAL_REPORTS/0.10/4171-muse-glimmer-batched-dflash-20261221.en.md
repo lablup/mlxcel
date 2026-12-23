@@ -1,4 +1,4 @@
-# PR #4171 - Batched DFlash windows for Muse Glimmer
+# Technical Report: PR #4171 - Batched DFlash windows for Muse Glimmer
 
 **Date**: 2026-12-21
 **Status**: Complete (closes #4132, part of epic #4136)

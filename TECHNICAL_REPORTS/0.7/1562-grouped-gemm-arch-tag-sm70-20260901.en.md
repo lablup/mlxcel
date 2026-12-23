@@ -1,10 +1,10 @@
 # Technical Report: PR #1562 - tagging the pre-Ampere grouped GEMM arm Sm70 instead of Sm75
 
 **Date**: 2026-09-01
-
 **Author**: mlxcel maintainers
-
 **Status**: Completed. The branch the issue suspected of being dead turned out to be live on the epic's own MoE checkpoint, the tag on it was wrong, and the retag moves no device code. One acceptance criterion epic #1536 deferred to GB10 is closed here instead, two are left unticked because they need hardware this host does not have, and one pre-existing test failure was surfaced and shown not to be caused by this change.
+**Languages**: Rust, C++
+**Risk Level**: Low
 
 ---
 

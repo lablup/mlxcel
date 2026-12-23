@@ -1,11 +1,8 @@
 # Technical Report: PR #2086 - Profile gfx1151 decode per kernel and rank the #1814 ports
 
 **Date**: 2026-09-30
-
 **Status**: Implemented and measured on the gfx1151 host; head `0d5d6db0` rebased onto origin/main `f9aefa39`, pending merge.
-
 **Languages**: Rust (bench binary flags and phase marks, test gates), Bash (idle-GPU guard, profile driver), Python (trace cut, attribution, report; CI checker), Markdown, CSV/JSON (committed profile data)
-
 **Risk Level**: Low (no inference path changes. The bench binary gains two flags and an opt-in env var whose defaults keep its output unchanged; three test gates widen from Metal-or-CUDA to any GPU backend; the rest is scripts, docs and data)
 
 ## Executive Summary
@@ -93,7 +90,7 @@ Each greedy run was also taken without the profiler under the same guard:
 | granite-4.0-h-tiny | 3197 | 61.35 | 49.86 | 23.0% |
 | Nemotron-3-Nano | 2008 | 51.74 | 43.08 | 20.1% |
 
-rocprofv3 adds host time per dispatch and barely changes kernel durations, so its cost tracks dispatch count. On the hybrids, which are the models whose ranking depends on the host gap, the profiled wall time is 20 to 23% too slow, so profiled absolute times would overstate exactly the quantity under study. Shares of decode GPU time are robust to that, and for the host gap the doc prefers plain wall time per token minus traced GPU time (the third column of 3.2). Each overhead figure is one plain and one profiled run, so the Llama reading says only that the cost there is below noise (the #2056 baseline and `LOCAL_FIXES.md` item 24 read 35.4 to 35.9 tok/s for that model).
+rocprofv3 adds host time per dispatch and barely changes kernel durations, so its cost tracks dispatch count. On the hybrids, which are the models whose ranking depends on the host gap, the profiled wall time is 20 to 23% too slow, so profiled absolute times would overstate exactly the quantity under study. Shares of decode GPU time are unaffected by that, and for the host gap the doc prefers plain wall time per token minus traced GPU time (the third column of 3.2). Each overhead figure is one plain and one profiled run, so the Llama reading says only that the cost there is below noise (the #2056 baseline and `LOCAL_FIXES.md` item 24 read 35.4 to 35.9 tok/s for that model).
 
 ## 4. The Idle-GPU Guard
 

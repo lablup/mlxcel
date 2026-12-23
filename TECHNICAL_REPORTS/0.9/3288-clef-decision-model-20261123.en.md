@@ -1,4 +1,4 @@
-# PR #3288: Add Clef and Clef-Flash (clef) decision models
+# Technical Report: PR #3288 - Add Clef and Clef-Flash (clef) decision models
 
 **Date**: 2026-11-23
 **Status**: PR open (draft, closes #2365; part of #2375). Unit, sequence-fixture and real-checkpoint parity tests pass; CLI and server checked on `models/clef-flash-mlx-8bit`, re-run after the security fixes

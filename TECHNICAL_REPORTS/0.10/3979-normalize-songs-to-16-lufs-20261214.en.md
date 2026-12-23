@@ -1,13 +1,8 @@
-# PR #3979: Normalize finished songs to -16 LUFS
+# Technical Report: PR #3979 - Normalize finished songs to -16 LUFS
 
 **Date**: 2026-12-14
-
-**Reviewer**: -
-
 **Status**: Completed (Closes #3977; nobody has listened to the songs, and no song was made with the code after drafting was merged)
-
 **Languages**: Rust
-
 **Risk Level**: Medium (every finished song changes, and there is no off switch)
 
 ## Executive Summary

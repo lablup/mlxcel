@@ -1,8 +1,7 @@
-# 기술 리포트: PR #1775 - chore(core): fix create_causal_mask roster count and add a drift guard
+# 기술 보고서: PR #1775 - chore(core): fix create_causal_mask roster count and add a drift guard
 
-**날짜**: 2026-09-11
+**작성일**: 2026-09-11
 **작성자**: mlxcel maintainers
-**리뷰어**: 구현 리뷰 사이클(구현 리뷰, 보안·성능 리뷰)
 **상태**: 완료
 **언어**: Rust(문서 주석과 단위 테스트), Markdown
 **위험도**: 낮음(프로덕션 코드 경로 변경 없음; 새 테스트는 `#[cfg(test)]` 전용)

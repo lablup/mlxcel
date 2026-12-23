@@ -1,10 +1,10 @@
 # Technical Report: PR #1556 - Volta sm_70 baseline record and CI gate
 
 **Date**: 2026-08-31
-
 **Author**: mlxcel maintainers
-
 **Status**: Completed. The sm_70 compile gate has passed on this PR but has never run on a GB10 host; GB10 verification is deferred.
+**Languages**: Rust, C++, Shell, YAML
+**Risk Level**: Low
 
 ---
 

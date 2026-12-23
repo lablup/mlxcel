@@ -1,8 +1,9 @@
-# PR #3432: pipelined classic steps keep the decode overlap (issue #3430)
+# Technical Report: PR #3432 - pipelined classic steps keep the decode overlap (issue #3430)
 
 **Date**: 2026-11-25
-
 **Status**: Draft PR open (closes #3430). Validated on an M3 Ultra (512 GB).
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

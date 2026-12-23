@@ -2,6 +2,7 @@
 
 **Date**: 2026-11-15
 **Status**: Completed (DeepSeek V2 default-path peak needs a separate investigation)
+**Languages**: Python
 **Risk Level**: Medium
 
 ## Executive Summary

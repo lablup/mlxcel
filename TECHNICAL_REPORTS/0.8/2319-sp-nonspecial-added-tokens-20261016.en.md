@@ -1,8 +1,9 @@
-# PR #2319: Encode non-special added tokens on the SentencePiece path
+# Technical Report: PR #2319 - Encode non-special added tokens on the SentencePiece path
 
 **Date**: 2026-10-16
 **Status**: Implemented and verified on CUDA (GB10) with real IQuest checkpoints before merge; ERNIE-4.5-VL is tokenizer-only and the Baichuan-M1 greedy diff is not usable (see "Not verified")
-**Risk**: Medium (changes token ids for any SentencePiece-path prompt that contains a non-special added token; prompts without one are unchanged)
+**Languages**: Rust, C++
+**Risk Level**: Medium (changes token ids for any SentencePiece-path prompt that contains a non-special added token; prompts without one are unchanged)
 
 ## Summary
 

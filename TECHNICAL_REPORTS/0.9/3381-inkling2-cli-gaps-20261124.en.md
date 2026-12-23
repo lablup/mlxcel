@@ -1,7 +1,9 @@
-# PR #3381: Inkling 2 CLI gaps (reasoning effort, banner count, 4-bit trace)
+# Technical Report: PR #3381 - Inkling 2 CLI gaps (reasoning effort, banner count, 4-bit trace)
 
 **Date**: 2026-11-24
 **Status**: Draft PR open (closes #3378). Narrow suites pass; validated on an M3 Ultra (512 GB) on both Inkling 2 Mini checkpoints
+**Languages**: Rust, Python
+**Risk Level**: Low
 
 ## Executive Summary
 

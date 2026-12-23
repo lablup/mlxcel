@@ -1,13 +1,9 @@
 # Technical Report: PR #1398 - Apply Qwen3 RoPE Scaling End to End
 
 **Date**: 2026-08-24
-
 **Author**: Jeongkyu Shin
-
 **Status**: Completed
-
 **Languages**: Rust, C++, CUDA, Markdown
-
 **Risk Level**: Medium
 
 ## Executive Summary

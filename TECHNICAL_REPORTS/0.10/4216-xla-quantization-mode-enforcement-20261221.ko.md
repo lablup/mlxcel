@@ -1,4 +1,4 @@
-# PR #4216 - OpenXLA에서 양자화 모드를 읽고 강제
+# 기술 보고서: PR #4216 - OpenXLA에서 양자화 모드를 읽고 강제
 
 **작성일**: 2026-12-21
 **상태**: 완료, 머지 전 보고서 기록 (closes #4193, epic #4202의 일부)
@@ -7,15 +7,15 @@
 
 ## 요약
 
-OpenXLA 로더는 모든 양자화 체크포인트를 MLX affine 4비트 또는 8비트로 취급했습니다. `QuantConfig`에는 `bits`와 `group_size`만 있어서, `olmoe-1b-7b-0924-nvfp4-gs`(`mode: nvfp4`)가 오류 없이 로드되고 affine 공식으로 디코딩되어 잘못된 가중치가 됐습니다. `dots.llm1.inst-mixed-4-6bit` 같은 mixed-bit 변환본은 6비트 모듈을 표현할 방법이 없었고, ModelOpt / fp8 체크포인트는 양자화 방식을 밝히지 않은 채 가중치 dtype에서 늦게 실패했습니다.
+OpenXLA 로더는 모든 양자화 체크포인트를 MLX affine 4비트 또는 8비트로 취급했다. `QuantConfig`에는 `bits`와 `group_size`만 있어 `olmoe-1b-7b-0924-nvfp4-gs`(`mode: nvfp4`)가 오류 없이 로드되고 affine 공식으로 디코딩되어 잘못된 가중치가 되었다. `dots.llm1.inst-mixed-4-6bit` 같은 mixed-bit 변환본은 6비트 모듈을 표현할 방법이 없었고, ModelOpt / fp8 체크포인트는 양자화 방식을 밝히지 않은 채 가중치 dtype에서 늦게 실패했다.
 
-이 PR은 양자화 기술자(descriptor)를 백엔드 중립 crate `mlxcel-model-spec`으로 옮기고(`QuantSpec`, `QuantPlan`), OpenXLA가 가중치를 로드하기 전에 safetensors 헤더로 모든 packed 텐서를 이 기술자에 대해 해석하게 하며, mxfp4와 nvfp4, 그리고 2, 3, 4, 5, 6, 8비트 affine의 로드 시 역양자화를 추가합니다. 지원하지 않는 방식(`quant_method`, `mxfp8`, 알 수 없는 mode)은 약 1초 안에 이름을 밝혀 거부합니다. 그래프 내 packed 경로는 최상위 affine이면서 word 정렬 폭인 경우로 제한되고, 나머지는 모두 로드 시 역양자화 경로를 탑니다.
+이 PR은 양자화 기술자(descriptor)를 백엔드 중립 crate `mlxcel-model-spec`으로 옮기고(`QuantSpec`, `QuantPlan`), OpenXLA가 가중치를 로드하기 전에 safetensors 헤더로 모든 packed 텐서를 이 기술자에 대해 해석하게 하며, mxfp4와 nvfp4, 그리고 2, 3, 4, 5, 6, 8비트 affine의 로드 시 역양자화를 추가한다. 지원하지 않는 방식(`quant_method`, `mxfp8`, 알 수 없는 mode)은 약 1초 안에 이름을 밝혀 거부한다. 그래프 내 packed 경로는 최상위 affine이면서 word 정렬 폭인 경우로 제한되고, 나머지는 모두 로드 시 역양자화 경로를 탄다.
 
 ## 1. 문제 정의
 
 ### 1.1 배경
 
-mlx-lm은 `config.json`에 `quantization` 블록을 씁니다. 최상위 `{bits, group_size, mode}`와 이와 다른 모듈마다 하나씩 override 항목(객체, 또는 부동소수점으로 남긴 모듈은 `false`)이 들어갑니다. Hugging Face 체크포인트는 대신 `quantization_config.quant_method`(ModelOpt, fp8, GPTQ)를 가집니다. MLX 백엔드는 이미 모두 처리했습니다: `mode`가 없으면 affine, 모듈별 bits는 텐서 shape로 풀고, block-float 레이아웃은 `uint8` scale plane에서 읽습니다. 나중에 추가된 OpenXLA 백엔드는 이 중 어느 것도 구현하지 않았습니다.
+mlx-lm은 `config.json`에 `quantization` 블록을 쓴다. 최상위 `{bits, group_size, mode}`와 이와 다른 모듈마다 하나씩 override 항목(객체, 또는 부동소수점으로 남긴 모듈은 `false`)이 들어간다. Hugging Face 체크포인트는 대신 `quantization_config.quant_method`(ModelOpt, fp8, GPTQ)를 가진다. MLX 백엔드는 이미 모두 처리했다. `mode`가 없으면 affine, 모듈별 bits는 텐서 shape로 풀고, block-float 레이아웃은 `uint8` scale plane에서 읽는다. 나중에 추가된 OpenXLA 백엔드는 이 중 어느 것도 구현하지 않았다.
 
 ### 1.2 기존 문제점
 
@@ -36,13 +36,13 @@ mlx-lm은 `config.json`에 `quantization` 블록을 씁니다. 최상위 `{bits,
 
 ### 2.1 보안 관점
 
-새 헤더 스캔(`recurrent_checkpoint::header_tensors` 위의 `quant_plan::checkpoint_header`)은 모든 shard를 매핑하고 역직렬화하는 대신 safetensors 헤더만 읽으며, 크기 상한과 오프셋 검사가 있습니다. `QuantPlan::for_tensor`는 shape를 `try_from`으로 `i32`로 바꾸고 MLX packing 불변식 `words * 32 == bits * groups * group_size`를 checked 연산으로 검사하며, block-float 디코더는 인덱싱 전에 `checked_mul`로 버퍼 길이를 확인합니다. 잘못된 체크포인트는 panic이나 범위 밖 읽기 대신 텐서 이름과 함께 실패합니다. 발견된 문제 없음.
+새 헤더 스캔(`recurrent_checkpoint::header_tensors` 위의 `quant_plan::checkpoint_header`)은 모든 shard를 매핑하고 역직렬화하는 대신 safetensors 헤더만 읽으며, 크기 상한과 오프셋 검사가 있다. `QuantPlan::for_tensor`는 shape를 `try_from`으로 `i32`로 바꾸고 MLX packing 불변식 `words * 32 == bits * groups * group_size`를 checked 연산으로 검사하며, block-float 디코더는 인덱싱 전에 `checked_mul`로 버퍼 길이를 확인한다. 잘못된 체크포인트는 panic이나 범위 밖 읽기 대신 텐서 이름과 함께 실패한다. 발견된 문제 없음.
 
 ### 2.2 성능 관점
 
 - 거부까지 걸리는 시간(프로세스 전체): `gemma-4-31b-it-nvfp4` 1.39초, `qwen3-30b-a3b-nvfp4` 0.92초, `qwen3.8-27b-fp8` 0.83초 (최종 head 재실행: 1.23초, 0.87초, 0.81초).
-- block-float와 홀수 폭 affine 모델은 로드 시 역양자화 경로를 타므로 가중치가 packed가 아니라 f32/f16으로 상주합니다. 네이티브 packed 커널 대비 메모리와 로드 시간이 더 들며, 이는 범위 밖입니다.
-- 이전에 packed였던 affine 4/8비트 모델은 그대로 packed이고, 게이트는 헤더 검사만 추가합니다. 이 PR에서 처리량 측정은 하지 않았습니다.
+- block-float와 홀수 폭 affine 모델은 로드 시 역양자화 경로를 타므로 가중치가 packed가 아니라 f32/f16으로 상주한다. 네이티브 packed 커널 대비 메모리와 로드 시간이 더 들며, 이는 범위 밖이다.
+- 이전에 packed였던 affine 4/8비트 모델은 그대로 packed이고, 게이트는 헤더 검사만 추가한다. 이 PR에서 처리량 측정은 하지 않았다.
 
 ### 2.3 호환성/의존성 관점
 
@@ -60,7 +60,7 @@ mlx-lm은 `config.json`에 `quantization` 블록을 씁니다. 최상위 `{bits,
 
 ### 3.1 기술자를 공용 spec crate에 둠
 
-**컨텍스트:** OpenXLA에 MLX와 같은 규칙이 필요했는데, 그 규칙은 `MlxArray` 기준으로 작성돼 있었습니다.
+**컨텍스트:** OpenXLA에 MLX와 같은 규칙이 필요했는데, 그 규칙은 `MlxArray` 기준으로 작성돼 있었다.
 
 | 대안 | 장점 | 단점 |
 |------|------|------|
@@ -68,30 +68,30 @@ mlx-lm은 `config.json`에 `quantization` 블록을 씁니다. 최상위 `{bits,
 | B: `mlxcel-xla`가 `mlxcel-core`에 의존 | 그대로 재사용 | XLA 빌드에 MLX를 끌어들임 |
 | **선택: shape/dtype만 쓰는 형태를 `mlxcel-model-spec`으로 이동** | 단일 출처, MLX 의존 없음, MLX는 래퍼로 계속 호출 | MLX 코드 경로를 건드리므로 MLX 테스트가 계속 통과해야 함 |
 
-**선택 이유:** 규칙에 필요한 것은 shape, dtype, config JSON뿐이라 #4209에서 추가된 백엔드 중립 crate에 맞습니다. MLX도 같은 함수를 호출하므로 MLX 결과는 바뀌지 않습니다.
+**선택 이유:** 규칙에 필요한 것은 shape, dtype, config JSON뿐이라 #4209에서 추가된 백엔드 중립 crate에 맞다. MLX도 같은 함수를 호출하므로 MLX 결과는 바뀌지 않는다.
 
 ### 3.2 config만이 아니라 헤더로 텐서별 해석
 
-**컨텍스트:** mlx-lm override는 불완전할 수 있고(`mode` 없는 override는 affine, 선언된 bits가 저장된 shape와 다를 수 있음), MLX 자체도 mode를 scale plane에서 고릅니다.
+**컨텍스트:** mlx-lm override는 불완전할 수 있고(`mode` 없는 override는 affine, 선언된 bits가 저장된 shape와 다를 수 있음), MLX 자체도 mode를 scale plane에서 고른다.
 
-**결정:** `QuantPlan::for_tensor(name, weight_shape, scales_shape, scales_dtype, has_biases)`는 biases 없는 `uint8` scale plane을 block-float로 보고 word 대 group 비율로 mode를 읽으며, affine bits는 shape로 풀고, `global_scale`은 nvfp4에만 허용하고, 불일치가 있으면 텐서 이름과 함께 오류를 냅니다.
+**결정:** `QuantPlan::for_tensor(name, weight_shape, scales_shape, scales_dtype, has_biases)`는 biases 없는 `uint8` scale plane을 block-float로 보고 word 대 group 비율로 mode를 읽으며, affine bits는 shape로 풀고, `global_scale`은 nvfp4에만 허용하고, 불일치가 있으면 텐서 이름과 함께 오류를 낸다.
 
-**트레이드오프:** 로드마다 헤더 스캔 한 번. 헤더만 읽고 packed 경로 검사와 `validate_checkpoint_quantization`이 공유하므로 한 번만 비용을 냅니다.
+**트레이드오프:** 로드마다 헤더 스캔 한 번. 헤더만 읽고 packed 경로 검사와 `validate_checkpoint_quantization`이 공유하므로 한 번만 비용을 낸다.
 
 ### 3.3 로드 시 역양자화, packed 경로는 게이트
 
-**컨텍스트:** 그래프 내 `Builder::dequant_affine`은 각 u32를 `32 / bits` 레인으로 나누고 affine만 구현합니다.
+**컨텍스트:** 그래프 내 `Builder::dequant_affine`은 각 u32를 `32 / bits` 레인으로 나누고 affine만 구현한다.
 
 | 대안 | 장점 | 단점 |
 |------|------|------|
 | A: 그래프 내 네이티브 packed nvfp4 / mxfp4 커널 | 메모리와 속도 | 큰 커널 작업. 정확성에는 불필요 |
 | **선택: block-float와 3/5/6비트 affine은 로드 시 역양자화, packed는 최상위 affine 2/4/8비트이고 모든 packed 텐서가 최상위 spec과 같을 때만 유지** | 나열된 모든 체크포인트가 지금 정확함 | 해당 모델은 unpacked로 상주 |
 
-`packed_parts_match_top_level`은 packed로 유지될 텐서의 spec이 다르면(4비트 변환본 속 6비트 override, mxfp4 expert bank) 오류를 반환합니다. `packed_scale_dtype`이 그 오류를 전파하고, 호출부는 이미 오류 시 로드 시 역양자화 경로로 fallback하므로 새 fallback 분기가 필요 없었습니다.
+`packed_parts_match_top_level`은 packed로 유지될 텐서의 spec이 다르면(4비트 변환본 속 6비트 override, mxfp4 expert bank) 오류를 반환한다. `packed_scale_dtype`이 그 오류를 전파하고, 호출부는 이미 오류 시 로드 시 역양자화 경로로 fallback하므로 새 fallback 분기가 필요 없었다.
 
 ### 3.4 이름을 밝혀 일찍 거부
 
-`Config::from_json_str`이 어떤 family reader보다 먼저 `parse_quantization`을 호출하므로, `quant_method`, `mxfp8`, 알 수 없는 mode는 그 이름과 MLX 백엔드 안내를 담은 메시지로 실패합니다. `mxfp8`은 아직 로드 시 디코더가 없어서 거부합니다.
+`Config::from_json_str`이 어떤 family reader보다 먼저 `parse_quantization`을 호출하므로, `quant_method`, `mxfp8`, 알 수 없는 mode는 그 이름과 MLX 백엔드 안내를 담은 메시지로 실패한다. `mxfp8`은 아직 로드 시 디코더가 없어서 거부한다.
 
 ## 4. 구현 상세
 
@@ -114,9 +114,9 @@ config.json -> QuantPlan::from_config (mlxcel-model-spec)
 
 ### 4.2 주요 코드 변경
 
-**파일: `src/lib/mlxcel-model-spec/src/quant/plan.rs`** (신규). `QuantPlan::from_config`는 `quantization`을 `text_config`, 다음 root 순으로 읽고, 없으면 `quantization_config`로 대체하며, 최상위 spec 없이 `quant_method`만 있으면 그것을 기록해 모든 packed 텐서를 이름과 함께 거부하게 합니다. `for_tensor`는 3.2의 규칙을 적용합니다.
+**파일: `src/lib/mlxcel-model-spec/src/quant/plan.rs`** (신규). `QuantPlan::from_config`는 `quantization`을 `text_config`, 다음 root 순으로 읽고, 없으면 `quantization_config`로 대체하며, 최상위 spec 없이 `quant_method`만 있으면 그것을 기록해 모든 packed 텐서를 이름과 함께 거부하게 한다. `for_tensor`는 3.2의 규칙을 적용한다.
 
-**파일: `src/lib/mlxcel-xla/src/weights.rs`.** 3, 5, 6비트 값은 u32 word 경계를 넘나들며, MLX는 행마다 하나의 little-endian bit stream으로 pack합니다. 디코더는 `i * bits` 위치에서 2바이트 창을 읽습니다:
+**파일: `src/lib/mlxcel-xla/src/weights.rs`.** 3, 5, 6비트 값은 u32 word 경계를 넘나들며, MLX는 행마다 하나의 little-endian bit stream으로 pack한다. 디코더는 `i * bits` 위치에서 2바이트 창을 읽는다:
 
 ```rust
 let bit = i * bits;
@@ -128,23 +128,23 @@ if byte + 1 < row.len() {
 let q = ((window >> (bit % 8)) & mask) as f32;
 ```
 
-`bit % 8 + bits <= 7 + 6 = 13`이므로 2바이트면 충분합니다.
+`bit % 8 + bits <= 7 + 6 = 13`이므로 2바이트면 충분하다.
 
-**파일: `src/lib/mlxcel-xla/src/weights_block_float.rs`** (신규). E2M1 nibble을 16항목 LUT로 풀고 group scale(mxfp4 group 32는 E8M0, nvfp4 group 16은 E4M3)을 곱합니다. nvfp4는 MLX와 같이 scale에 `global_scale / (448 * 6)`을 곱하고, stacked expert bank는 expert마다 자기 global scale을 적용합니다.
+**파일: `src/lib/mlxcel-xla/src/weights_block_float.rs`** (신규). E2M1 nibble을 16항목 LUT로 풀고 group scale(mxfp4 group 32는 E8M0, nvfp4 group 16은 E4M3)을 곱한다. nvfp4는 MLX와 같이 scale에 `global_scale / (448 * 6)`을 곱하고, stacked expert bank는 expert마다 자기 global scale을 적용한다.
 
-**파일: `src/lib/mlxcel-xla/src/emitter/config.rs`.** `supports_packed_quant`, `supports_packed_experts`, `native_qmv_supported`가 이제 `QuantConfig::is_affine`을 요구합니다.
+**파일: `src/lib/mlxcel-xla/src/emitter/config.rs`.** `supports_packed_quant`, `supports_packed_experts`, `native_qmv_supported`가 이제 `QuantConfig::is_affine`을 요구한다.
 
-**파일: `spike/openxla/oracle_continuation.py`.** `scripts/xla/validate_arch.sh`가 쓰는 HF oracle이 같은 텐서별 규칙을 따르고 `switch_mlp` bank를 expert별 HF 텐서로 풀어, block-float 체크포인트에서도 게이트가 올바른 기준과 비교합니다.
+**파일: `spike/openxla/oracle_continuation.py`.** `scripts/xla/validate_arch.sh`가 쓰는 HF oracle이 같은 텐서별 규칙을 따르고 `switch_mlp` bank를 expert별 HF 텐서로 풀어, block-float 체크포인트에서도 게이트가 올바른 기준과 비교한다.
 
 ## 5. 학습 포인트
 
 ### 5.1 MLX block-float 레이아웃은 scale plane으로 식별
 
-MLX는 block-float 텐서에 대해 선언된 mode를 믿지 않습니다. `.biases` 없는 `uint8` scale plane이면 block-float이고, packed u32 word 수와 scale group 수의 비율이 레이아웃을 정합니다: 4비트 group 16(nvfp4)은 group당 2 word, group 32(mxfp4)는 4 word, 8비트 group 32(mxfp8)는 8 word. config 대신 plane을 읽기 때문에 gpt-oss-20b-mxfp4가 한 체크포인트 안에서 mxfp4 expert와 affine override를 섞을 수 있습니다.
+MLX는 block-float 텐서에 대해 선언된 mode를 믿지 않는다. `.biases` 없는 `uint8` scale plane이면 block-float이고, packed u32 word 수와 scale group 수의 비율이 레이아웃을 정한다: 4비트 group 16(nvfp4)은 group당 2 word, group 32(mxfp4)는 4 word, 8비트 group 32(mxfp8)는 8 word. config 대신 plane을 읽기 때문에 gpt-oss-20b-mxfp4가 한 체크포인트 안에서 mxfp4 expert와 affine override를 섞을 수 있다.
 
 ### 5.2 홀수 affine 폭은 레인이 아니라 bit stream
 
-32를 나누는 폭에서는 각 u32에 `32 / bits`개 레인이 들어갑니다. 3, 5, 6비트에서는 MLX가 한 행을 연속된 little-endian bit stream으로 pack하므로 값 32개가 정확히 `bits`개 word를 채웁니다. 레인 단위로 unpack하는 그래프 내 코드는 이 폭에서 틀리며, 그래서 `check_packed_width`가 이 폭을 packed 경로에서 제외합니다.
+32를 나누는 폭에서는 각 u32에 `32 / bits`개 레인이 들어간다. 3, 5, 6비트에서는 MLX가 한 행을 연속된 little-endian bit stream으로 pack하므로 값 32개가 정확히 `bits`개 word를 채운다. 레인 단위로 unpack하는 그래프 내 코드는 이 폭에서 틀리며, 그래서 `check_packed_width`가 이 폭을 packed 경로에서 제외한다.
 
 ## 6. 추가 학습 리소스
 

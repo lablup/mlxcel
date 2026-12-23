@@ -1,4 +1,9 @@
-# PR #3636 · OpenXLA Clippy 검사 범위 확대
+# 기술 보고서: PR #3636 - · OpenXLA Clippy 검사 범위 확대
+
+**작성일**: 2026-12-01
+**상태**: 완료
+**언어**: Rust
+**위험도**: 낮음
 
 2026-12-01 · [이슈 #3394](https://github.com/lablup/mlxcel/issues/3394) · [풀 리퀘스트 #3636](https://github.com/lablup/mlxcel/pull/3636)
 

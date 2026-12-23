@@ -1,11 +1,8 @@
 # 기술 보고서: PR #3681 - Nemotron 3.5 Super VL (nemotron_h_omni)
 
 **작성일**: 2026-12-02
-
 **상태**: Open, 머지 전. Nemotron 3.5 Super VL과 Nemotron 3 Nano Omni를 모두 실제 4-bit 체크포인트로 실행했고, 변경 arm과 되돌린 arm의 수치를 트레이스로 비교했다. NVFP4 팩, `mlx_vlm.generate` 교차 검증, `OpenXLA feature compile` 잡은 검증되지 않았다(8절 참고).
-
 **언어**: Rust (모델 지원 문서 포함)
-
 **위험도**: Medium. Super VL에 대해서는 추가적인 변경이지만, float32 리사이즈와 float32 position-embedding 리샘플이 Nano Omni 수치도 움직이며, 패리티 주장은 `mlx_vlm`이 아니라 이전 Rust arm과 비교한 결과다.
 
 ---
@@ -275,7 +272,7 @@ mlxcel_core::astype(&broadcast, pos_dtype)
 ### 5.2 Config와 텐서 존재 여부로 구동되는 선택적 레이어
 
 **개념:**
-체크포인트는 config에 선택적 모듈을 설명하면서도 일관되지 않을 수 있다. 견고한 패턴은 config로 기대 여부를 정하고, 기대되면 텐서를 요구하며, 없으면 텐서 이름을 담아 실패하는 것이다.
+체크포인트는 config에 선택적 모듈을 설명하면서도 일관되지 않을 수 있다. 안전한 설계는 config로 기대 여부를 정하고, 기대되면 텐서를 요구하며, 없으면 텐서 이름을 담아 실패하는 것이다.
 
 **이 PR에서의 적용:**
 `vision_final_layernorm_enabled`가 config의 답을 반환한다. 로더는 이어서 `load_vision_final_layernorm`을 호출하고, 그 에러는 `vision_final_layernorm.weight`를 지목한다. 누락된 텐서가 레이어를 건너뛰는 모델을 조용히 만들 수 없다.

@@ -1,4 +1,4 @@
-# PR #4112 - Refuse MLA quantized planes that MLX cannot run
+# Technical Report: PR #4112 - Refuse MLA quantized planes that MLX cannot run
 
 **Date**: 2026-12-18
 **Status**: Complete (closes #4110; no real MLA checkpoint was loaded)

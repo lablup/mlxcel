@@ -1,4 +1,4 @@
-# PR #3778: qwen4_exp 타깃에서 Qwen4-35B-A3B DFlash2 drafter 서빙
+# 기술 보고서: PR #3778 - qwen4_exp 타깃에서 Qwen4-35B-A3B DFlash2 drafter 서빙
 
 **작성일**: 2026-12-04
 **상태**: 오픈 드래프트 (#3771 종료 대상. 리뷰 지적 사항은 수정했고, 수락 기준 하나는 미충족으로 보고함)

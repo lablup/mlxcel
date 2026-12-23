@@ -1,7 +1,9 @@
-# PR #3397: 실제 체크포인트로 검증한 Inkling 2 Small
+# 기술 보고서: PR #3397 - 실제 체크포인트로 검증한 Inkling 2 Small
 
-**날짜**: 2026-11-24
+**작성일**: 2026-11-24
 **상태**: Draft PR 열림 (#3373 종료). 좁은 범위 테스트 통과. M3 Ultra (512 GB)에서 `models/inkling-2-small`을 mlx-vlm 466069f5와 비교 검증
+**언어**: Rust, Python
+**위험도**: 낮음
 
 ## 요약
 

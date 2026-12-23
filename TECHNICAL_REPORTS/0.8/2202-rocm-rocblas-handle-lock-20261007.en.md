@@ -1,11 +1,8 @@
 # Technical Report: PR #2202 - Initialize the ROCm Device's rocBLAS Handle Once, Under a Lock
 
 **Date**: 2026-10-07
-
 **Status**: Implemented and verified on the gfx1151 host (ROCm/HIP); code head `e337e6bf` on origin/main `33f60aa9`, PR open, pending merge. Closes #2198 (part of #1801).
-
 **Languages**: C++ and HIP (ROCm overlay `device.h`, `device.cpp`, `matmul.cpp`, `gemms/rocblas_gemm.cpp`, `quantized/qmm.hip`), Rust (new `tests/rocm_rocblas_handle_concurrency.rs`), Markdown (`patches-rocm/LOCAL_FIXES.md`)
-
 **Risk Level**: Low to medium. The change does not alter any kernel, GEMM argument or result. It adds a per-device mutex that every rocBLAS call now holds from the stream bind through the GEMM enqueue, so host-side enqueue of rocBLAS GEMMs is serialized across threads. That cost was not measured. Metal and CUDA code paths are untouched.
 
 ## Executive Summary

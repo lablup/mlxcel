@@ -1,11 +1,8 @@
 # Technical Report: PR #2209 - SSM BF16 timestep regression
 
 **Date**: 2026-10-12
-
 **Status**: Local CUDA runtime and Clippy verification completed
-
 **Languages**: Rust
-
 **Risk Level**: Low
 
 ## Executive Summary

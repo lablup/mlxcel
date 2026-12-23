@@ -1,11 +1,8 @@
 # 기술 보고서: PR #2078 - mlxcelverse ROCm 동기화, drift 검사, fork PR 패키지
 
-**날짜**: 2026-09-30
-
+**작성일**: 2026-09-30
 **상태**: gfx1151 호스트에서 구현 및 검증 완료 (`origin/main` `c5a71cfa` 위의 `update/issue-1813-mlxcelverse-sync` 브랜치, `53c8f122`). 머지 대기 중.
-
 **언어**: Python, Bash (도구), Make, Markdown, git 패치. HIP 파일 하나에 주석만 바뀐 변경
-
 **위험도**: 빌드에는 낮음 (컴파일되는 코드의 기능 변경 없음. overlay 변경은 `rope.hip`의 주석 되돌리기뿐). 절차 측면에서는 중간: `make verify`와 `make verify-rocm`에 새 게이트가 추가되어, ROCm retarget을 빠뜨린 pin bump는 어느 호스트에서든 실패한다.
 
 ## 요약

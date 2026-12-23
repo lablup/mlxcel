@@ -1,7 +1,8 @@
-# Technical Report: PR #2685 — recurrent-family batched decode
+# Technical Report: PR #2685 - recurrent-family batched decode
 
 **Date**: 2026-10-27
 **Status**: Implementation, measurements and integrated validation complete
+**Languages**: Python
 **Risk Level**: Medium
 
 ## Executive Summary

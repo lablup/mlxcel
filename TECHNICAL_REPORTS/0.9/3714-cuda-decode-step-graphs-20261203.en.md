@@ -1,9 +1,9 @@
-# PR #3714: CUDA decode steps captured and replayed as bucketed graphs
+# Technical Report: PR #3714 - CUDA decode steps captured and replayed as bucketed graphs
 
 **Date**: 2026-12-03
 **Status**: Open draft (closes #3668, part of epic #3671)
-**Language**: Rust, C++ (a CUDA encoder overlay change, a new step-graph bridge module, step-input staging changes)
-**Risk**: Medium to high. On CUDA an eligible greedy decode step can now be answered by launching a graph captured from an earlier step instead of evaluating it, so a wrong key would return tokens computed on another step's buffers. The PR also turns `MLXCEL_PAGED_SLIDING` back on by default on CUDA, which moves Gemma 3 and Gemma 4 onto the paged pool and, for a checkpoint that declares FP8 KV, onto an FP8 pool. Kill switches: `MLXCEL_DECODE_GRAPHS=0` and `MLXCEL_PAGED_SLIDING=0`. Metal, ROCm and CPU cannot turn decode graphs on.
+**Languages**: Rust, C++ (a CUDA encoder overlay change, a new step-graph bridge module, step-input staging changes)
+**Risk Level**: Medium to high. On CUDA an eligible greedy decode step can now be answered by launching a graph captured from an earlier step instead of evaluating it, so a wrong key would return tokens computed on another step's buffers. The PR also turns `MLXCEL_PAGED_SLIDING` back on by default on CUDA, which moves Gemma 3 and Gemma 4 onto the paged pool and, for a checkpoint that declares FP8 KV, onto an FP8 pool. Kill switches: `MLXCEL_DECODE_GRAPHS=0` and `MLXCEL_PAGED_SLIDING=0`. Metal, ROCm and CPU cannot turn decode graphs on.
 
 ## Summary
 

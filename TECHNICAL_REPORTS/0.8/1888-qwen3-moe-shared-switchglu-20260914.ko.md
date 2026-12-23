@@ -1,4 +1,4 @@
-# 기술 리포트: PR #1888 - refactor(moe): migrate qwen3_moe onto the shared SwitchGLU
+# 기술 보고서: PR #1888 - refactor(moe): migrate qwen3_moe onto the shared SwitchGLU
 
 **작성일**: 2026-09-14
 **상태**: 완료, 머지 대기

@@ -2,10 +2,9 @@
 
 **작성일**: 2026-09-11
 **작성자**: mlxcel maintainers
-**리뷰어**: -
 **상태**: 완료 (Linux/CUDA 호스트. `metal,accelerate` 워크스페이스 게이트는 이 호스트에서 실행할 수 없었고, block-versus-chain 정확성 probe는 이 호스트를 기본으로 거부하며, 처리량 기준은 이 호스트에서 어떤 블록 크기로도 충족되지 않음)
 **언어**: Rust, Markdown
-**위험도**: Medium (`mlxcel-core`에 새 드래프터 계열 추가, Laguna 타깃의 `SpeculativeTarget` 구현, Qwen 3.5 경로도 함께 지나가게 된 서버 DFlash 버스트 타깃 trait 일반화, 오프라인 `mlxcel generate --draft-kind dflash` 분기 신설)
+**위험도**: 중간 (`mlxcel-core`에 새 드래프터 계열 추가, Laguna 타깃의 `SpeculativeTarget` 구현, Qwen 3.5 경로도 함께 지나가게 된 서버 DFlash 버스트 타깃 trait 일반화, 오프라인 `mlxcel generate --draft-kind dflash` 분기 신설)
 
 ---
 

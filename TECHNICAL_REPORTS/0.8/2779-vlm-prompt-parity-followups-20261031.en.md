@@ -1,4 +1,4 @@
-# PR #2779: Finish the #2750 VLM prompt parity follow-ups
+# Technical Report: PR #2779 - Finish the #2750 VLM prompt parity follow-ups
 
 **Date**: 2026-10-31 (generated before merge; the PR was an open draft at the time)
 **Status**: In review

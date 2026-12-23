@@ -1,7 +1,9 @@
-# PR #3509: Let the CUDA PTX disk cache trust a container volume root
+# Technical Report: PR #3509 - Let the CUDA PTX disk cache trust a container volume root
 
 **Date**: 2026-11-28
 **Status**: Merged as `ec87f9df7` (closes #3503; part of epic #3488). 20 files, +2230 / -87. Validated on GB10 and on macOS host tests; not run in a real Kubernetes pod, a minimal image, or a Windows build
+**Languages**: Rust, C++, Python
+**Risk Level**: Low
 
 ## Executive Summary
 

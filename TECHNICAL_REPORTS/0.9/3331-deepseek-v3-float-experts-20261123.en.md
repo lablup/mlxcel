@@ -1,7 +1,8 @@
-# PR #3331: Load unquantized DeepSeek-V3 MoE checkpoints
+# Technical Report: PR #3331 - Load unquantized DeepSeek-V3 MoE checkpoints
 
 **Date**: 2026-11-23
 **Status**: PR open as a draft (closes #3319). Narrow unit selectors, clippy, fmt and the CI scripts pass. Real-checkpoint traces against mlx-lm are recorded below.
+**Languages**: Rust
 **Risk Level**: Low (the quantized expert path is unchanged and traces byte-identical; the float path is new)
 
 ## Executive Summary
@@ -34,7 +35,7 @@ The variant is chosen from the weights, not from the config's `quantization` blo
 
 ### 3.3 Refuse integer planes on the float path (review)
 
-Choosing the float variant from missing `.scales` alone would let a quantized export that lost its scales load its packed `uint32` weights as float planes. `gather_mm` would then throw across the cxx boundary at the first routed forward pass and abort the process, where main failed cleanly at load. The float loader therefore refuses a plane with orphan `.biases` and a weight dtype outside f16, bf16 and f32.
+Choosing the float variant from missing `.scales` alone would let a quantized export that lost its scales load its packed `uint32` weights as float planes. `gather_mm` would then throw across the cxx boundary at the first routed forward pass and abort the process, whereas main returned an error at load. The float loader therefore refuses a plane with orphan `.biases` and a weight dtype outside f16, bf16 and f32.
 
 ### 3.4 No sorted prefill route
 

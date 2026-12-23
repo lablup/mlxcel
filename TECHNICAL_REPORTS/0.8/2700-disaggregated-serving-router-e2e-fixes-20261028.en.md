@@ -1,4 +1,4 @@
-# PR #2700: Make the disaggregated serving and router e2e suites pass
+# Technical Report: PR #2700 - Make the disaggregated serving and router e2e suites pass
 
 **Date**: 2026-10-28
 **Status**: Validation complete; PR open as a draft (report written on the PR branch before merge)

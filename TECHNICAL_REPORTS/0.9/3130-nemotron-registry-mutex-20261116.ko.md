@@ -1,9 +1,9 @@
-# 기술 리포트: PR #3130 - NemotronH decode handle registry를 mutex로 보호
+# 기술 보고서: PR #3130 - NemotronH decode handle registry를 mutex로 보호
 
 **작성일**: 2026-11-16
 **상태**: 완료 (#3124 해결)
 **언어**: C++, Rust
-**위험도**: Low
+**위험도**: 낮음
 
 ---
 

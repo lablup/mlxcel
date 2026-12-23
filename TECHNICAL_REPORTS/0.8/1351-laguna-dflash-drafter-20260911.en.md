@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-11
 **Author**: mlxcel maintainers
-**Reviewer**: -
 **Status**: Completed (Linux/CUDA host; the `metal,accelerate` workspace gate was not runnable here, the block-versus-chain exactness probe declines this host by default, and the throughput criterion is not met at any block size on this host)
 **Languages**: Rust, Markdown
 **Risk Level**: Medium (a new drafter family in `mlxcel-core`, a `SpeculativeTarget` impl on the Laguna target, a generalized server DFlash burst target trait that the Qwen 3.5 path now also goes through, and a new offline `mlxcel generate --draft-kind dflash` arm)

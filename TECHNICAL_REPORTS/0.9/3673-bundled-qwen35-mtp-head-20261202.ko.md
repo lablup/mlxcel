@@ -1,4 +1,4 @@
-# 기술 리포트: PR #3673 - feat: load a Qwen 3.5 base checkpoint's bundled MTP head
+# 기술 보고서: PR #3673 - feat: load a Qwen 3.5 base checkpoint's bundled MTP head
 
 **작성일**: 2026-12-02
 **상태**: 완료

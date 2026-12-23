@@ -2,6 +2,7 @@
 
 **Date**: 2026-11-19
 **Status**: Completed
+**Languages**: Rust
 **Risk Level**: Medium (eight model types gain an opt-in int8 latent; the near-tie bar was missed and accepted)
 
 ## Executive Summary

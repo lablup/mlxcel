@@ -1,12 +1,9 @@
-# Technical Report: PR (issue #1982), paged block reclaim during decode
+# Technical Report: Issue #1982 - paged block reclaim during decode
 
 **Date**: 2026-09-30
-
 **Status**: Implemented and validated on GB10 with meta-llama-3.1-8b-instruct-4bit under a forced 4444-block budget; not yet merged.
-
 **Languages**: Rust
-
-**Risk level**: Medium (changes scheduler preemption behavior under paged KV budget pressure)
+**Risk Level**: Medium (changes scheduler preemption behavior under paged KV budget pressure)
 
 ## Executive summary
 

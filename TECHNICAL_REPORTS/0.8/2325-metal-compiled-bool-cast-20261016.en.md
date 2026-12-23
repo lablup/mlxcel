@@ -1,8 +1,9 @@
-# PR #2325: Stop casting comparison inputs to bool in Metal compiled kernels
+# Technical Report: PR #2325 - Stop casting comparison inputs to bool in Metal compiled kernels
 
 **Date**: 2026-10-16
 **Status**: Implemented; Metal revert check and fix both verified on the self-hosted macOS runner, real checkpoint verified on CUDA (GB10) before merge; whether the overlay can be dropped is open (see "Not verified and follow-up")
-**Risk**: Low (one bool-output branch in a Metal-only overlay; non-bool ops emit unchanged source; the bridge entry is test-only)
+**Languages**: Rust, C++
+**Risk Level**: Low (one bool-output branch in a Metal-only overlay; non-bool ops emit unchanged source; the bridge entry is test-only)
 
 ## Summary
 

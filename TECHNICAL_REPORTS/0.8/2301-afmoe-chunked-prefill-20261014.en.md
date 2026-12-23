@@ -1,8 +1,9 @@
-# PR #2301: Correct the AFMoE no-ID chunked prefill contract
+# Technical Report: PR #2301 - Correct the AFMoE no-ID chunked prefill contract
 
 **Date**: 2026-10-14
 **Status**: Implemented and independently reviewed; CUDA, focused GPU, and contract validation passed
-**Risk**: Low (model capability policy and loaded-model regression)
+**Languages**: Rust
+**Risk Level**: Low (model capability policy and loaded-model regression)
 
 ## Summary
 

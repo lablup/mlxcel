@@ -1,4 +1,4 @@
-# PR #4212 - YaRN and generalized LongRoPE scaling in the OpenXLA emitter
+# Technical Report: PR #4212 - YaRN and generalized LongRoPE scaling in the OpenXLA emitter
 
 **Date**: 2026-12-21
 **Status**: Complete (closes #4195, part of epic #4202)

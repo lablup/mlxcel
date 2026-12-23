@@ -1,6 +1,6 @@
-# PR #2742: 프로세스 종료 전에 model worker를 join
+# 기술 보고서: PR #2742 - 프로세스 종료 전에 model worker를 join
 
-**날짜**: 2026-10-30 (merge 전에 작성, 작성 시점의 PR은 open draft)
+**작성일**: 2026-10-30 (merge 전에 작성, 작성 시점의 PR은 open draft)
 **상태**: 리뷰 중
 **언어**: Rust
 **위험도**: 낮음 (종료 경로만 바뀜. `mlxcel-server`가 오류로 종료할 때 프로세스가 끝나기 전에 model worker를 최대 120초, router 모드에서는 150초까지 기다릴 수 있음)

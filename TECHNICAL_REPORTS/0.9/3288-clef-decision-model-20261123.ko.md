@@ -1,4 +1,4 @@
-# PR #3288: Clef 및 Clef-Flash (clef) decision 모델 추가
+# 기술 보고서: PR #3288 - Clef 및 Clef-Flash (clef) decision 모델 추가
 
 **작성일**: 2026-11-23
 **상태**: PR 열림 (draft, #2365 해결, #2375의 일부). 단위, 시퀀스 fixture, 실제 체크포인트 parity 테스트 통과. `models/clef-flash-mlx-8bit`에서 CLI와 서버 확인, 보안 수정 후 재실행

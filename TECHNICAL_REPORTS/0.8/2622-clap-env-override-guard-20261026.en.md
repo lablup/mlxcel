@@ -1,4 +1,4 @@
-# PR #2622: Forbid clap env bindings on overrides_with flag pairs
+# Technical Report: PR #2622 - Forbid clap env bindings on overrides_with flag pairs
 
 **Date**: 2026-10-26
 **Status**: Implemented and verified locally (draft PR, not yet merged)

@@ -1,7 +1,8 @@
-# PR #2319: SentencePiece 경로에서 non-special added token 인코딩
+# 기술 보고서: PR #2319 - SentencePiece 경로에서 non-special added token 인코딩
 
-**날짜**: 2026-10-16
+**작성일**: 2026-10-16
 **상태**: 머지 전 CUDA(GB10)에서 실제 IQuest 체크포인트로 구현 및 검증 완료, ERNIE-4.5-VL은 토크나이저만 확인했고 Baichuan-M1 greedy 비교는 쓸 수 없음 ("미검증" 참고)
+**언어**: Rust, C++
 **위험도**: 중간 (non-special added token을 포함한 SentencePiece 경로 프롬프트의 토큰 id가 바뀜, 포함하지 않은 프롬프트는 그대로)
 
 ## 요약

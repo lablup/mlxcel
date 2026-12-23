@@ -1,7 +1,8 @@
-# PR #2138: Metal `gather_qmm_rhs`의 행 수를 broadcast된 x 기준으로 지정
+# 기술 보고서: PR #2138 - Metal `gather_qmm_rhs`의 행 수를 broadcast된 x 기준으로 지정
 
 **작성일**: 2026-10-15
 **상태**: #2304 이후 main `9bfabbab`과 통합. 남은 변경은 출처 표시와 보고서이며 프로덕션 소스는 검증된 main과 동일
+**언어**: Rust, C++
 **위험도**: 낮음 (모든 프로덕션 호출에서 no-op이며, `gather_qmm_rhs`가 x를 broadcast해야 하는 경우에만 동작이 바뀜)
 
 ## 요약

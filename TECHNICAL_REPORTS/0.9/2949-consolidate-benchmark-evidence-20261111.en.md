@@ -1,7 +1,8 @@
-# Technical Report: PR #2949 — Consolidate benchmark evidence
+# Technical Report: PR #2949 - Consolidate benchmark evidence
 
 **Date**: 2026-11-11
 **Status**: Implementation complete; merge pending
+**Languages**: Python
 **Risk Level**: Low
 
 ## Executive Summary

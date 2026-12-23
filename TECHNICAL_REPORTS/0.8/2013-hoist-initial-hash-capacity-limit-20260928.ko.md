@@ -1,4 +1,4 @@
-# 기술 리포트: PR #2013 - refactor(server): hoist INITIAL_HASH_CAPACITY_LIMIT into store_budget
+# 기술 보고서: PR #2013 - refactor(server): hoist INITIAL_HASH_CAPACITY_LIMIT into store_budget
 
 **작성일**: 2026-09-28
 **작성자**: Jeongkyu Shin

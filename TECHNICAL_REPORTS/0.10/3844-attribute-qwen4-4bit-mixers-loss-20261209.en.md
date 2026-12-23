@@ -1,4 +1,4 @@
-# PR #3844: Attribute the Qwen4-35B-A3B 4-bit loss to its mixers
+# Technical Report: PR #3844 - Attribute the Qwen4-35B-A3B 4-bit loss to its mixers
 
 **Date**: 2026-12-09
 **Status**: Open draft at the time of writing (closes #3795)

@@ -1,7 +1,6 @@
 # 기술 보고서: PR #2904 - fix(server): pin Claude Code billing stamp in Anthropic system text
 
 **작성일**: 2026-11-09
-**리뷰어**: -
 **상태**: 완료
 **언어**: Rust
 **위험도**: 낮음

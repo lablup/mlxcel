@@ -1,7 +1,6 @@
-# PR #4015 - Correct the fp_qmv attribution and the cuDNN decode arm comment
+# Technical Report: PR #4015 - Correct the fp_qmv attribution and the cuDNN decode arm comment
 
 **Date**: 2026-12-14
-**Reviewer**: -
 **Status**: Needs Follow-up (draft at the time of writing; closes #3963; the CUDA build of the comment-only `.cpp` edit is left to the orchestrator gate)
 **Languages**: Markdown, C++ (comment only)
 **Risk Level**: Low (documentation and one source comment; no code change)

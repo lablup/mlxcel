@@ -1,4 +1,4 @@
-# PR #2702: Check every media redirect hop and refuse local-use NAT64
+# Technical Report: PR #2702 - Check every media redirect hop and refuse local-use NAT64
 
 **Date**: 2026-10-28 (generated before merge; the PR was an open draft at the time)
 **Status**: In review

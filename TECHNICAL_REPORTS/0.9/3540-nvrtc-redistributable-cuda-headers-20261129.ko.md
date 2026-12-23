@@ -1,7 +1,9 @@
-# PR #3540: NVRTC JIT가 재배포 가능한 CUDA header만 필요로 하도록 변경
+# 기술 보고서: PR #3540 - NVRTC JIT가 재배포 가능한 CUDA header만 필요로 하도록 변경
 
-**날짜**: 2026-11-29
+**작성일**: 2026-11-29
 **상태**: `15e63955f`로 머지됨(closes #3538, 에픽 #3488의 일부). 24개 파일, +2055 / -59. GB10에서 Linux aarch64의 NVRTC 13.0으로 검증했으며, 다른 NVRTC 버전, allow-list header만 있는 상태에서의 실행, 일부 커널의 device 출력은 검증하지 않음
+**언어**: C++, Python, Shell, YAML
+**위험도**: 낮음
 
 ## 요약
 

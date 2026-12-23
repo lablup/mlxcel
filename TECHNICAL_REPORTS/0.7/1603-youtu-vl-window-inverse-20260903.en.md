@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-03
 **Author**: mlxcel maintainers
-**Reviewer**: implementation review cycle
 **Status**: Completed (arithmetic proven by checkpoint-free tests and by enumeration over every reachable grid; validated end to end on a local Youtu-VL checkpoint, which showed no content change because a second defect in the same family dominates, filed as #1610)
 **Languages**: Rust, Markdown
 **Risk Level**: Low (changes the token order of the merged vision tokens for Youtu-VL only, at any grid larger than a single attention window; no other family shares the helper)

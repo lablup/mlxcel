@@ -1,7 +1,9 @@
-# PR #2941: Report Activity gate disk exhaustion as an infrastructure failure
+# Technical Report: PR #2941 - Report Activity gate disk exhaustion as an infrastructure failure
 
 **Date**: 2026-11-10
 **Status**: Completed (PR open as a draft; closes #2940)
+**Languages**: Python, YAML
+**Risk Level**: Low
 
 ## Executive Summary
 

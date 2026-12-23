@@ -1,9 +1,9 @@
-# PR #3680: CUDA server startup memory plan with per-layer paged KV slabs
+# Technical Report: PR #3680 - CUDA server startup memory plan with per-layer paged KV slabs
 
 **Date**: 2026-12-02
 **Status**: Merged (closes #3664, part of epic #3671)
-**Language**: Rust, C++ (bridge accessor)
-**Risk**: Medium (changes CUDA server startup sizing; Metal and ROCm are unreachable by construction)
+**Languages**: Rust, C++ (bridge accessor)
+**Risk Level**: Medium (changes CUDA server startup sizing; Metal and ROCm are unreachable by construction)
 
 ## Summary
 

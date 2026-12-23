@@ -2,7 +2,6 @@
 
 **Date**: 2026-08-07
 **Author**: mlxcel maintainers
-**Reviewer**: implementation and security review cycle
 **Status**: Partial (root cause proven and fixed; the CUDA runtime assertion the issue asks for could not be run on the implementing host)
 **Languages**: C++, Rust
 **Risk Level**: High (a silent wrong answer on the shipping dtype, CUDA only)
@@ -11,7 +10,7 @@
 
 ## Executive Summary
 
-`paged_v2::sparse::sparse_tests::an_f16_cache_matches_the_reference_within_its_own_precision` failed on GB10 with a relative error of essentially 1.0, which is the signature of an unrelated result rather than precision loss. The fused sparse path was not computing the wrong answer; it was running a kernel that had been compiled for a different dtype. MLX generates a custom kernel's buffer parameter types from the runtime dtypes of its inputs, but only the Metal backend folds those dtypes into the JIT cache key. This PR names the input dtypes in `template_args` for the two paged decode v2 kernels so `template_arguments_hash` can tell the variants apart, and adds a guard that runs one geometry at two pool dtypes in a single process.
+`paged_v2::sparse::sparse_tests::an_f16_cache_matches_the_reference_within_its_own_precision` failed on GB10 with a relative error of essentially 1.0, which is the signature of an unrelated result rather than precision loss. The fused sparse path ran a kernel that had been compiled for a different dtype. MLX generates a custom kernel's buffer parameter types from the runtime dtypes of its inputs, but only the Metal backend folds those dtypes into the JIT cache key. This PR names the input dtypes in `template_args` for the two paged decode v2 kernels so `template_arguments_hash` can tell the variants apart, and adds a guard that runs one geometry at two pool dtypes in a single process.
 
 ---
 

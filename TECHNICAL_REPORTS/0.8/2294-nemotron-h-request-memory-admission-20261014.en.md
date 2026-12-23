@@ -1,8 +1,9 @@
-# PR #2294: Admit Nemotron-H requests against a checked memory budget
+# Technical Report: PR #2294 - Admit Nemotron-H requests against a checked memory budget
 
 **Date**: 2026-10-14
 **Status**: Implementation and validation complete; remaining CI jobs pending
-**Risk**: High because the guard sits between HTTP streaming and GPU execution and intentionally fails closed
+**Languages**: Rust
+**Risk Level**: High because the guard sits between HTTP streaming and GPU execution and intentionally fails closed
 
 ## Executive summary
 
@@ -75,7 +76,7 @@ The post-setter release artifact (`e7a5cc9997a8c0eeceba6a69769353eed35395e906b27
 | Safety | Adds a checked, fail-closed request envelope and lower-only runtime budget |
 | HTTP | Returns typed 503 responses before SSE headers across supported generation routes |
 | Scheduler | Serializes guarded admission at the final width-one prefill boundary and blocks batched-prefill bypass |
-| Model loading | Materializes Metal Nemotron-H weights and rejects unmodeled runtime LoRA cleanly |
+| Model loading | Materializes Metal Nemotron-H weights and rejects unmodeled runtime LoRA at startup |
 | Cache behavior | Disables pre-admission snapshot restore/donation and background warmup for guarded requests |
 | Tests and docs | Adds estimator, scheduler, provider, route, and model regression tests plus operator documentation and a benchmark harness |
 

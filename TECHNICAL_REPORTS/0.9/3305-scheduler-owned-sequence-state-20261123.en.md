@@ -1,4 +1,4 @@
-# PR #3305: Move per-layer sequence state from models to the scheduler
+# Technical Report: PR #3305 - Move per-layer sequence state from models to the scheduler
 
 **Date**: 2026-11-23
 **Status**: Open PR, not merged (closes #3254, part of epic #3259); verified with clippy, changed-area lib tests, core tests, integration contract tests, engine parity and a decode benchmark on GB10

@@ -4,7 +4,7 @@
 **작성자**: mlxcel maintainers
 **상태**: 완료. 검증 중 정확성 버그 한 건을 발견해 수정
 **언어**: Rust, Markdown
-**위험도**: Medium
+**위험도**: 중간
 
 ---
 

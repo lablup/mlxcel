@@ -1,7 +1,9 @@
-# PR #3278: Validate Inkling omni on real checkpoints, fix NVFP4 and MTP
+# Technical Report: PR #3278 - Validate Inkling omni on real checkpoints, fix NVFP4 and MTP
 
 **Date**: 2026-11-23
 **Status**: Draft PR open (closes #1549). Validated on an Apple M3 Ultra (512 GB, macOS 27.2.1) against the real checkpoints.
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

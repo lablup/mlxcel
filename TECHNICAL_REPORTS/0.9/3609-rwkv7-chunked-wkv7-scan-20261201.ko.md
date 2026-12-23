@@ -1,10 +1,9 @@
-# PR #3609: chunked WKV7 스캔과 token-shift 상태를 갖춘 OpenXLA 백엔드용 RWKV7
+# 기술 보고서: PR #3609 - chunked WKV7 스캔과 token-shift 상태를 갖춘 OpenXLA 백엔드용 RWKV7
 
 **작성일**: 2026-12-01
-**리뷰어**: -
 **상태**: PR open (closes #3355, epic #564). `.keep-reports`에 따라 커밋되는 pre-merge 리포트. 실제 체크포인트는 IREE `hip`(gfx1151)에서, 커밋된 합성 fixture는 IREE `local-task`에서 검증. CUDA 실행은 없음.
 **언어**: Rust, Python, Bash
-**위험도**: Medium
+**위험도**: 중간
 
 ## 요약
 

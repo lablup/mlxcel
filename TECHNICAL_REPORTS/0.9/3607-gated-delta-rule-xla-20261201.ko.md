@@ -1,10 +1,9 @@
-# PR #3607: OpenXLA 백엔드용 gated delta-rule primitive와 HF fp32 게이트
+# 기술 보고서: PR #3607 - OpenXLA 백엔드용 gated delta-rule primitive와 HF fp32 게이트
 
 **작성일**: 2026-12-01
-**리뷰어**: -
 **상태**: PR open (closes #3352, epic #564). IREE `local-task`(GB10 호스트의 llvm-cpu)와 `hip`(gfx1151)에서 검증. 어떤 모델 그래프에서도 도달 불가: 모델 연결은 #3353과 #3354.
 **언어**: Rust, Python, Bash
-**위험도**: Low
+**위험도**: 낮음
 
 ## 요약
 

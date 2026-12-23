@@ -1,6 +1,6 @@
 # 기술 보고서: PR #3044 - fix(prompt-cache): chat 턴을 history boundary에서 재개
 
-**날짜**: 2026-11-14
+**작성일**: 2026-11-14
 **상태**: 완료
 **언어**: Rust
 **위험도**: 중간
@@ -9,7 +9,7 @@
 
 ## 요약
 
-snapshot 전용 계열(Qwen 3.x 하이브리드, Gemma 4, SSM 하이브리드)에서 prompt cache는 생성이 끝난 시점에 `prompt + reply`를 키로 completion snapshot을 저장했습니다. 이 snapshot의 reply 행은 한 토큰씩 진행하는 decode 단계가 쓴 것이고, cold prefill은 이런 분할을 쓰지 않으므로, 이를 복원하면 다음 턴의 cold 실행이 재현되지 않았습니다. Qwen3.8-Flash-Next에서 live reply로 재생하면 `--verify` 요청 16개 중 13개가 cold 실행과 달랐습니다(#3040). 이제 history boundary가 있는 chat 턴은 completion snapshot을 아예 저장하지 않으므로 다음 턴은 boundary에서 재개하고, boundary가 없는 요청은 prefill이 끝나는 시점의 prompt 끝 상태를 저장합니다. 재생 결과는 16개 중 16개가 일치했고, 비용은 턴마다 33~36개 토큰의 재prefill(평균 TTFT +0.054초, 약 2%)입니다. `MLXCEL_PROMPT_CACHE_DECODED_TAIL=1`로 이전 동작을 되돌릴 수 있습니다.
+snapshot 전용 계열(Qwen 3.x 하이브리드, Gemma 4, SSM 하이브리드)에서 prompt cache는 생성이 끝난 시점에 `prompt + reply`를 키로 completion snapshot을 저장했다. 이 snapshot의 reply 행은 한 토큰씩 진행하는 decode 단계가 쓴 것이고, cold prefill은 이런 분할을 쓰지 않으므로, 이를 복원하면 다음 턴의 cold 실행이 재현되지 않았다. Qwen3.8-Flash-Next에서 live reply로 재생하면 `--verify` 요청 16개 중 13개가 cold 실행과 달랐다(#3040). 이제 history boundary가 있는 chat 턴은 completion snapshot을 아예 저장하지 않으므로 다음 턴은 boundary에서 재개하고, boundary가 없는 요청은 prefill이 끝나는 시점의 prompt 끝 상태를 저장한다. 재생 결과는 16개 중 16개가 일치했고, 비용은 턴마다 33~36개 토큰의 재prefill(평균 TTFT +0.054초, 약 2%)이다. `MLXCEL_PROMPT_CACHE_DECODED_TAIL=1`로 이전 동작을 되돌릴 수 있다.
 
 ---
 
@@ -17,13 +17,13 @@ snapshot 전용 계열(Qwen 3.x 하이브리드, Gemma 4, SSM 하이브리드)�
 
 ### 1.1 배경
 
-snapshot 계열은 recurrent 또는 linear-attention 상태를 모델 소유 버퍼에 두기 때문에 요청 간에 KV 블록을 공유할 수 없습니다. 대신 prompt cache가 정해진 지점에서 상태를 복사해 두었다가, 저장된 토큰 벡터를 확장하는 이후 요청에 복원합니다. #1143 이후 chat 턴은 snapshot을 두 개 저장합니다. history boundary(generation prompt 없이 렌더링한 대화, prefill 도중 캡처)와 completion snapshot(종료 시 기증)입니다. #2974는 hit이 cold 실행을 재현하려면 복원 지점 이후에 cold prefill이 forward하는 조각과 정확히 같은 조각을 forward해야 한다는 점을 밝혔습니다.
+snapshot 계열은 recurrent 또는 linear-attention 상태를 모델 소유 버퍼에 두기 때문에 요청 간에 KV 블록을 공유할 수 없다. 대신 prompt cache가 정해진 지점에서 상태를 복사해 두었다가, 저장된 토큰 벡터를 확장하는 이후 요청에 복원한다. #1143 이후 chat 턴은 snapshot을 두 개 저장한다. history boundary(generation prompt 없이 렌더링한 대화, prefill 도중 캡처)와 completion snapshot(종료 시 기증)이다. #2974는 hit이 cold 실행을 재현하려면 복원 지점 이후에 cold prefill이 forward하는 조각과 정확히 같은 조각을 forward해야 한다는 점을 밝혔다.
 
 ### 1.2 기존 문제점
 
-- `--live-replies`(모델 자신의 답을 수정 없이 다시 넣음)에서는 매 턴이 이전 턴의 completion snapshot을 채택했습니다. 저장된 가장 긴 prefix였기 때문입니다.
-- 그 snapshot의 꼬리는 decode가 쓴 것입니다. 모델 커널은 행 수에 따라 동작이 달라서, 한 행씩 쓴 상태는 같은 토큰을 prefill로 쓴 상태와 바이트 단위로 같지 않습니다. `qwen4_exp_decode_tail_tests`가 작은 fixture에서 이를 고정합니다. decode가 쓴 상태는 prompt boundary에서 나눈 prefill과도, 한 번에 처리한 prefill과도 일치하지 않고, prompt boundary 상태를 복원한 뒤 reply를 prefill하면 cold 분할과 비트 단위로 같습니다.
-- 차이는 반올림 수준이지만, greedy decoding은 두 후보가 bfloat16 몇 단위 안에 있으면 바로 뒤집히므로 재생 요청 16개 중 13개가 cold 실행과 다른 텍스트를 냈습니다.
+- `--live-replies`(모델 자신의 답을 수정 없이 다시 넣음)에서는 매 턴이 이전 턴의 completion snapshot을 채택했다. 저장된 가장 긴 prefix였기 때문이다.
+- 그 snapshot의 꼬리는 decode가 쓴 것이다. 모델 커널은 행 수에 따라 동작이 달라서, 한 행씩 쓴 상태는 같은 토큰을 prefill로 쓴 상태와 바이트 단위로 같지 않다. `qwen4_exp_decode_tail_tests`가 작은 fixture에서 이를 고정한다. decode가 쓴 상태는 prompt boundary에서 나눈 prefill과도, 한 번에 처리한 prefill과도 일치하지 않고, prompt boundary 상태를 복원한 뒤 reply를 prefill하면 cold 분할과 비트 단위로 같다.
+- 차이는 반올림 수준이지만, greedy decoding은 두 후보가 bfloat16 몇 단위 안에 있으면 바로 뒤집히므로 재생 요청 16개 중 13개가 cold 실행과 다른 텍스트를 냈다.
 
 ### 1.3 위험성
 
@@ -39,23 +39,23 @@ snapshot 계열은 recurrent 또는 linear-attention 상태를 모델 소유 버
 
 ### 2.1 보안 관점
 
-새로운 입력 경로는 없습니다. 새 환경 변수는 `OnceLock`으로 한 번 읽는 boolean이며 기존 `parse_switch`로 해석합니다.
+새로운 입력 경로는 없다. 새 환경 변수는 `OnceLock`으로 한 번 읽는 boolean이며 기존 `parse_switch`로 해석한다.
 
 ### 2.2 성능 관점
 
-- 다음 턴은 generation prompt와 reply를 다시 prefill합니다. 재생에서 턴당 33~36 토큰, 이전 턴을 채택하는 수정 없는 12개 턴에서 TTFT +0.022~+0.098초였습니다.
-- boundary가 없는 요청의 prompt 끝 복사는 첫 토큰을 내보낸 뒤 `finish_prefill`에서 실행되므로 TTFT에 더해지지 않고, 생성 종료 시점의 복사를 일대일로 대체합니다.
-- boundary가 있는 chat 턴은 턴당 상태 복사가 두 번에서 한 번으로 줄고, 대화 하나가 보유하는 snapshot도 하나 줄어 snapshot 예산에 여유가 생깁니다.
+- 다음 턴은 generation prompt와 reply를 다시 prefill한다. 재생에서 턴당 33~36 토큰, 이전 턴을 채택하는 수정 없는 12개 턴에서 TTFT +0.022~+0.098초였다.
+- boundary가 없는 요청의 prompt 끝 복사는 첫 토큰을 내보낸 뒤 `finish_prefill`에서 실행되므로 TTFT에 더해지지 않고, 생성 종료 시점의 복사를 일대일로 대체한다.
+- boundary가 있는 chat 턴은 턴당 상태 복사가 두 번에서 한 번으로 줄고, 대화 하나가 보유하는 snapshot도 하나 줄어 snapshot 예산에 여유가 생긴다.
 
 ### 2.3 호환성/의존성 관점
 
-- `prompt + reply` 정확 일치 항목에 의존하던 raw completion은 이제 prompt 끝을 복원하고 reply를 prefill합니다.
-- speculative burst는 classic 경로로 prefill을 끝내지 않으므로 생성 종료 시점의 snapshot을 그대로 유지합니다.
-- prefill 안에서 끝나는 요청(즉시 EOS, 한 토큰 제한)은 이전처럼 종료 시 기증하며, 그 상태에는 prompt만 들어 있습니다.
+- `prompt + reply` 정확 일치 항목에 의존하던 raw completion은 이제 prompt 끝을 복원하고 reply를 prefill한다.
+- speculative burst는 classic 경로로 prefill을 끝내지 않으므로 생성 종료 시점의 snapshot을 그대로 유지한다.
+- prefill 안에서 끝나는 요청(즉시 EOS, 한 토큰 제한)은 이전처럼 종료 시 기증하며, 그 상태에는 prompt만 들어 있다.
 
 ### 2.4 코드 품질 관점
 
-결정 로직은 새 모듈 `scheduler/prompt_end_snapshot.rs`에 있고, `HashSet<SequenceId>`(`prompt_cache_prompt_end_stored`)가 `donate_finished_sequence_cache`에 종료 시점 복사를 건너뛰라고 알립니다. 이 집합은 donate와 `release_sequence_caches` 양쪽에서 정리되므로 중단되거나 오류로 끝난 sequence도 항목을 남기지 않습니다.
+결정 로직은 새 모듈 `scheduler/prompt_end_snapshot.rs`에 있고, `HashSet<SequenceId>`(`prompt_cache_prompt_end_stored`)가 `donate_finished_sequence_cache`에 종료 시점 복사를 건너뛰라고 알린다. 이 집합은 donate와 `release_sequence_caches` 양쪽에서 정리되므로 중단되거나 오류로 끝난 sequence도 항목을 남기지 않는다.
 
 ---
 
@@ -63,7 +63,7 @@ snapshot 계열은 recurrent 또는 linear-attention 상태를 모델 소유 버
 
 ### 3.1 prompt를 키로 쓰는 대신 history boundary에서 재개
 
-**맥락**: 첫 커밋은 completion snapshot을 prompt 끝에서 prompt만을 키로 저장해 decode가 쓴 reply를 제거했습니다.
+**맥락**: 첫 커밋은 completion snapshot을 prompt 끝에서 prompt만을 키로 저장해 decode가 쓴 reply를 제거했다.
 
 **검토한 선택지**:
 1. prompt 끝 snapshot: 재생에서 여전히 16개 중 3개.
@@ -72,15 +72,15 @@ snapshot 계열은 recurrent 또는 linear-attention 상태를 모델 소유 버
 
 **결정**: 기본값은 선택지 2, `MLXCEL_PROMPT_CACHE_DECODED_TAIL=1`에서는 선택지 3.
 
-**이유**: history boundary와 prompt 끝 사이의 행은 generation prompt이고, 다섯 행짜리 마지막 조각으로 forward되어 small-row 커널을 탑니다. 다음 턴의 cold 실행은 이 토큰들을 history 구간 안에서 forward하므로, 이를 포함한 상태는 어떤 cold 실행도 재현하지 못합니다. 다음 턴의 cold plan과 같은 지점에서 조각이 끝나는 곳은 boundary뿐입니다.
+**이유**: history boundary와 prompt 끝 사이의 행은 generation prompt이고, 다섯 행짜리 마지막 조각으로 forward되어 small-row 커널을 탄다. 다음 턴의 cold 실행은 이 토큰들을 history 구간 안에서 forward하므로, 이를 포함한 상태는 어떤 cold 실행도 재현하지 못한다. 다음 턴의 cold plan과 같은 지점에서 조각이 끝나는 곳은 boundary뿐이다.
 
 ### 3.2 생성 종료가 아니라 prefill 종료 시점에 결정
 
-`finish_prefill`이 sequence를 decode로 넘기는 순간에만 상태가 prefill로만 쓰여 있습니다. 여기서 결정하고(그 결정을 종료 시점이 참조하는 집합에 기록) 나중에 상태를 되감을 필요가 없으며, 이 호출에 도달하지 않는 speculative 경로는 건드리지 않습니다.
+`finish_prefill`이 sequence를 decode로 넘기는 순간에만 상태가 prefill로만 쓰여 있다. 여기서 결정하고(그 결정을 종료 시점이 참조하는 집합에 기록) 나중에 상태를 되감을 필요가 없으며, 이 호출에 도달하지 않는 speculative 경로는 건드리지 않는다.
 
 ### 3.3 boundary를 캡처했는지가 아니라 boundary가 있는지로 판단
 
-리뷰 중 조건을 `history_boundary_split(seq).is_some()`에서 `ctx.history_prefix_tokens.is_some()`로 바꿨습니다. 재생성(regenerate)된 턴은 같은 턴의 이전 요청이 저장한 boundary snapshot을 채택하므로 `boundary_capture_applies`가 거절하고(채택한 prefix가 이미 boundary에 닿음), 원래 조건은 prompt 끝 저장으로 넘어갔습니다. 다섯 행짜리 generation prompt 조각을 포함한 그 항목은 다음 턴에서 가장 긴 일치가 되어 불일치를 다시 들여옵니다. `history_prefix_tokens`는 `resolve_history_boundary`가 prompt의 진 prefix로, 또는 boundary 기능이 꺼졌거나 multimodal 요청이면 `None`으로 이미 정규화하므로 올바른 판단 기준입니다. scheduler 테스트는 이제 턴 2를 재생성하고 항목이 늘지 않음을 확인합니다.
+리뷰 중 조건을 `history_boundary_split(seq).is_some()`에서 `ctx.history_prefix_tokens.is_some()`로 바꿨다. 재생성(regenerate)된 턴은 같은 턴의 이전 요청이 저장한 boundary snapshot을 채택하므로 `boundary_capture_applies`가 거절하고(채택한 prefix가 이미 boundary에 닿음), 원래 조건은 prompt 끝 저장으로 넘어갔다. 다섯 행짜리 generation prompt 조각을 포함한 그 항목은 다음 턴에서 가장 긴 일치가 되어 불일치를 다시 들여온다. `history_prefix_tokens`는 `resolve_history_boundary`가 prompt의 진 prefix로, 또는 boundary 기능이 꺼졌거나 multimodal 요청이면 `None`으로 이미 정규화하므로 올바른 판단 기준이다. scheduler 테스트는 이제 턴 2를 재생성하고 항목이 늘지 않음을 확인한다.
 
 ---
 
@@ -112,7 +112,7 @@ release_sequence_caches → 집합에서 seq 제거
 
 ### 4.3 데이터 모델 변경
 
-`BatchScheduler`에 `prompt_cache_prompt_end_stored: HashSet<SequenceId>`가 추가됩니다. store나 항목 형식은 바뀌지 않고, completion 항목은 계속 `SnapshotOrigin::Completion`입니다.
+`BatchScheduler`에 `prompt_cache_prompt_end_stored: HashSet<SequenceId>`가 추가된다. store나 항목 형식은 바뀌지 않고, completion 항목은 계속 `SnapshotOrigin::Completion`이다.
 
 ---
 
@@ -120,15 +120,15 @@ release_sequence_caches → 집합에서 seq 제거
 
 ### 5.1 decode와 prefill은 다른 바이트를 쓴다
 
-이 커널들에서 토큰을 decode로 쓰는 것과 같은 토큰을 prefill로 쓰는 것은 비트 수준에서 서로 바꿔 쓸 수 없습니다. cold 실행과의 동일성을 원하는 캐시는 모든 행이 cold 실행과 같은 분할로 쓰인 상태만 재사용할 수 있습니다.
+이 커널들에서 토큰을 decode로 쓰는 것과 같은 토큰을 prefill로 쓰는 것은 비트 수준에서 서로 바꿔 쓸 수 없다. cold 실행과의 동일성을 원하는 캐시는 모든 행이 cold 실행과 같은 분할로 쓰인 상태만 재사용할 수 있다.
 
 ### 5.2 generation prompt도 분할의 일부다
 
-reply만 제거해서는 부족했습니다. generation prompt 스캐폴드도 다음 턴의 plan이 나누는 지점 너머에 있기 때문입니다. 중간 빌드의 측정(여전히 16개 중 3개)이 이 위치를 찾아냈습니다.
+reply만 제거해서는 부족했다. generation prompt 스캐폴드도 다음 턴의 plan이 나누는 지점 너머에 있기 때문이다. 중간 빌드의 측정(여전히 16개 중 3개)이 이 위치를 찾아냈다.
 
 ### 5.3 캡처와 존재는 다른 조건이다
 
-"이 요청이 boundary를 캡처했다"와 "이 요청에 boundary가 있다"는 boundary가 이미 존재하는 재생성에서 정확히 갈립니다. 무엇을 저장하지 않을지 정하는 조건은 후자를 물어야 합니다.
+"이 요청이 boundary를 캡처했다"와 "이 요청에 boundary가 있다"는 boundary가 이미 존재하는 재생성에서 정확히 갈린다. 무엇을 저장하지 않을지 정하는 조건은 후자를 물어야 한다.
 
 ---
 
@@ -175,12 +175,12 @@ reply만 제거해서는 부족했습니다. generation prompt 스캐폴드도 �
 
 ### 모니터링 필요
 
-- reply가 긴 장기 multi-turn chat의 TTFT. reply 재prefill 비용이 32 토큰으로 측정한 재생보다 큽니다.
+- reply가 긴 장기 multi-turn chat의 TTFT. reply 재prefill 비용이 32 토큰으로 측정한 재생보다 크다.
 
 ### 향후 개선 사항
 
-- prefill 안에서 끝나는 chat 턴(즉시 EOS 또는 한 토큰 제한)은 여전히 generation prompt 조각을 포함한 prompt 끝 항목을 기증합니다. 드문 경우라 그대로 두었습니다.
-- speculative burst는 여전히 decode가 쓴 생성 종료 snapshot을 저장합니다. 같은 방식으로 cold 실행과 갈라지지만 이번에 측정하지 않았습니다.
+- prefill 안에서 끝나는 chat 턴(즉시 EOS 또는 한 토큰 제한)은 여전히 generation prompt 조각을 포함한 prompt 끝 항목을 기증한다. 드문 경우라 그대로 두었다.
+- speculative burst는 여전히 decode가 쓴 생성 종료 snapshot을 저장한다. 같은 방식으로 cold 실행과 갈라지지만 이번에 측정하지 않았다.
 
 ---
 

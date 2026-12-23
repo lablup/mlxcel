@@ -1,6 +1,6 @@
-# PR #3717: 디코드와 chunked prefill을 한 스텝에 섞는 스텝별 토큰 예산
+# 기술 보고서: PR #3717 - 디코드와 chunked prefill을 한 스텝에 섞는 스텝별 토큰 예산
 
-**날짜**: 2026-12-03
+**작성일**: 2026-12-03
 **상태**: 열린 드래프트 (#3670 종료 예정, 에픽 #3671의 일부)
 **언어**: Rust (tick policy, 새 스케줄러 실행 모듈, CLI와 설정 전달, 메트릭), Markdown (새 ADR 0014, ADR 0005 보완, 스케줄러와 환경 변수 문서), TypeScript (WebUI 설정 문자열 파일 하나)
 **위험도**: 플래그를 설정하지 않으면 낮음, 설정하면 중간. 모든 백엔드에서 기본값은 미설정이고, 미설정 dispatcher가 `decide_tick`과 같다는 것을 전체 상태 공간에서 증명했으므로 기본 실행에서 스케줄러는 예전과 같이 동작한다. 공유 경로의 변경은 하나다. `execute_prefill`의 admission 핵심부가 `admit_queue_head`로 옮겨졌다. `--max-num-batched-tokens`를 설정하면 새 run-loop arm이 한 틱 안에서 디코드, 대기 중인 prefill 이어가기, 대기열 프롬프트 admission을 차례로 실행한다. 그래서 admission 시점과, 대기 중인 프롬프트가 paged KV 블록을 두고 경쟁하는 방식이 바뀐다. 되돌리는 방법은 플래그를 설정하지 않는 것이다.
