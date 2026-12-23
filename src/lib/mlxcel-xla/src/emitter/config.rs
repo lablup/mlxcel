@@ -1109,8 +1109,9 @@ pub struct Config {
     /// The RG-LRU mixer parameters of a RecurrentGemma config (issue #3356);
     /// `None` for every other family.
     pub rglru: Option<super::recurrent_gemma_config::RgLruConfig>,
-    /// The per-layer attention table of a family whose layers differ in head
-    /// size, KV-head count, value projection or RoPE table (Gemma 4, #4199).
+    /// The per-layer attention table of a family whose layers differ in shape
+    /// (Gemma 4, #4199) or in schedule (Llama 4, and gpt-oss when its
+    /// `layer_types` do not alternate).
     /// `None` for every uniform family, whose rows
     /// [`Config::layer_attn`] builds from the global fields above, so their
     /// graphs are byte-identical. Read through [`Config::layer_attn`].

@@ -509,18 +509,21 @@ impl Config {
                 ) {
                     vector(&format!("{mp}{}", moe.names.correction_bias), moe.n_experts)?;
                 }
+                let super::moe_families::ExpertBank::Stacked(bank) = moe.names.bank else {
+                    return Err("a recurrent MoE block needs a stacked expert bank".to_string());
+                };
                 match moe.expert_act {
                     ExpertAct::SwiGlu | ExpertAct::ClampedSwiGlu { .. } | ExpertAct::GeGlu => {
                         for projection in ["gate_proj", "up_proj"] {
                             stacked_proj(
-                                &format!("{mp}switch_mlp.{projection}.weight"),
+                                &format!("{mp}{bank}.{projection}.weight"),
                                 moe.n_experts,
                                 moe.intermediate,
                                 h,
                             )?;
                         }
                         stacked_proj(
-                            &format!("{mp}switch_mlp.down_proj.weight"),
+                            &format!("{mp}{bank}.down_proj.weight"),
                             moe.n_experts,
                             h,
                             moe.intermediate,
@@ -528,13 +531,13 @@ impl Config {
                     }
                     ExpertAct::Relu2 => {
                         stacked_proj(
-                            &format!("{mp}switch_mlp.fc1.weight"),
+                            &format!("{mp}{bank}.fc1.weight"),
                             moe.n_experts,
                             moe.intermediate,
                             h,
                         )?;
                         stacked_proj(
-                            &format!("{mp}switch_mlp.fc2.weight"),
+                            &format!("{mp}{bank}.fc2.weight"),
                             moe.n_experts,
                             h,
                             moe.intermediate,

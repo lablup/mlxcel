@@ -4567,10 +4567,10 @@ pub fn emit_decode_batched_with(
                 .to_string(),
         );
     }
-    if c.norm_weightless {
+    if c.layernorm {
         return Err(
-            "the OpenXLA uniform batched decode graph has no LayerNorm without a \
-             weight (OLMo); use the ragged decode graph"
+            "the OpenXLA uniform batched decode graph normalizes with RMSNorm only and has \
+             no LayerNorm (OLMo, StarCoder2, StableLM, Cohere); use the ragged decode graph"
                 .to_string(),
         );
     }

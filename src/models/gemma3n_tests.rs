@@ -187,6 +187,31 @@ fn a_layer_types_list_of_another_length_is_refused() {
     );
 }
 
+/// A KV-shared layer whose type the unshared prefix lacks has no cache to
+/// read, which is a load error, as on the OpenXLA reader (#4254).
+#[test]
+fn a_shared_layer_without_a_donor_is_refused() {
+    let load = |edit: &dyn Fn(&mut TextConfig)| {
+        let mut config: TextConfig = serde_json::from_str(TINY_CONFIG).expect("tiny config parses");
+        edit(&mut config);
+        match Gemma3nLanguageModel::from_weights(&tiny_weights(), &config, "lm") {
+            Ok(_) => panic!("a config without a K/V donor loaded"),
+            Err(err) => err,
+        }
+    };
+    // Every layer shared, and more shared layers than layers.
+    for shared in [4, 5] {
+        let err = load(&|c| c.num_kv_shared_layers = shared);
+        assert!(err.contains("KV-shared layer 0"), "{shared}: {err}");
+    }
+    // Layers 0 and 1 slide, so the full-attention layer 3 has no donor.
+    let err = load(&|c| c.layer_types[1] = "sliding_attention".to_string());
+    assert!(
+        err.contains("KV-shared layer 3 (`full_attention`)"),
+        "{err}"
+    );
+}
+
 fn tiny_batched_model(num_kv_shared_layers: usize) -> Gemma3nModel {
     let mut config: serde_json::Value =
         serde_json::from_str(TINY_CONFIG).expect("tiny config JSON parses");

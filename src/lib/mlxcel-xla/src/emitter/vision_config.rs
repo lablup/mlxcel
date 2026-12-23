@@ -248,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires LLAVA_HF_MODEL_DIR pointing at a llava-hf/llava-interleave-qwen-0.5b checkpoint"]
+    #[ignore = "requires LLAVA_HF_MODEL_DIR pointing at llava-hf/llava-interleave-qwen-0.5b-hf at 1090956d, or its -bf16 conversion"]
     fn pinned_siglip_contract_has_exact_schema() {
         let path = std::env::var_os("LLAVA_HF_MODEL_DIR").expect("LLAVA_HF_MODEL_DIR");
         let config = LlavaVisionConfig::from_model_dir(Path::new(&path)).unwrap();

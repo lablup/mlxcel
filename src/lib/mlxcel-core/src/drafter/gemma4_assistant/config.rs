@@ -312,7 +312,8 @@ impl Gemma4AssistantConfig {
     /// layer reads from shared K/V. Returns `Err` when `text_config` is
     /// absent (the upstream Python raises `ValueError` in that case), or
     /// when its `per_layer_config` is one the drafter cannot represent
-    /// (upstream's `TextConfig.__post_init__` raises there).
+    /// (upstream's `TextConfig.__post_init__` raises there), or when
+    /// `layer_types` does not name every layer.
     pub fn normalize(mut self) -> Result<Self, String> {
         let text_cfg = self
             .text_config
@@ -321,6 +322,11 @@ impl Gemma4AssistantConfig {
         if text_cfg.num_kv_shared_layers == 0 {
             text_cfg.num_kv_shared_layers = text_cfg.num_hidden_layers;
         }
+        mlxcel_model_spec::kv_sharing::check_layer_types_len(
+            "Gemma 4 assistant",
+            text_cfg.layer_types.len(),
+            text_cfg.num_hidden_layers,
+        )?;
         text_cfg.apply_per_layer_config()?;
         Ok(self)
     }

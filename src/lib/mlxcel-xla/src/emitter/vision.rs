@@ -421,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires LLAVA_HF_MODEL_DIR pointing at a llava-hf/llava-interleave-qwen-0.5b checkpoint"]
+    #[ignore = "requires LLAVA_HF_MODEL_DIR pointing at llava-hf/llava-interleave-qwen-0.5b-hf at 1090956d, or its -bf16 conversion"]
     fn pinned_siglip_graph_has_exact_unbatched_output_contract() {
         let config = pinned();
         let mlir = emit_vision(&config);
@@ -467,7 +467,7 @@ mod tests {
 
     #[cfg(feature = "iree")]
     #[test]
-    #[ignore = "requires LLAVA_HF_MODEL_DIR pointing at a llava-hf/llava-interleave-qwen-0.5b checkpoint"]
+    #[ignore = "requires LLAVA_HF_MODEL_DIR pointing at llava-hf/llava-interleave-qwen-0.5b-hf at 1090956d, or its -bf16 conversion"]
     fn pinned_siglip_graph_compiles_for_cpu() {
         let config = pinned();
         let mlir = emit_vision(&config);

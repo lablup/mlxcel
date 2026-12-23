@@ -348,8 +348,18 @@ fn olmo_norms_multiply_by_no_ones() {
         // Both block norms of both layers and the final norm are still there.
         assert_eq!(graph.matches("stablehlo.rsqrt").count(), 5, "{kind}");
     }
-    let err = emit_decode_batched(&c, 2, false).unwrap_err();
-    assert!(err.contains("OLMo"), "{err}");
+}
+
+/// The superseded uniform batched decode normalizes with RMSNorm only, so it
+/// refuses a LayerNorm family, with or without a norm weight.
+#[test]
+fn uniform_batched_decode_refuses_layernorm_families() {
+    let starcoder2 = parse(include_str!("../../assets/starcoder2/config.json"));
+    assert!(starcoder2.layernorm && !starcoder2.norm_weightless);
+    for c in [parse(OLMO), starcoder2] {
+        let err = emit_decode_batched(&c, 2, false).unwrap_err();
+        assert!(err.contains("no LayerNorm"), "{err}");
+    }
 }
 
 #[test]
