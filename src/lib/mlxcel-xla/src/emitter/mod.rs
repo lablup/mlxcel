@@ -3548,7 +3548,9 @@ mod tests {
             .unwrap_or(4);
         let text = std::fs::read_to_string(&cfg_path).expect("read MLXCEL_DUMP_CONFIG");
         let mut cfg = Config::from_json_str(&text).expect("parse MoE config.json");
-        cfg.packed_experts = std::env::var("MLXCEL_DUMP_PACKED_EXPERTS").as_deref() == Ok("1");
+        cfg.declare_packed_experts(
+            std::env::var("MLXCEL_DUMP_PACKED_EXPERTS").as_deref() == Ok("1"),
+        );
         let dispatch = match std::env::var("MLXCEL_MOE_DISPATCH").as_deref() {
             Ok("decode") => moe::MoeDispatch::Decode,
             _ => moe::MoeDispatch::Prefill { chunk: None },

@@ -381,7 +381,8 @@ pub enum WeightScheme {
 /// width, or the MXFP4 / NVFP4 block-float decode.
 ///
 /// `bits` / `group_size` are the top-level pair, which the packed in-graph
-/// paths run when the top-level mode is affine ([`QuantConfig::is_affine`]).
+/// paths run when the top-level mode is affine ([`QuantConfig::is_affine`]),
+/// and a MoE expert bank also when it is MXFP4 ([`QuantConfig::packs_experts`]).
 /// Built by [`QuantConfig::affine`] or from `config.json`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuantConfig {
@@ -1045,7 +1046,7 @@ pub struct Config {
     /// the loader from `MLXCEL_XLA_QUANT`; off for every test config, so the
     /// committed goldens stay byte-identical.
     pub packed_args: bool,
-    /// Whether the MoE expert bank keeps the checkpoint's packed affine tensors
+    /// Whether the MoE expert bank keeps the checkpoint's packed affine or MXFP4 tensors
     /// resident and dequantizes them in the graph (issue #3585). Set by the
     /// loader (`builder::packed_experts_with_override`, on by default for a quantized
     /// MoE checkpoint off Metal) after it confirms every expert tensor is packed;
@@ -2578,15 +2579,16 @@ impl Config {
             && self.short_conv.is_none()
     }
 
-    /// Whether an MLX affine-quantized MoE expert bank can stay packed on device
-    /// (issue #3585): a quantized checkpoint with a MoE config. Independent of
+    /// Whether an MLX affine or MXFP4 MoE expert bank can stay packed on device
+    /// (issues #3585, #4249): a quantized checkpoint with a MoE config, in a
+    /// mode the graph dequantizes ([`QuantConfig::packs_experts`]). Independent of
     /// [`Self::supports_packed_quant`], which excludes MoE and SSM configs for the
     /// attention / MLP projections; the expert bank is a separate gate so a hybrid
     /// such as Nemotron-H keeps its other weights f32 while the bank stays packed.
     pub(crate) fn supports_packed_experts(&self) -> bool {
         self.quantization
             .as_ref()
-            .is_some_and(QuantConfig::is_affine)
+            .is_some_and(QuantConfig::packs_experts)
             && self.moe.is_some()
     }
 
@@ -2605,6 +2607,25 @@ impl Config {
     /// declared args and the uploaded buffers always agree (issue #3585).
     pub(crate) fn packed_expert_bank(&self) -> bool {
         self.packed_experts && self.supports_packed_experts()
+    }
+
+    /// Set [`Self::packed_experts`] with the scale type its mode implies: uint8
+    /// for an MXFP4 bank, unchanged for an affine one. For a config that no
+    /// checkpoint backs (a fixture or a graph dump); the loader reads the type
+    /// from the tensors instead.
+    pub(crate) fn declare_packed_experts(&mut self, packed: bool) {
+        self.packed_experts = packed;
+        if self.packed_expert_bank() && !self.packed_bank_biases() {
+            self.quant_scale_dtype = super::QuantScaleDtype::U8;
+        }
+    }
+
+    /// Whether a packed expert projection has a `biases` part: an affine bank
+    /// does, an MXFP4 one does not (issue #4249).
+    pub(crate) fn packed_bank_biases(&self) -> bool {
+        self.quantization
+            .as_ref()
+            .is_some_and(QuantConfig::packed_biases)
     }
 
     /// Whether the checkpoint's packing matches the native ROCm GEMV kernel

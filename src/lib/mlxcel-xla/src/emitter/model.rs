@@ -42,7 +42,7 @@ use super::delta::{self, DeltaConfig};
 use super::delta_model;
 use super::layer_attn::{AttnWindow, LayerAttn, RopeTableId};
 use super::moe::{self, MoeBiasW, MoeDispatch, MoeLayerW, MoeSharedW, StoredWeight};
-use super::moe_packed::PackedProj;
+use super::moe_packed::{PackedFormat, PackedParts, PackedProj};
 use super::rope;
 use super::ssm::{self, BcdtNormW, Mamba1MixerW, Mamba2MixerW, SsmLayerState, SsmMixerW};
 use super::ssm_rwkv7::Rwkv7MixerW;
@@ -1054,8 +1054,9 @@ fn take_layer_weights(
     plamo2::offset_layer_norms(b, c, lw)
 }
 
-/// Declare the MLX affine triple of a tensor the graph gathers or slices before
-/// dequantizing: the packed `ui32` weight, then its scales and biases. A routed
+/// Declare the packed parts of a tensor the graph gathers or slices before
+/// dequantizing: the packed `ui32` weight, then its scales and, for an affine
+/// tensor, its biases ([`QuantConfig::packed_biases`]). A routed
 /// expert bank (`experts = Some(E)`) is flattened to one expert per row, a plain
 /// matrix keeps `[out, cols]`.
 #[allow(clippy::too_many_arguments)]
@@ -1077,11 +1078,19 @@ fn take_packed_proj(
     let meta_ty = Ty::new(shape(in_ / qc.group_size), c.quant_scale_dtype.elt());
     let packed = take_arg(decls, idx, packed_ty, loc.clone());
     let scales = take_arg(decls, idx, meta_ty.clone(), format!("{loc}.scales"));
-    let biases = take_arg(decls, idx, meta_ty, format!("{loc}.biases"));
+    let format = if qc.packed_biases() {
+        PackedFormat::Affine {
+            biases: take_arg(decls, idx, meta_ty, format!("{loc}.biases")),
+        }
+    } else {
+        PackedFormat::Mxfp4
+    };
     PackedProj {
-        packed,
-        scales,
-        biases,
+        parts: PackedParts {
+            packed,
+            scales,
+            format,
+        },
         experts,
         out,
         in_,
@@ -1097,8 +1106,8 @@ fn take_packed_proj(
 /// `weight_specs` (`weights.rs`) so the loaded buffers line up with the emitted args.
 ///
 /// With the packed expert bank (issue #3585, `Config::packed_expert_bank`) each
-/// routed and shared-expert projection is instead the MLX affine triple, packed
-/// then scales then biases, in the same position: a routed bank flattened to
+/// routed and shared-expert projection is instead its packed parts, packed then
+/// scales then (affine only) biases, in the same position: a routed bank flattened to
 /// `[E, out * in_packed]` / `[E, out * n_groups]`, a shared projection
 /// `[out, in_packed]` / `[out, n_groups]`. The router and the shared expert's
 /// sigmoid gate stay f32 in both modes.
