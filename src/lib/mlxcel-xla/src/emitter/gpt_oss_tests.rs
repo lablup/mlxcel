@@ -23,11 +23,13 @@ use super::model::{
     ScoreLayoutForTests, attention_probs_for_tests, attn_softmax, consts_for_tests,
 };
 use super::{emit_decode, emit_decode_batched, emit_decode_ragged, emit_prefill};
-use crate::weights::weight_specs;
+use crate::weights::{QuantPart, weight_specs};
 
 const TINY: &str = include_str!("../../assets/gpt-oss-tiny/config.json");
 /// The same model at packable widths with an affine 4-bit bank.
 const PACKED_TINY: &str = include_str!("../../assets/gpt-oss-packed-tiny/config.json");
+/// The same widths with eight experts, top-4 routing and an mxfp4 bank.
+const MXFP4_TINY: &str = include_str!("../../assets/gpt-oss-mxfp4-tiny/config.json");
 
 fn tiny() -> Config {
     Config::from_json_str(TINY).unwrap_or_else(|e| panic!("gpt-oss-tiny parses: {e}"))
@@ -393,4 +395,230 @@ fn packed_bank_adds_the_expert_biases_in_both_dispatches() {
         .filter(|l| l.contains("stablehlo.slice") && l.contains(&format!("({bias})")))
         .count();
     assert!(slices >= 6, "prefill slices the bias per chunk: {slices}");
+}
+
+/// [`MXFP4_TINY`] with its bank packed, as the loader records it.
+fn packed_mxfp4() -> Config {
+    let mut c = Config::from_json_str(MXFP4_TINY).unwrap();
+    assert!(c.supports_packed_experts() && !c.supports_packed_quant());
+    c.declare_packed_experts(true);
+    c
+}
+
+/// An mxfp4 bank stays packed without biases (issue #4249): the decode graphs
+/// gather the rows of the `top_k` routed experts only, the prefill graph walks
+/// the bank in slices, and each projection takes two args where the affine one
+/// takes three.
+#[test]
+fn packed_mxfp4_decode_gathers_only_the_routed_experts() {
+    let c = packed_mxfp4();
+    let (experts, top_k) = {
+        let m = c.moe.as_ref().unwrap();
+        (m.n_experts, m.top_k)
+    };
+    assert_eq!((experts, top_k), (8, 4));
+    // 64 rows of 64 columns: 8 words and 2 groups of 32 per row.
+    let (words, groups) = (64 * 8, 64 * 2);
+    // Results of the gathers over a packed operand, `(rows, columns)`.
+    let gathered = |g: &str, elt: &str| -> Vec<(usize, usize)> {
+        g.lines()
+            .filter(|l| l.contains("\"stablehlo.gather\"") && l.contains(&format!("x{elt}>,")))
+            .map(|l| {
+                let ty = l.rsplit_once("tensor<").unwrap().1;
+                let mut dims = ty.split('x').map(|d| d.parse().ok());
+                (dims.next().unwrap().unwrap(), dims.next().unwrap().unwrap())
+            })
+            .collect()
+    };
+    // Three rows gather 12 experts, a count no bank dimension shares.
+    let ragged_rows = 3;
+    let decode = emit_decode(&c, false);
+    let ragged = emit_decode_ragged(&c, ragged_rows, false).unwrap();
+    for (kind, g, n) in [("decode", &decode, 1), ("ragged", &ragged, ragged_rows)] {
+        // gate, up and down in each of two layers.
+        assert_eq!(gathered(g, "ui32"), vec![(n * top_k, words); 6], "{kind}");
+        assert_eq!(gathered(g, "ui8"), vec![(n * top_k, groups); 6], "{kind}");
+        assert!(
+            !g.contains("8x64x64xf32"),
+            "{kind} never holds the f32 bank"
+        );
+    }
+    let prefill = emit_prefill(&c, false);
+    assert!(gathered(&prefill, "ui32").is_empty() && gathered(&prefill, "ui8").is_empty());
+    for g in [&decode, &ragged, &prefill] {
+        assert!(!g.contains(".biases"), "mxfp4 has no biases");
+        assert_eq!(
+            g.matches("tensor<256x1xf32>\n").count(),
+            1,
+            "one scale table"
+        );
+        assert_eq!(g.matches(".scales\")").count(), 6);
+        assert!(g.contains(&format!(
+            "tensor<8x{words}xui32> loc(\"params['layers'][0]['moe_up']"
+        )));
+        assert!(g.contains(&format!(
+            "tensor<8x{groups}xui8> loc(\"params['layers'][0]['moe_up']"
+        )));
+    }
+    // The loader uploads the same args in the same order.
+    let parts: Vec<(String, QuantPart)> = weight_specs(&c)
+        .iter()
+        .filter_map(|s| s.quant_raw_part().map(|(n, p)| (n.to_string(), p)))
+        .collect();
+    let want: Vec<(String, QuantPart)> = (0..2)
+        .flat_map(|layer| ["gate_proj", "up_proj", "down_proj"].map(|proj| (layer, proj)))
+        .flat_map(|(layer, proj)| {
+            let stem = format!("model.layers.{layer}.mlp.experts.{proj}");
+            [
+                (format!("{stem}.weight"), QuantPart::Packed),
+                (format!("{stem}.scales"), QuantPart::Scales),
+            ]
+        })
+        .collect();
+    assert_eq!(parts, want);
+}
+
+/// The packed mxfp4 bank computes the clamped SwiGLU experts of the bank the
+/// host decoder dequantizes, on both dispatches (issue #4249).
+#[test]
+fn packed_mxfp4_experts_match_a_host_reference() {
+    use super::moe::{MoeBiasW, MoeDispatch, MoeLayerW, StoredWeight};
+    use super::moe_packed::{PackedFormat, PackedParts, PackedProj, routed_experts};
+    use super::moe_routing::Route;
+    use crate::weights_block_float::dequantize_block_float_stacked;
+    use mlxcel_model_spec::gpt_oss::{SWIGLU_ALPHA, clamped_swiglu};
+
+    let c = packed_mxfp4();
+    let moe = c.moe.as_ref().unwrap();
+    // Three tokens, the bank's eight experts, and square 64-wide projections.
+    let (n, e, w) = (3usize, moe.n_experts, 64usize);
+    let mut state = 0x9E37_79B9_u32;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    };
+    let mut b = Builder::new();
+    let k = consts_for_tests(&mut b, &c);
+    let mut args: Vec<Tensor> = Vec::new();
+    let mut take = |t: Tensor, elt: &'static str| {
+        let v = Builder::arg(args.len(), Ty::new(t.shape.clone(), elt));
+        args.push(t);
+        v
+    };
+    // The gate, up and down banks: random codes under scales near 2^-7, and
+    // the same bytes through the loader's decoder.
+    let spec = c.quantization.as_ref().unwrap().packed_spec();
+    let mut host: Vec<Vec<f32>> = Vec::new();
+    let mut bank = || {
+        let words: Vec<u32> = (0..e * w * w / 8).map(|_| next()).collect();
+        let scales: Vec<u8> = (0..e * w * w / 32)
+            .map(|_| 118 + (next() % 6) as u8)
+            .collect();
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let dense = dequantize_block_float_stacked(&bytes, &scales, e, w, w / 8, spec, None);
+        host.push(dense.unwrap());
+        let scales = scales.iter().map(|&s| f32::from(s)).collect();
+        StoredWeight::Packed(PackedProj {
+            parts: PackedParts {
+                packed: take(Tensor::from_u32(vec![e, w * w / 8], &words), "ui32"),
+                scales: take(Tensor::new(vec![e, w * w / 32], scales), "ui8"),
+                format: PackedFormat::Mxfp4,
+            },
+            experts: Some(e),
+            out: w,
+            in_: w,
+            bits: spec.bits,
+            group_size: spec.group_size,
+        })
+    };
+    let (gate, up, down) = (bank(), bank(), bank());
+    let ramp = |len: usize, step: f32| -> Vec<f32> {
+        (0..len).map(|i| ((i % 17) as f32 - 8.0) * step).collect()
+    };
+    let bias = [0.02, 0.03, 0.05].map(|step| ramp(e * w, step));
+    let hidden = ramp(n * w, 0.125);
+    let picks = [[5usize, 0, 7, 2], [1, 6, 3, 4], [7, 5, 1, 0]];
+    let weights = [
+        [0.5f32, 0.25, 0.125, 0.125],
+        [0.4, 0.3, 0.2, 0.1],
+        [0.7, 0.1, 0.1, 0.1],
+    ];
+    let hn = take(Tensor::new(vec![n, w], hidden.clone()), "f32");
+    let mut stacked = |i: usize| take(Tensor::new(vec![e, w], bias[i].clone()), "f32");
+    let (gate_bias, up_bias, down_bias) = (stacked(0), stacked(1), stacked(2));
+    let column = |j: usize| (0..n).map(move |t| (t, j));
+    let mut route = Route {
+        idx: Vec::new(),
+        onehots: Vec::new(),
+        weights: Vec::new(),
+        zeros: None,
+    };
+    for j in 0..moe.top_k {
+        let ids = column(j).map(|(t, j)| picks[t][j] as f32).collect();
+        route.idx.push(take(Tensor::new(vec![n], ids), "i32"));
+        let hot = (0..n * e).map(|i| f32::from(picks[i / e][j] == i % e));
+        let hot = Tensor::new(vec![n, e], hot.collect());
+        route.onehots.push(take(hot, "i1"));
+        let share = column(j).map(|(t, j)| weights[t][j]).collect();
+        route.weights.push(take(Tensor::new(vec![n], share), "f32"));
+    }
+    let layer = MoeLayerW {
+        router: hn.clone(),
+        correction_bias: None,
+        w_gate: Some(gate),
+        w_up: up,
+        w_down: down,
+        shared: None,
+        bias: Some(MoeBiasW {
+            router: hn.clone(),
+            gate: Some(gate_bias),
+            up: up_bias,
+            down: down_bias,
+        }),
+        router_scale: None,
+        per_expert_scale: None,
+        parallel_norms: None,
+    };
+
+    let project = |p: usize, x: &[f32], expert: usize| -> Vec<f32> {
+        (0..w)
+            .map(|row| {
+                let at = (expert * w + row) * w;
+                let dot: f32 = (0..w).map(|i| host[p][at + i] * x[i]).sum();
+                dot + bias[p][expert * w + row]
+            })
+            .collect()
+    };
+    let mut want = vec![0f32; n * w];
+    for t in 0..n {
+        for j in 0..moe.top_k {
+            let x = &hidden[t * w..][..w];
+            let (g, u) = (project(0, x, picks[t][j]), project(1, x, picks[t][j]));
+            let act: Vec<f32> = g
+                .iter()
+                .zip(&u)
+                .map(|(&g, &u)| clamped_swiglu(g, u, 7.0, SWIGLU_ALPHA))
+                .collect();
+            for (i, y) in project(2, &act, picks[t][j]).iter().enumerate() {
+                want[t * w + i] += weights[t][j] * y;
+            }
+        }
+    }
+    assert!(want.iter().any(|v| v.abs() > 0.5), "a real output");
+    for dispatch in [
+        MoeDispatch::Decode,
+        MoeDispatch::Prefill { chunk: Some(3) },
+        MoeDispatch::Prefill { chunk: Some(e) },
+    ] {
+        let out = routed_experts(&mut b, moe, &layer, &k, &hn, &route, n, w, dispatch);
+        let got = Eval::new(b.body(), args.clone()).get(&out.name);
+        assert_eq!(got.shape, [n, w]);
+        for (i, (g, r)) in got.data.iter().zip(&want).enumerate() {
+            // The sums run in different orders.
+            let close = (g - r).abs() <= 1e-4 * r.abs().max(1.0);
+            assert!(close, "{dispatch:?} at {i}: {g}, want {r}");
+        }
+    }
 }

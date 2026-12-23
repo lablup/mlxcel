@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Element type of the MLX affine `scales` / `biases` on the packed in-graph
-//! dequant path (issue #603).
+//! Element type of the `scales` / `biases` on the packed in-graph dequant path
+//! (issue #603).
 //!
 //! `config.json` does not record whether a checkpoint stores its affine
 //! metadata as f16, bf16 or f32 (mlx-lm writes bf16 for Qwen3, Gemma3-27B and
@@ -32,6 +32,8 @@ pub enum QuantScaleDtype {
     Bf16,
     /// f32, which the LFM2 / LFM2-MoE conversions store (issue #4250).
     F32,
+    /// uint8 E8M0 exponents, the scales of an MXFP4 expert bank (issue #4249).
+    U8,
 }
 
 impl QuantScaleDtype {
@@ -42,25 +44,27 @@ impl QuantScaleDtype {
             Self::F16 => "f16",
             Self::Bf16 => "bf16",
             Self::F32 => "f32",
+            Self::U8 => "ui8",
         }
     }
 
     /// The per-weight dtype code the loader hands to `xla_upload_one_weight_impl`
-    /// in `csrc/xla_iree.c` (0 f32, 1 f16, 2 packed u32, 3 bf16).
+    /// in `csrc/xla_iree.c` (0 f32, 1 f16, 2 packed u32, 3 bf16, 4 uint8).
     #[must_use]
     pub fn weight_dtype_code(self) -> i32 {
         match self {
             Self::F16 => 1,
             Self::Bf16 => 3,
             Self::F32 => 0,
+            Self::U8 => 4,
         }
     }
 }
 
 /// Resolve the single scale dtype of the packed path from the dtype of every
 /// `scales` / `biases` tensor it uploads. Each entry is the tensor name and its
-/// dtype, `None` when the dtype is none of f16, bf16 and f32 (named in the error
-/// by `raw`). An empty list keeps the f16 default, so an unquantized checkpoint is
+/// dtype, `None` when the dtype is none of f16, bf16, f32 and uint8 (named in the
+/// error by `raw`). An empty list keeps the f16 default, so an unquantized checkpoint is
 /// unaffected.
 ///
 /// A checkpoint mixing metadata dtypes is rejected: the emitter declares
@@ -75,7 +79,8 @@ where
     for (name, dtype, raw) in parts {
         let Some(dtype) = dtype else {
             return Err(format!(
-                "{name} is {raw}; the packed path accepts F16, BF16 or F32 scales/biases"
+                "{name} is {raw}; the packed path accepts F16, BF16 or F32 scales/biases, or \
+                 U8 mxfp4 scales"
             ));
         };
         match first {
@@ -221,6 +226,11 @@ mod tests {
             QuantScaleDtype::F32.weight_dtype_code(),
             "IREE_HAL_ELEMENT_TYPE_FLOAT_32",
             4,
+        );
+        case(
+            QuantScaleDtype::U8.weight_dtype_code(),
+            "IREE_HAL_ELEMENT_TYPE_UINT_8",
+            1,
         );
     }
 }
