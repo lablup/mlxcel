@@ -169,11 +169,22 @@ fn soft_window(
     rows: &[(Vec<i32>, i32)],
     max_tokens: usize,
 ) -> Result<(Vec<Vec<i32>>, DFlashRowsSummary), DrafterError> {
+    soft_window_until(generator, rows, &vec![max_tokens; rows.len()], &[])
+}
+
+/// [`soft_window`] with a budget per row and stop tokens.
+fn soft_window_until(
+    generator: &mut DFlashRowsGenerator,
+    rows: &[(Vec<i32>, i32)],
+    budgets: &[usize],
+    stop_tokens: &[i32],
+) -> Result<(Vec<Vec<i32>>, DFlashRowsSummary), DrafterError> {
     let cancel = AtomicBool::new(false);
     let history = generator.sampler.needs_token_history();
     let live = rows
         .iter()
-        .map(|(prompt, first_bonus)| DFlashRow {
+        .zip(budgets)
+        .map(|((prompt, first_bonus), &max_tokens)| DFlashRow {
             caches: vec![prompt.clone()],
             first_bonus: *first_bonus,
             prompt_len: prompt.len(),
@@ -185,7 +196,7 @@ fn soft_window(
         })
         .collect();
     let mut tokens = vec![Vec::new(); rows.len()];
-    let summary = generator.run(&SoftTarget, &Lm, live, &[], &mut |row, out| {
+    let summary = generator.run(&SoftTarget, &Lm, live, stop_tokens, &mut |row, out| {
         tokens[row] = out.tokens;
     })?;
     Ok((tokens, summary))
@@ -311,6 +322,72 @@ fn a_filtered_seeded_row_does_not_depend_on_the_switch_or_its_neighbours() {
     let (alone, _) =
         soft_window(&mut soft_generator(&sampler, only(4)), &rows[1..], 41).expect("window");
     assert_eq!(alone, expected[1..]);
+}
+
+/// Rows that leave at different times, by budget or by stop token, while the
+/// window goes from drafted rounds to classic steps and back: each row still
+/// prints its own request's text, so its position and history follow every
+/// partial accept and every step.
+#[test]
+fn rows_that_leave_across_drafts_and_steps_keep_their_text() {
+    let penalty = SamplingConfig {
+        presence_penalty: 0.8,
+        frequency_penalty: 0.1,
+        ..SamplingConfig::greedy()
+    };
+    let seeded = SamplingConfig {
+        seed: Some(11),
+        ..SamplingConfig::default()
+    };
+    let seeded_penalty = SamplingConfig {
+        repetition_penalty: 1.3,
+        ..seeded.clone()
+    };
+    let filtered = SamplingConfig {
+        top_k: 3,
+        ..seeded.clone()
+    };
+    let rows = soft_rows();
+    // Three rows draft, two step, the last one drafts again, and the reverse.
+    let three_and_one = vec![vec![], vec![2], vec![], vec![4]];
+    let only_two = vec![vec![], vec![], vec![3], vec![]];
+    for (name, sampler) in [
+        ("greedy, penalties", &penalty),
+        ("seeded", &seeded),
+        ("seeded, penalty", &seeded_penalty),
+        ("seeded, filter", &filtered),
+    ] {
+        // Each row alone, on classic steps only.
+        let alone: Vec<Vec<i32>> = rows
+            .iter()
+            .map(|row| {
+                let mut generator = soft_generator(sampler, only(1));
+                let (tokens, _) =
+                    soft_window(&mut generator, std::slice::from_ref(row), 41).expect("row");
+                tokens.concat()
+            })
+            .collect();
+        for widths in [&three_and_one, &only_two] {
+            let mut generator = soft_generator(sampler, widths.clone());
+            let budgets = [41, 9, 22];
+            let (tokens, summary) =
+                soft_window_until(&mut generator, &rows, &budgets, &[]).expect("window");
+            for ((tokens, alone), budget) in tokens.iter().zip(&alone).zip(budgets) {
+                assert_eq!(tokens, &alone[..budget - 1], "{name}, budget {budget}");
+            }
+            assert!(summary.drafted_rounds > 0 && summary.classic_steps > 0);
+
+            for stop in 0..SOFT_VOCAB as i32 {
+                let (tokens, _) =
+                    soft_window_until(&mut generator, &rows, &[41; 3], &[stop]).expect("window");
+                for ((tokens, alone), (_, bonus)) in tokens.iter().zip(&alone).zip(&rows) {
+                    let end = alone.iter().position(|&t| t == stop).map_or(40, |i| i + 1);
+                    let end = if *bonus == stop { 0 } else { end };
+                    assert_eq!(tokens, &alone[..end], "{name}, stop {stop}");
+                }
+            }
+        }
+    }
 }
 
 /// A feedback sampler's state cannot follow the rows, so the window refuses
