@@ -276,6 +276,39 @@ fn lfm2_checkpoint_bounds_the_conv_state_by_the_stored_kernel() {
     assert!(error.contains("conv_bias"), "{error}");
 }
 
+/// An OptiQ export stores a few layers' conv projections at 8 bits under a
+/// 4-bit default (issue #4298); each is checked at its module's own width.
+#[test]
+fn lfm2_checks_a_mixed_width_conv_projection_at_its_declared_width() {
+    let module = "model.layers.0.conv.in_proj";
+    let mut shapes = lfm2_shapes([16, 3, 1]);
+    for (name, shape) in &mut shapes {
+        if name == &format!("{module}.weight") {
+            *shape = vec![48, 4];
+        }
+    }
+    shapes.push((format!("{module}.scales"), vec![48, 1]));
+    shapes.push((format!("{module}.biases"), vec![48, 1]));
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_safetensors(&dir.path().join("model.safetensors"), &shapes);
+    let quantized = |declared: bool| {
+        parse(&edit(LFM2, |o| {
+            let mut q = serde_json::json!({"bits": 4, "group_size": 16});
+            if declared {
+                q[module] = serde_json::json!({"bits": 8, "group_size": 16});
+            }
+            o.insert("quantization".into(), q);
+        }))
+    };
+    quantized(true)
+        .validate_recurrent_checkpoint(dir.path())
+        .expect("the declared width is honored");
+    let error = quantized(false)
+        .validate_recurrent_checkpoint(dir.path())
+        .expect_err("an 8-bit projection read at the 4-bit default");
+    assert!(error.contains(module), "{error}");
+}
+
 #[test]
 fn unsupported_variants_are_refused_with_a_reason() {
     let scaled = edit(LFM2, |o| {

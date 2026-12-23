@@ -285,6 +285,16 @@ fn dequantize_affine_tensor(
     Ok((d, vec![out, in_]))
 }
 
+/// The input width of the expert projection in `slot`, as the graph sizes it.
+fn expert_input_width(config: &crate::emitter::Config, slot: ExpertSlot) -> Option<usize> {
+    let moe = config.moe.as_ref()?;
+    match slot {
+        ExpertSlot::Down => Some(moe.intermediate),
+        ExpertSlot::SharedDown => moe.shared.map(|shared| shared.intermediate),
+        _ => Some(config.hidden),
+    }
+}
+
 /// Resolve every tensor `cfg` declares packed from the checkpoint's headers, or
 /// say by name why the packed in-graph paths cannot run one: the caller then
 /// dequantizes at load.
@@ -351,8 +361,9 @@ pub(super) fn resolve_packed_specs(
         ),
         RuntimeConfig::Gemma3n(_) => (crate::checkpoint_root::CheckpointRoot::IDENTITY, None),
     };
-    // The checkpoint name and spec of a packed tensor; `None` when it is absent.
-    let resolve = |name: &str| -> Result<Option<(String, QuantSpec)>, String> {
+    // The checkpoint name, spec and packed `u32` columns of a packed tensor;
+    // `None` when it is absent.
+    let resolve = |name: &str| -> Result<Option<(String, QuantSpec, usize)>, String> {
         let Some((checkpoint, (_, shape))) =
             crate::emitter::header_checkpoint_tensor(&header, root, name, experts)?
         else {
@@ -363,14 +374,15 @@ pub(super) fn resolve_packed_specs(
         };
         let spec =
             crate::emitter::resolve_header_tensor(quant.plan(), &header, prefix, &shape, experts)?;
-        Ok(Some((checkpoint, spec)))
+        let cols = shape.last().copied().unwrap_or(0);
+        Ok(Some((checkpoint, spec, cols)))
     };
     let top = quant.packed_spec();
     if !others.is_empty() {
         check_packed_spec(top)?;
     }
     for name in &others {
-        if let Some((checkpoint, spec)) = resolve(name)?
+        if let Some((checkpoint, spec, _)) = resolve(name)?
             && spec != top
         {
             return Err(format!(
@@ -381,10 +393,24 @@ pub(super) fn resolve_packed_specs(
     // One tensor of each kind, to name when the bank mixes affine and mxfp4.
     let (mut top_mode, mut other_mode) = (false, None);
     for (layer, slot, name) in &bank {
-        let Some((checkpoint, spec)) = resolve(name)? else {
+        // `resolve_packed_parts` has already required every packed tensor to be
+        // stored packed, so an absent one cannot leave the bank half recorded.
+        let Some((checkpoint, spec, cols)) = resolve(name)? else {
             continue;
         };
         check_packed_spec(spec).map_err(|why| format!("{checkpoint} is {spec}, and {why}"))?;
+        // The graph sizes the packed parts from the config's width, so a tensor
+        // of another width must not reach it.
+        if let RuntimeConfig::Dense(config) = cfg
+            && let Some(width) = expert_input_width(config, *slot)
+            && (cols.checked_mul(32) != width.checked_mul(spec.bits)
+                || !width.is_multiple_of(spec.group_size))
+        {
+            return Err(format!(
+                "{checkpoint} is {spec} with {cols} packed columns, which is not the input width \
+                 {width} config.json implies"
+            ));
+        }
         if spec.mode == top.mode {
             top_mode = true;
         } else if other_mode.is_none() {

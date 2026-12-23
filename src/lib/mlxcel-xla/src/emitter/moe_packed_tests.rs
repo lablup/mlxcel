@@ -348,8 +348,8 @@ fn a_filled_uniform_table_emits_the_same_bytes() {
 }
 
 /// Each projection is declared at its own width and group: an 8-bit `down` has
-/// twice the packed columns of the 4-bit `gate` and `up`, and only it unpacks
-/// with the 0xFF mask (issue #4298).
+/// twice the packed columns of the 4-bit `gate` and `up`, and the 0xFF mask of
+/// an 8-bit unpack appears only in the mixed graph (issue #4298).
 #[test]
 fn a_mixed_width_bank_declares_each_projection_at_its_own_width() {
     // Layer 1 is uniform; the shared `up` has a group of its own.
@@ -387,7 +387,8 @@ fn a_mixed_width_bank_declares_each_projection_at_its_own_width() {
 }
 
 /// The rows both dispatches read from a 4-bit and an 8-bit bank are the host
-/// decoder's, bit for bit.
+/// decoder's, bit for bit. This is a regression check on the unpack: the test
+/// above covers which width each projection gets.
 #[test]
 fn mixed_width_rows_equal_the_host_dequant() {
     // Four experts of [3, 32], and the experts to gather, with a repeat.

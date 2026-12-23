@@ -512,6 +512,24 @@ mod tests {
         }
     }
 
+    /// The graph sizes a packed bank from config.json, so a tensor of another
+    /// width is named here instead of reaching the compiler.
+    #[test]
+    fn a_bank_of_another_width_than_the_config_does_not_pack() {
+        let (dir, mut cfg) = dots1_checkpoint("other-width", 4, &[], "BF16");
+        let RuntimeConfig::Dense(config) = &mut cfg else {
+            unreachable!()
+        };
+        config.moe.as_mut().unwrap().intermediate = 64;
+        cfg.set_packed_experts(Some(PackedExpertSpecs::new()));
+        let err = resolve_packed_specs(&dir, &cfg).unwrap_err();
+        assert!(
+            err.contains("experts.down_proj.weight") && err.contains("input width 64"),
+            "{err}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A quantized bank that is not requested packed is dequantized, so an
     /// unfittable one is refused, naming the switch that turned packing off
     /// (issue #4243). Llama 4 Scout would otherwise allocate about 410 GB.
