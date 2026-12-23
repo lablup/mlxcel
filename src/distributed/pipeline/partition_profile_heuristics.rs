@@ -24,6 +24,7 @@
 //! `super::partition_profile::build_adjacency`
 
 use mlxcel_model_spec::kv_sharing::{first_kv_shared_layer, kv_donor};
+use mlxcel_model_spec::llama4::{interleaved_moe_layer, moe_layer_mask};
 use serde_json::Value;
 
 use crate::models::deepseek_v32::IndexerType;
@@ -152,9 +153,21 @@ pub(super) fn build_per_layer_bytes(
                 moe_expert_block_bytes(hidden_size, moe_intermediate, experts, bits_per_weight);
             let dense_mlp_only = dense_mlp_bytes(hidden_size, dense_intermediate, bits_per_weight);
             let moe_mlp_only = dense_mlp_bytes(hidden_size, moe_intermediate, bits_per_weight);
-            for (i, slot) in out.iter_mut().enumerate() {
-                let is_moe_step = step > 0 && (i % step) == (step - 1);
-                if is_moe_step {
+            // The loader's schedule. A malformed list is the loader's error to
+            // report; the estimate falls back to the interleave step.
+            let declared: Option<Vec<u64>> = text
+                .and_then(|t| t.get("moe_layers"))
+                .or_else(|| root.get("moe_layers"))
+                .and_then(|v| v.as_array())
+                .and_then(|layers| layers.iter().map(Value::as_u64).collect());
+            let is_moe =
+                moe_layer_mask(declared.as_deref(), step, num_layers).unwrap_or_else(|_| {
+                    (0..num_layers)
+                        .map(|li| interleaved_moe_layer(li, step))
+                        .collect()
+                });
+            for (slot, is_moe) in out.iter_mut().zip(is_moe) {
+                if is_moe {
                     *slot = dense_layer_bytes
                         .saturating_sub(moe_mlp_only)
                         .saturating_add(expert_block);

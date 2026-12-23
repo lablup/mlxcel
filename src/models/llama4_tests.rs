@@ -123,7 +123,7 @@ mod snapshot_prompt_cache {
     /// grouping lint that `1335_01` does.
     const SEQ_BASE: u64 = 1_335_000;
 
-    use super::super::{Llama4Cache, Llama4CxxModel, Llama4Wrapper, TextArgs};
+    use super::super::{FeedForward, Llama4Cache, Llama4CxxModel, Llama4Wrapper, TextArgs};
     use crate::models::pooled_model::Pooled;
     use mlxcel_core::cache::{KVCacheMode, SequenceId};
     use mlxcel_core::generate::{LanguageModel, ModelStateSnapshot};
@@ -164,7 +164,11 @@ mod snapshot_prompt_cache {
     }
 
     fn synthetic_args(layers: usize) -> TextArgs {
-        serde_json::from_value(serde_json::json!({
+        serde_json::from_value(synthetic_config(layers)).expect("synthetic Llama 4 config parses")
+    }
+
+    fn synthetic_config(layers: usize) -> serde_json::Value {
+        serde_json::json!({
             "model_type": "llama4",
             "hidden_size": HIDDEN,
             "num_hidden_layers": layers,
@@ -180,8 +184,7 @@ mod snapshot_prompt_cache {
             "interleave_moe_layer_step": 1,
             "num_local_experts": EXPERTS,
             "num_experts_per_tok": 1,
-        }))
-        .expect("synthetic Llama 4 config must parse")
+        })
     }
 
     fn synthetic_weights(layers: usize) -> WeightMap {
@@ -499,6 +502,59 @@ mod snapshot_prompt_cache {
         for (s, w) in stepped.iter().zip(&whole) {
             assert!((s - w).abs() < 2e-3, "{s} != {w}");
         }
+    }
+
+    /// The MoE layers follow `moe_layers`, else `interleave_moe_layer_step`
+    /// (issue #4302): transformers' `Llama4TextConfig` documents that the list
+    /// overrides the step, and `Llama4TextDecoderLayer` tests
+    /// `layer_idx in config.moe_layers`. A zero step without a list has no MoE
+    /// layer, as in vLLM and the OpenXLA reader. A dense layer's MLP is under
+    /// `feed_forward`, where the Maverick checkpoints keep it.
+    #[test]
+    fn llama4_moe_layers_follow_the_list_or_the_step() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+        let mut weights = synthetic_weights(4);
+        for layer in 0..4 {
+            let dense = format!("language_model.model.layers.{layer}.feed_forward");
+            for (proj, shape) in [
+                ("gate_proj", [INTER, HIDDEN]),
+                ("up_proj", [INTER, HIDDEN]),
+                ("down_proj", [HIDDEN, INTER]),
+            ] {
+                weights.insert(format!("{dense}.{proj}.weight"), tensor(&shape, 900));
+            }
+        }
+        let moe = |list: Option<&[u64]>, step: Option<u64>| -> Result<Vec<bool>, String> {
+            let mut config = synthetic_config(4);
+            config["moe_layers"] = serde_json::json!(list);
+            match step {
+                Some(step) => config["interleave_moe_layer_step"] = step.into(),
+                None => {
+                    let config = config.as_object_mut().expect("object");
+                    config.remove("interleave_moe_layer_step");
+                }
+            }
+            let args: TextArgs = serde_json::from_value(config).map_err(|e| e.to_string())?;
+            let model = Llama4CxxModel::from_weights(&weights, &args)?;
+            Ok(model
+                .layers
+                .iter()
+                .map(|l| matches!(l.feed_forward, FeedForward::MoE(_)))
+                .collect())
+        };
+
+        for (list, step, want) in [
+            (Some(&[0, 2][..]), Some(1), [true, false, true, false]),
+            (Some(&[0, 2]), Some(0), [true, false, true, false]),
+            (Some(&[]), Some(1), [false; 4]),
+            (None, Some(0), [false; 4]),
+            (None, Some(2), [false, true, false, true]),
+            (None, None, [true; 4]),
+        ] {
+            assert_eq!(moe(list, step), Ok(want.to_vec()), "{list:?} {step:?}");
+        }
+        let err = moe(Some(&[7]), Some(1)).expect_err("layer 7 of 4");
+        assert!(err.contains("moe_layers"), "{err}");
     }
 
     #[test]
