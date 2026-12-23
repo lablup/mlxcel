@@ -24,10 +24,15 @@ use super::*;
 use crate::models::embedding_test_support::mlx_test_guard;
 use mlxcel_core::weights::WeightMap;
 
-const VOCAB: usize = 16;
-const WINDOW: usize = 24;
+pub(super) const VOCAB: usize = 16;
+pub(super) const WINDOW: usize = 24;
 
 fn gqa16_model() -> MuseGlimmerTextModel {
+    gqa16_model_in(mlxcel_core::dtype::BFLOAT16)
+}
+
+/// The decoder with its floating-point weights in `dtype`.
+pub(super) fn gqa16_model_in(dtype: i32) -> MuseGlimmerTextModel {
     let config: MuseGlimmerTextConfig = serde_json::from_value(serde_json::json!({
         "model_type": "muse_glimmer_text",
         "hidden_size": 64,
@@ -54,7 +59,7 @@ fn gqa16_model() -> MuseGlimmerTextModel {
     // block width, which isolates the attention step under test.
     let mut weights: WeightMap = spec_weights(&config)
         .into_iter()
-        .map(|(name, w)| (name, mlxcel_core::astype(&w, mlxcel_core::dtype::BFLOAT16)))
+        .map(|(name, w)| (name, mlxcel_core::astype(&w, dtype)))
         .collect();
     let names: Vec<String> = weights
         .keys()

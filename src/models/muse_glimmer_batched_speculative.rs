@@ -39,9 +39,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use mlxcel_core::MlxArray;
 use mlxcel_core::drafter::dflash::RowSpeculativeTarget;
 use mlxcel_core::drafter::dflash::muse::MUSE_ASSISTANT_INITIAL_BLOCK_SIZE;
-use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::speculative::{
     PROBE_CHAIN_HORIZON, ProbeChainKey, VerifyOutput, speculative_buffer_size,
@@ -100,19 +100,6 @@ fn widths_for(requested: usize, override_width: Option<usize>) -> Vec<usize> {
             .rev()
             .collect(),
     }
-}
-
-/// A bit-identical copy of `array` in a buffer of its own. A slice (and an
-/// MLX `copy` or `contiguous` of a row-contiguous slice) shares its parent's
-/// buffer, so keeping one row of a large slab keeps the whole slab; reading
-/// the row back and rebuilding it does not. `array` must be evaluated.
-///
-/// Used by: the server's row-window prefill
-/// (`dflash_rows::run_dflash_rows_on_target`).
-pub(crate) fn owned_copy(array: &MlxArray) -> UniquePtr<MlxArray> {
-    let shape = mlxcel_core::array_shape(array);
-    let dtype = mlxcel_core::array_dtype(array);
-    mlxcel_core::from_bytes(&mlxcel_core::array_to_raw_bytes(array), &shape, dtype)
 }
 
 /// The caches of the window probe's rows, prefilled once each. A row's draw
@@ -329,8 +316,14 @@ impl MuseGlimmerTextModel {
                     let mut caches = self.make_speculative_caches();
                     self.enable_speculative_buffers(&mut caches, buffer);
                     let input = mlxcel_core::from_slice_i32(prompt, &[1, prompt.len() as i32]);
-                    let out = self.forward_speculative(&input, &mut caches, &[], false);
-                    mlxcel_core::eval(&out.logits);
+                    let whole = 0..prompt.len();
+                    let _ = self.prefill_speculative_ranges(
+                        &input,
+                        &mut caches,
+                        &[],
+                        std::slice::from_ref(&whole),
+                        None,
+                    );
                     caches
                 });
                 (key, caches)

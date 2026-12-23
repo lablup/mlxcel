@@ -29,11 +29,12 @@ use mlxcel_core::drafter::dflash::{DFlashRow, DFlashRowsGenerator, RowSpeculativ
 use mlxcel_core::drafter::{Drafter, DrafterKind};
 use mlxcel_core::generate::{LanguageModel, SamplingConfig};
 use mlxcel_core::generation_policy::merged_eos_token_ids;
+use mlxcel_core::prefill_plan::{PrefillChunk, PrefillSplits};
 
 use super::dflash_batched_width::{row_window_target, row_window_widths};
 use super::dflash_target::{
     DFlashTargetModel, DFlashVerifyOutput, batched_max_tokens_within_context,
-    concat_captured_hidden, target_family_pairing_error,
+    concat_captured_hidden, first_context_start, target_family_pairing_error,
 };
 use super::sequence::{SequenceInfo, SequenceState};
 use super::speculative_burst::{
@@ -41,12 +42,13 @@ use super::speculative_burst::{
     emit_error_and_finalize, finalize_burst_success,
 };
 use crate::LoadedModel;
-use crate::models::muse_glimmer::owned_copy;
 use crate::server::model_provider::SpeculativeStats;
 
 /// One request of a window as the burst sees it.
 pub(crate) struct RowRequest {
     pub(crate) prompt: Vec<i32>,
+    /// The snapshot boundaries classic decode splits this prompt at.
+    pub(crate) prefill_splits: PrefillSplits,
     pub(crate) max_tokens: usize,
     pub(crate) cancel: Arc<AtomicBool>,
 }
@@ -62,9 +64,10 @@ pub(crate) struct RowBurst {
 
 /// Prefill `rows` one by one and run them as one window on `target`, calling
 /// `on_row(index, burst)` as each ends (a row cancelled before its own prefill
-/// is skipped and never reported). `block_size` is the B = 1 ceiling,
-/// which sizes each row's speculative buffers as its own burst would, and
-/// `widths` the exact widths per live row count
+/// is skipped and never reported). Each prompt is forwarded in the pieces
+/// `prefill_chunk` and the row's own splits give it. `block_size` is the
+/// B = 1 ceiling, which sizes each row's speculative buffers as its own burst
+/// would, and `widths` the exact widths per live row count
 /// ([`row_window_widths`]).
 ///
 /// Used by: [`run_row_window`] on both Muse targets.
@@ -75,6 +78,7 @@ pub(crate) fn run_dflash_rows_on_target<T>(
     sampling: &SamplingConfig,
     eos_token_ids: &[i32],
     drafter: Box<dyn Drafter>,
+    prefill_chunk: PrefillChunk,
     block_size: u32,
     widths: Vec<Vec<usize>>,
     drafter_slot: &mut WorkerDrafterSlot,
@@ -106,7 +110,7 @@ where
         .filter(|ids| !ids.is_empty())
         .map(<[usize]>::to_vec)
         .unwrap_or_else(|| target.capture_layer_ids().to_vec());
-    let context_window = drafter.context_window().unwrap_or(usize::MAX);
+    let context_rows = drafter.context_window();
     // A request cancelled while earlier rows were prefilled costs no prefill
     // of its own; its row is not reported.
     let mut served: Vec<usize> = Vec::with_capacity(rows.len());
@@ -119,33 +123,25 @@ where
             let mut caches = target.make_dflash_caches();
             target.enable_speculative_buffers(&mut caches, block_size as usize);
             let input = mlxcel_core::from_slice_i32(&row.prompt, &[1, row.prompt.len() as i32]);
-            let out =
-                target.prefill_forward_with_capture_layers(&input, &mut caches, &capture_layer_ids);
-            let shape = mlxcel_core::array_shape(out.logits());
-            let last = mlxcel_core::slice(
-                out.logits(),
-                &[0, shape[1] - 1, 0],
-                &[1, shape[1], shape[2]],
-            );
             // Every row's prompt context is held until the first shared
             // draft, and five streams of a 30B target are five times the size
             // of the KV of the same tokens: keep what the drafter reads.
-            let first_hidden_start = row.prompt.len().saturating_sub(context_window);
-            let newest: Vec<_> = out
-                .hidden_states()
-                .iter()
-                .map(|slab| {
-                    let end = row.prompt.len() as i32;
-                    mlxcel_core::utils::slice_axis(slab, 1, first_hidden_start as i32, end)
-                })
-                .collect();
-            let hidden = concat_captured_hidden(&newest);
-            mlxcel_core::eval(&last);
+            let out = target.prefill_burst(
+                &input,
+                &mut caches,
+                &capture_layer_ids,
+                prefill_chunk,
+                row.prefill_splits,
+                context_rows,
+            );
+            let hidden = concat_captured_hidden(out.hidden_states());
+            let first_hidden_start =
+                first_context_start(T::first_hidden_rows(), row.prompt.len(), &hidden);
+            let rows = mlxcel_core::array_shape(out.logits())[1];
+            let last = mlxcel_core::utils::slice_axis(out.logits(), 1, rows - 1, rows);
             mlxcel_core::eval(&hidden);
-            // `last` pins the whole `[1, L, vocab]` slab it was cut from; the
-            // owned row lets it go before the next prompt is prefilled.
             let first = mlxcel_core::sampling::sample_seed_rows_keyed(
-                &owned_copy(&last),
+                &last,
                 sampling,
                 std::slice::from_ref(&row.prompt),
             );
@@ -283,10 +279,12 @@ pub(super) fn run_row_window(
     let eos = merged_eos_token_ids(ctx.model.eos_token_ids(), &sampling.stop_token_ids);
     let requests: Vec<RowRequest> = seqs
         .iter_mut()
-        .map(|seq| {
+        .enumerate()
+        .map(|(row, seq)| {
             seq.prefill_start = Some(burst_start);
             RowRequest {
                 prompt: seq.prompt_tokens.clone(),
+                prefill_splits: ctx.prefill_boundaries.get(row).copied().unwrap_or_default(),
                 max_tokens: batched_max_tokens_within_context(
                     seq.max_tokens,
                     seq.prompt_tokens.len(),
@@ -317,7 +315,7 @@ pub(super) fn run_row_window(
                 dispatch,
                 profile_probe_rounds: 0,
                 prefill_chunk_size,
-                prefill_boundary: mlxcel_core::prefill_plan::PrefillSplits::NONE,
+                prefill_boundary: PrefillSplits::NONE,
                 context_bound,
                 prefill_boundaries: Vec::new(),
             };
@@ -351,6 +349,7 @@ pub(super) fn run_row_window(
                     &sampling,
                     &eos,
                     drafter,
+                    prefill_chunk_size,
                     block_size,
                     widths,
                     ctx.drafter_slot,

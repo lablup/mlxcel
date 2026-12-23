@@ -18,12 +18,13 @@
 //! conversion) on Glimmer 1.5.
 //!
 //! The burst is the server's (`DFlashTargetModel` on the Muse wrappers): the
-//! sliding caches armed with a speculative buffer, the whole prompt through
-//! the speculative forward with the drafter's taps captured, and the shared
-//! round loop. The drafter's selector chain is deterministic, so sampling,
-//! penalties and the model's suppressed-token bias run through the sampled
-//! verify rows, and at temperature 0 the output is the target's own greedy
-//! continuation when the exactness gate passes.
+//! sliding caches armed with a speculative buffer, the prompt in the pieces
+//! `mlxcel generate` prefills without a drafter, the drafter's taps captured
+//! over its context window, and the shared round loop. The drafter's selector
+//! chain is deterministic, so sampling, penalties and the model's
+//! suppressed-token bias run through the sampled verify rows, and at
+//! temperature 0 the output is the target's own greedy continuation when the
+//! exactness gate passes.
 
 use std::path::Path;
 use std::time::Instant;
@@ -31,8 +32,8 @@ use std::time::Instant;
 use anyhow::{Result, anyhow};
 use mlxcel::models::MuseGlimmerTextWrapper;
 use mlxcel::models::muse_glimmer::speculative_buffer_size;
-use mlxcel_core::drafter::dflash::SpeculativeTarget;
 use mlxcel_core::generate::{GenerationStats, LanguageModel, SamplingConfig};
+use mlxcel_core::prefill_plan::{PrefillChunk, PrefillSplits};
 use mlxcel_core::sampling::TokenBiasMap;
 
 use super::generate_dflash::{drive_round_loop, inexact_error, load_paired_drafter};
@@ -92,8 +93,14 @@ pub(super) fn run_muse_glimmer(
     let mut caches = target.make_speculative_caches();
     target.enable_speculative_buffers(&mut caches, speculative_buffer_size(block_size));
     let prompt_arr = mlxcel_core::from_slice_i32(prompt_tokens, &[1, prompt_tokens.len() as i32]);
-    let verify_out =
-        target.prefill_forward_with_capture_layers(&prompt_arr, &mut caches, &capture_layer_ids);
+    let verify_out = target.prefill_speculative_planned(
+        &prompt_arr,
+        &mut caches,
+        &capture_layer_ids,
+        PrefillChunk::process_default(),
+        PrefillSplits::NONE,
+        drafter.context_window(),
+    );
     drive_round_loop(
         target,
         drafter,

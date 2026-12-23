@@ -25,7 +25,6 @@ use crate::models::muse_glimmer::drafter_backoff_tests::{ScriptedDrafter, greedy
 use crate::models::muse_glimmer::speculative_tests::spec_model;
 use crate::server::SpeculativeDispatch;
 use crate::server::batch::dflash_target::{row_window_admits_prompt, run_dflash_on_target};
-use mlxcel_core::prefill_plan::PrefillSplits;
 
 fn scripted(cost: Duration) -> Box<dyn Drafter> {
     Box::new(ScriptedDrafter {
@@ -46,6 +45,7 @@ fn requests() -> Vec<RowRequest> {
     .into_iter()
     .map(|(prompt, max_tokens)| RowRequest {
         prompt,
+        prefill_splits: PrefillSplits::NONE,
         max_tokens,
         cancel: Arc::default(),
     })
@@ -65,6 +65,7 @@ fn window(
         &SamplingConfig::greedy(),
         &[],
         drafter,
+        PrefillChunk::process_default(),
         16,
         vec![vec![2, 3, 4]; rows.len() + 1],
         &mut slot,
