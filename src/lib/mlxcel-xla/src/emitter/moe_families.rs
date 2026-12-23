@@ -586,20 +586,22 @@ pub(super) fn adopt_granitemoe_bank(
     config: &mut Config,
     model_dir: &std::path::Path,
 ) -> Result<(), String> {
-    let n_layers = config.n_layers;
+    let (n_layers, scheme) = (config.n_layers, config.weight_scheme);
     let Some(moe) = config.moe.as_mut() else {
         return Ok(());
     };
     if !matches!(moe.names.bank, ExpertBank::FusedGateUp { .. }) {
         return Ok(());
     }
-    let Some(header) = super::quant_plan::checkpoint_header_if_present(model_dir)? else {
+    let Some(probe) = super::quant_plan::HeaderProbe::open(model_dir, scheme)? else {
         return Ok(());
     };
+    let experts = Some(moe.n_experts);
     let mut adopted: Option<GraniteMoeBank> = None;
     for li in 0..n_layers {
         let prefix = format!("model.layers.{li}.{}", moe.weight_prefix);
-        let bank = granitemoe_bank(&prefix, |name| header.contains_key(name)).ok_or_else(|| {
+        let bank = probe.apply(experts, |has| granitemoe_bank(&prefix, has))?;
+        let bank = bank.ok_or_else(|| {
             format!(
                 "{}: GraniteMoE layer {li} ships neither the \
                  `{prefix}.{GRANITEMOE_SWITCH_MLP}.{{gate,up,down}}_proj.weight` bank nor \
@@ -608,7 +610,7 @@ pub(super) fn adopt_granitemoe_bank(
             )
         })?;
         let down = format!("{prefix}.{GRANITEMOE_DOWN}.weight");
-        if bank == GraniteMoeBank::FusedGateUp && !header.contains_key(&down) {
+        if bank == GraniteMoeBank::FusedGateUp && !probe.has(&down, None)? {
             return Err(format!(
                 "{}: GraniteMoE layer {li} ships `{prefix}.{GRANITEMOE_GATE_UP}.weight` \
                  without its `{down}`",
@@ -658,14 +660,14 @@ pub(super) fn adopt_ernie_correction_bias(
     config: &mut Config,
     model_dir: &std::path::Path,
 ) -> Result<(), String> {
-    let n_layers = config.n_layers;
+    let (n_layers, scheme) = (config.n_layers, config.weight_scheme);
     let Some(moe) = config.moe.as_mut() else {
         return Ok(());
     };
     if moe.scoring != MoeScoring::SoftmaxCorrected {
         return Ok(());
     }
-    let Some(header) = super::quant_plan::checkpoint_header_if_present(model_dir)? else {
+    let Some(probe) = super::quant_plan::HeaderProbe::open(model_dir, scheme)? else {
         return Ok(());
     };
     let moe_layers: Vec<usize> = (0..n_layers)
@@ -676,17 +678,20 @@ pub(super) fn adopt_ernie_correction_bias(
                 .unwrap_or(li >= moe.first_k_dense)
         })
         .collect();
-    let bias = moe_router::ernie_correction_bias(moe_layers.iter().copied(), |name| {
-        header.contains_key(name)
-    })
-    .map_err(|e| format!("{}: {e}", model_dir.display()))?;
+    let bias = probe
+        .apply(None, |has| {
+            moe_router::ernie_correction_bias(moe_layers.iter().copied(), has)
+        })?
+        .map_err(|e| format!("{}: {e}", model_dir.display()))?;
     let Some(bias) = bias else {
         moe.scoring = MoeScoring::Softmax;
         return Ok(());
     };
     for li in moe_layers {
         let name = format!("model.layers.{li}.mlp.{bias}");
-        let shape = header.get(&name).map_or(&[][..], |(_, shape)| shape);
+        let shape = probe
+            .tensor(&name, None)?
+            .map_or_else(Vec::new, |(_, (_, shape))| shape);
         if shape != [moe.n_experts] && shape != [1, moe.n_experts] {
             return Err(format!(
                 "{}: {name} has shape {shape:?}; expected [{e}] or [1, {e}]",

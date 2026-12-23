@@ -346,13 +346,21 @@ fn write_checkpoint(dir: &std::path::Path, names: &[String]) {
     write_tensors(dir, &tensors);
 }
 
-/// Writes a zero-filled safetensors file of `(name, dtype, shape)` tensors.
+/// Writes `tensors` to `dir`'s `model.safetensors` ([`write_zero_safetensors`]).
 fn write_tensors(dir: &std::path::Path, tensors: &[(String, &str, Vec<usize>)]) {
+    write_zero_safetensors(&dir.join("model.safetensors"), tensors);
+}
+
+/// Writes a zero-filled safetensors file of `(name, dtype, shape)` tensors.
+pub(super) fn write_zero_safetensors(
+    path: &std::path::Path,
+    tensors: &[(String, &str, Vec<usize>)],
+) {
     let mut header = serde_json::Map::new();
     let mut end = 0;
     for (name, dtype, shape) in tensors {
         let start = end;
-        end += shape.iter().product::<usize>() * if *dtype == "BF16" { 2 } else { 4 };
+        end += shape.iter().product::<usize>() * if dtype.ends_with("F16") { 2 } else { 4 };
         header.insert(
             name.clone(),
             serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [start, end]}),
@@ -362,7 +370,7 @@ fn write_tensors(dir: &std::path::Path, tensors: &[(String, &str, Vec<usize>)]) 
     let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
     bytes.extend_from_slice(&header);
     bytes.resize(bytes.len() + end, 0);
-    std::fs::write(dir.join("model.safetensors"), bytes).unwrap();
+    std::fs::write(path, bytes).unwrap();
 }
 
 /// Every tensor name the GraniteMoE fixture's MoE layers ship under `stems`.
@@ -463,6 +471,39 @@ fn granitemoe_bank_layouts_it_cannot_read_are_refused() {
     assert!(error.contains("output_linear"), "{error}");
 }
 
+/// Issue #4309: the bank is found where the loader finds it, under
+/// `language_model.` or stored one tensor per expert, and an incomplete
+/// per-expert bank is refused by the missing expert's name.
+#[test]
+fn granitemoe_adopts_a_wrapped_and_a_per_expert_bank() {
+    let (n_layers, experts) = {
+        let c = parse(GRANITE);
+        (c.n_layers, c.moe.unwrap().n_experts)
+    };
+    let bank =
+        |names: &[String]| granite_from_dir(GRANITE, names).map(|c| c.moe.unwrap().names.bank);
+    let stacked = Ok(ExpertBank::Stacked("switch_mlp"));
+    let wrapped: Vec<String> = granite_bank_names(0..n_layers, &GRANITE_SWITCH)
+        .iter()
+        .map(|name| format!("language_model.{name}"))
+        .collect();
+    assert_eq!(bank(&wrapped), stacked);
+
+    let stems: Vec<String> = (0..experts)
+        .flat_map(|e| ["gate", "up", "down"].map(|p| format!("experts.{e}.{p}_proj")))
+        .collect();
+    let stems: Vec<&str> = stems.iter().map(String::as_str).collect();
+    let mut per_expert = granite_bank_names(0..n_layers, &stems);
+    assert_eq!(bank(&per_expert), stacked);
+    let missing = format!(
+        "model.layers.1.block_sparse_moe.experts.{}.up_proj.weight",
+        experts - 1
+    );
+    per_expert.retain(|name| *name != missing);
+    let error = bank(&per_expert).expect_err("an incomplete bank");
+    assert!(error.contains(&missing), "{error}");
+}
+
 /// The default 4-bit `mlx_lm.convert` export keeps `down_proj` at 8 bits. Its
 /// packed tensors are resolved through the adopted names, so a missing
 /// companion of the stacked bank is refused while the config is read.
@@ -527,6 +568,12 @@ fn ernie_correction_bias_is_adopted_from_the_checkpoint() {
     );
     let other = "model.embed_tokens.weight".to_string();
     assert_eq!(scoring(&[other]), Ok(MoeScoring::Softmax));
+    // The loader also finds the model under `language_model.` (#4309).
+    let wrapped = |li| format!("language_model.{}", bias(li));
+    assert_eq!(
+        scoring(&[wrapped(1), wrapped(2)]),
+        Ok(MoeScoring::SoftmaxCorrected)
+    );
     let err = scoring(&[bias(1)]).expect_err("partial bias refused");
     assert!(err.contains("on 1 of its 2 MoE layers"), "{err}");
 }
