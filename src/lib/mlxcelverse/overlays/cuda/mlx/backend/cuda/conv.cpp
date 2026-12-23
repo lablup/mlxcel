@@ -9,9 +9,9 @@
 // Modified by mlxcel: a cuDNN plan whose workspace is larger than both 256 MiB
 // and the gemm fallback's own temporary is skipped (issue #4173). With
 // MLX_ENABLE_TF32=0, the first plan cuDNN offers for a short f32 conv1d on
-// sm_121 wants gigabytes (Kokoro's text encoder, x=(1, L, 512), w=(512, 5, 512): 2.3 GB at L=15,
-// 8.9 GB at L=30, 35 GB at L=80), while a later plan or the gemm convolution
-// needs a few megabytes.
+// sm_121 wants gigabytes (Kokoro's text encoder, x=(1, L, 512),
+// w=(512, 5, 512): 2.3 GB at L=15, 8.9 GB at L=30, 35 GB at L=80), while a
+// later plan or the gemm convolution needs a few megabytes.
 
 #include "mlx/backend/cuda/conv/conv.h"
 #include "mlx/backend/cuda/cudnn_utils.h"
