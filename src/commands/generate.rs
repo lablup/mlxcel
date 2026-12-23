@@ -834,16 +834,17 @@ pub(super) fn validate_muse_glimmer_cli_unsupported_options(
             );
         }
     }
-    // Glimmer 1.5 declares a video processor (issue #4131); 1.0 does not.
-    ensure!(
-        args.generation.video.is_empty()
-            || mlxcel::models::model_has_native_video(
-                mlxcel::models::ModelType::MuseGlimmerVLM,
-                &args.model.model
-            ),
-        "this Muse Glimmer checkpoint declares no video processor (only Glimmer 1.5 takes \
-         video); use --image for static images"
-    );
+    // The original 1.0 and 1.5 releases declare a video processor; some MLX
+    // conversions do not, and a malformed one is refused with its reason
+    // (issues #4131, #4323).
+    if !args.generation.video.is_empty()
+        && let Some(reason) =
+            mlxcel::vision::processors::muse_glimmer_video::muse_glimmer_video_refusal(
+                &args.model.model,
+            )
+    {
+        return Err(anyhow!(reason));
+    }
     // `q4` stores the global layers as 4-bit and keeps the sliding
     // layers FP16 (issue #4134); the other quantized modes are not wired.
     ensure!(
@@ -1255,7 +1256,7 @@ fn cli_video_content_part_count(model_path: &Path, num_videos: usize) -> usize {
             | mlxcel::models::ModelType::Qwen4ExpVLM
             | mlxcel::models::ModelType::Glm5NextVLM,
         ) => num_videos,
-        // Glimmer 1.5 renders a `<|video|>` part per clip (issue #4131).
+        // Muse Glimmer renders a `<|video|>` part per clip (issue #4131).
         Ok(model_type @ mlxcel::models::ModelType::MuseGlimmerVLM)
             if mlxcel::models::model_has_native_video(model_type, model_path) =>
         {

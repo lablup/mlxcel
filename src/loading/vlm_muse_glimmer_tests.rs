@@ -900,3 +900,79 @@ fn muse_glimmer_video_markers_expand_to_timestamped_pair_blocks() {
         .is_err()
     );
 }
+
+/// Glimmer 1.0 video (issue #4323): without a compression ratio a pair keeps
+/// one feature per 2x2 patch block, and a pair of equal frames is the still
+/// image, which fills both temporal slots with it. Ratio 4 pools first.
+#[test]
+fn muse_glimmer_1_0_video_pairs_take_the_image_path_unpooled() {
+    use crate::vision::processors::muse_glimmer_video::MuseGlimmerVideoProcessor;
+
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let frame = DynamicImage::ImageRgb8(RgbImage::from_fn(4, 4, |x, y| {
+        Rgb([(x * 40) as u8, (y * 40) as u8, 90])
+    }));
+    let other = DynamicImage::ImageRgb8(RgbImage::from_pixel(4, 4, Rgb([200, 10, 30])));
+    // `tiny_weights` is constant per tensor, which the norms map to zero
+    // features; these vary per entry.
+    let config = tiny_config();
+    let mut weights = tiny_weights(&config);
+    for key in [
+        format!("{MUSE_GLIMMER_VISION_TOWER_ROOT}.patch_embedder.patch_embedding.weight"),
+        format!("{MUSE_GLIMMER_VISION_ADAPTER_ROOT}.fc1.weight"),
+        format!("{MUSE_GLIMMER_VISION_ADAPTER_ROOT}.fc2.weight"),
+        format!("{MUSE_GLIMMER_VISION_PROJECTION_ROOT}.weight"),
+    ] {
+        let shape = mlxcel_core::array_shape(&weights[&key]);
+        let values: Vec<f32> = (0..shape.iter().product::<i32>())
+            .map(|i| ((i * 37 + 11) % 23) as f32 / 23.0 - 0.5)
+            .collect();
+        weights.insert(key, mlxcel_core::from_slice_f32(&values, &shape));
+    }
+    let with_ratio = |ratio: usize| {
+        let processor = MuseGlimmerImageProcessor::from_vision_config(&config.vision_config);
+        let model = build_muse_glimmer_vlm_from_weights(&weights, &config, processor, vec![7, 8])
+            .unwrap_or_else(|err| panic!("synthetic Muse Glimmer VLM failed to build: {err}"));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("processor_config.json"),
+            format!(
+                r#"{{"video_processor": {{"patch_size": 1, "merge_size": 2,
+                    "temporal_patch_size": 2, "video_compression_ratio": {ratio}}}}}"#
+            ),
+        )
+        .unwrap();
+        let video = MuseGlimmerVideoProcessor::from_model_dir(dir.path(), &model.image_processor)
+            .unwrap()
+            .unwrap();
+        assert_eq!(video.pair_tokens(4, 4), 4 / ratio);
+        model.with_video_processor(Some(video))
+    };
+
+    let model = with_ratio(1);
+    let pair = model.encode_video_pair(&frame, &frame, 4, 4).unwrap();
+    assert_eq!(mlxcel_core::array_shape(&pair), vec![4, 8]);
+    let pair = to_vec_f32(&pair);
+    let grid = (1, 4, 4);
+    let (pixels, grids) = model.preprocess_images(std::slice::from_ref(&frame));
+    assert_eq!(grids, vec![grid]);
+    let image = to_vec_f32(&model.encode_and_fuse_images(&pixels, &grids).unwrap());
+    let close = |a: &[f32], b: &[f32]| {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5)
+    };
+    assert!(close(&pair, &image));
+    assert!(
+        !close(&pair[..8], &pair[8..16]),
+        "features must vary per cell"
+    );
+    // The second frame reaches the model.
+    let mixed = to_vec_f32(&model.encode_video_pair(&frame, &other, 4, 4).unwrap());
+    assert!(!close(&mixed, &pair));
+    // Frames off the 2-pixel cell are refused.
+    assert!(model.encode_video_pair(&frame, &frame, 3, 4).is_err());
+
+    let pooled = with_ratio(4)
+        .encode_video_pair(&frame, &frame, 4, 4)
+        .unwrap();
+    assert_eq!(mlxcel_core::array_shape(&pooled), vec![1, 8]);
+}

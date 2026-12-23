@@ -372,7 +372,7 @@ mlxcel generate \
   --max-tokens 200
 ```
 
-Frame extraction requires `ffmpeg` on `PATH`; `--fps` controls the target sampling rate and defaults to `2.0`. Families with a native video path consume the clip through their own temporal processor: Gemma 4 VL, Gemma 4 Unified, Inkling, Kimi-VL / Kimi-VL 2.5 and the Qwen-VL families (Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen3-VL MoE, Qwen3.5-VL and its MoE variant, and Qwen3.8-Flash-Next). Every other checkpoint with a vision tower takes the frames fallback described below.
+Frame extraction requires `ffmpeg` on `PATH`; `--fps` controls the target sampling rate and defaults to `2.0`. Families with a native video path consume the clip through their own temporal processor: Gemma 4 VL, Gemma 4 Unified, Inkling, Kimi-VL / Kimi-VL 2.5, Muse Glimmer (the original 1.0 and 1.5 releases) and the Qwen-VL families (Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen3-VL MoE, Qwen3.5-VL and its MoE variant, and Qwen3.8-Flash-Next). Every other checkpoint with a vision tower takes the frames fallback described below.
 
 The server accepts video and audio content parts in chat messages:
 
@@ -414,7 +414,7 @@ What the fallback costs and what it does not provide:
 - Frames count against the per-request image budget (`--max-images`, default 16). A request that goes over it is refused before decoding, and the refusal names the frame count, the caller's own image count and the limit.
 - There is no temporal encoding. The model sees an ordered set of pictures and the sentence saying they are one video, with no timestamps and no motion between frames.
 
-Muse Glimmer refuses `--video` and `video_url` on both front ends. A checkpoint with no vision tower refuses video. `GET /props` reports `video: true` for both native and fallback families; the server log line `model <id> has no native video path; sending K of N sampled frames from <file> as ordered images` shows that the fallback was used.
+Muse Glimmer does not use this fallback: the original 1.0 and 1.5 releases take video natively, and a conversion whose `processor_config.json` declares no `video_processor` refuses `--video` and `video_url` on both front ends. A checkpoint with no vision tower refuses video. `GET /props` reports `video: true` for both native and fallback families; the server log line `model <id> has no native video path; sending K of N sampled frames from <file> as ordered images` shows that the fallback was used.
 
 ---
 

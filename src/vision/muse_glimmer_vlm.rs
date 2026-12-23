@@ -33,15 +33,15 @@ use crate::models::{MuseGlimmerConfig, MuseGlimmerTextWrapper};
 use super::encoders::muse_glimmer::MuseGlimmerVisionTower;
 use super::encoders::muse_glimmer_fusion::MuseGlimmerVisionFusion;
 use super::processors::muse_glimmer::MuseGlimmerImageProcessor;
-use super::processors::muse_glimmer_video::MuseGlimmerVideoProcessor;
+use super::processors::muse_glimmer_video::{MuseGlimmerVideoProcessor, NO_VIDEO_PROCESSOR};
 
 pub struct MuseGlimmerVlmModel {
     pub text: MuseGlimmerTextWrapper,
     pub vision_tower: MuseGlimmerVisionTower,
     pub vision_fusion: MuseGlimmerVisionFusion,
     pub image_processor: MuseGlimmerImageProcessor,
-    /// The 1.5 video processor; `None` for checkpoints without one (1.0),
-    /// which refuse video (issue #4131).
+    /// The checkpoint's video processor (Glimmer 1.0 or 1.5); `None` for
+    /// conversions that ship none, which refuse video (issues #4131, #4323).
     pub video_processor: Option<MuseGlimmerVideoProcessor>,
     image_token_id: i32,
     video_token_id: i32,
@@ -58,7 +58,7 @@ impl MuseGlimmerVlmModel {
     ) -> Result<Self, String> {
         if config.vision_config.patch_temporal != 2 {
             return Err(format!(
-                "Muse Glimmer VLM supports static image duplication only; got patch_temporal {}",
+                "Muse Glimmer VLM supports a temporal patch size of 2 only; got patch_temporal {}",
                 config.vision_config.patch_temporal
             ));
         }
@@ -125,7 +125,7 @@ impl MuseGlimmerVlmModel {
 
     pub fn reject_video_inputs(&self) -> Result<(), String> {
         Err(format!(
-            "this Muse Glimmer checkpoint declares no video processor; video token id {} is reserved for Glimmer 1.5 video",
+            "{NO_VIDEO_PROCESSOR}; video token id {} is reserved for video input",
             self.video_token_id
         ))
     }

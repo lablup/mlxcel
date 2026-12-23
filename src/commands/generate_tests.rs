@@ -827,8 +827,8 @@ where
     );
 }
 
-/// Glimmer 1.5 declares a video processor and takes `--video` (issue #4131);
-/// 1.0 shares the model type and does not, so the same flag stays refused.
+/// A checkpoint that declares a video processor takes `--video` (issue #4131);
+/// a conversion without one shares the model type and stays refused.
 #[test]
 fn muse_glimmer_cli_video_follows_the_declared_video_processor() {
     let processor = r#"{
@@ -854,6 +854,27 @@ fn muse_glimmer_cli_video_follows_the_declared_video_processor() {
         panic!("Glimmer 1.5 should accept --video: {err}");
     }
     assert_eq!(cli_video_content_part_count(&args.model.model, 2), 2);
+
+    // Glimmer 1.0 declares the same class without a ratio (issue #4323).
+    let v10 = r#"{"video_processor": {"patch_size": 14, "merge_size": 2,
+        "temporal_patch_size": 2, "max_video_frame_tokens": 144, "num_frames": 96,
+        "video_processor_type": "MuseGlimmerVideoProcessor"}}"#;
+    fs::write(args.model.model.join("processor_config.json"), v10).unwrap();
+    if let Err(err) = validate_muse_glimmer_cli_unsupported_options(&args, KVCacheMode::Fp16) {
+        panic!("Glimmer 1.0 should accept --video: {err}");
+    }
+    assert_eq!(cli_video_content_part_count(&args.model.model, 1), 1);
+
+    // A ratio this runtime does not run is refused with its own reason.
+    let ratio_2 = processor.replace(
+        r#""video_compression_ratio": 4"#,
+        r#""video_compression_ratio": 2"#,
+    );
+    fs::write(args.model.model.join("processor_config.json"), ratio_2).unwrap();
+    match validate_muse_glimmer_cli_unsupported_options(&args, KVCacheMode::Fp16) {
+        Ok(()) => panic!("compression 2 must be refused"),
+        Err(err) => assert!(err.to_string().contains("video_compression_ratio"), "{err}"),
+    }
 }
 
 #[test]
