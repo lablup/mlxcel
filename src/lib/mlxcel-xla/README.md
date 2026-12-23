@@ -783,6 +783,27 @@ own optimized kernels; what transfers is the graph, not the Metal tuning.
 - **Out of scope:** hand-writing Metal kernels or tuning IREE's `metal-spirv`
   codegen to chase MLX.
 
+### Decode fusion and lockstep decode on GB10 (issue #4255, 2026-12)
+
+Three conservative choices in the decode graphs were measured on a GB10 (IREE 3.14.0, CUDA) and all three stay. There is no environment override for any of them. The rule was to change a choice only for an alternative that is correct and faster by more than the run-to-run spread. The numbers describe the GB10 only.
+
+| Choice | Alternative | Result |
+|---|---|---|
+| A multi-row decode with MoE top-k above 6 uses the IREE default flags (`Config::multi_row_decode_needs_default_fusion`) | Aggressive fusion | GLM-4.5-Air (top-8) did not compile within 600 s at batch 4 or 8. The default flags compile it in 40 s and 50 s. |
+| Decodes with per-layer input embeddings use the default flags (Gemma 3n, Gemma 4 E2B / E4B) | Aggressive fusion | iree-compile still fails with `'func.func' op failed to distribute`, single-row and ragged. |
+| The uniform batched decode refuses a per-layer attention table | A lockstep prototype on the shared `layer_attn` accessors | Same tokens as the ragged graph and no measurable speed difference on Gemma 4 31B and Llama 4 Scout. |
+
+Decode rates after a 512-token prompt at context capacity 640, greedy, median of three alternating runs with the range in brackets:
+
+| Checkpoint | Batch | Ragged tok/s | Lockstep prototype tok/s |
+|---|---|---|---|
+| gemma-4-31b-it-4bit, 128 tokens | 4 | 2.473 (2.463 to 2.484) | 2.458 (2.454 to 2.497) |
+| gemma-4-31b-it-4bit, 128 tokens | 8 | 5.051 (5.021 to 5.186) | 5.031 (5.024 to 5.196) |
+| llama-4-scout-17b-16e-instruct-4bit, 48 tokens | 4 | 1.004 (1.002 to 1.004) | 1.008 (0.998 to 1.037) |
+| llama-4-scout-17b-16e-instruct-4bit, 48 tokens | 8 | 1.151 (1.139 to 1.162) | 1.150 (1.146 to 1.152) |
+
+GLM-4.5-Air with the default flags decodes at 1.07 tok/s at batch 4 and 1.12 at batch 8 (one 16-token run each). With its top-k lowered to 6 only to make both flag sets compile, aggressive fusion gave the same tokens and 1.473 against 1.381 tok/s at batch 4, about 7% faster. A top-k selection that does not unroll one argmax-and-mask step per expert might bring that gain to top-8 models; nothing measured here shows that it would.
+
 ### int8 packed dequant on GB10 / CUDA: the fusion gate (2026-07-01)
 
 The int8 lever was picked up on a GB10 (Grace-Blackwell, CUDA via the source-built

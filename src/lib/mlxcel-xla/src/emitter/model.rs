@@ -4567,7 +4567,9 @@ pub fn emit_decode_batched_with(
 ) -> Result<String, String> {
     c.reject_recurrent("uniform batched decode")?;
     // This superseded graph inlines its own attention with one head shape
-    // for every layer; the serve path decodes through the ragged graph.
+    // for every layer; the serve path decodes through the ragged graph. A
+    // lockstep prototype on the shared `layer_attn` accessors decoded Gemma 4
+    // and Llama 4 no faster than the ragged graph (issue #4255, README).
     if c.layer_attn_table.is_some() {
         return Err(
             "the OpenXLA uniform batched decode graph does not support per-layer \
