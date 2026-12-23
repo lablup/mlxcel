@@ -9,9 +9,9 @@ span of the level). This is the serving-side companion to the offline
 ``bench_decode.sh`` / ``bench_longprompt.sh`` prefill benchmarks (epic #623
 #624).
 
-Only the Python standard library is used: each request runs on a worker thread
-via ``asyncio``'s default executor and speaks HTTP/1.1 through ``http.client``,
-so no third-party HTTP client is required.
+The benchmark uses the Python standard library. A thread pool sized to the
+concurrency level runs one blocking HTTP/1.1 request per worker through
+``http.client``.
 
 Examples:
     # Sweep the default concurrency ladder (1, 2, 4, 8):
@@ -44,6 +44,7 @@ import http.client
 import json
 import statistics
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from bench_serving_metrics import (
@@ -286,25 +287,28 @@ async def run_level(
     prompt cache serve the whole prompt and measure nothing.
     """
     loop = asyncio.get_running_loop()
-    tasks = [
-        loop.run_in_executor(
-            None,
-            stream_request,
-            host,
-            port,
-            model,
-            f"{prompt} Question {i}: what is item {i} in the list above?"
-            if system_prompt
-            else prompt,
-            max_tokens,
-            timeout,
-            system_prompt,
-            temperature,
-            None if seed is None else seed + i,
-        )
-        for i in range(concurrency)
-    ]
-    results: list[RequestResult] = await asyncio.gather(*tasks)
+    # The default executor can queue part of a level on the client, making
+    # the reported concurrency higher than the load the server actually sees.
+    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        tasks = [
+            loop.run_in_executor(
+                pool,
+                stream_request,
+                host,
+                port,
+                model,
+                f"{prompt} Question {i}: what is item {i} in the list above?"
+                if system_prompt
+                else prompt,
+                max_tokens,
+                timeout,
+                system_prompt,
+                temperature,
+                None if seed is None else seed + i,
+            )
+            for i in range(concurrency)
+        ]
+        results: list[RequestResult] = await asyncio.gather(*tasks)
 
     ok = [r for r in results if r.ok]
     fail = [r for r in results if not r.ok]

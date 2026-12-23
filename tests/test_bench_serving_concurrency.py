@@ -162,6 +162,27 @@ class BatchDeltaTest(unittest.TestCase):
         )
 
 
+class ConcurrencyTest(unittest.IsolatedAsyncioTestCase):
+    async def test_level_is_not_capped_by_the_default_executor(self):
+        import asyncio
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+
+        # Make the default pool smaller than the requested level on every host.
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        clients = threading.Barrier(2, timeout=5)
+
+        def request(*_args):
+            clients.wait()
+            return bsc.RequestResult(ok=True)
+
+        with patch.object(bsc, "stream_request", request):
+            summary = await bsc.run_level(2, "localhost", 8080, "model", "hi", 8, 5)
+        self.assertEqual((summary.ok_count, summary.fail_count), (2, 0))
+
+
 class HarnessWiringTest(unittest.TestCase):
     def test_scrape_set_carries_path_and_batch_counters(self):
         names = bsc._PATH_METRICS + bsc.BATCH_METRICS
