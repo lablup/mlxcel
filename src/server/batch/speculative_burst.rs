@@ -850,7 +850,8 @@ pub(crate) fn mtp_capable_target(model: &LoadedModel, block_size: usize) -> bool
             vlm.text_model.mtp_exactness_allows(block_size)
         }
         // Qwen3.8-Flash-Next (`qwen4_exp`, #2880) paired with the native
-        // `qwen4_exp_mtp` head: Metal plus the measured block-vs-chain probe.
+        // `qwen4_exp_mtp` head: the measured block-vs-chain probe on every
+        // backend (#4228).
         LoadedModel::Qwen4ExpVLM(vlm) => vlm.text_model.mtp_exactness_allows(block_size),
         // Inkling (issue #1549): admitted unconditionally before, which on
         // Apple GPU generation 15+ served temperature-0 streams that differed
@@ -1253,6 +1254,9 @@ pub(crate) struct BurstContext<'a> {
     /// The same split for each row of a batched window, in window order
     /// (issue #2190); empty for B=1 bursts.
     pub(crate) prefill_boundaries: Vec<mlxcel_core::prefill_plan::PrefillSplits>,
+    /// The prompt-cache capture of the B=1 prefill (issues #3922, #4228),
+    /// taken by the Qwen3.8-Flash-Next arm; `None` for batched bursts.
+    pub(crate) prefill_capture: Option<crate::models::mtp_prefill_capture::PrefillCapture<'a>>,
 }
 
 impl<'a> BurstContext<'a> {
@@ -1273,6 +1277,7 @@ impl<'a> BurstContext<'a> {
             prefill_boundary: self.prefill_boundary,
             context_bound: self.context_bound,
             prefill_boundaries: self.prefill_boundaries.clone(),
+            prefill_capture: self.prefill_capture,
         }
     }
 }
@@ -1351,15 +1356,8 @@ fn run_mtp_burst(
         LoadedModel::Qwen35VLM(vlm) | LoadedModel::Qwen35MoeVLM(vlm) => vlm as &dyn LanguageModel,
         // Qwen3.8-Flash-Next (#2880) pairs with the native `qwen4_exp_mtp`
         // head; the wrapper exposes the text backbone's embed_tokens and
-        // lm_head. Metal-only for the same kind of reason as Qwen 3.5.
-        LoadedModel::Qwen4ExpVLM(_) if !mlxcel_core::metal_is_available() => {
-            tracing::warn!(
-                "MTP speculative dispatch declined: Qwen4-Exp MTP requires the Metal \
-                 backend (its temperature-0 exactness rests on the Metal precise \
-                 gated-delta kernel); falling back to classic decode"
-            );
-            return Err(BurstOutcome::DeclineToClassic);
-        }
+        // lm_head. Every backend: the block-vs-chain probe below gates it per
+        // block width (#4228).
         LoadedModel::Qwen4ExpVLM(vlm) => vlm as &dyn LanguageModel,
         LoadedModel::Inkling(inkling) => inkling as &dyn LanguageModel,
         LoadedModel::InklingVLM(vlm) => &vlm.text as &dyn LanguageModel,
@@ -1383,6 +1381,28 @@ fn run_mtp_burst(
             return Err(BurstOutcome::DeclineToClassic);
         }
     };
+
+    // The exactness gate at this width. The tick-slice start
+    // (`BatchScheduler::start_mtp_slice_b1`) checks it before slice 0; the
+    // legacy run-to-completion burst (`MLXCEL_MTP_TICK_SLICE=0`) reaches here
+    // without that check, so it is made here for every family (#4228: the
+    // Qwen3.8-Flash-Next / Qwen4 arm above no longer declines off Metal on
+    // its own). Memoized per (model, width) and warmed at worker startup, so
+    // a repeat costs a lookup.
+    if !mtp_capable_target(ctx.model, block_size) {
+        static DECLINE_LOGGED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !DECLINE_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                block_size,
+                "MTP speculative dispatch declined: the exactness gate declined {} at \
+                 this block size on this hardware; falling back to classic decode (logged \
+                 once per process)",
+                model_variant_label(ctx.model),
+            );
+        }
+        return Err(BurstOutcome::DeclineToClassic);
+    }
 
     // Adopted prompt-cache prefix (issue #518): resolve where the suffix
     // prefill starts. `None` means the whole prompt is already cached
@@ -1662,7 +1682,9 @@ fn run_mtp_burst(
                     Some(layer_state),
                 )
                 .with_prefill_start_offset(prefill_start_offset)
-                .with_prefill_chunk_size(ctx.prefill_chunk_size);
+                .with_prefill_chunk_size(ctx.prefill_chunk_size)
+                .with_prefill_boundary(ctx.prefill_boundary)
+                .with_prefill_capture(ctx.prefill_capture);
             drive_mtp_generator(
                 adapter,
                 owned_drafter,

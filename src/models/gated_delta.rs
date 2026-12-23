@@ -1225,8 +1225,8 @@ pub fn gated_delta_update_chain_parity(
 /// the same precise single steps. The default options are
 /// [`gated_delta_update_chain_parity`] exactly.
 ///
-/// Used by: Qwen3.5 (the verify pass and the rollback replay),
-/// [`gated_delta_update_chain_parity`]
+/// Used by: Qwen3.5 and Qwen4-Exp (`preserve_precision`; the verify pass and
+/// the rollback replay), [`gated_delta_update_chain_parity`]
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_update_chain_parity_with_options(
     q: &MlxArray,
