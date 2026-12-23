@@ -87,5 +87,17 @@ pub(super) async fn generate_while_connected(
         )
     })
     .await
-    .map_err(|err| anyhow::anyhow!("generation task failed: {err}"))?
+    .unwrap_or_else(|join_err| Err(task_failure(&join_err)))
 }
+
+/// The error of a generation task that did not return. The panic message goes
+/// to the log only; the client gets a fixed one, as from the other routes that
+/// wait on a blocking task.
+fn task_failure(join_err: &tokio::task::JoinError) -> anyhow::Error {
+    tracing::error!("generation task panicked: {join_err}");
+    anyhow::anyhow!("the generation task failed")
+}
+
+#[cfg(test)]
+#[path = "nonstream_generation_tests.rs"]
+mod tests;
