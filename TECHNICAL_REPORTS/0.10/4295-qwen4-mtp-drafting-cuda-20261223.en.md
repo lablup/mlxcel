@@ -1,13 +1,13 @@
 # PR #4295 - Run Qwen4 (qwen4_exp) MTP drafting on CUDA
 
 **Date**: 2026-12-23
-**Status**: Needs Follow-up (closes #4228; a follow-up chat turn that resumes from an MTP turn's prompt-cache entry is not yet byte-identical on GB10; Qwen4 DFlash on CUDA stays with #4291)
+**Status**: Complete (closes #4228; Qwen4 DFlash on CUDA stays with #4291)
 **Languages**: Rust (models, server scheduler, CLI, bench, tests), Markdown
 **Risk Level**: Medium (verify, rollback and the server MTP prefill change on every backend for `qwen4_exp`; classic decode and prefill keep their calls, and Metal keeps its precise kernel and single-call projections)
 
 ## Executive Summary
 
-Qwen3.8-Flash-Next and Qwen4-35B-A3B (`qwen4_exp`) MTP drafting and prompt lookup ran only on Metal. They now run on CUDA under the Metal contract: at temperature 0 the reply is byte-identical to classic decode, and the block-vs-chain exactness probe gates every block width. Review found that the server's MTP prefill was cut differently from classic serving's prefill, which changed a temperature-0 reply on GB10, and that the legacy MTP burst never consulted the probe. Both are fixed in the PR. A follow-up chat turn that resumes from the prompt-cache entry an earlier MTP turn stored still differs from classic on GB10 and is left open.
+Qwen3.8-Flash-Next and Qwen4-35B-A3B (`qwen4_exp`) MTP drafting and prompt lookup ran only on Metal. They now run on CUDA under the Metal contract: at temperature 0 the reply is byte-identical to classic decode, and the block-vs-chain exactness probe gates every block width. Review found that the server's MTP prefill was cut differently from classic serving's prefill, which changed a temperature-0 reply on GB10, and that the legacy MTP burst never consulted the probe. Both are fixed in the PR. A second review found that a follow-up chat turn on the same server still differed, because an MTP turn left the prompt cache a different snapshot set than a classic turn; the MTP prefill now captures the snapshots classic serving stores.
 
 ## 1. Problem
 
@@ -27,6 +27,7 @@ Qwen3.8-Flash-Next and Qwen4-35B-A3B (`qwen4_exp`) MTP drafting and prompt looku
 | Server MTP prefill | `with_prefill_boundary(snapshot_splits)` at the tick-slice start and the legacy burst, planned with `PrefillPlan::with_prefix` | The same convention the Qwen 3.5, Nemotron-H, Mellum and Gemma 4 adapters follow (#2160, #3922). |
 | Legacy burst | `run_mtp_burst` checks `mtp_capable_target` for every family and declines to classic decode | The slice start already checked it; the legacy path only warmed the probe and ignored the result. |
 | DFlash on Qwen4 | `metal_is_available() && mtp_exactness_allows(..)` | DFlash on CUDA is #4291; the explicit check keeps it declined off Metal. |
+| Prompt-cache snapshots of an MTP turn | The prefill takes a `PrefillCapture` at the history boundary (#3922) and, for a request without a boundary, at the prompt end; a prompt-end capture is stored as the classic `Completion` entry and the finish donates no end-of-generation entry. Qwen4 only for the prompt end, on the tick slice and the legacy burst | Classic serving stores the prompt end of such a request and no end-of-generation entry (#3040). An end-of-generation entry written by verify and rollback was the longest prefix the #1144 warm-up found, so the next turn resumed from different state. The other capture families keep their #3934 behaviour. |
 
 ## 3. Review Findings
 
@@ -40,13 +41,13 @@ Qwen3.8-Flash-Next and Qwen4-35B-A3B (`qwen4_exp`) MTP drafting and prompt looku
 | Dense tied LM head ran as one call off Metal (also raised by the Codex review) | Low | Fixed (`cb5f8725f`) |
 | Doc scoping of the 7-row claim, `MLXCEL_GDN_CHAIN_PARITY`, the legacy burst and `Used by` comments | Low | Fixed (`cb5f8725f`, `79e5d93a1`) |
 | No tests for the tied head rows, the DFlash precondition or the split prefill | Low | Fixed (`cb5f8725f`, `79e5d93a1`) |
-| A follow-up chat turn on the same server, resuming from the prompt-cache entry the earlier MTP turn stored, differs from the classic server's follow-up turn | High | Open (prompt-cache donation and capture for Qwen4 MTP turns, outside this PR's change) |
+| A follow-up chat turn on the same server, resuming from the prompt-cache entry the earlier MTP turn stored, differs from the classic server's follow-up turn | High | Fixed (`ecc29432f`) |
 
 ## 4. Verification
 
 All on GB10 (sm_121), release profile, `MLX_CUDA_ARCHITECTURES=121`.
 
-- Lib tests filtered to `qwen4_exp`, `gated_delta`, `speculative_burst`, `dflash_target` and `speculative_exactness`, `--test-threads=1`, `MLX_ENABLE_TF32=0`: 458 passed, 0 failed, 15 ignored.
+- Lib tests filtered to `qwen4_exp`, `gated_delta`, `speculative_burst`, `dflash_target` and `speculative_exactness`, `--test-threads=1`, `MLX_ENABLE_TF32=0`: 458 passed, 0 failed, 15 ignored. After the follow-up-turn fix, `qwen4_exp` (313 passed), `gated_delta`, `dflash_target`, `speculative_exactness`, `speculative_burst`, `speculative_slice`, `mtp_prefill_capture`, `scheduler_burst_chat_turn`, `scheduler_burst_snapshot`, `prompt_end` and `burst_donation` pass with 0 failures.
 - `mtp_prefill_splits_at_the_classic_snapshot_boundaries`: after a 10-token adopted prefix, a suffix cut at position 23 runs 2 pieces and its last logits equal the classic pieces byte for byte. On the fixture an uncut prefill gives different logits on CUDA (printed, not asserted).
 - Server, prompt cache on (the default), an English prompt and a code-rewrite prompt (73 tokens):
 
@@ -61,21 +62,26 @@ All on GB10 (sm_121), release profile, `MLX_CUDA_ARCHITECTURES=121`.
 | oQ4e legacy burst at `--draft-block-size 33` | identical (declined, logged) | identical (declined) |
 | oQ4e `--draft-kind prompt-lookup` (probe passes at block 8) | identical | identical |
 
-- Two-turn conversation on oQ4e (turn 1 the English prompt, turn 2 adds its reply and the code-rewrite prompt), tick-slice MTP against classic:
+- Follow-up turns. Before the fix, a two-turn conversation on oQ4e (turn 1 the English prompt, turn 2 adds its reply and the code-rewrite prompt) differed on turn 2 with the prompt cache on, while both servers adopted 85 of 142 tokens; with `--no-cache-prompt`, or turn 2 alone on a fresh server, it matched. Debug logs isolated the cause. The classic turn 1 stored its 34-token prompt end (`origin=Completion`), and the #1144 warm-up restored it and prefilled the 51-token delta to the 85-token history (`restored=34 delta=51`). The MTP turn 1 stored an 80-token end-of-generation entry written by verify and rollback, and the warm-up restored that (`restored=80 delta=5`). The two 85-token entries held different state.
+- After the fix (`ecc29432f`), multi-turn chats, MTP against classic, prompt cache on, `max_tokens` 128:
 
-| Run | Turn 2 prompt | Turn 2 reply |
-|-----|---------------|--------------|
-| Same server for both turns, prompt cache on | 142 tokens, 85 adopted on both sides | different |
-| Same server for both turns, `--no-cache-prompt` | 127 tokens, cold | identical |
-| Turn 2 alone on a fresh server, prompt cache on | 127 tokens, cold, cut at the history boundary | identical |
+| Run | Turns | Cached tokens per turn (both sides) | Replies |
+|-----|-------|-------------------------------------|---------|
+| oQ4e tick-slice, conversation A | 3 | 0, 85, 138 | identical on every turn |
+| oQ4e tick-slice, conversation B (same server) | 3 | 0, 32, 181 | identical on every turn |
+| oQ4e tick-slice, warm-up off on both sides (`MLXCEL_DISABLE_CACHE_WARMUP=1`) | 3 | 0, 34, 138 | identical on every turn |
+| NVFP4 tick-slice, conversation A | 3 | 0, 62, 115 | identical on every turn |
+| oQ4e legacy burst against classic with the warm-up off | 3 | 0, 34, 138 | identical on every turn (two runs) |
 
-  The cold classic reply with the cache off differs from the cold classic reply with the cache on (the history-boundary cut), and MTP matches classic in each configuration. Turn 1 is identical everywhere.
-- CLI `mlxcel generate --draft-model` on the code-rewrite prompt matched the classic CLI run before the fix as well, because the CLI classic prefill has no prompt cache and no snapshot boundaries.
+  Every MTP server logged `Speculative burst completed` for each turn, and its debug log shows the snapshot set the classic server stores (prompt end at 34, warm-up `restored=34 delta=51`, boundary at 138). Against a classic server with the warm-up on, the legacy burst's turn 2 resumed from the 34-token prompt end instead of the 85-token warm-up entry: the warm-up was submitted 2 ms before turn 2 was admitted and ran only once the server was idle, so the reply differed from the classic turn 2 whose warm-up ran first. Its replies match the classic server whose warm-up did not run.
+- New tests: `qwen4_exp_prefill_capture_reads_the_boundary_state` and `qwen4_exp_prefill_capture_reads_the_prompt_end_state` (the copy equals the state after exactly the captured prefix, and the capture changes nothing the prefill produces, chunked or not), and `prompt_end_capture_burst_stores_the_prompt_end_and_no_end_of_generation_entry` (a scheduler burst under the prompt-end rule stores the prompt end and no prompt-plus-reply entry).
+- CLI `mlxcel generate --draft-model` on the code-rewrite prompt matched the classic CLI run before the fix as well, because the CLI classic prefill has no prompt cache and no snapshot boundaries. After the follow-up-turn fix, the CLI MTP and `--prompt-lookup` text on oQ4e is still byte-identical to classic on three prompts (`[MTP acceptance: rounds=46 proposed=138 accepted=73 ...]` on the first).
 - `cargo clippy --release --features cuda --lib --tests --bin speculative_bench -- -D warnings`, `cargo fmt --check`, `check_used_by.py` and `check_env_var_docs.py` pass.
 
 ## 5. Known Limits
 
-- A follow-up chat turn that resumes from the prompt-cache entry an earlier MTP turn stored is not byte-identical to classic on GB10 (table above). The MTP turn stores a different set of snapshots than a classic turn: its prefill captures no prompt-end or history-boundary snapshot (the Qwen 3.5 adapter does this with `with_prefill_capture`, #3922), and it donates an end-of-generation entry written by verify and rollback. Whether the gap comes from the snapshot set or from the bytes of the verify-written state was not isolated.
+- Under the legacy burst (`MLXCEL_MTP_TICK_SLICE=0`) the next-turn warm-up can run after the next turn was admitted, so that turn resumes from an earlier snapshot than a classic server would and its reply can differ. The stored state matches classic; the ordering is the warm-up's idle-only rule meeting a client that sends the next turn at once.
+- The other prefill-capture families (Mellum, Nemotron-H, Qwen 3.5) still store the end-of-generation entry of a request without a history boundary (#3934), so after a first chat turn the warm-up restores verify-written rows there. Read from the code, not measured; the same mechanism as the gap fixed here for Qwen4.
 - Nothing was run on Metal. The Metal paths keep the precise kernel and single-call projections, but the widened rollback tests, the bench's new probe and the server prefill partition (which now matches the cut classic serving makes) need an Apple Silicon run.
 - The 7-row grouping was measured only on sm_121. On other CUDA GPUs the probe decides per width.
 - The legacy burst gate is covered by the real-model width-33 run, not by a unit test.

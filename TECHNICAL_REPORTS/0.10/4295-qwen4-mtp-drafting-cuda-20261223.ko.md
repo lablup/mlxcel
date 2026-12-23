@@ -1,13 +1,13 @@
 # PR #4295 - CUDA에서 Qwen4 (qwen4_exp) MTP 드래프팅 실행
 
 **날짜**: 2026-12-23
-**상태**: 후속 조치 필요 (#4228 종료. 이전 MTP 턴이 저장한 prompt-cache 항목에서 이어지는 후속 chat 턴은 GB10에서 아직 바이트 단위로 같지 않습니다. CUDA의 Qwen4 DFlash는 #4291에서 다룹니다)
+**상태**: 완료 (#4228 종료, CUDA의 Qwen4 DFlash는 #4291에서 다룹니다)
 **언어**: Rust (모델, 서버 스케줄러, CLI, 벤치, 테스트), Markdown
 **위험도**: 중간 (`qwen4_exp`의 verify, rollback, 서버 MTP prefill이 모든 백엔드에서 바뀝니다. classic decode와 prefill은 기존 호출을 그대로 쓰고, Metal은 precise 커널과 단일 호출 projection을 유지합니다)
 
 ## 요약
 
-Qwen3.8-Flash-Next와 Qwen4-35B-A3B (`qwen4_exp`)의 MTP 드래프팅과 prompt lookup은 Metal에서만 동작했습니다. 이제 CUDA에서도 Metal과 같은 계약으로 동작합니다. temperature 0에서 응답이 classic decode와 바이트 단위로 같고, block-vs-chain exactness probe가 모든 블록 폭을 판정합니다. 리뷰에서 서버의 MTP prefill이 classic 서빙과 다른 지점에서 잘려 GB10에서 temperature 0 응답이 달라지는 문제와, legacy MTP burst가 probe를 한 번도 확인하지 않는 문제를 찾았고, 둘 다 이 PR에서 고쳤습니다. 이전 MTP 턴이 저장한 prompt-cache 항목에서 이어지는 후속 chat 턴은 GB10에서 여전히 classic과 달라 미해결로 남깁니다.
+Qwen3.8-Flash-Next와 Qwen4-35B-A3B (`qwen4_exp`)의 MTP 드래프팅과 prompt lookup은 Metal에서만 동작했습니다. 이제 CUDA에서도 Metal과 같은 계약으로 동작합니다. temperature 0에서 응답이 classic decode와 바이트 단위로 같고, block-vs-chain exactness probe가 모든 블록 폭을 판정합니다. 리뷰에서 서버의 MTP prefill이 classic 서빙과 다른 지점에서 잘려 GB10에서 temperature 0 응답이 달라지는 문제와, legacy MTP burst가 probe를 한 번도 확인하지 않는 문제를 찾았고, 둘 다 이 PR에서 고쳤습니다. 두 번째 리뷰에서 같은 서버의 후속 chat 턴이 여전히 다르다는 점을 찾았습니다. MTP 턴이 classic 턴과 다른 snapshot 구성을 prompt cache에 남겼기 때문이며, 이제 MTP prefill이 classic 서빙이 저장하는 snapshot을 capture합니다.
 
 ## 1. 문제 정의
 
@@ -27,6 +27,7 @@ Qwen3.8-Flash-Next와 Qwen4-35B-A3B (`qwen4_exp`)의 MTP 드래프팅과 prompt 
 | 서버 MTP prefill | tick-slice 시작과 legacy burst에서 `with_prefill_boundary(snapshot_splits)`를 넘기고 `PrefillPlan::with_prefix`로 계획 | Qwen 3.5, Nemotron-H, Mellum, Gemma 4 adapter가 따르는 규칙과 같습니다(#2160, #3922). |
 | legacy burst | `run_mtp_burst`가 모든 family에 대해 `mtp_capable_target`을 확인하고 classic decode로 decline | slice 시작은 이미 확인하고 있었고, legacy 경로는 probe를 warm-up만 하고 결과를 무시했습니다. |
 | Qwen4의 DFlash | `metal_is_available() && mtp_exactness_allows(..)` | CUDA의 DFlash는 #4291에서 다룹니다. 명시적 확인으로 Metal이 아닌 백엔드에서 계속 거절합니다. |
+| MTP 턴의 prompt-cache snapshot | prefill이 history boundary에서 `PrefillCapture`를 받고(#3922), boundary가 없는 요청이면 prompt end에서 받습니다. prompt-end capture는 classic의 `Completion` 항목으로 저장하고 종료 시 end-of-generation 항목을 donate하지 않습니다. prompt end는 Qwen4에만 적용하며 tick slice와 legacy burst 모두에 적용합니다 | classic 서빙은 그런 요청의 prompt end를 저장하고 end-of-generation 항목은 저장하지 않습니다(#3040). verify와 rollback이 쓴 end-of-generation 항목이 #1144 warm-up이 찾는 가장 긴 prefix가 되어 다음 턴이 다른 상태에서 이어졌습니다. 다른 capture 계열은 #3934 동작을 유지합니다. |
 
 ## 3. 리뷰 결과
 
@@ -40,13 +41,13 @@ Qwen3.8-Flash-Next와 Qwen4-35B-A3B (`qwen4_exp`)의 MTP 드래프팅과 prompt 
 | dense tied LM head가 Metal이 아닌 백엔드에서 한 번의 호출로 실행됐음 (Codex 리뷰도 지적) | Low | 수정 (`cb5f8725f`) |
 | 7행 주장, `MLXCEL_GDN_CHAIN_PARITY`, legacy burst, `Used by` 주석의 문서 범위 | Low | 수정 (`cb5f8725f`, `79e5d93a1`) |
 | tied head 행, DFlash 전제 조건, 분할 prefill 테스트 부재 | Low | 수정 (`cb5f8725f`, `79e5d93a1`) |
-| 같은 서버에서 이전 MTP 턴이 저장한 prompt-cache 항목으로 이어지는 후속 chat 턴이 classic 서버의 후속 턴과 다름 | High | 미해결 (Qwen4 MTP 턴의 prompt-cache donation과 capture, 이 PR의 변경 범위 밖) |
+| 같은 서버에서 이전 MTP 턴이 저장한 prompt-cache 항목으로 이어지는 후속 chat 턴이 classic 서버의 후속 턴과 다름 | High | 수정 (`ecc29432f`) |
 
 ## 4. 검증
 
 모두 GB10 (sm_121), release 프로파일, `MLX_CUDA_ARCHITECTURES=121`에서 실행했습니다.
 
-- `qwen4_exp`, `gated_delta`, `speculative_burst`, `dflash_target`, `speculative_exactness`로 거른 lib 테스트, `--test-threads=1`, `MLX_ENABLE_TF32=0`: 458개 통과, 0개 실패, 15개 무시.
+- `qwen4_exp`, `gated_delta`, `speculative_burst`, `dflash_target`, `speculative_exactness`로 거른 lib 테스트, `--test-threads=1`, `MLX_ENABLE_TF32=0`: 458개 통과, 0개 실패, 15개 무시. 후속 턴 수정 뒤에는 `qwen4_exp`(313개 통과), `gated_delta`, `dflash_target`, `speculative_exactness`, `speculative_burst`, `speculative_slice`, `mtp_prefill_capture`, `scheduler_burst_chat_turn`, `scheduler_burst_snapshot`, `prompt_end`, `burst_donation`이 실패 0개로 통과합니다.
 - `mtp_prefill_splits_at_the_classic_snapshot_boundaries`: 10토큰 adopted prefix 뒤에 위치 23에서 자른 suffix는 2조각으로 실행되고, 마지막 logits가 classic 조각들과 바이트 단위로 같습니다. 이 fixture에서는 자르지 않은 prefill이 CUDA에서 다른 logits를 냅니다(출력만 하고 assert하지 않음).
 - 서버, prompt cache 켬(기본값), 영어 프롬프트와 코드 재작성 프롬프트(73토큰):
 
@@ -61,21 +62,26 @@ Qwen3.8-Flash-Next와 Qwen4-35B-A3B (`qwen4_exp`)의 MTP 드래프팅과 prompt 
 | oQ4e legacy burst, `--draft-block-size 33` | 동일 (decline, 로그 기록) | 동일 (decline) |
 | oQ4e `--draft-kind prompt-lookup` (block 8에서 probe 통과) | 동일 | 동일 |
 
-- oQ4e 두 턴 대화(1턴은 영어 프롬프트, 2턴은 그 응답과 코드 재작성 프롬프트 추가), tick-slice MTP 대 classic:
+- 후속 턴. 수정 전에는 oQ4e 두 턴 대화(1턴은 영어 프롬프트, 2턴은 그 응답과 코드 재작성 프롬프트 추가)가 prompt cache를 켠 상태에서 2턴이 달랐고, 양쪽 서버 모두 142토큰 중 85토큰을 adopt했습니다. `--no-cache-prompt`나 새 서버에 2턴만 보낸 경우는 같았습니다. debug 로그로 원인을 분리했습니다. classic 1턴은 34토큰 prompt end를 저장했고(`origin=Completion`), #1144 warm-up이 이를 복원해 85토큰 history까지 51토큰 delta를 prefill했습니다(`restored=34 delta=51`). MTP 1턴은 verify와 rollback이 쓴 80토큰 end-of-generation 항목을 저장했고, warm-up은 그것을 복원했습니다(`restored=80 delta=5`). 두 85토큰 항목의 상태가 달랐습니다.
+- 수정(`ecc29432f`) 뒤, 여러 턴 chat, MTP 대 classic, prompt cache 켬, `max_tokens` 128:
 
-| 실행 | 2턴 프롬프트 | 2턴 응답 |
-|------|--------------|----------|
-| 두 턴 모두 같은 서버, prompt cache 켬 | 142토큰, 양쪽 모두 85토큰 adopt | 다름 |
-| 두 턴 모두 같은 서버, `--no-cache-prompt` | 127토큰, cold | 동일 |
-| 새 서버에 2턴만 전송, prompt cache 켬 | 127토큰, cold, history boundary에서 분할 | 동일 |
+| 실행 | 턴 수 | 턴별 cached 토큰(양쪽 동일) | 응답 |
+|------|-------|-----------------------------|------|
+| oQ4e tick-slice, 대화 A | 3 | 0, 85, 138 | 모든 턴 동일 |
+| oQ4e tick-slice, 대화 B(같은 서버) | 3 | 0, 32, 181 | 모든 턴 동일 |
+| oQ4e tick-slice, 양쪽 모두 warm-up 끔(`MLXCEL_DISABLE_CACHE_WARMUP=1`) | 3 | 0, 34, 138 | 모든 턴 동일 |
+| NVFP4 tick-slice, 대화 A | 3 | 0, 62, 115 | 모든 턴 동일 |
+| oQ4e legacy burst 대 warm-up을 끈 classic | 3 | 0, 34, 138 | 모든 턴 동일(2회 실행) |
 
-  cache를 끈 cold classic 응답은 cache를 켠 cold classic 응답과 다르고(history boundary 분할 때문), MTP는 각 설정에서 classic과 같습니다. 1턴은 모든 실행에서 동일합니다.
-- CLI `mlxcel generate --draft-model`은 수정 전에도 코드 재작성 프롬프트에서 classic CLI 실행과 같았습니다. CLI의 classic prefill에는 prompt cache도 snapshot 경계도 없기 때문입니다.
+  모든 MTP 서버가 턴마다 `Speculative burst completed`를 기록했고, debug 로그의 snapshot 구성은 classic 서버와 같습니다(34에서 prompt end, warm-up `restored=34 delta=51`, 138에서 boundary). warm-up을 켠 classic 서버와 비교하면 legacy burst의 2턴은 85토큰 warm-up 항목 대신 34토큰 prompt end에서 이어졌습니다. warm-up이 2턴 admit보다 2ms 먼저 제출됐지만 서버가 idle일 때만 실행되어, warm-up이 먼저 실행된 classic 2턴과 응답이 달랐습니다. warm-up이 실행되지 않은 classic 서버와는 응답이 같습니다.
+- 새 테스트: `qwen4_exp_prefill_capture_reads_the_boundary_state`, `qwen4_exp_prefill_capture_reads_the_prompt_end_state`(복사본이 capture한 prefix 직후의 상태와 같고, chunk 여부와 관계없이 capture가 prefill 결과를 바꾸지 않음), `prompt_end_capture_burst_stores_the_prompt_end_and_no_end_of_generation_entry`(prompt-end 규칙의 scheduler burst가 prompt end를 저장하고 prompt와 응답을 합친 항목은 저장하지 않음).
+- CLI `mlxcel generate --draft-model`은 수정 전에도 코드 재작성 프롬프트에서 classic CLI 실행과 같았습니다. CLI의 classic prefill에는 prompt cache도 snapshot 경계도 없기 때문입니다. 후속 턴 수정 뒤에도 oQ4e의 CLI MTP와 `--prompt-lookup` 텍스트는 세 프롬프트에서 classic과 바이트 단위로 같습니다(첫 프롬프트 `[MTP acceptance: rounds=46 proposed=138 accepted=73 ...]`).
 - `cargo clippy --release --features cuda --lib --tests --bin speculative_bench -- -D warnings`, `cargo fmt --check`, `check_used_by.py`, `check_env_var_docs.py`가 통과합니다.
 
 ## 5. 알려진 한계
 
-- 이전 MTP 턴이 저장한 prompt-cache 항목에서 이어지는 후속 chat 턴은 GB10에서 classic과 바이트 단위로 같지 않습니다(위 표). MTP 턴은 classic 턴과 다른 snapshot을 남깁니다. prefill에서 prompt-end나 history-boundary snapshot을 capture하지 않고(Qwen 3.5 adapter는 `with_prefill_capture`로 처리, #3922), verify와 rollback이 쓴 end-of-generation 항목을 donate합니다. 차이가 snapshot 구성에서 오는지, verify가 쓴 상태의 바이트에서 오는지는 분리하지 못했습니다.
+- legacy burst(`MLXCEL_MTP_TICK_SLICE=0`)에서는 다음 턴 warm-up이 다음 턴 admit 뒤에 실행될 수 있어, 그 턴이 classic 서버보다 이른 snapshot에서 이어지고 응답이 달라질 수 있습니다. 저장된 상태는 classic과 같으며, warm-up의 idle 전용 규칙과 다음 턴을 곧바로 보내는 클라이언트가 만나서 생기는 순서 차이입니다.
+- 다른 prefill-capture 계열(Mellum, Nemotron-H, Qwen 3.5)은 history boundary가 없는 요청의 end-of-generation 항목을 여전히 저장하므로(#3934), 첫 chat 턴 뒤 warm-up이 그곳에서는 verify가 쓴 행을 복원합니다. 코드에서 읽은 내용이며 측정하지 않았습니다. 여기서 Qwen4에 대해 고친 것과 같은 메커니즘입니다.
 - Metal에서는 아무것도 실행하지 않았습니다. Metal 경로는 precise 커널과 단일 호출 projection을 유지하지만, 넓힌 rollback 테스트, 벤치의 새 probe, 서버 prefill 분할(이제 classic 서빙의 분할과 같음)은 Apple Silicon에서 확인이 필요합니다.
 - 7행 묶음은 sm_121에서만 측정했습니다. 다른 CUDA GPU에서는 probe가 폭마다 판정합니다.
 - legacy burst gate는 실제 모델의 폭 33 실행으로만 확인했고 단위 테스트는 없습니다.
