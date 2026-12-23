@@ -1192,12 +1192,16 @@ impl RuntimeConfig {
         }
     }
 
-    /// The routed expert count a per-expert checkpoint must match.
-    fn experts(&self) -> Option<usize> {
+    fn moe(&self) -> Option<&crate::emitter::MoeConfig> {
         match self {
-            Self::Dense(config) => config.moe.as_ref().map(|moe| moe.n_experts),
+            Self::Dense(config) => config.moe.as_ref(),
             Self::Gemma3n(_) => None,
         }
+    }
+
+    /// The routed expert count a per-expert checkpoint must match.
+    fn experts(&self) -> Option<usize> {
+        self.moe().map(|moe| moe.n_experts)
     }
 
     fn artifact_identity(&self) -> String {
@@ -2831,6 +2835,7 @@ fn check_checkpoint_shapes(
     crate::checkpoint_shapes::check_weight_shapes(
         &cfg.graph_weight_shapes()?,
         cfg.quantization().as_ref(),
+        cfg.moe(),
         &resolved,
         &|name| {
             Ok(shards
@@ -3046,7 +3051,7 @@ where
                 let mut dims = [0i64; 4];
                 match &specs[i] {
                     WeightSpec::Whole(_) => {
-                        let shape = &whole_graph_shape(name, shape);
+                        let shape = &whole_graph_shape(cfg.moe(), name, shape);
                         let rank = checked_ffi_int(shape.len(), &format!("weight {name} rank"))?;
                         for (k, &s) in shape.iter().enumerate() {
                             dims[k] = checked_ffi_i64(s, &format!("weight {name} dim {k}"))?;

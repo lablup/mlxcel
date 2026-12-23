@@ -214,6 +214,7 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
                 topk_group,
                 routed_scaling_factor,
                 norm_topk_prob,
+                norm_eps: mlxcel_model_spec::moe_router::SIGMOID_RENORM_EPS,
             },
             expert_act: ExpertAct::Relu2,
             shared,
@@ -288,6 +289,10 @@ pub(super) fn granite_hybrid_from_json(
     v: &Value,
     quantization: Option<QuantConfig>,
 ) -> Result<Config, String> {
+    // transformers 5 nests the base under `rope_parameters`, which wins (#4245).
+    let mut lifted = v.clone();
+    mlxcel_core::rope_parameters::lift_rope_parameters(&mut lifted);
+    let v = &lifted;
     let get = |key: &str| v.get(key).filter(|value| !value.is_null());
     let uint = |key: &str, default: Option<usize>| -> Result<usize, String> {
         match get(key) {
@@ -379,8 +384,7 @@ pub(super) fn granite_hybrid_from_json(
         .ok_or("granitemoehybrid conv_dim overflow")?;
     let eps = number("rms_norm_eps")?;
     let time_step_limit = match get("time_step_limit") {
-        // The transformers default (no clamp), not the mlx-lm `ssm_update` one.
-        None => mlxcel_model_spec::hybrid_layers::GRANITE_HYBRID_HF_TIME_STEP_LIMIT,
+        None => mlxcel_model_spec::hybrid_layers::GRANITE_HYBRID_TIME_STEP_LIMIT,
         Some(Value::Array(pair)) if pair.len() == 2 => (
             json_f32(&pair[0], "time_step_limit[0]")?,
             json_f32(&pair[1], "time_step_limit[1]")?,

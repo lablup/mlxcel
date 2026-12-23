@@ -34,10 +34,8 @@ use super::moe_families::{ExpertBank, Fields, MoeTensorNames, SharedExpertLayout
 /// expert.
 ///
 /// The selection is the ungrouped case of the shared sigmoid router
-/// (`n_group = topk_group = 1`). Its renormalization guards the sum with
-/// `1e-20` where the reference adds `1e-6`; with `num_experts_per_tok` sigmoid
-/// scores the sum is far above both, so the weights differ by a relative
-/// `1e-6 / sum`.
+/// (`n_group = topk_group = 1`), renormalized with the family's own
+/// [`LFM2_MOE_RENORM_EPS`](mlxcel_model_spec::moe_router::LFM2_MOE_RENORM_EPS).
 pub(super) fn lfm2_moe(v: &Value, n_layers: usize) -> Result<MoeConfig, String> {
     let f = Fields {
         v,
@@ -73,6 +71,7 @@ pub(super) fn lfm2_moe(v: &Value, n_layers: usize) -> Result<MoeConfig, String> 
             topk_group: 1,
             routed_scaling_factor: routed_scaling_factor as f32,
             norm_topk_prob,
+            norm_eps: mlxcel_model_spec::moe_router::LFM2_MOE_RENORM_EPS,
         },
         expert_act: ExpertAct::SwiGlu,
         shared: None,

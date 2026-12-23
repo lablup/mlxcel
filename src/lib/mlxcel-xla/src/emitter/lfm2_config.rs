@@ -101,12 +101,13 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
             "{family} rope_parameters.rope_type {kind:?} is not supported (plain RoPE only)"
         ));
     }
-    let rope_theta = match number("rope_theta")? {
+    // The nested base wins, as in `mlxcel_core::rope_parameters` (#4245).
+    let rope_theta = match get("rope_parameters")
+        .and_then(|p| p.get("rope_theta"))
+        .and_then(Value::as_f64)
+    {
         Some(theta) => theta,
-        None => get("rope_parameters")
-            .and_then(|p| p.get("rope_theta"))
-            .and_then(Value::as_f64)
-            .unwrap_or(LFM2_DEFAULT_ROPE_THETA),
+        None => number("rope_theta")?.unwrap_or(LFM2_DEFAULT_ROPE_THETA),
     };
     let eps = number("norm_eps")?.unwrap_or(1e-5) as f32;
 

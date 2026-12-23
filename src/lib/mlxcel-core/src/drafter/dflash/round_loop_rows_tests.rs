@@ -311,6 +311,8 @@ fn run_with(
             let hidden: Vec<f32> = prompt.iter().map(|&t| t as f32).collect();
             DFlashRow {
                 first_bonus: next_token(&prompt),
+                prompt_len: prompt.len(),
+                history: Vec::new(),
                 first_hidden: ffi::from_slice_f32(&hidden, &[1, prompt.len() as i32, 1]),
                 first_hidden_start: 0,
                 caches: vec![prompt],
@@ -595,3 +597,45 @@ fn a_drafter_without_row_drafts_is_refused() {
     );
     assert!(result.is_err());
 }
+
+/// Issue #4307: a row cancelled during a round leaves the window at the next
+/// one, once, and the other rows emit their own chains. Once every row is
+/// cancelled no further round runs.
+#[test]
+fn a_row_cancelled_mid_window_leaves_within_one_round() {
+    const ROUND: usize = 2;
+    let run = |rows: &'static [usize]| {
+        // `RowDrafter` holds a `'static` closure.
+        let cancel: &'static [AtomicBool; 4] = Box::leak(Box::default());
+        run_with(
+            &INSTANT,
+            RowDrafter::new(&prompts(), move |row, round| {
+                if round == ROUND && rows.contains(&row) {
+                    cancel[row].store(true, Ordering::Relaxed);
+                }
+                3
+            }),
+            &[40; 4],
+            &[],
+            cancel,
+            |g| g.with_adaptive_width(false),
+            all_widths(),
+        )
+        .expect("window")
+    };
+    let window = run(&[1]);
+    assert_eq!(window.ended.len(), 4, "every row ends once");
+    assert_eq!(window.ended[0].0, 1, "the cancelled row ends first");
+    let expected = |row: usize, tokens| chain(&prompts()[row], tokens);
+    assert_eq!(window.text(1), expected(1, 1 + 4 * ROUND));
+    for row in [0, 2, 3] {
+        assert_eq!(window.text(row), expected(row, 40), "row {row}");
+    }
+    let window = run(&[0, 1, 2, 3]);
+    assert_eq!(window.ended.len(), 4);
+    assert_eq!(window.summary.drafted_rounds, ROUND);
+    assert_eq!(window.summary.classic_steps, 0);
+}
+
+#[path = "round_loop_rows_sampled_tests.rs"]
+mod sampled;

@@ -28,7 +28,7 @@ Aggregate tok/s over the whole request (prefill included), mean of all rounds. "
 
 The mixed-length "before" column used 8 chat prompts of the same kind on the same host. Two B = 4 cells contain a slow round (73.15 among 105 tok/s for mixed greedy, 62.88 among 104 for sampled): one of the four requests reached the scheduler after the window had formed and ran after it. The window takes the requests that are queued when it starts, as before.
 
-The temperature 0.7 rows compare speed only, not the same kind of text. The assistant drafter runs under the argmax-against-argmax rule ([`speculative-acceptance.md`](../speculative-acceptance.md)): after a sampled first token its burst prints the target's greedy continuation, where classic decode samples every token. That was so before this change, at B = 1 and in windows.
+The temperature 0.7 rows compare speed only, not the same kind of text. The assistant drafter runs under the argmax-against-argmax rule ([`speculative-acceptance.md`](../speculative-acceptance.md)): after a sampled first token its burst prints the target's greedy continuation, where classic decode samples every token. That was so before this change, at B = 1 and in windows. Issue #4306 changed it: every token now follows the request's sampler, so the temperature 0.7 drafter figures in this record are superseded by [`muse-glimmer-sampled-drafter-m3ultra-2026-12-23.md`](muse-glimmer-sampled-drafter-m3ultra-2026-12-23.md).
 
 ## Final code
 

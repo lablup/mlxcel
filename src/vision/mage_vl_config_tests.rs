@@ -61,12 +61,12 @@ fn plain_parse_inherits_the_lift_and_does_not_fall_back_to_base_10000() {
 }
 
 #[test]
-fn flat_rope_theta_wins_over_rope_parameters() {
+fn rope_parameters_base_wins_over_flat_rope_theta() {
     let mut config = released_text_config();
     config["rope_theta"] = json!(1_000_000);
     lift_rope_parameters(&mut config);
     let args: ModelArgs = serde_json::from_value(config).unwrap();
-    assert_eq!(args.rope_theta, 1_000_000.0);
+    assert_eq!(args.rope_theta, 5_000_000.0);
 }
 
 #[test]

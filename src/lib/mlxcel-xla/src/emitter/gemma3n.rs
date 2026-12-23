@@ -90,6 +90,11 @@ impl Gemma3nConfig {
         if text.get("model_type").and_then(serde_json::Value::as_str) != Some("gemma3n_text") {
             return Err("Gemma3n text_config.model_type must be `gemma3n_text`".to_string());
         }
+        // transformers 5 nests both bases under `rope_parameters`, which wins
+        // (#4245).
+        let mut lifted = text.clone();
+        mlxcel_core::rope_parameters::lift_rope_parameters(&mut lifted);
+        let text = &lifted;
 
         let u = |key: &str| -> Result<usize, String> {
             text.get(key)
@@ -643,6 +648,26 @@ mod tests {
             }
         })
         .to_string()
+    }
+
+    /// The nested bases win over the flat ones, and fill in for absent ones
+    /// (issue #4245).
+    #[test]
+    fn nested_rope_bases_win_over_flat_ones() {
+        let mut v: serde_json::Value = serde_json::from_str(&tiny_config()).unwrap();
+        let bases = |v: &serde_json::Value| {
+            let c = Gemma3nConfig::from_json_str(&v.to_string()).expect("parses");
+            (c.rope_theta, c.rope_local_base)
+        };
+        v["text_config"]["rope_parameters"] = serde_json::json!({
+            "full_attention": {"rope_type": "default", "rope_theta": 123456.0},
+            "sliding_attention": {"rope_type": "default", "rope_theta": 2345.0}
+        });
+        assert_eq!(bases(&v), (123456.0, 2345.0));
+        let text = v["text_config"].as_object_mut().unwrap();
+        text.remove("rope_theta");
+        text.remove("rope_local_base_freq");
+        assert_eq!(bases(&v), (123456.0, 2345.0));
     }
 
     #[test]

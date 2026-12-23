@@ -77,13 +77,15 @@ fn finish_reason_is_length_only_when_the_budget_ran_out_without_eos() {
 /// wall-time rate.
 #[test]
 fn result_reports_wall_time_without_a_decode_window() {
-    let result = nemotron_parse_generation_result("page".to_string(), 1300, 40, true, 256, 900);
+    let result =
+        nemotron_parse_generation_result("page".to_string(), 1300, 40, true, 256, 900, true);
     assert_eq!(result.completion_tokens, 40);
     assert_eq!(result.generation_time_ms, 900);
     assert_eq!(result.prompt_eval_ms, 0);
     assert_eq!(result.generation_only_ms, 900);
     assert_eq!(result.decode_window_tokens, None);
     assert_eq!(result.finish_reason, "stop");
+    assert!(result.ran_to_end);
 
     let obs = crate::server::batch::observability::BatchObservability::new();
     obs.record_request_completion(
