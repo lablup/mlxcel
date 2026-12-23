@@ -522,7 +522,7 @@ mod tests {
         };
         config.moe.as_mut().unwrap().intermediate = 64;
         cfg.set_packed_experts(Some(PackedExpertSpecs::new()));
-        let err = resolve_packed_specs(&dir, &cfg).unwrap_err();
+        let err = quant_load::resolve_packed_specs(&dir, &cfg).unwrap_err();
         assert!(
             err.contains("experts.down_proj.weight") && err.contains("input width 64"),
             "{err}"
