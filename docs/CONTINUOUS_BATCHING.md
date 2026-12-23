@@ -1342,12 +1342,10 @@ curl http://127.0.0.1:8300/v1/chat/completions \
   excluded from the paged handoff; the exact-prefix snapshot cache described
   above is a single-node prompt-cache optimization and is not serialized across
   disaggregated prefill/decode roles.
-- The KV of one prompt may be up to 16 GiB and has 55 seconds to reach the
-  decode node, so link speed bounds the prompt length too. It takes
-  `layers x 2 x kv_heads x head_dim x 2` bytes per token (114,688 for Qwen3 0.6B,
-  131,072 for Llama 3.1 8B). Above 256 MiB, about 2,300 and 2,000 tokens on those
-  two, it is sent in parts, which needs a decode node of the same release or
-  later (issue #4304). See
+- The KV of one prompt may take up to 16 GiB and has 55 seconds to reach the
+  decode node, so the link speed bounds the prompt length too. KV above 256 MiB,
+  about 2,300 tokens on Qwen3 0.6B, is sent in parts and needs a decode node of
+  the same release or later (issue #4304). See
   [handoff size limits](distributed.md#handoff-size-limits).
 - Text-only. The router serves `POST /v1/chat/completions` and `POST /v1/completions`; multimodal requests are rejected.
 - On `/v1/completions`, three option groups are rejected with HTTP 400 because the disaggregated wire protocol does not carry the data they require: `logprobs`, any `response_format` other than `{"type": "text"}`, and explicit reasoning/thinking budgets. Requests without those fields work normally, and so does `response_format: {"type": "text"}`, which requests no constraint. The same `response_format` rule applies on `/v1/chat/completions`.
