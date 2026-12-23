@@ -7,7 +7,7 @@
 
 ## 요약
 
-Qwen3.8-Flash-Next와 Qwen4-35B-A3B (`qwen4_exp`)의 MTP 드래프팅과 prompt lookup은 Metal에서만 동작했습니다. 이제 CUDA에서도 Metal과 같은 계약으로 동작합니다. temperature 0에서 응답이 classic decode와 바이트 단위로 같고, block-vs-chain exactness probe가 모든 블록 폭을 판정합니다. 리뷰에서 서버의 MTP prefill이 classic 서빙과 다른 지점에서 잘려 GB10에서 temperature 0 응답이 달라지는 문제와, legacy MTP burst가 probe를 한 번도 확인하지 않는 문제를 찾았고, 둘 다 이 PR에서 고쳤습니다. 두 번째 리뷰에서 같은 서버의 후속 chat 턴이 여전히 다르다는 점을 찾았습니다. MTP 턴이 classic 턴과 다른 snapshot 구성을 prompt cache에 남겼기 때문이며, 이제 MTP prefill이 classic 서빙이 저장하는 snapshot을 capture합니다.
+Qwen3.8-Flash-Next와 Qwen4-35B-A3B (`qwen4_exp`)의 MTP 드래프팅과 prompt lookup은 Metal에서만 동작했습니다. 이제 CUDA에서도 Metal과 같은 계약으로 동작합니다. temperature 0에서 응답이 classic decode와 바이트 단위로 같고, block-vs-chain exactness probe가 모든 블록 폭을 판정합니다. 리뷰에서 서버의 MTP prefill이 classic 서빙과 다른 지점에서 잘려 GB10에서 temperature 0 응답이 달라지는 문제와, legacy MTP burst가 probe를 한 번도 확인하지 않는 문제를 찾았고, 둘 다 이 PR에서 고쳤습니다. 두 번째 리뷰에서 같은 서버의 후속 chat 턴이 여전히 다르다는 점을 찾았습니다. MTP 턴이 classic 턴과 다른 snapshot 구성을 prompt cache에 남겼기 때문이며, 이제 MTP prefill이 classic 서빙이 저장하는 snapshot을 capture합니다. 이어진 보안 및 성능 리뷰에서 심각도 낮은 비용 두 가지(분할 조각을 쌍마다 이어 붙이던 것, 쓰지 않는 대상에도 legacy burst가 prompt prefix를 복사하던 것)를 찾았고 둘 다 고쳤습니다.
 
 ## 1. 문제 정의
 
@@ -28,6 +28,8 @@ Qwen3.8-Flash-Next와 Qwen4-35B-A3B (`qwen4_exp`)의 MTP 드래프팅과 prompt 
 | legacy burst | `run_mtp_burst`가 모든 family에 대해 `mtp_capable_target`을 확인하고 classic decode로 decline | slice 시작은 이미 확인하고 있었고, legacy 경로는 probe를 warm-up만 하고 결과를 무시했습니다. |
 | Qwen4의 DFlash | `metal_is_available() && mtp_exactness_allows(..)` | CUDA의 DFlash는 #4291에서 다룹니다. 명시적 확인으로 Metal이 아닌 백엔드에서 계속 거절합니다. |
 | MTP 턴의 prompt-cache snapshot | prefill이 history boundary에서 `PrefillCapture`를 받고(#3922), boundary가 없는 요청이면 prompt end에서 받습니다. prompt-end capture는 classic의 `Completion` 항목으로 저장하고 종료 시 end-of-generation 항목을 donate하지 않습니다. prompt end는 Qwen4에만 적용하며 tick slice와 legacy burst 모두에 적용합니다 | classic 서빙은 그런 요청의 prompt end를 저장하고 end-of-generation 항목은 저장하지 않습니다(#3040). verify와 rollback이 쓴 end-of-generation 항목이 #1144 warm-up이 찾는 가장 긴 prefix가 되어 다음 턴이 다른 상태에서 이어졌습니다. 다른 capture 계열은 #3934 동작을 유지합니다. |
+| 분할 조각 결합 | verify 행 묶음, MoE shared-expert verify 루프, 분할 MTP prefill이 조각을 모아 `concatenate_many`를 한 번 호출 (`5ee03250c`) | 쌍마다 이어 붙이면 K-1개의 op가 매번 그때까지 모은 것을 전부 복사했습니다. 결합 결과의 바이트는 같습니다. |
+| legacy burst capture | `legacy_burst_takes_prefill_capture`가 성립할 때만 생성: MTP dispatch의 Qwen4 대상 (`3ddf5661e`) | 다른 legacy 분기는 capture를 adapter에 넘기지 않으므로 요청마다 prompt prefix를 복사하고도 채워지지 않았고, history boundary가 없는 DFlash 요청은 prompt end가 저장된 것으로 기록됐습니다. tick slice는 바뀌지 않았습니다. |
 
 ## 3. 리뷰 결과
 
@@ -42,12 +44,18 @@ Qwen3.8-Flash-Next와 Qwen4-35B-A3B (`qwen4_exp`)의 MTP 드래프팅과 prompt 
 | 7행 주장, `MLXCEL_GDN_CHAIN_PARITY`, legacy burst, `Used by` 주석의 문서 범위 | Low | 수정 (`cb5f8725f`, `79e5d93a1`) |
 | tied head 행, DFlash 전제 조건, 분할 prefill 테스트 부재 | Low | 수정 (`cb5f8725f`, `79e5d93a1`) |
 | 같은 서버에서 이전 MTP 턴이 저장한 prompt-cache 항목으로 이어지는 후속 chat 턴이 classic 서버의 후속 턴과 다름 | High | 수정 (`ecc29432f`) |
+| verify 행 묶음, shared-expert verify 루프, 분할 MTP prefill이 조각을 쌍마다 이어 붙였음 (K-1개 op, O(K^2) 행 복사) | Low | 수정 (`5ee03250c`) |
+| Qwen4 MTP 분기만 쓰는 prefill capture를 legacy burst가 모든 capture 계열에 생성했음 | Low | 수정 (`3ddf5661e`) |
+| legacy burst gate의 단위 테스트 부재 | Low | 수정 (`legacy_mtp_burst_declines_a_failing_exactness_verdict_before_drafter_io`) |
+| Metal이 아닌 백엔드에서 `MLXCEL_GDN_CHAIN_PARITY=0`이면 Qwen4 verify 블록이 chunked scan을 타지만 probe는 32행 초과만 dispatch로 거절 | Low | 변경 안 함: 문서화된 진단용 escape hatch (#4228과 `docs/environment-variables.md`에 `0`은 exactness를 포기한다고 명시) |
+| `Qwen4ExpModel::forward_layer_state`가 여러 행 batch logits를 쌍마다 이어 붙임 | Low | 변경 안 함: 이 PR 이전부터 있던 classic batched decode 경로이며 별도 A/B가 필요 |
 
 ## 4. 검증
 
 모두 GB10 (sm_121), release 프로파일, `MLX_CUDA_ARCHITECTURES=121`에서 실행했습니다.
 
 - `qwen4_exp`, `gated_delta`, `speculative_burst`, `dflash_target`, `speculative_exactness`로 거른 lib 테스트, `--test-threads=1`, `MLX_ENABLE_TF32=0`: 458개 통과, 0개 실패, 15개 무시. 후속 턴 수정 뒤에는 `qwen4_exp`(313개 통과), `gated_delta`, `dflash_target`, `speculative_exactness`, `speculative_burst`, `speculative_slice`, `mtp_prefill_capture`, `scheduler_burst_chat_turn`, `scheduler_burst_snapshot`, `prompt_end`, `burst_donation`이 실패 0개로 통과합니다.
+- 최종 상태(`5ee03250c`, `3ddf5661e`, legacy burst gate 테스트 반영): `qwen4_exp`, `gated_delta`, `speculative_burst`, `speculative_slice`, `mtp_prefill_capture`, `scheduler_burst`, `burst_prefill_capture`, `dflash_target`, `speculative_exactness`, `prompt_end`, `burst_donation`으로 거른 lib 테스트 508개 통과, 0개 실패, 15개 무시. `run_mtp_burst`의 gate를 끄면 `legacy_mtp_burst_declines_a_failing_exactness_verdict_before_drafter_io`가 실패합니다. 아래 서버 실행은 `5ee03250c`와 `3ddf5661e` 이후에 다시 하지 않았습니다.
 - `mtp_prefill_splits_at_the_classic_snapshot_boundaries`: 10토큰 adopted prefix 뒤에 위치 23에서 자른 suffix는 2조각으로 실행되고, 마지막 logits가 classic 조각들과 바이트 단위로 같습니다. 이 fixture에서는 자르지 않은 prefill이 CUDA에서 다른 logits를 냅니다(출력만 하고 assert하지 않음).
 - 서버, prompt cache 켬(기본값), 영어 프롬프트와 코드 재작성 프롬프트(73토큰):
 
@@ -87,5 +95,5 @@ Qwen3.8-Flash-Next와 Qwen4-35B-A3B (`qwen4_exp`)의 MTP 드래프팅과 prompt 
 - 다른 prefill-capture 계열(Mellum, Nemotron-H, Qwen 3.5)은 history boundary가 없는 요청의 end-of-generation 항목을 여전히 저장하므로(#3934), 첫 chat 턴 뒤 warm-up이 그곳에서는 verify가 쓴 행을 복원합니다. 코드에서 읽은 내용이며 측정하지 않았습니다. 여기서 Qwen4에 대해 고친 것과 같은 메커니즘입니다.
 - Metal에서는 아무것도 실행하지 않았습니다. Metal 경로는 precise 커널과 단일 호출 projection을 유지하지만, 넓힌 rollback 테스트, 벤치의 새 probe, 서버 prefill 분할(이제 classic 서빙의 분할과 같음), MTP 턴의 prompt-cache snapshot 구성은 Apple Silicon에서 확인이 필요합니다.
 - 7행 묶음은 sm_121에서만 측정했습니다. 다른 CUDA GPU에서는 probe가 폭마다 판정합니다.
-- legacy burst gate는 실제 모델의 폭 33 실행으로만 확인했고 단위 테스트는 없습니다.
+- Metal이 아닌 백엔드에서 `MLXCEL_GDN_CHAIN_PARITY=0`은 Qwen4 verify의 exactness를 포기합니다. probe는 32행 초과만 dispatch로 거절합니다. 진단용 escape hatch입니다.
 - prompt lookup 서버 실행은 응답 일치와 probe 통과를 보여 줄 뿐, 두 프롬프트에서 verify 라운드가 실제로 실행됐다는 로그는 없습니다.

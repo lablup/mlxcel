@@ -325,6 +325,79 @@ fn gemma31b_batched_mtp_declines_before_drafter_io_and_preserves_requests() {
     assert!(second_events.try_recv().is_err());
 }
 
+/// #4228: the legacy run-to-completion B = 1 burst (`MLXCEL_MTP_TICK_SLICE=0`)
+/// applies the exactness gate itself, because no slice start ran it. A failing
+/// verdict returns the request to classic decode before the drafter is loaded.
+/// Without the gate the burst reaches `ensure_loaded`, which fails on the
+/// missing drafter and finalizes the request with an error.
+#[test]
+fn legacy_mtp_burst_declines_a_failing_exactness_verdict_before_drafter_io() {
+    use crate::models::qwen4_exp::parity_tests::{fixture, tiny_model};
+
+    let _runtime = crate::initialize_runtime();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    // A width no other test probes or seeds: the verdict cache is process-wide.
+    let block_size = 29;
+    let qwen4 = tiny_model(&fixture("model"));
+    let key = crate::models::speculative_exactness::ProbeKey {
+        block_size,
+        hidden_size: qwen4.config().raw.hidden_size as u32,
+        num_hidden_layers: qwen4.config().raw.num_hidden_layers as u32,
+    };
+    crate::models::speculative_exactness::seed_decision_for_test(key, false);
+    assert!(!qwen4.mtp_exactness_allows(block_size as usize));
+    let model = crate::LoadedModel::Qwen4ExpVLM(crate::vision::Qwen4ExpVLModel {
+        text_model: qwen4,
+        vision_encoder: None,
+        text_only_path: None,
+        processor: crate::vision::processors::qwen2_vl::Qwen2VLProcessor::new_with_norm(
+            16, 2, 2, [0.5; 3], [0.5; 3],
+        ),
+        image_token_id: 0,
+        video_token_id: 0,
+        vision_start_token_id: 0,
+        spatial_merge_size: 2,
+    });
+    let dispatch = crate::server::SpeculativeDispatch::Mtp {
+        draft_model_path: std::path::PathBuf::from(
+            "/nonexistent/mlxcel-4228-dispatch-test/must-not-load-drafter",
+        ),
+        block_size,
+        block_size_source: crate::cli::draft_block_policy::BlockSizeSource::Override,
+        user_requested_explicit_kind: true,
+    };
+    let mut slot = WorkerDrafterSlot::from_dispatch(&dispatch);
+    let tokenizer = crate::tokenizer::MlxcelTokenizer::stub();
+    let (seq, events) = make_test_sequence();
+    let expected_prompt = seq.prompt_tokens.clone();
+    let ctx = super::speculative_burst::BurstContext {
+        layer_state: None,
+        model: &model,
+        tokenizer: &tokenizer,
+        drafter_slot: &mut slot,
+        dispatch: &dispatch,
+        profile_probe_rounds: 0,
+        prefill_chunk_size: 512.into(),
+        prefill_boundary: mlxcel_core::prefill_plan::PrefillSplits::NONE,
+        context_bound: Default::default(),
+        prefill_boundaries: Vec::new(),
+        prefill_capture: None,
+    };
+    let request = match super::speculative_burst::try_run_burst_b1(ctx, seq) {
+        Err(request) => request,
+        Ok(_) => panic!("a failing exactness verdict must return the request for classic decode"),
+    };
+    assert!(matches!(request.state, SequenceState::Queued));
+    assert_eq!(request.prompt_tokens, expected_prompt);
+    assert!(request.prefill_start.is_none());
+    assert!(request.generated_tokens.is_empty());
+    assert!(
+        slot.drafter_ref().is_none(),
+        "the drafter must not be loaded"
+    );
+    assert!(events.try_recv().is_err());
+}
+
 /// Record `exact` as the memoized block-versus-chain verdict for `model` at
 /// `block_size`, so a test controls what `dflash_exactness_allows` answers
 /// without running the probe. Each test uses its own width: the verdict

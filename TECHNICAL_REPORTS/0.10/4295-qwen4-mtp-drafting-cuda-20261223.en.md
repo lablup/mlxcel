@@ -7,7 +7,7 @@
 
 ## Executive Summary
 
-Qwen3.8-Flash-Next and Qwen4-35B-A3B (`qwen4_exp`) MTP drafting and prompt lookup ran only on Metal. They now run on CUDA under the Metal contract: at temperature 0 the reply is byte-identical to classic decode, and the block-vs-chain exactness probe gates every block width. Review found that the server's MTP prefill was cut differently from classic serving's prefill, which changed a temperature-0 reply on GB10, and that the legacy MTP burst never consulted the probe. Both are fixed in the PR. A second review found that a follow-up chat turn on the same server still differed, because an MTP turn left the prompt cache a different snapshot set than a classic turn; the MTP prefill now captures the snapshots classic serving stores.
+Qwen3.8-Flash-Next and Qwen4-35B-A3B (`qwen4_exp`) MTP drafting and prompt lookup ran only on Metal. They now run on CUDA under the Metal contract: at temperature 0 the reply is byte-identical to classic decode, and the block-vs-chain exactness probe gates every block width. Review found that the server's MTP prefill was cut differently from classic serving's prefill, which changed a temperature-0 reply on GB10, and that the legacy MTP burst never consulted the probe. Both are fixed in the PR. A second review found that a follow-up chat turn on the same server still differed, because an MTP turn left the prompt cache a different snapshot set than a classic turn; the MTP prefill now captures the snapshots classic serving stores. A security and performance review then found two low-severity costs, pairwise concatenation of the split pieces and a prompt-prefix copy the legacy burst made for targets that never use it, both fixed.
 
 ## 1. Problem
 
@@ -28,6 +28,8 @@ Qwen3.8-Flash-Next and Qwen4-35B-A3B (`qwen4_exp`) MTP drafting and prompt looku
 | Legacy burst | `run_mtp_burst` checks `mtp_capable_target` for every family and declines to classic decode | The slice start already checked it; the legacy path only warmed the probe and ignored the result. |
 | DFlash on Qwen4 | `metal_is_available() && mtp_exactness_allows(..)` | DFlash on CUDA is #4291; the explicit check keeps it declined off Metal. |
 | Prompt-cache snapshots of an MTP turn | The prefill takes a `PrefillCapture` at the history boundary (#3922) and, for a request without a boundary, at the prompt end; a prompt-end capture is stored as the classic `Completion` entry and the finish donates no end-of-generation entry. Qwen4 only for the prompt end, on the tick slice and the legacy burst | Classic serving stores the prompt end of such a request and no end-of-generation entry (#3040). An end-of-generation entry written by verify and rollback was the longest prefix the #1144 warm-up found, so the next turn resumed from different state. The other capture families keep their #3934 behaviour. |
+| Joining split pieces | The verify row groups, the MoE shared-expert verify loop and the split MTP prefill collect their pieces and call `concatenate_many` once (`5ee03250c`) | Pairwise joins built K-1 ops that each copied everything gathered so far. The joined bytes are unchanged. |
+| Legacy burst capture | Built only when `legacy_burst_takes_prefill_capture` holds: a Qwen4 target under MTP dispatch (`3ddf5661e`) | No other legacy arm hands the capture to an adapter, so it copied the prompt prefix on every request and was never filled, and a DFlash request without a history boundary was recorded as having had its prompt end stored. The tick slice is unchanged. |
 
 ## 3. Review Findings
 
@@ -42,12 +44,18 @@ Qwen3.8-Flash-Next and Qwen4-35B-A3B (`qwen4_exp`) MTP drafting and prompt looku
 | Doc scoping of the 7-row claim, `MLXCEL_GDN_CHAIN_PARITY`, the legacy burst and `Used by` comments | Low | Fixed (`cb5f8725f`, `79e5d93a1`) |
 | No tests for the tied head rows, the DFlash precondition or the split prefill | Low | Fixed (`cb5f8725f`, `79e5d93a1`) |
 | A follow-up chat turn on the same server, resuming from the prompt-cache entry the earlier MTP turn stored, differs from the classic server's follow-up turn | High | Fixed (`ecc29432f`) |
+| Verify row groups, the shared-expert verify loop and the split MTP prefill joined pieces pairwise (K-1 ops, O(K^2) row copies) | Low | Fixed (`5ee03250c`) |
+| The legacy burst built a prefill capture for every capture family, though only the Qwen4 MTP arm takes it | Low | Fixed (`3ddf5661e`) |
+| No unit test for the legacy burst gate | Low | Fixed (`legacy_mtp_burst_declines_a_failing_exactness_verdict_before_drafter_io`) |
+| `MLXCEL_GDN_CHAIN_PARITY=0` off Metal runs a Qwen4 verify block as the chunked scan while the probe declines by dispatch only above 32 rows | Low | Not changed: documented diagnostic escape hatch (#4228 and `docs/environment-variables.md` state that `0` forfeits exactness) |
+| `Qwen4ExpModel::forward_layer_state` joins multi-row batch logits pairwise | Low | Not changed: pre-existing classic batched decode path, needs its own A/B |
 
 ## 4. Verification
 
 All on GB10 (sm_121), release profile, `MLX_CUDA_ARCHITECTURES=121`.
 
 - Lib tests filtered to `qwen4_exp`, `gated_delta`, `speculative_burst`, `dflash_target` and `speculative_exactness`, `--test-threads=1`, `MLX_ENABLE_TF32=0`: 458 passed, 0 failed, 15 ignored. After the follow-up-turn fix, `qwen4_exp` (313 passed), `gated_delta`, `dflash_target`, `speculative_exactness`, `speculative_burst`, `speculative_slice`, `mtp_prefill_capture`, `scheduler_burst_chat_turn`, `scheduler_burst_snapshot`, `prompt_end` and `burst_donation` pass with 0 failures.
+- Final state, after `5ee03250c`, `3ddf5661e` and the legacy burst gate test: lib tests filtered to `qwen4_exp`, `gated_delta`, `speculative_burst`, `speculative_slice`, `mtp_prefill_capture`, `scheduler_burst`, `burst_prefill_capture`, `dflash_target`, `speculative_exactness`, `prompt_end` and `burst_donation`: 508 passed, 0 failed, 15 ignored. With the gate in `run_mtp_burst` disabled, `legacy_mtp_burst_declines_a_failing_exactness_verdict_before_drafter_io` fails. The server runs below were not repeated after `5ee03250c` and `3ddf5661e`.
 - `mtp_prefill_splits_at_the_classic_snapshot_boundaries`: after a 10-token adopted prefix, a suffix cut at position 23 runs 2 pieces and its last logits equal the classic pieces byte for byte. On the fixture an uncut prefill gives different logits on CUDA (printed, not asserted).
 - Server, prompt cache on (the default), an English prompt and a code-rewrite prompt (73 tokens):
 
@@ -87,5 +95,5 @@ All on GB10 (sm_121), release profile, `MLX_CUDA_ARCHITECTURES=121`.
 - The other prefill-capture families (Mellum, Nemotron-H, Qwen 3.5) still store the end-of-generation entry of a request without a history boundary (#3934), so after a first chat turn the warm-up restores verify-written rows there. Read from the code, not measured; the same mechanism as the gap fixed here for Qwen4.
 - Nothing was run on Metal. The Metal paths keep the precise kernel and single-call projections, but the widened rollback tests, the bench's new probe, the server prefill partition (which now matches the cut classic serving makes) and the MTP turn's prompt-cache snapshot set need an Apple Silicon run.
 - The 7-row grouping was measured only on sm_121. On other CUDA GPUs the probe decides per width.
-- The legacy burst gate is covered by the real-model width-33 run, not by a unit test.
+- `MLXCEL_GDN_CHAIN_PARITY=0` off Metal gives up Qwen4 verify exactness; the probe declines by dispatch only above 32 rows. It is a diagnostic escape hatch.
 - The prompt-lookup server run shows that replies match and the probe passed; no log line shows a verify round was taken on those two prompts.
