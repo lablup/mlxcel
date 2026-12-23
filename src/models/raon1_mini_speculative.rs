@@ -252,7 +252,8 @@ impl Raon1MiniModel {
     /// `cancel` is read before each piece, the first included: once it is set
     /// no further piece runs, and the result is `None`, with `caches` holding
     /// only part of the prompt. Their capture window is the caller's again
-    /// either way.
+    /// either way. `boundary` alone makes the pieces: this model opts out of
+    /// chunked prefill, so a prompt without a snapshot split runs to its end.
     ///
     /// Used by: the server DFlash burst (`DFlashTargetModel::prefill_burst`).
     pub fn prefill_speculative_planned(

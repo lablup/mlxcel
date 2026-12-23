@@ -629,8 +629,10 @@ for non-streaming requests, a client disconnect cancels the generation; a
 [background response](responses-api.md#background-mode) keeps running. A
 speculative burst stops within one round, and requests that share its window keep
 their output. A DFlash burst that is still prefilling stops before its next prefill
-piece on Muse Glimmer, Qwen3, Llama, Raon-1 mini, Qwen4 and Inkling 2; the other
-DFlash targets prefill in one forward, which runs to its end.
+piece on Muse Glimmer, Qwen3, Llama, Raon-1 mini, Qwen4 and Inkling 2. Raon-1 mini
+does not follow `--prefill-chunk-size`: its pieces end only at prompt-cache snapshot
+points (`--checkpoint-min-step` adds some). The other DFlash targets prefill in one
+forward, which runs to its end.
 
 `--sleep-idle-seconds N` frees the model worker and prompt cache after the idle
 window. Health and inspection routes remain available while sleeping; the next
