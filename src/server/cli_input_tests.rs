@@ -3476,30 +3476,30 @@ fn max_num_batched_tokens_rejects_more_than_ctx_times_parallel() {
     );
 }
 
-/// Without `--max-queue-depth` the prefill queue holds at least one wave of
-/// `--parallel` requests; an explicit value is kept as given, smaller or not.
+/// Without `--max-queue-depth` the prefill queue holds 1024 requests, or the
+/// slot count when that is larger; an explicit value is kept as given.
 #[test]
 fn max_queue_depth_defaults_to_the_slot_count_when_that_is_larger() {
     let mut wide = sample_input();
     wide.max_batch_size = None;
-    wide.n_parallel = 64;
+    wide.n_parallel = 2048;
     wide.max_queue_depth = None;
     let startup = wide.into_startup_config().expect("valid input");
-    assert_eq!(startup.max_queue_depth, 64);
+    assert_eq!(startup.max_queue_depth, 2048);
 
     let mut narrow = sample_input();
     narrow.max_batch_size = None;
     narrow.n_parallel = 8;
     narrow.max_queue_depth = None;
     let startup = narrow.into_startup_config().expect("valid input");
-    assert_eq!(startup.max_queue_depth, 32);
+    assert_eq!(startup.max_queue_depth, 1024);
 
     let mut batch = sample_input();
-    batch.max_batch_size = Some(48);
+    batch.max_batch_size = Some(1536);
     batch.n_parallel = 4;
     batch.max_queue_depth = None;
     let startup = batch.into_startup_config().expect("valid input");
-    assert_eq!(startup.max_queue_depth, 48);
+    assert_eq!(startup.max_queue_depth, 1536);
 
     let mut explicit = sample_input();
     explicit.max_batch_size = None;
@@ -3572,12 +3572,26 @@ fn auto_parallel_sizes_slots_from_memory_only_on_discrete_cuda() {
 fn explicit_parallel_and_modelless_auto_keep_their_slot_count() {
     use super::resolve_n_parallel_for_model;
     let tmp = tempfile::tempdir().unwrap();
-    assert_eq!(resolve_n_parallel_for_model(7, tmp.path()), Ok(7));
+    assert_eq!(resolve_n_parallel_for_model(7, tmp.path(), None), Ok(7));
     assert_eq!(
-        resolve_n_parallel_for_model(-1, std::path::Path::new("")),
+        resolve_n_parallel_for_model(-1, std::path::Path::new(""), None),
         Ok(4)
     );
     // A directory with no checkpoint gives no exact weight figure: 4.
-    assert_eq!(resolve_n_parallel_for_model(-1, tmp.path()), Ok(4));
-    assert!(resolve_n_parallel_for_model(0, tmp.path()).is_err());
+    assert_eq!(
+        resolve_n_parallel_for_model(-1, tmp.path(), Some(0.5)),
+        Ok(4)
+    );
+    assert!(resolve_n_parallel_for_model(0, tmp.path(), None).is_err());
+}
+
+/// Auto slots are held against the device at `--gpu-memory-utilization`.
+#[test]
+fn auto_slots_fit_the_device_share_the_utilization_gives() {
+    use super::auto_slots_fit;
+    const GIB: u64 = 1 << 30;
+    assert!(auto_slots_fit(100 * GIB, 179 * GIB, 0.9));
+    assert!(!auto_slots_fit(100 * GIB, 179 * GIB, 0.5));
+    assert!(auto_slots_fit(89 * GIB, 179 * GIB, 0.5));
+    assert!(!auto_slots_fit(1, 0, 0.9));
 }

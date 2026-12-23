@@ -381,3 +381,39 @@ fn fp8_pool_doubles_the_block_budget_at_the_same_bytes() {
         20
     );
 }
+
+/// Prefill is reserved once per step: the most one step writes (pieces from
+/// up to `max_batch_prefill` sequences, capped by the cohort token cap, never
+/// below one piece) for two steps, plus a straddled block per writer.
+#[test]
+fn prefill_step_rows_cover_two_steps_of_the_largest_prefill() {
+    // Padded cohort: 64 rows capped at 16384 tokens.
+    assert_eq!(
+        prefill_step_rows(2048, 64, Some(16384), 64, 32),
+        (512 + 64) * 2
+    );
+    // Plain batched prefill: 4 pieces of 2048.
+    assert_eq!(prefill_step_rows(2048, 4, None, 64, 32), (256 + 4) * 2);
+    // One slot writes one piece.
+    assert_eq!(prefill_step_rows(2048, 4, None, 1, 32), (64 + 1) * 2);
+    // A cap below one piece still leaves room for the piece.
+    assert_eq!(prefill_step_rows(2048, 4, Some(512), 4, 32), (64 + 4) * 2);
+}
+
+/// 64 slots with the once-per-step reserve: the sliding slab is the windows
+/// plus one reserve, less than half of the 7223 blocks a per-sequence piece
+/// gave on a B200 (Gemma 4 31B), which left the full layers 620k tokens.
+#[test]
+fn sixty_four_slots_reserve_prefill_once_not_per_sequence() {
+    let geometry = gemma4_31b(true);
+    let step = prefill_step_rows(2048, 64, Some(16384), 64, BLOCK);
+    let slabs = planned_layer_slab_blocks(&geometry, BLOCK, 64, CTX, 0, 0, step);
+    let per_seq_piece = planned_layer_slab_blocks(&geometry, BLOCK, 64, CTX, 0, 2048, step);
+    assert_eq!(
+        slabs[0],
+        64 * (1024 / BLOCK + SLIDING_SLAB_EXTRA_BLOCKS) + step
+    );
+    assert!(slabs[0] * 2 < 7223, "{}", slabs[0]);
+    assert!(per_seq_piece[0] > slabs[0] + 64 * 60);
+    assert_eq!(slabs[5], per_seq_piece[5], "full layers are unaffected");
+}

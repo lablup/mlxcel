@@ -78,9 +78,9 @@ fn budget_is_the_utilization_cap_minus_everything_committed() {
     let plan = compute_memory_plan(inputs()).expect("fits");
     let cap = (180.0 * GB as f64 * 0.9).floor() as u64;
     assert_eq!(plan.utilization_cap_bytes, cap);
-    // The cache bound (5 GB) and the activation peak (4 GB) share bytes: the
-    // larger one is reserved, not their sum.
-    let committed = 20 * GB + 5 * GB + GB / 32;
+    // The activation peak (4 GB) and the cache bound (5 GB) are both
+    // reserved: the allocator needs the cache's room at the peak too.
+    let committed = 20 * GB + 4 * GB + 5 * GB + GB / 32;
     assert_eq!(plan.kv_budget_bytes, cap - committed);
     assert_eq!(plan.kv_from_free_bytes, None);
     assert_eq!(plan.memory_limit_bytes, cap);
@@ -98,7 +98,7 @@ fn free_memory_bounds_the_budget_on_a_shared_host() {
     })
     .expect("fits");
     let margin = 120 * GB - (120.0 * GB as f64 * 0.9).floor() as u64;
-    let from_free = 80 * GB - 5 * GB - GB / 32 - margin;
+    let from_free = 80 * GB - 9 * GB - GB / 32 - margin;
     assert_eq!(plan.kv_from_free_bytes, Some(from_free));
     assert!(from_free < plan.kv_from_utilization_bytes);
     assert_eq!(plan.kv_budget_bytes, from_free);
@@ -125,9 +125,9 @@ fn a_plan_that_cannot_fit_the_slabs_is_a_startup_error_naming_the_numbers() {
 }
 
 #[test]
-fn transient_reserve_is_the_larger_of_peak_and_cache_bound() {
+fn transient_reserve_is_the_peak_plus_the_cache_bound() {
     let base = inputs();
-    assert_eq!(base.transient_bytes(), 5 * GB);
+    assert_eq!(base.transient_bytes(), 9 * GB);
     let unbounded = MemoryPlanInputs {
         cache_limit_bytes: 0,
         ..base

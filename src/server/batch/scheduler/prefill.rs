@@ -760,9 +760,13 @@ impl BatchScheduler {
         // boundary. This single eval covers the whole batch, so an MLX C++ throw
         // (graph-cache abort, allocation failure) fails every sequence in this
         // cohort with the error instead of aborting the process.
-        if let Err(msg) =
-            self.record_eval_outcome(mlxcel_core::try_eval(&raw_logits).map_err(|e| e.to_string()))
-        {
+        // The cohort's pool writes are queued behind the logits first, so
+        // their encoding overlaps the forward instead of following the draw.
+        let evaluated = self
+            .engine
+            .queue_prefill_and_pool_writes(&raw_logits)
+            .and_then(|()| mlxcel_core::try_eval(&raw_logits).map_err(|e| e.to_string()));
+        if let Err(msg) = self.record_eval_outcome(evaluated) {
             for seq in seqs {
                 self.abort_sequence(seq, &msg);
             }
@@ -771,7 +775,9 @@ impl BatchScheduler {
         }
         mlxcel_core::memory::clear_cache_between_steps();
 
-        // Process per-sequence results.
+        // Process per-sequence results; the first tokens are drawn together
+        // afterwards (`finish_cohort_prefill`).
+        let mut ready = Vec::with_capacity(seqs.len());
         for (i, mut seq) in seqs.into_iter().enumerate() {
             let actual_len = seq.prompt_tokens.len();
             let padded = padded_len;
@@ -816,7 +822,58 @@ impl BatchScheduler {
             let needs_history = seq.sampling.needs_token_history();
             let token_history = initial_token_history(&seq.prompt_tokens, needs_history);
 
-            self.finish_prefill(seq, seq_logits, eos_tokens, token_history, needs_history);
+            Self::prepare_prefill_row(&mut seq, eos_tokens, token_history, needs_history);
+            ready.push((seq, seq_logits));
+        }
+        self.finish_cohort_prefill(ready);
+    }
+
+    /// Draw and finish a prefill cohort's first tokens. When every row can
+    /// share one fused draw, the cohort samples once over `[B, vocab]` and
+    /// reads back once, as a decode step does, instead of building, running
+    /// and reading one draw per row: about 0.7 ms of host time per row with
+    /// the GPU idle, 105 ms of a 5.5 s window for Gemma 4 31B at c=64 on a
+    /// B200. Rows then finish in order exactly as one at a time.
+    ///
+    /// The cohort stays on the per-row draw when a row carries a seed (#347:
+    /// the fused draw spends one RNG key for all rows, so a seeded row's token
+    /// would depend on its siblings), when a shared KV budget is configured
+    /// (its check admits rows in order before each draw), or when the rows do
+    /// not share fused parameters ([`step_rows::fused_gate`]).
+    fn finish_cohort_prefill(
+        &mut self,
+        mut ready: Vec<(SequenceInfo, UniquePtr<mlxcel_core::MlxArray>)>,
+    ) {
+        let fused = ready.len() > 1
+            && self.shared_kv_budget.is_none()
+            && ready.iter().all(|(seq, _)| seq.sampling.seed.is_none())
+            && mlxcel_core::engine::shared_fused_params(
+                ready
+                    .iter()
+                    .map(|(seq, _)| Some(step_rows::fused_gate(seq))),
+            )
+            .is_some();
+        if !fused {
+            for (seq, logits) in ready {
+                self.finish_prepared_prefill(seq, logits, None);
+            }
+            return;
+        }
+        let stacked = {
+            let parts: Vec<&mlxcel_core::MlxArray> =
+                ready.iter().map(|(_, logits)| &**logits).collect();
+            mlxcel_core::concatenate_many(&parts, 0)
+        };
+        let context = self.context_bound();
+        let outcomes = {
+            let mut rows: Vec<_> = ready
+                .iter_mut()
+                .map(|(seq, _)| step_rows::step_row(seq, &self.tokenizer, context, true))
+                .collect();
+            self.engine.complete_prefill_rows(&stacked, &mut rows)
+        };
+        for ((seq, logits), outcome) in ready.into_iter().zip(outcomes) {
+            self.finish_prepared_prefill(seq, logits, Some(outcome));
         }
     }
 
@@ -951,21 +1008,18 @@ impl BatchScheduler {
         token_history: Vec<i32>,
         needs_history: bool,
     ) {
-        // #347: reseed the global MLX RNG to THIS row's own seed at the exact
-        // point it samples its first token. `begin_prefill` already seeded once,
-        // but a batched cohort runs every row's `begin_prefill` up front before
-        // any row reaches `finish_prefill`, so by the time row 0 samples here the
-        // global RNG holds the LAST cohort row's seed ("last-seed-wins"). The
-        // fused sampler draws from that process-global RNG with no per-call key
-        // (`fused_sample` takes only the scalar params), so without this reseed a
-        // seeded row's first token would depend on its siblings' seeds. Reseeding
-        // here, rather than only in `begin_prefill`, guarantees the seed is live
-        // at the exact sample point and makes each row's first token depend only
-        // on its own seed. Greedy / `temperature == 0` / `top_k == 1` rows take
-        // the argmax path and consume no RNG, so this is a no-op for them. The
-        // batched fused DECODE path shares one global-RNG draw across the whole
-        // `[B, vocab]` batch and is out of scope here (see issue #347).
-        seed_rng_if_needed(&seq.sampling);
+        Self::prepare_prefill_row(&mut seq, eos_tokens, token_history, needs_history);
+        self.finish_prepared_prefill(seq, logits, None);
+    }
+
+    /// The first half of [`Self::finish_prefill`]: store the row's merged EOS
+    /// and token history for its first draw.
+    fn prepare_prefill_row(
+        seq: &mut SequenceInfo,
+        eos_tokens: Vec<i32>,
+        token_history: Vec<i32>,
+        needs_history: bool,
+    ) {
         // Store merged EOS and token history on the sequence: the engine's row
         // reads them for the first draw and the finish step, and
         // `decode_single_step` reuses them without per-step reconstruction.
@@ -974,6 +1028,18 @@ impl BatchScheduler {
         // The finish step records the first token in the history exactly when
         // the sampler reads one, the same rule the caller built it under.
         debug_assert_eq!(needs_history, seq.sampling.needs_token_history());
+    }
+
+    /// The rest of [`Self::finish_prefill`] for a prepared row. `drawn` is the
+    /// row's first-token outcome when the caller already sampled it with the
+    /// rest of its cohort ([`Self::finish_cohort_prefill`]); otherwise the row
+    /// draws here.
+    fn finish_prepared_prefill(
+        &mut self,
+        mut seq: SequenceInfo,
+        logits: UniquePtr<mlxcel_core::MlxArray>,
+        drawn: Option<mlxcel_core::engine::RowOutcome>,
+    ) {
         // The first token takes the engine's per-row chain (#2169, #2168),
         // under the same state rule as every decode step: the sequence's
         // `RowSampler` already holds the state a penalty, mirostat or
@@ -1015,9 +1081,27 @@ impl BatchScheduler {
             return;
         }
         let context = self.context_bound();
-        let outcome = {
-            let mut row = step_rows::step_row(&mut seq, &self.tokenizer, context, true);
-            self.engine.complete_prefill(&logits, &mut row)
+        let outcome = match drawn {
+            Some(outcome) => outcome,
+            None => {
+                // #347: reseed the global MLX RNG to THIS row's own seed at the exact
+                // point it samples its first token. `begin_prefill` already seeded once,
+                // but a batched cohort runs every row's `begin_prefill` up front before
+                // any row reaches `finish_prefill`, so by the time row 0 samples here the
+                // global RNG holds the LAST cohort row's seed ("last-seed-wins"). The
+                // fused sampler draws from that process-global RNG with no per-call key
+                // (`fused_sample` takes only the scalar params), so without this reseed a
+                // seeded row's first token would depend on its siblings' seeds. Reseeding
+                // here, rather than only in `begin_prefill`, guarantees the seed is live
+                // at the exact sample point and makes each row's first token depend only
+                // on its own seed. Greedy / `temperature == 0` / `top_k == 1` rows take
+                // the argmax path and consume no RNG, so this is a no-op for them. The
+                // batched fused DECODE path shares one global-RNG draw across the whole
+                // `[B, vocab]` batch and is out of scope here (see issue #347).
+                seed_rng_if_needed(&seq.sampling);
+                let mut row = step_rows::step_row(&mut seq, &self.tokenizer, context, true);
+                self.engine.complete_prefill(&logits, &mut row)
+            }
         };
         match outcome.error {
             Some(RowError::Structured(msg)) => {

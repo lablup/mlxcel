@@ -2082,8 +2082,7 @@ pub(crate) struct ServeArgs {
     no_batch: bool,
 
     /// Maximum number of requests waiting in the prefill queue (default: the
-    /// larger of 32 and the slot count, so one burst of `--parallel` requests
-    /// is admitted)
+    /// larger of 1024 and the slot count; requests beyond the slots wait)
     #[arg(long)]
     max_queue_depth: Option<usize>,
 
