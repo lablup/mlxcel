@@ -6,6 +6,12 @@
 // dilated convolutions on sm_121 (for example Kokoro's x=(1, 1200, 256),
 // w=(256, 3, 256), dilation 3), and upstream then aborts the eval with
 // "No execution plans support the graph".
+// Modified by mlxcel: a cuDNN plan whose workspace is larger than both 256 MiB
+// and the gemm fallback's own temporary is skipped (issue #4173). With
+// MLX_ENABLE_TF32=0, the first plan cuDNN offers for a short f32 conv1d on
+// sm_121 wants gigabytes (Kokoro's text encoder, x=(1, L, 512), w=(512, 5, 512): 2.3 GB at L=15,
+// 8.9 GB at L=30, 35 GB at L=80), while a later plan or the gemm convolution
+// needs a few megabytes.
 
 #include "mlx/backend/cuda/conv/conv.h"
 #include "mlx/backend/cuda/cudnn_utils.h"
@@ -99,6 +105,21 @@ auto get_conv_settings(
   }
 }
 
+// The largest cuDNN workspace a convolution may take: the size of the unfolded
+// input `gemm_conv` would allocate for it, and at least 256 MiB. Beyond that
+// the gemm fallback is the cheaper way to run it.
+int64_t max_conv_workspace(const array& in, const array& wt, const array& out) {
+  constexpr int64_t floor_bytes = int64_t{256} << 20;
+  int64_t filter_size = in.shape(-1);
+  for (int i = 1; i < wt.ndim() - 1; ++i) {
+    filter_size *= wt.shape(i);
+  }
+  int64_t out_positions = static_cast<int64_t>(out.size()) / out.shape(-1);
+  int64_t unfolded_bytes =
+      out_positions * filter_size * static_cast<int64_t>(in.itemsize());
+  return std::max(floor_bytes, unfolded_bytes);
+}
+
 std::optional<DnnGraph> build_conv_graph(
     cu::CommandEncoder& encoder,
     ConvBackendType backend_type,
@@ -109,7 +130,8 @@ std::optional<DnnGraph> build_conv_graph(
     const std::vector<int64_t>& stride,
     const std::vector<int64_t>& padding_lo,
     const std::vector<int64_t>& padding_hi,
-    const std::vector<int64_t>& dilation) {
+    const std::vector<int64_t>& dilation,
+    int64_t max_workspace) {
   auto compute_dtype =
       (dtype == float16 || dtype == bfloat16) ? float32 : dtype;
   DnnGraph graph(get_cudnn_handle(encoder.device()), dtype, compute_dtype);
@@ -148,11 +170,13 @@ std::optional<DnnGraph> build_conv_graph(
   if (dtype == float32 && !env::enable_tf32()) {
     graph.deselect_numeric_notes({fe::NumericalNote_t::TENSOR_CORE});
   }
-  // mlxcel: no execution plan is a missing cuDNN feature, not an error; the
-  // caller tries the next backend type and then the gemm fallback. Only
+  // mlxcel: no execution plan within the workspace limit is a missing cuDNN
+  // feature, not an error; the caller tries the next backend type and then the
+  // gemm fallback. Only
   // GRAPH_EXECUTION_PLAN_CREATION_FAILED (what check_support and build_plans
   // report when no engine config supports the graph) falls back; any other
   // build error is a real failure and still throws.
+  graph.deselect_workspace_greater_than(max_workspace);
   if (auto err = graph.build(); err.is_bad()) {
     if (err.get_code() ==
         fe::error_code_t::GRAPH_EXECUTION_PLAN_CREATION_FAILED) {
@@ -381,6 +405,7 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out_) {
   }
 
   // Try to build op graph.
+  const int64_t max_workspace = max_conv_workspace(in, wt, out);
   ConvBackendType backend_type;
   std::optional<DnnGraph> graph;
   for (auto try_backend : try_backends) {
@@ -406,7 +431,8 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out_) {
         stride,
         padding_lo,
         padding_hi,
-        dilation);
+        dilation,
+        max_workspace);
     if (graph) {
       backend_type = try_backend;
       in = std::move(x);
