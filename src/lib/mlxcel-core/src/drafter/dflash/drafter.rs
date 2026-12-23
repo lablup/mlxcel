@@ -1038,7 +1038,8 @@ pub(crate) fn sample_block_per_position(
 /// sampling falls back to the scalar helper because stochastic DFlash parity
 /// is outside the hot path optimized.
 ///
-/// Used by: `DFlashDrafter::draft_block_array`.
+/// Used by: `DFlashDrafter::draft_block_array`,
+/// `LagunaDFlashDrafter::draft_block_array`.
 pub(crate) fn sample_block_per_position_array(
     logits: &MlxArray,
     block_size: usize,

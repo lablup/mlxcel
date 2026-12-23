@@ -455,3 +455,51 @@ fn a_full_history_penalty_carries_its_state_from_block_to_block() {
     }
     assert!(state.is_some(), "the state is kept between blocks");
 }
+
+/// The B = 1 loop's drafted rounds and classic steps go on from one penalty
+/// state (issue #4306): a budget tail narrower than the probed width runs as
+/// classic steps, and the burst still prints plain decode's text.
+#[test]
+fn a_full_history_penalty_follows_a_burst_from_rounds_into_classic_steps() {
+    let sampler = SamplingConfig {
+        presence_penalty: 0.4,
+        frequency_penalty: 0.3,
+        ..SamplingConfig::greedy()
+    };
+    assert!(sampler.penalty_last_n < 0);
+    let mut mixed = false;
+    for max_tokens in 6..=24 {
+        let mut history = vec![0];
+        while history.len() < max_tokens {
+            let logits = TABLE[*history.last().unwrap() as usize].map(f32::ln);
+            let logits = ffi::from_slice_f32(&logits, &[1, 1, VOCAB as i32]);
+            let (token, _) = crate::sampling::sample_token_optimized(&logits, &sampler, &history);
+            ffi::eval(&token);
+            history.push(ffi::item_i32(&token));
+        }
+
+        let mut generator = DFlashGenerator::new(Box::new(StepDrafter), sampler.clone(), 4, 0);
+        generator.set_probed_widths(vec![4]);
+        generator.set_token_history(Vec::new());
+        let out = generator
+            .run(
+                &MarkovTarget,
+                &NoLm,
+                &mut [],
+                0,
+                ffi::zeros(&[1, 1, 1], crate::dtype::FLOAT32),
+                &[],
+                max_tokens,
+                &AtomicBool::new(false),
+                &crate::sampling::LogprobsConfig::default(),
+            )
+            .expect("round loop runs");
+        assert_eq!(out.tokens, history[1..], "max_tokens {max_tokens}");
+        let classic = out.diagnostics.classic_steps;
+        mixed |= classic > 0 && out.diagnostics.rounds > classic;
+    }
+    assert!(
+        mixed,
+        "some burst must go from drafted rounds to classic steps"
+    );
+}
