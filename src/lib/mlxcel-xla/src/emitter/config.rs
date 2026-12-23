@@ -1287,7 +1287,20 @@ impl Config {
     ///
     /// Every family reader's result passes [`Config::validate_dimensions`]
     /// (issue #4244).
+    ///
+    /// The text alone does not say how the checkpoint stores its tensors, so a
+    /// quantized GraniteMoE config is read as the fused layout and refused;
+    /// [`Config::from_json`] accepts it when the checkpoint ships the stacked
+    /// one (issue #4252).
     pub fn from_json_str(s: &str) -> Result<Self, String> {
+        let config = Self::read_checked(s)?;
+        super::moe_families::refuse_quantized_fused_bank(&config)?;
+        Ok(config)
+    }
+
+    /// The family reader's result with its dimensions checked, before the
+    /// checks that depend on the checkpoint's tensor layout.
+    pub(crate) fn read_checked(s: &str) -> Result<Self, String> {
         let config = Self::read_json_str(s)?;
         config.validate_dimensions()?;
         Ok(config)
@@ -2372,7 +2385,7 @@ impl Config {
             )?),
             Some("deepseek_v2") => Some(super::moe_families::deepseek_v2_moe(v)?),
             Some("ernie4_5_moe") => Some(super::moe_families::ernie4_5_moe(v, n_layers)?),
-            Some("granitemoe") => Some(super::moe_families::granitemoe(v, quantization.is_some())?),
+            Some("granitemoe") => Some(super::moe_families::granitemoe(v)?),
             Some("gpt_oss") => Some(super::moe_families::gpt_oss(v)?),
             Some("llama4_text") => Some(super::moe_families::llama4(v, n_layers)?),
             _ => family_moe,
@@ -2530,7 +2543,12 @@ impl Config {
         let p = model_dir.join("config.json");
         let s = std::fs::read_to_string(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
         refuse_looped_qwen3_5(model_dir, &s)?;
-        let mut config = Self::from_json_str(&s).map_err(|e| format!("{}: {e}", p.display()))?;
+        let mut config = Self::read_checked(&s).map_err(|e| format!("{}: {e}", p.display()))?;
+        // GraniteMoE ships a fused gate/up bank or, in an mlx-lm export, a
+        // stacked one; only the stacked bank can be quantized (#4252).
+        super::moe_families::adopt_granitemoe_bank(&mut config, model_dir)?;
+        super::moe_families::refuse_quantized_fused_bank(&config)
+            .map_err(|e| format!("{}: {e}", p.display()))?;
         // ERNIE-4.5-MoE routes on its checkpoint's correction bias, if any (#4196).
         super::moe_families::adopt_ernie_correction_bias(&mut config, model_dir)?;
         // An MLA family declares the latent expansion its checkpoint ships:

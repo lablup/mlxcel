@@ -108,8 +108,9 @@
 //!   `SpeculativeDispatch::DFlash` variant. The sliding caches are armed
 //!   with a speculative buffer before the prefill and the burst is gated on
 //!   the exactness probe (`MuseGlimmerTextModel::dflash_exactness_allows`).
-//!   Equal-length concurrent requests share a batched window (issue #4132,
-//!   `MuseGlimmerTextModel::dflash_batched_exactness_allows`). Since issue
+//!   Concurrent requests share a window of rows with separate caches, whose
+//!   prompt lengths and budgets may differ (issue #4260, `super::dflash_rows`,
+//!   gated by `MuseGlimmerTextModel::dflash_batched_exactness_allows`). Since issue
 //!   #4133 the text-only [`crate::LoadedModel::MuseGlimmer`] (the 1.5 INT4
 //!   release) runs the same burst, and both also take a `DFlash2DraftModel`
 //!   drafter (the Raon DFlash2 module, B = 1, whole trained block per round).
@@ -1253,7 +1254,7 @@ impl<'a> BurstContext<'a> {
     /// drafter slot while leaving every other field as an immutable
     /// re-borrow. Used by the dispatch match-arms in
     /// [`try_run_burst_b1`].
-    fn reborrow(&mut self) -> BurstContext<'_> {
+    pub(super) fn reborrow(&mut self) -> BurstContext<'_> {
         BurstContext {
             model: self.model,
             layer_state: self.layer_state.as_deref_mut(),
@@ -2421,7 +2422,7 @@ pub(crate) fn apply_burst_thinking_budget(
 /// the token vectors + flag to call `donate_finished_sequence_cache`
 /// exactly as `finalize_completed` does for the classic
 /// path.
-fn finalize_burst_success(
+pub(super) fn finalize_burst_success(
     ctx: BurstContext<'_>,
     mut seq: SequenceInfo,
     tokens: Vec<i32>,
@@ -2694,7 +2695,7 @@ pub(crate) fn finalize_burst_stream(
 ///   slot via [`crate::server::batch::scheduler::BatchScheduler::release_sequence_caches`].
 ///   We don't take a `&mut Scheduler` here so this module stays
 ///   dependency-free of the scheduler internals.
-fn emit_error_and_finalize(_ctx: BurstContext<'_>, seq: SequenceInfo, msg: &str) {
+pub(super) fn emit_error_and_finalize(_ctx: BurstContext<'_>, seq: SequenceInfo, msg: &str) {
     let _ = seq
         .response_tx
         .send(GenerateEvent::Error(format!("Speculative burst: {msg}")));
@@ -2791,8 +2792,9 @@ pub(crate) struct BatchedBurstFinalized {
 /// same-length MTP path, every `prompt_tokens.len()` MUST be identical (the
 /// rectangular `[B, L]` prefill requirement). Variable-length MTP windows are
 /// admitted only when [`mtp_batched_ragged_window_enabled`] is set; the MTP
-/// adapter then left-pads the rows to `max_prompt_len`. The scheduler's window
-/// collector enforces the matching length policy.
+/// adapter then left-pads the rows to `max_prompt_len`. A Muse Glimmer DFlash
+/// window may mix prompt lengths and budgets (`super::dflash_rows`). The
+/// scheduler's window collector enforces the matching length policy.
 //
 // `result_large_err`: the `Err` variant carries the full window so the
 // scheduler can route every rejected sequence into the classic prefill
@@ -2809,11 +2811,19 @@ pub(crate) fn try_run_burst_batched(
     // Defensive: every row must have a non-empty prompt. Equal prompt length
     // is required for every path EXCEPT the variable-length MTP window (gated
     // by `MLXCEL_ENABLE_MTP_BATCH_RAGGED`), where the MTP adapter left-pads to
-    // `max_prompt_len`. DFlash never supports ragged prompts, so it keeps the
-    // strict equality. Re-asserting here makes a future window-collector bug
+    // `max_prompt_len`. The rectangular DFlash burst does not support ragged
+    // prompts, so it keeps the strict equality. Re-asserting here makes a future window-collector bug
     // fail loudly (re-enqueue via `Err`) rather than corrupting a verify
     // forward.
     let any_empty = seqs.iter().any(|s| s.prompt_tokens.is_empty());
+    // A Muse Glimmer DFlash window: rows with their own caches, prompt lengths
+    // and budgets (issue #4260), so none of the rectangular rules below apply.
+    if let crate::server::SpeculativeDispatch::DFlash { block_size, .. } = ctx.dispatch
+        && !any_empty
+        && super::dflash_batched_width::row_window_target(ctx.model).is_some()
+    {
+        return super::dflash_rows::run_row_window(ctx, seqs, *block_size, burst_start);
+    }
     let prompt_len = seqs[0].prompt_tokens.len();
     let ragged = seqs.iter().any(|s| s.prompt_tokens.len() != prompt_len);
     let ragged_mtp_allowed = ragged
@@ -3315,9 +3325,8 @@ where
 /// Whether a family runs batched is the target's own policy
 /// ([`DFlashTargetModel::supports_batched`]): LFM2 DSpark (issue #1339) is
 /// B = 1 only, so its windows decline here and their rows are served
-/// classically. Muse Glimmer runs batched (issue #4132) at its own width
-/// ([`DFlashTargetModel::batched_verify_widths`]) behind its per-row batched
-/// probe ([`DFlashTargetModel::batched_exactness_allows`]).
+/// classically. Muse Glimmer windows never get here: [`try_run_burst_batched`]
+/// hands them to `super::dflash_rows` (issue #4260).
 fn run_dflash_burst_batched(
     ctx: BurstContext<'_>,
     seqs: &mut [SequenceInfo],
@@ -3342,8 +3351,7 @@ fn run_dflash_burst_batched(
     let Some(batched_supported) = dflash_target_supports_batched(ctx.model) else {
         tracing::warn!(
             "DFlash batched speculative dispatch declined: target is {:?}, expected \
-             Qwen 3.5 text or VLM-wrapped text-only, or Muse Glimmer text-only; falling \
-             back to classic decode",
+             Qwen 3.5 text or VLM-wrapped text-only; falling back to classic decode",
             model_variant_label(ctx.model),
         );
         return Err(BurstOutcome::DeclineToClassic);
@@ -3357,36 +3365,21 @@ fn run_dflash_burst_batched(
         return Err(BurstOutcome::DeclineToClassic);
     }
 
-    // The family's batched width and its exactness gate, also before drafter
-    // IO (#2442): a window whose rows each verify a block owes the same
-    // temperature-0 contract a single row does. Muse Glimmer tries its
-    // drafter's depth down to two rows and runs at the widest width whose
-    // per-row batched probe passes (issue #4132); every other family runs at
-    // the requested ceiling behind its B = 1 gate.
-    let requested_block_size = block_size;
-    // Memoized verdicts only (issue #4172): the startup warm measured every
-    // window size the worker can form, and a probe here would stall every
-    // queued request behind its past-window draw.
-    let exact_width = super::dflash_batched_width::batched_exact_width_for(
-        ctx.model,
-        seqs.len(),
-        block_size,
-        super::dflash_batched_width::GateMode::CachedOnly,
-    );
-    let Some(block_size) = exact_width else {
-        let block_size = requested_block_size;
+    // The family's exactness gate, also before drafter IO (#2442): a window
+    // whose rows each verify a block owes the same temperature-0 contract a
+    // single row does.
+    if !super::dflash_batched_width::batched_window_is_exact(ctx.model, seqs.len(), block_size) {
         let ids: Vec<String> = seqs.iter().map(|seq| seq.seq_id.to_string()).collect();
         tracing::warn!(
             "DFlash batched speculative dispatch declined for seqs [{}]: the \
-             block-versus-chain exactness probe did not pass at block_size={block_size} (or at \
-             any narrower width the target offers) on this host, or this window size has no \
-             verdict from the startup warm, so a verify block would not reproduce classic \
-             decode's tokens; falling back to classic decode (see the probe verdict logged \
-             above; MLXCEL_MTP_ALLOW_INEXACT=1 engages anyway and forfeits the contract)",
+             block-versus-chain exactness probe did not pass at block_size={block_size} on this \
+             host, so a verify block would not reproduce classic decode's tokens; falling back \
+             to classic decode (see the probe verdict logged above; MLXCEL_MTP_ALLOW_INEXACT=1 \
+             engages anyway and forfeits the contract)",
             ids.join(", "),
         );
         return Err(BurstOutcome::DeclineToClassic);
-    };
+    }
 
     if let Some(load) = ctx
         .drafter_slot
@@ -3401,9 +3394,7 @@ fn run_dflash_burst_batched(
         .drafter_slot
         .take()
         .ok_or_else(|| BurstOutcome::Error("drafter slot empty after ensure_loaded".to_string()))?;
-    // A B = 1 drafter on a target that batches another one (a DFlash2 drafter
-    // on Muse Glimmer, issue #4133). The scheduler's window gate reads the
-    // same flag once the drafter is resident, so this is the first window.
+    // A drafter that drafts one sequence at a time.
     if !owned_drafter.drafts_batched() {
         ctx.drafter_slot.restore_unused(owned_drafter);
         tracing::info!(
@@ -3441,8 +3432,6 @@ fn run_dflash_burst_batched(
     match ctx.model {
         LoadedModel::Qwen35(m) | LoadedModel::Qwen35Moe(m) => drive!(m),
         LoadedModel::Qwen35VLM(m) | LoadedModel::Qwen35MoeVLM(m) => drive!(m),
-        LoadedModel::MuseGlimmerVLM(m) => drive!(m),
-        LoadedModel::MuseGlimmer(m) => drive!(m),
         _ => {
             // Defensive: unreachable per the variant gate above. Restore
             // the drafter to the slot since we took it without using it.

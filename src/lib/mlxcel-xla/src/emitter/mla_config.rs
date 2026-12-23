@@ -187,13 +187,9 @@ pub(super) fn adopt_kv_layout(
     if config.mla.is_none() || config.weight_scheme == WeightScheme::KimiLinear {
         return Ok(());
     }
-    if !model_dir.join("model.safetensors").is_file()
-        && !model_dir.join("model.safetensors.index.json").is_file()
-    {
+    let Some(header) = super::quant_plan::checkpoint_header_if_present(model_dir)? else {
         return Ok(());
-    }
-    let files = super::recurrent_checkpoint::checkpoint_files(model_dir)?;
-    let header = super::quant_plan::checkpoint_header(files)?;
+    };
     let stem = crate::weight_names::scheme_names(config.weight_scheme).layer_stem;
     let mut adopted: Option<KvLayout> = None;
     for li in (0..config.n_layers).filter(|&li| config.attn_layer_index(li).is_some()) {

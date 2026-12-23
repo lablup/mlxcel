@@ -22,7 +22,6 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Set (to anything but `0`) to fail a compile-dependent test instead of
 /// skipping it. The rule matches `MLXCEL_REQUIRE_MODELS`.
@@ -73,7 +72,7 @@ fn check_cuda(compiler: PathBuf, driver: &Path) -> Result<PathBuf, String> {
     if !driver.exists() {
         return Err(format!("no NVIDIA driver ({} is absent)", driver.display()));
     }
-    let out = Command::new(&compiler)
+    let out = crate::tool_process::tool_command(&compiler)
         .arg("--iree-hal-list-target-backends")
         .output()
         .map_err(|error| format!("run {}: {error}", compiler.display()))?;
@@ -170,7 +169,7 @@ pub(crate) fn compile_for_cuda(tag: &str, mlir: &str) -> Option<Result<(), Strin
     let result = (|| {
         std::fs::write(&mlir_path, mlir)
             .map_err(|error| format!("write {}: {error}", mlir_path.display()))?;
-        let output = Command::new(&compiler)
+        let output = crate::tool_process::tool_command(&compiler)
             .arg("--iree-input-type=stablehlo")
             .arg("--iree-hal-target-device=cuda")
             .arg("--iree-cuda-target=sm_80")

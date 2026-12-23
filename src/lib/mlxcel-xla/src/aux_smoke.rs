@@ -15,7 +15,6 @@
 //! Real-runtime acceptance probe for the generic auxiliary ABI.
 
 use std::path::Path;
-use std::process::Command;
 
 use crate::aux_manifest::{AuxiliaryArtifactContract, write_auxiliary_manifest};
 use crate::auxiliary::{
@@ -114,7 +113,7 @@ fn generation_identity<S: AsRef<str> + std::fmt::Debug>(
     compiler: &Path,
     flags: &[S],
 ) -> Result<String, String> {
-    let version = Command::new(compiler)
+    let version = crate::tool_process::tool_command(compiler)
         .arg("--version")
         .output()
         .map_err(|error| format!("run {} --version: {error}", compiler.display()))?;

@@ -51,15 +51,14 @@ use std::hash::{Hash, Hasher};
 use std::os::raw::{c_char, c_int, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use memmap2::Mmap;
 use mlxcel_core::session::PreparedPrefill;
 use safetensors::{Dtype, SafeTensors};
 
 use crate::emitter::{
-    Config, DeepStackConfig, Gemma3nConfig, Gemma3nWeightSpec, LlavaVisionConfig, Precision,
-    ProjectionLayout, QuantConfig, QuantScaleDtype, StateTensorSpec, VisionProjector, WeightScheme,
+    Config, DeepStackConfig, Gemma3nConfig, LlavaVisionConfig, Precision, ProjectionLayout,
+    QuantConfig, QuantScaleDtype, StateTensorSpec, VisionProjector, WeightScheme,
     check_packed_supported, emit_decode_ragged_with_native, emit_decode_with_native,
     emit_gemma3n_decode_ragged_with_qmv, emit_gemma3n_decode_with_qmv,
     emit_gemma3n_prefill_embeddings_ple_with_qmv, emit_gemma3n_prefill_with_qmv,
@@ -91,6 +90,7 @@ use crate::{DeepStackFeatures, DeepStackPreparedPrefill, Gemma3nDensePle, Gemma3
 // and the #500 MoE expert bank (the stacked `switch_mlp` weights, dequantized with
 // `dequantize_affine_stacked`, called per tensor spec from `iree_quant_load`).
 // Both are pure-Rust and unit-tested without `iree`.
+use crate::checkpoint_shapes::whole_graph_shape;
 use crate::weights::{
     QuantPart, WeightSpec, bf16_to_f32, f16_to_f32, f32_le_to_f32, pack_f16, slice_rows,
     transpose_projection, weight_specs,
@@ -523,8 +523,18 @@ unsafe extern "C" {
         attention_bias: *const XlaTensorDesc,
         real_len: c_int,
         vocab: c_int,
+        kv_layer_rows: *const c_int,
         kv_width: c_int,
         out_logits: *mut f32,
+        out_kv: *mut f32,
+    ) -> c_int;
+    #[cfg(feature = "test-support")]
+    fn xla_llama_read_slot_kv(
+        c: *mut XlaCtx,
+        slot: c_int,
+        kv_layer_rows: *const c_int,
+        real_len: c_int,
+        kv_width: c_int,
         out_kv: *mut f32,
     ) -> c_int;
     fn xla_llama_prefill_embeddings_ple(
@@ -1125,11 +1135,35 @@ impl RuntimeConfig {
         }
     }
 
+    fn final_logit_softcap(&self) -> Option<f32> {
+        match self {
+            Self::Dense(config) => config.final_logit_softcap,
+            Self::Gemma3n(config) => config.final_logit_softcap,
+        }
+    }
+
     fn n_layers(&self) -> usize {
         match self {
             Self::Dense(config) => config.n_layers,
             Self::Gemma3n(config) => config.n_layers,
         }
+    }
+
+    /// The KV cache row each decoder layer reads, in layer order: its own, or
+    /// its donor's for a KV-shared layer (issue #4248).
+    ///
+    /// # Errors
+    ///
+    /// Names the first layer that reads no K/V, such as an SSM block.
+    #[cfg(any(feature = "test-support", feature = "diagnostics"))]
+    fn kv_layer_rows(&self) -> Result<Vec<c_int>, String> {
+        let rows = match self {
+            Self::Dense(config) => config.kv_layer_rows()?,
+            Self::Gemma3n(config) => config.layer_to_cache()?,
+        };
+        rows.into_iter()
+            .map(|row| checked_ffi_int(row, "KV cache row"))
+            .collect()
     }
 
     fn quantization(&self) -> Option<QuantConfig> {
@@ -1144,12 +1178,30 @@ impl RuntimeConfig {
             Self::Dense(config) => weight_specs(config),
             Self::Gemma3n(config) => gemma3n_weight_specs(config)
                 .into_iter()
-                .map(|spec| match spec {
-                    Gemma3nWeightSpec::Tensor(name) => WeightSpec::Whole(name),
-                    Gemma3nWeightSpec::Projection(name) => WeightSpec::Proj(name),
-                })
+                .map(Into::into)
                 .collect(),
         }
+    }
+
+    /// Every weight the loader reads with its logical checkpoint shape, from
+    /// the graph's argument declarations (issue #4272).
+    fn graph_weight_shapes(&self) -> Result<Vec<(WeightSpec, Vec<usize>)>, String> {
+        match self {
+            Self::Dense(config) => crate::emitter::graph_weight_shapes(config),
+            Self::Gemma3n(config) => crate::emitter::gemma3n_graph_weight_shapes(config),
+        }
+    }
+
+    fn moe(&self) -> Option<&crate::emitter::MoeConfig> {
+        match self {
+            Self::Dense(config) => config.moe.as_ref(),
+            Self::Gemma3n(_) => None,
+        }
+    }
+
+    /// The routed expert count a per-expert checkpoint must match.
+    fn experts(&self) -> Option<usize> {
+        self.moe().map(|moe| moe.n_experts)
     }
 
     fn artifact_identity(&self) -> String {
@@ -1644,7 +1696,7 @@ pub(crate) fn compile_one_to<S: AsRef<str>>(
     // Atomic and owner-only: the compiler reads this file back, so it must not
     // be written through an entry planted at its name (#3248).
     crate::cache_dir::write_private_atomic(&mlir_path, mlir.as_bytes())?;
-    let mut cmd = Command::new(iree_compile);
+    let mut cmd = crate::tool_process::tool_command(iree_compile);
     cmd.arg("--iree-input-type=stablehlo");
     for flag in flags {
         cmd.arg(flag.as_ref());
@@ -2700,6 +2752,99 @@ mod checkpoint_name_tests {
     }
 }
 
+/// The shard files `cfg`'s language weights `names` are read from, and their
+/// checkpoint names when the family has its own resolver (Gemma3n, Molmo2).
+fn language_shard_paths(
+    model_dir: &Path,
+    cfg: &RuntimeConfig,
+    names: &[String],
+) -> Result<(Vec<PathBuf>, Option<Vec<String>>), String> {
+    let (family_paths, family_names) = match cfg {
+        RuntimeConfig::Gemma3n(_) => {
+            let (paths, scheme) = resolve_gemma3n_weight_sources(model_dir, names)?;
+            let checkpoint = names
+                .iter()
+                .map(|name| checkpoint_tensor_name(Some(scheme), name))
+                .collect::<Result<Vec<_>, _>>()?;
+            (paths, Some(checkpoint))
+        }
+        RuntimeConfig::Dense(config) if config.weight_scheme == WeightScheme::Molmo2 => (
+            resolve_molmo2_weight_sources(model_dir, names)?,
+            Some(
+                names
+                    .iter()
+                    .map(|n| language_model_tensor_name(n))
+                    .collect(),
+            ),
+        ),
+        RuntimeConfig::Dense(_) => (Vec::new(), None),
+    };
+    Ok((
+        checkpoint_shard_paths(model_dir, &family_paths)?,
+        family_names,
+    ))
+}
+
+/// The checkpoint name of each of `cfg`'s language weights `names`:
+/// `family_names` when [`language_shard_paths`] resolved them, else the dense
+/// resolution over `shards`.
+fn resolve_checkpoint_names(
+    cfg: &RuntimeConfig,
+    shards: &crate::checkpoint_shards::Shards<'_>,
+    names: &[String],
+    family_names: Option<Vec<String>>,
+) -> Result<Vec<String>, String> {
+    match (family_names, cfg) {
+        (Some(names), _) => Ok(names),
+        (None, RuntimeConfig::Dense(config)) => {
+            let root =
+                crate::checkpoint_root::CheckpointRoot::resolve(config.weight_scheme, &|n| {
+                    shards.has(n)
+                })?;
+            resolve_dense_checkpoint_names(shards, names, root, cfg.experts())
+        }
+        (None, RuntimeConfig::Gemma3n(_)) => unreachable!("Gemma3n names resolve above"),
+    }
+}
+
+/// Compare the header shape of every language weight with the shape `cfg`'s
+/// graph declares for it ([`crate::checkpoint_shapes`], issue #4272).
+/// `checkpoint_names` holds the resolved name of each of `names`.
+fn check_checkpoint_shapes(
+    cfg: &RuntimeConfig,
+    shards: &crate::checkpoint_shards::Shards<'_>,
+    names: &[String],
+    checkpoint_names: &[String],
+) -> Result<(), String> {
+    let resolved: std::collections::HashMap<&str, &str> = names
+        .iter()
+        .map(String::as_str)
+        .zip(checkpoint_names.iter().map(String::as_str))
+        .collect();
+    let experts = cfg.experts();
+    // A raw packed upload copies the companions whatever the weight's dtype,
+    // and the shape check reads companions of `U32` weights only.
+    for spec in cfg.weight_specs() {
+        if let Some((name, QuantPart::Packed)) = spec.quant_raw_part()
+            && let Some((dtype, _)) = shards.header_or_restack(resolved[name], experts)?
+            && dtype != Dtype::U32
+        {
+            return Err(format!("quant part {name} dtype {dtype:?}, expected U32"));
+        }
+    }
+    crate::checkpoint_shapes::check_weight_shapes(
+        &cfg.graph_weight_shapes()?,
+        cfg.quantization().as_ref(),
+        cfg.moe(),
+        &resolved,
+        &|name| {
+            Ok(shards
+                .header_or_restack(name, experts)?
+                .map(|(dtype, shape)| (format!("{dtype:?}"), shape)))
+        },
+    )
+}
+
 /// Load the weights bf16 -> f32 in the emitter's arg order, returning the owned
 /// f32 buffers (kept alive until the shim copies them) plus the flat (ptr, rank,
 /// dims) arrays the C ABI takes. `cfg` fixes the layer count and weight order.
@@ -2754,44 +2899,14 @@ where
     // Resolve every graph weight to its checkpoint name first, then read each
     // tensor and its quantization companions by name from whichever shard
     // stores it (#4191): companions are not always in their weight's shard.
-    let (family_paths, family_names) = match cfg {
-        RuntimeConfig::Gemma3n(_) => {
-            let (paths, scheme) = resolve_gemma3n_weight_sources(model_dir, &names)?;
-            let checkpoint = names
-                .iter()
-                .map(|name| checkpoint_tensor_name(Some(scheme), name))
-                .collect::<Result<Vec<_>, _>>()?;
-            (paths, Some(checkpoint))
-        }
-        RuntimeConfig::Dense(config) if config.weight_scheme == WeightScheme::Molmo2 => (
-            resolve_molmo2_weight_sources(model_dir, &names)?,
-            Some(
-                names
-                    .iter()
-                    .map(|n| language_model_tensor_name(n))
-                    .collect(),
-            ),
-        ),
-        RuntimeConfig::Dense(_) => (Vec::new(), None),
-    };
-    let shard_paths = checkpoint_shard_paths(model_dir, &family_paths)?;
+    let (shard_paths, family_names) = language_shard_paths(model_dir, cfg, &names)?;
     let shard_maps = crate::checkpoint_shards::map_shards(&shard_paths)?;
     let shards = crate::checkpoint_shards::Shards::new(&shard_paths, &shard_maps)?;
-    let experts = match cfg {
-        RuntimeConfig::Dense(config) => config.moe.as_ref().map(|moe| moe.n_experts),
-        RuntimeConfig::Gemma3n(_) => None,
-    };
-    let checkpoint_names = match (family_names, cfg) {
-        (Some(names), _) => names,
-        (None, RuntimeConfig::Dense(config)) => {
-            let root =
-                crate::checkpoint_root::CheckpointRoot::resolve(config.weight_scheme, &|n| {
-                    shards.has(n)
-                })?;
-            resolve_dense_checkpoint_names(&shards, &names, root, experts)?
-        }
-        (None, RuntimeConfig::Gemma3n(_)) => unreachable!("Gemma3n names resolve above"),
-    };
+    let experts = cfg.experts();
+    let checkpoint_names = resolve_checkpoint_names(cfg, &shards, &names, family_names)?;
+    // Headers only: a tensor whose shape disagrees with the config is refused
+    // before any tensor is restacked, widened or uploaded (#4272).
+    check_checkpoint_shapes(cfg, &shards, &names, &checkpoint_names)?;
 
     // Group weight indices by checkpoint tensor so a fused tensor (`qkv_proj`,
     // `gate_up_proj`, `att_proj`, `ff_proj`) is dequantized once per layer
@@ -2936,10 +3051,7 @@ where
                 let mut dims = [0i64; 4];
                 match &specs[i] {
                     WeightSpec::Whole(_) => {
-                        let shape = &match ernie_bias_graph_shape(cfg, name, shape) {
-                            Some(shape) => shape,
-                            None => whole_graph_shape(name, shape),
-                        };
+                        let shape = &whole_graph_shape(cfg.moe(), name, shape);
                         let rank = checked_ffi_int(shape.len(), &format!("weight {name} rank"))?;
                         for (k, &s) in shape.iter().enumerate() {
                             dims[k] = checked_ffi_i64(s, &format!("weight {name} dim {k}"))?;
@@ -3111,66 +3223,6 @@ where
 #[path = "iree_checkpoint_tests.rs"]
 mod checkpoint_layout_tests;
 
-/// The `[1, E]` the ERNIE-4.5-MoE graph declares its correction bias with, for
-/// a checkpoint that stores it as `[E]` (issue #4245). `None` for any other
-/// tensor; the sigmoid-routed families declare theirs `[E]`.
-fn ernie_bias_graph_shape(cfg: &RuntimeConfig, name: &str, shape: &[usize]) -> Option<Vec<usize>> {
-    let RuntimeConfig::Dense(config) = cfg else {
-        return None;
-    };
-    let moe = config.moe.as_ref()?;
-    match shape {
-        [experts]
-            if moe.scoring == crate::emitter::MoeScoring::SoftmaxCorrected
-                && name.ends_with(moe.names.correction_bias) =>
-        {
-            Some(vec![1, *experts])
-        }
-        _ => None,
-    }
-}
-
-/// The shape a whole-tensor weight is declared with in the graph. MLX
-/// conversions store a Mamba2 depthwise conv as `[C, K, 1]`, while the graph
-/// declares torch's `[C, 1, K]` (issue #3338); both are the same row-major
-/// bytes, so only the dims change. Falcon-H1 and Jamba name the same conv
-/// `mamba.conv1d`, RecurrentGemma `temporal_block.conv_1d` (#3806); their
-/// checkpoint checks accept both layouts too. Kimi Linear's short convs are
-/// not listed: its graph takes the MLX `[C, K, 1]` layout as stored.
-fn whole_graph_shape(name: &str, shape: &[usize]) -> Vec<usize> {
-    // Qwen3-Next / Qwen3.5 name their gated-delta conv `linear_attn.conv1d`
-    // (#4191). The orientation is the shared shape rule the MLX sanitize reads.
-    let depthwise_conv = name.ends_with("mixer.conv1d.weight")
-        || name.ends_with("mamba.conv1d.weight")
-        || name.ends_with("linear_attn.conv1d.weight")
-        // LFM2's short conv (issue #4200). The leading `.` keeps Kimi
-        // Linear's `q_conv.conv.weight` (declared `[C, K, 1]`) out.
-        || name.ends_with(".conv.conv.weight")
-        || name.ends_with("temporal_block.conv_1d.weight");
-    match shape {
-        [channels, kernel, 1]
-            if depthwise_conv
-                && *kernel > 1
-                && mlxcel_model_spec::layout::depthwise_conv_orientation(shape)
-                    == Some(mlxcel_model_spec::layout::ConvOrientation::Mlx) =>
-        {
-            vec![*channels, 1, *kernel]
-        }
-        // RWKV7's time-mix shift vectors are `[1, 1, hidden]` in the fla-hub
-        // export (issue #3355) while the graph declares a rank-1 `[hidden]`;
-        // the rows are the same contiguous bytes.
-        [1, 1, width]
-            if name.starts_with("model.layers.")
-                && name.rsplit_once(".attn.").is_some_and(|(_, t)| {
-                    matches!(t, "x_r" | "x_w" | "x_k" | "x_v" | "x_a" | "x_g")
-                }) =>
-        {
-            vec![*width]
-        }
-        _ => shape.to_vec(),
-    }
-}
-
 /// One host weight read by [`load_host_weights`].
 pub(crate) enum HostWeight {
     F32(Vec<f32>),
@@ -3182,13 +3234,41 @@ pub(crate) enum HostWeight {
 /// order, with their graph shapes, through the same loader the runtime uploads
 /// from: the config's projection layout, and f16 projections when
 /// `resident_f16` (the runtime's rule for an f16 graph). The SSM model check
-/// (issue #3338) feeds these to the auxiliary module.
+/// (issue #3338) feeds these to the auxiliary module. All of them stay in host
+/// memory at once, so a config whose weights exceed it as f32 is refused first.
 pub(crate) fn load_host_weights(
     model_dir: &Path,
     cfg: &Config,
     resident_f16: bool,
 ) -> Result<Vec<(HostWeight, Vec<usize>)>, String> {
+    load_host_weights_with_host(
+        model_dir,
+        cfg,
+        resident_f16,
+        packed_experts::host_total_memory_bytes(),
+    )
+}
+
+/// [`load_host_weights`] with the host's physical memory passed in (`None` when
+/// unknown, which keeps loading), so unit tests cover the refusal.
+fn load_host_weights_with_host(
+    model_dir: &Path,
+    cfg: &Config,
+    resident_f16: bool,
+    host_bytes: Option<u128>,
+) -> Result<Vec<(HostWeight, Vec<usize>)>, String> {
     let runtime = RuntimeConfig::Dense(Box::new(cfg.clone()));
+    let shapes = runtime.graph_weight_shapes()?;
+    // An `InOut` graph reads a tied embedding (the first weight) a second time,
+    // as its transposed head.
+    let tied_head = cfg.tie_word_embeddings && cfg.projection_layout == ProjectionLayout::InOut;
+    let head = &shapes[..usize::from(tied_head)];
+    packed_experts::refuse_unfittable_f32_bank(
+        &packed_experts::F32BankReason::ModelCheck,
+        crate::checkpoint_shapes::f32_bytes(&shapes)
+            .saturating_add(crate::checkpoint_shapes::f32_bytes(head)),
+        host_bytes,
+    )?;
     let mut slots: Vec<Option<(HostWeight, Vec<usize>)>> =
         (0..runtime.weight_specs().len()).map(|_| None).collect();
     upload_weights_with_sink(
@@ -4125,8 +4205,10 @@ pub struct IreeRaggedLlama {
     #[cfg(feature = "test-support")]
     n_weights: usize,
     has_adapter_modes: bool,
-    #[cfg(feature = "diagnostics")]
-    model_layers: usize,
+    final_logit_softcap: Option<f32>,
+    /// The KV cache row each layer reads, or why the model has no such map.
+    #[cfg(any(feature = "test-support", feature = "diagnostics"))]
+    kv_layer_rows: Result<Vec<c_int>, String>,
     dense_ple_shape: Option<[usize; 3]>,
     position_mode: PreparedPositionMode,
     deepstack_schema: Option<DeepStackConfig>,
@@ -4443,8 +4525,9 @@ impl IreeRaggedLlama {
             #[cfg(feature = "test-support")]
             n_weights: cfg.weight_specs().len(),
             has_adapter_modes: cfg.has_adapter_modes(),
-            #[cfg(feature = "diagnostics")]
-            model_layers: cfg.n_layers(),
+            final_logit_softcap: cfg.final_logit_softcap(),
+            #[cfg(any(feature = "test-support", feature = "diagnostics"))]
+            kv_layer_rows: cfg.kv_layer_rows(),
             dense_ple_shape: cfg.dense_ple_shape(),
             position_mode: cfg.position_mode(),
             deepstack_schema: cfg.deepstack().cloned(),
@@ -4686,10 +4769,8 @@ impl IreeRaggedLlama {
         self.hidden_size
     }
 
-    #[cfg(feature = "diagnostics")]
-    #[must_use]
-    pub fn model_layers(&self) -> usize {
-        self.model_layers
+    pub(crate) const fn final_logit_softcap(&self) -> Option<f32> {
+        self.final_logit_softcap
     }
 
     pub(crate) const fn position_mode(&self) -> PreparedPositionMode {
@@ -4926,13 +5007,10 @@ impl IreeRaggedLlama {
         let slot = checked_ffi_int(slot, "slot")?;
         let vocab = checked_ffi_int(self.vocab, "vocab_size")?;
         let kv_width_ffi = checked_ffi_int(kv_width, "diagnostic KV width")?;
-        let layers = self.model_layers();
-        let kv_len = layers
-            .checked_mul(2)
-            .and_then(|value| value.checked_mul(kv_width))
-            .ok_or_else(|| "diagnostic KV output length overflows".to_string())?;
+        let kv_layer_rows = self.kv_layer_rows.clone()?;
+        let layers = kv_layer_rows.len();
         let mut logits = vec![0.0; self.vocab];
-        let mut kv = vec![0.0; kv_len];
+        let mut kv = vec![0.0; selected_kv_len(layers, kv_width)?];
         // Safety: descriptors and output buffers outlive the call. The C shim
         // validates their exact runtime dimensions before any readback and uses
         // the same production prefill call before extracting selected KV rows.
@@ -4947,6 +5025,7 @@ impl IreeRaggedLlama {
                 &attention_bias,
                 real_len,
                 vocab,
+                kv_layer_rows.as_ptr(),
                 kv_width_ffi,
                 logits.as_mut_ptr(),
                 kv.as_mut_ptr(),
@@ -4963,6 +5042,57 @@ impl IreeRaggedLlama {
             layers,
             kv_width,
         })
+    }
+
+    /// The K/V every decoder layer reads at 0-based `position` of prefilled
+    /// slot `slot`: `[layers, 2 (K,V), kv_width]`, head zero of each cache row.
+    /// A KV-shared layer (Gemma 4 E2B / E4B) returns its donor's row.
+    ///
+    /// Test support (issue #4248): it works after any slot prefill, including
+    /// the token prefill of a bundle without an embeddings entry.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a slot without a prefill, a position outside the context, a
+    /// width wider than a cache row, and a model with KV-free layers.
+    #[cfg(feature = "test-support")]
+    pub fn read_slot_kv(
+        &mut self,
+        slot: usize,
+        position: usize,
+        kv_width: usize,
+    ) -> Result<Vec<f32>, String> {
+        let kv_layer_rows = self.kv_layer_rows.clone()?;
+        if position >= self.context_capacity {
+            return Err(format!(
+                "KV position {position} is outside context_capacity={}",
+                self.context_capacity
+            ));
+        }
+        if kv_width == 0 {
+            return Err("diagnostic KV width must be greater than zero".to_string());
+        }
+        let mut kv = vec![0.0; selected_kv_len(kv_layer_rows.len(), kv_width)?];
+        let slot = checked_ffi_int(slot, "slot")?;
+        let real_len = checked_ffi_int(position + 1, "KV position")?;
+        let kv_width = checked_ffi_int(kv_width, "diagnostic KV width")?;
+        // Safety: `kv_layer_rows` has one entry per decoder layer and `kv` two
+        // rows of `kv_width` per layer; the shim checks the slot, every cache
+        // row and the width against the resident cache before it reads.
+        let rc = unsafe {
+            xla_llama_read_slot_kv(
+                self.ctx,
+                slot,
+                kv_layer_rows.as_ptr(),
+                real_len,
+                kv_width,
+                kv.as_mut_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(format!("xla_llama_read_slot_kv failed (status {rc})"));
+        }
+        Ok(kv)
     }
 
     /// Seed one batch slot through the sparse DeepStack prefill entry.
@@ -5337,62 +5467,13 @@ impl Drop for IreeRaggedLlama {
     }
 }
 
-#[cfg(test)]
-mod whole_graph_shape_tests {
-    use super::{Config, RuntimeConfig, ernie_bias_graph_shape, whole_graph_shape};
-
-    /// An `[E]` ERNIE-4.5-MoE correction bias uploads as the `[1, E]` arg; the
-    /// published `[1, E]` one, and another family's `[E]` bias, keep their dims.
-    #[test]
-    fn a_flat_ernie_correction_bias_gains_the_leading_axis() {
-        let config = |json: &str| {
-            RuntimeConfig::Dense(Box::new(Config::from_json_str(json).expect("parses")))
-        };
-        let ernie = config(include_str!("../assets/ernie4-5-moe-tiny/config.json"));
-        let name = "model.layers.1.mlp.moe_statics.e_score_correction_bias";
-        assert_eq!(ernie_bias_graph_shape(&ernie, name, &[4]), Some(vec![1, 4]));
-        assert_eq!(ernie_bias_graph_shape(&ernie, name, &[1, 4]), None);
-        assert_eq!(
-            ernie_bias_graph_shape(&ernie, "model.norm.weight", &[4]),
-            None
-        );
-        let glm = config(include_str!("../assets/glm4-moe-tiny/config.json"));
-        let name = "model.layers.1.mlp.gate.e_score_correction_bias";
-        assert_eq!(ernie_bias_graph_shape(&glm, name, &[4]), None);
-    }
-
-    /// An MLX `[C, K, 1]` depthwise conv uploads with the graph's torch
-    /// `[C, 1, K]` dims under every recurrent stem whose checkpoint check
-    /// accepts it: Mamba2 / Nemotron-H `mixer.conv1d`, Falcon-H1 / Jamba
-    /// `mamba.conv1d`, RecurrentGemma `temporal_block.conv_1d` (#3806;
-    /// before, a Falcon-H1 mlx-lm conversion failed the prefill's `1792x1x4`
-    /// input assertion, and the RecurrentGemma name was not remapped either),
-    /// and the Qwen3-Next / Qwen3.5 gated-delta `linear_attn.conv1d`, whose
-    /// checkpoint check accepts the MLX layout since #4191.
-    #[test]
-    fn mlx_depthwise_conv_takes_the_graph_layout_on_every_stem() {
-        for name in [
-            "backbone.layers.0.mixer.conv1d.weight",
-            "model.layers.3.mamba.conv1d.weight",
-            "model.layers.1.temporal_block.conv_1d.weight",
-            "model.layers.0.linear_attn.conv1d.weight",
-            "model.layers.0.conv.conv.weight",
-        ] {
-            assert_eq!(whole_graph_shape(name, &[40, 4, 1]), [40, 1, 4], "{name}");
-            assert_eq!(whole_graph_shape(name, &[40, 1, 4]), [40, 1, 4], "{name}");
-            // K = 1 is already both layouts.
-            assert_eq!(whole_graph_shape(name, &[40, 1, 1]), [40, 1, 1], "{name}");
-        }
-        // Other tensors keep their checkpoint dims: a projection, and Kimi
-        // Linear's short conv, whose graph declares the MLX `[C, K, 1]` itself.
-        for name in [
-            "model.layers.0.mamba.in_proj.weight",
-            "model.layers.0.self_attn.q_conv.conv.weight",
-            "model.layers.1.temporal_block.conv_1d.bias",
-        ] {
-            assert_eq!(whole_graph_shape(name, &[40, 4, 1]), [40, 4, 1], "{name}");
-        }
-    }
+/// Length of a `[layers, 2 (K,V), kv_width]` diagnostic readback.
+#[cfg(any(feature = "test-support", feature = "diagnostics"))]
+fn selected_kv_len(layers: usize, kv_width: usize) -> Result<usize, String> {
+    layers
+        .checked_mul(2)
+        .and_then(|value| value.checked_mul(kv_width))
+        .ok_or_else(|| "diagnostic KV output length overflows".to_string())
 }
 
 #[cfg(test)]

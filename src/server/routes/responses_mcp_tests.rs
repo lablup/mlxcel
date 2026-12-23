@@ -42,6 +42,7 @@ struct Harness {
     prompts: mpsc::Receiver<String>,
     _options: mpsc::Receiver<crate::server::ServerGenerateOptions>,
     runtime: Option<Arc<McpRuntime>>,
+    batch_metrics: Arc<crate::server::state::BatchMetrics>,
 }
 
 async fn harness() -> Harness {
@@ -65,7 +66,7 @@ async fn harness_with(mcp: Option<crate::server::mcp::McpStartupConfig>) -> Harn
         ChatTemplateProcessor::with_template(TEMPLATE.to_string()),
         MlxcelTokenizer::stub(),
         PathBuf::from("mcp-test-model"),
-        batch_metrics,
+        batch_metrics.clone(),
     )
     .with_responses_store(Some(Arc::new(ResponsesStore::new(
         ResponsesStoreConfig::default(),
@@ -77,6 +78,7 @@ async fn harness_with(mcp: Option<crate::server::mcp::McpStartupConfig>) -> Harn
         prompts: prompt_rx,
         _options: options_rx,
         runtime,
+        batch_metrics,
     }
 }
 
@@ -951,6 +953,26 @@ async fn chat_completions_ignores_the_loop() {
     // The call goes back to the client; nothing was run server-side.
     assert_eq!(chat["choices"][0]["finish_reason"], "tool_calls");
     assert_eq!(h.prompts().len(), 1);
+}
+
+/// A disaggregated role node refuses a tool-loop response with the 503 every
+/// other generation request gets. The loop commits its SSE response before the
+/// first model turn, so a refusal from that turn would arrive behind a 200
+/// (#4263).
+#[tokio::test]
+async fn a_role_node_refuses_a_tool_loop_response_before_it_streams() {
+    use crate::server::serving_role::ServingRole;
+    let h = harness().await;
+    h.batch_metrics
+        .publish_serving_role(Some(ServingRole::Decode));
+    for stream in [true, false] {
+        let mut request = body(json!([mcp_tool(json!({}))]));
+        request["stream"] = json!(stream);
+        let (status, text) = h.post(request).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+        assert!(text.contains("--node-role decode"), "{text}");
+    }
+    assert!(h.prompts().is_empty(), "no model turn ran");
 }
 
 /// Tool-loop responses running at once are capped at --max-queue-depth: one

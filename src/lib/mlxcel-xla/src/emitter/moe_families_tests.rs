@@ -17,8 +17,9 @@
 //! fast by name.
 
 use super::config::{Config, MoeScoring};
+use super::moe_families::ExpertBank;
 use super::{emit_decode, emit_prefill};
-use crate::weights::{WeightSpec, weight_specs};
+use crate::weights::{QuantPart, WeightSpec, weight_specs};
 
 const GLM: &str = include_str!("../../assets/glm4-moe-tiny/config.json");
 const DOTS1: &str = include_str!("../../assets/dots1-tiny/config.json");
@@ -314,18 +315,171 @@ fn readers_refuse_unsupported_routing_and_schedules_by_field() {
 
 /// Writes a header-only safetensors file holding `names` (each an f32 `[1, 4]`).
 fn write_checkpoint(dir: &std::path::Path, names: &[String]) {
+    let tensors: Vec<_> = names
+        .iter()
+        .map(|name| (name.clone(), "F32", vec![1, 4]))
+        .collect();
+    write_tensors(dir, &tensors);
+}
+
+/// Writes a zero-filled safetensors file of `(name, dtype, shape)` tensors.
+fn write_tensors(dir: &std::path::Path, tensors: &[(String, &str, Vec<usize>)]) {
     let mut header = serde_json::Map::new();
-    for (i, name) in names.iter().enumerate() {
+    let mut end = 0;
+    for (name, dtype, shape) in tensors {
+        let start = end;
+        end += shape.iter().product::<usize>() * if *dtype == "BF16" { 2 } else { 4 };
         header.insert(
             name.clone(),
-            serde_json::json!({"dtype": "F32", "shape": [1, 4], "data_offsets": [i * 16, i * 16 + 16]}),
+            serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [start, end]}),
         );
     }
     let header = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
     let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
     bytes.extend_from_slice(&header);
-    bytes.resize(bytes.len() + names.len() * 16, 0);
+    bytes.resize(bytes.len() + end, 0);
     std::fs::write(dir.join("model.safetensors"), bytes).unwrap();
+}
+
+/// Every tensor name the GraniteMoE fixture's MoE layers ship under `stems`.
+fn granite_bank_names(layers: std::ops::Range<usize>, stems: &[&str]) -> Vec<String> {
+    layers
+        .flat_map(|li| {
+            stems
+                .iter()
+                .map(move |stem| format!("model.layers.{li}.block_sparse_moe.{stem}.weight"))
+        })
+        .collect()
+}
+
+const GRANITE_FUSED: [&str; 3] = ["router.layer", "input_linear", "output_linear"];
+const GRANITE_SWITCH: [&str; 4] = [
+    "router.layer",
+    "switch_mlp.gate_proj",
+    "switch_mlp.up_proj",
+    "switch_mlp.down_proj",
+];
+
+/// Reads `config_json` from a directory whose checkpoint ships `names`.
+fn granite_from_dir(config_json: &str, names: &[String]) -> Result<Config, String> {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.json"), config_json).unwrap();
+    write_checkpoint(dir.path(), names);
+    Config::from_json(dir.path())
+}
+
+fn quantized_granite() -> String {
+    GRANITE.replacen('{', r#"{"quantization":{"bits":4,"group_size":64},"#, 1)
+}
+
+/// Issue #4252: an `mlx_lm.convert` export stores the split `switch_mlp` bank.
+/// A quantized one parses and declares every routed projection packed; an
+/// unquantized one reads the same bank as f32.
+#[test]
+fn granitemoe_adopts_the_stacked_bank_of_an_mlx_lm_export() {
+    let n_layers = parse(GRANITE).n_layers;
+    let stacked = granite_bank_names(0..n_layers, &GRANITE_SWITCH);
+    for json in [quantized_granite(), GRANITE.to_string()] {
+        let c = granite_from_dir(&json, &stacked).expect("a switch_mlp export parses");
+        assert_eq!(
+            c.moe.as_ref().unwrap().names.bank,
+            ExpertBank::Stacked("switch_mlp")
+        );
+        let n = names(&c);
+        for name in &stacked {
+            assert!(n.contains(name), "{name} is read");
+        }
+        assert!(!n.iter().any(|name| name.contains("input_linear")));
+        assert_eq!(c.supports_packed_experts(), c.quantization.is_some());
+    }
+
+    let mut packed = granite_from_dir(&quantized_granite(), &stacked).unwrap();
+    packed.packed_experts = true;
+    assert!(packed.packed_expert_bank());
+    let specs = weight_specs(&packed);
+    for li in 0..n_layers {
+        for proj in ["gate_proj", "up_proj", "down_proj"] {
+            let name = format!("model.layers.{li}.block_sparse_moe.switch_mlp.{proj}.weight");
+            let part = QuantPart::Packed;
+            assert!(
+                specs.contains(&WeightSpec::QuantRaw { name, part }),
+                "layer {li} {proj} stays packed"
+            );
+        }
+    }
+}
+
+/// The fused layout still parses unquantized and is refused quantized, naming
+/// the supported export; a checkpoint with mixed layouts, or a layer without
+/// a whole bank, is refused by name.
+#[test]
+fn granitemoe_bank_layouts_it_cannot_read_are_refused() {
+    let n_layers = parse(GRANITE).n_layers;
+    let fused = granite_bank_names(0..n_layers, &GRANITE_FUSED);
+    let original = granite_from_dir(GRANITE, &fused).expect("the original release parses");
+    assert_eq!(weight_specs(&original), weight_specs(&parse(GRANITE)));
+    let error = granite_from_dir(&quantized_granite(), &fused).expect_err("quantized fused");
+    for needle in [
+        "input_linear",
+        "stacked switch_mlp expert bank was not found",
+    ] {
+        assert!(error.contains(needle), "{needle:?} in {error}");
+    }
+
+    let mut mixed = granite_bank_names(0..1, &GRANITE_SWITCH);
+    mixed.extend(granite_bank_names(1..n_layers, &GRANITE_FUSED));
+    let error = granite_from_dir(GRANITE, &mixed).expect_err("mixed layouts");
+    assert!(error.contains("mix the fused input_linear"), "{error}");
+
+    let partial = granite_bank_names(0..n_layers, &GRANITE_SWITCH[..3]);
+    let error = granite_from_dir(GRANITE, &partial).expect_err("no down_proj");
+    assert!(error.contains("layer 0 ships neither"), "{error}");
+    let partial = granite_bank_names(0..n_layers, &GRANITE_FUSED[..2]);
+    let error = granite_from_dir(GRANITE, &partial).expect_err("no output_linear");
+    assert!(error.contains("output_linear"), "{error}");
+}
+
+/// The default 4-bit `mlx_lm.convert` export keeps `down_proj` at 8 bits. Its
+/// packed tensors are resolved through the adopted names, so a missing
+/// companion of the stacked bank is refused while the config is read.
+#[test]
+fn granitemoe_checks_the_packed_tensors_of_a_mixed_width_export() {
+    let mut v: serde_json::Value = serde_json::from_str(GRANITE).unwrap();
+    v["intermediate_size"] = serde_json::json!(8);
+    v["quantization"] = serde_json::json!({"bits": 4, "group_size": 8});
+    let mut tensors = Vec::new();
+    for li in 0..2 {
+        let bank = format!("model.layers.{li}.block_sparse_moe.switch_mlp");
+        v["quantization"][format!("{bank}.down_proj")] =
+            serde_json::json!({"bits": 8, "group_size": 8});
+        // [E, out, in * bits / 32] with E = 4 and out = in = 8.
+        for (proj, words) in [("gate_proj", 1), ("up_proj", 1), ("down_proj", 2)] {
+            tensors.push((format!("{bank}.{proj}.weight"), "U32", vec![4, 8, words]));
+            tensors.push((format!("{bank}.{proj}.scales"), "BF16", vec![4, 8, 1]));
+            tensors.push((format!("{bank}.{proj}.biases"), "BF16", vec![4, 8, 1]));
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.json"), v.to_string()).unwrap();
+    write_tensors(dir.path(), &tensors);
+    let c = Config::from_json(dir.path()).expect("a mixed-width export parses");
+    assert_eq!(c.moe.unwrap().names.bank, ExpertBank::Stacked("switch_mlp"));
+
+    let missing = "model.layers.1.block_sparse_moe.switch_mlp.down_proj.scales";
+    tensors.retain(|(name, _, _)| name != missing);
+    write_tensors(dir.path(), &tensors);
+    let error = Config::from_json(dir.path()).expect_err("missing scales");
+    assert!(error.contains(missing), "{error}");
+}
+
+/// The recurrent-state query reads config text alone, and answers for a
+/// quantized GraniteMoE config although the bank layout is unknown there.
+#[test]
+fn recurrent_state_query_answers_for_a_quantized_granitemoe_config() {
+    assert_eq!(
+        crate::config_json_has_recurrent_state(&quantized_granite()),
+        Ok(false)
+    );
 }
 
 /// The checkpoint decides whether ERNIE routes on the corrected scores: a

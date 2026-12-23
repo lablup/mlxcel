@@ -771,6 +771,10 @@ HTTP side; the router then unloads its child models within its own fixed
 150-second lifecycle bound. A remote pipeline stage stops on either signal as
 well.
 
+A disaggregated prefill or decode node (`--node-role`) also drains the work it
+does for other nodes: see
+[stopping a role node](distributed.md#stopping-a-role-node).
+
 ## Deliberate non-goals
 
 mlxcel does not ship llama-server's embedded Web UI and does not run
