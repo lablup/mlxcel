@@ -74,7 +74,7 @@
 //! replies stayed identical to plain decoding. This is the same jitter class as
 //! the draft-model path; nothing here gates on it the way the MTP exactness
 //! probe does. On CUDA, `MLXCEL_SDPA_DETERMINISTIC=1` removes the difference
-//! for quantized dense decoders
+//! for quantized projections and causal attention inside the window
 //! ([`crate::row_invariant::DecodeRowsScope`], #4324).
 //!
 //! ## Cache contract

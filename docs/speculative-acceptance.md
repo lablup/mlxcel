@@ -104,7 +104,7 @@ acceptance-optimal rule: see the next section.
 |------|--------------------|-------------------|
 | `PromptLookupDrafter` on the engine's token-only loop (`mlxcel generate --prompt-lookup`) | greedy argmax (lossless) | **sampler-match** (lossless, and acceptance-optimal here) |
 | `PromptLookupDrafter` in the server scheduler (`--draft-kind prompt-lookup`, the same `Engine::verify_round`) | greedy argmax (lossless) | **sampler-match** (lossless, and acceptance-optimal here) |
-| `FullModelDrafter` on the engine's token-only loop (`mlxcel generate --draft-model <ordinary model>`, `mlxcel-server --draft-model <ordinary model>`, #2757) | greedy argmax, no probe gate, not byte-identical to plain decode (the same class and the same streams as prompt lookup: see [Offline routing](#offline-routing); the MLA families have an opt-in exact block, see [Token-only verify blocks, per family](#token-only-verify-blocks-per-family)) | **sampler-match** (lossless): the drafter proposes its own argmax, the target's draw decides |
+| `FullModelDrafter` on the engine's token-only loop (`mlxcel generate --draft-model <ordinary model>`, `mlxcel-server --draft-model <ordinary model>`, #2757) | greedy argmax, no probe gate, not byte-identical to plain decode (the same class and the same streams as prompt lookup: see [Offline routing](#offline-routing); the MLA families, and 4-bit dense decoders on CUDA, have an opt-in exact block, see [Token-only verify blocks, per family](#token-only-verify-blocks-per-family)) | **sampler-match** (lossless): the drafter proposes its own argmax, the target's draw decides |
 | Gemma 4 MTP round loop | argmax (lossless here) | argmax-against-argmax (**biased**) |
 | DFlash round loop (Qwen 3.5 DFlash drafter) | argmax (lossless here) | argmax-against-argmax (**biased**) |
 | DFlash round loop (LFM2 DSpark drafter) | argmax (lossless here, probe-gated) | declines to classic decode |
@@ -173,9 +173,9 @@ Gemma 4 assistant loader; `glm4_moe_lite` points at `mlxcel split-mtp`.
 Greedy exactness is the token-only loop's, which does not reach the bar the MTP
 and DFlash paths reach through their block-versus-chain probe: at temperature 0
 the stream is the target's own argmax at every position, but it is not guaranteed
-byte-identical to plain decode, and nothing gates on the difference. The
-exception is CUDA with `MLXCEL_SDPA_DETERMINISTIC=1`, where quantized dense
-decoders are byte-identical (#4324, see the table below). On the
+byte-identical to plain decode, and nothing gates on the difference. On CUDA,
+`MLXCEL_SDPA_DETERMINISTIC=1` makes the block byte-identical on the 4-bit dense
+decoders surveyed in #4324 (see the table below). On the
 M1 Ultra record for #2757, 32 of 36 real-pair runs matched plain decode. The other
 four come from the target alone: `--prompt-lookup`, which has no draft model and
 no draft caches, emits the same divergent streams on the same prompts, and a
@@ -199,9 +199,9 @@ Issue #3418 traced where a token-only verify block parts from single-token decod
 | Kimi Linear, Kimi K3, LongCat (both variants) | Not reached: the token-only round refuses these models (model-owned recurrent or n-gram state that a cache trim cannot roll back), so no verify block forms | Out of scope (#3421). Kimi Linear's KDA layers never see a token-only block, so their block-versus-chain behavior is not measured |
 | Arcee, K2 Horizon (Llama-class, bf16) | Layer 0 output (layer 1 in one Arcee cell): gemv against gemm in the shared dense projections, the compiled MLP and the block SDPA | The same switch (#3421): `Llama3Model` and `ArceeModel` enter the scope, the projections take the row-invariant kernel, the fused rope and MLP launchers give way to the composed graph inside it, and a verify block attends one row at a time. Equal on the wide kernel in all 9 cells |
 | OLMoE (4-bit) | Layer 0 output, on both quantized kernels: the fused single-token MoE kernel against the block's `gather_qmm`, and the block SDPA | The same switch (#3421): a verify block routes and runs the experts one position at a time and attends one row at a time. Equal with `MLXCEL_QMV_WIDE=0` in all 9 cells |
-| ERNIE 4.5 dense, Qwen3 dense, Llama 3.2 (4-bit), **CUDA only** | None at 2 and 3 rows. From 4 rows layer 0 attention: `sdpa_vector` takes fewer than 4 query rows. From 8 rows the layer 0 projections: `qmv` gives way to `qmm_sm80` | `MLXCEL_SDPA_DETERMINISTIC=1` makes the block byte-identical (#4324): `Engine::verify` splits quantized projections into chunks of at most 7 rows and unwindowed causal attention into single rows, in the shared layers. Equal at widths 2, 3, 4, 7, 8, 9 and 16. Off by default, where near-tie tokens can flip. Unquantized products and MoE layers are not covered |
+| 4-bit dense ERNIE 4.5, Qwen3, Qwen3-VL, Llama 3.2, SmolLM3, Phi-3.5, Gemma 2, MiniCPM3, Ministral 3, **on CUDA** | From 4 rows layer 0 attention: `sdpa_vector` takes fewer than 4 query rows. From 8 rows the layer 0 projections: `qmv` gives way to `qmm_sm80`. Gemma 2 and MiniCPM3 build their own causal mask and differ from 2 rows | `MLXCEL_SDPA_DETERMINISTIC=1` makes the block byte-identical (#4324): `Engine::verify` splits quantized projections into chunks of at most 7 rows and causal attention inside the window into single rows, in the shared layers. Equal at widths 2, 3, 4, 7, 8, 9 and 16. Off by default, where near-tie tokens can flip. Unquantized products and MoE layers are not covered |
 
-The other rows were measured on Metal. The CUDA row is recorded in [verify-block-rows-gb10-2026-12-24.md](benchmark_results/verify-block-rows-gb10-2026-12-24.md): with the switch on, `ernie-4.5-0.3b-4bit` drafting for itself gives the plain greedy text on both prompts of #4324, at 3.3% less drafter throughput (medians of 12 runs, overlapping ranges).
+The CUDA row comes from [verify-block-rows-gb10-2026-12-24.md](benchmark_results/verify-block-rows-gb10-2026-12-24.md). With the switch on, `ernie-4.5-0.3b-4bit` drafting for itself gives the plain greedy text on both prompts of #4324.
 
 With `MLXCEL_MLA_ROW_INVARIANT=1` and the narrow kernel, `--prompt-lookup` text equalled plain decode on six of six checkpoint and prompt pairs on an M3 Ultra (gigachat3 8-bit, Kimi-VL, moonlight; a copy prompt and a 2.5K-token prompt each); with it off, two of the six diverged. On the bf16 checkpoint both settings matched plain decode on both prompts.
 

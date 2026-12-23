@@ -252,6 +252,10 @@ fn ernie_drafting_for_itself_gives_the_plain_greedy_text() {
         let drafted = DirectEngine::with_default_chunk(&model)
             .generate_with_drafter(&request, &mut drafter, 8, |_| true)
             .expect("drafted decode");
+        assert!(
+            drafted.rounds.drafted_rounds > 0,
+            "{text:?}: no verify round"
+        );
         assert_eq!(
             drafted.run.tokens, plain,
             "{text:?}: drafted greedy tokens differ from plain decode (issue #4324)"

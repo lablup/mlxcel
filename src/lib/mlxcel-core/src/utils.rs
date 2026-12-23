@@ -396,7 +396,9 @@ impl PrefillAttention {
 /// forward without a mask through [`crate::causal_attention`] (or, for
 /// layers with sinks, `attention.sinks`, through
 /// [`crate::causal_prefill_attention`] with them, #3098); else
-/// [`create_causal_mask`]`(seq_len, offset)`.
+/// [`create_causal_mask`]`(seq_len, offset)`. Also `None` inside a
+/// [`crate::row_invariant::DecodeRowsScope`] for layers without sinks, so
+/// [`crate::causal_attention`] can run each row as its decode step (#4324).
 ///
 /// Where MLX would fall back for causal mode too (pre-M5 Metal at head_dim
 /// 256 over `q_len != k_len`, every prefill piece after the first), the array
@@ -429,6 +431,9 @@ pub fn prefill_causal_mask(
     if seq_len <= 1 {
         return None;
     }
+    if !attention.sinks && crate::row_invariant::decode_rows() {
+        return None;
+    }
     let causal = prefill_uses_causal_mode(seq_len, batch, false) && {
         let shape = attention.shape(batch, seq_len, offset + seq_len, activation_dtype);
         crate::prefill_sdpa::maskless_route_is_fused(&shape, 0, attention.sinks)
@@ -450,7 +455,8 @@ pub fn prefill_causal_mask(
 /// forward and passes it down runs the identical masked SDPA (the
 /// `materializing_sdpa_query_chunk` gate slices it per query chunk) while
 /// holding one mask instead of one per layer in flight. `offset` is the
-/// number of keys the cache holds ahead of the new rows.
+/// number of keys the cache holds ahead of the new rows. `None` inside a
+/// [`crate::row_invariant::DecodeRowsScope`], as for [`prefill_causal_mask`].
 ///
 /// Used by: Gemma 2.
 pub fn softcap_prefill_causal_mask(
@@ -458,7 +464,8 @@ pub fn softcap_prefill_causal_mask(
     offset: i32,
     softcap: f32,
 ) -> Option<UniquePtr<MlxArray>> {
-    (seq_len > 1 && softcap > 0.0).then(|| create_causal_mask(seq_len, offset))
+    (seq_len > 1 && softcap > 0.0 && !crate::row_invariant::decode_rows())
+        .then(|| create_causal_mask(seq_len, offset))
 }
 
 /// Which keys a sliding-window layer's cache returns for a multi-token
@@ -495,7 +502,9 @@ pub enum SlidingPrefillKeys {
 /// [`crate::causal_prefill_attention`] with its sinks (#3098), which MLX
 /// then fuses with sinks the same way. Where MLX would take its graph
 /// fallback, the one shared array stays, as it does for padded, batched and
-/// speculative forwards. A non-positive `window` means no window.
+/// speculative forwards. A non-positive `window` means no window. Inside a
+/// [`crate::row_invariant::DecodeRowsScope`], layers without sinks also get
+/// `None` while every key is inside the window (#4324).
 ///
 /// Used by: Cohere2, Cohere2MoE, CohereCompass, Olmo3, Ministral3, Exaone4,
 /// ExaoneMoe, Mellum, Step3P5, AFMoE, Gemma3n; GptOss, MiMoV2 and an all-local
@@ -522,6 +531,9 @@ pub fn prefill_sliding_window_mask(
             crate::window_sdpa::rotating_prefill_key_len(seq_len, prior, window)
         }
     };
+    if !attention.sinks && k_len <= window && crate::row_invariant::decode_rows() {
+        return None;
+    }
     let maskless = prefill_uses_causal_mode(seq_len, batch, false) && {
         let shape = attention.shape(batch, seq_len, k_len, activation_dtype);
         crate::prefill_sdpa::maskless_route_is_fused(&shape, window, attention.sinks)

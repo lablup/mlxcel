@@ -16,7 +16,12 @@ NVIDIA GB10 (sm_121), driver 580.196.07, CUDA 13.0, `--features cuda`, on main a
 | 4, 7 | differs from row 0 | layer 0 attention (`sdpa`) | equal |
 | 8, 9, 16 | differs from row 0 | layer 0 `q_proj`, the first quantized product | equal |
 
-`ernie-4.5-0.3b-pt-4bit`, `qwen3-0.6b-4bit` and `llama-3.2-1b-4bit` part at the same widths, and are equal at all of them after the change. Qwen3 names the same two ops; Llama records only whole layers, so it shows layer 0.
+Nine more 4-bit dense checkpoints, same widths and prompt lengths:
+
+| Checkpoint | Before: equal at widths | After: equal at widths |
+|---|---|---|
+| `ernie-4.5-0.3b-pt-4bit`, `qwen3-0.6b-4bit`, `llama-3.2-1b-4bit`, `smollm3-3b-4bit`, `phi-3.5-mini-instruct-4bit`, `qwen3-vl-4b-instruct-4bit`, `ministral-3-3b-instruct-2512-4bit` | 2, 3 | all |
+| `gemma-2-2b-it-4bit`, `minicpm3-4b-4bit` | none | all |
 
 - **4 rows, attention:** `sdpa_vector` takes fewer than 4 query rows. A wider block over a longer cache runs MLX's unfused fallback.
 - **8 rows, quantized products:** `QuantizedMatmul` runs `qmv` below 8 rows and `qmm_sm80` from there.
@@ -24,7 +29,13 @@ NVIDIA GB10 (sm_121), driver 580.196.07, CUDA 13.0, `--features cuda`, on main a
 
 ## The change
 
-With `MLXCEL_SDPA_DETERMINISTIC=1`, `Engine::verify` opens a `mlxcel_core::row_invariant::DecodeRowsScope`. Inside it the shared layers split quantized projections (a quantized tied head included) into chunks of at most 7 rows, which stay on `qmv`, and run unwindowed causal attention one row at a time over the keys that row's decode step reads. No model code takes part. Plain decode never enters the scope, and without the switch nothing changes.
+With `MLXCEL_SDPA_DETERMINISTIC=1`, `Engine::verify` opens a `mlxcel_core::row_invariant::DecodeRowsScope`. Inside it:
+
+- Quantized projections run in chunks of at most 7 rows, which stay on `qmv`. That includes a quantized tied head, the fused SwiGLU MLP, the fused GELU MLPs of Gemma and Gemma 2, and the fused QKV launchers of Gemma 2 and Phi-3.
+- Causal attention whose keys are all inside the window runs one row at a time, over the keys that row's decode step reads.
+- The shared mask builders return no mask, so a family that builds its causal mask once per forward (Gemma 2, MiniCPM3) reaches that attention too.
+
+Plain decode never enters the scope, and without the switch nothing changes.
 
 Text at `-n 64 --temp 0`, `--draft-block-size 8`, the model drafting for itself:
 
@@ -34,28 +45,28 @@ Text at `-n 64 --temp 0`, `--draft-block-size 8`, the model drafting for itself:
 | "Write a short story about a cat." | on | no | yes |
 | both | off | no | no, output unchanged |
 
-Plain text is the same before and after in all four cells. Through `mlxcel-server` with the switch on, three chat replies of up to 200 tokens were also the same with and without the drafter.
+Plain text is the same before and after in all four cells. Through `mlxcel-server` with the switch on and the same model, three chat replies of up to 200 tokens were also the same with and without the drafter. The server was not checked with a model that uses pool-backed paged attention.
 
 ## Cost
 
-`mlxcel generate -n 512 --temp 0` with the switch on, 12 runs per binary in the order before, after, after, before, in one lock session. Other builds were running on the host (load average 6.2 to 7.4).
+`mlxcel generate -n 512 --temp 0` with the switch on, 12 runs per binary in the order before, after, after, before, in one lock session. Other builds were running on the host (load average 7.4 to 12.8), and the first round, at the highest load, holds the slowest runs.
 
 | Route | Before, median (range) tok/s | After, median (range) tok/s |
 |---|---|---|
-| Full-model drafter, block 8 | 309.6 (300.5 to 319.7) | 299.5 (290.4 to 314.6) |
-| Prompt lookup | 558.1 (541.0 to 575.3) | 579.3 (546.5 to 598.7) |
-| Plain decode | 571.7 (543.5 to 584.5) | 569.0 (552.9 to 583.6) |
+| Full-model drafter, block 8 | 309.5 (207.7 to 328.8) | 302.8 (206.2 to 320.3) |
+| Prompt lookup | 551.3 (339.4 to 572.4) | 573.7 (350.0 to 593.8) |
+| Plain decode | 567.1 (328.7 to 583.7) | 571.6 (302.9 to 580.4) |
 
-The drafter's median is 3.3% lower and the ranges overlap. The two binaries generate different text on the drafted routes, with acceptance 0.885 before and 0.909 after for the drafter, so the prompt-lookup gain is not a kernel speedup. A model drafting for itself is slower than plain decode in either case; the pair is a test of exactness, not a useful setup.
+The drafter's median is 2.2% lower, well inside the spread. The binaries generate different text on the drafted routes, with acceptance 0.885 before and 0.909 after for the drafter, so part of the cost per round is hidden by better acceptance, and the prompt-lookup gain is not a kernel speedup. A model drafting for itself is slower than plain decode in either case; the pair tests exactness and is not a useful setup. Long contexts were not timed.
 
 ## Not covered
 
-The switch does not make these blocks exact. They differed at every width measured (2, 4, 8 and 9) after the change:
+These still differ at every width with the switch on:
 
-- **Unquantized products.** One row runs gemv and several run gemm. `llama-3.2-1b-instruct-bf16` parts in layer 0. `qwen3-8b-nvfp4` is equal through its last layer at every width and differs only in the logits, which come from its unquantized head.
-- **Mixture-of-experts layers.** `ernie-4.5-21b-a3b-pt-4bit` differs. Its MoE model has no capture points, so the op was not located.
+- **Unquantized products.** One row runs gemv and several run gemm. `llama-3.2-1b-instruct-bf16` parts in layer 0. In `gemma-2b-4bit` and `qwen3-8b-nvfp4` every captured layer stage is equal and only the logits differ, which come from an unquantized head (the Gemma capture points were temporary and are not in the tree). Unfused LoRA adapters add unquantized products too.
+- **Mixture-of-experts layers.** `ernie-4.5-21b-a3b-pt-4bit` differs. Its model has no capture points, so the op was not located.
 
-Attention with an explicit mask or past a sliding window, and quantized KV cache modes, keep their block kernels and were not surveyed.
+Attention past a sliding window or with sinks, and quantized KV cache modes, keep their block kernels and were not surveyed. The token-only round refuses families that own their caches, such as Gemma 3 and Granite 4 hybrid.
 
 ## Reproduce
 

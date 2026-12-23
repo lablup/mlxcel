@@ -417,7 +417,7 @@ fn attention_rows_gives_each_row_the_keys_of_its_decode_step() {
     };
     assert!(attention_rows(&q, &k, &v, one_row).is_none(), "no scope");
 
-    let _scope = DecodeRowsScope::open();
+    let scope = DecodeRowsScope::open();
     let seen = std::cell::RefCell::new(Vec::new());
     let block = attention_rows(&q, &k, &v, |q, k, v| {
         let shapes = (crate::array_shape(q), crate::array_shape(v));
@@ -432,7 +432,7 @@ fn attention_rows_gives_each_row_the_keys_of_its_decode_step() {
     // attention's.
     let entry = crate::causal_attention(&q, &k, &v, 0.35, 0.0, 0);
     assert_eq!(bytes(&entry), bytes(&block));
-    drop(_scope);
+    drop(scope);
     let whole = array_to_vec_f32(&crate::causal_attention(&q, &k, &v, 0.35, 0.0, 0));
     for (got, want) in array_to_vec_f32(&block).iter().zip(&whole) {
         assert!((got - want).abs() < 1e-4, "{got} vs {want}");
@@ -453,5 +453,92 @@ fn the_decode_rows_switch_reads_the_variable_as_mlx_does() {
         Some("x1"),
     ] {
         assert!(!deterministic_from(off), "{off:?}");
+    }
+}
+
+/// Only a multi-row block of one sequence may open the scope, and only with
+/// the switch on, which this binary's environment decides.
+#[test]
+fn the_decode_rows_scope_opens_for_verify_blocks_only() {
+    let tokens = |b: i32, l: i32| crate::from_slice_i32(&vec![1; (b * l) as usize], &[b, l]);
+    for (b, l) in [(1, 1), (2, 4)] {
+        assert!(
+            DecodeRowsScope::enter(&tokens(b, l)).is_none(),
+            "[{b}, {l}]"
+        );
+        assert!(!decode_rows());
+    }
+    let scope = DecodeRowsScope::enter(&tokens(1, 4));
+    assert_eq!(scope.is_some(), decode_rows_available());
+    assert_eq!(decode_rows(), decode_rows_available());
+    drop(scope);
+    assert!(!decode_rows());
+}
+
+/// Families that build the causal mask once per forward leave it out inside
+/// the scope, so their attention reaches `attention_rows`. A band over an
+/// outgrown window and a layer with sinks keep theirs.
+#[test]
+fn the_mask_builders_leave_a_plain_causal_mask_out_inside_the_scope() {
+    use crate::utils::{
+        PrefillAttention, SlidingPrefillKeys, prefill_causal_mask, prefill_sliding_window_mask,
+        softcap_prefill_causal_mask,
+    };
+    let _verify = crate::cache::DecodeLookaheadAppendScope::enter();
+    let plain = PrefillAttention::new(4, 4, 16);
+    let causal = |a| prefill_causal_mask(5, 20, 1, a, FLOAT32).is_some();
+    let sliding = |window| {
+        prefill_sliding_window_mask(5, 20, window, 1, plain, FLOAT32, SlidingPrefillKeys::Dense)
+            .is_some()
+    };
+    let softcap = || softcap_prefill_causal_mask(5, 20, 50.0).is_some();
+    assert!(causal(plain) && sliding(25) && softcap(), "no scope");
+
+    let _scope = DecodeRowsScope::open();
+    assert!(!causal(plain) && !sliding(25) && !softcap());
+    assert!(causal(plain.with_sinks()) && sliding(24));
+}
+
+/// The fused SwiGLU MLP splits as its projections do.
+#[test]
+fn the_fused_swiglu_mlp_splits_inside_the_scope() {
+    let (gate, up, down) = (
+        quantized_layer(128, 64, 64, FLOAT32),
+        quantized_layer(128, 64, 64, FLOAT32),
+        quantized_layer(64, 128, 64, FLOAT32),
+    );
+    let x = crate::reshape(&array(9, 64, 21, FLOAT32), &[1, 9, 64]);
+    let mlp = |x: &MlxArray| {
+        crate::layers::compiled_swiglu_mlp(x, &gate, &up, &down).expect("one layout")
+    };
+    let (head, tail) = (
+        mlp(&crate::utils::slice_axis(&x, 1, 0, 7)),
+        mlp(&crate::utils::slice_axis(&x, 1, 7, 9)),
+    );
+    let chunks = crate::concatenate_many(&[&*head, &*tail], 1);
+    let _scope = DecodeRowsScope::open();
+    assert_eq!(bytes(&mlp(&x)), bytes(&chunks));
+}
+
+/// A fused QKV launcher runs per chunk, each rotated from its own position.
+#[test]
+fn quantized_qkv_rows_moves_the_position_with_each_chunk() {
+    let x = crate::reshape(&array(9, 8, 22, FLOAT32), &[1, 9, 8]);
+    let starts = std::cell::RefCell::new(Vec::new());
+    let launch = |x: &MlxArray, start: i32| {
+        let rows = crate::array_shape(x)[1];
+        starts.borrow_mut().push((start, rows));
+        let heads = crate::reshape(x, &[1, 1, rows, 8]);
+        (crate::copy(&heads), crate::copy(&heads), heads)
+    };
+    quantized_qkv_rows(&x, launch);
+    assert_eq!(starts.take(), [(0, 9)], "no scope: one launch");
+
+    let _scope = DecodeRowsScope::open();
+    let (q, k, v) = quantized_qkv_rows(&x, launch);
+    assert_eq!(starts.take(), [(0, 7), (7, 2)]);
+    for part in [&q, &k, &v] {
+        assert_eq!(crate::array_shape(part), [1, 1, 9, 8]);
+        assert_eq!(bytes(part), bytes(&x));
     }
 }

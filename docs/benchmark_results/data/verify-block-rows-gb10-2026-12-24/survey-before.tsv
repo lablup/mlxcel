@@ -338,3 +338,658 @@ DIAG	llama-3.2-1b-4bit	engine	16	1020	first divergence: layer 0 (llama3) layer o
 SURVEY	llama-3.2-1b-4bit	engine	16	2100	wide	verify block position 0 differs from the single-token chain in 103926 of 256512 logit bytes
 SURVEY	llama-3.2-1b-4bit	engine	16	2100	narrow	verify block position 0 differs from the single-token chain in 103926 of 256512 logit bytes
 DIAG	llama-3.2-1b-4bit	engine	16	2100	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	gemma-2-2b-it-4bit	engine	2	8	wide	verify block position 0 differs from the single-token chain in 220379 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	2	8	narrow	verify block position 0 differs from the single-token chain in 220379 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	2	8	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	2	250	wide	verify block position 0 differs from the single-token chain in 217774 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	2	250	narrow	verify block position 0 differs from the single-token chain in 217774 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	2	250	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	2	600	wide	verify block position 0 differs from the single-token chain in 240849 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	2	600	narrow	verify block position 0 differs from the single-token chain in 240849 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	2	600	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	2	1020	wide	verify block position 0 differs from the single-token chain in 214129 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	2	1020	narrow	verify block position 0 differs from the single-token chain in 214129 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	2	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	2	2100	wide	verify block position 0 differs from the single-token chain in 236690 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	2	2100	narrow	verify block position 0 differs from the single-token chain in 236690 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	2	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	3	8	wide	verify block position 0 differs from the single-token chain in 220379 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	3	8	narrow	verify block position 0 differs from the single-token chain in 220379 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	3	8	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	3	250	wide	verify block position 0 differs from the single-token chain in 230461 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	3	250	narrow	verify block position 0 differs from the single-token chain in 230461 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	3	250	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	3	600	wide	verify block position 0 differs from the single-token chain in 230348 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	3	600	narrow	verify block position 0 differs from the single-token chain in 230348 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	3	600	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	3	1020	wide	verify block position 0 differs from the single-token chain in 213343 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	3	1020	narrow	verify block position 0 differs from the single-token chain in 213343 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	3	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	3	2100	wide	verify block position 0 differs from the single-token chain in 236291 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	3	2100	narrow	verify block position 0 differs from the single-token chain in 236291 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	3	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	4	8	wide	verify block position 0 differs from the single-token chain in 220379 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	4	8	narrow	verify block position 0 differs from the single-token chain in 220379 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	4	8	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	4	250	wide	verify block position 0 differs from the single-token chain in 230461 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	4	250	narrow	verify block position 0 differs from the single-token chain in 230461 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	4	250	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	4	600	wide	verify block position 0 differs from the single-token chain in 230348 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	4	600	narrow	verify block position 0 differs from the single-token chain in 230348 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	4	600	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	4	1020	wide	verify block position 0 differs from the single-token chain in 213343 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	4	1020	narrow	verify block position 0 differs from the single-token chain in 213343 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	4	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	4	2100	wide	verify block position 0 differs from the single-token chain in 219359 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	4	2100	narrow	verify block position 0 differs from the single-token chain in 219359 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	4	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	7	8	wide	verify block position 0 differs from the single-token chain in 227543 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	7	8	narrow	verify block position 0 differs from the single-token chain in 227543 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	7	8	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	7	250	wide	verify block position 0 differs from the single-token chain in 223272 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	7	250	narrow	verify block position 0 differs from the single-token chain in 223272 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	7	250	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	7	600	wide	verify block position 0 differs from the single-token chain in 228399 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	7	600	narrow	verify block position 0 differs from the single-token chain in 228399 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	7	600	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	7	1020	wide	verify block position 0 differs from the single-token chain in 221788 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	7	1020	narrow	verify block position 0 differs from the single-token chain in 221788 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	7	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	7	2100	wide	verify block position 0 differs from the single-token chain in 228346 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	7	2100	narrow	verify block position 0 differs from the single-token chain in 228346 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	7	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	8	8	wide	verify block position 0 differs from the single-token chain in 230147 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	8	8	narrow	verify block position 0 differs from the single-token chain in 230147 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	8	8	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	8	250	wide	verify block position 0 differs from the single-token chain in 232264 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	8	250	narrow	verify block position 0 differs from the single-token chain in 232264 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	8	250	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	8	600	wide	verify block position 0 differs from the single-token chain in 226444 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	8	600	narrow	verify block position 0 differs from the single-token chain in 226444 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	8	600	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	8	1020	wide	verify block position 0 differs from the single-token chain in 231533 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	8	1020	narrow	verify block position 0 differs from the single-token chain in 231533 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	8	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	8	2100	wide	verify block position 0 differs from the single-token chain in 227033 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	8	2100	narrow	verify block position 0 differs from the single-token chain in 227033 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	8	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	9	8	wide	verify block position 0 differs from the single-token chain in 238202 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	9	8	narrow	verify block position 0 differs from the single-token chain in 238202 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	9	8	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	9	250	wide	verify block position 0 differs from the single-token chain in 232264 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	9	250	narrow	verify block position 0 differs from the single-token chain in 232264 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	9	250	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	9	600	wide	verify block position 0 differs from the single-token chain in 221444 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	9	600	narrow	verify block position 0 differs from the single-token chain in 221444 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	9	600	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	9	1020	wide	verify block position 0 differs from the single-token chain in 240758 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	9	1020	narrow	verify block position 0 differs from the single-token chain in 240758 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	9	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	9	2100	wide	verify block position 0 differs from the single-token chain in 234544 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	9	2100	narrow	verify block position 0 differs from the single-token chain in 234544 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	9	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	16	8	wide	verify block position 0 differs from the single-token chain in 233552 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	16	8	narrow	verify block position 0 differs from the single-token chain in 233552 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	16	8	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	16	250	wide	verify block position 0 differs from the single-token chain in 228802 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	16	250	narrow	verify block position 0 differs from the single-token chain in 228802 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	16	250	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	16	600	wide	verify block position 0 differs from the single-token chain in 217109 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	16	600	narrow	verify block position 0 differs from the single-token chain in 217109 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	16	600	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	16	1020	wide	verify block position 0 differs from the single-token chain in 244074 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	16	1020	narrow	verify block position 0 differs from the single-token chain in 244074 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	16	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2-2b-it-4bit	engine	16	2100	wide	verify block position 0 differs from the single-token chain in 230106 of 512000 logit bytes
+SURVEY	gemma-2-2b-it-4bit	engine	16	2100	narrow	verify block position 0 differs from the single-token chain in 230106 of 512000 logit bytes
+DIAG	gemma-2-2b-it-4bit	engine	16	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	2	8	wide	verify block position 0 differs from the single-token chain in 153987 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	2	8	narrow	verify block position 0 differs from the single-token chain in 153987 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	2	8	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	2	250	wide	verify block position 0 differs from the single-token chain in 132023 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	2	250	narrow	verify block position 0 differs from the single-token chain in 132023 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	2	250	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	2	600	wide	verify block position 0 differs from the single-token chain in 163573 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	2	600	narrow	verify block position 0 differs from the single-token chain in 163573 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	2	600	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	2	1020	wide	verify block position 0 differs from the single-token chain in 105926 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	2	1020	narrow	verify block position 0 differs from the single-token chain in 105926 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	2	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	2	2100	wide	verify block position 0 differs from the single-token chain in 201574 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	2	2100	narrow	verify block position 0 differs from the single-token chain in 201574 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	2	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	3	8	wide	verify block position 0 differs from the single-token chain in 153987 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	3	8	narrow	verify block position 0 differs from the single-token chain in 153987 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	3	8	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	3	250	wide	verify block position 0 differs from the single-token chain in 132023 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	3	250	narrow	verify block position 0 differs from the single-token chain in 132023 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	3	250	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	3	600	wide	verify block position 0 differs from the single-token chain in 163573 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	3	600	narrow	verify block position 0 differs from the single-token chain in 163573 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	3	600	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	3	1020	wide	verify block position 0 differs from the single-token chain in 105926 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	3	1020	narrow	verify block position 0 differs from the single-token chain in 105926 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	3	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	3	2100	wide	verify block position 0 differs from the single-token chain in 201574 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	3	2100	narrow	verify block position 0 differs from the single-token chain in 201574 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	3	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	4	8	wide	verify block position 0 differs from the single-token chain in 176477 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	4	8	narrow	verify block position 0 differs from the single-token chain in 176477 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	4	8	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	4	250	wide	verify block position 0 differs from the single-token chain in 123547 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	4	250	narrow	verify block position 0 differs from the single-token chain in 123547 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	4	250	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	4	600	wide	verify block position 0 differs from the single-token chain in 114521 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	4	600	narrow	verify block position 0 differs from the single-token chain in 114521 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	4	600	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	4	1020	wide	verify block position 0 differs from the single-token chain in 120648 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	4	1020	narrow	verify block position 0 differs from the single-token chain in 120648 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	4	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	4	2100	wide	verify block position 0 differs from the single-token chain in 158657 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	4	2100	narrow	verify block position 0 differs from the single-token chain in 158657 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	4	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	7	8	wide	verify block position 0 differs from the single-token chain in 176477 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	7	8	narrow	verify block position 0 differs from the single-token chain in 176477 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	7	8	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	7	250	wide	verify block position 0 differs from the single-token chain in 153873 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	7	250	narrow	verify block position 0 differs from the single-token chain in 153873 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	7	250	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	7	600	wide	verify block position 0 differs from the single-token chain in 114521 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	7	600	narrow	verify block position 0 differs from the single-token chain in 114521 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	7	600	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	7	1020	wide	verify block position 0 differs from the single-token chain in 230705 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	7	1020	narrow	verify block position 0 differs from the single-token chain in 230705 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	7	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	7	2100	wide	verify block position 0 differs from the single-token chain in 122532 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	7	2100	narrow	verify block position 0 differs from the single-token chain in 122532 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	7	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	8	8	wide	verify block position 0 differs from the single-token chain in 191383 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	8	8	narrow	verify block position 0 differs from the single-token chain in 191383 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	8	8	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	8	250	wide	verify block position 0 differs from the single-token chain in 144280 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	8	250	narrow	verify block position 0 differs from the single-token chain in 144280 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	8	250	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	8	600	wide	verify block position 0 differs from the single-token chain in 183344 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	8	600	narrow	verify block position 0 differs from the single-token chain in 183344 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	8	600	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	8	1020	wide	verify block position 0 differs from the single-token chain in 239706 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	8	1020	narrow	verify block position 0 differs from the single-token chain in 239706 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	8	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	8	2100	wide	verify block position 0 differs from the single-token chain in 162325 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	8	2100	narrow	verify block position 0 differs from the single-token chain in 162325 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	8	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	9	8	wide	verify block position 0 differs from the single-token chain in 191416 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	9	8	narrow	verify block position 0 differs from the single-token chain in 191416 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	9	8	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	9	250	wide	verify block position 0 differs from the single-token chain in 144303 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	9	250	narrow	verify block position 0 differs from the single-token chain in 144303 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	9	250	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	9	600	wide	verify block position 0 differs from the single-token chain in 215339 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	9	600	narrow	verify block position 0 differs from the single-token chain in 215339 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	9	600	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	9	1020	wide	verify block position 0 differs from the single-token chain in 208199 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	9	1020	narrow	verify block position 0 differs from the single-token chain in 208199 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	9	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	9	2100	wide	verify block position 0 differs from the single-token chain in 195957 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	9	2100	narrow	verify block position 0 differs from the single-token chain in 195957 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	9	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	16	8	wide	verify block position 0 differs from the single-token chain in 191416 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	16	8	narrow	verify block position 0 differs from the single-token chain in 191416 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	16	8	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	16	250	wide	verify block position 0 differs from the single-token chain in 144303 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	16	250	narrow	verify block position 0 differs from the single-token chain in 144303 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	16	250	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	16	600	wide	verify block position 0 differs from the single-token chain in 130682 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	16	600	narrow	verify block position 0 differs from the single-token chain in 130682 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	16	600	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	16	1020	wide	verify block position 0 differs from the single-token chain in 175941 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	16	1020	narrow	verify block position 0 differs from the single-token chain in 175941 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	16	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	gemma-2b-4bit	engine	16	2100	wide	verify block position 0 differs from the single-token chain in 168116 of 512000 logit bytes
+SURVEY	gemma-2b-4bit	engine	16	2100	narrow	verify block position 0 differs from the single-token chain in 168116 of 512000 logit bytes
+DIAG	gemma-2b-4bit	engine	16	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	2	8	wide	verify block position 0 differs from the single-token chain in 65113 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	2	8	narrow	verify block position 0 differs from the single-token chain in 65113 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	2	8	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	2	250	wide	verify block position 0 differs from the single-token chain in 73038 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	2	250	narrow	verify block position 0 differs from the single-token chain in 73038 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	2	250	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	2	600	wide	verify block position 0 differs from the single-token chain in 47950 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	2	600	narrow	verify block position 0 differs from the single-token chain in 47950 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	2	600	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	2	1020	wide	verify block position 0 differs from the single-token chain in 65599 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	2	1020	narrow	verify block position 0 differs from the single-token chain in 65599 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	2	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	2	2100	wide	verify block position 0 differs from the single-token chain in 57966 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	2	2100	narrow	verify block position 0 differs from the single-token chain in 57966 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	2	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	3	8	wide	verify block position 0 differs from the single-token chain in 65113 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	3	8	narrow	verify block position 0 differs from the single-token chain in 65113 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	3	8	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	3	250	wide	verify block position 0 differs from the single-token chain in 68910 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	3	250	narrow	verify block position 0 differs from the single-token chain in 68910 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	3	250	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	3	600	wide	verify block position 0 differs from the single-token chain in 48614 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	3	600	narrow	verify block position 0 differs from the single-token chain in 48614 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	3	600	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	3	1020	wide	verify block position 0 differs from the single-token chain in 49412 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	3	1020	narrow	verify block position 0 differs from the single-token chain in 49412 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	3	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	3	2100	wide	verify block position 0 differs from the single-token chain in 54978 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	3	2100	narrow	verify block position 0 differs from the single-token chain in 54978 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	3	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	4	8	wide	verify block position 0 differs from the single-token chain in 65113 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	4	8	narrow	verify block position 0 differs from the single-token chain in 65113 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	4	8	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	4	250	wide	verify block position 0 differs from the single-token chain in 70929 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	4	250	narrow	verify block position 0 differs from the single-token chain in 70929 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	4	250	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	4	600	wide	verify block position 0 differs from the single-token chain in 46294 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	4	600	narrow	verify block position 0 differs from the single-token chain in 46294 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	4	600	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	4	1020	wide	verify block position 0 differs from the single-token chain in 49311 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	4	1020	narrow	verify block position 0 differs from the single-token chain in 49311 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	4	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	4	2100	wide	verify block position 0 differs from the single-token chain in 58936 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	4	2100	narrow	verify block position 0 differs from the single-token chain in 58936 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	4	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	7	8	wide	verify block position 0 differs from the single-token chain in 65113 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	7	8	narrow	verify block position 0 differs from the single-token chain in 65113 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	7	8	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	7	250	wide	verify block position 0 differs from the single-token chain in 75028 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	7	250	narrow	verify block position 0 differs from the single-token chain in 75028 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	7	250	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	7	600	wide	verify block position 0 differs from the single-token chain in 54576 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	7	600	narrow	verify block position 0 differs from the single-token chain in 54576 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	7	600	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	7	1020	wide	verify block position 0 differs from the single-token chain in 59730 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	7	1020	narrow	verify block position 0 differs from the single-token chain in 59730 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	7	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	7	2100	wide	verify block position 0 differs from the single-token chain in 57514 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	7	2100	narrow	verify block position 0 differs from the single-token chain in 57514 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	7	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	8	8	wide	verify block position 0 differs from the single-token chain in 50591 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	8	8	narrow	verify block position 0 differs from the single-token chain in 50591 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	8	8	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	8	250	wide	verify block position 0 differs from the single-token chain in 73507 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	8	250	narrow	verify block position 0 differs from the single-token chain in 73507 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	8	250	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	8	600	wide	verify block position 0 differs from the single-token chain in 49186 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	8	600	narrow	verify block position 0 differs from the single-token chain in 49186 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	8	600	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	8	1020	wide	verify block position 0 differs from the single-token chain in 43257 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	8	1020	narrow	verify block position 0 differs from the single-token chain in 43257 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	8	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	8	2100	wide	verify block position 0 differs from the single-token chain in 58381 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	8	2100	narrow	verify block position 0 differs from the single-token chain in 58381 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	8	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	9	8	wide	verify block position 0 differs from the single-token chain in 50591 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	9	8	narrow	verify block position 0 differs from the single-token chain in 50591 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	9	8	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	9	250	wide	verify block position 0 differs from the single-token chain in 73187 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	9	250	narrow	verify block position 0 differs from the single-token chain in 73187 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	9	250	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	9	600	wide	verify block position 0 differs from the single-token chain in 42174 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	9	600	narrow	verify block position 0 differs from the single-token chain in 42174 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	9	600	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	9	1020	wide	verify block position 0 differs from the single-token chain in 53596 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	9	1020	narrow	verify block position 0 differs from the single-token chain in 53596 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	9	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	9	2100	wide	verify block position 0 differs from the single-token chain in 53578 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	9	2100	narrow	verify block position 0 differs from the single-token chain in 53578 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	9	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	16	8	wide	verify block position 0 differs from the single-token chain in 50591 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	16	8	narrow	verify block position 0 differs from the single-token chain in 50591 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	16	8	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	16	250	wide	verify block position 0 differs from the single-token chain in 72155 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	16	250	narrow	verify block position 0 differs from the single-token chain in 72155 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	16	250	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	16	600	wide	verify block position 0 differs from the single-token chain in 44747 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	16	600	narrow	verify block position 0 differs from the single-token chain in 44747 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	16	600	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	16	1020	wide	verify block position 0 differs from the single-token chain in 56513 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	16	1020	narrow	verify block position 0 differs from the single-token chain in 56513 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	16	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	minicpm3-4b-4bit	engine	16	2100	wide	verify block position 0 differs from the single-token chain in 61329 of 146896 logit bytes
+SURVEY	minicpm3-4b-4bit	engine	16	2100	narrow	verify block position 0 differs from the single-token chain in 61329 of 146896 logit bytes
+DIAG	minicpm3-4b-4bit	engine	16	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	2	8	wide	equal
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	2	250	wide	equal
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	2	600	wide	equal
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	2	1020	wide	equal
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	2	2100	wide	equal
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	3	8	wide	equal
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	3	250	wide	equal
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	3	600	wide	equal
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	3	1020	wide	equal
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	3	2100	wide	equal
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	4	8	wide	verify block position 0 differs from the single-token chain in 129350 of 262144 logit bytes
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	4	8	narrow	verify block position 0 differs from the single-token chain in 129350 of 262144 logit bytes
+DIAG	ministral-3-3b-instruct-2512-4bit	engine	4	8	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	4	250	wide	verify block position 0 differs from the single-token chain in 108226 of 262144 logit bytes
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	4	250	narrow	verify block position 0 differs from the single-token chain in 108226 of 262144 logit bytes
+DIAG	ministral-3-3b-instruct-2512-4bit	engine	4	250	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	4	600	wide	verify block position 0 differs from the single-token chain in 104713 of 262144 logit bytes
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	4	600	narrow	verify block position 0 differs from the single-token chain in 104713 of 262144 logit bytes
+DIAG	ministral-3-3b-instruct-2512-4bit	engine	4	600	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	4	1020	wide	verify block position 0 differs from the single-token chain in 103509 of 262144 logit bytes
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	4	1020	narrow	verify block position 0 differs from the single-token chain in 103509 of 262144 logit bytes
+DIAG	ministral-3-3b-instruct-2512-4bit	engine	4	1020	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	4	2100	wide	verify block position 0 differs from the single-token chain in 111424 of 262144 logit bytes
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	4	2100	narrow	verify block position 0 differs from the single-token chain in 111424 of 262144 logit bytes
+DIAG	ministral-3-3b-instruct-2512-4bit	engine	4	2100	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	7	8	wide	verify block position 0 differs from the single-token chain in 129350 of 262144 logit bytes
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	7	8	narrow	verify block position 0 differs from the single-token chain in 129350 of 262144 logit bytes
+DIAG	ministral-3-3b-instruct-2512-4bit	engine	7	8	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	7	250	wide	verify block position 0 differs from the single-token chain in 94185 of 262144 logit bytes
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	7	250	narrow	verify block position 0 differs from the single-token chain in 94185 of 262144 logit bytes
+DIAG	ministral-3-3b-instruct-2512-4bit	engine	7	250	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	7	600	wide	verify block position 0 differs from the single-token chain in 105608 of 262144 logit bytes
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	7	600	narrow	verify block position 0 differs from the single-token chain in 105608 of 262144 logit bytes
+DIAG	ministral-3-3b-instruct-2512-4bit	engine	7	600	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	7	1020	wide	verify block position 0 differs from the single-token chain in 114568 of 262144 logit bytes
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	7	1020	narrow	verify block position 0 differs from the single-token chain in 114568 of 262144 logit bytes
+DIAG	ministral-3-3b-instruct-2512-4bit	engine	7	1020	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	7	2100	wide	verify block position 0 differs from the single-token chain in 116803 of 262144 logit bytes
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	7	2100	narrow	verify block position 0 differs from the single-token chain in 116803 of 262144 logit bytes
+DIAG	ministral-3-3b-instruct-2512-4bit	engine	7	2100	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	8	8	wide	verify block position 0 differs from the single-token chain in 133240 of 262144 logit bytes
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	8	8	narrow	verify block position 0 differs from the single-token chain in 133240 of 262144 logit bytes
+DIAG	ministral-3-3b-instruct-2512-4bit	engine	8	8	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	8	250	wide	verify block position 0 differs from the single-token chain in 92641 of 262144 logit bytes
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	8	250	narrow	verify block position 0 differs from the single-token chain in 92641 of 262144 logit bytes
+DIAG	ministral-3-3b-instruct-2512-4bit	engine	8	250	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	8	600	wide	verify block position 0 differs from the single-token chain in 114721 of 262144 logit bytes
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	8	600	narrow	verify block position 0 differs from the single-token chain in 114721 of 262144 logit bytes
+DIAG	ministral-3-3b-instruct-2512-4bit	engine	8	600	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	8	1020	wide	verify block position 0 differs from the single-token chain in 104507 of 262144 logit bytes
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	8	1020	narrow	verify block position 0 differs from the single-token chain in 104507 of 262144 logit bytes
+DIAG	ministral-3-3b-instruct-2512-4bit	engine	8	1020	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	8	2100	wide	verify block position 0 differs from the single-token chain in 103795 of 262144 logit bytes
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	8	2100	narrow	verify block position 0 differs from the single-token chain in 103795 of 262144 logit bytes
+DIAG	ministral-3-3b-instruct-2512-4bit	engine	8	2100	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	9	8	wide	verify block position 0 differs from the single-token chain in 133240 of 262144 logit bytes
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	9	8	narrow	verify block position 0 differs from the single-token chain in 133240 of 262144 logit bytes
+DIAG	ministral-3-3b-instruct-2512-4bit	engine	9	8	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	9	250	wide	verify block position 0 differs from the single-token chain in 99156 of 262144 logit bytes
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	9	250	narrow	verify block position 0 differs from the single-token chain in 99156 of 262144 logit bytes
+DIAG	ministral-3-3b-instruct-2512-4bit	engine	9	250	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	9	600	wide	verify block position 0 differs from the single-token chain in 103338 of 262144 logit bytes
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	9	600	narrow	verify block position 0 differs from the single-token chain in 103338 of 262144 logit bytes
+DIAG	ministral-3-3b-instruct-2512-4bit	engine	9	600	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	9	1020	wide	verify block position 0 differs from the single-token chain in 108108 of 262144 logit bytes
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	9	1020	narrow	verify block position 0 differs from the single-token chain in 108108 of 262144 logit bytes
+DIAG	ministral-3-3b-instruct-2512-4bit	engine	9	1020	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	9	2100	wide	verify block position 0 differs from the single-token chain in 111088 of 262144 logit bytes
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	9	2100	narrow	verify block position 0 differs from the single-token chain in 111088 of 262144 logit bytes
+DIAG	ministral-3-3b-instruct-2512-4bit	engine	9	2100	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	16	8	wide	verify block position 0 differs from the single-token chain in 133240 of 262144 logit bytes
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	16	8	narrow	verify block position 0 differs from the single-token chain in 133240 of 262144 logit bytes
+DIAG	ministral-3-3b-instruct-2512-4bit	engine	16	8	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	16	250	wide	verify block position 0 differs from the single-token chain in 92762 of 262144 logit bytes
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	16	250	narrow	verify block position 0 differs from the single-token chain in 92762 of 262144 logit bytes
+DIAG	ministral-3-3b-instruct-2512-4bit	engine	16	250	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	16	600	wide	verify block position 0 differs from the single-token chain in 116501 of 262144 logit bytes
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	16	600	narrow	verify block position 0 differs from the single-token chain in 116501 of 262144 logit bytes
+DIAG	ministral-3-3b-instruct-2512-4bit	engine	16	600	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	16	1020	wide	verify block position 0 differs from the single-token chain in 106887 of 262144 logit bytes
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	16	1020	narrow	verify block position 0 differs from the single-token chain in 106887 of 262144 logit bytes
+DIAG	ministral-3-3b-instruct-2512-4bit	engine	16	1020	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	16	2100	wide	verify block position 0 differs from the single-token chain in 110972 of 262144 logit bytes
+SURVEY	ministral-3-3b-instruct-2512-4bit	engine	16	2100	narrow	verify block position 0 differs from the single-token chain in 110972 of 262144 logit bytes
+DIAG	ministral-3-3b-instruct-2512-4bit	engine	16	2100	first divergence: layer 0 (llama3) layer output at position 0
+SURVEY	phi-3.5-mini-instruct-4bit	engine	2	8	wide	equal
+SURVEY	phi-3.5-mini-instruct-4bit	engine	2	250	wide	equal
+SURVEY	phi-3.5-mini-instruct-4bit	engine	2	600	wide	equal
+SURVEY	phi-3.5-mini-instruct-4bit	engine	2	1020	wide	equal
+SURVEY	phi-3.5-mini-instruct-4bit	engine	2	2100	wide	equal
+SURVEY	phi-3.5-mini-instruct-4bit	engine	3	8	wide	equal
+SURVEY	phi-3.5-mini-instruct-4bit	engine	3	250	wide	equal
+SURVEY	phi-3.5-mini-instruct-4bit	engine	3	600	wide	equal
+SURVEY	phi-3.5-mini-instruct-4bit	engine	3	1020	wide	equal
+SURVEY	phi-3.5-mini-instruct-4bit	engine	3	2100	wide	equal
+SURVEY	phi-3.5-mini-instruct-4bit	engine	4	8	wide	verify block position 0 differs from the single-token chain in 32311 of 64128 logit bytes
+SURVEY	phi-3.5-mini-instruct-4bit	engine	4	8	narrow	verify block position 0 differs from the single-token chain in 32311 of 64128 logit bytes
+DIAG	phi-3.5-mini-instruct-4bit	engine	4	8	no localization: probe trace stage counts differ or are empty
+SURVEY	phi-3.5-mini-instruct-4bit	engine	4	250	wide	verify block position 0 differs from the single-token chain in 2792 of 64128 logit bytes
+SURVEY	phi-3.5-mini-instruct-4bit	engine	4	250	narrow	verify block position 0 differs from the single-token chain in 2792 of 64128 logit bytes
+DIAG	phi-3.5-mini-instruct-4bit	engine	4	250	no localization: probe trace stage counts differ or are empty
+SURVEY	phi-3.5-mini-instruct-4bit	engine	4	600	wide	verify block position 0 differs from the single-token chain in 9941 of 64128 logit bytes
+SURVEY	phi-3.5-mini-instruct-4bit	engine	4	600	narrow	verify block position 0 differs from the single-token chain in 9941 of 64128 logit bytes
+DIAG	phi-3.5-mini-instruct-4bit	engine	4	600	no localization: probe trace stage counts differ or are empty
+SURVEY	phi-3.5-mini-instruct-4bit	engine	4	1020	wide	verify block position 0 differs from the single-token chain in 6956 of 64128 logit bytes
+SURVEY	phi-3.5-mini-instruct-4bit	engine	4	1020	narrow	verify block position 0 differs from the single-token chain in 6956 of 64128 logit bytes
+DIAG	phi-3.5-mini-instruct-4bit	engine	4	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	phi-3.5-mini-instruct-4bit	engine	4	2100	wide	verify block position 0 differs from the single-token chain in 6080 of 64128 logit bytes
+SURVEY	phi-3.5-mini-instruct-4bit	engine	4	2100	narrow	verify block position 0 differs from the single-token chain in 6080 of 64128 logit bytes
+DIAG	phi-3.5-mini-instruct-4bit	engine	4	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	phi-3.5-mini-instruct-4bit	engine	7	8	wide	verify block position 0 differs from the single-token chain in 32311 of 64128 logit bytes
+SURVEY	phi-3.5-mini-instruct-4bit	engine	7	8	narrow	verify block position 0 differs from the single-token chain in 32311 of 64128 logit bytes
+DIAG	phi-3.5-mini-instruct-4bit	engine	7	8	no localization: probe trace stage counts differ or are empty
+SURVEY	phi-3.5-mini-instruct-4bit	engine	7	250	wide	verify block position 0 differs from the single-token chain in 3136 of 64128 logit bytes
+SURVEY	phi-3.5-mini-instruct-4bit	engine	7	250	narrow	verify block position 0 differs from the single-token chain in 3136 of 64128 logit bytes
+DIAG	phi-3.5-mini-instruct-4bit	engine	7	250	no localization: probe trace stage counts differ or are empty
+SURVEY	phi-3.5-mini-instruct-4bit	engine	7	600	wide	verify block position 0 differs from the single-token chain in 10406 of 64128 logit bytes
+SURVEY	phi-3.5-mini-instruct-4bit	engine	7	600	narrow	verify block position 0 differs from the single-token chain in 10406 of 64128 logit bytes
+DIAG	phi-3.5-mini-instruct-4bit	engine	7	600	no localization: probe trace stage counts differ or are empty
+SURVEY	phi-3.5-mini-instruct-4bit	engine	7	1020	wide	verify block position 0 differs from the single-token chain in 4960 of 64128 logit bytes
+SURVEY	phi-3.5-mini-instruct-4bit	engine	7	1020	narrow	verify block position 0 differs from the single-token chain in 4960 of 64128 logit bytes
+DIAG	phi-3.5-mini-instruct-4bit	engine	7	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	phi-3.5-mini-instruct-4bit	engine	7	2100	wide	verify block position 0 differs from the single-token chain in 12731 of 64128 logit bytes
+SURVEY	phi-3.5-mini-instruct-4bit	engine	7	2100	narrow	verify block position 0 differs from the single-token chain in 12731 of 64128 logit bytes
+DIAG	phi-3.5-mini-instruct-4bit	engine	7	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	phi-3.5-mini-instruct-4bit	engine	8	8	wide	verify block position 0 differs from the single-token chain in 24382 of 64128 logit bytes
+SURVEY	phi-3.5-mini-instruct-4bit	engine	8	8	narrow	verify block position 0 differs from the single-token chain in 24382 of 64128 logit bytes
+DIAG	phi-3.5-mini-instruct-4bit	engine	8	8	no localization: probe trace stage counts differ or are empty
+SURVEY	phi-3.5-mini-instruct-4bit	engine	8	250	wide	verify block position 0 differs from the single-token chain in 8953 of 64128 logit bytes
+SURVEY	phi-3.5-mini-instruct-4bit	engine	8	250	narrow	verify block position 0 differs from the single-token chain in 8953 of 64128 logit bytes
+DIAG	phi-3.5-mini-instruct-4bit	engine	8	250	no localization: probe trace stage counts differ or are empty
+SURVEY	phi-3.5-mini-instruct-4bit	engine	8	600	wide	verify block position 0 differs from the single-token chain in 6192 of 64128 logit bytes
+SURVEY	phi-3.5-mini-instruct-4bit	engine	8	600	narrow	verify block position 0 differs from the single-token chain in 6192 of 64128 logit bytes
+DIAG	phi-3.5-mini-instruct-4bit	engine	8	600	no localization: probe trace stage counts differ or are empty
+SURVEY	phi-3.5-mini-instruct-4bit	engine	8	1020	wide	verify block position 0 differs from the single-token chain in 6995 of 64128 logit bytes
+SURVEY	phi-3.5-mini-instruct-4bit	engine	8	1020	narrow	verify block position 0 differs from the single-token chain in 6995 of 64128 logit bytes
+DIAG	phi-3.5-mini-instruct-4bit	engine	8	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	phi-3.5-mini-instruct-4bit	engine	8	2100	wide	verify block position 0 differs from the single-token chain in 15263 of 64128 logit bytes
+SURVEY	phi-3.5-mini-instruct-4bit	engine	8	2100	narrow	verify block position 0 differs from the single-token chain in 15263 of 64128 logit bytes
+DIAG	phi-3.5-mini-instruct-4bit	engine	8	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	phi-3.5-mini-instruct-4bit	engine	9	8	wide	verify block position 0 differs from the single-token chain in 24382 of 64128 logit bytes
+SURVEY	phi-3.5-mini-instruct-4bit	engine	9	8	narrow	verify block position 0 differs from the single-token chain in 24382 of 64128 logit bytes
+DIAG	phi-3.5-mini-instruct-4bit	engine	9	8	no localization: probe trace stage counts differ or are empty
+SURVEY	phi-3.5-mini-instruct-4bit	engine	9	250	wide	verify block position 0 differs from the single-token chain in 5916 of 64128 logit bytes
+SURVEY	phi-3.5-mini-instruct-4bit	engine	9	250	narrow	verify block position 0 differs from the single-token chain in 5916 of 64128 logit bytes
+DIAG	phi-3.5-mini-instruct-4bit	engine	9	250	no localization: probe trace stage counts differ or are empty
+SURVEY	phi-3.5-mini-instruct-4bit	engine	9	600	wide	verify block position 0 differs from the single-token chain in 4697 of 64128 logit bytes
+SURVEY	phi-3.5-mini-instruct-4bit	engine	9	600	narrow	verify block position 0 differs from the single-token chain in 4697 of 64128 logit bytes
+DIAG	phi-3.5-mini-instruct-4bit	engine	9	600	no localization: probe trace stage counts differ or are empty
+SURVEY	phi-3.5-mini-instruct-4bit	engine	9	1020	wide	verify block position 0 differs from the single-token chain in 16297 of 64128 logit bytes
+SURVEY	phi-3.5-mini-instruct-4bit	engine	9	1020	narrow	verify block position 0 differs from the single-token chain in 16297 of 64128 logit bytes
+DIAG	phi-3.5-mini-instruct-4bit	engine	9	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	phi-3.5-mini-instruct-4bit	engine	9	2100	wide	verify block position 0 differs from the single-token chain in 8721 of 64128 logit bytes
+SURVEY	phi-3.5-mini-instruct-4bit	engine	9	2100	narrow	verify block position 0 differs from the single-token chain in 8721 of 64128 logit bytes
+DIAG	phi-3.5-mini-instruct-4bit	engine	9	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	phi-3.5-mini-instruct-4bit	engine	16	8	wide	verify block position 0 differs from the single-token chain in 24382 of 64128 logit bytes
+SURVEY	phi-3.5-mini-instruct-4bit	engine	16	8	narrow	verify block position 0 differs from the single-token chain in 24382 of 64128 logit bytes
+DIAG	phi-3.5-mini-instruct-4bit	engine	16	8	no localization: probe trace stage counts differ or are empty
+SURVEY	phi-3.5-mini-instruct-4bit	engine	16	250	wide	verify block position 0 differs from the single-token chain in 3289 of 64128 logit bytes
+SURVEY	phi-3.5-mini-instruct-4bit	engine	16	250	narrow	verify block position 0 differs from the single-token chain in 3289 of 64128 logit bytes
+DIAG	phi-3.5-mini-instruct-4bit	engine	16	250	no localization: probe trace stage counts differ or are empty
+SURVEY	phi-3.5-mini-instruct-4bit	engine	16	600	wide	verify block position 0 differs from the single-token chain in 9430 of 64128 logit bytes
+SURVEY	phi-3.5-mini-instruct-4bit	engine	16	600	narrow	verify block position 0 differs from the single-token chain in 9430 of 64128 logit bytes
+DIAG	phi-3.5-mini-instruct-4bit	engine	16	600	no localization: probe trace stage counts differ or are empty
+SURVEY	phi-3.5-mini-instruct-4bit	engine	16	1020	wide	verify block position 0 differs from the single-token chain in 6850 of 64128 logit bytes
+SURVEY	phi-3.5-mini-instruct-4bit	engine	16	1020	narrow	verify block position 0 differs from the single-token chain in 6850 of 64128 logit bytes
+DIAG	phi-3.5-mini-instruct-4bit	engine	16	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	phi-3.5-mini-instruct-4bit	engine	16	2100	wide	verify block position 0 differs from the single-token chain in 9117 of 64128 logit bytes
+SURVEY	phi-3.5-mini-instruct-4bit	engine	16	2100	narrow	verify block position 0 differs from the single-token chain in 9117 of 64128 logit bytes
+DIAG	phi-3.5-mini-instruct-4bit	engine	16	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	2	8	wide	equal
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	2	250	wide	equal
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	2	600	wide	equal
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	2	1020	wide	equal
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	2	2100	wide	equal
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	3	8	wide	equal
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	3	250	wide	equal
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	3	600	wide	equal
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	3	1020	wide	equal
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	3	2100	wide	equal
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	4	8	wide	verify block position 0 differs from the single-token chain in 138163 of 303872 logit bytes
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	4	8	narrow	verify block position 0 differs from the single-token chain in 138163 of 303872 logit bytes
+DIAG	qwen3-vl-4b-instruct-4bit	engine	4	8	no localization: probe trace stage counts differ or are empty
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	4	250	wide	verify block position 0 differs from the single-token chain in 121240 of 303872 logit bytes
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	4	250	narrow	verify block position 0 differs from the single-token chain in 121240 of 303872 logit bytes
+DIAG	qwen3-vl-4b-instruct-4bit	engine	4	250	no localization: probe trace stage counts differ or are empty
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	4	600	wide	verify block position 0 differs from the single-token chain in 48950 of 303872 logit bytes
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	4	600	narrow	verify block position 0 differs from the single-token chain in 48950 of 303872 logit bytes
+DIAG	qwen3-vl-4b-instruct-4bit	engine	4	600	no localization: probe trace stage counts differ or are empty
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	4	1020	wide	verify block position 0 differs from the single-token chain in 89309 of 303872 logit bytes
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	4	1020	narrow	verify block position 0 differs from the single-token chain in 89309 of 303872 logit bytes
+DIAG	qwen3-vl-4b-instruct-4bit	engine	4	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	4	2100	wide	verify block position 0 differs from the single-token chain in 71260 of 303872 logit bytes
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	4	2100	narrow	verify block position 0 differs from the single-token chain in 71260 of 303872 logit bytes
+DIAG	qwen3-vl-4b-instruct-4bit	engine	4	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	7	8	wide	verify block position 0 differs from the single-token chain in 138163 of 303872 logit bytes
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	7	8	narrow	verify block position 0 differs from the single-token chain in 138163 of 303872 logit bytes
+DIAG	qwen3-vl-4b-instruct-4bit	engine	7	8	no localization: probe trace stage counts differ or are empty
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	7	250	wide	verify block position 0 differs from the single-token chain in 121240 of 303872 logit bytes
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	7	250	narrow	verify block position 0 differs from the single-token chain in 121240 of 303872 logit bytes
+DIAG	qwen3-vl-4b-instruct-4bit	engine	7	250	no localization: probe trace stage counts differ or are empty
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	7	600	wide	verify block position 0 differs from the single-token chain in 56363 of 303872 logit bytes
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	7	600	narrow	verify block position 0 differs from the single-token chain in 56363 of 303872 logit bytes
+DIAG	qwen3-vl-4b-instruct-4bit	engine	7	600	no localization: probe trace stage counts differ or are empty
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	7	1020	wide	verify block position 0 differs from the single-token chain in 90352 of 303872 logit bytes
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	7	1020	narrow	verify block position 0 differs from the single-token chain in 90352 of 303872 logit bytes
+DIAG	qwen3-vl-4b-instruct-4bit	engine	7	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	7	2100	wide	verify block position 0 differs from the single-token chain in 115177 of 303872 logit bytes
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	7	2100	narrow	verify block position 0 differs from the single-token chain in 115177 of 303872 logit bytes
+DIAG	qwen3-vl-4b-instruct-4bit	engine	7	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	8	8	wide	verify block position 0 differs from the single-token chain in 105412 of 303872 logit bytes
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	8	8	narrow	verify block position 0 differs from the single-token chain in 105412 of 303872 logit bytes
+DIAG	qwen3-vl-4b-instruct-4bit	engine	8	8	no localization: probe trace stage counts differ or are empty
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	8	250	wide	verify block position 0 differs from the single-token chain in 87996 of 303872 logit bytes
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	8	250	narrow	verify block position 0 differs from the single-token chain in 87996 of 303872 logit bytes
+DIAG	qwen3-vl-4b-instruct-4bit	engine	8	250	no localization: probe trace stage counts differ or are empty
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	8	600	wide	verify block position 0 differs from the single-token chain in 70834 of 303872 logit bytes
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	8	600	narrow	verify block position 0 differs from the single-token chain in 70834 of 303872 logit bytes
+DIAG	qwen3-vl-4b-instruct-4bit	engine	8	600	no localization: probe trace stage counts differ or are empty
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	8	1020	wide	verify block position 0 differs from the single-token chain in 91427 of 303872 logit bytes
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	8	1020	narrow	verify block position 0 differs from the single-token chain in 91427 of 303872 logit bytes
+DIAG	qwen3-vl-4b-instruct-4bit	engine	8	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	8	2100	wide	verify block position 0 differs from the single-token chain in 80188 of 303872 logit bytes
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	8	2100	narrow	verify block position 0 differs from the single-token chain in 80188 of 303872 logit bytes
+DIAG	qwen3-vl-4b-instruct-4bit	engine	8	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	9	8	wide	verify block position 0 differs from the single-token chain in 105412 of 303872 logit bytes
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	9	8	narrow	verify block position 0 differs from the single-token chain in 105412 of 303872 logit bytes
+DIAG	qwen3-vl-4b-instruct-4bit	engine	9	8	no localization: probe trace stage counts differ or are empty
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	9	250	wide	verify block position 0 differs from the single-token chain in 99312 of 303872 logit bytes
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	9	250	narrow	verify block position 0 differs from the single-token chain in 99312 of 303872 logit bytes
+DIAG	qwen3-vl-4b-instruct-4bit	engine	9	250	no localization: probe trace stage counts differ or are empty
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	9	600	wide	verify block position 0 differs from the single-token chain in 119624 of 303872 logit bytes
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	9	600	narrow	verify block position 0 differs from the single-token chain in 119624 of 303872 logit bytes
+DIAG	qwen3-vl-4b-instruct-4bit	engine	9	600	no localization: probe trace stage counts differ or are empty
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	9	1020	wide	verify block position 0 differs from the single-token chain in 80467 of 303872 logit bytes
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	9	1020	narrow	verify block position 0 differs from the single-token chain in 80467 of 303872 logit bytes
+DIAG	qwen3-vl-4b-instruct-4bit	engine	9	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	9	2100	wide	verify block position 0 differs from the single-token chain in 88778 of 303872 logit bytes
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	9	2100	narrow	verify block position 0 differs from the single-token chain in 88778 of 303872 logit bytes
+DIAG	qwen3-vl-4b-instruct-4bit	engine	9	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	16	8	wide	verify block position 0 differs from the single-token chain in 105412 of 303872 logit bytes
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	16	8	narrow	verify block position 0 differs from the single-token chain in 105412 of 303872 logit bytes
+DIAG	qwen3-vl-4b-instruct-4bit	engine	16	8	no localization: probe trace stage counts differ or are empty
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	16	250	wide	verify block position 0 differs from the single-token chain in 99312 of 303872 logit bytes
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	16	250	narrow	verify block position 0 differs from the single-token chain in 99312 of 303872 logit bytes
+DIAG	qwen3-vl-4b-instruct-4bit	engine	16	250	no localization: probe trace stage counts differ or are empty
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	16	600	wide	verify block position 0 differs from the single-token chain in 61010 of 303872 logit bytes
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	16	600	narrow	verify block position 0 differs from the single-token chain in 61010 of 303872 logit bytes
+DIAG	qwen3-vl-4b-instruct-4bit	engine	16	600	no localization: probe trace stage counts differ or are empty
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	16	1020	wide	verify block position 0 differs from the single-token chain in 85765 of 303872 logit bytes
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	16	1020	narrow	verify block position 0 differs from the single-token chain in 85765 of 303872 logit bytes
+DIAG	qwen3-vl-4b-instruct-4bit	engine	16	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	16	2100	wide	verify block position 0 differs from the single-token chain in 77235 of 303872 logit bytes
+SURVEY	qwen3-vl-4b-instruct-4bit	engine	16	2100	narrow	verify block position 0 differs from the single-token chain in 77235 of 303872 logit bytes
+DIAG	qwen3-vl-4b-instruct-4bit	engine	16	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	smollm3-3b-4bit	engine	2	8	wide	equal
+SURVEY	smollm3-3b-4bit	engine	2	250	wide	equal
+SURVEY	smollm3-3b-4bit	engine	2	600	wide	equal
+SURVEY	smollm3-3b-4bit	engine	2	1020	wide	equal
+SURVEY	smollm3-3b-4bit	engine	2	2100	wide	equal
+SURVEY	smollm3-3b-4bit	engine	3	8	wide	equal
+SURVEY	smollm3-3b-4bit	engine	3	250	wide	equal
+SURVEY	smollm3-3b-4bit	engine	3	600	wide	equal
+SURVEY	smollm3-3b-4bit	engine	3	1020	wide	equal
+SURVEY	smollm3-3b-4bit	engine	3	2100	wide	equal
+SURVEY	smollm3-3b-4bit	engine	4	8	wide	verify block position 0 differs from the single-token chain in 94514 of 256512 logit bytes
+SURVEY	smollm3-3b-4bit	engine	4	8	narrow	verify block position 0 differs from the single-token chain in 94514 of 256512 logit bytes
+DIAG	smollm3-3b-4bit	engine	4	8	no localization: probe trace stage counts differ or are empty
+SURVEY	smollm3-3b-4bit	engine	4	250	wide	verify block position 0 differs from the single-token chain in 78123 of 256512 logit bytes
+SURVEY	smollm3-3b-4bit	engine	4	250	narrow	verify block position 0 differs from the single-token chain in 78123 of 256512 logit bytes
+DIAG	smollm3-3b-4bit	engine	4	250	no localization: probe trace stage counts differ or are empty
+SURVEY	smollm3-3b-4bit	engine	4	600	wide	verify block position 0 differs from the single-token chain in 82503 of 256512 logit bytes
+SURVEY	smollm3-3b-4bit	engine	4	600	narrow	verify block position 0 differs from the single-token chain in 82503 of 256512 logit bytes
+DIAG	smollm3-3b-4bit	engine	4	600	no localization: probe trace stage counts differ or are empty
+SURVEY	smollm3-3b-4bit	engine	4	1020	wide	verify block position 0 differs from the single-token chain in 112807 of 256512 logit bytes
+SURVEY	smollm3-3b-4bit	engine	4	1020	narrow	verify block position 0 differs from the single-token chain in 112807 of 256512 logit bytes
+DIAG	smollm3-3b-4bit	engine	4	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	smollm3-3b-4bit	engine	4	2100	wide	verify block position 0 differs from the single-token chain in 100318 of 256512 logit bytes
+SURVEY	smollm3-3b-4bit	engine	4	2100	narrow	verify block position 0 differs from the single-token chain in 100318 of 256512 logit bytes
+DIAG	smollm3-3b-4bit	engine	4	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	smollm3-3b-4bit	engine	7	8	wide	verify block position 0 differs from the single-token chain in 94514 of 256512 logit bytes
+SURVEY	smollm3-3b-4bit	engine	7	8	narrow	verify block position 0 differs from the single-token chain in 94514 of 256512 logit bytes
+DIAG	smollm3-3b-4bit	engine	7	8	no localization: probe trace stage counts differ or are empty
+SURVEY	smollm3-3b-4bit	engine	7	250	wide	verify block position 0 differs from the single-token chain in 78123 of 256512 logit bytes
+SURVEY	smollm3-3b-4bit	engine	7	250	narrow	verify block position 0 differs from the single-token chain in 78123 of 256512 logit bytes
+DIAG	smollm3-3b-4bit	engine	7	250	no localization: probe trace stage counts differ or are empty
+SURVEY	smollm3-3b-4bit	engine	7	600	wide	verify block position 0 differs from the single-token chain in 116671 of 256512 logit bytes
+SURVEY	smollm3-3b-4bit	engine	7	600	narrow	verify block position 0 differs from the single-token chain in 116671 of 256512 logit bytes
+DIAG	smollm3-3b-4bit	engine	7	600	no localization: probe trace stage counts differ or are empty
+SURVEY	smollm3-3b-4bit	engine	7	1020	wide	verify block position 0 differs from the single-token chain in 112163 of 256512 logit bytes
+SURVEY	smollm3-3b-4bit	engine	7	1020	narrow	verify block position 0 differs from the single-token chain in 112163 of 256512 logit bytes
+DIAG	smollm3-3b-4bit	engine	7	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	smollm3-3b-4bit	engine	7	2100	wide	verify block position 0 differs from the single-token chain in 74432 of 256512 logit bytes
+SURVEY	smollm3-3b-4bit	engine	7	2100	narrow	verify block position 0 differs from the single-token chain in 74432 of 256512 logit bytes
+DIAG	smollm3-3b-4bit	engine	7	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	smollm3-3b-4bit	engine	8	8	wide	verify block position 0 differs from the single-token chain in 84721 of 256512 logit bytes
+SURVEY	smollm3-3b-4bit	engine	8	8	narrow	verify block position 0 differs from the single-token chain in 84721 of 256512 logit bytes
+DIAG	smollm3-3b-4bit	engine	8	8	no localization: probe trace stage counts differ or are empty
+SURVEY	smollm3-3b-4bit	engine	8	250	wide	verify block position 0 differs from the single-token chain in 63023 of 256512 logit bytes
+SURVEY	smollm3-3b-4bit	engine	8	250	narrow	verify block position 0 differs from the single-token chain in 63023 of 256512 logit bytes
+DIAG	smollm3-3b-4bit	engine	8	250	no localization: probe trace stage counts differ or are empty
+SURVEY	smollm3-3b-4bit	engine	8	600	wide	verify block position 0 differs from the single-token chain in 96758 of 256512 logit bytes
+SURVEY	smollm3-3b-4bit	engine	8	600	narrow	verify block position 0 differs from the single-token chain in 96758 of 256512 logit bytes
+DIAG	smollm3-3b-4bit	engine	8	600	no localization: probe trace stage counts differ or are empty
+SURVEY	smollm3-3b-4bit	engine	8	1020	wide	verify block position 0 differs from the single-token chain in 128106 of 256512 logit bytes
+SURVEY	smollm3-3b-4bit	engine	8	1020	narrow	verify block position 0 differs from the single-token chain in 128106 of 256512 logit bytes
+DIAG	smollm3-3b-4bit	engine	8	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	smollm3-3b-4bit	engine	8	2100	wide	verify block position 0 differs from the single-token chain in 93133 of 256512 logit bytes
+SURVEY	smollm3-3b-4bit	engine	8	2100	narrow	verify block position 0 differs from the single-token chain in 93133 of 256512 logit bytes
+DIAG	smollm3-3b-4bit	engine	8	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	smollm3-3b-4bit	engine	9	8	wide	verify block position 0 differs from the single-token chain in 84721 of 256512 logit bytes
+SURVEY	smollm3-3b-4bit	engine	9	8	narrow	verify block position 0 differs from the single-token chain in 84721 of 256512 logit bytes
+DIAG	smollm3-3b-4bit	engine	9	8	no localization: probe trace stage counts differ or are empty
+SURVEY	smollm3-3b-4bit	engine	9	250	wide	verify block position 0 differs from the single-token chain in 63023 of 256512 logit bytes
+SURVEY	smollm3-3b-4bit	engine	9	250	narrow	verify block position 0 differs from the single-token chain in 63023 of 256512 logit bytes
+DIAG	smollm3-3b-4bit	engine	9	250	no localization: probe trace stage counts differ or are empty
+SURVEY	smollm3-3b-4bit	engine	9	600	wide	verify block position 0 differs from the single-token chain in 96529 of 256512 logit bytes
+SURVEY	smollm3-3b-4bit	engine	9	600	narrow	verify block position 0 differs from the single-token chain in 96529 of 256512 logit bytes
+DIAG	smollm3-3b-4bit	engine	9	600	no localization: probe trace stage counts differ or are empty
+SURVEY	smollm3-3b-4bit	engine	9	1020	wide	verify block position 0 differs from the single-token chain in 121925 of 256512 logit bytes
+SURVEY	smollm3-3b-4bit	engine	9	1020	narrow	verify block position 0 differs from the single-token chain in 121925 of 256512 logit bytes
+DIAG	smollm3-3b-4bit	engine	9	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	smollm3-3b-4bit	engine	9	2100	wide	verify block position 0 differs from the single-token chain in 69293 of 256512 logit bytes
+SURVEY	smollm3-3b-4bit	engine	9	2100	narrow	verify block position 0 differs from the single-token chain in 69293 of 256512 logit bytes
+DIAG	smollm3-3b-4bit	engine	9	2100	no localization: probe trace stage counts differ or are empty
+SURVEY	smollm3-3b-4bit	engine	16	8	wide	verify block position 0 differs from the single-token chain in 84721 of 256512 logit bytes
+SURVEY	smollm3-3b-4bit	engine	16	8	narrow	verify block position 0 differs from the single-token chain in 84721 of 256512 logit bytes
+DIAG	smollm3-3b-4bit	engine	16	8	no localization: probe trace stage counts differ or are empty
+SURVEY	smollm3-3b-4bit	engine	16	250	wide	verify block position 0 differs from the single-token chain in 95288 of 256512 logit bytes
+SURVEY	smollm3-3b-4bit	engine	16	250	narrow	verify block position 0 differs from the single-token chain in 95288 of 256512 logit bytes
+DIAG	smollm3-3b-4bit	engine	16	250	no localization: probe trace stage counts differ or are empty
+SURVEY	smollm3-3b-4bit	engine	16	600	wide	verify block position 0 differs from the single-token chain in 96758 of 256512 logit bytes
+SURVEY	smollm3-3b-4bit	engine	16	600	narrow	verify block position 0 differs from the single-token chain in 96758 of 256512 logit bytes
+DIAG	smollm3-3b-4bit	engine	16	600	no localization: probe trace stage counts differ or are empty
+SURVEY	smollm3-3b-4bit	engine	16	1020	wide	verify block position 0 differs from the single-token chain in 118514 of 256512 logit bytes
+SURVEY	smollm3-3b-4bit	engine	16	1020	narrow	verify block position 0 differs from the single-token chain in 118514 of 256512 logit bytes
+DIAG	smollm3-3b-4bit	engine	16	1020	no localization: probe trace stage counts differ or are empty
+SURVEY	smollm3-3b-4bit	engine	16	2100	wide	verify block position 0 differs from the single-token chain in 79586 of 256512 logit bytes
+SURVEY	smollm3-3b-4bit	engine	16	2100	narrow	verify block position 0 differs from the single-token chain in 79586 of 256512 logit bytes
+DIAG	smollm3-3b-4bit	engine	16	2100	no localization: probe trace stage counts differ or are empty
