@@ -15,11 +15,11 @@
 //! A quantized plane with one group per row evaluates (issue #4173).
 //!
 //! Such a plane's scales and biases end in an axis of length 1, whose stride
-//! MLX leaves arbitrary (the reshape inside `quantize` gives it 0). The CUDA
-//! kernel checks compare the last two strides literally, so every kernel
-//! refused the plane and `quantized_matmul` threw "No implementation for
-//! problem shape", which aborts the process at eval. The CUDA `quantized.cpp`
-//! overlay now hands the checks dense strides.
+//! MLX leaves arbitrary (`broadcast` gives it 0). The CUDA kernel checks
+//! compare the last two strides literally, so every kernel refused the plane
+//! and `quantized_matmul` threw "No implementation for problem shape", which
+//! aborts the process at eval. The CUDA `quantized.cpp` overlay now hands the
+//! checks dense strides.
 //!
 //!   cargo test -p mlxcel-core --lib one_group_plane_tests
 
@@ -69,6 +69,14 @@ impl Plane {
     }
 }
 
+/// The values of a `[batch, out, 1]` array as a view of `[batch, 1, out]`
+/// data: still row-contiguous, with stride `out` on the last axis.
+fn transposed_view(a: &MlxArray) -> UniquePtr<MlxArray> {
+    let shape = array_shape(a);
+    let values = crate::utils::array_to_vec_f32(a);
+    swap_axes(&from_slice_f32(&values, &[shape[0], 1, shape[1]]), -1, -2)
+}
+
 fn assert_close(got: &MlxArray, want: &MlxArray, case: &str) {
     assert_eq!(array_shape(got), array_shape(want), "{case}: shape");
     let (got, want) = (contiguous(got, false), contiguous(want, false));
@@ -93,7 +101,9 @@ fn quantized_matmul_runs_one_group_per_row() {
     for (group_size, bits) in [(32, 4), (32, 8), (64, 4), (64, 8)] {
         let plane = Plane::new(2, 16, group_size, bits);
         let dense = plane.dequantized();
-        // 3 rows take the matrix-vector kernel, 20 rows the matrix one.
+        // `x` has one batch axis more than the plane, so MLX broadcasts the
+        // plane and its length-1 axis gets stride 0. Few and many rows select
+        // different kernels.
         for rows in [3, 20] {
             for transpose in [true, false] {
                 let (cols, w) = if transpose {
@@ -101,7 +111,7 @@ fn quantized_matmul_runs_one_group_per_row() {
                 } else {
                     (16, copy(&dense))
                 };
-                let x = wave(&[2, rows, cols], 0.29);
+                let x = wave(&[1, 2, rows, cols], 0.29);
                 let out = unsafe {
                     quantized_matmul(
                         &x,
@@ -128,7 +138,11 @@ fn quantized_matmul_runs_one_group_per_row() {
 fn gather_qmm_runs_one_group_per_row() {
     let _device_lock = lock_default_device();
     for (group_size, bits) in [(32, 4), (64, 4), (64, 8)] {
-        let plane = Plane::new(4, 16, group_size, bits);
+        let mut plane = Plane::new(4, 16, group_size, bits);
+        // `gather_qmm` does not broadcast the plane. A transposed view gives
+        // the length-1 axis a stride other than 1 here.
+        plane.scales = transposed_view(&plane.scales);
+        plane.biases = transposed_view(&plane.biases);
         let experts = from_slice_i32(&[2, 0, 3], &[3]);
         let x = wave(&[3, 1, group_size], 0.29);
         let out = unsafe {

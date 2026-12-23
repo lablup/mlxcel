@@ -219,9 +219,9 @@ array flat_view(const array& src, int64_t b0, int64_t bc) {
 }
 
 // [mlxcel #4173] `x` with the strides a dense array of its shape has, over the
-// same buffer. An axis of length 1 can carry any stride in MLX (`reshape`
-// gives a trailing one stride 0) and the array still counts as row-contiguous,
-// but the supports_* checks in qmm.cu compare the last two strides literally.
+// same buffer. An axis of length 1 can carry any stride in MLX (`broadcast`
+// gives it 0, which happens when `x` has more batch axes than the plane) and
+// the array still counts as row-contiguous, but the supports_* checks in qmm.cu compare the last two strides literally.
 // The scales and biases of a plane with one group per row (K == group_size)
 // end in such an axis, so every kernel refused the plane.
 array with_dense_strides(const array& x) {

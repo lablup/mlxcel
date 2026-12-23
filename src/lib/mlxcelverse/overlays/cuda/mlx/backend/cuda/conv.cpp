@@ -107,7 +107,7 @@ auto get_conv_settings(
 
 // The largest cuDNN workspace a convolution may take: the size of the unfolded
 // input `gemm_conv` would allocate for it, and at least 256 MiB. Beyond that
-// the gemm fallback is the cheaper way to run it.
+// the gemm fallback needs less memory.
 int64_t max_conv_workspace(const array& in, const array& wt, const array& out) {
   constexpr int64_t floor_bytes = int64_t{256} << 20;
   int64_t filter_size = in.shape(-1);
@@ -131,7 +131,7 @@ std::optional<DnnGraph> build_conv_graph(
     const std::vector<int64_t>& padding_lo,
     const std::vector<int64_t>& padding_hi,
     const std::vector<int64_t>& dilation,
-    int64_t max_workspace) {
+    std::optional<int64_t> max_workspace) {
   auto compute_dtype =
       (dtype == float16 || dtype == bfloat16) ? float32 : dtype;
   DnnGraph graph(get_cudnn_handle(encoder.device()), dtype, compute_dtype);
@@ -172,11 +172,13 @@ std::optional<DnnGraph> build_conv_graph(
   }
   // mlxcel: no execution plan within the workspace limit is a missing cuDNN
   // feature, not an error; the caller tries the next backend type and then the
-  // gemm fallback. Only
-  // GRAPH_EXECUTION_PLAN_CREATION_FAILED (what check_support and build_plans
-  // report when no engine config supports the graph) falls back; any other
-  // build error is a real failure and still throws.
-  graph.deselect_workspace_greater_than(max_workspace);
+  // gemm fallback. Only GRAPH_EXECUTION_PLAN_CREATION_FAILED (what
+  // check_support and build_plans report when no engine config supports the
+  // graph) falls back; any other build error is a real failure and still
+  // throws.
+  if (max_workspace) {
+    graph.deselect_workspace_greater_than(*max_workspace);
+  }
   if (auto err = graph.build(); err.is_bad()) {
     if (err.get_code() ==
         fe::error_code_t::GRAPH_EXECUTION_PLAN_CREATION_FAILED) {
@@ -405,7 +407,13 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out_) {
   }
 
   // Try to build op graph.
-  const int64_t max_workspace = max_conv_workspace(in, wt, out);
+  // mlxcel: the oversized plans appear only once the tensor-core plans are
+  // deselected (f32 with TF32 off), so other convolutions keep upstream's plan
+  // choice.
+  std::optional<int64_t> max_workspace;
+  if (out.dtype() == float32 && !env::enable_tf32()) {
+    max_workspace = max_conv_workspace(in, wt, out);
+  }
   ConvBackendType backend_type;
   std::optional<DnnGraph> graph;
   for (auto try_backend : try_backends) {
