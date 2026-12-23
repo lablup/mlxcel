@@ -43,6 +43,8 @@
 //! The burst owns fresh caches ([`Qwen4ExpDFlashCache`]), as every server
 //! DFlash target does, and is B = 1.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use mlxcel_core::drafter::dflash::SpeculativeTarget;
 use mlxcel_core::prefill_plan::{PrefillCaps, PrefillPlan, PrefillSplits};
 use mlxcel_core::{MlxArray, UniquePtr};
@@ -158,6 +160,10 @@ impl Qwen4ExpModel {
     /// prefill runs it, so the first token and the state decode continues
     /// from are classic decode's. The taps are concatenated over the pieces.
     ///
+    /// `cancel` is read before each piece, the first included: once it is set
+    /// no further piece runs, and the result is `None`, with `caches` holding
+    /// only part of the prompt.
+    ///
     /// Used by: the server DFlash burst (`DFlashTargetModel::prefill_burst`).
     pub fn dflash_prefill(
         &self,
@@ -166,7 +172,8 @@ impl Qwen4ExpModel {
         taps: &[usize],
         chunk: impl Into<mlxcel_core::prefill_plan::PrefillChunk>,
         boundary: PrefillSplits,
-    ) -> Qwen4ExpDFlashOutput {
+        cancel: &AtomicBool,
+    ) -> Option<Qwen4ExpDFlashOutput> {
         let shape = mlxcel_core::array_shape(input_ids);
         assert_eq!(shape[0], 1, "Qwen4-Exp DFlash prefill is B = 1");
         let length = shape[1].max(0) as usize;
@@ -177,6 +184,11 @@ impl Qwen4ExpModel {
         let mut parts: Vec<Vec<UniquePtr<MlxArray>>> = taps.iter().map(|_| Vec::new()).collect();
         let mut logits = None;
         for (index, range) in ranges.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            #[cfg(test)]
+            crate::models::prefill_test_support::record_prefill_forward(range.len());
             let ids =
                 mlxcel_core::slice(input_ids, &[0, range.start as i32], &[1, range.end as i32]);
             // Rows of this piece inside the capture window.
@@ -216,11 +228,11 @@ impl Qwen4ExpModel {
                 mlxcel_core::concatenate_many(&refs, 1)
             })
             .collect();
-        Qwen4ExpDFlashOutput {
+        Some(Qwen4ExpDFlashOutput {
             logits: logits.expect("a prefill has at least one piece"),
             hidden_states,
             capture: None,
-        }
+        })
     }
 
     /// One verify block: every row in its decode-equivalent form (the
@@ -314,13 +326,16 @@ impl SpeculativeTarget for crate::vision::Qwen4ExpVLModel {
         caches: &mut [Self::Cache],
         capture_layer_ids: &[usize],
     ) -> Self::VerifyOut {
-        self.text_model.dflash_prefill(
-            verify_input,
-            caches,
-            capture_layer_ids,
-            0,
-            PrefillSplits::NONE,
-        )
+        self.text_model
+            .dflash_prefill(
+                verify_input,
+                caches,
+                capture_layer_ids,
+                0,
+                PrefillSplits::NONE,
+                &AtomicBool::new(false),
+            )
+            .expect("never cancelled")
     }
 
     fn rollback_partial(
