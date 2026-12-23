@@ -456,7 +456,7 @@ pub(crate) fn moe_router_stem(scheme: WeightScheme) -> &'static str {
 /// the layer prefix itself for an empty `weight_prefix` (Gemma 4 keeps its MoE
 /// tensors directly under the layer, #4233). `layer` ends with a dot.
 ///
-/// Used by: `weights::weight_specs` and the recurrent checkpoint validator
+/// Used by: `weights::weight_specs`, `weights::moe_projection_names` and the recurrent checkpoint validator
 /// (`emitter/recurrent_checkpoint.rs`).
 pub(crate) fn moe_tensor_prefix(layer: &str, weight_prefix: &str) -> String {
     if weight_prefix.is_empty() {

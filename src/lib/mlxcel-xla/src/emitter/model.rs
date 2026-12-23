@@ -33,16 +33,19 @@
 //! `embed` matrix (see [`take_lm_head`]); a tied checkpoint emits no such arg and
 //! is byte-identical to before.
 
+use mlxcel_model_spec::quant::QuantSpec;
+
 use super::builder::{Builder, Precision, ProjectionLayout, Ty, Val, precision_from_env};
 use super::config::{
-    BcdtNorm, Config, DeepStackConfig, MoeScoring, MropeLayout, NormStyle, QuantConfig, SsmConfig,
-    SsmKind, WeightScheme,
+    BcdtNorm, Config, DeepStackConfig, MoeScoring, MropeLayout, NormStyle, SsmConfig, SsmKind,
+    WeightScheme,
 };
 use super::delta::{self, DeltaConfig};
 use super::delta_model;
 use super::layer_attn::{AttnWindow, LayerAttn, RopeTableId};
 use super::moe::{self, MoeBiasW, MoeDispatch, MoeLayerW, MoeSharedW, StoredWeight};
-use super::moe_packed::{PackedFormat, PackedParts, PackedProj};
+use super::moe_packed::{ExpertSlot, PackedFormat, PackedParts, PackedProj};
+use super::quant_plan::packed_spec_biases;
 use super::rope;
 use super::ssm::{self, BcdtNormW, Mamba1MixerW, Mamba2MixerW, SsmLayerState, SsmMixerW};
 use super::ssm_rwkv7::Rwkv7MixerW;
@@ -1055,7 +1058,7 @@ fn take_layer_weights(
 
 /// Declare the packed parts of a tensor the graph gathers or slices before
 /// dequantizing: the packed `ui32` weight, then its scales and, for an affine
-/// tensor, its biases ([`QuantConfig::packed_biases`]). A routed
+/// `spec`, its biases ([`packed_spec_biases`]). A routed
 /// expert bank (`experts = Some(E)`) is flattened to one expert per row, a plain
 /// matrix keeps `[out, cols]`.
 #[allow(clippy::too_many_arguments)]
@@ -1063,7 +1066,7 @@ fn take_packed_proj(
     decls: &mut Vec<ArgDecl>,
     idx: &mut usize,
     c: &Config,
-    qc: &QuantConfig,
+    spec: QuantSpec,
     experts: Option<usize>,
     out: usize,
     in_: usize,
@@ -1073,11 +1076,11 @@ fn take_packed_proj(
         Some(e) => vec![e, out * cols],
         None => vec![out, cols],
     };
-    let packed_ty = Ty::new(shape(in_ * qc.bits / 32), "ui32");
-    let meta_ty = Ty::new(shape(in_ / qc.group_size), c.quant_scale_dtype.elt());
+    let packed_ty = Ty::new(shape(in_ * spec.bits / 32), "ui32");
+    let meta_ty = Ty::new(shape(in_ / spec.group_size), c.quant_scale_dtype.elt());
     let packed = take_arg(decls, idx, packed_ty, loc.clone());
     let scales = take_arg(decls, idx, meta_ty.clone(), format!("{loc}.scales"));
-    let format = if qc.packed_biases() {
+    let format = if packed_spec_biases(spec) {
         PackedFormat::Affine {
             biases: take_arg(decls, idx, meta_ty, format!("{loc}.biases")),
         }
@@ -1093,8 +1096,8 @@ fn take_packed_proj(
         experts,
         out,
         in_,
-        bits: qc.bits,
-        group_size: qc.group_size,
+        bits: spec.bits,
+        group_size: spec.group_size,
     }
 }
 
@@ -1108,7 +1111,8 @@ fn take_packed_proj(
 /// routed and shared-expert projection is instead its packed parts, packed then
 /// scales then (affine only) biases, in the same position: a routed bank flattened to
 /// `[E, out * in_packed]` / `[E, out * n_groups]`, a shared projection
-/// `[out, in_packed]` / `[out, n_groups]`. The router and the shared expert's
+/// `[out, in_packed]` / `[out, n_groups]`, each sized by the projection's own spec
+/// (`Config::packed_expert_spec`, issue #4298). The router and the shared expert's
 /// sigmoid gate stay f32 in both modes.
 fn take_moe_weights(decls: &mut Vec<ArgDecl>, idx: &mut usize, c: &Config, li: usize) -> MoeLayerW {
     let m = c.moe.as_ref().expect("a MoE layer has a MoeConfig");
@@ -1116,27 +1120,25 @@ fn take_moe_weights(decls: &mut Vec<ArgDecl>, idx: &mut usize, c: &Config, li: u
     let e = m.n_experts;
     let i = m.intermediate;
     let p = |k: &str| format!("params['layers'][{}]['{}']", li, k);
-    let packed = c.packed_expert_bank().then(|| {
-        c.quantization
-            .as_ref()
-            .expect("the packed expert bank requires a quantized checkpoint")
-    });
-    // One routed (`experts = Some(E)`) or shared (`None`) `[out, in]` projection.
+    // One `[out, in]` projection: of every routed expert, or of the shared one.
     let proj = |decls: &mut Vec<ArgDecl>,
                 idx: &mut usize,
-                experts: Option<usize>,
+                slot: ExpertSlot,
                 out: usize,
                 in_: usize,
-                loc: String| match packed {
-        None => {
-            let shape = match experts {
-                Some(e) => vec![e, out, in_],
-                None => vec![out, in_],
-            };
-            StoredWeight::Dense(take_arg(decls, idx, Ty::f32(shape), loc))
-        }
-        Some(qc) => {
-            StoredWeight::Packed(take_packed_proj(decls, idx, c, qc, experts, out, in_, loc))
+                loc: String| {
+        let experts = (!slot.is_shared()).then_some(e);
+        match c.packed_expert_spec(li, slot) {
+            None => {
+                let shape = match experts {
+                    Some(e) => vec![e, out, in_],
+                    None => vec![out, in_],
+                };
+                StoredWeight::Dense(take_arg(decls, idx, Ty::f32(shape), loc))
+            }
+            Some(spec) => StoredWeight::Packed(take_packed_proj(
+                decls, idx, c, spec, experts, out, in_, loc,
+            )),
         }
     };
     let router = take_arg(decls, idx, Ty::f32(vec![e, h]), p("moe_router"));
@@ -1174,17 +1176,30 @@ fn take_moe_weights(decls: &mut Vec<ArgDecl>, idx: &mut usize, c: &Config, li: u
     let w_gate = m
         .expert_act
         .has_gate()
-        .then(|| proj(decls, idx, Some(e), i, h, p("moe_gate")));
-    let w_up = proj(decls, idx, Some(e), i, h, p("moe_up"));
-    let w_down = proj(decls, idx, Some(e), h, i, p("moe_down"));
+        .then(|| proj(decls, idx, ExpertSlot::Gate, i, h, p("moe_gate")));
+    let w_up = proj(decls, idx, ExpertSlot::Up, i, h, p("moe_up"));
+    let w_down = proj(decls, idx, ExpertSlot::Down, h, i, p("moe_down"));
     let shared = if let Some(sh) = m.shared {
         let is = sh.intermediate;
-        let gate = m
-            .expert_act
-            .has_gate()
-            .then(|| proj(decls, idx, None, is, h, p("moe_shared_gate")));
-        let up = proj(decls, idx, None, is, h, p("moe_shared_up"));
-        let down = proj(decls, idx, None, h, is, p("moe_shared_down"));
+        let gate = m.expert_act.has_gate().then(|| {
+            proj(
+                decls,
+                idx,
+                ExpertSlot::SharedGate,
+                is,
+                h,
+                p("moe_shared_gate"),
+            )
+        });
+        let up = proj(decls, idx, ExpertSlot::SharedUp, is, h, p("moe_shared_up"));
+        let down = proj(
+            decls,
+            idx,
+            ExpertSlot::SharedDown,
+            h,
+            is,
+            p("moe_shared_down"),
+        );
         let expert_gate = if sh.gated {
             Some(take_arg(
                 decls,
@@ -1377,7 +1392,7 @@ pub(crate) fn graph_weight_shapes(
     let mut logical = c.clone();
     logical.projection_layout = ProjectionLayout::OutIn;
     logical.packed_args = false;
-    logical.packed_experts = false;
+    logical.set_packed_experts(None);
     logical.packed_ple = false;
     logical.native_head = false;
     let mut b = Builder::new().with_projection_layout(ProjectionLayout::OutIn);

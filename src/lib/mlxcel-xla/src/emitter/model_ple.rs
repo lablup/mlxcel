@@ -61,7 +61,7 @@ pub(super) fn take_model_weights(
             decls,
             idx,
             c,
-            qc,
+            qc.packed_spec(),
             None,
             input.vocab,
             table_width,

@@ -23,7 +23,10 @@
 //! feature-gated `iree.rs`) so it is unit-tested without the IREE runtime and stays
 //! in lock-step with the emitter's arg order (`emitter::model::take_layer_weights`).
 
-use crate::emitter::{Config, ExpertAct, ExpertBank, MixerKind, MoeScoring, ProjectionLayout};
+use crate::emitter::{
+    Config, ExpertBank, ExpertSlot, MixerKind, MoeConfig, MoeScoring, ProjectionLayout,
+    SharedExpertLayout, packed_spec_biases,
+};
 
 /// One checkpoint weight the loader reads, in the emitter's arg order. Most are a
 /// whole safetensors tensor; a Phi3 checkpoint fuses q/k/v into one `qkv_proj` and
@@ -188,38 +191,120 @@ fn raw_parts(name: &str, biases: bool) -> impl Iterator<Item = (QuantPart, Strin
     .flatten()
 }
 
-/// Push a routed or shared-expert projection (issue #3585): its raw parts when
-/// the bank stays packed ([`Config::packed_expert_bank`]), else one f32 `Whole`.
-fn push_expert(out: &mut Vec<WeightSpec>, cfg: &Config, name: String) {
-    if cfg.packed_expert_bank() {
-        for (part, name) in raw_parts(&name, cfg.packed_bank_biases()) {
-            out.push(WeightSpec::QuantRaw { name, part });
+/// The checkpoint weight of each expert projection of `layer`, routed then
+/// shared, in the emitter's arg order; empty for a layer without a MoE block. A
+/// fused gate/up projection is listed for both of its slots. The one list
+/// [`weight_specs`] uploads and the loader resolves quantization specs for
+/// (issue #4298).
+pub(crate) fn moe_projection_names(cfg: &Config, layer: usize) -> Vec<(ExpertSlot, String)> {
+    let Some(m) = cfg.moe.as_ref().filter(|_| cfg.is_moe_layer(layer)) else {
+        return Vec::new();
+    };
+    let stem = crate::weight_names::scheme_names(cfg.weight_scheme).layer_stem;
+    let p = format!("{stem}{layer}.");
+    let mp = crate::weight_names::moe_tensor_prefix(&p, m.weight_prefix);
+    let gated = m.expert_act.has_gate();
+    let mut out = Vec::new();
+    let mut push = |slot, name: String| out.push((slot, format!("{name}.weight")));
+    match m.names.bank {
+        ExpertBank::Stacked(bank) if gated => {
+            push(ExpertSlot::Gate, format!("{mp}{bank}.gate_proj"));
+            push(ExpertSlot::Up, format!("{mp}{bank}.up_proj"));
+            push(ExpertSlot::Down, format!("{mp}{bank}.down_proj"));
         }
+        ExpertBank::Stacked(bank) => {
+            push(ExpertSlot::Up, format!("{mp}{bank}.fc1"));
+            push(ExpertSlot::Down, format!("{mp}{bank}.fc2"));
+        }
+        ExpertBank::FusedGateUp { gate_up, down } if gated => {
+            push(ExpertSlot::Gate, format!("{mp}{gate_up}"));
+            push(ExpertSlot::Up, format!("{mp}{gate_up}"));
+            push(ExpertSlot::Down, format!("{mp}{down}"));
+        }
+        ExpertBank::FusedGateUp { .. } => {
+            unreachable!("a relu2 expert bank has no gate to fuse")
+        }
+    }
+    if m.shared.is_none() {
+        return out;
+    }
+    match m.names.shared_layout {
+        // GraniteMoeHybrid's `shared_mlp` (issue #4200).
+        SharedExpertLayout::LayerFusedGateUp { gate_up, down } => {
+            push(ExpertSlot::SharedGate, format!("{p}{gate_up}"));
+            push(ExpertSlot::SharedUp, format!("{p}{gate_up}"));
+            push(ExpertSlot::SharedDown, format!("{p}{down}"));
+        }
+        SharedExpertLayout::Split => {
+            let stem = m.names.shared.unwrap_or(if gated {
+                "shared_expert"
+            } else {
+                "shared_experts"
+            });
+            if gated {
+                push(ExpertSlot::SharedGate, format!("{mp}{stem}.gate_proj"));
+            }
+            push(ExpertSlot::SharedUp, format!("{mp}{stem}.up_proj"));
+            push(ExpertSlot::SharedDown, format!("{mp}{stem}.down_proj"));
+        }
+    }
+    out
+}
+
+/// The rows of a fused gate/up tensor that projection `slot` reads; `None`
+/// when it reads a whole tensor.
+fn fused_expert_rows(m: &MoeConfig, slot: ExpertSlot) -> Option<std::ops::Range<usize>> {
+    let intermediate = if slot.is_shared() {
+        let fused = matches!(
+            m.names.shared_layout,
+            SharedExpertLayout::LayerFusedGateUp { .. }
+        );
+        m.shared.filter(|_| fused)?.intermediate
     } else {
-        out.push(WeightSpec::Whole(name));
+        matches!(m.names.bank, ExpertBank::FusedGateUp { .. }).then_some(m.intermediate)?
+    };
+    let rows = mlxcel_model_spec::fused_gate_up::fused_gate_up_rows(intermediate);
+    match slot {
+        ExpertSlot::Gate | ExpertSlot::SharedGate => Some(rows.gate),
+        ExpertSlot::Up | ExpertSlot::SharedUp => Some(rows.up),
+        ExpertSlot::Down | ExpertSlot::SharedDown => None,
     }
 }
 
-/// Push rows `[start, end)` of the projection `name` (`X.weight`) for an arg
-/// the emitter declares like a shared-expert projection: the raw
-/// [`WeightSpec::QuantRawRows`] parts when the bank stays packed, else one f32
-/// [`WeightSpec::StoredRows`] band in the checkpoint's `[out, in]` layout.
-fn push_expert_rows(out: &mut Vec<WeightSpec>, cfg: &Config, name: &str, start: usize, end: usize) {
-    if cfg.packed_expert_bank() {
-        for (part, name) in raw_parts(name, cfg.packed_bank_biases()) {
-            out.push(WeightSpec::QuantRawRows {
+/// Push the expert projections of `layer` ([`moe_projection_names`], issue
+/// #3585), each as its raw parts when the bank stays packed
+/// ([`Config::packed_expert_spec`]), else as one f32 tensor in the checkpoint's
+/// `[out, in]` layout. A fused gate/up tensor is read as the slot's row band.
+fn push_experts(out: &mut Vec<WeightSpec>, cfg: &Config, m: &MoeConfig, layer: usize) {
+    for (slot, name) in moe_projection_names(cfg, layer) {
+        let spec = cfg.packed_expert_spec(layer, slot);
+        match (spec, fused_expert_rows(m, slot)) {
+            // The reader refuses a packed fused bank, so this is f32.
+            (_, Some(rows)) if !slot.is_shared() => out.push(WeightSpec::ExpertRows {
                 name,
-                part,
-                start,
-                end,
-            });
+                start: rows.start,
+                end: rows.end,
+            }),
+            (None, Some(rows)) => out.push(WeightSpec::StoredRows {
+                name,
+                start: rows.start,
+                end: rows.end,
+            }),
+            (None, None) => out.push(WeightSpec::Whole(name)),
+            (Some(spec), rows) => {
+                for (part, name) in raw_parts(&name, packed_spec_biases(spec)) {
+                    out.push(match &rows {
+                        None => WeightSpec::QuantRaw { name, part },
+                        Some(rows) => WeightSpec::QuantRawRows {
+                            name,
+                            part,
+                            start: rows.start,
+                            end: rows.end,
+                        },
+                    });
+                }
+            }
         }
-    } else {
-        out.push(WeightSpec::StoredRows {
-            name: name.to_string(),
-            start,
-            end,
-        });
     }
 }
 
@@ -553,17 +638,7 @@ fn push_kimi_layer_specs_for(
         let mp = format!("{p}mlp.");
         out.push(WeightSpec::Whole(format!("{mp}gate.weight")));
         out.push(WeightSpec::Whole(format!("{mp}e_score_correction_bias")));
-        let expert = |out: &mut Vec<WeightSpec>, name: String| push_expert(out, cfg, name);
-        expert(out, format!("{mp}switch_mlp.gate_proj.weight"));
-        expert(out, format!("{mp}switch_mlp.up_proj.weight"));
-        expert(out, format!("{mp}switch_mlp.down_proj.weight"));
-        if m.shared.is_some() {
-            // The MLX-converted layout names the shared branch `shared_experts`
-            // (plural) and takes it ungated.
-            for name in ["gate_proj", "up_proj", "down_proj"] {
-                expert(out, format!("{mp}shared_experts.{name}.weight"));
-            }
-        }
+        push_experts(out, cfg, m, li);
     }
 }
 
@@ -972,7 +1047,6 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
         if moe_layer {
             let m = cfg.moe.as_ref().expect("a MoE layer has a MoeConfig");
             let mp = crate::weight_names::moe_tensor_prefix(&p, m.weight_prefix);
-            let expert = |out: &mut Vec<WeightSpec>, name: String| push_expert(out, cfg, name);
             let names = m.names;
             let router = names
                 .router
@@ -1003,66 +1077,9 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
             ) {
                 out.push(WeightSpec::Whole(format!("{mp}{}", names.correction_bias)));
             }
-            match (m.expert_act, names.bank) {
-                (
-                    ExpertAct::SwiGlu | ExpertAct::ClampedSwiGlu { .. } | ExpertAct::GeGlu,
-                    ExpertBank::Stacked(bank),
-                ) => {
-                    expert(&mut out, format!("{mp}{bank}.gate_proj.weight"));
-                    expert(&mut out, format!("{mp}{bank}.up_proj.weight"));
-                    expert(&mut out, format!("{mp}{bank}.down_proj.weight"));
-                }
-                (
-                    ExpertAct::SwiGlu | ExpertAct::ClampedSwiGlu { .. } | ExpertAct::GeGlu,
-                    ExpertBank::FusedGateUp { gate_up, down },
-                ) => {
-                    // The reader refuses a packed fused bank, so this is f32.
-                    let rows = mlxcel_model_spec::fused_gate_up::fused_gate_up_rows(m.intermediate);
-                    let fused = format!("{mp}{gate_up}.weight");
-                    for range in [rows.gate, rows.up] {
-                        out.push(WeightSpec::ExpertRows {
-                            name: fused.clone(),
-                            start: range.start,
-                            end: range.end,
-                        });
-                    }
-                    expert(&mut out, format!("{mp}{down}.weight"));
-                }
-                (ExpertAct::Relu2, ExpertBank::Stacked(bank)) => {
-                    expert(&mut out, format!("{mp}{bank}.fc1.weight"));
-                    expert(&mut out, format!("{mp}{bank}.fc2.weight"));
-                }
-                (ExpertAct::Relu2, ExpertBank::FusedGateUp { .. }) => {
-                    unreachable!("a relu2 expert bank has no gate to fuse")
-                }
-            }
-            if let (
-                Some(sh),
-                crate::emitter::SharedExpertLayout::LayerFusedGateUp { gate_up, down },
-            ) = (m.shared, names.shared_layout)
-            {
-                // GraniteMoeHybrid's `shared_mlp` (issue #4200): the gate and up
-                // halves of the fused projection, then its down projection.
-                let rows = mlxcel_model_spec::fused_gate_up::fused_gate_up_rows(sh.intermediate);
-                let fused = format!("{p}{gate_up}.weight");
-                for range in [rows.gate, rows.up] {
-                    push_expert_rows(&mut out, cfg, &fused, range.start, range.end);
-                }
-                expert(&mut out, format!("{p}{down}.weight"));
-            } else if let Some(sh) = m.shared {
-                let stem = names.shared.unwrap_or(if m.expert_act == ExpertAct::Relu2 {
-                    "shared_experts"
-                } else {
-                    "shared_expert"
-                });
-                if m.expert_act.has_gate() {
-                    expert(&mut out, format!("{mp}{stem}.gate_proj.weight"));
-                }
-                expert(&mut out, format!("{mp}{stem}.up_proj.weight"));
-                expert(&mut out, format!("{mp}{stem}.down_proj.weight"));
-                if sh.gated {
-                    out.push(WeightSpec::Whole(format!("{mp}shared_expert_gate.weight")));
-                }
+            push_experts(&mut out, cfg, m, i);
+            if m.shared.is_some_and(|shared| shared.gated) {
+                out.push(WeightSpec::Whole(format!("{mp}shared_expert_gate.weight")));
             }
             // gpt-oss router and stacked expert biases (issue #4198), last,
             // as `take_moe_weights` declares them.
