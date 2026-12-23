@@ -119,8 +119,9 @@ pub fn keyed_draw_eligible(config: &SamplingConfig) -> bool {
 
 /// Whether a row sampled under `config` draws from MLX's global key sequence:
 /// a stochastic sampler outside the keyed scope ([`keyed_draw_eligible`]) or
-/// without a seed. At temperature 0 a sampler draws nothing, unless XTC or a sampler of
-/// the extended chain (dynamic temperature) gates it by a random number.
+/// without a seed. A greedy sampler (temperature 0 or `top_k` 1) draws nothing,
+/// except the random number that gates XTC. Mirostat replaces the whole chain,
+/// XTC and `top_k` included, so only its temperature counts.
 ///
 /// A seeded row for which this holds repeats only when the sequence is
 /// restarted from its seed before the draw (issue #4356).
@@ -130,9 +131,11 @@ pub fn keyed_draw_eligible(config: &SamplingConfig) -> bool {
 #[must_use]
 pub fn draws_from_key_sequence(config: &SamplingConfig) -> bool {
     KeyedDraw::for_row(config, 0).is_none()
-        && (config.temperature > 0.0
-            || config.xtc_probability > 0.0
-            || config.needs_extended_chain())
+        && if config.effective_mirostat() != 0 {
+            config.temperature > 0.0
+        } else {
+            !config.is_greedy_path() || config.xtc_probability > 0.0
+        }
 }
 
 /// Whether `params` describe a stochastic draw with no truncation filter.

@@ -280,10 +280,15 @@ fn a_kept_penalty_state_draws_what_a_fresh_one_draws_after_a_clamp() {
 /// the key sequence other requests read.
 #[test]
 fn a_seeded_greedy_window_leaves_the_key_sequence_alone() {
-    let sampler = SamplingConfig {
+    let temperature_0 = SamplingConfig {
         presence_penalty: 0.2,
         seed: Some(7),
         ..SamplingConfig::greedy()
+    };
+    let top_k_1 = SamplingConfig {
+        temperature: 1.0,
+        top_k: 1,
+        ..temperature_0.clone()
     };
     let next_draws = || {
         let logits = ffi::zeros(&[1, 1, 4096], crate::dtype::FLOAT32);
@@ -293,10 +298,12 @@ fn a_seeded_greedy_window_leaves_the_key_sequence_alone() {
     };
     ffi::random_seed(4356);
     let expected = next_draws();
-    ffi::random_seed(4356);
-    window(&sampler, &[0, 1, 2], &[STEP, STEP, STEP], 4, false);
-    let logits = table_logits(&[0, 1], &[2, 1]);
-    let prompts = [PROMPTS[0].to_vec(), PROMPTS[1].to_vec()];
-    crate::sampling::sample_seed_rows_alone(&logits, &sampler, &prompts);
-    assert_eq!(next_draws(), expected);
+    for (name, sampler) in [("temperature 0", temperature_0), ("top_k 1", top_k_1)] {
+        ffi::random_seed(4356);
+        window(&sampler, &[0, 1, 2], &[STEP, STEP, STEP], 4, false);
+        let logits = table_logits(&[0, 1], &[2, 1]);
+        let prompts = [PROMPTS[0].to_vec(), PROMPTS[1].to_vec()];
+        crate::sampling::sample_seed_rows_alone(&logits, &sampler, &prompts);
+        assert_eq!(next_draws(), expected, "{name}");
+    }
 }
