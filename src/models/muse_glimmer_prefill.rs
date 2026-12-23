@@ -27,6 +27,7 @@
 //! real write position ([`MuseCache::enable_speculative_buffer`]).
 
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mlxcel_core::prefill_plan::{PrefillCaps, PrefillChunk, PrefillPlan, PrefillSplits};
 use mlxcel_core::{MlxArray, UniquePtr};
@@ -43,11 +44,16 @@ impl MuseGlimmerTextWrapper {
     /// rows tells the drafter how many were left out
     /// ([`mlxcel_core::drafter::Drafter::skip_context`]).
     ///
+    /// `cancel` is read before each piece, as classic decode reads it between
+    /// its chunks: once it is set no further piece runs, and the result is
+    /// `None`, with `caches` holding only part of the prompt.
+    ///
     /// No tile padding: the speculative forward pads nothing.
     ///
     /// Used by: the server DFlash burst and window
     /// (`DFlashTargetModel::prefill_burst`) and the offline DFlash2 driver
     /// (`commands::generate_dflash_glimmer`).
+    #[allow(clippy::too_many_arguments)]
     pub fn prefill_speculative_planned(
         &self,
         prompt: &MlxArray,
@@ -56,7 +62,8 @@ impl MuseGlimmerTextWrapper {
         chunk: impl Into<PrefillChunk>,
         boundary: PrefillSplits,
         context_rows: Option<usize>,
-    ) -> VerifyOutput {
+        cancel: &AtomicBool,
+    ) -> Option<VerifyOutput> {
         let length = mlxcel_core::array_shape(prompt)[1].max(0) as usize;
         let caps = PrefillCaps::for_model(self, false);
         let ranges = PrefillPlan::with_prefix(length, 0, boundary, chunk, caps).ranges();
@@ -66,6 +73,7 @@ impl MuseGlimmerTextWrapper {
             capture_layer_ids,
             &ranges,
             context_rows,
+            cancel,
         )
     }
 }
@@ -84,7 +92,8 @@ impl MuseGlimmerTextModel {
         capture_layer_ids: &[usize],
         ranges: &[Range<usize>],
         context_rows: Option<usize>,
-    ) -> VerifyOutput {
+        cancel: &AtomicBool,
+    ) -> Option<VerifyOutput> {
         let length = ranges.last().map_or(0, |range| range.end);
         let first_captured = context_rows.map_or(0, |rows| length.saturating_sub(rows.max(1)));
         // Every sliding cache of a burst is armed alike.
@@ -97,6 +106,9 @@ impl MuseGlimmerTextModel {
             capture_layer_ids.iter().map(|_| Vec::new()).collect();
         let mut logits = None;
         for range in ranges {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
             let (start, end) = (range.start as i32, range.end as i32);
             let piece = mlxcel_core::utils::slice_axis(prompt, 1, start, end);
             // Rows of this piece the drafter reads.
@@ -133,10 +145,10 @@ impl MuseGlimmerTextModel {
             })
             .collect();
         eval_with_caches(hidden_states.iter(), caches);
-        VerifyOutput {
+        Some(VerifyOutput {
             logits: logits.expect("a prefill plan of a non-empty prompt has a piece"),
             hidden_states,
-        }
+        })
     }
 }
 
@@ -167,14 +179,37 @@ fn eval_with_caches<'a>(
 thread_local! {
     /// Input length of every speculative forward on this thread that was not
     /// a verify block, for tests that pin the prefill's partition.
-    pub(super) static PREFILL_FORWARDS: std::cell::RefCell<Vec<usize>> =
+    static PREFILL_FORWARDS: std::cell::RefCell<Vec<usize>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// A flag to set during the forward that brings the record to a length.
+    static CANCEL_AT: std::cell::RefCell<Option<(usize, std::sync::Arc<AtomicBool>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Record a forward of `rows` input rows.
+#[cfg(test)]
+pub(super) fn record_prefill_forward(rows: usize) {
+    let seen = PREFILL_FORWARDS.with_borrow_mut(|seen| {
+        seen.push(rows);
+        seen.len()
+    });
+    let due = CANCEL_AT.with_borrow_mut(|cancel| cancel.take_if(|(at, _)| *at == seen));
+    if let Some((_, flag)) = due {
+        flag.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Set `flag` during the `forward`-th forward of the record, as a client that
+/// leaves while that piece runs.
+#[cfg(test)]
+pub(crate) fn cancel_during_prefill_forward(forward: usize, flag: std::sync::Arc<AtomicBool>) {
+    CANCEL_AT.set(Some((forward, flag)));
 }
 
 /// The recorded lengths since the last call.
 #[cfg(test)]
 pub(crate) fn take_prefill_forwards() -> Vec<usize> {
-    PREFILL_FORWARDS.with(std::cell::RefCell::take)
+    PREFILL_FORWARDS.take()
 }
 
 #[cfg(test)]

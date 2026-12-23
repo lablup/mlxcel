@@ -323,6 +323,7 @@ impl MuseGlimmerTextModel {
                         &[],
                         std::slice::from_ref(&whole),
                         None,
+                        &std::sync::atomic::AtomicBool::new(false),
                     );
                     caches
                 });

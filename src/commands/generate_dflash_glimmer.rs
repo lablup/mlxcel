@@ -27,6 +27,7 @@
 //! exactness gate passes.
 
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use anyhow::{Result, anyhow};
@@ -93,14 +94,17 @@ pub(super) fn run_muse_glimmer(
     let mut caches = target.make_speculative_caches();
     target.enable_speculative_buffers(&mut caches, speculative_buffer_size(block_size));
     let prompt_arr = mlxcel_core::from_slice_i32(prompt_tokens, &[1, prompt_tokens.len() as i32]);
-    let verify_out = target.prefill_speculative_planned(
-        &prompt_arr,
-        &mut caches,
-        &capture_layer_ids,
-        PrefillChunk::process_default(),
-        PrefillSplits::NONE,
-        drafter.context_window(),
-    );
+    let verify_out = target
+        .prefill_speculative_planned(
+            &prompt_arr,
+            &mut caches,
+            &capture_layer_ids,
+            PrefillChunk::process_default(),
+            PrefillSplits::NONE,
+            drafter.context_window(),
+            &AtomicBool::new(false),
+        )
+        .ok_or_else(|| anyhow!("the Muse Glimmer prefill was cancelled"))?;
     drive_round_loop(
         target,
         drafter,

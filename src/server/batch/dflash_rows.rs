@@ -64,7 +64,7 @@ pub(crate) struct RowBurst {
 
 /// Prefill `rows` one by one and run them as one window on `target`, calling
 /// `on_row(index, burst)` as each ends (a row cancelled before its own prefill
-/// is skipped and never reported). Each prompt is forwarded in the pieces
+/// ends is dropped and never reported). Each prompt is forwarded in the pieces
 /// `prefill_chunk` and the row's own splits give it. `block_size` is the
 /// B = 1 ceiling, which sizes each row's speculative buffers as its own burst
 /// would, and `widths` the exact widths per live row count
@@ -112,14 +112,14 @@ where
         .unwrap_or_else(|| target.capture_layer_ids().to_vec());
     let context_rows = drafter.context_window();
     // A request cancelled while earlier rows were prefilled costs no prefill
-    // of its own; its row is not reported.
+    // of its own, and one cancelled during its own costs no further piece;
+    // its row is not reported.
     let mut served: Vec<usize> = Vec::with_capacity(rows.len());
     let live: Vec<DFlashRow<'_, T::Cache>> = rows
         .iter()
         .enumerate()
         .filter(|(_, row)| !row.cancel.load(Ordering::Relaxed))
-        .map(|(index, row)| {
-            served.push(index);
+        .filter_map(|(index, row)| {
             let mut caches = target.make_dflash_caches();
             target.enable_speculative_buffers(&mut caches, block_size as usize);
             let input = mlxcel_core::from_slice_i32(&row.prompt, &[1, row.prompt.len() as i32]);
@@ -133,7 +133,9 @@ where
                 prefill_chunk,
                 row.prefill_splits,
                 context_rows,
-            );
+                &row.cancel,
+            )?;
+            served.push(index);
             let hidden = concat_captured_hidden(out.hidden_states());
             let first_hidden_start =
                 first_context_start(T::first_hidden_rows(), row.prompt.len(), &hidden);
@@ -145,14 +147,14 @@ where
                 sampling,
                 std::slice::from_ref(&row.prompt),
             );
-            DFlashRow {
+            Some(DFlashRow {
                 caches,
                 first_bonus: first[0],
                 first_hidden: hidden,
                 first_hidden_start,
                 max_tokens: row.max_tokens,
                 cancel: &row.cancel,
-            }
+            })
         })
         .collect();
     let first_bonus: Vec<i32> = live.iter().map(|row| row.first_bonus).collect();
@@ -374,7 +376,7 @@ pub(super) fn run_row_window(
     };
     for seq in waiting.into_iter().flatten() {
         finished.push(failed_row(&seq));
-        // Cancelled before its prefill: dropped, as admission drops a
+        // Cancelled before its prefill ended: dropped, as admission drops a
         // cancelled queue head.
         if !seq.cancelled.load(Ordering::Relaxed) {
             emit_error_and_finalize(ctx.reborrow(), seq, &reason);

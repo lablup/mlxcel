@@ -496,6 +496,91 @@ fn glimmer_bursts_forward_each_requests_classic_plan() {
     }
 }
 
+/// A Muse Glimmer request cancelled between two pieces of its prefill ends as
+/// a classic one does (issue #4308): no token and no result, its slot released,
+/// nothing of it in the prompt cache, and the drafter kept for the next burst.
+/// A window answers its other rows.
+#[test]
+fn a_glimmer_request_cancelled_during_its_prefill_leaves_nothing_behind() {
+    use super::scheduler_model_owned_cache_tests::{cache_ctx, prompt, test_store};
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _runtime = crate::initialize_runtime();
+    let block_size = 7;
+    for rows in [1, 3] {
+        let model = super::scheduler_muse_glimmer_support::tiny_muse_model();
+        model.text.seed_window_verdicts(4, block_size);
+        let store = test_store();
+        let mut sched = scheduler_over(
+            LoadedModel::MuseGlimmerVLM(model),
+            Some(missing_drafter_dflash_dispatch(block_size as u32)),
+        )
+        .with_prefill_chunk_policy(mlxcel_core::prefill_plan::PrefillChunkPolicy::resolve(
+            Some(10),
+        ))
+        .with_prompt_cache(Some(store.clone()));
+        sched.speculative_drafter_slot.restore_unused(Box::new(
+            crate::models::muse_glimmer::drafter_backoff_tests::ScriptedDrafter {
+                propose: Box::new(|_, _| 0),
+                cost: Duration::ZERO,
+                window: Some(6),
+                seen: Default::default(),
+            },
+        ));
+        let answers: Vec<_> = (0..rows)
+            .map(|row| enqueue_for(&mut sched, &prompt(40 + row), SamplingConfig::greedy(), 3))
+            .collect();
+        let (ids, flags): (Vec<_>, Vec<_>) = sched
+            .prefill_queue
+            .iter()
+            .map(|seq| (seq.seq_id, seq.cancelled.clone()))
+            .unzip();
+        // Only the leaving request may use the prompt cache, so the store
+        // shows what it donates.
+        sched.prompt_cache_seq_ctx.insert(ids[0], cache_ctx());
+        crate::models::muse_glimmer::take_prefill_forwards();
+        crate::models::muse_glimmer::cancel_during_prefill_forward(2, flags[0].clone());
+        let BatchSchedulerAction::Prefill(id) = sched.decide_action() else {
+            panic!("queued requests must schedule a prefill");
+        };
+        sched.execute_prefill_action(id);
+        let forwards = crate::models::muse_glimmer::take_prefill_forwards();
+        assert_eq!(forwards[..2], [10, 10]);
+        if rows == 1 {
+            assert_eq!(forwards.len(), 2, "no piece after the cancel");
+        }
+        assert!(sched.prefill_queue.is_empty());
+        assert!(sched.active_batch.is_empty());
+        assert_eq!(store.stats().entries, 0);
+        assert!(sched.prompt_cache_seq_ctx.is_empty());
+        for id in ids {
+            assert!(sched.engine.pool().get(id).is_none(), "{id} holds a slot");
+        }
+        assert_eq!(
+            sched
+                .batch_observability
+                .sequences_completed
+                .load(std::sync::atomic::Ordering::Relaxed),
+            rows as u64
+        );
+        assert!(sched.speculative_drafter_slot.take().is_some());
+        for (row, rx) in answers.iter().enumerate() {
+            let events: Vec<_> = rx.try_iter().collect();
+            let done = events
+                .iter()
+                .any(|event| matches!(event, GenerateEvent::Done(_)));
+            assert_eq!(done, row > 0, "row {row} of {rows}");
+            if row == 0 {
+                assert!(
+                    events
+                        .iter()
+                        .all(|event| matches!(event, GenerateEvent::Error(_))),
+                    "a cancelled request emits no token"
+                );
+            }
+        }
+    }
+}
+
 /// The rule stays off for every other DFlash target: a rectangular batched
 /// cache needs one prompt length and one budget.
 #[test]

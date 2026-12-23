@@ -27,7 +27,7 @@ use mlxcel_core::weights::WeightMap;
 use super::*;
 use crate::models::embedding_test_support::mlx_test_guard;
 use crate::models::muse_glimmer::speculative_tests::spec_model;
-use crate::models::muse_glimmer::take_prefill_forwards;
+use crate::models::muse_glimmer::{cancel_during_prefill_forward, take_prefill_forwards};
 use crate::server::SpeculativeDispatch;
 use crate::server::batch::dflash_rows::{RowRequest, run_dflash_rows_on_target};
 
@@ -240,7 +240,9 @@ fn the_burst_prefill_projects_the_last_row_only() {
                 PrefillChunk::fixed(chunk),
                 splits,
                 None,
+                &AtomicBool::new(false),
             );
+            let out = out.expect("not cancelled");
             assert_eq!(mlxcel_core::array_shape(&out.logits)[..2], [1, 1]);
         }
     }
@@ -289,4 +291,98 @@ fn the_drafter_sees_the_same_context_rows_at_the_same_positions() {
             }
         }
     }
+}
+
+/// A request cancelled while a piece of its prefill runs forwards no further
+/// piece, as a B = 1 burst and as a window row (issue #4308). It hands the
+/// drafter no context and emits no token, the drafter is back in its slot, and
+/// the other rows get the tokens they get without the cancel.
+#[test]
+fn a_cancel_during_the_prefill_stops_at_the_next_piece() {
+    let _guard = mlx_test_guard();
+    let _runtime = crate::initialize_runtime();
+    let target = MuseGlimmerTextWrapper::new(spec_model(4));
+    let chunk = PrefillChunk::fixed(5);
+    let recorder = |seen: &Rc<RefCell<Vec<Context>>>| {
+        Box::new(ContextRecorder {
+            window: Some(4),
+            skipped: 0,
+            seen: seen.clone(),
+        })
+    };
+    let pieces: Vec<Vec<usize>> = prompts()
+        .iter()
+        .map(|(prompt, splits)| single(&target, prompt, *splits, chunk, Some(4)).forwards)
+        .collect();
+    let long = 1;
+    assert!(pieces[long].len() > 2, "{pieces:?}");
+
+    let (prompt, splits) = &prompts()[long];
+    let cancel = Arc::new(AtomicBool::new(false));
+    let seen = Rc::<RefCell<Vec<Context>>>::default();
+    let mut slot = WorkerDrafterSlot::from_dispatch(&SpeculativeDispatch::Disabled);
+    take_prefill_forwards();
+    cancel_during_prefill_forward(2, cancel.clone());
+    let run = run_dflash_on_target(
+        &target,
+        prompt,
+        &SamplingConfig::greedy(),
+        &[],
+        &[],
+        recorder(&seen),
+        4,
+        6,
+        &mut slot,
+        &cancel,
+        &Default::default(),
+        (chunk, *splits),
+        None,
+    );
+    assert!(matches!(run, Err(BurstOutcome::Error(reason)) if reason.contains("cancelled")));
+    assert_eq!(take_prefill_forwards(), pieces[long][..2]);
+    assert!(seen.borrow().is_empty());
+    assert!(slot.take().is_some(), "the drafter is back in its slot");
+
+    let window = |leaves: Option<usize>| {
+        let rows: Vec<RowRequest> = prompts()
+            .into_iter()
+            .map(|(prompt, prefill_splits)| RowRequest {
+                prompt,
+                prefill_splits,
+                max_tokens: 6,
+                cancel: Arc::default(),
+            })
+            .collect();
+        let seen = Rc::<RefCell<Vec<Context>>>::default();
+        let mut slot = WorkerDrafterSlot::from_dispatch(&SpeculativeDispatch::Disabled);
+        let mut tokens = vec![None; rows.len()];
+        take_prefill_forwards();
+        if let Some(row) = leaves {
+            let before: usize = pieces[..row].iter().map(Vec::len).sum();
+            cancel_during_prefill_forward(before + 2, rows[row].cancel.clone());
+        }
+        let run = run_dflash_rows_on_target(
+            &target,
+            &rows,
+            &SamplingConfig::greedy(),
+            &[],
+            recorder(&seen),
+            chunk,
+            4,
+            vec![vec![2, 3, 4]; rows.len() + 1],
+            &mut slot,
+            &mut |row, burst| tokens[row] = Some(burst.tokens),
+        );
+        assert!(run.is_ok(), "the window runs");
+        assert!(slot.take().is_some(), "the drafter is back in its slot");
+        (take_prefill_forwards(), tokens)
+    };
+    let (_, mut expected) = window(None);
+    assert!(expected.iter().all(Option::is_some));
+    let (forwards, tokens) = window(Some(long));
+    let mut planned = pieces.clone();
+    planned[long].truncate(2);
+    assert_eq!(forwards, planned.concat());
+    expected[long] = None;
+    assert_eq!(tokens, expected);
 }

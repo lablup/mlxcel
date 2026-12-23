@@ -303,7 +303,7 @@ impl MuseGlimmerTextModel {
         let shape = mlxcel_core::array_shape(&h);
         #[cfg(test)]
         if !verify {
-            super::prefill::PREFILL_FORWARDS.with_borrow_mut(|seen| seen.push(shape[1] as usize));
+            super::prefill::record_prefill_forward(shape[1] as usize);
         }
         let hidden_dtype = mlxcel_core::array_dtype(&h);
         let mut hidden_slots: Vec<Option<UniquePtr<MlxArray>>> =
@@ -619,6 +619,7 @@ impl MuseGlimmerTextModel {
             &[],
             std::slice::from_ref(&whole),
             None,
+            &std::sync::atomic::AtomicBool::new(false),
         );
         let out = self.forward_speculative(&as_input(block), &mut block_caches, &[], true);
         let block_positions: Vec<Vec<u8>> = (0..block_size)

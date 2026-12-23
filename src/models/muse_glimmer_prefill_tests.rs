@@ -114,8 +114,16 @@ fn planned_prefill_matches_classic(model: &MuseGlimmerTextModel, exact_blocks: b
 
         let mut burst = model.make_speculative_caches();
         model.enable_speculative_buffers(&mut burst, speculative_buffer_size(4));
-        let out =
-            model.prefill_speculative_ranges(&ids(&prompt), &mut burst, &[0, 1], &ranges, None);
+        let out = model
+            .prefill_speculative_ranges(
+                &ids(&prompt),
+                &mut burst,
+                &[0, 1],
+                &ranges,
+                None,
+                &AtomicBool::new(false),
+            )
+            .expect("not cancelled");
         assert_eq!(
             mlxcel_core::array_shape(&out.logits),
             [1, 1, VOCAB as i32],
@@ -204,7 +212,15 @@ fn a_bounded_capture_keeps_the_newest_prompt_rows() {
             let mut caches = model.make_speculative_caches();
             let ranges = ranges(chunk, &[], len);
             model
-                .prefill_speculative_ranges(&ids(&prompt), &mut caches, &[0, 1], &ranges, window)
+                .prefill_speculative_ranges(
+                    &ids(&prompt),
+                    &mut caches,
+                    &[0, 1],
+                    &ranges,
+                    window,
+                    &AtomicBool::new(false),
+                )
+                .expect("not cancelled")
                 .hidden_states
         };
         let all = capture(None);
