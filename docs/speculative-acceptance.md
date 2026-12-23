@@ -254,7 +254,7 @@ Notes:
 
 - Only Glimmer 1.0's affine weights take the row-invariant product. Glimmer 1.5's group-256 FP32-scale weights always run the `0` route, so on 1.5 the switch changes nothing.
 - Without a drafter, the default and `0` are the same; only `always` changes anything.
-- To compare texts with a drafter-less server, start that server with `--no-cache-prompt`. A request that continues from a cached prefix splits its prefill at another row and can print different text; the drafter burst always prefills cold.
+- A burst prefills its prompt in the pieces the same server's classic decode uses for a cold request (issue #4308): `--prefill-chunk-size` pieces, and with the prompt cache on also the split at a chat prompt's history boundary. So compare servers with the same chunk size and the same prompt-cache setting. To compare texts over repeated prompts, start both with `--no-cache-prompt`: a request that continues from a cached prefix starts its prefill at another row and can print different text, while the drafter burst always prefills cold. Send the drafter-less server its requests one at a time as well: with long prompts in flight together its own greedy text can differ from what it prints for the same request alone, under `always` too. The drafter server printed the same text either way (2026-12-23, 14 prompts of 1556 to 9001 tokens).
 - The value is read once per process. A variable you set wins over a tuning profile.
 - `MLXCEL_MTP_ALLOW_INEXACT=1` skips the exactness gate instead; it is faster still but gives up the guarantee that speculative text equals any classic decode.
 
