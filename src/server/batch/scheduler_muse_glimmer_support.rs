@@ -237,7 +237,7 @@ fn tiny_weights(config: &MuseGlimmerConfig) -> WeightMap {
     weights
 }
 
-fn tiny_muse_model() -> MuseGlimmerVlmModel {
+pub(super) fn tiny_muse_model() -> MuseGlimmerVlmModel {
     let config = tiny_config();
     let weights = tiny_weights(&config);
     let text_model = match MuseGlimmerTextModel::from_weights(

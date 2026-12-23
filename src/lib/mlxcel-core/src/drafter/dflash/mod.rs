@@ -79,6 +79,8 @@ pub mod round_loop;
 /// DFlash speculative-decoding round-loop driver, B > 1 with continuous
 /// batching and per-row GDN-aware rollback (sub-13).
 pub mod round_loop_batched;
+/// DFlash round loop over a window of rows with separate caches (issue #4260).
+pub mod round_loop_rows;
 /// Sampled acceptance for a deterministic draft (issue #3436).
 pub mod sampled_verify;
 /// The tensors of a DFlash drafter against its config (issues #3944 and #4048).
@@ -106,6 +108,9 @@ pub use round_loop::{
     DEFAULT_BLOCK_SIZE, DEFAULT_MASK_TOKEN_ID, DFlashGenerator, DFlashRunOutput, SpeculativeTarget,
 };
 pub use round_loop_batched::{DFlashBatchedGenerator, DFlashBatchedRunOutput};
+pub use round_loop_rows::{
+    DFlashRow, DFlashRowOutput, DFlashRowsGenerator, DFlashRowsSummary, RowSpeculativeTarget,
+};
 
 use crate::ffi::{self, MlxArray};
 

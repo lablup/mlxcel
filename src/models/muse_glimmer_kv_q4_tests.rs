@@ -18,7 +18,7 @@
 //! and the prompt-cache snapshot of the scheduler-owned state.
 
 use mlxcel_core::cache::{KVCacheMode, LayerState, LayerStateForward};
-use mlxcel_core::drafter::dflash::SpeculativeTarget;
+use mlxcel_core::drafter::dflash::{RowSpeculativeTarget, SpeculativeTarget};
 use mlxcel_core::generate::LanguageModel;
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
@@ -293,24 +293,35 @@ fn q4_storage_reproduces_the_glimmer_1_5_round_trip() {
     assert!(max_abs_diff(&got_k, &want_k) < 1e-5);
 }
 
-/// Two equal-length rows prefilled alone stack into one batched cache with
-/// their Q4 global layer (sidecars included), and each row of a batched
-/// verify block reads what its own B = 1 caches read.
+/// Two rows of different lengths with Q4 global layers verify one block in one
+/// forward, each on its own cache, and read what their own B = 1 caches read.
 #[test]
-fn q4_rows_stack_for_a_batched_dflash_window() {
+fn q4_rows_verify_in_one_window_forward() {
     let _guard = mlx_test_guard();
     let wrapper = q4_wrapper();
     let prompts: Vec<Vec<i32>> = (0..2)
-        .map(|r| (0..24).map(|i| (i * 3 + r * 5 + 1) % VOCAB).collect())
+        .map(|r| {
+            (0..24 - 5 * r)
+                .map(|i| (i * 3 + r * 5 + 1) % VOCAB)
+                .collect()
+        })
         .collect();
     let blocks: [&[i32]; 2] = [&[4, 5, 6, 7], &[1, 0, 3, 2]];
 
-    let (mut caches, _) = wrapper
-        .prefill_rows_for_batched_burst(&prompts, &[], 4)
-        .expect("Q4 rows stack");
-    assert_eq!(standard_mode(&caches[1]), Some(KVCacheMode::Q4));
+    let mut caches: Vec<Vec<MuseCache>> = prompts
+        .iter()
+        .map(|prompt| {
+            let mut row = wrapper.make_speculative_caches();
+            wrapper.enable_speculative_buffers(&mut row, speculative_buffer_size(4));
+            let _ = wrapper.verify_forward(&ids(prompt), &mut row);
+            row
+        })
+        .collect();
+    assert_eq!(standard_mode(&caches[1][1]), Some(KVCacheMode::Q4));
     let flat: Vec<i32> = blocks.iter().flat_map(|b| b.iter().copied()).collect();
-    let batched = wrapper.verify_forward(&mlxcel_core::from_slice_i32(&flat, &[2, 4]), &mut caches);
+    let mut rows: Vec<&mut [MuseCache]> = caches.iter_mut().map(Vec::as_mut_slice).collect();
+    let batched =
+        wrapper.verify_forward_rows(&mlxcel_core::from_slice_i32(&flat, &[2, 4]), &mut rows, &[]);
 
     for (r, prompt) in prompts.iter().enumerate() {
         let mut solo = wrapper.make_speculative_caches();

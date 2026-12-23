@@ -42,12 +42,14 @@ greedy target decoding, subject to the block-versus-chain exactness probe
 below, including past the 2048-token sliding window of the target's rotating
 caches.
 
-Its verify width is the one adaptive width in the DFlash loop, so the probe
-runs more than once: the round loop warms up at the drafter's declared depth
-of four rows and widens to the requested ceiling only when a measurement
-window pays for it, and the gate clears both widths before the burst engages.
-Probing the ceiling alone would admit the warm-up width unmeasured, which is
-not a formality: the forward width selects which quantized-matmul kernel MLX
+Its verify width is adaptive, so the probe runs more than once: the round loop
+starts at the drafter's declared depth of four rows and each round picks among
+that width, the requested ceiling and a classic decode step (no draft) by
+measured tokens per millisecond (issue #4260), and the gate clears both widths
+before the burst engages. A window of concurrent requests picks the same way
+among the widths from 4 down to 2 that passed the gate at its current number of
+rows, and among the B = 1 widths once one row is left. Probing the ceiling alone would admit the other widths unmeasured, which
+is not a formality: the forward width selects which quantized-matmul kernel MLX
 dispatches, and `docs/benchmarks.md` records the same comparison reading
 20.6 percent disagreement at width 8 and 0.0 percent at width 32.
 
@@ -224,14 +226,21 @@ On Metal a Glimmer target can verify a drafter's block in two ways, and the swit
 
 Cost and speed, measured on an M3 Ultra with Glimmer 1.0 (`muse-glimmer-30b-4bit`, `docs/benchmark_results/muse-glimmer-row-invariant-verify-m3ultra-2026-12-22.md`):
 
-- Default: one verify step of 4 rows costs 35.6 ms and 8 rows 42.5 ms, against 27.9 ms for a classic step. With equal-length prompts the server decodes 41.5, 58.3 and 66.8 tok/s at B = 1, 2 and 4 against 34.7, 41.0 and 46.4 classic. A drafter-less server's text can differ from the drafter's after a few hundred characters.
-- `always`: classic decode loses 12 to 14% at B = 1 and 24% at B = 4. The drafter's own speed is unchanged.
-- `0`: every extra verify row costs about 7 ms, so the drafter was slower than classic decode at B = 1 and 4 (#4172 numbers: 33.8 and 38.9 against 36.4 and 46.9 tok/s).
+- Default: one verify step of 4 rows costs 35.6 ms and 8 rows 42.5 ms, against 27.9 ms for a classic step. Since issue #4260 the server decodes equal-length prompts at 46.8, 72.9 and 107.9 tok/s at B = 1, 2 and 4 against 36.0, 42.2 and 46.5 classic, and chat prompts of different lengths at 50.2, 76.7 and 97.1 against 36.1, 42.3 and 47.3 (`docs/benchmark_results/muse-glimmer-drafter-backoff-m3ultra-2026-12-23.md`). A drafter-less server's text can differ from the drafter's after a few hundred characters.
+- `always`: classic decode loses 12 to 14% at B = 1 and 24% at B = 4. With the drafter, greedy equal-length prompts run about as fast as under the default (46.8 and 108.2 tok/s at B = 1 and 4), and sampled B = 1 drops from 36.6 to 33.2 (record of 2026-12-23).
+- `0`: every extra verify row costs about 7 ms, so drafting rarely pays. The burst falls back to classic steps, which here cost the same as default classic decode: 35.9 tok/s at B = 1 and 79.6 at B = 4 on the equal-length prompts.
+
+Classic steps inside a burst (issue #4260). A burst whose drafter does not pay runs classic steps instead of drafted rounds. When that switch happens depends on measured times, so it must not change what the stream prints:
+
+- Greedy requests, and requests with a `seed`, run those steps on the same kernel as the verify rows. Their text is the one in the table above, wherever the burst switches. With the default value such a step costs 33.2 ms against 28.0 ms for a decode step without a drafter, so a greedy burst that stops drafting runs at the speed of an `always` server's classic decode, not of a drafter-less one (0.86x default classic when nearly every round is a classic step; no prompt in the record above came to that).
+- Requests with `temperature > 0` and no `seed` have no text to reproduce (their first token is a fresh draw, whatever [acceptance rule](#argmax-against-argmax-mtp-dflash-dspark-and-the-muse-glimmer-assistant) the drafter runs under), so a B = 1 burst takes MLX's one-row `qmv` there, at the cost of plain classic decode. `always` keeps them on the row-invariant product.
+- Requests that share a window (up to `--parallel` rows, prompt lengths and `max_tokens` may differ) print the text of their own B = 1 burst. The rows share one weight product per step, which is exact at every row count and width the startup gate passed; the loop uses no other.
 
 Notes:
 
 - Only Glimmer 1.0's affine weights take the row-invariant product. Glimmer 1.5's group-256 FP32-scale weights always run the `0` route, so on 1.5 the switch changes nothing.
 - Without a drafter, the default and `0` are the same; only `always` changes anything.
+- To compare texts with a drafter-less server, start that server with `--no-cache-prompt`. A request that continues from a cached prefix splits its prefill at another row and can print different text; the drafter burst always prefills cold.
 - The value is read once per process. A variable you set wins over a tuning profile.
 - `MLXCEL_MTP_ALLOW_INEXACT=1` skips the exactness gate instead; it is faster still but gives up the guarantee that speculative text equals any classic decode.
 
@@ -243,7 +252,7 @@ mlxcel tune --serving -m models/muse-glimmer-30b-4bit --include-numeric \
   --serve-arg=--model-draft --serve-arg=models/Muse-Glimmer-30B-assistant --parallel 4
 ```
 
-Each candidate server measures the exactness gates at startup (about 3 minutes at `--parallel 4`), so this search takes three server starts plus the rerun of the winner. The tuner's load is greedy random-word text; if your traffic is sampled or has long repeated spans, check the result against it. A profile written this way applies the value to later starts of that model on that device (see [`tuning-profiles.md`](tuning-profiles.md)).
+Each candidate server measures the exactness gates at startup (about 75 seconds at `--parallel 4`), so this search takes three server starts plus the rerun of the winner. The tuner's load is greedy random-word text; if your traffic is sampled or has long repeated spans, check the result against it. A profile written this way applies the value to later starts of that model on that device (see [`tuning-profiles.md`](tuning-profiles.md)).
 
 ## Reading a run
 

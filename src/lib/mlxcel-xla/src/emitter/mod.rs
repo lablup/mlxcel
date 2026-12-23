@@ -2518,7 +2518,7 @@ mod tests {
             let mlir_path = directory.join(format!("{name}.mlir"));
             let vmfb_path = directory.join(format!("{name}.vmfb"));
             std::fs::write(&mlir_path, graph).unwrap();
-            let output = std::process::Command::new(&compiler)
+            let output = crate::tool_process::tool_command(&compiler)
                 .arg(&mlir_path)
                 .args([
                     "--iree-hal-target-device=local",
