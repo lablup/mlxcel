@@ -152,6 +152,8 @@ mod packed_layer_tests;
 mod plamo2_tests;
 #[cfg(test)]
 mod recurrent_gemma_tests;
+#[cfg(all(test, target_os = "macos"))]
+mod recurrent_metal_compile_tests;
 #[cfg(test)]
 mod recurrent_ragged_tests;
 #[cfg(test)]

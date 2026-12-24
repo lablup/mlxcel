@@ -2401,7 +2401,9 @@ pub(crate) struct ServeArgs {
     /// dense-natural-backend) models under the paged decode backend (the
     /// `--n-parallel > 1` default). Model-owned and quantized families keep
     /// dense caches and ignore it. Defaults to `auto` so the batched-decode
-    /// default is memory-guarded. Also reads `MLXCEL_KV_CACHE_BUDGET`.
+    /// default is memory-guarded. On CUDA with the startup memory plan, a byte
+    /// count caps the planned KV budget and keeps the plan (#4313). Also reads
+    /// `MLXCEL_KV_CACHE_BUDGET`.
     #[arg(
         long = "kv-cache-budget",
         env = "MLXCEL_KV_CACHE_BUDGET",
@@ -2437,10 +2439,10 @@ pub(crate) struct ServeArgs {
     /// load, the server profiles one prefill and sizes the paged KV pool from
     /// `utilization * total - (weights + activation peak + cache limit)`,
     /// bounded by free memory, and refuses to start when `--parallel`
-    /// sequences at the per-slot context do not fit. Read only with
-    /// `--kv-cache-budget auto`; an explicit budget wins. CUDA only: Metal and
-    /// ROCm ignore it. Defaults to 0.90. Also reads
-    /// `MLXCEL_GPU_MEMORY_UTILIZATION`.
+    /// sequences at the per-slot context do not fit. Read with
+    /// `--kv-cache-budget auto` or a byte count, which caps the planned KV
+    /// budget (#4313); not read with `none`. CUDA only: Metal and ROCm ignore
+    /// it. Defaults to 0.90. Also reads `MLXCEL_GPU_MEMORY_UTILIZATION`.
     #[arg(
         long = "gpu-memory-utilization",
         env = "MLXCEL_GPU_MEMORY_UTILIZATION",

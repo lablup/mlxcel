@@ -75,9 +75,12 @@ impl BatchScheduler {
     /// delegation below only clears the bookkeeping. The predicate is the turn
     /// having a boundary, not this burst capturing it
     /// (`burst_boundary_captured`): a regenerated turn captures nothing, yet
-    /// its end entry would still be the next turn's longest match. Raw
-    /// completions, turns without a boundary, detached-KV families and
-    /// `MLXCEL_PROMPT_CACHE_DECODED_TAIL=1` keep the end-of-generation entry.
+    /// its end entry would still be the next turn's longest match. A
+    /// request without a boundary stores nothing here either when its burst
+    /// captured the prompt end (#4228, #4337: `store_burst_prefill_capture`
+    /// records it). Such a request on another target or drafter, detached-KV
+    /// families and `MLXCEL_PROMPT_CACHE_DECODED_TAIL=1` keep the
+    /// end-of-generation entry.
     pub(super) fn donate_finished_burst_cache(
         &mut self,
         seq_id: SequenceId,
@@ -160,12 +163,13 @@ impl BatchScheduler {
     ///
     /// The classic prefill stores the state at the chat history boundary
     /// (#1143), and the next chat turn of a snapshot family resumes there. A
-    /// burst runs its prefill inside the drafter target. A B=1 slice on a
-    /// target whose prefill takes a capture (Mellum, Nemotron-H, Qwen 3.5, Qwen3.8-Flash-Next)
-    /// stores the boundary snapshot during that prefill (issue #3922) and is
-    /// recorded in `burst_boundary_captured`, so it does not log. The B>1
-    /// batched burst, the legacy run-to-completion burst and the other
-    /// drafter targets capture nothing, and the turn's end-of-generation entry
+    /// burst runs its prefill inside the drafter target. A B=1 MTP burst on a
+    /// target whose prefill takes a capture (Mellum, Nemotron-H, Qwen 3.5,
+    /// Qwen3.8-Flash-Next), sliced or run to completion (#4337), stores the
+    /// boundary snapshot during that prefill (issue #3922) and is recorded in
+    /// `burst_boundary_captured`, so it does not log. The B>1 batched burst,
+    /// the DFlash burst and the other drafter targets capture nothing, and the
+    /// turn's end-of-generation entry
     /// is not stored either (#3934, the #3040 rule), so the next chat turn
     /// resumes only from a boundary snapshot an earlier request stored, or
     /// prefills cold.
@@ -194,8 +198,7 @@ impl BatchScheduler {
                 "prompt-cache: a speculative (--model-draft) chat turn stores no history-boundary \
                  snapshot, and no end-of-generation entry either (its decode-written rows \
                  reproduce no cold run), so the next chat turn resumes from a boundary snapshot an \
-                 earlier request stored or prefills cold; raw completion chains still reuse the \
-                 end-of-generation entry (logged once per process)"
+                 earlier request stored or prefills cold (logged once per process)"
             );
         }
     }
