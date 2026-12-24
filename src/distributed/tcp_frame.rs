@@ -58,6 +58,12 @@ use super::frame_protection::{
 };
 use super::transport::{MessageKind, TransportMessage};
 
+/// How long a frame may stop in its body. Its sender writes the frame in one
+/// piece, so a longer silence means that its host or the link is gone. Without
+/// the limit the reader would keep the buffer of the whole frame, and its place
+/// among the connections.
+const BODY_STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// An authenticated frame whose kind byte this build does not know. The
 /// peer sealed it, so this is not tampering but a version-skewed member
 /// (#2708); the transport closes the connection and logs it through the
@@ -89,6 +95,11 @@ pub struct ProtectedStream {
 }
 
 impl ProtectedStream {
+    #[cfg(test)]
+    pub fn socket(&self) -> socket2::SockRef<'_> {
+        socket2::SockRef::from(&self.stream)
+    }
+
     /// A connection without per-frame protection (no cluster auth).
     pub fn plain(stream: TcpStream) -> Self {
         Self {
@@ -203,6 +214,17 @@ impl ProtectedStream {
     /// The oversize check still runs on the header alone and is deliberately
     /// not an authentication failure. A plain stream parses the kind first.
     pub async fn read_frame(&mut self, max_frame_size: usize) -> Result<(MessageKind, BytesMut)> {
+        self.read_frame_counting(max_frame_size, |_| {}).await
+    }
+
+    /// [`Self::read_frame`], calling `received` with the size of each piece of
+    /// the body as it arrives. Those bytes are not authenticated yet. A body of
+    /// which nothing arrives for [`BODY_STALL_LIMIT`] is an error.
+    pub async fn read_frame_counting(
+        &mut self,
+        max_frame_size: usize,
+        received: impl Fn(usize),
+    ) -> Result<(MessageKind, BytesMut)> {
         let mut header = [0u8; FRAME_HEADER_LEN];
         self.stream
             .read_exact(&mut header)
@@ -223,10 +245,21 @@ impl ProtectedStream {
             .as_ref()
             .map_or(0, |(_, opener)| opener.tag_len());
         let mut body = BytesMut::zeroed(len + tag_len);
-        self.stream
-            .read_exact(&mut body)
-            .await
-            .context("read frame payload")?;
+        let mut filled = 0;
+        while filled < body.len() {
+            let read = self.stream.read(&mut body[filled..]);
+            let read = tokio::time::timeout(BODY_STALL_LIMIT, read).await;
+            let read = read
+                .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))
+                .and_then(|read| read)
+                .context("read frame payload")?;
+            if read == 0 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof))
+                    .context("read frame payload");
+            }
+            received(read);
+            filled += read;
+        }
         let kind = match (self.codec.as_mut(), plain_kind) {
             (Some((_, opener)), _) => {
                 let payload_len = opener.open(&header, &mut body)?;

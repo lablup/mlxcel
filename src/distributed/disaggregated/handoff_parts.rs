@@ -47,12 +47,38 @@ pub(super) fn part_payload(max_frame: usize) -> usize {
     PART_BYTES.min(frame_payload(max_frame).saturating_sub(8))
 }
 
+/// Free `payload` on another thread: unmapping gigabytes takes a while on some
+/// systems, and would hold the role loop.
+pub(super) fn discard(payload: impl Send + 'static) {
+    #[cfg(test)]
+    DISCARDED.set(DISCARDED.get() + 1);
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        drop(runtime.spawn_blocking(move || drop(payload)));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Calls of [`discard`] on this thread.
+    pub(super) static DISCARDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Bytes whose last reference may go on the role loop: see [`discard`].
+#[derive(Default)]
+pub(super) struct OffLoop<T: Default + Send + 'static>(pub T);
+
+impl<T: Default + Send + 'static> Drop for OffLoop<T> {
+    fn drop(&mut self) {
+        discard(std::mem::take(&mut self.0));
+    }
+}
+
 /// The received prefix of a payload. It grows with the parts, never from the
 /// size the offer claims, and hashes them as they arrive so that no digest of
 /// the whole payload stalls the active streams at the end.
 #[derive(Default)]
 pub(super) struct Assembly {
-    bytes: Vec<u8>,
+    bytes: OffLoop<Vec<u8>>,
     hasher: blake3::Hasher,
 }
 
@@ -67,7 +93,8 @@ impl Assembly {
         limit: usize,
         total: u64,
     ) -> anyhow::Result<u64> {
-        let held = self.bytes.len();
+        let bytes = &mut self.bytes.0;
+        let held = bytes.len();
         // The peer chooses the shape's length, so print a bounded piece of it.
         ensure!(
             shape == [part.len(), held] && !part.is_empty(),
@@ -86,29 +113,29 @@ impl Assembly {
             end as u64 <= total,
             "the parts exceed the granted {total} bytes"
         );
-        if self.bytes.capacity() < end {
+        if bytes.capacity() < end {
             // Doubling keeps the copies linear, and the clamp keeps the buffer
             // inside the budget the grant charged.
             let target = end.max((2 * held).min(total as usize));
-            self.bytes
+            bytes
                 .try_reserve_exact(target - held)
                 .context("no memory for the KV parts")?;
         }
-        self.bytes.extend_from_slice(part);
+        bytes.extend_from_slice(part);
         self.hasher.update(part);
         Ok(end as u64)
     }
 
-    pub fn finish(self) -> Whole {
+    pub fn finish(mut self) -> Whole {
         Whole {
             digest: self.hasher.finalize(),
-            bytes: self.bytes,
+            bytes: std::mem::take(&mut self.bytes.0),
         }
     }
 
     #[cfg(test)]
     pub fn capacity(&self) -> usize {
-        self.bytes.capacity()
+        self.bytes.0.capacity()
     }
 }
 

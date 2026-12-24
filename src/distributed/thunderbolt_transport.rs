@@ -31,7 +31,9 @@ use bytes::Bytes;
 
 use super::cluster_auth::ClusterAuth;
 use super::tcp_transport::{TcpTransport, TcpTransportConfig};
-use super::transport::{BoxedAsyncRead, RpcHandler, Transport, TransportBackend, TransportMessage};
+use super::transport::{
+    BoxedAsyncRead, Received, RpcHandler, Transport, TransportBackend, TransportMessage,
+};
 
 const NETWORKSETUP_BIN: &str = "/usr/sbin/networksetup";
 const IFCONFIG_BIN: &str = "/sbin/ifconfig";
@@ -197,6 +199,10 @@ impl Transport for ThunderboltTransport {
     ) -> Pin<Box<dyn std::future::Future<Output = Result<(String, TransportMessage)>> + Send + '_>>
     {
         self.inner.recv()
+    }
+
+    fn received_from(&self, peer: &str) -> Received {
+        self.inner.received_from(peer)
     }
 
     fn send_stream(

@@ -5411,6 +5411,10 @@ void synchronize_default() {
     mlx::core::synchronize();
 }
 
+void try_synchronize_default() {
+    synchronize_default();
+}
+
 void set_default_device(bool gpu) {
     mlx::core::set_default_device(gpu ? mlx::core::Device::gpu : mlx::core::Device::cpu);
 }

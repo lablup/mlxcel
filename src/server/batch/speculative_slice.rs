@@ -119,33 +119,7 @@ use super::speculative_burst::{BurstStreamState, begin_burst_stream, stream_burs
 /// the legacy run-to-completion burst (operator escape hatch; every other
 /// env gate keeps its existing meaning).
 pub(crate) fn mtp_tick_slice_enabled() -> bool {
-    #[cfg(test)]
-    if let Some(enabled) = TICK_SLICE_FOR_TEST.with(std::cell::Cell::get) {
-        return enabled;
-    }
     mtp_tick_slice_default(std::env::var("MLXCEL_MTP_TICK_SLICE").ok().as_deref())
-}
-
-#[cfg(test)]
-thread_local! {
-    static TICK_SLICE_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-/// Pin [`mtp_tick_slice_enabled`] for the current test thread until the guard
-/// drops, without touching the process environment, so a scheduler test can
-/// drive the legacy run-to-completion burst (issue #4337).
-///
-/// Used by: `scheduler_burst_first_turn_tests`.
-#[cfg(test)]
-pub(crate) fn override_mtp_tick_slice_for_test(enabled: bool) -> impl Drop {
-    struct Reset(Option<bool>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            TICK_SLICE_FOR_TEST.with(|cell| cell.set(self.0));
-        }
-    }
-    let previous = TICK_SLICE_FOR_TEST.with(|cell| cell.replace(Some(enabled)));
-    Reset(previous)
 }
 
 /// Pure decision core of [`mtp_tick_slice_enabled`], separated for unit
@@ -483,7 +457,11 @@ impl MtpSliceJob {
 /// `model_eos_token_ids` seeds the stream layer's merged EOS set, and
 /// `context` is the scheduler's context bound (#1472), all exactly as on the
 /// run-to-completion path.
-#[allow(clippy::too_many_arguments)]
+///
+/// `Err` hands back the request and the drafter when the client left during
+/// the prefill (issue #4377): nothing was streamed, the drafter was not used,
+/// and the sequence holds part of the prompt.
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
 pub(crate) fn begin_slice_session<T: MtpTarget>(
     target: T,
     drafter: Box<dyn Drafter>,
@@ -495,20 +473,23 @@ pub(crate) fn begin_slice_session<T: MtpTarget>(
     prefill_start_offset: usize,
     token_history: &[i32],
     context: ContextBound,
-) -> MtpSliceJob {
+) -> Result<MtpSliceJob, (SequenceInfo, Box<dyn Drafter>)> {
     let slice_start = Instant::now();
     let max_tokens = seq.max_tokens.max(1);
     let prompt = seq.prompt_tokens.clone();
 
     let mut generator = MtpGenerator::new(target, drafter, block_size)
         .with_profile_probe_rounds(profile_probe_rounds);
-    let (session, first) = generator.begin_session(
+    let Some((session, first)) = generator.begin_session(
         &prompt,
         max_tokens,
         &seq.sampling,
         token_history,
+        &seq.cancelled,
         &seq.logprobs_config,
-    );
+    ) else {
+        return Err((seq, generator.into_drafter()));
+    };
 
     // Stream the first bonus immediately: per-slice streaming starts at
     // slice 0, unlike the legacy burst which lumps every token at finalize.
@@ -535,7 +516,7 @@ pub(crate) fn begin_slice_session<T: MtpTarget>(
     };
     settle_slice(&mut job, generator, first.finished || stream_done);
     job.record_slice(slice_start.elapsed());
-    job
+    Ok(job)
 }
 
 /// Run exactly ONE speculative round of an in-flight job.

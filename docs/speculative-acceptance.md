@@ -66,6 +66,27 @@ acceptance probability is `q(argmax p)`.
 A path on this rule also ignores penalties and DRY after the first token, at any
 temperature.
 
+The MTP verify loop excepts its seeded, unfiltered requests (#4167, #4154): a
+request that carries a `seed` and samples with no truncation filter draws the
+target token at every verify position with the keyed Gumbel noise plain decode
+uses at that absolute position (`mlxcel_core::sampling_keyed`), so given the
+same logits the emitted stream is plain keyed decode's, for any verify width. A
+verify forward's logits can differ from single-token decode's, and a penalty
+still reaches only the first token, so on a real model the two can part.
+**An unseeded request, or a seeded request with a filter, still takes the
+per-position argmax at every verify position**: the prefill bonus is sampled as
+usual and the continuation after that token is the target's greedy stream,
+whatever the temperature.
+[Seeded sampling](CONTINUOUS_BATCHING.md#seeded-sampling-does-not-depend-on-the-batch)
+carries the full scope of the keyed draw.
+
+On the MTP paths a `seed` with a truncation filter (`top_k`, `top_p`, `min_p`; the
+server's defaults count) fixes the first token, the only one such a request
+samples, so its text repeats, on the server and in `mlxcel generate --draft-model`
+(#4377). Given the same prefill logits the first token is classic decode's (the
+exactness gate can move a server with a drafter to another quantized kernel, see
+`MLXCEL_QMV_WIDE`); the rest are the target's argmax.
+
 The LFM2 DSpark drafter runs on the DFlash round loop and therefore this rule,
 with one difference in dispatch: it is greedy-only. The drafter's Markov head
 proposes a chain trained against greedy targets, and the server declines any
@@ -105,18 +126,20 @@ acceptance-optimal rule: see the next section.
 | `PromptLookupDrafter` on the engine's token-only loop (`mlxcel generate --prompt-lookup`) | greedy argmax (lossless) | **sampler-match** (lossless, and acceptance-optimal here) |
 | `PromptLookupDrafter` in the server scheduler (`--draft-kind prompt-lookup`, the same `Engine::verify_round`) | greedy argmax (lossless) | **sampler-match** (lossless, and acceptance-optimal here) |
 | `FullModelDrafter` on the engine's token-only loop (`mlxcel generate --draft-model <ordinary model>`, `mlxcel-server --draft-model <ordinary model>`, #2757) | greedy argmax, no probe gate, not byte-identical to plain decode (the same class and the same streams as prompt lookup: see [Offline routing](#offline-routing); the MLA families, and 4-bit dense decoders on CUDA, have an opt-in exact block, see [Token-only verify blocks, per family](#token-only-verify-blocks-per-family)) | **sampler-match** (lossless): the drafter proposes its own argmax, the target's draw decides |
-| Gemma 4 MTP round loop | argmax (lossless here) | argmax-against-argmax (**biased**) |
+| MTP round loop (Gemma 4 and the other MTP targets) | argmax (lossless here) | argmax-against-argmax (**biased**); a seeded, unfiltered request draws keyed at every position (#4167) |
 | DFlash round loop (Qwen 3.5 DFlash drafter) | argmax (lossless here) | argmax-against-argmax (**biased**) |
 | DFlash round loop (LFM2 DSpark drafter) | argmax (lossless here, probe-gated) | declines to classic decode |
 | DFlash round loop (Speculators or OpenBMB DSpark drafter on a dense Qwen3 or Llama target, #3261) | argmax (lossless here, probe-gated) | refused offline, declines to classic decode in the server |
 | DFlash round loop (Inkling 2 bundled DSpark drafter, #3374) | argmax (lossless here, probe-gated) | refused offline, declines to classic decode in the server |
 | DFlash round loop (Muse Glimmer assistant drafter, #4306) | argmax (lossless here, probe-gated); sampled verify rows when the request sets penalties | **sampler-match** (lossless, probe-gated): the drafter proposes its own argmax, the target's draw decides |
 
-"Classic decode" on this page means plain non-speculative decoding. The verify paths marked biased select the target token with
-`argmax_per_position` / `argmax_logits_to_array` regardless of the sampler, and
-their drafters return token ids without the distribution they were drawn from
-(`Drafter::draft_block` returns `Vec<i32>`). Making them lossless requires
-widening both the drafter interface and `MtpTarget::verify_forward`'s output.
+"Classic decode" on this page means plain non-speculative decoding. Outside the
+seeded, unfiltered keyed scope above, the verify paths marked biased select the
+target token with `argmax_per_position` / `argmax_logits_to_array` regardless of
+the sampler, and their drafters return token ids without the distribution they
+were drawn from (`Drafter::draft_block` returns `Vec<i32>`). Making those
+requests lossless requires widening both the drafter interface and
+`MtpTarget::verify_forward`'s output.
 
 Prompt lookup proposes deterministically, so its `q` is one-hot on the drafted
 token `d`. The two acceptance probabilities then coincide at `p(d)`
@@ -199,7 +222,7 @@ Issue #3418 traced where a token-only verify block parts from single-token decod
 | Kimi Linear, Kimi K3, LongCat (both variants) | Not reached: the token-only round refuses these models (model-owned recurrent or n-gram state that a cache trim cannot roll back), so no verify block forms | Out of scope (#3421). Kimi Linear's KDA layers never see a token-only block, so their block-versus-chain behavior is not measured |
 | Arcee, K2 Horizon (Llama-class, bf16) | Layer 0 output (layer 1 in one Arcee cell): gemv against gemm in the shared dense projections, the compiled MLP and the block SDPA | The same switch (#3421): `Llama3Model` and `ArceeModel` enter the scope, the projections take the row-invariant kernel, the fused rope and MLP launchers give way to the composed graph inside it, and a verify block attends one row at a time. Equal on the wide kernel in all 9 cells |
 | OLMoE (4-bit) | Layer 0 output, on both quantized kernels: the fused single-token MoE kernel against the block's `gather_qmm`, and the block SDPA | The same switch (#3421): a verify block routes and runs the experts one position at a time and attends one row at a time. Equal with `MLXCEL_QMV_WIDE=0` in all 9 cells |
-| 4-bit dense ERNIE 4.5, Qwen3, Qwen3-VL, Llama 3.2, SmolLM3, Phi-3.5, Gemma 2, MiniCPM3, Ministral 3, **on CUDA** | From 4 rows layer 0 attention: `sdpa_vector` takes fewer than 4 query rows. From 8 rows the layer 0 projections: `qmv` gives way to `qmm_sm80`. Gemma 2 and MiniCPM3 build their own causal mask and differ from 2 rows | `MLXCEL_SDPA_DETERMINISTIC=1` makes the block byte-identical (#4324): `Engine::verify` splits quantized projections into chunks of at most 7 rows and causal attention inside the window into single rows, in the shared layers. Equal at widths 2, 3, 4, 7, 8, 9 and 16. Off by default, where near-tie tokens can flip. Unquantized products and MoE layers are not covered, nor is a Phi-3 block that crosses its LongRoPE threshold (position 4096 on Phi-3.5) |
+| 4-bit dense ERNIE 4.5, Qwen3, Qwen3-VL, Llama 3.2, SmolLM3, Phi-3.5, Gemma 2, MiniCPM3, Ministral 3, **on CUDA** | From 4 rows layer 0 attention: `sdpa_vector` takes fewer than 4 query rows. From 8 rows the layer 0 projections: `qmv` gives way to `qmm_sm80`. Gemma 2 and MiniCPM3 build their own causal mask and differ from 2 rows | `MLXCEL_SDPA_DETERMINISTIC=1` makes the block byte-identical (#4324): `Engine::verify` splits quantized projections into chunks of at most 7 rows and causal attention inside the window into single rows, in the shared layers. Equal at widths 2, 3, 4, 7, 8, 9 and 16. Off by default, where near-tie tokens can flip. Unquantized products and MoE layers are not covered. A Phi-3.5 block that crosses its LongRoPE threshold (position 4096) is equal too, at widths 8 and 16 (#4371) |
 
 The CUDA row comes from [verify-block-rows-gb10-2026-12-24.md](benchmark_results/verify-block-rows-gb10-2026-12-24.md). With the switch on, `ernie-4.5-0.3b-4bit` drafting for itself gives the plain greedy text on both prompts of #4324.
 

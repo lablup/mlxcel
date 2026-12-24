@@ -680,4 +680,4 @@ impl Drafter for NemotronHMtpDraftModel {
 
 #[cfg(test)]
 #[path = "nemotron_h_mtp_drafter_tests.rs"]
-pub(crate) mod tests;
+mod tests;

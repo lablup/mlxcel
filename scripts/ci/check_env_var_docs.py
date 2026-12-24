@@ -352,6 +352,10 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
      "real-checkpoint gate in drafter/qwen3_5_mtp/tests.rs", (
         "MLXCEL_TEST_QWEN35_MTP_BASE",
     )),
+    ("test-only: target directory of the Qwen 3.5 MTP-versus-classic prefill "
+     "byte comparison in models/qwen3_5_mtp_prefill_tests.rs", (
+        "MLXCEL_TEST_QWEN35_MTP_TARGET",
+    )),
     ("test-only: checkpoint directory of the FLUX.2 real-checkpoint parity "
      "tests in imagegen/flux2/parity_tests.rs", (
         "MLXCEL_TEST_FLUX2_DIR",

@@ -290,35 +290,13 @@ pub(super) fn mellum_burst_scheduler(
     store: Arc<PromptCacheStore>,
     drafter: &std::path::Path,
 ) -> BatchScheduler {
-    mtp_burst_scheduler(
-        LoadedModel::Mellum(crate::models::mellum_tests::tiny_random_wrapper()),
-        "tiny-mellum",
-        Some(store),
-        Some(drafter),
-    )
-}
-
-/// A scheduler serving `model` with the prompt cache `store` installed. With
-/// a `drafter`, the MTP drafter at that path is the speculative dispatch and
-/// the B=1 burst verdict is forced on; without one the scheduler serves
-/// classic decode only, the reference a burst's stored snapshots are compared
-/// against (issue #4337).
-///
-/// Used by: [`mellum_burst_scheduler`], `scheduler_burst_first_turn_tests`.
-pub(super) fn mtp_burst_scheduler(
-    model: LoadedModel,
-    name: &str,
-    store: Option<Arc<PromptCacheStore>>,
-    drafter: Option<&std::path::Path>,
-) -> BatchScheduler {
-    use crate::server::batch::mtp_policy::{MtpPolicy, PolicyKey, PolicyStore};
     use crate::server::config::{DecodeStorageBackend, PreemptionPolicy, ServerConfig};
     use crate::server::state::BatchMetrics;
     use crate::tokenizer::MlxcelTokenizer;
 
     let (_tx, rx) = mpsc::channel();
     let mut sched = BatchScheduler::with_config(
-        model,
+        LoadedModel::Mellum(crate::models::mellum_tests::tiny_random_wrapper()),
         MlxcelTokenizer::stub(),
         Vec::new(),
         rx,
@@ -332,29 +310,30 @@ pub(super) fn mtp_burst_scheduler(
         ServerConfig::default().max_batch_prefill,
         DecodeStorageBackend::Dense,
     )
-    .with_prompt_cache(store);
-    if let Some(drafter) = drafter {
-        sched = sched.with_speculative_dispatch(crate::server::SpeculativeDispatch::Mtp {
-            draft_model_path: drafter.to_path_buf(),
-            block_size: 2,
-            block_size_source: crate::cli::draft_block_policy::BlockSizeSource::Override,
-            user_requested_explicit_kind: true,
-        });
-    }
+    .with_prompt_cache(Some(store))
+    .with_speculative_dispatch(crate::server::SpeculativeDispatch::Mtp {
+        draft_model_path: drafter.to_path_buf(),
+        block_size: 2,
+        block_size_source: crate::cli::draft_block_policy::BlockSizeSource::Override,
+        user_requested_explicit_kind: true,
+    });
     install_thread_local_default_stream(sched.generation_stream.as_ref());
-    if drafter.is_some() {
-        // Force the B=1 verdict without touching the process environment.
-        sched.mtp_policy = Some(MtpPolicy::from_parts(
-            PolicyKey::new(name.into(), name.into(), "test".into(), 2),
-            sched.engine.model().supports_batching(),
-            false,
-            false,
-            true,
-            Some(true),
-            PolicyStore::with_dir(None),
-        ));
-    }
+    force_mtp(&mut sched, 2);
     sched
+}
+
+/// Force the B=1 verdict without touching the process environment.
+pub(super) fn force_mtp(sched: &mut BatchScheduler, block_size: u32) {
+    use crate::server::batch::mtp_policy::{MtpPolicy, PolicyKey, PolicyStore};
+    sched.mtp_policy = Some(MtpPolicy::from_parts(
+        PolicyKey::new("tiny".into(), "tiny".into(), "test".into(), block_size),
+        sched.engine.model().supports_batching(),
+        false,
+        false,
+        true,
+        Some(true),
+        PolicyStore::with_dir(None),
+    ));
 }
 
 /// Run one request to completion, speculative rounds included: a chat turn

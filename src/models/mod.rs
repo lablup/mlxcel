@@ -40,6 +40,8 @@ mod last_row_logits_stateful_tests;
 #[cfg(test)]
 mod last_row_logits_tests;
 #[cfg(test)]
+mod longrope_verify_block_tests;
+#[cfg(test)]
 mod mixtral_style_batched_decode_tests;
 #[cfg(test)]
 pub(crate) mod padded_prefill_parity_tests;
@@ -605,10 +607,11 @@ pub use recurrent_gemma::GriffinModel;
 pub use ricursive::{RicursiveModel, RicursiveWrapper};
 pub use rwkv7::Rwkv7;
 pub(crate) use sanitize::{
-    Gemma4WeightBacking, config_has_quantization_metadata, is_modelopt_nvfp4_text_checkpoint,
-    load_gemma4_text_weights_with_backing, load_gemma4_unified_weights_with_backing,
-    load_gemma4_vlm_weights_with_backing, merge_modelopt_nvfp4_quantization,
-    sanitize_gemma4_nvfp4_weights, sanitize_modelopt_nvfp4_weights, strip_gemma4_kv_shared_weights,
+    Gemma4WeightBacking, config_has_quantization_metadata, inherit_config_keys_if_missing,
+    is_modelopt_nvfp4_text_checkpoint, load_gemma4_text_weights_with_backing,
+    load_gemma4_unified_weights_with_backing, load_gemma4_vlm_weights_with_backing,
+    merge_modelopt_nvfp4_quantization, sanitize_gemma4_nvfp4_weights,
+    sanitize_modelopt_nvfp4_weights, strip_gemma4_kv_shared_weights,
 };
 // The only consumer outside `sanitize` is the diagnostics-gated Molmo2 vision
 // reference loader, so an unconditional re-export is dead in a default build
@@ -2274,7 +2277,7 @@ mod prism_hadamard_tests;
 
 #[cfg(test)]
 #[path = "qwen3_5_mtp_yarn_tests.rs"]
-pub(crate) mod qwen3_5_mtp_yarn_tests;
+mod qwen3_5_mtp_yarn_tests;
 
 #[cfg(test)]
 #[path = "qwen3_5_checkpoint_tests.rs"]

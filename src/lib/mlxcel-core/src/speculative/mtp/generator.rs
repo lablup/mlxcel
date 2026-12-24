@@ -41,8 +41,9 @@
 
 use crate::drafter::{Drafter, SharedKv};
 use crate::generate::{GenerationStats, SamplingConfig};
-use crate::generation_policy::merged_eos_token_ids;
+use crate::generation_policy::{merged_eos_token_ids, seed_rng_if_needed};
 use crate::sampling::{LogprobsConfig, TokenLogprobData};
+use crate::sampling_keyed::draws_from_key_sequence;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -693,10 +694,11 @@ impl<T: MtpTarget> MtpGenerator<T> {
     ///   path passes `initial_token_history(&prompt, ..)` so the first
     ///   bonus is byte-identical to the classic decode path; callers
     ///   with no penalty configured pass `&[]`.
-    /// - `cancel`: cooperative-cancellation flag. Checked **once per
-    ///   round** (not per token) at the top of the round loop; when set,
-    ///   the generator returns early with whatever tokens it has already
-    ///   emitted (at minimum the first bonus). The server-side burst
+    /// - `cancel`: cooperative-cancellation flag. The target reads it
+    ///   during the prefill ([`MtpTarget::prefill_and_seed`]); after that it
+    ///   is checked **once per round** (not per token) at the top of the
+    ///   round loop, where the generator returns early with the tokens it
+    ///   has already emitted. The server-side burst
     ///   path passes `&seq.cancelled` so a client disconnect mid-burst
     ///   stops occupying the worker thread. The offline CLI
     ///   path passes `&AtomicBool::new(false)`.
@@ -715,7 +717,8 @@ impl<T: MtpTarget> MtpGenerator<T> {
     /// sequence (including the first bonus at index 0), `logprobs` is
     /// the index-aligned per-token log-probability data (empty when
     /// `logprobs_config.enabled` is false), and `stats` contains the
-    /// prefill + decode timing breakdown.
+    /// prefill + decode timing breakdown. `None` when `cancel` stopped the
+    /// prefill: no token was drawn and [`Self::last_acceptance`] is `None`.
     pub fn generate(
         &mut self,
         prompt_tokens: &[i32],
@@ -724,7 +727,7 @@ impl<T: MtpTarget> MtpGenerator<T> {
         token_history: &[i32],
         cancel: &AtomicBool,
         logprobs_config: &LogprobsConfig,
-    ) -> (Vec<i32>, Vec<Option<TokenLogprobData>>, GenerationStats) {
+    ) -> Option<(Vec<i32>, Vec<Option<TokenLogprobData>>, GenerationStats)> {
         assert!(
             !prompt_tokens.is_empty(),
             "MtpGenerator: prompt_tokens must be non-empty",
@@ -738,7 +741,7 @@ impl<T: MtpTarget> MtpGenerator<T> {
 
         let prompt_len = prompt_tokens.len();
         if max_tokens == 0 {
-            return (
+            return Some((
                 Vec::new(),
                 Vec::new(),
                 Self::build_stats(
@@ -747,7 +750,7 @@ impl<T: MtpTarget> MtpGenerator<T> {
                     std::time::Duration::ZERO,
                     std::time::Duration::ZERO,
                 ),
-            );
+            ));
         }
 
         // Run-to-completion = the resumable session API driven in a tight
@@ -761,8 +764,9 @@ impl<T: MtpTarget> MtpGenerator<T> {
             max_tokens,
             sampling,
             token_history,
+            cancel,
             logprobs_config,
-        );
+        )?;
         let mut emitted: Vec<i32> = Vec::with_capacity(max_tokens);
         emitted.extend_from_slice(&first.new_tokens);
         // `logprobs` is kept index-aligned with `emitted`: a push to one
@@ -775,7 +779,7 @@ impl<T: MtpTarget> MtpGenerator<T> {
             logprobs.extend(out.new_logprobs);
         }
         let (stats, _summary) = self.finish_session(state);
-        (emitted, logprobs, stats)
+        Some((emitted, logprobs, stats))
     }
 
     /// Start a resumable MTP generation session (issue #734): run the
@@ -798,14 +802,20 @@ impl<T: MtpTarget> MtpGenerator<T> {
     ///
     /// Argument semantics match [`Self::generate`]. `max_tokens` must be
     /// `>= 1` (the `max_tokens == 0` no-op is `generate`'s early return).
+    ///
+    /// `None` when `cancel` stopped the prefill (issue #4377): there is no
+    /// session, nothing was drawn, and the target's sequence holds part of
+    /// the prompt, so the caller drops it. The drafter was not used and comes
+    /// back through [`Self::into_parts`].
     pub fn begin_session(
         &mut self,
         prompt_tokens: &[i32],
         max_tokens: usize,
         sampling: &SamplingConfig,
         token_history: &[i32],
+        cancel: &AtomicBool,
         logprobs_config: &LogprobsConfig,
-    ) -> (MtpSessionState, MtpStepOutput) {
+    ) -> Option<(MtpSessionState, MtpStepOutput)> {
         assert!(
             !prompt_tokens.is_empty(),
             "MtpGenerator: prompt_tokens must be non-empty",
@@ -826,10 +836,25 @@ impl<T: MtpTarget> MtpGenerator<T> {
         // armed, sample the first bonus from the last-position logits,
         // and capture hidden + shared K/V for the drafter's first
         // round.
+        //
+        // A seeded sampler outside the keyed scope (a truncation filter)
+        // draws the first bonus from the global key sequence, so the sequence
+        // is restarted from the seed first, as plain decode restarts it before
+        // its own first token (issue #4377). A prefill draws no random
+        // numbers, so seeding before it is seeding right before that draw, for
+        // every target. A greedy or keyed request leaves the sequence alone:
+        // the classic rows decoding beside it share it.
+        if draws_from_key_sequence(sampling) {
+            seed_rng_if_needed(sampling);
+        }
         let prefill_start = Instant::now();
-        let (first_bonus, verify_out, first_bonus_lp) =
-            self.target
-                .prefill_and_seed(prompt_tokens, sampling, token_history, logprobs_config);
+        let (first_bonus, verify_out, first_bonus_lp) = self.target.prefill_and_seed(
+            prompt_tokens,
+            sampling,
+            token_history,
+            logprobs_config,
+            cancel,
+        )?;
         let prefill_time = prefill_start.elapsed();
         let diagnostics = MtpRoundDiagnostics::new(prefill_time);
 
@@ -876,14 +901,14 @@ impl<T: MtpTarget> MtpGenerator<T> {
             eos_tokens,
             finished,
         };
-        (
+        Some((
             state,
             MtpStepOutput {
                 new_tokens: vec![first_bonus],
                 new_logprobs,
                 finished,
             },
-        )
+        ))
     }
 
     /// Run exactly ONE speculative round (or one classic-step probe round,

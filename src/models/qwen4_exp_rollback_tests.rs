@@ -104,12 +104,15 @@ fn assert_differs(label: &str, actual: &MlxArray, expected: &MlxArray) {
 /// matmuls down `qmv_wide`, which reduces in another order than the `qmv` a
 /// single row takes, so no multi-row block can match the chain under it.
 /// The block-versus-chain tests run under the same switch and restore it.
-struct QmvWideOff {
+///
+/// Used by: this module's block-versus-chain tests and the DFlash tap test
+/// (`dflash::tests::dflash_verify_taps_match_chained_steps`).
+pub(super) struct QmvWideOff {
     previous: bool,
 }
 
 impl QmvWideOff {
-    fn enter() -> Self {
+    pub(super) fn enter() -> Self {
         let previous = mlxcel_core::qmv_wide_enabled();
         mlxcel_core::set_qmv_wide(false);
         Self { previous }
@@ -726,17 +729,19 @@ fn tied_lm_head_rows_match_single_row_logits_off_metal() {
     }
 }
 
-/// DFlash on a Qwen4-Exp target stays Metal-only (#4291) although the MTP
-/// gate it shares now runs off Metal (#4228): off Metal the DFlash target
-/// declines at any width, while the MTP probe on the same model passes where
-/// the verify row groups were measured.
+/// DFlash on a Qwen4-Exp target is gated by the same block-versus-chain
+/// probe as MTP on every backend (#4291): its verify block is the MTP verify
+/// forward plus tap captures, which `dflash_verify_taps_match_chained_steps`
+/// holds to the chain. Where the verify row groups were measured both gates
+/// admit the width. The gate runs under `QmvWideOff`, as the block-versus-
+/// chain tests do: in a test build the gate's own `qmv_wide` retry flips a
+/// test switch, not the kernel, so on Apple GPU generation 15 and later the
+/// probe would otherwise measure `qmv_wide` and decline.
 #[test]
-fn qwen4_dflash_target_declines_off_metal_while_mtp_probes() {
+fn qwen4_dflash_target_follows_the_mtp_probe_on_every_backend() {
     use crate::server::batch::dflash_target::DFlashTargetModel;
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    if mlxcel_core::metal_is_available() {
-        return;
-    }
+    let _qmv_wide_off = QmvWideOff::enter();
     let vlm = crate::vision::Qwen4ExpVLModel {
         text_model: quantized_tiny_model(&fixture("model")),
         vision_encoder: None,
@@ -750,16 +755,41 @@ fn qwen4_dflash_target_declines_off_metal_while_mtp_probes() {
         spatial_merge_size: 2,
     };
     for block_size in [2, 4] {
-        assert!(
-            !DFlashTargetModel::exactness_allows(&vlm, block_size),
-            "block {block_size}: Qwen4-Exp DFlash must decline off Metal"
+        let dflash = DFlashTargetModel::exactness_allows(&vlm, block_size);
+        assert_eq!(
+            dflash,
+            vlm.text_model.mtp_exactness_allows(block_size),
+            "block {block_size}: the DFlash gate must be the MTP probe"
         );
+        if super::linear::verify_row_groups_measured_exact() {
+            assert!(
+                dflash,
+                "block {block_size}: the DFlash gate admits this width"
+            );
+        }
     }
-    if super::linear::verify_row_groups_measured_exact() {
-        assert!(
-            vlm.text_model.mtp_exactness_allows(4),
-            "the MTP gate at width 4 passes on this backend"
-        );
+}
+
+/// Off Metal the Qwen4-Exp DFlash gate probes only the requested width, so
+/// the round loop must not verify a narrower one: the widths it hands the
+/// loop are that width alone, and a last round the token budget narrows
+/// below it runs classic steps (issue #4291, the #4172 contract). Metal
+/// keeps every width the loop picks.
+#[test]
+fn qwen4_dflash_target_verifies_only_the_probed_width_off_metal() {
+    use crate::server::batch::dflash_target::DFlashTargetModel;
+    type Target = crate::vision::Qwen4ExpVLModel;
+    for block_size in [2, 3, 8] {
+        let widths = <Target as DFlashTargetModel>::b1_probed_widths(block_size, true);
+        if mlxcel_core::metal_is_available() {
+            assert_eq!(widths, None, "block {block_size}: Metal is unchanged");
+        } else {
+            assert_eq!(
+                widths,
+                Some(vec![block_size]),
+                "block {block_size}: only the probed width verifies off Metal"
+            );
+        }
     }
 }
 
@@ -913,15 +943,18 @@ fn mtp_prefill_splits_at_the_classic_snapshot_boundaries() {
             0,
         );
         super::trace::start();
-        let (logits, streams) = model.forward_prefill_split_with_streams_for_sequence(
-            &ids(&prompt[adopted..]),
-            Some(seq),
-            Some(&mut state),
-            adopted,
-            splits,
-            0,
-            None,
-        );
+        let (logits, streams) = model
+            .forward_prefill_split_with_streams_for_sequence(
+                &ids(&prompt[adopted..]),
+                Some(seq),
+                Some(&mut state),
+                adopted,
+                splits,
+                0,
+                None,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .expect("the prefill is not cancelled");
         let pieces = super::trace::take()
             .iter()
             .filter(|(label, _)| label == "prefill piece")
@@ -977,15 +1010,18 @@ fn mtp_prefill_splits_at_the_classic_snapshot_boundaries() {
         );
         let mut joined = Vec::new();
         for range in ranges {
-            let (_, streams) = model.forward_prefill_split_with_streams_for_sequence(
-                &ids(&prompt[range.clone()]),
-                Some(seq),
-                Some(&mut state),
-                range.start,
-                splits,
-                0,
-                None,
-            );
+            let (_, streams) = model
+                .forward_prefill_split_with_streams_for_sequence(
+                    &ids(&prompt[range.clone()]),
+                    Some(seq),
+                    Some(&mut state),
+                    range.start,
+                    splits,
+                    0,
+                    None,
+                    &std::sync::atomic::AtomicBool::new(false),
+                )
+                .expect("the prefill is not cancelled");
             // Batch 1, so joining along the positions is joining the bytes.
             joined.extend(bytes(&streams));
         }
@@ -1018,12 +1054,15 @@ fn mtp_adapter_prefill_runs_in_the_configured_chunk_size() {
         let adapter = Qwen4ExpMtpTargetAdapter::for_sequence(&model, seq, Some(&mut state))
             .with_prefill_chunk_size(chunk);
         super::trace::start();
-        let (_, output, _) = adapter.prefill_and_seed(
-            &prompt,
-            &SamplingConfig::greedy(),
-            &[],
-            &LogprobsConfig::default(),
-        );
+        let (_, output, _) = adapter
+            .prefill_and_seed(
+                &prompt,
+                &SamplingConfig::greedy(),
+                &[],
+                &LogprobsConfig::default(),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .expect("the prefill is not cancelled");
         let pieces = super::trace::take()
             .iter()
             .filter(|(label, _)| label == "prefill piece")
@@ -1048,12 +1087,15 @@ fn mtp_adapter_prefill_cuts_at_the_scheduler_boundary() {
             .with_prefill_chunk_size(0)
             .with_prefill_boundary(boundary);
         super::trace::start();
-        let (_, output, _) = adapter.prefill_and_seed(
-            &prompt,
-            &SamplingConfig::greedy(),
-            &[],
-            &LogprobsConfig::default(),
-        );
+        let (_, output, _) = adapter
+            .prefill_and_seed(
+                &prompt,
+                &SamplingConfig::greedy(),
+                &[],
+                &LogprobsConfig::default(),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .expect("the prefill is not cancelled");
         let pieces = super::trace::take()
             .iter()
             .filter(|(label, _)| label == "prefill piece")

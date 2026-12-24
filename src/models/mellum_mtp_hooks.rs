@@ -58,6 +58,7 @@
 //! layer's `KVCache` is a cursor trim.
 
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mlxcel_core::cache::{
     DecodeLookaheadAppendScope, KVCacheMode, LayerState, flush_decode_undo_rows,
@@ -89,7 +90,8 @@ impl MellumWrapper {
     /// Returns the last range's last-position logits (`[1, 1, vocab]`, the
     /// row classic prefill samples the first token from) and the
     /// post-final-norm hidden of every forwarded position, `[1, L, hidden]`,
-    /// the drafter's prompt input.
+    /// the drafter's prompt input. `None` when `cancel` was set before one of
+    /// the ranges: it is read before each (issue #4377).
     ///
     /// Used by: `MellumMtpTargetAdapter::prefill_and_seed`.
     pub(crate) fn mtp_prefill_for_sequence(
@@ -97,12 +99,18 @@ impl MellumWrapper {
         tokens: &[i32],
         ranges: &[Range<usize>],
         state: Option<&mut [LayerState]>,
-    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        cancel: &AtomicBool,
+    ) -> Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)> {
         self.with_mtp_state(state, |caches| {
             let mut logits = None;
             let mut hidden: Option<UniquePtr<MlxArray>> = None;
             for range in ranges {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
                 let chunk = &tokens[range.clone()];
+                #[cfg(test)]
+                crate::models::prefill_test_support::record_prefill_forward(chunk.len());
                 let ids = mlxcel_core::from_slice_i32(chunk, &[1, chunk.len() as i32]);
                 let h = self.model.forward_hidden_with_caches(&ids, caches);
                 let normed = self.model.norm.forward(&h);
@@ -116,10 +124,10 @@ impl MellumWrapper {
                     Some(previous) => mlxcel_core::concatenate(&previous, &normed, 1),
                 });
             }
-            (
+            Some((
                 logits.expect("an MTP prefill forwards at least one token"),
                 hidden.expect("an MTP prefill forwards at least one token"),
-            )
+            ))
         })
     }
 

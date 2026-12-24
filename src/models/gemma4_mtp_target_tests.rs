@@ -146,6 +146,153 @@ fn argmax_per_position_returns_one_id_per_position() {
     assert_eq!(argmax, vec![2, 0, 3]);
 }
 
+/// Issue #4169 item 3 (behavior pin): outside the keyed scope a
+/// `temperature > 0` request takes the per-position argmax at every verify
+/// position, so the continuation after the prefill bonus is the target's
+/// greedy stream. Only a seeded, unfiltered request draws keyed (#4154,
+/// #4167), at each position's own absolute position.
+///
+/// `docs/speculative-acceptance.md` states both halves. A change that makes
+/// the unseeded or filtered branch sample instead of taking the argmax must
+/// fail here, and so must one that drops the keyed draw from the seeded
+/// branch.
+#[test]
+fn verify_tokens_takes_the_argmax_outside_the_keyed_scope() {
+    let _runtime = crate::initialize_runtime();
+    // Row 0 is a near tie (id 2 at 0.9, id 0 at 0.85) so a sampled draw over
+    // this row has a real chance of disagreeing with the argmax; rows 1 and
+    // 2 have clear winners.
+    let data: Vec<f32> = vec![
+        0.85, 0.1, 0.9, 0.2, // row 0 -> id 2
+        1.2, 0.3, 0.2, 0.1, // row 1 -> id 0
+        0.05, 0.2, 0.4, 0.8, // row 2 -> id 3
+    ];
+    let logits = mlxcel_core::from_slice_f32(&data, &[1, 3, 4]);
+    let logits = logits.as_ref().unwrap();
+    let argmax = Gemma4MtpTargetAdapter::argmax_per_position(logits);
+    assert_eq!(argmax, vec![2, 0, 3]);
+
+    let unseeded = SamplingConfig::with_temperature(1.5);
+    assert_eq!(
+        Gemma4MtpTargetAdapter::verify_tokens(logits, &unseeded, 7),
+        argmax,
+        "an unseeded temperature > 0 request takes the argmax at every verify position"
+    );
+
+    let filtered = SamplingConfig {
+        seed: Some(11),
+        top_k: 3,
+        ..SamplingConfig::with_temperature(1.5)
+    };
+    assert_eq!(
+        Gemma4MtpTargetAdapter::verify_tokens(logits, &filtered, 7),
+        argmax,
+        "a seeded request with a truncation filter takes the argmax"
+    );
+
+    let seeded = SamplingConfig {
+        seed: Some(11),
+        top_k: 0,
+        top_p: 1.0,
+        min_p: 0.0,
+        ..SamplingConfig::with_temperature(1.5)
+    };
+    let keyed = mlxcel_core::sampling_keyed::keyed_block_tokens(logits, &seeded, &[7])
+        .expect("a seeded, unfiltered sampler is the keyed scope")
+        .pop()
+        .expect("one row");
+    assert_eq!(
+        Gemma4MtpTargetAdapter::verify_tokens(logits, &seeded, 7),
+        keyed,
+        "a seeded, unfiltered request takes the keyed draw at position 7"
+    );
+
+    // The keyed branch must be observably not-argmax, or the two argmax
+    // assertions above would pass for a plain-sampling branch too. Row 0's
+    // near tie (`temperature = 1.5`) gives the keyed draw a real chance of
+    // disagreeing, so some position in this range must.
+    let keyed_disagrees = (7..31)
+        .any(|position| Gemma4MtpTargetAdapter::verify_tokens(logits, &seeded, position) != argmax);
+    assert!(
+        keyed_disagrees,
+        "the keyed draw disagrees with the argmax somewhere, so the argmax \
+         assertions pin a real difference"
+    );
+}
+
+/// The same pin through the Gemma 4 verify forwards, B = 1 and batched. They
+/// choose the token themselves instead of calling `verify_tokens`, which the
+/// other MTP targets use.
+#[test]
+fn gemma4_verify_forwards_take_the_argmax_outside_the_keyed_scope() {
+    use mlxcel_core::cache::SequenceId;
+    use mlxcel_core::generate::LanguageModel;
+
+    let _runtime = crate::initialize_runtime();
+    let greedy = SamplingConfig::greedy();
+    let logprobs = mlxcel_core::sampling::LogprobsConfig::default();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let prompt: Vec<i32> = vec![2, 5, 1, 7, 3, 6];
+    let block = vec![4, 1, 6, 2];
+    let hot = |seed: Option<u64>, top_k: i32| SamplingConfig {
+        seed,
+        top_k,
+        top_p: 1.0,
+        min_p: 0.0,
+        ..SamplingConfig::with_temperature(4.0)
+    };
+
+    // The block's target tokens under `sampler`, over the same prefilled state.
+    let alone = |sampler: &SamplingConfig| -> Vec<i32> {
+        let wrapper =
+            crate::models::gemma4_tests::build_synthetic_wrapper_with_layer("full_attention");
+        let mut state = wrapper.make_layer_state().expect("layer state");
+        let seq = SequenceId::from_raw(4_169);
+        let adapter = Gemma4MtpTargetAdapter::for_sequence(&wrapper, seq, Some(&mut state), 4);
+        adapter
+            .prefill_and_seed(&prompt, &greedy, &[], &logprobs, &cancel)
+            .expect("the prefill is not cancelled");
+        adapter
+            .verify_forward(&block, sampler, &logprobs, prompt.len() + 1)
+            .target_tokens
+    };
+    let batched = |sampler: &SamplingConfig| -> Vec<Vec<i32>> {
+        let wrapper =
+            crate::models::gemma4_tests::build_synthetic_wrapper_with_layer("full_attention");
+        let adapter = Gemma4MtpBatchedTargetAdapter::new(&wrapper, 2);
+        adapter
+            .prefill_and_seed_batched(&[prompt.clone(), prompt.clone()], &greedy, &[])
+            .expect("batched prefill")
+            .expect("no row is cancelled");
+        adapter
+            .verify_forward_batched(
+                &[block.clone(), block.clone()],
+                sampler,
+                &[prompt.len() + 1; 2],
+            )
+            .expect("batched verify forward")
+            .target_tokens_per_row
+    };
+
+    let argmax = alone(&greedy);
+    let argmax_rows = batched(&greedy);
+    for (scope, sampler) in [
+        ("unseeded", hot(None, 0)),
+        ("seeded with top_k", hot(Some(11), 3)),
+    ] {
+        assert_eq!(alone(&sampler), argmax, "{scope}");
+        assert_eq!(batched(&sampler), argmax_rows, "{scope}, batched");
+    }
+    assert!(
+        (0..8).any(|seed| alone(&hot(Some(seed), 0)) != argmax),
+        "a seeded, unfiltered request draws keyed"
+    );
+    assert!(
+        (0..8).any(|seed| batched(&hot(Some(seed), 0)) != argmax_rows),
+        "a seeded, unfiltered request draws keyed in a window"
+    );
+}
+
 /// Issue #518: `prefill_and_seed` with an adopted prompt-cache offset forwards
 /// ONLY the suffix and reuses the cached KV for the prefix, producing the
 /// SAME first bonus and `kv_offset` as a cold full-prompt prefill.
@@ -182,8 +329,15 @@ fn prefill_and_seed_with_offset_reuses_prefix_and_matches_cold_full_prompt() {
     let mut cold_state = wrapper.make_layer_state().expect("layer state");
     let cold_adapter =
         Gemma4MtpTargetAdapter::for_sequence(&wrapper, seq_cold, Some(&mut cold_state), 4);
-    let (bonus_cold, seed_cold, _) =
-        cold_adapter.prefill_and_seed(&prompt, &sampler, &[], &logprobs);
+    let (bonus_cold, seed_cold, _) = cold_adapter
+        .prefill_and_seed(
+            &prompt,
+            &sampler,
+            &[],
+            &logprobs,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .expect("the prefill is not cancelled");
 
     // --- Adopted: seed `[..offset]` into a fresh slot (mirrors the scheduler's
     // APC snapshot restore), then the offset adapter forwards only the suffix. ---
@@ -199,8 +353,15 @@ fn prefill_and_seed_with_offset_reuses_prefix_and_matches_cold_full_prompt() {
     let adopt_adapter =
         Gemma4MtpTargetAdapter::for_sequence(&wrapper, seq_adopt, Some(&mut adopt_state), 4)
             .with_prefill_start_offset(offset);
-    let (bonus_adopt, seed_adopt, _) =
-        adopt_adapter.prefill_and_seed(&prompt, &sampler, &[], &logprobs);
+    let (bonus_adopt, seed_adopt, _) = adopt_adapter
+        .prefill_and_seed(
+            &prompt,
+            &sampler,
+            &[],
+            &logprobs,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .expect("the prefill is not cancelled");
 
     // The reused-prefix run and the cold run must agree on the first bonus...
     assert_eq!(
@@ -253,7 +414,15 @@ fn a_keyed_verify_emits_the_same_tokens_for_every_block_width() {
             Some(&mut state),
             4,
         );
-        let (bonus, _, _) = adapter.prefill_and_seed(&prompt, &sampler, &[], &logprobs);
+        let (bonus, _, _) = adapter
+            .prefill_and_seed(
+                &prompt,
+                &sampler,
+                &[],
+                &logprobs,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .expect("the prefill is not cancelled");
         let mut emitted = vec![bonus];
         while emitted.len() < steps {
             let mut input = vec![*emitted.last().expect("a bonus")];
@@ -862,28 +1031,46 @@ fn run_ragged_vs_b1(
     // ---- Standalone B = 1 ground truth ----
     let w_short = build();
     let a_short = Gemma4MtpTargetAdapter::fallback(&w_short);
-    let (b_short, _, _) = a_short.prefill_and_seed(short_row, &sampler, &[], &logprobs);
+    let (b_short, _, _) = a_short
+        .prefill_and_seed(
+            short_row,
+            &sampler,
+            &[],
+            &logprobs,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .expect("the prefill is not cancelled");
     let std_short = b1_greedy_extend(&a_short, b_short, eos, max_new, &sampler, &logprobs);
 
     let w_long = build();
     let a_long = Gemma4MtpTargetAdapter::fallback(&w_long);
-    let (b_long, _, _) = a_long.prefill_and_seed(long_row, &sampler, &[], &logprobs);
+    let (b_long, _, _) = a_long
+        .prefill_and_seed(
+            long_row,
+            &sampler,
+            &[],
+            &logprobs,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .expect("the prefill is not cancelled");
     let std_long = b1_greedy_extend(&a_long, b_long, eos, max_new, &sampler, &logprobs);
 
     // ---- Ragged B = 2: short row (cache consumed by its walk) ----
     let w_batch = build();
     let adapter = Gemma4MtpBatchedTargetAdapter::new(&w_batch, 2);
     let (bonuses, _seed) = adapter
-        .prefill_and_seed_batched(&[short_row.to_vec(), long_row.to_vec()], &sampler)
-        .expect("ragged prefill");
+        .prefill_and_seed_batched(&[short_row.to_vec(), long_row.to_vec()], &sampler, &[])
+        .expect("ragged prefill")
+        .expect("no row is cancelled");
     let batched_short = batched_greedy_extend_row(&adapter, &bonuses, 0, eos, max_new, &sampler);
 
     // Fresh adapter to extend the long row in isolation.
     let w_batch2 = build();
     let adapter2 = Gemma4MtpBatchedTargetAdapter::new(&w_batch2, 2);
     let (bonuses2, _seed2) = adapter2
-        .prefill_and_seed_batched(&[short_row.to_vec(), long_row.to_vec()], &sampler)
-        .expect("ragged prefill");
+        .prefill_and_seed_batched(&[short_row.to_vec(), long_row.to_vec()], &sampler, &[])
+        .expect("ragged prefill")
+        .expect("no row is cancelled");
     let batched_long = batched_greedy_extend_row(&adapter2, &bonuses2, 1, eos, max_new, &sampler);
 
     (batched_short, std_short, batched_long, std_long)
@@ -962,7 +1149,15 @@ fn ragged_end_to_end_greedy_parity_most_padded_row_hits_eos() {
     // standalone greedy decode terminates on EOS within budget.
     let w_probe = crate::models::gemma4_tests::build_synthetic_wrapper();
     let a_probe = Gemma4MtpTargetAdapter::fallback(&w_probe);
-    let (probe_bonus, _, _) = a_probe.prefill_and_seed(&short_row, &sampler, &[], &logprobs);
+    let (probe_bonus, _, _) = a_probe
+        .prefill_and_seed(
+            &short_row,
+            &sampler,
+            &[],
+            &logprobs,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .expect("the prefill is not cancelled");
     let eos = probe_bonus;
 
     let (batched_short, std_short, batched_long, std_long) =
@@ -1050,7 +1245,15 @@ fn ragged_most_padded_row_verify_hidden_has_no_padding_contamination() {
         // ---- Standalone B = 1 short row ----
         let w_short = build();
         let a_short = Gemma4MtpTargetAdapter::fallback(&w_short);
-        let (mut b_short, _, _) = a_short.prefill_and_seed(&short_row, &sampler, &[], &logprobs);
+        let (mut b_short, _, _) = a_short
+            .prefill_and_seed(
+                &short_row,
+                &sampler,
+                &[],
+                &logprobs,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .expect("the prefill is not cancelled");
         for _ in 0..warmup_rounds {
             let vout = a_short.verify_forward(&[b_short], &sampler, &logprobs, 0);
             b_short = vout.target_tokens[0];
@@ -1063,8 +1266,9 @@ fn ragged_most_padded_row_verify_hidden_has_no_padding_contamination() {
         let w_batch = build();
         let adapter = Gemma4MtpBatchedTargetAdapter::new(&w_batch, 2);
         let (bonuses, _seed) = adapter
-            .prefill_and_seed_batched(&[short_row.clone(), long_row.clone()], &sampler)
-            .expect("ragged prefill");
+            .prefill_and_seed_batched(&[short_row.clone(), long_row.clone()], &sampler, &[])
+            .expect("ragged prefill")
+            .expect("no row is cancelled");
         let mut bonus_per_row = bonuses;
         for _ in 0..warmup_rounds {
             let verify_input: Vec<Vec<i32>> = bonus_per_row.iter().map(|&b| vec![b]).collect();
@@ -1319,8 +1523,9 @@ fn divergent_round_hidden_matches_b1_replay() {
         let w_batch = build();
         let adapter = Gemma4MtpBatchedTargetAdapter::new(&w_batch, 2);
         let (bonuses, _seed) = adapter
-            .prefill_and_seed_batched(&[prompt.clone(), prompt.clone()], &sampler)
-            .expect("equal-length batched prefill");
+            .prefill_and_seed_batched(&[prompt.clone(), prompt.clone()], &sampler, &[])
+            .expect("equal-length batched prefill")
+            .expect("no row is cancelled");
 
         // Round 1 (uniform): width-3 windows [bonus, d0, d1] per row.
         let win1: Vec<Vec<i32>> = bonuses
@@ -1356,8 +1561,9 @@ fn divergent_round_hidden_matches_b1_replay() {
         let w_ref = build();
         let ref_adapter = Gemma4MtpBatchedTargetAdapter::new(&w_ref, 1);
         let (ref_bonuses, _seed) = ref_adapter
-            .prefill_and_seed_batched(std::slice::from_ref(&prompt), &sampler)
-            .expect("B=1 replay prefill");
+            .prefill_and_seed_batched(std::slice::from_ref(&prompt), &sampler, &[])
+            .expect("B=1 replay prefill")
+            .expect("no row is cancelled");
         assert_eq!(
             ref_bonuses[0], bonuses[0],
             "[{layer_type}] B=1 replay prefill bonus must match the batched row 0 bonus"
@@ -1552,7 +1758,15 @@ fn mtp_multi_token_verify_at_window_does_not_panic() {
     let w = crate::models::gemma4_tests::build_synthetic_wrapper_with_layer("sliding_attention");
     let a = Gemma4MtpTargetAdapter::fallback(&w);
     let prompt: Vec<i32> = vec![1, 2, 3, 4, 5, 6, 7, 1]; // len 8 == sliding_window
-    let (bonus, _seed, _lp) = a.prefill_and_seed(&prompt, &sampler, &[], &logprobs);
+    let (bonus, _seed, _lp) = a
+        .prefill_and_seed(
+            &prompt,
+            &sampler,
+            &[],
+            &logprobs,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .expect("the prefill is not cancelled");
     // K = 2 verify block => query_len == 2 > 1, buffered sliding cache at
     // live_len == window: the too-short mask must be discarded, not a panic.
     let vout = a.verify_forward(&[bonus, 0], &sampler, &logprobs, 0);

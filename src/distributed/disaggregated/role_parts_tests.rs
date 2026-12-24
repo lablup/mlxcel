@@ -278,6 +278,70 @@ fn a_decode_node_rejects_a_sender_that_stopped() {
     });
 }
 
+/// Get a grant for request `id`, to be sent in one frame.
+async fn reserve_frame(peer: &MockTransport, (kv, feedback): &Prefilled, id: u64) -> super::Ticket {
+    let probe = Control::Probe(21).encode().unwrap();
+    peer.send("decode", probe).await.unwrap();
+    let Control::Capabilities(21, epoch, ..) = next_control(peer).await else {
+        panic!("expected capabilities")
+    };
+    let offer = reserve(request(id), 21, epoch, LAYOUT, 1, (kv, *feedback));
+    peer.send("decode", offer.encode().unwrap()).await.unwrap();
+    let Control::Status(ticket, Phase::Reserved) = next_control(peer).await else {
+        panic!("expected a grant")
+    };
+    ticket
+}
+
+/// A payload in one frame shows no part before it is complete. A link that takes
+/// 45 s for it still succeeds, and a sender that died loses its slot after about
+/// 20 s, and hears of it (#4374).
+#[test]
+fn a_decode_node_tells_a_slow_frame_from_a_dead_sender() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut scheduler = cycle_llama_scheduler_for_tests();
+    let kv = prefilled(&mut scheduler);
+    run_paused(async {
+        let net = MockRouter::new();
+        let router = endpoint(&net, "router").await;
+        let prefill = endpoint(&net, "prefill").await;
+        let dead = endpoint(&net, "dead").await;
+        let mut decode = node(&net, ServingMode::DecodeOnly, "decode").await;
+        decode.native = Some(native(64 << 20));
+        let shutdown = RoleShutdown::default();
+        let peers = async {
+            let ticket = reserve_frame(&prefill, &kv, 2).await;
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                net.trickle("prefill", "decode", 100);
+            }
+            let whole = ticket.payload(kv.0.clone().into());
+            prefill.send("decode", whole).await.unwrap();
+            assert!(matches!(
+                next_control(&prefill).await,
+                Control::Status(t, Phase::Imported) if t == ticket
+            ));
+            let finished = terminal(&router, 2).await;
+            assert_eq!((finished.error, finished.generated_tokens), (None, Some(7)));
+
+            let ticket = reserve_frame(&dead, &kv, 3).await;
+            let quiet = tokio::time::Instant::now();
+            assert!(matches!(next_control(&dead).await, Control::Reject(21)));
+            let waited = quiet.elapsed().as_secs();
+            assert!((19..=22).contains(&waited), "{waited} s");
+            let late = ticket.payload(kv.0.clone().into());
+            dead.send("decode", late).await.unwrap();
+            assert!(matches!(next_control(&dead).await, Control::Reject(21)));
+            shutdown.stop.cancel();
+        };
+        let (status, ()) = tokio::join!(
+            decode.run_decode_role_networked(&mut scheduler, &shutdown),
+            peers
+        );
+        status.expect("a requested stop is not an error");
+    });
+}
+
 /// A grant whose payload never came is rejected at its expiry, which a sender
 /// with a slower clock would otherwise wait past.
 #[test]

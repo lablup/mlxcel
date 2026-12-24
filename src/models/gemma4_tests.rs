@@ -31,6 +31,13 @@ fn parse_text_config(json: serde_json::Value) -> TextConfig {
     serde_json::from_value(json).expect("TextConfig must deserialize")
 }
 
+/// Tiny 3-layer Gemma 4 wrapper that carries a per-layer input table
+/// (`hidden_size_per_layer_input == 2`), for the Gemma 4 VLM / Unified
+/// per-layer-input projection-order tests (#4273 item 3).
+pub(crate) fn build_per_layer_fixture_wrapper() -> super::Gemma4Wrapper {
+    cache_isolation::build_per_layer_fixture_wrapper()
+}
+
 /// Re-export the tiny synthetic 1-layer Gemma 4 wrapper builder so sibling
 /// test modules (e.g. `gemma4_mtp_target_tests`) can drive the *real*
 /// speculative forward against a hermetic in-process model instead of
@@ -263,6 +270,13 @@ mod cache_isolation {
         let args = make_test_gemma4_args_with_layer(layer_type);
         let weights = make_test_gemma4_weight_map();
         Gemma4Wrapper::new(Gemma4Model::from_weights(&weights, &args).unwrap())
+    }
+
+    /// Tiny 3-layer Gemma 4 fixture with a per-layer input table
+    /// (`hidden_size_per_layer_input == 2`). Shared with the VLM/Unified
+    /// per-layer-input projection-order tests (#4273 item 3).
+    pub(crate) fn build_per_layer_fixture_wrapper() -> Gemma4Wrapper {
+        build_native_batch_wrapper()
     }
 
     pub(super) fn build_linear_mtp_dispatch_wrapper() -> Gemma4Wrapper {

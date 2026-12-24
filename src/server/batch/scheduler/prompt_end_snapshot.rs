@@ -41,10 +41,10 @@ impl BatchScheduler {
     /// (the speculative bursts) apply the boundary half of this rule at their
     /// finish, in [`Self::donate_finished_burst_cache`]: a burst chat turn
     /// with a boundary stores no end-of-generation entry (issue #3934). The
-    /// MTP burst of a capture family stores the prompt end of a request
-    /// without a boundary during its prefill instead (#4228, #4337,
-    /// `burst_prefill_capture`), and other bursts keep the end-of-generation
-    /// entry of such a request. `MLXCEL_PROMPT_CACHE_DECODED_TAIL=1` turns
+    /// prompt-end half is the burst's prefill capture on an MTP target that
+    /// takes one (#4228, #4337); a burst on any other target keeps the
+    /// end-of-generation entry of a request without a boundary.
+    /// `MLXCEL_PROMPT_CACHE_DECODED_TAIL=1` turns
     /// this off ([`decoded_tail_snapshot_enabled`]).
     ///
     /// The prompt-end copy runs after the first token was emitted, so it adds

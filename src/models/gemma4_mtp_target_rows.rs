@@ -26,10 +26,16 @@
 //! ([`crate::models::gemma4::stack_prefilled_rows`]). A short row then looks
 //! exactly like a row whose valid end lags the shared offset after a
 //! divergent accept, which the verify and finalize already handle.
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use mlxcel_core::drafter::DrafterError;
 use mlxcel_core::generate::SamplingConfig;
+use mlxcel_core::generation_policy::seed_rng_if_needed;
+use mlxcel_core::prefill_plan::PrefillSplits;
 use mlxcel_core::sampling::sample_token_optimized_at;
-use mlxcel_core::speculative::mtp::target::MtpBatchedVerifyOutput;
+use mlxcel_core::sampling_keyed::draws_from_key_sequence;
+use mlxcel_core::speculative::mtp::target::{MtpBatchedVerifyOutput, every_row_cancelled};
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::{Gemma4MtpBatchedTargetAdapter, Gemma4MtpTargetAdapter, mtp_prefill_ranges};
@@ -37,6 +43,9 @@ use crate::models::gemma4::{Gemma4SpeculativeSinks, stack_prefilled_rows};
 
 /// One prefilled row before stacking.
 struct PrefilledRow {
+    /// Tokens in the caches: the prompt length, or one for the stand-in of a
+    /// cancelled row.
+    len: usize,
     caches: Vec<crate::models::gemma4::Cache>,
     bonus: i32,
     hidden: UniquePtr<MlxArray>,
@@ -46,11 +55,24 @@ struct PrefilledRow {
 impl<'a> Gemma4MtpBatchedTargetAdapter<'a> {
     /// Prefill every row on its own cache over the classic partition, stack
     /// the caches into the adapter's `[B, ...]` cache and seed the drafter.
+    ///
+    /// A row whose client leaves stops before its next piece (issue #4377).
+    /// The rows are stacked by index, so it keeps its slot: a prefill of its
+    /// first token alone stands in for it, and the round loop drops that
+    /// prefill's bonus and finishes the row. The stand-in draws once, as the
+    /// whole row would have, so an unseeded filtered row after it gets the
+    /// draw it would have got. `Ok(None)` when every row was cancelled.
+    ///
+    /// Rows of different lengths stack only while no sliding ring has wrapped
+    /// ([`stack_prefilled_rows`]). When the longest prompt is past the sliding
+    /// window, a row that left is prefilled whole, so that it cannot fail the
+    /// window for the others.
     pub(super) fn prefill_and_seed_rows(
         &self,
         prompt_tokens_per_row: &[Vec<i32>],
         sampler: &SamplingConfig,
-    ) -> Result<(Vec<i32>, MtpBatchedVerifyOutput), DrafterError> {
+        row_cancel: &[Arc<AtomicBool>],
+    ) -> Result<Option<(Vec<i32>, MtpBatchedVerifyOutput)>, DrafterError> {
         if prompt_tokens_per_row.len() != self.batch_size {
             return Err(DrafterError::DraftFailed {
                 reason: format!(
@@ -60,6 +82,11 @@ impl<'a> Gemma4MtpBatchedTargetAdapter<'a> {
                 ),
             });
         }
+        let sliding_window = self.wrapper.sliding_window_value();
+        let stand_in_stacks = sliding_window == 0
+            || prompt_tokens_per_row
+                .iter()
+                .all(|prompt| prompt.len() <= sliding_window);
         let mut rows = Vec::with_capacity(self.batch_size);
         for (r, prompt) in prompt_tokens_per_row.iter().enumerate() {
             if prompt.is_empty() {
@@ -67,11 +94,26 @@ impl<'a> Gemma4MtpBatchedTargetAdapter<'a> {
                     reason: format!("Gemma4 batched MTP target: prompt row {r} must be non-empty"),
                 });
             }
+            if every_row_cancelled(row_cancel) {
+                return Ok(None);
+            }
             let boundary = self.prefill_boundaries.get(r).copied().unwrap_or_default();
-            rows.push(self.prefill_row(prompt, boundary, sampler));
+            let cancel = row_cancel.get(r).filter(|_| stand_in_stacks);
+            let whole = self.prefill_row(prompt, boundary, sampler, cancel.map(|c| &**c));
+            let row = match whole {
+                Some(row) => row,
+                None if every_row_cancelled(row_cancel) => return Ok(None),
+                None => self
+                    .prefill_row(&prompt[..1], PrefillSplits::NONE, sampler, None)
+                    .expect("a prefill without a flag runs to its end"),
+            };
+            rows.push(row);
+        }
+        if every_row_cancelled(row_cancel) {
+            return Ok(None);
         }
 
-        let lengths: Vec<usize> = prompt_tokens_per_row.iter().map(Vec::len).collect();
+        let lengths: Vec<usize> = rows.iter().map(|row| row.len).collect();
         let bonuses: Vec<i32> = rows.iter().map(|row| row.bonus).collect();
         let hidden = concat_axis0(rows.iter().map(|row| &row.hidden));
         let slab_count = rows[0].shared_kv.len();
@@ -101,22 +143,29 @@ impl<'a> Gemma4MtpBatchedTargetAdapter<'a> {
         *self.left_padding.borrow_mut() = left_padding.clone();
         let next_hidden = self.wrapper.speculative_draft_hidden(&hidden);
         let seed = self.build_seed_metadata(next_hidden, shared_kv, &lengths, &left_padding);
-        Ok((bonuses, seed))
+        Ok(Some((bonuses, seed)))
     }
 
     /// The B = 1 linear adapter's row-wise prefill, against a fresh cache.
+    /// `None` when `cancel` was set before the last piece.
     fn prefill_row(
         &self,
         prompt: &[i32],
-        boundary: mlxcel_core::prefill_plan::PrefillSplits,
+        boundary: PrefillSplits,
         sampler: &SamplingConfig,
-    ) -> PrefilledRow {
+        cancel: Option<&AtomicBool>,
+    ) -> Option<PrefilledRow> {
         let mut caches = self.wrapper.make_speculative_caches();
         let mut sinks = Gemma4SpeculativeSinks::with_hidden_and_shared_kv();
         let ranges = mtp_prefill_ranges(0, prompt.len(), self.prefill_chunk_size, boundary);
         let mut chunks = ranges.into_iter().map(|range| &prompt[range]).peekable();
         let mut last = None;
         while let Some(chunk) = chunks.next() {
+            if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+                return None;
+            }
+            #[cfg(test)]
+            crate::models::prefill_test_support::record_prefill_forward(chunk.len());
             let input = mlxcel_core::from_slice_i32(chunk, &[1, chunk.len() as i32]);
             let capture = chunks.peek().is_none().then_some(&mut sinks);
             let logits =
@@ -131,7 +180,12 @@ impl<'a> Gemma4MtpBatchedTargetAdapter<'a> {
         } else {
             &[]
         };
-        // The row's seed is drawn at its prompt length, as alone (#4154).
+        // The row's seed is drawn at its prompt length, as alone (#4154). A
+        // seeded row outside the keyed scope restarts the key sequence first,
+        // as its own B = 1 run does (#4377); the prefill draws nothing.
+        if draws_from_key_sequence(sampler) {
+            seed_rng_if_needed(sampler);
+        }
         let (token, _) = sample_token_optimized_at(&logits, sampler, history, prompt.len());
         mlxcel_core::eval(&token);
         let bonus = mlxcel_core::item_i32(&token);
@@ -151,12 +205,13 @@ impl<'a> Gemma4MtpBatchedTargetAdapter<'a> {
                 shared_kv.push(mlxcel_core::copy(values));
             }
         }
-        PrefilledRow {
+        Some(PrefilledRow {
+            len: prompt.len(),
             caches,
             bonus,
             hidden,
             shared_kv,
-        }
+        })
     }
 }
 

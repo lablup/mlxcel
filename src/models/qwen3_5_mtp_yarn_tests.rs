@@ -106,9 +106,7 @@ fn tiny_yarn_parameters() -> serde_json::Value {
 
 /// Write a tiny `qwen3_5_mtp` checkpoint (the 15-tensor inventory) with
 /// `rope_parameters` in its `text_config`.
-///
-/// Used by: these tests, `scheduler_burst_first_turn_tests` (issue #4337).
-pub(crate) fn write_tiny_drafter(dir: &Path, rope_parameters: serde_json::Value) {
+fn write_tiny_drafter(dir: &Path, rope_parameters: serde_json::Value) {
     let config = serde_json::json!({
         "model_type": "qwen3_5_mtp",
         "block_size": 3,
