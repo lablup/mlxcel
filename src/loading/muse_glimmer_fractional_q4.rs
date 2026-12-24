@@ -94,7 +94,11 @@ pub(crate) fn prepare_glimmer_15_config(
     let text = config.get("text_config").unwrap_or(config).clone();
     check_packed_quantization(config)?;
     let spec_path = model_path.join(QAT_SPEC_FILE);
-    let raw = std::fs::read_to_string(&spec_path).map_err(|err| {
+    let raw = mlxcel_core::weights::read_regular_file_bounded(
+        &spec_path,
+        mlxcel_core::weights::MAX_CONFIG_JSON_BYTES,
+    )
+    .map_err(|err| {
         anyhow!(
             "Muse Glimmer 1.5 fractional_q4 checkpoint {} has no readable {QAT_SPEC_FILE} \
              ({err}); its runtime numerics (INT8 activations, the global layers' 4-bit K/V) \

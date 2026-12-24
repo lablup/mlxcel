@@ -110,6 +110,19 @@ fn the_1_5_release_yields_its_numerics_and_the_mlx_affine_contract() {
     assert!(numerics.residual_fp32);
 }
 
+/// The spec comes with a downloaded checkpoint, so it is read with the limit
+/// of `config.json`.
+#[test]
+fn a_qat_spec_past_the_config_limit_is_refused() {
+    let limit = mlxcel_core::weights::MAX_CONFIG_JSON_BYTES as usize;
+    let mut text = spec_15().to_string();
+    text.push_str(&" ".repeat(limit + 1 - text.len()));
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(QAT_SPEC_FILE), text).unwrap();
+    let err = prepare_glimmer_15_config(dir.path(), &mut config_15()).unwrap_err();
+    assert!(err.to_string().contains("byte limit"), "{err}");
+}
+
 #[test]
 fn a_missing_or_unsupported_qat_spec_is_refused() {
     let empty = tempfile::tempdir().unwrap();

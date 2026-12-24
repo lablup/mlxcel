@@ -111,6 +111,7 @@ pub(super) fn reserve(
         metadata_digest: *blake3::hash(metadata.as_bytes()).as_bytes(),
         expires_ms: now.as_millis() as u64 + 50_000,
         explain: true,
+        limits: true,
     };
     Control::Reserve(offer, metadata)
 }

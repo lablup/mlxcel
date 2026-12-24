@@ -21,7 +21,6 @@
 
 use anyhow::Result;
 use mlxcel_core::weights::WeightMap;
-use serde_json::Value;
 use std::path::Path;
 
 use crate::LoadedModel;
@@ -69,6 +68,24 @@ pub(crate) fn load_muse_glimmer_vlm(model_path: &Path) -> Result<LoadedModel> {
 /// no vision tower. Only the text tower and `lm_head` are read; any vision
 /// tensors are skipped (#2384).
 pub(crate) fn load_muse_glimmer_text(model_path: &Path) -> Result<MuseGlimmerTextWrapper> {
+    let (text_model, config) = load_muse_glimmer_text_model(model_path)?;
+    Ok(
+        MuseGlimmerTextWrapper::new(text_model).with_media_token_ids(
+            config.image_token_id.unwrap_or(MUSE_GLIMMER_IMAGE_TOKEN_ID),
+            config.video_token_id.unwrap_or(MUSE_GLIMMER_VIDEO_TOKEN_ID),
+        ),
+    )
+}
+
+/// The text decoder of any Muse Glimmer checkpoint, with its parsed config.
+/// The vision tensors are dropped before the 1.5 conversion, because the 1.5
+/// vision tower is packed in another layout that the text conversion refuses
+/// (issue #4405).
+///
+/// Used by: [`load_muse_glimmer_text`], `MuseGlimmerTextModel::load`.
+pub(crate) fn load_muse_glimmer_text_model(
+    model_path: &Path,
+) -> Result<(MuseGlimmerTextModel, MuseGlimmerConfig)> {
     let config = parse_muse_glimmer_config(model_path)?;
     config.text_config.validate().map_err(anyhow::Error::msg)?;
     let weights = normalize_muse_glimmer_weights(load_vlm_weights_common_filtered(
@@ -87,12 +104,7 @@ pub(crate) fn load_muse_glimmer_text(model_path: &Path) -> Result<MuseGlimmerTex
         &config,
         crate::loading::read_eos_token_ids(model_path),
     )?;
-    Ok(
-        MuseGlimmerTextWrapper::new(text_model).with_media_token_ids(
-            config.image_token_id.unwrap_or(MUSE_GLIMMER_IMAGE_TOKEN_ID),
-            config.video_token_id.unwrap_or(MUSE_GLIMMER_VIDEO_TOKEN_ID),
-        ),
-    )
+    Ok((text_model, config))
 }
 
 fn keep_muse_glimmer_text_weight(key: &str) -> bool {
@@ -335,15 +347,10 @@ pub(crate) fn normalize_muse_glimmer_weights(raw_weights: WeightMap) -> Result<W
 pub(crate) fn read_muse_weight_inventory_from_index(
     model_path: &Path,
 ) -> Result<MuseWeightInventory> {
-    let index_path = model_path.join("model.safetensors.index.json");
-    let raw = std::fs::read_to_string(&index_path)
-        .map_err(|err| anyhow::anyhow!("Failed to read {}: {err}", index_path.display()))?;
-    let index: Value = serde_json::from_str(&raw)
-        .map_err(|err| anyhow::anyhow!("Failed to parse {}: {err}", index_path.display()))?;
-    let weight_map = index
-        .get("weight_map")
-        .and_then(Value::as_object)
-        .ok_or_else(|| anyhow::anyhow!("Muse Glimmer safetensors index has no weight_map"))?;
+    let weight_map = mlxcel_core::weights::read_index_weight_map(
+        &model_path.join("model.safetensors.index.json"),
+    )
+    .map_err(anyhow::Error::msg)?;
 
     let mut inventory = MuseWeightInventory {
         language_model: 0,
@@ -451,3 +458,7 @@ mod glimmer_15_parity_tests;
 #[cfg(test)]
 #[path = "vlm_muse_glimmer_10_video_parity_tests.rs"]
 mod glimmer_10_video_parity_tests;
+
+#[cfg(test)]
+#[path = "vlm_muse_glimmer_text_load_tests.rs"]
+mod text_load_tests;

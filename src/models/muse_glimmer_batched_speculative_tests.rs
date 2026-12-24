@@ -247,9 +247,11 @@ fn position_bytes(logits: &MlxArray) -> Vec<Vec<u8>> {
 /// require every width the window can draft at
 /// ([`batched_verify_widths`]) to be exact on all three at 2 and 4 rows.
 /// `qmv_wide` is set as serving leaves it
-/// (`verify_rows_tests::serving_qmv_wide`).
+/// (`verify_rows_tests::serving_qmv_wide`). `MLXCEL_GLIMMER_Q4_KV=1` stores
+/// the global layers in Q4, as Glimmer 1.5 serves.
 ///
-/// `MLXCEL_GLIMMER_CHECKPOINT=models/muse-glimmer-30b-4bit cargo test ... -- --ignored`
+/// `MLXCEL_GLIMMER_CHECKPOINT=models/muse-glimmer-30b-4bit cargo test ... -- --ignored --nocapture`
+/// `MLXCEL_GLIMMER_CHECKPOINT=models/muse-glimmer-1.5-30b-int4 MLXCEL_GLIMMER_Q4_KV=1 cargo test ... -- --ignored --nocapture`
 #[test]
 #[ignore = "needs the Muse Glimmer 30B checkpoint and the GPU lock"]
 fn real_checkpoint_survey_of_batched_verify_exactness() {
@@ -257,6 +259,12 @@ fn real_checkpoint_survey_of_batched_verify_exactness() {
     let path = std::env::var("MLXCEL_GLIMMER_CHECKPOINT")
         .unwrap_or_else(|_| "models/muse-glimmer-30b-4bit".to_string());
     let (model, _) = MuseGlimmerTextModel::load(&path).expect("load the Glimmer checkpoint");
+    if std::env::var("MLXCEL_GLIMMER_Q4_KV").is_ok_and(|v| v == "1") {
+        model.kv_modes.set(vec![
+            mlxcel_core::cache::KVCacheMode::Q4;
+            model.layers.len()
+        ]);
+    }
     let qmv_wide = mlxcel_core::qmv_wide_enabled();
     mlxcel_core::set_qmv_wide(
         crate::models::muse_glimmer::verify_rows_tests::serving_qmv_wide(&model),
