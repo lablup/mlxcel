@@ -12,9 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::block_reclaim::PagedBlockReclaimer;
 use super::prompt_cache_adopt::PrefixAdoptOutcome;
 use super::*;
 use crate::server::batch::generation_bounds::GenerationBounds;
+use mlxcel_core::cache::PagedBlockNeed;
+use mlxcel_core::prefill_plan::PrefillPlan;
 
 impl BatchScheduler {
     /// Resolve a request's context-retention state against the server policy
@@ -983,6 +986,46 @@ impl BatchScheduler {
         }
     }
 
+    /// [`Self::prefill_block_need`] with the slab rows of each layer (issue
+    /// #4314), `max_piece` being the most positions one forward writes.
+    pub(super) fn prefill_need(&self, seq: &SequenceInfo, max_piece: usize) -> PagedBlockNeed {
+        let blocks = self.prefill_block_need(seq);
+        let total_len = seq.prompt_tokens.len();
+        let rows = self
+            .engine
+            .pool()
+            .paged_need_to_reach(seq.seq_id, total_len, max_piece)
+            .unwrap_or_default();
+        rows.rows_only() + blocks.into()
+    }
+
+    /// The most positions one forward of `seq`'s classic prefill writes, pads
+    /// included, whichever chunk its later ticks pick. Computed only when slab
+    /// rows are limited; the block count does not depend on it.
+    pub(super) fn largest_prefill_piece(&self, seq: &SequenceInfo) -> usize {
+        if !self.engine.pool().paged_slabs_limited() {
+            return usize::MAX;
+        }
+        let largest = |plan: &PrefillPlan| plan.pieces().iter().map(|p| p.padded_len).max();
+        let plan = self.prefill_plan_for(seq);
+        // A prompt that chunks may run its later pieces at the idle chunk.
+        let idle = (!plan.is_single_pass()).then(|| {
+            largest(&self.prefill_plan_for_with_chunk(seq, self.prefill_chunk_policy.alone))
+        });
+        largest(&plan).max(idle.flatten()).unwrap_or(usize::MAX)
+    }
+
+    /// Whether anything in flight may still give KV blocks back, so that a
+    /// request without room should wait rather than fail.
+    fn kv_release_pending(&self) -> bool {
+        !self.active_batch.is_empty()
+            || self.chunked_prefill_seq.is_some()
+            || self.speculative_slice.is_some()
+            || !self.speculative_slice_backlog.is_empty()
+            || self.external_prefix_parked() > 0
+            || self.pending_import.is_some()
+    }
+
     /// Paged pool blocks a new prefill may still pin without reclaiming, or
     /// `None` when no block budget is configured. Before the pool is created
     /// nothing is allocated, so the whole budget is free. The admission
@@ -1004,31 +1047,76 @@ impl BatchScheduler {
             Some(t) => t,
             None => return Some(seq),
         };
-        let need = self.prefill_block_need(&seq);
-        if need == 0 {
+        let max_piece = self.largest_prefill_piece(&seq);
+        let need = self.prefill_need(&seq, max_piece);
+        if need.is_zero() {
             return Some(seq); // no paged pool, or nothing left to write
         }
         // If it cannot fit the entire budget, reject — deferring forever would
         // wedge the queue behind a request that can never run.
-        if need > total {
+        if need.blocks > total {
             self.abort_sequence(
                 seq,
                 &format!(
-                    "prompt needs {need} KV blocks, exceeding the {total}-block KV cache budget"
+                    "prompt needs {} KV blocks, exceeding the {total}-block KV cache budget",
+                    need.blocks
+                ),
+            );
+            return None;
+        }
+        // The same for a prompt one layer's slab cannot hold (issue #4314).
+        let prompt_len = seq.prompt_tokens.len();
+        if !self
+            .engine
+            .pool()
+            .paged_slabs_could_hold(seq.seq_id, prompt_len, max_piece)
+        {
+            self.abort_sequence(
+                seq,
+                &format!(
+                    "prompt of {prompt_len} tokens exceeds the KV cache budget: its KV does not fit the memory planned for one layer, and the {total}-block budget leaves no room to add more"
                 ),
             );
             return None;
         }
         // Acquirable blocks minus the admission watermark (issue #2088).
-        if need <= self.paged_prefill_room().unwrap_or(total) {
+        if need.blocks <= self.paged_prefill_room().unwrap_or(total)
+            && self.has_row_room(&(need.clone() + self.paged_admission_reserve()))
+        {
             return Some(seq);
         }
         if self.reclaim_paged_blocks(need, seq.priority) {
             return Some(seq);
         }
+        // With nothing in flight only prefixes adopted by queued requests, this
+        // one's included, can still give blocks back. Without one, waiting
+        // would never end.
+        if !self.kv_release_pending() {
+            let own_adoption =
+                seq.already_cached_tokens > 0 && !seq.is_vlm_request() && seq.audio.is_empty();
+            if !self.drop_queued_adoption() && !own_adoption {
+                self.abort_sequence(
+                    seq,
+                    &format!(
+                        "KV cache budget exhausted: no room for a prompt of {prompt_len} tokens in the {total}-block KV cache budget"
+                    ),
+                );
+                return None;
+            }
+            self.requeue_deferred_prefill(seq);
+            if own_adoption {
+                self.drop_queued_adoption();
+            }
+            return None;
+        }
         // Still no room (or no room beyond the watermark): defer to a later
         // tick. Decodes in flight free blocks as their sequences finish, and
         // the watermark lifts once the batch is empty; this request retries.
+        self.requeue_deferred_prefill(seq);
+        None
+    }
+
+    fn requeue_deferred_prefill(&mut self, seq: SequenceInfo) {
         if let Err(rejected) = self.prefill_queue.enqueue(seq) {
             self.prompt_cache_seq_ctx.remove(&rejected.seq_id);
             self.release_sequence_caches(rejected.seq_id);
@@ -1036,7 +1124,6 @@ impl BatchScheduler {
                 "Server busy: prefill queue full".to_string(),
             ));
         }
-        None
     }
 }
 

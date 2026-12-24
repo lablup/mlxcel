@@ -186,8 +186,8 @@ pub use layer_state_request::{
 };
 pub use paged::trace::PagedDecodeTrace;
 pub use paged::{
-    GatheredKv, POOL_SLAB_BLOCKS, PagedBlockId, PagedBlockPool, PagedCacheStats, PagedKvLayout,
-    PagedLayerState, PagedSequenceState, REWIND_RESERVE_BLOCKS,
+    GatheredKv, POOL_SLAB_BLOCKS, PagedBlockId, PagedBlockNeed, PagedBlockPool, PagedCacheStats,
+    PagedKvLayout, PagedLayerState, PagedSequenceState, PagedSlabBudget, REWIND_RESERVE_BLOCKS,
 };
 pub use paged::{PagedKvDtype, PagedKvScale, validate_paged_kv_scales};
 pub use paged_batch_decode::{
@@ -7136,6 +7136,7 @@ impl SequenceCacheSet {
                     free_blocks: 0,
                     bytes_reserved: state.reserved_bytes(layout),
                     bytes_in_use: state.used_bytes(layout),
+                    ..PagedCacheStats::default()
                 }
             })
     }
@@ -7186,6 +7187,9 @@ pub struct CachePool {
     /// over [`Self::paged_slab_blocks`] when set; applied at pool creation the
     /// same way.
     paged_layer_slab_blocks: Option<Vec<usize>>,
+    /// Byte budget of the planned slabs (issue #4314), applied at pool
+    /// creation the same way.
+    paged_slab_budget: Option<PagedSlabBudget>,
     /// Full-size sliding-window retention (`--swa-full`, issue #3257)
     /// remembered across lazy pool creation.
     swa_full: bool,
@@ -7207,6 +7211,7 @@ impl CachePool {
             paged_block_budget: None,
             paged_slab_blocks: None,
             paged_layer_slab_blocks: None,
+            paged_slab_budget: None,
             swa_full: false,
             paged_kv_dtype: PagedKvDtype::Native,
             paged_kv_scales: None,
@@ -7853,6 +7858,18 @@ impl CachePool {
         result
     }
 
+    /// Hold the planned slabs to a byte budget (issue #4314, see
+    /// [`PagedBlockPool::set_slab_budget`]). Stored and applied with
+    /// [`Self::set_paged_layer_slab_blocks`].
+    pub fn set_paged_slab_budget(&mut self, budget: Option<PagedSlabBudget>) -> Result<(), String> {
+        let result = match self.paged_pool.as_ref() {
+            Some(pool) => pool.borrow_mut().set_slab_budget(budget.clone()),
+            None => Ok(()),
+        };
+        self.paged_slab_budget = budget;
+        result
+    }
+
     /// Set the paged pool's K/V storage dtype and per-layer scales (issue
     /// #3666). Stored like [`Self::set_paged_slab_blocks`] and applied when
     /// the pool is born; on a live pool it is forwarded to
@@ -7923,6 +7940,122 @@ impl CachePool {
         let pool = self.paged_pool.as_ref()?;
         let state = self.active.get(&id).and_then(|seq| seq.paged.as_ref())?;
         Some(pool.borrow().blocks_to_reach(&state.borrow(), total_len))
+    }
+
+    /// What appending `token_count` tokens to sequence `id` in one forward
+    /// takes from the pool (see [`PagedBlockPool::need_to_append`]). Zero in
+    /// the cases [`Self::paged_blocks_to_append`] is.
+    ///
+    /// Used by: `BatchScheduler`'s block reservations.
+    pub fn paged_need_to_append(&self, id: SequenceId, token_count: usize) -> PagedBlockNeed {
+        let state = self.active.get(&id).and_then(|seq| seq.paged.as_ref());
+        match (self.paged_pool.as_ref(), state) {
+            (Some(pool), Some(state)) => pool.borrow().need_to_append(&state.borrow(), token_count),
+            _ => PagedBlockNeed::default(),
+        }
+    }
+
+    /// What `token_count` more positions of sequence `id` take when no forward
+    /// writes more than `max_piece` (see
+    /// [`PagedBlockPool::need_to_append_in_pieces`]).
+    ///
+    /// Used by: `BatchScheduler`'s set-aside for a parked prefill.
+    pub fn paged_need_to_append_in_pieces(
+        &self,
+        id: SequenceId,
+        token_count: usize,
+        max_piece: usize,
+    ) -> PagedBlockNeed {
+        let state = self.active.get(&id).and_then(|seq| seq.paged.as_ref());
+        match (self.paged_pool.as_ref(), state) {
+            (Some(pool), Some(state)) => {
+                pool.borrow()
+                    .need_to_append_in_pieces(&state.borrow(), token_count, max_piece)
+            }
+            _ => PagedBlockNeed::default(),
+        }
+    }
+
+    /// What growing sequence `id` to `total_len` positions takes when no
+    /// forward writes more than `max_piece` (see
+    /// [`PagedBlockPool::need_to_reach`]). `None` in the cases
+    /// [`Self::paged_blocks_to_reach`] is.
+    ///
+    /// Used by: `BatchScheduler`'s prefill admission.
+    pub fn paged_need_to_reach(
+        &self,
+        id: SequenceId,
+        total_len: usize,
+        max_piece: usize,
+    ) -> Option<PagedBlockNeed> {
+        let pool = self.paged_pool.as_ref()?;
+        let state = self.active.get(&id).and_then(|seq| seq.paged.as_ref())?;
+        Some(
+            pool.borrow()
+                .need_to_reach(&state.borrow(), total_len, max_piece),
+        )
+    }
+
+    /// Whether sequence `id` could grow to `total_len` positions, at most
+    /// `max_piece` per forward, if the planned slabs held nothing else (see
+    /// [`PagedBlockPool::slab_rows_can_ever_fit`]). `true` when nothing limits
+    /// the slabs or `id` has no paged state.
+    ///
+    /// Used by: `BatchScheduler`'s prefill admission.
+    pub fn paged_slabs_could_hold(
+        &self,
+        id: SequenceId,
+        total_len: usize,
+        max_piece: usize,
+    ) -> bool {
+        let state = self.active.get(&id).and_then(|seq| seq.paged.as_ref());
+        let (Some(pool), Some(state)) = (self.paged_pool.as_ref(), state) else {
+            return true;
+        };
+        let pool = pool.borrow();
+        pool.slab_rows_can_ever_fit(&pool.cold_need_to_reach(&state.borrow(), total_len, max_piece))
+    }
+
+    /// Whether a budget limits the planned slabs, so that a write can be
+    /// refused a slab row (issue #4314).
+    pub fn paged_slabs_limited(&self) -> bool {
+        self.paged_pool
+            .as_ref()
+            .is_some_and(|pool| pool.borrow().slab_limit().is_some())
+    }
+
+    /// Whether sliding layers keep the blocks behind their window for
+    /// prompt-cache donation.
+    pub fn retains_sliding_history(&self) -> bool {
+        self.paged_pool
+            .as_ref()
+            .is_some_and(|pool| pool.borrow().retains_retired())
+    }
+
+    /// Whether the planned slabs can hold `need` next to every live block
+    /// (see [`PagedBlockPool::slab_rows_fit`]). `true` without a paged pool.
+    pub fn paged_slab_rows_fit(&self, need: &PagedBlockNeed) -> bool {
+        self.paged_pool
+            .as_ref()
+            .is_none_or(|pool| pool.borrow().slab_rows_fit(need))
+    }
+
+    /// Release the blocks every active sequence keeps behind its sliding
+    /// windows for prompt-cache donation (see
+    /// [`PagedBlockPool::release_window_history`]). Returns how many were let
+    /// go. Call it only between forwards, with no lookahead in flight.
+    ///
+    /// Used by: `BatchScheduler`'s block reclaim.
+    pub fn release_paged_window_history(&mut self) -> Result<usize, String> {
+        let Some(pool) = self.paged_pool.as_ref() else {
+            return Ok(0);
+        };
+        let mut pool = pool.borrow_mut();
+        let mut released = 0;
+        for state in self.active.values().filter_map(|seq| seq.paged.as_ref()) {
+            released += pool.release_window_history(&mut state.borrow_mut())?;
+        }
+        Ok(released)
     }
 
     /// Read-only access to the underlying [`PagedBlockPool`].
@@ -8266,6 +8399,7 @@ impl CachePool {
             && per_layer.len() == layout.num_layers
         {
             pool.set_layer_slab_blocks(per_layer)?;
+            pool.set_slab_budget(self.paged_slab_budget.clone())?;
         }
         pool.set_swa_full(self.swa_full);
         // FP8 storage (issue #3666) applies to a float layout only: a Turbo
@@ -10259,6 +10393,7 @@ mod tests {
                 free_blocks: 0,
                 bytes_reserved: 0,
                 bytes_in_use: 0,
+                ..PagedCacheStats::default()
             }
         );
     }
@@ -10300,6 +10435,7 @@ mod tests {
                 free_blocks: 0,
                 bytes_reserved: 0,
                 bytes_in_use: 0,
+                ..PagedCacheStats::default()
             })
         );
 
@@ -10312,6 +10448,7 @@ mod tests {
                 free_blocks: 0,
                 bytes_reserved: 0,
                 bytes_in_use: 0,
+                ..PagedCacheStats::default()
             })
         );
     }
@@ -10669,6 +10806,7 @@ mod tests {
                 free_blocks: 0,
                 bytes_reserved: 0,
                 bytes_in_use: 0,
+                ..PagedCacheStats::default()
             }
         );
         assert_eq!(pool.memory_usage_bytes(), 192);
@@ -10682,6 +10820,7 @@ mod tests {
                 free_blocks: 0,
                 bytes_reserved: 0,
                 bytes_in_use: 0,
+                ..PagedCacheStats::default()
             }
         );
 
@@ -10700,6 +10839,7 @@ mod tests {
                 free_blocks: 1,
                 bytes_reserved: 0,
                 bytes_in_use: 0,
+                ..PagedCacheStats::default()
             }
         );
 
@@ -10712,6 +10852,7 @@ mod tests {
                 free_blocks: 1,
                 bytes_reserved: 0,
                 bytes_in_use: 0,
+                ..PagedCacheStats::default()
             }
         );
 
@@ -10724,6 +10865,7 @@ mod tests {
                 free_blocks: 3,
                 bytes_reserved: 0,
                 bytes_in_use: 0,
+                ..PagedCacheStats::default()
             }
         );
 

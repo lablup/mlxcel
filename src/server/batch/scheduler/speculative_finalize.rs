@@ -447,6 +447,22 @@ impl BatchScheduler {
                 return self.start_mtp_slice_b1(seq);
             }
 
+            // A burst runs to completion inside this call, so it needs room
+            // for the whole generation (issue #4314). A DFlash burst keeps its
+            // own caches and takes nothing from the pool.
+            if let crate::server::SpeculativeDispatch::Mtp { block_size, .. } =
+                &self.speculative_dispatch
+                && let tokens = seq.max_tokens.saturating_add(*block_size as usize + 1)
+                && !self.speculative_start_fits(&seq, tokens)
+            {
+                tracing::debug!(
+                    "speculative burst declined for seq {}: no room in the KV cache budget for \
+                     its whole generation; falling back to classic decode",
+                    seq.seq_id,
+                );
+                return Some(seq);
+            }
+
             // Classic prefill splits a chat prompt at its history boundary;
             // the row-wise Gemma 4 prefill mirrors that partition (#2160).
             let prefill_boundary = self.snapshot_splits(&seq);

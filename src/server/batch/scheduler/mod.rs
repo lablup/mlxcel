@@ -1370,6 +1370,9 @@ mod scheduler_muse_glimmer_parallel_tests;
 mod scheduler_model_owned_cache_tests;
 
 #[cfg(test)]
+#[path = "../scheduler_paged_slab_budget_tests.rs"]
+mod scheduler_paged_slab_budget_tests;
+#[cfg(test)]
 #[path = "../scheduler_paged_sliding_tests.rs"]
 mod scheduler_paged_sliding_tests;
 #[cfg(test)]

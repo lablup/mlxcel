@@ -267,24 +267,17 @@ impl BatchScheduler {
             let seq = s.chunked_prefill_seq.as_ref().expect("parked continuation");
             debug_assert_eq!(seq.seq_id, seq_id);
             let (_, padded_tokens) = s.chunked_prefill_write_lengths(seq, PrefillChunk::fixed(n));
-            s.engine
-                .pool()
-                .paged_blocks_to_append(seq_id, padded_tokens)
+            s.engine.pool().paged_need_to_append(seq_id, padded_tokens)
         };
-        let Some(free) = self.engine.pool().free_paged_block_budget() else {
-            return len;
-        };
-        let need = blocks_needed(self, len);
-        if need <= free || self.reclaim_chunk_blocks_without_preemption(need) {
+        if self.engine.pool().paged_block_budget().is_none() {
             return len;
         }
-        let free = self
-            .engine
-            .pool()
-            .free_paged_block_budget()
-            .unwrap_or(usize::MAX);
+        let need = blocks_needed(self, len);
+        if self.reclaim_chunk_blocks_without_preemption(need) {
+            return len;
+        }
         let mut fit = len;
-        while fit > 0 && blocks_needed(self, fit) > free {
+        while fit > 0 && !self.chunk_has_room(&blocks_needed(self, fit)) {
             fit /= 2;
         }
         if fit > 0 {

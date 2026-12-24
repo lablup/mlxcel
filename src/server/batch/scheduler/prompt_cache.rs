@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::block_reclaim::PagedBlockReclaimer;
 use super::burst_prefill_capture::SnapshotSource;
 use super::prompt_cache_adopt::PrefixAdoptOutcome;
 use super::*;
@@ -1127,6 +1128,12 @@ impl BatchScheduler {
         let _span = mlxcel_core::prefill_span::announce(tokens.len() as i32);
         let delta: Vec<i32> = tokens[matched_len..].to_vec();
         let delta_len = delta.len() as i32;
+        // Speculative work: it takes free KV blocks only and reclaims none.
+        if !self.has_room(&self.blocks_to_append(seq_id, delta.len())) {
+            self.release_sequence_caches(seq_id);
+            self.batch_observability.record_prompt_cache_warmup_skip();
+            return;
+        }
         let input = mlxcel_core::from_slice_i32(&delta, &[1, delta_len]);
         let eval = match self.engine.prefill(&PrefillStep {
             seq_id,

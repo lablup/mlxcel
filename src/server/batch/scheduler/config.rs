@@ -689,6 +689,20 @@ impl BatchScheduler {
         self
     }
 
+    /// Hold the planned per-layer slabs to a byte budget (issue #4314): a
+    /// layer that outgrows its slab appends another only within it. Without
+    /// one the slab rows are held to the block budget. No effect on uniform
+    /// slab sizes, which are not a plan.
+    pub fn with_paged_slab_budget(
+        mut self,
+        budget: Option<mlxcel_core::cache::PagedSlabBudget>,
+    ) -> Self {
+        if let Err(reason) = self.engine.pool_mut().set_paged_slab_budget(budget) {
+            tracing::warn!("could not install the paged KV slab budget: {reason}");
+        }
+        self
+    }
+
     /// Hand the scheduler the loaded draft model of a
     /// [`crate::server::SpeculativeDispatch::FullModel`] dispatch (#2757).
     /// The worker loads it on its own thread, next to the target, after

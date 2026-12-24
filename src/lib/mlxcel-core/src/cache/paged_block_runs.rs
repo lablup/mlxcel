@@ -95,7 +95,7 @@ impl PagedBlockPool {
             }
             None => {
                 let initial = self.layer_slab_blocks(layer_idx);
-                self.create_layer_pool(layer_idx, initial, n_kv_heads, head_dim, dtype);
+                self.create_layer_pool(layer_idx, initial, n_kv_heads, head_dim, dtype)?;
             }
         }
 

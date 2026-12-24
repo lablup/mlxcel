@@ -125,6 +125,7 @@ fn collector_paged_kv_metrics() {
             free_blocks: 2,
             bytes_reserved: 4096,
             bytes_in_use: 3072,
+            ..PagedCacheStats::default()
         },
     );
 

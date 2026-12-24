@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::block_reclaim::take_paged_room;
+use super::block_reclaim::{
+    PagedBlockReclaimer, decode_block_need, reclaim_blocks, take_paged_room,
+};
 use super::planned_prefill::{PieceFailure, prefill_piece_failure};
 use super::*;
 use mlxcel_core::prefill_plan::PrefillPlan;
@@ -413,6 +415,11 @@ impl BatchScheduler {
         {
             return false;
         }
+        if let Some(head) = self.prefill_queue.peek()
+            && !self.cohort_rows_fit(&[head.seq_id], head.prompt_tokens.len())
+        {
+            return false;
+        }
         let budget = self.max_batch_prefill_tokens;
         if budget == 0 {
             return true;
@@ -421,6 +428,19 @@ impl BatchScheduler {
             Some(head_len) => head_len.saturating_mul(2) <= budget,
             None => false,
         }
+    }
+
+    /// Whether the planned slabs hold a cohort of `ids` padded to its longest
+    /// prompt, on top of what admission keeps for running rows (issue #4314).
+    /// A cohort writes every row whole in one forward, sliding layers
+    /// included. Always `true` when nothing limits the slabs.
+    fn cohort_rows_fit(&self, ids: &[SequenceId], longest: usize) -> bool {
+        if !self.engine.pool().paged_slabs_limited() {
+            return true;
+        }
+        let padded = self.batched_prefill_padded_len(longest);
+        let need = decode_block_need(self, ids, padded) + self.paged_admission_reserve();
+        self.has_row_room(&need)
     }
 
     /// Batched prefill: drain up to `max_batch_prefill` requests from the
@@ -481,11 +501,18 @@ impl BatchScheduler {
         // `batched_prefill_admits_head` already routed a head that does not
         // fit to the single-sequence admission path.
         let mut paged_room = self.paged_prefill_room();
+        let mut window_ids: Vec<SequenceId> = Vec::with_capacity(batch_size);
         while seqs.len() < batch_size {
             let Some(next_len) = self.prefill_queue.peek_prompt_len() else {
                 break;
             };
             if !batched_window_admits(seqs.len(), window_max_len, next_len, budget) {
+                break;
+            }
+            if let Some(next) = self.prefill_queue.peek() {
+                window_ids.push(next.seq_id);
+            }
+            if !self.cohort_rows_fit(&window_ids, window_max_len.max(next_len)) {
                 break;
             }
             if !take_paged_room(&mut paged_room, self.estimate_prefill_blocks(next_len)) {
@@ -676,6 +703,19 @@ impl BatchScheduler {
             return;
         }
 
+        // The window charged each prompt, not the pads the shorter rows write
+        // with it. A cohort those take past the budget runs row by row, each
+        // row reserving its own pieces.
+        let batch_ids: Vec<SequenceId> = seqs.iter().map(|seq| seq.seq_id).collect();
+        let need = decode_block_need(self, &batch_ids, padded_len);
+        if !self.has_room(&need) && !reclaim_blocks(self, need, usize::MAX, None, false).fits {
+            tracing::debug!("batched prefill: no KV room for the padded cohort, one by one");
+            for seq in seqs {
+                self.execute_full_prefill(seq);
+            }
+            return;
+        }
+
         tracing::debug!("batched prefill: {} requests, padded to {}", b, padded_len);
 
         // Build padded input: [B, padded_len]
@@ -710,8 +750,6 @@ impl BatchScheduler {
         } else {
             None
         };
-
-        let batch_ids: Vec<SequenceId> = seqs.iter().map(|seq| seq.seq_id).collect();
 
         // Prefill, and deliberately NOT covered by `announce_prefill_span`: this
         // pass starts at offset 0 and spans `padded_len`, the longest row, so a
@@ -895,7 +933,7 @@ impl BatchScheduler {
                 }
             }
         } else {
-            match self.run_prefill_pieces(&mut seq, &plan, true, false) {
+            match self.run_prefill_pieces(&mut seq, &plan, true) {
                 Ok(logits) => logits,
                 Err(failure) => {
                     self.fail_prefill_piece(seq, failure);
@@ -934,6 +972,12 @@ impl BatchScheduler {
             .map_err(|err| PieceFailure::Abort(err.to_string()))?;
         let tokens = &seq.prompt_tokens[piece.range.clone()];
         let input = mlxcel_core::from_slice_i32(tokens, &[1, piece.len() as i32]);
+        if !self.reserve_prefill_chunk_blocks(seq.seq_id, piece.len()) {
+            let total = self.engine.pool().paged_block_budget().unwrap_or_default();
+            return Err(PieceFailure::Abort(format!(
+                "KV cache budget exhausted: no free blocks in the {total}-block KV cache budget to prefill the request"
+            )));
+        }
         // #822: the engine force-evaluates the logits and reports the
         // fallible outcome; it is recorded against the health counter here.
         let outcome = self

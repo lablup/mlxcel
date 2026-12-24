@@ -25,8 +25,15 @@
 //! block panics inside the model forward (`write_paged` expects the write to
 //! succeed), so every block a tick will mint has to be reserved before the
 //! forward runs.
+//!
+//! On planned slabs (Gemma 4) a block also needs a row in its layer's slab,
+//! and a slab append past the byte budget is refused (#4314). A
+//! [`PagedBlockNeed`] carries both demands and
+//! [`PagedBlockReclaimer::has_room`] checks both, so a refused slab is reached
+//! by neither. On every other pool the row part is empty.
 
 use super::*;
+use mlxcel_core::cache::PagedBlockNeed;
 use mlxcel_core::prefill_plan::{PrefillCaps, PrefillChunk, PrefillInput, PrefillPlan};
 
 /// The scheduler operations the block reclaim loop drives.
@@ -42,7 +49,28 @@ pub(super) trait PagedBlockReclaimer {
     /// the pool figure for that reason.
     fn free_blocks(&self) -> Option<usize> {
         self.pool_free_blocks()
-            .map(|free| free.saturating_sub(self.reserved_blocks()))
+            .map(|free| free.saturating_sub(self.reserved_blocks().blocks))
+    }
+    /// Whether the planned slabs can hold `need` next to every live block,
+    /// before anything is set aside.
+    fn rows_fit(&self, need: &PagedBlockNeed) -> bool;
+    /// Whether `need` fits beyond everything set aside.
+    fn has_room(&self, need: &PagedBlockNeed) -> bool {
+        self.free_blocks().is_none_or(|free| free >= need.blocks) && self.has_row_room(need)
+    }
+    /// The slab-row half of [`Self::has_room`].
+    fn has_row_room(&self, need: &PagedBlockNeed) -> bool {
+        !need.needs_rows() || self.rows_fit(&(self.reserved_blocks() + need.clone()))
+    }
+    /// Release the blocks live sequences keep behind their sliding windows for
+    /// a later prompt-cache hit (#3256). `false` when there were none.
+    fn release_window_history(&mut self) -> bool {
+        false
+    }
+    /// Whether work outside the active batch holds slab rows it will give up
+    /// or that become preemptible, so a row short of one can wait.
+    fn rows_held_elsewhere(&self) -> bool {
+        !self.reserved_blocks().is_zero()
     }
     /// Evict the least recently used prompt-cache entry and return its pinned
     /// blocks to the pool. `false` when there was nothing to evict.
@@ -59,15 +87,15 @@ pub(super) trait PagedBlockReclaimer {
     fn preempt_one(&mut self, below: Option<RequestPriority>) -> bool;
     /// Number of sequences in the active decode batch.
     fn active_len(&self) -> usize;
-    /// Blocks appending `tokens` positions to every layer of `id` would mint.
-    fn blocks_to_append(&self, id: SequenceId, tokens: usize) -> usize;
+    /// What appending `tokens` positions to every layer of `id` would take.
+    fn blocks_to_append(&self, id: SequenceId, tokens: usize) -> PagedBlockNeed;
     /// Whether `id` is still in the active batch (a preemption removes it).
     fn is_active(&self, id: SequenceId) -> bool;
     /// Blocks [`Self::free_blocks`] sets aside for a parked chunked prefill.
     /// That prefill joins the batch (and becomes preemptible) once its last
     /// chunk runs, so a row short only by these blocks waits a tick instead of
     /// being shed.
-    fn reserved_blocks(&self) -> usize;
+    fn reserved_blocks(&self) -> PagedBlockNeed;
     /// Release blocks held by something no request needs, such as the decode
     /// pad rows a padded CUDA step keeps open (#3667). [`reclaim_blocks`]
     /// calls it before anything is evicted or preempted, so spare blocks are
@@ -93,6 +121,8 @@ pub(super) struct ReclaimOutcome {
     pub fits: bool,
     /// Spare blocks (decode pad rows) were released first.
     pub released_spare: bool,
+    /// Blocks behind the sliding windows of live sequences were released.
+    pub released_history: bool,
     /// Prompt-cache entries evicted.
     pub evicted: usize,
     /// Queued requests whose adopted prefix was dropped.
@@ -127,17 +157,23 @@ pub(super) struct ReclaimOutcome {
 /// block reclaim goes through.
 pub(super) fn reclaim_blocks<R: PagedBlockReclaimer + ?Sized>(
     r: &mut R,
-    need: usize,
+    need: impl Into<PagedBlockNeed>,
     preempt_floor: usize,
     preempt_below: Option<RequestPriority>,
     drop_queued: bool,
 ) -> ReclaimOutcome {
-    let room = |r: &R| r.free_blocks().is_none_or(|free| free >= need);
+    let need = need.into();
+    let room = |r: &R| r.has_room(&need);
     let mut outcome = ReclaimOutcome::default();
     // 0. Release blocks nothing needs (decode pad rows, #3667). Every loop
     //    below rechecks the room, so this may leave nothing else to do.
     if !room(r) {
         outcome.released_spare = r.release_spare_blocks();
+    }
+    // 0b. Out of slab rows (#4314): drop what sliding layers keep behind their
+    //     window. It only serves a possible later cache hit.
+    if !r.has_row_room(&need) {
+        outcome.released_history = r.release_window_history();
     }
     // 1. Evict cold cross-request prefixes; releasing their pins frees blocks.
     while !room(r) && r.evict_cold_prefix() {
@@ -170,7 +206,7 @@ pub(super) fn decode_block_need<R: PagedBlockReclaimer + ?Sized>(
     r: &R,
     ids: &[SequenceId],
     tokens_per_row: usize,
-) -> usize {
+) -> PagedBlockNeed {
     ids.iter()
         .map(|&id| r.blocks_to_append(id, tokens_per_row))
         .sum()
@@ -207,7 +243,7 @@ pub(super) fn reserve_decode_blocks<R: PagedBlockReclaimer + ?Sized>(
     tokens_per_row: usize,
 ) -> DecodeReservation {
     let need = decode_block_need(r, ids, tokens_per_row);
-    if r.free_blocks().is_none_or(|free| free >= need) {
+    if r.has_room(&need) {
         return DecodeReservation {
             run: ids.to_vec(),
             ..DecodeReservation::default()
@@ -218,15 +254,16 @@ pub(super) fn reserve_decode_blocks<R: PagedBlockReclaimer + ?Sized>(
     let mut shed = Vec::new();
     let mut deferred = Vec::new();
     loop {
-        let free = r.free_blocks().unwrap_or(usize::MAX);
         let need = decode_block_need(r, &run, tokens_per_row);
-        if need <= free {
+        if r.has_room(&need) {
             break;
         }
-        let can_wait = need <= free.saturating_add(r.reserved_blocks());
+        let free = r.free_blocks().unwrap_or(usize::MAX);
+        let can_wait = need.blocks <= free.saturating_add(r.reserved_blocks().blocks)
+            && (r.has_row_room(&need) || r.rows_held_elsewhere());
         match run
             .iter()
-            .rposition(|&id| r.blocks_to_append(id, tokens_per_row) > 0)
+            .rposition(|&id| !r.blocks_to_append(id, tokens_per_row).is_zero())
         {
             Some(pos) if can_wait => deferred.push(run.remove(pos)),
             Some(pos) => shed.push(run.remove(pos)),
@@ -262,14 +299,20 @@ impl<R: PagedBlockReclaimer + ?Sized> PagedBlockReclaimer for Unreserved<'_, R> 
     fn active_len(&self) -> usize {
         self.0.active_len()
     }
-    fn blocks_to_append(&self, id: SequenceId, tokens: usize) -> usize {
+    fn rows_fit(&self, need: &PagedBlockNeed) -> bool {
+        self.0.rows_fit(need)
+    }
+    fn release_window_history(&mut self) -> bool {
+        self.0.release_window_history()
+    }
+    fn blocks_to_append(&self, id: SequenceId, tokens: usize) -> PagedBlockNeed {
         self.0.blocks_to_append(id, tokens)
     }
     fn is_active(&self, id: SequenceId) -> bool {
         self.0.is_active(id)
     }
-    fn reserved_blocks(&self) -> usize {
-        0
+    fn reserved_blocks(&self) -> PagedBlockNeed {
+        PagedBlockNeed::default()
     }
     fn release_spare_blocks(&mut self) -> bool {
         self.0.release_spare_blocks()
@@ -292,10 +335,11 @@ impl<R: PagedBlockReclaimer + ?Sized> PagedBlockReclaimer for Unreserved<'_, R> 
 /// decode row and the chunk from waiting on each other forever.
 pub(super) fn reserve_chunk_blocks<R: PagedBlockReclaimer + ?Sized>(
     r: &mut R,
-    need: usize,
+    need: impl Into<PagedBlockNeed>,
 ) -> ReclaimOutcome {
+    let need = need.into();
     let mut view = Unreserved(r);
-    if view.free_blocks().is_none_or(|free| free >= need) {
+    if view.has_room(&need) {
         return ReclaimOutcome {
             fits: true,
             ..ReclaimOutcome::default()
@@ -349,17 +393,40 @@ impl PagedBlockReclaimer for BatchScheduler {
         self.active_batch.len()
     }
 
-    fn blocks_to_append(&self, id: SequenceId, tokens: usize) -> usize {
-        self.engine.pool().paged_blocks_to_append(id, tokens)
+    fn rows_fit(&self, need: &PagedBlockNeed) -> bool {
+        self.engine.pool().paged_slab_rows_fit(need)
+    }
+
+    fn release_window_history(&mut self) -> bool {
+        // A prebuilt lookahead has appended a position it may take back.
+        self.discard_lookahead();
+        match self.engine.pool_mut().release_paged_window_history() {
+            Ok(released) => released > 0,
+            Err(err) => {
+                tracing::warn!("could not release sliding-window history: {err}");
+                false
+            }
+        }
+    }
+
+    fn rows_held_elsewhere(&self) -> bool {
+        !self.reserved_blocks().is_zero()
+            || self.chunked_prefill_seq.is_some()
+            || self.speculative_slice.is_some()
+            || !self.speculative_slice_backlog.is_empty()
+    }
+
+    fn blocks_to_append(&self, id: SequenceId, tokens: usize) -> PagedBlockNeed {
+        self.engine.pool().paged_need_to_append(id, tokens)
     }
 
     fn is_active(&self, id: SequenceId) -> bool {
         self.active_batch.get(id).is_some()
     }
 
-    fn reserved_blocks(&self) -> usize {
+    fn reserved_blocks(&self) -> PagedBlockNeed {
         self.chunked_prefill_reserved_blocks()
-            + self.external_prefix_reserved_blocks()
+            + self.external_prefix_reserved()
             + self.rope_reencode_reserved_blocks()
     }
 
@@ -388,15 +455,20 @@ impl BatchScheduler {
     /// Counts the next chunk's tile padding too (issue #2088): a padded chunk
     /// writes its pad positions before trimming them, so a terminal chunk can
     /// mint a block the unpadded remainder would not.
-    pub(super) fn chunked_prefill_reserved_blocks(&self) -> usize {
-        self.chunked_prefill_seq.as_ref().map_or(0, |seq| {
+    pub(super) fn chunked_prefill_reserved_blocks(&self) -> PagedBlockNeed {
+        let Some(seq) = self.chunked_prefill_seq.as_ref() else {
+            return PagedBlockNeed::default();
+        };
+        {
             let (prompt_tokens, padded_tokens) =
                 self.chunked_prefill_write_lengths(seq, self.chunked_prefill_reservation_chunk());
             let remaining = seq.prompt_tokens.len().saturating_sub(seq.prefill_offset);
-            self.engine
-                .pool()
-                .paged_blocks_to_append(seq.seq_id, remaining + (padded_tokens - prompt_tokens))
-        })
+            self.engine.pool().paged_need_to_append_in_pieces(
+                seq.seq_id,
+                remaining + (padded_tokens - prompt_tokens),
+                padded_tokens,
+            )
+        }
     }
 
     /// Prompt and padded write lengths of the pieces run together at the
@@ -458,17 +530,22 @@ impl BatchScheduler {
         }
     }
 
+    /// Whether the parked chunked prefill can take `need` from the pool now,
+    /// its own set-aside included.
+    pub(super) fn chunk_has_room(&self, need: &PagedBlockNeed) -> bool {
+        self.pool_free_blocks()
+            .is_none_or(|free| free >= need.blocks)
+            && self.rows_fit(need)
+    }
+
     /// Free `need` blocks for the parked chunked prefill's next piece without
     /// costing any request its work: release spare decode pad rows and evict
     /// cold prompt-cache prefixes, never preempt and never drop a queued
     /// request's adopted prefix. Reads the pool figure, since the parked
     /// prefill's own reservation is what it is reclaiming for. Used by the
     /// per-step token budget (#3670) before it shortens a continuation.
-    pub(super) fn reclaim_chunk_blocks_without_preemption(&mut self, need: usize) -> bool {
-        if Unreserved(&mut *self)
-            .free_blocks()
-            .is_none_or(|free| free >= need)
-        {
+    pub(super) fn reclaim_chunk_blocks_without_preemption(&mut self, need: PagedBlockNeed) -> bool {
+        if self.chunk_has_room(&need) {
             return true;
         }
         // Eviction changes nothing a prebuilt lookahead read, but releasing
@@ -506,26 +583,80 @@ impl BatchScheduler {
         seq_id: SequenceId,
         write_len: usize,
     ) -> bool {
-        let need = self.engine.pool().paged_blocks_to_append(seq_id, write_len);
+        let need = self.engine.pool().paged_need_to_append(seq_id, write_len);
         let free_before = self.engine.pool().free_paged_block_budget();
-        if free_before.is_none_or(|free| free >= need) {
+        if self.chunk_has_room(&need) {
             return true;
         }
         self.discard_lookahead();
+        let blocks = need.blocks;
         let outcome = reserve_chunk_blocks(self, need);
         tracing::info!(
             %seq_id,
-            need,
+            need = blocks,
             free_before = free_before.unwrap_or_default(),
             free_after = self.engine.pool().free_paged_block_budget().unwrap_or_default(),
             released_pad_rows = outcome.released_spare,
+            released_window_history = outcome.released_history,
             evicted_prefixes = outcome.evicted,
             dropped_adoptions = outcome.dropped_adoptions,
             preempted = outcome.preempted,
             fits = outcome.fits,
-            "Chunked prefill reclaimed paged KV blocks"
+            "Prefill reclaimed paged KV blocks"
         );
         outcome.fits
+    }
+
+    /// Whether the pool can take a speculative session on `seq` that writes
+    /// its prompt and `extra` more positions with no scheduler tick in
+    /// between, evicting cold prefixes if that is what it takes. `false` sends
+    /// the request to classic decode, which reserves piece by piece.
+    pub(super) fn speculative_start_fits(&mut self, seq: &SequenceInfo, extra: usize) -> bool {
+        let pool = self.engine.pool();
+        if pool.paged_block_budget().is_none() {
+            return true;
+        }
+        let plan = self.prefill_plan_for_with_chunk(seq, self.speculative_prefill_chunk());
+        let widest = plan.pieces().iter().map(|piece| piece.padded_len).max();
+        let pads = plan
+            .pieces()
+            .iter()
+            .map(|piece| piece.padded_len - piece.len())
+            .max()
+            .unwrap_or(0);
+        // Retained window history is pinned until the session ends.
+        let max_piece = if pool.retains_sliding_history() {
+            usize::MAX
+        } else {
+            widest.unwrap_or(usize::MAX).max(extra)
+        };
+        let total = seq
+            .prompt_tokens
+            .len()
+            .saturating_add(pads)
+            .saturating_add(extra);
+        let need = pool.paged_need_to_reach(seq.seq_id, total, max_piece);
+        let need = need.unwrap_or_default() + self.paged_admission_reserve().rows_only();
+        self.has_room(&need) || {
+            self.discard_lookahead();
+            reclaim_blocks(self, need, usize::MAX, None, false).fits
+        }
+    }
+
+    /// Reserve the blocks one speculative round writes for `seq_id`, at most
+    /// `tokens` positions, right before the round. `false` means the budget
+    /// has no room even after reclaim and the request must fail.
+    pub(super) fn reserve_speculative_round_blocks(
+        &mut self,
+        seq_id: SequenceId,
+        tokens: usize,
+    ) -> bool {
+        let need = self.blocks_to_append(seq_id, tokens);
+        if self.has_room(&need) {
+            return true;
+        }
+        self.discard_lookahead();
+        reclaim_blocks(self, need, 0, None, true).fits
     }
 
     /// Reserve pool blocks for the decode tick over `seq_ids` (#1982). Returns
@@ -547,7 +678,7 @@ impl BatchScheduler {
         let tokens_per_row = 1;
         let need = decode_block_need(self, seq_ids, tokens_per_row);
         let free_before = self.available_paged_blocks();
-        if free_before.is_none_or(|free| free >= need) {
+        if self.has_room(&need) {
             return None;
         }
         // Under pressure the reclaim loop releases decode pad rows (#3667)
@@ -556,10 +687,11 @@ impl BatchScheduler {
         let reservation = reserve_decode_blocks(self, seq_ids, tokens_per_row);
         if let Some(outcome) = reservation.reclaim {
             tracing::info!(
-                need,
+                need = need.blocks,
                 free_before = free_before.unwrap_or_default(),
                 free_after = self.available_paged_blocks().unwrap_or_default(),
                 released_pad_rows = outcome.released_spare,
+                released_window_history = outcome.released_history,
                 evicted_prefixes = outcome.evicted,
                 dropped_adoptions = outcome.dropped_adoptions,
                 preempted = outcome.preempted,
@@ -585,8 +717,7 @@ impl BatchScheduler {
     /// reserves through [`Self::reserve_decode_step_blocks`]), rather than
     /// reclaiming for speculative work.
     pub(super) fn prime_fits_block_budget(&self, seq_ids: &[SequenceId]) -> bool {
-        self.available_paged_blocks()
-            .is_none_or(|free| free >= decode_block_need(self, seq_ids, 1))
+        self.has_room(&decode_block_need(self, seq_ids, 1))
     }
 }
 

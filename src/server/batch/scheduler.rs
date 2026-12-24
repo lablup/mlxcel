@@ -210,6 +210,17 @@ impl BatchScheduler {
             return Some(seq);
         }
 
+        // Slice 0 prefills the whole prompt and runs the first round in this
+        // tick, so its KV is reserved up front (issue #4314).
+        if !self.speculative_start_fits(&seq, block_size + 1) {
+            tracing::debug!(
+                "MTP speculative slice declined for seq {}: no room in the KV cache budget to \
+                 prefill it in one tick; falling back to classic decode",
+                seq.seq_id,
+            );
+            return Some(seq);
+        }
+
         // Drafter: lazy-load, take, compat-check, bind, the identical
         // contracts as `run_mtp_burst` (bind is NOT called inside the
         // generator; omitting it silently yields one seed-bonus token).
@@ -739,6 +750,18 @@ impl BatchScheduler {
             self.fail_inflight_slice_job(
                 *job,
                 "MTP slice: the sequence holds no scheduler-owned layer state",
+            );
+            return;
+        }
+        // The round's verify block writes the pool inside the forward, where
+        // running out of KV blocks is fatal (issue #4314).
+        if !self.reserve_speculative_round_blocks(job.seq.seq_id, job.block_size + 1) {
+            let total = self.engine.pool().paged_block_budget().unwrap_or_default();
+            self.fail_inflight_slice_job(
+                *job,
+                &format!(
+                    "KV cache budget exhausted: no free block in the {total}-block KV cache budget to continue decoding"
+                ),
             );
             return;
         }

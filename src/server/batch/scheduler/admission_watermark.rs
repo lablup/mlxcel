@@ -22,6 +22,7 @@
 
 use super::block_reclaim::{PagedBlockReclaimer, reclaim_blocks};
 use super::*;
+use mlxcel_core::cache::PagedBlockNeed;
 
 /// Blocks the admission watermark keeps free: `fraction` of the `total`
 /// budget, rounded up, but only while a decode batch is live. With no
@@ -45,12 +46,12 @@ pub(super) fn admission_watermark_blocks(total: usize, fraction: f64, decode_liv
 /// `false` means the caller defers the request until running rows finish.
 pub(super) fn admit_with_watermark<R: PagedBlockReclaimer + ?Sized>(
     r: &mut R,
-    need: usize,
-    watermark: usize,
+    need: impl Into<PagedBlockNeed>,
+    watermark: impl Into<PagedBlockNeed>,
     priority: RequestPriority,
 ) -> bool {
-    let target = need.saturating_add(watermark);
-    if r.free_blocks().is_none_or(|free| free >= target) {
+    let target = need.into() + watermark.into();
+    if r.has_room(&target) {
         return true;
     }
     reclaim_blocks(r, target, 0, Some(priority), false).fits
@@ -69,12 +70,32 @@ impl BatchScheduler {
         })
     }
 
+    /// [`Self::paged_admission_headroom`], plus on limited slabs one block of
+    /// growth for each running row (#4314). The watermark is a share of the
+    /// whole budget and says nothing about the one slab that runs out first;
+    /// admitting into its last rows would preempt a row on the next tick.
+    pub(super) fn paged_admission_reserve(&self) -> PagedBlockNeed {
+        let pool = self.engine.pool();
+        let mut reserve = PagedBlockNeed::from(self.paged_admission_headroom());
+        if pool.paged_slabs_limited() {
+            let block = pool.paged_block_size().unwrap_or(1);
+            for id in self.active_batch.sequence_ids() {
+                reserve += &pool.paged_need_to_append(id, block).rows_only();
+            }
+        }
+        reserve
+    }
+
     /// Admit a prefill needing `need` blocks at `priority` under the
     /// admission watermark, reclaiming if needed. Only strictly lower-priority
     /// rows may be preempted; an equal-priority request waits for running rows
     /// to finish instead. See [`admit_with_watermark`].
-    pub(super) fn reclaim_paged_blocks(&mut self, need: usize, priority: RequestPriority) -> bool {
-        let watermark = self.paged_admission_headroom();
+    pub(super) fn reclaim_paged_blocks(
+        &mut self,
+        need: PagedBlockNeed,
+        priority: RequestPriority,
+    ) -> bool {
+        let watermark = self.paged_admission_reserve();
         admit_with_watermark(self, need, watermark, priority)
     }
 }

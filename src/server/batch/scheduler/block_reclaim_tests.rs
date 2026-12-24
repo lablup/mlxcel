@@ -24,7 +24,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use mlxcel_core::cache::{CachePool, KVCache, PagedKvLayout, SequenceId, SequenceStateLayout};
+use mlxcel_core::cache::{
+    CachePool, KVCache, PagedBlockNeed, PagedKvLayout, PagedSlabBudget, SequenceId,
+    SequenceStateLayout,
+};
 use mlxcel_core::generate::LanguageModel;
 use mlxcel_core::{MlxArray, UniquePtr};
 
@@ -221,16 +224,20 @@ impl PagedBlockReclaimer for Harness {
         self.active.len()
     }
 
-    fn blocks_to_append(&self, id: SequenceId, tokens: usize) -> usize {
-        self.pool.paged_blocks_to_append(id, tokens)
+    fn rows_fit(&self, need: &PagedBlockNeed) -> bool {
+        self.pool.paged_slab_rows_fit(need)
+    }
+
+    fn blocks_to_append(&self, id: SequenceId, tokens: usize) -> PagedBlockNeed {
+        self.pool.paged_need_to_append(id, tokens)
     }
 
     fn is_active(&self, id: SequenceId) -> bool {
         self.active.contains(&id)
     }
 
-    fn reserved_blocks(&self) -> usize {
-        self.reserved + self.restores.iter().sum::<usize>()
+    fn reserved_blocks(&self) -> PagedBlockNeed {
+        PagedBlockNeed::from(self.reserved + self.restores.iter().sum::<usize>())
     }
 
     fn cancel_pending_restore(&mut self) -> bool {
@@ -399,13 +406,16 @@ impl PagedBlockReclaimer for NoPreempt<'_> {
     fn active_len(&self) -> usize {
         self.0.active_len()
     }
-    fn blocks_to_append(&self, id: SequenceId, tokens: usize) -> usize {
+    fn rows_fit(&self, need: &PagedBlockNeed) -> bool {
+        self.0.rows_fit(need)
+    }
+    fn blocks_to_append(&self, id: SequenceId, tokens: usize) -> PagedBlockNeed {
         self.0.blocks_to_append(id, tokens)
     }
     fn is_active(&self, id: SequenceId) -> bool {
         self.0.is_active(id)
     }
-    fn reserved_blocks(&self) -> usize {
+    fn reserved_blocks(&self) -> PagedBlockNeed {
         self.0.reserved_blocks()
     }
     fn release_spare_blocks(&mut self) -> bool {
@@ -840,4 +850,71 @@ fn reclaim_preempts_after_pad_rows_when_nothing_else_frees_enough() {
     assert_eq!(h.preempted, vec![second]);
     assert!(h.is_active(first));
     assert!(h.spare.is_empty());
+}
+
+/// Planned slabs of 3 rows on layer 0 and 32 on layer 1, which are the whole
+/// slab budget (issue #4314). The block budget is never short.
+fn harness_on_planned_slabs() -> Harness {
+    let mut h = Harness::new(1000);
+    h.pool
+        .set_paged_layer_slab_blocks(Some(vec![3, 32]))
+        .unwrap();
+    h.pool
+        .set_paged_slab_budget(Some(PagedSlabBudget {
+            layer_block_bytes: vec![100, 1],
+            max_bytes: 332,
+        }))
+        .unwrap();
+    h
+}
+
+#[test]
+fn decode_preempts_for_a_slab_row_the_block_budget_does_not_miss() {
+    let mut h = harness_on_planned_slabs();
+    let first = h.decoding(2 * BLOCK);
+    let second = h.decoding(BLOCK);
+    assert_eq!(h.free_blocks(), Some(994));
+    let reservation = reserve_decode_blocks(&mut h, &[first, second], 1);
+    assert_eq!(reservation.run, vec![first]);
+    assert!(reservation.shed.is_empty() && reservation.deferred.is_empty());
+    assert_eq!(h.preempted, vec![second]);
+}
+
+#[test]
+fn a_row_without_a_slab_row_waits_only_while_something_else_holds_one() {
+    for (parked, deferred) in [(false, false), (true, true)] {
+        let mut h = harness_on_planned_slabs();
+        let row = h.decoding(3 * BLOCK);
+        if parked {
+            h.reserved = 2;
+        }
+        let reservation = reserve_decode_blocks(&mut h, &[row], 1);
+        assert!(reservation.run.is_empty());
+        assert_eq!(reservation.deferred == vec![row], deferred);
+        assert_eq!(reservation.shed == vec![row], !deferred);
+    }
+}
+
+#[test]
+fn admission_evicts_a_prefix_for_a_slab_row_and_then_waits() {
+    let mut h = harness_on_planned_slabs();
+    let queued = h.pool.allocate(&h.model).unwrap();
+    h.cache_prefix(BLOCK, 1);
+    h.decoding(BLOCK);
+    let need = h.pool.paged_need_to_append(queued, 2 * BLOCK);
+    assert!(admit_with_watermark(
+        &mut h,
+        need,
+        0,
+        RequestPriority::Normal
+    ));
+    assert_eq!(h.store.len(), 0);
+    let need = h.pool.paged_need_to_append(queued, 3 * BLOCK);
+    assert!(!admit_with_watermark(
+        &mut h,
+        need,
+        0,
+        RequestPriority::Normal
+    ));
+    assert_eq!(h.active.len(), 1, "an equal-priority row is not preempted");
 }

@@ -37,7 +37,7 @@
 //! stops at `whole_prompt_reuse_cap`, floored to the pool block, so prefill
 //! still forwards the last prompt token to produce a sampling logit.
 
-use super::block_reclaim::reclaim_blocks;
+use super::block_reclaim::{PagedBlockReclaimer, reclaim_blocks};
 use super::external_prefix::{ExternalPrefixRuntime, MAX_CHAIN_CHUNKS, ParkedRestore};
 use super::prompt_cache::whole_prompt_reuse_cap;
 use super::*;
@@ -45,6 +45,7 @@ use crate::distributed::external_prefix::metrics::{FallbackReason, RestoreFronti
 use crate::distributed::external_prefix::worker::{
     RestoreCompletion, RestoreRequest, RestoreStatus,
 };
+use mlxcel_core::cache::PagedBlockNeed;
 
 /// Largest block-aligned prefix a request of `prompt_len` tokens may attach
 /// from `covered` stored tokens.
@@ -81,8 +82,8 @@ impl BatchScheduler {
         let need = self
             .engine
             .pool()
-            .paged_blocks_to_append(seq.seq_id, plan.max_end - plan.local_len);
-        if !self.external_restore_room(need) {
+            .paged_need_to_append(seq.seq_id, plan.max_end - plan.local_len);
+        if !self.external_restore_room(&need) {
             fallback(FallbackReason::NoCapacity);
             return Some(seq);
         }
@@ -108,7 +109,7 @@ impl BatchScheduler {
                 cancel,
                 local_len: plan.local_len,
                 first_chunk: plan.first_chunk,
-                reserved_blocks: need,
+                reserved: need,
             });
         }
         self.publish_external_prefix_gauges();
@@ -168,14 +169,11 @@ impl BatchScheduler {
 
     /// Whether `need` blocks are acquirable beyond every reservation, after
     /// evicting cold local prefixes if that is what it takes.
-    fn external_restore_room(&mut self, need: usize) -> bool {
-        if self
-            .available_paged_blocks()
-            .is_none_or(|free| free >= need)
-        {
+    fn external_restore_room(&mut self, need: &PagedBlockNeed) -> bool {
+        if self.has_room(need) {
             return true;
         }
-        reclaim_blocks(self, need, usize::MAX, None, false).fits
+        reclaim_blocks(self, need.clone(), usize::MAX, None, false).fits
     }
 
     /// Take finished restores and expire parked ones. Called once per loop
@@ -333,8 +331,8 @@ impl BatchScheduler {
         let need = self
             .engine
             .pool()
-            .paged_blocks_to_append(seq_id, target - parked.local_len);
-        if !self.external_restore_room(need) {
+            .paged_need_to_append(seq_id, target - parked.local_len);
+        if !self.external_restore_room(&need) {
             runtime.metrics.record_frontiers(frontiers);
             return self.abandon_external_restore(runtime, parked, FallbackReason::CapacityLost);
         }

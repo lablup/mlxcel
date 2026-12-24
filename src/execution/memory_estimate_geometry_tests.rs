@@ -381,3 +381,30 @@ fn fp8_pool_doubles_the_block_budget_at_the_same_bytes() {
         20
     );
 }
+
+/// The slab limit is the block budget in bytes, not in rows: a layer outside
+/// the pool costs nothing, and a wide layer's row costs its own width (#4314).
+#[test]
+fn the_slab_budget_is_in_bytes_and_skips_layers_outside_the_pool() {
+    let tmp = tempfile::tempdir().unwrap();
+    for paged_sliding in [true, false] {
+        let geometry = gemma4_31b(paged_sliding);
+        let per_block =
+            paged_block_bytes_with_geometry(tmp.path(), 60, BLOCK, false, Some(&geometry)).unwrap();
+        let budget = |blocks, layers: &[_]| {
+            super::paged_slab_budget(tmp.path(), 60, BLOCK, false, blocks, Some(layers))
+        };
+        let limit = budget(Some(1000), &geometry).unwrap();
+        assert_eq!(limit.max_bytes, 1000 * per_block);
+        for (layer, bytes) in geometry.iter().zip(&limit.layer_block_bytes) {
+            let want = match layer.kind {
+                PagedLayerKind::Full => 32 * 8192,
+                _ if paged_sliding => 32 * 16384,
+                _ => 0,
+            };
+            assert_eq!(*bytes, want);
+        }
+        assert!(budget(None, &geometry).is_none(), "no budget, no limit");
+        assert!(budget(Some(1000), &geometry[1..]).is_none());
+    }
+}
