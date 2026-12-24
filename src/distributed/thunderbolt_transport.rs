@@ -199,6 +199,10 @@ impl Transport for ThunderboltTransport {
         self.inner.recv()
     }
 
+    fn received_from(&self, peer: &str) -> u64 {
+        self.inner.received_from(peer)
+    }
+
     fn send_stream(
         &self,
         peer: &str,

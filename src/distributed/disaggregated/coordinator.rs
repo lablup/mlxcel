@@ -1199,7 +1199,9 @@ impl ServingCoordinator {
                 }
                 _ = sweep.tick(), if leases.is_some() => {
                     if let Some(r) = &mut leases {
-                        r.sweep(std::time::Instant::now());
+                        r.sweep(std::time::Instant::now(), |peer| {
+                            self.transport.received_from(peer)
+                        });
                     }
                 }
                 () = async { answering.as_mut().expect("rejections").await }, if answering.is_some() => {

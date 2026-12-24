@@ -72,8 +72,12 @@ struct Entry {
     metadata: Bytes,
     /// The parts received so far. Only a reserved grant holds any.
     assembly: Option<Box<Assembly>>,
-    /// Sweeps since the grant or its last part.
+    /// Sweeps since the grant, or since anything arrived from its peer.
     idle: u32,
+    /// The peer's [`Transport::received_from`] at the last sweep.
+    received: u64,
+    /// Its peer got a later grant. What the peer sends now is not for this one.
+    outdated: bool,
     /// The whole payload is here and [`Reservations::begin_import`] handed it
     /// out. The grant stays reserved, and keeps its row, until the import ends.
     importing: bool,
@@ -161,10 +165,12 @@ pub(super) enum Arrival {
     Running,
 }
 
-/// A parts grant that gets no part for this many one-second sweeps is cancelled,
-/// so that a dead sender does not hold its budget until the ticket expires. A
-/// payload in parts exceeds 256 MiB and has 55 s, so a link that can carry it at
-/// all needs under 7 s per part. A running import does not count as idle.
+/// A grant whose peer sends nothing for this many one-second sweeps is
+/// cancelled, so that a dead sender does not hold its slot and its budget until
+/// the ticket expires (#4374). The transport counts the bytes of a frame that is
+/// still arriving, so the size of the payload and the speed of the link do not
+/// matter. A NIXL sender is silent from its [`Control::Read`] on: neither the
+/// read nor a running import counts as idle.
 const MAX_IDLE_SWEEPS: u32 = 20;
 
 type Completion = (String, Ticket, anyhow::Result<Bytes>);
@@ -255,12 +261,19 @@ impl Reservations {
     }
 
     /// The role loop's one-second housekeeping: expire grants, cancel those
-    /// whose sender stopped sending parts, and count the wait for a row.
-    pub fn sweep(&mut self, now: Instant) {
+    /// whose sender went silent, and count the wait for a row. `received` is
+    /// [`Transport::received_from`].
+    pub fn sweep(&mut self, now: Instant, received: impl Fn(&str) -> u64) {
         self.expire(now);
+        let reading = self.pending.as_ref().map(|read| read.ticket);
         for e in self.entries.values_mut() {
-            if e.phase != Phase::Reserved || e.importing || e.offer.version != VERSION_PARTS {
+            if e.phase != Phase::Reserved || e.importing || Some(e.ticket) == reading {
                 continue;
+            }
+            let received = received(&e.peer);
+            if received != e.received && !e.outdated {
+                e.received = received;
+                e.idle = 0;
             }
             e.idle += 1;
             if e.idle > MAX_IDLE_SWEEPS {
@@ -484,6 +497,9 @@ impl Reservations {
             attempt: offer.attempt,
             request: offer.request,
         };
+        for e in self.entries.values_mut().filter(|e| e.peer == peer) {
+            e.outdated = true;
+        }
         self.entries.insert(
             offer.request,
             Entry {
@@ -495,6 +511,8 @@ impl Reservations {
                 phase: Phase::Reserved,
                 assembly: None,
                 idle: 0,
+                received: 0,
+                outdated: false,
                 importing: false,
             },
         );

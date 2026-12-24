@@ -869,8 +869,7 @@ of metadata:
 | One handoff | 16 GiB | The prefill node refuses the prompt before it computes anything, with an error that names both sizes. |
 | All handoffs in flight on one decode node | 16 GiB | The decode node refuses the new handoff. |
 | Transfer time, with the wait for a decode slot | 55 seconds, whatever the size | The request fails with `the KV transfer timed out after 55 s` and the number of acknowledged bytes. |
-| Time without a new part | about 20 seconds | The decode node drops the handoff. |
-| Time without the payload, if it is not sent in parts | up to 58 seconds | The decode node drops the handoff. See "Lost prefill node" below. |
+| Time without a byte from the prefill node | about 20 seconds | The decode node drops the handoff. See "Lost prefill node" below. |
 | Decode slots | `--max-batch-size` | The reservation waits for a slot, before any KV is sent. |
 | Wait for a decode slot | about 20 seconds | The request fails with `the decode node had no free batch slot within 20 s`. |
 | Prefill nodes waiting for a slot of one decode node | 64, with one reservation each | The request fails with `too many requests wait for a batch slot of the decode node`. |
@@ -916,11 +915,13 @@ Plan for these when prompts are long:
   that waited 20 seconds has 35 left. A slot that frees up after more than 20
   seconds comes too late, even for a payload whose transfer takes longer than
   that. Size `--max-batch-size` for the expected streams.
-- **Lost prefill node**: a decode node cannot tell a slow link from a prefill node
-  that died after its reservation, because a payload in one frame (or read
-  directly through NIXL) shows no progress before it is complete. The reservation
-  therefore keeps its slot until it expires. It ends sooner if the same prefill
-  node, for example after a restart, asks for a slot while none is free.
+- **Lost prefill node**: a decode node that gets nothing from a prefill node for
+  about 20 seconds after the reservation, or in the middle of the payload, frees
+  the slot and tells the prefill node (issue #4374). It counts the bytes of a
+  frame while they arrive, so a slow link keeps its slot as long as anything
+  arrives, whatever the size of the payload. With NIXL, the request to read the
+  payload must come within the same time, and a read in progress is not
+  interrupted. This works with older prefill nodes too.
 
 Upgrade prefill and decode nodes together. A decode node without multi-part
 handoffs keeps the one-frame limit, which a newer prefill node learns after it has

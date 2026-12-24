@@ -185,6 +185,13 @@ pub trait Transport: Send + Sync {
         &self,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<(String, TransportMessage)>> + Send + '_>>;
 
+    /// A count that grows whenever payload bytes arrive from `peer`, those of a
+    /// frame that is still incomplete included. It starts again from 0 when the
+    /// peer's last connection closes, so only a change of it has a meaning.
+    ///
+    /// Used by: the decode role, to tell a slow sender from a dead one
+    fn received_from(&self, peer: &str) -> u64;
+
     /// Begin streaming data to a peer. The caller writes into the returned
     /// sink; the transport frames and sends the bytes incrementally.
     fn send_stream(

@@ -99,6 +99,7 @@ use super::cluster_handshake::{
 use super::connection_pool::{ConnectionPool, PoolConfig};
 use super::frame_protection::{FrameChannel, FrameRejected, FrameSuite};
 use super::handshake_warn::{HandshakeWarnClass, handshake_warn_allowed, handshake_warn_class};
+use super::peer_progress::PeerProgress;
 use super::pending_handshakes::PendingHandshakeLimiter;
 pub use super::pending_handshakes::{
     DEFAULT_MAX_PENDING_HANDSHAKES, DEFAULT_MAX_PENDING_HANDSHAKES_PER_IP,
@@ -213,6 +214,8 @@ pub struct TcpTransport {
     inbound_rx: Mutex<mpsc::Receiver<Inbound>>,
     /// Bounds the bytes in that channel; closed at shutdown.
     inbound_budget: Arc<Semaphore>,
+    /// Bytes received per peer, before their frame is complete.
+    progress: PeerProgress,
     /// Channel for inbound stream data.
     stream_tx: mpsc::Sender<(String, BoxedAsyncRead)>,
     stream_rx: Mutex<mpsc::Receiver<(String, BoxedAsyncRead)>>,
@@ -259,6 +262,7 @@ impl TcpTransport {
         let inbound_budget = Arc::new(Semaphore::new(
             INBOUND_BUDGET_FRAMES * inbound_permits(config.max_frame_size) as usize,
         ));
+        let progress = PeerProgress::default();
         let (stream_tx, stream_rx) = mpsc::channel(64);
         let shutdown = Arc::new(Notify::new());
         let shutdown_flag = Arc::new(AtomicBool::new(false));
@@ -271,6 +275,7 @@ impl TcpTransport {
             inbound_tx,
             inbound_rx: Mutex::new(inbound_rx),
             inbound_budget: inbound_budget.clone(),
+            progress: progress.clone(),
             stream_tx,
             stream_rx: Mutex::new(stream_rx),
             rpc_next_id: Mutex::new(0),
@@ -300,6 +305,7 @@ impl TcpTransport {
             listener,
             inbound_tx_clone,
             inbound_budget,
+            progress,
             stream_tx_clone,
             rpc_handler,
             max_frame,
@@ -382,6 +388,10 @@ impl Transport for TcpTransport {
                 .ok_or_else(|| anyhow::anyhow!("transport inbound channel closed"))?;
             Ok((next.from, next.message))
         })
+    }
+
+    fn received_from(&self, peer: &str) -> u64 {
+        self.progress.received_from(peer)
     }
 
     fn send_stream(
@@ -550,6 +560,7 @@ async fn accept_loop(
     listener: TcpListener,
     inbound_tx: mpsc::Sender<Inbound>,
     inbound_budget: Arc<Semaphore>,
+    progress: PeerProgress,
     _stream_tx: mpsc::Sender<(String, BoxedAsyncRead)>,
     rpc_handler: Arc<Mutex<Option<RpcHandler>>>,
     max_frame_size: usize,
@@ -606,6 +617,7 @@ async fn accept_loop(
                         let mut peer = peer_addr.to_string();
                         let inbound_tx = inbound_tx.clone();
                         let inbound_budget = inbound_budget.clone();
+                        let progress = progress.clone();
                         let rpc_handler = rpc_handler.clone();
                         let shutdown_flag = shutdown_flag.clone();
                         let shutdown = shutdown.clone();
@@ -686,6 +698,7 @@ async fn accept_loop(
                                 &peer,
                                 &inbound_tx,
                                 &inbound_budget,
+                                &progress,
                                 &rpc_handler,
                                 max_frame_size,
                                 &shutdown_flag,
@@ -721,11 +734,13 @@ async fn handle_connection(
     peer: &str,
     inbound_tx: &mpsc::Sender<Inbound>,
     inbound_budget: &Arc<Semaphore>,
+    progress: &PeerProgress,
     rpc_handler: &Arc<Mutex<Option<RpcHandler>>>,
     max_frame_size: usize,
     shutdown_flag: &Arc<AtomicBool>,
     shutdown: &Arc<Notify>,
 ) {
+    let connection = progress.connect(peer);
     loop {
         // Check the atomic flag for fast shutdown detection even when
         // not blocked in select.
@@ -735,7 +750,7 @@ async fn handle_connection(
 
         tokio::select! {
             _ = shutdown.notified() => break,
-            frame = stream.read_frame(max_frame_size) => {
+            frame = stream.read_frame_counting(max_frame_size, |n| connection.received(n)) => {
                 match frame {
                     Ok((kind, payload)) => {
                         match kind {

@@ -203,6 +203,16 @@ impl ProtectedStream {
     /// The oversize check still runs on the header alone and is deliberately
     /// not an authentication failure. A plain stream parses the kind first.
     pub async fn read_frame(&mut self, max_frame_size: usize) -> Result<(MessageKind, BytesMut)> {
+        self.read_frame_counting(max_frame_size, |_| {}).await
+    }
+
+    /// [`Self::read_frame`], calling `received` with the size of each piece of
+    /// the body as it arrives. Those bytes are not authenticated yet.
+    pub async fn read_frame_counting(
+        &mut self,
+        max_frame_size: usize,
+        received: impl Fn(usize),
+    ) -> Result<(MessageKind, BytesMut)> {
         let mut header = [0u8; FRAME_HEADER_LEN];
         self.stream
             .read_exact(&mut header)
@@ -223,10 +233,17 @@ impl ProtectedStream {
             .as_ref()
             .map_or(0, |(_, opener)| opener.tag_len());
         let mut body = BytesMut::zeroed(len + tag_len);
-        self.stream
-            .read_exact(&mut body)
-            .await
-            .context("read frame payload")?;
+        let mut filled = 0;
+        while filled < body.len() {
+            let read = self.stream.read(&mut body[filled..]).await;
+            let read = read.context("read frame payload")?;
+            if read == 0 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof))
+                    .context("read frame payload");
+            }
+            received(read);
+            filled += read;
+        }
         let kind = match (self.codec.as_mut(), plain_kind) {
             (Some((_, opener)), _) => {
                 let payload_len = opener.open(&header, &mut body)?;

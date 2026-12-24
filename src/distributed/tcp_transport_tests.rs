@@ -200,6 +200,35 @@ async fn unreceived_frames_stay_inside_the_byte_budget() {
 
 /// A connection that waits for room in the queue ends at the shutdown, though
 /// nobody makes room.
+/// The bytes of a frame count as they arrive, long before `recv` returns it, so
+/// a slow sender can be told from a dead one (#4374).
+#[tokio::test]
+async fn an_incomplete_frame_shows_that_its_sender_is_alive() {
+    use tokio::io::AsyncWriteExt;
+    let (server, _client, address) = small_frame_pair(1000).await;
+    let mut slow = tokio::net::TcpStream::connect(address).await.unwrap();
+    let peer = slow.local_addr().unwrap().to_string();
+    let message = full_frame(1, 1000);
+    let (kind, mut frame) = encode_message_frame(&message);
+    crate::distributed::tcp_frame::finish_frame(None, kind, &mut frame).unwrap();
+    let body = frame.len() - 9;
+    assert_eq!(server.received_from(&peer), 0);
+    slow.write_all(&frame[..9 + 400]).await.unwrap();
+    settle(async || server.received_from(&peer) == 400).await;
+    let quiet = std::time::Duration::from_millis(20);
+    assert!(tokio::time::timeout(quiet, server.recv()).await.is_err());
+    slow.write_all(&frame[9 + 400..]).await.unwrap();
+    let (from, received) = server.recv().await.unwrap();
+    assert_eq!(
+        (from, received.payload_size()),
+        (peer.clone(), message.payload_size())
+    );
+    assert_eq!(server.received_from(&peer), body as u64);
+    assert_eq!(server.received_from("127.0.0.1:1"), 0);
+    drop(slow);
+    settle(async || server.received_from(&peer) == 0).await;
+}
+
 #[tokio::test]
 async fn shutdown_ends_a_connection_that_waits_for_the_budget() {
     const FRAME: usize = 4096;

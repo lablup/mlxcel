@@ -37,7 +37,7 @@ use super::{Control, Phase, ResultFrame, Ticket, control_parts, native_handoff};
 use crate::distributed::disaggregated::nixl::Policy;
 use crate::distributed::disaggregated::serving::ServingMode;
 use crate::distributed::disaggregated::serving_protocol::CANCEL_REQUEST;
-use crate::distributed::mock_transport::{MockTransport, MockTransportConfig};
+use crate::distributed::mock_transport::{MockRouter, MockTransport, MockTransportConfig};
 use crate::distributed::transport::{Transport, TransportMessage};
 use crate::server::batch::BatchScheduler;
 use crate::server::batch::scheduler::handoff_import::BEFORE_STEP;
@@ -474,6 +474,28 @@ fn a_reservation_waits_for_a_row_and_a_grant_keeps_one() {
     });
 }
 
+/// Grants for every row of the batch, each to a prefill node of its own.
+async fn holders(net: &MockRouter, epoch: u128, kv: &Prefilled) -> Vec<MockTransport> {
+    let mut holders = Vec::new();
+    for id in 1..=ROWS {
+        let holder = endpoint(net, &format!("holder{id}")).await;
+        ask(&holder, epoch, id, kv, true).await;
+        granted(&holder).await;
+        holders.push(holder);
+    }
+    holders
+}
+
+/// Bytes keep arriving from the [`holders`], so that none loses its grant.
+async fn keep_sending(net: &MockRouter) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        for id in 1..=ROWS {
+            net.trickle(&format!("holder{id}"), "decode", 1);
+        }
+    }
+}
+
 /// A full node refuses after a bounded wait. A current sender turns that into an
 /// error a client understands, and an older one gets the refusal it knows.
 #[test]
@@ -484,18 +506,14 @@ fn a_full_batch_refuses_the_reservation_after_a_bounded_wait() {
     run_paused(async {
         let net = Default::default();
         let _router = endpoint(&net, "router").await;
-        let holder = endpoint(&net, "holder").await;
         let older = endpoint(&net, "older").await;
         let prefill = endpoint(&net, "prefill").await;
         let mut decode = node(&net, ServingMode::DecodeOnly, "decode").await;
         decode.native = Some(native(FRAME));
         let shutdown = RoleShutdown::default();
         let peers = async {
-            let epoch = epoch(&holder).await;
-            for id in 1..=ROWS {
-                ask(&holder, epoch, id, &kv, true).await;
-                granted(&holder).await;
-            }
+            let epoch = epoch(&older).await;
+            let holders = holders(&net, epoch, &kv).await;
             let start = tokio::time::Instant::now();
             ask(&older, epoch, 8, &kv, false).await;
             let refused = async {
@@ -514,11 +532,14 @@ fn a_full_batch_refuses_the_reservation_after_a_bounded_wait() {
                 max_frame: FRAME,
             }
             .send(&prefill, "decode", &mut inbox, Policy::Tcp);
-            let (waited, sent) = tokio::join!(refused, transfer);
+            let (waited, sent) = tokio::select! {
+                ended = async { tokio::join!(refused, transfer) } => ended,
+                () = keep_sending(&net) => unreachable!(),
+            };
             assert!((19..=22).contains(&waited), "{waited} s");
             let error = format!("{:#}", sent.unwrap_err());
             assert!(error.contains("no free batch slot within 20 s"), "{error}");
-            assert_eq!(holder.received_count(), 1 + ROWS);
+            assert!(holders.iter().all(|holder| holder.received_count() == 1));
             shutdown.stop.cancel();
         };
         let (status, ()) = tokio::join!(
@@ -775,7 +796,6 @@ fn peers_that_stopped_reading_delay_no_other_answer() {
         run_paused(async {
             let net = Default::default();
             let router = endpoint(&net, "router").await;
-            let holder = endpoint(&net, "holder").await;
             let good = endpoint(&net, "good").await;
             let mut stalled = Vec::new();
             for i in 0..3 {
@@ -789,11 +809,8 @@ fn peers_that_stopped_reading_delay_no_other_answer() {
                 router.send(&name, filler).await.unwrap();
             }
             beside(&net, &mut scheduler, native(FRAME), async {
-                let epoch = epoch(&holder).await;
-                for id in 1..=ROWS {
-                    ask(&holder, epoch, id, &kv, true).await;
-                    granted(&holder).await;
-                }
+                let epoch = epoch(&good).await;
+                let holders = holders(&net, epoch, &kv).await;
                 for (id, peer) in (10..).zip(&stalled) {
                     ask(peer, epoch, id, &kv, true).await;
                 }
@@ -801,7 +818,11 @@ fn peers_that_stopped_reading_delay_no_other_answer() {
                 assert!(silent(&good, &router).await);
                 let start = tokio::time::Instant::now();
                 if refused {
-                    assert!(matches!(next_control(&good).await, Control::NoSlot(20, 20)));
+                    let answer = tokio::select! {
+                        answer = next_control(&good) => answer,
+                        () = keep_sending(&net) => unreachable!(),
+                    };
+                    assert!(matches!(answer, Control::NoSlot(20, 20)));
                     let waited = start.elapsed().as_secs();
                     assert!((19..=25).contains(&waited), "{waited} s");
                     return;
@@ -817,10 +838,11 @@ fn peers_that_stopped_reading_delay_no_other_answer() {
                 assert!(waited <= 6, "{waited} s");
                 // The slots of the three are free again.
                 tokio::time::sleep(Duration::from_secs(4)).await;
+                let holder = &holders[0];
                 for id in 30..29 + ROWS {
-                    ask(&holder, epoch, id, &kv, true).await;
+                    ask(holder, epoch, id, &kv, true).await;
                     let answer = loop {
-                        match next_control(&holder).await {
+                        match next_control(holder).await {
                             Control::Reject(attempt) if attempt <= u128::from(ROWS) => {}
                             answer => break answer,
                         }
