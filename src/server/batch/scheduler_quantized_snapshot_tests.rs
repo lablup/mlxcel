@@ -31,6 +31,7 @@ use mlxcel_core::generate::LanguageModel;
 use std::sync::Arc;
 
 use crate::server::prompt_cache::PromptCacheStore;
+use crate::test_support::log_capture::LogCapture;
 
 /// The text of the startup warning for a KV mode no snapshot can carry.
 const REUSE_DISABLED: &str = "prompt-cache prefix reuse is disabled for this model";
@@ -42,37 +43,11 @@ fn scheduler_in(mode: KVCacheMode, store: Arc<PromptCacheStore>) -> BatchSchedul
         .with_batch_kv_quant(BatchKvQuantConfig::default())
 }
 
-/// Run `log` under a subscriber that writes into a buffer, and return what
-/// it wrote.
+/// Run `log` and return what it logged.
 fn capture_log_output(log: impl FnOnce()) -> String {
-    use std::sync::Mutex;
-
-    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
-    struct BufWriter(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for BufWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().expect("log buffer").extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuf {
-        type Writer = BufWriter;
-        fn make_writer(&'a self) -> BufWriter {
-            BufWriter(Arc::clone(&self.0))
-        }
-    }
-
-    let buf = Arc::new(Mutex::new(Vec::new()));
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(SharedBuf(Arc::clone(&buf)))
-        .with_ansi(false)
-        .finish();
-    tracing::subscriber::with_default(subscriber, log);
-    let bytes = buf.lock().expect("log buffer").clone();
-    String::from_utf8(bytes).expect("UTF-8 log")
+    let capture = LogCapture::new();
+    capture.run(log);
+    capture.text()
 }
 
 /// Whether the snapshot stored for `seen` holds the tensor `name`.

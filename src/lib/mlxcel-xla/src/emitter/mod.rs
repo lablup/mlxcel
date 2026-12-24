@@ -76,6 +76,7 @@ mod layer_attn;
 mod lfm2_config;
 mod llama4_config;
 mod mamba1_config;
+mod mistral3_config;
 mod mla_config;
 mod model;
 mod moe;

@@ -190,6 +190,7 @@ impl Inkling2Model {
     pub fn dflash_exactness_allows(&self, block_size: usize) -> bool {
         let text = &self.config.text_config;
         let key = ProbeKey {
+            family: crate::models::speculative_exactness::ProbeFamily::Inkling2,
             block_size: block_size as u32,
             hidden_size: text.hidden_size as u32,
             num_hidden_layers: self.layer_indices.len() as u32,

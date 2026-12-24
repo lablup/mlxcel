@@ -1340,11 +1340,11 @@ fn run_mtp_burst(
         | LoadedModel::Qwen35MoeVLM(_)
             if !mlxcel_core::metal_is_available() =>
         {
-            tracing::warn!(
-                "MTP speculative dispatch declined: Qwen 3.5 MTP requires the Metal \
-                 backend (its temperature-0 exactness rests on the Metal chain-parity \
-                 gated-delta kernel); falling back to classic decode"
-            );
+            // Every legacy-burst request on this host reaches here, so the
+            // WARN is once per process and repeats are DEBUG (#4401).
+            log_off_metal_qwen35_decline(first_off_metal_qwen35_decline(
+                &QWEN35_OFF_METAL_DECLINE_LOGGED,
+            ));
             return Err(BurstOutcome::DeclineToClassic);
         }
         LoadedModel::Qwen35(qwen) | LoadedModel::Qwen35Moe(qwen) => qwen as &dyn LanguageModel,
@@ -1368,9 +1368,7 @@ fn run_mtp_burst(
         _ => {
             tracing::warn!(
                 "MTP speculative dispatch declined: target is {:?}, expected \
-                 Gemma 4 (text, VLM, or Unified), Qwen 3.5 (text or VLM), \
-                 Qwen3.8-Flash-Next (qwen4_exp), Inkling (text or VLM), or \
-                 GLM-4.7-Flash (glm4_moe_lite); falling back to classic decode",
+                 {MTP_BURST_TARGETS}; falling back to classic decode",
                 model_variant_label(ctx.model),
             );
             return Err(BurstOutcome::DeclineToClassic);
@@ -3052,6 +3050,38 @@ pub(crate) fn try_run_burst_batched(
     }
     Ok(BatchedBurstFinalized { rows })
 }
+
+/// The decline `run_mtp_burst` logs for a Qwen 3.5 target off Metal.
+pub(crate) const QWEN35_OFF_METAL_DECLINE: &str = "MTP speculative dispatch declined: Qwen 3.5 \
+     MTP requires the Metal backend (its temperature-0 exactness rests on the Metal chain-parity \
+     gated-delta kernel); falling back to classic decode";
+
+/// Whether [`QWEN35_OFF_METAL_DECLINE`] has been logged at WARN in this
+/// process (#4401).
+static QWEN35_OFF_METAL_DECLINE_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this is the first Qwen 3.5 off-Metal decline recorded in `logged`,
+/// which picks WARN for it and DEBUG for every later one. Takes the flag so a
+/// test can exercise the first/later distinction on a local one.
+pub(crate) fn first_off_metal_qwen35_decline(logged: &std::sync::atomic::AtomicBool) -> bool {
+    !logged.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Log [`QWEN35_OFF_METAL_DECLINE`] at WARN when `first`, else at DEBUG.
+pub(crate) fn log_off_metal_qwen35_decline(first: bool) {
+    if first {
+        tracing::warn!("{QWEN35_OFF_METAL_DECLINE}");
+    } else {
+        tracing::debug!("{QWEN35_OFF_METAL_DECLINE}");
+    }
+}
+
+/// The target families `run_mtp_burst` accepts, as its fallback decline names
+/// them. Kept in step with that function's match arms.
+pub(crate) const MTP_BURST_TARGETS: &str = "Gemma 4 (text, VLM, or Unified), Qwen 3.5 (text or \
+     VLM), Qwen3.8-Flash-Next (qwen4_exp), Inkling (text or VLM), GLM-4.7-Flash (glm4_moe_lite), \
+     Mellum, or Nemotron-H (text or Omni)";
 
 /// Largest batched MTP window the row-wise Gemma 4 geometries serve. A B>1
 /// verify there runs each row through the B = 1 calls, so a round costs about

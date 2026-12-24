@@ -54,6 +54,7 @@ impl NemotronHModel {
     /// `run_offline_mtp` gate, [`Self::mtp_verify_mode`].
     pub fn mtp_exactness_allows(&self, block_size: usize) -> bool {
         let key = ProbeKey {
+            family: crate::models::speculative_exactness::ProbeFamily::NemotronH,
             block_size: block_size as u32,
             hidden_size: self.config.hidden_size as u32,
             num_hidden_layers: self.layers.len() as u32,

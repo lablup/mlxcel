@@ -65,6 +65,7 @@ const PROBE_DRAWS: usize = 3;
 impl MellumWrapper {
     fn mtp_probe_key(&self, block_size: usize) -> ProbeKey {
         ProbeKey {
+            family: crate::models::speculative_exactness::ProbeFamily::Mellum,
             block_size: block_size as u32,
             hidden_size: mlxcel_core::array_shape(&self.model.norm.weight)[0] as u32,
             num_hidden_layers: self.model.layers.len() as u32,

@@ -20,7 +20,9 @@
 //! and the configurations the emitter cannot reproduce, each refused with the
 //! field named.
 
+use super::config::{AttnTemperature, TemperatureLayers};
 use super::dense_family::{DenseSettings, FamilyInput};
+use mlxcel_model_spec::llama4::MINISTRAL3_POSITION_OFFSET;
 use serde_json::Value;
 
 /// A `llama` checkpoint with attention bias would need the Qwen2 bias emit,
@@ -52,6 +54,124 @@ pub(super) fn mistral(input: &FamilyInput<'_>, settings: &mut DenseSettings) -> 
         ));
     }
     Ok(())
+}
+
+/// Ministral 3 (#4282): the Llama block with YaRN, plus the query scale of
+/// `llama_4_scaling_beta` on every layer. MLX also runs a sliding-window
+/// schedule, which no published causal checkpoint declares; it is refused.
+pub(super) fn ministral3(
+    input: &FamilyInput<'_>,
+    settings: &mut DenseSettings,
+) -> Result<(), String> {
+    llama(input, settings)?;
+    super::mistral3_config::refuse_non_causal(input.config)?;
+    // Hugging Face defaults a bare config to an untied head and MLX to a tied
+    // one; a wrong guess would ignore a stored `lm_head`. The wrapper always
+    // hands the key down.
+    if !input.config["tie_word_embeddings"].is_boolean() {
+        return Err(format!(
+            "Ministral 3 `tie_word_embeddings = {}` must be declared as a boolean",
+            input.config["tie_word_embeddings"]
+        ));
+    }
+    // Without a block Hugging Face assumes YaRN with a beta; plain RoPE would
+    // be wrong from the first token.
+    if !input.is_set("rope_scaling") && !input.is_set("rope_parameters") {
+        return Err(
+            "Ministral 3 config.json declares neither `rope_parameters` nor `rope_scaling`"
+                .to_string(),
+        );
+    }
+    if input.is_set("sliding_window") {
+        return Err(format!(
+            "the OpenXLA emitter does not support Ministral 3 `sliding_window = {}`; only \
+             checkpoints with `sliding_window = null` are served",
+            input.config["sliding_window"]
+        ));
+    }
+    if declares_partial_attention(input) {
+        return Err(format!(
+            "the OpenXLA emitter does not support Ministral 3 `layer_types = {}`; only \
+             checkpoints whose every layer is `full_attention` are served",
+            input.config["layer_types"]
+        ));
+    }
+    settings.attn_temperature = ministral3_query_scale(input.config)?;
+    Ok(())
+}
+
+/// The `llama_4_scaling_beta` query scale, from the RoPE block the config
+/// reader lifted into `rope_scaling`. An absent or zero beta sets none, so the
+/// graph is the plain Llama one.
+fn ministral3_query_scale(config: &Value) -> Result<Option<AttnTemperature>, String> {
+    let rope = |key: &str| {
+        config
+            .get("rope_scaling")
+            .and_then(|block| block.get(key))
+            .filter(|value| !value.is_null())
+    };
+    let Some(declared) = rope("llama_4_scaling_beta") else {
+        // A flat `rope_scaling` wins over `rope_parameters`, whose beta would
+        // then be dropped silently.
+        let is_scale = |beta: &&Value| !beta.is_null() && beta.as_f64() != Some(0.0);
+        let shadowed = config.get("rope_parameters").and_then(|block| {
+            let nested = block.as_object().into_iter().flat_map(|map| map.values());
+            std::iter::once(block)
+                .chain(nested)
+                .filter_map(|block| block.get("llama_4_scaling_beta"))
+                .find(is_scale)
+        });
+        return match shadowed {
+            Some(beta) => Err(format!(
+                "Ministral 3 `rope_parameters.llama_4_scaling_beta = {beta}` is missing from \
+                 the `rope_scaling` block that overrides it; declare it in one block"
+            )),
+            None => Ok(None),
+        };
+    };
+    let beta = declared
+        .as_f64()
+        .map(|beta| beta as f32)
+        .filter(|beta| beta.is_finite() && *beta >= 0.0)
+        .ok_or_else(|| {
+            format!(
+                "Ministral 3 `llama_4_scaling_beta = {declared}` must be a non-negative \
+                 finite number"
+            )
+        })?;
+    if beta == 0.0 {
+        return Ok(None);
+    }
+    let original = rope("original_max_position_embeddings");
+    let floor_scale = original
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0 && i32::try_from(n).is_ok())
+        .ok_or_else(|| {
+            format!(
+                "Ministral 3 `original_max_position_embeddings = {}` must be a positive \
+                 integer below 2^31 when `llama_4_scaling_beta` is set",
+                original.unwrap_or(&Value::Null)
+            )
+        })? as usize;
+    Ok(Some(AttnTemperature {
+        floor_scale,
+        attn_scale: beta,
+        position_offset: MINISTRAL3_POSITION_OFFSET,
+        layers: TemperatureLayers::All,
+    }))
+}
+
+/// Whether `layer_types` is anything but a list of `full_attention` entries.
+/// An absent or null field attends globally.
+///
+/// Used by: the EXAONE 4 and Ministral 3 readers
+fn declares_partial_attention(input: &FamilyInput<'_>) -> bool {
+    input.is_set("layer_types")
+        && input.config["layer_types"].as_array().is_none_or(|types| {
+            types
+                .iter()
+                .any(|kind| kind.as_str() != Some("full_attention"))
+        })
 }
 
 /// MiniCPM scalars (`scale_emb` / `scale_depth` / `dim_model_base`) apply to
@@ -174,16 +294,7 @@ pub(super) fn exaone4(input: &FamilyInput<'_>, _: &mut DenseSettings) -> Result<
     }
     // A config may describe the same hybrid layout through `layer_types`
     // alone; any sliding layer there is refused the same way.
-    let sliding = input
-        .config
-        .get("layer_types")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|types| {
-            types
-                .iter()
-                .any(|kind| kind.as_str() != Some("full_attention"))
-        });
-    if sliding {
+    if declares_partial_attention(input) {
         return Err(format!(
             "the OpenXLA emitter does not support EXAONE-4 hybrid attention \
              (`layer_types = {}` has a layer other than `full_attention`); only \

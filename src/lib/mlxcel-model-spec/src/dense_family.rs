@@ -131,6 +131,12 @@ pub const LLAMA_UNTIED: DenseFamilyFacts = DenseFamilyFacts {
     ..LLAMA
 };
 
+/// Ministral 3 (and Devstral Small 2): the Llama block with YaRN RoPE and the
+/// per-position query scale [`crate::llama4::query_scale`]. The wrapper
+/// config, not the decoder's, declares the untied head of the 8B and 24B
+/// checkpoints.
+pub const MINISTRAL3: DenseFamilyFacts = LLAMA;
+
 /// Cohere Command R and Command R7B.
 pub const COHERE: DenseFamilyFacts = DenseFamilyFacts {
     norm: NormKind::LayerNorm { bias: false },
@@ -242,6 +248,7 @@ pub fn dense_family_facts(model_type: &str) -> Option<&'static DenseFamilyFacts>
     Some(match model_type {
         "llama" | "seed_oss" | "mimo" | "internlm3" | "exaone" | "granite" => &LLAMA,
         "mistral" | "minicpm" => &LLAMA_UNTIED,
+        "ministral3" => &MINISTRAL3,
         "cohere" | "cohere2" => &COHERE,
         "stablelm" => &STABLELM,
         "starcoder2" => &STARCODER2,
@@ -397,6 +404,7 @@ mod tests {
         for model_type in [
             "llama",
             "mistral",
+            "ministral3",
             "minicpm",
             "seed_oss",
             "mimo",
@@ -444,6 +452,7 @@ mod tests {
         assert!(GLM4.rope_layout.mlx_traditional());
         assert!(!LLAMA.rope_layout.mlx_traditional());
         assert!(!dense_family_facts("mistral").unwrap().tie_default);
+        assert!(dense_family_facts("ministral3").unwrap().tie_default);
     }
 
     /// The value `src/models/hunyuan_v1_dense.rs` computed inline before it

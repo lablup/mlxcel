@@ -2241,6 +2241,7 @@ impl Qwen35Model {
             return false;
         }
         let key = ProbeKey {
+            family: crate::models::speculative_exactness::ProbeFamily::Qwen35,
             block_size: block_size as u32,
             hidden_size: self.config.hidden_size as u32,
             num_hidden_layers: self.config.num_hidden_layers as u32,
@@ -2275,6 +2276,7 @@ impl Qwen35Model {
     /// `Qwen35VLModel`, which the server burst gate reads.
     pub fn dflash_exactness_allows(&self, block_size: usize) -> bool {
         let key = ProbeKey {
+            family: crate::models::speculative_exactness::ProbeFamily::Qwen35,
             block_size: block_size as u32,
             hidden_size: self.config.hidden_size as u32,
             num_hidden_layers: self.config.num_hidden_layers as u32,

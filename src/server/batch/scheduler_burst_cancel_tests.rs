@@ -448,6 +448,7 @@ fn a_burst_stopped_in_its_prefill_stores_no_captured_history() {
         let text = tiny_model(&fixture("model"));
         crate::models::speculative_exactness::seed_decision_for_test(
             crate::models::speculative_exactness::ProbeKey {
+                family: crate::models::speculative_exactness::ProbeFamily::Qwen4Exp,
                 block_size,
                 hidden_size: text.config().raw.hidden_size as u32,
                 num_hidden_layers: text.config().raw.num_hidden_layers as u32,

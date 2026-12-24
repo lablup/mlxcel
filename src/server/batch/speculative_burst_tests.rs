@@ -182,6 +182,96 @@ fn row_wise_batched_window_declines_with_a_default_context_sized_budget() {
     }
 }
 
+/// The Qwen 3.5 off-Metal MTP decline is reached by every legacy-burst
+/// request on a CUDA or CPU host, so it logs at WARN once per process and at
+/// DEBUG afterwards (#4401): two consecutive requests yield one WARN line.
+#[test]
+fn qwen35_off_metal_decline_warns_once_for_consecutive_requests() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+    struct BufWriter(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for BufWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log buffer").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuf {
+        type Writer = BufWriter;
+        fn make_writer(&'a self) -> BufWriter {
+            BufWriter(Arc::clone(&self.0))
+        }
+    }
+
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(SharedBuf(Arc::clone(&buf)))
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .finish();
+    // A local flag, so the test does not race the process-wide one.
+    let logged = AtomicBool::new(false);
+    tracing::subscriber::with_default(subscriber, || {
+        for _request in 0..2 {
+            super::speculative_burst::log_off_metal_qwen35_decline(
+                super::speculative_burst::first_off_metal_qwen35_decline(&logged),
+            );
+        }
+    });
+    let output = String::from_utf8(buf.lock().expect("log buffer").clone()).expect("UTF-8 log");
+    let lines: Vec<&str> = output
+        .lines()
+        .filter(|line| line.contains("Qwen 3.5 MTP requires the Metal backend"))
+        .collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "both requests log the decline, got: {output}"
+    );
+    assert!(
+        lines[0].contains("WARN"),
+        "the first is WARN, got: {output}"
+    );
+    assert!(
+        lines[1].contains("DEBUG") && !lines[1].contains("WARN"),
+        "the second is DEBUG, got: {output}"
+    );
+}
+
+/// The fallback decline of `run_mtp_burst` names every target family its
+/// match arms accept (#4401: it omitted Mellum and Nemotron-H).
+#[test]
+fn mtp_burst_fallback_decline_names_every_accepted_family() {
+    let targets = super::speculative_burst::MTP_BURST_TARGETS;
+    let body = mtp_fn_body(SRC_SPECULATIVE_BURST, "fn run_mtp_burst(");
+    let variants = loaded_model_variants(body);
+    assert!(!variants.is_empty(), "run_mtp_burst names its targets");
+    for variant in &variants {
+        let family = match variant.as_str() {
+            v if v.starts_with("Gemma4") => "Gemma 4",
+            v if v.starts_with("Qwen35") => "Qwen 3.5",
+            v if v.starts_with("Qwen4Exp") => "Qwen3.8-Flash-Next",
+            v if v.starts_with("Inkling") => "Inkling",
+            "Glm4MoeLite" => "GLM-4.7-Flash",
+            "Mellum" => "Mellum",
+            v if v.starts_with("NemotronH") => "Nemotron-H",
+            other => panic!(
+                "run_mtp_burst accepts LoadedModel::{other}; add its family to \
+                 MTP_BURST_TARGETS and to this mapping"
+            ),
+        };
+        assert!(
+            targets.contains(family),
+            "MTP_BURST_TARGETS must name {family} (LoadedModel::{variant}), got: {targets}"
+        );
+    }
+}
+
 /// The first row-wise decline for a reason must be a WARN carrying the window
 /// facts and the reason, so an operator can see why a queued window never
 /// formed. A default-budget request always declines, so without that WARN the
@@ -340,6 +430,7 @@ fn legacy_mtp_burst_declines_a_failing_exactness_verdict_before_drafter_io() {
     let block_size = 29;
     let qwen4 = tiny_model(&fixture("model"));
     let key = crate::models::speculative_exactness::ProbeKey {
+        family: crate::models::speculative_exactness::ProbeFamily::Qwen4Exp,
         block_size,
         hidden_size: qwen4.config().raw.hidden_size as u32,
         num_hidden_layers: qwen4.config().raw.num_hidden_layers as u32,
@@ -413,6 +504,7 @@ pub(super) fn seed_qwen35_exactness_verdict(
     exact: bool,
 ) {
     let key = crate::models::speculative_exactness::ProbeKey {
+        family: crate::models::speculative_exactness::ProbeFamily::Qwen35,
         block_size,
         hidden_size: model.config.hidden_size as u32,
         num_hidden_layers: model.config.num_hidden_layers as u32,
@@ -2532,6 +2624,7 @@ fn mtp_capable_target_names_both_inkling_variants() {
 fn mtp_capable_target_gates_inkling_on_the_exactness_verdict() {
     let text = crate::models::inkling::tiny_model();
     let key = |block_size: u32| crate::models::speculative_exactness::ProbeKey {
+        family: crate::models::speculative_exactness::ProbeFamily::Inkling,
         block_size,
         hidden_size: 4,
         num_hidden_layers: text.num_layers() as u32,
@@ -2609,6 +2702,7 @@ fn mtp_family_gate_admits_nemotron_h_and_its_omni_wrapper() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let text = crate::models::nemotron_h::tests::hybrid_mtp_model();
     let key = |block_size: u32| crate::models::speculative_exactness::ProbeKey {
+        family: crate::models::speculative_exactness::ProbeFamily::NemotronH,
         block_size,
         hidden_size: 8,
         num_hidden_layers: 3,

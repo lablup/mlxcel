@@ -78,9 +78,11 @@ impl BatchScheduler {
     /// its end entry would still be the next turn's longest match. A
     /// request without a boundary stores nothing here either when its burst
     /// captured the prompt end (#4228, #4337: `store_burst_prefill_capture`
-    /// records it). Such a request on another target or drafter, detached-KV
-    /// families and `MLXCEL_PROMPT_CACHE_DECODED_TAIL=1` keep the
-    /// end-of-generation entry.
+    /// records it). Such a request on an MTP target that takes no capture,
+    /// detached-KV families and `MLXCEL_PROMPT_CACHE_DECODED_TAIL=1` keep the
+    /// end-of-generation entry. A DFlash burst stores none on any family: it
+    /// runs over caches of its own, so its pool entry reads offset 0 and the
+    /// donation below is declined (issue #4401).
     pub(super) fn donate_finished_burst_cache(
         &mut self,
         seq_id: SequenceId,
@@ -167,7 +169,10 @@ impl BatchScheduler {
     /// target whose prefill takes a capture (Mellum, Nemotron-H, Qwen 3.5,
     /// Qwen3.8-Flash-Next), sliced or run to completion (#4337), stores the
     /// boundary snapshot during that prefill (issue #3922) and is recorded in
-    /// `burst_boundary_captured`, so it does not log. The B>1 batched burst,
+    /// `burst_boundary_captured`, so it does not log. Neither does a turn
+    /// whose adopted prompt-cache prefix already covers the boundary
+    /// (`prompt_cache_boundary_adopted`, issue #4401), such as one that
+    /// resumed from the #1144 warm-up entry. The B>1 batched burst,
     /// the DFlash burst and the other drafter targets capture nothing, and the
     /// turn's end-of-generation entry
     /// is not stored either (#3934, the #3040 rule), so the next chat turn
@@ -190,6 +195,7 @@ impl BatchScheduler {
             self.engine.model().supports_snapshot_reuse(),
             self.paged_sliding_family(),
             self.burst_boundary_captured.contains(&seq_id),
+            self.prompt_cache_boundary_adopted.contains(&seq_id),
             history,
             prompt_tokens,
         ) && !LOGGED.swap(true, Ordering::Relaxed)
@@ -208,12 +214,16 @@ impl BatchScheduler {
 /// its own to resume from (issues #3909, #3934): a snapshot family
 /// (`snapshot_family`), not a paged sliding family (which anchors on its pool
 /// blocks), no boundary snapshot stored by the burst's own prefill
-/// (`boundary_captured`, issue #3922), and a chat history boundary strictly
-/// inside the prompt.
+/// (`boundary_captured`, issue #3922), no adopted prompt-cache entry that
+/// already covers the boundary (`boundary_adopted`, issue #4401: a turn that
+/// resumed from the #1144 next-turn warm-up entry, whose snapshot at this
+/// boundary is in the store), and a chat history boundary strictly inside
+/// the prompt.
 pub(crate) fn burst_misses_history_boundary(
     snapshot_family: bool,
     paged_sliding: bool,
     boundary_captured: bool,
+    boundary_adopted: bool,
     history_prefix: Option<&[i32]>,
     prompt_tokens: &[i32],
 ) -> bool {
@@ -223,6 +233,7 @@ pub(crate) fn burst_misses_history_boundary(
     snapshot_family
         && !paged_sliding
         && !boundary_captured
+        && !boundary_adopted
         && !history.is_empty()
         && history.len() < prompt_tokens.len()
         && prompt_tokens[..history.len()] == *history

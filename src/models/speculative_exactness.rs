@@ -149,14 +149,43 @@ impl BlockChainExactness {
 /// than one block width (the offline CLI can be re-run in-process by
 /// tests) without re-measuring.
 ///
-/// The model discriminator is coarse on purpose: a process serves one
-/// target model, and the fields only need to distinguish "a different
-/// model was loaded" from "the same one".
+/// The model discriminator is coarse. The family is part of it (#4401): two
+/// targets of different architectures can share a hidden size, layer count
+/// and width, and the cache is process-wide, so dimensions alone could hand
+/// one target the other's memoized verdict. Nothing in the key identifies
+/// the weights, though, so two checkpoints of one family with equal
+/// dimensions, such as a 4-bit and a bf16 export, still share a verdict
+/// although their quantized-matmul kernels differ. A single-model server
+/// loads one target. Router mode (`--models-dir` or `--models-preset` with
+/// `--model-draft`) can load both, at once or one after another, and the
+/// second then reuses the first's verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ProbeKey {
+    /// The target's architecture family.
+    pub family: ProbeFamily,
     pub block_size: u32,
     pub hidden_size: u32,
     pub num_hidden_layers: u32,
+}
+
+/// The architecture family of a [`ProbeKey`], one variant per target that
+/// runs the block-versus-chain gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProbeFamily {
+    Gemma4,
+    Glm4MoeLite,
+    Inkling,
+    Inkling2,
+    Laguna,
+    Lfm2,
+    Llama,
+    Mellum,
+    MuseGlimmer,
+    NemotronH,
+    Qwen3,
+    Qwen35,
+    Qwen4Exp,
+    Raon1Mini,
 }
 
 /// `MLXCEL_MTP_ALLOW_INEXACT`: engage MTP even when the probe says the
@@ -225,10 +254,12 @@ pub(crate) fn seed_decision_for_test(key: ProbeKey, decision: bool) {
 
 /// The one-line reason the gate declined MTP at `block_size`, when it did.
 ///
-/// Keyed by block width alone: a process serves one target model (see
-/// [`ProbeKey`]), so the width is the only discriminator a server-side
-/// consumer has, or needs. `None` when no gate run at that width has
-/// declined, including when the probe has not run at all.
+/// Keyed by block width alone, unlike [`ProbeKey`]: a single-model server
+/// serves one target, so the width is the only discriminator its consumer
+/// has, or needs. A router-mode process can hold verdicts for several loaded
+/// targets, and there this may return another target's reason at the same
+/// width. `None` when no gate run at that width has declined, including when
+/// the probe has not run at all.
 ///
 /// Used by: the scheduler's `/v1/internal/mtp-policy` publish (issue #1298).
 pub fn decline_reason(block_size: u32) -> Option<String> {

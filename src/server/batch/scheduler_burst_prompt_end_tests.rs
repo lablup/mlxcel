@@ -23,12 +23,13 @@
 //! Qwen 3.5 pairing the exactness gate declines serves the same turns
 //! classically and must store the same.
 
-use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, mpsc};
 
 use super::scheduler_burst_cancel_tests::{Leaving, TickSlice, WrongDrafter, enqueue_chat, tick};
 use super::scheduler_burst_snapshot_tests::{force_mtp, run_mellum_chat};
 use super::scheduler_dflash_routing_tests::scheduler_over;
-use super::scheduler_model_owned_cache_tests::{cache_ctx, prompt};
+use super::scheduler_model_owned_cache_tests::{cache_ctx, options, prompt};
 use super::*;
 use crate::models::speculative_exactness::{ProbeKey, seed_decision_for_test};
 use crate::server::prompt_cache::{PromptCacheConfig, PromptCacheStore};
@@ -58,6 +59,7 @@ fn qwen35() -> LoadedModel {
         );
     }
     let key = ProbeKey {
+        family: crate::models::speculative_exactness::ProbeFamily::Qwen35,
         block_size: BLOCK_SIZE,
         hidden_size: config.hidden_size as u32,
         num_hidden_layers: config.num_hidden_layers as u32,
@@ -312,4 +314,86 @@ fn a_burst_that_stores_its_history_snapshot_is_recorded() {
     assert!(sched.speculative_slice.is_some(), "the burst is running");
     assert_eq!(store.stats().snapshot_inserts, 1);
     assert!(sched.burst_boundary_captured.contains(&id));
+}
+
+/// Enqueue a chat turn whose history boundary is `history`, without running
+/// it. Returns its id, the prefix it adopted and its answer channel.
+fn admit_turn(
+    sched: &mut BatchScheduler,
+    tokens: &[i32],
+    history: &[i32],
+) -> (SequenceId, usize, mpsc::Receiver<GenerateEvent>) {
+    let (tx, rx) = mpsc::channel();
+    let mut opts = options();
+    opts.ignore_eos = true;
+    opts.max_tokens = 3;
+    let mut ctx = cache_ctx();
+    ctx.history_prefix_tokens = Some(history.to_vec());
+    opts.prompt_cache_ctx = Some(ctx);
+    sched.enqueue_request(
+        "prompt".to_string(),
+        Some(tokens.to_vec()),
+        opts,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        tx,
+        Arc::new(AtomicBool::new(false)),
+        true,
+    );
+    let seq = sched.prefill_queue.iter().last().expect("queued");
+    (seq.seq_id, seq.prefill_start_offset, rx)
+}
+
+fn finish(sched: &mut BatchScheduler, rx: &mpsc::Receiver<GenerateEvent>) {
+    for _ in 0..64 {
+        tick(sched);
+        for event in rx.try_iter() {
+            match event {
+                GenerateEvent::Done(_) => return,
+                GenerateEvent::Error(err) => panic!("unexpected generation error: {err}"),
+                _ => {}
+            }
+        }
+    }
+    panic!("the request did not finish");
+}
+
+/// A chat turn whose adopted prefix covers its history boundary is recorded at
+/// admission (issue #4401), so a burst finishing it does not log that the turn
+/// left no boundary snapshot: the snapshot it resumed from is in the store, as
+/// for a regenerated turn or one resuming from the #1144 warm-up entry. A cold
+/// turn and a turn whose adopted prefix stops short of its own boundary are
+/// not recorded, and release clears the record.
+#[test]
+fn a_turn_whose_adopted_prefix_covers_its_boundary_is_recorded() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _runtime = crate::initialize_runtime();
+    let (mut sched, _store) = serve(mellum(), false, 512);
+    let tokens = prompt(16);
+    let history = &tokens[..10];
+
+    let (cold, adopted, rx) = admit_turn(&mut sched, &tokens, history);
+    assert_eq!(adopted, 0, "the store starts empty");
+    assert!(!sched.prompt_cache_boundary_adopted.contains(&cold));
+    finish(&mut sched, &rx);
+
+    // The cold prefill stored the boundary snapshot; the same turn again
+    // resumes from it.
+    let (again, adopted, rx) = admit_turn(&mut sched, &tokens, history);
+    assert_eq!(adopted, history.len());
+    assert!(sched.prompt_cache_boundary_adopted.contains(&again));
+    finish(&mut sched, &rx);
+    assert!(
+        sched.prompt_cache_boundary_adopted.is_empty(),
+        "release clears the record"
+    );
+
+    // The next turn adopts the same snapshot, which ends before its boundary.
+    let mut next = tokens.clone();
+    next.extend([4, 3, 2, 1, 5]);
+    let (later, adopted, rx) = admit_turn(&mut sched, &next, &next[..tokens.len()]);
+    assert_eq!(adopted, history.len());
+    assert!(!sched.prompt_cache_boundary_adopted.contains(&later));
+    finish(&mut sched, &rx);
 }

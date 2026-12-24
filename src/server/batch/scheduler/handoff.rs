@@ -25,6 +25,7 @@ impl BatchScheduler {
     pub(super) fn release_sequence_caches(&mut self, seq_id: SequenceId) {
         self.prompt_cache_prompt_end_stored.remove(&seq_id);
         self.burst_boundary_captured.remove(&seq_id);
+        self.prompt_cache_boundary_adopted.remove(&seq_id);
         self.prompt_cache_adopted_lineage.remove(&seq_id);
         self.rope_reencodes.remove(&seq_id);
         self.engine.close(seq_id);

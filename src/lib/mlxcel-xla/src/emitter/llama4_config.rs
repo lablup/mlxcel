@@ -28,7 +28,7 @@
 use mlxcel_model_spec::llama4 as spec;
 use serde_json::Value;
 
-use super::config::{AttnTemperature, QkNorm};
+use super::config::{AttnTemperature, QkNorm, TemperatureLayers};
 use super::dense_family::{DenseSettings, FamilyInput};
 use super::layer_attn::{AttnKind, LayerAttn, RopeTableId};
 
@@ -99,6 +99,8 @@ fn attn_temperature(input: &FamilyInput<'_>) -> Result<Option<AttnTemperature>, 
     Ok(Some(AttnTemperature {
         floor_scale,
         attn_scale,
+        position_offset: spec::LLAMA4_POSITION_OFFSET,
+        layers: TemperatureLayers::NoPe,
     }))
 }
 

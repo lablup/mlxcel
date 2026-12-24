@@ -526,7 +526,7 @@ async fn unsupported_decode_rejects_each_probe_without_legacy_fallback() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn stalled_result_listener_does_not_hold_the_decode_loop() {
+async fn a_stalled_listener_costs_a_reply_one_deadline() {
     let router = MockRouter::new();
     let endpoint = |name: &str| {
         MockTransport::new(
@@ -541,33 +541,22 @@ async fn stalled_result_listener_does_not_hold_the_decode_loop() {
     let decode = endpoint("decode").await;
     let stalled = endpoint("stalled").await;
     let healthy = endpoint("healthy").await;
-    let stream = |id, peer: &str| super::DecodeStream {
-        request_id: id,
-        reply_to: peer.into(),
-        rx: std::sync::mpsc::channel().1,
-        next_sequence: 1,
-        grant: None,
+    let finish = async |id, peer: &str| {
+        let rx = std::sync::mpsc::channel().1;
+        let stream = super::DecodeStream::new(id, peer.into(), rx, None);
+        let terminal = stream.terminal(None, Some(1)).unwrap();
+        super::send_reply(&decode, peer, terminal).await
     };
 
     // Fill the first listener's only slot. The next send must fail before
-    // the outer watchdog and leave the loop free to finish another row.
-    stream(1, "stalled")
-        .finish(&decode, None, Some(1))
+    // the outer watchdog.
+    finish(1, "stalled").await.unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(10), finish(2, "stalled"))
         .await
-        .unwrap();
-    let blocked = stream(2, "stalled");
-    let error = tokio::time::timeout(
-        Duration::from_secs(10),
-        blocked.finish(&decode, None, Some(1)),
-    )
-    .await
-    .expect("a blocked result send stalled the decode loop")
-    .unwrap_err();
+        .expect("a blocked send has a deadline")
+        .unwrap_err();
     assert!(format!("{error:#}").contains("reply deadline"));
-    stream(3, "healthy")
-        .finish(&decode, None, Some(1))
-        .await
-        .unwrap();
+    finish(3, "healthy").await.unwrap();
     for (peer, id) in [(&healthy, 3), (&stalled, 1)] {
         let (_, TransportMessage::Control { payload, .. }) = peer.recv().await.unwrap() else {
             panic!()

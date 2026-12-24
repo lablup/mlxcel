@@ -737,6 +737,13 @@ impl BatchScheduler {
             && let Some(mut ctx) = options.prompt_cache_ctx.clone()
         {
             self.resolve_history_boundary(&mut ctx, &prompt_tokens, is_multimodal);
+            if ctx
+                .history_prefix_tokens
+                .as_ref()
+                .is_some_and(|history| !history.is_empty() && prefill_start_offset >= history.len())
+            {
+                self.prompt_cache_boundary_adopted.insert(seq_id);
+            }
             ctx.snapshot_lineage = self
                 .prompt_cache_adopted_lineage
                 .remove(&seq_id)

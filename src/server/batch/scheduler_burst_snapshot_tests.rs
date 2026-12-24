@@ -212,8 +212,9 @@ fn burst_donation_key_accepts_one_position_past_the_tail_and_no_more() {
 /// (issues #3909, #3934): such a turn stores no end-of-generation entry, so
 /// without a captured boundary it leaves the next turn nothing of its own. A
 /// raw completion (no boundary), a detached-KV family, a paged sliding family,
-/// a burst whose prefill stored the boundary snapshot (issue #3922), and a
-/// boundary the prompt does not start with stay silent.
+/// a burst whose prefill stored the boundary snapshot (issue #3922), a turn
+/// that adopted an entry covering its boundary (issue #4401), and a boundary
+/// the prompt does not start with stay silent.
 #[test]
 fn burst_misses_history_boundary_only_for_snapshot_chat_turns() {
     use super::burst_donation::burst_misses_history_boundary;
@@ -224,15 +225,17 @@ fn burst_misses_history_boundary_only_for_snapshot_chat_turns() {
         true,
         false,
         false,
+        false,
         Some(&history),
         &prompt
     ));
     // Raw completion: no history boundary.
     assert!(!burst_misses_history_boundary(
-        true, false, false, None, &prompt
+        true, false, false, false, None, &prompt
     ));
     // Detached-KV family: it keeps its end-of-generation entry.
     assert!(!burst_misses_history_boundary(
+        false,
         false,
         false,
         false,
@@ -244,6 +247,7 @@ fn burst_misses_history_boundary_only_for_snapshot_chat_turns() {
         true,
         true,
         false,
+        false,
         Some(&history),
         &prompt
     ));
@@ -252,11 +256,13 @@ fn burst_misses_history_boundary_only_for_snapshot_chat_turns() {
         true,
         false,
         false,
+        false,
         Some(&prompt),
         &prompt
     ));
     assert!(!burst_misses_history_boundary(
         true,
+        false,
         false,
         false,
         Some(&[]),
@@ -267,6 +273,18 @@ fn burst_misses_history_boundary_only_for_snapshot_chat_turns() {
         true,
         false,
         true,
+        false,
+        Some(&history),
+        &prompt
+    ));
+    // The turn adopted a stored entry covering its boundary, such as the
+    // #1144 warm-up entry for this turn (issue #4401): that snapshot is in the
+    // store, so the notice would be false.
+    assert!(!burst_misses_history_boundary(
+        true,
+        false,
+        false,
+        true,
         Some(&history),
         &prompt
     ));
@@ -275,6 +293,7 @@ fn burst_misses_history_boundary_only_for_snapshot_chat_turns() {
     other[3] = 99;
     assert!(!burst_misses_history_boundary(
         true,
+        false,
         false,
         false,
         Some(&other),

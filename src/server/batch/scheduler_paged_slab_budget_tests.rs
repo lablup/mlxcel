@@ -323,6 +323,7 @@ fn mtp_scheduler(setup: &Setup, block_size: u32) -> (BatchScheduler, u64) {
     });
     crate::models::speculative_exactness::seed_decision_for_test(
         crate::models::speculative_exactness::ProbeKey {
+            family: crate::models::speculative_exactness::ProbeFamily::Gemma4,
             block_size,
             hidden_size: 4,
             num_hidden_layers: 4,

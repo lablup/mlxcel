@@ -20,7 +20,9 @@ use mlxcel_model_spec::llama4 as spec;
 use serde_json::{Value, json};
 
 use crate::emitter::builder::{Builder, Ty};
-use crate::emitter::config::{AttnTemperature, Config, MoeScoring, WeightScheme};
+use crate::emitter::config::{
+    AttnTemperature, Config, MoeScoring, TemperatureLayers, WeightScheme,
+};
 use crate::emitter::hlo_eval_tests::{Eval, Tensor};
 use crate::emitter::layer_attn::{AttnKind, AttnWindow, RopeTableId};
 use crate::emitter::model::{
@@ -91,7 +93,9 @@ fn tiny_config_states_the_llama4_schedule() {
         c.attn_temperature,
         Some(AttnTemperature {
             floor_scale: 4,
-            attn_scale: 0.1
+            attn_scale: 0.1,
+            position_offset: 1,
+            layers: TemperatureLayers::NoPe,
         })
     );
     // Every row has the global shape: the cache keeps `[n_kv, head_dim]`.
@@ -144,7 +148,9 @@ fn defaults_follow_hugging_face() {
         c.attn_temperature,
         Some(AttnTemperature {
             floor_scale: spec::DEFAULT_FLOOR_SCALE,
-            attn_scale: spec::DEFAULT_ATTN_SCALE
+            attn_scale: spec::DEFAULT_ATTN_SCALE,
+            position_offset: 1,
+            layers: TemperatureLayers::NoPe,
         })
     );
     assert_eq!(c.inter, spec::DEFAULT_INTERMEDIATE_SIZE_MLP);
