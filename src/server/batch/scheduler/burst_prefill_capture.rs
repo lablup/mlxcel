@@ -238,10 +238,6 @@ impl BatchScheduler {
         let Some(ctx) = self.prompt_cache_seq_ctx.get(&seq_id).cloned() else {
             return;
         };
-        let inserts_before = self
-            .prompt_cache
-            .as_ref()
-            .map(|store| store.stats().inserts);
         if kind == BurstCaptureKind::PromptEnd {
             let _span = tracing::info_span!(
                 "burst_prompt_end_snapshot",
@@ -259,6 +255,10 @@ impl BatchScheduler {
             );
             return;
         }
+        let inserts_before = self
+            .prompt_cache
+            .as_ref()
+            .map(|store| store.stats().snapshot_inserts);
         let _span = tracing::info_span!(
             "burst_history_boundary_snapshot",
             seq_id = %seq_id,
@@ -275,11 +275,12 @@ impl BatchScheduler {
             Some(snapshot),
         );
         // Only a stored entry closes the gap; a declined one (prefix too
-        // short, memory reserve) leaves it for the finish to log.
+        // short, memory reserve) leaves it for the finish to log. The store
+        // counts snapshots apart from its KV entries (`inserts`).
         let inserts_after = self
             .prompt_cache
             .as_ref()
-            .map(|store| store.stats().inserts);
+            .map(|store| store.stats().snapshot_inserts);
         if inserts_after > inserts_before {
             self.burst_boundary_captured.insert(seq_id);
         }

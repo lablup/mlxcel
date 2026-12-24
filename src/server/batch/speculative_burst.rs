@@ -1264,7 +1264,8 @@ pub(crate) struct BurstContext<'a> {
     /// (issue #2190); empty for B=1 bursts.
     pub(crate) prefill_boundaries: Vec<mlxcel_core::prefill_plan::PrefillSplits>,
     /// The prompt-cache capture of the B=1 prefill (issues #3922, #4228),
-    /// taken by the Qwen3.8-Flash-Next arm; `None` for batched bursts.
+    /// taken by the Mellum, Nemotron-H, Qwen 3.5 and Qwen3.8-Flash-Next arms;
+    /// `None` for the other targets and for batched bursts.
     pub(crate) prefill_capture: Option<crate::models::mtp_prefill_capture::PrefillCapture<'a>>,
 }
 

@@ -399,27 +399,33 @@ fn qwen35_prefill_capture_reads_the_prompt_end_state() {
     let model = &model;
     let prompt = [1, 2, 3, 4, 5, 6, 7, 1];
     let end = prompt.len();
-    let run = |state: &mut [LayerState],
-               _boundary: Option<usize>,
-               capture: Option<PrefillCapture<'_>>,
-               prompt: &[i32]| {
-        let adapter = Qwen35MtpTargetAdapter::for_sequence(model, seq(), Some(state))
-            .with_prefill_capture(capture);
-        seed(&adapter, prompt)
-    };
-    let without = prefill(model, &prompt, Some(end), false, run);
-    let with = prefill(model, &prompt, Some(end), true, run);
-    let captured = with
-        .captured
-        .clone()
-        .expect("the capture fired at the prompt end");
-    assert_eq!(captured, with.state, "the copy is the prompt-end state");
-    assert_eq!(
-        Prefilled {
-            captured: None,
-            ..with
-        },
-        without,
-        "the capture changes nothing the prefill produces"
-    );
+    for chunk in [0usize, 3] {
+        let run = |state: &mut [LayerState],
+                   _boundary: Option<usize>,
+                   capture: Option<PrefillCapture<'_>>,
+                   prompt: &[i32]| {
+            let adapter = Qwen35MtpTargetAdapter::for_sequence(model, seq(), Some(state))
+                .with_prefill_chunk_size(chunk)
+                .with_prefill_capture(capture);
+            seed(&adapter, prompt)
+        };
+        let without = prefill(model, &prompt, Some(end), false, run);
+        let with = prefill(model, &prompt, Some(end), true, run);
+        let captured = with
+            .captured
+            .clone()
+            .expect("the capture fired at the prompt end");
+        assert_eq!(
+            captured, with.state,
+            "chunk {chunk}: the copy is the prompt-end state"
+        );
+        assert_eq!(
+            Prefilled {
+                captured: None,
+                ..with
+            },
+            without,
+            "chunk {chunk}: the capture changes nothing the prefill produces"
+        );
+    }
 }

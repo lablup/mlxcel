@@ -14,16 +14,16 @@
 
 //! A finished speculative burst stores no end-of-generation snapshot for a
 //! chat turn with a history boundary (issue #3934), the rule classic serving
-//! applies since #3040; a raw completion keeps it.
+//! applies since #3040. A request without a boundary stores its prompt end
+//! instead on the targets whose MTP prefill takes a capture (#4337).
 //!
 //! Every burst arm donates through
 //! [`BatchScheduler::donate_finished_burst_cache`]: the B=1 slice and the
 //! legacy run-to-completion burst through
 //! [`BatchScheduler::finish_speculative_b1`], the B>1 batched burst per row
-//! from `try_speculative_burst`. The tiny fixtures cannot run a legacy or a
-//! batched burst (the legacy arm is selected by `MLXCEL_MTP_TICK_SLICE=0`
-//! only, and only Gemma 4 and the DFlash targets batch), so those two arms are
-//! driven at the calls they make.
+//! from `try_speculative_burst`. The tests here run the slice and drive the other
+//! two arms at the calls they make; `scheduler_burst_prompt_end_tests` runs
+//! the run-to-completion burst too.
 
 use super::scheduler_burst_snapshot_tests::{
     finish_as_burst, mellum_burst_scheduler, peek_origin, run_mellum_chat,
@@ -123,8 +123,8 @@ fn raw_completion_burst_chain_adopts_its_prompt_end_entry() {
 /// Every capture family opts into the prompt-end capture (#4337), so a first
 /// turn stores the prompt end classic serving stores instead of the
 /// verify-written end-of-generation entry. Mellum's B=1 burst path is also
-/// driven end to end below; this pins the family gate for the two families
-/// whose tiny models have no on-disk MTP drafter checkpoint.
+/// driven end to end below, and `scheduler_burst_prompt_end_tests` runs all
+/// three; this pins the family gate.
 #[test]
 fn prompt_end_capture_is_enabled_for_every_capture_family() {
     use super::burst_prefill_capture::{
