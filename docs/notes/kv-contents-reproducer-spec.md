@@ -67,7 +67,7 @@ A byte-level sweep on the same binary localizes where the history arm changes ch
 | 32 | 2 | 4778963 | 3.801758 | 0.028196 | 0.343750 |
 | 64 | 1 | 3201507 | 3.750000 | 0.027346 | 0.218750 |
 
-Two controls underwrite this table, and they must not be conflated. The first is internal: `# arm_repeats_identical true` means the harness re-ran the incremental arm at every traced position and got **identical logits**, bailing otherwise with "negative control failed". Read its scope precisely: it compares logits, not KV bytes, and it proves one arm reproduces *itself*; it does **not** prove the two arms wrote the same tokens into the same slots. The second is the `W <= 8` row above. Neither control licenses the claim that the divergence is fully explained.
+Two controls underwrite this table, and they must not be conflated. The first is internal: `# arm_repeats_identical true` means the harness re-ran the incremental arm at every traced position and got **identical logits**, bailing otherwise with "negative control failed". Read its scope precisely: it compared logits, not KV bytes, when this table was measured (the harness now compares both), and it proves one arm reproduces *itself*; it does **not** prove the two arms wrote the same tokens into the same slots. The second is the `W <= 8` row above. Neither control licenses the claim that the divergence is fully explained.
 
 The jump between `W = 8` and `W = 16` is a discontinuity, not a trend, which is what a kernel-selection threshold looks like. `W = 64` is measurably distinct from `W = 32`, so **`W = 32` is not saturation**, but read that comparison with care: the arms trace `max_n / W` positions respectively, so the right-hand column maximises over a different position set at each width. The table is reported to show the discontinuity and the width-dependence, not as an ordered sweep.
 
@@ -317,7 +317,7 @@ A methodological correction worth carrying: the first version of this column com
 
 ## Per-element classification (2026-12-19, GB10 CUDA)
 
-Issue #4121 implemented the comparator inside `examples/kv_history_divergence.rs` (submodules under `examples/kv_history_divergence/`). After the scan it compares the longest history's K and V of every layer, prints one `# layer` line per layer and side, and one `# classification` line per run: `equal`, `rounding-equivalent`, `corrupted`, or `unreliable` when the plain arm did not reproduce its own logits. It exits non-zero on `corrupted`. The full record, with every run, is [kv-history-classification-qwen3-gb10-2026-12-19.md](../benchmark_results/kv-history-classification-qwen3-gb10-2026-12-19.md). Every number in this section is from GB10 (sm_121, CUDA 13.0, driver 580.178.04, MLX pin `6371f1ce`) on Qwen3-0.6B-4bit, whose KV is **bf16**, not fp16; none of it was measured on Metal.
+Issue #4121 implemented the comparator inside `examples/kv_history_divergence.rs` (submodules under `examples/kv_history_divergence/`). After the scan it compares the longest history's K and V of every layer, prints one `# layer` line per layer and side, and one `# classification` line per run: `equal`, `rounding-equivalent`, `corrupted`, or `unreliable` when the plain arm did not reproduce its own KV bytes and logits. It exits non-zero on `corrupted`, on `unreliable`, and when a row-shift control below is not `corrupted`. The full record, with every run, is [kv-history-classification-qwen3-gb10-2026-12-19.md](../benchmark_results/kv-history-classification-qwen3-gb10-2026-12-19.md). Every number in this section is from GB10 (sm_121, CUDA 13.0, driver 580.178.04, MLX pin `6371f1ce`) on Qwen3-0.6B-4bit, whose KV is **bf16**, not fp16; none of it was measured on Metal.
 
 ### What the comparator computes
 
@@ -325,7 +325,7 @@ Issue #4121 implemented the comparator inside `examples/kv_history_divergence.rs
 - The rules are the ones above, `ulp_span <= ULP_BOUND`, `n_clipped == 0`, no growth of `max_abs_delta` with position, and the same positions written in both arms, plus one: **layer 0's `ulp_span <= ORIGIN_ULP_BOUND`**. Layer 0's K and V are computed from the token embeddings alone, so both arms feed it identical inputs and a difference there is the write path's own arithmetic; a wrong offset, slot or rotation shows there undiluted by propagation.
 - "Same positions written" is checked twice: a row holding data in one arm and only zero bytes in the other is a hole, and the 64 context positions, which both arms write with one shared prefill forward, must be byte-identical.
 - Growth is fixed as Kendall tau-b of (position, per-position `max_abs_delta`) over the history positions at or above 0.5, **and** the last quarter's mean at least twice the first quarter's. Tau alone calls a 1% rise growth, and the ratio alone a single late outlier.
-- Three controls run on every snapshot: the plain arm against its own repeat, and the block arm with every history row written one position late, in all layers and in layers 1 and up only.
+- Three controls run on every snapshot: the plain arm against its own repeat, and the block arm with every history row written one position late, in all layers and in layers 1 and up only. Both shifted controls must be `corrupted`, or the run fails: a comparator that accepts misplaced rows says nothing about the block arm.
 
 ### `ULP_BOUND` calibration
 

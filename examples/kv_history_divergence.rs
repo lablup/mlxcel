@@ -80,7 +80,7 @@
 //! layer and one `# classification` line for the run: `equal`,
 //! `rounding-equivalent` or `corrupted`, with the rule that decided it, the
 //! backend, and `ULP_BOUND`. The rules and the bound's calibration are in
-//! `docs/kv-contents-reproducer-spec.md`.
+//! `docs/notes/kv-contents-reproducer-spec.md`.
 
 use anyhow::{Context, Result};
 use mlxcel::LanguageModel;
@@ -105,6 +105,14 @@ type LayerKv = ((Vec<u8>, Vec<i32>), (Vec<u8>, Vec<i32>), i32);
 struct Snapshot {
     layers: Vec<Option<LayerKv>>,
 }
+
+/// Whether two runs of the same arm left the same KV bytes and gave the same
+/// logits. Both are needed: a KV difference can round away in the one traced
+/// step, and the classification reads the KV.
+fn same_run(a: &(Snapshot, Vec<f32>), b: &(Snapshot, Vec<f32>)) -> bool {
+    a.0.layers == b.0.layers && a.1 == b.1
+}
+
 /// Absorb `context` tokens, append `n` tokens `width` at a time, then take one
 /// one-token step. Returns the stored KV and that step's logits.
 fn probe(
@@ -254,15 +262,16 @@ fn main() -> Result<()> {
     let mut last: Option<(Snapshot, Snapshot, Snapshot)> = None;
 
     for n in (width..=max_n).step_by(width as usize) {
-        let (snap_inc, log_inc) = probe(&model, &ids, context, 1, n)?;
+        let plain = probe(&model, &ids, context, 1, n)?;
         let (snap_blk, log_blk) = probe(&model, &ids, context, width, n)?;
 
         // Negative control: re-running the same arm must reproduce itself, or
         // the comparison below is measuring harness noise.
-        let (snap_inc2, log_inc2) = probe(&model, &ids, context, 1, n)?;
-        if log_inc != log_inc2 {
+        let repeat = probe(&model, &ids, context, 1, n)?;
+        if !same_run(&plain, &repeat) {
             control_ok = false;
         }
+        let ((snap_inc, log_inc), (snap_inc2, _)) = (plain, repeat);
         anyhow::ensure!(
             snap_inc.layers.len() == snap_blk.layers.len(),
             "arms built {} and {} cache layers",
@@ -485,4 +494,23 @@ fn last_row_f32(out: &mlxcel_core::MlxArray) -> Result<Vec<f32>> {
         .collect();
     let start = ((rows - 1) * vocab) as usize;
     Ok(all[start..start + vocab as usize].to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_repeat_must_match_in_kv_bytes_and_logits() {
+        let run = |kv: u8, logit: f32| {
+            let side = || (vec![kv, 0], vec![1, 1, 1, 1]);
+            let layers = vec![Some((side(), side(), mlxcel_core::dtype::BFLOAT16)), None];
+            (Snapshot { layers }, vec![logit])
+        };
+        assert!(same_run(&run(1, 2.0), &run(1, 2.0)));
+        assert!(!same_run(&run(1, 2.0), &run(1, 3.0)));
+        // Same logits over different KV: the plain arm is still not
+        // reproducible, so its run must not be classified.
+        assert!(!same_run(&run(1, 2.0), &run(3, 2.0)));
+    }
 }

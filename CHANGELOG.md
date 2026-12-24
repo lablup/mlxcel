@@ -229,7 +229,7 @@ None
 
 ### Known Issues
 
-- At temperature 0, a block verification path (`--prompt-lookup` or a draft model) can leave the plain-decode stream, so speculative output is not guaranteed to match plain decode (#2778). On GB10 CUDA the block-built KV history was classified rounding-equivalent to plain decode on Qwen3-0.6B (#4121); Metal is not classified.
+- At temperature 0, a block verification path (`--prompt-lookup` or a draft model) can leave the plain-decode stream, so speculative output is not guaranteed to match plain decode (#2778). On GB10 CUDA (#4121) and on an M3 Ultra with Metal (#4143) the block-built KV history was classified rounding-equivalent to plain decode on Qwen3-0.6B.
 - DeepSeek V4.1 Flash 2-bit repeats an incorrect explanation on long greedy answers; the 4-bit checkpoint does not, and the cause is open (#3816).
 - An automatic pipeline split of GLM-5.2 can place a stage boundary on a `shared` IndexShare layer, which is refused at load (#3810).
 - On the OpenXLA backend, an mlx-lm Falcon-H1 conversion passes validation and has its already-folded muP multipliers applied again (#3806).
@@ -559,7 +559,7 @@ None
 
 ### Known Issues
 
-- A temperature 0 run that goes through a block verification path (`--prompt-lookup` or a draft model) can leave the plain-decode stream; the root cause in #2778 is still open, so temperature 0 speculative output is not guaranteed to match plain decode. See [temperature 0: plain decode versus block-built KV history](docs/notes/temperature-0-block-history-flip.md). On GB10 CUDA the block-built KV history was classified rounding-equivalent to plain decode on Qwen3-0.6B (#4121); Metal is not classified.
+- A temperature 0 run that goes through a block verification path (`--prompt-lookup` or a draft model) can leave the plain-decode stream; the root cause in #2778 is still open, so temperature 0 speculative output is not guaranteed to match plain decode. See [temperature 0: plain decode versus block-built KV history](docs/notes/temperature-0-block-history-flip.md). On GB10 CUDA (#4121) and on an M3 Ultra with Metal (#4143) the block-built KV history was classified rounding-equivalent to plain decode on Qwen3-0.6B.
 - Concurrent Raon-1 mini requests do not batch DFlash2 drafting (#3469).
 - Inkling-Small MTP is slower than classic decode even with the fallback (#3425) and stays opt-in.
 - The DSA families (DeepSeek V3.2, GLM-5) have an int8 MLA latent slot that is not enabled, so `--kv-cache-mode int8` keeps their fp16 latent (#3175).
@@ -606,7 +606,7 @@ None
 
 ### Known Issues
 
-- At temperature 0, a block verification path (`--prompt-lookup` or a draft model) can leave the plain-decode stream, so speculative output is not guaranteed to match plain decode (#2778). The root cause is not known. On GB10 CUDA the block-built KV history was classified rounding-equivalent to plain decode on Qwen3-0.6B (#4121); Metal is not classified.
+- At temperature 0, a block verification path (`--prompt-lookup` or a draft model) can leave the plain-decode stream, so speculative output is not guaranteed to match plain decode (#2778). The root cause is not known. On GB10 CUDA (#4121) and on an M3 Ultra with Metal (#4143) the block-built KV history was classified rounding-equivalent to plain decode on Qwen3-0.6B.
 - Batched decode still has measured gaps on M1 Ultra: B=1 decode is 3 to 6% lower than before the batched decode work on a few checkpoints, and Mixtral stays below B=1 at B=8 with a warm prompt cache (#2817).
 
 ### Added

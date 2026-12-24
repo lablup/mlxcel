@@ -14,7 +14,7 @@
 
 //! Per-element comparator for the two history arms (issue #4121).
 //!
-//! The rules are the ones in `docs/kv-contents-reproducer-spec.md`, "The
+//! The rules are the ones in `docs/notes/kv-contents-reproducer-spec.md`, "The
 //! comparator", plus one origin-layer rule: a run is `equal` when no element
 //! differs, `corrupted` when any rule below fails, and `rounding-equivalent`
 //! otherwise.
@@ -33,7 +33,7 @@
 //! magnitude, chosen by [`Scale`]. The element's own magnitude is not used: a
 //! near-zero element, or one whose sign changes, reports thousands of its own
 //! steps for a change attention cannot see. The bound is calibrated in
-//! `docs/kv-contents-reproducer-spec.md` ("ULP_BOUND calibration"), which also
+//! `docs/notes/kv-contents-reproducer-spec.md` ("ULP_BOUND calibration"), which also
 //! records why [`SCALE`] is the channel and not the row.
 
 use anyhow::Result;
