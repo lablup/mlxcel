@@ -45,12 +45,19 @@ fn mellum_checkpoint() -> tempfile::TempDir {
 /// Qwen3.8-Flash-Next arm did, so the other families stored no prompt-end
 /// snapshot and kept the verify-written end-of-generation entry. The DFlash
 /// burst takes no capture on any target.
+///
+/// The capture is built only for a pairing the exactness gate admits: a
+/// declined pairing serves every request classically, and a capture built
+/// for it would copy the prompt prefix and be dropped unfilled. The tiny
+/// Qwen 3.5 model declines on every backend (its key head dim is 2), so its
+/// legacy burst builds none.
 #[test]
 fn legacy_burst_takes_the_prefill_capture_for_every_mtp_arm() {
     use super::burst_prefill_capture::{
         legacy_burst_takes_prefill_capture, mtp_prefill_captures_snapshots,
     };
     use crate::models::qwen4_exp::parity_tests::{fixture, tiny_model};
+    use crate::server::batch::speculative_burst::mtp_capable_target;
 
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let dir = mellum_checkpoint();
@@ -74,7 +81,23 @@ fn legacy_burst_takes_the_prefill_capture_for_every_mtp_arm() {
         vision_start_token_id: 0,
         spatial_merge_size: 2,
     });
-    assert!(legacy_burst_takes_prefill_capture(&qwen4, mtp));
+    assert!(mtp_prefill_captures_snapshots(&qwen4));
+    assert_eq!(
+        legacy_burst_takes_prefill_capture(&qwen4, mtp),
+        mtp_capable_target(&qwen4, 2),
+        "the Qwen3.8-Flash-Next legacy arm takes the capture where the gate admits it"
+    );
+
+    let qwen35 = LoadedModel::Qwen35(crate::models::qwen3_5_tests::two_layer_model());
+    assert!(mtp_prefill_captures_snapshots(&qwen35));
+    assert!(
+        !mtp_capable_target(&qwen35, 2),
+        "the tiny Qwen 3.5 model declines MTP on every backend"
+    );
+    assert!(
+        !legacy_burst_takes_prefill_capture(&qwen35, mtp),
+        "a pairing the gate declines builds no capture"
+    );
     let dflash = crate::server::SpeculativeDispatch::DFlash {
         draft_model_path: dir.path().to_path_buf(),
         block_size: 2,
@@ -82,6 +105,17 @@ fn legacy_burst_takes_the_prefill_capture_for_every_mtp_arm() {
         user_requested_explicit_kind: true,
     };
     assert!(!legacy_burst_takes_prefill_capture(&qwen4, &dflash));
+    // A block width below 2 drafts nothing, so no burst fills a capture.
+    let width_one = crate::server::SpeculativeDispatch::Mtp {
+        draft_model_path: dir.path().to_path_buf(),
+        block_size: 1,
+        block_size_source: crate::cli::draft_block_policy::BlockSizeSource::Override,
+        user_requested_explicit_kind: true,
+    };
+    assert!(!legacy_burst_takes_prefill_capture(
+        sched.engine.model(),
+        &width_one
+    ));
 }
 
 /// A raw completion chain adopts the prompt-end entry the burst captured
@@ -162,9 +196,12 @@ fn prompt_end_capture_is_enabled_for_every_capture_family() {
             mtp_prefill_captures_prompt_end(model),
             "{name} captures the prompt end of a first turn (#4337)"
         );
-        assert!(
+        // The legacy arm takes the capture wherever its burst runs, past the
+        // exactness gate; the tiny Qwen 3.5 model is declined there.
+        assert_eq!(
             legacy_burst_takes_prefill_capture(model, &mtp),
-            "{name}'s legacy MTP arm threads the prefill capture (#4337)"
+            crate::server::batch::speculative_burst::mtp_capable_target(model, 2),
+            "{name}'s legacy MTP arm threads the prefill capture where the gate admits it (#4337)"
         );
     }
 }

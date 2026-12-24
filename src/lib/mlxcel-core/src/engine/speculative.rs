@@ -233,6 +233,7 @@ impl<M: LanguageModel> DirectEngine<M> {
         }
         let eos = merged_eos_token_ids(self.model().eos_token_ids(), &sampling.stop_token_ids);
         let mut state = DecodeState::new(id, prompt_tokens, sampling, eos, max_tokens);
+        state.rope_threshold = self.model().rope_table_threshold();
         let mut rounds = SpeculativeRounds::default();
         // Rounds without a proposal pipeline the way `generate` does, once
         // the drafter says a run of them is due: the next one-token forward
@@ -272,11 +273,21 @@ impl<M: LanguageModel> DirectEngine<M> {
         // `decode` and the scheduler's `run_decode_tick` apply).
         let mut decode_budget: Option<crate::DecodeCommandBufferBudget> = None;
         while !done {
+            if in_flight.is_none() {
+                self.reencode_if_due(&mut state)?;
+            }
             let current = state.last_token()?;
             // Never propose past `max_tokens`: every accepted proposal is
             // emitted, and the round also emits one target token.
             let remaining = max_tokens.saturating_sub(state.generated.len());
-            let budget = block_size.min(remaining.saturating_sub(1));
+            // A verify block does not cross a RoPE table threshold either.
+            let room = state
+                .rope_threshold
+                .and_then(|_| self.engine().tokens_before_rope_reencode(id))
+                .unwrap_or(usize::MAX);
+            let budget = block_size
+                .min(remaining.saturating_sub(1))
+                .min(room.saturating_sub(1));
             let draft = if budget == 0 {
                 Vec::new()
             } else {

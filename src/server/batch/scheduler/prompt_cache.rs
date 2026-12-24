@@ -1526,17 +1526,13 @@ impl BatchScheduler {
         tokens.extend_from_slice(prompt_tokens);
         tokens.extend_from_slice(generated_tokens);
 
-        // A generation that crossed a position-selected RoPE table boundary
-        // mid-decode left this cache holding keys from both tables: the prompt
-        // was rotated under the table its own length selected, and the tail
-        // under the other one. There is no single regime that describes it, so
-        // it can never be donated (#1358). Only Phi-3 / Phi-4 LongRoPE answers
-        // this hook at all; every other family reports `None` on both sides and
-        // takes the same path it always did.
-        let prompt_regime = self.engine.model().rope_table_regime(prompt_tokens.len());
-        if prompt_regime.is_some()
-            && self.engine.model().rope_table_regime(tokens.len()) != prompt_regime
-        {
+        // An entry is tagged with the RoPE table its length selects, so every
+        // key in it must have been rotated with that table (#1358). A
+        // generation that crossed the threshold was encoded again and
+        // qualifies under the second table; one that ended in the middle of
+        // that re-encode, or right after it without another token, does not
+        // (#4381). A model with one table never declines here.
+        if self.rope_tables_mixed(seq_id, prompt_tokens.len(), tokens.len()) {
             self.batch_observability.record_prompt_cache_reject(
                 PromptCacheRejectReason::RopeRegimeMismatch,
                 Some(seq_id.as_u64()),

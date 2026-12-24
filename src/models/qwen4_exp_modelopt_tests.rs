@@ -591,6 +591,10 @@ fn nvfp4_experts_match_the_host_dequantized_reference() {
         .unwrap_or_else(|error| panic!("ModelOpt MoE block: {error}"));
     let reference_block = Qwen4ExpMoeBlock::from_weights(&reference.text, &dense_config, prefix)
         .unwrap_or_else(|error| panic!("reference MoE block: {error}"));
+    // The MTP decline key of issue #4336 reads the routed experts' width:
+    // the pack's NVFP4 experts answer 4 bits, dense experts none.
+    assert_eq!(packed_block.routed_expert_bits(), Some(4));
+    assert_eq!(reference_block.routed_expert_bits(), None);
 
     let mut rng = Rng(0x00C0_FFEE);
     let values: Vec<f32> = (0..7 * HIDDEN).map(|_| rng.unit()).collect();

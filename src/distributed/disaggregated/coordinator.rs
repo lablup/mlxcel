@@ -1013,7 +1013,9 @@ impl ServingCoordinator {
                 }
                 other => other,
             };
-            match control.and_then(|c| leases.control(&peer, c)) {
+            let answered = control.and_then(|c| leases.control(&peer, c));
+            leases.note_start(|peer| self.transport.received_from(peer));
+            match answered {
                 // The reservation waits for a decode row.
                 Ok(None) => {}
                 Ok(Some(reply)) => {
@@ -1156,7 +1158,9 @@ impl ServingCoordinator {
                 let held = usize::from(imports.acknowledging().is_some());
                 leases.set_free_rows(scheduler.free_handoff_rows().saturating_sub(held));
                 let wall = native_handoff::wall_ms().ok();
-                for (peer, reply) in leases.serve_waiting(wall, now) {
+                let answers = leases.serve_waiting(wall, now);
+                leases.note_start(|peer| self.transport.received_from(peer));
+                for (peer, reply) in answers {
                     answer(outbox, &peer, reply);
                 }
                 reject(outbox, leases.take_refused());

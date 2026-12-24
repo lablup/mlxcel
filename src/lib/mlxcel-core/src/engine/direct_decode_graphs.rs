@@ -40,7 +40,7 @@
 
 use super::decode_graphs::StepTokens;
 use super::direct::{DirectEngine, DirectEngineError, delivers_to_callback};
-use super::direct_decode::{DecodeState, Teardown, single};
+use super::direct_decode::{DecodeState, Decoded, Teardown, single};
 use super::lookahead::lookahead_feedback_input;
 use super::rows::try_tokens_to_host;
 use super::{EngineError, StepBatch};
@@ -107,7 +107,7 @@ impl<M: LanguageModel> DirectEngine<M> {
         params: &FusedSampleParams,
         teardown: Teardown,
         on_token: &mut F,
-    ) -> Result<(), DirectEngineError> {
+    ) -> Result<Decoded, DirectEngineError> {
         let graphs = self.graph_pipeline_on();
         if graphs {
             self.arm_graphs(true);
@@ -117,9 +117,13 @@ impl<M: LanguageModel> DirectEngine<M> {
             self.arm_graphs(false);
         }
         match result? {
-            Pipeline::Done => Ok(()),
+            Pipeline::Done => Ok(Decoded::Finished),
+            Pipeline::AtThreshold => Ok(Decoded::AtThreshold),
             // Disarmed above: the synchronous chain runs eager steps.
-            Pipeline::Synchronous => self.decode_sync(state, on_token),
+            Pipeline::Synchronous => {
+                self.decode_sync(state, on_token)?;
+                Ok(Decoded::Finished)
+            }
         }
     }
 
@@ -143,7 +147,9 @@ impl<M: LanguageModel> DirectEngine<M> {
             // `pending` holds token number `generated.len()`; when that one
             // spends the budget no forward follows it.
             let spends_budget = state.generated.len() + 1 >= state.max_tokens;
-            let next = if spends_budget {
+            // Nor does one follow it across a RoPE table threshold.
+            let at_threshold = state.reencode_due(1);
+            let next = if spends_budget || at_threshold {
                 None
             } else {
                 match self.submit_step(id, state, StepInput::Device(&pending), params) {
@@ -163,6 +169,7 @@ impl<M: LanguageModel> DirectEngine<M> {
             }
             match next {
                 Some(submitted) => pending = submitted,
+                None if at_threshold => return Ok(Pipeline::AtThreshold),
                 // The budget check above and the finish step's length rule
                 // agree, so this is unreachable; the synchronous loop
                 // continues from the committed state if it ever is not.
@@ -289,6 +296,8 @@ impl<M: LanguageModel> DirectEngine<M> {
 enum Pipeline {
     /// The run finished (or the callback stopped it).
     Done,
+    /// Drained where the sequence must be encoded again.
+    AtThreshold,
     /// The pipeline gave up; continue on the synchronous chain from the
     /// committed state.
     Synchronous,

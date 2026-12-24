@@ -2579,6 +2579,15 @@ std::unique_ptr<MlxArray> qwen4_qsa_attention(
     const MlxArray& q, const MlxArray& k, const MlxArray& v,
     const MlxArray& blocks, const MlxArray& ends, float scale, int32_t block_size);
 
+// Unmasked prefill. Returns true when the packed variant ran.
+bool metal_gated_delta_forward_prefill(
+    const MlxArray& q, const MlxArray& k, const MlxArray& v,
+    const MlxArray& g, const MlxArray& beta, const MlxArray& state,
+    bool preserve_precision,
+    std::unique_ptr<MlxArray>& output,
+    std::unique_ptr<MlxArray>& new_state
+);
+
 void metal_gated_delta_forward_precise(
     const MlxArray& q,       // [B, T, Hk, Dk]
     const MlxArray& k,       // [B, T, Hk, Dk]

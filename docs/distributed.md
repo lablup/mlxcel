@@ -557,10 +557,12 @@ in the log:
 - *Closed before the handshake*: a connect-and-close liveness probe (the
   router health monitor, `probe_peers`) is logged at debug only.
 - *At capacity*: a peer that authenticates while the accepting node already
-  holds its `max_connections` authenticated connections is answered with the
+  holds its `max_connections` authenticated connections, or three quarters of
+  them from the address of that peer (issue #4386), is answered with the
   at-capacity verdict inside the handshake. The connecting side fails with
   "server authenticated this node but refused the connection: it already
-  holds its maximum number of authenticated connections; retry later", which
+  holds its maximum number of authenticated connections; retry later" (for the
+  limit per address, "its maximum of 384 connections from this node's address"), which
   is not treated as fatal like a handshake rejection: the connection pool
   treats it like a refused connect and retries it with the same exponential
   backoff (`max_reconnect_attempts` times from `reconnect_base_delay`; each
@@ -582,15 +584,19 @@ in the log:
   "server's handshake verdict does not verify under the cluster secret" and
   derives no keys.
 
-These warnings are rate limited in five classes so that junk connections (bad
+These warnings are rate limited in classes so that junk connections (bad
 magic, a malformed hello, a stall to the 5 second timeout, a pending-pool
 refusal; the `noise` class) cannot push the typed refusals (probable secret
 mismatch, identity not owned, suite mismatch, a frame that failed
 authentication, an authenticated frame of an unknown kind; the `diagnostic`
-class) down to debug, and neither can the three operational warnings with
+class) down to debug, and neither can the operational warnings with
 their own classes: a result frame the disaggregated router dropped because
 its sender is not a configured peer (`router-drop`), a capacity refusal
-the connection pool is retrying (`at-capacity`), and an activation or
+the connection pool is retrying (`at-capacity`), an error of the listener
+itself, such as no free file descriptor, after which it tries again twice a
+second (`accept-error`), a KV handoff or its cancellation that a limit per source
+refused (`source-limit`), a peer that takes no connection
+(`unreachable`), and an activation or
 activation failure a pipeline stage dropped because nobody prepared its
 sequence there or it carried no reply nonce (`stage-drop`). Each class may log 5
 warnings per minute, the rest go to debug, and the first warning of its class
@@ -867,13 +873,46 @@ of metadata:
 |-------|-------|----------------|
 | One transport frame | 256 MiB | The payload goes in ordered 32 MiB parts under the same grant (issue #4304). |
 | One handoff | 16 GiB | The prefill node refuses the prompt before it computes anything, with an error that names both sizes. |
-| All handoffs in flight on one decode node | 16 GiB | The decode node refuses the new handoff. |
+| All handoffs in flight on one decode node | 16 GiB, and 64 handoffs | The reservation waits like one for a decode slot. After about 20 seconds, the request fails with `the decode node had no room for the KV beside other handoffs within 20 s`. |
 | Transfer time, with the wait for a decode slot | 55 seconds, whatever the size | The request fails with `the KV transfer timed out after 55 s` and the number of acknowledged bytes. |
 | Time without a byte from the prefill node | about 20 seconds | The decode node drops the handoff. See "Lost prefill node" below. |
 | Decode slots | `--max-batch-size` | The reservation waits for a slot, before any KV is sent. |
 | Wait for a decode slot | about 20 seconds | The request fails with `the decode node had no free batch slot within 20 s`. |
 | Prefill nodes waiting for a slot of one decode node | 64, with one reservation each | The request fails with `too many requests wait for a batch slot of the decode node`. |
+| The same, per source address | 48 of the 64 | The request fails with an error that names the limit. |
+| Handoffs granted by one decode node within a ticket's lifetime (about a minute), ended ones included | 4,096 | The reservation waits in the same way. |
+| The same, per source address | 3,072 of the 4,096 | The request fails with an error that names the limit. |
+| Router cancellations that arrive before their handoff, kept for 60 seconds | 4,096, of which 3,072 per source address | The cancellation is ignored, and the request runs to its end. |
+| Pace of a handoff while a node at another address needs its slot or its bytes | from about 10 seconds after the grant, the pace that ends within 58 seconds, and at least 64 KiB/s | If the other reservation then fits, the decode node drops the handoff, and the request fails with an error that names the pace. |
+| Connections to one role node | 512, of which 384 per source address | The connection is refused as "at capacity", with the limit if it is the one per address, and retried. |
+| Idle connections that a router or role node keeps to others | 4 per peer, 256 in total, of which 192 per address, for 5 minutes | The one that was idle longest is closed. The next message to that peer opens a new one. |
 | KV blocks of the decode node | its KV cache budget | The request fails. Unused cached prefixes are evicted first, and no active stream gives up blocks for it. |
+
+The limits per source address keep one faulty or compromised peer from taking
+what the other nodes need (issue #4386). A source is an IPv4 address or an IPv6
+/64:
+
+- **All nodes on one host, or behind one NAT address, share the limits**, and
+  their turns for a decode slot. The share is per address, not per node.
+- An IPv6 LAN is usually one /64 and then counts as one source, so nothing
+  protects its nodes from each other. A host with two addresses is two sources.
+- The address of a peer is verified, but its port is its own claim. A peer that
+  holds the cluster secret can still use another port on its own address, and so
+  end a grant of another node on that host or fill the share of that host.
+
+The number of parallel streams has no limit per address: one prefill node, or
+several on one host, can use every decode slot, and no node loses a slot while
+only nodes at its own address wait. For the pace of a handoff, any bytes from its
+prefill node count, not only the KV, so a peer that sends that much of anything
+keeps its slot. While a received tensor frame waits for the decode node, the clock
+stops, for at most about 20 seconds per handoff. Nothing checks such a frame at
+that point, so a peer can hold a slot for about 30 seconds with little data. Older nodes get the refusals they know: `handoff refused`, or the error for
+a full waiting list. The decode node logs who met a limit.
+
+A role node needs a file descriptor per connection. At its start it raises its
+soft limit on open files to 4,096, or to the hard limit if that is lower, because
+the default in a macOS shell is 256. With a hard limit below about 1,000, the
+peers together can use up the descriptors before they meet the limits above.
 
 The decode node acknowledges each part before the next one is sent, runs a decode
 step for its active streams in between, and imports the KV only after the size
@@ -914,7 +953,14 @@ Plan for these when prompts are long:
 - **One import at a time**: a decode node imports one handoff at a time. An
   import takes all its KV blocks at the start. If an active stream then needs a
   block and none is left, the import ends with an error.
-- **Full decode batch**: waiting reservations get slots in arrival order. A
+- **Full decode batch**: a free slot goes to the source address whose last grant
+  is the oldest (issue #4386), and among the nodes of one address in arrival
+  order. A reservation that does not fit yet lets others pass, but not those of an
+  address that lost a handoff since that reservation came, for example through a
+  cancellation. Such an address waits until the earlier reservation is served or
+  gives up, at most about 20 seconds, and is refused if its own wait ends first.
+  Each grant has about 10 seconds before its pace counts, so a faulty node that
+  reserves again and again without sending KV still slows the others down. A
   prefill node serves one request at a time, so one that waits holds up the
   requests behind it. The 55 seconds start before the reservation, so a transfer
   that waited 20 seconds has 35 left. A slot that frees up after more than 20
@@ -923,9 +969,10 @@ Plan for these when prompts are long:
 - **Lost prefill node**: a decode node that gets nothing from a prefill node for
   about 20 seconds after the reservation, or in the middle of the payload, frees
   the slot and tells the prefill node (issue #4374). It counts the bytes of a
-  frame while they arrive, so a slow link keeps its slot as long as anything
-  arrives, whatever the size of the payload. A frame that has arrived and waits
-  for the decode loop counts too. This works with older prefill nodes. With NIXL,
+  frame while they arrive, so a slow link keeps its slot, whatever the size of the
+  payload, unless a node at another address needs it and the transfer is below
+  the pace in the table above. A frame that has arrived and waits for the decode
+  loop counts too. This works with older prefill nodes. With NIXL,
   the request to read the payload must come within the same time. A read in
   progress is not interrupted, so a prefill node that dies during one holds the
   slot for up to 58 seconds after the reservation. A connection whose frame stops

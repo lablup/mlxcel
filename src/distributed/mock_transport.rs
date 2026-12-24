@@ -77,6 +77,15 @@ struct Arrived {
     bytes: u64,
     /// Messages that `recv` has not returned.
     waiting: usize,
+    /// The size of those with tensor data.
+    payload: u64,
+}
+
+fn tensor_bytes(message: &TransportMessage) -> u64 {
+    match message {
+        TransportMessage::TensorData { data, .. } => data.len() as u64,
+        _ => 0,
+    }
 }
 
 struct RouterInner {
@@ -158,6 +167,7 @@ impl MockRouter {
         self.arrived(from_addr, to_addr, |arrived| {
             arrived.bytes += msg.payload_size() as u64;
             arrived.waiting += 1;
+            arrived.payload += tensor_bytes(&msg);
         });
         sender
             .send((from_addr.to_string(), msg))
@@ -329,8 +339,10 @@ impl Transport for MockTransport {
                 .recv()
                 .await
                 .ok_or_else(|| anyhow::anyhow!("all senders dropped"))?;
-            self.router
-                .arrived(&result.0, &self.local_addr, |arrived| arrived.waiting -= 1);
+            self.router.arrived(&result.0, &self.local_addr, |arrived| {
+                arrived.waiting -= 1;
+                arrived.payload -= tensor_bytes(&result.1);
+            });
             self.messages_received.fetch_add(1, Ordering::Relaxed);
             Ok(result)
         })
@@ -341,6 +353,7 @@ impl Transport for MockTransport {
             .arrived(peer, &self.local_addr, |arrived| Received {
                 bytes: arrived.bytes,
                 waiting: arrived.waiting > 0,
+                payload: arrived.payload,
             })
     }
 

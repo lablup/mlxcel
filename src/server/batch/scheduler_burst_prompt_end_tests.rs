@@ -18,7 +18,10 @@
 //! The Mellum, Nemotron-H and Qwen 3.5 fixtures each serve the same three
 //! turns with and without a drafter, on the tick-cooperative slice and on the
 //! run-to-completion burst (`MLXCEL_MTP_TICK_SLICE=0`). After each turn the
-//! entry a next prompt would resume from is compared byte for byte.
+//! entry a next prompt would resume from is compared byte for byte, and so are
+//! the snapshot and state-checkpoint entries and bytes the store holds. A
+//! Qwen 3.5 pairing the exactness gate declines serves the same turns
+//! classically and must store the same.
 
 use std::sync::Arc;
 
@@ -137,19 +140,52 @@ fn stored(sched: &BatchScheduler, store: &PromptCacheStore, tokens: &[i32]) -> O
     })
 }
 
+/// The snapshot and state-checkpoint entries a store holds, and their bytes,
+/// as the store accounts them against its budget. Equal on both schedulers
+/// means the burst's captures cost the store what classic serving's snapshots
+/// cost it, no more (an extra entry, a wider buffer) and no less.
+#[derive(Debug, PartialEq)]
+struct Footprint {
+    snapshot_entries: usize,
+    snapshot_bytes: usize,
+    checkpoint_entries: usize,
+    checkpoint_bytes: usize,
+}
+
+impl Footprint {
+    fn of(store: &PromptCacheStore) -> Self {
+        let stats = store.stats();
+        Self {
+            snapshot_entries: stats.snapshot_entries,
+            snapshot_bytes: stats.snapshot_bytes,
+            checkpoint_entries: stats.state_checkpoint_entries,
+            checkpoint_bytes: stats.state_checkpoint_bytes,
+        }
+    }
+}
+
 /// What one turn left behind.
 #[derive(Debug, PartialEq)]
 struct Turn {
     cached: usize,
     reply: Vec<i32>,
     inserts: u64,
+    footprint: Footprint,
     stored: Option<Stored>,
 }
 
 /// Three turns, each extending the previous prompt and its reply. `chat` marks
 /// the history boundary of turns 2 and 3, as the chat route does; the first
-/// turn has none, and a raw completion chain has none at all.
-fn three_turns(model: LoadedModel, drafter: bool, chunk: usize, chat: bool) -> Vec<Turn> {
+/// turn has none, and a raw completion chain has none at all. `bursts` says
+/// whether every turn runs as an MTP burst: false without a drafter, and for a
+/// pairing the exactness gate declines.
+fn three_turns(
+    model: LoadedModel,
+    drafter: bool,
+    bursts: bool,
+    chunk: usize,
+    chat: bool,
+) -> Vec<Turn> {
     let (mut sched, store) = serve(model, drafter, chunk);
     let mut tokens = prompt(16);
     let mut history = None;
@@ -158,7 +194,7 @@ fn three_turns(model: LoadedModel, drafter: bool, chunk: usize, chat: bool) -> V
             let result = run_mellum_chat(&mut sched, &tokens, history.as_deref(), 7);
             assert_eq!(
                 result.speculative.is_some(),
-                drafter,
+                bursts,
                 "turn {turn}: the drafter serves exactly the MTP run"
             );
             assert!(sched.prompt_cache_prompt_end_stored.is_empty());
@@ -169,13 +205,20 @@ fn three_turns(model: LoadedModel, drafter: bool, chunk: usize, chat: bool) -> V
                 cached: result.cached_tokens,
                 reply: result.generated_token_ids,
                 inserts: store.stats().snapshot_inserts,
+                footprint: Footprint::of(&store),
                 stored: stored(&sched, &store, &tokens),
             }
         })
         .collect()
 }
 
-fn assert_bursts_store_what_classic_stores(model: fn() -> LoadedModel, chunks: &[usize]) {
+/// `bursts` says whether the MTP scheduler's turns run as bursts, or whether
+/// the exactness gate declines `model` and they are served classically.
+fn assert_bursts_store_what_classic_stores(
+    model: fn() -> LoadedModel,
+    chunks: &[usize],
+    bursts: bool,
+) {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     let _tail = crate::server::prompt_cache::decoded_tail::override_decoded_tail_for_test(false);
@@ -183,8 +226,8 @@ fn assert_bursts_store_what_classic_stores(model: fn() -> LoadedModel, chunks: &
         let _env = TickSlice::set(slice);
         for &chunk in chunks {
             for chat in [true, false] {
-                let classic = three_turns(model(), false, chunk, chat);
-                let mtp = three_turns(model(), true, chunk, chat);
+                let classic = three_turns(model(), false, false, chunk, chat);
+                let mtp = three_turns(model(), true, bursts, chunk, chat);
                 let first = classic[0].stored.as_ref().expect("classic stores turn 1");
                 assert_eq!(
                     (first.origin, first.len),
@@ -196,13 +239,16 @@ fn assert_bursts_store_what_classic_stores(model: fn() -> LoadedModel, chunks: &
                     assert!(
                         mtp == classic,
                         "slice {slice}, chunk {chunk}, chat {chat}, turn {turn}: \
-                         cached {} vs {}, reply {:?} vs {:?}, inserts {} vs {}, entry {:?} vs {:?}",
+                         cached {} vs {}, reply {:?} vs {:?}, inserts {} vs {}, \
+                         footprint {:?} vs {:?}, entry {:?} vs {:?}",
                         mtp.cached,
                         classic.cached,
                         mtp.reply,
                         classic.reply,
                         mtp.inserts,
                         classic.inserts,
+                        mtp.footprint,
+                        classic.footprint,
                         mtp.stored.as_ref().map(|s| (s.origin, s.len)),
                         classic.stored.as_ref().map(|s| (s.origin, s.len)),
                     );
@@ -214,12 +260,12 @@ fn assert_bursts_store_what_classic_stores(model: fn() -> LoadedModel, chunks: &
 
 #[test]
 fn mellum_bursts_store_what_classic_serving_stores() {
-    assert_bursts_store_what_classic_stores(mellum, &[512, 5]);
+    assert_bursts_store_what_classic_stores(mellum, &[512, 5], true);
 }
 
 #[test]
 fn nemotron_h_bursts_store_what_classic_serving_stores() {
-    assert_bursts_store_what_classic_stores(nemotron_h, &[512, 5]);
+    assert_bursts_store_what_classic_stores(nemotron_h, &[512, 5], true);
 }
 
 /// Qwen 3.5 MTP runs on Metal only.
@@ -228,7 +274,23 @@ fn qwen35_bursts_store_what_classic_serving_stores() {
     if !mlxcel_core::metal_is_available() {
         return;
     }
-    assert_bursts_store_what_classic_stores(qwen35, &[512, 5]);
+    assert_bursts_store_what_classic_stores(qwen35, &[512, 5], true);
+}
+
+/// The two-layer Qwen 3.5 fixture as it is, with 2-wide key heads: the
+/// chain-parity geometry rejects them, so the exactness gate declines its MTP
+/// pairing on every backend, as it declines every Qwen 3.5 pairing off Metal.
+fn declined_qwen35() -> LoadedModel {
+    LoadedModel::Qwen35(crate::models::qwen3_5_tests::two_layer_model())
+}
+
+/// A pairing the exactness gate declines serves every turn classically, on
+/// the tick slice and on the run-to-completion burst, and stores what classic
+/// serving stores. The run-to-completion burst builds no capture for it
+/// (`legacy_burst_takes_prefill_capture`).
+#[test]
+fn a_declined_qwen35_pairing_stores_what_classic_serving_stores() {
+    assert_bursts_store_what_classic_stores(declined_qwen35, &[512, 5], false);
 }
 
 /// A burst that stored its history snapshot is recorded as such, so its finish

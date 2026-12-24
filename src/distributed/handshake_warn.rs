@@ -57,6 +57,15 @@
 //! - [`HandshakeWarnClass::Undelivered`]: an answer or a result a decode node
 //!   could not deliver (#4385). A peer that asks and does not listen causes one
 //!   per frame. Its own class, so that refused frames do not hide a lost router.
+//! - [`HandshakeWarnClass::SourceLimit`]: a KV handoff, or the cancellation of
+//!   one, that a decode node refused or ended by a limit per source (#4386). An
+//!   authenticated peer can cause one per request.
+//! - [`HandshakeWarnClass::Unreachable`]: the connection pool gave up on a peer
+//!   that takes no connection (#4386). An authenticated peer can name any port of
+//!   its own address as its own.
+//! - [`HandshakeWarnClass::AcceptError`]: the listener could not accept a
+//!   connection, for example without a free file descriptor (#4386). That
+//!   repeats until the cause is gone.
 //!
 //! Each class has its own window of [`HANDSHAKE_WARN_PER_WINDOW`] warnings
 //! per [`HANDSHAKE_WARN_WINDOW`]. When a window rolls over and the previous
@@ -121,10 +130,16 @@ pub(crate) enum HandshakeWarnClass {
     HandoffPart,
     /// An answer or a result a decode node could not deliver (#4385).
     Undelivered,
+    /// The listener could not accept a connection (#4386).
+    AcceptError,
+    /// A handoff refused or ended by a limit per source (#4386).
+    SourceLimit,
+    /// A peer that takes no connection (#4386).
+    Unreachable,
 }
 
 /// Number of classes, one window slot each.
-const CLASS_COUNT: usize = 8;
+const CLASS_COUNT: usize = 11;
 
 impl HandshakeWarnClass {
     fn index(self) -> usize {
@@ -137,6 +152,9 @@ impl HandshakeWarnClass {
             Self::TeardownAck => 5,
             Self::HandoffPart => 6,
             Self::Undelivered => 7,
+            Self::AcceptError => 8,
+            Self::SourceLimit => 9,
+            Self::Unreachable => 10,
         }
     }
 }
@@ -152,6 +170,9 @@ impl fmt::Display for HandshakeWarnClass {
             Self::TeardownAck => "teardown-ack",
             Self::HandoffPart => "handoff-part",
             Self::Undelivered => "undelivered",
+            Self::AcceptError => "accept-error",
+            Self::SourceLimit => "source-limit",
+            Self::Unreachable => "unreachable",
         })
     }
 }

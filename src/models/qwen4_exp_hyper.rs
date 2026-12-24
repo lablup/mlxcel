@@ -36,6 +36,17 @@ pub(crate) struct GatedResidual {
     hidden_size: i32,
 }
 
+/// Test-only view of the mix and injection projections, for the cost split
+/// of issue #4336 (`qwen4_exp_verify_profile_tests`).
+#[cfg(test)]
+impl GatedResidual {
+    pub(crate) fn profile_linears(&self) -> Vec<&UnifiedLinear> {
+        let mut linears = vec![&self.input_mix_weight_down, &self.input_mix_weight_up];
+        linears.extend(self.block_inject_weight.as_ref());
+        linears
+    }
+}
+
 impl GatedResidual {
     /// `with_inject` is false only for the model-level `hyper_connection_mixer`,
     /// which collapses the streams once after the last layer.

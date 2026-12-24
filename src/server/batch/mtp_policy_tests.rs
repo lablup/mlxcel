@@ -1434,3 +1434,102 @@ fn a_dflash_pairing_is_named_without_a_policy() {
     assert_eq!(snapshot.verdict, None);
     assert_eq!(snapshot.samples, 0);
 }
+
+const KNOWN_SLOWER: &str = "a test verify block known to cost more than classic decode";
+
+/// Issue #4336: a target whose verify block is known to cost more than
+/// classic decode is declined without a profiling window. The verdict is a
+/// decline that measured nothing, publishes its reason, and leaves the hint
+/// store alone: a verdict restored from it does not survive, and none is
+/// written (`initialize` does not read one at all, see
+/// `known_slower_pairing_reads_no_persisted_hint`).
+#[test]
+fn known_slower_verify_declines_without_profiling_or_persisting() {
+    let dir = unique_temp_dir("known-slower");
+    // A persisted enable must not override the known-slower decline.
+    let store = PolicyStore::with_dir(Some(dir.clone()));
+    store
+        .save(&PolicyHint::new(&key(), Verdict::Enable, 0.9, 4, false))
+        .expect("seed a hint");
+    let mut policy = MtpPolicy::from_parts(key(), true, true, false, true, None, store)
+        .with_verify_slower_than_decode(Some(KNOWN_SLOWER));
+    assert!(!policy.should_attempt_b1());
+    assert!(!policy.is_profiling());
+    assert!(policy.is_settled());
+    assert_eq!(policy.profile_probe_rounds(), 0);
+
+    policy.record_b1_sample(favorable_sample());
+    assert!(!policy.should_attempt_b1(), "samples do not reopen it");
+
+    let snapshot = policy.snapshot();
+    assert_eq!(snapshot.status, MtpPolicyStatus::Settled);
+    assert_eq!(snapshot.verdict, Some(Verdict::Decline));
+    assert_eq!(snapshot.mtp_enabled, Some(false));
+    assert_eq!(snapshot.acceptance_rate, None);
+    assert_eq!(snapshot.samples, 0);
+    assert_eq!(snapshot.decline_detail.as_deref(), Some(KNOWN_SLOWER));
+    assert_eq!(snapshot.samples_remaining(), None);
+
+    let hint = PolicyStore::with_dir(Some(dir.clone()))
+        .load(&key())
+        .expect("the seeded hint is still there");
+    assert_eq!(
+        hint.verdict,
+        Verdict::Enable,
+        "the stored hint is untouched"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `MLXCEL_ENABLE_MTP_B1` still pins the burst over a known-slower verify,
+/// and a target that is not known to be slower profiles as before.
+#[test]
+fn known_slower_verify_leaves_a_forced_or_unknown_policy_alone() {
+    for forced in [true, false] {
+        let policy = MtpPolicy::from_parts(
+            key(),
+            true,
+            false,
+            false,
+            true,
+            Some(forced),
+            PolicyStore::with_dir(None),
+        )
+        .with_verify_slower_than_decode(Some(KNOWN_SLOWER));
+        assert_eq!(policy.should_attempt_b1(), forced);
+        assert_eq!(policy.snapshot().status, MtpPolicyStatus::Forced);
+        assert_eq!(policy.snapshot().decline_detail, None);
+    }
+    let policy = adaptive_policy(true, false).with_verify_slower_than_decode(None);
+    assert!(policy.is_profiling());
+    assert!(policy.should_attempt_b1());
+    assert_eq!(policy.snapshot().decline_detail, None);
+}
+
+/// The static B = 1 gate (`MLXCEL_MTP_ADAPTIVE=0`) declines a known-slower
+/// verify unless `MLXCEL_ENABLE_MTP_B1` pins it, in either direction.
+#[test]
+fn static_gate_declines_a_known_slower_verify_unless_pinned() {
+    assert!(static_b1_gate(None, true, None));
+    assert!(!static_b1_gate(None, false, None));
+    assert!(!static_b1_gate(None, true, Some(KNOWN_SLOWER)));
+    assert!(static_b1_gate(Some("1"), false, Some(KNOWN_SLOWER)));
+    assert!(!static_b1_gate(Some("0"), true, None));
+}
+
+/// Issue #4336: `initialize` gives a known-slower pairing no hint store
+/// unless `MLXCEL_ENABLE_MTP_B1` pins it, so a verdict an earlier profiling
+/// run left on disk is neither read nor overwritten; every other pairing
+/// keeps the cache root.
+#[test]
+fn known_slower_pairing_reads_no_persisted_hint() {
+    let cache_root = PolicyStore::from_cache_root().dir;
+    assert_eq!(PolicyStore::for_pairing(Some(KNOWN_SLOWER), None).dir, None);
+    for force in [Some(true), Some(false)] {
+        assert_eq!(
+            PolicyStore::for_pairing(Some(KNOWN_SLOWER), force).dir,
+            cache_root
+        );
+    }
+    assert_eq!(PolicyStore::for_pairing(None, None).dir, cache_root);
+}

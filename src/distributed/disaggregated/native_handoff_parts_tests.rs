@@ -30,7 +30,7 @@ use mlxcel_core::generate::SamplingConfig;
 pub(super) fn bytes(bytes: u64) -> Received {
     Received {
         bytes,
-        waiting: false,
+        ..Received::default()
     }
 }
 
@@ -102,6 +102,7 @@ fn grant(leases: &mut Reservations, id: u64, now: Instant) -> anyhow::Result<Gra
         metadata_digest: *blake3::hash(&header).as_bytes(),
         expires_ms: 1_000 + TTL.as_millis() as u64,
         explain: true,
+        limits: true,
     };
     let Control::Status(ticket, Phase::Reserved) = leases.prepare("p", offer, 1_000, now)? else {
         anyhow::bail!("not reserved")
@@ -461,6 +462,7 @@ fn a_frame_that_waits_for_the_role_loop_keeps_its_grant() {
         leases.sweep(now, |_| Received {
             bytes: 700,
             waiting: true,
+            payload: 8,
         });
     }
     assert_eq!(entry(&leases, &lost).0, Phase::Cancelled);
