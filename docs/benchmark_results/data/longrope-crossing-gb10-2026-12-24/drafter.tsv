@@ -1,0 +1,17 @@
+binary	target	prompt	rounds	proposed	accepted	acceptance	tok_per_s
+before	phi-3.5-mini-instruct-4bit	code	249	990	5	0.005	7.23
+before	phi-3.5-mini-instruct-4bit	cross4060	51	204	204	1.000	33.21
+before	phi-3.5-mini-instruct-4bit	docs	242	962	12	0.012	6.58
+before	phi-3.5-mini-instruct-4bit	wiki0	245	974	9	0.009	7.01
+after	phi-3.5-mini-instruct-4bit	code	51	204	204	1.000	28.39
+after	phi-3.5-mini-instruct-4bit	cross4060	52	203	203	1.000	28.20
+after	phi-3.5-mini-instruct-4bit	docs	51	204	204	1.000	23.26
+after	phi-3.5-mini-instruct-4bit	wiki0	51	204	204	1.000	25.57
+before	phi-3.5-moe-instruct-4bit	code	250	994	4	0.004	4.13
+before	phi-3.5-moe-instruct-4bit	cross4060	215	857	39	0.046	5.29
+before	phi-3.5-moe-instruct-4bit	docs	249	990	5	0.005	3.92
+before	phi-3.5-moe-instruct-4bit	wiki0	249	990	5	0.005	4.23
+after	phi-3.5-moe-instruct-4bit	code	82	326	173	0.531	10.76
+after	phi-3.5-moe-instruct-4bit	cross4060	53	208	202	0.971	12.85
+after	phi-3.5-moe-instruct-4bit	docs	70	278	185	0.665	10.48
+after	phi-3.5-moe-instruct-4bit	wiki0	78	312	176	0.564	10.47
