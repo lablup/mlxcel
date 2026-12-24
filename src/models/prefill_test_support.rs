@@ -35,6 +35,19 @@ thread_local! {
     static PREFILL_FORWARDS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     /// A flag to set during the forward that brings the record to a length.
     static CANCEL_AT: RefCell<Option<(usize, Arc<AtomicBool>)>> = const { RefCell::new(None) };
+    /// Rows of every recorded head projection on this thread.
+    static PROJECTED_ROWS: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Record a projection of `rows` hidden rows through the LM head. Only
+/// Qwen 3.5 calls it.
+pub(crate) fn record_projected_rows(rows: i32) {
+    PROJECTED_ROWS.with_borrow_mut(|seen| seen.push(rows));
+}
+
+/// The recorded projections since the last call.
+pub(crate) fn take_projected_rows() -> Vec<i32> {
+    PROJECTED_ROWS.take()
 }
 
 /// Record a forward of `rows` input rows.

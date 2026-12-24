@@ -1889,6 +1889,8 @@ impl Qwen35Model {
 
     /// Logits for final-norm hidden states.
     fn project(&self, h: &MlxArray) -> UniquePtr<MlxArray> {
+        #[cfg(test)]
+        super::prefill_test_support::record_projected_rows(mlxcel_core::array_shape(h)[1]);
         match &self.lm_head {
             Some(lm_head) => lm_head.forward(h),
             None => self.embed_tokens.as_linear(h),

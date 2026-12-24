@@ -25,6 +25,7 @@ use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::Qwen35MtpTargetAdapter;
 use crate::models::gemma4_mtp_target::mtp_prefill_ranges;
+use crate::models::prefill_test_support::take_projected_rows;
 use crate::models::qwen3_5::Qwen35Model;
 use crate::server::prompt_cache::state_snapshot::LayerStateCapture;
 
@@ -151,10 +152,35 @@ fn a_multi_piece_prefill_leaves_what_classic_prefill_leaves() {
     }
 }
 
+/// The head projects the rows classic prefill projects: the last of each
+/// piece. The width of that product moves the last bits of a quantized
+/// checkpoint's logits, which the unquantized tiny model does not show. The
+/// drafter still gets the hidden of every row.
+#[test]
+fn a_prefill_projects_the_rows_classic_prefill_projects() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let model = crate::models::qwen3_5_tests::two_layer_model();
+    let prompt: Vec<i32> = (0..13).map(|i| (i * 5 + 1) % 8).collect();
+    let chunk = PrefillChunk::fixed(5);
+    take_projected_rows();
+    classic(&model, &prompt, chunk, PrefillSplits::NONE);
+    let expected = take_projected_rows();
+    assert_eq!(expected, [1, 1, 1]);
+
+    let mut state = model.make_layer_state().expect("scheduler-owned state");
+    let (logits, hidden) = Qwen35MtpTargetAdapter::for_sequence(&model, seq(), Some(&mut state))
+        .with_prefill_chunk_size(chunk)
+        .prefill(&prompt, &AtomicBool::new(false))
+        .expect("the prefill is not cancelled");
+    assert_eq!(take_projected_rows(), expected);
+    assert_eq!(mlxcel_core::array_shape(&logits)[1], 1);
+    assert_eq!(mlxcel_core::array_shape(&hidden)[1], 13);
+}
+
 /// [`a_multi_piece_prefill_leaves_what_classic_prefill_leaves`] on the
-/// checkpoint `MLXCEL_TEST_QWEN35_MTP_TARGET` names, over
-/// 5,300 tokens in the serving chunks, with and without a snapshot boundary. It prints one line per
-/// comparison and, for reference, how one forward differs.
+/// checkpoint `MLXCEL_TEST_QWEN35_MTP_TARGET` names, over 5,300 tokens in the
+/// serving chunks, with and without a snapshot boundary. It prints one line
+/// per comparison and, for reference, how one forward differs.
 #[test]
 #[ignore = "needs a Qwen 3.5 family checkpoint"]
 fn real_checkpoint_multi_piece_prefill_matches_classic_prefill() {

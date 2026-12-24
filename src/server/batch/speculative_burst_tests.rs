@@ -2575,6 +2575,28 @@ fn every_mtp_dispatch_site_covers_every_capable_variant() {
     );
 }
 
+/// Issue #4377: an adapter that follows the classic plan's snapshot boundaries
+/// also follows its chunk. Without the chunk it falls back to the process
+/// default, which only shows under another `--prefill-chunk-size`.
+#[test]
+fn every_mtp_prefill_that_follows_the_boundaries_follows_the_chunk() {
+    for (src, anchor) in [
+        (SRC_SPECULATIVE_BURST, "fn run_mtp_burst("),
+        (SRC_SCHEDULER, "fn start_mtp_slice_b1("),
+    ] {
+        let mut adapters = 0;
+        for arm in mtp_fn_body(src, anchor).split("LoadedModel::") {
+            if arm.contains(".with_prefill_boundary(") {
+                adapters += 1;
+                assert!(arm.contains(".with_prefill_chunk_size("), "{anchor}: {arm}");
+            }
+        }
+        // Gemma 4 has three, Qwen 3.5 and Nemotron-H two each, and
+        // Qwen4-exp and Mellum one.
+        assert_eq!(adapters, 9, "{anchor}");
+    }
+}
+
 /// Issue #3260: the family gate admits both loaded shapes of Nemotron-H, the
 /// text model and the Omni wrapper Nemotron 3.5 Super VL loads as, and the
 /// capable gate follows the measured exactness verdict.
