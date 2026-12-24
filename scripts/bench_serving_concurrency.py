@@ -42,7 +42,9 @@ import argparse
 import asyncio
 import http.client
 import json
+import socket
 import statistics
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -64,6 +66,31 @@ _BASE_SENTENCE = (
 # Rough tokens-per-word factor for English BPE tokenizers; only used to size the
 # synthetic prompt, never for reporting.
 _TOKENS_PER_WORD = 1.3
+
+
+class _LevelSockets:
+    """Interrupt this level's blocking reads when its coroutine stops early."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sockets: list[socket.socket] | None = []
+
+    def register(self, sock: socket.socket) -> bool:
+        with self._lock:
+            if self._sockets is None:
+                return False
+            self._sockets.append(sock)
+            return True
+
+    def interrupt(self) -> None:
+        with self._lock:
+            sockets, self._sockets = self._sockets, None
+        for sock in sockets or ():
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                # A worker may already have finished and closed its socket.
+                pass
 
 
 @dataclass
@@ -158,6 +185,7 @@ def stream_request(
     system_prompt: str = "",
     temperature: float = 0.0,
     seed: int | None = None,
+    sockets: _LevelSockets | None = None,
 ) -> RequestResult:
     """Issue one streaming chat completion and time it (blocking).
 
@@ -192,6 +220,13 @@ def stream_request(
     usage_tokens: int | None = None
     try:
         conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        if sockets is not None:
+            # Register before sending. A cancelled level must not send a
+            # late request, and getresponse() may detach a closing socket.
+            conn.connect()
+            if not sockets.register(conn.sock):
+                conn.close()
+                return RequestResult(ok=False, error="concurrency level cancelled")
         conn.request("POST", "/v1/chat/completions", body=payload, headers=headers)
         resp = conn.getresponse()
         if resp.status != 200:
@@ -289,7 +324,9 @@ async def run_level(
     loop = asyncio.get_running_loop()
     # The default executor can queue part of a level on the client, making
     # the reported concurrency higher than the load the server actually sees.
-    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+    sockets = _LevelSockets()
+    pool = ThreadPoolExecutor(max_workers=concurrency)
+    try:
         tasks = [
             loop.run_in_executor(
                 pool,
@@ -305,10 +342,19 @@ async def run_level(
                 system_prompt,
                 temperature,
                 None if seed is None else seed + i,
+                sockets,
             )
             for i in range(concurrency)
         ]
         results: list[RequestResult] = await asyncio.gather(*tasks)
+    except BaseException:
+        # A context manager would synchronously join outstanding workers on
+        # the event loop, even on cancellation or the first request exception.
+        pool.shutdown(wait=False, cancel_futures=True)
+        sockets.interrupt()
+        raise
+    else:
+        pool.shutdown()
 
     ok = [r for r in results if r.ok]
     fail = [r for r in results if not r.ok]
