@@ -828,17 +828,18 @@ fn deepseek_v2_group_limited_greedy_picks_from_the_best_group() {
     check(&both[0], &rows[0], [0, 1]);
     check(&both[1], &rows[1], [2, 3]);
 
-    // A limit that keeps both groups, an absent method and DeepSeek-VL2 27B's
-    // `noaux_tc` take the plain top-k.
+    // A limit that keeps both groups and an absent method take the plain
+    // top-k. `noaux_tc` belongs to the sigmoid router.
     for (method, topk_group) in [
         ("group_limited_greedy".into(), 2),
         ("greedy".into(), 1),
         (serde_json::Value::Null, 1),
-        ("noaux_tc".into(), 1),
     ] {
         let block = load(method, topk_group).expect("MoE block loads");
         check(&picks(&block, &[1., 0.], 1)[0], &rows[0], [0, 2]);
     }
+    let err = load("noaux_tc".into(), 1).err();
+    assert!(err.is_some_and(|e| e.contains("noaux_tc") && e.contains("softmax")));
     let err = load("group_limited_greedy".into(), 0).err();
     assert!(err.is_some_and(|e| e.contains("topk_group")));
 }
@@ -939,4 +940,198 @@ fn deepseek_v2_attention_scale_applies_the_yarn_mscale_squared() {
     let mscale = 0.1 * 0.707 * 40f32.ln() + 1.0;
     let want = (args.q_head_dim() as f32).powf(-0.5) * mscale * mscale;
     assert!((attn.scale - want).abs() < 1e-6, "{} != {want}", attn.scale);
+}
+
+/// Four experts routed by the DeepSeek-VL2 27B router (issue #4303): the
+/// sigmoid of the logits plus a correction bias picks two experts, and the
+/// uncorrected scores, renormalized and then scaled by 2, weight them. The
+/// logits are 2, 1, 0, -1 for the input `[1, 0]`.
+const SIGMOID_LOGITS: [f32; 8] = [2., 0., 1., 0., 0., 0., -1., 0.];
+const SIGMOID_BIAS: [f32; 4] = [0., -0.5, 0., 0.5];
+const SIGMOID_BIAS_NAME: &str = "model.layers.0.mlp.gate.e_score_correction_bias";
+
+/// [`load_moe_block`](super::load_moe_block) on the config above with
+/// `overrides`, and with `bias` as the correction bias tensor.
+fn load_sigmoid_block(
+    overrides: serde_json::Value,
+    bias: Option<&[f32]>,
+) -> Result<super::MoEBlock, String> {
+    let prefix = "model.layers.0.mlp";
+    let mut weights = four_expert_weights(prefix, &SIGMOID_LOGITS);
+    if let Some(bias) = bias {
+        weights.insert(
+            SIGMOID_BIAS_NAME.to_string(),
+            mlxcel_core::from_slice_f32(bias, &[bias.len() as i32]),
+        );
+    }
+    super::load_moe_block(&weights, &sigmoid_args(overrides), prefix)
+}
+
+fn sigmoid_args(overrides: serde_json::Value) -> ModelArgs {
+    let mut config = serde_json::json!({
+        "n_routed_experts": 4,
+        "num_experts_per_tok": 2,
+        "scoring_func": "sigmoid",
+        "topk_method": "noaux_tc",
+        "norm_topk_prob": true,
+        "routed_scaling_factor": 2.0
+    });
+    for (key, value) in overrides.as_object().expect("an object of overrides") {
+        config[key] = value.clone();
+    }
+    serde_json::from_value(config).expect("gate args")
+}
+
+/// The picks and combine weights of the input `[1, 0]`, in expert order.
+fn sigmoid_picks(block: &super::MoEBlock) -> Vec<(i32, f32)> {
+    let x = mlxcel_core::from_slice_f32(&[1., 0.], &[1, 1, 2]);
+    let (indices, scores) = block.gate.forward(&x);
+    let indices = mlxcel_core::astype(&indices, mlxcel_core::dtype::FLOAT32);
+    let mut picks: Vec<(i32, f32)> = to_vec_f32(&indices)
+        .into_iter()
+        .map(|i| i as i32)
+        .zip(to_vec_f32(&scores))
+        .collect();
+    picks.sort_by_key(|(expert, _)| *expert);
+    picks
+}
+
+fn assert_picks(got: &[(i32, f32)], want: [(i32, f32); 2]) {
+    assert_eq!(got.len(), want.len(), "{got:?}");
+    for ((expert, weight), (want_expert, want_weight)) in got.iter().zip(want) {
+        assert_eq!(*expert, want_expert, "{got:?}");
+        assert!((weight - want_weight).abs() < 1e-5, "{got:?} != {want:?}");
+    }
+}
+
+/// `MoEGate.forward` of DeepSeek-VL2's `modeling_deepseek.py` for `sigmoid`
+/// with `noaux_tc`. The plain top-k picks 0 and 1.
+#[test]
+fn deepseek_v2_sigmoid_router_picks_by_the_corrected_scores() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let block = load_sigmoid_block(serde_json::json!({}), Some(&SIGMOID_BIAS)).expect("loads");
+    assert_picks(&sigmoid_picks(&block), [(0, 1.53217), (3, 0.46783)]);
+
+    let unnormed = serde_json::json!({ "norm_topk_prob": false });
+    let block = load_sigmoid_block(unnormed, Some(&SIGMOID_BIAS)).expect("loads");
+    assert_picks(&sigmoid_picks(&block), [(0, 1.761_594), (3, 0.537_883)]);
+}
+
+/// With one kept group of two, the groups rank by the sum of their two best
+/// corrected scores: 0.881 + 0.231 against 0.5 + 0.769. The largest single
+/// score is in the other group, and so is a pick of the ungrouped top-k.
+#[test]
+fn deepseek_v2_sigmoid_router_ranks_groups_by_their_top_two_sum() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let grouped = serde_json::json!({ "n_group": 2, "topk_group": 1 });
+    let block = load_sigmoid_block(grouped, Some(&SIGMOID_BIAS)).expect("loads");
+    assert_picks(&sigmoid_picks(&block), [(2, 1.300_489), (3, 0.699_511)]);
+
+    let keeps_both = serde_json::json!({ "n_group": 2, "topk_group": 2 });
+    let block = load_sigmoid_block(keeps_both, Some(&SIGMOID_BIAS)).expect("loads");
+    assert_picks(&sigmoid_picks(&block), [(0, 1.53217), (3, 0.46783)]);
+}
+
+/// The sigmoid gate weights in f32; the block returns the residual's dtype,
+/// as one gather over the tokens and as the per-position experts of a verify
+/// block. Every expert returns `2 * silu(1)`, so the output is that times the
+/// 2.0 the weights of a token sum to.
+#[test]
+fn deepseek_v2_sigmoid_block_keeps_a_half_precision_residual() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let prefix = "model.layers.0.mlp";
+    let on_gpu = mlxcel_core::default_device_is_gpu();
+    let want = 4.0 / (1.0 + (-1f32).exp());
+    for dtype in [mlxcel_core::dtype::BFLOAT16, mlxcel_core::dtype::FLOAT16] {
+        let mut weights = four_expert_weights(prefix, &SIGMOID_LOGITS);
+        weights.insert(
+            SIGMOID_BIAS_NAME.to_string(),
+            mlxcel_core::from_slice_f32(&SIGMOID_BIAS, &[4]),
+        );
+        let weights: WeightMap = weights
+            .iter()
+            // The CPU backend refuses half-precision expert planes.
+            .filter(|(name, _)| on_gpu || !name.contains("switch_mlp"))
+            .map(|(name, w)| (name.clone(), mlxcel_core::astype(w, dtype)))
+            .chain(
+                weights
+                    .iter()
+                    .filter(|(name, _)| !on_gpu && name.contains("switch_mlp"))
+                    .map(|(name, w)| (name.clone(), mlxcel_core::copy(w))),
+            )
+            .collect();
+        let block = super::load_moe_block(&weights, &sigmoid_args(serde_json::json!({})), prefix)
+            .expect("loads");
+        let x = mlxcel_core::from_slice_f32(&[1., 0., 1., 0., 1., 0.], &[1, 3, 2]);
+        let x = mlxcel_core::astype(&x, dtype);
+        for verify_block in [false, true] {
+            let _scope =
+                mlxcel_core::row_invariant::Scope::enter(mlxcel_core::row_invariant::Mode {
+                    kernel: false,
+                    verify_block,
+                });
+            let out = block.forward(&x);
+            assert_eq!(mlxcel_core::array_dtype(&out), dtype);
+            assert_eq!(mlxcel_core::array_shape(&out), [1, 3, 2]);
+            for value in to_vec_f32(&mlxcel_core::astype(&out, mlxcel_core::dtype::FLOAT32)) {
+                assert!((value - want).abs() < 0.04, "{value} != {want}");
+            }
+        }
+    }
+}
+
+/// A router the config and the tensors do not agree on fails the load and
+/// names the cause.
+#[test]
+fn deepseek_v2_refuses_a_router_it_would_get_wrong() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    use serde_json::json;
+    let bias = Some(&SIGMOID_BIAS[..]);
+    let softmax = json!({ "scoring_func": "softmax", "topk_method": "greedy" });
+    for (overrides, bias, needles) in [
+        (
+            json!({ "topk_method": "greedy" }),
+            bias,
+            ["sigmoid", "greedy"],
+        ),
+        (json!({ "topk_method": null }), bias, ["sigmoid", "greedy"]),
+        (
+            json!({ "scoring_func": "softmax" }),
+            bias,
+            ["softmax", "noaux_tc"],
+        ),
+        (
+            json!({ "scoring_func": null }),
+            bias,
+            ["softmax", "noaux_tc"],
+        ),
+        (json!({}), None, [SIGMOID_BIAS_NAME, "not found"]),
+        (
+            json!({}),
+            Some(&SIGMOID_BIAS[..3]),
+            [SIGMOID_BIAS_NAME, "[3]"],
+        ),
+        (softmax.clone(), bias, [SIGMOID_BIAS_NAME, "softmax"]),
+        (
+            json!({ "n_group": 2, "topk_group": 3 }),
+            bias,
+            ["topk_group 3", "n_group 2"],
+        ),
+    ] {
+        let err = load_sigmoid_block(overrides.clone(), bias)
+            .err()
+            .unwrap_or_else(|| panic!("{overrides} loads"));
+        for needle in needles {
+            assert!(err.contains(needle), "{overrides}: {err}");
+        }
+    }
+    assert!(load_sigmoid_block(softmax.clone(), None).is_ok());
+
+    // A gate with fewer rows than the config has experts, for both routers.
+    let five = [0., -0.5, 0., 0.5, 0.];
+    for (mut overrides, bias) in [(json!({}), Some(&five[..])), (softmax, None)] {
+        overrides["n_routed_experts"] = json!(5);
+        let err = load_sigmoid_block(overrides, bias).err().expect("refused");
+        assert!(err.contains("gate.weight has shape [4, 2]"), "{err}");
+    }
 }

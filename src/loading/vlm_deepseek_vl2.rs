@@ -255,4 +255,26 @@ mod tests {
             "deepseek_v2"
         );
     }
+
+    /// The router keys of the 27B model's `language_config` reach the decoder
+    /// (issue #4303); its config leaves the MLA ranks to their defaults.
+    #[test]
+    fn deepseek_vl2_27b_hands_its_sigmoid_router_to_the_decoder() {
+        let config = json!({
+            "model_type": "deepseek_vl_v2",
+            "language_config": {
+                "model_type": "deepseek_v2",
+                "n_group": 1, "topk_group": 1,
+                "n_routed_experts": 72, "num_experts_per_tok": 6,
+                "norm_topk_prob": true, "routed_scaling_factor": 2.0,
+                "scoring_func": "sigmoid", "topk_method": "noaux_tc"
+            }
+        });
+        let lc = deepseek_vl2_language_config(&config).unwrap();
+        let args: models::deepseek_v2::ModelArgs = serde_json::from_value(lc).unwrap();
+        assert_eq!(args.scoring_func.as_deref(), Some("sigmoid"));
+        assert_eq!(args.topk_method.as_deref(), Some("noaux_tc"));
+        assert!(args.norm_topk_prob);
+        assert_eq!(args.routed_scaling_factor, 2.0);
+    }
 }
