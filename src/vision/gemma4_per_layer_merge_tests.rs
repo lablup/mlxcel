@@ -26,6 +26,7 @@
 //! model given the merged embeddings and the token ids with media positions set
 //! to 0, where the forward builds the whole per-layer input itself.
 
+use mlxcel_core::cache::SequenceId;
 use mlxcel_core::generate::LanguageModel;
 use mlxcel_core::streams::DefaultDeviceGuard;
 use mlxcel_core::weights::WeightMap;
@@ -460,18 +461,39 @@ fn vl_image_prompt_projects_merged_embeddings_once() {
     );
 }
 
-/// A prompt without media that goes through the embedding path must give the
-/// logits of the plain token path.
+/// The embedding path parks the bare table rows, with media positions read as
+/// id 0, and a prompt without media then gives the logits of the token path.
 #[test]
-fn vl_text_prompt_through_embedding_path_matches_token_path() {
+fn vl_embedding_path_parks_unprojected_table_rows() {
     let _cpu = cpu_guard();
     let model = build_vl_model(false);
+    let plain = crate::models::gemma4_tests::build_per_layer_fixture_wrapper();
+    let table_rows = |ids: &[i32]| {
+        let ids = mlxcel_core::from_slice_i32(ids, &[1, ids.len() as i32]);
+        values(&plain.get_per_layer_inputs(&ids).expect("fixture table"))
+    };
+    let parked = |raw_id: u64| {
+        let seq = SequenceId::from_raw(raw_id);
+        model.bind_per_layer_inputs_to_sequence(seq);
+        values(
+            &model
+                .take_per_layer_inputs_for_sequence(seq)
+                .expect("per-layer inputs must be parked for a PLE backbone"),
+        )
+    };
+
+    let image_ids = [2, IMAGE_TOKEN, IMAGE_TOKEN, IMAGE_TOKEN, IMAGE_TOKEN, 3];
+    let input_ids = mlxcel_core::from_slice_i32(&image_ids, &[1, image_ids.len() as i32]);
+    model.get_input_embeddings(&input_ids, &[image_input(0.0)]);
+    assert_eq!(parked(500), table_rows(&[2, 0, 0, 0, 0, 3]));
+
     let ids = [2, 3, 4, 5];
     let input_ids = mlxcel_core::from_slice_i32(&ids, &[1, ids.len() as i32]);
+    model.get_input_embeddings(&input_ids, &[]);
+    assert_eq!(parked(501), table_rows(&ids));
+
     let embeds = model.get_input_embeddings(&input_ids, &[]);
     let got = assert_prefill_matches_reference(&model, &ids, &embeds.inputs_embeds);
-
-    let plain = crate::models::gemma4_tests::build_per_layer_fixture_wrapper();
     let mut caches = plain.make_caches();
     let expected = values(&plain.forward(&input_ids, &mut caches, None));
     let diff = max_abs_diff(&got, &expected);
@@ -656,7 +678,7 @@ fn vl_without_per_layer_table_sets_no_per_layer_inputs() {
     let input_ids = mlxcel_core::from_slice_i32(&ids, &[1, ids.len() as i32]);
     let images = [image_input(0.0)];
     model.get_input_embeddings(&input_ids, &images);
-    let seq = mlxcel_core::cache::SequenceId::from_raw(400);
+    let seq = SequenceId::from_raw(400);
     model.bind_per_layer_inputs_to_sequence(seq);
     assert!(model.take_per_layer_inputs_for_sequence(seq).is_none());
 }
