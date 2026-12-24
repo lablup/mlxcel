@@ -182,6 +182,7 @@ async fn the_queue_of_a_peer_is_bounded() {
     let hangs = peer(&net, "hangs", 1).await;
     let mut outbox = Outbox::new(&node);
     outbox.push("hangs", After::Nothing, frame("0", 1));
+    assert!(outbox.progress().await.is_empty());
     let size = (1 << 20) - FRAME_OVERHEAD;
     for i in 1..=4 {
         outbox.push("hangs", After::Grant(ticket(i)), frame("fits", size));

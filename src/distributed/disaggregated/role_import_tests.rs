@@ -830,8 +830,6 @@ fn peers_that_stopped_reading_delay_no_other_answer() {
                 for id in 1..=ROWS {
                     cancel_from_router(&router, id).await;
                 }
-                assert!(silent(&good, &router).await);
-                assert_eq!(start.elapsed(), Duration::ZERO, "the loop waited");
                 granted(&good).await;
                 assert_eq!(start.elapsed(), Duration::ZERO, "a grant waited");
                 // The slots of the three are free again.

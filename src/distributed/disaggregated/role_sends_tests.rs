@@ -31,8 +31,7 @@ use super::role_import_tests::{
     long_prefilled, send_kv,
 };
 use super::role_parts_tests::{
-    Prefilled, SMALL_FRAME, control_among_results, native, request, reserve_parts, run_paused,
-    split,
+    Prefilled, SMALL_FRAME, native, request, reserve_parts, run_paused, split,
 };
 use super::role_shutdown::RoleShutdown;
 use super::role_shutdown_tests::{
@@ -74,7 +73,19 @@ async fn stream_to(
     id: u64,
     router: &str,
     max_tokens: u64,
+    kv: &Prefilled,
+) {
+    stream_within(prefill, id, router, max_tokens, kv, FRAME).await;
+}
+
+/// [`stream_to`] a decode node with another frame cap.
+async fn stream_within(
+    prefill: &MockTransport,
+    id: u64,
+    router: &str,
+    max_tokens: u64,
     (kv, feedback): &Prefilled,
+    max_frame: usize,
 ) {
     let mut meta = metadata(id, max_tokens);
     router.clone_into(&mut meta.reply_to);
@@ -88,7 +99,7 @@ async fn stream_to(
         metadata: &meta,
         feedback: *feedback,
         bytes: kv.clone().into(),
-        max_frame: FRAME,
+        max_frame,
     }
     .send(prefill, "decode", &mut Default::default(), Policy::Tcp)
     .await
@@ -120,6 +131,11 @@ async fn other_rows_are_free(peer: &MockTransport, epoch: u128, kv: &Prefilled) 
         ask(peer, epoch, id, kv, true).await;
         granted(peer).await;
     }
+    // A grant without a free row would have cost this peer an earlier one.
+    let probe = Control::Probe(1).encode().unwrap();
+    peer.send("decode", probe).await.unwrap();
+    let answer = next_control(peer).await;
+    assert!(matches!(answer, Control::Capabilities(1, ..)), "{answer:?}");
 }
 
 /// Get a grant for request 2, stop reading, and send the whole KV. Returns once
@@ -272,21 +288,18 @@ fn an_import_lost_after_its_acknowledgement_is_reported_to_the_router() {
     let short = prefilled(&mut scheduler);
     let before = live_blocks(&mut scheduler);
     // Enough for the import and the stream so far, and no more.
-    let pool = scheduler.pool_for_tests();
-    let mut pool = pool.paged_pool_mut().unwrap();
-    let layers = pool.allocated_block_count();
-    pool.set_block_budget(Some(layers * (STEPS + 6)));
-    drop(pool);
+    let budget = before + STEPS + 6;
+    scheduler
+        .pool_for_tests()
+        .set_paged_block_budget(Some(budget));
     run_paused(async {
         let net = Default::default();
         let router = healthy_router(&net).await;
         let prefill = endpoint(&net, "prefill").await;
         let slow = with_buffer(&net, "slow", 1).await;
         beside(&net, &mut scheduler, native(FRAME), async {
-            let ticket = {
-                stream_to(&prefill, 1, "router", 32 * 9, &short).await;
-                import_unheard(&slow, &prefill, &kv).await
-            };
+            stream_to(&prefill, 1, "router", 32 * 9, &short).await;
+            let ticket = import_unheard(&slow, &prefill, &kv).await;
             let finished = terminal(&router, 1).await;
             assert_eq!(finished.error, None);
             next_control(&slow).await;
@@ -342,7 +355,7 @@ fn an_unheard_part_acknowledgement_does_not_pause_the_active_stream() {
         let prefill = endpoint(&net, "prefill").await;
         let half = with_buffer(&net, "half", 1).await;
         beside(&net, &mut scheduler, native(SMALL_FRAME), async {
-            stream_to(&prefill, 1, "router", ENDLESS, &short).await;
+            stream_within(&prefill, 1, "router", ENDLESS, &short, SMALL_FRAME).await;
             let ticket = reserve_parts(&half, &short).await;
             stall("half", &prefill).await;
             let mut parts = split(&short.0, ticket).into_iter();
@@ -499,9 +512,11 @@ fn a_stop_keeps_an_import_that_is_being_acknowledged() {
                     assert!(ended.error.unwrap().contains("shutting down"));
                     return start;
                 }
+                // The loop has nothing to do but to wait for the delivery.
+                tokio::time::sleep(Duration::from_secs(1)).await;
                 next_control(&slow).await;
                 assert!(matches!(
-                    control_among_results(&slow).await,
+                    next_control(&slow).await,
                     Control::Status(t, Phase::Imported) if t == ticket
                 ));
                 let ended = terminal(&router, 2).await;
