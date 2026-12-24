@@ -1016,7 +1016,9 @@ impl ServingCoordinator {
                 }
                 other => other,
             };
-            match control.and_then(|c| leases.control(&peer, c)) {
+            let answer = control.and_then(|c| leases.control(&peer, c));
+            leases.note_start(|peer| self.transport.received_from(peer));
+            match answer {
                 // The reservation waits for a decode row.
                 Ok(None) => {}
                 Ok(Some(reply)) => {
@@ -1128,6 +1130,7 @@ impl ServingCoordinator {
                 if granting.is_none() {
                     let wall = native_handoff::wall_ms().ok();
                     let answers = leases.serve_waiting(wall, now);
+                    leases.note_start(|peer| self.transport.received_from(peer));
                     let (grants, refused): (Vec<_>, Vec<_>) = answers
                         .into_iter()
                         .partition(|(_, answer)| matches!(answer, Control::Status(..)));

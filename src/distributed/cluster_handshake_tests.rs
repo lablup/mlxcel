@@ -20,6 +20,12 @@ use super::*;
 use crate::distributed::cluster_auth::ClusterSecret;
 use crate::distributed::frame_protection::FrameSuite;
 
+/// The refusal of a listener without a free slot for anybody.
+const FULL: SlotRefusal = SlotRefusal::Global {
+    what: "connections",
+    max: 512,
+};
+
 async fn pair() -> (TcpStream, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -492,7 +498,7 @@ async fn server_at_capacity_sends_capacity_verdict() {
             "127.0.0.1:1",
             FrameSuite::default(),
             FrameChannel::Transport,
-            || None,
+            || Err(FULL),
         ),
         client_handshake(&mut client, &auth, "127.0.0.1:2", FrameSuite::default()),
     );
@@ -530,7 +536,7 @@ async fn admission_is_not_consulted_before_the_client_authenticates() {
             FrameChannel::Transport,
             || {
                 admitted.store(true, std::sync::atomic::Ordering::SeqCst);
-                None
+                Err(FULL)
             },
         ),
         client_handshake(
@@ -705,7 +711,7 @@ async fn flipped_at_capacity_to_accept_verdict_is_rejected_not_accepted() {
             SERVER_IDENTITY,
             FrameSuite::default(),
             FrameChannel::Transport,
-            || None,
+            || Err(FULL),
         ),
         client_handshake(&mut client, &auth, CLIENT_IDENTITY, FrameSuite::default()),
     );
@@ -753,7 +759,7 @@ async fn server_at_capacity_sends_authenticated_capacity_verdict_record() {
             "127.0.0.1:1",
             FrameSuite::default(),
             FrameChannel::Transport,
-            || None,
+            || Err(FULL),
         )
         .await
         .map(|_| ())
@@ -768,6 +774,58 @@ async fn server_at_capacity_sends_authenticated_capacity_verdict_record() {
             .is_some(),
         "{server_err:#}"
     );
+}
+
+/// A refusal by the limit per source follows the same record with that limit. An
+/// older client reads the record it knows and stops there, and a record that was
+/// altered on the way does not hide the verdict.
+#[tokio::test]
+async fn the_limit_per_source_follows_the_capacity_verdict() {
+    let auth = ClusterAuth::new(&ClusterSecret::random());
+    let refusal = SlotRefusal::PerIp {
+        what: "connections",
+        ip: Ipv4Addr::LOCALHOST.into(),
+        max: 384,
+    };
+    let limit_offset = verdict_offset() + VERDICT_RECORD_LEN;
+    for (flip, limit) in [(0, Some(384)), (1, None)] {
+        let (mut server, mut client) = tampering_proxy_pair(limit_offset, flip).await;
+        let refuse = async {
+            let refused = server_handshake_admitting::<()>(
+                &mut server,
+                &auth,
+                SERVER_IDENTITY,
+                FrameSuite::default(),
+                FrameChannel::Transport,
+                || Err(refusal),
+            );
+            refused.await.unwrap_err()
+        };
+        let connect = client_handshake(&mut client, &auth, CLIENT_IDENTITY, FrameSuite::default());
+        let (refused, client) = tokio::join!(refuse, connect);
+        let error = client.unwrap_err();
+        let at_capacity = error.downcast_ref::<ServerAtCapacity>();
+        assert_eq!(at_capacity.unwrap().source_limit, limit, "{error:#}");
+        assert_eq!(error.to_string().contains("384"), limit.is_some());
+        assert!(refused.to_string().contains("from 127.0.0.1 (384)"));
+    }
+
+    let (mut server, mut client) = pair().await;
+    let old = async {
+        let transcript =
+            handroll_client_through_tag_c(&mut client, &auth, CLIENT_IDENTITY, false).await;
+        read_authenticated_verdict(&mut client, &auth, &transcript).await
+    };
+    let refuse = server_handshake_admitting::<()>(
+        &mut server,
+        &auth,
+        SERVER_IDENTITY,
+        FrameSuite::default(),
+        FrameChannel::Transport,
+        || Err(refusal),
+    );
+    let (_, verdict) = tokio::join!(refuse, old);
+    assert_eq!(verdict, VERDICT_AT_CAPACITY);
 }
 
 /// A hello from a version-4 build (no verdict authenticator) is refused with
