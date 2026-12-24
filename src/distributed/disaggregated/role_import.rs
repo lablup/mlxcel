@@ -36,6 +36,7 @@ use super::{
     sampling_from_serializable,
 };
 use crate::distributed::disaggregated::handoff_impl::HandoffShape;
+use crate::distributed::disaggregated::handoff_parts::discard;
 use crate::server::batch::scheduler::handoff_import::{
     HandoffImport, HandoffRequest, ParsedHandoff,
 };
@@ -77,10 +78,37 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Free what holds a payload off the role loop: unmapping gigabytes takes a
-/// while on some systems.
-fn discard(payload: impl Send + 'static) {
-    drop(tokio::task::spawn_blocking(move || drop(payload)));
+/// While a grant waits for its KV and nothing decodes, submits a small piece of
+/// GPU work twice a second. macOS drops the GPU mapping of the KV pool after
+/// about a second without any, and for a large pool the import would then spend
+/// longer on the mapping than on its writes (#4374). This way the mapping comes
+/// back during the transfer.
+#[derive(Default)]
+pub(super) struct Warm(
+    /// The next submission.
+    Option<tokio::time::Instant>,
+);
+
+const WARM_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+impl Warm {
+    /// Call `submit` if it is time to, and return when that is next. `None` when
+    /// it is not `needed` now.
+    pub fn next(&mut self, needed: bool, submit: impl FnOnce()) -> Option<tokio::time::Instant> {
+        if !needed {
+            self.0 = None;
+            return None;
+        }
+        let now = tokio::time::Instant::now();
+        match self.0 {
+            Some(next) if now < next => {}
+            _ => {
+                submit();
+                self.0 = Some(now + WARM_INTERVAL);
+            }
+        }
+        self.0
+    }
 }
 
 impl Job {

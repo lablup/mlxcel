@@ -58,6 +58,12 @@ use super::frame_protection::{
 };
 use super::transport::{MessageKind, TransportMessage};
 
+/// How long a frame may stop in its body. Its sender writes the frame in one
+/// piece, so a longer silence means that its host or the link is gone. Without
+/// the limit the reader would keep the buffer of the whole frame, and its place
+/// among the connections.
+const BODY_STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// An authenticated frame whose kind byte this build does not know. The
 /// peer sealed it, so this is not tampering but a version-skewed member
 /// (#2708); the transport closes the connection and logs it through the
@@ -207,7 +213,8 @@ impl ProtectedStream {
     }
 
     /// [`Self::read_frame`], calling `received` with the size of each piece of
-    /// the body as it arrives. Those bytes are not authenticated yet.
+    /// the body as it arrives. Those bytes are not authenticated yet. A body of
+    /// which nothing arrives for [`BODY_STALL_LIMIT`] is an error.
     pub async fn read_frame_counting(
         &mut self,
         max_frame_size: usize,
@@ -235,8 +242,12 @@ impl ProtectedStream {
         let mut body = BytesMut::zeroed(len + tag_len);
         let mut filled = 0;
         while filled < body.len() {
-            let read = self.stream.read(&mut body[filled..]).await;
-            let read = read.context("read frame payload")?;
+            let read = self.stream.read(&mut body[filled..]);
+            let read = tokio::time::timeout(BODY_STALL_LIMIT, read).await;
+            let read = read
+                .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))
+                .and_then(|read| read)
+                .context("read frame payload")?;
             if read == 0 {
                 return Err(io::Error::from(io::ErrorKind::UnexpectedEof))
                     .context("read frame payload");

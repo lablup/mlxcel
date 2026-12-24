@@ -99,7 +99,7 @@ use super::cluster_handshake::{
 use super::connection_pool::{ConnectionPool, PoolConfig};
 use super::frame_protection::{FrameChannel, FrameRejected, FrameSuite};
 use super::handshake_warn::{HandshakeWarnClass, handshake_warn_allowed, handshake_warn_class};
-use super::peer_progress::PeerProgress;
+use super::peer_progress::{PeerProgress, WaitingFrame};
 use super::pending_handshakes::PendingHandshakeLimiter;
 pub use super::pending_handshakes::{
     DEFAULT_MAX_PENDING_HANDSHAKES, DEFAULT_MAX_PENDING_HANDSHAKES_PER_IP,
@@ -108,7 +108,8 @@ use super::tcp_frame::{
     ProtectedStream, UnknownAuthenticatedKind, deserialize_message, encode_message_frame,
 };
 use super::transport::{
-    BoxedAsyncRead, MessageKind, RpcHandler, Transport, TransportBackend, TransportMessage,
+    BoxedAsyncRead, MessageKind, Received, RpcHandler, Transport, TransportBackend,
+    TransportMessage,
 };
 
 /// Default maximum number of concurrent inbound connections.
@@ -132,12 +133,13 @@ fn inbound_permits(bytes: usize) -> u32 {
     u32::try_from(bytes.div_ceil(INBOUND_BUDGET_UNIT)).unwrap_or(u32::MAX / 2)
 }
 
-/// A received message, with its share of the inbound budget until `recv` takes
-/// it.
+/// A received message, with what it holds until `recv` takes it: its share of
+/// the inbound budget, and its place in the count of waiting frames.
 struct Inbound {
     from: String,
     message: TransportMessage,
     _budget: OwnedSemaphorePermit,
+    _waiting: WaitingFrame,
 }
 
 /// TCP transport configuration.
@@ -390,7 +392,7 @@ impl Transport for TcpTransport {
         })
     }
 
-    fn received_from(&self, peer: &str) -> u64 {
+    fn received_from(&self, peer: &str) -> Received {
         self.progress.received_from(peer)
     }
 
@@ -580,6 +582,7 @@ async fn accept_loop(
             accept_result = listener.accept() => {
                 match accept_result {
                     Ok((mut stream, peer_addr)) => {
+                        enable_keepalive(&stream);
                         // Without auth, acquire the connection permit at
                         // accept. With auth, reserve a pending-handshake slot
                         // instead; the permit is taken after authentication.
@@ -716,6 +719,17 @@ async fn accept_loop(
     }
 }
 
+/// Let the kernel probe a connection that has been quiet for a minute, so that
+/// one whose host is gone ends and gives its place back.
+fn enable_keepalive(stream: &tokio::net::TcpStream) {
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(std::time::Duration::from_secs(60))
+        .with_interval(std::time::Duration::from_secs(15));
+    if let Err(error) = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive) {
+        tracing::debug!("no TCP keepalive on an accepted connection: {error}");
+    }
+}
+
 /// Handle a single inbound TCP connection, reading frames in a loop.
 ///
 /// The loop ends on the first read error. A frame that fails authentication
@@ -755,6 +769,7 @@ async fn handle_connection(
                     Ok((kind, payload)) => {
                         match kind {
                             MessageKind::TensorData | MessageKind::Control => {
+                                let waiting = connection.frame();
                                 // Closed only by the shutdown.
                                 let Ok(budget) = inbound_budget
                                     .clone()
@@ -767,7 +782,7 @@ async fn handle_connection(
                                     drop(payload);
                                     let from = peer.to_string();
                                     let _ = inbound_tx
-                                        .send(Inbound { from, message, _budget: budget })
+                                        .send(Inbound { from, message, _budget: budget, _waiting: waiting })
                                         .await;
                                 }
                             }

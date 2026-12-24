@@ -26,6 +26,14 @@ use crate::distributed::disaggregated::serving_protocol::{
 use crate::distributed::mock_transport::{MockRouter, MockTransport};
 use mlxcel_core::generate::SamplingConfig;
 
+/// `bytes` bytes arrived, and no frame waits.
+pub(super) fn bytes(bytes: u64) -> Received {
+    Received {
+        bytes,
+        waiting: false,
+    }
+}
+
 /// What one frame carries in these tests, and the payload that needs three.
 const FRAME: usize = 8;
 const TOTAL: usize = 24;
@@ -289,7 +297,7 @@ fn a_part_after_the_deadline_is_refused() {
     assert!(receive(&mut leases, &g, &g.part(8..16, 8), now + TTL).is_err());
     assert_eq!(entry(&leases, &g), (Phase::Cancelled, false));
     // The role loop rejects a refused part itself.
-    leases.sweep(now + TTL, |_| 0);
+    leases.sweep(now + TTL, |_| bytes(0));
     assert_eq!(leases.take_refused(), []);
 }
 
@@ -332,7 +340,7 @@ fn a_grant_without_new_parts_is_cancelled() {
     let g = grant(&mut leases, 1, now).unwrap();
     for start in [0, 8] {
         for _ in 0..MAX_IDLE_SWEEPS {
-            leases.sweep(now, |_| 0);
+            leases.sweep(now, |_| bytes(0));
         }
         held(receive(
             &mut leases,
@@ -342,13 +350,13 @@ fn a_grant_without_new_parts_is_cancelled() {
         ));
     }
     for _ in 0..MAX_IDLE_SWEEPS {
-        leases.sweep(now, |_| 0);
+        leases.sweep(now, |_| bytes(0));
     }
     assert_eq!(entry(&leases, &g), (Phase::Reserved, true));
     assert_eq!(leases.take_refused(), []);
-    leases.sweep(now, |_| 0);
+    leases.sweep(now, |_| bytes(0));
     assert_eq!(entry(&leases, &g), (Phase::Cancelled, false));
-    leases.sweep(now + TTL, |_| 0);
+    leases.sweep(now + TTL, |_| bytes(0));
     assert_eq!(leases.take_refused(), [("p".to_owned(), 1)]);
     let next = grant(&mut leases, 2, now).expect("the budget is free");
     complete(&mut leases, &next, now);
@@ -374,14 +382,14 @@ fn a_silent_sender_loses_every_kind_of_grant() {
         let g = grant_as(&mut leases, 1, version, now);
         // The probe and the reservation are all that ever arrived.
         for _ in 0..MAX_IDLE_SWEEPS {
-            leases.sweep(now, |_| 700);
+            leases.sweep(now, |_| bytes(700));
             assert_eq!(entry(&leases, &g).0, Phase::Reserved, "{version}");
             assert_eq!(leases.spare_rows(), 0);
         }
-        leases.sweep(now, |_| 700);
+        leases.sweep(now, |_| bytes(700));
         assert_eq!(entry(&leases, &g).0, Phase::Cancelled, "{version}");
         assert_eq!(leases.spare_rows(), 1, "{version}");
-        leases.sweep(now, |_| 700);
+        leases.sweep(now, |_| bytes(700));
         assert_eq!(leases.take_refused(), [("p".to_owned(), 1)], "{version}");
 
         let late = g.ticket.payload(g.data.clone());
@@ -402,14 +410,89 @@ fn a_slow_sender_keeps_every_kind_of_grant() {
         let g = grant_as(&mut leases, 1, version, now);
         for second in 0..3 * u64::from(MAX_IDLE_SWEEPS) {
             // One byte every ten seconds.
-            leases.sweep(now, |peer| if peer == "p" { second / 10 } else { 0 });
+            leases.sweep(now, |peer| bytes(if peer == "p" { second / 10 } else { 0 }));
         }
         assert_eq!(entry(&leases, &g).0, Phase::Reserved, "{version}");
         for second in 0..=u64::from(MAX_IDLE_SWEEPS) {
-            leases.sweep(now, |peer| if peer == "p" { 5 } else { second });
+            leases.sweep(now, |peer| bytes(if peer == "p" { 5 } else { second }));
         }
         assert_eq!(entry(&leases, &g).0, Phase::Cancelled, "{version}");
     }
+}
+
+/// A connection that closes resets the count, which is no sign of life. The
+/// count of the next one is.
+#[test]
+fn a_closed_connection_is_not_a_sign_of_life() {
+    let now = Instant::now();
+    let mut leases = node();
+    let g = grant_as(&mut leases, 1, VERSION_FRAME, now);
+    leases.sweep(now, |_| bytes(700));
+    for _ in 1..MAX_IDLE_SWEEPS {
+        leases.sweep(now, |_| bytes(0));
+    }
+    assert_eq!(entry(&leases, &g).0, Phase::Reserved);
+    leases.sweep(now, |_| bytes(0));
+    assert_eq!(entry(&leases, &g).0, Phase::Cancelled);
+
+    let g = grant_as(&mut leases, 2, VERSION_FRAME, now);
+    for _ in 0..MAX_IDLE_SWEEPS {
+        leases.sweep(now, |_| bytes(0));
+    }
+    // As many bytes as before the connection closed.
+    for _ in 0..MAX_IDLE_SWEEPS {
+        leases.sweep(now, |_| bytes(700));
+    }
+    assert_eq!(entry(&leases, &g).0, Phase::Reserved);
+}
+
+/// A role loop that is behind has not looked at the payload yet. Such a frame
+/// speaks for the latest grant of its peer only.
+#[test]
+fn a_frame_that_waits_for_the_role_loop_keeps_its_grant() {
+    let now = Instant::now();
+    let mut leases = Reservations::new(2, [3; 32], 8, 8, 1 << 20);
+    let lost = grant(&mut leases, 1, now).unwrap();
+    let next = grant(&mut leases, 2, now).unwrap();
+    for _ in 0..3 * MAX_IDLE_SWEEPS {
+        leases.sweep(now, |_| Received {
+            bytes: 700,
+            waiting: true,
+        });
+    }
+    assert_eq!(entry(&leases, &lost).0, Phase::Cancelled);
+    assert_eq!(entry(&leases, &next).0, Phase::Reserved);
+}
+
+/// The parts of a payload can be gigabytes. However a grant ends, the role loop
+/// does not free them itself, nor a payload that it refuses.
+#[test]
+fn received_kv_is_freed_off_the_role_loop() {
+    use crate::distributed::disaggregated::handoff_parts::DISCARDED;
+    let now = Instant::now();
+    let part = |leases: &mut Reservations, id: u64| {
+        let g = grant(leases, id, now).unwrap();
+        held(receive(leases, &g, &g.part(0..8, 0), now));
+        DISCARDED.set(0);
+        g
+    };
+    let mut leases = node();
+    let g = part(&mut leases, 1);
+    leases
+        .transition("p", g.ticket, Phase::Cancelled, now)
+        .unwrap();
+    assert_eq!(DISCARDED.get(), 1);
+    part(&mut leases, 2);
+    leases.expire(now + TTL);
+    assert_eq!(DISCARDED.get(), 1);
+    let g = part(&mut leases, 3);
+    let wrong = g.ticket.payload(vec![0; TOTAL + 1].into());
+    assert!(leases.begin_import("p", &g.header, wrong, now).is_err());
+    // The frame and the part before it.
+    assert_eq!(DISCARDED.get(), 2);
+    part(&mut leases, 4);
+    drop(leases);
+    assert_eq!(DISCARDED.get(), 1);
 }
 
 /// A NIXL sender has nothing to send while the decode node reads.
@@ -420,7 +503,7 @@ fn a_nixl_read_in_progress_is_not_idle() {
     let g = grant_as(&mut leases, 1, VERSION_NIXL, now);
     leases.start("p", g.ticket, String::new()).unwrap();
     for _ in 0..3 * MAX_IDLE_SWEEPS {
-        leases.sweep(now, |_| 0);
+        leases.sweep(now, |_| bytes(0));
     }
     assert_eq!(entry(&leases, &g).0, Phase::Reserved);
 }
@@ -434,7 +517,7 @@ fn a_later_grant_leaves_the_earlier_one_idle() {
     let lost = grant(&mut leases, 1, now).unwrap();
     let next = grant(&mut leases, 2, now).unwrap();
     for second in 0..=u64::from(MAX_IDLE_SWEEPS) {
-        leases.sweep(now, |_| second);
+        leases.sweep(now, |_| bytes(second));
     }
     assert_eq!(entry(&leases, &lost).0, Phase::Cancelled);
     assert_eq!(entry(&leases, &next).0, Phase::Reserved);
@@ -920,7 +1003,7 @@ fn a_running_import_keeps_its_grant_and_takes_no_repeat() -> anyhow::Result<()> 
     assert!(matches!(deliver(&mut leases)?, Arrival::Import(_)));
     assert!(matches!(deliver(&mut leases)?, Arrival::Running));
     for _ in 0..60 {
-        leases.sweep(now, |_| 0);
+        leases.sweep(now, |_| bytes(0));
     }
     assert_eq!(leases.take_refused(), []);
     leases.imported("p", grant.ticket, now)?;

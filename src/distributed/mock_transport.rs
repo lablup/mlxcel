@@ -34,7 +34,9 @@ use anyhow::{Result, bail};
 use bytes::Bytes;
 use tokio::sync::{Mutex, RwLock, mpsc};
 
-use super::transport::{BoxedAsyncRead, RpcHandler, Transport, TransportBackend, TransportMessage};
+use super::transport::{
+    BoxedAsyncRead, Received, RpcHandler, Transport, TransportBackend, TransportMessage,
+};
 
 /// Configuration for mock transport behavior.
 #[derive(Debug, Clone)]
@@ -64,8 +66,15 @@ impl Default for MockTransportConfig {
 #[derive(Clone)]
 pub struct MockRouter {
     inner: Arc<RwLock<RouterInner>>,
-    /// Bytes that arrived at each `(sender, receiver)`.
-    arrived: Arc<std::sync::Mutex<HashMap<(String, String), u64>>>,
+    /// What each `(sender, receiver)` has transferred.
+    arrived: Arc<std::sync::Mutex<HashMap<(String, String), Arrived>>>,
+}
+
+#[derive(Default)]
+struct Arrived {
+    bytes: u64,
+    /// Messages that `recv` has not returned.
+    waiting: usize,
 }
 
 struct RouterInner {
@@ -92,14 +101,13 @@ impl MockRouter {
 
     /// Simulate `bytes` bytes of an incomplete frame that arrive at `to`.
     pub fn trickle(&self, from: &str, to: &str, bytes: u64) {
-        let mut arrived = self.arrived.lock().expect("arrived bytes");
-        *arrived.entry((from.to_owned(), to.to_owned())).or_default() += bytes;
+        self.arrived(from, to, |arrived| arrived.bytes += bytes);
     }
 
-    fn arrived(&self, from: &str, to: &str) -> u64 {
-        let arrived = self.arrived.lock().expect("arrived bytes");
+    fn arrived<T>(&self, from: &str, to: &str, access: impl FnOnce(&mut Arrived) -> T) -> T {
+        let mut arrived = self.arrived.lock().expect("arrived messages");
         let key = (from.to_owned(), to.to_owned());
-        arrived.get(&key).copied().unwrap_or(0)
+        access(arrived.entry(key).or_default())
     }
 
     /// Register a node's receive channel with the router.
@@ -131,7 +139,10 @@ impl MockRouter {
             .get(to_addr)
             .ok_or_else(|| anyhow::anyhow!("peer {to_addr} not registered in mock router"))?;
 
-        self.trickle(from_addr, to_addr, msg.payload_size() as u64);
+        self.arrived(from_addr, to_addr, |arrived| {
+            arrived.bytes += msg.payload_size() as u64;
+            arrived.waiting += 1;
+        });
         sender
             .send((from_addr.to_string(), msg))
             .await
@@ -302,13 +313,19 @@ impl Transport for MockTransport {
                 .recv()
                 .await
                 .ok_or_else(|| anyhow::anyhow!("all senders dropped"))?;
+            self.router
+                .arrived(&result.0, &self.local_addr, |arrived| arrived.waiting -= 1);
             self.messages_received.fetch_add(1, Ordering::Relaxed);
             Ok(result)
         })
     }
 
-    fn received_from(&self, peer: &str) -> u64 {
-        self.router.arrived(peer, &self.local_addr)
+    fn received_from(&self, peer: &str) -> Received {
+        self.router
+            .arrived(peer, &self.local_addr, |arrived| Received {
+                bytes: arrived.bytes,
+                waiting: arrived.waiting > 0,
+            })
     }
 
     fn send_stream(

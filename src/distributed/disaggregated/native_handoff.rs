@@ -14,12 +14,14 @@
 
 //! Decode-side admission for native TCP. The coordinator supplies the peer
 //! reported by the transport, not a peer name read from a control frame.
-use super::handoff_parts::{Assembly, Outgoing, PART_BYTES, Payload, frame_payload, part_payload};
+use super::handoff_parts::{
+    Assembly, OffLoop, Outgoing, PART_BYTES, Payload, frame_payload, part_payload,
+};
 use super::nixl::{self, Policy, Profile};
 use super::serving_protocol::{DecodeMetaFrame, PrefillRequestFrame, ResultFrame, ResultPhase};
 use crate::distributed::kv_cache_serde::CacheIngestLimits;
 use crate::distributed::tcp_transport::TcpTransportConfig;
-use crate::distributed::transport::{Transport, TransportMessage};
+use crate::distributed::transport::{Received, Transport, TransportMessage};
 use anyhow::{Context, ensure};
 use bytes::Bytes;
 use mlxcel_core::sampling_row_step::AcceptedFeedback;
@@ -74,7 +76,7 @@ struct Entry {
     assembly: Option<Box<Assembly>>,
     /// Sweeps since the grant, or since anything arrived from its peer.
     idle: u32,
-    /// The peer's [`Transport::received_from`] at the last sweep.
+    /// The bytes of [`Transport::received_from`] at the last sweep.
     received: u64,
     /// Its peer got a later grant. What the peer sends now is not for this one.
     outdated: bool,
@@ -263,20 +265,28 @@ impl Reservations {
     /// The role loop's one-second housekeeping: expire grants, cancel those
     /// whose sender went silent, and count the wait for a row. `received` is
     /// [`Transport::received_from`].
-    pub fn sweep(&mut self, now: Instant, received: impl Fn(&str) -> u64) {
+    pub fn sweep(&mut self, now: Instant, received: impl Fn(&str) -> Received) {
         self.expire(now);
         let reading = self.pending.as_ref().map(|read| read.ticket);
         for e in self.entries.values_mut() {
             if e.phase != Phase::Reserved || e.importing || Some(e.ticket) == reading {
                 continue;
             }
-            let received = received(&e.peer);
-            if received != e.received && !e.outdated {
-                e.received = received;
+            let Received { bytes, waiting } = received(&e.peer);
+            // The count falls to 0 when the peer's connections close.
+            let arriving = bytes != e.received && bytes != 0;
+            e.received = bytes;
+            // A frame that waits for the role loop may be the payload.
+            if (arriving || waiting) && !e.outdated {
                 e.idle = 0;
             }
             e.idle += 1;
             if e.idle > MAX_IDLE_SWEEPS {
+                tracing::warn!(
+                    request_id = e.offer.request.id,
+                    peer = %e.peer,
+                    "native handoff given up: nothing arrived for about {MAX_IDLE_SWEEPS} s"
+                );
                 e.enter(Phase::Cancelled);
                 self.refused.push((e.peer.clone(), e.offer.attempt));
             }
@@ -497,6 +507,12 @@ impl Reservations {
             attempt: offer.attempt,
             request: offer.request,
         };
+        tracing::debug!(
+            request_id = offer.request.id,
+            peer,
+            size = offer.payload_bytes,
+            "native handoff granted"
+        );
         for e in self.entries.values_mut().filter(|e| e.peer == peer) {
             e.outdated = true;
         }
@@ -702,6 +718,12 @@ impl Reservations {
             .is_some_and(|e| e.ticket == ticket && e.phase == Phase::Reserved && now < e.until)
     }
 
+    /// Whether any grant still waits for its KV to be imported.
+    pub fn has_reserved(&self) -> bool {
+        let mut entries = self.entries.values();
+        entries.any(|e| e.phase == Phase::Reserved)
+    }
+
     /// Whether the payload of `ticket` arrived whole and is being imported.
     pub fn is_importing(&self, ticket: Ticket) -> bool {
         self.entries
@@ -781,6 +803,8 @@ impl Reservations {
             Payload::Frame(_) => anyhow::bail!("expected KV payload"),
             Payload::Parts { tag, whole } => (tag, whole.bytes.into(), true, Some(whole.digest)),
         };
+        // A payload that is refused below is freed off the role loop.
+        let _spare = OffLoop(data.clone());
         let nonce = self.parse_tag(&tag);
         let e = self
             .entries

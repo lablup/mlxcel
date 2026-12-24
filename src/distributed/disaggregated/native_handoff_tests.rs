@@ -22,6 +22,7 @@ use crate::distributed::transport::Transport;
 use mlxcel_core::generate::SamplingConfig;
 use std::sync::Arc;
 
+use super::parts_tests::bytes;
 use super::*;
 
 #[test]
@@ -1039,10 +1040,10 @@ fn waiting_for_a_row_is_bounded() {
     assert_eq!(leases.take_refused(), [("p1".to_owned(), 1)]);
     assert_eq!(leases.waiting.len(), MAX_WAITING - 1);
     for _ in 0..MAX_ROW_WAIT_SWEEPS {
-        leases.sweep(now, |_| 0);
+        leases.sweep(now, |_| bytes(0));
     }
     assert!(leases.serve_waiting(wall(), now).is_empty());
-    leases.sweep(now, |_| 0);
+    leases.sweep(now, |_| bytes(0));
     let answers = leases.serve_waiting(wall(), now);
     assert_eq!(answers.len(), MAX_WAITING - 1);
     assert!(
@@ -1117,7 +1118,7 @@ fn a_waiting_payload_that_does_not_fit_blocks_nobody() {
     assert_eq!(order, [2, 4]);
     // The two with a grant are still sending.
     for second in 1..=MAX_ROW_WAIT_SWEEPS + 1 {
-        leases.sweep(now, |_| second.into());
+        leases.sweep(now, |_| bytes(second.into()));
     }
     let ended = leases.serve_waiting(wall(), now);
     assert!(matches!(
@@ -1138,7 +1139,7 @@ fn an_unreadable_clock_only_delays_waiting_reservations() {
     assert!(leases.serve_waiting(None, now).is_empty());
     assert_eq!(leases.waiting.len(), 1);
     for _ in 0..=MAX_ROW_WAIT_SWEEPS {
-        leases.sweep(now, |_| 0);
+        leases.sweep(now, |_| bytes(0));
     }
     let ended = leases.serve_waiting(None, now);
     assert!(matches!(ended.as_slice(), [(_, Control::Reject(1))]));

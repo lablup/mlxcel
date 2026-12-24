@@ -198,8 +198,6 @@ async fn unreceived_frames_stay_inside_the_byte_budget() {
     assert_eq!(server.inbound_budget.available_permits(), all);
 }
 
-/// A connection that waits for room in the queue ends at the shutdown, though
-/// nobody makes room.
 /// The bytes of a frame count as they arrive, long before `recv` returns it, so
 /// a slow sender can be told from a dead one (#4374).
 #[tokio::test]
@@ -212,23 +210,91 @@ async fn an_incomplete_frame_shows_that_its_sender_is_alive() {
     let (kind, mut frame) = encode_message_frame(&message);
     crate::distributed::tcp_frame::finish_frame(None, kind, &mut frame).unwrap();
     let body = frame.len() - 9;
-    assert_eq!(server.received_from(&peer), 0);
+    assert_eq!(server.received_from(&peer).bytes, 0);
     slow.write_all(&frame[..9 + 400]).await.unwrap();
-    settle(async || server.received_from(&peer) == 400).await;
+    settle(async || server.received_from(&peer).bytes == 400).await;
     let quiet = std::time::Duration::from_millis(20);
     assert!(tokio::time::timeout(quiet, server.recv()).await.is_err());
+    assert!(!server.received_from(&peer).waiting);
     slow.write_all(&frame[9 + 400..]).await.unwrap();
+    settle(async || server.received_from(&peer).waiting).await;
     let (from, received) = server.recv().await.unwrap();
     assert_eq!(
         (from, received.payload_size()),
         (peer.clone(), message.payload_size())
     );
-    assert_eq!(server.received_from(&peer), body as u64);
-    assert_eq!(server.received_from("127.0.0.1:1"), 0);
+    let seen = server.received_from(&peer);
+    assert_eq!((seen.bytes, seen.waiting), (body as u64, false));
+    assert_eq!(server.received_from("127.0.0.1:1"), Default::default());
     drop(slow);
-    settle(async || server.received_from(&peer) == 0).await;
+    settle(async || server.received_from(&peer).bytes == 0).await;
 }
 
+/// Wait until `ready` without letting a paused clock run: it only moves by
+/// itself while the runtime has nothing to do.
+async fn spin(ready: impl Fn() -> bool) {
+    let start = std::time::Instant::now();
+    while !ready() {
+        assert!(start.elapsed().as_secs() < 20, "it never happened");
+        tokio::task::yield_now().await;
+    }
+}
+
+/// A sender whose host died in the middle of a frame gives its place back after
+/// a minute. One that is merely slow keeps its connection.
+#[tokio::test]
+async fn a_frame_that_stops_in_its_body_ends_its_connection() {
+    use tokio::io::AsyncWriteExt;
+    let (server, _client, address) = small_frame_pair(1000).await;
+    let message = full_frame(1, 1000);
+    let (kind, mut frame) = encode_message_frame(&message);
+    crate::distributed::tcp_frame::finish_frame(None, kind, &mut frame).unwrap();
+    let header = frame.len() - 1000;
+    let seconds = std::time::Duration::from_secs;
+
+    let mut slow = tokio::net::TcpStream::connect(&address).await.unwrap();
+    let peer = slow.local_addr().unwrap().to_string();
+    let seen = || server.received_from(&peer);
+    slow.write_all(&frame[..header + 1]).await.unwrap();
+    spin(|| seen().bytes == 1).await;
+    tokio::time::pause();
+    for sent in 1..5 {
+        tokio::time::advance(seconds(55)).await;
+        slow.write_all(&frame[header + sent..][..1]).await.unwrap();
+        spin(|| seen().bytes == sent as u64 + 1).await;
+    }
+    slow.write_all(&frame[header + 5..]).await.unwrap();
+    spin(|| seen().waiting).await;
+    let (_, received) = server.recv().await.unwrap();
+    assert_eq!(received.payload_size(), message.payload_size());
+
+    slow.write_all(&frame[..header + 500]).await.unwrap();
+    spin(|| seen().bytes == 1500).await;
+    tokio::time::advance(seconds(59)).await;
+    let start = std::time::Instant::now();
+    spin(|| start.elapsed().as_millis() > 100).await;
+    assert_eq!(seen().bytes, 1500, "closed too early");
+    tokio::time::advance(seconds(2)).await;
+    // The count starts again when the connection closes.
+    spin(|| seen().bytes == 0).await;
+}
+
+/// An idle connection has no frame that could stop, so the kernel looks after it.
+#[tokio::test]
+async fn accepted_connections_have_keepalive() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (_client, accepted) = tokio::join!(tokio::net::TcpStream::connect(address), async {
+        listener.accept().await.unwrap().0
+    });
+    let socket = socket2::SockRef::from(&accepted);
+    assert!(!socket.keepalive().unwrap());
+    super::enable_keepalive(&accepted);
+    assert!(socket.keepalive().unwrap());
+}
+
+/// A connection that waits for room in the queue ends at the shutdown, though
+/// nobody makes room.
 #[tokio::test]
 async fn shutdown_ends_a_connection_that_waits_for_the_budget() {
     const FRAME: usize = 4096;

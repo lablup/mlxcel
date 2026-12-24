@@ -1094,8 +1094,7 @@ impl ServingCoordinator {
         // Set at the stop: when the streams still active are ended.
         let mut drain_until: Option<tokio::time::Instant> = None;
         let mut leases = self.native.map(Reservations::live);
-        let mut sweep = tokio::time::interval(std::time::Duration::from_secs(1));
-        sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_sweep = tokio::time::Instant::now();
         // Grants for waiting reservations, and the refusals owed. Their peers
         // may be gone, and waiting for one would hold the active streams.
         let mut granting: Option<futures::future::LocalBoxFuture<'_, Vec<(String, Ticket)>>> = None;
@@ -1104,11 +1103,19 @@ impl ServingCoordinator {
         let shape = leases.is_some().then(|| scheduler.ensure_handoff_shape());
         let shape = shape.transpose()?;
         let mut intake_result = None;
+        let mut warm = role_import::Warm::default();
         let incoming = self.next_decode_handoff();
         tokio::pin!(incoming);
         loop {
             if let Some(leases) = &mut leases {
                 let now = std::time::Instant::now();
+                // Not a branch of the `select!` below: with turns of over a
+                // second it would be ready every time, and nothing after it
+                // would run.
+                if last_sweep.elapsed() >= SWEEP_INTERVAL {
+                    last_sweep = tokio::time::Instant::now();
+                    leases.sweep(now, |peer| self.transport.received_from(peer));
+                }
                 leases.expire(now);
                 if let Some(shape) = &shape {
                     imports.settle(scheduler, leases, shape);
@@ -1156,6 +1163,11 @@ impl ServingCoordinator {
             {
                 return result;
             }
+            let idle = streams.is_empty() && !imports.is_writing();
+            let waiting = leases.as_ref().is_some_and(Reservations::has_reserved);
+            let next_warm = warm.next(idle && waiting, || scheduler.submit_gpu_work());
+            let next_sweep = last_sweep + SWEEP_INTERVAL;
+            let wake = next_warm.map_or(next_sweep, |warm| warm.min(next_sweep));
             tokio::select! {
                 biased;
                 () = shutdown.stop.cancelled(), if drain_until.is_none() => {
@@ -1196,13 +1208,6 @@ impl ServingCoordinator {
                         }
                     });
                     continue;
-                }
-                _ = sweep.tick(), if leases.is_some() => {
-                    if let Some(r) = &mut leases {
-                        r.sweep(std::time::Instant::now(), |peer| {
-                            self.transport.received_from(peer)
-                        });
-                    }
                 }
                 () = async { answering.as_mut().expect("rejections").await }, if answering.is_some() => {
                     answering = None;
@@ -1298,6 +1303,8 @@ impl ServingCoordinator {
                     }
                 }
                 () = tokio::task::yield_now(), if !streams.is_empty() || imports.is_writing() => {}
+                // The top of the loop does what is due then.
+                () = tokio::time::sleep_until(wake), if leases.is_some() => {}
             }
 
             if let Some(leases) = &mut leases {
@@ -1339,6 +1346,9 @@ impl ServingCoordinator {
         }
     }
 }
+
+/// How often the decode role calls [`Reservations::sweep`].
+const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The rejection each `(peer, attempt)` is owed.
 fn rejections(refused: Vec<(String, u128)>) -> Vec<(String, TransportMessage)> {

@@ -57,6 +57,8 @@ thread_local! {
     /// Runs before each step of an import on this thread.
     pub(crate) static BEFORE_STEP: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Calls of [`BatchScheduler::submit_gpu_work`] that submitted something.
+    pub(crate) static GPU_SUBMISSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_STEP_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(1) };
     /// The failure of the work that the next step finds submitted.
     static SUBMITTED_WORK_FAILURE: std::cell::Cell<Option<String>> =
@@ -343,6 +345,21 @@ impl BatchScheduler {
         tracing::warn!("handoff import of sequence {id} given up: an active row needs its blocks");
         self.release_sequence_caches(id);
         true
+    }
+
+    /// Submit a small operation to the GPU without waiting for it. That is
+    /// enough for macOS to map the KV pool again, which the operation need not
+    /// read. Other backends keep it mapped.
+    pub(crate) fn submit_gpu_work(&self) {
+        if !mlxcel_core::metal_is_available() {
+            return;
+        }
+        #[cfg(test)]
+        GPU_SUBMISSIONS.set(GPU_SUBMISSIONS.get() + 1);
+        let one = mlxcel_core::from_slice_f32(&[1.0], &[1]);
+        if let Err(error) = mlxcel_core::try_async_eval(&mlxcel_core::add(&one, &one)) {
+            tracing::debug!("could not submit GPU work: {error}");
+        }
     }
 
     /// Wait for the GPU work submitted before this step of the import, such as

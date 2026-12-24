@@ -23,13 +23,18 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use super::transport::Received;
+
 #[derive(Default)]
 struct Peer {
     connections: usize,
+    /// Complete frames that `recv` has not returned.
+    waiting: usize,
     bytes: Arc<AtomicU64>,
 }
 
-/// The bytes received from every peer with an open inbound connection.
+/// What has arrived from every peer with an open inbound connection, or with a
+/// frame that waits.
 #[derive(Clone, Default)]
 pub(super) struct PeerProgress(Arc<Mutex<HashMap<String, Peer>>>);
 
@@ -50,18 +55,30 @@ impl PeerProgress {
         }
     }
 
-    /// The bytes received from `peer` on its open connections and on those that
-    /// overlapped them, or 0 without one.
-    pub fn received_from(&self, peer: &str) -> u64 {
+    pub fn received_from(&self, peer: &str) -> Received {
         let peers = self.peers();
         peers
             .get(peer)
-            .map_or(0, |peer| peer.bytes.load(Ordering::Relaxed))
+            .map_or_else(Received::default, |peer| Received {
+                bytes: peer.bytes.load(Ordering::Relaxed),
+                waiting: peer.waiting > 0,
+            })
+    }
+
+    /// Change the entry of `peer`, and forget it once nothing refers to it. The
+    /// map therefore stays as small as the number of connections and frames.
+    fn release(&self, peer: &str, change: impl FnOnce(&mut Peer)) {
+        let mut peers = self.peers();
+        if let Some(entry) = peers.get_mut(peer) {
+            change(entry);
+            if entry.connections == 0 && entry.waiting == 0 {
+                peers.remove(peer);
+            }
+        }
     }
 }
 
-/// One inbound connection of a peer. A peer without any is forgotten, so the
-/// map stays as small as the number of connections.
+/// One inbound connection of a peer.
 pub(super) struct PeerConnection {
     bytes: Arc<AtomicU64>,
     peer: String,
@@ -72,17 +89,35 @@ impl PeerConnection {
     pub fn received(&self, bytes: usize) {
         self.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
     }
+
+    /// Count a complete frame as waiting, until the result is dropped.
+    pub fn frame(&self) -> WaitingFrame {
+        if let Some(entry) = self.progress.peers().get_mut(&self.peer) {
+            entry.waiting += 1;
+        }
+        WaitingFrame {
+            peer: self.peer.clone(),
+            progress: self.progress.clone(),
+        }
+    }
+}
+
+/// A complete frame on its way to `recv`. It can outlive its connection.
+pub(super) struct WaitingFrame {
+    peer: String,
+    progress: PeerProgress,
+}
+
+impl Drop for WaitingFrame {
+    fn drop(&mut self) {
+        self.progress.release(&self.peer, |peer| peer.waiting -= 1);
+    }
 }
 
 impl Drop for PeerConnection {
     fn drop(&mut self) {
-        let mut peers = self.progress.peers();
-        if let Some(peer) = peers.get_mut(&self.peer) {
-            peer.connections -= 1;
-            if peer.connections == 0 {
-                peers.remove(&self.peer);
-            }
-        }
+        self.progress
+            .release(&self.peer, |peer| peer.connections -= 1);
     }
 }
 
@@ -91,20 +126,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_peer_is_counted_while_it_has_a_connection() {
+    fn a_peer_is_counted_while_it_has_a_connection_or_a_frame() {
         let progress = PeerProgress::default();
-        assert_eq!(progress.received_from("a"), 0);
+        let seen = |peer: &str| {
+            let Received { bytes, waiting } = progress.received_from(peer);
+            (bytes, waiting)
+        };
+        assert_eq!(seen("a"), (0, false));
         let first = progress.connect("a");
         let second = progress.connect("a");
         let other = progress.connect("b");
         first.received(3);
         second.received(4);
         other.received(10);
-        assert_eq!(progress.received_from("a"), 7);
+        assert_eq!(seen("a"), (7, false));
         drop(first);
-        assert_eq!(progress.received_from("a"), 7);
+        let frames = [second.frame(), second.frame()];
+        assert_eq!(seen("a"), (7, true));
         drop(second);
-        assert_eq!(progress.received_from("a"), 0);
+        let [one, two] = frames;
+        drop(one);
+        assert_eq!(seen("a"), (7, true));
+        drop(two);
+        assert_eq!(seen("a"), (0, false));
+        assert_eq!(seen("b"), (10, false));
         assert_eq!(progress.peers().len(), 1);
     }
 }
