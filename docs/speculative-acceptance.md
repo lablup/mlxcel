@@ -66,6 +66,15 @@ acceptance probability is `q(argmax p)`.
 A path on this rule also ignores penalties and DRY after the first token, at any
 temperature.
 
+On the MTP paths a `seed` with a truncation filter (`top_k`, `top_p`, `min_p`; the
+server's defaults count) fixes the first token, the only one such a request
+samples, so its text repeats, on the server and in `mlxcel generate --draft-model`
+(#4377). Given the same prefill logits the first token is classic decode's (the
+exactness gate can move a server with a drafter to another quantized kernel, see
+`MLXCEL_QMV_WIDE`); the rest are the target's argmax. A
+request with a seed and no filter is keyed and samples every token
+([Seeded sampling](CONTINUOUS_BATCHING.md#seeded-sampling-does-not-depend-on-the-batch)).
+
 The LFM2 DSpark drafter runs on the DFlash round loop and therefore this rule,
 with one difference in dispatch: it is greedy-only. The drafter's Markov head
 proposes a chain trained against greedy targets, and the server declines any
@@ -104,7 +113,7 @@ acceptance-optimal rule: see the next section.
 |------|--------------------|-------------------|
 | `PromptLookupDrafter` on the engine's token-only loop (`mlxcel generate --prompt-lookup`) | greedy argmax (lossless) | **sampler-match** (lossless, and acceptance-optimal here) |
 | `PromptLookupDrafter` in the server scheduler (`--draft-kind prompt-lookup`, the same `Engine::verify_round`) | greedy argmax (lossless) | **sampler-match** (lossless, and acceptance-optimal here) |
-| `FullModelDrafter` on the engine's token-only loop (`mlxcel generate --draft-model <ordinary model>`, `mlxcel-server --draft-model <ordinary model>`, #2757) | greedy argmax, no probe gate, not byte-identical to plain decode (the same class and the same streams as prompt lookup: see [Offline routing](#offline-routing); the MLA families have an opt-in exact block, see [Token-only verify blocks, per family](#token-only-verify-blocks-per-family)) | **sampler-match** (lossless): the drafter proposes its own argmax, the target's draw decides |
+| `FullModelDrafter` on the engine's token-only loop (`mlxcel generate --draft-model <ordinary model>`, `mlxcel-server --draft-model <ordinary model>`, #2757) | greedy argmax, no probe gate, not byte-identical to plain decode (the same class and the same streams as prompt lookup: see [Offline routing](#offline-routing); the MLA families, and 4-bit dense decoders on CUDA, have an opt-in exact block, see [Token-only verify blocks, per family](#token-only-verify-blocks-per-family)) | **sampler-match** (lossless): the drafter proposes its own argmax, the target's draw decides |
 | Gemma 4 MTP round loop | argmax (lossless here) | argmax-against-argmax (**biased**) |
 | DFlash round loop (Qwen 3.5 DFlash drafter) | argmax (lossless here) | argmax-against-argmax (**biased**) |
 | DFlash round loop (LFM2 DSpark drafter) | argmax (lossless here, probe-gated) | declines to classic decode |
@@ -173,7 +182,9 @@ Gemma 4 assistant loader; `glm4_moe_lite` points at `mlxcel split-mtp`.
 Greedy exactness is the token-only loop's, which does not reach the bar the MTP
 and DFlash paths reach through their block-versus-chain probe: at temperature 0
 the stream is the target's own argmax at every position, but it is not guaranteed
-byte-identical to plain decode, and nothing gates on the difference. On the
+byte-identical to plain decode, and nothing gates on the difference. On CUDA,
+`MLXCEL_SDPA_DETERMINISTIC=1` makes the block byte-identical on the 4-bit dense
+decoders surveyed in #4324 (see the table below). On the
 M1 Ultra record for #2757, 32 of 36 real-pair runs matched plain decode. The other
 four come from the target alone: `--prompt-lookup`, which has no draft model and
 no draft caches, emits the same divergent streams on the same prompts, and a
@@ -197,8 +208,11 @@ Issue #3418 traced where a token-only verify block parts from single-token decod
 | Kimi Linear, Kimi K3, LongCat (both variants) | Not reached: the token-only round refuses these models (model-owned recurrent or n-gram state that a cache trim cannot roll back), so no verify block forms | Out of scope (#3421). Kimi Linear's KDA layers never see a token-only block, so their block-versus-chain behavior is not measured |
 | Arcee, K2 Horizon (Llama-class, bf16) | Layer 0 output (layer 1 in one Arcee cell): gemv against gemm in the shared dense projections, the compiled MLP and the block SDPA | The same switch (#3421): `Llama3Model` and `ArceeModel` enter the scope, the projections take the row-invariant kernel, the fused rope and MLP launchers give way to the composed graph inside it, and a verify block attends one row at a time. Equal on the wide kernel in all 9 cells |
 | OLMoE (4-bit) | Layer 0 output, on both quantized kernels: the fused single-token MoE kernel against the block's `gather_qmm`, and the block SDPA | The same switch (#3421): a verify block routes and runs the experts one position at a time and attends one row at a time. Equal with `MLXCEL_QMV_WIDE=0` in all 9 cells |
+| 4-bit dense ERNIE 4.5, Qwen3, Qwen3-VL, Llama 3.2, SmolLM3, Phi-3.5, Gemma 2, MiniCPM3, Ministral 3, **on CUDA** | From 4 rows layer 0 attention: `sdpa_vector` takes fewer than 4 query rows. From 8 rows the layer 0 projections: `qmv` gives way to `qmm_sm80`. Gemma 2 and MiniCPM3 build their own causal mask and differ from 2 rows | `MLXCEL_SDPA_DETERMINISTIC=1` makes the block byte-identical (#4324): `Engine::verify` splits quantized projections into chunks of at most 7 rows and causal attention inside the window into single rows, in the shared layers. Equal at widths 2, 3, 4, 7, 8, 9 and 16. Off by default, where near-tie tokens can flip. Unquantized products and MoE layers are not covered. A Phi-3.5 block that crosses its LongRoPE threshold (position 4096) is equal too, at widths 8 and 16 (#4371) |
 
-With the switch on and the narrow kernel, `--prompt-lookup` text equalled plain decode on six of six checkpoint and prompt pairs on an M3 Ultra (gigachat3 8-bit, Kimi-VL, moonlight; a copy prompt and a 2.5K-token prompt each); with it off, two of the six diverged. On the bf16 checkpoint both settings matched plain decode on both prompts.
+The CUDA row comes from [verify-block-rows-gb10-2026-12-24.md](benchmark_results/verify-block-rows-gb10-2026-12-24.md). With the switch on, `ernie-4.5-0.3b-4bit` drafting for itself gives the plain greedy text on both prompts of #4324.
+
+With `MLXCEL_MLA_ROW_INVARIANT=1` and the narrow kernel, `--prompt-lookup` text equalled plain decode on six of six checkpoint and prompt pairs on an M3 Ultra (gigachat3 8-bit, Kimi-VL, moonlight; a copy prompt and a 2.5K-token prompt each); with it off, two of the six diverged. On the bf16 checkpoint both settings matched plain decode on both prompts.
 
 On the #3421 families (issue #3425) exact lookup stays faster than plain decode on a copy-heavy reply (OLMoE 1.15x, DeepSeek V2 1.46x, K2 Horizon 1.09x, Arcee 3.23x), though the switch takes 34% of OLMoE's lookup throughput there. On prose, where acceptance is under 0.1, prompt lookup is slower than plain decode on **DeepSeek V2** (`deepseek-v2-lite-chat-4bit-mlx`, 146.3 against 173.2 tok/s with the switch on) and **OLMoE** (`olmoe-1b-7b-0125-4bit`, 353.8 against 414.4), with the switch on or off; on Arcee and K2 Horizon it is within 3% of plain decode. Section 4 of the follow-up page has the table.
 
@@ -247,8 +261,8 @@ Classic steps inside a burst (issue #4260). A burst whose drafter does not pay r
 
 - Greedy requests, and requests with a `seed`, run those steps on the same kernel as the verify rows. Their text is the one in the table above, wherever the burst switches. With the default value such a step costs 33.2 ms against 28.0 ms for a decode step without a drafter, so a greedy burst that stops drafting runs at the speed of an `always` server's classic decode, not of a drafter-less one (0.86x default classic when nearly every round is a classic step; no prompt in the record above came to that).
 - Requests with `temperature > 0` and no `seed` have no text to reproduce (every token is a fresh draw from the target, see [sampler-match](#sampler-match-the-default-at-temperature--0)), so a B = 1 burst takes MLX's one-row `qmv` there, at the cost of plain classic decode. `always` keeps them on the row-invariant product.
-- A seeded request at B = 1 takes the draws classic decode takes, so its text is the one in the table above, with or without a truncation filter.
-- Requests that share a window (up to `--parallel` rows, prompt lengths and `max_tokens` may differ) print the text of their own B = 1 burst. The exception is a seeded request with a truncation filter (`top_k`, `top_p`, `min_p`; the server's defaults count): classic batches share one key sequence for such rows, so there is no text to match. In a window each of its draws after the first is keyed by the seed and the token's position, so the text does not depend on the other rows or on when the window drafts, but it is not the B = 1 text. The rows share one weight product per step, which is exact at every row count and width the startup gate passed; the loop uses no other.
+- A seeded request at B = 1 takes the draws classic decode takes, so its text is the one in the table above, with or without a truncation filter. This holds for the server's burst (#4306) and for `mlxcel generate --draft-model` with a DFlash2 drafter (#4356), on Raon-1 mini as well as on Glimmer, and at any `--draft-block-size`. Before #4356 the offline command did not start the generator from the seed, so a filtered request printed a different text on each run; the filter can come from the checkpoint's `generation_config.json` without a flag.
+- Requests that share a window (up to `--parallel` rows, prompt lengths and `max_tokens` may differ) print the text of their own B = 1 burst. The exception is a seeded request with a truncation filter (`top_k`, `top_p`, `min_p`; the server's defaults count): classic batches share one key sequence for such rows, so there is no text to match. In a window each of its draws after the first is keyed by the seed and the token's position, so the text does not depend on the other rows or on when the window drafts, but it is not the B = 1 text. The rows share one weight product per step, which is exact at every row count and width the startup gate passed; the loop uses no other. In the Qwen 3.5 window of equal-length prompts such a request also takes the first token of its own B = 1 burst (#4356), and its later tokens are the target's argmax whatever the seed is.
 
 Notes:
 

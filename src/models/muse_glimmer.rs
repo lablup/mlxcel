@@ -57,7 +57,9 @@ pub use speculative::{VerifyOutput, speculative_buffer_size};
 #[path = "muse_glimmer_prefill.rs"]
 mod prefill;
 #[cfg(test)]
-pub(crate) use prefill::{cancel_during_prefill_forward, take_prefill_forwards};
+pub(crate) use super::prefill_test_support::{
+    cancel_during_prefill_forward, take_prefill_forwards,
+};
 
 /// Window (B > 1) DFlash target hooks (issue #4260): one forward over rows
 /// with separate caches, and its per-row exactness probe. A child module for

@@ -57,8 +57,9 @@ fn batched_adapter_marks_only_verify_forwards_as_mtp_verify() {
         let adapter = Gemma4MtpBatchedTargetAdapter::new(&wrapper, 2);
         let _ = mtp_verify_log::take();
         let (bonuses, _) = adapter
-            .prefill_and_seed_batched(&[vec![2, 3, 4], vec![5, 6, 7]], &sampler)
-            .expect("prefill");
+            .prefill_and_seed_batched(&[vec![2, 3, 4], vec![5, 6, 7]], &sampler, &[])
+            .expect("prefill")
+            .expect("no row is cancelled");
         let prefill = mtp_verify_log::take();
         assert!(!prefill.is_empty(), "prefill ran a sink-aware forward");
         assert!(
@@ -96,7 +97,14 @@ fn batched_seed_uses_each_unpadded_prompt_for_presence_penalty() {
                 let wrapper = build_synthetic_wrapper_with_layer("sliding_attention");
                 let single = Gemma4MtpTargetAdapter::fallback(&wrapper);
                 single
-                    .prefill_and_seed(prompt, &sampler, prompt, &logprobs)
+                    .prefill_and_seed(
+                        prompt,
+                        &sampler,
+                        prompt,
+                        &logprobs,
+                        &std::sync::atomic::AtomicBool::new(false),
+                    )
+                    .expect("the prefill is not cancelled")
                     .0
             })
             .collect();
@@ -108,8 +116,9 @@ fn batched_seed_uses_each_unpadded_prompt_for_presence_penalty() {
             }
             let batched = Gemma4MtpBatchedTargetAdapter::new(&wrapper, prompts.len());
             let (seeds, _) = batched
-                .prefill_and_seed_batched(&prompts, &sampler)
-                .unwrap();
+                .prefill_and_seed_batched(&prompts, &sampler, &[])
+                .unwrap()
+                .expect("no row is cancelled");
             assert_eq!(seeds, expected, "row_wise={row_wise}, prompts={prompts:?}");
         }
     }
@@ -185,14 +194,23 @@ fn per_row_batched_verify_matches_b1_linear_verify() {
                 .collect();
             let batched = Gemma4MtpBatchedTargetAdapter::new(&batched_wrapper, prompts.len());
             let (bonuses, _) = batched
-                .prefill_and_seed_batched(&prompts, &sampler)
-                .expect("per-row prefill");
+                .prefill_and_seed_batched(&prompts, &sampler, &[])
+                .expect("per-row prefill")
+                .expect("no row is cancelled");
             let singles: Vec<_> = single_wrappers
                 .iter()
                 .map(Gemma4MtpTargetAdapter::fallback)
                 .collect();
             for (row, (single, prompt)) in singles.iter().zip(&prompts).enumerate() {
-                let (bonus, _, _) = single.prefill_and_seed(prompt, &sampler, &[], &logprobs);
+                let (bonus, _, _) = single
+                    .prefill_and_seed(
+                        prompt,
+                        &sampler,
+                        &[],
+                        &logprobs,
+                        &std::sync::atomic::AtomicBool::new(false),
+                    )
+                    .expect("the prefill is not cancelled");
                 assert_eq!(bonuses[row], bonus, "[{layer_type}] row {row}: first bonus");
             }
             let mut lockstep = Lockstep {

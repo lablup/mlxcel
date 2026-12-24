@@ -457,7 +457,11 @@ impl MtpSliceJob {
 /// `model_eos_token_ids` seeds the stream layer's merged EOS set, and
 /// `context` is the scheduler's context bound (#1472), all exactly as on the
 /// run-to-completion path.
-#[allow(clippy::too_many_arguments)]
+///
+/// `Err` hands back the request and the drafter when the client left during
+/// the prefill (issue #4377): nothing was streamed, the drafter was not used,
+/// and the sequence holds part of the prompt.
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
 pub(crate) fn begin_slice_session<T: MtpTarget>(
     target: T,
     drafter: Box<dyn Drafter>,
@@ -469,20 +473,23 @@ pub(crate) fn begin_slice_session<T: MtpTarget>(
     prefill_start_offset: usize,
     token_history: &[i32],
     context: ContextBound,
-) -> MtpSliceJob {
+) -> Result<MtpSliceJob, (SequenceInfo, Box<dyn Drafter>)> {
     let slice_start = Instant::now();
     let max_tokens = seq.max_tokens.max(1);
     let prompt = seq.prompt_tokens.clone();
 
     let mut generator = MtpGenerator::new(target, drafter, block_size)
         .with_profile_probe_rounds(profile_probe_rounds);
-    let (session, first) = generator.begin_session(
+    let Some((session, first)) = generator.begin_session(
         &prompt,
         max_tokens,
         &seq.sampling,
         token_history,
+        &seq.cancelled,
         &seq.logprobs_config,
-    );
+    ) else {
+        return Err((seq, generator.into_drafter()));
+    };
 
     // Stream the first bonus immediately: per-slice streaming starts at
     // slice 0, unlike the legacy burst which lumps every token at finalize.
@@ -509,7 +516,7 @@ pub(crate) fn begin_slice_session<T: MtpTarget>(
     };
     settle_slice(&mut job, generator, first.finished || stream_done);
     job.record_slice(slice_start.elapsed());
-    job
+    Ok(job)
 }
 
 /// Run exactly ONE speculative round of an in-flight job.

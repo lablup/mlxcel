@@ -40,20 +40,20 @@ use crate::server::batch::scheduler::{
 };
 
 /// A budget no test decodes to the end: the model never emits a stop token.
-const ENDLESS: u64 = 1_000_000;
+pub(super) const ENDLESS: u64 = 1_000_000;
 /// Longer than any test runs, so a loop that waits for it fails the watchdog.
-const LONG_DRAIN: Duration = Duration::from_secs(300);
+pub(super) const LONG_DRAIN: Duration = Duration::from_secs(300);
 const WATCHDOG: Duration = Duration::from_secs(60);
 
-async fn endpoint(router: &MockRouter, name: &str) -> MockTransport {
+pub(super) async fn endpoint(router: &MockRouter, name: &str) -> MockTransport {
     MockTransport::new(name.to_owned(), router.clone(), Default::default()).await
 }
 
-async fn node(router: &MockRouter, mode: ServingMode, name: &str) -> ServingCoordinator {
+pub(super) async fn node(router: &MockRouter, mode: ServingMode, name: &str) -> ServingCoordinator {
     ServingCoordinator::new(mode, Box::new(endpoint(router, name).await), "decode")
 }
 
-fn metadata(request_id: u64, max_tokens: u64) -> DecodeMetaFrame {
+pub(super) fn metadata(request_id: u64, max_tokens: u64) -> DecodeMetaFrame {
     DecodeMetaFrame {
         request_id,
         max_tokens,
@@ -63,7 +63,7 @@ fn metadata(request_id: u64, max_tokens: u64) -> DecodeMetaFrame {
 }
 
 /// The KV a prefill node would hand off for a short prompt.
-fn prefilled(scheduler: &mut BatchScheduler) -> (Vec<u8>, Option<AcceptedFeedback>) {
+pub(super) fn prefilled(scheduler: &mut BatchScheduler) -> (Vec<u8>, Option<AcceptedFeedback>) {
     let (tx, _rx) = std::sync::mpsc::channel();
     scheduler
         .prefill_text_request_for_handoff(
@@ -80,16 +80,19 @@ fn prefilled(scheduler: &mut BatchScheduler) -> (Vec<u8>, Option<AcceptedFeedbac
         .expect("the model never stops at its first token")
 }
 
-/// A valid reservation for a payload that never follows.
-fn reserve(
+/// A valid reservation for `kv`, which a [`prefilled`] prompt made, in the
+/// transfer mode `version`.
+pub(super) fn reserve(
     request: native_handoff::Request,
     attempt: u128,
     receiver_epoch: u128,
     model_layout: [u8; 32],
+    version: u16,
+    (kv, feedback): (&[u8], Option<AcceptedFeedback>),
 ) -> Control {
     let metadata = serde_json::to_string(&native_handoff::Header {
         meta: metadata(request.id, 8),
-        feedback: None,
+        feedback,
     })
     .expect("encode the metadata");
     let now = std::time::SystemTime::now()
@@ -99,19 +102,20 @@ fn reserve(
         request,
         attempt,
         receiver_epoch,
-        version: 1,
+        version,
         profile: None,
         model_layout,
         prompt_tokens: 4,
-        payload_bytes: 64,
-        payload_digest: [0; 32],
+        payload_bytes: kv.len() as u64,
+        payload_digest: *blake3::hash(kv).as_bytes(),
         metadata_digest: *blake3::hash(metadata.as_bytes()).as_bytes(),
         expires_ms: now.as_millis() as u64 + 50_000,
+        explain: true,
     };
     Control::Reserve(offer, metadata)
 }
 
-fn prefill_request(request_id: u64, prompt_tokens: Vec<i32>) -> TransportMessage {
+pub(super) fn prefill_request(request_id: u64, prompt_tokens: Vec<i32>) -> TransportMessage {
     PrefillRequestFrame {
         request_id,
         prompt_tokens,
@@ -124,14 +128,14 @@ fn prefill_request(request_id: u64, prompt_tokens: Vec<i32>) -> TransportMessage
     .unwrap()
 }
 
-async fn next_result(router: &MockTransport) -> ResultFrame {
+pub(super) async fn next_result(router: &MockTransport) -> ResultFrame {
     let (_, message) = router.recv().await.expect("a result frame");
     let (_, payload) = control_parts(message).expect("results are control frames");
     ResultFrame::decode(&payload).expect("decode the result")
 }
 
 /// Read results until `request_id` ends, and return its terminal frame.
-async fn terminal(router: &MockTransport, request_id: u64) -> ResultFrame {
+pub(super) async fn terminal(router: &MockTransport, request_id: u64) -> ResultFrame {
     loop {
         let result = next_result(router).await;
         if result.done && result.request_id == request_id {
@@ -140,11 +144,11 @@ async fn terminal(router: &MockTransport, request_id: u64) -> ResultFrame {
     }
 }
 
-async fn next_control(peer: &MockTransport) -> Control {
+pub(super) async fn next_control(peer: &MockTransport) -> Control {
     Control::decode(peer.recv().await.expect("a control frame").1).expect("a handoff control")
 }
 
-fn run<T>(test: impl Future<Output = T>) -> T {
+pub(super) fn run<T>(test: impl Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -267,6 +271,7 @@ fn a_stopping_native_decode_node_rejects_grants_and_still_hears_cancellations() 
         decode.native = Some(native_handoff::Endpoint {
             layout,
             max_frame: 64 << 20,
+            ceiling: 16 << 30,
             policy: Policy::Tcp,
         });
         let shutdown = RoleShutdown {
@@ -288,6 +293,7 @@ fn a_stopping_native_decode_node_rejects_grants_and_still_hears_cancellations() 
                 metadata: &meta,
                 feedback,
                 bytes: kv.clone().into(),
+                max_frame: 64 << 20,
             }
             .send(
                 &prefill,
@@ -310,7 +316,9 @@ fn a_stopping_native_decode_node_rejects_grants_and_still_hears_cancellations() 
             waiting
                 .send(
                     "decode",
-                    reserve(request(2), 21, epoch, layout).encode().unwrap(),
+                    reserve(request(2), 21, epoch, layout, 1, (&[0; 64], None))
+                        .encode()
+                        .unwrap(),
                 )
                 .await
                 .unwrap();
@@ -590,6 +598,7 @@ fn a_stopping_networked_decode_node_answers_only_the_sender() {
         decode.native = Some(native_handoff::Endpoint {
             layout,
             max_frame: 64 << 20,
+            ceiling: 16 << 30,
             policy: Policy::Tcp,
         });
         let shutdown = RoleShutdown {
@@ -610,6 +619,7 @@ fn a_stopping_networked_decode_node_answers_only_the_sender() {
                 metadata: &meta,
                 feedback,
                 bytes: kv.clone().into(),
+                max_frame: 64 << 20,
             }
             .send(
                 &prefill,
@@ -719,4 +729,18 @@ fn a_role_loop_leaves_a_pending_lookup_behind() {
         "{:?}",
         started.elapsed()
     );
+}
+
+/// The transport's tasks advance while the loop's thread is busy with a decode
+/// step or a prompt, so a KV payload keeps arriving beside active streams.
+#[test]
+fn a_busy_role_loop_does_not_hold_the_transport() {
+    super::block_on_role_loop(async {
+        let (ran, seen) = std::sync::mpsc::channel();
+        tokio::spawn(async move { ran.send(()) });
+        // Blocks the loop's thread, which never yields to the runtime.
+        seen.recv_timeout(Duration::from_secs(20))?;
+        Ok(())
+    })
+    .expect("the spawned task ran");
 }

@@ -403,7 +403,7 @@ impl GemmaMLP {
             &self.up_proj,
             &self.down_proj,
         ) {
-            return unsafe {
+            return mlxcel_core::row_invariant::quantized_rows(x, |x| unsafe {
                 mlxcel_core::compiled_gelu_approx_mlp_forward(
                     x,
                     &gate_qw.weight,
@@ -419,7 +419,7 @@ impl GemmaMLP {
                     gate_qw.bits,
                     &gate_qw.mode,
                 )
-            };
+            });
         }
 
         // Non-quantized path: fused compiled FP MLP

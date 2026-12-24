@@ -18,6 +18,8 @@
 //! (steered and unsteered), and a rollback after a partial accept leaves
 //! the caches a fresh decode of the accepted tokens would have.
 
+use std::sync::atomic::AtomicBool;
+
 use super::super::steering_tests::steered_model;
 use super::super::tests::{HIDDEN, ids, tiny_model, values};
 use super::super::{Raon1MiniLayerCache, StepMasks};
@@ -349,13 +351,16 @@ fn a_planned_burst_prefill_equals_the_classic_split_prefill() {
         if let Some(rows) = window {
             model.limit_prefill_capture(&mut caches, rows);
         }
-        let out = model.prefill_speculative_planned(
-            &ids(&[PROMPT]),
-            &mut caches,
-            &taps,
-            0,
-            PrefillSplits::from_points(&[boundary]),
-        );
+        let out = model
+            .prefill_speculative_planned(
+                &ids(&[PROMPT]),
+                &mut caches,
+                &taps,
+                0,
+                PrefillSplits::from_points(&[boundary]),
+                &AtomicBool::new(false),
+            )
+            .expect("not cancelled");
         let state: Vec<_> = caches.into_iter().map(|c| c.layer).collect();
         (out, state)
     };
@@ -384,14 +389,51 @@ fn a_planned_burst_prefill_equals_the_classic_split_prefill() {
 
     // Without a boundary the plan is one pass, the existing prefill.
     let mut one_pass = model.make_speculative_caches(None);
-    let single = model.prefill_speculative_planned(
-        &ids(&[PROMPT]),
-        &mut one_pass,
-        &taps,
-        0,
-        PrefillSplits::NONE,
-    );
+    let single = model
+        .prefill_speculative_planned(
+            &ids(&[PROMPT]),
+            &mut one_pass,
+            &taps,
+            0,
+            PrefillSplits::NONE,
+            &AtomicBool::new(false),
+        )
+        .expect("not cancelled");
     let mut reference = model.make_speculative_caches(None);
     let direct = model.prefill_forward_with_capture_layers(&ids(&[PROMPT]), &mut reference, &taps);
     assert_eq!(bytes(&single.logits), bytes(&direct.logits));
+}
+
+/// A cancelled request's prefill forwards no further piece (issue #4354), for
+/// a prompt of several pieces and for one of a single piece, and leaves every
+/// cache the capture window it was given.
+#[test]
+fn a_cancelled_prefill_stops_at_the_next_piece_and_keeps_the_capture_window() {
+    use crate::models::prefill_test_support::{
+        assert_prefill_stops_between_pieces, take_prefill_forwards,
+    };
+    use mlxcel_core::prefill_plan::PrefillSplits;
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let model = tiny_model();
+    let run = |prompt: &[i32], window: Option<usize>, cancel: &AtomicBool| {
+        let mut caches = model.make_speculative_caches(None);
+        if let Some(rows) = window {
+            model.limit_prefill_capture(&mut caches, rows);
+        }
+        let out = model.prefill_speculative_planned(
+            &ids(&[prompt]),
+            &mut caches,
+            &[0, 2],
+            0,
+            PrefillSplits::from_points(&[2, 5]),
+            cancel,
+        );
+        assert!(caches.iter().all(|cache| cache.capture_tail == window));
+        out.is_some()
+    };
+    for window in [None, Some(4)] {
+        assert_prefill_stops_between_pieces(&[2, 3, 2], |cancel| run(PROMPT, window, cancel));
+        assert!(!run(&PROMPT[..2], window, &AtomicBool::new(true)));
+        assert!(take_prefill_forwards().is_empty(), "one piece");
+    }
 }

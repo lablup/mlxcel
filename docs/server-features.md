@@ -627,9 +627,21 @@ A streaming request with `X-Conversation-Id` is retained for resumable delivery.
 `DELETE /v1/stream?conv_id=...` cancels and removes it. Without that header, and
 for non-streaming requests, a client disconnect cancels the generation; a
 [background response](responses-api.md#background-mode) keeps running. A
-speculative burst stops within one round (a Muse Glimmer burst that is still
-prefilling, before its next prefill piece), and requests that share its window keep
-their output.
+speculative burst that is decoding stops within one round, and requests that share its
+window keep their output. An MTP burst that is still prefilling stops before its next
+prefill piece on Gemma 4 31B, on Gemma 4 12B with CUDA or Metal, on Gemma 4 26B A4B with
+Metal, and on Mellum, Nemotron-H, the Qwen 3.5 family, Qwen3.8-Flash-Next and
+Qwen4-35B-A3B. The other Gemma 4 targets, Inkling and GLM-4.7-Flash prefill in one
+forward, which runs to its end once it has started. In a batched Gemma 4 MTP window that
+prefills row by row, a disconnected request stops only its own prefill; the other
+batched windows prefill in one forward, which is skipped only when every request in it
+is gone. A DFlash burst that
+is still prefilling stops before its next prefill piece on Muse Glimmer, Qwen3, Llama,
+Raon-1 mini, Qwen4 and Inkling 2; the other DFlash targets prefill in one forward,
+which runs to its end. Raon-1 mini does not follow `--prefill-chunk-size`: its pieces
+end only at prompt-cache snapshot points, so by default most or all of a prompt is one
+piece. `--checkpoint-min-step N` adds a point every `N` tokens, at most 16 points in
+all and the ones nearest the end of the prompt.
 
 `--sleep-idle-seconds N` frees the model worker and prompt cache after the idle
 window. Health and inspection routes remain available while sleeping; the next

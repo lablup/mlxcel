@@ -117,6 +117,10 @@ pub struct RopeScalingSpec {
     /// them; absent reads as upstream's default `true`. Read from a JSON bool
     /// only, so a string `"false"` is absent rather than a silent `false`.
     pub truncate: Option<bool>,
+    /// The strength of the Llama 4 per-position query scale, which a
+    /// `ministral3` block declares beside its YaRN keys (#4358). It does not
+    /// touch the rotation; see [`Llama4QueryScale`].
+    pub llama_4_scaling_beta: Option<f32>,
 }
 
 impl RopeScalingSpec {
@@ -145,6 +149,7 @@ impl RopeScalingSpec {
             mscale_all_dim: f32_at("mscale_all_dim"),
             attention_factor: f32_at("attention_factor"),
             truncate: lookup("truncate").and_then(|v| v.as_bool()),
+            llama_4_scaling_beta: f32_at("llama_4_scaling_beta"),
         }
     }
 
@@ -161,6 +166,80 @@ impl<'de> Deserialize<'de> for RopeScalingSpec {
     {
         let block = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
         Ok(Self::from_lookup(|key| block.get(key)))
+    }
+}
+
+/// The Llama 4 query scale (#4358): queries at position `p` are multiplied by
+/// `1 + beta * ln(1 + floor(p / original_context))`.
+///
+/// The formula is [`crate::models::ministral3::get_llama4_attn_scale`], shared
+/// with the text-only Ministral 3 model so the two routes cannot drift apart.
+///
+/// Used by: Llama 3 `Attention` (the backbone of the Mistral 3 VLM)
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Llama4QueryScale {
+    beta: f32,
+    original_context: usize,
+}
+
+impl Llama4QueryScale {
+    /// The scale a rope block asks for, `None` when it declares no beta or a
+    /// beta of 0 (Mistral Medium 3.5), which scales nothing.
+    ///
+    /// # Errors
+    ///
+    /// When the beta is not finite, or is not 0 and the block has no
+    /// `original_max_position_embeddings` of at least 1.
+    pub fn resolve(spec: Option<&RopeScalingSpec>) -> Result<Option<Self>, String> {
+        let Some((spec, beta)) =
+            spec.and_then(|spec| spec.llama_4_scaling_beta.map(|beta| (spec, beta)))
+        else {
+            return Ok(None);
+        };
+        if beta == 0.0 {
+            return Ok(None);
+        }
+        let original = spec.original_max_position_embeddings;
+        match original {
+            Some(original) if beta.is_finite() && original.is_finite() && original >= 1.0 => {
+                Ok(Some(Self {
+                    beta,
+                    original_context: original as usize,
+                }))
+            }
+            _ => Err(format!(
+                "llama_4_scaling_beta {beta} needs a finite beta and an \
+                 original_max_position_embeddings of at least 1, got {original:?}"
+            )),
+        }
+    }
+
+    /// Scale queries `[B, heads, L, head_dim]`, where row `i` starts at
+    /// `offsets[i]`; a single offset serves every row.
+    ///
+    /// Returns `None` when every factor is 1, which is every position below the
+    /// original context, so a short prompt keeps its graph.
+    pub fn apply(&self, q: &MlxArray, offsets: &[i32]) -> Option<UniquePtr<MlxArray>> {
+        let len = mlxcel_core::array_shape(q)[2];
+        let factors: Vec<f32> = offsets
+            .iter()
+            .flat_map(|&offset| {
+                crate::models::ministral3::get_llama4_attn_scale(
+                    len,
+                    offset,
+                    self.beta,
+                    self.original_context,
+                )
+            })
+            .collect();
+        if factors.iter().all(|factor| *factor == 1.0) {
+            return None;
+        }
+        // Cast to the query dtype, or the f32 factors would promote the
+        // residual stream and every later matmul.
+        let factors = mlxcel_core::from_slice_f32(&factors, &[offsets.len() as i32, 1, len, 1]);
+        let factors = mlxcel_core::astype(&factors, mlxcel_core::array_dtype(q));
+        Some(mlxcel_core::multiply(q, &factors))
     }
 }
 

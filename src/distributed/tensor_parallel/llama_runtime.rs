@@ -2503,6 +2503,7 @@ impl TensorParallelErnie45Model {
                         &attn_norm,
                         &mut caches[layer_idx],
                         mask,
+                        layer_idx,
                     )
                 })
                 .collect();

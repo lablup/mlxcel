@@ -75,12 +75,15 @@ type Seeded = (i32, MtpVerifyOutput, Option<TokenLogprobData>);
 
 /// `prefill_and_seed` over `adapter`, greedy and without logprobs.
 fn seed(adapter: &impl MtpTarget, prompt: &[i32]) -> Seeded {
-    adapter.prefill_and_seed(
-        prompt,
-        &SamplingConfig::greedy(),
-        &[],
-        &LogprobsConfig::default(),
-    )
+    adapter
+        .prefill_and_seed(
+            prompt,
+            &SamplingConfig::greedy(),
+            &[],
+            &LogprobsConfig::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .expect("the prefill is not cancelled")
 }
 
 /// Prefill `prompt` through the adapter `run` builds over a fresh state,

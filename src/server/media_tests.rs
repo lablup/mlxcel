@@ -1760,3 +1760,13 @@ fn audio_url_on_an_audio_capable_checkpoint_is_a_request_error() {
     assert_eq!(rejection.status, axum::http::StatusCode::BAD_REQUEST);
     assert!(rejection.error.message.contains("input_audio"));
 }
+
+#[tokio::test]
+async fn a_certificate_task_panic_message_stays_out_of_the_error_chain() {
+    let err = crate::server::panic_report::tests::panicked_task().await;
+    // `fetch_labeled_image` prints the chain with `{:#}`.
+    assert_eq!(
+        format!("{:#}", super::extra_certs_task_failure(&err)),
+        "extra CA cert loader task panicked: the extra CA certificate load failed"
+    );
+}
