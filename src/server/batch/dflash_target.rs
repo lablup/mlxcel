@@ -1622,10 +1622,16 @@ where
     // prompt-sized and a prefill is never rolled back.
     drop(verify_out);
 
+    // A client that left during the prefill is sent no token, as in the batched
+    // MTP loop: its row ends without one, which the caller reports as cancelled.
     let ended: Vec<bool> = first_bonus_per_row
         .iter()
         .enumerate()
-        .map(|(row, &first)| observer(row, &[first], &[]).is_break())
+        .map(|(row, &first)| {
+            let left = row_cancel.get(row);
+            left.is_some_and(|left| left.load(Ordering::Relaxed))
+                || observer(row, &[first], &[]).is_break()
+        })
         .collect();
     if ended.iter().all(|&ended| ended) {
         drafter_slot.restore_unused(owned_drafter);

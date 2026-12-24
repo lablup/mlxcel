@@ -68,11 +68,10 @@ pub(crate) struct RowRequest {
 /// tokens by that index, the first ones when the window's prefill ended and
 /// then round by round, and ends rows with its answer (issue #4403).
 ///
-/// Each prompt is forwarded in the pieces
-/// `prefill_chunk` and the row's own splits give it. `block_size` is the
-/// B = 1 ceiling, which sizes each row's speculative buffers as its own burst
-/// would, and `widths` the exact widths per live row count
-/// ([`row_window_widths`]).
+/// Each prompt is forwarded in the pieces `prefill_chunk` and the row's own
+/// splits give it. `block_size` is the B = 1 ceiling, which sizes each row's
+/// speculative buffers as its own burst would, and `widths` the exact widths
+/// per live row count ([`row_window_widths`]).
 ///
 /// Used by: [`run_row_window`] on both Muse targets.
 #[allow(clippy::too_many_arguments)]
@@ -120,7 +119,7 @@ where
     // of its own, and one cancelled during its own costs no further piece;
     // its row is not reported.
     let mut served: Vec<usize> = Vec::with_capacity(rows.len());
-    let mut live: Vec<DFlashRow<'_, T::Cache>> = rows
+    let prefilled: Vec<DFlashRow<'_, T::Cache>> = rows
         .iter()
         .enumerate()
         .filter(|(_, row)| !row.cancel.load(Ordering::Relaxed))
@@ -167,11 +166,21 @@ where
             })
         })
         .collect();
-    for (row, &index) in live.iter_mut().zip(&served) {
+    // A request that ends on its first token is answered here and takes no part
+    // in the rounds, so nothing that goes wrong in them can cost it its answer.
+    let mut live = Vec::with_capacity(prefilled.len());
+    let mut live_index = Vec::with_capacity(prefilled.len());
+    for (row, index) in prefilled.into_iter().zip(served) {
         if observer(index, &[row.first_bonus], &[]).is_break() {
-            // Nothing left to emit: the row ends before the first round.
-            row.max_tokens = 1;
+            on_row(index, None);
+        } else {
+            live.push(row);
+            live_index.push(index);
         }
+    }
+    if live.is_empty() {
+        drafter_slot.restore_unused(drafter);
+        return Ok(());
     }
 
     let mut generator = DFlashRowsGenerator::new(drafter, sampling.clone(), widths);
@@ -180,8 +189,8 @@ where
         target as &dyn LanguageModel,
         live,
         eos_token_ids,
-        &mut |row, tokens, logprobs| observer(served[row], tokens, logprobs),
-        &mut |index, out| {
+        &mut |row, tokens, logprobs| observer(live_index[row], tokens, logprobs),
+        &mut |row, out| {
             let rounds = out.drafted_rounds + out.classic_steps;
             super::observability::spec_counters::record(
                 out.proposed_tokens,
@@ -189,7 +198,7 @@ where
                 rounds,
             );
             on_row(
-                served[index],
+                live_index[row],
                 SpeculativeStats::from_counts(
                     DrafterKind::Dflash,
                     rounds,

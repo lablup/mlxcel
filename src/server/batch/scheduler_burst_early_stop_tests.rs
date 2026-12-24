@@ -24,7 +24,10 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 
+use mlxcel_core::MlxArray;
+use mlxcel_core::drafter::{Drafter, DrafterError, DrafterKind, SharedKv};
 use mlxcel_core::generate::SamplingConfig;
+use mlxcel_core::loop_detection::LoopDetectionConfig;
 
 use super::scheduler_burst_cancel_tests::{
     Leaving, TickSlice, WrongDrafter, enqueue_chat, glimmer, glimmer_drafter, qwen, result, tick,
@@ -41,8 +44,61 @@ use crate::server::model_provider::{GenerateEvent, GenerationResult, StopKind};
 const BUDGET: usize = 40;
 const CANCELLED: &str = "Request cancelled: client disconnected";
 
-fn wrong(leaving: Leaving) -> Box<dyn mlxcel_core::drafter::Drafter> {
+fn wrong(leaving: Leaving) -> Box<dyn Drafter> {
     Box::new(WrongDrafter(leaving))
+}
+
+/// A drafter that fails once the prefill is over: at its bind, or at its first
+/// draft.
+struct Broken {
+    muse: bool,
+    at_bind: bool,
+}
+
+impl Drafter for Broken {
+    fn bind(&mut self, _: &dyn LanguageModel) -> Result<(), DrafterError> {
+        if self.at_bind {
+            return Err(DrafterError::BindFailed {
+                reason: "scripted".to_string(),
+            });
+        }
+        Ok(())
+    }
+    fn set_shared_kv(
+        &mut self,
+        _: SharedKv<'_>,
+        _: usize,
+        _: usize,
+        _: usize,
+    ) -> Result<(), DrafterError> {
+        Ok(())
+    }
+    fn dflash_target_layer_ids(&self) -> Option<&[usize]> {
+        self.muse.then_some(&[0, 1])
+    }
+    fn draft_block(
+        &mut self,
+        _: i32,
+        _: Option<&MlxArray>,
+        _: usize,
+        _: &SamplingConfig,
+    ) -> Result<Vec<i32>, DrafterError> {
+        Err(DrafterError::DraftFailed {
+            reason: "scripted".to_string(),
+        })
+    }
+    fn is_muse_assistant(&self) -> bool {
+        self.muse
+    }
+    fn drafts_rows(&self) -> bool {
+        self.muse
+    }
+    fn sanitize(&mut self, _: &mut mlxcel_core::weights::WeightMap) -> Result<(), DrafterError> {
+        Ok(())
+    }
+    fn kind(&self) -> DrafterKind {
+        DrafterKind::Dflash
+    }
 }
 
 /// One request of a test burst.
@@ -53,6 +109,17 @@ struct Request {
     max_tokens: usize,
     eos: Vec<i32>,
     logprobs: bool,
+    loop_detection: LoopDetectionConfig,
+}
+
+impl Request {
+    fn sampling(&self) -> SamplingConfig {
+        SamplingConfig {
+            stop_token_ids: self.eos.clone(),
+            loop_detection: self.loop_detection,
+            ..SamplingConfig::greedy()
+        }
+    }
 }
 
 fn request(prompt: &[i32]) -> Request {
@@ -62,6 +129,7 @@ fn request(prompt: &[i32]) -> Request {
         max_tokens: BUDGET,
         eos: Vec::new(),
         logprobs: false,
+        loop_detection: LoopDetectionConfig::disabled(),
     }
 }
 
@@ -126,11 +194,7 @@ fn serve_single(path: Single, req: &Request, leaving: Leaving) -> (Answer, usize
     };
     sched.speculative_drafter_slot.restore_unused(drafter);
     sched.tokenizer = Arc::new(crate::tokenizer::MlxcelTokenizer::stub_all_byte_fallback());
-    let sampling = SamplingConfig {
-        stop_token_ids: req.eos.clone(),
-        ..SamplingConfig::greedy()
-    };
-    let rx = enqueue_for(&mut sched, &req.prompt, sampling, req.max_tokens);
+    let rx = enqueue_for(&mut sched, &req.prompt, req.sampling(), req.max_tokens);
     let id = sched.prefill_queue.iter().next().expect("queued").seq_id;
     let seq = sched.prefill_queue.get_mut(id).expect("queued");
     seq.stop_matcher = StopMatcher::new(req.stop.clone());
@@ -151,19 +215,24 @@ fn sequence(row: usize, req: &Request) -> (SequenceInfo, mpsc::Receiver<Generate
     seq.seq_id = SequenceId::from_raw(4403 + row as u64);
     seq.prompt_tokens = req.prompt.clone();
     seq.max_tokens = req.max_tokens;
-    seq.sampling = SamplingConfig {
-        stop_token_ids: req.eos.clone(),
-        ..SamplingConfig::greedy()
-    };
+    seq.sampling = req.sampling();
     seq.stop_matcher = StopMatcher::new(req.stop.clone());
     (seq, rx)
 }
 
-/// Run `rows` as one window with the drafter of `path`.
+/// The drafter of a window's fixture.
+fn window_drafter(path: Window, leaving: Leaving) -> Box<dyn Drafter> {
+    match path {
+        Window::GlimmerRows => glimmer_drafter(leaving),
+        _ => wrong(leaving),
+    }
+}
+
+/// Run `rows` as one window of `path` with `drafter`.
 fn run_window(
     path: Window,
     rows: Vec<SequenceInfo>,
-    leaving: Leaving,
+    drafter: Box<dyn Drafter>,
 ) -> Vec<crate::server::batch::speculative_burst::BatchedBurstRow> {
     let mut sched = match path {
         Window::GlimmerRows => glimmer(),
@@ -181,10 +250,6 @@ fn run_window(
                 user_requested_explicit_kind: true,
             }),
         ),
-    };
-    let drafter = match path {
-        Window::GlimmerRows => glimmer_drafter(leaving),
-        _ => wrong(leaving),
     };
     sched.speculative_drafter_slot.restore_unused(drafter);
     let tokenizer = crate::tokenizer::MlxcelTokenizer::stub_all_byte_fallback();
@@ -221,7 +286,7 @@ fn serve_window(path: Window, requests: &[Request], leaving: Leaving) -> (Vec<An
         .enumerate()
         .map(|(row, req)| sequence(row, req))
         .unzip();
-    let ended = run_window(path, rows, leaving);
+    let ended = run_window(path, rows, window_drafter(path, leaving));
     let answers: Vec<Answer> = answers.iter().map(answer).collect();
     for end in &ended {
         // A row window reports its rows in the order they end.
@@ -409,9 +474,105 @@ fn one_round_that_holds_several_ends_takes_the_first() {
     let (seq, rx) = sequence(0, &stopping);
     let (other, other_rx) = sequence(1, &turn);
     let leaving = Leaving::new(1, vec![seq.cancelled.clone()]).proposing(repeated);
-    run_window(Window::QwenEqualLength, vec![seq, other], leaving);
+    run_window(Window::QwenEqualLength, vec![seq, other], wrong(leaving));
     assert_stopped("stop and cancel", &answer(&rx), &whole, &stop);
     assert_eq!(answer(&other_rx).result.generated_token_ids.len(), BUDGET);
+}
+
+/// The finish step's other reasons to stop end a burst in the same way: the
+/// fixture repeats one token, which loop detection ends at its fourth.
+#[test]
+fn a_detected_loop_ends_a_burst_with_its_round() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _runtime = crate::initialize_runtime();
+    let still = || Leaving::new(0, Vec::new());
+    let turn = request(&[1, 2, 3]);
+    let looping = Request {
+        loop_detection: LoopDetectionConfig::new(1, 1, 4),
+        ..turn.clone()
+    };
+    let (whole, _) = serve_single(Single::QwenDflash, &turn, still());
+    let ids = &whole.result.generated_token_ids;
+    let (got, drafted) = serve_single(Single::QwenDflash, &looping, still());
+    assert_eq!(got.result.generated_token_ids, ids[..4]);
+    assert_eq!(drafted, 3, "the first token comes from the prefill");
+    let (got, drafted) = serve_window(
+        Window::QwenEqualLength,
+        &[looping.clone(), looping],
+        still(),
+    );
+    for got in &got {
+        assert_eq!(got.result.generated_token_ids, ids[..4]);
+    }
+    assert_eq!(drafted, 3);
+}
+
+/// A burst that fails after its first tokens: a request that had ended by then
+/// keeps its answer, the others get the error after what they were sent.
+#[test]
+fn a_failing_burst_keeps_the_answer_of_a_request_that_had_ended() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _runtime = crate::initialize_runtime();
+    let failed = |name: &str, rx: &mpsc::Receiver<GenerateEvent>, first: i32| {
+        let events: Vec<_> = rx
+            .try_iter()
+            .filter(|event| !matches!(event, GenerateEvent::Prefill(_)))
+            .collect();
+        assert!(
+            matches!(
+                &events[..],
+                [GenerateEvent::Token(_, meta), GenerateEvent::Error(_)]
+                    if meta.token_id == Some(first)
+            ),
+            "{name}: {} events",
+            events.len()
+        );
+    };
+    let requests = [&[1, 2, 3], &[3, 2, 1], &[2, 2, 1]].map(|p| request(p));
+    for path in [Window::GlimmerRows, Window::QwenEqualLength] {
+        let (whole, _) = serve_window(path, &requests, Leaving::new(0, Vec::new()));
+        let first = |row: usize| whole[row].result.generated_token_ids[0];
+        for at_bind in [true, false] {
+            let name = format!("{path:?}, at_bind {at_bind}");
+            let muse = path == Window::GlimmerRows;
+            // With one request or all of them ending on the first token.
+            for stopping in [1, 3] {
+                let mut requests = requests.clone();
+                for (row, req) in requests.iter_mut().enumerate().take(stopping) {
+                    req.stop = Some(text_of(&[first(row)]));
+                }
+                let (rows, answers): (Vec<_>, Vec<_>) = requests
+                    .iter()
+                    .enumerate()
+                    .map(|(row, req)| sequence(row, req))
+                    .unzip();
+                let ended = run_window(path, rows, Box::new(Broken { muse, at_bind }));
+                assert_eq!(ended.len(), 3, "{name}");
+                for (row, (req, rx)) in requests.iter().zip(&answers).enumerate() {
+                    let name = format!("{name}, {stopping} stopping, row {row}");
+                    match &req.stop {
+                        Some(stop) => assert_stopped(&name, &answer(rx), &whole[row], stop),
+                        None => failed(&name, rx, first(row)),
+                    }
+                }
+            }
+        }
+    }
+
+    let turn = &requests[0];
+    let (whole, _) = serve_single(Single::QwenDflash, turn, Leaving::new(0, Vec::new()));
+    let mut sched = qwen();
+    let _ = sched.speculative_drafter_slot.take();
+    sched
+        .speculative_drafter_slot
+        .restore_unused(Box::new(Broken {
+            muse: false,
+            at_bind: false,
+        }));
+    sched.tokenizer = Arc::new(crate::tokenizer::MlxcelTokenizer::stub_all_byte_fallback());
+    let rx = enqueue_for(&mut sched, &turn.prompt, turn.sampling(), turn.max_tokens);
+    tick(&mut sched);
+    failed("B = 1", &rx, whole.result.generated_token_ids[0]);
 }
 
 /// The events of a burst that stopped early, log-probabilities included, are
@@ -496,6 +657,7 @@ fn a_dflash_window_every_client_left_runs_no_round() {
         (vec![0, 1, 2], None, 0),
         (vec![0, 1], Some(2), 1),
         (vec![1], None, 1),
+        (vec![], Some(1), 1),
     ] {
         let name = format!("{before:?} before, {during:?} during");
         let (rows, answers): (Vec<_>, Vec<_>) = requests
@@ -512,23 +674,24 @@ fn a_dflash_window_every_client_left_runs_no_round() {
         }
         let leaving = Leaving::new(0, Vec::new());
         let drafted = leaving.calls();
-        let ended = run_window(Window::QwenEqualLength, rows, leaving);
+        let ended = run_window(Window::QwenEqualLength, rows, wrong(leaving));
         assert_eq!(take_prefill_forwards().len(), forwards, "{name}");
         assert_eq!(ended.len(), 3, "{name}: each row is released once");
-        if before.len() + usize::from(during.is_some()) < 3 {
-            assert_eq!(answer(&answers[0]).events, whole[0].events, "{name}");
-            assert_eq!(answer(&answers[2]).events, whole[2].events, "{name}");
-            continue;
-        }
-        assert_eq!(drafted.load(Ordering::Relaxed), 0, "{name}");
-        for (end, rx) in ended.iter().zip(&answers) {
-            assert_eq!(end.tokens_generated, 0, "{name}");
+        let left = |row: usize| before.contains(&row) || during == Some(row);
+        let none_left = (0..3).all(left);
+        assert_eq!(drafted.load(Ordering::Relaxed) == 0, none_left, "{name}");
+        for (row, (end, rx)) in ended.iter().zip(&answers).enumerate() {
+            if !left(row) {
+                assert_eq!(answer(rx).events, whole[row].events, "{name}: {row}");
+                continue;
+            }
+            assert_eq!(end.tokens_generated, 0, "{name}: {row}");
             // Nothing to store in the prompt cache.
             assert!(end.prompt_tokens.is_empty() && !end.healthy_finish);
             let events: Vec<_> = rx.try_iter().collect();
             assert!(
                 matches!(&events[..], [GenerateEvent::Error(e)] if e == CANCELLED),
-                "{name}: {} events",
+                "{name}: {row}: {} events",
                 events.len()
             );
         }

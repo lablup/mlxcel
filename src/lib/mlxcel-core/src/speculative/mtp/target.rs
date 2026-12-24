@@ -699,7 +699,8 @@ impl<T: MtpTarget + ?Sized> MtpTarget for &T {
 
 /// Whether every row of a window is cancelled. No flags means no row can be.
 ///
-/// Used by: the [`MtpTarget::prefill_and_seed_batched`] implementations.
+/// Used by: the [`MtpTarget::prefill_and_seed_batched`] implementations, the
+/// server's equal-length DFlash window
 #[must_use]
 pub fn every_row_cancelled(row_cancel: &[Arc<AtomicBool>]) -> bool {
     !row_cancel.is_empty() && row_cancel.iter().all(|flag| flag.load(Ordering::Relaxed))
