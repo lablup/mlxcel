@@ -48,11 +48,13 @@ Teacher-forced mean negative log-likelihood per token, over natural text and cod
 
 The server ran with paged KV (the default with `--parallel 4`), with dense KV and with `--draft-kind prompt-lookup`. In a five-turn chat whose third reply crosses 4096, that reply broke down before and is coherent now, and turn 4 reuses 4833 cached tokens where it reused none.
 
-`phi-3.5-moe-instruct-4bit` (4060 and 4085 tokens) broke down before and is coherent now. `phi-3.5-vision-instruct-4bit` with an image and a long code prompt stopped in the middle of an identifier before and goes on now.
+`phi-3.5-moe-instruct-4bit` (4060 and 4085 tokens) broke down before and is coherent now. `phi-3.5-vision-instruct-4bit` with an image and a long code prompt stopped in the middle of an identifier before and goes on now. `phi-4-multimodal-instruct` with an image broke down into digits and single letters before and is coherent now. Phi4 SigLIP was not run.
+
+With `--context-shift` on a 2048-token window, Phi-3.5 mini text degrades before position 4096 with and without the change, so the quality of a re-encoded shifted window could not be judged; the run completed without error.
 
 ## Cost
 
-The crossing row pauses for one prefill of 4096 tokens, once per sequence: 696 to 735 ms on Phi-3.5 mini in `mlxcel generate`, a longest token gap of 747 to 844 ms on the server, and 1.2 s when two rows cross together. The server runs one prefill chunk per tick, so the longest gap of the rows that do not cross stayed at 313 and 340 ms (314 and 330 ms before; it comes from other rows' prompt prefill). MoE and Vision were not timed separately except for one Vision run, 947 ms.
+The crossing row pauses for one prefill of 4096 tokens, once per sequence: 696 to 735 ms on Phi-3.5 mini in `mlxcel generate`, a longest token gap of 747 to 844 ms on the server, and 1.2 s when two rows cross together. The server runs one prefill chunk per tick, so the longest gap of the rows that do not cross stayed at 313 and 340 ms (314 and 330 ms before; it comes from other rows' prompt prefill). Single runs with an image paused 947 ms on Vision and 791 ms on Phi4MM.
 
 ## Full-model drafter
 
