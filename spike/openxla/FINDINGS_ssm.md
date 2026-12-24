@@ -802,4 +802,46 @@ A second host (M3 Ultra) repeated these checks with the pip wheels of `iree-base
 - The delta probe, Qwen3-Next tiny and Kimi-Linear tiny gave the results in the tables above, including the Kimi f16 near-tie at step 15.
 - RWKV7 0.1B matched both references for 40 of 40 tokens at f32. At f16 it matched the original IDs for 40 of 40 and the checkpoint-vocabulary reference for 39 of 40. At zero-based step 4 Metal chose 154 over 35893 with a gap of 0.0014, where MLX chose 35893 with a gap of 0.0049. That is a near-tie, so the f16 test accepts a divergence only when both gaps are below 0.01.
 - The f16 divergence at step 1 is not specific to Metal. Without the f32 mixer projections, `local-task` also chose 5187 there, with a gap of 0.0435.
-- Computing the mixer in f32 adds no transient memory: the static plan of the RWKV7 0.1B f16 decode is 5,165,056 bytes before and after, and 121,212,928 bytes for the ragged decode at B=4, because the widening is fused into each projection. On Metal the median ragged step went from 344 to 761 ms at f16, against 707 to 712 ms at f32, which did not change. A single-sequence step takes about 14 ms, so the B=4 ragged decode is slow on Metal at either precision.
+- Computing the mixer in f32 adds no transient memory: the static plan of the RWKV7 0.1B f16 decode is 5,165,056 bytes before and after, and 121,212,928 bytes for the ragged decode at B=4, because the widening is fused into each projection. On Metal the median ragged step went from 344 to 761 ms at f16, against 707 to 712 ms at f32, which did not change. A single-sequence step takes about 14 ms, so the B=4 ragged decode was slow on Metal at either precision. The next section finds the cause and fixes it.
+
+### Ragged decode speed (issue #4406)
+
+Apple M3 Ultra, macOS 27.2.1, IREE 3.14.0, RWKV7 0.1B, context capacity 256. The Rust engine ran against the runtime that `scripts/iree/setup-macos.sh` builds, using a `test-fast` build. Other processes used the CPU during these runs, and a lock kept the GPU to one job at a time.
+
+**Cause.** One dispatch held almost the whole four-row step: the key projection, a `4x768` by `768x768` matmul that runs once in each of the 12 layers. The key has three element-wise consumers. Aggressive fusion pulls two of them (`key * k_k` and `receptance * key`) into the matmul's dispatch, which then stores three results. The Metal pipeline distributes only one of the three. For the other two, each invocation computes a whole `4x256` tile of the product, although it needs four elements. The single-row step also fuses the key's consumers, but its vecmat takes a different pipeline (`SubgroupReduce`), which does not repeat the work.
+
+| Four-row graph | Key projection dispatch | Its share of all dispatch time | Whole step |
+|---|---:|---:|---:|
+| f32, before | 59.9 ms x 12 | 97.4% | 703 ms |
+| f16, before | 65.4 ms x 12 | 98.0% | 756 ms |
+| f16 with the projections narrowed as before #4382 | 31.1 ms x 12 | 93.9% | 337 ms |
+| f32, after | 0.1 ms x 12 | 5.6% | 16.0 ms |
+| f16, after | not timed | not timed | 15.4 ms |
+
+Dispatch times come from `iree-benchmark-module` on the modules that `--iree-hal-dump-executable-benchmarks-to` writes, one executable at a time. Step times use the same tool on the whole graph with zero inputs. One of about 90 executables, the `48x64x64` recurrence matvec, is missing from the dispatch times because its benchmark module does not finish compiling. The whole-step times include it.
+
+The f16 slowdown from #4382 is in a projection that change moved to f32. The key projection took 412 ms longer per step and the whole step 419 ms. Both leads in the issue were wrong: a `4x768x768` matmul with a single result takes about 0.1 ms, and the `slow_memcpy` dispatches are not among the slow ones.
+
+**Fix.** On Metal the ragged decode concatenates the key and receptance projections and slices them apart again, which fusion does not cross. The other forms tried at f32:
+
+| Form | Step | Note |
+|---|---:|---|
+| concatenate and slice | 16.0 ms | 348 dispatches, one submission |
+| default fusion for the whole graph | 15.9 ms | 410 dispatches; 19.7 ms at f16 against 15.4 |
+| `optimization_barrier` on key and receptance | 33.5 ms | each barrier is a separate submission and wait |
+| `optimization_barrier` on the key only | 711 ms | the same fusion moves to the receptance projection |
+
+**Throughput** from `examples/xla_batch_bench.rs`, 8 requests and 170 tokens, in total tokens/s. Sequential runs were 65 to 67 tokens/s throughout.
+
+| Prompt and batch | f32 before | f32 after | f16 before | f16 after |
+|---|---:|---:|---:|---:|
+| checkpoint vocabulary, B=4 | 5.02 | 80.1 | 4.70 | 82.6 |
+| original IDs, B=4 | 5.03 | 78.7 | 4.70 | 82.9 |
+| staggered lengths and `--cancel 2`, B=4 | 5.03 | 79.6 | 4.70 | 82.6 |
+| staggered lengths, B=8, 16 requests | not run | 97.3 | not run | 98.5 |
+
+Every request matched its sequential run at f32 and at f16, with one exception that the change did not cause: at f16 with the checkpoint vocabulary all eight requests leave the sequential tokens at step 4, before and after. That step is the near-tie recorded in the M3 Ultra section above, where the sequential graph picks the other token. The ragged gap there is 0.0003.
+
+Driven from Python with the checkpoint weights, the old and new four-row graphs gave bitwise equal logits and final states over 23 steps, at f32 and at f16, with rows at positions 5, 12, 15 and 23.
+
+**Other recurrent families.** Qwen3.5 4B (4-bit checkpoint, f32 graph) uses the same ragged state code and does not have the problem: 11.7 tokens/s for four rows against 10.8 sequentially, 8/8 exact. No matmul in its ragged graph, or in that of Mamba2 at 130M dimensions, stores more than one result.
