@@ -90,6 +90,14 @@ namespace cu {
 
 namespace moe {
 
+// add_kernel_node takes the address of each argument as void*, which a const
+// lvalue cannot give. Taking the arguments by value hands it mutable copies.
+template <typename F, typename... Params>
+void launch_node(
+    CommandEncoder& encoder, F* kernel, dim3 grid, dim3 block, Params... params) {
+  encoder.add_kernel_node(kernel, grid, block, params...);
+}
+
 constexpr float kFp4Max = 6.0f;
 constexpr float kFp8Max = 448.0f;
 constexpr int kQuantThreads = 128;
@@ -520,7 +528,7 @@ bool grouped_gemm_launch(GroupInputs in, array& workspace, CommandEncoder& encod
   uint8_t* base = gpu_ptr<uint8_t>(workspace);
   const auto t = lay.at(base);
   auto args = make_args<G>(t, groups, device);
-  if (Kernel::can_implement(args) != cutlass::Status::kSuccess) {
+  if (!Kernel::can_implement(args)) {
     return false;
   }
   const int64_t ws_bytes = int64_t(Kernel::get_workspace_size(args));
@@ -529,7 +537,8 @@ bool grouped_gemm_launch(GroupInputs in, array& workspace, CommandEncoder& encod
   const int setup_blocks = int(std::max<int64_t>(
       (groups + kSetupThreads - 1) / kSetupThreads,
       std::min<int64_t>((in.gemm_ws_words + kSetupThreads - 1) / kSetupThreads, 1024)));
-  encoder.add_kernel_node(
+  cu::moe::launch_node(
+      encoder,
       moe_group_setup<G>, dim3(setup_blocks), dim3(kSetupThreads), t, in);
 
   auto params = Kernel::to_underlying_arguments(args, base + lay.bytes);
@@ -613,7 +622,8 @@ namespace {
 void zero_buffer(array& a, cu::CommandEncoder& encoder) {
   const int64_t n16 = int64_t(a.nbytes()) / 16;
   encoder.set_output_array(a);
-  encoder.add_kernel_node(
+  cu::moe::launch_node(
+      encoder,
       cu::moe::zero16,
       dim3(uint32_t(std::min<int64_t>((n16 + 255) / 256, 4096))),
       dim3(256),
@@ -640,7 +650,8 @@ array mlxcel_moe_sm12x_tile_weight_sf(
   array tiled(cu::malloc_async(bytes, encoder), {int(bytes)}, uint8);
   encoder.set_input_array(scales);
   encoder.set_output_array(tiled);
-  encoder.add_kernel_node(
+  cu::moe::launch_node(
+      encoder,
       cu::moe::tile_weight_scales,
       dim3((kg4 + 31) / 32, npad, e),
       dim3(32),
@@ -691,7 +702,8 @@ bool mlxcel_moe_sm12x_expand_quant(
   dispatch_float_types(x.dtype(), "mlxcel_moe_sm12x_expand_quant", [&](auto type_tag) {
     using T_ = cuda_type_t<MLX_GET_TYPE(type_tag)>;
     if constexpr (std::is_same_v<T_, __nv_bfloat16> || std::is_same_v<T_, __half>) {
-      encoder.add_kernel_node(
+      cu::moe::launch_node(
+      encoder,
           cu::moe::expand_quant<T_>,
           dim3((H / 16 + cu::moe::kQuantThreads - 1) / cu::moe::kQuantThreads,
                uint32_t(std::min(P, cu::moe::kMaxGridY))),
@@ -750,7 +762,8 @@ bool mlxcel_moe_sm12x_act_quant(
     using T_ = cuda_type_t<MLX_GET_TYPE(type_tag)>;
     if constexpr (std::is_same_v<T_, __nv_bfloat16> || std::is_same_v<T_, __half>) {
       auto launch = [&](auto kernel) {
-        encoder.add_kernel_node(
+        cu::moe::launch_node(
+      encoder,
             kernel,
             dim3((I / 16 + cu::moe::kQuantThreads - 1) / cu::moe::kQuantThreads,
                  uint32_t(std::min(P, cu::moe::kMaxGridY))),
