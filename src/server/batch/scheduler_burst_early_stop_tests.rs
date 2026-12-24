@@ -110,6 +110,8 @@ struct Request {
     eos: Vec<i32>,
     logprobs: bool,
     loop_detection: LoopDetectionConfig,
+    /// The server's `--max-kv-size`, for the single-request bursts.
+    max_kv_size: Option<usize>,
 }
 
 impl Request {
@@ -130,6 +132,7 @@ fn request(prompt: &[i32]) -> Request {
         eos: Vec::new(),
         logprobs: false,
         loop_detection: LoopDetectionConfig::disabled(),
+        max_kv_size: None,
     }
 }
 
@@ -187,6 +190,7 @@ fn serve_single(path: Single, req: &Request, leaving: Leaving) -> (Answer, usize
         Single::GlimmerDflash => glimmer(),
         Single::MellumMtp => serve(mellum(), true, 512).0,
     };
+    sched.max_kv_size = req.max_kv_size;
     let _ = sched.speculative_drafter_slot.take();
     let drafter = match path {
         Single::GlimmerDflash => glimmer_drafter(leaving),
@@ -505,6 +509,29 @@ fn a_detected_loop_ends_a_burst_with_its_round() {
         assert_eq!(got.result.generated_token_ids, ids[..4]);
     }
     assert_eq!(drafted, 3);
+}
+
+/// The context bound (#1472) is another of them: a burst whose token budget
+/// reaches past the KV window ends with the round that filled it.
+#[test]
+fn the_context_bound_ends_a_burst_with_its_round() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _runtime = crate::initialize_runtime();
+    for path in [Single::QwenDflash, Single::MellumMtp] {
+        let turn = request(&prompt(16));
+        let (whole, _) = serve_single(path, &turn, Leaving::new(0, Vec::new()));
+        // Room for the prompt and five more positions: the row stops at its
+        // fourth token.
+        let bounded = Request {
+            max_kv_size: Some(turn.prompt.len() + 5),
+            ..turn
+        };
+        let (got, drafted) = serve_single(path, &bounded, Leaving::new(0, Vec::new()));
+        let ids = &got.result.generated_token_ids;
+        assert_eq!(ids[..], whole.result.generated_token_ids[..4], "{path:?}");
+        assert_eq!(got.result.stop_kind, StopKind::ContextExhausted, "{path:?}");
+        assert!(drafted < ids.len(), "{path:?}: {drafted} draft calls");
+    }
 }
 
 /// A burst that fails after its first tokens: a request that had ended by then
