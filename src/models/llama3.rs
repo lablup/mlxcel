@@ -27,7 +27,7 @@ use mlxcel_core::{MlxArray, UniquePtr};
 use serde::Deserialize;
 use std::path::Path;
 
-use crate::models::rope_utils::RopeScalingKind;
+use crate::models::rope_utils::{Llama4QueryScale, RopeScalingKind};
 
 // Configuration.
 #[derive(Debug, Clone, Deserialize)]
@@ -463,6 +463,10 @@ pub struct Attention {
     /// rotation (#1472). `1.0` (a skipped multiply, so the pre-YaRN graph is
     /// byte-identical) for every scheme but `yarn`.
     pub rope_mscale: f32,
+    /// The Llama 4 per-position query scale (#4358), set only when the rope
+    /// block declares a nonzero `llama_4_scaling_beta`: the `ministral3`
+    /// decoder of the Mistral 3 VLM. `None` leaves the graph as it was.
+    pub query_scale: Option<Llama4QueryScale>,
 }
 
 impl Attention {
@@ -473,15 +477,28 @@ impl Attention {
     /// [`FusedQKVLinear::forward_split_rope`] both apply RoPE inside a C++
     /// launcher that takes `rope_base` and hardcodes `traditional = false`.
     /// Neither takes a rotation flag, a position scale or a frequency table, so
-    /// all three properties that can move this model off the plain table route
+    /// those three properties that can move this model off the plain table route
     /// it to the graph path instead. See [`Self::forward`] for why the bypass is
-    /// the right call rather than extending the bridge.
+    /// the right call rather than extending the bridge. A query scale (#4358)
+    /// routes there too: the first launcher attends before Rust sees Q.
     ///
     /// The third launcher, `forward_fused_rope_append`, is gated separately: it
     /// takes `traditional` and `rope_scale` as real parameters, so only a
     /// frequency table routes around it.
     fn fused_rope_launchers_usable(&self) -> bool {
-        !self.rope_traditional && self.rope_freqs.is_none() && self.rope_scale == 1.0
+        !self.rope_traditional
+            && self.rope_freqs.is_none()
+            && self.rope_scale == 1.0
+            && self.query_scale.is_none()
+    }
+
+    /// Apply [`Self::query_scale`] to rotated queries; row `i` starts at
+    /// `offsets[i]`, and one offset serves every row.
+    fn scale_queries(&self, q: UniquePtr<MlxArray>, offsets: &[i32]) -> UniquePtr<MlxArray> {
+        match self.query_scale.and_then(|scale| scale.apply(&q, offsets)) {
+            Some(scaled) => scaled,
+            None => q,
+        }
     }
 
     /// Rotate Q and K on the graph path.
@@ -653,9 +670,9 @@ impl Attention {
     /// emits fluent text out of a mis-rotated attention.
     ///
     /// The first two are therefore gated on
-    /// [`Self::fused_rope_launchers_usable`], which is three conditions rather
-    /// than one: `!rope_traditional`, no `rope_scaling` frequency table, and a
-    /// position scale of exactly `1.0`. The third launcher takes `traditional`
+    /// [`Self::fused_rope_launchers_usable`], which is four conditions rather
+    /// than one: `!rope_traditional`, no `rope_scaling` frequency table, a
+    /// position scale of exactly `1.0`, and no query scale. The third launcher takes `traditional`
     /// and the scale as real parameters, so it is gated more narrowly, on the
     /// frequency table alone, which is the one thing it has no parameter for.
     ///
@@ -814,6 +831,7 @@ impl Attention {
             let (q, k) = self.apply_rope(&q, &k, offset);
             (q, k, v)
         };
+        let q = self.scale_queries(q, &[offset]);
 
         // Attention dispatch is a property of the cache (#2171, ADR 0008): the
         // cache appends this step's K/V and picks the kernel from the storage
@@ -903,6 +921,8 @@ impl Attention {
         let num_heads = args.num_attention_heads as i32;
         let num_kv_heads = args.num_kv_heads() as i32;
 
+        let query_scale = Llama4QueryScale::resolve(args.rope_scaling.as_ref())
+            .map_err(|err| format!("{prefix}: {err}"))?;
         let rope = rope.duplicate();
         let rope_scale = rope.scale();
         let rope_mscale = rope.attn_scale();
@@ -936,7 +956,7 @@ impl Attention {
         if args.rope_traditional {
             bypass_reasons.push("rope_traditional");
         }
-        if rope_freqs.is_some() || rope_scale != 1.0 {
+        if rope_freqs.is_some() || rope_scale != 1.0 || query_scale.is_some() {
             bypass_reasons.push("a rope_scaling block");
         }
         report_fused_rope_bypass_once(&bypass_reasons, rope_freqs.is_some());
@@ -967,6 +987,7 @@ impl Attention {
             rope_scale,
             rope_freqs,
             rope_mscale,
+            query_scale,
         })
     }
 }
@@ -1435,7 +1456,8 @@ impl mlxcel_core::batched_decode::SplitAttention for Attention {
         k: &MlxArray,
         offsets: &[i32],
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
-        self.apply_rope_batched(q, k, offsets)
+        let (q, k) = self.apply_rope_batched(q, k, offsets);
+        (self.scale_queries(q, offsets), k)
     }
 }
 
