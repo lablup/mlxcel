@@ -23,6 +23,7 @@ use crate::drafter::{Drafter, DrafterError, DrafterKind};
 use crate::ffi::{self, MlxArray};
 use crate::generate::{LanguageModel, SamplingConfig};
 use crate::layers::KVCache;
+use crate::speculative::round_observer::run_to_end;
 use crate::weights::WeightMap;
 use cxx::UniquePtr;
 use std::sync::atomic::AtomicBool;
@@ -318,6 +319,7 @@ fn a_filtered_seeded_burst_draws_once_per_token() {
             base_position: None,
             reproducible: true,
         },
+        &mut run_to_end,
     );
     assert_eq!(steps.tokens, expected[1..], "classic steps");
 }
@@ -346,6 +348,7 @@ fn the_token_bias_is_applied_once_to_a_classic_step() {
                 base_position: None,
                 reproducible: true,
             },
+            &mut run_to_end,
         )
         .tokens
     };

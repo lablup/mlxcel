@@ -118,7 +118,7 @@ pub struct VerifyForwardOutput {
     /// disabled (zero-overhead path); `Some(vec)` with one entry per
     /// verify position when logprobs are requested. The
     /// round loop forwards the entries for *accepted* positions on to
-    /// the burst's `finalize_burst_success` so speculative responses
+    /// the burst's finish step so speculative responses
     /// carry the same `TokenWithLogprobs` payload as the classic path.
     pub target_logprobs: Option<Vec<TokenLogprobData>>,
     /// Opaque captured state for the finalize call.
@@ -699,7 +699,8 @@ impl<T: MtpTarget + ?Sized> MtpTarget for &T {
 
 /// Whether every row of a window is cancelled. No flags means no row can be.
 ///
-/// Used by: the [`MtpTarget::prefill_and_seed_batched`] implementations.
+/// Used by: the [`MtpTarget::prefill_and_seed_batched`] implementations, the
+/// server's equal-length DFlash window
 #[must_use]
 pub fn every_row_cancelled(row_cancel: &[Arc<AtomicBool>]) -> bool {
     !row_cancel.is_empty() && row_cancel.iter().all(|flag| flag.load(Ordering::Relaxed))

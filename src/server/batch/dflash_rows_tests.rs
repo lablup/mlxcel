@@ -24,7 +24,9 @@ use crate::models::embedding_test_support::mlx_test_guard;
 use crate::models::muse_glimmer::drafter_backoff_tests::{ScriptedDrafter, greedy_chain};
 use crate::models::muse_glimmer::speculative_tests::spec_model;
 use crate::server::SpeculativeDispatch;
-use crate::server::batch::dflash_target::{row_window_admits_prompt, run_dflash_on_target};
+use crate::server::batch::dflash_target::{
+    collect_rows, row_window_admits_prompt, run_dflash_on_target,
+};
 use mlxcel_core::drafter::dflash::SpeculativeTarget;
 use mlxcel_core::prefill_plan::PrefillSplits;
 
@@ -54,6 +56,12 @@ fn requests() -> Vec<RowRequest> {
     .collect()
 }
 
+/// What one row of a window streamed and reported.
+struct RowBurst {
+    tokens: Vec<i32>,
+    speculative: Option<SpeculativeStats>,
+}
+
 fn window(
     target: &MuseGlimmerTextWrapper,
     rows: &[RowRequest],
@@ -70,6 +78,7 @@ fn window_under(
 ) -> Vec<(usize, RowBurst)> {
     let mut slot = WorkerDrafterSlot::from_dispatch(&SpeculativeDispatch::Disabled);
     let mut ended = Vec::new();
+    let mut tokens = Vec::new();
     let result = run_dflash_rows_on_target(
         target,
         rows,
@@ -80,7 +89,8 @@ fn window_under(
         16,
         vec![vec![2, 3, 4]; rows.len() + 1],
         &mut slot,
-        &mut |row, burst| ended.push((row, burst)),
+        &mut collect_rows(&mut tokens),
+        &mut |row, speculative| ended.push((row, speculative)),
     );
     if let Err(outcome) = result {
         match outcome {
@@ -92,6 +102,18 @@ fn window_under(
     }
     assert!(slot.take().is_some(), "the drafter is back in its slot");
     ended
+        .into_iter()
+        .map(|(row, speculative)| {
+            let tokens = std::mem::take(&mut tokens[row]);
+            (
+                row,
+                RowBurst {
+                    tokens,
+                    speculative,
+                },
+            )
+        })
+        .collect()
 }
 
 #[test]
@@ -109,7 +131,8 @@ fn a_ragged_window_serves_each_requests_own_burst_text() {
             prompt, max_tokens, ..
         } = &rows[*row];
         let mut slot = WorkerDrafterSlot::from_dispatch(&SpeculativeDispatch::Disabled);
-        let single = run_dflash_on_target(
+        let mut single = Vec::new();
+        let run = run_dflash_on_target(
             &target,
             prompt,
             &SamplingConfig::greedy(),
@@ -123,11 +146,10 @@ fn a_ragged_window_serves_each_requests_own_burst_text() {
             &Default::default(),
             (prompt.len().into(), PrefillSplits::NONE),
             None,
+            &mut collect_rows(&mut single),
         );
-        let Ok(single) = single else {
-            panic!("row {row}: B = 1 burst failed");
-        };
-        assert_eq!(burst.tokens, single.tokens, "row {row}");
+        assert!(run.is_ok(), "row {row}: B = 1 burst failed");
+        assert_eq!(burst.tokens, single[0], "row {row}");
         assert_eq!(burst.tokens, greedy_chain(&target, prompt, *max_tokens));
     }
 }
@@ -136,7 +158,7 @@ fn a_ragged_window_serves_each_requests_own_burst_text() {
 /// global key sequence seeded at the first draw, one draw per token at its
 /// position, from the row's own history.
 fn plain(target: &MuseGlimmerTextWrapper, row: &RowRequest, sampling: &SamplingConfig) -> Vec<i32> {
-    seed_rng_if_needed(sampling);
+    mlxcel_core::generation_policy::seed_rng_if_needed(sampling);
     let mut caches = target.make_speculative_caches();
     let mut history = row.prompt.clone();
     let mut input = row.prompt.clone();
@@ -162,6 +184,7 @@ fn single_under(
     sampling: &SamplingConfig,
 ) -> Vec<i32> {
     let mut slot = WorkerDrafterSlot::from_dispatch(&SpeculativeDispatch::Disabled);
+    let mut tokens = Vec::new();
     let run = run_dflash_on_target(
         target,
         &row.prompt,
@@ -176,11 +199,10 @@ fn single_under(
         &Default::default(),
         (row.prompt.len().into(), PrefillSplits::NONE),
         None,
+        &mut collect_rows(&mut tokens),
     );
-    match run {
-        Ok(run) => run.tokens,
-        Err(_) => panic!("B = 1 burst failed"),
-    }
+    assert!(run.is_ok(), "B = 1 burst failed");
+    tokens.remove(0)
 }
 
 /// Issue #4306: penalties and a seed hold on every token of a burst and of a

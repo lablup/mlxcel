@@ -1086,9 +1086,8 @@ impl BatchScheduler {
             .finish
             .take()
             .expect("finalize_speculative_slice requires a finished job");
-        // The generation stats mirror the legacy burst's, which discards
-        // them at finalize as well (`finalize_burst_success` ignores its
-        // timing arguments); the acceptance summary is the payload.
+        // The run-to-completion burst discards the generation stats too; the
+        // acceptance summary is the payload.
         let _ = finish.stats;
         let seq = job.seq;
         let prompt_len = seq.prompt_tokens.len();

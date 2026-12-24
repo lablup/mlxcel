@@ -25,6 +25,7 @@
 //!   following an earlier occurrence of the sequence's tail, driven by
 //!   [`crate::engine::Engine::verify_round`]. See
 //!   [`prompt_lookup_drafter::PromptLookupDrafter`].
+//! - [`round_observer`]: the hook that lets a caller end a row between rounds.
 //! - [`full_model_drafter`]: an ordinary full model as a token-only drafter
 //!   (#2757), driven by the same [`crate::engine::Engine::verify_round`] as
 //!   prompt lookup on every surface that takes `--draft-model`. See
@@ -36,3 +37,4 @@ pub mod full_model_drafter;
 pub mod mtp;
 pub mod prompt_lookup;
 pub mod prompt_lookup_drafter;
+pub mod round_observer;

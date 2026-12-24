@@ -41,6 +41,7 @@ fn bursts<T: DFlashTargetModel>(
     };
 
     let mut slot = WorkerDrafterSlot::from_dispatch(&SpeculativeDispatch::Disabled);
+    let mut tokens = Vec::new();
     let single = run_dflash_on_target(
         target,
         &prompts[0],
@@ -55,9 +56,10 @@ fn bursts<T: DFlashTargetModel>(
         &Default::default(),
         (prompts[0].len().into(), PrefillSplits::NONE),
         None,
+        &mut collect_rows(&mut tokens),
     )
-    .map(|run| vec![run.tokens]);
-    let single = finish(&mut slot, single);
+    .map(|_| ());
+    let single = finish(&mut slot, single).map(|()| std::mem::take(&mut tokens));
     let batched = run_dflash_batched_on_target(
         target,
         &prompts,
@@ -68,9 +70,10 @@ fn bursts<T: DFlashTargetModel>(
         6,
         Vec::new(),
         &mut slot,
-    )
-    .map(|(rows, _)| rows);
-    [single, finish(&mut slot, batched)]
+        &mut collect_rows(&mut tokens),
+    );
+    let batched = finish(&mut slot, batched).map(|()| tokens);
+    [single, batched]
 }
 
 /// Both runners refuse the drafter with a reason that has `parts`.
