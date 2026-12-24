@@ -547,19 +547,20 @@ fn run_mtp(
     // kernel, so the server burst path declines the pairing when Metal is
     // unavailable. Mirror that here: a CUDA sweep records the reason as this
     // row's status instead of emitting a number the runtime cannot vouch for.
+    // Qwen3.8-Flash-Next (`Qwen4ExpVLM`) runs on every backend behind the
+    // block-vs-chain probe (#4228), checked below as the CLI and server do.
     if matches!(
         &model,
         LoadedModel::Qwen35(_)
             | LoadedModel::Qwen35Moe(_)
             | LoadedModel::Qwen35VLM(_)
             | LoadedModel::Qwen35MoeVLM(_)
-            | LoadedModel::Qwen4ExpVLM(_)
     ) && !mlxcel_core::metal_is_available()
     {
         anyhow::bail!(
-            "MTP bench: Qwen 3.5 and Qwen3.8-Flash-Next MTP require the Metal backend \
-             (their temperature-0 exactness rests on the Metal gated-delta kernels); \
-             target loaded as {}",
+            "MTP bench: Qwen 3.5 MTP requires the Metal backend (its temperature-0 \
+             exactness rests on the Metal chain-parity gated-delta kernel); target \
+             loaded as {}",
             mlxcel::model_variant_label(&model)
         );
     }
@@ -581,6 +582,18 @@ fn run_mtp(
     if let LoadedModel::Mellum(mellum) = &model {
         mlxcel::models::mellum_mtp_drafter::check_mellum_mtp_allowed(mellum, block_size)
             .map_err(|reason| anyhow::anyhow!("MTP bench: {reason}"))?;
+    }
+
+    // Qwen3.8-Flash-Next: the same block-vs-chain probe `run_offline_mtp` and
+    // the server's `mtp_capable_target` run, so a width production would
+    // decline (an inexact verify block on this GPU) is not timed (#4228).
+    if let LoadedModel::Qwen4ExpVLM(vlm) = &model {
+        anyhow::ensure!(
+            vlm.text_model.mtp_exactness_allows(block_size),
+            "MTP bench: Qwen3.8-Flash-Next declined at block size {block_size}: the \
+             verify block is not byte-identical to the single-token decode chain on \
+             this GPU"
+        );
     }
 
     let prompt_tokens = encode_prompt(&tokenizer, prompt)?;
@@ -806,14 +819,16 @@ where
     let seq_id = mlxcel_core::cache::SequenceId::from_raw(99_001);
     let mut generator = MtpGenerator::new(make_adapter(seq_id), drafter, block_size);
     let started = Instant::now();
-    let (_tokens, _logprobs, stats) = generator.generate(
-        prompt_tokens,
-        max_tokens,
-        &sampling,
-        &[],
-        &cancel,
-        &logprobs,
-    );
+    let (_tokens, _logprobs, stats) = generator
+        .generate(
+            prompt_tokens,
+            max_tokens,
+            &sampling,
+            &[],
+            &cancel,
+            &logprobs,
+        )
+        .expect("the bench flag is never set");
     mlxcel_core::synchronize_default();
     let elapsed = started.elapsed();
     // Capture the coarse acceptance + latency summary before the generator is

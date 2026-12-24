@@ -180,28 +180,26 @@ fn validate_finite_values(label: &str, values: &[f32]) -> Result<(), String> {
     Ok(())
 }
 
+/// The shard storing each of `names`, located by the shard headers over the
+/// files the language loader reads, so a stale index does not matter (#4309).
 fn resolve_weight_shards(model_dir: &Path, names: &[String]) -> Result<Vec<PathBuf>, String> {
-    let single = model_dir.join("model.safetensors");
-    if single.is_file() {
-        return Ok(vec![single; names.len()]);
-    }
-    let index = model_dir.join("model.safetensors.index.json");
-    let text = std::fs::read_to_string(&index)
-        .map_err(|error| format!("read {}: {error}", index.display()))?;
-    let value: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|error| format!("parse {}: {error}", index.display()))?;
-    let map = value
-        .get("weight_map")
-        .and_then(serde_json::Value::as_object)
-        .ok_or_else(|| format!("{} is missing object `weight_map`", index.display()))?;
+    let paths = crate::shard_path::required_shard_files(model_dir)?;
+    let maps = crate::checkpoint_shards::map_shards(&paths)?;
+    let shards = crate::checkpoint_shards::Shards::new(&paths, &maps)?;
     names
         .iter()
         .map(|name| {
-            let file = map
-                .get(name)
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| format!("{} has no entry for `{name}`", index.display()))?;
-            crate::iree::index_shard_path(model_dir, &index, file)
+            if let Some((first, second)) = shards.duplicate(name) {
+                return Err(format!(
+                    "Phi4MM audio weight `{name}` is duplicated in {} and {}",
+                    first.display(),
+                    second.display()
+                ));
+            }
+            shards
+                .shard_of(name)
+                .map(Path::to_path_buf)
+                .ok_or_else(|| format!("{} has no tensor `{name}`", model_dir.display()))
         })
         .collect()
 }
@@ -738,6 +736,42 @@ mod tests {
             relative_bias_max_distance: 500,
             projection_hidden: 3072,
         }
+    }
+
+    /// Issue #4309: tensors are found by shard header past a stale index; one
+    /// stored twice or nowhere is refused by name.
+    #[test]
+    fn weight_shards_are_located_by_header() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let write = |file: &str, names: &[&str]| {
+            let view = safetensors::tensor::TensorView::new(Dtype::F32, vec![1], &[0; 4]).unwrap();
+            let tensors = names.iter().map(|name| (*name, view.clone()));
+            let bytes = safetensors::serialize(tensors, None).unwrap();
+            std::fs::write(dir.join(file), bytes).unwrap();
+        };
+        let (first, second) = ("model-1.safetensors", "model-2.safetensors");
+        write(first, &["a", "both"]);
+        write(second, &["b", "both"]);
+        std::fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"a":"model-1-of-9.safetensors"}}"#,
+        )
+        .unwrap();
+        let resolve = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(ToString::to_string).collect();
+            resolve_weight_shards(dir, &names)
+        };
+        assert_eq!(
+            resolve(&["b", "a"]),
+            Ok(vec![dir.join(second), dir.join(first)])
+        );
+        assert!(
+            resolve(&["both"])
+                .unwrap_err()
+                .contains("`both` is duplicated")
+        );
+        assert!(resolve(&["c"]).unwrap_err().contains("no tensor `c`"));
     }
 
     fn temporary_audio_path(suffix: &str) -> PathBuf {

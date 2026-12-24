@@ -224,7 +224,11 @@ fn layouts_not_served_yet_are_refused_by_name() {
 
     let mut geometry = gemma4_31b();
     geometry["text_config"]["layer_types"] = json!(["sliding_attention"]);
-    assert!(refusal(&geometry).contains("layer_types"));
+    let err = refusal(&geometry);
+    assert!(
+        err.contains("`layer_types` has 1 entries for `num_hidden_layers = 60`"),
+        "{err}"
+    );
 }
 
 /// Every shared-core graph of the tiny fixture carries the Gemma 4 block:

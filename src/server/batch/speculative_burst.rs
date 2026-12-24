@@ -850,7 +850,8 @@ pub(crate) fn mtp_capable_target(model: &LoadedModel, block_size: usize) -> bool
             vlm.text_model.mtp_exactness_allows(block_size)
         }
         // Qwen3.8-Flash-Next (`qwen4_exp`, #2880) paired with the native
-        // `qwen4_exp_mtp` head: Metal plus the measured block-vs-chain probe.
+        // `qwen4_exp_mtp` head: the measured block-vs-chain probe on every
+        // backend (#4228).
         LoadedModel::Qwen4ExpVLM(vlm) => vlm.text_model.mtp_exactness_allows(block_size),
         // Inkling (issue #1549): admitted unconditionally before, which on
         // Apple GPU generation 15+ served temperature-0 streams that differed
@@ -1126,7 +1127,7 @@ pub(crate) fn try_run_burst_b1(
             seq.prefill_start = None;
             Err(seq)
         }
-        Err(BurstOutcome::Error(msg)) => {
+        Err(failure @ (BurstOutcome::Error(_) | BurstOutcome::Cancelled)) => {
             // Burst attempted the request but failed mid-flight (e.g.
             // drafter load failed, or the round loop bailed). The seq
             // was never transitioned to Prefilling, so transition
@@ -1135,7 +1136,7 @@ pub(crate) fn try_run_burst_b1(
             // because the client received an Error event, not any
             // generated tokens.
             let seq_id = seq.seq_id;
-            emit_error_and_finalize(ctx, seq, &msg);
+            emit_failure_and_finalize(ctx, seq, &failure);
             let wall_ms = burst_start.elapsed().as_secs_f64() * 1000.0;
             Ok(BurstFinalized {
                 seq_id,
@@ -1215,7 +1216,16 @@ pub(crate) enum BurstOutcome {
     /// The error message is streamed to the client and the sequence is
     /// finalized.
     Error(String),
+    /// The client left during the prefill, which stopped (issues #4354 and
+    /// #4377). The drafter is back in its slot. The request ends as classic
+    /// decode ends one cancelled between two prefill chunks: with
+    /// [`REQUEST_CANCELLED`], no token and nothing for the prompt cache.
+    Cancelled,
 }
+
+/// The error event of a request whose client left during its prefill, on the
+/// classic and the speculative paths.
+pub(crate) const REQUEST_CANCELLED: &str = "Request cancelled: client disconnected";
 
 /// Captured context the burst needs from the scheduler. Borrowed for
 /// the burst's lifetime; the burst never holds these references across
@@ -1253,6 +1263,9 @@ pub(crate) struct BurstContext<'a> {
     /// The same split for each row of a batched window, in window order
     /// (issue #2190); empty for B=1 bursts.
     pub(crate) prefill_boundaries: Vec<mlxcel_core::prefill_plan::PrefillSplits>,
+    /// The prompt-cache capture of the B=1 prefill (issues #3922, #4228),
+    /// taken by the Qwen3.8-Flash-Next arm; `None` for batched bursts.
+    pub(crate) prefill_capture: Option<crate::models::mtp_prefill_capture::PrefillCapture<'a>>,
 }
 
 impl<'a> BurstContext<'a> {
@@ -1273,6 +1286,7 @@ impl<'a> BurstContext<'a> {
             prefill_boundary: self.prefill_boundary,
             context_bound: self.context_bound,
             prefill_boundaries: self.prefill_boundaries.clone(),
+            prefill_capture: self.prefill_capture,
         }
     }
 }
@@ -1351,15 +1365,8 @@ fn run_mtp_burst(
         LoadedModel::Qwen35VLM(vlm) | LoadedModel::Qwen35MoeVLM(vlm) => vlm as &dyn LanguageModel,
         // Qwen3.8-Flash-Next (#2880) pairs with the native `qwen4_exp_mtp`
         // head; the wrapper exposes the text backbone's embed_tokens and
-        // lm_head. Metal-only for the same kind of reason as Qwen 3.5.
-        LoadedModel::Qwen4ExpVLM(_) if !mlxcel_core::metal_is_available() => {
-            tracing::warn!(
-                "MTP speculative dispatch declined: Qwen4-Exp MTP requires the Metal \
-                 backend (its temperature-0 exactness rests on the Metal precise \
-                 gated-delta kernel); falling back to classic decode"
-            );
-            return Err(BurstOutcome::DeclineToClassic);
-        }
+        // lm_head. Every backend: the block-vs-chain probe below gates it per
+        // block width (#4228).
         LoadedModel::Qwen4ExpVLM(vlm) => vlm as &dyn LanguageModel,
         LoadedModel::Inkling(inkling) => inkling as &dyn LanguageModel,
         LoadedModel::InklingVLM(vlm) => &vlm.text as &dyn LanguageModel,
@@ -1383,6 +1390,28 @@ fn run_mtp_burst(
             return Err(BurstOutcome::DeclineToClassic);
         }
     };
+
+    // The exactness gate at this width. The tick-slice start
+    // (`BatchScheduler::start_mtp_slice_b1`) checks it before slice 0; the
+    // legacy run-to-completion burst (`MLXCEL_MTP_TICK_SLICE=0`) reaches here
+    // without that check, so it is made here for every family (#4228: the
+    // Qwen3.8-Flash-Next / Qwen4 arm above no longer declines off Metal on
+    // its own). Memoized per (model, width) and warmed at worker startup, so
+    // a repeat costs a lookup.
+    if !mtp_capable_target(ctx.model, block_size) {
+        static DECLINE_LOGGED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !DECLINE_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                block_size,
+                "MTP speculative dispatch declined: the exactness gate declined {} at \
+                 this block size on this hardware; falling back to classic decode (logged \
+                 once per process)",
+                model_variant_label(ctx.model),
+            );
+        }
+        return Err(BurstOutcome::DeclineToClassic);
+    }
 
     // Adopted prompt-cache prefix (issue #518): resolve where the suffix
     // prefill starts. `None` means the whole prompt is already cached
@@ -1495,7 +1524,7 @@ fn run_mtp_burst(
     // `ctx.model`.
     let profile_probe_rounds = ctx.profile_probe_rounds;
     let generation_start = Instant::now();
-    let (output, stats) = match ctx.model {
+    let run = match ctx.model {
         LoadedModel::Gemma4(wrapper) => {
             let Some(layer_state) = ctx.layer_state.take() else {
                 return Err(BurstOutcome::Error(format!(
@@ -1603,6 +1632,7 @@ fn run_mtp_burst(
                 Some(layer_state),
             )
             .with_prefill_start_offset(prefill_start_offset)
+            .with_prefill_chunk_size(ctx.prefill_chunk_size)
             .with_prefill_boundary(ctx.prefill_boundary);
             drive_mtp_generator(
                 adapter,
@@ -1633,6 +1663,7 @@ fn run_mtp_burst(
                     Some(layer_state),
                 )
                 .with_prefill_start_offset(prefill_start_offset)
+                .with_prefill_chunk_size(ctx.prefill_chunk_size)
                 .with_prefill_boundary(ctx.prefill_boundary);
             drive_mtp_generator(
                 adapter,
@@ -1662,7 +1693,9 @@ fn run_mtp_burst(
                     Some(layer_state),
                 )
                 .with_prefill_start_offset(prefill_start_offset)
-                .with_prefill_chunk_size(ctx.prefill_chunk_size);
+                .with_prefill_chunk_size(ctx.prefill_chunk_size)
+                .with_prefill_boundary(ctx.prefill_boundary)
+                .with_prefill_capture(ctx.prefill_capture);
             drive_mtp_generator(
                 adapter,
                 owned_drafter,
@@ -1852,6 +1885,15 @@ fn run_mtp_burst(
         }
     };
 
+    let (output, stats) = match run {
+        Ok(run) => run,
+        Err(unused_drafter) => {
+            ctx.drafter_slot.restore_unused(unused_drafter);
+            log_mtp_prefill_stopped();
+            return Err(BurstOutcome::Cancelled);
+        }
+    };
+
     // Build the adaptive-policy profile from the captured acceptance summary
     // (issue #333). Only runs that executed at least one speculative round
     // carry a timing signal; zero-round runs (immediate EOS / max_tokens=1)
@@ -1936,8 +1978,10 @@ struct DriveMtpOutput {
 /// bonus is byte-identical to the classic decode path.
 ///
 /// `cancel` is the cooperative-cancellation flag forwarded to
-/// [`MtpGenerator::generate`]; it is checked once per round so a
-/// disconnected client's burst stops occupying the worker thread
+/// [`MtpGenerator::generate`]: the target reads it during the prefill and
+/// the round loop once per round, so a disconnected client's burst stops
+/// occupying the worker thread. A prefill it stopped gives `Err` with the
+/// drafter, which was not used (issue #4377).
 ///
 /// `logprobs_config` is forwarded to [`MtpGenerator::generate`]; when
 /// enabled the returned [`DriveMtpOutput::logprobs`] carries one
@@ -1955,27 +1999,29 @@ fn drive_mtp_generator<T>(
     cancel: &AtomicBool,
     logprobs_config: &mlxcel_core::sampling::LogprobsConfig,
     profile_probe_rounds: usize,
-) -> (DriveMtpOutput, mlxcel_core::generate::GenerationStats)
+) -> Result<(DriveMtpOutput, mlxcel_core::generate::GenerationStats), Box<dyn Drafter>>
 where
     T: mlxcel_core::speculative::mtp::target::MtpTarget,
 {
     let mut generator = MtpGenerator::new(target, drafter, block_size)
         .with_profile_probe_rounds(profile_probe_rounds);
-    let (emitted, logprobs, stats) = generator.generate(
+    let Some((emitted, logprobs, stats)) = generator.generate(
         prompt,
         max_tokens,
         sampling,
         token_history,
         cancel,
         logprobs_config,
-    );
+    ) else {
+        return Err(generator.into_drafter());
+    };
     // Capture the coarse acceptance + latency summary BEFORE `into_drafter`
     // consumes the generator. Feeds the adaptive MTP policy (issue #333).
     let acceptance = generator.last_acceptance();
     // `MtpGenerator` owns the drafter by value; recover it via
     // `into_drafter` for slot-restoration.
     let recovered_drafter = generator.into_drafter();
-    (
+    Ok((
         DriveMtpOutput {
             emitted,
             logprobs,
@@ -1983,7 +2029,7 @@ where
             acceptance,
         },
         stats,
-    )
+    ))
 }
 
 /// The DFlash target's block-versus-chain exactness verdict at `block_size`
@@ -2283,8 +2329,9 @@ fn run_dflash_burst(
     // Cooperative-cancellation flag plumbed into the round-loop driver.
     // The burst owns the worker thread for its full lifetime; on a
     // client disconnect mid-burst the request side sets `seq.cancelled`
-    // and the generator bails out after the current round instead of
-    // running the whole `max_tokens` budget.
+    // and the generator bails out after the current round, or before the
+    // next piece of a prefill that has pieces, instead of running the
+    // whole `max_tokens` budget.
     let cancel: &AtomicBool = &seq.cancelled;
     // Per-token log-probability capture control. When enabled, the
     // burst returns one logprob entry per emitted token; the burst
@@ -2715,6 +2762,31 @@ pub(super) fn emit_error_and_finalize(_ctx: BurstContext<'_>, seq: SequenceInfo,
     let _ = msg;
 }
 
+/// [`emit_error_and_finalize`] for a [`BurstOutcome`] that ends the request. A
+/// cancelled one sends [`REQUEST_CANCELLED`] as it is: nothing went wrong in
+/// the burst, so it carries no burst prefix.
+fn emit_failure_and_finalize(ctx: BurstContext<'_>, seq: SequenceInfo, failure: &BurstOutcome) {
+    match failure {
+        BurstOutcome::Error(msg) => emit_error_and_finalize(ctx, seq, msg),
+        BurstOutcome::Cancelled => {
+            let _ = seq
+                .response_tx
+                .send(GenerateEvent::Error(REQUEST_CANCELLED.to_string()));
+        }
+        BurstOutcome::DeclineToClassic => {
+            debug_assert!(false, "a declined request goes back to the scheduler");
+        }
+    }
+}
+
+/// Say that a client's cancel stopped an MTP prefill.
+///
+/// Used by: the B = 1 and batched MTP bursts, the MTP slice start
+/// (`BatchScheduler::cancel_speculative_slice_start`)
+pub(crate) fn log_mtp_prefill_stopped() {
+    tracing::info!("MTP prefill stopped: request cancelled (client disconnected)");
+}
+
 // ===========================================================================
 // Batched burst (B > 1)
 // ===========================================================================
@@ -2907,6 +2979,19 @@ pub(crate) fn try_run_burst_batched(
             let mut finalized_rows = Vec::with_capacity(batch_size);
             for (seq, tokens) in seqs.into_iter().zip(rows_tokens) {
                 let seq_id = seq.seq_id;
+                if tokens.is_empty() {
+                    // Only a row cancelled during the window's prefill ends
+                    // without its first token (issue #4377).
+                    emit_failure_and_finalize(ctx.reborrow(), seq, &BurstOutcome::Cancelled);
+                    finalized_rows.push(BatchedBurstRow {
+                        seq_id,
+                        tokens_generated: 0,
+                        prompt_tokens: Vec::new(),
+                        generated_tokens: Vec::new(),
+                        healthy_finish: false,
+                    });
+                    continue;
+                }
                 // Transition Queued -> Prefilling now that the burst
                 // owned the row's lifecycle.
                 let mut seq = seq;
@@ -2972,7 +3057,7 @@ pub(crate) fn try_run_burst_batched(
             }
             Err(seqs)
         }
-        Err(BurstOutcome::Error(msg)) => {
+        Err(failure @ (BurstOutcome::Error(_) | BurstOutcome::Cancelled)) => {
             // The batched burst attempted the window but failed
             // mid-flight (drafter load failed, round loop bailed). No
             // row was transitioned to Prefilling. Surface the error to
@@ -2980,7 +3065,7 @@ pub(crate) fn try_run_burst_batched(
             let mut finalized_rows = Vec::with_capacity(batch_size);
             for seq in seqs.into_iter() {
                 let seq_id = seq.seq_id;
-                emit_error_and_finalize(ctx.reborrow(), seq, &msg);
+                emit_failure_and_finalize(ctx.reborrow(), seq, &failure);
                 // Error outcome: every row's KV cache is assumed
                 // tainted, so no donate — empty/false payload (mirrors the B = 1 arm's `BurstOutcome::Error` `BurstFinalized`).
                 finalized_rows.push(BatchedBurstRow {
@@ -3232,7 +3317,7 @@ fn run_mtp_burst_batched(
     let max_tokens = seqs[0].max_tokens.max(1);
     let row_cancel = seqs.iter().map(|s| s.cancelled.clone()).collect();
 
-    let (tokens_per_row, decode_ms, recovered_drafter) = match ctx.model {
+    let (run, recovered_drafter) = match ctx.model {
         LoadedModel::Gemma4(wrapper) => {
             let adapter =
                 Gemma4MtpBatchedTargetAdapter::new_with_block_size(wrapper, batch_size, block_size)
@@ -3287,6 +3372,13 @@ fn run_mtp_burst_batched(
         }
     };
 
+    let Some((tokens_per_row, decode_ms)) = run else {
+        // Every row left before the prefill ended.
+        ctx.drafter_slot.restore_unused(recovered_drafter);
+        log_mtp_prefill_stopped();
+        return Err(BurstOutcome::Cancelled);
+    };
+
     // The batched round loop reports only its decode slice, so the prefill
     // ended that long before now.
     let now = Instant::now();
@@ -3301,7 +3393,9 @@ fn run_mtp_burst_batched(
 /// Generator-shape-agnostic helper that drives an [`MtpBatchedGenerator`]
 /// over a `T: MtpTarget` (batched adapter) and a pre-bound drafter.
 ///
-/// Returns the per-row emitted tokens and the recovered drafter handle.
+/// Returns the per-row emitted tokens with the decode milliseconds, and the
+/// recovered drafter handle. No tokens at all when every row was cancelled
+/// before the prefill ended; the drafter was then not used (issue #4377).
 /// Mirrors [`drive_mtp_generator`] for the B > 1 path; kept generic so a
 /// future `#[cfg(test)]` mock can drive it without a real `LoadedModel`.
 fn drive_mtp_batched_generator<T>(
@@ -3312,7 +3406,7 @@ fn drive_mtp_batched_generator<T>(
     sampling: &SamplingConfig,
     block_size: usize,
     row_cancel: Vec<Arc<AtomicBool>>,
-) -> Result<(BatchedBurstTokens, f64, Box<dyn Drafter>), BurstOutcome>
+) -> Result<(Option<(BatchedBurstTokens, f64)>, Box<dyn Drafter>), BurstOutcome>
 where
     T: mlxcel_core::speculative::mtp::target::MtpTarget,
 {
@@ -3326,7 +3420,10 @@ where
     // is consumed by value. We recover it via the `into_parts`-style
     // accessor added alongside this issue.
     let recovered = generator.into_drafter();
-    Ok((run.tokens, run.stats.decode_time_ms, recovered))
+    Ok((
+        run.map(|run| (run.tokens, run.stats.decode_time_ms)),
+        recovered,
+    ))
 }
 
 /// DFlash batched burst — Qwen 3.5 text target or Qwen 3.5 VLM wrapper serving

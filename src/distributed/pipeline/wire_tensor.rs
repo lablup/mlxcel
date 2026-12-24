@@ -179,7 +179,7 @@ pub fn deserialize_wire_tensor_with_limits(
     // scalar) before the FFI call; that check is what keeps a short payload
     // from turning into a heap over-read.
     let raw = RawTensorData {
-        data: tensor.data,
+        data: tensor.data.into(),
         shape,
         dtype,
     };

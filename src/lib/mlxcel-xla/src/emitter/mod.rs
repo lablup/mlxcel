@@ -233,8 +233,9 @@ pub(crate) use phi4_audio::{
 };
 #[allow(unused_imports)]
 pub(crate) use quant_plan::{
-    HeaderEntry, XLA_QUANT_MODES, check_global_scale, checkpoint_header, header_checkpoint_tensor,
-    header_tensor, parse_quantization, resolve_header_tensor,
+    HeaderEntry, HeaderProbe, XLA_QUANT_MODES, check_global_scale, check_packed_spec,
+    checkpoint_header, header_checkpoint_tensor, header_tensor, packed_spec_biases,
+    parse_quantization, resolve_header_tensor, vision_tensor_packing,
 };
 #[allow(unused_imports)]
 pub(crate) use quant_scale::{QuantScaleDtype, resolve_quant_scale_dtype};
@@ -263,6 +264,8 @@ pub(crate) use qwen3_vl::{
 pub(crate) use config::{ExpertAct, MoeConfig, MoeScoring, SharedExpertConfig};
 #[allow(unused_imports)]
 pub(crate) use moe_families::{ExpertBank, MoeTensorNames, SharedExpertLayout};
+#[allow(unused_imports)]
+pub(crate) use moe_packed::{ExpertSlot, PackedExpertSpecs};
 // SSM mixer types (issue #3337), consumed by the probe runner and #3338.
 #[allow(unused_imports)]
 pub(crate) use config::{BcdtNorm, SSM_DEFAULT_CHUNK_SIZE, SsmConfig, SsmKind};
@@ -3550,7 +3553,9 @@ mod tests {
             .unwrap_or(4);
         let text = std::fs::read_to_string(&cfg_path).expect("read MLXCEL_DUMP_CONFIG");
         let mut cfg = Config::from_json_str(&text).expect("parse MoE config.json");
-        cfg.packed_experts = std::env::var("MLXCEL_DUMP_PACKED_EXPERTS").as_deref() == Ok("1");
+        cfg.declare_packed_experts(
+            std::env::var("MLXCEL_DUMP_PACKED_EXPERTS").as_deref() == Ok("1"),
+        );
         let dispatch = match std::env::var("MLXCEL_MOE_DISPATCH").as_deref() {
             Ok("decode") => moe::MoeDispatch::Decode,
             _ => moe::MoeDispatch::Prefill { chunk: None },

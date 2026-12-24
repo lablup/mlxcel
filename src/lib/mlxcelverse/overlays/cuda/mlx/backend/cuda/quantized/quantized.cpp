@@ -14,7 +14,10 @@
 // one 2D weight into rows in QuantizedMatmul so batched decode reads the
 // weight once instead of once per batch entry (lablup/mlxcel#2690); (6) send
 // affine one-row GatherQMM gathers (MoE decode) that would take qmm_naive to
-// the per-pair gather_qmv instead (lablup/mlxcel#2784).
+// the per-pair gather_qmv instead (lablup/mlxcel#2784); (7) give a
+// row-contiguous weight, scale or bias plane its dense strides before the
+// kernel choice, so a plane with one group per row is not refused
+// (lablup/mlxcel#4173).
 //
 // Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/quantized/quantized.cpp
 //
@@ -215,6 +218,28 @@ array flat_view(const array& src, int64_t b0, int64_t bc) {
   return v;
 }
 
+// [mlxcel #4173] `x` with the strides a dense array of its shape has, over the
+// same buffer. An axis of length 1 can carry any stride in MLX (`broadcast`
+// gives it 0, which happens when `x` has more batch axes than the plane) and
+// the array still counts as row-contiguous, but the supports_* checks in qmm.cu compare the last two strides literally.
+// The scales and biases of a plane with one group per row (K == group_size)
+// end in such an axis, so every kernel refused the plane.
+array with_dense_strides(const array& x) {
+  if (!x.flags().row_contiguous) {
+    return x;
+  }
+  Strides strides(x.ndim(), 1);
+  for (int i = static_cast<int>(x.ndim()) - 2; i >= 0; --i) {
+    strides[i] = strides[i + 1] * x.shape(i + 1);
+  }
+  if (strides == x.strides()) {
+    return x;
+  }
+  array v(x.shape(), x.dtype(), nullptr, {});
+  v.copy_shared_buffer(x, std::move(strides), x.flags(), x.data_size());
+  return v;
+}
+
 // `MLXCEL_GATHER_QMM_ONE_ROW_QMV=0` keeps one-row affine GatherQMM gathers of
 // eight or more pairs on qmm_naive (lablup/mlxcel#2784). Read once: this is on
 // the decode path.
@@ -312,11 +337,12 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   // may be non-contiguous after reshape/transpose and get rejected by every
   // supports_* check, causing a "No implementation" error.
   array x = ensure_row_contiguous(inputs[0], encoder, s);
-  array w = ensure_row_contiguous(inputs[1], encoder, s);
-  array scales = ensure_row_contiguous(inputs[2], encoder, s);
+  array w = with_dense_strides(ensure_row_contiguous(inputs[1], encoder, s));
+  array scales =
+      with_dense_strides(ensure_row_contiguous(inputs[2], encoder, s));
   std::optional<array> biases;
   if (inputs.size() > 3) {
-    biases = ensure_row_contiguous(inputs[3], encoder, s);
+    biases = with_dense_strides(ensure_row_contiguous(inputs[3], encoder, s));
   }
 
   auto supports = [&](auto&& f) {
@@ -789,13 +815,13 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   }
 
   array x = ensure_row_contiguous(inputs[0], encoder, s);
-  const array& w = inputs[1];
-  const array& scales = inputs[2];
+  const array w = with_dense_strides(inputs[1]);
+  const array scales = with_dense_strides(inputs[2]);
   // Affine gets biases at index 3, nvfp4 an optional global scale.
   std::optional<array> biases;
   std::optional<array> global_scale;
   if (mode_ == QuantizationMode::Affine) {
-    biases = inputs[3];
+    biases = with_dense_strides(inputs[3]);
   } else if (inputs.size() == 6) {
     global_scale = ensure_row_contiguous(inputs[3], encoder, s);
   }

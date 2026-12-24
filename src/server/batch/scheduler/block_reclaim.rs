@@ -79,7 +79,8 @@ pub(super) trait PagedBlockReclaimer {
     /// flight (issue #3699); its request then prefills from its local
     /// boundary. `true` when a reservation was released. Counted in
     /// [`Self::reserved_blocks`], so a view with nothing set aside keeps the
-    /// default.
+    /// default. On a decode node this also gives up the handoff import in
+    /// progress, which holds its blocks already (issue #4353).
     fn cancel_pending_restore(&mut self) -> bool {
         false
     }
@@ -361,7 +362,7 @@ impl PagedBlockReclaimer for BatchScheduler {
     }
 
     fn cancel_pending_restore(&mut self) -> bool {
-        self.cancel_one_external_restore()
+        self.cancel_one_external_restore() || self.cancel_handoff_import()
     }
 
     fn release_spare_blocks(&mut self) -> bool {

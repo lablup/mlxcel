@@ -128,12 +128,13 @@ impl MtpTarget for MockMtpTarget {
         _sampler: &SamplingConfig,
         _token_history: &[i32],
         _logprobs_config: &LogprobsConfig,
-    ) -> (
+        _cancel: &AtomicBool,
+    ) -> Option<(
         i32,
         MtpVerifyOutput,
         Option<mlxcel_core::sampling::TokenLogprobData>,
-    ) {
-        (self.first_bonus, self.build_verify_output(1), None)
+    )> {
+        Some((self.first_bonus, self.build_verify_output(1), None))
     }
 
     fn embed_token(&self, _token_id: i32) -> UniquePtr<MlxArray> {
@@ -352,14 +353,16 @@ fn run_to_completion_reference(
     let mut generator = MtpGenerator::new(target, drafter, 4);
     let (mut seq, rx) = make_slice_sequence(max_tokens);
     let token_history: Vec<i32> = Vec::new();
-    let (tokens, logprobs, _stats) = generator.generate(
-        &seq.prompt_tokens.clone(),
-        max_tokens,
-        &seq.sampling.clone(),
-        &token_history,
-        &AtomicBool::new(false),
-        &seq.logprobs_config.clone(),
-    );
+    let (tokens, logprobs, _stats) = generator
+        .generate(
+            &seq.prompt_tokens.clone(),
+            max_tokens,
+            &seq.sampling.clone(),
+            &token_history,
+            &AtomicBool::new(false),
+            &seq.logprobs_config.clone(),
+        )
+        .expect("the run is not cancelled");
     let summary = generator.last_acceptance().expect("summary");
     let tokenizer = crate::tokenizer::MlxcelTokenizer::stub();
     let mut stream = begin_burst_stream(eos, &seq, Default::default());
@@ -402,7 +405,8 @@ fn run_slices(
         /* prefill_start_offset */ 0,
         &token_history,
         Default::default(),
-    );
+    )
+    .unwrap_or_else(|_| panic!("the prefill is not cancelled"));
     let mut committed_after_each_slice = vec![job.seq.generated_tokens.clone()];
 
     // The mock target's script position must survive across slices the
@@ -449,7 +453,8 @@ pub(super) fn unfinished_slice_job(raw_id: u64) -> (MtpSliceJob, mpsc::Receiver<
         /* prefill_start_offset */ 0,
         &[],
         Default::default(),
-    );
+    )
+    .unwrap_or_else(|_| panic!("the prefill is not cancelled"));
     assert!(!job.finished(), "the scripted job must still be running");
     (job, rx)
 }
@@ -576,7 +581,8 @@ fn slice_driver_probe_rounds_run_in_first_slices() {
         0,
         &[],
         Default::default(),
-    );
+    )
+    .unwrap_or_else(|_| panic!("the prefill is not cancelled"));
     let stepping_target = MockMtpTarget::new(target_script, vec![]);
     let mut committed = vec![job.seq.generated_tokens.clone()];
     while !job.finished() {
@@ -841,7 +847,8 @@ fn run_rotation_harness(
             /* prefill_start_offset */ 0,
             &[],
             Default::default(),
-        );
+        )
+        .unwrap_or_else(|_| panic!("the prefill is not cancelled"));
         state.stepping_target = Some(
             MockMtpTarget::new(state.spec.target_script.clone(), state.spec.eos.clone())
                 .with_first_bonus(state.spec.first_bonus),

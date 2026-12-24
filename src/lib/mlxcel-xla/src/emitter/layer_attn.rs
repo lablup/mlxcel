@@ -28,7 +28,8 @@
 //!
 //! Llama 4 (#4201) stores a table for its schedule rather than its shapes:
 //! RoPE layers attend in chunks ([`AttnKind::Chunked`]) and NoPE layers
-//! attend to the full context without RoPE.
+//! attend to the full context without RoPE. gpt-oss stores one only when its
+//! `layer_types` do not alternate.
 //!
 //! The KV cache stays one `[slabs, capacity, cache_heads, cache_dim]`
 //! tensor. A table whose rows differ in shape stores a cache row as
@@ -192,7 +193,7 @@ impl Config {
 
     /// Whether the stored table has a row whose KV shape differs from the
     /// global `[n_kv, head_dim]` (Gemma 4), which flattens the cache row. A
-    /// table of global-shaped rows (Llama 4) keeps the standard row.
+    /// table of global-shaped rows (Llama 4, gpt-oss) keeps the standard row.
     #[must_use]
     pub fn table_flattens_cache(&self) -> bool {
         self.layer_attn_table.as_ref().is_some_and(|table| {

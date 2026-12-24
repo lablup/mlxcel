@@ -2528,6 +2528,20 @@ mod kv_shared_tail_trim {
     }
 }
 
+/// The KV-shared tail counts from `num_hidden_layers`, so a `layer_types` list
+/// of another length is refused before it can move the tail (#4254).
+#[test]
+fn a_layer_types_list_of_another_length_is_refused() {
+    let short = per_layer_model_args(serde_json::json!({"num_hidden_layers": 7}));
+    let err = short.validate_text_config().unwrap_err();
+    assert!(
+        err.contains("`layer_types` has 6 entries for `num_hidden_layers = 7`"),
+        "{err}"
+    );
+    let long = per_layer_model_args(serde_json::json!({"num_hidden_layers": 5}));
+    assert!(long.validate_text_config().is_err());
+}
+
 // `per_layer_config` (#3215): transformers 5.15+ writes the full-attention
 // shapes there instead of `global_head_dim` / `num_global_key_value_heads`.
 // Ports of `TestGemma4PerLayerConfig` in Blaizzy/mlx-vlm#2719.

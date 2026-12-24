@@ -52,7 +52,7 @@ fn e2b_with_wide_ple() -> Config {
 }
 
 /// The `@main` arguments of a module as `(shape, element type, location)`.
-fn signature(mlir: &str) -> Vec<(Vec<usize>, String, String)> {
+pub(super) fn signature(mlir: &str) -> Vec<(Vec<usize>, String, String)> {
     let line = mlir
         .lines()
         .find(|l| l.contains("func.func public @main("))
@@ -90,7 +90,7 @@ fn results(mlir: &str) -> Vec<String> {
 }
 
 /// A deterministic word stream per tensor name.
-fn words(name: &str, n: usize) -> Vec<u32> {
+pub(super) fn words(name: &str, n: usize) -> Vec<u32> {
     let mut state = name.bytes().fold(0x811C_9DC5_u32, |h, b| {
         (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
     });
@@ -106,7 +106,7 @@ fn words(name: &str, n: usize) -> Vec<u32> {
 
 /// f16 bits of a positive scale in `[2^-5, 2^-4)` or a bias in `(-0.5, 0.5)`,
 /// both exact in f16, bf16 and f32.
-fn metadata(name: &str, n: usize) -> Vec<u16> {
+pub(super) fn metadata(name: &str, n: usize) -> Vec<u16> {
     let exponent = if name.ends_with(".scales") { 10 } else { 12 };
     let signed = name.ends_with(".biases");
     words(name, n)
@@ -118,7 +118,7 @@ fn metadata(name: &str, n: usize) -> Vec<u16> {
         .collect()
 }
 
-fn f16_values(bits: &[u16]) -> Vec<f32> {
+pub(super) fn f16_values(bits: &[u16]) -> Vec<f32> {
     let bytes: Vec<u8> = bits.iter().flat_map(|b| b.to_le_bytes()).collect();
     crate::weights::f16_to_f32(&bytes)
 }
@@ -126,21 +126,32 @@ fn f16_values(bits: &[u16]) -> Vec<f32> {
 /// The packed projection `{stem}.weight` of logical shape `[out, in]`,
 /// dequantized by the host decoder the loader uses.
 fn host_dequant(stem: &str, out: usize, in_: usize) -> Vec<f32> {
-    let bytes = |bits: Vec<u16>| -> Vec<u8> { bits.iter().flat_map(|b| b.to_le_bytes()).collect() };
-    let in_packed = in_ * BITS / 32;
+    host_dequant_at(stem, out, in_, BITS, GROUP)
+}
+
+/// [`host_dequant`] of a projection stored at another width and group.
+pub(super) fn host_dequant_at(
+    stem: &str,
+    out: usize,
+    in_: usize,
+    bits: usize,
+    group: usize,
+) -> Vec<f32> {
+    let bytes = |half: Vec<u16>| -> Vec<u8> { half.iter().flat_map(|b| b.to_le_bytes()).collect() };
+    let in_packed = in_ * bits / 32;
     let packed: Vec<u8> = words(&format!("{stem}.weight"), out * in_packed)
         .iter()
         .flat_map(|w| w.to_le_bytes())
         .collect();
-    let groups = out * in_ / GROUP;
+    let groups = out * in_ / group;
     dequantize_affine(
         &packed,
         &bytes(metadata(&format!("{stem}.scales"), groups)),
         &bytes(metadata(&format!("{stem}.biases"), groups)),
         out,
         in_packed,
-        BITS,
-        GROUP,
+        bits,
+        group,
         false,
     )
     .expect("host dequant")
@@ -347,9 +358,13 @@ fn the_packed_ple_table_matches_the_f32_lookup() {
         super::builder::Builder::arg(i, super::builder::Ty::new(shape, elt))
     };
     let table = super::moe_packed::PackedProj {
-        packed: arg(0, vec![vocab, 3], "ui32"),
-        scales: arg(1, vec![vocab, 3], "f16"),
-        biases: arg(2, vec![vocab, 3], "f16"),
+        parts: super::moe_packed::PackedParts {
+            packed: arg(0, vec![vocab, 3], "ui32"),
+            scales: arg(1, vec![vocab, 3], "f16"),
+            format: super::moe_packed::PackedFormat::Affine {
+                biases: arg(2, vec![vocab, 3], "f16"),
+            },
+        },
         experts: None,
         out: vocab,
         in_: width,

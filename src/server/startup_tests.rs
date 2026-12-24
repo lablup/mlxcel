@@ -2093,7 +2093,7 @@ fn media_support_denies_the_frames_fallback_to_text_only_and_muse_glimmer() {
         "a text-only checkpoint must keep refusing video_url, got {text_only:?}"
     );
 
-    // Muse Glimmer refuses `--video` by name on the CLI
+    // Muse Glimmer without a video processor refuses `--video` by name on the CLI
     // (`validate_muse_glimmer_cli_unsupported_options`); admitting it here
     // alone would leave the two fronts disagreeing about one checkpoint.
     let muse = media_support_for_config(

@@ -77,12 +77,14 @@
 use crate::drafter::{Drafter, DrafterError};
 use crate::ffi::{self, MlxArray};
 use crate::generate::{GenerationStats, SamplingConfig};
+use crate::sampling::SamplerState;
 use cxx::UniquePtr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::round_loop::SpeculativeTarget;
+use super::sampled_verify::{sample_verify_rows, sample_window_row, uses_sampled_verify};
 
 /// Per-row speculative-decoding walk (B >= 1).
 ///
@@ -556,8 +558,7 @@ impl DFlashBatchedGenerator {
 
         let decode_start = Instant::now();
 
-        let sampled_verify =
-            super::sampled_verify::uses_sampled_verify(self.drafter.as_ref(), &self.sampler);
+        let sampled_verify = uses_sampled_verify(self.drafter.as_ref(), &self.sampler);
         let needs_history = sampled_verify && self.sampler.needs_token_history();
         if needs_history && prompt_tokens_per_row.is_empty() {
             return Err(DrafterError::DraftFailed {
@@ -580,6 +581,10 @@ impl DFlashBatchedGenerator {
         let mut b: Vec<i32> = first_bonus.to_vec();
         let mut emitted: Vec<usize> = vec![1; batch_size];
         let mut finished: Vec<bool> = vec![false; batch_size];
+        // Row `r`'s penalty state for the whole run (issue #4356). It absorbs
+        // each committed token once, and rebuilds itself when a clamp shortened
+        // the history it had read.
+        let mut penalty_states: Vec<Option<SamplerState>> = (0..batch_size).map(|_| None).collect();
 
         // Per-row accept layout (issue #2442). `row_valid_ends[r]` is row
         // `r`'s logical target position count: the length of the contiguous
@@ -730,20 +735,31 @@ impl DFlashBatchedGenerator {
                             &[r as i32, 0, 0],
                             &[r as i32 + 1, bs as i32, vocab],
                         );
-                        // Row 0 follows the prompt, the first bonus and
+                        let draft = &draft_tokens_per_row[r];
+                        let state = &mut penalty_states[r];
+                        // Without prompts there is no position to key a draw by.
+                        let Some(prompt) = prompt_tokens_per_row.get(r) else {
+                            return sample_verify_rows(
+                                &row_logits,
+                                draft,
+                                &self.sampler,
+                                history,
+                                state,
+                                None,
+                            )
+                            .0;
+                        };
+                        // Position 0 follows the prompt, the first bonus and
                         // the row's emitted tokens (#4135).
-                        let base_position = prompt_tokens_per_row
-                            .get(r)
-                            .map(|prompt| prompt.len() + 1 + tokens_out[r].len());
-                        super::sampled_verify::sample_verify_rows(
+                        let base_position = prompt.len() + 1 + tokens_out[r].len();
+                        sample_window_row(
                             &row_logits,
-                            &draft_tokens_per_row[r],
+                            draft,
                             &self.sampler,
                             history,
-                            &mut None,
+                            state,
                             base_position,
                         )
-                        .0
                     })
                     .collect()
             } else {
@@ -965,6 +981,10 @@ fn tokens_per_second(tokens: usize, elapsed: Duration) -> f64 {
         0.0
     }
 }
+
+#[cfg(test)]
+#[path = "round_loop_batched_sampled_tests.rs"]
+mod sampled_tests;
 
 #[cfg(test)]
 mod tests {

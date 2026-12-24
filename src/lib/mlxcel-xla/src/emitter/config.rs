@@ -44,10 +44,12 @@
 use super::builder::ProjectionLayout;
 use super::mamba1_config::mamba1_from_json;
 use super::moe_families::MoeTensorNames;
+use super::moe_packed::{ExpertSlot, PackedExpertSpecs};
 use super::recurrent_config::mamba2_from_json;
 pub use super::recurrent_config::{MixerKind, StateElem, StateTensorSpec};
 use super::recurrent_gemma_config::recurrent_gemma_from_json;
 use mlxcel_model_spec::config::parse_hf_config_json_tracked;
+use mlxcel_model_spec::quant::QuantSpec;
 
 /// The largest MoE top-k whose multi-row decode keeps aggressive fusion
 /// ([`Config::multi_row_decode_needs_default_fusion`], issue #4196).
@@ -381,7 +383,8 @@ pub enum WeightScheme {
 /// width, or the MXFP4 / NVFP4 block-float decode.
 ///
 /// `bits` / `group_size` are the top-level pair, which the packed in-graph
-/// paths run when the top-level mode is affine ([`QuantConfig::is_affine`]).
+/// paths run when the top-level mode is affine ([`QuantConfig::is_affine`]),
+/// and a MoE expert bank also when it is MXFP4 ([`QuantConfig::packs_experts`]).
 /// Built by [`QuantConfig::affine`] or from `config.json`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuantConfig {
@@ -1049,13 +1052,18 @@ pub struct Config {
     /// the loader from `MLXCEL_XLA_QUANT`; off for every test config, so the
     /// committed goldens stay byte-identical.
     pub packed_args: bool,
-    /// Whether the MoE expert bank keeps the checkpoint's packed affine tensors
+    /// Whether the MoE expert bank keeps the checkpoint's packed affine or MXFP4 tensors
     /// resident and dequantizes them in the graph (issue #3585). Set by the
     /// loader (`builder::packed_experts_with_override`, on by default for a quantized
     /// MoE checkpoint off Metal) after it confirms every expert tensor is packed;
     /// off for every parsed config, so the committed goldens stay byte-identical.
     /// Read only through [`Config::packed_expert_bank`].
     pub packed_experts: bool,
+    /// The quantization of each packed expert projection (issue #4298), set by
+    /// the loader together with `packed_experts` from the tensors themselves;
+    /// empty for every parsed config. Read only through
+    /// [`Config::packed_expert_spec`].
+    pub packed_expert_specs: PackedExpertSpecs,
     /// Whether `embed_tokens_per_layer` keeps the checkpoint's packed affine
     /// tensors resident, so a graph dequantizes only the rows its tokens gather
     /// (issue #4250). Set by the loader (`iree_packed_ple`, on for a quantized
@@ -1108,8 +1116,9 @@ pub struct Config {
     /// The RG-LRU mixer parameters of a RecurrentGemma config (issue #3356);
     /// `None` for every other family.
     pub rglru: Option<super::recurrent_gemma_config::RgLruConfig>,
-    /// The per-layer attention table of a family whose layers differ in head
-    /// size, KV-head count, value projection or RoPE table (Gemma 4, #4199).
+    /// The per-layer attention table of a family whose layers differ in shape
+    /// (Gemma 4, #4199) or in schedule (Llama 4, and gpt-oss when its
+    /// `layer_types` do not alternate).
     /// `None` for every uniform family, whose rows
     /// [`Config::layer_attn`] builds from the global fields above, so their
     /// graphs are byte-identical. Read through [`Config::layer_attn`].
@@ -1248,6 +1257,7 @@ impl Config {
             projection_layout: ProjectionLayout::OutIn,
             packed_args: false,
             packed_experts: false,
+            packed_expert_specs: PackedExpertSpecs::new(),
             packed_ple: false,
             native_head: false,
             quant_scale_dtype: super::QuantScaleDtype::F16,
@@ -1700,7 +1710,8 @@ impl Config {
         let mut attn_sinks = false;
         let mut mla: Option<MlaConfig> = None;
         // The per-layer attention table and block extras of a heterogeneous
-        // family (Gemma 4, #4199); set only through a dense family row.
+        // family (Gemma 4, #4199), set through its dense family row. gpt-oss
+        // stores a table for a schedule that does not alternate.
         let mut layer_attn_table = None;
         let mut value_norm = false;
         let mut layer_scalar = false;
@@ -2086,8 +2097,15 @@ impl Config {
                 attn_o_bias = ab;
                 attn_sinks = true;
                 tie_default = false;
-                (sliding_window, sliding_pattern) =
-                    super::moe_families::gpt_oss_attention_schedule(v, n_layers)?;
+                let schedule = super::moe_families::gpt_oss_attention_schedule(
+                    v,
+                    n_layers,
+                    u("num_key_value_heads")?,
+                    head_dim,
+                )?;
+                sliding_window = schedule.sliding_window;
+                sliding_pattern = schedule.sliding_pattern;
+                layer_attn_table = schedule.table;
             }
             other => {
                 // The table families are listed from the table itself, so a
@@ -2510,6 +2528,7 @@ impl Config {
             projection_layout: ProjectionLayout::OutIn,
             packed_args: false,
             packed_experts: false,
+            packed_expert_specs: PackedExpertSpecs::new(),
             packed_ple: false,
             native_head: false,
             quant_scale_dtype: super::QuantScaleDtype::F16,
@@ -2604,15 +2623,16 @@ impl Config {
             && self.short_conv.is_none()
     }
 
-    /// Whether an MLX affine-quantized MoE expert bank can stay packed on device
-    /// (issue #3585): a quantized checkpoint with a MoE config. Independent of
+    /// Whether an MLX affine or MXFP4 MoE expert bank can stay packed on device
+    /// (issues #3585, #4249): a quantized checkpoint with a MoE config, in a
+    /// mode the graph dequantizes ([`QuantConfig::packs_experts`]). Independent of
     /// [`Self::supports_packed_quant`], which excludes MoE and SSM configs for the
     /// attention / MLP projections; the expert bank is a separate gate so a hybrid
     /// such as Nemotron-H keeps its other weights f32 while the bank stays packed.
     pub(crate) fn supports_packed_experts(&self) -> bool {
         self.quantization
             .as_ref()
-            .is_some_and(QuantConfig::is_affine)
+            .is_some_and(QuantConfig::packs_experts)
             && self.moe.is_some()
     }
 
@@ -2631,6 +2651,40 @@ impl Config {
     /// declared args and the uploaded buffers always agree (issue #3585).
     pub(crate) fn packed_expert_bank(&self) -> bool {
         self.packed_experts && self.supports_packed_experts()
+    }
+
+    /// The quantization the packed projection `slot` of `layer` is declared,
+    /// uploaded and dequantized with, `None` when the bank is not packed: the
+    /// spec the loader resolved for the tensor, else the top-level one.
+    pub(crate) fn packed_expert_spec(&self, layer: usize, slot: ExpertSlot) -> Option<QuantSpec> {
+        let quant = self
+            .quantization
+            .as_ref()
+            .filter(|_| self.packed_expert_bank())?;
+        let resolved = self.packed_expert_specs.get(&(layer, slot)).copied();
+        Some(resolved.unwrap_or_else(|| quant.packed_spec()))
+    }
+
+    /// Keep the expert bank packed with these per-tensor specs, or (`None`)
+    /// as f32. Sets the flag and the table together, so they agree.
+    pub(crate) fn set_packed_experts(&mut self, specs: Option<PackedExpertSpecs>) {
+        self.packed_experts = specs.is_some();
+        self.packed_expert_specs = specs.unwrap_or_default();
+    }
+
+    /// Set [`Self::packed_experts`] with every projection in the top-level spec
+    /// and the scale type its mode implies: uint8 for an MXFP4 bank, unchanged
+    /// for an affine one. For a config that no checkpoint backs (a fixture or a
+    /// graph dump); the loader reads both from the tensors instead.
+    pub(crate) fn declare_packed_experts(&mut self, packed: bool) {
+        self.set_packed_experts(packed.then(PackedExpertSpecs::new));
+        let affine = self
+            .quantization
+            .as_ref()
+            .is_some_and(QuantConfig::is_affine);
+        if self.packed_expert_bank() && !affine {
+            self.quant_scale_dtype = super::QuantScaleDtype::U8;
+        }
     }
 
     /// Whether the checkpoint's packing matches the native ROCm GEMV kernel

@@ -164,6 +164,26 @@ impl ModelArgs {
     }
 }
 
+/// The `text_config` of a Mistral 3 wrapper as a config of its own.
+///
+/// A wrapper may declare `tie_word_embeddings` and `quantization` only at its
+/// root: Devstral Small 2 stores an untied head and says so nowhere else
+/// (#4358). `text_config` wins where it has the key.
+///
+/// Used by: both text-only `mistral3` + `ministral3` load routes
+pub(crate) fn wrapper_text_config(config: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let mut text_config = config
+        .get("text_config")
+        .cloned()
+        .ok_or("Missing text_config in VLM wrapper config")?;
+    crate::models::inherit_config_keys_if_missing(
+        &mut text_config,
+        config,
+        &["tie_word_embeddings", "quantization"],
+    )?;
+    Ok(text_config)
+}
+
 // Llama 4 Attention Scaling.
 /// Compute Llama 4 attention scale per position
 /// scale = 1 + beta * ln(1 + floor(pos / max_pos))
@@ -171,9 +191,10 @@ impl ModelArgs {
 /// Used by: Ministral 3 generation and the ERNIE-Image text conditioner and
 /// prompt enhancer (`Ministral3Model::forward_hidden_states`),
 /// Nemotron-3-Embed (`crate::models::ministral3_embedding`), which needs the
-/// same schedule at offset 0 for its single bidirectional prefill, and the
+/// same schedule at offset 0 for its single bidirectional prefill, the
 /// Nemotron-Labs-Diffusion block-diffusion forward
-/// (`crate::models::nemotron_labs_diffusion`).
+/// (`crate::models::nemotron_labs_diffusion`), and the Llama 3 attention behind
+/// the Mistral 3 VLM (`crate::models::rope_utils::Llama4QueryScale`).
 pub(crate) fn get_llama4_attn_scale(
     size: i32,
     offset: i32,
@@ -1028,10 +1049,7 @@ impl Ministral3Model {
         let config: serde_json::Value = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
-        let mut text_config = config
-            .get("text_config")
-            .cloned()
-            .ok_or("Missing text_config in VLM wrapper config")?;
+        let mut text_config = wrapper_text_config(&config)?;
         // A per-tensor FP8 checkpoint declares its quantization as
         // `quantization_config` on the wrapper, which this route does not
         // inherit, so the declaration is read from the wrapper and the `mxfp8`

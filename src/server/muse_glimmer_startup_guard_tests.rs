@@ -396,7 +396,7 @@ fn muse_glimmer_1_5_vlm_takes_only_its_dflash2_drafter() {
 }
 
 /// Glimmer 1.5 declares a video processor and advertises native video
-/// (issue #4131); 1.0 (above) keeps video off.
+/// (issue #4131); a checkpoint without one (above) keeps video off.
 #[test]
 fn muse_glimmer_1_5_advertises_native_video() {
     let _env_guard = crate::test_support::env_lock::env_lock();
@@ -412,6 +412,34 @@ fn muse_glimmer_1_5_advertises_native_video() {
         (
             "processor_config.json",
             r#"{"video_processor":{"patch_size":14,"merge_size":2,"temporal_patch_size":2,"video_compression_ratio":4}}"#,
+        ),
+    ] {
+        if let Err(err) = std::fs::write(model.path().join(name), body) {
+            panic!("failed to write {name}: {err}");
+        }
+    }
+    let media = detect_model_media_support(model.path());
+    assert!(media.video_native && media.video());
+    assert!(!media.video_frames_fallback);
+}
+
+/// The original Glimmer 1.0 release declares the video processor without a
+/// compression ratio and advertises native video too (issue #4323).
+#[test]
+fn muse_glimmer_1_0_release_advertises_native_video() {
+    let _env_guard = crate::test_support::env_lock::env_lock();
+    let model = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(err) => panic!("failed to create temp model dir: {err}"),
+    };
+    for (name, body) in [
+        (
+            "config.json",
+            r#"{"model_type":"muse_glimmer","vision_config":{"model_type":"muse_glimmer_vision"}}"#,
+        ),
+        (
+            "processor_config.json",
+            r#"{"video_processor":{"patch_size":14,"merge_size":2,"temporal_patch_size":2,"max_video_frame_tokens":144,"video_processor_type":"MuseGlimmerVideoProcessor"}}"#,
         ),
     ] {
         if let Err(err) = std::fs::write(model.path().join(name), body) {

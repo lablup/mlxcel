@@ -289,12 +289,12 @@ fn generate_synthetic_entries(config: &TransferBenchConfig) -> Vec<SerializableC
 
             SerializableCacheEntry {
                 keys: Some(RawTensorData {
-                    data: key_data,
+                    data: key_data.into(),
                     shape: shape.clone(),
                     dtype: 9, // FLOAT16
                 }),
                 values: Some(RawTensorData {
-                    data: value_data,
+                    data: value_data.into(),
                     shape: shape.clone(),
                     dtype: 9, // FLOAT16
                 }),

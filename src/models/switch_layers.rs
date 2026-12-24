@@ -2555,8 +2555,8 @@ pub(crate) fn scatter_unsort(
 
 /// Weighted sum over selected expert outputs while preserving the residual dtype.
 ///
-/// Used by: BailingMoe, DeepSeek, DeepSeekV3, DeepSeekV32, ExaOneMoe,
-///          Ernie4_5Moe, GLM4Moe, GLM4MoeLite, GptOss, HunyuanMoe, Jamba,
+/// Used by: BailingMoe, DeepSeek, DeepSeekV2, DeepSeekV3, DeepSeekV32,
+///          ExaOneMoe, Ernie4_5Moe, GLM4Moe, GLM4MoeLite, GptOss, HunyuanMoe, Jamba,
 ///          KimiK3, KimiLinear, Laguna, MiniMax, Mistral4, Mixtral, Moondream3,
 ///          OLMoE, PhiMoE, Qwen2Moe, Qwen3Moe, Qwen3Next, Qwen3VLMoe, Qwen4Exp,
 ///          SolarOpen, Step3p5
@@ -2703,13 +2703,23 @@ pub enum GroupMaskFill {
     NegInf,
 }
 
+/// How [`group_mask_scores_by`] ranks the expert groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupScore {
+    /// The sum of a group's two largest scores (DeepSeek-V3).
+    TopTwoSum,
+    /// A group's largest score (DeepSeek-V2 `group_limited_greedy`).
+    Max,
+}
+
 /// Group-based expert masking for MoE gates with n_group > 1.
 ///
 /// Selects the top `topk_group` expert groups (by sum of up to two highest scores per group)
 /// and fills the scores of experts in non-selected groups with `0.0`.
 ///
-/// Used by: AfMoE, DeepSeekV3, DeepSeekV32, Dots1, ExaOneMoe, GLM4Moe,
-///          GLM4MoeLite, HyV4Moe, MiMoV2Flash, SolarOpen.
+/// Used by: AfMoE, DeepSeekV3 (and DeepSeekV2's sigmoid router, which runs its
+///          gate), DeepSeekV32, Dots1, ExaOneMoe, GLM4Moe, GLM4MoeLite,
+///          HyV4Moe, MiMoV2Flash, SolarOpen.
 ///
 /// # Bounds
 ///
@@ -2759,6 +2769,20 @@ pub fn group_mask_scores_with_fill(
     topk_group: i32,
     fill: GroupMaskFill,
 ) -> UniquePtr<MlxArray> {
+    group_mask_scores_by(scores, n_group, topk_group, GroupScore::TopTwoSum, fill)
+}
+
+/// [`group_mask_scores_with_fill`] with a caller-chosen group ranking. The
+/// bounds and the unmasked fallback of [`group_mask_scores`] apply.
+///
+/// Used by: [`group_mask_scores_with_fill`] (`TopTwoSum`), DeepSeekV2 (`Max`).
+pub fn group_mask_scores_by(
+    scores: &MlxArray,
+    n_group: i32,
+    topk_group: i32,
+    group_score: GroupScore,
+    fill: GroupMaskFill,
+) -> UniquePtr<MlxArray> {
     let shape = mlxcel_core::array_shape(scores);
     let experts_per_group = match group_mask_plan(&shape, n_group, topk_group) {
         Ok(experts_per_group) => experts_per_group,
@@ -2775,15 +2799,17 @@ pub fn group_mask_scores_with_fill(
     // Unflatten: [n, n_experts] -> [n, n_group, experts_per_group]
     let grouped = mlxcel_core::reshape(scores, &[n, n_group, experts_per_group]);
 
-    // A singleton already is its group's score. For wider groups, sum the top two.
-    let group_scores = if experts_per_group == 1 {
-        mlxcel_core::copy(&grouped)
-    } else {
-        let neg_grouped = mlxcel_core::negative(&grouped);
-        let part_idx = mlxcel_core::argpartition(&neg_grouped, 1, -1);
-        let top2_idx = slice_axis(&part_idx, -1, 0, 2);
-        let top2_vals = mlxcel_core::take_along_axis(&grouped, &top2_idx, -1);
-        mlxcel_core::sum_axis(&top2_vals, -1, true)
+    // [n, n_group, 1]. A singleton already is its group's score.
+    let group_scores = match group_score {
+        _ if experts_per_group == 1 => mlxcel_core::copy(&grouped),
+        GroupScore::Max => mlxcel_core::max_axis(&grouped, -1, true),
+        GroupScore::TopTwoSum => {
+            let neg_grouped = mlxcel_core::negative(&grouped);
+            let part_idx = mlxcel_core::argpartition(&neg_grouped, 1, -1);
+            let top2_idx = slice_axis(&part_idx, -1, 0, 2);
+            let top2_vals = mlxcel_core::take_along_axis(&grouped, &top2_idx, -1);
+            mlxcel_core::sum_axis(&top2_vals, -1, true)
+        }
     };
 
     // Find bottom-k groups to drop (k = n_group - topk_group)

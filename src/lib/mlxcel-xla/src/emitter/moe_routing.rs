@@ -37,7 +37,7 @@ pub(crate) struct Route {
     pub weights: Vec<Val>,
     /// The softmax router's `[N, E]` zeros, built before the picks; the sigmoid
     /// router builds its zeros with the combine matrix instead.
-    zeros: Option<Val>,
+    pub zeros: Option<Val>,
 }
 
 /// The softmax router's top-k [`Route`]: for each pick, the selected expert and
