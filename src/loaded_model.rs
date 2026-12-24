@@ -801,6 +801,19 @@ impl LanguageModel for LoadedModel {
         delegate_language_model!(self, rope_table_regime(total_prompt_len))
     }
 
+    fn extend_prompt_embeddings(
+        &self,
+        seq_id: Option<mlxcel_core::cache::SequenceId>,
+        prompt: &mlxcel_core::MlxArray,
+        generated: &[i32],
+    ) -> Option<UniquePtr<mlxcel_core::MlxArray>> {
+        delegate_language_model!(self, extend_prompt_embeddings(seq_id, prompt, generated))
+    }
+
+    fn rope_table_threshold(&self) -> Option<usize> {
+        delegate_language_model!(self, rope_table_threshold())
+    }
+
     fn snapshot_sequence_state(
         &self,
         seq_id: mlxcel_core::cache::SequenceId,

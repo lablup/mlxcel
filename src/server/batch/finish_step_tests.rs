@@ -124,6 +124,7 @@ fn scenarios() -> Vec<Scenario> {
             context: ContextBound {
                 max_kv_size: Some(8),
                 context_shift: false,
+                rope_threshold: None,
             },
             ..scenario(
                 "context bound",

@@ -516,3 +516,134 @@ fn the_pair_rule_names_the_side_that_cannot_roll_back() {
             .is_some_and(|problem| problem.starts_with("the draft model"))
     );
 }
+
+/// [`Walk`] with a RoPE table threshold, recording what each forward saw:
+/// its width, the offset it started at and the announced span.
+struct Spanned {
+    walk: Walk,
+    threshold: Option<usize>,
+    forwards: std::cell::RefCell<Vec<(i32, i32, Option<i32>)>>,
+}
+
+impl Spanned {
+    fn new(threshold: Option<usize>) -> Self {
+        Self {
+            walk: Walk::new(1),
+            threshold,
+            forwards: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    fn take(&self) -> Vec<(i32, i32, Option<i32>)> {
+        self.forwards.take()
+    }
+}
+
+impl LanguageModel for Spanned {
+    fn forward(
+        &self,
+        input_ids: &MlxArray,
+        caches: &mut [KVCache],
+        mask: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
+        self.forwards.borrow_mut().push((
+            ffi::array_shape(input_ids)[1],
+            caches[0].offset,
+            crate::prefill_span::current(),
+        ));
+        self.walk.forward(input_ids, caches, mask)
+    }
+
+    fn make_caches(&self) -> Vec<KVCache> {
+        self.walk.make_caches()
+    }
+
+    fn num_layers(&self) -> usize {
+        self.walk.num_layers()
+    }
+
+    fn eos_token_ids(&self) -> Vec<i32> {
+        Vec::new()
+    }
+
+    fn supports_batching(&self) -> bool {
+        true
+    }
+
+    fn supports_padded_prefill(&self) -> bool {
+        true
+    }
+
+    fn rope_table_threshold(&self) -> Option<usize> {
+        self.threshold
+    }
+}
+
+/// Every forward that feeds a part of the context, through `catch_up` and
+/// through `draft_block`, sees the whole context's length; the proposals after
+/// it are decode steps and see none (#4381).
+#[test]
+fn context_forwards_announce_the_whole_context() {
+    let model = Spanned::new(None);
+    let sampling = SamplingConfig::greedy();
+    let hidden = ffi::from_slice_i32(&[0], &[1]);
+    let mut state = DraftModelState::new(&model).unwrap();
+    let mut drafter = FullModelDrafter::new(&model, &mut state);
+    let prompt: Vec<i32> = (0..9).map(|t| t % VOCAB as i32).collect();
+    drafter
+        .prefill_from_target_hidden(&prompt, &hidden, 3, &sampling)
+        .unwrap();
+    drafter.catch_up(4).unwrap();
+    drafter.catch_up(4).unwrap();
+    assert_eq!(model.take(), vec![(4, 0, Some(10)), (4, 4, Some(10))]);
+    drafter.draft_block(3, None, 2, &sampling).unwrap();
+    assert_eq!(model.take(), vec![(2, 8, Some(10)), (1, 10, None)]);
+    assert_eq!(crate::prefill_span::current(), None);
+
+    // `draft_block` alone splits a tail longer than one prefill chunk.
+    let long: Vec<i32> = (0..crate::prefill_plan::prefill_chunk_len() as i32 + 5)
+        .map(|t| t % VOCAB as i32)
+        .collect();
+    drafter
+        .prefill_from_target_hidden(&long, &hidden, 3, &sampling)
+        .unwrap();
+    drafter.draft_block(3, None, 1, &sampling).unwrap();
+    let forwards = model.take();
+    assert_eq!(forwards.len(), 2, "{forwards:?}");
+    let span = Some(long.len() as i32 + 1);
+    assert!(forwards.iter().all(|f| f.2 == span), "{forwards:?}");
+}
+
+/// A context that outgrows the draft model's RoPE threshold is fed again from
+/// its first token, once, and no block feeds a proposal across the threshold.
+#[test]
+fn a_context_past_the_rope_threshold_is_fed_again() {
+    let model = Spanned::new(Some(6));
+    let sampling = SamplingConfig::greedy();
+    let hidden = ffi::from_slice_i32(&[0], &[1]);
+    let mut state = DraftModelState::new(&model).unwrap();
+    let mut drafter = FullModelDrafter::new(&model, &mut state);
+    drafter
+        .prefill_from_target_hidden(&[1, 2, 3], &hidden, 4, &sampling)
+        .unwrap();
+    // Context of 4: two fed proposals reach position 6, the third is only
+    // proposed.
+    let draft = drafter.draft_block(4, None, 8, &sampling).unwrap();
+    assert_eq!(draft, vec![5, 0, 1]);
+    assert_aligned(drafter.state, 6);
+    model.take();
+    drafter
+        .accept_verified_tokens(&hidden, &draft, 3, &[5, 0, 1, 2], &sampling)
+        .unwrap();
+    assert_aligned(drafter.state, 0);
+    assert_eq!(drafter.state.catch_up_ticks(8, 4), 2, "all eight are owed");
+
+    let draft = drafter.draft_block(2, None, 2, &sampling).unwrap();
+    assert_eq!(draft, vec![3, 4]);
+    assert_eq!(model.take(), vec![(8, 0, Some(8)), (1, 8, None)]);
+    drafter
+        .accept_verified_tokens(&hidden, &draft, 2, &[3, 4, 5], &sampling)
+        .unwrap();
+    // Past the threshold the caches only grow.
+    assert_aligned(drafter.state, 9);
+}

@@ -27,7 +27,7 @@ use super::phi3::tests::{quantize_projections, tiny_longrope_model_with};
 use super::phimoe::PhiMoeModel;
 
 /// `original_max_position_embeddings` of every model here.
-const L: usize = 3;
+pub(super) const L: usize = 3;
 const TOKENS: [i32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 
 /// PhiMoE counterpart of the tiny Phi-3: one layer, four experts, `L = 3`.
@@ -108,7 +108,7 @@ fn tiny_phimoe(quantized: bool) -> PhiMoeModel {
     PhiMoeModel::from_weights(&weights, &args).expect("tiny phimoe builds")
 }
 
-fn models() -> Vec<(&'static str, Box<dyn LanguageModel>)> {
+pub(super) fn models() -> Vec<(&'static str, Box<dyn LanguageModel>)> {
     vec![
         ("phi3", Box::new(tiny_longrope_model_with(false))),
         ("phi3 4-bit", Box::new(tiny_longrope_model_with(true))),
@@ -117,11 +117,11 @@ fn models() -> Vec<(&'static str, Box<dyn LanguageModel>)> {
     ]
 }
 
-fn input(tokens: &[i32]) -> UniquePtr<MlxArray> {
+pub(super) fn input(tokens: &[i32]) -> UniquePtr<MlxArray> {
     mlxcel_core::from_slice_i32(tokens, &[1, tokens.len() as i32])
 }
 
-fn floats(array: &MlxArray) -> Vec<f32> {
+pub(super) fn floats(array: &MlxArray) -> Vec<f32> {
     let array = mlxcel_core::astype(array, mlxcel_core::dtype::FLOAT32);
     mlxcel_core::array_to_raw_bytes(&array)
         .chunks_exact(4)
@@ -142,7 +142,7 @@ fn cached_keys(caches: &[KVCache]) -> Vec<f32> {
 
 /// Largest absolute difference. `f32::max` drops NaN, so non-finite values
 /// are refused first.
-fn gap(a: &[f32], b: &[f32]) -> f32 {
+pub(super) fn gap(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
     assert!(a.iter().chain(b).all(|v| v.is_finite()));
     a.iter()

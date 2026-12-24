@@ -358,7 +358,9 @@ impl PagedBlockReclaimer for BatchScheduler {
     }
 
     fn reserved_blocks(&self) -> usize {
-        self.chunked_prefill_reserved_blocks() + self.external_prefix_reserved_blocks()
+        self.chunked_prefill_reserved_blocks()
+            + self.external_prefix_reserved_blocks()
+            + self.rope_reencode_reserved_blocks()
     }
 
     fn cancel_pending_restore(&mut self) -> bool {

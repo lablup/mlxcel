@@ -643,6 +643,29 @@ impl LanguageModel for Phi4MMVLModel {
         self.text_model.make_caches()
     }
 
+    /// The new array keeps the request's LoRA adapter: the prefill reads the
+    /// mode from the array it is given, and falls back to the text mode for
+    /// one it does not know.
+    fn extend_prompt_embeddings(
+        &self,
+        seq_id: Option<SequenceId>,
+        prompt: &MlxArray,
+        generated: &[i32],
+    ) -> Option<UniquePtr<MlxArray>> {
+        let extended = self
+            .text_model
+            .extend_prompt_embeddings(seq_id, prompt, generated)?;
+        self.request_modes
+            .register_embeddings(extended.as_ref()?, self.request_modes.decode_mode(seq_id));
+        Some(extended)
+    }
+
+    /// The text model picks its LongRoPE table from the sequence length, so
+    /// the prompt cache and the decode drivers need its threshold.
+    fn rope_table_threshold(&self) -> Option<usize> {
+        self.text_model.rope_table_threshold()
+    }
+
     fn num_layers(&self) -> usize {
         self.text_model.num_layers()
     }

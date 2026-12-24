@@ -44,6 +44,10 @@ pub(crate) struct ContextBound {
     pub(crate) max_kv_size: Option<usize>,
     /// Whether context shifting trims the window instead of stopping.
     pub(crate) context_shift: bool,
+    /// The model's RoPE table threshold, if it switches tables
+    /// (`LanguageModel::rope_table_threshold`). It stops no row; a verify
+    /// block must not reach across it (#4381).
+    pub(crate) rope_threshold: Option<usize>,
 }
 
 impl ContextBound {
@@ -66,8 +70,9 @@ impl ContextBound {
     }
 
     /// The most proposals a verify round may forward for a still-decoding
-    /// sequence before [`Self::stop_due`] would end it, or `None` when no
-    /// stop bound applies (#2255).
+    /// sequence before [`Self::stop_due`] would end it or the model's RoPE
+    /// table threshold is reached, or `None` when neither bound applies
+    /// (#2255).
     ///
     /// The round's state holds `prompt + generated - 1` positions and the
     /// forward appends `k + 1`, emitting tokens `generated + 1` through
@@ -83,11 +88,23 @@ impl ContextBound {
         generated_len: usize,
         is_vlm: bool,
     ) -> Option<usize> {
-        if self.context_shift || is_vlm {
-            return None;
+        let bound = match self.max_kv_size {
+            Some(max) if !self.context_shift && !is_vlm => {
+                Some(max.saturating_sub(prompt_len + generated_len + 2))
+            }
+            _ => None,
+        };
+        // The `k + 1` appended positions stay at or below the threshold; at
+        // it (`held == threshold`) the row takes a plain step.
+        let held = (prompt_len + generated_len).saturating_sub(1);
+        let table = self
+            .rope_threshold
+            .and_then(|threshold| threshold.checked_sub(held))
+            .map(|left| left.saturating_sub(1));
+        match (bound, table) {
+            (Some(bound), Some(table)) => Some(bound.min(table)),
+            (bound, table) => bound.or(table),
         }
-        let max = self.max_kv_size?;
-        Some(max.saturating_sub(prompt_len + generated_len + 2))
     }
 }
 
