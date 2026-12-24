@@ -17,7 +17,7 @@
 //! response shape).
 
 use std::path::PathBuf;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -33,6 +33,7 @@ use crate::server::decision_model::{
 };
 use crate::server::decision_worker::DecisionWorkerProvider;
 use crate::server::{AppState, ChatTemplateProcessor, ModelProvider, ServerConfig, create_app};
+use crate::test_support::log_capture::LogCapture;
 use crate::tokenizer::MlxcelTokenizer;
 
 const STUB_MODEL_ID: &str = "stub-decider";
@@ -399,6 +400,83 @@ async fn provider_failures_map_to_503_504_and_a_generic_500() {
             assert_eq!(body["error"]["message"], "Decider takes 2 to 255 options");
         }
     }
+}
+
+/// A provider that says when a prediction starts and fails it when released.
+struct GatedFailingProvider {
+    started: mpsc::Sender<()>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl DecisionModelProvider for GatedFailingProvider {
+    fn predict(
+        &self,
+        _state: Option<Value>,
+        _questions: Vec<(String, Question)>,
+        _media: DecisionMedia,
+        _temp_files: Vec<crate::multimodal::video::PrivateTempDir>,
+    ) -> Result<DecisionResult, DecisionProviderError> {
+        self.started.send(()).expect("the test is listening");
+        let _ = self
+            .release
+            .lock()
+            .expect("release lock")
+            .recv_timeout(Duration::from_secs(10));
+        Err(DecisionProviderError::Internal("late worker detail".into()))
+    }
+
+    fn model_id(&self) -> &str {
+        "gated-decider"
+    }
+
+    fn created_at(&self) -> i64 {
+        0
+    }
+
+    fn decision_types(&self) -> &[QuestionKind] {
+        &[QuestionKind::Choice]
+    }
+
+    fn decision_media(&self) -> &[MediaKind] {
+        &[]
+    }
+
+    fn shutdown_and_wait(&self, _timeout: Duration) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// A client that disconnects drops the handler, not the prediction. What the
+/// prediction then fails with is still logged (issue #4404).
+#[test]
+fn a_failure_after_the_client_disconnected_is_logged() {
+    let capture = LogCapture::new();
+    let runtime_capture = capture.clone();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .on_thread_start(move || runtime_capture.attach_current_thread())
+        .build()
+        .expect("runtime builds");
+    let (started_tx, started) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let provider: Arc<dyn DecisionModelProvider> = Arc::new(GatedFailingProvider {
+        started: started_tx,
+        release: Mutex::new(release_rx),
+    });
+    let request = json!({"state": "hi", "questions": {"q": {"criteria": ["a", "b"]}}});
+    let handler = runtime.spawn(post(app_with(Some(provider)), request));
+    started
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the prediction starts");
+    handler.abort();
+    let aborted = runtime.block_on(handler).expect_err("the handler is gone");
+    assert!(aborted.is_cancelled(), "{aborted}");
+    release.send(()).expect("the prediction is waiting");
+    // Dropping the runtime waits for the prediction's blocking task.
+    drop(runtime);
+    let log = capture.text();
+    assert_eq!(log.matches("late worker detail").count(), 1, "{log}");
 }
 
 #[tokio::test]

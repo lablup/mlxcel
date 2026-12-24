@@ -21,6 +21,7 @@ use mlxcel_core::session::{
 
 use super::*;
 use crate::audio::{AudioSourceKind, AudioWaveformBatch};
+use crate::test_support::log_capture::LogCapture;
 
 fn wav_pcm16_at(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
     let data_len = samples.len() * 2;
@@ -304,14 +305,19 @@ impl AudioFeatureProducer for PanicOnce {
 
 #[test]
 fn panic_and_oversize_reject_only_the_affected_request() {
-    let stage = AudioPreprocessStage::spawn(
-        PanicOnce(false),
+    let capture = LogCapture::new();
+    let worker_capture = capture.clone();
+    let stage = AudioPreprocessStage::spawn_with_loader(
         AudioPreprocessLimits {
             queue_depth: 2,
             max_queued_encoded_bytes: 256,
             ..AudioPreprocessLimits::default()
         },
         Arc::new(BatchObservability::new()),
+        move || {
+            worker_capture.attach_current_thread();
+            Ok(PanicOnce(false))
+        },
     )
     .unwrap();
     assert!(matches!(
@@ -320,10 +326,17 @@ fn panic_and_oversize_reject_only_the_affected_request() {
     ));
     assert_eq!(stage.metrics().snapshot().reject_memory_limit, 1);
     stage.try_submit(job(1, 8)).unwrap();
-    assert!(matches!(
-        stage.recv().unwrap().outcome,
-        AudioPreprocessOutcome::Failed(AudioStageError::FeaturePanic { .. })
-    ));
+    let AudioPreprocessOutcome::Failed(error @ AudioStageError::FeaturePanic { .. }) =
+        stage.recv().unwrap().outcome
+    else {
+        panic!("a producer panic must be reported as a feature panic");
+    };
+    assert_eq!(
+        error.to_string(),
+        "audio feature preprocessing panicked for gemma3n",
+        "the client text must not carry the panic message"
+    );
+    capture.assert_one_error_line("synthetic feature panic");
     assert_eq!(stage.metrics().snapshot().reject_feature_panic, 1);
     assert!(stage.is_healthy(), "per-request panic must not kill worker");
     stage.try_submit(job(2, 8)).unwrap();
@@ -351,6 +364,61 @@ fn panic_and_oversize_reject_only_the_affected_request() {
     ));
     assert_eq!(stage.metrics().snapshot().queued_encoded_bytes, 0);
     assert_eq!(stage.metrics().snapshot().in_flight_host_bytes, 0);
+}
+
+/// The clips and images are decoded on the worker too. A panic there is
+/// logged and contained like one in the feature producer.
+#[test]
+fn a_decode_panic_rejects_only_the_affected_request() {
+    let capture = LogCapture::new();
+    let worker_capture = capture.clone();
+    let stage = AudioPreprocessStage::spawn_with_loader(
+        AudioPreprocessLimits::default(),
+        Arc::new(BatchObservability::new()),
+        move || {
+            worker_capture.attach_current_thread();
+            // Its one panic is behind it, so this producer only answers.
+            Ok(PanicOnce(true))
+        },
+    )
+    .unwrap();
+    // No loaded policy has a zero hop. It stands in for a decoder that panics:
+    // counting the clip's frames divides by it.
+    let mut panicking = job(1, 8);
+    panicking.policy.family = "inkling";
+    panicking.policy.frame_hop_samples = 0;
+    stage.try_submit(panicking).unwrap();
+    let result = stage.recv().expect("the worker survives the panic");
+    assert!(matches!(
+        result.outcome,
+        AudioPreprocessOutcome::Failed(AudioStageError::FeaturePanic { .. })
+    ));
+    drop(result);
+    capture.assert_one_error_line("divide by zero");
+    stage.try_submit(job(2, 8)).unwrap();
+    assert!(matches!(
+        stage.recv().unwrap().outcome,
+        AudioPreprocessOutcome::Prepared(_)
+    ));
+    let snapshot = stage.metrics().snapshot();
+    assert_eq!(snapshot.reject_feature_panic, 1);
+    assert_eq!(snapshot.queued_encoded_bytes, 0);
+    assert_eq!(snapshot.in_flight_host_bytes, 0);
+}
+
+#[test]
+fn a_startup_panic_is_reported_with_its_message() {
+    let Err(error) = AudioPreprocessStage::spawn_with_loader(
+        AudioPreprocessLimits::default(),
+        Arc::new(BatchObservability::new()),
+        || -> Result<PanicOnce, String> { panic!("synthetic startup panic") },
+    ) else {
+        panic!("a panicking loader must fail the stage");
+    };
+    assert_eq!(
+        error,
+        "audio feature producer panicked during startup: synthetic startup panic"
+    );
 }
 
 #[test]
