@@ -818,7 +818,7 @@ Apple M3 Ultra, macOS 27.2.1, IREE 3.14.0, RWKV7 0.1B, context capacity 256. The
 | f32, after | 0.1 ms x 12 | 5.6% | 16.0 ms |
 | f16, after | not timed | not timed | 15.4 ms |
 
-Dispatch times come from `iree-benchmark-module` on the modules that `--iree-hal-dump-executable-benchmarks-to` writes, one executable at a time. Step times use the same tool on the whole graph with zero inputs. One of about 90 executables, the `48x64x64` recurrence matvec, is missing from the dispatch times because its benchmark module does not finish compiling. The whole-step times include it.
+Dispatch times come from `iree-benchmark-module` on the modules that `--iree-hal-dump-executable-benchmarks-to` writes, one executable at a time. Step times use the same tool on the whole graph with zero inputs. One of about 90 executables, the `48x64x64` recurrence matvec, is missing from the dispatch times because its benchmark module does not finish compiling. The whole-step times include it. The third row is the current f16 graph with its projections rewritten to take f16 operands, not a build from before #4382.
 
 The f16 slowdown from #4382 is in a projection that change moved to f32. The key projection took 412 ms longer per step and the whole step 419 ms. Both leads in the issue were wrong: a `4x768x768` matmul with a single result takes about 0.1 ms, and the `slow_memcpy` dispatches are not among the slow ones.
 
@@ -838,10 +838,10 @@ The f16 slowdown from #4382 is in a projection that change moved to f32. The key
 | checkpoint vocabulary, B=4 | 5.02 | 80.1 | 4.70 | 82.6 |
 | original IDs, B=4 | 5.03 | 78.7 | 4.70 | 82.9 |
 | staggered lengths and `--cancel 2`, B=4 | 5.03 | 79.6 | 4.70 | 82.6 |
-| staggered lengths, B=8, 16 requests | not run | 97.3 | not run | 98.5 |
+| staggered lengths, B=8 | not run | 97.3 | not run | 98.5 |
 
 Every request matched its sequential run at f32 and at f16, with one exception that the change did not cause: at f16 with the checkpoint vocabulary all eight requests leave the sequential tokens at step 4, before and after. That step is the near-tie recorded in the M3 Ultra section above, where the sequential graph picks the other token. The ragged gap there is 0.0003.
 
 Driven from Python with the checkpoint weights, the old and new four-row graphs gave bitwise equal logits and final states over 23 steps, at f32 and at f16, with rows at positions 5, 12, 15 and 23.
 
-**Other recurrent families.** Qwen3.5 4B (4-bit checkpoint, f32 graph) uses the same ragged state code and does not have the problem: 11.7 tokens/s for four rows against 10.8 sequentially, 8/8 exact. No matmul in its ragged graph, or in that of Mamba2 at 130M dimensions, stores more than one result.
+**Other recurrent families.** Qwen3.5 4B (4-bit checkpoint, f32 graph) uses the same ragged state code and does not have the problem: 11.7 tokens/s for four rows against 10.8 sequentially, 8/8 exact. No matmul in its ragged graph, or in that of Mamba2 at 130M dimensions, stores more than one result. In the tiny Kimi-Linear graph the expert router's matmul stores two, but both come from one operation, and IREE distributes them together. That one was read from the compiler output and not timed.

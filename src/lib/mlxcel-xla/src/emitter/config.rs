@@ -1048,10 +1048,10 @@ pub struct Config {
     /// `InOut`, the continuous-batching engine keeps the checkpoint's `OutIn`.
     pub projection_layout: ProjectionLayout,
     /// Whether the ragged decode keeps the element-wise consumers of a shared
-    /// projection out of its dispatch (issue #4406). Set by the
-    /// continuous-batching engine on Metal ([`Self::set_ragged_device`]); off
-    /// for every parsed config, so every other target's graph stays
-    /// byte-identical.
+    /// projection out of its dispatch (issue #4406). Only the RWKV7 time mix
+    /// reads it. Set by the continuous-batching engine on Metal
+    /// ([`Self::set_ragged_device`]); off for every parsed config, so every
+    /// other target's graph stays byte-identical.
     pub detach_shared_projections: bool,
     /// Whether the graph declares the checkpoint's packed 4-bit projection
     /// tensors instead of f16-resident weights (issues #516 / #2889). Set by

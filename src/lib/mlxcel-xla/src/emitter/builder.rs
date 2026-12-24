@@ -1437,9 +1437,9 @@ impl Builder {
 
     /// Return `a` and `b` unchanged, read back from one buffer holding both.
     ///
-    /// IREE's aggressive fusion pulls every element-wise consumer of a multi-row
-    /// matmul into the matmul's dispatch. With two or more consumers the
-    /// dispatch has several results, and the Metal pipeline (IREE 3.14.0) then
+    /// IREE's aggressive fusion can pull several element-wise consumers of a
+    /// multi-row matmul into the matmul's dispatch. The dispatch then stores the
+    /// results of several operations, and the Metal pipeline (IREE 3.14.0)
     /// distributes only one of them: for the others each invocation computes a
     /// whole `[4, 256]` tile of the product again (issue #4406). Fusion does not
     /// cross a concatenate and slice, which cost two small copies per call. An

@@ -136,9 +136,9 @@ fn matmuls_with_several_results(compiler: &Path, mlir: &str) -> Vec<String> {
     several
 }
 
-/// issue #4406: a matmul dispatch with several results recomputes a whole tile
-/// of the product per invocation on Metal, which made the four-row RWKV7 step
-/// about 50 times slower than one row.
+/// issue #4406: a matmul dispatch that stores the results of several operations
+/// recomputes a whole tile of the product per invocation on Metal, which made
+/// the four-row RWKV7 step about 50 times slower than one row.
 #[test]
 fn rwkv7_ragged_decode_has_no_multi_result_matmul_on_metal() {
     let Some(compiler) = compiler_or_skip("the RWKV7 ragged Metal dispatch check") else {
