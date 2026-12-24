@@ -1462,9 +1462,10 @@ pub(crate) fn spawn_model_worker_with_batch_config(
 /// Run the CUDA server startup memory plan when it applies (issue #3664).
 ///
 /// `Ok(None)` when it does not: a non-CUDA backend (Metal and ROCm keep their
-/// startup path), a model without per-layer geometry, dense decode storage, an
-/// explicit or disabled `--kv-cache-budget`, or `MLXCEL_PAGED_SLAB_BLOCKS` set
-/// (a benchmark override of the slab sizes the plan would account for).
+/// startup path), a model without per-layer geometry, dense decode storage, a
+/// disabled `--kv-cache-budget`, or `MLXCEL_PAGED_SLAB_BLOCKS` set (a benchmark
+/// override of the slab sizes the plan would account for). An explicit byte
+/// budget runs the plan and caps its KV budget (issue #4313).
 /// `Err` is a startup failure: the slabs for `--parallel` sequences at the
 /// per-slot context do not fit.
 /// The per-sequence context the startup plan sizes slabs for: the KV cap, or

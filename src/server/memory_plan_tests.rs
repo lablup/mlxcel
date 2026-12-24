@@ -211,3 +211,30 @@ fn the_explicit_cap_keeps_the_pool_size_the_flag_gave_without_the_plan() {
     );
     assert_eq!(explicit_kv_budget_cap_bytes(GB / 64, GB / 32, 0), 0);
 }
+
+#[test]
+fn the_plan_never_raises_the_operators_memory_limit() {
+    assert_eq!(allocator_limit_bytes(60 * GB, None), 60 * GB);
+    assert_eq!(allocator_limit_bytes(60 * GB, Some(40 * GB)), 40 * GB);
+    assert_eq!(allocator_limit_bytes(60 * GB, Some(90 * GB)), 60 * GB);
+}
+
+#[test]
+fn an_explicit_cap_at_the_extremes_neither_wraps_nor_starts_unbounded() {
+    // Below the workspace reserve the cap is empty, so any KV need refuses
+    // instead of resolving to an unbounded pool.
+    let tiny = compute_memory_plan(MemoryPlanInputs {
+        kv_budget_cap_bytes: Some(explicit_kv_budget_cap_bytes(1, GB / 32, 0)),
+        kv_need_bytes: 1,
+        ..inputs()
+    });
+    assert!(tiny.is_err());
+    // The largest byte count is no cap at all.
+    let huge = compute_memory_plan(MemoryPlanInputs {
+        kv_budget_cap_bytes: Some(explicit_kv_budget_cap_bytes(u64::MAX, 0, 2 * GB)),
+        ..inputs()
+    })
+    .expect("fits");
+    let uncapped = compute_memory_plan(inputs()).expect("fits");
+    assert_eq!(huge.kv_budget_bytes, uncapped.kv_budget_bytes);
+}

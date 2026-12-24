@@ -1265,10 +1265,10 @@ struct ServerArgs {
     /// load, the server profiles one prefill and sizes the paged KV pool from
     /// `utilization * total - (weights + activation peak + cache limit)`,
     /// bounded by free memory, and refuses to start when `--parallel`
-    /// sequences at the per-slot context do not fit. Read only with
-    /// `--kv-cache-budget auto`; an explicit budget wins. CUDA only: Metal and
-    /// ROCm ignore it. Defaults to 0.90. Also reads
-    /// `MLXCEL_GPU_MEMORY_UTILIZATION`.
+    /// sequences at the per-slot context do not fit. Read with
+    /// `--kv-cache-budget auto` or a byte count, which caps the planned KV
+    /// budget (#4313); not read with `none`. CUDA only: Metal and ROCm ignore
+    /// it. Defaults to 0.90. Also reads `MLXCEL_GPU_MEMORY_UTILIZATION`.
     #[arg(
         long = "gpu-memory-utilization",
         env = "MLXCEL_GPU_MEMORY_UTILIZATION",

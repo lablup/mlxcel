@@ -20,8 +20,9 @@
 //! let MLX's CUDA buffer cache grow to 95% of the device, so at 32 slots it
 //! either ran out of memory or thrashed the allocator.
 //!
-//! On a CUDA server with `--kv-cache-budget auto` (the default) and a model
-//! that reports [`LanguageModel::paged_layer_geometry`], the worker now:
+//! On a CUDA server with `--kv-cache-budget auto` (the default) or an explicit
+//! byte count, which then caps the KV budget (issue #4313), and a model that
+//! reports [`LanguageModel::paged_layer_geometry`], the worker now:
 //!
 //! 1. reads the memory the loaded weights hold,
 //! 2. runs one profile prefill and records the activation peak above that,
@@ -235,6 +236,14 @@ pub fn explicit_kv_budget_cap_bytes(bytes: u64, workspace_bytes: u64, dense_kv_b
         .saturating_add(dense_kv_bytes)
 }
 
+/// The allocator limit to install: the planned total, or the operator's
+/// `MLXCEL_MEMORY_LIMIT` when that is lower. An explicit `--kv-cache-budget`
+/// used to skip the plan and leave that variable in force, so a plan that now
+/// runs beside it must not raise the limit the operator set (issue #4313).
+fn allocator_limit_bytes(planned: u64, operator: Option<u64>) -> u64 {
+    operator.map_or(planned, |limit| limit.min(planned))
+}
+
 /// Compute the plan, or the startup error when the KV slabs do not fit.
 pub fn compute_memory_plan(inputs: MemoryPlanInputs) -> Result<MemoryPlan, String> {
     let utilization = inputs.utilization.clamp(f64::MIN_POSITIVE, 1.0);
@@ -266,8 +275,8 @@ pub fn compute_memory_plan(inputs: MemoryPlanInputs) -> Result<MemoryPlan, Strin
     {
         return Err(format!(
             "startup memory plan: the paged KV slabs need {:.2} GiB but --kv-cache-budget caps \
-             the KV budget at {:.2} GiB. Lower --parallel or --ctx-size, raise \
-             --kv-cache-budget, or pass --kv-cache-budget none to skip the plan",
+             the KV budget at {:.2} GiB. Lower --parallel, --ctx-size or \
+             --prompt-cache-capacity-bytes, raise --kv-cache-budget, or pass --kv-cache-budget none to skip the plan",
             gib(inputs.kv_need_bytes),
             gib(cap),
         ));
@@ -464,6 +473,17 @@ pub(crate) fn plan_worker_memory<M: LanguageModel + ?Sized>(
     if cache_override.is_none() {
         mlxcel_core::memory::set_cache_limit(cache_limit_bytes);
     }
-    mlxcel_core::memory::set_memory_limit(plan.memory_limit_bytes);
+    let limit = allocator_limit_bytes(
+        plan.memory_limit_bytes,
+        crate::execution::runtime::memory_limit_env_override(),
+    );
+    if limit < plan.memory_limit_bytes {
+        tracing::info!(
+            memory_limit_bytes = limit,
+            planned_bytes = plan.memory_limit_bytes,
+            "startup memory plan: keeping the lower MLXCEL_MEMORY_LIMIT as the allocator limit"
+        );
+    }
+    mlxcel_core::memory::set_memory_limit(limit);
     Ok(plan)
 }
