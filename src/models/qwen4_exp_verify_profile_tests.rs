@@ -364,10 +364,19 @@ fn time_moe_parts(s: &mut Splits, mlp: &super::moe::Qwen4ExpMoeBlock, x: &MlxArr
     );
 }
 
+/// The positive integers of the comma-separated `name`, or `default` when it
+/// is unset or names none (so `0` or a typo cannot leave an empty list or a
+/// zero repeat count behind).
 fn env_list(name: &str, default: &[usize]) -> Vec<usize> {
     std::env::var(name)
         .ok()
-        .map(|v| v.split(',').filter_map(|p| p.trim().parse().ok()).collect())
+        .map(|v| {
+            v.split(',')
+                .filter_map(|p| p.trim().parse().ok())
+                .filter(|&n: &usize| n > 0)
+                .collect::<Vec<_>>()
+        })
+        .filter(|values| !values.is_empty())
         .unwrap_or_else(|| default.to_vec())
 }
 
@@ -389,7 +398,10 @@ fn verify_forward_cost_split() {
         .into_iter()
         .map(|t| t as i32)
         .collect();
-    let widths = env_list("MLXCEL_QWEN4_PROFILE_WIDTHS", &[4]);
+    let widths: Vec<usize> = env_list("MLXCEL_QWEN4_PROFILE_WIDTHS", &[4])
+        .into_iter()
+        .filter(|&width| width <= prompt.len())
+        .collect();
     let reps = env_list("MLXCEL_QWEN4_PROFILE_REPS", &[5])[0];
     let block_of = |width: usize| -> Vec<i32> { prompt[prompt.len() - width..].to_vec() };
     let prefilled = || {
