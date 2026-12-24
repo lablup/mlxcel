@@ -338,6 +338,19 @@ impl SpeculativeTarget for crate::vision::Qwen4ExpVLModel {
             .expect("never cancelled")
     }
 
+    /// The acceptance-aware width policy may choose, each round, between the
+    /// widths the gate probed and a one-row classic step (issue #4260).
+    /// Only off Metal does the server hand the loop that list
+    /// (`DFlashTargetModel::b1_probed_widths`, the requested width alone), so
+    /// on Metal the policy stays off and every round keeps the requested
+    /// width, as before. On GB10 a width-3 verify round costs more than the
+    /// drafts it lands on prose, and without the policy the burst runs below
+    /// classic decode (issue #4291). A one-row step is the decode chain the
+    /// probe compares against, so it needs no measurement of its own.
+    fn adapts_over_probed_widths(&self) -> bool {
+        true
+    }
+
     fn rollback_partial(
         &self,
         caches: &mut [Self::Cache],

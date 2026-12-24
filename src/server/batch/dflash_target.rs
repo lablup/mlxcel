@@ -763,8 +763,13 @@ impl DFlashTargetModel for crate::vision::Qwen4ExpVLModel {
     }
     /// Off Metal only the requested width is probed, so a last round the
     /// token budget narrows below it finishes with classic steps instead of
-    /// verifying a width the gate never measured there (issue #4291). Metal
-    /// keeps every width the loop picks, as since #3771.
+    /// verifying a width the gate never measured there (issue #4291). The
+    /// list is also what the acceptance-aware width policy chooses from
+    /// (`SpeculativeTarget::adapts_over_probed_widths`): each round verifies
+    /// that width or takes a one-row classic step, whichever emits more
+    /// tokens per measured millisecond. Metal hands no list, so the policy
+    /// stays off there and every width the loop picks verifies, as it has
+    /// since #3771.
     fn b1_probed_widths(block_size: usize, _dflash2: bool) -> Option<Vec<usize>> {
         (!mlxcel_core::metal_is_available()).then(|| vec![block_size])
     }

@@ -427,3 +427,104 @@ fn dflash_verify_taps_match_chained_steps() {
         }
     }
 }
+
+/// A fixture backbone in the VLM wrapper the server burst drives.
+fn wrapped(text_model: Qwen4ExpModel) -> crate::vision::Qwen4ExpVLModel {
+    crate::vision::Qwen4ExpVLModel {
+        text_model,
+        vision_encoder: None,
+        text_only_path: None,
+        processor: crate::vision::processors::qwen2_vl::Qwen2VLProcessor::new_with_norm(
+            16, 2, 2, [0.5; 3], [0.5; 3],
+        ),
+        image_token_id: 0,
+        video_token_id: 0,
+        vision_start_token_id: 0,
+        spatial_merge_size: 2,
+    }
+}
+
+/// The acceptance-aware width policy runs over the probed widths only where
+/// the server hands the round loop a list: off Metal, the requested width
+/// alone, so a round there either verifies that width or takes a one-row
+/// classic step. On Metal no list is handed, the policy stays off, and every
+/// round keeps the requested width, as before (issue #4291).
+#[test]
+fn the_width_policy_adapts_only_over_the_width_probed_off_metal() {
+    use crate::server::batch::dflash_target::DFlashTargetModel;
+    use mlxcel_core::drafter::dflash::SpeculativeTarget;
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let vlm = wrapped(tiny_model(&fixture("model")));
+    assert!(vlm.adapts_over_probed_widths());
+    assert!(
+        !vlm.exact_at_every_verify_width(),
+        "the probe measures one width, not every width up to it"
+    );
+    for block_size in [2, 3, 8] {
+        let widths = <crate::vision::Qwen4ExpVLModel as DFlashTargetModel>::b1_probed_widths(
+            block_size, true,
+        );
+        let expected = (!mlxcel_core::metal_is_available()).then(|| vec![block_size]);
+        assert_eq!(widths, expected, "block {block_size}");
+    }
+}
+
+/// Off Metal the round loop runs one-row classic steps for this target: when
+/// the width policy finds that no draft pays for its verify round, and when
+/// the token budget narrows the last round below the probed width. Such a
+/// step must emit classic decode's bytes and hand the drafter the taps a
+/// decode step captures, so its logits and taps equal those of a plain
+/// one-row forward (the chain the probe compares a verify block against)
+/// bit for bit, step after step (issue #4291). On Metal the loop never takes
+/// a classic step for this target.
+#[test]
+fn the_classic_step_of_the_round_loop_matches_a_decode_step() {
+    use mlxcel_core::drafter::dflash::SpeculativeTarget;
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if mlxcel_core::metal_is_available() {
+        return;
+    }
+    let tokens = prompt(28);
+    let head = 20;
+    for (label, backbone) in [
+        ("dense", tiny_model(&fixture("model"))),
+        ("packed", quantized_tiny_model(&fixture("model"))),
+    ] {
+        let vlm = wrapped(backbone);
+        let model = &vlm.text_model;
+        let step = |caches: &mut Vec<super::Qwen4ExpDFlashCache>, tokens: &[i32]| {
+            model
+                .dflash_prefill(
+                    &ids(tokens),
+                    caches,
+                    &TAPS,
+                    0,
+                    PrefillSplits::NONE,
+                    &AtomicBool::new(false),
+                )
+                .expect("not cancelled")
+        };
+        let mut classic_caches = model.make_dflash_caches();
+        let _ = step(&mut classic_caches, &tokens[..head]);
+        let mut chain_caches = model.make_dflash_caches();
+        let _ = step(&mut chain_caches, &tokens[..head]);
+        for (index, &token) in tokens[head..].iter().enumerate() {
+            let classic =
+                vlm.classic_step_forward(&ids(&[token]), &mut classic_caches, &TAPS, true);
+            let chain = step(&mut chain_caches, &[token]);
+            assert_eq!(classic.hidden_states.len(), TAPS.len());
+            assert!(
+                row_bytes(&classic.logits, 0) == row_bytes(&chain.logits, 0),
+                "{label} step {index}: the classic step's logits differ from a decode step's"
+            );
+            for (tap, &layer) in TAPS.iter().enumerate() {
+                assert!(
+                    row_bytes(&classic.hidden_states[tap], 0)
+                        == row_bytes(&chain.hidden_states[tap], 0),
+                    "{label} step {index}: tap layer {layer} of the classic step differs from \
+                     a decode step's"
+                );
+            }
+        }
+    }
+}
