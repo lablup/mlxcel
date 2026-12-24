@@ -38,8 +38,17 @@ use mlxcel_core::sampling_row_step::AcceptedFeedback;
 
 /// KV bytes one step writes and evaluates. The step holds the active streams,
 /// for about as long as the arrival of one payload part does. Tests write one
-/// block per step, since the KV of their models is tiny.
-const STEP_BYTES: usize = if cfg!(test) { 1 } else { 32 << 20 };
+/// block per step, since the KV of their models is tiny, unless they set
+/// [`TEST_STEP_BYTES`].
+#[cfg(not(test))]
+const STEP_BYTES: usize = 32 << 20;
+
+fn step_bytes() -> usize {
+    #[cfg(test)]
+    return TEST_STEP_BYTES.get();
+    #[cfg(not(test))]
+    STEP_BYTES
+}
 
 const LOST_BLOCKS: &str = "an active request needed the KV blocks of the handoff";
 
@@ -48,6 +57,10 @@ thread_local! {
     /// Runs before each step of an import on this thread.
     pub(crate) static BEFORE_STEP: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         const { std::cell::RefCell::new(None) };
+    static TEST_STEP_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(1) };
+    /// The failure of the work that the next step finds submitted.
+    static SUBMITTED_WORK_FAILURE: std::cell::Cell<Option<String>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// A handoff payload that passed every check. Its tensors are views of the
@@ -332,6 +345,32 @@ impl BatchScheduler {
         true
     }
 
+    /// Wait for the GPU work submitted before this step of the import, such as
+    /// the decode step in flight. MLX reports the failure of that work to the
+    /// first caller that waits and then forgets it, so the rows it belongs to
+    /// end here: their next tokens would come from its results.
+    fn settle_submitted_work(&mut self) -> anyhow::Result<()> {
+        let settled = mlxcel_core::try_synchronize_default().map_err(|e| e.to_string());
+        #[cfg(test)]
+        let settled = SUBMITTED_WORK_FAILURE.take().map_or(settled, Err);
+        let Err(error) = settled else {
+            return Ok(());
+        };
+        if let Some(step) = self.decode_lookahead.take() {
+            self.fail_lookahead_readback(step, None, &error);
+        } else {
+            // It is unknown whose work that was. A row may build on it.
+            let message = self.record_eval_failure(&error);
+            for id in self.active_batch.sequence_ids() {
+                self.fail_sequence_with_message(id, &message);
+            }
+            self.eval_failures_exhausted();
+        }
+        self.finalize_completed();
+        // The pool may have lost blocks written by earlier steps.
+        anyhow::bail!("a decode step failed during the handoff import: {error}")
+    }
+
     /// Stop tracking `id` as the import in progress. `false` if it was
     /// cancelled, which released it.
     fn take_pending_import(&mut self, id: SequenceId) -> bool {
@@ -354,9 +393,10 @@ impl BatchScheduler {
         let slabs = |pool: &mlxcel_core::cache::CachePool, layer| {
             pool.paged_pool_ref().map(|p| p.slab_count(layer))
         };
+        let step_bytes = step_bytes();
         let mut written = 0;
         let mut layers = None;
-        while written < STEP_BYTES
+        while written < step_bytes
             && let Some((layer, origins)) = import.restore.next_blocks()
         {
             let (mut keys, mut values) = (Vec::new(), Vec::new());
@@ -367,7 +407,7 @@ impl BatchScheduler {
                 written += k.data.len() + v.data.len();
                 keys.push(k);
                 values.push(v);
-                if written >= STEP_BYTES {
+                if written >= step_bytes {
                     break;
                 }
             }
@@ -386,6 +426,8 @@ impl BatchScheduler {
             }
         }
         if let Some((first, last)) = layers {
+            self.settle_submitted_work()?;
+            let pool = self.engine.pool();
             let evaluated = pool
                 .paged_pool_ref()
                 .map_or(Ok(()), |pool| pool.try_eval_layers(first..=last));

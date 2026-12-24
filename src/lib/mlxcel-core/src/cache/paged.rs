@@ -1969,6 +1969,8 @@ impl PagedBlockPool {
     /// slab in place exactly when nothing else refers to it, and an unevaluated
     /// reader still gets its copy: the wait changes the cost, never a value.
     /// It takes no extra time, because the writes would queue behind that work.
+    /// MLX reports a failure of that work here, and only once. A caller that
+    /// must tell it from a failure of the writes waits for the work first.
     ///
     /// Used by: the decode role's handoff import
     /// (`BatchScheduler::step_handoff_import`)
