@@ -64,7 +64,14 @@
 #include <stdexcept>
 #include <type_traits>
 
-#if defined(CUTLASS_ARCH_MMA_SM120_SUPPORTED) || defined(CUTLASS_ARCH_MMA_SM121_SUPPORTED)
+// CUTLASS defines CUTLASS_ARCH_MMA_SM12x_SUPPORTED from the nvcc version
+// alone, so it is true in an sm_80/90/100-only build too. The build sets
+// MLXCEL_MOE_SM12X_TARGET on this file only when a 12.x target is listed,
+// and then also compiles it for `120a`/`121a`, the targets on which the
+// block-scaled NVFP4 MMA is enabled (src/lib/mlxcelverse/CMakeLists.txt).
+#if defined(MLXCEL_MOE_SM12X_TARGET) &&      \
+    (defined(CUTLASS_ARCH_MMA_SM120_SUPPORTED) || \
+     defined(CUTLASS_ARCH_MMA_SM121_SUPPORTED))
 #define MLXCEL_MOE_SM12X 1
 #include <cute/tensor.hpp>
 #include <cutlass/detail/sm100_blockscaled_layout.hpp>
@@ -87,6 +94,7 @@ constexpr float kFp4Max = 6.0f;
 constexpr float kFp8Max = 448.0f;
 constexpr int kQuantThreads = 128;
 constexpr int kSetupThreads = 128;
+constexpr int kMaxGridY = 65535;
 
 // Byte offset of block scale (row r, k-group c) in the 128 x 4 tiled layout
 // with `kg4` (k groups rounded up to 4) columns: the layout cuBLASLt and the
@@ -143,6 +151,7 @@ __global__ __launch_bounds__(kQuantThreads) void expand_quant(
     int k,
     const int32_t* __restrict__ pair_token,
     const int32_t* __restrict__ pair_slot,
+    int num_pairs,
     int64_t rows_pad,
     const float* __restrict__ input_scale,
     uint8_t* __restrict__ xq,
@@ -150,27 +159,29 @@ __global__ __launch_bounds__(kQuantThreads) void expand_quant(
     int kg4) {
   const int kg = k / 16;
   const int c = blockIdx.x * kQuantThreads + threadIdx.x;
-  const int64_t p = blockIdx.y;
   if (c >= kg) {
     return;
   }
-  const int32_t src = pair_token[p];
-  const int32_t slot = pair_slot[p];
-  // A pair outside the buffers (a corrupt routing map) writes nothing.
-  if (src < 0 || src >= num_tokens || slot < 0 || slot >= rows_pad) {
-    return;
-  }
-  const T* in = x + int64_t(src) * k + c * 16;
-  float v[16];
+  // gridDim.y is capped at 65535, so pairs are strided over it.
+  for (int64_t p = blockIdx.y; p < num_pairs; p += gridDim.y) {
+    const int32_t src = pair_token[p];
+    const int32_t slot = pair_slot[p];
+    // A pair outside the buffers (a corrupt routing map) writes nothing.
+    if (src < 0 || src >= num_tokens || slot < 0 || slot >= rows_pad) {
+      continue;
+    }
+    const T* in = x + int64_t(src) * k + c * 16;
+    float v[16];
 #pragma unroll
-  for (int j = 0; j < 16; ++j) {
-    v[j] = static_cast<float>(in[j]);
+    for (int j = 0; j < 16; ++j) {
+      v[j] = static_cast<float>(in[j]);
+    }
+    quant_group16(
+        v,
+        1.0f / *input_scale,
+        xq + int64_t(slot) * (k / 2) + c * 8,
+        scales + tiled_scale_offset(slot, c, kg4));
   }
-  quant_group16(
-      v,
-      1.0f / *input_scale,
-      xq + int64_t(slot) * (k / 2) + c * 8,
-      scales + tiled_scale_offset(slot, c, kg4));
 }
 
 // act(gate) * up rounded to T, as the unfused graph rounds it, then FP4 with
@@ -182,6 +193,7 @@ __global__ __launch_bounds__(kQuantThreads) void act_quant(
     const T* __restrict__ up,
     int n,
     const int32_t* __restrict__ pair_slot,
+    int num_pairs,
     int64_t rows_pad,
     const float* __restrict__ input_scale,
     uint8_t* __restrict__ hq,
@@ -189,34 +201,37 @@ __global__ __launch_bounds__(kQuantThreads) void act_quant(
     int kg4) {
   const int kg = n / 16;
   const int c = blockIdx.x * kQuantThreads + threadIdx.x;
-  const int64_t p = blockIdx.y;
   if (c >= kg) {
     return;
   }
-  const int32_t slot = pair_slot[p];
-  if (slot < 0 || slot >= rows_pad) {
-    return;
-  }
-  const T* g = gate + p * n + c * 16;
-  const T* u = up + p * n + c * 16;
-  float v[16];
-#pragma unroll
-  for (int j = 0; j < 16; ++j) {
-    const float gf = static_cast<float>(g[j]);
-    float a;
-    if constexpr (kAct == 0) {
-      const float inner = 0.7978845608028654f * (gf + 0.044715f * gf * gf * gf);
-      a = 0.5f * gf * (1.0f + tanhf(inner));
-    } else {
-      a = gf / (1.0f + expf(-gf));
+  // gridDim.y is capped at 65535, so pairs are strided over it.
+  for (int64_t p = blockIdx.y; p < num_pairs; p += gridDim.y) {
+    const int32_t slot = pair_slot[p];
+    if (slot < 0 || slot >= rows_pad) {
+      continue;
     }
-    v[j] = static_cast<float>(static_cast<T>(a * static_cast<float>(u[j])));
+    const T* g = gate + p * n + c * 16;
+    const T* u = up + p * n + c * 16;
+    float v[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+      const float gf = static_cast<float>(g[j]);
+      float a;
+      if constexpr (kAct == 0) {
+        const float inner =
+            0.7978845608028654f * (gf + 0.044715f * gf * gf * gf);
+        a = 0.5f * gf * (1.0f + tanhf(inner));
+      } else {
+        a = gf / (1.0f + expf(-gf));
+      }
+      v[j] = static_cast<float>(static_cast<T>(a * static_cast<float>(u[j])));
+    }
+    quant_group16(
+        v,
+        1.0f / *input_scale,
+        hq + int64_t(slot) * (n / 2) + c * 8,
+        scales + tiled_scale_offset(slot, c, kg4));
   }
-  quant_group16(
-      v,
-      1.0f / *input_scale,
-      hq + int64_t(slot) * (n / 2) + c * 8,
-      scales + tiled_scale_offset(slot, c, kg4));
 }
 
 // Expert weight block scales [E, N, K/16] into one tile set per expert, rows
@@ -678,13 +693,15 @@ bool mlxcel_moe_sm12x_expand_quant(
     if constexpr (std::is_same_v<T_, __nv_bfloat16> || std::is_same_v<T_, __half>) {
       encoder.add_kernel_node(
           cu::moe::expand_quant<T_>,
-          dim3((H / 16 + cu::moe::kQuantThreads - 1) / cu::moe::kQuantThreads, uint32_t(P)),
+          dim3((H / 16 + cu::moe::kQuantThreads - 1) / cu::moe::kQuantThreads,
+               uint32_t(std::min(P, cu::moe::kMaxGridY))),
           dim3(cu::moe::kQuantThreads),
           gpu_ptr<T_>(x),
           T,
           H,
           gpu_ptr<int32_t>(pair_token),
           gpu_ptr<int32_t>(pair_slot),
+          P,
           P_pad,
           gpu_ptr<float>(input_scale),
           gpu_ptr<uint8_t>(aq),
@@ -735,12 +752,14 @@ bool mlxcel_moe_sm12x_act_quant(
       auto launch = [&](auto kernel) {
         encoder.add_kernel_node(
             kernel,
-            dim3((I / 16 + cu::moe::kQuantThreads - 1) / cu::moe::kQuantThreads, uint32_t(P)),
+            dim3((I / 16 + cu::moe::kQuantThreads - 1) / cu::moe::kQuantThreads,
+                 uint32_t(std::min(P, cu::moe::kMaxGridY))),
             dim3(cu::moe::kQuantThreads),
             gpu_ptr<T_>(gate),
             gpu_ptr<T_>(up),
             I,
             gpu_ptr<int32_t>(pair_slot),
+            P,
             P_pad,
             gpu_ptr<float>(input_scale),
             gpu_ptr<uint8_t>(hq),

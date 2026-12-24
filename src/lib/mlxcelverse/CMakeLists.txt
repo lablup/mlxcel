@@ -443,6 +443,52 @@ if(MLX_BUILD_CUDA)
     target_sources(mlx PRIVATE "${mlx_SOURCE_DIR}/${_src}")
   endforeach()
   message(STATUS "Routed NVFP4 MoE sources: ${_mlxcel_fused_moe_sources}")
+  # The grouped GEMM in fused_moe_sm120.cu issues the block-scaled NVFP4 MMA,
+  # which CUTLASS compiles only under `CUTLASS_ARCH_MMA_SM120A_ENABLED` /
+  # `SM121A_ENABLED`, that is for the architecture-specific `120a`/`121a`
+  # targets. A plain `121` image would build the kernel with its MMA compiled
+  # out. CUTLASS's `CUTLASS_ARCH_MMA_SM12x_SUPPORTED` follows the nvcc version
+  # only, so it cannot tell the host pass whether any 12.x target is being
+  # built. Both are settled here, for this one translation unit, the same way
+  # as fp_quantize.cu below: plain 120/121 entries also get their `a` image,
+  # and `MLXCEL_MOE_SM12X_TARGET` marks that a 12.x target exists. Without
+  # it the file compiles only the host stubs, so an sm_80/90/100 build carries
+  # no MoE kernel. The file exports host entry points only (no `-rdc`).
+  set(_mlxcel_moe_kernels
+      "${mlx_SOURCE_DIR}/mlx/backend/cuda/quantized/fused_moe_sm120.cu")
+  set(_mlxcel_moe_arch_flags "")
+  set(_mlxcel_moe_has_sm12x OFF)
+  foreach(_entry IN LISTS MLX_CUDA_ARCHITECTURES)
+    if(_entry MATCHES "^(12[01])a")
+      set(_mlxcel_moe_has_sm12x ON)
+    elseif(_entry MATCHES "^(12[01])$")
+      set(_mlxcel_moe_has_sm12x ON)
+      set(_sm "${CMAKE_MATCH_1}")
+      # Skip when the operator also listed `<sm>a` themselves: nvcc rejects
+      # the same --generate-code twice.
+      list(FIND MLX_CUDA_ARCHITECTURES "${_sm}a" _a_index)
+      list(FIND MLX_CUDA_ARCHITECTURES "${_sm}a-real" _a_real_index)
+      if(_a_index EQUAL -1 AND _a_real_index EQUAL -1)
+        list(APPEND _mlxcel_moe_arch_flags
+             "--generate-code=arch=compute_${_sm}a,code=[sm_${_sm}a]")
+      endif()
+    endif()
+  endforeach()
+  if(_mlxcel_moe_has_sm12x AND EXISTS "${_mlxcel_moe_kernels}")
+    set_source_files_properties(
+      "${_mlxcel_moe_kernels}" TARGET_DIRECTORY mlx
+      PROPERTIES COMPILE_OPTIONS "${_mlxcel_moe_arch_flags}"
+                 COMPILE_DEFINITIONS "MLXCEL_MOE_SM12X_TARGET=1")
+    message(
+      STATUS
+        "Routed NVFP4 MoE kernels: fused_moe_sm120.cu built for 12.x, extra "
+        "flags '${_mlxcel_moe_arch_flags}'")
+  else()
+    message(
+      STATUS
+        "Routed NVFP4 MoE kernels: no 12.x target in MLX_CUDA_ARCHITECTURES, "
+        "host stubs only")
+  endif()
   # fused_moe_sm120.cu is modified from a CUTLASS example at one commit, and
   # MLX fetches CUTLASS by tag, which can move: refuse a different commit.
   FetchContent_GetProperties(cutlass)
