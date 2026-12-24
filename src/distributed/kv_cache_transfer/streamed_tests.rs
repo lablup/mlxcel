@@ -21,12 +21,12 @@ fn make_entry(num_elements: usize) -> SerializableCacheEntry {
     let data = vec![0x00u8; bytes]; // zero-filled float16
     SerializableCacheEntry {
         keys: Some(RawTensorData {
-            data: data.clone(),
+            data: data.clone().into(),
             shape: vec![1, 1, num_elements as i32, 1],
             dtype: 9, // FLOAT16
         }),
         values: Some(RawTensorData {
-            data,
+            data: data.into(),
             shape: vec![1, 1, num_elements as i32, 1],
             dtype: 9,
         }),
@@ -246,7 +246,7 @@ fn reassemble_rejects_quantized_layout_mismatch() {
 /// byte counts can be odd.
 fn byte_entry(key_bytes: usize, value_bytes: usize) -> SerializableCacheEntry {
     let tensor = |len: usize| RawTensorData {
-        data: vec![0u8; len],
+        data: vec![0u8; len].into(),
         shape: vec![1, 1, len as i32, 1],
         dtype: 1, // UINT8
     };
@@ -310,7 +310,7 @@ fn reassemble_round_trips_odd_byte_layer_compressed() {
     let out = reassemble_layer_payload(&header, &wire_data, true, NO_LIMIT).unwrap();
     let keys = &entry.keys.as_ref().unwrap().data;
     let values = &entry.values.as_ref().unwrap().data;
-    assert_eq!(out, [keys.as_slice(), values.as_slice()].concat());
+    assert_eq!(out, [&keys[..], &values[..]].concat());
 }
 
 /// Issue #2716 item 2: Int8 and Int4 quantize float16 pairs and silently

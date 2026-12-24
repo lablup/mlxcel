@@ -90,6 +90,7 @@ fn grant(leases: &mut Reservations, id: u64, now: Instant) -> anyhow::Result<Gra
         payload_digest: *blake3::hash(&data).as_bytes(),
         metadata_digest: *blake3::hash(&header).as_bytes(),
         expires_ms: 1_000 + TTL.as_millis() as u64,
+        explain: true,
     };
     let Control::Status(ticket, Phase::Reserved) = leases.prepare("p", offer, 1_000, now)? else {
         anyhow::bail!("not reserved")
@@ -441,16 +442,16 @@ fn an_offer_uses_the_limit_of_its_own_transfer_mode() {
     // An older sender asks with a plain probe and gets the one-frame limit.
     assert!(matches!(
         leases.control("p", Control::Probe(1)),
-        Ok(Control::Capabilities(1, 2, _, 8))
+        Ok(Some(Control::Capabilities(1, 2, _, 8)))
     ));
     let probe = |size| Control::BulkProbe(1, Profile::Host, size, true);
     assert!(matches!(
         leases.control("p", probe(9)),
-        Ok(Control::PartsCapabilities(1, 2, _, 24, 12))
+        Ok(Some(Control::PartsCapabilities(1, 2, _, 24, 12)))
     ));
     assert!(matches!(
         leases.control("p", probe(8)),
-        Ok(Control::Capabilities(1, 2, _, 8))
+        Ok(Some(Control::Capabilities(1, 2, _, 8)))
     ));
 }
 
@@ -823,4 +824,33 @@ async fn a_stalled_transfer_times_out_and_cancels_its_grant() {
         error.contains("timed out after 55 s (403 of 1000 bytes acknowledged)"),
         "{error}"
     );
+}
+
+/// A repeat of the payload joins the running import, and the sender is not
+/// idle while it waits for the end of a long one.
+#[test]
+fn a_running_import_keeps_its_grant_and_takes_no_repeat() -> anyhow::Result<()> {
+    let now = Instant::now();
+    let mut leases = Reservations::new(2, [3; 32], 4, 4, 1 << 20);
+    let grant = grant(&mut leases, 1, now)?;
+    let deliver = |leases: &mut Reservations| {
+        let frame = TransportMessage::TensorData {
+            tensor_id: grant.ticket.tag(),
+            shape: vec![TOTAL],
+            data: grant.data.clone(),
+        };
+        leases.begin_import("p", &grant.header, frame, now)
+    };
+    assert!(matches!(deliver(&mut leases)?, Arrival::Import(_)));
+    assert!(matches!(deliver(&mut leases)?, Arrival::Running));
+    for _ in 0..60 {
+        leases.sweep(now);
+    }
+    assert_eq!(leases.take_refused(), []);
+    leases.imported("p", grant.ticket, now)?;
+    assert!(matches!(
+        deliver(&mut leases)?,
+        Arrival::Duplicate(Control::Status(_, Phase::Imported))
+    ));
+    Ok(())
 }

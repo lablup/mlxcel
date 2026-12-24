@@ -48,6 +48,10 @@ pub(super) struct Offer {
     pub payload_digest: [u8; 32],
     pub metadata_digest: [u8; 32],
     pub expires_ms: u64,
+    /// The sender understands [`Control::NoSlot`]. An older node omits the field
+    /// and ignores it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explain: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Eq, PartialEq)]
@@ -70,6 +74,9 @@ struct Entry {
     assembly: Option<Box<Assembly>>,
     /// Sweeps since the grant or its last part.
     idle: u32,
+    /// The whole payload is here and [`Reservations::begin_import`] handed it
+    /// out. The grant stays reserved, and keeps its row, until the import ends.
+    importing: bool,
 }
 
 impl Entry {
@@ -78,6 +85,7 @@ impl Entry {
     fn enter(&mut self, phase: Phase) {
         self.phase = phase;
         self.assembly = None;
+        self.importing = false;
     }
 }
 
@@ -93,11 +101,70 @@ pub(super) enum Progress {
     Complete(Payload),
 }
 
+/// A valid reservation that found every decode row taken. It holds no budget.
+struct Waiting {
+    peer: String,
+    offer: Offer,
+    metadata: String,
+    until: Instant,
+    /// Sweeps since it arrived.
+    sweeps: u32,
+}
+
+/// How many one-second sweeps a reservation waits for a decode row. Without the
+/// wait, a request would be lost that used to succeed because a row freed up
+/// during its transfer. If the transfer takes no longer than this, such a row
+/// frees up within the wait, and the transfer still ends inside the sender's
+/// 55 s. The bound also limits how long a full decode node holds a prefill node,
+/// which serves one request at a time.
+const MAX_ROW_WAIT_SWEEPS: u32 = 20;
+/// Waiting reservations. A prefill node has at most one: see
+/// [`Reservations::supersede`].
+const MAX_WAITING: usize = 64;
+
+/// The payload of a grant, handed out to be verified, restored and then
+/// reported to [`Reservations::imported`].
+pub(super) struct Import {
+    pub ticket: Ticket,
+    pub header: Header<DecodeMetaFrame>,
+    pub prompt: u32,
+    pub data: Bytes,
+    want: [u8; 32],
+    /// The digest of `data`, if the parts were hashed as they arrived.
+    digest: Option<blake3::Hash>,
+}
+
+impl Import {
+    /// Compare the payload with its digest. This hashes a one-frame payload,
+    /// which takes long enough to belong off the role loop.
+    pub fn verify(&self) -> anyhow::Result<()> {
+        let digest = self.digest.unwrap_or_else(|| blake3::hash(&self.data));
+        ensure!(digest.as_bytes() == &self.want, "mismatched handoff");
+        Ok(())
+    }
+}
+
+/// What [`Reservations::check`] made of an offer.
+enum Admission {
+    /// It can be granted until this instant.
+    New(Instant),
+    /// It has a grant already, whose status this is.
+    Known(Control),
+}
+
+/// What to do with a payload that arrived whole.
+pub(super) enum Arrival {
+    Import(Box<Import>),
+    /// A repeat of an imported payload, with the answer it gets.
+    Duplicate(Control),
+    /// A repeat of a payload whose import is still running. The import answers.
+    Running,
+}
+
 /// A parts grant that gets no part for this many one-second sweeps is cancelled,
 /// so that a dead sender does not hold its budget until the ticket expires. A
 /// payload in parts exceeds 256 MiB and has 55 s, so a link that can carry it at
-/// all needs under 7 s per part. Sweeps count only while the role loop runs:
-/// its own long import does not make a waiting sender idle.
+/// all needs under 7 s per part. A running import does not count as idle.
 const MAX_IDLE_SWEEPS: u32 = 20;
 
 type Completion = (String, Ticket, anyhow::Result<Bytes>);
@@ -111,6 +178,9 @@ struct PendingRead {
 pub(super) struct Reservations {
     policy: Policy,
     pending: Option<PendingRead>,
+    /// The payload being hashed and parsed, with its size. The task cannot be
+    /// interrupted, so this outlives the grant.
+    parsing: Option<(Ticket, u64)>,
     epoch: u128,
     model_layout: [u8; 32],
     max_entries: usize,
@@ -123,6 +193,11 @@ pub(super) struct Reservations {
     part_limit: usize,
     /// The peer and attempt of each grant that ended here with nobody told.
     refused: Vec<(String, u128)>,
+    /// Decode rows without an active sequence. Grants not yet imported hold
+    /// some of them.
+    free_rows: usize,
+    /// Reservations waiting for a row, in arrival order.
+    waiting: VecDeque<Waiting>,
     entries: HashMap<Request, Entry>,
     cancelled: HashMap<Request, Instant>,
     clock: Option<(Instant, u64)>,
@@ -139,6 +214,7 @@ impl Reservations {
         Self {
             policy: Policy::Tcp,
             pending: None,
+            parsing: None,
             epoch,
             model_layout,
             max_entries,
@@ -148,6 +224,8 @@ impl Reservations {
             parts_limit: byte_limit,
             part_limit: PART_BYTES,
             refused: Vec::new(),
+            free_rows: usize::MAX,
+            waiting: VecDeque::new(),
             entries: HashMap::new(),
             cancelled: HashMap::new(),
             clock: None,
@@ -167,14 +245,21 @@ impl Reservations {
             }
             live
         });
+        self.waiting.retain(|w| {
+            let live = now < w.until;
+            if !live {
+                refused.push((w.peer.clone(), w.offer.attempt));
+            }
+            live
+        });
     }
 
-    /// The role loop's one-second housekeeping: expire grants, and cancel those
-    /// whose sender stopped sending parts.
+    /// The role loop's one-second housekeeping: expire grants, cancel those
+    /// whose sender stopped sending parts, and count the wait for a row.
     pub fn sweep(&mut self, now: Instant) {
         self.expire(now);
         for e in self.entries.values_mut() {
-            if e.phase != Phase::Reserved || e.offer.version != VERSION_PARTS {
+            if e.phase != Phase::Reserved || e.importing || e.offer.version != VERSION_PARTS {
                 continue;
             }
             e.idle += 1;
@@ -182,6 +267,9 @@ impl Reservations {
                 e.enter(Phase::Cancelled);
                 self.refused.push((e.peer.clone(), e.offer.attempt));
             }
+        }
+        for w in &mut self.waiting {
+            w.sweeps += 1;
         }
     }
 
@@ -191,6 +279,94 @@ impl Reservations {
         std::mem::take(&mut self.refused)
     }
 
+    /// The decode rows that a new grant may take: those neither an active
+    /// sequence nor an earlier grant holds.
+    fn spare_rows(&self) -> usize {
+        let granted = self.entries.values();
+        let granted = granted.filter(|e| e.phase == Phase::Reserved).count();
+        self.free_rows.saturating_sub(granted)
+    }
+
+    /// Tell how many decode rows have no active sequence. The role loop calls
+    /// this before each frame and before [`Self::serve_waiting`].
+    pub fn set_free_rows(&mut self, rows: usize) {
+        self.free_rows = rows;
+    }
+
+    /// Answer the waiting reservations that can be answered now, in arrival
+    /// order: with a grant, or with a refusal once the wait is over. One whose
+    /// payload does not fit yet lets the others pass, and keeps its place.
+    ///
+    /// `wall` is `None` while the wall clock cannot be read. Nothing is granted
+    /// then, and the waits still end.
+    pub fn serve_waiting(&mut self, wall: Option<u64>, now: Instant) -> Vec<(String, Control)> {
+        // `check` expires too, which must not move the queue below.
+        self.expire(now);
+        let mut answers = Vec::new();
+        let mut place = 0;
+        while let Some(next) = self.waiting.get(place) {
+            let over = next.sweeps > MAX_ROW_WAIT_SWEEPS;
+            let row = self.spare_rows() > 0;
+            if !over && (!row || wall.is_none()) {
+                break;
+            }
+            let Some(next) = self.waiting.remove(place) else {
+                break;
+            };
+            let checked = match wall {
+                Some(wall) => self.check(&next.peer, &next.offer, wall, now),
+                None => Err("no wall clock"),
+            };
+            let answer = match checked {
+                _ if !row => no_slot(&next.offer, MAX_ROW_WAIT_SWEEPS),
+                // What another handoff holds may still be freed in time.
+                Err(BUSY) if !over => {
+                    self.waiting.insert(place, next);
+                    place += 1;
+                    continue;
+                }
+                Ok(Admission::New(until)) => {
+                    self.insert(&next.peer, next.offer, next.metadata.into(), until)
+                }
+                Ok(Admission::Known(status)) => status,
+                Err(_) => Control::Reject(next.offer.attempt),
+            };
+            answers.push((next.peer, answer));
+        }
+        answers
+    }
+
+    /// Give up what `peer` still holds or waits for. A prefill node serves one
+    /// request at a time, so its new reservation proves that it has ended the
+    /// earlier one, even if its cancellation never came or it has restarted.
+    fn supersede(&mut self, peer: &str) {
+        let refused = &mut self.refused;
+        self.waiting.retain(|w| {
+            let other = w.peer != peer;
+            if !other {
+                refused.push((w.peer.clone(), w.offer.attempt));
+            }
+            other
+        });
+        for e in self.entries.values_mut() {
+            if e.peer == peer && e.phase == Phase::Reserved {
+                e.enter(Phase::Cancelled);
+                refused.push((e.peer.clone(), e.offer.attempt));
+            }
+        }
+    }
+
+    /// Record that the payload of `import` is being hashed and parsed, which
+    /// keeps its bytes charged until [`Self::parsed`].
+    pub fn parsing(&mut self, import: &Import) {
+        self.parsing = Some((import.ticket, import.data.len() as u64));
+    }
+
+    pub fn parsed(&mut self) {
+        self.parsing = None;
+    }
+
+    #[cfg(test)]
     fn reserve(
         &mut self,
         peer: &str,
@@ -198,6 +374,25 @@ impl Reservations {
         wall_ms: u64,
         now: Instant,
     ) -> Result<Phase, &'static str> {
+        let answer = match self.check(peer, &offer, wall_ms, now)? {
+            Admission::Known(status) => status,
+            Admission::New(until) => self.insert(peer, offer, Bytes::new(), until),
+        };
+        let Control::Status(_, phase) = answer else {
+            unreachable!()
+        };
+        Ok(phase)
+    }
+
+    /// Check `offer` against the capabilities, the fences and the budget. A
+    /// free decode row is not part of it.
+    fn check(
+        &mut self,
+        peer: &str,
+        offer: &Offer,
+        wall_ms: u64,
+        now: Instant,
+    ) -> Result<Admission, &'static str> {
         self.expire(now);
         // A wall-clock correction must not resurrect an expired ticket.
         let floor = self.clock.map_or(wall_ms, |(start, base)| {
@@ -233,8 +428,8 @@ impl Reservations {
             return Err("router cancelled request");
         }
         if let Some(e) = self.entries.get(&offer.request) {
-            return if e.peer == peer && e.offer == offer {
-                Ok(e.phase)
+            return if e.peer == peer && e.offer == *offer {
+                Ok(Admission::Known(Control::Status(e.ticket, e.phase)))
             } else {
                 Err("request already owned")
             };
@@ -242,7 +437,7 @@ impl Reservations {
         // Grant at most one registered read. A cancelled/expired lease can
         // still own a reader until its completion or deadline is observed.
         if offer.profile.is_some() && self.pending.is_some() {
-            return Err("NIXL registration draining");
+            return Err(BUSY);
         }
         let mut remaining = self.byte_limit;
         let mut slots = self.max_transfers;
@@ -253,6 +448,11 @@ impl Reservations {
             slots -= 1;
             read.ticket
         });
+        let parsing = self.parsing.map(|(ticket, size)| {
+            remaining -= size;
+            slots -= 1;
+            ticket
+        });
         for e in self
             .entries
             .values()
@@ -262,33 +462,43 @@ impl Reservations {
                 continue;
             }
             if offer.profile.is_some() && e.offer.profile.is_some() {
-                return Err("NIXL registration reserved");
+                return Err(BUSY);
+            }
+            if Some(e.ticket) == parsing {
+                continue;
             }
             remaining -= e.offer.payload_bytes;
             slots -= 1;
         }
         if self.entries.len() >= self.max_entries || slots == 0 || offer.payload_bytes > remaining {
-            return Err("handoff capacity exceeded");
+            return Err(BUSY);
         }
+        Ok(Admission::New(now + Duration::from_millis(ttl)))
+    }
+
+    /// Grant `offer` until `until`, and return the answer that says so.
+    fn insert(&mut self, peer: &str, offer: Offer, metadata: Bytes, until: Instant) -> Control {
+        let ticket = Ticket {
+            epoch: self.epoch,
+            nonce: uuid::Uuid::new_v4().as_u128(),
+            attempt: offer.attempt,
+            request: offer.request,
+        };
         self.entries.insert(
             offer.request,
             Entry {
-                ticket: Ticket {
-                    epoch: self.epoch,
-                    nonce: uuid::Uuid::new_v4().as_u128(),
-                    attempt: offer.attempt,
-                    request: offer.request,
-                },
-                metadata: Bytes::new(),
+                ticket,
+                metadata,
                 peer: peer.to_owned(),
                 offer,
-                until: now + Duration::from_millis(ttl),
+                until,
                 phase: Phase::Reserved,
                 assembly: None,
                 idle: 0,
+                importing: false,
             },
         );
-        Ok(Phase::Reserved)
+        Control::Status(ticket, Phase::Reserved)
     }
 
     // true means the caller owns the transition. A repeated import ACK
@@ -322,6 +532,18 @@ impl Reservations {
     }
 }
 
+/// Another handoff holds what this one needs, for now.
+const BUSY: &str = "handoff capacity exceeded";
+
+/// The refusal of `offer` after `waited` seconds without a free decode row.
+fn no_slot(offer: &Offer, waited: u32) -> Control {
+    if offer.explain {
+        Control::NoSlot(offer.attempt, waited)
+    } else {
+        Control::Reject(offer.attempt)
+    }
+}
+
 const OP: &str = "serve.native_handoff.v1";
 const OFFER_TTL_MS: u64 = 58_000;
 const MAX_CONTROL: usize = 16 * 1024;
@@ -348,6 +570,10 @@ pub(super) enum Control {
     PartsCapabilities(u128, u128, [u8; 32], u64, u64),
     Reserve(Offer, String),
     Reject(u128),
+    /// A refused reservation: no decode row became free within this many
+    /// seconds, or, with 0, too many others wait for one already. Only a sender
+    /// that sets [`Offer::explain`] gets it.
+    NoSlot(u128, u32),
     Status(Ticket, Phase),
     /// A part arrived, and with it this many bytes of the payload.
     Received(Ticket, u64),
@@ -394,6 +620,7 @@ impl Ticket {
 }
 
 impl Reservations {
+    #[cfg(test)]
     pub fn prepare(
         &mut self,
         peer: &str,
@@ -425,11 +652,13 @@ impl Reservations {
             .map_err(anyhow::Error::msg)
     }
 
-    /// Cancel every grant whose KV has not been imported, and return the peer
-    /// and attempt of each rejection now owed (#4263). A payload that still
-    /// arrives for one of them is rejected by [`Self::import`].
+    /// Cancel every grant whose KV has not been imported, and every reservation
+    /// still waiting for one, and return the peer and attempt of each rejection
+    /// now owed (#4263). A payload that still arrives for one of them is
+    /// rejected by [`Self::begin_import`].
     pub fn cancel_reserved(&mut self) -> Vec<(String, u128)> {
         let mut refused = self.take_refused();
+        refused.extend(self.waiting.drain(..).map(|w| (w.peer, w.offer.attempt)));
         refused.extend(
             self.entries
                 .values_mut()
@@ -448,7 +677,21 @@ impl Reservations {
             .is_some_and(|e| e.ticket == t && e.offer.version == VERSION_PARTS)
     }
 
-    /// Take the next part of `ticket`'s payload, to [`Self::import`] once it is
+    /// Whether `ticket` is a grant that is not imported, cancelled or expired.
+    pub fn is_reserved(&self, ticket: Ticket, now: Instant) -> bool {
+        self.entries
+            .get(&ticket.request)
+            .is_some_and(|e| e.ticket == ticket && e.phase == Phase::Reserved && now < e.until)
+    }
+
+    /// Whether the payload of `ticket` arrived whole and is being imported.
+    pub fn is_importing(&self, ticket: Ticket) -> bool {
+        self.entries
+            .get(&ticket.request)
+            .is_some_and(|e| e.ticket == ticket && e.importing)
+    }
+
+    /// Take the next part of `ticket`'s payload, to [`Self::begin_import`] once it is
     /// whole. A part that is not the expected one, or is late, cancels the grant.
     /// One that arrives after the grant left `Reserved` changes nothing.
     pub fn receive_part(
@@ -496,21 +739,18 @@ impl Reservations {
         }
     }
 
-    // Called synchronously with the scheduler's import operation. Only mark a
-    // successful restore as Imported. Duplicate deliveries return the prior
-    // status without allocating another sequence. The caller must roll back
-    // an imported sequence on ACK failure, before returning to intake.
-    // `restore` gets the only reference to the payload, to free it early.
-    pub fn import<T>(
+    /// Take the whole payload of a grant. The grant stays reserved while the
+    /// caller verifies and restores the payload, which ends with
+    /// [`Self::imported`] or with a cancelled grant. A second delivery never
+    /// starts a second import.
+    pub fn begin_import(
         &mut self,
         peer: &str,
         metadata: &[u8],
         payload: impl Into<Payload>,
         now: Instant,
-        restore: impl FnOnce(Header<DecodeMetaFrame>, Bytes, u32) -> anyhow::Result<T>,
-    ) -> anyhow::Result<(Control, Option<T>)> {
-        // `digest` is `None` for a frame, whose bytes are hashed below, once
-        // the ticket and the size are known to be right.
+    ) -> anyhow::Result<Arrival> {
+        // `digest` is `None` for a frame, whose bytes are hashed later.
         let (tag, data, framed, digest) = match payload.into() {
             Payload::Frame(TransportMessage::TensorData {
                 tensor_id,
@@ -526,54 +766,95 @@ impl Reservations {
         let nonce = self.parse_tag(&tag);
         let e = self
             .entries
-            .values()
+            .values_mut()
             .find(|e| e.peer == peer && Some(e.ticket.nonce) == nonce)
             .context("unreserved payload")?;
-        let ticket = e.ticket;
-        ensure!(
-            now < e.until && e.phase != Phase::Cancelled,
-            "inactive ticket"
-        );
+        ensure!(e.phase != Phase::Cancelled, "inactive ticket");
+        if now >= e.until {
+            if e.phase == Phase::Reserved {
+                // The caller answers this one, so the sweep must not.
+                e.enter(Phase::Cancelled);
+            }
+            anyhow::bail!("expired ticket");
+        }
+        if e.importing {
+            return Ok(Arrival::Running);
+        }
         // Hash the exact frame, not a JSON round trip of sampling parameters.
-        let meta = (metadata.len() <= MAX_CONTROL
+        let header = (metadata.len() <= MAX_CONTROL
             && blake3::hash(metadata).as_bytes() == &e.offer.metadata_digest)
             .then(|| serde_json::from_slice::<Header<DecodeMetaFrame>>(metadata).ok())
-            .flatten();
-        let valid = meta
-            .as_ref()
-            .is_some_and(|m| m.meta.request_id == e.offer.request.id)
-            && framed
-            && data.len() as u64 == e.offer.payload_bytes
-            && digest.unwrap_or_else(|| blake3::hash(&data)).as_bytes() == &e.offer.payload_digest;
-        if e.phase != Phase::Reserved {
-            ensure!(valid, "conflicting duplicate");
-            return Ok((Control::Status(ticket, e.phase), None));
-        }
-        if !valid {
-            self.transition(peer, ticket, Phase::Cancelled, now)?;
-            anyhow::bail!("mismatched handoff");
-        }
-        let digest = e.offer.payload_digest;
-        let profile = e.offer.profile;
-        let size = data.len();
-        match restore(
-            meta.context("missing metadata")?,
+            .flatten()
+            .filter(|m| m.meta.request_id == e.offer.request.id);
+        let sized = framed && data.len() as u64 == e.offer.payload_bytes;
+        let import = header.filter(|_| sized).map(|header| Import {
+            ticket: e.ticket,
+            header,
+            prompt: e.offer.prompt_tokens,
             data,
-            e.offer.prompt_tokens,
-        ) {
-            Ok(id) => {
-                self.transition(peer, ticket, Phase::Imported, now)?;
-                let provider = if profile.is_some() {
-                    "nixl-ucx-tcp-lo-dram"
-                } else {
-                    "tcp"
-                };
-                tracing::debug!(provider, size, digest = %blake3::Hash::from_bytes(digest), "native KV restored");
-                Ok((Control::Status(ticket, Phase::Imported), Some(id)))
-            }
-            Err(err) => {
+            want: e.offer.payload_digest,
+            digest,
+        });
+        if e.phase != Phase::Reserved {
+            // A frame is not hashed here, on the role loop: the answer tells the
+            // state of the grant and uses none of these bytes.
+            let same = import.is_some_and(|i| i.digest.is_none() || i.verify().is_ok());
+            ensure!(same, "conflicting duplicate");
+            return Ok(Arrival::Duplicate(Control::Status(e.ticket, e.phase)));
+        }
+        let Some(import) = import else {
+            e.enter(Phase::Cancelled);
+            anyhow::bail!("mismatched handoff");
+        };
+        e.importing = true;
+        Ok(Arrival::Import(Box::new(import)))
+    }
+
+    /// Record that the import of `ticket` succeeded, and return its
+    /// acknowledgement. The caller must drop the restored sequence if this
+    /// fails, or if the acknowledgement cannot be delivered.
+    pub fn imported(
+        &mut self,
+        peer: &str,
+        ticket: Ticket,
+        now: Instant,
+    ) -> anyhow::Result<Control> {
+        ensure!(
+            self.transition(peer, ticket, Phase::Imported, now)?,
+            "imported twice"
+        );
+        if let Some(Entry { offer, .. }) = self.entries.get(&ticket.request) {
+            let provider = offer.profile.map_or("tcp", |_| "nixl-ucx-tcp-lo-dram");
+            let digest = blake3::Hash::from_bytes(offer.payload_digest);
+            tracing::debug!(provider, size = offer.payload_bytes, %digest, "native KV restored");
+        }
+        Ok(Control::Status(ticket, Phase::Imported))
+    }
+
+    /// The import in one call, for tests of the grant's side of it.
+    #[cfg(test)]
+    pub fn import<T>(
+        &mut self,
+        peer: &str,
+        metadata: &[u8],
+        payload: impl Into<Payload>,
+        now: Instant,
+        restore: impl FnOnce(Header<DecodeMetaFrame>, Bytes, u32) -> anyhow::Result<T>,
+    ) -> anyhow::Result<(Control, Option<T>)> {
+        let import = match self.begin_import(peer, metadata, payload, now)? {
+            Arrival::Import(import) => import,
+            Arrival::Duplicate(answer) => return Ok((answer, None)),
+            Arrival::Running => anyhow::bail!("the import is running"),
+        };
+        let ticket = import.ticket;
+        let restored = import
+            .verify()
+            .and_then(|()| restore(import.header, import.data, import.prompt));
+        match restored {
+            Ok(row) => Ok((self.imported(peer, ticket, now)?, Some(row))),
+            Err(error) => {
                 self.transition(peer, ticket, Phase::Cancelled, now)?;
-                Err(err)
+                Err(error)
             }
         }
     }
@@ -637,7 +918,7 @@ pub(super) fn layout(
     Ok(*hash.finalize().as_bytes())
 }
 
-fn wall_ms() -> anyhow::Result<u64> {
+pub(super) fn wall_ms() -> anyhow::Result<u64> {
     Ok(std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis()
@@ -704,6 +985,12 @@ async fn reply(
         }
         match Control::decode(frame)? {
             Control::Reject(a) if a == attempt => anyhow::bail!("handoff refused"),
+            Control::NoSlot(a, 0) if a == attempt => {
+                anyhow::bail!("too many requests wait for a batch slot of the decode node")
+            }
+            Control::NoSlot(a, waited) if a == attempt => {
+                anyhow::bail!("the decode node had no free batch slot within {waited} s")
+            }
             c @ (Control::Capabilities(a, ..)
             | Control::BulkCapabilities(a, ..)
             | Control::PartsCapabilities(a, ..))
@@ -829,6 +1116,7 @@ impl Transfer<'_> {
             // Leave headroom for clock skew in either direction between
             // the sender timeout (55 s) and the receiver ceiling (60 s).
             expires_ms: wall_ms()? + OFFER_TTL_MS,
+            explain: true,
         };
         let deadline = tokio::time::Instant::now() + TRANSFER_LIMIT;
         let ticket = tokio::time::timeout_at(deadline, async {
@@ -956,7 +1244,7 @@ impl Reservations {
             endpoint.layout,
             4096,
             64,
-            CacheIngestLimits::default().max_frame_bytes as u64,
+            endpoint.ceiling,
         );
         leases.policy = endpoint.policy;
         leases.parts_limit = endpoint.ceiling;
@@ -1008,8 +1296,18 @@ impl Reservations {
             if matches!(e.phase, Phase::Released | Phase::Cancelled) {
                 return Ok(None);
             }
+            // The prefill node may be waiting for the end of the import.
+            if e.phase == Phase::Reserved {
+                self.refused.push((e.peer.clone(), e.offer.attempt));
+            }
             e.enter(Phase::Cancelled);
             return Ok(Some(e.ticket));
+        }
+        // The fence below also refuses a repeat of a waiting reservation.
+        if let Some(i) = self.waiting.iter().position(|w| w.offer.request == key)
+            && let Some(w) = self.waiting.remove(i)
+        {
+            self.refused.push((w.peer, w.offer.attempt));
         }
         // A duplicate must neither consume a slot nor extend the fence.
         if self.cancelled.contains_key(&key) {
@@ -1068,9 +1366,20 @@ impl Reservations {
 
     #[cfg(test)]
     pub fn handle(&mut self, peer: &str, frame: TransportMessage) -> anyhow::Result<Control> {
-        self.control(peer, Control::decode(frame)?)
+        self.control(peer, Control::decode(frame)?)?
+            .context("no answer yet")
     }
-    pub fn control(&mut self, peer: &str, control: Control) -> anyhow::Result<Control> {
+
+    /// The answer to `control`, or `None` if it comes later: see
+    /// [`Self::serve_waiting`].
+    pub fn control(&mut self, peer: &str, control: Control) -> anyhow::Result<Option<Control>> {
+        if let Control::Reserve(offer, metadata) = control {
+            return self.request(peer, offer, metadata);
+        }
+        self.answer(peer, control).map(Some)
+    }
+
+    fn answer(&mut self, peer: &str, control: Control) -> anyhow::Result<Control> {
         let now = Instant::now();
         self.expire(now);
         match control {
@@ -1105,34 +1414,69 @@ impl Reservations {
                 self.model_layout,
                 self.payload_limit,
             )),
-            Control::Reserve(offer, metadata) => {
-                let request = offer.request;
-                let attempt = offer.attempt;
-                let valid = blake3::hash(metadata.as_bytes()).as_bytes() == &offer.metadata_digest
-                    && serde_json::from_slice::<Header<DecodeMetaFrame>>(metadata.as_bytes())
-                        .is_ok_and(|m| {
-                            m.meta.request_id == request.id
-                                && m.meta.max_tokens > 1
-                                && *blake3::hash(m.meta.reply_to.as_bytes()).as_bytes()
-                                    == request.tenant
-                        });
-                if !valid {
-                    return Ok(Control::Reject(attempt));
-                }
-                let Ok(reply) = self.prepare(peer, offer, wall_ms()?, now) else {
-                    return Ok(Control::Reject(attempt));
-                };
-                if let Control::Status(_, Phase::Reserved) = reply {
-                    self.entries.get_mut(&request).unwrap().metadata = metadata.into();
-                }
-                Ok(reply)
-            }
             Control::Cancel(t) => {
                 self.transition(peer, t, Phase::Cancelled, now)?;
                 Ok(Control::Status(t, Phase::Cancelled))
             }
             _ => anyhow::bail!("unexpected handoff control"),
         }
+    }
+
+    fn request(
+        &mut self,
+        peer: &str,
+        offer: Offer,
+        metadata: String,
+    ) -> anyhow::Result<Option<Control>> {
+        let now = Instant::now();
+        self.expire(now);
+        let (request, attempt) = (offer.request, offer.attempt);
+        let valid = blake3::hash(metadata.as_bytes()).as_bytes() == &offer.metadata_digest
+            && serde_json::from_slice::<Header<DecodeMetaFrame>>(metadata.as_bytes()).is_ok_and(
+                |m| {
+                    m.meta.request_id == request.id
+                        && m.meta.max_tokens > 1
+                        && *blake3::hash(m.meta.reply_to.as_bytes()).as_bytes() == request.tenant
+                },
+            );
+        if !valid {
+            return Ok(Some(Control::Reject(attempt)));
+        }
+        if let Some(w) = self.waiting.iter().find(|w| w.offer.request == request) {
+            // A repeat gets the answer that the first one waits for.
+            let repeat = w.peer == peer && w.offer == offer;
+            return Ok((!repeat).then_some(Control::Reject(attempt)));
+        }
+        let wall = wall_ms()?;
+        let mut checked = self.check(peer, &offer, wall, now);
+        if matches!(checked, Err(BUSY)) {
+            // What is in the way may be an earlier grant of this peer.
+            self.supersede(peer);
+            checked = self.check(peer, &offer, wall, now);
+        }
+        let Ok(admission) = checked else {
+            return Ok(Some(Control::Reject(attempt)));
+        };
+        let until = match admission {
+            Admission::New(until) => until,
+            Admission::Known(status) => return Ok(Some(status)),
+        };
+        // Arrival order: a new reservation does not overtake a waiting one.
+        if !self.waiting.is_empty() || self.spare_rows() == 0 {
+            self.supersede(peer);
+            if self.waiting.len() >= MAX_WAITING {
+                return Ok(Some(no_slot(&offer, 0)));
+            }
+            self.waiting.push_back(Waiting {
+                peer: peer.to_owned(),
+                offer,
+                metadata,
+                until,
+                sweeps: 0,
+            });
+            return Ok(None);
+        }
+        Ok(Some(self.insert(peer, offer, metadata.into(), until)))
     }
 }
 

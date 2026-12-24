@@ -1940,7 +1940,8 @@ pub(crate) fn apply_repetition_penalty(
 /// feeds it here directly. Both produce byte-identical logits for the same
 /// history because `take_along_axis`/`put_along_axis` over the same unique
 /// index set apply the identical per-element ops, and the set of unique ids is
-/// independent of how it was assembled.
+/// independent of how it was assembled. Ids outside the vocabulary are skipped,
+/// as the other penalties do: MLX does not check the indices.
 ///
 /// Used by: apply_repetition_penalty (rebuild path), SamplerState::apply_repetition (incremental path)
 pub(crate) fn apply_repetition_penalty_sorted(
@@ -1948,6 +1949,10 @@ pub(crate) fn apply_repetition_penalty_sorted(
     seen_sorted: &[i32],
     penalty: f32,
 ) -> UniquePtr<MlxArray> {
+    let vocab = ffi::array_shape(logits).last().copied().unwrap_or(0);
+    let first = seen_sorted.partition_point(|&id| id < 0);
+    let end = seen_sorted.partition_point(|&id| id < vocab);
+    let seen_sorted = &seen_sorted[first..end.max(first)];
     if seen_sorted.is_empty() {
         return ffi::copy(logits);
     }
@@ -3515,6 +3520,24 @@ mod tests {
         assert_eq!(logit_at(&result, 0), 1.0);
         assert_eq!(logit_at(&result, 1), 1.0);
         assert_eq!(logit_at(&result, 3), 1.5);
+    }
+
+    /// Ids outside the vocabulary never reach the scatter: with only such ids
+    /// the logits come back untouched, and next to valid ids they change nothing.
+    #[test]
+    fn apply_repetition_penalty_skips_ids_outside_the_vocabulary() {
+        let logits = ffi::from_slice_f32(&[1.0, 2.0, -1.0, 3.0, -2.0], &[1, 5]);
+        let outside = [i32::MIN, -1, 5, i32::MAX];
+        assert_penalty_logits_equal(
+            &apply_repetition_penalty(&logits, &outside, 2.0),
+            &logits,
+            "only ids outside",
+        );
+        assert_penalty_logits_equal(
+            &apply_repetition_penalty(&logits, &[i32::MIN, -1, 0, 4, 5, i32::MAX], 2.0),
+            &apply_repetition_penalty(&logits, &[0, 4], 2.0),
+            "ids outside beside valid ids",
+        );
     }
 
     #[test]

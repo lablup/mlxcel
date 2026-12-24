@@ -2958,7 +2958,9 @@ async fn disaggregated_prefill_node_ends_a_long_prompt_on_sigterm() {
 }
 
 /// A prompt whose KV needs several transport frames (#4304) produces the
-/// single-node completion, as does a short one before and after it.
+/// single-node completion, as does a short one before and after it. An active
+/// stream keeps going during the KV imports (#4353), and its output is the
+/// single-node one as well.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "spawns real mlxcel-server processes loading qwen3-0.6b-4bit; run with --ignored"]
 async fn disaggregated_router_completes_a_prompt_above_the_frame_limit() {
@@ -3010,7 +3012,31 @@ async fn disaggregated_router_completes_a_prompt_above_the_frame_limit() {
         )
     };
 
+    // A stream that outlives the long prompts, and the gap between its chunks.
+    const STREAM_TOKENS: u32 = 3000;
+    let stream = |url: String| {
+        let request = client.post(url).json(&serde_json::json!({
+            "model": "qwen3", "prompt": "1, 2, 3,", "max_tokens": STREAM_TOKENS,
+            "temperature": 0.0, "stream": true
+        }));
+        async move {
+            let mut response = request.send().await.expect("POST the stream");
+            assert!(response.status().is_success());
+            let (mut body, mut arrivals) = (Vec::new(), Vec::new());
+            while let Some(chunk) = response.chunk().await.expect("read the stream") {
+                body.extend_from_slice(&chunk);
+                arrivals.push(Instant::now());
+            }
+            let text: String = parse_completion_chunks(&String::from_utf8(body).unwrap())
+                .iter()
+                .filter_map(|chunk| chunk["choices"][0]["text"].as_str())
+                .collect();
+            (text, arrivals)
+        }
+    };
+
     let mut expected = Vec::new();
+    let expected_stream;
     {
         let http = reserve_ports(1)[0].to_string();
         let _single = spawn_role_server(&[
@@ -3032,6 +3058,8 @@ async fn disaggregated_router_completes_a_prompt_above_the_frame_limit() {
         for prompt in &prompts {
             expected.push(complete(&url, prompt).await);
         }
+        expected_stream = stream(url).await.0;
+        assert!(expected_stream.len() > 1000, "{expected_stream}");
     }
     let kv: Vec<u64> = expected.iter().map(|e| e.2 * KV_BYTES_PER_TOKEN).collect();
     assert!(
@@ -3044,5 +3072,21 @@ async fn disaggregated_router_completes_a_prompt_above_the_frame_limit() {
     let (_nodes, url, _) = completion_cluster(&roles, &model_arg, &model_arg).await;
     for (prompt, expected) in prompts.iter().zip(&expected) {
         assert_eq!(&complete(&url, prompt).await, expected);
+    }
+
+    let active = tokio::spawn(stream(url.clone()));
+    let mut requests = Vec::new();
+    for (prompt, expected) in prompts.iter().zip(&expected).skip(1).take(2) {
+        let start = Instant::now();
+        assert_eq!(&complete(&url, prompt).await, expected);
+        requests.push((start, Instant::now()));
+    }
+    assert!(!active.is_finished(), "the stream ended before the imports");
+    let (text, arrivals) = active.await.expect("the stream task");
+    assert_eq!(text, expected_stream);
+    for (start, end) in requests {
+        let gaps = arrivals.windows(2).filter(|w| w[0] < end && w[1] > start);
+        let longest = gaps.map(|w| w[1] - w[0]).max();
+        eprintln!("longest gap of the active stream: {longest:?}");
     }
 }

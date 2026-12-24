@@ -22,12 +22,13 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, bail};
+use bytes::Bytes;
 
 use super::serialize::CACHE_FORMAT_VERSION;
 use super::types::{
     CACHE_FORMAT_VERSION_V1, CACHE_FORMAT_VERSION_V2, CACHE_FORMAT_VERSION_V3, CacheIngestLimits,
     CacheType, ExpectedBlockGeometry, RawTensorData, SerializableCacheState,
-    SerializableSequenceBackend, validate_raw_tensor,
+    SerializableSequenceBackend, mlx_dtype_element_size, validate_raw_tensor,
 };
 
 /// Deserialize a `SerializableCacheState` from the binary wire format, applying
@@ -51,25 +52,32 @@ pub fn deserialize_cache_state_with_limits(
     buf: &[u8],
     limits: &CacheIngestLimits,
 ) -> Result<SerializableCacheState> {
-    decode_cache_frame(buf, limits, false)
+    check_frame_size(buf.len(), limits)?;
+    decode_cache_frame(&Bytes::copy_from_slice(buf), limits, false)
+}
+
+fn check_frame_size(bytes: usize, limits: &CacheIngestLimits) -> Result<()> {
+    if bytes > limits.max_frame_bytes {
+        bail!(
+            "cache state frame is {bytes} bytes, exceeds limit {}",
+            limits.max_frame_bytes
+        );
+    }
+    Ok(())
 }
 
 /// Negotiated transfers require the complete frame of the current version,
 /// including exactly one presence flag per layer. Legacy readers only consumed
 /// the JSON prefix of a version 1 or 2 frame; a version 3 frame's tensors
 /// follow its flags, so every reader of one checks it to its last byte.
+///
+/// The tensors of a version 3 frame are views of `buf`, not copies.
 pub(crate) fn decode_cache_frame(
-    buf: &[u8],
+    buf: &Bytes,
     limits: &CacheIngestLimits,
     ticketed: bool,
 ) -> Result<SerializableCacheState> {
-    if buf.len() > limits.max_frame_bytes {
-        bail!(
-            "cache state frame is {} bytes, exceeds limit {}",
-            buf.len(),
-            limits.max_frame_bytes
-        );
-    }
+    check_frame_size(buf.len(), limits)?;
     if buf.len() < 10 {
         bail!(
             "cache state buffer too short: need at least 10 bytes, got {}",
@@ -140,7 +148,7 @@ pub(crate) fn decode_cache_frame(
             }
             let len = u64::from_le_bytes(take(&mut rest, 8, "a tensor's length")?.try_into()?);
             let len = usize::try_from(len).context("a tensor's length exceeds this host's")?;
-            tensor.data = take(&mut rest, len, "a tensor's bytes")?.to_vec();
+            tensor.data = buf.slice_ref(take(&mut rest, len, "a tensor's bytes")?);
         }
         if !rest.is_empty() {
             bail!("{} bytes follow the last tensor of the frame", rest.len());
@@ -210,11 +218,15 @@ pub fn reconstruct_mlx_array(
     tensor: &RawTensorData,
 ) -> Result<mlxcel_core::UniquePtr<mlxcel_core::MlxArray>> {
     validate_raw_tensor(tensor)?;
-    Ok(mlxcel_core::from_bytes(
-        &tensor.data,
-        &tensor.shape,
-        tensor.dtype,
-    ))
+    // The FFI reads the bytes through a pointer to the element type, and a view
+    // of a frame can start at any address. A fresh allocation is aligned.
+    let aligned;
+    let mut data: &[u8] = &tensor.data;
+    if !(data.as_ptr() as usize).is_multiple_of(mlx_dtype_element_size(tensor.dtype)?) {
+        aligned = data.to_vec();
+        data = &aligned;
+    }
+    Ok(mlxcel_core::from_bytes(data, &tensor.shape, tensor.dtype))
 }
 
 /// Restore serialized cache entries into a pre-allocated `KVCache` slice.
@@ -385,9 +397,10 @@ pub fn validate_paged_payload(
                 }
             }
         }
-        if let Some(prev) = block_layer.insert(block.block_id, block.layer_idx)
-            && prev != block.layer_idx
-        {
+        if let Some(prev) = block_layer.insert(block.block_id, block.layer_idx) {
+            if prev == block.layer_idx {
+                bail!("paged block id {} is supplied twice", block.block_id);
+            }
             bail!(
                 "paged block id {} supplied for both layer {prev} and layer {} (block ids are layer-unique)",
                 block.block_id,
@@ -406,7 +419,9 @@ pub fn validate_paged_payload(
     for (layer_idx, layer) in paged_state.layers.iter().enumerate() {
         for &block_id in &layer.block_ids {
             referenced_count += 1;
-            referenced.insert(block_id);
+            if !referenced.insert(block_id) {
+                bail!("block {block_id} is referenced twice, last by layer {layer_idx}");
+            }
             if has_blocks {
                 match block_layer.get(&block_id) {
                     Some(&l) if l == layer_idx => {}

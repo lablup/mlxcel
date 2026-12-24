@@ -19,6 +19,7 @@
 //! They contain only plain Rust data (no `UniquePtr<MlxArray>`) and can
 //! be freely serialized, sent over the network, and deserialized.
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use super::super::tensor_protocol::TensorDtype;
@@ -204,12 +205,22 @@ impl TryFrom<u8> for CacheType {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RawTensorData {
     /// Raw bytes of the evaluated, contiguous tensor.
-    #[serde(serialize_with = "detached::serialize")]
-    pub data: Vec<u8>,
+    ///
+    /// A tensor read from a frame is a view of it, and keeps the whole frame
+    /// alive.
+    #[serde(
+        serialize_with = "detached::serialize",
+        deserialize_with = "bytes_from_seq"
+    )]
+    pub data: Bytes,
     /// Shape of the tensor (e.g. `[batch, n_kv_heads, seq_len, head_dim]`).
     pub shape: Vec<i32>,
     /// MLX dtype code (matches `mlxcel_core::dtype` constants).
     pub dtype: i32,
+}
+
+fn bytes_from_seq<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Bytes, D::Error> {
+    Vec::<u8>::deserialize(deserializer).map(Bytes::from)
 }
 
 /// Writing a cache state's metadata without its tensor bytes.
@@ -665,7 +676,7 @@ pub struct ExpectedBlockGeometry {
 
 impl ExpectedBlockGeometry {
     /// The canonical bare layout-A slab shape `[block_size, n_kv_heads, head_dim]`
-    /// that `read_block_contents` produces and `acquire_and_write_block` accepts.
+    /// that `read_block_contents` produces and `write_block` accepts.
     pub fn slab_shape(&self) -> [i32; 3] {
         [self.block_size as i32, self.n_kv_heads, self.head_dim]
     }
