@@ -2555,8 +2555,8 @@ pub(crate) fn scatter_unsort(
 
 /// Weighted sum over selected expert outputs while preserving the residual dtype.
 ///
-/// Used by: BailingMoe, DeepSeek, DeepSeekV3, DeepSeekV32, ExaOneMoe,
-///          Ernie4_5Moe, GLM4Moe, GLM4MoeLite, GptOss, HunyuanMoe, Jamba,
+/// Used by: BailingMoe, DeepSeek, DeepSeekV2, DeepSeekV3, DeepSeekV32,
+///          ExaOneMoe, Ernie4_5Moe, GLM4Moe, GLM4MoeLite, GptOss, HunyuanMoe, Jamba,
 ///          KimiK3, KimiLinear, Laguna, MiniMax, Mistral4, Mixtral, Moondream3,
 ///          OLMoE, PhiMoE, Qwen2Moe, Qwen3Moe, Qwen3Next, Qwen3VLMoe, Qwen4Exp,
 ///          SolarOpen, Step3p5
@@ -2717,8 +2717,9 @@ pub enum GroupScore {
 /// Selects the top `topk_group` expert groups (by sum of up to two highest scores per group)
 /// and fills the scores of experts in non-selected groups with `0.0`.
 ///
-/// Used by: AfMoE, DeepSeekV3, DeepSeekV32, Dots1, ExaOneMoe, GLM4Moe,
-///          GLM4MoeLite, HyV4Moe, MiMoV2Flash, SolarOpen.
+/// Used by: AfMoE, DeepSeekV3 (and DeepSeekV2's sigmoid router, which runs its
+///          gate), DeepSeekV32, Dots1, ExaOneMoe, GLM4Moe, GLM4MoeLite,
+///          HyV4Moe, MiMoV2Flash, SolarOpen.
 ///
 /// # Bounds
 ///

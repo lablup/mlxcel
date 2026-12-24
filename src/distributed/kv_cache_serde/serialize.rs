@@ -181,7 +181,11 @@ fn extract_mlx_array_data(arr: &mlxcel_core::UniquePtr<mlxcel_core::MlxArray>) -
     let dtype = mlxcel_core::array_dtype(arr);
     let data = mlxcel_core::array_to_raw_bytes(arr);
 
-    RawTensorData { data, shape, dtype }
+    RawTensorData {
+        data: data.into(),
+        shape,
+        dtype,
+    }
 }
 
 /// Serialize all layer caches from a `SequenceCacheSet` into a
@@ -300,7 +304,7 @@ fn extract_paged_blocks_data(
         let mut data = vec![0; mlxcel_core::array_nbytes(slab)];
         mlxcel_core::array_copy_bytes(slab, &mut data).context("read a paged KV block")?;
         Ok(RawTensorData {
-            data,
+            data: data.into(),
             shape: mlxcel_core::array_shape(slab),
             dtype: mlxcel_core::array_dtype(slab),
         })

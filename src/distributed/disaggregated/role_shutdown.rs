@@ -37,7 +37,7 @@ const SWEEP_QUIET: Duration = Duration::from_millis(50);
 const SWEEP_LIMIT: Duration = Duration::from_secs(1);
 const SWEEP_FRAMES: usize = 1024;
 /// Upper bound on delivering one set of answers.
-const ANSWER_LIMIT: Duration = Duration::from_secs(5);
+pub(super) const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 
 /// When a networked role loop stops, and how long it may keep working after
 /// that: a decode node on its active streams, a prefill node on the prompt it is
