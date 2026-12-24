@@ -43,8 +43,6 @@ use super::{
 };
 use crate::models::ministral3::Ministral3Model;
 
-/// The architecture name the checkpoint declares.
-const ARCHITECTURE: &str = "NemotronForDecision";
 /// `config.json` `model_type` of the checkpoint.
 const MODEL_TYPE: &str = "ministral3";
 /// Backbone positions when `config.json` declares none.
@@ -57,27 +55,11 @@ const TYPES: &[QuestionKind] = &[
 ];
 
 /// `model_type: ministral3` with `architectures[0]` or an `auto_map` value
-/// ending in `NemotronForDecision`. The BF16 export carries both; the NVFP4
-/// export has no `auto_map`, so the architecture alone must suffice.
+/// ending in `NemotronForDecision`
+/// ([`mlxcel_model_spec::ministral3::is_nemotron_decision`]).
 pub(crate) fn is_nemotron_decision_config(config: &Value) -> bool {
-    if config.get("model_type").and_then(Value::as_str) != Some(MODEL_TYPE) {
-        return false;
-    }
-    let ends = |value: &Value| {
-        value
-            .as_str()
-            .is_some_and(|name| name.ends_with(ARCHITECTURE))
-    };
-    let by_architecture = config
-        .get("architectures")
-        .and_then(Value::as_array)
-        .and_then(|list| list.first())
-        .is_some_and(ends);
-    let by_auto_map = config
-        .get("auto_map")
-        .and_then(Value::as_object)
-        .is_some_and(|map| map.values().any(ends));
-    by_architecture || by_auto_map
+    config.get("model_type").and_then(Value::as_str) == Some(MODEL_TYPE)
+        && mlxcel_model_spec::ministral3::is_nemotron_decision(config)
 }
 
 /// The Nemotron 3.5 Decision scorer.

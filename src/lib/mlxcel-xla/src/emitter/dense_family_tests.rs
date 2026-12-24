@@ -83,6 +83,7 @@ fn granitemoe_takes_the_granite_block() {
 #[test]
 fn rows_read_the_shared_family_facts() {
     for model_type in [
+        "ministral3",
         "ernie4_5",
         "exaone4",
         "hunyuan_v1_dense",

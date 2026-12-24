@@ -194,7 +194,7 @@ pub(super) struct DenseSettings {
     pub per_layer_input: Option<PerLayerInput>,
     /// Each layer's MLP width, when the layers differ (#4234).
     pub layer_mlp_widths: Option<Vec<usize>>,
-    /// The NoPE-layer query scale (Llama 4, #4201).
+    /// The position-dependent query scale (Llama 4, Ministral 3).
     pub attn_temperature: Option<AttnTemperature>,
     /// A table family's MoE FFN (Gemma 4 26B-A4B, #4233).
     pub moe: Option<super::config::MoeConfig>,
@@ -234,6 +234,16 @@ pub(super) static FAMILIES: &[DenseFamily] = &[
         label: "Mistral",
         facts: &spec::LLAMA_UNTIED,
         reader: Some(readers::mistral),
+        ..LLAMA
+    },
+    // Ministral 3 and Devstral Small 2 (#4282): the Llama forward with YaRN
+    // and a position-dependent query scale on every layer, which the reader
+    // sets.
+    DenseFamily {
+        model_types: &["ministral3"],
+        label: "Ministral 3",
+        facts: &spec::MINISTRAL3,
+        reader: Some(readers::ministral3),
         ..LLAMA
     },
     DenseFamily {

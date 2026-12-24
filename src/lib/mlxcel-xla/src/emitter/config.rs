@@ -1147,19 +1147,36 @@ pub struct Config {
     /// layer is [`MixerKind::ShortConv`]. Its conv tail is the only threaded
     /// state tensor.
     pub short_conv: Option<super::ssm_short_conv::ShortConvConfig>,
-    /// Llama 4 attention temperature tuning (#4201): every NoPE layer scales
-    /// its queries by a function of the absolute position. `None` for every
-    /// other family, whose graphs then carry no scale.
+    /// The position-dependent query scale of Llama 4 (`attn_temperature_tuning`,
+    /// #4201) and Ministral 3 (`llama_4_scaling_beta`, #4282). `None` for
+    /// every other family, whose graphs then carry no scale. Which layers
+    /// apply it is [`Config::layer_scales_query`].
     pub attn_temperature: Option<AttnTemperature>,
 }
 
-/// Llama 4's NoPE-layer query scale `log1p(floor((pos + 1) / floor_scale)) *
-/// attn_scale + 1` (`attn_temperature_tuning`, #4201). The scalar reference is
-/// [`mlxcel_model_spec::llama4::temperature_scale`].
+/// The query scale `log1p(floor((pos + position_offset) / floor_scale)) *
+/// attn_scale + 1`. The scalar reference is
+/// [`mlxcel_model_spec::llama4::query_scale`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AttnTemperature {
+    /// Llama 4 `floor_scale`, Ministral 3 `original_max_position_embeddings`.
     pub floor_scale: usize,
+    /// Llama 4 `attn_scale`, Ministral 3 `llama_4_scaling_beta`.
     pub attn_scale: f32,
+    /// Added to the position before the division: 1 for Llama 4, 0 for
+    /// Ministral 3.
+    pub position_offset: usize,
+    /// The layers whose queries are scaled.
+    pub layers: TemperatureLayers,
+}
+
+/// Which layers an [`AttnTemperature`] scales.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TemperatureLayers {
+    /// The layers without RoPE only (Llama 4).
+    NoPe,
+    /// Every layer (Ministral 3, whose layers all rotate).
+    All,
 }
 
 /// Round an f32 to the nearest bfloat16 value, round-half-to-even (what
@@ -1290,8 +1307,8 @@ impl Config {
 
     /// Build a [`Config`] from a model's `config.json` text.
     ///
-    /// Scope: the dense architectures Llama, Mistral, Qwen2, Qwen3, Gemma1, Gemma2, Gemma3,
-    /// SmolLM3, OLMo2/3, Seed-OSS, MiMo, InternLM3, ExaOne, Cohere, Cohere2, Phi3,
+    /// Scope: the dense architectures Llama, Mistral, Ministral 3, Qwen2, Qwen3, Gemma1,
+    /// Gemma2, Gemma3, SmolLM3, OLMo2/3, Seed-OSS, MiMo, InternLM3, ExaOne, Cohere, Cohere2, Phi3,
     /// StableLM, StarCoder2, Granite, and MiniCPM (RMSNorm / LayerNorm variants,
     /// SwiGLU / GeGLU / dense MLP, GQA/MHA, tied or untied embeddings, optional q/k
     /// norm, sliding windows, NoPE, parallel blocks, interleaved / partial RoPE,
@@ -1386,6 +1403,10 @@ impl Config {
         // Llama 4 (`llama4`, issue #4201) nests its text decoder in
         // `text_config`; the vision tower is not read.
         let is_llama4_wrapper = super::llama4_config::is_wrapper(wrapper_model_type, &root);
+        // Mistral 3 (`mistral3`, issue #4282) nests a Ministral 3 decoder in
+        // `text_config`; the vision tower is not read. Any other nested
+        // decoder is refused by name.
+        let is_mistral3_wrapper = super::mistral3_config::is_wrapper(wrapper_model_type, &root)?;
         let v = if matches!(
             wrapper_model_type,
             Some("llava" | "llava_next" | "molmo2" | "qwen3_vl")
@@ -1393,6 +1414,7 @@ impl Config {
             || is_qwen3_5_vlm_wrapper
             || is_gemma4_wrapper
             || is_llama4_wrapper
+            || is_mistral3_wrapper
         {
             let mut text = root
                 .get("text_config")
@@ -1425,6 +1447,9 @@ impl Config {
                 for (name, value) in defaults {
                     text.entry(name.to_string()).or_insert(value);
                 }
+            }
+            if is_mistral3_wrapper {
+                super::mistral3_config::inherit_from_wrapper(&mut text, &root);
             }
             if mlxcel_model_spec::config_defaults::is_llava_text_defaults_wrapper(
                 wrapper_model_type,
@@ -2831,6 +2856,15 @@ impl Config {
     pub fn layer_qk_norm(&self, li: usize) -> Option<QkNorm> {
         self.qk_norm
             .filter(|qn| !qn.rope_layers_only || self.layer_uses_rope(li))
+    }
+
+    /// Whether layer `li` applies the [`AttnTemperature`] query scale.
+    #[must_use]
+    pub fn layer_scales_query(&self, li: usize) -> bool {
+        self.attn_temperature.is_some_and(|t| match t.layers {
+            TemperatureLayers::NoPe => !self.layer_uses_rope(li),
+            TemperatureLayers::All => true,
+        })
     }
 
     /// Whether the checkpoint carries learned `q_norm` / `k_norm` weights.
