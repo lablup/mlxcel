@@ -3300,6 +3300,10 @@ impl Qwen35Model {
         caches: &mut [Qwen3NextCache],
         capture_layer_ids: &[usize],
     ) -> VerifyOutput {
+        #[cfg(test)]
+        crate::models::prefill_test_support::record_prefill_forward(
+            mlxcel_core::array_shape(input_ids)[1] as usize,
+        );
         self.refuse_looped_execution("forward_prefill_with_capture_layers");
         let mut taps = VisitTaps::new(capture_layer_ids);
         let h = self.embed_tokens.forward(input_ids);

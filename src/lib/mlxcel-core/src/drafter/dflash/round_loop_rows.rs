@@ -58,6 +58,7 @@ use crate::drafter::{Drafter, DrafterError, RowDraftInput};
 use crate::ffi::{self, MlxArray};
 use crate::generate::{LanguageModel, SamplingConfig};
 use crate::sampling::SamplerState;
+use crate::speculative::round_observer::{RoundObserver, run_to_end};
 
 /// A [`SpeculativeTarget`] that verifies rows holding separate caches in one
 /// forward.
@@ -157,12 +158,13 @@ struct LiveRow<'a, C> {
 }
 
 impl<C> LiveRow<'_, C> {
-    /// Emit `tokens` up to the budget or a stop token, marking the row done at
-    /// either.
-    fn emit(&mut self, tokens: &[i32], stop_tokens: &[i32]) {
+    /// Emit `tokens` up to the budget or a stop token and show `observer` what
+    /// was emitted. The row is done at any of the three.
+    fn emit(&mut self, tokens: &[i32], stop_tokens: &[i32], observer: &mut RoundObserver<'_>) {
+        let seen = self.out.tokens.len();
         for &token in tokens {
             if self.done {
-                return;
+                break;
             }
             self.out.tokens.push(token);
             self.bonus = token;
@@ -173,6 +175,7 @@ impl<C> LiveRow<'_, C> {
             self.remaining -= 1;
             self.done = self.remaining == 0 || stop_tokens.contains(&token);
         }
+        self.done |= observer(self.index, &self.out.tokens[seen..], &[]).is_break();
     }
 
     /// Drop the oldest pending rows a drafter with a `window`-row context
@@ -248,6 +251,33 @@ impl DFlashRowsGenerator {
         target_lm: &dyn LanguageModel,
         rows: Vec<DFlashRow<'_, T::Cache>>,
         stop_tokens: &[i32],
+        on_finished: &mut dyn FnMut(usize, DFlashRowOutput),
+    ) -> Result<DFlashRowsSummary, DrafterError> {
+        self.run_observed(
+            target,
+            target_lm,
+            rows,
+            stop_tokens,
+            &mut run_to_end,
+            on_finished,
+        )
+    }
+
+    /// [`Self::run`] with `observer` called for each row after every round and
+    /// every classic step, by the row's index in `rows`. A `Break` ends that
+    /// row, which is then reported through `on_finished` before the next round.
+    /// Each row's `first_bonus` is the caller's, so the observer never sees it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::run`].
+    pub fn run_observed<T: RowSpeculativeTarget>(
+        &mut self,
+        target: &T,
+        target_lm: &dyn LanguageModel,
+        rows: Vec<DFlashRow<'_, T::Cache>>,
+        stop_tokens: &[i32],
+        observer: &mut RoundObserver<'_>,
         on_finished: &mut dyn FnMut(usize, DFlashRowOutput),
     ) -> Result<DFlashRowsSummary, DrafterError> {
         if !self.drafter.drafts_rows() {
@@ -347,6 +377,7 @@ impl DFlashRowsGenerator {
                     stop_tokens,
                     drafting,
                     sampled,
+                    observer,
                 );
                 let elapsed_ms = run_started.elapsed().as_secs_f64() * 1000.0;
                 let step_ms = policy.classic_cost_sample(ran, elapsed_ms, None);
@@ -366,6 +397,7 @@ impl DFlashRowsGenerator {
                     width,
                     stop_tokens,
                     sampled,
+                    observer,
                 )?;
                 policy.record_rows(
                     width,
@@ -426,6 +458,7 @@ impl DFlashRowsGenerator {
 
     /// One draft and one verify over the live rows. Returns each row's accept
     /// count and whether every draft score was finite.
+    #[allow(clippy::too_many_arguments)]
     fn drafted_round<T: RowSpeculativeTarget>(
         &mut self,
         target: &T,
@@ -434,6 +467,7 @@ impl DFlashRowsGenerator {
         width: usize,
         stop_tokens: &[i32],
         sampled: bool,
+        observer: &mut RoundObserver<'_>,
     ) -> Result<(Vec<usize>, bool), DrafterError> {
         let rows = live.len();
         let hidden: Vec<UniquePtr<MlxArray>> = live
@@ -505,7 +539,7 @@ impl DFlashRowsGenerator {
                 }
             };
             let (accepted, tokens) = speculative_walk(draft, target_row, row.remaining);
-            row.emit(&tokens, stop_tokens);
+            row.emit(&tokens, stop_tokens, observer);
             row.out.drafted_rounds += 1;
             row.out.proposed_tokens += width - 1;
             row.out.accepted_tokens += accepted;
@@ -544,6 +578,7 @@ impl DFlashRowsGenerator {
         stop_tokens: &[i32],
         keep_hidden: bool,
         sampled: bool,
+        observer: &mut RoundObserver<'_>,
     ) -> usize {
         let rows = live.len() as i32;
         let reproducible = stream_must_reproduce(&self.sampler);
@@ -556,7 +591,7 @@ impl DFlashRowsGenerator {
         let mut stop = false;
         loop {
             if serial && let Some(step) = queued.take() {
-                step.commit(live, stop_tokens, keep_hidden);
+                step.commit(live, stop_tokens, keep_hidden, observer);
                 ran += 1;
             }
             stop |= live
@@ -583,7 +618,7 @@ impl DFlashRowsGenerator {
                 QueuedStep { tokens, hidden }
             });
             if let Some(step) = queued.take() {
-                step.commit(live, stop_tokens, keep_hidden);
+                step.commit(live, stop_tokens, keep_hidden, observer);
                 ran += 1;
             }
             match next {
@@ -644,11 +679,17 @@ struct QueuedStep {
 
 impl QueuedStep {
     /// Read the tokens back and emit each row's.
-    fn commit<C>(self, live: &mut [LiveRow<'_, C>], stop_tokens: &[i32], keep_hidden: bool) {
+    fn commit<C>(
+        self,
+        live: &mut [LiveRow<'_, C>],
+        stop_tokens: &[i32],
+        keep_hidden: bool,
+        observer: &mut RoundObserver<'_>,
+    ) {
         let tokens = super::materialize_argmax_i32_vec(&self.tokens, live.len());
         let dim = ffi::array_shape(&self.hidden)[2];
         for (r, row) in live.iter_mut().enumerate().filter(|(_, row)| !row.done) {
-            row.emit(&tokens[r..=r], stop_tokens);
+            row.emit(&tokens[r..=r], stop_tokens, observer);
             row.out.classic_steps += 1;
             if keep_hidden {
                 let r = r as i32;

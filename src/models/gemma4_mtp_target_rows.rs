@@ -31,10 +31,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use mlxcel_core::drafter::DrafterError;
 use mlxcel_core::generate::SamplingConfig;
-use mlxcel_core::generation_policy::seed_rng_if_needed;
+use mlxcel_core::generation_policy::seed_key_sequence_if_read;
 use mlxcel_core::prefill_plan::PrefillSplits;
 use mlxcel_core::sampling::sample_token_optimized_at;
-use mlxcel_core::sampling_keyed::draws_from_key_sequence;
 use mlxcel_core::speculative::mtp::target::{MtpBatchedVerifyOutput, every_row_cancelled};
 use mlxcel_core::{MlxArray, UniquePtr};
 
@@ -183,9 +182,7 @@ impl<'a> Gemma4MtpBatchedTargetAdapter<'a> {
         // The row's seed is drawn at its prompt length, as alone (#4154). A
         // seeded row outside the keyed scope restarts the key sequence first,
         // as its own B = 1 run does (#4377); the prefill draws nothing.
-        if draws_from_key_sequence(sampler) {
-            seed_rng_if_needed(sampler);
-        }
+        seed_key_sequence_if_read(sampler);
         let (token, _) = sample_token_optimized_at(&logits, sampler, history, prompt.len());
         mlxcel_core::eval(&token);
         let bonus = mlxcel_core::item_i32(&token);

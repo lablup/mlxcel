@@ -475,13 +475,14 @@ impl SequenceInfo {
         self.mark_first_token_at(Instant::now());
     }
 
-    /// [`mark_first_token`](Self::mark_first_token) with a supplied instant,
-    /// for a producer whose first token existed before it reached the
-    /// sequence: the speculative burst runs every verify round before
-    /// streaming, so it stamps the instant its target prefill finished
-    /// (issue #1592). The same instant is handed to the decode state, so the
-    /// streamed `prompt_ms` and the final `prompt_eval_ms` derive from one
-    /// origin. Clamped at zero if `at` precedes `created_at`.
+    /// [`mark_first_token`](Self::mark_first_token) with a supplied instant.
+    /// The same instant is handed to the decode state, so the streamed
+    /// `prompt_ms` and the final `prompt_eval_ms` derive from one origin
+    /// (issue #1592). Clamped at zero if `at` precedes `created_at`.
+    ///
+    /// Used by: `mark_first_token`, the burst timing tests. No producer holds a
+    /// first token back any more: the bursts stream it when their prefill ends
+    /// (issue #4403).
     pub(crate) fn mark_first_token_at(&mut self, at: Instant) {
         stamp_first_token(
             &mut self.first_token_time,
