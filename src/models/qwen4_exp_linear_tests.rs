@@ -214,12 +214,13 @@ fn dense_linear(out_dim: i32, in_dim: i32) -> UnifiedLinear {
     linear
 }
 
-/// Issue #4336: off Metal every route a verify block takes for a dense
-/// projection (`verify_rows_projection`, `decode_equivalent_projection` and
-/// the shared expert's `off_metal_verify_projection`) gives each row the
-/// bytes of its single-row call, at every width up to `gemv_rows::MAX_ROWS`
-/// (one weight read on CUDA) and past it (one row at a time). Holds on every
-/// backend; on Metal the verify projections keep their single call.
+/// Issue #4336: off Metal both routes a verify block takes for a dense
+/// projection (`verify_rows_projection`, which the shared expert's
+/// projections take too, and `decode_equivalent_projection`) give each row
+/// the bytes of its single-row call, at every width up to
+/// `gemv_rows::MAX_ROWS` (one weight read on CUDA) and past it (one row at a
+/// time). Holds on every backend; on Metal the verify projections keep their
+/// single call.
 #[test]
 fn dense_verify_projections_match_single_row_calls_at_every_width_off_metal() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
@@ -227,13 +228,9 @@ fn dense_verify_projections_match_single_row_calls_at_every_width_off_metal() {
         return;
     }
     let linear = dense_linear(96, 128);
-    let routes: [(&str, fn(&UnifiedLinear, &MlxArray) -> UniquePtr<MlxArray>); 3] = [
+    let routes: [(&str, fn(&UnifiedLinear, &MlxArray) -> UniquePtr<MlxArray>); 2] = [
         ("verify_rows_projection", verify_rows_projection),
         ("decode_equivalent_projection", decode_equivalent_projection),
-        (
-            "off_metal_verify_projection",
-            super::off_metal_verify_projection,
-        ),
     ];
     let max = mlxcel_core::gemv_rows::MAX_ROWS;
     for rows in [2, 3, 4, 7, 8, max, max + 1] {

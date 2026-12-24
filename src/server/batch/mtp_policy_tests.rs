@@ -1440,7 +1440,9 @@ const KNOWN_SLOWER: &str = "a test verify block known to cost more than classic 
 /// Issue #4336: a target whose verify block is known to cost more than
 /// classic decode is declined without a profiling window. The verdict is a
 /// decline that measured nothing, publishes its reason, and leaves the hint
-/// store alone (no persisted hint is read into it, none is written).
+/// store alone: a verdict restored from it does not survive, and none is
+/// written (`initialize` does not read one at all, see
+/// `known_slower_pairing_reads_no_persisted_hint`).
 #[test]
 fn known_slower_verify_declines_without_profiling_or_persisting() {
     let dir = unique_temp_dir("known-slower");
@@ -1513,4 +1515,21 @@ fn static_gate_declines_a_known_slower_verify_unless_pinned() {
     assert!(!static_b1_gate(None, true, Some(KNOWN_SLOWER)));
     assert!(static_b1_gate(Some("1"), false, Some(KNOWN_SLOWER)));
     assert!(!static_b1_gate(Some("0"), true, None));
+}
+
+/// Issue #4336: `initialize` gives a known-slower pairing no hint store
+/// unless `MLXCEL_ENABLE_MTP_B1` pins it, so a verdict an earlier profiling
+/// run left on disk is neither read nor overwritten; every other pairing
+/// keeps the cache root.
+#[test]
+fn known_slower_pairing_reads_no_persisted_hint() {
+    let cache_root = PolicyStore::from_cache_root().dir;
+    assert_eq!(PolicyStore::for_pairing(Some(KNOWN_SLOWER), None).dir, None);
+    for force in [Some(true), Some(false)] {
+        assert_eq!(
+            PolicyStore::for_pairing(Some(KNOWN_SLOWER), force).dir,
+            cache_root
+        );
+    }
+    assert_eq!(PolicyStore::for_pairing(None, None).dir, cache_root);
 }

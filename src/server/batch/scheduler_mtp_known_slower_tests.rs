@@ -14,15 +14,18 @@
 
 //! The scheduler declines the B = 1 MTP burst for a Qwen4-Exp target whose
 //! verify block is known to cost more than classic decode (issue #4336):
-//! off Metal, a target with dense non-expert projections (the ModelOpt NVFP4
-//! pack's layout; the dense tiny fixture has it) settles to decline at
-//! attach time without a profiling window, and publishes why.
+//! off Metal, a target with dense non-expert projections and 4-bit routed
+//! experts (the ModelOpt NVFP4 pack's layout, which the tiny fixture takes
+//! with only its routed experts packed) settles to decline at attach time
+//! without a profiling window, and publishes why.
 
 use std::sync::Arc;
 use std::sync::mpsc;
 
 use super::*;
-use crate::models::qwen4_exp::parity_tests::{fixture, quantized_tiny_model, tiny_model};
+use crate::models::qwen4_exp::parity_tests::{
+    fixture, quantized_tiny_model, routed_expert_quantized_tiny_model, tiny_model,
+};
 use crate::server::batch::mtp_policy::{MtpPolicyStatus, Verdict};
 
 fn qwen4(text_model: crate::models::Qwen4ExpModel) -> LoadedModel {
@@ -81,16 +84,16 @@ fn policy_env_is_default() -> bool {
 }
 
 #[test]
-fn dense_qwen4_target_is_declined_without_profiling_off_metal() {
+fn nvfp4_layout_qwen4_target_is_declined_without_profiling_off_metal() {
     let _runtime = crate::initialize_runtime();
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !policy_env_is_default() {
         eprintln!("MLXCEL_ENABLE_MTP_B1 or MLXCEL_MTP_ADAPTIVE is set; skipping");
         return;
     }
-    let model = qwen4(tiny_model(&fixture("model")));
+    let model = qwen4(routed_expert_quantized_tiny_model(&fixture("model"), 4));
     let slower = crate::server::batch::mtp_policy::mtp_verify_slower_than_decode(&model);
-    let sched = mtp_scheduler(model, "tiny-qwen4-4336-dense");
+    let sched = mtp_scheduler(model, "tiny-qwen4-4336-nvfp4-layout");
     let snapshot = sched
         .batch_observability
         .mtp_policy_snapshot()
@@ -98,52 +101,78 @@ fn dense_qwen4_target_is_declined_without_profiling_off_metal() {
     if mlxcel_core::metal_is_available() {
         assert!(
             slower.is_none(),
-            "on Metal the dense verify is not declined"
+            "on Metal the NVFP4-layout verify is not declined"
         );
         return;
     }
-    let reason = slower.expect("off Metal a dense Qwen4-Exp verify is known to be slower");
+    let reason = slower.expect("off Metal the NVFP4-layout verify is known to be slower");
     assert!(!sched.mtp_b1_should_run(), "the B = 1 burst is declined");
-    assert_eq!(snapshot.status, MtpPolicyStatus::Settled);
-    assert_eq!(snapshot.verdict, Some(Verdict::Decline));
-    assert_eq!(snapshot.mtp_enabled, Some(false));
-    assert_eq!(snapshot.samples, 0, "nothing was profiled");
-    assert_eq!(snapshot.acceptance_rate, None);
-    assert_eq!(snapshot.decline_detail.as_deref(), Some(reason));
     let policy = sched
         .mtp_policy
         .as_ref()
         .expect("the adaptive policy is attached");
     assert!(!policy.is_profiling());
     assert_eq!(policy.profile_probe_rounds(), 0);
+    if snapshot.status == MtpPolicyStatus::ExactnessDeclined {
+        // The probe's veto outranks the policy's own view in the snapshot;
+        // the policy behind it still declines without profiling.
+        eprintln!("the probe declined the NVFP4-layout fixture here: {snapshot:?}");
+        return;
+    }
+    assert_eq!(snapshot.status, MtpPolicyStatus::Settled);
+    assert_eq!(snapshot.verdict, Some(Verdict::Decline));
+    assert_eq!(snapshot.mtp_enabled, Some(false));
+    assert_eq!(snapshot.samples, 0, "nothing was profiled");
+    assert_eq!(snapshot.acceptance_rate, None);
+    assert_eq!(snapshot.decline_detail.as_deref(), Some(reason));
 }
 
-/// A quantized Qwen4-Exp target (the layout of `oQ4e-mtp` and the mlx-lm
-/// conversions) is not known to be slower, so the adaptive policy profiles it
-/// as before.
+/// Targets outside the measured layout are not known to be slower, so the
+/// adaptive policy profiles them as before: quantized non-expert projections
+/// (`oQ4e-mtp`, the mlx-lm conversions), 8-bit routed experts (the vendor FP8
+/// build) and dense routed experts (the bf16 build).
 #[test]
-fn quantized_qwen4_target_still_profiles() {
+fn qwen4_targets_outside_the_measured_layout_still_profile() {
     let _runtime = crate::initialize_runtime();
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !policy_env_is_default() {
         eprintln!("MLXCEL_ENABLE_MTP_B1 or MLXCEL_MTP_ADAPTIVE is set; skipping");
         return;
     }
-    let model = qwen4(quantized_tiny_model(&fixture("model")));
-    assert!(crate::server::batch::mtp_policy::mtp_verify_slower_than_decode(&model).is_none());
-    let sched = mtp_scheduler(model, "tiny-qwen4-4336-quantized");
-    let snapshot = sched
-        .batch_observability
-        .mtp_policy_snapshot()
-        .expect("the policy state is published at attach");
-    if snapshot.status == MtpPolicyStatus::ExactnessDeclined {
-        eprintln!("the probe declined the quantized fixture here: {snapshot:?}");
-        return;
+    let fixture = fixture("model");
+    for (label, text_model) in [
+        ("quantized", quantized_tiny_model(&fixture)),
+        (
+            "fp8 layout",
+            routed_expert_quantized_tiny_model(&fixture, 8),
+        ),
+        ("dense", tiny_model(&fixture)),
+    ] {
+        let model = qwen4(text_model);
+        assert!(
+            crate::server::batch::mtp_policy::mtp_verify_slower_than_decode(&model).is_none(),
+            "{label}"
+        );
+        let sched = mtp_scheduler(
+            model,
+            &format!("tiny-qwen4-4336-{}", label.replace(' ', "-")),
+        );
+        let snapshot = sched
+            .batch_observability
+            .mtp_policy_snapshot()
+            .expect("the policy state is published at attach");
+        if snapshot.status == MtpPolicyStatus::ExactnessDeclined {
+            eprintln!("the probe declined the {label} fixture here: {snapshot:?}");
+            continue;
+        }
+        assert_eq!(snapshot.decline_detail, None, "{label}");
+        assert!(
+            sched.mtp_policy.as_ref().is_some_and(|p| p.is_profiling()),
+            "the {label} target is profiled: {snapshot:?}"
+        );
+        assert!(
+            sched.mtp_b1_should_run(),
+            "{label}: profiling forces the burst on"
+        );
     }
-    assert_eq!(snapshot.decline_detail, None);
-    assert!(
-        sched.mtp_policy.as_ref().is_some_and(|p| p.is_profiling()),
-        "a quantized target is profiled: {snapshot:?}"
-    );
-    assert!(sched.mtp_b1_should_run(), "profiling forces the burst on");
 }

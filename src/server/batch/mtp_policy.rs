@@ -738,6 +738,25 @@ impl PolicyStore {
         Self { dir }
     }
 
+    /// The store [`MtpPolicy::initialize`] hands a pairing: none for a
+    /// known-slower verify (issue #4336) that `MLXCEL_ENABLE_MTP_B1` does
+    /// not pin, which settles without restoring or writing a verdict, so a
+    /// hint left by an earlier profiling run is not read (nor logged as
+    /// loaded); the cache root otherwise.
+    ///
+    /// Used by: [`MtpPolicy::initialize`].
+    #[must_use]
+    pub(crate) fn for_pairing(
+        verify_slower_than_decode: Option<&'static str>,
+        force: Option<bool>,
+    ) -> Self {
+        if verify_slower_than_decode.is_some() && force.is_none() {
+            Self { dir: None }
+        } else {
+            Self::from_cache_root()
+        }
+    }
+
     fn hint_file(&self, key: &PolicyKey) -> Option<PathBuf> {
         self.dir
             .as_ref()
@@ -1179,7 +1198,7 @@ impl MtpPolicy {
         // (same staleness contract as `wide_quantized_projections`).
         let compute_bound = !hw.is_apple_silicon();
         let force = parse_force_override(std::env::var("MLXCEL_ENABLE_MTP_B1").ok().as_deref());
-        let store = PolicyStore::from_cache_root();
+        let store = PolicyStore::for_pairing(verify_slower_than_decode, force);
         Some(
             Self::from_parts(
                 key,
@@ -1197,8 +1216,10 @@ impl MtpPolicy {
     /// Decline the burst up front when the target's verify block is known to
     /// cost more than the tokens it adds over classic decode (issue #4336,
     /// [`mtp_verify_slower_than_decode`]): no profiling window runs, so no
-    /// request pays the slower path to rediscover it, and no hint is read or
-    /// written. A forced policy (`MLXCEL_ENABLE_MTP_B1`) is left as it is.
+    /// request pays the slower path to rediscover it, a restored verdict is
+    /// replaced and none is written ([`PolicyStore::for_pairing`] keeps
+    /// [`Self::initialize`] from reading one). A forced policy
+    /// (`MLXCEL_ENABLE_MTP_B1`) is left as it is.
     #[must_use]
     pub(crate) fn with_verify_slower_than_decode(mut self, reason: Option<&'static str>) -> Self {
         if let Some(reason) = reason

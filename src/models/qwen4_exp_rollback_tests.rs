@@ -625,35 +625,6 @@ fn moe_verify_rows_match_single_row_decode() {
     }
 }
 
-/// Issue #4336: the dense fixture has the ModelOpt NVFP4 pack's layout
-/// (dense non-expert projections) and the quantized one does not. Off Metal
-/// only the dense one is known to verify slower than classic decode, which is
-/// what the server's adaptive policy declines and the offline CLI warns
-/// about; on Metal neither is.
-#[test]
-fn dense_non_expert_projections_mark_a_slower_verify_off_metal() {
-    let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    let dense = tiny_model(&fixture("model"));
-    let quantized = quantized_tiny_model(&fixture("model"));
-    assert!(dense.non_expert_projections_dense());
-    assert!(!quantized.non_expert_projections_dense());
-    assert!(quantized.mtp_verify_slower_than_decode().is_none());
-    assert!(super::mtp_slower_than_decode_warning(&quantized).is_none());
-    if mlxcel_core::metal_is_available() {
-        assert!(dense.mtp_verify_slower_than_decode().is_none());
-        assert!(super::mtp_slower_than_decode_warning(&dense).is_none());
-        return;
-    }
-    let reason = dense
-        .mtp_verify_slower_than_decode()
-        .expect("off Metal a dense verify is known to be slower");
-    let warning = super::mtp_slower_than_decode_warning(&dense).expect("the CLI warns");
-    assert!(warning.starts_with("Warning: "), "{warning}");
-    assert!(warning.contains(reason), "{warning}");
-    assert!(warning.contains("byte-identical"), "{warning}");
-    assert!(warning.contains("MLXCEL_ENABLE_MTP_B1=1"), "{warning}");
-}
-
 /// The traced stages of a `block`-wide verify forward after `prompt` whose
 /// rows differ in bytes from the single-token chain.
 fn block_vs_chain_stage_differences(

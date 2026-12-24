@@ -73,40 +73,13 @@ pub(super) fn decode_equivalent_projection(
 /// a block wider than its limit) the block runs one row at a time, as
 /// before.
 ///
-/// Used by: [`decode_equivalent_projection`], [`verify_rows_projection`],
-/// the shared expert of a verify block (`qwen4_exp_moe.rs`).
+/// Used by: [`decode_equivalent_projection`].
 pub(super) fn dense_rows_decode_equivalent(
     linear: &UnifiedLinear,
     x: &MlxArray,
 ) -> UniquePtr<MlxArray> {
-    if let UnifiedLinear::Regular(dense) = linear
-        && !dense.has_active_lora()
-        && let Some(y) = mlxcel_core::gemv_rows::product(x, &dense.weight)
-    {
-        return match &dense.bias {
-            Some(bias) => mlxcel_core::add(&y, bias),
-            None => y,
-        };
-    }
-    in_row_chunks(x, 1, |rows| linear.forward(rows))
-}
-
-/// `linear` over the rows of a verify block `x` off Metal, in the calls
-/// that keep single-row decode's arithmetic: quantized in the row groups of
-/// [`quantized_rows_decode_equivalent`], dense through
-/// [`dense_rows_decode_equivalent`], anything else one row at a time. On
-/// Metal, and for a single row, it is the layer's own call.
-///
-/// Used by: the shared expert of a verify block (`qwen4_exp_moe.rs`).
-pub(super) fn off_metal_verify_projection(
-    linear: &UnifiedLinear,
-    x: &MlxArray,
-) -> UniquePtr<MlxArray> {
-    let shape = mlxcel_core::array_shape(x);
-    if shape.len() < 2 || shape[shape.len() - 2] <= 1 || mlxcel_core::metal_is_available() {
-        return linear.forward(x);
-    }
-    decode_equivalent_projection(linear, x)
+    mlxcel_core::gemv_rows::try_linear(linear, x)
+        .unwrap_or_else(|| in_row_chunks(x, 1, |rows| linear.forward(rows)))
 }
 
 /// `linear` over the rows of a speculative verify block, off Metal in the
@@ -114,17 +87,15 @@ pub(super) fn off_metal_verify_projection(
 /// Metal every projection keeps its single call, which the exactness probe
 /// measures there (issue #4228).
 ///
-/// Used by: the GatedDeltaNet input and output projections and the PLE key
-/// and value projections of a verify block.
+/// Used by: the GatedDeltaNet input and output projections, the PLE key
+/// and value projections and the shared expert's three projections
+/// (`qwen4_exp_moe.rs`, issue #4336) of a verify block.
 pub(super) fn verify_rows_projection(linear: &UnifiedLinear, x: &MlxArray) -> UniquePtr<MlxArray> {
     verify_rows(
         x,
         matches!(linear, UnifiedLinear::Quantized { .. }),
         |rows| linear.forward(rows),
-        |block| match linear {
-            UnifiedLinear::Regular(_) => Some(dense_rows_decode_equivalent(linear, block)),
-            _ => None,
-        },
+        |block| mlxcel_core::gemv_rows::try_linear(linear, block),
     )
 }
 

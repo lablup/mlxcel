@@ -72,6 +72,16 @@ impl Qwen4ExpMoeBlock {
 }
 
 impl Qwen4ExpMoeBlock {
+    /// The widest bit width of the routed expert stacks, `None` when they
+    /// are dense (the bf16 build). NVFP4 experts answer 4, the vendor FP8
+    /// build's (requantized to `mxfp8`) 8.
+    ///
+    /// Used by: `DecoderLayer::routed_experts_at_most_4_bits`
+    /// (`qwen4_exp_verify_cost.rs`, issue #4336).
+    pub(crate) fn routed_expert_bits(&self) -> Option<i32> {
+        self.experts.widest_quantized_bits()
+    }
+
     pub(crate) fn from_weights(
         weights: &WeightMap,
         config: &ResolvedQwen4ExpConfig,
@@ -216,7 +226,7 @@ impl Qwen4ExpMoeBlock {
         // Metal the MLP runs one row at a time.
         let shared = if decode_equivalent && tokens > 1 && !mlxcel_core::metal_is_available() {
             self.shared_expert
-                .forward_with(&x_flat, super::linear::off_metal_verify_projection)
+                .forward_with(&x_flat, super::linear::verify_rows_projection)
         } else if decode_equivalent && tokens > 1 {
             let rows: Vec<UniquePtr<MlxArray>> = (0..tokens)
                 .map(|row| {

@@ -2241,7 +2241,7 @@ impl Linear {
 
     /// Whether [`Self::forward`] adds any LoRA term to the base product: a
     /// selected named adapter, or an active server-managed term. A caller
-    /// that forms `x @ weight^T` itself (`gemv_rows::linear`) checks this
+    /// that forms `x @ weight^T` itself (`gemv_rows::try_linear`) checks this
     /// and leaves such a layer to its own forward.
     #[must_use]
     pub fn has_active_lora(&self) -> bool {
