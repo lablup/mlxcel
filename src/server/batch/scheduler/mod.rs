@@ -1041,6 +1041,9 @@ pub struct BatchScheduler {
     /// The open pad rows of [`Self::decode_padding`], reused from step to
     /// step and closed when the batch empties.
     decode_pad_rows: Vec<SequenceId>,
+    /// Rows that reached the model's RoPE table threshold while decoding, and
+    /// how far their re-encode is (#4381). Empty for a model with one table.
+    rope_reencodes: std::collections::HashMap<SequenceId, rope_reencode::RopeReencode>,
 
     /// Decode forwards that ran with pad rows.
     #[cfg(test)]
@@ -1321,6 +1324,7 @@ mod prompt_end_snapshot;
 pub(crate) mod prompt_lookup;
 mod queued_adoption;
 mod request_memory;
+mod rope_reencode;
 mod run_loop;
 mod shared_budget;
 mod speculative_finalize;
@@ -1399,6 +1403,10 @@ mod scheduler_chained_turn_partition_tests;
 #[cfg(test)]
 #[path = "../scheduler_whole_prompt_hit_tests.rs"]
 mod scheduler_whole_prompt_hit_tests;
+
+#[cfg(test)]
+#[path = "../scheduler_rope_reencode_tests.rs"]
+mod scheduler_rope_reencode_tests;
 
 #[cfg(test)]
 #[path = "../scheduler_prompt_lookup_tests.rs"]

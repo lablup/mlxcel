@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The block-by-block restore of a transferred sequence (#4353).
+//! The stepwise restore of a transferred sequence (#4353).
 
 use super::*;
 
@@ -124,6 +124,95 @@ fn a_stepped_restore_rebuilds_the_sequence_and_shows_it_only_at_the_end() {
     );
     pool.release(id);
     assert_eq!(live(&pool), 0);
+}
+
+/// `contents` stacked as an import stacks them.
+fn stacked(contents: &[&PagedBlockContents]) -> [UniquePtr<MlxArray>; 2] {
+    let stack = |side: fn(&PagedBlockContents) -> &MlxArray| {
+        let first = side(contents[0]);
+        let mut shape = vec![contents.len() as i32];
+        shape.extend(ffi::array_shape(first));
+        let bytes: Vec<u8> = contents
+            .iter()
+            .flat_map(|c| ffi::array_to_raw_bytes(&ffi::contiguous(side(c), false)))
+            .collect();
+        ffi::from_bytes(&bytes, &shape, ffi::array_dtype(first))
+    };
+    [stack(|c| &c.keys), stack(|c| &c.values)]
+}
+
+/// Restoring several blocks at a time gives the bytes of the block-by-block
+/// path, padding of the last block included, for a sequence whose first layer
+/// has no KV and whose blocks do not divide evenly into the steps.
+#[test]
+fn a_restore_in_runs_equals_the_restore_by_blocks() {
+    let (mut origin, origin_id) = sequence();
+    let n = 4 * BLOCK + 2;
+    let kv = |salt: usize| {
+        let values: Vec<f32> = (0..n * 6).map(|i| (salt + i) as f32).collect();
+        ffi::from_slice_f32(&values, &[1, 2, n as i32, 3])
+    };
+    let caches = origin.get_caches_mut(origin_id).unwrap();
+    let _ = caches[1].update_and_fetch(kv(1000), kv(2000));
+    let contents = origin.extract_paged_blocks(origin_id).unwrap();
+    assert_eq!(contents.len(), 5);
+
+    let stored = |pool: &CachePool, id| -> Vec<_> {
+        let blocks = pool.extract_paged_blocks(id).unwrap();
+        blocks
+            .iter()
+            .map(|c| {
+                let bytes = |a| ffi::array_to_raw_bytes(&ffi::contiguous(a, false));
+                (c.layer_idx, bytes(&c.keys), bytes(&c.values))
+            })
+            .collect()
+    };
+    let (mut by_block, id) = sequence();
+    let again = origin.extract_paged_blocks(origin_id).unwrap();
+    by_block
+        .restore_paged_state_with_contents(id, table(&origin, origin_id), again)
+        .unwrap();
+    let expect = stored(&by_block, id);
+    assert_eq!(expect, stored(&origin, origin_id));
+
+    for step in [1, 2, 5] {
+        let (mut pool, id) = sequence();
+        let mut restore = pool
+            .begin_paged_restore(id, table(&origin, origin_id))
+            .unwrap();
+        while let Some((layer, ids)) = restore.next_blocks() {
+            assert_eq!(layer, 1);
+            let next: Vec<_> = ids
+                .iter()
+                .take(step)
+                .map(|id| contents.iter().find(|c| c.block_id == *id).unwrap())
+                .collect();
+            let [keys, values] = stacked(&next);
+            let writes = pool.restore_next_blocks(id, &mut restore, &keys, &values);
+            assert_eq!(writes, Ok(1), "consecutive rows share one write");
+        }
+        let [keys, values] = stacked(&[&contents[0]]);
+        assert!(
+            pool.restore_next_blocks(id, &mut restore, &keys, &values)
+                .is_err(),
+            "nothing is left to restore"
+        );
+        pool.finish_paged_restore(id, restore).unwrap();
+        assert_eq!(stored(&pool, id), expect, "{step} blocks per step");
+    }
+
+    // More blocks than are left change nothing.
+    let (mut pool, id) = sequence();
+    let mut restore = pool
+        .begin_paged_restore(id, table(&origin, origin_id))
+        .unwrap();
+    let all: Vec<_> = contents.iter().chain([&contents[0]]).collect();
+    let [keys, values] = stacked(&all);
+    assert!(
+        pool.restore_next_blocks(id, &mut restore, &keys, &values)
+            .is_err()
+    );
+    assert_eq!(restore.next_blocks().map(|(_, ids)| ids.len()), Some(5));
 }
 
 /// The sequence owns every block from the start, so releasing it halfway frees

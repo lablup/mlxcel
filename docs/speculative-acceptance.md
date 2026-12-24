@@ -180,7 +180,9 @@ naming `--draft-kind mtp`, `--draft-kind dflash`, `--draft-kind full-model` and
 back (recurrent, hybrid and model-owned families) is refused by the one rule
 `Engine::verify_rounds_unsupported` applies to prompt lookup (#2495), on
 `mlxcel-server` too. The CLI prints the drafter's acceptance and draft-forward
-counts on stderr after the run.
+counts on stderr after the run. A drafter with a LongRoPE table switch
+(Phi-3.5, PhiMoE) rotates its whole context with one table and feeds the context
+again once when it grows past the threshold (#4381).
 
 A native MTP base checkpoint can be its own drafter: `--draft-model` may name
 the same `qwen3_5` / `qwen3_5_text` directory as `-m`. The resolver detects the

@@ -229,6 +229,34 @@ pub fn reconstruct_mlx_array(
     Ok(mlxcel_core::from_bytes(data, &tensor.shape, tensor.dtype))
 }
 
+/// [`reconstruct_mlx_array`] for several tensors of one shape and dtype, stacked
+/// along a new first axis.
+///
+/// Used by: the decode role's handoff import
+/// (`BatchScheduler::step_handoff_import`)
+pub fn reconstruct_stacked_mlx_array(
+    tensors: &[RawTensorData],
+) -> Result<mlxcel_core::UniquePtr<mlxcel_core::MlxArray>> {
+    let first = tensors.first().context("no tensor to stack")?;
+    let mut data = Vec::with_capacity(tensors.len() * first.data.len());
+    for tensor in tensors {
+        validate_raw_tensor(tensor)?;
+        if tensor.shape != first.shape || tensor.dtype != first.dtype {
+            bail!(
+                "cannot stack tensors of shapes {:?} and {:?}, dtypes {} and {}",
+                first.shape,
+                tensor.shape,
+                first.dtype,
+                tensor.dtype
+            );
+        }
+        data.extend_from_slice(&tensor.data);
+    }
+    let mut shape = vec![i32::try_from(tensors.len())?];
+    shape.extend(&first.shape);
+    Ok(mlxcel_core::from_bytes(&data, &shape, first.dtype))
+}
+
 /// Restore serialized cache entries into a pre-allocated `KVCache` slice.
 ///
 /// Each cache in `caches` is replaced with the deserialized state.

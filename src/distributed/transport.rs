@@ -147,6 +147,17 @@ pub type BoxedAsyncRead = Pin<Box<dyn AsyncRead + Send>>;
 /// Receives the raw request bytes and returns the raw response bytes.
 pub type RpcHandler = Box<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
 
+/// The answer of [`Transport::received_from`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Received {
+    /// Grows whenever payload bytes arrive, those of an incomplete frame
+    /// included. It starts again from 0 once the peer's last connection has
+    /// closed.
+    pub bytes: u64,
+    /// A complete frame has not been returned by [`Transport::recv`] yet.
+    pub waiting: bool,
+}
+
 /// Abstract transport interface for inter-node communication.
 ///
 /// Implementations must be safe to share across tasks (`Send + Sync`) and
@@ -184,6 +195,11 @@ pub trait Transport: Send + Sync {
     fn recv(
         &self,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<(String, TransportMessage)>> + Send + '_>>;
+
+    /// What has arrived from `peer` so far.
+    ///
+    /// Used by: the decode role, to tell a slow sender from a dead one
+    fn received_from(&self, peer: &str) -> Received;
 
     /// Begin streaming data to a peer. The caller writes into the returned
     /// sink; the transport frames and sends the bytes incrementally.

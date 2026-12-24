@@ -2087,6 +2087,10 @@ pub fn create_padded_prefill_mask(
 
 // Shape Utilities.
 /// Concatenate two arrays along the specified axis.
+///
+/// Used by: `generate.rs` (`extend_prompt_embeddings`), the ACE music DiT and
+/// the GLiNER 2.5 head and scorer. Regenerate with
+/// `grep -rln '\bconcatenate(' src --include='*.rs' | grep -v 'tests\.rs$'`.
 #[inline]
 pub fn concatenate(a: &MlxArray, b: &MlxArray, axis: i32) -> UniquePtr<MlxArray> {
     crate::concatenate(a, b, axis)

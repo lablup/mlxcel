@@ -2328,6 +2328,7 @@ fn context_bound_stop_fires_only_with_shifting_disabled_and_a_bound() {
     let bound = |max_kv_size, context_shift| ContextBound {
         max_kv_size,
         context_shift,
+        rope_threshold: None,
     };
     // 60 + 3 + 1 >= 64: the next token would not fit a 64-token bound.
     assert!(bound(Some(64), false).stop_due(60, 3, false));
@@ -2339,6 +2340,29 @@ fn context_bound_stop_fires_only_with_shifting_disabled_and_a_bound() {
     assert!(!bound(None, false).stop_due(60, 3, false));
     // VLM sequences are exempt, as upstream exempts multimodal.
     assert!(!bound(Some(64), false).stop_due(60, 3, true));
+}
+
+/// A verify block stops at the model's RoPE table threshold: with `held`
+/// positions in the state, the `k + 1` it appends never pass it (#4381).
+#[test]
+fn verify_room_stops_at_the_rope_table_threshold() {
+    use crate::server::batch::finish::ContextBound;
+
+    let bound = ContextBound {
+        rope_threshold: Some(100),
+        ..ContextBound::default()
+    };
+    // `prompt + generated - 1` positions are held.
+    assert_eq!(bound.verify_room(90, 1, false), Some(9));
+    assert_eq!(bound.verify_room(90, 10, false), Some(0));
+    assert_eq!(bound.verify_room(90, 11, false), Some(0));
+    assert_eq!(bound.verify_room(90, 12, false), None, "past it");
+    assert_eq!(bound.verify_room(90, 1, true), Some(9), "multimodal too");
+    let both = ContextBound {
+        max_kv_size: Some(96),
+        ..bound
+    };
+    assert_eq!(both.verify_room(90, 1, false), Some(3));
 }
 
 #[test]

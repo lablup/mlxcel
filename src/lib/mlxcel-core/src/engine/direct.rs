@@ -565,6 +565,8 @@ impl<M: LanguageModel> DirectEngine<M> {
         let max_tokens = request.max_tokens;
         let eos = merged_eos_token_ids(self.model().eos_token_ids(), &sampling.stop_token_ids);
         let mut state = DecodeState::new(id, prompt_tokens, sampling, eos, max_tokens);
+        state.embeddings = request.embeddings;
+        state.rope_threshold = self.model().rope_table_threshold();
         let longest_piece = {
             let caps = PrefillCaps::for_model(self.model(), prefill_tile_alignment_enabled());
             PrefillPlan::new(prompt_tokens.len(), self.prefill_chunk, caps)
@@ -670,11 +672,21 @@ impl<M: LanguageModel> DirectEngine<M> {
         id: SequenceId,
         prompt_tokens: &[i32],
     ) -> Result<UniquePtr<MlxArray>, DirectEngineError> {
-        let caps = PrefillCaps::for_model(self.model(), prefill_tile_alignment_enabled());
-        let plan = PrefillPlan::new(prompt_tokens.len(), self.prefill_chunk, caps);
         // A model that picks its RoPE table from the whole prompt's length
         // makes that choice once for the prompt, not once per piece.
         let _span = crate::prefill_span::announce(prompt_tokens.len() as i32);
+        self.prefill_text_pieces(id, prompt_tokens)
+    }
+
+    /// The pieces of [`Self::prefill_text`], onto a state that shows no
+    /// earlier position. The caller announces the span.
+    fn prefill_text_pieces(
+        &mut self,
+        id: SequenceId,
+        prompt_tokens: &[i32],
+    ) -> Result<UniquePtr<MlxArray>, DirectEngineError> {
+        let caps = PrefillCaps::for_model(self.model(), prefill_tile_alignment_enabled());
+        let plan = PrefillPlan::new(prompt_tokens.len(), self.prefill_chunk, caps);
         let mut last_logits = None;
         for (index, piece) in plan.pieces().iter().enumerate() {
             let tokens = &prompt_tokens[piece.range.clone()];
@@ -715,6 +727,18 @@ impl<M: LanguageModel> DirectEngine<M> {
         embeddings: &MlxArray,
         mask: Option<&MlxArray>,
     ) -> Result<UniquePtr<MlxArray>, DirectEngineError> {
+        let _span = crate::prefill_span::announce(prompt_tokens.len() as i32);
+        self.prefill_embedding_piece(id, prompt_tokens, embeddings, mask)
+    }
+
+    /// [`Self::prefill_embeddings`] under the span the caller announced.
+    fn prefill_embedding_piece(
+        &mut self,
+        id: SequenceId,
+        prompt_tokens: &[i32],
+        embeddings: &MlxArray,
+        mask: Option<&MlxArray>,
+    ) -> Result<UniquePtr<MlxArray>, DirectEngineError> {
         let caps = PrefillCaps::for_model(self.model(), prefill_tile_alignment_enabled())
             .with_input(PrefillInput::Embeddings {
                 executor_pads: mask.is_none(),
@@ -725,7 +749,6 @@ impl<M: LanguageModel> DirectEngine<M> {
             .first()
             .ok_or(DirectEngineError::EmptyPrompt)?;
         debug_assert!(plan.is_single_pass());
-        let _span = crate::prefill_span::announce(prompt_tokens.len() as i32);
         let (input, pad_mask) = super::piece_input(&plan, piece, prompt_tokens, 0);
         let padded_embeddings;
         let effective_embeddings = if piece.is_padded() {
@@ -745,6 +768,63 @@ impl<M: LanguageModel> DirectEngine<M> {
             // swap the weights it references (the engine runs that hook).
             eval: true,
         })
+    }
+
+    /// Encode the sequence again when its next append is the first position
+    /// past the model's RoPE table threshold (`engine::rope_reencode`): empty
+    /// its KV state and prefill the tokens it held, whole sequence length
+    /// announced, so every key takes the second table. The next step then runs
+    /// as usual. A no-op everywhere else. Nothing may be in flight.
+    pub(super) fn reencode_if_due(
+        &mut self,
+        state: &mut DecodeState<'_>,
+    ) -> Result<(), DirectEngineError> {
+        if !state.reencode_due(0) {
+            return Ok(());
+        }
+        let id = state.id;
+        let Some(live) = self.engine.rope_reencode_due(id) else {
+            return Ok(());
+        };
+        let start = Instant::now();
+        let generated = &state.generated[..live.end - state.prompt_len];
+        let mut tokens = state.prompt.to_vec();
+        tokens.extend_from_slice(generated);
+        let embeddings = match state.embeddings {
+            Some(prompt) => Some(
+                self.model()
+                    .extend_prompt_embeddings(Some(id), prompt, generated)
+                    .ok_or_else(|| {
+                        DirectEngineError::Row(
+                            "the model cannot embed generated tokens to re-encode a multimodal \
+                             sequence"
+                                .into(),
+                        )
+                    })?,
+            ),
+            None => None,
+        };
+        self.engine
+            .begin_rope_reencode(id, &live)
+            .map_err(DirectEngineError::Prefill)?;
+        crate::clear_memory_cache();
+        let _span = crate::prefill_span::announce(live.end as i32 + 1);
+        let logits = match embeddings.as_deref() {
+            Some(embeddings) => self.prefill_embedding_piece(id, &tokens, embeddings, None)?,
+            None => self.prefill_text_pieces(id, &tokens[live.clone()])?,
+        };
+        crate::try_eval(&logits).map_err(|e| DirectEngineError::PrefillEval(e.to_string()))?;
+        self.prepare_turbo4_delegated_before_decode(id, state.max_tokens);
+        // A sequence only grows from here, so it crosses once.
+        state.rope_threshold = None;
+        crate::clear_memory_cache();
+        tracing::debug!(
+            seq_id = %id,
+            positions = live.len(),
+            elapsed_ms = start.elapsed().as_secs_f64() * 1000.0,
+            "RoPE table threshold crossed: sequence re-encoded"
+        );
+        Ok(())
     }
 
     /// Per-target-token log-likelihoods over `prompt_tokens`: entry `i` is
