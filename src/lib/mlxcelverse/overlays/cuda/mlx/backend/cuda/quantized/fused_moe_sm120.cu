@@ -515,8 +515,14 @@ int64_t workspace_bytes(int groups, int device) {
   return lay.bytes + (ws + 255) / 256 * 256;
 }
 
-template <typename TD, bool kPingpong>
-bool grouped_gemm_launch(GroupInputs in, array& workspace, CommandEncoder& encoder) {
+// `declare` registers every buffer the two nodes read and write. It runs
+// before each node: the encoder consumes the declared buffers when a node is
+// added, so a second node without its own declaration would get no graph
+// edges at all (it could start before the table setup, and the nodes after
+// it would wait on the setup node instead of the GEMM).
+template <typename TD, bool kPingpong, class Declare>
+bool grouped_gemm_launch(
+    GroupInputs in, array& workspace, CommandEncoder& encoder, const Declare& declare) {
   using G = GroupedGemm<TD, kPingpong>;
   using Kernel = typename G::Kernel;
   const int groups = in.num_experts * in.sets;
@@ -537,6 +543,7 @@ bool grouped_gemm_launch(GroupInputs in, array& workspace, CommandEncoder& encod
   const int setup_blocks = int(std::max<int64_t>(
       (groups + kSetupThreads - 1) / kSetupThreads,
       std::min<int64_t>((in.gemm_ws_words + kSetupThreads - 1) / kSetupThreads, 1024)));
+  declare();
   cu::moe::launch_node(
       encoder,
       moe_group_setup<G>, dim3(setup_blocks), dim3(kSetupThreads), t, in);
@@ -552,6 +559,9 @@ bool grouped_gemm_launch(GroupInputs in, array& workspace, CommandEncoder& encod
     return true;
   }();
   (void)attr_set;
+  // The GEMM reads the table the setup node wrote into `workspace`;
+  // declaring `workspace` again orders it after that node.
+  declare();
   encoder.add_kernel_node_ex(kernel, grid, block, dim3{1, 1, 1}, uint32_t(smem), params);
   return true;
 }
@@ -845,26 +855,28 @@ bool mlxcel_moe_sm12x_grouped_gemm(
   in.npad = (N + 127) / 128 * 128;
   in.kg4 = (Kdim / 16 + 3) / 4 * 4;
   in.d_itemsize = int(size_of(out_dtype));
-  for (const array* a : {&aq, &aq_sf, &grp_rows, &grp_row_off, &grp_out_off}) {
-    encoder.set_input_array(*a);
-  }
-  for (int i = 0; i < n_sets; ++i) {
-    encoder.set_input_array(*sets[i].w);
-    encoder.set_input_array(*sets[i].w_sf_tiled);
-    encoder.set_input_array(*sets[i].alpha);
-  }
-  encoder.set_output_array(workspace);
-  for (int i = 0; i < n_sets; ++i) {
-    encoder.set_output_array(*sets[i].out);
-  }
+  auto declare = [&] {
+    for (const array* a : {&aq, &aq_sf, &grp_rows, &grp_row_off, &grp_out_off}) {
+      encoder.set_input_array(*a);
+    }
+    for (int i = 0; i < n_sets; ++i) {
+      encoder.set_input_array(*sets[i].w);
+      encoder.set_input_array(*sets[i].w_sf_tiled);
+      encoder.set_input_array(*sets[i].alpha);
+    }
+    encoder.set_output_array(workspace);
+    for (int i = 0; i < n_sets; ++i) {
+      encoder.set_output_array(*sets[i].out);
+    }
+  };
   const bool pingpong = tactic == 1;
   if (out_dtype == bfloat16) {
     return pingpong
-        ? cu::moe::grouped_gemm_launch<cutlass::bfloat16_t, true>(in, workspace, encoder)
-        : cu::moe::grouped_gemm_launch<cutlass::bfloat16_t, false>(in, workspace, encoder);
+        ? cu::moe::grouped_gemm_launch<cutlass::bfloat16_t, true>(in, workspace, encoder, declare)
+        : cu::moe::grouped_gemm_launch<cutlass::bfloat16_t, false>(in, workspace, encoder, declare);
   }
-  return pingpong ? cu::moe::grouped_gemm_launch<float, true>(in, workspace, encoder)
-                  : cu::moe::grouped_gemm_launch<float, false>(in, workspace, encoder);
+  return pingpong ? cu::moe::grouped_gemm_launch<float, true>(in, workspace, encoder, declare)
+                  : cu::moe::grouped_gemm_launch<float, false>(in, workspace, encoder, declare);
 #else
   (void)aq, (void)aq_sf, (void)grp_rows, (void)grp_row_off, (void)grp_out_off;
   (void)sets, (void)n_sets, (void)E, (void)N, (void)Kdim, (void)out_dtype;
