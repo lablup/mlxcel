@@ -409,8 +409,7 @@ pub fn sample_seed_rows(
 /// rows are built lazily and read back with one evaluation. Every other
 /// sampler takes [`sample_seed_rows`] unchanged.
 ///
-/// Used by: [`sample_seed_rows_alone`], the DFlash row window (`dflash_rows`),
-/// the batched Gemma 4 MTP target seed (#4154)
+/// Used by: [`sample_seed_rows_alone`], the DFlash row window (`dflash_rows`)
 pub fn sample_seed_rows_keyed(
     logits: &MlxArray,
     sampler: &SamplingConfig,
@@ -444,7 +443,8 @@ pub fn sample_seed_rows_keyed(
 /// sequence is restarted from the seed, as a B = 1 burst and plain decode do.
 /// Every other sampler takes [`sample_seed_rows_keyed`] unchanged.
 ///
-/// Used by: the batched DFlash burst (`run_dflash_batched_on_target`)
+/// Used by: the batched DFlash burst (`run_dflash_batched_on_target`), the
+/// batched Gemma 4 MTP target's equal-length and left-padded prefills (#4377)
 pub fn sample_seed_rows_alone(
     logits: &MlxArray,
     sampler: &SamplingConfig,

@@ -969,7 +969,7 @@ pub(super) fn ask_with(
         .unwrap()
 }
 
-pub(super) fn grants(answers: Vec<(String, Control)>) -> Vec<u128> {
+fn grants(answers: Vec<(String, Control)>) -> Vec<u128> {
     let grants = answers.into_iter().map(|(_, answer)| match answer {
         Control::Status(ticket, Phase::Reserved) => ticket.attempt,
         other => panic!("{other:?}"),

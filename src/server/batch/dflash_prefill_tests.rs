@@ -338,7 +338,7 @@ fn a_cancel_during_the_prefill_stops_at_the_next_piece() {
         (chunk, *splits),
         None,
     );
-    assert!(matches!(run, Err(BurstOutcome::Error(reason)) if reason.contains("cancelled")));
+    assert!(matches!(run, Err(BurstOutcome::Cancelled)));
     assert_eq!(take_prefill_forwards(), pieces[long][..2]);
     assert!(seen.borrow().is_empty());
     assert!(slot.take().is_some(), "the drafter is back in its slot");

@@ -17,7 +17,7 @@
 
 use super::super::source::PACE_GRACE_SWEEPS;
 use super::parts_tests::bytes;
-use super::tests::{ask, ask_with, grants, prepared, wall};
+use super::tests::{ask, ask_with, prepared, wall};
 use super::*;
 
 /// One host with a node per port, and a node on another host.

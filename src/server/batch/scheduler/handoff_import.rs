@@ -443,6 +443,8 @@ impl BatchScheduler {
             }
         }
         if let Some((first, last)) = layers {
+            // This must be the first wait since the decode step was submitted:
+            // any other would take the error of that step and lose it.
             self.settle_submitted_work()?;
             let pool = self.engine.pool();
             let evaluated = pool

@@ -279,18 +279,17 @@ async fn a_frame_that_stops_in_its_body_ends_its_connection() {
     spin(|| seen().bytes == 0).await;
 }
 
-/// An idle connection has no frame that could stop, so the kernel looks after it.
+/// An idle connection has no frame that could stop, so the kernel looks after
+/// it, at both ends.
 #[tokio::test]
-async fn accepted_connections_have_keepalive() {
+async fn idle_connections_have_keepalive() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (_client, accepted) = tokio::join!(tokio::net::TcpStream::connect(address), async {
-        listener.accept().await.unwrap().0
-    });
-    let socket = socket2::SockRef::from(&accepted);
-    assert!(!socket.keepalive().unwrap());
-    super::enable_keepalive(&accepted);
-    assert!(socket.keepalive().unwrap());
+    let address = listener.local_addr().unwrap().to_string();
+    let pool = ConnectionPool::new(PoolConfig::default());
+    let (connected, accepted) = tokio::join!(pool.acquire(&address), super::accept(&listener));
+    assert!(connected.unwrap().socket().keepalive().unwrap());
+    let (accepted, _) = accepted.unwrap();
+    assert!(socket2::SockRef::from(&accepted).keepalive().unwrap());
 }
 
 /// A connection that waits for room in the queue ends at the shutdown, though

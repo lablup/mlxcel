@@ -85,7 +85,9 @@ fn window_under(
     if let Err(outcome) = result {
         match outcome {
             BurstOutcome::Error(reason) => panic!("window failed: {reason}"),
-            BurstOutcome::DeclineToClassic => panic!("unexpected decline"),
+            BurstOutcome::DeclineToClassic | BurstOutcome::Cancelled => {
+                panic!("unexpected end of the window")
+            }
         }
     }
     assert!(slot.take().is_some(), "the drafter is back in its slot");

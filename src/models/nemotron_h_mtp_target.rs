@@ -48,6 +48,7 @@
 //! a flattened tree would fold state through siblings.
 
 use std::cell::RefCell;
+use std::sync::atomic::AtomicBool;
 
 use mlxcel_core::cache::{LayerState, SequenceId};
 use mlxcel_core::generate::SamplingConfig;
@@ -249,7 +250,8 @@ impl<'a> MtpTarget for NemotronHMtpTargetAdapter<'a> {
         sampler: &SamplingConfig,
         token_history: &[i32],
         logprobs_config: &LogprobsConfig,
-    ) -> (i32, MtpVerifyOutput, Option<TokenLogprobData>) {
+        cancel: &AtomicBool,
+    ) -> Option<(i32, MtpVerifyOutput, Option<TokenLogprobData>)> {
         let offset = self.prefill_start_offset.min(prompt_tokens.len());
         let ranges = self.model.mtp_prefill_ranges(
             prompt_tokens.len(),
@@ -267,6 +269,7 @@ impl<'a> MtpTarget for NemotronHMtpTargetAdapter<'a> {
                         prompt_tokens,
                         segment,
                         state.as_deref_mut(),
+                        cancel,
                     )
                     .expect("the MTP gates admit a Nemotron-H prompt with a suffix to forward")
             },
@@ -278,7 +281,7 @@ impl<'a> MtpTarget for NemotronHMtpTargetAdapter<'a> {
                     capture.take(end, state);
                 }
             },
-        );
+        )?;
         let (token_arr, adjusted_logits) = mlxcel_core::sampling::sample_token_optimized_at(
             &last_logits,
             sampler,
@@ -300,7 +303,7 @@ impl<'a> MtpTarget for NemotronHMtpTargetAdapter<'a> {
             bonus_position: kv_offset.saturating_sub(1),
             verify_hidden_full,
         };
-        (first_bonus, seed, first_bonus_lp)
+        Some((first_bonus, seed, first_bonus_lp))
     }
 
     fn embed_token(&self, token_id: i32) -> UniquePtr<MlxArray> {

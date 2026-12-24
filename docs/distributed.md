@@ -919,8 +919,8 @@ Plan for these when prompts are long:
   pause of an active stream therefore does not grow with the prompt. While the
   node is decoding, the import also hardly depends on the storage of the KV pool,
   which covers `--ctx-size` and the number of slots (issue #4374). On an M1 Ultra
-  with other work running, 0.8 GiB beside an active stream took about 0.25
-  seconds with storage for 16,384 tokens and 0.3 seconds with storage for
+  with other work running, 0.8 GiB beside an active stream took about 0.26
+  seconds with storage for 16,384 tokens and 0.36 seconds with storage for
   327,680. The longest pause was typically 0.03 to 0.13 seconds. While other
   programs loaded the machine heavily, it reached 0.26 seconds as the median of
   four imports, and 0.5 seconds once.

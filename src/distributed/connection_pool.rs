@@ -297,6 +297,7 @@ impl ConnectionPool {
             match tokio::time::timeout(self.config.connect_timeout, TcpStream::connect(peer)).await
             {
                 Ok(Ok(mut stream)) => {
+                    super::tcp_transport::enable_keepalive(&stream);
                     if self.config.tcp_nodelay {
                         let _ = stream.set_nodelay(true);
                     }

@@ -921,8 +921,10 @@ impl Reservations {
             Payload::Frame(_) => anyhow::bail!("expected KV payload"),
             Payload::Parts { tag, whole } => (tag, whole.bytes.into(), true, Some(whole.digest)),
         };
-        // A payload that is refused below is freed off the role loop.
-        let _spare = OffLoop(data.clone());
+        // A payload that is refused below is freed off the role loop: `data` is
+        // declared later than `spare`, so it goes first.
+        let spare = OffLoop(data);
+        let data = spare.0.clone();
         let nonce = self.parse_tag(&tag);
         let e = self
             .entries

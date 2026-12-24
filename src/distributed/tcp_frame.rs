@@ -95,6 +95,11 @@ pub struct ProtectedStream {
 }
 
 impl ProtectedStream {
+    #[cfg(test)]
+    pub fn socket(&self) -> socket2::SockRef<'_> {
+        socket2::SockRef::from(&self.stream)
+    }
+
     /// A connection without per-frame protection (no cluster auth).
     pub fn plain(stream: TcpStream) -> Self {
         Self {
