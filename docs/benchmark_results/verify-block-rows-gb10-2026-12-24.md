@@ -88,6 +88,8 @@ What remains is the ordinary width effect: with the switch off, near-tie tokens 
 
 On all 10 of these prompts plain decode itself breaks down at about position 4096, into punctuation, blank lines or repeated `if`, while the 3000-token controls stay coherent. That fits the known difference from transformers: decode past the threshold reads short-table keys with long-table queries, as described in [supported-models.md](../supported-models.md#phi-3--phi-4-longrope-position-scaling). A verify block now reproduces that text; it does not repair it.
 
+**Update (#4381):** plain decode now encodes the sequence again with the long table at the threshold, and verify blocks stop there. The text stays coherent on all 10 prompts, and `--prompt-lookup` still equals plain decode. See [longrope-crossing-gb10-2026-12-24.md](longrope-crossing-gb10-2026-12-24.md).
+
 Per-row values and text hashes are in `longrope-crossing-logits.tsv` and `longrope-crossing-texts.tsv` in the data directory below. Reproduce the verdicts with `EXACTNESS_SURVEY_MODEL=models/phi-3.5-mini-instruct-4bit EXACTNESS_SURVEY_PROMPTS=3000,4092 EXACTNESS_SURVEY_WIDTHS=8,16` in the survey command below.
 
 ## Reproduce
