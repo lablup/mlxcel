@@ -761,9 +761,9 @@ pre-commit: fmt clippy test ## Pre-commit checks
 #     32 rows, a group size of 64 and a large output take `use_qmm_int_nax`
 #     (upstream ml-explore/mlx#4802). Its error is as large as 8-bit weights,
 #     so `affine_qmv_tc_tests::affine_qmv_tc_matches_the_dequantized_product`
-#     went red on `lablup-macmini14`, a NAX host, in the 2026-12-21 nightly while the
-#     earlier nightlies passed on another runner. A `ctor` in the same two files
-#     pins `MLX_ENABLE_INT8_QMM=0` for the test binaries (#3877), an explicit
+#     went red on every NAX runner from the 2026-12-21 nightly on. Runners without
+#     NAX kernels never take that path, so they pass it either way. A `ctor` in the
+#     same two files pins `MLX_ENABLE_INT8_QMM=0` for the test binaries (#3877), an explicit
 #     operator setting still wins, and `mlxcel-core`'s `int8_qmm_pin_tests`
 #     fails if the pin stops taking effect. Do not answer that red by widening
 #     the tolerance before checking whether the run had int8 activations on.
