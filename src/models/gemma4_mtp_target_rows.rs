@@ -62,6 +62,11 @@ impl<'a> Gemma4MtpBatchedTargetAdapter<'a> {
     /// prefill's bonus and finishes the row. The stand-in draws once, as the
     /// whole row would have, so an unseeded filtered row after it gets the
     /// draw it would have got. `Ok(None)` when every row was cancelled.
+    ///
+    /// Rows of different lengths stack only while no sliding ring has wrapped
+    /// ([`stack_prefilled_rows`]). When the longest prompt is past the sliding
+    /// window, a row that left is prefilled whole, so that it cannot fail the
+    /// window for the others.
     pub(super) fn prefill_and_seed_rows(
         &self,
         prompt_tokens_per_row: &[Vec<i32>],
@@ -77,6 +82,11 @@ impl<'a> Gemma4MtpBatchedTargetAdapter<'a> {
                 ),
             });
         }
+        let sliding_window = self.wrapper.sliding_window_value();
+        let stand_in_stacks = sliding_window == 0
+            || prompt_tokens_per_row
+                .iter()
+                .all(|prompt| prompt.len() <= sliding_window);
         let mut rows = Vec::with_capacity(self.batch_size);
         for (r, prompt) in prompt_tokens_per_row.iter().enumerate() {
             if prompt.is_empty() {
@@ -84,9 +94,12 @@ impl<'a> Gemma4MtpBatchedTargetAdapter<'a> {
                     reason: format!("Gemma4 batched MTP target: prompt row {r} must be non-empty"),
                 });
             }
+            if every_row_cancelled(row_cancel) {
+                return Ok(None);
+            }
             let boundary = self.prefill_boundaries.get(r).copied().unwrap_or_default();
-            let whole =
-                self.prefill_row(prompt, boundary, sampler, row_cancel.get(r).map(|c| &**c));
+            let cancel = row_cancel.get(r).filter(|_| stand_in_stacks);
+            let whole = self.prefill_row(prompt, boundary, sampler, cancel.map(|c| &**c));
             let row = match whole {
                 Some(row) => row,
                 None if every_row_cancelled(row_cancel) => return Ok(None),

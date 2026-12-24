@@ -236,6 +236,43 @@ fn a_row_that_leaves_a_row_by_row_window_stops_its_own_prefill() {
     );
 }
 
+/// Past the sliding window a one-token stand-in cannot be stacked with the
+/// other rows. The row that left is then prefilled whole, and the window still
+/// answers the others.
+#[test]
+fn a_row_that_leaves_past_the_sliding_window_does_not_fail_the_others() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _runtime = crate::initialize_runtime();
+    let greedy = SamplingConfig::greedy();
+    // The synthetic model's window is 8.
+    for (len, stand_in) in [(8, true), (9, false)] {
+        let prompts: Vec<Vec<i32>> = (0..3)
+            .map(|row| (0..len).map(|i| (i * 3 + row * 5 + 1) % 8).collect())
+            .collect();
+        let run = |set: &[usize]| {
+            take_prefill_forwards();
+            let tokens = window(true, 0, &prompts, &greedy, 4, flags(3, set));
+            (tokens, take_prefill_forwards())
+        };
+        let whole = run(&[]).0.expect("no row left");
+        for left in 0..3 {
+            let (tokens, forwards) = run(&[left]);
+            let tokens = tokens.expect("two rows stay");
+            for row in 0..3 {
+                let expected: &[i32] = if row == left { &[] } else { &whole[row] };
+                assert_eq!(tokens[row], expected, "{len}: row {left} left, row {row}");
+                let ran = if row == left && stand_in {
+                    1
+                } else {
+                    len as usize
+                };
+                assert_eq!(forwards[row], ran, "{len}: row {left} left, row {row}");
+            }
+        }
+        assert_eq!(run(&[0, 1, 2]), (None, Vec::new()), "{len}");
+    }
+}
+
 /// A truncation filter puts a sampler outside the keyed scope, so its first
 /// token is drawn from the global key sequence.
 fn filtered(seed: Option<u64>) -> SamplingConfig {
