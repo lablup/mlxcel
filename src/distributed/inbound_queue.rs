@@ -217,10 +217,12 @@ impl<T> Turns<T> {
         })
     }
 
-    /// Give back the room of one frame, and hand it to those that wait.
-    fn release(&mut self, source: IpAddr, bytes: usize) {
+    /// Give back the room of one frame, and hand it to those that wait. Their
+    /// connections go on when the result is dropped, best without a lock.
+    fn release(&mut self, source: IpAddr, bytes: usize) -> Vec<oneshot::Sender<()>> {
+        let mut released = Vec::new();
         if self.closed {
-            return;
+            return released;
         }
         let old = Space::message(bytes);
         self.held = self.held.minus(old);
@@ -230,20 +232,27 @@ impl<T> Turns<T> {
             self.sources.remove(&source);
         }
         for source in std::mem::take(&mut self.turns) {
-            self.queue_waiting(source);
+            self.queue_waiting(source, &mut released);
             self.turns.push_back(source);
         }
+        released
     }
 
-    fn queue_waiting(&mut self, source: IpAddr) {
+    fn queue_waiting(&mut self, source: IpAddr, released: &mut Vec<oneshot::Sender<()>>) {
         while let Some(entry) = self.sources.get(&source)
             && let Some(first) = entry.waiting.front()
             && self.has_room(entry.held, first.bytes)
         {
             let entry = self.source(source);
-            let Some(Waiting { bytes, frame, .. }) = entry.waiting.pop_front() else {
+            let Some(waiting) = entry.waiting.pop_front() else {
                 return;
             };
+            let Waiting {
+                bytes,
+                frame,
+                connection,
+            } = waiting;
+            released.push(connection);
             entry.queued.push_back((bytes, frame));
             entry.held = entry.held.plus(Space::message(bytes));
             self.held = self.held.plus(Space::message(bytes));
@@ -289,7 +298,8 @@ impl Room<'_> {
 
 impl Drop for Room<'_> {
     fn drop(&mut self) {
-        self.queue.turns().release(self.source, self.bytes);
+        let released = self.queue.turns().release(self.source, self.bytes);
+        drop(released);
     }
 }
 
@@ -384,6 +394,7 @@ impl InboundQueue {
     pub async fn recv(&self) -> Option<(String, TransportMessage)> {
         let _receiving = self.receiving.lock().await;
         loop {
+            let mut _released = Vec::new();
             let next = {
                 let mut turns = self.turns();
                 if turns.closed {
@@ -394,7 +405,7 @@ impl InboundQueue {
                 if let Some(next) = &next
                     && let (Body::Message(_), Left::Queue(bytes)) = (&next.frame.body, &next.from)
                 {
-                    turns.release(next.source, *bytes);
+                    _released = turns.release(next.source, *bytes);
                 }
                 next
             };
