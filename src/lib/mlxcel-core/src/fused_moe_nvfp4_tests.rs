@@ -233,7 +233,18 @@ struct Fixture {
 /// T tokens routed by `route(t, k)`, E = 8, K = 2, H = 256, I = 128, GeGLU,
 /// global scales 1, static input scales from the activations' amax.
 fn fixture(t: i32, route: impl Fn(i32, i32) -> i32) -> Fixture {
-    let (e, k, h, i) = (8, 2, 256, 128);
+    fixture_with(t, 8, 2, 256, 128, route)
+}
+
+/// `fixture` with the expert count, top-k, hidden and expert widths given.
+fn fixture_with(
+    t: i32,
+    e: i32,
+    k: i32,
+    h: i32,
+    i: i32,
+    route: impl Fn(i32, i32) -> i32,
+) -> Fixture {
     random_seed(4390);
     let normal = |shape: &[i32]| unsafe { random_normal(shape, dtype::FLOAT32, std::ptr::null()) };
     let small = |a: &MlxArray| multiply(a, &f32_scalar(0.05));
@@ -354,6 +365,33 @@ fn fused_moe_nvfp4_tracks_the_reference_and_is_row_independent() {
                 );
             }
         }
+    }
+}
+
+/// Gemma 4 26B-A4B's expert shape: E = 128, K = 8, H = 2816, I = 704.
+/// I is 5.5 tiles of 128, so the gate/up GEMM ends on a partial output tile
+/// and the down GEMM on a partial K tile. At T = 1 only 8 of the 128 groups
+/// per weight set have rows; the other groups are empty (M = 0).
+#[test]
+fn fused_moe_nvfp4_handles_the_gemma4_expert_shape() {
+    if !fused_moe_nvfp4_available() {
+        eprintln!("skipping fused_moe_nvfp4_handles_the_gemma4_expert_shape: op not available");
+        return;
+    }
+    for t in [1, 8] {
+        let f = fixture_with(t, 128, 8, 2816, 704, |r, c| (r * 8 + c * 13) % 128);
+        let got = moe_run(&f.args);
+        for row in 0..f.t as usize {
+            let e = row_rel_err(&got, &f.want, row, f.h as usize);
+            assert!(e < 0.25, "T={t} row {row}: relative L2 error {e}");
+            assert!(
+                got[row * f.h as usize..(row + 1) * f.h as usize]
+                    .iter()
+                    .all(|v| v.is_finite()),
+                "T={t} row {row}: NaN or Inf"
+            );
+        }
+        assert_eq!(got, moe_run(&f.args), "T={t}: two runs differ");
     }
 }
 
