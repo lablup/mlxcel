@@ -78,9 +78,11 @@ impl BatchScheduler {
     /// its end entry would still be the next turn's longest match. A
     /// request without a boundary stores nothing here either when its burst
     /// captured the prompt end (#4228, #4337: `store_burst_prefill_capture`
-    /// records it). Such a request on another target or drafter, detached-KV
-    /// families and `MLXCEL_PROMPT_CACHE_DECODED_TAIL=1` keep the
-    /// end-of-generation entry.
+    /// records it). Such a request on an MTP target that takes no capture,
+    /// detached-KV families and `MLXCEL_PROMPT_CACHE_DECODED_TAIL=1` keep the
+    /// end-of-generation entry. A DFlash burst stores none on any family: it
+    /// runs over caches of its own, so its pool entry reads offset 0 and the
+    /// donation below is declined (issue #4401).
     pub(super) fn donate_finished_burst_cache(
         &mut self,
         seq_id: SequenceId,

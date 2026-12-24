@@ -250,8 +250,8 @@ pub(crate) fn seed_decision_for_test(key: ProbeKey, decision: bool) {
 
 /// The one-line reason the gate declined MTP at `block_size`, when it did.
 ///
-/// Keyed by block width alone: a process serves one target model (see
-/// [`ProbeKey`]), so the width is the only discriminator a server-side
+/// Keyed by block width alone, unlike [`ProbeKey`]: a server process serves
+/// one target model, so the width is the only discriminator a server-side
 /// consumer has, or needs. `None` when no gate run at that width has
 /// declined, including when the probe has not run at all.
 ///
