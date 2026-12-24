@@ -628,7 +628,12 @@ A streaming request with `X-Conversation-Id` is retained for resumable delivery.
 for non-streaming requests, a client disconnect cancels the generation; a
 [background response](responses-api.md#background-mode) keeps running. A
 speculative burst that is decoding stops within one round, and requests that share its
-window keep their output. An MTP burst that is still prefilling stops before its next
+window keep their output. The same holds for a request that ends on a stop string, a
+generation bound or a detected loop (#4403): it runs no round after the one that
+completed it, on DFlash and MTP alike, and its tokens stream after every round. In a
+window of Muse Glimmer requests it is answered at once; in the other batched windows its
+text is complete at once, but its final event (finish reason and usage) comes when the
+last request of the window ends. An MTP burst that is still prefilling stops before its next
 prefill piece on Gemma 4 31B, on Gemma 4 12B with CUDA or Metal, on Gemma 4 26B A4B with
 Metal, and on Mellum, Nemotron-H, the Qwen 3.5 family, Qwen3.8-Flash-Next and
 Qwen4-35B-A3B. The other Gemma 4 targets, Inkling and GLM-4.7-Flash prefill in one
@@ -638,7 +643,8 @@ batched windows prefill in one forward, which is skipped only when every request
 is gone. A DFlash burst that
 is still prefilling stops before its next prefill piece on Muse Glimmer, Qwen3, Llama,
 Raon-1 mini, Qwen4 and Inkling 2; the other DFlash targets prefill in one forward,
-which runs to its end. Raon-1 mini does not follow `--prefill-chunk-size`: its pieces
+which runs to its end; a window of such requests that are all gone skips it, or ends right
+after it (#4403). Raon-1 mini does not follow `--prefill-chunk-size`: its pieces
 end only at prompt-cache snapshot points, so by default most or all of a prompt is one
 piece. `--checkpoint-min-step N` adds a point every `N` tokens, at most 16 points in
 all and the ones nearest the end of the prompt.

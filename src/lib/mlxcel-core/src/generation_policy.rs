@@ -20,13 +20,35 @@
 
 use crate::ffi;
 use crate::generate::SamplingConfig;
+use crate::sampling_keyed::draws_from_key_sequence;
 
-/// Used by: the engine's raw-completion client, BatchScheduler, the DFlash
-/// bursts and row window, `sampling::sample_seed_rows_alone`, the B = 1 MTP
-/// session start, the row-by-row Gemma 4 MTP prefill, the CLI loops
+/// Restart MLX's global key sequence from the request's seed, whatever its
+/// sampler reads. For a caller that owns the sequence: one generation at a
+/// time, no other row drawing from it. Where rows share it, call
+/// [`seed_key_sequence_if_read`].
+///
+/// Used by: the engine's raw-completion client, the CLI loops,
+/// [`seed_key_sequence_if_read`]
 pub fn seed_rng_if_needed(sampling: &SamplingConfig) {
     if let Some(seed) = sampling.seed {
         ffi::random_seed(seed);
+    }
+}
+
+/// [`seed_rng_if_needed`] for a request that shares the global key sequence
+/// with other rows: restart it only when this request draws from it
+/// ([`draws_from_key_sequence`]). A greedy or a keyed request (#4135) reads
+/// nothing from the sequence, so restarting it for one would only give the
+/// unseeded rows beside it the same draws again (issue #4403).
+///
+/// Call it right before the request's first draw.
+///
+/// Used by: BatchScheduler (`begin_prefill`, `finish_prefill`), the B = 1
+/// DFlash burst, the DFlash row window, `sampling::sample_seed_rows_alone`, the
+/// B = 1 MTP session start, the row-by-row Gemma 4 MTP prefill
+pub fn seed_key_sequence_if_read(sampling: &SamplingConfig) {
+    if draws_from_key_sequence(sampling) {
+        seed_rng_if_needed(sampling);
     }
 }
 
