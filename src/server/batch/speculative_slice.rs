@@ -105,7 +105,7 @@
 use std::time::{Duration, Instant};
 
 use mlxcel_core::drafter::Drafter;
-use mlxcel_core::generate::GenerationStats;
+use mlxcel_core::generate::{GenerationStats, SamplingConfig};
 use mlxcel_core::speculative::mtp::target::MtpTarget;
 use mlxcel_core::speculative::mtp::{MtpAcceptanceSummary, MtpGenerator, MtpSessionState};
 
@@ -355,6 +355,10 @@ pub(crate) struct MtpSliceJob {
     /// Resumable generator session. `None` only after the session finished
     /// (it is consumed by `finish_session`).
     session: Option<MtpSessionState>,
+    /// `seq.sampling`, copied once at slice 0. A round reads it while its finish
+    /// step holds `seq` mutably, and a copy per round would repeat the
+    /// request's whole token-bias map (issue #4403).
+    sampling: SamplingConfig,
     /// Cross-slice streaming state (EOS classification, budget, thinking
     /// budget interplay).
     pub(crate) stream: BurstStreamState,
@@ -511,6 +515,7 @@ pub(crate) fn begin_slice_session<T: MtpTarget>(
     );
 
     let mut job = MtpSliceJob {
+        sampling: seq.sampling.clone(),
         seq,
         session: Some(session),
         stream,
@@ -558,14 +563,13 @@ pub(crate) fn step_slice_session<T: MtpTarget>(
 
     let mut generator = MtpGenerator::new(target, drafter, job.block_size);
     let (seq, stream) = (&mut job.seq, &mut job.stream);
-    let sampling = seq.sampling.clone();
     let cancel = seq.cancelled.clone();
     let logprobs_config = seq.logprobs_config.clone();
     // A slice can be a run of classic steps, so the finish step sees each of
     // them before the next one is read (issue #4403).
     let out = generator.step_session_observed(
         &mut session,
-        &sampling,
+        &job.sampling,
         &cancel,
         &logprobs_config,
         &mut |_, tokens, logprobs| observe_round(tokenizer, seq, stream, tokens, logprobs),
