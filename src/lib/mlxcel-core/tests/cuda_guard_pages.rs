@@ -233,7 +233,7 @@ fn quantized_products_stay_inside_their_buffers() {
         .expect("a temporary directory");
     // SAFETY: the only test of this binary, before its first MLX call that
     // compiles a kernel.
-    unsafe { std::env::set_var("MLX_PTX_CACHE_DIR", ptx.path()) };
+    unsafe { mlxcel_core::native_env::set_native_var("MLX_PTX_CACHE_DIR", ptx.path()) };
     // A cached buffer may be a unified one, which is not guarded.
     mlxcel_core::memory::set_cache_limit(0);
 
