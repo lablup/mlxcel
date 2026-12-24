@@ -569,6 +569,16 @@ fn builder_rejects_video_temporal_layouts() {
     assert!(err.contains("video temporal layouts"));
 }
 
+/// The index comes with a downloaded checkpoint, so it goes through the
+/// bounded reader, which refuses anything but a regular file.
+#[test]
+fn a_weight_index_that_is_no_regular_file_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("model.safetensors.index.json")).unwrap();
+    let err = read_muse_weight_inventory_from_index(dir.path()).unwrap_err();
+    assert!(err.to_string().contains("not a regular file"), "{err}");
+}
+
 #[test]
 fn pinned_weight_index_classifies_each_source_weight_once() {
     let model_dir = Path::new("models/mlx/muse-glimmer-30b");

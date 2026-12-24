@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use super::*;
+use crate::distributed::handshake_warn::HANDSHAKE_WARN_PER_WINDOW;
+use crate::distributed::test_log::Log;
 
 /// #2726 item 5: the reconnect backoff sleeps a uniform value in
 /// `[delay / 2, delay]`, so clients refused together spread out.
@@ -311,4 +313,138 @@ async fn acquire_drops_idle_connection_with_pending_data() {
         "the connection with pending input must be dropped"
     );
     assert_eq!(stats.total_active, 1);
+}
+
+/// A listener on `address` that keeps what it accepts, and counts it.
+async fn sink(address: &str) -> (String, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let count = Arc::new(AtomicUsize::new(0));
+    let accepted = Arc::clone(&count);
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            accepted.fetch_add(1, Ordering::SeqCst);
+            open.push(stream);
+        }
+    });
+    (address, count)
+}
+
+/// Use a connection to each peer once, and keep it idle.
+async fn visit(pool: &ConnectionPool, peers: &[String]) {
+    for peer in peers {
+        let stream = pool.acquire(peer).await.unwrap();
+        pool.release(peer, stream).await;
+    }
+}
+
+/// Let `time` pass at once. The clock runs during [`visit`], since a paused one
+/// would jump to the end of the connect timeout.
+async fn pass(time: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(time).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::resume();
+}
+
+/// An idle connection serves the next request, and ends once nobody has used it
+/// for the timeout, also if the pool is never used again (#4386).
+#[tokio::test]
+async fn an_idle_connection_ends_after_the_timeout() {
+    let (peer, accepted) = sink("127.0.0.1:0").await;
+    let config = PoolConfig::default();
+    let timeout = config.idle_timeout;
+    let pool = ConnectionPool::new(config);
+    let peers = [peer];
+    let ended = PoolStats {
+        peer_count: 0,
+        total_idle: 0,
+        total_active: 0,
+    };
+    // The second time, the pool starts over.
+    for connected in 1..=2 {
+        for _ in 0..5 {
+            visit(&pool, &peers).await;
+            pass(timeout * 3 / 4).await;
+        }
+        assert_eq!(pool.stats().await.total_idle, 1);
+        assert_eq!(accepted.load(Ordering::SeqCst), connected);
+        pass(timeout).await;
+        pass(timeout).await;
+        assert_eq!(pool.stats().await, ended);
+    }
+}
+
+/// A host that claims many ports takes three quarters of the idle connections at
+/// most, and the oldest ones end first. The connection to another host stays.
+#[tokio::test]
+async fn idle_connections_are_limited_per_source_and_in_total() {
+    let pool = ConnectionPool::new(PoolConfig {
+        max_idle_connections: 8,
+        ..PoolConfig::default()
+    });
+    let mut first = Vec::new();
+    for _ in 0..9 {
+        first.push(sink("127.0.0.1:0").await.0);
+    }
+    let (other, accepted) = sink("[::1]:0").await;
+    let other = [other];
+    visit(&pool, &other).await;
+    visit(&pool, &first).await;
+    let stats = pool.stats().await;
+    assert_eq!((stats.total_idle, stats.peer_count), (7, 7));
+    visit(&pool, &other).await;
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    assert!(!pool.pools.lock().await.peers.contains_key(&first[2]));
+    assert!(pool.pools.lock().await.peers.contains_key(&first[3]));
+
+    let mut second = Vec::new();
+    for _ in 0..4 {
+        second.push(sink("[::1]:0").await.0);
+    }
+    visit(&pool, &second).await;
+    assert_eq!(pool.stats().await.total_idle, 8);
+}
+
+#[test]
+fn a_host_is_a_peer_without_its_port() {
+    assert_eq!(host("10.0.0.1:1"), host("[::ffff:10.0.0.1]:2"));
+    assert_eq!(host("[2001:db8::1]:1"), host("[2001:db8::2]:2"));
+    assert_eq!(host("decode-a:1"), host("decode-a:2"));
+    assert_ne!(host("decode-a:1"), host("decode-b:1"));
+}
+
+/// A peer that is down costs one line per connect, not one per attempt, and only a
+/// few of them at `warn` (#4386).
+#[tokio::test]
+async fn an_unreachable_peer_does_not_flood_the_log() {
+    const SENDS: usize = 20;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer = listener.local_addr().unwrap().to_string();
+    drop(listener);
+    let (log, guard) = Log::collect();
+    let pool = ConnectionPool::new(PoolConfig {
+        max_reconnect_attempts: 2,
+        reconnect_base_delay: Duration::from_millis(1),
+        ..PoolConfig::default()
+    });
+    for _ in 0..SENDS {
+        assert!(pool.acquire(&peer).await.is_err());
+    }
+    drop(guard);
+    let log = log.text();
+    let lines = |text: &str| log.lines().filter(|l| l.contains(text)).count();
+    assert_eq!(lines("No connection to peer"), SENDS, "{log}");
+    // The budget belongs to the process, and its window can end in this test. Its
+    // summary names no peer.
+    let loud = log
+        .lines()
+        .filter(|l| l.contains("WARN") && l.contains(&peer));
+    assert!(
+        loud.count() <= 2 * HANDSHAKE_WARN_PER_WINDOW as usize,
+        "{log}"
+    );
 }
