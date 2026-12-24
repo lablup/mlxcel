@@ -21,7 +21,6 @@
 
 use anyhow::Result;
 use mlxcel_core::weights::WeightMap;
-use serde_json::Value;
 use std::path::Path;
 
 use crate::LoadedModel;
@@ -348,15 +347,10 @@ pub(crate) fn normalize_muse_glimmer_weights(raw_weights: WeightMap) -> Result<W
 pub(crate) fn read_muse_weight_inventory_from_index(
     model_path: &Path,
 ) -> Result<MuseWeightInventory> {
-    let index_path = model_path.join("model.safetensors.index.json");
-    let raw = std::fs::read_to_string(&index_path)
-        .map_err(|err| anyhow::anyhow!("Failed to read {}: {err}", index_path.display()))?;
-    let index: Value = serde_json::from_str(&raw)
-        .map_err(|err| anyhow::anyhow!("Failed to parse {}: {err}", index_path.display()))?;
-    let weight_map = index
-        .get("weight_map")
-        .and_then(Value::as_object)
-        .ok_or_else(|| anyhow::anyhow!("Muse Glimmer safetensors index has no weight_map"))?;
+    let weight_map = mlxcel_core::weights::read_index_weight_map(
+        &model_path.join("model.safetensors.index.json"),
+    )
+    .map_err(anyhow::Error::msg)?;
 
     let mut inventory = MuseWeightInventory {
         language_model: 0,

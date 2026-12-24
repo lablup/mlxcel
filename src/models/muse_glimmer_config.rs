@@ -24,6 +24,21 @@ pub const DEFAULT_IMAGE_END_TOKEN_ID: i32 = 200_081;
 pub const DEFAULT_VIDEO_TOKEN_ID: i32 = 200_091;
 pub const DEFAULT_PAD_TOKEN_ID: i32 = 200_018;
 
+/// Ceiling on `num_hidden_layers`, which sizes the default `layer_types` list
+/// of a config that ships none. `config.json` arrives with a downloaded
+/// checkpoint, so without a ceiling a few bytes of it could exhaust the
+/// host's memory. The released text and vision towers have 52 and 50 layers.
+const MAX_NUM_HIDDEN_LAYERS: u64 = 1024;
+
+fn check_default_layer_count(label: &str, layers: u64) -> Result<(), String> {
+    if layers > MAX_NUM_HIDDEN_LAYERS {
+        return Err(format!(
+            "{label} num_hidden_layers ({layers}) must be at most {MAX_NUM_HIDDEN_LAYERS}"
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct MuseGlimmerConfig {
     pub text_config: MuseGlimmerTextConfig,
@@ -420,6 +435,7 @@ pub(crate) fn lift_flat_muse_text_config(config: &mut Value) -> Result<(), Strin
     if text.get("layer_types").is_none_or(Value::is_null)
         && let Some(layers) = text.get("num_hidden_layers").and_then(Value::as_u64)
     {
+        check_default_layer_count("Muse Glimmer", layers)?;
         let layer_types = (0..layers)
             .map(|idx| {
                 Value::String(
@@ -538,6 +554,7 @@ impl MuseGlimmerVisionConfig {
         if self.pos_emb_height == 0 || self.pos_emb_width == 0 {
             return Err("Muse Glimmer vision position grid must be non-zero".to_string());
         }
+        check_default_layer_count("Muse Glimmer vision", self.num_hidden_layers as u64)?;
         let layer_types = self.layer_types();
         if layer_types.len() != self.num_hidden_layers {
             return Err(format!(
