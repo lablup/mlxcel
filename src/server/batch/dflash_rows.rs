@@ -383,6 +383,7 @@ pub(super) fn run_row_window(
         Ok(()) => "the window ended without this row".to_string(),
         Err(BurstOutcome::Error(reason)) => reason,
         Err(BurstOutcome::DeclineToClassic) => "the window was declined midway".to_string(),
+        Err(BurstOutcome::Cancelled) => "the window was cancelled midway".to_string(),
     };
     for seq in waiting.into_iter().flatten() {
         finished.push(failed_row(&seq));

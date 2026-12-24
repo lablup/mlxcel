@@ -490,7 +490,11 @@ impl BatchScheduler {
             };
             match crate::server::batch::speculative_burst::try_run_burst_b1(ctx, seq) {
                 Ok(finalized) => {
-                    if let Some(capture) = burst_capture.take() {
+                    // A burst that ended in an error, a cancelled prefill
+                    // included, returns no prompt and donates nothing.
+                    if let Some(capture) = burst_capture.take()
+                        && !finalized.prompt_tokens.is_empty()
+                    {
                         self.store_burst_prefill_capture(capture);
                     }
                     self.finish_speculative_b1(finalized);
@@ -795,10 +799,32 @@ impl BatchScheduler {
         msg: &str,
         burst_start: Instant,
     ) {
+        self.end_speculative_slice_start(seq, format!("Speculative burst: {msg}"), burst_start);
+    }
+
+    /// End a slice start whose prefill the client's cancel stopped (issue
+    /// #4377), as `BurstOutcome::Cancelled` ends a burst. The caller has put
+    /// the drafter back.
+    pub(super) fn cancel_speculative_slice_start(
+        &mut self,
+        seq: SequenceInfo,
+        burst_start: Instant,
+    ) {
+        crate::server::batch::speculative_burst::log_mtp_prefill_stopped();
+        let msg = crate::server::batch::speculative_burst::REQUEST_CANCELLED;
+        self.end_speculative_slice_start(seq, msg.to_string(), burst_start);
+    }
+
+    /// Send `client_msg` as the request's error event and release its
+    /// sequence. There is no job, so there is nothing to donate or profile.
+    fn end_speculative_slice_start(
+        &mut self,
+        seq: SequenceInfo,
+        client_msg: String,
+        burst_start: Instant,
+    ) {
         let seq_id = seq.seq_id;
-        let _ = seq
-            .response_tx
-            .send(GenerateEvent::Error(format!("Speculative burst: {msg}")));
+        let _ = seq.response_tx.send(GenerateEvent::Error(client_msg));
         drop(seq);
         let wall_ms = burst_start.elapsed().as_secs_f64() * 1000.0;
         self.finish_speculative_b1(crate::server::batch::speculative_burst::BurstFinalized {

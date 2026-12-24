@@ -819,14 +819,16 @@ where
     let seq_id = mlxcel_core::cache::SequenceId::from_raw(99_001);
     let mut generator = MtpGenerator::new(make_adapter(seq_id), drafter, block_size);
     let started = Instant::now();
-    let (_tokens, _logprobs, stats) = generator.generate(
-        prompt_tokens,
-        max_tokens,
-        &sampling,
-        &[],
-        &cancel,
-        &logprobs,
-    );
+    let (_tokens, _logprobs, stats) = generator
+        .generate(
+            prompt_tokens,
+            max_tokens,
+            &sampling,
+            &[],
+            &cancel,
+            &logprobs,
+        )
+        .expect("the bench flag is never set");
     mlxcel_core::synchronize_default();
     let elapsed = started.elapsed();
     // Capture the coarse acceptance + latency summary before the generator is

@@ -290,7 +290,6 @@ pub(super) fn mellum_burst_scheduler(
     store: Arc<PromptCacheStore>,
     drafter: &std::path::Path,
 ) -> BatchScheduler {
-    use crate::server::batch::mtp_policy::{MtpPolicy, PolicyKey, PolicyStore};
     use crate::server::config::{DecodeStorageBackend, PreemptionPolicy, ServerConfig};
     use crate::server::state::BatchMetrics;
     use crate::tokenizer::MlxcelTokenizer;
@@ -319,9 +318,15 @@ pub(super) fn mellum_burst_scheduler(
         user_requested_explicit_kind: true,
     });
     install_thread_local_default_stream(sched.generation_stream.as_ref());
-    // Force the B=1 verdict without touching the process environment.
+    force_mtp(&mut sched, 2);
+    sched
+}
+
+/// Force the B=1 verdict without touching the process environment.
+pub(super) fn force_mtp(sched: &mut BatchScheduler, block_size: u32) {
+    use crate::server::batch::mtp_policy::{MtpPolicy, PolicyKey, PolicyStore};
     sched.mtp_policy = Some(MtpPolicy::from_parts(
-        PolicyKey::new("tiny-mellum".into(), "tiny-mellum".into(), "test".into(), 2),
+        PolicyKey::new("tiny".into(), "tiny".into(), "test".into(), block_size),
         sched.engine.model().supports_batching(),
         false,
         false,
@@ -329,7 +334,6 @@ pub(super) fn mellum_burst_scheduler(
         Some(true),
         PolicyStore::with_dir(None),
     ));
-    sched
 }
 
 /// Run one request to completion, speculative rounds included: a chat turn
