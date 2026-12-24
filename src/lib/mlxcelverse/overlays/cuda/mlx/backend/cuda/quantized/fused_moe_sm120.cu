@@ -259,7 +259,7 @@ __global__ void tile_weight_scales(
 
 using namespace cute;
 
-using ProblemShape = cutlass::gemm::GroupProblemShape<Shape<int, int, int>>;
+using ProblemShape = cutlass::gemm::GroupProblemShape<cute::Shape<int, int, int>>;
 using ElementInput = cutlass::float_e2m1_t;
 using ElementA = cutlass::nv_float4_t<ElementInput>;
 using LayoutATag = cutlass::layout::RowMajor;
@@ -271,8 +271,8 @@ using ElementAccumulator = float;
 using ElementCompute = float;
 using ArchTag = cutlass::arch::Sm120;
 using OperatorClass = cutlass::arch::OpClassBlockScaledTensorOp;
-using ThreadBlockShape = Shape<_128, _128, _128>;
-using ClusterShape = Shape<_1, _1, _1>;
+using ThreadBlockShape = cute::Shape<_128, _128, _128>;
+using ClusterShape = cute::Shape<_1, _1, _1>;
 using LayoutDTag = cutlass::layout::RowMajor;
 
 // D = alpha[g] * acc, no source operand. bf16 output for gate/up, f32 for
