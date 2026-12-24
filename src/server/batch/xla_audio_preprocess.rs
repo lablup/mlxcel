@@ -36,6 +36,7 @@ use crate::audio::{
     AudioEncodedClip, AudioFamilyPolicy, AudioPreprocessCheckpoint, AudioPreprocessError,
     AudioWaveformBatch, preprocess_wav_batch,
 };
+use crate::server::panic_report::{panic_text, report_panic};
 
 pub(crate) struct AudioPreprocessJob {
     pub job_id: u64,
@@ -502,10 +503,11 @@ impl AudioPreprocessStage {
                         worker_healthy.store(false, Ordering::Release);
                         return;
                     }
-                    Err(_) => {
-                        let _ = ready_tx.send(Err(
-                            "audio feature producer panicked during startup".to_string(),
-                        ));
+                    Err(payload) => {
+                        let _ = ready_tx.send(Err(format!(
+                            "audio feature producer panicked during startup: {}",
+                            panic_text(payload.as_ref())
+                        )));
                         worker_healthy.store(false, Ordering::Release);
                         return;
                     }
@@ -812,7 +814,9 @@ fn process_job<P: AudioFeatureProducer>(
                                     reason,
                                 })
                             }
-                            Err(_) => {
+                            Err(payload) => {
+                                // The error's own text is what the client gets.
+                                report_panic("audio feature preprocessing", payload.as_ref());
                                 AudioPreprocessOutcome::Failed(AudioStageError::FeaturePanic {
                                     family,
                                 })
