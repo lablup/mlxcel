@@ -1044,29 +1044,22 @@ impl ServingCoordinator {
         streams: &mut Streams,
         outbox: &mut Outbox,
     ) {
-        for Sent { peer, after, error } in outbox.progress().await {
+        for sent in outbox.progress().await {
             let now = std::time::Instant::now();
-            match (after, leases.as_deref_mut()) {
+            match (sent.after, leases.as_deref_mut()) {
                 (After::Grant(ticket), Some(leases)) => {
                     // An import that runs proves that the peer knows its grant.
                     if leases.is_reserved(ticket, now) && !leases.is_importing(ticket) {
-                        let _ = leases.transition(&peer, ticket, Phase::Cancelled, now);
+                        let _ = leases.transition(&sent.peer, ticket, Phase::Cancelled, now);
                     }
                 }
                 (After::Import { ticket, .. }, Some(leases)) => {
-                    imports.acknowledged(
-                        scheduler,
-                        leases,
-                        streams,
-                        outbox,
-                        ticket,
-                        error.is_none(),
-                    );
+                    imports.acknowledged(scheduler, leases, streams, outbox, ticket, &sent);
                 }
                 (After::Stream(id, request_id), leases) => {
                     // It is gone already when its last frame was queued.
                     let row = streams.iter().position(|(row, _)| *row == id);
-                    if error.is_none() {
+                    if sent.error.is_none() {
                         if let Some(i) = row {
                             streams[i].1.sending = false;
                         }
@@ -1082,7 +1075,7 @@ impl ServingCoordinator {
                     ));
                     // For a router that only paused. It would wait long for the
                     // end of the request otherwise.
-                    if let Some((router, end)) = lost_stream(request_id, peer) {
+                    if let Some((router, end)) = lost_stream(request_id, sent.peer) {
                         outbox.push(&router, After::Result, Ok(end));
                     }
                 }
@@ -1186,8 +1179,9 @@ impl ServingCoordinator {
                 }
                 let ended = streams.into_iter().map(|(_, stream)| stream);
                 for stream in ended.chain(unacknowledged) {
-                    if let Some((peer, frame)) = end_stream(stream.request_id, stream.reply_to) {
-                        outbox.push(&peer, After::Result, Ok(frame));
+                    let request_id = stream.request_id;
+                    if let Some((peer, frame)) = end_stream(request_id, stream.reply_to) {
+                        outbox.cut_off(&peer, request_id, frame);
                     }
                 }
                 self.refuse_received(outbox, Default::default(), |peer, frame| {
@@ -1722,8 +1716,9 @@ pub(crate) fn disaggregated_role_transport_config(
 /// took 12 s instead of 3 s beside a stream with 15 ms steps (#4304).
 ///
 /// Dropping a runtime waits for its blocking pool, where a peer can leave a name
-/// lookup that takes longer to fail than the worker has to exit: `reply_to` and
-/// `decode_target` may hold host names. The loop is done, so do not wait.
+/// lookup that takes longer to fail than the worker has to exit: the
+/// `decode_target` of a request may be a host name. The loop is done, so do not
+/// wait.
 fn block_on_role_loop(role_loop: impl Future<Output = Result<()>>) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)

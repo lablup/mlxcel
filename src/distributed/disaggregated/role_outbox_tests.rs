@@ -17,7 +17,9 @@
 
 use super::*;
 use crate::distributed::disaggregated::native_handoff::Request;
+use crate::distributed::disaggregated::serving_protocol::ResultFrame;
 use crate::distributed::mock_transport::{MockRouter, MockTransport, MockTransportConfig};
+use crate::distributed::tcp_transport::{TcpTransport, TcpTransportConfig};
 
 fn ticket(nonce: u128) -> Ticket {
     let request = Request {
@@ -258,7 +260,7 @@ async fn the_last_delivery_is_bounded() {
 async fn all_ends(outbox: &mut Outbox) -> Vec<(Duration, After, bool)> {
     let start = Instant::now();
     let mut all = Vec::new();
-    while !outbox.queues.is_empty() || !outbox.sent.is_empty() {
+    while !outbox.queues.is_empty() || !outbox.ended.sent.is_empty() {
         outbox.wait().await;
         let sent = ends(&outbox.progress().await);
         all.extend(
@@ -398,4 +400,231 @@ async fn one_turn_sends_a_few_frames_to_each_peer() {
     outbox.drain().await;
     assert_eq!(node.sent_count(), 500);
     assert_eq!(name(fast.recv().await.unwrap()), "x");
+}
+
+/// An acknowledgement that was delivered while the role loop did something else
+/// is not taken back to make room, and its peer gives way without a loss.
+#[tokio::test(start_paused = true)]
+async fn a_delivered_frame_is_not_lost_to_the_bound() {
+    let net = MockRouter::new();
+    let node = node(&net, Duration::ZERO).await;
+    let _healthy = peer(&net, "healthy", 16).await;
+    let prefill = peer(&net, "prefill", 16).await;
+    net.slow_sends("prefill", Duration::from_millis(10), true);
+    let import = After::Import {
+        ticket: ticket(0),
+        until: Instant::now().into_std() + Duration::from_secs(60),
+    };
+    let mut outbox = Outbox::new(node.clone());
+    outbox.push("prefill", import, frame("imported", 1));
+    assert!(outbox.progress().await.is_empty());
+    let mut hanging = Vec::new();
+    for i in 1..MAX_PEERS {
+        let name = format!("hangs{i}");
+        hanging.push(peer(&net, &name, 1).await);
+        node.send(&name, frame("filler", 0).unwrap()).await.unwrap();
+        let after = After::Grant(ticket(i as u128));
+        outbox.push(&name, after, frame("x", 1));
+    }
+    // The acknowledgement has been under way for longest.
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert!(outbox.progress().await.is_empty());
+    assert_eq!(name(prefill.recv().await.unwrap()), "imported");
+    tokio::task::yield_now().await;
+    outbox.push("healthy", After::Answer, frame("answer", 1));
+    assert_eq!(ends(&outbox.progress().await), [(import, true)]);
+}
+
+/// Whether the frame may have arrived decides who hears of a failure.
+#[tokio::test(start_paused = true)]
+async fn a_failure_tells_whether_the_send_had_begun() {
+    let net = MockRouter::new();
+    let node = node(&net, Duration::ZERO).await;
+    let _refuses = peer(&net, "refuses", 16).await;
+    net.slow_sends("refuses", REPLY_LIMIT, false);
+    let mut outbox = Outbox::new(node.clone());
+    for id in 0..3 {
+        outbox.push("refuses", stream(id), frame("x", 1));
+    }
+    outbox.wait().await;
+    let begun = outbox.progress().await;
+    let begun: Vec<_> = begun.iter().map(|sent| (sent.after, sent.begun)).collect();
+    let expected = [(stream(0), true), (stream(1), false), (stream(2), false)];
+    assert_eq!(begun, expected);
+}
+
+/// What is logged while `run` runs on this thread.
+fn logged(run: impl Future<Output = ()>) -> String {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .with_writer(Arc::new(log.reopen().unwrap()))
+        .finish();
+    let _log = tracing::subscriber::set_default(subscriber);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(run);
+    std::fs::read_to_string(log.path()).unwrap()
+}
+
+/// The log reports answers as dropped only if some were. The deadline that
+/// passes can be that of an answer which was delivered.
+#[test]
+fn only_dropped_answers_are_logged_as_dropped() {
+    for dropped in [false, true] {
+        let log = logged(async {
+            let net = MockRouter::new();
+            let node = node(&net, Duration::ZERO).await;
+            let _slow = peer(&net, "slow", 16).await;
+            net.slow_sends("slow", Duration::from_secs(2), true);
+            let mut outbox = Outbox::new(node.clone());
+            outbox.push("slow", After::Answer, frame("answer", 1));
+            for id in 0..2 {
+                outbox.push("slow", stream(id), frame("x", 1));
+            }
+            if dropped {
+                outbox.push("slow", After::Answer, frame("late", 1));
+            }
+            assert!(all_ends(&mut outbox).await.iter().all(|(.., ok)| *ok));
+        });
+        assert_eq!(log.contains("waited too long"), dropped, "{log}");
+    }
+}
+
+/// The router of a stream whose last tokens are lost while the node stops hears
+/// that the request ended.
+#[tokio::test(start_paused = true)]
+async fn a_stream_lost_in_the_last_delivery_gets_its_end() {
+    let net = MockRouter::new();
+    let node = node(&net, Duration::ZERO).await;
+    let router = peer(&net, "router", 16).await;
+    net.slow_sends("router", Duration::from_secs(1), false);
+    let mut outbox = Outbox::new(node.clone());
+    for _ in 0..2 {
+        outbox.push("router", stream(7), frame("tokens", 1));
+    }
+    let start = Instant::now();
+    let recovers = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        net.slow_sends("router", Duration::ZERO, true);
+    };
+    tokio::join!(outbox.drain(), recovers);
+    assert_eq!(start.elapsed(), Duration::from_secs(1));
+    let end = router
+        .recv()
+        .now_or_never()
+        .expect("the router gets an end");
+    let (_, message) = end.unwrap();
+    let TransportMessage::Control { payload, .. } = message else {
+        panic!("not a control frame")
+    };
+    let end = ResultFrame::decode(&payload).unwrap();
+    assert_eq!((end.request_id, end.done), (7, true));
+    assert!(end.error.unwrap().contains("could not deliver"));
+    assert_eq!(router.received_count(), 1);
+}
+
+/// The queues of lost routers can hold a frame each of very many streams.
+#[test]
+fn many_lost_streams_are_reported_quickly() {
+    let mut ended = Ended::default();
+    let start = std::time::Instant::now();
+    for _ in 0..2 {
+        for id in 0..(TOTAL_BYTES / FRAME_OVERHEAD) as u64 {
+            ended.report("lost", stream(id), Some("lost"), false);
+        }
+    }
+    // Comparing each with all others takes minutes.
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert_eq!(ended.sent.len(), TOTAL_BYTES / FRAME_OVERHEAD);
+}
+
+/// Many peers with long queues share what one turn sends, and none has to wait
+/// for the queue of another to end.
+#[tokio::test(start_paused = true)]
+async fn one_turn_sends_a_bounded_number_of_frames() {
+    const PEERS: usize = 40;
+    const EACH: usize = 100;
+    let net = MockRouter::new();
+    let node = node(&net, Duration::ZERO).await;
+    let mut outbox = Outbox::new(node.clone());
+    let mut peers = Vec::new();
+    for i in 0..PEERS {
+        let name = format!("peer{i}");
+        peers.push(peer(&net, &name, EACH).await);
+        for _ in 0..EACH {
+            outbox.push(&name, After::Answer, frame("x", 1));
+        }
+    }
+    let round = (PEERS * FRAMES_PER_POLL).div_ceil(TOTAL_PER_POLL);
+    for turn in 1..=round {
+        outbox.progress().await;
+        assert_eq!(node.sent_count(), (turn * TOTAL_PER_POLL) as u64);
+    }
+    for peer in &peers {
+        assert!(peer.recv().now_or_never().is_some(), "a peer was left out");
+    }
+    outbox.drain().await;
+    assert_eq!(node.sent_count(), (PEERS * EACH) as u64);
+}
+
+/// A peer stops reading in the middle of a frame that no socket buffer holds.
+/// The send ends at its limit, or with its queue, and closes the connection. The
+/// next frame arrives whole on a new one.
+#[tokio::test]
+async fn a_frame_cut_off_on_tcp_does_not_damage_the_next() {
+    use tokio::io::AsyncReadExt;
+    const SIZE: usize = 3 << 20;
+    let limit = Duration::from_secs(20);
+    let bind = |address: &str| {
+        TcpTransport::bind(TcpTransportConfig {
+            bind_address: address.to_owned(),
+            ..Default::default()
+        })
+    };
+    for at_limit in [true, false] {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_reuseaddr(true).unwrap();
+        socket.set_recv_buffer_size(8 << 10).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let peer = listener.local_addr().unwrap().to_string();
+        let node = Arc::new(bind("127.0.0.1:0").await.unwrap());
+        let mut outbox = Outbox::new(node);
+        outbox.push(&peer, stream(1), frame("cut", SIZE));
+        assert!(outbox.progress().await.is_empty());
+        let accepted = tokio::time::timeout(limit, listener.accept()).await;
+        let (mut first, _) = accepted.expect("connects").unwrap();
+        first.read_u8().await.expect("the frame has begun");
+        drop(listener);
+        if at_limit {
+            // From here on only the limit can pass.
+            tokio::time::pause();
+            let sent = tokio::time::timeout(limit, async {
+                outbox.wait().await;
+                outbox.progress().await
+            });
+            let sent = sent.await.expect("ends at the limit");
+            tokio::time::resume();
+            assert_eq!(ends(&sent), [(stream(1), false)]);
+        } else {
+            outbox.queues.clear();
+        }
+        let mut rest = Vec::new();
+        let closed = tokio::time::timeout(limit, first.read_to_end(&mut rest)).await;
+        closed.expect("the connection is closed").unwrap();
+        assert!(rest.len() < SIZE, "the frame was not cut off");
+
+        let listens_again = bind(&peer).await.unwrap();
+        outbox.push(&peer, After::Result, frame("whole", SIZE));
+        let arrived = tokio::time::timeout(limit, listens_again.recv());
+        let ((), arrived) = tokio::join!(outbox.drain(), arrived);
+        let (_, message) = arrived.expect("arrives").unwrap();
+        assert_eq!(message.payload_size(), SIZE);
+        assert_eq!(name((peer, message)), "whole");
+    }
 }

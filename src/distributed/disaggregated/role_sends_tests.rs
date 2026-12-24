@@ -36,7 +36,8 @@ use super::role_parts_tests::{
 };
 use super::role_shutdown::RoleShutdown;
 use super::role_shutdown_tests::{
-    ENDLESS, LONG_DRAIN, endpoint, metadata, next_control, next_result, node, prefilled, terminal,
+    ENDLESS, LONG_DRAIN, ROUTER, endpoint, metadata, next_control, next_result, node, prefilled,
+    terminal,
 };
 use super::{
     After, Control, DecodeStream, GenerateEvent, MAX_UNSENT, Outbox, Phase, REPLY_LIMIT,
@@ -50,6 +51,10 @@ use crate::distributed::transport::{Transport, TransportMessage};
 use crate::server::batch::scheduler::cycle_llama_scheduler_for_tests;
 use crate::server::model_provider::{GenerationResult, StopKind, TokenMeta};
 
+const SLOW: &str = "127.0.0.1:9871";
+const LOST: &str = "127.0.0.1:9872";
+const OTHER: &str = "127.0.0.1:9873";
+
 async fn with_buffer(net: &MockRouter, name: &str, buffer: usize) -> MockTransport {
     let config = MockTransportConfig {
         channel_buffer: buffer,
@@ -60,7 +65,7 @@ async fn with_buffer(net: &MockRouter, name: &str, buffer: usize) -> MockTranspo
 
 /// A router that never holds up a send.
 async fn healthy_router(net: &MockRouter) -> MockTransport {
-    with_buffer(net, "router", 1 << 20).await
+    with_buffer(net, ROUTER, 1 << 20).await
 }
 
 /// Take the one free slot of `peer`, so that the next send to it hangs.
@@ -93,9 +98,21 @@ async fn stream_within(
     id: u64,
     router: &str,
     max_tokens: u64,
-    (kv, feedback): &Prefilled,
+    kv: &Prefilled,
     max_frame: usize,
 ) {
+    let sent = hand_off(prefill, id, router, max_tokens, kv, max_frame).await;
+    sent.expect("the handoff is imported");
+}
+
+async fn hand_off(
+    prefill: &MockTransport,
+    id: u64,
+    router: &str,
+    max_tokens: u64,
+    (kv, feedback): &Prefilled,
+    max_frame: usize,
+) -> anyhow::Result<()> {
     let mut meta = metadata(id, max_tokens);
     router.clone_into(&mut meta.reply_to);
     native_handoff::Transfer {
@@ -112,7 +129,31 @@ async fn stream_within(
     }
     .send(prefill, "decode", &mut Default::default(), Policy::Tcp)
     .await
-    .expect("the handoff is imported");
+}
+
+/// A name would have to be looked up on the threads that parse the imports, and
+/// such a lookup outlives its send. Routers name the address they listen on.
+#[test]
+fn a_handoff_that_names_no_router_address_is_refused() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut scheduler = cycle_llama_scheduler_for_tests();
+    let short = prefilled(&mut scheduler);
+    run_paused(async {
+        let net = Default::default();
+        let prefill = endpoint(&net, "prefill").await;
+        beside(&net, &mut scheduler, native(FRAME), async {
+            for name in ["router.example:9870", "localhost:9870", "127.0.0.1", ""] {
+                let sent = hand_off(&prefill, 1, name, 5, &short, FRAME).await;
+                assert!(sent.is_err(), "{name:?} was accepted");
+            }
+            for address in [ROUTER, "[::1]:9870"] {
+                let router = endpoint(&net, address).await;
+                stream_to(&prefill, 1, address, 5, &short).await;
+                assert_eq!(terminal(&router, 1).await.error, None);
+            }
+        })
+        .await;
+    });
 }
 
 fn of_stream_1(result: &ResultFrame) {
@@ -171,6 +212,7 @@ async fn import_unheard(peer: &MockTransport, by: &MockTransport, kv: &Prefilled
 
 /// A prefill node is gone when its import ends. The active stream does not
 /// notice, and after the deadline of the acknowledgement the import is undone.
+/// The peer may have it all the same, so the router hears of the end.
 #[test]
 fn a_lost_prefill_node_does_not_pause_the_active_stream() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
@@ -184,14 +226,24 @@ fn a_lost_prefill_node_does_not_pause_the_active_stream() {
         let prefill = endpoint(&net, "prefill").await;
         let gone = with_buffer(&net, "gone", 1).await;
         beside(&net, &mut scheduler, native(FRAME), async {
-            stream_to(&prefill, 1, "router", ENDLESS, &short).await;
+            stream_to(&prefill, 1, ROUTER, ENDLESS, &short).await;
             let start = Instant::now();
             import_unheard(&gone, &prefill, &kv).await;
             tokens(&router, 50).await;
             assert_eq!(start.elapsed(), Duration::ZERO, "the stream waited");
 
             tokio::time::advance(REPLY_LIMIT).await;
-            tokens(&router, 5).await;
+            let mut frames = 0;
+            let ended = loop {
+                let result = next_result(&router).await;
+                if result.request_id == 2 {
+                    break result;
+                }
+                of_stream_1(&result);
+                frames += 1;
+                assert!(frames < 500, "the router still waits for request 2");
+            };
+            assert!(ended.done && ended.error.is_some());
             let epoch = epoch(&prefill).await;
             other_rows_are_free(&prefill, epoch, &kv).await;
             tokens(&router, 5).await;
@@ -214,9 +266,9 @@ fn a_row_starts_after_its_acknowledgement_was_delivered() {
         let router = healthy_router(&net).await;
         let prefill = endpoint(&net, "prefill").await;
         let late = endpoint(&net, "late").await;
-        let slow = with_buffer(&net, "slow", 1).await;
+        let slow = with_buffer(&net, SLOW, 1).await;
         beside(&net, &mut scheduler, native(FRAME), async {
-            stream_to(&prefill, 1, "router", ENDLESS, &short).await;
+            stream_to(&prefill, 1, ROUTER, ENDLESS, &short).await;
             let ticket = import_unheard(&slow, &prefill, &kv).await;
             tokens(&router, 50).await;
             let epoch = epoch(&prefill).await;
@@ -268,9 +320,9 @@ fn a_cancellation_undoes_an_unacknowledged_import() {
         let net = Default::default();
         let router = healthy_router(&net).await;
         let prefill = endpoint(&net, "prefill").await;
-        let slow = with_buffer(&net, "slow", 1).await;
+        let slow = with_buffer(&net, SLOW, 1).await;
         beside(&net, &mut scheduler, native(FRAME), async {
-            stream_to(&prefill, 1, "router", ENDLESS, &short).await;
+            stream_to(&prefill, 1, ROUTER, ENDLESS, &short).await;
             import_unheard(&slow, &prefill, &kv).await;
             tokens(&router, 5).await;
             cancel_from_router(&router, 2).await;
@@ -305,9 +357,9 @@ fn an_import_lost_after_its_acknowledgement_is_reported_to_the_router() {
         let net = Default::default();
         let router = healthy_router(&net).await;
         let prefill = endpoint(&net, "prefill").await;
-        let slow = with_buffer(&net, "slow", 1).await;
+        let slow = with_buffer(&net, SLOW, 1).await;
         beside(&net, &mut scheduler, native(FRAME), async {
-            stream_to(&prefill, 1, "router", 32 * 9, &short).await;
+            stream_to(&prefill, 1, ROUTER, 32 * 9, &short).await;
             let ticket = import_unheard(&slow, &prefill, &kv).await;
             let finished = terminal(&router, 1).await;
             assert_eq!(finished.error, None);
@@ -415,7 +467,7 @@ fn repeated_probes_of_an_unreachable_peer_do_not_pause_the_active_stream() {
         let prefill = endpoint(&net, "prefill").await;
         let blocked = with_buffer(&net, "blocked", 1).await;
         beside(&net, &mut scheduler, native(FRAME), async {
-            stream_to(&prefill, 1, "router", ENDLESS, &short).await;
+            stream_to(&prefill, 1, ROUTER, ENDLESS, &short).await;
             stall("blocked", &prefill).await;
             let start = Instant::now();
             for attempt in 0..50 {
@@ -443,7 +495,7 @@ fn an_unheard_part_acknowledgement_does_not_pause_the_active_stream() {
         let prefill = endpoint(&net, "prefill").await;
         let half = with_buffer(&net, "half", 1).await;
         beside(&net, &mut scheduler, native(SMALL_FRAME), async {
-            stream_within(&prefill, 1, "router", ENDLESS, &short, SMALL_FRAME).await;
+            stream_within(&prefill, 1, ROUTER, ENDLESS, &short, SMALL_FRAME).await;
             let ticket = reserve_parts(&half, &short).await;
             stall("half", &prefill).await;
             let mut parts = split(&short.0, ticket).into_iter();
@@ -475,17 +527,17 @@ fn a_lost_router_loses_only_its_own_streams() {
             let net = MockRouter::new();
             let router = healthy_router(&net).await;
             let prefill = endpoint(&net, "prefill").await;
-            let lost = with_buffer(&net, "lost", 1).await;
+            let lost = with_buffer(&net, LOST, 1).await;
             if unreachable {
-                net.partition_node("lost").await;
+                net.partition_node(LOST).await;
             } else {
-                stall("lost", &prefill).await;
+                stall(LOST, &prefill).await;
             }
             beside(&net, &mut scheduler, native(FRAME), async {
-                stream_to(&prefill, 1, "router", ENDLESS, &short).await;
+                stream_to(&prefill, 1, ROUTER, ENDLESS, &short).await;
                 let start = Instant::now();
                 for id in [2, 3] {
-                    stream_to(&prefill, id, "lost", ENDLESS, &short).await;
+                    stream_to(&prefill, id, LOST, ENDLESS, &short).await;
                 }
                 tokens(&router, 50).await;
                 assert_eq!(start.elapsed(), Duration::ZERO, "the stream waited");
@@ -524,11 +576,11 @@ fn the_tokens_for_a_slow_router_share_frames() {
         let net = Default::default();
         let router = healthy_router(&net).await;
         let prefill = endpoint(&net, "prefill").await;
-        let slow = with_buffer(&net, "slow", 1).await;
+        let slow = with_buffer(&net, SLOW, 1).await;
         beside(&net, &mut scheduler, native(FRAME), async {
-            stall("slow", &prefill).await;
-            stream_to(&prefill, 2, "slow", 100, &short).await;
-            stream_to(&prefill, 1, "router", ENDLESS, &short).await;
+            stall(SLOW, &prefill).await;
+            stream_to(&prefill, 2, SLOW, 100, &short).await;
+            stream_to(&prefill, 1, ROUTER, ENDLESS, &short).await;
             // The slow one has ended long before this one gets here.
             tokens(&router, 200).await;
             assert!(matches!(next_control(&slow).await, Control::Probe(0)));
@@ -557,10 +609,10 @@ fn a_stream_past_its_unsent_limit_ends() {
     run_paused(async {
         let net = Default::default();
         let decode = endpoint(&net, "decode").await;
-        let slow = with_buffer(&net, "slow", 1).await;
-        stall("slow", &decode).await;
+        let slow = with_buffer(&net, SLOW, 1).await;
+        stall(SLOW, &decode).await;
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut stream = DecodeStream::new(2, "slow".to_owned(), rx, None);
+        let mut stream = DecodeStream::new(2, SLOW.to_owned(), rx, None);
         let mut outbox = Outbox::new(Arc::new(decode));
         let id = mlxcel_core::cache::SequenceId::from_raw(1);
         let mut flush = |text: String| {
@@ -594,7 +646,7 @@ fn a_stop_keeps_an_import_that_is_being_acknowledged() {
             let net = Default::default();
             let router = healthy_router(&net).await;
             let filler = endpoint(&net, "filler").await;
-            let slow = with_buffer(&net, "slow", 1).await;
+            let slow = with_buffer(&net, SLOW, 1).await;
             let mut decode = node(&net, ServingMode::DecodeOnly, "decode").await;
             decode.native = Some(native(FRAME));
             let shutdown = RoleShutdown {
@@ -667,20 +719,20 @@ fn an_acknowledgement_behind_slow_results_does_not_hold_the_next_import() {
             let net = MockRouter::new();
             let router = healthy_router(&net).await;
             let prefill = endpoint(&net, "prefill").await;
-            let slow = with_buffer(&net, "slow", 64).await;
+            let slow = with_buffer(&net, SLOW, 64).await;
             beside(&net, &mut scheduler, native(FRAME), async {
-                stream_to(&prefill, 1, "router", ENDLESS, &short).await;
+                stream_to(&prefill, 1, ROUTER, ENDLESS, &short).await;
                 let epoch = epoch(&slow).await;
                 ask(&slow, epoch, 2, &kv, true).await;
                 let ticket = granted(&slow).await;
-                net.slow_sends("slow", Duration::from_millis(delay), succeed);
+                net.slow_sends(SLOW, Duration::from_millis(delay), succeed);
                 for id in [3, 4] {
-                    stream_to(&prefill, id, "slow", ENDLESS, &short).await;
+                    stream_to(&prefill, id, SLOW, ENDLESS, &short).await;
                 }
                 send_kv(&slow, ticket, &kv).await;
                 tokens(&router, 100).await;
                 pass(REPLY_LIMIT + Duration::from_millis(200)).await;
-                soon(&router, stream_to(&prefill, 5, "other", ENDLESS, &short)).await;
+                soon(&router, stream_to(&prefill, 5, OTHER, ENDLESS, &short)).await;
             })
             .await;
         });
@@ -705,9 +757,9 @@ fn a_stop_delivers_the_streams_that_have_ended() {
             ..Default::default()
         };
         let peers = async {
-            net.slow_sends("router", Duration::from_secs(2), true);
+            net.slow_sends(ROUTER, Duration::from_secs(2), true);
             for id in 0..ROWS {
-                stream_to(&prefill, id, "router", 5, &short).await;
+                stream_to(&prefill, id, ROUTER, 5, &short).await;
             }
             shutdown.stop.cancel();
             let mut ended = 0;

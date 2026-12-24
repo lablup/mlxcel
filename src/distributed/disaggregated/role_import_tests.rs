@@ -31,7 +31,7 @@ use super::role_parts_tests::{
 };
 use super::role_shutdown::RoleShutdown;
 use super::role_shutdown_tests::{
-    ENDLESS, endpoint, metadata, next_control, node, prefilled, reserve, run, terminal,
+    ENDLESS, ROUTER, endpoint, metadata, next_control, node, prefilled, reserve, run, terminal,
 };
 use super::{Control, Phase, ResultFrame, TURN_TIME, Ticket, control_parts, native_handoff};
 use crate::distributed::disaggregated::nixl::Policy;
@@ -206,7 +206,7 @@ fn an_active_stream_advances_between_the_import_steps() {
     let at_step = Rc::new(RefCell::new(Vec::new()));
     run(async {
         let net = Default::default();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         let prefill = endpoint(&net, "prefill").await;
         let mut decode = node(&net, ServingMode::DecodeOnly, "decode").await;
         decode.native = Some(native(FRAME));
@@ -296,7 +296,7 @@ fn an_import_that_ends_halfway_releases_everything() {
         let steps = Rc::new(Cell::new(0));
         run(async {
             let net = Default::default();
-            let router = endpoint(&net, "router").await;
+            let router = endpoint(&net, ROUTER).await;
             let prefill = endpoint(&net, "prefill").await;
             let mut decode = node(&net, ServingMode::DecodeOnly, "decode").await;
             decode.native = Some(budget(ROWS, &kv));
@@ -388,7 +388,7 @@ fn repeats_during_an_import_change_nothing() {
     let kv = long_prefilled(&mut scheduler);
     run(async {
         let net = Default::default();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         let prefill = endpoint(&net, "prefill").await;
         let mut decode = node(&net, ServingMode::DecodeOnly, "decode").await;
         decode.native = Some(native(FRAME));
@@ -429,7 +429,7 @@ fn a_reservation_waits_for_a_row_and_a_grant_keeps_one() {
     let kv = long_prefilled(&mut scheduler);
     run(async {
         let net = Default::default();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         let prefill = endpoint(&net, "prefill").await;
         let late = endpoint(&net, "late").await;
         let other = endpoint(&net, "other").await;
@@ -505,7 +505,7 @@ fn a_full_batch_refuses_the_reservation_after_a_bounded_wait() {
     let kv = long_prefilled(&mut scheduler);
     run_paused(async {
         let net = Default::default();
-        let _router = endpoint(&net, "router").await;
+        let _router = endpoint(&net, ROUTER).await;
         let older = endpoint(&net, "older").await;
         let prefill = endpoint(&net, "prefill").await;
         let mut decode = node(&net, ServingMode::DecodeOnly, "decode").await;
@@ -558,7 +558,7 @@ fn a_waiting_reservation_hears_a_cancellation_and_a_stop() {
     let kv = long_prefilled(&mut scheduler);
     run(async {
         let net = Default::default();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         let holder = endpoint(&net, "holder").await;
         let late = endpoint(&net, "late").await;
         let later = endpoint(&net, "later").await;
@@ -631,7 +631,7 @@ fn a_payload_in_parts_keeps_its_slot_until_its_import_is_aborted() {
     let before = live_blocks(&mut scheduler);
     run(async {
         let net = Default::default();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         let prefill = endpoint(&net, "prefill").await;
         let holder = endpoint(&net, "holder").await;
         let late = endpoint(&net, "late").await;
@@ -679,7 +679,7 @@ fn a_cancellation_in_the_turn_of_the_last_step_is_answered_once() {
     let steps = Rc::new(Cell::new(0));
     run(async {
         let net = Default::default();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         let prefill = endpoint(&net, "prefill").await;
         let last = Rc::new(Notify::new());
         let _hook = {
@@ -719,7 +719,7 @@ fn a_panic_in_the_parse_refuses_one_handoff() {
     let kv = long_prefilled(&mut scheduler);
     run(async {
         let net = Default::default();
-        let _router = endpoint(&net, "router").await;
+        let _router = endpoint(&net, ROUTER).await;
         let prefill = endpoint(&net, "prefill").await;
         BEFORE_PARSE.set(Some(Box::new(|| panic!("a test panic"))));
         // The bytes come back too: there are only enough for one payload.
@@ -744,7 +744,7 @@ fn an_abandoned_parse_delays_the_next_one() {
     let kv = long_prefilled(&mut scheduler);
     run(async {
         let net = Default::default();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         let first = endpoint(&net, "first").await;
         let second = endpoint(&net, "second").await;
         let third = endpoint(&net, "third").await;
@@ -795,7 +795,7 @@ fn peers_that_stopped_reading_delay_no_other_answer() {
         // The paused clock moves only while everything waits.
         run_paused(async {
             let net = Default::default();
-            let router = endpoint(&net, "router").await;
+            let router = endpoint(&net, ROUTER).await;
             let good = endpoint(&net, "good").await;
             let mut stalled = Vec::new();
             for i in 0..3 {
@@ -860,7 +860,7 @@ fn slow_turns_do_not_shut_out_new_frames() {
     let short = prefilled(&mut scheduler);
     run_paused(async {
         let net = Default::default();
-        let _router = endpoint(&net, "router").await;
+        let _router = endpoint(&net, ROUTER).await;
         let prefill = endpoint(&net, "prefill").await;
         let other = endpoint(&net, "other").await;
         let mut decode = node(&net, ServingMode::DecodeOnly, "decode").await;
@@ -897,7 +897,7 @@ fn a_waiting_grant_keeps_the_gpu_mapping() {
     let kv = long_prefilled(&mut scheduler);
     run_paused(async {
         let net = Default::default();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         let prefill = endpoint(&net, "prefill").await;
         let holder = endpoint(&net, "holder").await;
         beside(&net, &mut scheduler, native(FRAME), async {

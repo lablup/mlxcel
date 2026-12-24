@@ -25,19 +25,22 @@
 //! was queued, wherever it is in the queue. A peer loses its whole queue when
 //! nothing was delivered to it for that long.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::future::poll_fn;
+use std::ops::Bound;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use anyhow::Result;
+use futures::FutureExt;
 use mlxcel_core::cache::SequenceId;
 use tokio::task::JoinHandle;
 use tokio::time::error::Elapsed;
 use tokio::time::{Instant, Sleep};
 
+use super::role_shutdown::lost_stream;
 use super::{REPLY_LIMIT, Ticket};
 use crate::distributed::handshake_warn::{HandshakeWarnClass, handshake_warn_allowed};
 use crate::distributed::transport::{Transport, TransportMessage};
@@ -57,6 +60,9 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 /// Frames sent to one peer in one poll, so that a long queue for a fast peer
 /// does not hold up the role loop.
 const FRAMES_PER_POLL: usize = 16;
+/// Frames sent to all peers in one poll. The next poll starts with the peers
+/// that this left out.
+const TOTAL_PER_POLL: usize = 256;
 
 /// What a frame is, and what depends on its delivery.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -101,6 +107,8 @@ pub(super) struct Sent {
     pub peer: String,
     pub after: After,
     pub error: Option<String>,
+    /// The send was started, so the peer may have the frame despite an `error`.
+    pub begun: bool,
 }
 
 struct Queued {
@@ -154,6 +162,17 @@ impl InFlight {
         let ended = ready!(Pin::new(task).poll(cx));
         Poll::Ready(ended.map_or_else(|error| Err(error.to_string()), outcome))
     }
+
+    /// The result, if the task has ended. Otherwise whoever polled it last still
+    /// gets woken.
+    fn result(&mut self) -> Option<Result<(), String>> {
+        let Self::Task(task) = self else { return None };
+        if !task.is_finished() {
+            return None;
+        }
+        let ended = tokio::task::unconstrained(task).now_or_never()?;
+        Some(ended.map_or_else(|error| Err(error.to_string()), outcome))
+    }
 }
 
 impl Drop for InFlight {
@@ -205,26 +224,29 @@ impl Queue {
         self.waiting.push_back(frame);
     }
 
-    /// Send what can be sent without waiting. `false` once nothing is left.
+    /// Send what can be sent without waiting, and no more than `left` frames.
+    /// `false` once nothing is left.
     fn poll(
         &mut self,
         cx: &mut Context<'_>,
         transport: &Arc<dyn Transport>,
         peer: &str,
-        sent: &mut Vec<Sent>,
+        ended: &mut Ended,
+        left: &mut usize,
     ) -> bool {
         let mut frames = 0;
         loop {
             let Some(current) = &mut self.sending else {
-                self.expire(peer, sent);
+                self.expire(peer, ended);
                 if self.waiting.is_empty() {
                     return false;
                 }
-                if frames == FRAMES_PER_POLL {
+                if frames == FRAMES_PER_POLL || *left == 0 {
                     cx.waker().wake_by_ref();
                     return true;
                 }
                 frames += 1;
+                *left -= 1;
                 let Some(next) = self.waiting.pop_front() else {
                     return false;
                 };
@@ -239,67 +261,91 @@ impl Queue {
                 continue;
             };
             let Poll::Ready(result) = current.send.poll(cx) else {
-                self.expire(peer, sent);
+                self.expire(peer, ended);
                 return true;
             };
-            let after = current.after;
-            self.bytes -= current.size;
-            self.sending = None;
-            let Err(error) = result else {
-                self.heard = Instant::now();
-                report(sent, peer, after, None);
-                continue;
-            };
-            warn_undelivered(format_args!(
-                "decode role: frame for {peer} not delivered: {error}"
-            ));
-            report(sent, peer, after, Some(&error));
-            if self.heard.elapsed() >= REPLY_LIMIT {
-                self.fail(peer, &error, sent);
+            if !self.end_send(result, peer, ended) {
                 return false;
-            }
-            // The rest of a stream makes no sense with a frame missing.
-            if let After::Stream(..) = after {
-                self.waiting.retain(|queued| {
-                    let other = queued.after != after;
-                    if !other {
-                        self.bytes -= queued.size;
-                    }
-                    other
-                });
             }
         }
     }
 
+    /// Take the result of a send that has ended since the last poll. `false` if
+    /// nothing is left.
+    fn collect(&mut self, peer: &str, ended: &mut Ended) -> bool {
+        let result = self.sending.as_mut();
+        if let Some(result) = result.and_then(|sending| sending.send.result()) {
+            self.end_send(result, peer, ended);
+        }
+        self.sending.is_some() || !self.waiting.is_empty()
+    }
+
+    /// The running send has ended. `false` if the queue ended with it.
+    fn end_send(&mut self, result: Result<(), String>, peer: &str, ended: &mut Ended) -> bool {
+        let Some(Sending { after, size, .. }) = self.sending.take() else {
+            return true;
+        };
+        self.bytes -= size;
+        let Err(error) = result else {
+            self.heard = Instant::now();
+            ended.report(peer, after, None, true);
+            return true;
+        };
+        warn_undelivered(format_args!(
+            "decode role: frame for {peer} not delivered: {error}"
+        ));
+        ended.report(peer, after, Some(&error), true);
+        if self.heard.elapsed() >= REPLY_LIMIT {
+            self.fail(peer, &error, ended);
+            return false;
+        }
+        // The rest of a stream makes no sense with a frame missing.
+        if let After::Stream(..) = after {
+            self.waiting.retain(|queued| {
+                let other = queued.after != after;
+                if !other {
+                    self.bytes -= queued.size;
+                }
+                other
+            });
+        }
+        true
+    }
+
     /// Give up the waiting frames whose deadline has passed.
-    fn expire(&mut self, peer: &str, sent: &mut Vec<Sent>) {
+    fn expire(&mut self, peer: &str, ended: &mut Ended) {
         let now = Instant::now();
         if self.next_deadline.is_none_or(|next| now < next) {
             return;
         }
         let mut next = None;
+        let before = self.waiting.len();
         self.waiting.retain(|queued| {
             let late = queued.deadline.is_some_and(|deadline| deadline <= now);
             if late {
                 self.bytes -= queued.size;
-                report(sent, peer, queued.after, Some(LATE));
+                ended.report(peer, queued.after, Some(LATE), false);
             } else {
                 next = earliest(next, queued.deadline);
             }
             !late
         });
         self.next_deadline = next;
-        warn_undelivered(format_args!(
-            "decode role: answers for {peer} waited too long and were dropped"
-        ));
+        // The deadline can be that of a frame that has left.
+        if self.waiting.len() < before {
+            warn_undelivered(format_args!(
+                "decode role: answers for {peer} waited too long and were dropped"
+            ));
+        }
     }
 
     /// Give up everything that is queued.
-    fn fail(&mut self, peer: &str, error: &str, sent: &mut Vec<Sent>) {
-        let current = self.sending.take().map(|sending| sending.after);
-        let waiting = self.waiting.drain(..).map(|queued| queued.after);
-        for after in current.into_iter().chain(waiting) {
-            report(sent, peer, after, Some(error));
+    fn fail(&mut self, peer: &str, error: &str, ended: &mut Ended) {
+        if let Some(sending) = self.sending.take() {
+            ended.report(peer, sending.after, Some(error), true);
+        }
+        for queued in self.waiting.drain(..) {
+            ended.report(peer, queued.after, Some(error), false);
         }
         self.bytes = 0;
     }
@@ -309,34 +355,49 @@ fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
     a.into_iter().chain(b).min()
 }
 
-fn report(sent: &mut Vec<Sent>, peer: &str, after: After, error: Option<&str>) {
-    let matters = match after {
-        After::Answer => false,
-        After::Grant(_) => error.is_some(),
-        After::Import { .. } | After::Result => true,
-        // One failure per stream is enough, whatever was queued of it.
-        After::Stream(..) => error.is_none() || !is_lost(sent, after),
-    };
-    if matters {
-        sent.push(Sent {
-            peer: peer.to_owned(),
-            after,
-            error: error.map(str::to_owned),
-        });
-    }
+/// How sends ended since the last [`Outbox::progress`].
+#[derive(Default)]
+struct Ended {
+    sent: Vec<Sent>,
+    /// The streams that lost a frame.
+    lost: HashSet<(SequenceId, u64)>,
 }
 
-fn is_lost(sent: &[Sent], after: After) -> bool {
-    let mut sent = sent.iter();
-    sent.any(|sent| sent.after == after && sent.error.is_some())
+impl Ended {
+    fn report(&mut self, peer: &str, after: After, error: Option<&str>, begun: bool) {
+        let matters = match after {
+            After::Answer => false,
+            After::Grant(_) => error.is_some(),
+            After::Import { .. } | After::Result => true,
+            // One failure per stream is enough, whatever was queued of it.
+            After::Stream(id, request) => error.is_none() || self.lost.insert((id, request)),
+        };
+        if matters {
+            self.sent.push(Sent {
+                peer: peer.to_owned(),
+                after,
+                error: error.map(str::to_owned),
+                begun,
+            });
+        }
+    }
+
+    fn take(&mut self) -> Vec<Sent> {
+        self.lost.clear();
+        std::mem::take(&mut self.sent)
+    }
 }
 
 pub(super) struct Outbox {
     transport: Arc<dyn Transport>,
     /// The peers that something is queued for.
-    queues: HashMap<String, Queue>,
+    queues: BTreeMap<String, Queue>,
+    /// The peer that the next poll starts with.
+    first: String,
     /// Not returned by [`Self::progress`] yet.
-    sent: Vec<Sent>,
+    ended: Ended,
+    /// The router and number of each request that [`Self::cut_off`] ended.
+    cut_off: HashSet<(String, u64)>,
     /// Wakes a loop that waits at the next deadline of a queued frame.
     timer: Option<Pin<Box<Sleep>>>,
 }
@@ -355,8 +416,10 @@ impl Outbox {
     pub fn new(transport: Arc<dyn Transport>) -> Self {
         Self {
             transport,
-            queues: HashMap::new(),
-            sent: Vec::new(),
+            queues: BTreeMap::new(),
+            first: String::new(),
+            ended: Ended::default(),
+            cut_off: HashSet::new(),
             timer: None,
         }
     }
@@ -371,7 +434,8 @@ impl Outbox {
                 warn_undelivered(format_args!(
                     "decode role: frame for {peer} not encoded: {error:#}"
                 ));
-                report(&mut self.sent, peer, after, Some(&format!("{error:#}")));
+                let error = format!("{error:#}");
+                self.ended.report(peer, after, Some(&error), false);
                 return false;
             }
         };
@@ -379,7 +443,8 @@ impl Outbox {
         let queue = self.queues.entry(peer.to_owned()).or_default();
         if queue.bytes + size > PEER_BYTES {
             warn_undelivered(format_args!("decode role: too much is queued for {peer}"));
-            report(&mut self.sent, peer, after, Some("too much is queued"));
+            self.ended
+                .report(peer, after, Some("too much is queued"), false);
             return false;
         }
         queue.push(Queued {
@@ -388,8 +453,14 @@ impl Outbox {
             deadline: after.deadline(),
             message,
         });
-        while self.queues.len() > MAX_PEERS || self.bytes() > TOTAL_BYTES {
-            // Without any, everything was queued in this turn, which is bounded.
+        if self.is_over() {
+            // A send that has ended does not hang, and its queue may be empty.
+            let ended = &mut self.ended;
+            self.queues.retain(|peer, queue| queue.collect(peer, ended));
+        }
+        while self.is_over() {
+            // Without any, nothing hangs, and the rest was queued in this turn,
+            // which is bounded.
             let slowest = self.queues.iter();
             let slowest = slowest.filter_map(|(peer, queue)| {
                 let started = queue.sending.as_ref()?.started;
@@ -402,17 +473,24 @@ impl Outbox {
                 warn_undelivered(format_args!(
                     "decode role: too much is queued, giving up {slowest}"
                 ));
-                queue.fail(&slowest, "too much is queued", &mut self.sent);
+                queue.fail(&slowest, "too much is queued", &mut self.ended);
             }
         }
         // The one that made way can be this one.
         self.queues.contains_key(peer)
     }
 
+    /// Queue `end` for the router of a stream that the end of the role loop cuts
+    /// off. If an earlier frame is lost, [`Self::drain`] queues no other end.
+    pub fn cut_off(&mut self, router: &str, request_id: u64, end: TransportMessage) {
+        self.cut_off.insert((router.to_owned(), request_id));
+        self.push(router, After::Result, Ok(end));
+    }
+
     /// Whether a frame of the stream `after` was lost. The next
     /// [`Self::progress`] tells.
     pub fn is_lost(&self, after: After) -> bool {
-        is_lost(&self.sent, after)
+        matches!(after, After::Stream(id, request) if self.ended.lost.contains(&(id, request)))
     }
 
     /// Whether a result frame has not been delivered or given up yet.
@@ -428,14 +506,31 @@ impl Outbox {
         self.queues.values().map(|queue| queue.bytes).sum()
     }
 
+    fn is_over(&self) -> bool {
+        self.queues.len() > MAX_PEERS || self.bytes() > TOTAL_BYTES
+    }
+
     fn poll(&mut self, cx: &mut Context<'_>) {
-        let Self {
-            transport,
-            queues,
-            sent,
-            ..
-        } = self;
-        queues.retain(|peer, queue| queue.poll(cx, transport, peer, sent));
+        let first = std::mem::take(&mut self.first);
+        let mut left = TOTAL_PER_POLL;
+        let (mut next, mut empty) = (None, Vec::new());
+        let from = (Bound::Included(first.as_str()), Bound::Unbounded);
+        let to = (Bound::Unbounded, Bound::Excluded(first.as_str()));
+        for range in [from, to] {
+            // With nothing left, the sends that run are still looked at.
+            for (peer, queue) in self.queues.range_mut::<str, _>(range) {
+                if left == 0 && next.is_none() {
+                    next = Some(peer.clone());
+                }
+                if !queue.poll(cx, &self.transport, peer, &mut self.ended, &mut left) {
+                    empty.push(peer.clone());
+                }
+            }
+        }
+        for peer in empty {
+            self.queues.remove(&peer);
+        }
+        self.first = next.unwrap_or(first);
     }
 
     /// [`Self::poll`] for a caller that waits, and so has to be woken when a
@@ -462,7 +557,7 @@ impl Outbox {
         // loop do before it has to yield: the next receive would look idle.
         tokio::task::unconstrained(poll_fn(|cx| {
             self.poll(cx);
-            Poll::Ready(std::mem::take(&mut self.sent))
+            Poll::Ready(self.ended.take())
         }))
         .await
     }
@@ -471,7 +566,7 @@ impl Outbox {
     pub async fn wait(&mut self) {
         tokio::task::unconstrained(poll_fn(|cx| {
             self.poll_waiting(cx);
-            if self.sent.is_empty() {
+            if self.ended.sent.is_empty() {
                 Poll::Pending
             } else {
                 Poll::Ready(())
@@ -481,10 +576,27 @@ impl Outbox {
     }
 
     /// Deliver what is queued, for a role loop that ends. Bounded in time, and
-    /// what is left then is dropped.
+    /// what is left then is dropped. The router of a stream that loses a frame
+    /// still gets the end of the request, as in the loop.
     pub async fn drain(&mut self) {
         let empty = poll_fn(|cx| {
-            self.poll_waiting(cx);
+            loop {
+                self.poll_waiting(cx);
+                if self.ended.sent.is_empty() {
+                    break;
+                }
+                for sent in self.ended.take() {
+                    let (After::Stream(_, request), Some(_)) = (sent.after, sent.error) else {
+                        continue;
+                    };
+                    let stream = (sent.peer, request);
+                    if !self.cut_off.contains(&stream)
+                        && let Some((router, end)) = lost_stream(request, stream.0)
+                    {
+                        self.push(&router, After::Result, Ok(end));
+                    }
+                }
+            }
             if self.queues.is_empty() {
                 Poll::Ready(())
             } else {
@@ -495,7 +607,7 @@ impl Outbox {
             tracing::warn!("serving role: some answers were not delivered in time");
         }
         self.queues.clear();
-        self.sent.clear();
+        self.ended.take();
     }
 }
 

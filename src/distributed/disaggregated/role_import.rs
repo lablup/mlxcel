@@ -32,7 +32,7 @@ use tokio::task::JoinHandle;
 
 use super::native_handoff::{Import, Reservations};
 use super::{
-    After, BatchScheduler, Control, DecodeStream, Outbox, Phase, Ticket, answer,
+    After, BatchScheduler, Control, DecodeStream, Outbox, Phase, Sent, Ticket, answer,
     sampling_from_serializable, warn_refused,
 };
 use crate::distributed::disaggregated::handoff_impl::HandoffShape;
@@ -344,7 +344,7 @@ impl Imports {
         }
     }
 
-    /// The send of the acknowledgement of `ticket` ended. If it was `delivered`,
+    /// The send of the acknowledgement of `ticket` ended. If it was delivered,
     /// hand the row to the decode loop. Otherwise undo the import.
     pub fn acknowledged(
         &mut self,
@@ -353,7 +353,7 @@ impl Imports {
         streams: &mut Streams,
         outbox: &mut Outbox,
         ticket: Ticket,
-        delivered: bool,
+        sent: &Sent,
     ) {
         if !self.is_acknowledging(ticket) {
             // Whoever ended the grant meanwhile undid the import.
@@ -367,7 +367,7 @@ impl Imports {
         };
         let (peer, stream) = (&job.peer, job.stream);
         let now = Instant::now();
-        let active = delivered
+        let active = sent.error.is_none()
             && matches!(
                 leases.transition(peer, ticket, Phase::Active, now),
                 Ok(true)
@@ -387,8 +387,8 @@ impl Imports {
         // `Ok(false)`: the router or the prefill node cancelled it before.
         let ended = leases.transition(peer, ticket, Phase::Cancelled, now);
         leases.expire(now);
-        if delivered && !matches!(ended, Ok(false)) {
-            // P has already seen success. D owns the terminal error; never
+        if sent.begun && !matches!(ended, Ok(false)) {
+            // P may have seen success. D owns the terminal error; never
             // strand the router.
             warn_refused(format_args!("native handoff import failed: {error:#}"));
             let terminal = stream.terminal(Some(format!("{error:#}")), None);

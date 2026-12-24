@@ -22,7 +22,7 @@ use crate::distributed::transport::Transport;
 use mlxcel_core::generate::SamplingConfig;
 use std::sync::Arc;
 
-use super::parts_tests::bytes;
+use super::parts_tests::{ROUTER, bytes};
 use super::*;
 
 #[test]
@@ -191,7 +191,7 @@ fn prepared() -> (Offer, DecodeMetaFrame, Bytes) {
         request_id: 1,
         max_tokens: 4,
         sampling: sampling_to_serializable(&SamplingConfig::greedy()),
-        reply_to: "router".into(),
+        reply_to: ROUTER.into(),
     };
     let data = Bytes::from_static(b"abcdefgh");
     let mut a = offer(1);
@@ -468,7 +468,7 @@ async fn exercise_grants(sender_policy: Policy, receiver_policy: Policy, bulk: b
         prompt_tokens: vec![1, 2],
         sampling: sampling_to_serializable(&SamplingConfig::greedy()),
         max_tokens: 8,
-        reply_to: "router".into(),
+        reply_to: ROUTER.into(),
         decode_target: None,
     };
     let sender = async {
@@ -496,7 +496,7 @@ async fn exercise_grants(sender_policy: Policy, receiver_policy: Policy, bulk: b
         };
         assert_eq!(PrefillRequestFrame::decode(&payload).unwrap().request_id, 8);
         assert_ne!(
-            Request::routed(&payload, 8, "router").unwrap().router_epoch,
+            Request::routed(&payload, 8, ROUTER).unwrap().router_epoch,
             0
         );
     };
@@ -607,7 +607,7 @@ fn router_cancellation_fences_early_and_active_imports() {
     offer.request.tenant = *blake3::hash(meta.reply_to.as_bytes()).as_bytes();
     let now = Instant::now();
     let mut early = Reservations::new(2, [3; 32], 2, 1, 8);
-    assert_eq!(early.cancel_router("router", &payload).unwrap(), None);
+    assert_eq!(early.cancel_router(ROUTER, &payload).unwrap(), None);
     assert!(early.prepare("p", offer.clone(), 1000, now).is_err());
     let mut active = Reservations::new(2, [3; 32], 2, 1, 8);
     let Control::Status(ticket, Phase::Reserved) =
@@ -621,11 +621,11 @@ fn router_cancellation_fences_early_and_active_imports() {
     assert_eq!(active.cancel_router("other", &payload).unwrap(), None);
     assert_eq!(active.entries[&offer.request].phase, Phase::Active);
     assert_eq!(
-        active.cancel_router("router", &payload).unwrap(),
+        active.cancel_router(ROUTER, &payload).unwrap(),
         Some(ticket)
     );
     assert_eq!(active.entries[&offer.request].phase, Phase::Cancelled);
-    assert_eq!(active.cancel_router("router", &payload).unwrap(), None);
+    assert_eq!(active.cancel_router(ROUTER, &payload).unwrap(), None);
 }
 
 #[test]
@@ -641,20 +641,20 @@ fn early_cancellation_saturation_preserves_deadlines_and_active_ownership() {
     let now = Instant::now();
     let mut a = offer(1);
     a.request.router_epoch = u64::from_le_bytes(payload(1)[..8].try_into().unwrap()).into();
-    a.request.tenant = *blake3::hash(b"router").as_bytes();
+    a.request.tenant = *blake3::hash(ROUTER.as_bytes()).as_bytes();
     leases.reserve("p", a.clone(), 1000, now).unwrap();
     for phase in [Phase::Imported, Phase::Active] {
         leases.advance("p", &a, phase, now).unwrap();
     }
-    leases.cancel_router("router", &payload(2)).unwrap();
+    leases.cancel_router(ROUTER, &payload(2)).unwrap();
     let fences = leases.cancelled.clone();
-    assert!(leases.cancel_router("router", &payload(3)).is_err());
-    assert_eq!(leases.cancel_router("router", &payload(2)).unwrap(), None);
+    assert!(leases.cancel_router(ROUTER, &payload(3)).is_err());
+    assert_eq!(leases.cancel_router(ROUTER, &payload(2)).unwrap(), None);
     assert_eq!(leases.cancelled, fences);
     assert_eq!(leases.entries[&a.request].phase, Phase::Active);
     let ticket = leases.entries[&a.request].ticket;
     assert_eq!(
-        leases.cancel_router("router", &payload(1)).unwrap(),
+        leases.cancel_router(ROUTER, &payload(1)).unwrap(),
         Some(ticket)
     );
     leases.expire(*fences.values().next().unwrap());
@@ -1035,7 +1035,7 @@ fn waiting_for_a_row_is_bounded() {
     ));
     let mut cancel = 10u64.to_le_bytes().to_vec();
     cancel.extend_from_slice(&1u64.to_le_bytes());
-    assert!(leases.cancel_router("router", &cancel).unwrap().is_none());
+    assert!(leases.cancel_router(ROUTER, &cancel).unwrap().is_none());
     let now = Instant::now();
     assert_eq!(leases.take_refused(), [("p1".to_owned(), 1)]);
     assert_eq!(leases.waiting.len(), MAX_WAITING - 1);

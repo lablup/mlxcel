@@ -34,6 +34,9 @@ pub(super) fn bytes(bytes: u64) -> Received {
     }
 }
 
+/// The listener of the router. A handoff is refused unless it names an address.
+pub(super) const ROUTER: &str = "127.0.0.1:9870";
+
 /// What one frame carries in these tests, and the payload that needs three.
 const FRAME: usize = 8;
 const TOTAL: usize = 24;
@@ -48,7 +51,7 @@ fn metadata(request_id: u64) -> DecodeMetaFrame {
         request_id,
         max_tokens: 4,
         sampling: sampling_to_serializable(&SamplingConfig::greedy()),
-        reply_to: "router".into(),
+        reply_to: ROUTER.into(),
     }
 }
 
@@ -86,7 +89,7 @@ fn grant(leases: &mut Reservations, id: u64, now: Instant) -> anyhow::Result<Gra
         request: Request {
             router_epoch: 10,
             id,
-            tenant: *blake3::hash(b"router").as_bytes(),
+            tenant: *blake3::hash(ROUTER.as_bytes()).as_bytes(),
         },
         attempt: 1,
         receiver_epoch: 2,
@@ -261,7 +264,7 @@ fn an_interrupted_transfer_frees_its_parts() {
             let mut key = g.ticket.request;
             key.router_epoch = u64::from_le_bytes(payload[..8].try_into().unwrap()).into();
             r.entries.insert(key, e);
-            assert_eq!(r.cancel_router("router", &payload).unwrap(), Some(g.ticket));
+            assert_eq!(r.cancel_router(ROUTER, &payload).unwrap(), Some(g.ticket));
         }),
         ("drain", |r, _, _| {
             assert_eq!(r.cancel_reserved(), [("p".to_owned(), 1)]);
@@ -646,7 +649,7 @@ async fn send(
         request: Request {
             router_epoch: 10,
             id: 1,
-            tenant: *blake3::hash(b"router").as_bytes(),
+            tenant: *blake3::hash(ROUTER.as_bytes()).as_bytes(),
         },
         layout: [3; 32],
         prompt: 5,

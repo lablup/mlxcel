@@ -39,6 +39,8 @@ use crate::server::batch::scheduler::{
     chunked_cycle_llama_scheduler_for_tests, cycle_llama_scheduler_for_tests,
 };
 
+/// The listener of the router. A handoff is refused unless it names an address.
+pub(super) const ROUTER: &str = "127.0.0.1:9870";
 /// A budget no test decodes to the end: the model never emits a stop token.
 pub(super) const ENDLESS: u64 = 1_000_000;
 /// Longer than any test runs, so a loop that waits for it fails the watchdog.
@@ -58,7 +60,7 @@ pub(super) fn metadata(request_id: u64, max_tokens: u64) -> DecodeMetaFrame {
         request_id,
         max_tokens,
         sampling: sampling_to_serializable(&SamplingConfig::greedy()),
-        reply_to: "router".to_owned(),
+        reply_to: ROUTER.to_owned(),
     }
 }
 
@@ -121,7 +123,7 @@ pub(super) fn prefill_request(request_id: u64, prompt_tokens: Vec<i32>) -> Trans
         prompt_tokens,
         sampling: sampling_to_serializable(&SamplingConfig::greedy()),
         max_tokens: 8,
-        reply_to: "router".to_owned(),
+        reply_to: ROUTER.to_owned(),
         decode_target: None,
     }
     .encode()
@@ -169,7 +171,7 @@ fn a_stopping_decode_node_finishes_its_streams_and_refuses_new_ones() {
     let (kv, _) = prefilled(&mut scheduler);
     run(async {
         let net = MockRouter::new();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         let prefill = endpoint(&net, "prefill").await;
         let half = endpoint(&net, "half").await;
         let decode = node(&net, ServingMode::DecodeOnly, "decode").await;
@@ -221,7 +223,7 @@ fn a_stopping_decode_node_ends_an_unfinished_stream_at_the_bound() {
     for drain in [Duration::from_millis(300), Duration::ZERO] {
         run(async {
             let net = MockRouter::new();
-            let router = endpoint(&net, "router").await;
+            let router = endpoint(&net, ROUTER).await;
             let prefill = endpoint(&net, "prefill").await;
             let decode = node(&net, ServingMode::DecodeOnly, "decode").await;
             let shutdown = RoleShutdown {
@@ -263,7 +265,7 @@ fn a_stopping_native_decode_node_rejects_grants_and_still_hears_cancellations() 
     let (kv, feedback) = prefilled(&mut scheduler);
     run(async {
         let net = MockRouter::new();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         let prefill = endpoint(&net, "prefill").await;
         let waiting = endpoint(&net, "waiting").await;
         let layout = [7; 32];
@@ -281,7 +283,7 @@ fn a_stopping_native_decode_node_rejects_grants_and_still_hears_cancellations() 
         let request = |id| native_handoff::Request {
             router_epoch: 9,
             id,
-            tenant: *blake3::hash(b"router").as_bytes(),
+            tenant: *blake3::hash(ROUTER.as_bytes()).as_bytes(),
         };
 
         let peers = async {
@@ -374,7 +376,7 @@ fn a_stopping_prefill_node_completes_its_handoff_and_refuses_the_queue() {
     let mut scheduler = cycle_llama_scheduler_for_tests();
     run(async {
         let net = MockRouter::new();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         // One slot: the metadata fills it, so the KV send blocks until this
         // test reads the metadata.
         let decode = MockTransport::new(
@@ -426,7 +428,7 @@ fn a_stopping_prefill_node_bounds_the_prompt_it_is_computing() {
         let before = chunks();
         run(async {
             let net = MockRouter::new();
-            let router = endpoint(&net, "router").await;
+            let router = endpoint(&net, ROUTER).await;
             let decode = endpoint(&net, "decode").await;
             let prefill = node(&net, ServingMode::PrefillOnly, "prefill").await;
             let shutdown = RoleShutdown {
@@ -577,7 +579,7 @@ fn a_stopping_networked_decode_node_answers_only_the_sender() {
     let (kv, feedback) = prefilled(&mut scheduler);
     run(async {
         let net = MockRouter::new();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         let peer = endpoint(&net, "peer").await;
         let forged = |request_id| metadata(request_id, 8).encode().unwrap();
         let probe = |attempt| Control::Probe(attempt).encode().unwrap();
@@ -613,7 +615,7 @@ fn a_stopping_networked_decode_node_answers_only_the_sender() {
                 request: native_handoff::Request {
                     router_epoch: 9,
                     id: 1,
-                    tenant: *blake3::hash(b"router").as_bytes(),
+                    tenant: *blake3::hash(ROUTER.as_bytes()).as_bytes(),
                 },
                 layout,
                 prompt: 4,
@@ -654,7 +656,7 @@ fn a_prefill_node_answers_only_the_sender() {
     let mut scheduler = cycle_llama_scheduler_for_tests();
     run(async {
         let net = MockRouter::new();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         let peer = endpoint(&net, "peer").await;
         let _decode = endpoint(&net, "decode").await;
         let prefill = node(&net, ServingMode::PrefillOnly, "prefill").await;

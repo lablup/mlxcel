@@ -937,14 +937,17 @@ Plan for these when prompts are long:
   Two limits of 3 seconds apply. An answer to a prefill node is dropped 3 seconds
   after it was queued, wherever it is in the queue: a grant or an unanswered part
   then ends its handoff, and an import whose acknowledgement was not delivered is
-  undone. Until then such a handoff keeps its slot, and the next import waits. A
-  peer to which nothing was delivered for 3 seconds loses its whole queue, however
-  many sends failed in between, and the streams of that router are cancelled. The
-  decode node then tries for up to 3 seconds more to tell the router that they
-  ended. A router that takes a frame every second or so keeps its streams, and
-  their tokens share fewer, larger frames.
+  undone. If the send of that acknowledgement had begun, the prefill node may have
+  it, so the decode node tells the router that the request failed. Until then such
+  a handoff keeps its slot, and the next import waits. A peer to which nothing was
+  delivered for 3 seconds loses its whole queue, however many sends failed in
+  between, and the streams of that router are cancelled. The decode node then
+  tries for up to 3 seconds more to tell the router that they ended. A router that takes a frame every second or so keeps its streams, and
+  their tokens share fewer, larger frames. A handoff must name its router by IP
+  address and port, which every router does; one with a host name is refused.
 - **Stop with a slow router**: the drain also waits for the last frames of streams
-  that have ended.
+  that have ended. Frames still unsent when the drain ends get up to 5 seconds
+  more, and a router that loses tokens then is told that the request ended.
 - **Memory for unsent answers**: a decode node queues at most 4 MiB per peer, and
   64 MiB and 256 peers in total. A frame past the limit of its peer counts as not
   delivered. Past a total, the peer whose current send has been running longest
