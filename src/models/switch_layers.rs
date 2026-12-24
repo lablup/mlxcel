@@ -752,6 +752,18 @@ pub struct QuantizedSwitchLinearRef<'a> {
 }
 
 impl SwitchLinear {
+    /// The bit width of a quantized stack, `None` for a dense one.
+    ///
+    /// Used by: Qwen3Next's block-float expert stacks
+    /// (`qwen3_next::SwitchLinear::quantized_bits`, read by Qwen4-Exp for
+    /// issue #4336).
+    pub fn quantized_bits(&self) -> Option<i32> {
+        match self {
+            Self::Quantized { bits, .. } => Some(*bits),
+            Self::Regular { .. } => None,
+        }
+    }
+
     /// Check the stack's input width against the config's `in_features`
     /// (issue #3457), as `UnifiedLinear::check_input_width` does for a
     /// dense projection: a mismatch would abort inside `gather_qmm` /

@@ -700,7 +700,31 @@ pub(crate) struct QsaAttention {
     sparse_prefill_fused: bool,
 }
 
+/// Test-only view of the attention projections, for the cost split of
+/// issue #4336 (`qwen4_exp_verify_profile_tests`).
+#[cfg(test)]
 impl QsaAttention {
+    /// The query, key, value and output projections and the indexer's.
+    pub(crate) fn profile_linears(&self) -> [&UnifiedLinear; 5] {
+        [
+            &self.q_proj,
+            &self.k_proj,
+            &self.v_proj,
+            &self.o_proj,
+            &self.indexer.index_qk_proj,
+        ]
+    }
+}
+
+impl QsaAttention {
+    /// The query projection, whose storage tells a dense checkpoint layout
+    /// from a quantized one.
+    ///
+    /// Used by: `DecoderLayer::mixer_projection_is_dense` (issue #4336).
+    pub(crate) fn query_projection(&self) -> &UnifiedLinear {
+        &self.q_proj
+    }
+
     pub(crate) fn from_weights(
         weights: &WeightMap,
         config: &ResolvedQwen4ExpConfig,

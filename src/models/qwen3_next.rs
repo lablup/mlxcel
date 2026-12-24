@@ -1346,6 +1346,21 @@ impl MLP {
         mlxcel_core::multiply(&gate, &up)
     }
 
+    /// [`Self::forward`] with each of the three projections formed by
+    /// `project(linear, input)` instead of `linear.forward(input)`.
+    ///
+    /// Used by: the Qwen4-Exp MoE shared expert of a speculative verify block
+    /// (`qwen4_exp_moe.rs`, issue #4336).
+    pub(crate) fn forward_with(
+        &self,
+        x: &MlxArray,
+        project: impl Fn(&UnifiedLinear, &MlxArray) -> UniquePtr<MlxArray>,
+    ) -> UniquePtr<MlxArray> {
+        let gate = silu(&project(&self.gate_proj, x));
+        let up = project(&self.up_proj, x);
+        project(&self.down_proj, &mlxcel_core::multiply(&gate, &up))
+    }
+
     pub(crate) fn from_weights(
         weights: &WeightMap,
         config: &Qwen3NextConfig,
@@ -1397,6 +1412,18 @@ pub(crate) enum SwitchLinear {
 }
 
 impl SwitchLinear {
+    /// The bit width of a quantized stack (affine or block-float), `None`
+    /// for a dense one.
+    ///
+    /// Used by: [`SwitchGLU::widest_quantized_bits`].
+    pub(crate) fn quantized_bits(&self) -> Option<i32> {
+        match self {
+            Self::Quantized { bits, .. } => Some(*bits),
+            Self::BlockFloat(stack) => stack.quantized_bits(),
+            Self::Regular { .. } => None,
+        }
+    }
+
     pub(crate) fn forward(
         &self,
         x: &MlxArray,
@@ -1524,6 +1551,18 @@ pub(crate) struct SwitchGLU {
 impl SwitchGLU {
     pub(crate) fn forward(&self, x: &MlxArray, indices: &MlxArray) -> UniquePtr<MlxArray> {
         self.forward_with_sort(x, indices, true)
+    }
+
+    /// The widest bit width among the quantized stacks, `None` when all
+    /// three are dense. A stack too narrow to pack can stay dense next to
+    /// quantized ones.
+    ///
+    /// Used by: Qwen4-Exp (`Qwen4ExpMoeBlock::routed_expert_bits`, issue #4336).
+    pub(crate) fn widest_quantized_bits(&self) -> Option<i32> {
+        [&self.gate_proj, &self.up_proj, &self.down_proj]
+            .into_iter()
+            .filter_map(SwitchLinear::quantized_bits)
+            .max()
     }
 
     /// [`Self::forward`] with the expert-sorted gather under the caller's

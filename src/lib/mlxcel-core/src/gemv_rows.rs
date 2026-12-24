@@ -96,30 +96,54 @@ pub fn product(x: &MlxArray, w: &MlxArray) -> Option<UniquePtr<MlxArray>> {
 /// it applies: a plain dense layer without an active LoRA term. Its bias, if
 /// any, is added as the layer's own forward adds it. Anything else, a
 /// quantized layer included, is the layer's own forward.
+///
+/// Used by: `mtp_block_verify::block_projection` (Mellum, Nemotron-H).
 pub fn linear(layer: &UnifiedLinear, x: &MlxArray) -> UniquePtr<MlxArray> {
-    if let UnifiedLinear::Regular(dense) = layer
-        && !dense.has_active_lora()
-        && let Some(y) = product(x, &dense.weight)
-    {
-        return match &dense.bias {
-            Some(bias) => ffi::add(&y, bias),
-            None => y,
-        };
+    try_linear(layer, x).unwrap_or_else(|| layer.forward(x))
+}
+
+/// [`linear`] where [`product`] applies, `None` where the layer would take
+/// its own forward, so a caller can pick a fallback that keeps the decode
+/// step's bytes (one row at a time) instead of a block `matmul`.
+///
+/// Used by: [`linear`], the Qwen4-Exp verify block's dense projections
+/// (`qwen4_exp_linear.rs`, issue #4336).
+pub fn try_linear(layer: &UnifiedLinear, x: &MlxArray) -> Option<UniquePtr<MlxArray>> {
+    let UnifiedLinear::Regular(dense) = layer else {
+        return None;
+    };
+    if dense.has_active_lora() {
+        return None;
     }
-    layer.forward(x)
+    let y = product(x, &dense.weight)?;
+    Some(match &dense.bias {
+        Some(bias) => ffi::add(&y, bias),
+        None => y,
+    })
 }
 
 /// `embedding.as_linear(x)` (a tied LM head) with a dense table's product
 /// through [`product`] when it applies: a plain dense table without an
 /// active LoRA term. Anything else is the table's own `as_linear`.
+///
+/// Used by: `mtp_block_verify::block_tied_head` (Mellum, Nemotron-H).
 pub fn tied_head(embedding: &UnifiedEmbedding, x: &MlxArray) -> UniquePtr<MlxArray> {
-    if let UnifiedEmbedding::Regular(table) = embedding
-        && !embedding.has_active_runtime_lora()
-        && let Some(y) = product(x, &table.weight)
-    {
-        return y;
+    try_tied_head(embedding, x).unwrap_or_else(|| embedding.as_linear(x))
+}
+
+/// [`tied_head`] where [`product`] applies, `None` where the table would
+/// take its own `as_linear`, as [`try_linear`] is to [`linear`].
+///
+/// Used by: [`tied_head`], the Qwen4-Exp verify block's dense tied LM head
+/// (`Qwen4ExpModel::logits_decode_equivalent`, issue #4336).
+pub fn try_tied_head(embedding: &UnifiedEmbedding, x: &MlxArray) -> Option<UniquePtr<MlxArray>> {
+    let UnifiedEmbedding::Regular(table) = embedding else {
+        return None;
+    };
+    if embedding.has_active_runtime_lora() {
+        return None;
     }
-    embedding.as_linear(x)
+    product(x, &table.weight)
 }
 
 #[cfg(test)]
