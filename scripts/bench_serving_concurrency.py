@@ -9,9 +9,9 @@ span of the level). This is the serving-side companion to the offline
 ``bench_decode.sh`` / ``bench_longprompt.sh`` prefill benchmarks (epic #623
 #624).
 
-Only the Python standard library is used: each request runs on a worker thread
-via ``asyncio``'s default executor and speaks HTTP/1.1 through ``http.client``,
-so no third-party HTTP client is required.
+The benchmark uses the Python standard library. A thread pool sized to the
+concurrency level runs one blocking HTTP/1.1 request per worker through
+``http.client``.
 
 Examples:
     # Sweep the default concurrency ladder (1, 2, 4, 8):
@@ -42,9 +42,13 @@ import argparse
 import asyncio
 import http.client
 import json
+import socket
 import statistics
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from typing import Iterator
 
 from bench_serving_metrics import (
     BATCH_METRICS,
@@ -63,6 +67,31 @@ _BASE_SENTENCE = (
 # Rough tokens-per-word factor for English BPE tokenizers; only used to size the
 # synthetic prompt, never for reporting.
 _TOKENS_PER_WORD = 1.3
+
+
+class _LevelSockets:
+    """Interrupt this level's blocking reads when its coroutine stops early."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sockets: list[socket.socket] | None = []
+
+    def register(self, sock: socket.socket) -> bool:
+        with self._lock:
+            if self._sockets is None:
+                return False
+            self._sockets.append(sock)
+            return True
+
+    def interrupt(self) -> None:
+        with self._lock:
+            sockets, self._sockets = self._sockets, None
+        for sock in sockets or ():
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                # A worker may already have finished and closed its socket.
+                pass
 
 
 @dataclass
@@ -147,6 +176,22 @@ def resolve_model(host: str, port: int, override: str | None) -> str:
     return "default"
 
 
+def _stream_data(response: http.client.HTTPResponse) -> Iterator[bytes]:
+    """Yield complete SSE events, joining multiple data fields in each."""
+    parts: list[bytes] = []
+    for raw in response:
+        line = raw.rstrip(b"\r\n")
+        if not line:
+            if parts:
+                yield b"\n".join(parts)
+                parts.clear()
+        elif line.startswith(b"data:"):
+            parts.append(line[5:].removeprefix(b" "))
+        elif line == b"data":
+            parts.append(b"")
+    # EOF before the blank line leaves the last event incomplete.
+
+
 def stream_request(
     host: str,
     port: int,
@@ -157,12 +202,15 @@ def stream_request(
     system_prompt: str = "",
     temperature: float = 0.0,
     seed: int | None = None,
+    sockets: _LevelSockets | None = None,
 ) -> RequestResult:
     """Issue one streaming chat completion and time it (blocking).
 
     Runs on a worker thread. Counts completion tokens from the final ``usage``
     chunk when the server emits one, otherwise from the number of non-empty
-    content deltas as a proxy.
+    content deltas as a proxy. The chat server sends a finish reason followed
+    by an optional usage frame and [DONE]. Only complete replies contribute
+    to the benchmark.
 
     ``system_prompt``, when non-empty, is byte-identical across every request of
     the level. That is what makes the prompt cache hand the same refcounted KV
@@ -189,63 +237,94 @@ def stream_request(
     ttft: float | None = None
     delta_tokens = 0
     usage_tokens: int | None = None
+    finished = False
+    conn = None
     try:
         conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        if sockets is not None:
+            # Register before sending. A cancelled level must not send a
+            # late request, and getresponse() may detach a closing socket.
+            conn.connect()
+            if not sockets.register(conn.sock):
+                conn.close()
+                return RequestResult(ok=False, error="concurrency level cancelled")
         conn.request("POST", "/v1/chat/completions", body=payload, headers=headers)
         resp = conn.getresponse()
         if resp.status != 200:
             body = resp.read().decode("utf-8", "replace")[:200]
-            conn.close()
             return RequestResult(ok=False, error=f"HTTP {resp.status}: {body}")
 
-        buf = b""
-        while True:
-            chunk = resp.read(1)
-            if not chunk:
-                break
-            buf += chunk
-            if not buf.endswith(b"\n"):
-                continue
-            line = buf.strip()
-            buf = b""
-            if not line.startswith(b"data:"):
-                continue
-            data = line[len(b"data:") :].strip()
-            if data == b"[DONE]":
+        for data in _stream_data(resp):
+            if data.strip() == b"[DONE]":
+                if not finished:
+                    return RequestResult(ok=False, error="chat stream missing finish_reason")
                 break
             try:
                 event = json.loads(data)
             except ValueError:
-                continue
+                return RequestResult(ok=False, error="invalid JSON in chat stream")
+            if not isinstance(event, dict):
+                return RequestResult(ok=False, error="invalid chat stream event")
+            # Once streaming starts, generation errors arrive inside HTTP 200.
+            # Discard partial output so it cannot inflate successful throughput.
+            error = event.get("error")
+            if error is not None:
+                message = error.get("message", error) if isinstance(error, dict) else error
+                return RequestResult(ok=False, error=f"chat stream error: {message}"[:200])
             usage = event.get("usage")
-            if isinstance(usage, dict) and usage.get("completion_tokens") is not None:
-                try:
-                    usage_tokens = int(usage["completion_tokens"])
-                except (TypeError, ValueError):
-                    # A malformed usage block must not end the sweep. Neither
-                    # TypeError nor ValueError is in the except tuple below, so
-                    # this would propagate out of the executor, through the
-                    # gather in run_level, and abort every remaining
-                    # concurrency level of the pass, discarding a measurement
-                    # that had already run for minutes. delta_tokens is the
-                    # fallback count.
-                    pass
-            for choice in event.get("choices", []) or []:
-                delta = choice.get("delta") or {}
+            if isinstance(usage, dict):
+                # Preserve numeric strings. The server count is a usize.
+                # Invalid counts fall back to deltas, including values that
+                # would overflow when computing a floating-point rate.
+                count = usage.get("completion_tokens")
+                if isinstance(count, str):
+                    try:
+                        count = int(count)
+                    except ValueError:
+                        count = None
+                if type(count) is int and 0 <= count < 1 << 64:
+                    usage_tokens = count
+            choices = event.get("choices", [])
+            if not isinstance(choices, list):
+                return RequestResult(ok=False, error="invalid chat stream choices")
+            for choice in choices:
+                if not isinstance(choice, dict):
+                    return RequestResult(ok=False, error="invalid chat stream choice")
+                reason = choice.get("finish_reason")
+                if reason == "error":
+                    return RequestResult(ok=False, error="chat stream finished with an error")
+                if reason is not None:
+                    if not isinstance(reason, str) or not reason.strip():
+                        return RequestResult(ok=False, error="invalid chat finish_reason")
+                    finished = True
+                delta = choice.get("delta")
+                if delta is None:
+                    continue
+                if not isinstance(delta, dict):
+                    return RequestResult(ok=False, error="invalid chat stream delta")
                 # Reasoning models stream their thinking channel as
                 # `reasoning_content` deltas; counting only `content` would
                 # report no TTFT and no decode rate at all for a request
                 # that spends its whole budget thinking (issue #1261 hit
                 # exactly this on Qwen 3.8). Both channels are decoded
                 # tokens, so both count.
-                content = delta.get("content") or delta.get("reasoning_content")
-                if content:
+                content = delta.get("content")
+                reasoning = delta.get("reasoning_content")
+                if (content is not None and not isinstance(content, str)) or (
+                    reasoning is not None and not isinstance(reasoning, str)
+                ):
+                    return RequestResult(ok=False, error="invalid text in chat stream")
+                if content or reasoning:
                     if ttft is None:
                         ttft = time.perf_counter() - start
                     delta_tokens += 1
-        conn.close()
+        else:
+            return RequestResult(ok=False, error="chat stream ended before [DONE]")
     except (OSError, http.client.HTTPException) as exc:
         return RequestResult(ok=False, error=str(exc))
+    finally:
+        if conn is not None:
+            conn.close()
 
     end = time.perf_counter()
     completion_tokens = usage_tokens if usage_tokens is not None else delta_tokens
@@ -286,25 +365,39 @@ async def run_level(
     prompt cache serve the whole prompt and measure nothing.
     """
     loop = asyncio.get_running_loop()
-    tasks = [
-        loop.run_in_executor(
-            None,
-            stream_request,
-            host,
-            port,
-            model,
-            f"{prompt} Question {i}: what is item {i} in the list above?"
-            if system_prompt
-            else prompt,
-            max_tokens,
-            timeout,
-            system_prompt,
-            temperature,
-            None if seed is None else seed + i,
-        )
-        for i in range(concurrency)
-    ]
-    results: list[RequestResult] = await asyncio.gather(*tasks)
+    # The default executor can queue part of a level on the client, making
+    # the reported concurrency higher than the load the server actually sees.
+    sockets = _LevelSockets()
+    pool = ThreadPoolExecutor(max_workers=concurrency)
+    try:
+        tasks = [
+            loop.run_in_executor(
+                pool,
+                stream_request,
+                host,
+                port,
+                model,
+                f"{prompt} Question {i}: what is item {i} in the list above?"
+                if system_prompt
+                else prompt,
+                max_tokens,
+                timeout,
+                system_prompt,
+                temperature,
+                None if seed is None else seed + i,
+                sockets,
+            )
+            for i in range(concurrency)
+        ]
+        results: list[RequestResult] = await asyncio.gather(*tasks)
+    except BaseException:
+        # A context manager would synchronously join outstanding workers on
+        # the event loop, even on cancellation or the first request exception.
+        pool.shutdown(wait=False, cancel_futures=True)
+        sockets.interrupt()
+        raise
+    else:
+        pool.shutdown()
 
     ok = [r for r in results if r.ok]
     fail = [r for r in results if not r.ok]
@@ -468,7 +561,7 @@ async def _amain(args: argparse.Namespace) -> int:
         summaries.append(summary)
 
     print_table(summaries)
-    # Non-zero exit if every request at some level failed (server likely down).
+    # Exit nonzero only when every request across the sweep failed.
     any_ok = any(s.ok_count > 0 for s in summaries)
     return 0 if any_ok else 1
 

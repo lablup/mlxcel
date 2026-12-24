@@ -4,10 +4,12 @@
 // Changes:
 // (1) MLXCEL_QMM_TILE_{M,N,K} env overrides (the #637 spike's escape hatch,
 //     also written by `mlxcel tune`) applied to the launched tile only
-//     (apply_tile_override), under a module name of their own. The CTA tile_m
-//     cap itself is upstream's (`large_tiles ? 128 : 64`): #637's 128 cap on
-//     sm_120/121 was dropped at this pin, because after ml-explore/mlx#4851 it
-//     no longer sped up 2048- or 8192-token prefill on GB10 (lablup/mlxcel#3517);
+//     (apply_tile_override), under a module name of their own. An N or K tile
+//     that does not divide its dimension is ignored (lablup/mlxcel#4373). The
+//     CTA tile_m cap itself is upstream's (`large_tiles ? 128 : 64`): #637's
+//     128 cap on sm_120/121 was dropped at this pin, because after
+//     ml-explore/mlx#4851 it no longer sped up 2048- or 8192-token prefill on
+//     GB10 (lablup/mlxcel#3517);
 // (2) a revision in the JIT module names, "qmm_sm80_r3" and
 //     "gather_qmm_rhs_sm80_r2", because the PTX cache is keyed by module name
 //     only, not by a source hash. Raise it with every change of
@@ -24,7 +26,9 @@
 
 #include "cuda_jit_sources.h"
 
+#include <cstdio>
 #include <cstdlib>
+#include <mutex>
 
 namespace mlx::core {
 
@@ -59,11 +63,34 @@ inline int qmm_tile_env(const char* name) {
   return 0;
 }
 
-inline QmmTileOverride qmm_tile_override() {
+// [mlxcel #4373] The kernel checks its row index only. A K tile that does not
+// divide K reads past each row, and an N tile that does not divide N also
+// writes past each output row. Such an override counts as unset.
+inline int
+qmm_dividing_tile_env(const char* name, int dim, std::once_flag& warned) {
+  int tile = qmm_tile_env(name);
+  if (tile > 0 && dim % tile != 0) {
+    std::call_once(warned, [&] {
+      std::fprintf(
+          stderr,
+          "[mlxcel] %s=%d ignored: it does not divide the dimension %d. The "
+          "stock tile is used here and for every other such product.\n",
+          name,
+          tile,
+          dim);
+    });
+    return 0;
+  }
+  return tile;
+}
+
+inline QmmTileOverride qmm_tile_override(int n, int k) {
+  static std::once_flag warned_n;
+  static std::once_flag warned_k;
   return {
       qmm_tile_env("MLXCEL_QMM_TILE_M"),
-      qmm_tile_env("MLXCEL_QMM_TILE_N"),
-      qmm_tile_env("MLXCEL_QMM_TILE_K")};
+      qmm_dividing_tile_env("MLXCEL_QMM_TILE_N", n, warned_n),
+      qmm_dividing_tile_env("MLXCEL_QMM_TILE_K", k, warned_k)};
 }
 
 template <typename CtaTiler>
@@ -121,7 +148,7 @@ void qmm_sm80(
     QuantizationMode mode,
     cu::CommandEncoder& encoder) {
   auto [m, n, k, l, broadcast_b] = make_problem_shape(x, w, out);
-  auto tile_override = qmm_tile_override();
+  auto tile_override = qmm_tile_override(n, k);
   bool large_tiles = !lhs_indices && !rhs_indices &&
       use_128_row_tiles(m, n, k, l, encoder.device());
   auto cta_tiler = apply_tile_override(
@@ -271,7 +298,7 @@ void gather_qmm_rhs_sm80(
   int n = out.shape(-1);
   int k = x.shape(-1);
   int group_count = get_quantized_batch_count(w);
-  auto tile_override = qmm_tile_override();
+  auto tile_override = qmm_tile_override(n, k);
   auto cta_tiler = apply_tile_override(
       make_cta_tiler(m, group_size, 64), tile_override);
   std::string tile_tag = tile_override.any()

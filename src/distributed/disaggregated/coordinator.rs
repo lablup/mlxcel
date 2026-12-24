@@ -34,6 +34,7 @@ use mlxcel_core::generate::SamplingConfig;
 use tokio_util::sync::CancellationToken;
 
 use super::handoff_impl::{recv_handoff_payload, send_handoff_payload};
+use super::handoff_parts::discard;
 use super::native_handoff::{self, Arrival, Control, Phase, Progress, Reservations, Ticket};
 use super::serving::ServingMode;
 use super::serving_protocol::{
@@ -948,9 +949,11 @@ impl ServingCoordinator {
             }
         } else if let TransportMessage::TensorData { ref tensor_id, .. } = frame {
             let Ok((ticket, metadata)) = leases.metadata(&peer, tensor_id) else {
+                discard(frame);
                 return;
             };
             if leases.uses_nixl(ticket) != from_nixl {
+                discard(frame);
                 let _ = leases.transition(
                     &peer,
                     ticket,
@@ -962,6 +965,7 @@ impl ServingCoordinator {
             }
             // A repeat. The running import answers, or has already.
             if leases.is_importing(ticket) || imports.is_acknowledging(ticket) {
+                discard(frame);
                 return;
             }
             let payload = if leases.takes_parts(ticket) {

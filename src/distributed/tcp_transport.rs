@@ -579,10 +579,9 @@ async fn accept_loop(
                 tracing::info!("TCP accept loop shutting down");
                 break;
             }
-            accept_result = listener.accept() => {
+            accept_result = accept(&listener) => {
                 match accept_result {
                     Ok((mut stream, peer_addr)) => {
-                        enable_keepalive(&stream);
                         // Without auth, acquire the connection permit at
                         // accept. With auth, reserve a pending-handshake slot
                         // instead; the permit is taken after authentication.
@@ -719,14 +718,25 @@ async fn accept_loop(
     }
 }
 
+/// Accept a connection and let the kernel watch it: see [`enable_keepalive`].
+async fn accept(
+    listener: &TcpListener,
+) -> std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
+    let (stream, address) = listener.accept().await?;
+    enable_keepalive(&stream);
+    Ok((stream, address))
+}
+
 /// Let the kernel probe a connection that has been quiet for a minute, so that
-/// one whose host is gone ends and gives its place back.
-fn enable_keepalive(stream: &tokio::net::TcpStream) {
+/// one whose host is gone ends and gives its place back. Both ends do this. If
+/// only the accepting end gave up, for example while the link was down, the
+/// other would lose its next frame on a connection that it takes for open.
+pub(super) fn enable_keepalive(stream: &tokio::net::TcpStream) {
     let keepalive = socket2::TcpKeepalive::new()
         .with_time(std::time::Duration::from_secs(60))
         .with_interval(std::time::Duration::from_secs(15));
     if let Err(error) = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive) {
-        tracing::debug!("no TCP keepalive on an accepted connection: {error}");
+        tracing::debug!("no TCP keepalive on a connection: {error}");
     }
 }
 
@@ -827,14 +837,17 @@ async fn handle_connection(
                         }
                     }
                     Err(err) => {
-                        if err.downcast_ref::<FrameRejected>().is_some() {
+                        let stalled = err
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut);
+                        if stalled || err.downcast_ref::<FrameRejected>().is_some() {
                             if handshake_warn_allowed(HandshakeWarnClass::Diagnostic) {
                                 tracing::warn!(
-                                    "Closing connection from {peer}: {err}"
+                                    "Closing connection from {peer}: {err:#}"
                                 );
                             } else {
                                 tracing::debug!(
-                                    "Closing connection from {peer}: {err}"
+                                    "Closing connection from {peer}: {err:#}"
                                 );
                             }
                         } else if err.downcast_ref::<UnknownAuthenticatedKind>().is_some() {

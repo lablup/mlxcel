@@ -629,7 +629,15 @@ fn adapter_chain_with_perfect_drafts_matches_classic_chain() {
     let adapter = Qwen35MtpTargetAdapter::fallback(model);
     let sampler = greedy();
     let logprobs = LogprobsConfig::default();
-    let (bonus, _seed, _lp) = adapter.prefill_and_seed(PROMPT_TOKENS, &sampler, &[], &logprobs);
+    let (bonus, _seed, _lp) = adapter
+        .prefill_and_seed(
+            PROMPT_TOKENS,
+            &sampler,
+            &[],
+            &logprobs,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .expect("the prefill is not cancelled");
     assert_eq!(
         bonus, chain[0],
         "first bonus from the adapter prefill differs from the classic prefill argmax"
@@ -695,7 +703,15 @@ fn adapter_chain_with_rejected_drafts_matches_classic_chain() {
     let adapter = Qwen35MtpTargetAdapter::fallback(model);
     let sampler = greedy();
     let logprobs = LogprobsConfig::default();
-    let (bonus, _seed, _lp) = adapter.prefill_and_seed(PROMPT_TOKENS, &sampler, &[], &logprobs);
+    let (bonus, _seed, _lp) = adapter
+        .prefill_and_seed(
+            PROMPT_TOKENS,
+            &sampler,
+            &[],
+            &logprobs,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .expect("the prefill is not cancelled");
     assert_eq!(bonus, chain[0], "first bonus differs from classic prefill");
 
     let mut mismatches: Vec<(usize, i32, i32)> = Vec::new();
