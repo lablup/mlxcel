@@ -134,7 +134,7 @@ fn fused_moe_nvfp4_rejects_bad_inputs_before_device_checks() {
         return;
     }
     let (t, e, k, h, i) = (3, 8, 2, 256, 128);
-    let cases: Vec<(&str, ArgMutation)> = vec![
+    let cases: Vec<(&str, ArgMutation<'_>)> = vec![
         ("x f32", Box::new(|a| a.x = zeros(&[t, h], dtype::FLOAT32))),
         (
             "x 3-D",
@@ -390,7 +390,7 @@ fn fused_moe_nvfp4_drops_pairs_with_an_out_of_range_expert() {
 }
 
 /// Edits one field of a valid argument set to make it invalid.
-type ArgMutation = Box<dyn Fn(&mut MoeArgs)>;
+type ArgMutation<'a> = Box<dyn Fn(&mut MoeArgs) + 'a>;
 
 /// Maps (token, slot) to an expert id.
 type RouteFn = fn(i32, i32) -> i32;
