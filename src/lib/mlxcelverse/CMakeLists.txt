@@ -429,6 +429,41 @@ if(MLX_BUILD_CUDA)
     endif()
   endif()
 
+  # ------------------- Routed NVFP4 MoE (lablup/mlxcel#4390) ---------------
+  # The overlay copy above puts new files into the MLX source tree, but MLX's
+  # own CMake lists its CUDA sources by name, so a file with no upstream
+  # counterpart is copied and never compiled. Register the MoE files here by
+  # pattern, so the kernels (fused_moe_sm120.cu) and the op that chains them
+  # (fused_moe*.cpp, fused_moe*.cu) build without another edit to this file.
+  file(GLOB _mlxcel_fused_moe_sources CONFIGURE_DEPENDS
+       RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/overlays/cuda"
+       "${CMAKE_CURRENT_SOURCE_DIR}/overlays/cuda/mlx/backend/cuda/quantized/fused_moe*.cu"
+       "${CMAKE_CURRENT_SOURCE_DIR}/overlays/cuda/mlx/backend/cuda/quantized/fused_moe*.cpp")
+  foreach(_src ${_mlxcel_fused_moe_sources})
+    target_sources(mlx PRIVATE "${mlx_SOURCE_DIR}/${_src}")
+  endforeach()
+  message(STATUS "Routed NVFP4 MoE sources: ${_mlxcel_fused_moe_sources}")
+  # fused_moe_sm120.cu is modified from a CUTLASS example at one commit, and
+  # MLX fetches CUTLASS by tag, which can move: refuse a different commit.
+  FetchContent_GetProperties(cutlass)
+  if(GIT_FOUND AND cutlass_SOURCE_DIR AND EXISTS "${cutlass_SOURCE_DIR}/.git")
+    execute_process(
+      COMMAND "${GIT_EXECUTABLE}" -C "${cutlass_SOURCE_DIR}" rev-parse HEAD
+      OUTPUT_VARIABLE _mlxcel_cutlass_head
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      RESULT_VARIABLE _mlxcel_cutlass_rc)
+    set(_mlxcel_cutlass_pin "da5e086dab31d63815acafdac9a9c5893b1c69e2")
+    if(_mlxcel_cutlass_rc EQUAL 0
+       AND NOT _mlxcel_cutlass_head STREQUAL _mlxcel_cutlass_pin)
+      message(
+        FATAL_ERROR
+          "CUTLASS checkout is ${_mlxcel_cutlass_head}, expected "
+          "${_mlxcel_cutlass_pin} (v4.4.2): fused_moe_sm120.cu is modified "
+          "from that commit's example 79d. Re-check the copied kernel against "
+          "the new CUTLASS and update the pin here and in its header.")
+    endif()
+  endif()
+
   # ------------------- Hardware block-float converter ----------------------
   # MLX compiles its hardware NVFP4/MXFP4 converters, the
   # `cvt.rn.satfinite.e2m1x2.f32` family in

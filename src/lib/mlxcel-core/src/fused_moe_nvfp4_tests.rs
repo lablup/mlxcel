@@ -1,0 +1,390 @@
+// Copyright 2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The fused NVFP4 MoE experts op (`fused_moe_nvfp4`, CUDA overlay
+//! `quantized/fused_moe.cpp`). Contracts checked here:
+//!
+//! - It is reported available only on a compute capability 12.x device, and
+//!   everywhere else it returns an error instead of running, so a caller can
+//!   always fall back to the unfused path.
+//! - On any CUDA build it checks shapes, dtypes and sizes before anything
+//!   else and names the bad input.
+//! - Where it runs, it tracks the dequantized-weight f32 reference to FP4
+//!   activation noise (G1 skeleton: the bound tightens to the 2e-3 of the
+//!   design once the reference quantizes activations the way the kernels do),
+//!   gives the same bits twice (G2), gives a row the same bits alone and
+//!   inside a batch (G3), and drops a pair whose expert id is out of range.
+
+use super::*;
+
+/// A well-formed Gemma 4-shaped call: T token rows, E experts, K top-k,
+/// H hidden, I expert width. Values are zero; only shapes and dtypes matter
+/// to the paths these tests take.
+struct MoeArgs {
+    x: UniquePtr<MlxArray>,
+    ids: UniquePtr<MlxArray>,
+    weights: UniquePtr<MlxArray>,
+    w_gate: UniquePtr<MlxArray>,
+    s_gate: UniquePtr<MlxArray>,
+    w_up: UniquePtr<MlxArray>,
+    s_up: UniquePtr<MlxArray>,
+    w_down: UniquePtr<MlxArray>,
+    s_down: UniquePtr<MlxArray>,
+    gs_gate: UniquePtr<MlxArray>,
+    gs_up: UniquePtr<MlxArray>,
+    gs_down: UniquePtr<MlxArray>,
+    in13: UniquePtr<MlxArray>,
+    in2: UniquePtr<MlxArray>,
+}
+
+fn moe_args(t: i32, e: i32, k: i32, h: i32, i: i32) -> MoeArgs {
+    let ids: Vec<i32> = (0..t * k).map(|p| p % e).collect();
+    MoeArgs {
+        x: zeros(&[t, h], dtype::BFLOAT16),
+        ids: from_slice_i32(&ids, &[t, k]),
+        weights: zeros(&[t, k], dtype::BFLOAT16),
+        w_gate: zeros(&[e, i, h / 8], dtype::UINT32),
+        s_gate: zeros(&[e, i, h / 16], dtype::UINT8),
+        w_up: zeros(&[e, i, h / 8], dtype::UINT32),
+        s_up: zeros(&[e, i, h / 16], dtype::UINT8),
+        w_down: zeros(&[e, h, i / 8], dtype::UINT32),
+        s_down: zeros(&[e, h, i / 16], dtype::UINT8),
+        gs_gate: zeros(&[e], dtype::FLOAT32),
+        gs_up: zeros(&[e], dtype::FLOAT32),
+        gs_down: zeros(&[e], dtype::FLOAT32),
+        in13: from_slice_f32(&[1.0], &[1]),
+        in2: from_slice_f32(&[1.0], &[1]),
+    }
+}
+
+fn moe_call(a: &MoeArgs, activation: i32) -> Result<UniquePtr<MlxArray>, cxx::Exception> {
+    fused_moe_nvfp4(
+        &a.x, &a.ids, &a.weights, &a.w_gate, &a.s_gate, &a.w_up, &a.s_up, &a.w_down, &a.s_down,
+        &a.gs_gate, &a.gs_up, &a.gs_down, &a.in13, &a.in2, activation,
+    )
+}
+
+/// `call` with other token rows and the same weights.
+fn moe_call_rows(
+    a: &MoeArgs,
+    x: &MlxArray,
+    ids: &MlxArray,
+    weights: &MlxArray,
+) -> Result<UniquePtr<MlxArray>, cxx::Exception> {
+    fused_moe_nvfp4(
+        x, ids, weights, &a.w_gate, &a.s_gate, &a.w_up, &a.s_up, &a.w_down, &a.s_down, &a.gs_gate,
+        &a.gs_up, &a.gs_down, &a.in13, &a.in2, 0,
+    )
+}
+
+#[test]
+fn fused_moe_nvfp4_is_available_only_on_compute_capability_12() {
+    let major = crate::cuda_arch::cuda_compute_capability().map(|c| c.0);
+    if major != Some(12) {
+        assert!(
+            !fused_moe_nvfp4_available(),
+            "reported available on compute capability {major:?}"
+        );
+    }
+}
+
+#[test]
+fn fused_moe_nvfp4_errors_when_not_available() {
+    if fused_moe_nvfp4_available() {
+        eprintln!("skipping fused_moe_nvfp4_errors_when_not_available: the op is available here");
+        return;
+    }
+    let a = moe_args(2, 8, 2, 256, 128);
+    for activation in [0, 1] {
+        assert!(
+            moe_call(&a, activation).is_err(),
+            "activation {activation} did not error"
+        );
+    }
+}
+
+fn f32_scalar(v: f32) -> UniquePtr<MlxArray> {
+    from_slice_f32(&[v], &[1])
+}
+
+fn err_text(r: Result<UniquePtr<MlxArray>, cxx::Exception>) -> String {
+    match r {
+        Ok(_) => String::from("<no error>"),
+        Err(e) => e.what().to_string(),
+    }
+}
+
+#[test]
+fn fused_moe_nvfp4_rejects_bad_inputs_before_device_checks() {
+    if crate::cuda_arch::cuda_compute_capability().is_none() {
+        eprintln!(
+            "skipping fused_moe_nvfp4_rejects_bad_inputs_before_device_checks: needs a CUDA build"
+        );
+        return;
+    }
+    let (t, e, k, h, i) = (3, 8, 2, 256, 128);
+    let cases: Vec<(&str, Box<dyn Fn(&mut MoeArgs)>)> = vec![
+        ("x f32", Box::new(|a| a.x = zeros(&[t, h], dtype::FLOAT32))),
+        (
+            "x 3-D",
+            Box::new(|a| a.x = zeros(&[1, t, h], dtype::BFLOAT16)),
+        ),
+        (
+            "ids f32",
+            Box::new(|a| a.ids = zeros(&[t, k], dtype::FLOAT32)),
+        ),
+        (
+            "ids rows",
+            Box::new(|a| a.ids = zeros(&[t + 1, k], dtype::INT32)),
+        ),
+        (
+            "weights shape",
+            Box::new(|a| a.weights = zeros(&[t, k + 1], dtype::BFLOAT16)),
+        ),
+        (
+            "weights f16",
+            Box::new(|a| a.weights = zeros(&[t, k], dtype::FLOAT16)),
+        ),
+        (
+            "w_up width",
+            Box::new(|a| a.w_up = zeros(&[e, i + 16, h / 8], dtype::UINT32)),
+        ),
+        (
+            "w_down scales",
+            Box::new(|a| a.s_down = zeros(&[e, h, i / 8], dtype::UINT8)),
+        ),
+        (
+            "w_gate dtype",
+            Box::new(|a| a.w_gate = zeros(&[e, i, h / 8], dtype::INT32)),
+        ),
+        (
+            "gs_up length",
+            Box::new(|a| a.gs_up = zeros(&[e - 1], dtype::FLOAT32)),
+        ),
+        (
+            "in2 length",
+            Box::new(|a| a.in2 = zeros(&[2], dtype::FLOAT32)),
+        ),
+    ];
+    for (name, mutate) in cases {
+        let mut a = moe_args(t, e, k, h, i);
+        mutate(&mut a);
+        let msg = err_text(moe_call(&a, 0));
+        assert!(msg.contains("invalid input"), "{name}: {msg}");
+    }
+    let a = moe_args(t, e, k, h, i);
+    assert!(
+        err_text(moe_call(&a, 2)).contains("invalid input"),
+        "activation 2"
+    );
+    let a = moe_args(1, 1025, 1, 32, 16);
+    assert!(
+        err_text(moe_call(&a, 0)).contains("invalid input"),
+        "E = 1025"
+    );
+    let a = moe_args(t, e, k, h, 24);
+    assert!(
+        err_text(moe_call(&a, 0)).contains("invalid input"),
+        "I = 24"
+    );
+}
+
+/// Quantize [E, N, Kd] f32 weights to NVFP4 per expert; returns the packed
+/// weights, the block scales and the dequantized f32 weights.
+fn quant_experts(
+    w: &MlxArray,
+    e: i32,
+    n: i32,
+    kd: i32,
+) -> (
+    UniquePtr<MlxArray>,
+    UniquePtr<MlxArray>,
+    UniquePtr<MlxArray>,
+) {
+    let flat = reshape(w, &[e * n, kd]);
+    let q = quantize_weights_with_mode(&flat, 16, 4, "nvfp4");
+    let (wq, sq) = (quantized_weights_w(&q), quantized_weights_scales(&q));
+    let deq = unsafe { dequantize(&wq, &sq, std::ptr::null(), 16, 4, "nvfp4") };
+    (
+        reshape(&wq, &[e, n, kd / 8]),
+        reshape(&sq, &[e, n, kd / 16]),
+        reshape(&astype(&deq, dtype::FLOAT32), &[e, n, kd]),
+    )
+}
+
+struct Fixture {
+    args: MoeArgs,
+    want: Vec<f32>,
+    t: i32,
+    h: i32,
+}
+
+/// T tokens routed by `route(t, k)`, E = 8, K = 2, H = 256, I = 128, GeGLU,
+/// global scales 1, static input scales from the activations' amax.
+fn fixture(t: i32, route: impl Fn(i32, i32) -> i32) -> Fixture {
+    let (e, k, h, i) = (8, 2, 256, 128);
+    random_seed(4390);
+    let normal = |shape: &[i32]| unsafe { random_normal(shape, dtype::FLOAT32, std::ptr::null()) };
+    let small = |a: &MlxArray| multiply(a, &f32_scalar(0.05));
+    let (wg, sg, dg) = quant_experts(&small(&normal(&[e, i, h])), e, i, h);
+    let (wu, su, du) = quant_experts(&small(&normal(&[e, i, h])), e, i, h);
+    let (wd, sd, dd) = quant_experts(&small(&normal(&[e, h, i])), e, h, i);
+    let x = astype(&normal(&[t, h]), dtype::BFLOAT16);
+    let xf = astype(&x, dtype::FLOAT32);
+    // [E, T, I] = x [T, H] @ W[e]^T [H, I], all experts.
+    let per_expert = |w: &MlxArray| matmul(&xf, &transpose_axes(w, &[0, 2, 1]));
+    let hid = multiply(&gelu_approx(&per_expert(&dg)), &per_expert(&du));
+    let y = matmul(&hid, &transpose_axes(&dd, &[0, 2, 1])); // [E, T, H]
+    let enc = |a: &MlxArray| multiply(&max_all(&abs(a)), &f32_scalar(1.0 / (448.0 * 6.0)));
+    let (in13, in2) = (enc(&xf), enc(&hid));
+    let ids: Vec<i32> = (0..t)
+        .flat_map(|r| (0..k).map(move |c| (r, c)))
+        .map(|(r, c)| route(r, c))
+        .collect();
+    let wts: Vec<f32> = (0..t * k)
+        .map(|p| if p % 2 == 0 { 0.7 } else { 0.3 })
+        .collect();
+    eval(&y);
+    let yv = crate::utils::array_to_vec_f32(&y);
+    let (tu, hu) = (t as usize, h as usize);
+    let mut want = vec![0.0f32; tu * hu];
+    for r in 0..tu {
+        for c in 0..k as usize {
+            let id = ids[r * k as usize + c];
+            if !(0..e).contains(&id) {
+                continue;
+            }
+            let wt = wts[r * k as usize + c];
+            let base = (id as usize * tu + r) * hu;
+            for j in 0..hu {
+                want[r * hu + j] += wt * yv[base + j];
+            }
+        }
+    }
+    let ones = from_slice_f32(&vec![1.0; e as usize], &[e]);
+    let args = MoeArgs {
+        x,
+        ids: from_slice_i32(&ids, &[t, k]),
+        weights: from_slice_f32(&wts, &[t, k]),
+        w_gate: wg,
+        s_gate: sg,
+        w_up: wu,
+        s_up: su,
+        w_down: wd,
+        s_down: sd,
+        gs_gate: astype(&ones, dtype::FLOAT32),
+        gs_up: astype(&ones, dtype::FLOAT32),
+        gs_down: astype(&ones, dtype::FLOAT32),
+        in13,
+        in2,
+    };
+    Fixture { args, want, t, h }
+}
+
+fn moe_run(a: &MoeArgs) -> Vec<f32> {
+    let out = moe_call(a, 0).expect("the fused MoE op takes this shape where it is available");
+    eval(&out);
+    crate::utils::array_to_vec_f32(&astype(&out, dtype::FLOAT32))
+}
+
+fn row_rel_err(got: &[f32], want: &[f32], row: usize, h: usize) -> f64 {
+    let r = row * h..(row + 1) * h;
+    let (num, den) = got[r.clone()]
+        .iter()
+        .zip(&want[r])
+        .fold((0.0f64, 0.0f64), |(a, b), (g, w)| {
+            (a + f64::from(g - w).powi(2), b + f64::from(*w).powi(2))
+        });
+    (num / den.max(1e-30)).sqrt()
+}
+
+#[test]
+fn fused_moe_nvfp4_tracks_the_reference_and_is_row_independent() {
+    if !fused_moe_nvfp4_available() {
+        eprintln!(
+            "skipping fused_moe_nvfp4_tracks_the_reference_and_is_row_independent: op not available"
+        );
+        return;
+    }
+    // Uniform, all on one expert, and most experts empty.
+    let routes: [(&str, fn(i32, i32) -> i32); 3] = [
+        ("uniform", |r, c| (r * 2 + c) % 8),
+        ("one expert", |_, c| if c == 0 { 3 } else { 5 }),
+        ("sparse", |r, c| if c == 0 { 0 } else { 7 - (r % 2) }),
+    ];
+    for t in [1, 8, 64] {
+        for (name, route) in routes {
+            let f = fixture(t, route);
+            let got = moe_run(&f.args);
+            for row in 0..f.t as usize {
+                let e = row_rel_err(&got, &f.want, row, f.h as usize);
+                assert!(e < 0.25, "{name} T={t} row {row}: relative L2 error {e}");
+                assert!(
+                    got[row * f.h as usize..(row + 1) * f.h as usize]
+                        .iter()
+                        .all(|v| v.is_finite())
+                );
+            }
+            assert_eq!(got, moe_run(&f.args), "{name} T={t}: two runs differ");
+            if t > 1 {
+                // G3: the last row alone gives the bits it gives in the batch.
+                let last = f.t - 1;
+                let x = slice(&f.args.x, &[last, 0], &[f.t, f.h]);
+                let ids = slice(&f.args.ids, &[last, 0], &[f.t, 2]);
+                let w = slice(&f.args.weights, &[last, 0], &[f.t, 2]);
+                let out = moe_call_rows(&f.args, &x, &ids, &w).expect("one row runs");
+                eval(&out);
+                let alone = crate::utils::array_to_vec_f32(&astype(&out, dtype::FLOAT32));
+                let hu = f.h as usize;
+                assert_eq!(
+                    alone[..],
+                    got[last as usize * hu..],
+                    "{name} T={t}: last row differs alone and in the batch"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn fused_moe_nvfp4_drops_pairs_with_an_out_of_range_expert() {
+    if !fused_moe_nvfp4_available() {
+        eprintln!(
+            "skipping fused_moe_nvfp4_drops_pairs_with_an_out_of_range_expert: op not available"
+        );
+        return;
+    }
+    // Row 0's second pair goes to expert 8 of 8 (and, as uint32, 2^32 - 1);
+    // the result must equal routing it to a real expert with weight 0.
+    let f = fixture(4, |r, c| (r + c) % 8);
+    let mut ids: Vec<i32> = vec![0, 8, 1, 2, 2, 3, 3, 4];
+    let ids_bad = from_slice_i32(&ids, &[4, 2]);
+    ids[1] = 1;
+    let ids_ok = from_slice_i32(&ids, &[4, 2]);
+    let zero_w = from_slice_f32(&[0.7, 0.0, 0.7, 0.3, 0.7, 0.3, 0.7, 0.3], &[4, 2]);
+    let bad_w = from_slice_f32(&[0.7, 0.3, 0.7, 0.3, 0.7, 0.3, 0.7, 0.3], &[4, 2]);
+    let get = |ids: &MlxArray, w: &MlxArray| {
+        let out = moe_call_rows(&f.args, &f.args.x, ids, w).expect("runs");
+        eval(&out);
+        crate::utils::array_to_vec_f32(&astype(&out, dtype::FLOAT32))
+    };
+    let want = get(&ids_ok, &zero_w);
+    assert_eq!(get(&ids_bad, &bad_w), want, "id 8 was not dropped");
+    let neg = from_slice_i32(&[0, -1, 1, 2, 2, 3, 3, 4], &[4, 2]);
+    assert_eq!(
+        get(&astype(&neg, dtype::UINT32), &bad_w),
+        want,
+        "id 2^32 - 1 was not dropped"
+    );
+}
