@@ -25,11 +25,13 @@
 //! [`LogCapture::new`] therefore keeps a second subscriber registered for the
 //! life of the process. With two of them `tracing-core` asks every registered
 //! subscriber, whichever thread gets there first, and the capture is one. The
-//! second one is a [`NoSubscriber`]: it takes no event, does not raise the
-//! maximum level, and is never the default of any thread.
+//! second one is a [`NoSubscriber`]: it takes no event and is never the default
+//! of any thread. It gives no level hint, so the maximum level of the process
+//! rises to TRACE; what a capture takes is still up to its own filter.
 //!
-//! Used by: the decision worker and route tests, the OpenXLA audio preprocessor
-//! tests, the panic report tests, and the scheduler's quantized-snapshot tests.
+//! Used by: the decision worker and route tests, the OpenXLA image and audio
+//! preprocessor tests, the panic report tests, and the scheduler's
+//! quantized-snapshot tests.
 
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex, OnceLock};

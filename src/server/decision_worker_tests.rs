@@ -501,12 +501,18 @@ fn predict_bool(
 fn a_panic_after_the_request_timed_out_is_logged_by_the_worker() {
     let capture = LogCapture::new();
     let provider = panic_once_provider(&capture, true, Duration::from_millis(100));
-    let first = predict_bool(&provider);
+    // Captured here as well: a reply that arrives while `predict` gives up is
+    // dropped, and logged, on this thread.
+    let first = capture.run(|| predict_bool(&provider));
     assert!(
         matches!(first, Err(DecisionProviderError::Timeout)),
         "{first:?}"
     );
-    let answered = (0..50).any(|_| predict_bool(&provider).is_ok());
+    // The worker may still be unwinding, and a full queue answers at once.
+    let answered = (0..50).any(|_| {
+        std::thread::sleep(Duration::from_millis(100));
+        predict_bool(&provider).is_ok()
+    });
     assert!(answered, "the worker serves the next request");
     provider
         .shutdown_and_wait(Duration::from_secs(5))
