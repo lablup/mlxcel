@@ -124,6 +124,45 @@ fn kv_cache_extract_reconstruct_round_trip() {
     );
 }
 
+/// The handoff import stacks the blocks of a layer in the order it gets them.
+#[test]
+fn stacked_tensors_keep_their_order_and_must_match() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let tensor = |first: u16| {
+        let data: Vec<u8> = (first..first + 6).flat_map(u16::to_le_bytes).collect();
+        RawTensorData {
+            data: data.into(),
+            shape: vec![3, 2],
+            dtype: mlxcel_core::dtype::BFLOAT16,
+        }
+    };
+    let tensors = [tensor(40), tensor(10), tensor(70)];
+    let stacked = reconstruct_stacked_mlx_array(&tensors).unwrap();
+    assert_eq!(ffi::array_shape(&stacked), [3, 3, 2]);
+    assert_eq!(ffi::array_dtype(&stacked), mlxcel_core::dtype::BFLOAT16);
+    let bytes: Vec<u8> = tensors.iter().flat_map(|t| t.data.to_vec()).collect();
+    assert_eq!(ffi::array_to_raw_bytes(&stacked), bytes);
+
+    // The same bytes with another shape or dtype.
+    let turned = RawTensorData {
+        shape: vec![2, 3],
+        ..tensor(1)
+    };
+    let half = RawTensorData {
+        dtype: mlxcel_core::dtype::FLOAT16,
+        ..tensor(1)
+    };
+    let short = RawTensorData {
+        shape: vec![3, 3],
+        ..tensor(1)
+    };
+    for other in [turned, half, short] {
+        assert!(reconstruct_stacked_mlx_array(&[tensor(1), other]).is_err());
+    }
+    let none = reconstruct_stacked_mlx_array(&[]).err().unwrap();
+    assert!(none.to_string().contains("no tensor to stack"));
+}
+
 /// The serde restore path (`reconstruct_mlx_array` -> `from_bytes`) must
 /// round-trip 16-bit float tensors bit-exactly. Real model KV is fp16/bf16, and
 /// both the dense and paged (#125) KV serde carry it as `RawTensorData`; a

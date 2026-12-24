@@ -3328,6 +3328,10 @@ mod ffi {
         /// Synchronize default stream
         fn synchronize_default();
 
+        /// Fallible counterpart of [`synchronize_default`]: an evaluation that
+        /// failed earlier on the stream is an error instead of an abort.
+        fn try_synchronize_default() -> Result<()>;
+
         /// Set the calling thread's default device for subsequent operations.
         /// The default device is per thread (core overlay `mlx/device.cpp`).
         fn set_default_device(gpu: bool);

@@ -61,8 +61,9 @@ mod tests;
 
 pub use deserialize::{
     deserialize_cache_state, deserialize_cache_state_with_limits, reconstruct_mlx_array,
-    restore_into_cache_pool_sequence, restore_into_cache_pool_sequence_anchored,
-    restore_into_kv_caches, restore_into_sequence_cache_set, validate_paged_payload,
+    reconstruct_stacked_mlx_array, restore_into_cache_pool_sequence,
+    restore_into_cache_pool_sequence_anchored, restore_into_kv_caches,
+    restore_into_sequence_cache_set, validate_paged_payload,
 };
 pub use serialize::{
     CACHE_FORMAT_VERSION, extract_chunked_cache_entry, extract_kv_cache_entry,

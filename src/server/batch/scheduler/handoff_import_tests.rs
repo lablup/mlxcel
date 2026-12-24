@@ -132,6 +132,129 @@ fn an_import_gives_way_to_an_active_row() {
     assert_eq!(live(&scheduler), before + 1);
 }
 
+/// Writes `bytes` of KV per import step until it is dropped.
+struct StepBytes;
+
+impl StepBytes {
+    fn set(bytes: usize) -> Self {
+        TEST_STEP_BYTES.set(bytes);
+        Self
+    }
+}
+
+impl Drop for StepBytes {
+    fn drop(&mut self) {
+        TEST_STEP_BYTES.set(1);
+    }
+}
+
+/// A step that writes several blocks of a layer at once restores the same KV as
+/// one block per step, also into the scattered rows of finished sequences.
+#[test]
+fn an_import_restores_the_same_kv_whatever_a_step_writes() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let state = deserialize_cache_state(&payload(300)).unwrap();
+    let first = &state.paged_blocks[0];
+    let block = first.keys.data.len() + first.values.data.len();
+    let sent: Vec<_> = state
+        .paged_blocks
+        .iter()
+        .map(|b| (b.keys.data.clone(), b.values.data.clone()))
+        .collect();
+    assert_eq!(sent.len(), 10);
+    // The last block is partly filled, but the import writes all of it.
+    for (bytes, steps) in [(1, 10), (3 * block, 4), (3 * block - 1, 4), (usize::MAX, 1)] {
+        let _step = StepBytes::set(bytes);
+        let mut scheduler = cycle_llama_scheduler_for_tests();
+        let kept: Vec<_> = [BLOCK, 3 * BLOCK, 2 * BLOCK, BLOCK]
+            .map(|n| {
+                let import = begin(&mut scheduler, n).unwrap();
+                let id = import.seq.seq_id;
+                let mut import = Some(import);
+                while !scheduler
+                    .step_handoff_import(import.as_mut().unwrap())
+                    .unwrap()
+                {}
+                scheduler
+                    .finish_handoff_import(import.take().unwrap())
+                    .unwrap();
+                id
+            })
+            .into();
+        scheduler.cancel_handoff(kept[0]);
+        scheduler.cancel_handoff(kept[2]);
+        let mut import = begin(&mut scheduler, 300).unwrap();
+        let mut taken = 1;
+        while !scheduler.step_handoff_import(&mut import).unwrap() {
+            taken += 1;
+        }
+        assert_eq!(taken, steps, "{bytes} bytes per step");
+        let id = scheduler.finish_handoff_import(import).unwrap();
+        let pool = scheduler.engine.pool();
+        let restored = crate::distributed::kv_cache_serde::serialize_cache_pool_sequence(
+            pool,
+            id,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        let restored: Vec<_> = restored
+            .paged_blocks
+            .iter()
+            .map(|b| (b.keys.data.clone(), b.values.data.clone()))
+            .collect();
+        assert!(restored == sent, "{bytes} bytes per step");
+    }
+}
+
+/// The import is the first to wait for a decode step in flight, and MLX reports
+/// the failure of that step only once. The rows must not go on with its tokens.
+#[test]
+fn a_decode_step_that_failed_during_an_import_ends_its_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    for in_flight in [true, false] {
+        let mut scheduler = cycle_llama_scheduler_for_tests();
+        let rows = [activate(&mut scheduler, 4), activate(&mut scheduler, 5)];
+        assert!(scheduler.decode_handoff_step());
+        let before = live(&scheduler);
+        let mut import = begin(&mut scheduler, 300).unwrap();
+        assert!(!scheduler.step_handoff_import(&mut import).unwrap());
+        assert!(scheduler.decode_handoff_step());
+        for row in &rows {
+            assert!(received(row).unwrap() > 0);
+        }
+        assert!(scheduler.decode_lookahead.is_some(), "no step is in flight");
+        if !in_flight {
+            scheduler.discard_lookahead();
+        }
+        let failures = scheduler.consecutive_decode_eval_failures;
+
+        SUBMITTED_WORK_FAILURE.set(Some("injected GPU failure".to_owned()));
+        let error = scheduler.step_handoff_import(&mut import).unwrap_err();
+        assert!(
+            error.to_string().contains("injected GPU failure"),
+            "{error}"
+        );
+        scheduler.abort_handoff_import(import);
+        for row in &rows {
+            let ended = received(row).unwrap_err();
+            assert!(ended.contains("injected GPU failure"), "{ended}");
+            let more = row
+                .try_iter()
+                .any(|event| matches!(event, GenerateEvent::Error(_) | GenerateEvent::Token(..)));
+            assert!(!more, "the row went on");
+        }
+        assert_eq!(scheduler.consecutive_decode_eval_failures, failures + 1);
+        assert!(scheduler.active_batch.is_empty());
+        assert!(live(&scheduler) < before, "the rows kept their blocks");
+
+        // One failure does not stop the node.
+        let row = activate(&mut scheduler, 4);
+        assert!(scheduler.decode_handoff_step());
+        assert!(received(&row).unwrap() > 0);
+    }
+}
+
 /// An import must leave room for the next token of the active rows and for its
 /// own. One that does not fit is refused before it takes a block.
 #[test]

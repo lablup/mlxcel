@@ -47,7 +47,9 @@ use super::rdma_capabilities::{
 use super::tcp_transport::{TcpTransport, TcpTransportConfig};
 #[cfg(target_os = "macos")]
 use super::thunderbolt_transport::{ThunderboltTransport, ThunderboltTransportConfig};
-use super::transport::{BoxedAsyncRead, RpcHandler, Transport, TransportBackend, TransportMessage};
+use super::transport::{
+    BoxedAsyncRead, Received, RpcHandler, Transport, TransportBackend, TransportMessage,
+};
 
 /// Configuration for the RDMA-aware transport backend.
 #[derive(Debug, Clone)]
@@ -315,6 +317,10 @@ impl Transport for RdmaTransport {
     ) -> Pin<Box<dyn std::future::Future<Output = Result<(String, TransportMessage)>> + Send + '_>>
     {
         self.inner.recv()
+    }
+
+    fn received_from(&self, peer: &str) -> Received {
+        self.inner.received_from(peer)
     }
 
     fn send_stream(
