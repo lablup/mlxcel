@@ -787,7 +787,13 @@ fn a_flood_of_bad_requests_does_not_fill_the_log() {
                     payload: payload.into(),
                 };
                 let id = serde_json::json!({ "request_id": long }).to_string();
+                // What a router of an earlier release sends.
+                let old = prefill_request(7, vec![1]);
+                let (_, old) = control_parts(old).unwrap();
+                let mut old: serde_json::Value = serde_json::from_slice(&old).unwrap();
+                old.as_object_mut().unwrap().remove("router_epoch").unwrap();
                 for frame in [
+                    control(PrefillRequestFrame::OPERATION, old.to_string()),
                     TransportMessage::TensorData {
                         tensor_id: long.clone(),
                         shape: vec![0],
@@ -816,7 +822,8 @@ fn a_flood_of_bad_requests_does_not_fill_the_log() {
     for text in [
         "ignoring non-control frame",
         "ignoring unexpected control op",
-        "dropping undecodable prefill request",
+        "another mlxcel version, upgrade routers, prefill and decode nodes together): invalid type",
+        "another mlxcel version, upgrade routers, prefill and decode nodes together): missing field `router_epoch`",
         "request 5 dropped",
     ] {
         let lines: Vec<_> = log.lines().filter(|line| line.contains(text)).collect();

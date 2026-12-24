@@ -1287,9 +1287,9 @@ online (the router has no live per-node load telemetry, so round-robin is the
 strategy that actually spreads load). The chosen decode node travels to the
 prefill node in the request frame's `decode_target` field, so the prefill node
 hands the KV cache to the router-balanced decode node rather than to its own
-`--decode-peers` config. The field is optional on the wire: a frame without it
-(an older router) leaves the prefill node on its config fallback, and an older
-prefill node ignores it and uses config, so mixed-version pools keep working.
+`--decode-peers` config. Upgrade routers, prefill nodes and decode nodes
+together: a pool of mixed versions does not complete requests (see
+[distributed inference](distributed.md)).
 
 As opt-in defense-in-depth (issue #389), a prefill node can validate the
 router-chosen `decode_target` against an allowlist before connecting. The

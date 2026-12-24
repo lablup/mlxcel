@@ -1284,6 +1284,12 @@ async fn reply(
         if !decode.matches(&from) {
             continue;
         }
+        // The decode node sends more than handoff controls: another member can
+        // direct the results of its own handoff here (#4428). Every caller has a
+        // deadline, which such frames do not move.
+        if !matches!(&frame, TransportMessage::Control { operation, .. } if operation == OP) {
+            continue;
+        }
         match Control::decode(frame)? {
             Control::Reject(a) if a == attempt => anyhow::bail!("handoff refused"),
             Control::NoSlot(a, 0) if a == attempt => {

@@ -59,7 +59,7 @@
 //! configured peer, already a member under the threat model. A member cannot
 //! reach a request through a configured peer either, by handing it a sequence
 //! whose metadata names this router: every result must carry the router's random
-//! [`RouterEpoch`] (#4428), which only the nodes that serve its requests know.
+//! [`RouterEpoch`] (#4428), which goes only to the configured peers.
 //!
 //! # Output filtering (issue #198)
 //!
@@ -78,8 +78,8 @@
 //! `route_to_prefill` and the decode node with `route_to_decode`, then ships the
 //! chosen decode node in [`PrefillRequestFrame`]'s `decode_target` so the prefill
 //! node hands the KV cache to the router-balanced decode node rather than its own
-//! static `--decode-peers` config (a frame without the field, from an older
-//! router, leaves the prefill node on its config fallback). Both pools use a
+//! static `--decode-peers` config (a frame without the field leaves the
+//! prefill node on its config fallback). Both pools use a
 //! round-robin strategy because the router has no live per-node load telemetry.
 //!
 //! Health and failover: a transport error when sending a prefill frame marks the
@@ -506,8 +506,9 @@ fn canonical_socket_addr(addr: SocketAddr) -> SocketAddr {
 /// timeout, and the warn line is the diagnostic for a peer configured under
 /// the wrong address.
 ///
-/// A frame without the epoch of this router is dropped in the same way (#4428):
-/// a configured peer sent it, but not in answer to a request of this router.
+/// A frame without the epoch of this router is dropped too (#4428): a configured
+/// peer sent it, but not in answer to a request of this router. Its warning has a
+/// class of its own, so that strangers cannot hide the hint at another version.
 ///
 /// The task exits when the transport's receive loop returns an error (e.g.
 /// on shutdown).
@@ -536,7 +537,7 @@ pub fn spawn_result_demux(state: Arc<RouterState>) {
                                         another mlxcel version: upgrade routers, prefill and \
                                         decode nodes together; or it answers a request from \
                                         before a restart of this router, or of another router)";
-                    if handshake_warn_allowed(HandshakeWarnClass::RouterDrop) {
+                    if handshake_warn_allowed(HandshakeWarnClass::RouterEpoch) {
                         tracing::warn!(?from, "router: dropping result frame: {HINT}");
                     } else {
                         tracing::debug!(?from, "router: dropping result frame: {HINT}");
@@ -1297,7 +1298,7 @@ async fn route_chat(
                 _ => "stop",
             };
             // The worker's prompt-cache report decides `prompt_tokens_details`
-            // (#2715); an older prefill node leaves it to the router's flag.
+            // (#2715); without a report the router's flag does.
             let cache_enabled = result.as_ref().map_or(router_cache_enabled, |outcome| {
                 outcome.reports_prompt_cache(router_cache_enabled)
             });
@@ -1506,8 +1507,7 @@ async fn router_completions(
 ///   sequences) where counting emitted detokenized text pieces under-counts.
 ///   `finish_reason` is derived from that authoritative count with the same
 ///   `count >= max_tokens` formula the worker uses, so it matches single-node.
-///   Against a mixed-version cluster where a node predates the wire field, the
-///   router falls back to counting emitted text pieces (the prior behavior).
+///   Without a count in any frame, the router counts emitted text pieces.
 async fn route_completion(
     state: Arc<RouterState>,
     live: Arc<LiveSettings>,
@@ -1614,9 +1614,9 @@ async fn route_completion(
         tokio::spawn(async move {
             // `frame_counted` is the number of emitted detokenized text pieces
             // (one `on_token` call per `ResultFrame` text entry). It is the
-            // fallback usage count when the wire carries no authoritative count
-            // (an older worker); the resolved `completion_tokens` below prefers
-            // the worker's true model-token count (issue #387).
+            // fallback usage count when the wire carries no authoritative count;
+            // the resolved `completion_tokens` below prefers the worker's true
+            // model-token count (issue #387).
             let mut frame_counted = 0usize;
             let mut rx = rx;
             let drive = drive_handoff_result(
@@ -1643,7 +1643,7 @@ async fn route_completion(
             // authoritative count carried over the wire (issue #387), which is
             // exact even for byte-fallback tokenizers (e.g. Gemma `<0xXX>` byte
             // sequences) where counting emitted text pieces under-counts; fall
-            // back to the emitted-piece count for an older worker.
+            // back to the emitted-piece count without one.
             let completion_tokens = match &result {
                 Ok(outcome) => resolve_completion_tokens(outcome, frame_counted, max_tokens),
                 Err(_) => frame_counted,
@@ -1724,7 +1724,7 @@ async fn route_completion(
         // Prefer the worker's authoritative token count carried over the wire
         // (issue #387), which is exact even for byte-fallback tokenizers where
         // counting emitted text pieces under-counts; fall back to the emitted-
-        // piece count for an older worker.
+        // piece count without one.
         let completion_tokens = resolve_completion_tokens(&outcome, frame_counted, opts.max_tokens);
         // Mirror the single-node finish_reason exactly (model_worker.rs):
         // "length" when the whole token budget was generated, else "stop".
@@ -1987,14 +1987,12 @@ impl Drop for HandoffGuard {
 struct HandoffOutcome {
     /// Sum of the per-node authoritative model-token counts the workers reported
     /// (the prefill node's first token plus the decode node's continuation).
-    /// `None` when no frame carried a count, which happens only against a
-    /// mixed-version cluster running an older prefill or decode node that
-    /// predates the wire field; the caller then falls back to counting emitted
-    /// text pieces.
+    /// `None` when no frame carried a count; the caller then falls back to
+    /// counting emitted text pieces.
     generated_tokens: Option<u64>,
     /// Whether the prefill node that served the request has a prompt-cache
-    /// store, from its first-token frame (#2715). `None` from a prefill node
-    /// predating the wire field; see [`Self::reports_prompt_cache`].
+    /// store, from its first-token frame (#2715). `None` without a report; see
+    /// [`Self::reports_prompt_cache`].
     prompt_cache_enabled: Option<bool>,
 }
 
@@ -2004,9 +2002,8 @@ impl HandoffOutcome {
     /// Single node includes the field exactly when its prompt-cache store
     /// exists, and in a disaggregated deployment that store lives on the
     /// worker, so the worker's report decides. `router_cache_enabled` (the
-    /// router's own `config.prompt_cache.is_enabled()`) applies only when the
-    /// prefill node predates the report, which keeps an older node's
-    /// behavior unchanged.
+    /// router's own `config.prompt_cache.is_enabled()`) applies only without a
+    /// report.
     fn reports_prompt_cache(&self, router_cache_enabled: bool) -> bool {
         self.prompt_cache_enabled.unwrap_or(router_cache_enabled)
     }

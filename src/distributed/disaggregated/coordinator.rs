@@ -513,7 +513,9 @@ impl ServingCoordinator {
                 Err(e) => {
                     // The error can repeat a long string of the frame.
                     warn_prefill_intake(format_args!(
-                        "prefill role: dropping undecodable prefill request frame: {}",
+                        "prefill role: dropping undecodable prefill request frame (if its \
+                         router runs another mlxcel version, upgrade routers, prefill and \
+                         decode nodes together): {}",
                         loggable_peer_text(&format!("{e:#}"))
                     ));
                     continue;
@@ -706,7 +708,7 @@ impl ServingCoordinator {
             // Native workers reserve with metadata before sending ticketed
             // KV. The standalone path sends a metadata/KV pair directly.
             // The router picks the decode node and ships it in
-            // `decode_target` (issue #201); a frame without it (an older router)
+            // `decode_target` (issue #201); a frame without it
             // falls back to this node's statically configured `--decode-peers`
             // peer. A router-chosen target is validated against this node's
             // decode allowlist before connecting (issue #389): an off-list target
@@ -1753,7 +1755,7 @@ fn block_on_role_loop(role_loop: impl Future<Output = Result<()>>) -> Result<()>
 /// are returned over the network, so a model worker can run this directly. `bind`
 /// is the node's own role-transport listener, `decode_peers` the node's
 /// configured decode peers, whose first entry is the static handoff fallback used
-/// when the router does not pick a decode node (an older router). The allowlist a
+/// when a request names no decode node. The allowlist a
 /// router-chosen `decode_target` is validated against before this node connects to
 /// it (issue #389) is read separately from the dedicated `MLXCEL_DECODE_ALLOWLIST`
 /// env input (the full pool of router-selectable decode nodes); when that is unset

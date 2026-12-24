@@ -73,11 +73,12 @@ pub const OP_RESULT: &str = "serve.result";
 ///
 /// It travels with a request, and every answer returns it, so the router can
 /// tell the answers to its own requests from frames that another cluster member
-/// caused: request ids are sequential, this is not guessable. Only the router
+/// caused: request ids are sequential, this has 62 random bits. Only the router
 /// makes one. A node copies it from the frame it answers.
 ///
-/// It is a secret between the router and the nodes that serve it, so its `Debug`
-/// output does not show it.
+/// Who knows it can forge results, so its `Debug` output does not show it. The
+/// prefill and decode peers of the router learn it, see the threat model in
+/// `docs/distributed.md`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct RouterEpoch(NonZeroU64);
@@ -142,12 +143,8 @@ pub struct PrefillRequestFrame {
     ///
     /// When `Some`, the prefill node forwards the [`DecodeMetaFrame`] and KV
     /// handoff to this address so the router balances the decode pool too.
-    /// When `None` (a frame from a router predating this field, decoded via
-    /// `serde(default)`), the prefill node falls back to its own statically
-    /// configured `--decode-peers` target. The optional encoding keeps an older
-    /// peer working: an old router omits the field and a new prefill falls back
-    /// to config; a new router populates it and an old prefill ignores the
-    /// unknown field and uses config.
+    /// When `None` (also a frame without the field), the prefill node falls back
+    /// to its own statically configured `--decode-peers` target.
     #[serde(default)]
     pub decode_target: Option<String>,
 }

@@ -17,6 +17,7 @@
 //! the cluster that hands off to the same decode node.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use mlxcel_core::generate::SamplingConfig;
 use tokio_util::sync::CancellationToken;
@@ -33,6 +34,7 @@ use crate::distributed::disaggregated::serving_protocol::{
     DecodeMetaFrame, RouterEpoch, sampling_to_serializable,
 };
 use crate::distributed::tcp_transport::TcpTransport;
+use crate::distributed::test_log::Log;
 use crate::distributed::transport::Transport;
 use crate::server::batch::scheduler::cycle_llama_scheduler_for_tests;
 use crate::server::router_front::{RouterState, spawn_result_demux};
@@ -77,6 +79,7 @@ fn a_handoff_of_another_member_does_not_reach_the_stream_of_a_router() {
     let mut scheduler = cycle_llama_scheduler_for_tests();
     let kv = prefilled(&mut scheduler);
     for ticketed in [true, false] {
+        let (log, _collecting) = Log::collect();
         run(async {
             let auth = Arc::new(ClusterAuth::new(&ClusterSecret::random()));
             let bind = async || {
@@ -125,6 +128,12 @@ fn a_handoff_of_another_member_does_not_reach_the_stream_of_a_router() {
             let peers = async {
                 let forged = meta(RouterEpoch::random(), 4);
                 hand_off(&attacker, &decode_addr, &forged, &kv, ticketed).await;
+                // The node served it, and its result reached the router.
+                let dropped = "it does not name this router process";
+                while !log.text().contains(dropped) {
+                    assert!(results.try_recv().is_err(), "a foreign result got through");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
                 let own = meta(router.epoch, 8);
                 hand_off(&prefill, &decode_addr, &own, &kv, ticketed).await;
                 let mut tokens = 0;

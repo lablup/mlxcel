@@ -923,6 +923,101 @@ async fn a_single_frame_handoff_keeps_its_wire_format() {
     sent.unwrap();
 }
 
+/// What a decode node sends to the prefill node when another member names that node
+/// as the router of its own handoff.
+fn stray_result() -> TransportMessage {
+    let result = ResultFrame {
+        router_epoch: RouterEpoch::random(),
+        request_id: 1,
+        phase: ResultPhase::Continuation,
+        tokens: vec!["stray".to_owned()],
+        token_ids: vec![1],
+        start_sequence: 1,
+        done: true,
+        error: None,
+        generated_tokens: Some(1),
+        prompt_cache_enabled: None,
+    };
+    result.encode().unwrap()
+}
+
+/// Frames of the decode node that are no handoff controls do not end a transfer
+/// (#4428). A malformed handoff control does.
+#[tokio::test(start_paused = true)]
+async fn results_of_the_decode_node_do_not_end_a_transfer() {
+    for malformed in [false, true] {
+        let (prefill, decode) = pair().await;
+        let peer = async {
+            let control = async || Control::decode(decode.recv().await.unwrap().1).unwrap();
+            let reply = async |c: Control| {
+                let tensor = TransportMessage::TensorData {
+                    tensor_id: "stray".to_owned(),
+                    shape: vec![0],
+                    data: Bytes::new(),
+                };
+                for frame in [stray_result(), tensor, c.encode().unwrap()] {
+                    decode.send(PREFILL, frame).await.unwrap();
+                }
+            };
+            let Control::Probe(attempt) = control().await else {
+                panic!()
+            };
+            if malformed {
+                let frame = TransportMessage::Control {
+                    operation: OP.to_owned(),
+                    payload: Bytes::from_static(b"{}"),
+                };
+                return decode.send(PREFILL, frame).await.unwrap();
+            }
+            reply(Control::Capabilities(attempt, 2, [3; 32], 8)).await;
+            let Control::Reserve(offer, _) = control().await else {
+                panic!()
+            };
+            let ticket = Ticket {
+                epoch: 2,
+                nonce: 5,
+                attempt,
+                request: offer.request,
+            };
+            reply(Control::Status(ticket, Phase::Reserved)).await;
+            decode.recv().await.unwrap();
+            reply(Control::Status(ticket, Phase::Imported)).await;
+        };
+        let started = tokio::time::Instant::now();
+        let data = Bytes::from_static(b"abcdefgh");
+        let (sent, ()) = tokio::join!(send(&prefill, data, 256 << 20, Policy::Tcp), peer);
+        assert_eq!(sent.is_err(), malformed, "{sent:?}");
+        assert!(started.elapsed() < PROBE_LIMIT);
+    }
+}
+
+/// A stream of such frames does not move the deadline of a wait.
+#[tokio::test(start_paused = true)]
+async fn a_stream_of_results_does_not_extend_a_transfer() {
+    let (prefill, decode) = pair().await;
+    let started = tokio::time::Instant::now();
+    let flood = async {
+        loop {
+            for _ in 0..8 {
+                decode.send(PREFILL, stray_result()).await.unwrap();
+            }
+            tokio::time::advance(Duration::from_millis(10)).await;
+        }
+    };
+    let data = Bytes::from_static(b"abcdefgh");
+    let sent = tokio::select! {
+        sent = send(&prefill, data, 256 << 20, Policy::Tcp) => sent,
+        () = flood => unreachable!(),
+        () = tokio::time::sleep(PROBE_LIMIT * 2) => panic!("the probe has no deadline"),
+    };
+    let error = sent.unwrap_err().to_string();
+    assert!(
+        error.contains("did not answer the handoff probe"),
+        "{error}"
+    );
+    assert!(started.elapsed() < PROBE_LIMIT + Duration::from_secs(1));
+}
+
 /// A decode node that predates parts answers the probe with its one-frame
 /// limit, and the sender refuses at once with both sizes.
 #[tokio::test(start_paused = true)]

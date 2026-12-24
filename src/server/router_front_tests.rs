@@ -33,6 +33,7 @@ use tower::ServiceExt;
 
 use crate::distributed::cluster_auth::{ClusterAuth, ClusterSecret};
 use crate::distributed::disaggregated::ResultPhase;
+use crate::distributed::handshake_warn::{HANDSHAKE_WARN_PER_WINDOW, reset_handshake_warn};
 use crate::distributed::tcp_transport::TcpTransportConfig;
 
 const DEFAULT_ROUTER_TEST_TEMPLATE: &str =
@@ -274,6 +275,9 @@ async fn result_demux_drops_frames_from_unconfigured_senders() {
 async fn result_demux_drops_frames_without_the_epoch_of_the_router() {
     const FLOOD: usize = 20;
     let (log, _collecting) = crate::distributed::test_log::Log::collect();
+    // Frames of unconfigured senders do not use up the budget of these warnings.
+    while handshake_warn_allowed(HandshakeWarnClass::RouterDrop) {}
+    reset_handshake_warn(HandshakeWarnClass::RouterEpoch);
     let auth = test_auth();
     let peer = bind_authenticated(Arc::clone(&auth)).await;
     let peer_addr = peer.local_addr().unwrap().parse().unwrap();
@@ -316,8 +320,9 @@ async fn result_demux_drops_frames_without_the_epoch_of_the_router() {
         .filter(|line| line.contains("another mlxcel version"));
     assert_eq!(dropped.clone().count(), 2 * FLOOD, "{text}");
     let warned = dropped.filter(|line| line.contains(" WARN ")).count();
-    let budget = crate::distributed::handshake_warn::HANDSHAKE_WARN_PER_WINDOW as usize;
-    assert!(warned <= budget, "{warned} warnings");
+    // The minute of the budget may end during the test.
+    let budget = HANDSHAKE_WARN_PER_WINDOW as usize;
+    assert!((1..=2 * budget).contains(&warned), "{warned} warnings");
 
     let stats = create_router_app(Arc::clone(&state))
         .oneshot(
@@ -1064,9 +1069,8 @@ fn prefers_authoritative_count_over_frame_count() {
     assert_eq!(resolve_completion_tokens(&outcome, 3, 16), 10);
 }
 
-/// With no authoritative count on the wire (a mixed-version cluster running an
-/// older prefill or decode node), the router falls back to the emitted-piece
-/// count, preserving the prior behavior.
+/// With no authoritative count on the wire, the router falls back to the
+/// emitted-piece count.
 #[test]
 fn falls_back_to_frame_count_when_no_authoritative_count() {
     let outcome = HandoffOutcome {
@@ -1077,8 +1081,7 @@ fn falls_back_to_frame_count_when_no_authoritative_count() {
 }
 
 /// When no authoritative count is available and the emitted-piece count exceeds
-/// `max_tokens` (which can happen for a hostile or buggy node in a mixed-version
-/// cluster), the fallback is clamped to `max_tokens` for uniform defensiveness.
+/// `max_tokens` (which can happen for a hostile or buggy node), the fallback is clamped to `max_tokens` for uniform defensiveness.
 #[test]
 fn fallback_frame_count_clamped_to_max_tokens() {
     let outcome = HandoffOutcome {
@@ -2116,10 +2119,10 @@ async fn prompt_tokens_details_present_when_the_worker_cache_is_on() {
     assert_prompt_tokens_details(&usages, true, "worker Some(true), router off");
 }
 
-/// #2715: a prefill node predating the field sends no report, so the router's
-/// own flag decides, as before.
+/// #2715: without a report in the first-token frame, the router's own flag
+/// decides.
 #[tokio::test]
-async fn prompt_tokens_details_falls_back_to_the_router_flag_for_an_older_worker() {
+async fn prompt_tokens_details_falls_back_to_the_router_flag_without_a_report() {
     let usages = routed_usage_objects(None, true).await;
     assert_prompt_tokens_details(&usages, true, "worker None, router on");
     let usages = routed_usage_objects(None, false).await;

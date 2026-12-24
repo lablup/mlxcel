@@ -514,34 +514,37 @@ What the secret protects:
   on connections the router dialed would need reads on pooled outbound
   connections, which the transport never does. The gain would be small: the
   residual is an unconfigured secret holder sharing an IP with a configured
-  peer, which the threat model already treats as a member, and its frames
-  still need the router epoch described next. Request ids are
+  peer, which the threat model already treats as a member. Request ids are
   sequential, so any other holder of the secret, such as a pipeline stage
   that shares it, could otherwise inject tokens into a client's response. A
   frame from another member is dropped with a warning (`router: dropping
-  result frame from ...`) and the request fails with the handoff timeout. The
-  bound identity is the sender's `--serving-bind` address with an unspecified
-  bind IP replaced by the connection's source IP, so a peer must be listed
-  under the address it connects from (a multi-homed node, or one bound to
-  `0.0.0.0` that reaches the router over another interface, needs that
-  interface's address in the router's peer list).
+  result frame: not a configured prefill or decode peer ...`) and the request
+  fails with the handoff timeout. The bound identity is the sender's
+  `--serving-bind` address with an unspecified bind IP replaced by the
+  connection's source IP, so a peer must be listed under the address it
+  connects from (a multi-homed node, or one bound to `0.0.0.0` that reaches
+  the router over another interface, needs that interface's address in the
+  router's peer list).
 - **Results belong to the router that asked.** A configured decode node also
   serves handoffs from other members, and the metadata of a handoff names the
   address that gets the answer. So the sender check alone does not stop another
   secret holder from directing a decode node's results at a request of this
-  router. Each router process therefore has a random 64-bit epoch. It sends the
-  epoch with every request, the prefill node copies it into the decode metadata,
-  and both nodes return it in every result: tokens, errors, and the answers of a
-  node that is shutting down. The router drops a result with a missing or foreign
-  epoch before it looks up the request, with a warning (`router: dropping result
-  frame: it does not name this router process ...`), at most five a minute
-  together with the warning above. The cause is usually a peer of another
-  version, or an answer to a request from before a restart of the router. The
-  epoch is a secret between a router and the nodes that serve its requests: it
-  is not in the logs or in `/router/stats`, but each prefill and decode node
-  that handled a request of the router knows it, and could forge results. A
-  member that does not serve the router can still take up capacity of the
-  decode node with its own handoffs.
+  router. Each router process therefore has a random epoch (62 random bits). It
+  sends the epoch with every request, the prefill node copies it into the decode
+  metadata, and both nodes return it in every result: tokens, errors, and the
+  answers of a node that is shutting down. The router drops a result with a
+  missing or foreign epoch before it looks up the request, with a warning
+  (`router: dropping result frame: it does not name this router process ...`,
+  class `router-epoch`). The cause is usually a peer of another version, or an
+  answer to a request from before a restart of the router.
+
+  Whoever knows the epoch and can send as a configured peer can forge results.
+  The epoch is not in the logs or in `/router/stats`, but these members can learn
+  it: the prefill and decode nodes that handled a request, every decode peer that
+  got a cancellation, a secret holder that captures the router's traffic from the
+  handshake on (the frame keys derive from the secret and clear nonces), and one
+  that takes over the address of a configured peer. A member that does not serve
+  the router can still take up capacity of a decode node with its own handoffs.
 - **Intake of the prefill and decode roles.** The decode role's handoff
   intake and the prefill role's request intake keep trusting any
   authenticated member; `MLXCEL_DECODE_ALLOWLIST` is unchanged.
@@ -608,21 +611,22 @@ refusal; the `noise` class) cannot push the typed refusals (probable secret
 mismatch, identity not owned, suite mismatch, a frame that failed
 authentication, an authenticated frame of an unknown kind; the `diagnostic`
 class) down to debug, and neither can the operational warnings with
-their own classes: a result frame the disaggregated router dropped because
-its sender is not a configured peer or it lacks the router epoch (`router-drop`), a capacity refusal
-the connection pool is retrying (`at-capacity`), an error of the listener
-itself, such as no free file descriptor, after which it tries again twice a
-second (`accept-error`), a KV handoff or its cancellation that a limit per source
-refused (`source-limit`), a peer that takes no connection
-(`unreachable`), a frame a prefill node dropped because it is no request or
-names a return address that is not its sender's (`prefill-intake`), and an activation or
-activation failure a pipeline stage dropped because nobody prepared its
-sequence there or it carried no reply nonce (`stage-drop`). Each class may log 5
-warnings per minute, the rest go to debug, and the first warning of its class
-after a window that suppressed lines reports how many and when that window
-ended (`N cluster warnings (diagnostic) were logged at debug during the 60s
-window that ended Ms ago`); the summary is written when the next event of
-that class arrives, so `M` can be well above 60 after a quiet period.
+their own classes: a result frame the disaggregated router dropped because its
+sender is not a configured peer (`router-drop`) or because it lacks the epoch
+of the router (`router-epoch`), a capacity refusal the connection pool is
+retrying (`at-capacity`), an error of the listener itself, such as no free
+file descriptor, after which it tries again twice a second (`accept-error`), a
+KV handoff or its cancellation that a limit per source refused
+(`source-limit`), a peer that takes no connection (`unreachable`), a frame a
+prefill node dropped because it is no request or names a return address that
+is not its sender's (`prefill-intake`), and an activation or activation
+failure a pipeline stage dropped because nobody prepared its sequence there or
+it carried no reply nonce (`stage-drop`). Each class may log 5 warnings per
+minute, the rest go to debug, and the first warning of its class after a
+window that suppressed lines reports how many and when that window ended (`N
+cluster warnings (diagnostic) were logged at debug during the 60s window that
+ended Ms ago`); the summary is written when the next event of that class
+arrives, so `M` can be well above 60 after a quiet period.
 
 The handshake wire protocol is versioned (`PROTOCOL_VERSION` 5: 3 added the
 frame protection suite and the derived per-frame keys in #2656, 4 added the
@@ -925,8 +929,8 @@ only nodes at its own address wait. For the pace of a handoff, any bytes from it
 prefill node count, not only the KV, so a peer that sends that much of anything
 keeps its slot. While a received tensor frame waits for the decode node, the clock
 stops, for at most about 20 seconds per handoff. Nothing checks such a frame at
-that point, so a peer can hold a slot for about 30 seconds with little data. Older nodes get the refusals they know: `handoff refused`, or the error for
-a full waiting list. The decode node logs who met a limit.
+that point, so a peer can hold a slot for about 30 seconds with little data.
+The decode node logs who met a limit.
 
 A role node needs a file descriptor per connection. At its start it raises its
 soft limit on open files to 4,096, or to the hard limit if that is lower, because
@@ -994,12 +998,12 @@ Plan for these when prompts are long:
   frame while they arrive, so a slow link keeps its slot, whatever the size of the
   payload, unless a node at another address needs it and the transfer is below
   the pace in the table above. A frame that has arrived and waits for the decode
-  loop counts too. This works with older prefill nodes. With NIXL,
-  the request to read the payload must come within the same time. A read in
-  progress is not interrupted, so a prefill node that dies during one holds the
-  slot for up to 58 seconds after the reservation. A connection whose frame stops
-  in the middle for 60 seconds is closed. A prefill node that comes back at the
-  same address frees its old slot with its next reservation.
+  loop counts too. With NIXL, the request to read the payload must come within
+  the same time. A read in progress is not interrupted, so a prefill node that
+  dies during one holds the slot for up to 58 seconds after the reservation. A
+  connection whose frame stops in the middle for 60 seconds is closed. A
+  prefill node that comes back at the same address frees its old slot with its
+  next reservation.
 - **Unreachable peer**: a prefill node or router that cannot be reached, or that
   stops reading, costs the other streams of a decode node nothing (issue #4385).
   Answers and tokens wait in one ordered queue per peer beside the decode steps.
@@ -1034,17 +1038,17 @@ Plan for these when prompts are long:
   times a minute each. The others are
   logged at debug, and the next warning tells how many there were.
 
-Upgrade routers, prefill nodes and decode nodes together. A router drops every
-result of a node that does not return the router epoch, so each request to such a
-node ends in the handoff timeout, and the router's warning names another version
-as a possible cause. A decode node refuses a handoff whose metadata has no epoch.
-With an older decode node some requests fail before that. One without multi-part
-handoffs keeps the one-frame limit, which a newer prefill node learns after it has
-computed the prompt but before it sends any KV; the request then fails with an
-error that says so. Releases up to v0.10.0-beta.2 never answer the handoff
-request, so every handoff to such a decode node fails after 10 seconds. An older
-prefill node waits for a decode slot too, but reports the refusal as
-`handoff refused`.
+Upgrade routers, prefill nodes and decode nodes together. No mix with a release
+up to v0.10.0-beta.2 completes a request:
+
+- A new router drops the results of an older node, because they lack the router
+  epoch. Its `router-epoch` warning names another version as a possible cause.
+- A new prefill node drops the requests of an older router for the same reason,
+  with a `prefill-intake` warning that names another version.
+- A new decode node refuses a handoff whose metadata has no epoch.
+
+Unless a new node reports another error first, the client waits until the handoff
+timeout (120 seconds by default).
 
 ### HTTP on a prefill or decode node
 

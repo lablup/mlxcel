@@ -36,8 +36,12 @@
 //!   member).
 //! - [`HandshakeWarnClass::RouterDrop`]: a result frame the disaggregated
 //!   router dropped because its authenticated sender is not a configured
-//!   peer, or because it does not name the router's epoch (#4428). Its own class (#2712) so a misconfigured peer that streams result
+//!   peer. Its own class (#2712) so a misconfigured peer that streams result
 //!   frames cannot push a concurrent secret-mismatch warning to debug.
+//! - [`HandshakeWarnClass::RouterEpoch`]: a result frame of a configured peer
+//!   the router dropped because it does not name the router's epoch (#4428),
+//!   probably from another version. Its own class, so that a member that is no
+//!   peer of the router cannot hide it.
 //! - [`HandshakeWarnClass::AtCapacity`]: the typed at-capacity verdict the
 //!   connection pool is retrying with backoff (#2712); a full peer refusing
 //!   every attempt must not spend the diagnostic budget either.
@@ -142,10 +146,12 @@ pub(crate) enum HandshakeWarnClass {
     Unreachable,
     /// A frame a prefill node dropped (#4427).
     PrefillIntake,
+    /// A result frame without the epoch of the router (#4428).
+    RouterEpoch,
 }
 
 /// Number of classes, one window slot each.
-const CLASS_COUNT: usize = 12;
+const CLASS_COUNT: usize = 13;
 
 impl HandshakeWarnClass {
     fn index(self) -> usize {
@@ -162,6 +168,7 @@ impl HandshakeWarnClass {
             Self::SourceLimit => 9,
             Self::Unreachable => 10,
             Self::PrefillIntake => 11,
+            Self::RouterEpoch => 12,
         }
     }
 }
@@ -181,6 +188,7 @@ impl fmt::Display for HandshakeWarnClass {
             Self::SourceLimit => "source-limit",
             Self::Unreachable => "unreachable",
             Self::PrefillIntake => "prefill-intake",
+            Self::RouterEpoch => "router-epoch",
         })
     }
 }
@@ -302,6 +310,13 @@ pub(crate) fn handshake_warn_allowed(class: HandshakeWarnClass) -> bool {
         );
     }
     decision.warn
+}
+
+/// Start a new window of `class` in the process-wide budget, for a test that
+/// expects a warning whatever ran before it.
+#[cfg(test)]
+pub(crate) fn reset_handshake_warn(class: HandshakeWarnClass) {
+    BUDGET.windows.lock().unwrap()[class.index()] = None;
 }
 
 #[cfg(test)]
