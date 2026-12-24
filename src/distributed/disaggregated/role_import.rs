@@ -33,7 +33,7 @@ use tokio::task::JoinHandle;
 use super::native_handoff::{Import, Reservations};
 use super::{
     After, BatchScheduler, Control, DecodeStream, Outbox, Phase, Ticket, answer,
-    sampling_from_serializable,
+    sampling_from_serializable, warn_refused,
 };
 use crate::distributed::disaggregated::handoff_impl::HandoffShape;
 use crate::distributed::disaggregated::handoff_parts::discard;
@@ -151,10 +151,10 @@ impl Imports {
             }
             _ => !leases.is_reserved(job.ticket, now),
         }) {
-            tracing::warn!(
-                request_id = job.stream.request_id,
-                "native handoff import given up: its grant ended"
-            );
+            warn_refused(format_args!(
+                "native handoff import of request {} given up: its grant ended",
+                job.stream.request_id
+            ));
             if let Stage::Parsing(task, _) = job.stage {
                 job.stage = Stage::Abandoned(task);
                 self.current = Some(job);
@@ -390,7 +390,7 @@ impl Imports {
         if delivered && !matches!(ended, Ok(false)) {
             // P has already seen success. D owns the terminal error; never
             // strand the router.
-            tracing::warn!("native handoff import failed: {error:#}");
+            warn_refused(format_args!("native handoff import failed: {error:#}"));
             let terminal = stream.terminal(Some(format!("{error:#}")), None);
             outbox.push(&stream.reply_to, After::Nothing, terminal);
         }
@@ -406,7 +406,7 @@ fn refuse(
     ticket: Ticket,
     error: &anyhow::Error,
 ) {
-    tracing::warn!("native handoff import failed: {error:#}");
+    warn_refused(format_args!("native handoff import failed: {error:#}"));
     let ended = leases.transition(peer, ticket, Phase::Cancelled, Instant::now());
     if matches!(ended, Ok(true)) {
         answer(outbox, peer, Control::Reject(ticket.attempt));

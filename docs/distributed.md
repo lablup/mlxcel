@@ -944,6 +944,9 @@ Plan for these when prompts are long:
   delivered. Past a total, the peer whose current send has been running longest
   loses its queue, with the results above. A stream also holds up to 1 MiB of
   tokens that wait for its next frame, and past that it ends with an error.
+- **Warnings one peer can cause**: a decode node logs refused handoff frames and
+  failed deliveries as warnings at most five times a minute each. The others are
+  logged at debug, and the next warning tells how many there were.
 
 Upgrade prefill and decode nodes together. A decode node without multi-part
 handoffs keeps the one-frame limit, which a newer prefill node learns after it has

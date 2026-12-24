@@ -190,16 +190,20 @@ impl DecodeIntake {
         let (operation, payload) = match control_parts(message) {
             Ok(parts) => parts,
             Err(e) => {
-                tracing::warn!("decode role: ignoring non-control frame before KV: {e}");
+                warn_refused(format_args!(
+                    "decode role: ignoring non-control frame before KV: {e}"
+                ));
                 return Ok(None);
             }
         };
         if operation != DecodeMetaFrame::OPERATION {
-            tracing::warn!("decode role: ignoring unexpected control op '{operation}'");
+            warn_refused(format_args!(
+                "decode role: ignoring unexpected control op '{operation}'"
+            ));
             return Ok(None);
         }
         if self.pending.len() >= MAX_PENDING_HANDOFFS {
-            tracing::warn!("decode role: too many incomplete handoffs");
+            warn_refused(format_args!("decode role: too many incomplete handoffs"));
             return Ok(None);
         }
         let meta =
@@ -978,11 +982,7 @@ impl ServingCoordinator {
                     }
                     Ok(Progress::Complete(payload)) => payload,
                     Err(e) => {
-                        if handshake_warn_allowed(HandshakeWarnClass::HandoffPart) {
-                            tracing::warn!("native handoff part refused: {e:#}");
-                        } else {
-                            tracing::debug!("native handoff part refused: {e:#}");
-                        }
+                        warn_refused(format_args!("native handoff part refused: {e:#}"));
                         answer(outbox, &peer, Control::Reject(ticket.attempt));
                         return;
                     }
@@ -996,7 +996,7 @@ impl ServingCoordinator {
                 Ok(Arrival::Running) => {}
                 Ok(Arrival::Duplicate(status)) => answer(outbox, &peer, status),
                 Err(e) => {
-                    tracing::warn!("native handoff import refused: {e:#}");
+                    warn_refused(format_args!("native handoff import refused: {e:#}"));
                     answer(outbox, &peer, Control::Reject(ticket.attempt));
                 }
             }
@@ -1004,7 +1004,7 @@ impl ServingCoordinator {
             let control = match Control::decode(frame) {
                 Ok(Control::Read(ticket, desc)) => {
                     if let Err(e) = leases.start(&peer, ticket, desc) {
-                        tracing::warn!("NIXL read rejected: {e}");
+                        warn_refused(format_args!("NIXL read rejected: {e}"));
                         answer(outbox, &peer, Control::Reject(ticket.attempt));
                     }
                     return;
@@ -1027,7 +1027,7 @@ impl ServingCoordinator {
                     }
                     answer(outbox, &peer, reply);
                 }
-                Err(e) => tracing::warn!("invalid native handoff: {e:#}"),
+                Err(e) => warn_refused(format_args!("invalid native handoff: {e:#}")),
             }
         }
     }
@@ -1070,10 +1070,10 @@ impl ServingCoordinator {
                         continue;
                     }
                     let (_, stream) = streams.swap_remove(i);
-                    tracing::warn!(
-                        request_id = stream.request_id,
-                        "decode role: stream cancelled, its reply was not delivered"
-                    );
+                    role_outbox::warn_undelivered(format_args!(
+                        "decode role: request {} cancelled, its reply was not delivered",
+                        stream.request_id
+                    ));
                     scheduler.cancel_handoff(id);
                     stream.release(leases);
                 }
@@ -1232,7 +1232,7 @@ impl ServingCoordinator {
                             );
                         }
                         Err(e) => {
-                            tracing::warn!("NIXL read failed: {e}");
+                            warn_refused(format_args!("NIXL read failed: {e}"));
                             let _ = leases.transition(
                                 &peer, ticket, Phase::Cancelled, std::time::Instant::now(),
                             );
@@ -1306,6 +1306,10 @@ impl ServingCoordinator {
             self.settle_sends(scheduler, leases.as_mut(), imports, &mut streams, outbox)
                 .await;
 
+            #[cfg(test)]
+            if let Some(time) = TURN_TIME.get() {
+                tokio::time::advance(time).await;
+            }
             scheduler.decode_handoff_step();
             streams.retain_mut(|(id, stream)| {
                 let live = stream.flush(*id, outbox);
@@ -1320,8 +1324,26 @@ impl ServingCoordinator {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How long each turn of the decode role loop takes on this thread, by a
+    /// paused clock.
+    static TURN_TIME: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// How often the decode role calls [`Reservations::sweep`].
 const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Report a refused handoff. A peer can cause one per frame, so the warnings
+/// have a budget and the rest is logged at debug.
+fn warn_refused(what: std::fmt::Arguments<'_>) {
+    if handshake_warn_allowed(HandshakeWarnClass::HandoffPart) {
+        tracing::warn!("{what}");
+    } else {
+        tracing::debug!("{what}");
+    }
+}
 
 /// Queue `reply` for `peer`. If it carries a grant or asks for the next part, the
 /// grant ends with a failed delivery.

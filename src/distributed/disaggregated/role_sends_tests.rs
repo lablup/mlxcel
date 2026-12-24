@@ -20,6 +20,7 @@
 //! active stream did not wait for the other peer.
 
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::FutureExt;
@@ -43,8 +44,9 @@ use super::{
 };
 use crate::distributed::disaggregated::nixl::Policy;
 use crate::distributed::disaggregated::serving::ServingMode;
+use crate::distributed::handshake_warn::HANDSHAKE_WARN_PER_WINDOW;
 use crate::distributed::mock_transport::{MockRouter, MockTransport, MockTransportConfig};
-use crate::distributed::transport::Transport;
+use crate::distributed::transport::{Transport, TransportMessage};
 use crate::server::batch::scheduler::cycle_llama_scheduler_for_tests;
 use crate::server::model_provider::TokenMeta;
 
@@ -65,6 +67,13 @@ async fn healthy_router(net: &MockRouter) -> MockTransport {
 async fn stall(peer: &str, by: &MockTransport) {
     let filler = Control::Probe(0).encode().unwrap();
     by.send(peer, filler).await.unwrap();
+}
+
+/// [`terminal`], or a failure when an idle node never ends the request.
+async fn ended_within(router: &MockTransport, id: u64) -> ResultFrame {
+    let limit = Duration::from_secs(60);
+    let ended = tokio::time::timeout(limit, terminal(router, id)).await;
+    ended.expect("the request ends")
 }
 
 /// Hand off `kv` as request `id`, whose tokens go to `router`.
@@ -307,12 +316,91 @@ fn an_import_lost_after_its_acknowledgement_is_reported_to_the_router() {
                 next_control(&slow).await,
                 Control::Status(t, Phase::Imported) if t == ticket
             ));
-            let error = terminal(&router, 2).await.error.expect("an error result");
+            let error = ended_within(&router, 2)
+                .await
+                .error
+                .expect("an error result");
             assert!(error.contains("needed the KV blocks"), "{error}");
         })
         .await;
     });
     assert_eq!(live_blocks(&mut scheduler), before);
+}
+
+/// Count the lines of `log` with `text`: all, and those at warn.
+fn lines(log: &str, text: &str) -> (usize, usize) {
+    let found = log.lines().filter(|line| line.contains(text));
+    let warned = found.clone().filter(|line| line.contains(" WARN "));
+    (found.count(), warned.count())
+}
+
+/// One peer can cause a refusal or a failed answer with every frame. The log
+/// has them all at debug, and few as warnings.
+#[test]
+fn a_flood_of_bad_frames_does_not_fill_the_log() {
+    const FLOOD: usize = 40;
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .with_writer(Arc::new(log.reopen().unwrap()))
+        .finish();
+    let _log = tracing::subscriber::set_default(subscriber);
+    let kv = long_prefilled(&mut cycle_llama_scheduler_for_tests());
+    let mut scheduler = cycle_llama_scheduler_for_tests();
+    run_paused(async {
+        let net = Default::default();
+        let peer = with_buffer(&net, "peer", 1 << 10).await;
+        let gone = with_buffer(&net, "gone", 1 << 10).await;
+        beside(&net, &mut scheduler, native(FRAME), async {
+            let epoch = epoch(&peer).await;
+            ask(&peer, epoch, 2, &kv, true).await;
+            let ticket = granted(&peer).await;
+            // The node does not run before this peer is gone.
+            for _ in 0..FLOOD {
+                let probe = Control::Probe(1).encode().unwrap();
+                gone.send("decode", probe).await.unwrap();
+            }
+            drop(gone);
+            for _ in 0..FLOOD {
+                let unknown = TransportMessage::Control {
+                    operation: "unknown".to_owned(),
+                    payload: Vec::new().into(),
+                };
+                // Not the length that was offered.
+                let short = ticket.payload(vec![0].into());
+                let read = Control::Read(ticket, String::new()).encode().unwrap();
+                for frame in [unknown, short, read] {
+                    peer.send("decode", frame).await.unwrap();
+                }
+            }
+            until_taken(&peer).await;
+        })
+        .await;
+    });
+    let log = std::fs::read_to_string(log.path()).unwrap();
+    for text in [
+        "invalid native handoff",
+        "native handoff import refused",
+        "NIXL read rejected",
+        "frame for gone not delivered",
+    ] {
+        let (all, warned) = lines(&log, text);
+        assert_eq!(all, FLOOD, "{text}");
+        // The minute of the budget may end during the test.
+        assert!(
+            warned <= 2 * HANDSHAKE_WARN_PER_WINDOW as usize,
+            "{text}: {warned}"
+        );
+    }
+}
+
+/// Wait until the decode node has taken every frame of `peer` so far.
+async fn until_taken(peer: &MockTransport) {
+    let probe = Control::Probe(1).encode().unwrap();
+    peer.send("decode", probe).await.unwrap();
+    while !matches!(next_control(peer).await, Control::Capabilities(..)) {}
 }
 
 /// A peer that never reads its answers keeps asking.
@@ -508,7 +596,7 @@ fn a_stop_keeps_an_import_that_is_being_acknowledged() {
                 shutdown.stop.cancel();
                 let start = Instant::now();
                 if drain.is_zero() {
-                    let ended = terminal(&router, 2).await;
+                    let ended = ended_within(&router, 2).await;
                     assert!(ended.error.unwrap().contains("shutting down"));
                     return start;
                 }

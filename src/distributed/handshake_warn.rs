@@ -51,9 +51,12 @@
 //!   teardown wait (#2782). A stage still finishing a long forward misses
 //!   that wait while healthy and applies the frame anyway, so one line per
 //!   command and stage unthrottled was noise.
-//! - [`HandshakeWarnClass::HandoffPart`]: a part of a KV handoff a decode node
-//!   refused (#4304). Only an authenticated peer with a grant can cause one,
-//!   but it can ask for grants in a loop.
+//! - [`HandshakeWarnClass::HandoffPart`]: a frame or a part of a KV handoff a
+//!   decode node refused (#4304, #4385). Only an authenticated peer can cause
+//!   one, but it can send them in a loop.
+//! - [`HandshakeWarnClass::Undelivered`]: an answer or a result a decode node
+//!   could not deliver (#4385). A peer that asks and does not listen causes one
+//!   per frame. Its own class, so that refused frames do not hide a lost router.
 //!
 //! Each class has its own window of [`HANDSHAKE_WARN_PER_WINDOW`] warnings
 //! per [`HANDSHAKE_WARN_WINDOW`]. When a window rolls over and the previous
@@ -114,12 +117,14 @@ pub(crate) enum HandshakeWarnClass {
     /// A teardown command a stage did not acknowledge within the short
     /// teardown wait (#2782).
     TeardownAck,
-    /// A refused part of a disaggregated KV handoff (#4304).
+    /// A refused frame or part of a disaggregated KV handoff (#4304).
     HandoffPart,
+    /// An answer or a result a decode node could not deliver (#4385).
+    Undelivered,
 }
 
 /// Number of classes, one window slot each.
-const CLASS_COUNT: usize = 7;
+const CLASS_COUNT: usize = 8;
 
 impl HandshakeWarnClass {
     fn index(self) -> usize {
@@ -131,6 +136,7 @@ impl HandshakeWarnClass {
             Self::StageDrop => 4,
             Self::TeardownAck => 5,
             Self::HandoffPart => 6,
+            Self::Undelivered => 7,
         }
     }
 }
@@ -145,6 +151,7 @@ impl fmt::Display for HandshakeWarnClass {
             Self::StageDrop => "stage-drop",
             Self::TeardownAck => "teardown-ack",
             Self::HandoffPart => "handoff-part",
+            Self::Undelivered => "undelivered",
         })
     }
 }

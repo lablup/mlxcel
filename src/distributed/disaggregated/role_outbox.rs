@@ -33,6 +33,7 @@ use tokio::time::Instant;
 use tokio::time::error::Elapsed;
 
 use super::{REPLY_LIMIT, Ticket};
+use crate::distributed::handshake_warn::{HandshakeWarnClass, handshake_warn_allowed};
 use crate::distributed::transport::{Transport, TransportMessage};
 
 /// Bytes queued for one peer. A frame past that fails like an undeliverable one.
@@ -91,8 +92,6 @@ struct Queue<'a> {
     waiting: VecDeque<Queued>,
     /// The size of `sending` and `waiting`.
     bytes: usize,
-    /// A frame was refused at [`PEER_BYTES`], which is logged once.
-    full: bool,
 }
 
 impl<'a> Queue<'a> {
@@ -131,14 +130,15 @@ impl<'a> Queue<'a> {
             self.sending = None;
             let error = match result {
                 Ok(Ok(())) => {
-                    self.full = false;
                     report(sent, peer, after, None);
                     continue;
                 }
                 Ok(Err(error)) => format!("{error:#}"),
                 Err(_) => "reply deadline exceeded".to_owned(),
             };
-            tracing::warn!(%peer, "decode role: frame not delivered: {error}");
+            warn_undelivered(format_args!(
+                "decode role: frame for {peer} not delivered: {error}"
+            ));
             report(sent, peer, after, Some(&error));
             if started.elapsed() >= REPLY_LIMIT {
                 // Do not spend as long on each of the others.
@@ -192,6 +192,16 @@ pub(super) struct Outbox<'a> {
     sent: Vec<Sent>,
 }
 
+/// Report a failed delivery. A peer can cause one per frame, so the warnings
+/// have a budget and the rest is logged at debug.
+pub(super) fn warn_undelivered(what: std::fmt::Arguments<'_>) {
+    if handshake_warn_allowed(HandshakeWarnClass::Undelivered) {
+        tracing::warn!("{what}");
+    } else {
+        tracing::debug!("{what}");
+    }
+}
+
 impl<'a> Outbox<'a> {
     pub fn new(transport: &'a dyn Transport) -> Self {
         Self {
@@ -207,7 +217,9 @@ impl<'a> Outbox<'a> {
         let message = match message {
             Ok(message) => message,
             Err(error) => {
-                tracing::warn!(%peer, "decode role: frame not encoded: {error:#}");
+                warn_undelivered(format_args!(
+                    "decode role: frame for {peer} not encoded: {error:#}"
+                ));
                 report(&mut self.sent, peer, after, Some(&format!("{error:#}")));
                 return;
             }
@@ -215,9 +227,7 @@ impl<'a> Outbox<'a> {
         let size = message.payload_size() + FRAME_OVERHEAD;
         let queue = self.queues.entry(peer.to_owned()).or_default();
         if queue.bytes + size > PEER_BYTES {
-            if !std::mem::replace(&mut queue.full, true) {
-                tracing::warn!(%peer, "decode role: too much is queued for this peer");
-            }
+            warn_undelivered(format_args!("decode role: too much is queued for {peer}"));
             report(&mut self.sent, peer, after, Some("too much is queued"));
             return;
         }
@@ -238,7 +248,9 @@ impl<'a> Outbox<'a> {
                 break;
             };
             if let Some(mut queue) = self.queues.remove(&slowest) {
-                tracing::warn!(peer = %slowest, "decode role: too much is queued, giving up this peer");
+                warn_undelivered(format_args!(
+                    "decode role: too much is queued, giving up {slowest}"
+                ));
                 queue.fail(&slowest, "too much is queued", &mut self.sent);
             }
         }

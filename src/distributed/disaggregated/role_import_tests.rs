@@ -33,7 +33,7 @@ use super::role_shutdown::RoleShutdown;
 use super::role_shutdown_tests::{
     ENDLESS, endpoint, metadata, next_control, node, prefilled, reserve, run, terminal,
 };
-use super::{Control, Phase, ResultFrame, Ticket, control_parts, native_handoff};
+use super::{Control, Phase, ResultFrame, TURN_TIME, Ticket, control_parts, native_handoff};
 use crate::distributed::disaggregated::nixl::Policy;
 use crate::distributed::disaggregated::serving::ServingMode;
 use crate::distributed::disaggregated::serving_protocol::CANCEL_REQUEST;
@@ -868,18 +868,13 @@ fn slow_turns_do_not_shut_out_new_frames() {
         let shutdown = RoleShutdown::default();
         let peers = async {
             start_stream_within(&prefill, &short, ENDLESS, FRAME).await;
-            // Each turn of the loop polls this once, and so takes this long.
-            let slow = async {
-                for _ in 0..30 {
-                    tokio::time::advance(Duration::from_millis(1100)).await;
-                }
-            };
-            tokio::select! {
-                biased;
-                _ = epoch(&other) => {}
-                () = slow => panic!("the frame is not taken"),
-            }
+            TURN_TIME.set(Some(Duration::from_millis(1100)));
+            // The housekeeping is due by now.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let answered = tokio::time::timeout(Duration::from_secs(30), epoch(&other)).await;
+            TURN_TIME.set(None);
             shutdown.stop.cancel();
+            answered.expect("the frame is taken");
         };
         let (status, ()) = tokio::join!(
             decode.run_decode_role_networked(&mut scheduler, &shutdown),
