@@ -899,13 +899,17 @@ Plan for these when prompts are long:
   which covers `--ctx-size` and the number of slots (issue #4374). On an M1 Ultra
   with other work running, 0.8 GiB beside an active stream took about 0.25
   seconds with storage for 16,384 tokens and 0.3 seconds with storage for
-  327,680. The longest pause was typically 0.03 to 0.07 seconds.
+  327,680. The longest pause was typically 0.03 to 0.07 seconds, and in the
+  worst runs 0.13 seconds (a median of four) and once 0.5 seconds.
 - **First import after an idle time (macOS)**: after about a second without GPU
-  work, macOS drops the GPU mapping of the KV pool, and the next import or decode
-  step restores it. With storage for 327,680 tokens (38 GB for Qwen3 0.6B) this
-  added about 0.6 seconds to an import of any size. The MLX setting
-  `MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS=250` avoided it in a test, and keeps
-  that memory wired while the server is idle. It is off by default.
+  work, macOS drops the GPU mapping of the KV pool, and the next GPU work waits
+  until it is back. That took 0.6 to 1.3 seconds with storage for 327,680 tokens
+  (38 GB for Qwen3 0.6B). While a grant waits for its KV and no stream is active,
+  the decode node therefore submits a tiny GPU operation twice a second, and the
+  mapping comes back during the prefill and the transfer. A short prompt arrives
+  before that is done and still waits for most of it. The MLX setting
+  `MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS=250` avoids the wait, and keeps that
+  memory wired while the server is idle. It is off by default.
 - **One import at a time**: a decode node imports one handoff at a time. An
   import takes all its KV blocks at the start. If an active stream then needs a
   block and none is left, the import ends with an error.
@@ -919,9 +923,12 @@ Plan for these when prompts are long:
   about 20 seconds after the reservation, or in the middle of the payload, frees
   the slot and tells the prefill node (issue #4374). It counts the bytes of a
   frame while they arrive, so a slow link keeps its slot as long as anything
-  arrives, whatever the size of the payload. With NIXL, the request to read the
-  payload must come within the same time, and a read in progress is not
-  interrupted. This works with older prefill nodes too.
+  arrives, whatever the size of the payload. A frame that has arrived and waits
+  for the decode loop counts too. This works with older prefill nodes. With NIXL,
+  the request to read the payload must come within the same time. A read in
+  progress is not interrupted, so a prefill node that dies during one holds the
+  slot for up to 58 seconds after the reservation. A connection whose frame stops
+  in the middle for 60 seconds is closed.
 
 Upgrade prefill and decode nodes together. A decode node without multi-part
 handoffs keeps the one-frame limit, which a newer prefill node learns after it has
@@ -1043,6 +1050,9 @@ including a different wheel for the same release, can fail these checks.
   The worker validates the grant and digest, restores KV and synchronizes
   before acknowledging import and scheduling decode. This is neither RDMA
   nor direct GPU transfer.
+- The source helper has to start and register the payload within about 20
+  seconds of the grant, because nothing reaches the decode node before the
+  descriptor. After that the decode node gives the grant up.
 - A cancelled read retains its budget while draining. The receiver discards
   late data and reaps a timed-out reader before returning capacity. The
   source holds its registration until import acknowledgement or kills
