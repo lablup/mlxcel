@@ -86,13 +86,28 @@ pub(super) fn mtp_prefill_captures_snapshots(model: &LoadedModel) -> bool {
 /// `run_mtp_burst` threads the capture into its adapter (#4337); the DFlash
 /// burst takes none.
 ///
+/// The legacy arm builds the capture before `run_mtp_burst` checks the
+/// exactness gate ([`mtp_capable_target`]), so the gate is checked here too,
+/// as the tick slice checks it before slice 0. A pairing it declines (Qwen 3.5
+/// off Metal, a block width the probe declines) serves every request
+/// classically, and a capture built for it would copy the prompt prefix on
+/// every request and be dropped unfilled. The verdict is memoized per model
+/// and width, so the check is a lookup.
+///
+/// [`mtp_capable_target`]: crate::server::batch::speculative_burst::mtp_capable_target
+///
 /// Used by: the legacy B=1 burst arm.
 pub(super) fn legacy_burst_takes_prefill_capture(
     model: &LoadedModel,
     dispatch: &crate::server::SpeculativeDispatch,
 ) -> bool {
-    matches!(dispatch, crate::server::SpeculativeDispatch::Mtp { .. })
+    let crate::server::SpeculativeDispatch::Mtp { block_size, .. } = dispatch else {
+        return false;
+    };
+    let block_size = *block_size as usize;
+    block_size >= 2
         && mtp_prefill_captures_snapshots(model)
+        && crate::server::batch::speculative_burst::mtp_capable_target(model, block_size)
 }
 
 /// Whether a burst on `model` also captures the prompt-end state of a request

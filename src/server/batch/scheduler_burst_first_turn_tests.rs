@@ -25,7 +25,9 @@
 //!
 //! Each test runs the same three turns on a classic scheduler and on an MTP
 //! scheduler over the same tiny model and compares, per turn, the reply, the
-//! cached-token count, and the source the warm-up for the next turn restores.
+//! cached-token count, the snapshot and state-checkpoint entries and bytes
+//! the store holds once the turn finished, and the source the warm-up for the
+//! next turn restores.
 //! The Mellum and Nemotron-H tests run on the tick slice and on the legacy
 //! run-to-completion burst (`MLXCEL_MTP_TICK_SLICE=0`), whose arms of
 //! `run_mtp_burst` thread the capture separately.
@@ -39,9 +41,35 @@ use super::*;
 struct Turn {
     generated: Vec<i32>,
     cached_tokens: usize,
+    /// What the store holds once the turn finished, before the warm-up runs.
+    stored: StoreFootprint,
     /// The stored entry, and the length it matches, that the #1144 warm-up
     /// for the next turn's history restores.
     warmup_source: Option<(SnapshotOrigin, usize)>,
+}
+
+/// The snapshot and state-checkpoint entries a store holds, and their bytes,
+/// as the store accounts them against its budget. Equal on both schedulers
+/// means the burst's captures cost the store what classic serving's
+/// snapshots cost it, no more (an extra entry, a wider buffer) and no less.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StoreFootprint {
+    snapshot_entries: usize,
+    snapshot_bytes: usize,
+    checkpoint_entries: usize,
+    checkpoint_bytes: usize,
+}
+
+impl StoreFootprint {
+    fn of(store: &PromptCacheStore) -> Self {
+        let stats = store.stats();
+        Self {
+            snapshot_entries: stats.snapshot_entries,
+            snapshot_bytes: stats.snapshot_bytes,
+            checkpoint_entries: stats.state_checkpoint_entries,
+            checkpoint_bytes: stats.state_checkpoint_bytes,
+        }
+    }
 }
 
 /// Serve three chat turns as a server would: turn 1 without a history
@@ -56,6 +84,7 @@ fn three_turn_trace(sched: &mut BatchScheduler, store: &PromptCacheStore) -> (Ve
     for _ in 0..3 {
         let result = run_mellum_chat(sched, &prompt_tokens, history.as_deref(), 6);
         all_speculative &= result.speculative.is_some();
+        let stored = StoreFootprint::of(store);
         // The next turn's history as `submit_next_turn_warmup` queues it: the
         // conversation re-rendered with the reply, without a generation
         // prompt.
@@ -72,6 +101,7 @@ fn three_turn_trace(sched: &mut BatchScheduler, store: &PromptCacheStore) -> (Ve
         turns.push(Turn {
             generated: result.generated_token_ids,
             cached_tokens: result.cached_tokens,
+            stored,
             warmup_source,
         });
         prompt_tokens = next_history.clone();
@@ -116,11 +146,20 @@ fn assert_burst_matches_classic(
         "{name}: every turn runs as an MTP burst on the {path}"
     );
 
-    // Turn 1 has no history boundary: the warm-up restores the prompt end.
+    // Turn 1 has no history boundary: the warm-up restores the prompt end,
+    // the one entry the turn stored.
     assert_eq!(
         classic_turns[0].warmup_source,
         Some((SnapshotOrigin::Completion, 16)),
         "{name}: classic stores the prompt end of turn 1"
+    );
+    assert_eq!(
+        classic_turns[0].stored.snapshot_entries, 1,
+        "{name}: classic turn 1 stores one snapshot"
+    );
+    assert!(
+        classic_turns[0].stored.snapshot_bytes > 0,
+        "{name}: the store accounts turn 1's snapshot bytes"
     );
     for (turn, (classic, mtp)) in classic_turns.iter().zip(&mtp_turns).enumerate() {
         assert_eq!(

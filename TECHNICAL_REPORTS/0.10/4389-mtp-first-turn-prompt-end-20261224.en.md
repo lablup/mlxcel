@@ -64,6 +64,7 @@ The Mellum thinking-off turn 3 is not the snapshot rule. Both servers stored and
 
 - GB10, CUDA release test binary, `MLX_ENABLE_TF32=0 --test-threads=1`: `scheduler_burst` 22, `mtp_prefill_capture` 9, `prompt_end` 7, `burst_donation` 1, `speculative_burst` 80, `speculative_slice` 27 and `qwen3_5_mtp_yarn` 6 tests pass. The three-turn tests were also run with temporary switches that restored the Qwen4-only gate or left the capture out of the Mellum and Nemotron-H legacy arms, with the results in section 2; the switches are not in the PR.
 - `cargo clippy --release --features cuda --lib --tests -- -D warnings`, `cargo fmt --all -- --check` and `make verify-used-by` pass.
+- Security and performance review: the burst's prompt-end capture goes through the prompt-cache context, key and memory gates classic serving's snapshot goes through, and its copies share the live buffers, so a first turn's stored entry costs what classic's costs. The three-turn tests also compare the store's snapshot and state-checkpoint entries and bytes after every turn, equal on both schedulers. The legacy burst builds its capture only past the exactness gate, as the tick slice does, so a declined pairing copies no prompt prefix per request. `scheduler_burst mtp_prefill_capture prompt_end burst_donation speculative_burst speculative_slice burst_prefill_capture`: 138 passed.
 
 ## 6. Caveats and Follow-ups
 

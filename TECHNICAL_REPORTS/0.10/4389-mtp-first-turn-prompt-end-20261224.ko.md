@@ -64,6 +64,7 @@ Mellum thinking off의 턴 3 차이는 snapshot 규칙 때문이 아니다. 두 
 
 - GB10, CUDA release 테스트 바이너리, `MLX_ENABLE_TF32=0 --test-threads=1`: `scheduler_burst` 22개, `mtp_prefill_capture` 9개, `prompt_end` 7개, `burst_donation` 1개, `speculative_burst` 80개, `speculative_slice` 27개, `qwen3_5_mtp_yarn` 6개 테스트 통과. 3턴 테스트는 Qwen4 전용 gate를 되살리거나 Mellum과 Nemotron-H legacy arm에서 capture를 빼는 임시 스위치로도 실행했으며 결과는 2절에 있다. 이 스위치들은 PR에 포함되지 않는다.
 - `cargo clippy --release --features cuda --lib --tests -- -D warnings`, `cargo fmt --all -- --check`, `make verify-used-by` 통과.
+- 보안 및 성능 검토: burst의 prompt-end capture는 classic snapshot과 같은 prompt-cache context, key, 메모리 gate를 거치고, 복사본은 live buffer를 공유하므로 첫 턴이 저장하는 entry의 비용은 classic과 같다. 3턴 테스트는 매 턴 뒤 store의 snapshot과 state checkpoint entry 수와 바이트도 비교하며, 두 scheduler에서 같다. legacy burst는 tick slice처럼 exactness gate를 통과한 뒤에만 capture를 만들므로, 거절된 pairing은 요청마다 prompt prefix를 복사하지 않는다. `scheduler_burst mtp_prefill_capture prompt_end burst_donation speculative_burst speculative_slice burst_prefill_capture`: 138개 통과.
 
 ## 6. 주의 사항과 후속 작업
 
