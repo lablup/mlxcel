@@ -25,7 +25,7 @@ use mlxcel_core::sampling_row_step::AcceptedFeedback;
 use tokio_util::sync::CancellationToken;
 
 use super::role_shutdown::RoleShutdown;
-use super::{Control, Phase, ResultFrame, ServingCoordinator, native_handoff};
+use super::{Control, Outbox, Phase, ResultFrame, ServingCoordinator, native_handoff};
 use crate::distributed::disaggregated::handoff_impl::{handoff_payload, send_handoff_payload};
 use crate::distributed::disaggregated::nixl::Policy;
 use crate::distributed::disaggregated::serving::ServingMode;
@@ -39,6 +39,8 @@ use crate::server::batch::scheduler::{
     chunked_cycle_llama_scheduler_for_tests, cycle_llama_scheduler_for_tests,
 };
 
+/// The listener of the router. A handoff is refused unless it names an address.
+pub(super) const ROUTER: &str = "127.0.0.1:9870";
 /// A budget no test decodes to the end: the model never emits a stop token.
 pub(super) const ENDLESS: u64 = 1_000_000;
 /// Longer than any test runs, so a loop that waits for it fails the watchdog.
@@ -58,7 +60,7 @@ pub(super) fn metadata(request_id: u64, max_tokens: u64) -> DecodeMetaFrame {
         request_id,
         max_tokens,
         sampling: sampling_to_serializable(&SamplingConfig::greedy()),
-        reply_to: "router".to_owned(),
+        reply_to: ROUTER.to_owned(),
     }
 }
 
@@ -122,7 +124,7 @@ pub(super) fn prefill_request(request_id: u64, prompt_tokens: Vec<i32>) -> Trans
         prompt_tokens,
         sampling: sampling_to_serializable(&SamplingConfig::greedy()),
         max_tokens: 8,
-        reply_to: "router".to_owned(),
+        reply_to: ROUTER.to_owned(),
         decode_target: None,
     }
     .encode()
@@ -170,7 +172,7 @@ fn a_stopping_decode_node_finishes_its_streams_and_refuses_new_ones() {
     let (kv, _) = prefilled(&mut scheduler);
     run(async {
         let net = MockRouter::new();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         let prefill = endpoint(&net, "prefill").await;
         let half = endpoint(&net, "half").await;
         let decode = node(&net, ServingMode::DecodeOnly, "decode").await;
@@ -222,7 +224,7 @@ fn a_stopping_decode_node_ends_an_unfinished_stream_at_the_bound() {
     for drain in [Duration::from_millis(300), Duration::ZERO] {
         run(async {
             let net = MockRouter::new();
-            let router = endpoint(&net, "router").await;
+            let router = endpoint(&net, ROUTER).await;
             let prefill = endpoint(&net, "prefill").await;
             let decode = node(&net, ServingMode::DecodeOnly, "decode").await;
             let shutdown = RoleShutdown {
@@ -264,7 +266,7 @@ fn a_stopping_native_decode_node_rejects_grants_and_still_hears_cancellations() 
     let (kv, feedback) = prefilled(&mut scheduler);
     run(async {
         let net = MockRouter::new();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         let prefill = endpoint(&net, "prefill").await;
         let waiting = endpoint(&net, "waiting").await;
         let layout = [7; 32];
@@ -282,7 +284,7 @@ fn a_stopping_native_decode_node_rejects_grants_and_still_hears_cancellations() 
         let request = |id| native_handoff::Request {
             router_epoch: 9,
             id,
-            tenant: *blake3::hash(b"router").as_bytes(),
+            tenant: *blake3::hash(ROUTER.as_bytes()).as_bytes(),
         };
 
         let peers = async {
@@ -375,7 +377,7 @@ fn a_stopping_prefill_node_completes_its_handoff_and_refuses_the_queue() {
     let mut scheduler = cycle_llama_scheduler_for_tests();
     run(async {
         let net = MockRouter::new();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         // One slot: the metadata fills it, so the KV send blocks until this
         // test reads the metadata.
         let decode = MockTransport::new(
@@ -427,7 +429,7 @@ fn a_stopping_prefill_node_bounds_the_prompt_it_is_computing() {
         let before = chunks();
         run(async {
             let net = MockRouter::new();
-            let router = endpoint(&net, "router").await;
+            let router = endpoint(&net, ROUTER).await;
             let decode = endpoint(&net, "decode").await;
             let prefill = node(&net, ServingMode::PrefillOnly, "prefill").await;
             let shutdown = RoleShutdown {
@@ -472,14 +474,14 @@ fn a_stopping_prefill_node_bounds_the_prompt_it_is_computing() {
     }
 }
 
-/// Every reader of four active streams stalls. The stop takes effect at the
-/// next stream, not after each of them has used up its reply deadline.
+/// Every reader of four active streams stalls. The stop does not wait until each
+/// of them has used up its reply deadline.
 #[test]
 fn a_stop_between_stalled_streams_does_not_wait_for_each_of_them() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut scheduler = cycle_llama_scheduler_for_tests();
     let (kv, _) = prefilled(&mut scheduler);
-    // A paused clock moves only while the loop waits on a stalled reader.
+    // The peers move the clock: the loop never waits while a stream is active.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .start_paused(true)
@@ -512,15 +514,16 @@ fn a_stop_between_stalled_streams_does_not_wait_for_each_of_them() {
         let (status, ()) = tokio::join!(
             decode.run_decode_role_networked(&mut scheduler, &shutdown),
             async {
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                for _ in 0..100 {
+                    tokio::time::advance(Duration::from_millis(10)).await;
+                }
                 shutdown.stop.cancel();
             }
         );
         status.expect("a requested stop is not an error");
-        // One reply deadline for the stream being sent, one for the error
-        // results, which go out together. Four in a row would take 12 s.
+        // One reply deadline for all four. In a row they would take 12 s.
         let elapsed = started.elapsed();
-        assert!(elapsed < Duration::from_secs(8), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
     });
     assert!(!scheduler.decode_handoff_step(), "a row was left active");
 }
@@ -577,7 +580,7 @@ fn a_stopping_networked_decode_node_answers_only_the_sender() {
     let (kv, feedback) = prefilled(&mut scheduler);
     run(async {
         let net = MockRouter::new();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         let peer = endpoint(&net, "peer").await;
         let forged = |request_id| metadata(request_id, 8).encode().unwrap();
         let probe = |attempt| Control::Probe(attempt).encode().unwrap();
@@ -613,7 +616,7 @@ fn a_stopping_networked_decode_node_answers_only_the_sender() {
                 request: native_handoff::Request {
                     router_epoch: 9,
                     id: 1,
-                    tenant: *blake3::hash(b"router").as_bytes(),
+                    tenant: *blake3::hash(ROUTER.as_bytes()).as_bytes(),
                 },
                 layout,
                 prompt: 4,
@@ -654,7 +657,7 @@ fn a_prefill_node_answers_only_the_sender() {
     let mut scheduler = cycle_llama_scheduler_for_tests();
     run(async {
         let net = MockRouter::new();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         let peer = endpoint(&net, "peer").await;
         let _decode = endpoint(&net, "decode").await;
         let prefill = node(&net, ServingMode::PrefillOnly, "prefill").await;
@@ -694,8 +697,9 @@ fn refusing_a_full_queue_is_bounded_in_time() {
             (0..200).map(|_| ("peer".to_owned(), probe())).collect();
         for queued in [queued, native_handoff::Inbox::new()] {
             let started = Instant::now();
+            let mut outbox = Outbox::new(decode.transport.clone());
             decode
-                .refuse_received(Vec::new(), queued, |_, _| {
+                .refuse_received(&mut outbox, queued, |_, _| {
                     std::thread::sleep(Duration::from_millis(20));
                     None
                 })

@@ -68,6 +68,8 @@ pub struct MockRouter {
     inner: Arc<RwLock<RouterInner>>,
     /// What each `(sender, receiver)` has transferred.
     arrived: Arc<std::sync::Mutex<HashMap<(String, String), Arrived>>>,
+    /// How long a send to a node takes, and whether it succeeds then.
+    slow: Arc<std::sync::Mutex<HashMap<String, (Duration, bool)>>>,
 }
 
 #[derive(Default)]
@@ -105,7 +107,14 @@ impl MockRouter {
                 partitioned: std::collections::HashSet::new(),
             })),
             arrived: Arc::default(),
+            slow: Arc::default(),
         }
+    }
+
+    /// Let every send to `to` take `delay` from now on, and then succeed or fail.
+    pub fn slow_sends(&self, to: &str, delay: Duration, succeed: bool) {
+        let mut slow = self.slow.lock().expect("slow nodes");
+        slow.insert(to.to_owned(), (delay, succeed));
     }
 
     /// Simulate `bytes` bytes of an incomplete frame that arrive at `to`.
@@ -133,6 +142,13 @@ impl MockRouter {
 
     /// Route a message from `from_addr` to `to_addr`.
     async fn route(&self, from_addr: &str, to_addr: &str, msg: TransportMessage) -> Result<()> {
+        let slow = self.slow.lock().expect("slow nodes").get(to_addr).copied();
+        if let Some((delay, succeed)) = slow {
+            tokio::time::sleep(delay).await;
+            if !succeed {
+                bail!("peer {to_addr} refused the connection");
+            }
+        }
         let inner = self.inner.read().await;
 
         // Check partitions.
