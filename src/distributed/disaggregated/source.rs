@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::distributed::pending_handshakes::source_key;
 
 /// Where a peer connects from: its IPv4 address or IPv6 /64.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum Source {
     Address(IpAddr),
     /// A transport that does not name its peers by address.
@@ -42,13 +42,17 @@ impl Source {
     }
 }
 
-/// The limit that refused a reservation, with its value.
+/// The limit that refused a reservation or ended a grant, with its value. A node
+/// that does not know a variant cannot decode the answer, so a new one needs a new
+/// field in the offer.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SourceLimit {
     /// Reservations of one source that wait for a decode row.
     Waiting(u32),
     /// Grants of one source whose tickets have not expired, ended ones included.
     Grants(u32),
+    /// The bytes per second that a grant needs while another source waits.
+    Pace(u64),
 }
 
 /// The text reaches the client, so it does not name the address.
@@ -62,6 +66,11 @@ impl fmt::Display for SourceLimit {
             Self::Grants(max) => write!(
                 f,
                 "the decode node granted {max} handoffs to the prefill node's address within a minute, its limit per address"
+            ),
+            Self::Pace(least) => write!(
+                f,
+                "the KV arrived at less than {} KiB/s, the least that the decode node accepts while a node at another address waits",
+                least.div_ceil(1024)
             ),
         }
     }
@@ -83,14 +92,24 @@ pub(super) struct Pace {
     arrived: u64,
 }
 
+/// The pace that `payload` bytes need, in bytes per sweep.
+pub(super) fn pace(payload: u64) -> u64 {
+    (payload / TRANSFER_SECONDS).max(MIN_PACE)
+}
+
 impl Pace {
-    /// Count one sweep in which `bytes` arrived. What the first one sees may be
-    /// older than the grant.
-    pub fn sweep(&mut self, bytes: u64) {
-        if self.sweeps > 0 {
-            self.arrived = self.arrived.saturating_add(bytes);
+    /// Count one sweep in which `bytes` arrived for a grant of `payload` bytes.
+    ///
+    /// It does not count as time while a frame of the payload waits for the role
+    /// loop: the sender has done its part. `queued` is the size of such frames.
+    /// Tiny ones do not stop the clock, or a peer could stop it for nothing. The
+    /// last frame of a payload may be tiny.
+    pub fn sweep(&mut self, bytes: u64, queued: u64, payload: u64) {
+        self.arrived = self.arrived.saturating_add(bytes);
+        let last = queued > 0 && self.arrived >= payload;
+        if queued < MIN_PACE && !last {
+            self.sweeps += 1;
         }
-        self.sweeps += 1;
     }
 
     /// Whether so little of `payload` arrived that, at this pace, the ticket
@@ -98,7 +117,6 @@ impl Pace {
     /// too, whatever else its peer sends.
     pub fn is_too_slow(&self, payload: u64) -> bool {
         let due = u64::from(self.sweeps.saturating_sub(PACE_GRACE_SWEEPS));
-        let pace = (payload / TRANSFER_SECONDS).max(MIN_PACE);
-        due.saturating_mul(pace) > self.arrived.min(payload)
+        due.saturating_mul(pace(payload)) > self.arrived.min(payload)
     }
 }

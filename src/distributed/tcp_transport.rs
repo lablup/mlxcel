@@ -250,6 +250,8 @@ impl TcpTransport {
             )?),
             None => None,
         };
+        #[cfg(unix)]
+        raise_descriptor_limit();
         let listener = TcpListener::bind(&config.bind_address)
             .await
             .with_context(|| format!("failed to bind TCP listener on {}", config.bind_address))?;
@@ -595,9 +597,15 @@ async fn accept_loop(
                             None => match connections.try_acquire(peer_addr.ip()) {
                                 Ok(permit) => (Some(permit), None),
                                 Err(refusal) => {
-                                    tracing::warn!(
-                                        "Rejecting connection from {peer_addr}: {refusal}"
-                                    );
+                                    if handshake_warn_allowed(HandshakeWarnClass::AtCapacity) {
+                                        tracing::warn!(
+                                            "Rejecting connection from {peer_addr}: {refusal}"
+                                        );
+                                    } else {
+                                        tracing::debug!(
+                                            "Rejecting connection from {peer_addr}: {refusal}"
+                                        );
+                                    }
                                     drop(stream);
                                     continue;
                                 }
@@ -753,18 +761,51 @@ impl Accept for TcpListener {
     }
 }
 
-/// How long to wait after a failed `accept`. Most errors mean that the process or
-/// the host is out of something, such as file descriptors, and last a while. One
-/// about the connection itself says nothing about the next, and anybody can cause
-/// it, so it must not hold up other peers.
+/// How long to wait after a failed `accept`. If the process or the host is out of
+/// file descriptors or memory, that lasts a while. Any other error may be about
+/// the one connection, which anybody can cause, so it must not hold up the other
+/// peers. Such errors have many codes: macOS can report a client that is gone
+/// already as `EINVAL`.
 fn accept_retry_wait(error: &std::io::Error) -> std::time::Duration {
-    use std::io::ErrorKind;
-    std::time::Duration::from_millis(match error.kind() {
-        ErrorKind::ConnectionAborted
-        | ErrorKind::ConnectionReset
-        | ErrorKind::ConnectionRefused => 5,
-        _ => 500,
-    })
+    #[cfg(unix)]
+    let exhausted = [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM];
+    // WSAEMFILE and WSAENOBUFS.
+    #[cfg(windows)]
+    let exhausted = [10024, 10055];
+    let exhausted = error.raw_os_error().is_some_and(|e| exhausted.contains(&e));
+    std::time::Duration::from_millis(if exhausted { 500 } else { 5 })
+}
+
+/// The file descriptors a node asks for: its connections in both directions, with
+/// room for its HTTP clients and files. Below the 10,240 that macOS allows.
+#[cfg(unix)]
+const DESCRIPTORS: libc::rlim_t = 4096;
+
+/// Raise the soft limit on file descriptors to [`DESCRIPTORS`], or as far as the
+/// hard limit allows. The default of a macOS shell is 256, fewer than the
+/// connections one source may open (#4386).
+#[cfg(unix)]
+fn raise_descriptor_limit() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the call writes one `rlimit` to the valid pointer.
+    let known = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0;
+    let wanted = DESCRIPTORS.min(limit.rlim_max);
+    if !known || limit.rlim_cur >= wanted {
+        return;
+    }
+    let before = std::mem::replace(&mut limit.rlim_cur, wanted);
+    // SAFETY: the call reads one `rlimit` from the valid pointer.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } == 0 {
+        tracing::info!("raised the limit on open files from {before} to {wanted}");
+    } else {
+        tracing::warn!(
+            "the limit on open files stays at {before}: {}",
+            std::io::Error::last_os_error()
+        );
+    }
 }
 
 /// Accept a connection and let the kernel watch it: see [`enable_keepalive`].
@@ -828,7 +869,8 @@ async fn handle_connection(
                     Ok((kind, payload)) => {
                         match kind {
                             MessageKind::TensorData | MessageKind::Control => {
-                                let waiting = connection.frame();
+                                let tensor = kind == MessageKind::TensorData;
+                                let waiting = connection.frame(if tensor { payload.len() } else { 0 });
                                 // Closed only by the shutdown.
                                 let Ok(budget) = inbound_budget
                                     .clone()

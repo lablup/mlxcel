@@ -154,6 +154,7 @@ fn classifies_handshake_errors() {
     assert_eq!(HandshakeWarnClass::TeardownAck.to_string(), "teardown-ack");
     assert_eq!(HandshakeWarnClass::HandoffPart.to_string(), "handoff-part");
     assert_eq!(HandshakeWarnClass::AcceptError.to_string(), "accept-error");
+    assert_eq!(HandshakeWarnClass::SourceLimit.to_string(), "source-limit");
 }
 
 /// An authenticated frame of an unknown kind is a diagnostic (a

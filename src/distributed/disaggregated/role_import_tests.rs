@@ -38,6 +38,7 @@ use crate::distributed::disaggregated::ServingCoordinator;
 use crate::distributed::disaggregated::nixl::Policy;
 use crate::distributed::disaggregated::serving::ServingMode;
 use crate::distributed::disaggregated::serving_protocol::CANCEL_REQUEST;
+use crate::distributed::disaggregated::source::SourceLimit;
 use crate::distributed::mock_transport::{MockRouter, MockTransport, MockTransportConfig};
 use crate::distributed::transport::{Transport, TransportMessage};
 use crate::server::batch::BatchScheduler;
@@ -583,7 +584,10 @@ fn a_node_on_another_host_gets_a_slot_from_a_slow_one() {
             assert!(silent(&same, &router).await);
             let refused = holders.iter().map(|holder| async {
                 let answer = tokio::time::timeout(Duration::from_millis(100), next_control(holder));
-                usize::from(matches!(answer.await, Ok(Control::Reject(_))))
+                usize::from(matches!(
+                    answer.await,
+                    Ok(Control::Limited(_, SourceLimit::Pace(_)))
+                ))
             });
             let refused = futures::future::join_all(refused).await;
             assert_eq!(refused.iter().sum::<usize>(), 1);
@@ -815,7 +819,7 @@ fn an_abandoned_parse_delays_the_next_one() {
             ask(&second, epoch, 3, &kv, true).await;
             let ticket = granted(&second).await;
             ask(&third, epoch, 4, &kv, true).await;
-            assert!(matches!(next_control(&third).await, Control::Reject(4)));
+            assert!(silent(&third, &router).await);
             send_kv(&second, ticket, &kv).await;
             assert!(silent(&second, &router).await);
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -826,7 +830,12 @@ fn an_abandoned_parse_delays_the_next_one() {
                 next_control(&second).await,
                 Control::Status(t, Phase::Imported) if t == ticket
             ));
-            hand_off(&third, epoch, 5, &kv).await;
+            let ticket = granted(&third).await;
+            send_kv(&third, ticket, &kv).await;
+            assert!(matches!(
+                next_control(&third).await,
+                Control::Status(t, Phase::Imported) if t == ticket
+            ));
         })
         .await;
     });

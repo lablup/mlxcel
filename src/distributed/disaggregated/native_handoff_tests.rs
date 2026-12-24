@@ -1173,15 +1173,10 @@ fn an_abandoned_parse_keeps_its_bytes_charged() {
         Some(Control::Status(..))
     ));
     leases.control("p1", Control::Cancel(ticket)).unwrap();
-    assert!(matches!(
-        ask(&mut leases, 3, "p3"),
-        Some(Control::Reject(3))
-    ));
+    assert!(ask(&mut leases, 3, "p3").is_none());
+    assert!(leases.serve_waiting(wall(), now).is_empty());
     leases.parsed();
-    assert!(matches!(
-        ask(&mut leases, 3, "p3"),
-        Some(Control::Status(..))
-    ));
+    assert_eq!(grants(leases.serve_waiting(wall(), now)), [3]);
 }
 
 /// A payload that comes after the deadline is refused once: by its caller, and
@@ -1256,8 +1251,9 @@ fn a_direct_read_waits_for_a_row_and_holds_it() {
     assert_eq!(leases.spare_rows(), 0);
 }
 
-/// Only one direct read is granted at a time. A prefill node that restarted
-/// after its grant must not be locked out by it, but another node must wait.
+/// Only one direct read is granted at a time, and the next one waits. A prefill
+/// node that restarted after its grant is not locked out by it, but comes after
+/// the others that wait.
 #[test]
 fn a_restarted_node_replaces_its_own_direct_read_grant() {
     let mut leases = Reservations::new(2, [3; 32], 8, 8, 1 << 20);
@@ -1272,12 +1268,19 @@ fn a_restarted_node_replaces_its_own_direct_read_grant() {
     let Some(Control::Status(lost, Phase::Reserved)) = nixl(&mut leases, 1, peer) else {
         panic!("no grant");
     };
-    let other = nixl(&mut leases, 2, "127.0.0.1:5");
-    assert!(matches!(other, Some(Control::Reject(_))));
-    assert!(leases.is_reserved(lost, Instant::now()));
+    assert!(nixl(&mut leases, 2, "127.0.0.1:5").is_none());
+    let now = Instant::now();
+    assert!(leases.serve_waiting(wall(), now).is_empty());
+    assert!(leases.is_reserved(lost, now));
 
-    let again = nixl(&mut leases, 3, peer);
-    assert!(matches!(again, Some(Control::Status(_, Phase::Reserved))));
-    assert!(!leases.is_reserved(lost, Instant::now()));
+    assert!(nixl(&mut leases, 3, peer).is_none());
+    assert!(!leases.is_reserved(lost, now));
     assert_eq!(leases.take_refused().len(), 1);
+    assert_eq!(grants(leases.serve_waiting(wall(), now)), [2]);
+    let other = leases.entries.values().find(|e| e.phase == Phase::Reserved);
+    let other = other.unwrap().ticket;
+    leases
+        .control("127.0.0.1:5", Control::Cancel(other))
+        .unwrap();
+    assert_eq!(grants(leases.serve_waiting(wall(), now)), [3]);
 }

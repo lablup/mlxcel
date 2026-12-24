@@ -65,6 +65,14 @@ fn served(leases: &mut Reservations, peer: &str) -> Ticket {
     ticket(Some(answer))
 }
 
+/// Like [`served`], but other grants end for it, whose answers come first.
+fn replaced(leases: &mut Reservations, peer: &str) -> (Vec<(String, Control)>, Ticket) {
+    let mut answers = leases.serve_waiting(wall(), Instant::now());
+    let (to, answer) = answers.pop().expect("nobody was served");
+    assert_eq!(to, peer);
+    (answers, ticket(Some(answer)))
+}
+
 fn sweep(leases: &mut Reservations, received: impl Fn(&str) -> u64) {
     leases.sweep(Instant::now(), |peer| bytes(received(peer)));
 }
@@ -184,8 +192,9 @@ fn slow_grants_give_way_to_another_source_only() {
 
     assert!(ask(&mut leases, 6, SECOND).is_none());
     // The one that waited longer is of the same host as the grants.
-    let granted = served(&mut leases, SECOND);
-    assert_eq!(leases.take_refused().len(), 1);
+    let (ended, granted) = replaced(&mut leases, SECOND);
+    // An older node gets an answer that it knows.
+    assert!(matches!(ended.as_slice(), [(_, Control::Reject(1..=4))]));
     complete(&mut leases, SECOND, granted);
     leases.set_free_rows(3);
     assert_eq!(trickle(&mut leases), []);
@@ -249,19 +258,261 @@ fn a_free_row_goes_to_the_source_without_one() {
     }
 }
 
-/// A slow grant gives back its bytes too, not only its row.
+/// The sources take turns even if one always has nodes that wait and the other is
+/// back only after each import. Every row that becomes free is worth one second,
+/// and nobody of the larger host waits so long that it gives up.
+#[test]
+fn unequal_sources_take_turns() {
+    const THIRD: &str = "10.0.0.3:1";
+    let mut leases = node(4096, 0);
+    let mut id = 0;
+    let mut wait = |leases: &mut Reservations, peer: &str| {
+        id += 1;
+        assert!(ask(leases, id, peer).is_none(), "{peer}");
+    };
+    let peers: Vec<_> = (1..=6).map(first).collect();
+    for peer in peers.iter().map(String::as_str).chain([SECOND, THIRD]) {
+        wait(&mut leases, peer);
+    }
+    let mut served = HashMap::new();
+    for second in 0..60 {
+        leases.set_free_rows(1);
+        let mut answers = leases.serve_waiting(wall(), Instant::now());
+        let (peer, answer) = answers.pop().expect("a free row was left");
+        assert!(answers.is_empty());
+        complete(&mut leases, &peer, ticket(Some(answer)));
+        leases.set_free_rows(0);
+        *served.entry(peer.clone()).or_insert(0) += 1;
+        // Each is back at once with its next request, behind the others.
+        wait(&mut leases, &peer);
+        sweep(&mut leases, |_| second);
+    }
+    assert_eq!((served[SECOND], served[THIRD]), (20, 20));
+    assert!(peers.iter().all(|peer| served[peer] >= 3), "{served:?}");
+}
+
+/// A second node of the larger host is not passed over by the only node of
+/// another one, which asks again after each import.
+#[test]
+fn a_returning_source_does_not_pass_the_other() {
+    let mut leases = node(4096, 1);
+    for id in 1..=2 {
+        let answer = ask(&mut leases, id, &first(id));
+        assert_eq!(answer.is_some(), id == 1);
+    }
+    let held = leases.entries.values().next().unwrap().ticket;
+    assert!(ask(&mut leases, 3, SECOND).is_none());
+    complete(&mut leases, &first(1), held);
+    let granted = served(&mut leases, SECOND);
+    complete(&mut leases, SECOND, granted);
+    assert!(ask(&mut leases, 4, SECOND).is_none());
+    served(&mut leases, &first(2));
+}
+
+/// A grant can hold all the bytes, and its peer can renew it before it has to
+/// show any pace. Whoever waits for the bytes comes before the renewal. An offer
+/// that is larger than the whole budget does not wait.
+#[test]
+fn a_renewed_grant_does_not_keep_the_bytes_from_others() {
+    let mut leases = node(4096, 8);
+    leases.byte_limit = 8;
+    ticket(ask(&mut leases, 1, &first(1)));
+    for _ in 0..5 {
+        sweep(&mut leases, |_| 0);
+    }
+    assert!(ask(&mut leases, 100, SECOND).is_none());
+    let mut granted = None;
+    for second in 6..=24 {
+        sweep(&mut leases, |_| 0);
+        if second % 9 == 0 {
+            assert!(ask(&mut leases, second, &first(1)).is_none());
+        }
+        let mut answers = leases.serve_waiting(wall(), Instant::now());
+        if let Some((peer, answer)) = answers.pop() {
+            assert_eq!((peer.as_str(), second), (SECOND, 9));
+            granted = Some(ticket(Some(answer)));
+            break;
+        }
+    }
+    complete(&mut leases, SECOND, granted.expect("never served"));
+    let huge = ask_with(&mut leases, 200, SECOND, |o| o.payload_bytes = 9);
+    assert_eq!(huge, Some(Control::Reject(200)));
+}
+
+/// A slow grant gives back its bytes, not only its row, and only to another
+/// source. The node that loses it hears why.
 #[test]
 fn a_slow_grant_does_not_keep_the_budget_from_another_source() {
     let mut leases = node(4096, 8);
     leases.byte_limit = 8;
-    ticket(ask(&mut leases, 1, &first(1)));
-    assert_eq!(ask(&mut leases, 2, SECOND), Some(Control::Reject(2)));
+    ticket(ask_new(&mut leases, 1, &first(1)));
     for second in 0..=u64::from(PACE_GRACE_SWEEPS) {
         sweep(&mut leases, |_| 100 * second);
     }
-    assert_eq!(ask(&mut leases, 3, &first(2)), Some(Control::Reject(3)));
-    ticket(ask(&mut leases, 4, SECOND));
-    assert_eq!(leases.take_refused(), [(first(1), 1)]);
+    assert!(ask(&mut leases, 3, &first(2)).is_none());
+    assert_eq!(leases.serve_waiting(wall(), Instant::now()), []);
+    assert!(ask(&mut leases, 4, SECOND).is_none());
+    let (ended, _) = replaced(&mut leases, SECOND);
+    let pace = Control::Limited(1, SourceLimit::Pace(64 * 1024));
+    assert_eq!(ended, [(first(1), pace)]);
+    assert_eq!(leases.take_refused(), []);
+}
+
+/// Slow grants end only for a reservation that then fits, and no more of them
+/// than it needs.
+#[test]
+fn slow_grants_do_not_end_for_nothing() {
+    let slow = |sizes: &[u64], limit: u64, entries: usize| {
+        let mut leases = node(entries, 8);
+        leases.byte_limit = limit;
+        for (id, size) in (1..).zip(sizes) {
+            let grant = ask_with(&mut leases, id, &first(id), |o| o.payload_bytes = *size);
+            ticket(grant);
+        }
+        for _ in 0..=PACE_GRACE_SWEEPS + 1 {
+            sweep(&mut leases, |_| 0);
+        }
+        leases
+    };
+    let ended = |leases: &mut Reservations, size: u64| {
+        let waiting = ask_with(leases, 100, SECOND, |o| o.payload_bytes = size);
+        assert!(waiting.is_none());
+        let answers = leases.serve_waiting(wall(), Instant::now());
+        let ended = answers.iter().filter(|(peer, _)| peer != SECOND);
+        (
+            ended.count(),
+            answers.iter().any(|(peer, _)| peer == SECOND),
+        )
+    };
+    // Another grant, which is not slow, holds what this one needs.
+    let mut leases = slow(&[8, 8], 32, 4096);
+    ticket(ask_with(&mut leases, 50, "10.0.0.3:1", |o| {
+        o.payload_bytes = 16;
+    }));
+    assert_eq!(ended(&mut leases, 24), (0, false));
+    // The table has no room for another record, and an end leaves its own.
+    let mut leases = slow(&[8, 8], 32, 3);
+    ticket(ask(&mut leases, 50, "10.0.0.3:1"));
+    assert_eq!(ended(&mut leases, 8), (0, false));
+    // Two of the four are enough, or only the large one.
+    assert_eq!(ended(&mut slow(&[8, 8, 8, 8], 32, 4096), 16), (2, true));
+    assert_eq!(ended(&mut slow(&[4, 4, 16, 8], 32, 4096), 16), (1, true));
+}
+
+/// A direct read excludes another one, so only the end of that one helps, and not
+/// that of a larger grant.
+#[test]
+fn a_direct_read_ends_only_the_other_one() {
+    let mut leases = node(4096, 1);
+    leases.policy = Policy::Prefer;
+    let nixl = |offer: &mut Offer| {
+        offer.version = VERSION_NIXL;
+        offer.profile = Some(Profile::Host);
+    };
+    leases.set_free_rows(2);
+    ticket(ask_with(&mut leases, 1, &first(1), |o| {
+        o.payload_bytes = 100
+    }));
+    ticket(ask_with(&mut leases, 2, "127.0.0.1:1", nixl));
+    for _ in 0..=PACE_GRACE_SWEEPS + 1 {
+        sweep(&mut leases, |_| 0);
+    }
+    assert!(ask_with(&mut leases, 3, "[::1]:1", nixl).is_none());
+    let (ended, _) = replaced(&mut leases, "[::1]:1");
+    assert_eq!(ended, [("127.0.0.1:1".to_owned(), Control::Reject(2))]);
+}
+
+/// What arrives in the first second counts, and what came before the grant does
+/// not.
+#[test]
+fn the_pace_starts_at_the_grant() {
+    const PAYLOAD: u64 = 64 * 1024 * 58;
+    // `early` bytes arrive between the grant and the first sweep.
+    let is_slow = |early: u64| {
+        let mut leases = node(4096, 1);
+        ticket(ask_with(&mut leases, 1, &first(1), |offer| {
+            offer.payload_bytes = PAYLOAD;
+        }));
+        leases.note_start(|_| bytes(1 << 30));
+        for _ in 0..PACE_GRACE_SWEEPS + 1 {
+            sweep(&mut leases, |_| (1 << 30) + early);
+        }
+        !leases.slow().is_empty()
+    };
+    assert!(!is_slow(64 * 1024));
+    assert!(is_slow(64 * 1024 - 1));
+}
+
+/// Time does not count while the payload waits for the role loop. Other frames
+/// that wait do not have that effect.
+#[test]
+fn a_payload_that_waits_for_the_loop_is_not_slow() {
+    const PAYLOAD: u64 = 1 << 20;
+    let is_slow = |arrived: u64, payload: u64| {
+        let mut leases = node(4096, 1);
+        ticket(ask_with(&mut leases, 1, &first(1), |offer| {
+            offer.payload_bytes = PAYLOAD;
+        }));
+        leases.note_start(|_| bytes(0));
+        for _ in 0..50 {
+            leases.sweep(Instant::now(), |_| Received {
+                bytes: arrived,
+                waiting: true,
+                payload,
+            });
+        }
+        !leases.slow().is_empty()
+    };
+    assert!(!is_slow(PAYLOAD, PAYLOAD));
+    // The rest of a payload in parts can be small.
+    assert!(!is_slow(PAYLOAD, 1));
+    // Control messages, and tensors that are not the payload.
+    assert!(is_slow(PAYLOAD / 2, 0));
+    assert!(is_slow(PAYLOAD / 2, 1000));
+}
+
+/// Collects the log lines of a test.
+#[derive(Clone, Default)]
+struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The operator of the decode node sees who meets a limit.
+#[test]
+fn refusals_by_a_limit_are_logged() {
+    let log = Log::default();
+    let writer = log.clone();
+    // The lines beyond the budget of the process are at debug.
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    let mut leases = node(4, 8);
+    for id in 1..=4 {
+        ask(&mut leases, id, &first(id));
+        let mut key = 10u64.to_le_bytes().to_vec();
+        key.extend_from_slice(&(100 + id).to_le_bytes());
+        let _ = leases.cancel_router(&first(id), &key);
+    }
+    drop(guard);
+    let log = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+    for text in ["native handoff refused", "router cancellation ignored"] {
+        let lines: Vec<_> = log.lines().filter(|l| l.contains(text)).collect();
+        assert!(
+            matches!(lines.as_slice(), [l] if l.contains("10.0.0.1:4")),
+            "{log}"
+        );
+    }
 }
 
 /// One prefill node fills the batch with active streams, one handoff after the

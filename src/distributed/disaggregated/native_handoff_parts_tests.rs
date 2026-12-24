@@ -30,7 +30,7 @@ use mlxcel_core::generate::SamplingConfig;
 pub(super) fn bytes(bytes: u64) -> Received {
     Received {
         bytes,
-        waiting: false,
+        ..Received::default()
     }
 }
 
@@ -459,6 +459,7 @@ fn a_frame_that_waits_for_the_role_loop_keeps_its_grant() {
         leases.sweep(now, |_| Received {
             bytes: 700,
             waiting: true,
+            payload: 8,
         });
     }
     assert_eq!(entry(&leases, &lost).0, Phase::Cancelled);
