@@ -12,21 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Gemma 4 per-layer inputs are projected from the MERGED embeddings
-//! (issue #4273 item 3).
+//! Gemma 4 per-layer inputs at media positions (issue #4273 item 3).
 //!
-//! transformers projects the context part of the per-layer inputs after the
-//! multimodal features are scattered into their placeholder slots, so an image
-//! or audio position carries its feature-derived projection. Projecting before
-//! the merge fed the placeholder embedding instead, leaving every image/audio
-//! position's per-layer input independent of the media features.
+//! The per-layer input of a row is `(project(embedding) + table[id]) / sqrt(2)`,
+//! with the merged embedding (media features already scattered) and id 0 at
+//! media positions. The text model's forward does the projection, so the
+//! embedding path must hand it the table rows alone. Projecting there as well,
+//! from the text embeddings or from the merged ones, counts the projection
+//! twice on every row of a media prompt, text rows included.
 //!
-//! Each test builds a tiny synthetic Gemma 4 VLM / Unified model, runs its
-//! embedding path twice with two different media features, and compares the
-//! per-layer inputs at the media positions. Before the fix those rows were
-//! byte-identical.
+//! Each test runs a tiny synthetic Gemma 4 VLM / Unified model through its
+//! embedding path and its prefill, and compares the logits with the same text
+//! model given the merged embeddings and the token ids with media positions set
+//! to 0, where the forward builds the whole per-layer input itself.
 
-use mlxcel_core::cache::SequenceId;
+use mlxcel_core::generate::LanguageModel;
 use mlxcel_core::streams::DefaultDeviceGuard;
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
@@ -386,33 +386,63 @@ fn audio_features(seed: f32) -> UniquePtr<MlxArray> {
     mlxcel_core::from_slice_f32(&values, &[1, MEL_T as i32, 128])
 }
 
-/// Take the model's pending per-layer inputs by binding then consuming the
-/// fallback slot under a fresh sequence id.
-fn take_per_layer_inputs(
-    bind: impl Fn(SequenceId),
-    take: impl Fn(SequenceId) -> Option<UniquePtr<MlxArray>>,
-    raw_id: u64,
-) -> UniquePtr<MlxArray> {
-    let seq = SequenceId::from_raw(raw_id);
-    bind(seq);
-    take(seq).expect("per-layer inputs must be set for a PLE backbone")
+fn values(array: &MlxArray) -> Vec<f32> {
+    let array = mlxcel_core::astype(array, mlxcel_core::dtype::FLOAT32);
+    mlxcel_core::eval(&array);
+    mlxcel_core::utils::array_to_vec_f32(&array)
 }
 
-fn row_values(array: &MlxArray, row: usize) -> Vec<f32> {
-    mlxcel_core::eval(array);
-    let all = mlxcel_core::utils::array_to_vec_f32(array);
-    let shape = mlxcel_core::array_shape(array);
-    // `[B, T, num_layers, hidden_per_layer]`: one token row is `[layers, h]`.
-    let per_row: usize = shape[2..].iter().map(|&d| d as usize).product();
-    all[row * per_row..(row + 1) * per_row].to_vec()
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0_f32, f32::max)
 }
 
-fn rows_equal(a: &[f32], b: &[f32]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5)
+/// Prefill `model` with the merged `embeds` (consuming the per-layer inputs
+/// its embedding path parked) and check every row's logits against the text
+/// model run on the same embeddings with media ids replaced by 0. Returns the
+/// logits.
+fn assert_prefill_matches_reference(
+    model: &impl LanguageModel,
+    ids: &[i32],
+    embeds: &MlxArray,
+) -> Vec<f32> {
+    let input_ids = mlxcel_core::from_slice_i32(ids, &[1, ids.len() as i32]);
+    // The model owns its caches, so a second prompt needs a fresh set.
+    model.reset_runtime_state();
+    let mut caches = model.make_caches();
+    let got = values(&model.forward_with_embeddings(&input_ids, Some(embeds), &mut caches, None));
+
+    let text_ids: Vec<i32> = ids
+        .iter()
+        .map(|&id| match id {
+            IMAGE_TOKEN | AUDIO_TOKEN => 0,
+            id => id,
+        })
+        .collect();
+    let text_ids = mlxcel_core::from_slice_i32(&text_ids, &[1, ids.len() as i32]);
+    let reference = crate::models::gemma4_tests::build_per_layer_fixture_wrapper();
+    let expected = values(&reference.forward_with_inputs_and_sequence_id(
+        &text_ids,
+        Some(embeds),
+        None,
+        None,
+        None,
+    ));
+
+    assert!(got.iter().all(|value| value.is_finite()));
+    let diff = max_abs_diff(&got, &expected);
+    assert!(
+        diff < 1e-6,
+        "per-layer inputs of the media prompt differ from (project(merged) + table) / sqrt(2): max logit difference {diff}"
+    );
+    got
 }
 
 #[test]
-fn vl_image_positions_per_layer_inputs_follow_image_features() {
+fn vl_image_prompt_projects_merged_embeddings_once() {
     let _cpu = cpu_guard();
     let model = build_vl_model(false);
     let mut ids = vec![2];
@@ -420,79 +450,56 @@ fn vl_image_positions_per_layer_inputs_follow_image_features() {
     ids.push(3);
     let input_ids = mlxcel_core::from_slice_i32(&ids, &[1, ids.len() as i32]);
 
-    let mut per_layer = Vec::new();
-    for (run, seed) in [0.0f32, 1.7].into_iter().enumerate() {
-        let images = [image_input(seed)];
-        model.get_input_embeddings(&input_ids, &images);
-        per_layer.push(take_per_layer_inputs(
-            |id| model.bind_per_layer_inputs_to_sequence(id),
-            |id| model.take_per_layer_inputs_for_sequence(id),
-            100 + run as u64,
-        ));
-    }
-
-    // Image rows (1..1+IMAGE_TOKENS) must reflect the media features.
-    let changed = (1..1 + IMAGE_TOKENS).any(|row| {
-        !rows_equal(
-            &row_values(per_layer[0].as_ref().unwrap(), row),
-            &row_values(per_layer[1].as_ref().unwrap(), row),
-        )
+    let logits = [0.0f32, 1.7].map(|seed| {
+        let embeds = model.get_input_embeddings(&input_ids, &[image_input(seed)]);
+        assert_prefill_matches_reference(&model, &ids, &embeds.inputs_embeds)
     });
     assert!(
-        changed,
-        "image-position per-layer inputs did not change when the image features changed"
+        max_abs_diff(&logits[0], &logits[1]) > 1e-5,
+        "logits did not change when the image features changed"
     );
-    // Text rows do not depend on the media features.
-    assert!(rows_equal(
-        &row_values(per_layer[0].as_ref().unwrap(), 0),
-        &row_values(per_layer[1].as_ref().unwrap(), 0),
-    ));
+}
+
+/// A prompt without media that goes through the embedding path must give the
+/// logits of the plain token path.
+#[test]
+fn vl_text_prompt_through_embedding_path_matches_token_path() {
+    let _cpu = cpu_guard();
+    let model = build_vl_model(false);
+    let ids = [2, 3, 4, 5];
+    let input_ids = mlxcel_core::from_slice_i32(&ids, &[1, ids.len() as i32]);
+    let embeds = model.get_input_embeddings(&input_ids, &[]);
+    let got = assert_prefill_matches_reference(&model, &ids, &embeds.inputs_embeds);
+
+    let plain = crate::models::gemma4_tests::build_per_layer_fixture_wrapper();
+    let mut caches = plain.make_caches();
+    let expected = values(&plain.forward(&input_ids, &mut caches, None));
+    let diff = max_abs_diff(&got, &expected);
+    assert!(diff < 1e-6, "max logit difference {diff}");
 }
 
 #[test]
-fn vl_audio_positions_per_layer_inputs_follow_audio_features() {
+fn vl_audio_prompt_projects_merged_embeddings_once() {
     let _cpu = cpu_guard();
     let model = build_vl_model(true);
     // 128 frames -> 32 audio tokens.
-    let audio_tokens = 32;
     let mut ids = vec![2];
-    ids.extend(std::iter::repeat_n(AUDIO_TOKEN, audio_tokens));
+    ids.extend(std::iter::repeat_n(AUDIO_TOKEN, 32));
     ids.push(3);
     let input_ids = mlxcel_core::from_slice_i32(&ids, &[1, ids.len() as i32]);
 
-    let mut per_layer = Vec::new();
-    for (run, seed) in [0.0f32, 2.3].into_iter().enumerate() {
+    let logits = [0.0f32, 2.3].map(|seed| {
         let audio = audio_features(seed);
         let mask = mlxcel_core::zeros(&[1, MEL_T as i32], mlxcel_core::dtype::BOOL);
-        model
-            .get_input_embeddings_with_audio(
-                &input_ids,
-                &[],
-                Some(audio.as_ref().unwrap()),
-                Some(&mask),
-            )
+        let embeds = model
+            .get_input_embeddings_with_audio(&input_ids, &[], Some(&audio), Some(&mask))
             .expect("audio embedding path succeeds");
-        per_layer.push(take_per_layer_inputs(
-            |id| model.bind_per_layer_inputs_to_sequence(id),
-            |id| model.take_per_layer_inputs_for_sequence(id),
-            200 + run as u64,
-        ));
-    }
-
-    let changed = (1..1 + audio_tokens).any(|row| {
-        !rows_equal(
-            &row_values(per_layer[0].as_ref().unwrap(), row),
-            &row_values(per_layer[1].as_ref().unwrap(), row),
-        )
+        assert_prefill_matches_reference(&model, &ids, &embeds.inputs_embeds)
     });
     assert!(
-        changed,
-        "audio-position per-layer inputs did not change when the audio features changed"
+        max_abs_diff(&logits[0], &logits[1]) > 1e-5,
+        "logits did not change when the audio features changed"
     );
-    assert!(rows_equal(
-        &row_values(per_layer[0].as_ref().unwrap(), 0),
-        &row_values(per_layer[1].as_ref().unwrap(), 0),
-    ));
 }
 
 fn build_unified_model() -> Gemma4UnifiedModel {
@@ -594,41 +601,20 @@ fn unified_image_input(seed: f32) -> Gemma4UnifiedImageInput {
 }
 
 #[test]
-fn unified_image_positions_per_layer_inputs_follow_image_features() {
+fn unified_image_prompt_projects_merged_embeddings_once() {
     let _cpu = cpu_guard();
     let model = build_unified_model();
-    let ids = vec![2, IMAGE_TOKEN, IMAGE_TOKEN, 3];
+    let ids = [2, IMAGE_TOKEN, IMAGE_TOKEN, 3];
     let input_ids = mlxcel_core::from_slice_i32(&ids, &[1, ids.len() as i32]);
 
-    let mut per_layer = Vec::new();
-    for (run, seed) in [0.0f32, 1.3].into_iter().enumerate() {
-        let images = [unified_image_input(seed)];
-        model.get_input_embeddings(&input_ids, &images);
-        per_layer.push(take_per_layer_inputs(
-            |id| model.bind_per_layer_inputs_to_sequence(id),
-            |id| model.take_per_layer_inputs_for_sequence(id),
-            300 + run as u64,
-        ));
-    }
-
-    let changed = (1..3).any(|row| {
-        !rows_equal(
-            &row_values(per_layer[0].as_ref().unwrap(), row),
-            &row_values(per_layer[1].as_ref().unwrap(), row),
-        )
+    let logits = [0.0f32, 1.3].map(|seed| {
+        let embeds = model.get_input_embeddings(&input_ids, &[unified_image_input(seed)]);
+        assert_prefill_matches_reference(&model, &ids, &embeds.inputs_embeds)
     });
     assert!(
-        changed,
-        "unified image-position per-layer inputs did not change when the image features changed"
+        max_abs_diff(&logits[0], &logits[1]) > 1e-5,
+        "logits did not change when the image features changed"
     );
-    assert!(rows_equal(
-        &row_values(per_layer[0].as_ref().unwrap(), 0),
-        &row_values(per_layer[1].as_ref().unwrap(), 0),
-    ));
-    assert!(rows_equal(
-        &row_values(per_layer[0].as_ref().unwrap(), 3),
-        &row_values(per_layer[1].as_ref().unwrap(), 3),
-    ));
 }
 
 #[test]
@@ -670,7 +656,7 @@ fn vl_without_per_layer_table_sets_no_per_layer_inputs() {
     let input_ids = mlxcel_core::from_slice_i32(&ids, &[1, ids.len() as i32]);
     let images = [image_input(0.0)];
     model.get_input_embeddings(&input_ids, &images);
-    let seq = SequenceId::from_raw(400);
+    let seq = mlxcel_core::cache::SequenceId::from_raw(400);
     model.bind_per_layer_inputs_to_sequence(seq);
     assert!(model.take_per_layer_inputs_for_sequence(seq).is_none());
 }

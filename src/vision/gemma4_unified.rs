@@ -253,11 +253,11 @@ impl Gemma4UnifiedModel {
         );
 
         // Per-layer inputs: the token part is looked up from text-only ids
-        // (image/video/audio placeholders zeroed). The context projection runs
-        // after every merge instead, on the merged embeddings. No-op when the
-        // backbone has no per-layer table (`hidden_size_per_layer_input == 0`,
-        // the reference 12B case).
-        let per_layer_tokens = self.build_per_layer_tokens(input_ids);
+        // (image/video/audio placeholders zeroed). The text model's forward
+        // projects the merged embeddings and adds this tensor, so nothing is
+        // projected here. `None` when the backbone has no per-layer table
+        // (`hidden_size_per_layer_input == 0`, the reference 12B case).
+        let per_layer_inputs = self.build_per_layer_tokens(input_ids);
 
         // Encoder-free vision: project each image's patches, concat along the
         // token axis, and scatter into image_token_id placeholders. Video
@@ -302,20 +302,6 @@ impl Gemma4UnifiedModel {
             let scattered = masked_scatter(current, &audio_mask_expanded, &audio_encodings);
             result_embeds.inputs_embeds = scattered;
         }
-
-        // Context part of the per-layer inputs: project the merged embeddings
-        // (image, video and audio rows already scattered) so those positions
-        // carry their features rather than the placeholder embedding
-        // (transformers `modeling_gemma4.py:1617-1620`), matching the
-        // `gemma4` path.
-        let per_layer_inputs = per_layer_tokens.map(|per_layer| {
-            self.text_model
-                .project_per_layer_inputs(
-                    &result_embeds.inputs_embeds,
-                    Some(per_layer.as_ref().unwrap()),
-                )
-                .expect("Gemma4 Unified projected per-layer inputs")
-        });
 
         self.per_layer_inputs_state.set_fallback(per_layer_inputs);
         result_embeds
