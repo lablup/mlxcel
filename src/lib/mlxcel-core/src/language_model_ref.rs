@@ -186,6 +186,19 @@ impl<M: LanguageModel + ?Sized> LanguageModel for &M {
         (**self).rope_table_regime(total_prompt_len)
     }
 
+    fn extend_prompt_embeddings(
+        &self,
+        seq_id: Option<SequenceId>,
+        prompt: &MlxArray,
+        generated: &[i32],
+    ) -> Option<UniquePtr<MlxArray>> {
+        (**self).extend_prompt_embeddings(seq_id, prompt, generated)
+    }
+
+    fn rope_table_threshold(&self) -> Option<usize> {
+        (**self).rope_table_threshold()
+    }
+
     fn supports_snapshot_reuse(&self) -> bool {
         (**self).supports_snapshot_reuse()
     }

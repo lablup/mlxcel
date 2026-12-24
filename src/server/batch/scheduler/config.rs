@@ -228,6 +228,7 @@ impl BatchScheduler {
             admission_joins: 0,
             output_worker: None,
             decode_pad_rows: Vec::new(),
+            rope_reencodes: std::collections::HashMap::new(),
             #[cfg(test)]
             decode_padded_forwards: 0,
             // Honor MLXCEL_FORCE_SYNC=1 as the pipeline kill switch, probed once

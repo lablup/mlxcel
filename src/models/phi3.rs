@@ -334,6 +334,14 @@ impl SuRope {
         u8::from(total_prompt_len > self.original_max.max(0) as usize)
     }
 
+    /// The longest sequence the short table covers, for
+    /// `LanguageModel::rope_table_threshold`.
+    ///
+    /// Used by: Phi3 (and the VLMs over it), PhiMoE
+    pub(crate) fn threshold(&self) -> Option<usize> {
+        usize::try_from(self.original_max).ok()
+    }
+
     /// Pick the table for one forward pass.
     ///
     /// The choice belongs to the whole sequence, not to this pass. A prompt
@@ -1142,6 +1150,10 @@ impl LanguageModel for Phi3Model {
     fn rope_table_regime(&self, total_prompt_len: usize) -> Option<u8> {
         let su = self.layers.first()?.self_attn.su_rope.as_ref()?;
         Some(su.regime(total_prompt_len))
+    }
+
+    fn rope_table_threshold(&self) -> Option<usize> {
+        self.layers.first()?.self_attn.su_rope.as_ref()?.threshold()
     }
 
     fn forward_batched(
