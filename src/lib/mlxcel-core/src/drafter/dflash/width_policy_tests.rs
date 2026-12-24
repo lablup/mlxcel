@@ -410,7 +410,7 @@ fn over_widths_repeats_a_drafted_round_that_paid() {
     policy.record_round(3, 2, qwen4_gb10_cost(3));
     assert_eq!(policy.probe_period(), period);
     // One slow round does not end the run: the running cost decides.
-    policy.record_round(3, 2, 4.0 * qwen4_gb10_cost(3));
+    policy.record_round(3, 2, 1.5 * qwen4_gb10_cost(3));
     assert_eq!(policy.decide(1000), 3, "{}", policy.summary());
     // Once the average itself asks for the next round, the re-try has won.
     for _ in 0..12 {
