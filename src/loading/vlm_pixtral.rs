@@ -189,13 +189,8 @@ fn inherit_quantization_if_missing(
     text_config_value: &mut Value,
     full_config: &Value,
 ) -> Result<()> {
-    if text_config_value.get("quantization").is_none()
-        && let Some(q) = full_config.get("quantization")
-    {
-        super::require_object_mut(text_config_value, "Pixtral/Mistral3 text_config")?
-            .insert("quantization".to_string(), q.clone());
-    }
-    Ok(())
+    models::inherit_config_keys_if_missing(text_config_value, full_config, &["quantization"])
+        .map_err(|e| anyhow::anyhow!("Pixtral/Mistral3: {e}"))
 }
 
 pub(super) fn apply_mistral_attention_head_override(
@@ -514,3 +509,7 @@ pub(crate) fn load_mistral3_vlm(model_path: &Path) -> Result<LoadedModel> {
 #[cfg(test)]
 #[path = "vlm_pixtral_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "ministral3_wrapper_tests.rs"]
+mod ministral3_wrapper_tests;

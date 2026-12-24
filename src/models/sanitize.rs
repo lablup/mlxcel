@@ -2422,6 +2422,28 @@ where
     Ok((weights, backing))
 }
 
+/// Copy `keys` from a wrapper config into its nested text config where the
+/// nested one lacks them (or holds `null`). A value the text config sets wins.
+///
+/// Used by: the Mistral 3 wrapper loaders, text-only and VLM
+pub(crate) fn inherit_config_keys_if_missing(
+    text_config: &mut Value,
+    wrapper: &Value,
+    keys: &[&str],
+) -> Result<(), String> {
+    let text_config = text_config
+        .as_object_mut()
+        .ok_or("Expected text_config to be a JSON object")?;
+    for key in keys {
+        if text_config.get(*key).is_none_or(Value::is_null)
+            && let Some(value) = wrapper.get(*key).filter(|value| !value.is_null())
+        {
+            text_config.insert((*key).to_string(), value.clone());
+        }
+    }
+    Ok(())
+}
+
 /// Ensure lm_head weights exist for models with tied embeddings.
 ///
 /// Many models share embedding weights for the output projection (lm_head).
