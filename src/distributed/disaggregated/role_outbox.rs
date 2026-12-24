@@ -50,11 +50,14 @@ use crate::distributed::transport::{Transport, TransportMessage};
 /// Bytes queued for one peer. A frame past that fails like an undeliverable one.
 const PEER_BYTES: usize = 4 << 20;
 /// Bytes queued for all peers, and the number of peers with a queue. One source
-/// may take its [`source_share`] of each. Past a limit, the source that holds the
-/// most makes way: its peer whose send has been running longest loses its queue.
-/// Sends to a healthy peer take milliseconds, so that is one that hangs.
+/// may take its [`source_share`] of each, and past that its own peer whose send
+/// has been running longest loses its queue. Past a total, that is the peer whose
+/// send has been running longest of all, if that is [`HANGING`] or more. If none
+/// has, the source that holds the most makes way.
 const TOTAL_BYTES: usize = 64 << 20;
 const MAX_PEERS: usize = 256;
+/// A send to a healthy peer takes milliseconds, so one this old hangs.
+const HANGING: Duration = Duration::from_secs(1);
 /// Charged for each frame on top of its payload.
 const FRAME_OVERHEAD: usize = 256;
 /// Upper bound on delivering what is left when a role loop ends.
@@ -519,11 +522,20 @@ impl Outbox {
             if all <= limit && most <= source_share(limit) {
                 continue;
             }
-            let largest = self.queues.iter();
-            let largest = largest.filter(|(_, queue)| held[&queue.source][i] == most);
-            let hanging = largest
-                .filter_map(|(peer, queue)| Some((queue.sending.as_ref()?.started, peer)))
-                .min();
+            let sends = || {
+                let queues = self.queues.iter();
+                queues.filter_map(|(peer, queue)| Some((queue.sending.as_ref()?.started, peer)))
+            };
+            // Only its own peers can bring a source back to its share.
+            let hanging = if most <= source_share(limit) {
+                sends()
+                    .min()
+                    .filter(|(started, _)| started.elapsed() >= HANGING)
+            } else {
+                None
+            };
+            let largest = |peer: &String| held[&self.queues[peer].source][i] == most;
+            let hanging = hanging.or_else(|| sends().filter(|(_, peer)| largest(peer)).min());
             if let Some((_, peer)) = hanging {
                 return Some(peer.clone());
             }

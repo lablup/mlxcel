@@ -989,7 +989,9 @@ Plan for these when prompts are long:
   then ends its handoff, and an import whose acknowledgement was not delivered is
   undone. If the send of that acknowledgement had begun, the prefill node may have
   it, so the decode node tells the router that the request failed. Until then such
-  a handoff keeps its slot, and the next import waits. A peer to which nothing was
+  a handoff keeps its slot, and the next import waits, for at most two such
+  handoffs of each other source address. About 18 addresses with such peers can
+  therefore use up the 55 seconds of a healthy handoff. A peer to which nothing was
   delivered for 3 seconds loses its whole queue, however many sends failed in
   between, and the streams of that router are cancelled. The decode node then
   tries for up to 3 seconds more to tell the router that they ended. A router that
@@ -1002,10 +1004,12 @@ Plan for these when prompts are long:
   more, and a router that loses tokens then is told that the request ended.
 - **Memory for unsent answers**: a decode node queues at most 4 MiB per peer, and
   64 MiB and 256 peers in total, of which three quarters per source address. A
-  frame past the limit of its peer counts as not delivered. Past one of the other
-  limits, the address that holds the most gives way: its peer whose current send
-  has been running longest loses its queue, with the results above. A stream also holds up to 1 MiB of
-  tokens that wait for its next frame, and past that it ends with an error.
+  frame past the limit of its peer counts as not delivered. Past the share of an
+  address, its peer whose current send has been running longest loses its queue,
+  with the results above. Past a total, that is the peer whose send has been
+  running longest of all. If no send has been running for a second, the address
+  that holds the most gives way. A stream also holds up to 1 MiB of tokens that
+  wait for its next frame, and past that it ends with an error.
 - **Warnings one peer can cause**: a decode node logs refused handoff frames
   (`handoff-part`) and failed deliveries (`undelivered`) as warnings at most five
   times a minute each. The others are

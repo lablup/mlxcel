@@ -517,6 +517,52 @@ async fn the_host_that_holds_the_most_makes_way() {
     }
 }
 
+/// Many hosts with one peer that hangs do not cost a host with two healthy ones
+/// a send that has just begun. A host past its share gives up its own peers, even
+/// if another send has been running for longer.
+#[tokio::test(start_paused = true)]
+async fn a_send_that_hangs_makes_way_before_a_new_one() {
+    let healthy = ["10.9.9.9:1", "10.9.9.9:2"];
+    let hosts = |i: usize| format!("10.0.{}.{}:1", 1 + i / 250, 1 + i % 250);
+    let ports = |i: usize| format!("10.0.0.1:{}", 1 + i);
+    for crowd in [&hosts as &dyn Fn(usize) -> String, &ports] {
+        let one_host = crowd(0) == ports(0);
+        let net = MockRouter::new();
+        let node = node(&net, Duration::ZERO).await;
+        let mut hanging = Vec::new();
+        let count = if one_host { 1000 } else { MAX_PEERS - 1 };
+        let names: Vec<_> = (0..count).map(crowd).collect();
+        for name in names.iter().map(String::as_str).chain(healthy) {
+            hanging.push(peer(&net, name, 1).await);
+            node.send(name, frame("filler", 0).unwrap()).await.unwrap();
+        }
+        let mut outbox = Outbox::new(node.clone());
+        let begin = async |outbox: &mut Outbox| {
+            for name in healthy {
+                outbox.push(name, After::Result, frame("tokens", 1));
+                outbox.progress().await;
+            }
+        };
+        if one_host {
+            begin(&mut outbox).await;
+        }
+        for name in &names {
+            outbox.push(name, After::Answer, frame("x", 1));
+            outbox.progress().await;
+            tokio::time::advance(Duration::from_millis(2)).await;
+        }
+        if !one_host {
+            tokio::time::advance(HANGING).await;
+            begin(&mut outbox).await;
+            assert!(!outbox.queues.contains_key(&names[0]));
+            assert!(outbox.queues.contains_key(&names[1]));
+        }
+        for name in healthy {
+            assert!(outbox.queues.contains_key(name), "{name}, {one_host}");
+        }
+    }
+}
+
 /// The router of a stream whose last tokens are lost while the node stops hears
 /// that the request ended.
 #[tokio::test(start_paused = true)]

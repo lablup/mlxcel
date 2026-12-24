@@ -881,37 +881,70 @@ async fn grants_for(peer: &MockTransport, epoch: u128, ids: &[u64], kv: &Prefill
     tickets
 }
 
+/// Two nodes on one host and one on another wait behind an import whose peer does
+/// not listen, `had_a_turn` if the first of them was imported before that. Returns
+/// the order in which the last two are imported.
+fn order_of_imports(had_a_turn: bool) -> [&'static str; 2] {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut scheduler = cycle_llama_scheduler_for_tests();
+    let kv = long_prefilled(&mut scheduler);
+    let mut order = ["same host", "other host"];
+    run_paused(async {
+        let net = Default::default();
+        let router = healthy_router(&net).await;
+        let first = endpoint(&net, &on_host(1)).await;
+        let second = endpoint(&net, &on_host(2)).await;
+        let other = endpoint(&net, "10.0.0.2:1").await;
+        let deaf = with_buffer(&net, "10.0.0.3:1", 1).await;
+        beside(&net, &mut scheduler, native(FRAME), async {
+            let imported =
+                |ticket| move |c| matches!(c, Control::Status(t, Phase::Imported) if t == ticket);
+            let epoch = epoch(&first).await;
+            let mut tickets = Vec::new();
+            for (id, peer) in (3..).zip([&first, &second, &other]) {
+                tickets.extend(grants_for(peer, epoch, &[id], &kv).await);
+            }
+            if had_a_turn {
+                send_kv(&first, tickets[0], &kv).await;
+                assert!(imported(tickets[0])(next_control(&first).await));
+            }
+            import_unheard(&deaf, &router, &kv).await;
+            if !had_a_turn {
+                send_kv(&first, tickets[0], &kv).await;
+            }
+            send_kv(&second, tickets[1], &kv).await;
+            send_kv(&other, tickets[2], &kv).await;
+            tokio::select! {
+                biased;
+                control = next_control(&second) => {
+                    assert!(imported(tickets[1])(control));
+                    assert!(imported(tickets[2])(next_control(&other).await));
+                }
+                control = next_control(&other) => {
+                    assert!(imported(tickets[2])(control));
+                    assert!(second.recv().now_or_never().is_none(), "both at once");
+                    assert!(imported(tickets[1])(next_control(&second).await));
+                    order.reverse();
+                }
+            }
+        })
+        .await;
+    });
+    order
+}
+
 /// The payloads of three nodes wait, two of them on one host. The node on the
 /// other host does not wait for both.
 #[test]
 fn hosts_take_turns_with_their_imports() {
-    let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    let mut scheduler = cycle_llama_scheduler_for_tests();
-    let kv = long_prefilled(&mut scheduler);
-    run_paused(async {
-        let net = Default::default();
-        let _router = healthy_router(&net).await;
-        let first = endpoint(&net, &on_host(1)).await;
-        let second = endpoint(&net, &on_host(2)).await;
-        let other = endpoint(&net, "10.0.0.2:1").await;
-        beside(&net, &mut scheduler, native(FRAME), async {
-            let epoch = epoch(&first).await;
-            let mut tickets = Vec::new();
-            for (id, peer) in (2..).zip([&first, &second, &other]) {
-                tickets.extend(grants_for(peer, epoch, &[id], &kv).await);
-            }
-            for (ticket, peer) in tickets.iter().zip([&first, &second, &other]) {
-                send_kv(peer, *ticket, &kv).await;
-            }
-            let imported =
-                |ticket| move |c| matches!(c, Control::Status(t, Phase::Imported) if t == ticket);
-            assert!(imported(tickets[2])(next_control(&other).await));
-            assert!(first.recv().now_or_never().is_some());
-            assert!(second.recv().now_or_never().is_none(), "it went first");
-            assert!(imported(tickets[1])(next_control(&second).await));
-        })
-        .await;
-    });
+    assert_eq!(order_of_imports(false), ["other host", "same host"]);
+}
+
+/// A host that had its turn before does not wait for one that is new and sent its
+/// payload later. Many new ones could otherwise delay it for long.
+#[test]
+fn a_new_host_does_not_overtake_an_earlier_payload() {
+    assert_eq!(order_of_imports(true), ["same host", "other host"]);
 }
 
 /// A node sends three payloads and stops reading. The next node on its host waits

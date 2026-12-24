@@ -21,7 +21,7 @@
 //! calls [`Imports::settle`] on every turn, and that is the only place where a
 //! running import is given up.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc;
 use std::time::Instant;
 
@@ -46,19 +46,23 @@ use crate::server::batch::scheduler::handoff_import::{
 pub(super) type Streams = Vec<(SequenceId, DecodeStream)>;
 
 /// The payloads that arrived whole and are not active yet. One is imported at a
-/// time. The sources take turns, and within one source the order of arrival
-/// counts.
+/// time: see [`Imports::next`] for the order.
 #[derive(Default)]
 pub(super) struct Imports {
-    queue: VecDeque<(String, Box<Import>)>,
-    /// The sources of the last imports, the latest at the end.
-    turns: VecDeque<Source>,
+    /// In the order of arrival.
+    queue: VecDeque<Waiting>,
+    /// When each source had its last turn, if a waiting payload arrived before.
+    turns: HashMap<Source, u64>,
+    /// Counts the arrivals and the turns.
+    events: u64,
     current: Option<Job>,
 }
 
-/// The turns to remember. A source that is not among them comes first, so more
-/// sources than this only take turns in arrival order.
-const MAX_TURNS: usize = 256;
+struct Waiting {
+    arrival: u64,
+    peer: String,
+    import: Box<Import>,
+}
 
 struct Job {
     peer: String,
@@ -137,7 +141,12 @@ impl Job {
 
 impl Imports {
     pub fn push(&mut self, peer: String, import: Box<Import>) {
-        self.queue.push_back((peer, import));
+        self.events += 1;
+        self.queue.push_back(Waiting {
+            arrival: self.events,
+            peer,
+            import,
+        });
     }
 
     /// Give up the imports whose grant has ended, for whatever reason, and start
@@ -170,17 +179,17 @@ impl Imports {
                 job.abort(scheduler);
             }
         }
-        for (peer, import) in std::mem::take(&mut self.queue) {
-            if leases.is_reserved(import.ticket, now) {
-                self.queue.push_back((peer, import));
+        for waiting in std::mem::take(&mut self.queue) {
+            if leases.is_reserved(waiting.import.ticket, now) {
+                self.queue.push_back(waiting);
             } else {
-                discard(import);
+                discard(waiting.import);
             }
         }
         if self.current.is_some() {
             return;
         }
-        let Some((peer, import)) = self.next() else {
+        let Some(Waiting { peer, import, .. }) = self.next() else {
             return;
         };
         leases.parsing(&import);
@@ -217,36 +226,33 @@ impl Imports {
         });
     }
 
-    /// Take the payload whose source had its last turn before all others. A peer
-    /// that does not take its acknowledgements holds up each import for
-    /// [`REPLY_LIMIT`](super::REPLY_LIMIT), which the others then wait only once.
-    fn next(&mut self) -> Option<(String, Box<Import>)> {
-        let last = |(peer, _): &(String, _)| {
-            let source = Source::of(peer);
-            self.turns.iter().position(|turn| *turn == source)
+    /// Take the payload that has waited longest since it arrived and since the last
+    /// turn of its source. A peer that does not take its acknowledgements holds up
+    /// each import for [`REPLY_LIMIT`](super::REPLY_LIMIT). A payload waits for at
+    /// most two of another source: the one that is being imported when it arrives,
+    /// and one that arrived before it. A source without a turn does not come first:
+    /// many addresses could then delay a payload that arrived before theirs.
+    fn next(&mut self) -> Option<Waiting> {
+        let since = |waiting: &Waiting| {
+            let turn = self.turns.get(&Source::of(&waiting.peer));
+            turn.map_or(waiting.arrival, |turn| waiting.arrival.max(*turn))
         };
-        let (place, _) = self
-            .queue
-            .iter()
-            .map(last)
-            .enumerate()
-            .min_by_key(|(_, l)| *l)?;
+        let place = (0..self.queue.len()).min_by_key(|place| since(&self.queue[*place]))?;
         let next = self.queue.remove(place)?;
-        let source = Source::of(&next.0);
-        self.turns.retain(|turn| *turn != source);
-        self.turns.push_back(source);
-        if self.turns.len() > MAX_TURNS {
-            self.turns.pop_front();
-        }
+        self.events += 1;
+        self.turns.insert(Source::of(&next.peer), self.events);
+        // An earlier turn changes nothing for what is waiting or yet to arrive.
+        let oldest = self.queue.front().map_or(u64::MAX, |first| first.arrival);
+        self.turns.retain(|_, turn| *turn > oldest);
         Some(next)
     }
 
     /// End the imports of `peer` that have not begun: it does not listen, and
     /// each would hold up the others until its own acknowledgement fails.
     fn end_queued(&self, leases: &mut Reservations, outbox: &mut Outbox, peer: &str) {
-        for (_, import) in self.queue.iter().filter(|(owner, _)| owner == peer) {
+        for waiting in self.queue.iter().filter(|waiting| waiting.peer == peer) {
             let error = anyhow::anyhow!("an earlier acknowledgement was not delivered");
-            refuse(leases, outbox, peer, import.ticket, &error);
+            refuse(leases, outbox, peer, waiting.import.ticket, &error);
         }
     }
 
