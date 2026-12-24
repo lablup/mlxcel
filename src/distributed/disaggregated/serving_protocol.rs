@@ -50,8 +50,10 @@ use serde::{Deserialize, Serialize};
 use mlxcel_core::generate::SamplingConfig;
 use mlxcel_core::sampling::TokenBiasMap;
 
+use crate::distributed::handshake_warn::{HandshakeWarnClass, handshake_warn_allowed};
 use crate::distributed::kv_cache_serde::{SerializableSamplingState, SerializableTokenBiasEntry};
 use crate::distributed::peer_identity::PeerMatcher;
+use crate::distributed::peer_text::loggable_peer_text;
 use crate::distributed::transport::TransportMessage;
 
 /// Control operation tag for a [`PrefillRequestFrame`].
@@ -239,6 +241,17 @@ pub(crate) fn cancel_request(id: u64) -> TransportMessage {
     }
 }
 
+/// Report a frame the prefill role dropped. A peer can cause one per frame, so the
+/// warnings have a budget and the rest is logged at debug. Text of the peer in
+/// `what` must be bounded, see [`loggable_peer_text`].
+pub(super) fn warn_prefill_intake(what: std::fmt::Arguments<'_>) {
+    if handshake_warn_allowed(HandshakeWarnClass::PrefillIntake) {
+        tracing::warn!("{what}");
+    } else {
+        tracing::debug!("{what}");
+    }
+}
+
 impl PrefillRequestFrame {
     /// Accept a request that `router`, an authenticated identity, sent, or
     /// `None` if it names another return address: an answer goes to the peer
@@ -251,12 +264,12 @@ impl PrefillRequestFrame {
     /// Used by: the prefill role loop, its shutdown, and the full prefill queue.
     pub(crate) fn accepted_from(mut self, router: &str) -> Option<Self> {
         if !PeerMatcher::literal(&self.reply_to).matches(router) {
-            tracing::warn!(
-                request_id = self.request_id,
-                reply_to = ?self.reply_to,
-                ?router,
-                "prefill role: request dropped, its return address is not the authenticated router's"
-            );
+            warn_prefill_intake(format_args!(
+                "prefill role: request {} dropped, its return address {} is not the authenticated \
+                 router's, {router}",
+                self.request_id,
+                loggable_peer_text(&self.reply_to)
+            ));
             return None;
         }
         router.clone_into(&mut self.reply_to);
@@ -296,6 +309,7 @@ pub fn control_parts(message: TransportMessage) -> Result<(String, Bytes)> {
     match message {
         TransportMessage::Control { operation, payload } => Ok((operation, payload)),
         TransportMessage::TensorData { tensor_id, .. } => {
+            let tensor_id = loggable_peer_text(&tensor_id);
             bail!("expected a control frame, got TensorData('{tensor_id}')")
         }
     }

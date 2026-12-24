@@ -596,7 +596,8 @@ the connection pool is retrying (`at-capacity`), an error of the listener
 itself, such as no free file descriptor, after which it tries again twice a
 second (`accept-error`), a KV handoff or its cancellation that a limit per source
 refused (`source-limit`), a peer that takes no connection
-(`unreachable`), and an activation or
+(`unreachable`), a frame a prefill node dropped because it is no request or
+names a return address that is not its sender's (`prefill-intake`), and an activation or
 activation failure a pipeline stage dropped because nobody prepared its
 sequence there or it carried no reply nonce (`stage-drop`). Each class may log 5
 warnings per minute, the rest go to debug, and the first warning of its class
@@ -1170,14 +1171,16 @@ mlxcel-server -m models/<ckpt> --port 8300 --node-role router \
     --cluster-secret-file /etc/mlxcel/cluster.secret
 ```
 
-`--serving-bind` must name the IP the peers see this node connect from (not `0.0.0.0` on a multi-homed host), because the accepting side binds the advertised identity to the TCP source IP and refuses a mismatch with the identity rejection described under cluster authentication.
+A concrete `--serving-bind` IP must be the one the peers see this node connect from: the accepting side refuses any other with the identity rejection described under cluster authentication. It takes an unspecified IP (`0.0.0.0`, `[::]`) as the source IP of the connection.
 
-A router may bind `--serving-bind` to `0.0.0.0` or `[::]`. The prefill node then answers at the IP it sees the router connect from, and it gives that same address to the decode node, which returns the continuation there. This works when every decode node reaches the router under the IP that the prefill node sees, for example with all roles on one host or with one network between them. Name a concrete IP that every prefill and decode node can reach in these cases:
+A router may bind `--serving-bind` to `0.0.0.0`, or to `[::]` if a peer connects over IPv6 (`0.0.0.0` listens on IPv4 only). The prefill node then answers at the IP it sees the router connect from, and it gives that same address to the decode node, which returns the continuation there. This works when every decode node reaches the router under the IP that the prefill node sees, for example with all roles on one host or with one network between them. Name a concrete IP that every prefill and decode node can reach in these cases:
 
 - The router shares a host with a prefill node and reaches it over loopback, while a decode node is on another host. The decode node would get `127.0.0.1:<port>`, which is not the router. With a concrete `--serving-bind` IP, list the prefill node under its non-loopback address too, because the identity check above also applies to that connection.
 - The router reaches the prefill and the decode nodes over different interfaces, and a decode node cannot reach the IP that the prefill nodes see. Even when it can, it does not recognize a cancellation from the router, whose source IP differs there, so a request whose client left decodes to its end.
 
-A prefill node drops a request that names any other return address (another port, or a concrete IP that is not the source IP) with the warning `request dropped, its return address is not the authenticated router's`, and the router gets no answer until the handoff timeout.
+Prefer a concrete IP on a macOS host with other local users: another process there can bind the specific address on the same port and receive the connections.
+
+A prefill node drops a request that names any other return address (another port, or a concrete IP that is not the source IP) with a warning that its return address is not the authenticated router's (`prefill-intake`), and the router gets no answer until the handoff timeout.
 
 Two specific operational notes for the multi-node routing surface, both hardened with defense-in-depth beyond the trusted-segment baseline (issue #389):
 

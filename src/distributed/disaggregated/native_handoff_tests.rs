@@ -25,6 +25,7 @@ use std::sync::Arc;
 use super::super::source::PACE_GRACE_SWEEPS;
 use super::parts_tests::{ROUTER, bytes};
 use super::*;
+use crate::distributed::test_log::Log;
 
 #[test]
 fn checkpoint_binds_tokenizer_stop_ids_and_scaled_adapters() {
@@ -705,7 +706,19 @@ async fn full_prefill_queue_rejects_only_excess_request() {
     let mut inbox: Inbox = (0..64)
         .map(|_| (dest.clone(), request.encode().unwrap()))
         .collect();
+    // Another port, where a node listens, and another IP get no answer.
+    let other = TcpTransport::bind(bind()).await.unwrap();
+    let foreign = [other.local_addr().unwrap(), format!("127.0.0.2:{port}")];
+    let (log, _collecting) = Log::collect();
     tokio::time::timeout(Duration::from_secs(5), async {
+        for reply_to in foreign {
+            let foreign = PrefillRequestFrame {
+                request_id: 41,
+                reply_to,
+                ..request.clone()
+            };
+            d.send(&owner, foreign.encode().unwrap()).await.unwrap();
+        }
         d.send(&owner, request.encode().unwrap()).await.unwrap();
         d.send(
             &owner,
@@ -728,6 +741,37 @@ async fn full_prefill_queue_rejects_only_excess_request() {
     })
     .await
     .unwrap();
+    let dropped = "request 41 dropped, its return address";
+    assert_eq!(log.text().matches(dropped).count(), 2);
+    let stray = tokio::time::timeout(Duration::from_millis(100), other.recv()).await;
+    assert!(
+        stray.is_err(),
+        "the refusal went to the address in the frame"
+    );
+}
+
+/// The operator may write the address of a decode node in another form than the
+/// authenticated one.
+#[tokio::test]
+async fn answers_of_a_decode_node_match_its_address_in_another_form() {
+    use crate::distributed::mock_transport::{MockRouter, MockTransport};
+    let net = MockRouter::new();
+    let node = |name: &str| MockTransport::new(name.to_owned(), net.clone(), Default::default());
+    let prefill = node("prefill").await;
+    let decode = node("10.0.0.2:8304").await;
+    let stranger = node("10.0.0.3:8304").await;
+    for (from, epoch) in [(&stranger, 1), (&decode, 2)] {
+        let answer = Control::Capabilities(7, epoch, [3; 32], 8)
+            .encode()
+            .unwrap();
+        from.send("prefill", answer).await.unwrap();
+    }
+    let peer = "[::ffff:10.0.0.2]:8304";
+    let mut inbox = Inbox::new();
+    let answer = reply(&prefill, peer, &mut inbox, 7);
+    let answer = tokio::time::timeout(Duration::from_secs(5), answer).await;
+    let answer = answer.expect("the answer is recognized").unwrap();
+    assert!(matches!(answer, Control::Capabilities(7, 2, ..)));
 }
 
 #[test]

@@ -66,6 +66,9 @@
 //! - [`HandshakeWarnClass::AcceptError`]: the listener could not accept a
 //!   connection, for example without a free file descriptor (#4386). That
 //!   repeats until the cause is gone.
+//! - [`HandshakeWarnClass::PrefillIntake`]: a frame a prefill node dropped,
+//!   because it is no request or names a return address that is not its sender's
+//!   (#4427). An authenticated peer can send them in a loop.
 //!
 //! Each class has its own window of [`HANDSHAKE_WARN_PER_WINDOW`] warnings
 //! per [`HANDSHAKE_WARN_WINDOW`]. When a window rolls over and the previous
@@ -92,7 +95,8 @@
 //! disaggregated router's result demux (`server::router_front`), the
 //! pipeline stage service (`pipeline::remote_service`), the pipeline
 //! coordinator's teardown broadcast (`pipeline::runtime`), and the
-//! disaggregated decode role (`disaggregated::coordinator`).
+//! disaggregated prefill and decode roles (`disaggregated::coordinator` and
+//! `disaggregated::serving_protocol`).
 
 use std::fmt;
 use std::sync::Mutex;
@@ -136,10 +140,12 @@ pub(crate) enum HandshakeWarnClass {
     SourceLimit,
     /// A peer that takes no connection (#4386).
     Unreachable,
+    /// A frame a prefill node dropped (#4427).
+    PrefillIntake,
 }
 
 /// Number of classes, one window slot each.
-const CLASS_COUNT: usize = 11;
+const CLASS_COUNT: usize = 12;
 
 impl HandshakeWarnClass {
     fn index(self) -> usize {
@@ -155,6 +161,7 @@ impl HandshakeWarnClass {
             Self::AcceptError => 8,
             Self::SourceLimit => 9,
             Self::Unreachable => 10,
+            Self::PrefillIntake => 11,
         }
     }
 }
@@ -173,6 +180,7 @@ impl fmt::Display for HandshakeWarnClass {
             Self::AcceptError => "accept-error",
             Self::SourceLimit => "source-limit",
             Self::Unreachable => "unreachable",
+            Self::PrefillIntake => "prefill-intake",
         })
     }
 }
