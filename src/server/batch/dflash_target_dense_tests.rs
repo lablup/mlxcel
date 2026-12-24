@@ -24,6 +24,7 @@ use mlxcel_core::MlxArray;
 use mlxcel_core::drafter::{Drafter, DrafterKind};
 use mlxcel_core::generate::{LanguageModel, SamplingConfig};
 use mlxcel_core::prefill_plan::{PrefillChunk, PrefillSplits};
+use mlxcel_core::speculative::round_observer::run_to_end;
 
 use super::{
     BurstOutcome, DFlashDrafterFamily, DFlashTargetModel, FirstHiddenRows, WorkerDrafterSlot,
@@ -242,6 +243,7 @@ fn a_dense_burst_cancelled_during_its_prefill_stops_at_the_next_piece() {
             &Default::default(),
             (PrefillChunk::fixed(5), PrefillSplits::NONE),
             None,
+            &mut run_to_end,
         );
         assert!(matches!(run, Err(BurstOutcome::Cancelled)));
         assert_eq!(take_prefill_forwards(), [5, 5]);

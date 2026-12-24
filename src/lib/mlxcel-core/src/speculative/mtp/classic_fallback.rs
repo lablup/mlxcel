@@ -50,6 +50,7 @@ use crate::drafter::Drafter;
 use crate::drafter::dflash::width_policy::ExpectedThroughputWidth;
 use crate::ffi::{self, MlxArray};
 use crate::generate::SamplingConfig;
+use crate::speculative::round_observer::RoundObserver;
 
 /// Largest classic run between two re-tries of the drafter. A re-try is a
 /// full drafted round (about 14 ms above a decode step on Inkling-Small)
@@ -68,8 +69,8 @@ pub(crate) struct ClassicRun {
     pub(crate) tokens: Vec<i32>,
     /// The hidden row of each completed step's input position.
     pub(crate) hidden: Vec<UniquePtr<MlxArray>>,
-    /// The last token is an EOS id.
-    pub(crate) hit_eos: bool,
+    /// The last token is an EOS id, or the observer ended the run on it.
+    pub(crate) ended: bool,
     /// Steady per-step time from the first read-back on, so the first
     /// step's warm-up and missing overlap are left out; `None` for a run of
     /// one step.
@@ -193,11 +194,12 @@ impl ClassicFallback {
     }
 }
 
-/// Run up to `steps` classic steps from `bonus`, stopping after an EOS token
-/// or once `cancel` is set. Step `i + 1` is queued on the lazy token of step
-/// `i` before step `i` is read, as classic decode does. A step queued past an
-/// EOS is dropped unread; the session ends there, so the row it appended is
-/// never used. `None` when the target has no classic step.
+/// Run up to `steps` classic steps from `bonus`, stopping after an EOS token,
+/// once `observer` answers a step's token with a `Break` (issue #4403), or once
+/// `cancel` is set. Step `i + 1` is queued on the lazy token of step `i` before
+/// step `i` is read, as classic decode does. A step queued past the end is
+/// dropped unread; the session ends there, so the row it appended is never
+/// used. `None` when the target has no classic step.
 pub(crate) fn run_classic_steps<T: MtpTarget>(
     target: &T,
     bonus: i32,
@@ -205,11 +207,12 @@ pub(crate) fn run_classic_steps<T: MtpTarget>(
     eos_token_ids: &[i32],
     cancel: &AtomicBool,
     sampling: &SamplingConfig,
+    observer: &mut RoundObserver<'_>,
 ) -> Option<ClassicRun> {
     let mut run = ClassicRun {
         tokens: Vec::with_capacity(steps),
         hidden: Vec::with_capacity(steps),
-        hit_eos: false,
+        ended: false,
         step_ms: None,
         build_ms: 0.0,
         wait_ms: 0.0,
@@ -251,8 +254,9 @@ pub(crate) fn run_classic_steps<T: MtpTarget>(
             first_read.get_or_insert_with(Instant::now);
             run.tokens.push(value);
             run.hidden.push(previous.hidden);
-            if eos_token_ids.contains(&value) {
-                run.hit_eos = true;
+            run.ended = eos_token_ids.contains(&value);
+            run.ended |= observer(0, &[value], &[]).is_break();
+            if run.ended {
                 break;
             }
         }

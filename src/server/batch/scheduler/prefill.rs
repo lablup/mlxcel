@@ -1020,11 +1020,13 @@ impl BatchScheduler {
         // seeded row's first token would depend on its siblings' seeds. Reseeding
         // here, rather than only in `begin_prefill`, guarantees the seed is live
         // at the exact sample point and makes each row's first token depend only
-        // on its own seed. Greedy / `temperature == 0` / `top_k == 1` rows take
-        // the argmax path and consume no RNG, so this is a no-op for them. The
-        // batched fused DECODE path shares one global-RNG draw across the whole
-        // `[B, vocab]` batch and is out of scope here (see issue #347).
-        seed_rng_if_needed(&seq.sampling);
+        // on its own seed. The rows already decoding draw from the same
+        // sequence, and a restart repeats their noise, so only a row that reads
+        // the sequence restarts it: a greedy row draws nothing and a keyed row
+        // (#4135) brings its own key (issue #4403). The batched fused DECODE
+        // path shares one global-RNG draw across the whole `[B, vocab]` batch
+        // and is out of scope here (see issue #347).
+        seed_key_sequence_if_read(&seq.sampling);
         // Store merged EOS and token history on the sequence: the engine's row
         // reads them for the first draw and the finish step, and
         // `decode_single_step` reuses them without per-step reconstruction.

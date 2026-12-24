@@ -457,7 +457,7 @@ pub fn sample_seed_rows_alone(
         .zip(prompts)
         .flat_map(|(row, prompt)| {
             let logits = crate::utils::slice_axis(logits, 0, row, row + 1);
-            crate::generation_policy::seed_rng_if_needed(sampler);
+            crate::generation_policy::seed_key_sequence_if_read(sampler);
             sample_seed_rows(&logits, sampler, std::slice::from_ref(prompt))
         })
         .collect()

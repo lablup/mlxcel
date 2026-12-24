@@ -23,11 +23,12 @@
 //!   lifecycle the scheduler imposes) commits the identical token stream,
 //!   emits the identical client events, and produces the identical
 //!   acceptance-summary counts as the run-to-completion burst composition
-//!   (`MtpGenerator::generate` + lump streaming).
+//!   (`MtpGenerator::generate` + one stream call).
 //! - **Per-round streaming**: each slice commits its round's accepted
 //!   tokens immediately: the committed stream grows round by round, not
-//!   in one lump at finalize (the documented lump behaviour of the legacy
-//!   burst).
+//!   in one lump at finalize.
+//! - **Classic runs (#4403)**: a slice that runs several classic steps ends
+//!   with the step that finished the request.
 //! - **Cross-slice cancellation**: a client disconnect between slices
 //!   finishes the session at the next slice without another draft/verify.
 //! - **Probe rounds (#736)**: probe slices emit one greedy token each and
@@ -53,7 +54,7 @@ use mlxcel_core::generate::SamplingConfig;
 use mlxcel_core::sampling::LogprobsConfig;
 use mlxcel_core::speculative::mtp::MtpGenerator;
 use mlxcel_core::speculative::mtp::target::{
-    MtpTarget, MtpVerifyOutput, VerifyCaptured, VerifyForwardOutput,
+    MtpClassicStep, MtpTarget, MtpVerifyOutput, VerifyCaptured, VerifyForwardOutput,
 };
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, from_slice_f32};
@@ -336,8 +337,8 @@ fn drain_events(rx: &mpsc::Receiver<GenerateEvent>) -> Vec<(String, String)> {
 }
 
 /// Drive the run-to-completion reference: `MtpGenerator::generate` over the
-/// script, then the lump-streaming composition the legacy
-/// `finalize_burst_success` performs (begin + one stream call + finalize).
+/// script, then the three stream helpers over the whole vector
+/// (begin + one stream call + finalize).
 fn run_to_completion_reference(
     max_tokens: usize,
 ) -> (
@@ -1324,4 +1325,200 @@ fn the_done_result_reports_no_acceptance_for_an_undrafted_finish() {
     // What every classic-decode call site passes. The absence is the signal
     // that no drafter served the request, so it must not become zeros.
     assert!(done_result_with(None).speculative.is_none());
+}
+
+// =============================================================================
+// A request that ends inside a run of classic steps (#4403)
+// =============================================================================
+
+/// A target whose token after `x` is `x + 1`, exact at every width, with a
+/// classic step cheaper than a drafted round. `rows` holds the input token of
+/// every row in its cache.
+#[derive(Default)]
+struct CountingTarget {
+    rows: RefCell<Vec<i32>>,
+    block_start: std::cell::Cell<usize>,
+}
+
+impl CountingTarget {
+    fn output(&self) -> MtpVerifyOutput {
+        MtpVerifyOutput {
+            next_hidden: dummy_tensor(),
+            next_shared_kv: Vec::new(),
+            kv_offset: self.rows.borrow().len(),
+            bonus_position: 0,
+            verify_hidden_full: None,
+        }
+    }
+}
+
+impl MtpTarget for CountingTarget {
+    fn prefill_and_seed(
+        &self,
+        _prompt_tokens: &[i32],
+        _sampler: &SamplingConfig,
+        _token_history: &[i32],
+        _logprobs_config: &LogprobsConfig,
+        _cancel: &AtomicBool,
+    ) -> Option<(
+        i32,
+        MtpVerifyOutput,
+        Option<mlxcel_core::sampling::TokenLogprobData>,
+    )> {
+        Some((33, self.output(), None))
+    }
+
+    fn embed_token(&self, _token_id: i32) -> UniquePtr<MlxArray> {
+        dummy_tensor()
+    }
+
+    fn verify_forward(
+        &self,
+        verify_input: &[i32],
+        _sampler: &SamplingConfig,
+        _logprobs_config: &LogprobsConfig,
+        _draw_position: usize,
+    ) -> VerifyForwardOutput {
+        self.block_start.set(self.rows.borrow().len());
+        self.rows.borrow_mut().extend_from_slice(verify_input);
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        VerifyForwardOutput {
+            target_tokens: verify_input.iter().map(|t| t + 1).collect(),
+            target_logprobs: None,
+            captured: VerifyCaptured {
+                tensors: Vec::new(),
+                scalars: Vec::new(),
+            },
+        }
+    }
+
+    fn verify_finalize(
+        &self,
+        accepted: usize,
+        _block_size: usize,
+        _captured: VerifyCaptured,
+    ) -> MtpVerifyOutput {
+        let kept = self.block_start.get() + accepted + 1;
+        self.rows.borrow_mut().truncate(kept);
+        self.output()
+    }
+
+    fn exact_at_every_verify_width(&self) -> bool {
+        true
+    }
+
+    fn classic_step(&self, input: &MlxArray, _: &SamplingConfig) -> Option<MtpClassicStep> {
+        let token = mlxcel_core::item_i32(&mlxcel_core::reshape(input, &[]));
+        self.rows.borrow_mut().push(token);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        Some(MtpClassicStep {
+            token: mlxcel_core::from_slice_i32(&[token + 1], &[1]),
+            hidden: dummy_tensor(),
+        })
+    }
+
+    fn num_layers(&self) -> usize {
+        1
+    }
+
+    fn eos_token_ids(&self) -> Vec<i32> {
+        Vec::new()
+    }
+}
+
+/// A drafter whose proposals the target never accepts.
+struct RefusedDrafter;
+
+impl Drafter for RefusedDrafter {
+    fn bind(&mut self, _: &dyn mlxcel_core::generate::LanguageModel) -> Result<(), DrafterError> {
+        Ok(())
+    }
+
+    fn set_shared_kv(
+        &mut self,
+        _: SharedKv<'_>,
+        _: usize,
+        _: usize,
+        _: usize,
+    ) -> Result<(), DrafterError> {
+        Ok(())
+    }
+
+    fn draft_block(
+        &mut self,
+        _: i32,
+        _: Option<&MlxArray>,
+        block_size: usize,
+        _: &SamplingConfig,
+    ) -> Result<Vec<i32>, DrafterError> {
+        Ok(vec![-7; block_size - 1])
+    }
+
+    fn prefer_requested_block_size(&self) -> bool {
+        true
+    }
+
+    fn extends_history_without_draft(&self) -> bool {
+        true
+    }
+
+    fn extend_history(
+        &mut self,
+        _: &MlxArray,
+        _: &[i32],
+        _: &SamplingConfig,
+    ) -> Result<(), DrafterError> {
+        Ok(())
+    }
+
+    fn sanitize(&mut self, _: &mut WeightMap) -> Result<(), DrafterError> {
+        Ok(())
+    }
+
+    fn kind(&self) -> DrafterKind {
+        DrafterKind::Mtp
+    }
+}
+
+/// Issue #4403: the finish step sees a slice's classic steps one by one, so a
+/// stop string completed inside a run costs the step already queued and no
+/// more.
+#[test]
+fn a_stop_inside_a_run_of_classic_steps_ends_the_slice_there() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let tokenizer = crate::tokenizer::MlxcelTokenizer::stub_all_byte_fallback();
+    let mut inside_a_run = 0;
+    // By then most rounds are classic runs, and no eight tokens in a row are
+    // all the last of one.
+    for stop_at in b'P'..=b'W' {
+        let target = CountingTarget::default();
+        let (mut seq, rx) = make_slice_sequence(90);
+        seq.decode_state = StreamingDecodeState::new(&tokenizer, &seq.prompt_tokens);
+        seq.stop_matcher = StopMatcher::new([char::from(stop_at).to_string()]);
+        let mut job = begin_slice_session(
+            &target,
+            Box::new(RefusedDrafter),
+            seq,
+            &tokenizer,
+            Vec::new(),
+            /* block_size */ 4,
+            /* profile_probe_rounds */ 0,
+            /* prefill_start_offset */ 0,
+            &[],
+            Default::default(),
+        )
+        .unwrap_or_else(|_| panic!("the prefill is not cancelled"));
+        while !job.finished() {
+            step_slice_session(&target, &mut job, &tokenizer);
+        }
+        let stop_at = i32::from(stop_at);
+        assert_eq!(job.seq.generated_tokens, (33..=stop_at).collect::<Vec<_>>());
+        let sent = drain_events(&rx);
+        let sent = sent.iter().filter(|(kind, _)| kind == "token").count();
+        assert_eq!(sent, job.seq.generated_tokens.len());
+        let (rows, kept) = (target.rows.borrow().len(), job.seq.generated_tokens.len());
+        assert!(rows <= kept, "{rows} rows for {kept} tokens");
+        inside_a_run += usize::from(rows == kept);
+    }
+    assert!(inside_a_run > 0, "a run ended with a step in flight");
 }

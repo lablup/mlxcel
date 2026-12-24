@@ -39,7 +39,7 @@ use mlxcel_core::cache::{
 use mlxcel_core::engine::{Engine, EngineError, PrefillStep, RowError, RowOutcome, StepBatch};
 use mlxcel_core::generate::LanguageModel;
 use mlxcel_core::generation_policy::{
-    initial_token_history, merged_eos_token_ids, seed_rng_if_needed,
+    initial_token_history, merged_eos_token_ids, seed_key_sequence_if_read,
 };
 use mlxcel_core::prefill_plan::{MAX_SPLITS, PrefillSplits};
 use mlxcel_core::sampling::{FusedSampleParams, TokenBiasMap};
@@ -1437,6 +1437,10 @@ mod scheduler_inkling_prompt_lookup_tests;
 #[cfg(test)]
 #[path = "../scheduler_burst_cancel_tests.rs"]
 mod scheduler_burst_cancel_tests;
+
+#[cfg(test)]
+#[path = "../scheduler_burst_early_stop_tests.rs"]
+mod scheduler_burst_early_stop_tests;
 
 #[cfg(test)]
 #[path = "../scheduler_dflash_routing_tests.rs"]
