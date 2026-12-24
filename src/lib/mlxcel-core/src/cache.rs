@@ -7996,24 +7996,26 @@ impl CachePool {
         )
     }
 
-    /// Whether sequence `id` could grow to `total_len` positions, at most
-    /// `max_piece` per forward, if the planned slabs held nothing else (see
+    /// Whether the sequences `(id, total_len, max_piece)` could all grow to
+    /// `total_len` positions, at most `max_piece` per forward, if the planned
+    /// slabs held nothing else (see
     /// [`PagedBlockPool::slab_rows_can_ever_fit`]). `true` when nothing limits
-    /// the slabs or `id` has no paged state.
+    /// the slabs. One without paged state needs nothing.
     ///
-    /// Used by: `BatchScheduler`'s prefill admission.
+    /// Used by: `BatchScheduler`'s prefill admission and speculative start.
     pub fn paged_slabs_could_hold(
         &self,
-        id: SequenceId,
-        total_len: usize,
-        max_piece: usize,
+        sequences: impl IntoIterator<Item = (SequenceId, usize, usize)>,
     ) -> bool {
-        let state = self.active.get(&id).and_then(|seq| seq.paged.as_ref());
-        let (Some(pool), Some(state)) = (self.paged_pool.as_ref(), state) else {
+        let Some(pool) = self.paged_pool.as_ref() else {
             return true;
         };
         let pool = pool.borrow();
-        pool.slab_rows_can_ever_fit(&pool.cold_need_to_reach(&state.borrow(), total_len, max_piece))
+        let needs = sequences.into_iter().filter_map(|(id, len, piece)| {
+            let state = self.active.get(&id)?.paged.as_ref()?;
+            Some(pool.cold_need_to_reach(&state.borrow(), len, piece))
+        });
+        pool.slab_rows_can_ever_fit(&needs.sum())
     }
 
     /// Whether a budget limits the planned slabs, so that a write can be
@@ -8038,6 +8040,20 @@ impl CachePool {
         self.paged_pool
             .as_ref()
             .is_none_or(|pool| pool.borrow().slab_rows_fit(need))
+    }
+
+    /// Whether `need` would fit once every cached prefix is evicted and the
+    /// window history released, with the sequences of this pool left alone
+    /// (see [`PagedBlockPool::need_fits_beside`]). `true` without a paged
+    /// pool. Walks every held block, so ask only when room is short.
+    ///
+    /// Used by: `BatchScheduler`'s optional reservations.
+    pub fn paged_need_fits_beside_sequences(&self, need: &PagedBlockNeed) -> bool {
+        self.paged_pool.as_ref().is_none_or(|pool| {
+            let states = self.active.values().filter_map(|seq| seq.paged.as_ref());
+            pool.borrow()
+                .need_fits_beside(states.map(|state| state.borrow()), need)
+        })
     }
 
     /// Release the blocks every active sequence keeps behind its sliding

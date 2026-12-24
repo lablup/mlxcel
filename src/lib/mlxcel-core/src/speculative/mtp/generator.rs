@@ -48,7 +48,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::adaptive::{BlockThroughputController, effective_mtp_block_size};
-use super::classic_fallback::{ClassicFallback, run_classic_steps};
+use super::classic_fallback::{ClassicFallback, MAX_CLASSIC_STEPS_PER_CALL, run_classic_steps};
 use super::target::{MtpTarget, MtpVerifyOutput};
 use super::tree::DraftTree;
 use super::walk::{WalkResult, speculative_walk};
@@ -409,6 +409,19 @@ impl MtpSessionState {
     /// Tokens emitted so far, including the first bonus.
     pub fn emitted_count(&self) -> usize {
         self.emitted_count
+    }
+
+    /// The most positions one [`MtpGenerator::step_session`] call writes to
+    /// the target's KV cache at a requested block of `block_size`: a verify
+    /// block with its bonus, or a run of classic steps.
+    ///
+    /// Used by: the server scheduler, to reserve KV before a round.
+    pub fn max_step_positions(&self, block_size: usize) -> usize {
+        let classic = match self.fallback {
+            Some(_) => MAX_CLASSIC_STEPS_PER_CALL,
+            None => 0,
+        };
+        classic.max(block_size + 1)
     }
 
     /// Speculative rounds completed so far (probe rounds excluded).

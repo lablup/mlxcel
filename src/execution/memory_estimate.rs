@@ -2046,7 +2046,8 @@ pub fn paged_slab_bytes(
 /// The byte budget planned per-layer slabs are held to (issue #4314): what
 /// `block_budget` blocks of the mean pooled size take. Counting slab rows
 /// against `block_budget` instead would let a wide layer's slab pass as cheaply
-/// as a narrow one's. `None` without a budget or a per-layer geometry.
+/// as a narrow one's. `None` without a budget or a per-layer geometry, and
+/// under the `MLXCEL_PAGED_SLAB_BLOCKS` override, whose uniform size is no plan.
 ///
 /// Used by: the model worker, for `BatchScheduler::with_paged_slab_budget`.
 #[must_use]
@@ -2059,6 +2060,9 @@ pub fn paged_slab_budget(
     geometry: Option<&[PagedLayerGeometry]>,
 ) -> Option<mlxcel_core::cache::PagedSlabBudget> {
     let geometry = geometry.filter(|g| g.len() == num_layers && !g.is_empty())?;
+    if std::env::var_os(PAGED_SLAB_BLOCKS_ENV).is_some() {
+        return None;
+    }
     let blocks = block_budget? as u64;
     let per_block = paged_block_bytes_with_geometry(
         model_dir,

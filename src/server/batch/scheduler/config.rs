@@ -215,6 +215,7 @@ impl BatchScheduler {
             speculative_slice_backlog: std::collections::VecDeque::new(),
             speculative_slice_grant_slices: 0,
             speculative_slice_grant_budget: 0,
+            speculative_short_rounds: 0,
             handoff_shape: None,
             pending_import: None,
             decode_lookahead: None,
@@ -670,7 +671,9 @@ impl BatchScheduler {
     /// (every family without [`mlxcel_core::generate::LanguageModel::paged_layer_geometry`],
     /// and the `MLXCEL_PAGED_SLAB_BLOCKS` override) installs exactly the
     /// single slab size it did before; differing entries install per-layer
-    /// slabs, which also arms the pool's one-time planning-miss warning.
+    /// slabs, which also arms the pool's one-time planning-miss warning. So
+    /// does a uniform vector once [`Self::with_paged_slab_budget`] adds the
+    /// budget of a plan.
     pub fn with_paged_slab_blocks(mut self, slab_blocks: Option<Vec<usize>>) -> Self {
         let result = match slab_blocks.as_deref() {
             None => self.engine.pool_mut().set_paged_slab_blocks(None),
@@ -691,13 +694,25 @@ impl BatchScheduler {
 
     /// Hold the planned per-layer slabs to a byte budget (issue #4314): a
     /// layer that outgrows its slab appends another only within it. Without
-    /// one the slab rows are held to the block budget. No effect on uniform
-    /// slab sizes, which are not a plan.
+    /// one the slab rows are held to the block budget. Call it after
+    /// [`Self::with_paged_slab_blocks`]: a budget says that the sizes given
+    /// there are a plan, also when every layer got the same one (a short
+    /// context, or a budget that shrinks them all to the smallest slab).
     pub fn with_paged_slab_budget(
         mut self,
         budget: Option<mlxcel_core::cache::PagedSlabBudget>,
     ) -> Self {
-        if let Err(reason) = self.engine.pool_mut().set_paged_slab_budget(budget) {
+        let pool = self.engine.pool_mut();
+        let mut result = Ok(());
+        if let (Some(budget), Some(blocks), None) = (
+            budget.as_ref(),
+            pool.paged_slab_blocks(),
+            pool.paged_layer_slab_blocks(),
+        ) {
+            let layers = budget.layer_block_bytes.len();
+            result = pool.set_paged_layer_slab_blocks(Some(vec![blocks; layers]));
+        }
+        if let Err(reason) = result.and_then(|()| pool.set_paged_slab_budget(budget)) {
             tracing::warn!("could not install the paged KV slab budget: {reason}");
         }
         self

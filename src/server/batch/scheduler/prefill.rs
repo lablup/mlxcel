@@ -12,9 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::block_reclaim::{
-    PagedBlockReclaimer, decode_block_need, reclaim_blocks, take_paged_room,
-};
+use super::block_reclaim::{PagedBlockReclaimer, decode_block_need, take_paged_room};
 use super::planned_prefill::{PieceFailure, prefill_piece_failure};
 use super::*;
 use mlxcel_core::prefill_plan::PrefillPlan;
@@ -707,8 +705,7 @@ impl BatchScheduler {
         // with it. A cohort those take past the budget runs row by row, each
         // row reserving its own pieces.
         let batch_ids: Vec<SequenceId> = seqs.iter().map(|seq| seq.seq_id).collect();
-        let need = decode_block_need(self, &batch_ids, padded_len);
-        if !self.has_room(&need) && !reclaim_blocks(self, need, usize::MAX, None, false).fits {
+        if !self.reclaim_idle_blocks(|s| decode_block_need(s, &batch_ids, padded_len)) {
             tracing::debug!("batched prefill: no KV room for the padded cohort, one by one");
             for seq in seqs {
                 self.execute_full_prefill(seq);

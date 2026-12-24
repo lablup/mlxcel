@@ -1015,6 +1015,22 @@ impl BatchScheduler {
         largest(&plan).max(idle.flatten()).unwrap_or(usize::MAX)
     }
 
+    /// Whether another queued request holds a cached prefix it cannot give
+    /// back (a multimodal one) and runs before `id`, which holds none: `id` can
+    /// then wait for it. Two such holders do not wait for each other, so each
+    /// of them runs or fails at its turn.
+    fn queued_prefix_runs_before(&self, id: SequenceId) -> bool {
+        let holds = |seq: &SequenceInfo| seq.already_cached_tokens > 0;
+        let Some(own) = self.prefill_queue.iter().find(|seq| seq.seq_id == id) else {
+            return false;
+        };
+        !holds(own)
+            && self
+                .prefill_queue
+                .iter()
+                .any(|seq| holds(seq) && seq.priority >= own.priority)
+    }
+
     /// Whether anything in flight may still give KV blocks back, so that a
     /// request without room should wait rather than fail.
     fn kv_release_pending(&self) -> bool {
@@ -1069,7 +1085,7 @@ impl BatchScheduler {
         if !self
             .engine
             .pool()
-            .paged_slabs_could_hold(seq.seq_id, prompt_len, max_piece)
+            .paged_slabs_could_hold([(seq.seq_id, prompt_len, max_piece)])
         {
             self.abort_sequence(
                 seq,
@@ -1085,45 +1101,31 @@ impl BatchScheduler {
         {
             return Some(seq);
         }
-        if self.reclaim_paged_blocks(need, seq.priority) {
+        if self.reclaim_paged_blocks(&seq, max_piece) {
             return Some(seq);
-        }
-        // With nothing in flight only prefixes adopted by queued requests, this
-        // one's included, can still give blocks back. Without one, waiting
-        // would never end.
-        if !self.kv_release_pending() {
-            let own_adoption =
-                seq.already_cached_tokens > 0 && !seq.is_vlm_request() && seq.audio.is_empty();
-            if !self.drop_queued_adoption() && !own_adoption {
-                self.abort_sequence(
-                    seq,
-                    &format!(
-                        "KV cache budget exhausted: no room for a prompt of {prompt_len} tokens in the {total}-block KV cache budget"
-                    ),
-                );
-                return None;
-            }
-            self.requeue_deferred_prefill(seq);
-            if own_adoption {
-                self.drop_queued_adoption();
-            }
-            return None;
         }
         // Still no room (or no room beyond the watermark): defer to a later
         // tick. Decodes in flight free blocks as their sequences finish, and
         // the watermark lifts once the batch is empty; this request retries.
-        self.requeue_deferred_prefill(seq);
-        None
-    }
-
-    fn requeue_deferred_prefill(&mut self, seq: SequenceInfo) {
-        if let Err(rejected) = self.prefill_queue.enqueue(seq) {
-            self.prompt_cache_seq_ctx.remove(&rejected.seq_id);
-            self.release_sequence_caches(rejected.seq_id);
-            let _ = rejected.response_tx.send(GenerateEvent::Error(
-                "Server busy: prefill queue full".to_string(),
-            ));
+        // It was admitted once, so a queue that filled up since takes it back.
+        let seq_id = seq.seq_id;
+        self.prefill_queue.enqueue_readmitted(seq);
+        // With nothing in flight only prefixes adopted by queued requests, this
+        // one's included, can still give blocks back. Without one, waiting
+        // would never end.
+        if !self.kv_release_pending()
+            && !self.drop_queued_adoption()
+            && !self.queued_prefix_runs_before(seq_id)
+            && let Some(seq) = self.prefill_queue.remove(seq_id)
+        {
+            self.abort_sequence(
+                seq,
+                &format!(
+                    "KV cache budget exhausted: no room for a prompt of {prompt_len} tokens in the {total}-block KV cache budget"
+                ),
+            );
         }
+        None
     }
 }
 

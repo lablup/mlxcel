@@ -263,21 +263,28 @@ impl BatchScheduler {
     /// waits on the whole batch draining. The fit includes tile padding and
     /// any snapshot-boundary follow-up that runs with the piece.
     pub(super) fn fit_continuation_to_kv(&mut self, seq_id: SequenceId, len: usize) -> usize {
-        let blocks_needed = |s: &Self, n| {
+        let padded_tokens = |s: &Self, n| {
             let seq = s.chunked_prefill_seq.as_ref().expect("parked continuation");
             debug_assert_eq!(seq.seq_id, seq_id);
-            let (_, padded_tokens) = s.chunked_prefill_write_lengths(seq, PrefillChunk::fixed(n));
-            s.engine.pool().paged_need_to_append(seq_id, padded_tokens)
+            let (_, padded) = s.chunked_prefill_write_lengths(seq, PrefillChunk::fixed(n));
+            padded
         };
         if self.engine.pool().paged_block_budget().is_none() {
             return len;
         }
-        let need = blocks_needed(self, len);
-        if self.reclaim_chunk_blocks_without_preemption(need) {
+        let whole = padded_tokens(self, len);
+        if self.reclaim_chunk_blocks_without_preemption(seq_id, whole) {
             return len;
         }
+        let fits = |s: &Self, n| {
+            let need = s
+                .engine
+                .pool()
+                .paged_need_to_append(seq_id, padded_tokens(s, n));
+            s.chunk_has_room(&need)
+        };
         let mut fit = len;
-        while fit > 0 && !self.chunk_has_room(&blocks_needed(self, fit)) {
+        while fit > 0 && !fits(self, fit) {
             fit /= 2;
         }
         if fit > 0 {

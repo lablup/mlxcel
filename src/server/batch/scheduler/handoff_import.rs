@@ -319,15 +319,12 @@ impl BatchScheduler {
             let rows = scheduler.active_batch.sequence_ids();
             own.clone() + block_reclaim::decode_block_need(scheduler, &rows, 1)
         };
-        let fits = |scheduler: &Self| scheduler.has_room(&need(scheduler));
-        if fits(self) {
+        if self.has_room(&need(self)) {
             return Ok(());
         }
         self.discard_lookahead();
-        let wanted = need(self);
-        block_reclaim::reclaim_blocks(self, wanted, usize::MAX, None, false);
         anyhow::ensure!(
-            fits(self),
+            block_reclaim::reclaim_blocks(self, need, usize::MAX, None, false).fits,
             "the decode node's KV cache budget has no room for the handoff"
         );
         Ok(())

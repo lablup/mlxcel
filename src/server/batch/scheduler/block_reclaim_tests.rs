@@ -31,9 +31,9 @@ use mlxcel_core::cache::{
 use mlxcel_core::generate::LanguageModel;
 use mlxcel_core::{MlxArray, UniquePtr};
 
-use super::super::admission_watermark::{admission_watermark_blocks, admit_with_watermark};
+use super::super::admission_watermark::{self, admission_watermark_blocks};
 use super::{
-    PagedBlockReclaimer, RequestPriority, reclaim_blocks, reserve_chunk_blocks,
+    PagedBlockReclaimer, ReclaimOutcome, RequestPriority, reserve_chunk_blocks,
     reserve_decode_blocks, take_paged_room,
 };
 use crate::server::config::clamp_kv_admission_watermark;
@@ -76,6 +76,33 @@ impl LanguageModel for PagedStub {
     fn sequence_state_layout(&self) -> SequenceStateLayout {
         SequenceStateLayout::paged_kv_cache(self.layout.clone())
     }
+}
+
+/// [`super::reclaim_blocks`] for a need that reclaim does not change.
+fn reclaim_blocks<R: PagedBlockReclaimer>(
+    r: &mut R,
+    need: usize,
+    preempt_floor: usize,
+    preempt_below: Option<RequestPriority>,
+    drop_queued: bool,
+) -> ReclaimOutcome {
+    super::reclaim_blocks(
+        r,
+        |_| need.into(),
+        preempt_floor,
+        preempt_below,
+        drop_queued,
+    )
+}
+
+/// The admission of a prefill of `need` blocks beside a `watermark`.
+fn admit_with_watermark<R: PagedBlockReclaimer>(
+    r: &mut R,
+    need: usize,
+    watermark: usize,
+    priority: RequestPriority,
+) -> bool {
+    admission_watermark::admit_with_watermark(r, |_| (need + watermark).into(), priority)
 }
 
 /// A scheduler stand-in: pool + prompt-cache store + the active decode batch.
@@ -516,8 +543,7 @@ fn mixed_step_decode_then_chunk_share_the_last_blocks() {
     );
     assert!(decode.shed.is_empty());
 
-    let need = h.pool.paged_blocks_to_append(chunked, BLOCK);
-    let chunk = reserve_chunk_blocks(&mut h, need);
+    let chunk = reserve_chunk_blocks(&mut h, chunked, BLOCK);
     assert!(chunk.fits);
     assert_eq!((chunk.evicted, chunk.preempted), (0, 0));
     h.append_all_layers(chunked, BLOCK)
@@ -545,11 +571,10 @@ fn mixed_step_chunk_reclaims_when_decode_left_the_pool_below_its_reservation() {
         "mid-block rows still decode"
     );
 
-    let need = h.pool.paged_blocks_to_append(chunked, BLOCK);
     let err = h.pool.append_paged_tokens(chunked, 0, BLOCK).unwrap_err();
     assert!(err.contains("block budget exhausted"), "{err}");
 
-    let chunk = reserve_chunk_blocks(&mut h, need);
+    let chunk = reserve_chunk_blocks(&mut h, chunked, BLOCK);
     assert!(
         chunk.fits,
         "preempting a decode row restores the reservation"
@@ -571,8 +596,7 @@ fn chunk_reservation_evicts_cold_prefixes_before_preempting() {
     h.cache_prefix(2 * BLOCK, 1);
     assert_eq!(h.pool.free_paged_block_budget(), Some(0));
 
-    let need = h.pool.paged_blocks_to_append(chunked, BLOCK);
-    let chunk = reserve_chunk_blocks(&mut h, need);
+    let chunk = reserve_chunk_blocks(&mut h, chunked, BLOCK);
     assert!(chunk.fits);
     assert_eq!((chunk.evicted, chunk.preempted), (1, 0));
     assert!(h.is_active(row));
@@ -810,8 +834,7 @@ fn chunk_reservation_takes_pad_row_blocks_before_evicting_or_preempting() {
     h.pad_row();
     assert_eq!(h.pool.free_paged_block_budget(), Some(0));
 
-    let need = h.pool.paged_blocks_to_append(chunked, BLOCK);
-    let chunk = reserve_chunk_blocks(&mut h, need);
+    let chunk = reserve_chunk_blocks(&mut h, chunked, BLOCK);
     assert!(chunk.fits);
     assert!(chunk.released_spare);
     assert_eq!((chunk.evicted, chunk.preempted), (0, 0));
@@ -892,6 +915,8 @@ fn a_row_without_a_slab_row_waits_only_while_something_else_holds_one() {
         assert!(reservation.run.is_empty());
         assert_eq!(reservation.deferred == vec![row], deferred);
         assert_eq!(reservation.shed == vec![row], !deferred);
+        // The tick that only waits is not logged as a reclaim.
+        assert!(!reservation.reclaim.unwrap().reclaimed());
     }
 }
 
@@ -901,20 +926,15 @@ fn admission_evicts_a_prefix_for_a_slab_row_and_then_waits() {
     let queued = h.pool.allocate(&h.model).unwrap();
     h.cache_prefix(BLOCK, 1);
     h.decoding(BLOCK);
-    let need = h.pool.paged_need_to_append(queued, 2 * BLOCK);
-    assert!(admit_with_watermark(
-        &mut h,
-        need,
-        0,
-        RequestPriority::Normal
-    ));
+    let admit = |h: &mut Harness, blocks: usize| {
+        admission_watermark::admit_with_watermark(
+            h,
+            |h| h.blocks_to_append(queued, blocks * BLOCK),
+            RequestPriority::Normal,
+        )
+    };
+    assert!(admit(&mut h, 2));
     assert_eq!(h.store.len(), 0);
-    let need = h.pool.paged_need_to_append(queued, 3 * BLOCK);
-    assert!(!admit_with_watermark(
-        &mut h,
-        need,
-        0,
-        RequestPriority::Normal
-    ));
+    assert!(!admit(&mut h, 3));
     assert_eq!(h.active.len(), 1, "an equal-priority row is not preempted");
 }

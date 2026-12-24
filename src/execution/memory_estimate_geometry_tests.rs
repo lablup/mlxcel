@@ -386,6 +386,8 @@ fn fp8_pool_doubles_the_block_budget_at_the_same_bytes() {
 /// the pool costs nothing, and a wide layer's row costs its own width (#4314).
 #[test]
 fn the_slab_budget_is_in_bytes_and_skips_layers_outside_the_pool() {
+    let _env = crate::test_support::env_lock::env_lock();
+    let _unset = EnvRestore::unset(PAGED_SLAB_BLOCKS_ENV);
     let tmp = tempfile::tempdir().unwrap();
     for paged_sliding in [true, false] {
         let geometry = gemma4_31b(paged_sliding);
@@ -406,5 +408,8 @@ fn the_slab_budget_is_in_bytes_and_skips_layers_outside_the_pool() {
         }
         assert!(budget(None, &geometry).is_none(), "no budget, no limit");
         assert!(budget(Some(1000), &geometry[1..]).is_none());
+        // The benchmark override installs a uniform size, not a plan.
+        let _set = EnvRestore::set(PAGED_SLAB_BLOCKS_ENV, "64");
+        assert!(budget(Some(1000), &geometry).is_none());
     }
 }

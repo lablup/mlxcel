@@ -37,7 +37,7 @@
 //! stops at `whole_prompt_reuse_cap`, floored to the pool block, so prefill
 //! still forwards the last prompt token to produce a sampling logit.
 
-use super::block_reclaim::{PagedBlockReclaimer, reclaim_blocks};
+use super::block_reclaim::PagedBlockReclaimer;
 use super::external_prefix::{ExternalPrefixRuntime, MAX_CHAIN_CHUNKS, ParkedRestore};
 use super::prompt_cache::whole_prompt_reuse_cap;
 use super::*;
@@ -45,7 +45,6 @@ use crate::distributed::external_prefix::metrics::{FallbackReason, RestoreFronti
 use crate::distributed::external_prefix::worker::{
     RestoreCompletion, RestoreRequest, RestoreStatus,
 };
-use mlxcel_core::cache::PagedBlockNeed;
 
 /// Largest block-aligned prefix a request of `prompt_len` tokens may attach
 /// from `covered` stored tokens.
@@ -79,14 +78,12 @@ impl BatchScheduler {
         // local prefixes may be evicted for it (the request needs these
         // blocks whether it restores or prefills); nothing running is
         // preempted for a restore.
-        let need = self
-            .engine
-            .pool()
-            .paged_need_to_append(seq.seq_id, plan.max_end - plan.local_len);
-        if !self.external_restore_room(&need) {
+        let missing = plan.max_end - plan.local_len;
+        if !self.reclaim_idle_blocks(|s| s.blocks_to_append(seq.seq_id, missing)) {
             fallback(FallbackReason::NoCapacity);
             return Some(seq);
         }
+        let need = self.blocks_to_append(seq.seq_id, missing);
         let generation = runtime.next_generation();
         let cancel = Arc::new(AtomicBool::new(false));
         let deadline = Instant::now() + runtime.config.restore_timeout;
@@ -165,15 +162,6 @@ impl BatchScheduler {
                 && !set.caches.is_empty()
                 && set.caches.iter().all(|cache| cache.is_paged_backed())
         })
-    }
-
-    /// Whether `need` blocks are acquirable beyond every reservation, after
-    /// evicting cold local prefixes if that is what it takes.
-    fn external_restore_room(&mut self, need: &PagedBlockNeed) -> bool {
-        if self.has_room(need) {
-            return true;
-        }
-        reclaim_blocks(self, need.clone(), usize::MAX, None, false).fits
     }
 
     /// Take finished restores and expire parked ones. Called once per loop
@@ -328,11 +316,8 @@ impl BatchScheduler {
         let seq_id = parked.seq.seq_id;
         // The reservation was dropped with the parked entry; claim the blocks
         // for real now. A decode row may have taken them in the meantime.
-        let need = self
-            .engine
-            .pool()
-            .paged_need_to_append(seq_id, target - parked.local_len);
-        if !self.external_restore_room(&need) {
+        let missing = target - parked.local_len;
+        if !self.reclaim_idle_blocks(|s| s.blocks_to_append(seq_id, missing)) {
             runtime.metrics.record_frontiers(frontiers);
             return self.abandon_external_restore(runtime, parked, FallbackReason::CapacityLost);
         }
