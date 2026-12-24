@@ -1,4 +1,4 @@
-# PR #2767: Fold batched decode rows in the CUDA QuantizedMatmul
+# Technical Report: PR #2767 - Fold batched decode rows in the CUDA QuantizedMatmul
 
 **Date**: 2026-10-31 (generated before merge)
 **Status**: In review

@@ -170,6 +170,23 @@ impl MuseCache {
         }
     }
 
+    /// Turn an armed, still empty sliding cache back into the unbuffered ring
+    /// classic decode prefills, and return the slack it was armed with; 0,
+    /// with nothing changed, for every other cache.
+    ///
+    /// Used by: `MuseGlimmerTextModel::prefill_speculative_ranges`, which arms
+    /// the ring again once the prompt is in it (issue #4308).
+    pub(crate) fn take_speculative_buffer(&mut self) -> i32 {
+        match self {
+            Self::Rotating(cache) if cache.buffer_size > 0 && cache.keys.is_none() => {
+                let buffer = cache.buffer_size;
+                *cache = RotatingKVCache::new(cache.max_size);
+                buffer
+            }
+            _ => 0,
+        }
+    }
+
     pub(crate) fn update_and_fetch(
         &mut self,
         k: UniquePtr<MlxArray>,

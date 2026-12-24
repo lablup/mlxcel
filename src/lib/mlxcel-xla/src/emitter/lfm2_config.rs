@@ -31,6 +31,7 @@ use serde_json::Value;
 use super::config::{
     Config, MixerKind, NormStyle, QkNorm, QuantConfig, RopeScaling, WeightScheme, check_layer_count,
 };
+use super::config_bounds::check_attention_dims;
 use super::ssm_short_conv::ShortConvConfig;
 
 pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<Config, String> {
@@ -80,12 +81,12 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
             return Err(format!("{family} `{name}` must be positive"));
         }
     }
-    if !hidden.is_multiple_of(n_q) || !n_q.is_multiple_of(n_kv) {
+    if !hidden.is_multiple_of(n_q) {
         return Err(format!(
-            "{family} hidden_size {hidden} must split into num_attention_heads {n_q}, \
-             which must be a multiple of num_key_value_heads {n_kv}"
+            "{family} hidden_size {hidden} must be a multiple of num_attention_heads {n_q}"
         ));
     }
+    check_attention_dims(family, n_q, n_kv, hidden / n_q)?;
     if get("rope_scaling").is_some() {
         return Err(format!(
             "{family} rope_scaling is not supported (every LFM2 release uses plain RoPE)"
@@ -100,12 +101,13 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
             "{family} rope_parameters.rope_type {kind:?} is not supported (plain RoPE only)"
         ));
     }
-    let rope_theta = match number("rope_theta")? {
+    // The nested base wins, as in `mlxcel_core::rope_parameters` (#4245).
+    let rope_theta = match get("rope_parameters")
+        .and_then(|p| p.get("rope_theta"))
+        .and_then(Value::as_f64)
+    {
         Some(theta) => theta,
-        None => get("rope_parameters")
-            .and_then(|p| p.get("rope_theta"))
-            .and_then(Value::as_f64)
-            .unwrap_or(LFM2_DEFAULT_ROPE_THETA),
+        None => number("rope_theta")?.unwrap_or(LFM2_DEFAULT_ROPE_THETA),
     };
     let eps = number("norm_eps")?.unwrap_or(1e-5) as f32;
 

@@ -13,24 +13,22 @@
 // different order, so a speculative verify block and the single-token decode
 // chain it must match stop being bitwise equal at block width 2 on M5-class
 // hardware, which is what closes the #1189 exactness gate and disables MTP
-// there entirely. Generations 13 and 14 take `qmv` on both sides and stay
-// equal up to `get_qmv_batch_limit`, so forcing that path is a way to buy the
-// contract back. Upstream exposes no knob for this and `use_qmv_wide` is
-// unchanged as of 81ba1c6a, so the switch has to live here.
+// there entirely. On generations 13 and 14, eligible affine products can
+// still take `qmv_mma` before the qmv/qmv_wide branch. The off-switch gates
+// that route too so the probe can retry with `qmv` on both sides.
 //
-// Unset behaves exactly as upstream, and the value is read once per process
-// because this sits on the dispatch path of every quantized matmul. `0`
-// (`false`, `no`, `off`) is the off-switch. `force` is a measurement aid: it
-// also sends affine `M >= 2` products down `qmv_wide` on generations 13 and
-// 14, which upstream excludes because the affine kernel only beats `qmv` from
-// generation 15. It lets that threshold be re-checked after a pin bump or on
-// an unmeasured chip without a rebuild; on an M1 Ultra it made the Gemma 4 12B
-// 4-bit MTP verify slower (about 68 to 91 ms per block-4 round). It touches
-// only the qmv/qmv_wide branch: `qmv_mma` and `mlxcel_affine_qmm_t_rows` keep
-// their own row ranges and are tried first.
+// The switch defaults to enabled and reads the environment once per
+// process, on the first quantized matmul that consults it. `0`
+// (`false`, `no`, `off`) is the off-switch. The diagnostic `force` admits
+// affine `M >= 2` products to `qmv_wide` below generation 15 only if they
+// reach that branch. On an M1 Ultra it slowed Gemma 4 12B 4-bit MTP verify
+// from about 68 to 91 ms per block-4 round. On an M2 Pro (#3402), `force`
+// failed the block-4 exactness probe. In a 20-token run with the inexact
+// override, including the probe, `qmv_mma` handled 2,247 four-row affine
+// products and `qmv_wide` handled 56. Keep the generation-15 threshold.
 //
 // The same switch also gates the second delta: on GPU generations 13 and 14,
-// affine 4- and 8-bit products with 5 to 8 rows go to
+// eligible affine 4- and 8-bit products with 5 to 8 rows can go to
 // `mlxcel_affine_qmm_t_rows` (kernels/quantized.metal overlay) instead of one
 // `qmv` per row. That is the batched decode shape, and on M1 Ultra it cut the
 // Llama 3.1 8B 4-bit 8-row projections to about half. It reduces in a
@@ -3080,6 +3078,77 @@ void fast::ConvertFP8::eval_gpu(
   auto& in = inputs[0];
   auto& out = outputs[0];
   unary_op_gpu(inputs, out, name(), stream());
+}
+
+// mlxcel (lablup/mlxcel#4185): the row-invariant affine product, reached
+// through the `RowInvariantQmv` primitive (mlxcelverse
+// kernels/row_invariant_qmv.cpp) rather than through `QuantizedMatmul`, so
+// only the products a caller marks take it, and the qmv_wide switch, the
+// qmv_mma row threshold and `get_qmv_batch_limit` keep serving everything
+// else.
+//
+// The kernel is chosen from the weight alone, never from the row count:
+//
+// - `qmv_mma` when it can read the weight (K % 128 == 0, N % 16 == 0, an
+//   aligned weight, no NAX). Its 8-row MMA tiles reduce each row along K in
+//   an order the other rows do not touch, so row r of an M-row product
+//   equals the one-row product of that row bit for bit for M = 1 to 16 (one
+//   or two row tiles), and the cost is nearly flat in M: a Glimmer 30B
+//   verify block of 8 rows costs 1.3x a one-row step instead of 2.9x on
+//   `qmv`.
+// - `qmv_wide` otherwise, every row count included (the nv_1 tile in
+//   kernels/quantized.metal): `qmv_wide_impl` keeps one accumulator per
+//   streamed vector over a fixed k_lanes, so its rows do not depend on M or
+//   on the tile split either.
+//
+// At most 16 rows per product (`qmv_mma`'s two row tiles); the caller
+// splits taller blocks, which changes no result bit.
+//
+// Offered on GPU generation 15 and later, where MLX's own multi-row routes
+// are these kernels; earlier generations keep `qmv` on both sides.
+bool mlxcel_row_invariant_qmv_available(void) {
+  auto& d = metal::device(Device::gpu);
+  return d.get_architecture_gen() >= 15;
+}
+
+void mlxcel_row_invariant_qmv(
+    const std::vector<array>& inputs,
+    array& out,
+    int group_size,
+    int bits,
+    const Stream& s) {
+  auto& d = metal::device(s.device);
+  out.set_data(allocator::malloc(out.nbytes()));
+  if (out.size() == 0) {
+    return;
+  }
+  // Rows fold into M, so x has to be fully row-contiguous, and `qmv_mma`
+  // reads it in aligned 8-element vectors: an unaligned view is copied, so
+  // the kernel never depends on where a block's rows happen to start.
+  array x = ensure_row_contiguous(inputs[0], d, s);
+  if (x.offset() % (8 * x.itemsize()) != 0) {
+    x = contiguous_copy_gpu(x, s);
+    metal::get_command_encoder(s).add_temporary(x);
+  }
+  array w = ensure_row_contiguous_matrix(inputs[1], d, s);
+  array scales = ensure_row_contiguous_matrix(inputs[2], d, s);
+  array biases = ensure_row_contiguous_matrix(inputs[3], d, s);
+  int K = x.shape(-1);
+  int M = x.size() / K;
+  int N = out.shape(-1);
+  if (M > 16) {
+    throw std::invalid_argument(
+        "[row_invariant_qmv] at most 16 rows per product");
+  }
+  bool mma = !metal::is_nax_available() && bits >= 2 && bits != 7 &&
+      K % 128 == 0 && N % 16 == 0 && w.offset() % 16 == 0 &&
+      scales.offset() % 2 == 0;
+  if (mma) {
+    qmv_mma(x, w, scales, biases, out, group_size, bits, M, N, K, d, s, "affine");
+  } else {
+    qmv_wide(
+        x, w, scales, biases, out, group_size, bits, M, N, K, d, s, "affine");
+  }
 }
 
 // mlxcel: runtime entry point for the qmv_wide off-switch, called through

@@ -1,7 +1,9 @@
-# PR #2538: Cache custom CUDA kernels on disk to drop a per-process compile
+# Technical Report: PR #2538 - Cache custom CUDA kernels on disk to drop a per-process compile
 
 **Date**: 2026-10-22
 **Status**: Completed (PR open; closes #2492)
+**Languages**: Rust, C++, Python
+**Risk Level**: Low
 
 ## Executive Summary
 

@@ -1,4 +1,4 @@
-# Technical Report: PR #1851 — WebUI contract gate
+# Technical Report: PR #1851 - WebUI contract gate
 
 **Date**: 2026-09-12
 **Status**: Pre-merge contract validation complete; runtime implementation follows in dependent issues

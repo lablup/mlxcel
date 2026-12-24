@@ -15,6 +15,7 @@
 //! Muse Glimmer DFlash target tests (issue #1343) on a synthetic two-layer
 //! decoder (one sliding, one full layer) with non-constant weights.
 
+use super::speculative::{PROBE_CHAIN_HORIZON, ProbeChainKey, ProbeChains};
 use super::*;
 use crate::models::embedding_test_support::mlx_test_guard;
 use mlxcel_core::drafter::dflash::SpeculativeTarget;
@@ -122,7 +123,7 @@ pub(super) fn spec_weights(config: &MuseGlimmerTextConfig) -> WeightMap {
     w
 }
 
-pub(super) fn spec_model(window: usize) -> MuseGlimmerTextModel {
+pub(crate) fn spec_model(window: usize) -> MuseGlimmerTextModel {
     let config = spec_config(window);
     let weights = spec_weights(&config);
     MuseGlimmerTextModel::from_weights(
@@ -304,6 +305,97 @@ fn exactness_probe_runs_on_the_synthetic_model() {
         model.probe_block_chain_exactness(1),
         crate::models::speculative_exactness::BlockChainExactness::NotRun(_)
     ));
+}
+
+/// The probe chains are memoized (issue #4185): a second probe at another
+/// width reads the chain the first one ran instead of prefilling again, and
+/// the memoized rows are the rows a fresh chain computes.
+#[test]
+fn probe_chains_are_shared_across_widths_and_match_a_fresh_chain() {
+    let _guard = mlx_test_guard();
+    let model = spec_model(4);
+    // Ids past the vocabulary read whatever memory follows the embedding
+    // table, which made these chains differ from run to run (issue #4369).
+    let vocab = SPEC_VOCAB as i32;
+    let prompt: Vec<i32> = (0..6).map(|i| (i * 7 + 2) % vocab).collect();
+    let chain_block: Vec<i32> = (0..PROBE_CHAIN_HORIZON as i32)
+        .map(|i| (i * 13 + 4) % vocab)
+        .collect();
+
+    let narrow = model.probe_chain_positions(&prompt, &chain_block[..2], &chain_block);
+    assert_eq!(narrow.len(), 2);
+    let wide = model.probe_chain_positions(&prompt, &chain_block[..4], &chain_block);
+    assert_eq!(wide.len(), 4);
+    assert_eq!(wide[..2], narrow[..]);
+
+    model.release_probe_chains();
+    let fresh = model.probe_chain_positions(&prompt, &chain_block, &chain_block);
+    assert_eq!(
+        fresh[..4],
+        wide[..],
+        "memoized chain rows must equal a fresh chain"
+    );
+}
+
+#[test]
+fn probe_chain_memo_serves_only_prefixes_of_the_same_key() {
+    let key = |prompt: Vec<i32>, qmv_wide: bool| ProbeChainKey::new(prompt, qmv_wide, true);
+    let chains = ProbeChains::default();
+    let rows: Vec<Vec<u8>> = (0..4u8).map(|i| vec![i; 3]).collect();
+    chains.insert(key(vec![1, 2], true), &[5, 6, 7, 8], &rows);
+
+    assert_eq!(
+        chains.get(&key(vec![1, 2], true), &[5, 6]),
+        Some(rows[..2].to_vec())
+    );
+    assert_eq!(
+        chains.get(&key(vec![1, 2], true), &[5, 6, 7, 8]),
+        Some(rows.clone())
+    );
+    assert_eq!(
+        chains.get(&key(vec![1, 2], true), &[5, 7]),
+        None,
+        "not a prefix"
+    );
+    assert_eq!(
+        chains.get(&key(vec![1, 2], true), &[5, 6, 7, 8, 9]),
+        None,
+        "longer"
+    );
+    assert_eq!(
+        chains.get(&key(vec![1, 2], false), &[5, 6]),
+        None,
+        "other kernel state"
+    );
+    assert_eq!(
+        chains.get(&key(vec![1, 3], true), &[5, 6]),
+        None,
+        "other prompt"
+    );
+    chains.clear();
+    assert_eq!(chains.get(&key(vec![1, 2], true), &[5, 6]), None);
+}
+
+#[test]
+fn row_invariant_mode_reads_off_always_and_defaults_to_the_drafter() {
+    use super::speculative::RowInvariantMode;
+    assert_eq!(RowInvariantMode::parse(None), RowInvariantMode::Drafter);
+    assert_eq!(
+        RowInvariantMode::parse(Some("1")),
+        RowInvariantMode::Drafter
+    );
+    assert_eq!(RowInvariantMode::parse(Some("")), RowInvariantMode::Drafter);
+    for off in ["0", "false", "No", " off "] {
+        assert_eq!(
+            RowInvariantMode::parse(Some(off)),
+            RowInvariantMode::Off,
+            "{off:?}"
+        );
+    }
+    assert_eq!(
+        RowInvariantMode::parse(Some("Always")),
+        RowInvariantMode::Always
+    );
 }
 
 #[test]

@@ -1,4 +1,4 @@
-# Technical Report: PR #2020, Audio routes answer 500 for server-side failures
+# Technical Report: PR #2020 - Audio routes answer 500 for server-side failures
 
 **Date**: 2026-09-28
 **Status**: Completed

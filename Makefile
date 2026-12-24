@@ -513,8 +513,8 @@ info: ## Show project information
 	@echo "  - Server: OpenAI-compatible API, streaming support"
 	@echo ""
 	@echo "$(CYAN)Documentation:$(RESET)"
-	@echo "  - docs/model_implementations.md : Supported models"
-	@echo "  - docs/ARCHITECTURE.md          : System architecture"
+	@echo "  - docs/supported-models.md      : Supported models"
+	@echo "  - docs/architecture.md          : System architecture"
 	@echo ""
 
 .PHONY: models
@@ -754,6 +754,19 @@ pre-commit: fmt clippy test ## Pre-commit checks
 #     What this all means here is that a single green run under
 #     `MLX_ENABLE_TF32=1` is not evidence that a test has stopped depending on
 #     the pin. The pin is load-bearing, not decorative.
+#
+#     The same fix pattern covers `MLX_ENABLE_INT8_QMM`, which defaults to 1
+#     and makes an affine 4/6/8-bit `quantized_matmul` on a NAX Apple GPU
+#     (generation 17+, macOS 26.2+) quantize activations to int8 once at least
+#     32 rows, a group size of 64 and a large output take `use_qmm_int_nax`
+#     (upstream ml-explore/mlx#4802). Its error is as large as 8-bit weights,
+#     so `affine_qmv_tc_tests::affine_qmv_tc_matches_the_dequantized_product`
+#     went red on every NAX runner from the 2026-12-21 nightly on. Runners without
+#     NAX kernels never take that path, so they pass it either way. A `ctor` in the
+#     same two files pins `MLX_ENABLE_INT8_QMM=0` for the test binaries (#3877), an explicit
+#     operator setting still wins, and `mlxcel-core`'s `int8_qmm_pin_tests`
+#     fails if the pin stops taking effect. Do not answer that red by widening
+#     the tolerance before checking whether the run had int8 activations on.
 #
 # There is deliberately no `verify-clippy-cuda` here yet: the CUDA lint half is
 # a separate hole from the CUDA test half, and #1048 is about the test gate.

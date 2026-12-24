@@ -1,4 +1,4 @@
-# PR #2610: Sequence-keyed state for Baichuan-M1, Mllama and Qwen3-VL DeepStack
+# Technical Report: PR #2610 - Sequence-keyed state for Baichuan-M1, Mllama and Qwen3-VL DeepStack
 
 **Date**: 2026-10-26
 **Status**: Complete on Metal (M1 Ultra); Cohere Compass validated by synthetic tests only

@@ -166,7 +166,7 @@ impl ArchFixture {
     pub fn config(&self) -> Result<Config, String> {
         let mut cfg =
             Config::from_json_str(self.config_json).map_err(|e| format!("{}: {e}", self.arch))?;
-        cfg.packed_experts = self.packed_experts;
+        cfg.declare_packed_experts(self.packed_experts);
         Ok(cfg)
     }
 }
@@ -1457,7 +1457,7 @@ mod tests {
             // The fixture's loader-owned packed-bank flag (gemma4-moe-tiny).
             let mut cfg = Config::from_json_str(&cfg_json)
                 .unwrap_or_else(|e| panic!("{} config parses: {e}", fx.arch));
-            cfg.packed_experts = fx.packed_experts;
+            cfg.declare_packed_experts(fx.packed_experts);
             for gf in fx.graphs {
                 let mlir = gf
                     .kind

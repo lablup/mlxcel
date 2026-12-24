@@ -1,7 +1,9 @@
-# PR #2455: 로더 밖에서도 선언된 OptiQ vision sidecar 허용
+# 기술 보고서: PR #2455 - 로더 밖에서도 선언된 OptiQ vision sidecar 허용
 
 **작성일**: 2026-10-19
 **상태**: 실제 OptiQ 체크포인트로 CUDA (GB10)에서 구현 및 검증 완료, PR 열림
+**언어**: Rust
+**위험도**: 낮음
 
 ## 요약
 

@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-11
 **Author**: mlxcel maintainers
-**Reviewer**: implementation review cycle (implementation review, security and performance review)
 **Status**: Completed (exaone_moe validated by unit guard only; no checkpoint exists)
 **Languages**: Rust
 **Risk Level**: Low (mask width on FP16 rotating caches after restore or decode growth; real-checkpoint output unchanged)

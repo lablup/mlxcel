@@ -28,6 +28,10 @@
 use super::builder::{Builder, Val};
 use super::ssm::{conv1d_causal_step, conv1d_over_left_context, tail_of_left_context, to_f32};
 
+/// The largest `conv_L_cache` a config may declare (issue #4244); released
+/// LFM2 checkpoints use 3. The carried state is `kernel - 1` rows per layer.
+pub(crate) const MAX_SHORT_CONV_KERNEL: usize = 64;
+
 /// The short-conv mixer's dimensions (`Lfm2Config`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShortConvConfig {
@@ -46,7 +50,9 @@ impl ShortConvConfig {
         vec![self.kernel - 1, self.channels]
     }
 
-    /// `Err` for a kernel the causal conv cannot run (`K < 2`) or no channels.
+    /// `Err` for a kernel the causal conv cannot run (`K < 2`) or above
+    /// [`MAX_SHORT_CONV_KERNEL`], for no channels, and for a channel count
+    /// whose in-proj or carried-state width overflows.
     pub fn validate(&self) -> Result<(), String> {
         if self.kernel < 2 {
             return Err(format!(
@@ -56,6 +62,21 @@ impl ShortConvConfig {
         }
         if self.channels == 0 {
             return Err("lfm2 short conv needs at least one channel".to_string());
+        }
+        if self.kernel > MAX_SHORT_CONV_KERNEL {
+            return Err(format!(
+                "lfm2 conv_L_cache = {} is above the supported {MAX_SHORT_CONV_KERNEL}",
+                self.kernel
+            ));
+        }
+        if self.channels.checked_mul(3).is_none()
+            || self.channels.checked_mul(self.kernel - 1).is_none()
+        {
+            return Err(format!(
+                "lfm2 short conv hidden_size = {} overflows its in_proj or its carried state \
+                 (conv_L_cache = {})",
+                self.channels, self.kernel
+            ));
         }
         Ok(())
     }

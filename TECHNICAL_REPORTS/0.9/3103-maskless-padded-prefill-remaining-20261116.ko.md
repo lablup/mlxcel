@@ -2,6 +2,7 @@
 
 **작성일**: 2026-11-16
 **상태**: 완료
+**언어**: Rust
 **위험도**: 중간 (padded embedding prefill에서 GLM4V MRoPE 위치가 바뀜)
 
 ## 요약

@@ -1,6 +1,9 @@
-# Native decode for model-owned attention families
+# Technical Report: PR #2673 - Native decode for model-owned attention families
 
-**PR**: #2673 · **Issue**: #2570 · **Epic**: #2574 · **Date**: 2026-10-27
+**Date**: 2026-10-27
+**Status**: Completed
+**Languages**: Python
+**Risk Level**: Low
 
 ## Outcome
 

@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-04
 **Author**: mlxcel maintainers
-**Reviewer**: implementation review cycle
 **Status**: Completed (both previously-failing pairings measured on M1 Ultra; the M5 Max re-run is pending on that host)
 **Languages**: Rust
 **Risk Level**: Low (benchmark harness only; no inference path changes, one diagnostic helper widened to `pub`)
@@ -44,7 +43,7 @@ Every piece needed already existed: per-variant `&dyn LanguageModel` selection a
 
 ### 1.3 The defect the issue did not mention
 
-`resolve_model_dir` probed `<CARGO_MANIFEST_DIR>/models/<name>` and then `../mlxcel-internal/models/<name>`. On a host whose checkpoint store is `models/mlx/<name>`, and whose sibling checkout has the same layout, neither probe hits. Every sweep row then fell through to the "checkpoint missing on disk" skip, so the sweep completed and measured nothing while reporting no error at all. That is a worse failure mode than the one filed, because it is silent.
+`resolve_model_dir` probed `<CARGO_MANIFEST_DIR>/models/<name>` and then a sibling repository's `models/<name>`. On a host whose checkpoint store is `models/mlx/<name>`, and whose sibling checkout has the same layout, neither probe hits. Every sweep row then fell through to the "checkpoint missing on disk" skip, so the sweep completed and measured nothing while reporting no error at all. That is a worse failure mode than the one filed, because it is silent.
 
 ---
 

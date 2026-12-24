@@ -207,6 +207,22 @@ impl Config {
         Some((0..owner).filter(|&i| self.owns_kv_slab(i)).count())
     }
 
+    /// [`Config::attn_layer_index`] of every layer, for a readback that names
+    /// one cache row per layer (issue #4248).
+    ///
+    /// # Errors
+    ///
+    /// Names the first layer that reads no K/V.
+    pub fn kv_layer_rows(&self) -> Result<Vec<usize>, String> {
+        (0..self.n_layers)
+            .map(|li| {
+                self.attn_layer_index(li).ok_or_else(|| {
+                    format!("layer {li} has no attention, so it reads no KV cache row")
+                })
+            })
+            .collect()
+    }
+
     /// Number of layers that carry recurrent state.
     #[must_use]
     pub fn recurrent_layer_count(&self) -> usize {

@@ -19,6 +19,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -35,6 +36,7 @@ namespace mlx::core::rocm {
 
 // Forward declaration
 class Device;
+class EncoderRegistry;
 class Worker;
 
 // Gate for the automatic HIP-graph batching path. Default OFF so the legacy
@@ -247,7 +249,8 @@ class CommandEncoder {
 
   // Errors observed on this stream. Events signaled on this stream point at
   // this object once the stream fails, so it has to outlive them: it lives as
-  // long as the encoder, which its Device keeps for the life of the process.
+  // long as the encoder, which its Device keeps for the life of the process,
+  // reusing it for another stream once its thread has exited.
   Error& error() {
     return error_;
   }
@@ -255,6 +258,24 @@ class CommandEncoder {
   // Record |status| as this stream's failure, keeping an earlier one. Does
   // not throw; callers throw through error().check() or Event::check_error().
   void set_device_error(hipError_t status, const char* where);
+
+  // Whether this stream has ever failed. Unlike error(), which a throw clears,
+  // this never resets: a failed encoder must not serve another stream.
+  bool faulted() const {
+    return faulted_.load(std::memory_order_acquire);
+  }
+  // Record |message| as this stream's failure, keeping an earlier one.
+  void set_error(std::shared_ptr<std::string> message);
+
+  // Get this encoder ready to serve another stream: commit what is open, wait
+  // until |deadline| for the kernels and completion handlers, and drop the
+  // state tied to the old stream. The HIP stream, Worker, spare events and
+  // hipBLASLt seat and workspace (keyed by the HIP stream) carry over.
+  // Unlike synchronize() it never blocks past the deadline and never throws
+  // the stream's error, which stays set for the events that point at it.
+  // kBusy leaves the encoder fit to go on serving its old stream.
+  enum class Drain { kDone, kBusy, kFailed };
+  Drain drain_for_reuse(std::chrono::steady_clock::time_point deadline);
 
   // Read and clear the calling thread's pending HIP error after |primitive|
   // launched its kernels, and throw it as that primitive's launch failure.
@@ -290,6 +311,7 @@ class CommandEncoder {
   HipStream stream_;
   std::unique_ptr<Worker> worker_;
   Error error_;
+  std::atomic<bool> faulted_{false};
   int node_count_{0};
   std::vector<std::shared_ptr<array::Data>> temporaries_;
   std::unordered_set<const array::Data*> temporary_ptrs_;
@@ -429,12 +451,13 @@ class Device {
   // Make this device the current HIP device, required by some HIP calls.
   void make_current();
 
+  // The encoder of |s| (see EncoderRegistry::get for how long the calling
+  // thread may use it), with this device made current.
   CommandEncoder& get_command_encoder(Stream s);
   void clear_encoders();
-
-  // The encoder for |s| if one exists, without binding the device or creating
-  // one. For the error path, which must not make a HIP call that can fail.
-  CommandEncoder* find_encoder(Stream s);
+  EncoderRegistry& encoders() {
+    return *encoders_;
+  }
 
   int hip_device() const {
     return device_;
@@ -555,12 +578,7 @@ class Device {
   int warp_size_{64};
   int num_cus_{0};
   int max_threads_per_block_{1024};
-  std::unordered_map<int, std::unique_ptr<CommandEncoder>> encoders_;
-  // MLX's scheduler runs a thread per stream, so get_command_encoder() can be
-  // called concurrently (incl. cross-stream AtomicEvent::signal during weight
-  // materialization). The map's find/emplace/rehash is not thread-safe — a
-  // concurrent insert hands back a garbage encoder and crashes. Serialize it.
-  std::mutex encoders_mtx_;
+  std::unique_ptr<EncoderRegistry> encoders_;
 };
 
 // Put `device_index` in blocking-sync wait mode (hipDeviceScheduleBlockingSync)
@@ -583,6 +601,14 @@ void ensure_current_device_flags();
 // (lablup/mlxcel#2197). The reference stays valid for the rest of the process.
 Device& device(mlx::core::Device device);
 CommandEncoder& get_command_encoder(Stream s);
+// Gives a new stream its encoder, with its device made current.
+void open_command_encoder(Stream s);
+// The calling thread is done with |s| for now: it holds no reference to the
+// encoder and has committed its batch. A no-op for a stream it did not borrow
+// (see EncoderRegistry).
+void end_encoder_borrow(Stream s);
+// Encoders, over every device, that the next new stream could reuse.
+uint64_t idle_encoders();
 // Destroys every device's encoders. Takes the device table's shared lock only
 // to collect the devices, then clears each with the table unlocked.
 void clear_all_encoders();

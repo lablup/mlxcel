@@ -2,6 +2,7 @@
 
 **Date**: 2026-11-15
 **Status**: Completed (sink SDPA and hand-masked MLA paths keep their arrays by design)
+**Languages**: Rust
 **Risk Level**: Medium (31 model files and the tensor-parallel and pipeline paths)
 
 ## Executive Summary

@@ -1,8 +1,7 @@
-# 기술 리포트: PR #1821 - fix: track live slot occupancy during prefill
+# 기술 보고서: PR #1821 - fix: track live slot occupancy during prefill
 
-**날짜**: 2026-09-12
+**작성일**: 2026-09-12
 **작성자**: mlxcel maintainers
-**리뷰어**: 구현 리뷰 사이클(구현 리뷰, 보안·성능 리뷰)
 **상태**: 완료(pinned b10621 실행 파일이 없어 직접 비교는 수행하지 못함)
 **언어**: Rust, JSON, Markdown
 **위험도**: 중간(여러 라우트의 관측 경로와 공유 슬롯 상태 변경; 추론 산술은 바뀌지 않음)
@@ -58,7 +57,7 @@ Provider는 streaming과 non-streaming 라우트가 함께 쓰는 동기 이벤�
 
 ### 유효 컨텍스트를 `AppState`에 캐시
 
-첫 구현은 올바른 체크포인트 해석 함수를 재사용했지만 메타데이터 요청마다 호출했다. `/slots`는 자주 polling되므로 관측 엔드포인트가 매번 `config.json`을 읽고 파싱하게 됐다. 시작 시 해석하면 같은 fallback 순서—명시한 슬롯별 값, 체크포인트 컨텍스트, 4096—를 유지하면서 요청 처리는 필드 읽기 하나로 줄어든다.
+첫 구현은 올바른 체크포인트 해석 함수를 재사용했지만 메타데이터 요청마다 호출했다. `/slots`는 자주 polling되므로 관측 엔드포인트가 매번 `config.json`을 읽고 파싱하게 됐다. 시작 시 해석하면 같은 fallback 순서(명시한 슬롯별 값, 체크포인트 컨텍스트, 4096)를 유지하면서 요청 처리는 필드 읽기 하나로 줄어든다.
 
 ---
 
@@ -83,9 +82,9 @@ Prefill 관측은 기존 슬롯 mutex 아래에서 고정 크기 카운터만 �
 
 - 주 구현 커밋에서 전체 워크스페이스 게이트 `cargo test --workspace --profile test-fast --features metal,accelerate`가 실패 없이 성공했다.
 - 최종 리뷰 커밋:
-  - `RUSTC_WRAPPER= cargo test --profile test-fast ctx_size_zero` — 일치하는 라우트 테스트 3개 통과.
-  - `RUSTC_WRAPPER= cargo clippy --all-targets --features metal,accelerate -- -D warnings` — 통과.
-  - `cargo fmt --check`, `git diff --check` — 통과.
+  - `RUSTC_WRAPPER= cargo test --profile test-fast ctx_size_zero`: 일치하는 라우트 테스트 3개 통과.
+  - `RUSTC_WRAPPER= cargo clippy --all-targets --features metal,accelerate -- -D warnings`: 통과.
+  - `cargo fmt --check`, `git diff --check`: 통과.
   - 최종 GitHub CI에서 crate versions, kernel dtype keys, license headers, compatibility manifest, cross-repository references, cargo-deny, cargo-fmt, cargo-clippy, OpenXLA feature compile 통과.
 - Prefill 관측 전달과 대기 요청 격리를 포함한 슬롯/provider/manifest 집중 테스트가 통과했다.
 - 실제 체크포인트 `models/gemma-3-1b-it-4bit`:
@@ -109,4 +108,3 @@ Pinned llama-server b10621 실행 파일이 로컬에 없고 b10883 산출물만
 
 - Unified KV budget과 auto-`--parallel` 컨텍스트 geometry는 의도적으로 범위 밖이며 issue #1815가 추적한다.
 - Pinned b10621 실행 파일을 확보하면 long-prompt parallel 1/2 비교를 다시 수행한다. 이후 버전을 조용히 대체 기준으로 사용하지 않는다.
-

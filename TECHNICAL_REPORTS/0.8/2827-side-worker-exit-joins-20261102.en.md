@@ -1,7 +1,9 @@
-# PR #2827: Join side-model workers and close the remaining exit-path gaps
+# Technical Report: PR #2827 - Join side-model workers and close the remaining exit-path gaps
 
 **Date**: 2026-11-02
 **Status**: Completed (PR open; closes #2745)
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

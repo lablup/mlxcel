@@ -28,7 +28,7 @@
 
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use axum::response::sse::{Event, KeepAlive};
@@ -41,6 +41,7 @@ use crate::server::anthropic_translator::parsed_call_to_tool_use;
 use crate::server::streaming::IntoKeepAlive;
 #[cfg(test)]
 use crate::server::streaming::SSE_KEEPALIVE_INTERVAL_SECS;
+use crate::server::streaming_disconnect::DisconnectCancel;
 use crate::server::tool_calls;
 use crate::server::tool_calls::incremental::{IncrementalToolCallStreamer, ToolCallStreamEvent};
 use crate::server::types::anthropic_response::{AnthropicMessageResponse, AnthropicResponseBlock};
@@ -61,7 +62,9 @@ struct AnthropicFrame {
 #[derive(Clone)]
 pub struct AnthropicStreamSender {
     tx: mpsc::Sender<Result<AnthropicFrame, Infallible>>,
-    cancelled: CancellationToken,
+    /// Sets the request's cancellation token when a send finds the client
+    /// gone. The response stream holds a clone that does the same on drop.
+    disconnect: DisconnectCancel,
     /// Resumable-stream tee (#1444): frames are also appended, in their
     /// on-wire `event:`/`data:` framing, to the conversation's session
     /// buffer for replay via `GET /v1/stream`. While attached, a client
@@ -72,8 +75,8 @@ pub struct AnthropicStreamSender {
 
 impl AnthropicStreamSender {
     /// Send a typed Anthropic SSE event. Silently drops the event when the
-    /// receiver has been dropped (client disconnected); the cancellation
-    /// token is flipped so the scheduler can abort the underlying sequence.
+    /// client disconnected; while the generation runs, that also flips the
+    /// cancellation token so the scheduler can abort the underlying sequence.
     pub fn send_event(&self, event: &AnthropicStreamEvent) -> Result<(), serde_json::Error> {
         let payload = serde_json::to_string(event)?;
         let frame = AnthropicFrame {
@@ -83,10 +86,17 @@ impl AnthropicStreamSender {
         if let Some(ref tee) = self.tee {
             tee.write_event(frame.name, &frame.data);
         }
-        if self.tx.blocking_send(Ok(frame)).is_err() && self.tee.is_none() {
-            self.cancelled.store(true, Ordering::Relaxed);
+        if self.tx.blocking_send(Ok(frame)).is_err() {
+            self.disconnect.client_gone();
         }
         Ok(())
+    }
+
+    /// The generation is over: a client leaving from here on has nothing left
+    /// to abort, so it must not turn a finished response into a cancelled one.
+    /// See [`DisconnectCancel::generation_finished`].
+    pub(crate) fn generation_finished(&self, ran_to_end: bool) {
+        self.disconnect.generation_finished(ran_to_end);
     }
 }
 
@@ -113,8 +123,9 @@ impl IntoKeepAlive for AnthropicSseKeepAlive {
 ///
 /// Returns `(sender, stream, cancelled, keepalive)`. The pair is handed to
 /// [`crate::server::streaming::sse_response`], which attaches the keepalive.
-/// The cancellation token flips when the receiver is dropped so the scheduler
-/// can abort orphaned sequences.
+/// The cancellation token flips when the returned stream is dropped before
+/// [`AnthropicStreamSender::generation_finished`], so the scheduler can abort
+/// orphaned sequences.
 pub fn anthropic_sse_channel(
     buffer: usize,
     ping_interval: Option<Duration>,
@@ -141,21 +152,16 @@ pub(crate) fn anthropic_sse_channel_resumable(
     CancellationToken,
     AnthropicSseKeepAlive,
 ) {
-    let (cancelled, tee) = match session {
-        Some(session) => (
-            session.cancellation_token(),
-            Some(Arc::new(crate::server::stream_session::ResumeTee::new(
-                session,
-            ))),
-        ),
-        None => (Arc::new(AtomicBool::new(false)) as CancellationToken, None),
-    };
+    let (disconnect, tee) = DisconnectCancel::for_session(session);
+    let cancelled = disconnect.token();
     let (tx, rx) = mpsc::channel::<Result<AnthropicFrame, Infallible>>(buffer);
-    let stream = ReceiverStream::new(rx)
-        .map(|frame| frame.map(|f| Event::default().event(f.name).data(f.data)));
+    let stream = disconnect.watch(
+        ReceiverStream::new(rx)
+            .map(|frame| frame.map(|f| Event::default().event(f.name).data(f.data))),
+    );
     let sender = AnthropicStreamSender {
         tx,
-        cancelled: cancelled.clone(),
+        disconnect: disconnect.clone(),
         tee,
     };
     (
@@ -559,7 +565,7 @@ mod tests {
             let (tx, mut rx) = mpsc::channel(128);
             let sender = AnthropicStreamSender {
                 tx,
-                cancelled: Arc::new(AtomicBool::new(false)),
+                disconnect: DisconnectCancel::new(Arc::default()),
                 tee: None,
             };
             let mut emitter = AnthropicBlockEmitter::new();
@@ -620,7 +626,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(128);
         let sender = AnthropicStreamSender {
             tx,
-            cancelled: Arc::new(AtomicBool::new(false)),
+            disconnect: DisconnectCancel::new(Arc::default()),
             tee: None,
         };
         let mut emitter = AnthropicBlockEmitter::new();
@@ -660,7 +666,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(16);
         let sender = AnthropicStreamSender {
             tx,
-            cancelled: Arc::new(AtomicBool::new(false)),
+            disconnect: DisconnectCancel::new(Arc::default()),
             tee: None,
         };
         let mut emitter = AnthropicBlockEmitter::new();

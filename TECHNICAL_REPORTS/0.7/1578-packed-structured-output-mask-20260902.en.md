@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-02
 **Author**: mlxcel maintainers
-**Reviewer**: n/a
 **Status**: Completed
 **Languages**: Rust
 **Risk Level**: Medium
@@ -47,7 +46,7 @@ The last two are the risks this change itself introduces; sections 2 and 3 descr
 
 ### 2.1 Security
 
-The mask is the only thing standing between a constrained request and non-conforming output, so a mask that is too permissive is a correctness and a trust problem, not merely a performance one. Two rules had to survive the rewrite and both are now covered by explicit tests:
+The mask is the only thing standing between a constrained request and non-conforming output, so a mask that is too permissive is a correctness and trust bug as well as a performance one. Two rules had to survive the rewrite and both are now covered by explicit tests:
 
 - A logits row past the matcher's vocabulary must stay masked. Qwen3.5 and Qwen3.8 pad `lm_head` beyond the tokenizer: 248320 rows against 248077 tokenizer entries. Those 243 rows name no token, so the grammar has never seen them and they can never satisfy it. In the packed form they read a zero word and are therefore disallowed by construction.
 - The matcher's own bitset has excess bits. `SimpleVob` stores `ceil(size / 32)` words, so a vocabulary of 248077 leaves 19 bits in the final word that name no token. `toktrie` clears them on some paths (`set_all`, `negated`) but the invariant is not guaranteed at the API boundary, so `pack_mask_words` masks the final partial word to its valid bit range rather than trusting it.

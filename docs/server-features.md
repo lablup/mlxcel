@@ -28,9 +28,9 @@ non-default store.
 Single-model examples:
 
 ```bash
-mlxcel-server -m Qwen3.5-0.8B-4bit --port 8080
+mlxcel-server -m gemma-4-E2B-it-qat-4bit --port 8080
 
-mlxcel-server -m mlx-community/Qwen3.5-0.8B-4bit \
+mlxcel-server -m mlx-community/gemma-4-E2B-it-qat-4bit \
   --model-store-root /var/lib/mlxcel/models --port 8080
 ```
 
@@ -126,7 +126,7 @@ window; the post-load whole-window value is what `/props`, `/slots`, and
 `/v1/models` report.
 
 ```bash
-mlxcel-server -m Qwen3.5-0.8B-4bit \
+mlxcel-server -m gemma-4-E2B-it-qat-4bit \
   --ctx-size 65536 --parallel 4 --port 8080
 ```
 
@@ -624,8 +624,24 @@ same rules apply on `/v1/messages`. A `{"type": "tool"}` without a `name`, or a
 A streaming request with `X-Conversation-Id` is retained for resumable delivery.
 `GET /v1/stream?conv_id=...&from=N` replays and follows it,
 `POST /v1/streams/lookup` reports known ids, and
-`DELETE /v1/stream?conv_id=...` cancels and removes it. Without that header, a
-client disconnect continues to cancel generation normally.
+`DELETE /v1/stream?conv_id=...` cancels and removes it. Without that header, and
+for non-streaming requests, a client disconnect cancels the generation; a
+[background response](responses-api.md#background-mode) keeps running. A
+speculative burst that is decoding stops within one round, and requests that share its
+window keep their output. An MTP burst that is still prefilling stops before its next
+prefill piece on Gemma 4 31B, on Gemma 4 12B with CUDA or Metal, on Gemma 4 26B A4B with
+Metal, and on Mellum, Nemotron-H, the Qwen 3.5 family, Qwen3.8-Flash-Next and
+Qwen4-35B-A3B. The other Gemma 4 targets, Inkling and GLM-4.7-Flash prefill in one
+forward, which runs to its end once it has started. In a batched Gemma 4 MTP window that
+prefills row by row, a disconnected request stops only its own prefill; the other
+batched windows prefill in one forward, which is skipped only when every request in it
+is gone. A DFlash burst that
+is still prefilling stops before its next prefill piece on Muse Glimmer, Qwen3, Llama,
+Raon-1 mini, Qwen4 and Inkling 2; the other DFlash targets prefill in one forward,
+which runs to its end. Raon-1 mini does not follow `--prefill-chunk-size`: its pieces
+end only at prompt-cache snapshot points, so by default most or all of a prompt is one
+piece. `--checkpoint-min-step N` adds a point every `N` tokens, at most 16 points in
+all and the ones nearest the end of the prompt.
 
 `--sleep-idle-seconds N` frees the model worker and prompt cache after the idle
 window. Health and inspection routes remain available while sleeping; the next
@@ -651,7 +667,7 @@ a non-loopback TCP listener without an API key; loopback and Unix-socket
 listeners may run it without authentication.
 
 ```bash
-mlxcel-server -m Qwen3.5-0.8B-4bit \
+mlxcel-server -m gemma-4-E2B-it-qat-4bit \
   --host 0.0.0.0 --api-key change-me --settings
 
 curl http://localhost:8080/v1/settings \
@@ -695,18 +711,18 @@ a Unix-domain-socket listener, and `--api-prefix` nests all routes below a path.
 
 ```bash
 # API keys from a list or file; both sources are combined.
-mlxcel-server -m Qwen3.5-0.8B-4bit --api-key alice-key,bob-key
-mlxcel-server -m Qwen3.5-0.8B-4bit --api-key-file /etc/mlxcel/api-keys
+mlxcel-server -m gemma-4-E2B-it-qat-4bit --api-key alice-key,bob-key
+mlxcel-server -m gemma-4-E2B-it-qat-4bit --api-key-file /etc/mlxcel/api-keys
 
 # Restrict browser CORS, or serve HTTPS.
-mlxcel-server -m Qwen3.5-0.8B-4bit \
+mlxcel-server -m gemma-4-E2B-it-qat-4bit \
   --allowed-origins https://app.example.com,https://admin.example.com
-mlxcel-server -m Qwen3.5-0.8B-4bit \
+mlxcel-server -m gemma-4-E2B-it-qat-4bit \
   --ssl-cert-file cert.pem --ssl-key-file key.pem
 
 # Serve below a path prefix or on a Unix domain socket.
-mlxcel-server -m Qwen3.5-0.8B-4bit --api-prefix /llama
-mlxcel-server -m Qwen3.5-0.8B-4bit --host /run/mlxcel.sock
+mlxcel-server -m gemma-4-E2B-it-qat-4bit --api-prefix /llama
+mlxcel-server -m gemma-4-E2B-it-qat-4bit --host /run/mlxcel.sock
 ```
 
 A graceful shutdown removes the server's own socket file (only if the path is
@@ -770,6 +786,10 @@ In router mode (`--models-dir`, `--models-preset`) the same drain bounds the
 HTTP side; the router then unloads its child models within its own fixed
 150-second lifecycle bound. A remote pipeline stage stops on either signal as
 well.
+
+A disaggregated prefill or decode node (`--node-role`) also drains the work it
+does for other nodes: see
+[stopping a role node](distributed.md#stopping-a-role-node).
 
 ## Deliberate non-goals
 

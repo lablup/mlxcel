@@ -23,18 +23,20 @@
 //! host has an NVIDIA driver and a CUDA-capable compiler. It needs no IREE
 //! runtime, so it runs without the `iree` feature.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
+
+use mlxcel_model_spec::quant::QuantSpec;
 
 use super::{
-    Config, Precision, emit_decode_ragged_with_native, emit_decode_with_native, emit_prefill_with,
-    target_flags_with_rocm_target,
+    Config, ExpertSlot, Precision, emit_decode_ragged_with_native, emit_decode_with_native,
+    emit_prefill_with, target_flags_with_rocm_target,
 };
+use crate::iree_compile_check::{compiler_or_skip, cuda_compiler_or_skip};
 
 /// The tiny softmax-routed MoE fixtures, each with whether its expert bank
 /// stays packed. The sigmoid-routed GLM-4.5 / dots.llm1 fixtures (#4196)
 /// decode with aggressive fusion, which this check does not model.
-const FIXTURES: [(&str, &str, bool); 9] = [
+const FIXTURES: [(&str, &str, bool); 10] = [
     (
         "qwen2-moe-tiny",
         include_str!("../../assets/qwen2-moe-tiny/config.json"),
@@ -80,38 +82,35 @@ const FIXTURES: [(&str, &str, bool); 9] = [
         include_str!("../../assets/gpt-oss-packed-tiny/config.json"),
         true,
     ),
+    (
+        "gpt-oss-mxfp4-tiny",
+        include_str!("../../assets/gpt-oss-mxfp4-tiny/config.json"),
+        true,
+    ),
 ];
 
 const CONTEXT_CAPACITY: usize = 16;
 const RAGGED_BATCH: usize = 2;
-
-/// The `iree-compile` the production compile uses, or `None` when unset.
-fn iree_compile() -> Option<PathBuf> {
-    let raw = std::env::var_os("MLXCEL_XLA_IREE_COMPILE")?;
-    Some(PathBuf::from(raw)).filter(|path| path.is_file())
-}
-
-/// `compiler` when it lists the CUDA backend on a host with an NVIDIA driver.
-fn cuda_capable(compiler: &Path) -> bool {
-    if !Path::new("/proc/driver/nvidia/version").exists() {
-        return false;
-    }
-    Command::new(compiler)
-        .arg("--iree-hal-list-target-backends")
-        .output()
-        .is_ok_and(|out| {
-            String::from_utf8_lossy(&out.stdout)
-                .split_whitespace()
-                .any(|backend| backend == "cuda")
-        })
-}
 
 fn fixture_config(json: &str, packed: bool) -> Config {
     let mut config = Config::from_json_str(json)
         .expect("fixture config parses")
         .with_context_capacity(CONTEXT_CAPACITY)
         .expect("fixture context capacity");
-    config.packed_experts = packed;
+    config.declare_packed_experts(packed);
+    config
+}
+
+/// `qwen2-moe-packed-tiny` as an mlx-lm GraniteMoE export stores a bank: the
+/// expert `down_proj` at 8 bits beside 4-bit `gate_proj` / `up_proj` (issue
+/// #4298).
+fn mixed_width_config() -> Config {
+    let json = include_str!("../../assets/qwen2-moe-packed-tiny/config.json");
+    let mut config = fixture_config(json, true);
+    let specs = (0..config.n_layers)
+        .map(|layer| ((layer, ExpertSlot::Down), QuantSpec::affine(8, 64)))
+        .collect();
+    config.set_packed_experts(Some(specs));
     config
 }
 
@@ -119,7 +118,7 @@ fn fixture_config(json: &str, packed: bool) -> Config {
 fn compile(compiler: &Path, device: &str, dir: &Path, tag: &str, mlir: &str) -> Result<(), String> {
     let input = dir.join(format!("{tag}.mlir"));
     std::fs::write(&input, mlir).expect("write the graph");
-    let mut cmd = Command::new(compiler);
+    let mut cmd = crate::tool_process::tool_command(compiler);
     cmd.arg("--iree-input-type=stablehlo");
     for flag in target_flags_with_rocm_target(device, None).expect("target flags") {
         cmd.arg(flag);
@@ -145,8 +144,11 @@ fn compile(compiler: &Path, device: &str, dir: &Path, tag: &str, mlir: &str) -> 
 /// `decode_flags_tests::softmax_moe_decode_drops_aggressive_fusion`).
 fn compile_failures(compiler: &Path, device: &str) -> Vec<String> {
     let mut failures = Vec::new();
-    for (name, json, packed) in FIXTURES {
-        let config = fixture_config(json, packed);
+    let configs = FIXTURES
+        .map(|(name, json, packed)| (name, fixture_config(json, packed), packed))
+        .into_iter()
+        .chain([("mixed-width-experts", mixed_width_config(), true)]);
+    for (name, config, packed) in configs {
         assert!(config.has_softmax_moe(), "{name} is a softmax MoE");
         assert_eq!(config.packed_expert_bank(), packed, "{name} bank layout");
         let scratch = tempfile::tempdir().expect("create the scratch directory");
@@ -179,15 +181,12 @@ fn compile_failures(compiler: &Path, device: &str) -> Vec<String> {
 /// the llvm-cpu target, and on CUDA when the host has a CUDA-capable compiler.
 #[test]
 fn moe_f16_graphs_compile() {
-    let Some(compiler) = iree_compile() else {
-        eprintln!("skipped: no iree-compile (set MLXCEL_XLA_IREE_COMPILE)");
+    let Some(compiler) = compiler_or_skip("the F16 MoE compile check") else {
         return;
     };
     let mut failures = compile_failures(&compiler, "local-task");
-    if cuda_capable(&compiler) {
+    if let Some(compiler) = cuda_compiler_or_skip("the CUDA leg of the F16 MoE compile check") {
         failures.extend(compile_failures(&compiler, "cuda"));
-    } else {
-        eprintln!("cuda leg skipped: no NVIDIA driver or CUDA-capable iree-compile");
     }
     assert!(
         failures.is_empty(),

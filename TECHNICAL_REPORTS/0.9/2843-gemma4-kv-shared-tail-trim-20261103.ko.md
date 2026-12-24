@@ -102,7 +102,7 @@ prefill에서 샘플링하려면 한 위치의 logits만 있으면 된다. `Gemm
 |------|------|------|
 | `text_model.forward` 이후 logits 또는 hidden state 자르기 | 모델 변경 없음 | 아무것도 절약하지 못함; tail은 여전히 full width |
 | **선택: forward 내부 첫 shared 레이어에서 자르기** | 목표인 tail 연산을 제거 | 레이어 루프에 상태 추가 |
-| tail 레이어를 전용 single-row forward로 변경 | 깔끔한 분리 | attention, mask, RoPE 로직 중복 |
+| tail 레이어를 전용 single-row forward로 변경 | 별도 경로로 분리 | attention, mask, RoPE 로직 중복 |
 
 **선택 이유:**
 tail은 캐시를 바꾸지 않고 좁힐 수 있는 바로 그 영역이다. 해당 레이어들이 캐시 entry를 쓰지 않기 때문이다. 첫 shared 레이어 직전에 trim을 확정하면 같은 루프, attention 코드, RoPE 처리가 두 폭 모두를 담당할 수 있다.
@@ -340,7 +340,7 @@ KV-shared 레이어는 앞선 레이어에서 key와 value를 빌려오고 자�
 ### 5.3 민감하게 설계한 fixture로 수치 중립성 테스트
 
 **개념:**
-parity 테스트는 fixture가 실패할 수 있을 때만 의미가 있다. 여기서는 두 실패 모드가 중요하다. 가중치 엔트로피가 너무 낮으면 attention이 위치에 둔감해지고, 허용 오차가 느슨하면 작지만 체계적인 오류를 숨긴다.
+parity 테스트는 fixture가 실패할 수 있을 때만 의미가 있다. 여기서는 두 실패 모드가 중요하다. 가중치 엔트로피가 너무 낮으면 attention이 위치에 둔감해지고, 허용 오차가 느슨하면 작지만 일정한 방향의 오류를 숨긴다.
 
 **이 PR에서의 적용:**
 fixture는 선형 합동 생성기 기반의 결정적 pseudo-random 가중치를 쓴다. 선형 ramp는 2-D 테스트 head 안에서 key 벡터를 거의 평행하게 만들어 깨진 RoPE가 통과할 수 있기 때문이다. parity 경계는 issue의 `2e-2` f16 허용 오차가 아니라 1e-4다. 깨진 RoPE offset은 logits을 5.7e-4, 깨진 mask 행은 9.9e-4만큼 이동한다. 두 변이를 실제로 만들어 봤고 둘 다 1e-4에서 실패한다. 올바른 trim은 f32 참조 행을 정확히 재현한다. 테스트는 trimmed hidden 폭이 1인지도 확인하므로, 조용한 fallback이 수치 비교를 무의미하게 만들 수 없다.

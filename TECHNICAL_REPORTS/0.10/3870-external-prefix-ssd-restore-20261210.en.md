@@ -1,7 +1,6 @@
-# PR #3870: Asynchronous external prefix restore, donation and bounded SSD offload
+# Technical Report: PR #3870 - Asynchronous external prefix restore, donation and bounded SSD offload
 
 **Date**: 2026-12-10
-**Reviewer**: -
 **Status**: Needs Follow-up (open draft at the time of writing; closes #3699; one acceptance checkbox is left for the maintainer)
 **Languages**: Rust
 **Risk Level**: Medium (new admission and donation paths in the scheduler, new on-disk trust surface; off unless `--external-prefix-dir` is set)
@@ -116,7 +115,7 @@ Scheduler-side costs left in place: chain derivation still runs on the scheduler
 
 **Context:** Several processes may share one directory and may crash at any point.
 
-**Rationale:** Each shard is written to a temp file, fsynced, then renamed. The manifest is hard-linked last and never replaced, so a reader that finds a manifest finds complete shards, and two writers of the same chain converge or conflict cleanly. Open collects temp files and manifest-less generations and repairs damaged chunks. Eviction is by LRU against a byte quota, with a TTL.
+**Rationale:** Each shard is written to a temp file, fsynced, then renamed. The manifest is hard-linked last and never replaced, so a reader that finds a manifest finds complete shards, and identical writers of the same chain converge while conflicting content is refused. Open collects temp files and manifest-less generations and repairs damaged chunks. Eviction is by LRU against a byte quota, with a TTL.
 
 **Trade-offs:** The oldest manifest goes first, so a quota smaller than one chain can evict the root of the chain being written, and processes sharing a store can exceed the quota by about one chunk each.
 

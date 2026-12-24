@@ -1,7 +1,9 @@
-# PR #2946: Serialize mlxcel-server env tests and stop lock-poison cascades
+# Technical Report: PR #2946 - Serialize mlxcel-server env tests and stop lock-poison cascades
 
 **Date**: 2026-11-10
 **Status**: Completed (PR open as a draft; closes #2937; the full `make verify-test` run was still pending when this report was written)
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

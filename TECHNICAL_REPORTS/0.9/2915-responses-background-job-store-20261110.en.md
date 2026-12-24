@@ -1,7 +1,9 @@
-# PR #2915: Background response jobs in ResponsesStore
+# Technical Report: PR #2915 - Background response jobs in ResponsesStore
 
 **Date**: 2026-11-10
 **Status**: Completed (PR open as a draft; closes #2897, part of epic #2903)
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

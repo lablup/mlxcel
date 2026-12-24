@@ -124,10 +124,11 @@ void synchronize_stream(const MlxStream& stream);
 //
 // The returned handle is safe to share across threads: each calling
 // thread sees its own per-thread MLX stream when it calls
-// `stream_from_thread_local_stream`. Used by the generation stream
-// owners so that decoding and synchronization always happen on the
-// same per-thread stream, even if the owner is later moved between
-// threads.
+// `stream_from_thread_local_stream`, so decoding and synchronization
+// always happen on the same per-thread stream even if the owner is
+// later moved between threads. A thread keeps the stream of every handle
+// it resolves until it exits, so an owner that is rebuilt on a long-lived
+// thread must use `shared_thread_local_stream_gpu` instead.
 std::unique_ptr<MlxThreadLocalStream> new_thread_local_stream_gpu();
 
 // Process-wide thread-local stream handle on the GPU, created once and
@@ -303,6 +304,8 @@ rust::Vec<uint8_t> try_array_to_raw_bytes(const MlxArray& arr);
 // if the array is not row-contiguous it falls back to the safe
 // `array_to_raw_bytes` contiguous copy rather than reading past the allocation.
 rust::Vec<uint8_t> array_evaluated_bytes(const MlxArray& arr);
+// Same read, as one `memcpy` into `out`, whose length must be `arr.nbytes()`.
+void array_copy_bytes(const MlxArray& arr, rust::Slice<uint8_t> out);
 
 // Test-only. Return an evaluated uint32 array whose signalled event carries a
 // synthetic backend error. The error outlives the returned event.
@@ -326,6 +329,9 @@ void eval(const MlxArray& arr);
 // catches any thrown MLX exception at the FFI boundary instead of aborting.
 void try_eval(const MlxArray& arr);
 void eval_all(rust::Slice<const MlxArray* const> arrays);
+// Same body as `eval_all`, declared `-> Result<()>` in the bridge so cxx
+// converts a thrown MLX exception into a Rust `Err`.
+void try_eval_all(rust::Slice<const MlxArray* const> arrays);
 
 // Element-wise binary operations.
 std::unique_ptr<MlxArray> add(const MlxArray& a, const MlxArray& b);
@@ -761,6 +767,14 @@ std::unique_ptr<MlxArray> row_invariant_matvec(
     const MlxArray& x,
     const MlxArray& w,
     int32_t output_dtype);
+bool row_invariant_qmv_available();
+std::unique_ptr<MlxArray> row_invariant_qmv(
+    const MlxArray& x,
+    const MlxArray& w,
+    const MlxArray& scales,
+    const MlxArray& biases,
+    int32_t group_size,
+    int32_t bits);
 bool gemv_rows_available();
 std::unique_ptr<MlxArray> gemv_rows(const MlxArray& x, const MlxArray& w);
 
@@ -1749,6 +1763,11 @@ rust::Vec<uint64_t> rocm_host_shadow_stats();
 // hipblasLtMatmul failed, seats per handle, in that order. Six zeros off
 // ROCm.
 rust::Vec<uint64_t> rocm_hipblaslt_handle_stats();
+
+// Counters of the ROCm command encoders (lablup/mlxcel#4256), as
+// `mlx::core::rocm::encoder_stats()` returns them: created, destroyed,
+// reused, idle, in that order. Four zeros off ROCm.
+rust::Vec<uint64_t> rocm_encoder_stats();
 
 // Test-only (lablup/mlxcel#4117): `mlx::core::clear_streams()`, which on ROCm
 // destroys every CommandEncoder and so releases each stream's hipBLASLt seat.

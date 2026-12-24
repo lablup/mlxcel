@@ -1,7 +1,9 @@
-# PR #3049: Bound the materializing prefill SDPA on Metal
+# Technical Report: PR #3049 - Bound the materializing prefill SDPA on Metal
 
 **Date**: 2026-11-14
 **Status**: PR open (closes #3033, supersedes #3034); verified on M3 Ultra and M5 Max
+**Languages**: Rust, Shell
+**Risk Level**: Low
 
 ## Executive Summary
 

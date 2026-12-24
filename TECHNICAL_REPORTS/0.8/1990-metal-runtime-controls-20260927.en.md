@@ -1,4 +1,4 @@
-# Technical Report: PR #1990, Align Metal runtime controls with the built backend
+# Technical Report: PR #1990 - Align Metal runtime controls with the built backend
 
 **Date**: 2026-09-27
 **Status**: Implemented and locally validated; pending merge.

@@ -1,6 +1,6 @@
-# PR #3723: CUDA에서 admission을 파이프라인된 디코드 루프에 합류시키고 스트리밍을 출력 스레드로 옮기기
+# 기술 보고서: PR #3723 - CUDA에서 admission을 파이프라인된 디코드 루프에 합류시키고 스트리밍을 출력 스레드로 옮기기
 
-**날짜**: 2026-12-03
+**작성일**: 2026-12-03
 **상태**: 열린 드래프트 (#3669의 2부, 이 PR이 이슈를 닫음, 에픽 #3671의 일부, 1부는 #3719이며 리포트는 `3719-pipelined-decode-graph-replay-20261203.ko.md`)
 **언어**: Rust (스케줄러 admission과 디코드 틱 라우팅, 새 `admission_join` 스케줄러 모듈, 새 `output_thread` 배치 모듈과 그 스케줄러 쪽인 `output_routing`, finish 훅, 시퀀스 결과 생성, 메트릭), Markdown (스케줄러 문서와 환경 변수 문서)
 **위험도**: 중간. CUDA 디코드 경로에서 소유권이 두 군데 바뀐다. 첫째, admission이 더 이상 파이프라인된 디코드 그래프 lookahead를 해체하지 않는다. 진행 중인 스텝은 speculative append와 함께 admission의 prefill 동안 유지된다. 그래서 armed 파이프라인 틱의 `lookahead_safe`는 더 이상 prefill 큐나 parked chunked prefill을 보지 않으며, 멤버십을 바꾸는 모든 경로(preemption, 패드 행 해제, mixed 스텝과 예산 스텝)가 유지된 스텝을 기다리거나 되돌리도록 바뀌어야 했다. 리뷰에서 그렇게 하지 않던 경로 하나(`MLXCEL_MIXED_STEP` 경로, MEDIUM)가 발견되어 수정되었다. 둘째, 라우팅 가능한 요청은 detokenizer 상태와 클라이언트 sender가 워커별 출력 스레드로 옮겨가므로, 클라이언트가 보는 모든 것의 순서가 큐 인계에 달려 있다. 끄는 스위치: `MLXCEL_PIPELINE_ADMISSION_JOIN=0`은 모든 admission에서 해체를 되살리고, `MLXCEL_OUTPUT_THREAD=0`은 모든 스트리밍을 스케줄러 스레드에 두며, `MLXCEL_DECODE_GRAPH_PIPELINE=0`(#3719)은 합류가 의존하는 파이프라인 그래프 틱을 끈다. Metal, ROCm, CPU에서는 두 변경 모두에 닿을 수 없다.

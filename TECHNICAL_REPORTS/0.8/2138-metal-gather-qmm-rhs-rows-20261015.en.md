@@ -1,8 +1,9 @@
-# PR #2138: Size Metal `gather_qmm_rhs` by the broadcast x rows
+# Technical Report: PR #2138 - Size Metal `gather_qmm_rhs` by the broadcast x rows
 
 **Date**: 2026-10-15
 **Status**: Integrated with main `9bfabbab` after #2304; the remaining delta is attribution and reports, with production source identical to validated main
-**Risk**: Low (no-op for every production caller; changes behavior only for an x that `gather_qmm_rhs` has to broadcast)
+**Languages**: Rust, C++
+**Risk Level**: Low (no-op for every production caller; changes behavior only for an x that `gather_qmm_rhs` has to broadcast)
 
 ## Summary
 

@@ -1,7 +1,9 @@
-# PR #2447: Route queued DFlash heads to the speculative burst
+# Technical Report: PR #2447 - Route queued DFlash heads to the speculative burst
 
 **Date**: 2026-10-18
 **Status**: Items 2 and 3 of #2442 implemented and verified on CUDA (GB10) with a real checkpoint; item 1 (per-row accepts) remains open on #2442
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Summary
 

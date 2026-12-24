@@ -1,7 +1,6 @@
 # Technical Report: PR #1169 - test: acquire the env lock in backend seam tests for xla-backend builds
 
 **Date**: 2026-08-16
-**Author**: AI Code Reviewer
 **Status**: Completed
 **Languages**: Rust
 **Risk Level**: Low

@@ -1,4 +1,4 @@
-# PR #2930: Verify background Responses with the OpenAI SDK
+# Technical Report: PR #2930 - Verify background Responses with the OpenAI SDK
 
 **Date**: 2026-11-10
 **Status**: Completed (PR open as draft; closes #2902, part of epic #2903)

@@ -1,6 +1,9 @@
-# DeepSeek V4.1 text generation
+# Technical Report: PR #3780 - DeepSeek V4.1 text generation
 
-[PR #3780](https://github.com/lablup/mlxcel/pull/3780) · December 4, 2026
+**Date**: 2026-12-04
+**Status**: Completed
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Conversation format and numerical changes
 

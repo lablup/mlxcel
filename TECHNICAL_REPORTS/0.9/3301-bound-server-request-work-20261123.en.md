@@ -1,7 +1,9 @@
-# PR #3301: Bound MCP, decision and rerank server request work
+# Technical Report: PR #3301 - Bound MCP, decision and rerank server request work
 
 **Date**: 2026-11-23
 **Status**: PR open (fixes #3296). Unit suites for the touched modules pass; no real checkpoint was needed
+**Languages**: Rust, Python
+**Risk Level**: Low
 
 ## Executive Summary
 

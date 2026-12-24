@@ -28,7 +28,8 @@
 //!
 //! Llama 4 (#4201) stores a table for its schedule rather than its shapes:
 //! RoPE layers attend in chunks ([`AttnKind::Chunked`]) and NoPE layers
-//! attend to the full context without RoPE.
+//! attend to the full context without RoPE. gpt-oss stores one only when its
+//! `layer_types` do not alternate.
 //!
 //! The KV cache stays one `[slabs, capacity, cache_heads, cache_dim]`
 //! tensor. A table whose rows differ in shape stores a cache row as
@@ -44,6 +45,7 @@
 //! one, so the slab axis is shorter than the layer count.
 
 use super::config::Config;
+use super::config_bounds::check_attention_dims;
 
 /// Which earlier keys a layer attends to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,7 +193,7 @@ impl Config {
 
     /// Whether the stored table has a row whose KV shape differs from the
     /// global `[n_kv, head_dim]` (Gemma 4), which flattens the cache row. A
-    /// table of global-shaped rows (Llama 4) keeps the standard row.
+    /// table of global-shaped rows (Llama 4, gpt-oss) keeps the standard row.
     #[must_use]
     pub fn table_flattens_cache(&self) -> bool {
         self.layer_attn_table.as_ref().is_some_and(|table| {
@@ -265,21 +267,10 @@ impl Config {
             // Untrusted config: keep every per-layer width a small exact
             // product, so the cache row and RoPE tables cannot wrap or ask for
             // an absurd allocation (release builds wrap silently).
-            if row.head_dim > MAX_LAYER_HEAD_DIM
-                || self.n_q.checked_mul(row.head_dim).is_none()
-                || row.n_kv.checked_mul(row.head_dim).is_none()
-            {
-                return Err(format!(
-                    "layer {li}: head size {} with {} query / {} KV heads is out of range \
-                     (at most {MAX_LAYER_HEAD_DIM} per head)",
-                    row.head_dim, self.n_q, row.n_kv
-                ));
-            }
-            if row.head_dim == 0 || row.n_kv == 0 || !self.n_q.is_multiple_of(row.n_kv) {
-                return Err(format!(
-                    "layer {li}: {} query heads cannot group over {} KV heads of width {}",
-                    self.n_q, row.n_kv, row.head_dim
-                ));
+            check_attention_dims(&format!("layer {li}:"), self.n_q, row.n_kv, row.head_dim)?;
+            // A NoPE row builds no RoPE table, so its width is unused.
+            if row.rope.is_some() && row.rotary_width == 0 {
+                return Err(format!("layer {li}: RoPE rotates 0 head dims"));
             }
             if row.rotary_width > row.head_dim || !row.rotary_width.is_multiple_of(2) {
                 return Err(format!(

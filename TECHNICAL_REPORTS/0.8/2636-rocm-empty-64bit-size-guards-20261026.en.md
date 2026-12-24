@@ -1,4 +1,4 @@
-# PR #2636: Guard empty and 64-bit sizes in ROCm norm VJP, gemv and GatherQMM
+# Technical Report: PR #2636 - Guard empty and 64-bit sizes in ROCm norm VJP, gemv and GatherQMM
 
 **Date**: 2026-10-26
 **Status**: Completed

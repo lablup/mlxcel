@@ -1,4 +1,4 @@
-# PR #4216 - Read and enforce the quantization mode on OpenXLA
+# Technical Report: PR #4216 - Read and enforce the quantization mode on OpenXLA
 
 **Date**: 2026-12-21
 **Status**: Complete, report recorded before merge (closes #4193, part of epic #4202)

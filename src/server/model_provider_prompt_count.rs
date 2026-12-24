@@ -38,6 +38,7 @@ impl GenerationResult {
             // Nothing was decoded: an empty window, as at EOS-at-prefill.
             decode_window_tokens: Some(0),
             finish_reason: "stop".to_string(),
+            ran_to_end: true,
             stop_kind: StopKind::Eos,
             logprobs: None,
             cached_tokens: 0,

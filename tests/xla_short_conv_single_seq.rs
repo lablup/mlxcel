@@ -21,8 +21,9 @@
 //! its conv weights in the MLX `[C, K, 1]` layout. The HF fp32 oracle for a
 //! real checkpoint is `scripts/xla/validate_arch.sh`.
 //!
-//! Ignored in ordinary CI; run with the pinned IREE distribution:
-//! `cargo test --release --features xla-iree,test-utils --test xla_short_conv_single_seq -- --ignored`.
+//! Ignored by a plain `cargo test`. The `xla-compile` CI job runs it on
+//! `local-task` (#4247); locally, run with the pinned IREE distribution:
+//! `cargo test --profile test-fast --features xla-iree,test-utils --test xla_short_conv_single_seq -- --ignored`.
 
 // `IreeLlama` and its test hooks are exported only under `test-support`, which
 // the root `test-utils` feature enables.

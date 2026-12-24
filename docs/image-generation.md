@@ -18,9 +18,30 @@ mlxcel generates and edits images through `mlxcel generate-image` and the OpenAI
 | `llada_image` | inclusionAI LLaDA-Image-Turbo, LLaDA-Image (Diffusers bf16 tree) | generate (text or VQ prior), edit (one source image) | Turbo 4 / 1.0; base 50 / 5.0 |
 | `moss_image` | OpenMOSS MOSS-Image SFT, Base (MLX 8-bit and compact tiers, or the Diffusers tree) | generate | 50 / 3.0 |
 
+## Contents
+
+- [Probe](#probe)
+- [CLI](#cli)
+- [Server](#server)
+- [FLUX.2 Klein (`flux2`)](#flux2-klein-flux2)
+- [Prism Bonsai (`bonsai`)](#prism-bonsai-bonsai)
+- [ERNIE-Image (`ernie_image`)](#ernie-image-ernie_image)
+- [Shared building blocks](#shared-building-blocks)
+- [Precision](#precision)
+- [Registering a family](#registering-a-family)
+- [Z-Image](#z-image)
+- [Mage-Flow (`mage_flow`)](#mage-flow-mage_flow)
+- [Qwen-Image (`qwen_image`)](#qwen-image-qwen_image)
+- [Ideogram 4 (`ideogram4`)](#ideogram-4-ideogram4)
+- [Ming-Image (`ming_image`)](#ming-image-ming_image)
+- [LLaDA-Image (`llada_image`)](#llada-image-llada_image)
+- [MOSS-Image (`moss_image`)](#moss-image-moss_image)
+- [FLUX.3 Image Klein (`flux3`)](#flux3-image-klein-flux3)
+- [Verification](#verification)
+
 ## Probe
 
-`mlxcel::imagegen::detect_image_family(path)` classifies a checkpoint directory from small JSON files; it never reads weights. It is a port of `_local_image_model_types` in `Blaizzy/mlx-vlm` (`mlx_vlm/generate/image.py`). In order, it reads:
+`mlxcel::imagegen::detect_image_family(path)` classifies a checkpoint directory from small JSON files; it never reads weights. It is a port of `_local_image_model_types` in `Neywa-Labs/mlx-vlm` (`mlx_vlm/generate/image.py`). In order, it reads:
 
 0. The root `config.json` of a FLUX.3 package: BFL's layout names no `model_type`, so a `dit` block whose `in_channels` lists `image`, `image_cond` and `text` under a `model` starting with `flux-3-image` (upstream `is_flux3_config`) is `flux3` before any other rule runs. The package's Diffusers `vae/config.json` declares `AutoencoderKLFlux2`, which the class-name scan below would otherwise call `flux2`.
 1. `manifest.json`: a manifest listing `transformer-packed-mflux/diffusion_pytorch_model.safetensors`, `text_encoder-mlx-4bit/model.safetensors` and `tokenizer/tokenizer.json` is `bonsai`. This is checked first because Bonsai ships a `Flux2KleinPipeline` `model_index.json`, which the class-name scan would call `flux2`.
@@ -28,7 +49,7 @@ mlxcel generates and edits images through `mlxcel generate-image` and the OpenAI
 3. The transformer `weight_map` (`transformer/model.safetensors.index.json`, else `transformer/diffusion_pytorch_model.safetensors.index.json`), matched against marker key sets. A `z_image` transformer is `ming_image` when `mllm/config.json` exists.
 4. Each `<dir>/config.json`.
 
-The first candidate that names a family in `IMAGE_FAMILIES` wins: `bonsai`, `flux2`, `flux3`, `z_image`, `ming_image`, `ernie_image`, `qwen_image`, `mage_flow`, `ideogram4`, `llada_image`. Candidates come in the order above, so `Ideogram4Pipeline` in `model_index.json` wins over the FLUX.2 VAE class in `vae/config.json`. A path that does not exist, is not a directory, or carries no image metadata yields `None`; unparseable JSON is skipped.
+The first candidate that names a family in `IMAGE_FAMILIES` wins: `bonsai`, `flux2`, `flux3`, `z_image`, `ming_image`, `ernie_image`, `qwen_image`, `mage_flow`, `ideogram4`, `llada_image`, `moss_image`. Candidates come in the order above, so `Ideogram4Pipeline` in `model_index.json` wins over the FLUX.2 VAE class in `vae/config.json`. A path that does not exist, is not a directory, or carries no image metadata yields `None`; unparseable JSON is skipped.
 
 `mlxcel generate` and `mlxcel serve -m` on an image checkpoint fail with `image generation checkpoint (<family>): use mlxcel generate-image` instead of `model_type not found` or a bare missing-`config.json` error. The hook sits in `src/models/detection.rs` and only fires when the directory has no top-level `model_type`, so no text checkpoint is affected.
 
@@ -118,7 +139,7 @@ RGB and RGBA images are both encoded as they are; RGBA keeps its alpha channel.
 
 ## FLUX.2 Klein (`flux2`)
 
-A port of `mlx_vlm/models/flux2` (`Blaizzy/mlx-vlm` at git 73d366ec), in `src/imagegen/flux2/`. Both tasks are supported.
+A port of `mlx_vlm/models/flux2` (`Neywa-Labs/mlx-vlm` at git 73d366ec), in `src/imagegen/flux2/`. Both tasks are supported.
 
 | Checkpoint | Variant | Steps | Guidance | Notes |
 |------------|---------|-------|----------|-------|
@@ -137,7 +158,7 @@ The variant comes from the directory name, as upstream's `variant_from_local_pat
 
 ### Batched seeds
 
-FLUX.2 generation follows `Blaizzy/mlx-vlm#2355`: the `n` images share the prompt embeddings and come from one noise tensor of batch `n` drawn from `seed`, so every image reports `seed`, and image `i` is not the image `seed + i` gives alone. Edits run once per image with seed `seed + i`. The VAE then decodes each image of the batch on its own, with the tiling a single image gets; upstream decodes the batch whole and untiled, which at 2048x2048 needs about 15 GiB per image.
+FLUX.2 generation follows `Neywa-Labs/mlx-vlm#2355`: the `n` images share the prompt embeddings and come from one noise tensor of batch `n` drawn from `seed`, so every image reports `seed`, and image `i` is not the image `seed + i` gives alone. Edits run once per image with seed `seed + i`. The VAE then decodes each image of the batch on its own, with the tiling a single image gets; upstream decodes the batch whole and untiled, which at 2048x2048 needs about 15 GiB per image.
 
 ### Parity
 
@@ -159,7 +180,7 @@ Other checkpoints, PSNR against upstream on the same request: 9B edit 44.39 dB, 
 
 ## Prism Bonsai (`bonsai`)
 
-A port of `mlx_vlm/models/bonsai` (`Blaizzy/mlx-vlm` at git 73d366ec), in `src/imagegen/bonsai/`, for `prism-ml/bonsai-image-ternary-4B-mlx-2bit` (Apache-2.0): FLUX.2 Klein 4B with ternary transformer linears packed as 2-bit MLX affine weights. Generation only; an edit request is rejected as unsupported. Defaults: 4 steps, guidance 1.0. `--gen-kwargs` takes FLUX.2's `max_sequence_length` and `tiled_vae`.
+A port of `mlx_vlm/models/bonsai` (`Neywa-Labs/mlx-vlm` at git 73d366ec), in `src/imagegen/bonsai/`, for `prism-ml/bonsai-image-ternary-4B-mlx-2bit` (Apache-2.0): FLUX.2 Klein 4B with ternary transformer linears packed as 2-bit MLX affine weights. Generation only; an edit request is rejected as unsupported. Defaults: 4 steps, guidance 1.0. `--gen-kwargs` takes FLUX.2's `max_sequence_length` and `tiled_vae`.
 
 The generate loop is FLUX.2's (`Flux2Pipeline`); Bonsai supplies the components:
 
@@ -185,7 +206,7 @@ The bf16 final latents differ from upstream's by 1.0e-1 relative RMS, and the pr
 
 ## ERNIE-Image (`ernie_image`)
 
-A port of `mlx_vlm/models/ernie_image` (`Blaizzy/mlx-vlm` at git 73d366ec), in `src/imagegen/ernie_image/`, for `baidu/ERNIE-Image-Turbo` and `baidu/ERNIE-Image`. The raw Diffusers tree loads directly; quantized conversions (upstream `convert.py`) are rejected by name.
+A port of `mlx_vlm/models/ernie_image` (`Neywa-Labs/mlx-vlm` at git 73d366ec), in `src/imagegen/ernie_image/`, for `baidu/ERNIE-Image-Turbo` and `baidu/ERNIE-Image`. The raw Diffusers tree loads directly; quantized conversions (upstream `convert.py`) are rejected by name.
 
 - **Variant.** `mlx_ernie_image.json`'s `source` or `variant` when present, else the directory name (Turbo when it contains `turbo`; a Hugging Face cache snapshot uses its repo id). The two checkpoints share every config file that would tell them apart, so upstream decides by name too.
 - **Transformer.** A 36-layer single-stream DiT (hidden 4096, 32 heads): image tokens first, then the projected text, with 3-axis RoPE and a key mask over text padding.
@@ -589,7 +610,7 @@ No numeric parity against the reference has been measured, and no checkpoint-gat
 
 ## FLUX.3 Image Klein (`flux3`)
 
-A port of `mlx_vlm/models/flux3` (`Blaizzy/mlx-vlm#2537`; checked against mlx-vlm at git e8035ae), in `src/imagegen/flux3/`. mlx-vlm credits Black Forest Labs' Apache-2.0 reference code; the weights are under the FLUX Kommunity License and the repositories are gated, so accept the terms on the Hub and download with a token.
+A port of `mlx_vlm/models/flux3` (`Neywa-Labs/mlx-vlm#2537`; checked against mlx-vlm at git e8035ae), in `src/imagegen/flux3/`. mlx-vlm credits Black Forest Labs' Apache-2.0 reference code; the weights are under the FLUX Kommunity License and the repositories are gated, so accept the terms on the Hub and download with a token.
 
 | Checkpoint | Variant | Steps | Guidance | Notes |
 |------------|---------|-------|----------|-------|
@@ -654,7 +675,7 @@ The base model (`flux-3-image-klein-base`, 50 steps, guidance 3.5) has not been 
 cargo test --workspace --profile test-fast --features metal,accelerate imagegen
 ```
 
-The tests compare against the upstream Python (`Blaizzy/mlx-vlm`) rather than against themselves. `tests/fixtures/generate_imagegen_fixtures.py` documents how the committed fixtures were produced and reproduces them exactly:
+The tests compare against the upstream Python (`Neywa-Labs/mlx-vlm`) rather than against themselves. `tests/fixtures/generate_imagegen_fixtures.py` documents how the committed fixtures were produced and reproduces them exactly:
 
 - **Scheduler**: sigma and timestep arrays for 1, 4, 12 and 30 steps at image sequence lengths 1024 and 4096, with `shift_terminal` 0.02 and disabled, plus the static-shift schedule.
 - **VAE, tiny**: a random-weight FLUX.2 VAE (Diffusers key names, PyTorch conv layout) with upstream's decode, packed decode and encode outputs; the same weights re-laid in MLX layout must give the same result.

@@ -1,7 +1,9 @@
-# PR #3579: Hold the CLI env lock in every CLI parsing test
+# Technical Report: PR #3579 - Hold the CLI env lock in every CLI parsing test
 
 **Date**: 2026-11-30
 **Status**: PR open (draft). Test-only change. The PR body reports validation on GB10 CUDA
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

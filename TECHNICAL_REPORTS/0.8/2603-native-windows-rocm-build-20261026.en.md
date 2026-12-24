@@ -1,4 +1,4 @@
-# PR #2603: Build and run mlxcel natively on Windows with ROCm
+# Technical Report: PR #2603 - Build and run mlxcel natively on Windows with ROCm
 
 **Date**: 2026-10-26
 **Status**: Complete on Windows; Linux ROCm build not exercised (CI ROCm job parked)

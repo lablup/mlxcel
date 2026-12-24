@@ -17,7 +17,7 @@
 use super::{REACHABLE_PAIRINGS, UNIFIED_12B_MTP_PAIRING, gemma4_text_wrapper, pairing_present};
 
 /// Tokens per row, counting the first token taken from the prefill.
-const MAX_TOKENS: usize = 128;
+pub(super) const MAX_TOKENS: usize = 128;
 
 /// Four prompts of different lengths; the equal-length set truncates them to
 /// the shortest.
@@ -35,6 +35,27 @@ const RAGGED_TEXTS: [&str; 4] = [
     "Hi! What is 17 times 23, and how did you get the answer?",
 ];
 
+/// The equal-length set and the ragged set, encoded.
+pub(super) fn prompt_sets(
+    tokenizer: &mlxcel::tokenizer::MlxcelTokenizer,
+) -> [(&'static str, Vec<Vec<i32>>); 2] {
+    let encode = |text: &str| -> Vec<i32> {
+        tokenizer
+            .encode(text, true)
+            .expect("prompt must tokenize")
+            .into_iter()
+            .map(|id| id as i32)
+            .collect()
+    };
+    let mut equal: Vec<Vec<i32>> = EQUAL_TEXTS.iter().map(|t| encode(t)).collect();
+    let len = equal.iter().map(Vec::len).min().expect("four prompts");
+    for prompt in &mut equal {
+        prompt.truncate(len);
+    }
+    let ragged = RAGGED_TEXTS.iter().map(|t| encode(t)).collect();
+    [("equal", equal), ("ragged", ragged)]
+}
+
 fn argmax(logits: &mlxcel_core::MlxArray) -> i32 {
     let ids = mlxcel_core::argmax_last_axis(logits);
     let shape = mlxcel_core::array_shape(&ids);
@@ -47,15 +68,34 @@ fn argmax(logits: &mlxcel_core::MlxArray) -> i32 {
 /// Per-sequence classic greedy decode: the scheduler's prefill (chunks of
 /// `prefill_chunk_len`, last row through the LM head) and one-token decode
 /// steps on the sequence's own cache.
+///
+/// Gemma 4's state is scheduler-owned, so the caller holds the layer state and
+/// every forward goes through `forward_layer_state`. The state is the model's
+/// dense one (`make_layer_state`), the caches the batched adapter's row-wise
+/// verify reproduces. A `CachePool` sequence holds paged sliding blocks, whose
+/// one-token decode runs a different attention kernel; `gemma4_paged.rs`
+/// compares MTP with that one.
 fn classic_greedy(
     wrapper: &mlxcel::models::Gemma4Wrapper,
     seq_raw: u64,
     prompt: &[i32],
     eos: &[i32],
 ) -> Vec<i32> {
+    use mlxcel_core::cache::{LayerStateForward, SequenceId};
     use mlxcel_core::generate::LanguageModel;
-    let seq = mlxcel_core::cache::SequenceId::from_raw(seq_raw);
+    let seq = SequenceId::from_raw(seq_raw);
     wrapper.prepare_sequence_state(seq);
+    let mut state = wrapper.make_layer_state().expect("Gemma 4 layer state");
+    let mut forward = |tokens: &[i32], last_pos: Option<usize>| {
+        let input = mlxcel_core::from_slice_i32(tokens, &[1, tokens.len() as i32]);
+        let ids = [seq];
+        let request = LayerStateForward::tokens(&input)
+            .with_last_pos(last_pos)
+            .with_seq_ids(Some(&ids));
+        wrapper
+            .forward_layer_state(&request, &mut [&mut state])
+            .expect("Gemma 4 forward")
+    };
     // Classic decode's pieces, short-tail merge included (#3052): the plan the
     // batched adapter's row-wise prefill mirrors.
     let caps = mlxcel_core::prefill_plan::PrefillCaps::for_model(wrapper, false);
@@ -67,14 +107,7 @@ fn classic_greedy(
     .ranges();
     let mut logits = None;
     for part in ranges.into_iter().map(|range| &prompt[range]) {
-        let input = mlxcel_core::from_slice_i32(part, &[1, part.len() as i32]);
-        let out = wrapper.forward_last_logits_with_sequence_id(
-            &input,
-            Some(seq),
-            &mut [],
-            None,
-            part.len() - 1,
-        );
+        let out = forward(part, Some(part.len() - 1));
         mlxcel_core::eval(&out);
         logits = Some(out);
     }
@@ -85,9 +118,7 @@ fn classic_greedy(
         if eos.contains(&next) || tokens.len() >= MAX_TOKENS {
             break;
         }
-        let input = mlxcel_core::from_slice_i32(&[next], &[1, 1]);
-        let out = wrapper.forward_with_sequence_id(&input, Some(seq), &mut [], None);
-        next = argmax(&out);
+        next = argmax(&forward(&[next], None));
     }
     wrapper.release_sequence_state_by_id(seq);
     tokens
@@ -160,20 +191,7 @@ fn greedy_parity_mtp_gemma4_batched_matches_classic() {
             );
             continue;
         }
-        let encode = |text: &str| -> Vec<i32> {
-            tokenizer
-                .encode(text, true)
-                .expect("prompt must tokenize")
-                .into_iter()
-                .map(|id| id as i32)
-                .collect()
-        };
-        let equal: Vec<Vec<i32>> = {
-            let encoded: Vec<Vec<i32>> = EQUAL_TEXTS.iter().map(|t| encode(t)).collect();
-            let len = encoded.iter().map(Vec::len).min().expect("four prompts");
-            encoded.into_iter().map(|p| p[..len].to_vec()).collect()
-        };
-        let ragged: Vec<Vec<i32>> = RAGGED_TEXTS.iter().map(|t| encode(t)).collect();
+        let [(_, equal), (_, ragged)] = prompt_sets(&tokenizer);
         assert!(
             ragged.iter().any(|p| p.len() != ragged[0].len()),
             "ragged prompts must differ in length"
@@ -213,7 +231,7 @@ fn greedy_parity_mtp_gemma4_batched_matches_classic() {
                 let mut generator =
                     MtpBatchedGenerator::new(adapter, drafter, pairing.block_size as usize);
                 let run = match generator.run_batched(prompts, &sampling, MAX_TOKENS) {
-                    Ok(run) => run,
+                    Ok(run) => run.expect("no row is cancelled"),
                     Err(e) => {
                         failures.push(format!("[{label}] batched run failed: {e:?}"));
                         continue;

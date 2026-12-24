@@ -196,6 +196,11 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
      "real-checkpoint test in src/models/muse_glimmer_batched_speculative_tests.rs", (
         "MLXCEL_GLIMMER_CHECKPOINT",
     )),
+    ("test-only: prefill lengths and rows x width shapes of the ignored Muse "
+     "Glimmer verify-step profile in src/models/muse_glimmer_verify_profile_tests.rs", (
+        "MLXCEL_PROFILE_PREFILLS",
+        "MLXCEL_PROFILE_SHAPES",
+    )),
     ("test-only: stores the global layers in Q4 for the ignored Muse Glimmer "
      "wide-verify survey in src/models/muse_glimmer_verify_rows_tests.rs", (
         "MLXCEL_GLIMMER_Q4_KV",
@@ -252,6 +257,10 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("test-only: compile target of an #[ignore] Gemma3n IREE compile test in "
      "mlxcel-xla/src/emitter/gemma3n_emit.rs", (
         "MLXCEL_XLA_IREE_TEST_TARGET",
+    )),
+    ("test-only: checkpoint directory for the #[ignore] tensor-shape sweep in "
+     "mlxcel-xla/src/iree_checkpoint_tests.rs", (
+        "MLXCEL_XLA_SHAPE_SWEEP_DIR",
     )),
     ("internal diagnostic: expected prompt ids of the reference-parity "
      "harness, read only by xla-diagnostics server builds", (
@@ -343,6 +352,10 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
      "real-checkpoint gate in drafter/qwen3_5_mtp/tests.rs", (
         "MLXCEL_TEST_QWEN35_MTP_BASE",
     )),
+    ("test-only: target directory of the Qwen 3.5 MTP-versus-classic prefill "
+     "byte comparison in models/qwen3_5_mtp_prefill_tests.rs", (
+        "MLXCEL_TEST_QWEN35_MTP_TARGET",
+    )),
     ("test-only: checkpoint directory of the FLUX.2 real-checkpoint parity "
      "tests in imagegen/flux2/parity_tests.rs", (
         "MLXCEL_TEST_FLUX2_DIR",
@@ -398,6 +411,10 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "MLXCEL_QWEN3_VL_STAGE_DUMP_DIR",
         "MLXCEL_QWEN3_VL_STAGE_DUMP_IMAGE",
         "MLXCEL_QWEN3_VL_STAGE_DUMP_MODEL",
+    )),
+    ("test-only: checkpoint path of the ignored Qwen4 ModelOpt NVFP4 "
+     "released-pack test in qwen4_exp_modelopt_tests.rs", (
+        "MLXCEL_QWEN4_NVFP4_MODEL",
     )),
     ("test-only: checkpoint inputs of the opt-in SAM 3 BF16 parity and affine "
      "4-bit loader tests in real_tests.rs", (

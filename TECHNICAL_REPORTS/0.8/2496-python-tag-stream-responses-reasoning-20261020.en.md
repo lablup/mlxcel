@@ -1,7 +1,9 @@
-# PR #2496: Hide Llama 3.x python_tag calls from streams, add Responses reasoning
+# Technical Report: PR #2496 - Hide Llama 3.x python_tag calls from streams, add Responses reasoning
 
 **Date**: 2026-10-20
 **Status**: Completed (PR open; unverified items listed in section 5)
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

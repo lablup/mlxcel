@@ -1,4 +1,4 @@
-# PR #2799: Check the CUDA PTX cache directory on Windows
+# Technical Report: PR #2799 - Check the CUDA PTX cache directory on Windows
 
 **Date**: 2026-10-31 (generated before merge)
 **Status**: In review

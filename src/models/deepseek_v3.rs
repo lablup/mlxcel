@@ -809,6 +809,8 @@ pub(crate) fn row_linear(layer: &UnifiedLinear, x: &MlxArray) -> UniquePtr<MlxAr
 }
 
 // MoE Gate.
+//
+// Used by: this decoder and `models::deepseek_v2` (DeepSeek-VL2 27B).
 pub struct MoEGate {
     pub weight: UniquePtr<MlxArray>,
     pub e_score_correction_bias: UniquePtr<MlxArray>,

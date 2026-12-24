@@ -1,8 +1,9 @@
-# PR #2182: Gemma 3 decode lookahead via a ring-aware teardown rewind
+# Technical Report: PR #2182 - Gemma 3 decode lookahead via a ring-aware teardown rewind
 
 **Date**: 2026-10-07
 **Status**: Implemented and verified on CUDA (GB10); Metal not measured
-**Risk**: Medium (re-enables pipelined decode for Gemma 3, adds state to every Gemma 3 sliding-window cache on the server path)
+**Languages**: Rust
+**Risk Level**: Medium (re-enables pipelined decode for Gemma 3, adds state to every Gemma 3 sliding-window cache on the server path)
 
 ## Summary
 

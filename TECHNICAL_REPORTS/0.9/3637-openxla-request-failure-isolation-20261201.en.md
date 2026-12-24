@@ -1,4 +1,9 @@
-# PR #3637 — OpenXLA request failure isolation
+# Technical Report: PR #3637 - OpenXLA request failure isolation
+
+**Date**: 2026-12-01
+**Status**: Completed
+**Languages**: Rust
+**Risk Level**: Low
 
 2026-12-01 · [PR #3637](https://github.com/lablup/mlxcel/pull/3637) · [Issue #3395](https://github.com/lablup/mlxcel/issues/3395)
 

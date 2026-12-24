@@ -1,7 +1,6 @@
-# PR #3883: Preallocate GLM-5 Next sparse-layer caches and size them in kv_arch
+# Technical Report: PR #3883 - Preallocate GLM-5 Next sparse-layer caches and size them in kv_arch
 
 **Date**: 2026-12-11
-**Reviewer**: -
 **Status**: Completed (closes #3880)
 **Languages**: Rust
 **Risk Level**: Low (in-place writes reuse the proven `KVCache` scheme; the shared change in `mlxcel-core` is a move of existing growth code)

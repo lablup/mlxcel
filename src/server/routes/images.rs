@@ -43,6 +43,7 @@ use crate::server::image_model::{ImageError, ImageModelProvider};
 use crate::server::media::{
     ImageInputLimits, current_image_input_limits, fetch_labeled_image, validate_image_count,
 };
+use crate::server::panic_report::report_join_error;
 use crate::server::types::ErrorResponse;
 use crate::server::types::images::{
     ImageEditsRequest, ImageGenerationsRequest, ImageResponseData, ImagesResponse,
@@ -392,10 +393,11 @@ async fn respond(
         })
         .into_response(),
         Ok(Err(err)) => image_error_response(err).into_response(),
-        Err(join) => {
-            ErrorResponse::internal_server_error(format!("image generation task failed: {join}"))
-                .into_response()
-        }
+        Err(join) => ErrorResponse::internal_server_error(format!(
+            "image generation task failed: {}",
+            report_join_error("image request", &join)
+        ))
+        .into_response(),
     }
 }
 

@@ -1,11 +1,8 @@
 # Technical Report: PR #2256 - Pipeline penalty and DRY requests in the engine's B=1 client
 
 **Date**: 2026-10-10
-
 **Status**: Implemented and verified on GB10; pending merge.
-
 **Languages**: Rust, Markdown (ADR, CHANGELOG)
-
 **Risk Level**: Medium. Every `mlxcel generate` request that sets a history penalty, DRY, mirostat, adaptive-p or the extended chain moves from the synchronous loop to a new pipelined loop. Output equals the synchronous loop token for token in unit tests and on real checkpoints across six families, and `MLXCEL_FORCE_SYNC=1` still selects the old loop. Throughput is measured at the end of the run, together with #2255.
 
 ## Executive Summary

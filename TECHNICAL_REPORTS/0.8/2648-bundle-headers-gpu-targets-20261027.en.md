@@ -1,4 +1,4 @@
-# PR #2648: Prefer Windows ROCm bundle headers over HIP_PATH and add GPU targets
+# Technical Report: PR #2648 - Prefer Windows ROCm bundle headers over HIP_PATH and add GPU targets
 
 **Date**: 2026-10-27
 **Status**: Complete on Windows (gfx1151); the six other targets are build-verified only

@@ -39,6 +39,49 @@ fn mellum_checkpoint() -> tempfile::TempDir {
     dir
 }
 
+/// The legacy run-to-completion burst builds a prefill capture only where its
+/// adapter takes it: the Qwen3.8-Flash-Next MTP arm. Mellum is a capture
+/// family on the B=1 slice, whose adapter fills it, but the legacy burst's
+/// Mellum arm does not, and neither does the DFlash burst on any target.
+#[test]
+fn legacy_burst_takes_the_prefill_capture_only_for_the_qwen4_mtp_arm() {
+    use super::burst_prefill_capture::{
+        legacy_burst_takes_prefill_capture, mtp_prefill_captures_snapshots,
+    };
+    use crate::models::qwen4_exp::parity_tests::{fixture, tiny_model};
+
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let dir = mellum_checkpoint();
+    let sched = mellum_burst_scheduler(test_store(), dir.path());
+    let mtp = &sched.speculative_dispatch;
+    assert!(mtp_prefill_captures_snapshots(sched.engine.model()));
+    assert!(!legacy_burst_takes_prefill_capture(
+        sched.engine.model(),
+        mtp
+    ));
+
+    let qwen4 = LoadedModel::Qwen4ExpVLM(crate::vision::Qwen4ExpVLModel {
+        text_model: tiny_model(&fixture("model")),
+        vision_encoder: None,
+        text_only_path: None,
+        processor: crate::vision::processors::qwen2_vl::Qwen2VLProcessor::new_with_norm(
+            16, 2, 2, [0.5; 3], [0.5; 3],
+        ),
+        image_token_id: 0,
+        video_token_id: 0,
+        vision_start_token_id: 0,
+        spatial_merge_size: 2,
+    });
+    assert!(legacy_burst_takes_prefill_capture(&qwen4, mtp));
+    let dflash = crate::server::SpeculativeDispatch::DFlash {
+        draft_model_path: dir.path().to_path_buf(),
+        block_size: 2,
+        block_size_source: crate::cli::draft_block_policy::BlockSizeSource::Override,
+        user_requested_explicit_kind: true,
+    };
+    assert!(!legacy_burst_takes_prefill_capture(&qwen4, &dflash));
+}
+
 /// A raw completion chain keeps the end-of-generation entry: the next prompt
 /// extends `prompt + reply`, and adopts it.
 #[test]
@@ -69,6 +112,49 @@ fn raw_completion_burst_chain_adopts_its_end_of_generation_entry() {
 
     let second = run_mellum_chat(&mut sched, &next, None, 4);
     assert_eq!(second.cached_tokens, matched);
+}
+
+/// On a family that captures the prompt end (Qwen3.8-Flash-Next, #4228), a
+/// burst without a history boundary stores what a classic finish stores
+/// (`insert_prompt_end_snapshot`, #3040): the prompt-end state, keyed by the
+/// prompt alone, and no end-of-generation entry. The #1144 warm-up for the
+/// next turn then restores the prompt end, as on a classic server, instead of
+/// the verify-written reply rows.
+#[test]
+fn prompt_end_capture_burst_stores_the_prompt_end_and_no_end_of_generation_entry() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _tail = crate::server::prompt_cache::decoded_tail::override_decoded_tail_for_test(false);
+    let _opt_in = super::burst_prefill_capture::opt_into_prompt_end_capture_for_test();
+    let dir = mellum_checkpoint();
+    let store = test_store();
+    let mut sched = mellum_burst_scheduler(store.clone(), dir.path());
+
+    let first_prompt = prompt(16);
+    let first = run_mellum_chat(&mut sched, &first_prompt, None, 8);
+    assert!(
+        first.speculative.is_some(),
+        "the request runs as an MTP burst"
+    );
+    assert!(
+        sched.prompt_cache_prompt_end_stored.is_empty(),
+        "the finish consumed the prompt-end bookkeeping"
+    );
+
+    let mut next = first_prompt.clone();
+    next.extend_from_slice(&first.generated_token_ids);
+    next.extend([4, 3]);
+    assert_eq!(
+        peek_origin(&sched, &store, &next),
+        Some((SnapshotOrigin::Completion, first_prompt.len())),
+        "the longest stored prefix is the prompt end, not prompt + reply"
+    );
+    assert_eq!(
+        sched
+            .batch_observability
+            .snapshot()
+            .prompt_cache_reject_state_offset_mismatch,
+        0
+    );
 }
 
 /// The #1144 warm-up for the next turn restores the burst turn's boundary

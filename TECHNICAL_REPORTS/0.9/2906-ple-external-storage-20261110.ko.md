@@ -1,6 +1,6 @@
 # 기술 보고서: PR #2906 - feat(models): read the qwen4_exp n-gram table from disk (ple_storage)
 
-**날짜**: 2026-11-10
+**작성일**: 2026-11-10
 **상태**: 리뷰 중 (열린 PR, #2881 종료 예정)
 **언어**: Rust
 **위험도**: 중간

@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-02
 **Author**: mlxcel maintainers
-**Reviewer**: implementation and unit-test cycle
 **Status**: Completed (unit-verified; the real-binary preflight acceptance run is handed to the merge orchestrator, see section 4.2)
 **Languages**: Rust, Markdown
 **Risk Level**: Medium (the shared parser also governs `MLXCEL_WIRED_LIMIT` and `MLXCEL_CACHE_LIMIT`, so it sits on the allocator-cap path of every run, not only on the estimate path the defect was reported against)

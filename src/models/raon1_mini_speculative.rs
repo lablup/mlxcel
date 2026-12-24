@@ -39,6 +39,8 @@
 //!
 //! [`RaonDeltaAttention::forward_recording`]: super::super::raon_rda::RaonDeltaAttention::forward_recording
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::super::raon_rda::RdaStep;
 use super::{Mixer, Raon1MiniLayerCache, Raon1MiniModel, StepMasks};
 use crate::models::speculative_exactness::{
@@ -167,6 +169,10 @@ impl Raon1MiniModel {
             "{tag} speculative forward needs at least one row"
         );
         let l = shape[1];
+        #[cfg(test)]
+        if !verify {
+            crate::models::prefill_test_support::record_prefill_forward(l as usize);
+        }
         // Newest rows a prefill captures (the drafter window), when fewer
         // than the prompt.
         let tail = caches
@@ -243,6 +249,12 @@ impl Raon1MiniModel {
     /// concatenated; a capture window ([`Self::limit_prefill_capture`])
     /// still keeps only the newest rows of the whole prompt.
     ///
+    /// `cancel` is read before each piece, the first included: once it is set
+    /// no further piece runs, and the result is `None`, with `caches` holding
+    /// only part of the prompt. Their capture window is the caller's again
+    /// either way. `boundary` alone makes the pieces: this model opts out of
+    /// chunked prefill, so a prompt without a snapshot split runs to its end.
+    ///
     /// Used by: the server DFlash burst (`DFlashTargetModel::prefill_burst`).
     pub fn prefill_speculative_planned(
         &self,
@@ -251,20 +263,28 @@ impl Raon1MiniModel {
         capture_layer_ids: &[usize],
         chunk: impl Into<mlxcel_core::prefill_plan::PrefillChunk>,
         boundary: mlxcel_core::prefill_plan::PrefillSplits,
-    ) -> Raon1MiniVerifyOutput {
+        cancel: &AtomicBool,
+    ) -> Option<Raon1MiniVerifyOutput> {
         use mlxcel_core::prefill_plan::{PrefillCaps, PrefillPlan};
         let length = mlxcel_core::array_shape(input_ids)[1].max(0) as usize;
         let caps = PrefillCaps::for_model(self, false);
         let ranges = PrefillPlan::with_prefix(length, 0, boundary, chunk, caps).ranges();
         if ranges.len() <= 1 {
-            return self.forward_speculative(input_ids, caches, capture_layer_ids, false, true);
+            return (!cancel.load(Ordering::Relaxed)).then(|| {
+                self.forward_speculative(input_ids, caches, capture_layer_ids, false, true)
+            });
         }
         let window = caches.first().and_then(|c| c.capture_tail);
         let first_captured = window.map_or(0, |rows| length.saturating_sub(rows));
         let mut parts: Vec<Vec<UniquePtr<MlxArray>>> =
             capture_layer_ids.iter().map(|_| Vec::new()).collect();
         let mut logits = None;
+        let mut cancelled = false;
         for range in &ranges {
+            cancelled = cancel.load(Ordering::Relaxed);
+            if cancelled {
+                break;
+            }
             let piece =
                 mlxcel_core::utils::slice_axis(input_ids, 1, range.start as i32, range.end as i32);
             // Rows of this piece inside the capture window.
@@ -285,6 +305,9 @@ impl Raon1MiniModel {
         for cache in caches.iter_mut() {
             cache.capture_tail = window;
         }
+        if cancelled {
+            return None;
+        }
         let hidden_states = parts
             .iter()
             .map(|pieces| {
@@ -292,10 +315,10 @@ impl Raon1MiniModel {
                 mlxcel_core::concatenate_many(&refs, 1)
             })
             .collect();
-        Raon1MiniVerifyOutput {
+        Some(Raon1MiniVerifyOutput {
             logits: logits.expect("a multi-piece plan has pieces"),
             hidden_states,
-        }
+        })
     }
 
     /// Rewind every layer to the accepted prefix: the verify block appended

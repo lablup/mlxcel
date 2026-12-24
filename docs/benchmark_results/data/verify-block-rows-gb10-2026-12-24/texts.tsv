@@ -1,0 +1,12 @@
+route	prompt	switch	binary	equal	first_diff_char	plain_chars	drafted_chars	plain_sha256_16	drafted_sha256_16
+cli	Say hello.	1	before	no	34	124	204	b85af4e41cd2f6a0	7a95ed737fddaba2
+cli	Say hello.	1	after	yes		124	124	b85af4e41cd2f6a0	b85af4e41cd2f6a0
+cli	Say hello.	0	before	no	34	124	204	b85af4e41cd2f6a0	7a95ed737fddaba2
+cli	Say hello.	0	after	no	34	124	204	b85af4e41cd2f6a0	7a95ed737fddaba2
+cli	Write a short story about a cat.	1	before	no	60	278	275	ed988e45ec335a71	0617c1382c1d51a2
+cli	Write a short story about a cat.	1	after	yes		278	278	ed988e45ec335a71	ed988e45ec335a71
+cli	Write a short story about a cat.	0	before	no	60	278	275	ed988e45ec335a71	0617c1382c1d51a2
+cli	Write a short story about a cat.	0	after	no	60	278	275	ed988e45ec335a71	0617c1382c1d51a2
+server	Say hello.	1	after	yes		112	112	e85dd6f753111ccf	e85dd6f753111ccf
+server	Write a short story about a cat.	1	after	yes		583	583	58c7bc8923d6f17c	58c7bc8923d6f17c
+server	Explain why the sky is blue.	1	after	yes		835	835	f1fd0e6a3e0a95be	f1fd0e6a3e0a95be

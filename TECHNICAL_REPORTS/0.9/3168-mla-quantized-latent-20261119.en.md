@@ -2,6 +2,7 @@
 
 **Date**: 2026-11-19
 **Status**: Completed
+**Languages**: Rust, Python
 **Risk Level**: Medium (new cache layout behind an opt-in flag; the fp16 default path is unchanged)
 
 ## Executive Summary

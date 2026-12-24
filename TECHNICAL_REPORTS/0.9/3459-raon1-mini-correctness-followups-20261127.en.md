@@ -1,9 +1,8 @@
-# PR #3459: Raon-1 mini correctness and validation follow-ups (issue #3457)
+# Technical Report: PR #3459 - Raon-1 mini correctness and validation follow-ups (issue #3457)
 
 **Date**: 2026-11-27
-
 **Status**: PR open (closes #3457). Validated on an M3 Ultra; the CUDA and ROCm run for item 7 is outstanding. 35 files, +1300 / -67.
-
+**Languages**: Rust, Python
 **Risk Level**: Medium (load-time checks now run for every quantized family; the server's default presence penalty changes for checkpoints that set one)
 
 ## Executive Summary

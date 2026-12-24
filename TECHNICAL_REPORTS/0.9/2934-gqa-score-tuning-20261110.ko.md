@@ -1,7 +1,9 @@
-# PR #2934: ROCm GQA 디코드 score matmul 튜닝
+# 기술 보고서: PR #2934 - ROCm GQA 디코드 score matmul 튜닝
 
 **작성일**: 2026-11-10
 **상태**: 완료 (PR은 draft로 열려 있고 #2921을 닫음)
+**언어**: Rust, Shell, MLIR
+**위험도**: 낮음
 
 ## 요약
 

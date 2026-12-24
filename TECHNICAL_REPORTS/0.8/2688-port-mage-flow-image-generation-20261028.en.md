@@ -1,4 +1,4 @@
-# PR #2688: Port Mage-Flow image generation and editing
+# Technical Report: PR #2688 - Port Mage-Flow image generation and editing
 
 **Date**: 2026-10-28
 **Status**: Complete on CUDA (GB10); Metal marked Partial (not run), ROCm not run

@@ -28,10 +28,27 @@ Usage:
     # verify the dequant math mirrors the Rust loader (numpy only, no model):
     ... --selftest
 
-Output JSON: {"prompt_text", "prompt_ids": [int...], "ref_token_ids": [int...]}.
-With `--top2` it also carries "ref_top2_ids" (the runner-up token at each step)
-and "ref_top2_gaps" (top-1 minus top-2 logit), which `near_tie_check.py` and
-`xla_oracle_check` use to judge a reduced-precision divergence (issue #3343).
+The prompt is tokenized as serving does it, BOS included (`serving_prompt_ids`,
+issue #4248). `--prompt` is used as written. `--chat-prompt` replaces it with a
+user message rendered through the checkpoint's chat template, when it has one: an
+instruction-tuned model given a bare sentence may only repeat a word, and then
+matching it proves little.
+
+HF is a reference, not ground truth: transformers can be wrong, and two correct
+implementations can break a tie differently. The output JSON therefore carries
+the logits behind every step, not only the tokens:
+
+    oracle_kind       "hf" (`examples/xla_traj_dump.rs` writes "xla")
+    prompt_text, prompt_ids, ref_token_ids
+    ref_top2_ids      the runner-up token at each step
+    ref_top2_gaps     top-1 minus top-2 logit at each step (issue #3343)
+    ref_top5_ids      the five best tokens at each step, best first
+    ref_top5_logits   their logits
+    final_logit_softcap  the model's cap on those logits, or null
+    model_name, token_count  what the stream belongs to; `validate_arch.sh` checks
+                      them before it reuses a file
+
+`xla_oracle_check` and `near_tie_check.py` use them to judge a divergence.
 """
 
 from __future__ import annotations
@@ -40,6 +57,7 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import sys
 import tempfile
 
@@ -258,6 +276,24 @@ def _torch_depthwise(w: np.ndarray) -> np.ndarray:
     return w
 
 
+def _fuse_bank(
+    tensors: dict[str, np.ndarray],
+    names: tuple[str, str, str],
+    gate_up_to: str,
+    down_to: str,
+    axis: int,
+) -> None:
+    """Join every split ``(gate, up, down)`` MLP named by the ``names`` suffixes
+    into HF's fused gate-then-up tensor along ``axis`` and rename its down."""
+    gate, up, down = names
+    for name in [n for n in tensors if n.endswith(gate)]:
+        stem = name[: -len(gate)]
+        g = tensors.pop(name)
+        u = tensors.pop(stem + up)
+        tensors[stem + gate_up_to] = np.ascontiguousarray(np.concatenate([g, u], axis=axis))
+        tensors[stem + down_to] = tensors.pop(stem + down)
+
+
 def _remap_for_hf(model_type: str, tensors: dict[str, np.ndarray]) -> None:
     """Rewrite an mlx-lm LFM2 / LFM2-MoE / GraniteMoeHybrid tensor dict into
     the names and layouts the transformers modules load (issue #4200).
@@ -270,22 +306,17 @@ def _remap_for_hf(model_type: str, tensors: dict[str, np.ndarray]) -> None:
     stacked bank to ``block_sparse_moe.input_linear`` / ``output_linear``.
     """
 
-    def fuse(gate: str, up: str, down: str, gate_up_to: str, down_to: str, axis: int) -> None:
-        for name in [n for n in tensors if n.endswith(gate)]:
-            stem = name[: -len(gate)]
-            g = tensors.pop(name)
-            u = tensors.pop(stem + up)
-            tensors[stem + gate_up_to] = np.ascontiguousarray(np.concatenate([g, u], axis=axis))
-            tensors[stem + down_to] = tensors.pop(stem + down)
-
     conv = ".mamba.conv1d.weight" if model_type == "granitemoehybrid" else ".conv.conv.weight"
     for name in [n for n in tensors if n.endswith(conv)]:
         tensors[name] = _torch_depthwise(tensors[name])
     if model_type == "lfm2_moe":
-        fuse(
-            ".feed_forward.switch_mlp.gate_proj.weight",
-            ".feed_forward.switch_mlp.up_proj.weight",
-            ".feed_forward.switch_mlp.down_proj.weight",
+        _fuse_bank(
+            tensors,
+            (
+                ".feed_forward.switch_mlp.gate_proj.weight",
+                ".feed_forward.switch_mlp.up_proj.weight",
+                ".feed_forward.switch_mlp.down_proj.weight",
+            ),
             ".feed_forward.experts.gate_up_proj",
             ".feed_forward.experts.down_proj",
             axis=1,
@@ -295,18 +326,20 @@ def _remap_for_hf(model_type: str, tensors: dict[str, np.ndarray]) -> None:
             for name in [n for n in tensors if n.endswith(suffix)]:
                 tensors[name[: -len(suffix)] + f".feed_forward.{hf}.weight"] = tensors.pop(name)
     elif model_type == "granitemoehybrid":
-        fuse(
-            ".mlp.gate_proj.weight",
-            ".mlp.up_proj.weight",
-            ".mlp.down_proj.weight",
+        _fuse_bank(
+            tensors,
+            (".mlp.gate_proj.weight", ".mlp.up_proj.weight", ".mlp.down_proj.weight"),
             ".shared_mlp.input_linear.weight",
             ".shared_mlp.output_linear.weight",
             axis=0,
         )
-        fuse(
-            ".block_sparse_moe.switch_mlp.gate_proj.weight",
-            ".block_sparse_moe.switch_mlp.up_proj.weight",
-            ".block_sparse_moe.switch_mlp.down_proj.weight",
+        _fuse_bank(
+            tensors,
+            (
+                ".block_sparse_moe.switch_mlp.gate_proj.weight",
+                ".block_sparse_moe.switch_mlp.up_proj.weight",
+                ".block_sparse_moe.switch_mlp.down_proj.weight",
+            ),
             ".block_sparse_moe.input_linear.weight",
             ".block_sparse_moe.output_linear.weight",
             axis=1,
@@ -394,6 +427,64 @@ def _llama4_text_config(cfg: dict) -> dict:
     return text
 
 
+# The multimodal Gemma 4 wrappers: E2B / E4B / 26B-A4B / 31B and the unified 12B.
+_GEMMA4_TYPES = ("gemma4", "gemma4_unified")
+
+# Module names of the vision and audio parts, which a text oracle never runs.
+_TOWER_PARTS = frozenset(
+    (
+        "visual",
+        "vision_tower",
+        "vision_model",
+        "vision_embedder",
+        "embed_vision",
+        "audio_tower",
+        "embed_audio",
+        "multi_modal_projector",
+    )
+)
+
+
+def _is_tower_tensor(name: str) -> bool:
+    return not _TOWER_PARTS.isdisjoint(name.split("."))
+
+
+def _gemma4_tensor_name(name: str) -> str | None:
+    """The HF name of an MLX Gemma 4 checkpoint tensor, or ``None`` for the
+    vision and audio parts, whose layouts differ (issue #4248).
+
+    MLX stores the decoder under ``language_model.model.``; HF's
+    ``Gemma4(Unified)ForConditionalGeneration`` under ``model.language_model.``.
+    """
+    if _is_tower_tensor(name):
+        return None
+    for mlx, hf in (
+        ("language_model.model.", "model.language_model."),
+        ("language_model.lm_head.", "lm_head."),
+    ):
+        if name.startswith(mlx):
+            return hf + name[len(mlx) :]
+    return name
+
+
+def _fuse_gemma4_experts(tensors: dict[str, np.ndarray]) -> None:
+    """Re-fuse a Gemma 4 26B-A4B expert bank (issue #4248): MLX's
+    ``experts.switch_glu`` gate / up ``[E, I, H]`` into HF's
+    ``experts.gate_up_proj`` ``[E, 2I, H]``. ``down_proj`` is ``[E, H, I]`` on
+    both sides."""
+    _fuse_bank(
+        tensors,
+        (
+            ".experts.switch_glu.gate_proj.weight",
+            ".experts.switch_glu.up_proj.weight",
+            ".experts.switch_glu.down_proj.weight",
+        ),
+        ".experts.gate_up_proj",
+        ".experts.down_proj",
+        axis=1,
+    )
+
+
 def dequant_checkpoint(model_dir: str, out_dir: str, quant: dict) -> None:
     """Write an HF-loadable f32 checkpoint (dequantized weights, no quantization
     block) into ``out_dir``."""
@@ -407,6 +498,7 @@ def dequant_checkpoint(model_dir: str, out_dir: str, quant: dict) -> None:
     remapped = model_type in _REMAPPED_FAMILIES
     gpt_oss = model_type == "gpt_oss"
     llama4 = model_type in _LLAMA4_TYPES
+    gemma4 = model_type in _GEMMA4_TYPES
     tensors: dict[str, np.ndarray] = {}
     for path, names in _shard_files(model_dir):
         nameset = set(names)
@@ -422,8 +514,10 @@ def dequant_checkpoint(model_dir: str, out_dir: str, quant: dict) -> None:
                 out_name = name
                 if llama4:
                     out_name = _llama4_tensor_name(name)
-                    if out_name is None:
-                        continue  # the vision tower is not part of the oracle
+                elif gemma4:
+                    out_name = _gemma4_tensor_name(name)
+                if out_name is None:
+                    continue  # the vision and audio towers are not part of the oracle
                 base = name[: -len(".weight")] if name.endswith(".weight") else None
                 if base is not None and f"{base}.scales" in nameset:
                     packed = fnp.get_tensor(name).astype(np.uint32)
@@ -473,7 +567,7 @@ def dequant_checkpoint(model_dir: str, out_dir: str, quant: dict) -> None:
                     w = w.reshape(*lead, -1)
                     # gpt-oss and the remapped families keep their stacked
                     # bank; it is re-fused below.
-                    keep = remapped or gpt_oss or llama4
+                    keep = remapped or gpt_oss or llama4 or gemma4
                     stem = _stacked_expert_stem(name) if w.ndim == 3 and not keep else None
                     if stem is not None:
                         # The HF reference reads one tensor per expert.
@@ -489,6 +583,8 @@ def dequant_checkpoint(model_dir: str, out_dir: str, quant: dict) -> None:
         _fuse_gpt_oss_experts(tensors)
     if llama4:
         _fuse_llama4_experts(tensors)
+    if gemma4:
+        _fuse_gemma4_experts(tensors)
     save_file(tensors, os.path.join(out_dir, "model.safetensors"))
 
     with open(os.path.join(model_dir, "config.json")) as f:
@@ -542,45 +638,177 @@ def _causal_lm_class(model_dir: str):
     return AutoModelForCausalLM
 
 
-def hf_greedy_oracle(model_dir: str, prompt: str, n_new: int) -> dict:
+def _read_json(path: str) -> dict:
+    try:
+        with open(path) as f:
+            loaded = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _install_missing_bos(tok, config: dict) -> None:
+    """Prepend the BOS a Gemma-class ``tokenizer.json`` export dropped, under
+    the conditions of ``ensure_bos_post_processor`` in ``src/tokenizer/mod.rs``."""
+    from tokenizers.processors import TemplateProcessing
+
+    add_bos = config.get("add_bos_token")
+    gemma = config.get("tokenizer_class") in ("GemmaTokenizer", "GemmaTokenizerFast")
+    if add_bos is False or not (add_bos is True or gemma):
+        return
+    bos = config.get("bos_token")
+    if isinstance(bos, dict):
+        bos = bos.get("content")
+    bos_id = tok.token_to_id(bos) if isinstance(bos, str) and bos else None
+    if bos_id is None or tok.encode("bos probe").ids[:1] == [bos_id]:
+        return
+    tok.post_processor = TemplateProcessing(
+        single=f"{bos} $A", pair=f"{bos} $A {bos}:1 $B:1", special_tokens=[(bos, bos_id)]
+    )
+
+
+def serving_prompt_ids(model_dir: str, prompt: str) -> list[int]:
+    """The ids ``mlxcel generate`` gives a raw ``prompt`` (issue #4248), the rule
+    of ``MlxcelTokenizer::encode_prompt`` in ``src/tokenizer/mod.rs``.
+
+    transformers applies its own BOS rules per tokenizer class, and for Gemma 4
+    it adds none, so this reads ``tokenizer.json`` with the same library the
+    Rust side uses. A checkpoint without that file keeps the AutoTokenizer ids.
+    """
+    path = os.path.join(model_dir, "tokenizer.json")
+    if not os.path.exists(path):
+        from transformers import AutoTokenizer
+
+        return list(AutoTokenizer.from_pretrained(model_dir)(prompt).input_ids)
+    from tokenizers import Tokenizer
+
+    tok = Tokenizer.from_file(path)
+    tok.no_padding()
+    tok.no_truncation()
+    _install_missing_bos(tok, _read_json(os.path.join(model_dir, "tokenizer_config.json")))
+    # The BOS is the id every encode starts with, an empty one included.
+    empty, probe = tok.encode("").ids[:1], tok.encode("a").ids[:1]
+    bos = tok.id_to_token(empty[0]) if empty and empty == probe else None
+    carries_bos = prompt.startswith(("<bos>", "<s>")) or bool(bos and prompt.startswith(bos))
+    return tok.encode(prompt, add_special_tokens=not carries_bos).ids
+
+
+def chat_prompt_text(tok, message: str) -> str | None:
+    """``message`` as one user turn of the checkpoint's chat template, ready for
+    the reply, or ``None`` when ``tok`` has no template."""
+    if not getattr(tok, "chat_template", None):
+        return None
+    turn = [{"role": "user", "content": message}]
+    return tok.apply_chat_template(turn, tokenize=False, add_generation_prompt=True)
+
+
+def top_logits(logits, count: int = 5) -> tuple[list[int], list[float]]:
+    """The ``count`` best ``(ids, logits)`` of one torch logits row, best first.
+    The argmax leads: topk orders an exact tie arbitrarily, and with more tied
+    logits than ``count`` it can leave the argmax out."""
+    import torch
+
+    argmax = int(torch.argmax(logits).item())
+    best = torch.topk(logits, min(count, logits.shape[0]))
+    rest = [(int(i), float(v)) for i, v in zip(*map(torch.Tensor.tolist, reversed(best)))]
+    pairs = [(argmax, float(logits[argmax]))] + [pair for pair in rest if pair[0] != argmax]
+    ids, values = zip(*pairs[: len(rest)])
+    return list(ids), list(values)
+
+
+def final_logit_softcap(config) -> float | None:
+    """The ``cap * tanh(x / cap)`` an HF text config puts on its final logits
+    (Gemma 2 and later, RecurrentGemma)."""
+    text = config.get_text_config()
+    cap = getattr(text, "final_logit_softcapping", None) or getattr(text, "logits_soft_cap", None)
+    return float(cap) if cap else None
+
+
+def check_loaded(info: dict) -> None:
+    """Refuse a reference model with text weights the checkpoint did not supply.
+
+    ``from_pretrained`` only warns and leaves such a weight at its random
+    initial value, so the reference would be noise (issue #4248). The vision
+    and audio towers are dropped on purpose and never run.
+    """
+
+    def names(key: str) -> list[str]:
+        found = [e if isinstance(e, str) else str(e[0]) for e in info.get(key) or []]
+        return sorted(n for n in found if not _is_tower_tensor(n))
+
+    problems = {key: names(key) for key in ("missing_keys", "mismatched_keys")}
+    if not any(problems.values()):
+        return
+    shown = "; ".join(f"{len(v)} {k} (first {v[:4]})" for k, v in problems.items() if v)
+    raise RuntimeError(
+        f"the HF module did not load the whole text model: {shown}; "
+        f"unexpected_keys (first {names('unexpected_keys')[:4]})"
+    )
+
+
+def hf_greedy_oracle(
+    model_dir: str, prompt: str, n_new: int, chat_prompt: str | None = None
+) -> dict:
     """Run HF fp32 greedy (pure argmax, no EOS stop) for ``n_new`` steps.
 
-    Besides the argmax trajectory, the result records the runner-up token and
-    the top-1 minus top-2 logit gap at every step (``top2_ids``, ``top2_gaps``).
+    Besides the argmax trajectory, the result records the five best tokens with
+    their logits at every step, and from them the runner-up token and the top-1
+    minus top-2 logit gap. ``chat_prompt`` replaces ``prompt`` for a checkpoint
+    with a chat template.
     """
     import torch
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(model_dir)
-    model = _causal_lm_class(model_dir).from_pretrained(
-        model_dir, torch_dtype=torch.float32
+    if chat_prompt is not None:
+        prompt = chat_prompt_text(tok, chat_prompt) or prompt
+    prompt_ids = serving_prompt_ids(model_dir, prompt)
+    print(f"[oracle] prompt ({len(prompt_ids)} tokens): {prompt!r}", flush=True)
+    model, info = _causal_lm_class(model_dir).from_pretrained(
+        model_dir, torch_dtype=torch.float32, output_loading_info=True
     )
+    check_loaded(info)
     model.eval()
 
-    prompt_ids = tok(prompt, return_tensors="pt").input_ids  # [1, L]
-    ids = prompt_ids.clone()
+    ids = torch.tensor([prompt_ids])
     ref: list[int] = []
-    top2_ids: list[int] = []
-    top2_gaps: list[float] = []
+    top5_ids: list[list[int]] = []
+    top5_logits: list[list[float]] = []
     with torch.no_grad():
         for _ in range(n_new):
-            logits = model(ids).logits[:, -1, :]  # [1, V]
-            nxt = int(torch.argmax(logits, dim=-1).item())
+            logits = model(ids).logits[0, -1, :]  # [V]
+            best_ids, best_logits = top_logits(logits)
+            nxt = best_ids[0]
             ref.append(nxt)
-            best = torch.topk(logits[0], 2)
-            # topk breaks an exact tie arbitrarily; the runner-up is whichever
-            # of the two is not the argmax.
-            runner = [int(i) for i in best.indices.tolist() if int(i) != nxt]
-            top2_ids.append(runner[0] if runner else nxt)
-            top2_gaps.append(float(best.values[0] - best.values[1]))
+            top5_ids.append(best_ids)
+            top5_logits.append(best_logits)
             ids = torch.cat([ids, torch.tensor([[nxt]])], dim=1)
     return {
         "prompt_text": prompt,
-        "prompt_ids": prompt_ids[0].tolist(),
+        "prompt_ids": prompt_ids,
         "ref_token_ids": ref,
-        "top2_ids": top2_ids,
-        "top2_gaps": top2_gaps,
+        "top5_ids": top5_ids,
+        "top5_logits": top5_logits,
+        "final_logit_softcap": final_logit_softcap(model.config),
         "decoded": tok.decode(ref),
+    }
+
+
+def oracle_payload(result: dict, model_dir: str) -> dict:
+    """The oracle JSON for one ``hf_greedy_oracle`` result on ``model_dir``."""
+    ids, logits = result["top5_ids"], result["top5_logits"]
+    return {
+        "oracle_kind": "hf",
+        "prompt_text": result["prompt_text"],
+        "prompt_ids": result["prompt_ids"],
+        "ref_token_ids": result["ref_token_ids"],
+        "ref_top2_ids": [step[1] for step in ids],
+        "ref_top2_gaps": [step[0] - step[1] for step in logits],
+        "ref_top5_ids": ids,
+        "ref_top5_logits": logits,
+        "final_logit_softcap": result["final_logit_softcap"],
+        "model_name": os.path.basename(os.path.realpath(model_dir)),
+        "token_count": len(result["ref_token_ids"]),
     }
 
 
@@ -589,6 +817,11 @@ def main() -> int:
     ap.add_argument("--model", help="checkpoint directory")
     ap.add_argument("--out", help="output oracle JSON path")
     ap.add_argument("--prompt", default="The capital of France is")
+    ap.add_argument(
+        "--chat-prompt",
+        default=None,
+        help="user message that replaces --prompt when the checkpoint has a chat template",
+    )
     ap.add_argument("--max-new", type=int, default=40)
     ap.add_argument(
         "--dequant-dir",
@@ -604,8 +837,7 @@ def main() -> int:
     ap.add_argument(
         "--top2",
         action="store_true",
-        help="also write ref_top2_ids and ref_top2_gaps (top-1 minus top-2 logit "
-        "per step) for the near-tie rule",
+        help="accepted for older command lines; the margins are always written",
     )
     ap.add_argument(
         "--selftest",
@@ -622,46 +854,45 @@ def main() -> int:
     if not args.model or not args.out:
         ap.error("--model and --out are required (unless --selftest)")
 
+    if args.dequant_dir and os.path.realpath(args.dequant_dir) == os.path.realpath(args.model):
+        ap.error("--dequant-dir must not be the model directory: it would be overwritten")
+
+    # A plain SIGTERM would skip the cleanup of the temporary checkpoint.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
+
     quant = read_quantization(args.model)
     source = args.model
     tmp_dir = None
-    if quant is not None:
-        target = args.dequant_dir or tempfile.mkdtemp(prefix="mlxcel-dequant-")
-        tmp_dir = None if (args.dequant_dir or args.keep_dequant) else target
+    try:
+        if quant is not None:
+            source = args.dequant_dir or tempfile.mkdtemp(prefix="mlxcel-dequant-")
+            tmp_dir = None if (args.dequant_dir or args.keep_dequant) else source
+            print(
+                f"[oracle] {args.model} is MLX-quantized (mode={quant.get('mode', 'affine')}, "
+                f"bits={quant['bits']}, group_size={quant['group_size']}, per-tensor specs "
+                f"from the headers); dequantizing to f32 -> {source}",
+                flush=True,
+            )
+            dequant_checkpoint(args.model, source, quant)
         print(
-            f"[oracle] {args.model} is MLX-quantized (mode={quant.get('mode', 'affine')}, "
-            f"bits={quant['bits']}, group_size={quant['group_size']}, per-tensor specs "
-            f"from the headers); dequantizing to f32 -> {target}",
+            f"[oracle] HF fp32 greedy from {source}: max_new={args.max_new}",
             flush=True,
         )
-        dequant_checkpoint(args.model, target, quant)
-        source = target
+        result = hf_greedy_oracle(source, args.prompt, args.max_new, args.chat_prompt)
+    finally:
+        # Also on a failed load: the f32 copy of a large model is tens of GB.
+        if tmp_dir is not None:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    print(
-        f"[oracle] HF fp32 greedy from {source}: prompt={args.prompt!r} "
-        f"max_new={args.max_new}",
-        flush=True,
-    )
-    result = hf_greedy_oracle(source, args.prompt, args.max_new)
-    payload = {
-        "prompt_text": result["prompt_text"],
-        "prompt_ids": result["prompt_ids"],
-        "ref_token_ids": result["ref_token_ids"],
-    }
-    if args.top2:
-        payload["ref_top2_ids"] = result["top2_ids"]
-        payload["ref_top2_gaps"] = result["top2_gaps"]
     with open(args.out, "w") as f:
-        json.dump(payload, f)
+        json.dump(oracle_payload(result, args.model), f)
+    ref = result["ref_token_ids"]
     print(
         f"[oracle] wrote {args.out}: {len(result['prompt_ids'])} prompt tokens, "
-        f"{len(result['ref_token_ids'])} reference tokens",
+        f"{len(ref)} reference tokens",
         flush=True,
     )
     print(f"[oracle] continuation: {result['decoded']!r}", flush=True)
-
-    if tmp_dir is not None:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
     return 0
 
 

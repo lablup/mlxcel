@@ -27,40 +27,65 @@ probability is `sum_x p(x) q(x)`.
 Sampler-match where the sampler happens to be `argmax`. Lossless by the same
 argument; it is exactly greedy target decoding.
 
-### Argmax-against-argmax (MTP, DFlash, DSpark and the Muse Glimmer assistant)
+The Muse Glimmer assistant drafter (#1343) runs under sampler-match on the DFlash
+round loop, at B = 1 and in windows of concurrent requests (#4306), as the
+DFlash2 drafters do (#3436). It proposes the argmax of each masked slot whatever
+the request's sampler is, so its draft is a function of the context alone. Each
+verify row is then sampled with the request's sampler, from the logits, history
+and position plain decode would have there, and the draft is accepted while it
+equals that draw. Temperature, truncation filters, penalties, `logit_bias` and
+`seed` therefore hold on every token, and loading the drafter changes speed only.
+Its acceptance probability is `p(d)` for the drafted token `d`. A greedy request
+whose only edit is a token bias takes the block argmax instead, which is the same
+token: every Glimmer request carries a bias that suppresses its placeholder ids.
+Mirostat and adaptive-p carry state from token to token and decline to classic
+decode.
+
+At `temperature == 0` the Muse Glimmer assistant's stream is exactly greedy
+target decoding, subject to the block-versus-chain exactness probe below,
+including past the 2048-token sliding window of the target's rotating caches.
+
+Its verify width is adaptive, so the probe runs more than once: the round loop
+starts at the drafter's declared depth of four rows and each round picks among
+that width, the requested ceiling and a classic decode step (no draft) by
+measured tokens per millisecond (issue #4260), and the gate clears both widths
+before the burst engages. A window of concurrent requests picks the same way
+among the widths from 4 down to 2 that passed the gate at its current number of
+rows, and among the B = 1 widths once one row is left. Probing the ceiling alone would admit the other widths unmeasured, which
+is not a formality: the forward width selects which quantized-matmul kernel MLX
+dispatches, and `docs/benchmarks.md` records the same comparison reading
+20.6 percent disagreement at width 8 and 0.0 percent at width 32.
+
+### Argmax-against-argmax (MTP, DFlash and DSpark)
 
 Accept iff the drafted token equals `argmax(target_logits)`, regardless of
 temperature; emit the argmax on mismatch. **Not lossless** at `temperature > 0`:
 the served stream is the target's greedy stream, not a sample from `p`. Its
 acceptance probability is `q(argmax p)`.
 
+A path on this rule also ignores penalties and DRY after the first token, at any
+temperature.
+
 The MTP verify loop excepts its seeded, unfiltered requests (#4167, #4154): a
 request that carries a `seed` and samples with no truncation filter draws the
 target token at every verify position with the keyed Gumbel noise plain decode
-uses at that absolute position (`mlxcel_core::sampling_keyed`), so the emitted
-stream is exactly plain keyed decode and is lossless at `temperature > 0` for
-any verify width. **An unseeded request, or a seeded request with a filter,
-still takes the per-position argmax at every verify position**: the prefill
-bonus is sampled as usual and the continuation after that token is the
-target's greedy stream, whatever the temperature. `docs/CONTINUOUS_BATCHING.md`
+uses at that absolute position (`mlxcel_core::sampling_keyed`), so given the
+same logits the emitted stream is plain keyed decode's, for any verify width. A
+verify forward's logits can differ from single-token decode's, and a penalty
+still reaches only the first token, so on a real model the two can part.
+**An unseeded request, or a seeded request with a filter, still takes the
+per-position argmax at every verify position**: the prefill bonus is sampled as
+usual and the continuation after that token is the target's greedy stream,
+whatever the temperature.
+[Seeded sampling](CONTINUOUS_BATCHING.md#seeded-sampling-does-not-depend-on-the-batch)
 carries the full scope of the keyed draw.
 
-The Muse Glimmer assistant drafter (#1343) runs on the same DFlash round loop
-under this rule, with no dispatch difference from the Qwen 3.5 DFlash drafter:
-its proposals are sampled per masked slot under the request's sampler and
-accepted against the target's argmax. At `temperature == 0` it is exactly
-greedy target decoding, subject to the block-versus-chain exactness probe
-below, including past the 2048-token sliding window of the target's rotating
-caches.
-
-Its verify width is the one adaptive width in the DFlash loop, so the probe
-runs more than once: the round loop warms up at the drafter's declared depth
-of four rows and widens to the requested ceiling only when a measurement
-window pays for it, and the gate clears both widths before the burst engages.
-Probing the ceiling alone would admit the warm-up width unmeasured, which is
-not a formality: the forward width selects which quantized-matmul kernel MLX
-dispatches, and `docs/benchmarks.md` records the same comparison reading
-20.6 percent disagreement at width 8 and 0.0 percent at width 32.
+On the MTP paths a `seed` with a truncation filter (`top_k`, `top_p`, `min_p`; the
+server's defaults count) fixes the first token, the only one such a request
+samples, so its text repeats, on the server and in `mlxcel generate --draft-model`
+(#4377). Given the same prefill logits the first token is classic decode's (the
+exactness gate can move a server with a drafter to another quantized kernel, see
+`MLXCEL_QMV_WIDE`); the rest are the target's argmax.
 
 The LFM2 DSpark drafter runs on the DFlash round loop and therefore this rule,
 with one difference in dispatch: it is greedy-only. The drafter's Markov head
@@ -100,21 +125,21 @@ acceptance-optimal rule: see the next section.
 |------|--------------------|-------------------|
 | `PromptLookupDrafter` on the engine's token-only loop (`mlxcel generate --prompt-lookup`) | greedy argmax (lossless) | **sampler-match** (lossless, and acceptance-optimal here) |
 | `PromptLookupDrafter` in the server scheduler (`--draft-kind prompt-lookup`, the same `Engine::verify_round`) | greedy argmax (lossless) | **sampler-match** (lossless, and acceptance-optimal here) |
-| `FullModelDrafter` on the engine's token-only loop (`mlxcel generate --draft-model <ordinary model>`, `mlxcel-server --draft-model <ordinary model>`, #2757) | greedy argmax, no probe gate, not byte-identical to plain decode (the same class and the same streams as prompt lookup: see [Offline routing](#offline-routing); the MLA families have an opt-in exact block, see [Token-only verify blocks, per family](#token-only-verify-blocks-per-family)) | **sampler-match** (lossless): the drafter proposes its own argmax, the target's draw decides |
-| Gemma 4 MTP round loop | argmax (lossless here) | argmax-against-argmax (**biased**); a seeded, unfiltered request draws keyed (#4167, lossless) |
+| `FullModelDrafter` on the engine's token-only loop (`mlxcel generate --draft-model <ordinary model>`, `mlxcel-server --draft-model <ordinary model>`, #2757) | greedy argmax, no probe gate, not byte-identical to plain decode (the same class and the same streams as prompt lookup: see [Offline routing](#offline-routing); the MLA families, and 4-bit dense decoders on CUDA, have an opt-in exact block, see [Token-only verify blocks, per family](#token-only-verify-blocks-per-family)) | **sampler-match** (lossless): the drafter proposes its own argmax, the target's draw decides |
+| MTP round loop (Gemma 4 and the other MTP targets) | argmax (lossless here) | argmax-against-argmax (**biased**); a seeded, unfiltered request draws keyed at every position (#4167) |
 | DFlash round loop (Qwen 3.5 DFlash drafter) | argmax (lossless here) | argmax-against-argmax (**biased**) |
 | DFlash round loop (LFM2 DSpark drafter) | argmax (lossless here, probe-gated) | declines to classic decode |
 | DFlash round loop (Speculators or OpenBMB DSpark drafter on a dense Qwen3 or Llama target, #3261) | argmax (lossless here, probe-gated) | refused offline, declines to classic decode in the server |
 | DFlash round loop (Inkling 2 bundled DSpark drafter, #3374) | argmax (lossless here, probe-gated) | refused offline, declines to classic decode in the server |
-| DFlash round loop (Muse Glimmer assistant drafter) | argmax (lossless here, probe-gated) | argmax-against-argmax (**biased**) |
+| DFlash round loop (Muse Glimmer assistant drafter, #4306) | argmax (lossless here, probe-gated); sampled verify rows when the request sets penalties | **sampler-match** (lossless, probe-gated): the drafter proposes its own argmax, the target's draw decides |
 
 "Classic decode" on this page means plain non-speculative decoding. Outside the
-seeded, unfiltered keyed scope above, the MTP and DFlash verify paths select
-the target token with `argmax_per_position` / `argmax_logits_to_array`
-regardless of the sampler, and their drafters return token ids without the
-distribution they were drawn from (`Drafter::draft_block` returns `Vec<i32>`).
-Making those requests lossless requires widening both the drafter interface
-and `MtpTarget::verify_forward`'s output.
+seeded, unfiltered keyed scope above, the verify paths marked biased select the
+target token with `argmax_per_position` / `argmax_logits_to_array` regardless of
+the sampler, and their drafters return token ids without the distribution they
+were drawn from (`Drafter::draft_block` returns `Vec<i32>`). Making those
+requests lossless requires widening both the drafter interface and
+`MtpTarget::verify_forward`'s output.
 
 Prompt lookup proposes deterministically, so its `q` is one-hot on the drafted
 token `d`. The two acceptance probabilities then coincide at `p(d)`
@@ -171,7 +196,9 @@ Gemma 4 assistant loader; `glm4_moe_lite` points at `mlxcel split-mtp`.
 Greedy exactness is the token-only loop's, which does not reach the bar the MTP
 and DFlash paths reach through their block-versus-chain probe: at temperature 0
 the stream is the target's own argmax at every position, but it is not guaranteed
-byte-identical to plain decode, and nothing gates on the difference. On the
+byte-identical to plain decode, and nothing gates on the difference. On CUDA,
+`MLXCEL_SDPA_DETERMINISTIC=1` makes the block byte-identical on the 4-bit dense
+decoders surveyed in #4324 (see the table below). On the
 M1 Ultra record for #2757, 32 of 36 real-pair runs matched plain decode. The other
 four come from the target alone: `--prompt-lookup`, which has no draft model and
 no draft caches, emits the same divergent streams on the same prompts, and a
@@ -195,8 +222,11 @@ Issue #3418 traced where a token-only verify block parts from single-token decod
 | Kimi Linear, Kimi K3, LongCat (both variants) | Not reached: the token-only round refuses these models (model-owned recurrent or n-gram state that a cache trim cannot roll back), so no verify block forms | Out of scope (#3421). Kimi Linear's KDA layers never see a token-only block, so their block-versus-chain behavior is not measured |
 | Arcee, K2 Horizon (Llama-class, bf16) | Layer 0 output (layer 1 in one Arcee cell): gemv against gemm in the shared dense projections, the compiled MLP and the block SDPA | The same switch (#3421): `Llama3Model` and `ArceeModel` enter the scope, the projections take the row-invariant kernel, the fused rope and MLP launchers give way to the composed graph inside it, and a verify block attends one row at a time. Equal on the wide kernel in all 9 cells |
 | OLMoE (4-bit) | Layer 0 output, on both quantized kernels: the fused single-token MoE kernel against the block's `gather_qmm`, and the block SDPA | The same switch (#3421): a verify block routes and runs the experts one position at a time and attends one row at a time. Equal with `MLXCEL_QMV_WIDE=0` in all 9 cells |
+| 4-bit dense ERNIE 4.5, Qwen3, Qwen3-VL, Llama 3.2, SmolLM3, Phi-3.5, Gemma 2, MiniCPM3, Ministral 3, **on CUDA** | From 4 rows layer 0 attention: `sdpa_vector` takes fewer than 4 query rows. From 8 rows the layer 0 projections: `qmv` gives way to `qmm_sm80`. Gemma 2 and MiniCPM3 build their own causal mask and differ from 2 rows | `MLXCEL_SDPA_DETERMINISTIC=1` makes the block byte-identical (#4324): `Engine::verify` splits quantized projections into chunks of at most 7 rows and causal attention inside the window into single rows, in the shared layers. Equal at widths 2, 3, 4, 7, 8, 9 and 16. Off by default, where near-tie tokens can flip. Unquantized products and MoE layers are not covered. A Phi-3.5 block that crosses its LongRoPE threshold (position 4096) is equal too, at widths 8 and 16 (#4371) |
 
-With the switch on and the narrow kernel, `--prompt-lookup` text equalled plain decode on six of six checkpoint and prompt pairs on an M3 Ultra (gigachat3 8-bit, Kimi-VL, moonlight; a copy prompt and a 2.5K-token prompt each); with it off, two of the six diverged. On the bf16 checkpoint both settings matched plain decode on both prompts.
+The CUDA row comes from [verify-block-rows-gb10-2026-12-24.md](benchmark_results/verify-block-rows-gb10-2026-12-24.md). With the switch on, `ernie-4.5-0.3b-4bit` drafting for itself gives the plain greedy text on both prompts of #4324.
+
+With `MLXCEL_MLA_ROW_INVARIANT=1` and the narrow kernel, `--prompt-lookup` text equalled plain decode on six of six checkpoint and prompt pairs on an M3 Ultra (gigachat3 8-bit, Kimi-VL, moonlight; a copy prompt and a 2.5K-token prompt each); with it off, two of the six diverged. On the bf16 checkpoint both settings matched plain decode on both prompts.
 
 On the #3421 families (issue #3425) exact lookup stays faster than plain decode on a copy-heavy reply (OLMoE 1.15x, DeepSeek V2 1.46x, K2 Horizon 1.09x, Arcee 3.23x), though the switch takes 34% of OLMoE's lookup throughput there. On prose, where acceptance is under 0.1, prompt lookup is slower than plain decode on **DeepSeek V2** (`deepseek-v2-lite-chat-4bit-mlx`, 146.3 against 173.2 tok/s with the switch on) and **OLMoE** (`olmoe-1b-7b-0125-4bit`, 353.8 against 414.4), with the switch on or off; on Arcee and K2 Horizon it is within 3% of plain decode. Section 4 of the follow-up page has the table.
 
@@ -224,6 +254,47 @@ The discriminator is structural (a `dflash_config` block and/or
 the resolved `DrafterKind`. An ordinary full model auto-resolves to `dflash` too, so the resolved kind cannot tell
 the two apart. The same structural check runs inside `get_model_type`, so
 `mlxcel generate -m <dflash-dir>` is rejected as "not a standalone model" too.
+
+## Muse Glimmer: choosing the verify kernel (`MLXCEL_GLIMMER_ROW_INVARIANT`)
+
+On Metal a Glimmer target can verify a drafter's block in two ways, and the switch picks one. Both are exact greedy decodes; they differ in which quantized matmul kernel computes the logits, and two kernels that sum in a different order can pick a different token where two candidates are almost tied.
+
+| Value | Speculative forwards (verify, a burst's one-row steps, the gate's probes) | Classic decode | Greedy text with a drafter equals | Use it when |
+|---|---|---|---|---|
+| unset (default) | row-invariant product (`qmv_mma` tiles, up to 16 rows a weight read) | MLX's one-row `qmv` | classic decode of an `always` target | you serve with a drafter and want the fastest drafter |
+| `always` | row-invariant product | row-invariant product too | classic decode of this same server | drafter and drafter-less servers of one model must print the same text (A/B tests, golden outputs) |
+| `0` (`false`, `no`, `off`) | MLX `qmv` per verify row, `qmv_wide` off | MLX's one-row `qmv` | classic decode of a drafter-less server | you need speculative text equal to an unchanged drafter-less server, or for A/B measurement of #4185 |
+
+Cost and speed, measured on an M3 Ultra with Glimmer 1.0 (`muse-glimmer-30b-4bit`, `docs/benchmark_results/muse-glimmer-row-invariant-verify-m3ultra-2026-12-22.md`):
+
+- Default: one verify step of 4 rows costs 35.6 ms and 8 rows 42.5 ms, against 27.9 ms for a classic step. Since issue #4260 the server decodes equal-length prompts at 46.8, 72.9 and 107.9 tok/s at B = 1, 2 and 4 against 36.0, 42.2 and 46.5 classic, and chat prompts of different lengths at 50.2, 76.7 and 97.1 against 36.1, 42.3 and 47.3 (`docs/benchmark_results/muse-glimmer-drafter-backoff-m3ultra-2026-12-23.md`). A drafter-less server's text can differ from the drafter's after a few hundred characters.
+- `always`: classic decode loses 12 to 14% at B = 1 and 24% at B = 4. With the drafter, greedy equal-length prompts run about as fast as under the default (46.8 and 108.2 tok/s at B = 1 and 4), and sampled B = 1 dropped from 36.6 to 33.2 (record of 2026-12-23, measured before #4306 changed what a sampled request prints).
+- `0`: every extra verify row costs about 7 ms, so drafting rarely pays. The burst falls back to classic steps, which here cost the same as default classic decode: 35.9 tok/s at B = 1 and 79.6 at B = 4 on the equal-length prompts.
+
+Classic steps inside a burst (issue #4260). A burst whose drafter does not pay runs classic steps instead of drafted rounds. When that switch happens depends on measured times, so it must not change what the stream prints:
+
+- Greedy requests, and requests with a `seed`, run those steps on the same kernel as the verify rows. Their text is the one in the table above, wherever the burst switches. With the default value such a step costs 33.2 ms against 28.0 ms for a decode step without a drafter, so a greedy burst that stops drafting runs at the speed of an `always` server's classic decode, not of a drafter-less one (0.86x default classic when nearly every round is a classic step; no prompt in the record above came to that).
+- Requests with `temperature > 0` and no `seed` have no text to reproduce (every token is a fresh draw from the target, see [sampler-match](#sampler-match-the-default-at-temperature--0)), so a B = 1 burst takes MLX's one-row `qmv` there, at the cost of plain classic decode. `always` keeps them on the row-invariant product.
+- A seeded request at B = 1 takes the draws classic decode takes, so its text is the one in the table above, with or without a truncation filter. This holds for the server's burst (#4306) and for `mlxcel generate --draft-model` with a DFlash2 drafter (#4356), on Raon-1 mini as well as on Glimmer, and at any `--draft-block-size`. Before #4356 the offline command did not start the generator from the seed, so a filtered request printed a different text on each run; the filter can come from the checkpoint's `generation_config.json` without a flag.
+- Requests that share a window (up to `--parallel` rows, prompt lengths and `max_tokens` may differ) print the text of their own B = 1 burst. The exception is a seeded request with a truncation filter (`top_k`, `top_p`, `min_p`; the server's defaults count): classic batches share one key sequence for such rows, so there is no text to match. In a window each of its draws after the first is keyed by the seed and the token's position, so the text does not depend on the other rows or on when the window drafts, but it is not the B = 1 text. The rows share one weight product per step, which is exact at every row count and width the startup gate passed; the loop uses no other. In the Qwen 3.5 window of equal-length prompts such a request also takes the first token of its own B = 1 burst (#4356), and its later tokens are the target's argmax whatever the seed is.
+
+Notes:
+
+- Only Glimmer 1.0's affine weights take the row-invariant product. Glimmer 1.5's group-256 FP32-scale weights always run the `0` route, so on 1.5 the switch changes nothing.
+- Without a drafter, the default and `0` are the same; only `always` changes anything.
+- A burst prefills its prompt in the pieces the same server's classic decode uses for a cold request (issue #4308): `--prefill-chunk-size` pieces, and with the prompt cache on also the split at a chat prompt's history boundary. So compare servers with the same chunk size and the same prompt-cache setting. To compare texts over repeated prompts, start both with `--no-cache-prompt`: a request that continues from a cached prefix starts its prefill at another row and can print different text, while the drafter burst always prefills cold. Send the drafter-less server its requests one at a time as well: with long prompts in flight together its own greedy text can differ from what it prints for the same request alone, under `always` too. The drafter server printed the same text either way (2026-12-23, 14 prompts of 1556 to 9001 tokens).
+- The value is read once per process. A variable you set wins over a tuning profile.
+- `MLXCEL_MTP_ALLOW_INEXACT=1` skips the exactness gate instead; it is faster still but gives up the guarantee that speculative text equals any classic decode.
+
+To let the autotuner choose, tune with the drafter attached and numerics-changing knobs included; the knob is searched only on Apple silicon with a `muse_glimmer` checkpoint:
+
+```bash
+mlxcel tune --serving -m models/muse-glimmer-30b-4bit --include-numeric \
+  --knob MLXCEL_GLIMMER_ROW_INVARIANT \
+  --serve-arg=--model-draft --serve-arg=models/Muse-Glimmer-30B-assistant --parallel 4
+```
+
+Each candidate server measures the exactness gates at startup (about 75 seconds at `--parallel 4`), so this search takes three server starts plus the rerun of the winner. The tuner's load is greedy random-word text; if your traffic is sampled or has long repeated spans, check the result against it. A profile written this way applies the value to later starts of that model on that device (see [`tuning-profiles.md`](tuning-profiles.md)).
 
 ## Reading a run
 
@@ -331,6 +402,12 @@ engine's token-only verify loop:
   tolerance on greedy output.
 * `acceptance_accounting_is_exact_in_both_deterministic_regimes`: the
   `SpeculativeRounds` counters in the all-reject and all-accept regimes.
+
+The DFlash round loop has its own joint-distribution tests over a target whose
+exact stream probabilities are known: `drafter/dflash/sampled_verify_tests.rs`
+(B = 1), `round_loop_rows_sampled_tests.rs` (every row of a window with
+different prompt lengths) and `muse/sampled_tests.rs` (both, with the Muse
+Glimmer assistant module drafting).
 
 `engine/verify_round_rollback_tests.rs` (`kv_cache_length_is_exact_in_both_acceptance_regimes`,
 `kv_cache_stays_consistent_across_mixed_accept_reject_rounds`) pins that after

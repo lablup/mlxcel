@@ -64,7 +64,7 @@ The trap a future change should avoid: pooling through the shared `pool()` helpe
 
 ### 2.4 Build the oracle rather than skip absolute validation
 
-With no reference framework installed, the honest options were to ship self-consistency only, or to construct an independent implementation. NumPy and `tokenizers` installed cleanly into a scratch virtualenv, so `siglip_text_reference.py` reimplements the reference forward pass directly over the checkpoint's own safetensors and `tokenizer.json`: tokenize, truncate to 63 plus `</s>`, pad to 64, token plus position embedding, twelve unmasked pre-norm blocks, final LayerNorm, `head`, L2 normalize.
+With no reference framework installed, the honest options were to ship self-consistency only, or to construct an independent implementation. NumPy and `tokenizers` installed without build issues into a scratch virtualenv, so `siglip_text_reference.py` reimplements the reference forward pass directly over the checkpoint's own safetensors and `tokenizer.json`: tokenize, truncate to 63 plus `</s>`, pad to 64, token plus position embedding, twelve unmasked pre-norm blocks, final LayerNorm, `head`, L2 normalize.
 
 | Path | Comparison against the NumPy reference |
 |---|---|

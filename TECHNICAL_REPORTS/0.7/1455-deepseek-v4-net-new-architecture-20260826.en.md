@@ -10,9 +10,9 @@
 
 ## Executive Summary
 
-PR #1455 implements issue #523: DeepSeek-V4 support, ported from the in-tree reference at `references/mlx-vlm/mlx_vlm/models/deepseek_v4/`. It adds ten files under `src/models/deepseek_v4*.rs`, a real-checkpoint integration test, and the usual registration surface.
+PR #1455 implements issue #523: DeepSeek-V4 support, ported from upstream `mlx-vlm` (`https://github.com/Neywa-Labs/mlx-vlm/tree/main/mlx_vlm/models/deepseek_v4`). It adds ten files under `src/models/deepseek_v4*.rs`, a real-checkpoint integration test, and the usual registration surface.
 
-The report worth writing here is not "a model was added". It is why the *first* attempt at this issue could not work, and what that says about how a family should be classified before any code is written. PR #592 implemented `DeepSeekV4Model` as a thin wrapper over `DeepSeekV3Model` plus two deltas, on the premise that V4 is a V3 variant. It was closed unmerged. V4 shares almost nothing structural with V3: it replaces the residual stream, replaces MLA, replaces the routing rule, and changes the rank of the hidden state carried between blocks. A wrapper cannot load a real V4 checkpoint, let alone run one.
+Beyond adding the model, this report explains why the *first* attempt at this issue could not work, and what that says about how a family should be classified before any code is written. PR #592 implemented `DeepSeekV4Model` as a thin wrapper over `DeepSeekV3Model` plus two deltas, on the premise that V4 is a V3 variant. It was closed unmerged. V4 shares almost nothing structural with V3: it replaces the residual stream, replaces MLA, replaces the routing rule, and changes the rank of the hidden state carried between blocks. A wrapper cannot load a real V4 checkpoint, let alone run one.
 
 ## 1. Problem Statement
 
@@ -75,7 +75,7 @@ A loader that read only the top level would apply affine/64 to mxfp4/32 expert t
 
 The real checkpoint ships **44** `compress_ratios` entries for **43** layers. The reference's `__post_init__` truncates to the first `num_hidden_layers`, which drops a trailing `0` and makes the final layer ratio 4, a sparse layer.
 
-Two plausible readings both fail here. Requiring `len == num_hidden_layers` rejects the real checkpoint at load. Taking the *last* 43 entries shifts the whole schedule by one and builds the wrong attention kind in every layer, which loads cleanly and produces fluent nonsense. The port follows the reference and pins the behaviour with an assertion on index 42.
+Two plausible readings both fail here. Requiring `len == num_hidden_layers` rejects the real checkpoint at load. Taking the *last* 43 entries shifts the whole schedule by one and builds the wrong attention kind in every layer, which loads without error and produces fluent nonsense. The port follows the reference and pins the behaviour with an assertion on index 42.
 
 ### 2.6 Strict weight coverage as a load-time gate
 
@@ -196,7 +196,7 @@ The real-checkpoint gates were run twice: once before the review hardening in se
 ## References
 
 - Issue #523, and the closed PR #592 whose premise it corrects
-- Reference implementation: `references/mlx-vlm/mlx_vlm/models/deepseek_v4/`
-- `PoolingCache` reference: `references/mlx-vlm/mlx_vlm/models/cache.py`
+- Reference implementation: https://github.com/Neywa-Labs/mlx-vlm/tree/main/mlx_vlm/models/deepseek_v4
+- `PoolingCache` reference: https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/cache.py
 - `docs/adding-models.md`, Text Model Checklist and Quantization Parameter Bounds
 - `docs/supported-models.md`, the `deepseek_v4` entry

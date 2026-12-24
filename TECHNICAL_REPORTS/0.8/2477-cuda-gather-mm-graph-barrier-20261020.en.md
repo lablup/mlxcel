@@ -1,7 +1,9 @@
-# PR #2477: CUDA sorted gather_mm batch stride and captured-graph barriers
+# Technical Report: PR #2477 - CUDA sorted gather_mm batch stride and captured-graph barriers
 
 **Date**: 2026-10-20
 **Status**: Implemented and verified on CUDA (GB10, sm_121); PR open
+**Languages**: Rust, C++
+**Risk Level**: Low
 
 ## Summary
 

@@ -31,6 +31,8 @@ use super::config::{
     BcdtNorm, Config, ExpertAct, MoeConfig, MoeScoring, NormStyle, QuantConfig, RopeScaling,
     SSM_DEFAULT_CHUNK_SIZE, SsmConfig, SsmKind, WeightScheme, check_layer_count,
 };
+use super::config_bounds::check_attention_dims;
+use super::moe_families::check_counts;
 use super::recurrent_config::{MixerKind, json_f32};
 
 /// Build a Jamba config from the Hugging Face `JambaConfig` field names.
@@ -81,13 +83,7 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
         }
     }
     let head_dim = uint("head_dim", Some(hidden / n_q))?;
-    if head_dim == 0
-        || !n_q.is_multiple_of(n_kv)
-        || n_q.checked_mul(head_dim).is_none()
-        || n_kv.checked_mul(head_dim).is_none()
-    {
-        return Err("jamba invalid attention dimensions".into());
-    }
+    check_attention_dims("jamba", n_q, n_kv, head_dim)?;
     let eps = get("rms_norm_eps").map_or(Ok(1e-6), |x| json_f32(x, "rms_norm_eps"))?;
     if !eps.is_finite() || eps <= 0.0 {
         return Err(format!(
@@ -127,11 +123,7 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
     let n_experts = uint("num_experts", Some(16))?;
     let moe = if n_experts > 1 && expert.iter().any(|&is_moe| is_moe) {
         let top_k = uint("num_experts_per_tok", Some(2))?;
-        if top_k == 0 || top_k > n_experts {
-            return Err(format!(
-                "jamba num_experts_per_tok={top_k} must be between 1 and num_experts={n_experts}"
-            ));
-        }
+        check_counts("jamba", n_experts, top_k, inter)?;
         Some(MoeConfig {
             n_experts,
             top_k,

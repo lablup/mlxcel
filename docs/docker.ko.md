@@ -47,7 +47,7 @@ GitHub는 컨테이너 패키지를 처음 푸시할 때 비공개로 만들고 
 # 루프백에서 서버 실행. 첫 시작 때 모델을 /models 볼륨에 내려받습니다.
 docker run -d --name mlxcel --gpus all -p 127.0.0.1:8080:8080 --stop-timeout 45 \
   -v mlxcel-models:/models -v mlxcel-cache:/cache \
-  ghcr.io/lablup/mlxcel:vX.Y.Z-cuda13 -m mlx-community/Qwen3-4B-4bit
+  ghcr.io/lablup/mlxcel:vX.Y.Z-cuda13 -m mlx-community/gemma-4-E2B-it-qat-4bit
 
 curl http://127.0.0.1:8080/health
 curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
@@ -56,7 +56,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 # 같은 이미지로 CLI 실행.
 docker run --rm --gpus all -v mlxcel-models:/models -v mlxcel-cache:/cache \
   --entrypoint mlxcel ghcr.io/lablup/mlxcel:vX.Y.Z-cuda13 \
-  generate -m mlx-community/Qwen3-4B-4bit -p Hello -n 20
+  generate -m mlx-community/gemma-4-E2B-it-qat-4bit -p Hello -n 20
 ```
 
 엔트리포인트가 `mlxcel-server`라서 이미지 이름 뒤의 인자는 서버 플래그로 들어가고 `--entrypoint mlxcel`을 주면 CLI가 실행됩니다. 플래그와 `LLAMA_ARG_*` 변수는 `llama-server`를 따르며 [server features](server-features.md)와 [environment variables](environment-variables.md)에 정리되어 있습니다.
@@ -65,10 +65,10 @@ Helm 차트처럼 모델을 한 번 받아 두고 네트워크 없이 시작하�
 
 ```bash
 docker run --rm --gpus all -v mlxcel-models:/models -v mlxcel-cache:/cache \
-  ghcr.io/lablup/mlxcel:vX.Y.Z-cuda13 download mlx-community/Qwen3-4B-4bit --models-dir /models
+  ghcr.io/lablup/mlxcel:vX.Y.Z-cuda13 download mlx-community/gemma-4-E2B-it-qat-4bit --models-dir /models
 docker run -d --name mlxcel --gpus all -p 127.0.0.1:8080:8080 --stop-timeout 45 \
   -v mlxcel-models:/models -v mlxcel-cache:/cache \
-  ghcr.io/lablup/mlxcel:vX.Y.Z-cuda13 -m mlx-community/Qwen3-4B-4bit --offline
+  ghcr.io/lablup/mlxcel:vX.Y.Z-cuda13 -m mlx-community/gemma-4-E2B-it-qat-4bit --offline
 ```
 
 ## 환경 변수
@@ -149,7 +149,7 @@ Docker 자체의 정지 타임아웃은 기본 10초라서 그 뒤에는 드레�
 docker run -d --gpus all -p 8080:8080 --stop-timeout 45 \
   -v mlxcel-models:/models -v mlxcel-cache:/cache \
   -v /srv/mlxcel/api-key:/run/secrets/api-key:ro \
-  ghcr.io/lablup/mlxcel:vX.Y.Z-cuda13 -m mlx-community/Qwen3-4B-4bit --api-key-file /run/secrets/api-key
+  ghcr.io/lablup/mlxcel:vX.Y.Z-cuda13 -m mlx-community/gemma-4-E2B-it-qat-4bit --api-key-file /run/secrets/api-key
 
 curl http://HOST:8080/v1/models -H "Authorization: Bearer $(cat /srv/mlxcel/api-key)"
 ```

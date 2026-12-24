@@ -2,6 +2,7 @@
 
 **작성일**: 2026-11-15
 **상태**: 완료 (sink SDPA와 mask를 직접 더하는 MLA 경로는 의도적으로 array mask 유지)
+**언어**: Rust
 **위험도**: 중간 (모델 파일 31개, tensor-parallel 경로와 pipeline 경로)
 
 ## 요약

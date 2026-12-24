@@ -1,11 +1,8 @@
 # Technical Report: PR #2189 - Enable Fused Add-RMSNorm and RoPE-Append by Default on ROCm
 
 **Date**: 2026-10-07
-
 **Status**: Implemented and verified on the gfx1151 host (ROCm/HIP); head `9874c3c4` (rebased onto origin/main `fc21784f`), PR open, pending merge. Closes #2145 (part of #1801).
-
 **Languages**: Rust (mlxcel-core `layers.rs`; mlxcel `models/llama3.rs`, `models/llama3_tests.rs`), Python (`scripts/rocm_decode_profile.py`, `tests/test_rocm_decode_profile.py`), Markdown (README, `docs/environment-variables.md`, `docs/installation.md`, `docs/benchmarks.md`, two results pages), CSV (two benchmark files)
-
 **Risk Level**: Low. The two HIP ports this PR turns on are byte-identical to the ROCm graph they replace, so the default change cannot move a logit on the models that were traced. Metal and CUDA builds compile the same `false` constants as before. The residual risk is in model families that now take the norm port by default on ROCm without a local checkpoint (Gemma, IQuest Loop Coder).
 
 ## Executive Summary

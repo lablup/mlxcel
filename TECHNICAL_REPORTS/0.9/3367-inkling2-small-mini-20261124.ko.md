@@ -1,7 +1,9 @@
-# PR #3367: Inkling 2 Small 및 Mini (`inkling2`, `inkling2_loop`)
+# 기술 보고서: PR #3367 - Inkling 2 Small 및 Mini (`inkling2`, `inkling2_loop`)
 
-**날짜**: 2026-11-24
+**작성일**: 2026-11-24
 **상태**: Draft PR 열림 (#3228 종료). 범위를 좁힌 단위 테스트 통과. M3 Ultra(512 GB)에서 Inkling 2 Mini 체크포인트 두 개를 mlx-vlm 466069f5와 대조해 검증함
+**언어**: Rust
+**위험도**: 낮음
 
 ## 요약
 

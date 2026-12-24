@@ -53,6 +53,8 @@
 //! B = 1 only. The batched and tree `MtpTarget` methods keep their erroring
 //! trait defaults, so a B > 1 window declines to classic decode.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use mlxcel_core::cache::SequenceId;
 use mlxcel_core::generate::SamplingConfig;
 use mlxcel_core::sampling::{LogprobsConfig, TokenLogprobData};
@@ -144,7 +146,14 @@ impl<'a> MtpTarget for Glm4MoeLiteMtpTargetAdapter<'a> {
         sampler: &SamplingConfig,
         token_history: &[i32],
         logprobs_config: &LogprobsConfig,
-    ) -> (i32, MtpVerifyOutput, Option<TokenLogprobData>) {
+        cancel: &AtomicBool,
+    ) -> Option<(i32, MtpVerifyOutput, Option<TokenLogprobData>)> {
+        // One forward, which a client that leaves cannot stop (issue #4377).
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        #[cfg(test)]
+        crate::models::prefill_test_support::record_prefill_forward(prompt_tokens.len());
         // Always a fresh slot: the adopted prefix, if any, is in the pool
         // caches and not reachable from here, so the whole prompt is
         // forwarded (correct; the reuse is what is forfeited).
@@ -201,7 +210,7 @@ impl<'a> MtpTarget for Glm4MoeLiteMtpTargetAdapter<'a> {
             // the stateful drafter's prompt prefill.
             verify_hidden_full: Some(hidden_tap),
         };
-        (first_bonus, seed, first_bonus_lp)
+        Some((first_bonus, seed, first_bonus_lp))
     }
 
     fn embed_token(&self, token_id: i32) -> UniquePtr<MlxArray> {
@@ -293,4 +302,4 @@ impl<'a> MtpTarget for Glm4MoeLiteMtpTargetAdapter<'a> {
 
 #[cfg(test)]
 #[path = "glm4_moe_lite_mtp_target_tests.rs"]
-mod tests;
+pub(crate) mod tests;

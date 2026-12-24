@@ -1,4 +1,4 @@
-# PR #2724: Surface pre-subscriber info notices and guard against new ones
+# Technical Report: PR #2724 - Surface pre-subscriber info notices and guard against new ones
 
 **Date**: 2026-10-28 (written before merge; the PR is open as a draft)
 **Status**: Implementation complete at 3f816e06. The implementation review found no CRITICAL or HIGH items. Filtered local test runs passed (`cargo test --lib startup_notice`: 6 passed). `make verify-rocm-held` and the unfiltered `cargo test --bin mlxcel` were still to run, and hosted CI was partly pending (cargo-fmt and cargo-deny passed; cargo-clippy and the link jobs had not finished) at the time of writing

@@ -1,7 +1,9 @@
-# PR #3369: Inkling 2 Mini Metal 커널
+# 기술 보고서: PR #3369 - Inkling 2 Mini Metal 커널
 
-**날짜**: 2026-11-24
+**작성일**: 2026-11-24
 **상태**: Draft PR 공개 (#3359 종료). 범위를 좁힌 테스트 통과, M3 Ultra (512 GB)에서 Inkling 2 Mini 체크포인트 두 개로 검증
+**언어**: C++, Python
+**위험도**: 낮음
 
 ## 요약
 

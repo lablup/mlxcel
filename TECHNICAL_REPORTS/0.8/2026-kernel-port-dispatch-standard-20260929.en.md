@@ -1,12 +1,9 @@
-# Technical Report: PR #2026, choose custom-kernel ports through one helper
+# Technical Report: PR #2026 - choose custom-kernel ports through one helper
 
 **Date**: 2026-09-29
-
 **Status**: Implemented and validated on the gfx1151 host; pending merge. Metal and CUDA were not exercised, since neither is available here; the argument that their behavior is unchanged is by construction and is stated below.
-
 **Languages**: C++ (kernel dispatch), Python (CI checker), Make, GitHub Actions
-
-**Risk level**: Medium. Nine launchers change how they obtain a kernel, though the resolved kernel is identical on every backend that has a port.
+**Risk Level**: Medium. Nine launchers change how they obtain a kernel, though the resolved kernel is identical on every backend that has a port.
 
 ## Executive summary
 

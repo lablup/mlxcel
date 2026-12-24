@@ -1,7 +1,6 @@
-# PR #4058 - Nano Omni MTP 재측정과 255/256 원인 기록
+# 기술 보고서: PR #4058 - Nano Omni MTP 재측정과 255/256 원인 기록
 
 **작성일**: 2026-12-15
-**리뷰어**: -
 **상태**: 부분 완료 (작성 시점에 PR은 열려 있음; #3960을 닫음; 일반 NemotronH arm은 미측정; Metal, ROCm, sm_121 외 CUDA는 실행하지 않음)
 **언어**: Markdown
 **위험도**: 낮음 (문서만 변경, 코드 변경 없음)
@@ -198,7 +197,7 @@ GB10(sm_121)에서 sweep 서버 15대, 진단 서버 13대, hint 재시작 2회�
 
 ### Orchestrator gate
 
-0c45ac6a9(main 965ba17a4 병합)에서 `check_used_by.py`, `check_env_var_docs.py`, `check_cross_repo_refs.py`, `check_technical_reports_layout.py`가 통과했습니다. 이 PR은 문서 하나만 바꾸므로 main 3291f33b0에서 돌린 라이브러리 필터 결과(mtp_policy 68, speculative_burst 76, mtp_block_verify 10, nemotron_h 118, test-fast, cuda, `--test-threads=1`, gpu-lock)를 그대로 인정합니다. 그 사이 main에는 #4050(서버 tool-call 파싱)만 들어왔고 이 문서와 무관합니다. Metal, ROCm, sm_121 외 CUDA는 실행하지 않았습니다.
+0c45ac6a9(main 965ba17a4 병합)에서 `check_used_by.py`, `check_env_var_docs.py`, `check_cross_repo_refs.py`, `check_technical_reports_layout.py`가 통과했다. 이 PR은 문서 하나만 바꾸므로 main 3291f33b0에서 돌린 라이브러리 필터 결과(mtp_policy 68, speculative_burst 76, mtp_block_verify 10, nemotron_h 118, test-fast, cuda, `--test-threads=1`, gpu-lock)를 그대로 인정한다. 그 사이 main에는 #4050(서버 tool-call 파싱)만 들어왔고 이 문서와 무관하다. Metal, ROCm, sm_121 외 CUDA는 실행하지 않았다.
 
 ---
 

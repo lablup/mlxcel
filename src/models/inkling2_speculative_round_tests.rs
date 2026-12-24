@@ -66,14 +66,17 @@ fn burst(
 ) -> (Vec<i32>, DFlashRunOutputSummary) {
     let mut caches = model.make_speculative_caches();
     let none = TokenBiasMap::new();
-    let prefill = model.prefill_speculative_planned(
-        &ids(prompt),
-        &mut caches,
-        &CAPTURE,
-        &none,
-        CHUNK,
-        PrefillSplits::NONE,
-    );
+    let prefill = model
+        .prefill_speculative_planned(
+            &ids(prompt),
+            &mut caches,
+            &CAPTURE,
+            &none,
+            CHUNK,
+            PrefillSplits::NONE,
+            &AtomicBool::new(false),
+        )
+        .expect("not cancelled");
     let first_bonus = *argmax_rows(&prefill.logits).last().unwrap();
     let first_hidden = concat_captures(&prefill);
     drop(prefill);
@@ -151,14 +154,17 @@ fn the_burst_prefill_follows_the_server_chunk_size() {
     let none = TokenBiasMap::new();
     let prefill_at = |chunk: usize| {
         let mut caches = model.make_speculative_caches();
-        let out = model.prefill_speculative_planned(
-            &ids(&prompt),
-            &mut caches,
-            &CAPTURE,
-            &none,
-            chunk,
-            PrefillSplits::NONE,
-        );
+        let out = model
+            .prefill_speculative_planned(
+                &ids(&prompt),
+                &mut caches,
+                &CAPTURE,
+                &none,
+                chunk,
+                PrefillSplits::NONE,
+                &AtomicBool::new(false),
+            )
+            .expect("not cancelled");
         let rows = mlxcel_core::array_shape(&out.hidden_states[0])[1];
         (last_row_bytes(&out.logits), rows)
     };
@@ -195,7 +201,13 @@ fn classic_steps_keep_the_text_and_feed_the_drafter_every_row() {
     let reference = greedy_reference(&model, &prompt, n + BLOCK);
     let (tokens, run) = burst(&model, &prompt, &reference, n, true);
     assert_eq!(tokens, reference[..tokens.len()]);
-    assert!(run.classic_steps >= 1, "widths {:?}", run.widths);
+    if mlxcel_core::row_invariant::available() && crate::models::inkling2::kernels::enabled() {
+        assert!(run.classic_steps >= 1, "widths {:?}", run.widths);
+    } else {
+        // Off Metal the opt-in is refused and no round runs undrafted
+        // (issue #4205).
+        assert_eq!(run.classic_steps, 0, "widths {:?}", run.widths);
+    }
     assert_eq!(
         run.classic_steps,
         run.widths.iter().filter(|&&w| w == 1).count()
@@ -213,4 +225,33 @@ fn classic_steps_keep_the_text_and_feed_the_drafter_every_row() {
         run.seen_rows,
         run.widths
     );
+}
+
+/// A cancelled request's prefill forwards no further piece (issue #4354), for
+/// a prompt of several pieces and for one of a single piece.
+#[test]
+fn a_cancelled_prefill_stops_at_the_next_piece() {
+    use crate::models::prefill_test_support::{
+        assert_prefill_stops_between_pieces, take_prefill_forwards,
+    };
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let model = model(3, false);
+    let prompt = long_prompt();
+    let run = |prompt: &[i32], cancel: &AtomicBool| {
+        let mut caches = model.make_speculative_caches();
+        model
+            .prefill_speculative_planned(
+                &ids(prompt),
+                &mut caches,
+                &CAPTURE,
+                &TokenBiasMap::new(),
+                CHUNK,
+                PrefillSplits::NONE,
+                cancel,
+            )
+            .is_some()
+    };
+    assert_prefill_stops_between_pieces(&[16, 16, 8], |cancel| run(&prompt, cancel));
+    assert!(!run(&prompt[..4], &AtomicBool::new(true)), "one piece");
+    assert!(take_prefill_forwards().is_empty(), "one piece");
 }

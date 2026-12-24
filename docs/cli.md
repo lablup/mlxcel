@@ -58,17 +58,32 @@ Sampling flags map to the server options of the same name, such as `--temp`, `--
 
 `mlxcel-server` also serves the smaller-checkpoint pairing. See [Speculative-decoding acceptance](speculative-acceptance.md) for the acceptance rules and routing.
 
+To split the GLM-4.7-Flash MTP block out of a raw checkpoint into a standalone 4-bit drafter and pair it with a `glm4_moe_lite` target:
+
+```bash
+mlxcel split-mtp -m models/glm-4.7-flash-bf16 -o models/glm-4.7-flash-mtp-4bit --q-bits 4
+mlxcel generate -m models/glm-4.7-flash-4bit --draft-model models/glm-4.7-flash-mtp-4bit -p "Hello"
+```
+
+## Runtime modifiers
+
+`mlxcel generate` also supports load-time and decode-time modifiers shared with the server:
+
+- `--surgery <file.yaml>` (or `MLXCEL_SURGERY`): apply YAML-defined weight edits at load time. See [Runtime model surgery](model-surgery.md).
+- `--adapter <dir>`: fuse a LoRA adapter at load time. See [LoRA adapters](lora.md).
+- `--lang-bias <entries>` / `--lang-bias-config <file.yaml>`: suppress or promote language token sets during sampling. See [Language bias](lang-bias.md).
+
 ## Memory estimates
 
 ```bash
 # Estimate without loading the model.
-mlxcel inspect -m Qwen3.5-0.8B-4bit --max-tokens 32768
+mlxcel inspect -m gemma-4-E2B-it-qat-4bit --max-tokens 32768
 
 # The same estimate as JSON, in bytes.
-mlxcel inspect --json -m Qwen3.5-0.8B-4bit --max-tokens 32768
+mlxcel inspect --json -m gemma-4-E2B-it-qat-4bit --max-tokens 32768
 
 # Stop before generation if the model and KV cache are not expected to fit.
-mlxcel generate -m Qwen3.5-0.8B-4bit -p "Hello" -n 32768 --estimate-memory
+mlxcel generate -m gemma-4-E2B-it-qat-4bit -p "Hello" -n 32768 --estimate-memory
 ```
 
 `inspect --json` prints one JSON object with:

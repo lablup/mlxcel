@@ -71,6 +71,8 @@
 use crate::drafter::{Drafter, DrafterError, SharedKv};
 use crate::generate::{GenerationStats, SamplingConfig};
 use crate::generation_policy::merged_eos_token_ids;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::adaptive::effective_mtp_block_size;
@@ -132,6 +134,8 @@ pub struct MtpBatchedGenerator<T: MtpTarget> {
     /// above this start here and expand adaptively after high acceptance.
     configured_block_size: usize,
     prefer_requested_block_size: bool,
+    /// One cancellation flag per row, or empty when no row can be cancelled.
+    row_cancel: Vec<Arc<AtomicBool>>,
 }
 
 impl<T: MtpTarget> MtpBatchedGenerator<T> {
@@ -154,7 +158,20 @@ impl<T: MtpTarget> MtpBatchedGenerator<T> {
             block_size,
             configured_block_size,
             prefer_requested_block_size,
+            row_cancel: Vec::new(),
         }
+    }
+
+    /// Give each row a flag that ends it, one per row in batch order (issue
+    /// #4307). The target reads them during the prefill
+    /// ([`MtpTarget::prefill_and_seed_batched`]), and each round starts by
+    /// reading them: a row whose flag is set is finished as one that hit a
+    /// stop token is, and the other rows' tokens do not change. A row
+    /// cancelled before the prefill ended emits nothing.
+    #[must_use]
+    pub fn with_row_cancel(mut self, flags: Vec<Arc<AtomicBool>>) -> Self {
+        self.row_cancel = flags;
+        self
     }
 
     /// Block size (K). Test/diagnostic accessor.
@@ -202,7 +219,9 @@ impl<T: MtpTarget> MtpBatchedGenerator<T> {
     /// # Returns
     ///
     /// Per-row token streams (each starts with the seed bonus) plus
-    /// per-round per-row accept counts and decode timing.
+    /// per-round per-row accept counts and decode timing. A row cancelled
+    /// before the prefill ended has an empty stream. `Ok(None)` when every row
+    /// was cancelled by then: nothing was drafted.
     ///
     /// # Errors
     ///
@@ -214,7 +233,7 @@ impl<T: MtpTarget> MtpBatchedGenerator<T> {
         prompt_tokens_per_row: &[Vec<i32>],
         sampler: &SamplingConfig,
         max_new_tokens: usize,
-    ) -> Result<MtpBatchedRunOutput, DrafterError> {
+    ) -> Result<Option<MtpBatchedRunOutput>, DrafterError> {
         let batch_size = prompt_tokens_per_row.len();
         if batch_size == 0 {
             return Err(DrafterError::DraftFailed {
@@ -229,6 +248,15 @@ impl<T: MtpTarget> MtpBatchedGenerator<T> {
             }
         }
 
+        if !self.row_cancel.is_empty() && self.row_cancel.len() != batch_size {
+            return Err(DrafterError::DraftFailed {
+                reason: format!(
+                    "expected {batch_size} row cancellation flags; got {}",
+                    self.row_cancel.len()
+                ),
+            });
+        }
+
         let eos_tokens = merged_eos_token_ids(self.target.eos_token_ids(), &sampler.stop_token_ids);
 
         // Per-row output streams. The first slot holds the seed bonus the
@@ -241,9 +269,14 @@ impl<T: MtpTarget> MtpBatchedGenerator<T> {
         let mut finished: Vec<bool> = vec![false; batch_size];
 
         let prefill_start = Instant::now();
-        let (first_bonus_per_row, mut verify_out) = self
-            .target
-            .prefill_and_seed_batched(prompt_tokens_per_row, sampler)?;
+        let Some((first_bonus_per_row, mut verify_out)) = self.target.prefill_and_seed_batched(
+            prompt_tokens_per_row,
+            sampler,
+            &self.row_cancel,
+        )?
+        else {
+            return Ok(None);
+        };
         let _prefill_time = prefill_start.elapsed();
 
         if first_bonus_per_row.len() != batch_size {
@@ -257,8 +290,16 @@ impl<T: MtpTarget> MtpBatchedGenerator<T> {
         }
 
         // Emit the per-row first bonus and short-circuit any rows that
-        // are already EOS or saturated.
+        // are already EOS or saturated. A row cancelled by now emits nothing:
+        // its bonus may come from the stand-in prompt a row-by-row prefill
+        // gives a row it stopped (issue #4377).
         for (r, &bonus) in first_bonus_per_row.iter().enumerate() {
+            if let Some(cancelled) = self.row_cancel.get(r)
+                && cancelled.load(Ordering::Relaxed)
+            {
+                finished[r] = true;
+                continue;
+            }
             tokens_per_row[r].push(bonus);
             if eos_tokens.contains(&bonus) || max_new_tokens <= 1 {
                 finished[r] = true;
@@ -267,11 +308,14 @@ impl<T: MtpTarget> MtpBatchedGenerator<T> {
 
         // If every row is done after the seed, bail.
         if finished.iter().all(|&f| f) {
-            return Ok(MtpBatchedRunOutput {
+            if tokens_per_row.iter().all(Vec::is_empty) {
+                return Ok(None);
+            }
+            return Ok(Some(MtpBatchedRunOutput {
                 tokens: tokens_per_row,
                 accept_lens: accept_lens_per_row,
                 stats: zero_stats(),
-            });
+            }));
         }
 
         // Bind the drafter against the seed shared K/V. The B>1 entrypoint
@@ -286,6 +330,9 @@ impl<T: MtpTarget> MtpBatchedGenerator<T> {
         let mut accept_lens_for_adaptive: Vec<f64> = Vec::new();
 
         loop {
+            for (done, cancelled) in finished.iter_mut().zip(&self.row_cancel) {
+                *done |= cancelled.load(Ordering::Relaxed);
+            }
             if finished.iter().all(|&f| f) {
                 break;
             }
@@ -475,11 +522,11 @@ impl<T: MtpTarget> MtpBatchedGenerator<T> {
         }
 
         let stats = build_stats(&tokens_per_row, decode_start.elapsed());
-        Ok(MtpBatchedRunOutput {
+        Ok(Some(MtpBatchedRunOutput {
             tokens: tokens_per_row,
             accept_lens: accept_lens_per_row,
             stats,
-        })
+        }))
     }
 
     /// Wire the verify output's `next_shared_kv` into the drafter's
@@ -547,6 +594,7 @@ mod tests {
     use crate::speculative::mtp::generator::MtpGenerator;
     use crate::speculative::mtp::target::{
         MtpBatchedVerifyForwardOutput, MtpVerifyOutput, VerifyCaptured, VerifyForwardOutput,
+        every_row_cancelled,
     };
     use crate::weights::WeightMap;
     use cxx::UniquePtr;
@@ -643,11 +691,12 @@ mod tests {
             _sampler: &SamplingConfig,
             _token_history: &[i32],
             _logprobs_config: &crate::sampling::LogprobsConfig,
-        ) -> (
+            _cancel: &AtomicBool,
+        ) -> Option<(
             i32,
             MtpVerifyOutput,
             Option<crate::sampling::TokenLogprobData>,
-        ) {
+        )> {
             panic!("BatchedMockTarget should not be driven through the B=1 path");
         }
 
@@ -688,10 +737,14 @@ mod tests {
             &self,
             _prompt_tokens_per_row: &[Vec<i32>],
             _sampler: &SamplingConfig,
-        ) -> Result<(Vec<i32>, MtpBatchedVerifyOutput), DrafterError> {
+            row_cancel: &[Arc<AtomicBool>],
+        ) -> Result<Option<(Vec<i32>, MtpBatchedVerifyOutput)>, DrafterError> {
+            if every_row_cancelled(row_cancel) {
+                return Ok(None);
+            }
             let advances = vec![1; self.first_bonus_per_row.len()];
             let seed = self.build_batched_output(&advances);
-            Ok((self.first_bonus_per_row.clone(), seed))
+            Ok(Some((self.first_bonus_per_row.clone(), seed)))
         }
 
         fn verify_forward_batched(
@@ -882,7 +935,8 @@ mod tests {
                 &SamplingConfig::greedy(),
                 13,
             )
-            .expect("batched MTP round loop must not fail");
+            .expect("batched MTP round loop must not fail")
+            .expect("no row is cancelled");
 
         // Each row emits seed (1) + 4*3 = 13 tokens total.
         assert_eq!(out.tokens[0].len(), 13, "row 0 emit count");
@@ -942,7 +996,8 @@ mod tests {
                 &SamplingConfig::greedy(),
                 20,
             )
-            .expect("batched MTP must complete");
+            .expect("batched MTP must complete")
+            .expect("no row is cancelled");
 
         // First few rounds: row 0 accept 3, row 1 accept 0.
         for i in 0..3 {
@@ -1024,7 +1079,8 @@ mod tests {
                 &SamplingConfig::greedy(),
                 13,
             )
-            .expect("batched MTP must complete");
+            .expect("batched MTP must complete")
+            .expect("no row is cancelled");
 
         // Row 1 emits [200, 40, 99] and freezes.
         assert_eq!(out.tokens[1], vec![200, 40, 99], "row 1 freezes on EOS");
@@ -1118,11 +1174,12 @@ mod tests {
                 _sampler: &SamplingConfig,
                 _token_history: &[i32],
                 logprobs_config: &crate::sampling::LogprobsConfig,
-            ) -> (
+                _cancel: &AtomicBool,
+            ) -> Option<(
                 i32,
                 MtpVerifyOutput,
                 Option<crate::sampling::TokenLogprobData>,
-            ) {
+            )> {
                 let seed = self.build_verify_output(1);
                 let first_bonus_lp =
                     logprobs_config
@@ -1132,7 +1189,7 @@ mod tests {
                             logprob: 0.0,
                             top_alternatives: Vec::new(),
                         });
-                (self.first_bonus, seed, first_bonus_lp)
+                Some((self.first_bonus, seed, first_bonus_lp))
             }
             fn embed_token(&self, _token_id: i32) -> UniquePtr<MlxArray> {
                 Self::dummy_tensor()
@@ -1249,14 +1306,16 @@ mod tests {
                 script: RefCell::new(drafter_script),
             };
             let mut gen_ = MtpGenerator::new(target, Box::new(drafter), block_size);
-            let (tokens, _logprobs, _) = gen_.generate(
-                &[1, 2, 3],
-                max_new_tokens,
-                &SamplingConfig::greedy(),
-                &[],
-                &AtomicBool::new(false),
-                &crate::sampling::LogprobsConfig::default(),
-            );
+            let (tokens, _logprobs, _) = gen_
+                .generate(
+                    &[1, 2, 3],
+                    max_new_tokens,
+                    &SamplingConfig::greedy(),
+                    &[],
+                    &AtomicBool::new(false),
+                    &crate::sampling::LogprobsConfig::default(),
+                )
+                .expect("the run is not cancelled");
             reference_tokens.push(tokens);
         }
 
@@ -1305,7 +1364,8 @@ mod tests {
                 &SamplingConfig::greedy(),
                 max_new_tokens,
             )
-            .expect("batched MTP must complete");
+            .expect("batched MTP must complete")
+            .expect("no row is cancelled");
 
         // Compare each row's emission to the reference.
         for (r, batched_row) in out.tokens.iter().enumerate() {
@@ -1369,7 +1429,8 @@ mod tests {
                 &SamplingConfig::greedy(),
                 25,
             )
-            .expect("batched MTP must complete");
+            .expect("batched MTP must complete")
+            .expect("no row is cancelled");
 
         // Per-round accept: [3, 0] every round in the all-active window.
         for i in 0..3 {
@@ -1416,7 +1477,8 @@ mod tests {
                 &SamplingConfig::greedy(),
                 5,
             )
-            .expect("batched MTP must complete");
+            .expect("batched MTP must complete")
+            .expect("no row is cancelled");
 
         // Each row emits seed + round-0 (4 tokens) = 5; with
         // max_new_tokens = 5 this saturates.
@@ -1469,7 +1531,8 @@ mod tests {
                 &SamplingConfig::greedy(),
                 5,
             )
-            .expect("batched MTP must complete");
+            .expect("batched MTP must complete")
+            .expect("no row is cancelled");
         assert_eq!(out.tokens[0].len(), 5);
         assert_eq!(out.tokens[1].len(), 5);
     }
@@ -1493,7 +1556,8 @@ mod tests {
         let mut gen_ = MtpBatchedGenerator::new(target, Box::new(drafter), 4);
         let out = gen_
             .run_batched(&[vec![1], vec![2]], &SamplingConfig::greedy(), 1)
-            .expect("max_tokens = 1 must succeed");
+            .expect("max_tokens = 1 must succeed")
+            .expect("no row is cancelled");
         assert_eq!(out.tokens[0], vec![100]);
         assert_eq!(out.tokens[1], vec![200]);
     }
@@ -1520,7 +1584,8 @@ mod tests {
         let mut gen_ = MtpBatchedGenerator::new(target, Box::new(drafter), 4);
         let out = gen_
             .run_batched(&[vec![1], vec![2]], &SamplingConfig::greedy(), 5)
-            .expect("batched MTP must complete");
+            .expect("batched MTP must complete")
+            .expect("no row is cancelled");
         assert_eq!(out.tokens[0], vec![100], "row 0 froze on EOS seed");
         assert_eq!(out.tokens[1].len(), 5, "row 1 continued normally");
     }
@@ -1555,5 +1620,105 @@ mod tests {
         assert!((stats.decode_tok_per_sec - 8.0).abs() < 1e-9);
         let bonus_only = build_stats(&[vec![1], vec![2]], Duration::from_millis(500));
         assert_eq!(bonus_only.decode_tok_per_sec, 0.0);
+    }
+
+    /// Issue #4307: a row cancelled during a round leaves at the next one, and
+    /// the other rows emit what they emit without the cancel. Once every row is
+    /// cancelled the loop ends.
+    #[test]
+    fn a_cancelled_row_leaves_the_others_unchanged() {
+        const ROUND: usize = 2;
+        let run = |cancelled_rows: &[usize]| {
+            let flags: Vec<Arc<AtomicBool>> = (0..3).map(|_| Arc::default()).collect();
+            let clients: Vec<_> = cancelled_rows.iter().map(|&r| flags[r].clone()).collect();
+            // Every row repeats one target block; row `r` gets `r` proposals
+            // of it right each round.
+            let block = |r: usize| (0..4).map(|i| (10 * r + i) as i32).collect::<Vec<i32>>();
+            let script = (0..3).map(|r| vec![block(r)]).collect();
+            let target = BatchedMockTarget::new(vec![100, 200, 300], script, vec![], vec![0; 3]);
+            let mut round = 0;
+            let drafter = BatchedMockDrafter::new(move |bonus: &[i32], bs: usize| {
+                round += 1;
+                if round == ROUND {
+                    clients
+                        .iter()
+                        .for_each(|c| c.store(true, Ordering::Relaxed));
+                }
+                (0..bonus.len())
+                    .map(|r| {
+                        let mut row = block(r)[..bs - 1].to_vec();
+                        row.iter_mut().skip(r).for_each(|token| *token = 999);
+                        row
+                    })
+                    .collect()
+            });
+            let mut gen_ =
+                MtpBatchedGenerator::new(target, Box::new(drafter), 4).with_row_cancel(flags);
+            let out = gen_
+                .run_batched(
+                    &[vec![1, 2], vec![3, 4], vec![5, 6]],
+                    &SamplingConfig::greedy(),
+                    // A multiple of every row's tokens per round, plus the
+                    // seed, so the scripted blocks do not depend on where the
+                    // block width narrows.
+                    13,
+                )
+                .expect("batched MTP round loop must not fail")
+                .expect("no row is cancelled");
+            let rounds = gen_.target().verify_log.borrow().len();
+            (out.tokens, rounds)
+        };
+        let (whole, whole_rounds) = run(&[]);
+        assert!(whole_rounds > ROUND);
+        assert!(whole.iter().all(|row| row.len() == 13), "{whole:?}");
+        for row in 0..3 {
+            let (tokens, _) = run(&[row]);
+            for other in (0..3).filter(|&other| other != row) {
+                assert_eq!(tokens[other], whole[other], "row {other}");
+            }
+            // The seed, then `row + 1` tokens in each of the two rounds.
+            assert_eq!(tokens[row], whole[row][..1 + ROUND * (row + 1)]);
+        }
+        let (_, rounds) = run(&[0, 1, 2]);
+        assert_eq!(rounds, ROUND, "no round after the last row left");
+    }
+
+    /// Issue #4377: a row whose client left during the prefill emits nothing,
+    /// not even the bonus the target returned for it, and the other rows emit
+    /// what they emit without the cancel. A window whose rows all left returns
+    /// no output and drafts nothing.
+    #[test]
+    fn a_row_cancelled_before_the_prefill_ends_emits_nothing() {
+        let run = |cancelled_rows: &[usize]| {
+            let flags: Vec<Arc<AtomicBool>> = (0..3).map(|_| Arc::default()).collect();
+            for &row in cancelled_rows {
+                flags[row].store(true, Ordering::Relaxed);
+            }
+            let script = (0..3).map(|r| vec![vec![10 * r, 1, 2, 3]]).collect();
+            let target = BatchedMockTarget::new(vec![100, 200, 300], script, vec![], vec![0; 3]);
+            let drafter =
+                BatchedMockDrafter::new(|b: &[i32], bs: usize| vec![vec![999; bs - 1]; b.len()]);
+            let mut gen_ =
+                MtpBatchedGenerator::new(target, Box::new(drafter), 4).with_row_cancel(flags);
+            let out = gen_
+                .run_batched(
+                    &[vec![1, 2], vec![3, 4], vec![5, 6]],
+                    &SamplingConfig::greedy(),
+                    5,
+                )
+                .expect("the window runs");
+            let rounds = gen_.target().verify_log.borrow().len();
+            (out.map(|out| out.tokens), rounds)
+        };
+        let whole = run(&[]).0.expect("no row is cancelled");
+        assert!(whole.iter().all(|row| row.len() == 5), "{whole:?}");
+        for row in 0..3 {
+            let tokens = run(&[row]).0.expect("two rows are left");
+            for other in 0..3 {
+                let expected: &[i32] = if other == row { &[] } else { &whole[other] };
+                assert_eq!(tokens[other], expected, "row {row} left, row {other}");
+            }
+        }
+        assert_eq!(run(&[0, 1, 2]), (None, 0));
     }
 }

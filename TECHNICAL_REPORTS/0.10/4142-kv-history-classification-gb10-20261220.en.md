@@ -1,4 +1,4 @@
-# PR #4142 - Classify plain versus block-built KV history per element
+# Technical Report: PR #4142 - Classify plain versus block-built KV history per element
 
 **Date**: 2026-12-20
 **Status**: Complete (closes #4121)

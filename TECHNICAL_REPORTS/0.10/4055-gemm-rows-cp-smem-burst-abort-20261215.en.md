@@ -1,7 +1,6 @@
-# PR #4055 - Fit the gemm_rows_cp ring in GB10 shared memory and log burst declines
+# Technical Report: PR #4055 - Fit the gemm_rows_cp ring in GB10 shared memory and log burst declines
 
 **Date**: 2026-12-15
-**Reviewer**: -
 **Status**: Partial (open PR at the time of writing; closes #4036, whose #3960 re-measurement item stays with #3960; ROCm and Metal not run)
 **Languages**: CUDA C++ (MLX overlay), Rust, Markdown
 **Risk Level**: Medium (CUDA multi-row bf16/f16 matmul launch path on every sm_80+ device; output is unchanged by design)

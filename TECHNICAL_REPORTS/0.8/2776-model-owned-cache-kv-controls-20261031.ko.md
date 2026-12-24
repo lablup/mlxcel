@@ -1,6 +1,6 @@
-# PR #2776: 모델 소유 cache에 KV mode, KV bound, release 적용
+# 기술 보고서: PR #2776 - 모델 소유 cache에 KV mode, KV bound, release 적용
 
-**날짜**: 2026-10-31 (merge 전에 작성, 작성 시점의 PR은 open draft)
+**작성일**: 2026-10-31 (merge 전에 작성, 작성 시점의 PR은 open draft)
 **상태**: 리뷰 중
 **언어**: Rust, Markdown
 **위험도**: 낮음에서 중간 (operator가 요청하면 8개 family가 quantized KV를 저장하기 시작하므로 FP16이 아닌 mode에서 수치가 바뀐다. KV bound와 `--context-shift`를 함께 쓰는 모든 model-owned family는 이제 bound를 넘어 자라지 않고 bound에서 멈춘다)

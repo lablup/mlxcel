@@ -103,7 +103,7 @@ observer는 `#[cfg(any(test, feature = "test-utils"))]`로 제한된다. product
 
 다음 로컬 gate가 통과했다.
 
-- `cargo test --profile test-fast --features metal,accelerate --lib vision::encoders::qwen3_vl::` — 8개 통과, 1개 ignored.
+- `cargo test --profile test-fast --features metal,accelerate --lib vision::encoders::qwen3_vl::`: 8개 통과, 1개 ignored.
 - ignored `dump_north_micro_vision_stage_tensors` 테스트를 실제 체크포인트에 실행해 오라클 헬퍼가 읽은 manifest를 생성했다.
 - `/private/tmp/qwen3vl-oracle-1738/bin/python scripts/tools/qwen3_vl_stage_oracle_compare.py compare --model models/North-Micro-Vision-Instruct-4bit-f32 --rust-dump /private/tmp/qwen3vl-stage-1738-final --model-dtype f32 --input-dtype f32`가 3절의 측정값을 재현하고 오라클 provenance를 검증했다.
 - `cargo check --lib --tests --features metal,accelerate`.

@@ -40,6 +40,8 @@ mod last_row_logits_stateful_tests;
 #[cfg(test)]
 mod last_row_logits_tests;
 #[cfg(test)]
+mod longrope_verify_block_tests;
+#[cfg(test)]
 mod mixtral_style_batched_decode_tests;
 #[cfg(test)]
 pub(crate) mod padded_prefill_parity_tests;
@@ -49,6 +51,8 @@ pub(crate) mod popular_dense_batched_decode_tests;
 pub(crate) mod qwen_vl_batched_decode_test_support;
 #[cfg(test)]
 mod rope_scaling_families_tests;
+#[cfg(test)]
+mod row_invariant_qmv_glimmer_tests;
 #[cfg(test)]
 pub(crate) mod vlm_family_batched_decode_test_support;
 #[cfg(test)]
@@ -74,6 +78,8 @@ pub(crate) mod model_owned;
 pub(crate) mod modelopt_mixed_precision;
 pub mod multimodal_placeholders;
 pub mod pooled_model;
+#[cfg(test)]
+pub(crate) mod prefill_test_support;
 pub(crate) mod qwen_mrope_state;
 pub(crate) mod recurrent_batch;
 pub(crate) mod recurrent_snapshot;
@@ -601,10 +607,11 @@ pub use recurrent_gemma::GriffinModel;
 pub use ricursive::{RicursiveModel, RicursiveWrapper};
 pub use rwkv7::Rwkv7;
 pub(crate) use sanitize::{
-    Gemma4WeightBacking, config_has_quantization_metadata, is_modelopt_nvfp4_text_checkpoint,
-    load_gemma4_text_weights_with_backing, load_gemma4_unified_weights_with_backing,
-    load_gemma4_vlm_weights_with_backing, merge_modelopt_nvfp4_quantization,
-    sanitize_gemma4_nvfp4_weights, sanitize_modelopt_nvfp4_weights, strip_gemma4_kv_shared_weights,
+    Gemma4WeightBacking, config_has_quantization_metadata, inherit_config_keys_if_missing,
+    is_modelopt_nvfp4_text_checkpoint, load_gemma4_text_weights_with_backing,
+    load_gemma4_unified_weights_with_backing, load_gemma4_vlm_weights_with_backing,
+    merge_modelopt_nvfp4_quantization, sanitize_gemma4_nvfp4_weights,
+    sanitize_modelopt_nvfp4_weights, strip_gemma4_kv_shared_weights,
 };
 // The only consumer outside `sanitize` is the diagnostics-gated Molmo2 vision
 // reference loader, so an unconditional re-export is dead in a default build
@@ -2329,7 +2336,7 @@ mod limite_tests;
 mod laguna_dflash_tests;
 #[cfg(test)]
 #[path = "laguna_tests.rs"]
-mod laguna_tests;
+pub(crate) mod laguna_tests;
 
 #[cfg(test)]
 #[path = "granitemoehybrid_tests.rs"]

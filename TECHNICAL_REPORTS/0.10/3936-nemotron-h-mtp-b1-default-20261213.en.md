@@ -1,7 +1,6 @@
-# PR #3936: Default the Nemotron-H B=1 MTP burst on for CUDA
+# Technical Report: PR #3936 - Default the Nemotron-H B=1 MTP burst on for CUDA
 
 **Date**: 2026-12-13
-**Reviewer**: -
 **Status**: Needs Follow-up (open at the time of writing; closes #3929; measured on GB10 sm_121 only; the cause of a last-two-token difference after the adaptive profiling window without `MLXCEL_SDPA_DETERMINISTIC=1` is not isolated)
 **Languages**: Rust, Markdown
 **Risk Level**: Medium (a default changes: a server launched with a Nemotron-H drafter on CUDA now runs the speculative burst where it ran classic decode; every persisted MTP hint on every host is invalidated once)
@@ -199,7 +198,7 @@ Persisted hint `version` field 3 to 4; schema otherwise unchanged.
 
 **Concept:** A static default that only "applies when adaptive is off" also decides every ambiguous adaptive window.
 
-**Application in this PR:** Nemotron's estimate sits 0.2 above the enable floor, so the static default was one workload shift away from deciding it. The PR treats the static path as a first-class decision and validates it on its own (`MLXCEL_MTP_ADAPTIVE=0`, with and without `MLXCEL_GEMV_ROWS=0`).
+**Application in this PR:** Nemotron's estimate sits 0.2 above the enable floor, so the static default was one workload shift away from deciding it. The PR treats the static path as an explicit decision and validates it on its own (`MLXCEL_MTP_ADAPTIVE=0`, with and without `MLXCEL_GEMV_ROWS=0`).
 
 ### 5.3 Byte identity has to be scoped to its conditions
 

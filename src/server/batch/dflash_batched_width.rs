@@ -12,99 +12,98 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The verify width of a batched DFlash window, and the startup warm of the
-//! exactness gates behind it (issue #4172).
+//! The verify widths of a multi-request DFlash window, and the startup warm of
+//! the exactness gates behind them (issues #4172 and #4260).
 //!
-//! A batched window settles on one ceiling width, but its round loop narrows
-//! the block near the end of the emission budget, so every width from 2 up
-//! to the ceiling has to pass the gates, not only the ceiling. The probes
-//! behind those gates run a past-window draw that takes seconds on a 30B
-//! target, so they run once at worker startup ([`warm_batched_dflash_gates`])
-//! and the request path only reads their memoized verdicts
-//! ([`GateMode::CachedOnly`]): a window size the warm did not cover declines
-//! to classic decode instead of stalling every queued request behind a probe.
+//! A Muse Glimmer window loses rows as its requests finish, and its round
+//! loop picks a width for whatever row count is left, so the gate answers per
+//! row count: [`row_window_widths`] lists the widths that passed at each one.
+//! The loop drafts at those widths and no other. The probes behind the gates
+//! run a past-window draw that takes seconds on a 30B target, so they run once
+//! at worker startup ([`warm_batched_dflash_gates`]) and the request path only
+//! reads their memoized verdicts ([`row_window_widths`]): a window size the
+//! warm did not cover declines to classic decode instead of stalling every
+//! queued request behind a probe.
 
-use super::dflash_target::DFlashTargetModel;
 use crate::LoadedModel;
 use crate::models::MuseGlimmerTextWrapper;
+use crate::models::muse_glimmer::{batched_verify_widths, probed_verify_widths};
 
-/// Whether a width lookup may run a probe.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum GateMode {
-    /// Run (and memoize) any probe that has no verdict yet: worker startup.
-    Probe,
-    /// Read memoized verdicts only; an unmeasured width counts as declined.
-    CachedOnly,
-}
-
-/// The widest of `widths` such that every width from 2 up to it passes
-/// `allows`, or `None` when even the narrowest candidate fails. `allows`
-/// answers `None` for an unmeasured width, which declines like a failure.
-///
-/// A width the round loop can narrow to that failed its probe would run
-/// unprobed under a wider ceiling, so a failure at `w` caps the window
-/// below `w` even when wider widths pass.
-pub(crate) fn widest_exact_width(
-    widths: &[usize],
-    mut allows: impl FnMut(usize) -> Option<bool>,
-) -> Option<usize> {
-    let ceiling = widths.iter().copied().max()?;
-    let mut exact_through = 1;
-    for width in 2..=ceiling {
-        if allows(width) != Some(true) {
-            break;
-        }
-        exact_through = width;
+/// The Muse Glimmer decoder behind `model`, the one target that serves windows
+/// of rows with separate caches.
+pub(crate) fn row_window_target(model: &LoadedModel) -> Option<&MuseGlimmerTextWrapper> {
+    match model {
+        LoadedModel::MuseGlimmer(m) => Some(m),
+        LoadedModel::MuseGlimmerVLM(m) => Some(&m.text),
+        _ => None,
     }
-    widths
-        .iter()
-        .copied()
-        .filter(|&width| width >= 2 && width <= exact_through)
-        .max()
 }
 
-/// The verify width a window of `batch` rows on `model` runs at, from
-/// [`DFlashTargetModel::batched_verify_widths`] under [`widest_exact_width`],
-/// or `None` when no width qualifies (or no DFlash-family drafter can drive
-/// `model`). Only Muse Glimmer offers more than one width; every other family
-/// answers with its B = 1 gate at the requested ceiling.
+/// The drafted widths `allows(rows, width)` passes for every row count up to
+/// `max_rows` (index 0 is empty), `requested` being the burst's ceiling. One
+/// row keeps the widths its own B = 1 burst picks from; more rows take
+/// [`batched_verify_widths`]. `allows` answers `None` for an unmeasured width,
+/// which declines like a failure.
+fn exact_widths(
+    max_rows: usize,
+    requested: usize,
+    mut allows: impl FnMut(usize, usize) -> Option<bool>,
+) -> Vec<Vec<usize>> {
+    (0..=max_rows)
+        .map(|rows| {
+            let candidates = match rows {
+                0 => Vec::new(),
+                1 => probed_verify_widths(requested),
+                _ => batched_verify_widths(requested),
+            };
+            candidates
+                .into_iter()
+                .filter(|&width| width >= 2 && allows(rows, width) == Some(true))
+                .collect()
+        })
+        .collect()
+}
+
+/// The widths a window of up to `max_rows` rows on `target` may draft at, per
+/// live row count, from the memoized verdicts alone: this never runs a probe,
+/// so the request path may ask it.
+///
+/// Used by: `dflash_rows::run_row_window` and [`batched_window_is_exact`].
+pub(crate) fn row_window_widths(
+    target: &MuseGlimmerTextWrapper,
+    max_rows: usize,
+    requested: u32,
+) -> Vec<Vec<usize>> {
+    exact_widths(max_rows, requested as usize, |rows, width| {
+        target.dflash_batched_exactness_cached(rows, width)
+    })
+}
+
+/// Whether a window of `rows` rows on `model` may draft at all under the
+/// temperature-0 contract: some width passed at that row count on Muse
+/// Glimmer (memoized verdicts only), the B = 1 gate at the requested ceiling
+/// on every other family.
 ///
 /// Used by: `speculative_burst::run_dflash_burst_batched` and the scheduler's
-/// window routing (both [`GateMode::CachedOnly`]), and
-/// [`warm_batched_dflash_gates`] ([`GateMode::Probe`]).
-pub(crate) fn batched_exact_width_for(
-    model: &LoadedModel,
-    batch: usize,
-    requested: u32,
-    mode: GateMode,
-) -> Option<u32> {
-    let widths =
-        <MuseGlimmerTextWrapper as DFlashTargetModel>::batched_verify_widths(requested as usize);
-    let width = match model {
-        LoadedModel::MuseGlimmerVLM(m) => widest_exact_width(&widths, |w| match mode {
-            GateMode::Probe => Some(m.batched_exactness_allows(batch, w)),
-            GateMode::CachedOnly => m.text.dflash_batched_exactness_cached(batch, w),
-        }),
-        LoadedModel::MuseGlimmer(m) => widest_exact_width(&widths, |w| match mode {
-            GateMode::Probe => Some(m.batched_exactness_allows(batch, w)),
-            GateMode::CachedOnly => m.dflash_batched_exactness_cached(batch, w),
-        }),
-        _ => {
-            return (super::speculative_burst::dflash_target_exactness_allows(
+/// window routing.
+pub(crate) fn batched_window_is_exact(model: &LoadedModel, rows: usize, requested: u32) -> bool {
+    match row_window_target(model) {
+        Some(target) => !row_window_widths(target, rows, requested)[rows].is_empty(),
+        None => {
+            super::speculative_burst::dflash_target_exactness_allows(
                 model,
                 requested as usize,
                 false,
-            ) == Some(true))
-            .then_some(requested);
+            ) == Some(true)
         }
-    };
-    width.map(|w| w as u32)
+    }
 }
 
-/// Run the batched exactness gates of every window size the worker can form
-/// (`2..=max_batch_size` rows) at `block_size`, so the request path finds a
-/// memoized verdict for each, and log one verdict line per window size. A
-/// no-op unless `model` is Muse Glimmer with batched windows enabled.
+/// Run the exactness gates of every window size the worker can form
+/// (`2..=max_batch_size` rows), drafted widths and the classic step the rows
+/// share, so the request path finds a memoized verdict for each; log one line
+/// per window size. A no-op unless `model` is Muse Glimmer with windows
+/// enabled.
 ///
 /// Used by: `BatchScheduler::with_speculative_dispatch` for a DFlash
 /// dispatch whose drafter drafts batched.
@@ -113,31 +112,48 @@ pub(crate) fn warm_batched_dflash_gates(
     max_batch_size: usize,
     block_size: u32,
 ) {
-    if !matches!(
-        model,
-        LoadedModel::MuseGlimmer(_) | LoadedModel::MuseGlimmerVLM(_)
-    ) || !crate::models::muse_glimmer::batched_dflash_enabled()
-    {
+    let Some(target) = row_window_target(model) else {
+        return;
+    };
+    if !crate::models::muse_glimmer::batched_dflash_enabled() {
         return;
     }
-    for batch in 2..=max_batch_size {
+    for rows in 2..=max_batch_size {
         let started = std::time::Instant::now();
-        match batched_exact_width_for(model, batch, block_size, GateMode::Probe) {
-            Some(width) => tracing::info!(
-                batch,
-                requested_block_size = block_size,
-                width,
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "DFlash batched window gate warmed: {batch}-row windows verify at width {width}"
-            ),
-            None => tracing::warn!(
-                batch,
+        let widths: Vec<usize> = batched_verify_widths(block_size as usize)
+            .into_iter()
+            .filter(|&width| width >= 2 && target.dflash_batched_exactness_allows(rows, width))
+            .collect();
+        if widths.is_empty() {
+            tracing::warn!(
+                rows,
                 requested_block_size = block_size,
                 elapsed_ms = started.elapsed().as_millis() as u64,
-                "DFlash batched window gate warmed: no width is exact at {batch} rows on this \
-                 host; {batch}-row windows decline to classic decode"
-            ),
+                "DFlash window gate warmed: no width is exact at {rows} rows on this host; \
+                 {rows}-row windows decline to classic decode"
+            );
+            continue;
         }
+        let shared_step = target.dflash_batched_exactness_allows(rows, 1);
+        tracing::info!(
+            rows,
+            requested_block_size = block_size,
+            ?widths,
+            shared_step,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "DFlash window gate warmed: {rows}-row windows draft at widths {widths:?}"
+        );
+    }
+}
+
+/// Drop the probe chains and prefilled caches the startup warm memoized on a Muse Glimmer target
+/// (issue #4185) once every verdict it serves from is cached. A no-op on any
+/// other model.
+///
+/// Used by: `BatchScheduler::with_speculative_dispatch`.
+pub(crate) fn release_probe_chains(model: &LoadedModel) {
+    if let Some(target) = row_window_target(model) {
+        target.release_probe_chains();
     }
 }
 

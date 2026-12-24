@@ -1,7 +1,6 @@
-# PR #3867: Add GLM-5 Next VLM with image and video input
+# Technical Report: PR #3867 - Add GLM-5 Next VLM with image and video input
 
 **Date**: 2026-12-11
-**Reviewer**: -
 **Status**: Completed (closes #2403; follow-ups split into #3879 and #3880)
 **Languages**: Rust, Python (fixture generator and oracle script), Jinja
 **Risk Level**: Medium (new model family; shared code changes are a `KdaSpec` extraction in Kimi K3, one chat-template branch and `Used by:` comments)

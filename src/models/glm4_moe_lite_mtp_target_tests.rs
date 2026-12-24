@@ -204,7 +204,7 @@ fn tiny_weights() -> WeightMap {
     w
 }
 
-fn tiny_model() -> Glm4MoeLiteModel {
+pub(crate) fn tiny_model() -> Glm4MoeLiteModel {
     let _runtime = crate::initialize_runtime();
     Glm4MoeLiteModel::from_weights(&tiny_weights(), &tiny_args()).expect("tiny model builds")
 }
@@ -345,8 +345,15 @@ fn prefill_and_seed_reports_prompt_offset_and_full_hidden() {
     let adapter = Glm4MoeLiteMtpTargetAdapter::new(&model, None);
     let prompt = [3_i32, 5, 7, 2];
     let sampler = SamplingConfig::greedy();
-    let (bonus, seed, lp) =
-        adapter.prefill_and_seed(&prompt, &sampler, &[], &LogprobsConfig::default());
+    let (bonus, seed, lp) = adapter
+        .prefill_and_seed(
+            &prompt,
+            &sampler,
+            &[],
+            &LogprobsConfig::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .expect("the prefill is not cancelled");
     assert!((0..VOCAB).contains(&bonus));
     assert!(lp.is_none());
     assert_eq!(seed.kv_offset, prompt.len());
@@ -373,7 +380,15 @@ fn prefill_and_seed_reports_prompt_offset_and_full_hidden() {
     assert_eq!(bonus as usize, argmax(&last));
 
     // A second prefill starts from a fresh slot rather than appending.
-    let _ = adapter.prefill_and_seed(&prompt, &sampler, &[], &LogprobsConfig::default());
+    let _ = adapter
+        .prefill_and_seed(
+            &prompt,
+            &sampler,
+            &[],
+            &LogprobsConfig::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .expect("the prefill is not cancelled");
     assert_eq!(
         layer_offsets(&model, None),
         vec![prompt.len() as i32; LAYERS]
@@ -395,7 +410,15 @@ fn verify_finalize_trims_every_layer_to_accepted_prefix() {
 
     for accepted in 0..block_size {
         let adapter = Glm4MoeLiteMtpTargetAdapter::new(&model, seq_id);
-        let (bonus, _seed, _) = adapter.prefill_and_seed(&prompt, &sampler, &[], &logprobs);
+        let (bonus, _seed, _) = adapter
+            .prefill_and_seed(
+                &prompt,
+                &sampler,
+                &[],
+                &logprobs,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .expect("the prefill is not cancelled");
         let verify_input = [bonus, 4, 13];
         let out = adapter.verify_forward(&verify_input, &sampler, &logprobs, 0);
         assert_eq!(out.target_tokens.len(), block_size);
@@ -445,7 +468,15 @@ fn verify_forward_target_tokens_are_the_classic_greedy_tokens() {
     let sampler = SamplingConfig::greedy();
     let logprobs = LogprobsConfig::default();
     let adapter = Glm4MoeLiteMtpTargetAdapter::new(&model, None);
-    let (bonus, _seed, _) = adapter.prefill_and_seed(&prompt, &sampler, &[], &logprobs);
+    let (bonus, _seed, _) = adapter
+        .prefill_and_seed(
+            &prompt,
+            &sampler,
+            &[],
+            &logprobs,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .expect("the prefill is not cancelled");
     let verify_input = [bonus, 4, 13];
     let out = adapter.verify_forward(&verify_input, &sampler, &logprobs, 0);
 

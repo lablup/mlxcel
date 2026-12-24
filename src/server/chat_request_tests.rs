@@ -4901,3 +4901,15 @@ mod phi4mm_prompt {
         }
     }
 }
+
+#[tokio::test]
+async fn a_video_task_panic_message_stays_out_of_the_rejection() {
+    let err = crate::server::panic_report::tests::panicked_task().await;
+    match super::video_task_failure(&err) {
+        super::VideoFramesError::Rejected(message) => assert_eq!(
+            message,
+            "Video frame extraction task failed: the video decode failed"
+        ),
+        super::VideoFramesError::Cancelled => panic!("the variant must not change"),
+    }
+}

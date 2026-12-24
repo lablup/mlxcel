@@ -22,7 +22,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
@@ -61,7 +60,7 @@ pub(crate) fn compiler_version_output(compiler: &Path) -> Result<String, String>
     {
         return Ok(version.clone());
     }
-    let output = Command::new(compiler)
+    let output = crate::tool_process::tool_command(compiler)
         .arg("--version")
         .output()
         .map_err(|error| format!("run {} --version: {error}", compiler.display()))?;

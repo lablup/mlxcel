@@ -1,7 +1,9 @@
-# PR #3508: SIGTERM과 SIGINT에서 graceful drain 수행
+# 기술 보고서: PR #3508 - SIGTERM과 SIGINT에서 graceful drain 수행
 
-**날짜**: 2026-11-29
+**작성일**: 2026-11-29
 **상태**: `42a391c6b`로 머지됨(closes #3483, 에픽 #3488의 일부). 19개 파일, +1552 / -82. 머지 전 M1 Ultra에서 검증했으며, 머지 시점에 Linux CUDA는 검증되지 않았음(4절 참고)
+**언어**: Rust
+**위험도**: 낮음
 
 ## 요약
 

@@ -1,7 +1,6 @@
-# PR #3612: Kimi-Linear on OpenXLA: KDA delta mixer, MLA, and sigmoid MoE
+# Technical Report: PR #3612 - Kimi-Linear on OpenXLA: KDA delta mixer, MLA, and sigmoid MoE
 
 **Date**: 2026-12-01
-**Reviewer**: -
 **Status**: PR open (closes #3354, epic #564). Pre-merge report, committed under `.keep-reports`. Validated on IREE `local-task` and `hip` against a committed synthetic checkpoint. There is no real-checkpoint gate: only the 48B-A3B checkpoint exists and it does not fit the 31 GiB host. The production-width prefill also does not fit today (section 5).
 **Languages**: Rust, StableHLO, Python
 **Risk Level**: Medium

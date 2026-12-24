@@ -1,6 +1,6 @@
-# PR #2753: 원격 파이프라인 stage 오류 시 코디네이터가 아닌 요청 하나만 실패
+# 기술 보고서: PR #2753 - 원격 파이프라인 stage 오류 시 코디네이터가 아닌 요청 하나만 실패
 
-**날짜**: 2026-10-30 (머지 전 작성, PR은 draft 상태로 열려 있음)
+**작성일**: 2026-10-30 (머지 전 작성, PR은 draft 상태로 열려 있음)
 **상태**: 8c1a9af3에서 구현 완료, c76b0ce0에서 origin/main(99b3e563)을 병합함. PR 본문의 로컬 게이트는 8c1a9af3에서 GB10(spark-102) 기준 통과. 작성 시점에 병합된 head에서 두 번째 로컬 게이트가 실행 중이었고 호스팅 CI는 일부 대기 중이었음(`2-host logical`, `cargo-clippy`, `CPU-only link`, `OpenXLA feature compile`, `WebUI installed artifact`)
 **언어**: Rust, Markdown
 **위험도**: 낮음 (wire 변경 없음. 두 가지 실패 유형의 오류 문구가 바뀜. `LanguageModel`에 provided method 세 개, `EngineError`에 variant 두 개가 추가되므로, workspace 밖에서 `EngineError`를 exhaustive `match`하는 코드는 arm을 추가해야 함)
@@ -17,7 +17,7 @@ PR #2753(#2727 해결)은 원격 파이프라인에서 코디네이터 전체가
 
 `LanguageModel`의 forward API는 infallible이었다. `forward_with_sequence_id`와 `forward_batched_with_ids`는 `Result`가 아니라 `MlxArray`를 반환한다. `PipelineServerModel`은 이 메서드를 `Result`를 반환하는 `RemotePipelineRuntime::forward_sequence`와 `forward_batched` 위에 구현했고, 모든 `Err`를 `panic!("pipeline forward failed for sequence ...")`(`server_runtime.rs:169`)로 바꿨다. model worker 스레드는 `run_core_thread_or_abort` 아래에서 돌며, 이 wrapper의 목적은 panic을 "불변식이 깨졌으니 프로세스를 abort한다"는 의미로 만드는 것이다. 그래서 stage 하나의 실패가 코디네이터와 그 위의 모든 요청을 함께 무너뜨렸다.
 
-runtime은 stage의 `Error` 응답, 전송 오류, `stage_timeout` 만료에 대해 `Err`를 반환한다. 이 문제가 견고성 문제를 넘어 보안 문제인 이유는 마지막 경우 때문이다. AEAD 인증에 실패한 프레임은 연결을 닫고, exchange는 `stage_timeout`(`startup.rs` 기준 30초)까지 기다린 뒤 실패하며, 코디네이터는 abort된다. secret이 없는 경로상 공격자가 원할 때마다 이를 일으킬 수 있었다.
+runtime은 stage의 `Error` 응답, 전송 오류, `stage_timeout` 만료에 대해 `Err`를 반환한다. 이 문제가 일반 안정성 문제를 넘어 보안 문제인 이유는 마지막 경우 때문이다. AEAD 인증에 실패한 프레임은 연결을 닫고, exchange는 `stage_timeout`(`startup.rs` 기준 30초)까지 기다린 뒤 실패하며, 코디네이터는 abort된다. secret이 없는 경로상 공격자가 원할 때마다 이를 일으킬 수 있었다.
 
 ### 1.2 거부된 prepare에 "Server busy" 라벨이 붙고 stage 주소가 노출되었다 (보안, 정보 노출)
 

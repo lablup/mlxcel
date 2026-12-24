@@ -183,7 +183,10 @@ impl BatchScheduler {
         // `seq`; siblings must (1) be speculative-eligible, (2) have the
         // same prompt length, (3) have the same `max_tokens`, and (4)
         // share the same sampling config — the batched round loop takes
-        // one sampler and one per-row budget for the whole window. B>1
+        // one sampler and one per-row budget for the whole window. A Muse
+        // Glimmer DFlash window drops (2) and (3): its rows keep their own
+        // caches and budgets (issue #4260), up to a prompt length bound
+        // (`row_window_admits_prompt`). B>1
         // also excludes requests whose response payloads need per-row
         // data that batched round loops do not return yet (for example
         // logprobs), leaving them on the B=1 burst arm. The window cap
@@ -203,6 +206,13 @@ impl BatchScheduler {
         // valid lengths so greedy parity is preserved.
         let allow_ragged =
             crate::server::batch::speculative_burst::mtp_batched_ragged_window_enabled();
+        let rows_may_differ = matches!(
+            self.speculative_dispatch,
+            crate::server::SpeculativeDispatch::DFlash { .. }
+        ) && crate::server::batch::dflash_target::row_window_serves(
+            self.engine.model(),
+            &self.speculative_drafter_slot,
+        );
         let collect_window =
             max_batch_size > 1 && head_can_join_batched && self.dispatch_runs_batched_window();
         let window: Vec<SequenceInfo> = if collect_window {
@@ -219,9 +229,15 @@ impl BatchScheduler {
             let extra =
                 self.prefill_queue
                     .drain_matching_window(head_lane, max_extra, |candidate| {
-                        (allow_ragged || candidate.prompt_tokens.len() == head_prompt_len)
+                        (allow_ragged
+                            || (rows_may_differ
+                                && crate::server::batch::dflash_target::row_window_admits_prompt(
+                                    head_prompt_len,
+                                    candidate.prompt_tokens.len(),
+                                ))
+                            || candidate.prompt_tokens.len() == head_prompt_len)
                         && candidate.lora_scales == head_lora
-                        && candidate.max_tokens == head_max_tokens
+                        && (rows_may_differ || candidate.max_tokens == head_max_tokens)
                         && crate::server::batch::speculative_burst::sampling_config_eq(
                             &candidate.sampling,
                             &head_sampling,
@@ -330,6 +346,7 @@ impl BatchScheduler {
                 prefill_boundary: mlxcel_core::prefill_plan::PrefillSplits::NONE,
                 context_bound,
                 prefill_boundaries,
+                prefill_capture: None,
             };
             match crate::server::batch::speculative_burst::try_run_burst_batched(ctx, window) {
                 Ok(crate::server::batch::speculative_burst::BatchedBurstFinalized { rows }) => {
@@ -435,6 +452,20 @@ impl BatchScheduler {
             let prefill_boundary = self.snapshot_splits(&seq);
             let context_bound = self.context_bound();
             let prefill_chunk_size = self.speculative_prefill_chunk();
+            // The prompt-cache capture classic prefill would store (#3922,
+            // #4228), built only when this burst's adapter takes it (the
+            // Qwen3.8-Flash-Next MTP arm). Stored once the burst has
+            // released the pool.
+            let mut burst_capture =
+                super::burst_prefill_capture::legacy_burst_takes_prefill_capture(
+                    self.engine.model(),
+                    &self.speculative_dispatch,
+                )
+                .then(|| self.burst_prefill_capture(&seq))
+                .flatten();
+            let prefill_capture = burst_capture
+                .as_ref()
+                .map(super::burst_prefill_capture::BurstPrefillCapture::as_prefill_capture);
             let (model, pool) = self.engine.parts_mut();
             let ctx = crate::server::batch::speculative_burst::BurstContext {
                 model,
@@ -455,9 +486,17 @@ impl BatchScheduler {
                 prefill_boundary,
                 context_bound,
                 prefill_boundaries: Vec::new(),
+                prefill_capture,
             };
             match crate::server::batch::speculative_burst::try_run_burst_b1(ctx, seq) {
                 Ok(finalized) => {
+                    // A burst that ended in an error, a cancelled prefill
+                    // included, returns no prompt and donates nothing.
+                    if let Some(capture) = burst_capture.take()
+                        && !finalized.prompt_tokens.is_empty()
+                    {
+                        self.store_burst_prefill_capture(capture);
+                    }
                     self.finish_speculative_b1(finalized);
                     None
                 }
@@ -760,10 +799,32 @@ impl BatchScheduler {
         msg: &str,
         burst_start: Instant,
     ) {
+        self.end_speculative_slice_start(seq, format!("Speculative burst: {msg}"), burst_start);
+    }
+
+    /// End a slice start whose prefill the client's cancel stopped (issue
+    /// #4377), as `BurstOutcome::Cancelled` ends a burst. The caller has put
+    /// the drafter back.
+    pub(super) fn cancel_speculative_slice_start(
+        &mut self,
+        seq: SequenceInfo,
+        burst_start: Instant,
+    ) {
+        crate::server::batch::speculative_burst::log_mtp_prefill_stopped();
+        let msg = crate::server::batch::speculative_burst::REQUEST_CANCELLED;
+        self.end_speculative_slice_start(seq, msg.to_string(), burst_start);
+    }
+
+    /// Send `client_msg` as the request's error event and release its
+    /// sequence. There is no job, so there is nothing to donate or profile.
+    fn end_speculative_slice_start(
+        &mut self,
+        seq: SequenceInfo,
+        client_msg: String,
+        burst_start: Instant,
+    ) {
         let seq_id = seq.seq_id;
-        let _ = seq
-            .response_tx
-            .send(GenerateEvent::Error(format!("Speculative burst: {msg}")));
+        let _ = seq.response_tx.send(GenerateEvent::Error(client_msg));
         drop(seq);
         let wall_ms = burst_start.elapsed().as_secs_f64() * 1000.0;
         self.finish_speculative_b1(crate::server::batch::speculative_burst::BurstFinalized {

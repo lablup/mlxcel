@@ -1,4 +1,4 @@
-# PR #2772: Re-probe down prefill peers before answering 503
+# Technical Report: PR #2772 - Re-probe down prefill peers before answering 503
 
 **Date**: 2026-10-31 (written before merge; the PR is open as a draft)
 **Status**: Implementation complete at 7726ef31 on top of base bebdd62c, then merged with origin/main at 57b9f9e5 (brings in #2769 at ab7b8509, which touches none of this PR's code). The local gate in the PR body passed on GB10 (spark-102) at 7726ef31. At the time of writing a second local gate was running in the worktree and hosted CI was partly pending (including `cargo-fmt`, `cargo-clippy`, `cargo-deny`, `CPU-only link`, `OpenXLA feature compile`, `python tooling tests`, `WebUI bundle`, `WebUI installed artifact`)

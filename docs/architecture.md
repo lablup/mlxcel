@@ -11,7 +11,9 @@ focused modules.
 src/
 ├── main.rs                      # `mlxcel` CLI schema and subcommand routing
 ├── bin/mlx_server.rs            # standalone `mlxcel-server` binary
+├── cli/                         # shared CLI flag groups
 ├── commands/                    # CLI subcommand handlers
+├── downloader/                  # Hugging Face downloader and local model store
 ├── execution/                   # runtime/device and sampling helpers
 ├── model_metadata.rs            # model-kind and loading-policy descriptors
 ├── backend/                     # ComputeBackend seam: which engine executes forward()
@@ -20,14 +22,24 @@ src/
 ├── loaded_model_capabilities.rs # multimodal capability routing
 ├── models/                      # text model implementations and detection
 ├── multimodal/                  # shared multimodal prompt/runtime helpers
-├── vision/                      # vision encoders, processors, connectors
-├── audio/                       # audio encoder support
+├── vision/                      # vision encoders, processors, connectors, dense prediction
+├── audio/                       # audio encoder, STT/TTS, and realtime codec support
+├── embeddings/                  # embedding models, pooling, and micro-batching
+├── rerank/                      # cross-encoder, generative, and late-interaction rerankers
+├── decision/                    # typed decision models (`mlxcel decide`, `/v1/decisions`)
+├── token_classification/        # BIO/BIOES token tagging and span extraction
+├── imagegen/                    # diffusion image generation and editing
+├── musicgen/                    # ACE-Music generation pipeline
+├── diffusion/                   # block-diffusion text generation
 ├── server/                      # HTTP server, request translation, scheduler
-├── distributed/                 # TP/PP/DI config, transports, registries
+├── webui/                       # bundled administrative WebUI assets and routes
+├── distributed/                 # TP/PP/DI config, transports, external prefix, registries
 ├── tokenizer/                   # tokenizer loading helpers
 ├── lora/                        # LoRA adapter loading
 ├── lib/mlxcel-core/             # MLX C++ FFI crate and low-level generation primitives
+├── lib/mlxcel-mlx-pin/          # MLX-pin parser unit-test leaf crate
 ├── lib/mlxcel-model-spec/       # backend-neutral model facts shared by MLX and OpenXLA
+├── lib/mlxcel-surgery/          # load-time weight surgery (`--surgery`, default-on)
 ├── lib/mlxcel-xla/              # OpenXLA / IREE backend (default-off `xla-backend`)
 └── lib/mlxcelverse/             # mlxcelverse: MLX build, per-backend overlays, fused kernels
 ```
@@ -98,11 +110,13 @@ upstream MLX.
 - `config`: the two tolerant `config.json` readers, `parse_hf_config_json` (OpenXLA, quotes Python's `Infinity`/`NaN` only when strict parsing fails) and `sanitize_config_json` (MLX, rewrites them to finite numbers). They stay separate because they give a reader different values.
 - `config_defaults`: Hugging Face `LlamaConfig` and `MistralConfig` defaults for a LLaVA `text_config` that leaves fields implicit.
 - `dense_family`: the architecture facts of the dense decoder families (norm kind, block layout, query/key norm, RoPE layout and base rule, tie default), OLMo's config mapping and the NTK-alpha RoPE base. The OpenXLA dense family table (`mlxcel-xla`, `emitter/dense_family.rs`) reads one facts row per family, and the MLX `olmo`, `ernie4_5`, `glm4` and `hunyuan_v1_dense` models read the same values (#4194).
-- `expert_layout`: the per-expert MoE tensor names (`experts.{e}.{gate,up,down}_proj`, Mixtral's `experts.{e}.{w1,w3,w2}`) and the stacked `switch_mlp` name they restack into. The MLX `SwitchLinear` loader stacks them at load; the OpenXLA upload synthesizes the stacked tensor (#4191).
+- `expert_layout`: the per-expert MoE tensor names (`experts.{e}.{gate,up,down}_proj`, Mixtral's `experts.{e}.{w1,w3,w2}`) and the stacked `switch_mlp` name they restack into, plus the per-family stem of the stacked bank (`experts` for dots.llm1, gpt-oss and Llama 4). The MLX `SwitchLinear` loader stacks them at load; the OpenXLA upload synthesizes the stacked tensor (#4191).
 - `falcon_h1_layout`: the shapes-only Falcon-H1 muP layout classifier.
+- `kv_sharing`: which layer a KV-shared Gemma 3n / Gemma 4 layer reads its keys and values from, and the check that `layer_types` names every layer. Both backends count the shared tail with it (#4234, #4254).
 - `layout`: `depthwise_conv_orientation` (PyTorch `[C, 1, K]` or MLX `[C, K, 1]`) and the PyTorch-to-MLX conv axes, read by the PLaMo 2 and Gemma 3n sanitizers and by the OpenXLA checkpoint checks and upload.
 - `quant`: MLX quantization mode names and the runtime-free mode checks; the shape-only layout rules (`infer_quantization_bits`, `block_float_layout`, which `mlxcel-core`'s `MlxArray` wrappers call); the E2M1 / E4M3 / E8M0 scalar decoders the MLX sanitizers use; and `QuantPlan` / `QuantSpec`, a checkpoint's declared quantization (the mlx-lm block with its per-module overrides, or a Hugging Face `quant_method`) and its per-tensor resolution from a safetensors header (#4193). The OpenXLA backend builds a `QuantPlan` from `config.json`, refuses a `quant_method` (ModelOpt, fp8, ...) or a mode it cannot decode (mxfp8) by name before any weight loads, resolves every packed tensor from the headers (under the checkpoint's resolved root, with companions from any shard and per-expert tensors restacked, #4191), and dequantizes affine (2 to 8 bits), mxfp4 and nvfp4 at load; its packed in-graph paths keep only tensors whose own spec is the top-level affine pair. Backend capability (`QuantModeSupport`) stays in `mlxcel-core`.
 - `shard`: `is_plain_shard_name`, the rule every `model.safetensors.index.json` reader applies before joining a shard name onto the model directory.
+- `stop_tokens`: per-family stop and chat turn-end tokens (`<end_of_turn>`, `<|im_end|>`, `<|end|>`, ...). `loading::read_eos_token_ids` resolves them through the checkpoint tokenizer for the OpenXLA session and the MLX CLI and server; an MLX `eos_token_ids` override, which has no tokenizer, uses the ids of the family's reference vocabulary (#4190).
 - `tensor_names`: per-family wrapper roots (Qwen3.5 text under `model.language_model.`, `language_model.model.`, or `model.`; Gemma 3n under `model.` or at the top level). The MLX sanitize rewrites keys with `TensorFamily::to_canonical`; the OpenXLA loader calls `resolve_root` once per checkpoint and rewrites its expected names to that root, so a missing tensor still fails with its exact name (#4191).
 
 ## mlxcelverse: the MLX-side layer

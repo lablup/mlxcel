@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Packed MLX affine-quantized MoE expert bank (issue #3585).
+//! Packed MLX-quantized MoE expert bank (issue #3585).
 //!
-//! The loader keeps an expert bank's packed `U32` weight and its f16 / bf16
+//! The loader keeps an expert bank's packed `U32` weight and its f16, bf16 or f32
 //! `scales` / `biases` resident instead of dequantizing the bank to f32 at load
 //! (about 8x the device memory at 4 bits). Each routed bank arrives flattened to
 //! `[E, out * in_packed]` (packed) and `[E, out * n_groups]` (scales / biases),
@@ -22,6 +22,13 @@
 //! one expert and the existing rank-2 row gather and [`Builder::dequant_affine`]
 //! serve it unchanged. A shared-expert projection keeps the plain rank-2
 //! `[out, in_packed]` triple.
+//!
+//! An MXFP4 bank (gpt-oss, issue #4249) is the same without biases: `ui8` scales
+//! and [`Builder::dequant_mxfp4`]. [`PackedFormat`] is the only difference; the
+//! dispatches below do not depend on it.
+//!
+//! Every projection carries its own width and group ([`PackedExpertSpecs`], issue
+//! #4298), so a bank may mix 1, 2, 4 and 8-bit affine projections or layers.
 //!
 //! Two dispatches, chosen per graph kind ([`MoeDispatch`]):
 //!
@@ -36,14 +43,18 @@
 //!   chunk at a time. [`prefill_chunk_experts`] sizes the chunk from a transient
 //!   budget; `MLXCEL_XLA_MOE_PREFILL_CHUNK` overrides it for measurement.
 //!
-//! The in-graph dequant is bit-identical to the host `dequantize_affine`, so the
-//! only numeric difference from the f32 bank is the order the selected experts are
-//! summed in.
+//! The in-graph dequant is bit-identical to the host `dequantize_affine` and
+//! `dequantize_block_float`, so the only numeric difference from the f32 bank is
+//! the order the selected experts are summed in.
+
+use std::collections::BTreeMap;
+
+use mlxcel_model_spec::quant::QuantSpec;
 
 use super::builder::{Builder, Val};
 use super::config::MoeConfig;
 use super::model::Consts;
-use super::moe::{ExpertProj, MoeDispatch, MoeLayerW, add_bank_bias, expert_activation};
+use super::moe::{MoeDispatch, MoeLayerW, StoredWeight, add_bank_bias, expert_activation};
 use super::moe_routing::{self, Route};
 
 /// Environment override for the prefill expert chunk (experts per chunk).
@@ -54,17 +65,78 @@ pub(crate) const PREFILL_CHUNK_ENV: &str = "MLXCEL_XLA_MOE_PREFILL_CHUNK";
 /// 30B prefill near ten experts per chunk at the default context capacity.
 pub(crate) const PREFILL_CHUNK_BYTES: usize = 512 << 20;
 
-/// One MLX affine-quantized projection kept packed on device: a routed bank
-/// (`experts = Some(E)`, args flattened to `[E, out * cols]`) or a shared-expert
-/// projection (`experts = None`, args `[out, cols]`).
-pub(crate) struct PackedProj {
+/// One expert projection of a MoE layer. A relu2 expert has no gate: its `fc1`
+/// is `Up` and its `fc2` is `Down`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ExpertSlot {
+    /// The routed experts' gate projection.
+    Gate,
+    /// The routed experts' up projection.
+    Up,
+    /// The routed experts' down projection.
+    Down,
+    /// The shared expert's gate projection.
+    SharedGate,
+    /// The shared expert's up projection.
+    SharedUp,
+    /// The shared expert's down projection.
+    SharedDown,
+}
+
+impl ExpertSlot {
+    /// Whether the projection belongs to the shared expert, not the routed bank.
+    pub(crate) fn is_shared(self) -> bool {
+        matches!(self, Self::SharedGate | Self::SharedUp | Self::SharedDown)
+    }
+}
+
+/// The quantization of each packed expert projection, by layer, as the loader
+/// resolved it from the checkpoint's headers (issue #4298).
+pub type PackedExpertSpecs = BTreeMap<(usize, ExpertSlot), QuantSpec>;
+
+/// How the packed parts of a projection encode its weight.
+pub(crate) enum PackedFormat {
+    /// MLX affine `q * scale + bias`: f16, bf16 or f32 `scales` and `biases`.
+    Affine {
+        /// The per-group biases, of the scales' shape and type.
+        biases: Val,
+    },
+    /// MXFP4 (issue #4249): E2M1 values times `ui8` E8M0 group scales.
+    Mxfp4,
+}
+
+/// The stored operands of a packed projection, or the same rows of each.
+pub(crate) struct PackedParts {
     /// The packed `ui32` weight.
     pub packed: Val,
-    /// The per-group scales (f16 or bf16).
+    /// The per-group scales.
     pub scales: Val,
-    /// The per-group biases (f16 or bf16).
-    pub biases: Val,
-    /// Experts in a routed bank; `None` for a shared-expert projection.
+    /// The encoding, with any operand only it has.
+    pub format: PackedFormat,
+}
+
+impl PackedParts {
+    /// The parts with `f` applied to each operand (a gather, slice or reshape).
+    fn map(&self, mut f: impl FnMut(&Val) -> Val) -> Self {
+        Self {
+            packed: f(&self.packed),
+            scales: f(&self.scales),
+            format: match &self.format {
+                PackedFormat::Affine { biases } => PackedFormat::Affine { biases: f(biases) },
+                PackedFormat::Mxfp4 => PackedFormat::Mxfp4,
+            },
+        }
+    }
+}
+
+/// One MLX-quantized projection kept packed on device: a routed bank
+/// (`experts = Some(E)`, args flattened to `[E, out * cols]`) or one plain
+/// `[out, in]` matrix (`experts = None`, args `[out, cols]`): a shared-expert
+/// projection, or the per-layer token embedding table (issue #4250).
+pub(crate) struct PackedProj {
+    /// The packed weight, its scales and any biases.
+    pub parts: PackedParts,
+    /// Experts in a routed bank; `None` for a plain matrix.
     pub experts: Option<usize>,
     /// Output rows per expert.
     pub out: usize,
@@ -77,12 +149,16 @@ pub(crate) struct PackedProj {
 }
 
 impl PackedProj {
-    fn in_packed(&self) -> usize {
-        self.in_ * self.bits / 32
-    }
-
-    fn n_groups(&self) -> usize {
-        self.in_ / self.group_size
+    /// Dequantize rank-2 `parts` of this projection. The one place that reads
+    /// the storage format.
+    fn dequant(&self, b: &mut Builder, parts: &PackedParts) -> Val {
+        let PackedParts { packed, scales, .. } = parts;
+        match &parts.format {
+            PackedFormat::Affine { biases } => {
+                b.dequant_affine(packed, scales, biases, self.bits, self.group_size)
+            }
+            PackedFormat::Mxfp4 => b.dequant_mxfp4(packed, scales, self.group_size),
+        }
     }
 
     /// Dequantize a shared-expert projection to its `[out, in]` f32 weight.
@@ -91,55 +167,59 @@ impl PackedProj {
             self.experts.is_none(),
             "a routed bank is dequantized by rows"
         );
-        b.dequant_affine(
-            &self.packed,
-            &self.scales,
-            &self.biases,
-            self.bits,
-            self.group_size,
-        )
+        self.dequant(b, &self.parts)
     }
 
     /// Dequantize `m` routed-bank rows (already gathered or sliced to
     /// `[m, out * cols]`) to the `[m, out, in]` f32 expert weights.
-    fn dequant_rows(&self, b: &mut Builder, rows: [Val; 3], m: usize) -> Val {
-        let [packed, scales, biases] = rows;
-        let flat = m * self.out;
-        let packed = b.reshape(&packed, vec![flat, self.in_packed()]);
-        let scales = b.reshape(&scales, vec![flat, self.n_groups()]);
-        let biases = b.reshape(&biases, vec![flat, self.n_groups()]);
-        let w = b.dequant_affine(&packed, &scales, &biases, self.bits, self.group_size);
+    fn dequant_rows(&self, b: &mut Builder, rows: &PackedParts, m: usize) -> Val {
+        let rows = rows.map(|t| {
+            // A zero-width config emits a graph the compiler refuses, not a panic.
+            let cols = t.ty.shape[1].checked_div(self.out).unwrap_or(0);
+            b.reshape(t, vec![m * self.out, cols])
+        });
+        let w = self.dequant(b, &rows);
         b.reshape(&w, vec![m, self.out, self.in_])
     }
 
     /// The selected experts' `[M, out, in]` f32 weights for `idx` (`[M, 1]` i32).
-    fn gather(&self, b: &mut Builder, idx: &Val) -> Val {
-        let m = idx.ty.shape[0];
-        let rows = [&self.packed, &self.scales, &self.biases].map(|t| b.gather_rows_nd(t, idx));
-        self.dequant_rows(b, rows, m)
+    pub(crate) fn gather(&self, b: &mut Builder, idx: &Val) -> Val {
+        let rows = self.parts.map(|t| b.gather_rows_nd(t, idx));
+        self.dequant_rows(b, &rows, idx.ty.shape[0])
+    }
+
+    /// The rows `idx` (`[M, 1]` i32) of a plain matrix as `[M, in]` f32: only
+    /// the gathered rows are dequantized.
+    pub(crate) fn gather_matrix_rows(&self, b: &mut Builder, idx: &Val) -> Val {
+        debug_assert!(self.experts.is_none(), "a routed bank gathers experts");
+        let rows = self.parts.map(|t| b.gather_rows_nd(t, idx));
+        self.dequant(b, &rows)
     }
 
     /// Experts `[e0, e1)` of the bank as `[e1 - e0, out, in]` f32 weights.
-    fn slice(&self, b: &mut Builder, e0: usize, e1: usize) -> Val {
-        let rows = [&self.packed, &self.scales, &self.biases].map(|t| {
+    pub(crate) fn slice(&self, b: &mut Builder, e0: usize, e1: usize) -> Val {
+        let rows = self.parts.map(|t| {
             let cols = t.ty.shape[1];
             b.slice(t, &[(e0, e1), (0, cols)])
         });
-        self.dequant_rows(b, rows, e1 - e0)
+        self.dequant_rows(b, &rows, e1 - e0)
     }
 }
 
 /// A routed bank projection's packed operand.
-fn packed(proj: &ExpertProj) -> &PackedProj {
+fn packed(proj: &StoredWeight) -> &PackedProj {
     match proj {
-        ExpertProj::Packed(p) => p,
-        ExpertProj::Dense(_) => unreachable!("a packed expert bank packs every routed projection"),
+        StoredWeight::Packed(p) => p,
+        StoredWeight::Dense(_) => {
+            unreachable!("a packed expert bank packs every routed projection")
+        }
     }
 }
 
 /// Experts per prefill chunk for an `n`-row prefill: as many as fit
 /// [`PREFILL_CHUNK_BYTES`] of f32 dequantized weights plus activations, at least
-/// one and at most the whole bank. `override_chunk` (the
+/// one and at most the whole bank. A size that overflows takes one expert per
+/// chunk, the smallest the graph can emit. `override_chunk` (the
 /// [`PREFILL_CHUNK_ENV`] value) replaces the budget when it is a positive integer.
 pub(crate) fn prefill_chunk_experts(
     moe: &MoeConfig,
@@ -155,10 +235,22 @@ pub(crate) fn prefill_chunk_experts(
     }
     let i = moe.intermediate;
     let projections = moe.expert_act.projections();
+    // The [N, H] activations: the down output, plus the scaled copy of the
+    // input that an input-scaling router (Llama 4) makes for each expert.
+    let hidden_rows = 1 + usize::from(moe.scoring.scales_input());
     // f32 bytes per expert: its dequantized weights and its [N, I] / [N, H]
-    // activations (two [N, I] for SwiGLU's gate and up, plus the down output).
-    let per_expert = 4 * (projections * i * h + n * ((projections - 1) * i + h));
-    (PREFILL_CHUNK_BYTES / per_expert.max(1)).clamp(1, e)
+    // activations (two [N, I] for SwiGLU's gate and up).
+    let per_expert = || -> Option<usize> {
+        let weights = projections.checked_mul(i)?.checked_mul(h)?;
+        let row = (projections - 1)
+            .checked_mul(i)?
+            .checked_add(hidden_rows.checked_mul(h)?)?;
+        weights.checked_add(n.checked_mul(row)?)?.checked_mul(4)
+    };
+    match per_expert() {
+        Some(bytes) => (PREFILL_CHUNK_BYTES / bytes.max(1)).clamp(1, e),
+        None => 1,
+    }
 }
 
 /// The routed experts' output `[N, H]` from a packed bank, by `dispatch`.
@@ -244,7 +336,7 @@ fn selected_experts(
         x
     };
     // Each projection, plus its selected rows of the stacked expert bias.
-    let project = |b: &mut Builder, proj: &ExpertProj, x: &Val, bias: Option<&Val>| {
+    let project = |b: &mut Builder, proj: &StoredWeight, x: &Val, bias: Option<&Val>| {
         let p = packed(proj);
         let w = p.gather(b, &ids); // [M, out, in]
         let y = b.dot_general(x, &w, &[0], &[0], &[1], &[2], vec![m, p.out]);
@@ -333,7 +425,7 @@ fn chunked_experts(
             let x = b.broadcast(hn, &[0, 2], vec![n, c, h]);
             b.multiply(&x, &scale)
         });
-        let project_in = |b: &mut Builder, proj: &ExpertProj, bias: Option<&Val>| {
+        let project_in = |b: &mut Builder, proj: &StoredWeight, bias: Option<&Val>| {
             let w = packed(proj).slice(b, e0, e1);
             let bias = chunk_bias(b, bias);
             match &scaled_in {

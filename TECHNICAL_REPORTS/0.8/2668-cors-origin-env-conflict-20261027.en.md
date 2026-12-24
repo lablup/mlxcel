@@ -1,4 +1,4 @@
-# PR #2668: Read the CORS origin variables after parsing so they no longer trip clap's conflict check
+# Technical Report: PR #2668 - Read the CORS origin variables after parsing so they no longer trip clap's conflict check
 
 **Date**: 2026-10-27
 **Status**: Open (draft), local verification complete

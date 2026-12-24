@@ -1,12 +1,9 @@
-# Technical Report: PR (issue #1979), Nemotron-H Nano Omni per-sequence state
+# Technical Report: Issue #1979 - Nemotron-H Nano Omni per-sequence state
 
 **Date**: 2026-09-26
-
 **Status**: Implemented and unit-tested; no Nano Omni checkpoint was available, so the wrapper has not run on a real server. Not yet merged.
-
 **Languages**: Rust
-
-**Risk level**: Low
+**Risk Level**: Low
 
 ## Executive summary
 

@@ -8,7 +8,7 @@ First runs of `thinkingmachines/Inkling-2-Small` (revision 885d78bf, `model_type
 |---|---|
 | Host | Apple M3 Ultra, 512 GB, macOS 27.2.1, `iogpu.wired_limit_mb=491520`, shared with other worktrees (load averages 1.9 to 3.8 during the measured runs) |
 | mlxcel | `cargo build --release --features metal,accelerate --bin mlxcel --bin mlxcel-server --example logit_trace` on `9fc73820` plus this PR (the "before" load row uses `9fc73820` alone) |
-| Reference | mlx-vlm 466069f5 (`uv run --python 3.12 --with-editable references/mlx-vlm`), loaded the way its Inkling 2 README loads Small: `mx.set_cache_limit(0)`, `lazy=True`, then the vision tower and each layer evaluated in turn |
+| Reference | [Neywa-Labs/mlx-vlm](https://github.com/Neywa-Labs/mlx-vlm) at `466069f5` (`uv run --python 3.12 --with-editable <mlx-vlm-checkout>`), loaded the way its Inkling 2 README loads Small: `mx.set_cache_limit(0)`, `lazy=True`, then the vision tower and each layer evaluated in turn |
 | Compare | `scripts/compare_logit_traces.py REF.tsv MLXCEL.tsv --decided 2` |
 
 ## Load and memory

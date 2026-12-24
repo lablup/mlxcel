@@ -7,6 +7,7 @@
 #include "../../mlxcelverse/kernels/mla_absorbed_decode.h"
 #include "../../mlxcelverse/kernels/inkling2_kernels.h"
 #include "../../mlxcelverse/kernels/row_invariant_matvec.h"
+#include "../../mlxcelverse/kernels/row_invariant_qmv.h"
 #include "../../mlxcelverse/kernels/gemv_rows.h"
 
 #include "mlx/primitives.h"
@@ -24,10 +25,13 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
+#include <string>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -878,6 +882,24 @@ rust::Vec<uint8_t> array_evaluated_bytes(const MlxArray& arr) {
     return result;
 }
 
+void array_copy_bytes(const MlxArray& arr, rust::Slice<uint8_t> out) {
+    auto a = arr.inner;
+    a.eval();
+    // As in `array_evaluated_bytes`: never read a strided view directly.
+    if (!a.flags().row_contiguous) {
+        a = mlx::core::contiguous(a);
+        a.eval();
+    }
+    if (out.size() != a.nbytes()) {
+        throw std::invalid_argument("array_copy_bytes: the buffer has " +
+            std::to_string(out.size()) + " bytes, the array " +
+            std::to_string(a.nbytes()));
+    }
+    if (!out.empty()) {
+        std::memcpy(out.data(), host_read_data(a), out.size());
+    }
+}
+
 std::unique_ptr<MlxArray> array_with_failed_event_for_test() {
     auto stream = mlx::core::default_stream(mlx::core::default_device());
     mlx::core::Event event(stream);
@@ -945,6 +967,10 @@ void eval_all(rust::Slice<const MlxArray* const> arrays) {
         arrs.push_back(a->inner);
     }
     mlx::core::eval(arrs);
+}
+
+void try_eval_all(rust::Slice<const MlxArray* const> arrays) {
+    eval_all(arrays);
 }
 
 // Element-wise binary operations.
@@ -2294,6 +2320,21 @@ std::unique_ptr<MlxArray> row_invariant_matvec(
     int32_t output_dtype) {
     return std::make_unique<MlxArray>(
         mlxcel::turbo::row_invariant_matvec(x.inner, w.inner, to_dtype(output_dtype)));
+}
+
+bool row_invariant_qmv_available() {
+    return mlxcel::turbo::row_invariant_qmv_available();
+}
+
+std::unique_ptr<MlxArray> row_invariant_qmv(
+    const MlxArray& x,
+    const MlxArray& w,
+    const MlxArray& scales,
+    const MlxArray& biases,
+    int32_t group_size,
+    int32_t bits) {
+    return std::make_unique<MlxArray>(mlxcel::turbo::row_invariant_qmv(
+        x.inner, w.inner, scales.inner, biases.inner, group_size, bits));
 }
 
 bool gemv_rows_available() {
@@ -5727,6 +5768,21 @@ rust::Vec<uint64_t> rocm_hipblaslt_handle_stats() {
     }
 #else
     for (int i = 0; i < 6; ++i) {
+        out.push_back(0);
+    }
+#endif
+    return out;
+}
+
+rust::Vec<uint64_t> rocm_encoder_stats() {
+    rust::Vec<uint64_t> out;
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
+    const auto s = mlx::core::rocm::encoder_stats();
+    for (uint64_t v : {s.created, s.destroyed, s.reused, s.idle}) {
+        out.push_back(v);
+    }
+#else
+    for (int i = 0; i < 4; ++i) {
         out.push_back(0);
     }
 #endif

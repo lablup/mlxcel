@@ -1,7 +1,6 @@
 # Technical Report: PR #1170 - fix(cli): reject a DFlash drafter before the offline standalone load
 
 **Date**: 2026-08-16
-**Author**: AI Code Reviewer
 **Status**: Completed
 **Languages**: Rust
 **Risk Level**: Low

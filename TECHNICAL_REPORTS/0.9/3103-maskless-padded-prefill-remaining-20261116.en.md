@@ -2,6 +2,7 @@
 
 **Date**: 2026-11-16
 **Status**: Completed
+**Languages**: Rust
 **Risk Level**: Medium (GLM4V MRoPE positions change on padded embedding prefill)
 
 ## Executive Summary

@@ -399,29 +399,55 @@ async fn an_uncancelled_stream_still_ends_completed() {
     assert_eq!(h.retrieve(&id).await["status"], "completed");
 }
 
-/// A client that hangs up once generation has finished cancelled nothing.
-/// Only the post-generation sends can observe the closed channel here, so the
-/// sender must not flip the token for them.
-#[tokio::test]
-async fn a_disconnect_after_generation_finished_stays_completed() {
-    let h = harness();
-    let (id, body, _text) = open_stream(&h).await;
-    // Drop the client while generation is live but idle, then finish without
-    // any further token: no send fails until generation has already ended.
-    drop(body);
-    h.handle.finish();
-
-    let stored = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+/// The stored response `id`, once the run has ended.
+async fn stored_status(h: &Harness, id: &str) -> ResponseStatus {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
-            if let Some(stored) = h.store.get(&id) {
-                return stored;
+            if let Some(stored) = h.store.get(id) {
+                return stored.response.status;
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("response is stored");
-    assert_eq!(stored.response.status, ResponseStatus::Completed);
+    .expect("response is stored")
+}
+
+/// A client that hangs up while generation is idle cancels it, though no send
+/// has failed when generation ends (#4307).
+#[tokio::test]
+async fn a_disconnect_from_an_idle_generation_is_recorded_cancelled() {
+    let h = harness();
+    let (id, body, _text) = open_stream(&h).await;
+    drop(body);
+    h.handle.finish();
+    assert_eq!(stored_status(&h, &id).await, ResponseStatus::Cancelled);
+}
+
+/// A client that hangs up once generation has finished cancelled nothing.
+/// The channel holds 128 frames and nobody reads past the first token, so the
+/// token counts put the hang-up on both sides of the generation call's
+/// return: last tokens still waiting to be sent, or only the closing events.
+#[tokio::test]
+async fn a_disconnect_after_generation_finished_stays_completed() {
+    for tokens in [120, 127, 128, 129, 200] {
+        let h = harness();
+        let (id, body, _text) = open_stream(&h).await;
+        for _ in 0..tokens {
+            h.handle.token("lo");
+        }
+        h.handle.finish();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while h.handle.answered() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("generation ends");
+        drop(body);
+        let status = stored_status(&h, &id).await;
+        assert_eq!(status, ResponseStatus::Completed, "{tokens} tokens");
+    }
 }
 
 /// A cancel during queueing or prefill ends generation with an error before

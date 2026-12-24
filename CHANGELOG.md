@@ -559,7 +559,7 @@ None
 
 ### Known Issues
 
-- A temperature 0 run that goes through a block verification path (`--prompt-lookup` or a draft model) can leave the plain-decode stream; the root cause in #2778 is still open, so temperature 0 speculative output is not guaranteed to match plain decode. See [temperature 0: plain decode versus block-built KV history](docs/temperature-0-block-history-flip.md). On GB10 CUDA the block-built KV history was classified rounding-equivalent to plain decode on Qwen3-0.6B (#4121); Metal is not classified.
+- A temperature 0 run that goes through a block verification path (`--prompt-lookup` or a draft model) can leave the plain-decode stream; the root cause in #2778 is still open, so temperature 0 speculative output is not guaranteed to match plain decode. See [temperature 0: plain decode versus block-built KV history](docs/notes/temperature-0-block-history-flip.md). On GB10 CUDA the block-built KV history was classified rounding-equivalent to plain decode on Qwen3-0.6B (#4121); Metal is not classified.
 - Concurrent Raon-1 mini requests do not batch DFlash2 drafting (#3469).
 - Inkling-Small MTP is slower than classic decode even with the fallback (#3425) and stays opt-in.
 - The DSA families (DeepSeek V3.2, GLM-5) have an int8 MLA latent slot that is not enabled, so `--kv-cache-mode int8` keeps their fp16 latent (#3175).

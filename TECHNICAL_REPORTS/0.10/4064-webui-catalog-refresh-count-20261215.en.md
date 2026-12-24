@@ -1,4 +1,4 @@
-# PR #4064 - Count only real changes in a WebUI catalog refresh
+# Technical Report: PR #4064 - Count only real changes in a WebUI catalog refresh
 
 **Date**: 2026-12-15
 **Status**: Complete (closes #4062)

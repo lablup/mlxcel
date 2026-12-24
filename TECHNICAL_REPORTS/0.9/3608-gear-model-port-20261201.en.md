@@ -1,4 +1,4 @@
-# PR #3608: Add Gear (gear) model support
+# Technical Report: PR #3608 - Add Gear (gear) model support
 
 **Date**: 2026-12-01
 **Status**: PR open (draft), pre-merge. Report generated while `TECHNICAL_REPORTS/.keep-reports` is present, so it is committed into the PR.
@@ -21,7 +21,7 @@ The upstream port merged into mlx-lm on 2026-08-27 and was validated there on a 
 
 - **Issue 1**: The model type is unknown to detection, so a Gear repository fails to identify and cannot reach any loader.
 - **Issue 2**: The existing cache abstractions assume a homogeneous per-layer KV shape. Gear's stack mixes a dense `KVCache`, a `RotatingKVCache` and a recurrent conv tail pair in the same model.
-- **Issue 3**: The conv mixer carries `conv_L_cache - 1` previous rows per conv, so chunked prefill must produce the same state as one-shot prefill, and a padded prefill cannot be trimmed cleanly.
+- **Issue 3**: The conv mixer carries `conv_L_cache - 1` previous rows per conv, so chunked prefill must produce the same state as one-shot prefill, and a padded prefill cannot slice padding back out of that state.
 - **Issue 4**: `config.json` and the safetensors shapes arrive with a downloaded repository. Several fields size allocations, casts or MLX kernels, and a throw inside MLX at the first forward crosses the cxx bridge as an uncatchable abort instead of a load error.
 
 ### 1.3 Risk Assessment
@@ -135,7 +135,7 @@ The KV heads are then expanded across query heads, the gate is `sigmoid(q * k)`,
 
 **Context:** There is no checkpoint to compare against.
 
-**Rationale:** The port declares `supports_batching = false` and `supports_padded_prefill = false`, and does not override `supports_snapshot_reuse`. A conv tail computed from padded tokens cannot be trimmed back cleanly, and a shared-graph decode batch over per-sequence conv state has not been validated. Refusing the features is safer than shipping an approximate path.
+**Rationale:** The port declares `supports_batching = false` and `supports_padded_prefill = false`, and does not override `supports_snapshot_reuse`. A conv tail computed from padded tokens cannot be restored to its unpadded state by slicing, and a shared-graph decode batch over per-sequence conv state has not been validated. Refusing the features is safer than shipping an approximate path.
 
 **Trade-offs:** Gear cannot use the batched server path, padded prefill or prompt-cache snapshot reuse. The conv mixer also keeps its correctness-first shape: two depthwise convs per conv layer, with no single-token fast path.
 
@@ -159,7 +159,7 @@ The PR carries four follow-up commits after the initial port. The review comment
 
 1. `ed5d4a8` (**HIGH**): Full-attention layers built their plain RoPE from raw `args.rope_theta`. `rope_overrides::resolve_base` applies the operator `--rope-freq-base` / `--rope-scaling` override and increments the application counter, but the resolved base was only used for a scaling table and dropped for the plain rotation. `verify_applied` therefore counted the override as applied while the checkpoint's own base still drove every full layer. The base is now resolved once at construction and threaded into the layer builder, matching PLaMo 3 and Gemma 3. Sliding layers keep `rope_local_base_freq` untouched, because llama.cpp holds that rotation separately.
 2. `ed5d4a8` (**MEDIUM**): The maskless multi-token prefill passed `window = sliding_window` unconditionally. That contradicted the `prefill_sliding_window_mask` contract, where a layer handed `None` must pass the window only once keys outgrow it; short prefills were forced onto a windowed mask instead of MLX's fused causal route. The window is now gated by `k_len`. `ed5d4a8` also changed `GearRope` to move the duplicated frequency table instead of copying it (**LOW**).
-3. `869c248` (**security and robustness**): Added the config bounds and checkpoint-shape checks described in section 3.5, and stopped copying Q and K before rotation on the frequency-table path. This closed the only remaining item from the earlier implementation review, the unchecked conv kernel size against `conv_L_cache`; `check_conv_weight` now enforces it.
+3. `869c248` (**security and load validation**): Added the config bounds and checkpoint-shape checks described in section 3.5, and stopped copying Q and K before rotation on the frequency-table path. This closed the only remaining item from the earlier implementation review, the unchecked conv kernel size against `conv_L_cache`; `check_conv_weight` now enforces it.
 4. `ecb83dc`: `check_projection` now also requires an optional projection bias to be 1-D and to match the config-derived output width. `attention_bias` in the config selects whether those biases must exist, so a shipped bias of another length is a config-against-tensor mismatch. A regression drives a `q_proj.bias` of `kv_dim` length through `from_weights`.
 5. `05c31c0`: Two edge cases from the issue brief gained tests: `conv_L_cache == 1`, which must not pad or cache a state, and stacks with no layer of a given kind, which must skip that mask (all-full skips the sliding mask; all-conv skips both attention masks).
 

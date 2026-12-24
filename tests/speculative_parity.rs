@@ -112,6 +112,15 @@ use common::{repo_binary_path, repo_model_dir};
 #[path = "speculative_parity/gemma4_batched.rs"]
 mod gemma4_batched;
 
+/// The near-tie rule of `mlxcel-xla`, compiled from its source: that crate is
+/// optional and this target builds without it.
+#[allow(dead_code)]
+#[path = "../src/lib/mlxcel-xla/src/divergence.rs"]
+mod divergence;
+
+#[path = "speculative_parity/gemma4_paged.rs"]
+mod gemma4_paged;
+
 #[path = "speculative_parity/qwen35_dflash_harness.rs"]
 mod qwen35_dflash_harness;
 
@@ -1173,14 +1182,16 @@ fn greedy_parity_mtp_gemma4_batched_b4_matches_b1() {
         // cancellation (added the `cancel` parameter; the offline path passes a never-set flag, matching `src/commands/generate.rs`), and no logprobs (added the `logprobs_config` parameter; this byte-parity test compares only token streams, so a disabled-default `LogprobsConfig` keeps the zero-overhead path).
         let no_cancel = std::sync::atomic::AtomicBool::new(false);
         let logprobs_config = mlxcel_core::sampling::LogprobsConfig::default();
-        let (tokens, _logprobs, _stats) = generator.generate(
-            prompt,
-            max_tokens,
-            &sampling,
-            &[],
-            &no_cancel,
-            &logprobs_config,
-        );
+        let (tokens, _logprobs, _stats) = generator
+            .generate(
+                prompt,
+                max_tokens,
+                &sampling,
+                &[],
+                &no_cancel,
+                &logprobs_config,
+            )
+            .expect("the run is not cancelled");
         eprintln!(
             "[batched B=4] B=1 reference row {row}: {} tokens",
             tokens.len()
@@ -1199,7 +1210,8 @@ fn greedy_parity_mtp_gemma4_batched_b4_matches_b1() {
         MtpBatchedGenerator::new(batch_adapter, batched_drafter, block_size);
     let run = batched_generator
         .run_batched(&prompts, &sampling, max_tokens)
-        .expect("batched MTP run must succeed");
+        .expect("batched MTP run must succeed")
+        .expect("no row is cancelled");
 
     // ---- Byte-equality assertion ----
     assert_eq!(
@@ -1333,14 +1345,16 @@ fn greedy_parity_mtp_gemma4_batched_b4_ragged_matches_b1() {
         let mut generator = MtpGenerator::new(adapter, drafter, block_size);
         let no_cancel = std::sync::atomic::AtomicBool::new(false);
         let logprobs_config = mlxcel_core::sampling::LogprobsConfig::default();
-        let (tokens, _logprobs, _stats) = generator.generate(
-            prompt,
-            max_tokens,
-            &sampling,
-            &[],
-            &no_cancel,
-            &logprobs_config,
-        );
+        let (tokens, _logprobs, _stats) = generator
+            .generate(
+                prompt,
+                max_tokens,
+                &sampling,
+                &[],
+                &no_cancel,
+                &logprobs_config,
+            )
+            .expect("the run is not cancelled");
         eprintln!(
             "[ragged B=4] B=1 reference row {row} (prompt_len={}): {} tokens",
             prompt.len(),
@@ -1360,7 +1374,8 @@ fn greedy_parity_mtp_gemma4_batched_b4_ragged_matches_b1() {
         MtpBatchedGenerator::new(batch_adapter, batched_drafter, block_size);
     let run = batched_generator
         .run_batched(&prompts, &sampling, max_tokens)
-        .expect("ragged batched MTP run must succeed");
+        .expect("ragged batched MTP run must succeed")
+        .expect("no row is cancelled");
 
     // ---- Full-stream byte-equality assertions (per row) ----
     //
@@ -1513,14 +1528,16 @@ fn mtp_gemma4_ragged_throughput_probe() {
                 .bind(wrapper as &dyn LanguageModel)
                 .expect("drafter bind");
             let mut generator = MtpGenerator::new(adapter, drafter, block_size);
-            let (tokens, _lp, _stats) = generator.generate(
-                prompt,
-                max_tokens,
-                &sampling,
-                &[],
-                &no_cancel,
-                &logprobs_config,
-            );
+            let (tokens, _lp, _stats) = generator
+                .generate(
+                    prompt,
+                    max_tokens,
+                    &sampling,
+                    &[],
+                    &no_cancel,
+                    &logprobs_config,
+                )
+                .expect("the run is not cancelled");
             total += tokens.len();
         }
         (total, start.elapsed().as_secs_f64())
@@ -1538,7 +1555,8 @@ fn mtp_gemma4_ragged_throughput_probe() {
         let start = Instant::now();
         let run = generator
             .run_batched(prompts, &sampling, max_tokens)
-            .expect("batched MTP run must succeed");
+            .expect("batched MTP run must succeed")
+            .expect("no row is cancelled");
         let total: usize = run.tokens.iter().map(Vec::len).sum();
         (total, start.elapsed().as_secs_f64())
     };
@@ -1676,14 +1694,16 @@ fn b1_batched_baseline_probe() {
             let mut generator = MtpGenerator::new(adapter, drafter, block_size);
             let no_cancel = std::sync::atomic::AtomicBool::new(false);
             let logprobs_config = mlxcel_core::sampling::LogprobsConfig::default();
-            let (reference, _, _) = generator.generate(
-                prompt,
-                max_tokens,
-                &sampling,
-                &[],
-                &no_cancel,
-                &logprobs_config,
-            );
+            let (reference, _, _) = generator
+                .generate(
+                    prompt,
+                    max_tokens,
+                    &sampling,
+                    &[],
+                    &no_cancel,
+                    &logprobs_config,
+                )
+                .expect("the run is not cancelled");
             mlxcel_core::generate::LanguageModel::release_sequence_state_by_id(wrapper, seq_id);
 
             let batch_adapter = Gemma4MtpBatchedTargetAdapter::new(wrapper, 1);
@@ -1696,7 +1716,8 @@ fn b1_batched_baseline_probe() {
                 MtpBatchedGenerator::new(batch_adapter, batched_drafter, block_size);
             let run = batched_generator
                 .run_batched(std::slice::from_ref(prompt), &sampling, max_tokens)
-                .expect("B=1 batched MTP run must succeed");
+                .expect("B=1 batched MTP run must succeed")
+                .expect("no row is cancelled");
             let got = &run.tokens[0];
             let first_mismatch = got
                 .iter()
@@ -1796,8 +1817,9 @@ fn divergent_hidden_probe_31b() {
     //      (width-1 walk: each round keeps exactly the bonus). ----
     let walk = Gemma4MtpBatchedTargetAdapter::new(wrapper, 1);
     let (b0, _) = walk
-        .prefill_and_seed_batched(std::slice::from_ref(&probe_prompt), &sampling)
-        .expect("walk prefill");
+        .prefill_and_seed_batched(std::slice::from_ref(&probe_prompt), &sampling, &[])
+        .expect("walk prefill")
+        .expect("no row is cancelled");
     let mut chain: Vec<i32> = vec![b0[0]];
     for _ in 0..12 {
         let f = walk
@@ -1831,8 +1853,9 @@ fn divergent_hidden_probe_31b() {
                 prompts.push(fp.to_vec());
             }
             let (bons, _) = adapter
-                .prefill_and_seed_batched(&prompts, &sampling)
-                .expect("prefill");
+                .prefill_and_seed_batched(&prompts, &sampling, &[])
+                .expect("prefill")
+                .expect("no row is cancelled");
             assert_eq!(
                 bons[0], chain[0],
                 "probe row prefill bonus must match the chain"

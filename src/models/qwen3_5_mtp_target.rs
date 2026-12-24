@@ -56,10 +56,11 @@
 //! the burst driver falls back to classic decode.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mlxcel_core::cache::{LayerState, SequenceId};
 use mlxcel_core::generate::SamplingConfig;
-use mlxcel_core::prefill_plan::PrefillSplits;
+use mlxcel_core::prefill_plan::{PrefillChunk, PrefillSplits};
 use mlxcel_core::sampling::{LogprobsConfig, TokenLogprobData};
 use mlxcel_core::speculative::mtp::target::{
     MtpTarget, MtpVerifyOutput, VerifyCaptured, VerifyForwardOutput,
@@ -171,8 +172,10 @@ pub struct Qwen35MtpTargetAdapter<'a> {
     /// accepted tokens only — reduced draft context, identical correctness.
     prefill_start_offset: usize,
     /// Snapshot boundaries the classic scheduler splits its prefill at
-    /// (issue #3922). The prefill is otherwise one forward.
+    /// (issue #3922).
     prefill_boundary: PrefillSplits,
+    /// The classic scheduler's prefill chunk size (issue #4377).
+    prefill_chunk_size: PrefillChunk,
     /// Prompt positions the scheduler copies the state at during the prefill
     /// (issue #3922).
     prefill_capture: Option<PrefillCapture<'a>>,
@@ -198,6 +201,7 @@ impl<'a> Qwen35MtpTargetAdapter<'a> {
             state: StateSource::Fallback,
             prefill_start_offset: 0,
             prefill_boundary: PrefillSplits::NONE,
+            prefill_chunk_size: PrefillChunk::process_default(),
             prefill_capture: None,
         }
     }
@@ -221,6 +225,7 @@ impl<'a> Qwen35MtpTargetAdapter<'a> {
             },
             prefill_start_offset: 0,
             prefill_boundary: PrefillSplits::NONE,
+            prefill_chunk_size: PrefillChunk::process_default(),
             prefill_capture: None,
         }
     }
@@ -262,6 +267,89 @@ impl<'a> Qwen35MtpTargetAdapter<'a> {
         self
     }
 
+    /// Prefill in the classic scheduler's chunks (issue #4377), so that a
+    /// cancelled request stops between them and the state stays the one
+    /// classic serving builds.
+    #[must_use]
+    pub fn with_prefill_chunk_size(mut self, chunk: impl Into<PrefillChunk>) -> Self {
+        self.prefill_chunk_size = chunk.into();
+        self
+    }
+
+    /// Prefill `prompt_tokens` past the adopted prefix: the last position's
+    /// logits, `[1, 1, vocab]`, and the pre-norm hidden of every forwarded
+    /// position. `None` when `cancel` was set before one of the pieces.
+    ///
+    /// Used by: `prefill_and_seed`, the classic-prefill byte comparison.
+    fn prefill(
+        &self,
+        prompt_tokens: &[i32],
+        cancel: &AtomicBool,
+    ) -> Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)> {
+        // Suffix-only prefill for an adopted prompt-cache prefix (issue
+        // #518): the sequence slot already holds KV for `[..offset]`
+        // (restored by the scheduler's APC snapshot adoption), so forward
+        // only the suffix; RoPE continues from the cache's restored offset.
+        let offset = self.prefill_start_offset.min(prompt_tokens.len());
+        // The pieces classic serving runs: its chunks, cut at the scheduler's
+        // snapshot boundaries (issues #3922 and #4377).
+        let ranges = mtp_prefill_ranges(
+            offset,
+            prompt_tokens.len(),
+            self.prefill_chunk_size,
+            self.prefill_boundary,
+        );
+
+        // Batched-causal prefill, byte-identical to the classic path (NOT
+        // the per-position verify attention — see
+        // `forward_prefill_with_last_hidden`'s doc for why that matters for
+        // first-token parity and prefill cost).
+        let forward = |segment: &[std::ops::Range<usize>]| {
+            let mut last = None;
+            let mut hidden = Vec::with_capacity(segment.len());
+            for range in segment {
+                // The client can leave while a piece runs (issue #4377).
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let chunk = &prompt_tokens[range.clone()];
+                #[cfg(test)]
+                crate::models::prefill_test_support::record_prefill_forward(chunk.len());
+                let ids = mlxcel_core::from_slice_i32(chunk, &[1, chunk.len() as i32]);
+                let (logits, hidden_pre) = self.with_state(|state| {
+                    self.model
+                        .forward_prefill_with_last_hidden_for_sequence(&ids, state)
+                });
+                if range.end < prompt_tokens.len() {
+                    // Run the piece now: the next one reads the flag first.
+                    mlxcel_core::eval(&hidden_pre);
+                }
+                last = Some(logits);
+                hidden.push(hidden_pre);
+            }
+            let hidden = if hidden.len() == 1 {
+                hidden.pop().expect("one piece")
+            } else {
+                let refs: Vec<&MlxArray> = hidden
+                    .iter()
+                    .map(|h| h.as_ref().expect("a prefill returns its hidden"))
+                    .collect();
+                mlxcel_core::concatenate_many(&refs, 1)
+            };
+            Some((
+                last.expect("an MTP prefill forwards at least one piece"),
+                hidden,
+            ))
+        };
+        run_prefill_segments(&ranges, self.prefill_capture.as_ref(), forward, |end| {
+            if let (Some(capture), StateSource::Pool(state)) =
+                (self.prefill_capture.as_ref(), &self.state)
+            {
+                capture.take(end, &state.borrow());
+            }
+        })
+    }
+
     /// Capture-layer list for the verify pass: the last decoder layer only.
     fn capture_last_layer(&self) -> [usize; 1] {
         [self.model.num_layers().saturating_sub(1)]
@@ -275,67 +363,14 @@ impl<'a> MtpTarget for Qwen35MtpTargetAdapter<'a> {
         sampler: &SamplingConfig,
         token_history: &[i32],
         logprobs_config: &LogprobsConfig,
-    ) -> (i32, MtpVerifyOutput, Option<TokenLogprobData>) {
-        // Suffix-only prefill for an adopted prompt-cache prefix (issue
-        // #518): the sequence slot already holds KV for `[..offset]`
-        // (restored by the scheduler's APC snapshot adoption), so forward
-        // only the suffix; RoPE continues from the cache's restored offset.
+        cancel: &AtomicBool,
+    ) -> Option<(i32, MtpVerifyOutput, Option<TokenLogprobData>)> {
+        let (last_logits, hidden_pre) = self.prefill(prompt_tokens, cancel)?;
         let offset = self.prefill_start_offset.min(prompt_tokens.len());
-        // One forward per piece: the whole suffix, split only at the
-        // scheduler's snapshot boundaries (issue #3922).
-        let ranges = mtp_prefill_ranges(offset, prompt_tokens.len(), 0, self.prefill_boundary);
-
-        // Batched-causal prefill, byte-identical to the classic path (NOT
-        // the per-position verify attention — see
-        // `forward_prefill_with_last_hidden`'s doc for why that matters for
-        // first-token parity and prefill cost).
-        let forward = |segment: &[std::ops::Range<usize>]| {
-            let mut last = None;
-            let mut hidden = Vec::with_capacity(segment.len());
-            for range in segment {
-                let chunk = &prompt_tokens[range.clone()];
-                let ids = mlxcel_core::from_slice_i32(chunk, &[1, chunk.len() as i32]);
-                let (logits, hidden_pre) = self.with_state(|state| {
-                    self.model
-                        .forward_prefill_with_last_hidden_for_sequence(&ids, state)
-                });
-                last = Some(logits);
-                hidden.push(hidden_pre);
-            }
-            let hidden = if hidden.len() == 1 {
-                hidden.pop().expect("one piece")
-            } else {
-                let refs: Vec<&MlxArray> = hidden
-                    .iter()
-                    .map(|h| h.as_ref().expect("a prefill returns its hidden"))
-                    .collect();
-                mlxcel_core::concatenate_many(&refs, 1)
-            };
-            (
-                last.expect("an MTP prefill forwards at least one piece"),
-                hidden,
-            )
-        };
-        let (logits, hidden_pre) =
-            run_prefill_segments(&ranges, self.prefill_capture.as_ref(), forward, |end| {
-                if let (Some(capture), StateSource::Pool(state)) =
-                    (self.prefill_capture.as_ref(), &self.state)
-                {
-                    capture.take(end, &state.borrow());
-                }
-            });
 
         // First bonus from the last-position logits, with the
         // history-dependent-penalty context and the sampler's token bias —
         // the same computation the classic decode path's first token uses.
-        let logits_shape = mlxcel_core::array_shape(&logits);
-        let last_pos = logits_shape[1] - 1;
-        let vocab = logits_shape[2];
-        let last_logits = mlxcel_core::slice(
-            &logits,
-            &[0, last_pos, 0],
-            &[logits_shape[0], last_pos + 1, vocab],
-        );
         let (token_arr, adjusted_logits) = mlxcel_core::sampling::sample_token_optimized_at(
             &last_logits,
             sampler,
@@ -370,7 +405,7 @@ impl<'a> MtpTarget for Qwen35MtpTargetAdapter<'a> {
             bonus_position,
             verify_hidden_full,
         };
-        (first_bonus, seed, first_bonus_lp)
+        Some((first_bonus, seed, first_bonus_lp))
     }
 
     fn embed_token(&self, token_id: i32) -> UniquePtr<MlxArray> {
@@ -582,6 +617,13 @@ impl<'a> Qwen35VLMtpTargetAdapter<'a> {
         self
     }
 
+    /// [`Qwen35MtpTargetAdapter::with_prefill_chunk_size`] on the inner adapter.
+    #[must_use]
+    pub fn with_prefill_chunk_size(mut self, chunk: impl Into<PrefillChunk>) -> Self {
+        self.inner = self.inner.with_prefill_chunk_size(chunk);
+        self
+    }
+
     /// [`Qwen35MtpTargetAdapter::with_prefill_capture`] on the inner adapter.
     #[must_use]
     pub fn with_prefill_capture(mut self, capture: Option<PrefillCapture<'a>>) -> Self {
@@ -597,9 +639,15 @@ impl<'a> MtpTarget for Qwen35VLMtpTargetAdapter<'a> {
         sampler: &SamplingConfig,
         token_history: &[i32],
         logprobs_config: &LogprobsConfig,
-    ) -> (i32, MtpVerifyOutput, Option<TokenLogprobData>) {
-        self.inner
-            .prefill_and_seed(prompt_tokens, sampler, token_history, logprobs_config)
+        cancel: &AtomicBool,
+    ) -> Option<(i32, MtpVerifyOutput, Option<TokenLogprobData>)> {
+        self.inner.prefill_and_seed(
+            prompt_tokens,
+            sampler,
+            token_history,
+            logprobs_config,
+            cancel,
+        )
     }
 
     fn embed_token(&self, token_id: i32) -> UniquePtr<MlxArray> {
@@ -726,7 +774,15 @@ mod tests {
 
         let sampler = SamplingConfig::greedy();
         let logprobs = LogprobsConfig::default();
-        let (bonus, seed, _) = adapter.prefill_and_seed(&[1, 2, 3, 4, 5], &sampler, &[], &logprobs);
+        let (bonus, seed, _) = adapter
+            .prefill_and_seed(
+                &[1, 2, 3, 4, 5],
+                &sampler,
+                &[],
+                &logprobs,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .expect("the prefill is not cancelled");
         let verify = adapter.verify_forward(&[bonus, 3, 6, 2], &sampler, &logprobs, 6);
         // Accept one of the four verify positions: the rollback trims the
         // attention rows and replays the GatedDeltaNet state.
@@ -799,11 +855,18 @@ mod tests {
             None,
         );
         let sampler = mlxcel_core::generate::SamplingConfig::greedy();
-        let _ = adapter.prefill_and_seed(
-            &[1, 2, 3],
-            &sampler,
-            &[],
-            &mlxcel_core::sampling::LogprobsConfig::default(),
-        );
+        let _ = adapter
+            .prefill_and_seed(
+                &[1, 2, 3],
+                &sampler,
+                &[],
+                &mlxcel_core::sampling::LogprobsConfig::default(),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .expect("the prefill is not cancelled");
     }
 }
+
+#[cfg(test)]
+#[path = "qwen3_5_mtp_prefill_tests.rs"]
+mod prefill_tests;

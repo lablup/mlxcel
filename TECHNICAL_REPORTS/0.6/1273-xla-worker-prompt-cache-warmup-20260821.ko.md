@@ -1,5 +1,10 @@
 # 기술 보고서: PR #1273 - OpenXLA 워커의 PromptCacheWarmup 처리
 
+**작성일**: 2026-08-21
+**상태**: 완료
+**언어**: Rust, YAML
+**위험도**: 낮음
+
 ## 요약
 
 `main`이 `--features xla-iree`로 컴파일되지 않았다. PR #1154가 `ModelRequest::PromptCacheWarmup` variant를 추가하면서 자신이 아는 워커 셋은 갱신했지만 OpenXLA 워커는 빠뜨려, `match`가 비망라 상태로 남았다. 수정은 작업을 폐기하는 다섯 줄짜리 arm이다.
