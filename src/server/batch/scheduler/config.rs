@@ -941,7 +941,9 @@ impl BatchScheduler {
             false
         };
         // Whether the exactness gates leave this DFlash dispatch no burst it
-        // could ever run (issue #4400).
+        // could ever run (issue #4400). Off Metal only, where the drop was
+        // measured; a Metal worker keeps the dispatch and declines each
+        // request, as before.
         let mut dflash_never_bursts = false;
         // A DFlash dispatch (issue #3374) has no adaptive policy, but the
         // endpoint still names the pairing, and its exactness verdict, so a
@@ -967,6 +969,7 @@ impl BatchScheduler {
                 self.speculative_drafter_slot.is_dflash2_drafter(),
             );
             dflash_never_bursts = exact == Some(false)
+                && !mlxcel_core::metal_is_available()
                 && !(2..=self.active_batch.max_size()).any(|rows| {
                     crate::server::batch::dflash_batched_width::batched_window_is_exact(
                         self.engine.model(),
