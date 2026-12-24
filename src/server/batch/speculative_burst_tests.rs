@@ -67,7 +67,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Instant;
 
@@ -346,18 +346,7 @@ fn legacy_mtp_burst_declines_a_failing_exactness_verdict_before_drafter_io() {
     };
     crate::models::speculative_exactness::seed_decision_for_test(key, false);
     assert!(!qwen4.mtp_exactness_allows(block_size as usize));
-    let model = crate::LoadedModel::Qwen4ExpVLM(crate::vision::Qwen4ExpVLModel {
-        text_model: qwen4,
-        vision_encoder: None,
-        text_only_path: None,
-        processor: crate::vision::processors::qwen2_vl::Qwen2VLProcessor::new_with_norm(
-            16, 2, 2, [0.5; 3], [0.5; 3],
-        ),
-        image_token_id: 0,
-        video_token_id: 0,
-        vision_start_token_id: 0,
-        spatial_merge_size: 2,
-    });
+    let model = text_only_qwen4(qwen4);
     let dispatch = crate::server::SpeculativeDispatch::Mtp {
         draft_model_path: std::path::PathBuf::from(
             "/nonexistent/mlxcel-4228-dispatch-test/must-not-load-drafter",
@@ -396,6 +385,22 @@ fn legacy_mtp_burst_declines_a_failing_exactness_verdict_before_drafter_io() {
         "the drafter must not be loaded"
     );
     assert!(events.try_recv().is_err());
+}
+
+/// `text_model` as the loader's Qwen4-exp variant, without a vision tower.
+pub(super) fn text_only_qwen4(text_model: crate::models::Qwen4ExpModel) -> crate::LoadedModel {
+    crate::LoadedModel::Qwen4ExpVLM(crate::vision::Qwen4ExpVLModel {
+        text_model,
+        vision_encoder: None,
+        text_only_path: None,
+        processor: crate::vision::processors::qwen2_vl::Qwen2VLProcessor::new_with_norm(
+            16, 2, 2, [0.5; 3], [0.5; 3],
+        ),
+        image_token_id: 0,
+        video_token_id: 0,
+        vision_start_token_id: 0,
+        spatial_merge_size: 2,
+    })
 }
 
 /// Record `exact` as the memoized block-versus-chain verdict for `model` at
@@ -486,7 +491,7 @@ fn qwen35_batched_dflash_declines_a_failing_exactness_verdict_before_drafter_io(
 /// Build a minimal [`SequenceInfo`] in the `Queued` state with default
 /// sampling. Callers tweak individual fields before passing to
 /// [`should_burst_for_sequence`].
-fn make_test_sequence() -> (SequenceInfo, mpsc::Receiver<GenerateEvent>) {
+pub(super) fn make_test_sequence() -> (SequenceInfo, mpsc::Receiver<GenerateEvent>) {
     let (tx, rx) = mpsc::channel();
     let tokenizer = crate::tokenizer::MlxcelTokenizer::stub();
     let prompt_tokens = vec![1, 2, 3];
@@ -964,6 +969,8 @@ struct MockMtpTarget {
     /// `drive_mtp_generator_round_loop_threads_token_history_into_prefill_and_seed`
     /// to pin the plumbing.
     seen_token_history: RefCell<Option<Vec<i32>>>,
+    /// Set during the prefill, as a client that leaves while it runs.
+    leaves_during_prefill: Option<Arc<AtomicBool>>,
 }
 
 impl MockMtpTarget {
@@ -974,6 +981,7 @@ impl MockMtpTarget {
             eos,
             cumulative_offset: RefCell::new(0),
             seen_token_history: RefCell::new(None),
+            leaves_during_prefill: None,
         }
     }
 
@@ -1008,11 +1016,18 @@ impl MtpTarget for MockMtpTarget {
         _sampler: &SamplingConfig,
         token_history: &[i32],
         logprobs_config: &LogprobsConfig,
-    ) -> (
+        cancel: &AtomicBool,
+    ) -> Option<(
         i32,
         MtpVerifyOutput,
         Option<mlxcel_core::sampling::TokenLogprobData>,
-    ) {
+    )> {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        if let Some(client) = &self.leaves_during_prefill {
+            client.store(true, Ordering::Relaxed);
+        }
         // Record what the generator handed us so the test can
         // assert the burst threaded the real token_history through.
         *self.seen_token_history.borrow_mut() = Some(token_history.to_vec());
@@ -1024,7 +1039,7 @@ impl MtpTarget for MockMtpTarget {
         let first_bonus_lp = logprobs_config
             .enabled
             .then(|| synthetic_logprob(self.first_bonus));
-        (self.first_bonus, seed, first_bonus_lp)
+        Some((self.first_bonus, seed, first_bonus_lp))
     }
 
     fn embed_token(&self, _token_id: i32) -> UniquePtr<MlxArray> {
@@ -1259,14 +1274,16 @@ fn drive_mtp_generator_round_loop_produces_more_than_one_token_when_drafter_is_b
     let sampling = SamplingConfig::greedy();
     // Not cancelled — exercise the full round loop.
     let cancel = AtomicBool::new(false);
-    let (emitted, _logprobs, _stats) = generator.generate(
-        &prompt,
-        /* max_tokens= */ 16,
-        &sampling,
-        &[],
-        &cancel,
-        &LogprobsConfig::default(),
-    );
+    let (emitted, _logprobs, _stats) = generator
+        .generate(
+            &prompt,
+            /* max_tokens= */ 16,
+            &sampling,
+            &[],
+            &cancel,
+            &LogprobsConfig::default(),
+        )
+        .expect("the run is not cancelled");
 
     // We expect 8 tokens before EOS (4 per round, 2 rounds):
     // [100, 10, 11, 12, 13, 20, 21, 22]. Then the 9999 EOS in round 2's
@@ -1324,14 +1341,16 @@ fn drive_mtp_generator_round_loop_returns_only_seed_when_drafter_is_unbound() {
     // Not cancelled — the early-out we are pinning here is the unbound
     // drafter, not cancellation.
     let cancel = AtomicBool::new(false);
-    let (emitted, _logprobs, _stats) = generator.generate(
-        &prompt,
-        /* max_tokens= */ 16,
-        &sampling,
-        &[],
-        &cancel,
-        &LogprobsConfig::default(),
-    );
+    let (emitted, _logprobs, _stats) = generator
+        .generate(
+            &prompt,
+            /* max_tokens= */ 16,
+            &sampling,
+            &[],
+            &cancel,
+            &LogprobsConfig::default(),
+        )
+        .expect("the run is not cancelled");
 
     // CRITICAL invariant — without bind, the round loop breaks on the
     // first draft_block call and we get exactly the seed bonus.
@@ -1372,9 +1391,10 @@ fn drive_mtp_generator_round_loop_returns_only_seed_when_drafter_is_unbound() {
 // `&AtomicBool` through both generator APIs, checked once per round.
 //
 // The test below pins the MTP side at the `MtpGenerator::generate`
-// layer (the same layer `drive_mtp_generator` drives): a *pre-flagged*
-// cancellation flag must cause the round loop to break before the first
-// `draft_block` call, so the generator returns exactly the seed bonus.
+// layer (the same layer `drive_mtp_generator` drives): a flag set while the
+// target's last prefill piece runs must cause the round loop to break before
+// the first `draft_block` call, so the generator returns exactly the seed
+// bonus. A flag set before that piece stops the prefill instead (#4377).
 // If a future refactor drops the per-round `cancel.load(..)` check, this
 // test flips from "1 token" to ">1 token" and the regression surfaces
 // at `cargo test` time rather than as a stuck worker in production.
@@ -1392,8 +1412,8 @@ fn drive_mtp_generator_round_loop_returns_only_seed_when_cancelled_before_first_
     // Same scripted two-round target + a properly bound drafter — the
     // ONLY difference from
     // `drive_mtp_generator_round_loop_produces_more_than_one_token_when_drafter_is_bound`
-    // is the pre-flagged cancellation flag.
-    let (target, drafter_scripts) = make_two_round_target_and_drafter();
+    // is the cancellation flag, set during the prefill.
+    let (mut target, drafter_scripts) = make_two_round_target_and_drafter();
 
     let events = Rc::new(RefCell::new(Vec::new()));
     let mut drafter = TrackingMockDrafter::new(drafter_scripts, events.clone());
@@ -1403,29 +1423,30 @@ fn drive_mtp_generator_round_loop_returns_only_seed_when_cancelled_before_first_
         .expect("bind must succeed on tracking mock");
 
     let boxed: Box<dyn Drafter> = Box::new(drafter);
+    let cancel = Arc::new(AtomicBool::new(false));
+    target.leaves_during_prefill = Some(cancel.clone());
     let mut generator = MtpGenerator::new(target, boxed, /* block_size= */ 4);
 
     let prompt = vec![1, 2, 3];
     let sampling = SamplingConfig::greedy();
-    // Pre-flag cancellation BEFORE the generator runs — mirrors a client
-    // that disconnected while the request was still queued / prefilling.
-    let cancel = AtomicBool::new(true);
-    let (emitted, _logprobs, _stats) = generator.generate(
-        &prompt,
-        /* max_tokens= */ 16,
-        &sampling,
-        &[],
-        &cancel,
-        &LogprobsConfig::default(),
-    );
+    let (emitted, _logprobs, _stats) = generator
+        .generate(
+            &prompt,
+            /* max_tokens= */ 16,
+            &sampling,
+            &[],
+            &cancel,
+            &LogprobsConfig::default(),
+        )
+        .expect("the run is not cancelled");
 
-    // The prefill + seed-bonus emission happen unconditionally; the
-    // per-round cancellation check fires at the TOP of the round loop,
-    // before the first `draft_block`. So we get exactly the seed bonus.
+    // The flag came too late to stop the prefill, so the seed bonus is
+    // emitted; the per-round cancellation check fires at the TOP of the round
+    // loop, before the first `draft_block`.
     assert_eq!(
         emitted.len(),
         1,
-        "a pre-flagged cancellation flag must break the round loop before \
+        "a flag set during the prefill must break the round loop before \
          the first draft_block call, leaving only the seed bonus. Got \
          {emitted:?} — the per-round cancel.load(..) check in \
          MtpGenerator::generate may have regressed."
@@ -1443,7 +1464,7 @@ fn drive_mtp_generator_round_loop_returns_only_seed_when_cancelled_before_first_
     );
     assert!(
         !events_snapshot.contains(&"draft_block"),
-        "draft_block must NOT run when cancellation is pre-flagged — the \
+        "draft_block must NOT run for a request cancelled by then: the \
          round loop breaks before reaching it: {events_snapshot:?}"
     );
 }
@@ -1492,14 +1513,16 @@ fn drive_mtp_generator_round_loop_threads_token_history_into_prefill_and_seed() 
     // for a repetition/frequency/presence/DRY-bearing request.
     let token_history = vec![1, 2, 3];
     let cancel = AtomicBool::new(false);
-    let (_emitted, _logprobs, _stats) = generator.generate(
-        &prompt,
-        /* max_tokens= */ 16,
-        &sampling,
-        &token_history,
-        &cancel,
-        &LogprobsConfig::default(),
-    );
+    let (_emitted, _logprobs, _stats) = generator
+        .generate(
+            &prompt,
+            /* max_tokens= */ 16,
+            &sampling,
+            &token_history,
+            &cancel,
+            &LogprobsConfig::default(),
+        )
+        .expect("the run is not cancelled");
 
     // The generator must have forwarded the caller's token_history
     // verbatim into `MtpTarget::prefill_and_seed` — if it dropped it (or
@@ -1567,14 +1590,16 @@ fn drive_mtp_generator_round_loop_threads_logprobs_through_to_emitted_tokens() {
         top_k: 0,
         source: Default::default(),
     };
-    let (emitted, logprobs, _stats) = generator.generate(
-        &prompt,
-        /* max_tokens= */ 16,
-        &sampling,
-        &[],
-        &cancel,
-        &logprobs_config,
-    );
+    let (emitted, logprobs, _stats) = generator
+        .generate(
+            &prompt,
+            /* max_tokens= */ 16,
+            &sampling,
+            &[],
+            &cancel,
+            &logprobs_config,
+        )
+        .expect("the run is not cancelled");
 
     // The scripted two-round target emits [100, 10, 11, 12, 13, 20, 21,
     // 22, 9999]: the seed bonus 100, two full-accept rounds of 4 tokens
@@ -1641,15 +1666,17 @@ fn drive_mtp_generator_round_loop_returns_empty_logprobs_when_disabled() {
     let prompt = vec![1, 2, 3];
     let sampling = SamplingConfig::greedy();
     let cancel = AtomicBool::new(false);
-    let (emitted, logprobs, _stats) = generator.generate(
-        &prompt,
-        /* max_tokens= */ 16,
-        &sampling,
-        &[],
-        &cancel,
-        // Disabled — the default.
-        &LogprobsConfig::default(),
-    );
+    let (emitted, logprobs, _stats) = generator
+        .generate(
+            &prompt,
+            /* max_tokens= */ 16,
+            &sampling,
+            &[],
+            &cancel,
+            // Disabled — the default.
+            &LogprobsConfig::default(),
+        )
+        .expect("the run is not cancelled");
 
     assert!(
         !emitted.is_empty(),
@@ -2546,6 +2573,28 @@ fn every_mtp_dispatch_site_covers_every_capable_variant() {
          Add the missing arm(s), or narrow `mtp_capable_target`.",
         missing.join("\n  "),
     );
+}
+
+/// Issue #4377: an adapter that follows the classic plan's snapshot boundaries
+/// also follows its chunk. Without the chunk it falls back to the process
+/// default, which only shows under another `--prefill-chunk-size`.
+#[test]
+fn every_mtp_prefill_that_follows_the_boundaries_follows_the_chunk() {
+    for (src, anchor) in [
+        (SRC_SPECULATIVE_BURST, "fn run_mtp_burst("),
+        (SRC_SCHEDULER, "fn start_mtp_slice_b1("),
+    ] {
+        let mut adapters = 0;
+        for arm in mtp_fn_body(src, anchor).split("LoadedModel::") {
+            if arm.contains(".with_prefill_boundary(") {
+                adapters += 1;
+                assert!(arm.contains(".with_prefill_chunk_size("), "{anchor}: {arm}");
+            }
+        }
+        // Gemma 4 has three, Qwen 3.5 and Nemotron-H two each, and
+        // Qwen4-exp and Mellum one.
+        assert_eq!(adapters, 9, "{anchor}");
+    }
 }
 
 /// Issue #3260: the family gate admits both loaded shapes of Nemotron-H, the

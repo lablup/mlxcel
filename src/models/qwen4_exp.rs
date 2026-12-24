@@ -116,6 +116,7 @@ pub use sanitize::{SanitizeOptions, SanitizedWeights, sanitize_weights, sanitize
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mlxcel_core::cache::{
     KVCacheMode, LayerState, LayerStateEncoding, LayerStateForward, LayerStateKind,
@@ -1257,7 +1258,9 @@ impl Qwen4ExpModel {
             mlxcel_core::prefill_plan::PrefillSplits::NONE,
             chunk,
             None,
+            &AtomicBool::new(false),
         )
+        .expect("the prefill is not cancelled")
     }
 
     /// [`Self::forward_prefill_with_streams_for_sequence`] for the prompt
@@ -1275,6 +1278,9 @@ impl Qwen4ExpModel {
     /// reads the state, so the forwarded arithmetic is the same with or
     /// without it.
     ///
+    /// `None` when `cancel` was set before one of the pieces: it is read
+    /// before each (issue #4377).
+    ///
     /// Used by: `Qwen4ExpMtpTargetAdapter::prefill_and_seed`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_prefill_split_with_streams_for_sequence(
@@ -1286,7 +1292,8 @@ impl Qwen4ExpModel {
         splits: impl Into<mlxcel_core::prefill_plan::PrefillSplits>,
         chunk: impl Into<mlxcel_core::prefill_plan::PrefillChunk>,
         capture: Option<&crate::models::mtp_prefill_capture::PrefillCapture<'_>>,
-    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        cancel: &AtomicBool,
+    ) -> Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)> {
         let ids_shape = mlxcel_core::array_shape(input_ids);
         self.with_rollback_log(seq_id, RollbackLog::clear);
         let caps = mlxcel_core::prefill_plan::PrefillCaps::for_model(self, false);
@@ -1304,6 +1311,11 @@ impl Qwen4ExpModel {
             // boundaries has several pieces.
             let mut piece_streams: Vec<UniquePtr<MlxArray>> = Vec::with_capacity(pieces.len());
             for (index, piece) in pieces.iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                #[cfg(test)]
+                crate::models::prefill_test_support::record_prefill_forward(piece.len());
                 let (start, stop) = (
                     (piece.range.start - adopted) as i32,
                     (piece.range.end - adopted) as i32,
@@ -1349,7 +1361,7 @@ impl Qwen4ExpModel {
                     .collect();
                 mlxcel_core::concatenate_many(&parts, 1)
             };
-            (logits, all_streams)
+            Some((logits, all_streams))
         })
     }
 

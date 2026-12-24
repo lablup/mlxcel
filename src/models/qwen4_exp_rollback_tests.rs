@@ -913,15 +913,18 @@ fn mtp_prefill_splits_at_the_classic_snapshot_boundaries() {
             0,
         );
         super::trace::start();
-        let (logits, streams) = model.forward_prefill_split_with_streams_for_sequence(
-            &ids(&prompt[adopted..]),
-            Some(seq),
-            Some(&mut state),
-            adopted,
-            splits,
-            0,
-            None,
-        );
+        let (logits, streams) = model
+            .forward_prefill_split_with_streams_for_sequence(
+                &ids(&prompt[adopted..]),
+                Some(seq),
+                Some(&mut state),
+                adopted,
+                splits,
+                0,
+                None,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .expect("the prefill is not cancelled");
         let pieces = super::trace::take()
             .iter()
             .filter(|(label, _)| label == "prefill piece")
@@ -977,15 +980,18 @@ fn mtp_prefill_splits_at_the_classic_snapshot_boundaries() {
         );
         let mut joined = Vec::new();
         for range in ranges {
-            let (_, streams) = model.forward_prefill_split_with_streams_for_sequence(
-                &ids(&prompt[range.clone()]),
-                Some(seq),
-                Some(&mut state),
-                range.start,
-                splits,
-                0,
-                None,
-            );
+            let (_, streams) = model
+                .forward_prefill_split_with_streams_for_sequence(
+                    &ids(&prompt[range.clone()]),
+                    Some(seq),
+                    Some(&mut state),
+                    range.start,
+                    splits,
+                    0,
+                    None,
+                    &std::sync::atomic::AtomicBool::new(false),
+                )
+                .expect("the prefill is not cancelled");
             // Batch 1, so joining along the positions is joining the bytes.
             joined.extend(bytes(&streams));
         }
@@ -1018,12 +1024,15 @@ fn mtp_adapter_prefill_runs_in_the_configured_chunk_size() {
         let adapter = Qwen4ExpMtpTargetAdapter::for_sequence(&model, seq, Some(&mut state))
             .with_prefill_chunk_size(chunk);
         super::trace::start();
-        let (_, output, _) = adapter.prefill_and_seed(
-            &prompt,
-            &SamplingConfig::greedy(),
-            &[],
-            &LogprobsConfig::default(),
-        );
+        let (_, output, _) = adapter
+            .prefill_and_seed(
+                &prompt,
+                &SamplingConfig::greedy(),
+                &[],
+                &LogprobsConfig::default(),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .expect("the prefill is not cancelled");
         let pieces = super::trace::take()
             .iter()
             .filter(|(label, _)| label == "prefill piece")
@@ -1048,12 +1057,15 @@ fn mtp_adapter_prefill_cuts_at_the_scheduler_boundary() {
             .with_prefill_chunk_size(0)
             .with_prefill_boundary(boundary);
         super::trace::start();
-        let (_, output, _) = adapter.prefill_and_seed(
-            &prompt,
-            &SamplingConfig::greedy(),
-            &[],
-            &LogprobsConfig::default(),
-        );
+        let (_, output, _) = adapter
+            .prefill_and_seed(
+                &prompt,
+                &SamplingConfig::greedy(),
+                &[],
+                &LogprobsConfig::default(),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .expect("the prefill is not cancelled");
         let pieces = super::trace::take()
             .iter()
             .filter(|(label, _)| label == "prefill piece")
