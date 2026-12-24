@@ -115,3 +115,44 @@ fn image_token_block_info_from_runtime_uses_standard_runtime_path() {
     assert_eq!(info.mm_tokens_per_image, module.mm_tokens_per_image);
     assert_eq!(info.separator_token_id, module.separator_token_id);
 }
+
+// ---------------------------------------------------------------------------
+// #4379: LoadedModel must forward every LanguageModel method that has a trait
+// default. A dropped delegation compiles and silently returns the default.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn loaded_model_forwards_final_norm_module_to_the_inner_model() {
+    use mlxcel_core::generate::LanguageModel;
+
+    let inner = crate::models::inkling::tiny_model();
+    let expected =
+        LanguageModel::final_norm_module(&inner).expect("Inkling overrides final_norm_module");
+    let wrapped = crate::LoadedModel::Inkling(inner);
+
+    let got = LanguageModel::final_norm_module(&wrapped)
+        .expect("LoadedModel must forward final_norm_module, not return the trait default None");
+    let a = mlxcel_core::array_shape(&got.weight);
+    let b = mlxcel_core::array_shape(&expected.weight);
+    assert_eq!(a, b, "the forwarded norm must be the inner model's");
+}
+
+/// The four methods #4379 names must each have a `delegate_language_model!`
+/// arm in `src/loaded_model.rs`: the body of a method that omits it compiles
+/// and answers with the trait default.
+#[test]
+fn loaded_model_forwards_every_method_that_has_a_trait_default() {
+    let src = include_str!("loaded_model.rs");
+    for method in [
+        "residual_stream_count",
+        "feeds_dflash2_layer_outputs",
+        "final_norm_module",
+        "deepseek_v41_dspark_binding",
+    ] {
+        let needle = format!("delegate_language_model!(self, {method}())");
+        assert!(
+            src.contains(&needle),
+            "LoadedModel must delegate `{method}`: add `{needle}` to the LanguageModel impl"
+        );
+    }
+}
