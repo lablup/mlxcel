@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Current main highlights
 
-The current `main` branch tracks v0.10.0-beta.2. This beta added GLM-5 Next and SenseNova-Loop-9B, disk-backed prompt caching, and history compaction for Chat Completions and Anthropic Messages.
+The current `main` branch tracks v0.10.0-rc.1. This release candidate added ACE-Music song generation, Muse Glimmer 1.5 with image and video input, Qwen4 speculative decoding on CUDA, per-tenant prompt-cache isolation, and a wider OpenXLA model range.
 
 - **Seeded sampling no longer depends on the batch.** A request that sets `seed` and samples without a truncation filter (the server's default `top_k`, `top_p` and `min_p` count, so set them off) draws Gumbel noise keyed by (seed, token position, token id), so with identical logits its continuation is the same alone, inside a batch, across prefill chunkings and for any prompt-lookup or DFlash draft count. MTP speculative decoding is keyed too (#4154): a seeded unfiltered MTP request samples every verify position with its keyed draw instead of following the argmax after its first token, so given the same logits it emits plain keyed decode's tokens for any draft count and batch (its acceptance rate is lower than a greedy request's). Keying holds the draw fixed, not the logits: an MTP verify forward's logits can differ from single-token decode's (by up to 0.44 nats on Gemma 4 12B), so on a real model a seeded MTP request can still diverge from classic decode of the same request and from its own run next to other requests. Unseeded and filtered MTP requests still follow the argmax after their first token, as before. Seeded unfiltered output therefore differs from previous releases for the same seed. See [Seeded sampling does not depend on the batch](docs/CONTINUOUS_BATCHING.md#seeded-sampling-does-not-depend-on-the-batch).
 - **AMD GPU (ROCm) support, official since 0.8.** `--features rocm` builds mlxcel on Linux and on Windows x86_64 against an MLX ROCm backend vendored into the source tree as the ROCm part of mlxcelverse, applied on the same pinned MLX commit as the Metal and CUDA builds. Affine, mxfp8, and mxfp4 checkpoints, including gpt-oss MoE experts, run on RDNA 3.5 (`gfx1151`); the fused kernels with a HIP port (BitLinear, the samplers, the SSM update step, the Mamba1 scan, the decode-MoE kernels, xIELU, the add3 LayerNorm, and the fused add-RMSNorm and RoPE + append, which are on by default on ROCm) run natively and the rest fall back to MLX graphs. See [Linux with AMD ROCm](docs/installation.md#linux-with-amd-rocm) and [Windows with AMD ROCm](docs/installation.md#windows-with-amd-rocm) for the validated configurations and the open gaps.
@@ -39,10 +39,114 @@ The current `main` branch tracks v0.10.0-beta.2. This beta added GLM-5 Next and 
 - **FLUX.3 Image Klein and image-to-3D.** `mlxcel generate-image` and the image routes run FLUX.3 Image Klein text-to-image, editing with up to 10 reference images and layout boxes, and `mlxcel predict -m speridlabs/idol` turns one object photo into a 3D Gaussian Splatting `gaussian.ply`.
 - **Redesigned WebUI.** The shell, Chat, Models, Activity and Settings screens share one layout grammar and token scale, with a collapsible sidebar, a status bar on the same runtime source as Activity, and searchable one-setting rows in Settings.
 - **Per-tenant prompt-cache isolation.** An optional `cache_salt` on Chat Completions, Completions, Responses, Anthropic Messages, and the native `/completion` and `/infill` routes, compatible with vLLM's field, partitions prompt-prefix reuse between tenants of one engine: requests reuse cached prefixes only under the same salt, unsalted traffic is unchanged, and the salt is never logged (#4106). The salt also partitions the vision feature cache, so a hit there cannot reveal that another tenant sent the same image, and a nested `extra_body.cache_salt` no longer prints through `Debug` (#4155). See [Tenant isolation with `cache_salt`](docs/server-features.md#tenant-isolation-with-cache_salt).
-- **Muse Glimmer 1.5 text decoder.** `meta-models/Muse-Glimmer-1.5-30B-INT4` loads directly from its packed INT4 release (`quant_method: fractional_q4`, with `qat_quantization_spec.json`) and decodes with the ExecuTorch reference numerics: INT8 activation fake quantization, FP32 norm gains and SwiGLU with one rounding, a BF16 residual (`residual_fp32` opt-in), and a 4-bit fractional K/V round trip on the global layers. It is text-only for now (vision is #4130), `reasoning_effort` reaches its template, and its DFlash2 assistant drafter is refused at startup (#4133). Glimmer 1.0 output is unchanged. See [supported models](docs/supported-models.md). (#4129)
+- **Muse Glimmer 1.5.** `meta-models/Muse-Glimmer-1.5-30B-INT4` loads directly from its packed INT4 release and decodes with the ExecuTorch reference numerics. It takes image and video input, drafts with its published DFlash2 drafter, and can store the K/V of its global layers in 4 bits with `--kv-cache-mode q4`. See [supported models](docs/supported-models.md). (#4129, #4177, #4178, #4179)
+- **Song generation.** `mlxcel generate-music` and `POST /v1/audio/music` turn a description and optional lyrics into a 48 kHz stereo song with ACE-Music-V1-Flash, and the server can stream the audio while the song is still being written (#3965, #3970).
 - **Few-row dense GEMV default lowered to 2 rows on M1 and M2.** The Metal overlay's dense-GEMV branch took up to 6 rows on GPU generations 13 and 14 while the MLX pin now gives the steel GEMM tile a 32x32 shape for few rows. Re-measured on M1 Pro (#3774), the batched GEMV wins only at two rows and the steel tile wins from three: `B = 2` serving stays at 53 to 54 tok/s either way and `B = 4` on Llama 3.2 1B bf16 rises from 53.5 to 136.7 tok/s at cap 2. `MLXCEL_DENSE_GEMV_ROWS` keeps its name and `0` still restores upstream dispatch ([record](docs/benchmark_results/few-row-dense-gemv-rows-m1pro-2026-12-21.md)).
 
 See [Server features](docs/server-features.md) for the route and deployment map and [llama-server compatibility](docs/llama-server-compat.md) for the exact b10621 boundary.
+
+## [v0.10.0-rc.1] - 2026-12-25
+
+### New Features
+
+- Added song generation with ACE-Music-V1-Flash through `mlxcel generate-music`, `--music-model` and `POST /v1/audio/music`, with optional PCM streaming while the song is written (#3965, #3970).
+- Added DSpark drafting for the ACE-Music language model (`--draft`, `--music-draft`) and normalized finished songs to -16 LUFS (#3975, #3979).
+- Added Muse Glimmer 1.5 from its packed INT4 release, with text, image and video input (#4170, #4177, #4179).
+- Added video input for Muse Glimmer 1.0 (#4329).
+- Added DFlash2 drafting for Muse Glimmer 1.0 and 1.5, batched DFlash windows for concurrent requests, and the `q4` KV cache mode for its global layers (#4178, #4171, #4175).
+- Added MiniCPM5 MoE (`minicpm5_moe`) support, including its XML tool calls (#4056).
+- Added NVIDIA Nemotron 3.5 Decision 8B to `mlxcel decide` and `POST /v1/decisions` (#4219).
+- Added loading of `nvidia/Qwen4-35B-A3B-NVFP4` (#4229).
+- Enabled MTP and DFlash drafting for Qwen4 on CUDA (#4295, #4388).
+- Added a per-request `cache_salt` that isolates prompt-prefix and vision-feature reuse between tenants (#4149, #4165).
+- Made seeded sampling without truncation filters independent of the batch and of the draft count, MTP included (#4153, #4167).
+- Added external KV prefix sharing through LMCache and Mooncake Store (#4059, #4070).
+- Added grant-based native KV handoff between prefill and decode nodes over TCP, with optional NIXL host transfers (#4045, #4071).
+- Added OpenXLA support for Gemma 4 text decoders, Llama 4, gpt-oss, MLA with MoE, LFM2, LFM2-MoE, GraniteMoeHybrid, Ministral 3 and further dense and MoE families (#4222, #4223, #4231, #4232, #4236, #4237, #4238, #4239, #4240, #4398).
+- Added an explicit KV budget cap to the CUDA startup memory plan through `--kv-cache-budget` (#4327).
+
+### Improvements
+
+- Raised Gemma 4 31B NVFP4 throughput on B200: 512-token prefill from 2920 to 19058 tok/s and decode from 51.7 to 137.8 tok/s. Automatic `--parallel` on discrete CUDA GPUs now sizes the slot count from memory, up to 64 (#3650).
+- Enabled the faster NVFP4 path for two and four rows by default on ROCm. Gemma 4 31B NVFP4 served 27 to 40% faster at 4 clients on gfx1151 (#4025, #4060).
+- Shared hipBLASLt matmul handles across up to 64 streams on ROCm (#4120).
+- Lowered the dense GEMV row cap to 2 on M1 and M2, which raised four-request serving of Llama 3.2 1B bf16 on M1 Pro from 53.5 to 136.7 tok/s (#4176).
+- Batched exact Muse Glimmer verify rows on Metal and Qwen4 NVFP4 MTP verify rows on CUDA, and declined Qwen4 MTP where it measured slower than classic decode (#4235, #4395).
+- Sped up Qwen4 DFlash drafting on CUDA. On GB10 it ran 1.5 to 14.4% faster than classic decode on a code prompt, and between 5.9% slower and 0.5% faster on a prose prompt (#4438).
+- Packed gated-delta rows for multi-token prefill on Metal (#4375).
+- Sped up deterministic four-way grouped CUDA decode at head dimension 128 (#3974).
+- Carried KV handoff tensors as raw bytes, and imported them in steps so that active decode streams pause for less time (#4214, #4363, #4383).
+- Kept MXFP4 and affine expert banks packed on the OpenXLA backend (#4294, #4311, #4339).
+- Added YaRN and LongRoPE scaling and packed GraniteMoE exports to the OpenXLA backend, and fixed its recurrent models on Metal (#4212, #4296, #4382, #4414).
+- Admitted networked KV handoffs between decode steps, so that a partial transfer does not block active streams (#3894).
+- Limited how long a slow streaming client can hold the music worker while others wait (#4051).
+
+### Bug Fixes
+
+- Stopped speculative bursts and MTP or DFlash prefills when their client disconnects (#4321, #4361, #4384).
+- Ended DFlash and run-to-completion MTP requests at the round that reaches a stop string, a generation bound or `t_max_predict_ms`, and streamed their tokens round by round. On an M3 Ultra, a Muse Glimmer 30B request that stops at token 322 of 2000 went from 38.1 to 4.5 s (#4424).
+- Kept seeded requests that do not draw random numbers from making unseeded requests beside them repeat their draws (#4424).
+- Honored the seed of filtered MTP and DFlash requests (#4362, #4384).
+- Applied `std_bias` and `std_scale` to Gemma 4 31B, 26B-A4B and DiffusionGemma image features, and projected E2B and E4B per-layer inputs from the merged image embeddings (#4316, #4338).
+- Let the image tokens of Gemma 4 31B and 26B-A4B attend to each other in both directions, and limited this to the sliding-window layers on Gemma 4 12B as well. Replies about images can change (#4434).
+- Re-encoded Phi-3.5 sequences that cross the LongRoPE threshold, where greedy text broke down after 4096 tokens (#4393).
+- Kept the padding that M5 Macs add to prefill out of the Phi LongRoPE table choice, which could mix the short and long position tables just below 4096 tokens (#4437).
+- Applied `rope_scaling` in Mixtral, StableLM, StarCoder2, Cohere, Gemma and Phi (#4139).
+- Applied the Ministral 3 untied output head and long-context query scale, and refused an original context length of 0 instead of computing NaN (#4378, #4409).
+- Corrected DeepSeek-V2 group-limited routing, DeepSeek-VL2 27B gating, and config values read differently from the reference in GLM-4.5, Llama 4, LongCat-Flash and Mistral 4 (#4297, #4368, #4376).
+- Accepted `config.json` files that contain a bare `Infinity` (#4221).
+- Applied request sampling to every token of Muse Glimmer drafter bursts (#4320).
+- Fixed tokenizer loading for ERNIE-4.5 and InternLM3, and stopped InternLM2 and InternLM3 chat at `<|im_end|>` (#4262, #4292, #4299).
+- Kept streamed and non-streamed replies consistent for reasoning markers and tool calls, closed tool-call parser gaps, and capped each reply at 1024 calls (#4043, #4050, #4079, #4101, #4145, #4148).
+- Fixed native tool-call parsing for Granite 3.x and honored the DeepSeek V3.2 chat template type (#4033, #4126).
+- Preserved Responses tool namespaces and exposed stored inputs and generation timings (#4092).
+- Kept paged KV slabs within the KV budget, so that a request waits, is preempted or gets an error instead of growing the pool (#4326).
+- Stopped the unified-memory CUDA plan from charging the memory of other processes twice (#4319).
+- Stored MTP prompt-cache entries at the end of the prompt for Mellum, Nemotron-H and Qwen 3.5, so that the next turn reuses the same prefix as classic serving (#4351).
+- Stopped full-model drafters at the stop tokens of the target (#4318).
+- Hid Harmony reasoning markers in complete CLI replies (#4333).
+- Accepted large index and config files in the WebUI model catalog (#4053).
+- Reused one MLX stream across idle-sleep wakes (#4359).
+- Stopped prefill and decode nodes on SIGTERM, handed off prompts larger than one transport frame, and kept unreachable or greedy peers from stalling other streams (#4287, #4315, #4396, #4397).
+- Bounded checkpoint header, index and config reads, rejected shard paths outside the model directory, and refused malformed quantized tensors at load (#4108, #4112, #4114, #4116, #4127, #4138, #4218).
+- Kept internal panic text out of client errors and logged every caught worker panic (#4360, #4411).
+- Kept `qmm_sm80` from reading past its last tile and restored CUDA builds for Volta (#4105, #4372).
+- Fixed ROCm row gathers with broadcast indices, dynamic-slice offsets, unsigned gather ids and command encoders left by exited threads (#4128, #4164, #4186, #4259).
+- Closed process-exit races that could abort CUDA and ROCm runs (#3955, #4028).
+- Refused DFlash drafters that do not match their target instead of ending the process (#4052, #4068).
+
+### CI/CD Improvements
+
+- Ran the IREE-gated OpenXLA tests and the Qwen4 MoE quantizer tests in CI (#4267, #4310).
+- Checked both Blackwell block-float opt-ins on GB10 (#4087).
+- Pinned `quantized_matmul` activations to the input dtype in test binaries for Apple GPUs with neural accelerators (#4241).
+
+### Technical Details
+
+- Added the backend-neutral `mlxcel-model-spec` crate, which holds checkpoint facts shared by the MLX and OpenXLA backends (#4209).
+- Added opt-in ROCm paths for paged KV scatter, small top-k sampling, and fused head normalization and RoPE. They stay off by default (#4002, #4004, #4005).
+- Validated Nemotron-Labs-Cascade-3-30B-A3B on the `nemotron_h` path and materialized its expert stacks at load (#4204).
+- Overhauled the README and the documentation set (#4261).
+
+### Dependencies
+
+- Upgraded the Rust and web dependencies and removed `hf-hub` (#4057, #4224).
+
+### Breaking Changes
+
+- Prefill and decode nodes must be upgraded together: the KV handoff format changed and older nodes refuse it (#4045, #4214).
+- An explicit `--kv-cache-budget` no longer turns off the CUDA startup memory plan, and startup fails when the plan needs more than the given budget. `--kv-cache-budget none` skips the plan (#4327).
+- Surgery configs reject quoted numbers and booleans such as `"1.0"` and `"true"` (#4057).
+
+### Known Issues
+
+- A CUDA server whose Muse Glimmer drafter is declined can return different text at temperature 0 (#4420).
+- MTP requests with a temperature that are unseeded or use a truncation filter choose the most likely token at every verified position (#4169).
+- Unstacked bf16 MoE checkpoints other than Nemotron-H can need a second copy of their expert weights on the first CUDA forward (#4211).
+- `q4_attention_tests::verify_block_rows_match_single_token_steps_bit_for_bit` fails on CUDA GB10 (#4394).
+- CUDA source builds fail on Windows (#4066).
+- One DFlash sampling test of `mlxcel-core` aborts with a Metal command buffer error on an M1-class host. The cause is unknown, and it is open whether generation on M1 can be affected (#4446).
+- Batched DFlash2 drafting for concurrent Raon-1 mini requests remains disabled (#3469).
 
 ## [v0.10.0-beta.2] - 2026-12-13
 
@@ -2162,6 +2266,7 @@ Initial public release of mlxcel.
 - GitHub Actions release workflow for macOS ARM64
 - Profile mode for prefill/decode timing analysis
 
+[v0.10.0-rc.1]: https://github.com/lablup/mlxcel/compare/v0.10.0-beta.2...v0.10.0-rc.1
 [v0.10.0-beta.2]: https://github.com/lablup/mlxcel/compare/v0.10.0-beta.1...v0.10.0-beta.2
 [v0.10.0-beta.1]: https://github.com/lablup/mlxcel/compare/v0.9.0...v0.10.0-beta.1
 [v0.9.0]: https://github.com/lablup/mlxcel/compare/v0.8.1...v0.9.0
