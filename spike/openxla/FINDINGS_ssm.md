@@ -656,7 +656,9 @@ cases compiled. This happened even with no padding at run time.
 
 Scalar prefill now expands the live predicate to an i32 mask (0 or -1).
 A bitwise AND preserves live f32 elements and clears padding, including
-NaNs. Per-channel gates, triangular selects and delta decode are unchanged.
+NaNs. Triangular selects and delta decode are unchanged. The per-channel
+gate uses the same mask, because its prefill failed the same way at a
+capacity of exactly one chunk (see the M3 Ultra section below).
 
 | Probe | Before | After | Worst absolute error after |
 |---|---:|---:|---:|
@@ -790,3 +792,14 @@ do
     --ignored --test-threads=1 rwkv7_world_vocabulary_continuation rwkv7_original_checkpoint_oracle_tokens
 done
 ```
+
+### M3 Ultra check and RecurrentGemma
+
+A second host (M3 Ultra) repeated these checks with the pip wheels of `iree-base-compiler` and `iree-base-runtime` 3.14.0. The emitted graphs were compiled with the production flags and driven from Python with the checkpoint weights, so this covers the graphs and the Metal runtime, not the Rust engine.
+
+- Two more prefills hit the row-select failure. RecurrentGemma failed at every capacity tried (16 to 1024, including the default 256), and the Kimi-Linear per-channel gate failed at capacity 64, which is one chunk. Both now use the bit masks. `recurrent_prefills_compile_for_metal` compiles one failing case per family.
+- RecurrentGemma has no real-checkpoint run on Metal. On the tiny fixture config with random weights, f32 and f16 on Metal matched the f32 `local-task` run for 32 of 32 tokens at capacities 64 and 256 (worst top-5 logit difference 4.8e-7 at f32, 7.9e-4 at f16), and four ragged rows equalled their single runs. On `local-task` the logits are byte-identical to the old select.
+- The delta probe, Qwen3-Next tiny and Kimi-Linear tiny gave the results in the tables above, including the Kimi f16 near-tie at step 15.
+- RWKV7 0.1B matched both references for 40 of 40 tokens at f32. At f16 it matched the original IDs for 40 of 40 and the checkpoint-vocabulary reference for 39 of 40. At zero-based step 4 Metal chose 154 over 35893 with a gap of 0.0014, where MLX chose 35893 with a gap of 0.0049. That is a near-tie, so the f16 test accepts a divergence only when both gaps are below 0.01.
+- The f16 divergence at step 1 is not specific to Metal. Without the f32 mixer projections, `local-task` also chose 5187 there, with a gap of 0.0435.
+- Computing the mixer in f32 adds no transient memory: the static plan of the RWKV7 0.1B f16 decode is 5,165,056 bytes before and after, and 121,212,928 bytes for the ragged decode at B=4, because the widening is fused into each projection. On Metal the median ragged step went from 344 to 761 ms at f16, against 707 to 712 ms at f32, which did not change. A single-sequence step takes about 14 ms, so the B=4 ragged decode is slow on Metal at either precision.

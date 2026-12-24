@@ -9,12 +9,15 @@
 //! - `rwkv7_original_checkpoint_oracle_tokens`: the fla-hub 0.1B checkpoint's
 //!   40-token greedy continuation matches the MLX eager oracle.
 //! - `rwkv7_world_vocabulary_continuation`: the same sentence encoded with
-//!   the checkpoint's own vocabulary, using the actual generated history.
+//!   the checkpoint's own vocabulary, exact at f32 and up to near-ties at f16.
 #![cfg(all(feature = "xla-iree", feature = "test-utils"))]
 
 use std::path::{Path, PathBuf};
 
-use mlxcel_xla::{IreeLlama, IreeRaggedLlama};
+use mlxcel_xla::{
+    IreeLlama, IreeRaggedLlama, NearTieRule, ReferenceStream, Verdict, XlaTeacherForcedLogits,
+    follow_reference, judge_stream,
+};
 use serde::Deserialize;
 
 /// Logits tolerance for the synthetic fixture. The emitted graphs are f32 and
@@ -177,26 +180,43 @@ fn rwkv7_world_vocabulary_continuation() {
     ));
 }
 
+/// Every greedy token must match the reference. An f16 run may leave it only
+/// at near-ties (both top-2 gaps below 0.01, issue #3358), which GPU
+/// generations round differently. A mismatch needs the recorded reference
+/// logits, so an oracle without them stays strict.
 fn check_continuation(bytes: &[u8]) {
-    #[derive(Deserialize)]
-    struct Oracle {
-        prompt_ids: Vec<i32>,
-        ref_token_ids: Vec<i32>,
-    }
     let model = std::env::var("MLXCEL_RWKV7_MODEL").expect("MLXCEL_RWKV7_MODEL");
-    let oracle: Oracle = serde_json::from_slice(bytes).unwrap();
-    assert!(oracle.ref_token_ids.len() >= 40);
+    let model = Path::new(&model);
+    let reference = ReferenceStream::from_json(std::str::from_utf8(bytes).unwrap()).unwrap();
+    let total = reference.tokens.len();
+    assert!(total >= 40);
     let device = device();
-    let mut engine = IreeLlama::load(Path::new(&model), &device, 64).unwrap();
-    let got = single_tokens(&mut engine, &oracle.prompt_ids, oracle.ref_token_ids.len());
-    let matched = got
-        .iter()
-        .zip(&oracle.ref_token_ids)
-        .take_while(|(a, b)| a == b)
-        .count();
+    let mut engine = IreeLlama::load(model, &device, 64).unwrap();
+    let divergences = follow_reference(&reference, |input, count| {
+        Ok(single_tokens(&mut engine, input, count))
+    })
+    .unwrap();
     eprintln!(
-        "RWKV7 {matched}/{} oracle tokens match on {device}",
-        oracle.ref_token_ids.len()
+        "RWKV7 {}/{total} oracle tokens match on {device}, diverging at {divergences:?}",
+        total - divergences.len()
     );
-    assert_eq!(got, oracle.ref_token_ids);
+    if divergences.is_empty() {
+        return;
+    }
+    let precision = std::env::var("MLXCEL_XLA_PRECISION");
+    assert_eq!(precision.as_deref(), Ok("f16"), "f32 runs are exact");
+    drop(engine);
+    let mut logits = XlaTeacherForcedLogits::load(model, &device).unwrap();
+    let rule = NearTieRule {
+        margin: 0.01,
+        softcap: logits.final_logit_softcap(),
+    };
+    let judged = judge_stream(&reference, &divergences, &rule, |visit| {
+        logits.replay(&reference.prompt, &reference.tokens, visit)
+    })
+    .unwrap();
+    assert!(
+        judged.iter().all(|one| one.verdict == Verdict::NearTie),
+        "{judged:?}"
+    );
 }

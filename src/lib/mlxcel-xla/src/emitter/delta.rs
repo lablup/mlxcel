@@ -335,18 +335,8 @@ pub(crate) fn delta_prefill(
     let rows = b.iota(t);
     let limit = b.broadcast(real_len, &[], vec![t]);
     let live = b.compare("LT", &rows, &limit, "SIGNED");
-    let inputs = [&q, &k, &v, &g, &beta];
-    let [q, k, v, g, beta] = match c.gate {
-        DeltaGate::Scalar => {
-            // Only the scalar-gate graph hits the Metal row-select failure.
-            let mask = b.bit_mask(&live);
-            inputs.map(|x| {
-                let row_mask = b.broadcast(&mask, &[0], x.ty.shape.clone());
-                b.select_f32_bits(&row_mask, x, None)
-            })
-        }
-        DeltaGate::PerChannel => inputs.map(|x| mask_rows(b, x, &live)),
-    };
+    let mask = b.bit_mask(&live);
+    let [q, k, v, g, beta] = [&q, &k, &v, &g, &beta].map(|x| mask_rows(b, x, &mask));
 
     let cc = c.chunk;
     let chunks = t.div_ceil(cc);
