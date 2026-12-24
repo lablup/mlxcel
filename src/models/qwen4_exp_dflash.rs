@@ -366,3 +366,7 @@ impl SpeculativeTarget for crate::vision::Qwen4ExpVLModel {
 #[cfg(test)]
 #[path = "qwen4_exp_dflash_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "qwen4_exp_dflash_checkpoint_tests.rs"]
+mod checkpoint_tests;

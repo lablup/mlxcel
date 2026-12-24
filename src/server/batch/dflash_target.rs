@@ -718,8 +718,8 @@ impl DFlashTargetModel for crate::models::Raon1MiniModel {
 /// checkpoints load as the VLM wrapper, which serves a text-only request
 /// through its text backbone: every prompt row seeds the drafter context, the
 /// prefill follows the classic partition, the width is gated by the MTP
-/// block-versus-chain probe (the verify block is the MTP verify forward plus
-/// side-branch captures), and the burst is B = 1 only.
+/// block-versus-chain probe on every backend (the verify block is the MTP
+/// verify forward plus side-branch captures), and the burst is B = 1 only.
 impl DFlashTargetModel for crate::vision::Qwen4ExpVLModel {
     fn make_dflash_caches(&self) -> Vec<crate::models::qwen4_exp::dflash::Qwen4ExpDFlashCache> {
         self.text_model.make_dflash_caches()
@@ -748,10 +748,12 @@ impl DFlashTargetModel for crate::vision::Qwen4ExpVLModel {
         FirstHiddenRows::EveryPromptRow
     }
     fn exactness_allows(&self, block_size: usize) -> bool {
-        // Metal-only for now: the MTP probe passing on CUDA (#4228) covers the
-        // MTP verify forward, not the DFlash side-branch tap captures, which
-        // have not been measured off Metal. Qwen4 DFlash on CUDA is #4291.
-        mlxcel_core::metal_is_available() && self.text_model.mtp_exactness_allows(block_size)
+        // Every backend: the verify block is the MTP verify forward plus
+        // side-branch tap captures, so the block-versus-chain probe decides
+        // per width. The taps are collapsed in the verify block's
+        // decode-equivalent form, which `dflash_verify_taps_match_chained_steps`
+        // holds to the single-step captures bit for bit (#4291).
+        self.text_model.mtp_exactness_allows(block_size)
     }
     fn required_drafter_family() -> Option<DFlashDrafterFamily> {
         Some(DFlashDrafterFamily::MixedHiddenDFlash2)

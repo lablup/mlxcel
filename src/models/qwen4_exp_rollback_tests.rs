@@ -726,17 +726,15 @@ fn tied_lm_head_rows_match_single_row_logits_off_metal() {
     }
 }
 
-/// DFlash on a Qwen4-Exp target stays Metal-only (#4291) although the MTP
-/// gate it shares now runs off Metal (#4228): off Metal the DFlash target
-/// declines at any width, while the MTP probe on the same model passes where
-/// the verify row groups were measured.
+/// DFlash on a Qwen4-Exp target is gated by the same block-versus-chain
+/// probe as MTP on every backend (#4291): its verify block is the MTP verify
+/// forward plus tap captures, which `dflash_verify_taps_match_chained_steps`
+/// holds to the chain. Where the verify row groups were measured both gates
+/// admit the width.
 #[test]
-fn qwen4_dflash_target_declines_off_metal_while_mtp_probes() {
+fn qwen4_dflash_target_follows_the_mtp_probe_on_every_backend() {
     use crate::server::batch::dflash_target::DFlashTargetModel;
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    if mlxcel_core::metal_is_available() {
-        return;
-    }
     let vlm = crate::vision::Qwen4ExpVLModel {
         text_model: quantized_tiny_model(&fixture("model")),
         vision_encoder: None,
@@ -750,16 +748,18 @@ fn qwen4_dflash_target_declines_off_metal_while_mtp_probes() {
         spatial_merge_size: 2,
     };
     for block_size in [2, 4] {
-        assert!(
-            !DFlashTargetModel::exactness_allows(&vlm, block_size),
-            "block {block_size}: Qwen4-Exp DFlash must decline off Metal"
+        let dflash = DFlashTargetModel::exactness_allows(&vlm, block_size);
+        assert_eq!(
+            dflash,
+            vlm.text_model.mtp_exactness_allows(block_size),
+            "block {block_size}: the DFlash gate must be the MTP probe"
         );
-    }
-    if super::linear::verify_row_groups_measured_exact() {
-        assert!(
-            vlm.text_model.mtp_exactness_allows(4),
-            "the MTP gate at width 4 passes on this backend"
-        );
+        if super::linear::verify_row_groups_measured_exact() {
+            assert!(
+                dflash,
+                "block {block_size}: the DFlash gate admits this width"
+            );
+        }
     }
 }
 

@@ -26,7 +26,7 @@ use std::sync::atomic::AtomicBool;
 
 use mlxcel_core::{MlxArray, UniquePtr, dtype};
 
-use super::super::parity_tests::{fixture, tiny_model};
+use super::super::parity_tests::{fixture, quantized_tiny_model, tiny_model};
 use super::super::{Qwen4ExpCache, Qwen4ExpModel, RopeContext};
 use mlxcel_core::prefill_plan::PrefillSplits;
 
@@ -320,4 +320,100 @@ fn a_cancelled_prefill_stops_at_the_next_piece() {
     assert_prefill_stops_between_pieces(&[8, 8, 7], |cancel| run(&tokens, cancel));
     assert!(!run(&tokens[..4], &AtomicBool::new(true)), "one piece");
     assert!(take_prefill_forwards().is_empty(), "one piece");
+}
+
+/// The raw bytes of row `row` of a `[1, L, hidden]` capture.
+fn row_bytes(array: &MlxArray, row: i32) -> Vec<u8> {
+    let row = mlxcel_core::contiguous(&rows(array, row, row + 1), false);
+    mlxcel_core::eval(&row);
+    mlxcel_core::array_to_raw_bytes(&row)
+}
+
+/// The taps a verify block hands the drafter are, row for row, the bytes of
+/// the taps the same tokens produce as chained single-row steps (issue
+/// #4291). The block-versus-chain probe compares logits only, and a wrong
+/// feature would only lower acceptance, so the taps are held to the chain
+/// separately: wherever the probe admits a width, its captures must match bit
+/// for bit. Measured on a dense and a packed fixture at widths 2, 3, 4 and 8
+/// (one group past CUDA's 7-row `qmv` window). Where the verify row groups
+/// were measured (Metal, compute capability 12.1) the probe must also admit
+/// every width, so the assertion is never vacuous there; elsewhere a width
+/// the probe declines is printed and skipped, as production declines it too.
+#[test]
+fn dflash_verify_taps_match_chained_steps() {
+    use crate::models::speculative_exactness::BlockChainExactness;
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let measured = super::super::linear::verify_row_groups_measured_exact();
+    let tokens = prompt(28);
+    let head = 20;
+    for (label, model) in [
+        ("dense", tiny_model(&fixture("model"))),
+        ("packed", quantized_tiny_model(&fixture("model"))),
+    ] {
+        for width in [2usize, 3, 4, 8] {
+            let verdict: BlockChainExactness = model.probe_block_chain_exactness(width);
+            if !verdict.is_equal() {
+                assert!(
+                    !measured,
+                    "{label} width {width}: the probe declines on a measured backend: {}",
+                    verdict.reason()
+                );
+                eprintln!(
+                    "{label} width {width}: probe declines ({}), taps not compared",
+                    verdict.reason()
+                );
+                continue;
+            }
+            let block = &tokens[head..head + width];
+            let prefill = |caches: &mut Vec<super::Qwen4ExpDFlashCache>| {
+                model
+                    .dflash_prefill(
+                        &ids(&tokens[..head]),
+                        caches,
+                        &TAPS,
+                        0,
+                        PrefillSplits::NONE,
+                        &AtomicBool::new(false),
+                    )
+                    .expect("not cancelled")
+            };
+
+            let mut verify_caches = model.make_dflash_caches();
+            let _ = prefill(&mut verify_caches);
+            let verify = model.dflash_verify(&ids(block), &mut verify_caches, &TAPS);
+            assert_eq!(verify.hidden_states.len(), TAPS.len());
+
+            let mut chain_caches = model.make_dflash_caches();
+            let _ = prefill(&mut chain_caches);
+            let steps: Vec<_> = block
+                .iter()
+                .map(|&token| {
+                    model
+                        .dflash_prefill(
+                            &ids(&[token]),
+                            &mut chain_caches,
+                            &TAPS,
+                            0,
+                            PrefillSplits::NONE,
+                            &AtomicBool::new(false),
+                        )
+                        .expect("not cancelled")
+                })
+                .collect();
+
+            for (tap, &layer) in TAPS.iter().enumerate() {
+                let differing: Vec<usize> = (0..width)
+                    .filter(|&row| {
+                        row_bytes(&verify.hidden_states[tap], row as i32)
+                            != row_bytes(&steps[row].hidden_states[tap], 0)
+                    })
+                    .collect();
+                assert!(
+                    differing.is_empty(),
+                    "{label} width {width}: tap layer {layer} rows {differing:?} of the verify \
+                     block differ from the chained single-row captures"
+                );
+            }
+        }
+    }
 }
