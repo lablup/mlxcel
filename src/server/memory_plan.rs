@@ -20,8 +20,9 @@
 //! let MLX's CUDA buffer cache grow to 95% of the device, so at 32 slots it
 //! either ran out of memory or thrashed the allocator.
 //!
-//! On a CUDA server with `--kv-cache-budget auto` (the default) and a model
-//! that reports [`LanguageModel::paged_layer_geometry`], the worker now:
+//! On a CUDA server with `--kv-cache-budget auto` (the default) or an explicit
+//! byte count, which then caps the KV budget (issue #4313), and a model that
+//! reports [`LanguageModel::paged_layer_geometry`], the worker now:
 //!
 //! 1. reads the memory the loaded weights hold,
 //! 2. runs one profile prefill and records the activation peak above that,
@@ -45,6 +46,8 @@ use std::sync::OnceLock;
 
 use mlxcel_core::generate::LanguageModel;
 use mlxcel_core::hardware::GpuBackendKind;
+
+use crate::memory_estimate::PagedBudgetDirective;
 
 /// Environment spelling of `--gpu-memory-utilization`.
 pub const GPU_MEMORY_UTILIZATION_ENV: &str = "MLXCEL_GPU_MEMORY_UTILIZATION";
@@ -157,6 +160,10 @@ pub struct MemoryPlanInputs {
     /// Bytes the per-layer slabs need for `--parallel` sequences at the
     /// per-slot context.
     pub kv_need_bytes: u64,
+    /// Cap on the KV budget from an explicit `--kv-cache-budget BYTES`, as
+    /// [`explicit_kv_budget_cap_bytes`] converts it; `None` under `auto`
+    /// (issue #4313).
+    pub kv_budget_cap_bytes: Option<u64>,
     /// The device shares memory with the host ([`is_unified_memory_cuda_device`]),
     /// so `free_bytes` already excludes what the OS and other processes hold.
     pub unified_memory: bool,
@@ -210,6 +217,40 @@ fn gib(bytes: u64) -> f64 {
     bytes as f64 / GIB as f64
 }
 
+/// Whether the startup plan runs for this `--kv-cache-budget` directive, and
+/// the explicit byte cap it then applies: `None` when the plan does not run,
+/// `Some(None)` for `auto` (issue #4313).
+#[must_use]
+pub fn startup_plan_kv_cap(directive: Option<PagedBudgetDirective>) -> Option<Option<u64>> {
+    match directive {
+        Some(PagedBudgetDirective::Auto) => Some(None),
+        Some(PagedBudgetDirective::Bytes(bytes)) => Some(Some(bytes)),
+        Some(PagedBudgetDirective::Disabled) | None => None,
+    }
+}
+
+/// The KV budget cap an explicit `--kv-cache-budget BYTES` sets on the plan.
+///
+/// Without the plan, `BYTES` less the v2 workspace reserve is the paged pool
+/// (`resolve_worker_paged_block_budget`); the plan's KV budget also covers the
+/// sliding layers kept outside the pool. Capping it at `BYTES - workspace +
+/// dense` therefore gives the pool the size the same flag gave it without the
+/// plan, whenever the plan has that much room (issue #4313).
+#[must_use]
+pub fn explicit_kv_budget_cap_bytes(bytes: u64, workspace_bytes: u64, dense_kv_bytes: u64) -> u64 {
+    bytes
+        .saturating_sub(workspace_bytes)
+        .saturating_add(dense_kv_bytes)
+}
+
+/// The allocator limit to install: the planned total, or the operator's
+/// `MLXCEL_MEMORY_LIMIT` when that is lower. An explicit `--kv-cache-budget`
+/// used to skip the plan and leave that variable in force, so a plan that now
+/// runs beside it must not raise the limit the operator set (issue #4313).
+fn allocator_limit_bytes(planned: u64, operator: Option<u64>) -> u64 {
+    operator.map_or(planned, |limit| limit.min(planned))
+}
+
 /// Headroom the free-memory bound keeps beyond the plan.
 ///
 /// On a discrete device this is `(1 - utilization) * total`. On a unified-memory
@@ -256,14 +297,30 @@ pub fn compute_memory_plan(inputs: MemoryPlanInputs) -> Result<MemoryPlan, Strin
     let kv_budget_bytes = kv_from_free_bytes.map_or(kv_from_utilization_bytes, |free| {
         free.min(kv_from_utilization_bytes)
     });
+    // An explicit --kv-cache-budget caps the budget without turning the plan
+    // off: the cache and allocator limits are still installed (issue #4313).
+    let kv_budget_bytes = inputs
+        .kv_budget_cap_bytes
+        .map_or(kv_budget_bytes, |cap| cap.min(kv_budget_bytes));
+    if let Some(cap) = inputs.kv_budget_cap_bytes
+        && inputs.kv_need_bytes > cap
+    {
+        return Err(format!(
+            "startup memory plan: the paged KV slabs need {:.2} GiB but --kv-cache-budget caps \
+             the KV budget at {:.2} GiB. Lower --parallel, --ctx-size or \
+             --prompt-cache-capacity-bytes, raise --kv-cache-budget, or pass --kv-cache-budget none to skip the plan",
+            gib(inputs.kv_need_bytes),
+            gib(cap),
+        ));
+    }
     if inputs.kv_need_bytes > kv_budget_bytes {
         return Err(format!(
             "startup memory plan: the paged KV slabs need {:.2} GiB but only {:.2} GiB is \
              available (weights {:.2} GiB, activation peak {:.2} GiB, v2 workspace {:.2} GiB, \
              cache limit {:.2} GiB, device total {:.2} GiB at --gpu-memory-utilization {:.2}, \
              free after load {:.2} GiB). Lower --parallel or --ctx-size, raise \
-             --gpu-memory-utilization, set MLXCEL_CACHE_LIMIT, or pass an explicit \
-             --kv-cache-budget",
+             --gpu-memory-utilization, set MLXCEL_CACHE_LIMIT, or pass --kv-cache-budget none \
+             to skip the plan",
             gib(inputs.kv_need_bytes),
             gib(kv_budget_bytes),
             gib(inputs.active_after_load_bytes),
@@ -292,7 +349,7 @@ impl MemoryPlan {
     pub fn summary(&self) -> String {
         format!(
             "weights {:.2} GiB, activation peak {:.2} GiB, cache limit {:.2} GiB, KV need {:.2} \
-             GiB, KV budget {:.2} GiB (utilization cap {:.2} GiB, free-memory cap {}), \
+             GiB, KV budget {:.2} GiB (utilization cap {:.2} GiB, free-memory cap {}{}), \
              allocator limit {:.2} GiB",
             gib(self.inputs.active_after_load_bytes),
             gib(self.inputs.activation_peak_bytes),
@@ -302,6 +359,12 @@ impl MemoryPlan {
             gib(self.kv_from_utilization_bytes),
             self.kv_from_free_bytes
                 .map_or_else(|| "unknown".to_string(), |b| format!("{:.2} GiB", gib(b))),
+            self.inputs
+                .kv_budget_cap_bytes
+                .map_or_else(String::new, |cap| format!(
+                    ", capped by --kv-cache-budget at {:.2} GiB",
+                    gib(cap)
+                )),
             gib(self.memory_limit_bytes),
         )
     }
@@ -360,6 +423,8 @@ pub(crate) struct WorkerPlanRequest<'a> {
     /// The pool stores FP8 E4M3, one byte per element (issue #3666). Layers
     /// outside the pool keep f16 whatever this says.
     pub pool_one_byte: bool,
+    /// An explicit `--kv-cache-budget BYTES`; `None` under `auto` (#4313).
+    pub kv_cache_budget_bytes: Option<u64>,
 }
 
 /// Run the startup plan on the worker thread: profile, read memory, compute,
@@ -432,12 +497,26 @@ pub(crate) fn plan_worker_memory<M: LanguageModel + ?Sized>(
         workspace_bytes,
         cache_limit_bytes,
         kv_need_bytes,
+        kv_budget_cap_bytes: request
+            .kv_cache_budget_bytes
+            .map(|bytes| explicit_kv_budget_cap_bytes(bytes, workspace_bytes, dense_bytes)),
         unified_memory: unified,
     })?;
     plan.dense_kv_bytes = dense_bytes;
     if cache_override.is_none() {
         mlxcel_core::memory::set_cache_limit(cache_limit_bytes);
     }
-    mlxcel_core::memory::set_memory_limit(plan.memory_limit_bytes);
+    let limit = allocator_limit_bytes(
+        plan.memory_limit_bytes,
+        crate::execution::runtime::memory_limit_env_override(),
+    );
+    if limit < plan.memory_limit_bytes {
+        tracing::info!(
+            memory_limit_bytes = limit,
+            planned_bytes = plan.memory_limit_bytes,
+            "startup memory plan: keeping the lower MLXCEL_MEMORY_LIMIT as the allocator limit"
+        );
+    }
+    mlxcel_core::memory::set_memory_limit(limit);
     Ok(plan)
 }

@@ -27,6 +27,7 @@ fn request(g: &[PagedLayerGeometry]) -> WorkerPlanRequest<'_> {
         sliding_extra_rows: 12,
         profile_tokens: 2048,
         pool_one_byte: false,
+        kv_cache_budget_bytes: None,
     }
 }
 
