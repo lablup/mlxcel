@@ -495,6 +495,19 @@ fn received_kv_is_freed_off_the_role_loop() {
     assert_eq!(DISCARDED.get(), 1);
 }
 
+#[tokio::test]
+async fn discard_frees_on_another_thread() {
+    struct Probe(Option<tokio::sync::oneshot::Sender<std::thread::ThreadId>>);
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            let _ = self.0.take().unwrap().send(std::thread::current().id());
+        }
+    }
+    let (freed, thread) = tokio::sync::oneshot::channel();
+    crate::distributed::disaggregated::handoff_parts::discard(Probe(Some(freed)));
+    assert_ne!(thread.await.unwrap(), std::thread::current().id());
+}
+
 /// A NIXL sender has nothing to send while the decode node reads.
 #[test]
 fn a_nixl_read_in_progress_is_not_idle() {
