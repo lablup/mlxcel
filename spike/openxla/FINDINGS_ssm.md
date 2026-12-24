@@ -640,3 +640,107 @@ On the real Qwen3.5-0.8B checkpoint CUDA and hip are at parity: 26.5 vs 29.4 tok
 - The Kimi-Linear and RWKV7 oracles are mlxcel's own MLX eager model (the issue's approved substitute for HF code that cannot run on CPU); the Qwen3.5, Qwen3-Next and RecurrentGemma oracles are HF transformers fp32.
 - Not run: any ROCm gate (there is no ROCm device on this host), the Kimi-Linear 48B-A3B checkpoint (its f32 load does not fit, as recorded under #3354), and the RWKV7 CLI/server harness. RecurrentGemma's gated licence is accepted on this account, so its real checkpoint ran.
 
+
+## Phase 4 on IREE-Metal (issue #3358)
+
+Apple M2 Pro, 19 GPU cores, 32 GB, macOS 27.2.1, IREE 3.14.0.
+The CPU reference environment used torch 2.12.1 and transformers 5.12.1.
+The final checks used the optimized `test-fast` examples on Metal.
+
+### Delta rule
+
+At capacity 256, IREE failed to legalize an `arith.select` with an `i1`
+predicate and two `vector<4xf32>` operands. Three scalar prefills failed
+to compile (`real_len` 100, 256 and 150). Capacity 250 and the per-channel
+cases compiled. This happened even with no padding at run time.
+
+Scalar prefill now expands the live predicate to an i32 mask (0 or -1).
+A bitwise AND preserves live f32 elements and clears padding, including
+NaNs. Per-channel gates, triangular selects and delta decode are unchanged.
+
+| Probe | Before | After | Worst absolute error after |
+|---|---:|---:|---:|
+| Scalar and per-channel decode, B=1 and B=3 | 4/4 | 4/4 | 2.38e-7 |
+| Scalar prefill | 1/4 | 4/4 | 8.05e-7 |
+| Per-channel prefill | 3/3 | 3/3 | 7.75e-7 |
+
+Errors cover output and final state against all references used by
+`delta_oracle.py` (tolerance 5e-5). The two precision settings gave identical
+probe results because `DeltaProbeSpec::emit` explicitly uses f32. Of the eight
+previously compiling cases, only the scalar prefill at capacity 250 changed
+output (maximum absolute difference 4.47e-8). All eight final states were
+byte-identical. On `local-task` all 11 outputs and final states matched
+the previous build byte-for-byte.
+
+### Whole models
+
+Each batch check compared eight requests (170 generated tokens, B=4,
+maximum cap 24) with the same requests served one at a time. Token counts
+in the two middle columns compare single-sequence generation with the
+reference, resuming from the reference after any divergence.
+
+| Model and reference | f32 matches | f16 matches | Batch vs single f32 / f16 |
+|---|---:|---:|---|
+| Qwen3.5 0.8B `2fc06364`, HF | 40/40 | 40/40 | 8/8, 8/8 |
+| Qwen3-Next tiny, HF | 16/16 | 16/16 | 8/8, 8/8 |
+| Kimi-Linear tiny, MLX | 40/40 | 39/40 | 8/8, 8/8 |
+| RWKV7 0.1B `7450ee04`, MLX | 40/40 | 40/40 | 8/8, 8/8 |
+
+- The Qwen3.5 and RWKV7 reference continuations repeat, so the checker
+  flags them as weak even on an exact match. For Qwen3.5, a fresh HF fp32
+  chat reference also matched 40/40 in both settings. The chat message was
+  `Give three tips for growing tomatoes on a sunny balcony. Use one short sentence per tip.`
+- On Kimi-Linear the aggressively fused decode failed on a workgroup
+  `memref<256xindex>` allocation in the MLA softmax. Using default fusion
+  on Metal fixed compilation. At zero-based step 15 in f16, Metal chose
+  97 over 92 (1.6871 vs 1.6855) and MLX chose 92 over 97 (1.6841 vs
+  1.6819). The same two candidates led both lists and both gaps were
+  below 0.01. This was the only near-tie. The generator now records the
+  top five logits so the checker can judge both margins.
+- RWKV7 encountered the scalar-predicate failure both when padding the
+  scan with the identity and when retaining previous token shifts.
+  With those selects fixed, f16 chose 3591 over 3600 on step 0. The
+  Metal gap was 0.0057 but the MLX f32 gap was 0.0233. Keeping the
+  small time-mix adapter contractions in f32 restored all 40 tokens.
+  The large dense projections and resident weights retain their f16
+  policy. The synthetic f32 check against the float64 reference matched
+  tokens and measured a worst ragged logit error of 1.19e-7 on Metal
+  and `local-task`.
+- Run the GPU checks serially. An initial RWKV7 batch stopped early while
+  concurrent MLX tests reported Metal command-buffer hangs. Both isolated
+  runs completed. RWKV7 batch throughput remained low at 2.26 and 5.45
+  tokens/s (f32 and f16) against 31.16 and 31.77 sequentially.
+- No RecurrentGemma run on this host (gated checkpoint, no authenticated
+  access). No ROCm or CUDA execution. The Qwen3-Next and Kimi-Linear
+  results cover the synthetic fixtures only.
+
+### Reproduction
+
+Set `MLXCEL_ORACLE_PYTHON` to the reference environment's Python. Use
+`qwen3_next_fixture.py` to create the Qwen3-Next model. Pair the models
+with `qwen3_5_0.8b_oracle.json`, `qwen3_next_tiny_synthetic_oracle.json`,
+`kimi_linear_reference/oracle.json` and `rwkv7_reference/mlx-eager-oracle.json`
+under `spike/openxla`. Set `MODEL` and `ORACLE` to one pair per run.
+
+```bash
+eval "$(bash scripts/iree/setup-macos.sh --env)"
+export MLXCEL_XLA_DEVICE=metal
+cargo build --profile test-fast --features metal,accelerate,xla-iree \
+  --example xla_oracle_check --example xla_batch_bench --example xla_ssm_probe
+cargo test --profile test-fast --features metal,accelerate,xla-iree \
+  --test xla_delta_prefill -- --ignored --test-threads=1
+for p in f32 f16
+do
+  export MLXCEL_XLA_PRECISION=$p
+  target/test-fast/examples/xla_oracle_check --model "$MODEL" --device metal \
+    --oracle "$ORACLE" --near-tie-margin 0.01
+  target/test-fast/examples/xla_batch_bench --model "$MODEL" --device metal \
+    --prompts "$ORACLE" --batch 4 --requests 8 --maxcap 24
+done
+```
+
+For the delta gate, build the same probe with `--release` and run
+`bash spike/openxla/delta_gate.sh target/delta-metal metal`. To use the
+`test-fast` probe, change the script's `PROBE` path to
+`target/test-fast/examples/xla_ssm_probe`. The oracle checker returns 3
+for near-ties only and 4 for an exact but repetitive reference.

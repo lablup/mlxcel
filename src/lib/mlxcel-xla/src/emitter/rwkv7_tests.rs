@@ -207,6 +207,31 @@ fn rwkv7_graphs_thread_the_three_state_tensors() {
 }
 
 #[test]
+fn rwkv7_f16_keeps_the_time_mix_adapters_in_f32() {
+    use super::builder::Precision;
+    use super::model::{emit_decode_ragged_with, emit_decode_with, emit_prefill_with};
+
+    let c = tiny().with_context_capacity(9).expect("capacity");
+    for graph in [
+        emit_prefill_with(&c, false, Precision::F16),
+        emit_decode_with(&c, false, Precision::F16),
+        emit_decode_ragged_with(&c, 4, false, Precision::F16).expect("ragged"),
+    ] {
+        // Only the gate adapter has rank 3. Both projections in each layer
+        // must use f32 in either weight layout, while dense dots use f16.
+        let dots: Vec<_> = graph
+            .lines()
+            .filter(|line| line.contains("stablehlo.dot_general"))
+            .collect();
+        let adapters = dots
+            .iter()
+            .filter(|dot| dot.contains(", tensor<8x3xf32>") || dot.contains(", tensor<3x8xf32>"));
+        assert_eq!(adapters.count(), 2 * c.n_layers);
+        assert!(dots.iter().any(|dot| dot.contains(", tensor<8x8xf16>")));
+    }
+}
+
+#[test]
 fn rwkv7_prefill_chunks_the_scan() {
     let at = |chunk: usize| {
         let mut c = tiny();

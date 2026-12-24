@@ -25,7 +25,7 @@
 //!
 //! The step form is the single-token decode (and each row of a ragged decode).
 
-use super::builder::{Builder, Val};
+use super::builder::{Builder, Precision, ProjectionLayout, Val};
 use super::config::Config;
 use super::rwkv7_config::{RWKV7_DECAY_COEF, RWKV7_GROUP_NORM_EPS, RWKV7_L2_EPS, Rwkv7Config};
 use super::ssm::{splat, to_f32};
@@ -148,15 +148,32 @@ fn group_norm(b: &mut Builder, x: &Val, w: &Val, bias: &Val) -> Val {
     b.add(&scaled, &bias)
 }
 
+/// Keep the small time-mix adapters feeding the f32 recurrence in f32.
+/// Rounding both adapter inputs to f16 flips the first RWKV7 0.1B oracle
+/// token on Metal. The resident weights and dense projections stay narrow.
+fn adapter_projection(b: &mut Builder, x: &Val, weight: &Val) -> Val {
+    if b.precision() != Precision::F16 {
+        return b.linear_seq_proj(x, weight);
+    }
+    let input = to_f32(b, x);
+    let weight = to_f32(b, weight);
+    let axis = match b.projection_layout() {
+        ProjectionLayout::InOut => 0,
+        ProjectionLayout::OutIn => 1,
+    };
+    let shape = vec![input.ty.shape[0], weight.ty.shape[1 - axis]];
+    b.dot_general_keep_f32(&input, &weight, &[], &[], &[1], &[axis], shape)
+}
+
 /// LoRA-style low-rank adapter with its activation between the two projections.
 fn lora(b: &mut Builder, w: &LoraW, x: &Val, act: LoraAct) -> Val {
-    let hidden = b.linear_seq_proj(x, &w.lin1);
+    let hidden = adapter_projection(b, x, &w.lin1);
     let hidden = match act {
         LoraAct::None => hidden,
         LoraAct::Tanh => b.tanh(&hidden),
         LoraAct::Sigmoid => sigmoid(b, &hidden),
     };
-    let out = b.linear_seq_proj(&hidden, &w.lin2);
+    let out = adapter_projection(b, &hidden, &w.lin2);
     match &w.bias {
         Some(bias) => {
             let bias = to_f32(b, bias);
@@ -327,9 +344,10 @@ fn wkv7_prefill(
         let live = b.slice(&row_index, &[(begin, end)]);
         let limit = b.broadcast(real_len, &[], vec![rows]);
         let live = b.compare("LT", &live, &limit, "SIGNED");
-        let live = b.broadcast(&live, &[0], vec![rows, h, d, d]);
-        m = b.select(&live, &m, &eye4_value);
-        acc = b.select(&live, &acc, &zeros);
+        let mask = b.bit_mask(&live);
+        let mask = b.broadcast(&mask, &[0], vec![rows, h, d, d]);
+        m = b.select_f32_bits(&mask, &m, Some(&eye4_value));
+        acc = b.select_f32_bits(&mask, &acc, None);
         // Inclusive affine scan. Pair (A, B) maps S -> S A + B, and composing an
         // earlier pair (A1, B1) with a later (A2, B2) is (A1 A2, B1 A2 + B2).
         let mut by = 1;
@@ -609,13 +627,14 @@ fn last_row_or_keep(
     let zero = b.const_i32(0);
     let last = b.subtract(real_len, &one);
     let index = b.maximum(&last, &zero);
+    let live = b.compare("GT", real_len, &zero, "SIGNED");
+    let mask = b.bit_mask(&live);
+    let mask = b.broadcast(&mask, &[], vec![hidden]);
     let pick = |b: &mut Builder, x: &Val, kept: &Val| {
         let row = b.dynamic_slice(x, &[&index, &zero], vec![1, hidden]);
         let row = b.reshape(&row, vec![hidden]);
-        let live = b.compare("GT", real_len, &zero, "SIGNED");
-        let live = b.broadcast(&live, &[], vec![hidden]);
         let kept = b.reshape(kept, vec![hidden]);
-        b.select(&live, &row, &kept)
+        b.select_f32_bits(&mask, &row, Some(&kept))
     };
     (
         pick(b, attn_normed, previous.0),
