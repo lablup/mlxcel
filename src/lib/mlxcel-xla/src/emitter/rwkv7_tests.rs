@@ -240,6 +240,49 @@ fn rwkv7_f16_keeps_mixer_inputs_in_f32() {
     }
 }
 
+/// issue #4406: on Metal the ragged decode reads the key and receptance
+/// projections back through a concatenate, so IREE cannot fuse their
+/// element-wise consumers into the matmul. No other target's graph changes, nor
+/// does any other graph.
+#[test]
+fn rwkv7_ragged_decode_detaches_shared_projections_on_metal_only() {
+    use super::builder::Precision;
+    use super::model::{emit_decode_ragged_with, emit_decode_with, emit_prefill_with};
+
+    let plain = tiny().with_context_capacity(9).expect("capacity");
+    for precision in [Precision::F32, Precision::F16] {
+        for rows in [4, 8] {
+            let ragged = |c: &Config| emit_decode_ragged_with(c, rows, false, precision).unwrap();
+            for device in ["cuda", "hip", "local-task"] {
+                let mut c = plain.clone();
+                c.set_ragged_device(device);
+                assert_eq!(ragged(&c), ragged(&plain), "{device} B={rows}");
+            }
+            let mut metal = plain.clone();
+            metal.set_ragged_device("metal");
+            let (half, whole) = (format!("tensor<{rows}x2x4xf32>"), 2 * rows);
+            let joined = format!("({half}, {half}) -> tensor<{whole}x2x4xf32>");
+            let count = |graph: &str| {
+                graph
+                    .lines()
+                    .filter(|line| line.contains("stablehlo.concatenate"))
+                    .filter(|line| line.contains(&joined))
+                    .count()
+            };
+            assert_eq!(count(&ragged(&metal)), metal.n_layers, "one per layer");
+            assert_eq!(count(&ragged(&plain)), 0);
+            assert_eq!(
+                emit_decode_with(&metal, false, precision),
+                emit_decode_with(&plain, false, precision)
+            );
+            assert_eq!(
+                emit_prefill_with(&metal, false, precision),
+                emit_prefill_with(&plain, false, precision)
+            );
+        }
+    }
+}
+
 #[test]
 fn rwkv7_prefill_chunks_the_scan() {
     let at = |chunk: usize| {

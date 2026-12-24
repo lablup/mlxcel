@@ -43,6 +43,8 @@ pub(crate) struct PagedBlockStats {
     pub blocks_free: u64,
     pub bytes_reserved: u64,
     pub bytes_in_use: u64,
+    pub appended_slabs: u64,
+    pub appended_slab_bytes: u64,
     pub block_budget: u64,
     pub sliding_retired_blocks: u64,
     pub sliding_retired_bytes: u64,
@@ -59,6 +61,8 @@ impl PagedBlockStats {
             blocks_free: snap.cache_pool_paged_blocks_free,
             bytes_reserved: snap.cache_pool_paged_bytes_reserved,
             bytes_in_use: snap.cache_pool_paged_bytes_in_use,
+            appended_slabs: snap.cache_pool_paged_appended_slabs,
+            appended_slab_bytes: snap.cache_pool_paged_appended_slab_bytes,
             block_budget: snap.cache_pool_paged_block_budget,
             sliding_retired_blocks: snap.sliding_retired_blocks,
             sliding_retired_bytes: snap.sliding_retired_bytes,
@@ -248,6 +252,11 @@ pub struct CacheStatsResponse {
     pub paged_bytes_reserved: u64,
     /// Visible bytes currently in use across active paged sequences.
     pub paged_bytes_in_use: u64,
+    /// Slabs appended past the one per layer the startup plan sized (issue
+    /// #4314). Fused decode declines a layer that has one.
+    pub paged_appended_slabs: u64,
+    /// Bytes of those slabs, already part of `paged_bytes_reserved`.
+    pub paged_appended_slab_bytes: u64,
     /// Configured paged KV block-budget cap (`--kv-cache-budget`). `0` means
     /// unbounded; otherwise the admission gate holds `paged_blocks_live` at or
     /// below this, so `paged_block_budget - paged_blocks_live` is the
@@ -511,6 +520,8 @@ pub(crate) fn build_stats_response(
                 paged_blocks_free: paged.blocks_free,
                 paged_bytes_reserved: paged.bytes_reserved,
                 paged_bytes_in_use: paged.bytes_in_use,
+                paged_appended_slabs: paged.appended_slabs,
+                paged_appended_slab_bytes: paged.appended_slab_bytes,
                 paged_block_budget: paged.block_budget,
                 sliding_retired_blocks: paged.sliding_retired_blocks,
                 sliding_retired_bytes: paged.sliding_retired_bytes,
@@ -585,6 +596,8 @@ pub(crate) fn build_stats_response(
             paged_blocks_free: paged.blocks_free,
             paged_bytes_reserved: paged.bytes_reserved,
             paged_bytes_in_use: paged.bytes_in_use,
+            paged_appended_slabs: paged.appended_slabs,
+            paged_appended_slab_bytes: paged.appended_slab_bytes,
             paged_block_budget: paged.block_budget,
             sliding_retired_blocks: paged.sliding_retired_blocks,
             sliding_retired_bytes: paged.sliding_retired_bytes,

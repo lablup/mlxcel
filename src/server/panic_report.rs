@@ -20,8 +20,8 @@
 //! the panic message.
 //!
 //! Used by: the embedding, rerank, image, audio, decision and realtime worker
-//! threads, the batch output thread, the OpenXLA image preprocessor, the media
-//! HTTP client, and the routes that wait on a blocking task.
+//! threads, the batch output thread, the OpenXLA image and audio preprocessors,
+//! the media HTTP client, and the routes that wait on a blocking task.
 
 use std::any::Any;
 

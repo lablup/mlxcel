@@ -16,6 +16,7 @@
 //! #3425): a chain target that checks every cache row it holds, and a
 //! drafter whose proposals are never accepted.
 
+use super::super::classic_fallback::MAX_CLASSIC_STEPS_PER_CALL;
 use super::*;
 
 /// What the fallback tests' target and drafter saw, shared with the test
@@ -315,4 +316,39 @@ fn a_keyed_request_never_takes_classic_steps() {
     assert_eq!(tokens, (100..500).collect::<Vec<_>>());
     assert!(!log.timeline.contains('C'), "{}", log.timeline);
     assert!(log.caught_up.is_empty());
+}
+
+/// A step writes no more positions than the session says, which the server
+/// reserves KV for: a verify block, or a run of classic steps where the
+/// session can fall back to them.
+#[test]
+fn a_step_stays_within_the_positions_it_announces() {
+    for (exact, announced) in [(true, MAX_CLASSIC_STEPS_PER_CALL), (false, 5)] {
+        let target = ChainTarget {
+            exact,
+            verify_cost: std::time::Duration::from_millis(3),
+            classic_cost: std::time::Duration::from_millis(1),
+            log: Default::default(),
+            rows: RefCell::new(Vec::new()),
+            block_start: std::cell::Cell::new(0),
+        };
+        let drafter = Box::new(MissingDrafter {
+            log: Default::default(),
+        });
+        let mut generator = MtpGenerator::new(target, drafter, 4);
+        let sampling = SamplingConfig::greedy();
+        let cancel = AtomicBool::new(false);
+        let logprobs = LogprobsConfig::default();
+        let (mut session, _) = generator
+            .begin_session(&[1, 2, 3], 200, &sampling, &[], &cancel, &logprobs)
+            .expect("the run is not cancelled");
+        assert_eq!(session.max_step_positions(4), announced);
+        let mut widest = 0;
+        while !session.finished() {
+            let out = generator.step_session(&mut session, &sampling, &cancel, &logprobs);
+            widest = widest.max(out.new_tokens.len());
+        }
+        assert!(widest <= announced, "{widest} tokens in one step");
+        assert_eq!(widest > 5, exact, "{widest} tokens in one step");
+    }
 }

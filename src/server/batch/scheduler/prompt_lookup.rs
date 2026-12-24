@@ -150,6 +150,7 @@ use mlxcel_core::speculative::full_model_drafter::{
 };
 use mlxcel_core::speculative::prompt_lookup_drafter::PromptLookupDrafter;
 
+use super::block_reclaim::PagedBlockReclaimer;
 use super::*;
 use crate::server::model_provider::SpeculativeStats;
 use crate::server::speculative_dispatch::TokenOnlyRounds;
@@ -699,10 +700,7 @@ impl BatchScheduler {
         // that would need a paged block the budget cannot give decodes the
         // row plainly instead of reclaiming for speculative work.
         let width = draft.len() + 1;
-        let fits = self
-            .available_paged_blocks()
-            .is_none_or(|free| free >= self.engine.pool().paged_blocks_to_append(id, width));
-        if !fits {
+        if !self.has_room(&self.blocks_to_append(id, width)) {
             self.retract_prompt_lookup(&[(id, draft.to_vec())]);
             self.decode_single_step(id);
             return;
@@ -835,13 +833,7 @@ impl BatchScheduler {
             return;
         }
         let widest = max_draft + 1;
-        let fits = self.available_paged_blocks().is_none_or(|free| {
-            free >= self
-                .engine
-                .pool()
-                .paged_blocks_to_append(seq.seq_id, widest)
-        });
-        if !fits {
+        if !self.has_room(&self.blocks_to_append(seq.seq_id, widest)) {
             return;
         }
         self.prompt_lookup_widths_warmed = true;

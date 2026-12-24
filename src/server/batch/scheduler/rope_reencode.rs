@@ -76,15 +76,15 @@ impl BatchScheduler {
     /// Pool blocks the running re-encodes still have to write. They were
     /// released when the re-encode began and are owed to it, like the parked
     /// chunked prefill's (`chunked_prefill_reserved_blocks`).
-    pub(super) fn rope_reencode_reserved_blocks(&self) -> usize {
+    pub(super) fn rope_reencode_reserved_blocks(&self) -> mlxcel_core::cache::PagedBlockNeed {
         self.rope_reencodes
             .iter()
             .map(|(&id, state)| match state {
                 RopeReencode::Running { live, fed } => self
                     .engine
                     .pool()
-                    .paged_blocks_to_append(id, live.len() - fed),
-                RopeReencode::Done => 0,
+                    .paged_need_to_append(id, live.len() - fed),
+                RopeReencode::Done => Default::default(),
             })
             .sum()
     }

@@ -210,6 +210,17 @@ impl BatchScheduler {
             return Some(seq);
         }
 
+        // Slice 0 prefills the whole prompt and runs the first round in this
+        // tick, so its KV is reserved up front (issue #4314).
+        if !self.speculative_start_fits(&seq, block_size + 1, false) {
+            tracing::debug!(
+                "MTP speculative slice declined for seq {}: no room in the KV cache budget to \
+                 prefill it in one tick; falling back to classic decode",
+                seq.seq_id,
+            );
+            return Some(seq);
+        }
+
         // Drafter: lazy-load, take, compat-check, bind, the identical
         // contracts as `run_mtp_burst` (bind is NOT called inside the
         // generator; omitting it silently yields one seed-bonus token).
@@ -742,6 +753,28 @@ impl BatchScheduler {
             );
             return;
         }
+        // The round writes the pool inside its forwards, where running out of
+        // KV blocks is fatal (issue #4314).
+        if !self.reserve_speculative_round_blocks(job.seq.seq_id, job.max_round_positions()) {
+            if self.speculative_round_can_wait(self.speculative_short_rounds) {
+                self.speculative_short_rounds += 1;
+                if self.speculative_slice_backlog.is_empty() {
+                    self.speculative_slice = Some(job);
+                } else {
+                    self.park_speculative_slice(job);
+                }
+                return;
+            }
+            let total = self.engine.pool().paged_block_budget().unwrap_or_default();
+            self.fail_inflight_slice_job(
+                *job,
+                &format!(
+                    "KV cache budget exhausted: no free block in the {total}-block KV cache budget to continue decoding"
+                ),
+            );
+            return;
+        }
+        self.speculative_short_rounds = 0;
         // The classic idle-tick chunk the session's prefill mirrors (#3052).
         let prefill_chunk = self.speculative_prefill_chunk();
         let (model, pool) = self.engine.parts_mut();
@@ -931,9 +964,7 @@ impl BatchScheduler {
         if !stepped {
             // Defensive: the model cannot change mid-flight (slice 0 only
             // starts on an `mtp_capable_target` family: Gemma 4 assistant or
-            // Qwen 3.5 MTP). Fail the request cleanly; the
-            // drafter is dropped with the job so the next speculative
-            // request lazily reloads it.
+            // Qwen 3.5 MTP). Fail the request cleanly.
             self.fail_inflight_slice_job(
                 *job,
                 "MTP slice target variant changed mid-flight (should not happen)",
@@ -964,22 +995,12 @@ impl BatchScheduler {
         }
     }
 
-    /// Park the active slice job at an expired grant boundary (issue
-    /// #746): release its drafter back through the worker slot (the same
-    /// end-of-session plumbing `finalize_speculative_slice` uses, whose
-    /// `Drafter::reset` is the trait default no-op for the MTP assistant
-    /// drafter; see `MtpSliceJob::attach_drafter` for the correctness
-    /// argument) and push the job onto the grant backlog ring.
-    ///
-    /// The Qwen 3.5 MTP drafter's reset is NOT a no-op: it clears the
-    /// drafter-owned KV history. That is still correct at a park boundary —
-    /// the shared worker handle may serve other grantees before this job is
-    /// promoted, so per-session drafter state cannot survive rotation, and
-    /// the resumed session's `set_shared_kv` re-anchors into the documented
-    /// empty-cache mode (reduced draft context, identical output).
-    pub(super) fn park_speculative_slice(
+    /// Return the drafter `job` holds, if any, to the worker slot with its
+    /// end-of-session reset, so that the next grantee or request does not
+    /// reload it from disk.
+    pub(super) fn return_slice_drafter(
         &mut self,
-        mut job: Box<crate::server::batch::speculative_slice::MtpSliceJob>,
+        job: &mut crate::server::batch::speculative_slice::MtpSliceJob,
     ) {
         if let Some(drafter) = job.take_drafter() {
             let target_lm: Option<&dyn LanguageModel> = match self.engine.model() {
@@ -1005,10 +1026,30 @@ impl BatchScheduler {
             match target_lm {
                 Some(lm) => self.speculative_drafter_slot.return_drafter(drafter, lm),
                 // Defensive: without a resolvable target the reset cannot
-                // run; drop the handle so the next grantee lazily reloads.
+                // run; drop the handle so the next request lazily reloads.
                 None => drop(drafter),
             }
         }
+    }
+
+    /// Park the active slice job at an expired grant boundary (issue
+    /// #746): release its drafter back through the worker slot (the same
+    /// end-of-session plumbing `finalize_speculative_slice` uses, whose
+    /// `Drafter::reset` is the trait default no-op for the MTP assistant
+    /// drafter; see `MtpSliceJob::attach_drafter` for the correctness
+    /// argument) and push the job onto the grant backlog ring.
+    ///
+    /// The Qwen 3.5 MTP drafter's reset is NOT a no-op: it clears the
+    /// drafter-owned KV history. That is still correct at a park boundary —
+    /// the shared worker handle may serve other grantees before this job is
+    /// promoted, so per-session drafter state cannot survive rotation, and
+    /// the resumed session's `set_shared_kv` re-anchors into the documented
+    /// empty-cache mode (reduced draft context, identical output).
+    pub(super) fn park_speculative_slice(
+        &mut self,
+        mut job: Box<crate::server::batch::speculative_slice::MtpSliceJob>,
+    ) {
+        self.return_slice_drafter(&mut job);
         tracing::debug!(
             seq_id = %job.seq.seq_id,
             slices = job.slices,
@@ -1039,34 +1080,7 @@ impl BatchScheduler {
         // trait default no-op; the Qwen 3.5 MTP drafter's reset destroys
         // its accumulated KV history instead): see
         // `MtpSliceJob::attach_drafter` for the full argument.
-        if let Some(drafter) = job.take_drafter() {
-            let target_lm: Option<&dyn LanguageModel> = match self.engine.model() {
-                LoadedModel::Gemma4(wrapper) => Some(wrapper),
-                LoadedModel::Gemma4VLM(vlm) => Some(vlm),
-                LoadedModel::Gemma4Unified(unified) => Some(unified),
-                LoadedModel::Qwen35(qwen) | LoadedModel::Qwen35Moe(qwen) => Some(qwen),
-                LoadedModel::Qwen35VLM(vlm) | LoadedModel::Qwen35MoeVLM(vlm) => Some(vlm),
-                LoadedModel::Qwen4ExpVLM(vlm) => Some(vlm),
-                LoadedModel::NemotronH(nemotron) => Some(nemotron),
-                LoadedModel::NemotronHNanoOmniVLM(vlm) => Some(vlm),
-                LoadedModel::Inkling(inkling) => Some(inkling),
-                LoadedModel::InklingVLM(vlm) => Some(&vlm.text),
-                // GLM-4.7-Flash (#1326): the slice path admits this family,
-                // so the drafter has to come back to the slot here too.
-                // Falling into the `_` arm below would drop the handle and
-                // reload the split-out drafter from disk on every park and
-                // every finished request.
-                LoadedModel::Glm4MoeLite(glm) => Some(glm),
-                LoadedModel::Mellum(mellum) => Some(mellum),
-                _ => None,
-            };
-            match target_lm {
-                Some(lm) => self.speculative_drafter_slot.return_drafter(drafter, lm),
-                // Defensive: without a resolvable target the reset cannot
-                // run; drop the handle so the next request lazily reloads.
-                None => drop(drafter),
-            }
-        }
+        self.return_slice_drafter(&mut job);
 
         let finish = job
             .finish

@@ -278,6 +278,7 @@ impl Lfm2Model {
     /// Used by: the server DFlash burst gate.
     pub fn dflash_exactness_allows(&self, block_size: usize) -> bool {
         let key = ProbeKey {
+            family: crate::models::speculative_exactness::ProbeFamily::Lfm2,
             block_size: block_size as u32,
             hidden_size: self.config.hidden_size as u32,
             num_hidden_layers: self.config.num_hidden_layers as u32,

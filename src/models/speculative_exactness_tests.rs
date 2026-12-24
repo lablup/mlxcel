@@ -18,11 +18,15 @@
 //! and the memo do not, and they are where a wrong answer would silently
 //! re-open the contract. Everything here runs on any host.
 
-use super::{BlockChainExactness, ProbeKey, compare_block_against_chain, mtp_exactness_gate};
+use super::{
+    BlockChainExactness, ProbeFamily, ProbeKey, cached_exactness_verdict,
+    compare_block_against_chain, mtp_exactness_gate, seed_decision_for_test,
+};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn key(block_size: u32) -> ProbeKey {
     ProbeKey {
+        family: ProbeFamily::Qwen35,
         block_size,
         hidden_size: 5120,
         num_hidden_layers: 64,
@@ -237,6 +241,43 @@ fn a_backend_without_qmv_wide_skips_the_retry() {
             assert!(!reason.contains("qmv_wide"), "{reason}");
         }
     }
+}
+
+#[test]
+fn targets_of_different_families_with_equal_dimensions_do_not_share_a_verdict() {
+    // #4401: the memo is process-wide, so two architectures that happen to
+    // share a hidden size, layer count and width must still be measured
+    // separately. Widths no other test in this process uses.
+    let qwen35 = key(9101);
+    let gemma4 = ProbeKey {
+        family: ProbeFamily::Gemma4,
+        ..qwen35
+    };
+    seed_decision_for_test(qwen35, false);
+    assert_eq!(cached_exactness_verdict(qwen35), Some(false));
+    assert_eq!(
+        cached_exactness_verdict(gemma4),
+        None,
+        "a Gemma 4 target must not inherit the Qwen 3.5 verdict"
+    );
+
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let probe = || {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        BlockChainExactness::Equal
+    };
+    let first = key(9102);
+    let second = ProbeKey {
+        family: ProbeFamily::Inkling2,
+        ..first
+    };
+    assert!(mtp_exactness_gate(first, probe));
+    assert!(mtp_exactness_gate(second, probe));
+    assert_eq!(
+        CALLS.load(Ordering::SeqCst),
+        2,
+        "each family must run its own probe"
+    );
 }
 
 #[test]

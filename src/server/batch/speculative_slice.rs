@@ -390,6 +390,13 @@ impl MtpSliceJob {
         self.finish.is_some()
     }
 
+    /// The most positions one round writes to the KV cache.
+    pub(crate) fn max_round_positions(&self) -> usize {
+        self.session
+            .as_ref()
+            .map_or(0, |session| session.max_step_positions(self.block_size))
+    }
+
     /// Take the drafter for the return to the
     /// [`super::speculative_burst::WorkerDrafterSlot`] (which resets it):
     /// at end of session, and at a park boundary when the slot rotates to

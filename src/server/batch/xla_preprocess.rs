@@ -194,16 +194,17 @@ fn process_job(
             .map_err(|error| error.to_string())
     }));
 
+    // Before the cancellation check: a cancelled job reports no error, so the
+    // log is the only place left for the cause.
+    let prepared = prepared
+        .unwrap_or_else(|payload| Err(report_panic("image preprocessing", payload.as_ref())));
+
     let outcome = if cancelled.load(Ordering::Acquire) {
         ImagePreprocessOutcome::Cancelled
     } else {
         match prepared {
-            Ok(Ok(prepared)) => ImagePreprocessOutcome::Prepared(prepared),
-            Ok(Err(error)) => ImagePreprocessOutcome::Failed(error),
-            Err(payload) => ImagePreprocessOutcome::Failed(report_panic(
-                "image preprocessing",
-                payload.as_ref(),
-            )),
+            Ok(prepared) => ImagePreprocessOutcome::Prepared(prepared),
+            Err(error) => ImagePreprocessOutcome::Failed(error),
         }
     };
     ImagePreprocessResult { job_id, outcome }
@@ -218,6 +219,7 @@ mod tests {
     use mlxcel_core::session::PreparedPrefill;
 
     use super::*;
+    use crate::test_support::log_capture::LogCapture;
     use crate::{FakeHostMultimodalPreprocessor, HostPreprocessorError};
 
     struct BlockingPreprocessor {
@@ -332,7 +334,10 @@ mod tests {
         assert_eq!(prepared.sequence_len, 4);
     }
 
-    struct PanickingPreprocessor;
+    /// Panics on every job, after setting `cancel` if there is one.
+    struct PanickingPreprocessor {
+        cancel: Option<Arc<AtomicBool>>,
+    }
 
     impl HostMultimodalPreprocessor for PanickingPreprocessor {
         fn prepare(
@@ -340,6 +345,9 @@ mod tests {
             _: &[i32],
             _: &[DynamicImage],
         ) -> Result<PreparedPrefill, HostPreprocessorError> {
+            if let Some(cancel) = &self.cancel {
+                cancel.store(true, Ordering::Release);
+            }
             panic!("synthetic vision failure")
         }
     }
@@ -347,7 +355,7 @@ mod tests {
     #[test]
     fn a_panic_fails_its_job_without_the_panic_message() {
         let stage = ImagePreprocessStage::spawn_with_loader(1, || {
-            Ok(Some(Box::new(PanickingPreprocessor)))
+            Ok(Some(Box::new(PanickingPreprocessor { cancel: None })))
         })
         .unwrap()
         .unwrap();
@@ -363,6 +371,28 @@ mod tests {
             };
             assert_eq!(error, "the image preprocessing failed");
         }
+    }
+
+    #[test]
+    fn a_panic_of_a_job_cancelled_meanwhile_is_logged() {
+        let capture = LogCapture::new();
+        let worker_capture = capture.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel = cancelled.clone();
+        let stage = ImagePreprocessStage::spawn_with_loader(1, move || {
+            worker_capture.attach_current_thread();
+            Ok(Some(Box::new(PanickingPreprocessor {
+                cancel: Some(cancel),
+            })))
+        })
+        .unwrap()
+        .unwrap();
+        stage.try_submit(job(1, 1, cancelled)).unwrap();
+        assert!(matches!(
+            receive(&stage).outcome,
+            ImagePreprocessOutcome::Cancelled
+        ));
+        capture.assert_one_error_line("synthetic vision failure");
     }
 
     #[test]

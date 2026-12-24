@@ -1461,6 +1461,7 @@ impl Qwen4ExpModel {
     /// side-branch tap captures.
     pub fn mtp_exactness_allows(&self, block_size: usize) -> bool {
         let key = ProbeKey {
+            family: crate::models::speculative_exactness::ProbeFamily::Qwen4Exp,
             block_size: block_size as u32,
             hidden_size: self.config.raw.hidden_size as u32,
             num_hidden_layers: self.config.raw.num_hidden_layers as u32,

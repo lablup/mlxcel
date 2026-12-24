@@ -131,6 +131,8 @@ fn cache_stats_response_serializes_with_expected_keys() {
         paged_blocks_free: 20,
         paged_bytes_reserved: 65536,
         paged_bytes_in_use: 49152,
+        paged_appended_slabs: 2,
+        paged_appended_slab_bytes: 1024,
         paged_block_budget: 128,
         sliding_retired_blocks: 0,
         sliding_retired_bytes: 0,
@@ -183,6 +185,8 @@ fn cache_stats_response_serializes_with_expected_keys() {
         "\"paged_blocks_free\":20",
         "\"paged_bytes_reserved\":65536",
         "\"paged_bytes_in_use\":49152",
+        "\"paged_appended_slabs\":2",
+        "\"paged_appended_slab_bytes\":1024",
         "\"paged_block_budget\":128",
         "\"reject_oversized\":1",
         "\"reject_disabled\":0",
@@ -316,6 +320,8 @@ fn cache_stats_response_disabled_payload_uses_zero_counters() {
         paged_blocks_free: 0,
         paged_bytes_reserved: 0,
         paged_bytes_in_use: 0,
+        paged_appended_slabs: 0,
+        paged_appended_slab_bytes: 0,
         paged_block_budget: 0,
         sliding_retired_blocks: 0,
         sliding_retired_bytes: 0,
@@ -396,6 +402,8 @@ fn build_stats_response_surfaces_paged_pool_independent_of_store() {
         blocks_free: 50,
         bytes_reserved: 131072,
         bytes_in_use: 98304,
+        appended_slabs: 2,
+        appended_slab_bytes: 1024,
         block_budget: 256,
         sliding_retired_blocks: 0,
         sliding_retired_bytes: 0,
@@ -433,6 +441,8 @@ fn build_stats_response_surfaces_paged_pool_independent_of_store() {
     );
     assert_eq!(enabled.paged_blocks_allocated, 200);
     assert_eq!(enabled.paged_bytes_in_use, 98304);
+    assert_eq!(enabled.paged_appended_slabs, 2);
+    assert_eq!(enabled.paged_appended_slab_bytes, 1024);
     assert_eq!(enabled.paged_block_budget, 256);
 }
 
@@ -456,6 +466,7 @@ fn paged_block_stats_projects_from_observability_snapshot() {
             free_blocks: 3,
             bytes_reserved: 4096,
             bytes_in_use: 2048,
+            ..PagedCacheStats::default()
         }),
         16, // block budget
     );

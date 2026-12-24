@@ -542,9 +542,12 @@ fn block_vs_chain_stages_agree_byte_for_byte_on_the_quantized_fixture() {
 /// the ModelOpt NVFP4 pack, whose projections other than the routed experts
 /// are dense. Off Metal those projections take one weight read for the block
 /// on CUDA (`gemv_rows`) and one row at a time elsewhere; both keep decode's
-/// bytes, which this asserts where the verify row groups were measured and
-/// prints elsewhere. Also runs the stage bisect at width 8, so a failure
-/// names the first stage that differs.
+/// bytes, which this asserts where dense rows were measured
+/// (`verify_dense_rows_measured_exact`) and prints elsewhere. On Metal the block
+/// is one call, which keeps them only for two rows on M1 and M2, so that width is
+/// asserted there. Where a width differs the exactness probe declines MTP
+/// (`a_diverging_probe_declines_unless_the_override_is_set`). Also runs the
+/// stage bisect at width 8, so a failure names the first stage that differs.
 #[test]
 fn block_chain_probe_passes_on_the_dense_fixture_at_every_drafter_width() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
@@ -563,8 +566,14 @@ fn block_chain_probe_passes_on_the_dense_fixture_at_every_drafter_width() {
             .into_iter()
             .map(|stage| format!("width 8 stage: {stage}")),
     );
-    if !super::linear::verify_row_groups_measured_exact() {
+    if !super::linear::verify_dense_rows_measured_exact() {
         eprintln!("dense fixture: {failures:?}");
+        if mlxcel_core::hardware::get_hardware().few_row_dense_gemv() {
+            assert!(
+                !failures.iter().any(|f| f.starts_with("block 2:")),
+                "dense fixture: {failures:?}"
+            );
+        }
         return;
     }
     assert!(
