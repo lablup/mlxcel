@@ -645,7 +645,7 @@ impl BatchScheduler {
 
         // per-sequence `per_layer_inputs` for Gemma 4
         // E2B/E4B. `prepare_request_vlm_embeddings` writes the
-        // freshly projected tensor to the VL model's fallback slot;
+        // freshly built tensor to the VL model's fallback slot;
         // this call drains the slot into a per-`SequenceId` map so a
         // burst of Gemma 4 VLM requests in a single drain tick cannot
         // have one row consume another row's tensor. No-op for
