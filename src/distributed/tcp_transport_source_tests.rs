@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! What one source can take from the listener, and how it survives failing
-//! accepts (#4386).
+//! What one source can take from the listener and from `recv` (#4429), and how the
+//! listener survives failing accepts (#4386).
 
 use std::io;
 use std::net::SocketAddr;
@@ -98,6 +98,80 @@ async fn one_source_leaves_connections_to_another() {
     }
 }
 
+/// A source that sends without pause over many connections gets one frame in
+/// before that of another source, not everything it has sent (#4429).
+#[tokio::test]
+async fn a_flood_of_one_source_lets_another_through() {
+    const FLOODING: usize = 8;
+    let bind = async |address: &str| {
+        let config = TcpTransportConfig {
+            bind_address: address.to_string(),
+            ..Default::default()
+        };
+        Arc::new(TcpTransport::bind(config).await.unwrap())
+    };
+    // The loopback addresses of the two families are two sources.
+    let server = bind("[::]:0").await;
+    let port = server
+        .local_addr()
+        .unwrap()
+        .rsplit_once(':')
+        .unwrap()
+        .1
+        .to_owned();
+    let mut flood = Vec::new();
+    for _ in 0..FLOODING {
+        let (client, server) = (bind("[::1]:0").await, format!("[::1]:{port}"));
+        flood.push(tokio::spawn(async move {
+            while client.send(&server, ping()).await.is_ok() {}
+        }));
+    }
+    let healthy = bind("127.0.0.1:0").await;
+    let kv = || TransportMessage::TensorData {
+        tensor_id: "kv".to_string(),
+        shape: vec![1000],
+        data: Bytes::from(vec![0; 1000]),
+    };
+    let next = async || {
+        let next = tokio::time::timeout(Duration::from_secs(20), server.recv());
+        next.await.expect("nothing arrived").unwrap()
+    };
+    let (mut peer, mut most) = (None::<String>, 0);
+    for round in 0..5 {
+        // Take nothing for a while, so that the queue is as full as it gets.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let address = format!("127.0.0.1:{port}");
+        healthy.send(&address, kv()).await.unwrap();
+        // The first round tells the address of the peer.
+        let arrived = async {
+            while let Some(peer) = &peer
+                && !server.received_from(peer).waiting
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let arrived = tokio::time::timeout(Duration::from_secs(20), arrived);
+        arrived.await.expect("the frame did not arrive");
+        let mut before = 0;
+        let from = loop {
+            match next().await {
+                (from, TransportMessage::TensorData { .. }) => break from,
+                _ => before += 1,
+            }
+        };
+        peer = Some(from);
+        if round > 0 {
+            most = most.max(before);
+        }
+    }
+    assert!(most <= 1, "{most} frames of the flood came first");
+    server.shutdown().await.unwrap();
+    for sender in flood {
+        let ended = tokio::time::timeout(Duration::from_secs(20), sender);
+        ended.await.expect("a sender never noticed").unwrap();
+    }
+}
+
 /// Without a free file descriptor, in the process or on the host.
 #[cfg(unix)]
 const EXHAUSTED: [i32; 2] = [libc::EMFILE, libc::ENFILE];
@@ -133,7 +207,7 @@ impl Accept for Failing {
 struct Rig {
     address: String,
     calls: Arc<AtomicUsize>,
-    messages: mpsc::Receiver<Inbound>,
+    inbound: Arc<InboundQueue>,
     stop: (Arc<AtomicBool>, Arc<Notify>),
     task: tokio::task::JoinHandle<()>,
 }
@@ -148,12 +222,11 @@ async fn failing(error: i32, errors: usize) -> Rig {
         left: Arc::new(AtomicUsize::new(errors)),
         calls: Arc::clone(&calls),
     };
-    let (sender, messages) = mpsc::channel(8);
+    let inbound = Arc::new(InboundQueue::new(1 << 20));
     let stop = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
     let task = tokio::spawn(accept_loop(
         listener,
-        sender,
-        Arc::new(Semaphore::new(1 << 20)),
+        Arc::clone(&inbound),
         PeerProgress::default(),
         mpsc::channel(1).0,
         Default::default(),
@@ -166,7 +239,7 @@ async fn failing(error: i32, errors: usize) -> Rig {
     Rig {
         address,
         calls,
-        messages,
+        inbound,
         stop,
         task,
     }
@@ -186,7 +259,7 @@ async fn the_accept_loop_waits_out_errors() {
     let _guard = tracing::subscriber::set_default(subscriber);
 
     let start = tokio::time::Instant::now();
-    let mut rig = failing(EXHAUSTED[0], ERRORS).await;
+    let rig = failing(EXHAUSTED[0], ERRORS).await;
     let client = TcpTransport::bind(TcpTransportConfig {
         bind_address: "127.0.0.1:0".to_string(),
         ..Default::default()
@@ -194,8 +267,8 @@ async fn the_accept_loop_waits_out_errors() {
     .await
     .unwrap();
     client.send(&rig.address, ping()).await.unwrap();
-    let message = rig.messages.recv().await.expect("the loop ended");
-    assert_eq!(message.message.payload_size(), ping().payload_size());
+    let (_, message) = rig.inbound.recv().await.expect("the queue closed");
+    assert_eq!(message.payload_size(), ping().payload_size());
     let waited = start.elapsed().as_secs();
     assert!((20..=21).contains(&waited), "{waited} s");
     assert!(rig.calls.load(Ordering::Relaxed) <= ERRORS + 2);

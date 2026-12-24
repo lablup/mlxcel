@@ -886,6 +886,7 @@ of metadata:
 | Pace of a handoff while a node at another address needs its slot or its bytes | from about 10 seconds after the grant, the pace that ends within 58 seconds, and at least 64 KiB/s | If the other reservation then fits, the decode node drops the handoff, and the request fails with an error that names the pace. |
 | Connections to one role node | 512, of which 384 per source address | The connection is refused as "at capacity", with the limit if it is the one per address, and retried. |
 | Idle connections that a router or role node keeps to others | 4 per peer, 256 in total, of which 192 per address, for 5 minutes | The one that was idle longest is closed. The next message to that peer opens a new one. |
+| Received frames that wait for the role loop | 256 messages and 512 MiB, of which 192 messages and 384 MiB per source address | The frame stays with its connection, which reads no more until the frame is queued or its turn comes. |
 | KV blocks of the decode node | its KV cache budget | The request fails. Unused cached prefixes are evicted first, and no active stream gives up blocks for it. |
 
 The limits per source address keep one faulty or compromised peer from taking
@@ -893,7 +894,8 @@ what the other nodes need (issue #4386). A source is an IPv4 address or an IPv6
 /64:
 
 - **All nodes on one host, or behind one NAT address, share the limits**, and
-  their turns for a decode slot. The share is per address, not per node.
+  their turns for a decode slot and in the queue of received frames. The share is
+  per address, not per node.
 - An IPv6 LAN is usually one /64 and then counts as one source, so nothing
   protects its nodes from each other. A host with two addresses is two sources.
 - The address of a peer is verified, but its port is its own claim. A peer that
@@ -929,8 +931,13 @@ Plan for these when prompts are long:
 - **Memory**: beside the KV in its own pool, a prefill node holds one serialized
   copy of the payload for the whole handoff, and a second one while it builds it.
   A decode node holds the arriving bytes until the end of the import. Frames
-  that wait for the role loop add at most 512 MiB, plus the one each connection
-  is reading.
+  that wait for the role loop add at most 512 MiB, plus one per connection that
+  is being read or has no room yet.
+- **Turns for received frames**: the role loop takes one frame of each source
+  address in turn (issue #4429). The oldest frame of an address therefore waits for
+  at most one frame of each other address, whatever they send. Roles that talk over
+  loopback on one host all have the same address, so there the frames are taken in
+  the order they came.
 - **Import**: the decode node writes the KV into its pool in steps of about
   32 MiB, with a decode step for its active streams after each (issue #4353). The
   pause of an active stream therefore does not grow with the prompt. While the
