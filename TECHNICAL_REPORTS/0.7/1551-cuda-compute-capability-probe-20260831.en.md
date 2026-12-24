@@ -1,16 +1,16 @@
 # Technical Report: PR #1551 - CUDA compute capability probe
 
 **Date**: 2026-08-31
-
 **Author**: mlxcel maintainers
-
 **Status**: Implementation and sm_70 validation completed; sm_80-and-later validation deferred to a GB10 host
+**Languages**: Rust, YAML
+**Risk Level**: Low
 
 ---
 
 ## Executive Summary
 
-PR #1551 (issue #1537) gives mlxcel a first-class notion of CUDA compute capability. Before it, `grep -rn "compute_capability" src/ --include=*.rs` returned nothing: every architecture decision was delegated to MLX's C++ gates, so mlxcel could not say which architecture it was running on, did not record which architectures it had been compiled for, and could not tell a user that the two disagreed.
+PR #1551 (issue #1537) adds explicit CUDA compute capability tracking to mlxcel. Before it, `grep -rn "compute_capability" src/ --include=*.rs` returned nothing: every architecture decision was delegated to MLX's C++ gates, so mlxcel could not say which architecture it was running on, did not record which architectures it had been compiled for, and could not tell a user that the two disagreed.
 
 The concrete failure this removes: a published x86_64 archive is built for `80;86;89;90a;100;120`, so it carries no sm_70 code object at all. Run it on a Volta card and it dies with an opaque CUDA load error at the first kernel launch, naming neither the architectures it holds nor the device it found. It now refuses at device init with both named.
 

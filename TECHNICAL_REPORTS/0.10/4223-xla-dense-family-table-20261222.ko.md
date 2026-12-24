@@ -1,9 +1,9 @@
-# PR #4223 - 선언형 dense family 테이블과 OpenXLA 신규 family 6종
+# 기술 보고서: PR #4223 - 선언형 dense family 테이블과 OpenXLA 신규 family 6종
 
 **작성일**: 2026-12-22
 **상태**: 완료, 머지 전에 리포트 기록 (closes #4194, epic #4202의 일부)
 **언어**: Rust (공유 spec crate, OpenXLA emitter와 loader, MLX 모델 파일), MLIR golden
-**위험도**: Medium (기존 OpenXLA family 11종이 새 코드 경로로 옮겨가지만 golden은 byte 단위로 동일; GLM-4 MLX 정확성 수정 1건과 HunYuan RoPE base의 MLX 동작 변경 1건)
+**위험도**: 중간 (기존 OpenXLA family 11종이 새 코드 경로로 옮겨가지만 golden은 byte 단위로 동일; GLM-4 MLX 정확성 수정 1건과 HunYuan RoPE base의 MLX 동작 변경 1건)
 
 ## 요약
 

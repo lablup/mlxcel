@@ -258,6 +258,10 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
      "mlxcel-xla/src/emitter/gemma3n_emit.rs", (
         "MLXCEL_XLA_IREE_TEST_TARGET",
     )),
+    ("test-only: checkpoint directory for the #[ignore] tensor-shape sweep in "
+     "mlxcel-xla/src/iree_checkpoint_tests.rs", (
+        "MLXCEL_XLA_SHAPE_SWEEP_DIR",
+    )),
     ("internal diagnostic: expected prompt ids of the reference-parity "
      "harness, read only by xla-diagnostics server builds", (
         "MLXCEL_XLA_REFERENCE_EXPECT_UNEXPANDED_IDS",

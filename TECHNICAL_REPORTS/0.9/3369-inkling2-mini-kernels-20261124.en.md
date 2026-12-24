@@ -1,7 +1,9 @@
-# PR #3369: Inkling 2 Mini Metal kernels
+# Technical Report: PR #3369 - Inkling 2 Mini Metal kernels
 
 **Date**: 2026-11-24
 **Status**: Draft PR open (closes #3359). Narrow suites pass; validated on an M3 Ultra (512 GB) on both Inkling 2 Mini checkpoints
+**Languages**: C++, Python
+**Risk Level**: Low
 
 ## Executive Summary
 

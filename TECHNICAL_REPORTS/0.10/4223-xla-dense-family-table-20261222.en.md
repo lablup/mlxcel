@@ -1,4 +1,4 @@
-# PR #4223 - Declarative dense family table and six new OpenXLA families
+# Technical Report: PR #4223 - Declarative dense family table and six new OpenXLA families
 
 **Date**: 2026-12-22
 **Status**: Complete, report recorded before merge (closes #4194, part of epic #4202)

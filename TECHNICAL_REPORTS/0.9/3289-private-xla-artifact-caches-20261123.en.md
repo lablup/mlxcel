@@ -1,7 +1,9 @@
-# PR #3289: Make the XLA artifact caches private to the user
+# Technical Report: PR #3289 - Make the XLA artifact caches private to the user
 
 **Date**: 2026-11-23
 **Status**: PR open (closes #3248). Validated on ROCm gfx1151 with IREE `hip`. The GB10 / CUDA run of the same gates and the greedy comparison is pending.
+**Languages**: Rust, Python, Shell
+**Risk Level**: Low
 
 ## Executive Summary
 

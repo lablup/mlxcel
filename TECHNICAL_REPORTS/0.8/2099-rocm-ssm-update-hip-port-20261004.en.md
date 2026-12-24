@@ -1,11 +1,8 @@
 # Technical Report: PR #2099 - Port ssm_update_kernel to HIP and read the port table
 
 **Date**: 2026-10-04
-
 **Status**: Implemented and measured on the gfx1151 host; head `2f17f286` on origin/main `c0b71344`, pending merge.
-
 **Languages**: C++ (HIP kernel source, kernel holder, support predicate, host shape checks), Rust (FFI doc comments, parity tests), Markdown (environment variables, installation, benchmark results), CSV/TSV (bench rows, logit traces)
-
 **Risk Level**: Medium (it changes the default single-token decode path of the hybrid SSM models on ROCm, and touches the predicate, the template arguments and the host checks that Metal and CUDA share, neither of which could be run on the development host)
 
 ## Executive Summary
@@ -178,7 +175,7 @@ The `w1` traces (no prefill) never meet a state and run the graph with or withou
 
 The #1814 port requirements prescribe `#if defined(__AMDGCN_WAVEFRONT_SIZE__) && __AMDGCN_WAVEFRONT_SIZE__ != 32` plus `#error`, and the same for `__AMDGCN_WAVEFRONT_SIZE`, so that a port that assumes 32 lanes fails to compile on a wave64 CDNA part instead of returning a finite, wrong result. With ROCm 10's AMD clang 23 neither macro is defined for gfx1151, gfx942 or gfx90a, so both conditions are false and the guard never fires on any of them.
 
-Today that has no effect on correctness: both HIP ports in `mlx_cxx_kernels.cpp` that reduce across lanes (bitlinear and this one) pass an explicit width of 32 to `__shfl_down`, which is correct on wave64. It matters for the ports still to come (#2065, #2064, #2068, #2063, #2069). A port whose correctness does depend on a 32-lane wave would compile cleanly on CDNA, and the requirement text would make a reviewer believe it was protected. The requirement needs either a mechanism that actually fires on ROCm 10 or a rule that every cross-lane operation states its width and that the requirement stop claiming a compile-time guard. This PR does not choose the replacement, and no issue for it was found when this report was written.
+Today that has no effect on correctness: both HIP ports in `mlx_cxx_kernels.cpp` that reduce across lanes (bitlinear and this one) pass an explicit width of 32 to `__shfl_down`, which is correct on wave64. It matters for the ports still to come (#2065, #2064, #2068, #2063, #2069). A port whose correctness does depend on a 32-lane wave would compile without error on CDNA, and the requirement text would make a reviewer believe it was protected. The requirement needs either a mechanism that actually fires on ROCm 10 or a rule that every cross-lane operation states its width and that the requirement stop claiming a compile-time guard. This PR does not choose the replacement, and no issue for it was found when this report was written.
 
 ## 10. Validation
 

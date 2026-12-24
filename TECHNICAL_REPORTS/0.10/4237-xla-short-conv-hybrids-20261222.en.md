@@ -1,4 +1,4 @@
-# PR #4237 - Short-conv mixer for LFM2, LFM2-MoE and GraniteMoeHybrid on OpenXLA
+# Technical Report: PR #4237 - Short-conv mixer for LFM2, LFM2-MoE and GraniteMoeHybrid on OpenXLA
 
 **Date**: 2026-12-22
 **Status**: Complete, report recorded before merge (closes #4200, part of epic #4202)

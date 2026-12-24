@@ -1,11 +1,8 @@
 # Technical Report: PR #2084 - Bound in-flight batch memory and enforce the cache limit on ROCm
 
 **Date**: 2026-09-30
-
 **Status**: Implemented and validated on the gfx1151 host, rebased onto `3c9edea0`; pending merge.
-
 **Languages**: C++ (ROCm overlay: allocator, command encoder, eval), Rust (runtime default, bench binary, tests), Bash (bench harness), Markdown
-
 **Risk Level**: Medium (the eager ROCm path now blocks the host on GPU events during encoding, which touches every ROCm evaluation; Metal and CUDA builds never copy `patches-rocm/`, and the only shared Rust change keeps its old default off `rocm`)
 
 ## Executive Summary

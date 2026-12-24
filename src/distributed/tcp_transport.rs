@@ -89,7 +89,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, Notify, Semaphore, mpsc};
+use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 
 use super::cluster_auth::ClusterAuth;
 use super::cluster_handshake::{
@@ -119,6 +119,25 @@ const DEFAULT_MAX_CONNECTIONS: usize = 512;
 /// or a party on the path, force that allocation per call. The only caller
 /// (the latency benchmark) exchanges a few bytes.
 const MAX_RPC_RESPONSE_FRAME: usize = 1 << 20;
+
+/// Received frames may hold this many times `max_frame_size` while they wait
+/// for `recv` (#4304). One maximum frame can then arrive while another waits.
+const INBOUND_BUDGET_FRAMES: usize = 2;
+/// Payload bytes per permit of the inbound budget, whose permit count is a `u32`.
+const INBOUND_BUDGET_UNIT: usize = 1024;
+
+/// The permits a payload of `bytes` bytes takes from the inbound budget.
+fn inbound_permits(bytes: usize) -> u32 {
+    u32::try_from(bytes.div_ceil(INBOUND_BUDGET_UNIT)).unwrap_or(u32::MAX / 2)
+}
+
+/// A received message, with its share of the inbound budget until `recv` takes
+/// it.
+struct Inbound {
+    from: String,
+    message: TransportMessage,
+    _budget: OwnedSemaphorePermit,
+}
 
 /// TCP transport configuration.
 #[derive(Debug, Clone)]
@@ -190,8 +209,10 @@ pub struct TcpTransport {
     /// it is immutable after `bind()`.
     listener_addr: String,
     /// Channel for inbound messages from the accept loop.
-    inbound_tx: mpsc::Sender<(String, TransportMessage)>,
-    inbound_rx: Mutex<mpsc::Receiver<(String, TransportMessage)>>,
+    inbound_tx: mpsc::Sender<Inbound>,
+    inbound_rx: Mutex<mpsc::Receiver<Inbound>>,
+    /// Bounds the bytes in that channel; closed at shutdown.
+    inbound_budget: Arc<Semaphore>,
     /// Channel for inbound stream data.
     stream_tx: mpsc::Sender<(String, BoxedAsyncRead)>,
     stream_rx: Mutex<mpsc::Receiver<(String, BoxedAsyncRead)>>,
@@ -235,6 +256,9 @@ impl TcpTransport {
             config.frame_suite,
         );
         let (inbound_tx, inbound_rx) = mpsc::channel(256);
+        let inbound_budget = Arc::new(Semaphore::new(
+            INBOUND_BUDGET_FRAMES * inbound_permits(config.max_frame_size) as usize,
+        ));
         let (stream_tx, stream_rx) = mpsc::channel(64);
         let shutdown = Arc::new(Notify::new());
         let shutdown_flag = Arc::new(AtomicBool::new(false));
@@ -246,6 +270,7 @@ impl TcpTransport {
             listener_addr: local_addr,
             inbound_tx,
             inbound_rx: Mutex::new(inbound_rx),
+            inbound_budget: inbound_budget.clone(),
             stream_tx,
             stream_rx: Mutex::new(stream_rx),
             rpc_next_id: Mutex::new(0),
@@ -274,6 +299,7 @@ impl TcpTransport {
         let handle = tokio::spawn(accept_loop(
             listener,
             inbound_tx_clone,
+            inbound_budget,
             stream_tx_clone,
             rpc_handler,
             max_frame,
@@ -350,9 +376,11 @@ impl Transport for TcpTransport {
     {
         Box::pin(async move {
             let mut rx = self.inbound_rx.lock().await;
-            rx.recv()
+            let next = rx
+                .recv()
                 .await
-                .ok_or_else(|| anyhow::anyhow!("transport inbound channel closed"))
+                .ok_or_else(|| anyhow::anyhow!("transport inbound channel closed"))?;
+            Ok((next.from, next.message))
         })
     }
 
@@ -471,6 +499,8 @@ impl Transport for TcpTransport {
             // Set the atomic flag first so spawned tasks see it immediately.
             self.shutdown_flag.store(true, Ordering::Release);
             self.shutdown.notify_waiters();
+            // Ends the connection tasks that wait for room in the queue.
+            self.inbound_budget.close();
             self.pool.shutdown().await;
             if let Some(handle) = self.accept_handle.lock().await.take() {
                 handle.abort();
@@ -518,7 +548,8 @@ struct AcceptAuth {
 #[allow(clippy::too_many_arguments)]
 async fn accept_loop(
     listener: TcpListener,
-    inbound_tx: mpsc::Sender<(String, TransportMessage)>,
+    inbound_tx: mpsc::Sender<Inbound>,
+    inbound_budget: Arc<Semaphore>,
     _stream_tx: mpsc::Sender<(String, BoxedAsyncRead)>,
     rpc_handler: Arc<Mutex<Option<RpcHandler>>>,
     max_frame_size: usize,
@@ -574,6 +605,7 @@ async fn accept_loop(
 
                         let mut peer = peer_addr.to_string();
                         let inbound_tx = inbound_tx.clone();
+                        let inbound_budget = inbound_budget.clone();
                         let rpc_handler = rpc_handler.clone();
                         let shutdown_flag = shutdown_flag.clone();
                         let shutdown = shutdown.clone();
@@ -653,6 +685,7 @@ async fn accept_loop(
                                 &mut stream,
                                 &peer,
                                 &inbound_tx,
+                                &inbound_budget,
                                 &rpc_handler,
                                 max_frame_size,
                                 &shutdown_flag,
@@ -679,10 +712,15 @@ async fn accept_loop(
 /// (debug once the window is exhausted), without payload bytes; any other
 /// error (peer closed, malformed or oversize header) ends the loop quietly as
 /// before.
+///
+/// A message waits for its share of `inbound_budget` before it is queued, so a
+/// slow `recv` holds back the peers instead of collecting their frames.
+#[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     stream: &mut ProtectedStream,
     peer: &str,
-    inbound_tx: &mpsc::Sender<(String, TransportMessage)>,
+    inbound_tx: &mpsc::Sender<Inbound>,
+    inbound_budget: &Arc<Semaphore>,
     rpc_handler: &Arc<Mutex<Option<RpcHandler>>>,
     max_frame_size: usize,
     shutdown_flag: &Arc<AtomicBool>,
@@ -702,8 +740,20 @@ async fn handle_connection(
                     Ok((kind, payload)) => {
                         match kind {
                             MessageKind::TensorData | MessageKind::Control => {
-                                if let Ok(msg) = deserialize_message(kind, &payload) {
-                                    let _ = inbound_tx.send((peer.to_string(), msg)).await;
+                                // Closed only by the shutdown.
+                                let Ok(budget) = inbound_budget
+                                    .clone()
+                                    .acquire_many_owned(inbound_permits(payload.len()))
+                                    .await
+                                else {
+                                    break;
+                                };
+                                if let Ok(message) = deserialize_message(kind, &payload) {
+                                    drop(payload);
+                                    let from = peer.to_string();
+                                    let _ = inbound_tx
+                                        .send(Inbound { from, message, _budget: budget })
+                                        .await;
                                 }
                             }
                             MessageKind::RpcResponse => {

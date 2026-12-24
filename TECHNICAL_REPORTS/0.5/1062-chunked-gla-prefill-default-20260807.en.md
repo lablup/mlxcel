@@ -2,7 +2,6 @@
 
 **Date**: 2026-08-07
 **Author**: mlxcel maintainers
-**Reviewer**: implementation and security review cycle
 **Status**: Completed (with one listed measurement deliberately not performed and recorded as such)
 **Languages**: Rust, Markdown
 **Risk Level**: Medium (changes decoded output for one family from the same checkpoint)
@@ -11,7 +10,7 @@
 
 ## Executive Summary
 
-PR #1039 shipped two evaluations of the same GLA recurrence for the Ling / Ring linear-attention MoE family and left the promotion of the faster one to a measurement. This is that measurement, and it lands the opposite way from what the opt-in assumed. Chunked is not a different-but-equal answer traded for speed: it is 2.06x to 2.39x faster on prefill *and* lower perplexity at every window length measured, by 1.50% at 128 tokens rising to 13.75% at 512. It becomes the default, with the environment variable inverted into an opt-out.
+PR #1039 shipped two evaluations of the same GLA recurrence for the Ling / Ring linear-attention MoE family and left the promotion of the faster one to a measurement. This is that measurement, and it lands the opposite way from what the opt-in assumed. Rather than trading quality for speed, chunked prefill is 2.06x to 2.39x faster on prefill *and* lowers perplexity at every window length measured, by 1.50% at 128 tokens rising to 13.75% at 512. It becomes the default, with the environment variable inverted into an opt-out.
 
 ---
 
@@ -61,9 +60,9 @@ Absolute perplexity is not comparable across rows, since each scores a different
 
 ### 2.2 On determinism and the near-miss
 
-The harness is deterministic: teacher-forced scoring with no sampling. A repeated configuration reproduces its number exactly, which was confirmed accidentally. A first attempt at the robustness sweep used `for cfg in "256 32" "1024 1"; do set -- $cfg` in zsh, which does not word-split unquoted parameter expansions, so `$1` became the whole string, argument parsing fell back to defaults, and all three "different" configurations re-ran the default 512 x 32 and produced `85.9565` three times.
+The harness is deterministic: teacher-forced scoring with no sampling. A repeated configuration reproduces its number exactly, which was confirmed accidentally. A first attempt at the configuration sweep used `for cfg in "256 32" "1024 1"; do set -- $cfg` in zsh, which does not word-split unquoted parameter expansions, so `$1` became the whole string, argument parsing fell back to defaults, and all three "different" configurations re-ran the default 512 x 32 and produced `85.9565` three times.
 
-The identical numbers were the tell, and the echoed header (`CHUNK_TOKENS=256 32 MAX_CHUNKS=`) named the cause. Rerun with explicit arguments, the sweep produced the table above. The accident is worth recording twice over: it nearly became a false confirmation of robustness, and it independently established that run-to-run noise is not a factor here, so varying the configuration is the robustness check that matters.
+The identical numbers were the tell, and the echoed header (`CHUNK_TOKENS=256 32 MAX_CHUNKS=`) named the cause. Rerun with explicit arguments, the sweep produced the table above. The accident is worth recording twice over: it nearly became a false confirmation of stability across inputs, and it independently established that run-to-run noise is not a factor here, so varying the configuration is the check that matters.
 
 ### 2.3 Prefill throughput
 
@@ -134,4 +133,4 @@ Anyone who needs the comparability sets `MLXCEL_BAILING_LINEAR_CHUNKED_PREFILL=0
 
 - **A carefully reasoned default is still a hypothesis until measured.** #1039's argument for keeping sequential was correct in every particular and still reached the wrong conclusion, because it reasoned about the per-step difference and the decision depends on the accumulated one.
 - **"Different, not worse" deserves the same scrutiny as "worse".** It is the comfortable reading of a divergence, and comfortable readings are the ones that go unmeasured.
-- **Identical numbers across supposedly different configurations are a bug report about the harness.** The zsh word-splitting slip would have been read as "robust across configurations" if the header had not echoed the malformed argument.
+- **Identical numbers across supposedly different configurations are a bug report about the harness.** The zsh word-splitting slip would have been read as "consistent across configurations" if the header had not echoed the malformed argument.

@@ -77,10 +77,14 @@
 use crate::drafter::{Drafter, DrafterError};
 use crate::ffi::{self, MlxArray};
 use crate::generate::{GenerationStats, SamplingConfig};
+use crate::sampling::SamplerState;
 use cxx::UniquePtr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::round_loop::SpeculativeTarget;
+use super::sampled_verify::{sample_verify_rows, sample_window_row, uses_sampled_verify};
 
 /// Per-row speculative-decoding walk (B >= 1).
 ///
@@ -305,6 +309,8 @@ pub struct DFlashBatchedGenerator {
     /// the shortest live row (issue #2442). Requires a target that reports
     /// [`SpeculativeTarget::supports_per_row_accepts`].
     per_row_accepts: bool,
+    /// One cancellation flag per row, or empty when no row can be cancelled.
+    row_cancel: Vec<Arc<AtomicBool>>,
 }
 
 /// Environment switch for the per-row accept port of issue #2442.
@@ -344,6 +350,7 @@ impl DFlashBatchedGenerator {
             block_size,
             mask_token_id,
             per_row_accepts: per_row_accepts_default(),
+            row_cancel: Vec::new(),
         }
     }
 
@@ -355,6 +362,16 @@ impl DFlashBatchedGenerator {
     #[must_use]
     pub fn with_per_row_accepts(mut self, enabled: bool) -> Self {
         self.per_row_accepts = enabled;
+        self
+    }
+
+    /// Give each row a flag that ends it, one per row in batch order (issue
+    /// #4307). Each round starts by reading them: a row whose flag is set is
+    /// finished as one that hit a stop token is, and the other rows' tokens
+    /// do not change.
+    #[must_use]
+    pub fn with_row_cancel(mut self, flags: Vec<Arc<AtomicBool>>) -> Self {
+        self.row_cancel = flags;
         self
     }
 
@@ -513,6 +530,14 @@ impl DFlashBatchedGenerator {
                     .to_string(),
             });
         }
+        if !self.row_cancel.is_empty() && self.row_cancel.len() != batch_size {
+            return Err(DrafterError::DraftFailed {
+                reason: format!(
+                    "expected {batch_size} row cancellation flags; got {}",
+                    self.row_cancel.len()
+                ),
+            });
+        }
 
         let mut tokens_out: Vec<Vec<i32>> = (0..batch_size).map(|_| Vec::new()).collect();
         let mut accept_lens_per_row: Vec<Vec<u32>> = (0..batch_size).map(|_| Vec::new()).collect();
@@ -533,8 +558,7 @@ impl DFlashBatchedGenerator {
 
         let decode_start = Instant::now();
 
-        let sampled_verify =
-            super::sampled_verify::uses_sampled_verify(self.drafter.as_ref(), &self.sampler);
+        let sampled_verify = uses_sampled_verify(self.drafter.as_ref(), &self.sampler);
         let needs_history = sampled_verify && self.sampler.needs_token_history();
         if needs_history && prompt_tokens_per_row.is_empty() {
             return Err(DrafterError::DraftFailed {
@@ -552,11 +576,15 @@ impl DFlashBatchedGenerator {
 
         // Per-row state. `b[r]` is the active bonus for row r. `emitted[r]`
         // counts every token the caller has seen for row r including the
-        // first bonus. `finished[r]` flags rows that have hit EOS or
-        // saturated max_new_tokens.
+        // first bonus. `finished[r]` flags rows that have hit EOS,
+        // saturated max_new_tokens or been cancelled.
         let mut b: Vec<i32> = first_bonus.to_vec();
         let mut emitted: Vec<usize> = vec![1; batch_size];
         let mut finished: Vec<bool> = vec![false; batch_size];
+        // Row `r`'s penalty state for the whole run (issue #4356). It absorbs
+        // each committed token once, and rebuilds itself when a clamp shortened
+        // the history it had read.
+        let mut penalty_states: Vec<Option<SamplerState>> = (0..batch_size).map(|_| None).collect();
 
         // Per-row accept layout (issue #2442). `row_valid_ends[r]` is row
         // `r`'s logical target position count: the length of the contiguous
@@ -580,6 +608,9 @@ impl DFlashBatchedGenerator {
         let mut drafting_stopped = false;
 
         loop {
+            for (done, cancelled) in finished.iter_mut().zip(&self.row_cancel) {
+                *done |= cancelled.load(Ordering::Relaxed);
+            }
             // Stop when every row is finished. We do NOT short-circuit on
             // "all rows reached max" — the loop's exit gate below catches
             // that via `bs <= 1`.
@@ -704,19 +735,31 @@ impl DFlashBatchedGenerator {
                             &[r as i32, 0, 0],
                             &[r as i32 + 1, bs as i32, vocab],
                         );
-                        // Row 0 follows the prompt, the first bonus and
+                        let draft = &draft_tokens_per_row[r];
+                        let state = &mut penalty_states[r];
+                        // Without prompts there is no position to key a draw by.
+                        let Some(prompt) = prompt_tokens_per_row.get(r) else {
+                            return sample_verify_rows(
+                                &row_logits,
+                                draft,
+                                &self.sampler,
+                                history,
+                                state,
+                                None,
+                            )
+                            .0;
+                        };
+                        // Position 0 follows the prompt, the first bonus and
                         // the row's emitted tokens (#4135).
-                        let base_position = prompt_tokens_per_row
-                            .get(r)
-                            .map(|prompt| prompt.len() + 1 + tokens_out[r].len());
-                        super::sampled_verify::sample_verify_rows(
+                        let base_position = prompt.len() + 1 + tokens_out[r].len();
+                        sample_window_row(
                             &row_logits,
-                            &draft_tokens_per_row[r],
+                            draft,
                             &self.sampler,
                             history,
+                            state,
                             base_position,
                         )
-                        .0
                     })
                     .collect()
             } else {
@@ -938,6 +981,10 @@ fn tokens_per_second(tokens: usize, elapsed: Duration) -> f64 {
         0.0
     }
 }
+
+#[cfg(test)]
+#[path = "round_loop_batched_sampled_tests.rs"]
+mod sampled_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1994,6 +2041,94 @@ mod tests {
         assert_eq!(
             calls, 2,
             "the drafter is not called after it went non-finite"
+        );
+    }
+
+    /// Issue #4307: a row cancelled during a round leaves at the next one, and
+    /// the other rows emit what they emit without the cancel. Once every row is
+    /// cancelled the loop ends.
+    #[test]
+    fn a_cancelled_row_leaves_the_others_unchanged() {
+        const ROUND: usize = 2;
+        let run = |cancelled_rows: &[usize]| {
+            let flags: Vec<Arc<AtomicBool>> = (0..3).map(|_| Arc::default()).collect();
+            let clients: Vec<_> = cancelled_rows.iter().map(|&r| flags[r].clone()).collect();
+            let mut round = 0;
+            // Row `r` gets `r + 1` proposals right each round.
+            let drafter = SyntheticBatchedDrafter::new(move |bonus: &[i32], bs: usize| {
+                round += 1;
+                if round == ROUND {
+                    clients
+                        .iter()
+                        .for_each(|c| c.store(true, Ordering::Relaxed));
+                }
+                bonus
+                    .iter()
+                    .enumerate()
+                    .map(|(r, &b)| {
+                        (1..bs as i32)
+                            .map(|s| if s <= r as i32 + 1 { b + s } else { 900 })
+                            .collect()
+                    })
+                    .collect()
+            });
+            let calls = drafter.calls.clone();
+            let target = SyntheticTarget::new(5 * 8, |_r, _s, prev| prev + 1);
+            let mut caches: Vec<SyntheticCache> =
+                (0..3).map(|_| SyntheticCache::default()).collect();
+            let out = DFlashBatchedGenerator::new(
+                Box::new(drafter),
+                SamplingConfig::greedy(),
+                4,
+                super::super::round_loop::DEFAULT_MASK_TOKEN_ID,
+            )
+            .with_row_cancel(flags)
+            .run_batched(
+                &target,
+                &EmbedOnlyLm,
+                &mut caches,
+                &[100, 200, 300],
+                ffi::zeros(&[3, 1, 5 * 8], crate::dtype::FLOAT32),
+                &[],
+                20,
+            )
+            .expect("synthetic batched round loop must not fail");
+            (out, calls.load(Ordering::Relaxed))
+        };
+        let (whole, whole_calls) = run(&[]);
+        assert!(whole_calls > ROUND);
+        assert!(whole.tokens.iter().all(|row| row.len() == 19));
+        for row in 0..3 {
+            let (out, _) = run(&[row]);
+            for other in (0..3).filter(|&other| other != row) {
+                assert_eq!(out.tokens[other], whole.tokens[other], "row {other}");
+            }
+            let emitted = &out.tokens[row];
+            assert!(emitted.len() < 19, "row {row} emitted {}", emitted.len());
+            assert_eq!(emitted[..], whole.tokens[row][..emitted.len()]);
+        }
+        let (out, calls) = run(&[0, 1, 2]);
+        assert_eq!(calls, ROUND, "no round after the last row left");
+        assert!(out.tokens.iter().all(|row| !row.is_empty()));
+    }
+
+    #[test]
+    fn a_cancel_flag_count_other_than_the_row_count_is_refused() {
+        let drafter = SyntheticBatchedDrafter::new(|_, _| unreachable!());
+        let result =
+            DFlashBatchedGenerator::with_drafter(Box::new(drafter), SamplingConfig::greedy())
+                .with_row_cancel(vec![Arc::default()])
+                .run_batched(
+                    &SyntheticTarget::new(1, |_, _, _| 0),
+                    &EmbedOnlyLm,
+                    &mut [],
+                    &[1, 2],
+                    UniquePtr::null(),
+                    &[],
+                    2,
+                );
+        assert!(
+            matches!(result, Err(DrafterError::DraftFailed { reason }) if reason.contains("expected 2 row cancellation flags"))
         );
     }
 }

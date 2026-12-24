@@ -1,4 +1,4 @@
-# PR #2687: Port ERNIE-Image text-to-image and SDEdit
+# Technical Report: PR #2687 - Port ERNIE-Image text-to-image and SDEdit
 
 **Date**: 2026-10-28
 **Status**: Complete on CUDA (GB10); Metal and ROCm runs not recorded

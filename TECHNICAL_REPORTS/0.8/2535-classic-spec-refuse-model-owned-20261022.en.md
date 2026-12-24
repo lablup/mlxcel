@@ -1,9 +1,9 @@
-# PR #2535: refuse model-owned families in the classic speculative walk
+# Technical Report: PR #2535 - refuse model-owned families in the classic speculative walk
 
 **Date**: 2026-10-22
 **Status**: Completed
-**Risk Level**: Medium
 **Languages**: Rust
+**Risk Level**: Medium
 
 ---
 

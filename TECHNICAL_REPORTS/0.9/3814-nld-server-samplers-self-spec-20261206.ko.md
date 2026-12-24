@@ -1,6 +1,9 @@
-# Nemotron-Labs-Diffusion 서버 모드, 샘플러, 자기추측 디코딩, ar_weight
+# 기술 보고서: PR #3814 - Nemotron-Labs-Diffusion 서버 모드, 샘플러, 자기추측 디코딩, ar_weight
 
-[PR #3814](https://github.com/lablup/mlxcel/pull/3814) · 2026년 12월 6일 · 이슈 #3792 (#3758 / PR #3759 후속)
+**작성일**: 2026-12-06
+**상태**: 완료
+**언어**: Rust, C++, Python, TypeScript
+**위험도**: 낮음
 
 ## 요약
 

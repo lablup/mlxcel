@@ -1,4 +1,9 @@
-# job 단위 `cancel-in-progress` 두 곳에서 `main` 예외 처리
+# 기술 보고서: PR #1781 - job 단위 `cancel-in-progress` 두 곳에서 `main` 예외 처리
+
+**작성일**: 2026-09-11
+**상태**: 완료
+**언어**: YAML
+**위험도**: 낮음
 
 ## 배경
 

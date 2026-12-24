@@ -1,7 +1,6 @@
-# PR #2551: SAM 3 prompt 기반 segmentation과 tracking 추가
+# 기술 보고서: PR #2551 - SAM 3 prompt 기반 segmentation과 tracking 추가
 
 **작성일**: 2026-10-23
-**리뷰어**: -
 **상태**: 부분 완료 (runtime parity와 통합 CLI 완료; 최종 동기화와 CI 대기 중)
 **언어**: Rust, C++, Python, Markdown
 **위험도**: 높음

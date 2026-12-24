@@ -1,6 +1,10 @@
-# PR #3651 · LLaVA-OneVision image and video support
+# Technical Report: PR #3651 - LLaVA-OneVision image and video support
 
-2026-12-02 · Issue #2395
+**Date**: 2026-12-02
+**Status**: Completed
+**Languages**: Rust
+**Risk Level**: Low
+**Issue**: #2395
 
 ## Summary
 

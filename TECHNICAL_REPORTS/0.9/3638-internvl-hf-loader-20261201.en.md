@@ -1,4 +1,9 @@
-# Loading Hugging Face InternVL 3.5 checkpoints
+# Technical Report: PR #3638 - Loading Hugging Face InternVL 3.5 checkpoints
+
+**Date**: 2026-12-01
+**Status**: Completed
+**Languages**: Rust
+**Risk Level**: Low
 
 PR #3638 · Issue #2393 · 2026-12-01
 

@@ -1,11 +1,8 @@
-# PR #4294 - Keep f32-scale, K=V and per-layer weights packed on OpenXLA
+# Technical Report: PR #4294 - Keep f32-scale, K=V and per-layer weights packed on OpenXLA
 
 **Date**: 2026-12-23
-
 **Status**: Complete, report recorded before merge (closes #4250, part of epic #4242)
-
 **Languages**: Rust (mlxcel-xla), Markdown (OpenXLA docs)
-
 **Risk Level**: Medium (changes the default load path of the Gemma 4 E2B / E4B embedding table and of f32-scale expert banks off Metal)
 
 ## Executive Summary

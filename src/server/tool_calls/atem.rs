@@ -193,8 +193,10 @@ pub(super) fn split_muse_channels(text: &str) -> (String, Option<String>) {
 /// Render Muse/Onyx recipient-oriented channels for terminal display.
 ///
 /// Returns `None` when `text` is not a Muse envelope so callers can fall back
-/// to the regular reasoning-marker filter. Reasoning addressed to `self` is
-/// hidden by default and shown before user-visible content when requested.
+/// to the regular reasoning-marker filter. That includes Harmony, which shares
+/// `<|start|>assistant` and `<|message|>` with Muse (#4328).
+/// Reasoning addressed to `self` is hidden by default and shown before
+/// user-visible content when requested.
 pub fn render_muse_channels_for_display(
     text: &str,
     show_reasoning: bool,
@@ -204,6 +206,7 @@ pub fn render_muse_channels_for_display(
     if !trimmed.contains("<|message|>")
         || (parse_muse_boundary_header(trimmed).is_none()
             && !trimmed.contains("<|start|>assistant"))
+        || first_header_is_harmony(trimmed)
     {
         return None;
     }
@@ -224,6 +227,14 @@ pub fn render_muse_channels_for_display(
     }
     rendered.push_str(&content);
     Some(rendered)
+}
+
+/// Whether the header that ends at the first `<|message|>` is a Harmony
+/// `<|channel|>` header. A Muse header names a recipient, never a channel.
+fn first_header_is_harmony(text: &str) -> bool {
+    text.split_once("<|message|>")
+        .and_then(|(before, _)| before.rsplit("<|start|>assistant").next())
+        .is_some_and(|header| header.contains("<|channel|>"))
 }
 
 fn append_channel_text(target: &mut String, text: &str) {

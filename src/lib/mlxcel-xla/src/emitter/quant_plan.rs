@@ -17,7 +17,8 @@
 //! `config.json` is read into an [`mlxcel_model_spec::quant::QuantPlan`], the
 //! same descriptor and rules the MLX loaders follow, and this module decides
 //! which of it the OpenXLA backend can run: MLX affine (dequantized at load or
-//! kept packed), and MXFP4 / NVFP4 dequantized at load. Anything else (a
+//! kept packed), MXFP4 (the same, packed for a MoE expert bank only), and NVFP4
+//! dequantized at load. Anything else (a
 //! Hugging Face `quant_method` such as ModelOpt or fp8, MXFP8, an unknown mode)
 //! is refused by name while the config is read, before any weight loads.
 
@@ -66,34 +67,55 @@ impl QuantConfig {
         self.plan.top().map_or(QuantMode::Affine, |top| top.mode)
     }
 
-    /// Whether the top-level spec is MLX affine. The packed in-graph paths
-    /// (issues #516, #3585, #2889) implement affine only, so they read this
-    /// before keeping anything packed; a per-tensor override that differs from
-    /// the top level is caught per tensor by the loader.
+    /// Whether the top-level spec is MLX affine. The packed projections and
+    /// per-layer table (issues #516, #2889, #4250) implement affine only, so
+    /// they read this before keeping anything packed; a per-tensor override that
+    /// differs from the top level is caught per tensor by the loader.
     #[must_use]
     pub fn is_affine(&self) -> bool {
         self.mode() == QuantMode::Affine
     }
 
-    /// The spec a packed tensor stays packed under: the top-level affine pair.
+    /// Whether a MoE expert bank in the top-level mode can stay packed: affine
+    /// (issue #3585) or MXFP4 (issue #4249).
     #[must_use]
-    pub fn top_affine(&self) -> QuantSpec {
-        QuantSpec::affine(self.bits, self.group_size)
+    pub fn packs_experts(&self) -> bool {
+        matches!(self.mode(), QuantMode::Affine | QuantMode::Mxfp4)
     }
 
-    /// Whether the packed in-graph paths can run the top-level width.
-    /// `Builder::dequant_affine` splits each u32 word into `32 / bits` lanes,
-    /// so a width whose values straddle words (3, 5, 6 bits) would emit a
-    /// mis-shaped graph; the loader dequantizes those at load instead.
-    pub fn check_packed_width(&self) -> Result<(), String> {
-        if self.bits == 0 || !32usize.is_multiple_of(self.bits) {
-            return Err(format!(
-                "the packed path unpacks whole u32 words, and {}-bit values straddle them",
-                self.bits
-            ));
+    /// The top-level mode, width and group: the spec of every packed tensor
+    /// except an expert the loader resolved to its own
+    /// ([`Config::packed_expert_spec`]).
+    #[must_use]
+    pub fn packed_spec(&self) -> QuantSpec {
+        QuantSpec {
+            mode: self.mode(),
+            bits: self.bits,
+            group_size: self.group_size,
+            global_scale: false,
         }
-        Ok(())
     }
+}
+
+/// Whether the packed in-graph paths can dequantize a tensor of `spec`.
+/// `Builder::dequant_affine` splits each u32 word into `32 / bits` lanes, so a
+/// width whose values straddle words (3, 5, 6, 7 bits) would emit a mis-shaped
+/// graph; the loader dequantizes those at load instead. MXFP4 has its own
+/// decoder, which only a MoE expert bank uses.
+pub(crate) fn check_packed_spec(spec: QuantSpec) -> Result<(), String> {
+    match (spec.mode, spec.bits) {
+        (QuantMode::Affine, 1 | 2 | 4 | 8) | (QuantMode::Mxfp4, _) => Ok(()),
+        (QuantMode::Affine, bits) => Err(format!(
+            "the packed path unpacks whole u32 words, and {bits}-bit values straddle them"
+        )),
+        (mode, _) => Err(format!("the packed path does not compute {mode}")),
+    }
+}
+
+/// Whether a tensor packed under `spec` has a `biases` part. The block-float
+/// modes have none.
+pub(crate) fn packed_spec_biases(spec: QuantSpec) -> bool {
+    spec.mode == QuantMode::Affine
 }
 
 /// Refuse a quantization the OpenXLA backend cannot load, by name.
@@ -132,8 +154,8 @@ pub(crate) fn parse_quantization(config: &Value) -> Result<Option<QuantConfig>, 
 }
 
 /// [`parse_quantization`] for a reader whose loaders are affine-only (the
-/// Gemma3n BF16 carriers and the vision towers): any other mode is refused
-/// by name instead of being decoded with the affine formula.
+/// Gemma3n BF16 carriers): any other mode is refused by name instead of being
+/// decoded with the affine formula.
 pub(crate) fn parse_affine_quantization(
     config: &Value,
     what: &str,
@@ -169,19 +191,9 @@ pub(crate) fn validate_checkpoint_quantization(
     };
     // A config read without its weights (a unit fixture, or a directory being
     // assembled) has nothing to resolve yet; the loader checks again per tensor.
-    if !model_dir.join("model.safetensors").is_file()
-        && !model_dir.join("model.safetensors.index.json").is_file()
-    {
+    let Some(probe) = HeaderProbe::open(model_dir, config.weight_scheme)? else {
         return Ok(());
-    }
-    let header = checkpoint_header(super::recurrent_checkpoint::checkpoint_files(model_dir)?)?;
-    // Names resolve as the loader resolves them (#4191): the scheme's wrapper
-    // root, a `language_model.` prefix, and a stacked expert bank stored one
-    // tensor per expert.
-    let root = crate::checkpoint_root::CheckpointRoot::resolve(config.weight_scheme, &|n| {
-        header.contains_key(n)
-    })
-    .unwrap_or(crate::checkpoint_root::CheckpointRoot::IDENTITY);
+    };
     let experts = config.moe.as_ref().map(|moe| moe.n_experts);
     let mut seen = std::collections::HashSet::new();
     for spec in crate::weights::weight_specs(config) {
@@ -189,9 +201,7 @@ pub(crate) fn validate_checkpoint_quantization(
         if !seen.insert(canonical.to_string()) {
             continue;
         }
-        let Some((name, (dtype, shape))) =
-            header_checkpoint_tensor(&header, root, canonical, experts)?
-        else {
+        let Some((name, (dtype, shape))) = probe.tensor(canonical, experts)? else {
             continue;
         };
         let Some(prefix) = name.strip_suffix(".weight") else {
@@ -200,7 +210,7 @@ pub(crate) fn validate_checkpoint_quantization(
         if dtype != "U32" {
             continue;
         }
-        let spec = resolve_header_tensor(quant.plan(), &header, prefix, &shape, experts)?;
+        let spec = resolve_header_tensor(quant.plan(), &probe.header, prefix, &shape, experts)?;
         if !XLA_QUANT_MODES.contains(&spec.mode) {
             return Err(format!(
                 "{name} is {spec}, which the OpenXLA backend does not dequantize"
@@ -222,6 +232,92 @@ pub(crate) fn checkpoint_header(
         header.extend(super::recurrent_checkpoint::header_tensors(&file)?);
     }
     Ok(header)
+}
+
+/// A checkpoint's headers with the tensor names resolved as the loader
+/// resolves them (#4191): the scheme's wrapper root, a `language_model.`
+/// prefix, and a stacked expert bank stored one tensor per expert. Every probe
+/// that reads a layout or a packing off the checkpoint asks through it, so
+/// none sees a wrapped checkpoint differently from the upload (#4309).
+pub(crate) struct HeaderProbe {
+    header: HashMap<String, HeaderEntry>,
+    root: crate::checkpoint_root::CheckpointRoot,
+}
+
+impl HeaderProbe {
+    /// The probe over the shards the loader reads
+    /// ([`crate::shard_path::checkpoint_shard_files`]), or `None` for a
+    /// directory without weights (a unit fixture, or one being assembled).
+    /// `scheme` is `None` for a family without wrapper roots.
+    pub(crate) fn open(
+        model_dir: &Path,
+        scheme: impl Into<Option<super::config::WeightScheme>>,
+    ) -> Result<Option<Self>, String> {
+        let Some(files) = crate::shard_path::checkpoint_shard_files(model_dir)? else {
+            return Ok(None);
+        };
+        let header = checkpoint_header(files)?;
+        let root = scheme
+            .into()
+            .and_then(|scheme| {
+                crate::checkpoint_root::CheckpointRoot::resolve(scheme, &|n| header.contains_key(n))
+                    .ok()
+            })
+            .unwrap_or(crate::checkpoint_root::CheckpointRoot::IDENTITY);
+        Ok(Some(Self { header, root }))
+    }
+
+    /// The checkpoint name and header entry the loader would read the expected
+    /// weight `name` from ([`header_checkpoint_tensor`]).
+    pub(super) fn tensor(
+        &self,
+        name: &str,
+        experts: Option<usize>,
+    ) -> Result<Option<(String, HeaderEntry)>, String> {
+        header_checkpoint_tensor(&self.header, self.root, name, experts)
+    }
+
+    /// The checkpoint name, spec and last dimension (packed `u32` columns) of
+    /// the packed weight `name`, or `None` when it is absent.
+    pub(crate) fn packed_tensor(
+        &self,
+        plan: &QuantPlan,
+        name: &str,
+        experts: Option<usize>,
+    ) -> Result<Option<(String, QuantSpec, usize)>, String> {
+        let Some((checkpoint, (_, shape))) = self.tensor(name, experts)? else {
+            return Ok(None);
+        };
+        let Some(prefix) = checkpoint.strip_suffix(".weight") else {
+            return Ok(None);
+        };
+        let spec = resolve_header_tensor(plan, &self.header, prefix, &shape, experts)?;
+        let cols = shape.last().copied().unwrap_or(0);
+        Ok(Some((checkpoint, spec, cols)))
+    }
+
+    /// Whether the loader would find the expected weight `name`.
+    pub(super) fn has(&self, name: &str, experts: Option<usize>) -> Result<bool, String> {
+        Ok(self.tensor(name, experts)?.is_some())
+    }
+
+    /// Run a shared layout rule that takes a plain name test over
+    /// [`Self::has`]. A lookup fault (an incomplete per-expert bank) is
+    /// returned instead of the rule's answer.
+    pub(super) fn apply<T>(
+        &self,
+        experts: Option<usize>,
+        rule: impl FnOnce(&dyn Fn(&str) -> bool) -> T,
+    ) -> Result<T, String> {
+        let fault = std::cell::RefCell::new(None);
+        let answer = rule(&|name| {
+            self.has(name, experts).unwrap_or_else(|error| {
+                fault.borrow_mut().get_or_insert(error);
+                false
+            })
+        });
+        fault.into_inner().map_or(Ok(answer), Err)
+    }
 }
 
 /// One tensor's safetensors dtype name and shape, as [`checkpoint_header`]
@@ -308,6 +404,80 @@ pub(crate) fn resolve_header_tensor(
     let has_global = header_tensor(header, &format!("{prefix}.global_scale"), experts)?.is_some();
     check_global_scale(prefix, spec, has_global)?;
     Ok(spec)
+}
+
+/// The quantization block a vision tower inherits from `config.json`, without
+/// judging the tower by it: a conversion may leave the whole tower in floating
+/// point under a quantized config, at widths no group size divides (#4309).
+/// Whether a tensor is packed, and under what spec, is
+/// [`vision_tensor_packing`]'s call. A mode the backend cannot load at all is
+/// refused here ([`parse_quantization`]); a Hugging Face `quant_method` is
+/// refused by the text config, which reads the whole `config.json`.
+pub(crate) fn parse_vision_quantization(
+    block: Option<&Value>,
+) -> Result<Option<QuantConfig>, String> {
+    block.map_or(Ok(None), |block| {
+        parse_quantization(&serde_json::json!({ "quantization": block }))
+    })
+}
+
+/// How the vision tensor `name`, of dequantized shape `logical`, is stored:
+/// `None` in floating point, or the affine spec it is packed under. The
+/// checkpoint header decides, not the top-level config; a packed (`U32`)
+/// tensor resolves through [`QuantPlan::for_tensor`], so per-module overrides
+/// apply. The vision loaders dequantize 4-bit and 8-bit affine matrices only,
+/// and anything else is refused by name.
+pub(crate) fn vision_tensor_packing(
+    quant: Option<&QuantConfig>,
+    header: &HashMap<String, HeaderEntry>,
+    name: &str,
+    logical: &[usize],
+) -> Result<Option<QuantSpec>, String> {
+    let (dtype, shape) = header
+        .get(name)
+        .ok_or_else(|| format!("checkpoint has no vision tensor {name}"))?;
+    if dtype != "U32" {
+        return Ok(None);
+    }
+    let quant = quant.ok_or_else(|| {
+        format!(
+            "{name} is packed U32, but config.json declares no quantization for the vision tower"
+        )
+    })?;
+    let prefix = name
+        .strip_suffix(".weight")
+        .ok_or_else(|| format!("{name} is packed U32, but only a `.weight` can be quantized"))?;
+    let spec = resolve_header_tensor(quant.plan(), header, prefix, shape, None)?;
+    if spec.mode != QuantMode::Affine || !matches!(spec.bits, 4 | 8) {
+        return Err(format!(
+            "{name} is {spec}; the vision loader dequantizes 4-bit and 8-bit affine weights only"
+        ));
+    }
+    let packed = match *logical {
+        [out, width] => width
+            .checked_mul(spec.bits)
+            .filter(|bits| bits.is_multiple_of(32))
+            .map(|bits| [out, bits / 32]),
+        _ => None,
+    };
+    if packed.is_none_or(|packed| shape != &packed) {
+        return Err(format!(
+            "{name} has packed shape {shape:?}, which is not {logical:?} at {spec}"
+        ));
+    }
+    // `for_tensor` checks the scales; the biases it only knows to be present.
+    let companion = |part: &str| {
+        header
+            .get(&format!("{prefix}.{part}"))
+            .map(|(_, shape)| shape)
+    };
+    let (scales, biases) = (companion("scales"), companion("biases"));
+    if scales != biases {
+        return Err(format!(
+            "{name}: {prefix}.scales {scales:?} and {prefix}.biases {biases:?} differ in shape"
+        ));
+    }
+    Ok(Some(spec))
 }
 
 /// A `.global_scale` sidecar and the config's `"global_scale": true` flag must

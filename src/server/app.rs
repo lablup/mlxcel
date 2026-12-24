@@ -751,6 +751,21 @@ async fn single_catalog_entry_blocking(
     .await
 }
 
+/// The 503 of a WebUI route whose catalog task did not return. `projection`
+/// names what the route was building.
+#[cfg(feature = "webui")]
+fn projection_task_failure(projection: &str, err: &tokio::task::JoinError) -> Response {
+    single_webui_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        format!(
+            "{projection} task failed: {}",
+            super::panic_report::report_join_error("catalog read", err)
+        ),
+        true,
+    )
+}
+
 #[cfg(feature = "webui")]
 async fn single_ui_bootstrap(State(state): State<AppState>) -> Response {
     Json(super::webui::api::bootstrap_response(
@@ -803,12 +818,7 @@ async fn single_ui_catalog_list(
             })
             .into_response()
         }
-        Err(err) => single_webui_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "unavailable",
-            format!("catalog projection task failed: {err}"),
-            true,
-        ),
+        Err(err) => projection_task_failure("catalog projection", &err),
     }
 }
 
@@ -828,12 +838,7 @@ async fn single_ui_catalog_get(
             "catalog entry not found",
             true,
         ),
-        Err(err) => single_webui_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "unavailable",
-            format!("catalog projection task failed: {err}"),
-            true,
-        ),
+        Err(err) => projection_task_failure("catalog projection", &err),
     }
 }
 
@@ -871,12 +876,7 @@ async fn single_ui_runtime(
             .into_response()
         }
         Ok(_) => single_webui_error(StatusCode::NOT_FOUND, "not_found", "model not found", true),
-        Err(err) => single_webui_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "unavailable",
-            format!("runtime projection task failed: {err}"),
-            true,
-        ),
+        Err(err) => projection_task_failure("runtime projection", &err),
     }
 }
 
@@ -909,12 +909,7 @@ async fn single_ui_events(State(state): State<AppState>, headers: HeaderMap, uri
     let runtime_model_ids = match single_catalog_entry_blocking(state.clone()).await {
         Ok(entry) => vec![entry.identity.id],
         Err(err) => {
-            return single_webui_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                format!("event model identity projection task failed: {err}"),
-                true,
-            );
+            return projection_task_failure("event model identity projection", &err);
         }
     };
     super::webui::events::ui_events_response(

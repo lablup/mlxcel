@@ -4,7 +4,7 @@
 **작성자**: mlxcel maintainers
 **상태**: 완료. 검증 호스트에 레퍼런스 구현이 없어 수치 parity는 주장하지 않음
 **언어**: Rust, Markdown
-**위험도**: Medium
+**위험도**: 중간
 
 ---
 

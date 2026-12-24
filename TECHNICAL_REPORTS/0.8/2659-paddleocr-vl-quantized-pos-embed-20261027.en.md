@@ -1,4 +1,4 @@
-# PR #2659: Dequantize the PaddleOCR-VL vision position table
+# Technical Report: PR #2659 - Dequantize the PaddleOCR-VL vision position table
 
 **Date**: 2026-10-27
 **Status**: Complete on Metal (M1 Ultra) for PaddleOCR-VL 4-bit and bf16

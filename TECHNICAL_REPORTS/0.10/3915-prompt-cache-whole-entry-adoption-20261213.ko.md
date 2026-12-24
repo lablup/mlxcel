@@ -1,7 +1,6 @@
-# PR #3915: 16 정렬이 아닌 whole prompt-cache 엔트리 adopt, paged 멀티모달 floor 보호, MTP burst 뒤 chat 재사용 공백 로그
+# 기술 보고서: PR #3915 - 16 정렬이 아닌 whole prompt-cache 엔트리 adopt, paged 멀티모달 floor 보호, MTP burst 뒤 chat 재사용 공백 로그
 
 **작성일**: 2026-12-13
-**리뷰어**: -
 **상태**: 후속 조치 필요 (작성 시점에 open draft, #3909 종료 예정)
 **언어**: Rust
 **위험도**: 중간 (non-aligned whole 엔트리를 확장하는 모든 APC lookup에서 store가 보고하는 match 길이가 바뀌고, 그에 따라 text 프롬프트의 dense-KV hit 분할 지점도 바뀜)

@@ -41,7 +41,7 @@
 
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -50,6 +50,8 @@ use futures::{Stream, StreamExt};
 use serde::Serialize;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
+
+use super::streaming_disconnect::DisconnectCancel;
 
 pub(crate) const DONE_MARKER: &str = "[DONE]";
 
@@ -133,17 +135,18 @@ type SsePayload = Result<String, Infallible>;
 
 /// A cancellation token shared between the SSE sender and the scheduler.
 ///
-/// Set to `true` when the SSE channel detects that the client has disconnected
-/// (i.e. `blocking_send` returns `Err`). The `BatchScheduler` polls this flag
-/// to abort orphaned sequences promptly.
+/// Set to `true` when the client disconnects while the generation runs: the
+/// response stream is dropped, or a `blocking_send` returns `Err`
+/// ([`DisconnectCancel`]). The `BatchScheduler` and the speculative round
+/// loops poll this flag to abort orphaned sequences promptly.
 pub(crate) type CancellationToken = Arc<AtomicBool>;
 
 #[derive(Clone)]
 pub(crate) struct BlockingSseSender {
     tx: mpsc::Sender<SsePayload>,
-    /// Shared flag set to `true` when the client disconnects (SSE receiver is
-    /// dropped). Checked by the `BatchScheduler` to cancel orphaned sequences.
-    cancelled: Option<CancellationToken>,
+    /// Sets the request's cancellation token when a send finds the client
+    /// gone. The response stream holds a clone that does the same on drop.
+    disconnect: Option<DisconnectCancel>,
     /// Resumable-stream tee (#1444). When the request carried
     /// `X-Conversation-Id`, every payload is also appended, in its on-wire
     /// SSE framing, to the conversation's [`StreamSession`] so a
@@ -159,10 +162,13 @@ pub(crate) struct BlockingSseSender {
 /// resumable stream session.
 ///
 /// Returns `(sender, stream, cancellation_token, keepalive)`. The cancellation
-/// token is an `Arc<AtomicBool>` that is set to `true` when
-/// `BlockingSseSender::text()` detects the client has disconnected (SSE
-/// receiver dropped). Pass the token to `ModelRequest::Generate` so the
-/// `BatchScheduler` can abort orphaned sequences.
+/// token is an `Arc<AtomicBool>` that is set to `true` when the client
+/// disconnects: when the returned `stream` is dropped, sends in flight or not,
+/// or when `BlockingSseSender::text()` fails to send. Pass the token to
+/// `ModelRequest::Generate` so the `BatchScheduler` can abort orphaned
+/// sequences, and call `BlockingSseSender::generation_finished()` as soon as
+/// the generation call returns, before reading the token: a client leaving
+/// after that did not cancel anything.
 ///
 /// Hand the returned `stream` and `keepalive` to [`sse_response`], which builds
 /// the HTTP response and attaches the keepalive. Do not assemble
@@ -190,17 +196,10 @@ pub(crate) fn sse_channel_resumable(
     CancellationToken,
     SseKeepAlive,
 ) {
-    let (cancelled, tee) = match session {
-        Some(session) => (
-            session.cancellation_token(),
-            Some(Arc::new(crate::server::stream_session::ResumeTee::new(
-                session,
-            ))),
-        ),
-        None => (Arc::new(AtomicBool::new(false)) as CancellationToken, None),
-    };
-    let (sender, rx) = payload_channel(buffer, Some(cancelled.clone()), tee);
-    let stream = ReceiverStream::new(rx).map(|payload| payload.map(sse_event));
+    let (disconnect, tee) = DisconnectCancel::for_session(session);
+    let cancelled = disconnect.token();
+    let (sender, rx) = payload_channel(buffer, Some(disconnect.clone()), tee);
+    let stream = disconnect.watch(ReceiverStream::new(rx).map(|payload| payload.map(sse_event)));
     let keepalive = SseKeepAlive::from_interval(ping_interval);
     (sender, stream, cancelled, keepalive)
 }
@@ -263,15 +262,18 @@ impl BlockingSseSender {
         }
         if self.tx.blocking_send(Ok(data)).is_err() {
             // The SSE receiver has been dropped, meaning the client
-            // disconnected. Without a session, signal cancellation so the
-            // BatchScheduler can abort the orphaned sequence. With one, the
-            // generation keeps running into the session buffer; only
-            // DELETE /v1/stream or session replacement cancels it.
-            if self.tee.is_none()
-                && let Some(ref flag) = self.cancelled
-            {
-                flag.store(true, Ordering::Relaxed);
+            // disconnected. The guard knows whether that cancels anything.
+            if let Some(ref disconnect) = self.disconnect {
+                disconnect.client_gone();
             }
+        }
+    }
+
+    /// The generation call returned: from here a client disconnect is not a
+    /// cancel. See [`DisconnectCancel::generation_finished`].
+    pub(crate) fn generation_finished(&self, ran_to_end: bool) {
+        if let Some(ref disconnect) = self.disconnect {
+            disconnect.generation_finished(ran_to_end);
         }
     }
 
@@ -282,11 +284,18 @@ impl BlockingSseSender {
 
 fn payload_channel(
     buffer: usize,
-    cancelled: Option<CancellationToken>,
+    disconnect: Option<DisconnectCancel>,
     tee: Option<Arc<crate::server::stream_session::ResumeTee>>,
 ) -> (BlockingSseSender, mpsc::Receiver<SsePayload>) {
     let (tx, rx) = mpsc::channel(buffer);
-    (BlockingSseSender { tx, cancelled, tee }, rx)
+    (
+        BlockingSseSender {
+            tx,
+            disconnect,
+            tee,
+        },
+        rx,
+    )
 }
 
 fn serialize_json_data<T: Serialize>(value: &T) -> Result<String, serde_json::Error> {

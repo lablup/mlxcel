@@ -159,7 +159,11 @@ fn snapshot(caches: &[mlxcel_core::cache::KVCache]) -> Result<Snapshot> {
                         v.dtype
                     );
                     let dt = k.dtype;
-                    Ok(Some(((k.data, k.shape), (v.data, v.shape), dt)))
+                    Ok(Some((
+                        (k.data.into(), k.shape),
+                        (v.data.into(), v.shape),
+                        dt,
+                    )))
                 }
                 _ => Ok(None),
             }

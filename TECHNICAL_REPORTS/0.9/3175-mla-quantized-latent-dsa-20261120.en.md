@@ -2,6 +2,7 @@
 
 **Date**: 2026-11-20
 **Status**: Completed
+**Languages**: Rust, Python
 **Risk Level**: Medium (the int8 path stays disabled, but the PR fixes DeepSeek V3.2 loading and changes DeepSeek-V3/R1 expert routing on main)
 
 ## Executive Summary

@@ -1,11 +1,8 @@
 # Technical Report: PR #2078 - mlxcelverse ROCm sync, drift checks and fork PR packages
 
 **Date**: 2026-09-30
-
 **Status**: Implemented and validated on the gfx1151 host (branch `update/issue-1813-mlxcelverse-sync` at `53c8f122` on `origin/main` `c5a71cfa`); pending merge.
-
 **Languages**: Python and Bash (tooling), Make, Markdown, git patches; one comment-only change in a HIP file
-
 **Risk Level**: Low for the build (no functional change to compiled code; the only overlay edit is a comment revert in `rope.hip`). Medium for process: `make verify` and `make verify-rocm` gain a new gate that fails any pin bump which skips the ROCm retarget, on every host.
 
 ## Executive Summary
@@ -98,7 +95,7 @@ The target sits in **both** `make verify` and `make verify-rocm`. Pin bumps are 
 
 Each directory under `docs/mlxcelverse/upstream/` holds a `git format-patch` against fork head `75915908` (authored by the maintainer, no AI attribution), `pr.md` (title, a header table for the submitter, and a draft body in the shape of the fork's PR template), and a reproduction. On 2026-09-30 the fork head was still `75915908`, the commit `UPSTREAM` records, and the fork had no open PRs, so none of these fixes had landed there.
 
-| Package | LOCAL_FIXES items | Applies cleanly to `75915908` | Status |
+| Package | LOCAL_FIXES items | Applies without conflict to `75915908` | Status |
 |---|---|---|---|
 | 01 quantized matmul dispatch | 8, 10, 12, 13 | yes | ready for manual submission, not submitted |
 | 02 ArgReduce grid limit | 11 | yes | same |
@@ -164,7 +161,7 @@ Git stores a `..` tree entry verbatim and a fetch does not fsck by default, so a
 
 PR author (gfx1151):
 
-- `sync_from_fork.sh --check` at the recorded fork commit, with a freshly fetched cache, reproduced `patches-rocm/` byte for byte. Because that is an identity (section 3.4), the author also ran a forward sync of a copy claiming the older fork commit `53cbdf8c` (34 files changed since): 30 files merged cleanly and 4 were flagged as real interactions with local fixes.
+- `sync_from_fork.sh --check` at the recorded fork commit, with a freshly fetched cache, reproduced `patches-rocm/` byte for byte. Because that is an identity (section 3.4), the author also ran a forward sync of a copy claiming the older fork commit `53cbdf8c` (34 files changed since): 30 files merged without conflict and 4 were flagged as real interactions with local fixes.
 - `drift` passed against the recorded commits: 11 of 15 core files byte for byte, residual items 1 and 24.
 - `git apply --check` of each package on `75915908` (07 after 05 and 06) and `git am` in sequence. The PR body's verification line says "all ten"; package 11 was added afterwards, and its commit records that it applies on its own and after 01 to 10.
 - `cargo test --features rocm --test dead_doc_pointers` passed.

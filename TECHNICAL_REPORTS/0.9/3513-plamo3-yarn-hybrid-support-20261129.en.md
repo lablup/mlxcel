@@ -1,7 +1,9 @@
-# PR #3513: Add PLaMo 3 (plamo3) with YaRN full-attention layers
+# Technical Report: PR #3513 - Add PLaMo 3 (plamo3) with YaRN full-attention layers
 
 **Date**: 2026-11-29
 **Status**: PR open, draft (closes #2374). Verified on GB10 CUDA only; Metal was not run and workspace-wide tests were not run
+**Languages**: Rust, Python
+**Risk Level**: Low
 
 ## Executive Summary
 

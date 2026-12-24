@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-11
 **Author**: mlxcel maintainers
-**Reviewer**: implementation review cycle (implementation review, security and performance review)
 **Status**: Completed
 **Languages**: Rust
 **Risk Level**: Low (CLI guards and one shared validator; the drafter written by `split-mtp` is byte-identical to the pre-PR output)
@@ -50,7 +49,7 @@ Review of the first fix found:
 
 **Screen every foreign safetensors file, not a name pattern.** The loader decides what it reads by extension, so the guard uses the same rule. A name-based list would have to guess every other converter's naming, and `consolidated.safetensors` shows the guess fails.
 
-**Validate at the producer, in a shared module.** The supported sets are MLX's, not split-mtp's, and Gemma 4 already carried a second copy. One definition in `layers.rs` serves both callers. Its tests accept every value in each set and refuse sampled values outside it: 1, 7, 9, 16 and 32 for bits, and 16, 256 and 1 for group size. The producer is the only place a bad width can fail cleanly: once the value reaches MLX's quantize call through a non-`Result` bridge, the only outcome is a process abort.
+**Validate at the producer, in a shared module.** The supported sets are MLX's, not split-mtp's, and Gemma 4 already carried a second copy. One definition in `layers.rs` serves both callers. Its tests accept every value in each set and refuse sampled values outside it: 1, 7, 9, 16 and 32 for bits, and 16, 256 and 1 for group size. The producer is the only place a bad width can fail with a normal error: once the value reaches MLX's quantize call through a non-`Result` bridge, the only outcome is a process abort.
 
 **Leave the load-time bound alone.** `validate_quantization_params` guards against out-of-range values in configs the loader reads (#929). Narrowing it to MLX's current kernel set would reject checkpoints before MLX is asked. That is a separate decision with its own blast radius, and this PR does not make it.
 
@@ -70,7 +69,7 @@ Review of the first fix found:
 ## Learning Points
 
 - **Test the rendered message, not the literal.** rustfmt joining a string whose `\` continuation was lost produces valid code and a broken message. The block-size test now asserts there is no run of two spaces.
-- **A precondition MLX enforces by throwing is a process abort here.** Through a `UniquePtr`-returning bridge, `std::invalid_argument` becomes `std::terminate`. The only graceful place to reject the value is before the call. The same pattern turned a config value into an abort at first inference in earlier issues.
+- **A precondition MLX enforces by throwing is a process abort here.** Through a `UniquePtr`-returning bridge, `std::invalid_argument` becomes `std::terminate`. The only place to reject the value without aborting is before the call. The same pattern turned a config value into an abort at first inference in earlier issues.
 - **Order checks by side effect.** A guard that mutates must come after every guard that does not. Otherwise a refusal that looks correct in isolation runs after the damage it exists to prevent.
 - **Match the guard to the consumer's rule.** The loader reads by extension. A guard that screens by name protects against the names someone thought of.
 

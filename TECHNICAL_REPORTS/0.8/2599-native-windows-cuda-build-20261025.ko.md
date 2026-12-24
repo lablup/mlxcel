@@ -1,9 +1,9 @@
-# PR #2599: Windows에서 CUDA로 mlxcel 네이티브 빌드와 실행
+# 기술 보고서: PR #2599 - Windows에서 CUDA로 mlxcel 네이티브 빌드와 실행
 
-**Date**: 2026-10-25
-**Status**: 로컬 검증 완료 (이 시점 기준 Linux/macOS CI 대기 중)
-**Languages**: Rust, C++, CMake, Markdown
-**Risk Level**: Medium
+**작성일**: 2026-10-25
+**상태**: 로컬 검증 완료 (이 시점 기준 Linux/macOS CI 대기 중)
+**언어**: Rust, C++, CMake, Markdown
+**위험도**: 중간
 
 ## 요약
 

@@ -1,11 +1,8 @@
 # Technical Report: Issue #2108 - CPU-only Linux build fails to link kv_inplace_write
 
 **Date**: 2026-10-05
-
 **Status**: Implemented and validated on GB10 (CPU-only and CUDA builds); based on origin/main `33c45053`, pending merge.
-
 **Languages**: C++ (bridge preprocessor guard), Rust (`build.rs`, build-policy predicate and unit tests), Markdown (installation guide)
-
 **Risk Level**: Low (the GPU translation unit is unchanged apart from one predefined macro; the CPU-only build gains a throwing `eval_gpu` that no code path can reach)
 
 ## Executive Summary

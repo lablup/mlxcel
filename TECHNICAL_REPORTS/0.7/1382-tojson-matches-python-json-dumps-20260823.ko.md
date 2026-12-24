@@ -1,9 +1,9 @@
 # 기술 보고서: PR #1382 - 채팅 템플릿 `tojson` 필터를 Python `json.dumps`에 맞춤
 
-**날짜**: 2026-08-23
+**작성일**: 2026-08-23
 **작성자**: Jeongkyu Shin
 **상태**: 완료
-**언어/기술**: Rust (minijinja, serde_json)
+**언어**: Rust (minijinja, serde_json)
 **위험도**: 중간 (`tojson`을 호출하는 모든 템플릿의 렌더 결과가 바뀐다. 도구를 지원하는 템플릿 대부분이 해당된다)
 
 ---

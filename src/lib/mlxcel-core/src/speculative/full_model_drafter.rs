@@ -129,7 +129,8 @@ impl FullModelDraftStats {
 /// the module docs).
 pub struct DraftModelState {
     caches: Vec<KVCache>,
-    /// Draft-model EOS ids: a proposal that is one ends the block.
+    /// Draft-model EOS ids: a proposal that is one ends the block, and so does
+    /// one in the sampler's `stop_token_ids`.
     eos: Vec<i32>,
     /// Prompt followed by every emitted token.
     context: Vec<i32>,
@@ -430,7 +431,7 @@ impl<M: LanguageModel + ?Sized> Drafter for FullModelDrafter<'_, M> {
         last_bonus: i32,
         _hidden: Option<&MlxArray>,
         block_size: usize,
-        _sampler: &SamplingConfig,
+        sampler: &SamplingConfig,
     ) -> Result<Vec<i32>, DrafterError> {
         debug_assert!(
             self.state.context.last().is_none_or(|&t| t == last_bonus),
@@ -471,7 +472,13 @@ impl<M: LanguageModel + ?Sized> Drafter for FullModelDrafter<'_, M> {
         let mut next = self.step(last)?;
         self.state.held = self.state.context.len();
         draft.push(next);
-        while draft.len() < block_size && !self.state.eos.contains(&next) {
+        // Nothing past a stop is emitted, so a proposal that is one ends the
+        // block. The target's turn-end tokens can be absent from the draft
+        // model's own list; the sampler carries them (#4301).
+        while draft.len() < block_size
+            && !self.state.eos.contains(&next)
+            && !sampler.stop_token_ids.contains(&next)
+        {
             // `next` is now a proposal in the caches; the last one is not fed.
             self.state.held_drafts.push(next);
             next = self.step(&[next])?;

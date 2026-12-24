@@ -83,6 +83,18 @@ pub fn try_eval(arr: &MlxArray) -> Result<(), EvalError> {
     ffi::try_eval(arr).map_err(|e| EvalError(e.what().to_string()))
 }
 
+/// [`try_eval`] for several arrays in one evaluation.
+///
+/// Used by: KV cache serialization for disaggregated inference
+pub fn try_eval_all(arrays: &[&MlxArray]) -> Result<(), EvalError> {
+    if let Some(msg) = take_deferred_eval_error() {
+        return Err(EvalError(msg));
+    }
+    let pointers: Vec<*const MlxArray> = arrays.iter().map(|&a| std::ptr::from_ref(a)).collect();
+    // SAFETY: `arrays` keeps every pointee borrowed past this call.
+    unsafe { ffi::try_eval_all(&pointers) }.map_err(|e| EvalError(e.what().to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,6 +116,19 @@ mod tests {
             try_eval(&arr).is_ok(),
             "the deferred error is reported once"
         );
+    }
+
+    #[test]
+    fn try_eval_all_reports_failures_instead_of_aborting() {
+        let _ = take_deferred_eval_error();
+        let one = ffi::full_f32(&[2], 1.0, crate::dtype::FLOAT32);
+        // 16 TiB: no backend can allocate it.
+        let huge = ffi::contiguous(&ffi::broadcast_to(&one, &[1 << 20, 1 << 21, 2]), false);
+        assert!(try_eval_all(&[&one, &huge]).is_err());
+        assert!(try_eval_all(&[&one]).is_ok(), "the next evaluation runs");
+        defer("deferred");
+        assert_eq!(try_eval_all(&[&one]).unwrap_err().what(), "deferred");
+        assert!(try_eval_all(&[]).is_ok());
     }
 
     #[test]

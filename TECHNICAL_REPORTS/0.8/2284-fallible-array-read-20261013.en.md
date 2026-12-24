@@ -1,8 +1,9 @@
-# PR #2284: Propagate MLX array readback failures without aborting
+# Technical Report: PR #2284 - Propagate MLX array readback failures without aborting
 
 **Date**: 2026-10-13
 **Status**: Implemented, independently reviewed, and focused tests passed
-**Risk**: Medium (FFI error propagation and speculative scheduler cleanup)
+**Languages**: Rust
+**Risk Level**: Medium (FFI error propagation and speculative scheduler cleanup)
 
 ## Summary
 

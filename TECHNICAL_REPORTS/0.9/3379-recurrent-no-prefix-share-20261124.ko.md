@@ -1,7 +1,9 @@
-# PR #3379: OpenXLA와 MLX에서 순환 모델을 prefix-hash 캐시에서 제외
+# 기술 보고서: PR #3379 - OpenXLA와 MLX에서 순환 모델을 prefix-hash 캐시에서 제외
 
-**날짜**: 2026-11-24
+**작성일**: 2026-11-24
 **상태**: PR 열림(#3341을 닫음, epic #564 Phase 1 단위 U5). ROCm gfx1151에서 검증했다. OpenXLA 서버는 IREE `hip`으로 `mamba2-130m`에서, MLX ROCm 서버는 `qwen3.5-0.8b-4bit`와 `granite-4.0-h-tiny-4bit`에서 돌렸다. Falcon-H1과 PLaMo 2는 로컬 체크포인트가 없어 config 감지 단위 테스트로만 확인했다.
+**언어**: Rust
+**위험도**: 낮음
 
 ## 요약
 

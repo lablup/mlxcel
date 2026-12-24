@@ -302,7 +302,12 @@ fn the_failed_request_is_cancelled_for_the_scheduler() {
         ContextBound::default(),
     );
     let events = seen(&rx, true);
-    assert!(matches!(events.last(), Some(Seen::Error(_))), "{events:?}");
+    assert_eq!(
+        events.last(),
+        Some(&Seen::Error(
+            "streaming output failed: the output step failed".to_string()
+        ))
+    );
     assert!(seq.cancelled.load(Ordering::Relaxed));
     // Its later records are dropped, and its finish sends nothing more.
     finalize(&mut seq, &tokenizer);

@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-10
 **Author**: mlxcel maintainers
-**Reviewer**: implementation and validation cycle
 **Status**: Completed
 **Languages**: Rust, Markdown
 **Risk Level**: Medium (new model family reusing an existing tower and decoder; one shared-tokenizer change that touches another family; validated greedy token-exact against the checkpoint's own reference on both released key layouts)
@@ -151,7 +150,7 @@ The prompt is pinned by ids rather than by count: `got_prompt_ids_match_the_refe
 
 All three transcribe verbatim and stop at 7 tokens against a 1024 budget. A three-line page transcribes as `Hello world\nThe quick brown fox\njumps over the lazy dog` in 15 tokens, matching the reference exactly. `OCR:` without the reference's trailing space also works, at 286 prompt tokens; `OCR with format: ` works at 289.
 
-`--no-chat-template`, which exercises the bare-instruction wrap instead of the builtin render, produces the identical 287-token prompt and the identical 11-token output on the fixture. The two branches converge on the real checkpoint, not only in the unit test.
+`--no-chat-template`, which exercises the bare-instruction wrap instead of the builtin render, produces the identical 287-token prompt and the identical 11-token output on the fixture. The two branches converge on the real checkpoint as well as in the unit test.
 
 ### 4.4 Termination, proven
 
@@ -207,7 +206,7 @@ That the two front ends render the same prompt is pinned rather than argued. `se
 ## 6. Lessons
 
 - **A number in an issue body is a hypothesis, not a fact.** The issue's special-token table happened to be right, but it was only trustworthy after `qwen.tiktoken`'s rank count, `tokenization_qwen.py`'s ordering, and `config.json`'s `vocab_size` and three `im_*_token` fields were made to agree with it independently. That cross-check costs a minute and is the difference between a verified id table and a repeated one.
-- **A shared tokenizer's default is a silent contract with every family that uses it.** The HunYuan table was not wrong for HunYuan; it was wrong as a universal. Adding a second table needed a gate on the first, on a synthetic vocabulary small enough that the offsets are checkable by eye, or the change would have been unfalsifiable without a HunYuan checkpoint on disk.
+- **A shared tokenizer's default is a silent contract with every family that uses it.** The HunYuan table worked for HunYuan, but failed as a universal default. Adding a second table needed a gate on the first, on a synthetic vocabulary small enough that the offsets are checkable by eye, or the change would have been unfalsifiable without a HunYuan checkpoint on disk.
 - **Some behaviour is only in the reference's generation loop, not in its config.** The `<|im_end|>` stop lives in a `KeywordsStoppingCriteria` that no config file mentions. Reading `config.json` and `generation_config.json` alone would have produced a model that never terminates, and the failure would have looked like a decode bug rather than a missing stop id.
 - **Removing a line is a better proof than reading one.** Asserting "generation stops on 151645" from the code is circular. Rebuilding without it and watching the model emit `<|im_end|>` at exactly the position where it previously stopped is not, and it cost two builds.
 - **When a checkpoint ships no template, the two front ends will diverge unless one artifact makes them converge.** The builtin template plus a builder that recognizes already-framed text is what keeps a CLI `-p` and a server chat request on the same bytes; a byte-equality test between them is what keeps it that way.

@@ -4,7 +4,7 @@
 **작성자**: Jeongkyu Shin
 **상태**: 완료
 **언어**: Rust
-**위험도**: Low (관측 가능한 동작 변화 없음. 모든 keepalive 값은 원래 15였고 지금도 15다)
+**위험도**: 낮음 (관측 가능한 동작 변화 없음. 모든 keepalive 값은 원래 15였고 지금도 15다)
 
 ---
 
@@ -104,18 +104,18 @@ error[E0080]: evaluation panicked: SSE keepalive interval must be less than the 
 ### 영역별 변경
 
 **`src/server/streaming.rs`**
-- `SSE_KEEPALIVE_INTERVAL_SECS`를 모든 SSE 표면의 단일 정의로 문서화.
-- `const _: () = assert!(... < 60, ...)`를 `streaming_tests.rs`에서 정의 바로 아래로 이동.
-- 모듈 문서가 `15`를 다시 적는 대신 상수를 가리키고, 불변식이 이제 모든 표면을 덮는다는 사실을 기록.
+- `SSE_KEEPALIVE_INTERVAL_SECS`를 모든 SSE 표면의 단일 정의로 문서화했다.
+- `const _: () = assert!(... < 60, ...)`를 `streaming_tests.rs`에서 정의 바로 아래로 옮겼다.
+- 모듈 문서가 `15`를 다시 적는 대신 상수를 가리키고, 불변식이 이제 모든 표면을 덮는다는 사실을 기록했다.
 
 **`src/server/streaming_responses.rs`, `src/server/streaming_anthropic.rs`**
-- 파일 전용 `const KEEPALIVE_INTERVAL_SECS: u64 = 15;` 삭제, 공유 상수 import. newtype 자체는 손대지 않았다.
+- 파일 전용 `const KEEPALIVE_INTERVAL_SECS: u64 = 15;`를 삭제하고 공유 상수를 import했다. newtype 자체는 손대지 않았다.
 
 **`src/server/streaming_tests.rs`**
-- 단언과 이제 쓰이지 않는 import 제거. 불변식이 어디로 왜 옮겨 갔는지 기록하는 주석으로 대체.
+- 단언과 이제 쓰이지 않는 import를 제거하고, 불변식이 어디로 왜 옮겨 갔는지 기록하는 주석으로 대체했다.
 
 **`src/server/router_front.rs`**
-- `KeepAlive::default()` 두 곳이 `SseKeepAlive::default_for_long_prefill()`을 거친다. `KeepAlive` import 제거.
+- `KeepAlive::default()` 두 곳이 `SseKeepAlive::default_for_long_prefill()`을 거치도록 바꾸고 `KeepAlive` import를 제거했다.
 
 ---
 
@@ -124,9 +124,9 @@ error[E0080]: evaluation panicked: SSE keepalive interval must be less than the 
 ### 통과
 
 - GB10에서 `cargo test --profile test-fast --features cuda --lib server::streaming`: 25개 통과, 0개 실패.
-- `cargo clippy --profile test-fast --features cuda --lib --tests -- -D warnings`.
-- `cargo fmt --all -- --check`.
-- 위에 인용한 `61` 빌드 실패 확인. 확인 후 되돌렸다.
+- `cargo clippy --profile test-fast --features cuda --lib --tests -- -D warnings`를 통과했다.
+- `cargo fmt --all -- --check`를 통과했다.
+- 위에 인용한 `61` 빌드 실패를 확인했고, 확인 후 되돌렸다.
 
 ### 덮지 않은 것
 

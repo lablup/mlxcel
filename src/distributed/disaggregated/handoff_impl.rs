@@ -56,6 +56,8 @@
 //!
 //! [`HandoffProtocol`]: super::prefill_scheduler::HandoffProtocol
 
+use std::sync::Arc;
+
 use anyhow::{Result, anyhow, bail};
 use bytes::Bytes;
 
@@ -105,6 +107,26 @@ pub fn probe_block_geometry(
     model: &dyn LanguageModel,
     block_size: usize,
 ) -> Result<ExpectedBlockGeometry> {
+    Ok(probe_handoff_shape(model, block_size)?.geometry)
+}
+
+/// What a payload must look like to be continued by the local model.
+#[derive(Debug, Clone)]
+pub(crate) struct HandoffShape {
+    pub geometry: ExpectedBlockGeometry,
+    /// Width of the logits. Every token the model can sample is below it, and
+    /// so is every id a sampling penalty may index.
+    pub vocab: i32,
+    /// The layers that keep K/V. The others reuse the K/V of an earlier layer
+    /// (cross-layer attention in Hunyuan) and stay empty.
+    pub kept_layers: Arc<[bool]>,
+}
+
+/// [`probe_block_geometry`], with what else the same forward shows.
+pub(crate) fn probe_handoff_shape(
+    model: &dyn LanguageModel,
+    block_size: usize,
+) -> Result<HandoffShape> {
     let num_layers = model.num_layers();
     let layout = handoff_paged_layout(num_layers, block_size)?;
 
@@ -119,27 +141,27 @@ pub fn probe_block_geometry(
     // error rather than a dense write the gather below cannot read.
     let input = mlxcel_core::from_slice_i32(&[0_i32], &[1, 1]);
     let mask = mlxcel_core::utils::create_causal_mask(1, 0);
-    let pool_backed = {
+    let vocab = {
         let caches = pool
             .get_caches_mut(id)
             .ok_or_else(|| anyhow!("handoff geometry probe: probe sequence vanished"))?;
         if caches.iter().all(|c| c.is_paged_backed()) {
             let logits = model.forward(&input, caches, Some(&mask));
             mlxcel_core::eval(&logits);
-            true
+            mlxcel_core::array_shape(&logits).last().copied()
         } else {
-            false
+            None
         }
     };
-    if !pool_backed {
+    let Some(vocab) = vocab else {
         pool.release(id);
         bail!(
             "handoff geometry probe: model is not pool-backed for the Fp16 paged layout; \
              only dense-natural Fp16 families support paged handoff"
         );
-    }
+    };
 
-    let geometry = {
+    let shape = {
         let block_pool = pool
             .paged_pool_ref()
             .ok_or_else(|| anyhow!("handoff geometry probe: paged pool missing"))?;
@@ -161,17 +183,21 @@ pub fn probe_block_geometry(
                 shape.len()
             );
         }
-        ExpectedBlockGeometry {
-            num_layers,
-            block_size,
-            n_kv_heads: shape[1],
-            head_dim: shape[3],
-            dtype: mlxcel_core::array_dtype(&k),
+        HandoffShape {
+            geometry: ExpectedBlockGeometry {
+                num_layers,
+                block_size,
+                n_kv_heads: shape[1],
+                head_dim: shape[3],
+                dtype: mlxcel_core::array_dtype(&k),
+            },
+            vocab,
+            kept_layers: state.layers.iter().map(|layer| layer.len > 0).collect(),
         }
     };
 
     pool.release(id);
-    Ok(geometry)
+    Ok(shape)
 }
 
 /// Prefill side: serialize a finished pool-backed sequence into a single wire
@@ -215,7 +241,20 @@ pub fn ingest_sequence_handoff(
     block_size: usize,
 ) -> Result<SequenceId> {
     let state = deserialize_cache_state_with_limits(bytes, limits)?;
-    ingest_sequence_handoff_state(cache_pool, model, &state, limits, geometry, block_size)
+    ingest_sequence_handoff_state(cache_pool, model, state, limits, geometry, block_size)
+}
+
+/// Allocate a pool-backed Fp16 paged sequence of `model`, for a handoff to
+/// restore into.
+pub(crate) fn allocate_handoff_sequence(
+    cache_pool: &mut CachePool,
+    model: &dyn LanguageModel,
+    block_size: usize,
+) -> Result<SequenceId> {
+    let layout = handoff_paged_layout(model.num_layers(), block_size)?;
+    cache_pool
+        .allocate_with_layout(model, Some(layout))
+        .map_err(|e| anyhow!("handoff ingest: allocate decode sequence: {e}"))
 }
 
 /// Decode side, pre-deserialized variant: reconstruct a sequence from an already
@@ -229,15 +268,12 @@ pub fn ingest_sequence_handoff(
 pub fn ingest_sequence_handoff_state(
     cache_pool: &mut CachePool,
     model: &dyn LanguageModel,
-    state: &SerializableCacheState,
+    state: SerializableCacheState,
     limits: &CacheIngestLimits,
     geometry: &ExpectedBlockGeometry,
     block_size: usize,
 ) -> Result<SequenceId> {
-    let layout = handoff_paged_layout(model.num_layers(), block_size)?;
-    let seq_id = cache_pool
-        .allocate_with_layout(model, Some(layout))
-        .map_err(|e| anyhow!("handoff ingest: allocate decode sequence: {e}"))?;
+    let seq_id = allocate_handoff_sequence(cache_pool, model, block_size)?;
 
     if let Err(e) =
         restore_into_cache_pool_sequence_anchored(state, cache_pool, seq_id, limits, Some(geometry))

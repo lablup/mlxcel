@@ -4,7 +4,7 @@
 **작성자**: mlxcel 기여자
 **상태**: 완료
 **언어**: Rust, Markdown
-**위험도**: High
+**위험도**: 높음
 
 ---
 
@@ -91,7 +91,7 @@ SmolVLM 프롬프트 확장기는 special-token 자동 삽입을 끈 상태에�
 
 ### 4.2 보안 및 성능 리뷰
 
-보안 리뷰는 HIGH cardinality 불일치 한 건과 unchecked 이미지 토큰 산술 및 0차원 입력에 관한 MEDIUM 견고성 문제 두 건을 발견했다. 커밋 `ec5736feb`은 정확한 placeholder 검증, checked arithmetic, 런타임 feature 수 검증, blank-tile 불변식을 추가했다. 해결되지 않은 CRITICAL 또는 HIGH 보안·성능 이슈는 없다.
+보안 리뷰는 HIGH cardinality 불일치 한 건과 unchecked 이미지 토큰 산술 및 0차원 입력에 관한 MEDIUM 안정성 문제 두 건을 발견했다. 커밋 `ec5736feb`은 정확한 placeholder 검증, checked arithmetic, 런타임 feature 수 검증, blank-tile 불변식을 추가했다. 해결되지 않은 CRITICAL 또는 HIGH 보안·성능 이슈는 없다.
 
 ### 4.3 호환성
 

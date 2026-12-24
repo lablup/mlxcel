@@ -1,4 +1,4 @@
-# PR #4127 - Refuse packed planes MLX cannot run, at load, in every quantized loader
+# Technical Report: PR #4127 - Refuse packed planes MLX cannot run, at load, in every quantized loader
 
 **Date**: 2026-12-19
 **Status**: Complete (closes #4119; 26 real checkpoint loads, none refused)

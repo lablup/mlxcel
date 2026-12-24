@@ -1,6 +1,6 @@
-# PR #2701: tensor wire decode 크기 제한과 int16 decode 수정
+# 기술 보고서: PR #2701 - tensor wire decode 크기 제한과 int16 decode 수정
 
-**날짜**: 2026-10-28
+**작성일**: 2026-10-28
 **상태**: 검증 완료, PR은 draft로 열려 있음 (merge 전에 PR branch에서 작성한 보고서)
 **언어**: Rust, C++
 **위험도**: 낮음 (peer가 보낸 데이터를 decode하는 경로의 hardening, wire format과 cluster `PROTOCOL_VERSION`은 변경 없음, crate-public Rust signature 세 개 변경)
@@ -182,7 +182,7 @@ Streamed KV 경로 (`reassemble_layer_payload`)는 `header.original_num_elements
 
 ### 8.1 할당 전에 검증하고, 할당 크기를 수신 바이트의 함수로 만들기
 
-버퍼 크기를 정하는 header 필드는 metadata가 아니라 입력이다. 견고한 패턴은 header에서 정확한 기대 길이를 유도하고, payload가 그와 같을 것을 요구한 다음, payload의 고정 배수인 출력만 할당하는 것이다. 하한 검사와 대체값 (`unwrap_or(u64::MAX)`, 실패 시 `vec![0; n]`)을 조합하면 parse 오류가 증폭된 할당과 틀린 데이터로 동시에 바뀐다.
+버퍼 크기를 정하는 header 필드는 metadata가 아니라 입력이다. 안전한 검증 패턴은 header에서 정확한 기대 길이를 유도하고, payload가 그와 같을 것을 요구한 다음, payload의 고정 배수인 출력만 할당하는 것이다. 하한 검사와 대체값 (`unwrap_or(u64::MAX)`, 실패 시 `vec![0; n]`)을 조합하면 parse 오류가 증폭된 할당과 틀린 데이터로 동시에 바뀐다.
 
 ```rust
 let expected_len = num_groups

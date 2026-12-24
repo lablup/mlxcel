@@ -1,7 +1,6 @@
 # Technical Report: PR #3275 - Aleph Alpha Kolibri-1 (kolibri1) hybrid sliding/full MoE decoder
 
 **Date**: 2026-11-23
-**Reviewer**: -
 **Status**: PR open (closes #2357); verified on M3 Ultra against the vendored mlx-vlm kolibri1 module
 **Languages**: Rust, Python (oracle trace script)
 **Risk Level**: Low to Medium (new model family; the shared AFMoE attention block, prefill masks and expert stacking helper were refactored, with AFMoE output unchanged and its 32 tests passing)

@@ -1,7 +1,6 @@
 # Technical Report: PR #1171 - docs: correct apc_consistent_prefix_len doc claim that matched_len is preserved
 
 **Date**: 2026-08-16
-**Author**: AI Code Reviewer
 **Status**: Completed
 **Languages**: Rust
 **Risk Level**: Low

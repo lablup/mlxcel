@@ -1,7 +1,6 @@
-# PR #3868: Run Mellum's bundled MTP head as a speculative drafter
+# Technical Report: PR #3868 - Run Mellum's bundled MTP head as a speculative drafter
 
 **Date**: 2026-12-10
-**Reviewer**: -
 **Status**: Needs Follow-up (open draft at the time of writing; closes #3263)
 **Languages**: Rust
 **Risk Level**: Medium (new speculative path; the target loader change is limited to dropping `mtp.*` tensors)

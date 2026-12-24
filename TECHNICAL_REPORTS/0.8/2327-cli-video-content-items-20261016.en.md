@@ -1,8 +1,9 @@
-# PR #2327: Render video content items in the CLI for templates without image support
+# Technical Report: PR #2327 - Render video content items in the CLI for templates without image support
 
 **Date**: 2026-10-16
 **Status**: Implemented; revert check on the CLI test and a real checkpoint (`qwen3-vl-2b-instruct-4bit`) verified before merge; the video-only-template case itself is covered only by a synthetic template (see "Not verified and follow-up")
-**Risk**: Low (prompt construction only; templates with an image branch render as before, and the server change only removes items the template could not render)
+**Languages**: Rust
+**Risk Level**: Low (prompt construction only; templates with an image branch render as before, and the server change only removes items the template could not render)
 
 ## Summary
 

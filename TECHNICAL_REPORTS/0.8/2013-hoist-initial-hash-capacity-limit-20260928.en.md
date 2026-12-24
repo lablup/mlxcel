@@ -22,7 +22,7 @@ PR #2013 closes issue #1665. `INITIAL_HASH_CAPACITY_LIMIT`, a `usize` constant c
 
 ### 1.2 Existing Issues
 
-- **Duplicated constant.** `const INITIAL_HASH_CAPACITY_LIMIT: usize = 4096;` was declared separately at `conversation_store.rs:36` and `responses_store.rs:50`, with no single source of truth between them.
+- **Duplicated constant.** `const INITIAL_HASH_CAPACITY_LIMIT: usize = 4096;` was declared separately at `conversation_store.rs:36` and `responses_store.rs:50`, with no single shared definition between them.
 - **No name-driven usage record.** Neither declaration documented that the value was shared in spirit, only in fact; a reader of either file had no way to know the other file carried the identical constant.
 
 ### 1.3 Risk Assessment

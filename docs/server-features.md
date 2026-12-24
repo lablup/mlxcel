@@ -624,8 +624,17 @@ same rules apply on `/v1/messages`. A `{"type": "tool"}` without a `name`, or a
 A streaming request with `X-Conversation-Id` is retained for resumable delivery.
 `GET /v1/stream?conv_id=...&from=N` replays and follows it,
 `POST /v1/streams/lookup` reports known ids, and
-`DELETE /v1/stream?conv_id=...` cancels and removes it. Without that header, a
-client disconnect continues to cancel generation normally.
+`DELETE /v1/stream?conv_id=...` cancels and removes it. Without that header, and
+for non-streaming requests, a client disconnect cancels the generation; a
+[background response](responses-api.md#background-mode) keeps running. A
+speculative burst that is decoding stops within one round, and requests that share its
+window keep their output. An MTP burst finishes its prefill first. A DFlash burst that
+is still prefilling stops before its next prefill piece on Muse Glimmer, Qwen3, Llama,
+Raon-1 mini, Qwen4 and Inkling 2; the other DFlash targets prefill in one forward,
+which runs to its end. Raon-1 mini does not follow `--prefill-chunk-size`: its pieces
+end only at prompt-cache snapshot points, so by default most or all of a prompt is one
+piece. `--checkpoint-min-step N` adds a point every `N` tokens, at most 16 points in
+all and the ones nearest the end of the prompt.
 
 `--sleep-idle-seconds N` frees the model worker and prompt cache after the idle
 window. Health and inspection routes remain available while sleeping; the next

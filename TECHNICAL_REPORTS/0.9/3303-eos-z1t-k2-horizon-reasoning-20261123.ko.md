@@ -1,8 +1,9 @@
-# PR #3303: eos 범위, Z1T 시퀀스, K2-Horizon reasoning 분리 보완
+# 기술 보고서: PR #3303 - eos 범위, Z1T 시퀀스, K2-Horizon reasoning 분리 보완
 
 **작성일**: 2026-11-23
 **상태**: PR 열림 (#3299 종료). 좁은 단위 및 라우트 테스트 통과, M3 Ultra 호스트에서 실제 체크포인트 `k2-horizon-0.9b` (서버, 세 effort 모두, 스트리밍과 비스트리밍), `limite-1b-violetto`, `z1t-0-mlx` (generate 스모크) 확인
-**위험도**: Low
+**언어**: Rust
+**위험도**: 낮음
 
 ## 요약
 

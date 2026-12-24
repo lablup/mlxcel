@@ -49,6 +49,8 @@
 //! - [`layout`]: depthwise conv orientation, from shapes alone.
 //! - [`mla`]: the multi-head latent attention expansion layout, from tensor
 //!   names, and the DeepSeek YaRN softmax-scale correction.
+//! - [`moe_router`]: which experts a MoE router's top-k may pick, how their
+//!   scores become combine weights, and ERNIE-4.5-MoE's correction-bias names.
 //! - [`quant`]: MLX quantization mode names, the runtime-free mode and layout
 //!   checks, the block-float scalar decoders, and the per-tensor quantization
 //!   plan.
@@ -74,6 +76,7 @@ pub mod kv_sharing;
 pub mod layout;
 pub mod llama4;
 pub mod mla;
+pub mod moe_router;
 pub mod quant;
 pub mod shard;
 pub mod stop_tokens;

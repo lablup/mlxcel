@@ -1,6 +1,6 @@
-# PR #2720: 전송 계층과 원격 파이프라인 견고성 후속 작업
+# 기술 보고서: PR #2720 - 전송 계층과 원격 파이프라인 견고성 후속 작업
 
-**날짜**: 2026-10-28 (머지 전 작성, PR은 draft 상태로 열려 있음)
+**작성일**: 2026-10-28 (머지 전 작성, PR은 draft 상태로 열려 있음)
 **상태**: 89f5c196에서 구현 완료. 구현 리뷰와 보안 및 성능 리뷰 모두 CRITICAL, HIGH, MEDIUM 이슈를 찾지 못함. GB10(spark-102)에서 로컬 게이트 통과. 1ecb25cc에서 main을 머지함. 작성 시점에 호스팅 CI 대기 중
 **언어**: Rust, Markdown
 **위험도**: 낮음에서 중간 (wire 포맷이나 프로토콜 버전 변경은 없지만, 코디네이터가 이전보다 많은 stage로부터 `Error`를 받아들이고, `ConnectionPool::acquire`의 반환 타입이 바뀌고, TCP RPC 경로가 다시 작성됨)
@@ -190,7 +190,7 @@ impl Drop for PooledStream {
 
 ## 7. 참고 자료
 
-- Issue #2712: 전송 계층과 원격 파이프라인 견고성 후속 작업
+- Issue #2712: 전송 계층과 원격 파이프라인 안정성 후속 작업
 - PR #2700 (#2695 해결): 분리형 서빙과 라우터 e2e 수정, `ProtectedStream::peer_closed`
 - PR #2705 (#2692 해결): 인증 전 admission 강화, `ServerAtCapacity`, handshake 경고 예산
 - PR #2708 (#2694 해결): 마지막 stage가 코디네이터로 `RunResult` 전송, `reply_nonce`, `coordinator_identity`, 알 수 없는 kind의 인증된 프레임 오류

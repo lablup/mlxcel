@@ -1,4 +1,4 @@
-# PR #4108 - Check plane shapes and packed dtype in two quantized loaders
+# Technical Report: PR #4108 - Check plane shapes and packed dtype in two quantized loaders
 
 **Date**: 2026-12-18
 **Status**: Complete (closes #4107; no malformed real checkpoint was loaded)

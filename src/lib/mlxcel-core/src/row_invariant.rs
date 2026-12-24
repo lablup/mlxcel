@@ -42,6 +42,17 @@
 //! laid out so a block's row r sees what decode step r sees (for example, a
 //! per-query sink column placed before the keys rather than after the
 //! newest one).
+//!
+//! # CUDA: decode-step kernels for every row
+//!
+//! [`DecodeRowsScope`] is the CUDA half (issue #4324), separate from
+//! [`Scope`]: no model opts in, and decode steps are never touched. With
+//! `MLXCEL_SDPA_DETERMINISTIC=1`, [`crate::engine::Engine::verify`] opens it
+//! around a verify forward, and the shared layers then split the two products
+//! whose kernel MLX picks by the row count: quantized projections into chunks
+//! of at most 7 rows, and causal attention into single rows over the keys
+//! that row's decode step reads. The shared mask builders leave the mask out
+//! there, so families that build it once per forward reach that attention.
 
 use crate::layers::UnifiedLinear;
 use crate::{MlxArray, UniquePtr, dtype, ffi};
@@ -316,6 +327,184 @@ pub fn quantized(layer: &UnifiedLinear, x: &MlxArray) -> Option<UniquePtr<MlxArr
     let mut out_shape = leading.to_vec();
     out_shape.push(*crate::array_shape(&y).last()?);
     Some(crate::reshape(&y, &out_shape))
+}
+
+/// The most rows MLX's CUDA `QuantizedMatmul` keeps on `qmv`, whose rows are
+/// bit-identical to one-row products; from 8 rows it takes `qmm_sm80`, which
+/// sums in another order.
+const QMV_ROWS: i32 = 7;
+
+thread_local! {
+    static DECODE_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether [`DecodeRowsScope`] can open: a CUDA device and a non-zero integer
+/// in `MLXCEL_SDPA_DETERMINISTIC`, as MLX's CUDA backend reads it. Read once.
+fn decode_rows_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        deterministic_from(std::env::var("MLXCEL_SDPA_DETERMINISTIC").ok().as_deref())
+            && crate::hardware::gpu_backend_kind() == crate::hardware::GpuBackendKind::Cuda
+    })
+}
+
+/// Non-zero under C's `atoi`, which is how MLX reads its variables: leading
+/// spaces and a sign, then digits up to the first other character.
+fn deterministic_from(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim_start();
+        let digits = v.strip_prefix(['+', '-']).unwrap_or(v);
+        digits
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .any(|c| c != '0')
+    })
+}
+
+/// While it lives, the quantized projections and causal attention built on
+/// this thread give every row of a single-sequence block the kernels its
+/// decode step runs (see the module docs).
+#[must_use = "the scope ends when the guard is dropped"]
+pub struct DecodeRowsScope {
+    previous: bool,
+}
+
+impl DecodeRowsScope {
+    /// Opens the scope for a verify forward over `input` (`[1, L]`, `L >= 2`)
+    /// where it applies; `None`, and nothing changes, for any other shape,
+    /// off CUDA, or without `MLXCEL_SDPA_DETERMINISTIC=1`.
+    ///
+    /// Used by: [`crate::engine::Engine::verify`].
+    pub fn enter(input: &MlxArray) -> Option<Self> {
+        let shape = crate::array_shape(input);
+        (shape.len() == 2 && shape[0] == 1 && shape[1] >= 2 && decode_rows_available())
+            .then(Self::open)
+    }
+
+    fn open() -> Self {
+        Self {
+            previous: DECODE_ROWS.with(|cell| cell.replace(true)),
+        }
+    }
+}
+
+impl Drop for DecodeRowsScope {
+    fn drop(&mut self) {
+        DECODE_ROWS.with(|cell| cell.set(self.previous));
+    }
+}
+
+/// Whether a [`DecodeRowsScope`] is open on this thread.
+///
+/// Used by: the mask builders in [`crate::utils`], which then leave a plain
+/// causal mask to [`crate::causal_attention`].
+pub(crate) fn decode_rows() -> bool {
+    DECODE_ROWS.with(std::cell::Cell::get)
+}
+
+/// The row ranges a quantized product over `x [.., L, K]` runs in: inside a
+/// [`DecodeRowsScope`], when the axes before `L` are 1, chunks of at most
+/// [`QMV_ROWS`] rows. `None` where the product runs whole.
+fn row_chunks(x: &MlxArray) -> Option<Vec<(i32, i32)>> {
+    if !decode_rows() {
+        return None;
+    }
+    let shape = crate::array_shape(x);
+    let axis = shape.len().checked_sub(2)?;
+    let rows = shape[axis];
+    if rows <= QMV_ROWS || shape[..axis].iter().any(|&d| d != 1) {
+        return None;
+    }
+    let starts = (0..rows).step_by(QMV_ROWS as usize);
+    Some(
+        starts
+            .map(|start| (start, (start + QMV_ROWS).min(rows)))
+            .collect(),
+    )
+}
+
+/// The quantized product, or per-row chain of them, `f(x)`; inside a
+/// [`DecodeRowsScope`], over chunks of at most 7 rows of `x [.., L, K]` when
+/// its other axes are 1.
+///
+/// Used by: `UnifiedLinear::forward`, `QuantizedEmbedding::as_linear`,
+/// `compiled_swiglu_mlp`, and the fused MLPs of Gemma and Gemma 2.
+pub fn quantized_rows(
+    x: &MlxArray,
+    f: impl Fn(&MlxArray) -> UniquePtr<MlxArray>,
+) -> UniquePtr<MlxArray> {
+    let Some(chunks) = row_chunks(x) else {
+        return f(x);
+    };
+    let axis = crate::array_shape(x).len() as i32 - 2;
+    let parts: Vec<_> = chunks
+        .iter()
+        .map(|&(start, end)| f(&crate::utils::slice_axis(x, axis, start, end)))
+        .collect();
+    let refs: Vec<&MlxArray> = parts.iter().map(|part| &**part).collect();
+    crate::concatenate_many(&refs, axis)
+}
+
+/// Queries, keys and values, `[B, H, L, D]` each.
+pub(crate) type Qkv = (
+    UniquePtr<MlxArray>,
+    UniquePtr<MlxArray>,
+    UniquePtr<MlxArray>,
+);
+
+/// [`quantized_rows`] for a fused launcher that projects `x [B, L, K]` and
+/// rotates in one call: `f(chunk, start)` rotates from `start` rows past the
+/// block's first position. The launcher stays, because a graph that composes
+/// the same ops may round its rotation differently from the decode step.
+///
+/// Used by: `FusedQKVLinear::forward_split_rope_quantized` (Gemma 2) and
+/// `UnifiedLinear::forward_fused_qkv_split_su_scaled_rope` (Phi-3).
+pub(crate) fn quantized_qkv_rows(x: &MlxArray, f: impl Fn(&MlxArray, i32) -> Qkv) -> Qkv {
+    let Some(chunks) = row_chunks(x) else {
+        return f(x, 0);
+    };
+    let parts: Vec<Qkv> = chunks
+        .iter()
+        .map(|&(start, end)| f(&crate::utils::slice_axis(x, 1, start, end), start))
+        .collect();
+    let join = |pick: fn(&Qkv) -> &MlxArray| {
+        crate::concatenate_many(&parts.iter().map(pick).collect::<Vec<_>>(), 2)
+    };
+    (join(|p| &p.0), join(|p| &p.1), join(|p| &p.2))
+}
+
+/// Unwindowed causal attention of a block inside a [`DecodeRowsScope`]:
+/// `one_row` of every query row alone over the keys and values up to its own
+/// position, which is the decode step's call. `None` outside the scope and
+/// for a shape that is not one sequence appended to its cache.
+///
+/// Used by: [`crate::causal_attention`].
+pub(crate) fn attention_rows(
+    q: &MlxArray,
+    k: &MlxArray,
+    v: &MlxArray,
+    one_row: impl Fn(&MlxArray, &MlxArray, &MlxArray) -> UniquePtr<MlxArray>,
+) -> Option<UniquePtr<MlxArray>> {
+    if !decode_rows() {
+        return None;
+    }
+    let (q_shape, keys) = (crate::array_shape(q), crate::array_shape(k)[2]);
+    let rows = q_shape[2];
+    if q_shape[0] != 1 || rows < 2 || keys < rows {
+        return None;
+    }
+    let parts: Vec<_> = (0..rows)
+        .map(|r| {
+            let seen = keys - rows + r + 1;
+            one_row(
+                &crate::utils::slice_axis(q, 2, r, r + 1),
+                &crate::utils::slice_axis(k, 2, 0, seen),
+                &crate::utils::slice_axis(v, 2, 0, seen),
+            )
+        })
+        .collect();
+    let refs: Vec<&MlxArray> = parts.iter().map(|part| &**part).collect();
+    Some(crate::concatenate_many(&refs, 2))
 }
 
 #[cfg(test)]

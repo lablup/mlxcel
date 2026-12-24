@@ -1,4 +1,4 @@
-# PR #2741: Harden media fetch errors, DNS bound and NAT64 prefixes
+# Technical Report: PR #2741 - Harden media fetch errors, DNS bound and NAT64 prefixes
 
 **Date**: 2026-10-30 (written before merge; the PR is open as a draft)
 **Status**: Implementation complete at b0c76bed (commits 420c3a7c, c7c65f85 and d1596463, plus a merge of main at 060b5051). The targeted `server::media` tests, clippy, fmt and the two doc verifiers passed on GB10 (spark-102) per the PR body. At the time of writing, the hosted fast checks were green, `cargo-clippy`, `CPU-only link`, `WebUI installed artifact` and `OpenXLA feature compile` were still pending, and a pre-merge local gate was running in the worktree
@@ -48,7 +48,7 @@ reqwest's `Display` for an error appends `for url (...)`. When the media client 
 | Lines added / deleted | +414 / -26 against main |
 | Tests added | 6 (`media_url_disclosure_tests.rs` 4, `media_net_resolver_tests.rs` 1, `media_net_tests.rs` 1) |
 | New dependencies | None |
-| Commits | 420c3a7c (items 1 to 3), c7c65f85 (`TooManyRedirects` hop), d1596463 (body-read guard test, DNS test made robust), b0c76bed (merge of main) |
+| Commits | 420c3a7c (items 1 to 3), c7c65f85 (`TooManyRedirects` hop), d1596463 (body-read guard test, DNS test sleep raised to 2 s), b0c76bed (merge of main) |
 
 ## 3. Technical Decisions
 
@@ -150,7 +150,7 @@ tokio::time::timeout_at(deadline, lookup).await
 
 A listed NAT64 prefix is evaluated before the global-unicast test, so the configuration parser has to enforce what that test would have enforced. The same applies to any allow-list or override that bypasses a later policy check.
 
-### 6.4 Write tests against the acceptance criterion, not only the listed sites
+### 6.4 Write tests against the acceptance criterion as well as the listed sites
 
 The issue named three leak paths. A test written for the broader criterion found the fourth (`TooManyRedirects`). Conversely, a test that passes without the fix should be labelled a regression guard, as d1596463 does for the body-read case, so it is not read as proof of a bug.
 

@@ -1,4 +1,4 @@
-# PR #4120 - Share hipBLASLt matmul handles across up to 64 streams
+# Technical Report: PR #4120 - Share hipBLASLt matmul handles across up to 64 streams
 
 **Date**: 2026-12-19
 **Status**: Complete (closes #4117)

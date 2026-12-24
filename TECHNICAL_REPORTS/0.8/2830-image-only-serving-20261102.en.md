@@ -1,7 +1,9 @@
-# PR #2830: Serve image generation without a chat model
+# Technical Report: PR #2830 - Serve image generation without a chat model
 
 **Date**: 2026-11-02
 **Status**: Completed (merged; closes #2825)
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

@@ -1,7 +1,9 @@
-# PR #2846: IndicOCR layout plus Qwen3.5 OCR pipeline
+# Technical Report: PR #2846 - IndicOCR layout plus Qwen3.5 OCR pipeline
 
 **Date**: 2026-11-03
 **Status**: Completed (merged; closes #2414)
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

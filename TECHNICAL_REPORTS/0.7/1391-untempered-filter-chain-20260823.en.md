@@ -107,7 +107,7 @@ Pre-change binaries were rebuilt at the merge base and saved before any edit. On
 - **`T = 1.0`, all min-p-free combinations across all three dispatch arms** (rejection kernel, stock chain, Gumbel): token-identical.
 - `T = 1.0` stock-chain min-p combinations: diverge, as the min-p fix requires.
 
-A methodological note worth carrying: the chat-templated prompt was **powerless** as a probe. Even unfiltered at `T = 1.5` it equaled greedy, because the leading tokens are effectively deterministic. A raw prompt through `--no-chat-template` was needed before any sampling difference was observable at all. That cost a false conclusion during orchestration (the CLI's sampling flags were briefly and wrongly judged inert) before the prompt, not the code, turned out to be the problem.
+A methodological note worth carrying: the chat-templated prompt was **powerless** as a probe. Even unfiltered at `T = 1.5` it equaled greedy, because the leading tokens are near-deterministic. A raw prompt through `--no-chat-template` was needed before any sampling difference was observable at all. That cost a false conclusion during orchestration (the CLI's sampling flags were briefly and wrongly judged inert) before the prompt, not the code, turned out to be the problem.
 
 ### 4.2 Statistical validation of the rejection sampler
 

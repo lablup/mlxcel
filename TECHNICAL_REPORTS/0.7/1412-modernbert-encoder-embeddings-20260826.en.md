@@ -43,9 +43,9 @@ ModernBERT is not a BERT variant with different hyperparameters. Five properties
 
 ## 2. Technical Decisions
 
-### 2.1 Alternate the RoPE Base With the Mask, Not Just the Mask
+### 2.1 Alternate the RoPE Base Alongside the Mask
 
-`ModernBertArgs::is_local_layer` and `ModernBertArgs::rope_base` are a single source of truth consulted at layer construction. A reader who only ported the mask would produce a model that loads, runs, returns finite unit-norm vectors, and retrieves measurably worse. `layer_parity_selects_local_and_global_rope_base` pins both facets together across nine layer indices, and also covers the `local_rope_theta: null` fallback to the global base, which upstream expresses as `if config.local_rope_theta is not None`.
+`ModernBertArgs::is_local_layer` and `ModernBertArgs::rope_base` centralize both decisions for layer construction. A reader who only ported the mask would produce a model that loads, runs, returns finite unit-norm vectors, and retrieves measurably worse. `layer_parity_selects_local_and_global_rope_base` pins both facets together across nine layer indices, and also covers the `local_rope_theta: null` fallback to the global base, which upstream expresses as `if config.local_rope_theta is not None`.
 
 ### 2.2 Split the Fused Projections After the Matmul, Never the Weight
 
@@ -147,7 +147,7 @@ End to end, `mlxcel embed` returns a cosine matrix of 1.0000 on the diagonal, 0.
 | `mlxcel embed` / `mlxcel-server` + `POST /v1/embeddings` | verified against the real checkpoint |
 | `mlxcel arch` / `mlxcel list` | ModernBERT encoder listed under Embedding; both checkpoints listed |
 
-Clippy caught five real issues, all mechanical: two `manual_is_multiple_of` (which also removes a latent divide-by-zero shape, since `is_multiple_of(0)` returns cleanly where `%` panics), one `neg_multiply`, and two `excessive_precision` constants in the erf reference that f32 cannot represent.
+Clippy caught five real issues, all mechanical: two `manual_is_multiple_of` (which also removes a latent divide-by-zero shape, since `is_multiple_of(0)` returns without panicking where `%` panics), one `neg_multiply`, and two `excessive_precision` constants in the erf reference that f32 cannot represent.
 
 ---
 

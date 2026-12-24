@@ -1,7 +1,8 @@
-# PR #2416: tied 체크포인트의 embed_tokens LoRA pair 거부
+# 기술 보고서: PR #2416 - tied 체크포인트의 embed_tokens LoRA pair 거부
 
 **작성일**: 2026-10-16
 **상태**: 머지 전에 CUDA(GB10)에서 실제 체크포인트로 구현 및 검증 완료. mlx-lm의 embedding adapter 의미는 구현하지 않음 (「미해결 사항과 후속 조치」 참고)
+**언어**: Rust, Python
 **위험도**: 낮음 (세 로드 경로가 공유하는 verdict 함수 하나의 로드 시점 거부. untied 체크포인트와 베이스 실행은 변경 없음)
 
 ## 요약

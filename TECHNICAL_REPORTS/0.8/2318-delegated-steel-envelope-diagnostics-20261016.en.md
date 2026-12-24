@@ -1,8 +1,9 @@
-# PR #2318: Exercise the steel kernel in the delegated envelope tests and classify #1712 failures
+# Technical Report: PR #2318 - Exercise the steel kernel in the delegated envelope tests and classify #1712 failures
 
 **Date**: 2026-10-16
 **Status**: Implemented and verified on CUDA (GB10) and Metal (Nightly verify); issue #1712 stays open
-**Risk**: Low (test-only change: one new test-support module and a rewrite of two existing macOS-gated tests, no production code)
+**Languages**: Rust
+**Risk Level**: Low (test-only change: one new test-support module and a rewrite of two existing macOS-gated tests, no production code)
 
 ## Summary
 

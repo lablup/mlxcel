@@ -2,6 +2,7 @@
 
 **작성일**: 2026-11-16
 **상태**: 완료 (항상 absorbed 경로를 쓰는 계열은 unit test로만 확인했고, DeepSeek V2 기본값 전환은 별도 변경으로 남김)
+**언어**: Rust
 **위험도**: 중간 (absorbed MLA를 쓰는 모든 모델의 decode 핵심 경로에 새 Metal kernel이 들어감)
 
 ## 요약

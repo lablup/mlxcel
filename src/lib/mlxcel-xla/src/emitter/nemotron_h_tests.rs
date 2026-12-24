@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::config::{Config, DenseMlpActivation, ExpertAct, MixerKind, MoeScoring};
+use super::moe_packed::ExpertSlot;
+use super::recurrent_tests::write_safetensors;
 use super::{emit_decode, emit_decode_ragged, emit_prefill};
 
 const TINY: &str = include_str!("../../assets/nemotron_h/config.json");
@@ -248,6 +250,7 @@ fn nemotron_h_moe_schedule_router_and_weight_schema() {
             topk_group: 1,
             routed_scaling_factor: 1.25,
             norm_topk_prob: true,
+            norm_eps: 1e-20,
         }
     );
     assert_eq!(moe.shared.unwrap().intermediate, 20);
@@ -371,6 +374,47 @@ fn nemotron_h_moe_checkpoint_load_validates_every_expert_tensor() {
         let error = Config::from_json(dir.path()).expect_err(name);
         assert!(error.contains(name) && error.contains("shape"), "{error}");
     }
+}
+
+/// An OptiQ export stores a few layers' experts at their own width (issue
+/// #4298). The header check reads each at its declared spec, and the relu2
+/// bank's `fc1` and `fc2` are the slots the graph runs as up and down.
+#[test]
+fn nemotron_h_reads_mixed_width_experts_at_their_declared_width() {
+    let bank = "backbone.layers.2.mixer.switch_mlp";
+    let mut shapes = tiny_moe_checkpoint_shapes();
+    for (name, shape) in &mut shapes {
+        if name == &format!("{bank}.fc1.weight") {
+            *shape = vec![8, 12, 4];
+        } else if name == &format!("{bank}.fc2.weight") {
+            *shape = vec![8, 16, 3];
+        }
+    }
+    for part in ["scales", "biases"] {
+        shapes.push((format!("{bank}.fc1.{part}"), vec![8, 12, 1]));
+        shapes.push((format!("{bank}.fc2.{part}"), vec![8, 16, 3]));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write_safetensors(&dir.path().join("model.safetensors"), &shapes);
+    let mut config = tiny_moe_json();
+    let mut quantization = serde_json::json!({"bits": 4, "group_size": 16});
+    config["quantization"] = quantization.clone();
+    let uniform = Config::from_json_str(&config.to_string()).unwrap();
+    let error = uniform
+        .validate_recurrent_checkpoint(dir.path())
+        .expect_err("8-bit experts read at the 4-bit default");
+    assert!(error.contains(bank), "{error}");
+
+    quantization[format!("{bank}.fc1")] = serde_json::json!({"bits": 8, "group_size": 16});
+    quantization[format!("{bank}.fc2")] = serde_json::json!({"bits": 8, "group_size": 4});
+    config["quantization"] = quantization;
+    let mixed = Config::from_json_str(&config.to_string()).unwrap();
+    mixed
+        .validate_recurrent_checkpoint(dir.path())
+        .expect("the declared widths are honored");
+    let slots = crate::weights::moe_projection_names(&mixed, 2);
+    assert_eq!(slots[0], (ExpertSlot::Up, format!("{bank}.fc1.weight")));
+    assert_eq!(slots[1], (ExpertSlot::Down, format!("{bank}.fc2.weight")));
 }
 
 #[test]

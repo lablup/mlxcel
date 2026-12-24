@@ -1,11 +1,8 @@
 # Technical Report: PR #2204 - One per-row sampling step and token-bias composition
 
 **Date**: 2026-10-07
-
 **Status**: Implemented and verified on GB10; pending merge.
-
 **Languages**: Rust
-
 **Risk Level**: Medium. Every per-row sampling site now runs through one type. CLI output is byte-identical before and after on two real checkpoints across greedy, seeded, penalty, DRY and language-bias configurations, and the CLI and server paths stay identical.
 
 ## Executive Summary

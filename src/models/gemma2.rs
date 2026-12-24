@@ -331,7 +331,7 @@ impl MLP {
             &self.up_proj,
             &self.down_proj,
         ) {
-            return unsafe {
+            return mlxcel_core::row_invariant::quantized_rows(x, |x| unsafe {
                 mlxcel_core::compiled_gelu_approx_mlp_forward(
                     x,
                     &gate_qw.weight,
@@ -347,7 +347,7 @@ impl MLP {
                     gate_qw.bits,
                     &gate_qw.mode,
                 )
-            };
+            });
         }
 
         // Fallback: separate operations with compiled activation

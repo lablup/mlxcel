@@ -1,7 +1,9 @@
-# PR #2457: Upstream numeric fixes for Gemma 3n, PhiMoE, Gemma 4 audio and Phi-3-small
+# Technical Report: PR #2457 - Upstream numeric fixes for Gemma 3n, PhiMoE, Gemma 4 audio and Phi-3-small
 
 **Date**: 2026-10-19
 **Status**: Implemented and verified on CUDA (GB10) with real checkpoints for all four families; PR open
+**Languages**: Rust, C++
+**Risk Level**: Low
 
 ## Summary
 

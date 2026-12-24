@@ -1,11 +1,8 @@
 # Technical Report: PR #1429 - Refresh embedding and reranking CLI guidance
 
 **Date**: 2026-08-26
-
 **Status**: Completed
-
 **Languages**: Rust, Markdown
-
 **Risk Level**: Low
 
 ## Executive Summary

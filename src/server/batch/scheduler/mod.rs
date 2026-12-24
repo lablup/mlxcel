@@ -46,7 +46,7 @@ use mlxcel_core::sampling::{FusedSampleParams, TokenBiasMap};
 use mlxcel_core::sampling_row_step::{LogitMask, RowSampler};
 use mlxcel_core::sampling_token_bias::compose_token_bias;
 use mlxcel_core::streams::{
-    install_thread_local_default_stream, new_thread_local_generation_stream,
+    install_thread_local_default_stream, shared_thread_local_generation_stream,
 };
 use mlxcel_core::utils::create_padded_prefill_mask;
 use mlxcel_core::{FinishCause, MlxThreadLocalStream, UniquePtr};
@@ -474,10 +474,11 @@ pub struct BatchScheduler {
 
     // -- Generation infrastructure --
     //
-    // Thread-local generation stream owned by this scheduler. The TLS
-    // handle resolves to a per-thread `MlxStream` on demand, which
-    // keeps dispatch and synchronization paired on the same thread even
-    // if construction and execution happen on different threads.
+    // Thread-local generation stream, shared by every scheduler and
+    // `DirectEngine` that runs on the same thread. The TLS handle resolves
+    // to a per-thread `MlxStream` on demand, which keeps dispatch and
+    // synchronization paired on the same thread even if construction and
+    // execution happen on different threads.
     // Currently constructed and run on the same thread; the TLS design
     // leaves room to separate them in the future if needed.
     // See `mlxcel_core::streams` and.
@@ -972,7 +973,7 @@ pub struct BatchScheduler {
     speculative_slice_yielded: bool,
 
     // -- Disaggregated serving-role handoff --
-    /// Cached decode-model paged block geometry for cross-node KV handoff
+    /// Cached shape of the payloads this model takes in a cross-node KV handoff
     /// ([`crate::distributed::disaggregated::handoff_impl`]).
     ///
     /// Lazily probed on the first [`Self::ingest_sequence_handoff`] and reused
@@ -981,7 +982,11 @@ pub struct BatchScheduler {
     /// the disaggregated decode serving role (a later step); the hooks below are
     /// the in-crate seam it builds on.
     #[allow(dead_code)]
-    paged_handoff_geometry: Option<crate::distributed::kv_cache_serde::ExpectedBlockGeometry>,
+    handoff_shape: Option<crate::distributed::disaggregated::handoff_impl::HandoffShape>,
+    /// The sequence of the handoff import in progress. It holds all its blocks
+    /// but is not in the batch, and gives them up before an active row loses
+    /// its own (#4353).
+    pending_import: Option<SequenceId>,
 
     // -- Lookahead async_eval decode pipeline (issue #632) --
     /// Prebuilt next-step tokens for the active decode batch, scheduled with
@@ -1301,6 +1306,7 @@ mod external_prefix_publish;
 mod external_prefix_restore;
 mod graph_pipeline;
 mod handoff;
+pub(crate) mod handoff_import;
 #[path = "../scheduler.rs"]
 mod mtp_dispatch;
 mod output_routing;
@@ -1405,6 +1411,10 @@ pub(crate) use scheduler_prompt_lookup_tests::{
 #[cfg(test)]
 #[path = "../scheduler_inkling_prompt_lookup_tests.rs"]
 mod scheduler_inkling_prompt_lookup_tests;
+
+#[cfg(test)]
+#[path = "../scheduler_burst_cancel_tests.rs"]
+mod scheduler_burst_cancel_tests;
 
 #[cfg(test)]
 #[path = "../scheduler_dflash_routing_tests.rs"]
@@ -1529,6 +1539,9 @@ fn context_shift_trim_depth(live_len: i32, excess: i32, keep: i32, requested_dis
 
 #[cfg(test)]
 mod request_memory_tests;
+
+#[cfg(test)]
+mod generation_stream_tests;
 
 #[cfg(test)]
 mod prompt_count_tests;

@@ -1,7 +1,9 @@
-# PR #2542: Reset shared model caches when the CLI opens a sequence
+# Technical Report: PR #2542 - Reset shared model caches when the CLI opens a sequence
 
 **Date**: 2026-10-22
 **Status**: Completed (PR open; closes #2494)
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

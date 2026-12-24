@@ -1,7 +1,9 @@
-# PR #2936: Hardening the ragged batch-engine residuals
+# Technical Report: PR #2936 - Hardening the ragged batch-engine residuals
 
 **Date**: 2026-11-10
 **Status**: Completed (closes #2923)
+**Languages**: Rust, Python, Shell
+**Risk Level**: Low
 
 ## Executive Summary
 

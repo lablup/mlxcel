@@ -1,8 +1,9 @@
-# PR #2323: Hold the device guard in the Inkling exact-parity tests
+# Technical Report: PR #2323 - Hold the device guard in the Inkling exact-parity tests
 
 **Date**: 2026-10-16
 **Status**: Implemented and verified on CUDA (GB10) before merge; issue #1622 stays open until the orchestrator's post-merge loop result is posted
-**Risk**: Low (test-only change: three tests take an existing guard and one test helper reports mismatches, no production code)
+**Languages**: Rust
+**Risk Level**: Low (test-only change: three tests take an existing guard and one test helper reports mismatches, no production code)
 
 ## Summary
 

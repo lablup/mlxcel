@@ -1,7 +1,9 @@
-# PR #3515: Add Talkie (talkie) text model
+# Technical Report: PR #3515 - Add Talkie (talkie) text model
 
 **Date**: 2026-11-29
 **Status**: PR open, draft (closes #2370). Verified on GB10 CUDA only; Metal was not run and workspace-wide tests were not run
+**Languages**: Rust, Python
+**Risk Level**: Low
 
 ## Executive Summary
 

@@ -1,7 +1,8 @@
-# PR #2139: Completion snapshot을 상태가 실제로 가진 토큰 기준으로 저장
+# 기술 보고서: PR #2139 - Completion snapshot을 상태가 실제로 가진 토큰 기준으로 저장
 
 **작성일**: 2026-10-06
 **상태**: CUDA(GB10)에서 Gemma 4, Gemma 3, GatedDeltaNet hybrid, dense KV family로 검증. Speculative burst donation은 측정하지 않음
+**언어**: Rust
 **위험도**: 중간 (모든 family의 donated 엔트리 길이가 바뀜. model-owned family의 decode lookahead를 끔)
 
 ## 요약

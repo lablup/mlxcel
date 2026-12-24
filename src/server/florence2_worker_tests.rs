@@ -264,6 +264,7 @@ fn result_reports_wall_time_without_a_decode_window() {
         12,
         1024,
         450,
+        true,
         serde_json::json!({"<CAPTION>": "a cat"}),
     );
     assert_eq!(result.completion_tokens, 12);
@@ -272,6 +273,7 @@ fn result_reports_wall_time_without_a_decode_window() {
     assert_eq!(result.generation_only_ms, 450);
     assert_eq!(result.decode_window_tokens, None);
     assert_eq!(result.finish_reason, "stop");
+    assert!(result.ran_to_end);
     assert!(result.structured_output.is_some());
 
     let obs = crate::server::batch::observability::BatchObservability::new();

@@ -1,4 +1,4 @@
-# PR #4128 - Require a row-contiguous index for the row-gather fast path
+# Technical Report: PR #4128 - Require a row-contiguous index for the row-gather fast path
 
 **Date**: 2026-12-19
 **Status**: Complete (closes #4118)

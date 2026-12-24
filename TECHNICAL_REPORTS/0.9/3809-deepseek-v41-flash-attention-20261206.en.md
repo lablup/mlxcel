@@ -1,6 +1,9 @@
-# DeepSeek V4.1 Flash attention parity
+# Technical Report: PR #3809 - DeepSeek V4.1 Flash attention parity
 
-[PR #3809](https://github.com/lablup/mlxcel/pull/3809) · December 6, 2026
+**Date**: 2026-12-06
+**Status**: Completed
+**Languages**: Rust
+**Risk Level**: Low
 
 The target decoder now rounds each group of 32 activations before the grouped output projection. The flattened MLX Flash configurations also omit the native YaRN settings. When a matching export has neither rotary configuration field, compressed layers use a factor of 16, an original context of 65,536, and beta values of 32 and 1. Window-only layers continue to use ordinary RoPE.
 

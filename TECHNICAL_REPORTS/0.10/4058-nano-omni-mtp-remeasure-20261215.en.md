@@ -1,7 +1,6 @@
-# PR #4058 - Record the Nano Omni MTP re-measurement and the 255/256 cause
+# Technical Report: PR #4058 - Record the Nano Omni MTP re-measurement and the 255/256 cause
 
 **Date**: 2026-12-15
-**Reviewer**: -
 **Status**: Partial (open PR at the time of writing; closes #3960; plain NemotronH arm unmeasured; Metal, ROCm and CUDA parts other than sm_121 not run)
 **Languages**: Markdown
 **Risk Level**: Low (documentation only, no code change)

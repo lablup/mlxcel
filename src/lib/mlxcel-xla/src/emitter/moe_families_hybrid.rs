@@ -21,10 +21,13 @@
 //! | LFM2-MoE (`lfm2_moe`) | sigmoid, `expert_bias` selection-only | stacked `switch_mlp`, leading dense layers |
 //! | GraniteMoeHybrid (`granitemoehybrid`) | softmax top-k, renormalized | stacked `switch_mlp`, fused `shared_mlp` |
 
+use mlxcel_model_spec::expert_layout::SWITCH_MLP_BANK;
 use serde_json::Value;
 
 use super::config::{ExpertAct, MoeConfig, MoeScoring, SharedExpertConfig};
-use super::moe_families::{ExpertBank, Fields, MoeTensorNames, SharedExpertLayout, check_counts};
+use super::moe_families::{
+    ExpertBank, Fields, MoeTensorNames, SharedExpertLayout, check_counts, granite_router,
+};
 
 /// LFM2-MoE (`lfm2_moe`): `sigmoid(gate(x))` scores; with `use_expert_bias`
 /// the `expert_bias` shifts only the top-k selection, and the combine weights
@@ -34,10 +37,8 @@ use super::moe_families::{ExpertBank, Fields, MoeTensorNames, SharedExpertLayout
 /// expert.
 ///
 /// The selection is the ungrouped case of the shared sigmoid router
-/// (`n_group = topk_group = 1`). Its renormalization guards the sum with
-/// `1e-20` where the reference adds `1e-6`; with `num_experts_per_tok` sigmoid
-/// scores the sum is far above both, so the weights differ by a relative
-/// `1e-6 / sum`.
+/// (`n_group = topk_group = 1`), renormalized with the family's own
+/// [`LFM2_MOE_RENORM_EPS`](mlxcel_model_spec::moe_router::LFM2_MOE_RENORM_EPS).
 pub(super) fn lfm2_moe(v: &Value, n_layers: usize) -> Result<MoeConfig, String> {
     let f = Fields {
         v,
@@ -73,6 +74,7 @@ pub(super) fn lfm2_moe(v: &Value, n_layers: usize) -> Result<MoeConfig, String> 
             topk_group: 1,
             routed_scaling_factor: routed_scaling_factor as f32,
             norm_topk_prob,
+            norm_eps: mlxcel_model_spec::moe_router::LFM2_MOE_RENORM_EPS,
         },
         expert_act: ExpertAct::SwiGlu,
         shared: None,
@@ -83,7 +85,7 @@ pub(super) fn lfm2_moe(v: &Value, n_layers: usize) -> Result<MoeConfig, String> 
         parallel_dense: false,
         names: MoeTensorNames {
             router: Some("gate"),
-            bank: ExpertBank::Stacked("switch_mlp"),
+            bank: ExpertBank::Stacked(SWITCH_MLP_BANK),
             shared: None,
             correction_bias: "expert_bias",
             shared_layout: SharedExpertLayout::Split,
@@ -104,13 +106,10 @@ pub(super) fn granite_hybrid_moe(v: &Value) -> Result<Option<MoeConfig>, String>
         v,
         family: "granitemoehybrid",
     };
-    let n_experts = f.opt_usize("num_local_experts")?.unwrap_or(0);
-    if n_experts == 0 {
+    if f.opt_usize("num_local_experts")?.unwrap_or(0) == 0 {
         return Ok(None);
     }
-    let top_k = f.usize("num_experts_per_tok")?;
-    let inter = f.usize("intermediate_size")?;
-    check_counts("granitemoehybrid", n_experts, top_k, inter)?;
+    let (n_experts, top_k, inter) = granite_router(&f)?;
     let shared = f.opt_usize("shared_intermediate_size")?.unwrap_or(0);
     if shared.checked_mul(2).is_none() {
         return Err(format!(
@@ -136,7 +135,7 @@ pub(super) fn granite_hybrid_moe(v: &Value) -> Result<Option<MoeConfig>, String>
         parallel_dense: false,
         names: MoeTensorNames {
             router: Some("router.layer"),
-            bank: ExpertBank::Stacked("switch_mlp"),
+            bank: ExpertBank::Stacked(SWITCH_MLP_BANK),
             shared: None,
             correction_bias: "gate.e_score_correction_bias",
             shared_layout: SharedExpertLayout::LayerFusedGateUp {

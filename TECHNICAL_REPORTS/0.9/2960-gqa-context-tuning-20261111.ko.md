@@ -1,7 +1,9 @@
-# PR #2960: GQA decode context contraction을 위한 좁은 tuning matcher
+# 기술 보고서: PR #2960 - GQA decode context contraction을 위한 좁은 tuning matcher
 
 **작성일**: 2026-11-11
 **상태**: 완료 (draft PR, #2956 close)
+**언어**: Rust, MLIR
+**위험도**: 낮음
 
 ## 요약
 

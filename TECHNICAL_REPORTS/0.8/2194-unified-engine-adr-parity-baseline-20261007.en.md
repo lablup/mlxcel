@@ -1,11 +1,8 @@
 # Technical Report: PR #2194 - ADR 0007, CLI/server parity harness and B=1 decode baseline
 
 **Date**: 2026-10-07
-
 **Status**: Implemented and measured on GB10; pending merge.
-
 **Languages**: Rust (diagnostic binaries, in-process server driver), Python (rounds driver), Markdown (ADR, results)
-
 **Risk Level**: Low. No decode path changes. The one production-code edit, moving the prompt-cache store setup into `resolve_prompt_cache_store`, is a verbatim move, and the security review confirmed it.
 
 ## Executive Summary

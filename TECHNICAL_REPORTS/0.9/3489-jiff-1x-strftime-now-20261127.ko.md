@@ -1,10 +1,9 @@
-# PR #3489: jiff 1.x 업그레이드와 strftime_now의 형식·시간대 반영 (issue #3480)
+# 기술 보고서: PR #3489 - jiff 1.x 업그레이드와 strftime_now의 형식·시간대 반영 (issue #3480)
 
 **작성일**: 2026-11-27
-
 **상태**: `9d8949cd7`로 머지. 파일 5개, +137 / -44. M3 Ultra에서 로컬 검증했고, 원격 CI는 메인테이너 결정으로 취소했다. Windows 빌드는 돌리지 않았다.
-
-**위험도**: Low (chat template 헬퍼 하나의 출력만 바뀌고, 나머지 timestamp는 바이트 단위로 같다)
+**언어**: Rust
+**위험도**: 낮음 (chat template 헬퍼 하나의 출력만 바뀌고, 나머지 timestamp는 바이트 단위로 같다)
 
 ## 요약
 

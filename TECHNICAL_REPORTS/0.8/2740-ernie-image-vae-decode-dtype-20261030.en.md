@@ -1,4 +1,4 @@
-# PR #2740: Decode ERNIE-Image latents in the VAE dtype and pin the encoder to bf16
+# Technical Report: PR #2740 - Decode ERNIE-Image latents in the VAE dtype and pin the encoder to bf16
 
 **Date**: 2026-10-30 (report written pre-merge; the PR was open and in draft at the time)
 **Status**: Open PR, validated on CUDA (GB10) only. Metal, ROCm and pre-Ampere CUDA were not run

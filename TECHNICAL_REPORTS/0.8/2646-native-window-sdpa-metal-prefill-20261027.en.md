@@ -1,4 +1,4 @@
-# PR #2646: Adopt native window SDPA for Metal prefill
+# Technical Report: PR #2646 - Adopt native window SDPA for Metal prefill
 
 **Date**: 2026-10-27
 **Status**: Completed

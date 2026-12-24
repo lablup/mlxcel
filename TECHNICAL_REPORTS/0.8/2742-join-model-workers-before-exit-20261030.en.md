@@ -1,4 +1,4 @@
-# PR #2742: Join model workers before the process exits
+# Technical Report: PR #2742 - Join model workers before the process exits
 
 **Date**: 2026-10-30 (generated before merge; the PR was an open draft at the time)
 **Status**: In review

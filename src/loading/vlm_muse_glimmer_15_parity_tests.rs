@@ -45,13 +45,13 @@ struct Fixture {
 }
 
 #[derive(Deserialize)]
-struct Case {
-    height: u32,
-    width: u32,
-    grid: [i32; 3],
+pub(super) struct Case {
+    pub(super) height: u32,
+    pub(super) width: u32,
+    pub(super) grid: [i32; 3],
     hidden: usize,
     /// Every output row's dot products with [`projection`] 0..4.
-    row_projections: Vec<[f32; 4]>,
+    pub(super) row_projections: Vec<[f32; 4]>,
     sampled_rows: Vec<SampledRow>,
 }
 
@@ -73,13 +73,17 @@ pub(super) fn glimmer15_image(height: u32, width: u32) -> DynamicImage {
 }
 
 fn model_dir() -> Option<PathBuf> {
+    model_dir_named(MODEL_DIR)
+}
+
+pub(super) fn model_dir_named(name: &str) -> Option<PathBuf> {
     let models = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("models");
-    let dir = [models.join("mlx").join(MODEL_DIR), models.join(MODEL_DIR)]
+    let dir = [models.join("mlx").join(name), models.join(name)]
         .into_iter()
         .find(|dir| dir.join("config.json").exists());
     if dir.is_none() {
         let reason = format!(
-            "{MODEL_DIR}: model directory not found under {}",
+            "{name}: model directory not found under {}",
             models.display()
         );
         if std::env::var("MLXCEL_REQUIRE_MODELS").is_ok_and(|v| v != "0") {
@@ -90,7 +94,7 @@ fn model_dir() -> Option<PathBuf> {
     dir
 }
 
-fn keep_vision_weight(key: &str) -> bool {
+pub(super) fn keep_vision_weight(key: &str) -> bool {
     matches!(
         classify_muse_weight_key(key),
         Some(
@@ -148,14 +152,14 @@ fn projection(k: usize, hidden: usize) -> Vec<f64> {
         .collect()
 }
 
-struct Agreement {
+pub(super) struct Agreement {
     /// Worst `|have - want| / (|row| * |projection|)` over rows and projections.
-    worst_projection: f64,
-    worst_cosine: f64,
+    pub(super) worst_projection: f64,
+    pub(super) worst_cosine: f64,
     worst_abs: f32,
 }
 
-fn agreement(case: &Case, values: &[f32]) -> Agreement {
+pub(super) fn agreement(case: &Case, values: &[f32]) -> Agreement {
     let projections: Vec<Vec<f64>> = (0..4).map(|k| projection(k, case.hidden)).collect();
     let mut worst_projection = 0f64;
     for (row, want) in case.row_projections.iter().enumerate() {
@@ -271,7 +275,7 @@ fn read_fixture(path: &str) -> Fixture {
     .unwrap()
 }
 
-fn to_f32(array: &mlxcel_core::MlxArray) -> Vec<f32> {
+pub(super) fn to_f32(array: &mlxcel_core::MlxArray) -> Vec<f32> {
     let array = mlxcel_core::astype(array, mlxcel_core::dtype::FLOAT32);
     mlxcel_core::eval(&array);
     mlxcel_core::array_to_raw_bytes(&array)
@@ -323,7 +327,7 @@ fn glimmer_15_multi_image_batch_matches_each_image_alone() {
 const VIDEO_FIXTURE: &str = "tests/fixtures/muse_glimmer_1_5/video_pair_reference.json";
 
 /// The second synthetic frame: the image pattern shifted right by `shift`.
-fn shifted_frame(height: u32, width: u32, shift: u32) -> DynamicImage {
+pub(super) fn shifted_frame(height: u32, width: u32, shift: u32) -> DynamicImage {
     let image = RgbImage::from_fn(width, height, |x, y| {
         let xs = x + shift;
         let r = xs * 255 / (width - 1 + shift);

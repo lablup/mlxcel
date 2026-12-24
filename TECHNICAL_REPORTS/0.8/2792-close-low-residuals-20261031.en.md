@@ -1,4 +1,4 @@
-# PR #2792: Close the LOW residuals left by #2787, #2788 and #2789
+# Technical Report: PR #2792 - Close the LOW residuals left by #2787, #2788 and #2789
 
 **Date**: 2026-10-31 (written before merge; the PR is open as a draft)
 **Status**: Implementation complete at 498bac80 on top of main 1a257bcd (three commits). The local gate in the PR body passed on GB10 (spark-102). At the time of writing a further local gate was running in the worktree and the hosted checks (`cargo-clippy`, `OpenXLA feature link`, `OpenXLA feature compile`, `CPU-only link`, `2-host logical`, the WebUI jobs) were pending
@@ -43,7 +43,7 @@ Gemma 3's `ModelArgs` accepted `sliding_window_pattern: 0`. Loading succeeded be
 
 ### 2.1 Change the trait's return type rather than add a second default method
 
-`kv_cache_storage_modes` now returns `Option<Vec<Option<KVCacheMode>>>`, where an inner `None` is a layer with no KV cache. The default maps `kv_cache_layer_modes()` entries to `Some`. #2788's report noted that trait defaults hide forwarding gaps: a new method with a default compiles cleanly in a wrapper that forgets to forward it. Changing the signature of the existing method made the compiler list every forwarder (`LoadedModel`, the `&M` impl in `language_model_ref.rs`, `src/vision/mod.rs` and the VLM wrappers), and every one had to be touched. The five VLM wrappers around table-less text models (Granite 4 Vision, Inkling VL, Kimi K3 VL, Muse Glimmer VLM, Nemotron-H Nano Omni VL) did not forward the method before and now do.
+`kv_cache_storage_modes` now returns `Option<Vec<Option<KVCacheMode>>>`, where an inner `None` is a layer with no KV cache. The default maps `kv_cache_layer_modes()` entries to `Some`. #2788's report noted that trait defaults hide forwarding gaps: a new method with a default compiles without error in a wrapper that forgets to forward it. Changing the signature of the existing method made the compiler list every forwarder (`LoadedModel`, the `&M` impl in `language_model_ref.rs`, `src/vision/mod.rs` and the VLM wrappers), and every one had to be touched. The five VLM wrappers around table-less text models (Granite 4 Vision, Inkling VL, Kimi K3 VL, Muse Glimmer VLM, Nemotron-H Nano Omni VL) did not forward the method before and now do.
 
 The outer `None` keeps one meaning: "a dense model whose caches the scheduler builds from the table". `log_effective_kv_cache_application` falls back to the configured table only then.
 
@@ -169,7 +169,7 @@ No hybrid or table-less checkpoint was run through the server smoke; their stora
 ## 6. Learning Points
 
 - **Change a signature to find every forwarder.** A new trait method with a default compiles silently in wrappers that forget it. Changing the existing method's return type turned "find every wrapper" into a compiler error list, and it found five VLM wrappers that had never forwarded the method.
-- **Give "nothing" its own value.** `Option<Vec<KVCacheMode>>` could not represent a layer with no cache, so reports either invented a mode or fell back to the configured table. An inner `Option` (and a `LayerKv::None` kind) made stateless layers a first-class answer, and the outer `None` kept its single meaning.
+- **Give "nothing" its own value.** `Option<Vec<KVCacheMode>>` could not represent a layer with no cache, so reports either invented a mode or fell back to the configured table. An inner `Option` (and a `LayerKv::None` kind) let the return value represent stateless layers directly, and the outer `None` kept its single meaning.
 - **Static TLS lives on the thread stack.** On glibc, `pthread_create` with a stack smaller than the process's static TLS fails with EINVAL, not with an out-of-memory error. Loading large CUDA libraries (cuBLASLt alone carries 94 KB of TLS) can push a library's previously safe default stack size below the limit. Summing `PT_TLS` across the binary and `ldd` output is a quick way to confirm it.
 - **Prefer constructing over configuring through globals.** IREE's flag registry is process-wide; setting a flag to fix one device would affect every other user. Building the executor through IREE's public API with explicit options fixes the device without global side effects, and the probe test checks the registry stayed at its default.
 - **Classify errors by who caused them before acting on them.** Opening an availability gate is a statement about a remote stage, so only errors the stage caused should trigger it. A typed error found via `downcast_ref` on the `anyhow` chain keeps the existing `anyhow` plumbing and lets one call site make that decision.

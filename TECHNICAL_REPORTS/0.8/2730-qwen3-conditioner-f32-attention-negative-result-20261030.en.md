@@ -1,4 +1,4 @@
-# PR #2730: Record the Qwen3 conditioner f32-attention negative result
+# Technical Report: PR #2730 - Record the Qwen3 conditioner f32-attention negative result
 
 **Date**: 2026-10-30
 **Status**: Complete (negative result recorded; no behavior change). Measured on CUDA (GB10) only; Metal and ROCm not run

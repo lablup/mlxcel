@@ -1,4 +1,4 @@
-# PR #2660: Port FLUX.2 Klein text-to-image and editing
+# Technical Report: PR #2660 - Port FLUX.2 Klein text-to-image and editing
 
 **Date**: 2026-10-27
 **Status**: Complete on CUDA (GB10); Metal and ROCm runs not recorded

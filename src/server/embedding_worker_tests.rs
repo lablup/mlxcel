@@ -147,8 +147,7 @@ fn worker_survives_a_panicking_request_and_keeps_serving() {
         .expect_err("the sentinel id panics inside the engine");
     match err {
         EmbeddingError::Internal(message) => {
-            assert!(message.contains("panic"), "{message}");
-            assert!(!message.contains("no longer running"), "{message}");
+            assert_eq!(message, "the embedding request failed");
         }
         other => panic!("expected Internal, got {other:?}"),
     }
@@ -417,4 +416,15 @@ fn worker_clears_cache_after_each_command() {
         5,
         "once per command, including after a recovered panic"
     );
+}
+
+#[test]
+fn an_ordinary_error_keeps_its_message() {
+    let result = super::run_guarded(None, || {
+        Err(EmbeddingError::Internal("bad shape [3]".to_string()))
+    });
+    match result {
+        Err(EmbeddingError::Internal(message)) => assert_eq!(message, "bad shape [3]"),
+        other => panic!("expected Internal, got {:?}", other.err()),
+    }
 }

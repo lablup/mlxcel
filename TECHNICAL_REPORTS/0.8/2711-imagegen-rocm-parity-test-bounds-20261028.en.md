@@ -1,4 +1,4 @@
-# PR #2711: Allow for backend rounding in the ROCm imagegen parity tests
+# Technical Report: PR #2711 - Allow for backend rounding in the ROCm imagegen parity tests
 
 **Date**: 2026-10-28 (written before merge; PR open at `5cbf1bb8`)
 **Status**: Verified on ROCm gfx1151 only; Metal and CUDA not run
