@@ -220,6 +220,79 @@ fn verify_tokens_takes_the_argmax_outside_the_keyed_scope() {
     );
 }
 
+/// The same pin through the Gemma 4 verify forwards, B = 1 and batched. They
+/// choose the token themselves instead of calling `verify_tokens`, which the
+/// other MTP targets use.
+#[test]
+fn gemma4_verify_forwards_take_the_argmax_outside_the_keyed_scope() {
+    use mlxcel_core::cache::SequenceId;
+    use mlxcel_core::generate::LanguageModel;
+
+    let _runtime = crate::initialize_runtime();
+    let greedy = SamplingConfig::greedy();
+    let logprobs = mlxcel_core::sampling::LogprobsConfig::default();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let prompt: Vec<i32> = vec![2, 5, 1, 7, 3, 6];
+    let block = vec![4, 1, 6, 2];
+    let hot = |seed: Option<u64>, top_k: i32| SamplingConfig {
+        seed,
+        top_k,
+        top_p: 1.0,
+        min_p: 0.0,
+        ..SamplingConfig::with_temperature(4.0)
+    };
+
+    // The block's target tokens under `sampler`, over the same prefilled state.
+    let alone = |sampler: &SamplingConfig| -> Vec<i32> {
+        let wrapper =
+            crate::models::gemma4_tests::build_synthetic_wrapper_with_layer("full_attention");
+        let mut state = wrapper.make_layer_state().expect("layer state");
+        let seq = SequenceId::from_raw(4_169);
+        let adapter = Gemma4MtpTargetAdapter::for_sequence(&wrapper, seq, Some(&mut state), 4);
+        adapter
+            .prefill_and_seed(&prompt, &greedy, &[], &logprobs, &cancel)
+            .expect("the prefill is not cancelled");
+        adapter
+            .verify_forward(&block, sampler, &logprobs, prompt.len() + 1)
+            .target_tokens
+    };
+    let batched = |sampler: &SamplingConfig| -> Vec<Vec<i32>> {
+        let wrapper =
+            crate::models::gemma4_tests::build_synthetic_wrapper_with_layer("full_attention");
+        let adapter = Gemma4MtpBatchedTargetAdapter::new(&wrapper, 2);
+        adapter
+            .prefill_and_seed_batched(&[prompt.clone(), prompt.clone()], &greedy, &[])
+            .expect("batched prefill")
+            .expect("no row is cancelled");
+        adapter
+            .verify_forward_batched(
+                &[block.clone(), block.clone()],
+                sampler,
+                &[prompt.len() + 1; 2],
+            )
+            .expect("batched verify forward")
+            .target_tokens_per_row
+    };
+
+    let argmax = alone(&greedy);
+    let argmax_rows = batched(&greedy);
+    for (scope, sampler) in [
+        ("unseeded", hot(None, 0)),
+        ("seeded with top_k", hot(Some(11), 3)),
+    ] {
+        assert_eq!(alone(&sampler), argmax, "{scope}");
+        assert_eq!(batched(&sampler), argmax_rows, "{scope}, batched");
+    }
+    assert!(
+        (0..8).any(|seed| alone(&hot(Some(seed), 0)) != argmax),
+        "a seeded, unfiltered request draws keyed"
+    );
+    assert!(
+        (0..8).any(|seed| batched(&hot(Some(seed), 0)) != argmax_rows),
+        "a seeded, unfiltered request draws keyed in a window"
+    );
+}
+
 /// Issue #518: `prefill_and_seed` with an adopted prompt-cache offset forwards
 /// ONLY the suffix and reuses the cached KV for the prefix, producing the
 /// SAME first bonus and `kv_offset` as a cold full-prompt prefill.
