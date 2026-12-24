@@ -313,6 +313,39 @@ fn a_compressed_tensors_nvfp4_export_classifies_as_nvfp4() {
 }
 
 #[test]
+fn a_compressed_tensors_mixed_export_with_an_nvfp4_group_classifies_as_nvfp4() {
+    // An llm-compressor `mixed-precision` export gives each group its own
+    // format. The FP8 group comes first in map order, so reading only the
+    // first group's format called this `Other`; any NVFP4 group decides, as
+    // for a ModelOpt export's per-layer `quant_algo`.
+    let config = serde_json::json!({
+        "quantization_config": {
+            "quant_method": "compressed-tensors",
+            "format": "mixed-precision",
+            "config_groups": {
+                "group_0": {
+                    "format": "float-quantized",
+                    "weights": {"num_bits": 8, "type": "float"}
+                },
+                "group_1": {
+                    "format": "nvfp4-pack-quantized",
+                    "weights": {"num_bits": 4, "group_size": 16}
+                }
+            }
+        }
+    });
+    assert_eq!(classify_quantization(&config), TargetQuantization::Nvfp4);
+    // With no NVFP4 group the first group's format still answers.
+    let fp8_only = serde_json::json!({
+        "quantization_config": {
+            "quant_method": "compressed-tensors",
+            "config_groups": {"group_0": {"format": "float-quantized"}}
+        }
+    });
+    assert_eq!(classify_quantization(&fp8_only), TargetQuantization::Other);
+}
+
+#[test]
 fn a_modelopt_mixed_precision_export_with_nvfp4_layers_classifies_as_nvfp4() {
     // Trimmed from `models/Qwen4-35B-A3B-NVFP4` (#4401): the groups carry no
     // `format`, the root `quant_algo` is `MIXED_PRECISION`, and the per-layer
