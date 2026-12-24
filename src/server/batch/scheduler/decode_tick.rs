@@ -123,7 +123,7 @@ impl BatchScheduler {
             let mrope_snapshot = self.engine.model().take_qwen_vl_mrope_entry(victim.seq_id);
 
             // same lifecycle invariant for Gemma 4 E2B/E4B
-            // `per_layer_inputs`. The tensor is projected exactly once
+            // `per_layer_inputs`. The tensor is built exactly once
             // by `prepare_request_vlm_embeddings` at enqueue time and
             // is consumed at prefill time; preemption-and-reallocate
             // would otherwise drop it and the re-prefill would observe

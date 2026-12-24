@@ -115,7 +115,13 @@ fn mixed_width_config() -> Config {
 }
 
 /// Compile `mlir` for `device`, returning the head of the compiler's error.
-fn compile(compiler: &Path, device: &str, dir: &Path, tag: &str, mlir: &str) -> Result<(), String> {
+pub(super) fn compile(
+    compiler: &Path,
+    device: &str,
+    dir: &Path,
+    tag: &str,
+    mlir: &str,
+) -> Result<(), String> {
     let input = dir.join(format!("{tag}.mlir"));
     std::fs::write(&input, mlir).expect("write the graph");
     let mut cmd = crate::tool_process::tool_command(compiler);

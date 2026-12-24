@@ -335,11 +335,8 @@ pub(crate) fn delta_prefill(
     let rows = b.iota(t);
     let limit = b.broadcast(real_len, &[], vec![t]);
     let live = b.compare("LT", &rows, &limit, "SIGNED");
-    let q = mask_rows(b, &q, &live);
-    let k = mask_rows(b, &k, &live);
-    let v = mask_rows(b, &v, &live);
-    let g = mask_rows(b, &g, &live);
-    let beta = mask_rows(b, &beta, &live);
+    let mask = b.bit_mask(&live);
+    let [q, k, v, g, beta] = [&q, &k, &v, &g, &beta].map(|x| mask_rows(b, x, &mask));
 
     let cc = c.chunk;
     let chunks = t.div_ceil(cc);

@@ -28,6 +28,7 @@ fn inputs() -> MemoryPlanInputs {
         workspace_bytes: GB / 32,
         cache_limit_bytes: 5 * GB,
         kv_need_bytes: 50 * GB,
+        kv_budget_cap_bytes: None,
         unified_memory: false,
     }
 }
@@ -136,6 +137,109 @@ fn transient_reserve_is_the_larger_of_peak_and_cache_bound() {
     assert_eq!(unbounded.transient_bytes(), 4 * GB);
 }
 
+// ---------------------------------------------------------------------------
+// An explicit --kv-cache-budget caps the planned budget (issue #4313)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_explicit_kv_cache_budget_keeps_the_plan() {
+    assert_eq!(
+        startup_plan_kv_cap(Some(PagedBudgetDirective::Auto)),
+        Some(None)
+    );
+    assert_eq!(
+        startup_plan_kv_cap(Some(PagedBudgetDirective::Bytes(8 * GB))),
+        Some(Some(8 * GB))
+    );
+    assert_eq!(
+        startup_plan_kv_cap(Some(PagedBudgetDirective::Disabled)),
+        None
+    );
+    assert_eq!(startup_plan_kv_cap(None), None);
+}
+
+#[test]
+fn an_explicit_cap_below_the_planned_budget_becomes_the_budget() {
+    let uncapped = compute_memory_plan(inputs()).expect("fits");
+    let plan = compute_memory_plan(MemoryPlanInputs {
+        kv_budget_cap_bytes: Some(60 * GB),
+        ..inputs()
+    })
+    .expect("50 GiB of KV fits a 60 GiB cap");
+    assert_eq!(plan.kv_budget_bytes, 60 * GB);
+    assert_eq!(
+        plan.memory_limit_bytes,
+        uncapped.memory_limit_bytes - (uncapped.kv_budget_bytes - 60 * GB),
+        "the allocator limit shrinks with the budget"
+    );
+    assert!(plan.summary().contains("capped"), "{}", plan.summary());
+}
+
+#[test]
+fn an_explicit_cap_above_the_planned_budget_changes_nothing() {
+    let uncapped = compute_memory_plan(inputs()).expect("fits");
+    let plan = compute_memory_plan(MemoryPlanInputs {
+        kv_budget_cap_bytes: Some(500 * GB),
+        ..inputs()
+    })
+    .expect("fits");
+    assert_eq!(plan.kv_budget_bytes, uncapped.kv_budget_bytes);
+    assert_eq!(plan.memory_limit_bytes, uncapped.memory_limit_bytes);
+}
+
+#[test]
+fn an_explicit_cap_below_the_need_refuses_to_start() {
+    let err = compute_memory_plan(MemoryPlanInputs {
+        kv_budget_cap_bytes: Some(40 * GB),
+        ..inputs()
+    })
+    .unwrap_err();
+    assert!(err.contains("need 50.00 GiB"), "{err}");
+    assert!(err.contains("--kv-cache-budget"), "{err}");
+}
+
+#[test]
+fn the_explicit_cap_keeps_the_pool_size_the_flag_gave_without_the_plan() {
+    // Pool = BYTES - workspace without the plan; the plan adds the dense
+    // layers back because its budget covers them too.
+    assert_eq!(
+        explicit_kv_budget_cap_bytes(10 * GB, GB / 32, 0),
+        10 * GB - GB / 32
+    );
+    assert_eq!(
+        explicit_kv_budget_cap_bytes(10 * GB, GB / 32, 2 * GB),
+        12 * GB - GB / 32
+    );
+    assert_eq!(explicit_kv_budget_cap_bytes(GB / 64, GB / 32, 0), 0);
+}
+
+#[test]
+fn the_plan_never_raises_the_operators_memory_limit() {
+    assert_eq!(allocator_limit_bytes(60 * GB, None), 60 * GB);
+    assert_eq!(allocator_limit_bytes(60 * GB, Some(40 * GB)), 40 * GB);
+    assert_eq!(allocator_limit_bytes(60 * GB, Some(90 * GB)), 60 * GB);
+}
+
+#[test]
+fn an_explicit_cap_at_the_extremes_neither_wraps_nor_starts_unbounded() {
+    // Below the workspace reserve the cap is empty, so any KV need refuses
+    // instead of resolving to an unbounded pool.
+    let tiny = compute_memory_plan(MemoryPlanInputs {
+        kv_budget_cap_bytes: Some(explicit_kv_budget_cap_bytes(1, GB / 32, 0)),
+        kv_need_bytes: 1,
+        ..inputs()
+    });
+    assert!(tiny.is_err());
+    // The largest byte count is no cap at all.
+    let huge = compute_memory_plan(MemoryPlanInputs {
+        kv_budget_cap_bytes: Some(explicit_kv_budget_cap_bytes(u64::MAX, 0, 2 * GB)),
+        ..inputs()
+    })
+    .expect("fits");
+    let uncapped = compute_memory_plan(inputs()).expect("fits");
+    assert_eq!(huge.kv_budget_bytes, uncapped.kv_budget_bytes);
+}
+
 /// GB10-shaped inputs, rounded from a measured startup: 120 GiB of unified
 /// memory, of which the OS and other processes already hold about 68 GiB, so
 /// 34 GiB is free after an 18 GiB model loaded.
@@ -150,6 +254,7 @@ fn shared_unified_host(utilization: f64) -> MemoryPlanInputs {
         cache_limit_bytes: 2 * GB,
         kv_need_bytes: 13 * GB,
         unified_memory: true,
+        kv_budget_cap_bytes: None,
     }
 }
 
@@ -210,6 +315,7 @@ fn unified_margin_fits_the_measured_gb10_startup_that_was_refused() {
         cache_limit_bytes: gib(2.0),
         kv_need_bytes: gib(12.82),
         unified_memory: true,
+        kv_budget_cap_bytes: None,
     };
     let plan = compute_memory_plan(measured).expect("the 0.75 plan fits what is free");
     assert!(plan.kv_budget_bytes >= measured.kv_need_bytes);

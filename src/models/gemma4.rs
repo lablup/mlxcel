@@ -4354,6 +4354,8 @@ impl Gemma4TextModel {
         let l = shape[1];
 
         let mut per_layer_inputs = if self.config.hidden_size_per_layer_input > 0 {
+            // A caller-supplied tensor is the unprojected table lookup (media
+            // ids read as 0); the projection of `h` is added to it here.
             let inputs = if let Some(inputs) = per_layer_inputs {
                 mlxcel_core::copy(inputs)
             } else {
@@ -7081,22 +7083,6 @@ impl Gemma4Wrapper {
             None
         } else {
             Some(self.model.text_model.get_per_layer_inputs(input_ids))
-        }
-    }
-
-    pub(crate) fn project_per_layer_inputs(
-        &self,
-        inputs_embeds: &MlxArray,
-        per_layer_inputs: Option<&MlxArray>,
-    ) -> Option<UniquePtr<MlxArray>> {
-        if self.model.config.hidden_size_per_layer_input == 0 {
-            None
-        } else {
-            Some(
-                self.model
-                    .text_model
-                    .project_per_layer_inputs(inputs_embeds, per_layer_inputs),
-            )
         }
     }
 
