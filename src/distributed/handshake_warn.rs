@@ -54,6 +54,9 @@
 //! - [`HandshakeWarnClass::HandoffPart`]: a part of a KV handoff a decode node
 //!   refused (#4304). Only an authenticated peer with a grant can cause one,
 //!   but it can ask for grants in a loop.
+//! - [`HandshakeWarnClass::AcceptError`]: the listener could not accept a
+//!   connection, for example without a free file descriptor (#4386). That
+//!   repeats until the cause is gone.
 //!
 //! Each class has its own window of [`HANDSHAKE_WARN_PER_WINDOW`] warnings
 //! per [`HANDSHAKE_WARN_WINDOW`]. When a window rolls over and the previous
@@ -116,10 +119,12 @@ pub(crate) enum HandshakeWarnClass {
     TeardownAck,
     /// A refused part of a disaggregated KV handoff (#4304).
     HandoffPart,
+    /// The listener could not accept a connection (#4386).
+    AcceptError,
 }
 
 /// Number of classes, one window slot each.
-const CLASS_COUNT: usize = 7;
+const CLASS_COUNT: usize = 8;
 
 impl HandshakeWarnClass {
     fn index(self) -> usize {
@@ -131,6 +136,7 @@ impl HandshakeWarnClass {
             Self::StageDrop => 4,
             Self::TeardownAck => 5,
             Self::HandoffPart => 6,
+            Self::AcceptError => 7,
         }
     }
 }
@@ -145,6 +151,7 @@ impl fmt::Display for HandshakeWarnClass {
             Self::StageDrop => "stage-drop",
             Self::TeardownAck => "teardown-ack",
             Self::HandoffPart => "handoff-part",
+            Self::AcceptError => "accept-error",
         })
     }
 }

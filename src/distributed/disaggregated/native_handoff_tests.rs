@@ -22,6 +22,7 @@ use crate::distributed::transport::Transport;
 use mlxcel_core::generate::SamplingConfig;
 use std::sync::Arc;
 
+use super::super::source::PACE_GRACE_SWEEPS;
 use super::parts_tests::bytes;
 use super::*;
 
@@ -97,6 +98,7 @@ fn offer(id: u64) -> Offer {
         metadata_digest: [6; 32],
         expires_ms: 1100,
         explain: false,
+        limits: false,
     }
 }
 
@@ -186,7 +188,7 @@ fn cancelled_and_expired_attempts_cannot_import() {
     assert!(r.entries.is_empty());
 }
 
-fn prepared() -> (Offer, DecodeMetaFrame, Bytes) {
+pub(super) fn prepared() -> (Offer, DecodeMetaFrame, Bytes) {
     let meta = DecodeMetaFrame {
         request_id: 1,
         max_tokens: 4,
@@ -657,7 +659,7 @@ fn early_cancellation_saturation_preserves_deadlines_and_active_ownership() {
         leases.cancel_router("router", &payload(1)).unwrap(),
         Some(ticket)
     );
-    leases.expire(*fences.values().next().unwrap());
+    leases.expire(fences.values().next().unwrap().0);
     assert!(leases.entries.is_empty() && leases.cancelled.is_empty());
 }
 
@@ -938,7 +940,7 @@ async fn draining_reader_still_counts_against_tcp_admission() {
     }
 }
 
-fn ask(leases: &mut Reservations, id: u64, peer: &str) -> Option<Control> {
+pub(super) fn ask(leases: &mut Reservations, id: u64, peer: &str) -> Option<Control> {
     ask_with(leases, id, peer, |_| {})
 }
 
@@ -946,7 +948,7 @@ fn ask_sized(leases: &mut Reservations, id: u64, peer: &str, bytes: u64) -> Opti
     ask_with(leases, id, peer, |offer| offer.payload_bytes = bytes)
 }
 
-fn ask_with(
+pub(super) fn ask_with(
     leases: &mut Reservations,
     id: u64,
     peer: &str,
@@ -967,7 +969,7 @@ fn ask_with(
         .unwrap()
 }
 
-fn grants(answers: Vec<(String, Control)>) -> Vec<u128> {
+pub(super) fn grants(answers: Vec<(String, Control)>) -> Vec<u128> {
     let grants = answers.into_iter().map(|(_, answer)| match answer {
         Control::Status(ticket, Phase::Reserved) => ticket.attempt,
         other => panic!("{other:?}"),
@@ -975,7 +977,7 @@ fn grants(answers: Vec<(String, Control)>) -> Vec<u128> {
     grants.collect()
 }
 
-fn wall() -> Option<u64> {
+pub(super) fn wall() -> Option<u64> {
     wall_ms().ok()
 }
 
@@ -1110,6 +1112,10 @@ fn a_waiting_payload_that_does_not_fit_blocks_nobody() {
     assert!(ask(&mut leases, 3, "p3").is_none());
     assert!(ask_sized(&mut leases, 4, "p4", 24).is_none());
     let now = Instant::now();
+    // So late that the wait ends before the grants have to show any pace.
+    for _ in 0..=PACE_GRACE_SWEEPS {
+        leases.sweep(now, |_| bytes(0));
+    }
     leases.set_free_rows(1);
     assert_eq!(grants(leases.serve_waiting(wall(), now)), [1]);
     leases.set_free_rows(8);
@@ -1117,7 +1123,7 @@ fn a_waiting_payload_that_does_not_fit_blocks_nobody() {
     let order: Vec<_> = leases.waiting.iter().map(|w| w.offer.attempt).collect();
     assert_eq!(order, [2, 4]);
     // The two with a grant are still sending.
-    for second in 1..=MAX_ROW_WAIT_SWEEPS + 1 {
+    for second in 1..=MAX_ROW_WAIT_SWEEPS - PACE_GRACE_SWEEPS {
         leases.sweep(now, |_| bytes(second.into()));
     }
     let ended = leases.serve_waiting(wall(), now);

@@ -19,7 +19,9 @@ use super::handoff_parts::{
 };
 use super::nixl::{self, Policy, Profile};
 use super::serving_protocol::{DecodeMetaFrame, PrefillRequestFrame, ResultFrame, ResultPhase};
+use super::source::{Pace, Source, SourceLimit};
 use crate::distributed::kv_cache_serde::CacheIngestLimits;
+use crate::distributed::pending_handshakes::source_share;
 use crate::distributed::tcp_transport::TcpTransportConfig;
 use crate::distributed::transport::{Received, Transport, TransportMessage};
 use anyhow::{Context, ensure};
@@ -54,6 +56,10 @@ pub(super) struct Offer {
     /// and ignores it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub explain: bool,
+    /// The sender understands [`Control::Limited`] (#4386). An older node omits
+    /// the field and ignores it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub limits: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Eq, PartialEq)]
@@ -68,6 +74,10 @@ pub(super) enum Phase {
 struct Entry {
     offer: Offer,
     peer: String,
+    source: Source,
+    /// See [`Reservations::next_turn`].
+    turn: u64,
+    pace: Pace,
     until: Instant,
     phase: Phase,
     ticket: Ticket,
@@ -110,6 +120,9 @@ pub(super) enum Progress {
 /// A valid reservation that found every decode row taken. It holds no budget.
 struct Waiting {
     peer: String,
+    source: Source,
+    /// See [`Reservations::next_turn`].
+    turn: u64,
     offer: Offer,
     metadata: String,
     until: Instant,
@@ -125,7 +138,7 @@ struct Waiting {
 /// which serves one request at a time.
 const MAX_ROW_WAIT_SWEEPS: u32 = 20;
 /// Waiting reservations. A prefill node has at most one: see
-/// [`Reservations::supersede`].
+/// [`Reservations::supersede`]. One source gets [`source_share`] of them.
 const MAX_WAITING: usize = 64;
 
 /// The payload of a grant, handed out to be verified, restored and then
@@ -151,6 +164,7 @@ impl Import {
 }
 
 /// What [`Reservations::check`] made of an offer.
+#[derive(PartialEq)]
 enum Admission {
     /// It can be granted until this instant.
     New(Instant),
@@ -204,10 +218,15 @@ pub(super) struct Reservations {
     /// Decode rows without an active sequence. Grants not yet imported hold
     /// some of them.
     free_rows: usize,
-    /// Reservations waiting for a row, in arrival order.
+    /// Reservations waiting for a row, by turn and then in arrival order.
     waiting: VecDeque<Waiting>,
+    /// The latest turn that was granted.
+    turn: u64,
+    /// At most [`source_share`] of `max_entries` belong to one source.
     entries: HashMap<Request, Entry>,
-    cancelled: HashMap<Request, Instant>,
+    /// Until when each is refused, and the source of the cancellation, which
+    /// gets at most [`source_share`] of `max_entries`.
+    cancelled: HashMap<Request, (Instant, Source)>,
     clock: Option<(Instant, u64)>,
 }
 
@@ -234,6 +253,7 @@ impl Reservations {
             refused: Vec::new(),
             free_rows: usize::MAX,
             waiting: VecDeque::new(),
+            turn: 0,
             entries: HashMap::new(),
             cancelled: HashMap::new(),
             clock: None,
@@ -244,7 +264,7 @@ impl Reservations {
     // replay fence to make room for a new request. A grant whose KV never came
     // is owed a rejection: see `take_refused`.
     pub fn expire(&mut self, now: Instant) {
-        self.cancelled.retain(|_, until| now < *until);
+        self.cancelled.retain(|_, (until, _)| now < *until);
         let refused = &mut self.refused;
         self.entries.retain(|_, e| {
             let live = e.phase == Phase::Active || now < e.until;
@@ -275,6 +295,8 @@ impl Reservations {
             let Received { bytes, waiting } = received(&e.peer);
             // The count falls to 0 when the peer's connections close.
             let arriving = bytes != e.received && bytes != 0;
+            let new = bytes.checked_sub(e.received).unwrap_or(bytes);
+            e.pace.sweep(if e.outdated { 0 } else { new });
             e.received = bytes;
             // A frame that waits for the role loop may be the payload.
             if (arriving || waiting) && !e.outdated {
@@ -316,7 +338,46 @@ impl Reservations {
         self.free_rows = rows;
     }
 
-    /// Answer the waiting reservations that can be answered now, in arrival
+    /// The turn of a new reservation of `source`. Turns share the rows between
+    /// the sources: each reservation that a source has waiting, or granted and
+    /// not imported, puts its next one a turn later, and one of a source with
+    /// none shares the current turn. Among the nodes of one source this is the
+    /// order of arrival.
+    fn next_turn(&self, source: &Source) -> u64 {
+        let granted = self.entries.values();
+        let granted = granted.filter(|e| e.phase == Phase::Reserved && e.source == *source);
+        let waiting = self.waiting.iter().filter(|w| w.source == *source);
+        let last = granted.map(|e| e.turn).chain(waiting.map(|w| w.turn)).max();
+        last.map_or(self.turn, |last| self.turn.max(last + 1))
+    }
+
+    /// Make room for `source`: end the grant of another source whose KV cannot
+    /// arrive in time at the pace it has. Without this, a peer could reserve
+    /// every row and keep the grants with a few bytes now and then (#4386).
+    /// Nobody loses a grant while no other source needs what it holds.
+    fn reclaim(&mut self, source: &Source) -> bool {
+        let reading = self.pending.as_ref().map(|read| read.ticket);
+        let slow = self.entries.values_mut().find(|e| {
+            e.phase == Phase::Reserved
+                && !e.importing
+                && Some(e.ticket) != reading
+                && e.source != *source
+                && e.pace.is_too_slow(e.offer.payload_bytes)
+        });
+        let Some(e) = slow else {
+            return false;
+        };
+        tracing::warn!(
+            request_id = e.offer.request.id,
+            peer = %e.peer,
+            "native handoff given up: its KV arrives too slowly, and another node waits"
+        );
+        e.enter(Phase::Cancelled);
+        self.refused.push((e.peer.clone(), e.offer.attempt));
+        true
+    }
+
+    /// Answer the waiting reservations that can be answered now, in their
     /// order: with a grant, or with a refusal once the wait is over. One whose
     /// payload does not fit yet lets the others pass, and keeps its place.
     ///
@@ -329,15 +390,23 @@ impl Reservations {
         let mut place = 0;
         while let Some(next) = self.waiting.get(place) {
             let over = next.sweeps > MAX_ROW_WAIT_SWEEPS;
-            let row = self.spare_rows() > 0;
+            let source = next.source.clone();
+            let row = self.spare_rows() > 0 || (wall.is_some() && self.reclaim(&source));
             if !over && (!row || wall.is_none()) {
-                break;
+                // A later one may be over, or may get a row from a slow grant.
+                place += 1;
+                continue;
             }
             let Some(next) = self.waiting.remove(place) else {
                 break;
             };
             let checked = match wall {
-                Some(wall) => self.check(&next.peer, &next.offer, wall, now),
+                Some(wall) => loop {
+                    let checked = self.check(&next.peer, &next.offer, wall, now);
+                    if checked != Err(BUSY) || !row || !self.reclaim(&source) {
+                        break checked;
+                    }
+                },
                 None => Err("no wall clock"),
             };
             let answer = match checked {
@@ -348,10 +417,15 @@ impl Reservations {
                     place += 1;
                     continue;
                 }
-                Ok(Admission::New(until)) => {
-                    self.insert(&next.peer, next.offer, next.metadata.into(), until)
-                }
+                Ok(Admission::New(until)) => self.insert(
+                    &next.peer,
+                    next.offer,
+                    next.metadata.into(),
+                    until,
+                    next.turn,
+                ),
                 Ok(Admission::Known(status)) => status,
+                Err(SOURCE_FULL) => self.too_many_grants(&next.offer),
                 Err(_) => Control::Reject(next.offer.attempt),
             };
             answers.push((next.peer, answer));
@@ -399,7 +473,10 @@ impl Reservations {
     ) -> Result<Phase, &'static str> {
         let answer = match self.check(peer, &offer, wall_ms, now)? {
             Admission::Known(status) => status,
-            Admission::New(until) => self.insert(peer, offer, Bytes::new(), until),
+            Admission::New(until) => {
+                let turn = self.next_turn(&Source::of(peer));
+                self.insert(peer, offer, Bytes::new(), until, turn)
+            }
         };
         let Control::Status(_, phase) = answer else {
             unreachable!()
@@ -457,6 +534,14 @@ impl Reservations {
                 Err("request already owned")
             };
         }
+        // A terminal grant stays until its ticket expires, so a source could
+        // fill the table with grants that it cancels. Refuse it before that,
+        // since evicting a record would let its ticket be replayed.
+        let source = Source::of(peer);
+        let held = self.entries.values().filter(|e| e.source == source);
+        if held.count() >= source_share(self.max_entries) {
+            return Err(SOURCE_FULL);
+        }
         // Grant at most one registered read. A cancelled/expired lease can
         // still own a reader until its completion or deadline is observed.
         if offer.profile.is_some() && self.pending.is_some() {
@@ -499,8 +584,23 @@ impl Reservations {
         Ok(Admission::New(now + Duration::from_millis(ttl)))
     }
 
+    fn too_many_grants(&self, offer: &Offer) -> Control {
+        limited(
+            offer,
+            SourceLimit::Grants(source_share(self.max_entries) as u32),
+        )
+    }
+
     /// Grant `offer` until `until`, and return the answer that says so.
-    fn insert(&mut self, peer: &str, offer: Offer, metadata: Bytes, until: Instant) -> Control {
+    fn insert(
+        &mut self,
+        peer: &str,
+        offer: Offer,
+        metadata: Bytes,
+        until: Instant,
+        turn: u64,
+    ) -> Control {
+        self.turn = self.turn.max(turn);
         let ticket = Ticket {
             epoch: self.epoch,
             nonce: uuid::Uuid::new_v4().as_u128(),
@@ -522,6 +622,9 @@ impl Reservations {
                 ticket,
                 metadata,
                 peer: peer.to_owned(),
+                source: Source::of(peer),
+                turn,
+                pace: Pace::default(),
                 offer,
                 until,
                 phase: Phase::Reserved,
@@ -569,6 +672,18 @@ impl Reservations {
 /// Another handoff holds what this one needs, for now.
 const BUSY: &str = "handoff capacity exceeded";
 
+/// The source of the peer has as many grants as one may have, for now.
+const SOURCE_FULL: &str = "too many handoffs from one address";
+
+/// The refusal of `offer` by the limit of its source, in terms its sender knows.
+fn limited(offer: &Offer, limit: SourceLimit) -> Control {
+    match limit {
+        _ if offer.limits => Control::Limited(offer.attempt, limit),
+        SourceLimit::Waiting(_) => no_slot(offer, 0),
+        SourceLimit::Grants(_) => Control::Reject(offer.attempt),
+    }
+}
+
 /// The refusal of `offer` after `waited` seconds without a free decode row.
 fn no_slot(offer: &Offer, waited: u32) -> Control {
     if offer.explain {
@@ -579,7 +694,7 @@ fn no_slot(offer: &Offer, waited: u32) -> Control {
 }
 
 const OP: &str = "serve.native_handoff.v1";
-const OFFER_TTL_MS: u64 = 58_000;
+pub(super) const OFFER_TTL_MS: u64 = 58_000;
 const MAX_CONTROL: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -591,7 +706,7 @@ pub(super) struct Ticket {
 }
 
 // Externally tagged so serde_json can deserialize full-width u128 IDs.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(super) enum Control {
     Probe(u128),
     BulkProbe(u128, Profile, u64, bool),
@@ -608,6 +723,9 @@ pub(super) enum Control {
     /// seconds, or, with 0, too many others wait for one already. Only a sender
     /// that sets [`Offer::explain`] gets it.
     NoSlot(u128, u32),
+    /// A reservation refused by a limit on what one source may hold. Only a
+    /// sender that sets [`Offer::limits`] gets it.
+    Limited(u128, SourceLimit),
     Status(Ticket, Phase),
     /// A part arrived, and with it this many bytes of the payload.
     Received(Ticket, u64),
@@ -1033,6 +1151,7 @@ async fn reply(
             Control::NoSlot(a, waited) if a == attempt => {
                 anyhow::bail!("the decode node had no free batch slot within {waited} s")
             }
+            Control::Limited(a, limit) if a == attempt => anyhow::bail!("{limit}"),
             c @ (Control::Capabilities(a, ..)
             | Control::BulkCapabilities(a, ..)
             | Control::PartsCapabilities(a, ..))
@@ -1159,6 +1278,7 @@ impl Transfer<'_> {
             // the sender timeout (55 s) and the receiver ceiling (60 s).
             expires_ms: wall_ms()? + OFFER_TTL_MS,
             explain: true,
+            limits: true,
         };
         let deadline = tokio::time::Instant::now() + TRANSFER_LIMIT;
         let ticket = tokio::time::timeout_at(deadline, async {
@@ -1355,11 +1475,15 @@ impl Reservations {
         if self.cancelled.contains_key(&key) {
             return Ok(None);
         }
+        let source = Source::of(peer);
+        let held = self.cancelled.values().filter(|(_, s)| *s == source);
         ensure!(
-            self.cancelled.len() < self.max_entries,
+            self.cancelled.len() < self.max_entries
+                && held.count() < source_share(self.max_entries),
             "cancellation queue full"
         );
-        self.cancelled.insert(key, now + Duration::from_secs(60));
+        let until = now + Duration::from_secs(60);
+        self.cancelled.insert(key, (until, source));
         Ok(None)
     }
     // One outstanding read, including cancelled registrations. Poll it alongside
@@ -1489,36 +1613,50 @@ impl Reservations {
             let repeat = w.peer == peer && w.offer == offer;
             return Ok((!repeat).then_some(Control::Reject(attempt)));
         }
+        let source = Source::of(peer);
         let wall = wall_ms()?;
         let mut checked = self.check(peer, &offer, wall, now);
         if matches!(checked, Err(BUSY)) {
             // What is in the way may be an earlier grant of this peer.
             self.supersede(peer);
             checked = self.check(peer, &offer, wall, now);
+            while checked == Err(BUSY) && self.reclaim(&source) {
+                checked = self.check(peer, &offer, wall, now);
+            }
         }
-        let Ok(admission) = checked else {
-            return Ok(Some(Control::Reject(attempt)));
+        let until = match checked {
+            Ok(Admission::New(until)) => until,
+            Ok(Admission::Known(status)) => return Ok(Some(status)),
+            Err(SOURCE_FULL) => return Ok(Some(self.too_many_grants(&offer))),
+            Err(_) => return Ok(Some(Control::Reject(attempt))),
         };
-        let until = match admission {
-            Admission::New(until) => until,
-            Admission::Known(status) => return Ok(Some(status)),
-        };
-        // Arrival order: a new reservation does not overtake a waiting one.
+        // A new reservation does not take a row that a waiting one could get.
         if !self.waiting.is_empty() || self.spare_rows() == 0 {
             self.supersede(peer);
+            let held = self.waiting.iter().filter(|w| w.source == source);
+            if held.count() >= source_share(MAX_WAITING) {
+                let limit = SourceLimit::Waiting(source_share(MAX_WAITING) as u32);
+                return Ok(Some(limited(&offer, limit)));
+            }
             if self.waiting.len() >= MAX_WAITING {
                 return Ok(Some(no_slot(&offer, 0)));
             }
-            self.waiting.push_back(Waiting {
+            let turn = self.next_turn(&source);
+            let place = self.waiting.partition_point(|w| w.turn <= turn);
+            let waiting = Waiting {
                 peer: peer.to_owned(),
+                source,
+                turn,
                 offer,
                 metadata,
                 until,
                 sweeps: 0,
-            });
+            };
+            self.waiting.insert(place, waiting);
             return Ok(None);
         }
-        Ok(Some(self.insert(peer, offer, metadata.into(), until)))
+        let turn = self.next_turn(&source);
+        Ok(Some(self.insert(peer, offer, metadata.into(), until, turn)))
     }
 }
 
@@ -1529,3 +1667,7 @@ mod tests;
 #[cfg(test)]
 #[path = "native_handoff_parts_tests.rs"]
 mod parts_tests;
+
+#[cfg(test)]
+#[path = "native_handoff_source_tests.rs"]
+mod source_tests;

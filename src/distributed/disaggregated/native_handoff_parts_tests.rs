@@ -99,6 +99,7 @@ fn grant(leases: &mut Reservations, id: u64, now: Instant) -> anyhow::Result<Gra
         metadata_digest: *blake3::hash(&header).as_bytes(),
         expires_ms: 1_000 + TTL.as_millis() as u64,
         explain: true,
+        limits: true,
     };
     let Control::Status(ticket, Phase::Reserved) = leases.prepare("p", offer, 1_000, now)? else {
         anyhow::bail!("not reserved")

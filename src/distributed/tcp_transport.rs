@@ -59,7 +59,10 @@
 //! check happens inside the handshake, after the peer authenticated: a peer
 //! that finds this node full gets the typed at-capacity verdict
 //! ([`super::cluster_handshake::ServerAtCapacity`], not fatal) instead of an
-//! accepted handshake followed by a closed socket.
+//! accepted handshake followed by a closed socket. One source, counted as in the
+//! handshake, gets at most three quarters of `max_connections` (#4386): the port
+//! in an identity is the peer's own claim, so a limit per identity would bound
+//! nothing. Nodes behind one address share it.
 //!
 //! Without `auth` (the default, used by single-node serving) the transport
 //! performs no authentication, and the reported `from` is the raw socket
@@ -100,7 +103,7 @@ use super::connection_pool::{ConnectionPool, PoolConfig};
 use super::frame_protection::{FrameChannel, FrameRejected, FrameSuite};
 use super::handshake_warn::{HandshakeWarnClass, handshake_warn_allowed, handshake_warn_class};
 use super::peer_progress::{PeerProgress, WaitingFrame};
-use super::pending_handshakes::PendingHandshakeLimiter;
+use super::pending_handshakes::SourceLimiter;
 pub use super::pending_handshakes::{
     DEFAULT_MAX_PENDING_HANDSHAKES, DEFAULT_MAX_PENDING_HANDSHAKES_PER_IP,
 };
@@ -154,7 +157,8 @@ pub struct TcpTransportConfig {
     /// Maximum concurrent inbound connections (DoS protection). With `auth`
     /// set, only authenticated connections count against it, and a peer that
     /// authenticates while the cap is full is refused with the typed
-    /// at-capacity verdict inside the handshake.
+    /// at-capacity verdict inside the handshake. One source gets at most three
+    /// quarters of them, so that a peer cannot lock out the others (#4386).
     pub max_connections: usize,
     /// With `auth` set: maximum inbound connections that may be inside the
     /// cluster handshake at once, across all sources (default
@@ -240,7 +244,7 @@ impl TcpTransport {
         // zero bound fails loudly instead of yielding a listener that closes
         // every socket at accept. Ignored without `auth`, as documented.
         let pending = match config.auth {
-            Some(_) => Some(PendingHandshakeLimiter::new(
+            Some(_) => Some(SourceLimiter::handshakes(
                 config.max_pending_handshakes,
                 config.max_pending_handshakes_per_ip,
             )?),
@@ -537,7 +541,7 @@ struct AcceptAuth {
     auth: Arc<ClusterAuth>,
     local_identity: String,
     /// Bound on connections inside the handshake (#2655 item a).
-    pending: PendingHandshakeLimiter,
+    pending: SourceLimiter,
     /// Per-frame protection suite every accepted connection must use.
     suite: FrameSuite,
 }
@@ -545,7 +549,9 @@ struct AcceptAuth {
 /// Background loop that accepts incoming TCP connections and dispatches
 /// framed messages to the appropriate channel.
 ///
-/// Uses a semaphore to limit concurrent connections (DoS protection). With
+/// Limits the concurrent connections, in total and per source (DoS protection).
+/// After an error it waits a moment, since the next attempt would most likely
+/// fail the same way (#4386). With
 /// `accept_auth` set, each connection must pass the cluster handshake inside
 /// its own task before `handle_connection` reads a single frame; a failed
 /// handshake drops the socket and logs the peer IP (never secret material).
@@ -559,7 +565,7 @@ struct AcceptAuth {
 /// deliberately no manual connection counter to keep in step.
 #[allow(clippy::too_many_arguments)]
 async fn accept_loop(
-    listener: TcpListener,
+    listener: impl Accept,
     inbound_tx: mpsc::Sender<Inbound>,
     inbound_budget: Arc<Semaphore>,
     progress: PeerProgress,
@@ -571,7 +577,7 @@ async fn accept_loop(
     shutdown_flag: Arc<AtomicBool>,
     shutdown: Arc<Notify>,
 ) {
-    let conn_semaphore = Arc::new(Semaphore::new(max_connections));
+    let connections = SourceLimiter::connections(max_connections);
 
     loop {
         tokio::select! {
@@ -587,11 +593,11 @@ async fn accept_loop(
                         // accept. With auth, reserve a pending-handshake slot
                         // instead; the permit is taken after authentication.
                         let (permit, pending_slot) = match &accept_auth {
-                            None => match conn_semaphore.clone().try_acquire_owned() {
+                            None => match connections.try_acquire(peer_addr.ip()) {
                                 Ok(permit) => (Some(permit), None),
-                                Err(_) => {
+                                Err(refusal) => {
                                     tracing::warn!(
-                                        "Rejecting connection from {peer_addr}: max connections ({max_connections}) reached"
+                                        "Rejecting connection from {peer_addr}: {refusal}"
                                     );
                                     drop(stream);
                                     continue;
@@ -625,7 +631,7 @@ async fn accept_loop(
                         let shutdown_flag = shutdown_flag.clone();
                         let shutdown = shutdown.clone();
                         let accept_auth = accept_auth.clone();
-                        let conn_semaphore = conn_semaphore.clone();
+                        let connections = connections.clone();
 
                         tokio::spawn(async move {
                             // Held until the task exits: the accept-time
@@ -644,7 +650,7 @@ async fn accept_loop(
                                         &accept_auth.local_identity,
                                         accept_auth.suite,
                                         FrameChannel::Transport,
-                                        || conn_semaphore.try_acquire_owned().ok(),
+                                        || connections.try_acquire(peer_addr.ip()),
                                     )
                                     .await;
                                     // The pending slot covers the handshake only.
@@ -671,13 +677,13 @@ async fn accept_loop(
                                                 // (#2726): its own budget class.
                                                 if handshake_warn_allowed(HandshakeWarnClass::AtCapacity) {
                                                     tracing::warn!(
-                                                        "Rejecting connection from {}: max connections ({max_connections}) reached",
-                                                        full.peer
+                                                        "Rejecting connection from {}: {}",
+                                                        full.peer, full.refusal
                                                     );
                                                 } else {
                                                     tracing::debug!(
-                                                        "Rejecting connection from {}: max connections ({max_connections}) reached",
-                                                        full.peer
+                                                        "Rejecting connection from {}: {}",
+                                                        full.peer, full.refusal
                                                     );
                                                 }
                                             } else if handshake_warn_allowed(handshake_warn_class(&err)) {
@@ -711,12 +717,55 @@ async fn accept_loop(
                         });
                     }
                     Err(e) => {
-                        tracing::error!("TCP accept error: {e}");
+                        if handshake_warn_allowed(HandshakeWarnClass::AcceptError) {
+                            tracing::error!("TCP accept error: {e}");
+                        } else {
+                            tracing::debug!("TCP accept error: {e}");
+                        }
+                        // Created before the check, so no shutdown is missed.
+                        let stopped = shutdown.notified();
+                        if shutdown_flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                        tokio::select! {
+                            () = stopped => break,
+                            () = tokio::time::sleep(accept_retry_wait(&e)) => {}
+                        }
                     }
                 }
             }
         }
     }
+}
+
+/// Where [`accept_loop`] gets its connections. Tests inject errors through it.
+trait Accept: Send + 'static {
+    fn accept(
+        &self,
+    ) -> impl Future<Output = std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)>> + Send;
+}
+
+impl Accept for TcpListener {
+    fn accept(
+        &self,
+    ) -> impl Future<Output = std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)>> + Send
+    {
+        TcpListener::accept(self)
+    }
+}
+
+/// How long to wait after a failed `accept`. Most errors mean that the process or
+/// the host is out of something, such as file descriptors, and last a while. One
+/// about the connection itself says nothing about the next, and anybody can cause
+/// it, so it must not hold up other peers.
+fn accept_retry_wait(error: &std::io::Error) -> std::time::Duration {
+    use std::io::ErrorKind;
+    std::time::Duration::from_millis(match error.kind() {
+        ErrorKind::ConnectionAborted
+        | ErrorKind::ConnectionReset
+        | ErrorKind::ConnectionRefused => 5,
+        _ => 500,
+    })
 }
 
 /// Let the kernel probe a connection that has been quiet for a minute, so that
