@@ -416,6 +416,12 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
      "released-pack test in qwen4_exp_modelopt_tests.rs", (
         "MLXCEL_QWEN4_NVFP4_MODEL",
     )),
+    ("test-only: checkpoint, verify widths and repeats of the ignored Qwen4 "
+     "verify-forward cost split in qwen4_exp_verify_profile_tests.rs", (
+        "MLXCEL_QWEN4_PROFILE_MODEL",
+        "MLXCEL_QWEN4_PROFILE_REPS",
+        "MLXCEL_QWEN4_PROFILE_WIDTHS",
+    )),
     ("test-only: checkpoint inputs of the opt-in SAM 3 BF16 parity and affine "
      "4-bit loader tests in real_tests.rs", (
         "MLXCEL_SAM3_4BIT_MODEL",

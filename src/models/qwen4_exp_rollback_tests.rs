@@ -537,6 +537,97 @@ fn block_vs_chain_stages_agree_byte_for_byte_on_the_quantized_fixture() {
     );
 }
 
+/// Issue #4336: the verify block is byte-identical to the single-token chain
+/// on the dense (float32) fixture at every width from 2 to 8, the layout of
+/// the ModelOpt NVFP4 pack, whose projections other than the routed experts
+/// are dense. Off Metal those projections take one weight read for the block
+/// on CUDA (`gemv_rows`) and one row at a time elsewhere; both keep decode's
+/// bytes, which this asserts where the verify row groups were measured and
+/// prints elsewhere. Also runs the stage bisect at width 8, so a failure
+/// names the first stage that differs.
+#[test]
+fn block_chain_probe_passes_on_the_dense_fixture_at_every_drafter_width() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _qmv_wide_off = QmvWideOff::enter();
+    let model = tiny_model(&fixture("model"));
+    let mut failures = Vec::new();
+    for block_size in 2..=8 {
+        let verdict = model.probe_block_chain_exactness(block_size);
+        if !verdict.is_equal() {
+            failures.push(format!("block {block_size}: {}", verdict.reason()));
+        }
+    }
+    let prompt: Vec<i32> = (0..48).map(|i| (i * 7 + 2) % 64).collect();
+    failures.extend(
+        block_vs_chain_stage_differences(&model, &prompt, &[5, 9, 21, 33, 40, 50, 12, 7])
+            .into_iter()
+            .map(|stage| format!("width 8 stage: {stage}")),
+    );
+    if !super::linear::verify_row_groups_measured_exact() {
+        eprintln!("dense fixture: {failures:?}");
+        return;
+    }
+    assert!(
+        failures.is_empty(),
+        "dense fixture:\n  {}",
+        failures.join("\n  ")
+    );
+}
+
+/// Issue #4336: the MoE block of a verify block (router, routed experts,
+/// shared expert and its gate) gives every row the bytes the single-row
+/// decode call gives it, on the dense and the quantized fixture. Off Metal
+/// the shared expert now runs its projections over the whole block (one
+/// weight read for a dense projection on CUDA, row groups for a quantized
+/// one) instead of one MLP call per row. Asserted where the verify row
+/// groups were measured, printed elsewhere; on Metal the shared expert keeps
+/// its per-row loop.
+#[test]
+fn moe_verify_rows_match_single_row_decode() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _qmv_wide_off = QmvWideOff::enter();
+    for (label, model) in [
+        ("dense", tiny_model(&fixture("model"))),
+        ("quantized", quantized_tiny_model(&fixture("model"))),
+    ] {
+        let hidden = model.config.raw.hidden_size as i32;
+        let mlp = &model.layers[0].mlp;
+        let mut differing = Vec::new();
+        for rows in [2, 4, 8] {
+            let data: Vec<f32> = (0..rows * hidden)
+                .map(|i| 0.5 * (0.29 * i as f32 + rows as f32).sin())
+                .collect();
+            let x = mlxcel_core::from_slice_f32(&data, &[1, rows, hidden]);
+            let block = mlp.forward(&x, true);
+            for row in 0..rows {
+                let x_row = mlxcel_core::contiguous(
+                    &mlxcel_core::slice(&x, &[0, row, 0], &[1, row + 1, hidden]),
+                    false,
+                );
+                let bytes = |a: &MlxArray, r: i32| {
+                    let r = mlxcel_core::contiguous(
+                        &mlxcel_core::slice(a, &[0, r, 0], &[1, r + 1, hidden]),
+                        false,
+                    );
+                    mlxcel_core::eval(&r);
+                    mlxcel_core::array_to_raw_bytes(&r)
+                };
+                if bytes(&block, row) != bytes(&mlp.forward(&x_row, false), 0) {
+                    differing.push((rows, row));
+                }
+            }
+        }
+        if !super::linear::verify_row_groups_measured_exact() {
+            eprintln!("{label} MoE: (rows, row) differing {differing:?}");
+            continue;
+        }
+        assert!(
+            differing.is_empty(),
+            "{label} MoE: (rows, row) differing from single-row decode {differing:?}"
+        );
+    }
+}
+
 /// The traced stages of a `block`-wide verify forward after `prompt` whose
 /// rows differ in bytes from the single-token chain.
 fn block_vs_chain_stage_differences(
