@@ -262,7 +262,18 @@ fn gated_delta_ops_single_token_output_shape() {
     assert_eq!(s_shape, vec![b, hv, dv, dk]);
 
     assert_eq!(mlxcel_core::array_dtype(&y), dtype::BFLOAT16);
-    assert_eq!(mlxcel_core::array_dtype(&new_state), dtype::FLOAT32);
+    // Standard Metal decode rounds the state through the query dtype.
+    // The ops fallback and the precise entry keep it in float32.
+    let expected = if mlxcel_core::gated_delta_kernel_available() {
+        dtype::BFLOAT16
+    } else {
+        dtype::FLOAT32
+    };
+    assert_eq!(mlxcel_core::array_dtype(&new_state), expected);
+    let (precise_y, precise_state) =
+        super::gated_delta_ops_precise(&q, &k, &v, &g, &beta, None, None);
+    assert_eq!(mlxcel_core::array_dtype(&precise_y), dtype::BFLOAT16);
+    assert_eq!(mlxcel_core::array_dtype(&precise_state), dtype::FLOAT32);
 }
 
 #[test]
