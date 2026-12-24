@@ -56,13 +56,29 @@ fn has_aggressive_fusion(flags: &[String]) -> bool {
 #[test]
 fn dense_decode_keeps_aggressive_fusion_on_every_device() {
     let cfg = dense_runtime();
-    for device in ["cuda", "local-task"] {
+    for device in ["cuda", "local-task", "metal"] {
         let flags = target_flags(device).unwrap();
         let decode = decode_compile_flags(&cfg, 1, &flags);
         assert!(has_aggressive_fusion(&decode), "{device}: {decode:?}");
         // The decode flags extend the shared bundle flags, in order.
         assert_eq!(&decode[..flags.len()], flags.as_slice());
         assert!(!has_aggressive_fusion(&flags), "prefill keeps the defaults");
+    }
+}
+
+#[test]
+fn kimi_linear_uses_default_decode_fusion_on_metal() {
+    let config = Config::from_json_str(include_str!("../assets/kimi_linear/config.json")).unwrap();
+    let cfg = RuntimeConfig::Dense(Box::new(config));
+    let flags = target_flags("metal").unwrap();
+    for rows in [1, 4] {
+        assert_eq!(decode_compile_flags(&cfg, rows, &flags), flags);
+    }
+    for device in ["cuda", "local-task"] {
+        let flags = target_flags(device).unwrap();
+        assert!(has_aggressive_fusion(&decode_compile_flags(
+            &cfg, 1, &flags
+        )));
     }
 }
 

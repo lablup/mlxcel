@@ -212,14 +212,17 @@ pub(crate) fn rglru_mixer_prefill(
     let zero_row = b.broadcast(&zero_i, &[], vec![t]);
     let rows = b.iota(t);
     let limit = b.broadcast(real_len, &[], vec![t]);
-    let pad = b.compare("GE", &rows, &limit, "SIGNED");
-    let pad = b.broadcast(&pad, &[0], vec![t, d]);
-    let neutral = splat(b, 0.0, &[t, d]);
-    log_a = b.select(&pad, &neutral, &log_a);
+    // Both picks go through bit masks, because IREE-Metal cannot compile the
+    // ordinary row select here (issue #3358). A padded row gets a zero log decay.
+    let live = b.compare("LT", &rows, &limit, "SIGNED");
+    let live = b.bit_mask(&live);
+    let live = b.broadcast(&live, &[0], vec![t, d]);
+    log_a = b.select_f32_bits(&live, &log_a, None);
     let first = b.compare("EQ", &rows, &zero_row, "SIGNED");
+    let first = b.bit_mask(&first);
     let first = b.broadcast(&first, &[0], vec![t, d]);
     let reset = splat(b, RESET_LOG_A, &[t, d]);
-    log_a = b.select(&first, &reset, &log_a);
+    log_a = b.select_f32_bits(&first, &reset, Some(&log_a));
 
     let log_a3 = b.reshape(&log_a, vec![t, d, 1]);
     let two = splat(b, 2.0, &[t, d, 1]);

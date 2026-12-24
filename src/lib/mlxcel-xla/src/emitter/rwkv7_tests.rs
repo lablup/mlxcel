@@ -207,6 +207,40 @@ fn rwkv7_graphs_thread_the_three_state_tensors() {
 }
 
 #[test]
+fn rwkv7_f16_keeps_mixer_inputs_in_f32() {
+    use super::builder::Precision;
+    use super::model::{emit_decode_ragged_with, emit_decode_with, emit_prefill_with};
+
+    let c = tiny().with_context_capacity(9).expect("capacity");
+    for graph in [
+        emit_prefill_with(&c, false, Precision::F16),
+        emit_decode_with(&c, false, Precision::F16),
+        emit_decode_ragged_with(&c, 4, false, Precision::F16).expect("ragged"),
+    ] {
+        // The single-sequence and ragged paths use different weight layouts.
+        // Count only the RHS of a projection, excluding the scan contractions.
+        let projections = |a: usize, b: usize, ty: &str| {
+            let in_out = format!(", tensor<{a}x{b}x{ty}>");
+            let out_in = format!(", tensor<{b}x{a}x{ty}>");
+            graph
+                .lines()
+                .filter(|line| line.contains("stablehlo.dot_general"))
+                .filter(|line| line.contains(&in_out) || line.contains(&out_in))
+                .count()
+        };
+        assert_eq!(projections(8, 3, "f32"), 2 * c.n_layers, "gate adapter");
+        assert_eq!(
+            projections(8, 8, "f32"),
+            3 * c.n_layers,
+            "key, value, receptance"
+        );
+        assert_eq!(projections(8, 8, "f16"), c.n_layers, "time-mix output");
+        assert_eq!(projections(8, 16, "f32"), 2 * c.n_layers, "channel mix");
+        assert_eq!(projections(8, 40, "f16"), 1, "language model head");
+    }
+}
+
+#[test]
 fn rwkv7_prefill_chunks_the_scan() {
     let at = |chunk: usize| {
         let mut c = tiny();

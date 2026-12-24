@@ -5,7 +5,7 @@
   "generated_by": "cargo run --example xla_kimi_linear_oracle -- --out spike/openxla/kimi_linear_reference",
   "generator": "examples/xla_kimi_linear_oracle.rs",
   "oracle": "mlxcel MLX eager KimiLinearModel::from_weights, greedy temperature-0, no EOS stop, f32",
-  "oracle_format": "oracle_continuation.py JSON (prompt_text, prompt_ids, ref_token_ids)",
+  "oracle_format": "MLX continuation JSON (oracle_kind, prompt_text, prompt_ids, ref_token_ids, ref_top5_ids, ref_top5_logits)",
   "checkpoint_layout": "MLX-converted (flattened A_log/dt_bias, q_conv/k_conv/v_conv, embed_q/unembed_out, stacked switch_mlp, mlp.e_score_correction_bias)",
   "dims": {
     "vocab_size": 128,
