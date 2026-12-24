@@ -102,6 +102,30 @@ fn muse_cli_render_is_inert_for_plain_text() {
     );
 }
 
+/// Harmony shares `<|start|>assistant` and `<|message|>` with Muse; its
+/// `<|channel|>` header tells the two apart (#4328).
+#[test]
+fn muse_cli_render_leaves_harmony_to_the_shared_filter() {
+    for text in [
+        "<|channel|>analysis<|message|>Hm.<|end|><|start|>assistant<|channel|>final<|message|>Hi",
+        "<|channel|>analysis<|message|>Hm.<|end|><|start|>assistant",
+        "Hm.<|end|><|start|>assistant<|channel|>final<|message|>Hi",
+        "<|start|>assistant to=functions.f<|channel|>commentary json<|message|>{}<|call|>",
+    ] {
+        assert_eq!(render_muse_channels_for_display(text, false, false), None);
+    }
+    // Later text that quotes a Harmony header does not make a Muse reply Harmony.
+    assert_eq!(
+        render_muse_channels_for_display(
+            "to=user<|message|>Use <|channel|>final<|message|>.<|eot|>",
+            false,
+            false
+        )
+        .as_deref(),
+        Some("Use <|channel|>final<|message|>.")
+    );
+}
+
 fn atem_block(body: &str) -> String {
     format!("<atem:function_calls>\n{body}</atem:function_calls>")
 }

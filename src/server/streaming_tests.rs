@@ -15,7 +15,9 @@
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 
-use super::{CancellationToken, DONE_MARKER, payload_channel, serialize_json_data};
+use super::{
+    CancellationToken, DONE_MARKER, DisconnectCancel, payload_channel, serialize_json_data,
+};
 use crate::server::ReasoningAliasField;
 use crate::server::types::{ChatCompletionChunk, CompletionChunk};
 
@@ -295,7 +297,7 @@ fn cancellation_token_set_when_receiver_dropped() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let token: CancellationToken = Arc::new(AtomicBool::new(false));
-    let (sender, rx) = payload_channel(4, Some(token.clone()), None);
+    let (sender, rx) = payload_channel(4, Some(DisconnectCancel::new(token.clone())), None);
 
     // Drop the receiver to simulate client disconnect
     drop(rx);
@@ -314,7 +316,7 @@ fn cancellation_token_not_set_when_send_succeeds() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let token: CancellationToken = Arc::new(AtomicBool::new(false));
-    let (sender, _rx) = payload_channel(4, Some(token.clone()), None);
+    let (sender, _rx) = payload_channel(4, Some(DisconnectCancel::new(token.clone())), None);
 
     sender.text("hello");
     assert!(

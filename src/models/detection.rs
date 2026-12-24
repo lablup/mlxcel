@@ -714,10 +714,11 @@ pub fn model_type_has_native_video(model_type: ModelType) -> bool {
     )
 }
 
-/// [`model_type_has_native_video`] for one checkpoint: Muse Glimmer shares a
-/// model type between 1.0 and 1.5, and only a checkpoint that declares the
-/// 1.5 video processor takes video natively (issue #4131). The server's media
-/// detection and both CLI video decisions read this.
+/// [`model_type_has_native_video`] for one checkpoint: a Muse Glimmer one
+/// takes video natively only when it declares a video processor, as the
+/// original 1.0 and 1.5 releases do and some MLX conversions do not (issues
+/// #4131, #4323). The server's media detection and both CLI video decisions
+/// read this.
 #[must_use]
 pub fn model_has_native_video(model_type: ModelType, model_path: &Path) -> bool {
     model_type_has_native_video(model_type)

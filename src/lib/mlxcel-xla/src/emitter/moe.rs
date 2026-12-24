@@ -50,7 +50,7 @@
 //!
 //! # Packed selected-expert dispatch (issue #3585)
 //!
-//! An MLX affine-quantized expert bank can stay packed on device instead
+//! An MLX affine or MXFP4 expert bank can stay packed on device instead
 //! ([`StoredWeight::Packed`], gated by `Config::packed_expert_bank`). The packed
 //! dispatch (`moe_packed.rs`) dequantizes in the graph and, on the decode graphs,
 //! gathers and computes only the `top_k` selected experts. The f32 bank keeps
@@ -83,7 +83,7 @@ pub(crate) enum StoredWeight {
     /// The f32 weight the loader dequantized or widened: `[E, out, in]` for a
     /// routed bank, `[out, in]` for a plain matrix.
     Dense(Val),
-    /// The MLX affine-quantized weight kept packed (issue #3585).
+    /// The MLX affine or MXFP4 weight kept packed (issues #3585, #4249).
     Packed(PackedProj),
 }
 

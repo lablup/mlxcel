@@ -33,7 +33,7 @@
 use serde_json::Value;
 
 use crate::gemma4_per_layer::gemma4_global_attention_from_per_layer_config;
-use crate::kv_sharing::{first_kv_shared_layer, kv_donor};
+use crate::kv_sharing::{check_layer_types_len, first_kv_shared_layer, kv_donor};
 
 /// `layer_types` entry of a sliding-window layer.
 pub const SLIDING_ATTENTION: &str = "sliding_attention";
@@ -388,13 +388,7 @@ impl Gemma4TextGeometry {
                     })
             })
             .collect::<Result<_, _>>()?;
-        let layers = required("num_hidden_layers")?;
-        if layer_types.len() != layers {
-            return Err(format!(
-                "Gemma4 text_config has {} layer_types for {layers} layers",
-                layer_types.len()
-            ));
-        }
+        check_layer_types_len("Gemma 4", layer_types.len(), required("num_hidden_layers")?)?;
         let head_dim = required("head_dim")?;
         let num_key_value_heads = required("num_key_value_heads")?;
         let mut global_head_dim = optional("global_head_dim")?;

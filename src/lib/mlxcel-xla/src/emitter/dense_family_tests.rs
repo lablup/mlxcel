@@ -14,7 +14,7 @@
 
 use super::*;
 use crate::emitter::config::{Config, NormStyle, RopeScaling, WeightScheme};
-use crate::emitter::{emit_decode, emit_prefill};
+use crate::emitter::{emit_decode, emit_decode_batched, emit_decode_ragged, emit_prefill};
 use crate::weights::weight_specs;
 
 const MISTRAL: &str = include_str!("../../assets/mistral/config.json");
@@ -308,6 +308,58 @@ fn olmo_maps_its_config_and_reads_no_norm_tensors() {
             .iter()
             .any(|n| n.contains("model.transformer.ff_out.weight"))
     );
+}
+
+/// OLMo's norms have no weight, so nothing multiplies the normalized value: no
+/// graph has a multiply by a broadcast constant one.
+#[test]
+fn olmo_norms_multiply_by_no_ones() {
+    let c = parse(OLMO);
+    let graphs = [
+        ("decode", emit_decode(&c, true)),
+        ("prefill", emit_prefill(&c, true)),
+        ("ragged", emit_decode_ragged(&c, 2, false).unwrap()),
+    ];
+    for (kind, graph) in graphs {
+        let defined = |pred: &dyn Fn(&str) -> bool| -> Vec<String> {
+            graph
+                .lines()
+                .filter_map(|line| line.trim().split_once(" = "))
+                .filter(|(_, op)| pred(op))
+                .map(|(name, _)| name.to_string())
+                .collect()
+        };
+        // The operands of an op, up to its attributes or its type.
+        let reads = |op: &str, name: &str| op.split([' ', ',', ':']).any(|token| token == name);
+        let ones = defined(&|op| op.starts_with("stablehlo.constant dense<0x3F800000>"));
+        assert!(!ones.is_empty(), "{kind}: the emitter's shared one");
+        let mut spread = ones;
+        for _ in 0..2 {
+            let next = defined(&|op| {
+                op.starts_with("stablehlo.broadcast_in_dim")
+                    && spread.iter().any(|name| reads(op, name))
+            });
+            spread.extend(next);
+        }
+        let scaled = defined(&|op| {
+            op.starts_with("stablehlo.multiply") && spread.iter().any(|name| reads(op, name))
+        });
+        assert_eq!(scaled, Vec::<String>::new(), "{kind}: multiplies by ones");
+        // Both block norms of both layers and the final norm are still there.
+        assert_eq!(graph.matches("stablehlo.rsqrt").count(), 5, "{kind}");
+    }
+}
+
+/// The superseded uniform batched decode normalizes with RMSNorm only, so it
+/// refuses a LayerNorm family, with or without a norm weight.
+#[test]
+fn uniform_batched_decode_refuses_layernorm_families() {
+    let starcoder2 = parse(include_str!("../../assets/starcoder2/config.json"));
+    assert!(starcoder2.layernorm && !starcoder2.norm_weightless);
+    for c in [parse(OLMO), starcoder2] {
+        let err = emit_decode_batched(&c, 2, false).unwrap_err();
+        assert!(err.contains("no LayerNorm"), "{err}");
+    }
 }
 
 #[test]

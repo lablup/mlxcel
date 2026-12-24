@@ -443,10 +443,13 @@ fn trim_rewinds_kv_and_convolution_state_exactly() {
 fn a_rejected_verify_block_rewinds_exactly() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = model(3, false);
-    assert!(model.supports_speculative_verify_rewind());
-    assert!(
-        mlxcel_core::speculative::prompt_lookup::prompt_lookup_unsupported_reason(&model).is_none()
-    );
+    if mlxcel_core::row_invariant::available() {
+        assert!(model.supports_speculative_verify_rewind());
+        assert!(
+            mlxcel_core::speculative::prompt_lookup::prompt_lookup_unsupported_reason(&model)
+                .is_none()
+        );
+    }
     let sequence = tokens(60, 6);
     let mut caches = model.make_caches();
     let _ = rows(&model.forward(&ids(&sequence[..40]), &mut caches, None));
@@ -461,4 +464,27 @@ fn a_rejected_verify_block_rewinds_exactly() {
     for (row, (a, b)) in again.iter().zip(&full[40..]).enumerate() {
         assert!(max_diff(a, b) < 2e-4, "row {row}: {}", max_diff(a, b));
     }
+}
+
+/// Without the row kernel a verify block differs from decode steps, so
+/// neither prompt lookup nor a width the exactness probe did not check may
+/// run, whatever `MLXCEL_INKLING2_KERNELS` says (issue #4205).
+#[test]
+fn the_row_kernel_stays_off_where_the_kernel_is_unavailable() {
+    use mlxcel_core::drafter::dflash::SpeculativeTarget;
+    use mlxcel_core::speculative::prompt_lookup::prompt_lookup_unsupported_reason as reason;
+    if mlxcel_core::row_invariant::available() {
+        eprintln!("skipping: the row-invariant kernel is available here");
+        return;
+    }
+    let text = model(3, false);
+    assert!(!text.row_kernel_enabled());
+    assert!(!text.supports_speculative_verify_rewind());
+    assert!(!text.exact_at_every_verify_width());
+    assert!(reason(&text).is_some());
+    let vl = crate::vision::Inkling2VlModel::new(text, None, 1);
+    assert!(!vl.text.row_kernel_enabled());
+    assert!(!vl.supports_speculative_verify_rewind());
+    assert!(!vl.exact_at_every_verify_width());
+    assert!(reason(&vl).is_some());
 }

@@ -488,6 +488,9 @@ pub(super) fn serve_streaming_request<G>(
         };
         generate(&mut on_token)
     };
+    // Read before the tail goes out: a client leaving after this point leaves
+    // a finished generation (#4307).
+    let ran_to_end = !cancelled.load(Ordering::Relaxed);
 
     match result {
         Ok(finish_reason) => {
@@ -505,6 +508,7 @@ pub(super) fn serve_streaming_request<G>(
                 0,
             );
             gen_result.finish_reason = finish_reason.to_string();
+            gen_result.ran_to_end = ran_to_end;
             // Keep `stop_kind` consistent with the reason the diffusion engine
             // actually reported (issue #1466). `finish_with_cache` derived it
             // from the token counts, which disagrees when the engine stops on

@@ -370,6 +370,7 @@ async fn anthropic_completion_request(
                 compacted_output_cap,
                 prepared,
             )
+            .await
         };
         if retried_media || pending_stream.is_some_and(PendingStream::is_cancelled) {
             return response;
@@ -442,7 +443,7 @@ fn clamp_anthropic_max_tokens(
     true
 }
 
-fn non_stream_messages(
+async fn non_stream_messages(
     state: AppState,
     live: std::sync::Arc<crate::server::LiveSettings>,
     request: &AnthropicRequest,
@@ -541,25 +542,26 @@ fn non_stream_messages(
         crate::server::qwen4_output_markers::ThinkControls::for_state(&state).as_ref(),
         options.stop_sequences.as_deref(),
     );
-    let slot = state.slots.begin(
+    let slot = std::sync::Arc::new(state.slots.begin(
         &prepared.prompt,
         super::slots::slot_params_json(&options, false),
         Some(options.max_tokens as i64),
-    );
-    let result = match state
-        .model_provider
-        .generate_with_media_and_videos_declared_live_with_prefill(
-            prepared.prompt,
+    ));
+    let result = match super::nonstream_generation::generate_while_connected(
+        &state,
+        &live,
+        &slot,
+        super::nonstream_generation::GenerationInput {
+            prompt: prepared.prompt,
             options,
-            prepared.image_data,
-            prepared.audio_data,
-            prepared.videos,
-            prepared.media,
-            &live,
-            |stats| {
-                slot.on_prefill_progress(stats.prompt_tokens, stats.cached_tokens, stats.processed);
-            },
-        ) {
+            images: prepared.image_data,
+            audio: prepared.audio_data,
+            videos: prepared.videos,
+            media: prepared.media,
+        },
+    )
+    .await
+    {
         Ok(r) => r,
         Err(e) => return generation_error_to_response(e),
     };
@@ -985,6 +987,8 @@ async fn stream_messages(
                     );
                 },
             );
+        // From here a client disconnect is not a cancel.
+        sender.generation_finished(result.as_ref().is_ok_and(|r| r.ran_to_end));
         message_start.send(match &result {
             Ok(r) => r.prompt_tokens,
             Err(_) => local_prompt_tokens,

@@ -58,11 +58,21 @@ fn check(
     header: &Header,
     experts: Option<usize>,
 ) -> Result<(), String> {
+    check_moe(expected, quant, None, header, experts)
+}
+
+fn check_moe(
+    expected: &Expected,
+    quant: Option<&QuantConfig>,
+    moe: Option<&MoeConfig>,
+    header: &Header,
+    experts: Option<usize>,
+) -> Result<(), String> {
     let names = expected
         .iter()
         .map(|(spec, _)| (spec.tensor_name(), spec.tensor_name()))
         .collect();
-    check_weight_shapes(expected, quant, &names, &|name| {
+    check_weight_shapes(expected, quant, moe, &names, &|name| {
         header_tensor(header, name, experts)
     })
 }
@@ -149,7 +159,15 @@ fn expected_shapes_are_logical_whatever_the_packing_decision() {
     for name in ["qwen2-moe-packed-tiny", "gemma4-e2b"] {
         let (config, expected) = dense(name);
         let mut packed = config.clone();
-        packed.packed_experts = true;
+        // Every expert at its own 8-bit width (issue #4298).
+        let specs = (0..packed.n_layers)
+            .flat_map(|li| {
+                crate::weights::moe_projection_names(&packed, li)
+                    .into_iter()
+                    .map(move |(slot, _)| ((li, slot), QuantSpec::affine(8, 32)))
+            })
+            .collect();
+        packed.set_packed_experts(Some(specs));
         packed.packed_ple = true;
         packed.packed_args = true;
         packed.native_head = true;
@@ -475,10 +493,22 @@ fn mlx_depthwise_conv_takes_the_graph_layout_on_every_stem() {
         "model.layers.0.linear_attn.conv1d.weight",
         "model.layers.0.conv.conv.weight",
     ] {
-        assert_eq!(whole_graph_shape(name, &[40, 4, 1]), [40, 1, 4], "{name}");
-        assert_eq!(whole_graph_shape(name, &[40, 1, 4]), [40, 1, 4], "{name}");
+        assert_eq!(
+            whole_graph_shape(None, name, &[40, 4, 1]),
+            [40, 1, 4],
+            "{name}"
+        );
+        assert_eq!(
+            whole_graph_shape(None, name, &[40, 1, 4]),
+            [40, 1, 4],
+            "{name}"
+        );
         // K = 1 is already both layouts.
-        assert_eq!(whole_graph_shape(name, &[40, 1, 1]), [40, 1, 1], "{name}");
+        assert_eq!(
+            whole_graph_shape(None, name, &[40, 1, 1]),
+            [40, 1, 1],
+            "{name}"
+        );
     }
     // Other tensors keep their checkpoint dims: a projection, and Kimi
     // Linear's short conv, whose graph declares the MLX `[C, K, 1]` itself.
@@ -487,6 +517,33 @@ fn mlx_depthwise_conv_takes_the_graph_layout_on_every_stem() {
         "model.layers.0.self_attn.q_conv.conv.weight",
         "model.layers.1.temporal_block.conv_1d.bias",
     ] {
-        assert_eq!(whole_graph_shape(name, &[40, 4, 1]), [40, 4, 1], "{name}");
+        assert_eq!(
+            whole_graph_shape(None, name, &[40, 4, 1]),
+            [40, 4, 1],
+            "{name}"
+        );
     }
+}
+
+/// An ERNIE-4.5-MoE checkpoint may store its correction bias as `[E]`: it takes
+/// the `[1, E]` the graph declares, and any other size is refused. A
+/// sigmoid-routed family's `[E]` bias keeps its dims (issue #4245).
+#[test]
+fn a_flat_ernie_correction_bias_gains_the_leading_axis() {
+    let (config, expected) = dense("ernie4-5-moe-tiny");
+    let moe = config.moe.as_ref();
+    let experts = moe.unwrap().n_experts;
+    let mut header = matching_header(&expected);
+    let name = "model.layers.1.mlp.moe_statics.e_score_correction_bias";
+    assert_eq!(header[name].1, [1, experts]);
+    assert_eq!(whole_graph_shape(moe, name, &[1, experts]), [1, experts]);
+    for (stored, accepted) in [(vec![experts], true), (vec![experts + 1], false)] {
+        header.get_mut(name).unwrap().1 = stored;
+        let result = check_moe(&expected, None, moe, &header, None);
+        assert_eq!(result.is_ok(), accepted, "{result:?}");
+    }
+
+    let (config, _) = dense("glm4-moe-tiny");
+    let name = "model.layers.1.mlp.gate.e_score_correction_bias";
+    assert_eq!(whole_graph_shape(config.moe.as_ref(), name, &[4]), [4]);
 }

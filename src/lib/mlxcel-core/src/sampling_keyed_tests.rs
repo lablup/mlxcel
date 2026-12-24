@@ -398,3 +398,95 @@ fn a_keyed_verify_block_draws_each_position_as_plain_decode_does() {
     assert!(keyed_block_tokens(&logits, &filtered, &bases).is_none());
     assert!(keyed_block_tokens(&logits, &SamplingConfig::greedy(), &bases).is_none());
 }
+
+/// `draws_from_key_sequence` says exactly whether one draw moves MLX's global
+/// key sequence, for every option that adds or removes a random number
+/// (issue #4356).
+#[test]
+fn draws_from_key_sequence_matches_what_a_draw_consumes() {
+    let _guard = crate::sampling_dispatch::dispatch_test_guard();
+    let logits = ffi::from_slice_f32(&LOGITS, &[1, 1, LOGITS.len() as i32]);
+    let next_word = || {
+        // SAFETY: a null key means the global key sequence.
+        let word = unsafe { ffi::random_uniform(0.0, 1.0, &[1], dtype::FLOAT32, std::ptr::null()) };
+        ffi::eval(&word);
+        ffi::item_f32(&word)
+    };
+    ffi::random_seed(4356);
+    let untouched = next_word();
+
+    let with = |temperature: f32, edit: &dyn Fn(&mut SamplingConfig)| {
+        let mut config = SamplingConfig {
+            temperature,
+            ..seeded(7)
+        };
+        edit(&mut config);
+        config
+    };
+    // (name, config, whether it draws from the sequence)
+    let cases = [
+        ("keyed", with(0.8, &|_| {}), false),
+        ("unseeded", with(0.8, &|c| c.seed = None), true),
+        ("top_k", with(0.8, &|c| c.top_k = 3), true),
+        ("top_p", with(0.8, &|c| c.top_p = 0.8), true),
+        ("min_p", with(0.8, &|c| c.min_p = 0.05), true),
+        ("typical_p", with(0.8, &|c| c.typical_p = 0.9), true),
+        ("top_n_sigma", with(0.8, &|c| c.top_n_sigma = 1.0), true),
+        ("min_keep", with(0.8, &|c| c.min_keep = 2), true),
+        ("dynatemp", with(0.8, &|c| c.dynatemp_range = 0.5), true),
+        ("adaptive_p", with(0.8, &|c| c.adaptive_target = 0.5), true),
+        ("xtc", with(0.8, &|c| c.xtc_probability = 0.5), true),
+        ("mirostat", with(0.8, &|c| c.mirostat = 2), true),
+        ("greedy", with(0.0, &|_| {}), false),
+        ("greedy, min_keep", with(0.0, &|c| c.min_keep = 2), false),
+        (
+            "greedy, adaptive_p",
+            with(0.0, &|c| c.adaptive_target = 0.5),
+            false,
+        ),
+        (
+            "greedy, dynatemp",
+            with(0.0, &|c| c.dynatemp_range = 0.5),
+            true,
+        ),
+        ("greedy, xtc", with(0.0, &|c| c.xtc_probability = 0.5), true),
+        ("greedy, mirostat", with(0.0, &|c| c.mirostat = 2), false),
+        ("top_k 1", with(0.8, &|c| c.top_k = 1), false),
+        (
+            "top_k 1, min_keep and dynatemp",
+            with(0.8, &|c| {
+                c.top_k = 1;
+                c.min_keep = 2;
+                c.dynatemp_range = 0.5;
+            }),
+            false,
+        ),
+        (
+            "top_k 1, xtc",
+            with(0.8, &|c| {
+                c.top_k = 1;
+                c.xtc_probability = 0.5;
+            }),
+            true,
+        ),
+        (
+            "top_k 1, mirostat",
+            with(0.8, &|c| {
+                c.top_k = 1;
+                c.mirostat = 2;
+            }),
+            true,
+        ),
+    ];
+    for (name, config, draws) in cases {
+        ffi::random_seed(4356);
+        let (token, _) = sample_token_optimized_at(&logits, &config, &[], 5);
+        ffi::eval(&token);
+        assert_eq!(next_word() != untouched, draws, "{name}: the draw");
+        assert_eq!(
+            draws_from_key_sequence(&config),
+            draws,
+            "{name}: the predicate"
+        );
+    }
+}

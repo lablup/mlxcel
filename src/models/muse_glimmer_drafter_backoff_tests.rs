@@ -81,6 +81,11 @@ impl Drafter for ScriptedDrafter {
         true
     }
 
+    /// The script never reads the sampler, like the assistant.
+    fn supports_sampled_verify(&self) -> bool {
+        true
+    }
+
     fn drafts_rows(&self) -> bool {
         true
     }

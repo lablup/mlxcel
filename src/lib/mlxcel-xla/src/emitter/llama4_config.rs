@@ -131,40 +131,22 @@ pub(super) fn llama4(input: &FamilyInput<'_>, settings: &mut DenseSettings) -> R
         .filter(|x| !x.is_null())
         .map(|x| {
             x.as_array()
-                .ok_or_else(|| format!("Llama 4 `layer_types = {x}` must be an array"))
+                .ok_or_else(|| format!("Llama 4 `layer_types = {x}` must be an array"))?
+                .iter()
+                .map(|kind| {
+                    kind.as_str()
+                        .ok_or_else(|| format!("Llama 4 layer_types entry {kind} is not a string"))
+                })
+                .collect::<Result<Vec<&str>, String>>()
         })
         .transpose()?;
-    if let Some(kind) = layer_types.and_then(|types| {
-        types
-            .iter()
-            .find(|t| !matches!(t.as_str(), Some("chunked_attention" | "full_attention")))
-    }) {
-        return Err(format!(
-            "Llama 4 layer_types entry {kind} is not supported; the OpenXLA emitter serves \
-             chunked_attention and full_attention layers"
-        ));
-    }
     let n_layers = input.n_layers;
     let uses_rope = spec::uses_rope_layers(
         u64_list(input.config, "no_rope_layers")?.as_deref(),
         no_rope_interval(input.config)?,
         n_layers,
     )?;
-    // Hugging Face: RoPE layers are `chunked_attention`, NoPE layers
-    // `full_attention`, unless `layer_types` says otherwise.
-    let chunked: Vec<bool> = match layer_types {
-        Some(types) if types.len() != n_layers => {
-            return Err(format!(
-                "Llama 4 layer_types has {} entries for {n_layers} layers",
-                types.len()
-            ));
-        }
-        Some(types) => types
-            .iter()
-            .map(|t| t.as_str() == Some("chunked_attention"))
-            .collect(),
-        None => uses_rope.clone(),
-    };
+    let chunked = spec::chunked_layers(layer_types.as_deref(), &uses_rope)?;
     let chunk = match input.config.get("attention_chunk_size") {
         None => Some(spec::DEFAULT_ATTENTION_CHUNK_SIZE),
         Some(Value::Null) => None,

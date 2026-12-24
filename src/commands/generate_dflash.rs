@@ -45,7 +45,9 @@ use mlxcel::vision::merge::InputEmbeddings;
 use mlxcel_core::drafter::dflash::{DFlashGenerator, SpeculativeTarget};
 use mlxcel_core::drafter::{Drafter, DrafterKind};
 use mlxcel_core::generate::{GenerationStats, LanguageModel, SamplingConfig};
-use mlxcel_core::generation_policy::{initial_token_history, merged_eos_token_ids};
+use mlxcel_core::generation_policy::{
+    initial_token_history, merged_eos_token_ids, seed_rng_if_needed,
+};
 use mlxcel_core::sampling::{LogprobsConfig, TokenBiasMap, sample_token_optimized_at};
 
 /// Whether the offline DFlash path serves `model`.
@@ -758,6 +760,10 @@ where
         &[0, last_pos, 0],
         &[logits_shape[0], last_pos + 1, logits_shape[2]],
     );
+    // Every token of the run, this one first, takes one draw from the global
+    // key sequence unless its noise is keyed (#4135), so starting it from the
+    // seed here gives a filtered request classic decode's draws (issue #4356).
+    seed_rng_if_needed(&sampling);
     let (first_bonus_arr, _adjusted) =
         sample_token_optimized_at(&last_logits, &sampling, &token_history, prompt_tokens.len());
     mlxcel_core::eval(&first_bonus_arr);

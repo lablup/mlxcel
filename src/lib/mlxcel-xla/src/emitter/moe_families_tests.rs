@@ -50,6 +50,7 @@ fn glm4_moe_reads_grouped_sigmoid_routing_and_a_leading_dense_layer() {
             topk_group: 1,
             routed_scaling_factor: 1.5,
             norm_topk_prob: true,
+            norm_eps: 1e-20,
         }
     );
     assert_eq!((m.n_experts, m.top_k, m.intermediate), (8, 2, 6));
@@ -90,6 +91,7 @@ fn dots1_reads_the_experts_bank_and_qk_norm() {
             topk_group: 1,
             routed_scaling_factor,
             norm_topk_prob: true,
+            norm_eps: _,
         } if routed_scaling_factor == 2.5
     ));
     assert_eq!(
@@ -193,6 +195,30 @@ fn granitemoe_splits_the_fused_gate_up_bank_through_the_spec_rule() {
     let quantized = GRANITE.replacen('{', r#"{"quantization":{"bits":4,"group_size":64},"#, 1);
     let error = Config::from_json_str(&quantized).unwrap_err();
     assert!(error.contains("input_linear"), "{error}");
+}
+
+/// GraniteMoE and GraniteMoeHybrid read one router from the same fields, and
+/// refuse the same bad counts.
+#[test]
+fn both_granite_readers_return_the_same_router() {
+    use super::moe_families::granitemoe;
+    use super::moe_families_hybrid::granite_hybrid_moe;
+    let mut v: serde_json::Value = serde_json::from_str(GRANITE).unwrap();
+    let plain = granitemoe(&v).unwrap();
+    let hybrid = granite_hybrid_moe(&v).unwrap().expect("declares experts");
+    let router = |m: &super::config::MoeConfig| {
+        (
+            (m.n_experts, m.top_k, m.intermediate),
+            (m.norm_topk_prob, m.routed_scaling_factor, m.scoring),
+            (m.weight_prefix, m.names.router),
+        )
+    };
+    assert_eq!(router(&plain), router(&hybrid));
+
+    v["num_experts_per_tok"] = serde_json::json!(plain.n_experts + 1);
+    let plain = granitemoe(&v).unwrap_err();
+    let hybrid = granite_hybrid_moe(&v).unwrap_err();
+    assert_eq!(plain.replace("granitemoe ", "granitemoehybrid "), hybrid);
 }
 
 /// Widths whose products overflow a `usize` are refused by name while the
@@ -320,13 +346,21 @@ fn write_checkpoint(dir: &std::path::Path, names: &[String]) {
     write_tensors(dir, &tensors);
 }
 
-/// Writes a zero-filled safetensors file of `(name, dtype, shape)` tensors.
+/// Writes `tensors` to `dir`'s `model.safetensors` ([`write_zero_safetensors`]).
 fn write_tensors(dir: &std::path::Path, tensors: &[(String, &str, Vec<usize>)]) {
+    write_zero_safetensors(&dir.join("model.safetensors"), tensors);
+}
+
+/// Writes a zero-filled safetensors file of `(name, dtype, shape)` tensors.
+pub(super) fn write_zero_safetensors(
+    path: &std::path::Path,
+    tensors: &[(String, &str, Vec<usize>)],
+) {
     let mut header = serde_json::Map::new();
     let mut end = 0;
     for (name, dtype, shape) in tensors {
         let start = end;
-        end += shape.iter().product::<usize>() * if *dtype == "BF16" { 2 } else { 4 };
+        end += shape.iter().product::<usize>() * if dtype.ends_with("F16") { 2 } else { 4 };
         header.insert(
             name.clone(),
             serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [start, end]}),
@@ -336,7 +370,7 @@ fn write_tensors(dir: &std::path::Path, tensors: &[(String, &str, Vec<usize>)]) 
     let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
     bytes.extend_from_slice(&header);
     bytes.resize(bytes.len() + end, 0);
-    std::fs::write(dir.join("model.safetensors"), bytes).unwrap();
+    std::fs::write(path, bytes).unwrap();
 }
 
 /// Every tensor name the GraniteMoE fixture's MoE layers ship under `stems`.
@@ -437,6 +471,39 @@ fn granitemoe_bank_layouts_it_cannot_read_are_refused() {
     assert!(error.contains("output_linear"), "{error}");
 }
 
+/// Issue #4309: the bank is found where the loader finds it, under
+/// `language_model.` or stored one tensor per expert, and an incomplete
+/// per-expert bank is refused by the missing expert's name.
+#[test]
+fn granitemoe_adopts_a_wrapped_and_a_per_expert_bank() {
+    let (n_layers, experts) = {
+        let c = parse(GRANITE);
+        (c.n_layers, c.moe.unwrap().n_experts)
+    };
+    let bank =
+        |names: &[String]| granite_from_dir(GRANITE, names).map(|c| c.moe.unwrap().names.bank);
+    let stacked = Ok(ExpertBank::Stacked("switch_mlp"));
+    let wrapped: Vec<String> = granite_bank_names(0..n_layers, &GRANITE_SWITCH)
+        .iter()
+        .map(|name| format!("language_model.{name}"))
+        .collect();
+    assert_eq!(bank(&wrapped), stacked);
+
+    let stems: Vec<String> = (0..experts)
+        .flat_map(|e| ["gate", "up", "down"].map(|p| format!("experts.{e}.{p}_proj")))
+        .collect();
+    let stems: Vec<&str> = stems.iter().map(String::as_str).collect();
+    let mut per_expert = granite_bank_names(0..n_layers, &stems);
+    assert_eq!(bank(&per_expert), stacked);
+    let missing = format!(
+        "model.layers.1.block_sparse_moe.experts.{}.up_proj.weight",
+        experts - 1
+    );
+    per_expert.retain(|name| *name != missing);
+    let error = bank(&per_expert).expect_err("an incomplete bank");
+    assert!(error.contains(&missing), "{error}");
+}
+
 /// The default 4-bit `mlx_lm.convert` export keeps `down_proj` at 8 bits. Its
 /// packed tensors are resolved through the adopted names, so a missing
 /// companion of the stacked bank is refused while the config is read.
@@ -501,8 +568,83 @@ fn ernie_correction_bias_is_adopted_from_the_checkpoint() {
     );
     let other = "model.embed_tokens.weight".to_string();
     assert_eq!(scoring(&[other]), Ok(MoeScoring::Softmax));
+    // The loader also finds the model under `language_model.` (#4309).
+    let wrapped = |li| format!("language_model.{}", bias(li));
+    assert_eq!(
+        scoring(&[wrapped(1), wrapped(2)]),
+        Ok(MoeScoring::SoftmaxCorrected)
+    );
     let err = scoring(&[bias(1)]).expect_err("partial bias refused");
     assert!(err.contains("on 1 of its 2 MoE layers"), "{err}");
+}
+
+/// A conversion that flattened `moe_statics` keeps the corrected router under
+/// its own tensor name, the alias list the MLX loader reads (issue #4245). Its
+/// `[E]` bias uploads as the `[1, E]` arg.
+#[test]
+fn ernie_flattened_correction_bias_is_adopted_by_name() {
+    use super::moe_families::adopt_ernie_correction_bias;
+    let bias = |li: usize| format!("model.layers.{li}.mlp.e_score_correction_bias");
+    let dir = tempfile::tempdir().unwrap();
+    write_checkpoint(dir.path(), &[bias(1), bias(2)]);
+    let mut c = parse(ERNIE);
+    adopt_ernie_correction_bias(&mut c, dir.path()).expect("every MoE layer has it");
+    assert_eq!(
+        c.moe.as_ref().unwrap().scoring,
+        MoeScoring::SoftmaxCorrected
+    );
+    let n = names(&c);
+    for li in [1, 2] {
+        assert!(n.contains(&bias(li)), "{} in {n:?}", bias(li));
+    }
+
+    // A bias that does not cover the experts is refused by name.
+    c.moe.as_mut().unwrap().n_experts = 5;
+    let err = adopt_ernie_correction_bias(&mut c, dir.path()).expect_err("wrong width");
+    assert!(err.contains(&bias(1)) && err.contains("[1, 5]"), "{err}");
+}
+
+/// The dense reader and the MLX configs share one lift, so a config with both a
+/// flat base and a `rope_parameters` one runs at the nested base on both
+/// backends (issue #4245). The per-family readers that parse their own block
+/// follow the same order.
+#[test]
+fn nested_rope_theta_wins_over_the_flat_one() {
+    for (name, json) in [
+        ("glm4_moe", GLM),
+        ("lfm2", include_str!("../../assets/lfm2-tiny/config.json")),
+        (
+            "falcon_h1",
+            include_str!("../../assets/falcon_h1/config.json"),
+        ),
+        (
+            "granitemoehybrid",
+            include_str!("../../assets/granitemoehybrid-tiny/config.json"),
+        ),
+        (
+            "recurrent_gemma",
+            include_str!("../../assets/recurrent_gemma/config.json"),
+        ),
+        ("olmo", include_str!("../../assets/olmo/config.json")),
+    ] {
+        let mut v: serde_json::Value = serde_json::from_str(json).unwrap();
+        v["rope_theta"] = serde_json::json!(500000.0);
+        assert_eq!(parse(&v.to_string()).rope_theta, 500000.0, "{name} flat");
+        v["rope_parameters"] = serde_json::json!({"rope_theta": 123456.0, "rope_type": "default"});
+        assert_eq!(parse(&v.to_string()).rope_theta, 123456.0, "{name} both");
+        v.as_object_mut().unwrap().remove("rope_theta");
+        assert_eq!(parse(&v.to_string()).rope_theta, 123456.0, "{name} nested");
+    }
+    // Qwen3.5 (the Qwen3-Next reader) nests its own base and rotary fraction.
+    let mut v: serde_json::Value = serde_json::from_str(QWEN35).unwrap();
+    let nested = parse(QWEN35);
+    v["text_config"]["rope_theta"] = serde_json::json!(500000.0);
+    v["text_config"]["partial_rotary_factor"] = serde_json::json!(1.0);
+    let both = parse(&v.to_string());
+    assert_eq!(
+        (both.rope_theta, both.rotary_dim),
+        (nested.rope_theta, nested.rotary_dim)
+    );
 }
 
 /// Issue #4196: a multi-row decode whose MoE routes more than six experts per

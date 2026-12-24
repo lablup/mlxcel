@@ -319,7 +319,7 @@ fn logical_shape(
             tensor.shape().len()
         ));
     }
-    unpacked_shape(checkpoint_name, tensor.shape(), quant.top_affine())
+    unpacked_shape(checkpoint_name, tensor.shape(), quant.packed_spec())
 }
 
 /// Decode one checkpoint tensor to f32 in the graph's layout. Its logical shape

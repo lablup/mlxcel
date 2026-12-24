@@ -37,7 +37,7 @@ const SWEEP_QUIET: Duration = Duration::from_millis(50);
 const SWEEP_LIMIT: Duration = Duration::from_secs(1);
 const SWEEP_FRAMES: usize = 1024;
 /// Upper bound on delivering one set of answers.
-const ANSWER_LIMIT: Duration = Duration::from_secs(5);
+pub(super) const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 
 /// When a networked role loop stops, and how long it may keep working after
 /// that: a decode node on its active streams, a prefill node on the prompt it is
@@ -191,7 +191,7 @@ impl ServingCoordinator {
         let sends = by_peer.into_iter().map(|(peer, messages)| async move {
             for message in messages {
                 if let Err(e) = send_reply(self.transport(), &peer, message).await {
-                    tracing::warn!(%peer, "serving role: shutdown answer not delivered: {e:#}");
+                    tracing::warn!(%peer, "serving role: answer not delivered: {e:#}");
                     return;
                 }
             }
@@ -200,7 +200,7 @@ impl ServingCoordinator {
             .await
             .is_err()
         {
-            tracing::warn!("serving role: some shutdown answers were not delivered in time");
+            tracing::warn!("serving role: some answers were not delivered in time");
         }
     }
 }

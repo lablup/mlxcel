@@ -476,16 +476,23 @@ fn gated_delta_replay_and_ple_window_each_matter_and_every_keep_count_matches() 
 /// rather than float32 weights because a dense float32 matmul takes a
 /// different kernel for one row than for several, while the quantized
 /// matmul takes `qmv` per row below the batch limit, as the real checkpoint
-/// does; the probe's prompt also crosses into the sparse QSA regime.
+/// does; the probe's prompt also crosses into the sparse QSA regime. Runs
+/// on every backend: off Metal the verify block's GatedDeltaNet takes the
+/// chain-parity route (#4228); `QmvWideOff` is a no-op there. The verdict
+/// is asserted where the verify row groups were measured
+/// (`verify_row_groups_measured_exact`) and printed elsewhere, where the
+/// probe is what keeps production exact.
 #[test]
 fn block_chain_probe_passes_on_the_quantized_fixture() {
-    if !mlxcel_core::metal_is_available() {
-        return;
-    }
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _qmv_wide_off = QmvWideOff::enter();
     let model = quantized_tiny_model(&fixture("model"));
     for block_size in [2, 4, 8] {
         let verdict = model.probe_block_chain_exactness(block_size);
+        if !super::linear::verify_row_groups_measured_exact() {
+            eprintln!("block {block_size}: {}", verdict.reason());
+            continue;
+        }
         assert!(
             verdict.is_equal(),
             "block {block_size}: {}",
@@ -494,19 +501,46 @@ fn block_chain_probe_passes_on_the_quantized_fixture() {
     }
 }
 
-/// Bisect a block-versus-chain difference: every traced stage of a 2-row
-/// verify block, row by row, against the two single-row steps. Prints the
-/// stages that differ; passes only when none does.
+/// Bisect a block-versus-chain difference: every traced stage of a 2-, 4-
+/// and 8-row verify block, row by row, against the single-row steps. Lists
+/// the stages that differ; passes only when none does. Runs on every
+/// backend and asserts where the probe above does.
 #[test]
 fn block_vs_chain_stages_agree_byte_for_byte_on_the_quantized_fixture() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    if !mlxcel_core::metal_is_available() {
-        return;
-    }
     let _qmv_wide_off = QmvWideOff::enter();
     let model = quantized_tiny_model(&fixture("model"));
     let prompt: Vec<i32> = (0..48).map(|i| (i * 7 + 2) % 64).collect();
-    let block = [5, 9];
+    let mut differing = Vec::new();
+    for width in [2usize, 4, 8] {
+        let block: Vec<i32> = [5, 9, 21, 33, 40, 50, 12, 7][..width].to_vec();
+        differing.extend(
+            block_vs_chain_stage_differences(&model, &prompt, &block)
+                .into_iter()
+                .map(|stage| format!("width {width}: {stage}")),
+        );
+    }
+    if !super::linear::verify_row_groups_measured_exact() {
+        eprintln!(
+            "stages that differ from the single-token chain:\n  {}",
+            differing.join("\n  ")
+        );
+        return;
+    }
+    assert!(
+        differing.is_empty(),
+        "stages that differ from the single-token chain:\n  {}",
+        differing.join("\n  ")
+    );
+}
+
+/// The traced stages of a `block`-wide verify forward after `prompt` whose
+/// rows differ in bytes from the single-token chain.
+fn block_vs_chain_stage_differences(
+    model: &Qwen4ExpModel,
+    prompt: &[i32],
+    block: &[i32],
+) -> Vec<String> {
     let bytes = |array: &MlxArray| -> Vec<u8> {
         mlxcel_core::eval(array);
         mlxcel_core::array_to_raw_bytes(array)
@@ -521,15 +555,15 @@ fn block_vs_chain_stages_agree_byte_for_byte_on_the_quantized_fixture() {
     };
 
     let mut chain: Vec<Vec<(String, UniquePtr<MlxArray>)>> = Vec::new();
-    let mut caches = prefill(&model, &prompt);
-    for token in block {
+    let mut caches = prefill(model, prompt);
+    for &token in block {
         super::trace::start();
         let _ = model.forward_speculative(&ids(&[token]), &mut caches, None);
         chain.push(super::trace::take());
     }
-    let mut caches = prefill(&model, &prompt);
+    let mut caches = prefill(model, prompt);
     super::trace::start();
-    let _ = model.forward_speculative(&ids(&block), &mut caches, None);
+    let _ = model.forward_speculative(&ids(block), &mut caches, None);
     let traced = super::trace::take();
     assert_eq!(traced.len(), chain[0].len(), "stage counts");
 
@@ -547,11 +581,186 @@ fn block_vs_chain_stages_agree_byte_for_byte_on_the_quantized_fixture() {
             }
         }
     }
+    differing
+}
+
+/// The GatedDeltaNet state a rollback replays is the state of the classic
+/// chain byte for byte: `keep = 0` restores the captured initial state, and
+/// `keep = k` equals `k` single-token decodes, on every backend (off Metal
+/// the replay takes the chain-parity route, #4228). The replayed `q`, `k`
+/// and `v` come from the verify block's projections, so `keep > 0` is
+/// asserted where the probe tests assert and printed elsewhere.
+#[test]
+fn rollback_replays_the_chain_gated_delta_state_byte_for_byte() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _qmv_wide_off = QmvWideOff::enter();
+    let model = quantized_tiny_model(&fixture("model"));
+    let prompt: Vec<i32> = (0..48).map(|i| (i * 7 + 2) % 64).collect();
+    let block = [5, 9, 21, 33];
+    let states = |caches: &[Qwen4ExpCache]| -> Vec<Vec<u8>> {
+        caches
+            .iter()
+            .filter_map(|cache| match cache {
+                Qwen4ExpCache::Linear { delta, .. } => Some(delta),
+                Qwen4ExpCache::Attention { .. } => None,
+            })
+            .map(|delta| {
+                let state = delta.state_cache.as_ref().expect("recurrent state");
+                assert_eq!(mlxcel_core::array_dtype(state), dtype::FLOAT32);
+                mlxcel_core::eval(state);
+                mlxcel_core::array_to_raw_bytes(state)
+            })
+            .collect()
+    };
+    for keep in [0, 1, 3] {
+        let mut chain = prefill(&model, &prompt);
+        for &token in &block[..keep as usize] {
+            let _ = step(&model, &mut chain, &[token]);
+        }
+        let rolled = rolled_back(&model, &prompt, &block, keep, RollbackParts::ALL);
+        let (expected, actual) = (states(&chain), states(&rolled));
+        assert!(!expected.is_empty(), "the fixture has GatedDeltaNet layers");
+        if keep > 0 && !super::linear::verify_row_groups_measured_exact() {
+            eprintln!(
+                "keep {keep}: replayed GatedDeltaNet state equals the chain: {}",
+                expected == actual
+            );
+            continue;
+        }
+        assert!(
+            expected == actual,
+            "keep {keep}: replayed GatedDeltaNet state differs from the chain"
+        );
+    }
+}
+
+/// Off Metal a verify block wider than `CHAIN_PARITY_SEQUENTIAL_MAX_T` runs
+/// the GatedDeltaNet chunked scan, which is not bit-identical to the chain
+/// (`precise_chain_parity_edges_on_ops_path` pins that), so the exactness
+/// probe declines that width by dispatch and MTP never engages unexact
+/// there (#4228). The precise Metal kernel has no such limit. The measured
+/// verdict at that width is printed for the record, not asserted: the
+/// synthetic draws need not expose a float32-ulp state difference through
+/// the bf16 logits.
+#[test]
+fn block_chain_probe_declines_past_the_chain_parity_limit_off_metal() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if mlxcel_core::gated_delta_kernel_available() {
+        return;
+    }
+    let model = quantized_tiny_model(&fixture("model"));
+    let limit = crate::models::gated_delta::CHAIN_PARITY_SEQUENTIAL_MAX_T;
+    let verdict = model.probe_block_chain_exactness(limit + 1);
     assert!(
-        differing.is_empty(),
-        "stages that differ from the single-token chain:\n  {}",
-        differing.join("\n  ")
+        matches!(
+            verdict,
+            crate::models::speculative_exactness::BlockChainExactness::NotRun(_)
+        ),
+        "block {}: expected a decline by dispatch, got: {}",
+        limit + 1,
+        verdict.reason()
     );
+    let measured = model.probe_one_draw(limit + 1, 64, 0, 48);
+    eprintln!(
+        "block {}: measured verdict {}",
+        limit + 1,
+        measured.reason()
+    );
+    let at_limit = model.probe_block_chain_exactness(limit);
+    if super::linear::verify_row_groups_measured_exact() {
+        assert!(at_limit.is_equal(), "block {limit}: {}", at_limit.reason());
+    } else {
+        eprintln!("block {limit}: {}", at_limit.reason());
+    }
+}
+
+/// A tied LM head runs a verify block, off Metal, in the calls a verify
+/// projection takes (#4228): a packed table in groups of at most seven rows
+/// and a dense table one row at a time, so every row's logits are the bytes
+/// of the single-row head decode applies. Measured at eight rows, one group
+/// past CUDA's `qmv` window. The dense rows hold on every backend; the packed
+/// ones are asserted where the row groups were measured and printed
+/// elsewhere. On Metal the head keeps its single call, which the probe
+/// covers there.
+#[test]
+fn tied_lm_head_rows_match_single_row_logits_off_metal() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if mlxcel_core::metal_is_available() {
+        return;
+    }
+    let mut tied = fixture("model");
+    tied["config"]["tie_word_embeddings"] = serde_json::Value::Bool(true);
+    let rows = 8;
+    for (label, model, portable) in [
+        ("packed", quantized_tiny_model(&tied), false),
+        ("dense", tiny_model(&tied), true),
+    ] {
+        assert!(model.lm_head.is_none(), "{label}: the head is tied");
+        let hidden_size = model.config.raw.hidden_size as i32;
+        let data: Vec<f32> = (0..rows * hidden_size)
+            .map(|i| (0.31 * i as f32 + 0.7).sin())
+            .collect();
+        let hidden = mlxcel_core::from_slice_f32(&data, &[1, rows, hidden_size]);
+        let block = model.logits_decode_equivalent(&hidden);
+        let vocab = mlxcel_core::array_shape(&block)[2];
+        let row_bytes = |logits: &MlxArray, row: i32| {
+            let row = mlxcel_core::slice(logits, &[0, row, 0], &[1, row + 1, vocab]);
+            let row = mlxcel_core::contiguous(&row, false);
+            mlxcel_core::eval(&row);
+            mlxcel_core::array_to_raw_bytes(&row)
+        };
+        let differing: Vec<i32> = (0..rows)
+            .filter(|&row| {
+                let x_row = mlxcel_core::slice(&hidden, &[0, row, 0], &[1, row + 1, hidden_size]);
+                row_bytes(&block, row) != row_bytes(&model.logits(&x_row), 0)
+            })
+            .collect();
+        if portable || super::linear::verify_row_groups_measured_exact() {
+            assert!(
+                differing.is_empty(),
+                "{label} tied head: rows {differing:?} differ from their single-row logits"
+            );
+        } else {
+            eprintln!("{label} tied head: rows {differing:?} differ from their single-row logits");
+        }
+    }
+}
+
+/// DFlash on a Qwen4-Exp target stays Metal-only (#4291) although the MTP
+/// gate it shares now runs off Metal (#4228): off Metal the DFlash target
+/// declines at any width, while the MTP probe on the same model passes where
+/// the verify row groups were measured.
+#[test]
+fn qwen4_dflash_target_declines_off_metal_while_mtp_probes() {
+    use crate::server::batch::dflash_target::DFlashTargetModel;
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if mlxcel_core::metal_is_available() {
+        return;
+    }
+    let vlm = crate::vision::Qwen4ExpVLModel {
+        text_model: quantized_tiny_model(&fixture("model")),
+        vision_encoder: None,
+        text_only_path: None,
+        processor: crate::vision::processors::qwen2_vl::Qwen2VLProcessor::new_with_norm(
+            16, 2, 2, [0.5; 3], [0.5; 3],
+        ),
+        image_token_id: 0,
+        video_token_id: 0,
+        vision_start_token_id: 0,
+        spatial_merge_size: 2,
+    };
+    for block_size in [2, 4] {
+        assert!(
+            !DFlashTargetModel::exactness_allows(&vlm, block_size),
+            "block {block_size}: Qwen4-Exp DFlash must decline off Metal"
+        );
+    }
+    if super::linear::verify_row_groups_measured_exact() {
+        assert!(
+            vlm.text_model.mtp_exactness_allows(4),
+            "the MTP gate at width 4 passes on this backend"
+        );
+    }
 }
 
 /// The engine path: a speculative forward inside the lookahead scope is
@@ -677,6 +886,125 @@ fn mtp_prefill_follows_the_classic_chunk_plan() {
     model.release_sequence_state_by_id(seq);
 }
 
+/// An MTP prefill is also cut at the classic scheduler's snapshot boundaries
+/// (#4228): after an adopted prefix, a suffix split at a boundary runs as the
+/// pieces classic serving runs, and the last logits match those classic
+/// forwards byte for byte. Off Metal each piece is its own GatedDeltaNet
+/// chunked scan, so on GB10 a server MTP prefill that ignored the boundary
+/// changed a temperature-0 reply; the one-piece difference on this fixture is
+/// printed, not asserted.
+#[test]
+fn mtp_prefill_splits_at_the_classic_snapshot_boundaries() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let model = tiny_model(&fixture("model"));
+    let prompt = prompt_tokens(39);
+    let (adopted, boundary) = (10usize, 23usize);
+    let bytes = |array: &MlxArray| {
+        mlxcel_core::eval(array);
+        mlxcel_core::array_to_raw_bytes(array)
+    };
+    let split_prefill = |seq: u64, splits: &[usize]| {
+        let seq = SequenceId::from_raw(seq);
+        let mut state = model.make_layer_state().expect("layer state");
+        let _ = model.forward_prefill_with_streams_for_sequence(
+            &ids(&prompt[..adopted]),
+            Some(seq),
+            Some(&mut state),
+            0,
+        );
+        super::trace::start();
+        let (logits, streams) = model.forward_prefill_split_with_streams_for_sequence(
+            &ids(&prompt[adopted..]),
+            Some(seq),
+            Some(&mut state),
+            adopted,
+            splits,
+            0,
+            None,
+        );
+        let pieces = super::trace::take()
+            .iter()
+            .filter(|(label, _)| label == "prefill piece")
+            .count();
+        assert_eq!(
+            mlxcel_core::array_shape(&streams)[1],
+            (prompt.len() - adopted) as i32
+        );
+        model.release_sequence_state_by_id(seq);
+        (bytes(&logits), pieces)
+    };
+
+    // A boundary inside the adopted prefix does not cut the suffix.
+    let (whole, pieces) = split_prefill(41, &[5]);
+    assert_eq!(pieces, 1, "a boundary before the adopted prefix");
+    let (split, pieces) = split_prefill(42, &[boundary]);
+    assert_eq!(pieces, 2, "a boundary inside the suffix");
+
+    let mut caches = model.make_internal_caches();
+    let mut hidden = None;
+    for range in [0..adopted, adopted..boundary, boundary..prompt.len()] {
+        hidden = Some(model.forward_hidden(&ids(&prompt[range]), None, &mut caches, None));
+    }
+    let hidden = hidden.expect("a prompt");
+    let shape = mlxcel_core::array_shape(&hidden);
+    let last = shape[1] - 1;
+    let classic_last = model.logits(&mlxcel_core::slice(
+        &hidden,
+        &[0, last, 0],
+        &[1, last + 1, shape[2]],
+    ));
+    assert_eq!(
+        split,
+        bytes(&classic_last),
+        "split prefill vs classic pieces"
+    );
+    eprintln!(
+        "one-piece suffix prefill leaves the split prefill's logits: {}",
+        whole == split
+    );
+
+    // Two boundaries give three pieces, whose residual streams are joined by
+    // one concat: each must be the stream its own call returns, in order.
+    let second = 31usize;
+    let prefill_streams = |seq: u64, ranges: &[std::ops::Range<usize>], splits: &[usize]| {
+        let seq = SequenceId::from_raw(seq);
+        let mut state = model.make_layer_state().expect("layer state");
+        let _ = model.forward_prefill_with_streams_for_sequence(
+            &ids(&prompt[..adopted]),
+            Some(seq),
+            Some(&mut state),
+            0,
+        );
+        let mut joined = Vec::new();
+        for range in ranges {
+            let (_, streams) = model.forward_prefill_split_with_streams_for_sequence(
+                &ids(&prompt[range.clone()]),
+                Some(seq),
+                Some(&mut state),
+                range.start,
+                splits,
+                0,
+                None,
+            );
+            // Batch 1, so joining along the positions is joining the bytes.
+            joined.extend(bytes(&streams));
+        }
+        model.release_sequence_state_by_id(seq);
+        joined
+    };
+    let len = prompt.len();
+    let in_one_call = prefill_streams(
+        43,
+        std::slice::from_ref(&(adopted..len)),
+        &[boundary, second],
+    );
+    let per_piece = prefill_streams(44, &[adopted..boundary, boundary..second, second..len], &[]);
+    assert!(
+        in_one_call == per_piece,
+        "the joined streams differ from the pieces' own streams"
+    );
+}
+
 /// The adapter prefills in the chunk the server configures, not the process
 /// default: the classic decode it must match byte for byte follows the
 /// server's `prefill_chunk_size`, and `0` is a single call.
@@ -702,6 +1030,36 @@ fn mtp_adapter_prefill_runs_in_the_configured_chunk_size() {
             .count();
         assert_eq!(pieces, expected_pieces, "chunk {chunk}");
         assert_eq!(output.kv_offset, prompt.len(), "chunk {chunk}");
+        model.release_sequence_state_by_id(seq);
+    }
+}
+
+/// The adapter hands the scheduler's snapshot boundaries to the prefill
+/// (#4228): with one boundary inside a single-chunk prompt it runs two
+/// pieces, as classic serving does.
+#[test]
+fn mtp_adapter_prefill_cuts_at_the_scheduler_boundary() {
+    let model = tiny_model(&fixture("model"));
+    let prompt = prompt_tokens(39);
+    for (seq, boundary, expected_pieces) in [(24, None, 1), (25, Some(23), 2)] {
+        let seq = SequenceId::from_raw(seq);
+        let mut state = model.make_layer_state().expect("layer state");
+        let adapter = Qwen4ExpMtpTargetAdapter::for_sequence(&model, seq, Some(&mut state))
+            .with_prefill_chunk_size(0)
+            .with_prefill_boundary(boundary);
+        super::trace::start();
+        let (_, output, _) = adapter.prefill_and_seed(
+            &prompt,
+            &SamplingConfig::greedy(),
+            &[],
+            &LogprobsConfig::default(),
+        );
+        let pieces = super::trace::take()
+            .iter()
+            .filter(|(label, _)| label == "prefill piece")
+            .count();
+        assert_eq!(pieces, expected_pieces, "boundary {boundary:?}");
+        assert_eq!(output.kv_offset, prompt.len(), "boundary {boundary:?}");
         model.release_sequence_state_by_id(seq);
     }
 }
