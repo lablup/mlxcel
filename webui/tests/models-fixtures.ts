@@ -1,7 +1,7 @@
 // Copyright 2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { ModuleKind, ScriptTarget, transpileModule } from 'typescript';
+import { transformWithOxc } from 'vite';
 import type { BootstrapResponse, CatalogEntry, CatalogListResponse, RuntimeSnapshot } from '../src/api/types';
 
 function read(relative: string): string {
@@ -49,8 +49,9 @@ export function runtime(entry: CatalogEntry, sequence: number): RuntimeSnapshot 
 // Playwright's Node loader cannot load Vite's ?raw import. Execute the actual
 // project validator with only that static import supplied from the canonical file.
 // This does not copy its implementation or evaluate any server/user response as code.
-let validator: Promise<typeof import('../src/api/jsonSchema')> | null = null;
-export function loadValidator(): Promise<typeof import('../src/api/jsonSchema')> {
+type Validator = typeof import('../src/api/jsonSchema');
+let validator: Promise<Validator> | null = null;
+export function loadValidator(): Promise<Validator> {
   if (validator === null) {
     const source = read('../src/api/jsonSchema.ts');
     const rawImport = "import contractText from '../../../docs/webui/api.yaml?raw';";
@@ -60,12 +61,9 @@ export function loadValidator(): Promise<typeof import('../src/api/jsonSchema')>
       rawImport,
       `const contractText = ${JSON.stringify(read('../../docs/webui/api.yaml'))};`,
     );
-    const compiled = transpileModule(supplied, {
-      compilerOptions: { module: ModuleKind.ES2022, target: ScriptTarget.ES2022 },
-    }).outputText;
-    validator = import(`data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}`) as Promise<
-      typeof import('../src/api/jsonSchema')
-    >;
+    validator = transformWithOxc(supplied, 'jsonSchema.ts', { target: 'es2022', sourcemap: false }).then(
+      ({ code }) => import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`) as Promise<Validator>,
+    );
   }
   return validator;
 }

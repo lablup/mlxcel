@@ -48,6 +48,7 @@
 //! refusing defaults, so a B > 1 window declines to classic decode.
 
 use std::cell::RefCell;
+use std::sync::atomic::AtomicBool;
 
 use mlxcel_core::cache::LayerState;
 use mlxcel_core::generate::SamplingConfig;
@@ -149,7 +150,8 @@ impl<'a> MtpTarget for MellumMtpTargetAdapter<'a> {
         sampler: &SamplingConfig,
         token_history: &[i32],
         logprobs_config: &LogprobsConfig,
-    ) -> (i32, MtpVerifyOutput, Option<TokenLogprobData>) {
+        cancel: &AtomicBool,
+    ) -> Option<(i32, MtpVerifyOutput, Option<TokenLogprobData>)> {
         let offset = self.prefill_start_offset.min(prompt_tokens.len());
         let ranges = mtp_prefill_ranges(
             offset,
@@ -162,8 +164,12 @@ impl<'a> MtpTarget for MellumMtpTargetAdapter<'a> {
             self.prefill_capture.as_ref(),
             |segment| {
                 let mut state = self.state.borrow_mut();
-                self.model
-                    .mtp_prefill_for_sequence(prompt_tokens, segment, state.as_deref_mut())
+                self.model.mtp_prefill_for_sequence(
+                    prompt_tokens,
+                    segment,
+                    state.as_deref_mut(),
+                    cancel,
+                )
             },
             |end| {
                 if let (Some(capture), Some(state)) = (
@@ -173,7 +179,7 @@ impl<'a> MtpTarget for MellumMtpTargetAdapter<'a> {
                     capture.take(end, state);
                 }
             },
-        );
+        )?;
         let (token_arr, adjusted_logits) = mlxcel_core::sampling::sample_token_optimized_at(
             &logits,
             sampler,
@@ -195,7 +201,7 @@ impl<'a> MtpTarget for MellumMtpTargetAdapter<'a> {
             bonus_position: kv_offset.saturating_sub(1),
             verify_hidden_full,
         };
-        (first_bonus, seed, first_bonus_lp)
+        Some((first_bonus, seed, first_bonus_lp))
     }
 
     fn embed_token(&self, token_id: i32) -> UniquePtr<MlxArray> {

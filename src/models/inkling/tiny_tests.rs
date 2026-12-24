@@ -246,7 +246,15 @@ fn mtp_verify_argmax_matches_the_incremental_target_chain() {
     let adapter = crate::models::inkling_mtp_target::InklingMtpTargetAdapter::new(&model, None);
     let sampler = mlxcel_core::generate::SamplingConfig::greedy();
     let logprobs = LogprobsConfig::default();
-    let _ = adapter.prefill_and_seed(&prompt, &sampler, &prompt, &logprobs);
+    let _ = adapter
+        .prefill_and_seed(
+            &prompt,
+            &sampler,
+            &prompt,
+            &logprobs,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .expect("the prefill is not cancelled");
     let verify = adapter.verify_forward(&verify_input, &sampler, &logprobs, 0);
 
     let classic = tiny_model();
@@ -280,7 +288,15 @@ fn mtp_partial_accept_restores_then_replays_kv_and_conv_state_exactly() {
     let adapter = crate::models::inkling_mtp_target::InklingMtpTargetAdapter::new(&model, None);
     let sampler = mlxcel_core::generate::SamplingConfig::greedy();
     let logprobs = LogprobsConfig::default();
-    let _ = adapter.prefill_and_seed(&prompt, &sampler, &prompt, &logprobs);
+    let _ = adapter
+        .prefill_and_seed(
+            &prompt,
+            &sampler,
+            &prompt,
+            &logprobs,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .expect("the prefill is not cancelled");
     let verify = adapter.verify_forward(&verify_input, &sampler, &logprobs, 0);
     let finalized = adapter.verify_finalize(accepted, verify_input.len(), verify.captured);
     assert_eq!(finalized.kv_offset, prompt.len() + accepted + 1);
@@ -333,7 +349,15 @@ fn mtp_partial_accept_keeps_the_single_token_chain_state_on_metal() {
             let model = tiny_model_with_real_heads();
             let adapter =
                 crate::models::inkling_mtp_target::InklingMtpTargetAdapter::new(&model, None);
-            let _ = adapter.prefill_and_seed(&prompt, &sampler, &prompt, &logprobs);
+            let _ = adapter
+                .prefill_and_seed(
+                    &prompt,
+                    &sampler,
+                    &prompt,
+                    &logprobs,
+                    &std::sync::atomic::AtomicBool::new(false),
+                )
+                .expect("the prefill is not cancelled");
             let verify = adapter.verify_forward(&verify_input, &sampler, &logprobs, 0);
             let finalized = adapter.verify_finalize(accepted, width, verify.captured);
             assert_eq!(finalized.kv_offset, prompt.len() + accepted + 1);

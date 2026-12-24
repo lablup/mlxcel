@@ -69,12 +69,13 @@ impl MtpTarget for ChainTarget {
         _sampler: &SamplingConfig,
         _token_history: &[i32],
         _logprobs_config: &LogprobsConfig,
-    ) -> (
+        _cancel: &AtomicBool,
+    ) -> Option<(
         i32,
         MtpVerifyOutput,
         Option<crate::sampling::TokenLogprobData>,
-    ) {
-        (100, Self::output(), None)
+    )> {
+        Some((100, Self::output(), None))
     }
 
     fn embed_token(&self, _token_id: i32) -> UniquePtr<MlxArray> {
@@ -227,14 +228,16 @@ fn run_fallback_with(
     };
     let drafter = Box::new(MissingDrafter { log: log.clone() });
     let mut generator = MtpGenerator::new(target, drafter, 4);
-    let (tokens, _, _) = generator.generate(
-        &[1, 2, 3],
-        max_tokens,
-        sampling,
-        &[],
-        &AtomicBool::new(false),
-        &LogprobsConfig::default(),
-    );
+    let (tokens, _, _) = generator
+        .generate(
+            &[1, 2, 3],
+            max_tokens,
+            sampling,
+            &[],
+            &AtomicBool::new(false),
+            &LogprobsConfig::default(),
+        )
+        .expect("the run is not cancelled");
     // Every emitted token but the last is the input of exactly one kept row:
     // no classic step is left queued at the end of the budget.
     let (target, drafter) = generator.into_parts();
