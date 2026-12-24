@@ -951,7 +951,15 @@ impl DFlashGenerator {
                         .configured_block_size()
                         .unwrap_or(block_size_cfg)
                 };
-                super::width_policy::ExpectedThroughputWidth::over_widths(&widths, start)
+                let policy =
+                    super::width_policy::ExpectedThroughputWidth::over_widths(&widths, start);
+                // Repeating a paying round was measured on CUDA only (Qwen4
+                // on GB10, issue #4400); Metal keeps the averages alone.
+                if ffi::metal_is_available() {
+                    policy
+                } else {
+                    policy.repeating_paying_rounds()
+                }
             })
         } else {
             None

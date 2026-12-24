@@ -62,7 +62,9 @@
 //! caches (`super::round_loop_rows`) runs that same policy on the counts and
 //! round times of the whole window.
 //!
-//! That policy also repeats a drafted round that paid (issue #4400). A
+//! That policy can also repeat a drafted round that paid
+//! ([`ExpectedThroughputWidth::repeating_paying_rounds`], issue #4400, which
+//! the B = 1 round loop asks for off Metal, where it was measured). A
 //! drafter's accepts come in runs: on Qwen4-35B-A3B at width 3, 13 of 24
 //! drafted rounds of one answer accepted every draft and 8 accepted none, so
 //! the last round says more about the next one than a decayed average does.
@@ -150,7 +152,8 @@ pub(crate) struct ExpectedThroughputWidth {
     /// The width measured first: the ceiling, or the drafter's own depth
     /// under [`Self::over_widths`].
     start: usize,
-    /// Draft again after a drafted round that paid ([`Self::over_widths`]).
+    /// Draft again after a drafted round that paid
+    /// ([`Self::repeating_paying_rounds`]).
     repeat_paid: bool,
     /// The last round was drafted and its own tokens beat classic decode over
     /// the running cost of its width.
@@ -188,9 +191,6 @@ impl ExpectedThroughputWidth {
     /// classic run is only long enough to time a step. And re-tries back off
     /// ([`Self::with_probe_backoff`]), because a drafted round here costs
     /// more than a step.
-    ///
-    /// A drafted round that paid is followed by another one (issue #4400, see
-    /// the module documentation).
     pub(crate) fn over_widths(widths: &[usize], start: usize) -> Self {
         let mut drafted: Vec<usize> = widths.iter().copied().filter(|&w| w > 1).collect();
         drafted.sort_unstable();
@@ -206,9 +206,17 @@ impl ExpectedThroughputWidth {
         Self {
             drafted: Some(drafted),
             start,
-            repeat_paid: true,
             ..Self::new(ceiling).with_probe_backoff(OVER_WIDTHS_PROBE_CAP)
         }
+    }
+
+    /// Follow a drafted round that paid with another one (issue #4400, see
+    /// the module documentation), and count a re-try as won only when the
+    /// averages ask for the round after it.
+    #[must_use]
+    pub(crate) fn repeating_paying_rounds(mut self) -> Self {
+        self.repeat_paid = true;
+        self
     }
 
     /// Start from the acceptance another policy measured: a row window whose
@@ -447,7 +455,7 @@ impl ExpectedThroughputWidth {
             return;
         }
         self.rounds_at[width - 1] += 1;
-        if self.probing && self.average_drafts() {
+        if self.probing && (!self.repeat_paid || self.average_drafts()) {
             // A second drafted round the average asked for: the re-try won.
             // One that only repeats a paying round leaves the question open
             // until the run ends.

@@ -375,7 +375,7 @@ fn qwen4_gb10_cost(width: usize) -> f64 {
 /// is due the next one: measured at width 3 and one row, then rounds without
 /// an accept and the classic runs between them.
 fn over_widths_due_a_retry(widths: &[usize]) -> ExpectedThroughputWidth {
-    let mut policy = ExpectedThroughputWidth::over_widths(widths, 3);
+    let mut policy = ExpectedThroughputWidth::over_widths(widths, 3).repeating_paying_rounds();
     for _ in 0..200 {
         let width = policy.decide(1000);
         if width == 1 {
@@ -455,9 +455,20 @@ fn over_widths_returns_to_classic_after_a_round_that_did_not_pay() {
 }
 
 #[test]
-fn the_policy_over_every_width_does_not_repeat_a_paying_round() {
-    // Inkling 2 and the MTP loop keep the average alone (not measured for
-    // issue #4400).
+fn a_policy_that_was_not_asked_to_does_not_repeat_a_paying_round() {
+    // The probed-list policy as Metal runs it (Muse Glimmer): same history,
+    // one re-try that lands every draft, and the average sends the next
+    // round back to classic steps, as before issue #4400.
+    let asked = over_widths_due_a_retry(&[3]);
+    let mut plain = ExpectedThroughputWidth::over_widths(&[3], 3).with_acceptance_of(&asked);
+    plain.cost.clone_from(&asked.cost);
+    plain.record_classic_steps(PROBE_AFTER_CLASSIC, Some(qwen4_gb10_cost(1)));
+    assert_eq!(plain.decide(1000), 3, "the re-try is due");
+    plain.record_round(3, 2, qwen4_gb10_cost(3));
+    assert_eq!(plain.decide(1000), 1, "{}", plain.summary());
+
+    // Inkling 2 and the MTP loop, over every width, keep the average alone
+    // too (not measured for issue #4400).
     let mut policy = ExpectedThroughputWidth::new(3);
     for _ in 0..2 {
         policy.record_round(3, 0, qwen4_gb10_cost(3));
@@ -477,7 +488,7 @@ fn over_widths_steps_down_to_a_narrower_probed_width() {
     // whose first draft lands and whose second does not runs width 2, which
     // pays (1.9 tokens per 40 ms against one per 27.5 ms) where width 3
     // does not add a token for its extra 12 ms.
-    let mut policy = ExpectedThroughputWidth::over_widths(&[2, 3], 3);
+    let mut policy = ExpectedThroughputWidth::over_widths(&[2, 3], 3).repeating_paying_rounds();
     let widths = drive_over_widths(&mut policy, 80, qwen4_gb10_cost, |j| j == 1);
     assert_eq!(widths[..3], [3, 3, 1], "warm-up, cost sample, classic run");
     // Width 3 is tried again now and then, as the evidence about its second
