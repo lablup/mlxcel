@@ -1,11 +1,8 @@
 # Technical Report: PR #3681 - Nemotron 3.5 Super VL (nemotron_h_omni)
 
 **Date**: 2026-12-02
-
 **Status**: Open, pre-merge. Nemotron 3.5 Super VL and Nemotron 3 Nano Omni were both run on real 4-bit checkpoints and the changed versus reverted numerics were traced. The NVFP4 pack, a `mlx_vlm.generate` cross-check, and the `OpenXLA feature compile` job are not verified (see section 8).
-
 **Languages**: Rust (plus model-support documentation)
-
 **Risk Level**: Medium. The change is additive for Super VL, but the float32 resize and float32 position-embedding resample also move Nano Omni numerics, and the parity claim is measured against the previous Rust arm rather than against `mlx_vlm`.
 
 ---
@@ -275,7 +272,7 @@ The processor now converts RGB8 to float32 `[0, 255]`, builds separable antialia
 ### 5.2 Optional layers driven by config plus tensor presence
 
 **Concept:**
-A checkpoint can describe an optional module in its config and still be inconsistent. The robust pattern is to decide expectation from the config, then require the tensors when expected and fail with the tensor name when they are absent.
+A checkpoint can describe an optional module in its config and still be inconsistent. Deciding expectation from the config, requiring the tensors when expected, and failing with the tensor name when they are absent catches config/weight mismatches at load.
 
 **Application in this PR:**
 `vision_final_layernorm_enabled` returns the config's answer. The loader then calls `load_vision_final_layernorm`, whose error names `vision_final_layernorm.weight`. A missing tensor cannot silently produce a model that skips the layer.

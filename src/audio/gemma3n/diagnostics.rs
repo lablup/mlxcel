@@ -95,6 +95,7 @@ fn read_config(model_dir: &Path) -> Result<(TextConfig, Gemma3nAudioConfig), Str
     let path = model_dir.join("config.json");
     let text = std::fs::read_to_string(&path)
         .map_err(|error| format!("read {}: {error}", path.display()))?;
+    let text = crate::models::sanitize_config_json(&text);
     let root: ModelArgs = serde_json::from_str(&text)
         .map_err(|error| format!("parse Gemma3n config {}: {error}", path.display()))?;
     let value: serde_json::Value = serde_json::from_str(&text)

@@ -236,6 +236,11 @@ mod ffi {
         /// Used by: the #632 lookahead decode pipeline.
         fn array_evaluated_bytes(arr: &MlxArray) -> Result<Vec<u8>>;
 
+        /// [`array_evaluated_bytes`] as one `memcpy` into `out`, for large
+        /// arrays. `out` must hold exactly `array_nbytes(arr)` bytes.
+        /// Used by: KV cache serialization for disaggregated inference
+        fn array_copy_bytes(arr: &MlxArray, out: &mut [u8]) -> Result<()>;
+
         /// Test-only. Build an evaluated uint32 array whose real, signalled
         /// event carries a synthetic backend error. Each call owns an
         /// independent error so tests can exercise consuming read boundaries.
@@ -283,6 +288,9 @@ mod ffi {
 
         /// Evaluate multiple arrays at once
         unsafe fn eval_all(arrays: &[*const MlxArray]);
+
+        /// Fallible counterpart of [`eval_all`]; use [`crate::try_eval_all`].
+        unsafe fn try_eval_all(arrays: &[*const MlxArray]) -> Result<()>;
 
         // Element-wise binary operations.
         /// Element-wise addition
@@ -1047,6 +1055,22 @@ mod ffi {
             x: &MlxArray,
             w: &MlxArray,
             output_dtype: i32,
+        ) -> Result<UniquePtr<MlxArray>>;
+
+        /// Whether the row-invariant affine quantized product can run (Metal,
+        /// GPU generation 15 and later). Used by: `row_invariant::quantized_available`.
+        fn row_invariant_qmv_available() -> bool;
+
+        /// Row-invariant affine quantized `x [.., K] @ w^T` (#4185): see
+        /// `row_invariant::quantized`. `-> Result` as above.
+        /// Used by: `row_invariant::quantized`.
+        fn row_invariant_qmv(
+            x: &MlxArray,
+            w: &MlxArray,
+            scales: &MlxArray,
+            biases: &MlxArray,
+            group_size: i32,
+            bits: i32,
         ) -> Result<UniquePtr<MlxArray>>;
 
         /// Whether the multi-row CUDA gemv can run (CUDA default device, MLX's
@@ -3458,6 +3482,11 @@ mod ffi {
         /// Prefer [`crate::rocm_hipblaslt_handles::handle_stats`].
         fn rocm_hipblaslt_handle_stats() -> Vec<u64>;
 
+        /// Raw counters of the ROCm command encoders (issue #4256): created,
+        /// destroyed, reused, idle. Four zeros off ROCm. Prefer
+        /// [`crate::rocm_encoders::encoder_stats`].
+        fn rocm_encoder_stats() -> Vec<u64>;
+
         /// Test-only (issue #4117): `mlx::core::clear_streams()`. On ROCm it
         /// destroys every command encoder, releasing each stream's hipBLASLt
         /// handle seat; later ops get new encoders. Prefer
@@ -4542,7 +4571,7 @@ pub use ffi::*;
 
 mod deferred_eval;
 // Shadows the glob-exported FFI `try_eval`: see `deferred_eval`.
-pub use deferred_eval::{EvalError, take_deferred_eval_error, try_eval};
+pub use deferred_eval::{EvalError, take_deferred_eval_error, try_eval, try_eval_all};
 
 /// The sorted flags of one `GatherMM` or `GatherQMM` node, as the primitive
 /// carries them (issue #2241).
@@ -5020,6 +5049,17 @@ pub fn causal_attention(
     if q_len == 1 && !needs_window_mask && use_single_query_maskless_path() {
         return layers::attention(q, k, v, scale, None, softcap, window_size);
     }
+    // A verify block that must reproduce the decode steps (#4324) takes the
+    // path above once per row.
+    if q_len > 1
+        && !needs_window_mask
+        && use_single_query_maskless_path()
+        && let Some(out) = row_invariant::attention_rows(q, k, v, |q, k, v| {
+            layers::attention(q, k, v, scale, None, softcap, window_size)
+        })
+    {
+        return out;
+    }
 
     if softcap > 0.0 || window_size > 0 {
         // A multi-token prefill that exceeds the window must NOT slice K/V to
@@ -5454,6 +5494,10 @@ pub mod rocm_qmm_cache;
 // each (issue #4117).
 pub mod rocm_hipblaslt_handles;
 
+// Counters of the ROCm command encoders, which an exiting thread leaves for
+// the next stream (issue #4256).
+pub mod rocm_encoders;
+
 // Counters of the Windows ROCm host shadows (#2643): the pinned bytes they
 // hold, read into `memory::snapshot`, and the copy counts
 // `tests/rocm_host_shadow.rs` checks, with that test's two host accessors.
@@ -5517,11 +5561,18 @@ pub mod rope_scaling_math;
 
 // Gemma 4 `per_layer_config` (transformers 5.15+), resolved once for the
 // target config in the model crate and the MTP drafter config here (#3215).
-pub mod gemma4_per_layer;
+// The rule and the per-layer attention facts live in the spec crate, which
+// the OpenXLA emitter reads too (#4199).
+pub use mlxcel_model_spec::{gemma4_layout, gemma4_per_layer};
 
 // Falcon-H1 checkpoint layout (raw Hugging Face vs mlx-lm conversion), read
 // from the conv1d shapes by the MLX loader and the OpenXLA emitter (#3806).
 pub use mlxcel_model_spec::falcon_h1_layout;
+
+// Tolerant HF `config.json` reader: rewrites Python's bare `Infinity` / `NaN`
+// so strict JSON accepts the document (#4207). Re-exported so crates that
+// depend on `mlxcel-core` (e.g. `mlxcel-surgery`) share the one sanitizer.
+pub use mlxcel_model_spec::config::{sanitize_config_json, sanitize_config_json_bytes};
 
 // How many positions the sequence currently being prefilled will span, so a
 // model whose RoPE table is chosen from the whole prompt length can still make
@@ -5627,6 +5678,12 @@ mod compiled_dtype_cast_tests;
 #[cfg(test)]
 #[path = "conv_no_plan_tests.rs"]
 mod conv_no_plan_tests;
+
+// A quantized plane with one group per row takes a CUDA kernel instead of
+// throwing "No implementation" at eval (issue #4173).
+#[cfg(test)]
+#[path = "one_group_plane_tests.rs"]
+mod one_group_plane_tests;
 
 // Reductions whose output dtype differs from the input's (a mask sum, `any`
 // and `all` over a non-bool input) return the same values as on the CPU.

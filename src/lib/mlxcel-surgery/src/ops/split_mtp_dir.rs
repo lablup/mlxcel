@@ -67,7 +67,8 @@ pub fn split_mtp_dir(
 ) -> Result<SplitMtpReport, SurgeryError> {
     refuse_output_is_source(model_dir, output_dir)?;
     let config_path = model_dir.join("config.json");
-    let config: Value = serde_json::from_str(&std::fs::read_to_string(&config_path)?)
+    let config_text = std::fs::read_to_string(&config_path)?;
+    let config: Value = serde_json::from_str(&mlxcel_core::sanitize_config_json(&config_text))
         .map_err(|error| anyhow!("split-mtp: parsing {}: {error}", config_path.display()))?;
     let source_layer = nextn_layer_index(&config)?;
 

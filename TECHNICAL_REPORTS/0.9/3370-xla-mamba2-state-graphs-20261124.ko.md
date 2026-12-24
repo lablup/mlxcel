@@ -1,7 +1,9 @@
-# PR #3370: OpenXLA Mamba2 config, mixer schedule, 상태를 잇는 그래프
+# 기술 보고서: PR #3370 - OpenXLA Mamba2 config, mixer schedule, 상태를 잇는 그래프
 
-**날짜**: 2026-11-24
+**작성일**: 2026-11-24
 **상태**: PR 열림(#3338을 닫음, epic #564 Phase 1 단위 U2). ROCm gfx1151에서 IREE `local-task`와 `hip`으로 검증했다. `generate`에서는 아직 닿지 않는다. shim 상태 버퍼와 런타임은 #3339, 슬롯별 상태를 갖춘 ragged decode는 #3340이다.
+**언어**: Rust, Python, Shell
+**위험도**: 낮음
 
 ## 요약
 

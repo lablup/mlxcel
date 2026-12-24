@@ -180,6 +180,19 @@ pub const HUNYUAN_V1_DENSE: DenseFamilyFacts = DenseFamilyFacts {
     ..LLAMA
 };
 
+/// Llama 4 text decoder (#4201): interleaved RoPE (Hugging Face rotates
+/// complex pairs), a per-head query/key norm after the rotation (weightless,
+/// on RoPE layers only; see [`crate::llama4`]), untied.
+pub const LLAMA4: DenseFamilyFacts = DenseFamilyFacts {
+    qk_norm: Some(QkNormFacts {
+        per_head: true,
+        after_rope: true,
+    }),
+    rope_layout: RopeLayout::Interleaved,
+    tie_default: false,
+    ..LLAMA
+};
+
 /// OLMo (the original `hf_olmo` layout): LayerNorm without parameters.
 pub const OLMO: DenseFamilyFacts = DenseFamilyFacts {
     norm: NormKind::NonParametricLayerNorm,
@@ -196,6 +209,33 @@ pub const GLM4: DenseFamilyFacts = DenseFamilyFacts {
     ..LLAMA
 };
 
+/// GLM-4.5 (`glm4_moe`) rotates the half-split pairs of the first
+/// `partial_rotary_factor` of each head, unlike [`GLM4`], which interleaves.
+///
+/// The GLM-4.5 repositories ship no modeling code, so transformers'
+/// `Glm4MoeAttention` is the reference: its `rotate_half` splits at `d / 2`,
+/// where `Glm4Attention`'s takes `x[..., 0::2]` and `x[..., 1::2]`. mlx-lm
+/// `glm4_moe.py` (`traditional=False`), vLLM and SGLang agree with it.
+pub const GLM4_MOE_ROPE_LAYOUT: RopeLayout = RopeLayout::HalfSplit;
+
+/// Gemma 4 text decoder: sandwich blocks (a norm on each sublayer's input and
+/// output), plain-weight RMSNorm and a per-head query/key RMSNorm before
+/// RoPE. Its per-layer attention shapes are [`crate::gemma4_layout`].
+pub const GEMMA4: DenseFamilyFacts = DenseFamilyFacts {
+    block: BlockLayout::Sandwich,
+    qk_norm: Some(QkNormFacts {
+        per_head: true,
+        after_rope: false,
+    }),
+    ..LLAMA
+};
+
+/// Gemma 4 scales the input embeddings by `sqrt(hidden_size)`.
+pub const GEMMA4_EMBED_SCALE: bool = true;
+/// Gemma 4 attention scores take no `head_dim^-0.5` factor: the query and
+/// key are RMS-normalized per head instead.
+pub const GEMMA4_ATTENTION_SCALE: f64 = 1.0;
+
 /// The facts of a `config.json` `model_type`, for the families in the table.
 #[must_use]
 pub fn dense_family_facts(model_type: &str) -> Option<&'static DenseFamilyFacts> {
@@ -210,6 +250,7 @@ pub fn dense_family_facts(model_type: &str) -> Option<&'static DenseFamilyFacts>
         "hunyuan_v1_dense" => &HUNYUAN_V1_DENSE,
         "olmo" => &OLMO,
         "glm4" => &GLM4,
+        "gemma4_text" | "gemma4_unified_text" => &GEMMA4,
         _ => return None,
     })
 }

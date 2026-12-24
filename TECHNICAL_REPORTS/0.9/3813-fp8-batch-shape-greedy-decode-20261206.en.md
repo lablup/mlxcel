@@ -1,6 +1,9 @@
-# FP8 greedy decode independent of batch shape
+# Technical Report: PR #3813 - FP8 greedy decode independent of batch shape
 
-[PR #3813](https://github.com/lablup/mlxcel/pull/3813) · December 6, 2026 · Issue #3724
+**Date**: 2026-12-06
+**Status**: Completed
+**Languages**: Rust, C++, Python
+**Risk Level**: Low
 
 ## Summary
 

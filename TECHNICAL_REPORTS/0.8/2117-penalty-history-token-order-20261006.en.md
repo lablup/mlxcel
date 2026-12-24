@@ -1,11 +1,8 @@
 # Technical Report: PR #2117 - Sample each penalized step against the token just read
 
 **Date**: 2026-10-06
-
 **Status**: Implemented and verified on GB10; pending merge.
-
 **Languages**: Rust (decode loops, shared test fixtures, tests)
-
 **Risk Level**: Low. Output changes only under a history-reading sampler, and there it moves to the documented semantics; the no-penalty path keeps its order, output and throughput.
 
 ## Executive Summary

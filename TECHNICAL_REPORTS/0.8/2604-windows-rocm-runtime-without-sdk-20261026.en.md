@@ -1,4 +1,4 @@
-# PR #2604: Run Windows ROCm builds without the SDK on PATH or ROCM_PATH
+# Technical Report: PR #2604 - Run Windows ROCm builds without the SDK on PATH or ROCM_PATH
 
 **Date**: 2026-10-26
 **Status**: Complete on Windows; Linux ROCm not exercised (CI ROCm job parked)

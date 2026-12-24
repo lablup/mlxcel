@@ -19,6 +19,7 @@
 //! They contain only plain Rust data (no `UniquePtr<MlxArray>`) and can
 //! be freely serialized, sent over the network, and deserialized.
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use super::super::tensor_protocol::TensorDtype;
@@ -29,8 +30,11 @@ use mlxcel_core::cache::{
 
 /// Legacy cache serialization format version.
 pub const CACHE_FORMAT_VERSION_V1: u8 = 1;
-/// Current cache serialization format version.
+/// Version 2: adds the paged sequence state; tensor bytes ride inside the JSON.
 pub const CACHE_FORMAT_VERSION_V2: u8 = 2;
+/// Version 3 (current): tensor bytes follow the metadata as raw bytes instead of riding
+/// inside its JSON as arrays of numbers.
+pub const CACHE_FORMAT_VERSION_V3: u8 = 3;
 
 /// Discriminant for the cache variant being serialized.
 #[repr(u8)]
@@ -201,11 +205,84 @@ impl TryFrom<u8> for CacheType {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RawTensorData {
     /// Raw bytes of the evaluated, contiguous tensor.
-    pub data: Vec<u8>,
+    ///
+    /// A tensor read from a frame is a view of it, and keeps the whole frame
+    /// alive.
+    #[serde(
+        serialize_with = "detached::serialize",
+        deserialize_with = "bytes_from_seq"
+    )]
+    pub data: Bytes,
     /// Shape of the tensor (e.g. `[batch, n_kv_heads, seq_len, head_dim]`).
     pub shape: Vec<i32>,
     /// MLX dtype code (matches `mlxcel_core::dtype` constants).
     pub dtype: i32,
+}
+
+fn bytes_from_seq<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Bytes, D::Error> {
+    Vec::<u8>::deserialize(deserializer).map(Bytes::from)
+}
+
+/// Writing a cache state's metadata without its tensor bytes.
+///
+/// A version 3 frame carries every tensor's bytes after the JSON metadata, so
+/// the JSON has to leave them out. The state is one `Serialize` tree with the
+/// tensors at its leaves, so the writer marks the calling thread for the
+/// length of that one `serde_json` call, and a tensor's `data` then writes as
+/// an empty array. Reading needs nothing: an empty array parses as empty
+/// bytes, which the reader fills from the frame's tail.
+pub(crate) mod detached {
+    use std::cell::Cell;
+
+    thread_local! {
+        static DETACHED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Runs `write` with tensor bytes left out of what it serializes.
+    pub(crate) fn without_tensor_bytes<T>(write: impl FnOnce() -> T) -> T {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                DETACHED.with(|flag| flag.set(self.0));
+            }
+        }
+        let _reset = Reset(DETACHED.with(|flag| flag.replace(true)));
+        write()
+    }
+
+    pub(super) fn serialize<S: serde::Serializer>(
+        data: &[u8],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if DETACHED.with(Cell::get) {
+            serializer.collect_seq(std::iter::empty::<u8>())
+        } else {
+            serializer.collect_seq(data)
+        }
+    }
+}
+
+impl SerializableCacheState {
+    /// Every tensor of the state, in the order a version 3 frame carries their
+    /// bytes: each dense entry's keys and then its values, then each paged
+    /// block's.
+    pub(crate) fn tensors(&self) -> impl Iterator<Item = &RawTensorData> {
+        let dense = (self.entries.iter())
+            .flat_map(|entry| [entry.keys.as_ref(), entry.values.as_ref()])
+            .flatten();
+        let paged = (self.paged_blocks.iter()).flat_map(|block| [&block.keys, &block.values]);
+        dense.chain(paged)
+    }
+
+    /// [`Self::tensors`], to fill.
+    pub(crate) fn tensors_mut(&mut self) -> impl Iterator<Item = &mut RawTensorData> {
+        let dense = (self.entries.iter_mut())
+            .flat_map(|entry| [entry.keys.as_mut(), entry.values.as_mut()])
+            .flatten();
+        let paged =
+            (self.paged_blocks.iter_mut()).flat_map(|block| [&mut block.keys, &mut block.values]);
+        dense.chain(paged)
+    }
 }
 
 /// One layer's key/value pair in serializable form.
@@ -223,8 +300,8 @@ pub struct SerializableCacheEntry {
 /// full `[block_size, n_kv_heads, head_dim]` K and V slabs as [`RawTensorData`].
 /// The decode node reconstructs each slab, acquires a FRESH pool block, and
 /// remaps `block_id` to the new physical id so block accounting matches the
-/// origin. Like the dense `entries`, the tensor bytes ride inside the JSON
-/// metadata frame; a compact binary framing is deferred to the #126 capstone.
+/// origin. Like the dense `entries`, the tensor bytes follow the JSON
+/// metadata of a version 3 frame as raw bytes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SerializablePagedBlock {
     /// Origin-node physical block id (remapped on restore).
@@ -437,9 +514,8 @@ pub struct SerializableCacheState {
     /// Transferred paged pool block CONTENTS for a pool-backed cross-node
     /// handoff (#125). Empty for dense / metadata-only payloads (kept
     /// wire-compatible via `serde(default)` + `skip_serializing_if`), populated
-    /// when a true pool-backed sequence is serialized. The tensor bytes ride
-    /// inside this JSON metadata frame, same as the dense `entries`; a compact
-    /// binary framing is deferred to #126.
+    /// when a true pool-backed sequence is serialized. The tensor bytes follow
+    /// the JSON metadata of a version 3 frame, same as the dense `entries`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paged_blocks: Vec<SerializablePagedBlock>,
 }
@@ -539,12 +615,17 @@ pub fn validate_raw_tensor(tensor: &RawTensorData) -> anyhow::Result<()> {
 /// The live disaggregated decode path derives tight values from the model and
 /// serving config; the [`Default`] values are generous backstops sized for
 /// in-process and test round-trips, not a security boundary on their own. The
-/// frame cap is the JSON-bloated wire size (the tensor bytes ride inside the
-/// metadata frame as number arrays, roughly 4x their raw size).
+/// frame cap is the wire size: about the tensors' raw size for a version 3
+/// frame, roughly 4x that for the older versions, whose tensor bytes ride
+/// inside the JSON metadata as number arrays.
 #[derive(Debug, Clone, Copy)]
 pub struct CacheIngestLimits {
     /// Maximum accepted wire frame size in bytes (whole buffer + metadata len).
     pub max_frame_bytes: usize,
+    /// Maximum JSON metadata size in bytes, checked before parsing: small JSON
+    /// expands a lot in memory. An unticketed version 1 or 2 frame is exempt,
+    /// because its tensors are inside the JSON.
+    pub max_metadata_bytes: usize,
     /// Maximum number of transferred paged blocks in one handoff.
     pub max_paged_blocks: usize,
     /// Maximum bytes for a single block slab (one K or one V slab).
@@ -555,8 +636,11 @@ impl Default for CacheIngestLimits {
     fn default() -> Self {
         Self {
             // 16 GiB: rejects absurd payloads while leaving headroom for a
-            // large model / long context handoff under the bloated JSON framing.
+            // large model / long context handoff, older JSON-framed versions included.
             max_frame_bytes: 16 << 30,
+            // 256 MiB: a block costs about 150 bytes of metadata, so this is
+            // several times what a 16 GiB payload of a small model needs.
+            max_metadata_bytes: 256 << 20,
             // 1,048,576 per-layer blocks: far above any realistic single-sequence
             // block table; the decode pool's block budget is the real bound.
             max_paged_blocks: 1 << 20,
@@ -592,7 +676,7 @@ pub struct ExpectedBlockGeometry {
 
 impl ExpectedBlockGeometry {
     /// The canonical bare layout-A slab shape `[block_size, n_kv_heads, head_dim]`
-    /// that `read_block_contents` produces and `acquire_and_write_block` accepts.
+    /// that `read_block_contents` produces and `write_block` accepts.
     pub fn slab_shape(&self) -> [i32; 3] {
         [self.block_size as i32, self.n_kv_heads, self.head_dim]
     }

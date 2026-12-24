@@ -1,7 +1,9 @@
-# PR #2826: 오프라인 CLI 경고 복구와 startup-notice 가드 확장
+# 기술 보고서: PR #2826 - 오프라인 CLI 경고 복구와 startup-notice 가드 확장
 
-**Date**: 2026-11-02
-**Status**: Completed (PR open; closes #2725)
+**작성일**: 2026-11-02
+**상태**: Completed (PR open; closes #2725)
+**언어**: Rust
+**위험도**: 낮음
 
 ## 요약
 

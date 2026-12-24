@@ -166,7 +166,7 @@ impl ArchFixture {
     pub fn config(&self) -> Result<Config, String> {
         let mut cfg =
             Config::from_json_str(self.config_json).map_err(|e| format!("{}: {e}", self.arch))?;
-        cfg.packed_experts = self.packed_experts;
+        cfg.declare_packed_experts(self.packed_experts);
         Ok(cfg)
     }
 }
@@ -595,6 +595,15 @@ dense_fixture!(HUNYUAN_V1_DENSE, "hunyuan_v1_dense", true);
 dense_fixture!(OLMO, "olmo", true);
 // GLM-4: sandwich norms, q/k/v bias, fused gate/up, partial interleaved RoPE.
 dense_fixture!(GLM4, "glm4", true);
+// Gemma 4 (#4199): sandwich blocks over a per-layer attention table. Sliding
+// layers (4-wide heads, 2 KV heads, plain local RoPE) alternate with full
+// layers (8-wide heads, 1 KV head, K=V, proportional RoPE).
+dense_fixture!(GEMMA4, "gemma4", true);
+// Gemma 4 E2B / E4B (#4234): the same table with a KV-shared tail. Layers 2
+// and 3 read the K/V of layers 0 (sliding) and 1 (full), so the cache has two
+// slabs for four layers; the shared layers' MLP is double wide; every layer
+// gates a per-layer input embedding into its output.
+dense_fixture!(GEMMA4_E2B_TINY, "gemma4-e2b-tiny", true);
 
 /// The families [`tests::freeze_dense_family_goldens`] authors.
 #[cfg(test)]
@@ -605,6 +614,8 @@ const DENSE_FAMILY_FIXTURES: &[&ArchFixture] = &[
     &HUNYUAN_V1_DENSE,
     &OLMO,
     &GLM4,
+    &GEMMA4,
+    &GEMMA4_E2B_TINY,
 ];
 
 /// The packed MoE expert bank (issue #3585) on a quantized synthetic config:
@@ -909,11 +920,18 @@ pub(crate) static KIMI_LINEAR: ArchFixture = ArchFixture {
 
 #[path = "validation_moe_families.rs"]
 mod moe_families;
-#[cfg(test)]
-use moe_families::MOE_FAMILY_FIXTURES;
 pub(crate) use moe_families::{
-    DOTS1_TINY, ERNIE4_5_MOE_TINY, GLM4_MOE_TINY, GRANITEMOE_TINY, QWEN3_5_MOE_TINY,
+    DEEPSEEK_V3_TINY, DOTS1_TINY, ERNIE4_5_MOE_TINY, GEMMA4_MOE_TINY, GLM4_MOE_TINY, GPT_OSS_TINY,
+    GRANITEMOE_TINY, LLAMA4_TINY, QWEN3_5_MOE_TINY,
 };
+#[cfg(test)]
+use moe_families::{MLA_FAMILY_FIXTURES, MOE_FAMILY_FIXTURES};
+
+#[path = "validation_hybrid_families.rs"]
+mod hybrid_families;
+#[cfg(test)]
+use hybrid_families::HYBRID_FAMILY_FIXTURES;
+pub(crate) use hybrid_families::{GRANITEMOEHYBRID_TINY, LFM2_MOE_TINY, LFM2_TINY};
 
 pub(crate) static REGISTERED: &[&ArchFixture] = &[
     &NEMOTRON_H,
@@ -941,6 +959,8 @@ pub(crate) static REGISTERED: &[&ArchFixture] = &[
     &HUNYUAN_V1_DENSE,
     &OLMO,
     &GLM4,
+    &GEMMA4,
+    &GEMMA4_E2B_TINY,
     &QWEN2_MOE_TINY,
     &QWEN3_MOE_TINY,
     &OLMOE_TINY,
@@ -952,6 +972,13 @@ pub(crate) static REGISTERED: &[&ArchFixture] = &[
     &ERNIE4_5_MOE_TINY,
     &GRANITEMOE_TINY,
     &QWEN3_5_MOE_TINY,
+    &LFM2_TINY,
+    &LFM2_MOE_TINY,
+    &GRANITEMOEHYBRID_TINY,
+    &DEEPSEEK_V3_TINY,
+    &GPT_OSS_TINY,
+    &LLAMA4_TINY,
+    &GEMMA4_MOE_TINY,
 ];
 
 /// A golden-less structural fixture (issue #497): a small synthetic `config.json`
@@ -1427,12 +1454,56 @@ mod tests {
         for fx in MOE_FAMILY_FIXTURES {
             let cfg_json = std::fs::read_to_string(root.join(fx.arch).join("config.json"))
                 .expect("read config.json");
+            // The fixture's loader-owned packed-bank flag (gemma4-moe-tiny).
+            let mut cfg = Config::from_json_str(&cfg_json)
+                .unwrap_or_else(|e| panic!("{} config parses: {e}", fx.arch));
+            cfg.declare_packed_experts(fx.packed_experts);
+            for gf in fx.graphs {
+                let mlir = gf
+                    .kind
+                    .emit(&cfg)
+                    .unwrap_or_else(|e| panic!("{} emits: {e}", fx.arch));
+                let p = root.join(fx.arch).join(gf.golden_name);
+                std::fs::write(&p, &mlir).unwrap_or_else(|e| panic!("write {}: {e}", p.display()));
+                eprintln!("froze {}", p.display());
+            }
+        }
+    }
+
+    /// Author the #4200 hybrid family goldens. A no-op unless
+    /// `MLXCEL_FREEZE_HYBRID_FAMILIES=1`; ordinary runs never write the tree.
+    #[test]
+    fn freeze_hybrid_family_goldens() {
+        if std::env::var("MLXCEL_FREEZE_HYBRID_FAMILIES").as_deref() != Ok("1") {
+            return;
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        for fx in HYBRID_FAMILY_FIXTURES {
+            let cfg_json = std::fs::read_to_string(root.join(fx.arch).join("config.json"))
+                .expect("read config.json");
             for gf in fx.graphs {
                 let graphs = emit_graphs(&cfg_json, &[gf.kind])
                     .unwrap_or_else(|e| panic!("{} config parses: {e}", fx.arch));
                 let p = root.join(fx.arch).join(gf.golden_name);
                 std::fs::write(&p, &graphs[0].1)
                     .unwrap_or_else(|e| panic!("write {}: {e}", p.display()));
+                eprintln!("froze {}", p.display());
+            }
+        }
+    }
+
+    /// Author the #4197 MLA family goldens. A no-op unless
+    /// `MLXCEL_FREEZE_MLA_FAMILIES=1`; ordinary runs never write the tree.
+    #[test]
+    fn freeze_mla_family_goldens() {
+        if std::env::var("MLXCEL_FREEZE_MLA_FAMILIES").as_deref() != Ok("1") {
+            return;
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        for fx in MLA_FAMILY_FIXTURES {
+            for (name, mlir) in fx.emit_all().expect("MLA family config parses") {
+                let p = root.join(fx.arch).join(name);
+                std::fs::write(&p, mlir).unwrap_or_else(|e| panic!("write {}: {e}", p.display()));
                 eprintln!("froze {}", p.display());
             }
         }

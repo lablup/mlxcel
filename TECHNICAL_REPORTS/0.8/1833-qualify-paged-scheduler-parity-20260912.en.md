@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-12
 **Author**: mlxcel maintainers
-**Reviewer**: implementation review cycle (implementation review, security and performance review, finalization)
 **Status**: Completed (the reported LLM-jp VLM divergence did not reproduce on the current CUDA build; the verified contract is deliberately narrower)
 **Languages**: Rust, Markdown
 **Risk Level**: Low (documentation and ignored real-model tests only; no request-path code changed)

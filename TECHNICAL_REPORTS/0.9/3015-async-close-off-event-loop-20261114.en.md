@@ -58,7 +58,7 @@ Figures from the contributor's runs on Linux aarch64. Shutdown uses one default-
 
 ### 2.4 Code Quality
 
-`python/tests/test_async_shutdown.py` adds 16 cases with real child processes. The key one holds the child's SIGTERM handler until a file appears that only the event loop creates, so an implementation that blocks the loop cannot finish gracefully. Modes cover direct and context-manager close, HTTP-close error and cancellation, one and two cancellations during shutdown, a killed child, a worker error, and a worker error during cancellation. Further cases cover connect mode (no worker), a shut-down or refusing executor, and a coroutine driven without any asyncio loop.
+`python/tests/test_async_shutdown.py` adds 16 cases with real child processes. The key one holds the child's SIGTERM handler until a file appears that only the event loop creates, so an implementation that blocks the loop cannot let the child exit. Modes cover direct and context-manager close, HTTP-close error and cancellation, one and two cancellations during shutdown, a killed child, a worker error, and a worker error during cancellation. Further cases cover connect mode (no worker), a shut-down or refusing executor, and a coroutine driven without any asyncio loop.
 
 ---
 
@@ -101,6 +101,6 @@ A private thread pool could outlive the loop. The default executor is joined by 
 
 ## 5. Learning Points
 
-- Blocking cleanup inside `async def` is easy to miss because it still "works"; the loop only shows it as latency elsewhere. A test that makes graceful exit depend on the loop running turns that latency into a failure.
+- Blocking cleanup inside `async def` is easy to miss because it still "works"; the loop only shows it as latency elsewhere. A test that makes child exit depend on the loop running turns that latency into a failure.
 - `asyncio.shield` protects the inner future from cancellation but still raises the inner future's result into the awaiting task. When the goal is "wait without being affected", `asyncio.wait` is the better primitive.
 - Unverified: a real Trio run on the final revision (the contributor probed an earlier one) and macOS or Windows by the contributor. The maintainer reran the suite on macOS with Python 3.11 and 3.9.

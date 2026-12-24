@@ -1,8 +1,9 @@
-# PR #2441: Load mlx-lm NVFP4 per-expert global_scale natively
+# Technical Report: PR #2441 - Load mlx-lm NVFP4 per-expert global_scale natively
 
 **Date**: 2026-10-17
 **Status**: Implemented and verified on CUDA (GB10) with real checkpoints; Metal is left to the Metal nightly, and the items under "Not addressed" remain open
-**Risk**: Medium (changes the `gather_qmm` FFI signature, the `SwitchLinear` scale handling and the Laguna sidecar key, and enables ModelOpt NVFP4 repacking for every text family)
+**Languages**: Rust, C++, Python
+**Risk Level**: Medium (changes the `gather_qmm` FFI signature, the `SwitchLinear` scale handling and the Laguna sidecar key, and enables ModelOpt NVFP4 repacking for every text family)
 
 ## Summary
 

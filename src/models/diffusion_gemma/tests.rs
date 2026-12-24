@@ -308,6 +308,14 @@ fn parses_real_config_snippet() {
 }
 
 #[test]
+fn text_args_refuse_a_layer_types_list_of_another_length() {
+    let mut args: ModelArgs = serde_json::from_str(REAL_CONFIG_SNIPPET).expect("config parses");
+    args.text_config["num_hidden_layers"] = serde_json::json!(31);
+    let err = args.text_args().unwrap_err();
+    assert!(err.contains("`layer_types` has 30 entries"), "{err}");
+}
+
+#[test]
 fn text_args_forces_structural_flags() {
     let args: ModelArgs = serde_json::from_str(REAL_CONFIG_SNIPPET).expect("config parses");
     let config = args.text_args().expect("text config parses");

@@ -1,11 +1,8 @@
-# Technical Report: PR #1503 - b10621 context retention, YaRN overrides, and the batching classifications
+# Technical Report: PR #1503 - b10621 context retention, YaRN overrides, and the batching classifications (Issue #1472)
 
 **Date**: 2026-08-30
-
 **Status**: Completed
-
 **Languages**: Rust
-
 **Risk Level**: High
 
 ## Executive Summary

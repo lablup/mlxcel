@@ -1,7 +1,6 @@
-# PR #3882: Bound decoded video frame bytes on every server video path
+# Technical Report: PR #3882 - Bound decoded video frame bytes on every server video path
 
 **Date**: 2026-12-11
-**Reviewer**: -
 **Status**: Completed (closes #3879)
 **Languages**: Rust
 **Risk Level**: Medium (request-path change on every server video family; downscaled frames differ slightly in pixel values)

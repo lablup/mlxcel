@@ -142,6 +142,24 @@ fn context_window_reads_block_size_for_lille_130m_only() {
 }
 
 #[test]
+fn read_model_context_window_tolerates_non_standard_json_tokens() {
+    // Nemotron Nano's config carries `time_step_limit: [0.0, Infinity]`, which
+    // strict JSON rejects. The reader must still report the declared context
+    // length instead of falling back to the 4096-token default (#4207).
+    let model_dir = temp_path("context_window_non_standard_json");
+    fs::create_dir_all(&model_dir).unwrap();
+    fs::write(
+        model_dir.join("config.json"),
+        r#"{ "max_position_embeddings": 262144, "time_step_limit": [0.0, Infinity] }"#,
+    )
+    .unwrap();
+
+    assert_eq!(read_model_context_window(&model_dir), Some(262144));
+
+    fs::remove_dir_all(model_dir).unwrap();
+}
+
+#[test]
 fn read_model_context_window_returns_none_for_missing_file() {
     let missing_dir = temp_path("missing_config_json");
     assert_eq!(read_model_context_window(&missing_dir), None);

@@ -4,7 +4,7 @@
 **작성자**: mlxcel maintainers
 **상태**: 리뷰 중. 결정론적 frontend 및 통합 검증 완료
 **언어**: Rust, Markdown
-**위험 수준**: 높음
+**위험도**: 높음
 
 ---
 

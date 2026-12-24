@@ -76,13 +76,59 @@ moe_family_fixture!(GRANITEMOE_TINY, "granitemoe-tiny");
 // Qwen3.5-MoE: the VLM wrapper over the GatedDeltaNet / gated attention text
 // hybrid with a gated shared expert.
 moe_family_fixture!(QWEN3_5_MOE_TINY, "qwen3-5-moe-tiny");
+// gpt-oss (#4198): attention sinks on an alternating sliding / full
+// schedule, YaRN, q/k/v and o_proj biases, and the clamped SwiGLU experts
+// with router and expert biases.
+moe_family_fixture!(GPT_OSS_TINY, "gpt-oss-tiny");
+// Llama 4 (#4201): chunked attention on the RoPE layers and a NoPE
+// full-attention layer with temperature tuning, the weightless q/k L2 norm,
+// interleaved llama3 RoPE, a dense layer (`interleave_moe_layer_step = 2`)
+// and top-1 sigmoid routing that scales the expert input, beside an ungated
+// shared expert.
+moe_family_fixture!(LLAMA4_TINY, "llama4-tiny");
+
+// DeepSeek-V3 (issue #4197): MLA attention (q LoRA, YaRN with the mscale
+// softmax correction, interleaved RoPE) on every layer, a leading dense
+// layer, then grouped sigmoid routing with a correction bias and a shared
+// expert. Too large to prove on a real checkpoint here; its family readers
+// share the MLA and routing primitives GLM-4.7-Flash proves.
+moe_family_fixture!(DEEPSEEK_V3_TINY, "deepseek-v3-tiny");
+
+/// Gemma 4 26B-A4B (issue #4233): the per-layer attention table (one sliding
+/// and one full K=V layer) with the parallel dense + routed GeGLU FFN, routed
+/// by the scaled-input top-k-then-softmax router over a packed affine bank
+/// (`packed_experts`, the dispatch the real checkpoint needs).
+pub(crate) static GEMMA4_MOE_TINY: ArchFixture = ArchFixture {
+    arch: "gemma4-moe-tiny",
+    config_json: include_str!("../assets/gemma4-moe-tiny/config.json"),
+    packed_experts: true,
+    graphs: &[
+        GraphFixture {
+            kind: GraphKind::Decode { sample: true },
+            golden_name: "decode.mlir",
+            golden: include_str!("../assets/gemma4-moe-tiny/decode.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::Prefill { sample: true },
+            golden_name: "prefill.mlir",
+            golden: include_str!("../assets/gemma4-moe-tiny/prefill.mlir"),
+        },
+    ],
+};
+
+/// The MLA family fixtures (issue #4197), frozen by `freeze_mla_family_goldens`.
+#[cfg(test)]
+pub(crate) static MLA_FAMILY_FIXTURES: [&ArchFixture; 1] = [&DEEPSEEK_V3_TINY];
 
 /// The family fixtures, in the order [`super::REGISTERED`] lists them.
 #[cfg(test)]
-pub(crate) static MOE_FAMILY_FIXTURES: [&ArchFixture; 5] = [
+pub(crate) static MOE_FAMILY_FIXTURES: [&ArchFixture; 8] = [
     &GLM4_MOE_TINY,
     &DOTS1_TINY,
     &ERNIE4_5_MOE_TINY,
     &GRANITEMOE_TINY,
     &QWEN3_5_MOE_TINY,
+    &GPT_OSS_TINY,
+    &LLAMA4_TINY,
+    &GEMMA4_MOE_TINY,
 ];

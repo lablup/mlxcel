@@ -1,4 +1,9 @@
-# Model library WebUI — PR #1891
+# Technical Report: PR #1891 - Model library WebUI
+
+**Date**: 2026-09-14
+**Status**: Completed
+**Languages**: Rust
+**Risk Level**: Low
 
 Updated: 2026-09-15. Issue #1844, epic #1834. Measured implementation: `22f19d9eb7836c4b33333724294980a3ecfb9168`. Local browser and isolated real-model lifecycle acceptance passed; integrated/manual gates remain pending at this report revision.
 
@@ -31,7 +36,7 @@ Combined browser testing also exposed a runtime fixture missing Activity's requi
 
 The primary checkout retains actual evidence under `target/epic-1834-recovery-20260913/models-22f19-actual/mlxcel-models-owned-nnin2wfs/`: `result.json`, `browser/result.json`, `browser/checkpoint.json` and `browser/responses.json`. The sibling `mlxcel-models-owned-w3x1gprc/` archive retains a second passing same-binary run with corrected scroll-top screenshot capture. Host: Apple M1 Ultra, macOS 27.0 build 26A428. Server binary SHA-256: `00bf95141dfd446f21e142cf6c04bec0faddc33d1bb5d92e38424e3ddd654048`. Checkpoint: `mlx-community/SmolLM-135M-Instruct-4bit`, pinned revision `642e06afe3fab57fd6cc518637c471af0a569e1e`, weights SHA-256 `e91560ee24b13eee6ddeb14879d728a90780053d69057b15ff199ccadfcfe33b`.
 
-The production browser started with an empty isolated store, downloaded and verified that checkpoint, saved a profile without server mutation, explicitly loaded it, observed provider-ready Chat, and read actual context 1024/one slot. It navigated Use in Chat, unloaded through observed worker exit, deleted only the newly downloaded opaque ID, and returned to empty catalog/pending=0. Production CSP and axe checks passed with zero violations, no external browser requests or persisted session key; the owned server exited gracefully with code 0. Existing user checkpoints were untouched. Navigation is not an inference-quality or Chat-generation test.
+The production browser started with an empty isolated store, downloaded and verified that checkpoint, saved a profile without server mutation, explicitly loaded it, observed provider-ready Chat, and read actual context 1024/one slot. It navigated Use in Chat, unloaded through observed worker exit, deleted only the newly downloaded opaque ID, and returned to empty catalog/pending=0. Production CSP and axe checks passed with zero violations, no external browser requests or persisted session key; the owned server exited with code 0. Existing user checkpoints were untouched. Navigation is not an inference-quality or Chat-generation test.
 
 Bundle digest: `96c48109c78a27b6eae26999603f0c596dc4abe474b24cb1b3af7d0fc065606c`. Compressed asset budgets passed unchanged; Vite's uncompressed main-chunk advisory remains visible.
 

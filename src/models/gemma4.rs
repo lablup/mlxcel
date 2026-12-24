@@ -48,6 +48,7 @@ use mlxcel_core::cache::{
     KVCacheMode, LayerState, LayerStateEncoding, LayerStateForward, LayerStateKind,
     LayerStateSnapshotSpec, PagedSlidingKVCache, SequenceId,
 };
+use mlxcel_core::gemma4_layout::Gemma4Geometry;
 use mlxcel_core::generate::LanguageModel;
 #[cfg(test)]
 use mlxcel_core::generate::ModelStateSnapshot;
@@ -62,6 +63,7 @@ use mlxcel_core::utils::{
 };
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
+use mlxcel_model_spec::gemma4_moe::{self as gemma4_moe, Gemma4Moe};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -218,15 +220,15 @@ pub struct RopeParameters {
 }
 
 fn default_rope_theta() -> f32 {
-    10_000.0
+    mlxcel_core::gemma4_layout::DEFAULT_ROPE_THETA as f32
 }
 
 fn default_partial_rotary_factor() -> f32 {
-    1.0
+    mlxcel_core::gemma4_layout::DEFAULT_PARTIAL_ROTARY_FACTOR as f32
 }
 
 fn default_rope_type() -> String {
-    "default".to_string()
+    mlxcel_core::gemma4_layout::ROPE_TYPE_DEFAULT.to_string()
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -327,6 +329,20 @@ impl TextConfig {
             self.num_global_key_value_heads = Some(kv_heads);
         }
         Ok(())
+    }
+
+    /// Refuse a `layer_types` list that does not name every layer, by the rule
+    /// the OpenXLA reader applies
+    /// ([`mlxcel_model_spec::kv_sharing::check_layer_types_len`]).
+    ///
+    /// Used by: [`ModelArgs::validate_text_config`] and DiffusionGemma
+    /// (`diffusion_gemma::ModelArgs::text_args`).
+    pub(crate) fn check_layer_count(&self) -> Result<(), String> {
+        mlxcel_model_spec::kv_sharing::check_layer_types_len(
+            "Gemma 4",
+            self.layer_types.len(),
+            self.num_hidden_layers,
+        )
     }
 
     /// Restate `per_layer_config` as one entry per full-attention layer
@@ -448,21 +464,36 @@ impl TextConfig {
             })
     }
 
+    /// The geometry fields as the shared per-layer rules read them
+    /// ([`mlxcel_core::gemma4_layout`]). The OpenXLA emitter builds the same
+    /// view from `config.json`, so both backends resolve one layer table
+    /// (#4199). Call after [`Self::apply_per_layer_config`].
+    pub(crate) fn geometry(&self) -> Gemma4Geometry<'_, String> {
+        Gemma4Geometry {
+            layer_types: &self.layer_types,
+            head_dim: self.head_dim,
+            global_head_dim: self.global_head_dim,
+            num_key_value_heads: self.num_key_value_heads,
+            num_global_key_value_heads: self.num_global_key_value_heads,
+            attention_k_eq_v: self.attention_k_eq_v,
+            has_per_layer_config: self.per_layer_config.is_some(),
+            num_kv_shared_layers: self.num_kv_shared_layers,
+            sliding_window: self.sliding_window,
+            intermediate_size: self.intermediate_size,
+            use_double_wide_mlp: self.use_double_wide_mlp,
+        }
+    }
+
     fn first_kv_shared_layer_idx(&self) -> usize {
-        self.num_hidden_layers
-            .saturating_sub(self.num_kv_shared_layers)
+        self.geometry().first_kv_shared_layer_idx()
     }
 
     fn is_kv_shared_layer(&self, layer_idx: usize) -> bool {
-        self.num_kv_shared_layers > 0 && layer_idx >= self.first_kv_shared_layer_idx()
+        self.geometry().is_kv_shared_layer(layer_idx)
     }
 
     fn layer_type(&self, layer_idx: usize) -> &str {
         self.layer_types[layer_idx].as_str()
-    }
-
-    fn is_sliding_layer(&self, layer_idx: usize) -> bool {
-        self.layer_type(layer_idx) == "sliding_attention"
     }
 
     /// Whether the checkpoint requests blockwise bidirectional attention over
@@ -474,36 +505,21 @@ impl TextConfig {
     }
 
     fn head_dim_for_layer(&self, layer_idx: usize) -> i32 {
-        if self.layer_type(layer_idx) == "full_attention" {
-            self.global_head_dim.unwrap_or(self.head_dim) as i32
-        } else {
-            self.head_dim as i32
-        }
+        self.geometry().head_dim_for_layer(layer_idx) as i32
     }
 
     /// A full-attention layer takes `num_global_key_value_heads` when
     /// `attention_k_eq_v` is set or the config carried `per_layer_config`
     /// (upstream `Attention.__init__`, Blaizzy/mlx-vlm#2719); otherwise, and
-    /// on every sliding layer, the base `num_key_value_heads`.
+    /// on every sliding layer, the base `num_key_value_heads`. The rule is
+    /// [`Gemma4Geometry::num_kv_heads_for_layer`].
     fn num_kv_heads_for_layer(&self, layer_idx: usize) -> i32 {
-        if (self.attention_k_eq_v || self.per_layer_config.is_some())
-            && !self.is_sliding_layer(layer_idx)
-        {
-            self.num_global_key_value_heads
-                .unwrap_or(self.num_key_value_heads) as i32
-        } else {
-            self.num_key_value_heads as i32
-        }
+        self.geometry().num_kv_heads_for_layer(layer_idx) as i32
     }
 
     fn rope_params_for_layer(&self, layer_idx: usize) -> RopeParameters {
-        let key = if self.is_sliding_layer(layer_idx) {
-            "sliding_attention"
-        } else {
-            "full_attention"
-        };
         self.rope_parameters
-            .get(key)
+            .get(self.geometry().rope_key(layer_idx))
             .cloned()
             .unwrap_or(RopeParameters {
                 rope_theta: default_rope_theta(),
@@ -512,13 +528,8 @@ impl TextConfig {
             })
     }
 
-    fn mlp_intermediate_size(&self, layer_idx: usize) -> usize {
-        let is_shared = self.is_kv_shared_layer(layer_idx);
-        if self.use_double_wide_mlp && is_shared {
-            self.intermediate_size * 2
-        } else {
-            self.intermediate_size
-        }
+    fn mlp_intermediate_size(&self, layer_idx: usize) -> Result<usize, String> {
+        self.geometry().mlp_intermediate_size(layer_idx)
     }
 }
 
@@ -570,6 +581,7 @@ impl ModelArgs {
     /// Check what [`Self::text_args`] would panic on: a `text_config` that
     /// does not parse, or a `per_layer_config` this model cannot represent
     /// (the upstream message, see [`TextConfig::apply_per_layer_config`]).
+    /// Also refuses a `layer_types` list that does not name every layer.
     ///
     /// Used by: `Gemma4Model::load`, `Gemma4Model::from_weights`,
     /// `Gemma4StageModel::from_filtered_weights`, the Gemma 4 VLM and
@@ -578,7 +590,17 @@ impl ModelArgs {
     pub fn validate_text_config(&self) -> Result<(), String> {
         let mut config: TextConfig = serde_json::from_value(self.text_config.clone())
             .map_err(|e| format!("Failed to parse text_config: {e}"))?;
-        config.apply_per_layer_config()
+        config.check_layer_count()?;
+        config.apply_per_layer_config()?;
+        // The MoE block's required fields (#4233), from the spec copy the
+        // OpenXLA reader uses too.
+        Gemma4Moe::from_fields(
+            config.enable_moe_block,
+            config.num_experts,
+            config.top_k_experts,
+            config.moe_intermediate_size,
+        )?;
+        Ok(())
     }
 
     pub fn eos_token_ids(&self) -> Vec<i32> {
@@ -1260,7 +1282,7 @@ impl MLP {
         layer_idx: usize,
         prefix: &str,
     ) -> Result<Self, String> {
-        let _ = config.mlp_intermediate_size(layer_idx);
+        config.mlp_intermediate_size(layer_idx)?;
         let gate_prefix = format!("{}.gate_proj", prefix);
         let up_prefix = format!("{}.up_proj", prefix);
         let down_prefix = format!("{}.down_proj", prefix);
@@ -1453,7 +1475,7 @@ impl Experts {
         Ok(Self {
             switch_geglu: SwitchGeGLU::from_weights(
                 weights,
-                &format!("{}.switch_glu", prefix),
+                &format!("{}.{}", prefix, gemma4_moe::SWITCH_GLU),
                 config.group_size(),
                 config.bits(),
             )?,
@@ -3117,59 +3139,40 @@ impl Attention {
         layer_idx: usize,
         prefix: &str,
     ) -> Result<Self, String> {
-        let head_dim = config.head_dim_for_layer(layer_idx);
+        // The layer's attention shape comes from the shared per-layer rules
+        // (`mlxcel_core::gemma4_layout`), which the OpenXLA emitter reads too
+        // (#4199).
+        let facts = config.geometry().layer(layer_idx)?;
+        let head_dim = facts.head_dim as i32;
         let n_heads = config.num_attention_heads as i32;
-        let n_kv_heads = config.num_kv_heads_for_layer(layer_idx);
+        let n_kv_heads = facts.kv_heads as i32;
         let rope_params = config.rope_params_for_layer(layer_idx);
-        let rope_dims = (head_dim as f32 * rope_params.partial_rotary_factor) as i32;
+        let rope_dims = mlxcel_core::gemma4_layout::default_rope_dims(
+            facts.head_dim,
+            rope_params.partial_rotary_factor,
+        ) as i32;
         // For `rope_type == "proportional"`, precompute the proportional
         // frequency table once per layer. The exponents are normalized by the
         // full head_dim, and the non-rotated tail is filled with `inf`,
         // matching upstream `ProportionalRoPE` semantics.
         // Other rope_types fall through to the historical partial-dim
         // `fast_rope` path (no precomputed freqs).
-        let proportional_rope_freqs = if rope_params.rope_type == "proportional" {
-            mlxcel_core::rope_proportional::compute_proportional_rope_freqs(
-                head_dim,
-                rope_params.partial_rotary_factor,
-                rope_params.rope_theta,
-                1.0,
-            )
-        } else {
-            None
-        };
+        let proportional_rope_freqs =
+            if rope_params.rope_type == mlxcel_core::gemma4_layout::ROPE_TYPE_PROPORTIONAL {
+                mlxcel_core::rope_proportional::compute_proportional_rope_freqs(
+                    head_dim,
+                    rope_params.partial_rotary_factor,
+                    rope_params.rope_theta,
+                    1.0,
+                )
+            } else {
+                None
+            };
         let proportional_partial_rotary_factor = rope_params.partial_rotary_factor;
-        let use_k_eq_v = config.attention_k_eq_v && !config.is_sliding_layer(layer_idx);
-        let first_kv_shared_idx = config.first_kv_shared_layer_idx();
-        let is_kv_shared_layer = config.is_kv_shared_layer(layer_idx);
-
-        let kv_shared_layer_index = if is_kv_shared_layer {
-            let prev_layers = &config.layer_types[..first_kv_shared_idx];
-            Some(
-                prev_layers
-                    .iter()
-                    .rposition(|layer_type| layer_type == config.layer_types[layer_idx].as_str())
-                    .ok_or_else(|| {
-                        format!(
-                            "Failed to locate KV-sharing source layer for Gemma4 layer {}",
-                            layer_idx
-                        )
-                    })?,
-            )
-        } else {
-            None
-        };
-
-        let store_full_length_kv = if !is_kv_shared_layer && first_kv_shared_idx > 0 {
-            let prev_layers = &config.layer_types[..first_kv_shared_idx];
-            prev_layers
-                .iter()
-                .rposition(|layer_type| layer_type == config.layer_types[layer_idx].as_str())
-                .map(|idx| idx == layer_idx)
-                .unwrap_or(false)
-        } else {
-            false
-        };
+        let use_k_eq_v = facts.k_eq_v;
+        let is_kv_shared_layer = facts.kv_shared;
+        let kv_shared_layer_index = facts.kv_source;
+        let store_full_length_kv = facts.stores_shared_kv;
 
         // Separate Q/K/V projections by default, as in mlx-lm, except for
         // dense planes on CUDA; see `fused_qkv_enabled`.
@@ -3289,13 +3292,9 @@ impl Attention {
             is_kv_shared_layer,
             kv_shared_layer_index,
             store_full_length_kv,
-            stored_kv_unread: first_kv_shared_idx >= config.layer_types.len(),
+            stored_kv_unread: config.geometry().stored_kv_unread(),
             use_k_eq_v,
-            window_size: if config.is_sliding_layer(layer_idx) {
-                config.sliding_window as i32
-            } else {
-                0
-            },
+            window_size: facts.window.map_or(0, |window| window as i32),
             mtp_row_verify: config.mtp_requires_linear_singleton(),
             mtp_row_rope: config.mtp_requires_linear_singleton()
                 && mlxcel_core::cuda_is_available(),
@@ -3911,7 +3910,7 @@ impl DecoderLayer {
                 Some(Router::from_weights(
                     weights,
                     config,
-                    &format!("{}.router", prefix),
+                    &format!("{}.{}", prefix, gemma4_moe::ROUTER),
                 )?)
             } else {
                 None
@@ -3920,7 +3919,7 @@ impl DecoderLayer {
                 Some(Experts::from_weights(
                     weights,
                     config,
-                    &format!("{}.experts", prefix),
+                    &format!("{}.{}", prefix, gemma4_moe::EXPERTS),
                 )?)
             } else {
                 None
@@ -3929,7 +3928,11 @@ impl DecoderLayer {
                 Some(RMSNorm::new(
                     get_weight_copy(
                         weights,
-                        &format!("{}.post_feedforward_layernorm_1.weight", prefix),
+                        &format!(
+                            "{}.{}.weight",
+                            prefix,
+                            gemma4_moe::POST_FEEDFORWARD_LAYERNORM_1
+                        ),
                     )?,
                     config.rms_norm_eps,
                 ))
@@ -3940,7 +3943,11 @@ impl DecoderLayer {
                 Some(RMSNorm::new(
                     get_weight_copy(
                         weights,
-                        &format!("{}.pre_feedforward_layernorm_2.weight", prefix),
+                        &format!(
+                            "{}.{}.weight",
+                            prefix,
+                            gemma4_moe::PRE_FEEDFORWARD_LAYERNORM_2
+                        ),
                     )?,
                     config.rms_norm_eps,
                 ))
@@ -3951,7 +3958,11 @@ impl DecoderLayer {
                 Some(RMSNorm::new(
                     get_weight_copy(
                         weights,
-                        &format!("{}.post_feedforward_layernorm_2.weight", prefix),
+                        &format!(
+                            "{}.{}.weight",
+                            prefix,
+                            gemma4_moe::POST_FEEDFORWARD_LAYERNORM_2
+                        ),
                     )?,
                     config.rms_norm_eps,
                 ))
@@ -5625,8 +5636,21 @@ pub struct Gemma4Model {
 
 impl Gemma4Model {
     pub fn load<P: AsRef<Path>>(model_dir: P) -> Result<(Self, ModelArgs), String> {
-        let model_dir = model_dir.as_ref();
+        Self::load_weights_as(model_dir.as_ref(), false)
+    }
 
+    /// [`Self::load`] with every 16-bit float weight widened to f32, so the
+    /// whole forward and its KV cache run in f32: a reference that tells bf16
+    /// rounding from a defect. Widening the input alone does not do it, since
+    /// MLX's CUDA build promotes bf16 with f32 to bf16.
+    ///
+    /// Used by: the paged classic decode parity test (issue #4331).
+    #[doc(hidden)]
+    pub fn load_widened_to_f32<P: AsRef<Path>>(model_dir: P) -> Result<(Self, ModelArgs), String> {
+        Self::load_weights_as(model_dir.as_ref(), true)
+    }
+
+    fn load_weights_as(model_dir: &Path, widen_to_f32: bool) -> Result<(Self, ModelArgs), String> {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
@@ -5661,6 +5685,18 @@ impl Gemma4Model {
         // benefit from the strip already embedded in that function.
         crate::models::strip_gemma4_kv_shared_weights(&mut weights, &config_value);
         crate::models::sanitize_tied_embeddings(&mut weights, &config_value);
+        if widen_to_f32 {
+            use mlxcel_core::dtype;
+            for weight in weights.values_mut() {
+                if matches!(
+                    mlxcel_core::array_dtype(weight),
+                    dtype::BFLOAT16 | dtype::FLOAT16
+                ) {
+                    *weight = mlxcel_core::astype(weight, dtype::FLOAT32);
+                    mlxcel_core::eval(weight);
+                }
+            }
+        }
         let mut model = Self::from_weights(&weights, &args)?;
         model._weight_backing = weight_backing;
 

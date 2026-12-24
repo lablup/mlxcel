@@ -159,6 +159,123 @@ fn row_wise_batched_window_declines_outside_its_exact_limits() {
     assert_eq!(at_ceiling.decline_reason(), None);
 }
 
+/// A request that omits `max_tokens` gets the server default, which for the
+/// default `--n-predict -1` sentinel is the whole per-slot context window
+/// (`resolve_default_max_tokens`, `src/server/startup.rs`). That budget always
+/// covers more than the sliding window plus the MTP rollback buffer, so a
+/// row-wise batched Gemma 4 window never forms under the default request
+/// shape (#4169 item 2). This pins the reason string so the decline stays
+/// attributable in a log.
+#[test]
+fn row_wise_batched_window_declines_with_a_default_context_sized_budget() {
+    let base = measured_row_wise_window();
+    for budget in [4096usize, 131_072] {
+        let window = super::speculative_burst::RowWiseBatchedWindow {
+            max_tokens: budget,
+            ..base
+        };
+        assert_eq!(
+            window.decline_reason(),
+            Some("the burst could pass the sliding rollback buffer, where lagging rows lose keys"),
+            "a default-budget request must decline by the rollback reason"
+        );
+    }
+}
+
+/// The first row-wise decline for a reason must be a WARN carrying the window
+/// facts and the reason, so an operator can see why a queued window never
+/// formed. A default-budget request always declines, so without that WARN the
+/// fallback to classic decode is silent (#4169 item 2).
+#[test]
+fn row_wise_batched_decline_warns_with_the_reason_and_window_facts() {
+    use std::sync::{Arc, Mutex};
+
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+    struct BufWriter(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for BufWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log buffer").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuf {
+        type Writer = BufWriter;
+        fn make_writer(&'a self) -> BufWriter {
+            BufWriter(Arc::clone(&self.0))
+        }
+    }
+
+    let window = super::speculative_burst::RowWiseBatchedWindow {
+        max_tokens: 4096,
+        ..measured_row_wise_window()
+    };
+    let reason = window.decline_reason().expect("a default budget declines");
+
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(SharedBuf(Arc::clone(&buf)))
+        .with_ansi(false)
+        .finish();
+    // A local gate, so the test exercises the real first/later split without
+    // racing on the process-wide once flag.
+    let gate = Mutex::new(Vec::new());
+    let first = super::speculative_burst::first_decline(&gate, reason);
+    assert!(first, "the first decline on a fresh gate is the WARN path");
+    tracing::subscriber::with_default(subscriber, || {
+        window.log_decline(reason, first);
+    });
+
+    let output = String::from_utf8(buf.lock().expect("log buffer").clone()).expect("UTF-8 log");
+    assert!(
+        output.contains("WARN"),
+        "the first decline must log at WARN, got: {output}"
+    );
+    assert!(
+        output.contains("MTP batched dispatch declined for a row-wise Gemma 4 target"),
+        "the message must name the decline, got: {output}"
+    );
+    assert!(
+        output.contains(reason),
+        "the reason must be in the log, got: {output}"
+    );
+    assert!(
+        output.contains("max_tokens=4096") || output.contains("max_tokens: 4096"),
+        "the window facts must be in the log, got: {output}"
+    );
+
+    // The later-occurrence path stays at DEBUG (not a second WARN per request):
+    // the local gate was consumed by the call above.
+    let later = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(SharedBuf(Arc::clone(&later)))
+        .with_ansi(false)
+        .finish();
+    let later_first = super::speculative_burst::first_decline(&gate, reason);
+    assert!(
+        !later_first,
+        "the gate must be consumed after the first call"
+    );
+    // A different reason is new information, so it still gets its own WARN.
+    let wide = super::speculative_burst::RowWiseBatchedWindow {
+        batch_size: super::speculative_burst::ROW_WISE_MTP_MAX_BATCH + 1,
+        ..measured_row_wise_window()
+    };
+    let other = wide.decline_reason().expect("a wide window declines");
+    assert_ne!(other, reason);
+    assert!(super::speculative_burst::first_decline(&gate, other));
+    tracing::subscriber::with_default(subscriber, || {
+        window.log_decline(reason, later_first);
+    });
+    let output = String::from_utf8(later.lock().expect("log buffer").clone()).expect("UTF-8 log");
+    assert!(
+        !output.contains("WARN"),
+        "later declines must not log at WARN again, got: {output}"
+    );
+}
+
 #[test]
 fn gemma31b_batched_mtp_declines_before_drafter_io_and_preserves_requests() {
     let _runtime = crate::initialize_runtime();
@@ -191,6 +308,7 @@ fn gemma31b_batched_mtp_declines_before_drafter_io_and_preserves_requests() {
         prefill_boundary: mlxcel_core::prefill_plan::PrefillSplits::NONE,
         context_bound: Default::default(),
         prefill_boundaries: Vec::new(),
+        prefill_capture: None,
     };
     let requests = match super::speculative_burst::try_run_burst_batched(ctx, vec![first, second]) {
         Err(requests) => requests,
@@ -205,6 +323,79 @@ fn gemma31b_batched_mtp_declines_before_drafter_io_and_preserves_requests() {
     }
     assert!(first_events.try_recv().is_err());
     assert!(second_events.try_recv().is_err());
+}
+
+/// #4228: the legacy run-to-completion B = 1 burst (`MLXCEL_MTP_TICK_SLICE=0`)
+/// applies the exactness gate itself, because no slice start ran it. A failing
+/// verdict returns the request to classic decode before the drafter is loaded.
+/// Without the gate the burst reaches `ensure_loaded`, which fails on the
+/// missing drafter and finalizes the request with an error.
+#[test]
+fn legacy_mtp_burst_declines_a_failing_exactness_verdict_before_drafter_io() {
+    use crate::models::qwen4_exp::parity_tests::{fixture, tiny_model};
+
+    let _runtime = crate::initialize_runtime();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    // A width no other test probes or seeds: the verdict cache is process-wide.
+    let block_size = 29;
+    let qwen4 = tiny_model(&fixture("model"));
+    let key = crate::models::speculative_exactness::ProbeKey {
+        block_size,
+        hidden_size: qwen4.config().raw.hidden_size as u32,
+        num_hidden_layers: qwen4.config().raw.num_hidden_layers as u32,
+    };
+    crate::models::speculative_exactness::seed_decision_for_test(key, false);
+    assert!(!qwen4.mtp_exactness_allows(block_size as usize));
+    let model = crate::LoadedModel::Qwen4ExpVLM(crate::vision::Qwen4ExpVLModel {
+        text_model: qwen4,
+        vision_encoder: None,
+        text_only_path: None,
+        processor: crate::vision::processors::qwen2_vl::Qwen2VLProcessor::new_with_norm(
+            16, 2, 2, [0.5; 3], [0.5; 3],
+        ),
+        image_token_id: 0,
+        video_token_id: 0,
+        vision_start_token_id: 0,
+        spatial_merge_size: 2,
+    });
+    let dispatch = crate::server::SpeculativeDispatch::Mtp {
+        draft_model_path: std::path::PathBuf::from(
+            "/nonexistent/mlxcel-4228-dispatch-test/must-not-load-drafter",
+        ),
+        block_size,
+        block_size_source: crate::cli::draft_block_policy::BlockSizeSource::Override,
+        user_requested_explicit_kind: true,
+    };
+    let mut slot = WorkerDrafterSlot::from_dispatch(&dispatch);
+    let tokenizer = crate::tokenizer::MlxcelTokenizer::stub();
+    let (seq, events) = make_test_sequence();
+    let expected_prompt = seq.prompt_tokens.clone();
+    let ctx = super::speculative_burst::BurstContext {
+        layer_state: None,
+        model: &model,
+        tokenizer: &tokenizer,
+        drafter_slot: &mut slot,
+        dispatch: &dispatch,
+        profile_probe_rounds: 0,
+        prefill_chunk_size: 512.into(),
+        prefill_boundary: mlxcel_core::prefill_plan::PrefillSplits::NONE,
+        context_bound: Default::default(),
+        prefill_boundaries: Vec::new(),
+        prefill_capture: None,
+    };
+    let request = match super::speculative_burst::try_run_burst_b1(ctx, seq) {
+        Err(request) => request,
+        Ok(_) => panic!("a failing exactness verdict must return the request for classic decode"),
+    };
+    assert!(matches!(request.state, SequenceState::Queued));
+    assert_eq!(request.prompt_tokens, expected_prompt);
+    assert!(request.prefill_start.is_none());
+    assert!(request.generated_tokens.is_empty());
+    assert!(
+        slot.drafter_ref().is_none(),
+        "the drafter must not be loaded"
+    );
+    assert!(events.try_recv().is_err());
 }
 
 /// Record `exact` as the memoized block-versus-chain verdict for `model` at
@@ -271,6 +462,7 @@ fn qwen35_batched_dflash_declines_a_failing_exactness_verdict_before_drafter_io(
         prefill_boundary: mlxcel_core::prefill_plan::PrefillSplits::NONE,
         context_bound: Default::default(),
         prefill_boundaries: Vec::new(),
+        prefill_capture: None,
     };
     let requests = match super::speculative_burst::try_run_burst_batched(ctx, vec![first, second]) {
         Err(requests) => requests,

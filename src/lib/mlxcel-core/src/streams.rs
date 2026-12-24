@@ -15,7 +15,7 @@
 //! Stream-selection wrappers for generation-time pipelining.
 //!
 //! Generation owners ([`crate::engine::DirectEngine`] and the server-side
-//! `BatchScheduler`) create a dedicated MLX stream up front and install
+//! `BatchScheduler`) take a dedicated MLX stream up front and install
 //! it as the default for the worker thread that drives the generation
 //! loop. Until that stream was a plain
 //! `mlx::core::new_stream(Device::gpu)` instance, which means every
@@ -30,7 +30,9 @@
 //! now hold a `ThreadLocalStream` and resolve it on the worker thread
 //! at install time, so dispatch and synchronization always pair up on
 //! the same per-thread stream regardless of which thread constructed
-//! the generator.
+//! the generator. Both take the process-wide handle of
+//! [`shared_thread_local_generation_stream`], so owners rebuilt on one
+//! thread keep one stream.
 //!
 //! See `docs/bridge-overhead-microbench.md` for the per-op cost
 //! microbench used to validate that this change is at worst a no-op
@@ -58,7 +60,12 @@ use crate::ffi::{MlxStream, MlxThreadLocalStream};
 /// to bind its dedicated per-thread stream as the default for
 /// subsequent MLX dispatches on that thread.
 ///
-/// Used by: BatchScheduler, AudioWorker, embedding and rerank workers, Kokoro
+/// A thread keeps every stream it resolves until it exits, so a caller that
+/// is rebuilt on a long-lived thread should use
+/// [`shared_thread_local_generation_stream`] instead (issue #4357).
+///
+/// Used by: AudioWorker, the embedding, rerank, image, realtime and decision
+/// workers, Kokoro tests
 pub fn new_thread_local_generation_stream() -> Option<UniquePtr<MlxThreadLocalStream>> {
     if ffi::default_device_is_gpu() {
         Some(ffi::new_thread_local_stream_gpu())
@@ -73,13 +80,18 @@ pub fn new_thread_local_generation_stream() -> Option<UniquePtr<MlxThreadLocalSt
 /// call returns the same underlying handle, so successive generators run
 /// on one thread resolve to one MLX stream, as mlx-lm's module-level
 /// `generation_stream` does. MLX registers a fresh stream (a new command
-/// queue that is never freed) for every new handle a thread resolves. On M1
-/// Ultra, command-r7b pp512/tg128, a second generator on a fresh stream paid
-/// about 25 ms in prefill and 20-40 ms at the start of decode; on the shared
-/// stream it pays neither. Different threads still resolve different
+/// queue) for every new handle a thread resolves and keeps it until the
+/// thread exits: Metal and CUDA then free it (never on the main thread), and
+/// ROCm gives it to the next stream (issue #4256). A server worker thread
+/// lives as long as the server, so a handle per idle-sleep wake grew without
+/// bound (issue #4357).
+///
+/// On M1 Ultra, command-r7b pp512/tg128, a second generator on a fresh stream
+/// paid about 25 ms in prefill and 20-40 ms at the start of decode; on the
+/// shared stream it pays neither. Different threads still resolve different
 /// streams, so dispatch and synchronization stay paired per thread.
 ///
-/// Used by: DirectEngine
+/// Used by: DirectEngine, BatchScheduler
 pub fn shared_thread_local_generation_stream() -> Option<UniquePtr<MlxThreadLocalStream>> {
     if ffi::default_device_is_gpu() {
         Some(ffi::shared_thread_local_stream_gpu())
@@ -92,6 +104,7 @@ pub fn shared_thread_local_generation_stream() -> Option<UniquePtr<MlxThreadLoca
 /// and install it as the default stream for that thread.
 ///
 /// This is the worker-thread-side counterpart of
+/// [`shared_thread_local_generation_stream`] and
 /// [`new_thread_local_generation_stream`]: the generator owner is
 /// typically constructed on a control thread, then later runs on a
 /// dedicated worker thread. Calling this method **on the worker thread**

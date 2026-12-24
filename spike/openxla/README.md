@@ -25,12 +25,12 @@ integration) are out of scope here.
 
 ## Setup (Linux aarch64, CPU target)
 
+`setup-oracle.sh` creates `~/.venvs/mlxcel-oracle` (or the directory you name) with exactly the versions in `requirements.lock`, or reports the existing one. It prints the `MLXCEL_ORACLE_PYTHON` line that `scripts/xla/validate_arch.sh` and the other gates read.
+
 ```bash
-uv venv --python 3.12 .venv
-uv pip install --python .venv torch --index-url https://download.pytorch.org/whl/cpu
-uv pip install --python .venv jax numpy safetensors huggingface-hub flatbuffers \
-    transformers iree-base-compiler iree-base-runtime
-# reproduce the exact pins instead with:  uv pip install --python .venv -r requirements.lock
+eval "$(bash spike/openxla/setup-oracle.sh)"    # from the repository root
+ln -s ~/.venvs/mlxcel-oracle spike/openxla/.venv # for the commands below, which use .venv
+cd spike/openxla
 
 # bf16 weights (ungated mirror, ~2.5 GB)
 .venv/bin/python -c "from huggingface_hub import snapshot_download; \
@@ -118,7 +118,35 @@ scripts/rocm_gpu_guard.sh --hold -- target/release/examples/xla_ssm_model_check 
 
 ### Near-tie rule for reduced-precision runs (issue #3343)
 
-`oracle_continuation.py --top2` also records the oracle's runner-up id and its top-1 minus top-2 logit gap at every generated position (`ref_top2_ids`, `ref_top2_gaps`). `near_tie_check.py` judges a stream against that oracle: token-exact passes, and a stream that leaves the oracle at a position whose gap is below `--tolerance` (default 0.01) is reported as a near-tie (exit 3). Only the first divergence counts. The stream is given as `--ids`, `--ids-json`, or text (`--text`, `--text-file`, optionally `--mlxcel-cli` for captured `mlxcel generate` output); text needs `--model` as a local checkpoint directory and never downloads a tokenizer. `test_near_tie_check.py` covers the judge without a model (`python3 -m unittest spike/openxla/test_near_tie_check.py`). The IREE-Metal Mamba2 results that use it are in `FINDINGS_ssm.md`.
+`near_tie_check.py` judges a stream against the oracle JSON of `oracle_continuation.py`: token-exact exits 0, a near-tie at the first divergence exits 3, and anything else exits 1. It applies the rule of the next section, which needs the logits of both sides, so give the stream as the JSON of `xla_traj_dump` (`--ids-json`). Plain ids (`--ids`) and text (`--text`, `--text-file`, optionally `--mlxcel-cli` for captured `mlxcel generate` output) carry no logits: they can show an exact stream, and a divergence in them is "not judged". Text needs `--model` as a local checkpoint directory and never downloads a tokenizer. `test_near_tie_check.py` covers the judge without a model. The IREE-Metal Mamba2 results in `FINDINGS_ssm.md` used the earlier rule, which looked at the oracle's margin only (below 0.01).
+
+### Judging a divergence in the oracle gate (issue #4248)
+
+HF transformers is a reference, not ground truth, so gate 1 of `scripts/xla/validate_arch.sh` does not call a token mismatch a defect. When `xla_oracle_check` meets one, it restarts the single-sequence engine behind the reference's own token, so every step is compared, and it then replays the reference stream through the logits-returning graphs to print the margins and the top five candidates of both sides. The rule is in `src/lib/mlxcel-xla/src/divergence.rs`:
+
+- Near-tie: both sides have the same two best tokens, those are the two that were picked, and both top-1 minus top-2 margins are below `--near-tie-margin` (default 0.05 logits, about three f16 rounding steps at a logit of 16 to 32). One side's margin is not enough, because a defect that lifts a token to the top looks like a tie on the side that has it.
+- Not judged: a side recorded no logits for the step.
+- Needs analysis: everything else. Compare both candidate lists, the checkpoint's own modeling code and the MLX path before deciding which side is wrong.
+
+A stream that only diverges at near-ties passes, with the divergences in the output. Any other divergence fails the gate. The candidate-set rule comes from epic #566. A final logit cap (30 on Gemma 4) shrinks margins, so they are compared with the cap undone, and logits so close to the cap that one f16 step spans the margin need analysis.
+
+Limits:
+
+- The XLA logits come from the engine the server uses, whose f16 values can differ from the compared single-sequence engine's in the last bits. The single-sequence engine's own margin is not seen, so a step where HF and the server engine both tie can pass while that engine is further off.
+- A restart checks the next step by prefill, so it shortens continuous decoding. The gate prints the longest unbroken decode run (39 for 40 steps without a divergence); it does not change the verdict.
+- On platforms other than Linux an IREE compiler still outlives a killed gate.
+- On Linux the compiler can still outlive it when `iree-compile` comes from a Debian `dist-packages` layout, is set through `IREE_TOOL_PATH`, or is a wrapper such as `iree_dump_wrapper.sh`; the GPU lock is released in these cases. The tools that `native_qmv.rs` (hipcc) and `examples/xla_gemma3n_sscp_conv_oracle.rs` start with a plain `Command` can outlive it too, and they keep the lock until they exit.
+- SIGHUP (a closed terminal) stops `oracle_continuation.py` without its cleanup and leaves the dequantized f32 copy in the temporary directory.
+
+The oracle records these logits on every run, and `xla_traj_dump` does too. `--top2` is still accepted and does nothing. Pass `--require-hf-oracle` (or `MLXCEL_REQUIRE_HF_ORACLE=1`) to refuse the fallback to an XLA f32 self-comparison, which cannot catch a wrong graph. A reused `--oracle` file is refused when it records another model name or token count, and with `--require-hf-oracle` also when it records none.
+
+The gate asks a question in the checkpoint's chat template, or continues "The capital of France is" for a checkpoint without one. `--prompt` replaces both and is used as written. The prompt gets a BOS exactly when `mlxcel generate` would add one, never a second one. A bare sentence can send both sides of an instruction-tuned model into repeating a word, which almost any graph would match; the summary marks such a reference as weak, and `--require-hf-oracle` makes it fail.
+
+```bash
+scripts/xla/validate_arch.sh --model models/gemma-4-e2b-it-4bit --device cuda --single-only --require-hf-oracle
+```
+
+The oracle runs the text model only. It loads the quantized Gemma 4 MLX checkpoints (E2B, E4B, 12B, 26B-A4B, 31B) by renaming the text tensors and dropping the vision and audio ones. An unquantized checkpoint is given to HF as it is, so an unquantized MLX export, whose names HF does not know, is refused. The script stops if HF did not receive a text weight. An f32 copy takes about four bytes per parameter in the temporary directory and again in host memory, so check `df` and `free -g` before running a large checkpoint. `test_oracle_continuation.py` covers the script without a model.
 
 ## Run
 

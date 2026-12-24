@@ -1,11 +1,8 @@
 # Technical Report: PR #2236 - Skip the Dequant LRU for GEMMs Routed Above the WMMA Ceiling
 
 **Date**: 2026-10-08
-
 **Status**: Implemented and verified on the gfx1151 host (ROCm/HIP); branch commits `8964f610` (code) and `79a8c9bb` (docs), rebased onto origin/main `6dbfe7d7`, merged after the full `make verify-rocm` gate. Closes #2151. Follow-up: #2232.
-
 **Languages**: HIP/C++ (ROCm overlay `qmm.hip`, `rocm.h`, `no_rocm.cpp`; mlxcel-core bridge `mlx_cxx_bridge.cpp`, `mlx_cxx_bridge.h`), Rust (mlxcel-core `lib.rs`, new `rocm_qmm_cache.rs`; new `tests/rocm_qmm_dequant_cache.rs`), Markdown (`LOCAL_FIXES.md`, `docs/environment-variables.md`, `docs/benchmark_results/versions/v0.8.0.md#rocm-bf16-qmm-route-gfx1151-2026-09-30`)
-
 **Risk Level**: Low. The ceiling-routed GEMM runs the same dequantize kernel and the same hipBLASLt GEMM as before; only the cache lookup and insert are skipped, and the logit traces are byte-identical. The f16 and non-WMMA callers of the cached route keep the cache unchanged. The new counters are relaxed atomics bumped once per GEMM on the dequantize route, and the cache refactor moves the existing statics into one struct without changing the eviction rule.
 
 ## Executive Summary

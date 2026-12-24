@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-11
 **Author**: mlxcel maintainers
-**Reviewer**: implementation review cycle (implementation review, security and performance review, finalization)
 **Status**: Completed on Metal (M1 Ultra). CUDA compiled and linked in CI (GB10, sm_121); no CUDA test or inference ran. M5 Max not measured.
 **Languages**: C++, Rust, CMake, YAML
 **Risk Level**: Medium-High (every MLX-owned kernel and host path moves by 99 upstream commits; measured on one GPU generation)

@@ -1891,6 +1891,93 @@ impl XlaReferenceEngine {
     }
 }
 
+/// The logits behind each greedy step of a fixed token stream, for judging a
+/// divergence between [`XlaReferenceEngine`] and an external oracle
+/// (issue #4248).
+///
+/// The reference engine's graphs return argmax token ids only, so this replays
+/// the stream on the ragged engine the server uses, whose graphs return
+/// logits. The two engines lay out their projections differently, so logits
+/// can differ in the last bits: a tie the reference engine broke one way can
+/// come out the other way here.
+#[cfg(feature = "iree")]
+pub struct XlaTeacherForcedLogits {
+    engine: IreeRaggedLlama,
+}
+
+#[cfg(feature = "iree")]
+impl XlaTeacherForcedLogits {
+    /// Load the replay engine for `model_path` on `device`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the underlying load/compile failures.
+    pub fn load(model_path: &Path, device: &str) -> Result<Self, String> {
+        let context_capacity = crate::context_capacity_from_env()?;
+        Ok(Self {
+            // `RAGGED_B_VALUES` starts at 4; the other rows stay idle.
+            engine: IreeRaggedLlama::load(model_path, device, 4, context_capacity)?,
+        })
+    }
+
+    /// The model's cap on its final logits, see
+    /// [`NearTieRule::softcap`](crate::NearTieRule::softcap).
+    #[must_use]
+    pub fn final_logit_softcap(&self) -> Option<f32> {
+        self.engine.final_logit_softcap()
+    }
+
+    /// Prefill `prompt`, feed `stream` token by token, and call
+    /// `visit(step, logits)` with the logits that predict `stream[step]`.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an empty prompt or a stream past the context capacity, and
+    /// propagates prefill / decode failures.
+    pub fn replay(
+        &mut self,
+        prompt: &[i32],
+        stream: &[i32],
+        mut visit: impl FnMut(usize, &[f32]),
+    ) -> Result<(), String> {
+        validate_request_capacity(prompt.len(), stream.len(), self.engine.context_capacity())
+            .map_err(|err| err.to_string())?;
+        if stream.is_empty() {
+            return Ok(());
+        }
+        let (b_max, vocab) = (self.engine.b_max(), self.engine.vocab());
+        visit(0, &self.engine.prefill_slot_logits(0, prompt)?);
+        for (step, &token) in stream.iter().enumerate().take(stream.len() - 1) {
+            let position = i32::try_from(prompt.len() + step)
+                .map_err(|_| "replay position does not fit i32".to_string())?;
+            let row = |value: i32| {
+                let mut row = vec![0; b_max];
+                row[0] = value;
+                row
+            };
+            let (modes, tokens, positions) = (vec![0; b_max], row(token), row(position));
+            let logits = match self.engine.position_mode() {
+                PreparedPositionMode::OneD => self
+                    .engine
+                    .decode_ragged_logits_with_modes(&modes, &tokens, &positions, &positions)?,
+                // A text token advances the three axes together.
+                PreparedPositionMode::Mrope3D => {
+                    let coordinates: Vec<[i32; 3]> =
+                        positions.iter().map(|&position| [position; 3]).collect();
+                    self.engine.decode_ragged_mrope_logits_with_modes(
+                        &modes,
+                        &tokens,
+                        &coordinates,
+                        &positions,
+                    )?
+                }
+            };
+            visit(step + 1, &logits[..vocab]);
+        }
+        Ok(())
+    }
+}
+
 /// Final-position logits of one embeddings prefill, for numeric parity gates
 /// against an eager reference (issue #2781).
 ///

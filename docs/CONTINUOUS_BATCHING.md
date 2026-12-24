@@ -6,6 +6,28 @@ and streams each request's tokens as they are produced. This document covers the
 batching scheduler, how it uses the paged KV cache, and the disaggregated
 serving roles that split prefill and decode across processes.
 
+## Contents
+
+- [Continuous batching](#continuous-batching)
+  - [Serving-throughput defaults](#serving-throughput-defaults)
+  - [Token-exactness: `mlxcel run` and the server](#token-exactness-mlxcel-run-and-the-server)
+  - [Seeded sampling does not depend on the batch](#seeded-sampling-does-not-depend-on-the-batch)
+  - [One prefill plan, and when a prompt-cache hit reproduces a miss](#one-prefill-plan-and-when-a-prompt-cache-hit-reproduces-a-miss)
+  - [Decode headroom under a tight budget (`--kv-admission-watermark`)](#decode-headroom-under-a-tight-budget---kv-admission-watermark)
+  - [How a chunked prefill shares ticks with decode (`--prefill-grant-interval`)](#how-a-chunked-prefill-shares-ticks-with-decode---prefill-grant-interval)
+  - [A per-step token budget (`--max-num-batched-tokens`)](#a-per-step-token-budget---max-num-batched-tokens)
+  - [Mapping from vLLM and SGLang options](#mapping-from-vllm-and-sglang-options)
+  - [Bounding the batched-prefill transient (`--max-batch-prefill-tokens`)](#bounding-the-batched-prefill-transient---max-batch-prefill-tokens)
+  - [Paged decode and the prompt-prefix cache](#paged-decode-and-the-prompt-prefix-cache)
+  - [Speculative decoding under continuous batching](#speculative-decoding-under-continuous-batching)
+  - [Prompt lookup under continuous batching](#prompt-lookup-under-continuous-batching)
+  - [A full model as the drafter under continuous batching](#a-full-model-as-the-drafter-under-continuous-batching)
+- [Disaggregated serving](#disaggregated-serving)
+  - [Multi-node routing, load balancing, and failover](#multi-node-routing-load-balancing-and-failover)
+  - [Example: three processes on localhost](#example-three-processes-on-localhost)
+  - [Scope and limitations](#scope-and-limitations)
+  - [Mixed full/sliding cache families](#mixed-fullsliding-cache-families)
+
 ## Continuous batching
 
 The scheduler keeps up to `--parallel` sequences active at once. Each step it
@@ -270,13 +292,13 @@ context-sizing note in [environment-variables.md](environment-variables.md)).
 
 ### Seeded sampling does not depend on the batch
 
-A request that sets `seed` and samples with no truncation filter (temperature above 0, no `top_k`, `top_p` at 1, no `min_p`, and none of top-n-sigma, p-less, typical-p, XTC, mirostat, dynamic temperature or adaptive-p) draws its tokens with Gumbel noise keyed by the seed, the token's absolute position (prompt length plus generated index) and the token id (issue #4135, `mlxcel_core::sampling_keyed`). It does not read MLX's process-global key sequence, so with identical logits the same seed gives the same continuation whether the request decodes alone or shares its steps with other rows (seeded or not), whichever prefill chunking ran, through the lookahead pipeline and replayed decode graphs, and whatever draft count a prompt-lookup or DFlash sampled verify round proposed: a proposal is accepted exactly when it equals the keyed draw at its position. The server's default filters count: a request that omits `top_k`, `top_p` or `min_p` gets the server default, which is the model's `generation_config.json` sampler when it has one and otherwise the llama-server defaults (`--top-k 40`, `--top-p 0.95`, `--min-p 0.05`), so a seeded request is in scope only when its effective values are off (set `top_k: 0`, `top_p: 1` and `min_p: 0` in the request, or start the server with those flags). Token bias, the history penalties and a grammar mask still apply, before the draw. The draw is an exact sample of `softmax(logits / T)` and is built from MLX ops (Threefry with one key per row, then the Gumbel-max transform), so it needs no per-backend kernel; its tests have run on CUDA, and Metal and ROCm have not been measured yet.
+A request that sets `seed` and samples with no truncation filter (temperature above 0, no `top_k`, `top_p` at 1, no `min_p`, and none of top-n-sigma, p-less, typical-p, XTC, mirostat, dynamic temperature or adaptive-p) draws its tokens with Gumbel noise keyed by the seed, the token's absolute position (prompt length plus generated index) and the token id (issue #4135, `mlxcel_core::sampling_keyed`). It does not read MLX's process-global key sequence, so with identical logits the same seed gives the same continuation whether the request decodes alone or shares its steps with other rows (seeded or not), whichever prefill chunking ran, through the lookahead pipeline and replayed decode graphs, and whatever draft count a prompt-lookup or DFlash sampled verify round proposed: a proposal is accepted exactly when it equals the keyed draw at its position. The server's default filters count: a request that omits `top_k`, `top_p` or `min_p` gets the server default, which is the model's `generation_config.json` sampler when it has one and otherwise the llama-server defaults (`--top-k 40`, `--top-p 0.95`, `--min-p 0.05`), so a seeded request is in scope only when its effective values are off (set `top_k: 0`, `top_p: 1` and `min_p: 0` in the request, or start the server with those flags). Token bias, the history penalties and a grammar mask still apply, before the draw. The draw is an exact sample of `softmax(logits / T)` and is built from MLX ops (Threefry with one key per row, then the Gumbel-max transform), so it needs no per-backend kernel; its tests have run on CUDA and Metal, and ROCm has not been measured yet. The seeded alone-versus-concurrent check (`seed` fixed, temperature 0.8, `top_k: 0`, `top_p: 1.0`, `min_p: 0`, classic decode, qwen3-4b-4bit) gave identical tokens on Metal (#4168); CUDA and ROCm have not been measured for that check.
 
-The guarantee holds up to logit numerics. Batched logits are not bit-identical to B=1 without batch-invariant kernels (see above), and a token whose top two scores sit within that rounding can still differ. Unseeded requests, and seeded requests with a filter, keep the global key sequence as before, so their output still depends on batch composition. MTP speculative decoding (the `*_mtp_target` models) is keyed the same way (#4154): a keyed request draws its first token at the prompt length and every verify position at that position's own key, so given the same logits it emits the tokens plain keyed decode emits, for any draft count and alone or inside a batched MTP window. Before #4154 an MTP verify took the argmax at every position whatever the sampler, so a sampled MTP request followed the argmax after its first token; a keyed request now samples every token, accepts a draft only when it equals the keyed draw, and so accepts fewer drafts than a greedy request. A keyed request also runs no classic-step fallback (#3425) and no tree round (`MLXCEL_MTP_TREE`), because those steps take the argmax. Three limits remain. Keying holds the draw fixed, not the logits: an MTP verify forward scores the whole block in one pass, and its logits need not equal single-token decode's (on gemma-4-12b-it-4bit they differed by up to 0.44 nats at the first verify position, cause not determined), so on a real model a seeded MTP request can diverge from classic decode of the same request, and from its own run next to other requests, wherever that difference changes the keyed draw's winner. An MTP verify applies the token bias but not the history penalties (also at temperature 0), so a keyed request with a repetition, frequency, presence or DRY penalty matches plain decode only at its first token. An unseeded or filtered MTP request still takes the argmax after its first token (unchanged from before #4154). The MTP drafters' own proposals above temperature 0 still read the global key sequence; they decide which drafts are accepted, never which tokens are emitted. Seeded output changed with this: a seed reproduces the same tokens as before only for the filtered configurations.
+The guarantee holds up to logit numerics. Batched logits are not bit-identical to B=1 without batch-invariant kernels (see above), and a token whose top two scores sit within that rounding can still differ. Unseeded requests, and seeded requests with a filter, keep the global key sequence as before, so their output still depends on batch composition. The exceptions are the DFlash windows, where a seeded request with a filter does not depend on the other rows. In a window of Muse Glimmer requests with the assistant drafter (#4306) such a request takes the first token it would take alone, then restarts the key sequence from its seed and the token's position before each later draw, so its text depends on neither the other rows nor on which rounds the window drafted, but it is not the text of the same request alone. A window of equal-length prompts (the Qwen 3.5 DFlash path, #4356) draws the first token the same way; its later tokens are the target's argmax, because that drafter does not sample its verify rows, so they do not depend on the seed. A filtered seeded request that runs alone, with a DFlash or DFlash2 drafter that samples its verify rows, takes one draw per token from the key sequence its seed starts, so it repeats, on the server and in `mlxcel generate --draft-model` alike (offline since #4356), and up to logit numerics it prints classic decode's text. MTP speculative decoding (the `*_mtp_target` models) is keyed the same way (#4154): a keyed request draws its first token at the prompt length and every verify position at that position's own key, so given the same logits it emits the tokens plain keyed decode emits, for any draft count and alone or inside a batched MTP window. Before #4154 an MTP verify took the argmax at every position whatever the sampler, so a sampled MTP request followed the argmax after its first token; a keyed request now samples every token, accepts a draft only when it equals the keyed draw, and so accepts fewer drafts than a greedy request. A keyed request also runs no classic-step fallback (#3425) and no tree round (`MLXCEL_MTP_TREE`), because those steps take the argmax. Three limits remain. Keying holds the draw fixed, not the logits: an MTP verify forward scores the whole block in one pass, and its logits need not equal single-token decode's (on gemma-4-12b-it-4bit they differed by up to 0.44 nats at the first verify position, cause not determined), so on a real model a seeded MTP request can diverge from classic decode of the same request, and from its own run next to other requests, wherever that difference changes the keyed draw's winner. An MTP verify applies the token bias but not the history penalties (also at temperature 0), so a keyed request with a repetition, frequency, presence or DRY penalty matches plain decode only at its first token. An unseeded or filtered MTP request still takes the argmax after its first token (unchanged from before #4154). The MTP drafters' own proposals above temperature 0 still read the global key sequence; they decide which drafts are accepted, never which tokens are emitted. Seeded output changed with this: a seed reproduces the same tokens as before only for the filtered configurations.
 
 ### One prefill plan, and when a prompt-cache hit reproduces a miss
 
-Since #2170 the CLI generator and the scheduler prefill through one `PrefillPlan` (`mlxcel_core::prefill_plan`): the adopted prompt-cache prefix is skipped, a snapshot family's chat prompt is split once at its history boundary (#1143, one unpadded forward, the point the prompt cache snapshots), the rest is cut into chunk pieces, and a piece is tile-padded on M5+ hardware only where the model opts in. The direct engine and an otherwise idle server use 2048. While another sequence is decoding, the server uses 512; an explicit `--prefill-chunk-size` (or `--batch-size` / `LLAMA_ARG_BATCH`) or `MLXCEL_PREFILL_CHUNK` pins both states. The scheduler runs one piece per tick and rebuilds the continuation from the live cursor, so the chunk may change safely when the decode batch empties or becomes active. The Gemma 4 MTP burst remains on the alone value and takes its row-wise prefill ranges from the same plan. The chunk travels as a `PrefillChunk`, the size together with the short-tail merge decision (`PrefillChunk::decide_on`: Metal, the adaptive default, the default size), so the speculative bursts that rebuild the classic partition (Gemma 4 and Qwen4-Exp MTP, DFlash, Raon-1, Inkling 2) merge exactly where classic decode does (#3052).
+Since #2170 the CLI generator and the scheduler prefill through one `PrefillPlan` (`mlxcel_core::prefill_plan`): the adopted prompt-cache prefix is skipped, a snapshot family's chat prompt is split once at its history boundary (#1143, the point the prompt cache snapshots; the span before it is cut into unpadded pieces of at most the chunk size, #3045), the rest is cut into chunk pieces, and a piece is tile-padded on M5+ hardware only where the model opts in. The direct engine and an otherwise idle server use 2048. While another sequence is decoding, the server uses 512; an explicit `--prefill-chunk-size` (or `--batch-size` / `LLAMA_ARG_BATCH`) or `MLXCEL_PREFILL_CHUNK` pins both states. The scheduler runs one piece per tick and rebuilds the continuation from the live cursor, so the chunk may change safely when the decode batch empties or becomes active. The Gemma 4 MTP burst remains on the alone value and takes its row-wise prefill ranges from the same plan. The chunk travels as a `PrefillChunk`, the size together with the short-tail merge decision (`PrefillChunk::decide_on`: Metal, the adaptive default, the default size), so the speculative bursts that rebuild the classic partition (Gemma 4 and Qwen4-Exp MTP, DFlash, Raon-1, Inkling 2) merge exactly where classic decode does (#3052).
 
 Two prefills of the same prompt that forward the same pieces from the same KV state are bitwise identical under `MLXCEL_SDPA_DETERMINISTIC=1`. Two that partition the prompt differently are not: the CUDA quantized matmul routes a forward of fewer than 8 rows to the per-row `qmv` kernel and larger ones to the tiled `qmm` kernel, attention over a short query block tiles differently from the full causal pass, and the two reduce in different orders, so KV and logits differ in the last bit and a greedy stream can flip at a near-tie token. The split at the history boundary, `--prefill-chunk-size`, and a prompt-cache hit (which forwards only the suffix after the adopted prefix) are all partitions.
 
@@ -336,6 +358,8 @@ A completion snapshot used to break that guarantee outright (#3040). It was take
 
 A speculative (`--model-draft`) chat turn whose B=1 slice runs on Mellum, Nemotron-H (text or Nano Omni) or Qwen 3.5 stores the history-boundary snapshot classic serving stores (#3922). The burst runs its prefill inside the drafter target, over the sequence state borrowed from the pool for the whole first slice, so the scheduler hands the target a capture for the history boundary before it borrows the pool: the target copies the state right after the prefill piece that ends at the boundary, and the scheduler stores the copy through the classic insert path, keyed by the history tokens, before the first slice can finish. The next chat turn resumes from it as it does after classic decode. The capture only reads the state, but it needs a piece that ends at the boundary. Mellum (like Gemma 4) already split its burst prefill at the classic plan's snapshot boundaries. Nemotron-H prefilled in chunk pieces only and Qwen 3.5 in one forward, so a chat prompt's burst prefill on those two now also splits at the system-prompt root, the history boundary and the periodic checkpoints, the boundaries the classic plan splits at. That moves their burst partition onto the classic one (Qwen 3.5 still prefills each segment in one forward, where the classic plan cuts a segment longer than the prefill chunk into chunk pieces); a raw completion keeps the old partition unless periodic checkpoints are configured (`--checkpoint-min-step`). Measured on GB10 with `MLXCEL_SDPA_DETERMINISTIC=1`, `Mellum2.1-12B-A2.5B-Thinking-MTP` with `--model-draft` pointing at itself and `MLXCEL_ENABLE_MTP_B1=1`, a three-turn chat with a 2,354-token first turn (past the 1,024-token window): turns 2 and 3 cached 2,351 and 2,365 tokens (0 and 0 before), and every turn's reply was byte-identical to a classic server's (#1201). The other speculative paths capture no boundary: the B>1 batched burst, the legacy run-to-completion burst (`MLXCEL_MTP_TICK_SLICE=0`) and the other drafter targets. A chat turn with a boundary on a snapshot family stores no end-of-generation snapshot on any of them (#3934), so on those paths the next chat turn resumes only from a boundary snapshot an earlier request stored (a regenerated turn, or a turn first served classically), or prefills cold. Before #3934 they stored the end-of-generation snapshot, and a state whose layers can be cut back restored it truncated to the shared prefix (the same Mellum setup reused 156 and 170 tokens of a 156-token chat before #3922, rows that included decode-written state); that reuse is gone, the same trade #3040 made for classic serving. The B>1 batched burst stores nothing for a raw completion either: neither its MTP nor its DFlash arm is handed the rows' pool state (the adapters build their own caches from the prompts), so a row's pool entry reads offset 0 and the donation is declined as `state_offset_mismatch` (read from the code, not measured). Raw `/v1/completions` chains on the B=1 and legacy paths still store and reuse the end-of-generation entry (Nemotron 3.5 Super VL NVFP4: 537 and then 600 tokens). The server logs a chat turn that captured no boundary once per process at INFO (`a speculative (--model-draft) chat turn stores no history-boundary snapshot, and no end-of-generation entry either`); a burst that stored its boundary snapshot does not log it.
 
+Qwen3.8-Flash-Next and Qwen4-35B-A3B (`qwen4_exp`) take the same capture on the B=1 slice and on the legacy burst, and go one step further (#4228): a request without a history boundary (a first chat turn, a raw completion) stores the state at the prompt end, as `insert_prompt_end_snapshot` does on a classic finish (#3040), and its finish stores no end-of-generation entry. Without this, a two-turn chat on GB10 differed from a classic server on turn 2. The classic turn 1 stored its 34-token prompt end, and the #1144 warm-up restored it and prefilled the 51-token reply delta to the 85-token history of turn 2. The MTP turn 1 stored an 80-token end-of-generation entry written by verify and rollback, the warm-up restored that and prefilled only 5 tokens, and turn 2 adopted the same 85 tokens with different state. The other capture families keep the end-of-generation entry for a request without a boundary, so a raw completion chain still reuses it there.
+
 | Live-replies replay, `--verify` (M3 Ultra, `--turn-tokens 3072 --edit-turn 9 --edit-target 8`, `MLXCEL_PROMPT_CACHE_SYSTEM_ROOT=1`) | match cold | unedited-turn TTFT | TTFT total |
 |---|---|---|---|
 | `MLXCEL_PROMPT_CACHE_DECODED_TAIL=1` (end-of-generation snapshot) | 3 of 16 | 2.62 to 3.08 s | 70.00 s |
@@ -359,7 +383,6 @@ A hash of each of the 126 tensors in the stored 35-token snapshot, taken by a te
 
 Known limitations of the plan, recorded for the epic's end-of-run measurement:
 
-- The history segment of a snapshot family's prefill (the span before the history boundary, #1143) is always one unchunked forward, whatever `--prefill-chunk-size` says. With periodic checkpoints on (#2885), it is instead one forward per checkpoint interval. This predates the plan (it has been the case since #1143), and the plan keeps it because the segment is where the prompt cache snapshots the model state. A long chat history on a snapshot family therefore prefills as one forward that does not interleave with concurrent decode ticks; only the pieces after the boundary do.
 - PR #2226 measured the tradeoff that the adaptive default resolves: with four Llama-3.2-1B 4-bit streams decoding and an 8192-token request admitted, 2048 produced 127.9–128.9 ms stream ITL p95 during admission and 1903–2060 ms admitted-request TTFT; 512 produced 55.8–56.4 ms ITL p95 and 3768–4067 ms TTFT (three rounds). The scheduler therefore uses 512 only while `active_batch` is non-empty and returns to 2048 when the decode streams finish (#2228).
 
 The shipped policy passed its fresh-release GB10 acceptance run: three
@@ -900,10 +923,14 @@ free: on the validation pairing the strict alternation cost roughly 27% of
 the combined two-request aggregate decode throughput, so
 `MLXCEL_MTP_TICK_SLICE=0` restores the legacy run-to-completion burst for
 deployments that serve speculative requests without concurrent classic traffic
-and want raw speculative throughput. DFlash B=1 and every B>1 batched burst
+and want raw speculative throughput. The legacy burst checks the same
+block-vs-chain exactness gate the slice start does (#4228), so a pairing the
+probe declines serves classic decode under either setting. DFlash B=1 and every B>1 batched burst
 still run to completion inside one tick regardless of the flag. Concurrent
 speculative requests that share a prompt length, `max_tokens`, and sampling
-config can instead run as one B>1 batched burst, but that path is experimental
+config can instead run as one B>1 batched burst (a Muse Glimmer DFlash window
+needs only the same sampling config and no prompt longer than both 4096
+tokens and the head's, #4260), but that path is experimental
 and stays behind `MLXCEL_ENABLE_MTP_BATCH` (plus
 `MLXCEL_ENABLE_MTP_BATCH_RAGGED` for mixed prompt lengths) for MTP. Queued
 speculative-eligible requests reach the burst under the default
@@ -911,7 +938,7 @@ speculative-eligible requests reach the burst under the default
 head the burst would serve skips the classic batched prefill (with classic
 rows active, queued rows keep the batched prefill so a run-to-completion burst
 per tick cannot hold their decode off), so equal-length queued DFlash requests
-run as one batched DFlash window on a target that runs batched (Qwen 3.5, and Muse Glimmer since issue #4132, whose head takes the burst path whenever a window would engage even if its B = 1 burst would not), and a head the
+run as one batched DFlash window on a target that runs batched (Qwen 3.5, and Muse Glimmer since issue #4132, whose rows may also differ in prompt length and `max_tokens` since issue #4260 and whose head takes the burst path whenever a window would engage even if its B = 1 burst would not), and a head the
 burst would only decline keeps the batched prefill. That window is not bitwise
 identical to the same requests served one at a time on Qwen 3.5: the leading
 dimension of the verify block changes which quantized-projection and SDPA
@@ -936,6 +963,41 @@ batched. It runs on CUDA for windows of up to 4 rows short enough that the
 sliding cache never compacts under a lagging row, and declines to classic
 decode otherwise; see
 [the GB10 record](benchmark_results/versions/v0.8.0.md#gemma4-mtp-batched-gb10-2026-10-07).
+
+A row-wise Gemma 4 window needs two sets of conditions. The first decides
+whether queued rows are grouped at all. A row that misses one is left out of
+the window and runs on its own (as a B=1 burst or classic decode), with no
+warning:
+
+- `MLXCEL_ENABLE_MTP_BATCH` is set. Without it a grouped window is declined
+  with an INFO line that names the variable.
+- No tick-cooperative MTP slice is active or backlogged. The slice slot is
+  taken before a window is assembled, so set `MLXCEL_MTP_TICK_SLICE=0` to keep
+  B=1 requests from holding it.
+- The rows are in the queue together and share prompt length, `max_tokens`,
+  sampling config, LoRA adapter scales and priority lane. Equal prompt length
+  is dropped when `MLXCEL_ENABLE_MTP_BATCH_RAGGED` is also set.
+- Each row qualifies for a speculative burst (no media input, structured output
+  or mirostat-style sampler), adopted no prompt-cache prefix, and requests no
+  logprobs.
+
+The second set is checked on the assembled window. Missing one sends the whole
+window to classic decode, and the first decline for each reason is logged at
+WARN with the window facts (`MTP batched dispatch declined for a row-wise
+Gemma 4 target`; repeats are DEBUG):
+
+- The host is CUDA. The row-wise batched win was measured there only, so Metal
+  and ROCm decline.
+- At most 4 rows, and every layer cache is dense FP16 (no quantized or paged
+  KV).
+- Every prompt fits the target's sliding window.
+- `max_prompt_len + block_size * (max_tokens + 1)` stays within the sliding
+  window plus the MTP rollback buffer (`clamp(block_size * 8, 32, 128)`). With
+  a 1024-token window and block size 4 that is 1056, so a 192-token prompt
+  leaves room for `max_tokens` up to 215. A request that omits `max_tokens`
+  inherits the server default, which for the default `--n-predict -1` is the
+  whole per-slot context window, so set `max_tokens` explicitly: a
+  default-budget request does not fit unless the context itself is that small.
 
 A tick-cooperative slice spans the request's whole generation, so the single
 speculative slot would otherwise be held for that entire time. Since issue
@@ -1280,6 +1342,11 @@ curl http://127.0.0.1:8300/v1/chat/completions \
   excluded from the paged handoff; the exact-prefix snapshot cache described
   above is a single-node prompt-cache optimization and is not serialized across
   disaggregated prefill/decode roles.
+- The KV of one prompt may take up to 16 GiB and has 55 seconds to reach the
+  decode node, so the link speed bounds the prompt length too. KV above 256 MiB,
+  about 2,300 tokens on Qwen3 0.6B, is sent in parts and needs a decode node of
+  the same release or later (issue #4304). See
+  [handoff size limits](distributed.md#handoff-size-limits).
 - Text-only. The router serves `POST /v1/chat/completions` and `POST /v1/completions`; multimodal requests are rejected.
 - On `/v1/completions`, three option groups are rejected with HTTP 400 because the disaggregated wire protocol does not carry the data they require: `logprobs`, any `response_format` other than `{"type": "text"}`, and explicit reasoning/thinking budgets. Requests without those fields work normally, and so does `response_format: {"type": "text"}`, which requests no constraint. The same `response_format` rule applies on `/v1/chat/completions`.
 - A forced `tool_choice` (`"required"` or a named function, #1319) is accepted on `/v1/chat/completions` rather than rejected the way `response_format` is: the router still narrows the declared tools and injects the same prompt instruction the single-node path uses, but the disaggregated wire protocol cannot carry a compiled grammar constraint to the decode node, so the call is enforced through the prompt only and is logged once at `warn`. Combining a forced `tool_choice` with a `response_format` schema on the same request still 400s, matching single-node.

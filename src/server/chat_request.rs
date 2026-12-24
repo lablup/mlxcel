@@ -80,6 +80,7 @@ use anyhow::Result;
 use tokio_util::sync::CancellationToken;
 
 use crate::multimodal::video::video_frames_lead_text;
+use crate::server::panic_report::report_join_error;
 
 use super::chat_template::{
     ChatMessage, ChatTemplateProcessor, NumberedImageTags, flatten_template_text,
@@ -778,9 +779,7 @@ async fn decode_video_part(
         )
     })
     .await
-    .map_err(|err| {
-        VideoFramesError::Rejected(format!("Video frame extraction task failed: {err}"))
-    })?
+    .map_err(|err| video_task_failure(&err))?
     .map_err(|err| VideoFramesError::Rejected(format!("Failed to load video {label:?}: {err}")))?;
     let (frames, sampled) = decoded.ok_or(VideoFramesError::Cancelled)?;
     Ok(DecodedVideoPart {
@@ -788,6 +787,14 @@ async fn decode_video_part(
         sampled,
         label,
     })
+}
+
+/// The error of a video decode task that did not return.
+fn video_task_failure(err: &tokio::task::JoinError) -> VideoFramesError {
+    VideoFramesError::Rejected(format!(
+        "Video frame extraction task failed: {}",
+        report_join_error("video decode", err)
+    ))
 }
 
 /// The blocking half of [`decode_video_part`]: decode the kept frames and

@@ -1,5 +1,10 @@
 # 기술 보고서: PR #1282 - CI에서 OpenXLA feature 조합 컴파일
 
+**작성일**: 2026-08-22
+**상태**: 완료
+**언어**: Rust, Shell, YAML
+**위험도**: 낮음
+
 ## 요약
 
 어떤 CI 잡도 XLA feature를 컴파일하지 않았고, 그 공백으로 결함 두 개가 `main`에 도달했다. self-hosted GB10 러너에서 `cuda,xla-iree`와 `xla-diagnostics`를 컴파일하는 게이트를 추가한다.

@@ -2,10 +2,9 @@
 
 **작성일**: 2026-09-03
 **작성자**: mlxcel maintainers
-**리뷰어**: implementation review cycle
 **상태**: 완료 (PR 본문에 CLI, 라이브러리, clippy, 로컬 실체크포인트 스모크가 기록돼 있다. 머지와 더 넓은 통합 게이트는 일반 PR 경로에서 진행된다)
 **언어**: Rust, Markdown
-**위험도**: Medium (`mlxcel inspect`에 새로운 기계 판독 계약이 추가되고, 캐시 미스 시 resolver 동작이 텍스트 모드와 JSON 모드에서 달라진다)
+**위험도**: 중간 (`mlxcel inspect`에 새로운 기계 판독 계약이 추가되고, 캐시 미스 시 resolver 동작이 텍스트 모드와 JSON 모드에서 달라진다)
 
 ---
 

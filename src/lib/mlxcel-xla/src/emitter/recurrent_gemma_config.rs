@@ -23,6 +23,7 @@
 //! [`ssm_rglru`](super::ssm_rglru).
 
 use super::config::{Config, NormStyle, QuantConfig, RopeScaling, WeightScheme, check_layer_count};
+use super::config_bounds::check_attention_dims;
 use super::recurrent_config::MixerKind;
 
 /// The RG-LRU mixer parameters of a RecurrentGemma config.
@@ -120,6 +121,10 @@ pub(super) fn recurrent_gemma_from_json(
     v: &serde_json::Value,
     quantization: Option<QuantConfig>,
 ) -> Result<Config, String> {
+    // transformers 5 nests the base under `rope_parameters`, which wins (#4245).
+    let mut lifted = v.clone();
+    mlxcel_core::rope_parameters::lift_rope_parameters(&mut lifted);
+    let v = &lifted;
     let get = |key: &str| v.get(key).filter(|value| !value.is_null());
     let usize_key = |keys: &[&str]| -> Result<usize, String> {
         keys.iter()
@@ -223,13 +228,9 @@ pub(super) fn recurrent_gemma_from_json(
              num_attention_heads {n_q} (head_dim defaults to hidden_size / heads)"
         ));
     }
-    if n_kv == 0 || n_kv > n_q || !n_q.is_multiple_of(n_kv) {
-        return Err(format!(
-            "recurrent_gemma num_key_value_heads {n_kv} must divide num_attention_heads {n_q}"
-        ));
-    }
     // HF overrides any stored `head_dim` with `hidden_size // num_attention_heads`.
     let head_dim = hidden / n_q;
+    check_attention_dims("recurrent_gemma", n_q, n_kv, head_dim)?;
     let norm_eps = f32_or(&["rms_norm_eps"], 1e-6)?;
     if !norm_eps.is_finite() || norm_eps <= 0.0 {
         return Err(format!(
@@ -304,6 +305,11 @@ pub(super) fn recurrent_gemma_from_json(
         sliding_window: Some(window),
         weight_scheme: WeightScheme::RecurrentGemma,
         rglru: Some(rglru),
+        layer_attn_table: None,
+        value_norm: false,
+        layer_scalar: false,
+        per_layer_input: None,
+        layer_mlp_widths: None,
         layer_mixers,
         ..Config::llama_3_2_1b()
     })

@@ -1,7 +1,9 @@
-# PR #2461: DeBERTa-v2 인코더 기반 GLiNER2.5 span 추출
+# 기술 보고서: PR #2461 - DeBERTa-v2 인코더 기반 GLiNER2.5 span 추출
 
 **작성일**: 2026-10-20
 **상태**: `gliner2.5-small-v1`로 CUDA (GB10)에서 구현 및 검증 완료, PR 열림
+**언어**: Rust, Python
+**위험도**: 낮음
 
 ## 요약
 

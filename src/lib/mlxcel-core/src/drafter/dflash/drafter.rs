@@ -172,11 +172,13 @@ pub fn read_drafter(
         path: config_path.display().to_string(),
         source: e,
     })?;
-    let config_json: serde_json::Value =
-        serde_json::from_slice(&config_bytes).map_err(|e| DrafterError::ConfigParse {
-            path: config_path.display().to_string(),
-            source: e,
-        })?;
+    let config_json: serde_json::Value = serde_json::from_slice(
+        &mlxcel_model_spec::config::sanitize_config_json_bytes(&config_bytes),
+    )
+    .map_err(|e| DrafterError::ConfigParse {
+        path: config_path.display().to_string(),
+        source: e,
+    })?;
     let config = DFlashConfig::from_json(&config_json).map_err(|e| DrafterError::ConfigParse {
         path: config_path.display().to_string(),
         source: serde::de::Error::custom(e),
@@ -1037,7 +1039,7 @@ pub(crate) fn sample_block_per_position(
 /// is outside the hot path optimized.
 ///
 /// Used by: `DFlashDrafter::draft_block_array`,
-/// `MuseAssistantDrafter::draft_block` / `draft_block_array` (issue #1343).
+/// `LagunaDFlashDrafter::draft_block_array`.
 pub(crate) fn sample_block_per_position_array(
     logits: &MlxArray,
     block_size: usize,

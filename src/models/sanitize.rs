@@ -634,6 +634,17 @@ fn current_nvfp4_repack_strategy() -> Result<Nvfp4LoadRoute, String> {
     )
 }
 
+/// Whether the NVFP4 repack would produce affine 4-bit planes here: a backend
+/// with no native NVFP4 kernel, or `MLXCEL_NVFP4_DENSE_REPACK` off CUDA. A
+/// family whose layers run only at the native `(16, 4)` pair asks before it
+/// repacks, so the refusal comes ahead of the dense conversion.
+///
+/// Used by: the Qwen4-Exp ModelOpt route
+/// (`qwen4_exp::modelopt::repack_expert_triplets`)
+pub(crate) fn nvfp4_repack_targets_affine() -> Result<bool, String> {
+    Ok(current_nvfp4_repack_strategy()?.strategy == Nvfp4RepackStrategy::DenseAffine)
+}
+
 /// Reconstruct the dense `[out_dim, in_dim]` f32 matrix of a ModelOpt NVFP4
 /// triplet: `e2m1(nibble) * block_scale * weight_scale_2`, low nibble first.
 ///
@@ -769,7 +780,11 @@ pub(crate) fn w4a4_mlp_switch(env: Option<&str>, cc: Option<(u32, u32)>) -> bool
 /// After repacking the auxiliary keys `weight_scale`, `weight_scale_2`, and
 /// `input_scale` are removed from the weight map. The direct path additionally
 /// emits a `{prefix}.global_scale` sidecar.
-fn repack_nvfp4_weights_to_quantized(
+///
+/// Used by: [`sanitize_modelopt_nvfp4_weights`], and the Qwen4-Exp ModelOpt
+/// route (`qwen4_exp::modelopt::repack_expert_triplets`), which owns its key
+/// canonicalization and so calls the repack without `normalize_nvfp4_keys`
+pub(crate) fn repack_nvfp4_weights_to_quantized(
     weights: &mut mlxcel_core::weights::WeightMap,
     config: Option<&Value>,
 ) -> Result<(), String> {
@@ -1834,7 +1849,10 @@ pub(crate) fn strip_gemma4_kv_shared_weights(
         return;
     }
 
-    let first_kv_shared = num_hidden_layers.saturating_sub(num_kv_shared_layers);
+    let first_kv_shared = mlxcel_model_spec::kv_sharing::first_kv_shared_layer(
+        num_hidden_layers,
+        num_kv_shared_layers,
+    );
 
     // Suffixes that must not exist for language-model KV-shared layers.
     const KV_PROJ_SUFFIXES: &[&str] = &[
@@ -2402,6 +2420,28 @@ where
     }
 
     Ok((weights, backing))
+}
+
+/// Copy `keys` from a wrapper config into its nested text config where the
+/// nested one lacks them (or holds `null`). A value the text config sets wins.
+///
+/// Used by: the Mistral 3 wrapper loaders, text-only and VLM
+pub(crate) fn inherit_config_keys_if_missing(
+    text_config: &mut Value,
+    wrapper: &Value,
+    keys: &[&str],
+) -> Result<(), String> {
+    let text_config = text_config
+        .as_object_mut()
+        .ok_or("Expected text_config to be a JSON object")?;
+    for key in keys {
+        if text_config.get(*key).is_none_or(Value::is_null)
+            && let Some(value) = wrapper.get(*key).filter(|value| !value.is_null())
+        {
+            text_config.insert((*key).to_string(), value.clone());
+        }
+    }
+    Ok(())
 }
 
 /// Ensure lm_head weights exist for models with tied embeddings.
@@ -3314,7 +3354,7 @@ where
 
 /// Sanitize config JSON string by replacing non-standard JSON values. Shared
 /// with the OpenXLA path through the backend-neutral spec crate (#4203).
-pub use mlxcel_model_spec::config::sanitize_config_json;
+pub use mlxcel_model_spec::config::{sanitize_config_json, sanitize_config_json_bytes};
 
 #[cfg(test)]
 mod tests {

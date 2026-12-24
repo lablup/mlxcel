@@ -1,4 +1,4 @@
-# PR #4053 - Accept large index and config files in the WebUI catalog
+# Technical Report: PR #4053 - Accept large index and config files in the WebUI catalog
 
 **Date**: 2026-12-15
 **Status**: Complete (closes #4047; only one of the affected checkpoints was loaded)

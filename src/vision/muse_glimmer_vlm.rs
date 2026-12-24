@@ -20,7 +20,7 @@
 
 use image::DynamicImage;
 use mlxcel_core::cache::{CachePool, SequenceId, SequenceStateLayout};
-use mlxcel_core::drafter::dflash::SpeculativeTarget;
+use mlxcel_core::drafter::dflash::{RowSpeculativeTarget, SpeculativeTarget};
 use mlxcel_core::generate::{LanguageModel, ModelStateSnapshot};
 use mlxcel_core::layers::{KVCache, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::{MlxArray, UniquePtr};
@@ -33,15 +33,15 @@ use crate::models::{MuseGlimmerConfig, MuseGlimmerTextWrapper};
 use super::encoders::muse_glimmer::MuseGlimmerVisionTower;
 use super::encoders::muse_glimmer_fusion::MuseGlimmerVisionFusion;
 use super::processors::muse_glimmer::MuseGlimmerImageProcessor;
-use super::processors::muse_glimmer_video::MuseGlimmerVideoProcessor;
+use super::processors::muse_glimmer_video::{MuseGlimmerVideoProcessor, NO_VIDEO_PROCESSOR};
 
 pub struct MuseGlimmerVlmModel {
     pub text: MuseGlimmerTextWrapper,
     pub vision_tower: MuseGlimmerVisionTower,
     pub vision_fusion: MuseGlimmerVisionFusion,
     pub image_processor: MuseGlimmerImageProcessor,
-    /// The 1.5 video processor; `None` for checkpoints without one (1.0),
-    /// which refuse video (issue #4131).
+    /// The checkpoint's video processor (Glimmer 1.0 or 1.5); `None` for
+    /// conversions that ship none, which refuse video (issues #4131, #4323).
     pub video_processor: Option<MuseGlimmerVideoProcessor>,
     image_token_id: i32,
     video_token_id: i32,
@@ -58,7 +58,7 @@ impl MuseGlimmerVlmModel {
     ) -> Result<Self, String> {
         if config.vision_config.patch_temporal != 2 {
             return Err(format!(
-                "Muse Glimmer VLM supports static image duplication only; got patch_temporal {}",
+                "Muse Glimmer VLM supports a temporal patch size of 2 only; got patch_temporal {}",
                 config.vision_config.patch_temporal
             ));
         }
@@ -125,7 +125,7 @@ impl MuseGlimmerVlmModel {
 
     pub fn reject_video_inputs(&self) -> Result<(), String> {
         Err(format!(
-            "this Muse Glimmer checkpoint declares no video processor; video token id {} is reserved for Glimmer 1.5 video",
+            "{NO_VIDEO_PROCESSOR}; video token id {} is reserved for video input",
             self.video_token_id
         ))
     }
@@ -425,6 +425,26 @@ impl SpeculativeTarget for MuseGlimmerVlmModel {
         )
     }
 
+    fn adapts_over_probed_widths(&self) -> bool {
+        SpeculativeTarget::adapts_over_probed_widths(&self.text)
+    }
+
+    fn classic_step_forward(
+        &self,
+        input: &MlxArray,
+        caches: &mut [Self::Cache],
+        capture_layer_ids: &[usize],
+        reproducible: bool,
+    ) -> Self::VerifyOut {
+        SpeculativeTarget::classic_step_forward(
+            &self.text,
+            input,
+            caches,
+            capture_layer_ids,
+            reproducible,
+        )
+    }
+
     fn rollback_partial(
         &self,
         caches: &mut [Self::Cache],
@@ -435,23 +455,35 @@ impl SpeculativeTarget for MuseGlimmerVlmModel {
         SpeculativeTarget::rollback_partial(&self.text, caches, verify_out, accepted, block_size);
     }
 
-    fn rollback_partial_batched(
-        &self,
-        caches: &mut [Self::Cache],
-        verify_out: &Self::VerifyOut,
-        accepted: &[i32],
-        block_size: i32,
-    ) {
-        SpeculativeTarget::rollback_partial_batched(
-            &self.text, caches, verify_out, accepted, block_size,
-        );
-    }
-
     fn concat_hidden_for_drafter(&self, verify_out: &Self::VerifyOut) -> UniquePtr<MlxArray> {
         SpeculativeTarget::concat_hidden_for_drafter(&self.text, verify_out)
     }
 
     fn verify_logits<'a>(&self, verify_out: &'a Self::VerifyOut) -> &'a MlxArray {
         SpeculativeTarget::verify_logits(&self.text, verify_out)
+    }
+}
+
+/// A window of text-only requests runs on the text wrapper (issue #4260).
+impl RowSpeculativeTarget for MuseGlimmerVlmModel {
+    fn verify_forward_rows(
+        &self,
+        input: &MlxArray,
+        rows: &mut [&mut [Self::Cache]],
+        capture_layer_ids: &[usize],
+    ) -> Self::VerifyOut {
+        self.text
+            .verify_forward_rows(input, rows, capture_layer_ids)
+    }
+
+    fn classic_step_rows(
+        &self,
+        input: &MlxArray,
+        rows: &mut [&mut [Self::Cache]],
+        capture_layer_ids: &[usize],
+        reproducible: bool,
+    ) -> Self::VerifyOut {
+        self.text
+            .classic_step_rows(input, rows, capture_layer_ids, reproducible)
     }
 }

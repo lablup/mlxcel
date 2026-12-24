@@ -1,5 +1,10 @@
 # 기술 보고서: 이슈 #2058 - llmjp_vl conv 레이아웃 동등성 테스트의 기본 디바이스 경합
 
+**작성일**: 2026-09-30
+**상태**: 완료
+**언어**: Rust
+**위험도**: 낮음
+
 ## 요약
 
 `vision::llmjp_vl::tests::either_patch_embedding_conv_layout_produces_the_same_features`는 M1 Ultra의 전체 `cargo test --release -p mlxcel --lib` 15회 중 2회 실패했고, 매번 `max diff 0.000000018626451`이었다. 단독 실행은 통과했다. 이 테스트는 잠금을 잡지 않아서, MLX의 프로세스 전역 기본 디바이스를 CPU로 옮기는 다른 테스트(`lock_default_device()` 아래의 `DefaultDeviceGuard::cpu()`)와 겹치면 한 타워는 CPU, 다른 타워는 Metal에서 실행될 수 있었다. CPU와 Metal은 마지막 비트에서 차이가 나므로 정확 비교 `== 0.0`이 깨졌다.

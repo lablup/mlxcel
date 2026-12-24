@@ -1,4 +1,4 @@
-# PR #2705: Harden cluster pre-auth admission and rejections
+# Technical Report: PR #2705 - Harden cluster pre-auth admission and rejections
 
 **Date**: 2026-10-28 (written before merge; the PR is open as a draft)
 **Status**: Implementation complete; implementation and security reviews found no CRITICAL or HIGH issues; local tests passed on GB10 (spark-102); hosted CI in progress at the time of writing

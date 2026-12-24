@@ -40,7 +40,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use mlxcel_core::{MlxArray, UniquePtr};
 
@@ -141,23 +141,16 @@ fn canonical(raw: &str) -> String {
 }
 
 /// Resolve a shard name from the index against the model directory, refusing
-/// names that escape it (an absolute path or a `..` component would let a
-/// malicious index read an arbitrary file).
+/// names that are not a single plain filename (an absolute path, a `..`
+/// component, a nested path or `.` would let a malicious index read another
+/// file than a shard in this directory; #4206).
 fn shard_path(model_dir: &Path, shard: &str) -> Result<PathBuf, String> {
-    let candidate = Path::new(shard);
-    if candidate.is_absolute()
-        || candidate.components().any(|component| {
-            matches!(
-                component,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        })
-    {
+    if !mlxcel_model_spec::shard::is_plain_shard_name(shard) {
         return Err(format!(
             "safetensors index shard {shard:?} escapes the model directory"
         ));
     }
-    Ok(model_dir.join(candidate))
+    Ok(model_dir.join(shard))
 }
 
 /// Canonical tensor name -> (shard filename, raw tensor name).

@@ -403,7 +403,7 @@ impl GemmaMLP {
             &self.up_proj,
             &self.down_proj,
         ) {
-            return unsafe {
+            return mlxcel_core::row_invariant::quantized_rows(x, |x| unsafe {
                 mlxcel_core::compiled_gelu_approx_mlp_forward(
                     x,
                     &gate_qw.weight,
@@ -419,7 +419,7 @@ impl GemmaMLP {
                     gate_qw.bits,
                     &gate_qw.mode,
                 )
-            };
+            });
         }
 
         // Non-quantized path: fused compiled FP MLP
@@ -677,6 +677,7 @@ impl GemmaModel {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 

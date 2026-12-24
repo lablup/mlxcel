@@ -2,7 +2,6 @@
 
 **Date**: 2026-11-16
 **Status**: PR open (closes #3058)
-**Reviewer**: independent review, no CRITICAL, HIGH or MEDIUM findings
 **Languages**: Rust
 **Risk Level**: Low
 

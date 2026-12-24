@@ -41,6 +41,7 @@ use std::path::Path;
 
 use mlxcel_core::cache::DecodeLookaheadAppendScope;
 use mlxcel_core::generate::LanguageModel;
+use mlxcel_core::row_invariant::DecodeRowsScope;
 
 use super::speculative_exactness::{BlockChainExactness, compare_block_against_chain};
 use super::speculative_exactness_diag as diag;
@@ -155,6 +156,7 @@ fn engine_probe(
     prefill(&mut block_caches);
     let (logits, block_trace) = traced(&mut || {
         let _speculative = DecodeLookaheadAppendScope::enter();
+        let _decode_rows = DecodeRowsScope::enter(&draws::as_input(&block));
         model
             .try_forward_with_sequence_id(&draws::as_input(&block), None, &mut block_caches, None)
             .expect("verify forward")

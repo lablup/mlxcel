@@ -1,11 +1,8 @@
 # Technical Report: PR #1497 - Multi-adapter LoRA to the fused-weights boundary
 
 **Date**: 2026-08-28
-
 **Status**: Completed
-
 **Languages**: Rust
-
 **Risk Level**: Medium
 
 ## Executive Summary

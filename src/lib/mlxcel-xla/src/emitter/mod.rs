@@ -47,6 +47,7 @@
 
 mod builder;
 mod config;
+mod config_bounds;
 mod delta;
 mod delta_chunk;
 mod delta_model;
@@ -68,12 +69,18 @@ mod gemma3n_math;
 mod gemma3n_qmv;
 mod gemma3n_schema;
 mod gemma3n_weights;
+mod gemma4_config;
 mod jamba_config;
 mod kimi_linear_config;
+mod layer_attn;
+mod lfm2_config;
+mod llama4_config;
 mod mamba1_config;
+mod mla_config;
 mod model;
 mod moe;
 mod moe_families;
+mod moe_families_hybrid;
 mod moe_packed;
 mod moe_routing;
 mod molmo2_config;
@@ -86,6 +93,7 @@ mod nemotron_h_config;
 pub(crate) mod numeric_ops;
 mod phi4_audio;
 mod plamo2_config;
+mod ple;
 pub(crate) mod production_probe_ops;
 mod quant_plan;
 mod quant_scale;
@@ -101,12 +109,14 @@ mod recurrent_gemma_config;
 mod rope;
 mod rope_config;
 mod rwkv7_config;
+mod short_conv_checkpoint;
 mod ssm;
 mod ssm_mamba1;
 mod ssm_plamo2;
 mod ssm_rglru;
 mod ssm_rwkv7;
 mod ssm_scan;
+mod ssm_short_conv;
 #[cfg(test)]
 mod ssm_tests;
 mod vision;
@@ -119,9 +129,15 @@ mod context_tests;
 #[cfg(test)]
 mod falcon_h1_tests;
 #[cfg(test)]
+mod gpt_oss_tests;
+#[cfg(test)]
+mod hlo_eval_tests;
+#[cfg(test)]
 mod jamba_tests;
 #[cfg(test)]
 mod kimi_linear_tests;
+#[cfg(test)]
+mod mla_absorb_tests;
 #[cfg(test)]
 mod moe_compile_tests;
 #[cfg(test)]
@@ -130,6 +146,8 @@ mod moe_families_tests;
 mod moe_packed_tests;
 #[cfg(test)]
 mod nemotron_h_tests;
+#[cfg(test)]
+mod packed_layer_tests;
 #[cfg(test)]
 mod plamo2_tests;
 #[cfg(test)]
@@ -144,11 +162,13 @@ mod rope_hf_reference;
 mod rope_tests;
 #[cfg(test)]
 mod rwkv7_tests;
+#[cfg(test)]
+mod short_conv_tests;
 
 #[allow(unused_imports)]
 pub(crate) use config::{
-    Config, DeepStackConfig, MropeConfig, MropeLayout, NormStyle, Phi4LoraConfig, QkNorm,
-    QuantConfig, WeightScheme,
+    Config, DeepStackConfig, MlaConfig, MropeConfig, MropeLayout, NormStyle, Phi4LoraConfig,
+    QkNorm, QuantConfig, WeightScheme,
 };
 #[allow(unused_imports)]
 pub(crate) use gemma3n::{
@@ -200,7 +220,11 @@ pub use gemma3n_qmv::{
     run_sdpa_vector_context_diagnostic_probe as run_gemma3n_sdpa_vector_context_diagnostic_probe,
 };
 #[allow(unused_imports)]
+pub(crate) use gemma3n_schema::gemma3n_graph_weight_shapes;
+#[allow(unused_imports)]
 pub(crate) use gemma3n_weights::{Gemma3nWeightSpec, gemma3n_weight_specs};
+#[allow(unused_imports)]
+pub(crate) use mla_config::mla_absorb_requested;
 #[allow(unused_imports)]
 pub(crate) use phi4_audio::{
     Phi4AudioConfig, Phi4AudioDiagnosticSpec, Phi4AudioWeightSpec, emit_phi4_audio,
@@ -209,8 +233,9 @@ pub(crate) use phi4_audio::{
 };
 #[allow(unused_imports)]
 pub(crate) use quant_plan::{
-    XLA_QUANT_MODES, check_global_scale, checkpoint_header, header_checkpoint_tensor,
-    resolve_header_tensor,
+    HeaderEntry, HeaderProbe, XLA_QUANT_MODES, check_global_scale, check_packed_spec,
+    checkpoint_header, header_checkpoint_tensor, header_tensor, packed_spec_biases,
+    parse_quantization, resolve_header_tensor, vision_tensor_packing,
 };
 #[allow(unused_imports)]
 pub(crate) use quant_scale::{QuantScaleDtype, resolve_quant_scale_dtype};
@@ -238,7 +263,9 @@ pub(crate) use qwen3_vl::{
 #[allow(unused_imports)]
 pub(crate) use config::{ExpertAct, MoeConfig, MoeScoring, SharedExpertConfig};
 #[allow(unused_imports)]
-pub(crate) use moe_families::{ExpertBank, MoeTensorNames};
+pub(crate) use moe_families::{ExpertBank, MoeTensorNames, SharedExpertLayout};
+#[allow(unused_imports)]
+pub(crate) use moe_packed::{ExpertSlot, PackedExpertSpecs};
 // SSM mixer types (issue #3337), consumed by the probe runner and #3338.
 #[allow(unused_imports)]
 pub(crate) use config::{BcdtNorm, SSM_DEFAULT_CHUNK_SIZE, SsmConfig, SsmKind};
@@ -262,9 +289,9 @@ pub(crate) use delta::{DELTA_DEFAULT_CHUNK, DeltaConfig, DeltaGate};
 #[allow(unused_imports)]
 pub(crate) use builder::{
     PACKED_EXPERTS_ENV, Precision, ProjectionLayout, check_packed_supported, default_precision,
-    packed_experts_requested, precision_env_override, quant_in_graph,
-    resolve_pinned_precision_with_override, resolve_precision, resolve_precision_checked,
-    target_flags_with_rocm_target,
+    packed_experts_default, packed_experts_with_override, packed_runs_on, precision_env_override,
+    quant_in_graph, resolve_pinned_precision_with_override, resolve_precision,
+    resolve_precision_checked, target_flags_with_rocm_target,
 };
 /// Test support only (issue #3060): toggle the single-sequence decode scalar ABI
 /// per thread so the device gate can compile and run both the scalar and the
@@ -280,7 +307,7 @@ pub(crate) use model::{
     emit_delta_probe_with, emit_moe_probe, emit_moe_probe_with, emit_prefill,
     emit_prefill_embeddings, emit_prefill_embeddings_deepstack_diagnostics_with,
     emit_prefill_embeddings_deepstack_with, emit_prefill_embeddings_with, emit_prefill_with,
-    emit_ssm_probe, emit_ssm_probe_with, mrope_axis_selector,
+    emit_ssm_probe, emit_ssm_probe_with, graph_weight_shapes, mrope_axis_selector,
     validate_prefill_embeddings_attention_bias, validate_prefill_embeddings_metadata,
 };
 #[allow(unused_imports)]
@@ -555,6 +582,8 @@ mod tests {
                 layer_mask: None,
                 weight_prefix: "mlp",
                 names: crate::emitter::moe_families::MoeTensorNames::SWITCH_MLP,
+                expert_bias: false,
+                parallel_dense: false,
             }),
             // sliding_pattern (2), use_rope_layers, weight_scheme, and the #498
             // dense-arch-pack flags take their Llama defaults.
@@ -2417,15 +2446,19 @@ mod tests {
         assert!(llama.logit_div.is_none());
     }
 
-    /// MiniCPM3 (MLA) is rejected with a clear follow-up message rather than
-    /// mis-emitted through the standard-attention core.
+    /// MiniCPM3 is an MLA family since #4197: a config without its MLA
+    /// dimensions is refused by the missing field rather than mis-emitted
+    /// through the standard-attention core.
     #[test]
-    fn from_json_rejects_minicpm3_mla() {
+    fn from_json_rejects_minicpm3_without_mla_dims() {
         let j = r#"{"model_type":"minicpm3","hidden_size":32,"num_attention_heads":4,
             "num_key_value_heads":4,"intermediate_size":64,"num_hidden_layers":2,
             "rms_norm_eps":1e-5,"rope_theta":1e4,"vocab_size":32}"#;
         let e = Config::from_json_str(j).unwrap_err();
-        assert!(e.contains("MiniCPM3") && e.contains("MLA"), "got: {e}");
+        assert!(
+            e.contains("minicpm3") && e.contains("kv_lora_rank"),
+            "got: {e}"
+        );
     }
 
     #[test]
@@ -2488,7 +2521,7 @@ mod tests {
             let mlir_path = directory.join(format!("{name}.mlir"));
             let vmfb_path = directory.join(format!("{name}.vmfb"));
             std::fs::write(&mlir_path, graph).unwrap();
-            let output = std::process::Command::new(&compiler)
+            let output = crate::tool_process::tool_command(&compiler)
                 .arg(&mlir_path)
                 .args([
                     "--iree-hal-target-device=local",
@@ -2804,6 +2837,8 @@ mod tests {
             qk_norm: Some(QkNorm {
                 per_head: true,
                 one_plus: false,
+                weightless: false,
+                rope_layers_only: false,
             }),
             ..dense_base()
         }
@@ -2827,6 +2862,8 @@ mod tests {
             qk_norm: Some(QkNorm {
                 per_head: true,
                 one_plus: true,
+                weightless: false,
+                rope_layers_only: false,
             }),
             rope_local_base: Some(1e3),
             query_pre_attn_scalar: Some(4.0),
@@ -2842,6 +2879,8 @@ mod tests {
             qk_norm: Some(QkNorm {
                 per_head: false,
                 one_plus: false,
+                weightless: false,
+                rope_layers_only: false,
             }),
             tie_word_embeddings: false,
             ..dense_base()
@@ -3064,7 +3103,9 @@ mod tests {
             c.qk_norm,
             Some(QkNorm {
                 per_head: true,
-                one_plus: false
+                one_plus: false,
+                weightless: false,
+                rope_layers_only: false,
             })
         );
         assert!(!c.qkv_bias, "Qwen3 drops the Qwen2 bias");
@@ -3099,7 +3140,9 @@ mod tests {
             c.qk_norm,
             Some(QkNorm {
                 per_head: true,
-                one_plus: true
+                one_plus: true,
+                weightless: false,
+                rope_layers_only: false,
             })
         );
         assert_eq!(c.rope_local_base, Some(10000.0), "distinct local RoPE base");
@@ -3129,7 +3172,9 @@ mod tests {
             c.qk_norm,
             Some(QkNorm {
                 per_head: false,
-                one_plus: false
+                one_plus: false,
+                weightless: false,
+                rope_layers_only: false,
             })
         );
         assert!(!c.tie_word_embeddings);
@@ -3146,7 +3191,9 @@ mod tests {
             c.qk_norm,
             Some(QkNorm {
                 per_head: false,
-                one_plus: false
+                one_plus: false,
+                weightless: false,
+                rope_layers_only: false,
             })
         );
         assert_eq!(c.sliding_window, Some(4096));
@@ -3439,9 +3486,10 @@ mod tests {
 
     /// MoE families whose routing or attention the shared MoE FFN primitive / attention
     /// core does not reproduce are deferred with a specific message rather than
-    /// mis-emitted: DeepSeek-V2/V3 (MLA attention), PhiMoE (sparsemixer routing),
-    /// gpt-oss (attention sinks), Qwen4-MoE (hyper-connections). GLM4-MoE, dots1 and
-    /// ERNIE-4.5-MoE are served since #4196. Each error names its blocker.
+    /// mis-emitted: DeepSeek-V2/V3 without their MLA dimensions (served since
+    /// #4197 when present), PhiMoE (sparsemixer routing), Qwen4-MoE
+    /// (hyper-connections). GLM4-MoE, dots1 and ERNIE-4.5-MoE are served since
+    /// #4196, gpt-oss since #4198. Each error names its blocker.
     #[test]
     fn from_json_defers_unsupported_moe_families() {
         let base = |mt: &str| {
@@ -3452,10 +3500,9 @@ mod tests {
             )
         };
         for (mt, needle) in [
-            ("deepseek_v2", "latent attention"),
-            ("deepseek_v3", "latent attention"),
+            ("deepseek_v2", "kv_lora_rank"),
+            ("deepseek_v3", "kv_lora_rank"),
             ("phimoe", "sparsemixer"),
-            ("gpt_oss", "attention sinks"),
             ("qwen4_moe", "hyper-connections"),
         ] {
             let err = Config::from_json_str(&base(mt)).unwrap_err();
@@ -3506,7 +3553,9 @@ mod tests {
             .unwrap_or(4);
         let text = std::fs::read_to_string(&cfg_path).expect("read MLXCEL_DUMP_CONFIG");
         let mut cfg = Config::from_json_str(&text).expect("parse MoE config.json");
-        cfg.packed_experts = std::env::var("MLXCEL_DUMP_PACKED_EXPERTS").as_deref() == Ok("1");
+        cfg.declare_packed_experts(
+            std::env::var("MLXCEL_DUMP_PACKED_EXPERTS").as_deref() == Ok("1"),
+        );
         let dispatch = match std::env::var("MLXCEL_MOE_DISPATCH").as_deref() {
             Ok("decode") => moe::MoeDispatch::Decode,
             _ => moe::MoeDispatch::Prefill { chunk: None },

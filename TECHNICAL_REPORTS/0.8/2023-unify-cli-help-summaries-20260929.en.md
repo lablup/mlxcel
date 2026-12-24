@@ -1,4 +1,4 @@
-# Technical Report: PR #2023, Unify mlxcel --help subcommand summaries
+# Technical Report: PR #2023 - Unify mlxcel --help subcommand summaries
 
 **Date**: 2026-09-29
 **Status**: Completed

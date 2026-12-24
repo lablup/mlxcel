@@ -73,7 +73,7 @@ pub(crate) async fn serve_native_completion(
     headers: &HeaderMap,
     request: NativeCompletionRequest,
 ) -> Response {
-    if let Some(response) = super::chat_not_available(&state) {
+    if let Some(response) = super::generation_not_available(&state) {
         return response.into_response();
     }
 
@@ -310,18 +310,20 @@ async fn non_stream_native_completion(
 
     // Slot accounting (#1440): ties this request to a numbered slot for
     // GET /slots and the response's `id_slot` field.
-    let slot = state.slots.begin(
+    let slot = std::sync::Arc::new(state.slots.begin(
         &request.prompt,
         super::slots::slot_params_json(&options, false),
         Some(options.max_tokens as i64),
-    );
+    ));
 
-    let result = state
-        .model_provider
-        .generate_with_live_with_prefill(request.prompt.clone(), options, &live, |stats| {
-            slot.on_prefill_progress(stats.prompt_tokens, stats.cached_tokens, stats.processed);
-        })
-        .map_err(generation_error_to_response)?;
+    let result = super::nonstream_generation::generate_while_connected(
+        &state,
+        &live,
+        &slot,
+        super::nonstream_generation::GenerationInput::text(request.prompt.clone(), options),
+    )
+    .await
+    .map_err(generation_error_to_response)?;
     slot.finish(
         result.prompt_tokens,
         result.cached_tokens,
@@ -1020,6 +1022,8 @@ async fn stream_native_completion(
                     }
                 },
             );
+        // From here a client disconnect is not a cancel.
+        finish_events.generation_finished(result.as_ref().is_ok_and(|r| r.ran_to_end));
 
         // The final frame is the whole non-streaming object with `stop: true`,
         // built through the same function so the two shapes cannot drift.

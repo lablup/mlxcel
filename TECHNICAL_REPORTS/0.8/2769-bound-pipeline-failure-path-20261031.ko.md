@@ -1,6 +1,6 @@
-# PR #2769: 원격 파이프라인 실패 경로와 stage 상태에 상한 두기
+# 기술 보고서: PR #2769 - 원격 파이프라인 실패 경로와 stage 상태에 상한 두기
 
-**날짜**: 2026-10-31 (머지 전 작성, PR은 draft 상태로 열려 있음)
+**작성일**: 2026-10-31 (머지 전 작성, PR은 draft 상태로 열려 있음)
 **상태**: base bebdd62c(동작은 main 5c8ef80a와 동일) 위에서 8993404e로 구현 완료. PR 본문의 로컬 게이트는 GB10(spark-102)에서 통과. 작성 시점에 worktree에서 두 번째 로컬 게이트가 실행 중이었고 호스팅 CI는 일부 대기 중이었음(`2-host logical`, `cargo-clippy`, `CPU-only link`, `OpenXLA feature compile`, `python tooling tests`, `WebUI bundle`, `WebUI installed artifact`)
 **언어**: Rust, Markdown
 **위험도**: 낮음 (wire 변경과 public API 변경 없음. 코디네이터는 teardown 응답을 최대 2초만 기다리고, prepared-sequence 상한에 도달한 stage는 10분 동안 유휴였던 시퀀스를 해제함)

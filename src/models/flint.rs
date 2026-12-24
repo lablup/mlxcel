@@ -35,9 +35,10 @@ use std::path::Path;
 
 pub fn load<P: AsRef<Path>>(dir: P) -> Result<(LagunaModel, ModelArgs), String> {
     let dir = dir.as_ref();
-    let args: ModelArgs =
-        serde_json::from_slice(&std::fs::read(dir.join("config.json")).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
+    let args: ModelArgs = serde_json::from_slice(&crate::models::sanitize_config_json_bytes(
+        &std::fs::read(dir.join("config.json")).map_err(|e| e.to_string())?,
+    ))
+    .map_err(|e| e.to_string())?;
     args.validate()?;
     let mut weights = super::load_text_weights(dir, None)?;
     let model = from_weights(&mut weights, &args)?;

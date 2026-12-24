@@ -1,11 +1,8 @@
 # Technical Report: PR #1482 - Locally typical sampling (typical_p)
 
 **Date**: 2026-08-28
-
 **Status**: Completed
-
 **Languages**: Rust
-
 **Risk Level**: Medium
 
 ## Executive Summary

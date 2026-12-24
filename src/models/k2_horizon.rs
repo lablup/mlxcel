@@ -87,8 +87,8 @@ pub struct K2HorizonConfig {
     #[serde(default)]
     pub mlp_bias: bool,
 
-    /// Filled from `rope_parameters.rope_theta` by the lift when the flat key is
-    /// absent or null. `None` only when neither spells a base.
+    /// Filled from `rope_parameters.rope_theta` by the lift when that is
+    /// present. `None` only when neither spells a base.
     #[serde(default)]
     pub rope_theta: Option<f32>,
     /// Filled from a non-default `rope_parameters` block by the lift.
@@ -421,8 +421,9 @@ const MAX_VOCAB_SIZE: usize = 1 << 24;
 
 /// Parse and screen a K2-Horizon `config.json`.
 pub fn parse_config(config_str: &str) -> Result<K2HorizonConfig, String> {
-    let config: K2HorizonConfig = serde_json::from_str(config_str)
-        .map_err(|e| format!("Failed to parse K2-Horizon config.json: {e}"))?;
+    let config: K2HorizonConfig =
+        serde_json::from_str(&crate::models::sanitize_config_json(config_str))
+            .map_err(|e| format!("Failed to parse K2-Horizon config.json: {e}"))?;
     config.validate()?;
     Ok(config)
 }

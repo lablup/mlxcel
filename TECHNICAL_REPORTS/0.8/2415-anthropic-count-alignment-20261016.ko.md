@@ -1,7 +1,8 @@
-# PR #2415: count 라우트와 message_start를 usage에 맞춤
+# 기술 보고서: PR #2415 - count 라우트와 message_start를 usage에 맞춤
 
 **작성일**: 2026-10-16
 **상태**: CUDA(GB10)에서 gemma-3-4b-it-4bit 실제 체크포인트로 구현 및 검증 완료. `xla-iree` 서빙 루프와 disaggregated coordinator에서는 미디어 본문의 `message_start`가 여전히 placeholder 기준 토큰 수를 담음 (「미검증 항목과 후속 조치」 참고)
+**언어**: Rust
 **위험도**: 중간 (미디어 본문의 Anthropic 스트리밍 이벤트 순서와, 네 라우트가 공유하는 프롬프트 렌더링을 변경)
 
 ## 요약

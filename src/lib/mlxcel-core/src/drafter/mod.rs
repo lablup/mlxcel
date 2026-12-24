@@ -231,7 +231,9 @@ pub fn drafter_config_problem(path: &Path) -> Option<String> {
         Ok(bytes) => bytes,
         Err(e) => return Some(format!("cannot read {shown}: {e}")),
     };
-    match serde_json::from_slice::<serde_json::Value>(&bytes) {
+    match serde_json::from_slice::<serde_json::Value>(
+        &mlxcel_model_spec::config::sanitize_config_json_bytes(&bytes),
+    ) {
         Ok(value) if value.is_object() => None,
         Ok(_) => Some(format!("{shown} is not a JSON object")),
         Err(e) => Some(format!("{shown} is not valid JSON: {e}")),
@@ -245,7 +247,10 @@ pub fn drafter_config_problem(path: &Path) -> Option<String> {
 /// (`run_offline_full_model`), `server::batch::BatchScheduler`.
 pub fn checkpoint_vocab_size(path: &Path) -> Option<usize> {
     let bytes = fs::read(path.join("config.json")).ok()?;
-    let config: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let config: serde_json::Value = serde_json::from_slice(
+        &mlxcel_model_spec::config::sanitize_config_json_bytes(&bytes),
+    )
+    .ok()?;
     config
         .get("vocab_size")
         .or_else(|| config.get("text_config")?.get("vocab_size"))
@@ -721,7 +726,9 @@ pub fn is_deepseek_v41_dspark_dir(path: &Path) -> bool {
     let Ok(bytes) = fs::read(path.join("config.json")) else {
         return false;
     };
-    let Ok(config) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+    let Ok(config) = serde_json::from_slice::<serde_json::Value>(
+        &mlxcel_model_spec::config::sanitize_config_json_bytes(&bytes),
+    ) else {
         return false;
     };
     let model_type = config
@@ -781,7 +788,10 @@ pub fn peek_deepseek_v41_dspark_configured_block_size(path: &Path) -> Option<usi
         return None;
     }
     let bytes = fs::read(path.join("config.json")).ok()?;
-    let config = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+    let config = serde_json::from_slice::<serde_json::Value>(
+        &mlxcel_model_spec::config::sanitize_config_json_bytes(&bytes),
+    )
+    .ok()?;
     let read = |key: &str| {
         config
             .get(key)
@@ -918,7 +928,9 @@ fn config_declares_mtp_layers(path: &Path) -> bool {
     let Ok(bytes) = fs::read(path.join("config.json")) else {
         return false;
     };
-    let Ok(config) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+    let Ok(config) = serde_json::from_slice::<serde_json::Value>(
+        &mlxcel_model_spec::config::sanitize_config_json_bytes(&bytes),
+    ) else {
         return false;
     };
     let scope_declares = |scope: &serde_json::Value| {
@@ -962,7 +974,10 @@ fn no_bundled_drafter_runtime(model_type: &str) -> DrafterError {
 fn read_drafter_config_peek(model_path: &Path) -> Option<DrafterConfigPeek> {
     let cfg_path = model_path.join("config.json");
     let bytes = fs::read(&cfg_path).ok()?;
-    serde_json::from_slice::<DrafterConfigPeek>(&bytes).ok()
+    serde_json::from_slice::<DrafterConfigPeek>(
+        &mlxcel_model_spec::config::sanitize_config_json_bytes(&bytes),
+    )
+    .ok()
 }
 
 /// Read `model_path/config.json` and return the `model_type` field if it
@@ -1042,7 +1057,10 @@ pub fn peek_glm4_moe_lite_mtp_configured_block_size(model_path: &Path) -> Option
 /// Used by: `resolve_draft_block_size` in the `mlxcel` binary crate.
 pub fn peek_mellum_mtp_configured_block_size(model_path: &Path) -> Option<usize> {
     let bytes = fs::read(model_path.join("config.json")).ok()?;
-    let config: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let config: serde_json::Value = serde_json::from_slice(
+        &mlxcel_model_spec::config::sanitize_config_json_bytes(&bytes),
+    )
+    .ok()?;
     let as_usize = |value: Option<&serde_json::Value>| {
         value
             .and_then(serde_json::Value::as_u64)
@@ -1129,7 +1147,10 @@ pub fn peek_raon_dflash2_default_block_size(model_path: &Path) -> Option<usize> 
 /// Used by: `resolve_draft_block_size` in the `mlxcel` binary crate.
 pub fn peek_dspark_configured_block_size(model_path: &Path) -> Option<usize> {
     let bytes = fs::read(model_path.join("config.json")).ok()?;
-    let json: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let json: serde_json::Value = serde_json::from_slice(
+        &mlxcel_model_spec::config::sanitize_config_json_bytes(&bytes),
+    )
+    .ok()?;
     if !dflash::is_dflash_drafter_config(&json) {
         return None;
     }
@@ -1550,6 +1571,27 @@ pub fn draft_step_profiling_enabled() -> bool {
     })
 }
 
+/// One live row of a [`Drafter::draft_rows`] call.
+pub struct RowDraftInput<'a> {
+    /// The row's index in the window [`Drafter::begin_rows`] opened.
+    pub row: usize,
+    pub last_bonus: i32,
+    /// Committed rows left out just before `hidden`, because the newest
+    /// [`Drafter::context_window`] rows make them invisible. Nonzero only when
+    /// `hidden` holds at least that many rows.
+    pub skipped: usize,
+    /// `[1, S, dim]` target hidden rows committed since the row's last draft.
+    pub hidden: &'a MlxArray,
+}
+
+/// What [`Drafter::draft_rows`] proposes, unevaluated.
+pub struct RowDrafts {
+    /// `[rows, block_size - 1]` int32 proposals.
+    pub tokens: UniquePtr<MlxArray>,
+    /// `[rows]` int32 flags, 0 where a row's draft scores were not finite.
+    pub finite: UniquePtr<MlxArray>,
+}
+
 pub trait Drafter {
     /// Bind the drafter to its target for embed and LM-head resolution.
     ///
@@ -1953,6 +1995,36 @@ pub trait Drafter {
     /// burst instead of failing the window at the first draft.
     fn drafts_batched(&self) -> bool {
         true
+    }
+
+    /// Whether [`Self::draft_rows`] serves a window whose rows hold separate
+    /// contexts (issue #4260), which the round loop over per-row target
+    /// caches (`dflash::round_loop_rows`) needs.
+    fn drafts_rows(&self) -> bool {
+        false
+    }
+
+    /// Start a window of `rows` rows with empty contexts. Called after
+    /// [`Self::reset`]; the next `reset` ends it.
+    fn begin_rows(&mut self, _rows: usize) {}
+
+    /// Draft `block_size - 1` tokens for each of `rows`, which are the rows of
+    /// the window still running, in ascending order. Each brings the hidden
+    /// rows it committed since its previous draft, so the counts differ. The
+    /// default refuses; see [`Self::drafts_rows`].
+    fn draft_rows(
+        &mut self,
+        rows: &[RowDraftInput<'_>],
+        _block_size: usize,
+        _sampler: &crate::generate::SamplingConfig,
+    ) -> Result<RowDrafts, DrafterError> {
+        Err(DrafterError::DraftFailed {
+            reason: format!(
+                "draft_rows not implemented for kind = {:?} ({} rows)",
+                self.kind(),
+                rows.len()
+            ),
+        })
     }
 
     /// Produce a draft block of proposal tokens.
@@ -3077,6 +3149,22 @@ mod tests {
     /// resolver (#2757): a readable config with no DFlash-family marker and
     /// no `--draft-kind` is an ordinary full model; a DFlash directory, an
     /// explicit kind, an MTP resolution and an unreadable config are not.
+    /// Python writes `time_step_limit: [0.0, Infinity]` into a Mamba2 config as
+    /// a bare token (#4207). The byte readers here take it like the loader does,
+    /// so the vocabulary check runs instead of reporting an unreadable config.
+    #[test]
+    fn a_bare_infinity_does_not_make_a_config_unreadable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"vocab_size": 131072, "mtp_num_hidden_layers": 1, "time_step_limit": [0.0, Infinity]}"#,
+        )
+        .expect("write config");
+        assert_eq!(drafter_config_problem(dir.path()), None);
+        assert_eq!(checkpoint_vocab_size(dir.path()), Some(131_072));
+        assert!(config_declares_mtp_layers(dir.path()));
+    }
+
     #[test]
     fn auto_detected_full_model_dir_applies_only_to_the_unmarked_default() {
         let ordinary = tempdir().unwrap();

@@ -91,6 +91,7 @@ impl DecoderConfig {
         let path = decoder_dir.join("config.json");
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let text = crate::models::sanitize_config_json(&text);
         let config: Self = serde_json::from_str(&text)
             .map_err(|e| format!("invalid decoder config {}: {e}", path.display()))?;
         config

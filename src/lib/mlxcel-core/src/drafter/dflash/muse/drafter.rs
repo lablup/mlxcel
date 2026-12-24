@@ -18,28 +18,26 @@
 
 use std::path::Path;
 
-use crate::drafter::{Drafter, DrafterError, DrafterKind};
+use crate::drafter::{Drafter, DrafterError, DrafterKind, RowDraftInput, RowDrafts};
 use crate::ffi::{self, MlxArray};
 use crate::generate::{LanguageModel, SamplingConfig};
 use crate::weights::WeightMap;
 use cxx::UniquePtr;
 
-use super::batched::{
-    block_input_batched, finite_row_flags, materialize, nonfinite_error, nonfinite_rows,
-};
 use super::cache::MuseAssistantContextCache;
 use super::config::{MUSE_ASSISTANT_INITIAL_BLOCK_SIZE, MuseAssistantConfig};
 use super::model::{MuseAssistantModel, block_input};
-use crate::drafter::dflash::drafter::{
-    apply_drafter_load_dtype_policy, sample_block_per_position_array,
-    sample_block_per_position_batched,
-};
+use super::rows::{block_input_rows, finite_row_flags};
+use crate::drafter::dflash::drafter::apply_drafter_load_dtype_policy;
 
 /// Boxed [`Drafter`] for the Muse Glimmer assistant. Owns the model and its
 /// per-layer context windows; `reset` rebuilds the windows between runs.
 pub struct MuseAssistantDrafter {
     pub model: MuseAssistantModel,
     caches: Vec<MuseAssistantContextCache>,
+    /// The per-layer context windows of each row of a window
+    /// ([`Drafter::begin_rows`]); empty outside one.
+    row_caches: Vec<Vec<MuseAssistantContextCache>>,
     bound: bool,
 }
 
@@ -53,11 +51,13 @@ impl MuseAssistantDrafter {
             path: config_path.display().to_string(),
             source: e,
         })?;
-        let config_json: serde_json::Value =
-            serde_json::from_slice(&config_bytes).map_err(|e| DrafterError::ConfigParse {
-                path: config_path.display().to_string(),
-                source: e,
-            })?;
+        let config_json: serde_json::Value = serde_json::from_slice(
+            &mlxcel_model_spec::config::sanitize_config_json_bytes(&config_bytes),
+        )
+        .map_err(|e| DrafterError::ConfigParse {
+            path: config_path.display().to_string(),
+            source: e,
+        })?;
         let config = MuseAssistantConfig::from_json(&config_json).map_err(|e| {
             DrafterError::ConfigParse {
                 path: config_path.display().to_string(),
@@ -80,6 +80,7 @@ impl MuseAssistantDrafter {
         Self {
             model,
             caches,
+            row_caches: Vec::new(),
             bound: false,
         }
     }
@@ -92,6 +93,12 @@ impl MuseAssistantDrafter {
     /// invariant.
     pub fn caches(&self) -> &[MuseAssistantContextCache] {
         &self.caches
+    }
+
+    /// Row `row`'s context windows, for tests.
+    #[cfg(test)]
+    pub(super) fn row_caches(&self, row: usize) -> &[MuseAssistantContextCache] {
+        &self.row_caches[row]
     }
 
     fn ensure_block_size(block_size: usize) -> Result<(), DrafterError> {
@@ -126,6 +133,18 @@ impl MuseAssistantDrafter {
         let block = block_input(last_bonus, self.model.config.mask_token_id, block_size);
         Ok(self.model.forward(&block, target_hidden, &mut self.caches))
     }
+}
+
+/// The proposals of `[rows, block_size, vocab]` draft logits, lazy `int32`
+/// `[rows, block_size - 1]`: the argmax of every masked slot, whatever the
+/// request's sampler is. The round loop samples its verify rows and accepts a
+/// draft the sampler drew too, which keeps plain sampling's distribution only
+/// for a draft that is a function of the context alone (issue #4306).
+///
+/// Used by: every draft method of [`MuseAssistantDrafter`].
+fn proposals(logits: &MlxArray) -> UniquePtr<MlxArray> {
+    let slots = crate::utils::slice_axis(logits, 1, 1, ffi::array_shape(logits)[1]);
+    ffi::astype(&ffi::argmax_last_axis(&slots), crate::dtype::INT32)
 }
 
 /// The target-side facts the pairing check reads.
@@ -273,6 +292,7 @@ impl Drafter for MuseAssistantDrafter {
     fn reset(&mut self, target: &dyn LanguageModel) -> Result<(), DrafterError> {
         self.bind(target)?;
         self.caches = self.model.make_caches();
+        self.row_caches.clear();
         Ok(())
     }
 
@@ -295,18 +315,21 @@ impl Drafter for MuseAssistantDrafter {
         true
     }
 
+    /// The proposals never depend on the sampler or its randomness.
+    fn supports_sampled_verify(&self) -> bool {
+        true
+    }
+
     fn draft_block(
         &mut self,
         last_bonus: i32,
         hidden: Option<&MlxArray>,
         block_size: usize,
-        sampler: &SamplingConfig,
+        _sampler: &SamplingConfig,
     ) -> Result<Vec<i32>, DrafterError> {
         let logits = self.logits_for(last_bonus, hidden, block_size)?;
-        let tokens = sample_block_per_position_array(&logits, block_size, sampler)?;
-        let tokens = ffi::astype(&tokens, crate::dtype::INT32);
         Ok(crate::drafter::dflash::materialize_argmax_i32_vec(
-            &tokens,
+            &proposals(&logits),
             block_size - 1,
         ))
     }
@@ -316,83 +339,79 @@ impl Drafter for MuseAssistantDrafter {
         last_bonus: i32,
         hidden: Option<&MlxArray>,
         block_size: usize,
-        sampler: &SamplingConfig,
+        _sampler: &SamplingConfig,
     ) -> Result<UniquePtr<MlxArray>, DrafterError> {
         let logits = self.logits_for(last_bonus, hidden, block_size)?;
-        sample_block_per_position_array(&logits, block_size, sampler)
+        Ok(proposals(&logits))
     }
 
-    /// One draft forward for every row of a batched DFlash window (issue
-    /// #4132). The context windows hold `[B, H, S, D]` rows; the batched round
-    /// loop's uniform accept keeps every row's consumed-row count equal, so
-    /// the absolute positions the sliding mask reads advance together. A
-    /// non-finite score in any row fails the call, and with it only the
-    /// window that drafted it.
-    fn draft_block_batched(
+    fn drafts_rows(&self) -> bool {
+        true
+    }
+
+    fn context_window(&self) -> Option<usize> {
+        self.caches
+            .first()
+            .and_then(|cache| usize::try_from(cache.window()).ok())
+    }
+
+    /// Every layer's context window counts the prompt rows the target left
+    /// out, so the rows that follow keep their absolute positions.
+    fn skip_context(&mut self, positions: usize) {
+        let positions = i32::try_from(positions).unwrap_or(i32::MAX);
+        for cache in &mut self.caches {
+            cache.skip(positions);
+        }
+    }
+
+    fn begin_rows(&mut self, rows: usize) {
+        self.row_caches = (0..rows).map(|_| self.model.make_caches()).collect();
+    }
+
+    fn draft_rows(
         &mut self,
-        last_bonus: &[i32],
-        hidden: Option<&MlxArray>,
+        rows: &[RowDraftInput<'_>],
         block_size: usize,
-        sampler: &SamplingConfig,
-    ) -> Result<Vec<Vec<i32>>, DrafterError> {
-        let target_hidden = hidden.ok_or_else(|| DrafterError::DraftFailed {
-            reason: "Muse Glimmer assistant (batched) requires the target's captured residual \
-                     streams; got hidden = None"
-                .to_string(),
-        })?;
+        _sampler: &SamplingConfig,
+    ) -> Result<RowDrafts, DrafterError> {
         Self::ensure_block_size(block_size)?;
+        let refuse = |reason: String| Err(DrafterError::DraftFailed { reason });
         if !self.bound {
-            return Err(DrafterError::DraftFailed {
-                reason: "Muse Glimmer assistant draft_block_batched called before bind".to_string(),
-            });
+            return refuse("Muse Glimmer assistant draft_rows called before bind".to_string());
         }
-        let batch = last_bonus.len();
-        let hidden_rows = ffi::array_shape(target_hidden).first().copied();
-        if batch == 0 || hidden_rows != Some(batch as i32) {
-            return Err(DrafterError::DraftFailed {
-                reason: format!(
-                    "Muse Glimmer assistant (batched) got {batch} bonus tokens for a hidden \
-                     slab of {hidden_rows:?} rows"
-                ),
-            });
+        if rows.is_empty() || !rows.windows(2).all(|pair| pair[0].row < pair[1].row) {
+            return refuse("Muse Glimmer assistant draft_rows needs ascending row ids".to_string());
         }
-        let block = block_input_batched(last_bonus, self.model.config.mask_token_id, block_size);
-        let logits = self.model.forward(&block, target_hidden, &mut self.caches);
-        let flags = finite_row_flags(&logits);
-        if sampler.temperature == 0.0 || sampler.top_k == 1 {
-            // Greedy (the serving path): the finiteness flags and the draft
-            // tokens come out of one evaluation, one sync per round.
-            let n = block_size - 1;
-            let shape = ffi::array_shape(&logits);
-            if shape.len() != 3 || shape[0] != batch as i32 || shape[1] != block_size as i32 {
-                return Err(DrafterError::DraftFailed {
-                    reason: format!(
-                        "Muse Glimmer assistant (batched) expected logits shape \
-                         [{batch}, {block_size}, vocab]; got {shape:?}"
-                    ),
-                });
+        if let Some(input) = rows.iter().find(|input| input.row >= self.row_caches.len()) {
+            return refuse(format!(
+                "Muse Glimmer assistant draft_rows got row {} of a {}-row window",
+                input.row,
+                self.row_caches.len()
+            ));
+        }
+        let block = block_input_rows(
+            rows.iter().map(|input| input.last_bonus),
+            self.model.config.mask_token_id,
+            block_size,
+        );
+        let hidden: Vec<&MlxArray> = rows.iter().map(|input| input.hidden).collect();
+        let mut caches: Vec<&mut Vec<MuseAssistantContextCache>> = self
+            .row_caches
+            .iter_mut()
+            .enumerate()
+            .filter(|(row, _)| rows.iter().any(|input| input.row == *row))
+            .map(|(_, caches)| caches)
+            .collect();
+        for (caches, input) in caches.iter_mut().zip(rows) {
+            for cache in caches.iter_mut() {
+                cache.skip(input.skipped as i32);
             }
-            let vocab = shape[2];
-            let proposals = ffi::slice(
-                &logits,
-                &[0, 1, 0],
-                &[batch as i32, block_size as i32, vocab],
-            );
-            let argmax = ffi::argmax_last_axis(&proposals);
-            materialize(&[&flags, &argmax]);
-            let bad = nonfinite_rows(&flags);
-            if !bad.is_empty() {
-                return Err(nonfinite_error(&bad));
-            }
-            let flat = crate::drafter::dflash::materialize_argmax_i32_vec(&argmax, batch * n);
-            return Ok(flat.chunks_exact(n).map(<[i32]>::to_vec).collect());
         }
-        materialize(&[&flags]);
-        let bad = nonfinite_rows(&flags);
-        if !bad.is_empty() {
-            return Err(nonfinite_error(&bad));
-        }
-        sample_block_per_position_batched(&logits, batch, block_size, sampler)
+        let logits = self.model.forward_rows(&block, &hidden, &mut caches);
+        Ok(RowDrafts {
+            tokens: proposals(&logits),
+            finite: finite_row_flags(&logits),
+        })
     }
 
     fn sanitize(&mut self, weights: &mut WeightMap) -> Result<(), DrafterError> {

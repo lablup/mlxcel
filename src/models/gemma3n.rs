@@ -40,6 +40,7 @@ use mlxcel_core::utils::{
 use mlxcel_core::utils::{create_causal_mask, create_sliding_window_prefill_mask_dense};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
+use mlxcel_model_spec::kv_sharing::{check_layer_types_len, first_kv_shared_layer, kv_donor};
 use serde::Deserialize;
 use std::path::Path;
 
@@ -95,7 +96,7 @@ impl TextConfig {
     }
 
     pub fn first_kv_shared_layer_idx(&self) -> usize {
-        self.num_hidden_layers - self.num_kv_shared_layers
+        first_kv_shared_layer(self.num_hidden_layers, self.num_kv_shared_layers)
     }
 }
 
@@ -1944,7 +1945,30 @@ impl Gemma3nLanguageModel {
             .map(|q| q.bits as i32)
             .unwrap_or(4);
 
+        check_layer_types_len(
+            "Gemma3n",
+            config.layer_types.len(),
+            config.num_hidden_layers,
+        )?;
         let first_kv_shared = config.first_kv_shared_layer_idx();
+
+        // The cache each layer reads: its own, or its donor's for a KV-shared
+        // layer. Resolved first, so a tail without a donor is a load error.
+        let kinds = &config.layer_types;
+        let layer_idx_to_cache_idx = (0..config.num_hidden_layers)
+            .map(|i| {
+                if i < first_kv_shared {
+                    return Ok(i);
+                }
+                kv_donor(first_kv_shared, |j| kinds[j] == kinds[i]).ok_or_else(|| {
+                    format!(
+                        "Gemma3n KV-shared layer {i} (`{}`) has no unshared layer of its type to \
+                         read K/V from (`num_kv_shared_layers = {}`)",
+                        kinds[i], config.num_kv_shared_layers
+                    )
+                })
+            })
+            .collect::<Result<Vec<usize>, String>>()?;
 
         // Embeddings
         let embed_tokens = UnifiedEmbedding::from_weights(
@@ -2015,28 +2039,6 @@ impl Gemma3nLanguageModel {
             config.rms_norm_eps,
         );
 
-        // Build layer to cache mapping
-        let mut layer_idx_to_cache_idx = Vec::with_capacity(config.num_hidden_layers);
-        let concrete_layers: Vec<_> = config.layer_types[..first_kv_shared].to_vec();
-        let shared_full_idx = concrete_layers
-            .iter()
-            .rposition(|t| t == "full_attention")
-            .unwrap_or(0);
-        let shared_sliding_idx = concrete_layers
-            .iter()
-            .rposition(|t| t == "sliding_attention")
-            .unwrap_or(0);
-
-        for (i, layer_type) in config.layer_types.iter().enumerate() {
-            if i < first_kv_shared {
-                layer_idx_to_cache_idx.push(i);
-            } else if layer_type == "full_attention" {
-                layer_idx_to_cache_idx.push(shared_full_idx);
-            } else {
-                layer_idx_to_cache_idx.push(shared_sliding_idx);
-            }
-        }
-
         // Find first indices
         let first_sliding_idx = config
             .layer_types
@@ -2104,6 +2106,7 @@ impl Gemma3nModel {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
         let config = args.text_args();

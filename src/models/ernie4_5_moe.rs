@@ -28,6 +28,7 @@ use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_deco
 use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
+use mlxcel_model_spec::moe_router::{ernie_correction_bias, ernie_correction_bias_name};
 use serde::Deserialize;
 use std::path::Path;
 
@@ -681,6 +682,7 @@ impl Ernie45MoeModel {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
@@ -708,6 +710,12 @@ impl Ernie45MoeModel {
         args: &ModelArgs,
     ) -> Result<Self, String> {
         Self::prepare_checkpoint_weights(weights, args)?;
+        // Every MoE layer has a correction bias or none does; each layer then
+        // reads its own, or a zero one.
+        ernie_correction_bias(
+            (0..args.num_hidden_layers).filter(|&li| args.is_moe_layer(li)),
+            |name| weights.contains_key(name),
+        )?;
 
         // Load quantized embedding
         let embed_tokens = UnifiedEmbedding::from_weights(
@@ -953,15 +961,11 @@ impl MoEBlock {
             }
         }
         let experts = args.moe_num_experts as i32;
-        let bias = [
-            "e_score_correction_bias",
-            "moe_statics.e_score_correction_bias",
-        ]
-        .iter()
-        .find_map(|suffix| {
-            let key = format!("{moe_prefix}.{suffix}");
-            weights.get(&key).map(|value| (key, value))
-        });
+        let bias = ernie_correction_bias_name(&moe_prefix, |name| weights.contains_key(name))
+            .and_then(|name| {
+                let key = format!("{moe_prefix}.{name}");
+                weights.get(&key).map(|value| (key, value))
+            });
         let e_score_correction_bias = if let Some((key, value)) = bias {
             let shape = mlxcel_core::array_shape(value);
             if shape != [experts] && shape != [1, experts] {

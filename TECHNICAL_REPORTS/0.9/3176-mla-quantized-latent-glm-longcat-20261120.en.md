@@ -2,6 +2,7 @@
 
 **Date**: 2026-11-20
 **Status**: Completed
+**Languages**: Rust
 **Risk Level**: Medium (LongCat gains an opt-in int8 latent and now loads at all; GLM is ported behind an unlisted opt-in)
 
 ## Executive Summary

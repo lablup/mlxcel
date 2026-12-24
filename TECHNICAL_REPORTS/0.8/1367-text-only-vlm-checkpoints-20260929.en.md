@@ -1,11 +1,8 @@
-# Technical Report: Route vision-stripped VLM checkpoints to a text-only path (#1367)
+# Technical Report: PR #1367 - Route vision-stripped VLM checkpoints to a text-only path (#1367)
 
 **Date**: 2026-09-29
-
 **Status**: Implemented and validated locally; pending merge.
-
 **Languages**: Rust
-
 **Risk Level**: Low
 
 ## Executive Summary

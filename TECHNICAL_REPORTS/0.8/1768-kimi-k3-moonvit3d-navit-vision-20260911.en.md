@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-11
 **Author**: mlxcel maintainers
-**Reviewer**: implementation, security and performance review cycle
 **Status**: Pre-merge (the seven unit tests the issue names plus the family, detection, renderer, request and loader suites, clippy and fmt clean; the real tower and projector shards run against an out-of-band numpy oracle, and the preprocessor is checked against the checkpoint's own Python; the end-to-end path is a load and placeholder gate on a 4-layer truncated copy, because the full 93-layer model fits no single host, which is #1734)
 **Languages**: Rust, Python (fixtures only), Markdown
 **Risk Level**: Medium (a new vision family plus a new request path into an existing text backbone; the shared edits are `kimi_vl`'s rope and position-embedding helpers becoming `pub(crate)`, and `KimiK3Model` gaining an embeddings-injection forward)

@@ -61,8 +61,9 @@
 //! Metal `ssm_update_kernel` for single-token decode, both shared with Falcon-H1
 //! and PLaMo 2). Two Granite differences from Falcon-H1: the post-scan gate is
 //! ALWAYS the gated RMSNorm (`GraniteMoeHybridRMSNormGated`), which gates BEFORE
-//! a PLAIN full-weight `rms_norm` (no `n_groups` reshape), and the SSM
-//! `time_step_limit` is the `ssm_update` default `(0.001, 100.0)`.
+//! a PLAIN full-weight `rms_norm` (no `n_groups` reshape), and an
+//! absent `time_step_limit` means no `dt` clamp, as in transformers, where
+//! mlx-lm clamps to `(0.001, 100.0)` (`GRANITE_HYBRID_TIME_STEP_LIMIT`).
 //!
 //! Because the Mamba2 conv/SSM state is recurrent (not per-token positional),
 //! per-sequence state is stored as scheduler-owned `LayerState` (`Recurrent`
@@ -154,7 +155,10 @@ pub struct ModelArgs {
     #[serde(default)]
     pub mamba_proj_bias: bool,
 
-    #[serde(default = "default_time_step_limit")]
+    #[serde(
+        default = "default_time_step_limit",
+        deserialize_with = "super::mamba2::deserialize_time_step_limit"
+    )]
     pub time_step_limit: (f32, f32),
 
     #[serde(default)]
@@ -201,8 +205,8 @@ fn default_true() -> bool {
     true
 }
 fn default_time_step_limit() -> (f32, f32) {
-    // The `ssm_update` default (Granite passes no explicit limit).
-    (0.001, 100.0)
+    // Shared with the OpenXLA reader.
+    mlxcel_model_spec::hybrid_layers::GRANITE_HYBRID_TIME_STEP_LIMIT
 }
 
 impl ModelArgs {

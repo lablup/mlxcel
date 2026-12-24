@@ -279,6 +279,51 @@ pub(crate) fn scheme_names(scheme: WeightScheme) -> SchemeNames {
             layer_stem: "model.language_model.layers.",
             ..scheme_names(WeightScheme::Llama)
         },
+        // LFM2 (issue #4200): the short-conv mixer tensors (`conv.*`) are
+        // named by `weights::push_ssm_layer_specs`; the attention output is
+        // `out_proj` and the per-head q/k norms `q_layernorm` / `k_layernorm`.
+        WeightScheme::Lfm2 => SchemeNames {
+            embed: "model.embed_tokens.weight",
+            final_norm: "model.embedding_norm.weight",
+            lm_head: "lm_head.weight",
+            layer_stem: "model.layers.",
+            down: "feed_forward.w2.weight",
+            gate: "feed_forward.w1.weight",
+            input_layernorm: "operator_norm.weight",
+            post_attention_layernorm: "ffn_norm.weight",
+            up: "feed_forward.w3.weight",
+            k_proj: "self_attn.k_proj.weight",
+            o_proj: "self_attn.out_proj.weight",
+            q_proj: "self_attn.q_proj.weight",
+            v_proj: "self_attn.v_proj.weight",
+            k_bias: "self_attn.k_proj.bias",
+            q_bias: "self_attn.q_proj.bias",
+            v_bias: "self_attn.v_proj.bias",
+            q_norm: "self_attn.q_layernorm.weight",
+            k_norm: "self_attn.k_layernorm.weight",
+            pre_ff_norm: "unused.pre_ff_norm.weight",
+            post_ff_norm: "unused.post_ff_norm.weight",
+        },
+        // LFM2-MoE (issue #4200): the dense layers' SwiGLU is stored under the
+        // names the MLX sanitize renames `w1` / `w3` / `w2` to.
+        WeightScheme::Lfm2Moe => SchemeNames {
+            down: "feed_forward.down_proj.weight",
+            gate: "feed_forward.gate_proj.weight",
+            up: "feed_forward.up_proj.weight",
+            ..scheme_names(WeightScheme::Lfm2)
+        },
+        // GraniteMoeHybrid (issue #4200): standard HF names; the Mamba2 mixer
+        // under `mamba.*` is named by `weights::push_ssm_layer_specs`.
+        WeightScheme::GraniteMoeHybrid => scheme_names(WeightScheme::Llama),
+        // Llama 4 text (#4201): a dense layer's MLP is `feed_forward`, as is
+        // the MoE block (`moe_families::llama4`). A `llama4` wrapper's
+        // `language_model.` prefix is resolved by the loader.
+        WeightScheme::Llama4 => SchemeNames {
+            down: "feed_forward.down_proj.weight",
+            gate: "feed_forward.gate_proj.weight",
+            up: "feed_forward.up_proj.weight",
+            ..scheme_names(WeightScheme::Llama)
+        },
         WeightScheme::NemotronH => SchemeNames {
             down: "mixer.down_proj.weight",
             up: "mixer.up_proj.weight",
@@ -407,6 +452,20 @@ pub(crate) fn moe_router_stem(scheme: WeightScheme) -> &'static str {
     }
 }
 
+/// The dotted prefix of a layer's MoE tensors: `{layer}{weight_prefix}.`, or
+/// the layer prefix itself for an empty `weight_prefix` (Gemma 4 keeps its MoE
+/// tensors directly under the layer, #4233). `layer` ends with a dot.
+///
+/// Used by: `weights::weight_specs`, `weights::moe_projection_names` and the recurrent checkpoint validator
+/// (`emitter/recurrent_checkpoint.rs`).
+pub(crate) fn moe_tensor_prefix(layer: &str, weight_prefix: &str) -> String {
+    if weight_prefix.is_empty() {
+        layer.to_string()
+    } else {
+        format!("{layer}{weight_prefix}.")
+    }
+}
+
 /// The checkpoint tensor names in the emitter's exact arg order for `cfg`, matching
 /// `take_lm_head` / `take_layer_weights` in `emitter/model.rs`. This is the flat
 /// name view of the single ordering authority
@@ -440,6 +499,16 @@ mod tests {
         c.qkv_bias = qkv_bias;
         c.weight_scheme = scheme;
         c
+    }
+
+    #[test]
+    fn moe_tensor_prefix_joins_and_skips_an_empty_prefix() {
+        let layer = "backbone.layers.2.";
+        assert_eq!(
+            moe_tensor_prefix(layer, "mixer"),
+            "backbone.layers.2.mixer."
+        );
+        assert_eq!(moe_tensor_prefix(layer, ""), layer);
     }
 
     /// The Llama scheme reproduces the exact standard HF names the loader has
@@ -502,6 +571,8 @@ mod tests {
         c.qk_norm = Some(QkNorm {
             per_head: true,
             one_plus: false,
+            weightless: false,
+            rope_layers_only: false,
         });
         let names = weight_names(&c);
         let idx = |n: &str| names.iter().position(|x| x == n).unwrap();
@@ -542,6 +613,8 @@ mod tests {
         c.qk_norm = Some(QkNorm {
             per_head: false,
             one_plus: false,
+            weightless: false,
+            rope_layers_only: false,
         });
         let names = weight_names(&c);
         assert!(

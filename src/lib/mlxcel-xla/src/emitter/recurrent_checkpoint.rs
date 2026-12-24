@@ -22,10 +22,10 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::config::{Config, ExpertAct, MoeScoring, QuantConfig, SsmKind, WeightScheme};
-use crate::shard_path::index_shard_path;
+use crate::shard_path::required_shard_files;
 use mlxcel_model_spec::falcon_h1_layout::{FalconH1ConvDims, FalconH1Layout, falcon_h1_layout};
 
 /// Largest safetensors header this check reads (the format caps it at 100 MB).
@@ -35,7 +35,8 @@ const MAX_HEADER_BYTES: u64 = 100 * 1024 * 1024;
 /// not know (and so cannot size).
 fn dtype_bits(dtype: &str) -> Option<u64> {
     Some(match dtype {
-        "BOOL" | "U8" | "I8" | "F8_E5M2" | "F8_E4M3" | "F8_E8M0" => 8,
+        "BOOL" | "U8" | "I8" | "F8_E5M2" | "F8_E4M3" | "F8_E8M0" | "F8_E5M2FNUZ"
+        | "F8_E4M3FNUZ" => 8,
         "F4" => 4,
         "F6_E2M3" | "F6_E3M2" => 6,
         "U16" | "I16" | "F16" | "BF16" => 16,
@@ -61,7 +62,7 @@ fn tensor_bytes(dtype: &str, shape: &[usize]) -> Option<u64> {
 /// requires. Without this a header alone could declare shapes far larger than
 /// the file, and the cross-check would bound nothing: a few-KB checkpoint
 /// would pass with any dims its `config.json` asks for.
-fn header_shapes(path: &Path) -> Result<HashMap<String, Vec<usize>>, String> {
+pub(super) fn header_shapes(path: &Path) -> Result<HashMap<String, Vec<usize>>, String> {
     Ok(header_tensors(path)?
         .into_iter()
         .map(|(name, (_, shape))| (name, shape))
@@ -147,44 +148,29 @@ pub(super) fn header_tensors(path: &Path) -> Result<HashMap<String, (String, Vec
     Ok(shapes)
 }
 
-/// The checkpoint files of `model_dir`: the single `model.safetensors`, or the
-/// shards an index names, each a plain file name inside `model_dir`
-/// ([`index_shard_path`], the loader's rule).
-pub(super) fn checkpoint_files(model_dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let single = model_dir.join("model.safetensors");
-    if single.is_file() {
-        return Ok(vec![single]);
+/// The quantization `config.json` declares for the module of tensor `name`. A
+/// mixed-width export packs some modules (an MoE router, a few layers' experts
+/// or mixer projections) at their own width (issues #4200 and #4298), so each
+/// tensor is checked at its module's spec. `None` means the module is dense.
+pub(super) fn module_quant(quant: Option<&QuantConfig>, name: &str) -> Option<QuantConfig> {
+    let q = quant?;
+    match name
+        .strip_suffix(".weight")
+        .map(|m| q.plan().declared_for(m))
+    {
+        Some(Ok(Some(spec))) => Some(QuantConfig::affine(spec.bits, spec.group_size)),
+        Some(Ok(None)) => None,
+        _ => Some(q.clone()),
     }
-    let index_path = model_dir.join("model.safetensors.index.json");
-    let text = std::fs::read_to_string(&index_path).map_err(|e| {
-        format!(
-            "{}: no model.safetensors and no readable index ({e})",
-            model_dir.display()
-        )
-    })?;
-    let index: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", index_path.display()))?;
-    let map = index
-        .get("weight_map")
-        .and_then(serde_json::Value::as_object)
-        .ok_or_else(|| format!("{} has no weight_map", index_path.display()))?;
-    // A set, not `Vec::contains`: a hostile index may list a million names.
-    let mut seen = std::collections::BTreeSet::new();
-    let mut files: Vec<PathBuf> = Vec::new();
-    for shard in map.values() {
-        let shard = shard
-            .as_str()
-            .ok_or_else(|| format!("{} maps a tensor to a non-string", index_path.display()))?;
-        let path = index_shard_path(model_dir, &index_path, shard)?;
-        if seen.insert(path.clone()) {
-            files.push(path);
-        }
-    }
-    Ok(files)
 }
 
 /// Whether `shape` is a `[out, in]` projection, plain or MLX affine-packed.
-fn is_projection(shape: &[usize], out: usize, in_: usize, quant: Option<&QuantConfig>) -> bool {
+pub(super) fn is_projection(
+    shape: &[usize],
+    out: usize,
+    in_: usize,
+    quant: Option<&QuantConfig>,
+) -> bool {
     match shape {
         [o, i] if *o == out && *i == in_ => true,
         // `i` comes from an untrusted header, so its packed width is checked too.
@@ -202,7 +188,7 @@ fn is_projection(shape: &[usize], out: usize, in_: usize, quant: Option<&QuantCo
 /// Whether a rank-2 or stacked rank-3 projection is stored in MLX affine-packed
 /// form. The leading dimensions are empty for `[out, in]` and `[experts]` for
 /// `[experts, out, in]`.
-fn is_packed_projection(
+pub(super) fn is_packed_projection(
     shape: &[usize],
     leading: &[usize],
     out: usize,
@@ -227,7 +213,7 @@ fn is_packed_projection(
 /// consumes both companions and dequantizes the whole rank-2 or rank-3 tensor,
 /// so accepting only the packed base shape would still defer a malformed expert
 /// bank until runtime.
-fn validate_affine_metadata(
+pub(super) fn validate_affine_metadata(
     shapes: &HashMap<String, Vec<usize>>,
     name: &str,
     leading: &[usize],
@@ -281,7 +267,7 @@ impl Config {
                 ));
             }
             let mut shapes = HashMap::new();
-            for file in checkpoint_files(model_dir)? {
+            for file in required_shard_files(model_dir)? {
                 shapes.extend(header_shapes(&file)?);
             }
             return super::rwkv7_config::validate_checkpoint(self, &shapes).map(|()| None);
@@ -291,7 +277,7 @@ impl Config {
                 return Ok(None);
             }
             let mut shapes = HashMap::new();
-            for file in checkpoint_files(model_dir)? {
+            for file in required_shard_files(model_dir)? {
                 shapes.extend(header_shapes(&file)?);
             }
             return super::recurrent_gemma_checkpoint::validate_checkpoint(self, &shapes)
@@ -303,10 +289,19 @@ impl Config {
         // Llama / Qwen35 and would otherwise mis-handle a KimiLinear config.
         if self.weight_scheme == WeightScheme::KimiLinear {
             let mut shapes = HashMap::new();
-            for file in checkpoint_files(model_dir)? {
+            for file in required_shard_files(model_dir)? {
                 shapes.extend(header_shapes(&file)?);
             }
             return super::kimi_linear_config::validate_checkpoint(self, &shapes).map(|()| None);
+        }
+        // An LFM2 short-conv hybrid checks its conv mixers, whose kernel sizes
+        // the threaded state (issue #4200).
+        if self.short_conv.is_some() && self.has_recurrent_state() {
+            let mut shapes = HashMap::new();
+            for file in required_shard_files(model_dir)? {
+                shapes.extend(header_shapes(&file)?);
+            }
+            return super::short_conv_checkpoint::validate_checkpoint(self, &shapes).map(|()| None);
         }
         // A GatedDeltaNet hybrid (Qwen3-Next / Qwen3.5) has its own tensor
         // contract (issue #3353).
@@ -319,7 +314,10 @@ impl Config {
         let scheme_matches_kind = match ssm.kind {
             SsmKind::Mamba2 => matches!(
                 self.weight_scheme,
-                WeightScheme::Mamba2 | WeightScheme::NemotronH | WeightScheme::FalconH1
+                WeightScheme::Mamba2
+                    | WeightScheme::NemotronH
+                    | WeightScheme::FalconH1
+                    | WeightScheme::GraniteMoeHybrid
             ),
             SsmKind::Mamba1 { .. } => matches!(
                 self.weight_scheme,
@@ -334,7 +332,7 @@ impl Config {
             ));
         }
         let mut shapes = HashMap::new();
-        for file in checkpoint_files(model_dir)? {
+        for file in required_shard_files(model_dir)? {
             shapes.extend(header_shapes(&file)?);
         }
         if self.weight_scheme == WeightScheme::Plamo2 {
@@ -360,6 +358,8 @@ impl Config {
         };
         let proj = |name: &str, out: usize, in_: usize| -> Result<(), String> {
             let got = shape(name)?;
+            let quant = module_quant(quant, name);
+            let quant = quant.as_ref();
             let packed = is_packed_projection(got, &[], out, in_, quant);
             expect(
                 name,
@@ -374,6 +374,8 @@ impl Config {
         let stacked_proj =
             |name: &str, experts: usize, out: usize, in_: usize| -> Result<(), String> {
                 let got = shape(name)?;
+                let quant = module_quant(quant, name);
+                let quant = quant.as_ref();
                 let packed = is_packed_projection(got, &[experts], out, in_, quant);
                 let plain = got.as_slice() == [experts, out, in_];
                 expect(name, plain || packed, format!("[{experts}, {out}, {in_}]"))?;
@@ -405,7 +407,11 @@ impl Config {
         }
         let names = crate::weight_names::scheme_names(self.weight_scheme);
         let jamba = self.weight_scheme == WeightScheme::Jamba;
-        let named_blocks = self.falcon_h1.is_some() || jamba;
+        // GraniteMoeHybrid (issue #4200) names its blocks like Jamba and also
+        // ends every block, Mamba2 or attention, in a dense or MoE FFN.
+        let granite = self.weight_scheme == WeightScheme::GraniteMoeHybrid;
+        let every_block_ffn = jamba || granite;
+        let named_blocks = self.falcon_h1.is_some() || every_block_ffn;
         let mut falcon_convs: Vec<(String, Vec<usize>)> = Vec::new();
         proj(names.embed, self.vocab, h)?;
         vector(names.final_norm, h)?;
@@ -436,18 +442,19 @@ impl Config {
             }
             // Falcon-H1 and Jamba blocks normalize again before their FFN; a
             // Jamba MoE FFN is checked by the expert branch below.
-            if named_blocks && (attention || jamba) {
-                vector(&format!("{p}pre_ff_layernorm.weight"), h)?;
+            if named_blocks && (attention || every_block_ffn) {
+                vector(&format!("{p}{}", names.post_attention_layernorm), h)?;
             }
-            if named_blocks && (attention || jamba) && !self.is_moe_layer(li) {
+            if named_blocks && (attention || every_block_ffn) && !self.is_moe_layer(li) {
                 for (name, out, input) in [
-                    ("gate_proj", self.inter, h),
-                    ("up_proj", self.inter, h),
-                    ("down_proj", h, self.inter),
+                    (names.gate, self.inter, h),
+                    (names.up, self.inter, h),
+                    (names.down, h, self.inter),
                 ] {
-                    proj(&format!("{p}feed_forward.{name}.weight"), out, input)?;
+                    proj(&format!("{p}{name}"), out, input)?;
                     if self.mlp_bias {
-                        vector(&format!("{p}feed_forward.{name}.bias"), out)?;
+                        let bias = name.replace(".weight", ".bias");
+                        vector(&format!("{p}{bias}"), out)?;
                     }
                 }
             }
@@ -456,8 +463,11 @@ impl Config {
                     .moe
                     .as_ref()
                     .ok_or("a Nemotron-H E block has no MoE configuration")?;
-                let mp = format!("{p}{}.", moe.weight_prefix);
-                let router = crate::weight_names::moe_router_stem(self.weight_scheme);
+                let mp = crate::weight_names::moe_tensor_prefix(&p, moe.weight_prefix);
+                let router = moe
+                    .names
+                    .router
+                    .unwrap_or_else(|| crate::weight_names::moe_router_stem(self.weight_scheme));
                 proj(&format!("{mp}{router}.weight"), moe.n_experts, h)?;
                 if matches!(
                     moe.scoring,
@@ -466,20 +476,23 @@ impl Config {
                         ..
                     }
                 ) {
-                    vector(&format!("{mp}gate.e_score_correction_bias"), moe.n_experts)?;
+                    vector(&format!("{mp}{}", moe.names.correction_bias), moe.n_experts)?;
                 }
+                let super::moe_families::ExpertBank::Stacked(bank) = moe.names.bank else {
+                    return Err("a recurrent MoE block needs a stacked expert bank".to_string());
+                };
                 match moe.expert_act {
-                    ExpertAct::SwiGlu => {
+                    ExpertAct::SwiGlu | ExpertAct::ClampedSwiGlu { .. } | ExpertAct::GeGlu => {
                         for projection in ["gate_proj", "up_proj"] {
                             stacked_proj(
-                                &format!("{mp}switch_mlp.{projection}.weight"),
+                                &format!("{mp}{bank}.{projection}.weight"),
                                 moe.n_experts,
                                 moe.intermediate,
                                 h,
                             )?;
                         }
                         stacked_proj(
-                            &format!("{mp}switch_mlp.down_proj.weight"),
+                            &format!("{mp}{bank}.down_proj.weight"),
                             moe.n_experts,
                             h,
                             moe.intermediate,
@@ -487,26 +500,37 @@ impl Config {
                     }
                     ExpertAct::Relu2 => {
                         stacked_proj(
-                            &format!("{mp}switch_mlp.fc1.weight"),
+                            &format!("{mp}{bank}.fc1.weight"),
                             moe.n_experts,
                             moe.intermediate,
                             h,
                         )?;
                         stacked_proj(
-                            &format!("{mp}switch_mlp.fc2.weight"),
+                            &format!("{mp}{bank}.fc2.weight"),
                             moe.n_experts,
                             h,
                             moe.intermediate,
                         )?;
                     }
                 }
-                if let Some(shared) = moe.shared {
+                if let (
+                    Some(shared),
+                    super::moe_families::SharedExpertLayout::LayerFusedGateUp { gate_up, down },
+                ) = (moe.shared, moe.names.shared_layout)
+                {
+                    let fused = shared
+                        .intermediate
+                        .checked_mul(2)
+                        .ok_or("the fused shared expert width overflows")?;
+                    proj(&format!("{p}{gate_up}.weight"), fused, h)?;
+                    proj(&format!("{p}{down}.weight"), h, shared.intermediate)?;
+                } else if let Some(shared) = moe.shared {
                     let stem = if moe.expert_act == ExpertAct::Relu2 {
                         "shared_experts"
                     } else {
                         "shared_expert"
                     };
-                    if moe.expert_act == ExpertAct::SwiGlu {
+                    if moe.expert_act.has_gate() {
                         proj(
                             &format!("{mp}{stem}.gate_proj.weight"),
                             shared.intermediate,
@@ -527,12 +551,12 @@ impl Config {
                         proj(&format!("{mp}shared_expert_gate.weight"), 1, h)?;
                     }
                 }
-                if !jamba {
+                if !every_block_ffn {
                     continue;
                 }
             }
-            // A Jamba attention block has no recurrent mixer.
-            if jamba && attention {
+            // A Jamba / GraniteMoeHybrid attention block has no recurrent mixer.
+            if every_block_ffn && attention {
                 continue;
             }
             if self.layer_mixer(li) == super::config::MixerKind::None {
@@ -641,7 +665,7 @@ impl Config {
             ));
         }
         let mut shapes = HashMap::new();
-        for file in checkpoint_files(model_dir)? {
+        for file in required_shard_files(model_dir)? {
             shapes.extend(header_shapes(&file)?);
         }
         let scheme = crate::weight_names::scheme_names(self.weight_scheme);
@@ -675,9 +699,10 @@ impl Config {
         };
         let proj = |name: String, out: usize, in_: usize| -> Result<(), String> {
             let got = shape(&name)?;
+            let quant = module_quant(quant, &name);
             expect(
                 &name,
-                is_projection(got, out, in_, quant),
+                is_projection(got, out, in_, quant.as_ref()),
                 format!("[{out}, {in_}]"),
             )
         };
@@ -767,7 +792,7 @@ pub(crate) fn adopt_delta_norm_layout(config: &mut Config, model_dir: &Path) -> 
     }
     let mut raw = false;
     let mut convs = 0usize;
-    for file in checkpoint_files(model_dir)? {
+    for file in required_shard_files(model_dir)? {
         for (name, shape) in header_shapes(&file)? {
             if name.ends_with("linear_attn.conv1d.weight") {
                 convs += 1;
@@ -832,5 +857,63 @@ mod tests {
         shapes.insert(format!("{stem}.scales"), vec![8, 12, 1]);
         let error = validate_affine_metadata(&shapes, name, &[8], 12, 16, &quant).unwrap_err();
         assert!(error.contains("scales") && error.contains("[8, 12, 2]"));
+    }
+
+    /// An OptiQ Qwen3.5 export stores some `linear_attn` projections at 8 bits
+    /// under a 4-bit default (issue #4298).
+    #[test]
+    fn a_mixed_width_delta_projection_is_checked_at_its_declared_width() {
+        let module = "language_model.model.layers.0.linear_attn.in_proj_qkv";
+        let config = |declared: bool| {
+            let mut v: serde_json::Value =
+                serde_json::from_str(include_str!("../../assets/qwen3-5-moe-tiny/config.json"))
+                    .unwrap();
+            v["quantization"] = serde_json::json!({"bits": 4, "group_size": 8});
+            if declared {
+                v["quantization"][module] = serde_json::json!({"bits": 8, "group_size": 8});
+            }
+            Config::from_json_str(&v.to_string()).unwrap()
+        };
+        let m = "language_model.model.layers.0.linear_attn.";
+        let mut shapes: Vec<(String, Vec<usize>)> = [
+            ("in_proj_qkv.weight", vec![16, 2]),
+            ("in_proj_z.weight", vec![8, 1]),
+            ("in_proj_b.weight", vec![2, 1]),
+            ("in_proj_a.weight", vec![2, 1]),
+            ("conv1d.weight", vec![16, 4, 1]),
+            ("dt_bias", vec![2]),
+            ("A_log", vec![2]),
+            ("norm.weight", vec![4]),
+            ("out_proj.weight", vec![8, 1]),
+        ]
+        .into_iter()
+        .map(|(name, shape)| (format!("{m}{name}"), shape))
+        .collect();
+        let embed = "language_model.model.embed_tokens.weight";
+        shapes.push((embed.to_string(), vec![10, 8]));
+        let attention = [
+            ("q_proj", vec![16, 1]),
+            ("k_proj", vec![4, 1]),
+            ("v_proj", vec![4, 1]),
+            ("o_proj", vec![8, 1]),
+            ("q_norm", vec![4]),
+            ("k_norm", vec![4]),
+        ];
+        for (name, shape) in attention {
+            let name = format!("language_model.model.layers.1.self_attn.{name}.weight");
+            shapes.push((name, shape));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        super::super::recurrent_tests::write_safetensors(
+            &dir.path().join("model.safetensors"),
+            &shapes,
+        );
+        config(true)
+            .validate_recurrent_checkpoint(dir.path())
+            .expect("the declared width is honored");
+        let error = config(false)
+            .validate_recurrent_checkpoint(dir.path())
+            .unwrap_err();
+        assert!(error.contains(module), "{error}");
     }
 }

@@ -1,11 +1,8 @@
 # Technical Report: PR #2253 - Run a ROCm Decode Batch's Rows as One Quantized Product
 
 **Date**: 2026-10-09
-
 **Status**: Merged after the full `make verify-rocm` gate. Head `474163e3` (rebased onto origin/main `7a3fcc4a`). Closes #2156.
-
 **Languages**: C++/HIP (ROCm overlay `patches-rocm/mlx/backend/rocm/quantized/qmm.hip`), Rust (new `tests/rocm_qmm_batched_rows.rs`, new `examples/qmm_batch_rows_probe.rs`), Python (new `scripts/bench_serving_metrics.py`, `scripts/bench_serving_concurrency.py`, new `tests/test_bench_serving_concurrency.py`), Bash (`scripts/benchmark_paged_decode_production.sh`), Markdown (`LOCAL_FIXES.md` item 43, `docs/environment-variables.md`, `docs/benchmarks.md`, new results page and data directory)
-
 **Risk Level**: Medium. The fold changes which kernel serves every batched quantized projection on ROCm, and the route change moves bf16 GEMMs of 2 to 8 rows off the fused WMMA kernel. Both are confined to the ROCm overlay, the fold only applies to an unbatched weight and a row-contiguous activation whose output bytes are the same either way, and `MLX_ROCM_WMMA_QMM=1` still forces the WMMA kernel. Single-stream decode is unchanged within noise.
 
 ## Executive Summary

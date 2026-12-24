@@ -1,7 +1,9 @@
-# PR #3392: Inkling 2 native batched decode and padded prefill
+# Technical Report: PR #3392 - Inkling 2 native batched decode and padded prefill
 
 **Date**: 2026-11-24
 **Status**: Draft PR open (closes #3377). Narrow suites pass; validated on an M3 Ultra (512 GB) on `models/inkling-2-mini` and `models/inkling-2-mini-4bit`.
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

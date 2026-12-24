@@ -1,12 +1,9 @@
-# Technical Report: PR (issue #1980), Gemma 3 KV estimator defaults
+# Technical Report: Issue #1980 - Gemma 3 KV estimator defaults
 
 **Date**: 2026-09-26
-
 **Status**: Implemented and validated on the real gemma-3-4b-it-4bit checkpoint; not yet merged.
-
 **Languages**: Rust
-
-**Risk level**: Low
+**Risk Level**: Low
 
 ## Executive summary
 

@@ -180,3 +180,365 @@ fn a_tiny_row_or_weight_does_not_break_the_kernel_build() {
         }
     }
 }
+
+/// A 4-bit affine projection of `n x k` built from `array` weights.
+fn quantized_layer(n: i32, k: i32, group: i32, dt: i32) -> UnifiedLinear {
+    let q = crate::quantize_weights(&array(n, k, 13, dt), group, 4);
+    let mut weights = crate::weights::WeightMap::new();
+    weights.insert("p.weight".to_string(), crate::quantized_weights_w(&q));
+    weights.insert("p.scales".to_string(), crate::quantized_weights_scales(&q));
+    weights.insert("p.biases".to_string(), crate::quantized_weights_biases(&q));
+    UnifiedLinear::from_weights(&weights, "p", group, 4).expect("quantized layer")
+}
+
+/// Issue #4185: every row of a row-invariant quantized product equals its
+/// one-row product byte for byte at every row count, across one and several
+/// `qmv_wide` tiles, with MLX's `qmv_wide` left on; the values are the
+/// layer's own product.
+#[test]
+fn quantized_rows_match_their_one_row_products() {
+    if !quantized_available() {
+        eprintln!("skipping: no row-invariant quantized kernel on this host");
+        return;
+    }
+    for (n, k, group, dt) in [
+        (64, 512, 64, BFLOAT16),
+        (520, 1024, 128, BFLOAT16),
+        (96, 768, 32, FLOAT32),
+    ] {
+        let layer = quantized_layer(n, k, group, dt);
+        let x = array(33, k, 5, dt);
+        let alone: Vec<Vec<u8>> = (0..33)
+            .map(|r| {
+                let row = crate::contiguous(&crate::utils::slice_axis(&x, 0, r, r + 1), false);
+                bytes(&quantized(&layer, &row).expect("one-row product"))
+            })
+            .collect();
+        for rows in [2, 3, 8, 9, 16, 33] {
+            let block = crate::contiguous(&crate::utils::slice_axis(&x, 0, 0, rows), false);
+            let full = quantized(&layer, &block).expect("block product");
+            for r in 0..rows {
+                let row = crate::utils::slice_axis(&full, 0, r, r + 1);
+                assert_eq!(
+                    bytes(&row),
+                    alone[r as usize],
+                    "n {n} k {k} rows {rows} row {r}"
+                );
+            }
+            let reference = array_to_vec_f32(&crate::astype(&layer.forward(&block), FLOAT32));
+            let got = array_to_vec_f32(&crate::astype(&full, FLOAT32));
+            let tol = if dt == FLOAT32 { 1e-3 } else { 5e-2 };
+            for (g, r) in got.iter().zip(&reference) {
+                assert!((g - r).abs() <= tol * (1.0 + r.abs()), "{g} vs {r}");
+            }
+        }
+    }
+}
+
+#[test]
+fn quantized_declines_layers_it_does_not_take() {
+    let dense = UnifiedLinear::Regular(crate::layers::Linear::new(array(8, 64, 1, FLOAT32), None));
+    assert!(
+        quantized(&dense, &array(1, 64, 2, FLOAT32)).is_none(),
+        "dense"
+    );
+    if !quantized_available() {
+        return;
+    }
+    let layer = quantized_layer(64, 512, 64, BFLOAT16);
+    assert!(
+        quantized(&layer, &array(1, 512, 2, FLOAT32)).is_none(),
+        "x dtype differs from the scales"
+    );
+}
+
+/// The affine planes of `layer`, rebuilt from `weight`, `scales` and
+/// `biases` (copies of the layer's own unless replaced) under `group` and
+/// `bits`, so a test can hand the kernel a checkpoint whose planes disagree.
+fn quantized_parts(
+    layer: &UnifiedLinear,
+    edit: impl FnOnce(&mut crate::layers::QuantizedWeight),
+) -> UnifiedLinear {
+    let UnifiedLinear::Quantized { weight, .. } = layer else {
+        panic!("a quantized layer");
+    };
+    let mut parts = crate::layers::QuantizedWeight {
+        weight: crate::copy(&weight.weight),
+        scales: crate::copy(&weight.scales),
+        biases: weight.biases.as_ref().map(|b| crate::copy(b)),
+        group_size: weight.group_size,
+        bits: weight.bits,
+        mode: weight.mode.clone(),
+        global_scale: None,
+        runtime_loras: Vec::new(),
+    };
+    edit(&mut parts);
+    UnifiedLinear::Quantized {
+        weight: parts,
+        bias: None,
+    }
+}
+
+/// Planes a checkpoint can get wrong (a leading axis short by a row, a
+/// packed width or group count that does not match the declared bits or
+/// group size, a weight that is not `uint32`) are refused when the product
+/// is built, before any GPU read, and so is an input with no K axis.
+#[test]
+fn quantized_refuses_planes_that_disagree() {
+    if !quantized_available() {
+        eprintln!("skipping: no row-invariant quantized kernel on this host");
+        return;
+    }
+    let layer = quantized_layer(64, 512, 64, BFLOAT16);
+    let x = array(4, 512, 2, BFLOAT16);
+    assert!(quantized(&layer, &x).is_some(), "the well-formed layer");
+    let short = |a: &MlxArray| {
+        let shape = crate::array_shape(a);
+        crate::slice(a, &[0, 0], &[shape[0] - 1, shape[1]])
+    };
+    let cases: Vec<(&str, UnifiedLinear)> = vec![
+        (
+            "scales short a row",
+            quantized_parts(&layer, |p| p.scales = short(&p.scales)),
+        ),
+        (
+            "biases short a row",
+            quantized_parts(&layer, |p| p.biases = p.biases.as_ref().map(|b| short(b))),
+        ),
+        (
+            "weight short a row",
+            quantized_parts(&layer, |p| p.weight = short(&p.weight)),
+        ),
+        (
+            "bits wider than the packing",
+            quantized_parts(&layer, |p| p.bits = 8),
+        ),
+        (
+            "bits narrower than the packing",
+            quantized_parts(&layer, |p| p.bits = 2),
+        ),
+        (
+            "group size off the scales",
+            quantized_parts(&layer, |p| p.group_size = 32),
+        ),
+        ("seven bits", quantized_parts(&layer, |p| p.bits = 7)),
+        (
+            "weight not uint32",
+            quantized_parts(&layer, |p| p.weight = crate::astype(&p.weight, FLOAT32)),
+        ),
+    ];
+    for (what, bad) in &cases {
+        assert!(quantized(bad, &x).is_none(), "{what}");
+    }
+    assert!(
+        quantized(&layer, &array(4, 448, 2, BFLOAT16)).is_none(),
+        "x's K differs from the weight's"
+    );
+    let scalar = crate::reshape(&array(1, 1, 2, BFLOAT16), &[]);
+    assert!(quantized(&layer, &scalar).is_none(), "a scalar input");
+}
+
+/// An empty block yields an empty result, and strided views of the input
+/// and of the planes give the bytes of their contiguous copies.
+#[test]
+fn quantized_takes_empty_and_strided_inputs() {
+    if !quantized_available() {
+        eprintln!("skipping: no row-invariant quantized kernel on this host");
+        return;
+    }
+    for (n, k, group) in [(64, 512, 64), (520, 1024, 128)] {
+        let layer = quantized_layer(n, k, group, BFLOAT16);
+        let empty = crate::zeros(&[0, k], BFLOAT16);
+        let y = quantized(&layer, &empty).expect("empty block");
+        crate::eval(&y);
+        assert_eq!(crate::array_shape(&y), vec![0, n]);
+
+        let x = array(6, k, 3, BFLOAT16);
+        let expected = bytes(&quantized(&layer, &x).expect("contiguous"));
+        let strided = crate::transpose(&crate::contiguous(&crate::transpose(&x), false));
+        assert_eq!(
+            bytes(&quantized(&layer, &strided).expect("strided x")),
+            expected,
+            "n {n}: strided x"
+        );
+        let strided_planes = quantized_parts(&layer, |p| {
+            let flip =
+                |a: &MlxArray| crate::transpose(&crate::contiguous(&crate::transpose(a), false));
+            p.scales = flip(&p.scales);
+            p.biases = p.biases.as_ref().map(|b| flip(b));
+            p.weight = flip(&p.weight);
+        });
+        assert_eq!(
+            bytes(&quantized(&strided_planes, &x).expect("strided planes")),
+            expected,
+            "n {n}: strided planes"
+        );
+    }
+}
+
+/// Issue #4324. The kernels are CUDA's, but the split itself is plain slicing
+/// and holds on every backend: outside the scope nothing changes, inside it
+/// no chunk is wider than the rows `qmv` takes and the rows keep their order.
+#[test]
+fn quantized_rows_splits_only_inside_a_decode_rows_scope() {
+    let x = crate::reshape(&array(16, 8, 9, FLOAT32), &[1, 16, 8]);
+    let widths = std::cell::RefCell::new(Vec::new());
+    let f = |x: &MlxArray| {
+        widths.borrow_mut().push(crate::array_shape(x)[1]);
+        crate::copy(x)
+    };
+    quantized_rows(&x, f);
+    assert_eq!(widths.take(), [16], "no scope: one product");
+
+    let scope = DecodeRowsScope::open();
+    let y = quantized_rows(&x, f);
+    assert_eq!(widths.take(), [7, 7, 2]);
+    assert_eq!(bytes(&y), bytes(&x));
+    quantized_rows(&crate::utils::slice_axis(&x, 1, 0, 7), f);
+    assert_eq!(widths.take(), [7], "7 rows already run on qmv");
+    // Two sequences are not a verify block.
+    quantized_rows(&crate::reshape(&x, &[2, 8, 8]), f);
+    assert_eq!(widths.take(), [8]);
+    drop(scope);
+    quantized_rows(&x, f);
+    assert_eq!(widths.take(), [16], "the scope restores the previous state");
+}
+
+/// Row r of a block attends over exactly the keys its decode step has: the
+/// cached ones and the block's own up to r.
+#[test]
+fn attention_rows_gives_each_row_the_keys_of_its_decode_step() {
+    let (rows, keys) = (4, 11);
+    let q = crate::reshape(&array(rows, 8, 3, FLOAT32), &[1, 1, rows, 8]);
+    let k = crate::reshape(&array(keys, 8, 4, FLOAT32), &[1, 1, keys, 8]);
+    let v = crate::reshape(&array(keys, 8, 5, FLOAT32), &[1, 1, keys, 8]);
+    let one_row = |q: &MlxArray, k: &MlxArray, v: &MlxArray| {
+        crate::layers::attention(q, k, v, 0.35, None, 0.0, 0)
+    };
+    assert!(attention_rows(&q, &k, &v, one_row).is_none(), "no scope");
+
+    let scope = DecodeRowsScope::open();
+    let seen = std::cell::RefCell::new(Vec::new());
+    let block = attention_rows(&q, &k, &v, |q, k, v| {
+        let shapes = (crate::array_shape(q), crate::array_shape(v));
+        seen.borrow_mut().push((shapes.0[2], shapes.1[2]));
+        one_row(q, k, v)
+    })
+    .expect("a block of one sequence");
+    assert_eq!(seen.take(), [(1, 8), (1, 9), (1, 10), (1, 11)]);
+    assert_eq!(crate::array_shape(&block), [1, 1, rows, 8]);
+
+    // The public entry takes the same route, and the values are causal
+    // attention's.
+    let entry = crate::causal_attention(&q, &k, &v, 0.35, 0.0, 0);
+    assert_eq!(bytes(&entry), bytes(&block));
+    drop(scope);
+    let whole = array_to_vec_f32(&crate::causal_attention(&q, &k, &v, 0.35, 0.0, 0));
+    for (got, want) in array_to_vec_f32(&block).iter().zip(&whole) {
+        assert!((got - want).abs() < 1e-4, "{got} vs {want}");
+    }
+}
+
+#[test]
+fn the_decode_rows_switch_reads_the_variable_as_mlx_does() {
+    for on in ["1", "2", " 1 ", "+1", "-1", "1x"] {
+        assert!(deterministic_from(Some(on)), "{on:?}");
+    }
+    for off in [
+        None,
+        Some(""),
+        Some("0"),
+        Some("00"),
+        Some("true"),
+        Some("x1"),
+    ] {
+        assert!(!deterministic_from(off), "{off:?}");
+    }
+}
+
+/// Only a multi-row block of one sequence may open the scope, and only with
+/// the switch on, which this binary's environment decides.
+#[test]
+fn the_decode_rows_scope_opens_for_verify_blocks_only() {
+    let tokens = |b: i32, l: i32| crate::from_slice_i32(&vec![1; (b * l) as usize], &[b, l]);
+    for (b, l) in [(1, 1), (2, 4)] {
+        assert!(
+            DecodeRowsScope::enter(&tokens(b, l)).is_none(),
+            "[{b}, {l}]"
+        );
+        assert!(!decode_rows());
+    }
+    let scope = DecodeRowsScope::enter(&tokens(1, 4));
+    assert_eq!(scope.is_some(), decode_rows_available());
+    assert_eq!(decode_rows(), decode_rows_available());
+    drop(scope);
+    assert!(!decode_rows());
+}
+
+/// Families that build the causal mask once per forward leave it out inside
+/// the scope, so their attention reaches `attention_rows`. A band over an
+/// outgrown window and a layer with sinks keep theirs.
+#[test]
+fn the_mask_builders_leave_a_plain_causal_mask_out_inside_the_scope() {
+    use crate::utils::{
+        PrefillAttention, SlidingPrefillKeys, prefill_causal_mask, prefill_sliding_window_mask,
+        softcap_prefill_causal_mask,
+    };
+    let _verify = crate::cache::DecodeLookaheadAppendScope::enter();
+    let plain = PrefillAttention::new(4, 4, 16);
+    let causal = |a| prefill_causal_mask(5, 20, 1, a, FLOAT32).is_some();
+    let sliding = |window| {
+        prefill_sliding_window_mask(5, 20, window, 1, plain, FLOAT32, SlidingPrefillKeys::Dense)
+            .is_some()
+    };
+    let softcap = || softcap_prefill_causal_mask(5, 20, 50.0).is_some();
+    assert!(causal(plain) && sliding(25) && softcap(), "no scope");
+
+    let _scope = DecodeRowsScope::open();
+    assert!(!causal(plain) && !sliding(25) && !softcap());
+    assert!(causal(plain.with_sinks()) && sliding(24));
+}
+
+/// The fused SwiGLU MLP splits as its projections do.
+#[test]
+fn the_fused_swiglu_mlp_splits_inside_the_scope() {
+    let (gate, up, down) = (
+        quantized_layer(128, 64, 64, FLOAT32),
+        quantized_layer(128, 64, 64, FLOAT32),
+        quantized_layer(64, 128, 64, FLOAT32),
+    );
+    let x = crate::reshape(&array(9, 64, 21, FLOAT32), &[1, 9, 64]);
+    let mlp = |x: &MlxArray| {
+        crate::layers::compiled_swiglu_mlp(x, &gate, &up, &down).expect("one layout")
+    };
+    let (head, tail) = (
+        mlp(&crate::utils::slice_axis(&x, 1, 0, 7)),
+        mlp(&crate::utils::slice_axis(&x, 1, 7, 9)),
+    );
+    let chunks = crate::concatenate_many(&[&*head, &*tail], 1);
+    let _scope = DecodeRowsScope::open();
+    assert_eq!(bytes(&mlp(&x)), bytes(&chunks));
+}
+
+/// A fused QKV launcher runs per chunk, each rotated from its own position.
+#[test]
+fn quantized_qkv_rows_moves_the_position_with_each_chunk() {
+    let x = crate::reshape(&array(9, 8, 22, FLOAT32), &[1, 9, 8]);
+    let starts = std::cell::RefCell::new(Vec::new());
+    let launch = |x: &MlxArray, start: i32| {
+        let rows = crate::array_shape(x)[1];
+        starts.borrow_mut().push((start, rows));
+        let heads = crate::reshape(x, &[1, 1, rows, 8]);
+        (crate::copy(&heads), crate::copy(&heads), heads)
+    };
+    quantized_qkv_rows(&x, launch);
+    assert_eq!(starts.take(), [(0, 9)], "no scope: one launch");
+
+    let _scope = DecodeRowsScope::open();
+    let (q, k, v) = quantized_qkv_rows(&x, launch);
+    assert_eq!(starts.take(), [(0, 7), (7, 2)]);
+    for part in [&q, &k, &v] {
+        assert_eq!(crate::array_shape(part), [1, 1, 9, 8]);
+        assert_eq!(bytes(part), bytes(&x));
+    }
+}

@@ -1,4 +1,4 @@
-# PR #2770: Index the MLX CUDA layer_norm VJP tail with the in-vector offset
+# Technical Report: PR #2770 - Index the MLX CUDA layer_norm VJP tail with the in-vector offset
 
 **Date**: 2026-10-31 (report written pre-merge; the PR was open and in draft at the time)
 **Status**: Open PR, validated on CUDA (GB10, sm_121) only. Other CUDA architectures were not run; Metal and ROCm do not compile this file

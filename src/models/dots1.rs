@@ -39,6 +39,7 @@ use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::utils::{slice_axis, stack_arrays};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
+use mlxcel_model_spec::expert_layout::stacked_bank_stem;
 use serde::Deserialize;
 use std::path::Path;
 
@@ -448,8 +449,9 @@ impl Dots1MoE {
         let e_score_correction_bias =
             get_weight_copy(weights, &format!("{}.gate.e_score_correction_bias", prefix))?;
 
+        let bank = stacked_bank_stem("dots1");
         let experts =
-            SwitchGLU::from_weights(weights, &format!("{}.experts", prefix), group_size, bits)?;
+            SwitchGLU::from_weights(weights, &format!("{prefix}.{bank}"), group_size, bits)?;
 
         let shared_experts =
             MLP::from_weights(weights, args, &format!("{}.shared_experts", prefix))?;
@@ -648,6 +650,7 @@ impl Dots1Model {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
@@ -696,7 +699,8 @@ impl Dots1Model {
 
                     if !expert_arrays.is_empty() {
                         let stacked = stack_arrays(&expert_arrays, 0);
-                        weights.insert(format!("{}.experts.{}.{}", prefix, m, k), stacked);
+                        let bank = stacked_bank_stem("dots1");
+                        weights.insert(format!("{prefix}.{bank}.{m}.{k}"), stacked);
 
                         for e in 0..args.n_routed_experts {
                             weights.remove(&format!("{}.experts.{}.{}.{}", prefix, e, m, k));

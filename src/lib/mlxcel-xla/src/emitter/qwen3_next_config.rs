@@ -34,7 +34,9 @@ use super::config::{
     Config, ExpertAct, MixerKind, MoeConfig, MoeScoring, NormStyle, QkNorm, QuantConfig,
     RopeScaling, SharedExpertConfig, WeightScheme, check_layer_count,
 };
+use super::config_bounds::check_attention_dims;
 use super::delta::{DELTA_DEFAULT_CHUNK, DeltaConfig, DeltaGate};
+use super::moe_families::check_counts;
 
 /// Which checkpoint layout the reader is building for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,11 +74,11 @@ pub(super) fn from_json(
     // conversions) or inside transformers 5's `rope_parameters` block.
     let rope_params = get("rope_parameters").filter(|value| value.is_object());
     let rope_f = |key: &str, default: Option<f64>| -> Result<f64, String> {
-        let value = get(key).and_then(Value::as_f64).or_else(|| {
-            rope_params
-                .and_then(|params| params.get(key))
-                .and_then(Value::as_f64)
-        });
+        // The nested value wins, as in `mlxcel_core::rope_parameters` (#4245).
+        let value = rope_params
+            .and_then(|params| params.get(key))
+            .and_then(Value::as_f64)
+            .or_else(|| get(key).and_then(Value::as_f64));
         match (value, default) {
             (Some(x), _) => Ok(x),
             (None, Some(x)) => Ok(x),
@@ -114,9 +116,7 @@ pub(super) fn from_json(
             return Err(format!("qwen3_next `{name}` must be positive"));
         }
     }
-    if !n_q.is_multiple_of(n_kv) {
-        return Err("qwen3_next invalid attention dimensions".into());
-    }
+    check_attention_dims("qwen3_next", n_q, n_kv, head_dim)?;
     let eps = get("rms_norm_eps").map_or(Ok(1e-6), |x| {
         x.as_f64()
             .map(|f| f as f32)
@@ -234,13 +234,7 @@ pub(super) fn from_json(
     let moe = if moe_layer_mask.iter().any(|&is_moe| is_moe) {
         let top_k = uint("num_experts_per_tok", None)?;
         let expert_inter = uint("moe_intermediate_size", None)?;
-        if top_k == 0 || top_k > n_experts || expert_inter == 0 {
-            return Err(format!(
-                "qwen3_next MoE requires num_experts_per_tok <= num_experts and a positive \
-                 moe_intermediate_size; got experts={n_experts}, top_k={top_k}, \
-                 moe_intermediate_size={expert_inter}"
-            ));
-        }
+        check_counts("qwen3_next", n_experts, top_k, expert_inter)?;
         let shared_inter = uint("shared_expert_intermediate_size", Some(0))?;
         let shared = (shared_inter > 0).then_some(SharedExpertConfig {
             intermediate: shared_inter,
@@ -263,6 +257,8 @@ pub(super) fn from_json(
             layer_mask: Some(moe_layer_mask.clone()),
             weight_prefix: "mlp",
             names: crate::emitter::moe_families::MoeTensorNames::SWITCH_MLP,
+            expert_bias: false,
+            parallel_dense: false,
         })
     } else {
         None
@@ -302,6 +298,8 @@ pub(super) fn from_json(
         qk_norm: Some(QkNorm {
             per_head: true,
             one_plus: true,
+            weightless: false,
+            rope_layers_only: false,
         }),
         // The attention `q_proj` emits a per-head output gate (`attn_output_gate`,
         // true in every released Qwen3-Next / Qwen3.5 text config).
@@ -354,7 +352,9 @@ mod tests {
             c.qk_norm,
             Some(QkNorm {
                 per_head: true,
-                one_plus: true
+                one_plus: true,
+                weightless: false,
+                rope_layers_only: false,
             })
         );
         assert_eq!(c.rotary_dim, Some(4));

@@ -65,6 +65,7 @@ use super::observability::BatchObservability;
 use super::sequence::{ResultTemplate, SequenceInfo};
 use crate::server::model_provider::model_worker::StreamingDecodeState;
 use crate::server::model_provider::{GenerateEvent, TokenMeta};
+use crate::server::panic_report::{failure_text, panic_text};
 use crate::tokenizer::MlxcelTokenizer;
 
 /// Environment switch for the output thread: `0`/`false`/`off`/`no` keeps
@@ -434,7 +435,7 @@ impl OutputThread {
             );
             let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| self.handle(record)));
             if let Err(panic) = outcome {
-                self.fail(key, &panic_message(panic.as_ref()));
+                self.fail(key, panic.as_ref());
                 if last {
                     self.failed.remove(&key);
                 }
@@ -569,32 +570,25 @@ impl OutputThread {
         }
     }
 
-    /// Fail `key` alone: answer its client with an error, ask the scheduler
-    /// to finish it, and drop its later records.
-    fn fail(&mut self, key: u64, message: &str) {
+    /// Fail `key` alone after a panic: log it, answer the client with an
+    /// error that leaves the panic message out, ask the scheduler to finish
+    /// the request, and drop its later records.
+    fn fail(&mut self, key: u64, panic: &(dyn std::any::Any + Send)) {
+        // Logged here, not by `report_panic`, to keep the request key.
         tracing::error!(
             request = key,
-            error = message,
+            error = panic_text(panic),
             "output thread failed a request"
         );
         self.stats.failed.fetch_add(1, Ordering::Relaxed);
         if let Some(row) = self.rows.remove(&key) {
             row.cancelled.store(true, Ordering::Relaxed);
             let _ = row.client.send(GenerateEvent::Error(format!(
-                "streaming output failed: {message}"
+                "streaming output failed: {}",
+                failure_text("output step")
             )));
         }
         self.failed.insert(key);
-    }
-}
-
-fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
-    if let Some(s) = panic.downcast_ref::<&str>() {
-        (*s).to_string()
-    } else if let Some(s) = panic.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "panic".to_string()
     }
 }
 

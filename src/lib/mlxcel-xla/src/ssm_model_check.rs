@@ -23,7 +23,6 @@
 //! single-sequence decode module, which the runtime of #3339 executes.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Instant;
 
 use crate::aux_manifest::{AuxiliaryArtifactContract, write_auxiliary_manifest};
@@ -98,7 +97,7 @@ fn load_config(model_dir: &Path, capacity: usize, layout: &str) -> Result<Config
 }
 
 fn compiler_version(compiler: &Path) -> Result<String, String> {
-    let out = Command::new(compiler)
+    let out = crate::tool_process::tool_command(compiler)
         .arg("--version")
         .output()
         .map_err(|error| format!("run {} --version: {error}", compiler.display()))?;

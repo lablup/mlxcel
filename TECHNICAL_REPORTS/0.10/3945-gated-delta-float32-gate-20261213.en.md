@@ -1,7 +1,6 @@
-# PR #3945: Keep the gated-delta decay gate float32 on CUDA
+# Technical Report: PR #3945 - Keep the gated-delta decay gate float32 on CUDA
 
 **Date**: 2026-12-13
-**Reviewer**: -
 **Status**: Needs Follow-up (open at the time of writing; closes #3931; measured on GB10 sm_121 only; Metal not run; one new bf16 trace disagreement at chunk 1, position 746 is unexplained; CUDA single-token decode still keeps the gated-delta state bf16)
 **Languages**: Rust
 **Risk Level**: Medium (CUDA numerics, and so greedy output, change for every `compute_g` caller: Qwen3Next, Qwen3.5 including SenseNova Loop, KimiLinear, KimiK3 without a lower bound, and OlmoHybrid)

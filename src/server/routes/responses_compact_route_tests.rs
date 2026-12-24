@@ -966,3 +966,43 @@ async fn a_streamed_trigger_reports_a_failed_summary_as_response_failed() {
     );
     assert!(frames[2].contains("\"status\":\"failed\""), "{}", frames[2]);
 }
+
+/// A streamed compaction ends its own work when the reader leaves: its
+/// summary is cancelled without a send, as before the shared disconnect guard
+/// (#4307).
+#[tokio::test]
+async fn dropping_a_streamed_trigger_cancels_its_summary() {
+    let h = harness(ServerConfig::default());
+    let mut body = triggered_body();
+    body["stream"] = json!(true);
+    let request = Request::post("/v1/responses")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("request builds");
+    let response = h
+        .app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("router responds");
+    let summary = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(flag) = h.handle.cancellation_flag(0) {
+                return flag;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the summary is dispatched");
+    assert!(!summary.load(Ordering::Acquire));
+    drop(response);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !summary.load(Ordering::Acquire) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the summary is cancelled");
+    h.handle.finish();
+}

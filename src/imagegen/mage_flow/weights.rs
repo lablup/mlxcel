@@ -175,11 +175,10 @@ pub fn sanitize_transformer_key(key: &str) -> String {
 pub fn load_transformer(root: &Path) -> Result<MageFlowTransformer> {
     let dir = root.join("transformer");
     let config_path = dir.join("config.json");
-    let config: Value = serde_json::from_str(
-        &std::fs::read_to_string(&config_path)
-            .with_context(|| format!("cannot read {}", config_path.display()))?,
-    )
-    .with_context(|| format!("cannot parse {}", config_path.display()))?;
+    let config_text = std::fs::read_to_string(&config_path)
+        .with_context(|| format!("cannot read {}", config_path.display()))?;
+    let config: Value = serde_json::from_str(&crate::models::sanitize_config_json(&config_text))
+        .with_context(|| format!("cannot parse {}", config_path.display()))?;
     let transformer_config = TransformerConfig::from_json(&config)?;
     let raw = mlxcel_core::weights::load_weights_from_dir(&dir)
         .map_err(anyhow::Error::msg)

@@ -19,6 +19,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use super::config_bounds::check_attention_heads;
 use crate::MOLMO_V1_MERGE_MODE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,8 +87,12 @@ impl MolmoVisionConfig {
     }
 
     pub(crate) fn from_json_strs(config: &str, preprocessor: &str) -> Result<Self, String> {
-        let root: Value =
-            serde_json::from_str(config).map_err(|error| format!("parse config.json: {error}"))?;
+        let (root, quoted_non_finite) =
+            mlxcel_model_spec::config::parse_hf_config_json_tracked(config)
+                .map_err(|error| format!("parse config.json: {error}"))?;
+        if quoted_non_finite {
+            return Err("config.json has a bare Infinity or NaN number, which the Molmo vision reader does not accept".to_string());
+        }
         if root.get("model_type").and_then(Value::as_str) != Some("molmo") {
             return Err("native Molmo vision requires model_type=molmo".to_string());
         }
@@ -235,11 +240,7 @@ impl MolmoVisionConfig {
         if !text_hidden.is_multiple_of(text_heads) {
             return Err("Molmo hidden_size must be divisible by num_attention_heads".to_string());
         }
-        if text_heads % text_kv_heads != 0 {
-            return Err(
-                "Molmo num_attention_heads must be divisible by num_key_value_heads".to_string(),
-            );
-        }
+        check_attention_heads("Molmo", text_heads, text_kv_heads)?;
         let fused_intermediate = positive(
             root.get("intermediate_size").and_then(Value::as_u64),
             37_888,

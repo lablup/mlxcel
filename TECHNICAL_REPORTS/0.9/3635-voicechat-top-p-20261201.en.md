@@ -1,6 +1,9 @@
-# Nemotron VoiceChat top-p sampling
+# Technical Report: PR #3635 - Nemotron VoiceChat top-p sampling
 
-[PR #3635](https://github.com/lablup/mlxcel/pull/3635) · 2026-12-01
+**Date**: 2026-12-01
+**Status**: Completed
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Summary
 

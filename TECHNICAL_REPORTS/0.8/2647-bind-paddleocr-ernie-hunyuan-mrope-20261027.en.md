@@ -1,4 +1,4 @@
-# PR #2647: Bind PaddleOCR, ERNIE and Hunyuan VL MRoPE per sequence
+# Technical Report: PR #2647 - Bind PaddleOCR, ERNIE and Hunyuan VL MRoPE per sequence
 
 **Date**: 2026-10-27
 **Status**: Complete on Metal (M1 Ultra) for PaddleOCR-VL bf16 and HunyuanOCR 4-bit; ERNIE-4.5-MoE-VL validated by unit tests only

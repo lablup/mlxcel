@@ -15,7 +15,9 @@
 //! Added-token matching for the SentencePiece backend (#1758).
 //!
 //! The checkpoints that ship only `tokenizer.model` (IQuest-Coder, Baichuan-M1,
-//! ERNIE-4.5, InternLM3, TeleChat3) declare slow-only `transformers` tokenizer
+//! ERNIE-4.5, InternLM3, TeleChat3), and the ones whose `tokenizer.model` wins
+//! over a lossy `tokenizer.json` (`SP_CLASSES_PREFERRING_TOKENIZER_MODEL`,
+//! re-saved ERNIE-4.5 and InternLM3 directories), declare slow-only `transformers` tokenizer
 //! classes, and every `added_tokens_decoder` entry is an `AddedToken` in their
 //! added vocabulary whether or not it is `special`.
 //! `PreTrainedTokenizer.tokenize` splits the input on all of them with a trie
@@ -52,10 +54,13 @@ pub(super) enum Piece {
 pub(super) struct SpAddedVocab {
     /// Every entry with non-empty content, in id order.
     tokens: Vec<(u32, AddedToken)>,
-    /// Indexed by first byte: the indices into `tokens` whose content starts
-    /// with it, longest content first, so a scan tries the longest match
-    /// first. A flat table keeps the per-byte lookup off the hasher.
-    by_first_byte: Vec<Vec<usize>>,
+    /// Indexed by first byte: the distinct byte lengths of the contents that
+    /// start with it, longest first, so a scan tries the longest match first
+    /// with one `by_content` lookup per length. ERNIE-4.5's 1019 tokens all
+    /// start with `<` but have few lengths, so comparing every content at each
+    /// `<` of an HTML prompt would be far slower. A flat table keeps bytes that
+    /// start no token off the hasher.
+    lengths_by_first_byte: Vec<Vec<usize>>,
     /// Content to index into `tokens`. A content declared twice resolves to
     /// the higher id, as `_added_tokens_encoder` (built in id order) does.
     by_content: HashMap<String, usize>,
@@ -74,18 +79,18 @@ impl SpAddedVocab {
         for (index, (_, token)) in tokens.iter().enumerate() {
             by_content.insert(token.content.clone(), index);
         }
-        let mut by_first_byte: Vec<Vec<usize>> = vec![Vec::new(); 256];
-        for &index in by_content.values() {
-            let first = tokens[index].1.content.as_bytes()[0];
-            by_first_byte[usize::from(first)].push(index);
+        let mut lengths_by_first_byte: Vec<Vec<usize>> = vec![Vec::new(); 256];
+        for content in by_content.keys() {
+            lengths_by_first_byte[usize::from(content.as_bytes()[0])].push(content.len());
         }
-        for indices in &mut by_first_byte {
-            indices.sort_by_key(|&index| std::cmp::Reverse(tokens[index].1.content.len()));
+        for lengths in &mut lengths_by_first_byte {
+            lengths.sort_unstable_by_key(|&len| std::cmp::Reverse(len));
+            lengths.dedup();
         }
 
         Self {
             tokens,
-            by_first_byte,
+            lengths_by_first_byte,
             by_content,
         }
     }
@@ -141,20 +146,20 @@ impl SpAddedVocab {
         while pos < bytes.len() {
             // Every content is valid UTF-8, so its first byte is never a
             // continuation byte and a match can only start on a char
-            // boundary; the slices below are therefore always valid.
-            let found = self.by_first_byte[usize::from(bytes[pos])]
+            // boundary; the slices below are therefore always valid. `get`
+            // rejects a length that runs past the end or splits a character.
+            let found = self.lengths_by_first_byte[usize::from(bytes[pos])]
                 .iter()
                 .copied()
-                .find(|&index| {
-                    self.matches(index, parse_special)
-                        && bytes[pos..].starts_with(self.tokens[index].1.content.as_bytes())
+                .find(|&len| {
+                    text.get(pos..pos + len)
+                        .is_some_and(|piece| self.lookup(piece, parse_special).is_some())
                 });
             match found {
-                Some(index) => {
+                Some(len) => {
                     if text_start < pos {
                         pieces.push(text[text_start..pos].to_string());
                     }
-                    let len = self.tokens[index].1.content.len();
                     pieces.push(text[pos..pos + len].to_string());
                     pos += len;
                     text_start = pos;

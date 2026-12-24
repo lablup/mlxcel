@@ -1,4 +1,4 @@
-# PR #4057 - Upgrade Rust and web dependencies and drop hf-hub
+# Technical Report: PR #4057 - Upgrade Rust and web dependencies and drop hf-hub
 
 **Date**: 2026-12-15
 **Status**: Complete

@@ -241,6 +241,23 @@ impl Drop for ChildGuard {
     }
 }
 
+/// Send SIGTERM and wait for the exit: the status and the time it took.
+#[cfg(unix)]
+async fn terminate(mut node: ChildGuard) -> (std::process::ExitStatus, Duration) {
+    let pid = libc::pid_t::try_from(node.0.id()).expect("pid fits");
+    let started = Instant::now();
+    // SAFETY: `kill` has no memory-safety preconditions; the pid is our own
+    // live child.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    while started.elapsed() < Duration::from_secs(60) {
+        if let Some(status) = node.0.try_wait().expect("poll the node") {
+            return (status, started.elapsed());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the node did not exit within 60 s of SIGTERM");
+}
+
 /// Reserve `n` distinct ephemeral localhost ports atomically, then release
 /// them. A small TOCTOU window remains before the child processes rebind.
 fn reserve_ports(n: usize) -> Vec<u16> {
@@ -376,7 +393,7 @@ async fn disaggregated_router_streams_correct_output() {
     let roles = ClusterRoles::new();
 
     // Spawn decode first so it is ready before prefill starts handing off.
-    let _decode = roles.spawn(&[
+    let decode = roles.spawn(&[
         "-m",
         &model_arg,
         "--host",
@@ -395,7 +412,7 @@ async fn disaggregated_router_streams_correct_output() {
         &decode_serving_addr,
         "--no-warmup",
     ]);
-    let _prefill = roles.spawn(&[
+    let prefill = roles.spawn(&[
         "-m",
         &model_arg,
         "--host",
@@ -419,7 +436,7 @@ async fn disaggregated_router_streams_correct_output() {
     // The router needs a model path for the tokenizer and chat template but
     // does NOT load weights; --no-warmup is still needed so it does not try
     // to warm up a model.
-    let _router = roles.spawn(&[
+    let router = roles.spawn(&[
         "-m",
         &model_arg,
         "--host",
@@ -513,6 +530,13 @@ async fn disaggregated_router_streams_correct_output() {
         "router SSE content does not match the expected single-node output\n\
          expected: {EXPECTED_ROUTER_TEXT:?}\n     got: {content:?}"
     );
+
+    // All three then stop cleanly on SIGTERM (#4263).
+    #[cfg(unix)]
+    for (name, node) in [("router", router), ("prefill", prefill), ("decode", decode)] {
+        let (status, _) = terminate(node).await;
+        assert_eq!(status.code(), Some(0), "{name} exit status: {status}");
+    }
     eprintln!("OK: three-process disaggregated router reproduced the expected output via SSE.");
 }
 
@@ -2687,4 +2711,382 @@ async fn disaggregated_router_started_before_prefill_serves_first_request() {
         wait_for_router_node_status(&router_http, "prefill-0", "online", deadline).await,
         "the router did not report the prefill node online after serving through it"
     );
+}
+
+/// Start a streaming completion of `max_tokens` through the router, SIGTERM
+/// the decode node once text arrives, and return the whole SSE body with the
+/// node's exit status and the time it took to exit.
+#[cfg(unix)]
+async fn stop_decode_mid_stream(
+    router_http: &str,
+    decode: ChildGuard,
+    max_tokens: u32,
+) -> (String, std::process::ExitStatus, Duration) {
+    let mut response = mlxcel::http_tls::client()
+        .post(format!("http://127.0.0.1:{router_http}/v1/completions"))
+        .json(&serde_json::json!({
+            "model": "qwen3", "prompt": "1, 2, 3, 4, 5, 6, 7, 8,", "stream": true,
+            "max_tokens": max_tokens, "temperature": 0.0
+        }))
+        .send()
+        .await
+        .expect("POST /v1/completions");
+    let mut body = Vec::new();
+    // The first event is the prefill node's token; the next ones prove that
+    // the decode node owns the stream.
+    while String::from_utf8_lossy(&body).matches("data: {").count() < 4 {
+        let chunk = response.chunk().await.expect("read the stream");
+        body.extend_from_slice(&chunk.expect("the stream ended before the signal"));
+    }
+    let rest = async {
+        while let Some(chunk) = response.chunk().await.expect("read the stream") {
+            body.extend_from_slice(&chunk);
+        }
+    };
+    let ((status, elapsed), ()) = tokio::join!(terminate(decode), rest);
+    (String::from_utf8_lossy(&body).into_owned(), status, elapsed)
+}
+
+/// SIGTERM during an active decode stream (#4263): a stream that fits the
+/// drain is delivered whole, and one that does not ends at
+/// `--shutdown-timeout` with an error the router passes on.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "spawns real mlxcel-server processes loading qwen3-0.6b-4bit; run with --ignored"]
+async fn disaggregated_decode_node_drains_its_stream_on_sigterm() {
+    let model_dir = repo_model_dir(QWEN3_DIR);
+    if !model_dir.exists() {
+        eprintln!("Skipping {QWEN3_DIR}: model directory not found");
+        return;
+    }
+    let ports = reserve_ports(6);
+    let [prefill_http, decode_http, router_http] = [0, 1, 2].map(|i| ports[i].to_string());
+    let [prefill_addr, decode_addr, router_addr] =
+        [3, 4, 5].map(|i| format!("127.0.0.1:{}", ports[i]));
+    let model_arg = model_dir.to_string_lossy().to_string();
+    let roles = ClusterRoles::new();
+    let spawn_decode = |timeout: &str| {
+        roles.spawn(&[
+            "-m",
+            &model_arg,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &decode_http,
+            "--decode-storage-backend",
+            "paged",
+            "--node-role",
+            "decode",
+            "--serving-bind",
+            &decode_addr,
+            "--shutdown-timeout",
+            timeout,
+        ])
+    };
+    let mut decode = spawn_decode("2");
+    let _prefill = spawn_prefill(
+        &roles,
+        &model_arg,
+        &prefill_http,
+        &prefill_addr,
+        &decode_addr,
+    );
+    let _router = roles.spawn(&[
+        "-m",
+        &model_arg,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &router_http,
+        "--node-role",
+        "router",
+        "--serving-bind",
+        &router_addr,
+        "--prefill-peers",
+        &prefill_addr,
+        "--decode-peers",
+        &decode_addr,
+    ]);
+    for (max_tokens, finishes) in [(20_000, false), (200, true)] {
+        let deadline = Instant::now() + Duration::from_secs(240);
+        assert!(
+            wait_for_tcp(&decode_addr, deadline).await
+                && wait_for_router_peers_online(&router_http, deadline).await,
+            "the cluster never came up"
+        );
+        let (body, status, elapsed) =
+            stop_decode_mid_stream(&router_http, decode, max_tokens).await;
+        assert_eq!(status.code(), Some(0), "decode exit status: {status}");
+        // The completions stream reports a node's error as its finish reason.
+        let errored = body.contains(r#""finish_reason":"error""#);
+        assert_eq!(errored, !finishes, "{body}");
+        assert!(body.contains("data: [DONE]"), "{body}");
+        if !finishes {
+            assert!(
+                elapsed >= Duration::from_secs(2) && elapsed < Duration::from_secs(10),
+                "exit about 2 s after the signal: {elapsed:?}"
+            );
+        }
+        decode = spawn_decode("30");
+    }
+}
+
+/// SIGTERM while a prefill node computes a long prompt (#4263): the prompt
+/// ends at `--shutdown-timeout` with an error the router passes on, instead of
+/// holding the node until it is done.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "spawns real mlxcel-server processes loading qwen3-0.6b-4bit; run with --ignored"]
+async fn disaggregated_prefill_node_ends_a_long_prompt_on_sigterm() {
+    let model_dir = repo_model_dir(QWEN3_DIR);
+    if !model_dir.exists() {
+        eprintln!("Skipping {QWEN3_DIR}: model directory not found");
+        return;
+    }
+    let ports = reserve_ports(6);
+    let [prefill_http, decode_http, router_http] = [0, 1, 2].map(|i| ports[i].to_string());
+    let [prefill_addr, decode_addr, router_addr] =
+        [3, 4, 5].map(|i| format!("127.0.0.1:{}", ports[i]));
+    let model_arg = model_dir.to_string_lossy().to_string();
+    let roles = ClusterRoles::new();
+    let node = |http: &str, role: &str, addr: &str, extra: &[&str]| {
+        let mut args = vec![
+            "-m",
+            &model_arg,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            http,
+            "--node-role",
+            role,
+            "--serving-bind",
+            addr,
+        ];
+        args.extend(extra);
+        roles.spawn(&args)
+    };
+    let paged = ["--decode-storage-backend", "paged"];
+    let _decode = node(&decode_http, "decode", &decode_addr, &paged);
+    let prefill = node(
+        &prefill_http,
+        "prefill",
+        &prefill_addr,
+        &[
+            paged[0],
+            paged[1],
+            "--decode-peers",
+            &decode_addr,
+            "--shutdown-timeout",
+            "1",
+            // Many short chunks: the prompt can only end between two of them.
+            "--prefill-chunk-size",
+            "512",
+            "--metrics",
+        ],
+    );
+    let _router = node(
+        &router_http,
+        "router",
+        &router_addr,
+        &[
+            "--prefill-peers",
+            &prefill_addr,
+            "--decode-peers",
+            &decode_addr,
+        ],
+    );
+    let deadline = Instant::now() + Duration::from_secs(240);
+    assert!(
+        wait_for_router_peers_online(&router_http, deadline).await,
+        "the cluster never came up"
+    );
+
+    let request = tokio::spawn({
+        let url = format!("http://127.0.0.1:{router_http}/v1/completions");
+        async move {
+            let response = mlxcel::http_tls::client()
+                .post(url)
+                .json(&serde_json::json!({
+                    "model": "qwen3", "prompt": "word ".repeat(24_000),
+                    "max_tokens": 4, "temperature": 0.0
+                }))
+                .send()
+                .await
+                .expect("POST /v1/completions");
+            let status = response.status();
+            (status, response.text().await.expect("read the reply"))
+        }
+    });
+    // The first chunk is through, so the node is inside the prompt.
+    let metrics = format!("http://127.0.0.1:{prefill_http}/metrics");
+    let chunks = async || {
+        let body = mlxcel::http_tls::client()
+            .get(&metrics)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .ok()?
+            .text()
+            .await
+            .ok()?;
+        body.lines()
+            .find_map(|line| line.strip_prefix("mlxcel_batch_prefill_chunks_total "))?
+            .trim()
+            .parse::<f64>()
+            .ok()
+    };
+    while !chunks().await.is_some_and(|n| n >= 1.0) {
+        assert!(!request.is_finished(), "the prompt ended before the signal");
+        assert!(Instant::now() < deadline, "the prefill never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let (status, elapsed) = terminate(prefill).await;
+    assert_eq!(status.code(), Some(0), "prefill exit status: {status}");
+    assert!(
+        elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(10),
+        "exit about 1 s after the signal: {elapsed:?}"
+    );
+    let (status, reply) = tokio::time::timeout(Duration::from_secs(10), request)
+        .await
+        .expect("the router answers once the node has refused the prompt")
+        .unwrap();
+    assert!(
+        !status.is_success() && reply.contains("shutting down"),
+        "{status} {reply}"
+    );
+}
+
+/// A prompt whose KV needs several transport frames (#4304) produces the
+/// single-node completion, as does a short one before and after it. An active
+/// stream keeps going during the KV imports (#4353), and its output is the
+/// single-node one as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "spawns real mlxcel-server processes loading qwen3-0.6b-4bit; run with --ignored"]
+async fn disaggregated_router_completes_a_prompt_above_the_frame_limit() {
+    /// `TcpTransportConfig::default().max_frame_size`.
+    const FRAME_LIMIT: u64 = 256 << 20;
+    /// Fp16 K and V of 28 layers with 8 heads of 128 values.
+    const KV_BYTES_PER_TOKEN: u64 = 28 * 2 * 8 * 128 * 2;
+
+    let model_dir = repo_model_dir(QWEN3_DIR);
+    if !model_dir.exists() {
+        eprintln!("Skipping {QWEN3_DIR}: model directory not found");
+        return;
+    }
+    let model_arg = model_dir.to_string_lossy().to_string();
+    // The second is above one frame, the third above two.
+    let counting = |lines: usize| {
+        (0..lines)
+            .map(|i| format!("Item {i} costs {} dollars.\n", i * 7 % 100))
+            .collect::<String>()
+    };
+    let prompts = [
+        "The capital of France is".to_owned(),
+        counting(260),
+        counting(700),
+        "The largest ocean on Earth is".to_owned(),
+    ];
+    let client = mlxcel::http_tls::client();
+    let complete = async |url: &str, prompt: &str| {
+        let started = Instant::now();
+        let response = client
+            .post(url)
+            .json(&serde_json::json!({
+                "model": "qwen3", "prompt": prompt, "max_tokens": 32, "temperature": 0.0
+            }))
+            .send()
+            .await
+            .expect("POST /v1/completions");
+        let status = response.status();
+        let body = response.text().await.expect("read the reply");
+        assert!(status.is_success(), "{status} {body}");
+        let body: serde_json::Value = serde_json::from_str(&body).expect("a JSON completion");
+        eprintln!("{:?}: {body}", started.elapsed());
+        let usage = |field: &str| body["usage"][field].as_u64().expect("usage");
+        (
+            body["choices"][0]["text"].as_str().unwrap().to_owned(),
+            body["choices"][0]["finish_reason"].clone(),
+            usage("prompt_tokens"),
+            usage("completion_tokens"),
+        )
+    };
+
+    // A stream that outlives the long prompts, and the gap between its chunks.
+    const STREAM_TOKENS: u32 = 3000;
+    let stream = |url: String| {
+        let request = client.post(url).json(&serde_json::json!({
+            "model": "qwen3", "prompt": "1, 2, 3,", "max_tokens": STREAM_TOKENS,
+            "temperature": 0.0, "stream": true
+        }));
+        async move {
+            let mut response = request.send().await.expect("POST the stream");
+            assert!(response.status().is_success());
+            let (mut body, mut arrivals) = (Vec::new(), Vec::new());
+            while let Some(chunk) = response.chunk().await.expect("read the stream") {
+                body.extend_from_slice(&chunk);
+                arrivals.push(Instant::now());
+            }
+            let text: String = parse_completion_chunks(&String::from_utf8(body).unwrap())
+                .iter()
+                .filter_map(|chunk| chunk["choices"][0]["text"].as_str())
+                .collect();
+            (text, arrivals)
+        }
+    };
+
+    let mut expected = Vec::new();
+    let expected_stream;
+    {
+        let http = reserve_ports(1)[0].to_string();
+        let _single = spawn_role_server(&[
+            "-m",
+            &model_arg,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &http,
+            "--no-warmup",
+        ]);
+        let deadline = Instant::now() + Duration::from_secs(240);
+        let health = format!("http://127.0.0.1:{http}/health");
+        assert!(
+            wait_for_http_health(&health, deadline).await,
+            "the single node never came up"
+        );
+        let url = format!("http://127.0.0.1:{http}/v1/completions");
+        for prompt in &prompts {
+            expected.push(complete(&url, prompt).await);
+        }
+        expected_stream = stream(url).await.0;
+        assert!(expected_stream.len() > 1000, "{expected_stream}");
+    }
+    let kv: Vec<u64> = expected.iter().map(|e| e.2 * KV_BYTES_PER_TOKEN).collect();
+    assert!(
+        kv[0] < FRAME_LIMIT && kv[1] > FRAME_LIMIT && kv[2] > 2 * FRAME_LIMIT,
+        "the prompts must straddle the frame limit: {kv:?}"
+    );
+    assert!(expected.iter().all(|e| !e.0.is_empty()), "{expected:?}");
+
+    let roles = ClusterRoles::new();
+    let (_nodes, url, _) = completion_cluster(&roles, &model_arg, &model_arg).await;
+    for (prompt, expected) in prompts.iter().zip(&expected) {
+        assert_eq!(&complete(&url, prompt).await, expected);
+    }
+
+    let active = tokio::spawn(stream(url.clone()));
+    let mut requests = Vec::new();
+    for (prompt, expected) in prompts.iter().zip(&expected).skip(1).take(2) {
+        let start = Instant::now();
+        assert_eq!(&complete(&url, prompt).await, expected);
+        requests.push((start, Instant::now()));
+    }
+    assert!(!active.is_finished(), "the stream ended before the imports");
+    let (text, arrivals) = active.await.expect("the stream task");
+    assert_eq!(text, expected_stream);
+    for (start, end) in requests {
+        let gaps = arrivals.windows(2).filter(|w| w[0] < end && w[1] > start);
+        let longest = gaps.map(|w| w[1] - w[0]).max();
+        eprintln!("longest gap of the active stream: {longest:?}");
+    }
 }

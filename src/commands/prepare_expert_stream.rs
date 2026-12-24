@@ -32,9 +32,9 @@ pub(crate) struct PrepareExpertStreamArgs {
 
 pub(crate) fn run_prepare_expert_stream(args: PrepareExpertStreamArgs) -> Result<()> {
     let path = args.model.join("config.json");
-    let config: Value = serde_json::from_slice(
+    let config: Value = serde_json::from_slice(&mlxcel::models::sanitize_config_json_bytes(
         &std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?,
-    )
+    ))
     .with_context(|| format!("parsing {}", path.display()))?;
     let (layers, num_experts) = stream_dimensions(&config, &args.model)?;
     let report =
@@ -64,6 +64,14 @@ fn stream_dimensions(config: &Value, model: &std::path::Path) -> Result<(usize, 
         bail!(
             "{} stores FP8 experts, which are requantized to mxfp8 at load; a contiguous expert \
              file would hold the raw E4M3 bytes, so expert streaming is not available for it",
+            model.display()
+        );
+    }
+    if mlxcel::models::qwen4_exp::modelopt::declares_modelopt(config) {
+        bail!(
+            "{} stores ModelOpt NVFP4 experts, which are repacked at load; a contiguous expert \
+             file would hold the raw E2M1 codes without their scales, so expert streaming is not \
+             available for it",
             model.display()
         );
     }
@@ -121,5 +129,25 @@ mod tests {
         });
         let error = stream_dimensions(&config, std::path::Path::new("ckpt")).unwrap_err();
         assert!(error.to_string().contains("FP8"), "{error}");
+    }
+
+    /// A ModelOpt pack's expert bytes are E2M1 codes whose scales sit in
+    /// separate tensors, so the file is refused by name (issue #4163).
+    #[test]
+    fn a_modelopt_checkpoint_is_refused_by_name() {
+        let config = json!({
+            "model_type": "qwen4_moe",
+            "text_config": {"num_hidden_layers": 40, "num_experts": 256},
+            "quantization_config": {
+                "quant_method": "modelopt",
+                "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": {
+                    "model.language_model.layers.0.mlp.experts":
+                        {"quant_algo": "NVFP4", "group_size": 16},
+                },
+            },
+        });
+        let error = stream_dimensions(&config, std::path::Path::new("ckpt")).unwrap_err();
+        assert!(error.to_string().contains("ModelOpt NVFP4"), "{error}");
     }
 }

@@ -362,6 +362,50 @@ impl Attention {
         let b = shape[0];
         let l = shape[1];
 
+        let offset = cache.offset;
+        let (q, k, v) = match self.su_rope.as_ref() {
+            Some(su) => su.qkv_per_table(x, offset, |x, table, offset| {
+                self.rotated_qkv(x, offset, Some(table))
+            }),
+            None => self.rotated_qkv(x, offset, None),
+        };
+
+        // Update KV cache and get sliced views
+        let (cache_k, cache_v) = cache.update_and_fetch(k, v);
+
+        // Scaled dot-product attention
+        let attn_out = if l > 1 && mask.is_none() {
+            // Prefill: use causal masking
+            mlxcel_core::causal_attention(&q, &cache_k, &cache_v, self.scale, 0.0, 0)
+        } else {
+            // Single token or explicit mask
+            let mask_ptr = mask.map(|m| m as *const _).unwrap_or(std::ptr::null());
+            unsafe {
+                mlxcel_core::layers::attention_from_ptr(
+                    &q, &cache_k, &cache_v, self.scale, mask_ptr, 0.0, 0,
+                )
+            }
+        };
+
+        // Transpose back and reshape
+        let attn_out = mlxcel_core::transpose_axes(&attn_out, &[0, 2, 1, 3]);
+        let attn_out = mlxcel_core::reshape(&attn_out, &[b, l, self.num_heads * self.head_dim]);
+
+        // Output projection (with bias)
+        self.o_proj.forward(&attn_out)
+    }
+
+    /// Q, K and V of `x` (`[B, L, hidden]`), Q and K rotated from position
+    /// `offset`: with `su_table`, or plain RoPE without one.
+    fn rotated_qkv(
+        &self,
+        x: &MlxArray,
+        offset: i32,
+        su_table: Option<&phi3::SuRopeTable>,
+    ) -> phi3::Qkv {
+        let shape = mlxcel_core::array_shape(x);
+        let (b, l) = (shape[0], shape[1]);
+
         // Project Q, K, V (with bias)
         let q = self.q_proj.forward(x);
         let k = self.k_proj.forward(x);
@@ -377,11 +421,9 @@ impl Attention {
         k = mlxcel_core::transpose_axes(&k, &[0, 2, 1, 3]);
         let v = mlxcel_core::transpose_axes(&v, &[0, 2, 1, 3]);
 
-        let offset = cache.offset;
-
-        // Apply RoPE (non-traditional). LongRoPE picks its table for the whole
-        // sequence and pre-scales Q and K by its mscale, as phi3 does.
-        if let Some(table) = self.su_rope.as_ref().map(|su| su.table_for(offset, l)) {
+        // Apply RoPE (non-traditional). LongRoPE pre-scales Q and K by the
+        // table's mscale, as phi3 does.
+        if let Some(table) = su_table {
             if let Some(scaled) = table.scale_rotary_prefix(&q, self.rope_dims) {
                 q = scaled;
             }
@@ -409,29 +451,7 @@ impl Attention {
             k = mlxcel_core::fast_rope(&k, self.rope_dims, false, self.rope_base, 1.0, offset);
         }
 
-        // Update KV cache and get sliced views
-        let (cache_k, cache_v) = cache.update_and_fetch(k, v);
-
-        // Scaled dot-product attention
-        let attn_out = if l > 1 && mask.is_none() {
-            // Prefill: use causal masking
-            mlxcel_core::causal_attention(&q, &cache_k, &cache_v, self.scale, 0.0, 0)
-        } else {
-            // Single token or explicit mask
-            let mask_ptr = mask.map(|m| m as *const _).unwrap_or(std::ptr::null());
-            unsafe {
-                mlxcel_core::layers::attention_from_ptr(
-                    &q, &cache_k, &cache_v, self.scale, mask_ptr, 0.0, 0,
-                )
-            }
-        };
-
-        // Transpose back and reshape
-        let attn_out = mlxcel_core::transpose_axes(&attn_out, &[0, 2, 1, 3]);
-        let attn_out = mlxcel_core::reshape(&attn_out, &[b, l, self.num_heads * self.head_dim]);
-
-        // Output projection (with bias)
-        self.o_proj.forward(&attn_out)
+        (q, k, v)
     }
 
     pub fn from_weights(
@@ -716,6 +736,7 @@ impl PhiMoeModel {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 

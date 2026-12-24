@@ -1,8 +1,9 @@
-# PR #2290: Bound Nemotron-H SSD prefill memory
+# Technical Report: PR #2290 - Bound Nemotron-H SSD prefill memory
 
 **Date**: 2026-10-13
 **Status**: Complete for the bounded SSD-prefill scope; implementation reviewed and focused validation passed
-**Risk**: High at issue scope because request-level transient-memory admission remains unimplemented
+**Languages**: Rust
+**Risk Level**: High at issue scope because request-level transient-memory admission remains unimplemented
 
 ## Summary
 

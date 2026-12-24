@@ -1,11 +1,8 @@
 # Technical Report: PR #2046 - Remove the ROCm get_launch_args Helper That Capped the Grid Silently
 
 **Date**: 2026-09-30
-
 **Status**: Implemented and validated on the gfx1151 host; pending merge.
-
 **Languages**: C++ (HIP header), Markdown
-
 **Risk Level**: Low (removes a function with no caller and adds a deleted declaration; overlay-only, no kernel's launch geometry changes, Metal and CUDA never copy `patches-rocm/`)
 
 ## Executive Summary

@@ -126,6 +126,10 @@ mod paged_geometry;
 #[cfg(test)]
 #[path = "cache/paged_pool_tests.rs"]
 mod paged_pool_tests;
+mod paged_restore;
+#[cfg(test)]
+#[path = "cache/paged_restore_tests.rs"]
+mod paged_restore_tests;
 mod paged_sliding;
 #[cfg(test)]
 #[path = "cache/paged_turbo_tests.rs"]
@@ -193,6 +197,7 @@ pub use paged_batch_decode::{
 pub use paged_csr::{PagedCsrView, build_paged_csr_view};
 pub use paged_detach::DetachedPagedCacheSet;
 pub use paged_geometry::{PagedLayerGeometry, PagedLayerKind, paged_layer_bytes_per_token};
+pub use paged_restore::PagedRestore;
 pub use paged_sliding::PagedSlidingKVCache;
 pub use ring::RingSlidingKVCache;
 pub use snapshot_parts::{
@@ -8210,154 +8215,28 @@ impl CachePool {
         restored: PagedSequenceState,
         contents: Vec<PagedBlockContents>,
     ) -> Result<(), String> {
-        let layout = {
-            let sequence = self
-                .active
-                .get(&id)
-                .ok_or_else(|| format!("CachePool: sequence {id} not found"))?;
-            if sequence.backend != SequenceStateBackend::PagedKvCache {
-                return Err(format!(
-                    "CachePool: sequence {id} is not using the paged backend"
-                ));
+        let by_origin: HashMap<u64, &PagedBlockContents> = contents
+            .iter()
+            .map(|content| (content.block_id.as_u64(), content))
+            .collect();
+        let mut restore = self.begin_paged_restore(id, restored)?;
+        let mut run = || {
+            while let Some((layer, origin)) = restore.next_block() {
+                let content = by_origin
+                    .get(&origin.as_u64())
+                    .filter(|content| content.layer_idx == layer)
+                    .ok_or_else(|| {
+                        format!("CachePool: missing transferred contents for block {origin}")
+                    })?;
+                self.restore_next_block(id, &mut restore, &content.keys, &content.values)?;
             }
-            if !sequence.caches.iter().all(|c| c.is_paged_backed()) {
-                return Err(format!(
-                    "CachePool: restore_paged_state_with_contents requires a pool-backed sequence (sequence {id} has non-pool-backed caches)"
-                ));
-            }
-            sequence
-                .paged_layout
-                .clone()
-                .ok_or_else(|| format!("CachePool: sequence {id} is missing paged layout"))?
+            Ok(())
         };
-        if restored.block_size != layout.block_size {
-            return Err(format!(
-                "CachePool: restored block size {} does not match layout block size {}",
-                restored.block_size, layout.block_size
-            ));
+        if let Err(error) = run() {
+            self.with_pool_and_state(id, |pool, state| pool.release_sequence(state))?;
+            return Err(error);
         }
-        if restored.layers.len() != layout.num_layers {
-            return Err(format!(
-                "CachePool: restored layer count {} does not match layout layer count {}",
-                restored.layers.len(),
-                layout.num_layers
-            ));
-        }
-
-        self.ensure_paged_pool(&layout)?;
-
-        // Materialize the transferred contents on fresh rows and rebuild the
-        // block table over the new ids. The pool and the per-sequence state live
-        // in distinct `RefCell`s (and `pool_rc` is a cloned handle independent of
-        // `self`), so the pool `borrow_mut` here coexists with the state borrow.
-        let pool_rc = self
-            .paged_pool
-            .as_ref()
-            .expect("paged pool must exist after ensure_paged_pool")
-            .clone();
-        let (remapped, offsets) = {
-            let mut pool = pool_rc.borrow_mut();
-
-            // Release any blocks the sequence already holds (a freshly allocated
-            // sequence has none, so this is normally a no-op) so re-restoring
-            // never leaks. The shared state cell is KEPT (the caches clone it);
-            // only its contents are replaced below.
-            {
-                let sequence = self
-                    .active
-                    .get(&id)
-                    .ok_or_else(|| format!("CachePool: sequence {id} not found"))?;
-                if let Some(state_rc) = sequence.paged.as_ref() {
-                    pool.release_sequence(&mut state_rc.borrow_mut())?;
-                }
-            }
-
-            // Acquire + write a fresh block for every transferred origin block.
-            // Track the fresh ids so any failure mid-restore releases them
-            // instead of leaking pool blocks: a malformed/oversized transferred
-            // slab, an out-of-range layer, a write that exceeds the block
-            // budget, or a block-table entry with no matching contents must not
-            // strand already-acquired blocks (#125 hardening).
-            let mut acquired: Vec<PagedBlockId> = Vec::with_capacity(contents.len());
-            let mut map: HashMap<u64, PagedBlockId> = HashMap::new();
-            for content in &contents {
-                match pool.acquire_and_write_block(
-                    content.layer_idx,
-                    &content.keys,
-                    &content.values,
-                ) {
-                    Ok(fresh) => {
-                        acquired.push(fresh);
-                        map.insert(content.block_id.as_u64(), fresh);
-                    }
-                    Err(e) => {
-                        for id in acquired.drain(..) {
-                            let _ = pool.release_block(id);
-                        }
-                        return Err(e);
-                    }
-                }
-            }
-
-            // Remap the block table over the fresh ids, preserving len /
-            // logical_start.
-            let mut layers = Vec::with_capacity(restored.layers.len());
-            for layer in &restored.layers {
-                let mut block_ids = Vec::with_capacity(layer.block_ids.len());
-                for origin in &layer.block_ids {
-                    let fresh = match map.get(&origin.as_u64()).copied() {
-                        Some(fresh) => fresh,
-                        None => {
-                            for id in acquired.drain(..) {
-                                let _ = pool.release_block(id);
-                            }
-                            return Err(format!(
-                                "CachePool: missing transferred contents for block {origin}"
-                            ));
-                        }
-                    };
-                    block_ids.push(fresh);
-                }
-                layers.push(PagedLayerState {
-                    block_ids,
-                    len: layer.len,
-                    logical_start: layer.logical_start,
-                    block_base: layer.block_base,
-                    window: layer.window,
-                    retired: Vec::new(),
-                    anchors: layer.anchors.clone(),
-                });
-            }
-            let offsets: Vec<i32> = layers.iter().map(|layer| layer.len as i32).collect();
-            (
-                PagedSequenceState {
-                    block_size: restored.block_size,
-                    layers,
-                },
-                offsets,
-            )
-        };
-
-        // Install the remapped state IN PLACE (keep the shared cell the
-        // pool-backed caches clone) and advance each cache's RoPE offset to the
-        // restored prefix length.
-        let sequence = self
-            .active
-            .get_mut(&id)
-            .ok_or_else(|| format!("CachePool: sequence {id} not found"))?;
-        {
-            let state_rc = sequence
-                .paged
-                .as_ref()
-                .ok_or_else(|| format!("CachePool: sequence {id} has no paged state cell"))?;
-            *state_rc.borrow_mut() = remapped;
-        }
-        for (layer_idx, cache) in sequence.caches.iter_mut().enumerate() {
-            if let Some(&offset) = offsets.get(layer_idx) {
-                cache.offset = offset;
-            }
-        }
-        Ok(())
+        self.finish_paged_restore(id, restore)
     }
 
     /// Maximum number of concurrent sequences this pool allows.

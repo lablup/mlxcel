@@ -909,6 +909,17 @@ fn per_layer_drafter_config(extra: serde_json::Value) -> Result<Gemma4AssistantC
     config.normalize()
 }
 
+/// Every drafter layer indexes `layer_types`, so a list of another length is a
+/// load error (#4254).
+#[test]
+fn a_layer_types_list_of_another_length_is_refused() {
+    let err = per_layer_drafter_config(serde_json::json!({"num_hidden_layers": 13})).unwrap_err();
+    assert!(
+        err.contains("`layer_types` has 12 entries for `num_hidden_layers = 13`"),
+        "{err}"
+    );
+}
+
 #[test]
 fn per_layer_config_sets_global_shapes() {
     let entry = serde_json::json!({"head_dim": 512, "num_key_value_heads": 4});

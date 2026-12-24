@@ -1,7 +1,9 @@
-# PR #3405: Byte-exact speculative verify for Inkling 2
+# Technical Report: PR #3405 - Byte-exact speculative verify for Inkling 2
 
 **Date**: 2026-11-25
 **Status**: Draft PR open (refs #3280). Inkling 2 and core suites pass; validated on an M3 Ultra (512 GB) on `models/inkling-2-mini`, `inkling-2-mini-4bit` and `inkling-2-small`
+**Languages**: Rust, C++
+**Risk Level**: Low
 
 ## Executive Summary
 

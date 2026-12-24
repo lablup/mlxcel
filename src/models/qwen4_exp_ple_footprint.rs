@@ -76,9 +76,17 @@ pub fn external_ple_footprint(model_dir: &Path) -> Option<ExternalPleFootprint> 
 fn index_weight_bytes(model_dir: &Path) -> Option<u64> {
     let index = read_json(&model_dir.join("model.safetensors.index.json")).ok()?;
     let weight_map = index.get("weight_map")?.as_object()?;
+    let sidecar = declared_optiq_vision_sidecar(model_dir);
     let mut per_file: HashMap<&str, Vec<&str>> = HashMap::new();
     for (key, file) in weight_map {
-        per_file.entry(file.as_str()?).or_default().push(key);
+        let file = file.as_str()?;
+        let declared = sidecar
+            .as_deref()
+            .is_some_and(|sidecar| sidecar == Path::new(file));
+        if !declared && !mlxcel_model_spec::shard::is_plain_shard_name(file) {
+            return None;
+        }
+        per_file.entry(file).or_default().push(key);
     }
     let mut total = 0u64;
     let tensor_size = |info: &Value| -> Option<u64> {
@@ -96,7 +104,7 @@ fn index_weight_bytes(model_dir: &Path) -> Option<u64> {
             total = total.saturating_add(tensor_size(header.get(key)?)?);
         }
     }
-    if let Some(sidecar) = declared_optiq_vision_sidecar(model_dir) {
+    if let Some(sidecar) = sidecar {
         let (_, header) = read_header(&model_dir.join(sidecar)).ok()?;
         total = total.saturating_add(
             header

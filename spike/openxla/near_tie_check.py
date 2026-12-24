@@ -1,16 +1,26 @@
 #!/usr/bin/env python3
 """Judge a generated stream against an HF fp32 oracle with the near-tie rule
-(issue #3343).
+(issues #3343 and #4248).
 
 A reduced-precision run (f16 on IREE-Metal, for example) may leave the oracle's
-greedy trajectory where the oracle's own top two logits are almost equal. Only
-the FIRST divergence counts, because every later token is conditioned on a
-different prefix. The stream passes when it is token-exact, or when the oracle's
-top-1 minus top-2 logit gap at the first divergent position is below
-``--tolerance`` (default 0.01).
+greedy trajectory where two logits are almost equal. Only the FIRST divergence
+counts, because every later token is conditioned on a different prefix.
 
-The oracle JSON must come from ``oracle_continuation.py --top2``. The stream is
-given as token ids (``--ids 1,2,3`` or ``--ids-json FILE [--ids-key KEY]``) or
+The rule is the one of ``src/lib/mlxcel-xla/src/divergence.rs``. A divergence is
+a near-tie only when both sides have the same two best tokens, those are the two
+that were picked, and both top-1 minus top-2 margins are below
+``--near-tie-margin`` (default 0.05), with a final logit cap undone. It is "not
+judged" when a side recorded no logits, and otherwise it needs analysis: the
+oracle is a reference, so a mismatch does not say which side is wrong.
+
+The stream's logits come from an ``xla_traj_dump`` JSON given as ``--ids-json``.
+Plain ids and text carry none, so they can show an exact stream but not a
+near-tie. Pass the dump the oracle's ``prompt_text`` as ``--prompt``, because
+mlxcel and transformers can render one chat template differently.
+
+The oracle JSON must come from ``oracle_continuation.py``. The stream is
+given as token ids (``--ids 1,2,3`` or ``--ids-json FILE [--ids-key KEY]``, an
+array or an object whose ``ref_token_ids`` is read by default) or
 as generated text (``--text`` / ``--text-file``, which needs ``--model`` for the
 tokenizer and is matched against the decoded oracle prefix token by token).
 Text cannot show token boundaries, so a text divergence that falls inside a
@@ -21,18 +31,19 @@ the banner lines, the echoed prompt and the trailing statistics are dropped.
 
 Usage:
     spike/openxla/.venv/bin/python spike/openxla/oracle_continuation.py \\
-        --model models/hf/mamba2-130m --out oracle.json --top2
+        --model models/hf/mamba2-130m --out oracle.json
     spike/openxla/.venv/bin/python spike/openxla/near_tie_check.py \\
-        --oracle oracle.json --model models/hf/mamba2-130m --text-file out.txt
+        --oracle oracle.json --ids-json xla_traj.json
 
-Exit status: 0 token-exact, 3 diverged at a near-tie only, 1 diverged elsewhere,
-2 usage error, an empty stream, or an ambiguous text divergence.
+Exit status: 0 token-exact, 3 diverged at a near-tie, 1 the divergence needs
+analysis or was not judged, 2 usage error, an empty stream, or an ambiguous text divergence.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 
@@ -40,6 +51,11 @@ EXIT_EXACT = 0
 EXIT_MISMATCH = 1
 EXIT_USAGE = 2
 EXIT_NEAR_TIE = 3
+
+DEFAULT_NEAR_TIE_MARGIN = 0.05
+# Mantissa bits of the logits: the stream may be f16, the oracle is fp32.
+STREAM_MANTISSA_BITS = 10
+ORACLE_MANTISSA_BITS = 23
 
 
 def first_divergence_ids(got: list[int], ref: list[int]) -> int | None:
@@ -108,42 +124,84 @@ class AmbiguousDivergence(Exception):
     """A text divergence whose token position text alone cannot fix."""
 
 
-def judge(oracle: dict, index: int | None, tolerance: float) -> tuple[int, str]:
-    """Exit status and a one-line verdict for a first divergence at ``index``."""
+def _uncap(logit: float, cap: float | None) -> float:
+    """Undo ``cap * tanh(x / cap)``; infinite at the cap itself."""
+    if not cap:
+        return logit
+    ratio = logit / cap
+    return cap * math.atanh(ratio) if abs(ratio) < 1 else math.copysign(math.inf, ratio)
+
+
+def _resolves(logit: float, cap: float | None, bits: int, margin: float) -> bool:
+    """Whether one rounding step at ``logit`` stays below ``margin`` once the
+    cap is undone. Near the cap, distinct logits round to the same value."""
+    if not cap:
+        return True
+    room = 1 - (logit / cap) ** 2
+    step = 2.0 ** (math.floor(math.log2(max(abs(logit), 1e-30))) - bits)
+    return room > 0 and step / room < margin
+
+
+def _candidates(side: dict | None, index: int) -> list[tuple[int, float]] | None:
+    """The best ``(id, logit)`` pairs recorded for step ``index``, best first,
+    or ``None`` when there are no usable ones."""
+    try:
+        ids, logits = side["ref_top5_ids"][index], side["ref_top5_logits"][index]
+        pairs = [(int(i), float(v)) for i, v in zip(ids, logits)]
+    except (TypeError, KeyError, IndexError, ValueError):
+        return None
+    usable = len(pairs) >= 2 and all(math.isfinite(v) for _, v in pairs)
+    return pairs if usable else None
+
+
+def judge(
+    oracle: dict, stream: dict | None, got: int | None, index: int | None, margin: float
+) -> tuple[int, str]:
+    """Exit status and a one-line verdict for a first divergence at ``index``,
+    where the stream has token ``got`` and ``stream`` holds its logits."""
     if index is None:
         return EXIT_EXACT, "TOKEN-EXACT"
-    gaps = oracle.get("ref_top2_gaps")
-    if gaps is None:
-        return EXIT_USAGE, "oracle has no ref_top2_gaps; regenerate it with --top2"
-    ids = oracle.get("ref_top2_ids")
-    ref_ids = oracle["ref_token_ids"]
-    if (
-        not isinstance(gaps, list)
-        or len(gaps) != len(ref_ids)
-        or (ids is not None and (not isinstance(ids, list) or len(ids) != len(ref_ids)))
-        or not 0 <= index < len(gaps)
-    ):
-        return EXIT_USAGE, (
-            f"malformed oracle: ref_top2_gaps/ref_top2_ids must match ref_token_ids "
-            f"in length ({len(ref_ids)}); regenerate it with --top2"
-        )
-    try:
-        gap = float(gaps[index])
-    except (TypeError, ValueError):
-        return EXIT_USAGE, f"malformed oracle: ref_top2_gaps[{index}] is not a number"
-    runner = ids[index] if ids is not None else None
-    detail = (
-        f"first divergence at token {index}: oracle id {oracle['ref_token_ids'][index]}, "
-        f"runner-up id {runner}, top-2 logit gap {gap:.6f}"
+    expected = oracle["ref_token_ids"][index]
+    where = f"first divergence at token {index}: oracle id {expected}, stream id {got}"
+    theirs, ours = _candidates(oracle, index), _candidates(stream, index)
+    if theirs is None or ours is None:
+        missing = "oracle" if theirs is None else "stream"
+        return EXIT_MISMATCH, f"NOT JUDGED ({where}; the {missing} recorded no usable logits)"
+
+    cap = oracle.get("final_logit_softcap") or (stream or {}).get("final_logit_softcap")
+
+    def side_margin(side: list[tuple[int, float]]) -> float:
+        return _uncap(side[0][1], cap) - _uncap(side[1][1], cap)
+
+    ours_margin, oracle_margin = side_margin(ours), side_margin(theirs)
+    pairs = [{i for i, _ in side[:2]} for side in (ours, theirs)]
+    same = pairs[0] == pairs[1]
+    resolved = all(
+        _resolves(value, cap, bits, margin)
+        for side, bits in ((ours, STREAM_MANTISSA_BITS), (theirs, ORACLE_MANTISSA_BITS))
+        for _, value in side[:2]
     )
-    if gap < tolerance:
-        return EXIT_NEAR_TIE, f"NEAR-TIE ({detail} < {tolerance})"
-    return EXIT_MISMATCH, f"MISMATCH ({detail} >= {tolerance})"
+    near = (
+        same
+        and pairs[0] == {got, expected}
+        and resolved
+        and ours_margin < margin
+        and oracle_margin < margin
+    )
+    detail = (
+        f"{where}; margins: stream {ours_margin:.6f}, oracle {oracle_margin:.6f}, near-tie "
+        f"below {margin}; top candidates: stream {ours}, oracle {theirs}; "
+        f"same top 2: {'yes' if same else 'no'}"
+        + ("" if resolved else "; too close to the final logit cap to show a tie")
+    )
+    if near:
+        return EXIT_NEAR_TIE, f"NEAR-TIE ({detail})"
+    return EXIT_MISMATCH, f"NEEDS ANALYSIS ({detail})"
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--oracle", required=True, help="oracle JSON written with --top2")
+    ap.add_argument("--oracle", required=True, help="oracle JSON of oracle_continuation.py")
     ap.add_argument("--ids", help="comma-separated generated token ids")
     ap.add_argument("--ids-json", help="JSON file holding the generated ids")
     ap.add_argument("--ids-key", default=None, help="key of the id array in --ids-json")
@@ -157,13 +215,17 @@ def main() -> int:
         help="the text is captured `mlxcel generate` stdout; keep only the continuation",
     )
     ap.add_argument("--model", help="checkpoint directory, for the tokenizer")
-    ap.add_argument("--tolerance", type=float, default=0.01)
+    ap.add_argument(
+        "--near-tie-margin", "--tolerance", type=float, default=DEFAULT_NEAR_TIE_MARGIN
+    )
     ap.add_argument("--label", default="stream")
     args = ap.parse_args()
 
     with open(args.oracle) as f:
         oracle = json.load(f)
     ref = [int(t) for t in oracle["ref_token_ids"]]
+    got: list[int] = []
+    stream = None
 
     if args.ids is not None or args.ids_json is not None:
         if args.ids is not None:
@@ -171,7 +233,17 @@ def main() -> int:
         else:
             with open(args.ids_json) as f:
                 loaded = json.load(f)
-            got = [int(t) for t in (loaded[args.ids_key] if args.ids_key else loaded)]
+            if isinstance(loaded, dict):
+                stream = loaded
+                if stream.get("prompt_ids", oracle.get("prompt_ids")) != oracle.get("prompt_ids"):
+                    print(
+                        f"[near-tie] {args.label}: the stream and the oracle have different "
+                        "prompts; give both the same --prompt",
+                        file=sys.stderr,
+                    )
+                    return EXIT_USAGE
+                loaded = loaded[args.ids_key or "ref_token_ids"]
+            got = [int(t) for t in loaded]
         index = first_divergence_ids(got, ref)
         compared = min(len(got), len(ref))
     elif args.text is not None or args.text_file is not None:
@@ -212,7 +284,8 @@ def main() -> int:
         print(f"[near-tie] {args.label}: no tokens to compare (empty stream)", file=sys.stderr)
         return EXIT_USAGE
 
-    status, verdict = judge(oracle, index, args.tolerance)
+    token = got[index] if index is not None and got else None
+    status, verdict = judge(oracle, stream, token, index, args.near_tie_margin)
     print(f"[near-tie] {args.label}: {verdict} ({compared} tokens compared)")
     return status
 

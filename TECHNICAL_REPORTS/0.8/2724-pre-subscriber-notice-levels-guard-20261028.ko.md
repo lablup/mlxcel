@@ -1,4 +1,4 @@
-# PR #2724: subscriber 설치 전 INFO notice 노출과 신규 호출 방지 가드
+# 기술 보고서: PR #2724 - subscriber 설치 전 INFO notice 노출과 신규 호출 방지 가드
 
 **작성일**: 2026-10-28 (머지 전 작성, PR은 draft 상태)
 **상태**: 3f816e06에서 구현 완료. 구현 리뷰에서 CRITICAL/HIGH 항목 없음. 필터링한 로컬 테스트 통과(`cargo test --lib startup_notice`: 6개 통과). 작성 시점에 `make verify-rocm-held`와 필터 없는 `cargo test --bin mlxcel`은 아직 실행 전이었고, hosted CI는 일부만 끝난 상태(cargo-fmt, cargo-deny 통과, cargo-clippy와 링크 잡은 미완료)

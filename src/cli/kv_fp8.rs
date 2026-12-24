@@ -40,7 +40,10 @@ pub const FP8_FROM_CHECKPOINT_LOG: &str =
     "KV cache dtype: fp8_e4m3 (from checkpoint kv_cache_quant_algo)";
 
 fn read_json(path: &Path) -> Option<serde_json::Value> {
-    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    serde_json::from_str(&crate::models::sanitize_config_json(
+        &std::fs::read_to_string(path).ok()?,
+    ))
+    .ok()
 }
 
 fn algo_is_fp8(value: Option<&serde_json::Value>) -> bool {
@@ -243,6 +246,7 @@ pub fn read_checkpoint_kv_scales(
         for (name, file) in index.get("weight_map")?.as_object()? {
             if scale_side(name).is_some()
                 && let Some(file) = file.as_str()
+                && mlxcel_model_spec::shard::is_plain_shard_name(file)
             {
                 names.insert(name.clone(), file.to_string());
             }

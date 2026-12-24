@@ -1,4 +1,4 @@
-# PR #3677: Add a serving comparison harness against vLLM and SGLang
+# Technical Report: PR #3677 - Add a serving comparison harness against vLLM and SGLang
 
 **Date**: 2026-12-02
 **Status**: In review (PR open, draft; closes #3663, part of epic #3671)

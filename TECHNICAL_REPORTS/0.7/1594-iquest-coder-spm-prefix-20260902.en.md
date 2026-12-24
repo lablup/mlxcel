@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-02
 **Author**: mlxcel maintainers
-**Reviewer**: implementation review cycle, plus a five-prompt greedy comparison against an mlx-lm 0.31.3 oracle on the same weights
 **Status**: Completed (unit coverage green; the real-checkpoint numbers in Appendix A and B were measured on `models/mlx/iquest-coder-v1-7b-instruct-8bit` and are reproducible from the commands there)
 **Languages**: Rust
 **Risk Level**: Low for the model route (purely additive: one previously rejected `model_type` gains a route, no existing arm is touched). Medium for the tokenizer change, which is shared: it is scoped to checkpoints that write `"add_prefix_space": false` in `tokenizer_config.json`, and that scoping is what the risk rests on.

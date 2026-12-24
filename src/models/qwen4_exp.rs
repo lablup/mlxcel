@@ -69,6 +69,8 @@ mod hyper;
 pub mod layout;
 #[path = "qwen4_exp_linear.rs"]
 mod linear;
+#[path = "qwen4_exp_modelopt.rs"]
+pub mod modelopt;
 #[path = "qwen4_exp_moe.rs"]
 mod moe;
 #[path = "qwen4_exp_norm.rs"]
@@ -927,13 +929,20 @@ impl Qwen4ExpModel {
         }
     }
 
-    /// [`Self::logits`] for a speculative verify block: an untied LM head
-    /// is applied row by row where its kernel would otherwise depend on the
-    /// row count (see `linear::decode_equivalent_projection`).
+    /// [`Self::logits`] for a speculative verify block: the LM head is
+    /// applied in the row groups whose kernel matches single-row decode (see
+    /// `linear::decode_equivalent_projection`). Off Metal a tied head takes
+    /// the row groups of a verify projection too, a packed table those of a
+    /// quantized one and a dense table one row at a time (issue #4228); on
+    /// Metal it keeps its single call.
     fn logits_decode_equivalent(&self, hidden: &MlxArray) -> UniquePtr<MlxArray> {
         match &self.lm_head {
             Some(lm_head) => linear::decode_equivalent_projection(lm_head, hidden),
-            None => self.embed_tokens.as_linear(hidden),
+            None => linear::verify_rows(
+                hidden,
+                !matches!(self.embed_tokens, UnifiedEmbedding::Regular(_)),
+                |rows| self.embed_tokens.as_linear(rows),
+            ),
         }
     }
 
@@ -1231,7 +1240,8 @@ impl Qwen4ExpModel {
     /// last position's logits (`[B, 1, vocab]`) and the pre-mixer streams of
     /// every position. Not speculative; clears the log.
     ///
-    /// Used by: `Qwen4ExpMtpTargetAdapter::prefill_and_seed`.
+    /// Used by: the prefill parity and snapshot tests.
+    #[cfg(test)]
     pub(crate) fn forward_prefill_with_streams_for_sequence(
         &self,
         input_ids: &MlxArray,
@@ -1239,16 +1249,65 @@ impl Qwen4ExpModel {
         state: Option<&mut [LayerState]>,
         chunk: impl Into<mlxcel_core::prefill_plan::PrefillChunk>,
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        self.forward_prefill_split_with_streams_for_sequence(
+            input_ids,
+            seq_id,
+            state,
+            0,
+            mlxcel_core::prefill_plan::PrefillSplits::NONE,
+            chunk,
+            None,
+        )
+    }
+
+    /// [`Self::forward_prefill_with_streams_for_sequence`] for the prompt
+    /// suffix `input_ids` that starts at prompt position `adopted`, also cut
+    /// at `splits` (absolute prompt positions): the classic scheduler's
+    /// snapshot boundaries, so an MTP prefill runs the pieces classic serving
+    /// runs. Off Metal each piece is its own GatedDeltaNet chunked scan, so a
+    /// different cut changes the state and, at temperature 0, can change the
+    /// tokens (#4228).
+    ///
+    /// `capture` copies the state right after a piece that ends on one of its
+    /// positions (the scheduler's history boundary or prompt end, issue
+    /// #3922), so the prompt cache holds the state classic serving stores.
+    /// Each capture point ends a piece of the same plan, and the copy only
+    /// reads the state, so the forwarded arithmetic is the same with or
+    /// without it.
+    ///
+    /// Used by: `Qwen4ExpMtpTargetAdapter::prefill_and_seed`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_prefill_split_with_streams_for_sequence(
+        &self,
+        input_ids: &MlxArray,
+        seq_id: Option<SequenceId>,
+        state: Option<&mut [LayerState]>,
+        adopted: usize,
+        splits: impl Into<mlxcel_core::prefill_plan::PrefillSplits>,
+        chunk: impl Into<mlxcel_core::prefill_plan::PrefillChunk>,
+        capture: Option<&crate::models::mtp_prefill_capture::PrefillCapture<'_>>,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         let ids_shape = mlxcel_core::array_shape(input_ids);
         self.with_rollback_log(seq_id, RollbackLog::clear);
         let caps = mlxcel_core::prefill_plan::PrefillCaps::for_model(self, false);
-        let plan = mlxcel_core::prefill_plan::PrefillPlan::new(ids_shape[1] as usize, chunk, caps);
+        let plan = mlxcel_core::prefill_plan::PrefillPlan::with_prefix(
+            adopted + ids_shape[1] as usize,
+            adopted,
+            splits,
+            chunk,
+            caps,
+        );
         let pieces = plan.pieces();
         self.with_layer_state(state, |caches| {
             let mut logits = None;
-            let mut all_streams: Option<UniquePtr<MlxArray>> = None;
+            // Joined once after the loop: a prefill cut at the snapshot
+            // boundaries has several pieces.
+            let mut piece_streams: Vec<UniquePtr<MlxArray>> = Vec::with_capacity(pieces.len());
             for (index, piece) in pieces.iter().enumerate() {
-                let (start, stop) = (piece.range.start as i32, piece.range.end as i32);
+                let (start, stop) = (
+                    (piece.range.start - adopted) as i32,
+                    (piece.range.end - adopted) as i32,
+                );
                 let ids = mlxcel_core::slice(input_ids, &[0, start], &[ids_shape[0], stop]);
                 trace::record("prefill piece", &ids);
                 let positions = self.resolve_positions(
@@ -1258,6 +1317,13 @@ impl Qwen4ExpModel {
                     attention_offset_of(caches),
                 );
                 let streams = self.forward_hidden_streams(&ids, None, caches, positions, None);
+                if let Some(capture) = capture.filter(|c| c.captures_at(piece.range.end)) {
+                    // Materialize the piece before the copy, as classic
+                    // prefill evaluates the piece that ends on a snapshot
+                    // boundary.
+                    mlxcel_core::eval(&streams);
+                    capture.take(piece.range.end, caches);
+                }
                 if index + 1 == pieces.len() {
                     let hidden = self.collapse_streams(&streams, false);
                     let shape = mlxcel_core::array_shape(&hidden);
@@ -1269,15 +1335,21 @@ impl Qwen4ExpModel {
                     mlxcel_core::eval(&streams);
                     mlxcel_core::clear_memory_cache();
                 }
-                all_streams = Some(match all_streams {
-                    None => streams,
-                    Some(previous) => mlxcel_core::concatenate(&previous, &streams, 1),
-                });
+                piece_streams.push(streams);
             }
-            (
-                logits.expect("a prefill has at least one piece"),
-                all_streams.expect("a prefill has at least one piece"),
-            )
+            let logits = logits.expect("a prefill has at least one piece");
+            let all_streams = if piece_streams.len() <= 1 {
+                piece_streams
+                    .pop()
+                    .expect("a prefill has at least one piece")
+            } else {
+                let parts: Vec<&MlxArray> = piece_streams
+                    .iter()
+                    .map(|streams| streams.as_ref().expect("a prefill piece's streams"))
+                    .collect();
+                mlxcel_core::concatenate_many(&parts, 1)
+            };
+            (logits, all_streams)
         })
     }
 
@@ -1346,24 +1418,25 @@ impl Qwen4ExpModel {
 
     /// Whether MTP may engage on this checkpoint at `block_size`.
     ///
-    /// Metal first: the GatedDeltaNet state is float32 end to end, so the
-    /// precise Metal kernel gives a `T = K` block the same per-step rounding
-    /// as `K` single steps, while the ops fallback runs a block through the
-    /// chunked scan and a step through the fused single step, which do not
-    /// agree bit for bit. Then [`Self::probe_block_chain_exactness`] measures
-    /// everything else in the forward (the `M = 1` versus `M = K` kernel
-    /// dispatch of every quantized projection), memoized per (model, width)
-    /// through [`mtp_exactness_gate`], which also owns the decline log and
-    /// the `MLXCEL_MTP_ALLOW_INEXACT` override.
+    /// The GatedDeltaNet state is float32 end to end. On Metal the precise
+    /// kernel gives a `T = K` block the same per-step rounding as `K` single
+    /// steps; on the ops fallback (CUDA, CPU) the verify block and the
+    /// rollback replay take the chain-parity route, which runs a block of at
+    /// most `CHAIN_PARITY_SEQUENTIAL_MAX_T` rows as those same precise single
+    /// steps (a wider block takes the chunked scan, and the probe declines
+    /// that width without measuring). [`Self::probe_block_chain_exactness`]
+    /// measures the whole forward on every backend (the `M = 1` versus
+    /// `M = K` kernel dispatch of every projection included), memoized per
+    /// (model, width) through [`mtp_exactness_gate`], which also owns the
+    /// decline log and the `MLXCEL_MTP_ALLOW_INEXACT` override.
     ///
     /// Used by: `speculative_burst::mtp_capable_target`, the offline
-    /// `run_offline_mtp` gate, and the server DFlash target
-    /// (`DFlashTargetModel::exactness_allows` for `Qwen4ExpVLModel`), whose
-    /// verify block is this forward plus side-branch tap captures.
+    /// `run_offline_mtp` gate, the CLI and server prompt-lookup gates, the
+    /// `speculative_bench` MTP arm, and the server DFlash target
+    /// (`DFlashTargetModel::exactness_allows` for `Qwen4ExpVLModel`, behind a
+    /// Metal precondition until #4291), whose verify block is this forward
+    /// plus side-branch tap captures.
     pub fn mtp_exactness_allows(&self, block_size: usize) -> bool {
-        if !mlxcel_core::metal_is_available() {
-            return false;
-        }
         let key = ProbeKey {
             block_size: block_size as u32,
             hidden_size: self.config.raw.hidden_size as u32,
@@ -1391,6 +1464,18 @@ impl Qwen4ExpModel {
     ) -> BlockChainExactness {
         if block_size < 2 {
             return BlockChainExactness::NotRun("block width below 2 drafts nothing");
+        }
+        if !mlxcel_core::gated_delta_kernel_available()
+            && block_size > crate::models::gated_delta::CHAIN_PARITY_SEQUENTIAL_MAX_T
+        {
+            // Off Metal a block this wide runs the GatedDeltaNet chunked scan,
+            // which is not bit-identical to the single-step chain (#4228).
+            // Decline by dispatch rather than hope the synthetic draws expose
+            // a float32-ulp state difference through the bf16 logits.
+            return BlockChainExactness::NotRun(
+                "a verify block wider than the GatedDeltaNet chain-parity limit runs the \
+                 chunked scan off Metal",
+            );
         }
         let vocab = self.config.raw.vocab_size;
         if vocab < 3 {

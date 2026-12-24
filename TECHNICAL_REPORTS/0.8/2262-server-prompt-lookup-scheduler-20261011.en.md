@@ -1,11 +1,8 @@
 # Technical Report: PR #2262 - Prompt lookup on the server without slowing plain decode
 
 **Date**: 2026-10-11
-
 **Status**: Implemented and verified on GB10; pending merge. Speed criteria and the two provisional constants are settled by the end-of-run measurement.
-
 **Languages**: Rust, Python (benchmark client), Markdown (ADR, docs, CHANGELOG)
-
 **Risk Level**: Medium. The feature is opt-in (`--draft-kind prompt-lookup`), but it changes the batch scheduler's lookahead gate and adds a second tick shape (synchronous verify ticks) next to the pipelined one. Output equals the flag-off server on real checkpoints except at exact logit ties; the lookahead and append-ownership rules are written down as invariants and pinned by tests.
 
 ## Executive Summary

@@ -44,6 +44,7 @@ fn canonical_ids_match_the_former_mlx_overrides() {
         ("molmo2", &[151645, 151643]),
         ("minicpm", &[2]),
         ("minicpm3", &[2]),
+        ("internlm2", &[2]),
         ("internlm3", &[2]),
         ("mixtral", &[2]),
         ("seed_oss", &[2]),
@@ -127,6 +128,23 @@ fn gemma3_vocabulary_resolves_end_of_turn() {
         vec![1, 0, 106]
     );
     assert_eq!(resolve_stop_ids(&[1], "gemma3", &lookup), vec![1, 0, 106]);
+}
+
+/// InternLM2 and InternLM3 chat turns end with `<|im_end|>` while the
+/// converted checkpoints declare only `</s>`. The turn end's id differs
+/// between the two vocabularies, so it comes from each tokenizer (#4293).
+#[test]
+fn internlm_vocabularies_resolve_im_end() {
+    let internlm3 = vocab(&[("</s>", 2), ("<|im_end|>", 128131)]);
+    assert_eq!(
+        resolve_stop_ids(&[2], "internlm3", &internlm3),
+        vec![2, 128131]
+    );
+    let internlm2 = vocab(&[("</s>", 2), ("<|im_end|>", 92542)]);
+    assert_eq!(
+        resolve_stop_ids(&[2], "internlm2", &internlm2),
+        vec![2, 92542]
+    );
 }
 
 /// The ids come from the checkpoint's vocabulary, not the reference one.

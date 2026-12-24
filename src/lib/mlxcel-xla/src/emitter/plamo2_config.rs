@@ -31,6 +31,7 @@ use super::config::{
     Config, MixerKind, NormStyle, QkNorm, QuantConfig, RopeScaling, SsmConfig, SsmKind,
     WeightScheme, check_layer_count,
 };
+use super::config_bounds::check_attention_dims;
 use super::recurrent_config::json_f32;
 use serde_json::Value;
 
@@ -143,12 +144,8 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
     let n_q = uint("num_attention_heads", None)?;
     let n_kv = uint("num_key_value_heads", Some(4))?;
     let head_dim = uint("hidden_size_per_head", Some(128))?;
-    if !head_dim.is_multiple_of(2)
-        || !n_q.is_multiple_of(n_kv)
-        || n_q.checked_mul(head_dim).is_none()
-        || n_kv.checked_mul(head_dim).is_none()
-        || inter.checked_mul(2).is_none()
-    {
+    check_attention_dims("plamo2", n_q, n_kv, head_dim)?;
+    if !head_dim.is_multiple_of(2) || inter.checked_mul(2).is_none() {
         return Err("plamo2 invalid attention or MLP dimensions".into());
     }
     let eps = get("rms_norm_eps").map_or(Ok(1e-6), |x| json_f32(x, "rms_norm_eps"))?;
@@ -248,6 +245,8 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
         qk_norm: Some(QkNorm {
             per_head: true,
             one_plus: false,
+            weightless: false,
+            rope_layers_only: false,
         }),
         rope_local_base,
         sliding_window: Some(band),

@@ -2,6 +2,7 @@
 
 **작성일**: 2026-11-16
 **상태**: 완료 (MiMo v2 Flash와 DeepSeek-V4는 로컬 checkpoint가 없어 unit test로만 확인)
+**언어**: Rust
 **위험도**: 중간
 
 ## 요약

@@ -34,11 +34,12 @@
 //!   exactness probe as a gate, no required drafter family (as on Qwen 3.5)
 //!   but a tap-depth and vocabulary check of their own, and B = 1 only.
 //! - Muse Glimmer (assistant, issue #1343): fresh `MuseCache`s with the
-//!   sliding ones armed with a speculative buffer, every prompt row as the
-//!   first draft input, the exactness probe as a gate, a drafter-family
-//!   requirement (the Muse assistant only), and batched windows since issue
-//!   #4132: each row prefilled alone and the caches stacked, one uniform trim
-//!   per round, verified at the drafter's depth behind a per-row batched
+//!   sliding ones armed with a speculative buffer, the classic prefill
+//!   partition (issue #4308), the newest prompt rows the drafter's window
+//!   holds as the first draft input, the exactness probe as a gate, a
+//!   drafter-family
+//!   requirement (the Muse assistant only), and windows of rows that keep
+//!   their own caches (issue #4260, `super::dflash_rows`) behind a per-row
 //!   exactness probe (`MLXCEL_DFLASH_GLIMMER_BATCH=0` keeps B = 1). Since
 //!   issue #4133 it also admits the `DFlash2DraftModel` drafters
 //!   ([`DFlashTargetModel::also_admits_drafter_family`]), which run B = 1
@@ -69,17 +70,19 @@
 //! comparator between the two. The burst still hands in one `block_size`,
 //! which is the ceiling.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use mlxcel_core::drafter::Drafter;
 use mlxcel_core::drafter::DrafterKind;
 use mlxcel_core::drafter::dflash::{DFlashBatchedGenerator, DFlashGenerator, SpeculativeTarget};
 use mlxcel_core::generate::{LanguageModel, SamplingConfig};
+use mlxcel_core::generation_policy::seed_rng_if_needed;
 use mlxcel_core::sampling::TokenLogprobData;
 use mlxcel_core::{MlxArray, UniquePtr};
 
-use super::dflash_batched_width::{GateMode, batched_exact_width_for};
+use super::dflash_batched_width::batched_window_is_exact;
 use super::speculative_burst::{BurstOutcome, WorkerDrafterSlot};
 use crate::models::MuseGlimmerTextWrapper;
 use crate::models::dense_speculative::DenseSpeculativeTarget;
@@ -298,8 +301,21 @@ pub(crate) trait DFlashTargetModel:
     /// classic partition of this prompt (`--prefill-chunk-size` and the
     /// prompt-cache snapshot splits), which a target whose drafter-on text
     /// must equal classic decode past one chunk mirrors (Inkling 2, issue
-    /// #3410). The default prefills through
-    /// `SpeculativeTarget::prefill_forward_with_capture_layers` unchanged.
+    /// #3410; Muse Glimmer, issue #4308). `context_rows` is the drafter's
+    /// `Drafter::context_window`: Muse Glimmer captures only that many of the
+    /// newest prompt rows; a target whose caches take
+    /// [`Self::limit_prefill_capture`] got the same number there. The default
+    /// prefills in one forward through
+    /// `SpeculativeTarget::prefill_forward_with_capture_layers`.
+    ///
+    /// `None` means `cancel` was set before the last piece ran: `caches` then
+    /// hold part of the prompt and the caller drops them. A target that
+    /// prefills in pieces reads the flag before each one; the default reads it
+    /// once, before its only forward.
+    ///
+    /// Used by: [`run_dflash_on_target`] and, per row of a window,
+    /// `dflash_rows::run_dflash_rows_on_target`.
+    #[allow(clippy::too_many_arguments)]
     fn prefill_burst(
         &self,
         prompt: &MlxArray,
@@ -307,9 +323,14 @@ pub(crate) trait DFlashTargetModel:
         capture_layer_ids: &[usize],
         chunk: mlxcel_core::prefill_plan::PrefillChunk,
         boundary: mlxcel_core::prefill_plan::PrefillSplits,
-    ) -> Self::VerifyOut {
-        let _ = (chunk, boundary);
-        self.prefill_forward_with_capture_layers(prompt, caches, capture_layer_ids)
+        context_rows: Option<usize>,
+        cancel: &AtomicBool,
+    ) -> Option<Self::VerifyOut> {
+        let _ = (chunk, boundary, context_rows);
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some(self.prefill_forward_with_capture_layers(prompt, caches, capture_layer_ids))
     }
 
     /// Hook for a target whose caches need arming for a multi-row verify
@@ -383,25 +404,15 @@ pub(crate) trait DFlashTargetModel:
     /// `true` for Qwen 3.5, whose target implements the per-row batched
     /// rollback and whose drafter drafts batched. `false` for LFM2 (its
     /// drafter has no batched draft and its short-conv state no per-row
-    /// rollback). Muse Glimmer runs batched windows under the uniform clamp
-    /// (issue #4132) unless `MLXCEL_DFLASH_GLIMMER_BATCH=0`, because its
-    /// rotating caches have no per-row rewind. A `false` here keeps the scheduler
+    /// rollback). Muse Glimmer runs windows of rows that each keep their own
+    /// caches (`super::dflash_rows`, issue #4260) unless
+    /// `MLXCEL_DFLASH_GLIMMER_BATCH=0`. A `false` here keeps the scheduler
     /// from collecting a window, so a queued head runs the B = 1 burst
     /// (#2442), and a window that reaches the batched variant gate anyway
     /// declines to classic decode. An associated function for the same
     /// reason as `first_hidden_rows`.
     fn supports_batched() -> bool {
         true
-    }
-
-    /// The verify widths a batched window may run at for a requested
-    /// ceiling, widest first; the window runs at the first one whose
-    /// [`Self::batched_exactness_allows`] passes. The default is the ceiling
-    /// alone; Muse Glimmer offers its drafter's depth down to 2 (issue
-    /// #4132). An associated function for the same reason as
-    /// `first_hidden_rows`.
-    fn batched_verify_widths(requested: usize) -> Vec<usize> {
-        vec![requested]
     }
 
     /// The verify widths the B = 1 exactness gate measured for a burst at
@@ -411,31 +422,6 @@ pub(crate) trait DFlashTargetModel:
     /// the default, keeps every width the loop picks.
     fn b1_probed_widths(block_size: usize, dflash2: bool) -> Option<Vec<usize>> {
         let _ = (block_size, dflash2);
-        None
-    }
-
-    /// Whether a window of `batch` rows may verify `block_size`-row blocks
-    /// and keep the temperature-0 contract for every row. The default is the
-    /// B = 1 gate, which is what every batched family had before issue #4132;
-    /// Muse Glimmer also compares each row of a B-row block against its own
-    /// decode chain.
-    fn batched_exactness_allows(&self, batch: usize, block_size: usize) -> bool {
-        let _ = batch;
-        self.exactness_allows(block_size)
-    }
-
-    /// A family-specific batched prefill: the stacked caches and a verify
-    /// output whose logits end at each row's last prompt position, or `None`
-    /// to run the default `[B, L]` prefill. Muse Glimmer prefills each row
-    /// alone, as its B = 1 burst does, and stacks the caches (issue #4132).
-    #[allow(clippy::type_complexity)]
-    fn prefill_rows_batched(
-        &self,
-        prompts: &[Vec<i32>],
-        capture_layer_ids: &[usize],
-        block_size: usize,
-    ) -> Option<Result<(Vec<Self::Cache>, Self::VerifyOut), String>> {
-        let _ = (prompts, capture_layer_ids, block_size);
         None
     }
 }
@@ -514,7 +500,9 @@ impl DFlashTargetModel for crate::models::Qwen3Model {
         capture_layer_ids: &[usize],
         chunk: mlxcel_core::prefill_plan::PrefillChunk,
         boundary: mlxcel_core::prefill_plan::PrefillSplits,
-    ) -> Self::VerifyOut {
+        _context_rows: Option<usize>,
+        cancel: &AtomicBool,
+    ) -> Option<Self::VerifyOut> {
         crate::models::dense_speculative::prefill_planned(
             self,
             prompt,
@@ -522,6 +510,7 @@ impl DFlashTargetModel for crate::models::Qwen3Model {
             capture_layer_ids,
             chunk,
             boundary,
+            cancel,
         )
     }
     fn exactness_allows(&self, block_size: usize) -> bool {
@@ -552,7 +541,9 @@ impl DFlashTargetModel for crate::models::Llama3Model {
         capture_layer_ids: &[usize],
         chunk: mlxcel_core::prefill_plan::PrefillChunk,
         boundary: mlxcel_core::prefill_plan::PrefillSplits,
-    ) -> Self::VerifyOut {
+        _context_rows: Option<usize>,
+        cancel: &AtomicBool,
+    ) -> Option<Self::VerifyOut> {
         crate::models::dense_speculative::prefill_planned(
             self,
             prompt,
@@ -560,6 +551,7 @@ impl DFlashTargetModel for crate::models::Llama3Model {
             capture_layer_ids,
             chunk,
             boundary,
+            cancel,
         )
     }
     fn exactness_allows(&self, block_size: usize) -> bool {
@@ -574,10 +566,10 @@ impl DFlashTargetModel for crate::models::Llama3Model {
 }
 
 /// Muse Glimmer (issue #1343). The sliding caches are armed with
-/// `clamp(block_size * 8, 32, 128)` rows of speculative slack before the
-/// prefill so a verify block appended across the ring boundary can be
-/// rewound, and the first draft sees every prompt row because the
-/// assistant's context window holds the prompt.
+/// `clamp(block_size * 8, 32, 128)` rows of speculative slack so a verify
+/// block appended across the ring boundary can be rewound, the prompt is
+/// prefilled over classic decode's pieces, and the first draft sees the
+/// newest prompt rows, as many as the drafter's context window holds.
 impl DFlashTargetModel for MuseGlimmerTextWrapper {
     fn make_dflash_caches(&self) -> Vec<crate::models::muse_glimmer::MuseCache> {
         self.make_speculative_caches()
@@ -596,6 +588,26 @@ impl DFlashTargetModel for MuseGlimmerTextWrapper {
             crate::models::muse_glimmer::speculative_buffer_size(block_size),
         );
     }
+    fn prefill_burst(
+        &self,
+        prompt: &MlxArray,
+        caches: &mut [crate::models::muse_glimmer::MuseCache],
+        capture_layer_ids: &[usize],
+        chunk: mlxcel_core::prefill_plan::PrefillChunk,
+        boundary: mlxcel_core::prefill_plan::PrefillSplits,
+        context_rows: Option<usize>,
+        cancel: &AtomicBool,
+    ) -> Option<Self::VerifyOut> {
+        self.prefill_speculative_planned(
+            prompt,
+            caches,
+            capture_layer_ids,
+            chunk,
+            boundary,
+            context_rows,
+            cancel,
+        )
+    }
     fn exactness_allows(&self, block_size: usize) -> bool {
         self.dflash_exactness_allows_every_width(block_size)
     }
@@ -608,26 +620,12 @@ impl DFlashTargetModel for MuseGlimmerTextWrapper {
     fn supports_batched() -> bool {
         crate::models::muse_glimmer::batched_dflash_enabled()
     }
-    fn batched_verify_widths(requested: usize) -> Vec<usize> {
-        crate::models::muse_glimmer::batched_verify_widths(requested)
-    }
     fn b1_probed_widths(block_size: usize, dflash2: bool) -> Option<Vec<usize>> {
         Some(if dflash2 {
             vec![block_size]
         } else {
             crate::models::muse_glimmer::probed_verify_widths(block_size)
         })
-    }
-    fn batched_exactness_allows(&self, batch: usize, block_size: usize) -> bool {
-        self.dflash_batched_exactness_allows(batch, block_size)
-    }
-    fn prefill_rows_batched(
-        &self,
-        prompts: &[Vec<i32>],
-        capture_layer_ids: &[usize],
-        block_size: usize,
-    ) -> Option<Result<(Vec<Self::Cache>, Self::VerifyOut), String>> {
-        Some(self.prefill_rows_for_batched_burst(prompts, capture_layer_ids, block_size))
     }
 }
 
@@ -696,8 +694,10 @@ impl DFlashTargetModel for crate::models::Raon1MiniModel {
         capture_layer_ids: &[usize],
         chunk: mlxcel_core::prefill_plan::PrefillChunk,
         boundary: mlxcel_core::prefill_plan::PrefillSplits,
-    ) -> Self::VerifyOut {
-        self.prefill_speculative_planned(prompt, caches, capture_layer_ids, chunk, boundary)
+        _context_rows: Option<usize>,
+        cancel: &AtomicBool,
+    ) -> Option<Self::VerifyOut> {
+        self.prefill_speculative_planned(prompt, caches, capture_layer_ids, chunk, boundary, cancel)
     }
     fn first_hidden_rows() -> FirstHiddenRows {
         FirstHiddenRows::EveryPromptRow
@@ -738,15 +738,20 @@ impl DFlashTargetModel for crate::vision::Qwen4ExpVLModel {
         capture_layer_ids: &[usize],
         chunk: mlxcel_core::prefill_plan::PrefillChunk,
         boundary: mlxcel_core::prefill_plan::PrefillSplits,
-    ) -> Self::VerifyOut {
+        _context_rows: Option<usize>,
+        cancel: &AtomicBool,
+    ) -> Option<Self::VerifyOut> {
         self.text_model
-            .dflash_prefill(prompt, caches, capture_layer_ids, chunk, boundary)
+            .dflash_prefill(prompt, caches, capture_layer_ids, chunk, boundary, cancel)
     }
     fn first_hidden_rows() -> FirstHiddenRows {
         FirstHiddenRows::EveryPromptRow
     }
     fn exactness_allows(&self, block_size: usize) -> bool {
-        self.text_model.mtp_exactness_allows(block_size)
+        // Metal-only for now: the MTP probe passing on CUDA (#4228) covers the
+        // MTP verify forward, not the DFlash side-branch tap captures, which
+        // have not been measured off Metal. Qwen4 DFlash on CUDA is #4291.
+        mlxcel_core::metal_is_available() && self.text_model.mtp_exactness_allows(block_size)
     }
     fn required_drafter_family() -> Option<DFlashDrafterFamily> {
         Some(DFlashDrafterFamily::MixedHiddenDFlash2)
@@ -773,7 +778,9 @@ impl DFlashTargetModel for crate::vision::Inkling2VlModel {
         capture_layer_ids: &[usize],
         chunk: mlxcel_core::prefill_plan::PrefillChunk,
         boundary: mlxcel_core::prefill_plan::PrefillSplits,
-    ) -> Self::VerifyOut {
+        _context_rows: Option<usize>,
+        cancel: &AtomicBool,
+    ) -> Option<Self::VerifyOut> {
         let suppressed = crate::models::inkling2::speculative::suppression_map(
             &LanguageModel::output_suppressed_token_ids(self),
         );
@@ -784,6 +791,7 @@ impl DFlashTargetModel for crate::vision::Inkling2VlModel {
             &suppressed,
             chunk,
             boundary,
+            cancel,
         )
     }
     fn exactness_allows(&self, block_size: usize) -> bool {
@@ -857,6 +865,26 @@ impl DFlashTargetModel for crate::vision::MuseGlimmerVlmModel {
             crate::models::muse_glimmer::speculative_buffer_size(block_size),
         );
     }
+    fn prefill_burst(
+        &self,
+        prompt: &MlxArray,
+        caches: &mut [crate::models::muse_glimmer::MuseCache],
+        capture_layer_ids: &[usize],
+        chunk: mlxcel_core::prefill_plan::PrefillChunk,
+        boundary: mlxcel_core::prefill_plan::PrefillSplits,
+        context_rows: Option<usize>,
+        cancel: &AtomicBool,
+    ) -> Option<Self::VerifyOut> {
+        self.text.prefill_speculative_planned(
+            prompt,
+            caches,
+            capture_layer_ids,
+            chunk,
+            boundary,
+            context_rows,
+            cancel,
+        )
+    }
     fn exactness_allows(&self, block_size: usize) -> bool {
         self.text.dflash_exactness_allows_every_width(block_size)
     }
@@ -869,31 +897,14 @@ impl DFlashTargetModel for crate::vision::MuseGlimmerVlmModel {
     fn supports_batched() -> bool {
         <MuseGlimmerTextWrapper as DFlashTargetModel>::supports_batched()
     }
-    fn batched_verify_widths(requested: usize) -> Vec<usize> {
-        <MuseGlimmerTextWrapper as DFlashTargetModel>::batched_verify_widths(requested)
-    }
     fn b1_probed_widths(block_size: usize, dflash2: bool) -> Option<Vec<usize>> {
         <MuseGlimmerTextWrapper as DFlashTargetModel>::b1_probed_widths(block_size, dflash2)
-    }
-    fn batched_exactness_allows(&self, batch: usize, block_size: usize) -> bool {
-        self.text.dflash_batched_exactness_allows(batch, block_size)
-    }
-    fn prefill_rows_batched(
-        &self,
-        prompts: &[Vec<i32>],
-        capture_layer_ids: &[usize],
-        block_size: usize,
-    ) -> Option<Result<(Vec<Self::Cache>, Self::VerifyOut), String>> {
-        Some(
-            self.text
-                .prefill_rows_for_batched_burst(prompts, capture_layer_ids, block_size),
-        )
     }
 }
 
 /// Whether a queued window led by `head` would pass the batched burst's
 /// gates before drafter IO: a target that runs batched, an exact width at two
-/// rows ([`batched_exact_width_for`], from the verdicts the startup warm
+/// rows ([`batched_window_is_exact`], from the verdicts the startup warm
 /// memoized, never a probe on the worker), no adopted prefix, and none of the
 /// drafter-specific sampler declines [`super::speculative_burst::dflash_burst_would_engage`]
 /// applies. Two rows stand in for the window, whose size is known only once
@@ -911,7 +922,7 @@ pub(crate) fn batched_window_would_engage(
     head.prefill_start_offset == 0
         && super::speculative_burst::dflash_target_supports_batched(model) == Some(true)
         && slot_drafts_batched(drafter_slot)
-        && batched_exact_width_for(model, 2, block_size, GateMode::CachedOnly).is_some()
+        && batched_window_is_exact(model, 2, block_size)
         && !(drafter_slot.drafter_ref().is_some_and(|d| d.greedy_only())
             && !mlxcel_core::drafter::dflash::drafter::sampler_is_greedy(&head.sampling))
         && !(drafter_slot
@@ -924,11 +935,39 @@ pub(crate) fn batched_window_would_engage(
 /// [`Drafter::drafts_batched`], or, before the first load, whether the path
 /// is a DFlash2 drafter (B = 1, issue #4133), so a Muse Glimmer head with one
 /// runs its B = 1 burst rather than a window that would decline to classic.
-fn slot_drafts_batched(drafter_slot: &WorkerDrafterSlot) -> bool {
+pub(super) fn slot_drafts_batched(drafter_slot: &WorkerDrafterSlot) -> bool {
     match drafter_slot.drafter_ref() {
         Some(drafter) => drafter.drafts_batched(),
         None => !drafter_slot.is_dflash2_drafter(),
     }
+}
+
+/// Whether a DFlash window on `model` may mix prompt lengths and budgets: a
+/// target whose rows keep their own caches (Muse Glimmer) with a drafter that
+/// serves windows.
+///
+/// Used by: the scheduler's window collector.
+pub(crate) fn row_window_serves(
+    model: &crate::LoadedModel,
+    drafter_slot: &WorkerDrafterSlot,
+) -> bool {
+    super::dflash_batched_width::row_window_target(model).is_some()
+        && slot_drafts_batched(drafter_slot)
+}
+
+/// Prompt length every row window takes, whatever its head's length.
+const ROW_WINDOW_SHORT_PROMPT: usize = 4096;
+
+/// Whether a `prompt_len`-token request may join a row window led by a
+/// `head_len`-token one. The rows are prefilled one after another before the
+/// first shared round, so the head waits for every prompt that joins it: a
+/// prompt longer than both the head's and [`ROW_WINDOW_SHORT_PROMPT`] stays
+/// queued and leads the next burst, instead of holding a short request behind
+/// a prefill it would not have waited for on its own.
+///
+/// Used by: the scheduler's window collector.
+pub(crate) fn row_window_admits_prompt(head_len: usize, prompt_len: usize) -> bool {
+    prompt_len <= head_len.max(ROW_WINDOW_SHORT_PROMPT)
 }
 
 /// The most new tokens a batched window may generate under the scheduler's
@@ -937,7 +976,8 @@ fn slot_drafts_batched(drafter_slot: &WorkerDrafterSlot) -> bool {
 /// and narrows its last blocks to fit instead of verifying positions the
 /// stream would discard. Unbounded (or shifting) contexts keep `max_tokens`.
 ///
-/// Used by: `speculative_burst::run_dflash_burst_batched`.
+/// Used by: `speculative_burst::run_dflash_burst_batched` and
+/// `dflash_rows::run_row_window`, per row.
 pub(crate) fn batched_max_tokens_within_context(
     max_tokens: usize,
     prompt_len: usize,
@@ -971,7 +1011,7 @@ pub(crate) struct DFlashTargetRun {
 
 /// Concatenate the captured hidden slabs along the feature axis:
 /// `[B, L, num_layers * hidden]`.
-fn concat_captured_hidden(slabs: &[UniquePtr<MlxArray>]) -> UniquePtr<MlxArray> {
+pub(super) fn concat_captured_hidden(slabs: &[UniquePtr<MlxArray>]) -> UniquePtr<MlxArray> {
     let refs: Vec<&MlxArray> = slabs
         .iter()
         .map(|slab| slab.as_ref().expect("hidden state must be non-null"))
@@ -984,7 +1024,9 @@ fn concat_captured_hidden(slabs: &[UniquePtr<MlxArray>]) -> UniquePtr<MlxArray> 
 /// ([`DFlashTargetModel::also_admits_drafter_family`]) let through.
 ///
 /// Used by: [`run_dflash_on_target`], [`run_dflash_batched_on_target`].
-fn target_family_pairing_error<T: DFlashTargetModel>(drafter: &dyn Drafter) -> Option<String> {
+pub(super) fn target_family_pairing_error<T: DFlashTargetModel>(
+    drafter: &dyn Drafter,
+) -> Option<String> {
     let family = DFlashDrafterFamily::of(drafter);
     if T::also_admits_drafter_family(family) {
         return None;
@@ -1128,8 +1170,13 @@ fn first_hidden_for(
 
 /// Prompt rows before the first row of `first_hidden`: nonzero only under
 /// the every-row policy when the target captured just the newest rows of
-/// the prompt ([`DFlashTargetModel::limit_prefill_capture`], issue #3436).
-fn first_context_start(rows: FirstHiddenRows, prompt_len: usize, first_hidden: &MlxArray) -> usize {
+/// the prompt ([`DFlashTargetModel::limit_prefill_capture`], issue #3436, or
+/// `context_rows` of [`DFlashTargetModel::prefill_burst`]).
+pub(super) fn first_context_start(
+    rows: FirstHiddenRows,
+    prompt_len: usize,
+    first_hidden: &MlxArray,
+) -> usize {
     match rows {
         FirstHiddenRows::EveryPromptRow => {
             let shape = mlxcel_core::array_shape(first_hidden);
@@ -1152,11 +1199,13 @@ fn first_context_start(rows: FirstHiddenRows, prompt_len: usize, first_hidden: &
 /// bonus is byte-identical to the classic decode path. A drafter using
 /// sampled verify also needs this history for its later verify rows.
 ///
-/// `cancel` is checked once per round so a disconnected client's burst stops
-/// occupying the worker thread. `logprobs_config` controls per-token
-/// log-probability capture: the first-bonus logprob is computed here from
-/// the same penalty-adjusted logits the bonus was sampled from, and the
-/// round-loop tokens' logprobs come back in `DFlashRunOutput::logprobs`.
+/// `cancel` is checked once per round, and before each piece of the prefill
+/// ([`DFlashTargetModel::prefill_burst`]), so a disconnected client's burst
+/// stops occupying the worker thread.
+/// `logprobs_config` controls per-token log-probability capture: the
+/// first-bonus logprob is computed here from the same penalty-adjusted logits
+/// the bonus was sampled from, and the round-loop tokens' logprobs come back
+/// in `DFlashRunOutput::logprobs`.
 ///
 /// **Drafter bind happens inside the round loop.** `DFlashGenerator::run`
 /// binds and resets the drafter on every invocation; do not bind here.
@@ -1236,7 +1285,8 @@ where
 
     let mut caches: Vec<T::Cache> = target.make_dflash_caches_for(seq_id);
     target.enable_speculative_buffers(&mut caches, block_size as usize);
-    if let Some(window) = owned_drafter.context_window() {
+    let context_rows = owned_drafter.context_window();
+    if let Some(window) = context_rows {
         target.limit_prefill_capture(&mut caches, window);
     }
 
@@ -1250,18 +1300,32 @@ where
     let prompt_arr = mlxcel_core::from_slice_i32(prompt_tokens, &[1, prompt_tokens.len() as i32]);
     let prefill_verify_start = Instant::now();
     let (chunk, boundary) = prefill_partition;
-    let verify_out = target.prefill_burst(
+    let Some(verify_out) = target.prefill_burst(
         &prompt_arr,
         &mut caches,
         &capture_layer_ids,
         chunk,
         boundary,
-    );
+        context_rows,
+        cancel,
+    ) else {
+        // Ends as classic decode ends a request cancelled between two prefill
+        // chunks: an error event, no token, and nothing for the prompt cache.
+        drafter_slot.restore_unused(owned_drafter);
+        tracing::info!("DFlash prefill stopped: request cancelled (client disconnected)");
+        return Err(BurstOutcome::Error(
+            "Request cancelled: client disconnected".to_string(),
+        ));
+    };
     let prefill_verify_ms = prefill_verify_start.elapsed().as_secs_f64() * 1000.0;
 
     // First bonus from the last-position logits, under the request's
     // sampler and penalty history so it matches the classic path's first
-    // token byte for byte.
+    // token byte for byte. Every token of the burst, this one first, takes one
+    // draw from the global key sequence unless its noise is keyed (#4135), so
+    // seeding it here, as `finish_prefill` does (#347), gives a seeded request
+    // classic decode's draws (issue #4306).
+    seed_rng_if_needed(sampling);
     let first_bonus_start = Instant::now();
     let last_pos = prompt_tokens.len() as i32 - 1;
     let logits = verify_out.logits();
@@ -1269,7 +1333,7 @@ where
     let vocab = logits_shape[2];
     // The last logits row: every prompt row's for most targets, the last
     // row only for a target whose plain prefill computes just that one
-    // (Raon-1 mini, issue #3436).
+    // (Raon-1 mini, issue #3436; Muse Glimmer, issue #4308).
     let last_row = logits_shape[1] - 1;
     let last_logits = mlxcel_core::slice(
         logits,
@@ -1439,7 +1503,8 @@ pub(crate) type BatchedBurstTokens = Vec<Vec<i32>>;
 /// Mirrors [`run_dflash_on_target`] for the B > 1 path. The prompts are
 /// equal length (window-collector contract) so the `[B, L]` prefill is
 /// byte-identical to B separate `[1, L]` prefills. The drafter binds inside
-/// `run_batched`, as on the B = 1 path.
+/// `run_batched`, as on the B = 1 path. `row_cancel` holds one flag per row,
+/// or nothing when no row can be cancelled.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_dflash_batched_on_target<T>(
     target: &T,
@@ -1449,6 +1514,7 @@ pub(crate) fn run_dflash_batched_on_target<T>(
     owned_drafter: Box<dyn Drafter>,
     block_size: u32,
     max_tokens: usize,
+    row_cancel: Vec<Arc<AtomicBool>>,
     drafter_slot: &mut WorkerDrafterSlot,
 ) -> Result<(BatchedBurstTokens, Instant), BurstOutcome>
 where
@@ -1498,38 +1564,19 @@ where
         .filter(|ids| !ids.is_empty())
         .map(<[usize]>::to_vec)
         .unwrap_or_else(|| target.capture_layer_ids().to_vec());
-    let (mut caches, verify_out) =
-        match target.prefill_rows_batched(prompts, &capture_layer_ids, block_size as usize) {
-            Some(Ok(prefilled)) => prefilled,
-            Some(Err(e)) => {
-                drafter_slot.restore_unused(owned_drafter);
-                return Err(BurstOutcome::Error(format!(
-                    "DFlash batched prefill failed: {e}"
-                )));
-            }
-            None => {
-                let mut caches: Vec<T::Cache> = target.make_dflash_caches();
-                target.enable_speculative_buffers(&mut caches, block_size as usize);
-                let mut flat_prompt: Vec<i32> = Vec::with_capacity(batch_size * prompt_len);
-                for row in prompts {
-                    flat_prompt.extend_from_slice(row);
-                }
-                let prompt_arr = mlxcel_core::from_slice_i32(
-                    &flat_prompt,
-                    &[batch_size as i32, prompt_len as i32],
-                );
-                let verify_out = target.prefill_forward_with_capture_layers(
-                    &prompt_arr,
-                    &mut caches,
-                    &capture_layer_ids,
-                );
-                (caches, verify_out)
-            }
-        };
+    let mut caches: Vec<T::Cache> = target.make_dflash_caches();
+    target.enable_speculative_buffers(&mut caches, block_size as usize);
+    let mut flat_prompt: Vec<i32> = Vec::with_capacity(batch_size * prompt_len);
+    for row in prompts {
+        flat_prompt.extend_from_slice(row);
+    }
+    let prompt_arr =
+        mlxcel_core::from_slice_i32(&flat_prompt, &[batch_size as i32, prompt_len as i32]);
+    let verify_out =
+        target.prefill_forward_with_capture_layers(&prompt_arr, &mut caches, &capture_layer_ids);
 
-    // Per-row first bonus from the last logits row: the last prompt position
-    // of a `[B, prompt_len, vocab]` slab, or the only row of a family prefill
-    // that keeps just that one (Muse Glimmer, issue #4132).
+    // Per-row first bonus from the last prompt position's logits row, the one
+    // the row's own B = 1 burst takes (issue #4356).
     let logits = verify_out.logits();
     let logits_shape = mlxcel_core::array_shape(logits);
     let last_pos = prompt_len as i32 - 1;
@@ -1541,7 +1588,7 @@ where
         &[logits_shape[0], last_row + 1, vocab],
     );
     let first_bonus_per_row =
-        mlxcel_core::sampling::sample_seed_rows_keyed(&last_logits, sampling, prompts);
+        mlxcel_core::sampling::sample_seed_rows_alone(&last_logits, sampling, prompts);
     // Target prefill done, first bonus sampled: round 0 starts here.
     let prefill_end = Instant::now();
 
@@ -1566,7 +1613,8 @@ where
         sampling.clone(),
         block_size,
         mlxcel_core::drafter::dflash::round_loop::DEFAULT_MASK_TOKEN_ID,
-    );
+    )
+    .with_row_cancel(row_cancel);
     let run = generator.run_batched_with_prompt_tokens(
         target,
         target as &dyn LanguageModel,
@@ -1619,6 +1667,10 @@ where
         ))),
     }
 }
+
+#[cfg(test)]
+#[path = "dflash_prefill_tests.rs"]
+mod prefill_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1905,16 +1957,6 @@ mod tests {
         assert_eq!(
             <crate::vision::MuseGlimmerVlmModel as DFlashTargetModel>::supports_batched(),
             glimmer
-        );
-        // The Muse window verifies at the drafter's depth; every other family
-        // keeps the requested ceiling.
-        assert_eq!(
-            <crate::vision::MuseGlimmerVlmModel as DFlashTargetModel>::batched_verify_widths(16),
-            crate::models::muse_glimmer::batched_verify_widths(16)
-        );
-        assert_eq!(
-            <crate::models::Qwen35Model as DFlashTargetModel>::batched_verify_widths(16),
-            vec![16]
         );
         assert!(!<crate::models::LagunaWrapper as DFlashTargetModel>::supports_batched());
     }

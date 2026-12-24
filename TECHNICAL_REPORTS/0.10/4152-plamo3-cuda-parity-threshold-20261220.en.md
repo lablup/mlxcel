@@ -1,4 +1,4 @@
-# PR #4152 - Give PLaMo 3 parity a measured CUDA floor
+# Technical Report: PR #4152 - Give PLaMo 3 parity a measured CUDA floor
 
 **Date**: 2026-12-20
 **Status**: Complete (closes #3901)

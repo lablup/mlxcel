@@ -8,6 +8,23 @@ compat/llama-server/b10621/
 
 The manifest is the authority. This page explains how to read it, how it is enforced, and how to regenerate it. Epic #1431 tracks the work of widening the boundary; issue #1443 introduced the manifest.
 
+## Contents
+
+- [Frozen reference](#frozen-reference)
+- [Reading the manifest](#reading-the-manifest)
+- [Migrating: what changed to reach b10621](#migrating-what-changed-to-reach-b10621)
+- [Sharding](#sharding)
+- [Enforcement](#enforcement)
+- [Model sources](#model-sources)
+- [GGML runtime, placement, and memory options](#ggml-runtime-placement-and-memory-options)
+- [Chat templates, reasoning, and output parsing](#chat-templates-reasoning-and-output-parsing)
+- [Multimodal projectors and request media](#multimodal-projectors-and-request-media)
+- [Audio transcription](#audio-transcription)
+- [Regeneration](#regeneration)
+- [RoPE and YaRN runtime overrides](#rope-and-yarn-runtime-overrides)
+- [Prompt caching and continuous batching](#prompt-caching-and-continuous-batching)
+- [Logging, introspection, and built-in presets](#logging-introspection-and-built-in-presets)
+
 ## Frozen reference
 
 | Item | Value |
@@ -513,7 +530,7 @@ A `video_url` content block used to be refused by every family except the handfu
 model gemma-3-4b-it-4bit has no native video path; sending 8 of 8 sampled frames from /srv/clips/demo.mp4 as ordered images
 ```
 
-That `info` line is the only signal that the substitution happened; `GET /props` reports `video: true` either way, because either way the block is accepted. The families with a native path (Gemma 4 VL, Gemma 4 Unified, Inkling, Kimi-VL / Kimi-VL 2.5, and the Qwen-VL generations) are untouched by this and never log it. Muse Glimmer is excluded on purpose: the CLI refuses `--video` for that family by name, and admitting the clip on the HTTP boundary alone would leave the two fronts disagreeing about one checkpoint. A checkpoint with no vision tower keeps its 501.
+That `info` line is the only signal that the substitution happened; `GET /props` reports `video: true` either way, because either way the block is accepted. The families with a native path (Gemma 4 VL, Gemma 4 Unified, Inkling, Kimi-VL / Kimi-VL 2.5, and the Qwen-VL generations) are untouched by this and never log it. Muse Glimmer is excluded on purpose: the original 1.0 and 1.5 releases take video natively, the CLI refuses `--video` by name for a conversion that declares no video processor, and admitting the clip on the HTTP boundary alone would leave the two fronts disagreeing about one checkpoint. A checkpoint with no vision tower keeps its 501.
 
 Two limits are worth knowing. The frames spend the ordinary per-request image budget, so `--video-max-frames` above `--max-images` (default 16 for both) is refused with a message naming the frame count, the caller's own image count and the limit rather than with a bare image-count error. And the substitution carries no temporal information: the model receives ordered pictures and the sentence saying they are one clip, not frame timestamps or motion, so a reply can describe what changes across the frames but cannot be asked about speed or duration. A local `file://` path still has to sit inside a directory named by `MLXCEL_VIDEO_DIR_ALLOWLIST`, which is fail-closed and resolved once at startup for both native-video families and this fallback. Restart the server after changing the variable or creating a listed directory; request handling does not re-read it. A client that disconnects stops the substitution before the next clip is resolved and before a queued decode starts; a clip already decoding runs to completion.
 

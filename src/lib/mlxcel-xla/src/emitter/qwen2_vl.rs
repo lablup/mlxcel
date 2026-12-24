@@ -25,6 +25,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use super::builder::{Builder, Precision, Ty, Val};
+use super::config::QuantConfig;
 use super::numeric_ops::{exact_gelu, layer_norm_2d as layer_norm, quick_gelu, stable_softmax};
 
 pub(crate) use crate::vision_capacity::QWEN2_VL_PATCH_BUCKETS;
@@ -58,7 +59,9 @@ pub(crate) struct Qwen2VlConfig {
     pub(crate) channels: usize,
     pub(crate) text_hidden: usize,
     pub(crate) layer_norm_eps: f32,
-    pub(crate) quantization: Option<(usize, usize)>,
+    /// What `config.json` declares for a packed vision tensor. It does not say
+    /// that any tensor is packed; the header does.
+    pub(crate) quantization: Option<QuantConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,8 +157,12 @@ impl Qwen2VlConfig {
     }
 
     pub(crate) fn from_json_str(text: &str) -> Result<Self, String> {
-        let root: Value =
-            serde_json::from_str(text).map_err(|error| format!("parse config.json: {error}"))?;
+        let (root, quoted_non_finite) =
+            mlxcel_model_spec::config::parse_hf_config_json_tracked(text)
+                .map_err(|error| format!("parse config.json: {error}"))?;
+        if quoted_non_finite {
+            return Err("config.json has a bare Infinity or NaN number, which the Qwen-VL vision reader does not accept".to_string());
+        }
         let model_type = root
             .get("model_type")
             .and_then(Value::as_str)
@@ -269,34 +276,7 @@ impl Qwen2VlConfig {
                     .get("quantization")
                     .or_else(|| root.get("quantization"))
             };
-        let quantization = match vision_quantization {
-            None => None,
-            Some(value) => {
-                let object = value
-                    .as_object()
-                    .ok_or_else(|| "config.json quantization must be an object".to_string())?;
-                // The vision loader decodes affine only (issue #4193).
-                super::quant_plan::parse_affine_quantization(
-                    &serde_json::json!({"quantization": value}),
-                    "Qwen2-VL IREE vision",
-                )?;
-                let bits = positive_usize(object, "bits")
-                    .map_err(|error| error.replace("vision_config.", "quantization."))?;
-                let group_size = positive_usize(object, "group_size")
-                    .map_err(|error| error.replace("vision_config.", "quantization."))?;
-                if !matches!(bits, 4 | 8) {
-                    return Err(format!(
-                        "Qwen2-VL IREE vision supports 4-bit or 8-bit affine weights, got {bits}"
-                    ));
-                }
-                if !hidden.is_multiple_of(group_size) || !intermediate.is_multiple_of(group_size) {
-                    return Err(format!(
-                        "Qwen2-VL vision dimensions hidden={hidden}, intermediate={intermediate} must be divisible by quantization group_size={group_size}"
-                    ));
-                }
-                Some((bits, group_size))
-            }
-        };
+        let quantization = super::quant_plan::parse_vision_quantization(vision_quantization)?;
         let variant = if model_type == "qwen2_5_vl" {
             let window_size = positive_usize(vision, "window_size")?;
             let window_divisor = spatial_merge_size
@@ -540,7 +520,7 @@ impl Qwen2VlConfig {
             self.heads,
             self.depth,
             self.text_hidden,
-            self.quantization,
+            self.quantization.as_ref().map(|q| (q.bits, q.group_size)),
         )
     }
 
@@ -1331,6 +1311,32 @@ mod tests {
         assert!(config.fingerprint(256).contains("source_quant=None"));
     }
 
+    /// Issue #4309: without `skip_vision` the reader keeps the top-level
+    /// quantization and does not measure the tower against its group size;
+    /// Qwen2.5-VL's intermediate 3420 is not a multiple of 64.
+    #[test]
+    fn qwen25_accepts_a_width_the_group_size_does_not_divide() {
+        let read = |quantization: &str| {
+            Qwen2VlConfig::from_json_str(&format!(
+                r#"{{
+                    "model_type":"qwen2_5_vl",
+                    "hidden_size":2048,
+                    "quantization":{quantization},
+                    "vision_config":{{
+                        "depth":32,"hidden_act":"silu","hidden_size":1280,
+                        "intermediate_size":3420,"out_hidden_size":2048,"num_heads":16,
+                        "patch_size":14,"spatial_merge_size":2,"temporal_patch_size":2,
+                        "window_size":112,"fullatt_block_indexes":[7,15,23,31]
+                    }}
+                }}"#
+            ))
+        };
+        let config = read(r#"{"group_size":64,"bits":4}"#).unwrap();
+        assert_eq!(config.quantization, Some(QuantConfig::affine(4, 64)));
+        let error = read(r#"{"group_size":32,"bits":8,"mode":"mxfp8"}"#).unwrap_err();
+        assert!(error.contains("mxfp8"), "{error}");
+    }
+
     #[test]
     fn qwen2_still_inherits_the_root_quantization_contract() {
         let config = Qwen2VlConfig::from_json_str(
@@ -1350,7 +1356,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        assert_eq!(config.quantization, Some((4, 64)));
+        assert_eq!(config.quantization, Some(QuantConfig::affine(4, 64)));
         assert!(
             config
                 .fingerprint(256)

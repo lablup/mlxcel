@@ -1,8 +1,7 @@
-# 기술 리포트: PR #1833 - test: qualify paged scheduler parity
+# 기술 보고서: PR #1833 - test: qualify paged scheduler parity
 
 **작성일**: 2026-09-12
 **작성자**: mlxcel maintainers
-**리뷰어**: 구현 리뷰 사이클(구현 리뷰, 보안·성능 리뷰, 최종화)
 **상태**: 완료(보고된 LLM-jp VLM 차이는 현재 CUDA 빌드에서 재현되지 않았으며 검증한 계약은 의도적으로 더 좁음)
 **언어**: Rust, Markdown
 **위험도**: 낮음(문서와 ignored 실모델 테스트만 변경하며 요청 경로 코드는 바꾸지 않음)

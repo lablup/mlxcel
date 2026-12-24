@@ -80,6 +80,37 @@ fn the_search_space_follows_device_checkpoint_and_numerics() {
 }
 
 #[test]
+fn the_glimmer_switch_is_searched_only_on_apple_glimmer_with_numerics() {
+    let names = |v: Vec<&Knob>| v.iter().map(|k| k.name).collect::<Vec<_>>();
+    let apple = DeviceSignature {
+        name: "M3".into(),
+        arch: None,
+    };
+    let gb10 = DeviceSignature {
+        name: "NVIDIA GB10".into(),
+        arch: Some("sm_121".into()),
+    };
+    let glimmer = ModelSignature {
+        model_type: "muse_glimmer".into(),
+        quantization: "affine4".into(),
+        hidden_size: 6656,
+        num_hidden_layers: 52,
+    };
+    let llama = ModelSignature {
+        model_type: "llama".into(),
+        ..glimmer.clone()
+    };
+    const SWITCH: &str = "MLXCEL_GLIMMER_ROW_INVARIANT";
+    assert!(names(search_space(&[], true, &apple, &glimmer).unwrap()).contains(&SWITCH));
+    assert!(
+        !names(search_space(&[], false, &apple, &glimmer).unwrap()).contains(&SWITCH),
+        "it changes greedy text, so it needs --include-numeric"
+    );
+    assert!(!names(search_space(&[], true, &apple, &llama).unwrap()).contains(&SWITCH));
+    assert!(!names(search_space(&[], true, &gb10, &glimmer).unwrap()).contains(&SWITCH));
+}
+
+#[test]
 fn civil_dates() {
     assert_eq!(civil_date(0), "1970-01-01");
     assert_eq!(civil_date(20_434), "2025-12-12");

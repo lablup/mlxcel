@@ -198,11 +198,11 @@ impl Decider2Model {
     /// Load the checkpoint at `model_dir`.
     pub(crate) fn load(model_dir: &Path) -> Result<Self> {
         let config_path = model_dir.join("config.json");
-        let config: Value = serde_json::from_str(
-            &std::fs::read_to_string(&config_path)
-                .with_context(|| format!("reading {}", config_path.display()))?,
-        )
-        .with_context(|| format!("parsing {}", config_path.display()))?;
+        let config_text = std::fs::read_to_string(&config_path)
+            .with_context(|| format!("reading {}", config_path.display()))?;
+        let config: Value =
+            serde_json::from_str(&crate::models::sanitize_config_json(&config_text))
+                .with_context(|| format!("parsing {}", config_path.display()))?;
         let settings = DecisionSettings::from_config(&config)?;
         let prompter = Decider2Prompter::load(model_dir, settings.max_state_tokens)?;
         let pad_token_id = pad_token_id(model_dir, &config, &prompter);

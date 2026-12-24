@@ -64,6 +64,7 @@ impl ShutdownSignal {
 struct Latch {
     token: CancellationToken,
     received: OnceLock<ShutdownSignal>,
+    drain: OnceLock<Duration>,
 }
 
 static LATCH: OnceLock<Latch> = OnceLock::new();
@@ -72,6 +73,7 @@ fn latch() -> &'static Latch {
     LATCH.get_or_init(|| Latch {
         token: CancellationToken::new(),
         received: OnceLock::new(),
+        drain: OnceLock::new(),
     })
 }
 
@@ -105,6 +107,28 @@ pub(crate) fn install() -> CancellationToken {
         });
     });
     latch.token.clone()
+}
+
+/// A token cancelled by the first signal, for work outside the HTTP server.
+///
+/// Unlike [`install`] it needs no tokio runtime and registers no handler, so a
+/// plain worker thread may call it. A child token: its holder may cancel it
+/// for a reason of its own without stopping the process.
+pub(crate) fn child_token() -> CancellationToken {
+    latch().token.child_token()
+}
+
+/// Record `--shutdown-timeout` for work that drains outside the listener. The
+/// first call wins; like the signal, the bound belongs to the process.
+pub(crate) fn set_drain(drain: Duration) {
+    let _ = latch().drain.set(drain);
+}
+
+/// The process's `--shutdown-timeout`, or its default when none was recorded.
+pub(crate) fn drain() -> Duration {
+    latch().drain.get().copied().unwrap_or(Duration::from_secs(
+        crate::server::transport::DEFAULT_SHUTDOWN_TIMEOUT_SECS,
+    ))
 }
 
 /// Resolve on the first SIGTERM or SIGINT the process receives.

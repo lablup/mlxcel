@@ -21,7 +21,8 @@
 //! - First K layers use dense MLP instead of MoE
 //! - Partial RoPE (partial_rotary_factor)
 //! - Optional Q/K normalization
-//! - 4 RMSNorm layers per block (input, post_self_attn, post_attention, post_mlp)
+//! - 2 RMSNorm layers per block (input, post_attention), the Llama pre-norm
+//!   block, not GLM-4's four-norm one (#4245)
 //! - Fused gate_up_proj for experts (fused at load from separate, already
 //!   expert-stacked switch_mlp.gate_proj/up_proj when the checkpoint is not
 //!   pre-fused, e.g. real GLM-4.5V MoE)
@@ -38,6 +39,11 @@ use std::path::Path;
 fn default_one() -> usize {
     1
 }
+
+/// Whether RoPE pairs adjacent dimensions, from the layout the OpenXLA reader
+/// shares.
+const ROPE_TRADITIONAL: bool =
+    mlxcel_model_spec::dense_family::GLM4_MOE_ROPE_LAYOUT.mlx_traditional();
 
 // Configuration.
 // Used by: GLM4 MoE, Solar Open
@@ -218,11 +224,11 @@ impl Attention {
         let offset = cache.offset;
 
         // Apply partial RoPE (only to first rope_dims dimensions)
-        // GLM4 uses traditional=true
+        // in the half-split layout (GLM-4 interleaves, GLM-4.5 does not).
         let q = mlxcel_core::fast_rope(
             &q,
             self.rope_dims,
-            true, // traditional
+            ROPE_TRADITIONAL,
             self.rope_base,
             1.0, // scale
             offset,
@@ -230,7 +236,7 @@ impl Attention {
         let k = mlxcel_core::fast_rope(
             &k,
             self.rope_dims,
-            true, // traditional
+            ROPE_TRADITIONAL,
             self.rope_base,
             1.0, // scale
             offset,
@@ -906,14 +912,15 @@ impl FFN {
     }
 }
 
-// Transformer Block with 4 RMSNorm layers.
+// Transformer Block.
+/// `h = x + attn(norm(x))`, `h + mlp(norm(h))`: transformers'
+/// `Glm4MoeDecoderLayer` and mlx-lm `glm4_moe.py`. GLM-4.5 checkpoints ship
+/// these two norms only.
 pub struct TransformerBlock {
     pub self_attn: Attention,
     pub mlp: FFN,
     pub input_layernorm: RMSNorm,
-    pub post_self_attn_layernorm: RMSNorm,
     pub post_attention_layernorm: RMSNorm,
-    pub post_mlp_layernorm: RMSNorm,
 }
 
 impl TransformerBlock {
@@ -926,15 +933,10 @@ impl TransformerBlock {
         // Pre-norm attention
         let normed = self.input_layernorm.forward(x);
         let attn_out = self.self_attn.forward(&normed, cache, mask);
-        let attn_out = self.post_self_attn_layernorm.forward(&attn_out);
         let h = mlxcel_core::add(x, &attn_out);
 
-        // Post-attention norm
-        let h = self.post_attention_layernorm.forward(&h);
-
-        // MLP
-        let mlp_out = self.mlp.forward(&h);
-        let mlp_out = self.post_mlp_layernorm.forward(&mlp_out);
+        // Pre-norm MLP
+        let mlp_out = self.mlp.forward(&self.post_attention_layernorm.forward(&h));
         mlxcel_core::add(&h, &mlp_out)
     }
 
@@ -967,11 +969,8 @@ impl TransformerBlock {
             mask,
         );
         let attn = self.self_attn.o_proj.forward(&attn);
-        let attn = self.post_self_attn_layernorm.forward(&attn);
         let h = mlxcel_core::add(x, &attn);
-        let h = self.post_attention_layernorm.forward(&h);
-        let mlp = self.mlp.forward(&h);
-        let mlp = self.post_mlp_layernorm.forward(&mlp);
+        let mlp = self.mlp.forward(&self.post_attention_layernorm.forward(&h));
         mlxcel_core::add(&h, &mlp)
     }
 
@@ -1000,29 +999,19 @@ impl TransformerBlock {
 
         let input_norm_weight =
             get_weight_copy(weights, &format!("{}.input_layernorm.weight", prefix))?;
-        let post_self_attn_norm_weight = get_weight_copy(
-            weights,
-            &format!("{}.post_self_attn_layernorm.weight", prefix),
-        )?;
         let post_attention_norm_weight = get_weight_copy(
             weights,
             &format!("{}.post_attention_layernorm.weight", prefix),
         )?;
-        let post_mlp_norm_weight =
-            get_weight_copy(weights, &format!("{}.post_mlp_layernorm.weight", prefix))?;
 
         let input_layernorm = RMSNorm::new(input_norm_weight, args.rms_norm_eps);
-        let post_self_attn_layernorm = RMSNorm::new(post_self_attn_norm_weight, args.rms_norm_eps);
         let post_attention_layernorm = RMSNorm::new(post_attention_norm_weight, args.rms_norm_eps);
-        let post_mlp_layernorm = RMSNorm::new(post_mlp_norm_weight, args.rms_norm_eps);
 
         Ok(Self {
             self_attn,
             mlp,
             input_layernorm,
-            post_self_attn_layernorm,
             post_attention_layernorm,
-            post_mlp_layernorm,
         })
     }
 }
@@ -1102,6 +1091,7 @@ impl Glm4MoeModel {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
@@ -1198,8 +1188,22 @@ impl mlxcel_core::batched_decode::SplitAttention for Attention {
         offsets: &[i32],
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         (
-            mlxcel_core::fast_rope_batched(q, self.rope_dims, true, self.rope_base, 1.0, offsets),
-            mlxcel_core::fast_rope_batched(k, self.rope_dims, true, self.rope_base, 1.0, offsets),
+            mlxcel_core::fast_rope_batched(
+                q,
+                self.rope_dims,
+                ROPE_TRADITIONAL,
+                self.rope_base,
+                1.0,
+                offsets,
+            ),
+            mlxcel_core::fast_rope_batched(
+                k,
+                self.rope_dims,
+                ROPE_TRADITIONAL,
+                self.rope_base,
+                1.0,
+                offsets,
+            ),
         )
     }
 }
@@ -1417,12 +1421,8 @@ mod tests {
             put(format!("{a}.o_proj.weight"), &[h, q]);
             put(format!("{a}.q_norm.weight"), &[hd]);
             put(format!("{a}.k_norm.weight"), &[hd]);
-            for norm in [
-                "input_layernorm",
-                "post_self_attn_layernorm",
-                "post_attention_layernorm",
-                "post_mlp_layernorm",
-            ] {
+            // The two norms GLM-4.5 checkpoints ship.
+            for norm in ["input_layernorm", "post_attention_layernorm"] {
                 put(format!("{p}.{norm}.weight"), &[h]);
             }
             let m = format!("{p}.mlp");
@@ -1468,6 +1468,40 @@ mod tests {
             8,
         );
         crate::models::batched_decode_harness::assert_empty_batch_returns_empty_logits(&model);
+    }
+
+    /// GLM-4.5 rotates half-split pairs `(i, i + d / 2)` (issue #4245):
+    /// transformers' `Glm4MoeAttention.rotate_half` splits at `d / 2`, and
+    /// mlx-lm `glm4_moe.py` passes `traditional=False`. GLM-4 interleaves
+    /// instead. The other fixtures rotate two dimensions, where the layouts
+    /// coincide; this one rotates four, on the batched and the single path.
+    #[test]
+    fn glm4_moe_rope_pairs_the_two_halves() {
+        use mlxcel_core::batched_decode::SplitAttention;
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+        let mut args = tiny_moe_args(8);
+        args.vocab_size = 24;
+        args.use_qk_norm = true;
+        args.n_shared_experts = Some(1);
+        args.partial_rotary_factor = 1.0;
+        let model = Glm4MoeModel::from_weights(&routed_model_weights(&args), &args).unwrap();
+        assert_eq!(args.rope_dims(), 4);
+
+        let unit = mlxcel_core::from_slice_f32(&[1.0, 0.0, 0.0, 0.0], &[1, 1, 1, 4]);
+        let (q, k) = model.layers[0].self_attn.rope_batched(&unit, &unit, &[3]);
+        for rotated in [q, k] {
+            let got = mlxcel_core::utils::array_to_vec_f32(&rotated);
+            let want = [3f32.cos(), 0.0, 3f32.sin(), 0.0];
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() < 1e-5, "{got:?} != {want:?}");
+            }
+        }
+        crate::models::batched_decode_harness::assert_batched_decode_matches_sequential(
+            &model,
+            &[&[1, 2], &[3, 4, 5], &[6, 7, 8, 9]],
+            &[10, 11, 12],
+            3e-4,
+        );
     }
 
     /// Real GLM-4(.5)V MoE checkpoints ship the routed experts as separate,

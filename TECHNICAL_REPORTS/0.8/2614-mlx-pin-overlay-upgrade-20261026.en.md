@@ -1,4 +1,4 @@
-# PR #2614: Advance MLX while preserving backend overlays
+# Technical Report: PR #2614 - Advance MLX while preserving backend overlays
 
 **Date**: 2026-10-26
 **Status**: Implemented; CPU and GB10 validated, other hardware pending

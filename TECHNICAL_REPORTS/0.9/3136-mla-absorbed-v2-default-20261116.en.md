@@ -2,6 +2,7 @@
 
 **Date**: 2026-11-16
 **Status**: Completed (CUDA and ROCm keep the decompressed default until #3133 measures them)
+**Languages**: Rust
 **Risk Level**: Medium (changes the default cache layout for every DeepSeek V2 user on Apple Silicon)
 
 ## Executive Summary

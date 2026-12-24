@@ -1,4 +1,4 @@
-# PR #4224 - Refresh Rust and web dependencies, pnpm 12.30.1, ui-common 0.3
+# Technical Report: PR #4224 - Refresh Rust and web dependencies, pnpm 12.30.1, ui-common 0.3
 
 **Date**: 2026-12-22
 **Status**: Complete, report recorded before merge (validated locally; the CI farm was down for maintenance and the remote run was cancelled)

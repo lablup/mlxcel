@@ -1,4 +1,4 @@
-# PR #2747: Router reasoning_only and reply parity, LLaVA and TP Llama EOS ids
+# Technical Report: PR #2747 - Router reasoning_only and reply parity, LLaVA and TP Llama EOS ids
 
 **Date**: 2026-10-30 (generated before merge; the PR was an open draft at the time)
 **Status**: In review

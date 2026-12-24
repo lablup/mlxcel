@@ -1,7 +1,9 @@
-# PR #3545: Qwen3-VL MRoPE 테이블을 forward당 한 번만 생성
+# 기술 보고서: PR #3545 - Qwen3-VL MRoPE 테이블을 forward당 한 번만 생성
 
-**날짜**: 2026-11-29
+**작성일**: 2026-11-29
 **상태**: PR 열림, draft (closes #1686, 후속 #3546). GB10 CUDA에서만 검증했으며 Metal은 실행하지 않음
+**언어**: Rust, Python
+**위험도**: 낮음
 
 ## 요약
 

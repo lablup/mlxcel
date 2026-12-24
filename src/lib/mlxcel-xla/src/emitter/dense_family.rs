@@ -29,8 +29,10 @@
 //! config key switches a bias on, the MLP graph variant and the fused
 //! projection layout.
 
-use super::config::{NormStyle, QkNorm, WeightScheme};
+use super::config::{AttnTemperature, NormStyle, QkNorm, WeightScheme};
 use super::dense_family_readers as readers;
+use super::layer_attn::LayerAttn;
+use super::ple::PerLayerInput;
 use mlxcel_model_spec::dense_family as spec;
 use serde_json::Value;
 
@@ -177,6 +179,25 @@ pub(super) struct DenseSettings {
     pub residual_multiplier: Option<f32>,
     pub logit_mul: Option<f32>,
     pub logit_div: Option<f32>,
+    /// Scale the input embeddings by `sqrt(hidden)`.
+    pub embed_scale: bool,
+    /// GeGLU (`gelu_pytorch_tanh`) gated MLP instead of SwiGLU.
+    pub mlp_geglu: bool,
+    pub final_logit_softcap: Option<f32>,
+    /// The plain RoPE base of the layers on the local table.
+    pub rope_local_base: Option<f64>,
+    /// The per-layer attention table of a heterogeneous family (#4199).
+    pub layer_attn_table: Option<Vec<LayerAttn>>,
+    pub value_norm: bool,
+    pub layer_scalar: bool,
+    /// Per-layer input embeddings (#4234).
+    pub per_layer_input: Option<PerLayerInput>,
+    /// Each layer's MLP width, when the layers differ (#4234).
+    pub layer_mlp_widths: Option<Vec<usize>>,
+    /// The NoPE-layer query scale (Llama 4, #4201).
+    pub attn_temperature: Option<AttnTemperature>,
+    /// A table family's MoE FFN (Gemma 4 26B-A4B, #4233).
+    pub moe: Option<super::config::MoeConfig>,
 }
 
 const ATTENTION_BIAS: Switch = Switch::Keys {
@@ -363,6 +384,16 @@ pub(super) static FAMILIES: &[DenseFamily] = &[
         reader: None,
         ..LLAMA
     },
+    // Gemma 4 text decoder (#4199): sandwich blocks whose attention shape
+    // differs per layer; the reader builds the per-layer table.
+    DenseFamily {
+        model_types: &["gemma4_text", "gemma4_unified_text"],
+        label: "Gemma 4",
+        facts: &spec::GEMMA4,
+        qk_norm: Switch::On,
+        reader: Some(super::gemma4_config::gemma4),
+        ..LLAMA
+    },
 ];
 
 const USE_BIAS: Switch = Switch::Keys {
@@ -378,14 +409,36 @@ pub(super) fn lookup(model_type: Option<&str>) -> Option<&'static DenseFamily> {
         .find(|family| family.model_types.contains(&model_type))
 }
 
+/// The Llama 4 text decoder's attention block (#4201): the Llama block with
+/// interleaved RoPE, the per-layer chunked / NoPE table, the weightless q/k
+/// norm and the temperature tuning, read by
+/// [`super::llama4_config::llama4`]. Its MoE FFN is built by
+/// [`super::moe_families::llama4`], so the row is not in [`FAMILIES`].
+static LLAMA4: DenseFamily = DenseFamily {
+    model_types: &["llama4_text"],
+    label: "Llama 4",
+    facts: &spec::LLAMA4,
+    weight_scheme: WeightScheme::Llama4,
+    qkv_bias: ATTENTION_BIAS,
+    o_bias: ATTENTION_BIAS,
+    qk_norm: Switch::Keys {
+        keys: &["use_qk_norm"],
+        default: true,
+    },
+    reader: Some(super::llama4_config::llama4),
+    ..LLAMA
+};
+
 /// The row whose attention block `model_type` uses. A table family is its own
 /// row; GraniteMoE (#4196) is the Granite block (biases and the four scalar
 /// multipliers) with the MoE FFN that [`super::moe_families`] builds in place
 /// of the dense MLP, so it resolves through the Granite row without being a
-/// dense family itself.
+/// dense family itself. Llama 4 (#4201) resolves to its own block row the
+/// same way.
 pub(super) fn block_lookup(model_type: Option<&str>) -> Option<&'static DenseFamily> {
     match model_type {
         Some("granitemoe") => lookup(Some("granite")),
+        Some("llama4_text") => Some(&LLAMA4),
         other => lookup(other),
     }
 }
@@ -464,6 +517,8 @@ impl DenseFamily {
             qk_norm: qk.map(|qk| QkNorm {
                 per_head: qk.per_head,
                 one_plus: false,
+                weightless: false,
+                rope_layers_only: false,
             }),
             qk_norm_after_rope: qk.is_some_and(|qk| qk.after_rope),
             rope_interleaved,
@@ -480,6 +535,17 @@ impl DenseFamily {
             residual_multiplier: None,
             logit_mul: None,
             logit_div: None,
+            embed_scale: false,
+            mlp_geglu: false,
+            final_logit_softcap: None,
+            rope_local_base: None,
+            layer_attn_table: None,
+            value_norm: false,
+            layer_scalar: false,
+            per_layer_input: None,
+            layer_mlp_widths: None,
+            attn_temperature: None,
+            moe: None,
         };
         if let Some(reader) = self.reader {
             reader(input, &mut settings)?;

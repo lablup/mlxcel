@@ -68,7 +68,8 @@ pub fn defaults(task: ImageTask) -> ImageSamplingDefaults {
 fn read_json(path: &Path) -> Result<Value> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-    serde_json::from_str(&text).with_context(|| format!("cannot parse {}", path.display()))
+    serde_json::from_str(&crate::models::sanitize_config_json(&text))
+        .with_context(|| format!("cannot parse {}", path.display()))
 }
 
 fn int(c: &Value, key: &str, default: i64) -> Result<i32> {

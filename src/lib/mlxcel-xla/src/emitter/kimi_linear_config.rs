@@ -36,6 +36,7 @@ use super::config::{
     RopeScaling, SharedExpertConfig, WeightScheme, check_layer_count,
 };
 use super::delta::{DELTA_DEFAULT_CHUNK, DeltaConfig, DeltaGate};
+use super::moe_families::{check_counts, shared_width};
 use super::recurrent_config::json_f32;
 use serde_json::Value;
 
@@ -154,21 +155,20 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
     if bool_or("mla_use_nope", false)? {
         return Err("kimi_linear mla_use_nope = true is not supported".to_string());
     }
+    // Kimi-Linear projects q directly and ships the split `embed_q` /
+    // `unembed_out` expansion (its own `kimi::take_layer_weights` declares it).
     let mla = has_attention.then_some(MlaConfig {
-        q_lora_rank: 0,
+        q_lora_rank: None,
+        kv_layout: mlxcel_model_spec::mla::KvLayout::Split,
+        fixed_latent_eps: false,
+        absorb_decode: false,
         kv_lora_rank,
         qk_nope_head_dim: qk_nope,
         qk_rope_head_dim: qk_rope,
         v_head_dim: v_head,
     });
     if let Some(m) = mla {
-        if m.kv_lora_rank == 0
-            || m.qk_nope_head_dim == 0
-            || m.qk_rope_head_dim == 0
-            || m.v_head_dim == 0
-        {
-            return Err("kimi_linear MLA dimensions must all be positive".to_string());
-        }
+        m.validate(n_q).map_err(|e| format!("kimi_linear {e}"))?;
         if !m.qk_rope_head_dim.is_multiple_of(2) {
             return Err("kimi_linear qk_rope_head_dim must be even for RoPE".to_string());
         }
@@ -188,14 +188,7 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
                 "kimi_linear MoE router activation {act:?} is not supported (only sigmoid)"
             ));
         }
-        if top_k == 0 || top_k > n_experts {
-            return Err(format!(
-                "kimi_linear num_experts_per_token={top_k} is outside 1..={n_experts}"
-            ));
-        }
-        if moe_intermediate == 0 {
-            return Err("kimi_linear moe_intermediate_size must be positive".to_string());
-        }
+        check_counts("kimi_linear", n_experts, top_k, moe_intermediate)?;
         let first_k_dense = usize_or("first_k_dense_replace", 0)?;
         let freq = usize_or("moe_layer_freq", 1)?.max(1);
         let n_group = usize_or("num_expert_group", 1)?;
@@ -213,10 +206,8 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
         let layer_mask: Vec<bool> = (0..n_layers)
             .map(|li| li >= first_k_dense && li.is_multiple_of(freq))
             .collect();
-        let shared = (num_shared > 0).then(|| SharedExpertConfig {
-            intermediate: moe_intermediate
-                .checked_mul(num_shared)
-                .unwrap_or(moe_intermediate),
+        let shared = (num_shared > 0).then_some(SharedExpertConfig {
+            intermediate: shared_width("kimi_linear", num_shared, moe_intermediate)?,
             gated: false,
         });
         Some(MoeConfig {
@@ -231,13 +222,20 @@ pub(super) fn from_json(v: &Value, quantization: Option<QuantConfig>) -> Result<
                 topk_group,
                 routed_scaling_factor: f32_or("routed_scaling_factor", 1.0)?,
                 norm_topk_prob: bool_or("moe_renormalize", true)?,
+                norm_eps: mlxcel_model_spec::moe_router::SIGMOID_RENORM_EPS,
             },
             expert_act: ExpertAct::SwiGlu,
             shared,
             first_k_dense,
             layer_mask: Some(layer_mask),
             weight_prefix: "mlp",
-            names: crate::emitter::moe_families::MoeTensorNames::SWITCH_MLP,
+            // The MLX-converted layout names the shared branch in the plural.
+            names: crate::emitter::moe_families::MoeTensorNames {
+                shared: Some("shared_experts"),
+                ..crate::emitter::moe_families::MoeTensorNames::SWITCH_MLP
+            },
+            expert_bias: false,
+            parallel_dense: false,
         })
     } else {
         None

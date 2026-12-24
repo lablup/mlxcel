@@ -1,4 +1,4 @@
-# PR #2704: Show env fallback startup warnings and close CLI env-guard gaps
+# Technical Report: PR #2704 - Show env fallback startup warnings and close CLI env-guard gaps
 
 **Date**: 2026-10-28 (written before merge; the PR is open as a draft)
 **Status**: Implementation complete; local tests passed on ROCm (gfx1151); hosted CI pending at the time of writing

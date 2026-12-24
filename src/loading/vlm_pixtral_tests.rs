@@ -20,6 +20,8 @@ use mlxcel_core::dtype;
 use mlxcel_core::weights::WeightMap;
 use serde_json::json;
 
+use crate::models::rope_utils::Llama4QueryScale;
+
 fn mistral_weight_map() -> WeightMap {
     let mut weights = WeightMap::new();
     weights.insert(
@@ -112,7 +114,7 @@ fn inherit_quantization_if_missing_rejects_non_object_configs() {
     let err = inherit_quantization_if_missing(&mut text_config, &full_config)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("Pixtral/Mistral3 text_config"));
+    assert!(err.contains("Pixtral/Mistral3") && err.contains("text_config"));
 }
 
 fn map_with(keys: &[&str]) -> WeightMap {
@@ -256,11 +258,9 @@ fn vlm_text_config_inherits_the_merged_mxfp8_block() {
     );
 }
 
-/// Change 5 of the issue: the VLM route parses this `text_config` as
-/// `llama3::ModelArgs`, so the backbone must resolve YaRN from it, and
-/// `llama_4_scaling_beta: 0` must be a no-op. If this breaks, the fix is to
-/// route `ministral3` to `Ministral3Model` instead, not to teach `Llama3Model`
-/// new fields.
+/// The VLM route parses this `text_config` as `llama3::ModelArgs`, so the
+/// backbone must resolve YaRN and the query scale from it (#3239, #4358).
+/// `llama_4_scaling_beta: 0` must scale nothing.
 #[test]
 fn the_mistral3_text_config_resolves_yarn_through_the_llama3_backbone() {
     // `text_config` of `mistralai/Mistral-Medium-3.5-128B` as published: the
@@ -321,10 +321,11 @@ fn the_mistral3_text_config_resolves_yarn_through_the_llama3_backbone() {
         }
         _ => panic!("the factor-64 block must resolve as YaRN, not Default"),
     }
-    // `llama_4_scaling_beta: 0` is a no-op because `llama3::ModelArgs` has no
-    // such field: deserialization ignores the key. Compare the args with and
-    // without it, so a future field of that name cannot start moving the
-    // attention scale without this test noticing.
+    assert_eq!(scaling.llama_4_scaling_beta, Some(0.0));
+    assert_eq!(Llama4QueryScale::resolve(Some(scaling)), Ok(None));
+
+    // The key scales queries from inside the rope block only. Outside it, it is
+    // not a config key of any reference and must not select a RoPE scheme.
     let base = json!({
         "model_type": "mistral3",
         "hidden_size": 64,
@@ -354,5 +355,9 @@ fn the_mistral3_text_config_resolves_yarn_through_the_llama3_backbone() {
             )
         ),
         "a beta key must not select a RoPE scheme"
+    );
+    assert_eq!(
+        Llama4QueryScale::resolve(beta.rope_scaling.as_ref()),
+        Ok(None)
     );
 }

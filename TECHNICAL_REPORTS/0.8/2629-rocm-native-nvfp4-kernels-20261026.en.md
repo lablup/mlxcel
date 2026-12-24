@@ -1,4 +1,4 @@
-# PR #2629: Native NVFP4 qmm and gather_qmm kernels on ROCm
+# Technical Report: PR #2629 - Native NVFP4 qmm and gather_qmm kernels on ROCm
 
 **Date**: 2026-10-26
 **Status**: Completed

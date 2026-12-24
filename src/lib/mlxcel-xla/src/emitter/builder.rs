@@ -25,6 +25,8 @@
 
 use std::fmt::Write as _;
 
+use mlxcel_model_spec::quant::{e8m0_to_f32, fp4_e2m1_to_f32};
+
 use super::gemma3n::{checked_native_i32_dim, checked_native_i32_product};
 
 /// Tensor type: shape plus element type ("f32" | "i32" | "i1").
@@ -124,7 +126,7 @@ pub fn precision_from_env() -> Precision {
 }
 
 /// Whether to keep MLX-quantized weights packed and dequantize them IN THE GRAPH
-/// (issue #516: resident packed `ui32` + f16 scales/biases, unpacked via
+/// (issue #516: resident packed `ui32` + its own scales/biases, unpacked via
 /// [`Builder::dequant_affine`]) instead of dequantizing them to f32 at load. Off by
 /// default, since the load-time dequant is the proven, device-agnostic path;
 /// `MLXCEL_XLA_QUANT=packed` opts in. Read at emit time (like the precision env)
@@ -151,10 +153,12 @@ pub fn packed_experts_default(device: &str) -> bool {
     device != "metal"
 }
 
-/// [`packed_experts_requested`] with the raw [`PACKED_EXPERTS_ENV`] value passed
-/// in, so unit tests cover every branch without mutating the process env. An
+/// Whether the loader should try to keep a quantized MoE expert bank packed on
+/// `device` (issue #3585), given the raw [`PACKED_EXPERTS_ENV`] value. An
 /// explicit `packed` never overrides the Metal exclusion; an unrecognised value
-/// keeps the device default.
+/// keeps the device default. The loader still falls back to the dequant-at-load
+/// bank when the checkpoint's expert tensors are not all packed with one
+/// metadata dtype.
 #[must_use]
 pub fn packed_experts_with_override(device: &str, raw: Option<&str>) -> bool {
     match raw.map(str::trim) {
@@ -162,16 +166,6 @@ pub fn packed_experts_with_override(device: &str, raw: Option<&str>) -> bool {
         Some("dequant") => false,
         _ => packed_experts_default(device),
     }
-}
-
-/// Whether the loader should try to keep a quantized MoE expert bank packed on
-/// `device` (issue #3585), from [`PACKED_EXPERTS_ENV`]. The loader still falls
-/// back to the dequant-at-load bank when the checkpoint's expert tensors are not
-/// all packed with one metadata dtype.
-#[must_use]
-pub fn packed_experts_requested(device: &str) -> bool {
-    let raw = std::env::var(PACKED_EXPERTS_ENV).ok();
-    packed_experts_with_override(device, raw.as_deref())
 }
 
 /// The default contraction precision for a HAL device when `MLXCEL_XLA_PRECISION`
@@ -278,7 +272,7 @@ pub fn resolve_pinned_precision_with_override(
 /// to execute (issue #613, `metal_device.m`, "Metal command buffer failed"), where
 /// the same graph runs token-exact on CUDA. So packed does not run on `metal`; it
 /// runs on CUDA and the CPU targets. Pure (no env / no Config), so it is unit-testable.
-fn packed_runs_on(device: &str, packed_active: bool) -> bool {
+pub(crate) fn packed_runs_on(device: &str, packed_active: bool) -> bool {
     !(device == "metal" && packed_active)
 }
 
@@ -378,6 +372,8 @@ pub struct Builder {
     projection_layout: ProjectionLayout,
     native_proj: bool,
     packed_operands: std::collections::HashMap<String, PackedOperand>,
+    /// The E2M1 value and E8M0 scale tables, once a graph dequantizes MXFP4.
+    mxfp4_tables: Option<[Val; 2]>,
 }
 
 /// The packed tensors behind a projection weight that the graph leaves packed
@@ -465,6 +461,7 @@ impl Builder {
             projection_layout: ProjectionLayout::OutIn,
             native_proj: false,
             packed_operands: std::collections::HashMap::new(),
+            mxfp4_tables: None,
         }
     }
 
@@ -1253,34 +1250,12 @@ impl Builder {
         self.reshape(&xb, vec![out, in_])
     }
 
-    /// Reconstruct a row-major `[out, in]` f32 weight from an MLX affine-quantized
-    /// triple, entirely in the graph (issue #516): `packed` is `[out, in_packed]`
-    /// `ui32` (`in_packed = in * bits / 32`), `scales` / `biases` are
-    /// `[out, in / group_size]` `f16`. Mirrors [`weights::dequantize_affine`]
-    /// (`weights.rs`) exactly, so the in-graph f32 weight is bit-identical to the
-    /// host dequant (hence token-exact with the f32 path):
-    ///
-    /// ```text
-    /// q[o,i] = (packed[o, i / per_u32] >> (bits * (i % per_u32))) & ((1<<bits)-1)
-    /// w[o,i] = q[o,i] * scale[o, i / group_size] + bias[o, i / group_size]
-    /// ```
-    ///
-    /// where `per_u32 = 32 / bits`. The RESIDENT device weight stays packed
-    /// (4/8-bit + f16 or bf16 scales/biases), the memory-bandwidth lever the OpenXLA path
-    /// carries to an int-native target; whether IREE folds the unpack+dequant into
-    /// the following matmul is target-dependent (the #513 / ADR-0004 open question).
-    pub fn dequant_affine(
-        &mut self,
-        packed: &Val,
-        scales: &Val,
-        biases: &Val,
-        bits: usize,
-        group_size: usize,
-    ) -> Val {
+    /// Unpack the `bits`-wide lanes of a `[out, in_packed]` `ui32` weight, lowest
+    /// lane first, to `[out, in]` `ui32` codes (`in = in_packed * 32 / bits`).
+    fn unpack_lanes(&mut self, packed: &Val, bits: usize) -> Val {
         let out = packed.ty.shape[0];
         let in_packed = packed.ty.shape[1];
         let per_u32 = 32 / bits;
-        let in_ = in_packed * per_u32;
         let mask = (1u32 << bits) - 1;
         // Unpack all `per_u32` lanes at once: broadcast packed over a new lane axis
         // [out, in_packed, per_u32], right-shift lane j by j*bits, mask to `bits`
@@ -1292,24 +1267,99 @@ impl Builder {
         let shifted = self.shift_right_logical(&packed_b, &shifts_b);
         let mask_c = self.const_splat_u32(mask, vec![out, in_packed, per_u32]);
         let q = self.and(&shifted, &mask_c);
-        let q_flat = self.reshape(&q, vec![out, in_]);
+        self.reshape(&q, vec![out, in_packed * per_u32])
+    }
+
+    /// Reconstruct a row-major `[out, in]` f32 weight from an MLX affine-quantized
+    /// triple, entirely in the graph (issue #516): `packed` is `[out, in_packed]`
+    /// `ui32` (`in_packed = in * bits / 32`), `scales` / `biases` are
+    /// `[out, in / group_size]` `f16`, `bf16` or `f32`. Mirrors [`weights::dequantize_affine`]
+    /// (`weights.rs`) exactly, so the in-graph f32 weight is bit-identical to the
+    /// host dequant (hence token-exact with the f32 path):
+    ///
+    /// ```text
+    /// q[o,i] = (packed[o, i / per_u32] >> (bits * (i % per_u32))) & ((1<<bits)-1)
+    /// w[o,i] = q[o,i] * scale[o, i / group_size] + bias[o, i / group_size]
+    /// ```
+    ///
+    /// where `per_u32 = 32 / bits`. The RESIDENT device weight stays packed
+    /// (4/8-bit + f16, bf16 or f32 scales/biases), the memory-bandwidth lever the OpenXLA path
+    /// carries to an int-native target; whether IREE folds the unpack+dequant into
+    /// the following matmul is target-dependent (the #513 / ADR-0004 open question).
+    pub fn dequant_affine(
+        &mut self,
+        packed: &Val,
+        scales: &Val,
+        biases: &Val,
+        bits: usize,
+        group_size: usize,
+    ) -> Val {
+        let q_flat = self.unpack_lanes(packed, bits);
+        let in_ = q_flat.ty.shape[1];
         let q_f32 = self.convert(&q_flat, "f32");
         // scale/bias: [out, n_groups] f16 or bf16 -> f32 (both widen exactly, so
         // the bf16 form issue #603 adds matches the host bf16 dequant bit for
         // bit), each group repeated across its group_size input columns ->
-        // [out, in], then w = q*scale + bias.
+        // [out, in], then w = q*scale + bias. f32 metadata (issue #4250) is
+        // already the arithmetic type and needs no widening.
         assert!(
-            matches!(scales.ty.elt, "f16" | "bf16") && scales.ty.elt == biases.ty.elt,
-            "affine metadata must be a matching f16 or bf16 pair, got {} / {}",
+            matches!(scales.ty.elt, "f16" | "bf16" | "f32") && scales.ty.elt == biases.ty.elt,
+            "affine metadata must be a matching f16 or bf16 pair, or an f32 pair, got {} / {}",
             scales.ty.elt,
             biases.ty.elt
         );
-        let s_f32 = self.convert(scales, "f32");
-        let b_f32 = self.convert(biases, "f32");
+        let widen = |b: &mut Self, x: &Val| match x.ty.elt {
+            "f32" => x.clone(),
+            _ => b.convert(x, "f32"),
+        };
+        let s_f32 = widen(self, scales);
+        let b_f32 = widen(self, biases);
         let s_b = self.broadcast_groups(&s_f32, group_size, in_);
         let b_b = self.broadcast_groups(&b_f32, group_size, in_);
         let scaled = self.multiply(&q_f32, &s_b);
         self.add(&scaled, &b_b)
+    }
+
+    /// The `[16, 1]` E2M1 and `[256, 1]` E8M0 decode tables, emitted at the first
+    /// use: a prefill graph dequantizes thousands of expert chunks. A graph is one
+    /// straight-line block, so the first definition dominates every later use.
+    fn mxfp4_tables(&mut self) -> [Val; 2] {
+        if self.mxfp4_tables.is_none() {
+            let values: Vec<f32> = (0..16).map(fp4_e2m1_to_f32).collect();
+            let scales: Vec<f32> = (0..=u8::MAX).map(e8m0_to_f32).collect();
+            let tables = [values, scales].map(|t| self.const_tensor_f32(&t, vec![t.len(), 1]));
+            self.mxfp4_tables = Some(tables);
+        }
+        self.mxfp4_tables.clone().expect("set above")
+    }
+
+    /// Look up every integer code of `codes` in the `[N, 1]` f32 `table`.
+    fn lookup(&mut self, table: &Val, codes: &Val) -> Val {
+        let n = codes.ty.shape.iter().product();
+        let idx = self.convert(codes, "i32");
+        let idx = self.reshape(&idx, vec![n, 1]);
+        let values = self.gather_rows_nd(table, &idx);
+        self.reshape(&values, codes.ty.shape.clone())
+    }
+
+    /// Reconstruct a row-major `[out, in]` f32 weight from an MLX MXFP4 pair in
+    /// the graph (issue #4249): `packed` is `[out, in / 8]` `ui32` holding E2M1
+    /// nibbles, lowest first, and `scales` is `[out, in / group_size]` `ui8`
+    /// holding one E8M0 exponent per group. There are no biases. Bit-identical to
+    /// the host decode (`weights_block_float::dequantize_block_float`):
+    ///
+    /// ```text
+    /// w[o,i] = e2m1(nibble[o,i]) * 2^(scale[o, i / group_size] - 127)
+    /// ```
+    pub fn dequant_mxfp4(&mut self, packed: &Val, scales: &Val, group_size: usize) -> Val {
+        assert_eq!(scales.ty.elt, "ui8", "mxfp4 scales are E8M0 bytes");
+        let codes = self.unpack_lanes(packed, 4);
+        let in_ = codes.ty.shape[1];
+        let [value_table, scale_table] = self.mxfp4_tables();
+        let values = self.lookup(&value_table, &codes);
+        let scales = self.lookup(&scale_table, scales);
+        let scales = self.broadcast_groups(&scales, group_size, in_);
+        self.multiply(&values, &scales)
     }
 
     /// Static slice. `ranges` is (start, limit) per dim, stride 1.
@@ -2169,9 +2219,17 @@ impl Builder {
     ///
     /// With a packed operand this takes the multi-row native GEMV (issue #2922),
     /// which reduces every activation row against one weight read; otherwise
-    /// the dense sequence contraction.
+    /// the dense sequence contraction. In the single-sequence layout the packed
+    /// path has only the one-row kernel, so a `[1, K]` activation (the
+    /// per-layer input head of a decode step) runs through it.
     pub fn linear_seq_proj(&mut self, x: &Val, w: &Val) -> Val {
         if let Some(operand) = self.packed_operands.get(&w.name).cloned() {
+            if matches!(self.projection_layout, ProjectionLayout::InOut) {
+                assert_eq!(x.ty.shape[0], 1, "the InOut native GEMV runs one row");
+                let row = self.reshape(x, vec![operand.input]);
+                let y = self.native_qmv(&row, &operand);
+                return self.reshape(&y, vec![1, operand.out]);
+            }
             return self
                 .native_qmv_rows(x, std::slice::from_ref(&operand))
                 .pop()
@@ -2770,6 +2828,39 @@ mod tests {
         assert_eq!(f.body().replace("xf16>", "xbf16>"), body);
     }
 
+    /// f32 metadata (issue #4250) needs no widening, and on values f16 holds
+    /// exactly the reconstructed weight equals the f16 form's.
+    #[test]
+    fn dequant_affine_f32_metadata_matches_the_f16_form() {
+        use super::super::hlo_eval_tests::{Eval, Tensor};
+        let words = [0x7654_3210_u32, 0xFEDC_BA98, 0x0F1E_2D3C, 0x89AB_CDEF];
+        let eval = |elt: &'static str| {
+            let mut b = Builder::new();
+            // [out=2, in_packed=2] ui32 -> in=16; two groups of eight per row.
+            let packed = Builder::arg(0, Ty::new(vec![2, 2], "ui32"));
+            let scales = Builder::arg(1, Ty::new(vec![2, 2], elt));
+            let biases = Builder::arg(2, Ty::new(vec![2, 2], elt));
+            let w = b.dequant_affine(&packed, &scales, &biases, 4, 8);
+            assert_eq!((w.ty.shape.as_slice(), w.ty.elt), (&[2, 16][..], "f32"));
+            let args = vec![
+                Tensor::from_u32(vec![2, 2], &words),
+                Tensor::new(vec![2, 2], vec![0.5, -0.25, 2.0, 0.125]),
+                Tensor::new(vec![2, 2], vec![-1.0, 0.75, 0.0, 3.5]),
+            ];
+            (
+                Eval::new(b.body(), args).get(&w.name),
+                b.body().matches("stablehlo.convert").count(),
+            )
+        };
+        let (wide, wide_converts) = eval("f32");
+        let (narrow, narrow_converts) = eval("f16");
+        assert_eq!(wide, narrow);
+        assert_eq!(wide.data[..3], [-1.0, -0.5, 0.0]);
+        assert_eq!(wide.data[8..10], [-1.25, -1.5]);
+        // Only the unpacked lanes convert; the f16 form also widens the pair.
+        assert_eq!((wide_converts, narrow_converts), (1, 3));
+    }
+
     #[test]
     #[should_panic(expected = "matching f16 or bf16 pair")]
     fn dequant_affine_rejects_mismatched_metadata() {
@@ -2778,6 +2869,52 @@ mod tests {
         let scales = Builder::arg(1, Ty::new(vec![2, 1], "bf16"));
         let biases = Builder::arg(2, Ty::new(vec![2, 1], "f16"));
         b.dequant_affine(&packed, &scales, &biases, 4, 8);
+    }
+
+    /// The in-graph MXFP4 decode is the host decode bit for bit (issue #4249):
+    /// a `[2, 64]` weight holding every nibble in each of its four groups, under
+    /// every E8M0 byte (a real gpt-oss-20b bank uses 115 to 136). Zeros keep
+    /// their sign, and the byte 255 is NaN.
+    #[test]
+    fn dequant_mxfp4_matches_the_host_decode() {
+        use super::super::hlo_eval_tests::{Eval, Tensor};
+        use crate::weights_block_float::dequantize_block_float;
+        use mlxcel_model_spec::quant::{QuantMode, QuantSpec};
+        let mut b = Builder::new();
+        let packed = Builder::arg(0, Ty::new(vec![2, 8], "ui32"));
+        let scales = Builder::arg(1, Ty::new(vec![2, 2], "ui8"));
+        let w = b.dequant_mxfp4(&packed, &scales, 32);
+        assert_eq!((w.ty.shape.as_slice(), w.ty.elt), (&[2, 64][..], "f32"));
+        // Each four-word group holds every nibble twice, in its own order.
+        let words: Vec<u32> = [
+            [0x7654_3210, 0xFEDC_BA98, 0x0123_4567, 0x89AB_CDEF],
+            [0xFEDC_BA98, 0x7654_3210, 0x89AB_CDEF, 0x0123_4567],
+            [0x0F1E_2D3C, 0x4B5A_6978, 0x8796_A5B4, 0xC3D2_E1F0],
+            [0xC3D2_E1F0, 0x8796_A5B4, 0x4B5A_6978, 0x0F1E_2D3C],
+        ]
+        .concat();
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let spec = QuantSpec {
+            mode: QuantMode::Mxfp4,
+            bits: 4,
+            group_size: 32,
+            global_scale: false,
+        };
+        let mut checked = std::collections::HashSet::new();
+        for group in (0..=u8::MAX).collect::<Vec<_>>().chunks_exact(4) {
+            let host = dequantize_block_float(&bytes, group, 2, 8, spec, None).unwrap();
+            let args = vec![
+                Tensor::from_u32(vec![2, 8], &words),
+                Tensor::new(vec![2, 2], group.iter().map(|&s| f32::from(s)).collect()),
+            ];
+            let got = Eval::new(b.body(), args).get(&w.name);
+            for (i, (g, h)) in got.data.iter().zip(&host).enumerate() {
+                let same = g.to_bits() == h.to_bits() || (g.is_nan() && h.is_nan());
+                assert!(same, "scales {group:?} at {i}: {g} is not {h}");
+            }
+            checked.extend(host.iter().map(|v| v.to_bits()));
+        }
+        assert!(checked.contains(&6.0f32.to_bits()) && checked.contains(&(-0.0f32).to_bits()));
     }
 
     /// 8-bit affine dequant-in-graph: `per_u32 = 4` lanes (shifts 0,8,16,24; mask

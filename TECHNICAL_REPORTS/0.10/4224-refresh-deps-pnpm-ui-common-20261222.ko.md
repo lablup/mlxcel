@@ -1,6 +1,6 @@
-# PR #4224 - Rust·웹 의존성 갱신, pnpm 12.30.1, ui-common 0.3
+# 기술 보고서: PR #4224 - Rust·웹 의존성 갱신, pnpm 12.30.1, ui-common 0.3
 
-**날짜**: 2026-12-22
+**작성일**: 2026-12-22
 **상태**: 완료, 머지 전 보고서 기록 (CI 팜이 점검 중이라 원격 실행은 취소하고 로컬에서 검증)
 **언어**: Rust (lockfile과 주석 하나), TypeScript·React (WebUI 테스트와 테마 입력), Python (번들 빌더의 버전 고정), YAML·Makefile (툴체인 고정값)
 **위험도**: 중간 (Rust 쪽은 API 변화 없이 lockfile만 바뀌었다. WebUI는 Astryx의 새 마이너 버전으로 올라갔는데 그 동작 변화가 테스트 실패로만 드러났고, 원격 CI는 돌지 않았다)

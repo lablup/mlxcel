@@ -1,4 +1,4 @@
-# PR #2840: Add a cuda-oxide artifact smoke for GB10
+# Technical Report: PR #2840 - Add a cuda-oxide artifact smoke for GB10
 
 **Date**: 2026-11-03
 **Status**: In review (PR open; closes #2831)

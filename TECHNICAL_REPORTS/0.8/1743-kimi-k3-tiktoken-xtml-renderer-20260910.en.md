@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-10
 **Author**: mlxcel maintainers
-**Reviewer**: implementation and security review cycle
 **Status**: Pre-merge (about 97 new tests across the tokenizer, the renderer, the stream filter and the tool-call parser; 1000 of 1000 corpus lines and all 59636 whole-corpus ids identical to the checkpoint's own tokenizer; 20 XTML fixtures matching the reference on both text and ids; clippy and fmt clean and CI green. End-to-end chat on the real model is not reachable: the backbone is #1741 and the full checkpoint needs the distributed work in #1734)
 **Languages**: Rust, Python (fixture generator), Markdown
 **Risk Level**: Medium (a prompt-construction path that every chat surface now branches on, plus edits inside the shared stream filter, tool-call parser and reasoning filter that all other families run through)

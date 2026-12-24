@@ -23,7 +23,10 @@
 //! feature-gated `iree.rs`) so it is unit-tested without the IREE runtime and stays
 //! in lock-step with the emitter's arg order (`emitter::model::take_layer_weights`).
 
-use crate::emitter::{Config, ExpertAct, ExpertBank, MixerKind, MoeScoring, ProjectionLayout};
+use crate::emitter::{
+    Config, ExpertBank, ExpertSlot, MixerKind, MoeConfig, MoeScoring, ProjectionLayout,
+    SharedExpertLayout, packed_spec_biases,
+};
 
 /// One checkpoint weight the loader reads, in the emitter's arg order. Most are a
 /// whole safetensors tensor; a Phi3 checkpoint fuses q/k/v into one `qkv_proj` and
@@ -65,17 +68,36 @@ pub(crate) enum WeightSpec {
         start: usize,
         end: usize,
     },
-    /// Upload one part of an MLX affine-quantized projection as RAW bytes without
+    /// Upload one part of an MLX-quantized projection as RAW bytes without
     /// dequantizing (issue #516 packed path): the packed `[out, in_packed]` U32
-    /// weight, or its `[out, in/group_size]` f16 `scales` / `biases`. The graph
+    /// weight, or its `[out, in/group_size]` `scales` / `biases`. The graph
     /// dequants it in-place ([`Builder::dequant_affine`]). `name` is the exact
     /// tensor (`X.weight` / `X.scales` / `X.biases`). Emitted as three consecutive
-    /// specs per projection, matching the emitter's packed / scales / biases args.
+    /// specs per projection, matching the emitter's packed / scales / biases args;
+    /// an MXFP4 expert bank (issue #4249) has no biases and takes two.
     QuantRaw { name: String, part: QuantPart },
+    /// Load rows `[start, end)` of the checkpoint tensor `name`, widened to f32
+    /// and uploaded as stored (`[end - start, in]`, never transposed or
+    /// f16-resident, like [`WeightSpec::Whole`]). GraniteMoeHybrid's fused
+    /// `shared_mlp.input_linear` gate/up is split this way (issue #4200).
+    StoredRows {
+        name: String,
+        start: usize,
+        end: usize,
+    },
+    /// Rows `[start, end)` of one [`WeightSpec::QuantRaw`] part, uploaded raw.
+    /// The packed weight and its scales / biases share the `out` row axis, so
+    /// a row band of a fused projection is the band of each part (issue #4200).
+    QuantRawRows {
+        name: String,
+        part: QuantPart,
+        start: usize,
+        end: usize,
+    },
 }
 
-/// Which part of an MLX affine-quantized projection a [`WeightSpec::QuantRaw`]
-/// uploads (issue #516): the packed U32 weight, or its f16 scales / biases.
+/// Which part of an MLX-quantized projection a [`WeightSpec::QuantRaw`]
+/// uploads (issue #516): the packed U32 weight, or its scales / biases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum QuantPart {
     Packed,
@@ -93,6 +115,20 @@ impl WeightSpec {
             WeightSpec::ExpertRows { name, .. } => name,
             WeightSpec::Elements { name, .. } => name,
             WeightSpec::QuantRaw { name, .. } => name,
+            WeightSpec::StoredRows { name, .. } => name,
+            WeightSpec::QuantRawRows { name, .. } => name,
+        }
+    }
+
+    /// The tensor and part of a raw quantized upload ([`WeightSpec::QuantRaw`]
+    /// or its row band [`WeightSpec::QuantRawRows`]); `None` for every spec the
+    /// loader widens.
+    pub(crate) fn quant_raw_part(&self) -> Option<(&str, QuantPart)> {
+        match self {
+            WeightSpec::QuantRaw { name, part } | WeightSpec::QuantRawRows { name, part, .. } => {
+                Some((name, *part))
+            }
+            _ => None,
         }
     }
 
@@ -134,21 +170,141 @@ pub(crate) fn weight_specs(cfg: &Config) -> Vec<WeightSpec> {
 /// 1-or-3 args per projection.
 fn push_proj(out: &mut Vec<WeightSpec>, name: String, quant: bool) {
     if quant {
-        let stem = name.strip_suffix(".weight").unwrap_or(&name).to_string();
-        out.push(WeightSpec::QuantRaw {
-            name,
-            part: QuantPart::Packed,
-        });
-        out.push(WeightSpec::QuantRaw {
-            name: format!("{stem}.scales"),
-            part: QuantPart::Scales,
-        });
-        out.push(WeightSpec::QuantRaw {
-            name: format!("{stem}.biases"),
-            part: QuantPart::Biases,
-        });
+        for (part, name) in raw_parts(&name, true) {
+            out.push(WeightSpec::QuantRaw { name, part });
+        }
     } else {
         out.push(WeightSpec::Proj(name));
+    }
+}
+
+/// The parts of the packed weight `name` (`X.weight`) and their tensors, in the
+/// emitter's arg order. `biases` is false for a block-float weight.
+fn raw_parts(name: &str, biases: bool) -> impl Iterator<Item = (QuantPart, String)> {
+    let stem = name.strip_suffix(".weight").unwrap_or(name);
+    [
+        Some((QuantPart::Packed, name.to_string())),
+        Some((QuantPart::Scales, format!("{stem}.scales"))),
+        biases.then(|| (QuantPart::Biases, format!("{stem}.biases"))),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+/// The checkpoint weight of each expert projection of `layer`, routed then
+/// shared, in the emitter's arg order; empty for a layer without a MoE block. A
+/// fused gate/up projection is listed for both of its slots. The one list
+/// [`weight_specs`] uploads and the loader resolves quantization specs for
+/// (issue #4298).
+pub(crate) fn moe_projection_names(cfg: &Config, layer: usize) -> Vec<(ExpertSlot, String)> {
+    let Some(m) = cfg.moe.as_ref().filter(|_| cfg.is_moe_layer(layer)) else {
+        return Vec::new();
+    };
+    let stem = crate::weight_names::scheme_names(cfg.weight_scheme).layer_stem;
+    let p = format!("{stem}{layer}.");
+    let mp = crate::weight_names::moe_tensor_prefix(&p, m.weight_prefix);
+    let gated = m.expert_act.has_gate();
+    let mut out = Vec::new();
+    let mut push = |slot, name: String| out.push((slot, format!("{name}.weight")));
+    match m.names.bank {
+        ExpertBank::Stacked(bank) if gated => {
+            push(ExpertSlot::Gate, format!("{mp}{bank}.gate_proj"));
+            push(ExpertSlot::Up, format!("{mp}{bank}.up_proj"));
+            push(ExpertSlot::Down, format!("{mp}{bank}.down_proj"));
+        }
+        ExpertBank::Stacked(bank) => {
+            push(ExpertSlot::Up, format!("{mp}{bank}.fc1"));
+            push(ExpertSlot::Down, format!("{mp}{bank}.fc2"));
+        }
+        ExpertBank::FusedGateUp { gate_up, down } if gated => {
+            push(ExpertSlot::Gate, format!("{mp}{gate_up}"));
+            push(ExpertSlot::Up, format!("{mp}{gate_up}"));
+            push(ExpertSlot::Down, format!("{mp}{down}"));
+        }
+        ExpertBank::FusedGateUp { .. } => {
+            unreachable!("a relu2 expert bank has no gate to fuse")
+        }
+    }
+    if m.shared.is_none() {
+        return out;
+    }
+    match m.names.shared_layout {
+        // GraniteMoeHybrid's `shared_mlp` (issue #4200).
+        SharedExpertLayout::LayerFusedGateUp { gate_up, down } => {
+            push(ExpertSlot::SharedGate, format!("{p}{gate_up}"));
+            push(ExpertSlot::SharedUp, format!("{p}{gate_up}"));
+            push(ExpertSlot::SharedDown, format!("{p}{down}"));
+        }
+        SharedExpertLayout::Split => {
+            let stem = m.names.shared.unwrap_or(if gated {
+                "shared_expert"
+            } else {
+                "shared_experts"
+            });
+            if gated {
+                push(ExpertSlot::SharedGate, format!("{mp}{stem}.gate_proj"));
+            }
+            push(ExpertSlot::SharedUp, format!("{mp}{stem}.up_proj"));
+            push(ExpertSlot::SharedDown, format!("{mp}{stem}.down_proj"));
+        }
+    }
+    out
+}
+
+/// The rows of a fused gate/up tensor that projection `slot` reads; `None`
+/// when it reads a whole tensor.
+fn fused_expert_rows(m: &MoeConfig, slot: ExpertSlot) -> Option<std::ops::Range<usize>> {
+    let intermediate = if slot.is_shared() {
+        let fused = matches!(
+            m.names.shared_layout,
+            SharedExpertLayout::LayerFusedGateUp { .. }
+        );
+        m.shared.filter(|_| fused)?.intermediate
+    } else {
+        matches!(m.names.bank, ExpertBank::FusedGateUp { .. }).then_some(m.intermediate)?
+    };
+    let rows = mlxcel_model_spec::fused_gate_up::fused_gate_up_rows(intermediate);
+    match slot {
+        ExpertSlot::Gate | ExpertSlot::SharedGate => Some(rows.gate),
+        ExpertSlot::Up | ExpertSlot::SharedUp => Some(rows.up),
+        ExpertSlot::Down | ExpertSlot::SharedDown => None,
+    }
+}
+
+/// Push the expert projections of `layer` ([`moe_projection_names`], issue
+/// #3585), each as its raw parts when the bank stays packed
+/// ([`Config::packed_expert_spec`]), else as one f32 tensor in the checkpoint's
+/// `[out, in]` layout. A fused gate/up tensor is read as the slot's row band.
+fn push_experts(out: &mut Vec<WeightSpec>, cfg: &Config, m: &MoeConfig, layer: usize) {
+    for (slot, name) in moe_projection_names(cfg, layer) {
+        let spec = cfg.packed_expert_spec(layer, slot);
+        match (spec, fused_expert_rows(m, slot)) {
+            // The reader refuses a packed fused bank, so this is f32.
+            (_, Some(rows)) if !slot.is_shared() => out.push(WeightSpec::ExpertRows {
+                name,
+                start: rows.start,
+                end: rows.end,
+            }),
+            (None, Some(rows)) => out.push(WeightSpec::StoredRows {
+                name,
+                start: rows.start,
+                end: rows.end,
+            }),
+            (None, None) => out.push(WeightSpec::Whole(name)),
+            (Some(spec), rows) => {
+                for (part, name) in raw_parts(&name, packed_spec_biases(spec)) {
+                    out.push(match &rows {
+                        None => WeightSpec::QuantRaw { name, part },
+                        Some(rows) => WeightSpec::QuantRawRows {
+                            name,
+                            part,
+                            start: rows.start,
+                            end: rows.end,
+                        },
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -250,11 +406,27 @@ fn push_ssm_layer_specs(out: &mut Vec<WeightSpec>, cfg: &Config, p: &str, quant:
         push_delta_layer_specs(out, cfg, p, quant);
         return;
     }
+    // An LFM2 short-conv layer (issue #4200): `conv.in_proj`, the depthwise
+    // `conv.conv` (uploaded as stored, either orientation), its optional bias,
+    // and `conv.out_proj`. Its block norms and FFN belong to the general list.
+    if let Some(sc) = cfg.short_conv.as_ref() {
+        push_proj(out, format!("{p}conv.in_proj.weight"), quant);
+        out.push(WeightSpec::Whole(format!("{p}conv.conv.weight")));
+        if sc.bias {
+            out.push(WeightSpec::Whole(format!("{p}conv.conv.bias")));
+        }
+        push_proj(out, format!("{p}conv.out_proj.weight"), quant);
+        return;
+    }
     let ssm = cfg
         .ssm
         .as_ref()
         .expect("a recurrent layer implies an SsmConfig");
-    let m = if cfg.falcon_h1.is_some() || cfg.weight_scheme == crate::emitter::WeightScheme::Jamba {
+    let m = if cfg.falcon_h1.is_some()
+        || matches!(
+            cfg.weight_scheme,
+            crate::emitter::WeightScheme::Jamba | crate::emitter::WeightScheme::GraniteMoeHybrid
+        ) {
         format!("{p}mamba.")
     } else if cfg.plamo2.is_some() {
         // The PLaMo 2 block norms are pushed with the layer's MLP norms.
@@ -466,24 +638,51 @@ fn push_kimi_layer_specs_for(
         let mp = format!("{p}mlp.");
         out.push(WeightSpec::Whole(format!("{mp}gate.weight")));
         out.push(WeightSpec::Whole(format!("{mp}e_score_correction_bias")));
-        let expert = |out: &mut Vec<WeightSpec>, name: String| {
-            if cfg.packed_expert_bank() {
-                push_proj(out, name, true);
-            } else {
-                out.push(WeightSpec::Whole(name));
-            }
-        };
-        expert(out, format!("{mp}switch_mlp.gate_proj.weight"));
-        expert(out, format!("{mp}switch_mlp.up_proj.weight"));
-        expert(out, format!("{mp}switch_mlp.down_proj.weight"));
-        if m.shared.is_some() {
-            // The MLX-converted layout names the shared branch `shared_experts`
-            // (plural) and takes it ungated.
-            for name in ["gate_proj", "up_proj", "down_proj"] {
-                expert(out, format!("{mp}shared_experts.{name}.weight"));
-            }
+        push_experts(out, cfg, m, li);
+    }
+}
+
+/// One standard-decoder MLA attention's tensor list (issue #4197), in exactly
+/// the order `emitter::model::take_layer_weights` declares it: the q LoRA
+/// triple (`q_a_proj`, `q_a_layernorm`, `q_b_proj`) or the direct `q_proj`,
+/// the latent projection and its norm, the fused `kv_b_proj` or the split
+/// `embed_q` / `unembed_out` pair, then `o_proj`. The split pair is loaded
+/// whole in the checkpoint's per-head layout, as Kimi-Linear's is.
+fn push_mla_attention_specs(
+    out: &mut Vec<WeightSpec>,
+    m: &crate::emitter::MlaConfig,
+    a: &str,
+    quant: bool,
+) {
+    if m.q_lora_rank.is_some() {
+        push_proj(out, format!("{a}q_a_proj.weight"), quant);
+        out.push(WeightSpec::Whole(format!("{a}q_a_layernorm.weight")));
+        push_proj(out, format!("{a}q_b_proj.weight"), quant);
+    } else {
+        push_proj(out, format!("{a}q_proj.weight"), quant);
+    }
+    push_proj(out, format!("{a}kv_a_proj_with_mqa.weight"), quant);
+    out.push(WeightSpec::Whole(format!("{a}kv_a_layernorm.weight")));
+    match m.kv_layout {
+        mlxcel_model_spec::mla::KvLayout::Fused => {
+            push_proj(
+                out,
+                format!("{a}{}", mlxcel_model_spec::mla::KV_B_PROJ),
+                quant,
+            );
+        }
+        mlxcel_model_spec::mla::KvLayout::Split => {
+            out.push(WeightSpec::Whole(format!(
+                "{a}{}",
+                mlxcel_model_spec::mla::EMBED_Q
+            )));
+            out.push(WeightSpec::Whole(format!(
+                "{a}{}",
+                mlxcel_model_spec::mla::UNEMBED_OUT
+            )));
         }
     }
+    push_proj(out, format!("{a}o_proj.weight"), quant);
 }
 
 /// [`weight_specs`] with the packed-path decision passed explicitly (so it is
@@ -542,6 +741,28 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
             }
         }
     }
+    // Model-level per-layer input embedding tensors (Gemma 4 E2B / E4B,
+    // #4234), after the head and before the layers, as `take_model_weights`
+    // (`emitter/model_ple.rs`) declares them: the token table whole like
+    // `embed` or as its raw affine triple (issue #4250), the projection as a
+    // projection, its norm whole.
+    if cfg.per_layer_input.is_some() {
+        let root = s.layer_stem.strip_suffix("layers.").unwrap_or("");
+        let table = format!("{root}embed_tokens_per_layer.weight");
+        if cfg.packed_ple_table().is_some() {
+            push_proj(&mut out, table, true);
+        } else {
+            out.push(WeightSpec::Whole(table));
+        }
+        push_proj(
+            &mut out,
+            format!("{root}per_layer_model_projection.weight"),
+            quant,
+        );
+        out.push(WeightSpec::Whole(format!(
+            "{root}per_layer_projection_norm.weight"
+        )));
+    }
     for i in 0..cfg.n_layers {
         let p = format!("{}{i}.", s.layer_stem);
         // An RWKV7 block has its own tensor list (issue #3355).
@@ -562,12 +783,15 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
         let has_ffn = cfg.layer_has_ffn(i);
         let has_attn = cfg.attn_layer_index(i).is_some();
         let has_post = cfg.layer_has_post_mixer_norm(i);
+        let owns_kv = cfg.kv_source(i).is_none();
         let nemotron = cfg.weight_scheme == crate::emitter::WeightScheme::NemotronH;
         // A MoE layer (issue #500) takes no dense MLP weights (down/gate/up); its
         // expert bank is appended after the attention weights / norms instead.
         let moe_layer = cfg.is_moe_layer(i);
+        // A parallel MoE layer (Gemma 4 26B-A4B, #4233) keeps its dense MLP.
+        let dense_mlp = cfg.layer_has_dense_mlp(i);
         // down (dense StarCoder2 uses c_proj; else the scheme's down projection).
-        if has_ffn && !moe_layer {
+        if dense_mlp {
             let name = if cfg.dense_mlp && !nemotron {
                 format!("{p}mlp.c_proj.weight")
             } else {
@@ -576,7 +800,7 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
             push_proj(&mut out, phi4_base_projection(cfg, name), quant);
         }
         // gate (gated MLP only; the first half of gate_up_proj for a fused Phi3).
-        if has_ffn && gated && !moe_layer {
+        if dense_mlp && gated {
             if cfg.fused_gate_up {
                 let (name, (start, end), _) = fused_gate_up(cfg, &p);
                 out.push(WeightSpec::Rows {
@@ -605,7 +829,7 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
         }
         // up (c_fc for dense; the second half of gate_up_proj for a fused Phi3).
         // Skipped on a MoE layer (issue #500), which has no dense up projection.
-        if has_ffn && !moe_layer {
+        if dense_mlp {
             if cfg.fused_gate_up {
                 let (name, _, (start, end)) = fused_gate_up(cfg, &p);
                 out.push(WeightSpec::Rows {
@@ -631,22 +855,8 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
         // factors; ordinary families keep wk/wo/wq/wv in their historical order.
         if !has_attn {
             // FFN-only block: no attention projections.
-        } else if cfg.mla.is_some() {
-            push_proj(&mut out, format!("{p}self_attn.q_a_proj.weight"), quant);
-            out.push(WeightSpec::Whole(format!(
-                "{p}self_attn.q_a_layernorm.weight"
-            )));
-            push_proj(&mut out, format!("{p}self_attn.q_b_proj.weight"), quant);
-            push_proj(
-                &mut out,
-                format!("{p}self_attn.kv_a_proj_with_mqa.weight"),
-                quant,
-            );
-            out.push(WeightSpec::Whole(format!(
-                "{p}self_attn.kv_a_layernorm.weight"
-            )));
-            push_proj(&mut out, format!("{p}self_attn.kv_b_proj.weight"), quant);
-            push_proj(&mut out, format!("{p}self_attn.o_proj.weight"), quant);
+        } else if let Some(m) = cfg.mla {
+            push_mla_attention_specs(&mut out, &m, &format!("{p}self_attn."), quant);
         } else if cfg.fused_qkv {
             let qkv = phi4_base_projection(cfg, fused_qkv_name(cfg, &p));
             out.push(WeightSpec::Rows {
@@ -669,11 +879,15 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
                 end: nq + 2 * nkv,
             }); // wv
         } else {
-            push_proj(
-                &mut out,
-                phi4_base_projection(cfg, format!("{p}{}", s.k_proj)),
-                quant,
-            );
+            // A KV-shared layer (#4234) reads its donor's K/V: no `k_proj`,
+            // `v_proj`, `k_norm` or k/v bias, as `take_layer_weights` declares.
+            if owns_kv {
+                push_proj(
+                    &mut out,
+                    phi4_base_projection(cfg, format!("{p}{}", s.k_proj)),
+                    quant,
+                );
+            }
             push_proj(
                 &mut out,
                 phi4_base_projection(cfg, format!("{p}{}", s.o_proj)),
@@ -684,11 +898,15 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
                 phi4_base_projection(cfg, format!("{p}{}", s.q_proj)),
                 quant,
             );
-            push_proj(
-                &mut out,
-                phi4_base_projection(cfg, format!("{p}{}", s.v_proj)),
-                quant,
-            );
+            // A K=V layer (Gemma 4 full attention, #4199) has no `v_proj`:
+            // the emitter takes none (`take_layer_weights`).
+            if owns_kv && !cfg.layer_attn(i).k_eq_v {
+                push_proj(
+                    &mut out,
+                    phi4_base_projection(cfg, format!("{p}{}", s.v_proj)),
+                    quant,
+                );
+            }
         }
         // q/k/v projection biases (k, q, v order).
         if has_attn && cfg.qkv_bias {
@@ -710,16 +928,23 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
                     end: nq + 2 * nkv,
                 });
             } else {
-                out.push(WeightSpec::Whole(format!("{p}{}", s.k_bias)));
+                if owns_kv {
+                    out.push(WeightSpec::Whole(format!("{p}{}", s.k_bias)));
+                }
                 out.push(WeightSpec::Whole(format!("{p}{}", s.q_bias)));
-                out.push(WeightSpec::Whole(format!("{p}{}", s.v_bias)));
+                if owns_kv {
+                    out.push(WeightSpec::Whole(format!("{p}{}", s.v_bias)));
+                }
             }
         }
         // q/k norms (Qwen3 / Gemma3 per-head, OLMo2/3 flat), q then k. Only an
         // attention layer has them (a PLaMo 2 Mamba block has none).
-        if cfg.qk_norm.is_some() && has_attn {
+        // Llama 4's L2 norm has no weight (#4201).
+        if cfg.has_qk_norm_weights() && has_attn {
             out.push(WeightSpec::Whole(format!("{p}{}", s.q_norm)));
-            out.push(WeightSpec::Whole(format!("{p}{}", s.k_norm)));
+            if owns_kv {
+                out.push(WeightSpec::Whole(format!("{p}{}", s.k_norm)));
+            }
         }
         // Feed-forward norms: Gemma2/3 add pre AND post; OLMo2/3 add post only.
         if cfg.has_pre_ff_norm() && norm_tensors {
@@ -746,6 +971,14 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
                 format!("{p}{stem}.o_proj.bias")
             };
             out.push(WeightSpec::Whole(name));
+        }
+        // gpt-oss per-head attention sinks (issue #4198), after the o_proj bias
+        // as `take_layer_weights` declares them.
+        if has_attn && cfg.attn_sinks {
+            out.push(WeightSpec::Whole(format!(
+                "{p}{}",
+                mlxcel_model_spec::gpt_oss::SINKS
+            )));
         }
         if has_ffn && cfg.mlp_bias {
             if cfg.rglru.is_some() {
@@ -794,6 +1027,18 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
                 }));
             }
         }
+        // The Gemma 4 `[1]` layer scalar (#4199), after the biases.
+        if cfg.layer_scalar {
+            out.push(WeightSpec::Whole(format!("{p}layer_scalar")));
+        }
+        // The per-layer input embedding gate (#4234), after the layer scalar.
+        if cfg.per_layer_input.is_some() {
+            push_proj(&mut out, format!("{p}per_layer_input_gate.weight"), quant);
+            push_proj(&mut out, format!("{p}per_layer_projection.weight"), quant);
+            out.push(WeightSpec::Whole(format!(
+                "{p}post_per_layer_input_norm.weight"
+            )));
+        }
         // MoE expert bank (issue #500), last in the layer: the router, the stacked
         // mlx-lm `switch_mlp` gate/up/down, then the optional shared expert (and its
         // sigmoid gate). `weight_prefix` is `mlp` (Qwen2-MoE) or `block_sparse_moe`
@@ -801,22 +1046,28 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
         // the emitted args, so the loaded buffers line up with the graph.
         if moe_layer {
             let m = cfg.moe.as_ref().expect("a MoE layer has a MoeConfig");
-            let mp = m.weight_prefix;
-            // issue #3585: the routed and shared-expert projections are the raw
-            // affine triple when the bank stays packed, else one f32 `Whole`.
-            let packed = cfg.packed_expert_bank();
-            let expert = |out: &mut Vec<WeightSpec>, name: String| {
-                if packed {
-                    push_proj(out, name, true);
-                } else {
-                    out.push(WeightSpec::Whole(name));
-                }
-            };
+            let mp = crate::weight_names::moe_tensor_prefix(&p, m.weight_prefix);
             let names = m.names;
             let router = names
                 .router
                 .unwrap_or_else(|| crate::weight_names::moe_router_stem(cfg.weight_scheme));
-            out.push(WeightSpec::Whole(format!("{p}{mp}.{router}.weight")));
+            out.push(WeightSpec::Whole(format!("{mp}{router}.weight")));
+            // Gemma 4's router scales (#4233), as `take_moe_weights` takes them.
+            if let MoeScoring::TopKSoftmax {
+                scaled_input,
+                per_expert_scale,
+            } = m.scoring
+            {
+                if scaled_input {
+                    out.push(WeightSpec::Whole(format!(
+                        "{mp}{}",
+                        names.router_input_scale
+                    )));
+                }
+                if per_expert_scale {
+                    out.push(WeightSpec::Whole(format!("{mp}{}", names.per_expert_scale)));
+                }
+            }
             if matches!(
                 m.scoring,
                 MoeScoring::Sigmoid {
@@ -824,53 +1075,32 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
                     ..
                 } | MoeScoring::SoftmaxCorrected
             ) {
-                out.push(WeightSpec::Whole(format!(
-                    "{p}{mp}.{}",
-                    names.correction_bias
-                )));
+                out.push(WeightSpec::Whole(format!("{mp}{}", names.correction_bias)));
             }
-            match (m.expert_act, names.bank) {
-                (ExpertAct::SwiGlu, ExpertBank::Stacked(bank)) => {
-                    expert(&mut out, format!("{p}{mp}.{bank}.gate_proj.weight"));
-                    expert(&mut out, format!("{p}{mp}.{bank}.up_proj.weight"));
-                    expert(&mut out, format!("{p}{mp}.{bank}.down_proj.weight"));
-                }
-                (ExpertAct::SwiGlu, ExpertBank::FusedGateUp { gate_up, down }) => {
-                    // The reader refuses a packed fused bank, so this is f32.
-                    let rows = mlxcel_model_spec::fused_gate_up::fused_gate_up_rows(m.intermediate);
-                    let fused = format!("{p}{mp}.{gate_up}.weight");
-                    for range in [rows.gate, rows.up] {
-                        out.push(WeightSpec::ExpertRows {
-                            name: fused.clone(),
-                            start: range.start,
-                            end: range.end,
-                        });
+            push_experts(&mut out, cfg, m, i);
+            if m.shared.is_some_and(|shared| shared.gated) {
+                out.push(WeightSpec::Whole(format!("{mp}shared_expert_gate.weight")));
+            }
+            // gpt-oss router and stacked expert biases (issue #4198), last,
+            // as `take_moe_weights` declares them.
+            if m.expert_bias {
+                let router = names
+                    .router
+                    .unwrap_or_else(|| crate::weight_names::moe_router_stem(cfg.weight_scheme));
+                out.push(WeightSpec::Whole(format!("{mp}{router}.bias")));
+                // `Config::from_json_str` refuses expert biases on any other bank.
+                if let ExpertBank::Stacked(bank) = names.bank {
+                    if m.expert_act.has_gate() {
+                        out.push(WeightSpec::Whole(format!("{mp}{bank}.gate_proj.bias")));
                     }
-                    expert(&mut out, format!("{p}{mp}.{down}.weight"));
-                }
-                (ExpertAct::Relu2, ExpertBank::Stacked(bank)) => {
-                    expert(&mut out, format!("{p}{mp}.{bank}.fc1.weight"));
-                    expert(&mut out, format!("{p}{mp}.{bank}.fc2.weight"));
-                }
-                (ExpertAct::Relu2, ExpertBank::FusedGateUp { .. }) => {
-                    unreachable!("a relu2 expert bank has no gate to fuse")
+                    out.push(WeightSpec::Whole(format!("{mp}{bank}.up_proj.bias")));
+                    out.push(WeightSpec::Whole(format!("{mp}{bank}.down_proj.bias")));
                 }
             }
-            if let Some(sh) = m.shared {
-                let stem = names.shared.unwrap_or(if m.expert_act == ExpertAct::Relu2 {
-                    "shared_experts"
-                } else {
-                    "shared_expert"
-                });
-                if m.expert_act == ExpertAct::SwiGlu {
-                    expert(&mut out, format!("{p}{mp}.{stem}.gate_proj.weight"));
-                }
-                expert(&mut out, format!("{p}{mp}.{stem}.up_proj.weight"));
-                expert(&mut out, format!("{p}{mp}.{stem}.down_proj.weight"));
-                if sh.gated {
-                    out.push(WeightSpec::Whole(format!(
-                        "{p}{mp}.shared_expert_gate.weight"
-                    )));
+            // A parallel block's three extra norms (Gemma 4, #4233), last.
+            if m.parallel_dense {
+                for norm in names.parallel_norms {
+                    out.push(WeightSpec::Whole(format!("{p}{norm}.weight")));
                 }
             }
         }
@@ -1520,6 +1750,61 @@ pub(crate) fn dequantize_affine_stacked(
     group_size: usize,
     scales_bf16: bool,
 ) -> Result<Vec<f32>, String> {
+    dequantize_affine_stacked_with_metadata(
+        packed,
+        scales,
+        biases,
+        experts,
+        out,
+        in_packed,
+        bits,
+        group_size,
+        if scales_bf16 {
+            AffineMetadataDType::BFloat16
+        } else {
+            AffineMetadataDType::Float16
+        },
+    )
+}
+
+/// [`dequantize_affine_stacked`] for a bank whose scales and biases are F32,
+/// as the LFM2-MoE MLX conversions store them (issue #4200).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dequantize_affine_stacked_f32(
+    packed: &[u8],
+    scales: &[u8],
+    biases: &[u8],
+    experts: usize,
+    out: usize,
+    in_packed: usize,
+    bits: usize,
+    group_size: usize,
+) -> Result<Vec<f32>, String> {
+    dequantize_affine_stacked_with_metadata(
+        packed,
+        scales,
+        biases,
+        experts,
+        out,
+        in_packed,
+        bits,
+        group_size,
+        AffineMetadataDType::Float32,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dequantize_affine_stacked_with_metadata(
+    packed: &[u8],
+    scales: &[u8],
+    biases: &[u8],
+    experts: usize,
+    out: usize,
+    in_packed: usize,
+    bits: usize,
+    group_size: usize,
+    metadata: AffineMetadataDType,
+) -> Result<Vec<f32>, String> {
     if experts == 0 {
         return Err("stacked expert weight has 0 experts".to_string());
     }
@@ -1530,10 +1815,15 @@ pub(crate) fn dequantize_affine_stacked(
         ));
     }
     let n_groups = in_ / group_size;
-    // Per-expert strides: the U32 weight is 4 bytes/element, the f16 scales/biases
-    // 2 bytes/element. `dequantize_affine` re-validates each slab's exact sizes.
+    // Per-expert strides: the U32 weight is 4 bytes/element, the scales/biases
+    // 2 (f16 / bf16) or 4 (f32) bytes/element. The per-slab decode re-validates
+    // each slab's exact sizes.
+    let sb_bytes = match metadata {
+        AffineMetadataDType::Float32 => 4,
+        AffineMetadataDType::Float16 | AffineMetadataDType::BFloat16 => 2,
+    };
     let packed_stride = out * in_packed * 4;
-    let sb_stride = out * n_groups * 2;
+    let sb_stride = out * n_groups * sb_bytes;
     if packed.len() != experts * packed_stride {
         return Err(format!(
             "stacked packed weight is {} bytes, expected {} ([{experts}, {out}, {in_packed}] u32)",
@@ -1543,10 +1833,11 @@ pub(crate) fn dequantize_affine_stacked(
     }
     if scales.len() != experts * sb_stride || biases.len() != experts * sb_stride {
         return Err(format!(
-            "stacked scales/biases have {}/{} bytes, expected {} ([{experts}, {out}, {n_groups}] 16-bit)",
+            "stacked scales/biases have {}/{} bytes, expected {} ([{experts}, {out}, {n_groups}] {}-bit)",
             scales.len(),
             biases.len(),
-            experts * sb_stride
+            experts * sb_stride,
+            sb_bytes * 8
         ));
     }
     let mut w = Vec::with_capacity(experts * out * in_);
@@ -1554,7 +1845,8 @@ pub(crate) fn dequantize_affine_stacked(
         let p = &packed[e * packed_stride..(e + 1) * packed_stride];
         let s = &scales[e * sb_stride..(e + 1) * sb_stride];
         let bi = &biases[e * sb_stride..(e + 1) * sb_stride];
-        let slab = dequantize_affine(p, s, bi, out, in_packed, bits, group_size, scales_bf16)?;
+        let slab =
+            dequantize_affine_with_metadata(p, s, bi, out, in_packed, bits, group_size, metadata)?;
         w.extend_from_slice(&slab);
     }
     Ok(w)
@@ -1946,7 +2238,9 @@ mod tests {
             config.qk_norm,
             Some(crate::emitter::QkNorm {
                 per_head: true,
-                one_plus: false
+                one_plus: false,
+                weightless: false,
+                rope_layers_only: false,
             })
         );
         let specs = weight_specs_q(&config, false);
@@ -2289,6 +2583,10 @@ mod tests {
             ),
             ("olmo", include_str!("../assets/olmo/config.json").into()),
             ("glm4", include_str!("../assets/glm4/config.json").into()),
+            (
+                "gemma4",
+                include_str!("../assets/gemma4/config.json").into(),
+            ),
         ];
         for (family, json) in &families {
             let base = Config::from_json_str(json)
@@ -2790,6 +3088,29 @@ mod tests {
         expected.extend_from_slice(&one);
         assert_eq!(stacked, expected);
         assert_eq!(stacked.len(), 2 * 8, "two experts x eight recovered values");
+    }
+
+    /// An F32-metadata bank (the LFM2-MoE conversions, issue #4200) decodes as
+    /// its experts decoded one by one, with 4-byte scale and bias strides.
+    #[test]
+    fn dequantize_affine_stacked_f32_concatenates_expert_slabs() {
+        let packed1 = [0x21u8, 0x43, 0x65, 0x87];
+        let f32s = |v: [f32; 2]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let (scales1, biases1) = (f32s([2.0, 0.5]), f32s([10.0, -1.0]));
+        let one = dequantize_affine_f32(&packed1, &scales1, &biases1, 1, 1, 4, 4).unwrap();
+        let (scales2, biases2) = (f32s([1.0, 3.0]), f32s([0.0, 2.0]));
+        let two = dequantize_affine_f32(&packed1, &scales2, &biases2, 1, 1, 4, 4).unwrap();
+        let packed: Vec<u8> = packed1.iter().chain(&packed1).copied().collect();
+        let scales: Vec<u8> = scales1.iter().chain(&scales2).copied().collect();
+        let biases: Vec<u8> = biases1.iter().chain(&biases2).copied().collect();
+        let stacked =
+            dequantize_affine_stacked_f32(&packed, &scales, &biases, 2, 1, 1, 4, 4).unwrap();
+        assert_eq!(stacked, [one, two].concat());
+        // A 16-bit-sized metadata plane is refused for the F32 bank.
+        assert!(
+            dequantize_affine_stacked_f32(&packed, &scales[..8], &biases[..8], 2, 1, 1, 4, 4)
+                .is_err()
+        );
     }
 
     /// A stacked buffer whose size disagrees with `[experts, out, in_packed]` is

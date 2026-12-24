@@ -1,11 +1,8 @@
 # Technical Report: PR #2210 - KV attention dispatch inside the cache
 
 **Date**: 2026-10-07
-
 **Status**: Implemented and verified on GB10; pending merge.
-
 **Languages**: Rust, Markdown (ADR, docs)
-
 **Risk Level**: Medium. Every Qwen3, Llama 3, Helium and DeepSeek V2 attention step now goes through one cache entry. FP16 dense and pool-backed routes run the same ops as before, and real-checkpoint parity is unchanged. Two batched routes (FP16 boundary layers under a non-FP16 paged layout, and Turbo rows) now compute the same attention in a different op order.
 
 ## Executive Summary

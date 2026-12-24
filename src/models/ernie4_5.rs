@@ -26,6 +26,8 @@ use mlxcel_core::{MlxArray, UniquePtr};
 use serde::Deserialize;
 use std::path::Path;
 
+use super::speculative_exactness_diag as diag;
+
 // Configuration.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(remote = "Self")]
@@ -67,6 +69,9 @@ pub struct Quantization {
     pub group_size: i32,
     pub bits: i32,
 }
+
+/// The stage kind of this family's [`diag::capture`] points.
+const KIND: &str = "ernie4_5";
 
 /// ERNIE 4.5 rotates adjacent dimension pairs (MLX `traditional` RoPE). The
 /// layout is a shared family fact the OpenXLA emitter reads too (#4194).
@@ -128,6 +133,7 @@ impl Attention {
         x: &MlxArray,
         cache: &mut KVCache,
         mask: Option<&MlxArray>,
+        layer: usize,
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(x);
         let b = shape[0];
@@ -137,6 +143,9 @@ impl Attention {
         let q = self.q_proj.forward(x);
         let k = self.k_proj.forward(x);
         let v = self.v_proj.forward(x);
+        diag::capture(layer, KIND, "q_proj", &q);
+        diag::capture(layer, KIND, "k_proj", &k);
+        diag::capture(layer, KIND, "v_proj", &v);
 
         // Reshape to [batch, seq_len, n_heads, head_dim]
         let q = mlxcel_core::reshape(&q, &[b, l, self.num_heads, self.head_dim]);
@@ -168,6 +177,16 @@ impl Attention {
             offset,
         );
 
+        if diag::capturing() {
+            // [B, H, T, D] to the [B, T, H * D] rows a stage compares.
+            let rows = |t: &MlxArray, heads: i32| {
+                let t = mlxcel_core::transpose_axes(t, &[0, 2, 1, 3]);
+                mlxcel_core::reshape(&t, &[b, l, heads * self.head_dim])
+            };
+            diag::capture(layer, KIND, "rope_q", &rows(&q, self.num_heads));
+            diag::capture(layer, KIND, "rope_k", &rows(&k, self.num_kv_heads));
+        }
+
         // Update KV cache and get sliced views
         let (cache_k, cache_v) = cache.update_and_fetch(k, v);
 
@@ -189,8 +208,12 @@ impl Attention {
         let attn_out = mlxcel_core::transpose_axes(&attn_out, &[0, 2, 1, 3]);
         let attn_out = mlxcel_core::reshape(&attn_out, &[b, l, self.num_heads * self.head_dim]);
 
+        diag::capture(layer, KIND, "sdpa", &attn_out);
+
         // Output projection
-        self.o_proj.forward(&attn_out)
+        let out = self.o_proj.forward(&attn_out);
+        diag::capture(layer, KIND, "o_proj", &out);
+        out
     }
 
     pub fn from_weights(
@@ -328,16 +351,22 @@ impl TransformerBlock {
         x: &MlxArray,
         cache: &mut KVCache,
         mask: Option<&MlxArray>,
+        layer: usize,
     ) -> UniquePtr<MlxArray> {
         // Pre-norm attention
         let normed = self.input_layernorm.forward(x);
-        let attn_out = self.self_attn.forward(&normed, cache, mask);
+        diag::capture(layer, KIND, "input_norm", &normed);
+        let attn_out = self.self_attn.forward(&normed, cache, mask, layer);
         let h = mlxcel_core::add(x, &attn_out);
 
         // Pre-norm FFN
         let normed = self.post_attention_layernorm.forward(&h);
+        diag::capture(layer, KIND, "post_norm", &normed);
         let ff_out = self.mlp.forward(&normed);
-        mlxcel_core::add(&h, &ff_out)
+        diag::capture(layer, KIND, "mlp", &ff_out);
+        let out = mlxcel_core::add(&h, &ff_out);
+        diag::capture(layer, KIND, "output", &out);
+        out
     }
 
     pub fn forward_batched(
@@ -437,19 +466,22 @@ impl Ernie45Model {
 
         // Pass through transformer layers
         for (i, layer) in self.layers.iter().enumerate() {
-            h = layer.forward(&h, &mut caches[i], mask);
+            h = layer.forward(&h, &mut caches[i], mask, i);
         }
         let h = mlxcel_core::generate::select_row(h, row);
 
         // Final norm
         let h = self.norm.forward(&h);
+        diag::capture(self.layers.len(), KIND, "final_norm", &h);
 
         // LM head
-        if let Some(ref lm_head) = self.lm_head {
+        let logits = if let Some(ref lm_head) = self.lm_head {
             lm_head.forward(&h)
         } else {
             self.embed_tokens.as_linear(&h)
-        }
+        };
+        diag::capture(self.layers.len(), KIND, "lm_head", &logits);
+        logits
     }
 
     pub fn forward_batched_impl(
@@ -488,6 +520,7 @@ impl Ernie45Model {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 

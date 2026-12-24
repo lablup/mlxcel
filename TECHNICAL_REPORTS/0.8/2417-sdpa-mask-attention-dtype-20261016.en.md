@@ -1,8 +1,9 @@
-# PR #2417: Cast SDPA masks to the attention dtype, not q's
+# Technical Report: PR #2417 - Cast SDPA masks to the attention dtype, not q's
 
 **Date**: 2026-10-16
 **Status**: Implemented and verified on CUDA (GB10) with a real checkpoint before merge; two related dtype gaps are left as follow-ups (see "Not verified and follow-up")
-**Risk**: Low (a dtype cast in the C++ SDPA bridge that is the same cast as before whenever q, k and v share a dtype; two new tests)
+**Languages**: Rust, C++
+**Risk Level**: Low (a dtype cast in the C++ SDPA bridge that is the same cast as before whenever q, k and v share a dtype; two new tests)
 
 ## Summary
 

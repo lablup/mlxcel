@@ -1,14 +1,13 @@
-# PR #3955: Stop a cache clear racing process exit from aborting CUDA runs
+# Technical Report: PR #3955 - Stop a cache clear racing process exit from aborting CUDA runs
 
 **Date**: 2026-12-14
-**Reviewer**: -
 **Status**: Completed (open at the time of writing; no linked issue; validated on GB10 sm_121 only; Metal and ROCm builds and the full lib suite not run)
 **Languages**: C++ (CUDA allocator overlay), Rust (test)
 **Risk Level**: Low (the change touches only `CudaAllocator::clear_cache` and the allocator's construction; before exit the clear does the same CUDA calls as before, now serialized by one mutex; after exit begins it does nothing, which the driver makes lossless)
 
 ## Executive Summary
 
-On CUDA builds, `cargo test --features cuda -p mlxcel --lib prompt_cache -- --test-threads=1` passed all 433 tests and then aborted at exit with `cudaMemPoolTrimTo(mem_pools_[i], 0) failed: driver shutting down` (SIGABRT). A detached thread spawned by `observe_worker_exit` in `src/server/model_provider.rs` was still inside `CudaAllocator::clear_cache` when the test harness returned from `main`; the CUDA runtime unloaded under it, `CHECK_CUDA_ERROR` threw, and the exception reached the noexcept cxx function `clear_memory_cache`, so `std::terminate` ran. The race predates the auto-impl run in which it was noticed. The PR adds an exit gate to the CUDA allocator overlay: an `atexit` handler, registered right after the allocator is constructed, closes a gate whose mutex `clear_cache` holds for its whole body, so exit waits for an in-flight clear and every later clear returns without calling CUDA. A clear that still sees `cudaErrorCudartUnloading` returns instead of throwing. A new test re-runs its own binary as a child that clears the cache from four threads while calling `process::exit(0)`; it failed every run before the fix and passes 5 of 5 with it, and `--lib prompt_cache` exited cleanly in 6 of 6 orchestrator runs.
+On CUDA builds, `cargo test --features cuda -p mlxcel --lib prompt_cache -- --test-threads=1` passed all 433 tests and then aborted at exit with `cudaMemPoolTrimTo(mem_pools_[i], 0) failed: driver shutting down` (SIGABRT). A detached thread spawned by `observe_worker_exit` in `src/server/model_provider.rs` was still inside `CudaAllocator::clear_cache` when the test harness returned from `main`; the CUDA runtime unloaded under it, `CHECK_CUDA_ERROR` threw, and the exception reached the noexcept cxx function `clear_memory_cache`, so `std::terminate` ran. The race predates the auto-impl run in which it was noticed. The PR adds an exit gate to the CUDA allocator overlay: an `atexit` handler, registered right after the allocator is constructed, closes a gate whose mutex `clear_cache` holds for its whole body, so exit waits for an in-flight clear and every later clear returns without calling CUDA. A clear that still sees `cudaErrorCudartUnloading` returns instead of throwing. A new test re-runs its own binary as a child that clears the cache from four threads while calling `process::exit(0)`; it failed every run before the fix and passes 5 of 5 with it, and `--lib prompt_cache` exited 0 in 6 of 6 orchestrator runs.
 
 ---
 
@@ -50,7 +49,7 @@ The first attempt wrapped the per-pool calls in try/catch only. With that change
 
 ### 2.4 Compatibility and scope
 - CUDA overlay only. Metal is untouched. The ROCm overlay has its own `RocmAllocator::clear_cache` (`src/lib/mlxcelverse/overlays/rocm/mlx/backend/rocm/allocator.cpp`); it was not examined for the same race and is not changed.
-- No API or environment change. The test-side cause (watchers left detached by route tests) is not changed; the PR makes the allocator robust to it rather than fixing the tests, so any other detached clearer is covered too.
+- No API or environment change. The test-side cause (watchers left detached by route tests) is not changed; the PR guards the allocator against it rather than fixing the tests, so any other detached clearer is covered too.
 
 ### 2.5 Code Quality
 - The overlay header comment lists the modification, and every new block is marked `[mlxcel]`, matching the overlay convention.

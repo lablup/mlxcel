@@ -2,7 +2,6 @@
 
 **Date**: 2026-08-08
 **Author**: mlxcel maintainers
-**Reviewer**: implementation and security review cycle
 **Status**: Completed (with one out-of-scope defect found and recorded rather than fixed)
 **Languages**: Rust, Markdown
 **Risk Level**: Medium (new load path for a family that previously refused these checkpoints outright; the dense path is unchanged and pinned)
@@ -182,7 +181,7 @@ COCO `000000039769` for caption and detection, and a generated 640x200 PNG readi
 
 The issue asks for a `large-ft` smoke test. That test found something, and it is not this change.
 
-`Florence-2-large-ft-4bit` loads cleanly and its packing is internally consistent: 294 quantized tensors, every one a 4-bit / group-64 fit against its own `scales` width, with exactly the expected dense set. It then generates a run of BOS for every task. Four measurements place the cause outside this branch:
+`Florence-2-large-ft-4bit` loads without error and its packing is internally consistent: 294 quantized tensors, every one a 4-bit / group-64 fit against its own `scales` width, with exactly the expected dense set. It then generates a run of BOS for every task. Four measurements place the cause outside this branch:
 
 - `Florence-2-large-ft-bf16` on the **pre-change `main` binary** produces the same BOS run for `<CAPTION>`, while `<OD>` and `<OCR>` work.
 - Upstream mlx-vlm on `Florence-2-large-ft-4bit` produces `greedy_ids = [0, 0, 0, ...]`.

@@ -1,4 +1,4 @@
-# PR #4186 - Compare unsigned gather and scatter indices as unsigned, return Result from ffi::gather, stabilize the SDPA floor test
+# Technical Report: PR #4186 - Compare unsigned gather and scatter indices as unsigned, return Result from ffi::gather, stabilize the SDPA floor test
 
 **Date**: 2026-12-21
 **Status**: Complete (closes #4184)

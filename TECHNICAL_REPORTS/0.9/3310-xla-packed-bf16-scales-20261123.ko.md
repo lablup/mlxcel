@@ -1,7 +1,9 @@
-# PR #3310: OpenXLA packed 양자화 경로에서 bf16 scales와 biases 받기
+# 기술 보고서: PR #3310 - OpenXLA packed 양자화 경로에서 bf16 scales와 biases 받기
 
-**날짜**: 2026-11-23
+**작성일**: 2026-11-23
 **상태**: PR 열림(#603을 닫음). ROCm gfx1151에서 IREE `hip`으로 검증했다. GB10에서 CUDA로 돌리는 확인(`MLXCEL_XLA_DEVICE=cuda`, qwen3-0.6b-4bit의 packed와 dequant-at-load 비교)은 아직 남아 있다.
+**언어**: Rust, C++, MLIR
+**위험도**: 낮음
 
 ## 요약
 

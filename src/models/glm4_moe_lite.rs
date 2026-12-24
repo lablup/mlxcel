@@ -32,6 +32,7 @@ use mlxcel_core::layers::{
 use mlxcel_core::utils::slice_axis;
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
+use mlxcel_model_spec::mla::LATENT_NORM_EPS;
 use serde::Deserialize;
 use std::path::Path;
 
@@ -553,7 +554,7 @@ impl MlaAttention {
             )?;
             let q_a_ln_weight =
                 get_weight_copy(weights, &format!("{}.q_a_layernorm.weight", prefix))?;
-            let q_a_ln = RMSNorm::new(q_a_ln_weight, args.rms_norm_eps);
+            let q_a_ln = RMSNorm::new(q_a_ln_weight, LATENT_NORM_EPS);
             let q_b = UnifiedLinear::from_weights(
                 weights,
                 &format!("{}.q_b_proj", prefix),
@@ -580,7 +581,7 @@ impl MlaAttention {
         )?;
         let kv_a_ln_weight =
             get_weight_copy(weights, &format!("{}.kv_a_layernorm.weight", prefix))?;
-        let kv_a_layernorm = RMSNorm::new(kv_a_ln_weight, args.rms_norm_eps);
+        let kv_a_layernorm = RMSNorm::new(kv_a_ln_weight, LATENT_NORM_EPS);
 
         // MLA per-head projections (embed_q and unembed_out)
         let (embed_q, unembed_out) = MultiLinear::load_mla_pair(
@@ -1249,6 +1250,7 @@ impl Glm4MoeLiteModel {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 

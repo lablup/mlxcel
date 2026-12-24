@@ -1,4 +1,4 @@
-# PR #2669: Cover the donated LayerNorm cotangent, the gemv fallback and empty norms on ROCm
+# Technical Report: PR #2669 - Cover the donated LayerNorm cotangent, the gemv fallback and empty norms on ROCm
 
 **Date**: 2026-10-27
 **Status**: Complete on Linux gfx1151 (ROCm 7.15)

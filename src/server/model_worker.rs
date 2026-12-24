@@ -1373,11 +1373,12 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 // #126 B3b2a: a non-hybrid `--node-role` runs the live disaggregated
                 // serving role rather than the standard single-node loop. The role loop
                 // binds this node's `--serving-bind` transport and drives prefill (or
-                // decode) over the B1 handoff hooks, returning only when the transport
-                // closes. A misconfigured role (no `--serving-bind`, or a prefill node
-                // without `--decode-peers`) logs an error and falls back to serving
-                // locally rather than hanging a half-configured node. `Hybrid` (the
-                // default) and `Router` run the standard loop, byte-identical to before
+                // decode) over the B1 handoff hooks, returning when the transport closes
+                // or the process shuts down (#4263). A misconfigured role (no
+                // `--serving-bind`, or a prefill node without `--decode-peers`) logs an
+                // error and falls back to serving locally rather than hanging a
+                // half-configured node. `Hybrid` (the default) and `Router` run the
+                // standard loop, byte-identical to before
                 // (the dedicated router front lands in a later step).
                 use crate::distributed::disaggregated::ServingMode;
                 match sched_config.serving_mode {
@@ -1389,10 +1390,8 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                                 adapters: &sched_config.lora_adapters,
                             },
                             &mut scheduler,
-                            sched_config.serving_mode,
-                            sched_config.serving_bind,
-                            &sched_config.decode_peers,
-                            sched_config.cluster_auth.clone(),
+                            &sched_config,
+                            &batch_metrics,
                         ) {
                             scheduler.serve();
                         }
@@ -1406,7 +1405,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 }
 
                 // The loop ends here unless the idle window expired. A serving
-                // role, whose own loop returns on transport close, never sleeps.
+                // role, whose own loop returns only to exit, never sleeps.
                 if !scheduler.idle_sleep_due() {
                     break;
                 }
@@ -1588,9 +1587,12 @@ fn log_kv_capacity(
 /// Binds this node's `serving_bind` role transport and runs the prefill or
 /// decode role loop ([`serve_prefill_role_networked_blocking`] /
 /// [`serve_decode_role_networked_blocking`]), which returns when the transport
-/// closes. Returns `false` without starting a loop when the role is
-/// misconfigured (no `serving_bind`, a prefill node with no `decode_peers`, or
-/// no `cluster_auth`), so the caller falls back to the standard single-node
+/// closes or the process is asked to stop: by the first SIGTERM or SIGINT, or
+/// by a `Shutdown` on the request channel (#4263). A [`RequestPump`] reads that
+/// channel while the loop runs.
+///
+/// Returns `false` without starting a loop when the role is misconfigured (see
+/// [`role_loop`]), so the caller falls back to the standard single-node
 /// scheduler loop rather than hanging a half-configured node or binding an
 /// unauthenticated role transport. A role-loop error is logged before the
 /// worker exits.
@@ -1601,53 +1603,52 @@ fn log_kv_capacity(
 ///
 /// [`serve_prefill_role_networked_blocking`]: crate::distributed::disaggregated::coordinator::serve_prefill_role_networked_blocking
 /// [`serve_decode_role_networked_blocking`]: crate::distributed::disaggregated::coordinator::serve_decode_role_networked_blocking
+/// [`RequestPump`]: crate::server::serving_role::RequestPump
+/// [`role_loop`]: crate::server::serving_role::role_loop
 fn run_disaggregated_serving_role(
     checkpoint: crate::distributed::disaggregated::Checkpoint<'_>,
     scheduler: &mut crate::server::batch::BatchScheduler,
-    serving_mode: crate::distributed::disaggregated::ServingMode,
-    serving_bind: Option<std::net::SocketAddr>,
-    decode_peers: &[std::net::SocketAddr],
-    cluster_auth: Option<Arc<crate::distributed::ClusterAuth>>,
+    config: &WorkerSchedulerConfig,
+    metrics: &Arc<BatchMetrics>,
 ) -> bool {
-    use crate::distributed::disaggregated::ServingMode;
     use crate::distributed::disaggregated::coordinator::{
-        disaggregated_role_transport_config, serve_decode_role_networked_blocking,
+        RoleShutdown, disaggregated_role_transport_config, serve_decode_role_networked_blocking,
         serve_prefill_role_networked_blocking,
     };
+    use crate::server::serving_role::{RequestPump, ServingRole, role_loop};
 
-    let Some(bind_addr) = serving_bind else {
-        tracing::error!(
-            serving_mode = %serving_mode,
-            "Disaggregated serving role requires --serving-bind; \
-             falling back to the single-node scheduler loop"
-        );
-        return false;
+    let role_loop = match role_loop(
+        config.serving_mode,
+        config.serving_bind,
+        &config.decode_peers,
+        config.cluster_auth.as_ref(),
+    ) {
+        Ok(Some(role_loop)) => role_loop,
+        Ok(None) => return false,
+        Err(reason) => {
+            tracing::error!(
+                serving_mode = %config.serving_mode,
+                "{reason}; falling back to the single-node scheduler loop"
+            );
+            return false;
+        }
     };
-    let Some(cluster_auth) = cluster_auth else {
-        // Startup fails closed before the worker exists, so this is a
-        // programming error rather than an operator one; still never bind an
-        // unauthenticated role transport.
-        tracing::error!(
-            serving_mode = %serving_mode,
-            "Disaggregated serving role has no cluster secret ({}); \
-             falling back to the single-node scheduler loop",
-            crate::distributed::CLUSTER_SECRET_SOURCES_HELP
-        );
-        return false;
+    let bind = disaggregated_role_transport_config(role_loop.bind, role_loop.cluster_auth);
+    let shutdown = RoleShutdown {
+        stop: crate::server::shutdown::child_token(),
+        drain: role_loop.role.drain(crate::server::shutdown::drain()),
     };
-    let bind = disaggregated_role_transport_config(bind_addr, cluster_auth);
+    let _pump = RequestPump::start(
+        role_loop.role,
+        scheduler.take_request_rx(),
+        shutdown.stop.clone(),
+        Arc::clone(metrics),
+    );
 
-    let result = match serving_mode {
-        ServingMode::PrefillOnly => {
-            let Some(decode_peer) = decode_peers.first() else {
-                tracing::error!(
-                    "--node-role prefill requires --decode-peers (the decode node to \
-                     hand KV off to); falling back to the single-node scheduler loop"
-                );
-                return false;
-            };
+    let result = match role_loop.role {
+        ServingRole::Prefill => {
             tracing::info!(
-                bind = %bind_addr, decode_peer = %decode_peer,
+                bind = %role_loop.bind, decode_peer = %config.decode_peers[0],
                 "Starting the disaggregated prefill serving role"
             );
             // Pass the configured decode peers: the first entry is the static
@@ -1656,25 +1657,28 @@ fn run_disaggregated_serving_role(
             // MLXCEL_DECODE_ALLOWLIST env input in the coordinator (issue #389).
             serve_prefill_role_networked_blocking(
                 bind,
-                decode_peers.to_vec(),
+                config.decode_peers.clone(),
                 scheduler,
                 checkpoint,
+                &shutdown,
                 None,
             )
         }
-        ServingMode::DecodeOnly => {
-            tracing::info!(bind = %bind_addr, "Starting the disaggregated decode serving role");
-            serve_decode_role_networked_blocking(bind, scheduler, checkpoint, None)
+        ServingRole::Decode => {
+            tracing::info!(
+                bind = %role_loop.bind,
+                "Starting the disaggregated decode serving role"
+            );
+            serve_decode_role_networked_blocking(bind, scheduler, checkpoint, &shutdown, None)
         }
-        // The caller only invokes this for a non-hybrid serving role.
-        ServingMode::Hybrid | ServingMode::Router => return false,
     };
 
-    if let Err(e) = result {
-        tracing::error!(
-            serving_mode = %serving_mode,
+    match result {
+        Ok(()) => tracing::info!("Disaggregated {} role stopped", role_loop.role.name()),
+        Err(e) => tracing::error!(
+            serving_mode = %config.serving_mode,
             "Disaggregated serving role loop exited with an error: {e:#}"
-        );
+        ),
     }
     true
 }
@@ -4096,15 +4100,15 @@ fn prepare_request_video_embeddings(
         .map(Some);
     }
 
-    // Muse Glimmer 1.5 (issue #4131): timestamped frame pairs through the
+    // Muse Glimmer (issue #4131): timestamped frame pairs through the
     // two-plane patch kernel, mixed with images in prompt order.
     if let LoadedModel::MuseGlimmerVLM(glimmer) = model {
         if video_knobs != video::VideoFrameKnobs::default()
             || videos.iter().any(|resolved| resolved.fps.is_some())
         {
             tracing::warn!(
-                "Muse Glimmer samples video with its processor's fixed rule (2 fps, up to 600 \
-                 frames); per-video fps and the frame-count options are ignored"
+                "Muse Glimmer samples video with the fps and frame limit of the checkpoint's \
+                 video processor; per-video fps and the frame-count options are ignored"
             );
         }
         return crate::server::muse_glimmer_video::prepare_muse_glimmer_video_embeddings(
@@ -5129,6 +5133,10 @@ pub(crate) fn build_generation_result_with_cache(
         // work, not an exact one, and it does not reach the histogram.
         decode_window_tokens: Some(completion_tokens.saturating_sub(1)),
         finish_reason: finish_reason.to_string(),
+        // The scheduler and the XLA worker build a result only for a request
+        // that ended on its own, except where the scheduler's template says
+        // otherwise. The diffusion worker overrides this for a cut-off run.
+        ran_to_end: true,
         // The EOS-or-length split this function has always made. A string
         // stop-sequence match cannot be seen from the token counts, so the
         // scheduler overrides this through `finish_stopped_by_word`

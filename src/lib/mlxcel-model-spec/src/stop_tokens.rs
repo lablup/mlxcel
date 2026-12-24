@@ -110,6 +110,14 @@ const ERNIE4_5: &[StopToken] = &[
     StopToken::token("</s>", 2),
     StopToken::lookup_only("<|end_of_sentence|>"),
 ];
+/// InternLM2 and InternLM3 checkpoints declare `</s>` in the converted
+/// repositories, while their chat templates end a turn with `<|im_end|>`, whose
+/// id differs between the two vocabularies (92542 and 128131), so it is
+/// resolved through the tokenizer only (#4293).
+const INTERNLM: &[StopToken] = &[
+    StopToken::token("</s>", 2),
+    StopToken::lookup_only("<|im_end|>"),
+];
 const EXAONE4: &[StopToken] = &[StopToken::token("[|endofturn|]", 361)];
 const HUNYUAN_V1_DENSE: &[StopToken] = &[StopToken::token(
     "<\u{ff5c}hy_place\u{2581}holder\u{2581}no\u{2581}2\u{ff5c}>",
@@ -132,8 +140,9 @@ const CHATML_LOOKUP_ONLY: &[StopToken] = &[StopToken::lookup_only("<|im_end|>")]
 /// MLX `eos_token_ids` override reports them. Empty for a family whose stop
 /// ids come from its config alone.
 ///
-/// Covers the families the OpenXLA emitter accepts; the MLX overrides of the
-/// other families still keep their ids locally.
+/// Covers the families the OpenXLA emitter accepts, plus InternLM2, which runs
+/// on MLX only; the MLX overrides of the other families still keep their ids
+/// locally.
 #[must_use]
 pub fn family_stop_tokens(model_type: &str) -> &'static [StopToken] {
     match model_type {
@@ -143,7 +152,8 @@ pub fn family_stop_tokens(model_type: &str) -> &'static [StopToken] {
         "qwen3" | "molmo" => QWEN_ENDOFTEXT_FIRST,
         "qwen3_moe" | "qwen3_next" => QWEN_IM_END,
         "qwen2_moe" => QWEN_ENDOFTEXT,
-        "minicpm" | "minicpm3" | "internlm3" | "mixtral" | "mistral" => SENTENCEPIECE_EOS,
+        "minicpm" | "minicpm3" | "mixtral" | "mistral" => SENTENCEPIECE_EOS,
+        "internlm2" | "internlm3" => INTERNLM,
         "seed_oss" => SEED_OSS,
         "smollm3" | "mimo" => LEGACY_ID_2,
         "exaone" => EXAONE,

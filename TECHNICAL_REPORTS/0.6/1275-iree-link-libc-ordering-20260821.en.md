@@ -1,5 +1,10 @@
 # Technical Report: PR #1275 - Link libc after the IREE archives
 
+**Date**: 2026-08-21
+**Status**: Completed
+**Languages**: Rust
+**Risk Level**: Low
+
 ## Executive Summary
 
 No integration test could be linked with `--features cuda,xla-iree`, the natural production feature set for the OpenXLA backend on a CUDA host. The link failed on an undefined `__stack_chk_guard` reference from IREE's runtime archive, naming the dynamic linker as a "DSO missing from command line". The fix is one entry: repeat `-lc` after the IREE archives in the `IREE_CUDA_HOME` recipe in `build.rs`.

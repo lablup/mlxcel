@@ -1,7 +1,6 @@
-# PR #2551: Add SAM 3 promptable segmentation and tracking
+# Technical Report: PR #2551 - Add SAM 3 promptable segmentation and tracking
 
 **Date**: 2026-10-23
-**Reviewer**: -
 **Status**: Partial (runtime parity and integrated CLI complete; final synchronization and CI pending)
 **Languages**: Rust, C++, Python, Markdown
 **Risk Level**: High

@@ -86,6 +86,15 @@ pub(super) fn run_chat_request(
     (seen, result.cached_tokens)
 }
 
+/// Nobody cancels these requests, so each one ran to its own end, a request
+/// that stops inside prefill included (#4307).
+fn ended(
+    result: crate::server::model_provider::GenerationResult,
+) -> crate::server::model_provider::GenerationResult {
+    assert!(result.ran_to_end);
+    result
+}
+
 /// Drive the scheduler until `rx` reports the request done. Unlike the
 /// shared `run_to_completion` this keeps stepping through multi-token decode
 /// and runs the completion pass that donates a decode-finished sequence.
@@ -95,7 +104,7 @@ fn drive(
 ) -> crate::server::model_provider::GenerationResult {
     for _ in 0..64 {
         match rx.try_recv() {
-            Ok(GenerateEvent::Done(result)) => return result,
+            Ok(GenerateEvent::Done(result)) => return ended(result),
             Ok(GenerateEvent::Error(err)) => panic!("unexpected generation error: {err}"),
             Ok(_) | Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => panic!("response channel closed"),
@@ -112,7 +121,7 @@ fn drive(
     }
     loop {
         match rx.recv_timeout(std::time::Duration::from_secs(5)) {
-            Ok(GenerateEvent::Done(result)) => return result,
+            Ok(GenerateEvent::Done(result)) => return ended(result),
             Ok(GenerateEvent::Error(err)) => panic!("unexpected generation error: {err}"),
             Ok(_) => {}
             Err(err) => panic!("generation did not finish: {err}"),

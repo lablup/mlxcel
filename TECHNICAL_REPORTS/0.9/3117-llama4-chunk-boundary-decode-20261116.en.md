@@ -2,6 +2,7 @@
 
 **Date**: 2026-11-16
 **Status**: Completed (a separate Llama 4 RoPE mismatch with mlx-lm was found and is tracked separately)
+**Languages**: Rust
 **Risk Level**: High (changes decode output past 8192 tokens, toward the reference)
 
 ## Executive Summary

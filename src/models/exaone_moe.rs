@@ -122,9 +122,8 @@ fn default_rope_theta() -> f32 {
 
 impl ModelArgs {
     pub fn get_rope_theta(&self) -> f32 {
-        // The `Deserialize` impl lifts `rope_parameters.rope_theta` into the
-        // flat field when the flat key is absent, so a flat key wins, matching
-        // every other family (#2443).
+        // The `Deserialize` impl lifts `rope_parameters.rope_theta` into this
+        // field, over a flat key (#4245).
         self.rope_theta
     }
 
@@ -946,6 +945,7 @@ impl ExaoneMoeModel {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
