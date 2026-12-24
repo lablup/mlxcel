@@ -60,19 +60,80 @@ llamacpp:n_decode_total not-a-number
 
 class StreamResultTest(unittest.TestCase):
     @staticmethod
-    def response(*events):
-        frames = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
-        response = io.BytesIO((frames + "data: [DONE]\n\n").encode())
+    def response(*events, raw=None):
+        if raw is None:
+            frames = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+            raw = (frames + "data: [DONE]\n\n").encode()
+        response = io.BytesIO(raw)
         response.status = 200
         return response
 
-    def request(self, *events):
-        response = self.response(*events)
+    def request(self, *events, raw=None):
+        response = self.response(*events, raw=raw)
         with patch.object(bsc.http.client, "HTTPConnection") as connection:
             connection.return_value.getresponse.return_value = response
             result = bsc.stream_request("localhost", 8080, "model", "hi", 8, 5)
             connection.return_value.close.assert_called_once()
             return result
+
+    def test_incomplete_stream_discards_tokens_and_timings(self):
+        partial = b'data: {"choices":[{"delta":{"content":"part"}}]}\n\n'
+        stop = b'data: {"choices":[{"finish_reason":"stop"}]}\n\n'
+        usage = b'data: {"choices":[],"usage":{"completion_tokens":8}}\n\n'
+        for body in (
+            b"",
+            partial,
+            partial + b'data: {"error":{"message":"lost connection"}}',
+            partial + stop + usage,
+            partial + stop + b"data: [DO",
+            partial + b"data: [DONE]\n\n",
+        ):
+            with self.subTest(body=body):
+                result = self.request(raw=body)
+                self.assertFalse(result.ok)
+                self.assertTrue(result.error)
+                self.assertEqual(result.completion_tokens, 0)
+                self.assertIsNone(result.ttft_s)
+                self.assertIsNone(result.decode_tok_s)
+
+    def test_malformed_frame_fails_only_its_request(self):
+        valid = {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}
+        for invalid in (
+            None,
+            [],
+            {"choices": {}},
+            {"choices": [None]},
+            {"choices": [{"delta": "bad"}]},
+            {"choices": [{"delta": {"content": 1}}]},
+            {"choices": [{"delta": {"reasoning_content": []}}]},
+            {"choices": [{"finish_reason": "  "}]},
+            {"choices": [{"finish_reason": 1}]},
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(self.request(invalid, valid).ok)
+        broken = b'data: {"choices":\n\n' + self.response(valid).getvalue()
+        self.assertFalse(self.request(raw=broken).ok)
+        self.assertTrue(self.request(valid).ok)
+
+    def test_crlf_keepalives_and_split_data_fields(self):
+        result = self.request(
+            raw=b": ping\r\n\r\n"
+            b'data: {"choices":\r\ndata: [{"delta":{"content":"ok"}}]}\r\n\r\n'
+            b'data: {"choices":[{"finish_reason":"stop"}]}\r\n\r\n'
+            b"data: [DONE]\r\n\r\n"
+        )
+        self.assertTrue(result.ok)
+        self.assertEqual(result.completion_tokens, 1)
+
+    def test_error_after_finish_discards_usage(self):
+        result = self.request(
+            {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]},
+            {"usage": {"completion_tokens": 42}},
+            {"error": {"message": "lost the final chunk"}},
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("lost the final chunk", result.error)
+        self.assertEqual(result.completion_tokens, 0)
 
     def test_server_failure_after_partial_output(self):
         # The chat router sends the error object before the finish chunk.
@@ -109,6 +170,26 @@ class StreamResultTest(unittest.TestCase):
         self.assertEqual(result.completion_tokens, 8)
         self.assertIsNotNone(result.ttft_s)
 
+    def test_bad_usage_falls_back_to_content(self):
+        for bad_count in ("bad", None, {}, float("inf"), -2, False, 2.5, 10**400):
+            with self.subTest(count=bad_count):
+                result = self.request(
+                    {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]},
+                    {"choices": [], "usage": {"completion_tokens": bad_count}},
+                )
+                self.assertTrue(result.ok)
+                self.assertEqual(result.completion_tokens, 1)
+
+    def test_usage_accepts_zero_and_numeric_strings(self):
+        for count in (0, "7"):
+            with self.subTest(count=count):
+                result = self.request(
+                    {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]},
+                    {"usage": {"completion_tokens": count}},
+                )
+                self.assertTrue(result.ok)
+                self.assertEqual(result.completion_tokens, int(count))
+
     def test_stop_without_usage_counts_deltas(self):
         result = self.request(
             {"choices": [{"delta": {"content": "done"}}]},
@@ -121,9 +202,13 @@ class StreamResultTest(unittest.TestCase):
         partial = {"choices": [{"delta": {"content": "partial"}}]}
         error = {"error": {"message": "decode failed"}}
         complete = {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}
-        argv = ["bench", "--model", "test", "--concurrency", "2"]
+        argv = ["bench", "--model", "test", "--concurrency", "4"]
         for successes in (0, 1):
-            responses = [self.response(partial, error)]
+            responses = [
+                self.response(partial, error),
+                self.response(partial, None),
+                self.response(raw=f"data: {json.dumps(partial)}\n\n".encode()),
+            ]
             responses.append(self.response(complete) if successes else self.response(partial, error))
             with (
                 self.subTest(successes=successes),
@@ -136,7 +221,7 @@ class StreamResultTest(unittest.TestCase):
                 self.assertEqual(bsc.main(), 0 if successes else 1)
                 (summary,) = table.call_args.args[0]
                 self.assertEqual(summary.ok_count, successes)
-                self.assertEqual(summary.fail_count, 2 - successes)
+                self.assertEqual(summary.fail_count, 4 - successes)
                 self.assertEqual(summary.total_completion_tokens, successes)
                 self.assertEqual(len(summary.ttft_ms), successes)
 
