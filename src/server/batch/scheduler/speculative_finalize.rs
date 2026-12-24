@@ -447,6 +447,22 @@ impl BatchScheduler {
                 return self.start_mtp_slice_b1(seq);
             }
 
+            // A burst runs to completion inside this call, so it needs room
+            // for the whole generation (issue #4314). A DFlash burst keeps its
+            // own caches and takes nothing from the pool.
+            if let crate::server::SpeculativeDispatch::Mtp { block_size, .. } =
+                &self.speculative_dispatch
+                && let round = *block_size as usize + 1
+                && !self.speculative_start_fits(&seq, round, true)
+            {
+                tracing::debug!(
+                    "speculative burst declined for seq {}: no room in the KV cache budget for \
+                     its whole generation; falling back to classic decode",
+                    seq.seq_id,
+                );
+                return Some(seq);
+            }
+
             // Classic prefill splits a chat prompt at its history boundary;
             // the row-wise Gemma 4 prefill mirrors that partition (#2160).
             let prefill_boundary = self.snapshot_splits(&seq);
@@ -719,23 +735,15 @@ impl BatchScheduler {
     /// Route a slot-grant waiter that declined at promotion time back to
     /// the classic prefill path (issue #746): the same destination an
     /// admission-time burst decline takes. Used for the promotion-time
-    /// B=1 verdict re-check and for `start_mtp_slice_b1`'s own declines.
-    /// Aborts the sequence when the prefill queue is full (the sequence
-    /// was originally dequeued from this same queue, so a full queue here
-    /// is extremely unlikely).
+    /// B=1 verdict re-check and for `start_mtp_slice_b1`'s own declines. The
+    /// sequence was dequeued from this same queue, so one that filled up
+    /// since takes it back.
     pub(super) fn route_declined_slice_waiter_to_classic(&mut self, seq: SequenceInfo) {
         let seq_id = seq.seq_id;
         tracing::debug!(
             "slice grant declined at promotion; seq {seq_id} re-queued for classic prefill"
         );
-        if let Err(boxed) = self.prefill_queue.enqueue(seq) {
-            tracing::warn!("slice grant declined and prefill queue full; aborting seq {seq_id}");
-            self.prompt_cache_seq_ctx.remove(&seq_id);
-            self.abort_sequence(
-                *boxed,
-                "speculative slice grant declined and prefill queue full",
-            );
-        }
+        self.prefill_queue.enqueue_readmitted(seq);
     }
 
     /// Pop the next grantee per [`crate::server::batch::speculative_slice::next_grant_index`]:
@@ -769,13 +777,14 @@ impl BatchScheduler {
     /// [`Self::fail_speculative_slice_start`], used by the defensive arm
     /// of [`Self::execute_speculative_slice_round`] and by
     /// drafter-acquisition failures at parked-job promotion (issue #746).
-    /// Any drafter still held by the job is dropped with it, so the next
-    /// speculative request lazily reloads.
+    /// A drafter the job still holds goes back to the worker slot, so the next
+    /// speculative request does not reload it.
     pub(super) fn fail_inflight_slice_job(
         &mut self,
-        job: crate::server::batch::speculative_slice::MtpSliceJob,
+        mut job: crate::server::batch::speculative_slice::MtpSliceJob,
         msg: &str,
     ) {
+        self.return_slice_drafter(&mut job);
         let seq_id = job.seq.seq_id;
         let _ = job
             .seq

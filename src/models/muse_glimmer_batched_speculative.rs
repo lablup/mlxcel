@@ -181,6 +181,7 @@ impl MuseGlimmerTextModel {
     /// never answers for another row count or for B = 1.
     pub(super) fn batched_probe_key(&self, batch: usize, block_size: usize) -> ProbeKey {
         ProbeKey {
+            family: crate::models::speculative_exactness::ProbeFamily::MuseGlimmer,
             block_size: block_size as u32,
             hidden_size: self.hidden_size as u32,
             num_hidden_layers: (self.layers.len() as u32) | ((batch as u32) << 16),

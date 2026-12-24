@@ -198,7 +198,7 @@ fn a_reservation_given_up_to_decode_leaves_the_request_on_its_local_boundary() {
     let reserved = b.external_prefix_reserved_blocks();
     assert!(reserved > 0);
     assert_eq!(
-        PagedBlockReclaimer::reserved_blocks(&b),
+        PagedBlockReclaimer::reserved_blocks(&b).blocks,
         reserved,
         "the reservation is visible to every block-budget decision"
     );

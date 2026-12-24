@@ -18,6 +18,11 @@
 //! idle connections. When a connection fails, the pool transparently retries
 //! with exponential backoff.
 //!
+//! A node answers every peer at the address that the peer claims, so one host
+//! could make it open connections to any number of ports (#4386). An idle
+//! connection therefore ends after [`PoolConfig::idle_timeout`], and the idle ones
+//! are limited per source and in total.
+//!
 //! Pooled connections are [`ProtectedStream`]s, not bare sockets: with
 //! cluster authentication each one carries the frame keys and sequence
 //! numbers the connect-time handshake derived for it (#2656), so a frame sent
@@ -36,19 +41,22 @@
 //! connect; every other handshake failure is terminal.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::ops::{Deref, DerefMut};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 use super::cluster_auth::ClusterAuth;
 use super::cluster_handshake::{ServerAtCapacity, client_handshake};
 use super::frame_protection::FrameSuite;
 use super::handshake_warn::{HandshakeWarnClass, handshake_warn_allowed, handshake_warn_class};
+use super::pending_handshakes::{source_key, source_share};
 use super::tcp_frame::{IdleProbe, ProtectedStream};
 
 /// Configuration for the connection pool.
@@ -66,6 +74,12 @@ pub struct PoolConfig {
     pub max_reconnect_attempts: u32,
     /// Enable TCP_NODELAY (disable Nagle's algorithm) for lower latency.
     pub tcp_nodelay: bool,
+    /// How long an idle connection is kept (#4386).
+    pub idle_timeout: Duration,
+    /// Maximum idle connections in total. Those to one source, an IPv4 address or
+    /// an IPv6 /64, get at most three quarters of it. Beyond that, the one that
+    /// was idle longest is closed.
+    pub max_idle_connections: usize,
 }
 
 impl Default for PoolConfig {
@@ -77,6 +91,8 @@ impl Default for PoolConfig {
             reconnect_max_delay: Duration::from_secs(10),
             max_reconnect_attempts: 5,
             tcp_nodelay: true,
+            idle_timeout: Duration::from_secs(300),
+            max_idle_connections: 256,
         }
     }
 }
@@ -99,8 +115,9 @@ impl PoolConfig {
 
 /// A pool of TCP connections to a single peer.
 struct PeerPool {
-    /// Idle connections ready for reuse, each with its codec state.
-    idle: Vec<ProtectedStream>,
+    /// Idle connections ready for reuse, each with its codec state and since
+    /// when it is idle. The last one is the newest.
+    idle: Vec<(ProtectedStream, Instant)>,
     /// Number of connections currently checked out, shared with the
     /// [`PooledStream`] guards so a dropped guard decrements it.
     active: Arc<AtomicUsize>,
@@ -111,6 +128,64 @@ impl PeerPool {
         Self {
             idle: Vec::new(),
             active: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Pools {
+    peers: HashMap<String, PeerPool>,
+    /// Whether [`expire_idle`] runs.
+    expiring: bool,
+}
+
+/// The host of `peer`, whose port is its own claim: see [`source_key`].
+fn host(peer: &str) -> String {
+    match peer.parse::<SocketAddr>() {
+        Ok(address) => source_key(address.ip()).to_string(),
+        Err(_) => peer.rsplit_once(':').map_or(peer, |(host, _)| host).into(),
+    }
+}
+
+impl Pools {
+    /// Close what is idle for `timeout`, and forget the peers without any
+    /// connection.
+    fn expire(&mut self, timeout: Duration) {
+        self.peers.retain(|_, pool| {
+            pool.idle.retain(|(_, since)| since.elapsed() < timeout);
+            !pool.idle.is_empty() || pool.active.load(Ordering::SeqCst) > 0
+        });
+    }
+
+    /// Close the connection that is idle longest, of those to `host` or of all,
+    /// while there are more than `max`.
+    fn limit_idle(&mut self, host_only: Option<&str>, max: usize) {
+        let mut pools: Vec<_> = self.peers.iter_mut().collect();
+        pools.retain(|(peer, _)| host_only.is_none_or(|only| host(peer) == only));
+        let idle: usize = pools.iter().map(|(_, pool)| pool.idle.len()).sum();
+        for _ in max..idle {
+            let since = |pool: &PeerPool| pool.idle.first().map(|(_, since)| *since);
+            let pools = pools.iter_mut().filter(|(_, pool)| !pool.idle.is_empty());
+            if let Some((_, pool)) = pools.min_by_key(|(_, pool)| since(pool)) {
+                pool.idle.remove(0);
+            }
+        }
+    }
+}
+
+/// Close idle connections in time even if the pool is not used any more. Ends once
+/// none is left, or with the pool.
+async fn expire_idle(pools: Weak<Mutex<Pools>>, timeout: Duration) {
+    loop {
+        tokio::time::sleep(timeout).await;
+        let Some(pools) = pools.upgrade() else {
+            return;
+        };
+        let mut pools = pools.lock().await;
+        pools.expire(timeout);
+        if pools.peers.values().all(|pool| pool.idle.is_empty()) {
+            pools.expiring = false;
+            return;
         }
     }
 }
@@ -190,7 +265,7 @@ struct PoolAuth {
 /// frame on them is protected with the keys that handshake derived.
 pub struct ConnectionPool {
     config: PoolConfig,
-    pools: Arc<Mutex<HashMap<String, PeerPool>>>,
+    pools: Arc<Mutex<Pools>>,
     auth: Option<PoolAuth>,
 }
 
@@ -200,7 +275,7 @@ impl ConnectionPool {
     pub fn new(config: PoolConfig) -> Self {
         Self {
             config,
-            pools: Arc::new(Mutex::new(HashMap::new())),
+            pools: Arc::default(),
             auth: None,
         }
     }
@@ -217,7 +292,7 @@ impl ConnectionPool {
         let local_identity = local_identity.into();
         Self {
             config,
-            pools: Arc::new(Mutex::new(HashMap::new())),
+            pools: Arc::default(),
             auth: auth.map(|auth| PoolAuth {
                 auth,
                 local_identity,
@@ -236,8 +311,9 @@ impl ConnectionPool {
         // Try to reuse an idle connection.
         {
             let mut pools = self.pools.lock().await;
-            if let Some(pool) = pools.get_mut(peer) {
-                while let Some(stream) = pool.idle.pop() {
+            pools.expire(self.config.idle_timeout);
+            if let Some(pool) = pools.peers.get_mut(peer) {
+                while let Some((stream, _)) = pool.idle.pop() {
                     // A peer that exited leaves the idle socket in CLOSE_WAIT:
                     // `peer_addr` still succeeds and so does the first write,
                     // so only a non-consuming peek tells a live connection
@@ -267,7 +343,8 @@ impl ConnectionPool {
         let stream = self.connect_with_retry(peer).await?;
 
         let mut pools = self.pools.lock().await;
-        let pool = pools.entry(peer.to_string()).or_insert_with(PeerPool::new);
+        let peer = peer.to_string();
+        let pool = pools.peers.entry(peer).or_insert_with(PeerPool::new);
         Ok(PooledStream::checkout(stream, &pool.active))
     }
 
@@ -277,19 +354,30 @@ impl ConnectionPool {
     /// dropped instead. The guard's drop gives the active slot back either
     /// way.
     pub async fn release(&self, peer: &str, stream: PooledStream) {
-        let stream = stream.into_inner();
         let mut pools = self.pools.lock().await;
-        if let Some(pool) = pools.get_mut(peer)
-            && pool.idle.len() < self.config.max_connections_per_peer
-        {
-            pool.idle.push(stream);
+        // Not before the lock: a peer without any connection is forgotten.
+        let stream = stream.into_inner();
+        let Some(pool) = pools.peers.get_mut(peer) else {
+            return; // the pool was shut down
+        };
+        if pool.idle.len() >= self.config.max_connections_per_peer {
+            return;
         }
-        // else: drop the stream (over capacity, or the pool was shut down)
+        pool.idle.push((stream, Instant::now()));
+        let (timeout, max) = (self.config.idle_timeout, self.config.max_idle_connections);
+        pools.limit_idle(Some(&host(peer)), source_share(max));
+        pools.limit_idle(None, max);
+        pools.expire(timeout);
+        if !pools.expiring {
+            pools.expiring = true;
+            tokio::spawn(expire_idle(Arc::downgrade(&self.pools), timeout));
+        }
     }
 
     /// Open a new TCP connection with exponential-backoff retry.
     async fn connect_with_retry(&self, peer: &str) -> Result<ProtectedStream> {
         let mut delay = self.config.reconnect_base_delay;
+        let mut warned = false;
 
         for attempt in 0..=self.config.max_reconnect_attempts {
             // Drawn once per attempt so the logged delay is the slept delay.
@@ -366,26 +454,28 @@ impl ConnectionPool {
                     }
                 }
                 Ok(Err(e)) => {
+                    warn_unreachable(peer, &mut warned, &e);
                     if attempt == self.config.max_reconnect_attempts {
                         return Err(e).context(format!(
                             "failed to connect to {peer} after {} attempts",
                             attempt + 1
                         ));
                     }
-                    tracing::warn!(
+                    tracing::debug!(
                         "Connection to {peer} failed (attempt {}/{}): {e}",
                         attempt + 1,
                         self.config.max_reconnect_attempts + 1
                     );
                 }
                 Err(_) => {
+                    warn_unreachable(peer, &mut warned, &"timed out");
                     if attempt == self.config.max_reconnect_attempts {
                         anyhow::bail!(
                             "connection to {peer} timed out after {} attempts",
                             attempt + 1
                         );
                     }
-                    tracing::warn!(
+                    tracing::debug!(
                         "Connection to {peer} timed out (attempt {}/{})",
                         attempt + 1,
                         self.config.max_reconnect_attempts + 1
@@ -402,13 +492,12 @@ impl ConnectionPool {
 
     /// Close all connections in the pool and clear state.
     pub async fn shutdown(&self) {
-        let mut pools = self.pools.lock().await;
-        pools.clear();
+        self.pools.lock().await.peers.clear();
     }
 
     /// Return a snapshot of pool statistics.
     pub async fn stats(&self) -> PoolStats {
-        let pools = self.pools.lock().await;
+        let pools = &self.pools.lock().await.peers;
         let mut total_idle = 0;
         let mut total_active = 0;
         let peer_count = pools.len();
@@ -421,6 +510,21 @@ impl ConnectionPool {
             total_idle,
             total_active,
         }
+    }
+}
+
+/// Tell the operator once per connect, not per attempt, that `peer` takes no
+/// connection. The first failed attempt does, because the caller may give up before
+/// the last one. A peer chooses the port it is answered at, so it can cause any number
+/// of these.
+fn warn_unreachable(peer: &str, warned: &mut bool, error: &dyn std::fmt::Display) {
+    if std::mem::replace(warned, true) {
+        return;
+    }
+    if handshake_warn_allowed(HandshakeWarnClass::Unreachable) {
+        tracing::warn!("No connection to peer {peer}: {error}");
+    } else {
+        tracing::debug!("No connection to peer {peer}: {error}");
     }
 }
 

@@ -21,5 +21,6 @@
 pub(crate) mod checkpoint_serial;
 pub(crate) mod env_lock;
 pub(crate) mod last_logits;
+pub(crate) mod log_capture;
 pub(crate) mod pinned_checkpoint;
 pub(crate) mod video_gate;

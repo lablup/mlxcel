@@ -68,6 +68,8 @@ pub struct MockRouter {
     inner: Arc<RwLock<RouterInner>>,
     /// What each `(sender, receiver)` has transferred.
     arrived: Arc<std::sync::Mutex<HashMap<(String, String), Arrived>>>,
+    /// How long a send to a node takes, and whether it succeeds then.
+    slow: Arc<std::sync::Mutex<HashMap<String, (Duration, bool)>>>,
 }
 
 #[derive(Default)]
@@ -75,6 +77,15 @@ struct Arrived {
     bytes: u64,
     /// Messages that `recv` has not returned.
     waiting: usize,
+    /// The size of those with tensor data.
+    payload: u64,
+}
+
+fn tensor_bytes(message: &TransportMessage) -> u64 {
+    match message {
+        TransportMessage::TensorData { data, .. } => data.len() as u64,
+        _ => 0,
+    }
 }
 
 struct RouterInner {
@@ -96,7 +107,14 @@ impl MockRouter {
                 partitioned: std::collections::HashSet::new(),
             })),
             arrived: Arc::default(),
+            slow: Arc::default(),
         }
+    }
+
+    /// Let every send to `to` take `delay` from now on, and then succeed or fail.
+    pub fn slow_sends(&self, to: &str, delay: Duration, succeed: bool) {
+        let mut slow = self.slow.lock().expect("slow nodes");
+        slow.insert(to.to_owned(), (delay, succeed));
     }
 
     /// Simulate `bytes` bytes of an incomplete frame that arrive at `to`.
@@ -124,6 +142,13 @@ impl MockRouter {
 
     /// Route a message from `from_addr` to `to_addr`.
     async fn route(&self, from_addr: &str, to_addr: &str, msg: TransportMessage) -> Result<()> {
+        let slow = self.slow.lock().expect("slow nodes").get(to_addr).copied();
+        if let Some((delay, succeed)) = slow {
+            tokio::time::sleep(delay).await;
+            if !succeed {
+                bail!("peer {to_addr} refused the connection");
+            }
+        }
         let inner = self.inner.read().await;
 
         // Check partitions.
@@ -142,6 +167,7 @@ impl MockRouter {
         self.arrived(from_addr, to_addr, |arrived| {
             arrived.bytes += msg.payload_size() as u64;
             arrived.waiting += 1;
+            arrived.payload += tensor_bytes(&msg);
         });
         sender
             .send((from_addr.to_string(), msg))
@@ -313,8 +339,10 @@ impl Transport for MockTransport {
                 .recv()
                 .await
                 .ok_or_else(|| anyhow::anyhow!("all senders dropped"))?;
-            self.router
-                .arrived(&result.0, &self.local_addr, |arrived| arrived.waiting -= 1);
+            self.router.arrived(&result.0, &self.local_addr, |arrived| {
+                arrived.waiting -= 1;
+                arrived.payload -= tensor_bytes(&result.1);
+            });
             self.messages_received.fetch_add(1, Ordering::Relaxed);
             Ok(result)
         })
@@ -325,6 +353,7 @@ impl Transport for MockTransport {
             .arrived(peer, &self.local_addr, |arrived| Received {
                 bytes: arrived.bytes,
                 waiting: arrived.waiting > 0,
+                payload: arrived.payload,
             })
     }
 

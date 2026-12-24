@@ -107,12 +107,15 @@ pub(crate) mod shapes;
 pub(crate) mod snapshot;
 #[path = "qwen4_exp_stream.rs"]
 pub mod stream;
+#[path = "qwen4_exp_verify_cost.rs"]
+mod verify_cost;
 
 pub use config::{
     Qwen4ExpConfig, Qwen4ExpConfigError, ResolvedQwen4ExpConfig, text_config_from_full,
 };
 pub use layout::{NormStorage, Qwen4ExpLayoutError};
 pub use sanitize::{SanitizeOptions, SanitizedWeights, sanitize_weights, sanitize_weights_with};
+pub use verify_cost::mtp_slower_than_decode_warning;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -934,8 +937,10 @@ impl Qwen4ExpModel {
     /// applied in the row groups whose kernel matches single-row decode (see
     /// `linear::decode_equivalent_projection`). Off Metal a tied head takes
     /// the row groups of a verify projection too, a packed table those of a
-    /// quantized one and a dense table one row at a time (issue #4228); on
-    /// Metal it keeps its single call.
+    /// quantized one (issue #4228), and a dense table one weight read for the
+    /// block through `mlxcel_core::gemv_rows` on CUDA (issue #4336), one row
+    /// at a time where that kernel does not apply; on Metal it keeps its
+    /// single call.
     fn logits_decode_equivalent(&self, hidden: &MlxArray) -> UniquePtr<MlxArray> {
         match &self.lm_head {
             Some(lm_head) => linear::decode_equivalent_projection(lm_head, hidden),
@@ -943,6 +948,7 @@ impl Qwen4ExpModel {
                 hidden,
                 !matches!(self.embed_tokens, UnifiedEmbedding::Regular(_)),
                 |rows| self.embed_tokens.as_linear(rows),
+                |block| mlxcel_core::gemv_rows::try_tied_head(&self.embed_tokens, block),
             ),
         }
     }
@@ -1450,6 +1456,7 @@ impl Qwen4ExpModel {
     /// side-branch tap captures.
     pub fn mtp_exactness_allows(&self, block_size: usize) -> bool {
         let key = ProbeKey {
+            family: crate::models::speculative_exactness::ProbeFamily::Qwen4Exp,
             block_size: block_size as u32,
             hidden_size: self.config.raw.hidden_size as u32,
             num_hidden_layers: self.config.raw.num_hidden_layers as u32,
@@ -1926,3 +1933,7 @@ mod decode_tail_tests;
 #[cfg(test)]
 #[path = "qwen4_exp_checkpoint_tests.rs"]
 mod checkpoint_tests;
+
+#[cfg(test)]
+#[path = "qwen4_exp_verify_profile_tests.rs"]
+mod verify_profile_tests;

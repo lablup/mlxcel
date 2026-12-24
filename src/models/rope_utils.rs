@@ -200,18 +200,31 @@ impl Llama4QueryScale {
             return Ok(None);
         }
         let original = spec.original_max_position_embeddings;
-        match original {
-            Some(original) if beta.is_finite() && original.is_finite() && original >= 1.0 => {
-                Ok(Some(Self {
-                    beta,
-                    original_context: original as usize,
-                }))
-            }
-            _ => Err(format!(
-                "llama_4_scaling_beta {beta} needs a finite beta and an \
-                 original_max_position_embeddings of at least 1, got {original:?}"
-            )),
+        Self::check(beta, original)?;
+        Ok(Some(Self {
+            beta,
+            original_context: original.unwrap_or_default() as usize,
+        }))
+    }
+
+    /// Refuse a scale that would divide by zero (#4402).
+    ///
+    /// Used by: [`Self::resolve`], and the Ministral 3 and Mistral 4 loaders,
+    /// which compute the scale from their own config types
+    ///
+    /// # Errors
+    ///
+    /// When the beta is not finite, or is not 0 and `original` is not at
+    /// least 1.
+    pub(crate) fn check(beta: f32, original: Option<f32>) -> Result<(), String> {
+        let usable = original.is_some_and(|original| original.is_finite() && original >= 1.0);
+        if beta == 0.0 || (beta.is_finite() && usable) {
+            return Ok(());
         }
+        Err(format!(
+            "llama_4_scaling_beta {beta} needs a finite beta and an \
+             original_max_position_embeddings of at least 1, got {original:?}"
+        ))
     }
 
     /// Scale queries `[B, heads, L, head_dim]`, where row `i` starts at

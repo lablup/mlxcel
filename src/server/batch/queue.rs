@@ -98,12 +98,16 @@ impl PrefillQueue {
     ///
     /// For a request that held its place outside the queue and must not be
     /// answered "queue full" on its way back: one parked on an external
-    /// prefix restore (issue #3699). The scheduler counts such requests
-    /// against [`Self::max_size`] when it admits new ones, and at most
-    /// `--external-prefix-max-pending-reads` are parked, so the overshoot is
-    /// bounded by that limit.
+    /// prefix restore (issue #3699), a preempted row, a prompt the KV budget
+    /// deferred, or a speculative request that declined at its grant (issue
+    /// #4314). The scheduler counts parked restores against
+    /// [`Self::max_size`] when it admits new requests, and at most
+    /// `--external-prefix-max-pending-reads` are parked. The others left the
+    /// queue for the batch or the slice backlog, so the overshoot is bounded
+    /// by those limits together.
     ///
-    /// Used by: `server::batch::scheduler::external_prefix_restore`.
+    /// Used by: `server::batch::scheduler` (`external_prefix`, `decode_tick`,
+    /// `admission`, `speculative_finalize`).
     pub fn enqueue_readmitted(&mut self, seq: SequenceInfo) {
         match seq.priority {
             RequestPriority::High => self.high.push_back(seq),

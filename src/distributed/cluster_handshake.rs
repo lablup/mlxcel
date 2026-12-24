@@ -39,6 +39,18 @@
 //! send). A verdict record whose `tag_v` does not verify is a
 //! [`HandshakeRejected`] on the client, which derives no keys from it.
 //!
+//! If the limit per source refused the client (#4386), the server appends that
+//! limit to the at-capacity verdict, in the same write:
+//!
+//! ```text
+//! server -> client : limit u32 | HMAC(K, "mlxcel-cluster-auth-v1/source-limit",
+//!                                     transcript || tag_s || tag_c || verdict || limit)
+//! ```
+//!
+//! A client that does not know this record has closed the connection by then, and
+//! one that does takes its absence for the total limit, so `PROTOCOL_VERSION`
+//! did not change.
+//!
 //! `identity` is the sender's listener address (`host:port`). The accept side
 //! binds the client's identity to the TCP source IP
 //! ([`bind_advertised_identity`]): an unspecified IP (`0.0.0.0`) is replaced
@@ -84,11 +96,11 @@
 //! closed), [`HandshakeRejected`] (a client authenticator that does not
 //! verify although the server's own did, i.e. the transcript was altered),
 //! and [`ConnectionLimitReached`] (the client authenticated but the listener
-//! is at its connection cap).
+//! is at its connection cap, in total or for this source).
 //!
 //! Admission is part of the handshake (#2692): the accept side's `admit`
 //! callback ([`server_handshake_admitting`]) runs only after the client's
-//! authenticator verified, and a `None` from it is answered with the
+//! authenticator verified, and a refusal from it is answered with the
 //! `0x02` verdict, so the client gets a typed [`ServerAtCapacity`] (not
 //! fatal: the pool retries it with backoff, see its docs) instead of an
 //! accepted handshake followed by a closed socket, and a party without the
@@ -108,6 +120,7 @@ use tokio::net::TcpStream;
 
 use super::cluster_auth::ClusterAuth;
 use super::frame_protection::{FrameChannel, FrameSuite, HandshakeRole, SessionKeys};
+use super::pending_handshakes::SlotRefusal;
 
 const MAGIC: &[u8; 8] = b"MLXCAUTH";
 /// Wire version of the handshake. 2 added the identity rejection record
@@ -130,6 +143,13 @@ const SERVER_LABEL: &[u8] = b"mlxcel-cluster-auth-v1/server";
 const CLIENT_LABEL: &[u8] = b"mlxcel-cluster-auth-v1/client";
 /// Domain label of the verdict authenticator (#2714).
 const VERDICT_LABEL: &[u8] = b"mlxcel-cluster-auth-v1/verdict";
+/// Domain label of the limit that follows an at-capacity verdict (#4386).
+const SOURCE_LIMIT_LABEL: &[u8] = b"mlxcel-cluster-auth-v1/source-limit";
+/// `limit u32 | tag`.
+const SOURCE_LIMIT_RECORD_LEN: usize = 4 + TAG_LEN;
+/// How long the client waits for that record. It comes with the verdict, and a
+/// server without one closes the connection instead.
+const SOURCE_LIMIT_WAIT: Duration = Duration::from_secs(1);
 /// `verdict u8 | tag_v`.
 const VERDICT_RECORD_LEN: usize = 1 + TAG_LEN;
 const VERDICT_ACCEPT: u8 = 0x01;
@@ -217,9 +237,18 @@ pub struct ClientAbortedAfterServerProof;
 #[derive(Debug, thiserror::Error)]
 #[error(
     "server authenticated this node but refused the connection: it already holds its maximum \
-     number of authenticated connections; retry later"
+     {}; retry later",
+    match .source_limit {
+        Some(max) => format!("of {max} connections from this node's address"),
+        None => "number of authenticated connections".to_string(),
+    }
 )]
-pub struct ServerAtCapacity;
+pub struct ServerAtCapacity {
+    /// The server's limit per source, if that is what refused this node. Nodes
+    /// behind one address share it. `None` for the total limit, or if the server
+    /// did not say (#4386).
+    pub source_limit: Option<u32>,
+}
 
 /// Accept side: the client authenticated, but the caller's `admit` callback
 /// ([`server_handshake_admitting`]) found no free connection slot. The client
@@ -227,11 +256,13 @@ pub struct ServerAtCapacity;
 #[derive(Debug, thiserror::Error)]
 #[error(
     "authenticated peer {peer} refused: this node already holds its maximum number of \
-     authenticated connections"
+     authenticated connections: {refusal}"
 )]
 pub struct ConnectionLimitReached {
     /// The client's bound listener identity.
     pub peer: String,
+    /// The limit that refused it.
+    pub(crate) refusal: SlotRefusal,
 }
 
 /// Bind an advertised listener identity to the TCP source IP it arrived from.
@@ -409,8 +440,8 @@ async fn read_tag(stream: &mut TcpStream, what: &str) -> Result<[u8; TAG_LEN]> {
 /// Accept side: send `verdict || tag_v`, with `tag_v` signed over
 /// `transcript` (`client_hello || server_hello || tag_s || tag_c`) extended
 /// with the verdict byte, so the client can tell the server's decision from
-/// an on-path edit of it (#2714). Used for all three verdicts, including the
-/// reject after a failed client authenticator.
+/// an on-path edit of it (#2714). Used to accept, and to reject after a failed
+/// client authenticator; [`write_at_capacity`] sends the third verdict.
 async fn write_verdict(
     stream: &mut TcpStream,
     auth: &ClusterAuth,
@@ -431,6 +462,49 @@ fn verdict_message(transcript: &[u8], verdict: u8) -> Vec<u8> {
     message.extend_from_slice(transcript);
     message.push(verdict);
     message
+}
+
+/// Accept side: send the at-capacity verdict, followed by the limit if `refusal`
+/// is about the client's own source.
+async fn write_at_capacity(
+    stream: &mut TcpStream,
+    auth: &ClusterAuth,
+    transcript: &[u8],
+    refusal: SlotRefusal,
+) -> std::io::Result<()> {
+    let mut message = verdict_message(transcript, VERDICT_AT_CAPACITY);
+    let mut record = vec![VERDICT_AT_CAPACITY];
+    record.extend_from_slice(&auth.sign(VERDICT_LABEL, &message));
+    if let SlotRefusal::PerIp { max, .. } = refusal {
+        let limit = u32::try_from(max).unwrap_or(u32::MAX).to_be_bytes();
+        message.extend_from_slice(&limit);
+        record.extend_from_slice(&limit);
+        record.extend_from_slice(&auth.sign(SOURCE_LIMIT_LABEL, &message));
+    }
+    stream.write_all(&record).await?;
+    stream.flush().await
+}
+
+/// Connect side: the limit per source that follows an at-capacity verdict, if
+/// one does. It only explains the verdict, which is authenticated by itself, so
+/// a record that is missing or does not verify is no error.
+async fn read_source_limit(
+    stream: &mut TcpStream,
+    auth: &ClusterAuth,
+    transcript: &[u8],
+) -> Option<u32> {
+    let mut record = [0u8; SOURCE_LIMIT_RECORD_LEN];
+    let read = stream.read_exact(&mut record);
+    tokio::time::timeout(SOURCE_LIMIT_WAIT, read)
+        .await
+        .ok()?
+        .ok()?;
+    let (limit, tag) = record.split_at(4);
+    let mut message = verdict_message(transcript, VERDICT_AT_CAPACITY);
+    message.extend_from_slice(limit);
+    auth.verify(SOURCE_LIMIT_LABEL, &message, tag)
+        .then(|| limit.try_into().ok().map(u32::from_be_bytes))
+        .flatten()
 }
 
 async fn write_rejection(stream: &mut TcpStream, reason: u8) {
@@ -529,7 +603,10 @@ async fn client_handshake_inner(
     }
     match verdict {
         VERDICT_ACCEPT => {}
-        VERDICT_AT_CAPACITY => return Err(ServerAtCapacity.into()),
+        VERDICT_AT_CAPACITY => {
+            let source_limit = read_source_limit(stream, auth, &transcript).await;
+            return Err(ServerAtCapacity { source_limit }.into());
+        }
         _ => {
             return Err(HandshakeRejected(
                 "server rejected this node's authenticator although the server's own \
@@ -575,7 +652,7 @@ pub async fn server_handshake_on(
     suite: FrameSuite,
     channel: FrameChannel,
 ) -> Result<(String, SessionKeys)> {
-    server_handshake_admitting(stream, auth, local_identity, suite, channel, || Some(()))
+    server_handshake_admitting(stream, auth, local_identity, suite, channel, || Ok(()))
         .await
         .map(|(identity, keys, ())| (identity, keys))
 }
@@ -584,18 +661,18 @@ pub async fn server_handshake_on(
 ///
 /// `admit` is called exactly once, and only after the client's authenticator
 /// verified, so a party without the secret never learns whether this node has
-/// a free slot. `Some(permit)` accepts the connection and the permit is
-/// returned with the identity and keys; `None` answers the client with the
+/// a free slot. `Ok(permit)` accepts the connection and the permit is
+/// returned with the identity and keys; a refusal answers the client with the
 /// at-capacity verdict (the client fails with [`ServerAtCapacity`]) and fails
 /// here with [`ConnectionLimitReached`]. A listener that admits everything
-/// passes `|| Some(())`.
+/// passes `|| Ok(())`.
 pub(crate) async fn server_handshake_admitting<P>(
     stream: &mut TcpStream,
     auth: &ClusterAuth,
     local_identity: &str,
     suite: FrameSuite,
     channel: FrameChannel,
-    admit: impl FnOnce() -> Option<P>,
+    admit: impl FnOnce() -> Result<P, SlotRefusal>,
 ) -> Result<(String, SessionKeys, P)> {
     tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
@@ -611,7 +688,7 @@ async fn server_handshake_inner<P>(
     local_identity: &str,
     suite: FrameSuite,
     channel: FrameChannel,
-    admit: impl FnOnce() -> Option<P>,
+    admit: impl FnOnce() -> Result<P, SlotRefusal>,
 ) -> Result<(String, SessionKeys, P)> {
     let client_hello = read_hello(stream, HelloFrom::Client).await?;
     let source_ip = stream.peer_addr().context("peer address")?.ip();
@@ -673,9 +750,13 @@ async fn server_handshake_inner<P>(
     // Admission comes after authentication: only a holder of the secret
     // learns whether this node is at its connection cap, and it learns it
     // as a typed verdict instead of an accept followed by a closed socket.
-    let Some(permit) = admit() else {
-        let _ = write_verdict(stream, auth, &transcript, VERDICT_AT_CAPACITY).await;
-        return Err(ConnectionLimitReached { peer: bound }.into());
+    let permit = match admit() {
+        Ok(permit) => permit,
+        Err(refusal) => {
+            let _ = write_at_capacity(stream, auth, &transcript, refusal).await;
+            let peer = bound;
+            return Err(ConnectionLimitReached { peer, refusal }.into());
+        }
     };
     write_verdict(stream, auth, &transcript, VERDICT_ACCEPT).await?;
     let keys = SessionKeys::derive(

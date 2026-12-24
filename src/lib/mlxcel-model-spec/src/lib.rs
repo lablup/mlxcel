@@ -47,6 +47,8 @@
 //! - [`kv_sharing`]: which layer a KV-shared Gemma 3n / Gemma 4 layer reads
 //!   its keys and values from.
 //! - [`layout`]: depthwise conv orientation, from shapes alone.
+//! - [`ministral3`]: which `ministral3` checkpoints are the bidirectional
+//!   Nemotron decision models rather than causal decoders.
 //! - [`mla`]: the multi-head latent attention expansion layout, from tensor
 //!   names, and the DeepSeek YaRN softmax-scale correction.
 //! - [`moe_router`]: which experts a MoE router's top-k may pick, how their
@@ -75,6 +77,7 @@ pub mod hybrid_layers;
 pub mod kv_sharing;
 pub mod layout;
 pub mod llama4;
+pub mod ministral3;
 pub mod mla;
 pub mod moe_router;
 pub mod quant;

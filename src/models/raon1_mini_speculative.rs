@@ -374,6 +374,7 @@ impl Raon1MiniModel {
     /// `qmv_wide` retry and `MLXCEL_MTP_ALLOW_INEXACT`).
     pub fn dflash_exactness_allows(&self, block_size: usize) -> bool {
         let key = ProbeKey {
+            family: crate::models::speculative_exactness::ProbeFamily::Raon1Mini,
             block_size: block_size as u32,
             hidden_size: self.hidden_size() as u32,
             num_hidden_layers: self.layers.len() as u32,

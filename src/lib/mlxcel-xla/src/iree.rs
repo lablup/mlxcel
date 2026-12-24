@@ -1067,6 +1067,14 @@ impl RuntimeConfig {
         }
     }
 
+    /// Shape the ragged decode graph for `device`; see
+    /// [`Config::set_ragged_device`].
+    fn set_ragged_device(&mut self, device: &str) {
+        if let Self::Dense(config) = self {
+            config.set_ragged_device(device);
+        }
+    }
+
     /// Keep the MoE expert bank packed with these per-tensor specs, or
     /// (`None`) as f32 (issues #3585, #4298); see
     /// `iree_packed_experts::resolve_packed_experts`.
@@ -4306,6 +4314,7 @@ impl IreeRaggedLlama {
                  {b_max} is not one of them"
             ));
         }
+        cfg.set_ragged_device(device);
         // issue #2922: run the ragged batch engine's projections from the
         // checkpoint's packed 4-bit weights through the native multi-row HIP
         // GEMV. As on the single-sequence path, any unsupported checkpoint or

@@ -170,6 +170,7 @@ impl BatchScheduler {
             external_prefix: None,
             prompt_cache_prompt_end_stored: std::collections::HashSet::new(),
             burst_boundary_captured: std::collections::HashSet::new(),
+            prompt_cache_boundary_adopted: std::collections::HashSet::new(),
             snapshot_growth_gate: super::prompt_cache::default_snapshot_growth_gate(),
             prompt_cache_adopted_lineage: std::collections::HashMap::new(),
             prompt_cache_warmups: std::collections::VecDeque::new(),
@@ -215,6 +216,7 @@ impl BatchScheduler {
             speculative_slice_backlog: std::collections::VecDeque::new(),
             speculative_slice_grant_slices: 0,
             speculative_slice_grant_budget: 0,
+            speculative_short_rounds: 0,
             handoff_shape: None,
             pending_import: None,
             decode_lookahead: None,
@@ -670,7 +672,9 @@ impl BatchScheduler {
     /// (every family without [`mlxcel_core::generate::LanguageModel::paged_layer_geometry`],
     /// and the `MLXCEL_PAGED_SLAB_BLOCKS` override) installs exactly the
     /// single slab size it did before; differing entries install per-layer
-    /// slabs, which also arms the pool's one-time planning-miss warning.
+    /// slabs, which also arms the pool's one-time planning-miss warning. So
+    /// does a uniform vector once [`Self::with_paged_slab_budget`] adds the
+    /// budget of a plan.
     pub fn with_paged_slab_blocks(mut self, slab_blocks: Option<Vec<usize>>) -> Self {
         let result = match slab_blocks.as_deref() {
             None => self.engine.pool_mut().set_paged_slab_blocks(None),
@@ -685,6 +689,32 @@ impl BatchScheduler {
         };
         if let Err(reason) = result {
             tracing::warn!("could not install the paged KV slab size: {reason}");
+        }
+        self
+    }
+
+    /// Hold the planned per-layer slabs to a byte budget (issue #4314): a
+    /// layer that outgrows its slab appends another only within it. Without
+    /// one the slab rows are held to the block budget. Call it after
+    /// [`Self::with_paged_slab_blocks`]: a budget says that the sizes given
+    /// there are a plan, also when every layer got the same one (a short
+    /// context, or a budget that shrinks them all to the smallest slab).
+    pub fn with_paged_slab_budget(
+        mut self,
+        budget: Option<mlxcel_core::cache::PagedSlabBudget>,
+    ) -> Self {
+        let pool = self.engine.pool_mut();
+        let mut result = Ok(());
+        if let (Some(budget), Some(blocks), None) = (
+            budget.as_ref(),
+            pool.paged_slab_blocks(),
+            pool.paged_layer_slab_blocks(),
+        ) {
+            let layers = budget.layer_block_bytes.len();
+            result = pool.set_paged_layer_slab_blocks(Some(vec![blocks; layers]));
+        }
+        if let Err(reason) = result.and_then(|()| pool.set_paged_slab_budget(budget)) {
+            tracing::warn!("could not install the paged KV slab budget: {reason}");
         }
         self
     }
@@ -861,6 +891,11 @@ impl BatchScheduler {
         // (issue #3929); read after the exactness gate has run at the served
         // width, and fed to both the adaptive and the static B = 1 default.
         let mut mtp_verify_batches_weight_reads = false;
+        // A target whose verify block is known to cost more than classic
+        // decode on this backend (issue #4336): the policy declines it
+        // without profiling and the static gate declines it too.
+        let mtp_verify_slower =
+            crate::server::batch::mtp_policy::mtp_verify_slower_than_decode(self.engine.model());
         let mtp_dispatch = if let crate::server::SpeculativeDispatch::Mtp {
             draft_model_path,
             block_size,
@@ -899,6 +934,7 @@ impl BatchScheduler {
                 *block_size,
                 self.engine.model().supports_batching(),
                 mtp_verify_batches_weight_reads,
+                mtp_verify_slower,
             );
             true
         } else {
@@ -956,12 +992,14 @@ impl BatchScheduler {
                 // consumer to guess whether MTP runs.
                 (None, true) => MtpPolicySnapshot::unavailable(
                     MtpPolicyUnavailableReason::AdaptiveDisabled,
-                    Some(
+                    Some(crate::server::batch::mtp_policy::static_b1_gate(
+                        std::env::var("MLXCEL_ENABLE_MTP_B1").ok().as_deref(),
                         crate::server::batch::speculative_burst::mtp_b1_burst_enabled(
                             self.engine.model().supports_batching(),
                             mtp_verify_batches_weight_reads,
                         ),
-                    ),
+                        mtp_verify_slower,
+                    )),
                 ),
                 // No MTP dispatch at all: there is no pairing and no burst.
                 (None, false) => MtpPolicySnapshot::unavailable(

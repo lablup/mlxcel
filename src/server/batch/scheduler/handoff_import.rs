@@ -26,6 +26,7 @@ use std::collections::HashMap;
 
 use bytes::Bytes;
 
+use super::block_reclaim::PagedBlockReclaimer;
 use super::*;
 use crate::distributed::disaggregated::handoff_impl::{HandoffShape, allocate_handoff_sequence};
 use crate::distributed::kv_cache_serde::{
@@ -33,7 +34,7 @@ use crate::distributed::kv_cache_serde::{
     validate_paged_payload, validate_raw_tensor,
 };
 use crate::server::batch::generation_bounds::GenerationBounds;
-use mlxcel_core::cache::{PagedRestore, PagedSequenceState};
+use mlxcel_core::cache::{PagedBlockNeed, PagedRestore, PagedSequenceState};
 use mlxcel_core::sampling_row_step::AcceptedFeedback;
 
 /// KV bytes one step writes and evaluates. The step holds the active streams,
@@ -306,31 +307,24 @@ impl BatchScheduler {
     /// Make room in the block budget for `table`, its first new token, and the
     /// next token of every active row.
     fn reserve_import_blocks(&mut self, table: &PagedSequenceState) -> anyhow::Result<()> {
-        let own: usize = table
-            .layers
-            .iter()
-            .filter(|layer| layer.len > 0)
-            .map(|layer| {
-                let next = (layer.len + 1).div_ceil(table.block_size.max(1));
-                layer.block_ids.len().max(next)
-            })
-            .sum();
+        let per_layer = table.layers.iter().map(|layer| {
+            if layer.len == 0 {
+                return 0;
+            }
+            let next = (layer.len + 1).div_ceil(table.block_size.max(1));
+            layer.block_ids.len().max(next)
+        });
+        let own = PagedBlockNeed::from_layers(per_layer.collect());
         let need = |scheduler: &Self| {
             let rows = scheduler.active_batch.sequence_ids();
-            own + block_reclaim::decode_block_need(scheduler, &rows, 1)
+            own.clone() + block_reclaim::decode_block_need(scheduler, &rows, 1)
         };
-        let fits = |scheduler: &Self| {
-            let free = scheduler.available_paged_blocks();
-            free.is_none_or(|free| free >= need(scheduler))
-        };
-        if fits(self) {
+        if self.has_room(&need(self)) {
             return Ok(());
         }
         self.discard_lookahead();
-        let wanted = need(self);
-        block_reclaim::reclaim_blocks(self, wanted, usize::MAX, None, false);
         anyhow::ensure!(
-            fits(self),
+            block_reclaim::reclaim_blocks(self, need, usize::MAX, None, false).fits,
             "the decode node's KV cache budget has no room for the handoff"
         );
         Ok(())

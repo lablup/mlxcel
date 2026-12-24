@@ -215,7 +215,7 @@ pub(super) struct ParkedRestore {
     /// First chunk the worker was asked to fetch.
     pub first_chunk: usize,
     /// Pool blocks set aside for the attach.
-    pub reserved_blocks: usize,
+    pub reserved: mlxcel_core::cache::PagedBlockNeed,
 }
 
 /// Per-scheduler state of the tier.
@@ -338,10 +338,14 @@ impl BatchScheduler {
     }
 
     /// Pool blocks set aside for restores in flight.
+    pub(super) fn external_prefix_reserved(&self) -> mlxcel_core::cache::PagedBlockNeed {
+        let parked = self.external_prefix.iter().flat_map(|s| &s.parked);
+        parked.map(|p| p.reserved.clone()).sum()
+    }
+
+    /// The block count of [`Self::external_prefix_reserved`].
     pub(super) fn external_prefix_reserved_blocks(&self) -> usize {
-        self.external_prefix.as_ref().map_or(0, |state| {
-            state.parked.iter().map(|p| p.reserved_blocks).sum()
-        })
+        self.external_prefix_reserved().blocks
     }
 
     pub(super) fn publish_external_prefix_gauges(&self) {

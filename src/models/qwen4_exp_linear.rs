@@ -32,11 +32,13 @@ const OFF_METAL_ROW_EXACT_QUANTIZED_ROWS: i32 = 7;
 
 /// `linear` applied to every row of `x` exactly as single-row decode applies
 /// it (issue #2880). A dense matrix takes `gemv` for one row and `gemm` for
-/// several, which reduce in different orders, so a dense projection is run
-/// one row at a time. A quantized one takes `qmv` per row below the batch
-/// limit: on Metal that covers every verify width, and off Metal a block
-/// wider than [`OFF_METAL_ROW_EXACT_QUANTIZED_ROWS`] runs in chunks of at most
-/// that many rows (issue #4228). The exactness probe measures the result.
+/// several, which reduce in different orders, so a dense projection takes
+/// [`dense_rows_decode_equivalent`]: one weight read for the block on CUDA
+/// (issue #4336), one row at a time elsewhere. A quantized one takes `qmv`
+/// per row below the batch limit: on Metal that covers every verify width,
+/// and off Metal a block wider than [`OFF_METAL_ROW_EXACT_QUANTIZED_ROWS`]
+/// runs in chunks of at most that many rows (issue #4228). The exactness
+/// probe measures the result.
 ///
 /// Used by: the speculative verify block (router, shared-expert gate,
 /// hyper-connection mix and injection, the GatedDeltaNet `b` and `a` gate
@@ -49,10 +51,35 @@ pub(super) fn decode_equivalent_projection(
     if shape.len() < 2 || shape[shape.len() - 2] <= 1 {
         return linear.forward(x);
     }
-    if matches!(linear, UnifiedLinear::Quantized { .. }) {
-        return quantized_rows_decode_equivalent(x, |rows| linear.forward(rows));
+    match linear {
+        UnifiedLinear::Quantized { .. } => {
+            quantized_rows_decode_equivalent(x, |rows| linear.forward(rows))
+        }
+        UnifiedLinear::Regular(_) => dense_rows_decode_equivalent(linear, x),
+        UnifiedLinear::HadamardQuantized { .. } => in_row_chunks(x, 1, |rows| linear.forward(rows)),
     }
-    in_row_chunks(x, 1, |rows| linear.forward(rows))
+}
+
+/// A dense `linear` over the rows of a verify block `x`, every row with the
+/// bytes of single-row decode's `matmul`.
+///
+/// On CUDA `mlxcel_core::gemv_rows` reads each weight row once for up to
+/// `gemv_rows::MAX_ROWS` input rows and gives every row the one-row `gemv`'s
+/// arithmetic (issue #3912). The ModelOpt NVFP4 pack keeps every projection
+/// but the routed experts dense bf16, so before this the verify block read
+/// each of those weights once per row and a block of `K` cost about `K`
+/// classic steps of dense reads (issue #4336). Where the kernel does not
+/// apply (Metal, `MLXCEL_GEMV_ROWS=0`, a dtype mismatch, an active LoRA term,
+/// a block wider than its limit) the block runs one row at a time, as
+/// before.
+///
+/// Used by: [`decode_equivalent_projection`].
+pub(super) fn dense_rows_decode_equivalent(
+    linear: &UnifiedLinear,
+    x: &MlxArray,
+) -> UniquePtr<MlxArray> {
+    mlxcel_core::gemv_rows::try_linear(linear, x)
+        .unwrap_or_else(|| in_row_chunks(x, 1, |rows| linear.forward(rows)))
 }
 
 /// `linear` over the rows of a speculative verify block, off Metal in the
@@ -60,22 +87,27 @@ pub(super) fn decode_equivalent_projection(
 /// Metal every projection keeps its single call, which the exactness probe
 /// measures there (issue #4228).
 ///
-/// Used by: the GatedDeltaNet input and output projections and the PLE key
-/// and value projections of a verify block.
+/// Used by: the GatedDeltaNet input and output projections, the PLE key
+/// and value projections and the shared expert's three projections
+/// (`qwen4_exp_moe.rs`, issue #4336) of a verify block.
 pub(super) fn verify_rows_projection(linear: &UnifiedLinear, x: &MlxArray) -> UniquePtr<MlxArray> {
     verify_rows(
         x,
         matches!(linear, UnifiedLinear::Quantized { .. }),
         |rows| linear.forward(rows),
+        |block| mlxcel_core::gemv_rows::try_linear(linear, block),
     )
 }
 
 /// `project` (a matmul over the last axis) over the rows of a speculative
 /// verify block `x`. Off Metal a `quantized` product runs in the row groups
-/// of [`quantized_rows_decode_equivalent`] and a dense one row at a time
-/// (`gemm` over several rows reduces in another order than decode's `gemv`;
-/// the ModelOpt NVFP4 pack keeps every projection but the routed experts
-/// dense). On Metal, and for a single row, it is one call.
+/// of [`quantized_rows_decode_equivalent`]. Any other product first offers
+/// the whole block to `one_read`, which returns the block's rows with
+/// decode's bytes in one weight read when it can (a dense weight through
+/// `mlxcel_core::gemv_rows` on CUDA, issue #4336), and otherwise runs one row
+/// at a time (`gemm` over several rows reduces in another order than
+/// decode's `gemv`; the ModelOpt NVFP4 pack keeps every projection but the
+/// routed experts dense). On Metal, and for a single row, it is one call.
 ///
 /// Used by: [`verify_rows_projection`], the tied LM head of a verify block
 /// (`Qwen4ExpModel::logits_decode_equivalent`).
@@ -83,15 +115,18 @@ pub(super) fn verify_rows(
     x: &MlxArray,
     quantized: bool,
     project: impl Fn(&MlxArray) -> UniquePtr<MlxArray>,
+    one_read: impl FnOnce(&MlxArray) -> Option<UniquePtr<MlxArray>>,
 ) -> UniquePtr<MlxArray> {
     let shape = mlxcel_core::array_shape(x);
     if shape.len() < 2 || shape[shape.len() - 2] <= 1 || mlxcel_core::metal_is_available() {
         return project(x);
     }
     if quantized {
-        quantized_rows_decode_equivalent(x, project)
-    } else {
-        in_row_chunks(x, 1, project)
+        return quantized_rows_decode_equivalent(x, project);
+    }
+    match one_read(x) {
+        Some(out) => out,
+        None => in_row_chunks(x, 1, project),
     }
 }
 
@@ -258,11 +293,23 @@ pub(super) fn fused_decode_projection(linears: &[&UnifiedLinear]) -> Option<Unif
 /// projection, the probe's original home) and on compute capability 12.1,
 /// where [`OFF_METAL_ROW_EXACT_QUANTIZED_ROWS`] was measured. Elsewhere (other
 /// CUDA devices, ROCm, CPU) the tests print what they measure instead, since
-/// production is gated by the exactness probe there (issue #4228).
+/// production is gated by the exactness probe there (issue #4228). For
+/// dense projections see [`verify_dense_rows_measured_exact`].
 #[cfg(test)]
 pub(super) fn verify_row_groups_measured_exact() -> bool {
     mlxcel_core::metal_is_available()
         || mlxcel_core::cuda_arch::cuda_compute_capability() == Some((12, 1))
+}
+
+/// Like [`verify_row_groups_measured_exact`], for the dense projections of a
+/// verify block: only on compute capability 12.1, where `gemv_rows` was
+/// measured. On Metal [`verify_rows`] keeps one call for the block, and a dense
+/// matmul over three or more rows takes another kernel than decode's single row.
+/// Two rows keep decode's bytes on M1 and M2, which run them as single rows
+/// (`few_row_dense_gemv`); later generations were not measured.
+#[cfg(test)]
+pub(super) fn verify_dense_rows_measured_exact() -> bool {
+    mlxcel_core::cuda_arch::cuda_compute_capability() == Some((12, 1))
 }
 
 #[cfg(test)]

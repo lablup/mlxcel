@@ -349,7 +349,7 @@ fn remote_prefill_failure_fails_one_request_and_the_coordinator_serves_the_next(
         let plan = sched.prefill_plan_for(&seq);
         let piece = plan.pieces().first().cloned().expect("one piece");
         let failure = sched
-            .run_prefill_piece(&mut seq, &plan, &piece, false)
+            .run_prefill_piece(&mut seq, &plan, &piece)
             .err()
             .expect("the failed forward fails the piece");
         match &failure {

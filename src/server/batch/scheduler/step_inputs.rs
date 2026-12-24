@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use mlxcel_core::cache::SequenceId;
 use mlxcel_core::step_inputs::{StepInputBuffers, StepInputScope};
 
-use super::block_reclaim::decode_block_need;
+use super::block_reclaim::{PagedBlockReclaimer, decode_block_need};
 use super::{BatchScheduler, step_rows};
 
 static PAD_ROW_UNAVAILABLE_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -201,19 +201,16 @@ impl BatchScheduler {
         // with no block left beyond them, skip the open and close a pad row
         // would cost on every tick a busy pool runs (a pad row needs at least
         // one block).
-        let reserved = decode_block_need(self, seq_ids, 2) + self.paged_admission_headroom();
+        let reserved = decode_block_need(self, seq_ids, 2) + self.paged_admission_reserve();
         if self
             .available_paged_blocks()
-            .is_some_and(|free| free <= reserved)
+            .is_some_and(|free| free <= reserved.blocks)
         {
             return None;
         }
         let id = self.open_sequence_state().ok()?;
-        let fits = self.row_is_pooled(id) && {
-            let need = decode_block_need(self, &[id], 2) + reserved;
-            self.available_paged_blocks()
-                .is_none_or(|free| free >= need)
-        };
+        let fits = self.row_is_pooled(id)
+            && self.has_room(&(decode_block_need(self, &[id], 2) + reserved));
         if !fits {
             self.engine.close(id);
             return None;

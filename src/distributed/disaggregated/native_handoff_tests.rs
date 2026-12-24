@@ -22,7 +22,8 @@ use crate::distributed::transport::Transport;
 use mlxcel_core::generate::SamplingConfig;
 use std::sync::Arc;
 
-use super::parts_tests::bytes;
+use super::super::source::PACE_GRACE_SWEEPS;
+use super::parts_tests::{ROUTER, bytes};
 use super::*;
 
 #[test]
@@ -97,6 +98,7 @@ fn offer(id: u64) -> Offer {
         metadata_digest: [6; 32],
         expires_ms: 1100,
         explain: false,
+        limits: false,
     }
 }
 
@@ -186,12 +188,12 @@ fn cancelled_and_expired_attempts_cannot_import() {
     assert!(r.entries.is_empty());
 }
 
-fn prepared() -> (Offer, DecodeMetaFrame, Bytes) {
+pub(super) fn prepared() -> (Offer, DecodeMetaFrame, Bytes) {
     let meta = DecodeMetaFrame {
         request_id: 1,
         max_tokens: 4,
         sampling: sampling_to_serializable(&SamplingConfig::greedy()),
-        reply_to: "router".into(),
+        reply_to: ROUTER.into(),
     };
     let data = Bytes::from_static(b"abcdefgh");
     let mut a = offer(1);
@@ -468,7 +470,7 @@ async fn exercise_grants(sender_policy: Policy, receiver_policy: Policy, bulk: b
         prompt_tokens: vec![1, 2],
         sampling: sampling_to_serializable(&SamplingConfig::greedy()),
         max_tokens: 8,
-        reply_to: "router".into(),
+        reply_to: ROUTER.into(),
         decode_target: None,
     };
     let sender = async {
@@ -496,7 +498,7 @@ async fn exercise_grants(sender_policy: Policy, receiver_policy: Policy, bulk: b
         };
         assert_eq!(PrefillRequestFrame::decode(&payload).unwrap().request_id, 8);
         assert_ne!(
-            Request::routed(&payload, 8, "router").unwrap().router_epoch,
+            Request::routed(&payload, 8, ROUTER).unwrap().router_epoch,
             0
         );
     };
@@ -607,7 +609,7 @@ fn router_cancellation_fences_early_and_active_imports() {
     offer.request.tenant = *blake3::hash(meta.reply_to.as_bytes()).as_bytes();
     let now = Instant::now();
     let mut early = Reservations::new(2, [3; 32], 2, 1, 8);
-    assert_eq!(early.cancel_router("router", &payload).unwrap(), None);
+    assert_eq!(early.cancel_router(ROUTER, &payload).unwrap(), None);
     assert!(early.prepare("p", offer.clone(), 1000, now).is_err());
     let mut active = Reservations::new(2, [3; 32], 2, 1, 8);
     let Control::Status(ticket, Phase::Reserved) =
@@ -621,11 +623,11 @@ fn router_cancellation_fences_early_and_active_imports() {
     assert_eq!(active.cancel_router("other", &payload).unwrap(), None);
     assert_eq!(active.entries[&offer.request].phase, Phase::Active);
     assert_eq!(
-        active.cancel_router("router", &payload).unwrap(),
+        active.cancel_router(ROUTER, &payload).unwrap(),
         Some(ticket)
     );
     assert_eq!(active.entries[&offer.request].phase, Phase::Cancelled);
-    assert_eq!(active.cancel_router("router", &payload).unwrap(), None);
+    assert_eq!(active.cancel_router(ROUTER, &payload).unwrap(), None);
 }
 
 #[test]
@@ -641,23 +643,23 @@ fn early_cancellation_saturation_preserves_deadlines_and_active_ownership() {
     let now = Instant::now();
     let mut a = offer(1);
     a.request.router_epoch = u64::from_le_bytes(payload(1)[..8].try_into().unwrap()).into();
-    a.request.tenant = *blake3::hash(b"router").as_bytes();
+    a.request.tenant = *blake3::hash(ROUTER.as_bytes()).as_bytes();
     leases.reserve("p", a.clone(), 1000, now).unwrap();
     for phase in [Phase::Imported, Phase::Active] {
         leases.advance("p", &a, phase, now).unwrap();
     }
-    leases.cancel_router("router", &payload(2)).unwrap();
+    leases.cancel_router(ROUTER, &payload(2)).unwrap();
     let fences = leases.cancelled.clone();
-    assert!(leases.cancel_router("router", &payload(3)).is_err());
-    assert_eq!(leases.cancel_router("router", &payload(2)).unwrap(), None);
+    assert!(leases.cancel_router(ROUTER, &payload(3)).is_err());
+    assert_eq!(leases.cancel_router(ROUTER, &payload(2)).unwrap(), None);
     assert_eq!(leases.cancelled, fences);
     assert_eq!(leases.entries[&a.request].phase, Phase::Active);
     let ticket = leases.entries[&a.request].ticket;
     assert_eq!(
-        leases.cancel_router("router", &payload(1)).unwrap(),
+        leases.cancel_router(ROUTER, &payload(1)).unwrap(),
         Some(ticket)
     );
-    leases.expire(*fences.values().next().unwrap());
+    leases.expire(fences.values().next().unwrap().0);
     assert!(leases.entries.is_empty() && leases.cancelled.is_empty());
 }
 
@@ -938,7 +940,7 @@ async fn draining_reader_still_counts_against_tcp_admission() {
     }
 }
 
-fn ask(leases: &mut Reservations, id: u64, peer: &str) -> Option<Control> {
+pub(super) fn ask(leases: &mut Reservations, id: u64, peer: &str) -> Option<Control> {
     ask_with(leases, id, peer, |_| {})
 }
 
@@ -946,7 +948,7 @@ fn ask_sized(leases: &mut Reservations, id: u64, peer: &str, bytes: u64) -> Opti
     ask_with(leases, id, peer, |offer| offer.payload_bytes = bytes)
 }
 
-fn ask_with(
+pub(super) fn ask_with(
     leases: &mut Reservations,
     id: u64,
     peer: &str,
@@ -975,7 +977,7 @@ fn grants(answers: Vec<(String, Control)>) -> Vec<u128> {
     grants.collect()
 }
 
-fn wall() -> Option<u64> {
+pub(super) fn wall() -> Option<u64> {
     wall_ms().ok()
 }
 
@@ -1035,7 +1037,7 @@ fn waiting_for_a_row_is_bounded() {
     ));
     let mut cancel = 10u64.to_le_bytes().to_vec();
     cancel.extend_from_slice(&1u64.to_le_bytes());
-    assert!(leases.cancel_router("router", &cancel).unwrap().is_none());
+    assert!(leases.cancel_router(ROUTER, &cancel).unwrap().is_none());
     let now = Instant::now();
     assert_eq!(leases.take_refused(), [("p1".to_owned(), 1)]);
     assert_eq!(leases.waiting.len(), MAX_WAITING - 1);
@@ -1110,6 +1112,10 @@ fn a_waiting_payload_that_does_not_fit_blocks_nobody() {
     assert!(ask(&mut leases, 3, "p3").is_none());
     assert!(ask_sized(&mut leases, 4, "p4", 24).is_none());
     let now = Instant::now();
+    // So late that the wait ends before the grants have to show any pace.
+    for _ in 0..=PACE_GRACE_SWEEPS {
+        leases.sweep(now, |_| bytes(0));
+    }
     leases.set_free_rows(1);
     assert_eq!(grants(leases.serve_waiting(wall(), now)), [1]);
     leases.set_free_rows(8);
@@ -1117,7 +1123,7 @@ fn a_waiting_payload_that_does_not_fit_blocks_nobody() {
     let order: Vec<_> = leases.waiting.iter().map(|w| w.offer.attempt).collect();
     assert_eq!(order, [2, 4]);
     // The two with a grant are still sending.
-    for second in 1..=MAX_ROW_WAIT_SWEEPS + 1 {
+    for second in 1..=MAX_ROW_WAIT_SWEEPS - PACE_GRACE_SWEEPS {
         leases.sweep(now, |_| bytes(second.into()));
     }
     let ended = leases.serve_waiting(wall(), now);
@@ -1167,15 +1173,10 @@ fn an_abandoned_parse_keeps_its_bytes_charged() {
         Some(Control::Status(..))
     ));
     leases.control("p1", Control::Cancel(ticket)).unwrap();
-    assert!(matches!(
-        ask(&mut leases, 3, "p3"),
-        Some(Control::Reject(3))
-    ));
+    assert!(ask(&mut leases, 3, "p3").is_none());
+    assert!(leases.serve_waiting(wall(), now).is_empty());
     leases.parsed();
-    assert!(matches!(
-        ask(&mut leases, 3, "p3"),
-        Some(Control::Status(..))
-    ));
+    assert_eq!(grants(leases.serve_waiting(wall(), now)), [3]);
 }
 
 /// A payload that comes after the deadline is refused once: by its caller, and
@@ -1250,8 +1251,9 @@ fn a_direct_read_waits_for_a_row_and_holds_it() {
     assert_eq!(leases.spare_rows(), 0);
 }
 
-/// Only one direct read is granted at a time. A prefill node that restarted
-/// after its grant must not be locked out by it, but another node must wait.
+/// Only one direct read is granted at a time, and the next one waits. A prefill
+/// node that restarted after its grant is not locked out by it, but comes after
+/// the others that wait.
 #[test]
 fn a_restarted_node_replaces_its_own_direct_read_grant() {
     let mut leases = Reservations::new(2, [3; 32], 8, 8, 1 << 20);
@@ -1266,12 +1268,19 @@ fn a_restarted_node_replaces_its_own_direct_read_grant() {
     let Some(Control::Status(lost, Phase::Reserved)) = nixl(&mut leases, 1, peer) else {
         panic!("no grant");
     };
-    let other = nixl(&mut leases, 2, "127.0.0.1:5");
-    assert!(matches!(other, Some(Control::Reject(_))));
-    assert!(leases.is_reserved(lost, Instant::now()));
+    assert!(nixl(&mut leases, 2, "127.0.0.1:5").is_none());
+    let now = Instant::now();
+    assert!(leases.serve_waiting(wall(), now).is_empty());
+    assert!(leases.is_reserved(lost, now));
 
-    let again = nixl(&mut leases, 3, peer);
-    assert!(matches!(again, Some(Control::Status(_, Phase::Reserved))));
-    assert!(!leases.is_reserved(lost, Instant::now()));
+    assert!(nixl(&mut leases, 3, peer).is_none());
+    assert!(!leases.is_reserved(lost, now));
     assert_eq!(leases.take_refused().len(), 1);
+    assert_eq!(grants(leases.serve_waiting(wall(), now)), [2]);
+    let other = leases.entries.values().find(|e| e.phase == Phase::Reserved);
+    let other = other.unwrap().ticket;
+    leases
+        .control("127.0.0.1:5", Control::Cancel(other))
+        .unwrap();
+    assert_eq!(grants(leases.serve_waiting(wall(), now)), [3]);
 }

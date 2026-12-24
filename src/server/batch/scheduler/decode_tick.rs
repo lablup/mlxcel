@@ -255,13 +255,9 @@ impl BatchScheduler {
                 }
             }
 
-            // Re-queue the evicted sequence (it will re-prefill when admitted)
-            if let Err(rejected) = self.prefill_queue.enqueue(victim) {
-                self.release_sequence_caches(rejected.seq_id);
-                let _ = rejected.response_tx.send(GenerateEvent::Error(
-                    "Preemption re-queue failed: prefill queue full".to_string(),
-                ));
-            }
+            // Re-queue the evicted sequence (it will re-prefill when admitted),
+            // past the queue limit: its client is already being served.
+            self.prefill_queue.enqueue_readmitted(victim);
 
             self.batch_metrics.record_preemption();
             true

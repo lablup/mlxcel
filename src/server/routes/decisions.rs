@@ -270,13 +270,17 @@ pub async fn create_decisions(State(state): State<AppState>, Json(body): Json<Va
     let request_state = body.state;
     // The guards move with the prediction: on a timeout the worker may still
     // be decoding these files, so it, not this handler, removes them.
+    // A client that disconnects drops this handler but not the blocking task,
+    // so the error is mapped, and logged, inside the task.
     let outcome = tokio::task::spawn_blocking(move || {
-        worker.predict(request_state, questions, media, guards)
+        worker
+            .predict(request_state, questions, media, guards)
+            .map_err(decision_error_response)
     })
     .await;
     let result = match outcome {
         Ok(Ok(result)) => result,
-        Ok(Err(err)) => return decision_error_response(err).into_response(),
+        Ok(Err(response)) => return response.into_response(),
         Err(join_err) => {
             tracing::error!("decision task panicked: {join_err}");
             return ErrorResponse::internal_server_error("Decision prediction failed")

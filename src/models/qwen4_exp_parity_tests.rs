@@ -921,12 +921,26 @@ fn mixed_width(name: &str, shape: &[i32]) -> Option<i32> {
 /// mixed widths (group 32): the packed weights with their `quantization`
 /// block, and the dequantized float32 weights the packed ones stand for.
 pub(crate) fn mixed_width_quantized_weights(fixture: &Value) -> (WeightMap, WeightMap, Value) {
+    quantized_weights_where(fixture, mixed_width, |layer| {
+        if layer.is_multiple_of(2) { 2 } else { 4 }
+    })
+}
+
+/// The tiny fixture with every tensor `width` names packed at that width
+/// (group 32), the stacked experts of each layer declared at
+/// `expert_bits(layer)`: the packed weights with their `quantization` block,
+/// and the dequantized float32 weights the packed ones stand for.
+fn quantized_weights_where(
+    fixture: &Value,
+    width: impl Fn(&str, &[i32]) -> Option<i32>,
+    expert_bits: impl Fn(usize) -> i32,
+) -> (WeightMap, WeightMap, Value) {
     let mut quantized = WeightMap::new();
     let mut dequantized = WeightMap::new();
     let mut overrides = serde_json::Map::new();
     for (name, tensor) in weights(fixture) {
         let shape = mlxcel_core::array_shape(&tensor);
-        let Some(bits) = mixed_width(&name, &shape) else {
+        let Some(bits) = width(&name, &shape) else {
             dequantized.insert(name.clone(), mlxcel_core::copy(&tensor));
             quantized.insert(name, tensor);
             continue;
@@ -949,7 +963,7 @@ pub(crate) fn mixed_width_quantized_weights(fixture: &Value) -> (WeightMap, Weig
     // The stacked experts share one declared pair per layer even where a
     // projection is too narrow to pack.
     for layer in 0..4usize {
-        let bits = if layer.is_multiple_of(2) { 2 } else { 4 };
+        let bits = expert_bits(layer);
         for projection in ["gate_proj", "up_proj", "down_proj"] {
             overrides.insert(
                 format!("model.layers.{layer}.mlp.switch_mlp.{projection}"),
@@ -967,10 +981,32 @@ pub(crate) fn mixed_width_quantized_weights(fixture: &Value) -> (WeightMap, Weig
 /// is what a block-versus-chain exactness probe has to see.
 pub(crate) fn quantized_tiny_model(fixture: &Value) -> Qwen4ExpModel {
     let (quantized, _, quantization) = mixed_width_quantized_weights(fixture);
+    model_on(fixture, &quantized, quantization)
+}
+
+/// The tiny model with only the routed experts packed, at `bits` (affine,
+/// group 32; the planes too narrow to pack stay dense), and every other
+/// projection dense: at 4 bits the ModelOpt NVFP4 pack's layout, at 8 the
+/// vendor FP8 build's (issue #4336).
+pub(crate) fn routed_expert_quantized_tiny_model(fixture: &Value, bits: i32) -> Qwen4ExpModel {
+    let (quantized, _, quantization) = quantized_weights_where(
+        fixture,
+        |name, shape| {
+            mixed_width(name, shape)
+                .filter(|_| name.contains(".switch_mlp."))
+                .map(|_| bits)
+        },
+        |_| bits,
+    );
+    model_on(fixture, &quantized, quantization)
+}
+
+/// The fixture's model over `weights`, loaded under `quantization`.
+fn model_on(fixture: &Value, weights: &WeightMap, quantization: Value) -> Qwen4ExpModel {
     let mut raw = fixture["config"].clone();
     raw["quantization"] = quantization;
     Qwen4ExpModel::from_weights(
-        &quantized,
+        weights,
         &serde_json::from_value::<Qwen4ExpConfig>(raw)
             .unwrap()
             .resolve()

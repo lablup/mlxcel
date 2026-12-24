@@ -31,13 +31,13 @@ use super::role_parts_tests::{
 };
 use super::role_shutdown::RoleShutdown;
 use super::role_shutdown_tests::{
-    ENDLESS, endpoint, metadata, next_control, node, prefilled, reserve, run, terminal,
+    ENDLESS, ROUTER, endpoint, metadata, next_control, node, prefilled, reserve, run, terminal,
 };
-use super::{Control, Phase, ResultFrame, Ticket, control_parts, native_handoff};
-use crate::distributed::disaggregated::ServingCoordinator;
+use super::{Control, Phase, ResultFrame, TURN_TIME, Ticket, control_parts, native_handoff};
 use crate::distributed::disaggregated::nixl::Policy;
 use crate::distributed::disaggregated::serving::ServingMode;
 use crate::distributed::disaggregated::serving_protocol::CANCEL_REQUEST;
+use crate::distributed::disaggregated::source::SourceLimit;
 use crate::distributed::mock_transport::{MockRouter, MockTransport, MockTransportConfig};
 use crate::distributed::transport::{Transport, TransportMessage};
 use crate::server::batch::BatchScheduler;
@@ -47,14 +47,14 @@ use crate::server::batch::scheduler::{
 };
 
 const LAYOUT: [u8; 32] = [7; 32];
-const FRAME: usize = 64 << 20;
+pub(super) const FRAME: usize = 64 << 20;
 /// The rows of the synthetic scheduler's batch.
-const ROWS: u64 = 4;
+pub(super) const ROWS: u64 = 4;
 const LONG_PROMPT: usize = 300;
 /// The blocks of [`LONG_PROMPT`], and so the steps of its import.
-const STEPS: usize = LONG_PROMPT.div_ceil(32);
+pub(super) const STEPS: usize = LONG_PROMPT.div_ceil(32);
 
-fn long_prefilled(scheduler: &mut BatchScheduler) -> Prefilled {
+pub(super) fn long_prefilled(scheduler: &mut BatchScheduler) -> Prefilled {
     let (tx, _rx) = std::sync::mpsc::channel();
     scheduler
         .prefill_text_request_for_handoff(
@@ -72,10 +72,10 @@ fn long_prefilled(scheduler: &mut BatchScheduler) -> Prefilled {
 }
 
 /// Runs `hook` before each step of an import, until it is dropped.
-struct StepHook;
+pub(super) struct StepHook;
 
 impl StepHook {
-    fn set(hook: impl FnMut() + 'static) -> Self {
+    pub(super) fn set(hook: impl FnMut() + 'static) -> Self {
         BEFORE_STEP.set(Some(Box::new(hook)));
         Self
     }
@@ -100,12 +100,12 @@ impl Drop for StepHook {
     }
 }
 
-fn live_blocks(scheduler: &mut BatchScheduler) -> usize {
+pub(super) fn live_blocks(scheduler: &mut BatchScheduler) -> usize {
     let pool = scheduler.pool_for_tests();
     pool.paged_pool_ref().map_or(0, |p| p.live_block_count())
 }
 
-async fn epoch(peer: &MockTransport) -> u128 {
+pub(super) async fn epoch(peer: &MockTransport) -> u128 {
     let probe = Control::Probe(1).encode().unwrap();
     peer.send("decode", probe).await.unwrap();
     let Control::Capabilities(1, epoch, ..) = control_among_results(peer).await else {
@@ -115,7 +115,7 @@ async fn epoch(peer: &MockTransport) -> u128 {
 }
 
 /// Ask for a one-frame transfer of the long prompt, as request and attempt `id`.
-async fn ask(peer: &MockTransport, epoch: u128, id: u64, kv: &Prefilled, explain: bool) {
+pub(super) async fn ask(peer: &MockTransport, epoch: u128, id: u64, kv: &Prefilled, explain: bool) {
     ask_until(peer, epoch, id, kv, explain, 50_000).await;
 }
 
@@ -151,14 +151,14 @@ async fn ask_with(
     peer.send("decode", control).await.unwrap();
 }
 
-async fn granted(peer: &MockTransport) -> Ticket {
+pub(super) async fn granted(peer: &MockTransport) -> Ticket {
     match control_among_results(peer).await {
         Control::Status(ticket, Phase::Reserved) => ticket,
         other => panic!("expected a grant, got {other:?}"),
     }
 }
 
-async fn send_kv(peer: &MockTransport, ticket: Ticket, (kv, _): &Prefilled) {
+pub(super) async fn send_kv(peer: &MockTransport, ticket: Ticket, (kv, _): &Prefilled) {
     let payload = TransportMessage::TensorData {
         tensor_id: ticket.tag(),
         shape: vec![kv.len()],
@@ -168,14 +168,14 @@ async fn send_kv(peer: &MockTransport, ticket: Ticket, (kv, _): &Prefilled) {
 }
 
 /// A decode node with bytes for `payloads` copies of `kv`.
-fn budget(payloads: u64, (kv, _): &Prefilled) -> native_handoff::Endpoint {
+pub(super) fn budget(payloads: u64, (kv, _): &Prefilled) -> native_handoff::Endpoint {
     native_handoff::Endpoint {
         ceiling: payloads * kv.len() as u64,
         ..native(FRAME)
     }
 }
 
-async fn cancel_from_router(router: &MockTransport, id: u64) {
+pub(super) async fn cancel_from_router(router: &MockTransport, id: u64) {
     let mut payload = 9u64.to_le_bytes().to_vec();
     payload.extend_from_slice(&id.to_le_bytes());
     let cancel = TransportMessage::Control {
@@ -187,7 +187,7 @@ async fn cancel_from_router(router: &MockTransport, id: u64) {
 
 /// Whether nothing arrives at `peer` while the decode loop answers a probe of
 /// `other`, so the loop had its turn.
-async fn silent(peer: &MockTransport, other: &MockTransport) -> bool {
+pub(super) async fn silent(peer: &MockTransport, other: &MockTransport) -> bool {
     epoch(other).await;
     tokio::select! {
         biased;
@@ -207,7 +207,7 @@ fn an_active_stream_advances_between_the_import_steps() {
     let at_step = Rc::new(RefCell::new(Vec::new()));
     run(async {
         let net = Default::default();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         let prefill = endpoint(&net, "prefill").await;
         let mut decode = node(&net, ServingMode::DecodeOnly, "decode").await;
         decode.native = Some(native(FRAME));
@@ -297,7 +297,7 @@ fn an_import_that_ends_halfway_releases_everything() {
         let steps = Rc::new(Cell::new(0));
         run(async {
             let net = Default::default();
-            let router = endpoint(&net, "router").await;
+            let router = endpoint(&net, ROUTER).await;
             let prefill = endpoint(&net, "prefill").await;
             let mut decode = node(&net, ServingMode::DecodeOnly, "decode").await;
             decode.native = Some(budget(ROWS, &kv));
@@ -389,7 +389,7 @@ fn repeats_during_an_import_change_nothing() {
     let kv = long_prefilled(&mut scheduler);
     run(async {
         let net = Default::default();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         let prefill = endpoint(&net, "prefill").await;
         let mut decode = node(&net, ServingMode::DecodeOnly, "decode").await;
         decode.native = Some(native(FRAME));
@@ -430,7 +430,7 @@ fn a_reservation_waits_for_a_row_and_a_grant_keeps_one() {
     let kv = long_prefilled(&mut scheduler);
     run(async {
         let net = Default::default();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         let prefill = endpoint(&net, "prefill").await;
         let late = endpoint(&net, "late").await;
         let other = endpoint(&net, "other").await;
@@ -475,11 +475,16 @@ fn a_reservation_waits_for_a_row_and_a_grant_keeps_one() {
     });
 }
 
+/// The nodes that share a host: none of them loses its grant to another (#4386).
+pub(super) fn on_host(port: u64) -> String {
+    format!("10.0.0.1:{port}")
+}
+
 /// Grants for every row of the batch, each to a prefill node of its own.
 async fn holders(net: &MockRouter, epoch: u128, kv: &Prefilled) -> Vec<MockTransport> {
     let mut holders = Vec::new();
     for id in 1..=ROWS {
-        let holder = endpoint(net, &format!("holder{id}")).await;
+        let holder = endpoint(net, &on_host(id)).await;
         ask(&holder, epoch, id, kv, true).await;
         granted(&holder).await;
         holders.push(holder);
@@ -492,7 +497,7 @@ async fn keep_sending(net: &MockRouter) {
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
         for id in 1..=ROWS {
-            net.trickle(&format!("holder{id}"), "decode", 1);
+            net.trickle(&on_host(id), "decode", 1);
         }
     }
 }
@@ -506,9 +511,9 @@ fn a_full_batch_refuses_the_reservation_after_a_bounded_wait() {
     let kv = long_prefilled(&mut scheduler);
     run_paused(async {
         let net = Default::default();
-        let _router = endpoint(&net, "router").await;
-        let older = endpoint(&net, "older").await;
-        let prefill = endpoint(&net, "prefill").await;
+        let _router = endpoint(&net, ROUTER).await;
+        let older = endpoint(&net, &on_host(91)).await;
+        let prefill = endpoint(&net, &on_host(92)).await;
         let mut decode = node(&net, ServingMode::DecodeOnly, "decode").await;
         decode.native = Some(native(FRAME));
         let shutdown = RoleShutdown::default();
@@ -551,6 +556,100 @@ fn a_full_batch_refuses_the_reservation_after_a_bounded_wait() {
     });
 }
 
+/// A host that holds every slot and sends next to nothing gives one up to a node
+/// on another host, which completes its handoff. That host's own node waits on.
+#[test]
+fn a_node_on_another_host_gets_a_slot_from_a_slow_one() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut scheduler = cycle_llama_scheduler_for_tests();
+    let kv = long_prefilled(&mut scheduler);
+    run_paused(async {
+        let net = Default::default();
+        let router = endpoint(&net, ROUTER).await;
+        let same = endpoint(&net, &on_host(91)).await;
+        let other = endpoint(&net, "10.0.0.2:1").await;
+        beside(&net, &mut scheduler, native(FRAME), async {
+            let epoch = epoch(&other).await;
+            let holders = holders(&net, epoch, &kv).await;
+            let start = tokio::time::Instant::now();
+            ask(&same, epoch, 8, &kv, true).await;
+            ask(&other, epoch, 9, &kv, true).await;
+            let ticket = tokio::select! {
+                ticket = granted(&other) => ticket,
+                () = keep_sending(&net) => unreachable!(),
+            };
+            let waited = start.elapsed().as_secs();
+            assert!((10..=13).contains(&waited), "{waited} s");
+            assert!(silent(&same, &router).await);
+            let refused = holders.iter().map(|holder| async {
+                let answer = tokio::time::timeout(Duration::from_millis(100), next_control(holder));
+                usize::from(matches!(
+                    answer.await,
+                    Ok(Control::Limited(_, SourceLimit::Pace(_)))
+                ))
+            });
+            let refused = futures::future::join_all(refused).await;
+            assert_eq!(refused.iter().sum::<usize>(), 1);
+            send_kv(&other, ticket, &kv).await;
+            assert!(matches!(
+                next_control(&other).await,
+                Control::Status(t, Phase::Imported) if t == ticket
+            ));
+            assert_eq!(terminal(&router, 9).await.error, None);
+        })
+        .await;
+    });
+}
+
+/// What arrives right after a grant counts for its pace, although the first sweep
+/// comes later: for a grant given at once and for one after a wait. The peers read
+/// the grant only once their bytes have arrived.
+#[test]
+fn bytes_before_the_first_sweep_keep_a_grant() {
+    const PAYLOAD: u64 = 1 << 20;
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut scheduler = cycle_llama_scheduler_for_tests();
+    let kv = long_prefilled(&mut scheduler);
+    run_paused(async {
+        let net = MockRouter::default();
+        let router = endpoint(&net, ROUTER).await;
+        let other = endpoint(&net, "10.0.0.2:1").await;
+        let early = endpoint(&net, &on_host(50)).await;
+        let mut holders = Vec::new();
+        for id in 1..=ROWS {
+            let one_slot = MockTransportConfig {
+                channel_buffer: 1,
+                ..Default::default()
+            };
+            let holder = MockTransport::new(on_host(id), net.clone(), one_slot).await;
+            let filler = Control::Probe(0).encode().unwrap();
+            router.send(&on_host(id), filler).await.unwrap();
+            holders.push(holder);
+        }
+        beside(&net, &mut scheduler, native(FRAME), async {
+            let epoch = epoch(&other).await;
+            ask(&early, epoch, 50, &kv, true).await;
+            let ticket = granted(&early).await;
+            for (id, holder) in (1..).zip(&holders) {
+                ask_with(holder, epoch, id, &kv, |o| o.payload_bytes = PAYLOAD).await;
+                if id == ROWS {
+                    let cancel = Control::Cancel(ticket).encode().unwrap();
+                    early.send("decode", cancel).await.unwrap();
+                }
+                // The grant waits for room at its peer.
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                net.trickle(&on_host(id), "decode", PAYLOAD);
+                assert!(matches!(next_control(holder).await, Control::Probe(0)));
+                granted(holder).await;
+            }
+            ask(&other, epoch, 60, &kv, true).await;
+            let answer = tokio::time::timeout(Duration::from_secs(15), other.recv());
+            assert!(answer.await.is_err(), "a grant was too slow");
+        })
+        .await;
+    });
+}
+
 /// A stop and a router cancellation refuse a waiting reservation at once.
 #[test]
 fn a_waiting_reservation_hears_a_cancellation_and_a_stop() {
@@ -559,7 +658,7 @@ fn a_waiting_reservation_hears_a_cancellation_and_a_stop() {
     let kv = long_prefilled(&mut scheduler);
     run(async {
         let net = Default::default();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         let holder = endpoint(&net, "holder").await;
         let late = endpoint(&net, "late").await;
         let later = endpoint(&net, "later").await;
@@ -591,7 +690,7 @@ fn a_waiting_reservation_hears_a_cancellation_and_a_stop() {
 }
 
 /// Run `peers` beside a decode node with `endpoint`, and stop it afterwards.
-async fn beside(
+pub(super) async fn beside(
     net: &crate::distributed::mock_transport::MockRouter,
     scheduler: &mut BatchScheduler,
     endpoint: native_handoff::Endpoint,
@@ -632,7 +731,7 @@ fn a_payload_in_parts_keeps_its_slot_until_its_import_is_aborted() {
     let before = live_blocks(&mut scheduler);
     run(async {
         let net = Default::default();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         let prefill = endpoint(&net, "prefill").await;
         let holder = endpoint(&net, "holder").await;
         let late = endpoint(&net, "late").await;
@@ -680,7 +779,7 @@ fn a_cancellation_in_the_turn_of_the_last_step_is_answered_once() {
     let steps = Rc::new(Cell::new(0));
     run(async {
         let net = Default::default();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         let prefill = endpoint(&net, "prefill").await;
         let last = Rc::new(Notify::new());
         let _hook = {
@@ -720,7 +819,7 @@ fn a_panic_in_the_parse_refuses_one_handoff() {
     let kv = long_prefilled(&mut scheduler);
     run(async {
         let net = Default::default();
-        let _router = endpoint(&net, "router").await;
+        let _router = endpoint(&net, ROUTER).await;
         let prefill = endpoint(&net, "prefill").await;
         BEFORE_PARSE.set(Some(Box::new(|| panic!("a test panic"))));
         // The bytes come back too: there are only enough for one payload.
@@ -745,7 +844,7 @@ fn an_abandoned_parse_delays_the_next_one() {
     let kv = long_prefilled(&mut scheduler);
     run(async {
         let net = Default::default();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         let first = endpoint(&net, "first").await;
         let second = endpoint(&net, "second").await;
         let third = endpoint(&net, "third").await;
@@ -768,7 +867,7 @@ fn an_abandoned_parse_delays_the_next_one() {
             ask(&second, epoch, 3, &kv, true).await;
             let ticket = granted(&second).await;
             ask(&third, epoch, 4, &kv, true).await;
-            assert!(matches!(next_control(&third).await, Control::Reject(4)));
+            assert!(silent(&third, &router).await);
             send_kv(&second, ticket, &kv).await;
             assert!(silent(&second, &router).await);
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -779,7 +878,12 @@ fn an_abandoned_parse_delays_the_next_one() {
                 next_control(&second).await,
                 Control::Status(t, Phase::Imported) if t == ticket
             ));
-            hand_off(&third, epoch, 5, &kv).await;
+            let ticket = granted(&third).await;
+            send_kv(&third, ticket, &kv).await;
+            assert!(matches!(
+                next_control(&third).await,
+                Control::Status(t, Phase::Imported) if t == ticket
+            ));
         })
         .await;
     });
@@ -796,15 +900,15 @@ fn peers_that_stopped_reading_delay_no_other_answer() {
         // The paused clock moves only while everything waits.
         run_paused(async {
             let net = Default::default();
-            let router = endpoint(&net, "router").await;
-            let good = endpoint(&net, "good").await;
+            let router = endpoint(&net, ROUTER).await;
+            let good = endpoint(&net, &on_host(91)).await;
             let mut stalled = Vec::new();
             for i in 0..3 {
                 let one_slot = MockTransportConfig {
                     channel_buffer: 1,
                     ..Default::default()
                 };
-                let name = format!("stalled{i}");
+                let name = on_host(80 + i);
                 stalled.push(MockTransport::new(name.clone(), net.clone(), one_slot).await);
                 let filler = Control::Probe(0).encode().unwrap();
                 router.send(&name, filler).await.unwrap();
@@ -831,12 +935,8 @@ fn peers_that_stopped_reading_delay_no_other_answer() {
                 for id in 1..=ROWS {
                     cancel_from_router(&router, id).await;
                 }
-                assert!(silent(&good, &router).await);
-                assert_eq!(start.elapsed(), Duration::ZERO, "the loop waited");
                 granted(&good).await;
-                // One deadline of 3 s for the first, one for the others.
-                let waited = start.elapsed().as_secs();
-                assert!(waited <= 6, "{waited} s");
+                assert_eq!(start.elapsed(), Duration::ZERO, "a grant waited");
                 // The slots of the three are free again.
                 tokio::time::sleep(Duration::from_secs(4)).await;
                 let holder = &holders[0];
@@ -865,21 +965,19 @@ fn slow_turns_do_not_shut_out_new_frames() {
     let short = prefilled(&mut scheduler);
     run_paused(async {
         let net = Default::default();
-        let _router = endpoint(&net, "router").await;
+        let _router = endpoint(&net, ROUTER).await;
         let prefill = endpoint(&net, "prefill").await;
         let other = endpoint(&net, "other").await;
-        // Sending the token of the stream takes this long.
-        let slow = MockTransportConfig {
-            latency: Duration::from_millis(1100),
-            ..Default::default()
-        };
-        let slow = MockTransport::new("decode".to_owned(), net.clone(), slow).await;
-        let mut decode = ServingCoordinator::new(ServingMode::DecodeOnly, Box::new(slow), "decode");
+        let mut decode = node(&net, ServingMode::DecodeOnly, "decode").await;
         decode.native = Some(native(FRAME));
         let shutdown = RoleShutdown::default();
         let peers = async {
             start_stream_within(&prefill, &short, ENDLESS, FRAME).await;
+            TURN_TIME.set(Some(Duration::from_millis(1100)));
+            // The housekeeping is due by now.
+            tokio::time::sleep(Duration::from_secs(5)).await;
             let answered = tokio::time::timeout(Duration::from_secs(30), epoch(&other)).await;
+            TURN_TIME.set(None);
             shutdown.stop.cancel();
             answered.expect("the frame is taken");
         };
@@ -904,7 +1002,7 @@ fn a_waiting_grant_keeps_the_gpu_mapping() {
     let kv = long_prefilled(&mut scheduler);
     run_paused(async {
         let net = Default::default();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         let prefill = endpoint(&net, "prefill").await;
         let holder = endpoint(&net, "holder").await;
         beside(&net, &mut scheduler, native(FRAME), async {

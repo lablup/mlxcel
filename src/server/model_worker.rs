@@ -1196,6 +1196,15 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                         ),
                     )
                 };
+                // #4314: hold the slabs to the bytes that budget stands for.
+                let paged_slab_budget = crate::memory_estimate::paged_slab_budget(
+                    &model_path,
+                    model.num_layers(),
+                    paged_block_size,
+                    pool_one_byte,
+                    paged_block_budget,
+                    paged_geometry.as_deref(),
+                );
                 if let Some(blocks) = paged_slab_blocks.as_deref() {
                     tracing::info!(
                         "Paged KV slabs: {} (fused decode serves a layer only while its rows \
@@ -1286,6 +1295,8 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 .with_paged_admission_watermark(sched_config.kv_admission_watermark)
                 // install the resolved paged KV slab size (#899).
                 .with_paged_slab_blocks(paged_slab_blocks)
+                // and the bytes it may grow to (#4314).
+                .with_paged_slab_budget(paged_slab_budget)
                 // experimental VLM prompt-prefix cache sharing (#124 step c).
                 .with_vlm_prefix_cache(sched_config.enable_vlm_prefix_cache)
                 // attach the resolved speculative dispatch so the

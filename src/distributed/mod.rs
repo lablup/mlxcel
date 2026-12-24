@@ -88,6 +88,8 @@ pub mod tensor_quantize;
 pub mod tensor_serialize;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_harness;
+#[cfg(test)]
+pub(crate) mod test_log;
 pub mod thunderbolt_transport;
 pub mod transport;
 pub mod transport_factory;

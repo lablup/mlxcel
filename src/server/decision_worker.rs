@@ -74,7 +74,41 @@ pub(crate) struct DecisionWorkerInfo {
     pub decision_media: Vec<MediaKind>,
 }
 
-type Reply = mpsc::Sender<Result<DecisionResult, DecisionProviderError>>;
+/// What one prediction sends back: its result, or the panic it ended in.
+type Outcome = Result<Result<DecisionResult, DecisionProviderError>, RecoveredPanic>;
+
+type Reply = mpsc::Sender<Outcome>;
+
+/// The message of a caught panic on its way to the waiting request.
+///
+/// `decision_error_response` logs what a request receives. A request that
+/// timed out receives nothing, so a panic dropped without being received is
+/// logged here (issue #4404). Dropping covers both ways to miss it: the send
+/// finds no receiver, or the receiver goes away with the reply still in the
+/// channel.
+struct RecoveredPanic(Option<String>);
+
+impl RecoveredPanic {
+    fn new(message: String) -> Self {
+        Self(Some(message))
+    }
+
+    /// The error for a request that received the panic and reports it.
+    fn into_error(mut self) -> DecisionProviderError {
+        DecisionProviderError::Internal(self.0.take().unwrap_or_default())
+    }
+}
+
+impl Drop for RecoveredPanic {
+    fn drop(&mut self) {
+        if let Some(message) = self.0.take() {
+            tracing::error!(
+                target: "mlxcel::decision",
+                "decision prediction failed after its request timed out: {message}"
+            );
+        }
+    }
+}
 
 enum DecisionCommand {
     Predict {
@@ -187,7 +221,8 @@ impl DecisionWorker {
             }
         }
         match reply.recv_timeout(self.request_timeout) {
-            Ok(result) => result,
+            Ok(Ok(result)) => result,
+            Ok(Err(panic)) => Err(panic.into_error()),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 cancelled.store(true, Ordering::Release);
                 Err(DecisionProviderError::Timeout)
@@ -272,10 +307,11 @@ fn worker_loop<L>(
                 // The model no longer reads the files.
                 drop(temp_files);
                 let result = match outcome {
-                    Ok(result) => result.map_err(DecisionProviderError::from),
+                    Ok(result) => Ok(result.map_err(DecisionProviderError::from)),
                     // `decision_error_response` logs this message and answers
-                    // with a fixed one.
-                    Err(payload) => Err(DecisionProviderError::Internal(format!(
+                    // with a fixed one, or the drop logs it when nobody is
+                    // waiting.
+                    Err(payload) => Err(RecoveredPanic::new(format!(
                         "decision worker recovered from panic: {}",
                         panic_text(payload.as_ref())
                     ))),

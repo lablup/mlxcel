@@ -2825,6 +2825,16 @@ fn run_offline_mtp(
              engage anyway and forfeit the byte-identity contract."
         ));
     }
+    // A Qwen4-Exp target whose verify block is known to cost more than the
+    // tokens it adds (issue #4336): offline MTP still drafts, as asked, but
+    // says that classic decode is faster here. The server declines the same
+    // pairing.
+    if let LoadedModel::Qwen4ExpVLM(vlm) = model
+        && let Some(warning) =
+            mlxcel::models::qwen4_exp::mtp_slower_than_decode_warning(&vlm.text_model)
+    {
+        eprintln!("{warning}");
+    }
 
     // Gemma 4 exactness gate: same call as the server's `mtp_capable_target`,
     // for the same reason as the Qwen block above. These arms used to admit

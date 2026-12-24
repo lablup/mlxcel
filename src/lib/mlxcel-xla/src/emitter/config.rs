@@ -1047,6 +1047,12 @@ pub struct Config {
     /// the engine that emits the graph: the single-sequence session loads
     /// `InOut`, the continuous-batching engine keeps the checkpoint's `OutIn`.
     pub projection_layout: ProjectionLayout,
+    /// Whether the ragged decode keeps the element-wise consumers of a shared
+    /// projection out of its dispatch (issue #4406). Only the RWKV7 time mix
+    /// reads it. Set by the continuous-batching engine on Metal
+    /// ([`Self::set_ragged_device`]); off for every parsed config, so every
+    /// other target's graph stays byte-identical.
+    pub detach_shared_projections: bool,
     /// Whether the graph declares the checkpoint's packed 4-bit projection
     /// tensors instead of f16-resident weights (issues #516 / #2889). Set by
     /// the loader from `MLXCEL_XLA_QUANT`; off for every test config, so the
@@ -1141,19 +1147,36 @@ pub struct Config {
     /// layer is [`MixerKind::ShortConv`]. Its conv tail is the only threaded
     /// state tensor.
     pub short_conv: Option<super::ssm_short_conv::ShortConvConfig>,
-    /// Llama 4 attention temperature tuning (#4201): every NoPE layer scales
-    /// its queries by a function of the absolute position. `None` for every
-    /// other family, whose graphs then carry no scale.
+    /// The position-dependent query scale of Llama 4 (`attn_temperature_tuning`,
+    /// #4201) and Ministral 3 (`llama_4_scaling_beta`, #4282). `None` for
+    /// every other family, whose graphs then carry no scale. Which layers
+    /// apply it is [`Config::layer_scales_query`].
     pub attn_temperature: Option<AttnTemperature>,
 }
 
-/// Llama 4's NoPE-layer query scale `log1p(floor((pos + 1) / floor_scale)) *
-/// attn_scale + 1` (`attn_temperature_tuning`, #4201). The scalar reference is
-/// [`mlxcel_model_spec::llama4::temperature_scale`].
+/// The query scale `log1p(floor((pos + position_offset) / floor_scale)) *
+/// attn_scale + 1`. The scalar reference is
+/// [`mlxcel_model_spec::llama4::query_scale`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AttnTemperature {
+    /// Llama 4 `floor_scale`, Ministral 3 `original_max_position_embeddings`.
     pub floor_scale: usize,
+    /// Llama 4 `attn_scale`, Ministral 3 `llama_4_scaling_beta`.
     pub attn_scale: f32,
+    /// Added to the position before the division: 1 for Llama 4, 0 for
+    /// Ministral 3.
+    pub position_offset: usize,
+    /// The layers whose queries are scaled.
+    pub layers: TemperatureLayers,
+}
+
+/// Which layers an [`AttnTemperature`] scales.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TemperatureLayers {
+    /// The layers without RoPE only (Llama 4).
+    NoPe,
+    /// Every layer (Ministral 3, whose layers all rotate).
+    All,
 }
 
 /// Round an f32 to the nearest bfloat16 value, round-half-to-even (what
@@ -1255,6 +1278,7 @@ impl Config {
             fused_gate_up: false,
             phi4_lora: None,
             projection_layout: ProjectionLayout::OutIn,
+            detach_shared_projections: false,
             packed_args: false,
             packed_experts: false,
             packed_expert_specs: PackedExpertSpecs::new(),
@@ -1283,8 +1307,8 @@ impl Config {
 
     /// Build a [`Config`] from a model's `config.json` text.
     ///
-    /// Scope: the dense architectures Llama, Mistral, Qwen2, Qwen3, Gemma1, Gemma2, Gemma3,
-    /// SmolLM3, OLMo2/3, Seed-OSS, MiMo, InternLM3, ExaOne, Cohere, Cohere2, Phi3,
+    /// Scope: the dense architectures Llama, Mistral, Ministral 3, Qwen2, Qwen3, Gemma1,
+    /// Gemma2, Gemma3, SmolLM3, OLMo2/3, Seed-OSS, MiMo, InternLM3, ExaOne, Cohere, Cohere2, Phi3,
     /// StableLM, StarCoder2, Granite, and MiniCPM (RMSNorm / LayerNorm variants,
     /// SwiGLU / GeGLU / dense MLP, GQA/MHA, tied or untied embeddings, optional q/k
     /// norm, sliding windows, NoPE, parallel blocks, interleaved / partial RoPE,
@@ -1379,6 +1403,10 @@ impl Config {
         // Llama 4 (`llama4`, issue #4201) nests its text decoder in
         // `text_config`; the vision tower is not read.
         let is_llama4_wrapper = super::llama4_config::is_wrapper(wrapper_model_type, &root);
+        // Mistral 3 (`mistral3`, issue #4282) nests a Ministral 3 decoder in
+        // `text_config`; the vision tower is not read. Any other nested
+        // decoder is refused by name.
+        let is_mistral3_wrapper = super::mistral3_config::is_wrapper(wrapper_model_type, &root)?;
         let v = if matches!(
             wrapper_model_type,
             Some("llava" | "llava_next" | "molmo2" | "qwen3_vl")
@@ -1386,6 +1414,7 @@ impl Config {
             || is_qwen3_5_vlm_wrapper
             || is_gemma4_wrapper
             || is_llama4_wrapper
+            || is_mistral3_wrapper
         {
             let mut text = root
                 .get("text_config")
@@ -1418,6 +1447,9 @@ impl Config {
                 for (name, value) in defaults {
                     text.entry(name.to_string()).or_insert(value);
                 }
+            }
+            if is_mistral3_wrapper {
+                super::mistral3_config::inherit_from_wrapper(&mut text, &root);
             }
             if mlxcel_model_spec::config_defaults::is_llava_text_defaults_wrapper(
                 wrapper_model_type,
@@ -2526,6 +2558,7 @@ impl Config {
             fused_gate_up,
             phi4_lora,
             projection_layout: ProjectionLayout::OutIn,
+            detach_shared_projections: false,
             packed_args: false,
             packed_experts: false,
             packed_expert_specs: PackedExpertSpecs::new(),
@@ -2584,6 +2617,12 @@ impl Config {
         // An mlx conversion of a gated-delta model has its norms pre-shifted.
         super::recurrent_checkpoint::adopt_delta_norm_layout(&mut config, model_dir)?;
         Ok(config)
+    }
+
+    /// Shape the ragged decode graph for the HAL `device` that will run it. Only
+    /// Metal differs (issue #4406, [`Self::detach_shared_projections`]).
+    pub(crate) fn set_ragged_device(&mut self, device: &str) {
+        self.detach_shared_projections = device == "metal";
     }
 
     /// Select the static sequence shape used by all emitted graphs and caches.
@@ -2817,6 +2856,15 @@ impl Config {
     pub fn layer_qk_norm(&self, li: usize) -> Option<QkNorm> {
         self.qk_norm
             .filter(|qn| !qn.rope_layers_only || self.layer_uses_rope(li))
+    }
+
+    /// Whether layer `li` applies the [`AttnTemperature`] query scale.
+    #[must_use]
+    pub fn layer_scales_query(&self, li: usize) -> bool {
+        self.attn_temperature.is_some_and(|t| match t.layers {
+            TemperatureLayers::NoPe => !self.layer_uses_rope(li),
+            TemperatureLayers::All => true,
+        })
     }
 
     /// Whether the checkpoint carries learned `q_norm` / `k_norm` weights.

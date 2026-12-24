@@ -22,6 +22,8 @@
 
 use super::block_reclaim::{PagedBlockReclaimer, reclaim_blocks};
 use super::*;
+use crate::server::batch::speculative_slice::{MtpSliceJob, SliceBacklogKind};
+use mlxcel_core::cache::PagedBlockNeed;
 
 /// Blocks the admission watermark keeps free: `fraction` of the `total`
 /// budget, rounded up, but only while a decode batch is live. With no
@@ -37,20 +39,18 @@ pub(super) fn admission_watermark_blocks(total: usize, fraction: f64, decode_liv
     ((total as f64) * fraction).ceil() as usize
 }
 
-/// Whether a prefill needing `need` blocks may be admitted now, keeping
-/// `watermark` blocks free for decode growth (issue #2088). Admits when the
-/// free blocks minus the watermark cover the request; otherwise reclaims
-/// toward `need + watermark` (cold prefixes first, then rows of strictly
-/// lower priority than `priority`) and admits only if that much is free.
-/// `false` means the caller defers the request until running rows finish.
+/// Whether a prefill may be admitted now, `target` being the blocks it needs
+/// plus those the watermark keeps free for decode growth (issue #2088). Admits
+/// when the free blocks cover it; otherwise reclaims toward it (cold prefixes
+/// first, then rows of strictly lower priority than `priority`) and admits only
+/// if that much is free. `false` means the caller defers the request until
+/// running rows finish.
 pub(super) fn admit_with_watermark<R: PagedBlockReclaimer + ?Sized>(
     r: &mut R,
-    need: usize,
-    watermark: usize,
+    target: impl Fn(&R) -> PagedBlockNeed,
     priority: RequestPriority,
 ) -> bool {
-    let target = need.saturating_add(watermark);
-    if r.free_blocks().is_none_or(|free| free >= target) {
+    if r.has_room(&target(r)) {
         return true;
     }
     reclaim_blocks(r, target, 0, Some(priority), false).fits
@@ -69,12 +69,47 @@ impl BatchScheduler {
         })
     }
 
-    /// Admit a prefill needing `need` blocks at `priority` under the
-    /// admission watermark, reclaiming if needed. Only strictly lower-priority
-    /// rows may be preempted; an equal-priority request waits for running rows
-    /// to finish instead. See [`admit_with_watermark`].
-    pub(super) fn reclaim_paged_blocks(&mut self, need: usize, priority: RequestPriority) -> bool {
-        let watermark = self.paged_admission_headroom();
-        admit_with_watermark(self, need, watermark, priority)
+    /// [`Self::paged_admission_headroom`], plus on limited slabs one block of
+    /// growth for each running row and one round for each speculative slice
+    /// job (#4314). The watermark is a share of the whole budget and says
+    /// nothing about the one slab that runs out first; admitting into its last
+    /// rows would preempt a row on the next tick.
+    pub(super) fn paged_admission_reserve(&self) -> PagedBlockNeed {
+        let pool = self.engine.pool();
+        let mut reserve = PagedBlockNeed::from(self.paged_admission_headroom());
+        if pool.paged_slabs_limited() {
+            let block = pool.paged_block_size().unwrap_or(1);
+            for id in self.active_batch.sequence_ids() {
+                reserve += &pool.paged_need_to_append(id, block).rows_only();
+            }
+            for job in self.speculative_slice_jobs() {
+                let round = pool.paged_need_to_append(job.seq.seq_id, job.max_round_positions());
+                reserve += &round.rows_only();
+            }
+        }
+        reserve
+    }
+
+    /// Admit the prefill of `seq`, at most `max_piece` positions per forward,
+    /// under the admission watermark, reclaiming if needed. Only strictly
+    /// lower-priority rows may be preempted; an equal-priority request waits
+    /// for running rows to finish instead. See [`admit_with_watermark`].
+    pub(super) fn reclaim_paged_blocks(&mut self, seq: &SequenceInfo, max_piece: usize) -> bool {
+        admit_with_watermark(
+            self,
+            |s| s.prefill_need(seq, max_piece) + s.paged_admission_reserve(),
+            seq.priority,
+        )
+    }
+
+    /// The speculative slice jobs in flight, active and parked. Requests still
+    /// waiting for their first slice are not jobs.
+    pub(super) fn speculative_slice_jobs(&self) -> impl Iterator<Item = &MtpSliceJob> {
+        let parked = self.speculative_slice_backlog.iter();
+        let parked = parked.filter_map(|entry| match &entry.kind {
+            SliceBacklogKind::Parked(job) => Some(&**job),
+            SliceBacklogKind::Waiter(_) => None,
+        });
+        self.speculative_slice.as_deref().into_iter().chain(parked)
     }
 }

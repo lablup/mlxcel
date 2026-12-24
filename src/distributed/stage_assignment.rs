@@ -87,7 +87,7 @@ use super::config::{ClusterConfig, NodeRole};
 use super::frame_protection::{FrameChannel, FrameRejected, FrameSuite};
 use super::handshake_warn::{HandshakeWarnClass, handshake_warn_allowed, handshake_warn_class};
 use super::peer_text::{MAX_PEER_TEXT_BYTES, loggable_peer_text, truncate_peer_text};
-use super::pending_handshakes::PendingHandshakeLimiter;
+use super::pending_handshakes::SourceLimiter;
 use super::pipeline::{
     resolve_in_process_pipeline_num_layers, resolve_in_process_stage_assignments_for_model,
 };
@@ -767,7 +767,7 @@ fn log_rejected_frame(bound: &str, err: &anyhow::Error) -> bool {
 /// `shared.results`, everything else is logged and the peer keeps listening.
 async fn handle_coordinator_connection(
     mut stream: TcpStream,
-    slot: super::pending_handshakes::PendingHandshakeSlot,
+    slot: super::pending_handshakes::SourceSlot,
     shared: Arc<PeerShared>,
 ) {
     let source_ip = stream.peer_addr().map(|a| a.ip()).ok();
@@ -1011,7 +1011,7 @@ pub async fn await_stage_assignment(config: PeerJoinConfig) -> Result<CommittedA
     let listener_addr = listener
         .local_addr()
         .context("stage assignment listener has no local address")?;
-    let limiter = PendingHandshakeLimiter::new(
+    let limiter = SourceLimiter::handshakes(
         MAX_PENDING_ASSIGNMENT_HANDSHAKES,
         MAX_PENDING_ASSIGNMENT_HANDSHAKES_PER_IP,
     )?;

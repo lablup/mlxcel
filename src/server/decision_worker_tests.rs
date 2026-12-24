@@ -25,6 +25,8 @@ use crate::decision::{
     Answer, DecisionError, DecisionKind, DecisionModel, DecisionUsage, MediaPresence,
     validate_questions,
 };
+use crate::server::routes::decisions::decision_error_response;
+use crate::test_support::log_capture::LogCapture;
 
 /// A model whose `predict` blocks until the test releases it.
 struct GatedModel {
@@ -413,4 +415,151 @@ fn a_timed_out_request_cancels_the_running_prediction() {
     provider
         .shutdown_and_wait(Duration::from_secs(5))
         .expect("worker exits");
+}
+
+/// What [`PanicOnceModel`] panics with.
+const PANIC_MARKER: &str = "synthetic decision panic";
+
+/// A model whose first prediction panics, at once or after its caller timed
+/// out, and whose later ones answer.
+struct PanicOnceModel {
+    after_timeout: bool,
+    panicked: bool,
+}
+
+impl DecisionModel for PanicOnceModel {
+    fn decision_types(&self) -> &[QuestionKind] {
+        &[QuestionKind::Bool]
+    }
+
+    fn decision_media(&self) -> &[MediaKind] {
+        &[]
+    }
+
+    fn predict(
+        &mut self,
+        _state: Option<&Value>,
+        questions: &[(String, Question)],
+        _media: DecisionMedia,
+    ) -> Result<DecisionResult, DecisionError> {
+        if !self.panicked {
+            self.panicked = true;
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while self.after_timeout
+                && !crate::decision::cancellation_requested()
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("{PANIC_MARKER}");
+        }
+        Ok(DecisionResult {
+            answers: questions
+                .iter()
+                .map(|(name, _)| (name.clone(), Answer::bool(0.5, Default::default())))
+                .collect(),
+            usage: DecisionUsage::default(),
+        })
+    }
+}
+
+/// A worker around [`PanicOnceModel`] whose thread logs into `capture`.
+fn panic_once_provider(
+    capture: &LogCapture,
+    after_timeout: bool,
+    timeout: Duration,
+) -> DecisionWorkerProvider {
+    let capture = capture.clone();
+    DecisionWorkerProvider::from_loader("panicky".into(), 4, timeout, move || {
+        capture.attach_current_thread();
+        Ok(LoadedDecisionModel {
+            model: Box::new(PanicOnceModel {
+                after_timeout,
+                panicked: false,
+            }),
+            kind: DecisionKind::Stub,
+            model_type: "panicky".into(),
+        })
+    })
+    .expect("worker spawns")
+}
+
+fn predict_bool(
+    provider: &DecisionWorkerProvider,
+) -> Result<DecisionResult, DecisionProviderError> {
+    provider.predict(
+        Some(json!("x")),
+        bool_question(),
+        DecisionMedia::default(),
+        Vec::new(),
+    )
+}
+
+/// Nobody is left to receive the error of a panic after the timeout, so the
+/// worker logs it (issue #4404).
+#[test]
+fn a_panic_after_the_request_timed_out_is_logged_by_the_worker() {
+    let capture = LogCapture::new();
+    let provider = panic_once_provider(&capture, true, Duration::from_millis(100));
+    // Captured here as well: a reply that arrives while `predict` gives up is
+    // dropped, and logged, on this thread.
+    let first = capture.run(|| predict_bool(&provider));
+    assert!(
+        matches!(first, Err(DecisionProviderError::Timeout)),
+        "{first:?}"
+    );
+    // The worker may still be unwinding, and a full queue answers at once.
+    let answered = (0..50).any(|_| {
+        std::thread::sleep(Duration::from_millis(100));
+        predict_bool(&provider).is_ok()
+    });
+    assert!(answered, "the worker serves the next request");
+    provider
+        .shutdown_and_wait(Duration::from_secs(5))
+        .expect("worker exits");
+    capture.assert_one_error_line(PANIC_MARKER);
+}
+
+/// The route logs a panic its request is still waiting for; the worker does
+/// not log it a second time.
+#[test]
+fn a_panic_while_the_request_waits_is_logged_once() {
+    let capture = LogCapture::new();
+    let provider = panic_once_provider(&capture, false, Duration::from_secs(30));
+    let err = predict_bool(&provider).expect_err("the first prediction panics");
+    let response = capture.run(|| decision_error_response(err));
+    assert_eq!(response.error.message, "Decision prediction failed");
+    predict_bool(&provider).expect("the worker serves the next request");
+    provider
+        .shutdown_and_wait(Duration::from_secs(5))
+        .expect("worker exits");
+    capture.assert_one_error_line(PANIC_MARKER);
+}
+
+/// The reply can also be lost between a successful send and the receiver's
+/// drop. That panic is logged as well, and one that is received is not.
+#[test]
+fn a_recovered_panic_is_logged_only_when_nobody_receives_it() {
+    let capture = LogCapture::new();
+    capture.run(|| {
+        let (respond, reply) = mpsc::channel::<Outcome>();
+        respond
+            .send(Err(RecoveredPanic::new("received".into())))
+            .expect("the receiver is alive");
+        let Ok(Err(panic)) = reply.recv() else {
+            panic!("the panic was sent");
+        };
+        let error = panic.into_error();
+        assert!(
+            matches!(&error, DecisionProviderError::Internal(text) if text == "received"),
+            "{error:?}"
+        );
+        assert_eq!(capture.text(), "");
+
+        respond
+            .send(Err(RecoveredPanic::new(PANIC_MARKER.into())))
+            .expect("the receiver is alive");
+        drop(reply);
+    });
+    capture.assert_one_error_line(PANIC_MARKER);
 }

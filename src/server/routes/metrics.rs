@@ -261,6 +261,12 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
          # HELP mlxcel_cache_pool_paged_bytes_in_use Real bytes of pool rows mapped to live blocks (active sequences plus parked prompt-cache pins)\n\
          # TYPE mlxcel_cache_pool_paged_bytes_in_use gauge\n\
          mlxcel_cache_pool_paged_bytes_in_use {paged_bytes_in_use}\n\
+         # HELP mlxcel_cache_pool_paged_appended_slabs Paged pool slabs appended past the one per layer the startup plan sized\n\
+         # TYPE mlxcel_cache_pool_paged_appended_slabs gauge\n\
+         mlxcel_cache_pool_paged_appended_slabs {paged_appended_slabs}\n\
+         # HELP mlxcel_cache_pool_paged_appended_slab_bytes Real bytes of the appended slabs (part of mlxcel_cache_pool_paged_bytes_reserved)\n\
+         # TYPE mlxcel_cache_pool_paged_appended_slab_bytes gauge\n\
+         mlxcel_cache_pool_paged_appended_slab_bytes {paged_appended_slab_bytes}\n\
          # HELP mlxcel_cache_pool_paged_block_budget Configured paged KV block-budget cap (0 = unbounded)\n\
          # TYPE mlxcel_cache_pool_paged_block_budget gauge\n\
          mlxcel_cache_pool_paged_block_budget {paged_block_budget}\n\
@@ -369,6 +375,8 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
         paged_blocks_free = obs.cache_pool_paged_blocks_free,
         paged_bytes_reserved = obs.cache_pool_paged_bytes_reserved,
         paged_bytes_in_use = obs.cache_pool_paged_bytes_in_use,
+        paged_appended_slabs = obs.cache_pool_paged_appended_slabs,
+        paged_appended_slab_bytes = obs.cache_pool_paged_appended_slab_bytes,
         paged_block_budget = obs.cache_pool_paged_block_budget,
         decode_storage_fallbacks = obs.decode_storage_fallbacks,
         paged_decode_v2_launches = obs.paged_decode_v2_launches,

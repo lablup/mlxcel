@@ -22,8 +22,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::role_shutdown::RoleShutdown;
 use super::role_shutdown_tests::{
-    ENDLESS, LONG_DRAIN, endpoint, metadata, next_control, next_result, node, prefill_request,
-    prefilled, reserve, run, terminal,
+    ENDLESS, LONG_DRAIN, ROUTER, endpoint, metadata, next_control, next_result, node,
+    prefill_request, prefilled, reserve, run, terminal,
 };
 use super::{Control, Phase, ResultFrame, control_parts, native_handoff};
 use crate::distributed::disaggregated::handoff_parts::{Outgoing, part_payload};
@@ -39,7 +39,7 @@ use mlxcel_core::sampling_row_step::AcceptedFeedback;
 
 const LAYOUT: [u8; 32] = [7; 32];
 /// A frame cap the tiny model's KV exceeds several times over.
-const SMALL_FRAME: usize = 512;
+pub(super) const SMALL_FRAME: usize = 512;
 
 pub(super) type Prefilled = (Vec<u8>, Option<AcceptedFeedback>);
 
@@ -56,7 +56,7 @@ pub(super) fn request(id: u64) -> native_handoff::Request {
     native_handoff::Request {
         router_epoch: 9,
         id,
-        tenant: *blake3::hash(b"router").as_bytes(),
+        tenant: *blake3::hash(ROUTER.as_bytes()).as_bytes(),
     }
 }
 
@@ -97,7 +97,10 @@ pub(super) async fn start_stream_within(
 }
 
 /// Get a grant for request 2, to be sent in parts.
-async fn reserve_parts(peer: &MockTransport, (kv, feedback): &Prefilled) -> super::Ticket {
+pub(super) async fn reserve_parts(
+    peer: &MockTransport,
+    (kv, feedback): &Prefilled,
+) -> super::Ticket {
     let probe = Control::BulkProbe(
         21,
         crate::distributed::disaggregated::nixl::Profile::Host,
@@ -143,7 +146,7 @@ fn an_active_stream_advances_between_the_parts() {
     let kv = prefilled(&mut scheduler);
     run(async {
         let net = Default::default();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         let prefill = endpoint(&net, "prefill").await;
         let mut decode = node(&net, ServingMode::DecodeOnly, "decode").await;
         decode.native = Some(native(SMALL_FRAME));
@@ -200,7 +203,7 @@ fn a_decode_node_serves_on_after_a_refused_part() {
     let kv = prefilled(&mut scheduler);
     run(async {
         let net = Default::default();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         let prefill = endpoint(&net, "prefill").await;
         let stranger = endpoint(&net, "stranger").await;
         let mut decode = node(&net, ServingMode::DecodeOnly, "decode").await;
@@ -249,7 +252,7 @@ fn a_decode_node_rejects_a_sender_that_stopped() {
     let kv = prefilled(&mut scheduler);
     run_paused(async {
         let net = Default::default();
-        let _router = endpoint(&net, "router").await;
+        let _router = endpoint(&net, ROUTER).await;
         let prefill = endpoint(&net, "prefill").await;
         let mut decode = node(&net, ServingMode::DecodeOnly, "decode").await;
         decode.native = Some(native(SMALL_FRAME));
@@ -303,7 +306,7 @@ fn a_decode_node_tells_a_slow_frame_from_a_dead_sender() {
     let kv = prefilled(&mut scheduler);
     run_paused(async {
         let net = MockRouter::new();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         let prefill = endpoint(&net, "prefill").await;
         let dead = endpoint(&net, "dead").await;
         let mut decode = node(&net, ServingMode::DecodeOnly, "decode").await;
@@ -392,7 +395,7 @@ fn an_undeliverable_acknowledgement_cancels_the_grant() {
     let kv = prefilled(&mut scheduler);
     run(async {
         let net = MockRouter::new();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         let prefill = endpoint(&net, "prefill").await;
         let half = endpoint(&net, "half").await;
         let mut decode = node(&net, ServingMode::DecodeOnly, "decode").await;
@@ -432,7 +435,7 @@ fn a_failed_handoff_does_not_name_the_decode_address() {
     ] {
         run(async {
             let net = Default::default();
-            let router = endpoint(&net, "router").await;
+            let router = endpoint(&net, ROUTER).await;
             let mut prefill = node(&net, ServingMode::PrefillOnly, "prefill")
                 .await
                 .with_decode_allowlist(super::decode_allowlist_from_env(allowed));
@@ -475,7 +478,7 @@ fn a_stopping_decode_node_refuses_a_half_received_payload() {
     for streaming in [true, false] {
         run(async {
             let net = Default::default();
-            let router = endpoint(&net, "router").await;
+            let router = endpoint(&net, ROUTER).await;
             let prefill = endpoint(&net, "prefill").await;
             let half = endpoint(&net, "half").await;
             let mut decode = node(&net, ServingMode::DecodeOnly, "decode").await;
@@ -527,7 +530,7 @@ fn a_prompt_above_one_frame_generates_the_same_tokens() {
         let mut ids = Vec::new();
         run(async {
             let net = Default::default();
-            let router = endpoint(&net, "router").await;
+            let router = endpoint(&net, ROUTER).await;
             let mut prefill = node(&net, ServingMode::PrefillOnly, "prefill").await;
             let mut decode = node(&net, ServingMode::DecodeOnly, "decode").await;
             prefill.native = Some(native(max_frame));
@@ -570,7 +573,7 @@ fn an_over_ceiling_prompt_is_refused_before_prefill() {
     let needed = scheduler.min_handoff_bytes(320).unwrap();
     run(async {
         let net = Default::default();
-        let router = endpoint(&net, "router").await;
+        let router = endpoint(&net, ROUTER).await;
         let decode = endpoint(&net, "decode").await;
         let mut prefill = node(&net, ServingMode::PrefillOnly, "prefill").await;
         prefill.native = Some(native_handoff::Endpoint {

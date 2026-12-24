@@ -184,7 +184,7 @@ impl BatchScheduler {
     pub(super) fn prefill_plan_for_with_chunk(
         &self,
         seq: &SequenceInfo,
-        chunk: usize,
+        chunk: impl Into<PrefillChunk>,
     ) -> PrefillPlan {
         let input = if seq.vlm_embeddings.is_some() {
             // The scheduler forwards pre-merged embeddings as they are; it
@@ -233,16 +233,17 @@ impl BatchScheduler {
     /// forward it, evaluate, trim the pad positions it wrote, sync the paged
     /// shadow and the `--max-kv-size` cap, and advance the cursor.
     ///
-    /// `continuation` is a piece run on a later tick than the first, which
-    /// must reserve its blocks before its forward (issue #2088): a MixedStep
-    /// tick has just run a decode step, and nothing else restores the
-    /// set-aside once the pool falls below it.
+    /// Every piece reserves its blocks before its forward. A continuation must
+    /// (issue #2088): a MixedStep tick has just run a decode step, and nothing
+    /// else restores the set-aside once the pool falls below it. A first piece
+    /// was admitted, but admission charges a sliding layer its window and one
+    /// piece, while with retention on the pieces before this one are still
+    /// pinned (issue #4314).
     pub(super) fn run_prefill_piece(
         &mut self,
         seq: &mut SequenceInfo,
         plan: &PrefillPlan,
         piece: &PrefillPiece,
-        continuation: bool,
     ) -> Result<UniquePtr<mlxcel_core::MlxArray>, PieceFailure> {
         let _span = self.announce_prefill_span(seq);
         let tokens = &seq.prompt_tokens[piece.range.clone()];
@@ -270,10 +271,10 @@ impl BatchScheduler {
             piece.range.start as i32
         };
         let (input, pad_mask) = mlxcel_core::engine::piece_input(plan, piece, tokens, kv_offset);
-        if continuation && !self.reserve_prefill_chunk_blocks(seq.seq_id, piece.padded_len) {
+        if !self.reserve_prefill_chunk_blocks(seq.seq_id, piece.padded_len) {
             let total = self.engine.pool().paged_block_budget().unwrap_or_default();
             return Err(PieceFailure::Abort(format!(
-                "KV cache budget exhausted: no free blocks in the {total}-block KV cache budget to continue the chunked prefill"
+                "KV cache budget exhausted: no free blocks in the {total}-block KV cache budget to continue the prefill"
             )));
         }
         // One line per forward, so two runs of the same prompt can be compared
@@ -335,11 +336,10 @@ impl BatchScheduler {
         seq: &mut SequenceInfo,
         plan: &PrefillPlan,
         all: bool,
-        continuation: bool,
     ) -> Result<UniquePtr<mlxcel_core::MlxArray>, PieceFailure> {
         let mut logits = None;
         while let Some(piece) = plan.piece_starting_at(seq.prefill_offset).cloned() {
-            logits = Some(self.run_prefill_piece(seq, plan, &piece, continuation)?);
+            logits = Some(self.run_prefill_piece(seq, plan, &piece)?);
             // A chunked prefill reports one `prompt_progress` frame per
             // evaluated chunk, b10621's per-batch-iteration cadence (#1477),
             // and counts each chunk: the counter is the dispatch proof for the
@@ -412,7 +412,7 @@ impl BatchScheduler {
             .record_prefill_start(plan.forwarded_len());
         seq.prefill_offset = plan.adopted();
 
-        let logits = match self.run_prefill_pieces(&mut seq, &plan, false, false) {
+        let logits = match self.run_prefill_pieces(&mut seq, &plan, false) {
             Ok(logits) => logits,
             Err(failure) => {
                 self.fail_prefill_piece(seq, failure);
@@ -499,7 +499,7 @@ impl BatchScheduler {
             );
             return false;
         }
-        let logits = match self.run_prefill_pieces(&mut seq, &plan, false, true) {
+        let logits = match self.run_prefill_pieces(&mut seq, &plan, false) {
             Ok(logits) => logits,
             Err(failure) => {
                 self.fail_prefill_piece(seq, failure);
