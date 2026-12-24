@@ -954,8 +954,10 @@ namespace {
         }
     )";
 
-    // Dk=128 prefill. Adapted from ml-explore/mlx-lm#1559,
-    // mlx_lm/kernels/gated_delta.py, Copyright © 2025 Apple Inc. (MIT, see NOTICE).
+    // Dk=128 prefill. Adapted from _make_gated_delta_packed_kernel in mlx-lm
+    // (ml-explore/mlx-lm#1559,
+    // https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/kernels/gated_delta.py),
+    // Copyright © 2025 Apple Inc., MIT License. See the top-level NOTICE file.
     static const char* GATED_DELTA_METAL_SOURCE_PACKED = R"(
         // Each SIMD group covers eight rows. The four lanes of a row
         // hold 32 consecutive state entries each.
@@ -1436,15 +1438,14 @@ static bool metal_gated_delta_forward_impl(
     bool has_mask = (mask != nullptr);
 
     // Qwen's standard Metal path rounds the f32 gate and initial state to
-    // the activation dtype and carries that dtype across chunks. Keep the
-    // same casts and limit this specialization to the tested head layouts.
+    // the activation dtype and carries that dtype across chunks. The packed
+    // kernel takes the same casts, so its state storage does not change.
     const bool float_state = state.inner.dtype() == float32;
     const bool packed_f32 = float_state && state_cast.dtype() == float32 &&
         g_cast.dtype() == float32;
     const bool packed_half = !preserve_precision &&
         (input_type == float16 || input_type == bfloat16) &&
-        (float_state || state.inner.dtype() == input_type) &&
-        Hk == 16 && (Hv == 16 || Hv == 32) && Dv == 128;
+        (float_state || state.inner.dtype() == input_type);
     const bool packed = allow_packed && !chain_parity && !has_mask &&
         T_val > 1 && Dk == 128 && Dv % 8 == 0 &&
         g.inner.ndim() == 3 && g.inner.dtype() == float32 &&

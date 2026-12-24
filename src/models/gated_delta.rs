@@ -18,7 +18,7 @@
 //! that employ hybrid transformer + linear attention architectures.
 //!
 //! Used by: Qwen3Next, Qwen3.5, Qwen4-Exp, KimiLinear, KimiK3, Glm5Next (through KimiK3's
-//! KDA layer), BailingMoeV3, Raon1Mini, Raon1Nano, OlmoHybrid
+//! KDA layer), BailingMoeV3, Raon1Mini, Raon1Nano, OlmoHybrid, Omoikane
 //!
 //! Reference: https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/kernels/gated_delta.py
 
@@ -1289,6 +1289,11 @@ fn chain_parity_enabled() -> bool {
 
 /// The C++ prefill entry also checks the gate rank and storage dtypes.
 /// Exclude parity here, before the precise branch drops the parity flag.
+///
+/// Reached by the families with a scalar gate and Dk 128: Qwen3Next, Qwen3.5,
+/// Qwen4-Exp and Omoikane. KimiLinear, KimiK3, Glm5Next, BailingMoeV3 and Raon
+/// use a vector gate, and OLMo Hybrid has Dk 96, so they keep the generic
+/// kernels.
 ///
 /// Used by: gated_delta_ops_with_parity
 fn packed_prefill_candidate(t: usize, dk: i32, dv: i32, masked: bool, chain_parity: bool) -> bool {

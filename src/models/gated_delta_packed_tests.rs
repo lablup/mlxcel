@@ -53,9 +53,11 @@ fn packed_prefill_matches_generic_output_and_state_bytes() {
     if !mlxcel_core::gated_delta_kernel_available() {
         return;
     }
-    for hv in [16, 32] {
-        for t in [2, 16, 512] {
-            let b = if t == 2 { 2 } else { 1 };
+    // (Hk, Hv, Dv): Qwen 3.5 2B, 4B and 27B, then a layout with other values
+    // for every dimension the kernel indexes by.
+    for (hk, hv, dv) in [(16, 16, 128), (16, 32, 128), (16, 48, 128), (2, 6, 24)] {
+        for t in [2, 7, 16, 512] {
+            let b = if t < 16 { 3 } else { 1 };
             for (dt, st, precise) in [
                 (dtype::FLOAT32, dtype::FLOAT32, false),
                 (dtype::FLOAT16, dtype::FLOAT32, true),
@@ -65,12 +67,12 @@ fn packed_prefill_matches_generic_output_and_state_bytes() {
                 (dtype::BFLOAT16, dtype::FLOAT32, false),
                 (dtype::BFLOAT16, dtype::BFLOAT16, false),
             ] {
-                let q = random(&[b, t, 16, 128], -0.08, 0.08, dt, 1);
-                let k = random(&[b, t, 16, 128], -0.08, 0.08, dt, 2);
-                let v = random(&[b, t, hv, 128], -0.5, 0.5, dt, 3);
+                let q = random(&[b, t, hk, 128], -0.08, 0.08, dt, 1);
+                let k = random(&[b, t, hk, 128], -0.08, 0.08, dt, 2);
+                let v = random(&[b, t, hv, dv], -0.5, 0.5, dt, 3);
                 let g = random(&[b, t, hv], 0.85, 1.0, dtype::FLOAT32, 4);
                 let beta = random(&[b, t, hv], 0.0, 1.0, dt, 5);
-                let state = random(&[b, hv, 128, 128], -0.1, 0.1, st, 6);
+                let state = random(&[b, hv, dv, 128], -0.1, 0.1, st, 6);
                 let (mut y, mut s) = (UniquePtr::null(), UniquePtr::null());
                 let (mut y_ref, mut s_ref) = (UniquePtr::null(), UniquePtr::null());
                 // SAFETY: all inputs have the unmasked scalar-gate layout.
@@ -96,7 +98,9 @@ fn packed_prefill_matches_generic_output_and_state_bytes() {
                         &mut s_ref,
                     );
                 }
-                let case = format!("T={t}, Hv={hv}, dtype={dt}, state={st}, precise={precise}");
+                let case = format!(
+                    "T={t}, Hk={hk}, Hv={hv}, Dv={dv}, dtype={dt}, state={st}, precise={precise}"
+                );
                 assert_same_bytes(&y_ref, &y, &format!("{case} output"));
                 assert_same_bytes(&s_ref, &s, &format!("{case} state"));
             }
@@ -105,24 +109,36 @@ fn packed_prefill_matches_generic_output_and_state_bytes() {
 }
 
 #[test]
-fn packed_prefill_rejects_unsupported_gates_and_bfloat16_layouts() {
+fn packed_prefill_rejects_unsupported_gates_and_dv() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !mlxcel_core::gated_delta_kernel_available() {
         return;
     }
     let x = mlxcel_core::zeros(&[1, 2, 1, 128], dtype::BFLOAT16);
     let beta = mlxcel_core::zeros(&[1, 2, 1], dtype::BFLOAT16);
-    let state = mlxcel_core::zeros(&[1, 1, 128, 128], dtype::FLOAT32);
-    for (gate, precise) in [
-        (mlxcel_core::zeros(&[1, 2, 1, 128], dtype::FLOAT32), true),
-        (mlxcel_core::zeros(&[1, 2, 1], dtype::BFLOAT16), true),
-        (mlxcel_core::zeros(&[1, 2, 1], dtype::FLOAT32), false),
+    let scalar = |dt| mlxcel_core::zeros(&[1, 2, 1], dt);
+    for (gate, dv, state, precise) in [
+        // A vector gate.
+        (
+            mlxcel_core::zeros(&[1, 2, 1, 128], dtype::FLOAT32),
+            128,
+            dtype::FLOAT32,
+            true,
+        ),
+        // A half-precision gate, and a half-precision state on the precise
+        // entry, which must not be widened or rounded.
+        (scalar(dtype::BFLOAT16), 128, dtype::FLOAT32, true),
+        (scalar(dtype::FLOAT32), 128, dtype::BFLOAT16, true),
+        // Dv that does not fill the last SIMD group.
+        (scalar(dtype::FLOAT32), 12, dtype::FLOAT32, false),
     ] {
+        let v = mlxcel_core::zeros(&[1, 2, 1, dv], dtype::BFLOAT16);
+        let state = mlxcel_core::zeros(&[1, 1, dv, 128], state);
         let (mut y, mut s) = (UniquePtr::null(), UniquePtr::null());
         // SAFETY: one head, matching q/k/v and state, scalar or vector gate.
         let packed = unsafe {
             mlxcel_core::metal_gated_delta_forward_prefill(
-                &x, &x, &x, &gate, &beta, &state, precise, &mut y, &mut s,
+                &x, &x, &v, &gate, &beta, &state, precise, &mut y, &mut s,
             )
         };
         assert!(!packed);
