@@ -156,6 +156,8 @@ pub struct Received {
     pub bytes: u64,
     /// A complete frame has not been returned by [`Transport::recv`] yet.
     pub waiting: bool,
+    /// The size of such frames that carry tensor data, not control messages.
+    pub payload: u64,
 }
 
 /// Abstract transport interface for inter-node communication.
