@@ -293,11 +293,21 @@ pub(super) fn fused_decode_projection(linears: &[&UnifiedLinear]) -> Option<Unif
 /// projection, the probe's original home) and on compute capability 12.1,
 /// where [`OFF_METAL_ROW_EXACT_QUANTIZED_ROWS`] was measured. Elsewhere (other
 /// CUDA devices, ROCm, CPU) the tests print what they measure instead, since
-/// production is gated by the exactness probe there (issue #4228).
+/// production is gated by the exactness probe there (issue #4228). For
+/// dense projections see [`verify_dense_rows_measured_exact`].
 #[cfg(test)]
 pub(super) fn verify_row_groups_measured_exact() -> bool {
-    mlxcel_core::metal_is_available()
-        || mlxcel_core::cuda_arch::cuda_compute_capability() == Some((12, 1))
+    mlxcel_core::metal_is_available() || verify_dense_rows_measured_exact()
+}
+
+/// Like [`verify_row_groups_measured_exact`], for the dense projections of a
+/// verify block: only on compute capability 12.1, where `gemv_rows` was
+/// measured. On Metal [`verify_rows`] keeps one call for the block, and a dense
+/// matmul over several rows takes another kernel than decode's single row. The
+/// exactness probe then declines speculative decoding.
+#[cfg(test)]
+pub(super) fn verify_dense_rows_measured_exact() -> bool {
+    mlxcel_core::cuda_arch::cuda_compute_capability() == Some((12, 1))
 }
 
 #[cfg(test)]

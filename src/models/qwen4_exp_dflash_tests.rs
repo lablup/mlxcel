@@ -349,15 +349,11 @@ fn dflash_verify_taps_match_chained_steps() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _qmv_wide_off = super::super::rollback_tests::QmvWideOff::enter();
     let measured = super::super::linear::verify_row_groups_measured_exact();
-    let off_metal = !mlxcel_core::metal_is_available();
+    let dense_measured = super::super::linear::verify_dense_rows_measured_exact();
     let tokens = prompt(28);
     let head = 20;
     for (label, model, must_admit) in [
-        (
-            "dense",
-            tiny_model(&fixture("model")),
-            measured && off_metal,
-        ),
+        ("dense", tiny_model(&fixture("model")), dense_measured),
         ("packed", quantized_tiny_model(&fixture("model")), measured),
     ] {
         for width in [2usize, 3, 4, 8] {
