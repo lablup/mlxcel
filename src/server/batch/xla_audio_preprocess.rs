@@ -715,14 +715,12 @@ impl Drop for AudioPreprocessStage {
     }
 }
 
-fn process_job<P: AudioFeatureProducer>(
+/// Decode one job's media and run the feature producer on it.
+fn prepare_job<P: AudioFeatureProducer>(
     producer: &mut P,
     job: AudioPreprocessJob,
-    reservation: HostMemoryReservation,
     metrics: &AudioPreprocessMetrics,
-) -> AudioPreprocessResult {
-    let started = Instant::now();
-    let job_id = job.job_id;
+) -> AudioPreprocessOutcome {
     let family = job.policy.family;
     let max_prefill_tokens = job.max_prefill_tokens;
     let max_result_bytes = job.policy.max_prepared_result_bytes_per_request;
@@ -740,7 +738,7 @@ fn process_job<P: AudioFeatureProducer>(
     } else {
         preprocess_wav_batch(&job.clips, job.policy, job.cancelled.as_ref())
     };
-    let outcome = match waveforms {
+    match waveforms {
         Err(AudioPreprocessError::Cancelled { checkpoint, .. }) => {
             AudioPreprocessOutcome::Cancelled(checkpoint)
         }
@@ -771,28 +769,26 @@ fn process_job<P: AudioFeatureProducer>(
                         reason: error.to_string(),
                     }),
                     Ok(images) => {
-                        let prepared = catch_unwind(AssertUnwindSafe(|| {
-                            producer.prepare(
-                                waveforms,
-                                job.token_ids,
-                                images,
-                                job.cancelled.as_ref(),
-                            )
-                        }));
+                        let prepared = producer.prepare(
+                            waveforms,
+                            job.token_ids,
+                            images,
+                            job.cancelled.as_ref(),
+                        );
                         match prepared {
-                            Ok(Ok(_prepared)) if job.cancelled.load(Ordering::Acquire) => {
+                            Ok(_prepared) if job.cancelled.load(Ordering::Acquire) => {
                                 AudioPreprocessOutcome::Cancelled(
                                     AudioPreprocessCheckpoint::Feature,
                                 )
                             }
-                            Ok(Ok(prepared)) if prepared.sequence_len() > max_prefill_tokens => {
+                            Ok(prepared) if prepared.sequence_len() > max_prefill_tokens => {
                                 AudioPreprocessOutcome::Failed(AudioStageError::ContextLimit {
                                     family,
                                     actual: prepared.sequence_len(),
                                     maximum: max_prefill_tokens,
                                 })
                             }
-                            Ok(Ok(prepared)) => {
+                            Ok(prepared) => {
                                 let result_bytes =
                                     prepared_prefill_host_bytes(&prepared).unwrap_or(usize::MAX);
                                 if result_bytes > max_result_bytes {
@@ -808,17 +804,10 @@ fn process_job<P: AudioFeatureProducer>(
                                     AudioPreprocessOutcome::Prepared(prepared)
                                 }
                             }
-                            Ok(Err(reason)) => {
+                            Err(reason) => {
                                 AudioPreprocessOutcome::Failed(AudioStageError::Feature {
                                     family,
                                     reason,
-                                })
-                            }
-                            Err(payload) => {
-                                // The error's own text is what the client gets.
-                                report_panic("audio feature preprocessing", payload.as_ref());
-                                AudioPreprocessOutcome::Failed(AudioStageError::FeaturePanic {
-                                    family,
                                 })
                             }
                         }
@@ -826,7 +815,27 @@ fn process_job<P: AudioFeatureProducer>(
                 }
             }
         }
-    };
+    }
+}
+
+fn process_job<P: AudioFeatureProducer>(
+    producer: &mut P,
+    job: AudioPreprocessJob,
+    reservation: HostMemoryReservation,
+    metrics: &AudioPreprocessMetrics,
+) -> AudioPreprocessResult {
+    let started = Instant::now();
+    let job_id = job.job_id;
+    let family = job.policy.family;
+    // Decoding is guarded as well: third-party decoders read the request's
+    // clips and images there, and a panic that ends this thread takes audio
+    // down until the server restarts.
+    let outcome = catch_unwind(AssertUnwindSafe(|| prepare_job(producer, job, metrics)))
+        .unwrap_or_else(|payload| {
+            // The error's own text is what the client gets.
+            report_panic("audio feature preprocessing", payload.as_ref());
+            AudioPreprocessOutcome::Failed(AudioStageError::FeaturePanic { family })
+        });
     let elapsed_micros = (started.elapsed().as_micros().min(u64::MAX as u128) as u64).max(1);
     metrics
         .preprocessing_latency_micros
