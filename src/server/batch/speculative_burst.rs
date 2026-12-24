@@ -2425,14 +2425,13 @@ fn run_dflash_burst(
 ///
 /// ## Burst vs classic semantics
 ///
-/// Unlike the classic path — which re-samples fresh logits on the
-/// *next* step after a forced close — the burst's remaining tokens were
-/// pre-computed by the round loop while the model still believed it was
-/// inside the `<think>` block. The budget enforcement still injects
-/// `</think>` at the correct boundary; the post-close tokens are the
-/// burst's own output. This is an inherent property of Option-B burst
-/// dispatch (one scheduler tick produces every token) and is documented
-/// on [`should_burst_for_sequence`].
+/// The classic path feeds the forced close back to the model, which samples
+/// its next token after it. A round loop does not: it goes on from the token
+/// the model produced, so the model still believes it is inside the
+/// `<think>` block. The budget enforcement still injects `</think>` at the
+/// correct boundary; the post-close tokens are the burst's own output. This
+/// is an inherent property of Option-B burst dispatch and is documented on
+/// [`should_burst_for_sequence`].
 pub(crate) fn apply_burst_thinking_budget(
     thinking: &mut crate::server::thinking_budget::ThinkingState,
     token: i32,
@@ -2806,9 +2805,9 @@ pub(crate) fn log_mtp_prefill_stopped() {
 // for what it costs and `try_run_burst_batched` for how a window is formed.
 //
 // Per-row early-EOS is the batched round-loop drivers' contract, stated in
-// the `round_loop_batched` module doc. The burst side of it is
-// `finalize_batched_burst_success`, which classifies each row's finish
-// reason independently.
+// the `round_loop_batched` module doc. The burst side of it is the tail of
+// `try_run_burst_batched`, which classifies each row's finish reason
+// independently.
 
 /// One finalized row of a batched burst — the per-row analogue of
 /// [`BurstFinalized`].

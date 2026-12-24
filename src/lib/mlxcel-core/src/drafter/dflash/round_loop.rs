@@ -689,11 +689,10 @@ pub struct DFlashRunOutput {
     /// Per-token log-probability data, index-aligned 1:1 with
     /// [`Self::tokens`]. Empty when the caller's [`LogprobsConfig`] is
     /// disabled (zero-overhead path); otherwise one
-    /// `Option<TokenLogprobData>` per emitted token. The server burst
-    /// path forwards this (prepended with the first bonus's logprob,
-    /// which the caller computes) to the request's finish step so
-    /// speculative responses carry the same `TokenWithLogprobs` payload
-    /// as the classic decode path.
+    /// `Option<TokenLogprobData>` per emitted token. The server reads the
+    /// same entries round by round from its observer
+    /// ([`DFlashGenerator::run_observed`]), so speculative responses carry
+    /// the same `TokenWithLogprobs` payload as the classic decode path.
     pub logprobs: Vec<Option<crate::sampling::TokenLogprobData>>,
     /// Per-round accept counts for diagnostic logging and tests.
     pub accept_lens: Vec<u32>,
@@ -1328,8 +1327,10 @@ impl DFlashGenerator {
             if let Some(policy) = &mut width_policy {
                 policy.record_round(bs, accepted, round_started.elapsed().as_secs_f64() * 1000.0);
             }
-            // After the round is timed, so the caller's work never enters the
-            // width policies' cost samples.
+            // After the round is timed: the caller's work is no part of what
+            // this width costs. A classic run hands its tokens over while the
+            // next step runs on the device, so there it costs no time either
+            // unless it outlasts that step.
             ended |= observer(
                 0,
                 &self.generated_tokens[seen..],
