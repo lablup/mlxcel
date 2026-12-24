@@ -369,6 +369,31 @@ fn flat_config_without_layer_types_takes_the_upstream_defaults() {
     assert_eq!(text.rope_theta_for_layer(3), None);
 }
 
+/// A config that ships no `layer_types` gets a default list as long as its
+/// `num_hidden_layers`, so an absurd count is refused before the list is built.
+#[test]
+fn an_absurd_layer_count_is_refused_before_the_default_layer_types() {
+    for layers in [1025, u64::MAX] {
+        let dir = tempfile::tempdir().unwrap();
+        let flat = serde_json::json!({"model_type": "muse_glimmer", "num_hidden_layers": layers});
+        std::fs::write(dir.path().join("config.json"), flat.to_string()).unwrap();
+        let err = MuseGlimmerTextModel::load(dir.path())
+            .err()
+            .expect("a refused load");
+        assert!(
+            err.contains(&format!("num_hidden_layers ({layers})")),
+            "{err}"
+        );
+    }
+
+    let mut config: MuseGlimmerConfig = serde_json::from_value(full_config_value()).unwrap();
+    config.vision_config.layer_types.clear();
+    config.validate().unwrap();
+    config.vision_config.num_hidden_layers = 1025;
+    let err = config.validate().unwrap_err();
+    assert!(err.contains("num_hidden_layers (1025)"), "{err}");
+}
+
 /// An explicit `rope_parameters` scheme resolves through the shared RoPE
 /// resolver instead of being dropped (#2384, Blaizzy/mlx-vlm#2494), and the
 /// full-attention layers stay NoPE.

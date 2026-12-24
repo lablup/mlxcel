@@ -33,7 +33,6 @@ use std::cell::RefCell;
 use std::path::Path;
 
 pub(crate) use super::muse_glimmer_cache::{MuseCache, MuseLayerCache};
-use super::muse_glimmer_config::inherit_muse_text_quantization;
 pub use super::muse_glimmer_config::{
     DEFAULT_IMAGE_END_TOKEN_ID, DEFAULT_IMAGE_PLACEHOLDER_TOKEN_ID, DEFAULT_IMAGE_START_TOKEN_ID,
     DEFAULT_IMAGE_TOKEN_ID, DEFAULT_PAD_TOKEN_ID, DEFAULT_VIDEO_TOKEN_ID, MuseGlimmerConfig,
@@ -273,51 +272,12 @@ impl MuseGlimmerTextModel {
         })
     }
 
+    /// Load the text decoder of a Muse Glimmer 1.0 or 1.5 checkpoint
+    /// directory. Vision tensors in the checkpoint are not read.
     pub fn load<P: AsRef<Path>>(model_dir: P) -> Result<(Self, MuseGlimmerTextConfig), String> {
-        let model_dir = model_dir.as_ref();
-        let config_str = std::fs::read_to_string(model_dir.join("config.json"))
-            .map_err(|e| format!("Failed to read config.json: {e}"))?;
-        let config_str = crate::models::sanitize_config_json(&config_str);
-        let mut config_value: serde_json::Value = serde_json::from_str(&config_str)
-            .map_err(|e| format!("Failed to parse config.json: {e}"))?;
-        let numerics = crate::loading::muse_glimmer_fractional_q4::prepare_glimmer_15_config(
-            model_dir,
-            &mut config_value,
-        )
-        .map_err(|err| err.to_string())?;
-        inherit_muse_text_quantization(&mut config_value)?;
-        let mut config: MuseGlimmerConfig = serde_json::from_value(config_value)
-            .map_err(|e| format!("Failed to parse config.json: {e}"))?;
-        let mut weights = crate::loading::normalize_muse_glimmer_weights(
-            crate::models::load_text_weights(model_dir, None)?,
-        )
-        .map_err(|err| err.to_string())?;
-        if let Some(numerics) = numerics {
-            config.text_config.numerics = numerics;
-            weights =
-                crate::loading::muse_glimmer_fractional_q4::convert_fractional_q4_weights(weights)
-                    .map_err(|err| err.to_string())?;
-        }
-        crate::loading::ensure_supported_muse_weight_map(&weights, &config)
-            .map_err(|err| err.to_string())?;
-        let eos_token_ids = crate::loading::read_eos_token_ids(model_dir);
-        let model = Self::from_weights(
-            &weights,
-            &config.text_config,
-            "model.language_model",
-            "lm_head",
-            if eos_token_ids.is_empty() {
-                vec![200_001, 200_008]
-            } else {
-                eos_token_ids
-            },
-            vec![
-                config.image_token_id.unwrap_or(DEFAULT_IMAGE_TOKEN_ID),
-                config.video_token_id.unwrap_or(DEFAULT_VIDEO_TOKEN_ID),
-                DEFAULT_PAD_TOKEN_ID,
-            ],
-        )?;
-        Ok((model, config.text_config))
+        crate::loading::load_muse_glimmer_text_model(model_dir.as_ref())
+            .map(|(model, config)| (model, config.text_config))
+            .map_err(|err| err.to_string())
     }
 }
 
