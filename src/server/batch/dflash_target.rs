@@ -789,9 +789,10 @@ impl DFlashTargetModel for crate::vision::Qwen4ExpVLModel {
         // holds to the single-step captures bit for bit (#4291).
         let exact = self.text_model.mtp_exactness_allows(block_size);
         if exact {
-            // Probe the narrower width the policy may step down to now, at
-            // startup, so the first request reads a memoized verdict
-            // (issue #4400). Its verdict does not gate the burst.
+            // Probe the narrower width the policy may step down to on the
+            // first call, the startup warm in `with_mtp_policy`, so no
+            // request pays for it (issue #4400; about 0.9 s on GB10). Later
+            // calls read its memoized verdict. It does not gate the burst.
             let _ = self.b1_exact_widths(block_size, true);
         }
         exact

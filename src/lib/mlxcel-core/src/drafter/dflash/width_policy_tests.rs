@@ -505,3 +505,45 @@ fn over_widths_steps_down_to_a_narrower_probed_width() {
     let widths = drive_over_widths(&mut policy, 80, qwen4_gb10_cost, |j| j == 1);
     assert!(widths.iter().all(|&w| w != 2), "{widths:?}");
 }
+
+#[test]
+fn a_repeated_paying_round_never_leaves_the_probed_list() {
+    // Issue #4400: repeating a paying round is a second way through
+    // `decide`, and the round loop verifies whatever width it returns. At
+    // every budget it must still return a classic step or a listed width
+    // that fits, never an unprobed width between, below or above them.
+    let listed = [3, 5];
+    let mut policy = ExpectedThroughputWidth::over_widths(&listed, 5).repeating_paying_rounds();
+    let cost = |width: usize| 27.5 + 8.0 * (width - 1) as f64;
+    let (mut repeats, mut drafted) = (0, 0);
+    for round in 0..600 {
+        let budget = 2 + round % 6;
+        let repeat_only = policy.last_paid && !policy.average_drafts();
+        let width = policy.decide(budget);
+        assert!(
+            width == 1 || (listed.contains(&width) && width <= budget),
+            "round {round}, budget {budget}: width {width}; {}",
+            policy.summary()
+        );
+        if width == 1 {
+            let steps = policy.classic_run_len();
+            policy.record_classic_steps(steps, Some(cost(1)));
+            continue;
+        }
+        if repeat_only {
+            repeats += 1;
+        }
+        // Long runs of rounds that accept nothing, long enough for re-tries
+        // to back off, then a short run that accepts every draft, as the
+        // Qwen4 answers of issue #4400 do: the first round of that run pays
+        // while the average still says drafting loses.
+        let accepted = if drafted % 40 >= 36 { width - 1 } else { 0 };
+        drafted += 1;
+        policy.record_round(width, accepted, cost(width));
+    }
+    assert!(
+        repeats > 0,
+        "no round was drafted only because the last one paid: {}",
+        policy.summary()
+    );
+}
