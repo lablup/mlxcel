@@ -26,7 +26,7 @@ const CUDA_OVERLAY_TREES: [&str; 3] = ["core", "cpu", "cuda"];
 /// The affine quantized-matmul sources compiled into this binary's MLX. Read
 /// at compile time, so this example rebuilds whenever they change, as
 /// `mlxcel-core` does through its `rerun-if-changed` on the overlay tree.
-const Q4_KERNEL_SOURCES: [(&str, &[u8]); 3] = [
+const Q4_KERNEL_SOURCES: [(&str, &[u8]); 4] = [
     (
         "mlx/backend/cuda/quantized/quantized.cpp",
         include_bytes!(
@@ -45,11 +45,18 @@ const Q4_KERNEL_SOURCES: [(&str, &[u8]); 3] = [
             "../../src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/qmm/qmv.cu"
         ),
     ),
+    (
+        "mlx/backend/cuda/device/qmm_sm80.cuh",
+        include_bytes!(
+            "../../src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/device/qmm_sm80.cuh"
+        ),
+    ),
 ];
 
-/// JIT module revision #923 introduced with the `cp.async` drain before the
-/// `qmm_sm80` epilogue; every pre-#923 kernel lacks it.
-const POST_923_QMM_MARKER: &str = "qmm_sm80_r2";
+/// JIT module revision of the `qmm_sm80` kernel. It has the `cp.async` drain
+/// of #923 (revision 2) and the bounded K tile prefetch of #4369 (revision 3);
+/// every pre-#923 kernel lacks it.
+const POST_923_QMM_MARKER: &str = "qmm_sm80_r3";
 
 /// Everything the reports must name about the MLX side.
 #[derive(Clone, Debug, Serialize)]
@@ -188,7 +195,7 @@ pub fn mlx_identity(mlx_enable_tf32: &'static str) -> Result<MlxIdentity, String
         mlx_commit: mlxcel_core::autotune::store::mlx_commit(),
         overlay_sha256: overlay_digest(&root)?,
         q4_kernel_sha256: q4_kernel_digest(&root)?,
-        q4_kernel_baseline: "post-#923 (qmm_sm80_r2 cp.async drain)",
+        q4_kernel_baseline: "post-#923 (qmm_sm80_r3 cp.async drain)",
         mlx_enable_tf32,
         cuda_architectures,
         device: mlxcel_core::gpu_device_name(0),

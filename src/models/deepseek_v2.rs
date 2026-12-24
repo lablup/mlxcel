@@ -19,11 +19,14 @@
 //! - Q/K with LoRA-like compression (q_lora_rank, kv_lora_rank)
 //! - Separate rope and non-rope portions (qk_rope_head_dim, qk_nope_head_dim)
 //! - Yarn RoPE for extended context
-//! - MoE with group-limited greedy routing
+//! - MoE with greedy or group-limited greedy routing on softmax scores, or the
+//!   DeepSeek-V3 sigmoid router with a correction bias (DeepSeek-VL2 27B)
 //! - Shared experts plus routed experts
 
+use crate::models::deepseek_v3;
 use crate::models::switch_layers::{
-    GroupMaskFill, GroupScore, group_mask_scores_by, validate_expert_quantization_params,
+    GroupMaskFill, GroupScore, group_mask_scores_by, moe_weighted_sum,
+    validate_expert_quantization_params,
 };
 use mlxcel_core::cache::attend_batched;
 use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode};
@@ -33,7 +36,7 @@ use mlxcel_core::row_invariant::linear_whole_block as row_linear;
 use mlxcel_core::utils::{repeat_kv, silu, slice_axis};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, concatenate};
-use mlxcel_model_spec::moe_router::{ExpertSelection, TopKWeights};
+use mlxcel_model_spec::moe_router::{DeepSeekV2Router, ExpertSelection, TopKWeights};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
@@ -75,12 +78,17 @@ pub struct ModelArgs {
     #[serde(default = "default_routed_scaling_factor")]
     pub routed_scaling_factor: f32,
 
-    /// Renormalize the selected scores instead of scaling them; see
-    /// [`TopKWeights::deepseek_v2`].
+    /// Renormalize the selected scores: instead of scaling them with the
+    /// softmax router ([`TopKWeights::deepseek_v2`]), before scaling them with
+    /// the sigmoid one.
     #[serde(default)]
     pub norm_topk_prob: bool,
 
-    /// `greedy` when absent; see [`ExpertSelection::deepseek_v2`].
+    /// `softmax` when absent; see [`DeepSeekV2Router::resolve`].
+    #[serde(default)]
+    pub scoring_func: Option<String>,
+
+    /// `greedy` when absent; see [`DeepSeekV2Router::resolve`].
     #[serde(default)]
     pub topk_method: Option<String>,
 
@@ -943,6 +951,24 @@ impl MoEGate {
     }
 }
 
+/// The gate of a MoE block, by the router its config declares
+/// ([`DeepSeekV2Router`]).
+enum MoERouter {
+    Softmax(MoEGate),
+    /// Its combine weights are f32.
+    CorrectedSigmoid(deepseek_v3::MoEGate),
+}
+
+impl MoERouter {
+    /// The picked experts of each token and their combine weights.
+    fn forward(&self, x: &MlxArray) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        match self {
+            Self::Softmax(gate) => gate.forward(x),
+            Self::CorrectedSigmoid(gate) => gate.forward(x),
+        }
+    }
+}
+
 // Simplified MoE - no sorted_indices optimization (hardcoded false)
 // Kept local: forward() uses sorted_indices=false, different from shared SwitchLinear
 enum SwitchLinear {
@@ -1020,7 +1046,7 @@ impl SwitchGLU {
 }
 
 struct MoEBlock {
-    gate: MoEGate,
+    gate: MoERouter,
     experts: SwitchGLU,
     shared_experts: Option<DenseMLP>,
 }
@@ -1051,10 +1077,8 @@ impl MoEBlock {
             self.experts.forward(x, &indices)
         };
 
-        // Weighted sum over experts: [B, L, k, D] * [B, L, k, 1] -> sum over k -> [B, L, D]
-        let scores_expanded = mlxcel_core::expand_dims(&scores, -1);
-        let weighted = mlxcel_core::multiply(&y, &scores_expanded);
-        let mut result = mlxcel_core::sum_axis(&weighted, -2, false);
+        // [B, L, k, D] and [B, L, k] -> [B, L, D], in the residual's dtype.
+        let mut result = moe_weighted_sum(&y, &scores, mlxcel_core::array_dtype(x));
 
         // Add shared experts if present
         if let Some(ref shared) = self.shared_experts {
@@ -1550,6 +1574,15 @@ fn load_moe_block(weights: &WeightMap, args: &ModelArgs, prefix: &str) -> Result
     let n_routed = args.n_routed_experts.unwrap_or(1);
 
     let gate_weight = get_weight_copy(weights, &format!("{}.gate.weight", prefix))?;
+    // The rows index the experts and add to the bias. A mismatch would abort,
+    // or broadcast, at the first forward.
+    let gate_shape = mlxcel_core::array_shape(&gate_weight);
+    if gate_shape.len() != 2 || usize::try_from(gate_shape[0]) != Ok(n_routed) {
+        return Err(format!(
+            "{prefix}.gate.weight has shape {gate_shape:?}; expected one row for each of the \
+             {n_routed} n_routed_experts"
+        ));
+    }
     let top_k = args.num_experts_per_tok.unwrap_or(1);
     // `argpartition` throws past the bridge on a pick count out of range.
     if !(1..=n_routed).contains(&top_k) {
@@ -1558,27 +1591,57 @@ fn load_moe_block(weights: &WeightMap, args: &ModelArgs, prefix: &str) -> Result
              {n_routed}"
         ));
     }
-    let selection = match args.topk_method.as_deref() {
-        // DeepSeek-VL2 27B: a sigmoid router with a correction bias, which
-        // this gate does not implement. It keeps the plain top-k (#4303).
-        Some("noaux_tc") => ExpertSelection::Greedy,
-        method => ExpertSelection::deepseek_v2(
-            method.unwrap_or("greedy"),
-            args.n_group.unwrap_or(1),
-            args.topk_group.unwrap_or(1),
-            n_routed,
-            top_k,
-        )?,
-    };
-    let gate = MoEGate {
-        weight: gate_weight,
+    let router = DeepSeekV2Router::resolve(
+        args.scoring_func.as_deref(),
+        args.topk_method.as_deref(),
+        args.n_group.unwrap_or(1),
+        args.topk_group.unwrap_or(1),
+        n_routed,
         top_k,
-        selection,
-        weights: TopKWeights::deepseek_v2(
-            args.norm_topk_prob,
-            top_k,
-            f64::from(args.routed_scaling_factor),
-        ),
+    )?;
+    let bias_name = format!("{prefix}.gate.e_score_correction_bias");
+    let gate = match router {
+        DeepSeekV2Router::Softmax(selection) => {
+            if weights.contains_key(&bias_name) {
+                return Err(format!(
+                    "{bias_name}: the checkpoint ships a correction bias, but its config \
+                     declares the deepseek_v2 softmax router, which has none"
+                ));
+            }
+            MoERouter::Softmax(MoEGate {
+                weight: gate_weight,
+                top_k,
+                selection,
+                weights: TopKWeights::deepseek_v2(
+                    args.norm_topk_prob,
+                    top_k,
+                    f64::from(args.routed_scaling_factor),
+                ),
+            })
+        }
+        DeepSeekV2Router::CorrectedSigmoid {
+            n_group,
+            topk_group,
+        } => {
+            let bias = get_weight_copy(weights, &bias_name)?;
+            let shape = mlxcel_core::array_shape(&bias);
+            if shape != gate_shape[..1] {
+                return Err(format!(
+                    "{bias_name} has shape {shape:?}; expected one entry for each of the \
+                     {n_routed} n_routed_experts"
+                ));
+            }
+            MoERouter::CorrectedSigmoid(deepseek_v3::MoEGate {
+                weight: gate_weight,
+                e_score_correction_bias: bias,
+                top_k: top_k as i32,
+                n_routed_experts: n_routed as i32,
+                routed_scaling_factor: args.routed_scaling_factor,
+                n_group: n_group as i32,
+                topk_group: topk_group as i32,
+                norm_topk_prob: args.norm_topk_prob,
+            })
+        }
     };
 
     let experts = load_switch_glu(
