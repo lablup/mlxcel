@@ -585,6 +585,10 @@ dense_fixture!(EXAONE, "exaone", true);
 // family added as a table row, frozen once the family ran on a real checkpoint.
 // Mistral: the Llama forward, untied, `sliding_window = null`.
 dense_fixture!(MISTRAL, "mistral", true);
+// Ministral 3 (#4282): the `mistral3` wrapper over the Llama forward with YaRN,
+// an untied head declared at the wrapper root, and the query scale on every
+// layer.
+dense_fixture!(MINISTRAL3_TINY, "ministral3-tiny", true);
 // ERNIE 4.5: Llama with interleaved RoPE, tied.
 dense_fixture!(ERNIE4_5, "ernie4_5", true);
 // EXAONE 4: post-norm blocks, per-head q/k RMSNorm before RoPE, llama3 RoPE.
@@ -609,6 +613,7 @@ dense_fixture!(GEMMA4_E2B_TINY, "gemma4-e2b-tiny", true);
 #[cfg(test)]
 const DENSE_FAMILY_FIXTURES: &[&ArchFixture] = &[
     &MISTRAL,
+    &MINISTRAL3_TINY,
     &ERNIE4_5,
     &EXAONE4,
     &HUNYUAN_V1_DENSE,
@@ -954,6 +959,7 @@ pub(crate) static REGISTERED: &[&ArchFixture] = &[
     &INTERNLM3,
     &EXAONE,
     &MISTRAL,
+    &MINISTRAL3_TINY,
     &ERNIE4_5,
     &EXAONE4,
     &HUNYUAN_V1_DENSE,

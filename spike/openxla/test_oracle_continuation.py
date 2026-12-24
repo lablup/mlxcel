@@ -54,7 +54,7 @@ class Gemma4LayoutTests(unittest.TestCase):
             "model.embed_audio.embedding_projection.weight": None,
         }
         for name, want in cases.items():
-            self.assertEqual(oc._gemma4_tensor_name(name), want, name)
+            self.assertEqual(oc._wrapped_tensor_name(name), want, name)
 
     def test_the_expert_bank_fuses_gate_then_up(self) -> None:
         e, i, h = 2, 3, 4

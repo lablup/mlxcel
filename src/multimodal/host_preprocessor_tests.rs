@@ -235,6 +235,25 @@ fn xla_loader_keeps_text_and_unqualified_vlm_image_capability_false() {
     }
 }
 
+/// Ministral 3 runs as text on OpenXLA (#4282); its Pixtral tower is not
+/// qualified, so an image request keeps the "does not support image input"
+/// refusal its callers raise on `None`.
+#[test]
+fn xla_loader_keeps_ministral3_image_capability_false() {
+    let model_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        model_dir.path().join("config.json"),
+        r#"{"model_type":"mistral3","text_config":{"model_type":"ministral3"},
+            "vision_config":{"model_type":"pixtral"}}"#,
+    )
+    .unwrap();
+    assert!(
+        load_xla_image_preprocessor(model_dir.path())
+            .unwrap()
+            .is_none()
+    );
+}
+
 /// Qwen2-VL is qualified for the XLA vision path but has no MLX fallback, so a
 /// build without `xla-iree` has no way to embed its images. The loader reports
 /// that as a build-configuration error instead of downgrading capability to

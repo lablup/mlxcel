@@ -73,7 +73,7 @@ Compiled VMFB artifacts are cached per user under `${MLXCEL_CACHE_DIR:-$HOME/.ca
 
 The StableHLO emitter and IREE runtime cover:
 
-- **Dense decoders**: declarative family table covering Llama, Mistral, Qwen 2/2.5/3, Gemma 2/3/3n/4 (including Gemma 4 E2B/E4B KV sharing and per-layer input embeddings), MiniCPM, Seed-OSS / MiMo / InternLM3, EXAONE / EXAONE 4, Granite, Cohere / Cohere2, StableLM, StarCoder2, ERNIE 4.5, Hunyuan v1 Dense, OLMo and GLM-4, with YaRN and generalized LongRoPE scaling.
+- **Dense decoders**: declarative family table covering Llama, Mistral, Ministral 3 and Devstral Small 2 (text only), Qwen 2/2.5/3, Gemma 2/3/3n/4 (including Gemma 4 E2B/E4B KV sharing and per-layer input embeddings), MiniCPM, Seed-OSS / MiMo / InternLM3, EXAONE / EXAONE 4, Granite, Cohere / Cohere2, StableLM, StarCoder2, ERNIE 4.5, Hunyuan v1 Dense, OLMo and GLM-4, with YaRN and generalized LongRoPE scaling.
 - **MoE and MLA decoders**: shared MoE routing and packed expert emitters covering Mixtral, Qwen MoE, Llama 4 (chunked attention and top-1 routed MoE), Gemma 4 26B-A4B (parallel dense + routed MoE), gpt-oss (attention sinks and clamped SwiGLU experts) and MLA + MoE families.
 - **SSM, recurrent and hybrid decoders**: Mamba / Mamba2, Jamba, Falcon-H1, Nemotron-H, PLaMo 2, RecurrentGemma (RG-LRU), RWKV-7, Kimi Linear, Qwen3-Next (gated delta) and short-conv hybrids (LFM2, LFM2-MoE, GraniteMoeHybrid).
 - **Vision and audio paths (prepared-prefill)**: LLaVA, Molmo / Molmo 2, Qwen2-VL, Qwen2.5-VL (windowed vision attention), Qwen3-VL (with DeepStack mergers), Youtu-VL, Gemma 3 VLM, Gemma 3n audio and Phi-4 audio.

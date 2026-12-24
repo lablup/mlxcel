@@ -30,7 +30,9 @@
 //!   whole causal context. `layer_types` overrides that per layer
 //!   ([`chunked_layers`]).
 //! - **Attention temperature tuning.** A NoPE layer scales its queries by
-//!   [`temperature_scale`] of the absolute position.
+//!   [`temperature_scale`] of the absolute position. Ministral 3 scales every
+//!   layer by the same curve without the `+ 1` on the position; both are
+//!   [`query_scale`].
 //! - **MoE schedule.** `moe_layers` lists the MoE layers; without it every
 //!   `interleave_moe_layer_step`-th layer is one ([`interleaved_moe_layer`]).
 //!
@@ -196,14 +198,36 @@ pub fn moe_layer_mask(
     }
 }
 
-/// The NoPE-layer query scale at absolute position `pos`:
-/// `log1p(floor((pos + 1) / floor_scale)) * attn_scale + 1`, in the f32
-/// operation order of Hugging Face `Llama4TextAttention` (the position is
-/// widened to f32 before the division).
+/// What Llama 4 adds to the position before it divides by `floor_scale`.
+pub const LLAMA4_POSITION_OFFSET: usize = 1;
+
+/// What Ministral 3 adds to the position: nothing (Hugging Face
+/// `_get_llama_4_attn_scale` divides the position itself).
+pub const MINISTRAL3_POSITION_OFFSET: usize = 0;
+
+/// The position-dependent query scale of Llama 4 and Ministral 3:
+/// `ln(1 + floor((pos + position_offset) / floor_scale)) * attn_scale + 1`,
+/// in f32 with the position widened before the division.
+///
+/// It is exactly 1 while `pos + position_offset < floor_scale`. For
+/// Ministral 3 `floor_scale` is `original_max_position_embeddings` and
+/// `attn_scale` is `llama_4_scaling_beta`.
+///
+/// Used by: [`temperature_scale`], the MLX `get_llama4_attn_scale` (Ministral
+/// 3, Mistral 4 and the models that share it), and the OpenXLA emitter's
+/// `temperature_qscale` tests.
+#[must_use]
+pub fn query_scale(pos: usize, position_offset: usize, floor_scale: usize, attn_scale: f32) -> f32 {
+    let steps = ((pos as f32 + position_offset as f32) / floor_scale as f32).floor();
+    (1.0 + steps).ln() * attn_scale + 1.0
+}
+
+/// The Llama 4 NoPE-layer query scale at absolute position `pos`:
+/// [`query_scale`] at [`LLAMA4_POSITION_OFFSET`], as Hugging Face
+/// `Llama4TextAttention`.
 #[must_use]
 pub fn temperature_scale(pos: usize, floor_scale: usize, attn_scale: f32) -> f32 {
-    let steps = ((pos as f32 + 1.0) / floor_scale as f32).floor();
-    steps.ln_1p() * attn_scale + 1.0
+    query_scale(pos, LLAMA4_POSITION_OFFSET, floor_scale, attn_scale)
 }
 
 #[cfg(test)]
@@ -223,6 +247,22 @@ mod tests {
         assert!((s(8192) - ln2).abs() < 1e-7, "{}", s(8192));
         let ln3 = 1.0 + 0.1 * 3f32.ln();
         assert!((s(2 * 8192 - 1) - ln3).abs() < 1e-7);
+    }
+
+    /// Ministral 3 steps at the threshold itself and Llama 4 one position
+    /// before it, so swapping the two offsets fails here.
+    #[test]
+    fn query_scale_steps_at_each_familys_offset() {
+        let n = 16_384;
+        let ln = |k: f32| 1.0 + 0.1 * k.ln();
+        let ministral = |pos| query_scale(pos, MINISTRAL3_POSITION_OFFSET, n, 0.1);
+        assert_eq!(ministral(n - 1), 1.0);
+        assert!((ministral(n) - ln(2.0)).abs() < 1e-7);
+        assert!((ministral(2 * n - 1) - ln(2.0)).abs() < 1e-7);
+        assert!((ministral(2 * n) - ln(3.0)).abs() < 1e-7);
+        let llama = |pos| temperature_scale(pos, n, 0.1);
+        assert_eq!(llama(n - 2), 1.0);
+        assert!((llama(n - 1) - ln(2.0)).abs() < 1e-7);
     }
 
     #[test]

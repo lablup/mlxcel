@@ -133,16 +133,28 @@ fn arguments(mlir: &str) -> Vec<(Vec<usize>, String)> {
 /// and cache are random and depend only on the argument shapes; the cached
 /// rows past each length are random too, so an unmasked read shows.
 fn logits(mlir: &str, rows: &[(usize, usize)]) -> Vec<f32> {
+    logits_with(mlir, rows, |_, value| value)
+}
+
+/// [`logits`] with each argument passed through `edit`, which sees its `loc`.
+pub(super) fn logits_with(
+    mlir: &str,
+    rows: &[(usize, usize)],
+    edit: impl Fn(&str, Tensor) -> Tensor,
+) -> Vec<f32> {
     let mut random = Random(0x9E37_79B9_7F4A_7C15);
     let per_row = |shape: Vec<usize>, f: fn(&(usize, usize)) -> usize| {
         Tensor::new(shape, rows.iter().map(|r| f(r) as f32).collect())
     };
     let args = arguments(mlir)
         .into_iter()
-        .map(|(shape, loc)| match loc.as_str() {
-            "token" => per_row(shape, |r| r.0),
-            "pos" | "cache_len" => per_row(shape, |r| r.1),
-            _ => random.tensor(shape),
+        .map(|(shape, loc)| {
+            let value = match loc.as_str() {
+                "token" => per_row(shape, |r| r.0),
+                "pos" | "cache_len" => per_row(shape, |r| r.1),
+                _ => random.tensor(shape),
+            };
+            edit(&loc, value)
         })
         .collect();
     let mut eval = Eval::new(mlir, args);
@@ -161,7 +173,7 @@ fn logits(mlir: &str, rows: &[(usize, usize)]) -> Vec<f32> {
 }
 
 /// The worst elementwise difference relative to the largest logit.
-fn relative_error(got: &[f32], want: &[f32]) -> f32 {
+pub(super) fn relative_error(got: &[f32], want: &[f32]) -> f32 {
     assert_eq!(got.len(), want.len());
     let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
     assert!(scale > 1e-2 && scale.is_finite(), "a real signal: {scale}");
