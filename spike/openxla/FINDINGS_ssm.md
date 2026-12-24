@@ -838,7 +838,8 @@ The f16 slowdown from #4382 is in a projection that change moved to f32. The key
 | checkpoint vocabulary, B=4 | 5.02 | 80.1 | 4.70 | 82.6 |
 | original IDs, B=4 | 5.03 | 78.7 | 4.70 | 82.9 |
 | staggered lengths and `--cancel 2`, B=4 | 5.03 | 79.6 | 4.70 | 82.6 |
-| staggered lengths, B=8 | not run | 97.3 | not run | 98.5 |
+| staggered lengths, B=8, 8 requests | not run | 97.3 | not run | 98.5 |
+| staggered lengths, B=8, 16 requests | not run | 99.4 | not run | 100.6 |
 
 Every request matched its sequential run at f32 and at f16, with one exception that the change did not cause: at f16 with the checkpoint vocabulary all eight requests leave the sequential tokens at step 4, before and after. That step is the near-tie recorded in the M3 Ultra section above, where the sequential graph picks the other token. The ragged gap there is 0.0003.
 
