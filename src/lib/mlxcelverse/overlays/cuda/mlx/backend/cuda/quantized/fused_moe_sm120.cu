@@ -64,7 +64,14 @@
 #include <stdexcept>
 #include <type_traits>
 
-#if defined(CUTLASS_ARCH_MMA_SM120_SUPPORTED) || defined(CUTLASS_ARCH_MMA_SM121_SUPPORTED)
+// CUTLASS defines CUTLASS_ARCH_MMA_SM12x_SUPPORTED from the nvcc version
+// alone, so it is true in an sm_80/90/100-only build too. The build sets
+// MLXCEL_MOE_SM12X_TARGET on this file only when a 12.x target is listed,
+// and then also compiles it for `120a`/`121a`, the targets on which the
+// block-scaled NVFP4 MMA is enabled (src/lib/mlxcelverse/CMakeLists.txt).
+#if defined(MLXCEL_MOE_SM12X_TARGET) &&      \
+    (defined(CUTLASS_ARCH_MMA_SM120_SUPPORTED) || \
+     defined(CUTLASS_ARCH_MMA_SM121_SUPPORTED))
 #define MLXCEL_MOE_SM12X 1
 #include <cute/tensor.hpp>
 #include <cutlass/detail/sm100_blockscaled_layout.hpp>
