@@ -1058,7 +1058,8 @@ fn the_observers_break_ends_a_run_with_its_round() {
         assert_eq!(seen, expected[..calls]);
         assert_eq!(tokens, seen.concat());
         let (target, _drafter) = gen_.into_parts();
-        assert_eq!(*target.call_count.borrow(), calls - 1, "{calls} calls");
+        // The prefill, then one verify per round.
+        assert_eq!(*target.call_count.borrow(), calls, "no round follows");
     }
 }
 

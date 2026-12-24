@@ -2178,7 +2178,8 @@ mod tests {
     fn the_observer_ends_a_row_and_leaves_the_others_unchanged() {
         const ROUND: usize = 2;
         let run = |ending: &[usize], before: &[usize]| {
-            // Row `r` gets `r + 1` proposals right each round.
+            // Row `r` gets `r + 1` proposals right each round, and the target
+            // commits the fewest of any row: two tokens with the bonus.
             let drafter = SyntheticBatchedDrafter::new(|bonus: &[i32], bs: usize| {
                 bonus
                     .iter()
@@ -2229,10 +2230,7 @@ mod tests {
         assert!(whole_calls > ROUND);
         assert!(whole.iter().all(|row| row.len() == 19));
         for row in 0..3 {
-            for (ending, before, left) in [
-                (vec![row], vec![], ROUND * (row + 2)),
-                (vec![], vec![row], 0),
-            ] {
+            for (ending, before, left) in [(vec![row], vec![], ROUND * 2), (vec![], vec![row], 0)] {
                 let mut expected = whole.clone();
                 expected[row].truncate(left);
                 assert_eq!(

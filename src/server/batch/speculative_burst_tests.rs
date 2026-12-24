@@ -2628,11 +2628,10 @@ fn mtp_family_gate_admits_nemotron_h_and_its_omni_wrapper() {
 
 // ── Burst timings (issue #1592) ───────────────────────────────────────────────
 //
-// The burst runs every verify round before a token reaches the sequence, so
-// the first-token stamp must be supplied (the prefill's end), not taken when
-// the finished vector is replayed. These pin the bookkeeping that
-// `stream_burst_tokens` relies on; the drivers' derivation of
-// `prefill_end` is arithmetic on timers the round loops already keep.
+// A burst streams its first token when the prefill ends (issue #4403), and that
+// call stamps the instant which splits prompt time from generation time. These
+// pin the bookkeeping behind the stamp, with a supplied instant so that no test
+// has to sleep.
 
 /// Backdate `created_at` so the split is measurable without sleeping.
 fn backdated_sequence(age: std::time::Duration) -> (SequenceInfo, mpsc::Receiver<GenerateEvent>) {
