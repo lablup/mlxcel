@@ -225,6 +225,42 @@ pub(crate) fn clamp_uniform_acceptance(
     clamped
 }
 
+/// Set the accept count of each row that ended in an earlier round so that the
+/// row follows the live row that is furthest along (issue #4403).
+///
+/// An ended row stays in the batch, and what a round keeps of its block is
+/// nobody's output. The shared cache is as long as its longest row, so a row
+/// that went on with its own walk could pass the live rows, by up to a block a
+/// round, and lengthen the cache every one of them attends over. Following them
+/// also keeps the round uniform, and its rollback cheap, once the rows are
+/// level.
+///
+/// `row_valid_ends[r]` is row `r`'s valid length before the round, which adds
+/// `accepted[r] + 1`. The live rows' counts are left alone, and nothing changes
+/// when no row is live.
+///
+/// Used by: the per-row arm of [`DFlashBatchedGenerator::run_batched_observed`].
+fn follow_live_rows(
+    accepted: &mut [usize],
+    row_valid_ends: &[i32],
+    finished: &[bool],
+    block_size: usize,
+) {
+    debug_assert_eq!(accepted.len(), row_valid_ends.len());
+    debug_assert_eq!(accepted.len(), finished.len());
+    let Some(front) = (0..accepted.len())
+        .filter(|&r| !finished[r])
+        .map(|r| row_valid_ends[r] + accepted[r] as i32 + 1)
+        .max()
+    else {
+        return;
+    };
+    for r in (0..accepted.len()).filter(|&r| finished[r]) {
+        let gap = usize::try_from(front - row_valid_ends[r] - 1).unwrap_or(0);
+        accepted[r] = gap.min(block_size.saturating_sub(1));
+    }
+}
+
 /// Per-row argmax over a `[B, seq_len, vocab]` logits tensor.
 ///
 /// Returns `out[b][s]` = argmax of `logits[b, s, :]` for each (batch,
@@ -846,16 +882,17 @@ impl DFlashBatchedGenerator {
             // ---- Accept (uniform clamp or per-row, issue #2442) ----
             // The clamp arm commits the shortest live row's accept into the
             // rectangular caches before any token is emitted. The per-row arm
-            // commits each row's own walk count; the target compacts its
-            // per-row cache prefixes and replays GDN state in the rollback
-            // below. `clamped_rounds` stays 0 on the per-row arm.
-            if !per_row
-                && clamp_uniform_acceptance(
-                    &mut accepted_per_row,
-                    &mut new_tokens_per_row,
-                    &finished,
-                )
-            {
+            // commits each live row's own walk count, and an ended row follows
+            // the live ones; the target compacts its per-row cache prefixes and
+            // replays GDN state in the rollback below. `clamped_rounds` stays 0
+            // on the per-row arm.
+            if per_row {
+                follow_live_rows(&mut accepted_per_row, &row_valid_ends, &finished, bs);
+            } else if clamp_uniform_acceptance(
+                &mut accepted_per_row,
+                &mut new_tokens_per_row,
+                &finished,
+            ) {
                 clamped_rounds += 1;
             }
             for r in 0..batch_size {
@@ -1228,6 +1265,23 @@ mod tests {
         assert_eq!(new_tokens, vec![vec![10], vec![40]]);
     }
 
+    /// Two rows in blocks of 4: `(accepted, row_valid_ends, finished, expected)`.
+    #[test]
+    fn follow_live_rows_levels_an_ended_row_with_the_front() {
+        for (name, accepted, ends, finished, expected) in [
+            ("level", [3, 1], [10, 10], [true, false], [1, 1]),
+            ("behind", [0, 1], [8, 10], [true, false], [3, 1]),
+            ("far behind", [0, 3], [2, 10], [true, false], [3, 3]),
+            ("ahead", [3, 1], [15, 10], [true, false], [0, 1]),
+            ("both live", [3, 1], [15, 10], [false, false], [3, 1]),
+            ("none live", [3, 1], [15, 10], [true, true], [3, 1]),
+        ] {
+            let mut got = accepted;
+            follow_live_rows(&mut got, &ends, &finished, 4);
+            assert_eq!(got, expected, "{name}");
+        }
+    }
+
     // ============================================================
     // Synthetic target + drafter test fixtures (batched)
     //
@@ -1267,6 +1321,8 @@ mod tests {
         /// Tests inspect to confirm per-row rollback was called with
         /// the right shape.
         rollback_events: Rc<Cell<Vec<(Vec<i32>, i32)>>>,
+        /// Take per-row accepts, recorded in `rollback_events` too.
+        per_row_accepts: bool,
     }
 
     impl SyntheticTarget {
@@ -1278,6 +1334,7 @@ mod tests {
                 argmax_fn: Box::new(argmax_fn),
                 concat_hidden_dim,
                 rollback_events: Rc::new(Cell::new(Vec::new())),
+                per_row_accepts: false,
             }
         }
 
@@ -1385,6 +1442,40 @@ mod tests {
             }
             // Sanity probe on the verify_out shape.
             debug_assert_eq!(verify_out.verify_len, block_size);
+            let mut ev = self.rollback_events.take();
+            ev.push((accepted.to_vec(), block_size));
+            self.rollback_events.set(ev);
+        }
+
+        fn supports_per_row_accepts(&self) -> bool {
+            self.per_row_accepts
+        }
+
+        fn row_layout_supported(&self, _caches: &[Self::Cache]) -> bool {
+            self.per_row_accepts
+        }
+
+        fn batch_cache_offset(caches: &[Self::Cache]) -> i32 {
+            caches[0].offset
+        }
+
+        fn rollback_partial_batched_rows(
+            &self,
+            caches: &mut [Self::Cache],
+            _verify_out: &Self::VerifyOut,
+            accepted: &[i32],
+            row_valid_ends_pre: &[i32],
+            block_size: i32,
+        ) {
+            let end = row_valid_ends_pre
+                .iter()
+                .zip(accepted)
+                .map(|(end, accepted)| end + accepted + 1)
+                .max()
+                .expect("a window has rows");
+            for c in caches.iter_mut() {
+                c.offset = end;
+            }
             let mut ev = self.rollback_events.take();
             ev.push((accepted.to_vec(), block_size));
             self.rollback_events.set(ev);
@@ -2241,6 +2332,55 @@ mod tests {
             }
         }
         assert_eq!(run(&[0, 1, 2], &[]).1, ROUND, "no round after the last row");
+    }
+
+    /// Issue #4403: an ended row whose drafts keep matching must not lengthen
+    /// the cache the live rows attend over. It follows the live row instead,
+    /// and the statistics still report its walk.
+    #[test]
+    fn an_ended_row_does_not_outgrow_the_live_rows() {
+        // Row 0 gets every proposal right, row 1 none.
+        let drafter = SyntheticBatchedDrafter::new(|bonus: &[i32], bs: usize| {
+            vec![
+                (1..bs as i32).map(|s| bonus[0] + s).collect(),
+                vec![900; bs - 1],
+            ]
+        });
+        let mut target = SyntheticTarget::new(1, |_r, _s, prev| prev + 1);
+        target.per_row_accepts = true;
+        let mut caches = [SyntheticCache { offset: 10 }];
+        let out = DFlashBatchedGenerator::new(Box::new(drafter), SamplingConfig::greedy(), 4, 0)
+            .with_per_row_accepts(true)
+            .run_batched_observed(
+                &target,
+                &EmbedOnlyLm,
+                &mut caches,
+                &[100, 300],
+                ffi::zeros(&[2, 1, 1], crate::dtype::FLOAT32),
+                &[],
+                20,
+                &[vec![1], vec![2]],
+                &mut |row, _, _| {
+                    if row == 0 {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                },
+            )
+            .expect("synthetic batched round loop must not fail");
+        assert_eq!(out.tokens[0], [101, 102, 103, 104]);
+        assert_eq!(out.tokens[1], (301..320).collect::<Vec<_>>());
+        assert_eq!(out.accept_lens[0][..3], [3, 3, 3]);
+        // Row 0 keeps 4 positions in the round that ends it, then one a round,
+        // as row 1 does.
+        let rollbacks: Vec<Vec<i32>> = target.rollback_events().into_iter().map(|e| e.0).collect();
+        assert!(rollbacks.len() > 10, "{} rounds", rollbacks.len());
+        assert_eq!(rollbacks[0], [3, 0]);
+        assert!(
+            rollbacks[1..].iter().all(|kept| kept == &[0, 0]),
+            "{rollbacks:?}"
+        );
     }
 
     #[test]

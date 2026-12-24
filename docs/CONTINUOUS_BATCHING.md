@@ -1001,7 +1001,9 @@ policy (#2851). The round then commits each row's own accept count (#2442):
 the attention KV caches are compacted to per-row contiguous valid prefixes,
 queries and keys rotate at each row's logical positions with the row's stale
 gap masked, and each GDN layer replays its state over that row's accepted
-prefix. `MLXCEL_DFLASH_PER_ROW_ACCEPTS=0` restores the uniform clamp, which a
+prefix. A row that has ended follows the live row that is furthest along (#4403),
+so it does not pull ahead and lengthen the cache the others attend over.
+`MLXCEL_DFLASH_PER_ROW_ACCEPTS=0` restores the uniform clamp, which a
 quantized or paged KV cache also selects automatically. On an M3 Ultra the
 per-row arm measured 1.397x the clamp's B = 4 aggregate throughput (committed
 accepts 1.036 against 0.323 per row-round); the drafter's context is still a
