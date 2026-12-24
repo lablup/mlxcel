@@ -108,6 +108,17 @@ fn legacy_burst_takes_the_prefill_capture_for_every_mtp_arm() {
         user_requested_explicit_kind: true,
     };
     assert!(!legacy_burst_takes_prefill_capture(&qwen4, &dflash));
+    // A block width below 2 drafts nothing, so no burst fills a capture.
+    let width_one = crate::server::SpeculativeDispatch::Mtp {
+        draft_model_path: dir.path().to_path_buf(),
+        block_size: 1,
+        block_size_source: crate::cli::draft_block_policy::BlockSizeSource::Override,
+        user_requested_explicit_kind: true,
+    };
+    assert!(!legacy_burst_takes_prefill_capture(
+        sched.engine.model(),
+        &width_one
+    ));
 }
 
 /// A raw completion chain adopts the prompt-end entry the burst captured

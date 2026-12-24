@@ -198,8 +198,7 @@ impl BatchScheduler {
                 "prompt-cache: a speculative (--model-draft) chat turn stores no history-boundary \
                  snapshot, and no end-of-generation entry either (its decode-written rows \
                  reproduce no cold run), so the next chat turn resumes from a boundary snapshot an \
-                 earlier request stored or prefills cold; raw completion chains still reuse the \
-                 end-of-generation entry (logged once per process)"
+                 earlier request stored or prefills cold (logged once per process)"
             );
         }
     }
