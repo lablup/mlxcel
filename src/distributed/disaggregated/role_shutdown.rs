@@ -125,10 +125,7 @@ pub(super) fn refuse_prefill(router: &str, frame: TransportMessage) -> Option<An
         return None;
     }
     let request = PrefillRequestFrame::decode(&payload).ok()?;
-    // The same check the serving path makes before it trusts `reply_to`.
-    if request.reply_to != router {
-        return None;
-    }
+    let request = request.accepted_from(router)?;
     error_result(
         request.request_id,
         request.reply_to,

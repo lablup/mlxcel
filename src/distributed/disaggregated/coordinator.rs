@@ -517,10 +517,9 @@ impl ServingCoordinator {
 
             // Also on a node that only rejects: every answer goes to the peer
             // that asked, never to an address its frame names.
-            if request.reply_to != router {
-                tracing::warn!("prefill role: return listener differs from authenticated router");
+            let Some(request) = request.accepted_from(&router) else {
                 continue;
-            }
+            };
 
             // Node-level rejection for a model-owned paged family (#708): return a
             // clean per-request error frame and keep serving, rather than driving a

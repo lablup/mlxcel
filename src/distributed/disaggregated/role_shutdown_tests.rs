@@ -119,12 +119,20 @@ pub(super) fn reserve(
 }
 
 pub(super) fn prefill_request(request_id: u64, prompt_tokens: Vec<i32>) -> TransportMessage {
+    prefill_request_for(ROUTER, request_id, prompt_tokens)
+}
+
+fn prefill_request_for(
+    reply_to: &str,
+    request_id: u64,
+    prompt_tokens: Vec<i32>,
+) -> TransportMessage {
     PrefillRequestFrame {
         request_id,
         prompt_tokens,
         sampling: sampling_to_serializable(&SamplingConfig::greedy()),
         max_tokens: 8,
-        reply_to: ROUTER.to_owned(),
+        reply_to: reply_to.to_owned(),
         decode_target: None,
     }
     .encode()
@@ -678,6 +686,74 @@ fn a_prefill_node_answers_only_the_sender() {
         );
         status.expect("a requested stop is not an error");
     });
+}
+
+/// A router bound to every interface names an unspecified IP as its return
+/// address (#4427). It gets its answers, and the decode node gets the address
+/// the request came from. Another port or another concrete IP is refused, before
+/// the stop and after it.
+#[test]
+fn a_prefill_node_answers_a_router_bound_to_every_interface() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut scheduler = cycle_llama_scheduler_for_tests();
+    for (identity, unspecified, refused) in [
+        (
+            ROUTER,
+            "0.0.0.0:9870",
+            ["0.0.0.0:9871", "127.0.0.1:9871", "127.0.0.2:9870"],
+        ),
+        (
+            "[::1]:9870",
+            "[::]:9870",
+            ["[::]:9871", "[::1]:9871", "[::2]:9870"],
+        ),
+    ] {
+        run(async {
+            let net = MockRouter::new();
+            let router = endpoint(&net, identity).await;
+            let mut others = Vec::new();
+            for address in refused.into_iter().chain([unspecified]) {
+                others.push(endpoint(&net, address).await);
+            }
+            let decode = endpoint(&net, "decode").await;
+            let prefill = node(&net, ServingMode::PrefillOnly, "prefill").await;
+            let shutdown = RoleShutdown::default();
+            let send = async |reply_to: &str, request_id| {
+                let request = prefill_request_for(reply_to, request_id, vec![1, 2, 3, 4]);
+                router.send("prefill", request).await.unwrap();
+            };
+            let peers = async {
+                for reply_to in refused {
+                    send(reply_to, 5).await;
+                }
+                send(unspecified, 6).await;
+                let first = next_result(&router).await;
+                assert_eq!((first.request_id, first.error), (6, None));
+                let (_, meta) = control_parts(decode.recv().await.unwrap().1).unwrap();
+                let meta = DecodeMetaFrame::decode(&meta).unwrap();
+                assert_eq!((meta.request_id, meta.reply_to.as_str()), (6, identity));
+                handoff_payload(decode.recv().await.unwrap().1).expect("the KV follows");
+
+                shutdown.stop.cancel();
+                for reply_to in refused {
+                    send(reply_to, 7).await;
+                }
+                send(unspecified, 8).await;
+                let last = next_result(&router).await;
+                assert_eq!(last.request_id, 8);
+                assert!(last.done && last.error.unwrap().contains("shutting down"));
+            };
+            let (status, ()) = tokio::join!(
+                prefill.run_prefill_role_networked(&mut scheduler, &shutdown),
+                peers
+            );
+            status.expect("a requested stop is not an error");
+            for other in &others {
+                let stray = tokio::time::timeout(Duration::from_millis(20), other.recv()).await;
+                assert!(stray.is_err(), "answered at {:?}", other.local_addr());
+            }
+        });
+    }
 }
 
 /// Frames that are costly to read do not hold the exit: the time bound applies

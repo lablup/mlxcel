@@ -28,7 +28,8 @@
 //! authenticated identity with that port; the handshake has already bound
 //! that identity to the peer's real source IP.
 //!
-//! Used by: pipeline runtime, pipeline remote_service.
+//! Used by: pipeline runtime, pipeline remote_service, and the return address of
+//! a disaggregated request (`disaggregated::serving_protocol`).
 
 use std::net::SocketAddr;
 

@@ -692,11 +692,13 @@ async fn full_prefill_queue_rejects_only_excess_request() {
     let d = TcpTransport::bind(bind()).await.unwrap();
     let dest = d.local_addr().unwrap();
     let owner = p.local_addr().unwrap();
+    // A router bound to every interface gets this answer too (#4427).
+    let port = dest.rsplit_once(':').unwrap().1;
     let request = PrefillRequestFrame {
         request_id: 42,
         prompt_tokens: vec![1],
         max_tokens: 2,
-        reply_to: dest.clone(),
+        reply_to: format!("0.0.0.0:{port}"),
         decode_target: None,
         sampling: sampling_to_serializable(&SamplingConfig::greedy()),
     };

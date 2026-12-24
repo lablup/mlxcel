@@ -1251,7 +1251,7 @@ async fn reply(
                 inbox.push_back((from, frame));
             } else if let TransportMessage::Control { payload, .. } = frame
                 && let Ok(request) = PrefillRequestFrame::decode(&payload)
-                && request.reply_to == from
+                && let Some(request) = request.accepted_from(&from)
             {
                 // This request is unrelated to the in-flight grant. Reject it
                 // directly rather than aborting the transfer and losing both.
@@ -1269,7 +1269,7 @@ async fn reply(
                 if let Ok(msg) = rejection.encode() {
                     let _ = tokio::time::timeout(
                         Duration::from_millis(100),
-                        transport.send(&from, msg),
+                        transport.send(&request.reply_to, msg),
                     )
                     .await;
                 }

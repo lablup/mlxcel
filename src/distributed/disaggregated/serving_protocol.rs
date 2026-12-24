@@ -51,6 +51,7 @@ use mlxcel_core::generate::SamplingConfig;
 use mlxcel_core::sampling::TokenBiasMap;
 
 use crate::distributed::kv_cache_serde::{SerializableSamplingState, SerializableTokenBiasEntry};
+use crate::distributed::peer_identity::PeerMatcher;
 use crate::distributed::transport::TransportMessage;
 
 /// Control operation tag for a [`PrefillRequestFrame`].
@@ -80,6 +81,8 @@ pub struct PrefillRequestFrame {
     /// the decode continuation).
     pub max_tokens: u64,
     /// Listener address (`host:port`) the nodes return [`ResultFrame`]s to.
+    /// A router bound to `0.0.0.0` or `[::]` sends that address; the prefill node
+    /// replaces it with the one the request came from.
     pub reply_to: String,
     /// Router-chosen decode node (`host:port`) this prefill should hand the KV
     /// cache off to (issue #201).
@@ -237,6 +240,29 @@ pub(crate) fn cancel_request(id: u64) -> TransportMessage {
 }
 
 impl PrefillRequestFrame {
+    /// Accept a request that `router`, an authenticated identity, sent, or
+    /// `None` if it names another return address: an answer goes to the peer
+    /// that asked, never to an address its frame names.
+    ///
+    /// An unspecified IP stands for "the address you see me connect from", as
+    /// in the handshake. `reply_to` becomes the identity, so that everything
+    /// derived from the request, on the decode node too, has a concrete address.
+    ///
+    /// Used by: the prefill role loop, its shutdown, and the full prefill queue.
+    pub(crate) fn accepted_from(mut self, router: &str) -> Option<Self> {
+        if !PeerMatcher::literal(&self.reply_to).matches(router) {
+            tracing::warn!(
+                request_id = self.request_id,
+                reply_to = ?self.reply_to,
+                ?router,
+                "prefill role: request dropped, its return address is not the authenticated router's"
+            );
+            return None;
+        }
+        router.clone_into(&mut self.reply_to);
+        Some(self)
+    }
+
     // Extend the JSON object without changing the public frame literal API.
     pub const OPERATION: &'static str = OP_PREFILL_REQUEST;
     pub fn decode(payload: &[u8]) -> Result<Self> {
