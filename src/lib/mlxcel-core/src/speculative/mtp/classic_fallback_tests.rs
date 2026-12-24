@@ -352,3 +352,62 @@ fn a_step_stays_within_the_positions_it_announces() {
         assert_eq!(widest > 5, exact, "{widest} tokens in one step");
     }
 }
+
+/// Issue #4403: a run of classic steps shows each token before it reads the
+/// next, so a request that ends inside one costs the step already queued and
+/// no more, and the observer sees every token once.
+#[test]
+fn the_observers_break_ends_a_run_of_classic_steps() {
+    let run = |stop_at: i32| {
+        let log = std::rc::Rc::new(RefCell::new(FallbackLog::default()));
+        let target = ChainTarget {
+            exact: true,
+            verify_cost: std::time::Duration::from_millis(3),
+            classic_cost: std::time::Duration::from_millis(1),
+            log: log.clone(),
+            rows: RefCell::new(Vec::new()),
+            block_start: std::cell::Cell::new(0),
+        };
+        let drafter = Box::new(MissingDrafter { log: log.clone() });
+        let mut generator = MtpGenerator::new(target, drafter, 4);
+        let mut seen = Vec::new();
+        let (tokens, _, _) = generator
+            .generate_observed(
+                &[1, 2, 3],
+                200,
+                &SamplingConfig::greedy(),
+                &[],
+                &AtomicBool::new(false),
+                &LogprobsConfig::default(),
+                &mut |_, tokens, _| {
+                    seen.extend_from_slice(tokens);
+                    if tokens.contains(&stop_at) {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                },
+            )
+            .expect("the run is not cancelled");
+        assert_eq!(seen, tokens, "every token is shown once, in order");
+        let (target, _drafter) = generator.into_parts();
+        let timeline = log.borrow().timeline.clone();
+        (tokens, target.rows.take(), timeline)
+    };
+    let (whole, _, _) = run(-1);
+    assert_eq!(whole, (100..300).collect::<Vec<_>>());
+    // 40 tokens in, most rounds are classic runs; no eight tokens in a row are
+    // all the last of one.
+    let mut inside_a_run = 0;
+    for stop_at in 140..148 {
+        let (tokens, rows, timeline) = run(stop_at);
+        assert_eq!(tokens, (100..=stop_at).collect::<Vec<_>>());
+        assert!(
+            rows.len() <= tokens.len(),
+            "{stop_at}: {} rows after {timeline}",
+            rows.len()
+        );
+        inside_a_run += usize::from(rows.len() == tokens.len());
+    }
+    assert!(inside_a_run > 0, "a run ended with a step in flight");
+}

@@ -47,18 +47,31 @@ const BUDGET: usize = 40;
 
 /// Counts draft calls and sets every flag in `leaving` during call `at`.
 pub(super) struct Leaving {
-    calls: AtomicUsize,
+    calls: Arc<AtomicUsize>,
     at: usize,
     leaving: Vec<Arc<AtomicBool>>,
+    /// The token proposed at every draft position.
+    proposal: i32,
 }
 
 impl Leaving {
     pub(super) fn new(at: usize, leaving: Vec<Arc<AtomicBool>>) -> Self {
         Self {
-            calls: AtomicUsize::new(0),
+            calls: Arc::default(),
             at,
             leaving,
+            proposal: 0,
         }
+    }
+
+    pub(super) fn proposing(mut self, token: i32) -> Self {
+        self.proposal = token;
+        self
+    }
+
+    /// The draft calls so far, readable once the drafter owns this.
+    pub(super) fn calls(&self) -> Arc<AtomicUsize> {
+        self.calls.clone()
     }
 
     fn drafted(&self) {
@@ -97,7 +110,7 @@ impl Drafter for WrongDrafter {
         _: &SamplingConfig,
     ) -> Result<Vec<i32>, DrafterError> {
         self.0.drafted();
-        Ok(vec![0; width - 1])
+        Ok(vec![self.0.proposal; width - 1])
     }
     fn draft_block_batched(
         &mut self,
@@ -107,7 +120,7 @@ impl Drafter for WrongDrafter {
         _: &SamplingConfig,
     ) -> Result<Vec<Vec<i32>>, DrafterError> {
         self.0.drafted();
-        Ok(vec![vec![0; width - 1]; bonuses.len()])
+        Ok(vec![vec![self.0.proposal; width - 1]; bonuses.len()])
     }
     fn sanitize(&mut self, _: &mut mlxcel_core::weights::WeightMap) -> Result<(), DrafterError> {
         Ok(())
@@ -117,7 +130,7 @@ impl Drafter for WrongDrafter {
     }
 }
 
-fn glimmer() -> BatchScheduler {
+pub(super) fn glimmer() -> BatchScheduler {
     let block_size = 7;
     let model = super::scheduler_muse_glimmer_support::tiny_muse_model();
     model.text.seed_window_verdicts(4, block_size);
@@ -127,14 +140,14 @@ fn glimmer() -> BatchScheduler {
     )
 }
 
-fn glimmer_drafter(leaving: Leaving) -> Box<dyn Drafter> {
+pub(super) fn glimmer_drafter(leaving: Leaving) -> Box<dyn Drafter> {
     Box::new(
         crate::models::muse_glimmer::drafter_backoff_tests::ScriptedDrafter {
             propose: Box::new(move |_, i| {
                 if i == 1 {
                     leaving.drafted();
                 }
-                0
+                leaving.proposal
             }),
             cost: Duration::ZERO,
             window: None,
@@ -143,7 +156,7 @@ fn glimmer_drafter(leaving: Leaving) -> Box<dyn Drafter> {
     )
 }
 
-fn qwen() -> BatchScheduler {
+pub(super) fn qwen() -> BatchScheduler {
     let block_size = 5;
     let model = crate::models::qwen3_5_tests::two_layer_model();
     seed_qwen35_exactness_verdict(&model, block_size, true);
@@ -153,7 +166,7 @@ fn qwen() -> BatchScheduler {
     )
 }
 
-fn result(rx: &mpsc::Receiver<GenerateEvent>) -> GenerationResult {
+pub(super) fn result(rx: &mpsc::Receiver<GenerateEvent>) -> GenerationResult {
     let mut results = rx.try_iter().filter_map(|event| match event {
         GenerateEvent::Done(result) => Some(result),
         GenerateEvent::Error(error) => panic!("burst failed: {error}"),

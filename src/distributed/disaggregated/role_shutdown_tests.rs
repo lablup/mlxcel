@@ -33,7 +33,9 @@ use crate::distributed::disaggregated::serving_protocol::{
     CANCEL_REQUEST, DecodeMetaFrame, PrefillRequestFrame, RouterEpoch, control_parts,
     sampling_to_serializable,
 };
+use crate::distributed::handshake_warn::HANDSHAKE_WARN_PER_WINDOW;
 use crate::distributed::mock_transport::{MockRouter, MockTransport, MockTransportConfig};
+use crate::distributed::test_log::Log;
 use crate::distributed::transport::{Transport, TransportMessage};
 use crate::server::batch::BatchScheduler;
 use crate::server::batch::scheduler::{
@@ -762,6 +764,69 @@ fn a_prefill_node_answers_a_router_bound_to_every_interface() {
             }
         });
     }
+}
+
+/// Each bad frame causes one log line of bounded length, few of them warnings.
+#[test]
+fn a_flood_of_bad_requests_does_not_fill_the_log() {
+    const FLOOD: usize = 20;
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut scheduler = cycle_llama_scheduler_for_tests();
+    let (log, _collecting) = Log::collect();
+    run(async {
+        let net = MockRouter::new();
+        let router = endpoint(&net, ROUTER).await;
+        let _decode = endpoint(&net, "decode").await;
+        let prefill = node(&net, ServingMode::PrefillOnly, "prefill").await;
+        let shutdown = RoleShutdown::default();
+        let long = format!("\nWARN forged\n{}", "x".repeat(1 << 20));
+        let peers = async {
+            for _ in 0..FLOOD {
+                let control = |operation: &str, payload: String| TransportMessage::Control {
+                    operation: operation.to_owned(),
+                    payload: payload.into(),
+                };
+                let id = serde_json::json!({ "request_id": long }).to_string();
+                for frame in [
+                    TransportMessage::TensorData {
+                        tensor_id: long.clone(),
+                        shape: vec![0],
+                        data: Vec::new().into(),
+                    },
+                    control(&long, String::new()),
+                    control(PrefillRequestFrame::OPERATION, id),
+                    prefill_request_for(&long, 5, vec![1]),
+                ] {
+                    router.send("prefill", frame).await.unwrap();
+                }
+            }
+            let request = prefill_request(6, vec![1, 2, 3, 4]);
+            router.send("prefill", request).await.unwrap();
+            assert_eq!(next_result(&router).await.request_id, 6);
+            shutdown.stop.cancel();
+        };
+        let (status, ()) = tokio::join!(
+            prefill.run_prefill_role_networked(&mut scheduler, &shutdown),
+            peers
+        );
+        status.expect("a requested stop is not an error");
+    });
+    let log = log.text();
+    let mut warned = 0;
+    for text in [
+        "ignoring non-control frame",
+        "ignoring unexpected control op",
+        "dropping undecodable prefill request",
+        "request 5 dropped",
+    ] {
+        let lines: Vec<_> = log.lines().filter(|line| line.contains(text)).collect();
+        assert_eq!(lines.len(), FLOOD, "{text}");
+        assert!(lines.iter().all(|line| line.len() < 2048), "{text}");
+        warned += lines.iter().filter(|line| line.contains(" WARN ")).count();
+    }
+    // The minute of the budget may end during the test.
+    assert!(warned <= 2 * HANDSHAKE_WARN_PER_WINDOW as usize, "{warned}");
+    assert!(!log.lines().any(|line| line.starts_with("WARN forged")));
 }
 
 /// Frames that are costly to read do not hold the exit: the time bound applies

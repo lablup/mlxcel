@@ -832,6 +832,7 @@ fn served_burst_wrapper_with_real_drafter_matches_the_chain() {
         let cancel = AtomicBool::new(false);
         let logprobs = LogprobsConfig::default();
         let max_tokens = reference.len();
+        let mut rows = Vec::new();
         let run = crate::server::batch::dflash_target::run_dflash_on_target(
             text,
             &prompt,
@@ -849,28 +850,27 @@ fn served_burst_wrapper_with_real_drafter_matches_the_chain() {
                 mlxcel_core::prefill_plan::PrefillSplits::NONE,
             ),
             None,
+            &mut crate::server::batch::dflash_target::collect_rows(&mut rows),
         );
-        let run = match run {
-            Ok(r) => r,
-            Err(_) => {
-                eprintln!(
-                    "[1935] block {block_size}: the burst declined or errored rather than \
-                     running; nothing to compare"
-                );
-                continue;
-            }
-        };
-        let n = run.tokens.len().min(reference.len());
+        if run.is_err() {
+            eprintln!(
+                "[1935] block {block_size}: the burst declined or errored rather than \
+                 running; nothing to compare"
+            );
+            continue;
+        }
+        let tokens = rows.remove(0);
+        let n = tokens.len().min(reference.len());
         let first = (0..n)
-            .find(|&i| run.tokens[i] != reference[i])
+            .find(|&i| tokens[i] != reference[i])
             .map(|i| i as i64)
             .unwrap_or(-1);
-        let disagreements = (0..n).filter(|&i| run.tokens[i] != reference[i]).count();
+        let disagreements = (0..n).filter(|&i| tokens[i] != reference[i]).count();
         eprintln!(
             "[1935] {dir} + {draft_dir}, block {block_size}: burst emitted {} ids against \
              {} reference; {disagreements} disagree over {n} compared, first at {first} \
              (-1 means none)",
-            run.tokens.len(),
+            tokens.len(),
             reference.len(),
         );
         if first >= 0 {
@@ -880,7 +880,7 @@ fn served_burst_wrapper_with_real_drafter_matches_the_chain() {
             eprintln!(
                 "[1935] around {i}: reference {:?} against burst {:?}",
                 &reference[lo..hi],
-                &run.tokens[lo..hi],
+                &tokens[lo..hi],
             );
         }
     }

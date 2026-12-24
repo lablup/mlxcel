@@ -39,9 +39,10 @@ use super::native_handoff::{self, Arrival, Control, Phase, Progress, Reservation
 use super::serving::ServingMode;
 use super::serving_protocol::{
     DecodeMetaFrame, PrefillRequestFrame, RequestKey, ResultFrame, ResultPhase, control_parts,
-    sampling_from_serializable,
+    sampling_from_serializable, warn_prefill_intake,
 };
 use crate::distributed::handshake_warn::{HandshakeWarnClass, handshake_warn_allowed};
+use crate::distributed::peer_text::loggable_peer_text;
 use crate::distributed::tcp_transport::{TcpTransport, TcpTransportConfig};
 use crate::distributed::transport::{Transport, TransportMessage};
 use crate::server::batch::BatchScheduler;
@@ -489,16 +490,18 @@ impl ServingCoordinator {
             let (operation, payload) = match control_parts(message) {
                 Ok(parts) => parts,
                 Err(e) => {
-                    tracing::warn!("prefill role: ignoring non-control frame: {e}");
+                    warn_prefill_intake(format_args!(
+                        "prefill role: ignoring non-control frame: {e}"
+                    ));
                     continue;
                 }
             };
             if operation != PrefillRequestFrame::OPERATION {
-                tracing::warn!(
-                    "prefill role: ignoring unexpected control op '{operation}' \
-                     (expected '{}')",
+                warn_prefill_intake(format_args!(
+                    "prefill role: ignoring unexpected control op '{}' (expected '{}')",
+                    loggable_peer_text(&operation),
                     PrefillRequestFrame::OPERATION
-                );
+                ));
                 continue;
             }
             // A malformed-but-well-framed request payload is a per-request
@@ -508,9 +511,11 @@ impl ServingCoordinator {
             let request = match PrefillRequestFrame::decode(&payload) {
                 Ok(request) => request,
                 Err(e) => {
-                    tracing::warn!(
-                        "prefill role: dropping undecodable prefill request frame: {e:#}"
-                    );
+                    // The error can repeat a long string of the frame.
+                    warn_prefill_intake(format_args!(
+                        "prefill role: dropping undecodable prefill request frame: {}",
+                        loggable_peer_text(&format!("{e:#}"))
+                    ));
                     continue;
                 }
             };
@@ -747,7 +752,7 @@ impl ServingCoordinator {
                         DecodeTargetDecision::Reject => {
                             tracing::warn!(
                                 request_id = request.request_id,
-                                decode_target = %target,
+                                decode_target = %loggable_peer_text(target),
                                 "prefill role: rejecting KV handoff to a decode_target outside \
                                  the configured decode allowlist; failing the request"
                             );
@@ -804,8 +809,9 @@ impl ServingCoordinator {
                 if let Err(e) = forwarded {
                     tracing::warn!(
                         request_id = request.request_id,
-                        decode_peer = %decode_peer,
-                        "prefill role: decode handoff failed: {e:#}; failing the request"
+                        decode_peer = %loggable_peer_text(&decode_peer),
+                        "prefill role: decode handoff failed: {}; failing the request",
+                        loggable_peer_text(&format!("{e:#}"))
                     );
                     let err_result = ResultFrame {
                         router_epoch: request.router_epoch,

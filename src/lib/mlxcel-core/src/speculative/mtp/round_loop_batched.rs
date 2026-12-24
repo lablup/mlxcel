@@ -71,6 +71,7 @@
 use crate::drafter::{Drafter, DrafterError, SharedKv};
 use crate::generate::{GenerationStats, SamplingConfig};
 use crate::generation_policy::merged_eos_token_ids;
+use crate::speculative::round_observer::{RoundObserver, run_to_end};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -234,6 +235,28 @@ impl<T: MtpTarget> MtpBatchedGenerator<T> {
         sampler: &SamplingConfig,
         max_new_tokens: usize,
     ) -> Result<Option<MtpBatchedRunOutput>, DrafterError> {
+        self.run_batched_observed(
+            prompt_tokens_per_row,
+            sampler,
+            max_new_tokens,
+            &mut run_to_end,
+        )
+    }
+
+    /// [`Self::run_batched`] with `observer` called for each live row with its
+    /// first bonus and after every round. A `Break` ends the row as an EOS
+    /// token does. A row cancelled before the prefill ended is never observed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::run_batched`].
+    pub fn run_batched_observed(
+        &mut self,
+        prompt_tokens_per_row: &[Vec<i32>],
+        sampler: &SamplingConfig,
+        max_new_tokens: usize,
+        observer: &mut RoundObserver<'_>,
+    ) -> Result<Option<MtpBatchedRunOutput>, DrafterError> {
         let batch_size = prompt_tokens_per_row.len();
         if batch_size == 0 {
             return Err(DrafterError::DraftFailed {
@@ -301,9 +324,9 @@ impl<T: MtpTarget> MtpBatchedGenerator<T> {
                 continue;
             }
             tokens_per_row[r].push(bonus);
-            if eos_tokens.contains(&bonus) || max_new_tokens <= 1 {
-                finished[r] = true;
-            }
+            finished[r] = observer(r, &[bonus], &[]).is_break()
+                || eos_tokens.contains(&bonus)
+                || max_new_tokens <= 1;
         }
 
         // If every row is done after the seed, bail.
@@ -476,18 +499,20 @@ impl<T: MtpTarget> MtpBatchedGenerator<T> {
                 if finished[r] {
                     continue;
                 }
-                let mut hit_eos = false;
+                let mut ended = false;
+                let seen = tokens_per_row[r].len();
                 for tok in &new_tokens_per_row[r] {
                     tokens_per_row[r].push(*tok);
                     if eos_tokens.contains(tok) {
-                        hit_eos = true;
+                        ended = true;
                         break;
                     }
                     if tokens_per_row[r].len() >= max_new_tokens {
                         break;
                     }
                 }
-                if hit_eos || tokens_per_row[r].len() >= max_new_tokens {
+                ended |= observer(r, &tokens_per_row[r][seen..], &[]).is_break();
+                if ended || tokens_per_row[r].len() >= max_new_tokens {
                     finished[r] = true;
                 }
             }
@@ -599,6 +624,7 @@ mod tests {
     use crate::weights::WeightMap;
     use cxx::UniquePtr;
     use std::cell::RefCell;
+    use std::ops::ControlFlow;
     use std::sync::atomic::AtomicBool;
 
     // ============================================================
@@ -1681,6 +1707,67 @@ mod tests {
         }
         let (_, rounds) = run(&[0, 1, 2]);
         assert_eq!(rounds, ROUND, "no round after the last row left");
+    }
+
+    /// Issue #4403: the observer gets each row's tokens once, and its answer ends
+    /// that row with the round. The others emit what they emit without it, and once
+    /// every row ended the loop does.
+    #[test]
+    fn the_observer_ends_a_row_and_leaves_the_others_unchanged() {
+        // `calls` counts the seed as a row's first call.
+        let run = |ending: &[usize], calls: usize| {
+            let block = |r: usize| (0..4).map(|i| (10 * r + i) as i32).collect::<Vec<i32>>();
+            let script = (0..3).map(|r| vec![block(r)]).collect();
+            let target = BatchedMockTarget::new(vec![100, 200, 300], script, vec![], vec![0; 3]);
+            let drafter = BatchedMockDrafter::new(move |bonus: &[i32], bs: usize| {
+                (0..bonus.len())
+                    .map(|r| {
+                        let mut row = block(r)[..bs - 1].to_vec();
+                        row.iter_mut().skip(r).for_each(|token| *token = 999);
+                        row
+                    })
+                    .collect()
+            });
+            let mut gen_ = MtpBatchedGenerator::new(target, Box::new(drafter), 4);
+            let mut seen: Vec<Vec<Vec<i32>>> = vec![Vec::new(); 3];
+            let out = gen_
+                .run_batched_observed(
+                    &[vec![1, 2], vec![3, 4], vec![5, 6]],
+                    &SamplingConfig::greedy(),
+                    13,
+                    &mut |row, tokens, _| {
+                        seen[row].push(tokens.to_vec());
+                        if ending.contains(&row) && seen[row].len() == calls {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    },
+                )
+                .expect("batched MTP round loop must not fail")
+                .expect("no row is cancelled");
+            let seen: Vec<_> = seen.iter().map(|rounds| rounds.concat()).collect();
+            assert_eq!(seen, out.tokens);
+            let rounds = gen_.target().verify_log.borrow().len();
+            (out.tokens, rounds)
+        };
+        let (whole, whole_rounds) = run(&[], 0);
+        assert!(whole_rounds > 2);
+        for row in 0..3 {
+            for rounds in 0..3 {
+                let mut expected = whole.clone();
+                expected[row].truncate(1 + rounds * (row + 1));
+                let (tokens, _) = run(&[row], rounds + 1);
+                assert_eq!(tokens, expected, "row {row}, {rounds} rounds");
+            }
+        }
+        for rounds in 0..3 {
+            assert_eq!(
+                run(&[0, 1, 2], rounds + 1).1,
+                rounds,
+                "no round after the last row"
+            );
+        }
     }
 
     /// Issue #4377: a row whose client left during the prefill emits nothing,
