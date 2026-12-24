@@ -37,7 +37,7 @@ use mlxcel_core::cache::{KVCacheMode, SequenceId, SequenceStateLayout};
 use mlxcel_core::layers::KVCache;
 use mlxcel_core::{MlxArray, UniquePtr};
 
-pub(crate) use super::gemma4_unified_mask::vision_block_ids_array;
+use super::gemma4_unified_mask::vision_block_ids_array;
 pub use super::gemma4_unified_mask::{
     UnifiedTokenIds, compute_vision_block_ids, derive_mm_token_type_ids, token_type,
 };

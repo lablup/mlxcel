@@ -23,6 +23,7 @@
 //! sliding layers open the image block, bounded by the sliding window for keys
 //! behind the query; full-attention layers stay causal.
 
+use mlxcel_core::cache::LayerStateForward;
 use mlxcel_core::generate::LanguageModel;
 
 use super::gemma4_per_layer_merge_tests::{IMAGE_TOKEN, build_vl_model_on, cpu_guard, values};
@@ -145,4 +146,103 @@ fn image_block_stays_inside_the_sliding_window() {
         rows_moved_by(&model, &ids, WINDOW + 1),
         (0..WINDOW + 2).collect::<Vec<_>>()
     );
+}
+
+/// The VLM's embeddings-prefill entry points: the CLI forward, the sampled-row
+/// forward, and the scheduler's layer-state forward with and without a
+/// sampled row.
+#[derive(Clone, Copy, Debug)]
+enum Entry {
+    Forward,
+    LastLogits,
+    LayerState,
+    LayerStateLast,
+}
+
+/// Logits of row `row` of one embeddings prefill through `entry`.
+fn row_logits(
+    model: &Gemma4VLModel,
+    entry: Entry,
+    ids: &[i32],
+    embeds: &[f32],
+    row: usize,
+) -> Vec<f32> {
+    let len = ids.len() as i32;
+    let input_ids = mlxcel_core::from_slice_i32(ids, &[1, len]);
+    let embeds = mlxcel_core::from_slice_f32(embeds, &[1, len, HIDDEN as i32]);
+    model.reset_runtime_state();
+    let (logits, every_row) = match entry {
+        Entry::Forward => {
+            let mut caches = model.make_caches();
+            let logits =
+                model.forward_with_embeddings(&input_ids, Some(&embeds), &mut caches, None);
+            (logits, true)
+        }
+        Entry::LastLogits => {
+            let mut caches = model.make_caches();
+            let logits = model.forward_last_logits_with_embeddings_and_sequence_id(
+                &input_ids,
+                Some(&embeds),
+                None,
+                &mut caches,
+                None,
+                row,
+            );
+            (logits, false)
+        }
+        Entry::LayerState | Entry::LayerStateLast => {
+            let mut state = model
+                .make_layer_state()
+                .expect("Gemma 4 runs on layer state");
+            let last_pos = matches!(entry, Entry::LayerStateLast).then_some(row);
+            let request = LayerStateForward::tokens(&input_ids)
+                .with_embeddings(Some(&embeds))
+                .with_last_pos(last_pos);
+            let logits = model
+                .forward_layer_state(&request, &mut [&mut state[..]])
+                .expect("layer-state embeddings prefill");
+            (logits, last_pos.is_none())
+        }
+    };
+    let logits = values(&logits);
+    if every_row {
+        assert_eq!(logits.len(), ids.len() * VOCAB);
+        logits[row * VOCAB..(row + 1) * VOCAB].to_vec()
+    } else {
+        assert_eq!(logits.len(), VOCAB);
+        logits
+    }
+}
+
+#[test]
+fn every_prefill_entry_point_opens_the_image_block() {
+    let _guard = cpu_guard();
+    let ids = one_image_prompt();
+    let base = embeds(ids.len(), None);
+    let bumped = embeds(ids.len(), Some(5));
+    let bidirectional = vl_model("sliding_attention", Some("vision"));
+    let causal = vl_model("sliding_attention", None);
+    for entry in [
+        Entry::Forward,
+        Entry::LastLogits,
+        Entry::LayerState,
+        Entry::LayerStateLast,
+    ] {
+        // Row 2, the first image row, reaches the last image row (5) only
+        // through the overlay, so its logits move exactly when the entry point
+        // passes the block ids down.
+        let row_2_moves = |model: &Gemma4VLModel| {
+            let before = row_logits(model, entry, &ids, &base, 2);
+            let after = row_logits(model, entry, &ids, &bumped, 2);
+            before.iter().zip(&after).any(|(x, y)| (x - y).abs() > 1e-5)
+        };
+        assert!(
+            row_2_moves(&bidirectional),
+            "{entry:?} dropped the image block ids"
+        );
+        assert!(
+            !row_2_moves(&causal),
+            "{entry:?} opened a causal checkpoint's image"
+        );
+    }
 }

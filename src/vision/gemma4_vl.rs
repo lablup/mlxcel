@@ -90,14 +90,14 @@ impl Gemma4VLModel {
     /// Per-position image block ids for the bidirectional overlay during an
     /// embeddings-driven prefill, or `None` when the checkpoint is causal or
     /// the prompt holds no image token. Shares the Gemma 4 Unified derivation
-    /// ([`super::gemma4_unified::vision_block_ids_array`]). Video frames are
+    /// ([`super::gemma4_unified_mask::vision_block_ids_array`]). Video frames are
     /// merged through `image_token_id` placeholders on this path, so each
     /// frame is its own block.
     fn block_ids_array_for(&self, input_ids: &MlxArray) -> Option<UniquePtr<MlxArray>> {
         if !self.use_bidirectional_vision {
             return None;
         }
-        super::gemma4_unified::vision_block_ids_array(
+        super::gemma4_unified_mask::vision_block_ids_array(
             input_ids,
             self.image_token_id,
             self.image_token_id,
