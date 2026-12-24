@@ -392,6 +392,18 @@ impl DecoderLayer {
         matches!(self.mixer, Mixer::Linear(_))
     }
 
+    /// Whether the mixer's input projection is a dense (unquantized) matrix,
+    /// as in the ModelOpt NVFP4 pack, which quantizes only the routed experts.
+    ///
+    /// Used by: [`Qwen4ExpModel::non_expert_projections_dense`].
+    fn mixer_projection_is_dense(&self) -> bool {
+        let projection = match &self.mixer {
+            Mixer::Linear(delta_net) => delta_net.input_projection(),
+            Mixer::Attention(attention) => attention.query_projection(),
+        };
+        matches!(projection, UnifiedLinear::Regular(_))
+    }
+
     /// An empty per-sequence cache for this layer.
     pub(crate) fn make_cache(&self, kv_mode: KVCacheMode) -> Qwen4ExpCache {
         match self.mixer {
@@ -934,8 +946,10 @@ impl Qwen4ExpModel {
     /// applied in the row groups whose kernel matches single-row decode (see
     /// `linear::decode_equivalent_projection`). Off Metal a tied head takes
     /// the row groups of a verify projection too, a packed table those of a
-    /// quantized one and a dense table one row at a time (issue #4228); on
-    /// Metal it keeps its single call.
+    /// quantized one (issue #4228), and a dense table one weight read for the
+    /// block through `mlxcel_core::gemv_rows` on CUDA (issue #4336), one row
+    /// at a time where that kernel does not apply; on Metal it keeps its
+    /// single call.
     fn logits_decode_equivalent(&self, hidden: &MlxArray) -> UniquePtr<MlxArray> {
         match &self.lm_head {
             Some(lm_head) => linear::decode_equivalent_projection(lm_head, hidden),
@@ -943,6 +957,14 @@ impl Qwen4ExpModel {
                 hidden,
                 !matches!(self.embed_tokens, UnifiedEmbedding::Regular(_)),
                 |rows| self.embed_tokens.as_linear(rows),
+                |block| match &self.embed_tokens {
+                    UnifiedEmbedding::Regular(table)
+                        if !self.embed_tokens.has_active_runtime_lora() =>
+                    {
+                        mlxcel_core::gemv_rows::product(block, &table.weight)
+                    }
+                    _ => None,
+                },
             ),
         }
     }
@@ -1428,6 +1450,43 @@ impl Qwen4ExpModel {
         self.with_layer_state(state, |caches| attention_offset_of(caches))
     }
 
+    /// Whether every layer's mixer reads its input through a dense matrix:
+    /// the layout of the ModelOpt NVFP4 pack (`nvidia/Qwen4-35B-A3B-NVFP4`,
+    /// routed experts NVFP4 and every other projection bf16) and of an
+    /// unquantized checkpoint.
+    pub fn non_expert_projections_dense(&self) -> bool {
+        !self.layers.is_empty()
+            && self
+                .layers
+                .iter()
+                .all(DecoderLayer::mixer_projection_is_dense)
+    }
+
+    /// Why an MTP verify block on this target is known to cost more than the
+    /// tokens it yields over classic decode, or `None` when it is not known
+    /// to (issue #4336).
+    ///
+    /// Off Metal, with dense non-expert projections, the verify forward keeps
+    /// decode's bytes by running the QSA attention one query at a time, the
+    /// GatedDeltaNet recurrence as single steps and the routed experts row by
+    /// row, and reads the dense projections and the LM head once per block
+    /// through `mlxcel_core::gemv_rows` on CUDA. Measured on GB10 (sm_121)
+    /// with `nvidia/Qwen4-35B-A3B-NVFP4`, a 4-row verify still costs about 2.1
+    /// classic steps, and MTP at block 4 decodes below classic decode at an
+    /// acceptance of 0.62 (see `docs/supported-models.md`). The server's
+    /// adaptive MTP policy declines such a pairing without profiling it and
+    /// the offline CLI warns; `MLXCEL_ENABLE_MTP_B1=1` still forces the burst.
+    ///
+    /// Used by: `mtp_policy::mtp_verify_slower_than_decode` (the server's
+    /// B = 1 gate), the offline `run_offline_mtp` warning.
+    pub fn mtp_verify_slower_than_decode(&self) -> Option<&'static str> {
+        (!mlxcel_core::metal_is_available() && self.non_expert_projections_dense()).then_some(
+            "off Apple Silicon a Qwen4-Exp verify block with dense non-expert projections (the \
+             ModelOpt NVFP4 pack) costs more than the tokens it adds over classic decode \
+             (measured on GB10, issue #4336)",
+        )
+    }
+
     /// Whether MTP may engage on this checkpoint at `block_size`.
     ///
     /// The GatedDeltaNet state is float32 end to end. On Metal the precise
@@ -1899,6 +1958,24 @@ impl LanguageModel for Qwen4ExpModel {
     }
 }
 
+/// The warning offline `mlxcel generate --draft-model` prints for a target
+/// whose MTP verify block is known to cost more than the tokens it adds
+/// (issue #4336, [`Qwen4ExpModel::mtp_verify_slower_than_decode`]), or `None`.
+/// Drafting still runs and stays byte-identical to classic decode at
+/// temperature 0; the warning only says that it is slower here.
+///
+/// Used by: `run_offline_mtp` (`src/commands/generate.rs`).
+pub fn mtp_slower_than_decode_warning(model: &Qwen4ExpModel) -> Option<String> {
+    model.mtp_verify_slower_than_decode().map(|reason| {
+        format!(
+            "Warning: MTP speculative decoding on this Qwen4-Exp target is expected to be \
+             slower than classic decode: {reason}. Output stays byte-identical to classic \
+             decode at temperature 0. Drop --draft-model for faster decoding; mlxcel-server \
+             declines this pairing unless MLXCEL_ENABLE_MTP_B1=1."
+        )
+    })
+}
+
 #[cfg(test)]
 #[path = "qwen4_exp_parity_tests.rs"]
 pub(crate) mod parity_tests;
@@ -1926,3 +2003,7 @@ mod decode_tail_tests;
 #[cfg(test)]
 #[path = "qwen4_exp_checkpoint_tests.rs"]
 mod checkpoint_tests;
+
+#[cfg(test)]
+#[path = "qwen4_exp_verify_profile_tests.rs"]
+mod verify_profile_tests;

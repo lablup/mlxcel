@@ -317,7 +317,9 @@ impl BatchScheduler {
     /// gate ([`crate::server::batch::speculative_burst::mtp_b1_burst_enabled`]), which reads
     /// `MLXCEL_ENABLE_MTP_B1`, the hardware default, and whether the target's
     /// verify block runs the measured fully batched plan (issues #3929 and
-    /// #3960). A cheap read with
+    /// #3960), declining a target whose verify block is known to cost more
+    /// than classic decode on this backend unless `MLXCEL_ENABLE_MTP_B1` pins
+    /// it (issue #4336). A cheap read with
     /// no per-token cost.
     pub(super) fn mtp_b1_should_run(&self) -> bool {
         match &self.mtp_policy {
@@ -332,9 +334,15 @@ impl BatchScheduler {
                     }
                     _ => false,
                 };
-                crate::server::batch::speculative_burst::mtp_b1_burst_enabled(
-                    self.engine.model().supports_batching(),
-                    verify_batches_weight_reads,
+                crate::server::batch::mtp_policy::static_b1_gate(
+                    std::env::var("MLXCEL_ENABLE_MTP_B1").ok().as_deref(),
+                    crate::server::batch::speculative_burst::mtp_b1_burst_enabled(
+                        self.engine.model().supports_batching(),
+                        verify_batches_weight_reads,
+                    ),
+                    crate::server::batch::mtp_policy::mtp_verify_slower_than_decode(
+                        self.engine.model(),
+                    ),
                 )
             }
         }

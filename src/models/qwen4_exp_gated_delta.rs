@@ -119,7 +119,35 @@ pub(crate) struct Qwen4ExpGatedDeltaNet {
     out_proj: UnifiedLinear,
 }
 
+/// Test-only view of the projections a verify block runs, for the cost
+/// split of issue #4336 (`qwen4_exp_verify_profile_tests`).
+#[cfg(test)]
 impl Qwen4ExpGatedDeltaNet {
+    /// The input projections of a verify block (the fused decode matrix when
+    /// one serves it, else the four plain ones) and the output projection.
+    pub(crate) fn profile_linears(&self) -> (Vec<&UnifiedLinear>, &UnifiedLinear) {
+        let inputs = match &self.decode_projection {
+            Some(fused @ UnifiedLinear::Quantized { .. }) => vec![fused],
+            _ => vec![
+                &self.in_proj_qkv,
+                &self.in_proj_z,
+                &self.in_proj_b,
+                &self.in_proj_a,
+            ],
+        };
+        (inputs, &self.out_proj)
+    }
+}
+
+impl Qwen4ExpGatedDeltaNet {
+    /// The `qkv` input projection, whose storage tells a dense checkpoint
+    /// layout from a quantized one.
+    ///
+    /// Used by: `DecoderLayer::mixer_projection_is_dense` (issue #4336).
+    pub(crate) fn input_projection(&self) -> &UnifiedLinear {
+        &self.in_proj_qkv
+    }
+
     pub(crate) fn from_weights(
         weights: &WeightMap,
         config: &ResolvedQwen4ExpConfig,

@@ -1425,6 +1425,10 @@ mod scheduler_dflash_routing_tests;
 mod scheduler_qwen35_slice_guard_tests;
 
 #[cfg(test)]
+#[path = "../scheduler_mtp_known_slower_tests.rs"]
+mod scheduler_mtp_known_slower_tests;
+
+#[cfg(test)]
 #[path = "../scheduler_completion_snapshot_tests.rs"]
 mod scheduler_completion_snapshot_tests;
 

@@ -930,10 +930,13 @@ pub struct MtpPolicySnapshot {
     pub status: MtpPolicyStatus,
     /// Set only when `status` is [`MtpPolicyStatus::Unavailable`].
     pub reason: Option<MtpPolicyUnavailableReason>,
-    /// The exactness probe's one-line reason, set only when `status` is
-    /// [`MtpPolicyStatus::ExactnessDeclined`]. The same sentence the
+    /// The exactness probe's one-line reason when `status` is
+    /// [`MtpPolicyStatus::ExactnessDeclined`]: the same sentence the
     /// boot-time WARN logs, so the endpoint and the log tell one story
-    /// (issue #1298).
+    /// (issue #1298). Also set on a `settled` decline the policy reached
+    /// without profiling because the target's verify block is known to cost
+    /// more than classic decode on this backend (issue #4336); a measured
+    /// verdict leaves it unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decline_detail: Option<String>,
     /// Target identity (the served model directory's basename).
@@ -1047,6 +1050,39 @@ impl MtpPolicySnapshot {
     }
 }
 
+/// Why `model`'s MTP verify block is known to cost more than the tokens it
+/// adds over classic decode on this backend, or `None` (issue #4336). Only a
+/// Qwen4-Exp target answers: off Apple Silicon with dense non-expert
+/// projections (the ModelOpt NVFP4 pack, see
+/// `Qwen4ExpModel::mtp_verify_slower_than_decode` for what was measured).
+/// The adaptive policy then declines without profiling and the static gate
+/// declines too; `MLXCEL_ENABLE_MTP_B1=1` still forces the burst.
+///
+/// Used by: `BatchScheduler::with_mtp_policy`, `BatchScheduler::mtp_b1_should_run`.
+pub(crate) fn mtp_verify_slower_than_decode(model: &crate::LoadedModel) -> Option<&'static str> {
+    match model {
+        crate::LoadedModel::Qwen4ExpVLM(vlm) => vlm.text_model.mtp_verify_slower_than_decode(),
+        _ => None,
+    }
+}
+
+/// The static B = 1 default ([`super::speculative_burst::mtp_b1_burst_enabled`])
+/// with a known-slower verify (issue #4336) declining unless
+/// `MLXCEL_ENABLE_MTP_B1` pins the burst on. This is the gate with the
+/// adaptive policy off (`MLXCEL_MTP_ADAPTIVE=0`).
+///
+/// Used by: `BatchScheduler::mtp_b1_should_run`, `BatchScheduler::with_mtp_policy`.
+pub(crate) fn static_b1_gate(
+    env_override: Option<&str>,
+    static_default: bool,
+    verify_slower_than_decode: Option<&'static str>,
+) -> bool {
+    match parse_force_override(env_override) {
+        Some(forced) => forced,
+        None => static_default && verify_slower_than_decode.is_none(),
+    }
+}
+
 // ── Stateful policy ───────────────────────────────────────────────────────────
 
 /// Internal policy state machine.
@@ -1067,6 +1103,11 @@ enum PolicyState {
         acceptance_rate: f64,
         samples: usize,
     },
+    /// The target's verify block is known to cost more than the tokens it
+    /// adds over classic decode on this backend (issue #4336), so the burst
+    /// is declined without profiling and nothing is persisted. Carries the
+    /// reason the snapshot reports. `MLXCEL_ENABLE_MTP_B1` still forces.
+    KnownSlower(&'static str),
 }
 
 /// Adaptive MTP enable/decline policy for one worker's (target, drafter,
@@ -1120,6 +1161,7 @@ impl MtpPolicy {
         block_size: u32,
         target_supports_batching: bool,
         verify_batches_weight_reads: bool,
+        verify_slower_than_decode: Option<&'static str>,
     ) -> Option<Self> {
         if !adaptive_enabled(std::env::var("MLXCEL_MTP_ADAPTIVE").ok().as_deref()) {
             return None;
@@ -1138,15 +1180,38 @@ impl MtpPolicy {
         let compute_bound = !hw.is_apple_silicon();
         let force = parse_force_override(std::env::var("MLXCEL_ENABLE_MTP_B1").ok().as_deref());
         let store = PolicyStore::from_cache_root();
-        Some(Self::from_parts(
-            key,
-            target_supports_batching,
-            wide_quantized_projections,
-            verify_batches_weight_reads,
-            compute_bound,
-            force,
-            store,
-        ))
+        Some(
+            Self::from_parts(
+                key,
+                target_supports_batching,
+                wide_quantized_projections,
+                verify_batches_weight_reads,
+                compute_bound,
+                force,
+                store,
+            )
+            .with_verify_slower_than_decode(verify_slower_than_decode),
+        )
+    }
+
+    /// Decline the burst up front when the target's verify block is known to
+    /// cost more than the tokens it adds over classic decode (issue #4336,
+    /// [`mtp_verify_slower_than_decode`]): no profiling window runs, so no
+    /// request pays the slower path to rediscover it, and no hint is read or
+    /// written. A forced policy (`MLXCEL_ENABLE_MTP_B1`) is left as it is.
+    #[must_use]
+    pub(crate) fn with_verify_slower_than_decode(mut self, reason: Option<&'static str>) -> Self {
+        if let Some(reason) = reason
+            && !matches!(self.state, PolicyState::Forced(_))
+        {
+            tracing::info!(
+                "adaptive MTP policy: declining {} without profiling: {reason}; \
+                 set MLXCEL_ENABLE_MTP_B1=1 to force the burst",
+                self.key.display(),
+            );
+            self.state = PolicyState::KnownSlower(reason);
+        }
+        self
     }
 
     /// Assemble the policy from resolved parts (test seam: lets a test inject a
@@ -1230,7 +1295,7 @@ impl MtpPolicy {
     pub(crate) fn profile_probe_rounds(&self) -> usize {
         match &self.state {
             PolicyState::Profiling(_) => PROFILE_PROBE_ROUNDS_PER_BURST,
-            PolicyState::Forced(_) | PolicyState::Settled { .. } => 0,
+            PolicyState::Forced(_) | PolicyState::Settled { .. } | PolicyState::KnownSlower(_) => 0,
         }
     }
 
@@ -1262,6 +1327,7 @@ impl MtpPolicy {
             PolicyState::Forced(run) => *run,
             PolicyState::Profiling(_) => true,
             PolicyState::Settled { run, .. } => *run,
+            PolicyState::KnownSlower(_) => false,
         }
     }
 
@@ -1318,11 +1384,24 @@ impl MtpPolicy {
                 Some(*acceptance_rate),
                 *samples,
             ),
+            // A known-slower verify (issue #4336) is a decline verdict that
+            // nothing measured in this process: no acceptance, no samples.
+            PolicyState::KnownSlower(_) => (
+                MtpPolicyStatus::Settled,
+                false,
+                Some(Verdict::Decline),
+                None,
+                0,
+            ),
+        };
+        let decline_detail = match &self.state {
+            PolicyState::KnownSlower(reason) => Some((*reason).to_string()),
+            _ => None,
         };
         MtpPolicySnapshot {
             status,
             reason: None,
-            decline_detail: None,
+            decline_detail,
             target: Some(self.key.target.clone()),
             drafter: Some(self.key.drafter.clone()),
             hardware: Some(self.key.hardware.clone()),

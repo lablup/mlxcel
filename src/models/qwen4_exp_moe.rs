@@ -45,6 +45,32 @@ pub(crate) struct Qwen4ExpMoeBlock {
     norm_topk_prob: bool,
 }
 
+/// Test-only view of the MoE block's parts, for the cost split of issue
+/// #4336 (`qwen4_exp_verify_profile_tests`).
+#[cfg(test)]
+pub(crate) struct MoeProfileParts<'a> {
+    pub(crate) router: &'a UnifiedLinear,
+    pub(crate) experts: &'a SwitchGLU,
+    pub(crate) streamed: bool,
+    pub(crate) shared_expert: &'a MLP,
+    pub(crate) shared_expert_gate: &'a UnifiedLinear,
+    pub(crate) num_experts_per_tok: i32,
+}
+
+#[cfg(test)]
+impl Qwen4ExpMoeBlock {
+    pub(crate) fn profile_parts(&self) -> MoeProfileParts<'_> {
+        MoeProfileParts {
+            router: &self.router,
+            experts: &self.experts,
+            streamed: self.stream.is_some(),
+            shared_expert: &self.shared_expert,
+            shared_expert_gate: &self.shared_expert_gate,
+            num_experts_per_tok: self.num_experts_per_tok,
+        }
+    }
+}
+
 impl Qwen4ExpMoeBlock {
     pub(crate) fn from_weights(
         weights: &WeightMap,
@@ -183,9 +209,15 @@ impl Qwen4ExpMoeBlock {
         let routed = mlxcel_core::sum_axis_native_dtype(&weighted, -2, false);
 
         // The shared expert is a dense SwiGLU MLP whose projections may be
-        // unquantized; a verify block runs it one row at a time so each row
-        // takes the single-row kernels decode takes.
-        let shared = if decode_equivalent && tokens > 1 {
+        // unquantized; a verify block gives each row the single-row kernels
+        // decode takes. Off Metal each projection takes the verify block's
+        // decode-equivalent calls (one weight read for a dense projection on
+        // CUDA, issue #4336; row groups for a quantized one, issue #4228); on
+        // Metal the MLP runs one row at a time.
+        let shared = if decode_equivalent && tokens > 1 && !mlxcel_core::metal_is_available() {
+            self.shared_expert
+                .forward_with(&x_flat, super::linear::off_metal_verify_projection)
+        } else if decode_equivalent && tokens > 1 {
             let rows: Vec<UniquePtr<MlxArray>> = (0..tokens)
                 .map(|row| {
                     let x_row = mlxcel_core::slice(&x_flat, &[row, 0], &[row + 1, hidden]);

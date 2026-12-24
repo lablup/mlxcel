@@ -860,6 +860,11 @@ impl BatchScheduler {
         // (issue #3929); read after the exactness gate has run at the served
         // width, and fed to both the adaptive and the static B = 1 default.
         let mut mtp_verify_batches_weight_reads = false;
+        // A target whose verify block is known to cost more than classic
+        // decode on this backend (issue #4336): the policy declines it
+        // without profiling and the static gate declines it too.
+        let mtp_verify_slower =
+            crate::server::batch::mtp_policy::mtp_verify_slower_than_decode(self.engine.model());
         let mtp_dispatch = if let crate::server::SpeculativeDispatch::Mtp {
             draft_model_path,
             block_size,
@@ -898,6 +903,7 @@ impl BatchScheduler {
                 *block_size,
                 self.engine.model().supports_batching(),
                 mtp_verify_batches_weight_reads,
+                mtp_verify_slower,
             );
             true
         } else {
@@ -955,12 +961,14 @@ impl BatchScheduler {
                 // consumer to guess whether MTP runs.
                 (None, true) => MtpPolicySnapshot::unavailable(
                     MtpPolicyUnavailableReason::AdaptiveDisabled,
-                    Some(
+                    Some(crate::server::batch::mtp_policy::static_b1_gate(
+                        std::env::var("MLXCEL_ENABLE_MTP_B1").ok().as_deref(),
                         crate::server::batch::speculative_burst::mtp_b1_burst_enabled(
                             self.engine.model().supports_batching(),
                             mtp_verify_batches_weight_reads,
                         ),
-                    ),
+                        mtp_verify_slower,
+                    )),
                 ),
                 // No MTP dispatch at all: there is no pairing and no burst.
                 (None, false) => MtpPolicySnapshot::unavailable(

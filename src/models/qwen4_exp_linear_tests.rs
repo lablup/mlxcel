@@ -202,3 +202,118 @@ fn row_chunks_call_consecutive_groups_and_keep_row_order() {
         }
     }
 }
+
+/// A dense layer with a bias over `in_dim` inputs, bf16 like the ModelOpt
+/// NVFP4 pack's dense projections.
+fn dense_linear(out_dim: i32, in_dim: i32) -> UnifiedLinear {
+    let mut weights = WeightMap::new();
+    weights.insert("proj.weight".to_string(), synth(&[out_dim, in_dim], 0.9));
+    weights.insert("proj.bias".to_string(), synth(&[out_dim], 0.2));
+    let linear = UnifiedLinear::from_weights(&weights, "proj", 64, 4).expect("dense linear");
+    assert!(matches!(linear, UnifiedLinear::Regular(_)));
+    linear
+}
+
+/// Issue #4336: off Metal every route a verify block takes for a dense
+/// projection (`verify_rows_projection`, `decode_equivalent_projection` and
+/// the shared expert's `off_metal_verify_projection`) gives each row the
+/// bytes of its single-row call, at every width up to `gemv_rows::MAX_ROWS`
+/// (one weight read on CUDA) and past it (one row at a time). Holds on every
+/// backend; on Metal the verify projections keep their single call.
+#[test]
+fn dense_verify_projections_match_single_row_calls_at_every_width_off_metal() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if mlxcel_core::metal_is_available() {
+        return;
+    }
+    let linear = dense_linear(96, 128);
+    let routes: [(&str, fn(&UnifiedLinear, &MlxArray) -> UniquePtr<MlxArray>); 3] = [
+        ("verify_rows_projection", verify_rows_projection),
+        ("decode_equivalent_projection", decode_equivalent_projection),
+        (
+            "off_metal_verify_projection",
+            super::off_metal_verify_projection,
+        ),
+    ];
+    let max = mlxcel_core::gemv_rows::MAX_ROWS;
+    for rows in [2, 3, 4, 7, 8, max, max + 1] {
+        let x = synth(&[1, rows, 128], rows as f32 + 0.5);
+        for (route, project) in routes {
+            let out = project(&linear, &x);
+            assert_eq!(mlxcel_core::array_shape(&out), vec![1, rows, 96]);
+            for row in 0..rows {
+                let x_row = mlxcel_core::slice(&x, &[0, row, 0], &[1, row + 1, 128]);
+                assert!(
+                    row_bytes(&out, row) == row_bytes(&linear.forward(&x_row), 0),
+                    "{route}: {rows} rows, row {row} differs from its single-row call"
+                );
+            }
+        }
+    }
+}
+
+/// Issue #4336: a dense verify product offers the whole block to its
+/// one-read form first and runs one row at a time only when that declines,
+/// so a block the kernel takes reads each weight once instead of once per
+/// row. Off Metal only (on Metal the product is one call).
+#[test]
+fn verify_rows_runs_rows_only_when_the_one_read_declines() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if mlxcel_core::metal_is_available() {
+        return;
+    }
+    let x = synth(&[1, 4, 8], 0.1);
+    let calls = std::cell::Cell::new(0);
+    let project = |rows: &MlxArray| {
+        calls.set(calls.get() + 1);
+        mlxcel_core::copy(rows)
+    };
+    let out = super::verify_rows(&x, false, project, |block| Some(mlxcel_core::copy(block)));
+    assert_eq!(calls.get(), 0, "a taken one-read form runs no per-row call");
+    assert!(row_bytes(&out, 3) == row_bytes(&x, 3));
+
+    let out = super::verify_rows(&x, false, project, |_| None);
+    assert_eq!(
+        calls.get(),
+        4,
+        "a declined one-read form runs one call per row"
+    );
+    assert!(row_bytes(&out, 2) == row_bytes(&x, 2));
+
+    // A quantized product never consults the dense one-read form.
+    calls.set(0);
+    let _ = super::verify_rows(&x, true, project, |_| {
+        panic!("quantized products keep their groups")
+    });
+    assert_eq!(calls.get(), 1, "four rows fit one quantized group");
+}
+
+/// Where the CUDA kernel is available a dense verify product of 2 to
+/// `MAX_ROWS` rows takes it (one call), not the per-row loop, which is the
+/// whole of the issue #4336 saving; the bytes are covered above.
+#[test]
+fn dense_verify_projection_reads_the_weight_once_where_gemv_rows_runs() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if !mlxcel_core::gemv_rows::available() {
+        eprintln!("gemv_rows is not available on this backend; nothing to check");
+        return;
+    }
+    let linear = dense_linear(96, 128);
+    let UnifiedLinear::Regular(dense) = &linear else {
+        unreachable!()
+    };
+    for rows in [2, 4, 8, mlxcel_core::gemv_rows::MAX_ROWS] {
+        let x = synth(&[1, rows, 128], rows as f32);
+        let one_read = mlxcel_core::add(
+            &mlxcel_core::gemv_rows::product(&x, &dense.weight).expect("in the kernel's contract"),
+            dense.bias.as_ref().expect("bias"),
+        );
+        let out = super::dense_rows_decode_equivalent(&linear, &x);
+        for row in 0..rows {
+            assert!(
+                row_bytes(&out, row) == row_bytes(&one_read, row),
+                "{rows} rows, row {row}: not the one-read product"
+            );
+        }
+    }
+}

@@ -1346,6 +1346,21 @@ impl MLP {
         mlxcel_core::multiply(&gate, &up)
     }
 
+    /// [`Self::forward`] with each of the three projections formed by
+    /// `project(linear, input)` instead of `linear.forward(input)`.
+    ///
+    /// Used by: the Qwen4-Exp MoE shared expert of a speculative verify block
+    /// (`qwen4_exp_moe.rs`, issue #4336).
+    pub(crate) fn forward_with(
+        &self,
+        x: &MlxArray,
+        project: impl Fn(&UnifiedLinear, &MlxArray) -> UniquePtr<MlxArray>,
+    ) -> UniquePtr<MlxArray> {
+        let gate = silu(&project(&self.gate_proj, x));
+        let up = project(&self.up_proj, x);
+        project(&self.down_proj, &mlxcel_core::multiply(&gate, &up))
+    }
+
     pub(crate) fn from_weights(
         weights: &WeightMap,
         config: &Qwen3NextConfig,
