@@ -71,11 +71,10 @@
 //! ## Streaming
 //!
 //! Each slice streams its round's accepted tokens immediately through the
-//! shared [`stream_burst_tokens`] helper (the same per-token
-//! thinking-budget / EOS / logprobs pipeline the run-to-completion burst
-//! drives at finalize), so the tick-cooperative path streams per round
-//! instead of emitting the whole request in one lump, while keeping the
-//! client-visible event stream byte-identical.
+//! shared [`stream_burst_tokens`] helper, the same per-token
+//! thinking-budget / EOS / stop / logprobs pipeline the run-to-completion
+//! burst drives from inside its round loop (issue #4403), so the
+//! client-visible event stream is byte-identical on both paths.
 //!
 //! ## Scope
 //!
@@ -112,7 +111,9 @@ use mlxcel_core::speculative::mtp::{MtpAcceptanceSummary, MtpGenerator, MtpSessi
 
 use super::finish::ContextBound;
 use super::sequence::SequenceInfo;
-use super::speculative_burst::{BurstStreamState, begin_burst_stream, stream_burst_tokens};
+use super::speculative_burst::{
+    BurstStreamState, begin_burst_stream, observe_round, stream_burst_tokens,
+};
 
 /// Whether the tick-cooperative MTP slice is enabled. Default on;
 /// `MLXCEL_MTP_TICK_SLICE=0|false|no|off` forces the B=1 MTP arm back onto
@@ -498,8 +499,8 @@ pub(crate) fn begin_slice_session<T: MtpTarget>(
         return Err((seq, generator.into_drafter()));
     };
 
-    // Stream the first bonus immediately: per-slice streaming starts at
-    // slice 0, unlike the legacy burst which lumps every token at finalize.
+    // Stream the first bonus immediately, as the run-to-completion burst does:
+    // per-slice streaming starts at slice 0.
     let mut stream = begin_burst_stream(model_eos_token_ids, &seq, context);
     let stream_done = stream_burst_tokens(
         tokenizer,
@@ -530,7 +531,7 @@ pub(crate) fn begin_slice_session<T: MtpTarget>(
 ///
 /// The caller reconstructs the target adapter for this tick and passes it
 /// in; the drafter comes out of the job (held unreset since the previous
-/// slice) and goes back in afterwards. `step_session` re-arms the
+/// slice) and goes back in afterwards. `step_session_observed` re-arms the
 /// drafter's shared K/V from the stored verify output at the top of the
 /// round, so no drafter-side state needs to have survived the gap.
 pub(crate) fn step_slice_session<T: MtpTarget>(
@@ -556,18 +557,18 @@ pub(crate) fn step_slice_session<T: MtpTarget>(
         .expect("MtpSliceJob invariant: session present while in flight");
 
     let mut generator = MtpGenerator::new(target, drafter, job.block_size);
-    let out = generator.step_session(
+    let (seq, stream) = (&mut job.seq, &mut job.stream);
+    let sampling = seq.sampling.clone();
+    let cancel = seq.cancelled.clone();
+    let logprobs_config = seq.logprobs_config.clone();
+    // A slice can be a run of classic steps, so the finish step sees each of
+    // them before the next one is read (issue #4403).
+    let out = generator.step_session_observed(
         &mut session,
-        &job.seq.sampling,
-        &job.seq.cancelled,
-        &job.seq.logprobs_config,
-    );
-    let stream_done = stream_burst_tokens(
-        tokenizer,
-        &mut job.seq,
-        &mut job.stream,
-        &out.new_tokens,
-        &out.new_logprobs,
+        &sampling,
+        &cancel,
+        &logprobs_config,
+        &mut |_, tokens, logprobs| observe_round(tokenizer, seq, stream, tokens, logprobs),
     );
     // One speculative verification round: `block_size` draft tokens were
     // proposed, and the round emitted its accepted prefix plus one bonus
@@ -579,7 +580,7 @@ pub(crate) fn step_slice_session<T: MtpTarget>(
     );
 
     job.session = Some(session);
-    settle_slice(job, generator, out.finished || stream_done);
+    settle_slice(job, generator, out.finished);
     job.record_slice(slice_start.elapsed());
 }
 

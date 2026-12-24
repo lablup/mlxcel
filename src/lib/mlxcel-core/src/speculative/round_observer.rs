@@ -36,8 +36,9 @@ use crate::sampling::TokenLogprobData;
 /// `DFlashRowsGenerator::run_observed`,
 /// `DFlashBatchedGenerator::run_batched_observed`,
 /// `MtpGenerator::generate_observed`,
+/// `MtpGenerator::step_session_observed`,
 /// `MtpBatchedGenerator::run_batched_observed`; implemented by the server's
-/// speculative bursts.
+/// speculative bursts and its MTP tick slice.
 pub type RoundObserver<'a> =
     dyn FnMut(usize, &[i32], &[Option<TokenLogprobData>]) -> ControlFlow<()> + 'a;
 
