@@ -17,6 +17,7 @@
 //! wrong rewind changes the text (issue #4260).
 
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::time::Duration;
 
 use super::*;
@@ -294,16 +295,9 @@ impl Run {
     }
 }
 
-fn run_with(
-    target: &Target,
-    drafter: RowDrafter,
-    budgets: &[usize],
-    stop: &[i32],
-    cancel: &[AtomicBool],
-    configure: impl FnOnce(DFlashRowsGenerator) -> DFlashRowsGenerator,
-    widths: Vec<Vec<usize>>,
-) -> Result<Run, DrafterError> {
-    let rows = prompts()
+/// One window row per prompt with its budget and cancel flag.
+fn window_rows<'a>(budgets: &[usize], cancel: &'a [AtomicBool]) -> Vec<DFlashRow<'a, Vec<i32>>> {
+    prompts()
         .into_iter()
         .zip(budgets)
         .zip(cancel)
@@ -320,7 +314,19 @@ fn run_with(
                 cancel,
             }
         })
-        .collect();
+        .collect()
+}
+
+fn run_with(
+    target: &Target,
+    drafter: RowDrafter,
+    budgets: &[usize],
+    stop: &[i32],
+    cancel: &[AtomicBool],
+    configure: impl FnOnce(DFlashRowsGenerator) -> DFlashRowsGenerator,
+    widths: Vec<Vec<usize>>,
+) -> Result<Run, DrafterError> {
+    let rows = window_rows(budgets, cancel);
     let mut generator = configure(DFlashRowsGenerator::new(
         Box::new(drafter),
         SamplingConfig::greedy(),
@@ -514,6 +520,57 @@ fn cancel_and_stop_tokens_end_one_row() {
             expected.truncate(at + 1);
         }
         assert_eq!(window.text(row), expected, "row {row}");
+    }
+}
+
+/// Issue #4403: the observer gets each row's tokens once, and its answer ends
+/// that row alone, reported before the next round, in drafted rounds and in
+/// classic steps (no width: never drafts).
+#[test]
+fn the_observer_ends_a_row_and_leaves_the_others_unchanged() {
+    for widths in [all_widths(), vec![Vec::new(); 5]] {
+        for ending in 0..4 {
+            let cancel = [const { AtomicBool::new(false) }; 4];
+            let rows = window_rows(&[30; 4], &cancel);
+            let mut generator = DFlashRowsGenerator::new(
+                Box::new(RowDrafter::new(&prompts(), |row, _| row)),
+                SamplingConfig::greedy(),
+                widths.clone(),
+            )
+            .with_adaptive_width(false);
+            let mut seen: Vec<Vec<i32>> = (0..4).map(|r| chain(&prompts()[r], 1)).collect();
+            let mut calls = 0;
+            let mut ended = Vec::new();
+            generator
+                .run_observed(
+                    &INSTANT,
+                    &Lm,
+                    rows,
+                    &[],
+                    &mut |row, tokens, _| {
+                        seen[row].extend(tokens);
+                        calls += usize::from(row == ending);
+                        if row == ending && calls == 2 {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    },
+                    &mut |row, _| ended.push(row),
+                )
+                .expect("window");
+            assert_eq!(calls, 2, "nothing after the break");
+            assert_eq!(ended[0], ending, "it leaves first");
+            for (row, tokens) in seen.iter().enumerate() {
+                let whole = chain(&prompts()[row], 30);
+                if row == ending {
+                    assert!((3..30).contains(&tokens.len()), "row {row}: {tokens:?}");
+                    assert_eq!(tokens[..], whole[..tokens.len()], "row {row}");
+                } else {
+                    assert_eq!(*tokens, whole, "row {row}");
+                }
+            }
+        }
     }
 }
 

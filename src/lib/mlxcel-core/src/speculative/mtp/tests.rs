@@ -34,6 +34,7 @@ use crate::sampling::LogprobsConfig;
 use crate::weights::WeightMap;
 use cxx::UniquePtr;
 use std::cell::RefCell;
+use std::ops::ControlFlow;
 use std::sync::atomic::AtomicBool;
 
 /// A fake `MtpTarget` that returns scripted target tokens from a queue.
@@ -1016,6 +1017,49 @@ fn session_cancel_between_rounds_finishes_without_drafting() {
     assert!(state.finished());
     let (_stats, summary) = gen_.finish_session(state);
     assert_eq!(summary.expect("summary").rounds, 1);
+}
+
+/// Issue #4403: a whole run gives its observer the seed and then each round's
+/// tokens, and ends with the round the observer breaks at.
+#[test]
+fn the_observers_break_ends_a_run_with_its_round() {
+    let expected = [vec![100], vec![10, 11, 12, 13], vec![20, 21, 22, 23]];
+    for calls in 1..=3 {
+        let script = SessionScript {
+            target_tokens: vec![vec![10, 11, 12, 13], vec![20, 21, 22, 23], vec![30; 4]],
+            draft_tokens: vec![vec![10, 11, 12], vec![20, 21, 22], vec![30; 3]],
+            eos: vec![],
+            first_bonus: 100,
+            max_tokens: 100,
+            probe_rounds: 0,
+        };
+        let (target, drafter) = script.build();
+        let mut gen_ = MtpGenerator::new(target, drafter, 4);
+        let mut seen: Vec<Vec<i32>> = Vec::new();
+        let (tokens, _, _) = gen_
+            .generate_observed(
+                &[1, 2, 3],
+                100,
+                &SamplingConfig::greedy(),
+                &[],
+                &AtomicBool::new(false),
+                &LogprobsConfig::default(),
+                &mut |row, tokens, _| {
+                    assert_eq!(row, 0);
+                    seen.push(tokens.to_vec());
+                    if seen.len() == calls {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                },
+            )
+            .expect("the run is not cancelled");
+        assert_eq!(seen, expected[..calls]);
+        assert_eq!(tokens, seen.concat());
+        let (target, _drafter) = gen_.into_parts();
+        assert_eq!(*target.call_count.borrow(), calls - 1, "{calls} calls");
+    }
 }
 
 #[test]

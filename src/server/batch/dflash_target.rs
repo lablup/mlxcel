@@ -70,6 +70,8 @@
 //! comparator between the two. The burst still hands in one `block_size`,
 //! which is the ceiling.
 
+#[cfg(test)]
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -79,8 +81,10 @@ use mlxcel_core::drafter::DrafterKind;
 use mlxcel_core::drafter::dflash::{DFlashBatchedGenerator, DFlashGenerator, SpeculativeTarget};
 use mlxcel_core::generate::{LanguageModel, SamplingConfig};
 use mlxcel_core::generation_policy::seed_key_sequence_if_read;
+#[cfg(test)]
 use mlxcel_core::sampling::TokenLogprobData;
 use mlxcel_core::speculative::mtp::target::every_row_cancelled;
+use mlxcel_core::speculative::round_observer::RoundObserver;
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::dflash_batched_width::batched_window_is_exact;
@@ -1006,24 +1010,6 @@ pub(crate) fn batched_max_tokens_within_context(
     }
 }
 
-/// What one DFlash target run hands back to `run_dflash_burst`.
-///
-/// A struct rather than a tuple because the run grew a fourth member with
-/// issue #1314 and a four-element tuple of two vectors, a float and an option
-/// is read once and then guessed at forever.
-pub(crate) struct DFlashTargetRun {
-    /// Every token the run emitted, the first bonus included.
-    pub(crate) tokens: Vec<i32>,
-    /// Per-token logprob payloads, index-aligned with [`Self::tokens`]; empty
-    /// when the request did not ask for logprobs.
-    pub(crate) logprobs: Vec<Option<TokenLogprobData>>,
-    /// Round-loop decode wall clock in milliseconds.
-    pub(crate) decode_time_ms: f64,
-    /// Client-facing drafter acceptance counters (issue #1314); `None` when
-    /// the run executed no verify round.
-    pub(crate) speculative: Option<SpeculativeStats>,
-}
-
 /// Concatenate the captured hidden slabs along the feature axis:
 /// `[B, L, num_layers * hidden]`.
 pub(super) fn concat_captured_hidden(slabs: &[UniquePtr<MlxArray>]) -> UniquePtr<MlxArray> {
@@ -1219,8 +1205,13 @@ pub(super) fn first_context_start(
 /// stops occupying the worker thread.
 /// `logprobs_config` controls per-token log-probability capture: the
 /// first-bonus logprob is computed here from the same penalty-adjusted logits
-/// the bonus was sampled from, and the round-loop tokens' logprobs come back
-/// in `DFlashRunOutput::logprobs`.
+/// the bonus was sampled from, and the round loop computes its tokens'.
+///
+/// `observer` receives the first bonus when the prefill ends and then each
+/// round's tokens, and ends the run with its answer (issue #4403).
+///
+/// Returns the client-facing drafter acceptance counters (issue #1314), `None`
+/// when the run executed no verify round.
 ///
 /// **Drafter bind happens inside the round loop.** `DFlashGenerator::run`
 /// binds and resets the drafter on every invocation; do not bind here.
@@ -1242,7 +1233,8 @@ pub(crate) fn run_dflash_on_target<T>(
         mlxcel_core::prefill_plan::PrefillSplits,
     ),
     seq_id: Option<mlxcel_core::cache::SequenceId>,
-) -> Result<DFlashTargetRun, BurstOutcome>
+    observer: &mut RoundObserver<'_>,
+) -> Result<Option<SpeculativeStats>, BurstOutcome>
 where
     T: DFlashTargetModel,
 {
@@ -1398,6 +1390,17 @@ where
     // the lazy `first_hidden` graph references them.
     drop(verify_out);
 
+    let first_logprob: &[_] = if logprobs_config.enabled {
+        &[first_bonus_lp]
+    } else {
+        &[]
+    };
+    if observer(0, &[first_bonus], first_logprob).is_break() {
+        // The request ended on its first token: no round to run.
+        drafter_slot.restore_unused(owned_drafter);
+        return Ok(None);
+    }
+
     let mut generator = DFlashGenerator::new(
         owned_drafter,
         sampling.clone(),
@@ -1413,7 +1416,7 @@ where
     {
         generator.set_probed_widths(widths);
     }
-    let result = generator.run(
+    let result = generator.run_observed(
         target,
         target as &dyn LanguageModel,
         &mut caches,
@@ -1423,6 +1426,7 @@ where
         max_tokens,
         cancel,
         logprobs_config,
+        observer,
     );
 
     // Whatever the round loop's outcome, recover the drafter so the slot is
@@ -1471,35 +1475,15 @@ where
             // synthetic accept cycle, which is the gap issue #1935's residual
             // divergence is being chased through.
             tracing::debug!(accept_lens = ?output.accept_lens, "DFlash accept lengths");
-            let mut tokens = Vec::with_capacity(output.tokens.len() + 1);
-            tokens.push(first_bonus);
-            tokens.extend(output.tokens);
-            // Same assembly as `tokens`: the first-bonus logprob prepended to
-            // the round loop's. Stays empty when logprobs are disabled so
-            // `finalize_burst_success` emits plain `Token` events.
-            let logprobs: Vec<Option<TokenLogprobData>> = if logprobs_config.enabled {
-                let mut lp = Vec::with_capacity(output.logprobs.len() + 1);
-                lp.push(first_bonus_lp);
-                lp.extend(output.logprobs);
-                lp
-            } else {
-                Vec::new()
-            };
-            Ok(DFlashTargetRun {
-                tokens,
-                logprobs,
-                decode_time_ms: output.stats.decode_time_ms,
-                // Client-facing acceptance counters (issue #1314) from the
-                // same diagnostics the log line reports. The kind is `Dflash`
-                // for DSpark too: it is the DFlash round loop and dispatch
-                // variant that served the request.
-                speculative: SpeculativeStats::from_counts(
-                    DrafterKind::Dflash,
-                    diagnostics.rounds,
-                    diagnostics.proposed_tokens,
-                    diagnostics.accepted_tokens,
-                ),
-            })
+            // From the same diagnostics the log line reports. The kind is
+            // `Dflash` for DSpark too: it is the DFlash round loop and dispatch
+            // variant that served the request.
+            Ok(SpeculativeStats::from_counts(
+                DrafterKind::Dflash,
+                diagnostics.rounds,
+                diagnostics.proposed_tokens,
+                diagnostics.accepted_tokens,
+            ))
         }
         Err(e) => Err(BurstOutcome::Error(format!(
             "DFlash round loop failed: {e}"
@@ -1507,12 +1491,9 @@ where
     }
 }
 
-/// Per-row emitted-token output of a batched burst dispatch arm.
-pub(crate) type BatchedBurstTokens = Vec<Vec<i32>>;
-
 /// DFlash batched burst (B > 1) on any [`DFlashTargetModel`]: `[B, L]`
 /// prefill, per-row first-bonus and first-hidden extraction, then
-/// `DFlashBatchedGenerator::run_batched_with_prompt_tokens`.
+/// `DFlashBatchedGenerator::run_batched_observed`.
 ///
 /// Mirrors [`run_dflash_on_target`] for the B > 1 path. The prompts are
 /// equal length (window-collector contract) so the `[B, L]` prefill is
@@ -1520,6 +1501,8 @@ pub(crate) type BatchedBurstTokens = Vec<Vec<i32>>;
 /// `run_batched`, as on the B = 1 path. `row_cancel` holds one flag per row,
 /// or nothing when no row can be cancelled; when all of them are set before or
 /// after the prefill forward, the run ends as [`BurstOutcome::Cancelled`].
+/// `observer` receives each row's tokens as on the B = 1 path and ends rows with
+/// its answer.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_dflash_batched_on_target<T>(
     target: &T,
@@ -1531,7 +1514,8 @@ pub(crate) fn run_dflash_batched_on_target<T>(
     max_tokens: usize,
     row_cancel: Vec<Arc<AtomicBool>>,
     drafter_slot: &mut WorkerDrafterSlot,
-) -> Result<(BatchedBurstTokens, Instant), BurstOutcome>
+    observer: &mut RoundObserver<'_>,
+) -> Result<(), BurstOutcome>
 where
     T: DFlashTargetModel,
 {
@@ -1621,8 +1605,6 @@ where
     }
     let first_bonus_per_row =
         mlxcel_core::sampling::sample_seed_rows_alone(&last_logits, sampling, prompts);
-    // Target prefill done, first bonus sampled: round 0 starts here.
-    let prefill_end = Instant::now();
 
     let hidden_states = verify_out.hidden_states();
     if hidden_states.is_empty() {
@@ -1640,14 +1622,25 @@ where
     // prompt-sized and a prefill is never rolled back.
     drop(verify_out);
 
+    let ended: Vec<bool> = first_bonus_per_row
+        .iter()
+        .enumerate()
+        .map(|(row, &first)| observer(row, &[first], &[]).is_break())
+        .collect();
+    if ended.iter().all(|&ended| ended) {
+        drafter_slot.restore_unused(owned_drafter);
+        return Ok(());
+    }
+
     let mut generator = DFlashBatchedGenerator::new(
         owned_drafter,
         sampling.clone(),
         block_size,
         mlxcel_core::drafter::dflash::round_loop::DEFAULT_MASK_TOKEN_ID,
     )
-    .with_row_cancel(row_cancel);
-    let run = generator.run_batched_with_prompt_tokens(
+    .with_row_cancel(row_cancel)
+    .with_ended_rows(ended);
+    let run = generator.run_batched_observed(
         target,
         target as &dyn LanguageModel,
         &mut caches,
@@ -1656,6 +1649,7 @@ where
         eos_token_ids,
         max_tokens,
         prompts,
+        observer,
     );
 
     let recovered = generator.into_drafter();
@@ -1685,18 +1679,25 @@ where
                 "DFlash batched burst accept lengths (walk vs committed under the active accept policy; \
                  clamped_rounds is non-zero only on the uniform-clamp arm)"
             );
-            let mut rows: BatchedBurstTokens = Vec::with_capacity(batch_size);
-            for (r, row_tokens) in output.tokens.into_iter().enumerate() {
-                let mut full = Vec::with_capacity(row_tokens.len() + 1);
-                full.push(first_bonus_per_row[r]);
-                full.extend(row_tokens);
-                rows.push(full);
-            }
-            Ok((rows, prefill_end))
+            Ok(())
         }
         Err(e) => Err(BurstOutcome::Error(format!(
             "DFlash batched round loop failed: {e}"
         ))),
+    }
+}
+
+/// An observer that ends no row and adds row `r`'s tokens to `rows[r]`.
+#[cfg(test)]
+pub(crate) fn collect_rows(
+    rows: &mut Vec<Vec<i32>>,
+) -> impl FnMut(usize, &[i32], &[Option<TokenLogprobData>]) -> ControlFlow<()> + '_ {
+    |row, tokens, _| {
+        if rows.len() <= row {
+            rows.resize(row + 1, Vec::new());
+        }
+        rows[row].extend(tokens);
+        ControlFlow::Continue(())
     }
 }
 

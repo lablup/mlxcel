@@ -23,6 +23,8 @@
 //! the moment it ends, so a short request is answered while the longer ones
 //! go on.
 
+use std::cell::RefCell;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -34,6 +36,8 @@ use mlxcel_core::generation_policy::{
     initial_token_history, merged_eos_token_ids, seed_key_sequence_if_read,
 };
 use mlxcel_core::prefill_plan::{PrefillChunk, PrefillSplits};
+use mlxcel_core::sampling::TokenLogprobData;
+use mlxcel_core::speculative::round_observer::RoundObserver;
 
 use super::dflash_batched_width::{row_window_target, row_window_widths};
 use super::dflash_target::{
@@ -42,8 +46,9 @@ use super::dflash_target::{
 };
 use super::sequence::{SequenceInfo, SequenceState};
 use super::speculative_burst::{
-    BatchedBurstFinalized, BatchedBurstRow, BurstContext, BurstOutcome, WorkerDrafterSlot,
-    emit_error_and_finalize, finalize_burst_success,
+    BatchedBurstFinalized, BatchedBurstRow, BurstContext, BurstOutcome, BurstStreamState,
+    WorkerDrafterSlot, begin_burst_stream, emit_error_and_finalize, finalize_burst_stream,
+    observe_round,
 };
 use crate::LoadedModel;
 use crate::server::model_provider::SpeculativeStats;
@@ -57,18 +62,13 @@ pub(crate) struct RowRequest {
     pub(crate) cancel: Arc<AtomicBool>,
 }
 
-/// What one finished row hands back.
-pub(crate) struct RowBurst {
-    /// Every token of the row, the first bonus included.
-    pub(crate) tokens: Vec<i32>,
-    /// When the window's prefill ended and every row had its first token.
-    pub(crate) prefill_end: Instant,
-    pub(crate) speculative: Option<SpeculativeStats>,
-}
-
 /// Prefill `rows` one by one and run them as one window on `target`, calling
-/// `on_row(index, burst)` as each ends (a row cancelled before its own prefill
-/// ends is dropped and never reported). Each prompt is forwarded in the pieces
+/// `on_row(index, acceptance)` as each ends (a row cancelled before its own
+/// prefill ends is dropped and never reported). `observer` receives every row's
+/// tokens by that index, the first ones when the window's prefill ended and
+/// then round by round, and ends rows with its answer (issue #4403).
+///
+/// Each prompt is forwarded in the pieces
 /// `prefill_chunk` and the row's own splits give it. `block_size` is the
 /// B = 1 ceiling, which sizes each row's speculative buffers as its own burst
 /// would, and `widths` the exact widths per live row count
@@ -86,7 +86,8 @@ pub(crate) fn run_dflash_rows_on_target<T>(
     block_size: u32,
     widths: Vec<Vec<usize>>,
     drafter_slot: &mut WorkerDrafterSlot,
-    on_row: &mut dyn FnMut(usize, RowBurst),
+    observer: &mut RoundObserver<'_>,
+    on_row: &mut dyn FnMut(usize, Option<SpeculativeStats>),
 ) -> Result<(), BurstOutcome>
 where
     T: DFlashTargetModel + RowSpeculativeTarget,
@@ -119,7 +120,7 @@ where
     // of its own, and one cancelled during its own costs no further piece;
     // its row is not reported.
     let mut served: Vec<usize> = Vec::with_capacity(rows.len());
-    let live: Vec<DFlashRow<'_, T::Cache>> = rows
+    let mut live: Vec<DFlashRow<'_, T::Cache>> = rows
         .iter()
         .enumerate()
         .filter(|(_, row)| !row.cancel.load(Ordering::Relaxed))
@@ -166,15 +167,20 @@ where
             })
         })
         .collect();
-    let first_bonus: Vec<i32> = live.iter().map(|row| row.first_bonus).collect();
-    let prefill_end = Instant::now();
+    for (row, &index) in live.iter_mut().zip(&served) {
+        if observer(index, &[row.first_bonus], &[]).is_break() {
+            // Nothing left to emit: the row ends before the first round.
+            row.max_tokens = 1;
+        }
+    }
 
     let mut generator = DFlashRowsGenerator::new(drafter, sampling.clone(), widths);
-    let run = generator.run(
+    let run = generator.run_observed(
         target,
         target as &dyn LanguageModel,
         live,
         eos_token_ids,
+        &mut |row, tokens, logprobs| observer(served[row], tokens, logprobs),
         &mut |index, out| {
             let rounds = out.drafted_rounds + out.classic_steps;
             super::observability::spec_counters::record(
@@ -182,21 +188,14 @@ where
                 out.accepted_tokens,
                 rounds,
             );
-            let mut tokens = Vec::with_capacity(out.tokens.len() + 1);
-            tokens.push(first_bonus[index]);
-            tokens.extend(out.tokens);
             on_row(
                 served[index],
-                RowBurst {
-                    tokens,
-                    prefill_end,
-                    speculative: SpeculativeStats::from_counts(
-                        DrafterKind::Dflash,
-                        rounds,
-                        out.proposed_tokens,
-                        out.accepted_tokens,
-                    ),
-                },
+                SpeculativeStats::from_counts(
+                    DrafterKind::Dflash,
+                    rounds,
+                    out.proposed_tokens,
+                    out.accepted_tokens,
+                ),
             );
         },
     );
@@ -222,7 +221,7 @@ where
 /// Used by: `speculative_burst::try_run_burst_batched`.
 #[allow(clippy::result_large_err)]
 pub(super) fn run_row_window(
-    mut ctx: BurstContext<'_>,
+    ctx: BurstContext<'_>,
     mut seqs: Vec<SequenceInfo>,
     block_size: u32,
     burst_start: Instant,
@@ -275,8 +274,8 @@ pub(super) fn run_row_window(
         Ok(drafter) => drafter,
         Err(reason) => {
             for seq in seqs {
-                finished.push(failed_row(&seq));
-                emit_error_and_finalize(ctx.reborrow(), seq, &reason);
+                finished.push(BatchedBurstRow::failed(&seq));
+                emit_error_and_finalize(seq, &reason);
             }
             return Ok(BatchedBurstFinalized { rows: finished });
         }
@@ -305,46 +304,38 @@ pub(super) fn run_row_window(
             }
         })
         .collect();
-    let mut waiting: Vec<Option<SequenceInfo>> = seqs.into_iter().map(Some).collect();
+    // The observer reads a row while it runs and `on_row` takes it when it ends.
+    let waiting: RefCell<Vec<Option<(SequenceInfo, BurstStreamState)>>> = RefCell::new(
+        seqs.into_iter()
+            .map(|seq| {
+                let stream = begin_burst_stream(ctx.model.eos_token_ids(), &seq, ctx.context_bound);
+                Some((seq, stream))
+            })
+            .collect(),
+    );
     let model = ctx.model;
     let run = {
-        // Finalizing a row reads the context but never the drafter, which the
-        // round loop holds: give it a slot of its own.
-        let mut no_drafter =
-            WorkerDrafterSlot::from_dispatch(&crate::server::SpeculativeDispatch::Disabled);
-        let (tokenizer, dispatch, context_bound) = (ctx.tokenizer, ctx.dispatch, ctx.context_bound);
-        let prefill_chunk_size = ctx.prefill_chunk_size;
-        let mut on_row = |index: usize, burst: RowBurst| {
-            let Some(mut seq) = waiting[index].take() else {
+        let tokenizer = ctx.tokenizer;
+        // The only place a row's tokens enter its finish step; see
+        // `speculative_burst::burst_observer`.
+        let mut observer = |index: usize, tokens: &[i32], logprobs: &[Option<TokenLogprobData>]| {
+            let mut waiting = waiting.borrow_mut();
+            let Some((seq, stream)) = &mut waiting[index] else {
+                return ControlFlow::Break(());
+            };
+            observe_round(tokenizer, seq, stream, tokens, logprobs)
+        };
+        let mut on_row = |index: usize, speculative: Option<SpeculativeStats>| {
+            let Some((mut seq, stream)) = waiting.borrow_mut()[index].take() else {
                 return;
             };
-            let row_ctx = BurstContext {
-                model,
-                layer_state: None,
-                tokenizer,
-                drafter_slot: &mut no_drafter,
-                dispatch,
-                profile_probe_rounds: 0,
-                prefill_chunk_size,
-                prefill_boundary: PrefillSplits::NONE,
-                context_bound,
-                prefill_boundaries: Vec::new(),
-                prefill_capture: None,
-            };
             if let Err(err) = seq.state.transition_to(SequenceState::Prefilling) {
-                finished.push(failed_row(&seq));
-                emit_error_and_finalize(row_ctx, seq, &format!("State transition error: {err}"));
+                finished.push(BatchedBurstRow::failed(&seq));
+                emit_error_and_finalize(seq, &format!("State transition error: {err}"));
                 return;
             }
             let seq_id = seq.seq_id;
-            let done = finalize_burst_success(
-                row_ctx,
-                seq,
-                burst.tokens,
-                Vec::new(),
-                burst.prefill_end,
-                burst.speculative,
-            );
+            let done = finalize_burst_stream(tokenizer, seq, &stream, speculative);
             finished.push(BatchedBurstRow {
                 seq_id,
                 tokens_generated: done.tokens_generated,
@@ -361,10 +352,11 @@ pub(super) fn run_row_window(
                     &sampling,
                     &eos,
                     drafter,
-                    prefill_chunk_size,
+                    ctx.prefill_chunk_size,
                     block_size,
                     widths,
                     ctx.drafter_slot,
+                    &mut observer,
                     &mut on_row,
                 )
             };
@@ -385,26 +377,15 @@ pub(super) fn run_row_window(
         Err(BurstOutcome::DeclineToClassic) => "the window was declined midway".to_string(),
         Err(BurstOutcome::Cancelled) => "the window was cancelled midway".to_string(),
     };
-    for seq in waiting.into_iter().flatten() {
-        finished.push(failed_row(&seq));
+    for (seq, _) in waiting.into_inner().into_iter().flatten() {
+        finished.push(BatchedBurstRow::failed(&seq));
         // Cancelled before its prefill ended: dropped, as admission drops a
         // cancelled queue head.
         if !seq.cancelled.load(Ordering::Relaxed) {
-            emit_error_and_finalize(ctx.reborrow(), seq, &reason);
+            emit_error_and_finalize(seq, &reason);
         }
     }
     Ok(BatchedBurstFinalized { rows: finished })
-}
-
-/// The payload of a row that ended in an error: nothing to donate.
-fn failed_row(seq: &SequenceInfo) -> BatchedBurstRow {
-    BatchedBurstRow {
-        seq_id: seq.seq_id,
-        tokens_generated: 0,
-        prompt_tokens: Vec::new(),
-        generated_tokens: Vec::new(),
-        healthy_finish: false,
-    }
 }
 
 #[cfg(test)]

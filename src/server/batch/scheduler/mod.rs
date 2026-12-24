@@ -1432,6 +1432,10 @@ mod scheduler_inkling_prompt_lookup_tests;
 mod scheduler_burst_cancel_tests;
 
 #[cfg(test)]
+#[path = "../scheduler_burst_early_stop_tests.rs"]
+mod scheduler_burst_early_stop_tests;
+
+#[cfg(test)]
 #[path = "../scheduler_dflash_routing_tests.rs"]
 mod scheduler_dflash_routing_tests;
 

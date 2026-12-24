@@ -39,7 +39,10 @@
 //! the request will ever emit. The scheduler's standard prefill →
 //! `finish_prefill` → `active_batch.add` → `decode_single_step` pipeline
 //! is bypassed for that sequence; the burst streams tokens directly to
-//! `seq.response_tx` and finalizes inline. The classic non-speculative
+//! `seq.response_tx` after every round ([`burst_observer`]) and finalizes
+//! inline. The round's tokens go through the request's finish step there, so
+//! a stop string, a generation bound or a detected loop ends the row with that
+//! round (issue #4403). The classic non-speculative
 //! request stays on the bit-exact existing pipeline.
 //!
 //! **Issue #734 update:** the B=1 MTP arm no longer runs to completion by
@@ -188,10 +191,10 @@
 //!
 //! Logprobs are **not** a gate: the burst threads `logprobs_config`
 //! through `MtpGenerator::generate` / `DFlashGenerator::run` and emits
-//! `TokenWithLogprobs` events from `finalize_burst_success` — the same
+//! `TokenWithLogprobs` events from [`stream_burst_tokens`], the same
 //! payload the classic decode path produces.
 //!
-//! Thinking-budget enforcement is **not** a gate: `finalize_burst_success`
+//! Thinking-budget enforcement is **not** a gate: [`stream_burst_tokens`]
 //! runs the same per-token `decide_override` + `observe` cycle as the
 //! classic path's `apply_thinking_budget`, injecting a forced `</think>`
 //! at the budget boundary.
@@ -217,6 +220,7 @@
 //! request and leaves the slot empty so the next request retries — the
 //! operator can correct a typo'd path without restarting the server.
 
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -234,11 +238,9 @@ use mlxcel_core::generate::{LanguageModel, SamplingConfig};
 use mlxcel_core::generation_policy::{initial_token_history, merged_eos_token_ids};
 use mlxcel_core::sampling::TokenLogprobData;
 use mlxcel_core::speculative::mtp::{MtpAcceptanceSummary, MtpBatchedGenerator, MtpGenerator};
+use mlxcel_core::speculative::round_observer::RoundObserver;
 
-use super::dflash_target::{
-    BatchedBurstTokens, DFlashTargetModel, DFlashTargetRun, run_dflash_batched_on_target,
-    run_dflash_on_target,
-};
+use super::dflash_target::{DFlashTargetModel, run_dflash_batched_on_target, run_dflash_on_target};
 use super::mtp_policy::MtpBurstProfile;
 use crate::LoadedModel;
 use crate::models::gemma4_mtp_target::{
@@ -431,9 +433,9 @@ impl WorkerDrafterSlot {
 ///
 /// `logprobs_config.enabled` is likewise **no longer** a gate: the burst threads `logprobs_config` through the round-loop
 /// drivers and emits `TokenWithLogprobs` events from
-/// `finalize_burst_success`, the same payload the classic path produces.
+/// [`stream_burst_tokens`], the same payload the classic path produces.
 ///
-/// Thinking-budget enforcement is likewise **no longer** a gate: `finalize_burst_success` runs the same per-token
+/// Thinking-budget enforcement is likewise **no longer** a gate: [`stream_burst_tokens`] runs the same per-token
 /// `decide_override` + `observe` cycle as the classic path's
 /// `apply_thinking_budget`, injecting a forced `</think>` at the budget
 /// boundary.
@@ -1041,15 +1043,16 @@ pub(crate) fn try_run_burst_b1(
     // (only Decoding → Queued is allowed for preemptive eviction), so
     // we hold the transition until the dispatch arm confirms support.
     seq.prefill_start = Some(burst_start);
+    let mut stream = begin_burst_stream(ctx.model.eos_token_ids(), &seq, ctx.context_bound);
 
     let result = match ctx.dispatch {
         crate::server::SpeculativeDispatch::Mtp { block_size, .. } => {
             let bs = *block_size;
-            run_mtp_burst(ctx.reborrow(), &mut seq, bs)
+            run_mtp_burst(ctx.reborrow(), &mut seq, &mut stream, bs)
         }
         crate::server::SpeculativeDispatch::DFlash { block_size, .. } => {
             let bs = *block_size;
-            run_dflash_burst(ctx.reborrow(), &mut seq, bs)
+            run_dflash_burst(ctx.reborrow(), &mut seq, &mut stream, bs)
         }
         // The gate (`should_burst_for_sequence`) already excluded
         // `Disabled`. Re-asserting here makes the intent
@@ -1066,9 +1069,6 @@ pub(crate) fn try_run_burst_b1(
 
     match result {
         Ok(BurstSuccess {
-            tokens,
-            logprobs,
-            prefill_end,
             profile,
             speculative,
         }) => {
@@ -1076,7 +1076,7 @@ pub(crate) fn try_run_burst_b1(
             // burst owned the request lifecycle.
             if let Err(err) = seq.state.transition_to(SequenceState::Prefilling) {
                 let seq_id = seq.seq_id;
-                emit_error_and_finalize(ctx, seq, &format!("State transition error: {err}"));
+                emit_error_and_finalize(seq, &format!("State transition error: {err}"));
                 let wall_ms = burst_start.elapsed().as_secs_f64() * 1000.0;
                 return Ok(BurstFinalized {
                     seq_id,
@@ -1094,14 +1094,10 @@ pub(crate) fn try_run_burst_b1(
                 });
             }
             let seq_id = seq.seq_id;
-            // `finalize_burst_success` streams the tokens, classifies
-            // the finish reason, and hands back the prompt + committed
-            // token vectors so the scheduler can mirror the classic
-            // path's prompt-cache donate. `logprobs` is
-            // forwarded so a speculative response carries the same
-            // `TokenWithLogprobs` payload as the classic decode path
-            let finalized =
-                finalize_burst_success(ctx, seq, tokens, logprobs, prefill_end, speculative);
+            // The run streamed its tokens round by round; what is left is the
+            // finish reason and the prompt + committed token vectors the
+            // scheduler donates, as on the classic path.
+            let finalized = finalize_burst_stream(ctx.tokenizer, seq, &stream, speculative);
             let wall_ms = burst_start.elapsed().as_secs_f64() * 1000.0;
             Ok(BurstFinalized {
                 seq_id,
@@ -1124,6 +1120,7 @@ pub(crate) fn try_run_burst_b1(
             // Queued → Prefilling normally. Just clear the burst
             // timer so the classic path's `prefill_start` measurement
             // starts fresh.
+            debug_assert!(!stream.started, "a burst declines before its first token");
             seq.prefill_start = None;
             Err(seq)
         }
@@ -1132,15 +1129,15 @@ pub(crate) fn try_run_burst_b1(
             // drafter load failed, or the round loop bailed). The seq
             // was never transitioned to Prefilling, so transition
             // directly to Finished(Error) which is always permitted
-            // from Queued. We report tokens_generated=0 to the metric
-            // because the client received an Error event, not any
-            // generated tokens.
+            // from Queued. A run that failed after some rounds has streamed
+            // their tokens before the Error event, as classic decode has.
             let seq_id = seq.seq_id;
-            emit_failure_and_finalize(ctx, seq, &failure);
+            let tokens_generated = seq.generated_tokens.len();
+            emit_failure_and_finalize(seq, &failure);
             let wall_ms = burst_start.elapsed().as_secs_f64() * 1000.0;
             Ok(BurstFinalized {
                 seq_id,
-                tokens_generated: 0,
+                tokens_generated,
                 // Error outcome: the KV cache is assumed tainted, so
                 // no donate (mirrors the classic path's
                 // `Finished(Error)` bypass in `finalize_completed`).
@@ -1157,22 +1154,9 @@ pub(crate) fn try_run_burst_b1(
     }
 }
 
-/// Successful burst output.
+/// Successful burst output. The tokens are not here: the run handed them to the
+/// request's stream round by round ([`burst_observer`]).
 struct BurstSuccess {
-    tokens: Vec<i32>,
-    /// Per-token log-probability data, index-aligned 1:1 with
-    /// [`Self::tokens`]. Empty when `seq.logprobs_config.enabled` is
-    /// false (zero-overhead path); otherwise one
-    /// `Option<TokenLogprobData>` per token, forwarded to
-    /// `finalize_burst_success` which emits `TokenWithLogprobs` events
-    /// so speculative responses carry the same logprob payload as the
-    /// classic decode path.
-    logprobs: Vec<Option<TokenLogprobData>>,
-    /// When the target prefill finished and verify round 0 began. The
-    /// sequence's first-token stamp is set to this instant, so `prompt_ms`
-    /// covers the prefill and `predicted_ms` covers the verify rounds
-    /// instead of both landing in `prompt_ms` (issue #1592).
-    prefill_end: Instant,
     /// Coarse per-pairing MTP profile (issue #333), `Some` only for the MTP
     /// B=1 burst when a speculative round ran. `None` for DFlash and for MTP
     /// runs that produced no round. The scheduler feeds it to the adaptive
@@ -1185,7 +1169,7 @@ struct BurstSuccess {
     speculative: Option<SpeculativeStats>,
 }
 
-/// Outcome of [`finalize_burst_success`].
+/// Outcome of [`finalize_burst_stream`].
 ///
 /// in addition to the streamed token count (used for the
 /// Prometheus per-sequence histogram), this carries the data the
@@ -1323,6 +1307,7 @@ impl<'a> BurstContext<'a> {
 fn run_mtp_burst(
     mut ctx: BurstContext<'_>,
     seq: &mut SequenceInfo,
+    stream: &mut BurstStreamState,
     block_size: u32,
 ) -> Result<BurstSuccess, BurstOutcome> {
     let block_size = block_size as usize;
@@ -1512,30 +1497,35 @@ fn run_mtp_burst(
     // The burst owns the worker thread for its full lifetime; on a
     // client disconnect mid-burst the request side sets `seq.cancelled`
     // and the generator bails out after the current round instead of
-    // running the whole `max_tokens` budget.
-    let cancel: &AtomicBool = &seq.cancelled;
+    // running the whole `max_tokens` budget. Cloned, like the id below,
+    // because the observer borrows the sequence for the whole run.
+    let cancel: &AtomicBool = &seq.cancelled.clone();
+    let seq_id = seq.seq_id;
     // Per-token log-probability capture control. When enabled, the
-    // generator returns one logprob entry per emitted token; the burst
-    // forwards them through `finalize_burst_success` which emits
-    // `TokenWithLogprobs` events so speculative responses carry the
-    // same payload as the classic decode path.
+    // generator hands the observer one logprob entry per token, and
+    // speculative responses carry the same `TokenWithLogprobs` events as
+    // the classic decode path.
     let logprobs_config = seq.logprobs_config.clone();
     // [#736] Classic-step probe rounds requested by the adaptive policy
     // while profiling (0 otherwise). Copied out before the match borrows
     // `ctx.model`.
     let profile_probe_rounds = ctx.profile_probe_rounds;
-    let generation_start = Instant::now();
+    let mut observer = burst_observer(
+        ctx.tokenizer,
+        std::slice::from_mut(seq),
+        std::slice::from_mut(stream),
+    );
     let run = match ctx.model {
         LoadedModel::Gemma4(wrapper) => {
             let Some(layer_state) = ctx.layer_state.take() else {
                 return Err(BurstOutcome::Error(format!(
                     "MTP burst: sequence {} holds no scheduler-owned layer state",
-                    seq.seq_id
+                    seq_id
                 )));
             };
             let adapter = Gemma4MtpTargetAdapter::for_sequence(
                 wrapper,
-                seq.seq_id,
+                seq_id,
                 Some(layer_state),
                 block_size,
             )
@@ -1553,18 +1543,19 @@ fn run_mtp_burst(
                 cancel,
                 &logprobs_config,
                 profile_probe_rounds,
+                &mut observer,
             )
         }
         LoadedModel::Gemma4VLM(vlm) => {
             let Some(layer_state) = ctx.layer_state.take() else {
                 return Err(BurstOutcome::Error(format!(
                     "MTP burst: sequence {} holds no scheduler-owned layer state",
-                    seq.seq_id
+                    seq_id
                 )));
             };
             let adapter = crate::models::gemma4_mtp_target::Gemma4VLMtpTargetAdapter::for_sequence(
                 vlm,
-                seq.seq_id,
+                seq_id,
                 Some(layer_state),
                 block_size,
             )
@@ -1582,19 +1573,20 @@ fn run_mtp_burst(
                 cancel,
                 &logprobs_config,
                 profile_probe_rounds,
+                &mut observer,
             )
         }
         LoadedModel::Gemma4Unified(unified) => {
             let Some(layer_state) = ctx.layer_state.take() else {
                 return Err(BurstOutcome::Error(format!(
                     "MTP burst: sequence {} holds no scheduler-owned layer state",
-                    seq.seq_id
+                    seq_id
                 )));
             };
             let adapter =
                 crate::models::gemma4_mtp_target::Gemma4UnifiedMtpTargetAdapter::for_sequence(
                     unified,
-                    seq.seq_id,
+                    seq_id,
                     Some(layer_state),
                     block_size,
                 )
@@ -1612,6 +1604,7 @@ fn run_mtp_burst(
                 cancel,
                 &logprobs_config,
                 profile_probe_rounds,
+                &mut observer,
             )
         }
         // Qwen 3.5 family (#1165): the adapter routes through the model's
@@ -1624,12 +1617,12 @@ fn run_mtp_burst(
             let Some(layer_state) = ctx.layer_state.take() else {
                 return Err(BurstOutcome::Error(format!(
                     "MTP burst: sequence {} holds no scheduler-owned layer state",
-                    seq.seq_id
+                    seq_id
                 )));
             };
             let adapter = crate::models::qwen3_5_mtp_target::Qwen35MtpTargetAdapter::for_sequence(
                 qwen,
-                seq.seq_id,
+                seq_id,
                 Some(layer_state),
             )
             .with_prefill_start_offset(prefill_start_offset)
@@ -1647,6 +1640,7 @@ fn run_mtp_burst(
                 cancel,
                 &logprobs_config,
                 profile_probe_rounds,
+                &mut observer,
             )
         }
         LoadedModel::Qwen35VLM(vlm) | LoadedModel::Qwen35MoeVLM(vlm) => {
@@ -1655,13 +1649,13 @@ fn run_mtp_burst(
             let Some(layer_state) = ctx.layer_state.take() else {
                 return Err(BurstOutcome::Error(format!(
                     "MTP burst: sequence {} holds no scheduler-owned layer state",
-                    seq.seq_id
+                    seq_id
                 )));
             };
             let adapter =
                 crate::models::qwen3_5_mtp_target::Qwen35VLMtpTargetAdapter::for_sequence(
                     vlm,
-                    seq.seq_id,
+                    seq_id,
                     Some(layer_state),
                 )
                 .with_prefill_start_offset(prefill_start_offset)
@@ -1679,6 +1673,7 @@ fn run_mtp_burst(
                 cancel,
                 &logprobs_config,
                 profile_probe_rounds,
+                &mut observer,
             )
         }
         // Qwen3.8-Flash-Next (#2880, #3327): state is the pool's.
@@ -1686,13 +1681,13 @@ fn run_mtp_burst(
             let Some(layer_state) = ctx.layer_state.take() else {
                 return Err(BurstOutcome::Error(format!(
                     "MTP burst: sequence {} holds no scheduler-owned layer state",
-                    seq.seq_id
+                    seq_id
                 )));
             };
             let adapter =
                 crate::models::qwen4_exp_mtp_target::Qwen4ExpMtpTargetAdapter::for_sequence(
                     &vlm.text_model,
-                    seq.seq_id,
+                    seq_id,
                     Some(layer_state),
                 )
                 .with_prefill_start_offset(prefill_start_offset)
@@ -1710,6 +1705,7 @@ fn run_mtp_burst(
                 cancel,
                 &logprobs_config,
                 profile_probe_rounds,
+                &mut observer,
             )
         }
         // GLM-4.7-Flash (#1326): the adapter routes through the model's
@@ -1719,7 +1715,7 @@ fn run_mtp_burst(
             let adapter =
                 crate::models::glm4_moe_lite_mtp_target::Glm4MoeLiteMtpTargetAdapter::new(
                     glm,
-                    Some(seq.seq_id),
+                    Some(seq_id),
                 )
                 .with_prefill_start_offset(prefill_start_offset);
             drive_mtp_generator(
@@ -1733,6 +1729,7 @@ fn run_mtp_burst(
                 cancel,
                 &logprobs_config,
                 profile_probe_rounds,
+                &mut observer,
             )
         }
         // Nemotron-H (#3260): state is the pool's, for the text model and for
@@ -1741,13 +1738,13 @@ fn run_mtp_burst(
             let Some(layer_state) = ctx.layer_state.take() else {
                 return Err(BurstOutcome::Error(format!(
                     "MTP burst: sequence {} holds no scheduler-owned layer state",
-                    seq.seq_id
+                    seq_id
                 )));
             };
             let adapter =
                 crate::models::nemotron_h_mtp_target::NemotronHMtpTargetAdapter::for_sequence(
                     nemotron,
-                    seq.seq_id,
+                    seq_id,
                     Some(layer_state),
                 )
                 .with_prefill_start_offset(prefill_start_offset)
@@ -1765,19 +1762,20 @@ fn run_mtp_burst(
                 cancel,
                 &logprobs_config,
                 profile_probe_rounds,
+                &mut observer,
             )
         }
         LoadedModel::NemotronHNanoOmniVLM(vlm) => {
             let Some(layer_state) = ctx.layer_state.take() else {
                 return Err(BurstOutcome::Error(format!(
                     "MTP burst: sequence {} holds no scheduler-owned layer state",
-                    seq.seq_id
+                    seq_id
                 )));
             };
             let adapter =
                 crate::models::nemotron_h_mtp_target::NemotronHMtpTargetAdapter::for_sequence_vl(
                     vlm,
-                    seq.seq_id,
+                    seq_id,
                     Some(layer_state),
                 )
                 .with_prefill_start_offset(prefill_start_offset)
@@ -1795,13 +1793,14 @@ fn run_mtp_burst(
                 cancel,
                 &logprobs_config,
                 profile_probe_rounds,
+                &mut observer,
             )
         }
         LoadedModel::Inkling(inkling) => {
             let Some(layer_state) = ctx.layer_state.take() else {
                 return Err(BurstOutcome::Error(format!(
                     "MTP burst: sequence {} holds no scheduler-owned layer state",
-                    seq.seq_id
+                    seq_id
                 )));
             };
             let adapter = crate::models::inkling_mtp_target::InklingMtpTargetAdapter::for_sequence(
@@ -1820,13 +1819,14 @@ fn run_mtp_burst(
                 cancel,
                 &logprobs_config,
                 profile_probe_rounds,
+                &mut observer,
             )
         }
         LoadedModel::InklingVLM(vlm) => {
             let Some(layer_state) = ctx.layer_state.take() else {
                 return Err(BurstOutcome::Error(format!(
                     "MTP burst: sequence {} holds no scheduler-owned layer state",
-                    seq.seq_id
+                    seq_id
                 )));
             };
             let adapter =
@@ -1846,6 +1846,7 @@ fn run_mtp_burst(
                 cancel,
                 &logprobs_config,
                 profile_probe_rounds,
+                &mut observer,
             )
         }
         // Mellum (#3263): the sequence's pool-owned layer state, as Qwen 3.5.
@@ -1853,7 +1854,7 @@ fn run_mtp_burst(
             let Some(layer_state) = ctx.layer_state.take() else {
                 return Err(BurstOutcome::Error(format!(
                     "MTP burst: sequence {} holds no scheduler-owned layer state",
-                    seq.seq_id
+                    seq_id
                 )));
             };
             let adapter = crate::models::mellum_mtp_target::MellumMtpTargetAdapter::for_sequence(
@@ -1875,6 +1876,7 @@ fn run_mtp_burst(
                 cancel,
                 &logprobs_config,
                 profile_probe_rounds,
+                &mut observer,
             )
         }
         // Unreachable: the hoisted variant check above already
@@ -1891,7 +1893,7 @@ fn run_mtp_burst(
         }
     };
 
-    let (output, stats) = match run {
+    let output = match run {
         Ok(run) => run,
         Err(unused_drafter) => {
             ctx.drafter_slot.restore_unused(unused_drafter);
@@ -1934,17 +1936,14 @@ fn run_mtp_burst(
         .return_drafter(output.recovered_drafter, target_lm);
 
     Ok(BurstSuccess {
-        tokens: output.emitted,
-        logprobs: output.logprobs,
-        // `MtpGenerator` times its prefill and its rounds separately.
-        prefill_end: generation_start + Duration::from_secs_f64(stats.prefill_time_ms / 1000.0),
         profile,
         speculative,
     })
 }
 
-/// Output of [`drive_mtp_generator`]: emitted tokens + the drafter
-/// handle recovered from the consumed [`MtpGenerator`].
+/// Output of [`drive_mtp_generator`]: the drafter handle recovered from the
+/// consumed [`MtpGenerator`] and the run's acceptance. The tokens went to the
+/// observer.
 ///
 /// Returning the drafter by value (rather than the slot-mutating
 /// pattern) lets the caller decide how to dispose of it
@@ -1954,11 +1953,6 @@ fn run_mtp_burst(
 /// `run_mtp_burst_binds_drafter_before_draft_block` regression test
 /// is feasible without a real `LoadedModel`.
 struct DriveMtpOutput {
-    emitted: Vec<i32>,
-    /// Per-token log-probability data, index-aligned 1:1 with
-    /// [`Self::emitted`]. Empty when the caller's `LogprobsConfig` is
-    /// disabled.
-    logprobs: Vec<Option<TokenLogprobData>>,
     recovered_drafter: Box<dyn Drafter>,
     /// Coarse acceptance + latency summary of the run, captured from the
     /// generator before it is consumed. `None` when no speculative round ran.
@@ -1967,8 +1961,9 @@ struct DriveMtpOutput {
 }
 
 /// Generator-shape-agnostic helper that drives an [`MtpGenerator`]
-/// over a `T: MtpTarget` and a pre-bound drafter. Returns the emitted
-/// tokens, the generator's stats, and the recovered drafter handle.
+/// over a `T: MtpTarget` and a pre-bound drafter, handing each round's tokens
+/// to `observer`. Returns the run's acceptance and the recovered drafter
+/// handle.
 ///
 /// **Caller invariant**: the `drafter` MUST have been
 /// [`Drafter::bind`]-ed against the target's underlying LanguageModel
@@ -1990,9 +1985,7 @@ struct DriveMtpOutput {
 /// drafter, which was not used (issue #4377).
 ///
 /// `logprobs_config` is forwarded to [`MtpGenerator::generate`]; when
-/// enabled the returned [`DriveMtpOutput::logprobs`] carries one
-/// `Option<TokenLogprobData>` per emitted token, index-aligned with
-/// [`DriveMtpOutput::emitted`].
+/// enabled `observer` receives one `Option<TokenLogprobData>` per token.
 #[allow(clippy::too_many_arguments)]
 fn drive_mtp_generator<T>(
     target: T,
@@ -2005,37 +1998,35 @@ fn drive_mtp_generator<T>(
     cancel: &AtomicBool,
     logprobs_config: &mlxcel_core::sampling::LogprobsConfig,
     profile_probe_rounds: usize,
-) -> Result<(DriveMtpOutput, mlxcel_core::generate::GenerationStats), Box<dyn Drafter>>
+    observer: &mut RoundObserver<'_>,
+) -> Result<DriveMtpOutput, Box<dyn Drafter>>
 where
     T: mlxcel_core::speculative::mtp::target::MtpTarget,
 {
     let mut generator = MtpGenerator::new(target, drafter, block_size)
         .with_profile_probe_rounds(profile_probe_rounds);
-    let Some((emitted, logprobs, stats)) = generator.generate(
+    let run = generator.generate_observed(
         prompt,
         max_tokens,
         sampling,
         token_history,
         cancel,
         logprobs_config,
-    ) else {
+        observer,
+    );
+    if run.is_none() {
         return Err(generator.into_drafter());
-    };
+    }
     // Capture the coarse acceptance + latency summary BEFORE `into_drafter`
     // consumes the generator. Feeds the adaptive MTP policy (issue #333).
     let acceptance = generator.last_acceptance();
     // `MtpGenerator` owns the drafter by value; recover it via
     // `into_drafter` for slot-restoration.
     let recovered_drafter = generator.into_drafter();
-    Ok((
-        DriveMtpOutput {
-            emitted,
-            logprobs,
-            recovered_drafter,
-            acceptance,
-        },
-        stats,
-    ))
+    Ok(DriveMtpOutput {
+        recovered_drafter,
+        acceptance,
+    })
 }
 
 /// The DFlash target's block-versus-chain exactness verdict at `block_size`
@@ -2194,6 +2185,7 @@ pub(crate) fn dflash_burst_would_engage(
 fn run_dflash_burst(
     ctx: BurstContext<'_>,
     seq: &mut SequenceInfo,
+    stream: &mut BurstStreamState,
     block_size: u32,
 ) -> Result<BurstSuccess, BurstOutcome> {
     if seq.vlm_embeddings.is_some() || !seq.images.is_empty() || !seq.audio.is_empty() {
@@ -2337,18 +2329,23 @@ fn run_dflash_burst(
     // client disconnect mid-burst the request side sets `seq.cancelled`
     // and the generator bails out after the current round, or before the
     // next piece of a prefill that has pieces, instead of running the
-    // whole `max_tokens` budget.
-    let cancel: &AtomicBool = &seq.cancelled;
-    // Per-token log-probability capture control. When enabled, the
-    // burst returns one logprob entry per emitted token; the burst
-    // forwards them through `finalize_burst_success` which emits
-    // `TokenWithLogprobs` events so speculative responses carry the
-    // same payload as the classic decode path.
+    // whole `max_tokens` budget. Cloned, like the id below, because the
+    // observer borrows the sequence for the whole run.
+    let cancel: &AtomicBool = &seq.cancelled.clone();
+    let seq_id = seq.seq_id;
+    // Per-token log-probability capture control. When enabled, the run
+    // hands the observer one logprob entry per token, and speculative
+    // responses carry the same `TokenWithLogprobs` events as the classic
+    // decode path.
     let logprobs_config = seq.logprobs_config.clone();
+    let mut observer = burst_observer(
+        ctx.tokenizer,
+        std::slice::from_mut(seq),
+        std::slice::from_mut(stream),
+    );
 
     // The multimodal gate above rejects image/audio payloads, so a VLM
     // wrapper here is serving a text-only request through its text backbone.
-    let prefill_start = Instant::now();
     macro_rules! drive {
         ($target:expr) => {
             run_dflash_on_target(
@@ -2364,16 +2361,12 @@ fn run_dflash_burst(
                 cancel,
                 &logprobs_config,
                 (ctx.prefill_chunk_size, ctx.prefill_boundary),
-                Some(seq.seq_id),
+                Some(seq_id),
+                &mut observer,
             )?
         };
     }
-    let DFlashTargetRun {
-        tokens,
-        logprobs,
-        decode_time_ms,
-        speculative,
-    } = match ctx.model {
+    let speculative = match ctx.model {
         LoadedModel::Qwen35(m) | LoadedModel::Qwen35Moe(m) => drive!(m),
         LoadedModel::Qwen35VLM(m) | LoadedModel::Qwen35MoeVLM(m) => drive!(m),
         LoadedModel::Lfm2(m) | LoadedModel::Lfm2Moe(m) => drive!(m),
@@ -2402,14 +2395,7 @@ fn run_dflash_burst(
         }
     };
 
-    let total_burst = prefill_start.elapsed().as_secs_f64() * 1000.0;
-    // The round loop's `decode_elapsed` spans every verify round, so what is
-    // left of the burst is the target prefill.
-    let prefill_time_ms = (total_burst - decode_time_ms).max(0.0);
     Ok(BurstSuccess {
-        tokens,
-        logprobs,
-        prefill_end: prefill_start + Duration::from_secs_f64(prefill_time_ms / 1000.0),
         // The adaptive MTP policy (issue #333) governs the MTP path only;
         // DFlash carries no profile.
         profile: None,
@@ -2467,46 +2453,56 @@ pub(crate) fn apply_burst_thinking_budget(
     (final_token, final_token != token)
 }
 
-/// Stream tokens from a successful burst to `seq.response_tx`, then
-/// emit the `Done` event and clean up. Mirrors the relevant bits of
-/// `finish_prefill` + `decode_single_step` + `finalize_completed` from
-/// `scheduler.rs` so the request looks identical to the client whether
-/// it ran through the classic or speculative path.
+/// The [`RoundObserver`] of a burst: row `r`'s new tokens go through the finish
+/// step of `seqs[r]`, and a finished request ends its row.
 ///
-/// Returns a [`FinalizeOutcome`] carrying the number of tokens actually
-/// streamed to the client (`seq.generated_tokens.len()` after the
-/// loop), plus the prompt + committed token vectors and the
-/// healthy-finish flag. The scheduler feeds `tokens_generated` into
-/// `batch_metrics.record_sequence_completed(...)` so the Prometheus
-/// counters cover the burst path as well as the classic path, and uses
-/// the token vectors + flag to call `donate_finished_sequence_cache`
-/// exactly as `finalize_completed` does for the classic
-/// path.
-pub(super) fn finalize_burst_success(
-    ctx: BurstContext<'_>,
-    mut seq: SequenceInfo,
-    tokens: Vec<i32>,
-    logprobs: Vec<Option<TokenLogprobData>>,
-    prefill_end: Instant,
-    speculative: Option<SpeculativeStats>,
-) -> FinalizeOutcome {
-    // The burst ran to completion before any token reached the sequence, so
-    // the first-token stamp must be the prefill's end, not the replay below;
-    // the replay's own `mark_first_token` is then a no-op (issue #1592).
-    seq.mark_first_token_at(prefill_end);
-    let mut stream = begin_burst_stream(ctx.model.eos_token_ids(), &seq, ctx.context_bound);
-    stream_burst_tokens(ctx.tokenizer, &mut seq, &mut stream, &tokens, &logprobs);
-    finalize_burst_stream(ctx.tokenizer, seq, &stream, speculative)
+/// This is the only place where a run-to-completion burst feeds tokens to the
+/// finish step. The runs return no tokens, and [`finalize_burst_stream`] takes
+/// the stream alone, so no token can go through the step twice. The first
+/// token arrives when the target prefill ends, which is therefore where the
+/// request's prompt time ends and its generation time starts (issue #1592).
+///
+/// Used by: the B = 1 MTP and DFlash bursts, the batched MTP window, the
+/// equal-length DFlash window; `dflash_rows::run_row_window` has its own, whose
+/// rows leave one by one.
+fn burst_observer<'a>(
+    tokenizer: &'a crate::tokenizer::MlxcelTokenizer,
+    seqs: &'a mut [SequenceInfo],
+    streams: &'a mut [BurstStreamState],
+) -> impl FnMut(usize, &[i32], &[Option<TokenLogprobData>]) -> ControlFlow<()> + 'a {
+    move |row, tokens, logprobs| {
+        observe_round(
+            tokenizer,
+            &mut seqs[row],
+            &mut streams[row],
+            tokens,
+            logprobs,
+        )
+    }
+}
+
+/// [`stream_burst_tokens`] as an observer's answer.
+pub(super) fn observe_round(
+    tokenizer: &crate::tokenizer::MlxcelTokenizer,
+    seq: &mut SequenceInfo,
+    stream: &mut BurstStreamState,
+    tokens: &[i32],
+    logprobs: &[Option<TokenLogprobData>],
+) -> ControlFlow<()> {
+    if stream_burst_tokens(tokenizer, seq, stream, tokens, logprobs) {
+        ControlFlow::Break(())
+    } else {
+        ControlFlow::Continue(())
+    }
 }
 
 /// Cross-slice streaming state of a burst-produced token stream
 /// (issue #734).
 ///
-/// The run-to-completion burst streams every token in one
-/// [`finalize_burst_success`] call; the tick-cooperative MTP slice streams
-/// each round's tokens as they land, across scheduler ticks. Both paths
-/// drive the same three helpers ([`begin_burst_stream`],
-/// [`stream_burst_tokens`] (once, or once per slice), and
+/// The run-to-completion burst streams each round's tokens from inside its
+/// round loop ([`burst_observer`]); the tick-cooperative MTP slice streams
+/// them across scheduler ticks. Both paths drive the same three helpers
+/// ([`begin_burst_stream`], [`stream_burst_tokens`] once per round, and
 /// [`finalize_burst_stream`]), so the client-visible event stream, the
 /// thinking-budget enforcement, and the finish classification are
 /// identical regardless of how the tokens were produced.
@@ -2537,6 +2533,9 @@ pub(crate) struct BurstStreamState {
     /// keyed by the committed tokens would restore the uncommitted tail
     /// into the next turn.
     uncommitted_tail: bool,
+    /// Whether any token reached the stream. A committed count of zero does
+    /// not say so: an EOS token is not committed.
+    started: bool,
 }
 
 impl BurstStreamState {
@@ -2566,6 +2565,7 @@ pub(crate) fn begin_burst_stream(
         logprobs_enabled: seq.logprobs_config.enabled,
         done: false,
         uncommitted_tail: false,
+        started: false,
     }
 }
 
@@ -2590,13 +2590,12 @@ pub(crate) fn stream_burst_tokens(
     if stream.done {
         return true;
     }
-    // Stamp the first-token time when the first slice's tokens land. On
-    // the run-to-completion path this is the same instant the legacy code
-    // stamped (right before its token loop); on the slice path it is the
-    // end of slice 0, which is when the client actually receives the
+    stream.started = true;
+    // Stamp the first-token time when the first tokens land: the end of the
+    // prefill on every path, which is also when the client receives the
     // first token.
     seq.mark_first_token();
-    // When `seq.logprobs_config.enabled` the burst's generator returned
+    // When `seq.logprobs_config.enabled` the burst's generator hands over
     // one logprob entry per emitted token, index-aligned with `tokens`.
     // We emit `GenerateEvent::TokenWithLogprobs` in that case so a
     // speculative response carries the same payload as the classic
@@ -2658,9 +2657,9 @@ pub(crate) fn stream_burst_tokens(
 }
 
 /// Classify the finish, transition the sequence state, flush the
-/// incremental detokenizer, and emit the `Done` event. The tail of the
-/// legacy `finalize_burst_success`, shared by the run-to-completion and
-/// tick-cooperative paths.
+/// incremental detokenizer, and emit the `Done` event. The tail of both the
+/// run-to-completion and the tick-cooperative paths. It takes no tokens: all of
+/// them went through [`stream_burst_tokens`] while they were produced.
 ///
 /// `speculative` is the request's drafter acceptance summary (issue #1314):
 /// the run-to-completion arms take it off `BurstSuccess`, the tick-cooperative
@@ -2760,7 +2759,7 @@ pub(crate) fn finalize_burst_stream(
 ///   slot via [`crate::server::batch::scheduler::BatchScheduler::release_sequence_caches`].
 ///   We don't take a `&mut Scheduler` here so this module stays
 ///   dependency-free of the scheduler internals.
-pub(super) fn emit_error_and_finalize(_ctx: BurstContext<'_>, seq: SequenceInfo, msg: &str) {
+pub(super) fn emit_error_and_finalize(seq: SequenceInfo, msg: &str) {
     let _ = seq
         .response_tx
         .send(GenerateEvent::Error(format!("Speculative burst: {msg}")));
@@ -2771,9 +2770,9 @@ pub(super) fn emit_error_and_finalize(_ctx: BurstContext<'_>, seq: SequenceInfo,
 /// [`emit_error_and_finalize`] for a [`BurstOutcome`] that ends the request. A
 /// cancelled one sends [`REQUEST_CANCELLED`] as it is: nothing went wrong in
 /// the burst, so it carries no burst prefix.
-fn emit_failure_and_finalize(ctx: BurstContext<'_>, seq: SequenceInfo, failure: &BurstOutcome) {
+fn emit_failure_and_finalize(seq: SequenceInfo, failure: &BurstOutcome) {
     match failure {
-        BurstOutcome::Error(msg) => emit_error_and_finalize(ctx, seq, msg),
+        BurstOutcome::Error(msg) => emit_error_and_finalize(seq, msg),
         BurstOutcome::Cancelled => {
             let _ = seq
                 .response_tx
@@ -2852,6 +2851,20 @@ pub(crate) struct BatchedBurstRow {
     /// `false` on the error / transition-failure rows. Mirrors
     /// [`BurstFinalized::healthy_finish`].
     pub healthy_finish: bool,
+}
+
+impl BatchedBurstRow {
+    /// The payload of a row that ended in an error: the tokens its client got
+    /// before it, and nothing to donate.
+    pub(super) fn failed(seq: &SequenceInfo) -> Self {
+        Self {
+            seq_id: seq.seq_id,
+            tokens_generated: seq.generated_tokens.len(),
+            prompt_tokens: Vec::new(),
+            generated_tokens: Vec::new(),
+            healthy_finish: false,
+        }
+    }
 }
 
 /// Successful batched-burst outcome returned to the scheduler.
@@ -2959,15 +2972,19 @@ pub(crate) fn try_run_burst_batched(
     for seq in seqs.iter_mut() {
         seq.prefill_start = Some(burst_start);
     }
+    let mut streams: Vec<BurstStreamState> = seqs
+        .iter()
+        .map(|seq| begin_burst_stream(ctx.model.eos_token_ids(), seq, ctx.context_bound))
+        .collect();
 
     let result = match ctx.dispatch {
         crate::server::SpeculativeDispatch::Mtp { block_size, .. } => {
             let bs = *block_size;
-            run_mtp_burst_batched(ctx.reborrow(), &mut seqs, bs)
+            run_mtp_burst_batched(ctx.reborrow(), &mut seqs, &mut streams, bs)
         }
         crate::server::SpeculativeDispatch::DFlash { block_size, .. } => {
             let bs = *block_size;
-            run_dflash_burst_batched(ctx.reborrow(), &mut seqs, bs)
+            run_dflash_burst_batched(ctx.reborrow(), &mut seqs, &mut streams, bs)
         }
         // Prompt lookup and the full-model drafter never burst (they are
         // not kind-specific); their verify rounds run inside the regular
@@ -2979,114 +2996,61 @@ pub(crate) fn try_run_burst_batched(
         }
     };
 
-    match result {
-        Ok((rows_tokens, prefill_end)) => {
-            debug_assert_eq!(rows_tokens.len(), batch_size);
-            let mut finalized_rows = Vec::with_capacity(batch_size);
-            for (seq, tokens) in seqs.into_iter().zip(rows_tokens) {
-                let seq_id = seq.seq_id;
-                if tokens.is_empty() {
-                    // Only a row cancelled during the window's prefill ends
-                    // without its first token (issue #4377).
-                    emit_failure_and_finalize(ctx.reborrow(), seq, &BurstOutcome::Cancelled);
-                    finalized_rows.push(BatchedBurstRow {
-                        seq_id,
-                        tokens_generated: 0,
-                        prompt_tokens: Vec::new(),
-                        generated_tokens: Vec::new(),
-                        healthy_finish: false,
-                    });
-                    continue;
-                }
-                // Transition Queued -> Prefilling now that the burst
-                // owned the row's lifecycle.
-                let mut seq = seq;
-                if let Err(err) = seq.state.transition_to(SequenceState::Prefilling) {
-                    emit_error_and_finalize(
-                        ctx.reborrow(),
-                        seq,
-                        &format!("State transition error: {err}"),
-                    );
-                    // Transition failure is an error outcome — no
-                    // healthy cache to donate (mirrors the B = 1 arm's transition-failure `BurstFinalized`).
-                    finalized_rows.push(BatchedBurstRow {
-                        seq_id,
-                        tokens_generated: 0,
-                        prompt_tokens: Vec::new(),
-                        generated_tokens: Vec::new(),
-                        healthy_finish: false,
-                    });
-                    continue;
-                }
-                // The batched round-loop drivers do not capture per-row
-                // logprobs (`run_batched` returns tokens only), so the
-                // batched burst threads an empty `logprobs` vec into the
-                // shared finalize path — `finalize_burst_success` then
-                // emits plain `Token` events for every row. The batched
-                // window-admission gate (`can_join_batched_burst_window`)
-                // rejects any logprobs-enabled request so it falls back
-                // to the B = 1 burst, which captures logprobs correctly
-                let finalized = finalize_burst_success(
-                    ctx.reborrow(),
-                    seq,
-                    tokens,
-                    Vec::new(),
-                    // Every row shares the one batched prefill.
-                    prefill_end,
-                    // The batched round loops return per-row tokens and no
-                    // per-row acceptance counters, so this arm reports no
-                    // `draft_*` block rather than an invented or a
-                    // window-wide one (#1314). The path is off by default
-                    // (`mtp_batched_burst_enabled`).
-                    None,
-                );
-                // Surface the per-row prompt + committed token vectors
-                // and the healthy-finish flag so the scheduler can
-                // mirror the B = 1 arm's prompt-cache donate per row
-                finalized_rows.push(BatchedBurstRow {
-                    seq_id,
-                    tokens_generated: finalized.tokens_generated,
-                    prompt_tokens: finalized.prompt_tokens,
-                    generated_tokens: finalized.generated_tokens,
-                    healthy_finish: finalized.healthy_finish,
-                });
-            }
-            Ok(BatchedBurstFinalized {
-                rows: finalized_rows,
-            })
-        }
+    let failure = match result {
+        Ok(()) => None,
         Err(BurstOutcome::DeclineToClassic) => {
             // Every row is still in `Queued`. Clear the burst timer so
             // the classic path's measurement starts fresh.
+            debug_assert!(streams.iter().all(|stream| !stream.started));
             for seq in seqs.iter_mut() {
                 seq.prefill_start = None;
             }
-            Err(seqs)
+            return Err(seqs);
         }
-        Err(failure @ (BurstOutcome::Error(_) | BurstOutcome::Cancelled)) => {
-            // The batched burst attempted the window but failed
-            // mid-flight (drafter load failed, round loop bailed). No
-            // row was transitioned to Prefilling. Surface the error to
-            // every row's client and finalize.
-            let mut finalized_rows = Vec::with_capacity(batch_size);
-            for seq in seqs.into_iter() {
-                let seq_id = seq.seq_id;
-                emit_failure_and_finalize(ctx.reborrow(), seq, &failure);
-                // Error outcome: every row's KV cache is assumed
-                // tainted, so no donate — empty/false payload (mirrors the B = 1 arm's `BurstOutcome::Error` `BurstFinalized`).
-                finalized_rows.push(BatchedBurstRow {
-                    seq_id,
-                    tokens_generated: 0,
-                    prompt_tokens: Vec::new(),
-                    generated_tokens: Vec::new(),
-                    healthy_finish: false,
-                });
-            }
-            Ok(BatchedBurstFinalized {
-                rows: finalized_rows,
-            })
+        Err(failure) => Some(failure),
+    };
+
+    let window_failed = failure.is_some();
+    let mut rows = Vec::with_capacity(batch_size);
+    for (mut seq, stream) in seqs.into_iter().zip(&streams) {
+        // A row the finish step ended before the window failed has its answer;
+        // the failure is the other rows'.
+        let failure = match &failure {
+            Some(failure) => (!stream.done).then_some(failure),
+            // Only a row cancelled during the window's prefill ends without
+            // its first token (issue #4377).
+            None => (!stream.started).then_some(&BurstOutcome::Cancelled),
+        };
+        if let Some(failure) = failure {
+            rows.push(BatchedBurstRow::failed(&seq));
+            emit_failure_and_finalize(seq, failure);
+            continue;
         }
+        // Transition Queued -> Prefilling now that the burst owned the row's
+        // lifecycle.
+        if let Err(err) = seq.state.transition_to(SequenceState::Prefilling) {
+            rows.push(BatchedBurstRow::failed(&seq));
+            emit_error_and_finalize(seq, &format!("State transition error: {err}"));
+            continue;
+        }
+        let seq_id = seq.seq_id;
+        // The batched round loops return no per-row acceptance counters, so
+        // this arm reports no `draft_*` block rather than an invented or a
+        // window-wide one (#1314). They capture no per-row logprobs either:
+        // `can_join_batched_burst_window` keeps a request that asks for them
+        // on the B = 1 burst.
+        let finalized = finalize_burst_stream(ctx.tokenizer, seq, stream, None);
+        rows.push(BatchedBurstRow {
+            seq_id,
+            tokens_generated: finalized.tokens_generated,
+            prompt_tokens: finalized.prompt_tokens,
+            generated_tokens: finalized.generated_tokens,
+            // A failed window's caches are assumed tainted, so nothing of it
+            // goes to the prompt cache.
+            healthy_finish: finalized.healthy_finish && !window_failed,
+        });
     }
+    Ok(BatchedBurstFinalized { rows })
 }
 
 /// Largest batched MTP window the row-wise Gemma 4 geometries serve. A B>1
@@ -3218,8 +3182,9 @@ impl RowWiseBatchedWindow {
 fn run_mtp_burst_batched(
     ctx: BurstContext<'_>,
     seqs: &mut [SequenceInfo],
+    streams: &mut [BurstStreamState],
     block_size: u32,
-) -> Result<(BatchedBurstTokens, Instant), BurstOutcome> {
+) -> Result<(), BurstOutcome> {
     let block_size = block_size as usize;
     if block_size < 2 {
         return Err(BurstOutcome::Error(format!(
@@ -3322,8 +3287,9 @@ fn run_mtp_burst_batched(
     let sampling = seqs[0].sampling.clone();
     let max_tokens = seqs[0].max_tokens.max(1);
     let row_cancel = seqs.iter().map(|s| s.cancelled.clone()).collect();
+    let mut observer = burst_observer(ctx.tokenizer, seqs, streams);
 
-    let (run, recovered_drafter) = match ctx.model {
+    let (ran, recovered_drafter) = match ctx.model {
         LoadedModel::Gemma4(wrapper) => {
             let adapter =
                 Gemma4MtpBatchedTargetAdapter::new_with_block_size(wrapper, batch_size, block_size)
@@ -3337,6 +3303,7 @@ fn run_mtp_burst_batched(
                 &sampling,
                 block_size,
                 row_cancel,
+                &mut observer,
             )?
         }
         LoadedModel::Gemma4VLM(vlm) => {
@@ -3352,6 +3319,7 @@ fn run_mtp_burst_batched(
                 &sampling,
                 block_size,
                 row_cancel,
+                &mut observer,
             )?
         }
         LoadedModel::Gemma4Unified(unified) => {
@@ -3368,6 +3336,7 @@ fn run_mtp_burst_batched(
                 &sampling,
                 block_size,
                 row_cancel,
+                &mut observer,
             )?
         }
         _ => {
@@ -3378,29 +3347,23 @@ fn run_mtp_burst_batched(
         }
     };
 
-    let Some((tokens_per_row, decode_ms)) = run else {
+    if !ran {
         // Every row left before the prefill ended.
         ctx.drafter_slot.restore_unused(recovered_drafter);
         log_mtp_prefill_stopped();
         return Err(BurstOutcome::Cancelled);
-    };
+    }
 
-    // The batched round loop reports only its decode slice, so the prefill
-    // ended that long before now.
-    let now = Instant::now();
-    let prefill_end = now
-        .checked_sub(Duration::from_secs_f64(decode_ms / 1000.0))
-        .unwrap_or(now);
     ctx.drafter_slot
         .return_drafter(recovered_drafter, target_lm);
-    Ok((tokens_per_row, prefill_end))
+    Ok(())
 }
 
 /// Generator-shape-agnostic helper that drives an [`MtpBatchedGenerator`]
 /// over a `T: MtpTarget` (batched adapter) and a pre-bound drafter.
 ///
-/// Returns the per-row emitted tokens with the decode milliseconds, and the
-/// recovered drafter handle. No tokens at all when every row was cancelled
+/// Hands each row's tokens to `observer` round by round and returns the
+/// recovered drafter handle. The flag is `false` when every row was cancelled
 /// before the prefill ended; the drafter was then not used (issue #4377).
 /// Mirrors [`drive_mtp_generator`] for the B > 1 path; kept generic so a
 /// future `#[cfg(test)]` mock can drive it without a real `LoadedModel`.
@@ -3412,24 +3375,22 @@ fn drive_mtp_batched_generator<T>(
     sampling: &SamplingConfig,
     block_size: usize,
     row_cancel: Vec<Arc<AtomicBool>>,
-) -> Result<(Option<(BatchedBurstTokens, f64)>, Box<dyn Drafter>), BurstOutcome>
+    observer: &mut RoundObserver<'_>,
+) -> Result<(bool, Box<dyn Drafter>), BurstOutcome>
 where
     T: mlxcel_core::speculative::mtp::target::MtpTarget,
 {
     let mut generator =
         MtpBatchedGenerator::new(target, drafter, block_size).with_row_cancel(row_cancel);
     let run = generator
-        .run_batched(prompts, sampling, max_tokens)
+        .run_batched_observed(prompts, sampling, max_tokens, observer)
         .map_err(|e| BurstOutcome::Error(format!("MTP batched round loop failed: {e}")))?;
     // `MtpBatchedGenerator` does not expose `into_drafter` today; the
     // batched generators are constructed fresh per burst, so the drafter
     // is consumed by value. We recover it via the `into_parts`-style
     // accessor added alongside this issue.
     let recovered = generator.into_drafter();
-    Ok((
-        run.map(|run| (run.tokens, run.stats.decode_time_ms)),
-        recovered,
-    ))
+    Ok((run.is_some(), recovered))
 }
 
 /// DFlash batched burst — Qwen 3.5 text target or Qwen 3.5 VLM wrapper serving
@@ -3451,8 +3412,9 @@ where
 fn run_dflash_burst_batched(
     ctx: BurstContext<'_>,
     seqs: &mut [SequenceInfo],
+    streams: &mut [BurstStreamState],
     block_size: u32,
-) -> Result<(BatchedBurstTokens, Instant), BurstOutcome> {
+) -> Result<(), BurstOutcome> {
     if let Some(seq) = seqs
         .iter()
         .find(|seq| seq.vlm_embeddings.is_some() || !seq.images.is_empty() || !seq.audio.is_empty())
@@ -3535,6 +3497,8 @@ fn run_dflash_burst_batched(
     );
     let eos_token_ids = merged_eos_token_ids(ctx.model.eos_token_ids(), &sampling.stop_token_ids);
     let prompts: Vec<Vec<i32>> = seqs.iter().map(|s| s.prompt_tokens.clone()).collect();
+    let row_cancel = seqs.iter().map(|s| s.cancelled.clone()).collect();
+    let mut observer = burst_observer(ctx.tokenizer, seqs, streams);
 
     macro_rules! drive {
         ($target:expr) => {
@@ -3546,8 +3510,9 @@ fn run_dflash_burst_batched(
                 owned_drafter,
                 block_size,
                 max_tokens,
-                seqs.iter().map(|s| s.cancelled.clone()).collect(),
+                row_cancel,
                 ctx.drafter_slot,
+                &mut observer,
             )
         };
     }

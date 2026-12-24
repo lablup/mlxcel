@@ -78,6 +78,7 @@ use crate::drafter::{Drafter, DrafterError};
 use crate::ffi::{self, MlxArray};
 use crate::generate::{GenerationStats, SamplingConfig};
 use crate::sampling::SamplerState;
+use crate::speculative::round_observer::{RoundObserver, run_to_end};
 use cxx::UniquePtr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -311,6 +312,8 @@ pub struct DFlashBatchedGenerator {
     per_row_accepts: bool,
     /// One cancellation flag per row, or empty when no row can be cancelled.
     row_cancel: Vec<Arc<AtomicBool>>,
+    /// Rows that end with their first bonus, or empty when none does.
+    ended_rows: Vec<bool>,
 }
 
 /// Environment switch for the per-row accept port of issue #2442.
@@ -351,6 +354,7 @@ impl DFlashBatchedGenerator {
             mask_token_id,
             per_row_accepts: per_row_accepts_default(),
             row_cancel: Vec::new(),
+            ended_rows: Vec::new(),
         }
     }
 
@@ -372,6 +376,14 @@ impl DFlashBatchedGenerator {
     #[must_use]
     pub fn with_row_cancel(mut self, flags: Vec<Arc<AtomicBool>>) -> Self {
         self.row_cancel = flags;
+        self
+    }
+
+    /// Mark the rows whose request ended on its first bonus, one flag per row
+    /// in batch order. They emit nothing.
+    #[must_use]
+    pub fn with_ended_rows(mut self, ended: Vec<bool>) -> Self {
+        self.ended_rows = ended;
         self
     }
 
@@ -469,6 +481,7 @@ impl DFlashBatchedGenerator {
             stop_tokens,
             max_new_tokens,
             &[],
+            &mut run_to_end,
         )
     }
 
@@ -485,6 +498,37 @@ impl DFlashBatchedGenerator {
         stop_tokens: &[i32],
         max_new_tokens: usize,
         prompt_tokens_per_row: &[Vec<i32>],
+    ) -> Result<DFlashBatchedRunOutput, DrafterError> {
+        self.run_batched_observed(
+            target,
+            target_lm,
+            caches,
+            first_bonus,
+            first_hidden,
+            stop_tokens,
+            max_new_tokens,
+            prompt_tokens_per_row,
+            &mut run_to_end,
+        )
+    }
+
+    /// [`Self::run_batched_with_prompt_tokens`] with `observer` called for each
+    /// live row after every round. A `Break` ends the row as a stop token does:
+    /// it keeps its place in the batch and emits nothing more. `first_bonus` is
+    /// the caller's, so the observer never sees it; a row it already ended goes
+    /// in through [`Self::with_ended_rows`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_batched_observed<T: SpeculativeTarget>(
+        &mut self,
+        target: &T,
+        target_lm: &dyn crate::generate::LanguageModel,
+        caches: &mut [T::Cache],
+        first_bonus: &[i32],
+        first_hidden: UniquePtr<MlxArray>,
+        stop_tokens: &[i32],
+        max_new_tokens: usize,
+        prompt_tokens_per_row: &[Vec<i32>],
+        observer: &mut RoundObserver<'_>,
     ) -> Result<DFlashBatchedRunOutput, DrafterError> {
         if prompt_tokens_per_row.len() != first_bonus.len() {
             return Err(DrafterError::DraftFailed {
@@ -504,6 +548,7 @@ impl DFlashBatchedGenerator {
             stop_tokens,
             max_new_tokens,
             prompt_tokens_per_row,
+            observer,
         )
     }
 
@@ -518,6 +563,7 @@ impl DFlashBatchedGenerator {
         stop_tokens: &[i32],
         max_new_tokens: usize,
         prompt_tokens_per_row: &[Vec<i32>],
+        observer: &mut RoundObserver<'_>,
     ) -> Result<DFlashBatchedRunOutput, DrafterError> {
         // Bind + reset the drafter against the target.
         self.drafter.bind(target_lm)?;
@@ -535,6 +581,14 @@ impl DFlashBatchedGenerator {
                 reason: format!(
                     "expected {batch_size} row cancellation flags; got {}",
                     self.row_cancel.len()
+                ),
+            });
+        }
+        if !self.ended_rows.is_empty() && self.ended_rows.len() != batch_size {
+            return Err(DrafterError::DraftFailed {
+                reason: format!(
+                    "expected {batch_size} ended-row flags; got {}",
+                    self.ended_rows.len()
                 ),
             });
         }
@@ -577,10 +631,12 @@ impl DFlashBatchedGenerator {
         // Per-row state. `b[r]` is the active bonus for row r. `emitted[r]`
         // counts every token the caller has seen for row r including the
         // first bonus. `finished[r]` flags rows that have hit EOS,
-        // saturated max_new_tokens or been cancelled.
+        // saturated max_new_tokens, been ended by the observer or been
+        // cancelled.
         let mut b: Vec<i32> = first_bonus.to_vec();
         let mut emitted: Vec<usize> = vec![1; batch_size];
-        let mut finished: Vec<bool> = vec![false; batch_size];
+        let mut finished = self.ended_rows.clone();
+        finished.resize(batch_size, false);
         // Row `r`'s penalty state for the whole run (issue #4356). It absorbs
         // each committed token once, and rebuilds itself when a clamp shortened
         // the history it had read.
@@ -811,19 +867,21 @@ impl DFlashBatchedGenerator {
                 if finished[r] {
                     continue;
                 }
-                let mut hit_eos = false;
+                let mut ended = false;
+                let seen = tokens_out[r].len();
                 for tok in &new_tokens_per_row[r] {
                     tokens_out[r].push(*tok);
                     emitted[r] += 1;
                     if stop_tokens.contains(tok) {
-                        hit_eos = true;
+                        ended = true;
                         break;
                     }
                     if emitted[r] >= max_new_tokens {
                         break;
                     }
                 }
-                if hit_eos || emitted[r] >= max_new_tokens {
+                ended |= observer(r, &tokens_out[r][seen..], &[]).is_break();
+                if ended || emitted[r] >= max_new_tokens {
                     finished[r] = true;
                 }
             }
@@ -994,6 +1052,7 @@ mod tests {
     use crate::layers::KVCache;
     use crate::weights::WeightMap;
     use std::cell::Cell;
+    use std::ops::ControlFlow;
     use std::rc::Rc;
 
     // ============================================================
@@ -2110,6 +2169,80 @@ mod tests {
         let (out, calls) = run(&[0, 1, 2]);
         assert_eq!(calls, ROUND, "no round after the last row left");
         assert!(out.tokens.iter().all(|row| !row.is_empty()));
+    }
+
+    /// Issue #4403: the observer gets each row's tokens once, and its answer ends
+    /// that row with the round. The others emit what they emit without it, and once
+    /// every row ended the loop does.
+    #[test]
+    fn the_observer_ends_a_row_and_leaves_the_others_unchanged() {
+        const ROUND: usize = 2;
+        let run = |ending: &[usize], before: &[usize]| {
+            // Row `r` gets `r + 1` proposals right each round.
+            let drafter = SyntheticBatchedDrafter::new(|bonus: &[i32], bs: usize| {
+                bonus
+                    .iter()
+                    .enumerate()
+                    .map(|(r, &b)| {
+                        (1..bs as i32)
+                            .map(|s| if s <= r as i32 + 1 { b + s } else { 900 })
+                            .collect()
+                    })
+                    .collect()
+            });
+            let calls = drafter.calls.clone();
+            let target = SyntheticTarget::new(5 * 8, |_r, _s, prev| prev + 1);
+            let mut caches: Vec<SyntheticCache> =
+                (0..3).map(|_| SyntheticCache::default()).collect();
+            let mut seen: Vec<Vec<Vec<i32>>> = vec![Vec::new(); 3];
+            let out = DFlashBatchedGenerator::new(
+                Box::new(drafter),
+                SamplingConfig::greedy(),
+                4,
+                super::super::round_loop::DEFAULT_MASK_TOKEN_ID,
+            )
+            .with_ended_rows((0..3).map(|r| before.contains(&r)).collect())
+            .run_batched_observed(
+                &target,
+                &EmbedOnlyLm,
+                &mut caches,
+                &[100, 200, 300],
+                ffi::zeros(&[3, 1, 5 * 8], crate::dtype::FLOAT32),
+                &[],
+                20,
+                &[vec![1], vec![2], vec![3]],
+                &mut |row, tokens, _| {
+                    seen[row].push(tokens.to_vec());
+                    if ending.contains(&row) && seen[row].len() == ROUND {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                },
+            )
+            .expect("synthetic batched round loop must not fail");
+            let seen: Vec<_> = seen.iter().map(|rounds| rounds.concat()).collect();
+            assert_eq!(seen, out.tokens);
+            (out.tokens, calls.load(Ordering::Relaxed))
+        };
+        let (whole, whole_calls) = run(&[], &[]);
+        assert!(whole_calls > ROUND);
+        assert!(whole.iter().all(|row| row.len() == 19));
+        for row in 0..3 {
+            for (ending, before, left) in [
+                (vec![row], vec![], ROUND * (row + 2)),
+                (vec![], vec![row], 0),
+            ] {
+                let mut expected = whole.clone();
+                expected[row].truncate(left);
+                assert_eq!(
+                    run(&ending, &before).0,
+                    expected,
+                    "row {row}, {left} tokens"
+                );
+            }
+        }
+        assert_eq!(run(&[0, 1, 2], &[]).1, ROUND, "no round after the last row");
     }
 
     #[test]

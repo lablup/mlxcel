@@ -43,6 +43,7 @@ use crate::drafter::{Drafter, SharedKv};
 use crate::generate::{GenerationStats, SamplingConfig};
 use crate::generation_policy::{merged_eos_token_ids, seed_key_sequence_if_read};
 use crate::sampling::{LogprobsConfig, TokenLogprobData};
+use crate::speculative::round_observer::{RoundObserver, run_to_end};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -719,7 +720,7 @@ impl<T: MtpTarget> MtpGenerator<T> {
     ///   vec is empty (zero-overhead path); when true it carries one
     ///   `Option<TokenLogprobData>` per emitted token, index-aligned
     ///   with the returned `tokens` vec. The server burst path forwards
-    ///   this to `finalize_burst_success` so speculative responses carry
+    ///   this to the request's finish step so speculative responses carry
     ///   the same `TokenWithLogprobs` payload as the classic decode
     ///   path.
     ///
@@ -739,6 +740,32 @@ impl<T: MtpTarget> MtpGenerator<T> {
         token_history: &[i32],
         cancel: &AtomicBool,
         logprobs_config: &LogprobsConfig,
+    ) -> Option<(Vec<i32>, Vec<Option<TokenLogprobData>>, GenerationStats)> {
+        self.generate_observed(
+            prompt_tokens,
+            max_tokens,
+            sampling,
+            token_history,
+            cancel,
+            logprobs_config,
+            &mut run_to_end,
+        )
+    }
+
+    /// [`Self::generate`] with `observer` called as row 0 with the first bonus
+    /// and after every round. A `Break` ends the run there: the round's
+    /// rollback has already run, so the target's caches hold exactly the tokens
+    /// returned, less the last one, as after an EOS token.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_observed(
+        &mut self,
+        prompt_tokens: &[i32],
+        max_tokens: usize,
+        sampling: &SamplingConfig,
+        token_history: &[i32],
+        cancel: &AtomicBool,
+        logprobs_config: &LogprobsConfig,
+        observer: &mut RoundObserver<'_>,
     ) -> Option<(Vec<i32>, Vec<Option<TokenLogprobData>>, GenerationStats)> {
         assert!(
             !prompt_tokens.is_empty(),
@@ -785,8 +812,12 @@ impl<T: MtpTarget> MtpGenerator<T> {
         // is always paired with a push to the other. Stays empty (no
         // allocation) when `logprobs_config.enabled` is false.
         let mut logprobs: Vec<Option<TokenLogprobData>> = first.new_logprobs;
-        while !state.finished() {
+        let mut ended = observer(0, &emitted, &logprobs).is_break();
+        while !ended && !state.finished() {
             let out = self.step_session(&mut state, sampling, cancel, logprobs_config);
+            // A cancelled round commits nothing.
+            ended = !out.new_tokens.is_empty()
+                && observer(0, &out.new_tokens, &out.new_logprobs).is_break();
             emitted.extend_from_slice(&out.new_tokens);
             logprobs.extend(out.new_logprobs);
         }

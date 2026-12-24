@@ -118,7 +118,7 @@ pub struct VerifyForwardOutput {
     /// disabled (zero-overhead path); `Some(vec)` with one entry per
     /// verify position when logprobs are requested. The
     /// round loop forwards the entries for *accepted* positions on to
-    /// the burst's `finalize_burst_success` so speculative responses
+    /// the burst's finish step so speculative responses
     /// carry the same `TokenWithLogprobs` payload as the classic path.
     pub target_logprobs: Option<Vec<TokenLogprobData>>,
     /// Opaque captured state for the finalize call.

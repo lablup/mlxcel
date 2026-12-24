@@ -336,8 +336,8 @@ fn drain_events(rx: &mpsc::Receiver<GenerateEvent>) -> Vec<(String, String)> {
 }
 
 /// Drive the run-to-completion reference: `MtpGenerator::generate` over the
-/// script, then the lump-streaming composition the legacy
-/// `finalize_burst_success` performs (begin + one stream call + finalize).
+/// script, then the three stream helpers over the whole vector
+/// (begin + one stream call + finalize).
 fn run_to_completion_reference(
     max_tokens: usize,
 ) -> (

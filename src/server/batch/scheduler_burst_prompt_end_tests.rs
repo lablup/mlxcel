@@ -36,7 +36,7 @@ use crate::server::prompt_cache::{PromptCacheConfig, PromptCacheStore};
 /// A width no other test seeds: the exactness verdicts are process-wide.
 const BLOCK_SIZE: u32 = 3;
 
-fn mellum() -> LoadedModel {
+pub(super) fn mellum() -> LoadedModel {
     LoadedModel::Mellum(crate::models::mellum_tests::tiny_random_wrapper())
 }
 
@@ -68,7 +68,7 @@ fn qwen35() -> LoadedModel {
     )
 }
 
-fn serve(
+pub(super) fn serve(
     model: LoadedModel,
     drafter: bool,
     chunk: usize,
@@ -105,13 +105,17 @@ fn serve(
 /// out: they are spare room in a buffer the snapshot shares with the running
 /// request, which decode and verify fill differently.
 #[derive(Debug, PartialEq)]
-struct Stored {
+pub(super) struct Stored {
     origin: SnapshotOrigin,
     len: usize,
     tensors: Vec<(String, Vec<u8>)>,
 }
 
-fn stored(sched: &BatchScheduler, store: &PromptCacheStore, tokens: &[i32]) -> Option<Stored> {
+pub(super) fn stored(
+    sched: &BatchScheduler,
+    store: &PromptCacheStore,
+    tokens: &[i32],
+) -> Option<Stored> {
     let ctx = cache_ctx();
     let key =
         BatchScheduler::compose_prompt_cache_key(&ctx, tokens, sched.rope_regime_for(tokens.len()));
