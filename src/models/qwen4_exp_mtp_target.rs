@@ -48,6 +48,7 @@
 //! through siblings.
 
 use std::cell::RefCell;
+use std::sync::atomic::AtomicBool;
 
 use mlxcel_core::cache::{LayerState, SequenceId};
 use mlxcel_core::generate::SamplingConfig;
@@ -194,7 +195,8 @@ impl<'a> MtpTarget for Qwen4ExpMtpTargetAdapter<'a> {
         sampler: &SamplingConfig,
         token_history: &[i32],
         logprobs_config: &LogprobsConfig,
-    ) -> (i32, MtpVerifyOutput, Option<TokenLogprobData>) {
+        cancel: &AtomicBool,
+    ) -> Option<(i32, MtpVerifyOutput, Option<TokenLogprobData>)> {
         let offset = self.prefill_start_offset.min(prompt_tokens.len());
         let forward_tokens = &prompt_tokens[offset..];
         let prompt_arr =
@@ -210,7 +212,8 @@ impl<'a> MtpTarget for Qwen4ExpMtpTargetAdapter<'a> {
                 self.prefill_boundary,
                 self.prefill_chunk_size,
                 capture,
-            )
+                cancel,
+            )?
         };
 
         let logits_shape = mlxcel_core::array_shape(&logits);
@@ -241,7 +244,7 @@ impl<'a> MtpTarget for Qwen4ExpMtpTargetAdapter<'a> {
             bonus_position: kv_offset.saturating_sub(1),
             verify_hidden_full,
         };
-        (first_bonus, seed, first_bonus_lp)
+        Some((first_bonus, seed, first_bonus_lp))
     }
 
     fn embed_token(&self, token_id: i32) -> UniquePtr<MlxArray> {

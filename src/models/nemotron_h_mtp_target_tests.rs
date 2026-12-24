@@ -124,7 +124,15 @@ fn mtp_tokens(
     block: usize,
 ) -> Vec<i32> {
     let logprobs = LogprobsConfig::default();
-    let (mut bonus, seed, _) = adapter.prefill_and_seed(prompt, &greedy(), &[], &logprobs);
+    let (mut bonus, seed, _) = adapter
+        .prefill_and_seed(
+            prompt,
+            &greedy(),
+            &[],
+            &logprobs,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .expect("the prefill is not cancelled");
     assert_eq!(seed.kv_offset, prompt.len());
     assert_eq!(
         mlxcel_core::array_shape(seed.verify_hidden_full.as_ref().expect("prompt hidden")),
@@ -212,8 +220,15 @@ fn verify_rounds_with_rejections_emit_the_classic_greedy_tokens() {
         Some(&mut state),
     )
     .with_prefill_start_offset(2);
-    let (bonus, seed, _) =
-        adapter.prefill_and_seed(&prompt, &greedy(), &[], &LogprobsConfig::default());
+    let (bonus, seed, _) = adapter
+        .prefill_and_seed(
+            &prompt,
+            &greedy(),
+            &[],
+            &LogprobsConfig::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .expect("the prefill is not cancelled");
     assert_eq!(bonus, expected[0]);
     assert_eq!(seed.kv_offset, prompt.len());
     assert!(seed.verify_hidden_full.is_none());

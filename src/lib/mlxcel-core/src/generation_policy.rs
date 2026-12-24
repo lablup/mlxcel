@@ -22,7 +22,8 @@ use crate::ffi;
 use crate::generate::SamplingConfig;
 
 /// Used by: the engine's raw-completion client, BatchScheduler, the DFlash
-/// bursts and row window, `sampling::sample_seed_rows_alone`, the CLI loops
+/// bursts and row window, `sampling::sample_seed_rows_alone`, the B = 1 MTP
+/// session start, the row-by-row Gemma 4 MTP prefill, the CLI loops
 pub fn seed_rng_if_needed(sampling: &SamplingConfig) {
     if let Some(seed) = sampling.seed {
         ffi::random_seed(seed);

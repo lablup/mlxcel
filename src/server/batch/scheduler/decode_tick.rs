@@ -1440,7 +1440,7 @@ impl BatchScheduler {
                 seq.seq_id
             );
             let _ = seq.response_tx.send(GenerateEvent::Error(
-                "Request cancelled: client disconnected".to_string(),
+                crate::server::batch::speculative_burst::REQUEST_CANCELLED.to_string(),
             ));
             // Cancellation during prefill means the KV cache is only
             // partially populated; skip donate-back and just release. The
@@ -1598,7 +1598,7 @@ impl BatchScheduler {
                 seq.seq_id
             );
             let _ = seq.response_tx.send(GenerateEvent::Error(
-                "Request cancelled: client disconnected".to_string(),
+                crate::server::batch::speculative_burst::REQUEST_CANCELLED.to_string(),
             ));
             // No prefill ran → no valid cache to donate. Clear the
             // context entry so it cannot linger.

@@ -130,7 +130,9 @@ impl Drafter for ConstantDrafter {
 
 fn burst_failure(outcome: BurstOutcome) -> ! {
     match outcome {
-        BurstOutcome::DeclineToClassic => panic!("unexpected decline"),
+        BurstOutcome::DeclineToClassic | BurstOutcome::Cancelled => {
+            panic!("unexpected end of the burst")
+        }
         BurstOutcome::Error(reason) => panic!("burst failed: {reason}"),
     }
 }
