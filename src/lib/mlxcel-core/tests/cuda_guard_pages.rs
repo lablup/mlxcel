@@ -35,6 +35,8 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, c_int, c_void};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -202,6 +204,17 @@ fn assert_close(got: &MlxArray, want: &MlxArray, case: &str) {
     assert!(worst <= 0.5, "{case}: off by {worst}");
 }
 
+/// Whether the PTX cache under `dir` holds a module named `prefix*`.
+fn compiled(dir: &Path, prefix: &str) -> bool {
+    std::fs::read_dir(dir)
+        .expect("a readable PTX cache")
+        .map(|entry| entry.expect("a readable PTX cache entry"))
+        .any(|entry| {
+            entry.path().is_dir() && compiled(&entry.path(), prefix)
+                || entry.file_name().to_string_lossy().starts_with(prefix)
+        })
+}
+
 /// Products of one, two and four K tiles at row counts that select the 16-,
 /// 32- and 64-row tiles of `qmm_sm80`, and the sorted gather that shares its
 /// main loop. All buffers have a size MLX does not round up.
@@ -211,6 +224,19 @@ fn quantized_products_stay_inside_their_buffers() {
         eprintln!("skipped: device 0 does not read host memory through the host's page tables");
         return;
     }
+    // The PTX cache is keyed by module name only, so a warm one could hide a
+    // change of the kernel source. An empty one compiles the current source.
+    // MLX refuses a directory that the group or others can write.
+    let ptx = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .expect("a temporary directory");
+    // SAFETY: the only test of this binary, before its first MLX call that
+    // compiles a kernel.
+    unsafe { std::env::set_var("MLX_PTX_CACHE_DIR", ptx.path()) };
+    // A cached buffer may be a unified one, which is not guarded.
+    mlxcel_core::memory::set_cache_limit(0);
+
     const OUT: i32 = 128;
     const DTYPE: i32 = dtype::BFLOAT16;
     for (cols, bits, row_counts) in [
@@ -272,4 +298,10 @@ fn quantized_products_stay_inside_their_buffers() {
         GUARDED_COUNT.load(Ordering::Relaxed) > 0,
         "MLX did not allocate through this binary's cudaMallocAsync"
     );
+    for module in ["qmm_sm80_", "gather_qmm_rhs_sm80_"] {
+        assert!(
+            compiled(ptx.path(), module),
+            "no {module} kernel ran: the products above took another one"
+        );
+    }
 }

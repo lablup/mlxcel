@@ -26,7 +26,7 @@ const CUDA_OVERLAY_TREES: [&str; 3] = ["core", "cpu", "cuda"];
 /// The affine quantized-matmul sources compiled into this binary's MLX. Read
 /// at compile time, so this example rebuilds whenever they change, as
 /// `mlxcel-core` does through its `rerun-if-changed` on the overlay tree.
-const Q4_KERNEL_SOURCES: [(&str, &[u8]); 3] = [
+const Q4_KERNEL_SOURCES: [(&str, &[u8]); 4] = [
     (
         "mlx/backend/cuda/quantized/quantized.cpp",
         include_bytes!(
@@ -43,6 +43,12 @@ const Q4_KERNEL_SOURCES: [(&str, &[u8]); 3] = [
         "mlx/backend/cuda/quantized/qmm/qmv.cu",
         include_bytes!(
             "../../src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/qmm/qmv.cu"
+        ),
+    ),
+    (
+        "mlx/backend/cuda/device/qmm_sm80.cuh",
+        include_bytes!(
+            "../../src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/device/qmm_sm80.cuh"
         ),
     ),
 ];

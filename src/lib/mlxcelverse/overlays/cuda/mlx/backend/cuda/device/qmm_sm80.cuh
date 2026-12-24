@@ -3,11 +3,12 @@
 // Modified from upstream MLX 6371f1ce724c2b48928fe5e2c32d5d16266d8c45 mlx/backend/cuda/device/qmm_sm80.cuh
 // Change: the K tile prefetch stops at the last K tile. Upstream fetched
 // K_PIPE_MAX tiles before it first compared the tile index with the number of
-// tiles, so a product of one or two K tiles (K = 64 or 128) loaded up to two
-// tiles past each row of the activations and the weight. The values were never
-// used, but the load faulted with "an illegal memory access" when the buffer
-// ended a mapped region (lablup/mlxcel#4369). A change here needs a new module
-// name in quantized/qmm/qmm_sm80.cu, or hosts keep running their cached PTX.
+// tiles, so a product of one or two K tiles (K up to 128, or 256 with groups
+// of 128) loaded up to two tiles past each row of the activations and the
+// weight. The values were never used, but the load faulted with "an illegal
+// memory access" when the buffer ended a mapped region (lablup/mlxcel#4369). A
+// change here needs a new module name in quantized/qmm/qmm_sm80.cu, or hosts
+// keep running their cached PTX.
 
 #include "mlx/backend/cuda/device/cute_dequant.cuh"
 
