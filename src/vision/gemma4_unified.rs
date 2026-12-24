@@ -252,10 +252,12 @@ impl Gemma4UnifiedModel {
             (self.text_model.hidden_size() as f32).sqrt(),
         );
 
-        // Per-layer inputs are computed from text-only ids (image/video/audio
-        // placeholders zeroed). No-op when the backbone has no per-layer table
+        // Per-layer inputs: the token part is looked up from text-only ids
+        // (image/video/audio placeholders zeroed). The text model's forward
+        // projects the merged embeddings and adds this tensor, so nothing is
+        // projected here. `None` when the backbone has no per-layer table
         // (`hidden_size_per_layer_input == 0`, the reference 12B case).
-        let per_layer_inputs = self.build_per_layer_inputs(input_ids, &inputs_embeds);
+        let per_layer_inputs = self.build_per_layer_tokens(input_ids);
 
         // Encoder-free vision: project each image's patches, concat along the
         // token axis, and scatter into image_token_id placeholders. Video
@@ -305,24 +307,14 @@ impl Gemma4UnifiedModel {
         result_embeds
     }
 
-    /// Build text-masked per-layer inputs (image/video/audio placeholders
-    /// zeroed before the per-layer embedding lookup). Returns `None` when the
-    /// backbone has no per-layer input table.
-    fn build_per_layer_inputs(
-        &self,
-        input_ids: &MlxArray,
-        inputs_embeds: &MlxArray,
-    ) -> Option<UniquePtr<MlxArray>> {
+    /// Token part of the per-layer inputs: look up the per-layer embedding
+    /// table from text-only ids (image/video/audio placeholders zeroed).
+    /// Returns `None` when the backbone has no per-layer input table.
+    fn build_per_layer_tokens(&self, input_ids: &MlxArray) -> Option<UniquePtr<MlxArray>> {
         let is_mm = self.multimodal_token_mask(input_ids);
         let zero_ids = mlxcel_core::zeros_like(input_ids);
         let text_only_ids = mlxcel_core::where_cond(&is_mm, &zero_ids, input_ids);
-        self.text_model
-            .get_per_layer_inputs(&text_only_ids)
-            .map(|per_layer| {
-                self.text_model
-                    .project_per_layer_inputs(inputs_embeds, Some(per_layer.as_ref().unwrap()))
-                    .expect("Gemma4 Unified projected per-layer inputs")
-            })
+        self.text_model.get_per_layer_inputs(&text_only_ids)
     }
 
     /// `input_ids == image | video | audio` bool mask.
