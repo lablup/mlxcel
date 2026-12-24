@@ -57,6 +57,17 @@ pub(crate) fn build_synthetic_wrapper_with_layer(layer_type: &str) -> super::Gem
     cache_isolation::build_wrapper_with_layer(layer_type)
 }
 
+/// Like [`build_synthetic_wrapper_with_layer`] with the checkpoint's
+/// `use_bidirectional_attention` field set to `mode` (`None` leaves it
+/// absent). Used by the Gemma 4 VLM bidirectional image-attention tests
+/// (issue #4273 item 2).
+pub(crate) fn build_synthetic_wrapper_with_bidirectional(
+    layer_type: &str,
+    mode: Option<&str>,
+) -> super::Gemma4Wrapper {
+    cache_isolation::build_wrapper_with_bidirectional(layer_type, mode)
+}
+
 /// The four-layer fixture of the KV-shared tail tests: sliding, full, then a
 /// KV-shared sliding and full pair, with `sliding_window = 8`. Used by the
 /// ring checkpoint parity test (issue #3255).
@@ -264,6 +275,18 @@ mod cache_isolation {
 
     pub(super) fn build_wrapper() -> Gemma4Wrapper {
         build_wrapper_with_layer("sliding_attention")
+    }
+
+    pub(super) fn build_wrapper_with_bidirectional(
+        layer_type: &str,
+        mode: Option<&str>,
+    ) -> Gemma4Wrapper {
+        let mut args = make_test_gemma4_args_with_layer(layer_type);
+        if let Some(mode) = mode {
+            args.text_config["use_bidirectional_attention"] = serde_json::json!(mode);
+        }
+        let weights = make_test_gemma4_weight_map();
+        Gemma4Wrapper::new(Gemma4Model::from_weights(&weights, &args).unwrap())
     }
 
     pub(super) fn build_wrapper_with_layer(layer_type: &str) -> Gemma4Wrapper {

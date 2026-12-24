@@ -39,6 +39,7 @@ use super::round_loop::{SpeculativeTarget, argmax_logits_to_array, per_position_
 use crate::ffi::{self, MlxArray};
 use crate::generate::SamplingConfig;
 use crate::sampling::{LogprobsConfig, SamplerState, TokenLogprobData};
+use crate::speculative::round_observer::RoundObserver;
 
 /// What a run of classic steps produced.
 pub(super) struct ClassicRun {
@@ -48,8 +49,8 @@ pub(super) struct ClassicRun {
     pub(super) logprobs: Vec<Option<TokenLogprobData>>,
     /// The captured hidden row `[1, 1, dim]` of each completed step.
     pub(super) hidden: Vec<UniquePtr<MlxArray>>,
-    /// The last token is an EOS id.
-    pub(super) hit_eos: bool,
+    /// The last token is an EOS id, or the observer ended the run on it.
+    pub(super) ended: bool,
     /// Wall time of the whole run.
     pub(super) elapsed_ms: f64,
     /// Steady per-step time, measured from the first read-back so the first
@@ -122,13 +123,16 @@ struct InFlight {
 }
 
 impl ClassicRun {
-    /// Read `step` back and commit it. Returns whether it was an EOS.
+    /// Read `step` back, commit it and show it to `observer`. Returns whether
+    /// the run ends there.
     fn commit(
         &mut self,
         step: InFlight,
         eos_token_ids: &[i32],
         logprobs_config: &LogprobsConfig,
+        observer: &mut RoundObserver<'_>,
     ) -> bool {
+        let seen_logprobs = self.logprobs.len();
         let value = super::materialize_argmax_i32_vec(&step.token, 1)[0];
         if logprobs_config.enabled {
             let lp = per_position_logprobs(&step.logits, &[value], logprobs_config);
@@ -136,14 +140,16 @@ impl ClassicRun {
         }
         self.tokens.push(value);
         self.hidden.push(step.hidden);
-        self.hit_eos = eos_token_ids.contains(&value);
-        self.hit_eos
+        self.ended = eos_token_ids.contains(&value);
+        self.ended |= observer(0, &[value], &self.logprobs[seen_logprobs..]).is_break();
+        self.ended
     }
 }
 
 /// Run up to `steps` classic steps from `bonus`, stopping after an EOS
-/// token or once `cancel` is set. A step queued past an EOS is dropped
-/// unread; generation ends there, so the row it appended is never used.
+/// token, once `observer` answers a step's token with a `Break`, or once
+/// `cancel` is set. The one step queued past the end is dropped unread;
+/// generation ends there, so the row it appended is never used.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_classic_steps<T: SpeculativeTarget>(
     target: &T,
@@ -155,13 +161,14 @@ pub(super) fn run_classic_steps<T: SpeculativeTarget>(
     cancel: &AtomicBool,
     logprobs_config: &LogprobsConfig,
     mut rule: ClassicRule<'_>,
+    observer: &mut RoundObserver<'_>,
 ) -> ClassicRun {
     let started = Instant::now();
     let mut run = ClassicRun {
         tokens: Vec::with_capacity(steps),
         logprobs: Vec::new(),
         hidden: Vec::with_capacity(steps),
-        hit_eos: false,
+        ended: false,
         elapsed_ms: 0.0,
         step_ms: None,
     };
@@ -171,10 +178,10 @@ pub(super) fn run_classic_steps<T: SpeculativeTarget>(
     let mut in_flight: Option<InFlight> = None;
     for step in 0..=steps {
         if serial && let Some(previous) = in_flight.take() {
-            let eos = run.commit(previous, eos_token_ids, logprobs_config);
+            let ended = run.commit(previous, eos_token_ids, logprobs_config, observer);
             first_read.get_or_insert_with(Instant::now);
             rule.history.extend(run.tokens.last());
-            if eos {
+            if ended {
                 break;
             }
         }
@@ -197,9 +204,9 @@ pub(super) fn run_classic_steps<T: SpeculativeTarget>(
             }
         });
         if let Some(previous) = in_flight.take() {
-            let eos = run.commit(previous, eos_token_ids, logprobs_config);
+            let ended = run.commit(previous, eos_token_ids, logprobs_config, observer);
             first_read.get_or_insert_with(Instant::now);
-            if eos {
+            if ended {
                 break;
             }
         }

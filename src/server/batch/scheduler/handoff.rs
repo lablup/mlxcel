@@ -168,7 +168,7 @@ impl BatchScheduler {
         // because the state transition above makes it once per sequence: a
         // second call cannot reach this line.
         seq.report_prefill_progress(seq.already_cached_tokens);
-        seed_rng_if_needed(&seq.sampling);
+        seed_key_sequence_if_read(&seq.sampling);
         Ok(())
     }
 

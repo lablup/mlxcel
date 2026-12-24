@@ -75,6 +75,7 @@ use crate::drafter::{Drafter, DrafterError};
 use crate::ffi::{self, MlxArray};
 use crate::generate::{GenerationStats, SamplingConfig};
 use crate::speculative::mtp::adaptive::BlockThroughputController;
+use crate::speculative::round_observer::{RoundObserver, run_to_end};
 use cxx::UniquePtr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -688,11 +689,10 @@ pub struct DFlashRunOutput {
     /// Per-token log-probability data, index-aligned 1:1 with
     /// [`Self::tokens`]. Empty when the caller's [`LogprobsConfig`] is
     /// disabled (zero-overhead path); otherwise one
-    /// `Option<TokenLogprobData>` per emitted token. The server burst
-    /// path forwards this (prepended with the first bonus's logprob,
-    /// which the caller computes) to `finalize_burst_success` so
-    /// speculative responses carry the same `TokenWithLogprobs` payload
-    /// as the classic decode path.
+    /// `Option<TokenLogprobData>` per emitted token. The server reads the
+    /// same entries round by round from its observer
+    /// ([`DFlashGenerator::run_observed`]), so speculative responses carry
+    /// the same `TokenWithLogprobs` payload as the classic decode path.
     pub logprobs: Vec<Option<crate::sampling::TokenLogprobData>>,
     /// Per-round accept counts for diagnostic logging and tests.
     pub accept_lens: Vec<u32>,
@@ -853,6 +853,37 @@ impl DFlashGenerator {
         max_tokens: usize,
         cancel: &AtomicBool,
         logprobs_config: &crate::sampling::LogprobsConfig,
+    ) -> Result<DFlashRunOutput, DrafterError> {
+        self.run_observed(
+            target,
+            target_lm,
+            caches,
+            first_bonus,
+            first_hidden,
+            eos_token_ids,
+            max_tokens,
+            cancel,
+            logprobs_config,
+            &mut run_to_end,
+        )
+    }
+
+    /// [`Self::run`] with `observer` called as row 0 after every round and
+    /// every classic step. A `Break` ends the run there, as an EOS token does.
+    /// `first_bonus` is the caller's, so the observer never sees it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_observed<T: SpeculativeTarget>(
+        &mut self,
+        target: &T,
+        target_lm: &dyn crate::generate::LanguageModel,
+        caches: &mut [T::Cache],
+        first_bonus: i32,
+        first_hidden: UniquePtr<MlxArray>,
+        eos_token_ids: &[i32],
+        max_tokens: usize,
+        cancel: &AtomicBool,
+        logprobs_config: &crate::sampling::LogprobsConfig,
+        observer: &mut RoundObserver<'_>,
     ) -> Result<DFlashRunOutput, DrafterError> {
         self.reset_run_state();
 
@@ -1068,6 +1099,7 @@ impl DFlashGenerator {
                             .map(|len| len + 1 + self.generated_tokens.len()),
                         reproducible,
                     },
+                    observer,
                 );
                 diagnostics.verify_time_ms += run.elapsed_ms;
                 let ran = run.tokens.len();
@@ -1088,7 +1120,7 @@ impl DFlashGenerator {
                 if let Some(last) = run.tokens.last() {
                     bonus = *last;
                 }
-                if run.hit_eos || ran == 0 || emitted >= max_tokens {
+                if run.ended || ran == 0 || emitted >= max_tokens {
                     break;
                 }
                 if crate::memory::should_clear_cache_at(
@@ -1269,7 +1301,8 @@ impl DFlashGenerator {
             // construction; the final entry is the target's bonus), so
             // `target_logprobs[i]` is the correct log-probability for
             // `new_tokens[i]`.
-            let mut hit_eos = false;
+            let mut ended = false;
+            let (seen, seen_logprobs) = (self.generated_tokens.len(), logprobs.len());
             for (i, tok) in new_tokens.iter().enumerate() {
                 self.generated_tokens.push(*tok);
                 if logprobs_config.enabled {
@@ -1283,7 +1316,7 @@ impl DFlashGenerator {
                 }
                 emitted += 1;
                 if eos_token_ids.contains(tok) {
-                    hit_eos = true;
+                    ended = true;
                     break;
                 }
                 if emitted >= max_tokens {
@@ -1302,7 +1335,17 @@ impl DFlashGenerator {
             if let Some(policy) = &mut width_policy {
                 policy.record_round(bs, accepted, round_started.elapsed().as_secs_f64() * 1000.0);
             }
-            if hit_eos {
+            // After the round is timed: the caller's work is no part of what
+            // this width costs. A classic run hands its tokens over while the
+            // next step runs on the device, so there it costs no time either
+            // unless it outlasts that step.
+            ended |= observer(
+                0,
+                &self.generated_tokens[seen..],
+                &logprobs[seen_logprobs..],
+            )
+            .is_break();
+            if ended {
                 break;
             }
 
@@ -1524,6 +1567,7 @@ mod tests {
     use crate::layers::KVCache;
     use crate::weights::WeightMap;
     use std::cell::Cell;
+    use std::ops::ControlFlow;
     use std::rc::Rc;
 
     /// Sanity: walk accepts the full prefix when drafter matches target
@@ -2694,5 +2738,56 @@ mod tests {
             .expect("synthetic round loop must not fail");
         assert_eq!(target.verify_call_lens(), [4, 4]);
         assert_eq!(out.tokens, (1..=8).collect::<Vec<i32>>());
+    }
+
+    /// Issue #4403: the observer gets every round's tokens once and its answer
+    /// ends the run with that round, whether it is a drafted one or, with no
+    /// probed width, a classic step.
+    #[test]
+    fn the_observers_break_ends_the_run_with_its_round() {
+        for (widths, lens, observed) in [
+            (None, vec![4, 4], vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8]]),
+            // One step past the end is already queued, as after an EOS token.
+            (Some(vec![]), vec![1, 1, 1], vec![vec![1], vec![2]]),
+        ] {
+            let drafter =
+                SyntheticDrafter::new(|bonus, bs| (1..bs as i32).map(|s| bonus + s).collect());
+            let target = SyntheticTarget::new(vec![1, 8, 15, 22, 29], 5 * 8, |_s, prev| prev + 1);
+            let mut caches: Vec<SyntheticCache> =
+                (0..3).map(|_| SyntheticCache::default()).collect();
+            let mut r#gen =
+                DFlashGenerator::with_drafter(Box::new(drafter), SamplingConfig::greedy());
+            r#gen.block_size = 4;
+            if let Some(widths) = widths {
+                r#gen.set_probed_widths(widths);
+            }
+            let mut seen: Vec<Vec<i32>> = Vec::new();
+            let out = r#gen
+                .run_observed(
+                    &target,
+                    &EmbedOnlyLm,
+                    &mut caches,
+                    0,
+                    ffi::zeros(&[1, 1, 5 * 8], crate::dtype::FLOAT32),
+                    &[],
+                    1000,
+                    &AtomicBool::new(false),
+                    &crate::sampling::LogprobsConfig::default(),
+                    &mut |row, tokens, logprobs| {
+                        assert_eq!(row, 0);
+                        assert!(logprobs.is_empty());
+                        seen.push(tokens.to_vec());
+                        if seen.len() == 2 {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    },
+                )
+                .expect("synthetic round loop must not fail");
+            assert_eq!(target.verify_call_lens(), lens);
+            assert_eq!(seen, observed);
+            assert_eq!(out.tokens, observed.concat());
+        }
     }
 }

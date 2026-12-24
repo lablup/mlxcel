@@ -18,8 +18,8 @@
 //!
 //! Muse Glimmer, Qwen3, Llama, Raon-1 mini and Inkling 2 call
 //! [`record_prefill_forward`] in every speculative forward that is not a
-//! verify block, Qwen4 for every piece of its prefill, and every MTP target
-//! for every prefill forward. The other DFlash targets record nothing, so an
+//! verify block, Qwen4 for every piece of its prefill, Qwen 3.5 for its DFlash
+//! prefill, and every MTP target for every prefill forward. The other DFlash targets record nothing, so an
 //! empty record says nothing about them.
 //!
 //! The record is per thread and grows until it is taken: call

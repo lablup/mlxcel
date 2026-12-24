@@ -61,6 +61,9 @@ pub mod gemma4_unified;
 pub mod gemma4_unified_config;
 pub mod gemma4_unified_mask;
 pub mod gemma4_vl;
+#[cfg(test)]
+#[path = "gemma4_vl_bidirectional_tests.rs"]
+mod gemma4_vl_bidirectional_tests;
 pub mod glm4v;
 pub mod glm4v_moe;
 pub mod glm5_next;

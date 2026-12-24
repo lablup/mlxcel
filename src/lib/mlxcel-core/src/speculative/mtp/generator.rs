@@ -41,9 +41,9 @@
 
 use crate::drafter::{Drafter, SharedKv};
 use crate::generate::{GenerationStats, SamplingConfig};
-use crate::generation_policy::{merged_eos_token_ids, seed_rng_if_needed};
+use crate::generation_policy::{merged_eos_token_ids, seed_key_sequence_if_read};
 use crate::sampling::{LogprobsConfig, TokenLogprobData};
-use crate::sampling_keyed::draws_from_key_sequence;
+use crate::speculative::round_observer::{RoundObserver, run_to_end};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -719,10 +719,10 @@ impl<T: MtpTarget> MtpGenerator<T> {
     ///   When [`LogprobsConfig::enabled`] is false the returned logprobs
     ///   vec is empty (zero-overhead path); when true it carries one
     ///   `Option<TokenLogprobData>` per emitted token, index-aligned
-    ///   with the returned `tokens` vec. The server burst path forwards
-    ///   this to `finalize_burst_success` so speculative responses carry
-    ///   the same `TokenWithLogprobs` payload as the classic decode
-    ///   path.
+    ///   with the returned `tokens` vec. The server reads the same entries
+    ///   round by round from its observer ([`Self::generate_observed`]), so
+    ///   speculative responses carry the same `TokenWithLogprobs` payload as
+    ///   the classic decode path.
     ///
     /// # Returns
     ///
@@ -740,6 +740,33 @@ impl<T: MtpTarget> MtpGenerator<T> {
         token_history: &[i32],
         cancel: &AtomicBool,
         logprobs_config: &LogprobsConfig,
+    ) -> Option<(Vec<i32>, Vec<Option<TokenLogprobData>>, GenerationStats)> {
+        self.generate_observed(
+            prompt_tokens,
+            max_tokens,
+            sampling,
+            token_history,
+            cancel,
+            logprobs_config,
+            &mut run_to_end,
+        )
+    }
+
+    /// [`Self::generate`] with `observer` called as row 0 with the first bonus
+    /// and after every round, or after every step of a classic run. A `Break`
+    /// ends the run there, as an EOS token would: the round's rollback has
+    /// already run, so the target's caches hold exactly the tokens returned,
+    /// less the last one unless a classic step was already queued on it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_observed(
+        &mut self,
+        prompt_tokens: &[i32],
+        max_tokens: usize,
+        sampling: &SamplingConfig,
+        token_history: &[i32],
+        cancel: &AtomicBool,
+        logprobs_config: &LogprobsConfig,
+        observer: &mut RoundObserver<'_>,
     ) -> Option<(Vec<i32>, Vec<Option<TokenLogprobData>>, GenerationStats)> {
         assert!(
             !prompt_tokens.is_empty(),
@@ -786,8 +813,10 @@ impl<T: MtpTarget> MtpGenerator<T> {
         // is always paired with a push to the other. Stays empty (no
         // allocation) when `logprobs_config.enabled` is false.
         let mut logprobs: Vec<Option<TokenLogprobData>> = first.new_logprobs;
+        state.finished |= observer(0, &emitted, &logprobs).is_break();
         while !state.finished() {
-            let out = self.step_session(&mut state, sampling, cancel, logprobs_config);
+            let out =
+                self.step_session_observed(&mut state, sampling, cancel, logprobs_config, observer);
             emitted.extend_from_slice(&out.new_tokens);
             logprobs.extend(out.new_logprobs);
         }
@@ -857,9 +886,7 @@ impl<T: MtpTarget> MtpGenerator<T> {
         // numbers, so seeding before it is seeding right before that draw, for
         // every target. A greedy or keyed request leaves the sequence alone:
         // the classic rows decoding beside it share it.
-        if draws_from_key_sequence(sampling) {
-            seed_rng_if_needed(sampling);
-        }
+        seed_key_sequence_if_read(sampling);
         let prefill_start = Instant::now();
         let (first_bonus, verify_out, first_bonus_lp) = self.target.prefill_and_seed(
             prompt_tokens,
@@ -965,12 +992,46 @@ impl<T: MtpTarget> MtpGenerator<T> {
         cancel: &AtomicBool,
         logprobs_config: &LogprobsConfig,
     ) -> MtpStepOutput {
+        self.step_session_observed(state, sampling, cancel, logprobs_config, &mut run_to_end)
+    }
+
+    /// [`Self::step_session`] with `observer` called as row 0 with the tokens
+    /// it commits: one by one in a run of classic steps, which can be
+    /// 16 long, together after any other round. A `Break` finishes the session.
+    ///
+    /// Used by: [`Self::generate_observed`], the server's tick slice
+    pub fn step_session_observed(
+        &mut self,
+        state: &mut MtpSessionState,
+        sampling: &SamplingConfig,
+        cancel: &AtomicBool,
+        logprobs_config: &LogprobsConfig,
+        observer: &mut RoundObserver<'_>,
+    ) -> MtpStepOutput {
         if state.finished {
             return MtpStepOutput::finished_empty();
         }
         let step_start = Instant::now();
-        let out = self.run_one_round(state, sampling, cancel, logprobs_config);
+        let mut stepped = false;
+        let mut out = self.run_one_round(
+            state,
+            sampling,
+            cancel,
+            logprobs_config,
+            &mut |row, token, logprobs| {
+                stepped = true;
+                observer(row, token, logprobs)
+            },
+        );
         state.decode_elapsed += step_start.elapsed();
+        // A cancelled round commits nothing.
+        if !stepped
+            && !out.new_tokens.is_empty()
+            && observer(0, &out.new_tokens, &out.new_logprobs).is_break()
+        {
+            state.finished = true;
+            out.finished = true;
+        }
         out
     }
 
@@ -1020,12 +1081,15 @@ impl<T: MtpTarget> MtpGenerator<T> {
     /// One round of the session round-loop. See [`Self::step_session`] for
     /// the contract; this private body is the former `generate` loop body,
     /// restructured so every cross-round value lives in `state`.
+    /// `on_classic_step` sees each token of a run of classic steps and can end
+    /// it; the tokens of any other round are the caller's to show.
     fn run_one_round(
         &mut self,
         state: &mut MtpSessionState,
         sampling: &SamplingConfig,
         cancel: &AtomicBool,
         logprobs_config: &LogprobsConfig,
+        on_classic_step: &mut RoundObserver<'_>,
     ) -> MtpStepOutput {
         if state.emitted_count >= state.max_tokens {
             state.finished = true;
@@ -1094,7 +1158,8 @@ impl<T: MtpTarget> MtpGenerator<T> {
         if !is_probe && let Some(fallback) = state.fallback.as_ref() {
             let width = fallback.decide(state.max_tokens - state.emitted_count + 1);
             if width == 1
-                && let Some(out) = self.run_classic_fallback(state, sampling, cancel)
+                && let Some(out) =
+                    self.run_classic_fallback(state, sampling, cancel, on_classic_step)
             {
                 return out;
             }
@@ -1556,6 +1621,7 @@ impl<T: MtpTarget> MtpGenerator<T> {
         state: &mut MtpSessionState,
         sampling: &SamplingConfig,
         cancel: &AtomicBool,
+        observer: &mut RoundObserver<'_>,
     ) -> Option<MtpStepOutput> {
         let steps = state
             .fallback
@@ -1568,6 +1634,7 @@ impl<T: MtpTarget> MtpGenerator<T> {
             &state.eos_tokens,
             cancel,
             sampling,
+            observer,
         ) else {
             tracing::warn!(
                 "MTP target claims exactness at every verify width but builds no classic step; \
@@ -1581,7 +1648,7 @@ impl<T: MtpTarget> MtpGenerator<T> {
             return Some(MtpStepOutput::finished_empty());
         };
         let new_tokens = run.tokens.clone();
-        let hit_eos = run.hit_eos;
+        let ended = run.ended;
         if let Some(fallback) = state.fallback.as_mut() {
             fallback.record_classic_run(run);
         }
@@ -1596,7 +1663,7 @@ impl<T: MtpTarget> MtpGenerator<T> {
             bonus_position: kv_offset.saturating_sub(1),
             verify_hidden_full: None,
         };
-        state.finished = hit_eos || state.emitted_count >= state.max_tokens;
+        state.finished = ended || state.emitted_count >= state.max_tokens;
         Some(MtpStepOutput {
             new_tokens,
             new_logprobs: Vec::new(),

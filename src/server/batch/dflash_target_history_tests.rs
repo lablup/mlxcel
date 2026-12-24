@@ -149,7 +149,8 @@ fn batched_presence_penalty_matches_two_single_bursts() {
         &sampling, &sampling
     ));
     let mut slot = WorkerDrafterSlot::from_dispatch(&SpeculativeDispatch::Disabled);
-    let (rows, _) = run_dflash_batched_on_target(
+    let mut rows = Vec::new();
+    run_dflash_batched_on_target(
         &CONSTANT,
         &prompts,
         &sampling,
@@ -159,6 +160,7 @@ fn batched_presence_penalty_matches_two_single_bursts() {
         5,
         Vec::new(),
         &mut slot,
+        &mut collect_rows(&mut rows),
     )
     .unwrap_or_else(|e| burst_failure(e));
 
@@ -166,7 +168,8 @@ fn batched_presence_penalty_matches_two_single_bursts() {
     // once all four have appeared the highest raw logit (token 0) wins.
     let expected = [[1, 3, 0, 0, 0], [0, 2, 0, 0, 0]];
     for (r, prompt) in prompts.iter().enumerate() {
-        let single = run_dflash_on_target(
+        let mut single = Vec::new();
+        run_dflash_on_target(
             &CONSTANT,
             prompt,
             &sampling,
@@ -180,10 +183,11 @@ fn batched_presence_penalty_matches_two_single_bursts() {
             &Default::default(),
             (prompt.len().into(), PrefillSplits::NONE),
             None,
+            &mut collect_rows(&mut single),
         )
         .unwrap_or_else(|e| burst_failure(e));
-        assert_eq!(single.tokens, expected[r]);
-        assert_eq!(rows[r], single.tokens, "row {r}");
+        assert_eq!(single[0], expected[r]);
+        assert_eq!(rows[r], single[0], "row {r}");
     }
 }
 
@@ -219,7 +223,8 @@ fn a_seeded_row_takes_its_own_first_token_and_repeats_in_any_row_order() {
             };
             let mut window = |prompts: &[Vec<i32>], unrelated: u64| {
                 mlxcel_core::random_seed(unrelated);
-                let (rows, _) = run_dflash_batched_on_target(
+                let mut rows = Vec::new();
+                run_dflash_batched_on_target(
                     &ROTATED,
                     prompts,
                     &sampling,
@@ -229,6 +234,7 @@ fn a_seeded_row_takes_its_own_first_token_and_repeats_in_any_row_order() {
                     12,
                     Vec::new(),
                     &mut slot,
+                    &mut collect_rows(&mut rows),
                 )
                 .unwrap_or_else(|e| burst_failure(e));
                 rows
@@ -240,7 +246,8 @@ fn a_seeded_row_takes_its_own_first_token_and_repeats_in_any_row_order() {
             assert_eq!(rows, back, "{name}, seed {seed}, reversed");
 
             for (row, prompt) in rows.iter().zip(&prompts) {
-                let single = run_dflash_on_target(
+                let mut single = Vec::new();
+                run_dflash_on_target(
                     &ROTATED,
                     prompt,
                     &sampling,
@@ -254,9 +261,10 @@ fn a_seeded_row_takes_its_own_first_token_and_repeats_in_any_row_order() {
                     &Default::default(),
                     (prompt.len().into(), PrefillSplits::NONE),
                     None,
+                    &mut collect_rows(&mut single),
                 )
                 .unwrap_or_else(|e| burst_failure(e));
-                assert_eq!(row[0], single.tokens[0], "{name}, seed {seed}");
+                assert_eq!(row[0], single[0][0], "{name}, seed {seed}");
             }
         }
     }

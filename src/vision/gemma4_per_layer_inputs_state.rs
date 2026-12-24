@@ -21,7 +21,7 @@
 //! later, at prefill time, by
 //! `Gemma4VLModel::forward_with_embeddings_and_sequence_id` when it calls
 //! the text wrapper's
-//! `forward_with_inputs_and_sequence_id(per_layer_inputs)`.
+//! `forward_unified_with_inputs_and_sequence_id(per_layer_inputs)`.
 //!
 //! Before this module landed, the projected tensor lived on a single
 //! `RefCell<Option<UniquePtr<MlxArray>>>` field on `Gemma4VLModel`. The

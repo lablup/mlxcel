@@ -1752,6 +1752,9 @@ impl Reservations {
                 |m| {
                     m.meta.request_id == request.id
                         && m.meta.max_tokens > 1
+                        // Never a host name: its lookups would hold the threads
+                        // that parse the imports.
+                        && m.meta.reply_to.parse::<std::net::SocketAddr>().is_ok()
                         && *blake3::hash(m.meta.reply_to.as_bytes()).as_bytes() == request.tenant
                 },
             );

@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use mlxcel_core::drafter::{DrafterError, RowDraftInput, RowDrafts};
 use mlxcel_core::prefill_plan::{PrefillCaps, PrefillChunk, PrefillPlan, PrefillSplits};
+use mlxcel_core::speculative::round_observer::run_to_end;
 use mlxcel_core::weights::WeightMap;
 
 use super::*;
@@ -153,6 +154,7 @@ fn single(
         &Default::default(),
         (chunk, splits),
         None,
+        &mut run_to_end,
     );
     assert!(run.is_ok(), "the burst runs");
     Run {
@@ -189,6 +191,7 @@ fn window_run(target: &MuseGlimmerTextWrapper, chunk: PrefillChunk, window: Opti
         4,
         vec![vec![2, 3, 4]; rows.len() + 1],
         &mut slot,
+        &mut run_to_end,
         &mut |_, _| {},
     );
     assert!(run.is_ok(), "the window runs");
@@ -337,6 +340,7 @@ fn a_cancel_during_the_prefill_stops_at_the_next_piece() {
         &Default::default(),
         (chunk, *splits),
         None,
+        &mut run_to_end,
     );
     assert!(matches!(run, Err(BurstOutcome::Cancelled)));
     assert_eq!(take_prefill_forwards(), pieces[long][..2]);
@@ -355,7 +359,8 @@ fn a_cancel_during_the_prefill_stops_at_the_next_piece() {
             .collect();
         let seen = Rc::<RefCell<Vec<Context>>>::default();
         let mut slot = WorkerDrafterSlot::from_dispatch(&SpeculativeDispatch::Disabled);
-        let mut tokens = vec![None; rows.len()];
+        let mut tokens = vec![Vec::new(); rows.len()];
+        let mut ended = vec![false; rows.len()];
         take_prefill_forwards();
         if let Some(row) = leaves {
             let before: usize = pieces[..row].iter().map(Vec::len).sum();
@@ -371,18 +376,25 @@ fn a_cancel_during_the_prefill_stops_at_the_next_piece() {
             4,
             vec![vec![2, 3, 4]; rows.len() + 1],
             &mut slot,
-            &mut |row, burst| tokens[row] = Some(burst.tokens),
+            &mut collect_rows(&mut tokens),
+            &mut |row, _| ended[row] = true,
+        );
+        assert!(
+            ended
+                .iter()
+                .zip(&tokens)
+                .all(|(&ended, row)| ended != row.is_empty())
         );
         assert!(run.is_ok(), "the window runs");
         assert!(slot.take().is_some(), "the drafter is back in its slot");
         (take_prefill_forwards(), tokens)
     };
     let (_, mut expected) = window(None);
-    assert!(expected.iter().all(Option::is_some));
+    assert!(expected.iter().all(|row| !row.is_empty()));
     let (forwards, tokens) = window(Some(long));
     let mut planned = pieces.clone();
     planned[long].truncate(2);
     assert_eq!(forwards, planned.concat());
-    expected[long] = None;
+    expected[long].clear();
     assert_eq!(tokens, expected);
 }
