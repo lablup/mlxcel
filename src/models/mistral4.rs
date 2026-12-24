@@ -182,6 +182,19 @@ impl Mistral4Config {
     }
 }
 
+/// The `text_config` of a Mistral 3 wrapper around a Mistral 4 decoder, with the
+/// root's `quantization` where it has none of its own (#4358).
+///
+/// Used by: both text-only `mistral3` + `mistral4` load routes
+pub(crate) fn wrapper_text_config(config: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let mut text_config = config
+        .get("text_config")
+        .cloned()
+        .ok_or("Missing text_config in VLM wrapper config")?;
+    crate::models::inherit_config_keys_if_missing(&mut text_config, config, &["quantization"])?;
+    Ok(text_config)
+}
+
 // Llama 4 Attention Scaling.
 // Used by: Mistral4, Ministral3
 fn get_llama4_attn_scale(
@@ -937,10 +950,7 @@ impl Mistral4Model {
         let config: serde_json::Value = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {e}"))?;
 
-        let text_config = config
-            .get("text_config")
-            .ok_or("Missing text_config in VLM wrapper config")?;
-        let args: Mistral4Config = serde_json::from_value(text_config.clone())
+        let args: Mistral4Config = serde_json::from_value(wrapper_text_config(&config)?)
             .map_err(|e| format!("Failed to parse text_config: {e}"))?;
 
         let mut weights = crate::models::load_text_weights(model_dir, None)?;
