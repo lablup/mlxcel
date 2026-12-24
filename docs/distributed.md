@@ -950,7 +950,10 @@ Plan for these when prompts are long:
   that is done and still waits for most of it. The MLX setting
   `MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS=250` avoids the wait, and keeps that
   memory wired while the server is idle. It is off by default.
-- **One import at a time**: a decode node imports one handoff at a time. An
+- **One import at a time**: a decode node imports one handoff at a time. The
+  source addresses take turns, and each import holds up the next for at most 3
+  seconds after its last block. A prefill node that does not take the
+  acknowledgement of an import also loses its others that have not begun. An
   import takes all its KV blocks at the start. If an active stream then needs a
   block and none is left, the import ends with an error.
 - **Full decode batch**: a free slot goes to the source address whose last grant
@@ -989,19 +992,23 @@ Plan for these when prompts are long:
   a handoff keeps its slot, and the next import waits. A peer to which nothing was
   delivered for 3 seconds loses its whole queue, however many sends failed in
   between, and the streams of that router are cancelled. The decode node then
-  tries for up to 3 seconds more to tell the router that they ended. A router that takes a frame every second or so keeps its streams, and
-  their tokens share fewer, larger frames. A handoff must name its router by IP
-  address and port, which every router does; one with a host name is refused.
+  tries for up to 3 seconds more to tell the router that they ended. A router that
+  takes a frame every second or so keeps its streams, and their tokens share fewer,
+  larger frames. A handoff must name its router by IP address and port, which every
+  router does; one with a host name is refused. A peer that takes no connection
+  also gets an `unreachable` warning at the first failed attempt.
 - **Stop with a slow router**: the drain also waits for the last frames of streams
   that have ended. Frames still unsent when the drain ends get up to 5 seconds
   more, and a router that loses tokens then is told that the request ended.
 - **Memory for unsent answers**: a decode node queues at most 4 MiB per peer, and
-  64 MiB and 256 peers in total. A frame past the limit of its peer counts as not
-  delivered. Past a total, the peer whose current send has been running longest
-  loses its queue, with the results above. A stream also holds up to 1 MiB of
+  64 MiB and 256 peers in total, of which three quarters per source address. A
+  frame past the limit of its peer counts as not delivered. Past one of the other
+  limits, the address that holds the most gives way: its peer whose current send
+  has been running longest loses its queue, with the results above. A stream also holds up to 1 MiB of
   tokens that wait for its next frame, and past that it ends with an error.
-- **Warnings one peer can cause**: a decode node logs refused handoff frames and
-  failed deliveries as warnings at most five times a minute each. The others are
+- **Warnings one peer can cause**: a decode node logs refused handoff frames
+  (`handoff-part`) and failed deliveries (`undelivered`) as warnings at most five
+  times a minute each. The others are
   logged at debug, and the next warning tells how many there were.
 
 Upgrade prefill and decode nodes together. A decode node without multi-part

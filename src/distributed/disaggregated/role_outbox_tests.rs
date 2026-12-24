@@ -20,6 +20,7 @@ use crate::distributed::disaggregated::native_handoff::Request;
 use crate::distributed::disaggregated::serving_protocol::ResultFrame;
 use crate::distributed::mock_transport::{MockRouter, MockTransport, MockTransportConfig};
 use crate::distributed::tcp_transport::{TcpTransport, TcpTransportConfig};
+use crate::distributed::test_log::Log;
 
 fn ticket(nonce: u128) -> Ticket {
     let request = Request {
@@ -453,45 +454,66 @@ async fn a_failure_tells_whether_the_send_had_begun() {
     assert_eq!(begun, expected);
 }
 
-/// What is logged while `run` runs on this thread.
-fn logged(run: impl Future<Output = ()>) -> String {
-    let log = tempfile::NamedTempFile::new().unwrap();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::DEBUG)
-        .with_ansi(false)
-        .with_writer(Arc::new(log.reopen().unwrap()))
-        .finish();
-    let _log = tracing::subscriber::set_default(subscriber);
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .start_paused(true)
-        .build()
-        .unwrap();
-    runtime.block_on(run);
-    std::fs::read_to_string(log.path()).unwrap()
-}
-
 /// The log reports answers as dropped only if some were. The deadline that
 /// passes can be that of an answer which was delivered.
-#[test]
-fn only_dropped_answers_are_logged_as_dropped() {
+#[tokio::test(start_paused = true)]
+async fn only_dropped_answers_are_logged_as_dropped() {
     for dropped in [false, true] {
-        let log = logged(async {
-            let net = MockRouter::new();
-            let node = node(&net, Duration::ZERO).await;
-            let _slow = peer(&net, "slow", 16).await;
-            net.slow_sends("slow", Duration::from_secs(2), true);
-            let mut outbox = Outbox::new(node.clone());
-            outbox.push("slow", After::Answer, frame("answer", 1));
-            for id in 0..2 {
-                outbox.push("slow", stream(id), frame("x", 1));
-            }
-            if dropped {
-                outbox.push("slow", After::Answer, frame("late", 1));
-            }
-            assert!(all_ends(&mut outbox).await.iter().all(|(.., ok)| *ok));
-        });
+        let (log, _collecting) = Log::collect();
+        let net = MockRouter::new();
+        let node = node(&net, Duration::ZERO).await;
+        let _slow = peer(&net, "slow", 16).await;
+        net.slow_sends("slow", Duration::from_secs(2), true);
+        let mut outbox = Outbox::new(node.clone());
+        outbox.push("slow", After::Answer, frame("answer", 1));
+        for id in 0..2 {
+            outbox.push("slow", stream(id), frame("x", 1));
+        }
+        if dropped {
+            outbox.push("slow", After::Answer, frame("late", 1));
+        }
+        assert!(all_ends(&mut outbox).await.iter().all(|(.., ok)| *ok));
+        let log = log.text();
         assert_eq!(log.contains("waited too long"), dropped, "{log}");
+    }
+}
+
+/// One host with many peers that hang cannot take the place of a peer on another
+/// host, by number or by size: neither past its share nor past the total.
+#[tokio::test(start_paused = true)]
+async fn the_host_that_holds_the_most_makes_way() {
+    for (limit, size) in [(MAX_PEERS, 1 << 10), (TOTAL_BYTES / PEER_BYTES, PEER_BYTES)] {
+        let net = MockRouter::new();
+        let node = node(&net, Duration::ZERO).await;
+        let mut hanging = Vec::new();
+        let mut outbox = Outbox::new(node.clone());
+        let share = source_share(limit);
+        // The one that hangs longest, then one host up to its share and one past
+        // it, and then other hosts up to the total and one past that.
+        let single = |i: usize| format!("10.0.{}.{}:1", 1 + i / 250, 1 + i % 250);
+        let crowd = (0..=share).map(|i| format!("10.9.9.9:{}", 1 + i));
+        let others = (1..=limit - share).map(single);
+        let peers: Vec<_> = std::iter::once(single(0))
+            .chain(crowd)
+            .chain(others)
+            .collect();
+        for name in &peers {
+            hanging.push(peer(&net, name, 1).await);
+            node.send(name, frame("filler", 0).unwrap()).await.unwrap();
+        }
+        for (i, name) in peers.iter().enumerate() {
+            let after = After::Grant(ticket(i as u128));
+            outbox.push(name, after, frame("x", size - FRAME_OVERHEAD));
+            let lost = ends(&outbox.progress().await);
+            let expected = match i {
+                i if i == 1 + share => vec![(After::Grant(ticket(1)), false)],
+                i if i == 1 + limit => vec![(After::Grant(ticket(2)), false)],
+                _ => vec![],
+            };
+            assert_eq!(lost, expected, "after {i} of {limit}");
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        assert!(outbox.queues.contains_key(&single(0)));
     }
 }
 

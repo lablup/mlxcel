@@ -37,6 +37,7 @@ use super::{
 };
 use crate::distributed::disaggregated::handoff_impl::HandoffShape;
 use crate::distributed::disaggregated::handoff_parts::discard;
+use crate::distributed::disaggregated::source::Source;
 use crate::server::batch::scheduler::handoff_import::{
     HandoffImport, HandoffRequest, ParsedHandoff,
 };
@@ -45,12 +46,19 @@ use crate::server::batch::scheduler::handoff_import::{
 pub(super) type Streams = Vec<(SequenceId, DecodeStream)>;
 
 /// The payloads that arrived whole and are not active yet. One is imported at a
-/// time, in arrival order.
+/// time. The sources take turns, and within one source the order of arrival
+/// counts.
 #[derive(Default)]
 pub(super) struct Imports {
     queue: VecDeque<(String, Box<Import>)>,
+    /// The sources of the last imports, the latest at the end.
+    turns: VecDeque<Source>,
     current: Option<Job>,
 }
+
+/// The turns to remember. A source that is not among them comes first, so more
+/// sources than this only take turns in arrival order.
+const MAX_TURNS: usize = 256;
 
 struct Job {
     peer: String,
@@ -172,7 +180,7 @@ impl Imports {
         if self.current.is_some() {
             return;
         }
-        let Some((peer, import)) = self.queue.pop_front() else {
+        let Some((peer, import)) = self.next() else {
             return;
         };
         leases.parsing(&import);
@@ -207,6 +215,39 @@ impl Imports {
             started: now,
             steps: 0,
         });
+    }
+
+    /// Take the payload whose source had its last turn before all others. A peer
+    /// that does not take its acknowledgements holds up each import for
+    /// [`REPLY_LIMIT`](super::REPLY_LIMIT), which the others then wait only once.
+    fn next(&mut self) -> Option<(String, Box<Import>)> {
+        let last = |(peer, _): &(String, _)| {
+            let source = Source::of(peer);
+            self.turns.iter().position(|turn| *turn == source)
+        };
+        let (place, _) = self
+            .queue
+            .iter()
+            .map(last)
+            .enumerate()
+            .min_by_key(|(_, l)| *l)?;
+        let next = self.queue.remove(place)?;
+        let source = Source::of(&next.0);
+        self.turns.retain(|turn| *turn != source);
+        self.turns.push_back(source);
+        if self.turns.len() > MAX_TURNS {
+            self.turns.pop_front();
+        }
+        Some(next)
+    }
+
+    /// End the imports of `peer` that have not begun: it does not listen, and
+    /// each would hold up the others until its own acknowledgement fails.
+    fn end_queued(&self, leases: &mut Reservations, outbox: &mut Outbox, peer: &str) {
+        for (_, import) in self.queue.iter().filter(|(owner, _)| owner == peer) {
+            let error = anyhow::anyhow!("an earlier acknowledgement was not delivered");
+            refuse(leases, outbox, peer, import.ticket, &error);
+        }
     }
 
     /// The parsed payload of the current import, abandoned or not. Never ready
@@ -366,6 +407,9 @@ impl Imports {
             return;
         };
         let (peer, stream) = (&job.peer, job.stream);
+        if sent.error.is_some() {
+            self.end_queued(leases, outbox, peer);
+        }
         let now = Instant::now();
         let active = sent.error.is_none()
             && matches!(

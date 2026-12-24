@@ -28,8 +28,8 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use super::role_import_tests::{
-    FRAME, ROWS, STEPS, StepHook, ask, beside, cancel_from_router, epoch, granted, live_blocks,
-    long_prefilled, send_kv,
+    FRAME, ROWS, STEPS, StepHook, ask, beside, budget, cancel_from_router, epoch, granted,
+    live_blocks, long_prefilled, on_host, send_kv, silent,
 };
 use super::role_parts_tests::{
     Prefilled, SMALL_FRAME, native, request, reserve_parts, run_paused, split,
@@ -47,6 +47,7 @@ use crate::distributed::disaggregated::nixl::Policy;
 use crate::distributed::disaggregated::serving::ServingMode;
 use crate::distributed::handshake_warn::HANDSHAKE_WARN_PER_WINDOW;
 use crate::distributed::mock_transport::{MockRouter, MockTransport, MockTransportConfig};
+use crate::distributed::test_log::Log;
 use crate::distributed::transport::{Transport, TransportMessage};
 use crate::server::batch::scheduler::cycle_llama_scheduler_for_tests;
 use crate::server::model_provider::{GenerationResult, StopKind, TokenMeta};
@@ -392,13 +393,7 @@ fn lines(log: &str, text: &str) -> (usize, usize) {
 fn a_flood_of_bad_frames_does_not_fill_the_log() {
     const FLOOD: usize = 40;
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    let log = tempfile::NamedTempFile::new().unwrap();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::DEBUG)
-        .with_ansi(false)
-        .with_writer(Arc::new(log.reopen().unwrap()))
-        .finish();
-    let _log = tracing::subscriber::set_default(subscriber);
+    let (log, _collecting) = Log::collect();
     let kv = long_prefilled(&mut cycle_llama_scheduler_for_tests());
     let mut scheduler = cycle_llama_scheduler_for_tests();
     run_paused(async {
@@ -431,7 +426,7 @@ fn a_flood_of_bad_frames_does_not_fill_the_log() {
         })
         .await;
     });
-    let log = std::fs::read_to_string(log.path()).unwrap();
+    let log = log.text();
     for text in [
         "invalid native handoff",
         "native handoff import refused",
@@ -828,4 +823,134 @@ fn a_stream_with_a_lost_frame_does_not_look_complete() {
         assert!(outbox.is_lost(After::Stream(id, 2)));
         assert!(!outbox.has_results(), "an end was queued");
     });
+}
+
+/// The bytes of an import stay charged until its acknowledgement was delivered.
+/// A reservation that needs them waits meanwhile, and is not refused.
+#[test]
+fn a_reservation_waits_for_the_bytes_of_an_unacknowledged_import() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut scheduler = cycle_llama_scheduler_for_tests();
+    let short = prefilled(&mut scheduler);
+    let kv = long_prefilled(&mut scheduler);
+    run_paused(async {
+        let net = Default::default();
+        let router = healthy_router(&net).await;
+        let prefill = endpoint(&net, "prefill").await;
+        let late = endpoint(&net, "late").await;
+        let slow = with_buffer(&net, "slow", 1).await;
+        beside(&net, &mut scheduler, budget(1, &kv), async {
+            stream_to(&prefill, 1, ROUTER, ENDLESS, &short).await;
+            import_unheard(&slow, &prefill, &kv).await;
+            let epoch = epoch(&prefill).await;
+            ask(&late, epoch, 3, &kv, true).await;
+            assert!(silent(&late, &prefill).await, "it was answered too early");
+            for _ in 0..2 {
+                next_control(&slow).await;
+            }
+            soon_granted(&router, &late).await;
+        })
+        .await;
+    });
+}
+
+async fn soon_granted(router: &MockTransport, peer: &MockTransport) -> Ticket {
+    let mut frames = 0;
+    loop {
+        if let Some(message) = peer.recv().now_or_never() {
+            let Control::Status(ticket, Phase::Reserved) =
+                Control::decode(message.unwrap().1).unwrap()
+            else {
+                panic!("expected a grant")
+            };
+            return ticket;
+        }
+        next_result(router).await;
+        frames += 1;
+        assert!(frames < 500, "it still waits");
+    }
+}
+
+/// Get a grant for each of `ids`.
+async fn grants_for(peer: &MockTransport, epoch: u128, ids: &[u64], kv: &Prefilled) -> Vec<Ticket> {
+    let mut tickets = Vec::new();
+    for id in ids {
+        ask(peer, epoch, *id, kv, true).await;
+        tickets.push(granted(peer).await);
+    }
+    tickets
+}
+
+/// The payloads of three nodes wait, two of them on one host. The node on the
+/// other host does not wait for both.
+#[test]
+fn hosts_take_turns_with_their_imports() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut scheduler = cycle_llama_scheduler_for_tests();
+    let kv = long_prefilled(&mut scheduler);
+    run_paused(async {
+        let net = Default::default();
+        let _router = healthy_router(&net).await;
+        let first = endpoint(&net, &on_host(1)).await;
+        let second = endpoint(&net, &on_host(2)).await;
+        let other = endpoint(&net, "10.0.0.2:1").await;
+        beside(&net, &mut scheduler, native(FRAME), async {
+            let epoch = epoch(&first).await;
+            let mut tickets = Vec::new();
+            for (id, peer) in (2..).zip([&first, &second, &other]) {
+                tickets.extend(grants_for(peer, epoch, &[id], &kv).await);
+            }
+            for (ticket, peer) in tickets.iter().zip([&first, &second, &other]) {
+                send_kv(peer, *ticket, &kv).await;
+            }
+            let imported =
+                |ticket| move |c| matches!(c, Control::Status(t, Phase::Imported) if t == ticket);
+            assert!(imported(tickets[2])(next_control(&other).await));
+            assert!(first.recv().now_or_never().is_some());
+            assert!(second.recv().now_or_never().is_none(), "it went first");
+            assert!(imported(tickets[1])(next_control(&second).await));
+        })
+        .await;
+    });
+}
+
+/// A node sends three payloads and stops reading. The next node on its host waits
+/// for the acknowledgement of the first one only.
+#[test]
+fn a_peer_that_stops_reading_loses_its_other_imports() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut scheduler = cycle_llama_scheduler_for_tests();
+    let kv = long_prefilled(&mut scheduler);
+    let before = live_blocks(&mut scheduler);
+    run_paused(async {
+        let net = Default::default();
+        let router = healthy_router(&net).await;
+        let deaf = with_buffer(&net, &on_host(1), 1).await;
+        let next = endpoint(&net, &on_host(2)).await;
+        beside(&net, &mut scheduler, native(FRAME), async {
+            let epoch = epoch(&deaf).await;
+            let lost = grants_for(&deaf, epoch, &[2, 3, 4], &kv).await;
+            let ticket = grants_for(&next, epoch, &[5], &kv).await[0];
+            stall(&on_host(1), &router).await;
+            let start = Instant::now();
+            for ticket in lost {
+                send_kv(&deaf, ticket, &kv).await;
+            }
+            send_kv(&next, ticket, &kv).await;
+            assert!(matches!(
+                next_control(&next).await,
+                Control::Status(t, Phase::Imported) if t == ticket
+            ));
+            let waited = start.elapsed();
+            assert!(waited < REPLY_LIMIT + Duration::from_secs(1), "{waited:?}");
+            // If it reads again, it hears that the other two have ended.
+            assert!(matches!(next_control(&deaf).await, Control::Probe(0)));
+            for id in [3, 4] {
+                assert!(matches!(next_control(&deaf).await, Control::Reject(a) if a == id));
+            }
+            assert_eq!(terminal(&router, 5).await.error, None);
+        })
+        .await;
+    });
+    assert_eq!(live_blocks(&mut scheduler), before);
 }

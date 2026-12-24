@@ -25,7 +25,7 @@
 //! was queued, wherever it is in the queue. A peer loses its whole queue when
 //! nothing was delivered to it for that long.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::poll_fn;
 use std::ops::Bound;
 use std::pin::Pin;
@@ -42,14 +42,17 @@ use tokio::time::{Instant, Sleep};
 
 use super::role_shutdown::lost_stream;
 use super::{REPLY_LIMIT, Ticket};
+use crate::distributed::disaggregated::source::Source;
 use crate::distributed::handshake_warn::{HandshakeWarnClass, handshake_warn_allowed};
+use crate::distributed::pending_handshakes::source_share;
 use crate::distributed::transport::{Transport, TransportMessage};
 
 /// Bytes queued for one peer. A frame past that fails like an undeliverable one.
 const PEER_BYTES: usize = 4 << 20;
-/// Bytes queued for all peers, and the number of peers with a queue. Past
-/// either, the peer whose send has been running longest loses its queue. Sends
-/// to a healthy peer take milliseconds, so that is one that hangs.
+/// Bytes queued for all peers, and the number of peers with a queue. One source
+/// may take its [`source_share`] of each. Past a limit, the source that holds the
+/// most makes way: its peer whose send has been running longest loses its queue.
+/// Sends to a healthy peer take milliseconds, so that is one that hangs.
 const TOTAL_BYTES: usize = 64 << 20;
 const MAX_PEERS: usize = 256;
 /// Charged for each frame on top of its payload.
@@ -194,6 +197,7 @@ fn outcome(sent: Delivery) -> Result<(), String> {
 const LATE: &str = "reply deadline exceeded";
 
 struct Queue {
+    source: Source,
     sending: Option<Sending>,
     waiting: VecDeque<Queued>,
     /// The size of `sending` and `waiting`.
@@ -205,9 +209,10 @@ struct Queue {
     next_deadline: Option<Instant>,
 }
 
-impl Default for Queue {
-    fn default() -> Self {
+impl Queue {
+    fn new(peer: &str) -> Self {
         Self {
+            source: Source::of(peer),
             sending: None,
             waiting: VecDeque::new(),
             bytes: 0,
@@ -215,9 +220,7 @@ impl Default for Queue {
             next_deadline: None,
         }
     }
-}
 
-impl Queue {
     fn push(&mut self, frame: Queued) {
         self.bytes += frame.size;
         self.next_deadline = earliest(self.next_deadline, frame.deadline);
@@ -440,7 +443,8 @@ impl Outbox {
             }
         };
         let size = message.payload_size() + FRAME_OVERHEAD;
-        let queue = self.queues.entry(peer.to_owned()).or_default();
+        let queue = self.queues.entry(peer.to_owned());
+        let queue = queue.or_insert_with(|| Queue::new(peer));
         if queue.bytes + size > PEER_BYTES {
             warn_undelivered(format_args!("decode role: too much is queued for {peer}"));
             self.ended
@@ -453,27 +457,17 @@ impl Outbox {
             deadline: after.deadline(),
             message,
         });
-        if self.is_over() {
+        if self.surplus().is_some() {
             // A send that has ended does not hang, and its queue may be empty.
             let ended = &mut self.ended;
             self.queues.retain(|peer, queue| queue.collect(peer, ended));
         }
-        while self.is_over() {
-            // Without any, nothing hangs, and the rest was queued in this turn,
-            // which is bounded.
-            let slowest = self.queues.iter();
-            let slowest = slowest.filter_map(|(peer, queue)| {
-                let started = queue.sending.as_ref()?.started;
-                Some((started, peer.clone()))
-            });
-            let Some((_, slowest)) = slowest.min() else {
-                break;
-            };
-            if let Some(mut queue) = self.queues.remove(&slowest) {
+        while let Some(surplus) = self.surplus() {
+            if let Some(mut queue) = self.queues.remove(&surplus) {
                 warn_undelivered(format_args!(
-                    "decode role: too much is queued, giving up {slowest}"
+                    "decode role: too much is queued, giving up {surplus}"
                 ));
-                queue.fail(&slowest, "too much is queued", &mut self.ended);
+                queue.fail(&surplus, "too much is queued", &mut self.ended);
             }
         }
         // The one that made way can be this one.
@@ -506,8 +500,35 @@ impl Outbox {
         self.queues.values().map(|queue| queue.bytes).sum()
     }
 
-    fn is_over(&self) -> bool {
-        self.queues.len() > MAX_PEERS || self.bytes() > TOTAL_BYTES
+    /// The peer that has to make way for the others, if a limit is exceeded.
+    /// `None` also if nothing of the source that holds the most hangs: the excess
+    /// was then queued in this turn, which is bounded.
+    fn surplus(&self) -> Option<String> {
+        let (queues, bytes) = (self.queues.len(), self.bytes());
+        if queues <= source_share(MAX_PEERS) && bytes <= source_share(TOTAL_BYTES) {
+            return None;
+        }
+        let mut held: HashMap<&Source, [usize; 2]> = HashMap::new();
+        for queue in self.queues.values() {
+            let held = held.entry(&queue.source).or_default();
+            *held = [held[0] + 1, held[1] + queue.bytes];
+        }
+        let limits = [(queues, MAX_PEERS), (bytes, TOTAL_BYTES)];
+        for (i, (all, limit)) in limits.into_iter().enumerate() {
+            let most = held.values().map(|held| held[i]).max()?;
+            if all <= limit && most <= source_share(limit) {
+                continue;
+            }
+            let largest = self.queues.iter();
+            let largest = largest.filter(|(_, queue)| held[&queue.source][i] == most);
+            let hanging = largest
+                .filter_map(|(peer, queue)| Some((queue.sending.as_ref()?.started, peer)))
+                .min();
+            if let Some((_, peer)) = hanging {
+                return Some(peer.clone());
+            }
+        }
+        None
     }
 
     fn poll(&mut self, cx: &mut Context<'_>) {
