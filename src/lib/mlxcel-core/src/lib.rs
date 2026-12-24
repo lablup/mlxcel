@@ -3159,6 +3159,21 @@ mod ffi {
             block_size: i32,
         ) -> UniquePtr<MlxArray>;
 
+        /// Unmasked prefill. Returns whether the packed kernel was selected.
+        /// Used by: gated_delta_ops_with_parity for non-parity blocks.
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn metal_gated_delta_forward_prefill(
+            q: &MlxArray,
+            k: &MlxArray,
+            v: &MlxArray,
+            g: &MlxArray,
+            beta: &MlxArray,
+            state: &MlxArray,
+            preserve_precision: bool,
+            output: &mut UniquePtr<MlxArray>,
+            new_state: &mut UniquePtr<MlxArray>,
+        ) -> bool;
+
         /// Preserve the float32 gate and recurrent state used by Qwen4-Exp.
         #[allow(clippy::too_many_arguments)]
         unsafe fn metal_gated_delta_forward_precise(

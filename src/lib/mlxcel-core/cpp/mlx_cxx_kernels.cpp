@@ -883,7 +883,7 @@ const mlxcel::KernelPorts& ssm_ports() {
 
 // GatedDeltaNet custom Metal kernel for single/multi-token decode.
 // Port of Python mlx-lm gated_delta.py _make_gated_delta_kernel()
-// Four variants: scalar/vec gate x mask/no-mask
+// Scalar/vec gate x mask/no-mask, with scalar specializations below.
 namespace {
     // Variant 1: scalar gate, no mask
     static const char* GATED_DELTA_METAL_SOURCE = R"(
@@ -951,6 +951,69 @@ namespace {
         for (int i = 0; i < n_per_t; ++i) {
             auto s_idx = n_per_t * dk_idx + i;
             o_state[s_idx] = static_cast<StT>(state[i]);
+        }
+    )";
+
+    // Dk=128 prefill. Adapted from ml-explore/mlx-lm#1559,
+    // mlx_lm/kernels/gated_delta.py, Copyright © 2025 Apple Inc. (MIT, see NOTICE).
+    static const char* GATED_DELTA_METAL_SOURCE_PACKED = R"(
+        // Each SIMD group covers eight rows. The four lanes of a row
+        // hold 32 consecutive state entries each.
+        const uint head = thread_position_in_grid.z;
+        const uint batch = head / Hv;
+        const uint v_head = head % Hv;
+        const uint k_head = v_head / (Hv / Hk);
+        const uint lane = thread_index_in_simdgroup % 4;
+        const uint row = 8 * thread_position_in_grid.y + thread_index_in_simdgroup / 4;
+        const uint state_base = (head * Dv + row) * Dk + lane * 32;
+
+        float mem[32];
+        for (int i = 0; i < 32; ++i) {
+            mem[i] = float(state_in[state_base + i]);
+        }
+
+        for (int t = 0; t < T; ++t) {
+            const uint token = batch * T + t;
+            const uint key = (token * Hk + k_head) * Dk + lane * 32;
+            const uint gate = token * Hv + v_head;
+            const uint value = gate * Dv + row;
+            const float decay = float(g[gate]);
+
+            // Retain the generic kernel's four consecutive products per
+            // partial. The first three levels of its butterfly are local.
+            float p[8];
+            for (int j = 0; j < 8; ++j) {
+                float dot = 0.0f;
+                for (int i = 4 * j; i < 4 * j + 4; ++i) {
+                    mem[i] *= decay;
+                    dot += mem[i] * float(k[key + i]);
+                }
+                p[j] = dot;
+            }
+            float pred = ((p[0] + p[1]) + (p[2] + p[3])) +
+                         ((p[4] + p[5]) + (p[6] + p[7]));
+            pred += simd_shuffle_xor(pred, 1);
+            pred += simd_shuffle_xor(pred, 2);
+            const float delta = (float(v[value]) - pred) * float(beta[gate]);
+
+            for (int j = 0; j < 8; ++j) {
+                float dot = 0.0f;
+                for (int i = 4 * j; i < 4 * j + 4; ++i) {
+                    mem[i] += float(k[key + i]) * delta;
+                    dot += mem[i] * float(q[key + i]);
+                }
+                p[j] = dot;
+            }
+            float result = ((p[0] + p[1]) + (p[2] + p[3])) +
+                           ((p[4] + p[5]) + (p[6] + p[7]));
+            result += simd_shuffle_xor(result, 1);
+            result += simd_shuffle_xor(result, 2);
+            if (lane == 0) {
+                y[value] = InT(result);
+            }
+        }
+        for (int i = 0; i < 32; ++i) {
+            state_out[state_base + i] = StT(mem[i]);
         }
     )";
 
@@ -1266,6 +1329,10 @@ namespace {
         static GatedDeltaKernelHolder holder;
         return holder;
     }
+    static GatedDeltaKernelHolder& get_gd_kernel_packed() {
+        static GatedDeltaKernelHolder holder;
+        return holder;
+    }
     static GatedDeltaKernelHolder& get_gd_kernel_seqpar() {
         static GatedDeltaKernelHolder holder;
         return holder;
@@ -1328,7 +1395,7 @@ void metal_stop_capture() {
     mlx::core::metal::stop_capture();
 }
 
-static void metal_gated_delta_forward_impl(
+static bool metal_gated_delta_forward_impl(
     const MlxArray& q,
     const MlxArray& k,
     const MlxArray& v,
@@ -1339,7 +1406,8 @@ static void metal_gated_delta_forward_impl(
     bool chain_parity,
     bool preserve_precision,
     std::unique_ptr<MlxArray>& output,
-    std::unique_ptr<MlxArray>& new_state
+    std::unique_ptr<MlxArray>& new_state,
+    bool allow_packed = false
 ) {
     using namespace mlx::core;
 
@@ -1366,6 +1434,21 @@ static void metal_gated_delta_forward_impl(
     // Detect vectorized gate: g has 4 dims [B, T, Hv, Dk]
     bool vectorized = (g.inner.ndim() == 4);
     bool has_mask = (mask != nullptr);
+
+    // Qwen's standard Metal path rounds the f32 gate and initial state to
+    // the activation dtype and carries that dtype across chunks. Keep the
+    // same casts and limit this specialization to the tested head layouts.
+    const bool float_state = state.inner.dtype() == float32;
+    const bool packed_f32 = float_state && state_cast.dtype() == float32 &&
+        g_cast.dtype() == float32;
+    const bool packed_half = !preserve_precision &&
+        (input_type == float16 || input_type == bfloat16) &&
+        (float_state || state.inner.dtype() == input_type) &&
+        Hk == 16 && (Hv == 16 || Hv == 32) && Dv == 128;
+    const bool packed = allow_packed && !chain_parity && !has_mask &&
+        T_val > 1 && Dk == 128 && Dv % 8 == 0 &&
+        g.inner.ndim() == 3 && g.inner.dtype() == float32 &&
+        (packed_f32 || packed_half);
 
     // Build T as a scalar array input
     auto T_arr = mlx::core::array(T_val);
@@ -1409,9 +1492,9 @@ static void metal_gated_delta_forward_impl(
     } else {
         input_names = {"q", "k", "v", "g", "beta", "state_in", "T"};
         inputs = {q.inner, k.inner, v.inner, g_cast, beta_cast, state_cast, T_arr};
-        holder = &get_gd_kernel();
-        kernel_name = "gated_delta_step";
-        kernel_source = GATED_DELTA_METAL_SOURCE;
+        holder = packed ? &get_gd_kernel_packed() : &get_gd_kernel();
+        kernel_name = packed ? "gated_delta_step_packed" : "gated_delta_step";
+        kernel_source = packed ? GATED_DELTA_METAL_SOURCE_PACKED : GATED_DELTA_METAL_SOURCE;
     }
 
     auto& kernel = holder->get(kernel_name, input_names, kernel_source);
@@ -1426,20 +1509,20 @@ static void metal_gated_delta_forward_impl(
         {"Hv", Hv},
     };
 
-    // Output shapes and dtypes (matching Python: both in input_type)
+    // The precise variant can return f32 state with half-precision output.
     std::vector<Shape> output_shapes = {
         Shape{B, T_val, Hv, Dv},   // y
         state.inner.shape(),        // state_out (same shape as state_in)
     };
     std::vector<Dtype> output_dtypes = {input_type, state_cast.dtype()};
 
-    // Grid: (32, Dv, B * Hv), Threadgroup: (32, 4, 1)
+    // One SIMD group per eight value rows when packed, one per row otherwise.
     auto results = kernel(
         inputs,
         output_shapes,
         output_dtypes,
-        std::make_tuple(32, Dv, B * Hv),   // grid
-        std::make_tuple(32, 4, 1),          // threadgroup
+        std::make_tuple(32, packed ? Dv / 8 : Dv, B * Hv),
+        std::make_tuple(32, packed ? 2 : 4, 1),
         template_args,
         std::nullopt,  // init_value
         false,         // verbose
@@ -1448,6 +1531,18 @@ static void metal_gated_delta_forward_impl(
 
     output = std::make_unique<MlxArray>(std::move(results[0]));
     new_state = std::make_unique<MlxArray>(std::move(results[1]));
+    return packed;
+}
+
+bool metal_gated_delta_forward_prefill(
+    const MlxArray& q, const MlxArray& k, const MlxArray& v,
+    const MlxArray& g, const MlxArray& beta, const MlxArray& state,
+    bool preserve_precision,
+    std::unique_ptr<MlxArray>& output,
+    std::unique_ptr<MlxArray>& new_state
+) {
+    return metal_gated_delta_forward_impl(
+        q, k, v, g, beta, state, nullptr, false, preserve_precision, output, new_state, true);
 }
 
 void metal_gated_delta_forward(
