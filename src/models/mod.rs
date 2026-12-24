@@ -40,6 +40,8 @@ mod last_row_logits_stateful_tests;
 #[cfg(test)]
 mod last_row_logits_tests;
 #[cfg(test)]
+mod longrope_verify_block_tests;
+#[cfg(test)]
 mod mixtral_style_batched_decode_tests;
 #[cfg(test)]
 pub(crate) mod padded_prefill_parity_tests;

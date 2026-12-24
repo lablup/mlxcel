@@ -95,7 +95,13 @@ fn args_with(overrides: serde_json::Value) -> ModelArgs {
 }
 
 pub(crate) fn tiny_longrope_model() -> Phi3Model {
-    let args = args_with(serde_json::json!({
+    tiny_longrope_model_with(false)
+}
+
+/// `L = 3`. With `quantized`, every projection is a 4-bit triple, so the
+/// attention takes the fused Q/K/V launcher.
+pub(crate) fn tiny_longrope_model_with(quantized: bool) -> Phi3Model {
+    let mut args = args_with(serde_json::json!({
         "original_max_position_embeddings": 3,
         "max_position_embeddings": 16,
         "rope_scaling": {
@@ -144,6 +150,13 @@ pub(crate) fn tiny_longrope_model() -> Phi3Model {
         "model.layers.0.post_attention_layernorm.weight".into(),
         ones(&[32]),
     );
+    if quantized {
+        args.quantization = Some(super::Quantization {
+            group_size: 32,
+            bits: 4,
+        });
+        quantize_projections(&mut weights, 32, 4);
+    }
     Phi3Model::from_weights(&weights, &args).expect("tiny phi3 builds")
 }
 
@@ -312,6 +325,48 @@ fn a_server_prefill_pins_one_table_across_the_boundary_segment_and_every_chunk()
     }
 }
 
+/// `(long table, start position, rows)` of every call
+/// [`SuRope::qkv_per_table`] makes for one pass.
+fn table_calls(su: &SuRope, offset: i32, seq_len: i32) -> Vec<(bool, i32, i32)> {
+    let calls = std::cell::RefCell::new(Vec::new());
+    let x = mlxcel_core::from_slice_f32(&vec![0.0; seq_len as usize], &[1, seq_len, 1]);
+    let (q, _, _) = su.qkv_per_table(&x, offset, |x, table, start| {
+        let rows = mlxcel_core::array_shape(x)[1];
+        calls
+            .borrow_mut()
+            .push((std::ptr::eq(table, &su.long), start, rows));
+        let part = || mlxcel_core::reshape(x, &[1, 1, rows, 1]);
+        (part(), part(), part())
+    });
+    assert_eq!(mlxcel_core::array_shape(&q), vec![1, 1, seq_len, 1]);
+    calls.into_inner()
+}
+
+#[test]
+fn only_a_verify_block_across_the_threshold_is_split() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let su = su_rope_with(16, 128);
+
+    // Outside the speculative scope one pass is one table.
+    assert_eq!(table_calls(&su, 12, 8), [(true, 12, 8)]);
+
+    let _speculative = mlxcel_core::cache::DecodeLookaheadAppendScope::enter();
+    assert_eq!(
+        table_calls(&su, 12, 8),
+        [(false, 12, 4), (true, 16, 4)],
+        "each row takes the table its decode step picks"
+    );
+    assert_eq!(table_calls(&su, 15, 2), [(false, 15, 1), (true, 16, 1)]);
+    // Ends exactly at the threshold, starts there, or is a single step.
+    assert_eq!(table_calls(&su, 8, 8), [(false, 8, 8)]);
+    assert_eq!(table_calls(&su, 16, 8), [(true, 16, 8)]);
+    assert_eq!(table_calls(&su, 15, 1), [(false, 15, 1)]);
+
+    // An announced prompt keeps its table even in the scope.
+    let _span = mlxcel_core::prefill_span::announce(20);
+    assert_eq!(table_calls(&su, 12, 8), [(true, 12, 8)]);
+}
+
 #[test]
 fn the_cache_regime_agrees_with_the_table_the_same_length_selects() {
     // `SuRope::regime` is what the server prompt cache stores in its bucket
@@ -437,6 +492,33 @@ fn a_long_factor_only_config_uses_it_for_both_tables() {
     }));
     let su = SuRope::from_args(&args).expect("long_factor alone still builds tables");
     assert_eq!(to_vec(&su.short.freqs), to_vec(&su.long.freqs));
+}
+
+/// Replace every projection plane of a tiny model with its affine triple; the
+/// embedding and the norms stay float.
+pub(crate) fn quantize_projections(weights: &mut WeightMap, group_size: i32, bits: i32) {
+    let planes: Vec<String> = weights
+        .keys()
+        .filter(|key| key.ends_with(".weight"))
+        .filter(|key| !key.contains("norm") && !key.contains("embed_tokens"))
+        .cloned()
+        .collect();
+    for key in planes {
+        let dense = weights.remove(&key).expect("listed above");
+        let base = key.trim_end_matches(".weight");
+        weights.insert(
+            format!("{base}.scales"),
+            mlxcel_core::quantize_weights_scales(&dense, group_size, bits),
+        );
+        weights.insert(
+            format!("{base}.biases"),
+            mlxcel_core::quantize_weights_biases(&dense, group_size, bits),
+        );
+        weights.insert(
+            key,
+            mlxcel_core::quantize_weights_w(&dense, group_size, bits),
+        );
+    }
 }
 
 /// Insert a quantized `{name}.weight` / `.scales` / `.biases` triple built from
