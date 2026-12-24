@@ -228,6 +228,13 @@ struct Fixture {
     want: Vec<f32>,
     t: i32,
     h: i32,
+    e: i32,
+    k: i32,
+    i: i32,
+    /// Dequantized gate, up and down weights, [E, N, Kd] f32.
+    deq: [UniquePtr<MlxArray>; 3],
+    ids: Vec<i32>,
+    wts: Vec<f32>,
 }
 
 /// T tokens routed by `route(t, k)`, E = 8, K = 2, H = 256, I = 128, GeGLU,
@@ -300,7 +307,149 @@ fn fixture_with(
         in13,
         in2,
     };
-    Fixture { args, want, t, h }
+    Fixture {
+        args,
+        want,
+        t,
+        h,
+        e,
+        k,
+        i,
+        deq: [dg, du, dd],
+        ids,
+        wts,
+    }
+}
+
+fn host(a: &MlxArray) -> Vec<f32> {
+    let a = astype(a, dtype::FLOAT32);
+    eval(&a);
+    crate::utils::array_to_vec_f32(&a)
+}
+
+fn round_bf16(v: f32) -> f32 {
+    let b = v.to_bits();
+    f32::from_bits((b.wrapping_add(0x7fff + ((b >> 16) & 1))) & 0xffff_0000)
+}
+
+/// Nearest E4M3 value, ties to even, for 0 <= v <= 448.
+fn round_e4m3(v: f32) -> f32 {
+    if v <= 0.0 {
+        return 0.0;
+    }
+    let step = if v < 2f32.powi(-6) {
+        2f32.powi(-9)
+    } else {
+        2f32.powi(v.log2().floor() as i32 - 3)
+    };
+    ((v / step).round_ties_even() * step).min(448.0)
+}
+
+/// Nearest E2M1 value, ties to even, saturating at 6.
+fn round_e2m1(v: f32) -> f32 {
+    let a = v.abs();
+    let q = if a >= 6.0 {
+        6.0
+    } else {
+        let step = if a < 2.0 {
+            0.5
+        } else if a < 4.0 {
+            1.0
+        } else {
+            2.0
+        };
+        (a / step).round_ties_even() * step
+    };
+    q.copysign(v)
+}
+
+/// The kernels' static-scale FP4 quantization of one row, returned as the
+/// values the GEMM multiplies (`e2m1 * e4m3`, before the alpha that carries
+/// the input scale).
+fn quant_row(v: &[f32], input_scale: f32) -> Vec<f32> {
+    let enc_s = 1.0 / input_scale;
+    v.chunks(16)
+        .flat_map(|g| {
+            let bmax = g.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            let sc = round_e4m3((bmax / 6.0 * enc_s).min(448.0));
+            let enc = if sc > 0.0 { enc_s / sc } else { 0.0 };
+            g.iter().map(move |x| round_e2m1(x * enc) * sc)
+        })
+        .collect()
+}
+
+/// G1 reference: the same quantization of the activations as the kernels
+/// (static scale, E4M3 block scale, E2M1 round to nearest even), the same
+/// bf16 rounding of gate, up, act(gate) * up and the output, f64 sums.
+fn strict_reference(f: &Fixture) -> Vec<f32> {
+    let (e, k, h, i) = (f.e as usize, f.k as usize, f.h as usize, f.i as usize);
+    let [wg, wu, wd] = [host(&f.deq[0]), host(&f.deq[1]), host(&f.deq[2])];
+    let x = host(&f.args.x);
+    let in13 = host(&f.args.in13)[0];
+    let in2 = host(&f.args.in2)[0];
+    let dot = |a: &[f32], w: &[f32]| a.iter().zip(w).map(|(p, q)| f64::from(p * q)).sum::<f64>();
+    let mut out = vec![0.0f32; f.t as usize * h];
+    for r in 0..f.t as usize {
+        let qx = quant_row(&x[r * h..(r + 1) * h], in13);
+        let mut acc = vec![0.0f64; h];
+        for c in 0..k {
+            let id = f.ids[r * k + c];
+            if !(0..f.e).contains(&id) {
+                continue;
+            }
+            let id = id as usize;
+            debug_assert!(id < e);
+            let hid: Vec<f32> = (0..i)
+                .map(|j| {
+                    let row = (id * i + j) * h;
+                    let g = round_bf16((dot(&qx, &wg[row..row + h]) * f64::from(in13)) as f32);
+                    let u = round_bf16((dot(&qx, &wu[row..row + h]) * f64::from(in13)) as f32);
+                    let inner = 0.797_884_6_f32 * (g + 0.044715 * g * g * g);
+                    round_bf16(0.5 * g * (1.0 + inner.tanh()) * u)
+                })
+                .collect();
+            let qh = quant_row(&hid, in2);
+            for (j, slot) in acc.iter_mut().enumerate() {
+                let row = (id * h + j) * i;
+                let y = (dot(&qh, &wd[row..row + i]) * f64::from(in2)) as f32;
+                *slot += f64::from(f.wts[r * k + c] * y);
+            }
+        }
+        for (o, a) in out[r * h..(r + 1) * h].iter_mut().zip(&acc) {
+            *o = round_bf16(*a as f32);
+        }
+    }
+    out
+}
+
+/// G1: normalized RMS against `strict_reference` at most 2e-3.
+#[test]
+fn fused_moe_nvfp4_matches_a_reference_that_quantizes_like_the_kernels() {
+    if !fused_moe_nvfp4_available() {
+        eprintln!(
+            "skipping fused_moe_nvfp4_matches_a_reference_that_quantizes_like_the_kernels: op not available"
+        );
+        return;
+    }
+    let routes: [(&str, RouteFn); 2] = [
+        ("uniform", |r, c| (r * 2 + c) % 8),
+        ("sparse", |r, c| if c == 0 { 0 } else { 7 - (r % 2) }),
+    ];
+    for t in [1, 8, 64] {
+        for (name, route) in routes {
+            let f = fixture(t, route);
+            let got = moe_run(&f.args);
+            let want = strict_reference(&f);
+            let (num, den) = got
+                .iter()
+                .zip(&want)
+                .fold((0.0f64, 0.0f64), |(a, b), (g, w)| {
+                    (a + f64::from(g - w).powi(2), b + f64::from(*w).powi(2))
+                });
+            let nrms = (num / den.max(1e-30)).sqrt();
+            assert!(nrms <= 2e-3, "{name} T={t}: normalized RMS {nrms}");
+        }
+    }
 }
 
 fn moe_run(a: &MoeArgs) -> Vec<f32> {
