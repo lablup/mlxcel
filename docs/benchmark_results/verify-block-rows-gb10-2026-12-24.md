@@ -25,7 +25,7 @@ Nine more 4-bit dense checkpoints, same widths and prompt lengths:
 
 - **4 rows, attention:** `sdpa_vector` takes fewer than 4 query rows. A wider block over a longer cache runs MLX's unfused fallback.
 - **8 rows, quantized products:** `QuantizedMatmul` runs `qmv` below 8 rows and `qmm_sm80` from there.
-- **RMSNorm and RoPE are not involved.** Their outputs match the chain wherever their inputs do, and after the change every stage is equal at every width, with ERNIE's `traditional` RoPE too.
+- **RMSNorm and RoPE are not involved.** Their outputs match the chain wherever their inputs do, and after the change the logits are equal at every width, with ERNIE's `traditional` RoPE too.
 
 ## The change
 
@@ -66,6 +66,8 @@ These still differ at every width with the switch on:
 - **Unquantized products.** One row runs gemv and several run gemm. `llama-3.2-1b-instruct-bf16` parts in layer 0. In `gemma-2b-4bit` and `qwen3-8b-nvfp4` every captured layer stage is equal and only the logits differ, which come from an unquantized head (the Gemma capture points were temporary and are not in the tree). Unfused LoRA adapters add unquantized products too.
 - **Mixture-of-experts layers.** `ernie-4.5-21b-a3b-pt-4bit` differs. Its model has no capture points, so the op was not located.
 
+- **Phi-3 blocks across the LongRoPE threshold.** The model picks one rotation table per forward, from the last position, while single-token decode picks it per token. With `phi-3.5-mini-instruct-4bit`, a block that crosses position 4096 therefore rotates its first rows with the long table. This is read from the code, not measured: the longest prompt here is 2100 tokens. It does not depend on the switch.
+
 Attention past a sliding window or with sinks, and quantized KV cache modes, keep their block kernels and were not surveyed. The token-only round refuses families that own their caches, such as Gemma 3 and Granite 4 hybrid.
 
 ## Reproduce
@@ -78,4 +80,4 @@ EXACTNESS_SURVEY_WIDTHS=2,3,4,7,8,9,16 EXACTNESS_SURVEY_PROMPTS=250,600,1020,210
 cargo test --profile test-fast --features cuda --test cuda_verify_block_rows -- --test-threads=1
 ```
 
-Raw survey lines and per-run throughput are in [data/verify-block-rows-gb10-2026-12-24](data/verify-block-rows-gb10-2026-12-24/).
+Raw survey lines, the generated texts and per-run throughput are in [data/verify-block-rows-gb10-2026-12-24](data/verify-block-rows-gb10-2026-12-24/).
