@@ -583,12 +583,28 @@ fn load_llama_family_from_weights(
     weights: &mut WeightMap,
 ) -> Result<LoadedModel> {
     if model_type == ModelType::Mistral3 && is_ministral3_config(config) {
-        let text_config = config
-            .get("text_config")
-            .ok_or_else(|| anyhow::anyhow!("Missing text_config for Ministral3"))?;
-        let args: models::ministral3::ModelArgs = serde_json::from_value(text_config.clone())
+        // The same resolver the text-only and vision routes use (issue
+        // #4358): `tie_word_embeddings` and `quantization` come from
+        // `text_config`, then the wrapper root.
+        let mut text_config = models::config::ministral3_text_config(config)
+            .map_err(|err| anyhow::anyhow!("{}", err))?;
+        let per_tensor_fp8 = models::per_tensor_fp8_declared(config);
+        models::merge_per_tensor_fp8_quantization_into(config, &mut text_config)
+            .map_err(|err| anyhow::anyhow!("{}", err))?;
+        if per_tensor_fp8 {
+            models::rewrite_per_tensor_fp8(weights).map_err(|err| anyhow::anyhow!("{}", err))?;
+        }
+        let args: models::ministral3::ModelArgs = serde_json::from_value(text_config)
             .map_err(|err| anyhow::anyhow!("Failed to parse text_config: {}", err))?;
-        let model = models::Ministral3Model::from_weights(weights, &args)
+        // A wrapper checkpoint stores the decoder under `language_model.`;
+        // this route loaded the weights raw, so the prefix is passed to the
+        // loader when the keys carry it (issue #4358).
+        let prefix = if weights.keys().any(|key| key.starts_with("language_model.")) {
+            "language_model."
+        } else {
+            ""
+        };
+        let model = models::Ministral3Model::from_weights_with_prefix(weights, &args, prefix)
             .map_err(|err| anyhow::anyhow!("{}", err))?;
         return Ok(LoadedModel::Ministral3(models::Ministral3Wrapper::new(
             model,
@@ -596,10 +612,15 @@ fn load_llama_family_from_weights(
     }
 
     if model_type == ModelType::Mistral3 && is_mistral4_config(config) {
-        let text_config = config
+        let mut text_config = config
             .get("text_config")
+            .cloned()
             .ok_or_else(|| anyhow::anyhow!("Missing text_config for Mistral4"))?;
-        let args: models::mistral4::Mistral4Config = serde_json::from_value(text_config.clone())
+        // Root `quantization` reaches Mistral 4 the same way it reaches
+        // Ministral 3 (issue #4358); an explicit text_config value wins.
+        models::config::inherit_quantization_if_missing(&mut text_config, config)
+            .map_err(|err| anyhow::anyhow!("{}", err))?;
+        let args: models::mistral4::Mistral4Config = serde_json::from_value(text_config)
             .map_err(|err| anyhow::anyhow!("Failed to parse text_config: {}", err))?;
         models::mistral4::sanitize_weights(weights, &args, "")
             .map_err(|err| anyhow::anyhow!("{}", err))?;
@@ -1378,3 +1399,7 @@ mod adapter_load_tests;
 #[cfg(test)]
 #[path = "adapter_embedding_tests.rs"]
 mod adapter_embedding_tests;
+
+#[cfg(test)]
+#[path = "mistral3_ministral3_loader_tests.rs"]
+mod mistral3_ministral3_loader_tests;

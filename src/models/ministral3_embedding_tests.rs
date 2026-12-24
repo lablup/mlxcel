@@ -94,6 +94,7 @@ fn tiny_args(num_layers: usize) -> ModelArgs {
         layer_types: None,
         sliding_window: None,
         quantization: None,
+        eos_token_id: None,
     }
 }
 

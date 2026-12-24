@@ -305,6 +305,76 @@ impl QuantizationArgs {
     }
 }
 
+/// Copy a wrapper-level `quantization` block into a nested text config that
+/// does not declare one of its own (#3239, #4358).
+///
+/// Moved here from `src/loading/vlm_pixtral.rs` so the text-only Ministral 3
+/// loader and the vision route share one implementation. An explicit
+/// `quantization` on the text config always wins; a non-object text config is
+/// refused with the label existing callers match on.
+pub fn inherit_quantization_if_missing(
+    text_config_value: &mut serde_json::Value,
+    full_config: &serde_json::Value,
+) -> Result<(), String> {
+    if text_config_value.get("quantization").is_none()
+        && let Some(q) = full_config.get("quantization")
+    {
+        let obj = text_config_value.as_object_mut().ok_or_else(|| {
+            "Expected Pixtral/Mistral3 text_config to be a JSON object".to_string()
+        })?;
+        obj.insert("quantization".to_string(), q.clone());
+    }
+    Ok(())
+}
+
+/// The `ministral3` text config of a `mistral3` wrapper config (#4358).
+///
+/// One helper for every route that builds `ministral3::ModelArgs`: the
+/// text-only loader, the LoRA / pre-loaded-weights route and the vision route.
+///
+/// - `tie_word_embeddings` comes from `text_config`, then the wrapper root,
+///   then the family default (`true`, left to the args default when neither
+///   declares it). An explicit `text_config` value always wins.
+/// - `quantization` comes from `text_config`, then the root, through
+///   [`inherit_quantization_if_missing`].
+pub fn inherit_ministral3_tie_word_embeddings(
+    text_config: &mut serde_json::Value,
+    full_config: &serde_json::Value,
+) -> Result<(), String> {
+    let tie = text_config
+        .get("tie_word_embeddings")
+        .and_then(|v| v.as_bool())
+        .or_else(|| {
+            full_config
+                .get("tie_word_embeddings")
+                .and_then(|v| v.as_bool())
+        });
+    if let Some(tie) = tie {
+        let obj = text_config.as_object_mut().ok_or_else(|| {
+            "Expected Pixtral/Mistral3 text_config to be a JSON object".to_string()
+        })?;
+        obj.insert(
+            "tie_word_embeddings".to_string(),
+            serde_json::Value::Bool(tie),
+        );
+    }
+    Ok(())
+}
+
+/// [`ministral3_text_config`] on a wrapper config: the raw `text_config` with
+/// the tie and quantization halves applied.
+pub fn ministral3_text_config(
+    full_config: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let mut text_config = full_config
+        .get("text_config")
+        .cloned()
+        .ok_or_else(|| "Missing text_config in VLM wrapper config".to_string())?;
+    inherit_ministral3_tie_word_embeddings(&mut text_config, full_config)?;
+    inherit_quantization_if_missing(&mut text_config, full_config)?;
+    Ok(text_config)
+}
+
 // RoPE Scaling Configuration.
 /// RoPE scaling configuration
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -375,5 +445,83 @@ mod tests {
                 .expect_err("a mode MLX cannot parse must not be handed out");
             assert!(err.contains("mode"), "unhelpful error: {err}");
         }
+    }
+    // ---- Ministral 3 wrapper config helper (issue #4358) ----
+
+    fn wrapper_config(
+        root_tie: Option<bool>,
+        text_tie: Option<bool>,
+        root_quant: bool,
+    ) -> serde_json::Value {
+        let mut text = serde_json::json!({
+            "model_type": "ministral3",
+            "hidden_size": 64,
+            "num_hidden_layers": 1,
+            "intermediate_size": 128,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "rms_norm_eps": 1e-5,
+            "vocab_size": 256
+        });
+        if let Some(tie) = text_tie {
+            text["tie_word_embeddings"] = serde_json::Value::Bool(tie);
+        }
+        let mut root = serde_json::json!({
+            "model_type": "mistral3",
+            "text_config": text
+        });
+        if let Some(tie) = root_tie {
+            root["tie_word_embeddings"] = serde_json::Value::Bool(tie);
+        }
+        if root_quant {
+            root["quantization"] = serde_json::json!({ "group_size": 32, "bits": 4 });
+        }
+        root
+    }
+
+    #[test]
+    fn ministral3_text_config_prefers_the_text_config_tie_over_the_root() {
+        let full = wrapper_config(Some(false), Some(true), false);
+        let text = ministral3_text_config(&full).unwrap();
+        assert_eq!(text["tie_word_embeddings"], serde_json::Value::Bool(true));
+    }
+
+    #[test]
+    fn ministral3_text_config_falls_back_to_the_root_tie() {
+        let full = wrapper_config(Some(false), None, false);
+        let text = ministral3_text_config(&full).unwrap();
+        assert_eq!(text["tie_word_embeddings"], serde_json::Value::Bool(false));
+    }
+
+    #[test]
+    fn ministral3_text_config_leaves_the_family_default_when_neither_declares_the_tie() {
+        let full = wrapper_config(None, None, false);
+        let text = ministral3_text_config(&full).unwrap();
+        assert!(text.get("tie_word_embeddings").is_none());
+        // The args default is `true` when the key is absent.
+        let args: crate::models::ministral3::ModelArgs =
+            serde_json::from_value(text).expect("parses as Ministral 3 args");
+        assert!(args.tie_word_embeddings);
+    }
+
+    #[test]
+    fn ministral3_text_config_inherits_root_quantization_group_size_32() {
+        let full = wrapper_config(Some(false), None, true);
+        let text = ministral3_text_config(&full).unwrap();
+        assert_eq!(text["quantization"]["group_size"], serde_json::json!(32));
+        assert_eq!(text["quantization"]["bits"], serde_json::json!(4));
+        let args: crate::models::ministral3::ModelArgs =
+            serde_json::from_value(text).expect("parses as Ministral 3 args");
+        assert_eq!(args.group_size(), 32);
+        assert_eq!(args.bits(), 4);
+    }
+
+    #[test]
+    fn inherit_quantization_if_missing_keeps_an_explicit_text_quantization() {
+        let mut text = serde_json::json!({ "quantization": { "group_size": 64, "bits": 8 } });
+        let full = serde_json::json!({ "quantization": { "group_size": 32, "bits": 4 } });
+        inherit_quantization_if_missing(&mut text, &full).unwrap();
+        assert_eq!(text["quantization"]["group_size"], serde_json::json!(64));
+        assert_eq!(text["quantization"]["bits"], serde_json::json!(8));
     }
 }

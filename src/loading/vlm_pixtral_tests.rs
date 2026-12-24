@@ -13,9 +13,10 @@
 // limitations under the License.
 
 use super::{
-    apply_mistral_attention_head_override, build_mistral_text_config,
-    inherit_quantization_if_missing, remap_transformers_five_prefixes,
+    PixtralBackboneRoute, apply_mistral_attention_head_override, build_mistral_text_config,
+    pixtral_backbone_route, remap_transformers_five_prefixes,
 };
+use crate::models::config::inherit_quantization_if_missing;
 use mlxcel_core::dtype;
 use mlxcel_core::weights::WeightMap;
 use serde_json::json;
@@ -256,16 +257,15 @@ fn vlm_text_config_inherits_the_merged_mxfp8_block() {
     );
 }
 
-/// Change 5 of the issue: the VLM route parses this `text_config` as
-/// `llama3::ModelArgs`, so the backbone must resolve YaRN from it, and
-/// `llama_4_scaling_beta: 0` must be a no-op. If this breaks, the fix is to
-/// route `ministral3` to `Ministral3Model` instead, not to teach `Llama3Model`
-/// new fields.
+/// The VLM route builds `Ministral3Model` for a `ministral3` text decoder
+/// (issue #4358), so the backbone resolves the YaRN frequencies and the Llama 4
+/// attention scale the checkpoint declares. The old route sent it to
+/// `Llama3Model`, which drops `rope_parameters`, `sliding_window` and
+/// `layer_types`.
 #[test]
-fn the_mistral3_text_config_resolves_yarn_through_the_llama3_backbone() {
+fn the_mistral3_text_config_resolves_yarn_through_the_ministral3_backbone() {
     // `text_config` of `mistralai/Mistral-Medium-3.5-128B` as published: the
-    // transformers-5 `rope_parameters` block, which the Llama args lift into
-    // `rope_theta` plus `rope_scaling`.
+    // transformers-5 `rope_parameters` block.
     let text_config = json!({
         "attention_dropout": 0.0,
         "bos_token_id": 1,
@@ -297,19 +297,30 @@ fn the_mistral3_text_config_resolves_yarn_through_the_llama3_backbone() {
         "tie_word_embeddings": false,
         "vocab_size": 131_072
     });
-    let args: crate::models::llama3::ModelArgs =
-        serde_json::from_value(text_config).expect("the text_config parses as the llama3 backbone");
+    let full = json!({
+        "model_type": "mistral3",
+        "text_config": text_config,
+        "vision_config": {}
+    });
+    assert_eq!(
+        pixtral_backbone_route(&full),
+        PixtralBackboneRoute::Ministral3,
+        "a ministral3 text decoder must not route to the Llama backbone"
+    );
 
-    assert_eq!(args.rope_theta, 1_000_000.0);
-    let scaling = args
-        .rope_scaling
+    let args: crate::models::ministral3::ModelArgs =
+        serde_json::from_value(full["text_config"].clone())
+            .expect("the text_config parses as the Ministral 3 backbone");
+    let params = args
+        .rope_parameters
         .as_ref()
-        .expect("the rope_parameters block lifts into rope_scaling");
-    assert_eq!(scaling.factor, Some(64.0));
-    assert_eq!(scaling.original_max_position_embeddings, Some(4096.0));
-    assert_eq!(scaling.beta_fast, Some(4.0));
+        .expect("the checkpoint declares rope_parameters");
+    assert_eq!(params.rope_theta, 1_000_000.0);
+    assert_eq!(params.factor, Some(64.0));
+    assert_eq!(params.original_max_position_embeddings, 4096);
+    assert_eq!(params.llama_4_scaling_beta, 0.0);
     match args.rope_scaling_kind() {
-        crate::models::rope_utils::RopeScalingKind::Yarn { mscale, .. } => {
+        Ok(crate::models::rope_utils::RopeScalingKind::Yarn { mscale, .. }) => {
             // The frequency table is what a factor-64 extension needs; a plain
             // `base^(2i/d)` table at this context length is the failure this
             // check exists to catch. The magnitude multiplier must also be a
@@ -319,40 +330,290 @@ fn the_mistral3_text_config_resolves_yarn_through_the_llama3_backbone() {
                 "YaRN must resolve a finite positive magnitude multiplier, got {mscale}"
             );
         }
-        _ => panic!("the factor-64 block must resolve as YaRN, not Default"),
+        Ok(_) => panic!("the factor-64 block must resolve as YaRN, not Default"),
+        Err(e) => panic!("rope_scaling_kind failed: {e}"),
     }
-    // `llama_4_scaling_beta: 0` is a no-op because `llama3::ModelArgs` has no
-    // such field: deserialization ignores the key. Compare the args with and
-    // without it, so a future field of that name cannot start moving the
-    // attention scale without this test noticing.
-    let base = json!({
+}
+
+#[test]
+fn plain_llama_and_mistral_backbones_still_route_to_llama() {
+    let pixtral = json!({
         "model_type": "mistral3",
-        "hidden_size": 64,
-        "num_hidden_layers": 1,
-        "intermediate_size": 128,
-        "num_attention_heads": 4,
-        "num_key_value_heads": 2,
-        "rms_norm_eps": 1e-5,
-        "vocab_size": 256,
-        "rope_theta": 1_000_000.0
+        "text_config": { "model_type": "llama" }
     });
-    let mut with_beta = base.clone();
-    with_beta["llama_4_scaling_beta"] = json!(0.5);
-    let plain: crate::models::llama3::ModelArgs =
-        serde_json::from_value(base).expect("parses without the beta key");
-    let beta: crate::models::llama3::ModelArgs =
-        serde_json::from_value(with_beta).expect("parses with the beta key");
-    assert_eq!(plain.rope_theta, beta.rope_theta);
-    assert_eq!(plain.hidden_size, beta.hidden_size);
-    assert_eq!(plain.num_attention_heads, beta.num_attention_heads);
-    assert!(
-        matches!(
-            (plain.rope_scaling_kind(), beta.rope_scaling_kind()),
-            (
-                crate::models::rope_utils::RopeScalingKind::Default,
-                crate::models::rope_utils::RopeScalingKind::Default
-            )
-        ),
-        "a beta key must not select a RoPE scheme"
+    let mistral_small = json!({
+        "model_type": "mistral3",
+        "text_config": { "model_type": "mistral" }
+    });
+    assert_eq!(
+        pixtral_backbone_route(&pixtral),
+        PixtralBackboneRoute::Llama
     );
+    assert_eq!(
+        pixtral_backbone_route(&mistral_small),
+        PixtralBackboneRoute::Llama
+    );
+}
+
+#[test]
+fn mistral4_backbone_still_routes_to_mistral4() {
+    let config = json!({
+        "model_type": "mistral3",
+        "text_config": { "model_type": "mistral4" }
+    });
+    assert_eq!(
+        pixtral_backbone_route(&config),
+        PixtralBackboneRoute::Mistral4
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic `mistral3` + `ministral3` wrapper: the vision route and the
+// text-only route must build the same decoder and agree past the Llama 4
+// attention-scale threshold (issue #4358, defect 2).
+// ---------------------------------------------------------------------------
+
+mod synth {
+    use super::super::build_pixtral_family_context;
+    use crate::LoadedModel;
+    use crate::lora::test_support::{
+        OwnedTensor, ones_vector, temp_dir, tensor_from_values, write_tiny_tokenizer,
+    };
+    use mlxcel_core::cache::{LayerState, LayerStateForward};
+    use mlxcel_core::generate::LanguageModel;
+    use serde_json::json;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+
+    const H: usize = 8;
+    const FFN: usize = 16;
+    const VOCAB: usize = 32;
+    const HEADS: usize = 2;
+    const KV_HEADS: usize = 1;
+    const HEAD_DIM: usize = 4;
+    /// Threshold the Llama 4 attention scale counts from, kept tiny so the
+    /// test crosses it at position 2.
+    const THRESHOLD: usize = 2;
+
+    fn filled(rows: usize, cols: usize, value: f32) -> OwnedTensor {
+        tensor_from_values(rows, cols, &vec![value; rows * cols])
+    }
+
+    fn weights() -> HashMap<String, OwnedTensor> {
+        let q_out = HEADS * HEAD_DIM;
+        let kv_out = KV_HEADS * HEAD_DIM;
+        let mut t: HashMap<String, OwnedTensor> = HashMap::new();
+        t.insert("model.embed_tokens.weight".into(), filled(VOCAB, H, 0.01));
+        t.insert("lm_head.weight".into(), filled(VOCAB, H, 0.5));
+        for (name, shape) in [
+            ("self_attn.q_proj", (q_out, H)),
+            ("self_attn.k_proj", (kv_out, H)),
+            ("self_attn.v_proj", (kv_out, H)),
+            ("self_attn.o_proj", (H, q_out)),
+            ("mlp.gate_proj", (FFN, H)),
+            ("mlp.up_proj", (FFN, H)),
+            ("mlp.down_proj", (H, FFN)),
+        ] {
+            t.insert(
+                format!("model.layers.0.{name}.weight"),
+                filled(shape.0, shape.1, 0.1),
+            );
+        }
+        t.insert(
+            "model.layers.0.input_layernorm.weight".into(),
+            ones_vector(H),
+        );
+        t.insert(
+            "model.layers.0.post_attention_layernorm.weight".into(),
+            ones_vector(H),
+        );
+        t.insert("model.norm.weight".into(), ones_vector(H));
+        t
+    }
+
+    fn write_checkpoint(dir: &Path, language_model_only: bool) {
+        std::fs::create_dir_all(dir).expect("create model dir");
+        let mut config = json!({
+            "model_type": "mistral3",
+            "architectures": ["Mistral3ForConditionalGeneration"],
+            "tie_word_embeddings": false,
+            "vision_config": {
+                "hidden_size": 8,
+                "num_hidden_layers": 0,
+                "num_attention_heads": 1,
+                "head_dim": 8,
+                "image_size": 8,
+                "patch_size": 4,
+                "rope_theta": 10000.0,
+                "rms_norm_eps": 1e-5
+            },
+            "text_config": {
+                "model_type": "ministral3",
+                "hidden_size": H,
+                "num_hidden_layers": 1,
+                "intermediate_size": FFN,
+                "num_attention_heads": HEADS,
+                "num_key_value_heads": KV_HEADS,
+                "head_dim": HEAD_DIM,
+                "rms_norm_eps": 1e-5,
+                "vocab_size": VOCAB,
+                "max_position_embeddings": 128,
+                "rope_parameters": {
+                    "rope_theta": 10000.0,
+                    "llama_4_scaling_beta": 0.1,
+                    "original_max_position_embeddings": THRESHOLD
+                }
+            }
+        });
+        if language_model_only {
+            config["language_model_only"] = json!(true);
+        }
+        std::fs::write(dir.join("config.json"), config.to_string()).expect("write config");
+        write_tiny_tokenizer(dir);
+        // Wrapper checkpoints store the decoder under `language_model.`.
+        let tensors: HashMap<String, OwnedTensor> = weights()
+            .into_iter()
+            .map(|(k, v)| (format!("language_model.{k}"), v))
+            .collect();
+        safetensors::serialize_to_file(&tensors, None, &dir.join("model.safetensors"))
+            .expect("write safetensors");
+    }
+
+    fn make_variant_dir(language_model_only: bool) -> PathBuf {
+        let suffix = if language_model_only {
+            "text"
+        } else {
+            "vision"
+        };
+        let dir = temp_dir(&format!("ministral3_synth_{suffix}"));
+        write_checkpoint(&dir, language_model_only);
+        dir
+    }
+
+    fn ministral3_model(loaded: &LoadedModel) -> &crate::models::ministral3::Ministral3Wrapper {
+        match loaded {
+            LoadedModel::Ministral3(model) => model,
+            _ => panic!("both routes must build the Ministral 3 decoder"),
+        }
+    }
+
+    /// Logits of the final position of `ids` in one pass.
+    fn prefill_last(model: &crate::models::ministral3::Ministral3Wrapper, ids: &[i32]) -> Vec<f32> {
+        let input = mlxcel_core::from_slice_i32(ids, &[1, ids.len() as i32]);
+        let logits = LanguageModel::forward(model, &input, &mut [], None);
+        mlxcel_core::eval(&logits);
+        let shape = mlxcel_core::array_shape(&logits);
+        let vocab = shape[2] as usize;
+        let flat = mlxcel_core::utils::array_to_vec_f32(&logits);
+        flat[flat.len() - vocab..].to_vec()
+    }
+
+    fn fresh_state(model: &crate::models::ministral3::Ministral3Wrapper) -> Vec<LayerState> {
+        LanguageModel::make_layer_state(model).expect("layer state")
+    }
+
+    /// Runs one `forward_layer_state` request over a single row, returning the
+    /// projected logits.
+    fn layer_state_run(
+        model: &crate::models::ministral3::Ministral3Wrapper,
+        state: &mut [LayerState],
+        ids: &[i32],
+        last_pos: Option<usize>,
+    ) -> Vec<f32> {
+        let input = mlxcel_core::from_slice_i32(ids, &[1, ids.len() as i32]);
+        let request = LayerStateForward::tokens(&input).with_last_pos(last_pos);
+        let out = LanguageModel::forward_layer_state(model, &request, &mut [state])
+            .expect("layer-state forward");
+        mlxcel_core::eval(&out);
+        mlxcel_core::utils::array_to_vec_f32(&out)
+    }
+
+    fn assert_close(left: &[f32], right: &[f32], what: &str) {
+        assert_eq!(left.len(), right.len(), "{what}: length");
+        let max = left
+            .iter()
+            .zip(right)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max <= 1e-4, "{what}: max abs diff {max}");
+    }
+
+    #[test]
+    fn vision_and_text_routes_agree_across_routes_and_shapes_past_the_threshold() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+
+        let vision_dir = make_variant_dir(false);
+        let text_dir = make_variant_dir(true);
+
+        // Text-only route: no vision tower, decoder from the text_config.
+        let (text_loaded, _tok) = crate::load_model(&text_dir).expect("text-only route loads");
+        let text_model = ministral3_model(&text_loaded);
+
+        // Vision route's decoder: the same wrapper config with vision_config
+        // still attached. `build_pixtral_family_context` builds the text
+        // decoder without touching the ViT weights.
+        let context = build_pixtral_family_context(&vision_dir).expect("vision context");
+        let vision_model = ministral3_model(&context.text_model);
+
+        let ids: Vec<i32> = (1..=8).collect();
+        let split = 4;
+
+        // 1. single-pass prefill
+        let text_prefill = prefill_last(text_model, &ids);
+        let vision_prefill = prefill_last(vision_model, &ids);
+        assert_close(&text_prefill, &vision_prefill, "single-pass prefill");
+
+        // 2. chunked prefill: two calls over the caller-owned state.
+        let chunked = |model: &crate::models::ministral3::Ministral3Wrapper| {
+            let mut state = fresh_state(model);
+            let _ = layer_state_run(model, &mut state, &ids[..split], None);
+            layer_state_run(
+                model,
+                &mut state,
+                &ids[split..],
+                Some(ids.len() - split - 1),
+            )
+        };
+        assert_close(
+            &chunked(text_model),
+            &chunked(vision_model),
+            "chunked prefill",
+        );
+        assert_close(
+            &chunked(text_model),
+            &text_prefill,
+            "chunked vs single-pass",
+        );
+
+        // 3. single decode: prefill the prefix, then decode one token.
+        let decode = |model: &crate::models::ministral3::Ministral3Wrapper| {
+            let mut state = fresh_state(model);
+            let _ = layer_state_run(model, &mut state, &ids[..ids.len() - 1], None);
+            layer_state_run(model, &mut state, &ids[ids.len() - 1..], Some(0))
+        };
+        assert_close(&decode(text_model), &decode(vision_model), "single decode");
+
+        // 4. batched decode with rows on both sides of the threshold.
+        let batch = |model: &crate::models::ministral3::Ministral3Wrapper| {
+            let mut rows: Vec<Vec<LayerState>> = (0..2).map(|_| fresh_state(model)).collect();
+            let (row0, row1) = rows.split_at_mut(1);
+            // Row 0 stops below the threshold (offset 1), row 1 past it (offset 4).
+            let _ = layer_state_run(model, &mut row0[0], &ids[..1], None);
+            let _ = layer_state_run(model, &mut row1[0], &ids[..4], None);
+            let dec = mlxcel_core::from_slice_i32(&[9, 10], &[2, 1]);
+            let request = LayerStateForward::tokens(&dec);
+            let out = LanguageModel::forward_layer_state(
+                model,
+                &request,
+                &mut [row0[0].as_mut_slice(), row1[0].as_mut_slice()],
+            )
+            .expect("batched decode");
+            mlxcel_core::eval(&out);
+            mlxcel_core::utils::array_to_vec_f32(&out)
+        };
+        let text_batch = batch(text_model);
+        let vision_batch = batch(vision_model);
+        assert_close(&text_batch, &vision_batch, "batched decode");
+        assert_eq!(text_batch.len(), 2 * VOCAB, "two rows of logits");
+    }
 }

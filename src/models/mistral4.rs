@@ -936,10 +936,14 @@ impl Mistral4Model {
         let config: serde_json::Value = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {e}"))?;
 
-        let text_config = config
+        let mut text_config = config
             .get("text_config")
+            .cloned()
             .ok_or("Missing text_config in VLM wrapper config")?;
-        let args: Mistral4Config = serde_json::from_value(text_config.clone())
+        // A root `quantization` block reaches the text decoder too (issue
+        // #4358); a declaration inside `text_config` still wins.
+        crate::models::config::inherit_quantization_if_missing(&mut text_config, &config)?;
+        let args: Mistral4Config = serde_json::from_value(text_config)
             .map_err(|e| format!("Failed to parse text_config: {e}"))?;
 
         let mut weights = crate::models::load_text_weights(model_dir, None)?;

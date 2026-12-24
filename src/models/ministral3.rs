@@ -30,6 +30,7 @@ use mlxcel_core::{MlxArray, UniquePtr};
 use serde::Deserialize;
 
 use crate::models::gpt_oss_common::{YarnRopeParams, yarn_rope_freqs};
+use crate::models::rope_utils::{RopeScalingKind, RopeScalingSpec};
 use std::path::Path;
 
 // Configuration.
@@ -66,12 +67,26 @@ pub struct ModelArgs {
 
     #[serde(default)]
     pub quantization: Option<Quantization>,
+
+    /// The checkpoint's `eos_token_id` (an id or a list of ids). Absent keeps
+    /// the Mistral default `[2]`; read at load by
+    /// [`Ministral3Model::from_weights_with_prefix`].
+    #[serde(default)]
+    pub eos_token_id: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct RopeParameters {
+    #[serde(default = "default_rope_theta")]
     pub rope_theta: f32,
+    /// Llama 4 attention scale slope (issue #4358). Absent means 0, which is
+    /// the no-op scale of 1 everywhere. A checkpoint that declares it without
+    /// a positive `original_max_position_embeddings` is refused at load.
+    #[serde(default)]
     pub llama_4_scaling_beta: f32,
+    /// Context threshold the Llama 4 attention scale counts from. Absent means
+    /// 0; it is only read when `llama_4_scaling_beta` is nonzero.
+    #[serde(default)]
     pub original_max_position_embeddings: usize,
     /// `rope_type`; checkpoints also carry the legacy `type` spelling.
     #[serde(default)]
@@ -124,6 +139,27 @@ impl RopeParameters {
             truncate: self.truncate.unwrap_or(true),
         }))
     }
+
+    /// The shared RoPE block (`#4358`): `type` wins over `rope_type`, as in
+    /// [`Self::yarn_freqs`], and a missing or zero
+    /// `original_max_position_embeddings` stays absent so YaRN falls back to
+    /// the training context instead of dividing by zero.
+    pub(crate) fn scaling_spec(&self) -> RopeScalingSpec {
+        RopeScalingSpec {
+            rope_type: self.legacy_type.clone().or_else(|| self.rope_type.clone()),
+            factor: self.factor,
+            low_freq_factor: None,
+            high_freq_factor: None,
+            original_max_position_embeddings: (self.original_max_position_embeddings > 0)
+                .then_some(self.original_max_position_embeddings as f32),
+            beta_fast: self.beta_fast,
+            beta_slow: self.beta_slow,
+            mscale: self.mscale,
+            mscale_all_dim: self.mscale_all_dim,
+            attention_factor: None,
+            truncate: self.truncate,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -134,6 +170,10 @@ pub struct Quantization {
 
 fn default_tie_word_embeddings() -> bool {
     true
+}
+
+fn default_rope_theta() -> f32 {
+    10_000.0
 }
 
 impl ModelArgs {
@@ -162,6 +202,42 @@ impl ModelArgs {
             .clone()
             .unwrap_or_else(|| vec!["full_attention".to_string(); self.num_hidden_layers])
     }
+
+    /// Resolve the checkpoint's `rope_parameters` through the shared RoPE path
+    /// (`rope_utils::RopeScalingKind::resolve`), so `--rope-*` / `--yarn-*`
+    /// operator overrides apply here as they do to the other families
+    /// (issue #4358). With no override installed the table is the one
+    /// `RopeParameters::yarn_freqs` builds.
+    ///
+    /// A nonzero `llama_4_scaling_beta` without a positive
+    /// `original_max_position_embeddings` is a load error: the attention scale
+    /// would divide every position by zero.
+    pub(crate) fn rope_scaling_kind(&self) -> Result<RopeScalingKind, String> {
+        if let Some(params) = &self.rope_parameters
+            && params.llama_4_scaling_beta != 0.0
+            && params.original_max_position_embeddings == 0
+        {
+            return Err(format!(
+                "Ministral 3: rope_parameters.llama_4_scaling_beta is {} but \
+                 original_max_position_embeddings is missing or not positive",
+                params.llama_4_scaling_beta
+            ));
+        }
+        let spec = self
+            .rope_parameters
+            .as_ref()
+            .map(RopeParameters::scaling_spec);
+        Ok(RopeScalingKind::resolve(
+            spec.as_ref(),
+            self.head_dim(),
+            self.rope_parameters
+                .as_ref()
+                .map(|r| r.rope_theta)
+                .unwrap_or(10_000.0),
+            self.max_position_embeddings.map(|n| n as f32),
+            "Ministral 3",
+        ))
+    }
 }
 
 // Llama 4 Attention Scaling.
@@ -180,6 +256,11 @@ pub(crate) fn get_llama4_attn_scale(
     beta: f32,
     max_position_embeddings: usize,
 ) -> Vec<f32> {
+    // A zero slope is the identity scale everywhere, including when the
+    // checkpoint carries no positive threshold to divide by (issue #4358).
+    if beta == 0.0 {
+        return vec![1.0; size.max(0) as usize];
+    }
     (0..size)
         .map(|i| {
             let pos = (i + offset) as f32;
@@ -200,7 +281,10 @@ pub struct Attention {
     pub head_dim: i32,
     pub scale: f32,
     pub rope_base: f32,
-    /// YaRN frequencies; `None` rotates with `rope_base`.
+    /// Position scale handed to `fast_rope`; `1.0` unless an operator override
+    /// resolved a linear scheme.
+    pub rope_scale: f32,
+    /// YaRN (or Llama 3) frequencies; `None` rotates with `rope_base`.
     pub rope_freqs: Option<UniquePtr<MlxArray>>,
     /// YaRN attention factor applied to q and k before rotation.
     pub rope_mscale: f32,
@@ -314,9 +398,23 @@ impl Attention {
             } else {
                 x
             };
-            mlxcel_core::fast_rope_with_freqs(x, self.head_dim, false, 1.0, offset, freqs)
+            mlxcel_core::fast_rope_with_freqs(
+                x,
+                self.head_dim,
+                false,
+                self.rope_scale,
+                offset,
+                freqs,
+            )
         } else {
-            mlxcel_core::fast_rope(x, self.head_dim, false, self.rope_base, 1.0, offset)
+            mlxcel_core::fast_rope(
+                x,
+                self.head_dim,
+                false,
+                self.rope_base,
+                self.rope_scale,
+                offset,
+            )
         }
     }
 
@@ -362,7 +460,7 @@ impl Attention {
                     &q,
                     self.head_dim,
                     false,
-                    1.0,
+                    self.rope_scale,
                     &offsets,
                     freqs,
                 ),
@@ -370,7 +468,7 @@ impl Attention {
                     &k,
                     self.head_dim,
                     false,
-                    1.0,
+                    self.rope_scale,
                     &offsets,
                     freqs,
                 ),
@@ -428,6 +526,16 @@ impl Attention {
         args: &ModelArgs,
         prefix: &str,
     ) -> Result<Self, String> {
+        let rope = args.rope_scaling_kind()?;
+        Self::from_weights_with_rope(weights, args, prefix, &rope)
+    }
+
+    pub(crate) fn from_weights_with_rope(
+        weights: &WeightMap,
+        args: &ModelArgs,
+        prefix: &str,
+        rope: &RopeScalingKind,
+    ) -> Result<Self, String> {
         let group_size = args.group_size();
         let bits = args.bits();
 
@@ -443,21 +551,21 @@ impl Attention {
         let head_dim = args.head_dim() as i32;
         let scale = 1.0 / (head_dim as f32).sqrt();
 
-        let rope_base = args
-            .rope_parameters
-            .as_ref()
-            .map(|r| r.rope_theta)
-            .unwrap_or(10000.0);
-        let (rope_freqs, rope_mscale) = match args
-            .rope_parameters
-            .as_ref()
-            .and_then(|r| r.yarn_freqs(head_dim as usize))
-        {
-            Some((freqs, mscale)) => (
-                Some(mlxcel_core::from_slice_f32(&freqs, &[freqs.len() as i32])),
-                mscale,
-            ),
-            None => (None, 1.0),
+        // One resolved RoPE per model; each layer duplicates the evaluated
+        // table. An operator `--rope-*` / `--yarn-*` override is applied by
+        // `RopeScalingKind::resolve` before the table is built (#4358).
+        let rope = rope.duplicate();
+        let rope_base = crate::models::rope_overrides::resolve_base(
+            args.rope_parameters
+                .as_ref()
+                .map(|r| r.rope_theta)
+                .unwrap_or(10_000.0),
+        );
+        let rope_scale = rope.scale();
+        let rope_mscale = rope.attn_scale();
+        let rope_freqs = match rope {
+            RopeScalingKind::Llama3 { freqs } | RopeScalingKind::Yarn { freqs, .. } => Some(freqs),
+            _ => None,
         };
 
         Ok(Self {
@@ -470,6 +578,7 @@ impl Attention {
             head_dim,
             scale,
             rope_base,
+            rope_scale,
             rope_freqs,
             rope_mscale,
             window_size: args.sliding_window.map(|w| w as i32).unwrap_or(0),
@@ -595,10 +704,26 @@ impl TransformerBlock {
         use_sliding: bool,
         model_prefix: &str,
     ) -> Result<Self, String> {
+        let rope = args.rope_scaling_kind()?;
+        Self::from_weights_with_rope(weights, args, layer_idx, use_sliding, model_prefix, &rope)
+    }
+
+    pub(crate) fn from_weights_with_rope(
+        weights: &WeightMap,
+        args: &ModelArgs,
+        layer_idx: usize,
+        use_sliding: bool,
+        model_prefix: &str,
+        rope: &RopeScalingKind,
+    ) -> Result<Self, String> {
         let prefix = format!("{}model.layers.{}", model_prefix, layer_idx);
 
-        let mut self_attn =
-            Attention::from_weights(weights, args, &format!("{}.self_attn", prefix))?;
+        let mut self_attn = Attention::from_weights_with_rope(
+            weights,
+            args,
+            &format!("{}.self_attn", prefix),
+            rope,
+        )?;
         if use_sliding {
             self_attn.prefill_window = self_attn.window_size;
         }
@@ -690,6 +815,9 @@ pub struct Ministral3Model {
     pub lm_head: Option<UnifiedLinear>,
     pub sliding_window: Option<usize>,
     pub rope_params: Option<RopeParameters>,
+    /// EOS ids parsed from `eos_token_id` at load (default `[2]`);
+    /// [`Ministral3Wrapper::new`] seeds its stop list from this.
+    pub eos_token_ids: Vec<i32>,
     /// The window the sliding layers' `RotatingKVCache`s are built with
     /// (`sliding_window`, default 512), validated at load (issue #2790).
     /// The embedding path reads it for its bidirectional band (issue #2798).
@@ -750,7 +878,28 @@ impl Ministral3Model {
         input_ids: &MlxArray,
         caches: &mut [LayerState],
     ) -> UniquePtr<MlxArray> {
-        let h = self.hidden_states_unchecked(input_ids, caches, self.layers.len(), true);
+        self.forward_with_caches_and_embeddings(input_ids, None, caches, None)
+    }
+
+    /// [`Self::forward_with_caches`] with precomputed input embeddings (the
+    /// VLM prefill route, #4358) and an optional external mask. The mask is
+    /// only read when embeddings are supplied; a text forward builds its own
+    /// causal and sliding-window masks.
+    pub(crate) fn forward_with_caches_and_embeddings(
+        &self,
+        input_ids: &MlxArray,
+        input_embeddings: Option<&MlxArray>,
+        caches: &mut [LayerState],
+        external_mask: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
+        let h = self.hidden_states_unchecked(
+            input_ids,
+            input_embeddings,
+            caches,
+            self.layers.len(),
+            true,
+            external_mask,
+        );
 
         // LM head
         if let Some(head) = &self.lm_head {
@@ -769,7 +918,27 @@ impl Ministral3Model {
         caches: &mut [LayerState],
         last_pos: usize,
     ) -> UniquePtr<MlxArray> {
-        let h = self.hidden_states_unchecked(input_ids, caches, self.layers.len(), false);
+        self.last_logits_with_caches_and_embeddings(input_ids, None, caches, None, last_pos)
+    }
+
+    /// [`Self::last_logits_with_caches`] with precomputed input embeddings
+    /// (#4358).
+    pub(crate) fn last_logits_with_caches_and_embeddings(
+        &self,
+        input_ids: &MlxArray,
+        input_embeddings: Option<&MlxArray>,
+        caches: &mut [LayerState],
+        external_mask: Option<&MlxArray>,
+        last_pos: usize,
+    ) -> UniquePtr<MlxArray> {
+        let h = self.hidden_states_unchecked(
+            input_ids,
+            input_embeddings,
+            caches,
+            self.layers.len(),
+            false,
+            external_mask,
+        );
         let h = mlxcel_core::generate::logits_at_position(&h, last_pos);
         let h = self.norm.forward(&h);
         if let Some(head) = &self.lm_head {
@@ -817,7 +986,7 @@ impl Ministral3Model {
                 caches.len()
             ));
         }
-        Ok(self.hidden_states_unchecked(input_ids, caches, num_layers, final_norm))
+        Ok(self.hidden_states_unchecked(input_ids, None, caches, num_layers, final_norm, None))
     }
 
     /// The body of [`Self::forward_hidden_states`]; the caller has checked
@@ -825,9 +994,11 @@ impl Ministral3Model {
     fn hidden_states_unchecked(
         &self,
         input_ids: &MlxArray,
+        input_embeddings: Option<&MlxArray>,
         caches: &mut [LayerState],
         num_layers: usize,
         final_norm: bool,
+        external_mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
         // Find indices for mask creation
         let fa_idx = self.layers.iter().position(|l| !l.use_sliding).unwrap_or(0);
@@ -840,7 +1011,11 @@ impl Ministral3Model {
         // Embed tokens first so seq_len is derived from h (matching upstream mlx-vlm fix:
         // use h.shape[1] instead of inputs.shape[1] for attn_scale computation, since
         // h may differ from inputs when inputs_embeds are provided in VLM contexts)
-        let mut h = self.embed_tokens.forward(input_ids);
+        let mut h = if let Some(embeddings) = input_embeddings {
+            mlxcel_core::copy(embeddings)
+        } else {
+            self.embed_tokens.forward(input_ids)
+        };
 
         let h_shape = mlxcel_core::array_shape(&h);
         let seq_len = h_shape[1];
@@ -856,22 +1031,36 @@ impl Ministral3Model {
         );
         let dtype = mlxcel_core::array_dtype(&h);
         let batch = h_shape[0];
-        let fa_mask = prefill_causal_mask(seq_len, fa_offset, batch, attention, dtype);
-        let swa_mask = swa_idx.and_then(|_| {
-            // Full-width windowed mask for a fresh single-pass prefill that
-            // exceeds the window (RotatingKVCache keeps all prefill keys),
-            // clamped mask otherwise. See issue #408.
-            let max_cache = self.sliding_window.map(|w| w as i32).unwrap_or(i32::MAX);
-            prefill_sliding_window_mask(
-                seq_len,
-                swa_offset,
-                max_cache,
-                batch,
-                attention,
-                dtype,
-                SlidingPrefillKeys::Rotating,
-            )
-        });
+        // An external mask belongs to an embedding (VLM) prefill; a text
+        // forward ignores it and builds its own masks. Sliding layers take the
+        // external mask intersected with their window band, as Gemma 3 does.
+        let (fa_mask, swa_mask) = if let Some(external) = external_mask {
+            let sliding = swa_idx.and_then(|_| {
+                crate::models::gemma3::external_mask_with_window_band(
+                    external,
+                    self.sliding_window.unwrap_or(512) as i32,
+                )
+            });
+            (Some(mlxcel_core::copy(external)), sliding)
+        } else {
+            let fa = prefill_causal_mask(seq_len, fa_offset, batch, attention, dtype);
+            let swa = swa_idx.and_then(|_| {
+                // Full-width windowed mask for a fresh single-pass prefill that
+                // exceeds the window (RotatingKVCache keeps all prefill keys),
+                // clamped mask otherwise. See issue #408.
+                let max_cache = self.sliding_window.map(|w| w as i32).unwrap_or(i32::MAX);
+                prefill_sliding_window_mask(
+                    seq_len,
+                    swa_offset,
+                    max_cache,
+                    batch,
+                    attention,
+                    dtype,
+                    SlidingPrefillKeys::Rotating,
+                )
+            });
+            (fa, swa)
+        };
 
         // Compute Llama 4 attention scale using h.shape[1] (after embedding)
         let attn_scale = if let Some(ref params) = self.rope_params {
@@ -886,9 +1075,17 @@ impl Ministral3Model {
         };
 
         // Pass through transformer layers
+        let external = external_mask.is_some();
         for (i, layer) in self.layers.iter().take(num_layers).enumerate() {
             let mask = if layer.use_sliding {
-                swa_mask.as_ref().map(|m| m.as_ref().unwrap())
+                if external {
+                    swa_mask
+                        .as_ref()
+                        .or(fa_mask.as_ref())
+                        .map(|m| m.as_ref().unwrap())
+                } else {
+                    swa_mask.as_ref().map(|m| m.as_ref().unwrap())
+                }
             } else {
                 fa_mask.as_ref().map(|m| m.as_ref().unwrap())
             };
@@ -1028,10 +1225,7 @@ impl Ministral3Model {
         let config: serde_json::Value = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
-        let mut text_config = config
-            .get("text_config")
-            .cloned()
-            .ok_or("Missing text_config in VLM wrapper config")?;
+        let mut text_config = crate::models::config::ministral3_text_config(&config)?;
         // A per-tensor FP8 checkpoint declares its quantization as
         // `quantization_config` on the wrapper, which this route does not
         // inherit, so the declaration is read from the wrapper and the `mxfp8`
@@ -1068,6 +1262,16 @@ impl Ministral3Model {
         let group_size = args.group_size();
         let bits = args.bits();
 
+        // Validate the Llama 4 attention-scale threshold and resolve RoPE once
+        // for the whole model: each layer duplicates the evaluated table
+        // (issue #4358).
+        let rope = args.rope_scaling_kind()?;
+        let eos_token_ids = match crate::loading::checked_eos_token_ids(args.eos_token_id.as_ref())?
+        {
+            ids if ids.is_empty() => vec![2],
+            ids => ids,
+        };
+
         // Load quantized embedding
         let embed_tokens = UnifiedEmbedding::from_weights(
             weights,
@@ -1083,8 +1287,14 @@ impl Ministral3Model {
         let mut layers = Vec::with_capacity(args.num_hidden_layers);
         for (i, layer_type) in layer_types.iter().enumerate() {
             let use_sliding = layer_type == "sliding_attention";
-            let layer =
-                TransformerBlock::from_weights_with_prefix(weights, args, i, use_sliding, prefix)?;
+            let layer = TransformerBlock::from_weights_with_rope(
+                weights,
+                args,
+                i,
+                use_sliding,
+                prefix,
+                &rope,
+            )?;
             layers.push(layer);
         }
 
@@ -1117,6 +1327,7 @@ impl Ministral3Model {
             lm_head,
             sliding_window: args.sliding_window,
             rope_params: args.rope_parameters.clone(),
+            eos_token_ids,
             sliding_cache_window,
         })
     }
@@ -1154,11 +1365,12 @@ pub struct Ministral3Wrapper {
 impl Ministral3Wrapper {
     pub fn new(model: Ministral3Model) -> Self {
         let fallback = RefCell::new(model.make_caches());
+        let eos_token_ids = model.eos_token_ids.clone();
         Self {
             model,
             fallback,
             kv_cache_layer_modes: KvCacheLayerModes::new(),
-            eos_token_ids: vec![2], // Mistral/Ministral EOS token
+            eos_token_ids,
         }
     }
 
@@ -1227,13 +1439,24 @@ impl mlxcel_core::generate::LanguageModel for Ministral3Wrapper {
     ) -> Result<UniquePtr<MlxArray>, String> {
         let shape =
             validate_layer_state_forward("Ministral 3", self.model.layers.len(), request, rows)?;
+        // The external mask belongs to an embedding (VLM) prefill only, as in
+        // Gemma 3: a text forward builds its own masks (#4358).
+        let mask = request.input_embeddings.and(request.mask);
         if let [state] = rows {
             return Ok(match request.last_pos {
-                Some(last_pos) => {
-                    self.model
-                        .last_logits_with_caches(request.input_ids, state, last_pos)
-                }
-                None => self.model.forward_with_caches(request.input_ids, state),
+                Some(last_pos) => self.model.last_logits_with_caches_and_embeddings(
+                    request.input_ids,
+                    request.input_embeddings,
+                    state,
+                    mask,
+                    last_pos,
+                ),
+                None => self.model.forward_with_caches_and_embeddings(
+                    request.input_ids,
+                    request.input_embeddings,
+                    state,
+                    mask,
+                ),
             });
         }
         if shape[1] != 1 || request.mask.is_some() {
@@ -1303,6 +1526,15 @@ impl mlxcel_core::generate::LanguageModel for Ministral3Wrapper {
         true
     }
 
+    /// Decode lookahead teardown rewinds every layer through
+    /// [`LayerState::rewind_decode_appends`] (issue #4358). A sliding layer
+    /// keeps a rotating window whose undo history this wrapper does not record,
+    /// so a layout with any sliding layer refuses the hint and stays on the
+    /// non-rewinding chain.
+    fn supports_decode_lookahead_rewind(&self) -> bool {
+        self.model.layers.iter().all(|layer| !layer.use_sliding)
+    }
+
     fn reset_runtime_state(&self) {
         self.reset_caches();
     }
@@ -1325,27 +1557,117 @@ impl mlxcel_core::generate::LanguageModel for Ministral3Wrapper {
         self.model.forward_with_caches(input_ids, &mut state)
     }
 
+    /// RAW token embeddings, before the LM head or any scaling, for the VLM
+    /// merge (#4358).
+    fn embed_tokens(&self, input_ids: &MlxArray) -> Option<UniquePtr<MlxArray>> {
+        Some(self.model.embed_tokens.forward(input_ids))
+    }
+
+    /// Embedding prefill (VLM images) over the fallback slot. The mask is the
+    /// VLM's 4D mask, applied only alongside embeddings.
+    fn forward_with_embeddings(
+        &self,
+        input_ids: &MlxArray,
+        input_embeddings: Option<&MlxArray>,
+        _caches: &mut [KVCache],
+        mask: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
+        let mut state = self.fallback.borrow_mut();
+        self.model.forward_with_caches_and_embeddings(
+            input_ids,
+            input_embeddings,
+            &mut state,
+            input_embeddings.and(mask),
+        )
+    }
+
+    fn forward_with_embeddings_and_sequence_id(
+        &self,
+        input_ids: &MlxArray,
+        input_embeddings: Option<&MlxArray>,
+        seq_id: Option<SequenceId>,
+        _caches: &mut [KVCache],
+        mask: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
+        if let Some(seq_id) = seq_id {
+            refuse_scheduler_owned_sequence_id("Ministral 3", seq_id);
+        }
+        self.forward_with_embeddings(input_ids, input_embeddings, _caches, mask)
+    }
+
+    fn forward_last_logits(
+        &self,
+        input_ids: &MlxArray,
+        caches: &mut [KVCache],
+        mask: Option<&MlxArray>,
+        last_pos: usize,
+    ) -> UniquePtr<MlxArray> {
+        self.forward_last_logits_with_sequence_id(input_ids, None, caches, mask, last_pos)
+    }
+
+    fn forward_last_logits_with_sequence_id(
+        &self,
+        input_ids: &MlxArray,
+        seq_id: Option<SequenceId>,
+        _caches: &mut [KVCache],
+        _mask: Option<&MlxArray>,
+        last_pos: usize,
+    ) -> UniquePtr<MlxArray> {
+        if let Some(seq_id) = seq_id {
+            refuse_scheduler_owned_sequence_id("Ministral 3", seq_id);
+        }
+        let mut state = self.fallback.borrow_mut();
+        self.model
+            .last_logits_with_caches(input_ids, &mut state, last_pos)
+    }
+
+    fn forward_last_logits_with_embeddings_and_sequence_id(
+        &self,
+        input_ids: &MlxArray,
+        input_embeddings: Option<&MlxArray>,
+        seq_id: Option<SequenceId>,
+        _caches: &mut [KVCache],
+        mask: Option<&MlxArray>,
+        last_pos: usize,
+    ) -> UniquePtr<MlxArray> {
+        if let Some(seq_id) = seq_id {
+            refuse_scheduler_owned_sequence_id("Ministral 3", seq_id);
+        }
+        let mut state = self.fallback.borrow_mut();
+        self.model.last_logits_with_caches_and_embeddings(
+            input_ids,
+            input_embeddings,
+            &mut state,
+            input_embeddings.and(mask),
+            last_pos,
+        )
+    }
+
     fn last_row_logits(
         &self,
         input_ids: &MlxArray,
         input_embeddings: Option<&MlxArray>,
         seq_id: Option<SequenceId>,
         _caches: &mut [KVCache],
-        _mask: Option<&MlxArray>,
+        mask: Option<&MlxArray>,
         last_pos: usize,
     ) -> Option<UniquePtr<MlxArray>> {
         if let Some(seq_id) = seq_id {
             refuse_scheduler_owned_sequence_id("Ministral 3", seq_id);
         }
-        // No embeddings path: decline so the default keeps its behavior.
-        if input_embeddings.is_some() {
-            return None;
-        }
         let mut state = self.fallback.borrow_mut();
-        Some(
-            self.model
+        Some(match input_embeddings {
+            Some(embeddings) => self.model.last_logits_with_caches_and_embeddings(
+                input_ids,
+                Some(embeddings),
+                &mut state,
+                mask,
+                last_pos,
+            ),
+            None => self
+                .model
                 .last_logits_with_caches(input_ids, &mut state, last_pos),
-        )
+        })
     }
 
     fn forward_batched(

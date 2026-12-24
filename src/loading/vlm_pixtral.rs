@@ -185,19 +185,6 @@ struct PixtralFamilyContext {
     rms_norm_eps: f32,
 }
 
-fn inherit_quantization_if_missing(
-    text_config_value: &mut Value,
-    full_config: &Value,
-) -> Result<()> {
-    if text_config_value.get("quantization").is_none()
-        && let Some(q) = full_config.get("quantization")
-    {
-        super::require_object_mut(text_config_value, "Pixtral/Mistral3 text_config")?
-            .insert("quantization".to_string(), q.clone());
-    }
-    Ok(())
-}
-
 pub(super) fn apply_mistral_attention_head_override(
     text_config_value: &mut Value,
     weights: &WeightMap,
@@ -227,8 +214,36 @@ pub(super) fn build_mistral_text_config(full_config: &Value, weights: &WeightMap
         .unwrap_or_else(|| serde_json::json!({}));
     infer_llama_config_from_weights(&mut text_config_value, weights);
     apply_mistral_attention_head_override(&mut text_config_value, weights);
-    inherit_quantization_if_missing(&mut text_config_value, full_config)?;
+    // The quantization block comes from the wrapper (issue #3239); the shared
+    // helper lives in `models::config` so the text-only Ministral 3 loader
+    // reads the same rule (issue #4358).
+    crate::models::config::inherit_quantization_if_missing(&mut text_config_value, full_config)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(text_config_value)
+}
+
+/// Which text backbone a `mistral3` wrapper config builds (issue #4358).
+///
+/// `ministral3` is the Ministral 3 text decoder, not a Llama-shaped backbone:
+/// it carries `rope_parameters` (YaRN + Llama 4 attention scale),
+/// `sliding_window` and `layer_types`, which `Llama3Model` drops.
+/// `mistral4` is the MLA + MoE backbone. Every other backbone (Pixtral, Mistral
+/// Small 3.1, Mistral Medium 3.5, Devstral) keeps the Llama loader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PixtralBackboneRoute {
+    Ministral3,
+    Mistral4,
+    Llama,
+}
+
+pub(super) fn pixtral_backbone_route(full_config: &Value) -> PixtralBackboneRoute {
+    if crate::model_metadata::is_ministral3_config(full_config) {
+        PixtralBackboneRoute::Ministral3
+    } else if is_mistral4_config(full_config) {
+        PixtralBackboneRoute::Mistral4
+    } else {
+        PixtralBackboneRoute::Llama
+    }
 }
 
 fn build_pixtral_family_context(model_path: &Path) -> Result<PixtralFamilyContext> {
@@ -279,33 +294,54 @@ fn build_pixtral_family_context(model_path: &Path) -> Result<PixtralFamilyContex
     // `language_model.` prefix is already stripped above, so the weights sit at
     // the bare `model.layers...` namespace both loaders expect. See
     // lablup/mlxcel#423.
-    let text_model = if is_mistral4_config(&full_config) {
-        // Build the Mistral4 args from the RAW text_config, not the
-        // Llama-massaged `text_config_value`: infer_llama_config_from_weights and
-        // apply_mistral_attention_head_override key off `q_proj` and can corrupt
-        // the MLA head layout. Inherit the top-level quantization block when
-        // text_config omits it so group_size/bits are present.
-        let mut mistral4_text_config = full_config
-            .get("text_config")
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("Missing text_config for Mistral4 VLM backbone"))?;
-        inherit_quantization_if_missing(&mut mistral4_text_config, &full_config)?;
-        let text_args: models::mistral4::Mistral4Config =
-            serde_json::from_value(mistral4_text_config)
-                .map_err(|e| anyhow::anyhow!("Failed to parse text_config as Mistral4: {}", e))?;
-        models::mistral4::sanitize_weights(&mut weights, &text_args, "")
-            .map_err(|e| anyhow::anyhow!("Failed to sanitize Mistral4 weights: {}", e))?;
-        models::Mistral4Model::from_weights(&weights, &text_args)
-            .map(LoadedModel::Mistral4)
-            .map_err(|e| anyhow::anyhow!("Failed to load Mistral4 text model: {}", e))?
-    } else {
-        let mut text_args: models::llama3::ModelArgs =
-            serde_json::from_value(text_config_value.clone())
-                .map_err(|e| anyhow::anyhow!("Failed to parse text_config as Mistral: {}", e))?;
-        text_args.set_checkpoint_label(model_path);
-        models::Llama3Model::from_weights(&weights, &text_args)
-            .map(LoadedModel::Llama)
-            .map_err(|e| anyhow::anyhow!("Failed to load text model: {}", e))?
+    let text_model = match pixtral_backbone_route(&full_config) {
+        PixtralBackboneRoute::Ministral3 => {
+            // Build it through the same resolver the text-only loader uses, so
+            // the vision route keeps the long-context attention scale and the
+            // sliding layers (issue #4358).
+            let text_config = models::config::ministral3_text_config(&full_config)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let text_args: models::ministral3::ModelArgs = serde_json::from_value(text_config)
+                .map_err(|e| anyhow::anyhow!("Failed to parse text_config as Ministral3: {}", e))?;
+            models::Ministral3Model::from_weights(&weights, &text_args)
+                .map(|model| LoadedModel::Ministral3(models::Ministral3Wrapper::new(model)))
+                .map_err(|e| anyhow::anyhow!("Failed to load Ministral3 text model: {}", e))?
+        }
+        PixtralBackboneRoute::Mistral4 => {
+            // Build the Mistral4 args from the RAW text_config, not the
+            // Llama-massaged `text_config_value`: infer_llama_config_from_weights and
+            // apply_mistral_attention_head_override key off `q_proj` and can corrupt
+            // the MLA head layout. Inherit the top-level quantization block when
+            // text_config omits it so group_size/bits are present.
+            let mut mistral4_text_config = full_config
+                .get("text_config")
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("Missing text_config for Mistral4 VLM backbone"))?;
+            crate::models::config::inherit_quantization_if_missing(
+                &mut mistral4_text_config,
+                &full_config,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let text_args: models::mistral4::Mistral4Config =
+                serde_json::from_value(mistral4_text_config).map_err(|e| {
+                    anyhow::anyhow!("Failed to parse text_config as Mistral4: {}", e)
+                })?;
+            models::mistral4::sanitize_weights(&mut weights, &text_args, "")
+                .map_err(|e| anyhow::anyhow!("Failed to sanitize Mistral4 weights: {}", e))?;
+            models::Mistral4Model::from_weights(&weights, &text_args)
+                .map(LoadedModel::Mistral4)
+                .map_err(|e| anyhow::anyhow!("Failed to load Mistral4 text model: {}", e))?
+        }
+        PixtralBackboneRoute::Llama => {
+            let mut text_args: models::llama3::ModelArgs =
+                serde_json::from_value(text_config_value.clone()).map_err(|e| {
+                    anyhow::anyhow!("Failed to parse text_config as Mistral: {}", e)
+                })?;
+            text_args.set_checkpoint_label(model_path);
+            models::Llama3Model::from_weights(&weights, &text_args)
+                .map(LoadedModel::Llama)
+                .map_err(|e| anyhow::anyhow!("Failed to load text model: {}", e))?
+        }
     };
 
     let vision_config_value = full_config
