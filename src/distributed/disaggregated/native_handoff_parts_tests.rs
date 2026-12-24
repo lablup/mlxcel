@@ -985,7 +985,11 @@ async fn results_of_the_decode_node_do_not_end_a_transfer() {
         };
         let started = tokio::time::Instant::now();
         let data = Bytes::from_static(b"abcdefgh");
-        let (sent, ()) = tokio::join!(send(&prefill, data, 256 << 20, Policy::Tcp), peer);
+        let sent = tokio::select! {
+            sent = send(&prefill, data, 256 << 20, Policy::Tcp) => sent,
+            // The peer would wait forever for a sender that gave up.
+            () = async { peer.await; std::future::pending().await } => unreachable!(),
+        };
         assert_eq!(sent.is_err(), malformed, "{sent:?}");
         assert!(started.elapsed() < PROBE_LIMIT);
     }
