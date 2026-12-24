@@ -1437,6 +1437,10 @@ mod scheduler_burst_snapshot_tests;
 mod scheduler_burst_chat_turn_tests;
 
 #[cfg(test)]
+#[path = "../scheduler_burst_first_turn_tests.rs"]
+mod scheduler_burst_first_turn_tests;
+
+#[cfg(test)]
 #[path = "../scheduler_quantized_snapshot_tests.rs"]
 mod scheduler_quantized_snapshot_tests;
 

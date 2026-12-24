@@ -14,7 +14,10 @@
 
 //! A finished speculative burst stores no end-of-generation snapshot for a
 //! chat turn with a history boundary (issue #3934), the rule classic serving
-//! applies since #3040; a raw completion keeps it.
+//! applies since #3040. A request without a boundary (a first chat turn, a
+//! raw completion) stores the prompt end on every MTP capture family, as a
+//! classic finish does (#4228, #4337), and keeps the end-of-generation entry
+//! elsewhere.
 //!
 //! Every burst arm donates through
 //! [`BatchScheduler::donate_finished_burst_cache`]: the B=1 slice and the

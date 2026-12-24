@@ -77,7 +77,11 @@ impl BatchScheduler {
     /// (`burst_boundary_captured`): a regenerated turn captures nothing, yet
     /// its end entry would still be the next turn's longest match. Raw
     /// completions, turns without a boundary, detached-KV families and
-    /// `MLXCEL_PROMPT_CACHE_DECODED_TAIL=1` keep the end-of-generation entry.
+    /// `MLXCEL_PROMPT_CACHE_DECODED_TAIL=1` keep the end-of-generation entry,
+    /// except where the burst stored the prompt end in its place (every MTP
+    /// capture family on the B=1 slice and the legacy burst, #4228, #4337):
+    /// that capture already recorded the sequence in
+    /// `prompt_cache_prompt_end_stored`, so nothing is donated here.
     pub(super) fn donate_finished_burst_cache(
         &mut self,
         seq_id: SequenceId,

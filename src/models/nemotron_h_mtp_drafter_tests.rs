@@ -306,7 +306,9 @@ fn write_target_checkpoint(dir: &Path, with_head: bool) {
 }
 
 /// The split drafter layout: bare names, the drafter's own config.
-fn write_split_drafter(dir: &Path) {
+///
+/// Used by: these tests, `scheduler_burst_first_turn_tests` (issue #4337).
+pub(crate) fn write_split_drafter(dir: &Path) {
     std::fs::write(
         dir.join("config.json"),
         json!({"model_type": "nemotron_h_mtp", "block_size": 3, "text_config": text_config()})
