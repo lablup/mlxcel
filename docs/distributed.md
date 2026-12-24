@@ -899,15 +899,16 @@ Plan for these when prompts are long:
   which covers `--ctx-size` and the number of slots (issue #4374). On an M1 Ultra
   with other work running, 0.8 GiB beside an active stream took about 0.25
   seconds with storage for 16,384 tokens and 0.3 seconds with storage for
-  327,680. The longest pause was typically 0.03 to 0.07 seconds, and in the
-  worst runs 0.13 seconds (a median of four) and once 0.5 seconds.
+  327,680. The longest pause was typically 0.03 to 0.13 seconds. While other
+  programs loaded the machine heavily, it reached 0.26 seconds as the median of
+  four imports, and 0.5 seconds once.
 - **First import after an idle time (macOS)**: after about a second without GPU
   work, macOS drops the GPU mapping of the KV pool, and the next GPU work waits
   until it is back. That took 0.6 to 1.3 seconds with storage for 327,680 tokens
   (38 GB for Qwen3 0.6B). While a grant waits for its KV and no stream is active,
   the decode node therefore submits a tiny GPU operation twice a second, and the
-  mapping comes back during the prefill and the transfer. A short prompt arrives
-  before that is done and still waits for most of it. The MLX setting
+  mapping comes back during the transfer. The KV of a short prompt arrives before
+  that is done and still waits for most of it. The MLX setting
   `MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS=250` avoids the wait, and keeps that
   memory wired while the server is idle. It is off by default.
 - **One import at a time**: a decode node imports one handoff at a time. An
@@ -928,7 +929,8 @@ Plan for these when prompts are long:
   the request to read the payload must come within the same time. A read in
   progress is not interrupted, so a prefill node that dies during one holds the
   slot for up to 58 seconds after the reservation. A connection whose frame stops
-  in the middle for 60 seconds is closed.
+  in the middle for 60 seconds is closed. A prefill node that comes back at the
+  same address frees its old slot with its next reservation.
 
 Upgrade prefill and decode nodes together. A decode node without multi-part
 handoffs keeps the one-frame limit, which a newer prefill node learns after it has
