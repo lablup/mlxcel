@@ -986,6 +986,10 @@ impl LanguageModel for PhiMoeModel {
         Some(su.regime(total_prompt_len))
     }
 
+    fn rope_table_threshold(&self) -> Option<usize> {
+        self.layers.first()?.self_attn.su_rope.as_ref()?.threshold()
+    }
+
     fn forward_batched(
         &self,
         input_ids: &MlxArray,

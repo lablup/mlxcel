@@ -52,6 +52,7 @@ mod direct_decode_rows;
 mod lookahead;
 mod padding;
 mod prefill;
+mod rope_reencode;
 pub mod rows;
 mod speculative;
 mod speculative_plain;

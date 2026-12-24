@@ -97,7 +97,7 @@ The lookup algorithm is two-tier: it first looks for the best match within the e
 
 #### `rope_regime`
 
-A one-byte tag for models that pick a RoPE frequency table from the prompt length (Phi-3 and Phi-4 LongRoPE use `short_factor` up to `original_max_position_embeddings` and `long_factor` above it). Two requests share KV only when they get the same tag, taken from the full prompt length of the request. Models whose rotation does not depend on sequence length have no tag.
+A one-byte tag for models that pick a RoPE frequency table from the prompt length (Phi-3 and Phi-4 LongRoPE use `short_factor` up to `original_max_position_embeddings` and `long_factor` above it). Two requests share KV only when they get the same tag, taken from the full prompt length of the request. A reply that grows past the threshold is encoded again with the long table while it decodes, so its entry carries the long-table tag. Models whose rotation does not depend on sequence length have no tag.
 
 #### `mm_digest`
 

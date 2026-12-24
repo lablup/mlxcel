@@ -95,6 +95,30 @@ pub struct RopeParameters {
 }
 
 impl RopeParameters {
+    fn is_yarn(&self) -> bool {
+        self.legacy_type
+            .as_deref()
+            .or(self.rope_type.as_deref())
+            .is_some_and(|kind| kind == "yarn")
+    }
+
+    /// Refuse an original context of 0 where the query scale divides by it or
+    /// YaRN takes its logarithm (#4402).
+    fn validate(&self) -> Result<(), String> {
+        let original = self.original_max_position_embeddings;
+        crate::models::rope_utils::Llama4QueryScale::check(
+            self.llama_4_scaling_beta,
+            Some(original as f32),
+        )?;
+        if original == 0 && self.is_yarn() {
+            return Err(
+                "a yarn rope needs an original_max_position_embeddings of at least 1, got 0"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
     /// YaRN frequencies (`dims / 2` values for `fast_rope_with_freqs`) and the
     /// q/k attention factor, or `None` when the rope is not YaRN.
     ///
@@ -105,12 +129,7 @@ impl RopeParameters {
     /// Used by: Ministral3 `Attention::from_weights`
     #[must_use]
     pub fn yarn_freqs(&self, head_dim: usize) -> Option<(Vec<f32>, f32)> {
-        let kind = self
-            .legacy_type
-            .as_deref()
-            .or(self.rope_type.as_deref())
-            .unwrap_or("default");
-        if kind != "yarn" {
+        if !self.is_yarn() {
             return None;
         }
         Some(yarn_rope_freqs(&YarnRopeParams {
@@ -187,7 +206,7 @@ pub(crate) fn wrapper_text_config(config: &serde_json::Value) -> Result<serde_js
 
 // Llama 4 Attention Scaling.
 /// Compute Llama 4 attention scale per position
-/// scale = 1 + beta * ln(1 + floor(pos / max_pos))
+/// scale = 1 + beta * ln(1 + floor(pos / max_pos)), exactly 1 for a beta of 0
 ///
 /// The scalar is [`mlxcel_model_spec::llama4::query_scale`], which the OpenXLA
 /// emitter is checked against too.
@@ -206,6 +225,9 @@ pub(crate) fn get_llama4_attn_scale(
     beta: f32,
     max_position_embeddings: usize,
 ) -> Vec<f32> {
+    if beta == 0.0 {
+        return vec![1.0; size.max(0) as usize];
+    }
     (0..size)
         .map(|i| {
             query_scale(
@@ -1091,6 +1113,9 @@ impl Ministral3Model {
         args: &ModelArgs,
         prefix: &str,
     ) -> Result<Self, String> {
+        if let Some(rope) = &args.rope_parameters {
+            rope.validate()?;
+        }
         let group_size = args.group_size();
         let bits = args.bits();
 

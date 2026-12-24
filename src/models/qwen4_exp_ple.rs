@@ -454,6 +454,15 @@ pub(crate) struct PleLayer {
     hidden_size: i32,
 }
 
+/// Test-only view of the key and value projections, for the cost split of
+/// issue #4336 (`qwen4_exp_verify_profile_tests`).
+#[cfg(test)]
+impl PleLayer {
+    pub(crate) fn profile_linears(&self) -> [&UnifiedLinear; 2] {
+        [&self.key_proj, &self.value_proj]
+    }
+}
+
 impl PleLayer {
     /// Replace the row table, so the snapshot tests can run the same model
     /// over a different store.

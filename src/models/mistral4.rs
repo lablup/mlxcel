@@ -35,6 +35,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use super::ministral3::get_llama4_attn_scale;
+use super::rope_utils::Llama4QueryScale;
 use super::switch_layers::SwitchGLU;
 
 // Configuration.
@@ -957,6 +958,10 @@ impl Mistral4Model {
         args: &Mistral4Config,
         prefix: &str,
     ) -> Result<Self, String> {
+        Llama4QueryScale::check(
+            args.llama4_scaling_beta(),
+            Some(args.original_max_position_embeddings() as f32),
+        )?;
         let group_size = args.group_size();
         let bits = args.bits();
 
@@ -1515,6 +1520,26 @@ mod batched_decode_tests {
         assert_eq!(layer.input_layernorm.eps, 1e-5);
         assert_eq!(layer.post_attention_layernorm.eps, 1e-5);
         assert_eq!(model.norm.eps, 1e-5);
+    }
+
+    /// An original context of 0 divides by zero, so the scale would be NaN.
+    #[test]
+    fn a_zero_original_context_with_a_beta_is_refused() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+        let (mut config, weights) = tiny_parts();
+        let mut load = |original: u32| {
+            config.rope_parameters = Some(HashMap::from([
+                ("llama_4_scaling_beta".to_string(), 0.1.into()),
+                (
+                    "original_max_position_embeddings".to_string(),
+                    original.into(),
+                ),
+            ]));
+            Mistral4Model::from_weights(&weights, &config).map(|_| ())
+        };
+        assert_eq!(load(8), Ok(()));
+        let err = load(0).expect_err("the load must be refused");
+        assert!(err.contains("original_max_position_embeddings"), "{err}");
     }
 
     #[test]

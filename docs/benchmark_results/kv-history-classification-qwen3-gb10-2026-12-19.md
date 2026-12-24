@@ -108,6 +108,8 @@ At the default environment the 448-token runs at `W = 16` and `W = 32` stop with
 | 8 | differs (48.8%) | differs (45.7%) | differs (45.1%) | differs (42.9%) | differs (46.9%) |
 | 16 | differs (48.8%) | differs (45.7%) | differs (45.1%) | differs (46.8%) | differs (51.3%) |
 
+Since #4370 the deterministic columns no longer hold on main: with `MLXCEL_SDPA_DETERMINISTIC=1` the CUDA verify forward gives every row its decode-step kernels, and `qwen3-0.6b-4bit` is equal at every surveyed width from 2 to 16 ([verify-block-rows-gb10-2026-12-24.md](verify-block-rows-gb10-2026-12-24.md)). The history classification above is unaffected, because the harness appends blocks with a plain forward and not through that verify path.
+
 The width-2 differences at 600 and 2100 tokens are the 256-key decode switch, not the width: they disappear with `MLXCEL_SDPA_DETERMINISTIC=1`. The survey measures one verify forward against its chain at equal history; the harness above measures the history each one leaves, so the two tables answer different questions.
 
 ```bash

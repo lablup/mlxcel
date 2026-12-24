@@ -317,7 +317,9 @@ impl BatchScheduler {
     /// gate ([`crate::server::batch::speculative_burst::mtp_b1_burst_enabled`]), which reads
     /// `MLXCEL_ENABLE_MTP_B1`, the hardware default, and whether the target's
     /// verify block runs the measured fully batched plan (issues #3929 and
-    /// #3960). A cheap read with
+    /// #3960), declining a target whose verify block is known to cost more
+    /// than classic decode on this backend unless `MLXCEL_ENABLE_MTP_B1` pins
+    /// it (issue #4336). A cheap read with
     /// no per-token cost.
     pub(super) fn mtp_b1_should_run(&self) -> bool {
         match &self.mtp_policy {
@@ -332,9 +334,15 @@ impl BatchScheduler {
                     }
                     _ => false,
                 };
-                crate::server::batch::speculative_burst::mtp_b1_burst_enabled(
-                    self.engine.model().supports_batching(),
-                    verify_batches_weight_reads,
+                crate::server::batch::mtp_policy::static_b1_gate(
+                    std::env::var("MLXCEL_ENABLE_MTP_B1").ok().as_deref(),
+                    crate::server::batch::speculative_burst::mtp_b1_burst_enabled(
+                        self.engine.model().supports_batching(),
+                        verify_batches_weight_reads,
+                    ),
+                    crate::server::batch::mtp_policy::mtp_verify_slower_than_decode(
+                        self.engine.model(),
+                    ),
                 )
             }
         }
@@ -653,6 +661,20 @@ impl BatchScheduler {
         }
 
         let padded_len = self.batched_prefill_padded_len(max_len);
+        // One forward rotates every row with one RoPE table, the longest
+        // row's. A shorter row that selects the other table would then decode
+        // on with keys from both (#4381), so such a cohort prefills row by row.
+        let longest = self.rope_regime_for(padded_len);
+        if seqs
+            .iter()
+            .any(|s| self.rope_regime_for(s.prompt_tokens.len()) != longest)
+        {
+            tracing::debug!("batched prefill: rows select different RoPE tables, one by one");
+            for seq in seqs {
+                self.execute_full_prefill(seq);
+            }
+            return;
+        }
 
         tracing::debug!("batched prefill: {} requests, padded to {}", b, padded_len);
 
@@ -694,12 +716,8 @@ impl BatchScheduler {
         // Prefill, and deliberately NOT covered by `announce_prefill_span`: this
         // pass starts at offset 0 and spans `padded_len`, the longest row, so a
         // whole-prompt RoPE table already resolves correctly from the pass
-        // itself for that row. One announcement is a scalar and cannot say
-        // anything different for the shorter rows, which share this cohort's
-        // decision the same way they already share its padded mask geometry.
-        // A cohort can only straddle a table threshold when chunking is off or
-        // its chunk exceeds the threshold, since any longer prompt takes the
-        // chunked path instead. See `mlxcel_core::prefill_span`.
+        // itself for that row, and the check above admitted only rows that
+        // select the same table. See `mlxcel_core::prefill_span`.
         // A sliding-window cache keeps only the window plus
         // `FIRST_FILL_REWIND_SLACK` positions of a first fill (#3062). A row
         // shorter than the cohort is rewound by the whole length difference

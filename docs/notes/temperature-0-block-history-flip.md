@@ -271,6 +271,8 @@ one.
 
 ## Why there is no code change here
 
+This section describes the state when the note was written. Since #4370 there is one opt-in exception: on CUDA with `MLXCEL_SDPA_DETERMINISTIC=1`, the token-only verify block runs every row on its decode step's kernels and is byte-identical to single-token decode on the 4-bit dense decoders surveyed there, Qwen3-0.6B included ([verify-block-rows-gb10-2026-12-24.md](../benchmark_results/verify-block-rows-gb10-2026-12-24.md)). Metal and the default CUDA environment are unchanged.
+
 Making a verify row bit-equal to the decode step needs an arithmetic path that is
 bit-equal at that width. Whether one exists depends on the kernel MLX dispatches for
 `M` and on the hardware: `docs/benchmarks.md` records an affine 4-bit target as

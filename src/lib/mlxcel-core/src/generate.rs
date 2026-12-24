@@ -572,6 +572,30 @@ pub trait LanguageModel {
         None // default: not supported
     }
 
+    /// The merged embeddings of a multimodal prompt followed by the text
+    /// tokens generated after it, to encode sequence `seq_id` again from its
+    /// start (#4381). `prompt` is `[1, T, hidden]`, as the prefill took it.
+    ///
+    /// A model that keys per-request state on the embeddings array overrides
+    /// this to carry that state over to the new array.
+    ///
+    /// Used by: the RoPE table re-encode of `DirectEngine` and
+    /// `BatchScheduler`.
+    fn extend_prompt_embeddings(
+        &self,
+        _seq_id: Option<SequenceId>,
+        prompt: &MlxArray,
+        generated: &[i32],
+    ) -> Option<UniquePtr<MlxArray>> {
+        if generated.is_empty() {
+            return Some(crate::copy(prompt));
+        }
+        let ids = crate::from_slice_i32(generated, &[1, generated.len() as i32]);
+        let tail = self.embed_tokens(&ids)?;
+        let tail = crate::astype(&tail, crate::array_dtype(prompt));
+        Some(crate::utils::concatenate(prompt, &tail, 1))
+    }
+
     /// Hand out a shared-buffer handle to this model's input embedding
     /// table for speculative drafters that lazy-bind it.
     ///
@@ -886,7 +910,20 @@ pub trait LanguageModel {
     ///
     /// Used by: the server prompt cache, which folds the tag into its bucket
     /// identity so a lookup only ever matches entries stored under the same tag.
-    fn rope_table_regime(&self, _total_prompt_len: usize) -> Option<u8> {
+    fn rope_table_regime(&self, total_prompt_len: usize) -> Option<u8> {
+        self.rope_table_threshold()
+            .map(|threshold| u8::from(total_prompt_len > threshold))
+    }
+
+    /// The longest sequence this model rotates with its first RoPE table,
+    /// when it switches to another one above that length. `None`, the
+    /// default, means one table serves every length.
+    ///
+    /// A wrapper around a text model must delegate this: every driver that
+    /// decodes reads it to re-encode a sequence whose generation grows past
+    /// the threshold ([`crate::engine::rope_reencode`]), and
+    /// [`Self::rope_table_regime`] is derived from it.
+    fn rope_table_threshold(&self) -> Option<usize> {
         None
     }
 

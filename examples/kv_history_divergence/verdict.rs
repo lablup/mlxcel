@@ -23,9 +23,10 @@
 //!   rules do not use, for the calibration record.
 //! - `plain-vs-block-shifted` and `-shifted-layers1+`: the block arm with
 //!   every history row written one position late, in all layers and in
-//!   layers 1 and up only. Both must classify as `corrupted`; the second
-//!   shows that the bound over the deep layers rejects it without the
-//!   layer 0 rule.
+//!   layers 1 and up only. The second shows that the bound over the deep
+//!   layers rejects it without the layer 0 rule. Both must classify as
+//!   `corrupted`: [`finish`] fails otherwise, because a comparator that
+//!   accepts misplaced rows cannot vouch for the run.
 
 use anyhow::Result;
 
@@ -82,13 +83,15 @@ pub struct Run<'a> {
     pub context: usize,
     pub width: i32,
     pub backend: &'a str,
-    /// Whether the plain arm reproduced its own logits at every position.
+    /// Whether the plain arm reproduced its own KV and logits at every
+    /// position.
     pub reproducible: bool,
 }
 
 /// Print the classification and the controls; returns the classification,
 /// or `None` when the plain arm did not reproduce itself, in which case no
-/// plain-versus-block verdict is meaningful.
+/// plain-versus-block verdict is meaningful. Fails when a shifted control is
+/// not `corrupted`.
 pub fn finish(run: &Run<'_>) -> Result<Option<Class>> {
     let compare = |a: &[Option<LayerKv>], b: &[Option<LayerKv>], scale| -> Result<Report> {
         classify::compare(&pairs(a, b), run.format, run.context, scale)
@@ -100,7 +103,7 @@ pub fn finish(run: &Run<'_>) -> Result<Option<Class>> {
     } else {
         println!(
             "# classification\twidth\t{}\tbackend\t{}\tkv_dtype\t{}\tclass\tunreliable\t\
-             reasons\tthe plain arm did not reproduce its own logits; see the \
+             reasons\tthe plain arm did not reproduce its own KV and logits; see the \
              plain-vs-plain-repeat control",
             run.width,
             run.backend,
@@ -124,9 +127,22 @@ pub fn finish(run: &Run<'_>) -> Result<Option<Class>> {
         ("plain-vs-block-shifted", 0),
         ("plain-vs-block-shifted-layers1+", 1),
     ] {
+        if first_layer >= run.block.len() {
+            continue;
+        }
         let late = shifted(run.block, run.format, run.context, first_layer);
         let control = compare(run.plain, &late, SCALE)?;
         classify::print_control(label, &control);
+        anyhow::ensure!(
+            control.class == Class::Corrupted,
+            "positive control failed: {label} is {}, so the comparator cannot tell \
+             misplaced rows from rounding on this run",
+            control.class.name()
+        );
     }
     Ok(verdict)
 }
+
+#[cfg(test)]
+#[path = "verdict_tests.rs"]
+mod tests;
