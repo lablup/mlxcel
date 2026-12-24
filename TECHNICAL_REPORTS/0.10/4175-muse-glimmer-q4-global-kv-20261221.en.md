@@ -1,4 +1,4 @@
-# PR #4175 - 4-bit KV storage for Muse Glimmer global layers
+# Technical Report: PR #4175 - 4-bit KV storage for Muse Glimmer global layers
 
 **Date**: 2026-12-21
 **Status**: Complete (closes #4134, part of epic #4136)

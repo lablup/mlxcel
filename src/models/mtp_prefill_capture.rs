@@ -63,6 +63,14 @@ impl<'a> PrefillCapture<'a> {
         self.sink.capture(end, state);
     }
 
+    /// Whether `end` is one of the capture positions.
+    ///
+    /// Used by: `Qwen4ExpModel::forward_prefill_split_with_streams_for_sequence`,
+    /// which cuts its prefill pieces itself.
+    pub fn captures_at(&self, end: usize) -> bool {
+        self.points.contains(&end)
+    }
+
     /// Group `ranges` into consecutive runs that each end at a capture point,
     /// the last run ending at the last range. Each run is paired with the
     /// point it ends at, or `None` for a trailing run that ends at none.
@@ -92,7 +100,12 @@ impl<'a> PrefillCapture<'a> {
 /// Without a capture, `forward` runs every range in one call, as before.
 ///
 /// `forward` returns the last range's logits and the hidden of every position
-/// it forwarded. The result is the last call's logits and every call's hidden
+/// it forwarded, or `None` when the client's cancel stopped it before one of
+/// its ranges (issue #4377). The prefill ends there with `None`: no later
+/// segment runs and `at_point` is not called for the partial one. The flag is
+/// `forward`'s to read, because without a capture it gets every range at once.
+///
+/// Otherwise the result is the last call's logits and every call's hidden
 /// joined along the sequence axis, so the caller sees the shapes one call
 /// would have returned.
 ///
@@ -100,16 +113,16 @@ impl<'a> PrefillCapture<'a> {
 pub(crate) fn run_prefill_segments(
     ranges: &[Range<usize>],
     capture: Option<&PrefillCapture<'_>>,
-    mut forward: impl FnMut(&[Range<usize>]) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>),
+    mut forward: impl FnMut(&[Range<usize>]) -> Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)>,
     mut at_point: impl FnMut(usize),
-) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+) -> Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)> {
     let Some(capture) = capture else {
         return forward(ranges);
     };
     let mut logits = None;
     let mut hidden = Vec::new();
     for (segment, point) in capture.segments(ranges) {
-        let (segment_logits, segment_hidden) = forward(segment);
+        let (segment_logits, segment_hidden) = forward(segment)?;
         if let Some(end) = point {
             // Materialize the segment before the copy, as classic prefill
             // evaluates the piece that ends on a snapshot boundary.
@@ -130,7 +143,7 @@ pub(crate) fn run_prefill_segments(
             mlxcel_core::concatenate_many(&refs, 1)
         }
     };
-    (logits, hidden)
+    Some((logits, hidden))
 }
 
 #[cfg(test)]
@@ -140,3 +153,7 @@ mod tests;
 #[cfg(test)]
 #[path = "mtp_prefill_capture_adapter_tests.rs"]
 mod adapter_tests;
+
+#[cfg(test)]
+#[path = "mtp_prefill_cancel_tests.rs"]
+mod cancel_tests;

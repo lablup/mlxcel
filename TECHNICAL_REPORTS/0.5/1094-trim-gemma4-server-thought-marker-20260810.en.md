@@ -61,4 +61,3 @@ No Critical or High findings remained after review. Delimiter matching remains b
 
 - Issue #890: server-side remainder of the Gemma 4 reasoning marker fix.
 - Issue #884: earlier CLI-side fix that established consuming `<|channel>thought` as one opener.
-

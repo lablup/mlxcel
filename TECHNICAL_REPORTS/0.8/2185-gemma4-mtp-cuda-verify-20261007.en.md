@@ -1,8 +1,9 @@
-# PR #2185: Gemma 4 MTP verify byte-identical to decode on CUDA
+# Technical Report: PR #2185 - Gemma 4 MTP verify byte-identical to decode on CUDA
 
 **Date**: 2026-10-07
 **Status**: Implemented and verified on CUDA (GB10); Metal verification pending in #2158
-**Risk**: Medium (CUDA verify path for both Gemma 4 pairs; the history-boundary prefill split and the `attend` gate refactor also reach Metal 31B serving)
+**Languages**: C++
+**Risk Level**: Medium (CUDA verify path for both Gemma 4 pairs; the history-boundary prefill split and the `attend` gate refactor also reach Metal 31B serving)
 
 ## Summary
 

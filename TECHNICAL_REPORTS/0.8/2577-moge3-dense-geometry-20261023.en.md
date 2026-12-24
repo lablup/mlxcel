@@ -1,4 +1,4 @@
-# PR #2577: Add MoGe3 dense geometry prediction
+# Technical Report: PR #2577 - Add MoGe3 dense geometry prediction
 
 **Date**: 2026-10-23
 **Status**: Completed

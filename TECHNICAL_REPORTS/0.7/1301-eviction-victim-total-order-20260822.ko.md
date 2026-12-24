@@ -1,5 +1,10 @@
 # 기술 보고서: PR #1301 - 선점 victim 선택에 전순서 부여
 
+**작성일**: 2026-08-22
+**상태**: 완료
+**언어**: Rust
+**위험도**: 낮음
+
 ## 요약
 
 `BatchScheduler::select_eviction_victim`은 어느 진행 중 시퀀스를 선점할지를 `LongestFirst`에서는 `generated_tokens.len()`에 대한 `max_by_key`로, `LowestPriority`에서는 우선순위 다음 길이에 대한 `min_by`로 골랐다. 둘 다 `ActiveBatch::iter_sequences` 즉 `HashMap::values` 위에서 돌았으므로 동점이 해시 순서로 떨어졌다.

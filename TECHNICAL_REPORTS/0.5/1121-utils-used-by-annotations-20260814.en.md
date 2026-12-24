@@ -78,9 +78,9 @@ The rule is the load-bearing part: callers are the decoders that materialize an 
 
 ### 3.2 Keep the "Not Used By" Half
 
-It would have been shorter to list only the users. The negative half is what makes the annotation robust against the exact failure it replaced: a contributor assuming that a shared helper still covers a family that moved off it several releases ago. Naming Llama3, Mixtral, Gemma, Gemma2, Cohere, Phi, GLM4, StarCoder2, Qwen3Moe and OLMoE as explicitly not-callers, with the reason (they pass `mask: None` for `seq_len > 1`), converts the old wrong roster into a documented correction.
+It would have been shorter to list only the users. The negative half guards the annotation against the exact failure it replaced: a contributor assuming that a shared helper still covers a family that moved off it several releases ago. Naming Llama3, Mixtral, Gemma, Gemma2, Cohere, Phi, GLM4, StarCoder2, Qwen3Moe and OLMoE as explicitly not-callers, with the reason (they pass `mask: None` for `seq_len > 1`), converts the old wrong roster into a documented correction.
 
-### 3.3 Record the Policy in the Guideline, Not Just in the Comment
+### 3.3 Record the Policy in the Guideline as Well as the Comment
 
 The issue asked for this directly. `docs/code-guidelines.md` gains a "When the caller list is too long to enumerate" section holding the four-part policy, with `create_causal_mask` as the worked example. The section also notes that public items take `///` rather than the `//` shown in the older format example, so the annotation survives into rustdoc. Recording it once in the guideline means the next 40-caller helper does not reopen the same choice.
 

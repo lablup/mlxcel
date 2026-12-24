@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-03
 **Author**: mlxcel maintainers
-**Reviewer**: implementation and security review cycle
 **Status**: Completed (weight-free template parity verified against both shipped checkpoints; the HTTP gate on real weights is run centrally)
 **Languages**: Rust, Markdown
 **Risk Level**: Medium (changes the rendered prompt, and therefore the prompt-cache prefix, for every checkpoint whose template guards on `tools is defined` or `tools is not none`)

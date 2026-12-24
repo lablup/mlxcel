@@ -53,6 +53,7 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 use mlxcel_core::generate::SamplingConfig;
+use mlxcel_core::sampling_row_step::AcceptedFeedback;
 
 use super::BatchScheduler;
 use crate::distributed::disaggregated::coordinator::{
@@ -66,6 +67,7 @@ use crate::distributed::mock_transport::{MockRouter, MockTransport, MockTranspor
 use crate::distributed::tcp_transport::{TcpTransport, TcpTransportConfig};
 use crate::distributed::transport::Transport;
 use crate::server::batch::BatchObservability;
+use crate::server::batch::scheduler::handoff_import::HandoffRequest;
 use crate::server::batch::sequence::{RequestPriority, SequenceInfo, SequenceState};
 use crate::server::batch::stop_matcher::StopMatcher;
 use crate::server::config::{DecodeStorageBackend, PreemptionPolicy};
@@ -96,6 +98,21 @@ const PROMPT_TOKENS: &[i32] = &[
     10950, 17847, 13, 6771, 594, 1438, 419, 1495, 3019, 553, 3019, 11, 323, 1473, 697, 975, 13,
     5209, 387, 2797, 624, 14374, 14582, 25, 3555, 374, 220, 17, 488, 220, 17, 30,
 ];
+
+/// The request of a ticketed handoff, which carries the sampler's feedback.
+fn bound_request(
+    feedback: Option<AcceptedFeedback>,
+    response_tx: mpsc::Sender<GenerateEvent>,
+) -> HandoffRequest {
+    HandoffRequest {
+        max_tokens: MAX_TOKENS,
+        sampling: SamplingConfig::greedy(),
+        reasoning_budget: -1,
+        thinking_enter_block_on_start: false,
+        response_tx,
+        feedback,
+    }
+}
 
 /// `<CARGO_MANIFEST_DIR>/models/<name>`, or `models/mlx/<name>` when the
 /// checkpoint lives in the `mlx/` subdirectory some hosts use (the same two
@@ -343,15 +360,7 @@ fn serving_handoff_parity_matches_single_node_qwen3() {
     ] {
         let (tx, _rx) = mpsc::channel();
         let err = sched
-            .ingest_bound_handoff(
-                bytes,
-                MAX_TOKENS,
-                SamplingConfig::greedy(),
-                -1,
-                false,
-                tx,
-                Some((n, None)),
-            )
+            .import_handoff(&bytes.to_vec().into(), Some(n), bound_request(None, tx))
             .expect_err("invalid transfer");
         if n != boundary {
             assert!(err.to_string().contains("prefill boundary"));
@@ -362,14 +371,10 @@ fn serving_handoff_parity_matches_single_node_qwen3() {
     for steps in [0, 2] {
         let (tx, _rx) = mpsc::channel();
         let id = sched
-            .ingest_bound_handoff(
-                &delivered,
-                MAX_TOKENS,
-                SamplingConfig::greedy(),
-                -1,
-                false,
-                tx,
-                Some((boundary, None)),
+            .import_handoff(
+                &delivered.to_vec().into(),
+                Some(boundary),
+                bound_request(None, tx),
             )
             .expect("restore a matching reservation");
         for _ in 0..steps {
@@ -386,7 +391,7 @@ fn serving_handoff_parity_matches_single_node_qwen3() {
     let (resp_tx, _resp_rx) = mpsc::channel();
     let decode_id = sched
         .ingest_handoff_as_active(
-            &delivered,
+            delivered.clone(),
             MAX_TOKENS,
             SamplingConfig::greedy(),
             -1,
@@ -465,7 +470,7 @@ fn serving_handoff_parity_chunked_prefill_matches_single_node_qwen3() {
     let (resp_tx, _resp_rx) = mpsc::channel();
     let decode_id = sched
         .ingest_handoff_as_active(
-            &delivered,
+            delivered.clone(),
             MAX_TOKENS,
             SamplingConfig::greedy(),
             -1,
@@ -922,7 +927,7 @@ fn serving_handoff_parity_stops_on_config_eos_minicpm() {
     let (decode_tx, decode_rx) = mpsc::channel();
     sched
         .ingest_handoff_as_active(
-            &wire,
+            wire.clone(),
             MINICPM_MAX_TOKENS,
             SamplingConfig::greedy(),
             -1,
@@ -1171,14 +1176,13 @@ fn serving_handoff_preserves_sampler_feedback_qwen3() {
         let feedback = serde_json::from_slice(&serde_json::to_vec(&feedback).unwrap()).unwrap();
         let (tx, _decode) = mpsc::channel();
         let restored = sched
-            .ingest_bound_handoff(
-                &wire,
-                MAX_TOKENS,
-                sampling,
-                -1,
-                false,
-                tx,
-                Some((PROMPT_TOKENS.len() as u32, feedback)),
+            .import_handoff(
+                &wire.into(),
+                Some(PROMPT_TOKENS.len() as u32),
+                HandoffRequest {
+                    sampling,
+                    ..bound_request(feedback, tx)
+                },
             )
             .unwrap();
         let row = sched.active_batch.get(restored).unwrap();

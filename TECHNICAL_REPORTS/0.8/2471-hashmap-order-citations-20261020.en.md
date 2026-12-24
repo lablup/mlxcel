@@ -1,8 +1,9 @@
-# PR #2471: Refresh the HashMap-order section's citations to the current tree
+# Technical Report: PR #2471 - Refresh the HashMap-order section's citations to the current tree
 
 **Date**: 2026-10-20
 **Status**: Implemented; PR open
-**Risk**: Low (documentation only; one section of `docs/code-guidelines.md`)
+**Languages**: Rust, Shell
+**Risk Level**: Low (documentation only; one section of `docs/code-guidelines.md`)
 
 ## Summary
 

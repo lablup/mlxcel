@@ -1,5 +1,10 @@
 # Technical Report: PR #1269 - Deterministic language priority from a YAML bias block
 
+**Date**: 2026-08-22
+**Status**: Completed
+**Languages**: Rust
+**Risk Level**: Low
+
 ## Executive Summary
 
 `LangBiasSet.ordered` is documented as "pairs in priority order (index 0 = highest priority)" and its consumer `to_token_bias` resolves shared tokens under "first-language-wins". The YAML config path built that order by iterating a `HashMap`, so `RandomState` decided the priority. Han script is shared by `ja`, `zh` and `ko`, which means a `--lang-bias-config` file naming two or more CJK languages assigned a different bias to every shared token on every run, silently.

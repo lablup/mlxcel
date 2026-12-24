@@ -6,6 +6,7 @@
 //! B=1 MTP target adapter for Inkling's KV + short-convolution decoder.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mlxcel_core::cache::{LayerState, SequenceId};
 use mlxcel_core::generate::{LanguageModel, SamplingConfig};
@@ -84,9 +85,16 @@ impl MtpTarget for InklingMtpTargetAdapter<'_> {
         sampler: &SamplingConfig,
         token_history: &[i32],
         logprobs_config: &LogprobsConfig,
-    ) -> (i32, MtpVerifyOutput, Option<TokenLogprobData>) {
+        cancel: &AtomicBool,
+    ) -> Option<(i32, MtpVerifyOutput, Option<TokenLogprobData>)> {
         let offset = self.prefill_start_offset.min(prompt_tokens.len());
         let suffix = &prompt_tokens[offset..];
+        // One forward, which a client that leaves cannot stop (issue #4377).
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        #[cfg(test)]
+        crate::models::prefill_test_support::record_prefill_forward(suffix.len());
         let input = mlxcel_core::from_slice_i32(suffix, &[1, suffix.len() as i32]);
         let (logits, hidden_pre) = self.with_state(|state| {
             self.model
@@ -113,7 +121,7 @@ impl MtpTarget for InklingMtpTargetAdapter<'_> {
         let kv_offset = self
             .with_state(|state| self.model.speculative_cache_offset_for_sequence(state))
             .max(0) as usize;
-        (
+        Some((
             first_bonus,
             MtpVerifyOutput {
                 next_hidden,
@@ -123,7 +131,7 @@ impl MtpTarget for InklingMtpTargetAdapter<'_> {
                 verify_hidden_full,
             },
             logprob,
-        )
+        ))
     }
 
     fn embed_token(&self, token_id: i32) -> UniquePtr<MlxArray> {
@@ -307,9 +315,15 @@ impl MtpTarget for InklingVLMtpTargetAdapter<'_> {
         sampler: &SamplingConfig,
         token_history: &[i32],
         logprobs_config: &LogprobsConfig,
-    ) -> (i32, MtpVerifyOutput, Option<TokenLogprobData>) {
-        self.inner
-            .prefill_and_seed(prompt_tokens, sampler, token_history, logprobs_config)
+        cancel: &AtomicBool,
+    ) -> Option<(i32, MtpVerifyOutput, Option<TokenLogprobData>)> {
+        self.inner.prefill_and_seed(
+            prompt_tokens,
+            sampler,
+            token_history,
+            logprobs_config,
+            cancel,
+        )
     }
 
     fn embed_token(&self, token_id: i32) -> UniquePtr<MlxArray> {

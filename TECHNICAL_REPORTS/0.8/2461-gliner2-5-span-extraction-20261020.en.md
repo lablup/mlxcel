@@ -1,7 +1,9 @@
-# PR #2461: GLiNER2.5 span extraction on a DeBERTa-v2 encoder
+# Technical Report: PR #2461 - GLiNER2.5 span extraction on a DeBERTa-v2 encoder
 
 **Date**: 2026-10-20
 **Status**: Implemented and verified on CUDA (GB10) with `gliner2.5-small-v1`; PR open
+**Languages**: Rust, Python
+**Risk Level**: Low
 
 ## Summary
 

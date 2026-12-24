@@ -1,7 +1,9 @@
-# PR #2459: LFM2-VL resampling, Qwen3-VL Conv3d layout guard, 양자화 pos_embed
+# 기술 보고서: PR #2459 - LFM2-VL resampling, Qwen3-VL Conv3d layout guard, 양자화 pos_embed
 
 **작성일**: 2026-10-19
 **상태**: LFM2-VL, LFM2.5-VL, Qwen3.8-27B-FP8, Qwen3-VL 체크포인트로 CUDA (GB10)에서 구현 및 검증 완료, PR 열림
+**언어**: Rust, Python
+**위험도**: 낮음
 
 ## 요약
 

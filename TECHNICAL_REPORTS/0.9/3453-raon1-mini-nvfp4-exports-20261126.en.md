@@ -1,9 +1,8 @@
-# PR #3453: Load the Raon-1 mini MLX and ModelOpt NVFP4 exports (issue #3437)
+# Technical Report: PR #3453 - Load the Raon-1 mini MLX and ModelOpt NVFP4 exports (issue #3437)
 
 **Date**: 2026-11-26
-
 **Status**: PR open (closes #3437). Validated on an M3 Ultra. 17 files, +1618 / -100.
-
+**Languages**: Rust, Python
 **Risk Level**: Medium (extends the shared ModelOpt NVFP4 detector; new load-time validation of untrusted quantized planes)
 
 ## Executive Summary

@@ -1,8 +1,9 @@
-# PR #2440: Clamp ragged batched DFlash accepts to one count
+# Technical Report: PR #2440 - Clamp ragged batched DFlash accepts to one count
 
 **Date**: 2026-10-17
 **Status**: Implemented and verified on CUDA (GB10) with real checkpoints; a per-row RoPE / divergent-mask port for Qwen 3.5 is not covered (see "Not addressed")
-**Risk**: Medium (changes the committed accept count of every batched DFlash round on Qwen 3.5 and removes the per-row zero-tail rollback)
+**Languages**: Rust
+**Risk Level**: Medium (changes the committed accept count of every batched DFlash round on Qwen 3.5 and removes the per-row zero-tail rollback)
 
 ## Summary
 

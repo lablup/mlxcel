@@ -187,18 +187,15 @@ pub(super) fn adopt_kv_layout(
     if config.mla.is_none() || config.weight_scheme == WeightScheme::KimiLinear {
         return Ok(());
     }
-    if !model_dir.join("model.safetensors").is_file()
-        && !model_dir.join("model.safetensors.index.json").is_file()
-    {
+    let Some(probe) = super::quant_plan::HeaderProbe::open(model_dir, config.weight_scheme)? else {
         return Ok(());
-    }
-    let files = super::recurrent_checkpoint::checkpoint_files(model_dir)?;
-    let header = super::quant_plan::checkpoint_header(files)?;
+    };
     let stem = crate::weight_names::scheme_names(config.weight_scheme).layer_stem;
     let mut adopted: Option<KvLayout> = None;
     for li in (0..config.n_layers).filter(|&li| config.attn_layer_index(li).is_some()) {
         let prefix = format!("{stem}{li}.self_attn");
-        let layout = kv_layout(&prefix, |name| header.contains_key(name)).ok_or_else(|| {
+        let layout = probe.apply(None, |has| kv_layout(&prefix, has))?;
+        let layout = layout.ok_or_else(|| {
             format!(
                 "{}: MLA layer {li} ships neither `{prefix}.kv_b_proj.weight` nor the \
                  `{prefix}.embed_q.weight` / `unembed_out.weight` pair",
@@ -206,7 +203,10 @@ pub(super) fn adopt_kv_layout(
             )
         })?;
         if layout == KvLayout::Split
-            && !header.contains_key(&format!("{prefix}.{}", mlxcel_model_spec::mla::UNEMBED_OUT))
+            && !probe.has(
+                &format!("{prefix}.{}", mlxcel_model_spec::mla::UNEMBED_OUT),
+                None,
+            )?
         {
             return Err(format!(
                 "{}: MLA layer {li} ships `{prefix}.embed_q.weight` without its \

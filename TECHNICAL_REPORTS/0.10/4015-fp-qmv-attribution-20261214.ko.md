@@ -1,7 +1,6 @@
-# PR #4015 - fp_qmv 귀속과 cuDNN decode arm 주석 정정
+# 기술 보고서: PR #4015 - fp_qmv 귀속과 cuDNN decode arm 주석 정정
 
 **작성일**: 2026-12-14
-**리뷰어**: -
 **상태**: 후속 조치 필요 (작성 시점에 draft; #3963을 닫음; 주석만 바뀐 `.cpp`의 CUDA 빌드는 orchestrator gate에서 확인)
 **언어**: Markdown, C++ (주석만)
 **위험도**: 낮음 (문서와 소스 주석 하나; 코드 변경 없음)

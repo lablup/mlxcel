@@ -1,7 +1,9 @@
-# PR #3613: Add DeepSeek-V4.1 vision (deepseek_v41 VLM)
+# Technical Report: PR #3613 - Add DeepSeek-V4.1 vision (deepseek_v41 VLM)
 
 **Date**: 2026-12-01
 **Status**: PR open (closes #2389). Unit and static verification passed; no real-checkpoint image validation (the pack is ~239 GB and is not in the local store).
+**Languages**: Rust, Python
+**Risk Level**: Low
 
 ## Executive Summary
 

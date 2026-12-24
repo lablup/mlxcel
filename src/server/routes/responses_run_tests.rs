@@ -92,7 +92,7 @@ impl ResponseEventSink for RecordingSink {
         self.cancel_acknowledged
     }
 
-    fn generation_finished(&self) {
+    fn generation_finished(&self, _ran_to_end: bool) {
         self.push(Call::GenerationFinished);
     }
 }

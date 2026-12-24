@@ -1,11 +1,8 @@
 # Technical Report: PR #2217 - Batch-native engine step API with BatchScheduler on top
 
 **Date**: 2026-10-08
-
 **Status**: Implemented and verified on GB10; pending merge.
-
 **Languages**: Rust, Markdown (ADR, docs)
-
 **Risk Level**: High. Every server forward, sampling draw and finish decision now runs through a new module, and the Gemma 3 and Llama 4 attention paths were rewritten. Real-checkpoint parity is unchanged on three families, and a real two-request batch matches each request alone, but the change touches the hot path of every served request.
 
 ## Executive Summary

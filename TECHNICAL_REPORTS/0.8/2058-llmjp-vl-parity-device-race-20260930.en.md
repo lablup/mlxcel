@@ -1,5 +1,10 @@
 # Technical Report: Issue #2058 - llmjp_vl conv-layout parity test raced the default device
 
+**Date**: 2026-09-30
+**Status**: Completed
+**Languages**: Rust
+**Risk Level**: Low
+
 ## Summary
 
 `vision::llmjp_vl::tests::either_patch_embedding_conv_layout_produces_the_same_features` failed in 2 of 15 full `cargo test --release -p mlxcel --lib` runs on an M1 Ultra, always with `max diff 0.000000018626451`. It passed alone. The test took no lock, so a sibling test that moved MLX's process-global default device to the CPU (`DefaultDeviceGuard::cpu()` under `lock_default_device()`) could overlap it and leave one tower on the CPU and the other on Metal. CPU and Metal differ in the last bits, which broke the exact `== 0.0` comparison.

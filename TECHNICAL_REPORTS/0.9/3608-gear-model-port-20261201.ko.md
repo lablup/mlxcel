@@ -1,4 +1,4 @@
-# PR #3608: Gear (gear) 모델 지원 추가
+# 기술 보고서: PR #3608 - Gear (gear) 모델 지원 추가
 
 **작성일**: 2026-12-01
 **상태**: PR open (draft), merge 전. `TECHNICAL_REPORTS/.keep-reports`가 있어 리포트를 PR에 커밋한다.
@@ -21,7 +21,7 @@ upstream 포트는 2026-08-27 mlx-lm에 merge됐고, 공개 모델이 아니라 
 
 - **문제 1**: detection이 이 model type을 모르므로 Gear 저장소는 계열 식별에 실패하고 어떤 로더에도 도달하지 못한다.
 - **문제 2**: 기존 캐시 추상화는 레이어별 KV 형태가 동일하다고 가정한다. Gear 스택은 dense `KVCache`, `RotatingKVCache`, recurrent conv tail 쌍을 한 모델 안에서 섞는다.
-- **문제 3**: conv mixer는 conv마다 `conv_L_cache - 1`개의 이전 row를 보관한다. 따라서 chunked prefill의 상태가 one-shot prefill과 같아야 하고, padded prefill은 깔끔하게 잘라낼 수 없다.
+- **문제 3**: conv mixer는 conv마다 `conv_L_cache - 1`개의 이전 row를 보관한다. 따라서 chunked prefill의 상태가 one-shot prefill과 같아야 하고, padded prefill의 padding 구간은 정확하게 잘라낼 수 없다.
 - **문제 4**: `config.json`과 safetensors shape은 다운로드한 저장소와 함께 온다. 여러 필드가 할당, 캐스트, MLX 커널의 크기를 정하고, 첫 forward에서 MLX 내부 throw가 발생하면 cxx 브리지를 넘어 잡을 수 없는 abort가 된다.
 
 ### 1.3 위험성 평가
@@ -135,7 +135,7 @@ attention logit softcap은 공용 `attention_from_ptr` / `causal_attention` help
 
 **컨텍스트:** 비교할 체크포인트가 없다.
 
-**선택 이유:** `supports_batching = false`, `supports_padded_prefill = false`를 선언하고 `supports_snapshot_reuse`는 override하지 않는다. padding token으로 계산된 conv tail은 깔끔하게 되돌릴 수 없고, per-sequence conv 상태를 공유 그래프로 batched decode하는 경로는 검증된 적이 없다. 근사 경로를 내보내는 것보다 기능을 거부하는 편이 안전하다.
+**선택 이유:** `supports_batching = false`, `supports_padded_prefill = false`를 선언하고 `supports_snapshot_reuse`는 override하지 않는다. padding token으로 계산된 conv tail은 원래 상태로 되돌릴 수 없고, per-sequence conv 상태를 공유 그래프로 batched decode하는 경로는 검증된 적이 없다. 근사 경로를 내보내는 것보다 기능을 거부하는 편이 안전하다.
 
 **트레이드오프:** Gear는 batched server 경로, padded prefill, prompt-cache snapshot reuse를 쓸 수 없다. conv mixer도 conv 레이어마다 depthwise conv 두 번을 수행하는 정확성 우선 형태를 유지하며 single-token fast path는 없다.
 
@@ -159,7 +159,7 @@ attention logit softcap은 공용 `attention_from_ptr` / `causal_attention` help
 
 1. `ed5d4a8` (**HIGH**): full-attention 레이어가 raw `args.rope_theta`로 plain RoPE를 만들었다. `rope_overrides::resolve_base`는 operator `--rope-freq-base` / `--rope-scaling` override를 적용하고 적용 횟수를 증가시키지만, 해석된 base는 scaling table에만 쓰이고 plain rotation에서는 버려졌다. 그래서 `verify_applied`는 override가 적용된 것으로 세지만 실제로는 체크포인트의 base가 모든 full 레이어를 계속 구동했다. 이제 base를 생성 시점에 한 번 해석해 레이어 builder로 넘기며, PLaMo 3와 Gemma 3와 같다. sliding 레이어는 llama.cpp가 그 rotation을 따로 보관하므로 `rope_local_base_freq`를 그대로 둔다.
 2. `ed5d4a8` (**MEDIUM**): maskless multi-token prefill이 `window = sliding_window`를 무조건 넘겼다. 이는 `prefill_sliding_window_mask` 계약과 어긋난다. `None`을 받은 레이어는 key가 window를 넘은 뒤에만 window를 넘겨야 하고, 짧은 prefill은 MLX의 fused causal 경로 대신 windowed mask로 밀려났다. 이제 `k_len`으로 window를 gate한다. 같은 커밋에서 `GearRope`가 duplicate된 frequency table을 복사하지 않고 move하도록 바꿨다(**LOW**).
-3. `869c248` (**보안과 견고성**): 3.5절의 config bound와 체크포인트 shape 검사를 추가하고, frequency-table 경로에서 회전 전 Q와 K 복사를 없앴다. 앞선 구현 리뷰의 유일한 잔여 항목이던 conv kernel 크기와 `conv_L_cache`의 미검증도 이 커밋에서 닫혔다. `check_conv_weight`가 이를 강제한다.
+3. `869c248` (**보안과 입력 검증**): 3.5절의 config bound와 체크포인트 shape 검사를 추가하고, frequency-table 경로에서 회전 전 Q와 K 복사를 없앴다. 앞선 구현 리뷰의 유일한 잔여 항목이던 conv kernel 크기와 `conv_L_cache`의 미검증도 이 커밋에서 닫혔다. `check_conv_weight`가 이를 강제한다.
 4. `ecb83dc`: `check_projection`이 optional projection bias를 1차원으로, 그리고 config에서 유도한 출력 폭과 일치하도록 요구한다. config의 `attention_bias`가 이 bias의 존재 여부를 정하므로, 다른 길이로 배포된 bias는 config와 tensor의 불일치다. `kv_dim` 길이의 `q_proj.bias`를 `from_weights`에 통과시키는 회귀 테스트가 있다.
 5. `05c31c0`: 이슈 브리프의 edge case 두 개에 테스트를 붙였다. `conv_L_cache == 1`은 padding도 상태 캐시도 만들면 안 되고, 특정 종류의 레이어가 없는 스택은 해당 mask를 건너뛰어야 한다(전부 full이면 sliding mask 생략, 전부 conv면 attention mask 둘 다 생략).
 

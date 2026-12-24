@@ -17,7 +17,7 @@ PR #2849는 `models/olmoe-1b-7b-0125-4bit`에서 `moe_switch_gate_up` Metal 커�
 
 ### 1.1 배경
 
-PR #2514는 routed gate/up 쌍을 위한 direct-dequant Metal 커널 `moe_switch_gate_up`을 공유 `SwitchGLU`에 추가했다. 이 커널은 `forward_activated`를 통해 Inkling 디코드에 연결되고, 다른 MoE 계열이 다중 토큰 배치 디코드에서 타는 `SwitchGLU::forward`에도 연결된다. B >= 2에서는 #268 fused single-token 커널이 절대 실행되지 않으므로 switch gate/up 커널이 유일한 custom 후보이고, `MLXCEL_FUSED_MOE=0`이 이를 깔끔하게 분리한다.
+PR #2514는 routed gate/up 쌍을 위한 direct-dequant Metal 커널 `moe_switch_gate_up`을 공유 `SwitchGLU`에 추가했다. 이 커널은 `forward_activated`를 통해 Inkling 디코드에 연결되고, 다른 MoE 계열이 다중 토큰 배치 디코드에서 타는 `SwitchGLU::forward`에도 연결된다. B >= 2에서는 #268 fused single-token 커널이 절대 실행되지 않으므로 switch gate/up 커널이 유일한 custom 후보이고, `MLXCEL_FUSED_MOE=0`이 이 커널만 따로 분리한다.
 
 이슈 #2515는 실제 체크포인트로 배치 디코드를 측정하고, 두 경로의 배치 형상 parity를 기록하고, 커널이 회귀하면 gate를 조정하라고 요구했다. 이슈는 이 PR이 머지될 때까지 열려 있다.
 
@@ -254,7 +254,7 @@ fn switch_gate_up_in_forward_is_single_token_only() {
 
 **개념:** A/B 프로토콜에는 부팅 순서, 열 상태, 백그라운드 부하에서 오는 편향이 쌓인다. 두 arm이 같은 코드를 실행하는 셀은 그 편향을 직접 측정한다.
 
-**이 PR에서의 적용:** B = 8에서 두 arm 모두 sorted path를 타므로 스트림당 +0.6% 차이가 프로토콜의 노이즈 바닥이다. B = 2부터 7까지의 모든 손실은 그보다 몇 배 크므로, 셀별 크기가 달라도 결과의 부호는 견고하다.
+**이 PR에서의 적용:** B = 8에서 두 arm 모두 sorted path를 타므로 스트림당 +0.6% 차이가 프로토콜의 노이즈 바닥이다. B = 2부터 7까지의 모든 손실은 그보다 몇 배 크므로, 셀별 크기가 달라도 결과의 부호는 안정적이다.
 
 ### 5.3 배치 폭에서의 teacher-forced parity
 

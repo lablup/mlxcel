@@ -1,7 +1,6 @@
-# PR #3955: 프로세스 종료와 경합하는 캐시 정리가 CUDA 실행을 중단시키지 않게 하기
+# 기술 보고서: PR #3955 - 프로세스 종료와 경합하는 캐시 정리가 CUDA 실행을 중단시키지 않게 하기
 
 **작성일**: 2026-12-14
-**리뷰어**: -
 **상태**: 완료 (작성 시점 기준 open; 연결된 이슈 없음; GB10 sm_121에서만 검증; Metal, ROCm 빌드와 전체 lib 스위트는 실행하지 않음)
 **언어**: C++ (CUDA allocator overlay), Rust (테스트)
 **위험도**: 낮음 (변경은 `CudaAllocator::clear_cache`와 allocator 생성 부분에만 닿음; 종료 전에는 이전과 같은 CUDA 호출을 하되 mutex 하나로 직렬화되고, 종료가 시작된 뒤에는 아무것도 하지 않으며 이는 드라이버가 메모리를 회수하므로 손실이 없음)
@@ -50,7 +49,7 @@ CUDA 빌드에서 `cargo test --features cuda -p mlxcel --lib prompt_cache -- --
 
 ### 2.4 호환성과 범위
 - CUDA overlay만 바뀐다. Metal은 그대로다. ROCm overlay에는 자체 `RocmAllocator::clear_cache`(`src/lib/mlxcelverse/overlays/rocm/mlx/backend/rocm/allocator.cpp`)가 있으며, 같은 경합이 있는지 살펴보지 않았고 변경하지도 않았다.
-- API나 환경 변수 변경은 없다. 테스트 쪽 원인(route 테스트가 watcher를 분리된 채 남기는 것)은 바꾸지 않았다. 테스트를 고치는 대신 allocator를 견고하게 만들었으므로, 다른 분리된 정리 호출자도 함께 덮인다.
+- API나 환경 변수 변경은 없다. 테스트 쪽 원인(route 테스트가 watcher를 분리된 채 남기는 것)은 바꾸지 않았다. 테스트를 고치는 대신 allocator 자체가 종료 시점에 안전하게 동작하도록 만들었으므로, 다른 분리된 정리 호출자도 함께 보호된다.
 
 ### 2.5 코드 품질 관점
 - overlay 헤더 주석에 수정 사항을 적었고, 새 블록마다 `[mlxcel]` 표시를 달아 overlay 관례를 따랐다.

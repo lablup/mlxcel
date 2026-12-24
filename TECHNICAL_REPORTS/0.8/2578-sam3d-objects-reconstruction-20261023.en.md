@@ -1,8 +1,7 @@
 # Technical Report: PR #2578 - Add SAM 3D Objects reconstruction
 
 **Date**: 2026-10-23
-**Last updated**: 2026-10-24
-**Status**: Completed — implementation and local acceptance; final documentation/fixture commit CI pending
+**Status**: Completed (implementation and local acceptance; final documentation/fixture commit CI pending)
 **Languages**: Rust, C++, Python, Markdown
 **Risk Level**: High
 

@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-10
 **Author**: mlxcel maintainers
-**Reviewer**: implementation plus review follow-up cycle
 **Status**: Completed (validated on Apple M5 Max / Metal against `models/glm-4.7-flash-4bit` paired with the 4-bit drafter `mlxcel split-mtp` produced from `models/glm-4.7-flash-bf16`; the `--workspace` gate was not run locally because the machine is shared, and the narrow scopes plus CI cover it)
 **Languages**: Rust, Markdown
 **Risk Level**: Medium (a fourth family joins the MTP round loop, `glm4_moe_lite` becomes the first pool-cached family to hold a model-owned cache slot, and a new subcommand writes checkpoint directories from user-supplied paths)
@@ -120,7 +119,7 @@ if let Some(&last) = new_tokens.last() { tokens.push(last); }
 
 A `draft_block` that finds a seed spends zero forwards on its first proposal, so a seeded round runs `block_size - 2` forwards and a seedless one runs `block_size - 1`. At the default `block_size = 2` that means a seeded round drafts without running the block at all.
 
-`accept_verified_tokens` validates before it mutates and clears runtime state on the error path, so a poisoned drafter re-anchors cleanly at the next `set_shared_kv` rather than continuing from a half-applied round.
+`accept_verified_tokens` validates before it mutates and clears runtime state on the error path, so a poisoned drafter re-anchors from scratch at the next `set_shared_kv` rather than continuing from a half-applied round.
 
 ### 3.3 Which hidden state feeds it
 
@@ -190,7 +189,7 @@ The Gemma 4, Qwen 3.5 and Inkling adapters run on model-owned sequence state, wh
 
 **`decompose_kv_b_proj` converts its geometry with `i32::try_from`** and range-checks the head-dim product, covered in section 2.4.
 
-**`split_mtp_dir` refuses an `--output` that aliases the source**, and `split_mtp` refuses an already-quantized nextn layer, both covered in section 2.3. Both carry unit tests, and the alias test asserts not only that the refusal fires but that the source `config.json` and `chat_template.jinja` are still intact afterwards.
+**`split_mtp_dir` refuses an `--output` that aliases the source**, and `split_mtp` refuses an already-quantized nextn layer, both covered in section 2.3. Both carry unit tests, and the alias test asserts both that the refusal fires and that the source `config.json` and `chat_template.jinja` are still intact afterwards.
 
 Smaller corrections, none of them behavior an operator would have noticed before hitting the edge: `num_nextn_predict_layers + 1` is a saturating add in both the surgery op and the drafter config, so a `u64::MAX`-shaped field cannot wrap to a block size of 0; a config missing both `block_size` and `num_nextn_predict_layers` is now told which field is missing instead of being blamed for a `block_size` nobody wrote; `prefill_from_target_hidden` clears runtime state before its empty-prompt early return, so a recycled drafter cannot inherit the previous session's seed token and hidden (the server rejects empty prompts twice upstream, so this removes the dependence on those guards rather than fixing a reachable path); and `peek_drafter_model_type` gained the `Used by:` note that `docs/code-guidelines.md` requires now that it has a caller outside core.
 

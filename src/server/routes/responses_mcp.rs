@@ -25,7 +25,6 @@
 //! output items.
 
 use std::collections::HashSet;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use axum::Json;
@@ -36,9 +35,10 @@ use crate::server::config::ReasoningBudgetOverride;
 use crate::server::mcp::McpRuntime;
 use crate::server::mcp::approvals::ApprovalAnswer;
 use crate::server::mcp::request::{McpRequestPlan, plan_request};
+use crate::server::model_provider::CancelOnDrop;
 use crate::server::responses_translator::TranslatedRequest;
 use crate::server::streaming::sse_response;
-use crate::server::streaming_responses::{CancellationToken, responses_sse_channel_resumable};
+use crate::server::streaming_responses::responses_sse_channel_resumable;
 use crate::server::types::ErrorResponse;
 use crate::server::types::responses_request::{
     CreateResponseRequest, ResponseInput, ResponseInputItem, ResponseTool,
@@ -261,7 +261,10 @@ pub(super) async fn create_mcp_response(args: McpResponseArgs, headers: &HeaderM
         return sse_response(stream, keepalive);
     }
 
-    let cancelled: CancellationToken = Arc::default();
+    // A caller that hangs up drops this future: stop the loop, so no further
+    // model turn or tool call runs for a response nobody reads.
+    let hangup = CancelOnDrop::default();
+    let cancelled = hangup.token();
     let (outcome_tx, outcome_rx) = tokio::sync::oneshot::channel();
     let sink: Arc<dyn ResponseEventSink> = Arc::new(CollectingSink {
         state,
@@ -269,32 +272,17 @@ pub(super) async fn create_mcp_response(args: McpResponseArgs, headers: &HeaderM
         translated,
         outcome: Mutex::new(Some(outcome_tx)),
     });
-    // A caller that hangs up drops this future: stop the loop, so no further
-    // model turn or tool call runs for a response nobody reads.
-    let mut hangup = CancelOnDrop(Some(cancelled.clone()));
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         drive_mcp_run(run, cancelled, sink, runtime_handle);
     });
-    let outcome = outcome_rx.await;
-    hangup.0 = None;
-    match outcome {
+    match outcome_rx.await {
         Ok(Ok(response)) => Json(*response).into_response(),
         Ok(Err(error)) => error.into_response(),
         Err(_) => ErrorResponse::internal_server_error(
             "the MCP tool loop ended without producing a response",
         )
         .into_response(),
-    }
-}
-
-struct CancelOnDrop(Option<CancellationToken>);
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        if let Some(cancelled) = self.0.take() {
-            cancelled.store(true, Ordering::Relaxed);
-        }
     }
 }
 
@@ -353,7 +341,7 @@ impl ResponseEventSink for CollectingSink {
         false
     }
 
-    fn generation_finished(&self) {}
+    fn generation_finished(&self, _ran_to_end: bool) {}
 }
 
 #[cfg(all(test, unix))]

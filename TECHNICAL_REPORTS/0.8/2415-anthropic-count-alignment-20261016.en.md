@@ -1,8 +1,9 @@
-# PR #2415: Align count routes and message_start with usage
+# Technical Report: PR #2415 - Align count routes and message_start with usage
 
 **Date**: 2026-10-16
 **Status**: Implemented and verified on CUDA (GB10) with gemma-3-4b-it-4bit; `message_start` on the `xla-iree` serve loop and the disaggregated coordinator still carries the placeholder count for media bodies (see "Not verified and follow-up")
-**Risk**: Medium (changes the Anthropic streaming event order for media bodies and the shared prompt render used by four routes)
+**Languages**: Rust
+**Risk Level**: Medium (changes the Anthropic streaming event order for media bodies and the shared prompt render used by four routes)
 
 ## Summary
 

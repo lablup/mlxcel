@@ -1,4 +1,4 @@
-# PR #4238 - Gemma 4 26B-A4B parallel dense and routed MoE block on OpenXLA
+# Technical Report: PR #4238 - Gemma 4 26B-A4B parallel dense and routed MoE block on OpenXLA
 
 **Date**: 2026-12-22
 **Status**: Complete, report recorded before merge (closes #4233, part of epic #4202)

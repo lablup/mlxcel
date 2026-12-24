@@ -1,11 +1,8 @@
-# PR #4267 - Run the iree-gated mlxcel-xla tests in CI
+# Technical Report: PR #4267 - Run the iree-gated mlxcel-xla tests in CI
 
 **Date**: 2026-12-23
-
 **Status**: Complete, report recorded before merge (closes #4247, part of epic #4242)
-
 **Languages**: GitHub Actions YAML, Rust (test code and test helper), JSON config fixtures, Markdown
-
 **Risk Level**: Low (CI, test code and docs; the only `lib.rs` change widens the `cfg` of a test-only module)
 
 ## Executive Summary

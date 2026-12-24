@@ -1,7 +1,9 @@
-# PR #3545: Build Qwen3-VL MRoPE tables once per forward
+# Technical Report: PR #3545 - Build Qwen3-VL MRoPE tables once per forward
 
 **Date**: 2026-11-29
 **Status**: PR open, draft (closes #1686, follow-up #3546). Verified on GB10 CUDA only; Metal was not run
+**Languages**: Rust, Python
+**Risk Level**: Low
 
 ## Executive Summary
 

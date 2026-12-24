@@ -1,7 +1,9 @@
-# PR #2960: A narrow tuning matcher for the GQA decode context contraction
+# Technical Report: PR #2960 - A narrow tuning matcher for the GQA decode context contraction
 
 **Date**: 2026-11-11
 **Status**: Completed (draft PR; closes #2956)
+**Languages**: Rust, MLIR
+**Risk Level**: Low
 
 ## Executive Summary
 

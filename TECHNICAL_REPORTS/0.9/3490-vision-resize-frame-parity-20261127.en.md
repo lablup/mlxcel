@@ -1,9 +1,8 @@
-# PR #3490: Close the remaining vision resize and frame-sampling parity gaps (issue #3478)
+# Technical Report: PR #3490 - Close the remaining vision resize and frame-sampling parity gaps (issue #3478)
 
 **Date**: 2026-11-27
-
 **Status**: Merged as `e705ac818`. 8 files, +312 / -65. Validated locally on an M3 Ultra; remote CI was cancelled by maintainer decision. No ERNIE or Hunyuan-VL checkpoint was run end to end.
-
+**Languages**: Rust, Python
 **Risk Level**: Low to Medium (patch grids and sampled frames change for thin images, extreme aspect ratios and exact `.5` frame positions; everything else is unchanged)
 
 ## Executive Summary

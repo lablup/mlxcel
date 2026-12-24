@@ -1,8 +1,8 @@
 # Technical Report: PR #2680 - Push Stage Assignments to --pp-peer Processes
 
-**Date**: 2026-10-27  
-**Status**: Completed (report written before merge; PR open as draft)  
-**Languages**: Rust  
+**Date**: 2026-10-27
+**Status**: Completed (report written before merge; PR open as draft)
+**Languages**: Rust
 **Risk Level**: Medium
 
 ## Executive Summary

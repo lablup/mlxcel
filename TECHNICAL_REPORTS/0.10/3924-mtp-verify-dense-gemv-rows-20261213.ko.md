@@ -1,7 +1,6 @@
-# PR #3924 - MTP 블록 verify에서 dense projection을 배치로 실행
+# 기술 보고서: PR #3924 - MTP 블록 verify에서 dense projection을 배치로 실행
 
 **작성일**: 2026-12-13
-**리뷰어**: -
 **상태**: 후속 조치 필요 (작성 시점에 열려 있음; #3912를 닫음; GB10 sm_121에서만 측정했고 `mlxcel-server --model-draft`는 다시 돌리지 않음)
 **언어**: Rust, C++ (MLX `fast::cuda_kernel`을 통한 CUDA custom kernel), Python과 shell (CI 검사 하나)
 **위험도**: 중간 (새 CUDA 커널이 Mellum과 Nemotron-H의 모든 블록 verify logit을 만든다; 시작 시 바이트 동일성 probe가 여전히 체크포인트마다 판정하고 `MLXCEL_GEMV_ROWS=0`으로 이전 plan을 복원할 수 있음)

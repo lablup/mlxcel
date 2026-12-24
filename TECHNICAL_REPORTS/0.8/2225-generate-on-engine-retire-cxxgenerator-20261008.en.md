@@ -1,11 +1,8 @@
 # Technical Report: PR #2225 - `mlxcel generate` on the engine, CxxGenerator retired
 
 **Date**: 2026-10-08
-
 **Status**: Implemented and verified on GB10; pending merge.
-
 **Languages**: Rust, Markdown (ADR, docs, CHANGELOG), shell
-
 **Risk Level**: High. Every CLI decode (`generate`, `--profile`, `--prompt-lookup`, the inference session, the decode benchmarks) moves to a new client, and the 3,000-line `CxxGenerator` with its four decode loops is deleted. Greedy output is unchanged on the checkpoints checked, pipelined and synchronous runs agree on six families, and all parity arms agree, but throughput is measured only at the end of the epic.
 
 ## Executive Summary

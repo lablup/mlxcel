@@ -1,7 +1,6 @@
 # Technical Report: PR #2904 - fix(server): pin Claude Code billing stamp in Anthropic system text
 
 **Date**: 2026-11-09
-**Reviewer**: -
 **Status**: Completed
 **Languages**: Rust
 **Risk Level**: Low

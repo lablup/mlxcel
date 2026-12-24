@@ -258,6 +258,10 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
      "mlxcel-xla/src/emitter/gemma3n_emit.rs", (
         "MLXCEL_XLA_IREE_TEST_TARGET",
     )),
+    ("test-only: checkpoint directory for the #[ignore] tensor-shape sweep in "
+     "mlxcel-xla/src/iree_checkpoint_tests.rs", (
+        "MLXCEL_XLA_SHAPE_SWEEP_DIR",
+    )),
     ("internal diagnostic: expected prompt ids of the reference-parity "
      "harness, read only by xla-diagnostics server builds", (
         "MLXCEL_XLA_REFERENCE_EXPECT_UNEXPANDED_IDS",
@@ -347,6 +351,10 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("test-only: base-checkpoint directory of the Qwen 3.5 bundled-MTP "
      "real-checkpoint gate in drafter/qwen3_5_mtp/tests.rs", (
         "MLXCEL_TEST_QWEN35_MTP_BASE",
+    )),
+    ("test-only: target directory of the Qwen 3.5 MTP-versus-classic prefill "
+     "byte comparison in models/qwen3_5_mtp_prefill_tests.rs", (
+        "MLXCEL_TEST_QWEN35_MTP_TARGET",
     )),
     ("test-only: checkpoint directory of the FLUX.2 real-checkpoint parity "
      "tests in imagegen/flux2/parity_tests.rs", (

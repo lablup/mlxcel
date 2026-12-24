@@ -1,7 +1,9 @@
-# PR #2537: Make the qmm determinism gate fail when it cannot run
+# Technical Report: PR #2537 - Make the qmm determinism gate fail when it cannot run
 
 **Date**: 2026-10-22
 **Status**: Completed (PR open; refs #1558, which stays open)
+**Languages**: Rust, Shell, YAML
+**Risk Level**: Low
 
 ## Executive Summary
 

@@ -1,4 +1,4 @@
-# PR #2788: Close the KV mode reporting gaps left by #2776
+# Technical Report: PR #2788 - Close the KV mode reporting gaps left by #2776
 
 **Date**: 2026-10-31 (generated before merge; the PR was an open draft at the time)
 **Status**: In review
@@ -107,6 +107,6 @@ The `fp16+turbo4` row is the aligned control: there the sliding layers do quanti
 
 - **A getter that round-trips a setter should not double as a status report.** `kv_cache_layer_modes` answered "what was injected", and two consumers read it as "what is stored". Adding a second method with a default equal to the first kept every existing caller correct and let only the reporting paths change.
 - **When a type's field does not describe its behavior, derive the behavior from the rule, not the field.** A rotating cache built with `mode == Int8` stores FP16; the report has to come from the same rule `update_and_fetch` applies.
-- **Trait defaults hide forwarding gaps.** A new trait method with a default compiles cleanly in every wrapper that forgets to forward it. Any wrapper that forwards a sibling method needs the new one too, and grepping for the sibling is how to find them.
+- **Trait defaults hide forwarding gaps.** A new trait method with a default compiles without error in every wrapper that forgets to forward it. Any wrapper that forwards a sibling method needs the new one too, and grepping for the sibling is how to find them.
 - **Narrow a fallback to the failing case.** Rewriting every unsupported sliding mode to FP16 would have looked tidier, but it would also have changed truncation and snapshot reuse for configurations that worked. Only the panicking combination needed a change.
 - **Scope "warn once" to the entity the warning is about.** A process-wide static is the wrong scope for a per-model condition in a multi-model process; a flag owned by the per-model worker and shared across its rebuilds matches the lifetime exactly. Emitting the warning at `run` rather than inside a builder step also removes the dependence on builder order.

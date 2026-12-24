@@ -29,6 +29,7 @@ use tower::ServiceExt;
 
 use super::{NO_IMAGE_MODEL_MESSAGE, image_error_response};
 use crate::imagegen::testing::StubModel;
+use crate::imagegen::{GeneratedImage, ImageRequest, ImageSamplingDefaults, ImageTask};
 use crate::server::image_model::{ImageError, ImageModelProvider};
 use crate::server::image_worker::ImageWorkerProvider;
 use crate::server::{AppState, ChatTemplateProcessor, ModelProvider, ServerConfig, create_app};
@@ -481,4 +482,65 @@ fn provider_errors_map_to_the_shared_http_statuses() {
     let internal = image_error_response(ImageError::Internal("boom".into()));
     assert_eq!(internal.status, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(internal.error.message.contains("boom"));
+}
+
+/// A provider whose `generate` panics in the route's blocking task, or fails
+/// with an ordinary error.
+struct FailingProvider {
+    inner: Arc<dyn ImageModelProvider>,
+    panics: bool,
+}
+
+impl ImageModelProvider for FailingProvider {
+    fn generate(&self, _: ImageRequest) -> Result<Vec<GeneratedImage>, ImageError> {
+        if self.panics {
+            panic!("{}", crate::server::panic_report::tests::MARKER);
+        }
+        Err(ImageError::Internal("bad shape [3]".to_string()))
+    }
+    fn model_id(&self) -> &str {
+        self.inner.model_id()
+    }
+    fn created_at(&self) -> i64 {
+        self.inner.created_at()
+    }
+    fn family(&self) -> &str {
+        self.inner.family()
+    }
+    fn supports(&self, task: ImageTask) -> bool {
+        self.inner.supports(task)
+    }
+    fn defaults(&self, task: ImageTask) -> ImageSamplingDefaults {
+        self.inner.defaults(task)
+    }
+    fn size_multiple(&self) -> u32 {
+        self.inner.size_multiple()
+    }
+    fn shutdown_and_wait(&self, timeout: Duration) -> anyhow::Result<()> {
+        self.inner.shutdown_and_wait(timeout)
+    }
+}
+
+#[tokio::test]
+async fn a_task_panic_message_stays_out_of_the_response() {
+    for (panics, message) in [
+        (
+            true,
+            "image generation task failed: the image request failed",
+        ),
+        (false, "image generation failed: bad shape [3]"),
+    ] {
+        let app = app_with(Some(Arc::new(FailingProvider {
+            inner: provider(3, false),
+            panics,
+        })));
+        let (status, body) = post(
+            app,
+            "/v1/images/generations",
+            json!({"prompt": "a cat", "size": "64x64"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["error"]["message"], message);
+    }
 }

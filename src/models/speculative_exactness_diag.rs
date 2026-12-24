@@ -78,7 +78,8 @@ pub fn capturing() -> bool {
 /// stages) and startup probe, the Inkling layer loop and startup probe, and
 /// the DeepSeek V3, V3.2 and V2, Xing4.0, Arcee, OLMoE and Llama 3 (K2
 /// Horizon) layer loops (survey diagnostic), and the Qwen3 dense attention
-/// and layer stages (issue #4121).
+/// and layer stages (issue #4121), and the ERNIE 4.5 dense stages (issue
+/// #4324).
 pub fn capture(layer: usize, kind: &str, op: &'static str, tensor: &MlxArray) {
     CAPTURE.with(|slot| {
         let mut slot = slot.borrow_mut();

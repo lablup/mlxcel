@@ -1,13 +1,8 @@
-# PR #3948: Port the ACE-Music spectral audio decoder
+# Technical Report: PR #3948 - Port the ACE-Music spectral audio decoder
 
 **Date**: 2026-12-14
-
-**Reviewer**: -
-
 **Status**: Completed (Closes #3941; the decoder is a library API with no CLI or server entry until #3942, and nobody has listened to its output)
-
 **Languages**: Rust, C++, Python (fixture generator and CI budget)
-
 **Risk Level**: Medium (the decoder is new and unreachable from the CLI and server, but code used by Kokoro, the Nemotron codec, LFM3-Audio and Qwen3-Omni moved onto shared modules; byte comparisons in unit tests cover the moves, a speech run on those checkpoints does not)
 
 ## Executive Summary

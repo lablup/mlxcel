@@ -1,7 +1,9 @@
-# Technical Report: PR #2686 — Linear-attention batched decode
+# Technical Report: PR #2686 - Linear-attention batched decode
 
 **Date**: 2026-10-27
 **Status**: Implementation, measurements and integrated validation complete
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Executive Summary
 

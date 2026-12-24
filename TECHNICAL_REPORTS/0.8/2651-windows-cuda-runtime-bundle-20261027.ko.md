@@ -1,6 +1,6 @@
-# PR #2651: Windows CUDA 빌드를 옮길 수 있는 런타임 번들에서 실행
+# 기술 보고서: PR #2651 - Windows CUDA 빌드를 옮길 수 있는 런타임 번들에서 실행
 
-**날짜**: 2026-10-27
+**작성일**: 2026-10-27
 **상태**: NVIDIA GPU 없는 Windows x64에서 빌드로 검증. NVIDIA 하드웨어 실행은 남아 있음
 **언어**: C++, Python, Makefile, Markdown
 **위험도**: 중간

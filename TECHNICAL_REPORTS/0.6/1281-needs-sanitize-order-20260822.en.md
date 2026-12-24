@@ -1,5 +1,10 @@
 # Technical Report: PR #1281 - An order-independent checkpoint layout verdict for RT-DETRv2
 
+**Date**: 2026-08-22
+**Status**: Completed
+**Languages**: Rust
+**Risk Level**: Low
+
 ## Executive Summary
 
 `needs_sanitize` decides whether a freshly loaded RT-DETRv2 weight map is raw HuggingFace layout and therefore needs the rename plus transpose pipeline. It walked `weights.keys()`, which is a `HashMap`, and returned from inside the loop as soon as either an MLX marker or an HF marker was seen. For a map carrying both marker families the verdict was decided by whichever key the randomized walk reached first, so the same file could be judged differently on different runs. The fix scans every key before deciding and applies an explicit precedence.

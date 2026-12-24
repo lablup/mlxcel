@@ -1,0 +1,25 @@
+prompt	prompt_tokens	binary	equal	first_diff_char	plain_sha256_16	lookup_sha256_16
+code	3000	before	yes		9ec97a904fc16477	9ec97a904fc16477
+code	4040	before	no	137	bfd720cf33a4ece8	4af28d34e97b504b
+code	4060	before	no	103	559909ae6fd5024c	b2cdf3e02e50fe57
+code	4075	before	no	53	b063159d19c415dc	e104587d23366bd7
+code	4085	before	no	26	5cc1d49295e48f24	8080a2e46fb5b665
+code	4092	before	no	18	f2135801819377b9	87e8280fffec895c
+copy	3000	before	yes		9b71b5f49c35219b	9b71b5f49c35219b
+copy	4040	before	yes		30e25eda9d79f069	30e25eda9d79f069
+copy	4060	before	no	68	8c0172c3190e8110	30d9a421fd4d3096
+copy	4075	before	no	51	ac1f87882a16228c	dfe0652e86417dee
+copy	4085	before	yes		f8bc49e967ef136c	f8bc49e967ef136c
+copy	4092	before	no	15	e976cd54b2c398b4	02dd1584cac1f59a
+code	3000	after	yes		9ec97a904fc16477	9ec97a904fc16477
+code	4040	after	yes		bfd720cf33a4ece8	bfd720cf33a4ece8
+code	4060	after	yes		559909ae6fd5024c	559909ae6fd5024c
+code	4075	after	yes		b063159d19c415dc	b063159d19c415dc
+code	4085	after	yes		5cc1d49295e48f24	5cc1d49295e48f24
+code	4092	after	yes		f2135801819377b9	f2135801819377b9
+copy	3000	after	yes		9b71b5f49c35219b	9b71b5f49c35219b
+copy	4040	after	yes		30e25eda9d79f069	30e25eda9d79f069
+copy	4060	after	yes		8c0172c3190e8110	8c0172c3190e8110
+copy	4075	after	yes		ac1f87882a16228c	ac1f87882a16228c
+copy	4085	after	yes		f8bc49e967ef136c	f8bc49e967ef136c
+copy	4092	after	yes		e976cd54b2c398b4	e976cd54b2c398b4

@@ -1,8 +1,9 @@
-# PR #2139: Completion snapshots are keyed by the tokens their state holds
+# Technical Report: PR #2139 - Completion snapshots are keyed by the tokens their state holds
 
 **Date**: 2026-10-06
 **Status**: Verified on CUDA (GB10) across Gemma 4, Gemma 3, a GatedDeltaNet hybrid and a dense KV family. Speculative burst donations not measured.
-**Risk**: Medium (changes donated entry lengths for every family; disables the decode lookahead for model-owned families)
+**Languages**: Rust
+**Risk Level**: Medium (changes donated entry lengths for every family; disables the decode lookahead for model-owned families)
 
 ## Summary
 

@@ -1,6 +1,6 @@
-# PR #4290 - OpenXLA의 absorbed MLA decode
+# 기술 보고서: PR #4290 - OpenXLA의 absorbed MLA decode
 
-**날짜**: 2026-12-23
+**작성일**: 2026-12-23
 **상태**: 완료, 머지 전 기록 (#4251 종료, epic #4242의 일부)
 **언어**: Rust (OpenXLA emitter, IREE loader)
 **위험도**: 중간 (모든 MLA 계열의 기본 decode 그래프가 바뀜. 이전 그래프는 스위치 하나로 쓸 수 있고 golden은 바이트 단위로 같음)

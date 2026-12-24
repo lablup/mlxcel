@@ -1,7 +1,9 @@
-# PR #2457: Gemma 3n, PhiMoE, Gemma 4 audio, Phi-3-small의 upstream 수치 수정 이식
+# 기술 보고서: PR #2457 - Gemma 3n, PhiMoE, Gemma 4 audio, Phi-3-small의 upstream 수치 수정 이식
 
 **작성일**: 2026-10-19
 **상태**: 네 계열 모두 실제 체크포인트로 CUDA (GB10)에서 구현 및 검증 완료, PR 열림
+**언어**: Rust, C++
+**위험도**: 낮음
 
 ## 요약
 

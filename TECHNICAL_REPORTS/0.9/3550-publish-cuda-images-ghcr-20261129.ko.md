@@ -1,7 +1,8 @@
-# PR #3550: 멀티 아키텍처 CUDA 이미지를 GHCR에 publish
+# 기술 보고서: PR #3550 - 멀티 아키텍처 CUDA 이미지를 GHCR에 publish
 
-**날짜**: 2026-11-29
+**작성일**: 2026-11-29
 **상태**: 머지됨 (closes #3485), squash 커밋 `29b2d651`. 에픽 #3488의 일부. 빌드 플래그는 loopback registry로 시험했으며, 실제 GHCR push는 아직 실행되지 않음
+**언어**: C++, Python, Shell, YAML
 **위험도**: 중간 (registry 쓰기 권한을 가진 릴리스 워크플로 변경, 제품 코드 변경 없음)
 
 ## 요약

@@ -1,11 +1,8 @@
 # Technical Report: PR #2071 - mxfp8 End to End on ROCm, Including FP8 Block Checkpoints
 
 **Date**: 2026-09-30
-
 **Status**: Implemented and validated on the gfx1151 host; pending merge.
-
 **Languages**: Rust (tests, example), C++ (ROCm overlay), Markdown
-
 **Risk Level**: Low (one four-line guard in the ROCm overlay's SDPA fallback decision that only affects CPU streams, one example binary change, new tests, doc comments, benchmark traces and docs; no library code path changes on Metal or CUDA, which were not run)
 
 ## Executive Summary

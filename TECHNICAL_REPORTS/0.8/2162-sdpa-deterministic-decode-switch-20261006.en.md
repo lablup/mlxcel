@@ -1,11 +1,8 @@
 # Technical Report: PR #2162 - Add MLXCEL_SDPA_DETERMINISTIC for reproducible decode
 
 **Date**: 2026-10-06
-
 **Status**: Implemented and verified on GB10; pending merge.
-
 **Languages**: C++ (MLX CUDA source overlay), Rust (integration tests), Markdown (docs)
-
 **Risk Level**: Low. With the switch unset, the dispatch is identical to `main`. With it set, decode takes an existing MLX kernel, and the one new failure path (no stream-K-off plan builds) falls back to the default selection instead of aborting.
 
 ## Executive Summary

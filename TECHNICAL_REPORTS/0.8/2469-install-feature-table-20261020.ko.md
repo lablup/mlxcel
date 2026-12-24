@@ -1,8 +1,9 @@
-# PR #2469: 설치 문서의 feature 표에 선언된 Cargo feature를 모두 싣기
+# 기술 보고서: PR #2469 - 설치 문서의 feature 표에 선언된 Cargo feature를 모두 싣기
 
 **작성일**: 2026-10-20
 **상태**: 구현 완료, PR 열림
-**위험도**: Low (문서와 manifest 주석 하나만 수정, 코드나 feature 의미 변경 없음)
+**언어**: Python
+**위험도**: 낮음 (문서와 manifest 주석 하나만 수정, 코드나 feature 의미 변경 없음)
 
 ## 요약
 

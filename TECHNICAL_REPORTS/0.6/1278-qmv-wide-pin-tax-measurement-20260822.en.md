@@ -1,5 +1,10 @@
 # Technical Report: PR #1278 - Pricing the qmv_wide narrow pin's collateral
 
+**Date**: 2026-08-22
+**Status**: Completed
+**Languages**: Rust, Python, Shell
+**Risk Level**: Low
+
 ## Executive Summary
 
 Issue #1261 asked what the rest of a server process pays when the MTP exactness gate disables `qmv_wide` for the whole process to buy back temperature-0 byte-identity. The issue was deliberately measurement-gated ("nothing below is worth building until the collateral cost is a number") and carried an explicit exit condition: if the tax is small on production shapes, document it and stop.

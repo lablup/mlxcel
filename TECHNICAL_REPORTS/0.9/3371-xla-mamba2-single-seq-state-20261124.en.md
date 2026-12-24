@@ -1,7 +1,9 @@
-# PR #3371: OpenXLA single-sequence recurrent state in the shim; Mamba2 generates on xla
+# Technical Report: PR #3371 - OpenXLA single-sequence recurrent state in the shim; Mamba2 generates on xla
 
 **Date**: 2026-11-24
 **Status**: PR open (closes #3339, epic #564 Phase 1 unit U3). Validated on ROCm gfx1151 with IREE `hip` and `local-task`. Single-sequence only: continuous batching and `mlxcel-server` for recurrent models are #3340.
+**Languages**: Rust, Python, Shell
+**Risk Level**: Low
 
 ## Executive Summary
 
@@ -76,7 +78,7 @@ A recurrent bundle is the token prefill plus the decode module. `compile_vmfbs` 
 
 **Drop state on every refusal, in two layers.** The shim drops state on its own failures. The security review found that requests refused in Rust (oversized or empty prompt) never reach the shim, so the previous request's `sscache` and the decode globals stayed live and a later `decode` or `decode_step` would continue the earlier sequence. Adding the drop at the top of every Rust entry, before any validation, closes that without depending on which check fails first. The alternative of checking state validity inside decode would not work, because a stale state is valid by shape.
 
-**`xla_require_kv` refuses any state, not only `has_kv == 0`.** The first revision refused the ragged, slot and embeddings entries only for attention-free contexts. A future hybrid would then pass the guard and adopt a fresh KV next to the previous request's state. Refusing whenever `n_state > 0` keeps the guard correct for #3340 and #3344 without anyone having to remember to tighten it. Not reachable today, since `IreeRaggedLlama::load` refuses recurrent configs and recurrent bundles have no embeddings module.
+**`xla_require_kv` refuses any state (`n_state > 0`), including hybrids.** The first revision refused the ragged, slot and embeddings entries only for attention-free contexts. A future hybrid would then pass the guard and adopt a fresh KV next to the previous request's state. Refusing whenever `n_state > 0` keeps the guard correct for #3340 and #3344 without anyone having to remember to tighten it. Not reachable today, since `IreeRaggedLlama::load` refuses recurrent configs and recurrent bundles have no embeddings module.
 
 **Keep the per-device default precision.** The carry-over comment asked for the token-exact gate to run at the hip default (f16) and to pin f32 for recurrent configs only if it failed. It passed 40/40, as did f32 on hip and local-task, so `effective_precision` is unchanged. This rests on one checkpoint and one 40-token prompt plus a one-token prompt; the 0.42 logit drift measured in #3370 is still present.
 
@@ -109,7 +111,7 @@ A recurrent bundle is the token prefill plus the decode module. `compile_vmfbs` 
 | A quoted bare `Infinity`/`NaN` reached the attention readers, which took the default silently | LOW | Fixed: refused for non-Mamba2 types; `attention_config_refuses_a_quoted_non_finite_number` |
 | A `decode_step.main` failing mid-step may leave the globals partly advanced while `sscache` stays present, so a retried decode in the same request continues from them | LOW | Open. The next request re-imports, so isolation across requests holds; dense KV has the same behavior |
 
-Checked without change: `xla_set_state_contract` validates rank before reading `state_dims`, reads only `sum(ranks)` entries and bounds the byte product, so `xla_state_elements` cannot overflow; all prefill failure paths go through one cleanup that drops state; state results are shape-validated so a short or mismatched result list fails cleanly; the test hooks compile only under `MLXCEL_XLA_TEST_SUPPORT`; `quote_non_finite_json` leaves string contents untouched and runs only after a strict parse fails. Each fix's test fails with the fix reverted.
+Checked without change: `xla_set_state_contract` validates rank before reading `state_dims`, reads only `sum(ranks)` entries and bounds the byte product, so `xla_state_elements` cannot overflow; all prefill failure paths go through one cleanup that drops state; state results are shape-validated so a short or mismatched result list returns an error; the test hooks compile only under `MLXCEL_XLA_TEST_SUPPORT`; `quote_non_finite_json` leaves string contents untouched and runs only after a strict parse fails. Each fix's test fails with the fix reverted.
 
 **Carry-over from #3370**, as resolved here:
 
@@ -174,7 +176,7 @@ No throughput or latency numbers were measured for Mamba2 on xla in this PR.
 ## 7. Learning Points
 
 - When a runtime gains a second kind of per-sequence state, give it the same lifecycle as the first. Modelling `sscache` and `state_import_pending` on `kv_import_pending` made the import rules, failure handling and bucket behavior a known quantity instead of a new design.
-- Cross-request isolation has to hold on refusal paths, not only on failure paths. A request refused before it reaches the native layer never runs the native cleanup; dropping state unconditionally at the top of every entry is simpler and harder to bypass than reasoning about which check fails first.
+- Cross-request isolation has to hold on both refusal paths and failure paths. A request refused before it reaches the native layer never runs the native cleanup; dropping state unconditionally at the top of every entry is simpler and harder to bypass than reasoning about which check fails first.
 - A stale state is valid by shape, so validation at use time cannot catch reuse. The only defense is to make the state absent until a request establishes it, and to have decode refuse when it is absent.
 - Guards should be written for the invariant, not for today's configs. `xla_require_kv` checking `has_kv == 0` was correct for Mamba2 but wrong for the hybrids the epic is heading toward; `n_state > 0` states what the entry points actually lack.
 - Making a parser more tolerant widens what every caller accepts. Tracking whether tolerance was used, and refusing in readers that cannot interpret the result, kept the fix for Mamba2 from silently changing values in other families.

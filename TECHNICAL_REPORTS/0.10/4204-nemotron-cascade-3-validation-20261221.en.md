@@ -1,4 +1,4 @@
-# PR #4204 - Nemotron-Labs-Cascade-3-30B-A3B on nemotron_h, and load-time expert stacking
+# Technical Report: PR #4204 - Nemotron-Labs-Cascade-3-30B-A3B on nemotron_h, and load-time expert stacking
 
 **Date**: 2026-12-21
 **Status**: Complete (closes #4161)

@@ -1,11 +1,8 @@
 # 기술 보고서: PR #2116 - content만 되돌려 보내는 history에 생성된 reasoning 재주입
 
 **작성일**: 2026-10-05
-
 **상태**: GB10에서 구현 및 검증 완료, 머지 대기.
-
 **언어**: Rust (chat route, 새 bounded store, 테스트), Markdown
-
 **위험도**: 낮음에서 중간 (content만 있는 assistant 턴이 서버가 그 턴에 생성한 reasoning과 함께 렌더링될 수 있음. 클라이언트가 `reasoning_content`를 되돌려 보낸 경우와 정확히 같으며, prompt cache가 켜져 있을 때만 동작)
 
 ## 요약

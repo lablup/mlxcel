@@ -1,16 +1,15 @@
 # 기술 보고서: PR #1157 - test: skip pinned muse_glimmer checkpoint tests and fix MLXCEL_BACKEND race
 
 **작성일**: 2026-08-15
-**작성자**: AI Code Reviewer
 **상태**: 완료
 **언어**: Rust
-**위험도**: Low
+**위험도**: 낮음
 
 ---
 
 ## 요약
 
-#1116에서 도입된 muse_glimmer 테스트 3건이 pinned 체크포인트(`models/mlx/muse-glimmer-30b`)가 없는 머신에서 전체 `cargo test --release --features metal,accelerate --lib` 실행을 깨뜨렸다. 2건은 인덱스 파일 부재로 panic했고, 1건은 형제 테스트가 `MLXCEL_BACKEND`를 프로세스 전역으로 변경해 간헐적으로 실패했다. 이 PR은 체크포인트 의존 테스트 2건을 우아하게 skip하도록 바꾸고, 경합하는 테스트를 crate 전역 `test_support::env_lock`으로 직렬화해 체크포인트 없는 머신에서 스위트를 green(5621 passed / 0 failed)으로 복원한다. 테스트 전용 변경이며 프로덕션 코드는 건드리지 않는다.
+#1116에서 도입된 muse_glimmer 테스트 3건이 pinned 체크포인트(`models/mlx/muse-glimmer-30b`)가 없는 머신에서 전체 `cargo test --release --features metal,accelerate --lib` 실행을 깨뜨렸다. 2건은 인덱스 파일 부재로 panic했고, 1건은 형제 테스트가 `MLXCEL_BACKEND`를 프로세스 전역으로 변경해 간헐적으로 실패했다. 이 PR은 체크포인트 의존 테스트 2건을 안전하게 스킵하도록 바꾸고, 경합하는 테스트를 crate 전역 `test_support::env_lock`으로 직렬화해 체크포인트 없는 머신에서 스위트를 통과 상태(5621 passed / 0 failed)로 복원한다. 테스트 전용 변경이며 프로덕션 코드는 건드리지 않는다.
 
 ---
 
@@ -22,16 +21,16 @@
 
 ### 1.2 기존 문제점
 
-- **문제 1**: `loading::vlm::muse_glimmer::tests::pinned_weight_index_classifies_each_source_weight_once`가 `models/mlx/muse-glimmer-30b/model.safetensors.index.json` 부재 시 "Failed to read ... No such file or directory"로 panic.
-- **문제 2**: `vision::encoders::muse_glimmer_fusion::tests::pinned_post_tower_weight_roots_and_shapes_match_published_contract`가 같은 인덱스 부재에 assert로 실패.
+- **문제 1**: `loading::vlm::muse_glimmer::tests::pinned_weight_index_classifies_each_source_weight_once`가 `models/mlx/muse-glimmer-30b/model.safetensors.index.json` 부재 시 "Failed to read ... No such file or directory"로 panic한다.
+- **문제 2**: `vision::encoders::muse_glimmer_fusion::tests::pinned_post_tower_weight_roots_and_shapes_match_published_contract`가 같은 인덱스 부재에 assert로 실패한다.
 - **문제 3**: `server::startup::muse_glimmer_startup_guard_tests::muse_glimmer_startup_allows_baseline_and_keeps_video_disabled`가 단독 실행은 통과하나 기본 병렬 실행에서 실패. 형제 테스트 `muse_glimmer_startup_rejects_xla_backend_selection`이 `MLXCEL_BACKEND=xla`를 프로세스 전역으로 설정(set_var/restore)하는데, 기준선 테스트의 validator가 그 env를 읽어 과도기 값을 관측할 수 있었다.
 
 ### 1.3 위험성
 
 | 위험 | 영향도 | 발생 가능성 |
 |-----|-------|-----------|
-| 기여자 머신에서 붉은 스위트가 실제 회귀를 가림 | Medium | High (30B 체크포인트 없는 모든 머신) |
-| 순서 의존 플레이크가 스위트 신뢰를 잠식 | Medium | Medium (스케줄러 의존) |
+| 기여자 머신에서 실패하는 스위트가 실제 회귀를 가린다 | Medium | High (30B 체크포인트 없는 모든 머신) |
+| 순서 의존 플레이크가 스위트 신뢰를 떨어뜨린다 | Medium | Medium (스케줄러 의존) |
 
 ---
 
@@ -53,21 +52,21 @@
 
 ### 2.3 호환성/의존성 관점
 
-- **Breaking Changes**: 없음
-- **새로운 의존성**: 없음 (기존 crate 내부 `test_support::env_lock` 재사용)
-- **호환성**: pinned 체크포인트가 있는 머신에서는 동작 불변, 두 contract 테스트 모두 전체 어서션을 그대로 수행
+- **Breaking Changes**: 없다.
+- **새로운 의존성**: 없다(기존 crate 내부 `test_support::env_lock`을 재사용한다).
+- **호환성**: pinned 체크포인트가 있는 머신에서는 동작이 변하지 않으며, 두 contract 테스트 모두 전체 어서션을 그대로 수행한다.
 
 ### 2.4 코드 품질 관점
 
-- **테스트 커버리지**: 개수 불변. 체크포인트 없는 머신에서 스위트를 끝까지 돌릴 수 있게 되어 실효 커버리지는 개선
-- **코드 복잡도**: early-return 가드 2개와 잠금 획득 1줄로 리뷰가 쉬움
-- **기술 부채**: 감소 (순서 의존 제거, `tests/prompt_cache_e2e.rs`의 기존 skip 관례와 정렬)
+- **테스트 커버리지**: 개수는 변하지 않았다. 체크포인트 없는 머신에서 스위트를 끝까지 돌릴 수 있게 되어 실효 커버리지가 개선됐다.
+- **코드 복잡도**: early-return 가드 2개와 잠금 획득 1줄만 추가되어 단순하다.
+- **기술 부채**: 감소했다(순서 의존을 제거하고 `tests/prompt_cache_e2e.rs`의 기존 skip 관례와 맞췄다).
 
 ---
 
 ## 3. 기술적 선택과 그 이유
 
-### 3.1 `#[ignore]` 대신 우아한 skip(`eprintln` + early return)
+### 3.1 `#[ignore]` 대신 안전한 스킵(`eprintln` + early return)
 
 **컨텍스트:** 체크포인트 의존 contract 테스트 2건은 체크포인트를 보유한 머신에서는 자동으로 계속 실행되어야 하고, 그 외에서는 실패하면 안 된다.
 
@@ -75,8 +74,8 @@
 
 | 옵션 | 장점 | 단점 |
 |-----|-----|-----|
-| `#[ignore = "..."]` | 테스트 출력에 ignored로 표시됨 | 체크포인트가 있어도 자동 실행되지 않고 `--ignored` 필요 |
-| **선택: 가드 + eprintln + return** | 체크포인트가 있으면 전부 실행, 없으면 사유를 출력하고 skip. `tests/prompt_cache_e2e.rs` 관례와 일치 | skip된 실행도 `ok`로 보고되어 커버리지 잠식이 조용함 (후속 아이디어로 opt-in `MLXCEL_REQUIRE_PINNED_CHECKPOINTS=1` 기록) |
+| `#[ignore = "..."]` | 테스트 출력에 ignored로 표시된다 | 체크포인트가 있어도 자동 실행되지 않고 `--ignored`가 필요하다 |
+| **선택: 가드 + eprintln + return** | 체크포인트가 있으면 전부 실행하고 없으면 사유를 출력하고 건너뛴다. `tests/prompt_cache_e2e.rs` 관례와 일치한다 | 건너뛴 실행도 `ok`로 보고되어 커버리지 누락이 드러나지 않는다 (후속 아이디어로 opt-in `MLXCEL_REQUIRE_PINNED_CHECKPOINTS=1`을 기록했다) |
 
 **선택 이유:** 이슈 #1155가 저장소의 기존 skip 관례를 명시적으로 선호했고, 체크포인트 보유 머신은 워크플로 변경 없이 contract 커버리지를 유지한다.
 
@@ -111,7 +110,7 @@ if !index_path.exists() {
 }
 ```
 
-**변경 이유:** 하드 환경 의존을 우아한 skip으로 전환하되, 체크포인트가 있으면 shape contract 어서션을 그대로 유지한다. `src/loading/vlm_muse_glimmer_tests.rs`도 인덱스 읽기 전에 같은 형태의 가드를 받는다.
+**변경 이유:** 하드 환경 의존을 안전한 스킵으로 전환하되, 체크포인트가 있으면 shape contract 어서션을 그대로 유지한다. `src/loading/vlm_muse_glimmer_tests.rs`도 인덱스 읽기 전에 같은 형태의 가드를 받는다.
 
 **파일: `src/server/muse_glimmer_startup_guard_tests.rs`**
 ```rust
@@ -149,12 +148,12 @@ let _env_guard = crate::test_support::env_lock::env_lock();
 ## 8. 후속 조치
 
 ### 완료 필요
-- [ ] 없음. 기본 피처셋 기준으로 이슈의 수용 기준을 모두 충족
+- [ ] 없다. 기본 피처셋 기준으로 이슈의 수용 기준을 모두 충족했다.
 
 ### 향후 개선 사항
-- opt-in `xla-backend`/`experimental-backend` 피처 하에서 `backend::tests::mlx_session_threads_the_token_bias_through`의 미잠금 `select_backend()` env 읽기 가드 (선재, CI 도달 불가)
-- fusion 테스트 skip 가드를 부분 다운로드된 체크포인트까지 커버하도록 확장 (현재는 인덱스만 검사 후 `config.json`·shard를 `unwrap()`)
-- 체크포인트 보유 머신에서 조용한 skip을 실패로 승격시키는 opt-in `MLXCEL_REQUIRE_PINNED_CHECKPOINTS=1` 검토
+- opt-in `xla-backend`/`experimental-backend` 피처 하에서 `backend::tests::mlx_session_threads_the_token_bias_through`의 미잠금 `select_backend()` env 읽기를 가드한다(선재 결함, CI에서는 도달 불가).
+- fusion 테스트 skip 가드를 부분 다운로드된 체크포인트까지 커버하도록 확장한다(현재는 인덱스만 검사한 뒤 `config.json`·shard를 `unwrap()`한다).
+- 체크포인트 보유 머신에서 조용한 skip을 실패로 승격시키는 opt-in `MLXCEL_REQUIRE_PINNED_CHECKPOINTS=1`을 검토한다.
 
 ---
 
@@ -162,9 +161,9 @@ let _env_guard = crate::test_support::env_lock::env_lock();
 
 ### A. 테스트 결과
 - 체크포인트 없는 머신의 전체 스위트: `cargo test --release --features metal,accelerate --lib` → 5621 passed / 0 failed / 117 ignored
-- 타깃 실행: `--lib muse_glimmer` → 80 passed / 0 failed; `--lib muse_glimmer_startup_guard` 반복(구현자 5회, 보안 검토 3회, 리뷰어 10회) → 플레이크 없음
-- 경합 수정의 차등 증명: 잠금 제거 → 모듈 실행 25/25 실패, 잠금 유지 → 10/10 통과
-- 두 skip 가드의 체크포인트-존재 팔은 로컬 체크포인트가 없어 코드 검토로만 확인했고, PR 본문에 정직하게 명시함
+- 타깃 실행: `--lib muse_glimmer` → 80 passed / 0 failed; `--lib muse_glimmer_startup_guard` 반복(구현자 5회, 보안 검토 3회, 리뷰어 10회) → 플레이크가 없었다.
+- 경합 수정의 차등 증명: 잠금 제거 → 모듈 실행 25/25 실패, 잠금 유지 → 10/10 통과했다.
+- 두 skip 가드의 체크포인트-존재 팔은 로컬 체크포인트가 없어 코드 검토로만 확인했고, PR 본문에 이를 명시했다.
 
 ### C. 참고 자료
 - 이슈 #1155 (사양), #1116 (해당 테스트 도입), 에픽 #1148 (실패를 드러낸 통합 검증)

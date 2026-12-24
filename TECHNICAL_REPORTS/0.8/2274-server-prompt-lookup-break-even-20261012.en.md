@@ -4,7 +4,6 @@
 **Status**: Completed and verified on CUDA (GB10)
 **Languages**: Rust, Python, shell
 **Risk Level**: Medium
-**Pull Request**: [#2274](https://github.com/lablup/mlxcel/pull/2274)
 
 ## Executive Summary
 

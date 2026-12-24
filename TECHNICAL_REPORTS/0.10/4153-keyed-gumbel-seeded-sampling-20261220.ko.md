@@ -1,6 +1,6 @@
-# PR #4153 - seed와 위치로 키를 정한 Gumbel noise
+# 기술 보고서: PR #4153 - seed와 위치로 키를 정한 Gumbel noise
 
-**날짜**: 2026-12-20
+**작성일**: 2026-12-20
 **상태**: 완료 (closes #4135, MTP와 Metal/ROCm 검증은 #4154에서 후속)
 **언어**: Rust, C++ (FFI op 하나), Markdown
 **위험도**: 중간 (모든 sampling decode 경로를 건드린다. seed가 없거나 필터가 있는 행은 기존 경로를 유지하지만, seed가 있고 필터가 없는 출력은 이전 릴리스와 달라진다)

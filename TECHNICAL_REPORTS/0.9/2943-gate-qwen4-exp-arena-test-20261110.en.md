@@ -1,4 +1,4 @@
-# PR #2943: Gate the qwen4_exp arena zero-copy test to macOS
+# Technical Report: PR #2943 - Gate the qwen4_exp arena zero-copy test to macOS
 
 **Date**: 2026-11-10
 **Status**: Completed (PR open as draft; closes #2939)

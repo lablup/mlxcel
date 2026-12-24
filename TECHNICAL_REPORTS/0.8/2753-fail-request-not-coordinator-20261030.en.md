@@ -1,4 +1,4 @@
-# PR #2753: Fail one request, not the coordinator, on remote pipeline stage errors
+# Technical Report: PR #2753 - Fail one request, not the coordinator, on remote pipeline stage errors
 
 **Date**: 2026-10-30 (written before merge; the PR is open as a draft)
 **Status**: Implementation complete at 8c1a9af3, with origin/main (99b3e563) merged in at c76b0ce0. The local gate in the PR body passed on GB10 (spark-102) at 8c1a9af3. At the time of writing, a second local gate was running on the merged head and hosted CI was partly pending (`2-host logical`, `cargo-clippy`, `CPU-only link`, `OpenXLA feature compile`, `WebUI installed artifact`)
@@ -17,7 +17,7 @@ PR #2753 (closes #2727) removes a coordinator-wide abort from the remote pipelin
 
 The `LanguageModel` forward API was infallible: `forward_with_sequence_id` and `forward_batched_with_ids` return an `MlxArray`, not a `Result`. `PipelineServerModel` implements them over `RemotePipelineRuntime::forward_sequence` and `forward_batched`, which do return `Result`, and turned every `Err` into `panic!("pipeline forward failed for sequence ...")` (`server_runtime.rs:169`). The model worker thread runs under `run_core_thread_or_abort`, whose purpose is to make a panic mean "broken invariant, abort the process". So one failing stage took down the coordinator and all of its requests.
 
-The runtime returns `Err` for a stage `Error` reply, a transport error and a `stage_timeout` expiry. The last one is the reason this is a security issue and not only a robustness one: a frame that fails AEAD authentication closes the connection, the exchange then waits until `stage_timeout` (30 s in `startup.rs`), and the coordinator aborts. An on-path party without the cluster secret can trigger that at will.
+The runtime returns `Err` for a stage `Error` reply, a transport error and a `stage_timeout` expiry. The last one makes this a security issue as well as an availability issue: a frame that fails AEAD authentication closes the connection, the exchange then waits until `stage_timeout` (30 s in `startup.rs`), and the coordinator aborts. An on-path party without the cluster secret can trigger that at will.
 
 ### 1.2 A refused prepare was labelled "Server busy" and leaked the stage address (security, info disclosure)
 
@@ -186,7 +186,7 @@ Error text that accumulates context at every layer ends up carrying whatever the
 
 A broadcast that aborts on the first error is right for setup and wrong for cleanup. In cleanup, the failing peer is the one least likely to hold state, and the peers after it are the ones that leak. Send to all, log each failure, return nothing.
 
-### 6.4 Test the process outcome, not only the return value
+### 6.4 Test the process outcome as well as the return value
 
 The scheduler tests run inside `run_core_thread_or_abort`, the same fail-fast wrapper as the real model worker. That makes "the coordinator aborts" a test outcome (exit 134) instead of something inferred from a returned panic payload, and it is why the mixed-shape `concatenate` abort, which no `Result` could have reported, was caught.
 

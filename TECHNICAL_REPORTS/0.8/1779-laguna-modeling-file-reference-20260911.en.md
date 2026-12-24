@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-11
 **Author**: mlxcel maintainers
-**Reviewer**: implementation review cycle (implementation review, security and performance review)
 **Status**: Completed
 **Languages**: Rust, Python (out-of-band tooling only)
 **Risk Level**: Low (no runtime change: the release binary's traces are byte-identical before and after; new tests, a script pair and a docs entry)

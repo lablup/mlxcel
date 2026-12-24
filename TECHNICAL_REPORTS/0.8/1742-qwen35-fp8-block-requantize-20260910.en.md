@@ -2,7 +2,6 @@
 
 **Date**: 2026-09-10
 **Author**: mlxcel maintainers
-**Reviewer**: implementation review cycle
 **Status**: Completed with one acceptance criterion deliberately unverified (the bf16 reference checkpoint was not fetched; the `metal,accelerate` acceptance command is not runnable on this host and was not run)
 **Languages**: Rust
 **Risk Level**: Medium (new load-time conversion on the Qwen3.5 paths; no behavior change for checkpoints that carry no `weight_scale_inv` sidecar)

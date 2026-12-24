@@ -1,4 +1,4 @@
-# PR #2652: Add a Windows build CI job and run the runtime-dir host tests
+# Technical Report: PR #2652 - Add a Windows build CI job and run the runtime-dir host tests
 
 **Date**: 2026-10-27
 **Status**: Complete; both new jobs pass on the PR, the first `main` run happens at merge

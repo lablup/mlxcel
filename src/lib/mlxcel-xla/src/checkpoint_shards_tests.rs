@@ -95,6 +95,13 @@ fn per_expert_tensors_restack_across_shards_in_index_order() {
     let t = shards.tensor_or_restack(&stacked, Some(3)).unwrap();
     assert_eq!(t.dtype(), Dtype::U32);
     assert_eq!(t.shape(), &[3, 2, 1]);
+    // The header-only form reports the same stack, and no name it cannot find.
+    assert_eq!(
+        shards.header_or_restack(&stacked, Some(3)).unwrap(),
+        Some((Dtype::U32, vec![3, 2, 1]))
+    );
+    assert!(shards.header_or_restack(&stacked, Some(4)).is_err());
+    assert_eq!(shards.header_or_restack("absent", Some(3)).unwrap(), None);
     let mut want = u8s(8, 0);
     want.extend(u8s(8, 1));
     want.extend(u8s(8, 2));

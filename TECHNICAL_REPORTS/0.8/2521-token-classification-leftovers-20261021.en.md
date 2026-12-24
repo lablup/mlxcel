@@ -1,9 +1,9 @@
-# PR #2521: expose GLiNER2.5 CLI options, fix token-classification leftovers
+# Technical Report: PR #2521 - expose GLiNER2.5 CLI options, fix token-classification leftovers
 
 **Date**: 2026-10-21
 **Status**: Completed
-**Risk Level**: Low
 **Languages**: Rust
+**Risk Level**: Low
 
 ---
 
@@ -76,13 +76,13 @@ The lattice arithmetic converts to f64 with `f64::from` at every emission and bi
 
 ## 4. Implementation Details
 
-**Item 1** — `src/commands/extract.rs` (flags + parse), `src/token_classification/loader.rs` (`SpanExtractorLoadOptions`, wiring), `src/token_classification/gliner2_5.rs` (`check_max_len` shared with the config path, `set_max_len`/`set_word_splitter` reachable), `src/commands/extract_tests.rs`.
+**Item 1**: `src/commands/extract.rs` (flags + parse), `src/token_classification/loader.rs` (`SpanExtractorLoadOptions`, wiring), `src/token_classification/gliner2_5.rs` (`check_max_len` shared with the config path, `set_max_len`/`set_word_splitter` reachable), `src/commands/extract_tests.rs`.
 
-**Item 2** — `src/token_classification/viterbi.rs`, `viterbi_tests.rs`.
+**Item 2**: `src/token_classification/viterbi.rs`, `viterbi_tests.rs`.
 
-**Items 3, 4** — `src/models/openai_privacy_filter_layers.rs` (`band_windows` once per forward, `BAND_MASKS_BUILT`), `openai_privacy_filter.rs` (`validate_shapes` first in `from_weights`), `openai_privacy_filter_tests.rs`.
+**Items 3, 4**: `src/models/openai_privacy_filter_layers.rs` (`band_windows` once per forward, `BAND_MASKS_BUILT`), `openai_privacy_filter.rs` (`validate_shapes` first in `from_weights`), `openai_privacy_filter_tests.rs`.
 
-**Docs** — `docs/token-classification.md`: both flags documented in the `mlxcel extract` options paragraph; the stale "has no CLI flag yet" statement in the GLiNER2.5 Input paragraph replaced.
+**Docs** (`docs/token-classification.md`): both flags documented in the `mlxcel extract` options paragraph; the stale "has no CLI flag yet" statement in the GLiNER2.5 Input paragraph replaced.
 
 ---
 

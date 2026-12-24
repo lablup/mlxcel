@@ -1,8 +1,7 @@
-# PR #3606: XLA 백엔드에 RecurrentGemma RG-LRU와 sliding attention 추가
+# 기술 보고서: PR #3606 - XLA 백엔드에 RecurrentGemma RG-LRU와 sliding attention 추가
 
-**날짜**: 2026-12-01
+**작성일**: 2026-12-01
 **상태**: Open PR (#3356 close, 에픽 #564의 한 단위). 머지 전 리포트이며 브랜치에 커밋 2개, 아직 merge commit 없음
-**리뷰어**: -
 **언어**: Rust, StableHLO
 **위험도**: 중간 (OpenXLA 경로에 새 아키텍처를 추가하고, 기존 모든 SSM 계열이 지나는 스레딩 코드를 리팩터링한다. MLX 백엔드는 변경하지 않는다)
 

@@ -2,6 +2,7 @@
 
 **Date**: 2026-11-16
 **Status**: Completed (KimiLinear, LongcatFlashNgram and the GLM4MoeLite pipeline stage are covered by unit tests only)
+**Languages**: Rust
 **Risk Level**: Medium
 
 ## Executive Summary

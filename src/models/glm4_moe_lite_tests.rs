@@ -384,3 +384,29 @@ fn rope_folded_prefill_matches_the_additive_rope_score_path() {
         );
     }
 }
+
+/// The latent norms take a fixed 1e-6 whatever `rms_norm_eps` says (issue
+/// #4245): transformers' `Glm4MoeLiteAttention` builds
+/// `Glm4MoeLiteRMSNorm(q_lora_rank)` and `Glm4MoeLiteRMSNorm(kv_lora_rank)`
+/// with the class default, and only the block norms get the config eps, which
+/// is 1e-5 for GLM-4.7-Flash. mlx-lm and vLLM pass the config eps to all of
+/// them.
+#[test]
+fn latent_norms_keep_their_own_eps() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut args = tiny_args(1);
+    args.rms_norm_eps = 1e-5;
+    args.q_lora_rank = Some(4);
+    let mut weights = tiny_weights(1, put);
+    let attn = "model.layers.0.self_attn";
+    put(&mut weights, &format!("{attn}.q_a_proj.weight"), &[4, 8]);
+    put(&mut weights, &format!("{attn}.q_a_layernorm.weight"), &[4]);
+    put(&mut weights, &format!("{attn}.q_b_proj.weight"), &[8, 4]);
+    let model = Glm4MoeLiteModel::from_weights(&weights, &args).expect("tiny model loads");
+    let layer = &model.layers[0];
+    let q_a = layer.self_attn.q_a_layernorm.as_ref().expect("q_a norm");
+    assert_eq!(q_a.eps, 1e-6);
+    assert_eq!(layer.self_attn.kv_a_layernorm.eps, 1e-6);
+    assert_eq!(layer.input_layernorm.eps, 1e-5);
+    assert_eq!(layer.post_attention_layernorm.eps, 1e-5);
+}

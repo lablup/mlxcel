@@ -1,4 +1,4 @@
-# PR #2756: Remove the classic draft-model path
+# Technical Report: PR #2756 - Remove the classic draft-model path
 
 **Date**: 2026-11-01 (generated before merge; the PR was open at the time)
 **Status**: In review

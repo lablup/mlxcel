@@ -1,8 +1,7 @@
 # 기술 보고서: PR #1759 - feat(server): 네이티브 비디오 경로가 없는 모델에 샘플 프레임을 순서대로 보낸다
 
-**날짜**: 2026-09-10
-**작성**: mlxcel maintainers
-**검토**: 구현 및 리뷰, 보안 후속 사이클
+**작성일**: 2026-09-10
+**작성자**: mlxcel maintainers
 **상태**: 완료 (Apple Silicon / Metal에서 `models/gemma-3-4b-it-4bit`, `models/lfm2-vl-450m-4bit`, `models/qwen2.5-vl-3b-instruct-4bit`, `models/gemma-4-e4b-it-4bit`로 검증. `--workspace` 게이트는 머신을 공유 중이라 로컬에서 돌리지 않았고, 좁은 범위 테스트와 CI가 대신 덮는다)
 **언어**: Rust, Markdown
 **위험도**: 중간 (소수 계열을 뺀 전 계열에 걸려 있던 거부가 풀리고, 미디어 지원 플래그 하나가 둘로 갈라지며, 렌더링 전에 요청 자체를 고쳐 쓴다)

@@ -1,7 +1,9 @@
-# PR #2963: Preserve float32 precision in CUDA bfloat16 random sampling
+# Technical Report: PR #2963 - Preserve float32 precision in CUDA bfloat16 random sampling
 
-- **Date**: 2026-11-11
-- **Status**: Completed (closes #2958)
+**Date**: 2026-11-11
+**Status**: Completed (closes #2958)
+**Languages**: Rust, C++
+**Risk Level**: Low
 
 ## Executive Summary
 

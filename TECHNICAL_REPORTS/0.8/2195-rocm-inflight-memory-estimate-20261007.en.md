@@ -1,11 +1,8 @@
 # Technical Report: PR #2195 - Reserve the In-Flight Budget in the ROCm Pre-Load Memory Estimate
 
 **Date**: 2026-10-07
-
 **Status**: Implemented and verified on the gfx1151 host (ROCm/HIP); head `9374ae72` on origin/main `87538835`, PR open, pending merge. Closes #2155 (part of #1801).
-
 **Languages**: Rust (`src/execution/memory_estimate.rs`, new `src/execution/memory_estimate_inflight_tests.rs`, `src/commands/generate.rs`), Markdown (README, `docs/environment-variables.md`, `docs/installation.md`, `docs/benchmark_results/versions/v0.8.0.md#rocm-memory-gfx1151-2026-09-30`), text (raw peak data file)
-
 **Risk Level**: Low. The change only raises a reserve in the estimate, and only on ROCm builds; it does not touch what runs on the GPU. Metal and CUDA builds compile a stub that returns 0, so their totals are unchanged. The visible effects on ROCm are a 1 GiB larger estimate at the default budget, a correspondingly smaller paged KV `auto` budget, and a lower prompt-cache capacity ceiling that did not change any chosen capacity on this host.
 
 ## Executive Summary

@@ -1,7 +1,8 @@
-# PR #3277: LongCat-Flash-Lite-Sparse (`longcat_flash_sparse`) 추가
+# 기술 보고서: PR #3277 - LongCat-Flash-Lite-Sparse (`longcat_flash_sparse`) 추가
 
-**날짜**: 2026-11-23
+**작성일**: 2026-11-23
 **상태**: draft PR로 열림(#2362를 닫음). 단위 테스트는 직렬 실행에서 통과. 4bit 체크포인트를 2048 토큰을 넘는 문맥에서 mlx-vlm과 비교 검증했고, fp16, int8, int4 latent 모두 측정함.
+**언어**: Rust, Python
 **위험도**: 중간(공유 LongCat MLA 코드를 리팩터링했으나 ngram 계열의 trace는 전후 바이트 단위로 동일)
 
 ## 요약
@@ -52,7 +53,7 @@ upstream은 query가 하나일 때 선택된 latent 행을 gather하고, 여러 
 
 ### 3.4 리뷰 반영
 
-리뷰어들은 정확성 결함은 찾지 못했고, 견고성 공백 세 가지를 지적했다. `dd5e0011`에서 고쳤다.
+리뷰어들은 정확성 결함은 찾지 못했고, 안정성과 예외 처리 공백 세 가지를 지적했다. `dd5e0011`에서 고쳤다.
 
 - **indexer 메모리와 정밀도.** 첫 버전은 모든 head의 score를 activation dtype으로 한꺼번에 계산했다. 긴 prompt에서는 indexer layer마다 `[B, 16, L, S]` 텐서가 세 번 만들어진다(128k key에서 2048행 chunk 하나에 약 25 GB의 일시 메모리). 이제 score는 upstream Metal 커널처럼 float32로 계산하고, score 원소가 2^24개를 넘는 단계에서는 head를 하나씩 `[B, 1, L, S]` 버퍼 하나에 더한다. sparse prefill mask는 layer마다 한 번, mask dtype으로 바로 만들어 두 sub-block이 공유한다.
 - **로드 시점의 abort 경로.** cxx 연산은 오류를 반환하지 않는다. 그래서 config와 shape이 맞지 않는 weight는 첫 forward에서 프로세스를 abort시켰다(`weights_proj`가 한 행이면 broadcast되어 잘못된 선택을 만들었다). 이제 indexer projection, `k_norm`, 결합된 `post_proj`, embedder별 `oe_embed_proj` 조각을 로드할 때 검사한다.

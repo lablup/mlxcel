@@ -1,12 +1,9 @@
 # Technical Report: PR #2129 - Model-aware snapshot sizing for attention-cache families (Issue #1761)
 
 **Date**: 2026-10-06
-
 **Status**: Implemented and validated on GB10, awaiting merge.
-
-**Language**: Rust (tests only), Markdown
-
-**Risk**: Low (no runtime code change; tests and documentation)
+**Languages**: Rust (tests only), Markdown
+**Risk Level**: Low (no runtime code change; tests and documentation)
 
 ## Summary
 

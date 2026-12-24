@@ -1,8 +1,9 @@
-# PR #2136: A whole-prompt cache hit no longer duplicates the last prompt token
+# Technical Report: PR #2136 - A whole-prompt cache hit no longer duplicates the last prompt token
 
 **Date**: 2026-10-06
 **Status**: Verified on CUDA (GB10); the M5 tile-padded abort path is not reproducible on this host
-**Risk**: Low
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Summary
 

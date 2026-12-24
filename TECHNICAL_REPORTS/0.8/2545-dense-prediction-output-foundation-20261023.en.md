@@ -1,4 +1,4 @@
-# PR #2545: Add dense prediction output foundation
+# Technical Report: PR #2545 - Add dense prediction output foundation
 
 **Date**: 2026-10-23
 **Status**: Partial (PR open; full ROCm workspace gate and CI rerun pending)

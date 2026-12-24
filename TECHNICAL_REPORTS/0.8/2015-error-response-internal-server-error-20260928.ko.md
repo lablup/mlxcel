@@ -1,9 +1,9 @@
-# 기술 리포트: PR #2015, ErrorResponse::internal_server_error 추가
+# 기술 보고서: PR #2015 - ErrorResponse::internal_server_error 추가
 
 **작성일**: 2026-09-28
 **상태**: 완료
 **언어**: Rust
-**위험도**: Low
+**위험도**: 낮음
 
 ## 요약
 

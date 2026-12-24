@@ -1,4 +1,9 @@
-# PR #3636 · Clippy coverage for OpenXLA
+# Technical Report: PR #3636 - · Clippy coverage for OpenXLA
+
+**Date**: 2026-12-01
+**Status**: Completed
+**Languages**: Rust
+**Risk Level**: Low
 
 2026-12-01 · [Issue #3394](https://github.com/lablup/mlxcel/issues/3394) · [Pull request #3636](https://github.com/lablup/mlxcel/pull/3636)
 

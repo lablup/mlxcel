@@ -1,7 +1,9 @@
-# PR #2924: Stream and resume background Responses
+# Technical Report: PR #2924 - Stream and resume background Responses
 
 **Date**: 2026-11-10
 **Status**: Completed (PR open as a draft; closes #2900, part of epic #2903)
+**Languages**: Rust, Python
+**Risk Level**: Low
 
 ## Executive Summary
 

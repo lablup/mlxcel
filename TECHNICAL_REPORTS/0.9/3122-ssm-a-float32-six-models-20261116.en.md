@@ -2,7 +2,6 @@
 
 **Date**: 2026-11-16
 **Status**: PR open (closes #3057)
-**Reviewer**: independent review, no CRITICAL or HIGH findings; one MEDIUM test gap fixed in the PR, one MEDIUM CUDA performance note deferred to a follow-up
 **Languages**: Rust
 **Risk Level**: Low
 

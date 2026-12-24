@@ -1,4 +1,4 @@
-# PR #2623: Match MLX in eager ROCm complex64 and bool casts
+# Technical Report: PR #2623 - Match MLX in eager ROCm complex64 and bool casts
 
 **Date**: 2026-10-26
 **Status**: Completed

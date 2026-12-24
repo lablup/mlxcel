@@ -1,8 +1,7 @@
-# 기술 리포트: PR #1779 - test(laguna): add a checkpoint-code reference trace and forward tests
+# 기술 보고서: PR #1779 - test(laguna): add a checkpoint-code reference trace and forward tests
 
-**날짜**: 2026-09-11
+**작성일**: 2026-09-11
 **작성자**: mlxcel maintainers
-**리뷰어**: 구현 리뷰 사이클(구현 리뷰, 보안·성능 리뷰)
 **상태**: 완료
 **언어**: Rust, Python(대역 밖 도구 전용)
 **위험도**: 낮음(런타임 변경 없음: 릴리스 바이너리의 트레이스가 PR 전후로 바이트 단위까지 같음; 새 테스트, 스크립트 한 쌍, 문서 항목)

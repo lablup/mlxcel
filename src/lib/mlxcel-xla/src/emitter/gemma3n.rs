@@ -20,7 +20,7 @@
 //! vector per logical layer.  Keep that contract explicit so an unsupported or
 //! malformed checkpoint fails before graph compilation or buffer upload.
 
-use mlxcel_model_spec::kv_sharing::{first_kv_shared_layer, kv_donor};
+use mlxcel_model_spec::kv_sharing::{check_layer_types_len, first_kv_shared_layer, kv_donor};
 
 use super::config::{QuantConfig, check_layer_count};
 use super::config_bounds::check_attention_dims;
@@ -90,6 +90,11 @@ impl Gemma3nConfig {
         if text.get("model_type").and_then(serde_json::Value::as_str) != Some("gemma3n_text") {
             return Err("Gemma3n text_config.model_type must be `gemma3n_text`".to_string());
         }
+        // transformers 5 nests both bases under `rope_parameters`, which wins
+        // (#4245).
+        let mut lifted = text.clone();
+        mlxcel_core::rope_parameters::lift_rope_parameters(&mut lifted);
+        let text = &lifted;
 
         let u = |key: &str| -> Result<usize, String> {
             text.get(key)
@@ -267,16 +272,15 @@ impl Gemma3nConfig {
                     .into(),
             );
         }
+        check_layer_types_len("Gemma3n", self.layer_types.len(), self.n_layers)?;
         if self.intermediate.len() != self.n_layers
-            || self.layer_types.len() != self.n_layers
             || self.activation_sparsity.len() != self.n_layers
         {
             return Err(format!(
                 "Gemma3n per-layer arrays must all have num_hidden_layers={} entries \
-                 (intermediate={}, layer_types={}, activation_sparsity={})",
+                 (intermediate={}, activation_sparsity={})",
                 self.n_layers,
                 self.intermediate.len(),
-                self.layer_types.len(),
                 self.activation_sparsity.len()
             ));
         }
@@ -645,6 +649,26 @@ mod tests {
         .to_string()
     }
 
+    /// The nested bases win over the flat ones, and fill in for absent ones
+    /// (issue #4245).
+    #[test]
+    fn nested_rope_bases_win_over_flat_ones() {
+        let mut v: serde_json::Value = serde_json::from_str(&tiny_config()).unwrap();
+        let bases = |v: &serde_json::Value| {
+            let c = Gemma3nConfig::from_json_str(&v.to_string()).expect("parses");
+            (c.rope_theta, c.rope_local_base)
+        };
+        v["text_config"]["rope_parameters"] = serde_json::json!({
+            "full_attention": {"rope_type": "default", "rope_theta": 123456.0},
+            "sliding_attention": {"rope_type": "default", "rope_theta": 2345.0}
+        });
+        assert_eq!(bases(&v), (123456.0, 2345.0));
+        let text = v["text_config"].as_object_mut().unwrap();
+        text.remove("rope_theta");
+        text.remove("rope_local_base_freq");
+        assert_eq!(bases(&v), (123456.0, 2345.0));
+    }
+
     #[test]
     fn parses_nested_contract_and_maps_shared_kv_by_attention_kind() {
         let cfg = Gemma3nConfig::from_json_str(&tiny_config()).unwrap();
@@ -828,6 +852,12 @@ mod tests {
             Gemma3nConfig::from_json_str(&bad)
                 .unwrap_err()
                 .contains("per-layer arrays")
+        );
+        let short = tiny_config().replacen("\"num_hidden_layers\":4", "\"num_hidden_layers\":3", 1);
+        let err = Gemma3nConfig::from_json_str(&short).unwrap_err();
+        assert!(
+            err.contains("`layer_types` has 4 entries for `num_hidden_layers = 3`"),
+            "{err}"
         );
     }
 

@@ -1,7 +1,8 @@
-# PR #3303: Close eos range, Z1T sequence and K2-Horizon reasoning gaps
+# Technical Report: PR #3303 - Close eos range, Z1T sequence and K2-Horizon reasoning gaps
 
 **Date**: 2026-11-23
 **Status**: PR open (closes #3299). Narrow unit and route suites pass; real checkpoints `k2-horizon-0.9b` (server, all three efforts, streaming and not), `limite-1b-violetto` and `z1t-0-mlx` (generate smoke) verified on the M3 Ultra host
+**Languages**: Rust
 **Risk Level**: Low
 
 ## Executive Summary

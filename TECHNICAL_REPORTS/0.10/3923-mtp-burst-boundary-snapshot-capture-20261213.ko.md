@@ -1,7 +1,6 @@
-# PR #3923: MTP drafter prefill 안에서 chat history 경계 snapshot 캡처
+# 기술 보고서: PR #3923 - MTP drafter prefill 안에서 chat history 경계 snapshot 캡처
 
 **작성일**: 2026-12-13
-**리뷰어**: -
 **상태**: 후속 조치 필요 (작성 시점에 open, #3922 종료 예정, Qwen 3.5와 Nemotron-H는 tiny fixture로만 검증)
 **언어**: Rust
 **위험도**: 중간 (Nemotron-H와 Qwen 3.5 chat 프롬프트의 burst prefill 분할을 classic snapshot 경계로 옮기고, 대상이 되는 모든 B=1 MTP slice의 slice 0에서 prompt-cache insert를 추가함)
@@ -65,7 +64,7 @@ GB10, `Mellum2.1-12B-A2.5B-Thinking-MTP`, `--model-draft`는 자기 자신, `MLX
 
 - **테스트**: 새 테스트 5개, 확장 1개(7절). 구현자의 범위 테스트(`gpu-lock`, `--test-threads=1`): 117 통과, 0 실패, 3 무시(실제 체크포인트 필요). 구현자는 clippy `-D warnings`(lib와 tests, cuda), `cargo fmt --check`, `scripts/ci` 검사 세 가지도 실행했다.
 - **오케스트레이터 gate (clippy와 범위 테스트)**: 10379ebf9에서 통과 (GB10, `--profile test-fast --features cuda`, gpu-lock, `--test-threads=1`): clippy `-D warnings` 경고 없음, 범위 필터 12개 (mtp_prefill_capture, scheduler_burst_snapshot_tests, nemotron_h_mtp, qwen3_5_mtp_target, mellum_mtp, state_snapshot, speculative_burst, speculative_slice_tests, prompt_cache, scheduler_completion_snapshot_tests, scheduler_whole_prompt_hit_tests, scheduler_state_checkpoint_tests) 606 통과, 0 실패, 20 무시, contract 검사와 `cargo fmt --check` 통과
-- **구조**: segment 분할은 세 adapter가 공유하는 helper 하나(`run_prefill_segments`)에 있어서, 각 adapter는 segment별 forward와 빌린 상태에 접근하는 방법만 제공한다. insert 경로는 gate를 복제하는 대신 `SnapshotSource` 매개변수를 받는다.
+- **구조**: segment 분할은 세 adapter가 공유하는 helper 하나(`run_prefill_segments`)에 두어, 각 adapter는 segment별 forward와 빌린 상태에 접근하는 방법만 제공한다. insert 경로는 gate를 복제하는 대신 `SnapshotSource` 매개변수를 받는다.
 - **기술 부채**: B>1 batched burst, legacy burst, Gemma 4는 아직 대상이 아니다(8절).
 
 ---

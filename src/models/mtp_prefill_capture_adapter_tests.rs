@@ -75,12 +75,15 @@ type Seeded = (i32, MtpVerifyOutput, Option<TokenLogprobData>);
 
 /// `prefill_and_seed` over `adapter`, greedy and without logprobs.
 fn seed(adapter: &impl MtpTarget, prompt: &[i32]) -> Seeded {
-    adapter.prefill_and_seed(
-        prompt,
-        &SamplingConfig::greedy(),
-        &[],
-        &LogprobsConfig::default(),
-    )
+    adapter
+        .prefill_and_seed(
+            prompt,
+            &SamplingConfig::greedy(),
+            &[],
+            &LogprobsConfig::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .expect("the prefill is not cancelled")
 }
 
 /// Prefill `prompt` through the adapter `run` builds over a fresh state,
@@ -218,4 +221,86 @@ fn qwen35_prefill_capture_reads_the_boundary_state() {
             seed(&adapter, prompt)
         },
     );
+}
+
+/// Qwen3.8-Flash-Next prompt, `len` tokens of the fixture's prompt.
+fn qwen4_exp_prompt(fixture: &serde_json::Value, len: usize) -> Vec<i32> {
+    fixture["prompt"]
+        .as_array()
+        .expect("prompt")
+        .iter()
+        .take(len)
+        .map(|t| t.as_i64().expect("token id") as i32)
+        .collect()
+}
+
+#[test]
+fn qwen4_exp_prefill_capture_reads_the_boundary_state() {
+    use crate::models::qwen4_exp_mtp_target::Qwen4ExpMtpTargetAdapter;
+    let _guard = mlx_test_guard();
+    let fixture = crate::models::qwen4_exp::parity_tests::fixture("model");
+    let model = crate::models::qwen4_exp::parity_tests::tiny_model(&fixture);
+    let prompt = qwen4_exp_prompt(&fixture, 21);
+    assert_capture_reads_the_boundary_state(
+        &model,
+        &prompt,
+        13,
+        |state, boundary, capture, prompt| {
+            let adapter = Qwen4ExpMtpTargetAdapter::for_sequence(&model, seq(), Some(state))
+                .with_prefill_boundary(boundary)
+                .with_prefill_capture(capture);
+            let seeded = seed(&adapter, prompt);
+            model.release_sequence_state_by_id(seq());
+            seeded
+        },
+    );
+}
+
+/// The prompt-end capture of a request without a history boundary (#4228):
+/// it fires once, after the last prefill piece, and holds exactly the state
+/// the prefill leaves, which is what a classic finish stores
+/// (`insert_prompt_end_snapshot`). A chunked prefill captures only at the
+/// prompt end, never at an inner chunk boundary.
+#[test]
+fn qwen4_exp_prefill_capture_reads_the_prompt_end_state() {
+    use crate::models::qwen4_exp_mtp_target::Qwen4ExpMtpTargetAdapter;
+    let _guard = mlx_test_guard();
+    let fixture = crate::models::qwen4_exp::parity_tests::fixture("model");
+    let model = crate::models::qwen4_exp::parity_tests::tiny_model(&fixture);
+    let prompt = qwen4_exp_prompt(&fixture, 21);
+    let model = &model;
+    let run = |chunk: usize| {
+        move |state: &mut [LayerState],
+              _boundary: Option<usize>,
+              capture: Option<PrefillCapture<'_>>,
+              prompt: &[i32]| {
+            let adapter = Qwen4ExpMtpTargetAdapter::for_sequence(model, seq(), Some(state))
+                .with_prefill_chunk_size(chunk)
+                .with_prefill_capture(capture);
+            let seeded = seed(&adapter, prompt);
+            model.release_sequence_state_by_id(seq());
+            seeded
+        }
+    };
+    for chunk in [0usize, 8] {
+        let end = prompt.len();
+        let without = prefill(model, &prompt, Some(end), false, run(chunk));
+        let with = prefill(model, &prompt, Some(end), true, run(chunk));
+        let captured = with
+            .captured
+            .clone()
+            .expect("the capture fired at the prompt end");
+        assert_eq!(
+            captured, with.state,
+            "chunk {chunk}: the copy is the prompt-end state"
+        );
+        assert_eq!(
+            Prefilled {
+                captured: None,
+                ..with
+            },
+            without,
+            "chunk {chunk}: the capture changes nothing the prefill produces"
+        );
+    }
 }

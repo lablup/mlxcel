@@ -1,8 +1,9 @@
-# PR #2203: Gemma 4 batched MTP verify decode-exact on the row-wise geometries
+# Technical Report: PR #2203 - Gemma 4 batched MTP verify decode-exact on the row-wise geometries
 
 **Date**: 2026-10-07
 **Status**: Implemented and verified on CUDA (GB10); Metal verification pending in #2158
-**Risk**: Medium (a new per-batch-row branch in the shared Gemma 4 forward, gated on `mtp_verify` and the row-wise layer flag; batched MTP serving on CUDA 31B behind `MLXCEL_ENABLE_MTP_BATCH`)
+**Languages**: Rust
+**Risk Level**: Medium (a new per-batch-row branch in the shared Gemma 4 forward, gated on `mtp_verify` and the row-wise layer flag; batched MTP serving on CUDA 31B behind `MLXCEL_ENABLE_MTP_BATCH`)
 
 ## Summary
 

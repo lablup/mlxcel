@@ -1,7 +1,9 @@
-# PR #2455: Accept the declared OptiQ vision sidecar outside the loader
+# Technical Report: PR #2455 - Accept the declared OptiQ vision sidecar outside the loader
 
 **Date**: 2026-10-19
 **Status**: Implemented and verified on CUDA (GB10) with real OptiQ checkpoints; PR open
+**Languages**: Rust
+**Risk Level**: Low
 
 ## Summary
 

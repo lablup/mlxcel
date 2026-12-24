@@ -1,8 +1,9 @@
-# PR #2326: Fail the LoRA load on unclaimed runtime terms and tied output heads
+# Technical Report: PR #2326 - Fail the LoRA load on unclaimed runtime terms and tied output heads
 
 **Date**: 2026-10-16
 **Status**: Implemented and verified on CUDA (GB10) with real checkpoints before merge; the tied-embedding follow-up is noted, not fixed (see "Not verified and follow-up")
-**Risk**: Medium (adapters that used to load and silently serve base weights, or silently drop a delta, now fail the load)
+**Languages**: Rust
+**Risk Level**: Medium (adapters that used to load and silently serve base weights, or silently drop a delta, now fail the load)
 
 ## Summary
 

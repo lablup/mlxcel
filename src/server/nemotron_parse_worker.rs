@@ -121,6 +121,7 @@ pub(crate) fn nemotron_parse_generation_result(
     hit_eos: bool,
     max_new_tokens: usize,
     elapsed_ms: u64,
+    ran_to_end: bool,
 ) -> GenerationResult {
     let finish_reason = nemotron_parse_finish_reason(hit_eos, generated_tokens, max_new_tokens);
     GenerationResult {
@@ -134,6 +135,7 @@ pub(crate) fn nemotron_parse_generation_result(
         // No isolated decode window to count tokens in.
         decode_window_tokens: None,
         finish_reason: finish_reason.to_string(),
+        ran_to_end,
         stop_kind: if finish_reason == "length" {
             StopKind::Limit
         } else {
@@ -257,6 +259,8 @@ fn handle_request(
             return;
         }
     };
+    // The decode polls the flag, so a clear one here means it was not cut short.
+    let ran_to_end = !cancelled.load(Ordering::Relaxed);
     let elapsed_ms = start.elapsed().as_millis() as u64;
 
     // The answer is sent as one delta: the decode is model-owned and not
@@ -282,6 +286,7 @@ fn handle_request(
         run.hit_eos,
         max_new_tokens,
         elapsed_ms,
+        ran_to_end,
     )));
     mlxcel_core::clear_memory_cache();
 }
