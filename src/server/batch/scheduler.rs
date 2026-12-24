@@ -392,6 +392,7 @@ impl BatchScheduler {
                         pool.layer_state_mut(seq.seq_id),
                     )
                     .with_prefill_start_offset(prefill_start_offset)
+                    .with_prefill_chunk_size(prefill_chunk)
                     .with_prefill_boundary(prefill_boundary)
                     .with_prefill_capture(prefill_capture);
                 Ok(
@@ -417,6 +418,7 @@ impl BatchScheduler {
                         pool.layer_state_mut(seq.seq_id),
                     )
                     .with_prefill_start_offset(prefill_start_offset)
+                    .with_prefill_chunk_size(prefill_chunk)
                     .with_prefill_boundary(prefill_boundary)
                     .with_prefill_capture(prefill_capture);
                 Ok(
@@ -618,7 +620,15 @@ impl BatchScheduler {
             _ => Err((seq, drafter)),
         };
         match started {
-            Ok(job) => {
+            // The client left during the prefill (issue #4377). The capture is
+            // dropped unread: the prompt cache keeps nothing of it.
+            Ok(Err((seq, unused_drafter))) => {
+                drop(burst_capture);
+                self.speculative_drafter_slot.restore_unused(unused_drafter);
+                self.cancel_speculative_slice_start(seq, burst_start);
+                None
+            }
+            Ok(Ok(job)) => {
                 // Before the slice can finish: a request done within slice 0
                 // drops its prompt-cache context in the finalize below.
                 if let Some(capture) = burst_capture.take() {

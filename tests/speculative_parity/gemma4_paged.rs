@@ -271,6 +271,7 @@ fn greedy_parity_mtp_gemma4_batched_matches_paged_classic() {
             MtpBatchedGenerator::new(adapter, drafter, block)
                 .run_batched(prompts, &SamplingConfig::greedy(), MAX_TOKENS)
                 .expect("batched MTP run")
+                .expect("no row is cancelled")
                 .tokens
         };
 
