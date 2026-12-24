@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Restoring a transferred paged sequence block by block (#4353), so that a
-//! decode node can run steps for its active streams in between.
+//! Restoring a transferred paged sequence some blocks at a time (#4353), so that
+//! a decode node can run steps for its active streams in between.
 //!
 //! The sequence's own block table gets every block before the first write.
 //! The pool therefore counts the whole restore as in use from the start, and
@@ -24,7 +24,7 @@
 
 use super::{
     CachePool, MlxArray, PagedBlockId, PagedKvLayout, PagedSequenceState, SequenceId,
-    SequenceStateBackend,
+    SequenceStateBackend, ffi,
 };
 
 /// The block table a restore rebuilds, over the origin node's block ids, and
@@ -41,6 +41,19 @@ impl PagedRestore {
     pub fn next_block(&self) -> Option<(usize, PagedBlockId)> {
         let id = self.table.layers.get(self.layer)?.block_ids.get(self.block);
         id.map(|&id| (self.layer, id))
+    }
+
+    /// The layer that comes next, and the origin ids of all its blocks that are
+    /// still missing, or `None` once every block is in place.
+    pub fn next_blocks(&self) -> Option<(usize, &[PagedBlockId])> {
+        let ids = self
+            .table
+            .layers
+            .get(self.layer)?
+            .block_ids
+            .get(self.block..);
+        ids.filter(|ids| !ids.is_empty())
+            .map(|ids| (self.layer, ids))
     }
 
     /// Move to the next layer that has a block left.
@@ -133,8 +146,7 @@ impl CachePool {
     /// [`super::PagedBlockPool::try_eval_layers`]. After an error, release the
     /// sequence or start over.
     ///
-    /// Used by: `Self::restore_paged_state_with_contents`, the decode role's
-    /// handoff import (`BatchScheduler::step_handoff_import`)
+    /// Used by: `Self::restore_paged_state_with_contents`
     pub fn restore_next_block(
         &mut self,
         id: SequenceId,
@@ -153,6 +165,35 @@ impl CachePool {
         restore.block += 1;
         restore.settle();
         Ok(())
+    }
+
+    /// [`Self::restore_next_block`] for the first `keys.shape[0]` blocks of
+    /// [`PagedRestore::next_blocks`], stacked along a new first axis. Blocks that
+    /// get consecutive pool rows share one write; returns the number of writes
+    /// per side.
+    ///
+    /// Used by: the decode role's handoff import
+    /// (`BatchScheduler::step_handoff_import`)
+    pub fn restore_next_blocks(
+        &mut self,
+        id: SequenceId,
+        restore: &mut PagedRestore,
+        keys: &MlxArray,
+        values: &MlxArray,
+    ) -> Result<usize, String> {
+        let (layer, _) = restore
+            .next_blocks()
+            .ok_or_else(|| format!("CachePool: sequence {id} has every block already"))?;
+        let count = ffi::array_shape(keys).first().copied().unwrap_or(0) as usize;
+        let end = restore.block + count;
+        let writes = self.with_pool_and_state(id, |pool, state| {
+            let blocks = state.layers[layer].block_ids.get(restore.block..end);
+            let blocks = blocks.ok_or("CachePool: more blocks than the layer has left")?;
+            pool.write_blocks(blocks, layer, keys, values)
+        })?;
+        restore.block = end;
+        restore.settle();
+        Ok(writes)
     }
 
     /// Make a completely restored sequence usable: install the lengths, and

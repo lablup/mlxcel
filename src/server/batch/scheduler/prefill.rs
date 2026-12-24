@@ -661,6 +661,20 @@ impl BatchScheduler {
         }
 
         let padded_len = self.batched_prefill_padded_len(max_len);
+        // One forward rotates every row with one RoPE table, the longest
+        // row's. A shorter row that selects the other table would then decode
+        // on with keys from both (#4381), so such a cohort prefills row by row.
+        let longest = self.rope_regime_for(padded_len);
+        if seqs
+            .iter()
+            .any(|s| self.rope_regime_for(s.prompt_tokens.len()) != longest)
+        {
+            tracing::debug!("batched prefill: rows select different RoPE tables, one by one");
+            for seq in seqs {
+                self.execute_full_prefill(seq);
+            }
+            return;
+        }
 
         tracing::debug!("batched prefill: {} requests, padded to {}", b, padded_len);
 
@@ -702,12 +716,8 @@ impl BatchScheduler {
         // Prefill, and deliberately NOT covered by `announce_prefill_span`: this
         // pass starts at offset 0 and spans `padded_len`, the longest row, so a
         // whole-prompt RoPE table already resolves correctly from the pass
-        // itself for that row. One announcement is a scalar and cannot say
-        // anything different for the shorter rows, which share this cohort's
-        // decision the same way they already share its padded mask geometry.
-        // A cohort can only straddle a table threshold when chunking is off or
-        // its chunk exceeds the threshold, since any longer prompt takes the
-        // chunked path instead. See `mlxcel_core::prefill_span`.
+        // itself for that row, and the check above admitted only rows that
+        // select the same table. See `mlxcel_core::prefill_span`.
         // A sliding-window cache keeps only the window plus
         // `FIRST_FILL_REWIND_SLACK` positions of a first fill (#3062). A row
         // shorter than the cohort is rewound by the whole length difference

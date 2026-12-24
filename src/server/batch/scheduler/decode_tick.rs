@@ -62,6 +62,7 @@ impl BatchScheduler {
         ContextBound {
             max_kv_size: model.bounded_context(self.max_kv_size),
             context_shift: self.context_retention.context_shift && model.position_limit().is_none(),
+            rope_threshold: model.rope_table_threshold(),
         }
     }
 
@@ -123,7 +124,7 @@ impl BatchScheduler {
             let mrope_snapshot = self.engine.model().take_qwen_vl_mrope_entry(victim.seq_id);
 
             // same lifecycle invariant for Gemma 4 E2B/E4B
-            // `per_layer_inputs`. The tensor is projected exactly once
+            // `per_layer_inputs`. The tensor is built exactly once
             // by `prepare_request_vlm_embeddings` at enqueue time and
             // is consumed at prefill time; preemption-and-reallocate
             // would otherwise drop it and the re-prefill would observe
@@ -301,6 +302,15 @@ impl BatchScheduler {
         // dispatch entirely. This matches the null-guard pattern upstream
         // `mlx-lm` added to `BatchKVCache.filter` when the filtered index
         // list is empty.
+        if seq_ids.is_empty() {
+            self.batch_observability.record_decode_step(0);
+            return;
+        }
+
+        // A row at the model's RoPE table threshold is encoded again before it
+        // decodes on (#4381); the other rows decode meanwhile.
+        let advanced = self.advance_rope_reencodes(seq_ids);
+        let seq_ids = advanced.as_deref().unwrap_or(seq_ids);
         if seq_ids.is_empty() {
             self.batch_observability.record_decode_step(0);
             return;
@@ -531,6 +541,11 @@ impl BatchScheduler {
             let Some(seq) = self.active_batch.get(seq_id) else {
                 return false;
             };
+            // The next append crosses the model's RoPE table threshold, so
+            // the row is encoded again first.
+            if self.rope_reencode_blocks_lookahead(seq_id) {
+                return false;
+            }
             // Loop detection needs a post-commit host scan the steady path
             // skips (off by default, so no common-case cost).
             if seq.sampling.loop_detection.is_enabled() {

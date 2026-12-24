@@ -66,6 +66,7 @@ pub mod metrics;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod mock_transport;
 pub mod peer_identity;
+mod peer_progress;
 pub(crate) mod peer_text;
 pub mod pending_handshakes;
 pub mod pipeline;

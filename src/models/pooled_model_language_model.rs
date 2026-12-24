@@ -587,6 +587,20 @@ impl<M: LanguageModel> LanguageModel for Pooled<M> {
         self.model.rope_table_regime(total_prompt_len)
     }
 
+    fn extend_prompt_embeddings(
+        &self,
+        seq_id: Option<SequenceId>,
+        prompt: &MlxArray,
+        generated: &[i32],
+    ) -> Option<UniquePtr<MlxArray>> {
+        self.model
+            .extend_prompt_embeddings(seq_id, prompt, generated)
+    }
+
+    fn rope_table_threshold(&self) -> Option<usize> {
+        self.model.rope_table_threshold()
+    }
+
     fn after_prefill(&self) {
         self.model.after_prefill();
     }

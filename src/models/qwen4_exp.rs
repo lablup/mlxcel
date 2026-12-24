@@ -1451,9 +1451,9 @@ impl Qwen4ExpModel {
     /// Used by: `speculative_burst::mtp_capable_target`, the offline
     /// `run_offline_mtp` gate, the CLI and server prompt-lookup gates, the
     /// `speculative_bench` MTP arm, and the server DFlash target
-    /// (`DFlashTargetModel::exactness_allows` for `Qwen4ExpVLModel`, behind a
-    /// Metal precondition until #4291), whose verify block is this forward
-    /// plus side-branch tap captures.
+    /// (`DFlashTargetModel::exactness_allows` for `Qwen4ExpVLModel`, on every
+    /// backend since #4291), whose verify block is this forward plus
+    /// side-branch tap captures.
     pub fn mtp_exactness_allows(&self, block_size: usize) -> bool {
         let key = ProbeKey {
             block_size: block_size as u32,

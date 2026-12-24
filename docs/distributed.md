@@ -869,8 +869,7 @@ of metadata:
 | One handoff | 16 GiB | The prefill node refuses the prompt before it computes anything, with an error that names both sizes. |
 | All handoffs in flight on one decode node | 16 GiB | The decode node refuses the new handoff. |
 | Transfer time, with the wait for a decode slot | 55 seconds, whatever the size | The request fails with `the KV transfer timed out after 55 s` and the number of acknowledged bytes. |
-| Time without a new part | about 20 seconds | The decode node drops the handoff. |
-| Time without the payload, if it is not sent in parts | up to 58 seconds | The decode node drops the handoff. See "Lost prefill node" below. |
+| Time without a byte from the prefill node | about 20 seconds | The decode node drops the handoff. See "Lost prefill node" below. |
 | Decode slots | `--max-batch-size` | The reservation waits for a slot, before any KV is sent. |
 | Wait for a decode slot | about 20 seconds | The request fails with `the decode node had no free batch slot within 20 s`. |
 | Prefill nodes waiting for a slot of one decode node | 64, with one reservation each | The request fails with `too many requests wait for a batch slot of the decode node`. |
@@ -895,15 +894,23 @@ Plan for these when prompts are long:
   is reading.
 - **Import**: the decode node writes the KV into its pool in steps of about
   32 MiB, with a decode step for its active streams after each (issue #4353). The
-  pause of an active stream therefore does not grow with the prompt. On an M1
-  Ultra with other work running, the longest pause was typically about 0.06
-  seconds at both 0.3 and 0.8 GiB (0.17 at worst), where the same runs without
-  steps paused for up to 0.5 and 0.7 seconds. The pause does grow with the storage
-  of the KV pool, which covers `--ctx-size` and the number of slots, because a
-  step can cost a copy of the storage of each layer it writes. For 0.8 GiB on the
-  same machine, storage for 327,680 tokens instead of 16,384 raised the longest
-  pause from about 0.03 to 0.04 seconds and the import from about 0.3 to 0.75
-  seconds.
+  pause of an active stream therefore does not grow with the prompt. While the
+  node is decoding, the import also hardly depends on the storage of the KV pool,
+  which covers `--ctx-size` and the number of slots (issue #4374). On an M1 Ultra
+  with other work running, 0.8 GiB beside an active stream took about 0.26
+  seconds with storage for 16,384 tokens and 0.36 seconds with storage for
+  327,680. The longest pause was typically 0.03 to 0.13 seconds. While other
+  programs loaded the machine heavily, it reached 0.26 seconds as the median of
+  four imports, and 0.5 seconds once.
+- **First import after an idle time (macOS)**: after about a second without GPU
+  work, macOS drops the GPU mapping of the KV pool, and the next GPU work waits
+  until it is back. That took 0.6 to 1.3 seconds with storage for 327,680 tokens
+  (38 GB for Qwen3 0.6B). While a grant waits for its KV and no stream is active,
+  the decode node therefore submits a tiny GPU operation twice a second, and the
+  mapping comes back during the transfer. The KV of a short prompt arrives before
+  that is done and still waits for most of it. The MLX setting
+  `MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS=250` avoids the wait, and keeps that
+  memory wired while the server is idle. It is off by default.
 - **One import at a time**: a decode node imports one handoff at a time. An
   import takes all its KV blocks at the start. If an active stream then needs a
   block and none is left, the import ends with an error.
@@ -913,11 +920,17 @@ Plan for these when prompts are long:
   that waited 20 seconds has 35 left. A slot that frees up after more than 20
   seconds comes too late, even for a payload whose transfer takes longer than
   that. Size `--max-batch-size` for the expected streams.
-- **Lost prefill node**: a decode node cannot tell a slow link from a prefill node
-  that died after its reservation, because a payload in one frame (or read
-  directly through NIXL) shows no progress before it is complete. The reservation
-  therefore keeps its slot until it expires. It ends sooner if the same prefill
-  node, for example after a restart, asks for a slot while none is free.
+- **Lost prefill node**: a decode node that gets nothing from a prefill node for
+  about 20 seconds after the reservation, or in the middle of the payload, frees
+  the slot and tells the prefill node (issue #4374). It counts the bytes of a
+  frame while they arrive, so a slow link keeps its slot as long as anything
+  arrives, whatever the size of the payload. A frame that has arrived and waits
+  for the decode loop counts too. This works with older prefill nodes. With NIXL,
+  the request to read the payload must come within the same time. A read in
+  progress is not interrupted, so a prefill node that dies during one holds the
+  slot for up to 58 seconds after the reservation. A connection whose frame stops
+  in the middle for 60 seconds is closed. A prefill node that comes back at the
+  same address frees its old slot with its next reservation.
 
 Upgrade prefill and decode nodes together. A decode node without multi-part
 handoffs keeps the one-frame limit, which a newer prefill node learns after it has
@@ -1039,6 +1052,9 @@ including a different wheel for the same release, can fail these checks.
   The worker validates the grant and digest, restores KV and synchronizes
   before acknowledging import and scheduling decode. This is neither RDMA
   nor direct GPU transfer.
+- The source helper has to start and register the payload within about 20
+  seconds of the grant, because nothing reaches the decode node before the
+  descriptor. After that the decode node gives the grant up.
 - A cancelled read retains its budget while draining. The receiver discards
   late data and reaps a timed-out reader before returning capacity. The
   source holds its registration until import acknowledgement or kills

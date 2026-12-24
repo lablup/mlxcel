@@ -46,14 +46,14 @@ use crate::server::prompt_cache::{PromptCacheConfig, PromptCacheStore};
 const BUDGET: usize = 40;
 
 /// Counts draft calls and sets every flag in `leaving` during call `at`.
-struct Leaving {
+pub(super) struct Leaving {
     calls: AtomicUsize,
     at: usize,
     leaving: Vec<Arc<AtomicBool>>,
 }
 
 impl Leaving {
-    fn new(at: usize, leaving: Vec<Arc<AtomicBool>>) -> Self {
+    pub(super) fn new(at: usize, leaving: Vec<Arc<AtomicBool>>) -> Self {
         Self {
             calls: AtomicUsize::new(0),
             at,
@@ -71,7 +71,7 @@ impl Leaving {
 }
 
 /// A batched drafter for the Qwen 3.5 fixture.
-struct WrongDrafter(Leaving);
+pub(super) struct WrongDrafter(pub(super) Leaving);
 
 impl Drafter for WrongDrafter {
     fn bind(&mut self, _: &dyn LanguageModel) -> Result<(), DrafterError> {
@@ -282,14 +282,14 @@ fn a_client_leaving_a_single_request_burst_ends_it() {
 const CANCELLED: &str = "Request cancelled: client disconnected";
 
 /// Sets `MLXCEL_MTP_TICK_SLICE` while it lives.
-struct TickSlice(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+pub(super) struct TickSlice(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
 impl TickSlice {
-    fn set(value: &str) -> Self {
+    pub(super) fn set(value: &str) -> Self {
         let lock = crate::test_support::env_lock::env_lock();
         // SAFETY: the crate-wide env lock is held until the variable is
         // removed again.
-        unsafe { std::env::set_var("MLXCEL_MTP_TICK_SLICE", value) };
+        unsafe { mlxcel_core::native_env::set_native_var("MLXCEL_MTP_TICK_SLICE", value) };
         Self(lock)
     }
 }
@@ -297,7 +297,7 @@ impl TickSlice {
 impl Drop for TickSlice {
     fn drop(&mut self) {
         // SAFETY: as in `set`; the lock is released after this.
-        unsafe { std::env::remove_var("MLXCEL_MTP_TICK_SLICE") };
+        unsafe { mlxcel_core::native_env::remove_native_var("MLXCEL_MTP_TICK_SLICE") };
     }
 }
 
@@ -314,7 +314,7 @@ fn mellum(
 }
 
 /// Queue a chat turn over `tokens` whose history is the first 10.
-fn enqueue_chat(
+pub(super) fn enqueue_chat(
     sched: &mut BatchScheduler,
     tokens: &[i32],
     max_tokens: usize,
@@ -341,7 +341,7 @@ fn enqueue_chat(
     (rx, cancelled)
 }
 
-fn tick(sched: &mut BatchScheduler) {
+pub(super) fn tick(sched: &mut BatchScheduler) {
     match sched.decide_action() {
         BatchSchedulerAction::Prefill(id) => sched.execute_prefill(id),
         BatchSchedulerAction::Decode(ids) => sched.execute_decode_step(&ids),
@@ -406,12 +406,11 @@ fn a_client_leaving_an_mtp_prefill_stops_it_and_leaves_nothing_behind() {
         let next = run_mellum_chat(&mut sched, &turn, Some(&turn[..10]), 8);
         assert!(next.speculative.is_some(), "slice {slice}: MTP serves it");
         assert_eq!(next.cached_tokens, 0);
-        if slice == "1" {
-            assert_eq!(
-                peek_origin(&sched, &store, &turn),
-                Some((SnapshotOrigin::Boundary, 10))
-            );
-        }
+        assert_eq!(
+            peek_origin(&sched, &store, &turn),
+            Some((SnapshotOrigin::Boundary, 10)),
+            "slice {slice}"
+        );
         assert_eq!(completed(&sched), 2);
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -421,8 +420,8 @@ fn a_client_leaving_an_mtp_prefill_stops_it_and_leaves_nothing_behind() {
     }
 }
 
-/// Qwen4-exp is the one target whose run-to-completion burst hands its prefill
-/// a prompt-cache capture. The history snapshot it copied before the client
+/// The same on Qwen4-exp, whose model cuts its prefill pieces and takes the
+/// capture itself: the history snapshot it copied before the client
 /// left is not stored; the same request run to its end stores it.
 #[test]
 fn a_burst_stopped_in_its_prefill_stores_no_captured_history() {

@@ -1817,6 +1817,35 @@ impl Builder {
         Val { name: r, ty }
     }
 
+    /// Expand an i1 predicate to an i32 mask (all ones or zero) before
+    /// broadcasting it across a row for `select_f32_bits`.
+    pub(super) fn bit_mask(&mut self, pred: &Val) -> Val {
+        debug_assert_eq!(pred.ty.elt, "i1");
+        let flag = self.convert(pred, "i32");
+        self.negate(&flag)
+    }
+
+    /// Pick f32 values with a broadcast bit mask. IREE 3.14 on Metal can
+    /// vectorize a row select into an unsupported scalar predicate over
+    /// vector operands. Selecting the bits preserves the chosen value even
+    /// if the other operand is NaN. A missing fallback means positive zero.
+    pub(super) fn select_f32_bits(&mut self, mask: &Val, x: &Val, fallback: Option<&Val>) -> Val {
+        debug_assert_eq!(mask.ty.elt, "i32");
+        debug_assert_eq!(x.ty.elt, "f32");
+        debug_assert_eq!(mask.ty.shape, x.ty.shape);
+        let bits = self.bitcast_convert(x, "i32");
+        let mut selected = self.and(&bits, mask);
+        if let Some(other) = fallback {
+            debug_assert_eq!(other.ty.elt, "f32");
+            debug_assert_eq!(other.ty.shape, x.ty.shape);
+            let inverse = self.logical_not(mask);
+            let bits = self.bitcast_convert(other, "i32");
+            let kept = self.and(&bits, &inverse);
+            selected = self.binary("or", &selected, &kept);
+        }
+        self.bitcast_convert(&selected, "f32")
+    }
+
     // --- reductions --------------------------------------------------------
 
     fn reduce(&mut self, applies: &str, x: &Val, dim: usize, init: &Val) -> Val {
