@@ -80,6 +80,7 @@ use mlxcel_core::drafter::dflash::{DFlashBatchedGenerator, DFlashGenerator, Spec
 use mlxcel_core::generate::{LanguageModel, SamplingConfig};
 use mlxcel_core::generation_policy::seed_key_sequence_if_read;
 use mlxcel_core::sampling::TokenLogprobData;
+use mlxcel_core::speculative::mtp::target::every_row_cancelled;
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::dflash_batched_width::batched_window_is_exact;
@@ -1517,7 +1518,8 @@ pub(crate) type BatchedBurstTokens = Vec<Vec<i32>>;
 /// equal length (window-collector contract) so the `[B, L]` prefill is
 /// byte-identical to B separate `[1, L]` prefills. The drafter binds inside
 /// `run_batched`, as on the B = 1 path. `row_cancel` holds one flag per row,
-/// or nothing when no row can be cancelled.
+/// or nothing when no row can be cancelled; when all of them are set before or
+/// after the prefill forward, the run ends as [`BurstOutcome::Cancelled`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_dflash_batched_on_target<T>(
     target: &T,
@@ -1585,6 +1587,17 @@ where
     }
     let prompt_arr =
         mlxcel_core::from_slice_i32(&flat_prompt, &[batch_size as i32, prompt_len as i32]);
+    // The whole window is one forward, so a window every client left can end
+    // only before and after it (issue #4403). It ends as cancelled, not back to
+    // classic decode, which would prefill the same prompts again.
+    let every_client_left = |slot: &mut WorkerDrafterSlot, drafter: Box<dyn Drafter>| {
+        slot.restore_unused(drafter);
+        tracing::info!("DFlash window stopped at its prefill: every request was cancelled");
+        BurstOutcome::Cancelled
+    };
+    if every_row_cancelled(&row_cancel) {
+        return Err(every_client_left(drafter_slot, owned_drafter));
+    }
     let verify_out =
         target.prefill_forward_with_capture_layers(&prompt_arr, &mut caches, &capture_layer_ids);
 
@@ -1600,6 +1613,12 @@ where
         &[0, last_row, 0],
         &[logits_shape[0], last_row + 1, vocab],
     );
+    // MLX is lazy: this is where the forward runs, as the sampler's read would
+    // make it do.
+    mlxcel_core::eval(&last_logits);
+    if every_row_cancelled(&row_cancel) {
+        return Err(every_client_left(drafter_slot, owned_drafter));
+    }
     let first_bonus_per_row =
         mlxcel_core::sampling::sample_seed_rows_alone(&last_logits, sampling, prompts);
     // Target prefill done, first bonus sampled: round 0 starts here.
