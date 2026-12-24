@@ -194,3 +194,58 @@ fn unified_margin_matches_the_device_margin_when_nothing_else_holds_memory() {
         compute_memory_plan(discrete).expect("fits").kv_budget_bytes
     );
 }
+
+#[test]
+fn unified_margin_fits_the_measured_gb10_startup_that_was_refused() {
+    // The figures of the refused start in issue #4312, not rounded: 34.36 GiB
+    // free of 119.70 GiB and a 12.82 GiB need at 0.75.
+    let gib = |value: f64| (value * GB as f64) as u64;
+    let measured = MemoryPlanInputs {
+        total_bytes: gib(119.70),
+        free_bytes: gib(34.36),
+        utilization: 0.75,
+        active_after_load_bytes: gib(17.66),
+        activation_peak_bytes: gib(0.91),
+        workspace_bytes: gib(0.04),
+        cache_limit_bytes: gib(2.0),
+        kv_need_bytes: gib(12.82),
+        unified_memory: true,
+    };
+    let plan = compute_memory_plan(measured).expect("the 0.75 plan fits what is free");
+    assert!(plan.kv_budget_bytes >= measured.kv_need_bytes);
+    let refused = compute_memory_plan(MemoryPlanInputs {
+        unified_memory: false,
+        ..measured
+    })
+    .unwrap_err();
+    assert!(refused.contains("only 2.40 GiB"), "{refused}");
+}
+
+#[test]
+fn unified_margin_never_exceeds_the_device_margin() {
+    // `MemAvailable` can count reclaimable pages the loaded weights are also
+    // charged for, so free plus the weights may pass the device total. The
+    // reachable memory is capped there: the margin stays the device margin.
+    let overlapping = MemoryPlanInputs {
+        free_bytes: 130 * GB,
+        ..shared_unified_host(0.75)
+    };
+    let from_free = |inputs| {
+        compute_memory_plan(inputs)
+            .expect("fits")
+            .kv_from_free_bytes
+            .expect("free memory is known")
+    };
+    assert_eq!(
+        from_free(overlapping),
+        from_free(MemoryPlanInputs {
+            unified_memory: false,
+            ..overlapping
+        })
+    );
+    // At utilization 1 nothing is held back beyond the plan itself.
+    assert_eq!(
+        from_free(shared_unified_host(1.0)),
+        34 * GB - 2 * GB - GB / 32
+    );
+}
