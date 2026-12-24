@@ -1458,15 +1458,27 @@ impl Qwen4ExpModel {
     /// `speculative_bench` MTP arm, and the server DFlash target
     /// (`DFlashTargetModel::exactness_allows` for `Qwen4ExpVLModel`, on every
     /// backend since #4291), whose verify block is this forward plus
-    /// side-branch tap captures.
+    /// side-branch tap captures, and its `b1_exact_widths` for the narrower
+    /// width (issue #4400).
     pub fn mtp_exactness_allows(&self, block_size: usize) -> bool {
-        let key = ProbeKey {
+        mtp_exactness_gate(self.mtp_probe_key(block_size), || {
+            self.probe_block_chain_exactness(block_size)
+        })
+    }
+
+    /// The verdict-cache key [`Self::mtp_exactness_allows`] memoizes
+    /// `block_size` under.
+    ///
+    /// Used by: [`Self::mtp_exactness_allows`] and the server DFlash target's
+    /// `b1_exact_widths` for `Qwen4ExpVLModel`, which tells the first probe of
+    /// a width from a memoized verdict (issue #4400).
+    pub(crate) fn mtp_probe_key(&self, block_size: usize) -> ProbeKey {
+        ProbeKey {
             family: crate::models::speculative_exactness::ProbeFamily::Qwen4Exp,
             block_size: block_size as u32,
             hidden_size: self.config.raw.hidden_size as u32,
             num_hidden_layers: self.config.raw.num_hidden_layers as u32,
-        };
-        mtp_exactness_gate(key, || self.probe_block_chain_exactness(block_size))
+        }
     }
 
     /// Measure whether a `block_size`-wide verify forward is byte-identical

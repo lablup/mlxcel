@@ -535,6 +535,54 @@ fn the_width_policy_adapts_only_over_the_widths_probed_off_metal() {
     }
 }
 
+/// A narrower width whose own probe fails is left out of the list the round
+/// loop gets, while the requested width, which the burst's gate passed, stays
+/// (issue #4400): the loop then verifies only the requested width and runs a
+/// budget-narrowed last round as classic steps. A narrower width that passes
+/// stays, and the requested width is never re-asked.
+#[test]
+fn a_narrower_width_whose_probe_fails_is_never_listed() {
+    use crate::server::batch::dflash_target::exact_listed_widths;
+    for (requested, listed) in [(3, vec![2, 3]), (8, vec![2, 8])] {
+        let mut asked = Vec::new();
+        let widths = exact_listed_widths(listed.clone(), requested, |width| {
+            asked.push(width);
+            width != 2
+        });
+        assert_eq!(widths, vec![requested], "requested {requested}");
+        assert_eq!(
+            asked,
+            vec![2],
+            "requested {requested}: only width 2 is probed"
+        );
+        let widths = exact_listed_widths(listed.clone(), requested, |_| true);
+        assert_eq!(
+            widths, listed,
+            "requested {requested}: a passing width 2 stays"
+        );
+    }
+    let widths = exact_listed_widths(vec![2], 2, |_| {
+        panic!("the requested width is not re-asked")
+    });
+    assert_eq!(widths, vec![2]);
+}
+
+/// Only a verify block's taps submit each layer for evaluation as it is
+/// built, and only off Metal (issue #4400): a prefill keeps its submission per
+/// piece, and Metal the single submission per block it was measured with.
+#[test]
+fn only_a_verify_block_off_metal_submits_each_layer() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let verify = super::LayerTaps::new(&TAPS, true, None);
+    let prefill = super::LayerTaps::new(&TAPS, false, Some(4));
+    assert_eq!(
+        verify.submits_each_layer(),
+        !mlxcel_core::metal_is_available(),
+        "a verify block submits each layer off Metal only"
+    );
+    assert!(!prefill.submits_each_layer(), "a prefill is unchanged");
+}
+
 /// Off Metal the round loop runs one-row classic steps for this target: when
 /// the width policy finds that no draft pays for its verify round, and when
 /// the token budget narrows the last round below the probed width. Such a

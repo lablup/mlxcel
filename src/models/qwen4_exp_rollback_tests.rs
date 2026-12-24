@@ -105,8 +105,10 @@ fn assert_differs(label: &str, actual: &MlxArray, expected: &MlxArray) {
 /// single row takes, so no multi-row block can match the chain under it.
 /// The block-versus-chain tests run under the same switch and restore it.
 ///
-/// Used by: this module's block-versus-chain tests and the DFlash tap test
-/// (`dflash::tests::dflash_verify_taps_match_chained_steps`).
+/// Used by: this module's block-versus-chain tests and the DFlash tests
+/// (`dflash::tests::dflash_verify_taps_match_chained_steps`,
+/// `dflash_verify_logits_match_the_probed_verify_forward` and
+/// `the_width_policy_adapts_only_over_the_widths_probed_off_metal`).
 pub(super) struct QmvWideOff {
     previous: bool,
 }
