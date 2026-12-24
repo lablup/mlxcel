@@ -265,17 +265,19 @@ pub struct TextConfig {
     pub final_logit_softcapping: Option<f32>,
     #[serde(default)]
     pub use_double_wide_mlp: bool,
-    /// Gemma 4 Unified blockwise bidirectional attention selector.
+    /// Blockwise bidirectional attention selector.
     ///
-    /// When set to `"vision"` (the only value emitted by current
-    /// `gemma4_unified` checkpoints), image/video token spans attend
-    /// bidirectionally *within each contiguous span* during prefill, while
-    /// everything else stays causal/windowed. `None`/absent (the value on
-    /// every `gemma4`/`gemma4_text` checkpoint) preserves the standard
-    /// fully-causal behaviour. The blockwise overlay itself is driven by the
-    /// `bidirectional_block_ids` argument passed into
-    /// [`Gemma4TextModel::forward_with_speculative_sinks`]; this flag only
-    /// records the checkpoint's intent.
+    /// When set to `"vision"`, image/video token spans attend bidirectionally
+    /// *within each contiguous span* on the sliding-window layers during
+    /// prefill (full-attention layers stay causal, matching transformers'
+    /// `create_masks_for_vision_model`), while everything else stays
+    /// causal/windowed. The `gemma4_unified` (12B) checkpoints emit
+    /// `"vision"`, and the `gemma4` VL checkpoints (31B, 26B-A4B) do too —
+    /// E2B/E4B and the DiffusionGemma masks leave it unset/unchanged. The
+    /// blockwise overlay itself is driven by the `bidirectional_block_ids`
+    /// argument passed into [`Gemma4TextModel::forward_with_speculative_sinks`];
+    /// this flag records the checkpoint's intent and gates block-id derivation
+    /// on both runtimes (`vision_block_ids_array`).
     #[serde(default)]
     pub use_bidirectional_attention: Option<String>,
     #[serde(default)]
@@ -626,6 +628,30 @@ fn get_weight_copy(weights: &WeightMap, name: &str) -> Result<UniquePtr<MlxArray
         .get(name)
         .map(|w| mlxcel_core::copy(w))
         .ok_or_else(|| format!("Weight not found: {}", name))
+}
+
+/// Apply the Gemma 4 blockwise bidirectional overlay to the two mask families.
+///
+/// Only the sliding-window mask is overlaid: transformers
+/// (`create_masks_for_vision_model`) opens the image block on
+/// `sliding_attention` layers and keeps `full_attention` causal, and both Gemma
+/// 4 model types follow that rule (#4273). `None` block ids, decode (`l == 1`)
+/// or a `None` mask are byte-identical no-ops.
+fn overlay_vision_blocks(
+    global_mask: Option<UniquePtr<MlxArray>>,
+    sliding_mask: Option<UniquePtr<MlxArray>>,
+    bidirectional_block_ids: Option<&MlxArray>,
+    l: i32,
+) -> (Option<UniquePtr<MlxArray>>, Option<UniquePtr<MlxArray>>) {
+    match bidirectional_block_ids {
+        Some(block_ids) if l > 1 => (
+            global_mask,
+            sliding_mask
+                .as_ref()
+                .map(|m| overlay_block_bidirectional(m.as_ref().unwrap(), block_ids)),
+        ),
+        _ => (global_mask, sliding_mask),
+    }
 }
 
 /// Overlay a blockwise bidirectional span onto an additive attention mask.
@@ -4653,24 +4679,20 @@ impl Gemma4TextModel {
             (global_mask, sliding_mask)
         };
 
-        // Gemma 4 Unified blockwise bidirectional overlay. When the caller
-        // (the `gemma4_unified` runtime) supplies per-position vision block
-        // ids during prefill, allow bidirectional attention *within* each
-        // image/video span on both the full-attention and sliding-window base
-        // masks. Text↔text, text↔vision and cross-block pairs keep the causal
-        // (and, for sliding layers, windowed) base value. Decode (`l == 1`)
-        // leaves the masks `None` and is unaffected.
-        let (mut global_mask, mut sliding_mask) = match bidirectional_block_ids {
-            Some(block_ids) if l > 1 => (
-                global_mask
-                    .as_ref()
-                    .map(|m| overlay_block_bidirectional(m.as_ref().unwrap(), block_ids)),
-                sliding_mask
-                    .as_ref()
-                    .map(|m| overlay_block_bidirectional(m.as_ref().unwrap(), block_ids)),
-            ),
-            _ => (global_mask, sliding_mask),
-        };
+        // Gemma 4 blockwise bidirectional overlay. When the caller (the
+        // `gemma4_unified` runtime, or the `gemma4` VLM runtime for a
+        // checkpoint whose `use_bidirectional_attention` selects `"vision"`)
+        // supplies per-position vision block ids during prefill, allow
+        // bidirectional attention *within* each image/video span on the
+        // sliding-window base mask only. Full-attention layers stay causal:
+        // transformers opens the image block on `sliding_attention` layers and
+        // keeps `full_attention` causal (`create_masks_for_vision_model`), and
+        // this is the rule both Gemma 4 model types follow (#4273).
+        // Text↔text, text↔vision and cross-block pairs keep the causal (and,
+        // for sliding layers, windowed) base value. Decode (`l == 1`) leaves
+        // the masks `None` and is unaffected.
+        let (mut global_mask, mut sliding_mask) =
+            overlay_vision_blocks(global_mask, sliding_mask, bidirectional_block_ids, l);
 
         // KV-shared tail trim (issue #2410). The last `num_kv_shared_layers`
         // layers read K/V from an earlier layer and write nothing to the
@@ -8191,6 +8213,72 @@ mod gemma4_unified_mask_tests {
         );
         // Backward (3 -> 1) is allowed only by causality, not by same-block.
         assert_eq!(mask_at(&out, 3, 1), 0.0);
+    }
+
+    #[test]
+    fn overlay_vision_blocks_opens_only_the_sliding_mask() {
+        // #4273: transformers (`create_masks_for_vision_model`) opens the image
+        // block on the sliding layers and keeps full-attention layers causal.
+        let base = create_causal_mask(4, 0);
+        let block_ids = mlxcel_core::from_slice_i32(&[-1, 0, 0, -1], &[4]);
+        let (global, sliding) = overlay_vision_blocks(
+            Some(mlxcel_core::copy(&base)),
+            Some(mlxcel_core::copy(&base)),
+            Some(&block_ids),
+            4,
+        );
+        let global = global.expect("full-attention mask stays present");
+        let sliding = sliding.expect("sliding mask stays present");
+        mlxcel_core::eval(&global);
+        mlxcel_core::eval(&sliding);
+        let blocked = |v: f32| v.is_infinite() && v < 0.0;
+
+        // The sliding mask opens the image block in both directions.
+        assert_eq!(mask_at(&sliding, 1, 2), 0.0, "sliding opens 1 -> 2");
+        assert_eq!(mask_at(&sliding, 2, 1), 0.0, "sliding keeps 2 -> 1");
+        // Full-attention stays causal: image row 1 cannot see row 2.
+        assert!(
+            blocked(mask_at(&global, 1, 2)),
+            "full-attention stays causal inside an image"
+        );
+        assert_eq!(mask_at(&global, 2, 1), 0.0);
+        // Text rows stay causal in both families.
+        assert!(blocked(mask_at(&sliding, 0, 1)));
+        assert!(blocked(mask_at(&global, 0, 1)));
+    }
+
+    #[test]
+    fn overlay_vision_blocks_is_a_noop_without_ids_or_on_decode() {
+        let base = create_causal_mask(4, 0);
+        let block_ids = mlxcel_core::from_slice_i32(&[-1, 0, 0, -1], &[4]);
+        let blocked = |v: f32| v.is_infinite() && v < 0.0;
+
+        // No block ids: both masks stay causal.
+        let (global, sliding) = overlay_vision_blocks(
+            Some(mlxcel_core::copy(&base)),
+            Some(mlxcel_core::copy(&base)),
+            None,
+            4,
+        );
+        let global = global.expect("mask present");
+        let sliding = sliding.expect("mask present");
+        mlxcel_core::eval(&global);
+        mlxcel_core::eval(&sliding);
+        assert!(blocked(mask_at(&global, 1, 2)));
+        assert!(blocked(mask_at(&sliding, 1, 2)));
+
+        // Decode (l == 1) never overlays even when ids are supplied.
+        let one = create_causal_mask(1, 0);
+        let (global, sliding) = overlay_vision_blocks(
+            Some(mlxcel_core::copy(&one)),
+            Some(mlxcel_core::copy(&one)),
+            Some(&block_ids),
+            1,
+        );
+        assert!(global.is_some() && sliding.is_some());
+        // A `None` mask is passed through untouched.
+        let (global, sliding) = overlay_vision_blocks(None, None, Some(&block_ids), 4);
+        assert!(global.is_none() && sliding.is_none());
     }
 
     // [1, H, n, D] K/V tensor; only the key axis (n) matters here.

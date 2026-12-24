@@ -682,3 +682,74 @@ fn vl_without_per_layer_table_sets_no_per_layer_inputs() {
     model.bind_per_layer_inputs_to_sequence(seq);
     assert!(model.take_per_layer_inputs_for_sequence(seq).is_none());
 }
+
+/// #4273 item 2: a `gemma4` VL checkpoint whose `use_bidirectional_attention`
+/// is `"vision"` passes vision block ids from `forward_layer_state` to the text
+/// model, so the sliding layers open the image block during prefill.
+#[test]
+fn vl_bidirectional_vision_passes_block_ids_from_forward_layer_state() {
+    let _cpu = cpu_guard();
+    let run = |bidirectional: bool| -> Vec<f32> {
+        let mut weights = WeightMap::new();
+        let mut rng = Lcg(0x4273_0000_0000_0001);
+        insert_vision_tower(&mut weights, &mut rng, "vision_tower");
+        rng.insert(
+            &mut weights,
+            "embed_vision.embedding_projection.weight",
+            &[HIDDEN as i32, VISION_HIDDEN as i32],
+            0.2,
+        );
+        let tower =
+            Gemma4VisionModel::from_weights(&weights, "vision_tower", &tiny_vision_config(), 64, 4)
+                .expect("tiny vision tower loads");
+        let embed_vision = Gemma4MultimodalEmbedder::from_weights(
+            &weights,
+            "embed_vision",
+            VISION_HIDDEN,
+            1e-6,
+            64,
+            4,
+        )
+        .expect("tiny vision embedder loads");
+        let text = if bidirectional {
+            crate::models::gemma4_tests::build_vision_bidirectional_fixture_wrapper()
+        } else {
+            crate::models::gemma4_tests::build_per_layer_fixture_wrapper()
+        };
+        let model = Gemma4VLModel::new(
+            text,
+            tower,
+            embed_vision,
+            Gemma4Processor::new(2, IMAGE_TOKENS, 1),
+            IMAGE_TOKEN,
+            0,
+            1,
+        );
+        assert_eq!(
+            model.use_bidirectional_vision, bidirectional,
+            "the fixture's use_bidirectional_attention == \"vision\" must arm the overlay"
+        );
+
+        let mut ids = vec![2];
+        ids.extend(std::iter::repeat_n(IMAGE_TOKEN, IMAGE_TOKENS));
+        ids.push(3);
+        let input_ids = mlxcel_core::from_slice_i32(&ids, &[1, ids.len() as i32]);
+        let embeds = model
+            .get_input_embeddings(&input_ids, &[image_input(0.0)])
+            .inputs_embeds;
+        let request = mlxcel_core::cache::LayerStateForward::tokens(&input_ids)
+            .with_embeddings(Some(&embeds));
+        let mut rows = model.make_layer_state().expect("layer state");
+        let mut row_slices: Vec<&mut [mlxcel_core::cache::LayerState]> = vec![&mut rows[..]];
+        let out = LanguageModel::forward_layer_state(&model, &request, &mut row_slices)
+            .expect("layer-state forward succeeds");
+        values(&out)
+    };
+
+    let overlaid = run(true);
+    let causal = run(false);
+    assert!(
+        max_abs_diff(&overlaid, &causal) > 1e-6,
+        "bidirectional vision forward must differ from the causal one"
+    );
+}

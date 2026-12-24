@@ -16,7 +16,10 @@
 
 use crate::models::gemma4::overlay_block_bidirectional;
 
-use super::{UnifiedTokenIds, compute_vision_block_ids, derive_mm_token_type_ids, token_type};
+use super::{
+    UnifiedTokenIds, compute_vision_block_ids, derive_mm_token_type_ids, token_type,
+    vision_block_ids_array,
+};
 
 const IDS: UnifiedTokenIds = UnifiedTokenIds {
     image: 258_880,
@@ -140,5 +143,43 @@ fn mask_overlay_with_audio_matches_image_only() {
     assert!(
         blocked(at(4, 5)),
         "audio token keeps the causal mask to later audio tokens",
+    );
+}
+
+#[test]
+fn vision_block_ids_array_matches_the_host_derivation() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    // text img img text video text (video is one contiguous block)
+    let ids = vec![1, 258_880, 258_880, 5, 258_884, 9];
+    let host = compute_vision_block_ids(&ids, IDS, true).expect("vision present");
+    let tensor = mlxcel_core::from_slice_i32(&ids, &[1, ids.len() as i32]);
+    let array = vision_block_ids_array(&tensor, IDS.image, IDS.video, true)
+        .expect("vision present on the tensor path");
+    mlxcel_core::eval(&array);
+    let got: Vec<i32> = (0..ids.len() as i32)
+        .map(|i| {
+            let scalar = mlxcel_core::slice(&array, &[i], &[i + 1]);
+            mlxcel_core::item_i32(&scalar)
+        })
+        .collect();
+    assert_eq!(got, host);
+    assert_eq!(got, vec![-1, 0, 0, -1, 1, -1]);
+}
+
+#[test]
+fn vision_block_ids_array_declines_when_the_overlay_is_off_or_text_only() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let ids = vec![1, 258_880, 258_880, 5];
+    let tensor = mlxcel_core::from_slice_i32(&ids, &[1, ids.len() as i32]);
+    assert!(
+        vision_block_ids_array(&tensor, IDS.image, IDS.video, false).is_none(),
+        "a checkpoint without use_bidirectional_attention == \"vision\" never builds block ids"
+    );
+    let text_only = mlxcel_core::from_slice_i32(&[1, 2, 3], &[1, 3]);
+    assert!(vision_block_ids_array(&text_only, IDS.image, IDS.video, true).is_none());
+    let single = mlxcel_core::from_slice_i32(&[258_880], &[1, 1]);
+    assert!(
+        vision_block_ids_array(&single, IDS.image, IDS.video, true).is_none(),
+        "decode (seq_len == 1) never builds block ids"
     );
 }

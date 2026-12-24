@@ -96,6 +96,70 @@ pub fn compute_vision_block_ids(
     Some(block_ids)
 }
 
+/// Build the per-position vision block-id array (`INT32`, shape `[seq_len]`)
+/// for the blockwise bidirectional overlay, or `None` when the overlay must
+/// be disabled.
+///
+/// Shared by the `gemma4` (`31B`/`26B-A4B`, [`crate::vision::gemma4_vl`]) and
+/// `gemma4_unified` (`12B`) runtimes so both derive the same blocks from the
+/// image/video placeholders. Enabled only for a single-row prefill
+/// (`seq_len > 1`, batch 1) that carries at least one image or video token and
+/// a checkpoint whose `use_bidirectional_attention` selects `"vision"`. Each
+/// contiguous image/video run gets a distinct non-negative id; every other
+/// position is `-1`.
+pub fn vision_block_ids_array(
+    input_ids: &mlxcel_core::MlxArray,
+    image_token_id: i32,
+    video_token_id: i32,
+    use_bidirectional: bool,
+) -> Option<mlxcel_core::UniquePtr<mlxcel_core::MlxArray>> {
+    if !use_bidirectional {
+        return None;
+    }
+    let shape = mlxcel_core::array_shape(input_ids);
+    let seq_len = *shape.last()?;
+    // Single-row prefill only (batch 1). Batched VLM prefill re-enters one
+    // row at a time, so a >2-D or multi-row tensor is not handled here.
+    if seq_len <= 1 || (shape.len() == 2 && shape[0] != 1) || shape.len() > 2 {
+        return None;
+    }
+
+    let ids = mlxcel_core::astype(input_ids, mlxcel_core::dtype::INT32);
+    let ids = mlxcel_core::reshape(&ids, &[seq_len]);
+
+    let image = mlxcel_core::from_slice_i32(&[image_token_id], &[1]);
+    let video = mlxcel_core::from_slice_i32(&[video_token_id], &[1]);
+    let is_image = mlxcel_core::equal(&ids, &image);
+    let is_video = mlxcel_core::equal(&ids, &video);
+    let is_vision = mlxcel_core::logical_or(&is_image, &is_video);
+
+    // Gate: vision present. Reduce to a scalar.
+    let is_vision_i32 = mlxcel_core::astype(&is_vision, mlxcel_core::dtype::INT32);
+    let vision_count = mlxcel_core::item_i32(&mlxcel_core::sum_all(&is_vision_i32));
+    if vision_count == 0 {
+        return None;
+    }
+
+    // Block-start[i] = is_vision[i] && !is_vision[i-1]. Build the shifted
+    // (previous-position) vision mask by padding a 0 in front and dropping
+    // the last element.
+    let prev_padded = mlxcel_core::pad(&is_vision_i32, &[1, 0], 0.0); // [seq_len + 1]
+    let prev = mlxcel_core::slice(&prev_padded, &[0], &[seq_len]); // [seq_len]
+    let zero = mlxcel_core::from_slice_i32(&[0], &[1]);
+    let prev_off = mlxcel_core::equal(&prev, &zero); // !is_vision[i-1]
+    let start = mlxcel_core::logical_and(&is_vision, &prev_off);
+    let start_i32 = mlxcel_core::astype(&start, mlxcel_core::dtype::INT32);
+
+    // block_num = cumsum(start) (1-based within vision runs).
+    let block_num = mlxcel_core::cumsum(&start_i32, 0, false, true);
+    let one = mlxcel_core::from_slice_i32(&[1], &[1]);
+    let block_id_vision = mlxcel_core::subtract(&block_num, &one); // 0-based
+    let neg_one = mlxcel_core::from_slice_i32(&[-1], &[1]);
+    // Where not vision, use -1.
+    let block_ids = mlxcel_core::where_cond(&is_vision, &block_id_vision, &neg_one);
+    Some(mlxcel_core::astype(&block_ids, mlxcel_core::dtype::INT32))
+}
+
 #[cfg(test)]
 #[path = "gemma4_unified_tests.rs"]
 mod tests;

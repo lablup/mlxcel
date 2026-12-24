@@ -35,6 +35,12 @@ pub struct Gemma4VLModel {
     pub image_token_id: i32,
     pub boi_token_id: i32,
     pub eoi_token_id: i32,
+    /// Video placeholder token id (default 258_884, as in the Unified config).
+    pub video_token_id: i32,
+    /// Whether the checkpoint's `use_bidirectional_attention` selects
+    /// `"vision"` (`TextConfig::uses_bidirectional_vision_attention`).
+    /// Gates the blockwise bidirectional overlay for image/video spans.
+    pub use_bidirectional_vision: bool,
     pub audio_tower: Option<audio::AudioEncoder>,
     pub embed_audio: Option<Gemma4MultimodalEmbedder>,
     pub audio_token_id: i32,
@@ -60,6 +66,9 @@ impl Gemma4VLModel {
         boi_token_id: i32,
         eoi_token_id: i32,
     ) -> Self {
+        let use_bidirectional_vision = text_model
+            .text_config()
+            .uses_bidirectional_vision_attention();
         Self {
             text_model,
             vision_tower,
@@ -68,6 +77,8 @@ impl Gemma4VLModel {
             image_token_id,
             boi_token_id,
             eoi_token_id,
+            video_token_id: 258_884,
+            use_bidirectional_vision,
             audio_tower: None,
             embed_audio: None,
             audio_token_id: 258_881,
@@ -702,11 +713,21 @@ impl LanguageModel for Gemma4VLModel {
         } else {
             None
         };
+        let block_ids = if request.mask.is_none() && request.input_embeddings.is_some() {
+            super::gemma4_unified_mask::vision_block_ids_array(
+                request.input_ids,
+                self.image_token_id,
+                self.video_token_id,
+                self.use_bidirectional_vision,
+            )
+        } else {
+            None
+        };
         self.text_model.forward_layer_state_with_vlm_inputs(
             request,
             rows,
             per_layer_inputs.as_ref().and_then(|arr| arr.as_ref()),
-            None,
+            block_ids.as_ref().and_then(|arr| arr.as_ref()),
         )
     }
 

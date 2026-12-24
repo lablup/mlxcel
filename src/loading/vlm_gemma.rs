@@ -680,6 +680,10 @@ pub(crate) fn load_gemma4_vlm(model_path: &Path) -> Result<LoadedModel> {
             .and_then(|value| value.as_i64())
             .unwrap_or(258_882) as i32,
     );
+    vlm.video_token_id = full_config
+        .get("video_token_id")
+        .and_then(|value| value.as_i64())
+        .unwrap_or(258_884) as i32;
     vlm.set_weight_backing(weight_backing);
 
     // Load audio tower if audio_config is present

@@ -37,6 +37,7 @@ use mlxcel_core::cache::{KVCacheMode, SequenceId, SequenceStateLayout};
 use mlxcel_core::layers::KVCache;
 use mlxcel_core::{MlxArray, UniquePtr};
 
+use super::gemma4_unified_mask::vision_block_ids_array;
 pub use super::gemma4_unified_mask::{
     UnifiedTokenIds, compute_vision_block_ids, derive_mm_token_type_ids, token_type,
 };
@@ -497,56 +498,15 @@ impl Gemma4UnifiedModel {
     /// bidirectional overlay during the embeddings-driven prefill forward, or
     /// `None` when the overlay is disabled.
     ///
-    /// Computed entirely with MLX ops (no full host readback): only the gate
-    /// scalar `has_vision` is read back via `sum_all`.
-    /// Returns a `[seq_len]` int32 array where each contiguous image/video run
-    /// has a distinct non-negative id and every other position is `-1`.
+    /// Delegates to [`crate::vision::gemma4_unified_mask::vision_block_ids_array`]
+    /// so the `gemma4` (31B/26B-A4B) runtime derives the same blocks.
     fn block_ids_array_for(&self, input_ids: &MlxArray) -> Option<UniquePtr<MlxArray>> {
-        if !self.use_bidirectional_vision {
-            return None;
-        }
-        let shape = mlxcel_core::array_shape(input_ids);
-        let seq_len = *shape.last()?;
-        // Single-row prefill only (batch 1). Batched VLM prefill re-enters one
-        // row at a time, so a >2-D or multi-row tensor is not handled here.
-        if seq_len <= 1 || (shape.len() == 2 && shape[0] != 1) || shape.len() > 2 {
-            return None;
-        }
-
-        let ids = mlxcel_core::astype(input_ids, mlxcel_core::dtype::INT32);
-        let ids = mlxcel_core::reshape(&ids, &[seq_len]);
-
-        let image = mlxcel_core::from_slice_i32(&[self.image_token_id], &[1]);
-        let video = mlxcel_core::from_slice_i32(&[self.video_token_id], &[1]);
-        let is_image = mlxcel_core::equal(&ids, &image);
-        let is_video = mlxcel_core::equal(&ids, &video);
-        let is_vision = mlxcel_core::logical_or(&is_image, &is_video);
-
-        // Gate: vision present. Reduce to a scalar.
-        let is_vision_i32 = mlxcel_core::astype(&is_vision, mlxcel_core::dtype::INT32);
-        let vision_count = mlxcel_core::item_i32(&mlxcel_core::sum_all(&is_vision_i32));
-        if vision_count == 0 {
-            return None;
-        }
-
-        // Block-start[i] = is_vision[i] && !is_vision[i-1]. Build the shifted
-        // (previous-position) vision mask by padding a 0 in front and dropping
-        // the last element.
-        let prev_padded = mlxcel_core::pad(&is_vision_i32, &[1, 0], 0.0); // [seq_len + 1]
-        let prev = mlxcel_core::slice(&prev_padded, &[0], &[seq_len]); // [seq_len]
-        let zero = mlxcel_core::from_slice_i32(&[0], &[1]);
-        let prev_off = mlxcel_core::equal(&prev, &zero); // !is_vision[i-1]
-        let start = mlxcel_core::logical_and(&is_vision, &prev_off);
-        let start_i32 = mlxcel_core::astype(&start, mlxcel_core::dtype::INT32);
-
-        // block_num = cumsum(start) (1-based within vision runs).
-        let block_num = mlxcel_core::cumsum(&start_i32, 0, false, true);
-        let one = mlxcel_core::from_slice_i32(&[1], &[1]);
-        let block_id_vision = mlxcel_core::subtract(&block_num, &one); // 0-based
-        let neg_one = mlxcel_core::from_slice_i32(&[-1], &[1]);
-        // Where not vision, use -1.
-        let block_ids = mlxcel_core::where_cond(&is_vision, &block_id_vision, &neg_one);
-        Some(mlxcel_core::astype(&block_ids, mlxcel_core::dtype::INT32))
+        vision_block_ids_array(
+            input_ids,
+            self.image_token_id,
+            self.video_token_id,
+            self.use_bidirectional_vision,
+        )
     }
 }
 

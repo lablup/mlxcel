@@ -38,6 +38,14 @@ pub(crate) fn build_per_layer_fixture_wrapper() -> super::Gemma4Wrapper {
     cache_isolation::build_per_layer_fixture_wrapper()
 }
 
+/// The same tiny 3-layer per-layer-input fixture with
+/// `use_bidirectional_attention: "vision"` set, so the Gemma 4 VL runtime
+/// derives vision block ids and opens the sliding-layer image block (#4273
+/// item 2). Shared with the `gemma4_per_layer_merge_tests` wiring test.
+pub(crate) fn build_vision_bidirectional_fixture_wrapper() -> super::Gemma4Wrapper {
+    cache_isolation::build_vision_bidirectional_fixture_wrapper()
+}
+
 /// Re-export the tiny synthetic 1-layer Gemma 4 wrapper builder so sibling
 /// test modules (e.g. `gemma4_mtp_target_tests`) can drive the *real*
 /// speculative forward against a hermetic in-process model instead of
@@ -277,6 +285,20 @@ mod cache_isolation {
     /// per-layer-input projection-order tests (#4273 item 3).
     pub(crate) fn build_per_layer_fixture_wrapper() -> Gemma4Wrapper {
         build_native_batch_wrapper()
+    }
+
+    pub(crate) fn build_vision_bidirectional_fixture_wrapper() -> Gemma4Wrapper {
+        let mut args = make_native_batch_args();
+        if let Some(obj) = args.text_config.as_object_mut() {
+            obj.insert(
+                "use_bidirectional_attention".to_string(),
+                serde_json::json!("vision"),
+            );
+        }
+        Gemma4Wrapper::new(
+            Gemma4Model::from_weights(&make_native_batch_weights(), &args)
+                .expect("vision-bidirectional fixture must load"),
+        )
     }
 
     pub(super) fn build_linear_mtp_dispatch_wrapper() -> Gemma4Wrapper {
