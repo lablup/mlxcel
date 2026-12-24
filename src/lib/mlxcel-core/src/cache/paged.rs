@@ -354,6 +354,9 @@ pub(super) use batch_write::hip_decode_scatter_enabled;
 #[path = "paged_prefill_rows.rs"]
 mod prefill_rows;
 
+#[path = "paged_block_runs.rs"]
+mod block_runs;
+
 #[path = "paged_fp8.rs"]
 pub(super) mod paged_fp8;
 pub use paged_fp8::{PagedKvDtype, PagedKvScale, validate_paged_kv_scales};
@@ -1960,6 +1963,13 @@ impl PagedBlockPool {
     /// Evaluate the slabs of `layers` and wait for them, reporting a failure
     /// instead of aborting.
     ///
+    /// This first waits for the work already submitted, such as a decode step.
+    /// While that runs it holds every slab it reads, so each pending
+    /// `slice_update` would copy a whole slab (#4374). Afterwards MLX writes a
+    /// slab in place exactly when nothing else refers to it, and an unevaluated
+    /// reader still gets its copy: the wait changes the cost, never a value.
+    /// It takes no extra time, because the writes would queue behind that work.
+    ///
     /// Used by: the decode role's handoff import
     /// (`BatchScheduler::step_handoff_import`)
     pub fn try_eval_layers(&self, layers: std::ops::RangeInclusive<usize>) -> Result<(), String> {
@@ -1969,6 +1979,7 @@ impl PagedBlockPool {
             .flatten()
             .filter_map(|slab| slab.as_ref())
             .collect();
+        ffi::try_synchronize_default().map_err(|e| e.what().to_string())?;
         crate::try_eval_all(&slabs).map_err(|e| e.what().to_string())
     }
 
@@ -1994,18 +2005,7 @@ impl PagedBlockPool {
         let n_new = last_abs - first_abs;
         let first_block = (first_abs / block_size) as usize;
         let last_block = ((last_abs - 1) / block_size) as usize;
-        // Freed rows are pushed in release order and popped last-in first-out,
-        // so a span drawing on rows a finished sequence released gets them in
-        // descending order and every block becomes its own run: 17 writes per
-        // layer and side for a 525-token prompt instead of one, about 8600
-        // copy launches for four admitted prompts on Gemma 4 31B and a 100 ms
-        // eager step after the prefill. Popping the smallest free row first
-        // (the list kept in descending order) hands the span ascending rows,
-        // so recycled rows that were contiguous merge again.
-        let free = &mut self.free_rows[layer_idx];
-        if !free.is_sorted_by(|a, b| a >= b) {
-            free.sort_unstable_by(|a, b| b.cmp(a));
-        }
+        self.sort_free_rows(layer_idx);
         // (slab, first token row in the slab, first prefill token, length)
         let mut runs: Vec<(usize, i32, i32, i32)> = Vec::new();
         for block_index in first_block..=last_block {
@@ -2994,6 +2994,26 @@ impl PagedBlockPool {
     /// native-kernel selector, #331).
     pub fn slab_count(&self, layer_idx: usize) -> usize {
         self.pool_k.get(layer_idx).map(Vec::len).unwrap_or(0)
+    }
+
+    /// Make [`Self::assign_row`] hand out the free rows of `layer_idx` in
+    /// ascending order, for a write that merges consecutive rows.
+    ///
+    /// Freed rows are pushed in release order and popped last-in first-out,
+    /// so a span drawing on rows a finished sequence released gets them in
+    /// descending order and every block becomes its own run: 17 writes per
+    /// layer and side for a 525-token prompt instead of one, about 8600
+    /// copy launches for four admitted prompts on Gemma 4 31B and a 100 ms
+    /// eager step after the prefill. Popping the smallest free row first
+    /// (the list kept in descending order) hands the span ascending rows,
+    /// so recycled rows that were contiguous merge again.
+    ///
+    /// Used by: `write_prefill_runs`, `write_blocks`
+    fn sort_free_rows(&mut self, layer_idx: usize) {
+        let free = &mut self.free_rows[layer_idx];
+        if !free.is_sorted_by(|a, b| a >= b) {
+            free.sort_unstable_by(|a, b| b.cmp(a));
+        }
     }
 
     /// Resolve the physical pool row for `block_id` on `layer_idx`, assigning

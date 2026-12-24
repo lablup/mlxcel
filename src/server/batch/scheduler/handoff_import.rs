@@ -29,7 +29,7 @@ use bytes::Bytes;
 use super::*;
 use crate::distributed::disaggregated::handoff_impl::{HandoffShape, allocate_handoff_sequence};
 use crate::distributed::kv_cache_serde::{
-    CacheIngestLimits, CacheMetadata, RawTensorData, deserialize, reconstruct_mlx_array,
+    CacheIngestLimits, CacheMetadata, RawTensorData, deserialize, reconstruct_stacked_mlx_array,
     validate_paged_payload, validate_raw_tensor,
 };
 use crate::server::batch::generation_bounds::GenerationBounds;
@@ -357,19 +357,26 @@ impl BatchScheduler {
         let mut written = 0;
         let mut layers = None;
         while written < STEP_BYTES
-            && let Some((layer, origin)) = import.restore.next_block()
+            && let Some((layer, origins)) = import.restore.next_blocks()
         {
-            let (keys, values) = import
-                .blocks
-                .remove(&origin.as_u64())
-                .ok_or_else(|| anyhow::anyhow!("the handoff has no contents for block {origin}"))?;
-            written += keys.data.len() + values.data.len();
+            let (mut keys, mut values) = (Vec::new(), Vec::new());
+            for origin in origins {
+                let (k, v) = import.blocks.remove(&origin.as_u64()).ok_or_else(|| {
+                    anyhow::anyhow!("the handoff has no contents for block {origin}")
+                })?;
+                written += k.data.len() + v.data.len();
+                keys.push(k);
+                values.push(v);
+                if written >= STEP_BYTES {
+                    break;
+                }
+            }
             let (keys, values) = (
-                reconstruct_mlx_array(&keys)?,
-                reconstruct_mlx_array(&values)?,
+                reconstruct_stacked_mlx_array(&keys)?,
+                reconstruct_stacked_mlx_array(&values)?,
             );
             let before = slabs(pool, layer);
-            pool.restore_next_block(id, &mut import.restore, &keys, &values)
+            pool.restore_next_blocks(id, &mut import.restore, &keys, &values)
                 .map_err(anyhow::Error::msg)?;
             layers = Some((layers.map_or(layer, |(first, _)| first), layer));
             // A new slab is filled with zeros, and it can be far larger than

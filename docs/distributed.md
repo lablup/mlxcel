@@ -895,15 +895,18 @@ Plan for these when prompts are long:
   is reading.
 - **Import**: the decode node writes the KV into its pool in steps of about
   32 MiB, with a decode step for its active streams after each (issue #4353). The
-  pause of an active stream therefore does not grow with the prompt. On an M1
-  Ultra with other work running, the longest pause was typically about 0.06
-  seconds at both 0.3 and 0.8 GiB (0.17 at worst), where the same runs without
-  steps paused for up to 0.5 and 0.7 seconds. The pause does grow with the storage
-  of the KV pool, which covers `--ctx-size` and the number of slots, because a
-  step can cost a copy of the storage of each layer it writes. For 0.8 GiB on the
-  same machine, storage for 327,680 tokens instead of 16,384 raised the longest
-  pause from about 0.03 to 0.04 seconds and the import from about 0.3 to 0.75
-  seconds.
+  pause of an active stream therefore does not grow with the prompt. While the
+  node is decoding, the import also hardly depends on the storage of the KV pool,
+  which covers `--ctx-size` and the number of slots (issue #4374). On an M1 Ultra
+  with other work running, 0.8 GiB beside an active stream took about 0.25
+  seconds with storage for 16,384 tokens and 0.3 seconds with storage for
+  327,680. The longest pause was typically 0.03 to 0.07 seconds.
+- **First import after an idle time (macOS)**: after about a second without GPU
+  work, macOS drops the GPU mapping of the KV pool, and the next import or decode
+  step restores it. With storage for 327,680 tokens (38 GB for Qwen3 0.6B) this
+  added about 0.6 seconds to an import of any size. The MLX setting
+  `MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS=250` avoided it in a test, and keeps
+  that memory wired while the server is idle. It is off by default.
 - **One import at a time**: a decode node imports one handoff at a time. An
   import takes all its KV blocks at the start. If an active stream then needs a
   block and none is left, the import ends with an error.
