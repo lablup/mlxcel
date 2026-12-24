@@ -68,3 +68,42 @@ fn non_yarn_rope_parameters_keep_the_plain_rotation() {
     };
     assert!(params.yarn_freqs(128).is_none());
 }
+
+fn load_with_rope(rope: serde_json::Value) -> Result<Ministral3Model, String> {
+    use crate::models::mixed_cache_batched_decode_tests::{dense_config, dense_weights};
+    let mut config = dense_config();
+    config["rope_parameters"] = rope;
+    let args: ModelArgs = serde_json::from_value(config).unwrap();
+    Ministral3Model::from_weights(&dense_weights(), &args)
+}
+
+/// An original context of 0 divides by zero: the model would load and compute
+/// NaN at position 0 and infinity after it.
+#[test]
+fn a_zero_original_context_is_refused_where_it_is_used() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    for rope in [
+        serde_json::json!({"rope_theta": 10000.0, "llama_4_scaling_beta": 0.1,
+            "original_max_position_embeddings": 0}),
+        // YaRN takes the logarithm of the original context.
+        serde_json::json!({"rope_theta": 10000.0, "llama_4_scaling_beta": 0.0,
+            "original_max_position_embeddings": 0, "rope_type": "yarn", "factor": 4.0}),
+    ] {
+        let err = load_with_rope(rope.clone())
+            .err()
+            .unwrap_or_else(|| panic!("{rope} must be refused"));
+        assert!(err.contains("original_max_position_embeddings"), "{err}");
+    }
+}
+
+#[test]
+fn a_zero_beta_scales_nothing_whatever_the_original_context() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    assert_eq!(get_llama4_attn_scale(3, 0, 0.0, 0), [1.0; 3]);
+    load_with_rope(
+        serde_json::json!({"rope_theta": 10000.0, "llama_4_scaling_beta": 0.0,
+            "original_max_position_embeddings": 0}),
+    )
+    .map(|_| ())
+    .unwrap();
+}

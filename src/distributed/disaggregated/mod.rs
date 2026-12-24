@@ -40,6 +40,7 @@ pub mod prefill_scheduler;
 pub mod request_router;
 pub mod serving;
 pub mod serving_protocol;
+mod source;
 pub mod stream_bridge;
 
 pub use benchmark::{

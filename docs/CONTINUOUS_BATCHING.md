@@ -13,6 +13,7 @@ serving roles that split prefill and decode across processes.
   - [Token-exactness: `mlxcel run` and the server](#token-exactness-mlxcel-run-and-the-server)
   - [Seeded sampling does not depend on the batch](#seeded-sampling-does-not-depend-on-the-batch)
   - [One prefill plan, and when a prompt-cache hit reproduces a miss](#one-prefill-plan-and-when-a-prompt-cache-hit-reproduces-a-miss)
+  - [When a long prompt answers differently next to other requests](#when-a-long-prompt-answers-differently-next-to-other-requests)
   - [Decode headroom under a tight budget (`--kv-admission-watermark`)](#decode-headroom-under-a-tight-budget---kv-admission-watermark)
   - [How a chunked prefill shares ticks with decode (`--prefill-grant-interval`)](#how-a-chunked-prefill-shares-ticks-with-decode---prefill-grant-interval)
   - [A per-step token budget (`--max-num-batched-tokens`)](#a-per-step-token-budget---max-num-batched-tokens)
@@ -51,10 +52,10 @@ the speculative burst generators stay in the scheduler. Relevant flags:
 |------|---------|---------|
 | `--parallel N` | 4 | Maximum active (in-flight) sequences; caps the concurrent decode batch. |
 | `--max-batch-size N` | (= `--parallel`) | Maximum sequences decoded together in one batched step. |
-| `--max-batch-prefill N` | 4 | Requests batched into one prefill forward pass (families that support it). |
+| `--max-batch-prefill N` | 4 | Waiting requests taken into one prefill window: one padded forward on families that support it, otherwise one unchunked forward each. It can change greedy text: see [below](#when-a-long-prompt-answers-differently-next-to-other-requests). |
 | `--max-batch-prefill-tokens N` | (derived) | Padded-token budget bounding one batched prefill's transient memory. Unset derives `2 * max_batch_prefill * min(prefill_chunk_size, 512)`; `0` disables the cap. |
 | `--max-queue-depth N` | 32, or the slot count when larger | Maximum queued (not yet admitted) requests. Without the flag the queue holds at least one wave of `--parallel` requests. |
-| `--prefill-chunk-size N` | 2048 alone; 512 with live decode | Token chunk size for both scheduler states when explicitly set. `--batch-size` / `LLAMA_ARG_BATCH` and `MLXCEL_PREFILL_CHUNK` are equivalent overrides. Without one, the scheduler chooses per tick to preserve single-stream TTFT while bounding admission's effect on active decode latency (#2228), and on Metal an idle tick folds a trailing piece shorter than half a chunk into the piece before it (#3052). An explicit value, `2048` included, keeps the plain split, and so does `--max-num-batched-tokens`. |
+| `--prefill-chunk-size N` | 2048 alone; 512 with live decode | Token chunk size for both scheduler states when explicitly set. `--batch-size` / `LLAMA_ARG_BATCH` and `MLXCEL_PREFILL_CHUNK` are equivalent overrides. Without one, the scheduler chooses per tick to preserve single-stream TTFT while bounding admission's effect on active decode latency (#2228), and on Metal an idle tick folds a trailing piece shorter than half a chunk into the piece before it (#3052). An explicit value, `2048` included, keeps the plain split, and so does `--max-num-batched-tokens`. Because the default follows the decode state, it can change greedy text: see [below](#when-a-long-prompt-answers-differently-next-to-other-requests). |
 | `--prefill-grant-interval N` | 16 | Decode ticks a parked chunked prefill yields before it is granted one; bounds an admitted long prompt's time to first token. `0` disables the grant (unbounded wait). Ignored while `--max-num-batched-tokens` is set. |
 | `--max-num-batched-tokens N` | unset | Per-step token budget (vLLM's `max_num_batched_tokens`, env `MLXCEL_MAX_NUM_BATCHED_TOKENS`). Each step decodes every running row and spends the rest of `N` on chunked prefill and admission in the same tick. Unset keeps the tick alternation. See below. |
 | `--kv-admission-watermark F` | 0.01 | Fraction of the paged KV block budget (`0.0` to `0.5`) a prefill admission keeps free while rows are decoding, so they can grow without being preempted. `0` disables it. See below. |
@@ -391,6 +392,54 @@ p95, below the 62.0 ms limit. Five-round idle-server TTFT comparisons placed
 the policy median inside the explicit-2048 null range on both Qwen3-1.7B and
 Llama-3.2-1B. See the
 [raw results and protocol](benchmark_results/versions/v0.8.0.md#adaptive-prefill-chunk-gb10-2026-10-11).
+
+### When a long prompt answers differently next to other requests
+
+At temperature 0 a prompt of more than about 768 tokens can produce one text when it is sent alone and another when it is sent while other requests decode. With the default chunk sizes the two runs cut the prompt differently (pieces of 2048 alone, 512 next to a decoding row), and a different cut is a different partition in the sense of the section above. The result is repeatable, not a race: the same requests differ at the same character on every run.
+
+#4407 measured it on an M3 Ultra with `--parallel 4 --no-kv-unified -c 140000 --no-cache-prompt`, temperature 0 and 160 new tokens. Twelve chat prompts of 1,095 to 8,777 tokens (the count depends on the tokenizer) were sent in three groups of four, once with each group concurrent and once one at a time. The table counts the requests whose concurrent text equals their own one-at-a-time text at the same setting:
+
+| model and decode path | default chunks | `--prefill-chunk-size 2048` | `--prefill-chunk-size 512` |
+|---|---|---|---|
+| `muse-glimmer-30b-4bit`, per-row decode, `MLXCEL_GLIMMER_ROW_INVARIANT=always` | 4 of 12 | 12 of 12 | 12 of 12 |
+| the same, variable unset | 3 of 12 | 12 of 12 | not run |
+| `LFM3-1.7B-MLX-8bit`, per-row decode | 5 of 12 | 12 of 12 | 12 of 12 |
+| `gemma-4-12b-it-4bit`, native batched decode | 1 of 12 | 2 of 12 | 7 of 12 |
+
+On Muse Glimmer the three requests that the server cut the same way in both runs had identical top-five logprobs at all 160 positions, so neither the decode steps nor state shared between requests contributes. `--max-batch-prefill 1` changes nothing for these prompts (4 of 12, the same characters): the logs of these runs show each request prefilled on its own, so a padded batched prefill was not tested.
+
+The first operation that differs is the quantized `k_proj` product of layer 0 (then `v_proj`); its input and the layer's Q are bit-identical. For a narrow output MLX's Metal `qmm_splitk` splits the inner dimension into about `512 / (row tiles * column tiles)` parts and adds the partial sums, so the number of parts, and with it the rounding order, follows the number of rows in the piece: four parts for a 512-row piece of Glimmer's 256-wide K and V, one part from 1,025 rows up. In a 3,054-token prompt this changed 0.01% of the elements of layer 0's K, compared after the head norm (relative difference 3e-5). The difference grows through the 52 layers, and where the text parts the logprobs of the two candidates have moved by at most 0.25, a few bfloat16 steps:
+
+| Glimmer request | gap between the two chosen tokens, alone | shift of that gap between the two cuts |
+|---|---|---|
+| 2,739, 3,278, 5,981 and 8,064 tokens | 0 (tie) | 0.125 |
+| 2,679 tokens | 0 (tie) | 0.25 |
+| 3,612 tokens | 0.0625 | 0.125 |
+| 3,054 tokens | 0.125 | 0.125 |
+| 3,695 tokens | 0.125 | 0.25 |
+
+The two chosen tokens are the top two, except in the 3,054-token request, where the top two tie when it runs alone and the concurrent run takes the third token, 0.125 below them. In every case the gap is no larger than the shift, so these are rounding flips at near-ties and neither text is the wrong one. A teacher-forced trace of the 3,054-token request over 150 positions (`examples/logit_trace`, one piece against 512-token pieces) disagrees at 3 positions, all with a gap of at most 0.125, and at none of the 101 positions with a gap of 2 or more.
+
+To make concurrent and one-at-a-time text agree on a model that reports `decode path: per-row fallback` at startup, fix every input to the cut:
+
+- Set `--prefill-chunk-size` to one value. 2048 and 512 were measured, on Metal only. Do not use `0` for this: it turns chunking off, so a long prompt runs as one forward whose memory grows with its length and which holds every decoding stream until it ends.
+- Add `--no-cache-prompt`, or send `cache_prompt: false` with the request, since a prompt-cache hit is another cut.
+- Add `--max-batch-prefill 1`. When two or more prompts wait together and the first is at most half the `--max-batch-prefill-tokens` budget (2,048 tokens by default), they share one padded forward or each run as one forward, whatever the chunk size. With twelve LFM3 prompts of 1,113 to 2,097 tokens at `--prefill-chunk-size 512`, 9 of 12 concurrent texts matched without this flag and 12 of 12 with it: the three that differed had been prefilled whole while they waited together.
+- Leave `--max-num-batched-tokens` unset, since a token budget sizes the pieces by load.
+
+These settings make concurrent and one-at-a-time runs agree with each other; the text can still differ from what the default setting answers. They also cost latency. The adaptive default exists because no single size is best, as PR #2226 (above) measured with four Llama-3.2-1B streams on GB10 and an 8,192-token prompt admitted next to them. Fixed at 2048, the streams' ITL p95 during the admission was about 128 ms instead of 56 ms at 512, while the admitted prompt's time to first token was 1.9 to 2.1 s instead of 3.8 to 4.1 s. Fixed at 512, a prompt admitted next to decoding streams is cut almost as it is by default (the default runs a remainder of up to 768 tokens as one piece), and a prompt sent to an idle server pays: at 8,192 tokens its time to first token was 15% (Llama-3.2-1B) and 23% (Qwen3-1.7B) higher on GB10 ([ADR 0007](adr/0007-unified-batch-native-engine.md)). Without the prompt cache every chat turn prefills its whole prompt, and with `--max-batch-prefill 1` waiting short prompts prefill one after another.
+
+Those ITL figures come from a 1B model, and the pause grows with the model, because no stream gets a token while a piece runs. In the #4407 runs one piece took this long next to decoding rows (median, server log):
+
+| model | 2048 tokens | 512 tokens |
+|---|---|---|
+| `muse-glimmer-30b-4bit` | 4.6 s | 1.2 s |
+| `gemma-4-12b-it-4bit` | 2.2 s | 0.57 s |
+| `LFM3-1.7B-MLX-8bit` | 0.28 s | 0.08 s |
+
+One client's long prompt pauses every other client's stream this way, once per piece. On a server with several users, 512 keeps the pauses as short as the default does.
+
+On a model that reports `decode path: native batched forward` a fixed chunk is not enough. On Gemma 4 12B with the chunk fixed at 2048 the top-five logprobs of the first token, which the prefill produces, were identical for all twelve requests, and the logprobs first differed at the second token for nine of them and later for the other three. That is the batch-shape effect of #3907 (above), and the text parted at gaps of at most 0.125 that moved by 0.125 or 0.25. There only a server that runs one sequence at a time keeps other requests out of the answer: `--parallel 1 --max-batch-prefill 1 --no-cache-prompt` (read from the scheduler, not measured). Such a server suits one user or a test: every other request waits until the running one finishes, however long its answer is, and requests beyond `--max-queue-depth` are refused. With four clients, [the M1 Ultra measurement above](#serving-throughput-defaults) (Llama 3.1 8B) had a mean time to first token of 3,257 ms at `--parallel 1` against 189 ms batched.
 
 ### Decode headroom under a tight budget (`--kv-admission-watermark`)
 
