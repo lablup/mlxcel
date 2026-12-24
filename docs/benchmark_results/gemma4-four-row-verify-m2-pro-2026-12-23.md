@@ -1,6 +1,6 @@
 # Gemma 4 block-4 verification on M2 Pro
 
-The proposed four-row threshold in [#3401](https://github.com/lablup/mlxcel/issues/3401) failed the MTP byte check on M2 Pro. Keep the existing five-row threshold. The unmodified dispatcher on this GPU also fails when pinned to `MLXCEL_QMV_WIDE=1`, so I measured the rows kernel separately from the earlier `qmv_mma` branch. These measurements cover this generation-14 Pro device. The M1 Ultra in the issue skips the earlier MMA branch. I did not test that device.
+The proposed four-row threshold in [#3401](https://github.com/lablup/mlxcel/issues/3401) failed the MTP byte check on M2 Pro. Keep the existing five-row threshold. The unmodified dispatcher on this GPU also fails when pinned to `MLXCEL_QMV_WIDE=1`, so I measured the rows kernel separately from the earlier `qmv_mma` branch. These measurements cover this generation-14 Pro device. The M1 Ultra in the issue skipped the earlier MMA branch when it was measured (2026-11-24). Since the MLX pin of #3517, `use_qmv_mma` admits this model's larger affine products from four rows on M1 and M2 Ultra, so four-row dispatch on that device has changed since the issue. I did not test it.
 
 ## Setup
 
