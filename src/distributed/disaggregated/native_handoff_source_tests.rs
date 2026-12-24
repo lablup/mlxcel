@@ -351,7 +351,7 @@ fn staggered_renewals_do_not_keep_a_larger_reservation_out() {
     let renew = |leases: &mut Reservations, id: u64| {
         ask_with(leases, id, &first(id % PORTS), |o| o.payload_bytes = 10)
     };
-    for id in 0..PORTS {
+    for id in 1..=PORTS {
         ticket(renew(&mut leases, id));
     }
     let (mut waited, mut served) = (None, 0);
@@ -364,7 +364,7 @@ fn staggered_renewals_do_not_keep_a_larger_reservation_out() {
             waited = Some(0);
         }
         sweep(&mut leases, |_| 0);
-        renew(&mut leases, PORTS + second);
+        renew(&mut leases, PORTS + 1 + second);
         for (peer, answer) in leases.serve_waiting(wall(), Instant::now()) {
             if peer == SECOND {
                 let ticket = ticket(Some(answer));
@@ -454,6 +454,24 @@ fn a_failed_grant_only_delays_its_source() {
         assert_eq!(answered(&mut leases, now), []);
         assert!(leases.failures.is_empty());
     }
+}
+
+/// A failure from before a reservation came does not count against its source.
+#[test]
+fn an_older_failure_does_not_delay_a_source() {
+    let mut leases = node(4096, 8);
+    leases.byte_limit = 24;
+    let large = |leases: &mut Reservations, id, peer: &str| {
+        ask_with(leases, id, peer, |o| o.payload_bytes = 24)
+    };
+    ticket(ask(&mut leases, 1, "10.0.0.3:1"));
+    let lost = ticket(ask(&mut leases, 2, &first(1)));
+    // Its own source remembers the failure, since this one waited by then.
+    assert!(large(&mut leases, 3, &first(2)).is_none());
+    leases.control(&first(1), Control::Cancel(lost)).unwrap();
+    assert!(large(&mut leases, 4, SECOND).is_none());
+    assert!(ask(&mut leases, 5, &first(1)).is_none());
+    served(&mut leases, &first(1));
 }
 
 /// A reservation that got a row but no bytes hears that.
