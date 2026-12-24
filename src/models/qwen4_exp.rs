@@ -1449,8 +1449,8 @@ impl Qwen4ExpModel {
     /// decline log and the `MLXCEL_MTP_ALLOW_INEXACT` override.
     ///
     /// Used by: `speculative_burst::mtp_capable_target`, the offline
-    /// `run_offline_mtp` gate, the CLI and server prompt-lookup gates, the
-    /// `speculative_bench` MTP arm, and the server DFlash target
+    /// `run_offline_mtp` gate, the CLI and server prompt-lookup and full-model
+    /// drafter gates (`qwen4_exp_token_only_gate`), the `speculative_bench` MTP arm, and the server DFlash target
     /// (`DFlashTargetModel::exactness_allows` for `Qwen4ExpVLModel`, on every
     /// backend since #4291), whose verify block is this forward plus
     /// side-branch tap captures.

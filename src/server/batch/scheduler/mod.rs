@@ -1449,6 +1449,9 @@ mod scheduler_qwen35_slice_guard_tests;
 #[cfg(test)]
 #[path = "../scheduler_mtp_known_slower_tests.rs"]
 mod scheduler_mtp_known_slower_tests;
+#[cfg(test)]
+#[path = "../scheduler_token_only_gate_tests.rs"]
+mod scheduler_token_only_gate_tests;
 
 #[cfg(test)]
 #[path = "../scheduler_completion_snapshot_tests.rs"]

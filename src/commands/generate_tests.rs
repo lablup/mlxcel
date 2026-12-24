@@ -23,12 +23,12 @@ use super::{
     build_cli_sampling_config_with_flags, cli_pipeline_requested, cli_video_content_part_count,
     collect_tokens_until_eos, ensure_mtp_prompt_not_empty, estimate_delta_label_and_bytes,
     generated_suffix, generation_stats_from_duration, kv_cache_mode_banner_suffix,
-    memory_preflight_ctx_len, render_reply_for_display, repl_drafter,
-    resolve_cli_pipeline_assignments, resolve_cli_prompt, resolve_offline_draft_route,
-    should_route_offline_mtp, strip_trailing_eos, validate_cli_reasoning_effort,
-    validate_muse_glimmer_cli_unsupported_options, validate_pipeline_parallel_args,
-    validate_prompt_lookup_args, validate_tensor_parallel_args, validate_xla_cli_image_cardinality,
-    validate_xla_output_audio,
+    load_offline_full_model_drafter, memory_preflight_ctx_len, render_reply_for_display,
+    repl_drafter, resolve_cli_pipeline_assignments, resolve_cli_prompt,
+    resolve_offline_draft_route, should_route_offline_mtp, strip_trailing_eos,
+    validate_cli_reasoning_effort, validate_muse_glimmer_cli_unsupported_options,
+    validate_pipeline_parallel_args, validate_prompt_lookup_args, validate_tensor_parallel_args,
+    validate_xla_cli_image_cardinality, validate_xla_output_audio,
 };
 use mlxcel::server::chat_template::{ChatMessage, ChatTemplateProcessor, flatten_template_text};
 use mlxcel::server::chat_template_kwargs::ChatTemplateKwargs;
@@ -2191,4 +2191,81 @@ fn muse_replies_keep_a_newline_between_shown_reasoning_and_content() {
         render_reply_for_display(text, false, true, false),
         "Think first.\nDone."
     );
+}
+
+/// A rewindable target whose exactness gate answers `allowed` and records the
+/// widths it was asked about (#4426).
+struct GatedTarget {
+    allowed: bool,
+    asked: std::cell::RefCell<Vec<usize>>,
+}
+
+impl mlxcel::LanguageModel for GatedTarget {
+    fn forward(
+        &self,
+        _input_ids: &mlxcel_core::MlxArray,
+        _caches: &mut [mlxcel_core::cache::KVCache],
+        _mask: Option<&mlxcel_core::MlxArray>,
+    ) -> mlxcel_core::UniquePtr<mlxcel_core::MlxArray> {
+        unreachable!("the drafter load runs no forward")
+    }
+
+    fn make_caches(&self) -> Vec<mlxcel_core::cache::KVCache> {
+        Vec::new()
+    }
+
+    fn num_layers(&self) -> usize {
+        1
+    }
+
+    fn eos_token_ids(&self) -> Vec<i32> {
+        Vec::new()
+    }
+}
+
+impl mlxcel::models::qwen4_exp_token_only_gate::TokenOnlyExactness for GatedTarget {
+    fn token_only_block_allowed(&self, width: usize) -> bool {
+        self.asked.borrow_mut().push(width);
+        self.allowed
+    }
+}
+
+/// The error of a full-model drafter load for a gated target, and the widths
+/// the gate was asked about. The drafter directory has a config and no
+/// weights, so a load that is reached fails.
+fn full_model_load_error(allowed: bool, block_size: usize) -> (String, Vec<usize>) {
+    let config = r#"{"model_type": "qwen3", "vocab_size": 16}"#;
+    let draft = drafter_fixture_dir(config);
+    let target_dir = drafter_fixture_dir(config);
+    let target = GatedTarget {
+        allowed,
+        asked: Default::default(),
+    };
+    let error =
+        load_offline_full_model_drafter(&target, draft.path(), target_dir.path(), block_size)
+            .err()
+            .expect("there are no drafter weights to load")
+            .to_string();
+    (error, target.asked.into_inner())
+}
+
+#[test]
+fn a_declining_gate_refuses_the_full_model_drafter_before_it_loads() {
+    let (error, asked) = full_model_load_error(false, 4);
+    // The current token plus four proposals.
+    assert_eq!(asked, vec![5]);
+    assert!(
+        error.starts_with("--draft-kind full-model declined on Qwen4-Exp: a 5-wide"),
+        "{error}"
+    );
+    assert!(error.contains("--draft-block-size"), "{error}");
+    assert!(error.contains("MLXCEL_MTP_ALLOW_INEXACT"), "{error}");
+}
+
+#[test]
+fn an_allowing_gate_goes_on_to_load_the_full_model_drafter() {
+    let (error, asked) = full_model_load_error(true, 4);
+    assert_eq!(asked, vec![5]);
+    assert!(error.starts_with("--draft-model "), "{error}");
+    assert!(!error.contains("declined"), "{error}");
 }

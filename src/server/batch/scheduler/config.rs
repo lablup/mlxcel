@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::models::qwen4_exp_token_only_gate::token_only_declined_width;
 
 impl BatchScheduler {
     /// Create a new batch scheduler, taking ownership of the model and channel.
@@ -723,13 +724,15 @@ impl BatchScheduler {
     /// [`crate::server::SpeculativeDispatch::FullModel`] dispatch (#2757).
     /// The worker loads it on its own thread, next to the target, after
     /// [`Self::with_speculative_dispatch`]; without it a full-model dispatch
-    /// primes no row and every request decodes plainly.
+    /// primes no row and every request decodes plainly. A dispatch the
+    /// exactness gate turned off keeps no drafter.
     pub fn with_full_model_drafter(mut self, drafter: Option<LoadedModel>) -> Self {
         self.full_model_input_vocab = self
             .speculative_dispatch
             .full_model_draft_path()
             .and_then(mlxcel_core::drafter::checkpoint_vocab_size);
-        self.full_model_drafter = drafter;
+        self.full_model_drafter =
+            drafter.filter(|_| self.speculative_dispatch.full_model_draft_path().is_some());
         self
     }
 
@@ -834,22 +837,21 @@ impl BatchScheduler {
                 "DFlash exactness warm finished"
             );
         }
-        // Prompt lookup on Qwen3.8-Flash-Next (#2880) rewinds the model's
-        // own state, so its verify block must be byte-identical to the chain
-        // for the same reason an MTP block must, and the same gate decides it
-        // at the widest block a round can run: on GPU generation 15+ the
-        // probe fails under `qmv_wide` and passes once the gate switches it
-        // off for the process. A decline turns prompt lookup off for this
-        // worker rather than serving rows whose temperature-0 output could
-        // differ from classic decode.
-        if let crate::server::SpeculativeDispatch::PromptLookup { config, .. } =
-            &self.speculative_dispatch
-            && let crate::LoadedModel::Qwen4ExpVLM(vlm) = self.engine.model()
-            && !vlm.text_model.mtp_exactness_allows(config.max_draft + 1)
+        // Token-only rounds (prompt lookup #2880, the full-model drafter
+        // #4426) on Qwen4-Exp need the same byte-identical verify block an MTP
+        // block does; see `qwen4_exp_token_only_gate`. A decline turns the
+        // dispatch off for this worker rather than serving rows whose
+        // temperature-0 output could differ from classic decode.
+        if let Some(rounds) = self.speculative_dispatch.token_only_rounds()
+            && let Some(width) = token_only_declined_width(self.engine.model(), rounds.max_draft)
         {
+            let kind = self
+                .speculative_dispatch
+                .drafter_kind()
+                .map_or_else(String::new, |kind| kind.to_string());
             tracing::warn!(
-                block_size = config.max_draft + 1,
-                "prompt lookup declined on Qwen4-Exp: the verify block is not byte-identical \
+                block_size = width,
+                "{kind} declined on Qwen4-Exp: the verify block is not byte-identical \
                  to the single-token chain on this GPU; serving classic decode"
             );
             self.speculative_dispatch = crate::server::SpeculativeDispatch::Disabled;

@@ -30,6 +30,7 @@ use mlxcel_core::generate::LanguageModel;
 
 use crate::LoadedModel;
 use crate::SamplingConfig;
+use crate::models::qwen4_exp_token_only_gate::full_model_drafter_to_load;
 // The backend-neutral serve contract (#449 M3 Stage 2c). The MLX scheduler and the
 // OpenXLA worker are both driven through `BatchEngine::serve`.
 use crate::server::batch::BatchEngine;
@@ -511,10 +512,13 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 // load failure is a startup failure, as the target's is: the
                 // operator asked for a drafter and would otherwise get plain
                 // decode with nothing but a debug line saying so.
-                let full_model_drafter = match sched_config
-                    .speculative_dispatch
-                    .full_model_draft_path()
-                {
+                // A target the exactness gate declines serves classic decode
+                // (the scheduler turns the dispatch off and warns), so no
+                // drafter is loaded for it (#4426).
+                let full_model_drafter = match full_model_drafter_to_load(
+                    &sched_config.speculative_dispatch,
+                    &model,
+                ) {
                     Some(draft_path) => {
                         let draft_start = Instant::now();
                         tracing::info!("Loading full-model drafter from {}", draft_path.display());
