@@ -276,11 +276,7 @@ impl BatchScheduler {
         let Some(caches) = self.engine.pool_mut().get_caches_mut(seq_id) else {
             return;
         };
-        // The retained prefix, clamped so a shift always has room to free:
-        // upstream's `n_keep = std::min(slot.n_ctx - 4, n_keep)`.
-        let keep = i32::try_from(retention.keep.clamp(0, i64::from(max_i32 - 4).max(0)))
-            .unwrap_or(0)
-            .max(0);
+        let keep = clamp_keep(retention.keep, max_i32);
         let requested_discard =
             i32::try_from(retention.discard.clamp(0, i64::from(i32::MAX))).unwrap_or(i32::MAX);
         for cache in caches {
@@ -297,6 +293,16 @@ impl BatchScheduler {
             let trim = context_shift_trim_depth(live_len, excess, keep, requested_discard);
             cache.trim_front_keep_sink(trim, keep);
         }
+    }
+
+    /// Tokens a context shift keeps at the front of the window under
+    /// `retention`; 0 when nothing shifts.
+    ///
+    /// Used by: `rope_reencode`
+    pub(super) fn context_shift_keep(&self, retention: SequenceRetention) -> usize {
+        self.max_kv_size
+            .and_then(|max| i32::try_from(max).ok())
+            .map_or(0, |max| clamp_keep(retention.keep, max) as usize)
     }
 
     pub(super) fn sequence_state_layout_override(&self) -> Option<SequenceStateLayout> {
@@ -391,6 +397,12 @@ impl BatchScheduler {
     pub(super) fn sync_sequence_storage(&mut self, seq_id: SequenceId) {
         self.engine.sync_sequence_storage(seq_id);
     }
+}
+
+/// The retained prefix of a context shift, clamped so a shift always has room
+/// to free: upstream's `n_keep = std::min(slot.n_ctx - 4, n_keep)`.
+fn clamp_keep(keep: i64, max: i32) -> i32 {
+    i32::try_from(keep.clamp(0, i64::from(max - 4).max(0))).unwrap_or(0)
 }
 
 /// Per-layer counts of a KV storage report (issue #2790): `applied` layers

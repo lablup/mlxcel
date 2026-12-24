@@ -66,6 +66,8 @@ const DUTIES: &[(&str, &str, SpanDuty)] = &[
     ("planned_prefill.rs", "run_prefill_piece", Announces),
     ("prefill.rs", "run_embedding_prefill", Announces),
     ("prompt_cache.rs", "run_next_prompt_cache_warmup", Announces),
+    // Prefill: a decoding row encoded again at its RoPE table threshold.
+    ("rope_reencode.rs", "run_rope_reencode_piece", Announces),
     // Prefill, opted out: one batched pass from offset 0 over the padded cohort,
     // where the pass span already equals the longest row's prompt.
     ("prefill.rs", "run_padded_batched_prefill", PrefillOptedOut),
@@ -93,6 +95,7 @@ fn sources() -> Vec<(&'static str, &'static str)> {
         ("prompt_cache.rs", include_str!("prompt_cache.rs")),
         ("decode_tick.rs", include_str!("decode_tick.rs")),
         ("prompt_lookup.rs", include_str!("prompt_lookup.rs")),
+        ("rope_reencode.rs", include_str!("rope_reencode.rs")),
     ]
 }
 

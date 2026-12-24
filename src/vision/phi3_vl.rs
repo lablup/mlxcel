@@ -313,6 +313,12 @@ impl LanguageModel for Phi3VLModel {
         self.text_model.make_caches()
     }
 
+    /// The text model picks its LongRoPE table from the sequence length, so
+    /// the prompt cache and the decode drivers need its threshold.
+    fn rope_table_threshold(&self) -> Option<usize> {
+        self.text_model.rope_table_threshold()
+    }
+
     fn num_layers(&self) -> usize {
         self.text_model.layers.len()
     }
