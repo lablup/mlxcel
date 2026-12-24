@@ -52,10 +52,7 @@ pub(super) fn is_wrapper(model_type: Option<&str>, root: &Value) -> Result<bool,
 /// carry them itself. The 8B and Devstral wrappers declare their untied head
 /// at the root only, and the family default is tied, so without this their
 /// stored `lm_head` would be ignored.
-pub(super) fn inherit_from_wrapper(
-    text: &mut Map<String, Value>,
-    root: &Value,
-) -> Result<(), String> {
+pub(super) fn inherit_from_wrapper(text: &mut Map<String, Value>, root: &Value) {
     for key in ["tie_word_embeddings", "quantization", "quantization_config"] {
         if text.get(key).is_none_or(Value::is_null)
             && let Some(value) = root.get(key).filter(|value| !value.is_null())
@@ -63,11 +60,9 @@ pub(super) fn inherit_from_wrapper(
             text.insert(key.to_string(), value.clone());
         }
     }
-    match text.get("tie_word_embeddings") {
-        None | Some(Value::Null | Value::Bool(_)) => Ok(()),
-        Some(other) => Err(format!(
-            "mistral3 `tie_word_embeddings = {other}` must be a boolean"
-        )),
+    // The wrapper's own default is a tied head, in Hugging Face as in MLX.
+    if text.get("tie_word_embeddings").is_none_or(Value::is_null) {
+        text.insert("tie_word_embeddings".to_string(), Value::Bool(true));
     }
 }
 
@@ -75,12 +70,13 @@ pub(super) fn inherit_from_wrapper(
 /// Nemotron embedding and decision models): a causal graph would load them and
 /// answer wrongly.
 pub(super) fn refuse_non_causal(config: &Value) -> Result<(), String> {
-    if config.get("is_causal").and_then(Value::as_bool) == Some(false) {
-        return Err(
-            "the OpenXLA emitter does not support Ministral 3 `is_causal = false` \
+    if let Some(flag) = config.get("is_causal").filter(|flag| !flag.is_null())
+        && flag.as_bool() != Some(true)
+    {
+        return Err(format!(
+            "the OpenXLA emitter does not support Ministral 3 `is_causal = {flag}` \
              (a bidirectional embedding or scoring model); serve it on the MLX backend"
-                .to_string(),
-        );
+        ));
     }
     if spec::is_nemotron_decision(config) {
         return Err(format!(

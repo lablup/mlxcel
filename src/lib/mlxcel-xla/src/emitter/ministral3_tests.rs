@@ -88,11 +88,14 @@ fn wrapper_reads_the_ministral3_decoder() {
     );
     assert!((0..2).all(|li| c.layer_uses_rope(li) && c.layer_scales_query(li)));
 
-    // A top-level `ministral3` config takes the same row; without the wrapper
-    // the head follows the family default.
-    let bare = parse(&tiny_json()["text_config"]).unwrap();
+    // A top-level `ministral3` config takes the same row, and must say
+    // whether its head is tied.
+    let mut bare = tiny_json()["text_config"].clone();
+    assert!(parse(&bare).unwrap_err().contains("tie_word_embeddings"));
+    bare["tie_word_embeddings"] = json!(false);
+    let bare = parse(&bare).unwrap();
     assert_eq!(bare.attn_temperature, c.attn_temperature);
-    assert!(bare.tie_word_embeddings);
+    assert!(!bare.tie_word_embeddings);
 }
 
 /// The released 3B config.
@@ -131,7 +134,7 @@ fn an_untied_head_is_inherited_from_the_wrapper_root() {
         .remove("tie_word_embeddings");
     assert!(
         parse(&absent).unwrap().tie_word_embeddings,
-        "family default"
+        "wrapper default"
     );
 
     let mut text = tiny_json();
@@ -362,6 +365,32 @@ fn unsupported_variants_are_refused_by_name() {
             "original_max_position_embeddings",
         );
     }
+
+    // A flat block without the beta overrides `rope_parameters`, flat or per
+    // layer type.
+    for nested in [false, true] {
+        refused(
+            &with_text(|t| {
+                if nested {
+                    let block = t["rope_parameters"].take();
+                    t["rope_parameters"] = json!({"full_attention": block});
+                }
+                t["rope_scaling"] = json!({
+                    "type": "yarn", "factor": 16.0,
+                    "original_max_position_embeddings": ORIGINAL
+                });
+            }),
+            "rope_parameters.llama_4_scaling_beta",
+        );
+    }
+    refused(
+        &with_text(|t| t["rope_parameters"] = Value::Null),
+        "neither `rope_parameters` nor `rope_scaling`",
+    );
+    refused(
+        &with_text(|t| t["is_causal"] = json!("false")),
+        "is_causal = \"false\"",
+    );
 
     for decoder in ["mistral", "mistral4"] {
         refused(

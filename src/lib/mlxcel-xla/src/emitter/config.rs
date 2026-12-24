@@ -1442,7 +1442,7 @@ impl Config {
                 }
             }
             if is_mistral3_wrapper {
-                super::mistral3_config::inherit_from_wrapper(&mut text, &root)?;
+                super::mistral3_config::inherit_from_wrapper(&mut text, &root);
             }
             if mlxcel_model_spec::config_defaults::is_llava_text_defaults_wrapper(
                 wrapper_model_type,

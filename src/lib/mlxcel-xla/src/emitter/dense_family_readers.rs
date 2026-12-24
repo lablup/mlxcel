@@ -65,6 +65,23 @@ pub(super) fn ministral3(
 ) -> Result<(), String> {
     llama(input, settings)?;
     super::mistral3_config::refuse_non_causal(input.config)?;
+    // Hugging Face defaults a bare config to an untied head and MLX to a tied
+    // one; a wrong guess would ignore a stored `lm_head`. The wrapper always
+    // hands the key down.
+    if !input.config["tie_word_embeddings"].is_boolean() {
+        return Err(format!(
+            "Ministral 3 `tie_word_embeddings = {}` must be declared as a boolean",
+            input.config["tie_word_embeddings"]
+        ));
+    }
+    // Without a block Hugging Face assumes YaRN with a beta; plain RoPE would
+    // be wrong from the first token.
+    if !input.is_set("rope_scaling") && !input.is_set("rope_parameters") {
+        return Err(
+            "Ministral 3 config.json declares neither `rope_parameters` nor `rope_scaling`"
+                .to_string(),
+        );
+    }
     if input.is_set("sliding_window") {
         return Err(format!(
             "the OpenXLA emitter does not support Ministral 3 `sliding_window = {}`; only \
@@ -94,7 +111,23 @@ fn ministral3_query_scale(config: &Value) -> Result<Option<AttnTemperature>, Str
             .filter(|value| !value.is_null())
     };
     let Some(declared) = rope("llama_4_scaling_beta") else {
-        return Ok(None);
+        // A flat `rope_scaling` wins over `rope_parameters`, whose beta would
+        // then be dropped silently.
+        let is_scale = |beta: &&Value| !beta.is_null() && beta.as_f64() != Some(0.0);
+        let shadowed = config.get("rope_parameters").and_then(|block| {
+            let nested = block.as_object().into_iter().flat_map(|map| map.values());
+            std::iter::once(block)
+                .chain(nested)
+                .filter_map(|block| block.get("llama_4_scaling_beta"))
+                .find(is_scale)
+        });
+        return match shadowed {
+            Some(beta) => Err(format!(
+                "Ministral 3 `rope_parameters.llama_4_scaling_beta = {beta}` is missing from \
+                 the `rope_scaling` block that overrides it; declare it in one block"
+            )),
+            None => Ok(None),
+        };
     };
     let beta = declared
         .as_f64()
