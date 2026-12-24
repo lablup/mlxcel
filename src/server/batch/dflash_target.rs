@@ -761,6 +761,13 @@ impl DFlashTargetModel for crate::vision::Qwen4ExpVLModel {
     fn supports_batched() -> bool {
         false
     }
+    /// Off Metal only the requested width is probed, so a last round the
+    /// token budget narrows below it finishes with classic steps instead of
+    /// verifying a width the gate never measured there (issue #4291). Metal
+    /// keeps every width the loop picks, as since #3771.
+    fn b1_probed_widths(block_size: usize, _dflash2: bool) -> Option<Vec<usize>> {
+        (!mlxcel_core::metal_is_available()).then(|| vec![block_size])
+    }
 }
 
 /// Inkling 2 (issue #3374), driven by the DSpark drafter bundled in its own
