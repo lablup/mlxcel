@@ -429,6 +429,21 @@ if(MLX_BUILD_CUDA)
     endif()
   endif()
 
+  # ------------------- Routed NVFP4 MoE (lablup/mlxcel#4390) ---------------
+  # The overlay copy above puts new files into the MLX source tree, but MLX's
+  # own CMake lists its CUDA sources by name, so a file with no upstream
+  # counterpart is copied and never compiled. Register the MoE files here by
+  # pattern, so the kernels (fused_moe_sm120.cu) and the op that chains them
+  # (fused_moe*.cpp, fused_moe*.cu) build without another edit to this file.
+  file(GLOB _mlxcel_fused_moe_sources CONFIGURE_DEPENDS
+       RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/overlays/cuda"
+       "${CMAKE_CURRENT_SOURCE_DIR}/overlays/cuda/mlx/backend/cuda/quantized/fused_moe*.cu"
+       "${CMAKE_CURRENT_SOURCE_DIR}/overlays/cuda/mlx/backend/cuda/quantized/fused_moe*.cpp")
+  foreach(_src ${_mlxcel_fused_moe_sources})
+    target_sources(mlx PRIVATE "${mlx_SOURCE_DIR}/${_src}")
+  endforeach()
+  message(STATUS "Routed NVFP4 MoE sources: ${_mlxcel_fused_moe_sources}")
+
   # ------------------- Hardware block-float converter ----------------------
   # MLX compiles its hardware NVFP4/MXFP4 converters, the
   # `cvt.rn.satfinite.e2m1x2.f32` family in
