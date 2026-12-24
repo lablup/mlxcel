@@ -422,14 +422,24 @@ The two chosen tokens are the top two, except in the 3,054-token request, where 
 
 To make concurrent and one-at-a-time text agree on a model that reports `decode path: per-row fallback` at startup, fix every input to the cut:
 
-- Set `--prefill-chunk-size` to one value. 2048 and 512 were measured, on Metal only.
+- Set `--prefill-chunk-size` to one value. 2048 and 512 were measured, on Metal only. Do not use `0` for this: it turns chunking off, so a long prompt runs as one forward whose memory grows with its length and which holds every decoding stream until it ends.
 - Add `--no-cache-prompt`, or send `cache_prompt: false` with the request, since a prompt-cache hit is another cut.
 - Add `--max-batch-prefill 1`. When two or more prompts wait together and the first is at most half the `--max-batch-prefill-tokens` budget (2,048 tokens by default), they share one padded forward or each run as one forward, whatever the chunk size. This is read from the scheduler; no measured run took that path.
 - Leave `--max-num-batched-tokens` unset, since a token budget sizes the pieces by load.
 
 The text at a fixed chunk can still differ from what the default setting answers. The cost is latency: the adaptive default exists because no single size is best, as PR #2226 (above) measured with four Llama-3.2-1B streams on GB10 and an 8,192-token prompt admitted next to them. Fixed at 2048, the streams' ITL p95 during the admission was about 128 ms instead of 56 ms at 512, while the admitted prompt's time to first token was 1.9 to 2.1 s instead of 3.8 to 4.1 s. Fixed at 512, a prompt admitted next to decoding streams is cut almost as it is by default (the default runs a remainder of up to 768 tokens as one piece), and a prompt sent to an idle server pays: at 8,192 tokens its time to first token was 15% (Llama-3.2-1B) and 23% (Qwen3-1.7B) higher on GB10 ([ADR 0007](adr/0007-unified-batch-native-engine.md)). Without the prompt cache every chat turn prefills its whole prompt, and with `--max-batch-prefill 1` waiting short prompts prefill one after another.
 
-On a model that reports `decode path: native batched forward` a fixed chunk is not enough. On Gemma 4 12B with the chunk fixed at 2048 the top-five logprobs of the first token, which the prefill produces, were identical for all twelve requests, and they first differed at the second token for nine of them and later for the other three. That is the batch-shape effect of #3907 (above), and the text parted at gaps of at most 0.125 that moved by 0.125 or 0.25. There only a server that runs one sequence at a time keeps other requests out of the answer: `--parallel 1 --max-batch-prefill 1 --no-cache-prompt` (read from the scheduler, not measured).
+Those ITL figures come from a 1B model, and the pause grows with the model, because no stream gets a token while a piece runs. In the #4407 runs one piece took this long next to decoding rows (median, server log):
+
+| model | 2048 tokens | 512 tokens |
+|---|---|---|
+| `muse-glimmer-30b-4bit` | 4.6 s | 1.2 s |
+| `gemma-4-12b-it-4bit` | 2.2 s | 0.57 s |
+| `LFM3-1.7B-MLX-8bit` | 0.28 s | 0.08 s |
+
+One client's long prompt pauses every other client's stream this way, once per piece. On a server with several users, 512 keeps the pauses as short as the default does.
+
+On a model that reports `decode path: native batched forward` a fixed chunk is not enough. On Gemma 4 12B with the chunk fixed at 2048 the top-five logprobs of the first token, which the prefill produces, were identical for all twelve requests, and they first differed at the second token for nine of them and later for the other three. That is the batch-shape effect of #3907 (above), and the text parted at gaps of at most 0.125 that moved by 0.125 or 0.25. There only a server that runs one sequence at a time keeps other requests out of the answer: `--parallel 1 --max-batch-prefill 1 --no-cache-prompt` (read from the scheduler, not measured). Such a server suits one user or a test: every other request waits until the running one finishes, however long its answer is, and requests beyond `--max-queue-depth` are refused. With four clients, [the M1 Ultra measurement above](#serving-throughput-defaults) (Llama 3.1 8B) had a mean time to first token of 3,257 ms at `--parallel 1` against 189 ms batched.
 
 ### Decode headroom under a tight budget (`--kv-admission-watermark`)
 
