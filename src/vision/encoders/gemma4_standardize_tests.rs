@@ -172,6 +172,7 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
 
 #[test]
 fn standardization_subtracts_bias_and_scales_each_channel() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let prefix = "vision_tower";
     let bias: Vec<f32> = (0..HIDDEN).map(|i| (i as f32 - 3.5) * 4.0).collect();
     let scale: Vec<f32> = (0..HIDDEN).map(|i| 0.25 + 0.05 * i as f32).collect();
@@ -209,6 +210,7 @@ fn standardization_subtracts_bias_and_scales_each_channel() {
 
 #[test]
 fn missing_standardization_tensor_fails_load_by_name() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let prefix = "vision_tower";
     let bias = vec![0.0_f32; HIDDEN];
     let scale = vec![1.0_f32; HIDDEN];
@@ -260,6 +262,7 @@ fn missing_standardization_tensor_fails_load_by_name() {
 
 #[test]
 fn standardize_false_leaves_features_untouched_and_loads_no_tensors() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // EmbeddingGemma 2 declares `standardize: false` and ships no std tensors;
     // the tower must load without them and keep returning the raw features.
     let prefix = "vision_tower";
