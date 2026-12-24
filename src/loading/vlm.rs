@@ -198,8 +198,7 @@ pub(crate) use molmo_xla::load_molmo_host_preprocessor;
 #[cfg(feature = "xla-iree")]
 pub(crate) use molmo_xla::load_molmo_iree_host_preprocessor;
 pub(crate) use muse_glimmer::{
-    ensure_supported_muse_weight_map, load_muse_glimmer_text, load_muse_glimmer_vlm,
-    normalize_muse_glimmer_weights,
+    load_muse_glimmer_text, load_muse_glimmer_text_model, load_muse_glimmer_vlm,
 };
 pub(crate) use nemotron_h_nano_omni::load_nemotron_h_nano_omni_vlm;
 pub(crate) use nemotron_parse::{load_nemotron_parse_v35, load_nemotron_parse_vlm};
