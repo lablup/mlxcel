@@ -263,3 +263,54 @@ fn a_write_whose_need_fits_is_never_refused() {
         );
     }
 }
+
+/// A handoff import owns its blocks before it writes any of them. An append on
+/// another layer must not take the budget its rows will need.
+#[test]
+fn an_append_leaves_the_budget_that_unwritten_blocks_will_need() {
+    let slabs = [2, 4];
+    let mut pool = pool(slabs, planned_bytes(slabs) + 2 * ROW_BYTES[FULL]);
+    let mut import = state();
+    pool.append_tokens(&mut import, FULL, 3 * BLOCK).unwrap();
+    let mut seq = state();
+    let inside = PagedBlockNeed::from_layers(vec![0, 4]);
+    let append = PagedBlockNeed::from_layers(vec![0, 5]);
+    assert!(pool.slab_rows_fit(&inside));
+    assert!(!pool.slab_rows_fit(&append), "the import needs that slab");
+    pool.release_sequence(&mut import).unwrap();
+    assert!(pool.slab_rows_fit(&append));
+    write_layer(&mut pool, &mut seq, SLIDING, 5 * BLOCK).unwrap();
+}
+
+/// Whether evicting cache entries can make room, asked before any is evicted:
+/// a block only an entry holds counts as free, one a sequence shares does not,
+/// and neither does the window history a reclaim releases.
+#[test]
+fn a_need_is_measured_beside_the_sequences_that_stay() {
+    let slabs = [8, 8];
+    let mut pool = pool(slabs, planned_bytes(slabs));
+    pool.set_retain_retired(true);
+    let (mut entry, mut seq) = (state(), state());
+    write(&mut pool, &mut entry, 2 * BLOCK).unwrap();
+    for _ in 0..6 {
+        write(&mut pool, &mut seq, BLOCK).unwrap();
+    }
+    let need = |rows: [usize; 2]| PagedBlockNeed::from_layers(rows.to_vec());
+    assert!(!pool.slab_rows_fit(&need([1, 0])));
+    assert!(!pool.slab_rows_fit(&need([0, 1])));
+    // The full layer keeps 6 blocks; the sliding one its window and reserve.
+    assert!(pool.need_fits_beside([&seq], &need([2, 0])));
+    assert!(!pool.need_fits_beside([&seq], &need([3, 0])));
+    assert!(pool.need_fits_beside([&seq], &need([0, 8 - 3])));
+    assert!(!pool.need_fits_beside([&seq], &need([0, 8 - 2])));
+    assert!(!pool.need_fits_beside([&seq, &entry], &need([1, 0])));
+    // The block budget is asked too, and still counts the history.
+    pool.set_block_budget(Some(16));
+    assert!(pool.need_fits_beside([&seq], &need([2, 2])));
+    assert!(!pool.need_fits_beside([&seq], &need([2, 3])));
+
+    pool.release_sequence(&mut entry).unwrap();
+    assert!(pool.slab_rows_fit(&need([2, 0])));
+    pool.release_window_history(&mut seq).unwrap();
+    assert!(pool.slab_rows_fit(&need([0, 5])));
+}

@@ -27,7 +27,8 @@
 //! than the one an append makes ([`PagedBlockPool::check_slab_append`]): it
 //! uses the same slab arithmetic, and a block cost at least as high.
 
-use std::ops::{Add, AddAssign};
+use std::collections::HashSet;
+use std::ops::{Add, AddAssign, Deref};
 
 use super::window::REWIND_RESERVE_BLOCKS;
 use super::{PagedBlockPool, PagedLayerState, PagedSequenceState};
@@ -65,6 +66,19 @@ impl PagedBlockNeed {
     #[must_use]
     pub fn rows_only(self) -> Self {
         Self { blocks: 0, ..self }
+    }
+
+    /// The larger of the two needs, layer by layer.
+    #[must_use]
+    pub fn at_least(mut self, other: Self) -> Self {
+        self.blocks = self.blocks.max(other.blocks);
+        if self.rows.len() < other.rows.len() {
+            self.rows.resize(other.rows.len(), 0);
+        }
+        for (rows, least) in self.rows.iter_mut().zip(other.rows) {
+            *rows = (*rows).max(least);
+        }
+        self
     }
 
     /// Whether the write needs a slab row on some layer.
@@ -234,7 +248,7 @@ impl PagedBlockPool {
 
     /// Blocks of `layer_idx` some sequence or cache entry holds. Each has a
     /// slab row or gets one at its first write.
-    fn live_layer_blocks(&self, layer_idx: usize) -> usize {
+    pub(super) fn live_layer_blocks(&self, layer_idx: usize) -> usize {
         self.minted_blocks[layer_idx].saturating_sub(self.free_lists[layer_idx].len())
     }
 
@@ -262,19 +276,53 @@ impl PagedBlockPool {
         };
         let have = |layer: usize| self.pool_k[layer].len().max(1);
         let want = |layer: usize| {
-            let rows = need.rows(layer);
-            if rows == 0 || self.planned_row_cost(layer) == 0 {
+            if self.planned_row_cost(layer) == 0 {
                 return have(layer);
             }
             live(layer)
-                .saturating_add(rows)
+                .saturating_add(need.rows(layer))
                 .div_ceil(self.layer_slab_blocks(layer))
                 .max(have(layer))
         };
-        if (0..self.layout.num_layers).all(|layer| want(layer) == have(layer)) {
+        let appends = |layer: usize| need.rows(layer) > 0 && want(layer) > have(layer);
+        if !(0..self.layout.num_layers).any(appends) {
             return true;
         }
+        // An append is charged next to every layer's slabs, those included
+        // that live blocks without a row yet (a handoff import's) will take.
         self.slabs_cost(want, |layer| self.checked_row_cost(layer)) <= limit
+    }
+
+    /// Whether `need` would fit if nothing but `states` held blocks and their
+    /// sliding windows kept no history: whether evicting cached prefixes for
+    /// it can succeed. The block budget still counts the history, because a
+    /// reclaim releases it only when slab rows are short.
+    #[must_use]
+    pub fn need_fits_beside<'a>(
+        &self,
+        states: impl IntoIterator<Item = impl Deref<Target = PagedSequenceState> + 'a>,
+        need: &PagedBlockNeed,
+    ) -> bool {
+        let num_layers = self.layout.num_layers;
+        let mut held = vec![HashSet::new(); num_layers];
+        let mut history = vec![HashSet::new(); num_layers];
+        for state in states {
+            for (layer_idx, layer) in state.layers.iter().enumerate().take(num_layers) {
+                let passed = self.passed_window_blocks(layer);
+                let retired = layer.retired.iter().map(|(_, block)| *block);
+                let mut old: Vec<_> = retired
+                    .chain(layer.block_ids[..passed].iter().copied())
+                    .collect();
+                let kept = old.split_off(old.len().saturating_sub(REWIND_RESERVE_BLOCKS));
+                history[layer_idx].extend(old);
+                held[layer_idx].extend(kept);
+                held[layer_idx].extend(layer.block_ids[passed..].iter().copied());
+            }
+        }
+        let with_history = |layer: usize| held[layer].union(&history[layer]).count();
+        self.free_block_budget_over(with_history)
+            .is_none_or(|free| free >= need.blocks)
+            && self.slab_rows_fit_over(need, |layer| held[layer].len())
     }
 
     /// What appending `token_count` tokens to every layer of `state` in one
@@ -378,21 +426,13 @@ impl PagedBlockPool {
     /// blocks the settle before it releases.
     fn rows_to_append(&self, layer: &PagedLayerState, token_count: usize) -> usize {
         let fresh = self.layer_blocks_to_append(layer, token_count);
-        let Some(window) = layer.window else {
-            return fresh;
-        };
-        if fresh == 0 || self.swa_full || self.retain_retired {
+        if fresh == 0 || self.retain_retired {
             return fresh;
         }
         // `settle_window_before_append` retires the blocks before the new
         // window start and releases all but the newest retired ones. A shared
         // block keeps its row.
-        let start = layer
-            .logical_start
-            .max(layer.len.saturating_sub(window.saturating_sub(1)));
-        let retire = (start / self.layout.block_size.max(1))
-            .saturating_sub(layer.block_base)
-            .min(layer.block_ids.len());
+        let retire = self.passed_window_blocks(layer);
         if retire == 0 {
             return fresh;
         }
@@ -406,6 +446,20 @@ impl PagedBlockPool {
             .filter(|block| self.refcount(*block) == 1)
             .count();
         fresh.saturating_sub(exclusive)
+    }
+
+    /// Live blocks at the head of `layer` that the settle before its next
+    /// append retires.
+    fn passed_window_blocks(&self, layer: &PagedLayerState) -> usize {
+        let Some(window) = layer.window.filter(|_| !self.swa_full) else {
+            return 0;
+        };
+        let start = layer
+            .logical_start
+            .max(layer.len.saturating_sub(window.saturating_sub(1)));
+        (start / self.layout.block_size.max(1))
+            .saturating_sub(layer.block_base)
+            .min(layer.block_ids.len())
     }
 
     /// Most blocks a sliding layer holds while it appends `piece` tokens: the

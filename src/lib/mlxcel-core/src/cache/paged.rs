@@ -1073,27 +1073,20 @@ impl PagedBlockPool {
     /// preempt) until it covers the need. `Some(0)` means no further uniform
     /// step fits; admission must reclaim or defer.
     pub fn free_block_budget(&self) -> Option<usize> {
+        self.free_block_budget_over(|layer| self.live_layer_blocks(layer))
+    }
+
+    /// [`Self::free_block_budget`] with `live(layer)` blocks in use on each
+    /// layer. Read several times per scheduler tick, so it uses the per-layer
+    /// counts and does not walk the blocks.
+    fn free_block_budget_over(&self, live: impl Fn(usize) -> usize) -> Option<usize> {
         let max = self.block_budget?;
         let num_layers = self.layout.num_layers;
-        let mut minted = vec![false; num_layers];
-        let mut live = 0usize;
-        for record in self.blocks.values() {
-            if let Some(flag) = minted.get_mut(record.layer_idx) {
-                *flag = true;
-            }
-            if record.is_in_use() {
-                live += 1;
-            }
-        }
-        debug_assert_eq!(
-            live + self.free_lists.iter().map(Vec::len).sum::<usize>(),
-            self.blocks.len(),
-            "every refcount-0 block sits on exactly one layer free list"
-        );
-        let pool_wide = max.saturating_sub(live);
+        debug_assert_eq!(self.minted_blocks.iter().sum::<usize>(), self.blocks.len());
+        let pool_wide = max.saturating_sub((0..num_layers).map(&live).sum());
         let free_per_layer: Vec<usize> = (0..num_layers)
-            .filter(|&layer| minted[layer])
-            .map(|layer| self.free_lists[layer].len())
+            .filter(|&layer| self.minted_blocks[layer] > 0)
+            .map(|layer| self.minted_blocks[layer].saturating_sub(live(layer)))
             .collect();
         let headroom = max.saturating_sub(self.blocks.len());
         Some(uniform_acquirable_blocks(&free_per_layer, headroom, num_layers).min(pool_wide))
