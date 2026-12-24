@@ -333,7 +333,7 @@ impl<'a> Gemma4MtpTargetAdapter<'a> {
         // Per-position log-probability data, aligned 1:1 with
         // `target_tokens`. `None` (zero-overhead) when logprobs are
         // disabled; the round loop forwards the entries for accepted
-        // positions on to `finalize_burst_success`.
+        // positions on to `stream_burst_tokens`.
         let target_logprobs = Self::per_position_logprobs(&logits, &target_tokens, logprobs_config);
 
         // Capture the hidden + pre-slice shared K/V for the finalize step.

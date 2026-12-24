@@ -895,7 +895,7 @@ fn burst_allowed_for_dry_penalty() {
 // `logprobs_config.enabled` is NO LONGER a decline-to-classic gate
 // the burst threads `logprobs_config` through
 // `MtpGenerator::generate` / `DFlashGenerator::run` and emits
-// `TokenWithLogprobs` events from `finalize_burst_success`. The test
+// `TokenWithLogprobs` events from `stream_burst_tokens`. The test
 // below (formerly `burst_declined_when_logprobs_enabled`) now asserts
 // the gate stays OPEN. The logprobs threading itself is pinned by
 // `drive_mtp_generator_round_loop_threads_logprobs_through_to_emitted_tokens`
@@ -945,7 +945,7 @@ fn batched_window_rejects_logprobs_enabled_sequences() {
 }
 
 // Thinking-budget enforcement is NO LONGER a decline-to-classic gate
-// `finalize_burst_success` runs the same per-token
+// `stream_burst_tokens` runs the same per-token
 // `decide_override` + `observe` cycle as the classic path's
 // `apply_thinking_budget`, injecting a forced `</think>` at the budget
 // boundary. The test below (formerly
@@ -1039,7 +1039,7 @@ fn dummy_tensor() -> UniquePtr<MlxArray> {
 /// `MtpTarget` returns this from `prefill_and_seed` / `verify_forward`
 /// so the logprobs-threading test can assert the *right*
 /// logprob (the one keyed to a given token) reached
-/// `finalize_burst_success` unchanged. A real Gemma 4 / Qwen 3.5
+/// `stream_burst_tokens` unchanged. A real Gemma 4 / Qwen 3.5
 /// target computes the value from log-softmax of the verify logits;
 /// the byte-equality-against-classic check belongs in the real-model
 /// `tests/speculative_parity.rs` lane.
@@ -1638,12 +1638,12 @@ fn drive_mtp_generator_round_loop_threads_token_history_into_prefill_and_seed() 
 // Logprobs through the burst
 //
 // gated `logprobs_config.enabled` requests to the
-// classic decode path because `finalize_burst_success` emitted plain
+// classic decode path because `stream_burst_tokens` emitted plain
 // `Token(text)` events. threads `logprobs_config` through
 // `MtpGenerator::generate` → `MtpTarget::prefill_and_seed` /
 // `verify_forward` (and through `DFlashGenerator::run` on the DFlash
 // side), returns a per-token `Vec<Option<TokenLogprobData>>` aligned
-// with the emitted tokens, and `finalize_burst_success` emits
+// with the emitted tokens, and `stream_burst_tokens` emits
 // `TokenWithLogprobs` events.
 //
 // The gate change is pinned by `burst_allowed_when_logprobs_enabled`
@@ -1743,7 +1743,7 @@ fn drive_mtp_generator_round_loop_returns_empty_logprobs_when_disabled() {
 
     // The zero-overhead path: with logprobs disabled, `generate()` must
     // return an EMPTY logprobs vec — no allocation, no per-token
-    // `compute_logprobs` work — and `finalize_burst_success` falls
+    // `compute_logprobs` work — and `stream_burst_tokens` falls
     // through to plain `Token` events.
     let (target, drafter_scripts) = make_two_round_target_and_drafter();
     let events = Rc::new(RefCell::new(Vec::new()));
@@ -1820,15 +1820,14 @@ fn drive_mtp_generator_round_loop_returns_empty_logprobs_when_disabled() {
 // gated requests with active thinking-budget
 // enforcement to the classic decode path because the burst path never
 // implemented the forced `</think>` injection. has
-// `finalize_burst_success` run the same per-token `decide_override` +
+// `stream_burst_tokens` run the same per-token `decide_override` +
 // `observe` cycle the classic path's `apply_thinking_budget` uses,
 // factored into the `apply_burst_thinking_budget` helper.
 //
 // The gate change is pinned by `burst_allowed_when_thinking_state_active`
 // above. The forced-injection logic itself is pinned below at the
-// `apply_burst_thinking_budget` helper level — `finalize_burst_success`
-// needs a `BurstContext` (a real `&LoadedModel`) which is infeasible in
-// a fast unit test, but the helper is a pure function over
+// `apply_burst_thinking_budget` helper level — the caller
+// needs a whole `SequenceInfo`, but the helper is a pure function over
 // `&mut ThinkingState` (the same shape as the classic path's
 // `apply_thinking_budget`), so it is directly testable. The end-to-end
 // burst behaviour is exercised in the real-model `tests/` lane.
@@ -2012,7 +2011,7 @@ fn burst_finalized_carries_prompt_cache_donate_fields() {
     assert!(finalized.burst_wall_ms <= finalized.burst_active_ms);
     // `tokens_generated` must equal the committed `generated_tokens`
     // length — both are derived from `seq.generated_tokens` after the
-    // early-EOS truncation in `finalize_burst_success`.
+    // early-EOS truncation in `stream_burst_tokens`.
     assert_eq!(finalized.tokens_generated, finalized.generated_tokens.len());
 }
 
@@ -2115,7 +2114,7 @@ fn batched_burst_row_carries_prompt_cache_donate_fields() {
     assert!(row.healthy_finish);
     // `tokens_generated` must equal the committed `generated_tokens`
     // length — both are derived from `seq.generated_tokens` after the
-    // early-EOS truncation in `finalize_burst_success`, identical to the
+    // early-EOS truncation in `stream_burst_tokens`, identical to the
     // B = 1 `BurstFinalized` invariant.
     assert_eq!(row.tokens_generated, row.generated_tokens.len());
 }
@@ -2723,11 +2722,10 @@ fn mtp_family_gate_admits_nemotron_h_and_its_omni_wrapper() {
 
 // ── Burst timings (issue #1592) ───────────────────────────────────────────────
 //
-// The burst runs every verify round before a token reaches the sequence, so
-// the first-token stamp must be supplied (the prefill's end), not taken when
-// the finished vector is replayed. These pin the bookkeeping that
-// `finalize_burst_success` relies on; the drivers' derivation of
-// `prefill_end` is arithmetic on timers the round loops already keep.
+// A burst streams its first token when the prefill ends (issue #4403), and that
+// call stamps the instant which splits prompt time from generation time. These
+// pin the bookkeeping behind the stamp, with a supplied instant so that no test
+// has to sleep.
 
 /// Backdate `created_at` so the split is measurable without sleeping.
 fn backdated_sequence(age: std::time::Duration) -> (SequenceInfo, mpsc::Receiver<GenerateEvent>) {
