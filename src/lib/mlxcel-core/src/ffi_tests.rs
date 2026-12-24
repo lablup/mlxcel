@@ -4679,6 +4679,32 @@ fn try_array_to_raw_bytes_round_trips_f32() {
 }
 
 #[test]
+fn array_copy_bytes_matches_the_vec_reads() {
+    let values: Vec<f32> = (0..24).map(|i| i as f32 * 0.37 - 3.0).collect();
+    let base = from_slice_f32(&values, &[2, 3, 4]);
+    for dtype in [dtype::FLOAT16, dtype::BFLOAT16] {
+        let array = astype(&base, dtype);
+        // Reversed strides, and a slice that skips the start of each row.
+        for view in [
+            contiguous(&array, false),
+            transpose_axes(&array, &[2, 1, 0]),
+            slice(&array, &[0, 1, 1], &[2, 3, 3]),
+        ] {
+            let want = array_to_raw_bytes(&view);
+            let mut got = vec![0xAA; array_nbytes(&view)];
+            array_copy_bytes(&view, &mut got).expect("the length is right");
+            assert_eq!(got, want);
+            assert_eq!(got, array_evaluated_bytes(&view).unwrap());
+            for wrong in [want.len() - 1, want.len() + 1, 0] {
+                let mut buffer = vec![0xAA; wrong];
+                assert!(array_copy_bytes(&view, &mut buffer).is_err());
+                assert!(buffer.iter().all(|&b| b == 0xAA), "nothing was written");
+            }
+        }
+    }
+}
+
+#[test]
 fn try_async_eval_ok_matches_async_eval() {
     // #822: the batch scheduler's decode-loop lookahead pipeline schedules its
     // sampled tokens through `try_async_eval` so an MLX C++ throw at graph

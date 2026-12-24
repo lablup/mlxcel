@@ -190,6 +190,10 @@ async fn panicking_session_is_dropped_and_engine_keeps_serving() {
     let err = engine.push("sess_a", vec![9.0], 16_000).await.unwrap_err();
     assert!(matches!(err, RealtimeEngineError::Panicked(_)), "{err:?}");
     assert_eq!(
+        err.to_string(),
+        "realtime session failed: the realtime command failed"
+    );
+    assert_eq!(
         engine.push("sess_a", vec![0.0], 16_000).await,
         Err(RealtimeEngineError::NotActive)
     );

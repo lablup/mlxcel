@@ -237,7 +237,7 @@ fn assert_serialize_handoff_parity(model: &mlxcel::LoadedModel, label: &str) {
     let id_d = decode
         .allocate_with_layout(model, Some(scheduler_paged_layout(num_layers)))
         .expect("decode paged allocate");
-    restore_into_cache_pool_sequence(&restored_state, &mut decode, id_d)
+    restore_into_cache_pool_sequence(restored_state, &mut decode, id_d)
         .expect("restore handed-off paged sequence");
 
     // KV reconstruction parity: every layer's gathered visible window on the

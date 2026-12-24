@@ -35,7 +35,7 @@ use mlxcel_model_spec::fused_gate_up::{
     GRANITEMOE_DOWN, GRANITEMOE_GATE_UP, GRANITEMOE_SWITCH_MLP, GraniteMoeBank, granitemoe_bank,
 };
 use mlxcel_model_spec::gemma4_moe;
-use mlxcel_model_spec::moe_router::{self, TopKWeights};
+use mlxcel_model_spec::moe_router::{self, DeepSeekV2Router, ExpertSelection, TopKWeights};
 use serde_json::Value;
 
 use super::config::{Config, ExpertAct, MoeConfig, MoeScoring, SharedExpertConfig};
@@ -156,10 +156,15 @@ impl Fields<'_> {
     }
 
     pub(super) fn str_or<'s>(&'s self, key: &str, default: &'s str) -> Result<&'s str, String> {
+        Ok(self.opt_str(key)?.unwrap_or(default))
+    }
+
+    pub(super) fn opt_str(&self, key: &str) -> Result<Option<&str>, String> {
         match self.v.get(key).filter(|x| !x.is_null()) {
-            None => Ok(default),
+            None => Ok(None),
             Some(x) => x
                 .as_str()
+                .map(Some)
                 .ok_or_else(|| format!("{} `{key}` must be a string", self.family)),
         }
     }
@@ -339,38 +344,14 @@ pub(super) fn deepseek_sigmoid_moe(v: &Value, family: &'static str) -> Result<Mo
 /// layers are dense, and `n_shared_experts` always-on experts are one ungated
 /// SwiGLU of `n_shared_experts * moe_intermediate_size`.
 ///
-/// `group_limited_greedy` (full DeepSeek-V2) masks all but the best
-/// `topk_group` groups by their best softmax score, which the shared softmax
-/// router does not compute; it is accepted only when it keeps every group
-/// (`topk_group >= n_group`, identical to `greedy`) and refused otherwise.
+/// `scoring_func` and `topk_method` resolve through the rule the MLX model
+/// uses ([`DeepSeekV2Router::resolve`]). Two routers MLX runs are refused: a
+/// `group_limited_greedy` that drops groups (full DeepSeek-V2), because the
+/// shared softmax router has no per-group mask, and the corrected sigmoid
+/// router (DeepSeek-VL2 27B).
 pub(super) fn deepseek_v2_moe(v: &Value) -> Result<MoeConfig, String> {
     let family = "deepseek_v2";
     let f = Fields { v, family };
-    let scoring = f.str_or("scoring_func", "softmax")?;
-    if scoring != "softmax" {
-        return Err(format!(
-            "{family} scoring_func {scoring:?} is not supported (the router is softmax)"
-        ));
-    }
-    let n_group = f.opt_usize("n_group")?.unwrap_or(1);
-    let topk_group = f.opt_usize("topk_group")?.unwrap_or(1);
-    match f.str_or("topk_method", "greedy")? {
-        "greedy" => {}
-        "group_limited_greedy" if topk_group >= n_group => {}
-        "group_limited_greedy" => {
-            return Err(format!(
-                "{family} topk_method \"group_limited_greedy\" with topk_group \
-                 {topk_group} < n_group {n_group} is not supported (the shared softmax \
-                 router has no per-group expert mask)"
-            ));
-        }
-        other => {
-            return Err(format!(
-                "{family} topk_method {other:?} is not supported (the router is the \
-                 softmax greedy top-k)"
-            ));
-        }
-    }
     if f.opt_usize("moe_layer_freq")?.unwrap_or(1) != 1 {
         return Err(format!(
             "{family} moe_layer_freq other than 1 is not supported (every layer past \
@@ -381,6 +362,33 @@ pub(super) fn deepseek_v2_moe(v: &Value) -> Result<MoeConfig, String> {
     let top_k = f.usize("num_experts_per_tok")?;
     let inter = f.usize("moe_intermediate_size")?;
     check_counts(family, n_experts, top_k, inter)?;
+    let router = DeepSeekV2Router::resolve(
+        f.opt_str("scoring_func")?,
+        f.opt_str("topk_method")?,
+        f.opt_usize("n_group")?.unwrap_or(1),
+        f.opt_usize("topk_group")?.unwrap_or(1),
+        n_experts,
+        top_k,
+    )?;
+    match router {
+        DeepSeekV2Router::Softmax(ExpertSelection::Greedy) => {}
+        DeepSeekV2Router::Softmax(ExpertSelection::GroupLimited {
+            n_group,
+            topk_group,
+        }) => {
+            return Err(format!(
+                "{family} topk_method \"group_limited_greedy\" with topk_group {topk_group} < \
+                 n_group {n_group} is not supported (the shared softmax router has no per-group \
+                 expert mask)"
+            ));
+        }
+        DeepSeekV2Router::CorrectedSigmoid { .. } => {
+            return Err(format!(
+                "{family} scoring_func \"sigmoid\" with topk_method \"noaux_tc\" is not \
+                 supported on OpenXLA (the router is softmax)"
+            ));
+        }
+    }
     let routed_scaling_factor = f.f64_or("routed_scaling_factor", 1.0)?;
     if !routed_scaling_factor.is_finite() {
         return Err(format!(

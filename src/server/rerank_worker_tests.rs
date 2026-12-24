@@ -147,8 +147,7 @@ fn worker_survives_a_panicking_request_and_keeps_serving() {
         .expect_err("the sentinel document panics inside the family");
     match err {
         RerankError::Internal(message) => {
-            assert!(message.contains("panic"), "{message}");
-            assert!(!message.contains("no longer running"), "{message}");
+            assert_eq!(message, "the rerank request failed");
         }
         other => panic!("expected Internal, got {other:?}"),
     }
@@ -289,4 +288,15 @@ fn queue_full_returns_queuefull_error() {
         assert!(saw_queue_full, "a full bounded queue must reject admission");
         drop(gate_tx);
     });
+}
+
+#[test]
+fn an_ordinary_error_keeps_its_message() {
+    let result = super::run_guarded(None, || {
+        Err(RerankError::Internal("bad shape [3]".to_string()))
+    });
+    match result {
+        Err(RerankError::Internal(message)) => assert_eq!(message, "bad shape [3]"),
+        other => panic!("expected Internal, got {:?}", other.err()),
+    }
 }

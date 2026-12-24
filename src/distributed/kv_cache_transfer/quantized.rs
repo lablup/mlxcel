@@ -254,7 +254,7 @@ fn quantize_tensor_opt(
     // but a marker dtype. The actual dequantization uses the quantized
     // wire format (scales + packed data), not MLX dtype codes.
     let quantized_tensor = RawTensorData {
-        data: quantized_data,
+        data: quantized_data.into(),
         shape: tensor.shape.clone(),
         // Use matching dtype code as marker (INT8=5, INT4=8).
         // Actual data is in quantized wire format (scales + packed data).
@@ -289,7 +289,7 @@ fn dequantize_tensor_opt(
     };
 
     Ok(Some(RawTensorData {
-        data: dequantized_data,
+        data: dequantized_data.into(),
         shape: tensor.shape.clone(),
         dtype: 9, // FLOAT16
     }))

@@ -41,6 +41,7 @@
 //! (Neywa-Labs/mlx-vlm#2676).
 
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mlxcel_core::cache::DecodeLookaheadAppendScope;
 use mlxcel_core::concatenate_many;
@@ -200,6 +201,12 @@ pub(crate) fn forward_speculative<M: DenseSpeculativeBackbone>(
     capture_layer_ids: &[usize],
     rows: Rows,
 ) -> DenseVerifyOutput {
+    #[cfg(test)]
+    if rows == Rows::Last {
+        crate::models::prefill_test_support::record_prefill_forward(
+            mlxcel_core::array_shape(input_ids)[1] as usize,
+        );
+    }
     let _scope = (rows == Rows::VerifyBlock).then(DecodeLookaheadAppendScope::enter);
     let mut captured: Vec<Option<UniquePtr<MlxArray>>> =
         (0..capture_layer_ids.len()).map(|_| None).collect();
@@ -238,6 +245,10 @@ pub(crate) fn forward_speculative<M: DenseSpeculativeBackbone>(
 /// A prompt of one piece, the common case, is a single forward. No tile
 /// padding: the speculative forward pads nothing.
 ///
+/// `cancel` is read before each piece, the first included, as classic decode
+/// reads it between its chunks: once it is set no further piece runs, and the
+/// result is `None`, with `caches` holding only part of the prompt.
+///
 /// Used by: the server DFlash burst (`DFlashTargetModel::prefill_burst`) and
 /// the offline driver (`commands::generate_dflash`).
 pub(crate) fn prefill_planned<M: DenseSpeculativeBackbone>(
@@ -247,17 +258,22 @@ pub(crate) fn prefill_planned<M: DenseSpeculativeBackbone>(
     capture_layer_ids: &[usize],
     chunk: impl Into<mlxcel_core::prefill_plan::PrefillChunk>,
     boundary: PrefillSplits,
-) -> DenseVerifyOutput {
+    cancel: &AtomicBool,
+) -> Option<DenseVerifyOutput> {
     let length = mlxcel_core::array_shape(prompt)[1].max(0) as usize;
     let caps = PrefillCaps::for_model(model, false);
     let ranges: Vec<Range<usize>> =
         PrefillPlan::with_prefix(length, 0, boundary, chunk, caps).ranges();
     if ranges.len() <= 1 {
-        return forward_speculative(model, prompt, caches, capture_layer_ids, Rows::Last);
+        return (!cancel.load(Ordering::Relaxed))
+            .then(|| forward_speculative(model, prompt, caches, capture_layer_ids, Rows::Last));
     }
     let mut parts: Vec<Vec<UniquePtr<MlxArray>>> = Vec::with_capacity(ranges.len());
     let mut logits = None;
     for range in &ranges {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         let piece = mlxcel_core::utils::slice_axis(prompt, 1, range.start as i32, range.end as i32);
         let out = forward_speculative(model, &piece, caches, capture_layer_ids, Rows::Last);
         let mut live: Vec<*const MlxArray> = out
@@ -279,10 +295,10 @@ pub(crate) fn prefill_planned<M: DenseSpeculativeBackbone>(
             concatenate_many(&refs, 1)
         })
         .collect();
-    DenseVerifyOutput {
+    Some(DenseVerifyOutput {
         logits: logits.expect("a prompt of several pieces has a piece"),
         hidden_states,
-    }
+    })
 }
 
 /// Rewind `caches` to the committed prefix after a partial accept of a
@@ -487,7 +503,7 @@ pub trait DenseSpeculativeTarget:
     fn dflash_drafter_pairing_error(&self, drafter: &dyn Drafter) -> Option<String>;
 
     /// The prompt prefill over classic decode's pieces ([`prefill_planned`]),
-    /// with no prompt-cache snapshot splits.
+    /// with no prompt-cache snapshot splits and nobody to cancel it.
     fn dflash_prefill_planned(
         &self,
         prompt: &MlxArray,
@@ -530,7 +546,9 @@ macro_rules! impl_dense_speculative_target {
                     capture_layer_ids,
                     chunk,
                     PrefillSplits::default(),
+                    &AtomicBool::new(false),
                 )
+                .expect("never cancelled")
             }
         }
 
