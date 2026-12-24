@@ -39,7 +39,7 @@ use mlxcel_core::sampling_row_step::AcceptedFeedback;
 
 const LAYOUT: [u8; 32] = [7; 32];
 /// A frame cap the tiny model's KV exceeds several times over.
-const SMALL_FRAME: usize = 512;
+pub(super) const SMALL_FRAME: usize = 512;
 
 pub(super) type Prefilled = (Vec<u8>, Option<AcceptedFeedback>);
 
@@ -97,7 +97,10 @@ pub(super) async fn start_stream_within(
 }
 
 /// Get a grant for request 2, to be sent in parts.
-async fn reserve_parts(peer: &MockTransport, (kv, feedback): &Prefilled) -> super::Ticket {
+pub(super) async fn reserve_parts(
+    peer: &MockTransport,
+    (kv, feedback): &Prefilled,
+) -> super::Ticket {
     let probe = Control::BulkProbe(
         21,
         crate::distributed::disaggregated::nixl::Profile::Host,

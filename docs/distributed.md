@@ -931,6 +931,19 @@ Plan for these when prompts are long:
   slot for up to 58 seconds after the reservation. A connection whose frame stops
   in the middle for 60 seconds is closed. A prefill node that comes back at the
   same address frees its old slot with its next reservation.
+- **Unreachable peer**: a prefill node or router that cannot be reached, or that
+  stops reading, costs the other streams of a decode node nothing (issue #4385).
+  Answers and tokens wait in one ordered queue per peer beside the decode steps,
+  and one send may take 3 seconds. After that, everything queued for this peer is
+  given up: a grant or an unanswered part ends its handoff, an import whose
+  acknowledgement was not delivered is undone, and the streams of that router are
+  cancelled. Until then such a handoff keeps its slot, and the next import waits
+  for the acknowledgement. Tokens for a slow router share fewer, larger frames.
+- **Memory for unsent answers**: a decode node queues at most 4 MiB per peer, and
+  64 MiB and 256 peers in total. A frame past the limit of its peer counts as not
+  delivered. Past a total, the peer whose current send has been running longest
+  loses its queue, with the results above. A stream also holds up to 1 MiB of
+  tokens that wait for its next frame, and past that it ends with an error.
 
 Upgrade prefill and decode nodes together. A decode node without multi-part
 handoffs keeps the one-frame limit, which a newer prefill node learns after it has

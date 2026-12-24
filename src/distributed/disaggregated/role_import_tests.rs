@@ -34,7 +34,6 @@ use super::role_shutdown_tests::{
     ENDLESS, endpoint, metadata, next_control, node, prefilled, reserve, run, terminal,
 };
 use super::{Control, Phase, ResultFrame, Ticket, control_parts, native_handoff};
-use crate::distributed::disaggregated::ServingCoordinator;
 use crate::distributed::disaggregated::nixl::Policy;
 use crate::distributed::disaggregated::serving::ServingMode;
 use crate::distributed::disaggregated::serving_protocol::CANCEL_REQUEST;
@@ -47,14 +46,14 @@ use crate::server::batch::scheduler::{
 };
 
 const LAYOUT: [u8; 32] = [7; 32];
-const FRAME: usize = 64 << 20;
+pub(super) const FRAME: usize = 64 << 20;
 /// The rows of the synthetic scheduler's batch.
-const ROWS: u64 = 4;
+pub(super) const ROWS: u64 = 4;
 const LONG_PROMPT: usize = 300;
 /// The blocks of [`LONG_PROMPT`], and so the steps of its import.
-const STEPS: usize = LONG_PROMPT.div_ceil(32);
+pub(super) const STEPS: usize = LONG_PROMPT.div_ceil(32);
 
-fn long_prefilled(scheduler: &mut BatchScheduler) -> Prefilled {
+pub(super) fn long_prefilled(scheduler: &mut BatchScheduler) -> Prefilled {
     let (tx, _rx) = std::sync::mpsc::channel();
     scheduler
         .prefill_text_request_for_handoff(
@@ -72,10 +71,10 @@ fn long_prefilled(scheduler: &mut BatchScheduler) -> Prefilled {
 }
 
 /// Runs `hook` before each step of an import, until it is dropped.
-struct StepHook;
+pub(super) struct StepHook;
 
 impl StepHook {
-    fn set(hook: impl FnMut() + 'static) -> Self {
+    pub(super) fn set(hook: impl FnMut() + 'static) -> Self {
         BEFORE_STEP.set(Some(Box::new(hook)));
         Self
     }
@@ -100,12 +99,12 @@ impl Drop for StepHook {
     }
 }
 
-fn live_blocks(scheduler: &mut BatchScheduler) -> usize {
+pub(super) fn live_blocks(scheduler: &mut BatchScheduler) -> usize {
     let pool = scheduler.pool_for_tests();
     pool.paged_pool_ref().map_or(0, |p| p.live_block_count())
 }
 
-async fn epoch(peer: &MockTransport) -> u128 {
+pub(super) async fn epoch(peer: &MockTransport) -> u128 {
     let probe = Control::Probe(1).encode().unwrap();
     peer.send("decode", probe).await.unwrap();
     let Control::Capabilities(1, epoch, ..) = control_among_results(peer).await else {
@@ -115,7 +114,7 @@ async fn epoch(peer: &MockTransport) -> u128 {
 }
 
 /// Ask for a one-frame transfer of the long prompt, as request and attempt `id`.
-async fn ask(peer: &MockTransport, epoch: u128, id: u64, kv: &Prefilled, explain: bool) {
+pub(super) async fn ask(peer: &MockTransport, epoch: u128, id: u64, kv: &Prefilled, explain: bool) {
     ask_until(peer, epoch, id, kv, explain, 50_000).await;
 }
 
@@ -151,14 +150,14 @@ async fn ask_with(
     peer.send("decode", control).await.unwrap();
 }
 
-async fn granted(peer: &MockTransport) -> Ticket {
+pub(super) async fn granted(peer: &MockTransport) -> Ticket {
     match control_among_results(peer).await {
         Control::Status(ticket, Phase::Reserved) => ticket,
         other => panic!("expected a grant, got {other:?}"),
     }
 }
 
-async fn send_kv(peer: &MockTransport, ticket: Ticket, (kv, _): &Prefilled) {
+pub(super) async fn send_kv(peer: &MockTransport, ticket: Ticket, (kv, _): &Prefilled) {
     let payload = TransportMessage::TensorData {
         tensor_id: ticket.tag(),
         shape: vec![kv.len()],
@@ -175,7 +174,7 @@ fn budget(payloads: u64, (kv, _): &Prefilled) -> native_handoff::Endpoint {
     }
 }
 
-async fn cancel_from_router(router: &MockTransport, id: u64) {
+pub(super) async fn cancel_from_router(router: &MockTransport, id: u64) {
     let mut payload = 9u64.to_le_bytes().to_vec();
     payload.extend_from_slice(&id.to_le_bytes());
     let cancel = TransportMessage::Control {
@@ -591,7 +590,7 @@ fn a_waiting_reservation_hears_a_cancellation_and_a_stop() {
 }
 
 /// Run `peers` beside a decode node with `endpoint`, and stop it afterwards.
-async fn beside(
+pub(super) async fn beside(
     net: &crate::distributed::mock_transport::MockRouter,
     scheduler: &mut BatchScheduler,
     endpoint: native_handoff::Endpoint,
@@ -834,9 +833,7 @@ fn peers_that_stopped_reading_delay_no_other_answer() {
                 assert!(silent(&good, &router).await);
                 assert_eq!(start.elapsed(), Duration::ZERO, "the loop waited");
                 granted(&good).await;
-                // One deadline of 3 s for the first, one for the others.
-                let waited = start.elapsed().as_secs();
-                assert!(waited <= 6, "{waited} s");
+                assert_eq!(start.elapsed(), Duration::ZERO, "a grant waited");
                 // The slots of the three are free again.
                 tokio::time::sleep(Duration::from_secs(4)).await;
                 let holder = &holders[0];
@@ -868,20 +865,23 @@ fn slow_turns_do_not_shut_out_new_frames() {
         let _router = endpoint(&net, "router").await;
         let prefill = endpoint(&net, "prefill").await;
         let other = endpoint(&net, "other").await;
-        // Sending the token of the stream takes this long.
-        let slow = MockTransportConfig {
-            latency: Duration::from_millis(1100),
-            ..Default::default()
-        };
-        let slow = MockTransport::new("decode".to_owned(), net.clone(), slow).await;
-        let mut decode = ServingCoordinator::new(ServingMode::DecodeOnly, Box::new(slow), "decode");
+        let mut decode = node(&net, ServingMode::DecodeOnly, "decode").await;
         decode.native = Some(native(FRAME));
         let shutdown = RoleShutdown::default();
         let peers = async {
             start_stream_within(&prefill, &short, ENDLESS, FRAME).await;
-            let answered = tokio::time::timeout(Duration::from_secs(30), epoch(&other)).await;
+            // Each turn of the loop polls this once, and so takes this long.
+            let slow = async {
+                for _ in 0..30 {
+                    tokio::time::advance(Duration::from_millis(1100)).await;
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = epoch(&other) => {}
+                () = slow => panic!("the frame is not taken"),
+            }
             shutdown.stop.cancel();
-            answered.expect("the frame is taken");
         };
         let (status, ()) = tokio::join!(
             decode.run_decode_role_networked(&mut scheduler, &shutdown),

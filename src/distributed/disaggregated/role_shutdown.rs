@@ -20,14 +20,13 @@
 //! stopping node will not do, so the peer that sent it fails the request at
 //! once instead of waiting for its own timeout.
 
-use std::collections::HashMap;
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Control, DecodeMetaFrame, PrefillRequestFrame, ResultFrame, ResultPhase, ServingCoordinator,
-    TransportMessage, control_parts, native_handoff, send_reply,
+    After, Control, DecodeMetaFrame, Outbox, PrefillRequestFrame, ResultFrame, ResultPhase,
+    ServingCoordinator, TransportMessage, control_parts, native_handoff,
 };
 
 /// The transport counts as drained after this long without a frame. A frame
@@ -36,8 +35,6 @@ const SWEEP_QUIET: Duration = Duration::from_millis(50);
 /// Upper bounds on collecting the frames a peer keeps sending after the stop.
 const SWEEP_LIMIT: Duration = Duration::from_secs(1);
 const SWEEP_FRAMES: usize = 1024;
-/// Upper bound on delivering one set of answers.
-pub(super) const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 
 /// When a networked role loop stops, and how long it may keep working after
 /// that: a decode node on its active streams, a prefill node on the prompt it is
@@ -148,12 +145,12 @@ impl ServingCoordinator {
         refuse_native_handoff(peer, frame)
     }
 
-    /// Send `answers`, and answer the frames that already reached this node:
-    /// `queued` first, then what the transport holds. Bounded in time and count,
-    /// so a peer that keeps sending cannot hold the exit.
+    /// Answer the frames that already reached this node, `queued` first, then
+    /// what the transport holds, and deliver everything in `outbox`. Bounded in
+    /// time and count, so a peer that keeps sending cannot hold the exit.
     pub(super) async fn refuse_received(
         &self,
-        mut answers: Vec<Answer>,
+        outbox: &mut Outbox<'_>,
         mut queued: native_handoff::Inbox,
         refuse: impl Fn(&str, TransportMessage) -> Option<Answer>,
     ) {
@@ -176,31 +173,10 @@ impl ServingCoordinator {
                 };
                 next
             };
-            answers.extend(refuse(&peer, frame));
-        }
-        self.send_answers(answers).await;
-    }
-
-    /// Deliver `answers` in order per peer and concurrently across peers, so
-    /// one unreachable peer costs neither the others nor the exit deadline.
-    pub(super) async fn send_answers(&self, answers: Vec<Answer>) {
-        let mut by_peer: HashMap<String, Vec<TransportMessage>> = HashMap::new();
-        for (peer, message) in answers {
-            by_peer.entry(peer).or_default().push(message);
-        }
-        let sends = by_peer.into_iter().map(|(peer, messages)| async move {
-            for message in messages {
-                if let Err(e) = send_reply(self.transport(), &peer, message).await {
-                    tracing::warn!(%peer, "serving role: answer not delivered: {e:#}");
-                    return;
-                }
+            if let Some((peer, answer)) = refuse(&peer, frame) {
+                outbox.push(&peer, After::Nothing, Ok(answer));
             }
-        });
-        if tokio::time::timeout(ANSWER_LIMIT, futures::future::join_all(sends))
-            .await
-            .is_err()
-        {
-            tracing::warn!("serving role: some answers were not delivered in time");
         }
+        outbox.drain().await;
     }
 }

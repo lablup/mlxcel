@@ -32,7 +32,7 @@ use tokio::task::JoinHandle;
 
 use super::native_handoff::{Import, Reservations};
 use super::{
-    BatchScheduler, Control, DecodeStream, Phase, ServingCoordinator, Ticket,
+    After, BatchScheduler, Control, DecodeStream, Outbox, Phase, Ticket, answer,
     sampling_from_serializable,
 };
 use crate::distributed::disaggregated::handoff_impl::HandoffShape;
@@ -69,6 +69,10 @@ enum Stage {
     /// stay charged, and no other parse starts, until it is over.
     Abandoned(JoinHandle<anyhow::Result<ParsedHandoff>>),
     Writing(HandoffImport),
+    /// Every block is in place, and the acknowledgement is on its way, until
+    /// this instant at the latest. The row is not in the batch before it was
+    /// delivered.
+    Acknowledging(HandoffImport, Instant),
 }
 
 #[cfg(test)]
@@ -115,7 +119,9 @@ impl Job {
     fn abort(self, scheduler: &mut BatchScheduler) {
         match self.stage {
             Stage::Parsing(task, _) | Stage::Abandoned(task) => discard(task),
-            Stage::Writing(import) => scheduler.abort_handoff_import(import),
+            Stage::Writing(import) | Stage::Acknowledging(import, _) => {
+                scheduler.abort_handoff_import(import)
+            }
         }
         discard(self.payload);
     }
@@ -136,8 +142,14 @@ impl Imports {
         shape: &HandoffShape,
     ) {
         let now = Instant::now();
-        if let Some(mut job) = self.current.take_if(|job| {
-            !matches!(job.stage, Stage::Abandoned(_)) && !leases.is_reserved(job.ticket, now)
+        if let Some(mut job) = self.current.take_if(|job| match job.stage {
+            Stage::Abandoned(_) => false,
+            // After an expiry the router may have to be told, which depends on
+            // the acknowledgement. Its send ends then too.
+            Stage::Acknowledging(_, until) => {
+                now < until && leases.import_deadline(job.ticket, now).is_none()
+            }
+            _ => !leases.is_reserved(job.ticket, now),
         }) {
             tracing::warn!(
                 request_id = job.stream.request_id,
@@ -175,13 +187,8 @@ impl Imports {
             feedback: import.header.feedback,
         };
         let (ticket, payload) = (import.ticket, import.data.clone());
-        let stream = DecodeStream {
-            request_id: meta.request_id,
-            reply_to: meta.reply_to.clone(),
-            rx,
-            next_sequence: 1,
-            grant: Some((peer.clone(), ticket)),
-        };
+        let grant = Some((peer.clone(), ticket));
+        let stream = DecodeStream::new(meta.request_id, meta.reply_to.clone(), rx, grant);
         let shape = shape.clone();
         #[cfg(test)]
         let before = BEFORE_PARSE.take();
@@ -219,6 +226,27 @@ impl Imports {
         matches!(stage, Some(Stage::Writing(_)))
     }
 
+    /// The grant whose import waits for the delivery of its acknowledgement.
+    pub fn acknowledging(&self) -> Option<Ticket> {
+        let job = self.current.as_ref()?;
+        matches!(job.stage, Stage::Acknowledging(..)).then_some(job.ticket)
+    }
+
+    pub fn is_acknowledging(&self, ticket: Ticket) -> bool {
+        self.acknowledging() == Some(ticket)
+    }
+
+    /// Undo the import that waits for its acknowledgement, and return the stream
+    /// that it would have fed.
+    pub fn abort_acknowledging(&mut self, scheduler: &mut BatchScheduler) -> Option<DecodeStream> {
+        self.acknowledging()?;
+        let job = self.current.take()?;
+        if let Stage::Acknowledging(import, _) = job.stage {
+            scheduler.abort_handoff_import(import);
+        }
+        Some(job.stream)
+    }
+
     /// Drop everything, for a role loop that ends.
     pub fn clear(&mut self, scheduler: &mut BatchScheduler) {
         discard(std::mem::take(&mut self.queue));
@@ -226,18 +254,16 @@ impl Imports {
             job.abort(scheduler);
         }
     }
-}
 
-impl ServingCoordinator {
-    /// Allocate the sequence of the payload [`Imports::parsed`] returned.
-    pub(super) async fn start_import(
-        &self,
+    /// Allocate the sequence of the payload [`Self::parsed`] returned.
+    pub fn start(
+        &mut self,
         scheduler: &mut BatchScheduler,
         leases: &mut Reservations,
-        imports: &mut Imports,
+        outbox: &mut Outbox<'_>,
         parsed: anyhow::Result<ParsedHandoff>,
     ) {
-        let Some(mut job) = imports.current.take() else {
+        let Some(mut job) = self.current.take() else {
             return;
         };
         leases.parsed();
@@ -249,31 +275,29 @@ impl ServingCoordinator {
         match parsed.and_then(|parsed| scheduler.begin_handoff_import(parsed, request)) {
             Ok(import) => {
                 job.stage = Stage::Writing(import);
-                imports.current = Some(job);
+                self.current = Some(job);
             }
             Err(error) => {
                 discard(job.payload);
-                self.refuse_import(leases, &job.peer, job.ticket, &error)
-                    .await;
+                refuse(leases, outbox, &job.peer, job.ticket, &error);
             }
         }
     }
 
     /// Write the next blocks of the current import, if one is that far. After
-    /// the last one, acknowledge the import and activate its row.
-    pub(super) async fn advance_import(
-        &self,
+    /// the last one, queue its acknowledgement.
+    pub fn advance(
+        &mut self,
         scheduler: &mut BatchScheduler,
         leases: &mut Reservations,
-        imports: &mut Imports,
-        streams: &mut Streams,
+        outbox: &mut Outbox<'_>,
     ) {
         let Some(Job {
             stage: Stage::Writing(import),
             ticket,
             steps,
             ..
-        }) = &mut imports.current
+        }) = &mut self.current
         else {
             return;
         };
@@ -286,104 +310,105 @@ impl ServingCoordinator {
         if matches!(step, Ok(false)) {
             return;
         }
-        let Some(job) = imports.current.take() else {
+        let Some(mut job) = self.current.take() else {
             return;
         };
         let Stage::Writing(import) = job.stage else {
             return;
         };
-        let (peer, ticket) = (job.peer, job.ticket);
+        let (peer, ticket) = (&job.peer, job.ticket);
         tracing::debug!(
             request_id = job.stream.request_id,
             steps = job.steps,
             elapsed = ?job.started.elapsed(),
             "native handoff import ended"
         );
-        let row = match step {
-            Ok(_) => scheduler.finish_handoff_import(import),
+        discard(std::mem::take(&mut job.payload));
+        let now = Instant::now();
+        let imported = step.and_then(|_| leases.imported(peer, ticket, now));
+        match imported.map(|status| (status, leases.import_deadline(ticket, now))) {
+            Ok((status, Some(until))) => {
+                outbox.push(peer, After::Import { ticket, until }, status.encode());
+                job.stage = Stage::Acknowledging(import, until);
+                self.current = Some(job);
+            }
+            Ok((_, None)) => {
+                scheduler.abort_handoff_import(import);
+                leases.expire(now);
+                answer(outbox, peer, Control::Reject(ticket.attempt));
+            }
             Err(error) => {
                 scheduler.abort_handoff_import(import);
-                Err(error)
+                refuse(leases, outbox, peer, ticket, &error);
             }
-        };
-        discard(job.payload);
-        let imported = row.and_then(|id| {
-            let answer = leases.imported(&peer, ticket, Instant::now());
-            if answer.is_err() {
-                scheduler.cancel_handoff(id);
-            }
-            Ok((id, answer?))
-        });
-        match imported {
-            Ok((id, answer)) => {
-                self.activate(scheduler, leases, streams, (id, job.stream), answer)
-                    .await;
-            }
-            Err(error) => self.refuse_import(leases, &peer, ticket, &error).await,
         }
     }
 
-    /// End the grant of `ticket` and tell its peer, unless the grant has ended
-    /// already: then whoever ended it tells the peer.
-    async fn refuse_import(
-        &self,
-        leases: &mut Reservations,
-        peer: &str,
-        ticket: Ticket,
-        error: &anyhow::Error,
-    ) {
-        tracing::warn!("native handoff import failed: {error:#}");
-        let ended = leases.transition(peer, ticket, Phase::Cancelled, Instant::now());
-        if matches!(ended, Ok(true)) {
-            self.native_reply(peer, Control::Reject(ticket.attempt))
-                .await;
-        }
-    }
-
-    /// Send the import acknowledgement `answer` and hand the row to the decode
-    /// loop. The row is not stepped before its acknowledgement is committed: no
-    /// decode step or other control can run in between.
-    async fn activate(
-        &self,
+    /// The send of the acknowledgement of `ticket` ended. If it was `delivered`,
+    /// hand the row to the decode loop. Otherwise undo the import.
+    pub fn acknowledged(
+        &mut self,
         scheduler: &mut BatchScheduler,
         leases: &mut Reservations,
         streams: &mut Streams,
-        (id, stream): (SequenceId, DecodeStream),
-        answer: Control,
+        outbox: &mut Outbox<'_>,
+        ticket: Ticket,
+        delivered: bool,
     ) {
-        let Some((peer, ticket)) = stream.grant.clone() else {
+        if !self.is_acknowledging(ticket) {
+            // Whoever ended the grant meanwhile undid the import.
+            return;
+        }
+        let Some(job) = self.current.take() else {
             return;
         };
-        let now = Instant::now();
-        let Some(until) = leases.import_deadline(ticket, now) else {
-            scheduler.cancel_handoff(id);
-            leases.expire(now);
-            self.native_reply(&peer, Control::Reject(ticket.attempt))
-                .await;
+        let Stage::Acknowledging(import, _) = job.stage else {
             return;
         };
-        let sent = tokio::time::timeout_at(until.into(), self.native_reply(&peer, answer)).await;
+        let (peer, stream) = (&job.peer, job.stream);
         let now = Instant::now();
-        let acknowledged = matches!(sent, Ok(true));
-        if acknowledged
+        let active = delivered
             && matches!(
-                leases.transition(&peer, ticket, Phase::Active, now),
+                leases.transition(peer, ticket, Phase::Active, now),
                 Ok(true)
-            )
-        {
-            streams.push((id, stream));
-            return;
-        }
-        scheduler.cancel_handoff(id);
-        let _ = leases.transition(&peer, ticket, Phase::Cancelled, now);
+            );
+        let row = if active {
+            scheduler.finish_handoff_import(import)
+        } else {
+            scheduler.abort_handoff_import(import);
+            Err(anyhow::anyhow!(
+                "handoff expired during import acknowledgement"
+            ))
+        };
+        let error = match row {
+            Ok(id) => return streams.push((id, stream)),
+            Err(error) => error,
+        };
+        // `Ok(false)`: the router or the prefill node cancelled it before.
+        let ended = leases.transition(peer, ticket, Phase::Cancelled, now);
         leases.expire(now);
-        if acknowledged {
-            // P has already seen success (or may see it). D owns the terminal
-            // error; never strand the router on expiry.
-            let error = "handoff expired during import acknowledgement".to_owned();
-            if let Err(e) = stream.finish(&*self.transport, Some(error), None).await {
-                tracing::warn!("native handoff: status send failed: {e}");
-            }
+        if delivered && !matches!(ended, Ok(false)) {
+            // P has already seen success. D owns the terminal error; never
+            // strand the router.
+            tracing::warn!("native handoff import failed: {error:#}");
+            let terminal = stream.terminal(Some(format!("{error:#}")), None);
+            outbox.push(&stream.reply_to, After::Nothing, terminal);
         }
+    }
+}
+
+/// End the grant of `ticket` and tell its peer, unless the grant has ended
+/// already: then whoever ended it tells the peer.
+fn refuse(
+    leases: &mut Reservations,
+    outbox: &mut Outbox<'_>,
+    peer: &str,
+    ticket: Ticket,
+    error: &anyhow::Error,
+) {
+    tracing::warn!("native handoff import failed: {error:#}");
+    let ended = leases.transition(peer, ticket, Phase::Cancelled, Instant::now());
+    if matches!(ended, Ok(true)) {
+        answer(outbox, peer, Control::Reject(ticket.attempt));
     }
 }

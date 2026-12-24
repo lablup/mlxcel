@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
 use anyhow::{Context, Result};
+use mlxcel_core::cache::SequenceId;
 use mlxcel_core::generate::SamplingConfig;
 use tokio_util::sync::CancellationToken;
 
@@ -48,6 +49,9 @@ use crate::server::model_provider::GenerateEvent;
 #[path = "role_import.rs"]
 mod role_import;
 use role_import::{Imports, Streams};
+#[path = "role_outbox.rs"]
+mod role_outbox;
+use role_outbox::{After, Outbox, Sent};
 #[path = "role_shutdown.rs"]
 mod role_shutdown;
 pub(crate) use role_shutdown::RoleShutdown;
@@ -817,7 +821,8 @@ impl ServingCoordinator {
             }
         }
         tracing::info!("prefill role: stopping; refusing the requests not started");
-        self.refuse_received(Vec::new(), inbox, refuse_prefill)
+        let mut outbox = Outbox::new(self.transport());
+        self.refuse_received(&mut outbox, inbox, refuse_prefill)
             .await;
         Ok(())
     }
@@ -897,29 +902,32 @@ impl ServingCoordinator {
             if let Ok(Control::Probe(attempt) | Control::BulkProbe(attempt, ..)) =
                 Control::decode(frame)
             {
-                self.native_reply(&peer, Control::Reject(attempt)).await;
+                // Nothing decodes here, so nothing waits for this send.
+                let sent = async {
+                    let reply = Control::Reject(attempt).encode()?;
+                    send_reply(self.transport(), &peer, reply).await
+                };
+                if let Err(e) = sent.await {
+                    tracing::debug!(%peer, "decode role: rejection not delivered: {e:#}");
+                }
             }
         }
-        self.refuse_received(Vec::new(), native_handoff::Inbox::new(), |peer, frame| {
+        let mut outbox = Outbox::new(self.transport());
+        self.refuse_received(&mut outbox, Default::default(), |peer, frame| {
             refuse_native_handoff(peer, &frame)
         })
         .await;
         Ok(())
     }
 
-    async fn native_reply(&self, peer: &str, reply: Control) -> bool {
-        let Ok(msg) = reply.encode() else {
-            return false;
-        };
-        send_reply(self.transport(), peer, msg).await.is_ok()
-    }
-
-    async fn handle_native_frame(
+    #[allow(clippy::too_many_arguments)]
+    fn handle_native_frame(
         &self,
         scheduler: &mut BatchScheduler,
         leases: &mut Reservations,
         streams: &mut Streams,
         imports: &mut Imports,
+        outbox: &mut Outbox<'_>,
         peer: String,
         frame: TransportMessage,
         from_nixl: bool,
@@ -949,12 +957,11 @@ impl ServingCoordinator {
                     super::native_handoff::Phase::Cancelled,
                     std::time::Instant::now(),
                 );
-                self.native_reply(&peer, Control::Reject(ticket.attempt))
-                    .await;
+                answer(outbox, &peer, Control::Reject(ticket.attempt));
                 return;
             }
-            // A repeat. The running import answers.
-            if leases.is_importing(ticket) {
+            // A repeat. The running import answers, or has already.
+            if leases.is_importing(ticket) || imports.is_acknowledging(ticket) {
                 return;
             }
             let payload = if leases.takes_parts(ticket) {
@@ -962,14 +969,7 @@ impl ServingCoordinator {
                     // The sender waits for this before the next part, so the
                     // loop runs a decode tick in between.
                     Ok(Progress::More(received)) => {
-                        if !self.native_reply(&peer, received).await {
-                            let _ = leases.transition(
-                                &peer,
-                                ticket,
-                                Phase::Cancelled,
-                                std::time::Instant::now(),
-                            );
-                        }
+                        answer(outbox, &peer, received);
                         return;
                     }
                     Ok(Progress::Complete(payload)) => payload,
@@ -979,8 +979,7 @@ impl ServingCoordinator {
                         } else {
                             tracing::debug!("native handoff part refused: {e:#}");
                         }
-                        self.native_reply(&peer, Control::Reject(ticket.attempt))
-                            .await;
+                        answer(outbox, &peer, Control::Reject(ticket.attempt));
                         return;
                     }
                 }
@@ -991,13 +990,10 @@ impl ServingCoordinator {
             match leases.begin_import(&peer, &metadata, payload, now) {
                 Ok(Arrival::Import(import)) => imports.push(peer, import),
                 Ok(Arrival::Running) => {}
-                Ok(Arrival::Duplicate(answer)) => {
-                    self.native_reply(&peer, answer).await;
-                }
+                Ok(Arrival::Duplicate(status)) => answer(outbox, &peer, status),
                 Err(e) => {
                     tracing::warn!("native handoff import refused: {e:#}");
-                    self.native_reply(&peer, Control::Reject(ticket.attempt))
-                        .await;
+                    answer(outbox, &peer, Control::Reject(ticket.attempt));
                 }
             }
         } else {
@@ -1005,8 +1001,7 @@ impl ServingCoordinator {
                 Ok(Control::Read(ticket, desc)) => {
                     if let Err(e) = leases.start(&peer, ticket, desc) {
                         tracing::warn!("NIXL read rejected: {e}");
-                        self.native_reply(&peer, Control::Reject(ticket.attempt))
-                            .await;
+                        answer(outbox, &peer, Control::Reject(ticket.attempt));
                     }
                     return;
                 }
@@ -1026,33 +1021,60 @@ impl ServingCoordinator {
                         let (id, _) = streams.swap_remove(i);
                         scheduler.cancel_handoff(id);
                     }
-                    self.answer_reservation(leases, &peer, reply).await;
+                    answer(outbox, &peer, reply);
                 }
                 Err(e) => tracing::warn!("invalid native handoff: {e:#}"),
             }
         }
     }
 
-    /// Send `grants`, all at once, so that a peer that stopped reading holds
-    /// up none of the others. Returns those whose peer cannot be told.
-    async fn send_grants(&self, grants: Vec<(String, Control)>) -> Vec<(String, Ticket)> {
-        let sends = grants.into_iter().map(|(peer, answer)| async move {
-            let ticket = granted(&answer);
-            let sent = self.native_reply(&peer, answer).await;
-            ticket.filter(|_| !sent).map(|ticket| (peer, ticket))
-        });
-        let failed = futures::future::join_all(sends).await;
-        failed.into_iter().flatten().collect()
-    }
-
-    /// Send `answer`. A grant its peer cannot be told of ends here.
-    async fn answer_reservation(&self, leases: &mut Reservations, peer: &str, answer: Control) {
-        let granted = granted(&answer);
-        if !self.native_reply(peer, answer).await
-            && let Some(ticket) = granted
-        {
+    /// Send what is queued as far as that needs no waiting, and act on how
+    /// earlier sends ended.
+    async fn settle_sends(
+        &self,
+        scheduler: &mut BatchScheduler,
+        mut leases: Option<&mut Reservations>,
+        imports: &mut Imports,
+        streams: &mut Streams,
+        outbox: &mut Outbox<'_>,
+    ) {
+        for Sent { peer, after, error } in outbox.progress().await {
             let now = std::time::Instant::now();
-            let _ = leases.transition(peer, ticket, Phase::Cancelled, now);
+            match (after, leases.as_deref_mut()) {
+                (After::Grant(ticket), Some(leases)) => {
+                    // An import that runs proves that the peer knows its grant.
+                    if leases.is_reserved(ticket, now) && !leases.is_importing(ticket) {
+                        let _ = leases.transition(&peer, ticket, Phase::Cancelled, now);
+                    }
+                }
+                (After::Import { ticket, .. }, Some(leases)) => {
+                    imports.acknowledged(
+                        scheduler,
+                        leases,
+                        streams,
+                        outbox,
+                        ticket,
+                        error.is_none(),
+                    );
+                }
+                (After::Stream(id), leases) => {
+                    let Some(i) = streams.iter().position(|(row, _)| *row == id) else {
+                        continue;
+                    };
+                    if error.is_none() {
+                        streams[i].1.sending = false;
+                        continue;
+                    }
+                    let (_, stream) = streams.swap_remove(i);
+                    tracing::warn!(
+                        request_id = stream.request_id,
+                        "decode role: stream cancelled, its reply was not delivered"
+                    );
+                    scheduler.cancel_handoff(id);
+                    stream.release(leases);
+                }
+                (After::Nothing | After::Grant(_) | After::Import { .. }, _) => {}
+            }
         }
     }
 
@@ -1064,6 +1086,9 @@ impl ServingCoordinator {
     /// A native handoff is imported in bounded steps, at most one between two
     /// decode steps (#4353), and its grant holds a row of the batch from the
     /// reservation on.
+    ///
+    /// No send is awaited between decode steps: everything for other nodes goes
+    /// through an [`Outbox`] (#4385).
     ///
     /// `shutdown.stop` (#4263) also stops admissions: every new handoff, and
     /// every grant that is not imported yet, is refused at once. An import in
@@ -1077,10 +1102,12 @@ impl ServingCoordinator {
         shutdown: &RoleShutdown,
     ) -> Result<()> {
         let mut imports = Imports::default();
-        let ended = self.decode_role_loop(scheduler, shutdown, &mut imports);
+        let mut outbox = Outbox::new(self.transport());
+        let ended = self.decode_role_loop(scheduler, shutdown, &mut imports, &mut outbox);
         let ended = ended.await;
         // However the loop ended, an unfinished import owns pool blocks.
         imports.clear(scheduler);
+        outbox.drain().await;
         ended
     }
 
@@ -1089,17 +1116,13 @@ impl ServingCoordinator {
         scheduler: &mut BatchScheduler,
         shutdown: &RoleShutdown,
         imports: &mut Imports,
+        outbox: &mut Outbox<'_>,
     ) -> Result<()> {
         let mut streams = Streams::new();
         // Set at the stop: when the streams still active are ended.
         let mut drain_until: Option<tokio::time::Instant> = None;
         let mut leases = self.native.map(Reservations::live);
         let mut last_sweep = tokio::time::Instant::now();
-        // Grants for waiting reservations, and the refusals owed. Their peers
-        // may be gone, and waiting for one would hold the active streams.
-        let mut granting: Option<futures::future::LocalBoxFuture<'_, Vec<(String, Ticket)>>> = None;
-        let mut answering: Option<futures::future::LocalBoxFuture<'_, ()>> = None;
-        let mut owed = Vec::new();
         let shape = leases.is_some().then(|| scheduler.ensure_handoff_shape());
         let shape = shape.transpose()?;
         let mut intake_result = None;
@@ -1107,6 +1130,8 @@ impl ServingCoordinator {
         let incoming = self.next_decode_handoff();
         tokio::pin!(incoming);
         loop {
+            self.settle_sends(scheduler, leases.as_mut(), imports, &mut streams, outbox)
+                .await;
             if let Some(leases) = &mut leases {
                 let now = std::time::Instant::now();
                 // Not a branch of the `select!` below: with turns of over a
@@ -1120,47 +1145,42 @@ impl ServingCoordinator {
                 if let Some(shape) = &shape {
                     imports.settle(scheduler, leases, shape);
                 }
-                leases.set_free_rows(scheduler.free_handoff_rows());
-                if granting.is_none() {
-                    let wall = native_handoff::wall_ms().ok();
-                    let answers = leases.serve_waiting(wall, now);
-                    let (grants, refused): (Vec<_>, Vec<_>) = answers
-                        .into_iter()
-                        .partition(|(_, answer)| matches!(answer, Control::Status(..)));
-                    owed.extend(encoded(refused));
-                    if !grants.is_empty() {
-                        granting = Some(Box::pin(self.send_grants(grants)));
-                    }
+                // A row whose import is being acknowledged is not in the batch
+                // yet, and its grant no longer counts as reserved.
+                let held = usize::from(imports.acknowledging().is_some());
+                leases.set_free_rows(scheduler.free_handoff_rows().saturating_sub(held));
+                let wall = native_handoff::wall_ms().ok();
+                for (peer, reply) in leases.serve_waiting(wall, now) {
+                    answer(outbox, &peer, reply);
                 }
-                owed.extend(rejections(leases.take_refused()));
-                // Not before a grant is out: it may be the one that is refused.
-                if granting.is_none() && answering.is_none() && !owed.is_empty() {
-                    answering = Some(Box::pin(self.send_answers(std::mem::take(&mut owed))));
-                }
+                reject(outbox, leases.take_refused());
             }
-            if drain_until
-                .is_some_and(|until| streams.is_empty() || tokio::time::Instant::now() >= until)
-            {
+            // It becomes a stream, or not, once its acknowledgement was sent.
+            let active = !streams.is_empty() || imports.acknowledging().is_some();
+            if drain_until.is_some_and(|until| !active || tokio::time::Instant::now() >= until) {
                 if !streams.is_empty() {
                     tracing::warn!(
                         "decode role: ending {} stream(s) still active at the drain bound",
                         streams.len()
                     );
                 }
-                let mut ended = Vec::new();
-                for (id, stream) in streams {
-                    scheduler.cancel_handoff(id);
-                    ended.extend(end_stream(stream.request_id, stream.reply_to));
+                let unacknowledged = imports.abort_acknowledging(scheduler);
+                for (id, _) in &streams {
+                    scheduler.cancel_handoff(*id);
                 }
-                self.refuse_received(ended, native_handoff::Inbox::new(), |peer, frame| {
+                let ended = streams.into_iter().map(|(_, stream)| stream);
+                for stream in ended.chain(unacknowledged) {
+                    if let Some((peer, frame)) = end_stream(stream.request_id, stream.reply_to) {
+                        outbox.push(&peer, After::Nothing, Ok(frame));
+                    }
+                }
+                self.refuse_received(outbox, Default::default(), |peer, frame| {
                     self.refuse_handoff(peer, &frame)
                 })
                 .await;
                 return intake_result.unwrap_or(Ok(()));
             }
-            if streams.is_empty()
-                && let Some(result) = intake_result.take()
-            {
+            if !active && let Some(result) = intake_result.take() {
                 return result;
             }
             let idle = streams.is_empty() && !imports.is_writing();
@@ -1177,52 +1197,25 @@ impl ServingCoordinator {
                         streams.len(),
                         shutdown.drain.as_secs()
                     );
-                    let refused: Vec<_> = if let Some(leases) = &mut leases {
-                        owed.extend(rejections(leases.cancel_reserved()));
-                        std::mem::take(&mut owed)
+                    if let Some(leases) = &mut leases {
+                        // Behind the grants that are still queued.
+                        reject(outbox, leases.cancel_reserved());
                     } else {
                         // Dropping the pinned intake releases its lock and the
                         // frame wait; the fresh future is never polled.
                         incoming.set(self.next_decode_handoff());
                         let mut intake = self.intake.lock().await;
-                        intake
-                            .pending
-                            .drain()
-                            .filter_map(|(_, (_, meta))| refuse_incomplete_handoff(meta))
-                            .collect()
-                    };
-                    // The grants and the refusals after them share one limit, so
-                    // that a dead peer costs the active streams no more of the
-                    // drain than the earlier answers do.
-                    let grants = granting.take();
-                    let refusals = async {
-                        if let Some(grants) = grants {
-                            grants.await;
+                        for (_, (_, meta)) in intake.pending.drain() {
+                            if let Some((peer, frame)) = refuse_incomplete_handoff(meta) {
+                                outbox.push(&peer, After::Nothing, Ok(frame));
+                            }
                         }
-                        self.send_answers(refused).await;
-                    };
-                    let refusals = tokio::time::timeout(role_shutdown::ANSWER_LIMIT, refusals);
-                    let _ = tokio::join!(refusals, async {
-                        if let Some(earlier) = answering.take() {
-                            earlier.await;
-                        }
-                    });
-                    continue;
-                }
-                () = async { answering.as_mut().expect("rejections").await }, if answering.is_some() => {
-                    answering = None;
-                }
-                failed = async { granting.as_mut().expect("grants").await }, if granting.is_some() => {
-                    granting = None;
-                    let leases = leases.as_mut().expect("native branch");
-                    let now = std::time::Instant::now();
-                    for (peer, ticket) in failed {
-                        let _ = leases.transition(&peer, ticket, Phase::Cancelled, now);
                     }
+                    continue;
                 }
                 parsed = imports.parsed() => {
                     let leases = leases.as_mut().expect("native branch");
-                    self.start_import(scheduler, leases, imports, parsed).await;
+                    imports.start(scheduler, leases, outbox, parsed);
                 }
                 (peer, ticket, result) = async {
                     leases.as_mut().expect("native branch").completion().await
@@ -1231,15 +1224,15 @@ impl ServingCoordinator {
                     match result {
                         Ok(bytes) => {
                             self.handle_native_frame(
-                                scheduler, leases, &mut streams, imports, peer, ticket.payload(bytes), true,
-                            ).await;
+                                scheduler, leases, &mut streams, imports, outbox, peer, ticket.payload(bytes), true,
+                            );
                         }
                         Err(e) => {
                             tracing::warn!("NIXL read failed: {e}");
                             let _ = leases.transition(
                                 &peer, ticket, Phase::Cancelled, std::time::Instant::now(),
                             );
-                            self.native_reply(&peer, Control::Reject(ticket.attempt)).await;
+                            answer(outbox, &peer, Control::Reject(ticket.attempt));
                         }
                     }
                 }
@@ -1251,10 +1244,10 @@ impl ServingCoordinator {
                         continue;
                     };
                     let refused = drain_until.and_then(|_| self.refuse_handoff(&peer, &frame));
-                    if let Some(answer) = refused {
-                        self.send_answers(vec![answer]).await;
+                    if let Some((peer, refusal)) = refused {
+                        outbox.push(&peer, After::Nothing, Ok(refusal));
                     } else if let Some(leases) = &mut leases {
-                        self.handle_native_frame(scheduler, leases, &mut streams, imports, peer, frame, false).await;
+                        self.handle_native_frame(scheduler, leases, &mut streams, imports, outbox, peer, frame, false);
                     }
                 }
                 handoff = &mut incoming, if leases.is_none() && drain_until.is_none() && intake_result.is_none() && scheduler.can_admit_handoff() => {
@@ -1269,13 +1262,7 @@ impl ServingCoordinator {
                     };
                     incoming.set(self.next_decode_handoff());
                     let (tx, rx) = mpsc::channel();
-                    let stream = DecodeStream {
-                        request_id: meta.request_id,
-                        reply_to: meta.reply_to,
-                        rx,
-                        grant: None,
-                        next_sequence: 1, // prefill owns sequence zero
-                    };
+                    let stream = DecodeStream::new(meta.request_id, meta.reply_to, rx, None);
                     match scheduler.ingest_handoff_as_active(
                         bytes,
                         meta.max_tokens as usize,
@@ -1291,9 +1278,7 @@ impl ServingCoordinator {
                         Err(e) => {
                             // An admission failure must not tear down other live requests.
                             let error = format!("decode role: ingest handoff: {e}");
-                            if let Err(e) = stream.finish(&*self.transport, Some(error), None).await {
-                                tracing::warn!(request_id = meta.request_id, "decode role: status send failed: {e}");
-                            }
+                            outbox.push(&stream.reply_to, After::Nothing, stream.terminal(Some(error), None));
                         }
                     }
                     // Rejected pairs consume no slot. A permanently ready
@@ -1302,47 +1287,31 @@ impl ServingCoordinator {
                         continue;
                     }
                 }
+                // Behind the input: a slow peer whose sends end all the time must
+                // not keep the loop from it. Each turn looks at the sends anyway.
+                () = outbox.wait() => {}
                 () = tokio::task::yield_now(), if !streams.is_empty() || imports.is_writing() => {}
                 // The top of the loop does what is due then.
                 () = tokio::time::sleep_until(wake), if leases.is_some() => {}
             }
 
             if let Some(leases) = &mut leases {
-                self.advance_import(scheduler, leases, imports, &mut streams)
-                    .await;
+                imports.advance(scheduler, leases, outbox);
             }
+            // Before the decode step, so that no answer waits for it.
+            self.settle_sends(scheduler, leases.as_mut(), imports, &mut streams, outbox)
+                .await;
 
             scheduler.decode_handoff_step();
-            let mut i = 0;
-            while i < streams.len() {
-                // Stalled receivers cost up to 3 s each; do not let them add
-                // up past the drain bound, or put off the stop that starts it.
-                if drain_until.map_or_else(
-                    || shutdown.stop.is_cancelled(),
-                    |until| tokio::time::Instant::now() >= until,
-                ) {
-                    break;
+            streams.retain_mut(|(id, stream)| {
+                let live = stream.flush(*id, outbox);
+                if !live {
+                    // Nothing to do unless `flush` gave the stream up.
+                    scheduler.cancel_handoff(*id);
+                    stream.release(leases.as_mut());
                 }
-                let (id, stream) = &mut streams[i];
-                match stream.flush(&*self.transport).await {
-                    Ok(false) => {
-                        i += 1;
-                        continue;
-                    }
-                    Ok(true) => {}
-                    Err(e) => {
-                        tracing::warn!(
-                            request_id = stream.request_id,
-                            "decode role: reply failed: {e}"
-                        );
-                        scheduler.cancel_handoff(*id);
-                    }
-                }
-                if let (Some(r), Some((peer, ticket))) = (&mut leases, &stream.grant) {
-                    let _ = r.transition(peer, *ticket, Phase::Released, std::time::Instant::now());
-                }
-                streams.swap_remove(i);
-            }
+                live
+            });
         }
     }
 }
@@ -1350,44 +1319,40 @@ impl ServingCoordinator {
 /// How often the decode role calls [`Reservations::sweep`].
 const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// The rejection each `(peer, attempt)` is owed.
-fn rejections(refused: Vec<(String, u128)>) -> Vec<(String, TransportMessage)> {
-    let refused = refused.into_iter();
-    encoded(refused.map(|(peer, attempt)| (peer, Control::Reject(attempt))))
+/// Queue `reply` for `peer`. If it carries a grant or asks for the next part, the
+/// grant ends with a failed delivery.
+fn answer(outbox: &mut Outbox<'_>, peer: &str, reply: Control) {
+    let after = match reply {
+        Control::Status(ticket, Phase::Reserved) | Control::Received(ticket, _) => {
+            After::Grant(ticket)
+        }
+        _ => After::Nothing,
+    };
+    outbox.push(peer, after, reply.encode());
 }
 
-fn encoded(
-    answers: impl IntoIterator<Item = (String, Control)>,
-) -> Vec<(String, TransportMessage)> {
-    let answers = answers.into_iter();
-    answers
-        .filter_map(|(peer, answer)| Some((peer, answer.encode().ok()?)))
-        .collect()
-}
-
-/// The ticket that `answer` grants.
-fn granted(answer: &Control) -> Option<Ticket> {
-    match answer {
-        Control::Status(ticket, Phase::Reserved) => Some(*ticket),
-        _ => None,
+/// Queue the rejection each `(peer, attempt)` is owed.
+fn reject(outbox: &mut Outbox<'_>, refused: Vec<(String, u128)>) {
+    for (peer, attempt) in refused {
+        answer(outbox, &peer, Control::Reject(attempt));
     }
 }
 
-// Role loops run on the scheduler thread. A peer that stops reading
-// must not pin a KV row or block cancellation and unrelated requests.
-// Use the same deadline for small result frames and control replies;
-// the bulk KV transfer has its own, longer deadline.
+/// How long one small result frame or control reply may take. The bulk KV
+/// transfer has its own, longer deadline.
+const REPLY_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+// For a loop that has nothing else to do meanwhile, such as the prefill role. A
+// peer that stops reading must not hold it for long. The decode role uses an
+// `Outbox`, with the same deadline.
 async fn send_reply(
     transport: &dyn Transport,
     peer: &str,
     message: TransportMessage,
 ) -> Result<()> {
-    tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        transport.send(peer, message),
-    )
-    .await
-    .context("serving role: reply deadline exceeded")?
+    tokio::time::timeout(REPLY_LIMIT, transport.send(peer, message))
+        .await
+        .context("serving role: reply deadline exceeded")?
 }
 
 /// Each request has its own channel and wire sequence, independent of the
@@ -1398,47 +1363,93 @@ struct DecodeStream {
     reply_to: String,
     rx: mpsc::Receiver<GenerateEvent>,
     next_sequence: u64,
+    /// A token frame is in the outbox. Later tokens wait in `tokens` and share
+    /// the next frame, so a slow router gets fewer and larger frames.
+    sending: bool,
+    tokens: Vec<String>,
+    token_ids: Vec<i32>,
+    /// The memory of `tokens` and `token_ids`.
+    unsent: usize,
 }
 
+/// The unsent tokens one stream may hold, in bytes. That is about 30,000 tokens,
+/// far more than a row decodes before a send fails.
+const MAX_UNSENT: usize = 1 << 20;
+
 impl DecodeStream {
-    /// Drain this tick's events and report whether this stream is finished.
-    async fn flush(&mut self, transport: &dyn Transport) -> Result<bool> {
+    fn new(
+        request_id: u64,
+        reply_to: String,
+        rx: mpsc::Receiver<GenerateEvent>,
+        grant: Option<(String, Ticket)>,
+    ) -> Self {
+        Self {
+            grant,
+            request_id,
+            reply_to,
+            rx,
+            next_sequence: 1, // prefill owns sequence zero
+            sending: false,
+            tokens: Vec::new(),
+            token_ids: Vec::new(),
+            unsent: 0,
+        }
+    }
+
+    /// Queue this tick's events, as the row `id`. Returns `false` once the last
+    /// frame of the stream is queued.
+    fn flush(&mut self, id: SequenceId, outbox: &mut Outbox<'_>) -> bool {
         let drained = drain_generation_events(&self.rx);
-        if !drained.tokens.is_empty() {
-            let count = drained.tokens.len() as u64;
+        let text: usize = drained.tokens.iter().map(String::len).sum();
+        self.unsent += text + drained.tokens.len() * size_of::<(String, i32)>();
+        self.tokens.extend(drained.tokens);
+        self.token_ids.extend(drained.token_ids);
+        let mut error = drained.error;
+        let mut ended = drained.done || error.is_some();
+        if !ended && self.sending {
+            if self.unsent <= MAX_UNSENT {
+                return true;
+            }
+            tracing::warn!(
+                request_id = self.request_id,
+                "decode role: stream cancelled, its router reads too slowly"
+            );
+            error = Some("the router reads the tokens too slowly".to_owned());
+            ended = true;
+        }
+        if !self.tokens.is_empty() {
+            let count = self.tokens.len() as u64;
             let frame = ResultFrame {
                 request_id: self.request_id,
                 phase: ResultPhase::Continuation,
-                tokens: drained.tokens,
-                token_ids: drained.token_ids,
+                tokens: std::mem::take(&mut self.tokens),
+                token_ids: std::mem::take(&mut self.token_ids),
                 start_sequence: self.next_sequence,
                 done: false,
                 error: None,
                 generated_tokens: None,
                 prompt_cache_enabled: None,
             };
-            send_reply(transport, &self.reply_to, frame.encode()?)
-                .await
-                .context("decode role: stream a continuation frame to reply_to")?;
+            outbox.push(&self.reply_to, After::Stream(id), frame.encode());
             self.next_sequence += count;
+            self.unsent = 0;
+            self.sending = true;
         }
-        if !drained.done && drained.error.is_none() {
-            return Ok(false);
+        if ended {
+            let terminal = self.terminal(error, drained.completion_tokens);
+            outbox.push(&self.reply_to, After::Stream(id), terminal);
         }
-        self.finish(transport, drained.error, drained.completion_tokens)
-            .await?;
-        Ok(true)
+        !ended
     }
 
-    // Only the terminal frame carries this request's decode count; the
-    // router adds the prefill node's first token (#387).
-    async fn finish(
+    /// The last frame. Only this one carries the request's decode count; the
+    /// router adds the prefill node's first token (#387).
+    fn terminal(
         &self,
-        transport: &dyn Transport,
         error: Option<String>,
         generated_tokens: Option<u64>,
-    ) -> Result<()> {
-        let terminal = ResultFrame {
+    ) -> Result<TransportMessage> {
+        ResultFrame {
             request_id: self.request_id,
             phase: ResultPhase::Continuation,
             tokens: Vec::new(),
@@ -1448,10 +1459,16 @@ impl DecodeStream {
             error,
             generated_tokens,
             prompt_cache_enabled: None,
-        };
-        send_reply(transport, &self.reply_to, terminal.encode()?)
-            .await
-            .context("decode role: return the terminal continuation frame to reply_to")
+        }
+        .encode()
+    }
+
+    /// End the grant of a stream that is over.
+    fn release(&self, leases: Option<&mut Reservations>) {
+        if let (Some(leases), Some((peer, ticket))) = (leases, &self.grant) {
+            let now = std::time::Instant::now();
+            let _ = leases.transition(peer, *ticket, Phase::Released, now);
+        }
     }
 }
 
@@ -1803,3 +1820,7 @@ mod role_parts_tests;
 #[cfg(test)]
 #[path = "role_import_tests.rs"]
 mod role_import_tests;
+
+#[cfg(test)]
+#[path = "role_sends_tests.rs"]
+mod role_sends_tests;

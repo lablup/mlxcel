@@ -25,7 +25,7 @@ use mlxcel_core::sampling_row_step::AcceptedFeedback;
 use tokio_util::sync::CancellationToken;
 
 use super::role_shutdown::RoleShutdown;
-use super::{Control, Phase, ResultFrame, ServingCoordinator, native_handoff};
+use super::{Control, Outbox, Phase, ResultFrame, ServingCoordinator, native_handoff};
 use crate::distributed::disaggregated::handoff_impl::{handoff_payload, send_handoff_payload};
 use crate::distributed::disaggregated::nixl::Policy;
 use crate::distributed::disaggregated::serving::ServingMode;
@@ -471,14 +471,14 @@ fn a_stopping_prefill_node_bounds_the_prompt_it_is_computing() {
     }
 }
 
-/// Every reader of four active streams stalls. The stop takes effect at the
-/// next stream, not after each of them has used up its reply deadline.
+/// Every reader of four active streams stalls. The stop does not wait until each
+/// of them has used up its reply deadline.
 #[test]
 fn a_stop_between_stalled_streams_does_not_wait_for_each_of_them() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut scheduler = cycle_llama_scheduler_for_tests();
     let (kv, _) = prefilled(&mut scheduler);
-    // A paused clock moves only while the loop waits on a stalled reader.
+    // The peers move the clock: the loop never waits while a stream is active.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .start_paused(true)
@@ -511,15 +511,16 @@ fn a_stop_between_stalled_streams_does_not_wait_for_each_of_them() {
         let (status, ()) = tokio::join!(
             decode.run_decode_role_networked(&mut scheduler, &shutdown),
             async {
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                for _ in 0..100 {
+                    tokio::time::advance(Duration::from_millis(10)).await;
+                }
                 shutdown.stop.cancel();
             }
         );
         status.expect("a requested stop is not an error");
-        // One reply deadline for the stream being sent, one for the error
-        // results, which go out together. Four in a row would take 12 s.
+        // One reply deadline for all four. In a row they would take 12 s.
         let elapsed = started.elapsed();
-        assert!(elapsed < Duration::from_secs(8), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
     });
     assert!(!scheduler.decode_handoff_step(), "a row was left active");
 }
@@ -693,8 +694,9 @@ fn refusing_a_full_queue_is_bounded_in_time() {
             (0..200).map(|_| ("peer".to_owned(), probe())).collect();
         for queued in [queued, native_handoff::Inbox::new()] {
             let started = Instant::now();
+            let mut outbox = Outbox::new(decode.transport());
             decode
-                .refuse_received(Vec::new(), queued, |_, _| {
+                .refuse_received(&mut outbox, queued, |_, _| {
                     std::thread::sleep(Duration::from_millis(20));
                     None
                 })
