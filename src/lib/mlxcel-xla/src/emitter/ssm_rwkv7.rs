@@ -473,6 +473,14 @@ fn project_time_mix(
     let key = project(b, &shifted[2], &w.k_proj);
     let value = project(b, &shifted[3], &w.v_proj);
     let receptance = project(b, &shifted[0], &w.r_proj);
+    // The key has three element-wise consumers and the receptance one. Both
+    // need detaching: with only the key detached, IREE fuses their product into
+    // the receptance projection instead.
+    let (key, receptance) = if b.detaches_shared_projections() {
+        b.detach_pair(&key, &receptance)
+    } else {
+        (key, receptance)
+    };
     let raw = lora(b, &w.a_lora, &shifted[4], LoraAct::None);
     let iclr = sigmoid(b, &raw);
     let iclr = b.reshape(&iclr, vec![rows, heads, dim]);
