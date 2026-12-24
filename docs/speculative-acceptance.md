@@ -66,6 +66,15 @@ acceptance probability is `q(argmax p)`.
 A path on this rule also ignores penalties and DRY after the first token, at any
 temperature.
 
+On the MTP paths a `seed` with a truncation filter (`top_k`, `top_p`, `min_p`; the
+server's defaults count) fixes the first token, the only one such a request
+samples, so its text repeats, on the server and in `mlxcel generate --draft-model`
+(#4377). Given the same prefill logits the first token is classic decode's (the
+exactness gate can move a server with a drafter to another quantized kernel, see
+`MLXCEL_QMV_WIDE`); the rest are the target's argmax. A
+request with a seed and no filter is keyed and samples every token
+([Seeded sampling](CONTINUOUS_BATCHING.md#seeded-sampling-does-not-depend-on-the-batch)).
+
 The LFM2 DSpark drafter runs on the DFlash round loop and therefore this rule,
 with one difference in dispatch: it is greedy-only. The drafter's Markov head
 proposes a chain trained against greedy targets, and the server declines any

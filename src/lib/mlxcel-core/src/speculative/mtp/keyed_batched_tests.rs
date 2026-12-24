@@ -19,6 +19,8 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use super::keyed_tests::{
     PROMPT, Proposals, TOKENS, ToyDrafter, argmax_chain, argmax_rows, classic_keyed, dummy,
@@ -27,12 +29,12 @@ use super::keyed_tests::{
 use super::round_loop_batched::MtpBatchedGenerator;
 use super::target::{
     MtpBatchedVerifyForwardOutput, MtpBatchedVerifyOutput, MtpTarget, MtpVerifyOutput,
-    VerifyCaptured, VerifyForwardOutput,
+    VerifyCaptured, VerifyForwardOutput, every_row_cancelled,
 };
 use crate::drafter::DrafterError;
 use crate::ffi::MlxArray;
 use crate::generate::SamplingConfig;
-use crate::sampling::{LogprobsConfig, TokenLogprobData, sample_seed_rows_keyed};
+use crate::sampling::{LogprobsConfig, TokenLogprobData, sample_seed_rows_alone};
 use crate::sampling_keyed::keyed_block_tokens;
 use cxx::UniquePtr;
 
@@ -63,7 +65,8 @@ impl MtpTarget for ToyBatchedTarget {
         _sampler: &SamplingConfig,
         _token_history: &[i32],
         _logprobs_config: &LogprobsConfig,
-    ) -> (i32, MtpVerifyOutput, Option<TokenLogprobData>) {
+        _cancel: &AtomicBool,
+    ) -> Option<(i32, MtpVerifyOutput, Option<TokenLogprobData>)> {
         panic!("the batched toy target is driven through the batched surface");
     }
 
@@ -102,7 +105,11 @@ impl MtpTarget for ToyBatchedTarget {
         &self,
         prompt_tokens_per_row: &[Vec<i32>],
         sampler: &SamplingConfig,
-    ) -> Result<(Vec<i32>, MtpBatchedVerifyOutput), DrafterError> {
+        row_cancel: &[Arc<AtomicBool>],
+    ) -> Result<Option<(Vec<i32>, MtpBatchedVerifyOutput)>, DrafterError> {
+        if every_row_cancelled(row_cancel) {
+            return Ok(None);
+        }
         *self.caches.borrow_mut() = prompt_tokens_per_row.to_vec();
         let lasts: Vec<[i32; 1]> = prompt_tokens_per_row
             .iter()
@@ -110,8 +117,8 @@ impl MtpTarget for ToyBatchedTarget {
             .collect();
         let rows: Vec<&[i32]> = lasts.iter().map(|l| &l[..]).collect();
         let logits = toy_logits(&rows);
-        let bonuses = sample_seed_rows_keyed(&logits, sampler, prompt_tokens_per_row);
-        Ok((bonuses, self.output()))
+        let bonuses = sample_seed_rows_alone(&logits, sampler, prompt_tokens_per_row);
+        Ok(Some((bonuses, self.output())))
     }
 
     fn verify_forward_batched(
@@ -170,6 +177,7 @@ fn run_batched(prompts: &[Vec<i32>], sampler: &SamplingConfig, block: usize) -> 
     generator
         .run_batched(prompts, sampler, TOKENS)
         .expect("the toy batched window runs")
+        .expect("no row is cancelled")
         .tokens
 }
 

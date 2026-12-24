@@ -2662,14 +2662,16 @@ where
     let logprobs = LogprobsConfig::default();
     let cancel = AtomicBool::new(false);
     let mut generator = MtpGenerator::new(adapter, drafter, block_size);
-    let (tokens, _logprobs, stats) = generator.generate(
-        prompt_tokens,
-        max_tokens,
-        sampling,
-        token_history,
-        &cancel,
-        &logprobs,
-    );
+    let (tokens, _logprobs, stats) = generator
+        .generate(
+            prompt_tokens,
+            max_tokens,
+            sampling,
+            token_history,
+            &cancel,
+            &logprobs,
+        )
+        .expect("the offline flag is never set");
     // The CLI installs no tracing subscriber, so the acceptance facts an A/B
     // needs (rounds, proposed and accepted draft tokens, the realized tokens
     // per round including the bonus) are printed here.

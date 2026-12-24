@@ -3677,6 +3677,18 @@ impl Qwen35Model {
         input_ids: &MlxArray,
         caches: &mut [C],
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        let h = self.prefill_last_hidden(input_ids, caches);
+        let normed = self.norm.forward(&h);
+        (self.project(&normed), h)
+    }
+
+    /// The layers of [`Self::forward_prefill_with_last_hidden`], without the
+    /// final norm and the head.
+    fn prefill_last_hidden<C: HybridLayerCache>(
+        &self,
+        input_ids: &MlxArray,
+        caches: &mut [C],
+    ) -> UniquePtr<MlxArray> {
         self.refuse_looped_execution("forward_prefill_with_last_hidden");
         let h = self.embed_tokens.forward(input_ids);
 
@@ -3694,7 +3706,7 @@ impl Qwen35Model {
         };
 
         let start = self.fa_offset(caches, HybridLayerCache::layer_offset);
-        let h = self.run_visits(
+        self.run_visits(
             h,
             caches.len(),
             || vec![start],
@@ -3706,15 +3718,7 @@ impl Qwen35Model {
                 };
                 layer.forward(h, mask, &mut caches[visit], None)
             },
-        );
-
-        let normed = self.norm.forward(&h);
-        let logits = if let Some(ref lm_head) = self.lm_head {
-            lm_head.forward(&normed)
-        } else {
-            self.embed_tokens.as_linear(&normed)
-        };
-        (logits, h)
+        )
     }
 
     /// Apply the final RMSNorm to a captured pre-norm hidden block.
@@ -3732,7 +3736,11 @@ impl Qwen35Model {
         self.norm.forward(hidden)
     }
 
-    /// Sequence-routed [`Self::forward_prefill_with_last_hidden`].
+    /// Sequence-routed [`Self::forward_prefill_with_last_hidden`] that
+    /// projects the last position alone, as classic prefill does
+    /// ([`Self::forward_internal_at`]): `[batch, 1, vocab]` logits. The width
+    /// of the head's product moves their last bits, so projecting every row
+    /// and slicing would not give classic's first-token logits (issue #4377).
     ///
     /// Used by: `Qwen35MtpTargetAdapter::prefill_and_seed`.
     pub(crate) fn forward_prefill_with_last_hidden_for_sequence(
@@ -3741,7 +3749,10 @@ impl Qwen35Model {
         state: Option<&mut [LayerState]>,
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         self.with_sequence_caches(state, |caches| {
-            self.forward_prefill_with_last_hidden(input_ids, caches)
+            let h = self.prefill_last_hidden(input_ids, caches);
+            let last = mlxcel_core::array_shape(&h)[1] as usize - 1;
+            let row = mlxcel_core::generate::logits_at_position(&h, last);
+            (self.project(&self.norm.forward(&row)), h)
         })
     }
 
