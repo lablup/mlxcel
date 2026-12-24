@@ -153,792 +153,812 @@ module @prefill {
     %150 = stablehlo.broadcast_in_dim %149, dims = [] : (tensor<i32>) -> tensor<256xi32>
     %151 = stablehlo.iota dim = 0 : tensor<256xi32>
     %152 = stablehlo.broadcast_in_dim %arg72, dims = [] : (tensor<i32>) -> tensor<256xi32>
-    %153 = stablehlo.compare GE, %151, %152, SIGNED : (tensor<256xi32>, tensor<256xi32>) -> tensor<256xi1>
-    %154 = stablehlo.broadcast_in_dim %153, dims = [0] : (tensor<256xi1>) -> tensor<256x16xi1>
-    %155 = stablehlo.constant dense<0x00000000> : tensor<f32>
-    %156 = stablehlo.broadcast_in_dim %155, dims = [] : (tensor<f32>) -> tensor<256x16xf32>
-    %157 = stablehlo.select %154, %156, %148 : tensor<256x16xi1>, tensor<256x16xf32>
-    %158 = stablehlo.compare EQ, %151, %150, SIGNED : (tensor<256xi32>, tensor<256xi32>) -> tensor<256xi1>
-    %159 = stablehlo.broadcast_in_dim %158, dims = [0] : (tensor<256xi1>) -> tensor<256x16xi1>
-    %160 = stablehlo.constant dense<0xC61C4000> : tensor<f32>
-    %161 = stablehlo.broadcast_in_dim %160, dims = [] : (tensor<f32>) -> tensor<256x16xf32>
-    %162 = stablehlo.select %159, %161, %157 : tensor<256x16xi1>, tensor<256x16xf32>
-    %163 = stablehlo.reshape %162 : (tensor<256x16xf32>) -> tensor<256x16x1xf32>
-    %164 = stablehlo.constant dense<0x40000000> : tensor<f32>
-    %165 = stablehlo.broadcast_in_dim %164, dims = [] : (tensor<f32>) -> tensor<256x16x1xf32>
-    %166 = stablehlo.multiply %163, %165 : tensor<256x16x1xf32>
-    %167 = stablehlo.exponential %166 : tensor<256x16x1xf32>
-    %168 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %169 = stablehlo.broadcast_in_dim %168, dims = [] : (tensor<f32>) -> tensor<256x16x1xf32>
-    %170 = stablehlo.subtract %169, %167 : tensor<256x16x1xf32>
-    %171 = stablehlo.sqrt %170 : tensor<256x16x1xf32>
-    %172 = stablehlo.multiply %107, %122 : tensor<256x16xf32>
+    %153 = stablehlo.compare LT, %151, %152, SIGNED : (tensor<256xi32>, tensor<256xi32>) -> tensor<256xi1>
+    %154 = stablehlo.convert %153 : (tensor<256xi1>) -> tensor<256xi32>
+    %155 = stablehlo.negate %154 : tensor<256xi32>
+    %156 = stablehlo.broadcast_in_dim %155, dims = [0] : (tensor<256xi32>) -> tensor<256x16xi32>
+    %157 = stablehlo.bitcast_convert %148 : (tensor<256x16xf32>) -> tensor<256x16xi32>
+    %158 = stablehlo.and %157, %156 : tensor<256x16xi32>
+    %159 = stablehlo.bitcast_convert %158 : (tensor<256x16xi32>) -> tensor<256x16xf32>
+    %160 = stablehlo.compare EQ, %151, %150, SIGNED : (tensor<256xi32>, tensor<256xi32>) -> tensor<256xi1>
+    %161 = stablehlo.convert %160 : (tensor<256xi1>) -> tensor<256xi32>
+    %162 = stablehlo.negate %161 : tensor<256xi32>
+    %163 = stablehlo.broadcast_in_dim %162, dims = [0] : (tensor<256xi32>) -> tensor<256x16xi32>
+    %164 = stablehlo.constant dense<0xC61C4000> : tensor<f32>
+    %165 = stablehlo.broadcast_in_dim %164, dims = [] : (tensor<f32>) -> tensor<256x16xf32>
+    %166 = stablehlo.bitcast_convert %165 : (tensor<256x16xf32>) -> tensor<256x16xi32>
+    %167 = stablehlo.and %166, %163 : tensor<256x16xi32>
+    %168 = stablehlo.not %163 : tensor<256x16xi32>
+    %169 = stablehlo.bitcast_convert %159 : (tensor<256x16xf32>) -> tensor<256x16xi32>
+    %170 = stablehlo.and %169, %168 : tensor<256x16xi32>
+    %171 = stablehlo.or %167, %170 : tensor<256x16xi32>
+    %172 = stablehlo.bitcast_convert %171 : (tensor<256x16xi32>) -> tensor<256x16xf32>
     %173 = stablehlo.reshape %172 : (tensor<256x16xf32>) -> tensor<256x16x1xf32>
-    %174 = stablehlo.multiply %173, %171 : tensor<256x16x1xf32>
-    %175 = stablehlo.slice %163 [0:128, 0:16, 0:1] : (tensor<256x16x1xf32>) -> tensor<128x16x1xf32>
-    %176 = stablehlo.slice %174 [0:128, 0:16, 0:1] : (tensor<256x16x1xf32>) -> tensor<128x16x1xf32>
-    %177 = stablehlo.exponential %175 : tensor<128x16x1xf32>
-    %178 = stablehlo.slice %177 [0:127, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<127x16x1xf32>
-    %179 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %180 = "stablehlo.pad"(%178, %179) {edge_padding_low = array<i64: 1, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<127x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %181 = stablehlo.slice %176 [0:127, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<127x16x1xf32>
-    %182 = stablehlo.constant dense<0x00000000> : tensor<f32>
-    %183 = "stablehlo.pad"(%181, %182) {edge_padding_low = array<i64: 1, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<127x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %184 = stablehlo.multiply %177, %183 : tensor<128x16x1xf32>
-    %185 = stablehlo.add %176, %184 : tensor<128x16x1xf32>
-    %186 = stablehlo.multiply %177, %180 : tensor<128x16x1xf32>
-    %187 = stablehlo.slice %186 [0:126, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<126x16x1xf32>
-    %188 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %189 = "stablehlo.pad"(%187, %188) {edge_padding_low = array<i64: 2, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<126x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %190 = stablehlo.slice %185 [0:126, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<126x16x1xf32>
-    %191 = stablehlo.constant dense<0x00000000> : tensor<f32>
-    %192 = "stablehlo.pad"(%190, %191) {edge_padding_low = array<i64: 2, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<126x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %193 = stablehlo.multiply %186, %192 : tensor<128x16x1xf32>
-    %194 = stablehlo.add %185, %193 : tensor<128x16x1xf32>
-    %195 = stablehlo.multiply %186, %189 : tensor<128x16x1xf32>
-    %196 = stablehlo.slice %195 [0:124, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<124x16x1xf32>
-    %197 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %198 = "stablehlo.pad"(%196, %197) {edge_padding_low = array<i64: 4, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<124x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %199 = stablehlo.slice %194 [0:124, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<124x16x1xf32>
-    %200 = stablehlo.constant dense<0x00000000> : tensor<f32>
-    %201 = "stablehlo.pad"(%199, %200) {edge_padding_low = array<i64: 4, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<124x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %202 = stablehlo.multiply %195, %201 : tensor<128x16x1xf32>
-    %203 = stablehlo.add %194, %202 : tensor<128x16x1xf32>
-    %204 = stablehlo.multiply %195, %198 : tensor<128x16x1xf32>
-    %205 = stablehlo.slice %204 [0:120, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<120x16x1xf32>
-    %206 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %207 = "stablehlo.pad"(%205, %206) {edge_padding_low = array<i64: 8, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<120x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %208 = stablehlo.slice %203 [0:120, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<120x16x1xf32>
-    %209 = stablehlo.constant dense<0x00000000> : tensor<f32>
-    %210 = "stablehlo.pad"(%208, %209) {edge_padding_low = array<i64: 8, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<120x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %211 = stablehlo.multiply %204, %210 : tensor<128x16x1xf32>
-    %212 = stablehlo.add %203, %211 : tensor<128x16x1xf32>
-    %213 = stablehlo.multiply %204, %207 : tensor<128x16x1xf32>
-    %214 = stablehlo.slice %213 [0:112, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<112x16x1xf32>
-    %215 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %216 = "stablehlo.pad"(%214, %215) {edge_padding_low = array<i64: 16, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<112x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %217 = stablehlo.slice %212 [0:112, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<112x16x1xf32>
-    %218 = stablehlo.constant dense<0x00000000> : tensor<f32>
-    %219 = "stablehlo.pad"(%217, %218) {edge_padding_low = array<i64: 16, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<112x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %220 = stablehlo.multiply %213, %219 : tensor<128x16x1xf32>
-    %221 = stablehlo.add %212, %220 : tensor<128x16x1xf32>
-    %222 = stablehlo.multiply %213, %216 : tensor<128x16x1xf32>
-    %223 = stablehlo.slice %222 [0:96, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<96x16x1xf32>
-    %224 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %225 = "stablehlo.pad"(%223, %224) {edge_padding_low = array<i64: 32, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<96x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %226 = stablehlo.slice %221 [0:96, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<96x16x1xf32>
-    %227 = stablehlo.constant dense<0x00000000> : tensor<f32>
-    %228 = "stablehlo.pad"(%226, %227) {edge_padding_low = array<i64: 32, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<96x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %229 = stablehlo.multiply %222, %228 : tensor<128x16x1xf32>
-    %230 = stablehlo.add %221, %229 : tensor<128x16x1xf32>
-    %231 = stablehlo.multiply %222, %225 : tensor<128x16x1xf32>
-    %232 = stablehlo.slice %231 [0:64, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<64x16x1xf32>
-    %233 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %234 = "stablehlo.pad"(%232, %233) {edge_padding_low = array<i64: 64, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<64x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %235 = stablehlo.slice %230 [0:64, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<64x16x1xf32>
-    %236 = stablehlo.constant dense<0x00000000> : tensor<f32>
-    %237 = "stablehlo.pad"(%235, %236) {edge_padding_low = array<i64: 64, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<64x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %238 = stablehlo.multiply %231, %237 : tensor<128x16x1xf32>
-    %239 = stablehlo.add %230, %238 : tensor<128x16x1xf32>
-    %240 = stablehlo.multiply %231, %234 : tensor<128x16x1xf32>
-    %241 = stablehlo.broadcast_in_dim %39, dims = [1, 2] : (tensor<16x1xf32>) -> tensor<128x16x1xf32>
-    %242 = stablehlo.multiply %240, %241 : tensor<128x16x1xf32>
-    %243 = stablehlo.add %242, %239 : tensor<128x16x1xf32>
-    %244 = stablehlo.reshape %243 : (tensor<128x16x1xf32>) -> tensor<128x16xf32>
-    %245 = stablehlo.slice %243 [127:128, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<1x16x1xf32>
-    %246 = stablehlo.reshape %245 : (tensor<1x16x1xf32>) -> tensor<16x1xf32>
-    %247 = stablehlo.slice %163 [128:256, 0:16, 0:1] : (tensor<256x16x1xf32>) -> tensor<128x16x1xf32>
-    %248 = stablehlo.slice %174 [128:256, 0:16, 0:1] : (tensor<256x16x1xf32>) -> tensor<128x16x1xf32>
-    %249 = stablehlo.exponential %247 : tensor<128x16x1xf32>
-    %250 = stablehlo.slice %249 [0:127, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<127x16x1xf32>
-    %251 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %252 = "stablehlo.pad"(%250, %251) {edge_padding_low = array<i64: 1, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<127x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %253 = stablehlo.slice %248 [0:127, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<127x16x1xf32>
-    %254 = stablehlo.constant dense<0x00000000> : tensor<f32>
-    %255 = "stablehlo.pad"(%253, %254) {edge_padding_low = array<i64: 1, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<127x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %256 = stablehlo.multiply %249, %255 : tensor<128x16x1xf32>
-    %257 = stablehlo.add %248, %256 : tensor<128x16x1xf32>
-    %258 = stablehlo.multiply %249, %252 : tensor<128x16x1xf32>
-    %259 = stablehlo.slice %258 [0:126, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<126x16x1xf32>
-    %260 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %261 = "stablehlo.pad"(%259, %260) {edge_padding_low = array<i64: 2, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<126x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %262 = stablehlo.slice %257 [0:126, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<126x16x1xf32>
-    %263 = stablehlo.constant dense<0x00000000> : tensor<f32>
-    %264 = "stablehlo.pad"(%262, %263) {edge_padding_low = array<i64: 2, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<126x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %265 = stablehlo.multiply %258, %264 : tensor<128x16x1xf32>
-    %266 = stablehlo.add %257, %265 : tensor<128x16x1xf32>
-    %267 = stablehlo.multiply %258, %261 : tensor<128x16x1xf32>
-    %268 = stablehlo.slice %267 [0:124, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<124x16x1xf32>
-    %269 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %270 = "stablehlo.pad"(%268, %269) {edge_padding_low = array<i64: 4, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<124x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %271 = stablehlo.slice %266 [0:124, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<124x16x1xf32>
-    %272 = stablehlo.constant dense<0x00000000> : tensor<f32>
-    %273 = "stablehlo.pad"(%271, %272) {edge_padding_low = array<i64: 4, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<124x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %274 = stablehlo.multiply %267, %273 : tensor<128x16x1xf32>
-    %275 = stablehlo.add %266, %274 : tensor<128x16x1xf32>
-    %276 = stablehlo.multiply %267, %270 : tensor<128x16x1xf32>
-    %277 = stablehlo.slice %276 [0:120, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<120x16x1xf32>
-    %278 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %279 = "stablehlo.pad"(%277, %278) {edge_padding_low = array<i64: 8, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<120x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %280 = stablehlo.slice %275 [0:120, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<120x16x1xf32>
-    %281 = stablehlo.constant dense<0x00000000> : tensor<f32>
-    %282 = "stablehlo.pad"(%280, %281) {edge_padding_low = array<i64: 8, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<120x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %283 = stablehlo.multiply %276, %282 : tensor<128x16x1xf32>
-    %284 = stablehlo.add %275, %283 : tensor<128x16x1xf32>
-    %285 = stablehlo.multiply %276, %279 : tensor<128x16x1xf32>
-    %286 = stablehlo.slice %285 [0:112, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<112x16x1xf32>
-    %287 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %288 = "stablehlo.pad"(%286, %287) {edge_padding_low = array<i64: 16, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<112x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %289 = stablehlo.slice %284 [0:112, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<112x16x1xf32>
-    %290 = stablehlo.constant dense<0x00000000> : tensor<f32>
-    %291 = "stablehlo.pad"(%289, %290) {edge_padding_low = array<i64: 16, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<112x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %292 = stablehlo.multiply %285, %291 : tensor<128x16x1xf32>
-    %293 = stablehlo.add %284, %292 : tensor<128x16x1xf32>
-    %294 = stablehlo.multiply %285, %288 : tensor<128x16x1xf32>
-    %295 = stablehlo.slice %294 [0:96, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<96x16x1xf32>
-    %296 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %297 = "stablehlo.pad"(%295, %296) {edge_padding_low = array<i64: 32, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<96x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %298 = stablehlo.slice %293 [0:96, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<96x16x1xf32>
-    %299 = stablehlo.constant dense<0x00000000> : tensor<f32>
-    %300 = "stablehlo.pad"(%298, %299) {edge_padding_low = array<i64: 32, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<96x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %301 = stablehlo.multiply %294, %300 : tensor<128x16x1xf32>
-    %302 = stablehlo.add %293, %301 : tensor<128x16x1xf32>
-    %303 = stablehlo.multiply %294, %297 : tensor<128x16x1xf32>
-    %304 = stablehlo.slice %303 [0:64, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<64x16x1xf32>
-    %305 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %306 = "stablehlo.pad"(%304, %305) {edge_padding_low = array<i64: 64, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<64x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %307 = stablehlo.slice %302 [0:64, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<64x16x1xf32>
-    %308 = stablehlo.constant dense<0x00000000> : tensor<f32>
-    %309 = "stablehlo.pad"(%307, %308) {edge_padding_low = array<i64: 64, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<64x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %310 = stablehlo.multiply %303, %309 : tensor<128x16x1xf32>
-    %311 = stablehlo.add %302, %310 : tensor<128x16x1xf32>
-    %312 = stablehlo.multiply %303, %306 : tensor<128x16x1xf32>
-    %313 = stablehlo.broadcast_in_dim %246, dims = [1, 2] : (tensor<16x1xf32>) -> tensor<128x16x1xf32>
-    %314 = stablehlo.multiply %312, %313 : tensor<128x16x1xf32>
-    %315 = stablehlo.add %314, %311 : tensor<128x16x1xf32>
-    %316 = stablehlo.reshape %315 : (tensor<128x16x1xf32>) -> tensor<128x16xf32>
-    %317 = stablehlo.slice %315 [127:128, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<1x16x1xf32>
-    %318 = stablehlo.reshape %317 : (tensor<1x16x1xf32>) -> tensor<16x1xf32>
-    %319 = stablehlo.concatenate %244, %316, dim = 0 : (tensor<128x16xf32>, tensor<128x16xf32>) -> tensor<256x16xf32>
-    %320 = stablehlo.reshape %319 : (tensor<256x16xf32>) -> tensor<256x16xf32>
-    %321 = stablehlo.multiply %320, %77 : tensor<256x16xf32>
-    %322 = stablehlo.dot_general %321, %arg16, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<16x16xf32>) -> tensor<256x16xf32>
-    %323 = stablehlo.broadcast_in_dim %arg17, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
-    %324 = stablehlo.add %322, %323 : tensor<256x16xf32>
-    %325 = stablehlo.add %18, %324 : tensor<256x16xf32>
-    %326 = stablehlo.broadcast_in_dim %3, dims = [] : (tensor<f32>) -> tensor<16xf32>
-    %327 = stablehlo.add %arg5, %326 : tensor<16xf32>
-    %328 = stablehlo.multiply %325, %325 : tensor<256x16xf32>
-    %329 = stablehlo.reduce(%328 init: %2) applies stablehlo.add across dimensions = [1] : (tensor<256x16xf32>, tensor<f32>) -> tensor<256xf32>
-    %330 = stablehlo.broadcast_in_dim %7, dims = [] : (tensor<f32>) -> tensor<256xf32>
-    %331 = stablehlo.divide %329, %330 : tensor<256xf32>
-    %332 = stablehlo.broadcast_in_dim %6, dims = [] : (tensor<f32>) -> tensor<256xf32>
-    %333 = stablehlo.add %331, %332 : tensor<256xf32>
-    %334 = stablehlo.rsqrt %333 : tensor<256xf32>
-    %335 = stablehlo.broadcast_in_dim %334, dims = [0] : (tensor<256xf32>) -> tensor<256x16xf32>
-    %336 = stablehlo.multiply %325, %335 : tensor<256x16xf32>
-    %337 = stablehlo.broadcast_in_dim %327, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
-    %338 = stablehlo.multiply %336, %337 : tensor<256x16xf32>
-    %339 = stablehlo.dot_general %338, %arg3, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<8x16xf32>) -> tensor<256x8xf32>
-    %340 = stablehlo.broadcast_in_dim %arg8, dims = [1] : (tensor<8xf32>) -> tensor<256x8xf32>
-    %341 = stablehlo.add %339, %340 : tensor<256x8xf32>
-    %342 = stablehlo.dot_general %338, %arg6, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<8x16xf32>) -> tensor<256x8xf32>
-    %343 = stablehlo.broadcast_in_dim %arg9, dims = [1] : (tensor<8xf32>) -> tensor<256x8xf32>
-    %344 = stablehlo.add %342, %343 : tensor<256x8xf32>
-    %345 = stablehlo.constant dense<0x3F4C422A> : tensor<f32>
-    %346 = stablehlo.broadcast_in_dim %345, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
-    %347 = stablehlo.constant dense<0x3D372713> : tensor<f32>
-    %348 = stablehlo.broadcast_in_dim %347, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
-    %349 = stablehlo.constant dense<0x3F000000> : tensor<f32>
-    %350 = stablehlo.broadcast_in_dim %349, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
-    %351 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %352 = stablehlo.broadcast_in_dim %351, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
-    %353 = stablehlo.multiply %341, %341 : tensor<256x8xf32>
-    %354 = stablehlo.multiply %353, %341 : tensor<256x8xf32>
-    %355 = stablehlo.multiply %348, %354 : tensor<256x8xf32>
-    %356 = stablehlo.add %341, %355 : tensor<256x8xf32>
-    %357 = stablehlo.multiply %346, %356 : tensor<256x8xf32>
-    %358 = stablehlo.tanh %357 : tensor<256x8xf32>
-    %359 = stablehlo.add %352, %358 : tensor<256x8xf32>
-    %360 = stablehlo.multiply %350, %341 : tensor<256x8xf32>
-    %361 = stablehlo.multiply %360, %359 : tensor<256x8xf32>
-    %362 = stablehlo.multiply %361, %344 : tensor<256x8xf32>
-    %363 = stablehlo.dot_general %362, %arg2, contracting_dims = [1] x [1] : (tensor<256x8xf32>, tensor<16x8xf32>) -> tensor<256x16xf32>
-    %364 = stablehlo.broadcast_in_dim %arg7, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
-    %365 = stablehlo.add %363, %364 : tensor<256x16xf32>
-    %366 = stablehlo.add %325, %365 : tensor<256x16xf32>
-    %367 = stablehlo.broadcast_in_dim %3, dims = [] : (tensor<f32>) -> tensor<16xf32>
-    %368 = stablehlo.add %arg25, %367 : tensor<16xf32>
-    %369 = stablehlo.multiply %366, %366 : tensor<256x16xf32>
-    %370 = stablehlo.reduce(%369 init: %2) applies stablehlo.add across dimensions = [1] : (tensor<256x16xf32>, tensor<f32>) -> tensor<256xf32>
-    %371 = stablehlo.broadcast_in_dim %7, dims = [] : (tensor<f32>) -> tensor<256xf32>
-    %372 = stablehlo.divide %370, %371 : tensor<256xf32>
-    %373 = stablehlo.broadcast_in_dim %6, dims = [] : (tensor<f32>) -> tensor<256xf32>
-    %374 = stablehlo.add %372, %373 : tensor<256xf32>
-    %375 = stablehlo.rsqrt %374 : tensor<256xf32>
-    %376 = stablehlo.broadcast_in_dim %375, dims = [0] : (tensor<256xf32>) -> tensor<256x16xf32>
-    %377 = stablehlo.multiply %366, %376 : tensor<256x16xf32>
-    %378 = stablehlo.broadcast_in_dim %368, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
-    %379 = stablehlo.multiply %377, %378 : tensor<256x16xf32>
-    %380 = stablehlo.dot_general %379, %arg30, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<16x16xf32>) -> tensor<256x16xf32>
-    %381 = stablehlo.reshape %380 : (tensor<256x16xf32>) -> tensor<256x2x8xf32>
-    %382 = stablehlo.dot_general %379, %arg28, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<8x16xf32>) -> tensor<256x8xf32>
-    %383 = stablehlo.reshape %382 : (tensor<256x8xf32>) -> tensor<256x1x8xf32>
-    %384 = stablehlo.dot_general %379, %arg31, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<8x16xf32>) -> tensor<256x8xf32>
-    %385 = stablehlo.reshape %384 : (tensor<256x8xf32>) -> tensor<256x1x8xf32>
-    %386 = stablehlo.slice %381 [0:256, 0:2, 0:4] : (tensor<256x2x8xf32>) -> tensor<256x2x4xf32>
-    %387 = stablehlo.slice %381 [0:256, 0:2, 4:8] : (tensor<256x2x8xf32>) -> tensor<256x2x4xf32>
-    %388 = stablehlo.broadcast_in_dim %20, dims = [0, 2] : (tensor<256x4xf32>) -> tensor<256x2x4xf32>
-    %389 = stablehlo.broadcast_in_dim %21, dims = [0, 2] : (tensor<256x4xf32>) -> tensor<256x2x4xf32>
-    %390 = stablehlo.multiply %386, %388 : tensor<256x2x4xf32>
-    %391 = stablehlo.slice %386 [0:256, 0:2, 0:2] : (tensor<256x2x4xf32>) -> tensor<256x2x2xf32>
-    %392 = stablehlo.slice %386 [0:256, 0:2, 2:4] : (tensor<256x2x4xf32>) -> tensor<256x2x2xf32>
-    %393 = stablehlo.negate %392 : tensor<256x2x2xf32>
-    %394 = stablehlo.concatenate %393, %391, dim = 2 : (tensor<256x2x2xf32>, tensor<256x2x2xf32>) -> tensor<256x2x4xf32>
-    %395 = stablehlo.multiply %394, %389 : tensor<256x2x4xf32>
-    %396 = stablehlo.add %390, %395 : tensor<256x2x4xf32>
-    %397 = stablehlo.concatenate %396, %387, dim = 2 : (tensor<256x2x4xf32>, tensor<256x2x4xf32>) -> tensor<256x2x8xf32>
-    %398 = stablehlo.slice %383 [0:256, 0:1, 0:4] : (tensor<256x1x8xf32>) -> tensor<256x1x4xf32>
-    %399 = stablehlo.slice %383 [0:256, 0:1, 4:8] : (tensor<256x1x8xf32>) -> tensor<256x1x4xf32>
-    %400 = stablehlo.broadcast_in_dim %20, dims = [0, 2] : (tensor<256x4xf32>) -> tensor<256x1x4xf32>
-    %401 = stablehlo.broadcast_in_dim %21, dims = [0, 2] : (tensor<256x4xf32>) -> tensor<256x1x4xf32>
-    %402 = stablehlo.multiply %398, %400 : tensor<256x1x4xf32>
-    %403 = stablehlo.slice %398 [0:256, 0:1, 0:2] : (tensor<256x1x4xf32>) -> tensor<256x1x2xf32>
-    %404 = stablehlo.slice %398 [0:256, 0:1, 2:4] : (tensor<256x1x4xf32>) -> tensor<256x1x2xf32>
-    %405 = stablehlo.negate %404 : tensor<256x1x2xf32>
-    %406 = stablehlo.concatenate %405, %403, dim = 2 : (tensor<256x1x2xf32>, tensor<256x1x2xf32>) -> tensor<256x1x4xf32>
-    %407 = stablehlo.multiply %406, %401 : tensor<256x1x4xf32>
-    %408 = stablehlo.add %402, %407 : tensor<256x1x4xf32>
-    %409 = stablehlo.concatenate %408, %399, dim = 2 : (tensor<256x1x4xf32>, tensor<256x1x4xf32>) -> tensor<256x1x8xf32>
-    %410 = stablehlo.reshape %409 : (tensor<256x1x8xf32>) -> tensor<1x256x1x8xf32>
-    %411 = stablehlo.dynamic_update_slice %35, %410, %10, %9, %9, %9 : (tensor<2x256x1x8xf32>, tensor<1x256x1x8xf32>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<2x256x1x8xf32>
-    %412 = stablehlo.reshape %385 : (tensor<256x1x8xf32>) -> tensor<1x256x1x8xf32>
-    %413 = stablehlo.dynamic_update_slice %36, %412, %10, %9, %9, %9 : (tensor<2x256x1x8xf32>, tensor<1x256x1x8xf32>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<2x256x1x8xf32>
-    %414 = stablehlo.reshape %397 : (tensor<256x2x8xf32>) -> tensor<256x1x2x8xf32>
-    %415 = stablehlo.dot_general %414, %409, batching_dims = [1] x [1], contracting_dims = [3] x [2] : (tensor<256x1x2x8xf32>, tensor<256x1x8xf32>) -> tensor<1x256x2x256xf32>
-    %416 = stablehlo.broadcast_in_dim %8, dims = [] : (tensor<f32>) -> tensor<1x256x2x256xf32>
-    %417 = stablehlo.multiply %415, %416 : tensor<1x256x2x256xf32>
-    %418 = stablehlo.broadcast_in_dim %34, dims = [1, 3] : (tensor<256x256xf32>) -> tensor<1x256x2x256xf32>
-    %419 = stablehlo.add %417, %418 : tensor<1x256x2x256xf32>
-    %420 = stablehlo.reduce(%419 init: %4) applies stablehlo.maximum across dimensions = [3] : (tensor<1x256x2x256xf32>, tensor<f32>) -> tensor<1x256x2xf32>
-    %421 = stablehlo.broadcast_in_dim %420, dims = [0, 1, 2] : (tensor<1x256x2xf32>) -> tensor<1x256x2x256xf32>
-    %422 = stablehlo.subtract %419, %421 : tensor<1x256x2x256xf32>
-    %423 = stablehlo.exponential %422 : tensor<1x256x2x256xf32>
-    %424 = stablehlo.reduce(%423 init: %2) applies stablehlo.add across dimensions = [3] : (tensor<1x256x2x256xf32>, tensor<f32>) -> tensor<1x256x2xf32>
-    %425 = stablehlo.broadcast_in_dim %424, dims = [0, 1, 2] : (tensor<1x256x2xf32>) -> tensor<1x256x2x256xf32>
-    %426 = stablehlo.divide %423, %425 : tensor<1x256x2x256xf32>
-    %427 = stablehlo.dot_general %426, %385, batching_dims = [0] x [1], contracting_dims = [3] x [0] : (tensor<1x256x2x256xf32>, tensor<256x1x8xf32>) -> tensor<1x256x2x8xf32>
-    %428 = stablehlo.transpose %427, dims = [1, 0, 2, 3] : (tensor<1x256x2x8xf32>) -> tensor<256x1x2x8xf32>
-    %429 = stablehlo.reshape %428 : (tensor<256x1x2x8xf32>) -> tensor<256x16xf32>
-    %430 = stablehlo.dot_general %429, %arg29, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<16x16xf32>) -> tensor<256x16xf32>
-    %431 = stablehlo.broadcast_in_dim %arg32, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
-    %432 = stablehlo.add %430, %431 : tensor<256x16xf32>
-    %433 = stablehlo.add %366, %432 : tensor<256x16xf32>
-    %434 = stablehlo.broadcast_in_dim %3, dims = [] : (tensor<f32>) -> tensor<16xf32>
-    %435 = stablehlo.add %arg26, %434 : tensor<16xf32>
-    %436 = stablehlo.multiply %433, %433 : tensor<256x16xf32>
-    %437 = stablehlo.reduce(%436 init: %2) applies stablehlo.add across dimensions = [1] : (tensor<256x16xf32>, tensor<f32>) -> tensor<256xf32>
-    %438 = stablehlo.broadcast_in_dim %7, dims = [] : (tensor<f32>) -> tensor<256xf32>
-    %439 = stablehlo.divide %437, %438 : tensor<256xf32>
-    %440 = stablehlo.broadcast_in_dim %6, dims = [] : (tensor<f32>) -> tensor<256xf32>
-    %441 = stablehlo.add %439, %440 : tensor<256xf32>
-    %442 = stablehlo.rsqrt %441 : tensor<256xf32>
-    %443 = stablehlo.broadcast_in_dim %442, dims = [0] : (tensor<256xf32>) -> tensor<256x16xf32>
-    %444 = stablehlo.multiply %433, %443 : tensor<256x16xf32>
-    %445 = stablehlo.broadcast_in_dim %435, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
-    %446 = stablehlo.multiply %444, %445 : tensor<256x16xf32>
-    %447 = stablehlo.dot_general %446, %arg24, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<8x16xf32>) -> tensor<256x8xf32>
-    %448 = stablehlo.broadcast_in_dim %arg34, dims = [1] : (tensor<8xf32>) -> tensor<256x8xf32>
-    %449 = stablehlo.add %447, %448 : tensor<256x8xf32>
-    %450 = stablehlo.dot_general %446, %arg27, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<8x16xf32>) -> tensor<256x8xf32>
-    %451 = stablehlo.broadcast_in_dim %arg35, dims = [1] : (tensor<8xf32>) -> tensor<256x8xf32>
-    %452 = stablehlo.add %450, %451 : tensor<256x8xf32>
-    %453 = stablehlo.constant dense<0x3F4C422A> : tensor<f32>
-    %454 = stablehlo.broadcast_in_dim %453, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
-    %455 = stablehlo.constant dense<0x3D372713> : tensor<f32>
-    %456 = stablehlo.broadcast_in_dim %455, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
-    %457 = stablehlo.constant dense<0x3F000000> : tensor<f32>
-    %458 = stablehlo.broadcast_in_dim %457, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
-    %459 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %460 = stablehlo.broadcast_in_dim %459, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
-    %461 = stablehlo.multiply %449, %449 : tensor<256x8xf32>
-    %462 = stablehlo.multiply %461, %449 : tensor<256x8xf32>
-    %463 = stablehlo.multiply %456, %462 : tensor<256x8xf32>
-    %464 = stablehlo.add %449, %463 : tensor<256x8xf32>
-    %465 = stablehlo.multiply %454, %464 : tensor<256x8xf32>
-    %466 = stablehlo.tanh %465 : tensor<256x8xf32>
-    %467 = stablehlo.add %460, %466 : tensor<256x8xf32>
-    %468 = stablehlo.multiply %458, %449 : tensor<256x8xf32>
-    %469 = stablehlo.multiply %468, %467 : tensor<256x8xf32>
-    %470 = stablehlo.multiply %469, %452 : tensor<256x8xf32>
-    %471 = stablehlo.dot_general %470, %arg23, contracting_dims = [1] x [1] : (tensor<256x8xf32>, tensor<16x8xf32>) -> tensor<256x16xf32>
-    %472 = stablehlo.broadcast_in_dim %arg33, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
-    %473 = stablehlo.add %471, %472 : tensor<256x16xf32>
-    %474 = stablehlo.add %433, %473 : tensor<256x16xf32>
-    %475 = stablehlo.broadcast_in_dim %3, dims = [] : (tensor<f32>) -> tensor<16xf32>
-    %476 = stablehlo.add %arg38, %475 : tensor<16xf32>
-    %477 = stablehlo.multiply %474, %474 : tensor<256x16xf32>
-    %478 = stablehlo.reduce(%477 init: %2) applies stablehlo.add across dimensions = [1] : (tensor<256x16xf32>, tensor<f32>) -> tensor<256xf32>
-    %479 = stablehlo.broadcast_in_dim %7, dims = [] : (tensor<f32>) -> tensor<256xf32>
-    %480 = stablehlo.divide %478, %479 : tensor<256xf32>
-    %481 = stablehlo.broadcast_in_dim %6, dims = [] : (tensor<f32>) -> tensor<256xf32>
-    %482 = stablehlo.add %480, %481 : tensor<256xf32>
-    %483 = stablehlo.rsqrt %482 : tensor<256xf32>
-    %484 = stablehlo.broadcast_in_dim %483, dims = [0] : (tensor<256xf32>) -> tensor<256x16xf32>
-    %485 = stablehlo.multiply %474, %484 : tensor<256x16xf32>
-    %486 = stablehlo.broadcast_in_dim %476, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
-    %487 = stablehlo.multiply %485, %486 : tensor<256x16xf32>
-    %488 = stablehlo.dot_general %487, %arg44, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<16x16xf32>) -> tensor<256x16xf32>
-    %489 = stablehlo.broadcast_in_dim %arg45, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
-    %490 = stablehlo.add %488, %489 : tensor<256x16xf32>
-    %491 = stablehlo.constant dense<0x3F4C422A> : tensor<f32>
-    %492 = stablehlo.broadcast_in_dim %491, dims = [] : (tensor<f32>) -> tensor<256x16xf32>
-    %493 = stablehlo.constant dense<0x3D372713> : tensor<f32>
-    %494 = stablehlo.broadcast_in_dim %493, dims = [] : (tensor<f32>) -> tensor<256x16xf32>
-    %495 = stablehlo.constant dense<0x3F000000> : tensor<f32>
-    %496 = stablehlo.broadcast_in_dim %495, dims = [] : (tensor<f32>) -> tensor<256x16xf32>
-    %497 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %498 = stablehlo.broadcast_in_dim %497, dims = [] : (tensor<f32>) -> tensor<256x16xf32>
-    %499 = stablehlo.multiply %490, %490 : tensor<256x16xf32>
-    %500 = stablehlo.multiply %499, %490 : tensor<256x16xf32>
-    %501 = stablehlo.multiply %494, %500 : tensor<256x16xf32>
-    %502 = stablehlo.add %490, %501 : tensor<256x16xf32>
-    %503 = stablehlo.multiply %492, %502 : tensor<256x16xf32>
-    %504 = stablehlo.tanh %503 : tensor<256x16xf32>
-    %505 = stablehlo.add %498, %504 : tensor<256x16xf32>
-    %506 = stablehlo.multiply %496, %490 : tensor<256x16xf32>
-    %507 = stablehlo.multiply %506, %505 : tensor<256x16xf32>
-    %508 = stablehlo.dot_general %487, %arg46, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<16x16xf32>) -> tensor<256x16xf32>
-    %509 = stablehlo.broadcast_in_dim %arg47, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
-    %510 = stablehlo.add %508, %509 : tensor<256x16xf32>
-    %511 = stablehlo.concatenate %44, %510, dim = 0 : (tensor<3x16xf32>, tensor<256x16xf32>) -> tensor<259x16xf32>
-    %512 = stablehlo.reshape %arg48 : (tensor<16x1x4xf32>) -> tensor<16x4xf32>
-    %513 = stablehlo.slice %511 [0:256, 0:16] : (tensor<259x16xf32>) -> tensor<256x16xf32>
-    %514 = stablehlo.slice %512 [0:16, 0:1] : (tensor<16x4xf32>) -> tensor<16x1xf32>
-    %515 = stablehlo.reshape %514 : (tensor<16x1xf32>) -> tensor<16xf32>
-    %516 = stablehlo.broadcast_in_dim %515, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
-    %517 = stablehlo.multiply %513, %516 : tensor<256x16xf32>
-    %518 = stablehlo.slice %511 [1:257, 0:16] : (tensor<259x16xf32>) -> tensor<256x16xf32>
-    %519 = stablehlo.slice %512 [0:16, 1:2] : (tensor<16x4xf32>) -> tensor<16x1xf32>
-    %520 = stablehlo.reshape %519 : (tensor<16x1xf32>) -> tensor<16xf32>
-    %521 = stablehlo.broadcast_in_dim %520, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
-    %522 = stablehlo.multiply %518, %521 : tensor<256x16xf32>
-    %523 = stablehlo.add %517, %522 : tensor<256x16xf32>
-    %524 = stablehlo.slice %511 [2:258, 0:16] : (tensor<259x16xf32>) -> tensor<256x16xf32>
-    %525 = stablehlo.slice %512 [0:16, 2:3] : (tensor<16x4xf32>) -> tensor<16x1xf32>
-    %526 = stablehlo.reshape %525 : (tensor<16x1xf32>) -> tensor<16xf32>
-    %527 = stablehlo.broadcast_in_dim %526, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
-    %528 = stablehlo.multiply %524, %527 : tensor<256x16xf32>
-    %529 = stablehlo.add %523, %528 : tensor<256x16xf32>
-    %530 = stablehlo.slice %511 [3:259, 0:16] : (tensor<259x16xf32>) -> tensor<256x16xf32>
-    %531 = stablehlo.slice %512 [0:16, 3:4] : (tensor<16x4xf32>) -> tensor<16x1xf32>
-    %532 = stablehlo.reshape %531 : (tensor<16x1xf32>) -> tensor<16xf32>
-    %533 = stablehlo.broadcast_in_dim %532, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
-    %534 = stablehlo.multiply %530, %533 : tensor<256x16xf32>
-    %535 = stablehlo.add %529, %534 : tensor<256x16xf32>
-    %536 = stablehlo.broadcast_in_dim %arg49, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
-    %537 = stablehlo.add %535, %536 : tensor<256x16xf32>
-    %538 = stablehlo.constant dense<0> : tensor<i32>
-    %539 = stablehlo.dynamic_slice %511, %arg72, %538, sizes = [3, 16] : (tensor<259x16xf32>, tensor<i32>, tensor<i32>) -> tensor<3x16xf32>
-    %540 = stablehlo.reshape %537 : (tensor<256x16xf32>) -> tensor<256x2x8xf32>
-    %541 = stablehlo.transpose %540, dims = [1, 0, 2] : (tensor<256x2x8xf32>) -> tensor<2x256x8xf32>
-    %542 = stablehlo.dot_general %541, %arg52, batching_dims = [0] x [0], contracting_dims = [2] x [1] : (tensor<2x256x8xf32>, tensor<2x8x8xf32>) -> tensor<2x256x8xf32>
-    %543 = stablehlo.transpose %542, dims = [1, 0, 2] : (tensor<2x256x8xf32>) -> tensor<256x2x8xf32>
-    %544 = stablehlo.broadcast_in_dim %arg53, dims = [1, 2] : (tensor<2x8xf32>) -> tensor<256x2x8xf32>
-    %545 = stablehlo.add %543, %544 : tensor<256x2x8xf32>
-    %546 = stablehlo.reshape %545 : (tensor<256x2x8xf32>) -> tensor<256x16xf32>
-    %547 = stablehlo.negate %546 : tensor<256x16xf32>
-    %548 = stablehlo.exponential %547 : tensor<256x16xf32>
-    %549 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %550 = stablehlo.broadcast_in_dim %549, dims = [] : (tensor<f32>) -> tensor<256x16xf32>
-    %551 = stablehlo.add %550, %548 : tensor<256x16xf32>
-    %552 = stablehlo.divide %550, %551 : tensor<256x16xf32>
-    %553 = stablehlo.reshape %537 : (tensor<256x16xf32>) -> tensor<256x2x8xf32>
-    %554 = stablehlo.transpose %553, dims = [1, 0, 2] : (tensor<256x2x8xf32>) -> tensor<2x256x8xf32>
-    %555 = stablehlo.dot_general %554, %arg54, batching_dims = [0] x [0], contracting_dims = [2] x [1] : (tensor<2x256x8xf32>, tensor<2x8x8xf32>) -> tensor<2x256x8xf32>
-    %556 = stablehlo.transpose %555, dims = [1, 0, 2] : (tensor<2x256x8xf32>) -> tensor<256x2x8xf32>
-    %557 = stablehlo.broadcast_in_dim %arg55, dims = [1, 2] : (tensor<2x8xf32>) -> tensor<256x2x8xf32>
-    %558 = stablehlo.add %556, %557 : tensor<256x2x8xf32>
-    %559 = stablehlo.reshape %558 : (tensor<256x2x8xf32>) -> tensor<256x16xf32>
-    %560 = stablehlo.negate %559 : tensor<256x16xf32>
-    %561 = stablehlo.exponential %560 : tensor<256x16xf32>
-    %562 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %563 = stablehlo.broadcast_in_dim %562, dims = [] : (tensor<f32>) -> tensor<256x16xf32>
-    %564 = stablehlo.add %563, %561 : tensor<256x16xf32>
-    %565 = stablehlo.divide %563, %564 : tensor<256x16xf32>
-    %566 = stablehlo.constant dense<0x00000000> : tensor<f32>
-    %567 = stablehlo.broadcast_in_dim %566, dims = [] : (tensor<f32>) -> tensor<16xf32>
-    %568 = stablehlo.maximum %arg56, %567 : tensor<16xf32>
-    %569 = stablehlo.abs %arg56 : tensor<16xf32>
-    %570 = stablehlo.negate %569 : tensor<16xf32>
-    %571 = stablehlo.exponential %570 : tensor<16xf32>
-    %572 = stablehlo.log_plus_one %571 : tensor<16xf32>
-    %573 = stablehlo.add %568, %572 : tensor<16xf32>
-    %574 = stablehlo.broadcast_in_dim %573, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
-    %575 = stablehlo.constant dense<0xC1000000> : tensor<f32>
-    %576 = stablehlo.broadcast_in_dim %575, dims = [] : (tensor<f32>) -> tensor<256x16xf32>
-    %577 = stablehlo.multiply %576, %565 : tensor<256x16xf32>
-    %578 = stablehlo.multiply %577, %574 : tensor<256x16xf32>
-    %579 = stablehlo.constant dense<0> : tensor<i32>
-    %580 = stablehlo.broadcast_in_dim %579, dims = [] : (tensor<i32>) -> tensor<256xi32>
-    %581 = stablehlo.iota dim = 0 : tensor<256xi32>
-    %582 = stablehlo.broadcast_in_dim %arg72, dims = [] : (tensor<i32>) -> tensor<256xi32>
-    %583 = stablehlo.compare GE, %581, %582, SIGNED : (tensor<256xi32>, tensor<256xi32>) -> tensor<256xi1>
-    %584 = stablehlo.broadcast_in_dim %583, dims = [0] : (tensor<256xi1>) -> tensor<256x16xi1>
-    %585 = stablehlo.constant dense<0x00000000> : tensor<f32>
+    %174 = stablehlo.constant dense<0x40000000> : tensor<f32>
+    %175 = stablehlo.broadcast_in_dim %174, dims = [] : (tensor<f32>) -> tensor<256x16x1xf32>
+    %176 = stablehlo.multiply %173, %175 : tensor<256x16x1xf32>
+    %177 = stablehlo.exponential %176 : tensor<256x16x1xf32>
+    %178 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %179 = stablehlo.broadcast_in_dim %178, dims = [] : (tensor<f32>) -> tensor<256x16x1xf32>
+    %180 = stablehlo.subtract %179, %177 : tensor<256x16x1xf32>
+    %181 = stablehlo.sqrt %180 : tensor<256x16x1xf32>
+    %182 = stablehlo.multiply %107, %122 : tensor<256x16xf32>
+    %183 = stablehlo.reshape %182 : (tensor<256x16xf32>) -> tensor<256x16x1xf32>
+    %184 = stablehlo.multiply %183, %181 : tensor<256x16x1xf32>
+    %185 = stablehlo.slice %173 [0:128, 0:16, 0:1] : (tensor<256x16x1xf32>) -> tensor<128x16x1xf32>
+    %186 = stablehlo.slice %184 [0:128, 0:16, 0:1] : (tensor<256x16x1xf32>) -> tensor<128x16x1xf32>
+    %187 = stablehlo.exponential %185 : tensor<128x16x1xf32>
+    %188 = stablehlo.slice %187 [0:127, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<127x16x1xf32>
+    %189 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %190 = "stablehlo.pad"(%188, %189) {edge_padding_low = array<i64: 1, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<127x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %191 = stablehlo.slice %186 [0:127, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<127x16x1xf32>
+    %192 = stablehlo.constant dense<0x00000000> : tensor<f32>
+    %193 = "stablehlo.pad"(%191, %192) {edge_padding_low = array<i64: 1, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<127x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %194 = stablehlo.multiply %187, %193 : tensor<128x16x1xf32>
+    %195 = stablehlo.add %186, %194 : tensor<128x16x1xf32>
+    %196 = stablehlo.multiply %187, %190 : tensor<128x16x1xf32>
+    %197 = stablehlo.slice %196 [0:126, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<126x16x1xf32>
+    %198 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %199 = "stablehlo.pad"(%197, %198) {edge_padding_low = array<i64: 2, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<126x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %200 = stablehlo.slice %195 [0:126, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<126x16x1xf32>
+    %201 = stablehlo.constant dense<0x00000000> : tensor<f32>
+    %202 = "stablehlo.pad"(%200, %201) {edge_padding_low = array<i64: 2, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<126x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %203 = stablehlo.multiply %196, %202 : tensor<128x16x1xf32>
+    %204 = stablehlo.add %195, %203 : tensor<128x16x1xf32>
+    %205 = stablehlo.multiply %196, %199 : tensor<128x16x1xf32>
+    %206 = stablehlo.slice %205 [0:124, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<124x16x1xf32>
+    %207 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %208 = "stablehlo.pad"(%206, %207) {edge_padding_low = array<i64: 4, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<124x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %209 = stablehlo.slice %204 [0:124, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<124x16x1xf32>
+    %210 = stablehlo.constant dense<0x00000000> : tensor<f32>
+    %211 = "stablehlo.pad"(%209, %210) {edge_padding_low = array<i64: 4, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<124x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %212 = stablehlo.multiply %205, %211 : tensor<128x16x1xf32>
+    %213 = stablehlo.add %204, %212 : tensor<128x16x1xf32>
+    %214 = stablehlo.multiply %205, %208 : tensor<128x16x1xf32>
+    %215 = stablehlo.slice %214 [0:120, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<120x16x1xf32>
+    %216 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %217 = "stablehlo.pad"(%215, %216) {edge_padding_low = array<i64: 8, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<120x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %218 = stablehlo.slice %213 [0:120, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<120x16x1xf32>
+    %219 = stablehlo.constant dense<0x00000000> : tensor<f32>
+    %220 = "stablehlo.pad"(%218, %219) {edge_padding_low = array<i64: 8, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<120x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %221 = stablehlo.multiply %214, %220 : tensor<128x16x1xf32>
+    %222 = stablehlo.add %213, %221 : tensor<128x16x1xf32>
+    %223 = stablehlo.multiply %214, %217 : tensor<128x16x1xf32>
+    %224 = stablehlo.slice %223 [0:112, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<112x16x1xf32>
+    %225 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %226 = "stablehlo.pad"(%224, %225) {edge_padding_low = array<i64: 16, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<112x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %227 = stablehlo.slice %222 [0:112, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<112x16x1xf32>
+    %228 = stablehlo.constant dense<0x00000000> : tensor<f32>
+    %229 = "stablehlo.pad"(%227, %228) {edge_padding_low = array<i64: 16, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<112x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %230 = stablehlo.multiply %223, %229 : tensor<128x16x1xf32>
+    %231 = stablehlo.add %222, %230 : tensor<128x16x1xf32>
+    %232 = stablehlo.multiply %223, %226 : tensor<128x16x1xf32>
+    %233 = stablehlo.slice %232 [0:96, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<96x16x1xf32>
+    %234 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %235 = "stablehlo.pad"(%233, %234) {edge_padding_low = array<i64: 32, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<96x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %236 = stablehlo.slice %231 [0:96, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<96x16x1xf32>
+    %237 = stablehlo.constant dense<0x00000000> : tensor<f32>
+    %238 = "stablehlo.pad"(%236, %237) {edge_padding_low = array<i64: 32, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<96x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %239 = stablehlo.multiply %232, %238 : tensor<128x16x1xf32>
+    %240 = stablehlo.add %231, %239 : tensor<128x16x1xf32>
+    %241 = stablehlo.multiply %232, %235 : tensor<128x16x1xf32>
+    %242 = stablehlo.slice %241 [0:64, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<64x16x1xf32>
+    %243 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %244 = "stablehlo.pad"(%242, %243) {edge_padding_low = array<i64: 64, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<64x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %245 = stablehlo.slice %240 [0:64, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<64x16x1xf32>
+    %246 = stablehlo.constant dense<0x00000000> : tensor<f32>
+    %247 = "stablehlo.pad"(%245, %246) {edge_padding_low = array<i64: 64, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<64x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %248 = stablehlo.multiply %241, %247 : tensor<128x16x1xf32>
+    %249 = stablehlo.add %240, %248 : tensor<128x16x1xf32>
+    %250 = stablehlo.multiply %241, %244 : tensor<128x16x1xf32>
+    %251 = stablehlo.broadcast_in_dim %39, dims = [1, 2] : (tensor<16x1xf32>) -> tensor<128x16x1xf32>
+    %252 = stablehlo.multiply %250, %251 : tensor<128x16x1xf32>
+    %253 = stablehlo.add %252, %249 : tensor<128x16x1xf32>
+    %254 = stablehlo.reshape %253 : (tensor<128x16x1xf32>) -> tensor<128x16xf32>
+    %255 = stablehlo.slice %253 [127:128, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<1x16x1xf32>
+    %256 = stablehlo.reshape %255 : (tensor<1x16x1xf32>) -> tensor<16x1xf32>
+    %257 = stablehlo.slice %173 [128:256, 0:16, 0:1] : (tensor<256x16x1xf32>) -> tensor<128x16x1xf32>
+    %258 = stablehlo.slice %184 [128:256, 0:16, 0:1] : (tensor<256x16x1xf32>) -> tensor<128x16x1xf32>
+    %259 = stablehlo.exponential %257 : tensor<128x16x1xf32>
+    %260 = stablehlo.slice %259 [0:127, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<127x16x1xf32>
+    %261 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %262 = "stablehlo.pad"(%260, %261) {edge_padding_low = array<i64: 1, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<127x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %263 = stablehlo.slice %258 [0:127, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<127x16x1xf32>
+    %264 = stablehlo.constant dense<0x00000000> : tensor<f32>
+    %265 = "stablehlo.pad"(%263, %264) {edge_padding_low = array<i64: 1, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<127x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %266 = stablehlo.multiply %259, %265 : tensor<128x16x1xf32>
+    %267 = stablehlo.add %258, %266 : tensor<128x16x1xf32>
+    %268 = stablehlo.multiply %259, %262 : tensor<128x16x1xf32>
+    %269 = stablehlo.slice %268 [0:126, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<126x16x1xf32>
+    %270 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %271 = "stablehlo.pad"(%269, %270) {edge_padding_low = array<i64: 2, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<126x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %272 = stablehlo.slice %267 [0:126, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<126x16x1xf32>
+    %273 = stablehlo.constant dense<0x00000000> : tensor<f32>
+    %274 = "stablehlo.pad"(%272, %273) {edge_padding_low = array<i64: 2, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<126x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %275 = stablehlo.multiply %268, %274 : tensor<128x16x1xf32>
+    %276 = stablehlo.add %267, %275 : tensor<128x16x1xf32>
+    %277 = stablehlo.multiply %268, %271 : tensor<128x16x1xf32>
+    %278 = stablehlo.slice %277 [0:124, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<124x16x1xf32>
+    %279 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %280 = "stablehlo.pad"(%278, %279) {edge_padding_low = array<i64: 4, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<124x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %281 = stablehlo.slice %276 [0:124, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<124x16x1xf32>
+    %282 = stablehlo.constant dense<0x00000000> : tensor<f32>
+    %283 = "stablehlo.pad"(%281, %282) {edge_padding_low = array<i64: 4, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<124x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %284 = stablehlo.multiply %277, %283 : tensor<128x16x1xf32>
+    %285 = stablehlo.add %276, %284 : tensor<128x16x1xf32>
+    %286 = stablehlo.multiply %277, %280 : tensor<128x16x1xf32>
+    %287 = stablehlo.slice %286 [0:120, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<120x16x1xf32>
+    %288 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %289 = "stablehlo.pad"(%287, %288) {edge_padding_low = array<i64: 8, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<120x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %290 = stablehlo.slice %285 [0:120, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<120x16x1xf32>
+    %291 = stablehlo.constant dense<0x00000000> : tensor<f32>
+    %292 = "stablehlo.pad"(%290, %291) {edge_padding_low = array<i64: 8, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<120x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %293 = stablehlo.multiply %286, %292 : tensor<128x16x1xf32>
+    %294 = stablehlo.add %285, %293 : tensor<128x16x1xf32>
+    %295 = stablehlo.multiply %286, %289 : tensor<128x16x1xf32>
+    %296 = stablehlo.slice %295 [0:112, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<112x16x1xf32>
+    %297 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %298 = "stablehlo.pad"(%296, %297) {edge_padding_low = array<i64: 16, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<112x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %299 = stablehlo.slice %294 [0:112, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<112x16x1xf32>
+    %300 = stablehlo.constant dense<0x00000000> : tensor<f32>
+    %301 = "stablehlo.pad"(%299, %300) {edge_padding_low = array<i64: 16, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<112x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %302 = stablehlo.multiply %295, %301 : tensor<128x16x1xf32>
+    %303 = stablehlo.add %294, %302 : tensor<128x16x1xf32>
+    %304 = stablehlo.multiply %295, %298 : tensor<128x16x1xf32>
+    %305 = stablehlo.slice %304 [0:96, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<96x16x1xf32>
+    %306 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %307 = "stablehlo.pad"(%305, %306) {edge_padding_low = array<i64: 32, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<96x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %308 = stablehlo.slice %303 [0:96, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<96x16x1xf32>
+    %309 = stablehlo.constant dense<0x00000000> : tensor<f32>
+    %310 = "stablehlo.pad"(%308, %309) {edge_padding_low = array<i64: 32, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<96x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %311 = stablehlo.multiply %304, %310 : tensor<128x16x1xf32>
+    %312 = stablehlo.add %303, %311 : tensor<128x16x1xf32>
+    %313 = stablehlo.multiply %304, %307 : tensor<128x16x1xf32>
+    %314 = stablehlo.slice %313 [0:64, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<64x16x1xf32>
+    %315 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %316 = "stablehlo.pad"(%314, %315) {edge_padding_low = array<i64: 64, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<64x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %317 = stablehlo.slice %312 [0:64, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<64x16x1xf32>
+    %318 = stablehlo.constant dense<0x00000000> : tensor<f32>
+    %319 = "stablehlo.pad"(%317, %318) {edge_padding_low = array<i64: 64, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<64x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %320 = stablehlo.multiply %313, %319 : tensor<128x16x1xf32>
+    %321 = stablehlo.add %312, %320 : tensor<128x16x1xf32>
+    %322 = stablehlo.multiply %313, %316 : tensor<128x16x1xf32>
+    %323 = stablehlo.broadcast_in_dim %256, dims = [1, 2] : (tensor<16x1xf32>) -> tensor<128x16x1xf32>
+    %324 = stablehlo.multiply %322, %323 : tensor<128x16x1xf32>
+    %325 = stablehlo.add %324, %321 : tensor<128x16x1xf32>
+    %326 = stablehlo.reshape %325 : (tensor<128x16x1xf32>) -> tensor<128x16xf32>
+    %327 = stablehlo.slice %325 [127:128, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<1x16x1xf32>
+    %328 = stablehlo.reshape %327 : (tensor<1x16x1xf32>) -> tensor<16x1xf32>
+    %329 = stablehlo.concatenate %254, %326, dim = 0 : (tensor<128x16xf32>, tensor<128x16xf32>) -> tensor<256x16xf32>
+    %330 = stablehlo.reshape %329 : (tensor<256x16xf32>) -> tensor<256x16xf32>
+    %331 = stablehlo.multiply %330, %77 : tensor<256x16xf32>
+    %332 = stablehlo.dot_general %331, %arg16, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<16x16xf32>) -> tensor<256x16xf32>
+    %333 = stablehlo.broadcast_in_dim %arg17, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
+    %334 = stablehlo.add %332, %333 : tensor<256x16xf32>
+    %335 = stablehlo.add %18, %334 : tensor<256x16xf32>
+    %336 = stablehlo.broadcast_in_dim %3, dims = [] : (tensor<f32>) -> tensor<16xf32>
+    %337 = stablehlo.add %arg5, %336 : tensor<16xf32>
+    %338 = stablehlo.multiply %335, %335 : tensor<256x16xf32>
+    %339 = stablehlo.reduce(%338 init: %2) applies stablehlo.add across dimensions = [1] : (tensor<256x16xf32>, tensor<f32>) -> tensor<256xf32>
+    %340 = stablehlo.broadcast_in_dim %7, dims = [] : (tensor<f32>) -> tensor<256xf32>
+    %341 = stablehlo.divide %339, %340 : tensor<256xf32>
+    %342 = stablehlo.broadcast_in_dim %6, dims = [] : (tensor<f32>) -> tensor<256xf32>
+    %343 = stablehlo.add %341, %342 : tensor<256xf32>
+    %344 = stablehlo.rsqrt %343 : tensor<256xf32>
+    %345 = stablehlo.broadcast_in_dim %344, dims = [0] : (tensor<256xf32>) -> tensor<256x16xf32>
+    %346 = stablehlo.multiply %335, %345 : tensor<256x16xf32>
+    %347 = stablehlo.broadcast_in_dim %337, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
+    %348 = stablehlo.multiply %346, %347 : tensor<256x16xf32>
+    %349 = stablehlo.dot_general %348, %arg3, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<8x16xf32>) -> tensor<256x8xf32>
+    %350 = stablehlo.broadcast_in_dim %arg8, dims = [1] : (tensor<8xf32>) -> tensor<256x8xf32>
+    %351 = stablehlo.add %349, %350 : tensor<256x8xf32>
+    %352 = stablehlo.dot_general %348, %arg6, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<8x16xf32>) -> tensor<256x8xf32>
+    %353 = stablehlo.broadcast_in_dim %arg9, dims = [1] : (tensor<8xf32>) -> tensor<256x8xf32>
+    %354 = stablehlo.add %352, %353 : tensor<256x8xf32>
+    %355 = stablehlo.constant dense<0x3F4C422A> : tensor<f32>
+    %356 = stablehlo.broadcast_in_dim %355, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
+    %357 = stablehlo.constant dense<0x3D372713> : tensor<f32>
+    %358 = stablehlo.broadcast_in_dim %357, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
+    %359 = stablehlo.constant dense<0x3F000000> : tensor<f32>
+    %360 = stablehlo.broadcast_in_dim %359, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
+    %361 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %362 = stablehlo.broadcast_in_dim %361, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
+    %363 = stablehlo.multiply %351, %351 : tensor<256x8xf32>
+    %364 = stablehlo.multiply %363, %351 : tensor<256x8xf32>
+    %365 = stablehlo.multiply %358, %364 : tensor<256x8xf32>
+    %366 = stablehlo.add %351, %365 : tensor<256x8xf32>
+    %367 = stablehlo.multiply %356, %366 : tensor<256x8xf32>
+    %368 = stablehlo.tanh %367 : tensor<256x8xf32>
+    %369 = stablehlo.add %362, %368 : tensor<256x8xf32>
+    %370 = stablehlo.multiply %360, %351 : tensor<256x8xf32>
+    %371 = stablehlo.multiply %370, %369 : tensor<256x8xf32>
+    %372 = stablehlo.multiply %371, %354 : tensor<256x8xf32>
+    %373 = stablehlo.dot_general %372, %arg2, contracting_dims = [1] x [1] : (tensor<256x8xf32>, tensor<16x8xf32>) -> tensor<256x16xf32>
+    %374 = stablehlo.broadcast_in_dim %arg7, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
+    %375 = stablehlo.add %373, %374 : tensor<256x16xf32>
+    %376 = stablehlo.add %335, %375 : tensor<256x16xf32>
+    %377 = stablehlo.broadcast_in_dim %3, dims = [] : (tensor<f32>) -> tensor<16xf32>
+    %378 = stablehlo.add %arg25, %377 : tensor<16xf32>
+    %379 = stablehlo.multiply %376, %376 : tensor<256x16xf32>
+    %380 = stablehlo.reduce(%379 init: %2) applies stablehlo.add across dimensions = [1] : (tensor<256x16xf32>, tensor<f32>) -> tensor<256xf32>
+    %381 = stablehlo.broadcast_in_dim %7, dims = [] : (tensor<f32>) -> tensor<256xf32>
+    %382 = stablehlo.divide %380, %381 : tensor<256xf32>
+    %383 = stablehlo.broadcast_in_dim %6, dims = [] : (tensor<f32>) -> tensor<256xf32>
+    %384 = stablehlo.add %382, %383 : tensor<256xf32>
+    %385 = stablehlo.rsqrt %384 : tensor<256xf32>
+    %386 = stablehlo.broadcast_in_dim %385, dims = [0] : (tensor<256xf32>) -> tensor<256x16xf32>
+    %387 = stablehlo.multiply %376, %386 : tensor<256x16xf32>
+    %388 = stablehlo.broadcast_in_dim %378, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
+    %389 = stablehlo.multiply %387, %388 : tensor<256x16xf32>
+    %390 = stablehlo.dot_general %389, %arg30, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<16x16xf32>) -> tensor<256x16xf32>
+    %391 = stablehlo.reshape %390 : (tensor<256x16xf32>) -> tensor<256x2x8xf32>
+    %392 = stablehlo.dot_general %389, %arg28, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<8x16xf32>) -> tensor<256x8xf32>
+    %393 = stablehlo.reshape %392 : (tensor<256x8xf32>) -> tensor<256x1x8xf32>
+    %394 = stablehlo.dot_general %389, %arg31, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<8x16xf32>) -> tensor<256x8xf32>
+    %395 = stablehlo.reshape %394 : (tensor<256x8xf32>) -> tensor<256x1x8xf32>
+    %396 = stablehlo.slice %391 [0:256, 0:2, 0:4] : (tensor<256x2x8xf32>) -> tensor<256x2x4xf32>
+    %397 = stablehlo.slice %391 [0:256, 0:2, 4:8] : (tensor<256x2x8xf32>) -> tensor<256x2x4xf32>
+    %398 = stablehlo.broadcast_in_dim %20, dims = [0, 2] : (tensor<256x4xf32>) -> tensor<256x2x4xf32>
+    %399 = stablehlo.broadcast_in_dim %21, dims = [0, 2] : (tensor<256x4xf32>) -> tensor<256x2x4xf32>
+    %400 = stablehlo.multiply %396, %398 : tensor<256x2x4xf32>
+    %401 = stablehlo.slice %396 [0:256, 0:2, 0:2] : (tensor<256x2x4xf32>) -> tensor<256x2x2xf32>
+    %402 = stablehlo.slice %396 [0:256, 0:2, 2:4] : (tensor<256x2x4xf32>) -> tensor<256x2x2xf32>
+    %403 = stablehlo.negate %402 : tensor<256x2x2xf32>
+    %404 = stablehlo.concatenate %403, %401, dim = 2 : (tensor<256x2x2xf32>, tensor<256x2x2xf32>) -> tensor<256x2x4xf32>
+    %405 = stablehlo.multiply %404, %399 : tensor<256x2x4xf32>
+    %406 = stablehlo.add %400, %405 : tensor<256x2x4xf32>
+    %407 = stablehlo.concatenate %406, %397, dim = 2 : (tensor<256x2x4xf32>, tensor<256x2x4xf32>) -> tensor<256x2x8xf32>
+    %408 = stablehlo.slice %393 [0:256, 0:1, 0:4] : (tensor<256x1x8xf32>) -> tensor<256x1x4xf32>
+    %409 = stablehlo.slice %393 [0:256, 0:1, 4:8] : (tensor<256x1x8xf32>) -> tensor<256x1x4xf32>
+    %410 = stablehlo.broadcast_in_dim %20, dims = [0, 2] : (tensor<256x4xf32>) -> tensor<256x1x4xf32>
+    %411 = stablehlo.broadcast_in_dim %21, dims = [0, 2] : (tensor<256x4xf32>) -> tensor<256x1x4xf32>
+    %412 = stablehlo.multiply %408, %410 : tensor<256x1x4xf32>
+    %413 = stablehlo.slice %408 [0:256, 0:1, 0:2] : (tensor<256x1x4xf32>) -> tensor<256x1x2xf32>
+    %414 = stablehlo.slice %408 [0:256, 0:1, 2:4] : (tensor<256x1x4xf32>) -> tensor<256x1x2xf32>
+    %415 = stablehlo.negate %414 : tensor<256x1x2xf32>
+    %416 = stablehlo.concatenate %415, %413, dim = 2 : (tensor<256x1x2xf32>, tensor<256x1x2xf32>) -> tensor<256x1x4xf32>
+    %417 = stablehlo.multiply %416, %411 : tensor<256x1x4xf32>
+    %418 = stablehlo.add %412, %417 : tensor<256x1x4xf32>
+    %419 = stablehlo.concatenate %418, %409, dim = 2 : (tensor<256x1x4xf32>, tensor<256x1x4xf32>) -> tensor<256x1x8xf32>
+    %420 = stablehlo.reshape %419 : (tensor<256x1x8xf32>) -> tensor<1x256x1x8xf32>
+    %421 = stablehlo.dynamic_update_slice %35, %420, %10, %9, %9, %9 : (tensor<2x256x1x8xf32>, tensor<1x256x1x8xf32>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<2x256x1x8xf32>
+    %422 = stablehlo.reshape %395 : (tensor<256x1x8xf32>) -> tensor<1x256x1x8xf32>
+    %423 = stablehlo.dynamic_update_slice %36, %422, %10, %9, %9, %9 : (tensor<2x256x1x8xf32>, tensor<1x256x1x8xf32>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<2x256x1x8xf32>
+    %424 = stablehlo.reshape %407 : (tensor<256x2x8xf32>) -> tensor<256x1x2x8xf32>
+    %425 = stablehlo.dot_general %424, %419, batching_dims = [1] x [1], contracting_dims = [3] x [2] : (tensor<256x1x2x8xf32>, tensor<256x1x8xf32>) -> tensor<1x256x2x256xf32>
+    %426 = stablehlo.broadcast_in_dim %8, dims = [] : (tensor<f32>) -> tensor<1x256x2x256xf32>
+    %427 = stablehlo.multiply %425, %426 : tensor<1x256x2x256xf32>
+    %428 = stablehlo.broadcast_in_dim %34, dims = [1, 3] : (tensor<256x256xf32>) -> tensor<1x256x2x256xf32>
+    %429 = stablehlo.add %427, %428 : tensor<1x256x2x256xf32>
+    %430 = stablehlo.reduce(%429 init: %4) applies stablehlo.maximum across dimensions = [3] : (tensor<1x256x2x256xf32>, tensor<f32>) -> tensor<1x256x2xf32>
+    %431 = stablehlo.broadcast_in_dim %430, dims = [0, 1, 2] : (tensor<1x256x2xf32>) -> tensor<1x256x2x256xf32>
+    %432 = stablehlo.subtract %429, %431 : tensor<1x256x2x256xf32>
+    %433 = stablehlo.exponential %432 : tensor<1x256x2x256xf32>
+    %434 = stablehlo.reduce(%433 init: %2) applies stablehlo.add across dimensions = [3] : (tensor<1x256x2x256xf32>, tensor<f32>) -> tensor<1x256x2xf32>
+    %435 = stablehlo.broadcast_in_dim %434, dims = [0, 1, 2] : (tensor<1x256x2xf32>) -> tensor<1x256x2x256xf32>
+    %436 = stablehlo.divide %433, %435 : tensor<1x256x2x256xf32>
+    %437 = stablehlo.dot_general %436, %395, batching_dims = [0] x [1], contracting_dims = [3] x [0] : (tensor<1x256x2x256xf32>, tensor<256x1x8xf32>) -> tensor<1x256x2x8xf32>
+    %438 = stablehlo.transpose %437, dims = [1, 0, 2, 3] : (tensor<1x256x2x8xf32>) -> tensor<256x1x2x8xf32>
+    %439 = stablehlo.reshape %438 : (tensor<256x1x2x8xf32>) -> tensor<256x16xf32>
+    %440 = stablehlo.dot_general %439, %arg29, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<16x16xf32>) -> tensor<256x16xf32>
+    %441 = stablehlo.broadcast_in_dim %arg32, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
+    %442 = stablehlo.add %440, %441 : tensor<256x16xf32>
+    %443 = stablehlo.add %376, %442 : tensor<256x16xf32>
+    %444 = stablehlo.broadcast_in_dim %3, dims = [] : (tensor<f32>) -> tensor<16xf32>
+    %445 = stablehlo.add %arg26, %444 : tensor<16xf32>
+    %446 = stablehlo.multiply %443, %443 : tensor<256x16xf32>
+    %447 = stablehlo.reduce(%446 init: %2) applies stablehlo.add across dimensions = [1] : (tensor<256x16xf32>, tensor<f32>) -> tensor<256xf32>
+    %448 = stablehlo.broadcast_in_dim %7, dims = [] : (tensor<f32>) -> tensor<256xf32>
+    %449 = stablehlo.divide %447, %448 : tensor<256xf32>
+    %450 = stablehlo.broadcast_in_dim %6, dims = [] : (tensor<f32>) -> tensor<256xf32>
+    %451 = stablehlo.add %449, %450 : tensor<256xf32>
+    %452 = stablehlo.rsqrt %451 : tensor<256xf32>
+    %453 = stablehlo.broadcast_in_dim %452, dims = [0] : (tensor<256xf32>) -> tensor<256x16xf32>
+    %454 = stablehlo.multiply %443, %453 : tensor<256x16xf32>
+    %455 = stablehlo.broadcast_in_dim %445, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
+    %456 = stablehlo.multiply %454, %455 : tensor<256x16xf32>
+    %457 = stablehlo.dot_general %456, %arg24, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<8x16xf32>) -> tensor<256x8xf32>
+    %458 = stablehlo.broadcast_in_dim %arg34, dims = [1] : (tensor<8xf32>) -> tensor<256x8xf32>
+    %459 = stablehlo.add %457, %458 : tensor<256x8xf32>
+    %460 = stablehlo.dot_general %456, %arg27, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<8x16xf32>) -> tensor<256x8xf32>
+    %461 = stablehlo.broadcast_in_dim %arg35, dims = [1] : (tensor<8xf32>) -> tensor<256x8xf32>
+    %462 = stablehlo.add %460, %461 : tensor<256x8xf32>
+    %463 = stablehlo.constant dense<0x3F4C422A> : tensor<f32>
+    %464 = stablehlo.broadcast_in_dim %463, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
+    %465 = stablehlo.constant dense<0x3D372713> : tensor<f32>
+    %466 = stablehlo.broadcast_in_dim %465, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
+    %467 = stablehlo.constant dense<0x3F000000> : tensor<f32>
+    %468 = stablehlo.broadcast_in_dim %467, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
+    %469 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %470 = stablehlo.broadcast_in_dim %469, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
+    %471 = stablehlo.multiply %459, %459 : tensor<256x8xf32>
+    %472 = stablehlo.multiply %471, %459 : tensor<256x8xf32>
+    %473 = stablehlo.multiply %466, %472 : tensor<256x8xf32>
+    %474 = stablehlo.add %459, %473 : tensor<256x8xf32>
+    %475 = stablehlo.multiply %464, %474 : tensor<256x8xf32>
+    %476 = stablehlo.tanh %475 : tensor<256x8xf32>
+    %477 = stablehlo.add %470, %476 : tensor<256x8xf32>
+    %478 = stablehlo.multiply %468, %459 : tensor<256x8xf32>
+    %479 = stablehlo.multiply %478, %477 : tensor<256x8xf32>
+    %480 = stablehlo.multiply %479, %462 : tensor<256x8xf32>
+    %481 = stablehlo.dot_general %480, %arg23, contracting_dims = [1] x [1] : (tensor<256x8xf32>, tensor<16x8xf32>) -> tensor<256x16xf32>
+    %482 = stablehlo.broadcast_in_dim %arg33, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
+    %483 = stablehlo.add %481, %482 : tensor<256x16xf32>
+    %484 = stablehlo.add %443, %483 : tensor<256x16xf32>
+    %485 = stablehlo.broadcast_in_dim %3, dims = [] : (tensor<f32>) -> tensor<16xf32>
+    %486 = stablehlo.add %arg38, %485 : tensor<16xf32>
+    %487 = stablehlo.multiply %484, %484 : tensor<256x16xf32>
+    %488 = stablehlo.reduce(%487 init: %2) applies stablehlo.add across dimensions = [1] : (tensor<256x16xf32>, tensor<f32>) -> tensor<256xf32>
+    %489 = stablehlo.broadcast_in_dim %7, dims = [] : (tensor<f32>) -> tensor<256xf32>
+    %490 = stablehlo.divide %488, %489 : tensor<256xf32>
+    %491 = stablehlo.broadcast_in_dim %6, dims = [] : (tensor<f32>) -> tensor<256xf32>
+    %492 = stablehlo.add %490, %491 : tensor<256xf32>
+    %493 = stablehlo.rsqrt %492 : tensor<256xf32>
+    %494 = stablehlo.broadcast_in_dim %493, dims = [0] : (tensor<256xf32>) -> tensor<256x16xf32>
+    %495 = stablehlo.multiply %484, %494 : tensor<256x16xf32>
+    %496 = stablehlo.broadcast_in_dim %486, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
+    %497 = stablehlo.multiply %495, %496 : tensor<256x16xf32>
+    %498 = stablehlo.dot_general %497, %arg44, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<16x16xf32>) -> tensor<256x16xf32>
+    %499 = stablehlo.broadcast_in_dim %arg45, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
+    %500 = stablehlo.add %498, %499 : tensor<256x16xf32>
+    %501 = stablehlo.constant dense<0x3F4C422A> : tensor<f32>
+    %502 = stablehlo.broadcast_in_dim %501, dims = [] : (tensor<f32>) -> tensor<256x16xf32>
+    %503 = stablehlo.constant dense<0x3D372713> : tensor<f32>
+    %504 = stablehlo.broadcast_in_dim %503, dims = [] : (tensor<f32>) -> tensor<256x16xf32>
+    %505 = stablehlo.constant dense<0x3F000000> : tensor<f32>
+    %506 = stablehlo.broadcast_in_dim %505, dims = [] : (tensor<f32>) -> tensor<256x16xf32>
+    %507 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %508 = stablehlo.broadcast_in_dim %507, dims = [] : (tensor<f32>) -> tensor<256x16xf32>
+    %509 = stablehlo.multiply %500, %500 : tensor<256x16xf32>
+    %510 = stablehlo.multiply %509, %500 : tensor<256x16xf32>
+    %511 = stablehlo.multiply %504, %510 : tensor<256x16xf32>
+    %512 = stablehlo.add %500, %511 : tensor<256x16xf32>
+    %513 = stablehlo.multiply %502, %512 : tensor<256x16xf32>
+    %514 = stablehlo.tanh %513 : tensor<256x16xf32>
+    %515 = stablehlo.add %508, %514 : tensor<256x16xf32>
+    %516 = stablehlo.multiply %506, %500 : tensor<256x16xf32>
+    %517 = stablehlo.multiply %516, %515 : tensor<256x16xf32>
+    %518 = stablehlo.dot_general %497, %arg46, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<16x16xf32>) -> tensor<256x16xf32>
+    %519 = stablehlo.broadcast_in_dim %arg47, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
+    %520 = stablehlo.add %518, %519 : tensor<256x16xf32>
+    %521 = stablehlo.concatenate %44, %520, dim = 0 : (tensor<3x16xf32>, tensor<256x16xf32>) -> tensor<259x16xf32>
+    %522 = stablehlo.reshape %arg48 : (tensor<16x1x4xf32>) -> tensor<16x4xf32>
+    %523 = stablehlo.slice %521 [0:256, 0:16] : (tensor<259x16xf32>) -> tensor<256x16xf32>
+    %524 = stablehlo.slice %522 [0:16, 0:1] : (tensor<16x4xf32>) -> tensor<16x1xf32>
+    %525 = stablehlo.reshape %524 : (tensor<16x1xf32>) -> tensor<16xf32>
+    %526 = stablehlo.broadcast_in_dim %525, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
+    %527 = stablehlo.multiply %523, %526 : tensor<256x16xf32>
+    %528 = stablehlo.slice %521 [1:257, 0:16] : (tensor<259x16xf32>) -> tensor<256x16xf32>
+    %529 = stablehlo.slice %522 [0:16, 1:2] : (tensor<16x4xf32>) -> tensor<16x1xf32>
+    %530 = stablehlo.reshape %529 : (tensor<16x1xf32>) -> tensor<16xf32>
+    %531 = stablehlo.broadcast_in_dim %530, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
+    %532 = stablehlo.multiply %528, %531 : tensor<256x16xf32>
+    %533 = stablehlo.add %527, %532 : tensor<256x16xf32>
+    %534 = stablehlo.slice %521 [2:258, 0:16] : (tensor<259x16xf32>) -> tensor<256x16xf32>
+    %535 = stablehlo.slice %522 [0:16, 2:3] : (tensor<16x4xf32>) -> tensor<16x1xf32>
+    %536 = stablehlo.reshape %535 : (tensor<16x1xf32>) -> tensor<16xf32>
+    %537 = stablehlo.broadcast_in_dim %536, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
+    %538 = stablehlo.multiply %534, %537 : tensor<256x16xf32>
+    %539 = stablehlo.add %533, %538 : tensor<256x16xf32>
+    %540 = stablehlo.slice %521 [3:259, 0:16] : (tensor<259x16xf32>) -> tensor<256x16xf32>
+    %541 = stablehlo.slice %522 [0:16, 3:4] : (tensor<16x4xf32>) -> tensor<16x1xf32>
+    %542 = stablehlo.reshape %541 : (tensor<16x1xf32>) -> tensor<16xf32>
+    %543 = stablehlo.broadcast_in_dim %542, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
+    %544 = stablehlo.multiply %540, %543 : tensor<256x16xf32>
+    %545 = stablehlo.add %539, %544 : tensor<256x16xf32>
+    %546 = stablehlo.broadcast_in_dim %arg49, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
+    %547 = stablehlo.add %545, %546 : tensor<256x16xf32>
+    %548 = stablehlo.constant dense<0> : tensor<i32>
+    %549 = stablehlo.dynamic_slice %521, %arg72, %548, sizes = [3, 16] : (tensor<259x16xf32>, tensor<i32>, tensor<i32>) -> tensor<3x16xf32>
+    %550 = stablehlo.reshape %547 : (tensor<256x16xf32>) -> tensor<256x2x8xf32>
+    %551 = stablehlo.transpose %550, dims = [1, 0, 2] : (tensor<256x2x8xf32>) -> tensor<2x256x8xf32>
+    %552 = stablehlo.dot_general %551, %arg52, batching_dims = [0] x [0], contracting_dims = [2] x [1] : (tensor<2x256x8xf32>, tensor<2x8x8xf32>) -> tensor<2x256x8xf32>
+    %553 = stablehlo.transpose %552, dims = [1, 0, 2] : (tensor<2x256x8xf32>) -> tensor<256x2x8xf32>
+    %554 = stablehlo.broadcast_in_dim %arg53, dims = [1, 2] : (tensor<2x8xf32>) -> tensor<256x2x8xf32>
+    %555 = stablehlo.add %553, %554 : tensor<256x2x8xf32>
+    %556 = stablehlo.reshape %555 : (tensor<256x2x8xf32>) -> tensor<256x16xf32>
+    %557 = stablehlo.negate %556 : tensor<256x16xf32>
+    %558 = stablehlo.exponential %557 : tensor<256x16xf32>
+    %559 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %560 = stablehlo.broadcast_in_dim %559, dims = [] : (tensor<f32>) -> tensor<256x16xf32>
+    %561 = stablehlo.add %560, %558 : tensor<256x16xf32>
+    %562 = stablehlo.divide %560, %561 : tensor<256x16xf32>
+    %563 = stablehlo.reshape %547 : (tensor<256x16xf32>) -> tensor<256x2x8xf32>
+    %564 = stablehlo.transpose %563, dims = [1, 0, 2] : (tensor<256x2x8xf32>) -> tensor<2x256x8xf32>
+    %565 = stablehlo.dot_general %564, %arg54, batching_dims = [0] x [0], contracting_dims = [2] x [1] : (tensor<2x256x8xf32>, tensor<2x8x8xf32>) -> tensor<2x256x8xf32>
+    %566 = stablehlo.transpose %565, dims = [1, 0, 2] : (tensor<2x256x8xf32>) -> tensor<256x2x8xf32>
+    %567 = stablehlo.broadcast_in_dim %arg55, dims = [1, 2] : (tensor<2x8xf32>) -> tensor<256x2x8xf32>
+    %568 = stablehlo.add %566, %567 : tensor<256x2x8xf32>
+    %569 = stablehlo.reshape %568 : (tensor<256x2x8xf32>) -> tensor<256x16xf32>
+    %570 = stablehlo.negate %569 : tensor<256x16xf32>
+    %571 = stablehlo.exponential %570 : tensor<256x16xf32>
+    %572 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %573 = stablehlo.broadcast_in_dim %572, dims = [] : (tensor<f32>) -> tensor<256x16xf32>
+    %574 = stablehlo.add %573, %571 : tensor<256x16xf32>
+    %575 = stablehlo.divide %573, %574 : tensor<256x16xf32>
+    %576 = stablehlo.constant dense<0x00000000> : tensor<f32>
+    %577 = stablehlo.broadcast_in_dim %576, dims = [] : (tensor<f32>) -> tensor<16xf32>
+    %578 = stablehlo.maximum %arg56, %577 : tensor<16xf32>
+    %579 = stablehlo.abs %arg56 : tensor<16xf32>
+    %580 = stablehlo.negate %579 : tensor<16xf32>
+    %581 = stablehlo.exponential %580 : tensor<16xf32>
+    %582 = stablehlo.log_plus_one %581 : tensor<16xf32>
+    %583 = stablehlo.add %578, %582 : tensor<16xf32>
+    %584 = stablehlo.broadcast_in_dim %583, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
+    %585 = stablehlo.constant dense<0xC1000000> : tensor<f32>
     %586 = stablehlo.broadcast_in_dim %585, dims = [] : (tensor<f32>) -> tensor<256x16xf32>
-    %587 = stablehlo.select %584, %586, %578 : tensor<256x16xi1>, tensor<256x16xf32>
-    %588 = stablehlo.compare EQ, %581, %580, SIGNED : (tensor<256xi32>, tensor<256xi32>) -> tensor<256xi1>
-    %589 = stablehlo.broadcast_in_dim %588, dims = [0] : (tensor<256xi1>) -> tensor<256x16xi1>
-    %590 = stablehlo.constant dense<0xC61C4000> : tensor<f32>
-    %591 = stablehlo.broadcast_in_dim %590, dims = [] : (tensor<f32>) -> tensor<256x16xf32>
-    %592 = stablehlo.select %589, %591, %587 : tensor<256x16xi1>, tensor<256x16xf32>
-    %593 = stablehlo.reshape %592 : (tensor<256x16xf32>) -> tensor<256x16x1xf32>
-    %594 = stablehlo.constant dense<0x40000000> : tensor<f32>
-    %595 = stablehlo.broadcast_in_dim %594, dims = [] : (tensor<f32>) -> tensor<256x16x1xf32>
-    %596 = stablehlo.multiply %593, %595 : tensor<256x16x1xf32>
-    %597 = stablehlo.exponential %596 : tensor<256x16x1xf32>
-    %598 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %599 = stablehlo.broadcast_in_dim %598, dims = [] : (tensor<f32>) -> tensor<256x16x1xf32>
-    %600 = stablehlo.subtract %599, %597 : tensor<256x16x1xf32>
-    %601 = stablehlo.sqrt %600 : tensor<256x16x1xf32>
-    %602 = stablehlo.multiply %537, %552 : tensor<256x16xf32>
-    %603 = stablehlo.reshape %602 : (tensor<256x16xf32>) -> tensor<256x16x1xf32>
-    %604 = stablehlo.multiply %603, %601 : tensor<256x16x1xf32>
-    %605 = stablehlo.slice %593 [0:128, 0:16, 0:1] : (tensor<256x16x1xf32>) -> tensor<128x16x1xf32>
-    %606 = stablehlo.slice %604 [0:128, 0:16, 0:1] : (tensor<256x16x1xf32>) -> tensor<128x16x1xf32>
-    %607 = stablehlo.exponential %605 : tensor<128x16x1xf32>
-    %608 = stablehlo.slice %607 [0:127, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<127x16x1xf32>
-    %609 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %610 = "stablehlo.pad"(%608, %609) {edge_padding_low = array<i64: 1, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<127x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %611 = stablehlo.slice %606 [0:127, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<127x16x1xf32>
-    %612 = stablehlo.constant dense<0x00000000> : tensor<f32>
-    %613 = "stablehlo.pad"(%611, %612) {edge_padding_low = array<i64: 1, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<127x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %614 = stablehlo.multiply %607, %613 : tensor<128x16x1xf32>
-    %615 = stablehlo.add %606, %614 : tensor<128x16x1xf32>
-    %616 = stablehlo.multiply %607, %610 : tensor<128x16x1xf32>
-    %617 = stablehlo.slice %616 [0:126, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<126x16x1xf32>
+    %587 = stablehlo.multiply %586, %575 : tensor<256x16xf32>
+    %588 = stablehlo.multiply %587, %584 : tensor<256x16xf32>
+    %589 = stablehlo.constant dense<0> : tensor<i32>
+    %590 = stablehlo.broadcast_in_dim %589, dims = [] : (tensor<i32>) -> tensor<256xi32>
+    %591 = stablehlo.iota dim = 0 : tensor<256xi32>
+    %592 = stablehlo.broadcast_in_dim %arg72, dims = [] : (tensor<i32>) -> tensor<256xi32>
+    %593 = stablehlo.compare LT, %591, %592, SIGNED : (tensor<256xi32>, tensor<256xi32>) -> tensor<256xi1>
+    %594 = stablehlo.convert %593 : (tensor<256xi1>) -> tensor<256xi32>
+    %595 = stablehlo.negate %594 : tensor<256xi32>
+    %596 = stablehlo.broadcast_in_dim %595, dims = [0] : (tensor<256xi32>) -> tensor<256x16xi32>
+    %597 = stablehlo.bitcast_convert %588 : (tensor<256x16xf32>) -> tensor<256x16xi32>
+    %598 = stablehlo.and %597, %596 : tensor<256x16xi32>
+    %599 = stablehlo.bitcast_convert %598 : (tensor<256x16xi32>) -> tensor<256x16xf32>
+    %600 = stablehlo.compare EQ, %591, %590, SIGNED : (tensor<256xi32>, tensor<256xi32>) -> tensor<256xi1>
+    %601 = stablehlo.convert %600 : (tensor<256xi1>) -> tensor<256xi32>
+    %602 = stablehlo.negate %601 : tensor<256xi32>
+    %603 = stablehlo.broadcast_in_dim %602, dims = [0] : (tensor<256xi32>) -> tensor<256x16xi32>
+    %604 = stablehlo.constant dense<0xC61C4000> : tensor<f32>
+    %605 = stablehlo.broadcast_in_dim %604, dims = [] : (tensor<f32>) -> tensor<256x16xf32>
+    %606 = stablehlo.bitcast_convert %605 : (tensor<256x16xf32>) -> tensor<256x16xi32>
+    %607 = stablehlo.and %606, %603 : tensor<256x16xi32>
+    %608 = stablehlo.not %603 : tensor<256x16xi32>
+    %609 = stablehlo.bitcast_convert %599 : (tensor<256x16xf32>) -> tensor<256x16xi32>
+    %610 = stablehlo.and %609, %608 : tensor<256x16xi32>
+    %611 = stablehlo.or %607, %610 : tensor<256x16xi32>
+    %612 = stablehlo.bitcast_convert %611 : (tensor<256x16xi32>) -> tensor<256x16xf32>
+    %613 = stablehlo.reshape %612 : (tensor<256x16xf32>) -> tensor<256x16x1xf32>
+    %614 = stablehlo.constant dense<0x40000000> : tensor<f32>
+    %615 = stablehlo.broadcast_in_dim %614, dims = [] : (tensor<f32>) -> tensor<256x16x1xf32>
+    %616 = stablehlo.multiply %613, %615 : tensor<256x16x1xf32>
+    %617 = stablehlo.exponential %616 : tensor<256x16x1xf32>
     %618 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %619 = "stablehlo.pad"(%617, %618) {edge_padding_low = array<i64: 2, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<126x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %620 = stablehlo.slice %615 [0:126, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<126x16x1xf32>
-    %621 = stablehlo.constant dense<0x00000000> : tensor<f32>
-    %622 = "stablehlo.pad"(%620, %621) {edge_padding_low = array<i64: 2, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<126x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %623 = stablehlo.multiply %616, %622 : tensor<128x16x1xf32>
-    %624 = stablehlo.add %615, %623 : tensor<128x16x1xf32>
-    %625 = stablehlo.multiply %616, %619 : tensor<128x16x1xf32>
-    %626 = stablehlo.slice %625 [0:124, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<124x16x1xf32>
-    %627 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %628 = "stablehlo.pad"(%626, %627) {edge_padding_low = array<i64: 4, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<124x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %629 = stablehlo.slice %624 [0:124, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<124x16x1xf32>
-    %630 = stablehlo.constant dense<0x00000000> : tensor<f32>
-    %631 = "stablehlo.pad"(%629, %630) {edge_padding_low = array<i64: 4, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<124x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %632 = stablehlo.multiply %625, %631 : tensor<128x16x1xf32>
-    %633 = stablehlo.add %624, %632 : tensor<128x16x1xf32>
-    %634 = stablehlo.multiply %625, %628 : tensor<128x16x1xf32>
-    %635 = stablehlo.slice %634 [0:120, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<120x16x1xf32>
-    %636 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %637 = "stablehlo.pad"(%635, %636) {edge_padding_low = array<i64: 8, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<120x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %638 = stablehlo.slice %633 [0:120, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<120x16x1xf32>
-    %639 = stablehlo.constant dense<0x00000000> : tensor<f32>
-    %640 = "stablehlo.pad"(%638, %639) {edge_padding_low = array<i64: 8, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<120x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %641 = stablehlo.multiply %634, %640 : tensor<128x16x1xf32>
-    %642 = stablehlo.add %633, %641 : tensor<128x16x1xf32>
-    %643 = stablehlo.multiply %634, %637 : tensor<128x16x1xf32>
-    %644 = stablehlo.slice %643 [0:112, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<112x16x1xf32>
-    %645 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %646 = "stablehlo.pad"(%644, %645) {edge_padding_low = array<i64: 16, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<112x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %647 = stablehlo.slice %642 [0:112, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<112x16x1xf32>
-    %648 = stablehlo.constant dense<0x00000000> : tensor<f32>
-    %649 = "stablehlo.pad"(%647, %648) {edge_padding_low = array<i64: 16, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<112x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %650 = stablehlo.multiply %643, %649 : tensor<128x16x1xf32>
-    %651 = stablehlo.add %642, %650 : tensor<128x16x1xf32>
-    %652 = stablehlo.multiply %643, %646 : tensor<128x16x1xf32>
-    %653 = stablehlo.slice %652 [0:96, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<96x16x1xf32>
-    %654 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %655 = "stablehlo.pad"(%653, %654) {edge_padding_low = array<i64: 32, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<96x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %656 = stablehlo.slice %651 [0:96, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<96x16x1xf32>
-    %657 = stablehlo.constant dense<0x00000000> : tensor<f32>
-    %658 = "stablehlo.pad"(%656, %657) {edge_padding_low = array<i64: 32, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<96x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %659 = stablehlo.multiply %652, %658 : tensor<128x16x1xf32>
-    %660 = stablehlo.add %651, %659 : tensor<128x16x1xf32>
-    %661 = stablehlo.multiply %652, %655 : tensor<128x16x1xf32>
-    %662 = stablehlo.slice %661 [0:64, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<64x16x1xf32>
-    %663 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %664 = "stablehlo.pad"(%662, %663) {edge_padding_low = array<i64: 64, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<64x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %665 = stablehlo.slice %660 [0:64, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<64x16x1xf32>
-    %666 = stablehlo.constant dense<0x00000000> : tensor<f32>
-    %667 = "stablehlo.pad"(%665, %666) {edge_padding_low = array<i64: 64, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<64x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %668 = stablehlo.multiply %661, %667 : tensor<128x16x1xf32>
-    %669 = stablehlo.add %660, %668 : tensor<128x16x1xf32>
-    %670 = stablehlo.multiply %661, %664 : tensor<128x16x1xf32>
-    %671 = stablehlo.broadcast_in_dim %43, dims = [1, 2] : (tensor<16x1xf32>) -> tensor<128x16x1xf32>
-    %672 = stablehlo.multiply %670, %671 : tensor<128x16x1xf32>
-    %673 = stablehlo.add %672, %669 : tensor<128x16x1xf32>
-    %674 = stablehlo.reshape %673 : (tensor<128x16x1xf32>) -> tensor<128x16xf32>
-    %675 = stablehlo.slice %673 [127:128, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<1x16x1xf32>
-    %676 = stablehlo.reshape %675 : (tensor<1x16x1xf32>) -> tensor<16x1xf32>
-    %677 = stablehlo.slice %593 [128:256, 0:16, 0:1] : (tensor<256x16x1xf32>) -> tensor<128x16x1xf32>
-    %678 = stablehlo.slice %604 [128:256, 0:16, 0:1] : (tensor<256x16x1xf32>) -> tensor<128x16x1xf32>
-    %679 = stablehlo.exponential %677 : tensor<128x16x1xf32>
-    %680 = stablehlo.slice %679 [0:127, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<127x16x1xf32>
-    %681 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %682 = "stablehlo.pad"(%680, %681) {edge_padding_low = array<i64: 1, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<127x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %683 = stablehlo.slice %678 [0:127, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<127x16x1xf32>
-    %684 = stablehlo.constant dense<0x00000000> : tensor<f32>
-    %685 = "stablehlo.pad"(%683, %684) {edge_padding_low = array<i64: 1, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<127x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %686 = stablehlo.multiply %679, %685 : tensor<128x16x1xf32>
-    %687 = stablehlo.add %678, %686 : tensor<128x16x1xf32>
-    %688 = stablehlo.multiply %679, %682 : tensor<128x16x1xf32>
-    %689 = stablehlo.slice %688 [0:126, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<126x16x1xf32>
-    %690 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %691 = "stablehlo.pad"(%689, %690) {edge_padding_low = array<i64: 2, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<126x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %692 = stablehlo.slice %687 [0:126, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<126x16x1xf32>
-    %693 = stablehlo.constant dense<0x00000000> : tensor<f32>
-    %694 = "stablehlo.pad"(%692, %693) {edge_padding_low = array<i64: 2, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<126x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %695 = stablehlo.multiply %688, %694 : tensor<128x16x1xf32>
-    %696 = stablehlo.add %687, %695 : tensor<128x16x1xf32>
-    %697 = stablehlo.multiply %688, %691 : tensor<128x16x1xf32>
-    %698 = stablehlo.slice %697 [0:124, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<124x16x1xf32>
-    %699 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %700 = "stablehlo.pad"(%698, %699) {edge_padding_low = array<i64: 4, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<124x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %701 = stablehlo.slice %696 [0:124, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<124x16x1xf32>
-    %702 = stablehlo.constant dense<0x00000000> : tensor<f32>
-    %703 = "stablehlo.pad"(%701, %702) {edge_padding_low = array<i64: 4, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<124x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %704 = stablehlo.multiply %697, %703 : tensor<128x16x1xf32>
-    %705 = stablehlo.add %696, %704 : tensor<128x16x1xf32>
-    %706 = stablehlo.multiply %697, %700 : tensor<128x16x1xf32>
-    %707 = stablehlo.slice %706 [0:120, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<120x16x1xf32>
-    %708 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %709 = "stablehlo.pad"(%707, %708) {edge_padding_low = array<i64: 8, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<120x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %710 = stablehlo.slice %705 [0:120, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<120x16x1xf32>
-    %711 = stablehlo.constant dense<0x00000000> : tensor<f32>
-    %712 = "stablehlo.pad"(%710, %711) {edge_padding_low = array<i64: 8, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<120x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %713 = stablehlo.multiply %706, %712 : tensor<128x16x1xf32>
-    %714 = stablehlo.add %705, %713 : tensor<128x16x1xf32>
-    %715 = stablehlo.multiply %706, %709 : tensor<128x16x1xf32>
-    %716 = stablehlo.slice %715 [0:112, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<112x16x1xf32>
-    %717 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %718 = "stablehlo.pad"(%716, %717) {edge_padding_low = array<i64: 16, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<112x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %719 = stablehlo.slice %714 [0:112, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<112x16x1xf32>
-    %720 = stablehlo.constant dense<0x00000000> : tensor<f32>
-    %721 = "stablehlo.pad"(%719, %720) {edge_padding_low = array<i64: 16, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<112x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %722 = stablehlo.multiply %715, %721 : tensor<128x16x1xf32>
-    %723 = stablehlo.add %714, %722 : tensor<128x16x1xf32>
-    %724 = stablehlo.multiply %715, %718 : tensor<128x16x1xf32>
-    %725 = stablehlo.slice %724 [0:96, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<96x16x1xf32>
-    %726 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %727 = "stablehlo.pad"(%725, %726) {edge_padding_low = array<i64: 32, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<96x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %728 = stablehlo.slice %723 [0:96, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<96x16x1xf32>
-    %729 = stablehlo.constant dense<0x00000000> : tensor<f32>
-    %730 = "stablehlo.pad"(%728, %729) {edge_padding_low = array<i64: 32, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<96x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %731 = stablehlo.multiply %724, %730 : tensor<128x16x1xf32>
-    %732 = stablehlo.add %723, %731 : tensor<128x16x1xf32>
-    %733 = stablehlo.multiply %724, %727 : tensor<128x16x1xf32>
-    %734 = stablehlo.slice %733 [0:64, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<64x16x1xf32>
-    %735 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %736 = "stablehlo.pad"(%734, %735) {edge_padding_low = array<i64: 64, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<64x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %737 = stablehlo.slice %732 [0:64, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<64x16x1xf32>
-    %738 = stablehlo.constant dense<0x00000000> : tensor<f32>
-    %739 = "stablehlo.pad"(%737, %738) {edge_padding_low = array<i64: 64, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<64x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
-    %740 = stablehlo.multiply %733, %739 : tensor<128x16x1xf32>
-    %741 = stablehlo.add %732, %740 : tensor<128x16x1xf32>
-    %742 = stablehlo.multiply %733, %736 : tensor<128x16x1xf32>
-    %743 = stablehlo.broadcast_in_dim %676, dims = [1, 2] : (tensor<16x1xf32>) -> tensor<128x16x1xf32>
-    %744 = stablehlo.multiply %742, %743 : tensor<128x16x1xf32>
-    %745 = stablehlo.add %744, %741 : tensor<128x16x1xf32>
-    %746 = stablehlo.reshape %745 : (tensor<128x16x1xf32>) -> tensor<128x16xf32>
-    %747 = stablehlo.slice %745 [127:128, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<1x16x1xf32>
-    %748 = stablehlo.reshape %747 : (tensor<1x16x1xf32>) -> tensor<16x1xf32>
-    %749 = stablehlo.concatenate %674, %746, dim = 0 : (tensor<128x16xf32>, tensor<128x16xf32>) -> tensor<256x16xf32>
-    %750 = stablehlo.reshape %749 : (tensor<256x16xf32>) -> tensor<256x16xf32>
-    %751 = stablehlo.multiply %750, %507 : tensor<256x16xf32>
-    %752 = stablehlo.dot_general %751, %arg50, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<16x16xf32>) -> tensor<256x16xf32>
-    %753 = stablehlo.broadcast_in_dim %arg51, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
-    %754 = stablehlo.add %752, %753 : tensor<256x16xf32>
-    %755 = stablehlo.add %474, %754 : tensor<256x16xf32>
-    %756 = stablehlo.broadcast_in_dim %3, dims = [] : (tensor<f32>) -> tensor<16xf32>
-    %757 = stablehlo.add %arg39, %756 : tensor<16xf32>
-    %758 = stablehlo.multiply %755, %755 : tensor<256x16xf32>
-    %759 = stablehlo.reduce(%758 init: %2) applies stablehlo.add across dimensions = [1] : (tensor<256x16xf32>, tensor<f32>) -> tensor<256xf32>
-    %760 = stablehlo.broadcast_in_dim %7, dims = [] : (tensor<f32>) -> tensor<256xf32>
-    %761 = stablehlo.divide %759, %760 : tensor<256xf32>
-    %762 = stablehlo.broadcast_in_dim %6, dims = [] : (tensor<f32>) -> tensor<256xf32>
-    %763 = stablehlo.add %761, %762 : tensor<256xf32>
-    %764 = stablehlo.rsqrt %763 : tensor<256xf32>
-    %765 = stablehlo.broadcast_in_dim %764, dims = [0] : (tensor<256xf32>) -> tensor<256x16xf32>
-    %766 = stablehlo.multiply %755, %765 : tensor<256x16xf32>
-    %767 = stablehlo.broadcast_in_dim %757, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
-    %768 = stablehlo.multiply %766, %767 : tensor<256x16xf32>
-    %769 = stablehlo.dot_general %768, %arg37, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<8x16xf32>) -> tensor<256x8xf32>
-    %770 = stablehlo.broadcast_in_dim %arg42, dims = [1] : (tensor<8xf32>) -> tensor<256x8xf32>
-    %771 = stablehlo.add %769, %770 : tensor<256x8xf32>
-    %772 = stablehlo.dot_general %768, %arg40, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<8x16xf32>) -> tensor<256x8xf32>
-    %773 = stablehlo.broadcast_in_dim %arg43, dims = [1] : (tensor<8xf32>) -> tensor<256x8xf32>
-    %774 = stablehlo.add %772, %773 : tensor<256x8xf32>
-    %775 = stablehlo.constant dense<0x3F4C422A> : tensor<f32>
-    %776 = stablehlo.broadcast_in_dim %775, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
-    %777 = stablehlo.constant dense<0x3D372713> : tensor<f32>
-    %778 = stablehlo.broadcast_in_dim %777, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
-    %779 = stablehlo.constant dense<0x3F000000> : tensor<f32>
-    %780 = stablehlo.broadcast_in_dim %779, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
-    %781 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %782 = stablehlo.broadcast_in_dim %781, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
-    %783 = stablehlo.multiply %771, %771 : tensor<256x8xf32>
-    %784 = stablehlo.multiply %783, %771 : tensor<256x8xf32>
-    %785 = stablehlo.multiply %778, %784 : tensor<256x8xf32>
-    %786 = stablehlo.add %771, %785 : tensor<256x8xf32>
-    %787 = stablehlo.multiply %776, %786 : tensor<256x8xf32>
-    %788 = stablehlo.tanh %787 : tensor<256x8xf32>
-    %789 = stablehlo.add %782, %788 : tensor<256x8xf32>
-    %790 = stablehlo.multiply %780, %771 : tensor<256x8xf32>
-    %791 = stablehlo.multiply %790, %789 : tensor<256x8xf32>
-    %792 = stablehlo.multiply %791, %774 : tensor<256x8xf32>
-    %793 = stablehlo.dot_general %792, %arg36, contracting_dims = [1] x [1] : (tensor<256x8xf32>, tensor<16x8xf32>) -> tensor<256x16xf32>
-    %794 = stablehlo.broadcast_in_dim %arg41, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
-    %795 = stablehlo.add %793, %794 : tensor<256x16xf32>
-    %796 = stablehlo.add %755, %795 : tensor<256x16xf32>
-    %797 = stablehlo.broadcast_in_dim %3, dims = [] : (tensor<f32>) -> tensor<16xf32>
-    %798 = stablehlo.add %arg59, %797 : tensor<16xf32>
-    %799 = stablehlo.multiply %796, %796 : tensor<256x16xf32>
-    %800 = stablehlo.reduce(%799 init: %2) applies stablehlo.add across dimensions = [1] : (tensor<256x16xf32>, tensor<f32>) -> tensor<256xf32>
-    %801 = stablehlo.broadcast_in_dim %7, dims = [] : (tensor<f32>) -> tensor<256xf32>
-    %802 = stablehlo.divide %800, %801 : tensor<256xf32>
-    %803 = stablehlo.broadcast_in_dim %6, dims = [] : (tensor<f32>) -> tensor<256xf32>
-    %804 = stablehlo.add %802, %803 : tensor<256xf32>
-    %805 = stablehlo.rsqrt %804 : tensor<256xf32>
-    %806 = stablehlo.broadcast_in_dim %805, dims = [0] : (tensor<256xf32>) -> tensor<256x16xf32>
-    %807 = stablehlo.multiply %796, %806 : tensor<256x16xf32>
-    %808 = stablehlo.broadcast_in_dim %798, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
-    %809 = stablehlo.multiply %807, %808 : tensor<256x16xf32>
-    %810 = stablehlo.dot_general %809, %arg64, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<16x16xf32>) -> tensor<256x16xf32>
-    %811 = stablehlo.reshape %810 : (tensor<256x16xf32>) -> tensor<256x2x8xf32>
-    %812 = stablehlo.dot_general %809, %arg62, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<8x16xf32>) -> tensor<256x8xf32>
-    %813 = stablehlo.reshape %812 : (tensor<256x8xf32>) -> tensor<256x1x8xf32>
-    %814 = stablehlo.dot_general %809, %arg65, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<8x16xf32>) -> tensor<256x8xf32>
-    %815 = stablehlo.reshape %814 : (tensor<256x8xf32>) -> tensor<256x1x8xf32>
-    %816 = stablehlo.slice %811 [0:256, 0:2, 0:4] : (tensor<256x2x8xf32>) -> tensor<256x2x4xf32>
-    %817 = stablehlo.slice %811 [0:256, 0:2, 4:8] : (tensor<256x2x8xf32>) -> tensor<256x2x4xf32>
-    %818 = stablehlo.broadcast_in_dim %20, dims = [0, 2] : (tensor<256x4xf32>) -> tensor<256x2x4xf32>
-    %819 = stablehlo.broadcast_in_dim %21, dims = [0, 2] : (tensor<256x4xf32>) -> tensor<256x2x4xf32>
-    %820 = stablehlo.multiply %816, %818 : tensor<256x2x4xf32>
-    %821 = stablehlo.slice %816 [0:256, 0:2, 0:2] : (tensor<256x2x4xf32>) -> tensor<256x2x2xf32>
-    %822 = stablehlo.slice %816 [0:256, 0:2, 2:4] : (tensor<256x2x4xf32>) -> tensor<256x2x2xf32>
-    %823 = stablehlo.negate %822 : tensor<256x2x2xf32>
-    %824 = stablehlo.concatenate %823, %821, dim = 2 : (tensor<256x2x2xf32>, tensor<256x2x2xf32>) -> tensor<256x2x4xf32>
-    %825 = stablehlo.multiply %824, %819 : tensor<256x2x4xf32>
-    %826 = stablehlo.add %820, %825 : tensor<256x2x4xf32>
-    %827 = stablehlo.concatenate %826, %817, dim = 2 : (tensor<256x2x4xf32>, tensor<256x2x4xf32>) -> tensor<256x2x8xf32>
-    %828 = stablehlo.slice %813 [0:256, 0:1, 0:4] : (tensor<256x1x8xf32>) -> tensor<256x1x4xf32>
-    %829 = stablehlo.slice %813 [0:256, 0:1, 4:8] : (tensor<256x1x8xf32>) -> tensor<256x1x4xf32>
-    %830 = stablehlo.broadcast_in_dim %20, dims = [0, 2] : (tensor<256x4xf32>) -> tensor<256x1x4xf32>
-    %831 = stablehlo.broadcast_in_dim %21, dims = [0, 2] : (tensor<256x4xf32>) -> tensor<256x1x4xf32>
-    %832 = stablehlo.multiply %828, %830 : tensor<256x1x4xf32>
-    %833 = stablehlo.slice %828 [0:256, 0:1, 0:2] : (tensor<256x1x4xf32>) -> tensor<256x1x2xf32>
-    %834 = stablehlo.slice %828 [0:256, 0:1, 2:4] : (tensor<256x1x4xf32>) -> tensor<256x1x2xf32>
-    %835 = stablehlo.negate %834 : tensor<256x1x2xf32>
-    %836 = stablehlo.concatenate %835, %833, dim = 2 : (tensor<256x1x2xf32>, tensor<256x1x2xf32>) -> tensor<256x1x4xf32>
-    %837 = stablehlo.multiply %836, %831 : tensor<256x1x4xf32>
-    %838 = stablehlo.add %832, %837 : tensor<256x1x4xf32>
-    %839 = stablehlo.concatenate %838, %829, dim = 2 : (tensor<256x1x4xf32>, tensor<256x1x4xf32>) -> tensor<256x1x8xf32>
-    %840 = stablehlo.reshape %839 : (tensor<256x1x8xf32>) -> tensor<1x256x1x8xf32>
-    %841 = stablehlo.dynamic_update_slice %411, %840, %11, %9, %9, %9 : (tensor<2x256x1x8xf32>, tensor<1x256x1x8xf32>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<2x256x1x8xf32>
-    %842 = stablehlo.reshape %815 : (tensor<256x1x8xf32>) -> tensor<1x256x1x8xf32>
-    %843 = stablehlo.dynamic_update_slice %413, %842, %11, %9, %9, %9 : (tensor<2x256x1x8xf32>, tensor<1x256x1x8xf32>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<2x256x1x8xf32>
-    %844 = stablehlo.reshape %827 : (tensor<256x2x8xf32>) -> tensor<256x1x2x8xf32>
-    %845 = stablehlo.dot_general %844, %839, batching_dims = [1] x [1], contracting_dims = [3] x [2] : (tensor<256x1x2x8xf32>, tensor<256x1x8xf32>) -> tensor<1x256x2x256xf32>
-    %846 = stablehlo.broadcast_in_dim %8, dims = [] : (tensor<f32>) -> tensor<1x256x2x256xf32>
-    %847 = stablehlo.multiply %845, %846 : tensor<1x256x2x256xf32>
-    %848 = stablehlo.broadcast_in_dim %34, dims = [1, 3] : (tensor<256x256xf32>) -> tensor<1x256x2x256xf32>
-    %849 = stablehlo.add %847, %848 : tensor<1x256x2x256xf32>
-    %850 = stablehlo.reduce(%849 init: %4) applies stablehlo.maximum across dimensions = [3] : (tensor<1x256x2x256xf32>, tensor<f32>) -> tensor<1x256x2xf32>
-    %851 = stablehlo.broadcast_in_dim %850, dims = [0, 1, 2] : (tensor<1x256x2xf32>) -> tensor<1x256x2x256xf32>
-    %852 = stablehlo.subtract %849, %851 : tensor<1x256x2x256xf32>
-    %853 = stablehlo.exponential %852 : tensor<1x256x2x256xf32>
-    %854 = stablehlo.reduce(%853 init: %2) applies stablehlo.add across dimensions = [3] : (tensor<1x256x2x256xf32>, tensor<f32>) -> tensor<1x256x2xf32>
-    %855 = stablehlo.broadcast_in_dim %854, dims = [0, 1, 2] : (tensor<1x256x2xf32>) -> tensor<1x256x2x256xf32>
-    %856 = stablehlo.divide %853, %855 : tensor<1x256x2x256xf32>
-    %857 = stablehlo.dot_general %856, %815, batching_dims = [0] x [1], contracting_dims = [3] x [0] : (tensor<1x256x2x256xf32>, tensor<256x1x8xf32>) -> tensor<1x256x2x8xf32>
-    %858 = stablehlo.transpose %857, dims = [1, 0, 2, 3] : (tensor<1x256x2x8xf32>) -> tensor<256x1x2x8xf32>
-    %859 = stablehlo.reshape %858 : (tensor<256x1x2x8xf32>) -> tensor<256x16xf32>
-    %860 = stablehlo.dot_general %859, %arg63, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<16x16xf32>) -> tensor<256x16xf32>
-    %861 = stablehlo.broadcast_in_dim %arg66, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
-    %862 = stablehlo.add %860, %861 : tensor<256x16xf32>
-    %863 = stablehlo.add %796, %862 : tensor<256x16xf32>
-    %864 = stablehlo.broadcast_in_dim %3, dims = [] : (tensor<f32>) -> tensor<16xf32>
-    %865 = stablehlo.add %arg60, %864 : tensor<16xf32>
-    %866 = stablehlo.multiply %863, %863 : tensor<256x16xf32>
-    %867 = stablehlo.reduce(%866 init: %2) applies stablehlo.add across dimensions = [1] : (tensor<256x16xf32>, tensor<f32>) -> tensor<256xf32>
-    %868 = stablehlo.broadcast_in_dim %7, dims = [] : (tensor<f32>) -> tensor<256xf32>
-    %869 = stablehlo.divide %867, %868 : tensor<256xf32>
-    %870 = stablehlo.broadcast_in_dim %6, dims = [] : (tensor<f32>) -> tensor<256xf32>
-    %871 = stablehlo.add %869, %870 : tensor<256xf32>
-    %872 = stablehlo.rsqrt %871 : tensor<256xf32>
-    %873 = stablehlo.broadcast_in_dim %872, dims = [0] : (tensor<256xf32>) -> tensor<256x16xf32>
-    %874 = stablehlo.multiply %863, %873 : tensor<256x16xf32>
-    %875 = stablehlo.broadcast_in_dim %865, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
-    %876 = stablehlo.multiply %874, %875 : tensor<256x16xf32>
-    %877 = stablehlo.dot_general %876, %arg58, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<8x16xf32>) -> tensor<256x8xf32>
-    %878 = stablehlo.broadcast_in_dim %arg68, dims = [1] : (tensor<8xf32>) -> tensor<256x8xf32>
-    %879 = stablehlo.add %877, %878 : tensor<256x8xf32>
-    %880 = stablehlo.dot_general %876, %arg61, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<8x16xf32>) -> tensor<256x8xf32>
-    %881 = stablehlo.broadcast_in_dim %arg69, dims = [1] : (tensor<8xf32>) -> tensor<256x8xf32>
-    %882 = stablehlo.add %880, %881 : tensor<256x8xf32>
-    %883 = stablehlo.constant dense<0x3F4C422A> : tensor<f32>
-    %884 = stablehlo.broadcast_in_dim %883, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
-    %885 = stablehlo.constant dense<0x3D372713> : tensor<f32>
-    %886 = stablehlo.broadcast_in_dim %885, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
-    %887 = stablehlo.constant dense<0x3F000000> : tensor<f32>
-    %888 = stablehlo.broadcast_in_dim %887, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
-    %889 = stablehlo.constant dense<0x3F800000> : tensor<f32>
-    %890 = stablehlo.broadcast_in_dim %889, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
-    %891 = stablehlo.multiply %879, %879 : tensor<256x8xf32>
-    %892 = stablehlo.multiply %891, %879 : tensor<256x8xf32>
-    %893 = stablehlo.multiply %886, %892 : tensor<256x8xf32>
-    %894 = stablehlo.add %879, %893 : tensor<256x8xf32>
-    %895 = stablehlo.multiply %884, %894 : tensor<256x8xf32>
-    %896 = stablehlo.tanh %895 : tensor<256x8xf32>
-    %897 = stablehlo.add %890, %896 : tensor<256x8xf32>
-    %898 = stablehlo.multiply %888, %879 : tensor<256x8xf32>
-    %899 = stablehlo.multiply %898, %897 : tensor<256x8xf32>
-    %900 = stablehlo.multiply %899, %882 : tensor<256x8xf32>
-    %901 = stablehlo.dot_general %900, %arg57, contracting_dims = [1] x [1] : (tensor<256x8xf32>, tensor<16x8xf32>) -> tensor<256x16xf32>
-    %902 = stablehlo.broadcast_in_dim %arg67, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
-    %903 = stablehlo.add %901, %902 : tensor<256x16xf32>
-    %904 = stablehlo.add %863, %903 : tensor<256x16xf32>
-    %905 = stablehlo.broadcast_in_dim %3, dims = [] : (tensor<f32>) -> tensor<16xf32>
-    %906 = stablehlo.add %arg1, %905 : tensor<16xf32>
-    %907 = stablehlo.multiply %904, %904 : tensor<256x16xf32>
-    %908 = stablehlo.reduce(%907 init: %2) applies stablehlo.add across dimensions = [1] : (tensor<256x16xf32>, tensor<f32>) -> tensor<256xf32>
-    %909 = stablehlo.broadcast_in_dim %7, dims = [] : (tensor<f32>) -> tensor<256xf32>
-    %910 = stablehlo.divide %908, %909 : tensor<256xf32>
-    %911 = stablehlo.broadcast_in_dim %6, dims = [] : (tensor<f32>) -> tensor<256xf32>
-    %912 = stablehlo.add %910, %911 : tensor<256xf32>
-    %913 = stablehlo.rsqrt %912 : tensor<256xf32>
-    %914 = stablehlo.broadcast_in_dim %913, dims = [0] : (tensor<256xf32>) -> tensor<256x16xf32>
-    %915 = stablehlo.multiply %904, %914 : tensor<256x16xf32>
-    %916 = stablehlo.broadcast_in_dim %906, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
-    %917 = stablehlo.multiply %915, %916 : tensor<256x16xf32>
-    %918 = stablehlo.constant dense<1> : tensor<i32>
-    %919 = stablehlo.subtract %arg72, %918 : tensor<i32>
-    %920 = stablehlo.dynamic_slice %917, %919, %9, sizes = [1, 16] : (tensor<256x16xf32>, tensor<i32>, tensor<i32>) -> tensor<1x16xf32>
-    %921 = stablehlo.reshape %920 : (tensor<1x16xf32>) -> tensor<16xf32>
-    %922 = stablehlo.dot_general %921, %arg0, contracting_dims = [0] x [1] : (tensor<16xf32>, tensor<40x16xf32>) -> tensor<40xf32>
-    %923 = stablehlo.constant dense<0x41F00000> : tensor<f32>
-    %924 = stablehlo.broadcast_in_dim %923, dims = [] : (tensor<f32>) -> tensor<40xf32>
-    %925 = stablehlo.divide %922, %924 : tensor<40xf32>
-    %926 = stablehlo.tanh %925 : tensor<40xf32>
-    %927 = stablehlo.multiply %926, %924 : tensor<40xf32>
-    %928 = stablehlo.constant dense<0> : tensor<i32>
-    %929 = stablehlo.constant dense<0> : tensor<i32>
-    %930 = stablehlo.reshape %318 : (tensor<16x1xf32>) -> tensor<1x16x1xf32>
-    %931 = stablehlo.reshape %109 : (tensor<3x16xf32>) -> tensor<1x3x16xf32>
-    %932 = stablehlo.dynamic_update_slice %arg73, %930, %929, %928, %928 : (tensor<2x16x1xf32>, tensor<1x16x1xf32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<2x16x1xf32>
-    %933 = stablehlo.dynamic_update_slice %arg74, %931, %929, %928, %928 : (tensor<2x3x16xf32>, tensor<1x3x16xf32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<2x3x16xf32>
-    %934 = stablehlo.constant dense<1> : tensor<i32>
-    %935 = stablehlo.reshape %748 : (tensor<16x1xf32>) -> tensor<1x16x1xf32>
-    %936 = stablehlo.reshape %539 : (tensor<3x16xf32>) -> tensor<1x3x16xf32>
-    %937 = stablehlo.dynamic_update_slice %932, %935, %934, %928, %928 : (tensor<2x16x1xf32>, tensor<1x16x1xf32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<2x16x1xf32>
-    %938 = stablehlo.dynamic_update_slice %933, %936, %934, %928, %928 : (tensor<2x3x16xf32>, tensor<1x3x16xf32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<2x3x16xf32>
-    return %927, %841, %843, %937, %938 : tensor<40xf32>, tensor<2x256x1x8xf32>, tensor<2x256x1x8xf32>, tensor<2x16x1xf32>, tensor<2x3x16xf32>
+    %619 = stablehlo.broadcast_in_dim %618, dims = [] : (tensor<f32>) -> tensor<256x16x1xf32>
+    %620 = stablehlo.subtract %619, %617 : tensor<256x16x1xf32>
+    %621 = stablehlo.sqrt %620 : tensor<256x16x1xf32>
+    %622 = stablehlo.multiply %547, %562 : tensor<256x16xf32>
+    %623 = stablehlo.reshape %622 : (tensor<256x16xf32>) -> tensor<256x16x1xf32>
+    %624 = stablehlo.multiply %623, %621 : tensor<256x16x1xf32>
+    %625 = stablehlo.slice %613 [0:128, 0:16, 0:1] : (tensor<256x16x1xf32>) -> tensor<128x16x1xf32>
+    %626 = stablehlo.slice %624 [0:128, 0:16, 0:1] : (tensor<256x16x1xf32>) -> tensor<128x16x1xf32>
+    %627 = stablehlo.exponential %625 : tensor<128x16x1xf32>
+    %628 = stablehlo.slice %627 [0:127, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<127x16x1xf32>
+    %629 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %630 = "stablehlo.pad"(%628, %629) {edge_padding_low = array<i64: 1, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<127x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %631 = stablehlo.slice %626 [0:127, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<127x16x1xf32>
+    %632 = stablehlo.constant dense<0x00000000> : tensor<f32>
+    %633 = "stablehlo.pad"(%631, %632) {edge_padding_low = array<i64: 1, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<127x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %634 = stablehlo.multiply %627, %633 : tensor<128x16x1xf32>
+    %635 = stablehlo.add %626, %634 : tensor<128x16x1xf32>
+    %636 = stablehlo.multiply %627, %630 : tensor<128x16x1xf32>
+    %637 = stablehlo.slice %636 [0:126, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<126x16x1xf32>
+    %638 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %639 = "stablehlo.pad"(%637, %638) {edge_padding_low = array<i64: 2, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<126x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %640 = stablehlo.slice %635 [0:126, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<126x16x1xf32>
+    %641 = stablehlo.constant dense<0x00000000> : tensor<f32>
+    %642 = "stablehlo.pad"(%640, %641) {edge_padding_low = array<i64: 2, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<126x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %643 = stablehlo.multiply %636, %642 : tensor<128x16x1xf32>
+    %644 = stablehlo.add %635, %643 : tensor<128x16x1xf32>
+    %645 = stablehlo.multiply %636, %639 : tensor<128x16x1xf32>
+    %646 = stablehlo.slice %645 [0:124, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<124x16x1xf32>
+    %647 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %648 = "stablehlo.pad"(%646, %647) {edge_padding_low = array<i64: 4, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<124x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %649 = stablehlo.slice %644 [0:124, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<124x16x1xf32>
+    %650 = stablehlo.constant dense<0x00000000> : tensor<f32>
+    %651 = "stablehlo.pad"(%649, %650) {edge_padding_low = array<i64: 4, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<124x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %652 = stablehlo.multiply %645, %651 : tensor<128x16x1xf32>
+    %653 = stablehlo.add %644, %652 : tensor<128x16x1xf32>
+    %654 = stablehlo.multiply %645, %648 : tensor<128x16x1xf32>
+    %655 = stablehlo.slice %654 [0:120, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<120x16x1xf32>
+    %656 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %657 = "stablehlo.pad"(%655, %656) {edge_padding_low = array<i64: 8, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<120x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %658 = stablehlo.slice %653 [0:120, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<120x16x1xf32>
+    %659 = stablehlo.constant dense<0x00000000> : tensor<f32>
+    %660 = "stablehlo.pad"(%658, %659) {edge_padding_low = array<i64: 8, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<120x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %661 = stablehlo.multiply %654, %660 : tensor<128x16x1xf32>
+    %662 = stablehlo.add %653, %661 : tensor<128x16x1xf32>
+    %663 = stablehlo.multiply %654, %657 : tensor<128x16x1xf32>
+    %664 = stablehlo.slice %663 [0:112, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<112x16x1xf32>
+    %665 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %666 = "stablehlo.pad"(%664, %665) {edge_padding_low = array<i64: 16, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<112x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %667 = stablehlo.slice %662 [0:112, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<112x16x1xf32>
+    %668 = stablehlo.constant dense<0x00000000> : tensor<f32>
+    %669 = "stablehlo.pad"(%667, %668) {edge_padding_low = array<i64: 16, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<112x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %670 = stablehlo.multiply %663, %669 : tensor<128x16x1xf32>
+    %671 = stablehlo.add %662, %670 : tensor<128x16x1xf32>
+    %672 = stablehlo.multiply %663, %666 : tensor<128x16x1xf32>
+    %673 = stablehlo.slice %672 [0:96, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<96x16x1xf32>
+    %674 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %675 = "stablehlo.pad"(%673, %674) {edge_padding_low = array<i64: 32, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<96x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %676 = stablehlo.slice %671 [0:96, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<96x16x1xf32>
+    %677 = stablehlo.constant dense<0x00000000> : tensor<f32>
+    %678 = "stablehlo.pad"(%676, %677) {edge_padding_low = array<i64: 32, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<96x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %679 = stablehlo.multiply %672, %678 : tensor<128x16x1xf32>
+    %680 = stablehlo.add %671, %679 : tensor<128x16x1xf32>
+    %681 = stablehlo.multiply %672, %675 : tensor<128x16x1xf32>
+    %682 = stablehlo.slice %681 [0:64, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<64x16x1xf32>
+    %683 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %684 = "stablehlo.pad"(%682, %683) {edge_padding_low = array<i64: 64, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<64x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %685 = stablehlo.slice %680 [0:64, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<64x16x1xf32>
+    %686 = stablehlo.constant dense<0x00000000> : tensor<f32>
+    %687 = "stablehlo.pad"(%685, %686) {edge_padding_low = array<i64: 64, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<64x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %688 = stablehlo.multiply %681, %687 : tensor<128x16x1xf32>
+    %689 = stablehlo.add %680, %688 : tensor<128x16x1xf32>
+    %690 = stablehlo.multiply %681, %684 : tensor<128x16x1xf32>
+    %691 = stablehlo.broadcast_in_dim %43, dims = [1, 2] : (tensor<16x1xf32>) -> tensor<128x16x1xf32>
+    %692 = stablehlo.multiply %690, %691 : tensor<128x16x1xf32>
+    %693 = stablehlo.add %692, %689 : tensor<128x16x1xf32>
+    %694 = stablehlo.reshape %693 : (tensor<128x16x1xf32>) -> tensor<128x16xf32>
+    %695 = stablehlo.slice %693 [127:128, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<1x16x1xf32>
+    %696 = stablehlo.reshape %695 : (tensor<1x16x1xf32>) -> tensor<16x1xf32>
+    %697 = stablehlo.slice %613 [128:256, 0:16, 0:1] : (tensor<256x16x1xf32>) -> tensor<128x16x1xf32>
+    %698 = stablehlo.slice %624 [128:256, 0:16, 0:1] : (tensor<256x16x1xf32>) -> tensor<128x16x1xf32>
+    %699 = stablehlo.exponential %697 : tensor<128x16x1xf32>
+    %700 = stablehlo.slice %699 [0:127, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<127x16x1xf32>
+    %701 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %702 = "stablehlo.pad"(%700, %701) {edge_padding_low = array<i64: 1, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<127x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %703 = stablehlo.slice %698 [0:127, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<127x16x1xf32>
+    %704 = stablehlo.constant dense<0x00000000> : tensor<f32>
+    %705 = "stablehlo.pad"(%703, %704) {edge_padding_low = array<i64: 1, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<127x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %706 = stablehlo.multiply %699, %705 : tensor<128x16x1xf32>
+    %707 = stablehlo.add %698, %706 : tensor<128x16x1xf32>
+    %708 = stablehlo.multiply %699, %702 : tensor<128x16x1xf32>
+    %709 = stablehlo.slice %708 [0:126, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<126x16x1xf32>
+    %710 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %711 = "stablehlo.pad"(%709, %710) {edge_padding_low = array<i64: 2, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<126x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %712 = stablehlo.slice %707 [0:126, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<126x16x1xf32>
+    %713 = stablehlo.constant dense<0x00000000> : tensor<f32>
+    %714 = "stablehlo.pad"(%712, %713) {edge_padding_low = array<i64: 2, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<126x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %715 = stablehlo.multiply %708, %714 : tensor<128x16x1xf32>
+    %716 = stablehlo.add %707, %715 : tensor<128x16x1xf32>
+    %717 = stablehlo.multiply %708, %711 : tensor<128x16x1xf32>
+    %718 = stablehlo.slice %717 [0:124, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<124x16x1xf32>
+    %719 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %720 = "stablehlo.pad"(%718, %719) {edge_padding_low = array<i64: 4, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<124x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %721 = stablehlo.slice %716 [0:124, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<124x16x1xf32>
+    %722 = stablehlo.constant dense<0x00000000> : tensor<f32>
+    %723 = "stablehlo.pad"(%721, %722) {edge_padding_low = array<i64: 4, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<124x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %724 = stablehlo.multiply %717, %723 : tensor<128x16x1xf32>
+    %725 = stablehlo.add %716, %724 : tensor<128x16x1xf32>
+    %726 = stablehlo.multiply %717, %720 : tensor<128x16x1xf32>
+    %727 = stablehlo.slice %726 [0:120, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<120x16x1xf32>
+    %728 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %729 = "stablehlo.pad"(%727, %728) {edge_padding_low = array<i64: 8, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<120x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %730 = stablehlo.slice %725 [0:120, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<120x16x1xf32>
+    %731 = stablehlo.constant dense<0x00000000> : tensor<f32>
+    %732 = "stablehlo.pad"(%730, %731) {edge_padding_low = array<i64: 8, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<120x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %733 = stablehlo.multiply %726, %732 : tensor<128x16x1xf32>
+    %734 = stablehlo.add %725, %733 : tensor<128x16x1xf32>
+    %735 = stablehlo.multiply %726, %729 : tensor<128x16x1xf32>
+    %736 = stablehlo.slice %735 [0:112, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<112x16x1xf32>
+    %737 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %738 = "stablehlo.pad"(%736, %737) {edge_padding_low = array<i64: 16, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<112x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %739 = stablehlo.slice %734 [0:112, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<112x16x1xf32>
+    %740 = stablehlo.constant dense<0x00000000> : tensor<f32>
+    %741 = "stablehlo.pad"(%739, %740) {edge_padding_low = array<i64: 16, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<112x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %742 = stablehlo.multiply %735, %741 : tensor<128x16x1xf32>
+    %743 = stablehlo.add %734, %742 : tensor<128x16x1xf32>
+    %744 = stablehlo.multiply %735, %738 : tensor<128x16x1xf32>
+    %745 = stablehlo.slice %744 [0:96, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<96x16x1xf32>
+    %746 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %747 = "stablehlo.pad"(%745, %746) {edge_padding_low = array<i64: 32, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<96x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %748 = stablehlo.slice %743 [0:96, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<96x16x1xf32>
+    %749 = stablehlo.constant dense<0x00000000> : tensor<f32>
+    %750 = "stablehlo.pad"(%748, %749) {edge_padding_low = array<i64: 32, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<96x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %751 = stablehlo.multiply %744, %750 : tensor<128x16x1xf32>
+    %752 = stablehlo.add %743, %751 : tensor<128x16x1xf32>
+    %753 = stablehlo.multiply %744, %747 : tensor<128x16x1xf32>
+    %754 = stablehlo.slice %753 [0:64, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<64x16x1xf32>
+    %755 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %756 = "stablehlo.pad"(%754, %755) {edge_padding_low = array<i64: 64, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<64x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %757 = stablehlo.slice %752 [0:64, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<64x16x1xf32>
+    %758 = stablehlo.constant dense<0x00000000> : tensor<f32>
+    %759 = "stablehlo.pad"(%757, %758) {edge_padding_low = array<i64: 64, 0, 0>, edge_padding_high = array<i64: 0, 0, 0>, interior_padding = array<i64: 0, 0, 0>} : (tensor<64x16x1xf32>, tensor<f32>) -> tensor<128x16x1xf32>
+    %760 = stablehlo.multiply %753, %759 : tensor<128x16x1xf32>
+    %761 = stablehlo.add %752, %760 : tensor<128x16x1xf32>
+    %762 = stablehlo.multiply %753, %756 : tensor<128x16x1xf32>
+    %763 = stablehlo.broadcast_in_dim %696, dims = [1, 2] : (tensor<16x1xf32>) -> tensor<128x16x1xf32>
+    %764 = stablehlo.multiply %762, %763 : tensor<128x16x1xf32>
+    %765 = stablehlo.add %764, %761 : tensor<128x16x1xf32>
+    %766 = stablehlo.reshape %765 : (tensor<128x16x1xf32>) -> tensor<128x16xf32>
+    %767 = stablehlo.slice %765 [127:128, 0:16, 0:1] : (tensor<128x16x1xf32>) -> tensor<1x16x1xf32>
+    %768 = stablehlo.reshape %767 : (tensor<1x16x1xf32>) -> tensor<16x1xf32>
+    %769 = stablehlo.concatenate %694, %766, dim = 0 : (tensor<128x16xf32>, tensor<128x16xf32>) -> tensor<256x16xf32>
+    %770 = stablehlo.reshape %769 : (tensor<256x16xf32>) -> tensor<256x16xf32>
+    %771 = stablehlo.multiply %770, %517 : tensor<256x16xf32>
+    %772 = stablehlo.dot_general %771, %arg50, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<16x16xf32>) -> tensor<256x16xf32>
+    %773 = stablehlo.broadcast_in_dim %arg51, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
+    %774 = stablehlo.add %772, %773 : tensor<256x16xf32>
+    %775 = stablehlo.add %484, %774 : tensor<256x16xf32>
+    %776 = stablehlo.broadcast_in_dim %3, dims = [] : (tensor<f32>) -> tensor<16xf32>
+    %777 = stablehlo.add %arg39, %776 : tensor<16xf32>
+    %778 = stablehlo.multiply %775, %775 : tensor<256x16xf32>
+    %779 = stablehlo.reduce(%778 init: %2) applies stablehlo.add across dimensions = [1] : (tensor<256x16xf32>, tensor<f32>) -> tensor<256xf32>
+    %780 = stablehlo.broadcast_in_dim %7, dims = [] : (tensor<f32>) -> tensor<256xf32>
+    %781 = stablehlo.divide %779, %780 : tensor<256xf32>
+    %782 = stablehlo.broadcast_in_dim %6, dims = [] : (tensor<f32>) -> tensor<256xf32>
+    %783 = stablehlo.add %781, %782 : tensor<256xf32>
+    %784 = stablehlo.rsqrt %783 : tensor<256xf32>
+    %785 = stablehlo.broadcast_in_dim %784, dims = [0] : (tensor<256xf32>) -> tensor<256x16xf32>
+    %786 = stablehlo.multiply %775, %785 : tensor<256x16xf32>
+    %787 = stablehlo.broadcast_in_dim %777, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
+    %788 = stablehlo.multiply %786, %787 : tensor<256x16xf32>
+    %789 = stablehlo.dot_general %788, %arg37, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<8x16xf32>) -> tensor<256x8xf32>
+    %790 = stablehlo.broadcast_in_dim %arg42, dims = [1] : (tensor<8xf32>) -> tensor<256x8xf32>
+    %791 = stablehlo.add %789, %790 : tensor<256x8xf32>
+    %792 = stablehlo.dot_general %788, %arg40, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<8x16xf32>) -> tensor<256x8xf32>
+    %793 = stablehlo.broadcast_in_dim %arg43, dims = [1] : (tensor<8xf32>) -> tensor<256x8xf32>
+    %794 = stablehlo.add %792, %793 : tensor<256x8xf32>
+    %795 = stablehlo.constant dense<0x3F4C422A> : tensor<f32>
+    %796 = stablehlo.broadcast_in_dim %795, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
+    %797 = stablehlo.constant dense<0x3D372713> : tensor<f32>
+    %798 = stablehlo.broadcast_in_dim %797, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
+    %799 = stablehlo.constant dense<0x3F000000> : tensor<f32>
+    %800 = stablehlo.broadcast_in_dim %799, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
+    %801 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %802 = stablehlo.broadcast_in_dim %801, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
+    %803 = stablehlo.multiply %791, %791 : tensor<256x8xf32>
+    %804 = stablehlo.multiply %803, %791 : tensor<256x8xf32>
+    %805 = stablehlo.multiply %798, %804 : tensor<256x8xf32>
+    %806 = stablehlo.add %791, %805 : tensor<256x8xf32>
+    %807 = stablehlo.multiply %796, %806 : tensor<256x8xf32>
+    %808 = stablehlo.tanh %807 : tensor<256x8xf32>
+    %809 = stablehlo.add %802, %808 : tensor<256x8xf32>
+    %810 = stablehlo.multiply %800, %791 : tensor<256x8xf32>
+    %811 = stablehlo.multiply %810, %809 : tensor<256x8xf32>
+    %812 = stablehlo.multiply %811, %794 : tensor<256x8xf32>
+    %813 = stablehlo.dot_general %812, %arg36, contracting_dims = [1] x [1] : (tensor<256x8xf32>, tensor<16x8xf32>) -> tensor<256x16xf32>
+    %814 = stablehlo.broadcast_in_dim %arg41, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
+    %815 = stablehlo.add %813, %814 : tensor<256x16xf32>
+    %816 = stablehlo.add %775, %815 : tensor<256x16xf32>
+    %817 = stablehlo.broadcast_in_dim %3, dims = [] : (tensor<f32>) -> tensor<16xf32>
+    %818 = stablehlo.add %arg59, %817 : tensor<16xf32>
+    %819 = stablehlo.multiply %816, %816 : tensor<256x16xf32>
+    %820 = stablehlo.reduce(%819 init: %2) applies stablehlo.add across dimensions = [1] : (tensor<256x16xf32>, tensor<f32>) -> tensor<256xf32>
+    %821 = stablehlo.broadcast_in_dim %7, dims = [] : (tensor<f32>) -> tensor<256xf32>
+    %822 = stablehlo.divide %820, %821 : tensor<256xf32>
+    %823 = stablehlo.broadcast_in_dim %6, dims = [] : (tensor<f32>) -> tensor<256xf32>
+    %824 = stablehlo.add %822, %823 : tensor<256xf32>
+    %825 = stablehlo.rsqrt %824 : tensor<256xf32>
+    %826 = stablehlo.broadcast_in_dim %825, dims = [0] : (tensor<256xf32>) -> tensor<256x16xf32>
+    %827 = stablehlo.multiply %816, %826 : tensor<256x16xf32>
+    %828 = stablehlo.broadcast_in_dim %818, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
+    %829 = stablehlo.multiply %827, %828 : tensor<256x16xf32>
+    %830 = stablehlo.dot_general %829, %arg64, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<16x16xf32>) -> tensor<256x16xf32>
+    %831 = stablehlo.reshape %830 : (tensor<256x16xf32>) -> tensor<256x2x8xf32>
+    %832 = stablehlo.dot_general %829, %arg62, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<8x16xf32>) -> tensor<256x8xf32>
+    %833 = stablehlo.reshape %832 : (tensor<256x8xf32>) -> tensor<256x1x8xf32>
+    %834 = stablehlo.dot_general %829, %arg65, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<8x16xf32>) -> tensor<256x8xf32>
+    %835 = stablehlo.reshape %834 : (tensor<256x8xf32>) -> tensor<256x1x8xf32>
+    %836 = stablehlo.slice %831 [0:256, 0:2, 0:4] : (tensor<256x2x8xf32>) -> tensor<256x2x4xf32>
+    %837 = stablehlo.slice %831 [0:256, 0:2, 4:8] : (tensor<256x2x8xf32>) -> tensor<256x2x4xf32>
+    %838 = stablehlo.broadcast_in_dim %20, dims = [0, 2] : (tensor<256x4xf32>) -> tensor<256x2x4xf32>
+    %839 = stablehlo.broadcast_in_dim %21, dims = [0, 2] : (tensor<256x4xf32>) -> tensor<256x2x4xf32>
+    %840 = stablehlo.multiply %836, %838 : tensor<256x2x4xf32>
+    %841 = stablehlo.slice %836 [0:256, 0:2, 0:2] : (tensor<256x2x4xf32>) -> tensor<256x2x2xf32>
+    %842 = stablehlo.slice %836 [0:256, 0:2, 2:4] : (tensor<256x2x4xf32>) -> tensor<256x2x2xf32>
+    %843 = stablehlo.negate %842 : tensor<256x2x2xf32>
+    %844 = stablehlo.concatenate %843, %841, dim = 2 : (tensor<256x2x2xf32>, tensor<256x2x2xf32>) -> tensor<256x2x4xf32>
+    %845 = stablehlo.multiply %844, %839 : tensor<256x2x4xf32>
+    %846 = stablehlo.add %840, %845 : tensor<256x2x4xf32>
+    %847 = stablehlo.concatenate %846, %837, dim = 2 : (tensor<256x2x4xf32>, tensor<256x2x4xf32>) -> tensor<256x2x8xf32>
+    %848 = stablehlo.slice %833 [0:256, 0:1, 0:4] : (tensor<256x1x8xf32>) -> tensor<256x1x4xf32>
+    %849 = stablehlo.slice %833 [0:256, 0:1, 4:8] : (tensor<256x1x8xf32>) -> tensor<256x1x4xf32>
+    %850 = stablehlo.broadcast_in_dim %20, dims = [0, 2] : (tensor<256x4xf32>) -> tensor<256x1x4xf32>
+    %851 = stablehlo.broadcast_in_dim %21, dims = [0, 2] : (tensor<256x4xf32>) -> tensor<256x1x4xf32>
+    %852 = stablehlo.multiply %848, %850 : tensor<256x1x4xf32>
+    %853 = stablehlo.slice %848 [0:256, 0:1, 0:2] : (tensor<256x1x4xf32>) -> tensor<256x1x2xf32>
+    %854 = stablehlo.slice %848 [0:256, 0:1, 2:4] : (tensor<256x1x4xf32>) -> tensor<256x1x2xf32>
+    %855 = stablehlo.negate %854 : tensor<256x1x2xf32>
+    %856 = stablehlo.concatenate %855, %853, dim = 2 : (tensor<256x1x2xf32>, tensor<256x1x2xf32>) -> tensor<256x1x4xf32>
+    %857 = stablehlo.multiply %856, %851 : tensor<256x1x4xf32>
+    %858 = stablehlo.add %852, %857 : tensor<256x1x4xf32>
+    %859 = stablehlo.concatenate %858, %849, dim = 2 : (tensor<256x1x4xf32>, tensor<256x1x4xf32>) -> tensor<256x1x8xf32>
+    %860 = stablehlo.reshape %859 : (tensor<256x1x8xf32>) -> tensor<1x256x1x8xf32>
+    %861 = stablehlo.dynamic_update_slice %421, %860, %11, %9, %9, %9 : (tensor<2x256x1x8xf32>, tensor<1x256x1x8xf32>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<2x256x1x8xf32>
+    %862 = stablehlo.reshape %835 : (tensor<256x1x8xf32>) -> tensor<1x256x1x8xf32>
+    %863 = stablehlo.dynamic_update_slice %423, %862, %11, %9, %9, %9 : (tensor<2x256x1x8xf32>, tensor<1x256x1x8xf32>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<2x256x1x8xf32>
+    %864 = stablehlo.reshape %847 : (tensor<256x2x8xf32>) -> tensor<256x1x2x8xf32>
+    %865 = stablehlo.dot_general %864, %859, batching_dims = [1] x [1], contracting_dims = [3] x [2] : (tensor<256x1x2x8xf32>, tensor<256x1x8xf32>) -> tensor<1x256x2x256xf32>
+    %866 = stablehlo.broadcast_in_dim %8, dims = [] : (tensor<f32>) -> tensor<1x256x2x256xf32>
+    %867 = stablehlo.multiply %865, %866 : tensor<1x256x2x256xf32>
+    %868 = stablehlo.broadcast_in_dim %34, dims = [1, 3] : (tensor<256x256xf32>) -> tensor<1x256x2x256xf32>
+    %869 = stablehlo.add %867, %868 : tensor<1x256x2x256xf32>
+    %870 = stablehlo.reduce(%869 init: %4) applies stablehlo.maximum across dimensions = [3] : (tensor<1x256x2x256xf32>, tensor<f32>) -> tensor<1x256x2xf32>
+    %871 = stablehlo.broadcast_in_dim %870, dims = [0, 1, 2] : (tensor<1x256x2xf32>) -> tensor<1x256x2x256xf32>
+    %872 = stablehlo.subtract %869, %871 : tensor<1x256x2x256xf32>
+    %873 = stablehlo.exponential %872 : tensor<1x256x2x256xf32>
+    %874 = stablehlo.reduce(%873 init: %2) applies stablehlo.add across dimensions = [3] : (tensor<1x256x2x256xf32>, tensor<f32>) -> tensor<1x256x2xf32>
+    %875 = stablehlo.broadcast_in_dim %874, dims = [0, 1, 2] : (tensor<1x256x2xf32>) -> tensor<1x256x2x256xf32>
+    %876 = stablehlo.divide %873, %875 : tensor<1x256x2x256xf32>
+    %877 = stablehlo.dot_general %876, %835, batching_dims = [0] x [1], contracting_dims = [3] x [0] : (tensor<1x256x2x256xf32>, tensor<256x1x8xf32>) -> tensor<1x256x2x8xf32>
+    %878 = stablehlo.transpose %877, dims = [1, 0, 2, 3] : (tensor<1x256x2x8xf32>) -> tensor<256x1x2x8xf32>
+    %879 = stablehlo.reshape %878 : (tensor<256x1x2x8xf32>) -> tensor<256x16xf32>
+    %880 = stablehlo.dot_general %879, %arg63, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<16x16xf32>) -> tensor<256x16xf32>
+    %881 = stablehlo.broadcast_in_dim %arg66, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
+    %882 = stablehlo.add %880, %881 : tensor<256x16xf32>
+    %883 = stablehlo.add %816, %882 : tensor<256x16xf32>
+    %884 = stablehlo.broadcast_in_dim %3, dims = [] : (tensor<f32>) -> tensor<16xf32>
+    %885 = stablehlo.add %arg60, %884 : tensor<16xf32>
+    %886 = stablehlo.multiply %883, %883 : tensor<256x16xf32>
+    %887 = stablehlo.reduce(%886 init: %2) applies stablehlo.add across dimensions = [1] : (tensor<256x16xf32>, tensor<f32>) -> tensor<256xf32>
+    %888 = stablehlo.broadcast_in_dim %7, dims = [] : (tensor<f32>) -> tensor<256xf32>
+    %889 = stablehlo.divide %887, %888 : tensor<256xf32>
+    %890 = stablehlo.broadcast_in_dim %6, dims = [] : (tensor<f32>) -> tensor<256xf32>
+    %891 = stablehlo.add %889, %890 : tensor<256xf32>
+    %892 = stablehlo.rsqrt %891 : tensor<256xf32>
+    %893 = stablehlo.broadcast_in_dim %892, dims = [0] : (tensor<256xf32>) -> tensor<256x16xf32>
+    %894 = stablehlo.multiply %883, %893 : tensor<256x16xf32>
+    %895 = stablehlo.broadcast_in_dim %885, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
+    %896 = stablehlo.multiply %894, %895 : tensor<256x16xf32>
+    %897 = stablehlo.dot_general %896, %arg58, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<8x16xf32>) -> tensor<256x8xf32>
+    %898 = stablehlo.broadcast_in_dim %arg68, dims = [1] : (tensor<8xf32>) -> tensor<256x8xf32>
+    %899 = stablehlo.add %897, %898 : tensor<256x8xf32>
+    %900 = stablehlo.dot_general %896, %arg61, contracting_dims = [1] x [1] : (tensor<256x16xf32>, tensor<8x16xf32>) -> tensor<256x8xf32>
+    %901 = stablehlo.broadcast_in_dim %arg69, dims = [1] : (tensor<8xf32>) -> tensor<256x8xf32>
+    %902 = stablehlo.add %900, %901 : tensor<256x8xf32>
+    %903 = stablehlo.constant dense<0x3F4C422A> : tensor<f32>
+    %904 = stablehlo.broadcast_in_dim %903, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
+    %905 = stablehlo.constant dense<0x3D372713> : tensor<f32>
+    %906 = stablehlo.broadcast_in_dim %905, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
+    %907 = stablehlo.constant dense<0x3F000000> : tensor<f32>
+    %908 = stablehlo.broadcast_in_dim %907, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
+    %909 = stablehlo.constant dense<0x3F800000> : tensor<f32>
+    %910 = stablehlo.broadcast_in_dim %909, dims = [] : (tensor<f32>) -> tensor<256x8xf32>
+    %911 = stablehlo.multiply %899, %899 : tensor<256x8xf32>
+    %912 = stablehlo.multiply %911, %899 : tensor<256x8xf32>
+    %913 = stablehlo.multiply %906, %912 : tensor<256x8xf32>
+    %914 = stablehlo.add %899, %913 : tensor<256x8xf32>
+    %915 = stablehlo.multiply %904, %914 : tensor<256x8xf32>
+    %916 = stablehlo.tanh %915 : tensor<256x8xf32>
+    %917 = stablehlo.add %910, %916 : tensor<256x8xf32>
+    %918 = stablehlo.multiply %908, %899 : tensor<256x8xf32>
+    %919 = stablehlo.multiply %918, %917 : tensor<256x8xf32>
+    %920 = stablehlo.multiply %919, %902 : tensor<256x8xf32>
+    %921 = stablehlo.dot_general %920, %arg57, contracting_dims = [1] x [1] : (tensor<256x8xf32>, tensor<16x8xf32>) -> tensor<256x16xf32>
+    %922 = stablehlo.broadcast_in_dim %arg67, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
+    %923 = stablehlo.add %921, %922 : tensor<256x16xf32>
+    %924 = stablehlo.add %883, %923 : tensor<256x16xf32>
+    %925 = stablehlo.broadcast_in_dim %3, dims = [] : (tensor<f32>) -> tensor<16xf32>
+    %926 = stablehlo.add %arg1, %925 : tensor<16xf32>
+    %927 = stablehlo.multiply %924, %924 : tensor<256x16xf32>
+    %928 = stablehlo.reduce(%927 init: %2) applies stablehlo.add across dimensions = [1] : (tensor<256x16xf32>, tensor<f32>) -> tensor<256xf32>
+    %929 = stablehlo.broadcast_in_dim %7, dims = [] : (tensor<f32>) -> tensor<256xf32>
+    %930 = stablehlo.divide %928, %929 : tensor<256xf32>
+    %931 = stablehlo.broadcast_in_dim %6, dims = [] : (tensor<f32>) -> tensor<256xf32>
+    %932 = stablehlo.add %930, %931 : tensor<256xf32>
+    %933 = stablehlo.rsqrt %932 : tensor<256xf32>
+    %934 = stablehlo.broadcast_in_dim %933, dims = [0] : (tensor<256xf32>) -> tensor<256x16xf32>
+    %935 = stablehlo.multiply %924, %934 : tensor<256x16xf32>
+    %936 = stablehlo.broadcast_in_dim %926, dims = [1] : (tensor<16xf32>) -> tensor<256x16xf32>
+    %937 = stablehlo.multiply %935, %936 : tensor<256x16xf32>
+    %938 = stablehlo.constant dense<1> : tensor<i32>
+    %939 = stablehlo.subtract %arg72, %938 : tensor<i32>
+    %940 = stablehlo.dynamic_slice %937, %939, %9, sizes = [1, 16] : (tensor<256x16xf32>, tensor<i32>, tensor<i32>) -> tensor<1x16xf32>
+    %941 = stablehlo.reshape %940 : (tensor<1x16xf32>) -> tensor<16xf32>
+    %942 = stablehlo.dot_general %941, %arg0, contracting_dims = [0] x [1] : (tensor<16xf32>, tensor<40x16xf32>) -> tensor<40xf32>
+    %943 = stablehlo.constant dense<0x41F00000> : tensor<f32>
+    %944 = stablehlo.broadcast_in_dim %943, dims = [] : (tensor<f32>) -> tensor<40xf32>
+    %945 = stablehlo.divide %942, %944 : tensor<40xf32>
+    %946 = stablehlo.tanh %945 : tensor<40xf32>
+    %947 = stablehlo.multiply %946, %944 : tensor<40xf32>
+    %948 = stablehlo.constant dense<0> : tensor<i32>
+    %949 = stablehlo.constant dense<0> : tensor<i32>
+    %950 = stablehlo.reshape %328 : (tensor<16x1xf32>) -> tensor<1x16x1xf32>
+    %951 = stablehlo.reshape %109 : (tensor<3x16xf32>) -> tensor<1x3x16xf32>
+    %952 = stablehlo.dynamic_update_slice %arg73, %950, %949, %948, %948 : (tensor<2x16x1xf32>, tensor<1x16x1xf32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<2x16x1xf32>
+    %953 = stablehlo.dynamic_update_slice %arg74, %951, %949, %948, %948 : (tensor<2x3x16xf32>, tensor<1x3x16xf32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<2x3x16xf32>
+    %954 = stablehlo.constant dense<1> : tensor<i32>
+    %955 = stablehlo.reshape %768 : (tensor<16x1xf32>) -> tensor<1x16x1xf32>
+    %956 = stablehlo.reshape %549 : (tensor<3x16xf32>) -> tensor<1x3x16xf32>
+    %957 = stablehlo.dynamic_update_slice %952, %955, %954, %948, %948 : (tensor<2x16x1xf32>, tensor<1x16x1xf32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<2x16x1xf32>
+    %958 = stablehlo.dynamic_update_slice %953, %956, %954, %948, %948 : (tensor<2x3x16xf32>, tensor<1x3x16xf32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<2x3x16xf32>
+    return %947, %861, %863, %957, %958 : tensor<40xf32>, tensor<2x256x1x8xf32>, tensor<2x256x1x8xf32>, tensor<2x16x1xf32>, tensor<2x3x16xf32>
   }
 }

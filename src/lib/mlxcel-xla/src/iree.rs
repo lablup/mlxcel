@@ -1856,6 +1856,13 @@ const AGGRESSIVE_FUSION_FLAG: &str = "--iree-dispatch-creation-enable-aggressive
 fn decode_compile_flags(cfg: &RuntimeConfig, decode_rows: usize, flags: &[String]) -> Vec<String> {
     let mut decode_flags = flags.to_vec();
     match cfg {
+        // IREE 3.14 on Metal cannot lower the workgroup allocation in the
+        // aggressively fused Kimi-Linear MLA softmax (issue #3358).
+        RuntimeConfig::Dense(config)
+            if config.weight_scheme == WeightScheme::KimiLinear
+                && flags
+                    .iter()
+                    .any(|flag| flag == "--iree-hal-target-device=metal") => {}
         RuntimeConfig::Dense(config) if config.has_softmax_moe() => {}
         RuntimeConfig::Dense(config)
             if config.multi_row_decode_needs_default_fusion(decode_rows) => {}

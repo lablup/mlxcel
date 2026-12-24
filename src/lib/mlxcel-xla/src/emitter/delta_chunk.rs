@@ -25,11 +25,12 @@ use super::delta::DeltaGate;
 use super::ssm::splat;
 
 /// Zero every row `t >= real_len` of an activation, so a padded prefill cannot
-/// inject work into the recurrence. `live` is `[T]`.
-pub(super) fn mask_rows(b: &mut Builder, x: &Val, live: &Val) -> Val {
-    let pred = b.broadcast(live, &[0], x.ty.shape.clone());
-    let zeros = splat(b, 0.0, &x.ty.shape);
-    b.select(&pred, x, &zeros)
+/// inject work into the recurrence. `mask` is the `[T]` live predicate from
+/// [`Builder::bit_mask`]. An ordinary row select fails to compile on IREE-Metal
+/// for some capacities (scalar gate at 256, per-channel gate at one chunk).
+pub(super) fn mask_rows(b: &mut Builder, x: &Val, mask: &Val) -> Val {
+    let mask = b.broadcast(mask, &[0], x.ty.shape.clone());
+    b.select_f32_bits(&mask, x, None)
 }
 
 /// Zero-pad the time axis to `rows`.
