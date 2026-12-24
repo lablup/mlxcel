@@ -52,6 +52,7 @@
 //! them back is a handle copy.
 
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mlxcel_core::cache::LayerState;
 use mlxcel_core::prefill_plan::{PrefillCaps, PrefillChunk, PrefillPlan, PrefillSplits};
@@ -137,7 +138,13 @@ impl NemotronHModel {
         chunk: impl Into<PrefillChunk>,
     ) -> Result<(UniquePtr<MlxArray>, UniquePtr<MlxArray>), String> {
         let ranges = self.mtp_prefill_ranges(tokens.len(), 0, PrefillSplits::NONE, chunk);
-        self.forward_prefill_ranges_with_hidden_for_sequence(tokens, &ranges, state)
+        self.forward_prefill_ranges_with_hidden_for_sequence(
+            tokens,
+            &ranges,
+            state,
+            &AtomicBool::new(false),
+        )
+        .map(|out| out.expect("the prefill is not cancelled"))
     }
 
     /// Prompt prefill that keeps the drafter's input: the last range's last
@@ -150,13 +157,17 @@ impl NemotronHModel {
     /// [`PrefillPlan`]), so the sequence state and the first sampled token
     /// are the classic ones.
     ///
+    /// `Ok(None)` when `cancel` was set before one of the ranges: it is read
+    /// before each (issue #4377).
+    ///
     /// Used by: `NemotronHMtpTargetAdapter::prefill_and_seed`.
     pub(crate) fn forward_prefill_ranges_with_hidden_for_sequence(
         &self,
         tokens: &[i32],
         ranges: &[Range<usize>],
         state: Option<&mut [LayerState]>,
-    ) -> Result<(UniquePtr<MlxArray>, UniquePtr<MlxArray>), String> {
+        cancel: &AtomicBool,
+    ) -> Result<Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)>, String> {
         if ranges.iter().all(|range| range.is_empty()) {
             return Err("Nemotron-H MTP prefill: no token to forward".to_string());
         }
@@ -164,7 +175,12 @@ impl NemotronHModel {
             let mut logits = None;
             let mut hidden_rows: Vec<UniquePtr<MlxArray>> = Vec::with_capacity(ranges.len());
             for (index, range) in ranges.iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
                 let piece_tokens = &tokens[range.clone()];
+                #[cfg(test)]
+                crate::models::prefill_test_support::record_prefill_forward(piece_tokens.len());
                 let ids =
                     mlxcel_core::from_slice_i32(piece_tokens, &[1, piece_tokens.len() as i32]);
                 let h = self.embeddings.forward(&ids);
@@ -179,10 +195,10 @@ impl NemotronHModel {
                 }
                 hidden_rows.push(hidden);
             }
-            (
+            Some((
                 logits.expect("a prefill has at least one piece"),
                 concat_rows(&hidden_rows),
-            )
+            ))
         })
     }
 

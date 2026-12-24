@@ -123,7 +123,7 @@ impl BatchScheduler {
             let mrope_snapshot = self.engine.model().take_qwen_vl_mrope_entry(victim.seq_id);
 
             // same lifecycle invariant for Gemma 4 E2B/E4B
-            // `per_layer_inputs`. The tensor is projected exactly once
+            // `per_layer_inputs`. The tensor is built exactly once
             // by `prepare_request_vlm_embeddings` at enqueue time and
             // is consumed at prefill time; preemption-and-reallocate
             // would otherwise drop it and the re-prefill would observe
@@ -1425,7 +1425,7 @@ impl BatchScheduler {
                 seq.seq_id
             );
             let _ = seq.response_tx.send(GenerateEvent::Error(
-                "Request cancelled: client disconnected".to_string(),
+                crate::server::batch::speculative_burst::REQUEST_CANCELLED.to_string(),
             ));
             // Cancellation during prefill means the KV cache is only
             // partially populated; skip donate-back and just release. The
@@ -1583,7 +1583,7 @@ impl BatchScheduler {
                 seq.seq_id
             );
             let _ = seq.response_tx.send(GenerateEvent::Error(
-                "Request cancelled: client disconnected".to_string(),
+                crate::server::batch::speculative_burst::REQUEST_CANCELLED.to_string(),
             ));
             // No prefill ran → no valid cache to donate. Clear the
             // context entry so it cannot linger.

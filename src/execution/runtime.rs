@@ -361,16 +361,21 @@ fn resolve_wired_limit() -> Option<usize> {
 /// refused, so a single large transient still exceeds it. The prefill chunk,
 /// not this limit, bounds the prefill peak.
 fn resolve_memory_limit() -> Option<usize> {
-    let raw = std::env::var(MEMORY_LIMIT_ENV).ok();
-    let bytes = match raw.as_deref() {
-        Some("0") | Some("none") | Some("NONE") | None | Some("") => return None,
-        Some(s) => parse_memory_size(s)?,
-    };
-    if bytes == 0 {
-        return None;
-    }
+    let bytes = memory_limit_env_override()?;
     mlxcel_core::memory::set_memory_limit(bytes);
     Some(clamp_to_usize(bytes))
+}
+
+/// The limit `MLXCEL_MEMORY_LIMIT` asks for, in bytes; `None` when it is unset,
+/// disabled or unparseable.
+///
+/// Used by: `resolve_memory_limit`, the CUDA startup memory plan (issue #4313)
+pub(crate) fn memory_limit_env_override() -> Option<u64> {
+    let raw = std::env::var(MEMORY_LIMIT_ENV).ok();
+    match raw.as_deref() {
+        Some("0") | Some("none") | Some("NONE") | None | Some("") => None,
+        Some(s) => parse_memory_size(s).filter(|&bytes| bytes > 0),
+    }
 }
 
 /// Resolve and apply the MLX buffer-cache bound (issues #627, #2062).

@@ -1327,9 +1327,7 @@ where
         // chunks: an error event, no token, and nothing for the prompt cache.
         drafter_slot.restore_unused(owned_drafter);
         tracing::info!("DFlash prefill stopped: request cancelled (client disconnected)");
-        return Err(BurstOutcome::Error(
-            "Request cancelled: client disconnected".to_string(),
-        ));
+        return Err(BurstOutcome::Cancelled);
     };
     let prefill_verify_ms = prefill_verify_start.elapsed().as_secs_f64() * 1000.0;
 

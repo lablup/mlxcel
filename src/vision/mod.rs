@@ -54,6 +54,9 @@ pub mod gemma3n_per_layer_inputs_state;
 pub mod gemma3n_vl;
 pub mod gemma4_multimodal_embedder;
 pub mod gemma4_per_layer_inputs_state;
+#[cfg(test)]
+#[path = "gemma4_per_layer_merge_tests.rs"]
+mod gemma4_per_layer_merge_tests;
 pub mod gemma4_unified;
 pub mod gemma4_unified_config;
 pub mod gemma4_unified_mask;

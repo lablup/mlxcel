@@ -54,6 +54,8 @@ use crate::ffi::MlxArray;
 use crate::generate::SamplingConfig;
 use crate::sampling::{LogprobsConfig, TokenLogprobData};
 use cxx::UniquePtr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::drafter::DrafterError;
 
@@ -266,6 +268,14 @@ pub trait MtpTarget {
     /// — byte-identical to the classic decode path's first-token
     /// logprobs.
     ///
+    /// `cancel` ends the prefill early, for a client that has left. A target
+    /// that prefills in pieces reads it before every piece, the first
+    /// included; one that prefills in a single forward reads it once, before
+    /// that forward, and does not stop inside it. `None` means the flag was
+    /// set before the last piece: the cache then holds part of the prompt,
+    /// nothing was sampled, and the caller must drop the sequence. A flag set
+    /// during the last piece leaves the prefill whole.
+    ///
     /// **Cache state on return**: the target's per-sequence cache has
     /// `prompt.len()` entries (the prompt prefill). The bonus token is
     /// NOT yet in the cache — it will be forwarded as the first slot of
@@ -284,7 +294,8 @@ pub trait MtpTarget {
         sampler: &SamplingConfig,
         token_history: &[i32],
         logprobs_config: &LogprobsConfig,
-    ) -> (i32, MtpVerifyOutput, Option<TokenLogprobData>);
+        cancel: &AtomicBool,
+    ) -> Option<(i32, MtpVerifyOutput, Option<TokenLogprobData>)>;
 
     /// Embed a token id through the target's embedding table. Equivalent
     /// to `LanguageModel::embed_tokens(...)` on the trait, but lifted
@@ -503,8 +514,17 @@ pub trait MtpTarget {
     /// populating the per-row prefill caches accordingly. When sampling a seed
     /// with history-dependent penalties, use that row's original prompt, not
     /// the padded prefill tensor or another row's history. Draw row `r`'s
-    /// seed at that prompt's length
-    /// ([`crate::sampling::sample_seed_rows_keyed`], #4154).
+    /// seed at that prompt's length, and give a seeded row outside the keyed
+    /// scope the first token of its own B = 1 run
+    /// ([`crate::sampling::sample_seed_rows_alone`], #4154, #4377).
+    ///
+    /// `row_cancel` holds one flag per row, or nothing when no row can be
+    /// cancelled. `Ok(None)` means every row was cancelled before the prefill
+    /// ended ([`every_row_cancelled`]). A `[B, L]` forward is skipped only
+    /// then. A target that prefills row by row also stops a cancelled row's
+    /// own prefill; the row keeps its place in the window, and its bonus and
+    /// its state are then meaningless, so the round loop drops the bonus of a
+    /// row whose flag is set.
     ///
     /// Returns `(first_bonus_per_row, seed)` where:
     /// - `first_bonus_per_row[r]` is row `r`'s sampled first bonus.
@@ -521,7 +541,8 @@ pub trait MtpTarget {
         &self,
         prompt_tokens_per_row: &[Vec<i32>],
         sampler: &SamplingConfig,
-    ) -> Result<(Vec<i32>, MtpBatchedVerifyOutput), DrafterError> {
+        row_cancel: &[Arc<AtomicBool>],
+    ) -> Result<Option<(Vec<i32>, MtpBatchedVerifyOutput)>, DrafterError> {
         Err(DrafterError::DraftFailed {
             reason: "MtpTarget::prefill_and_seed_batched not implemented; target must \
                      override for B > 1"
@@ -598,8 +619,15 @@ impl<T: MtpTarget + ?Sized> MtpTarget for &T {
         sampler: &SamplingConfig,
         token_history: &[i32],
         logprobs_config: &LogprobsConfig,
-    ) -> (i32, MtpVerifyOutput, Option<TokenLogprobData>) {
-        (**self).prefill_and_seed(prompt_tokens, sampler, token_history, logprobs_config)
+        cancel: &AtomicBool,
+    ) -> Option<(i32, MtpVerifyOutput, Option<TokenLogprobData>)> {
+        (**self).prefill_and_seed(
+            prompt_tokens,
+            sampler,
+            token_history,
+            logprobs_config,
+            cancel,
+        )
     }
 
     fn embed_token(&self, token_id: i32) -> UniquePtr<MlxArray> {
@@ -645,8 +673,9 @@ impl<T: MtpTarget + ?Sized> MtpTarget for &T {
         &self,
         prompt_tokens_per_row: &[Vec<i32>],
         sampler: &SamplingConfig,
-    ) -> Result<(Vec<i32>, MtpBatchedVerifyOutput), DrafterError> {
-        (**self).prefill_and_seed_batched(prompt_tokens_per_row, sampler)
+        row_cancel: &[Arc<AtomicBool>],
+    ) -> Result<Option<(Vec<i32>, MtpBatchedVerifyOutput)>, DrafterError> {
+        (**self).prefill_and_seed_batched(prompt_tokens_per_row, sampler, row_cancel)
     }
 
     fn verify_forward_batched(
@@ -666,6 +695,14 @@ impl<T: MtpTarget + ?Sized> MtpTarget for &T {
     ) -> Result<MtpBatchedVerifyOutput, DrafterError> {
         (**self).verify_finalize_batched(accepted_per_row, block_size, captured)
     }
+}
+
+/// Whether every row of a window is cancelled. No flags means no row can be.
+///
+/// Used by: the [`MtpTarget::prefill_and_seed_batched`] implementations.
+#[must_use]
+pub fn every_row_cancelled(row_cancel: &[Arc<AtomicBool>]) -> bool {
+    !row_cancel.is_empty() && row_cancel.iter().all(|flag| flag.load(Ordering::Relaxed))
 }
 
 // ---------------------------------------------------------------------------

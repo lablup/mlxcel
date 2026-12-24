@@ -127,7 +127,8 @@ pub fn keyed_draw_eligible(config: &SamplingConfig) -> bool {
 /// restarted from its seed before the draw (issue #4356).
 ///
 /// Used by: `sampled_verify::sample_window_token`,
-/// [`crate::sampling::sample_seed_rows_alone`]
+/// [`crate::sampling::sample_seed_rows_alone`], the B = 1 MTP session start and
+/// the row-by-row Gemma 4 MTP prefill (#4377)
 #[must_use]
 pub fn draws_from_key_sequence(config: &SamplingConfig) -> bool {
     KeyedDraw::for_row(config, 0).is_none()

@@ -698,6 +698,11 @@ pub struct Gemma4VisionModel {
     config: Gemma4VisionConfig,
     patch_embedder: VisionPatchEmbedder,
     encoder: VisionTransformerModel,
+    /// Per-channel output standardization (issue #4273 item 1). `None` when
+    /// the checkpoint leaves `standardize` false (EmbeddingGemma 2). Stored as
+    /// f32: the subtraction cancels large values (see `forward`).
+    std_bias: Option<UniquePtr<MlxArray>>,
+    std_scale: Option<UniquePtr<MlxArray>>,
 }
 
 impl Gemma4VisionModel {
@@ -708,6 +713,28 @@ impl Gemma4VisionModel {
         group_size: i32,
         bits: i32,
     ) -> Result<Self, String> {
+        // transformers applies `(x - std_bias) * std_scale` after the pooler
+        // (modeling_gemma4.py:2101-2102). The previous code subtracted zeros
+        // and multiplied by ones, i.e. a no-op, and never loaded either tensor;
+        // the shipped 31B/26B-A4B/DiffusionGemma checkpoints carry a per-channel
+        // `std_scale` spanning 8.1e-5..0.021 and `std_bias` -53760..36352, so the
+        // embedder's row-wise RMS norm does not undo the missing per-channel
+        // scale (issue #4273 item 1).
+        let (std_bias, std_scale) = if config.standardize {
+            let shape = [config.hidden_size as i32];
+            let quant = Some((group_size, bits));
+            let bias = load_dense_param(weights, &format!("{prefix}.std_bias"), &shape, quant)?;
+            let scale = load_dense_param(weights, &format!("{prefix}.std_scale"), &shape, quant)?;
+            // transformers casts both to float32 before the arithmetic
+            // (`std_bias.float()`, `std_scale.float()`), and so do we, so the
+            // working dtype of the tower never narrows the standardization.
+            (
+                Some(mlxcel_core::astype(&bias, mlxcel_core::dtype::FLOAT32)),
+                Some(mlxcel_core::astype(&scale, mlxcel_core::dtype::FLOAT32)),
+            )
+        } else {
+            (None, None)
+        };
         Ok(Self {
             config: config.clone(),
             patch_embedder: VisionPatchEmbedder::from_weights(
@@ -724,6 +751,8 @@ impl Gemma4VisionModel {
                 group_size,
                 bits,
             )?,
+            std_bias,
+            std_scale,
         })
     }
 
@@ -769,10 +798,19 @@ impl Gemma4VisionModel {
         let hidden = mlxcel_core::reshape(&hidden, &[batch, pooled_h * pooled_w, hidden_size]);
         let hidden = mlxcel_core::multiply_scalar(&hidden, (hidden_size as f32).sqrt());
 
-        if self.config.standardize {
-            let zeros = mlxcel_core::zeros(&[hidden_size], mlxcel_core::array_dtype(&hidden));
-            let ones = mlxcel_core::ones(&[hidden_size], mlxcel_core::array_dtype(&hidden));
-            mlxcel_core::multiply(&mlxcel_core::subtract(&hidden, &zeros), &ones)
+        // Standardize in f32 and cast back, like transformers
+        // (`Gemma4VisionModel.forward`, modeling_gemma4.py:2100-2104): the
+        // bias subtracts values up to 5e4, which a bf16/f16 residual cannot
+        // round-trip. `from_weights` guarantees both tensors when `standardize`
+        // is true.
+        if let (Some(bias), Some(scale)) = (&self.std_bias, &self.std_scale) {
+            let work_dtype = mlxcel_core::array_dtype(&hidden);
+            let centred = mlxcel_core::subtract(
+                &mlxcel_core::astype(&hidden, mlxcel_core::dtype::FLOAT32),
+                bias.as_ref().unwrap(),
+            );
+            let scaled = mlxcel_core::multiply(&centred, scale.as_ref().unwrap());
+            mlxcel_core::astype(&scaled, work_dtype)
         } else {
             hidden
         }
@@ -782,3 +820,7 @@ impl Gemma4VisionModel {
 #[cfg(test)]
 #[path = "gemma4_activation_tests.rs"]
 mod activation_tests;
+
+#[cfg(test)]
+#[path = "gemma4_standardize_tests.rs"]
+mod standardize_tests;

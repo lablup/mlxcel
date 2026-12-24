@@ -75,12 +75,15 @@ type Seeded = (i32, MtpVerifyOutput, Option<TokenLogprobData>);
 
 /// `prefill_and_seed` over `adapter`, greedy and without logprobs.
 fn seed(adapter: &impl MtpTarget, prompt: &[i32]) -> Seeded {
-    adapter.prefill_and_seed(
-        prompt,
-        &SamplingConfig::greedy(),
-        &[],
-        &LogprobsConfig::default(),
-    )
+    adapter
+        .prefill_and_seed(
+            prompt,
+            &SamplingConfig::greedy(),
+            &[],
+            &LogprobsConfig::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .expect("the prefill is not cancelled")
 }
 
 /// Prefill `prompt` through the adapter `run` builds over a fresh state,
@@ -283,6 +286,131 @@ fn qwen4_exp_prefill_capture_reads_the_prompt_end_state() {
         let end = prompt.len();
         let without = prefill(model, &prompt, Some(end), false, run(chunk));
         let with = prefill(model, &prompt, Some(end), true, run(chunk));
+        let captured = with
+            .captured
+            .clone()
+            .expect("the capture fired at the prompt end");
+        assert_eq!(
+            captured, with.state,
+            "chunk {chunk}: the copy is the prompt-end state"
+        );
+        assert_eq!(
+            Prefilled {
+                captured: None,
+                ..with
+            },
+            without,
+            "chunk {chunk}: the capture changes nothing the prefill produces"
+        );
+    }
+}
+
+/// The prompt-end capture of the Mellum, Nemotron-H and Qwen 3.5 targets
+/// (#4337): each adapter fires it at the last prefill piece end and the copy
+/// is exactly the state the prefill leaves, which is what a classic finish
+/// stores (`insert_prompt_end_snapshot`).
+#[test]
+fn mellum_prefill_capture_reads_the_prompt_end_state() {
+    use crate::models::mellum_mtp_target::MellumMtpTargetAdapter;
+    let _guard = mlx_test_guard();
+    let model = crate::models::mellum_tests::tiny_random_wrapper();
+    let prompt = [1, 2, 3, 4, 5, 6, 7, 1, 2];
+    let model = &model;
+    for chunk in [0usize, 4] {
+        let run = |chunk: usize| {
+            move |state: &mut [LayerState],
+                  _boundary: Option<usize>,
+                  capture: Option<PrefillCapture<'_>>,
+                  prompt: &[i32]| {
+                let adapter = MellumMtpTargetAdapter::for_sequence(model, Some(state))
+                    .with_prefill_chunk_size(chunk)
+                    .with_prefill_capture(capture);
+                seed(&adapter, prompt)
+            }
+        };
+        let end = prompt.len();
+        let without = prefill(model, &prompt, Some(end), false, run(chunk));
+        let with = prefill(model, &prompt, Some(end), true, run(chunk));
+        let captured = with
+            .captured
+            .clone()
+            .expect("the capture fired at the prompt end");
+        assert_eq!(
+            captured, with.state,
+            "chunk {chunk}: the copy is the prompt-end state"
+        );
+        assert_eq!(
+            Prefilled {
+                captured: None,
+                ..with
+            },
+            without,
+            "chunk {chunk}: the capture changes nothing the prefill produces"
+        );
+    }
+}
+
+#[test]
+fn nemotron_h_prefill_capture_reads_the_prompt_end_state() {
+    use crate::models::nemotron_h_mtp_target::NemotronHMtpTargetAdapter;
+    let _guard = mlx_test_guard();
+    let model = crate::models::nemotron_h::tests::hybrid_mtp_model();
+    let prompt = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+    let model = &model;
+    for chunk in [0usize, 4] {
+        let run = |chunk: usize| {
+            move |state: &mut [LayerState],
+                  _boundary: Option<usize>,
+                  capture: Option<PrefillCapture<'_>>,
+                  prompt: &[i32]| {
+                let adapter = NemotronHMtpTargetAdapter::for_sequence(model, seq(), Some(state))
+                    .with_prefill_chunk_size(chunk)
+                    .with_prefill_capture(capture);
+                seed(&adapter, prompt)
+            }
+        };
+        let end = prompt.len();
+        let without = prefill(model, &prompt, Some(end), false, run(chunk));
+        let with = prefill(model, &prompt, Some(end), true, run(chunk));
+        let captured = with
+            .captured
+            .clone()
+            .expect("the capture fired at the prompt end");
+        assert_eq!(
+            captured, with.state,
+            "chunk {chunk}: the copy is the prompt-end state"
+        );
+        assert_eq!(
+            Prefilled {
+                captured: None,
+                ..with
+            },
+            without,
+            "chunk {chunk}: the capture changes nothing the prefill produces"
+        );
+    }
+}
+
+#[test]
+fn qwen35_prefill_capture_reads_the_prompt_end_state() {
+    use crate::models::qwen3_5_mtp_target::Qwen35MtpTargetAdapter;
+    let _guard = mlx_test_guard();
+    let model = crate::models::qwen3_5_tests::two_layer_model();
+    let model = &model;
+    let prompt = [1, 2, 3, 4, 5, 6, 7, 1];
+    let end = prompt.len();
+    for chunk in [0usize, 3] {
+        let run = |state: &mut [LayerState],
+                   _boundary: Option<usize>,
+                   capture: Option<PrefillCapture<'_>>,
+                   prompt: &[i32]| {
+            let adapter = Qwen35MtpTargetAdapter::for_sequence(model, seq(), Some(state))
+                .with_prefill_chunk_size(chunk)
+                .with_prefill_capture(capture);
+            seed(&adapter, prompt)
+        };
+        let without = prefill(model, &prompt, Some(end), false, run);
+        let with = prefill(model, &prompt, Some(end), true, run);
         let captured = with
             .captured
             .clone()

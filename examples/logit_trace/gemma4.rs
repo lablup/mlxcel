@@ -55,7 +55,15 @@ impl Mode {
                 temperature: 0.0,
                 ..Default::default()
             };
-            let _ = adapter.prefill_and_seed(tokens, &sampling, &[], &LogprobsConfig::default());
+            let _ = adapter
+                .prefill_and_seed(
+                    tokens,
+                    &sampling,
+                    &[],
+                    &LogprobsConfig::default(),
+                    &std::sync::atomic::AtomicBool::new(false),
+                )
+                .expect("the prefill is not cancelled");
         }
         Ok(())
     }

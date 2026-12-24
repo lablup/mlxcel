@@ -231,7 +231,7 @@ fn greedy_parity_mtp_gemma4_batched_matches_classic() {
                 let mut generator =
                     MtpBatchedGenerator::new(adapter, drafter, pairing.block_size as usize);
                 let run = match generator.run_batched(prompts, &sampling, MAX_TOKENS) {
-                    Ok(run) => run,
+                    Ok(run) => run.expect("no row is cancelled"),
                     Err(e) => {
                         failures.push(format!("[{label}] batched run failed: {e:?}"));
                         continue;
