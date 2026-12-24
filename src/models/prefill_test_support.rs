@@ -12,14 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Test hooks shared by the DFlash targets that prefill a prompt in pieces:
+//! Test hooks shared by the speculative targets (DFlash and MTP):
 //! what each prefill forward was given, and a client that leaves while one
-//! runs (issues #4308 and #4354).
+//! runs (issues #4308, #4354 and #4377).
 //!
 //! Muse Glimmer, Qwen3, Llama, Raon-1 mini and Inkling 2 call
 //! [`record_prefill_forward`] in every speculative forward that is not a
-//! verify block, and Qwen4 for every piece of its prefill. The other targets
-//! record nothing, so an empty record says nothing about them.
+//! verify block, Qwen4 for every piece of its prefill, and every MTP target
+//! for every prefill forward. The other DFlash targets record nothing, so an
+//! empty record says nothing about them.
 //!
 //! The record is per thread and grows until it is taken: call
 //! [`take_prefill_forwards`] before [`cancel_during_prefill_forward`], which
@@ -34,6 +35,19 @@ thread_local! {
     static PREFILL_FORWARDS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     /// A flag to set during the forward that brings the record to a length.
     static CANCEL_AT: RefCell<Option<(usize, Arc<AtomicBool>)>> = const { RefCell::new(None) };
+    /// Rows of every recorded head projection on this thread.
+    static PROJECTED_ROWS: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Record a projection of `rows` hidden rows through the LM head. Only
+/// Qwen 3.5 calls it.
+pub(crate) fn record_projected_rows(rows: i32) {
+    PROJECTED_ROWS.with_borrow_mut(|seen| seen.push(rows));
+}
+
+/// The recorded projections since the last call.
+pub(crate) fn take_projected_rows() -> Vec<i32> {
+    PROJECTED_ROWS.take()
 }
 
 /// Record a forward of `rows` input rows.

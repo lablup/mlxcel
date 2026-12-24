@@ -246,10 +246,16 @@ class QuantizeQwen4MoeTest(unittest.TestCase):
                     continue
                 module = module_of(key)
                 scales = out[module + ".scales"].astype(mx.float32)
+                # MLX has no fused dequantize kernel on the CPU backend: it
+                # evaluates multiply then add in the scale dtype, so bf16
+                # scales add an intermediate bf16 rounding the Metal kernel
+                # does not. Cast the scales and biases to float32 so every
+                # backend runs the same fp32 affine step and the one-step
+                # bound below stays exact.
                 restored = mx.dequantize(
                     out[module + ".weight"],
-                    out[module + ".scales"],
-                    out[module + ".biases"],
+                    out[module + ".scales"].astype(mx.float32),
+                    out[module + ".biases"].astype(mx.float32),
                     group_size=64,
                     bits=bits,
                 ).astype(mx.float32)

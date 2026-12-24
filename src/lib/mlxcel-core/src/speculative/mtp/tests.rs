@@ -142,11 +142,15 @@ impl MtpTarget for MockMtpTarget {
         _sampler: &SamplingConfig,
         _token_history: &[i32],
         logprobs_config: &crate::sampling::LogprobsConfig,
-    ) -> (
+        cancel: &AtomicBool,
+    ) -> Option<(
         i32,
         MtpVerifyOutput,
         Option<crate::sampling::TokenLogprobData>,
-    ) {
+    )> {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
         *self.call_count.borrow_mut() += 1;
         // Seed: fresh shared K/V at offset 1 (the bonus token's
         // position). Caller passes `with_first_bonus` to control the
@@ -161,7 +165,7 @@ impl MtpTarget for MockMtpTarget {
                 logprob: 0.0,
                 top_alternatives: Vec::new(),
             });
-        (self.first_bonus, seed, first_bonus_lp)
+        Some((self.first_bonus, seed, first_bonus_lp))
     }
 
     fn embed_token(&self, _token_id: i32) -> UniquePtr<MlxArray> {
@@ -415,14 +419,16 @@ fn round_loop_full_accept_emits_all_proposals_plus_bonus_per_round() {
     let drafter = MockMtpDrafter::new(vec![vec![10, 11, 12], vec![20, 21, 22], vec![30, 31, 32]]);
     let mut gen_ = MtpGenerator::new(target, Box::new(drafter), 4);
 
-    let (tokens, _logprobs, stats) = gen_.generate(
-        &[1, 2, 3],
-        13,
-        &SamplingConfig::greedy(),
-        &[],
-        &AtomicBool::new(false),
-        &LogprobsConfig::default(),
-    );
+    let (tokens, _logprobs, stats) = gen_
+        .generate(
+            &[1, 2, 3],
+            13,
+            &SamplingConfig::greedy(),
+            &[],
+            &AtomicBool::new(false),
+            &LogprobsConfig::default(),
+        )
+        .expect("the run is not cancelled");
     assert_eq!(
         tokens,
         vec![100, 10, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33],
@@ -466,14 +472,16 @@ fn round_loop_partial_accept_rolls_back_by_block_size_minus_accepted_minus_one()
     // (seed + round-1's 2 accepted + round-2's 1 bonus). Larger
     // max_tokens would force more rounds against the reused scripted
     // entries, which is not what this test is measuring.
-    let (tokens, _logprobs, _stats) = gen_.generate(
-        &[1, 2, 3],
-        4,
-        &SamplingConfig::greedy(),
-        &[],
-        &AtomicBool::new(false),
-        &LogprobsConfig::default(),
-    );
+    let (tokens, _logprobs, _stats) = gen_
+        .generate(
+            &[1, 2, 3],
+            4,
+            &SamplingConfig::greedy(),
+            &[],
+            &AtomicBool::new(false),
+            &LogprobsConfig::default(),
+        )
+        .expect("the run is not cancelled");
     assert_eq!(tokens, vec![100, 10, 11, 20]);
 
     // Pin the rollback bookkeeping: `verify_finalize` must receive
@@ -507,14 +515,16 @@ fn round_loop_respects_max_tokens_cap_on_full_accept() {
     let drafter = MockMtpDrafter::new(vec![vec![10, 11, 12], vec![20, 21, 22]]);
     let mut gen_ = MtpGenerator::new(target, Box::new(drafter), 4);
 
-    let (tokens, _logprobs, stats) = gen_.generate(
-        &[1, 2, 3],
-        6,
-        &SamplingConfig::greedy(),
-        &[],
-        &AtomicBool::new(false),
-        &LogprobsConfig::default(),
-    );
+    let (tokens, _logprobs, stats) = gen_
+        .generate(
+            &[1, 2, 3],
+            6,
+            &SamplingConfig::greedy(),
+            &[],
+            &AtomicBool::new(false),
+            &LogprobsConfig::default(),
+        )
+        .expect("the run is not cancelled");
     assert_eq!(tokens.len(), 6, "must cap at max_tokens=6");
     assert_eq!(tokens[0], 100, "seed bonus is first");
     assert_eq!(stats.generated_tokens, 6);
@@ -529,14 +539,16 @@ fn round_loop_stops_on_eos_token() {
     let drafter = MockMtpDrafter::new(vec![vec![10, 11, 12]]);
     let mut gen_ = MtpGenerator::new(target, Box::new(drafter), 4);
 
-    let (tokens, _logprobs, _stats) = gen_.generate(
-        &[1],
-        20,
-        &SamplingConfig::greedy(),
-        &[],
-        &AtomicBool::new(false),
-        &LogprobsConfig::default(),
-    );
+    let (tokens, _logprobs, _stats) = gen_
+        .generate(
+            &[1],
+            20,
+            &SamplingConfig::greedy(),
+            &[],
+            &AtomicBool::new(false),
+            &LogprobsConfig::default(),
+        )
+        .expect("the run is not cancelled");
     assert_eq!(tokens, vec![100, 10, 11, 12]);
 }
 
@@ -548,14 +560,16 @@ fn round_loop_first_bonus_eos_short_circuits_seed() {
     let drafter = MockMtpDrafter::new(vec![]);
     let mut gen_ = MtpGenerator::new(target, Box::new(drafter), 4);
 
-    let (tokens, _logprobs, stats) = gen_.generate(
-        &[1],
-        20,
-        &SamplingConfig::greedy(),
-        &[],
-        &AtomicBool::new(false),
-        &LogprobsConfig::default(),
-    );
+    let (tokens, _logprobs, stats) = gen_
+        .generate(
+            &[1],
+            20,
+            &SamplingConfig::greedy(),
+            &[],
+            &AtomicBool::new(false),
+            &LogprobsConfig::default(),
+        )
+        .expect("the run is not cancelled");
     assert_eq!(tokens, vec![100]);
     assert_eq!(stats.generated_tokens, 1);
 }
@@ -566,14 +580,16 @@ fn round_loop_max_tokens_one_emits_only_seed_bonus() {
     let drafter = MockMtpDrafter::new(vec![]);
     let mut gen_ = MtpGenerator::new(target, Box::new(drafter), 4);
 
-    let (tokens, _logprobs, _) = gen_.generate(
-        &[1],
-        1,
-        &SamplingConfig::greedy(),
-        &[],
-        &AtomicBool::new(false),
-        &LogprobsConfig::default(),
-    );
+    let (tokens, _logprobs, _) = gen_
+        .generate(
+            &[1],
+            1,
+            &SamplingConfig::greedy(),
+            &[],
+            &AtomicBool::new(false),
+            &LogprobsConfig::default(),
+        )
+        .expect("the run is not cancelled");
     assert_eq!(tokens, vec![100]);
 }
 
@@ -594,14 +610,16 @@ fn round_loop_rebinds_drafter_after_each_round() {
     let drafter = MockMtpDrafter::new(vec![vec![10, 11, 12], vec![20, 21, 22]]);
     let mut gen_ = MtpGenerator::new(target, Box::new(drafter), 4);
 
-    let (_tokens, _logprobs, _stats) = gen_.generate(
-        &[1],
-        9,
-        &SamplingConfig::greedy(),
-        &[],
-        &AtomicBool::new(false),
-        &LogprobsConfig::default(),
-    );
+    let (_tokens, _logprobs, _stats) = gen_
+        .generate(
+            &[1],
+            9,
+            &SamplingConfig::greedy(),
+            &[],
+            &AtomicBool::new(false),
+            &LogprobsConfig::default(),
+        )
+        .expect("the run is not cancelled");
 
     // The drafter is owned by the generator behind `Box<dyn Drafter>`,
     // so we cannot downcast to read the log. Instead we exercise the
@@ -668,14 +686,16 @@ fn greedy_parity_perfect_drafter_matches_no_drafter_baseline_32_tokens() {
     let drafter = MockMtpDrafter::new(scripted_draft);
     let mut gen_ = MtpGenerator::new(target, Box::new(drafter), 4);
 
-    let (mtp_tokens, _logprobs, _) = gen_.generate(
-        &[1],
-        max_tokens,
-        &SamplingConfig::greedy(),
-        &[],
-        &AtomicBool::new(false),
-        &LogprobsConfig::default(),
-    );
+    let (mtp_tokens, _logprobs, _) = gen_
+        .generate(
+            &[1],
+            max_tokens,
+            &SamplingConfig::greedy(),
+            &[],
+            &AtomicBool::new(false),
+            &LogprobsConfig::default(),
+        )
+        .expect("the run is not cancelled");
     let baseline_tokens = greedy_baseline(&scripted_target, first_bonus, max_tokens);
 
     assert_eq!(
@@ -728,14 +748,16 @@ fn run_script_via_generate(script: &SessionScript) -> (Vec<i32>, super::MtpAccep
     let (target, drafter) = script.build();
     let mut gen_ =
         MtpGenerator::new(target, drafter, 4).with_profile_probe_rounds(script.probe_rounds);
-    let (tokens, _logprobs, _stats) = gen_.generate(
-        &[1, 2, 3],
-        script.max_tokens,
-        &SamplingConfig::greedy(),
-        &[],
-        &AtomicBool::new(false),
-        &LogprobsConfig::default(),
-    );
+    let (tokens, _logprobs, _stats) = gen_
+        .generate(
+            &[1, 2, 3],
+            script.max_tokens,
+            &SamplingConfig::greedy(),
+            &[],
+            &AtomicBool::new(false),
+            &LogprobsConfig::default(),
+        )
+        .expect("the run is not cancelled");
     let summary = gen_.last_acceptance().expect("summary after generate");
     (tokens, summary)
 }
@@ -754,13 +776,16 @@ fn run_script_via_steps(
     let cancel = AtomicBool::new(false);
     let logprobs_config = LogprobsConfig::default();
 
-    let (mut state, first) = gen_.begin_session(
-        &[1, 2, 3],
-        script.max_tokens,
-        &sampling,
-        &[],
-        &logprobs_config,
-    );
+    let (mut state, first) = gen_
+        .begin_session(
+            &[1, 2, 3],
+            script.max_tokens,
+            &sampling,
+            &[],
+            &cancel,
+            &logprobs_config,
+        )
+        .expect("the run is not cancelled");
     let mut tokens = first.new_tokens.clone();
     let mut per_step: Vec<Vec<i32>> = vec![first.new_tokens];
     while !state.finished() {
@@ -892,13 +917,16 @@ fn session_first_bonus_eos_finishes_at_begin() {
     let target = MockMtpTarget::new(vec![], vec![100]);
     let drafter = MockMtpDrafter::new(vec![]);
     let mut gen_ = MtpGenerator::new(target, Box::new(drafter), 4);
-    let (state, first) = gen_.begin_session(
-        &[1],
-        20,
-        &SamplingConfig::greedy(),
-        &[],
-        &LogprobsConfig::default(),
-    );
+    let (state, first) = gen_
+        .begin_session(
+            &[1],
+            20,
+            &SamplingConfig::greedy(),
+            &[],
+            &AtomicBool::new(false),
+            &LogprobsConfig::default(),
+        )
+        .expect("the run is not cancelled");
     assert!(state.finished(), "EOS on the first bonus finishes slice 0");
     assert!(first.finished);
     assert_eq!(first.new_tokens, vec![100]);
@@ -912,13 +940,16 @@ fn session_step_after_finish_is_a_noop() {
     let target = MockMtpTarget::new(vec![], vec![100]);
     let drafter = MockMtpDrafter::new(vec![]);
     let mut gen_ = MtpGenerator::new(target, Box::new(drafter), 4);
-    let (mut state, _first) = gen_.begin_session(
-        &[1],
-        20,
-        &SamplingConfig::greedy(),
-        &[],
-        &LogprobsConfig::default(),
-    );
+    let (mut state, _first) = gen_
+        .begin_session(
+            &[1],
+            20,
+            &SamplingConfig::greedy(),
+            &[],
+            &AtomicBool::new(false),
+            &LogprobsConfig::default(),
+        )
+        .expect("the run is not cancelled");
     assert!(state.finished());
     let out = gen_.step_session(
         &mut state,
@@ -928,6 +959,29 @@ fn session_step_after_finish_is_a_noop() {
     );
     assert!(out.finished);
     assert!(out.new_tokens.is_empty());
+}
+
+/// Issue #4377: a prefill the client's cancel stopped starts no session. The
+/// drafter is not called, and there is nothing to report for it.
+#[test]
+fn a_cancelled_prefill_starts_no_session() {
+    let target = MockMtpTarget::new(vec![vec![10, 11, 12, 13]], vec![]);
+    let drafter = MockMtpDrafter::new(vec![vec![10, 11, 12]]);
+    let mut gen_ = MtpGenerator::new(target, Box::new(drafter), 4);
+    let sampling = SamplingConfig::greedy();
+    let lp = LogprobsConfig::default();
+    let cancel = AtomicBool::new(true);
+    assert!(
+        gen_.begin_session(&[1, 2, 3], 10, &sampling, &[], &cancel, &lp)
+            .is_none()
+    );
+    assert!(
+        gen_.generate(&[1, 2, 3], 10, &sampling, &[], &cancel, &lp)
+            .is_none()
+    );
+    assert!(gen_.last_acceptance().is_none());
+    let (target, _drafter) = gen_.into_parts();
+    assert_eq!(*target.call_count.borrow(), 0);
 }
 
 #[test]
@@ -948,7 +1002,9 @@ fn session_cancel_between_rounds_finishes_without_drafting() {
     let sampling = SamplingConfig::greedy();
     let cancel = AtomicBool::new(false);
     let lp = LogprobsConfig::default();
-    let (mut state, _first) = gen_.begin_session(&[1, 2, 3], 100, &sampling, &[], &lp);
+    let (mut state, _first) = gen_
+        .begin_session(&[1, 2, 3], 100, &sampling, &[], &cancel, &lp)
+        .expect("the run is not cancelled");
     let out1 = gen_.step_session(&mut state, &sampling, &cancel, &lp);
     assert_eq!(out1.new_tokens, vec![10, 11, 12, 13]);
     assert!(!state.finished());
@@ -979,14 +1035,16 @@ fn round_loop_probe_rounds_emit_one_greedy_token_and_stay_out_of_acceptance() {
     let drafter = MockMtpDrafter::new(vec![vec![20, 21, 22]]);
     let mut gen_ = MtpGenerator::new(target, Box::new(drafter), 4).with_profile_probe_rounds(2);
 
-    let (tokens, _logprobs, _stats) = gen_.generate(
-        &[1, 2, 3],
-        7,
-        &SamplingConfig::greedy(),
-        &[],
-        &AtomicBool::new(false),
-        &LogprobsConfig::default(),
-    );
+    let (tokens, _logprobs, _stats) = gen_
+        .generate(
+            &[1, 2, 3],
+            7,
+            &SamplingConfig::greedy(),
+            &[],
+            &AtomicBool::new(false),
+            &LogprobsConfig::default(),
+        )
+        .expect("the run is not cancelled");
     assert_eq!(
         tokens,
         vec![100, 10, 11, 20, 21, 22, 23],
@@ -1032,14 +1090,16 @@ fn an_overridden_block_request_is_not_reported_as_the_width_used() {
     let drafter = MockMtpDrafter::new(vec![vec![10, 11, 12, 13], vec![20, 21, 22, 23]])
         .with_configured_block(2);
     let mut gen_ = MtpGenerator::new(target, Box::new(drafter), 5);
-    let _ = gen_.generate(
-        &[1, 2, 3],
-        10,
-        &SamplingConfig::greedy(),
-        &[],
-        &AtomicBool::new(false),
-        &LogprobsConfig::default(),
-    );
+    let _ = gen_
+        .generate(
+            &[1, 2, 3],
+            10,
+            &SamplingConfig::greedy(),
+            &[],
+            &AtomicBool::new(false),
+            &LogprobsConfig::default(),
+        )
+        .expect("the run is not cancelled");
 
     let summary = gen_
         .last_acceptance()
@@ -1156,14 +1216,16 @@ fn a_linear_tree_round_lands_where_the_chain_round_lands() {
         let target = if tree { target.tree_capable() } else { target };
         let drafter = MockMtpDrafter::new(scripted_drafts());
         let mut gen_ = MtpGenerator::new(target, Box::new(drafter), 4).with_tree_drafting(tree);
-        let (tokens, _logprobs, stats) = gen_.generate(
-            &[1, 2, 3],
-            13,
-            &SamplingConfig::greedy(),
-            &[],
-            &AtomicBool::new(false),
-            &LogprobsConfig::default(),
-        );
+        let (tokens, _logprobs, stats) = gen_
+            .generate(
+                &[1, 2, 3],
+                13,
+                &SamplingConfig::greedy(),
+                &[],
+                &AtomicBool::new(false),
+                &LogprobsConfig::default(),
+            )
+            .expect("the run is not cancelled");
         let log = gen_.target().verify_log.borrow().clone();
         (tokens, stats.generated_tokens, log)
     };
@@ -1241,13 +1303,19 @@ impl MtpTarget for BranchingTreeTarget {
         sampler: &SamplingConfig,
         token_history: &[i32],
         logprobs_config: &LogprobsConfig,
-    ) -> (
+        cancel: &AtomicBool,
+    ) -> Option<(
         i32,
         MtpVerifyOutput,
         Option<crate::sampling::TokenLogprobData>,
-    ) {
-        self.inner
-            .prefill_and_seed(prompt_tokens, sampler, token_history, logprobs_config)
+    )> {
+        self.inner.prefill_and_seed(
+            prompt_tokens,
+            sampler,
+            token_history,
+            logprobs_config,
+            cancel,
+        )
     }
 
     fn embed_token(&self, token_id: i32) -> UniquePtr<MlxArray> {
@@ -1403,14 +1471,16 @@ fn run_tree_round(
         top_k: 1,
         ..LogprobsConfig::default()
     };
-    let (tokens, logprobs, _stats) = gen_.generate(
-        &[1, 2, 3],
-        max_tokens,
-        &SamplingConfig::greedy(),
-        &[],
-        &AtomicBool::new(false),
-        &logprobs_config,
-    );
+    let (tokens, logprobs, _stats) = gen_
+        .generate(
+            &[1, 2, 3],
+            max_tokens,
+            &SamplingConfig::greedy(),
+            &[],
+            &AtomicBool::new(false),
+            &logprobs_config,
+        )
+        .expect("the run is not cancelled");
     assert_eq!(logprobs.len(), tokens.len(), "one entry per emitted token");
     for lp in logprobs.iter().skip(1).flatten() {
         assert_eq!(lp.top_alternatives, [(lp.token_id, lp.logprob)]);

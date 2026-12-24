@@ -34,7 +34,9 @@ fn bursts<T: DFlashTargetModel>(
         assert_eq!(drafter.kind(), DrafterKind::Dflash);
         result.map_err(|outcome| match outcome {
             BurstOutcome::Error(reason) => reason,
-            BurstOutcome::DeclineToClassic => panic!("a decline hides the reason"),
+            BurstOutcome::DeclineToClassic | BurstOutcome::Cancelled => {
+                panic!("this outcome hides the reason")
+            }
         })
     };
 

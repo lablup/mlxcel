@@ -74,7 +74,13 @@ fn sliding_rollback_after_verify_matches_shorter_forward() {
             let whole = 0..prompt.len();
             for keep in 0..=block.len() {
                 let spec = tiny_random_wrapper();
-                spec.mtp_prefill_for_sequence(prompt, std::slice::from_ref(&whole), None);
+                spec.mtp_prefill_for_sequence(
+                    prompt,
+                    std::slice::from_ref(&whole),
+                    None,
+                    &std::sync::atomic::AtomicBool::new(false),
+                )
+                .expect("the prefill is not cancelled");
                 let (verify_logits, _) = spec.mtp_verify_with_mode(&block, None, mode);
                 let verify_logits = logits_of(&verify_logits);
                 spec.mtp_rollback_for_sequence(None, (block.len() - keep) as i32)
@@ -166,7 +172,14 @@ fn an_inexact_batched_subop_declines_the_width_and_falls_back_to_the_chain() {
     let prompt = [1, 5, 2];
     let block = [2, 6, 1, 4, 3, 7, 5];
     let whole = 0..prompt.len();
-    model.mtp_prefill_for_sequence(&prompt, std::slice::from_ref(&whole), None);
+    model
+        .mtp_prefill_for_sequence(
+            &prompt,
+            std::slice::from_ref(&whole),
+            None,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .expect("the prefill is not cancelled");
     let (logits, _) = model.mtp_verify_for_sequence(&block, None);
     let logits = logits_of(&logits);
     let chain = classic_chain(&tiny_random_wrapper(), &prompt, &block);

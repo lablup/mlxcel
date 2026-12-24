@@ -27,19 +27,37 @@
 //! elsewhere the calls are forwarded and the test reports that it was skipped.
 //! A failure aborts the process, because MLX throws during `eval`.
 //!
+//! # CPU products under guard pages
+//!
+//! Only GPU products belong here. A CPU `sgemm` on these buffers can crash in
+//! `sgemm_otcopy_ARMV8SVE`, which is a defect of OpenBLAS and not of MLX or of
+//! the caller. `COPY1x8` in its [`sgemm_tcopy_8.S`] loads four floats, then
+//! loads the same addresses again as 8-byte values, so it can read 4 bytes past
+//! the matrix. It discards the extra bytes, so results are right.
+//!
+//! The kernel serves the `ARMV8SVE` and `NEOVERSEV1` cores and copies this way
+//! with an odd M and K >= 8. In OpenBLAS 0.3.26, M = 1, N = 1, K = 8 is enough.
+//! On its develop branch (`f917a0994`) such small products take other routes,
+//! and an odd M crashes in products large enough to be packed, for example
+//! M = 65, N = 64, K = 64. Set `OPENBLAS_CORETYPE=ARMV8` to run CPU products
+//! under guard pages.
+//!
+//! [`sgemm_tcopy_8.S`]: https://github.com/OpenMathLib/OpenBLAS/blob/develop/kernel/arm64/sgemm_tcopy_8.S
+//!
 //! ```sh
 //! cargo test -p mlxcel-core --profile test-fast --features cuda --test cuda_guard_pages -- --test-threads=1
 //! ```
 
 #![cfg(all(feature = "cuda", target_os = "linux"))]
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{CStr, c_int, c_void};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
+use mlxcel_core::native_env::{remove_native_var, set_native_var};
 use mlxcel_core::{MlxArray, UniquePtr, dtype};
 
 const CUDA_SUCCESS: c_int = 0;
@@ -204,15 +222,100 @@ fn assert_close(got: &MlxArray, want: &MlxArray, case: &str) {
     assert!(worst <= 0.5, "{case}: off by {worst}");
 }
 
-/// Whether the PTX cache under `dir` holds a module named `prefix*`.
-fn compiled(dir: &Path, prefix: &str) -> bool {
-    std::fs::read_dir(dir)
-        .expect("a readable PTX cache")
-        .map(|entry| entry.expect("a readable PTX cache entry"))
-        .any(|entry| {
-            entry.path().is_dir() && compiled(&entry.path(), prefix)
-                || entry.file_name().to_string_lossy().starts_with(prefix)
-        })
+/// The files in the PTX cache under `dir`, each named after its module.
+fn compiled(dir: &Path) -> BTreeSet<String> {
+    let mut modules = BTreeSet::new();
+    for entry in std::fs::read_dir(dir).expect("a readable PTX cache") {
+        let entry = entry.expect("a readable PTX cache entry");
+        if entry.path().is_dir() {
+            modules.extend(compiled(&entry.path()));
+        } else {
+            modules.insert(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    modules
+}
+
+/// Prepares the process once and lets one test at a time use the environment
+/// and the device. `None` where buffers cannot be guarded.
+fn guarded_device() -> Option<(MutexGuard<'static, ()>, &'static Path)> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    static PTX: OnceLock<tempfile::TempDir> = OnceLock::new();
+    let serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    if !mlxcel_core::gpu_backend_available() || !host_page_tables() {
+        eprintln!("skipped: device 0 does not read host memory through the host's page tables");
+        return None;
+    }
+    // The PTX cache is keyed by module name only, so a warm one could hide a
+    // change of the kernel source. An empty one compiles the current source.
+    // MLX refuses a directory that the group or others can write, and reads
+    // the variable once per process.
+    let ptx = PTX.get_or_init(|| {
+        let ptx = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("a temporary directory");
+        // SAFETY: `serial` keeps the other tests out, and this is before the
+        // first MLX call that compiles a kernel.
+        unsafe { set_native_var("MLX_PTX_CACHE_DIR", ptx.path()) };
+        // A cached buffer may be a unified one, which is not guarded.
+        mlxcel_core::memory::set_cache_limit(0);
+        ptx
+    });
+    Some((serial, ptx.path()))
+}
+
+const DTYPE: i32 = dtype::BFLOAT16;
+
+/// A `rows` x `cols` product with `outs` columns, against the dense reference.
+fn check_product(rows: i32, cols: i32, outs: i32, bits: i32) {
+    let plane = Plane::new(&[outs, cols], 64, bits, "affine", DTYPE);
+    let x = wave(&[rows, cols], DTYPE);
+    // SAFETY: the biases are owned by `plane`.
+    let out = unsafe {
+        mlxcel_core::quantized_matmul(
+            &x,
+            &plane.weight,
+            &plane.scales,
+            plane.biases(),
+            true,
+            plane.group_size,
+            plane.bits,
+            plane.mode,
+        )
+    };
+    let want = mlxcel_core::matmul(&x, &plane.transposed());
+    assert_close(&out, &want, &format!("{rows}x{cols}x{outs}, {bits}-bit"));
+}
+
+/// The sorted gather of 16 rows over two experts, against the dense reference.
+fn check_sorted_gather(cols: i32, outs: i32) {
+    const EXPERTS: i32 = 2;
+    const PAIRS: i32 = 16;
+    let plane = Plane::new(&[EXPERTS, outs, cols], 32, 4, "mxfp4", DTYPE);
+    let x = wave(&[PAIRS, 1, cols], DTYPE);
+    let experts: Vec<i32> = (0..PAIRS).map(|i| i * EXPERTS / PAIRS).collect();
+    let experts = mlxcel_core::from_slice_i32(&experts, &[PAIRS]);
+    // SAFETY: every pointer is null or owned by this scope.
+    let out = unsafe {
+        mlxcel_core::gather_qmm(
+            &x,
+            &plane.weight,
+            &plane.scales,
+            plane.biases(),
+            std::ptr::null(),
+            &*experts,
+            true,
+            plane.group_size,
+            plane.bits,
+            true,
+            plane.mode,
+            std::ptr::null(),
+        )
+    };
+    let picked = mlxcel_core::take(&plane.transposed(), &experts, 0);
+    let want = mlxcel_core::matmul(&x, &picked);
+    assert_close(&out, &want, &format!("sorted gather, {cols}x{outs}"));
 }
 
 /// Products of one, two and four K tiles at row counts that select the 16-,
@@ -220,25 +323,9 @@ fn compiled(dir: &Path, prefix: &str) -> bool {
 /// main loop. All buffers have a size MLX does not round up.
 #[test]
 fn quantized_products_stay_inside_their_buffers() {
-    if !mlxcel_core::gpu_backend_available() || !host_page_tables() {
-        eprintln!("skipped: device 0 does not read host memory through the host's page tables");
+    let Some((_serial, ptx)) = guarded_device() else {
         return;
-    }
-    // The PTX cache is keyed by module name only, so a warm one could hide a
-    // change of the kernel source. An empty one compiles the current source.
-    // MLX refuses a directory that the group or others can write.
-    let ptx = tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .expect("a temporary directory");
-    // SAFETY: the only test of this binary, before its first MLX call that
-    // compiles a kernel.
-    unsafe { mlxcel_core::native_env::set_native_var("MLX_PTX_CACHE_DIR", ptx.path()) };
-    // A cached buffer may be a unified one, which is not guarded.
-    mlxcel_core::memory::set_cache_limit(0);
-
-    const OUT: i32 = 128;
-    const DTYPE: i32 = dtype::BFLOAT16;
+    };
     for (cols, bits, row_counts) in [
         (64, 4, &[8, 32, 64][..]),
         (128, 4, &[8, 32, 64]),
@@ -246,62 +333,107 @@ fn quantized_products_stay_inside_their_buffers() {
         (64, 8, &[8]),
         (128, 8, &[8]),
     ] {
-        let plane = Plane::new(&[OUT, cols], 64, bits, "affine", DTYPE);
         for &rows in row_counts {
-            let x = wave(&[rows, cols], DTYPE);
-            // SAFETY: the biases are owned by `plane`.
-            let out = unsafe {
-                mlxcel_core::quantized_matmul(
-                    &x,
-                    &plane.weight,
-                    &plane.scales,
-                    plane.biases(),
-                    true,
-                    plane.group_size,
-                    plane.bits,
-                    plane.mode,
-                )
-            };
-            let want = mlxcel_core::matmul(&x, &plane.transposed());
-            assert_close(&out, &want, &format!("{rows}x{cols}, {bits}-bit"));
+            check_product(rows, cols, 128, bits);
         }
     }
     for cols in [64, 128] {
-        const EXPERTS: i32 = 2;
-        const PAIRS: i32 = 16;
-        let plane = Plane::new(&[EXPERTS, OUT, cols], 32, 4, "mxfp4", DTYPE);
-        let x = wave(&[PAIRS, 1, cols], DTYPE);
-        let experts: Vec<i32> = (0..PAIRS).map(|i| i * EXPERTS / PAIRS).collect();
-        let experts = mlxcel_core::from_slice_i32(&experts, &[PAIRS]);
-        // SAFETY: every pointer is null or owned by this scope.
-        let out = unsafe {
-            mlxcel_core::gather_qmm(
-                &x,
-                &plane.weight,
-                &plane.scales,
-                plane.biases(),
-                std::ptr::null(),
-                &*experts,
-                true,
-                plane.group_size,
-                plane.bits,
-                true,
-                plane.mode,
-                std::ptr::null(),
-            )
-        };
-        let picked = mlxcel_core::take(&plane.transposed(), &experts, 0);
-        let want = mlxcel_core::matmul(&x, &picked);
-        assert_close(&out, &want, &format!("sorted gather, {cols} columns"));
+        check_sorted_gather(cols, 128);
     }
     assert!(
         GUARDED_COUNT.load(Ordering::Relaxed) > 0,
         "MLX did not allocate through this binary's cudaMallocAsync"
     );
-    for module in ["qmm_sm80_", "gather_qmm_rhs_sm80_"] {
+    let modules = compiled(ptx);
+    for kernel in ["qmm_sm80_", "gather_qmm_rhs_sm80_"] {
         assert!(
-            compiled(ptx.path(), module),
-            "no {module} kernel ran: the products above took another one"
+            modules.iter().any(|module| module.starts_with(kernel)),
+            "no {kernel} kernel ran: the products above took another one"
         );
     }
+}
+
+/// Runs `check` with the tile variable `name` set, and returns the modules it
+/// newly compiled for an overridden tile. The kernels read the variables per launch.
+fn overridden_modules(ptx: &Path, name: &str, tile: i32, check: impl FnOnce()) -> Vec<String> {
+    struct Unset<'a>(&'a str);
+    impl Drop for Unset<'_> {
+        fn drop(&mut self) {
+            // SAFETY: as for the write below.
+            unsafe { remove_native_var(self.0) };
+        }
+    }
+    let before = compiled(ptx);
+    // SAFETY: `guarded_device` admits one test at a time, and no MLX work is
+    // pending between two checks.
+    unsafe { set_native_var(name, tile.to_string()) };
+    let unset = Unset(name);
+    check();
+    drop(unset);
+    compiled(ptx)
+        .difference(&before)
+        .filter(|module| module.contains("_mo"))
+        .cloned()
+        .collect()
+}
+
+/// An override that does not divide its dimension would read past each row (K)
+/// or also write past each output row (N), so the stock tile runs instead
+/// (issue #4373). One test per case, because a fault ends the process.
+fn assert_ignored(name: &str, tile: i32, check: impl FnOnce()) {
+    let Some((_serial, ptx)) = guarded_device() else {
+        return;
+    };
+    let modules = overridden_modules(ptx, name, tile, check);
+    assert!(modules.is_empty(), "{name}={tile} compiled {modules:?}");
+}
+
+#[test]
+fn product_ignores_a_k_tile_that_does_not_divide_k() {
+    assert_ignored("MLXCEL_QMM_TILE_K", 128, || check_product(8, 64, 128, 4));
+}
+
+#[test]
+fn product_ignores_an_n_tile_that_does_not_divide_n() {
+    assert_ignored("MLXCEL_QMM_TILE_N", 256, || check_product(8, 64, 128, 4));
+}
+
+#[test]
+fn sorted_gather_ignores_a_k_tile_that_does_not_divide_k() {
+    assert_ignored("MLXCEL_QMM_TILE_K", 128, || check_sorted_gather(64, 128));
+}
+
+#[test]
+fn sorted_gather_ignores_an_n_tile_that_does_not_divide_n() {
+    assert_ignored("MLXCEL_QMM_TILE_N", 256, || check_sorted_gather(64, 128));
+}
+
+/// An override that divides its dimension still picks the tile. These products
+/// differ in bits from the ignored cases, so neither can reuse the other's
+/// compiled module.
+#[test]
+fn tile_overrides_that_divide_their_dimension_apply() {
+    let Some((_serial, ptx)) = guarded_device() else {
+        return;
+    };
+    for (name, tile, cols, outs, tag) in [
+        ("MLXCEL_QMM_TILE_M", 32, 64, 128, "_mo32x128x64_"),
+        ("MLXCEL_QMM_TILE_N", 256, 64, 256, "_mo16x256x64_"),
+        ("MLXCEL_QMM_TILE_K", 128, 128, 128, "_mo16x128x128_"),
+    ] {
+        let modules = overridden_modules(ptx, name, tile, || check_product(8, cols, outs, 8));
+        assert!(
+            !modules.is_empty() && modules.iter().all(|module| module.contains(tag)),
+            "{name}={tile} compiled {modules:?}"
+        );
+    }
+    let name = "MLXCEL_QMM_TILE_M";
+    let modules = overridden_modules(ptx, name, 32, || check_sorted_gather(64, 128));
+    assert!(
+        !modules.is_empty()
+            && modules
+                .iter()
+                .all(|module| module.contains("_mo32x128x64_")),
+        "{name}=32 compiled {modules:?}"
+    );
 }

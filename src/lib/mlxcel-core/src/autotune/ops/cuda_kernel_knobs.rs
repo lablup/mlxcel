@@ -108,7 +108,9 @@ pub fn default_tile_m(m: usize, cap: i64) -> i64 {
 ///
 /// Only `tile_m` is tuned. `tile_n` and `tile_k` are fixed because the kernel's
 /// MMA shared-memory layout is built for them; the #637 spike swept both and
-/// every wider `tile_n` / deeper `tile_k` failed to JIT.
+/// every wider `tile_n` / deeper `tile_k` failed to JIT. At the current MLX pin
+/// a `tile_n` of 256 and a `tile_k` of 128 do compile, but they have not been
+/// timed, and each works only for shapes it divides (#4373).
 #[must_use]
 pub fn tile_m_candidates(cap: i64) -> Vec<i64> {
     let cap = cap.max(TILE_M_MIN);
