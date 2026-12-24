@@ -39,8 +39,8 @@ use super::role_shutdown_tests::{
     ENDLESS, LONG_DRAIN, endpoint, metadata, next_control, next_result, node, prefilled, terminal,
 };
 use super::{
-    Control, DecodeStream, GenerateEvent, MAX_UNSENT, Outbox, Phase, REPLY_LIMIT, ResultFrame,
-    Ticket, native_handoff,
+    After, Control, DecodeStream, GenerateEvent, MAX_UNSENT, Outbox, Phase, REPLY_LIMIT,
+    ResultFrame, Ticket, native_handoff,
 };
 use crate::distributed::disaggregated::nixl::Policy;
 use crate::distributed::disaggregated::serving::ServingMode;
@@ -48,7 +48,7 @@ use crate::distributed::handshake_warn::HANDSHAKE_WARN_PER_WINDOW;
 use crate::distributed::mock_transport::{MockRouter, MockTransport, MockTransportConfig};
 use crate::distributed::transport::{Transport, TransportMessage};
 use crate::server::batch::scheduler::cycle_llama_scheduler_for_tests;
-use crate::server::model_provider::TokenMeta;
+use crate::server::model_provider::{GenerationResult, StopKind, TokenMeta};
 
 async fn with_buffer(net: &MockRouter, name: &str, buffer: usize) -> MockTransport {
     let config = MockTransportConfig {
@@ -492,13 +492,23 @@ fn a_lost_router_loses_only_its_own_streams() {
                 if !unreachable {
                     tokio::time::advance(REPLY_LIMIT).await;
                     tokens(&router, 5).await;
+                    // It reads again, and hears at once that both have ended.
+                    assert!(matches!(next_control(&lost).await, Control::Probe(0)));
+                    let mut ended = Vec::new();
+                    for _ in 0..2 {
+                        let end = soon(&router, next_result(&lost)).await;
+                        assert!(end.done && end.error.unwrap().contains("could not deliver"));
+                        ended.push(end.request_id);
+                    }
+                    ended.sort_unstable();
+                    assert_eq!(ended, [2, 3]);
                 }
                 let epoch = epoch(&prefill).await;
                 other_rows_are_free(&prefill, epoch, &kv).await;
                 tokens(&router, 5).await;
             })
             .await;
-            assert_eq!(lost.received_count(), 0);
+            assert!(lost.recv().now_or_never().is_none());
         });
         assert_eq!(live_blocks(&mut scheduler), before);
     }
@@ -551,7 +561,7 @@ fn a_stream_past_its_unsent_limit_ends() {
         stall("slow", &decode).await;
         let (tx, rx) = std::sync::mpsc::channel();
         let mut stream = DecodeStream::new(2, "slow".to_owned(), rx, None);
-        let mut outbox = Outbox::new(&decode);
+        let mut outbox = Outbox::new(Arc::new(decode));
         let id = mlxcel_core::cache::SequenceId::from_raw(1);
         let mut flush = |text: String| {
             let token = GenerateEvent::Token(text, TokenMeta::default());
@@ -621,4 +631,149 @@ fn a_stop_keeps_an_import_that_is_being_acknowledged() {
         assert_eq!(live_blocks(&mut scheduler), before);
         assert!(!scheduler.decode_handoff_step(), "a row was left active");
     }
+}
+
+/// Let `time` pass beside the active streams, in steps in which the sends go on.
+async fn pass(time: Duration) {
+    let step = Duration::from_millis(100);
+    for _ in 0..time.as_millis() / step.as_millis() {
+        tokio::time::advance(step).await;
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+/// `what`, or a failure when stream 1 gets many tokens before it. The clock stands
+/// still beside an active stream, so a timeout would not end.
+async fn soon<T>(router: &MockTransport, what: impl Future<Output = T>) -> T {
+    tokio::select! {
+        biased;
+        what = what => what,
+        () = tokens(router, 500) => panic!("it is still waiting"),
+    }
+}
+
+/// The acknowledgement of an import waits behind tokens for the same node, whose
+/// sends are slow or fail late. It is given up in time, and the next import runs.
+#[test]
+fn an_acknowledgement_behind_slow_results_does_not_hold_the_next_import() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut scheduler = cycle_llama_scheduler_for_tests();
+    let short = prefilled(&mut scheduler);
+    let kv = long_prefilled(&mut scheduler);
+    for (delay, succeed) in [(2900, true), (2300, false)] {
+        run_paused(async {
+            let net = MockRouter::new();
+            let router = healthy_router(&net).await;
+            let prefill = endpoint(&net, "prefill").await;
+            let slow = with_buffer(&net, "slow", 64).await;
+            beside(&net, &mut scheduler, native(FRAME), async {
+                stream_to(&prefill, 1, "router", ENDLESS, &short).await;
+                let epoch = epoch(&slow).await;
+                ask(&slow, epoch, 2, &kv, true).await;
+                let ticket = granted(&slow).await;
+                net.slow_sends("slow", Duration::from_millis(delay), succeed);
+                for id in [3, 4] {
+                    stream_to(&prefill, id, "slow", ENDLESS, &short).await;
+                }
+                send_kv(&slow, ticket, &kv).await;
+                tokens(&router, 100).await;
+                pass(REPLY_LIMIT + Duration::from_millis(200)).await;
+                soon(&router, stream_to(&prefill, 5, "other", ENDLESS, &short)).await;
+            })
+            .await;
+        });
+    }
+}
+
+/// Requests that ended before the stop keep the drain open until their last
+/// frames were delivered.
+#[test]
+fn a_stop_delivers_the_streams_that_have_ended() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut scheduler = cycle_llama_scheduler_for_tests();
+    let short = prefilled(&mut scheduler);
+    run_paused(async {
+        let net = MockRouter::new();
+        let router = healthy_router(&net).await;
+        let prefill = endpoint(&net, "prefill").await;
+        let mut decode = node(&net, ServingMode::DecodeOnly, "decode").await;
+        decode.native = Some(native(FRAME));
+        let shutdown = RoleShutdown {
+            drain: LONG_DRAIN,
+            ..Default::default()
+        };
+        let peers = async {
+            net.slow_sends("router", Duration::from_secs(2), true);
+            for id in 0..ROWS {
+                stream_to(&prefill, id, "router", 5, &short).await;
+            }
+            shutdown.stop.cancel();
+            let mut ended = 0;
+            while ended < ROWS {
+                let result = next_result(&router).await;
+                assert_eq!(result.error, None);
+                ended += u64::from(result.done);
+            }
+        };
+        let (status, ()) = tokio::join!(
+            decode.run_decode_role_networked(&mut scheduler, &shutdown),
+            async {
+                tokio::time::timeout(LONG_DRAIN, peers)
+                    .await
+                    .expect("all have ended")
+            },
+        );
+        status.expect("a requested stop is not an error");
+    });
+}
+
+/// The tokens of a stream do not fit into the queue of its router, but its small
+/// last frame would. The request must not look complete.
+#[test]
+fn a_stream_with_a_lost_frame_does_not_look_complete() {
+    run_paused(async {
+        let net = MockRouter::new();
+        let decode = Arc::new(endpoint(&net, "decode").await);
+        let _full = with_buffer(&net, "full", 1).await;
+        stall("full", &decode).await;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut stream = DecodeStream::new(2, "full".to_owned(), rx, None);
+        let mut outbox = Outbox::new(decode);
+        let filler = |size: usize| {
+            Ok(TransportMessage::Control {
+                operation: "filler".to_owned(),
+                payload: vec![0; size].into(),
+            })
+        };
+        // Leaves about 10 KiB of the 4 MiB.
+        for size in [2 << 20, (2 << 20) - (10 << 10)] {
+            assert!(outbox.push("full", After::Answer, filler(size)));
+        }
+        let id = mlxcel_core::cache::SequenceId::from_raw(1);
+        let text = GenerateEvent::Token("a".repeat(20 << 10), TokenMeta::default());
+        tx.send(text).unwrap();
+        let done = GenerationResult {
+            text: String::new(),
+            prompt_tokens: 4,
+            completion_tokens: 1,
+            generation_time_ms: 0,
+            prompt_eval_ms: 0,
+            generation_only_ms: 0,
+            decode_window_tokens: None,
+            finish_reason: "stop".to_owned(),
+            ran_to_end: true,
+            stop_kind: StopKind::Eos,
+            logprobs: None,
+            cached_tokens: 0,
+            generated_token_ids: Vec::new(),
+            structured_output: None,
+            speculative: None,
+        };
+        tx.send(GenerateEvent::Done(done)).unwrap();
+        assert!(!stream.flush(id, &mut outbox));
+        assert!(outbox.is_lost(After::Stream(id, 2)));
+        assert!(!outbox.has_results(), "an end was queued");
+    });
 }

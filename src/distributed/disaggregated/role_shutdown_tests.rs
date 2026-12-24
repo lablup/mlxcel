@@ -694,7 +694,7 @@ fn refusing_a_full_queue_is_bounded_in_time() {
             (0..200).map(|_| ("peer".to_owned(), probe())).collect();
         for queued in [queued, native_handoff::Inbox::new()] {
             let started = Instant::now();
-            let mut outbox = Outbox::new(decode.transport());
+            let mut outbox = Outbox::new(decode.transport.clone());
             decode
                 .refuse_received(&mut outbox, queued, |_, _| {
                     std::thread::sleep(Duration::from_millis(20));

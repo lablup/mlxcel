@@ -56,7 +56,9 @@ use role_outbox::{After, Outbox, Sent};
 #[path = "role_shutdown.rs"]
 mod role_shutdown;
 pub(crate) use role_shutdown::RoleShutdown;
-use role_shutdown::{end_stream, refuse_incomplete_handoff, refuse_native_handoff, refuse_prefill};
+use role_shutdown::{
+    end_stream, lost_stream, refuse_incomplete_handoff, refuse_native_handoff, refuse_prefill,
+};
 
 /// Set to `true` the first time the no-allowlist warning is emitted so
 /// subsequent requests in the same process do not flood the log.
@@ -233,7 +235,7 @@ pub struct ServingCoordinator {
     /// transport in B3.
     ///
     /// [`MockTransport`]: crate::distributed::mock_transport::MockTransport
-    transport: Box<dyn Transport>,
+    transport: Arc<dyn Transport>,
 
     /// Address of the peer this node hands off to or receives from.
     ///
@@ -273,7 +275,7 @@ impl ServingCoordinator {
     pub fn new(mode: ServingMode, transport: Box<dyn Transport>, peer: impl Into<String>) -> Self {
         Self {
             mode,
-            transport,
+            transport: transport.into(),
             peer: peer.into(),
             decode_allowlist: DecodeAllowlist::default(),
             intake: Default::default(),
@@ -826,7 +828,7 @@ impl ServingCoordinator {
             }
         }
         tracing::info!("prefill role: stopping; refusing the requests not started");
-        let mut outbox = Outbox::new(self.transport());
+        let mut outbox = Outbox::new(Arc::clone(&self.transport));
         self.refuse_received(&mut outbox, inbox, refuse_prefill)
             .await;
         Ok(())
@@ -917,7 +919,7 @@ impl ServingCoordinator {
                 }
             }
         }
-        let mut outbox = Outbox::new(self.transport());
+        let mut outbox = Outbox::new(Arc::clone(&self.transport));
         self.refuse_received(&mut outbox, Default::default(), |peer, frame| {
             refuse_native_handoff(peer, &frame)
         })
@@ -932,7 +934,7 @@ impl ServingCoordinator {
         leases: &mut Reservations,
         streams: &mut Streams,
         imports: &mut Imports,
-        outbox: &mut Outbox<'_>,
+        outbox: &mut Outbox,
         peer: String,
         frame: TransportMessage,
         from_nixl: bool,
@@ -1040,7 +1042,7 @@ impl ServingCoordinator {
         mut leases: Option<&mut Reservations>,
         imports: &mut Imports,
         streams: &mut Streams,
-        outbox: &mut Outbox<'_>,
+        outbox: &mut Outbox,
     ) {
         for Sent { peer, after, error } in outbox.progress().await {
             let now = std::time::Instant::now();
@@ -1061,23 +1063,30 @@ impl ServingCoordinator {
                         error.is_none(),
                     );
                 }
-                (After::Stream(id), leases) => {
-                    let Some(i) = streams.iter().position(|(row, _)| *row == id) else {
-                        continue;
-                    };
+                (After::Stream(id, request_id), leases) => {
+                    // It is gone already when its last frame was queued.
+                    let row = streams.iter().position(|(row, _)| *row == id);
                     if error.is_none() {
-                        streams[i].1.sending = false;
+                        if let Some(i) = row {
+                            streams[i].1.sending = false;
+                        }
                         continue;
                     }
-                    let (_, stream) = streams.swap_remove(i);
+                    if let Some(i) = row {
+                        let (_, stream) = streams.swap_remove(i);
+                        scheduler.cancel_handoff(id);
+                        stream.release(leases);
+                    }
                     role_outbox::warn_undelivered(format_args!(
-                        "decode role: request {} cancelled, its reply was not delivered",
-                        stream.request_id
+                        "decode role: request {request_id} ended, its reply was not delivered"
                     ));
-                    scheduler.cancel_handoff(id);
-                    stream.release(leases);
+                    // For a router that only paused. It would wait long for the
+                    // end of the request otherwise.
+                    if let Some((router, end)) = lost_stream(request_id, peer) {
+                        outbox.push(&router, After::Result, Ok(end));
+                    }
                 }
-                (After::Nothing | After::Grant(_) | After::Import { .. }, _) => {}
+                (After::Answer | After::Grant(_) | After::Import { .. } | After::Result, _) => {}
             }
         }
     }
@@ -1106,7 +1115,7 @@ impl ServingCoordinator {
         shutdown: &RoleShutdown,
     ) -> Result<()> {
         let mut imports = Imports::default();
-        let mut outbox = Outbox::new(self.transport());
+        let mut outbox = Outbox::new(Arc::clone(&self.transport));
         let ended = self.decode_role_loop(scheduler, shutdown, &mut imports, &mut outbox);
         let ended = ended.await;
         // However the loop ended, an unfinished import owns pool blocks.
@@ -1120,7 +1129,7 @@ impl ServingCoordinator {
         scheduler: &mut BatchScheduler,
         shutdown: &RoleShutdown,
         imports: &mut Imports,
-        outbox: &mut Outbox<'_>,
+        outbox: &mut Outbox,
     ) -> Result<()> {
         let mut streams = Streams::new();
         // Set at the stop: when the streams still active are ended.
@@ -1161,7 +1170,10 @@ impl ServingCoordinator {
             }
             // It becomes a stream, or not, once its acknowledgement was sent.
             let active = !streams.is_empty() || imports.acknowledging().is_some();
-            if drain_until.is_some_and(|until| !active || tokio::time::Instant::now() >= until) {
+            // The last frames of a stream that has ended belong to it.
+            if drain_until.is_some_and(|until| {
+                !(active || outbox.has_results()) || tokio::time::Instant::now() >= until
+            }) {
                 if !streams.is_empty() {
                     tracing::warn!(
                         "decode role: ending {} stream(s) still active at the drain bound",
@@ -1175,7 +1187,7 @@ impl ServingCoordinator {
                 let ended = streams.into_iter().map(|(_, stream)| stream);
                 for stream in ended.chain(unacknowledged) {
                     if let Some((peer, frame)) = end_stream(stream.request_id, stream.reply_to) {
-                        outbox.push(&peer, After::Nothing, Ok(frame));
+                        outbox.push(&peer, After::Result, Ok(frame));
                     }
                 }
                 self.refuse_received(outbox, Default::default(), |peer, frame| {
@@ -1190,8 +1202,9 @@ impl ServingCoordinator {
             let idle = streams.is_empty() && !imports.is_writing();
             let waiting = leases.as_ref().is_some_and(Reservations::has_reserved);
             let next_warm = warm.next(idle && waiting, || scheduler.submit_gpu_work());
-            let next_sweep = last_sweep + SWEEP_INTERVAL;
-            let wake = next_warm.map_or(next_sweep, |warm| warm.min(next_sweep));
+            let next_sweep = leases.is_some().then(|| last_sweep + SWEEP_INTERVAL);
+            let wake = next_warm.into_iter().chain(next_sweep).chain(drain_until);
+            let wake = wake.min();
             tokio::select! {
                 biased;
                 () = shutdown.stop.cancelled(), if drain_until.is_none() => {
@@ -1211,7 +1224,7 @@ impl ServingCoordinator {
                         let mut intake = self.intake.lock().await;
                         for (_, (_, meta)) in intake.pending.drain() {
                             if let Some((peer, frame)) = refuse_incomplete_handoff(meta) {
-                                outbox.push(&peer, After::Nothing, Ok(frame));
+                                outbox.push(&peer, After::Result, Ok(frame));
                             }
                         }
                     }
@@ -1249,7 +1262,7 @@ impl ServingCoordinator {
                     };
                     let refused = drain_until.and_then(|_| self.refuse_handoff(&peer, &frame));
                     if let Some((peer, refusal)) = refused {
-                        outbox.push(&peer, After::Nothing, Ok(refusal));
+                        outbox.push(&peer, After::Answer, Ok(refusal));
                     } else if let Some(leases) = &mut leases {
                         self.handle_native_frame(scheduler, leases, &mut streams, imports, outbox, peer, frame, false);
                     }
@@ -1282,7 +1295,7 @@ impl ServingCoordinator {
                         Err(e) => {
                             // An admission failure must not tear down other live requests.
                             let error = format!("decode role: ingest handoff: {e}");
-                            outbox.push(&stream.reply_to, After::Nothing, stream.terminal(Some(error), None));
+                            outbox.push(&stream.reply_to, After::Result, stream.terminal(Some(error), None));
                         }
                     }
                     // Rejected pairs consume no slot. A permanently ready
@@ -1296,7 +1309,7 @@ impl ServingCoordinator {
                 () = outbox.wait() => {}
                 () = tokio::task::yield_now(), if !streams.is_empty() || imports.is_writing() => {}
                 // The top of the loop does what is due then.
-                () = tokio::time::sleep_until(wake), if leases.is_some() => {}
+                () = async { tokio::time::sleep_until(wake.expect("a time")).await }, if wake.is_some() => {}
             }
 
             if let Some(leases) = &mut leases {
@@ -1347,18 +1360,18 @@ fn warn_refused(what: std::fmt::Arguments<'_>) {
 
 /// Queue `reply` for `peer`. If it carries a grant or asks for the next part, the
 /// grant ends with a failed delivery.
-fn answer(outbox: &mut Outbox<'_>, peer: &str, reply: Control) {
+fn answer(outbox: &mut Outbox, peer: &str, reply: Control) {
     let after = match reply {
         Control::Status(ticket, Phase::Reserved) | Control::Received(ticket, _) => {
             After::Grant(ticket)
         }
-        _ => After::Nothing,
+        _ => After::Answer,
     };
     outbox.push(peer, after, reply.encode());
 }
 
 /// Queue the rejection each `(peer, attempt)` is owed.
-fn reject(outbox: &mut Outbox<'_>, refused: Vec<(String, u128)>) {
+fn reject(outbox: &mut Outbox, refused: Vec<(String, u128)>) {
     for (peer, attempt) in refused {
         answer(outbox, &peer, Control::Reject(attempt));
     }
@@ -1424,7 +1437,7 @@ impl DecodeStream {
 
     /// Queue this tick's events, as the row `id`. Returns `false` once the last
     /// frame of the stream is queued.
-    fn flush(&mut self, id: SequenceId, outbox: &mut Outbox<'_>) -> bool {
+    fn flush(&mut self, id: SequenceId, outbox: &mut Outbox) -> bool {
         let drained = drain_generation_events(&self.rx);
         let text: usize = drained.tokens.iter().map(String::len).sum();
         self.unsent += text + drained.tokens.len() * size_of::<(String, i32)>();
@@ -1443,6 +1456,7 @@ impl DecodeStream {
             error = Some("the router reads the tokens too slowly".to_owned());
             ended = true;
         }
+        let after = After::Stream(id, self.request_id);
         if !self.tokens.is_empty() {
             let count = self.tokens.len() as u64;
             let frame = ResultFrame {
@@ -1456,14 +1470,16 @@ impl DecodeStream {
                 generated_tokens: None,
                 prompt_cache_enabled: None,
             };
-            outbox.push(&self.reply_to, After::Stream(id), frame.encode());
+            outbox.push(&self.reply_to, after, frame.encode());
             self.next_sequence += count;
             self.unsent = 0;
             self.sending = true;
         }
-        if ended {
+        // With a frame missing the request must not look complete. The router
+        // hears of the loss once the outbox reports it.
+        if ended && !outbox.is_lost(after) {
             let terminal = self.terminal(error, drained.completion_tokens);
-            outbox.push(&self.reply_to, After::Stream(id), terminal);
+            outbox.push(&self.reply_to, after, terminal);
         }
         !ended
     }

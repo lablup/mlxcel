@@ -80,6 +80,16 @@ pub(super) fn refuse_incomplete_handoff(meta: DecodeMetaFrame) -> Option<Answer>
     )
 }
 
+/// The end of a stream whose router missed a frame.
+pub(super) fn lost_stream(request_id: u64, reply_to: String) -> Option<Answer> {
+    error_result(
+        request_id,
+        reply_to,
+        ResultPhase::Continuation,
+        "the decode node could not deliver this stream to its router in time",
+    )
+}
+
 /// The end of a stream that outlived the drain.
 pub(super) fn end_stream(request_id: u64, reply_to: String) -> Option<Answer> {
     error_result(
@@ -150,7 +160,7 @@ impl ServingCoordinator {
     /// time and count, so a peer that keeps sending cannot hold the exit.
     pub(super) async fn refuse_received(
         &self,
-        outbox: &mut Outbox<'_>,
+        outbox: &mut Outbox,
         mut queued: native_handoff::Inbox,
         refuse: impl Fn(&str, TransportMessage) -> Option<Answer>,
     ) {
@@ -174,7 +184,7 @@ impl ServingCoordinator {
                 next
             };
             if let Some((peer, answer)) = refuse(&peer, frame) {
-                outbox.push(&peer, After::Nothing, Ok(answer));
+                outbox.push(&peer, After::Result, Ok(answer));
             }
         }
         outbox.drain().await;

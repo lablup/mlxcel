@@ -260,7 +260,7 @@ impl Imports {
         &mut self,
         scheduler: &mut BatchScheduler,
         leases: &mut Reservations,
-        outbox: &mut Outbox<'_>,
+        outbox: &mut Outbox,
         parsed: anyhow::Result<ParsedHandoff>,
     ) {
         let Some(mut job) = self.current.take() else {
@@ -290,7 +290,7 @@ impl Imports {
         &mut self,
         scheduler: &mut BatchScheduler,
         leases: &mut Reservations,
-        outbox: &mut Outbox<'_>,
+        outbox: &mut Outbox,
     ) {
         let Some(Job {
             stage: Stage::Writing(import),
@@ -351,7 +351,7 @@ impl Imports {
         scheduler: &mut BatchScheduler,
         leases: &mut Reservations,
         streams: &mut Streams,
-        outbox: &mut Outbox<'_>,
+        outbox: &mut Outbox,
         ticket: Ticket,
         delivered: bool,
     ) {
@@ -392,7 +392,7 @@ impl Imports {
             // strand the router.
             warn_refused(format_args!("native handoff import failed: {error:#}"));
             let terminal = stream.terminal(Some(format!("{error:#}")), None);
-            outbox.push(&stream.reply_to, After::Nothing, terminal);
+            outbox.push(&stream.reply_to, After::Result, terminal);
         }
     }
 }
@@ -401,7 +401,7 @@ impl Imports {
 /// already: then whoever ended it tells the peer.
 fn refuse(
     leases: &mut Reservations,
-    outbox: &mut Outbox<'_>,
+    outbox: &mut Outbox,
     peer: &str,
     ticket: Ticket,
     error: &anyhow::Error,
