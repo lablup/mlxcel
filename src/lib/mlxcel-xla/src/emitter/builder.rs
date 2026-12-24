@@ -371,6 +371,7 @@ pub struct Builder {
     gemma3n_qmv: bool,
     projection_layout: ProjectionLayout,
     native_proj: bool,
+    detach_shared_projections: bool,
     packed_operands: std::collections::HashMap<String, PackedOperand>,
     /// The E2M1 value and E8M0 scale tables, once a graph dequantizes MXFP4.
     mxfp4_tables: Option<[Val; 2]>,
@@ -460,6 +461,7 @@ impl Builder {
             gemma3n_qmv: false,
             projection_layout: ProjectionLayout::OutIn,
             native_proj: false,
+            detach_shared_projections: false,
             packed_operands: std::collections::HashMap::new(),
             mxfp4_tables: None,
         }
@@ -479,6 +481,19 @@ impl Builder {
     #[must_use]
     pub fn native_proj_enabled(&self) -> bool {
         self.native_proj
+    }
+
+    /// Keep element-wise consumers out of the dispatch of a projection that has
+    /// several of them (see [`Self::detach_pair`]). Set for the ragged decode
+    /// on Metal; off everywhere else.
+    #[must_use]
+    pub(super) fn with_detached_shared_projections(mut self, detach: bool) -> Self {
+        self.detach_shared_projections = detach;
+        self
+    }
+
+    pub(super) fn detaches_shared_projections(&self) -> bool {
+        self.detach_shared_projections
     }
 
     /// Register the packed tensors behind a projection the graph keeps packed,
@@ -1418,6 +1433,29 @@ impl Builder {
             ty.render()
         ));
         Val { name: r, ty }
+    }
+
+    /// Return `a` and `b` unchanged, read back from one buffer holding both.
+    ///
+    /// IREE's aggressive fusion pulls every element-wise consumer of a multi-row
+    /// matmul into the matmul's dispatch. With two or more consumers the
+    /// dispatch has several results, and the Metal pipeline (IREE 3.14.0) then
+    /// distributes only one of them: for the others each invocation computes a
+    /// whole `[4, 256]` tile of the product again (issue #4406). Fusion does not
+    /// cross a concatenate and slice, which cost two small copies per call. An
+    /// `optimization_barrier` also stops the fusion, but IREE submits and
+    /// awaits the work before each one separately.
+    pub(super) fn detach_pair(&mut self, a: &Val, b: &Val) -> (Val, Val) {
+        assert_eq!(a.ty.shape[1..], b.ty.shape[1..], "pairs join on axis 0");
+        let (split, end) = (a.ty.shape[0], a.ty.shape[0] + b.ty.shape[0]);
+        let inner: Vec<_> = a.ty.shape[1..].iter().map(|&dim| (0, dim)).collect();
+        let joined = self.concatenate(a, b, 0);
+        let mut half = |from: usize, to: usize| {
+            let mut ranges = vec![(from, to)];
+            ranges.extend(&inner);
+            self.slice(&joined, &ranges)
+        };
+        (half(0, split), half(split, end))
     }
 
     pub fn dynamic_slice(&mut self, x: &Val, starts: &[&Val], sizes: Vec<usize>) -> Val {
