@@ -188,3 +188,27 @@ fn pin_full_precision_f32_matmuls_for_tests() {
         unsafe { std::env::set_var("MLX_ENABLE_TF32", "0") };
     }
 }
+
+/// Pin quantized-matmul activations to the full input dtype for this test
+/// process (#3877).
+///
+/// `MLX_ENABLE_INT8_QMM` defaults to 1 (upstream ml-explore/mlx#4802), and on
+/// a NAX Apple GPU (generation 17 and later on macOS 26.2+) an affine 4-, 6-
+/// or 8-bit `quantized_matmul` with at least 32 rows, group size 64 or more
+/// and a large enough output first quantizes each activation group to signed
+/// 8 bits, adding an error as large as 8-bit weights. The suite's
+/// dequantized-product tests assert the output-dtype rounding instead and
+/// break on a NAX host under that default; see the mirror of this pin in
+/// `mlxcel-core`'s `lib.rs` and its sentinel test `int8_qmm_pin_tests`.
+/// Shipped numerics stay on MLX defaults and are covered by the runtime
+/// exactness probes instead. This runs before `main`, before MLX latches the
+/// value into its process-wide static; an explicit operator setting wins.
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn pin_full_precision_quantized_matmul_activations_for_tests() {
+    if std::env::var_os("MLX_ENABLE_INT8_QMM").is_none() {
+        // SAFETY: ctor runs before main, on one thread, before anything
+        // else can read the environment.
+        unsafe { std::env::set_var("MLX_ENABLE_INT8_QMM", "0") };
+    }
+}
