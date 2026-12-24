@@ -313,6 +313,53 @@ fn a_compressed_tensors_nvfp4_export_classifies_as_nvfp4() {
 }
 
 #[test]
+fn a_modelopt_mixed_precision_export_with_nvfp4_layers_classifies_as_nvfp4() {
+    // Trimmed from `models/Qwen4-35B-A3B-NVFP4` (#4401): the groups carry no
+    // `format`, the root `quant_algo` is `MIXED_PRECISION`, and the per-layer
+    // algorithms are NVFP4 experts plus one FP8 embedding.
+    let config = serde_json::json!({
+        "model_type": "qwen4",
+        "quantization_config": {
+            "config_groups": {
+                "group_0": {
+                    "weights": {"num_bits": 4, "type": "float", "group_size": 16},
+                    "targets": ["model.language_model.layers.0.mlp.experts"]
+                },
+                "group_1": {
+                    "weights": {"num_bits": 8, "type": "float"},
+                    "targets": ["model.language_model.layers.1.ple.ple_embedding.ngram_embedding"]
+                }
+            },
+            "quantized_layers": {
+                "model.language_model.layers.0.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16},
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding": {"quant_algo": "FP8"}
+            },
+            "quant_algo": "MIXED_PRECISION",
+            "producer": {"name": "modelopt", "version": "0.0.0"},
+            "quant_method": "modelopt"
+        }
+    });
+    assert_eq!(classify_quantization(&config), TargetQuantization::Nvfp4);
+}
+
+#[test]
+fn a_modelopt_root_quant_algo_is_read_when_no_layers_are_listed() {
+    let nvfp4 = serde_json::json!({
+        "quantization_config": {"quant_method": "modelopt", "quant_algo": "NVFP4"}
+    });
+    assert_eq!(classify_quantization(&nvfp4), TargetQuantization::Nvfp4);
+    // A ModelOpt export whose only algorithm is FP8 stays `Other`.
+    let fp8 = serde_json::json!({
+        "quantization_config": {
+            "quant_method": "modelopt",
+            "quant_algo": "FP8",
+            "quantized_layers": {"model.layers.0.mlp": {"quant_algo": "FP8"}}
+        }
+    });
+    assert_eq!(classify_quantization(&fp8), TargetQuantization::Other);
+}
+
+#[test]
 fn an_mlx_native_nvfp4_mode_classifies_as_nvfp4() {
     let config = serde_json::json!({
         "quantization": {"group_size": 16, "bits": 4, "mode": "nvfp4"}

@@ -58,6 +58,7 @@ fn qwen35() -> LoadedModel {
         );
     }
     let key = ProbeKey {
+        family: crate::models::speculative_exactness::ProbeFamily::Qwen35,
         block_size: BLOCK_SIZE,
         hidden_size: config.hidden_size as u32,
         num_hidden_layers: config.num_hidden_layers as u32,

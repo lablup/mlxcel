@@ -112,6 +112,9 @@ pub(crate) trait DenseSpeculativeBackbone: LanguageModel {
     /// Family name for messages.
     const FAMILY: &'static str;
 
+    /// The exactness verdict-cache family discriminator (#4401).
+    const PROBE_FAMILY: crate::models::speculative_exactness::ProbeFamily;
+
     /// The generation forward over `input_ids` (`[1, L]`, mask `None`, so a
     /// multi-row forward is causal through the cache's own helper), returning
     /// the normalized hidden states and filling `captured`.
@@ -130,6 +133,8 @@ pub(crate) trait DenseSpeculativeBackbone: LanguageModel {
 
 impl DenseSpeculativeBackbone for Qwen3Model {
     const FAMILY: &'static str = "Qwen3";
+    const PROBE_FAMILY: crate::models::speculative_exactness::ProbeFamily =
+        crate::models::speculative_exactness::ProbeFamily::Qwen3;
 
     fn hidden_capturing(
         &self,
@@ -148,6 +153,8 @@ impl DenseSpeculativeBackbone for Qwen3Model {
 
 impl DenseSpeculativeBackbone for Llama3Model {
     const FAMILY: &'static str = "Llama";
+    const PROBE_FAMILY: crate::models::speculative_exactness::ProbeFamily =
+        crate::models::speculative_exactness::ProbeFamily::Llama;
 
     fn hidden_capturing(
         &self,
@@ -400,6 +407,7 @@ fn logits_width<M: DenseSpeculativeBackbone>(model: &M) -> usize {
 /// Used by: [`DenseSpeculativeTarget::dflash_exactness_allows`].
 pub(crate) fn exactness_allows<M: DenseSpeculativeBackbone>(model: &M, block_size: usize) -> bool {
     let key = ProbeKey {
+        family: M::PROBE_FAMILY,
         block_size: block_size as u32,
         hidden_size: hidden_size(model) as u32,
         num_hidden_layers: model.num_layers() as u32,
