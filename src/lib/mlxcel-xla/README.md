@@ -68,6 +68,8 @@ Validated on a GB10 (Grace-Blackwell, sm_121): token-exact 48/48, ~5 tok/s
 (~2.6x the CPU path). Vulkan via the prebuilt dist does **not** work on the GB10
 (IREE's Vulkan allocator vs NVIDIA's unified memory), so CUDA is the GPU path.
 
+The prefill is compiled for the GPU that runs it (issue #4365). Without `--iree-cuda-target` `iree-compile` targets `sm_60` (Pascal), which has no tensor cores, and every prefill matmul runs as scalar f32 arithmetic. The loader asks the IREE CUDA device for its compute capability and passes the newest target that IREE 3.14 knows and the GPU can run: `sm_121` on a GB10, `sm_89` on Ada and on Hopper, which IREE has no target for. If the capability cannot be read, the loader warns once and the prefill keeps the slow default. The decode graph also keeps the default target, because its few-row matmuls ran at the same speed with either one. Two exceptions: a bundle that embeds a `compute_80` kernel (Gemma 3n Q4, native 4-bit projections) stays on `sm_80` as a whole, and the vision and audio encoders, compiled apart from the bundle, still use the default target. The flags are part of the vmfb cache key, so an artifact of the old target is not reused. Timings and the attribution are in [`docs/benchmark_results/xla-cuda-prefill-gb10-2026-12-24.md`](../../../docs/benchmark_results/xla-cuda-prefill-gb10-2026-12-24.md).
+
 ### ROCm (HIP) build
 
 Like the CUDA path, the ROCm/HIP path uses a **source-built HIP-enabled IREE

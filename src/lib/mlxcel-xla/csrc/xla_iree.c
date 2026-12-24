@@ -1422,6 +1422,53 @@ static iree_status_t xla_upload_one_weight_impl(
   return iree_ok_status();
 }
 
+static iree_status_t xla_cuda_compute_capability_impl(int64_t* major,
+                                                      int64_t* minor) {
+  iree_runtime_instance_options_t options;
+  iree_runtime_instance_options_initialize(&options);
+  iree_runtime_instance_options_use_all_available_drivers(&options);
+  iree_runtime_instance_t* instance = NULL;
+  IREE_RETURN_IF_ERROR(iree_runtime_instance_create(
+      &options, iree_allocator_system(), &instance));
+  iree_hal_device_t* device = NULL;
+  iree_status_t status = xla_open_device(instance, "cuda",
+                                         /*local_task_workers=*/0, &device);
+  if (iree_status_is_ok(status)) {
+    status = iree_hal_device_query_i64(device, IREE_SV("cuda.device"),
+                                       IREE_SV("compute_capability_major"),
+                                       major);
+  }
+  if (iree_status_is_ok(status)) {
+    status = iree_hal_device_query_i64(device, IREE_SV("cuda.device"),
+                                       IREE_SV("compute_capability_minor"),
+                                       minor);
+  }
+  iree_hal_device_release(device);
+  iree_runtime_instance_release(instance);
+  return status;
+}
+
+// Compute capability of the device the "cuda" URI opens, so the prefill can be
+// compiled for the GPU that runs it (issue #4365). Asks IREE's own driver:
+// mlxcel-core only knows the device in a build with its `cuda` feature, which
+// an OpenXLA CUDA build does not need. Returns 0 on success, the IREE status
+// code otherwise.
+int32_t xla_cuda_compute_capability(int32_t* out_major, int32_t* out_minor) {
+  int64_t major = 0;
+  int64_t minor = 0;
+  iree_status_t status = xla_cuda_compute_capability_impl(&major, &minor);
+  if (!iree_status_is_ok(status)) {
+    int32_t code = (int32_t)iree_status_code(status);
+    fputs("xla_cuda_compute_capability failed: ", stderr);
+    iree_status_fprint(stderr, status);
+    iree_status_ignore(status);
+    return code;
+  }
+  *out_major = (int32_t)major;
+  *out_minor = (int32_t)minor;
+  return 0;
+}
+
 static iree_status_t xla_llama_create_impl(
     xla_ctx* c, const char* device_uri, const char* prefill_vmfb,
     const char* prefill_embeddings_vmfb,
