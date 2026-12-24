@@ -335,27 +335,37 @@ fn row_bytes(array: &MlxArray, row: i32) -> Vec<u8> {
 /// feature would only lower acceptance, so the taps are held to the chain
 /// separately: wherever the probe admits a width, its captures must match bit
 /// for bit. Measured on a dense and a packed fixture at widths 2, 3, 4 and 8
-/// (one group past CUDA's 7-row `qmv` window). Where the verify row groups
-/// were measured (Metal, compute capability 12.1) the probe must also admit
-/// every width, so the assertion is never vacuous there; elsewhere a width
-/// the probe declines is printed and skipped, as production declines it too.
+/// (one group past CUDA's 7-row `qmv` window), under `QmvWideOff` as the
+/// gate's retry runs it. The probe must also admit every width where that
+/// was measured, so the comparison is never vacuous there: the packed
+/// fixture wherever the verify row groups were measured (Metal, compute
+/// capability 12.1), and the dense one only off Metal, where a dense verify
+/// projection runs one row at a time (on Metal a float32 matmul takes
+/// another kernel for several rows than for one). Elsewhere a width the
+/// probe declines is printed and skipped, as production declines it too.
 #[test]
 fn dflash_verify_taps_match_chained_steps() {
     use crate::models::speculative_exactness::BlockChainExactness;
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _qmv_wide_off = super::super::rollback_tests::QmvWideOff::enter();
     let measured = super::super::linear::verify_row_groups_measured_exact();
+    let off_metal = !mlxcel_core::metal_is_available();
     let tokens = prompt(28);
     let head = 20;
-    for (label, model) in [
-        ("dense", tiny_model(&fixture("model"))),
-        ("packed", quantized_tiny_model(&fixture("model"))),
+    for (label, model, must_admit) in [
+        (
+            "dense",
+            tiny_model(&fixture("model")),
+            measured && off_metal,
+        ),
+        ("packed", quantized_tiny_model(&fixture("model")), measured),
     ] {
         for width in [2usize, 3, 4, 8] {
             let verdict: BlockChainExactness = model.probe_block_chain_exactness(width);
             if !verdict.is_equal() {
                 assert!(
-                    !measured,
-                    "{label} width {width}: the probe declines on a measured backend: {}",
+                    !must_admit,
+                    "{label} width {width}: the probe declines where it was measured: {}",
                     verdict.reason()
                 );
                 eprintln!(

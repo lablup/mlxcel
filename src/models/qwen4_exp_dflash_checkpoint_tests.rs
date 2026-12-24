@@ -169,6 +169,7 @@ fn differing(out: &super::Qwen4ExpDFlashOutput, expected: &[Position]) -> (Vec<u
 #[test]
 #[ignore = "loads qwen4-35b-a3b-oq4e-mtp (33 GB) and runs real GPU forwards; run with --ignored"]
 fn dflash_burst_stages_on_the_real_checkpoint() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     let (Some(target_dir), Some(drafter_dir)) = (checkpoint(TARGET_DIR), checkpoint(DRAFTER_DIR))
     else {
