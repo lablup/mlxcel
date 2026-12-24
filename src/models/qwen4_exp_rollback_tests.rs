@@ -544,7 +544,8 @@ fn block_vs_chain_stages_agree_byte_for_byte_on_the_quantized_fixture() {
 /// on CUDA (`gemv_rows`) and one row at a time elsewhere; both keep decode's
 /// bytes, which this asserts where dense rows were measured
 /// (`verify_dense_rows_measured_exact`) and prints elsewhere. On Metal the block
-/// is one call, which does not keep them, and the exactness probe declines MTP
+/// is one call, which keeps them only for two rows on M1 and M2, so that width is
+/// asserted there. Where a width differs the exactness probe declines MTP
 /// (`a_diverging_probe_declines_unless_the_override_is_set`). Also runs the
 /// stage bisect at width 8, so a failure names the first stage that differs.
 #[test]
@@ -567,6 +568,12 @@ fn block_chain_probe_passes_on_the_dense_fixture_at_every_drafter_width() {
     );
     if !super::linear::verify_dense_rows_measured_exact() {
         eprintln!("dense fixture: {failures:?}");
+        if mlxcel_core::hardware::get_hardware().few_row_dense_gemv() {
+            assert!(
+                !failures.iter().any(|f| f.starts_with("block 2:")),
+                "dense fixture: {failures:?}"
+            );
+        }
         return;
     }
     assert!(

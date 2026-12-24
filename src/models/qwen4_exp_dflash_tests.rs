@@ -339,10 +339,11 @@ fn row_bytes(array: &MlxArray, row: i32) -> Vec<u8> {
 /// gate's retry runs it. The probe must also admit every width where that
 /// was measured, so the comparison is never vacuous there: the packed
 /// fixture wherever the verify row groups were measured (Metal, compute
-/// capability 12.1), and the dense one only off Metal, where a dense verify
-/// projection runs one row at a time (on Metal a float32 matmul takes
-/// another kernel for several rows than for one). Elsewhere a width the
-/// probe declines is printed and skipped, as production declines it too.
+/// capability 12.1), and the dense one only on compute capability 12.1, where
+/// `gemv_rows` keeps the bytes of a single row (on Metal a float32 matmul
+/// takes another kernel for three or more rows than for one). Elsewhere a
+/// width the probe declines is printed and skipped, as production declines it
+/// too.
 #[test]
 fn dflash_verify_taps_match_chained_steps() {
     use crate::models::speculative_exactness::BlockChainExactness;
