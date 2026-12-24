@@ -1190,7 +1190,7 @@ report the worker as unavailable and `/health` never turns ready. The startup
 log reports the resident memory after the load. An eligible request gets a
 `DraftModelState` at prefill completion that records its prompt and holds no
 draft KV. Once gated in it catches the draft model up on the prompt, one chunk
-per tick, and every round after that costs `--draft-block-size` (default 4) draft
+per tick, and every round after that costs `--draft-block-size` (default 4, at most 64; a larger value is refused at startup) draft
 forwards plus one verify forward on the target; a rejected block is trimmed from
 both. The drafter proposes its argmax
 and the target's own draw decides every position, so a sampled stream keeps the

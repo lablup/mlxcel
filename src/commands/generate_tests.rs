@@ -26,9 +26,10 @@ use super::{
     load_offline_full_model_drafter, memory_preflight_ctx_len, render_reply_for_display,
     repl_drafter, resolve_cli_pipeline_assignments, resolve_cli_prompt,
     resolve_offline_draft_route, should_route_offline_mtp, strip_trailing_eos,
-    validate_cli_reasoning_effort, validate_muse_glimmer_cli_unsupported_options,
-    validate_pipeline_parallel_args, validate_prompt_lookup_args, validate_tensor_parallel_args,
-    validate_xla_cli_image_cardinality, validate_xla_output_audio,
+    validate_cli_reasoning_effort, validate_full_model_block_size,
+    validate_muse_glimmer_cli_unsupported_options, validate_pipeline_parallel_args,
+    validate_prompt_lookup_args, validate_tensor_parallel_args, validate_xla_cli_image_cardinality,
+    validate_xla_output_audio,
 };
 use mlxcel::server::chat_template::{ChatMessage, ChatTemplateProcessor, flatten_template_text};
 use mlxcel::server::chat_template_kwargs::ChatTemplateKwargs;
@@ -2268,4 +2269,40 @@ fn an_allowing_gate_goes_on_to_load_the_full_model_drafter() {
     assert_eq!(asked, vec![5]);
     assert!(error.starts_with("--draft-model "), "{error}");
     assert!(!error.contains("declined"), "{error}");
+}
+
+#[test]
+fn the_full_model_block_size_is_bounded_at_64() {
+    let (error, asked) = full_model_load_error(true, 64);
+    assert_eq!(asked, vec![65]);
+    assert!(!error.contains("at most"), "{error}");
+
+    let (error, asked) = full_model_load_error(true, 65);
+    assert!(asked.is_empty(), "refused before the gate: {asked:?}");
+    assert!(
+        error.contains("--draft-block-size of at most 64"),
+        "{error}"
+    );
+}
+
+/// The check `mlxcel generate` runs before it loads the target.
+#[test]
+fn an_oversized_full_model_block_size_is_refused_before_any_load() {
+    let draft = drafter_fixture_dir(FULL_MODEL_CONFIG);
+    let mut args = sample_generate_args(PathBuf::from("/nonexistent/target"));
+    args.model.draft_model = Some(draft.path().to_path_buf());
+    // Auto-detected and explicit full-model drafters alike.
+    for kind in [None, Some("full-model".to_string())] {
+        args.speculative.draft_kind = kind;
+        args.speculative.draft_block_size = Some(64);
+        assert!(validate_full_model_block_size(&args).is_ok());
+        args.speculative.draft_block_size = Some(65);
+        let error = validate_full_model_block_size(&args)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("at most 64"), "{error}");
+    }
+    // Another kind keeps its own limits.
+    args.speculative.draft_kind = Some("mtp".to_string());
+    assert!(validate_full_model_block_size(&args).is_ok());
 }

@@ -30,7 +30,7 @@ use mlxcel_core::generate::LanguageModel;
 
 use crate::LoadedModel;
 use crate::SamplingConfig;
-use crate::models::qwen4_exp_token_only_gate::full_model_drafter_to_load;
+use crate::server::full_model_drafter_load::load_full_model_drafter;
 // The backend-neutral serve contract (#449 M3 Stage 2c). The MLX scheduler and the
 // OpenXLA worker are both driven through `BatchEngine::serve`.
 use crate::server::batch::BatchEngine;
@@ -508,55 +508,22 @@ pub(crate) fn spawn_model_worker_with_batch_config(
 
                 // A full-model drafter (#2757) is an ordinary checkpoint and
                 // loads through the same loader as the target, here on the
-                // worker thread so its arrays share the target's stream. A
-                // load failure is a startup failure, as the target's is: the
-                // operator asked for a drafter and would otherwise get plain
-                // decode with nothing but a debug line saying so.
-                // A target the exactness gate declines serves classic decode
-                // (the scheduler turns the dispatch off and warns), so no
-                // drafter is loaded for it (#4426).
-                let full_model_drafter = match full_model_drafter_to_load(
+                // worker thread so its arrays share the target's stream.
+                let full_model_drafter = match load_full_model_drafter(
                     &sched_config.speculative_dispatch,
                     &model,
+                    |path| {
+                        backend
+                            .load_model(path)
+                            .map(|(drafter, _tokenizer)| drafter)
+                    },
                 ) {
-                    Some(draft_path) => {
-                        let draft_start = Instant::now();
-                        tracing::info!("Loading full-model drafter from {}", draft_path.display());
-                        match backend.load_model(draft_path) {
-                            Ok((drafter, _tokenizer)) => {
-                                if let Some(problem) =
-                                    mlxcel_core::speculative::full_model_drafter::full_model_pair_problem(
-                                        &model, &drafter,
-                                    )
-                                {
-                                    chat_unavailable.store(true, Ordering::Release);
-                                    tracing::error!(
-                                        "Refusing the full-model drafter {}: {problem}",
-                                        draft_path.display()
-                                    );
-                                    return;
-                                }
-                                let snap = mlxcel_core::memory::snapshot();
-                                tracing::info!(
-                                    load_seconds = draft_start.elapsed().as_secs_f64(),
-                                    active_bytes = snap.active_bytes,
-                                    "Full-model drafter loaded in {:.3}s (resident after load: {:.2} GB)",
-                                    draft_start.elapsed().as_secs_f64(),
-                                    snap.active_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                                );
-                                Some(drafter)
-                            }
-                            Err(err) => {
-                                chat_unavailable.store(true, Ordering::Release);
-                                tracing::error!(
-                                    "Failed to load the full-model drafter from {}: {err}",
-                                    draft_path.display()
-                                );
-                                return;
-                            }
-                        }
+                    Ok(drafter) => drafter,
+                    Err(message) => {
+                        chat_unavailable.store(true, Ordering::Release);
+                        tracing::error!("{message}");
+                        return;
                     }
-                    None => None,
                 };
                 // `/health` turns ready only once the drafter is up too, so a
                 // refused or failed drafter never reads as a healthy server.
@@ -767,7 +734,9 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                     sched_config.speculative_dispatch,
                     crate::server::SpeculativeDispatch::Disabled
                 ) {
-                    format!(", {}", sched_config.speculative_dispatch.summary())
+                    // What runs, so a gate decline reads as `speculative=off`.
+                    let effective = sched_config.speculative_dispatch.gated_for(&model);
+                    format!(", {}", effective.summary())
                 } else {
                     String::new()
                 };

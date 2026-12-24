@@ -95,6 +95,7 @@
 //! `resolve_drafter_kind` + `resolve_draft_block_size_for_target` helpers
 //! are reused so the offline and server paths cannot drift.
 
+use crate::cli::speculative_args::full_model_block_size_problem;
 use std::path::PathBuf;
 
 use mlxcel_core::drafter::{
@@ -446,11 +447,8 @@ impl SpeculativeDispatch {
                         message: "--prompt-lookup-max-batch must be at least 1".to_string(),
                     });
                 }
-                if block_size.width == 0 {
-                    return Err(SpeculativeDispatchError::InvalidKind {
-                        message: "--draft-kind full-model needs --draft-block-size of at least 1"
-                            .to_string(),
-                    });
+                if let Some(message) = full_model_block_size_problem(block_size.width as usize) {
+                    return Err(SpeculativeDispatchError::InvalidKind { message });
                 }
                 if let Some(problem) =
                     full_model_vocab_problem(&draft_model_path, target_model_path)

@@ -15,17 +15,17 @@
 //! The Qwen4-Exp exactness gate on the server's token-only dispatches
 //! (#4426): the gate is seeded, so both verdicts run without a probe.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc;
 
 use super::*;
 use crate::models::qwen4_exp::parity_tests::{fixture, tiny_model};
-use crate::models::qwen4_exp_token_only_gate::full_model_drafter_to_load;
 use crate::models::speculative_exactness::{ProbeFamily, ProbeKey, seed_decision_for_test};
 use crate::server::SpeculativeDispatch;
 use crate::server::batch::speculative_burst_tests::text_only_qwen4;
 use crate::server::config::{DecodeStorageBackend, PreemptionPolicy};
+use crate::server::full_model_drafter_load::load_full_model_drafter;
 use crate::server::state::BatchMetrics;
 use crate::tokenizer::MlxcelTokenizer;
 
@@ -85,10 +85,17 @@ fn any_drafter() -> crate::LoadedModel {
 fn a_declining_gate_turns_full_model_drafting_off_and_loads_no_drafter() {
     let _runtime = crate::initialize_runtime();
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    // Three proposals verify in a four-row block: only that width declines.
+    // 43 proposals verify in a 44-row block: only that width declines.
     let target = seeded_qwen4(43, true, false);
     let dispatch = full_model_dispatch(43);
-    assert_eq!(full_model_drafter_to_load(&dispatch, &target), None);
+    assert!(matches!(
+        dispatch.gated_for(&target),
+        SpeculativeDispatch::Disabled
+    ));
+    let loaded = load_full_model_drafter(&dispatch, &target, |_| -> Result<_, String> {
+        panic!("a declined target must not load its drafter")
+    });
+    assert!(matches!(loaded, Ok(None)));
 
     let sched = scheduler(target, dispatch).with_full_model_drafter(Some(any_drafter()));
     assert!(matches!(
@@ -104,10 +111,21 @@ fn an_allowing_gate_keeps_full_model_drafting_and_its_drafter() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let target = seeded_qwen4(45, false, true);
     let dispatch = full_model_dispatch(45);
-    assert_eq!(
-        full_model_drafter_to_load(&dispatch, &target),
-        Some(Path::new("unused-draft-model"))
+    assert!(
+        dispatch
+            .gated_for(&target)
+            .full_model_draft_path()
+            .is_some()
     );
+    let mut asked = None;
+    let error = load_full_model_drafter(&dispatch, &target, |path| {
+        asked = Some(path.to_path_buf());
+        Err::<crate::LoadedModel, _>("no weights")
+    })
+    .err()
+    .expect("the load was reached and failed");
+    assert_eq!(asked, Some(PathBuf::from("unused-draft-model")));
+    assert!(error.contains("no weights"), "{error}");
 
     let sched = scheduler(target, dispatch).with_full_model_drafter(Some(any_drafter()));
     assert!(sched.speculative_dispatch.full_model_draft_path().is_some());
@@ -136,5 +154,31 @@ fn prompt_lookup_is_gated_at_the_same_width() {
             .speculative_dispatch
             .prompt_lookup_config()
             .is_some()
+    );
+}
+
+/// The server refuses an out-of-range block size at dispatch resolution,
+/// before anything is loaded or probed. `--draft-block-size` and its two
+/// environment spellings all arrive in `ServerConfig::draft_block_size`.
+#[test]
+fn the_server_bounds_the_full_model_block_size() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let config_json = r#"{"model_type": "qwen3", "vocab_size": 16}"#;
+    std::fs::write(dir.path().join("config.json"), config_json).expect("config");
+    let resolve = |block_size| {
+        let config = crate::server::config::ServerConfig {
+            draft_model_path: Some(dir.path().to_path_buf()),
+            draft_kind: Some("full-model".to_string()),
+            draft_block_size: Some(block_size),
+            prompt_lookup_max_batch: 2,
+            ..Default::default()
+        };
+        SpeculativeDispatch::resolve(&config, dir.path())
+    };
+    assert_eq!(resolve(64).expect("64 is served").block_size(), Some(64));
+    let error = resolve(65).expect_err("65 is refused").to_string();
+    assert!(
+        error.contains("--draft-block-size of at most 64"),
+        "{error}"
     );
 }

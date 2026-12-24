@@ -172,7 +172,7 @@ or the full-model drafter (#2757): an ordinary smaller checkpoint, auto-detected
 when the directory carries no DFlash-family marker and no MTP `model_type`, or
 selected with `--draft-kind full-model`. The full-model drafter is the engine's
 token-only loop, the one `--prompt-lookup` runs, with the draft model's own KV
-caches rolled back next to the target's; it needs a drafter that shares the
+caches rolled back next to the target's; `--draft-block-size` is at most 64 for it (the prompt-lookup limit), and it needs a drafter that shares the
 target's tokenizer, and a draft vocabulary larger than the target's is refused
 before the load. Anything else fails before any drafter load, with an error
 naming `--draft-kind mtp`, `--draft-kind dflash`, `--draft-kind full-model` and

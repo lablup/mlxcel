@@ -25,10 +25,7 @@
 //!
 //! The CLI and the server ask through this module for both drafter kinds.
 
-use std::path::Path;
-
 use crate::LoadedModel;
-use crate::server::SpeculativeDispatch;
 
 /// What the token-only rounds ask a target before they draft for it.
 pub trait TokenOnlyExactness {
@@ -56,7 +53,7 @@ impl TokenOnlyExactness for LoadedModel {
 /// whose block size already counts the current token).
 ///
 /// Used by: the CLI prompt-lookup and full-model gates, the server's
-/// `with_speculative_dispatch` and [`full_model_drafter_to_load`].
+/// `with_speculative_dispatch` and `SpeculativeDispatch::gated_for`.
 pub fn token_only_declined_width<T: TokenOnlyExactness + ?Sized>(
     target: &T,
     max_draft: usize,
@@ -76,20 +73,4 @@ pub fn token_only_refusal(drafter_flag: &str, width_flag: &str, width: usize) ->
          output would silently differ from classic decode. Lower {width_flag}, or set \
          MLXCEL_MTP_ALLOW_INEXACT=1 to run anyway and forfeit the byte-identity contract."
     )
-}
-
-/// The draft checkpoint the server worker has to load for `dispatch`: `None`
-/// for every other dispatch, and for a full-model dispatch the gate declines
-/// on `target`, which the scheduler then turns off.
-///
-/// Used by: the model worker's full-model drafter load.
-pub(crate) fn full_model_drafter_to_load<'a, T: TokenOnlyExactness + ?Sized>(
-    dispatch: &'a SpeculativeDispatch,
-    target: &T,
-) -> Option<&'a Path> {
-    let path = dispatch.full_model_draft_path()?;
-    let rounds = dispatch.token_only_rounds()?;
-    token_only_declined_width(target, rounds.max_draft)
-        .is_none()
-        .then_some(path)
 }
