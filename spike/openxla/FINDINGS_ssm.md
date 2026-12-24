@@ -831,7 +831,7 @@ The f16 slowdown from #4382 is in a projection that change moved to f32. The key
 | `optimization_barrier` on key and receptance | 33.5 ms | each barrier is a separate submission and wait |
 | `optimization_barrier` on the key only | 711 ms | the same fusion moves to the receptance projection |
 
-**Throughput** from `examples/xla_batch_bench.rs`, 8 requests and 170 tokens, in total tokens/s. Sequential runs were 65 to 67 tokens/s throughout.
+**Throughput** from `examples/xla_batch_bench.rs`, 8 requests and 170 tokens except in the 16-request row (342 tokens), in total tokens/s. Sequential runs were 65 to 67 tokens/s throughout.
 
 | Prompt and batch | f32 before | f32 after | f16 before | f16 after |
 |---|---:|---:|---:|---:|
