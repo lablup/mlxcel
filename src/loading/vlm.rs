@@ -333,7 +333,9 @@ pub(crate) fn load_vlm_weights_common(
 /// (for example Qwen3-Omni speech output) that live in the same checkpoint but
 /// must not retain the entire text/vision weight map while loading.
 ///
-/// Used by: Qwen3-Omni speech-output loader (`load_qwen3_omni_speech`).
+/// Used by: Qwen3-Omni speech-output loader (`load_qwen3_omni_speech`), Muse
+/// Glimmer (VLM, text serving and `MuseGlimmerTextModel::load`), MiMo-V2,
+/// Granite Docling.
 pub(crate) fn load_vlm_weights_common_filtered<F>(
     model_path: &Path,
     transform: Option<&dyn mlxcel_core::weights::WeightTransform>,
