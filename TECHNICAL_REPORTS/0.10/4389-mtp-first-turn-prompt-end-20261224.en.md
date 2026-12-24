@@ -11,17 +11,19 @@ A first chat turn has no history boundary, so a classic server stores the state 
 
 ## 1. Problem Statement
 
-`mtp_prefill_captures_prompt_end` matched only `Qwen4ExpVLM`, and the legacy run-to-completion burst (`MLXCEL_MTP_TICK_SLICE=0`) handed a prefill capture to the Qwen4 arm only. The other families' adapters already fired the capture at every prefill segment end, so the gap was in the scheduler gates and the three legacy arms.
+`mtp_prefill_captures_prompt_end` matched only `Qwen4ExpVLM`, and the legacy run-to-completion burst (`MLXCEL_MTP_TICK_SLICE=0`) handed a prefill capture to the Qwen4 arm only. The other families' adapters already fired the capture at every prefill segment end, so the gap was in the scheduler gates and in the five legacy arms of those families (Qwen 3.5 text and VLM, Nemotron-H text and Omni, Mellum).
 
 ## 2. Measurements
 
-Tiny-model scheduler tests, three chat turns with the warm-up between them, classic against MTP:
+Tiny-model scheduler tests, three chat turns with the warm-up between them, classic against MTP, each on the tick slice and on the legacy burst (`override_mtp_tick_slice_for_test`):
 
-| Family | Gate reverted to Qwen4-only | Gate widened |
-|---|---|---|
-| Mellum | fails on turn 1: warm-up source `(Completion, 21)`, classic `(Completion, 16)` | passes |
-| Nemotron-H | fails on turn 1: `(Completion, 21)` against `(Completion, 16)` | passes |
-| Qwen 3.5 | passes: MTP declines off Metal, every turn runs classic | passes |
+| Family | Gate reverted to Qwen4-only | Capture left out of the legacy arms | Gate widened |
+|---|---|---|---|
+| Mellum | fails on turn 1: warm-up source `(Completion, 21)`, classic `(Completion, 16)` | passes on the tick slice, fails on turn 1 of the legacy burst: warm-up source `None`, classic `(Completion, 16)` | passes |
+| Nemotron-H | fails on turn 1: `(Completion, 21)` against `(Completion, 16)` | passes on the tick slice, fails on turn 1 of the legacy burst: `None` against `(Completion, 16)` | passes |
+| Qwen 3.5 | passes: the tiny model declines MTP on every backend, every turn runs classic | passes, as above | passes |
+
+The tiny Qwen 3.5 model's linear-attention key head dim is 2. `Qwen35Model::mtp_exactness_allows` requires Metal and a key head dim that is a multiple of 32 (the chain-parity gated-delta kernel), so the fixture declines on Metal too, and the test branches on `mtp_capable_target` rather than on the backend.
 
 Server, GB10 (driver 580.196.07), `MLXCEL_ENABLE_MTP_B1=1`, no `--ctx-size`, a 3 s pause between turns, temperature 0, at most 96 tokens per turn, `"model"` set to the directory name, the drafter of Mellum and Nemotron being the checkpoint itself. In every row MTP and classic reported the same cached-token count on every turn, so each compared turn resumed from the same cached prefix. "Thinking off" sends `chat_template_kwargs.enable_thinking=false`.
 
@@ -52,18 +54,20 @@ The Mellum thinking-off turn 3 is not the snapshot rule. Both servers stored and
 | `scheduler/burst_prefill_capture.rs` | Both gates follow `mtp_prefill_captures_snapshots`; the test-only opt-in is removed (#4351) |
 | `speculative_burst.rs` | The Qwen 3.5, Nemotron-H and Mellum legacy arms pass `ctx.prefill_capture` (#4351) |
 | `mtp_prefill_capture_adapter_tests.rs` | Prompt-end adapter tests for Mellum, Nemotron-H and Qwen 3.5 (#4351) |
-| `scheduler_burst_first_turn_tests.rs` | Three-turn classic against MTP comparison per family |
+| `scheduler_burst_first_turn_tests.rs` | Three-turn classic against MTP comparison per family, on the tick slice and the legacy burst; the Qwen 3.5 case keys on `mtp_capable_target` |
+| `speculative_slice.rs` | Test-only `override_mtp_tick_slice_for_test`, so a scheduler test drives the legacy burst without touching the environment |
+| `qwen3_5_mtp_yarn_tests.rs` | `write_tiny_drafter` shared with the first-turn test instead of a second Qwen 3.5 drafter fixture |
 | `scheduler_burst_snapshot_tests.rs` | `mtp_burst_scheduler` builds a classic or MTP scheduler over any model |
-| `burst_donation.rs`, `docs/CONTINUOUS_BATCHING.md` | The rule as it now stands |
+| `burst_donation.rs`, `prompt_end_snapshot.rs`, `scheduler.rs`, `speculative_finalize.rs`, `speculative_burst.rs`, `docs/CONTINUOUS_BATCHING.md` | Comments and docs state the rule as it now stands |
 
 ## 5. Verification
 
-- GB10, CUDA release test binary, `MLX_ENABLE_TF32=0 --test-threads=1`: `scheduler_burst` 22, `mtp_prefill_capture` 9, `prompt_end` 7, `burst_donation` 1 and `speculative_burst` 80 tests pass. The three-turn tests were run with a temporary switch that restored the Qwen4-only gate, with the results in section 2; the switch is not in the PR.
+- GB10, CUDA release test binary, `MLX_ENABLE_TF32=0 --test-threads=1`: `scheduler_burst` 22, `mtp_prefill_capture` 9, `prompt_end` 7, `burst_donation` 1, `speculative_burst` 80, `speculative_slice` 27 and `qwen3_5_mtp_yarn` 6 tests pass. The three-turn tests were also run with temporary switches that restored the Qwen4-only gate or left the capture out of the Mellum and Nemotron-H legacy arms, with the results in section 2; the switches are not in the PR.
 - `cargo clippy --release --features cuda --lib --tests -- -D warnings`, `cargo fmt --all -- --check` and `make verify-used-by` pass.
 
 ## 6. Caveats and Follow-ups
 
 - Mellum with thinking off differs from classic on turn 3 in default mode and matches with `MLXCEL_SDPA_DETERMINISTIC=1` (section 2).
-- Qwen 3.5 MTP engages only on Metal. Its three-turn test runs the full comparison there, and that branch was not run for this PR; on CUDA no burst runs, so the gap does not occur.
-- On both Mellum MTP arms, turn 2 logged the once-per-process notice that a speculative chat turn stored no history-boundary snapshot. Turns 2 and 3 still cached what classic cached, from the warm-up entry. The notice comes from the boundary capture (#3922), which this PR does not change, and was not investigated further.
+- Qwen 3.5 MTP engages only on Metal, and the tiny test model declines there as well (section 2), so no scheduler test drives a Qwen 3.5 burst on any backend; its full-comparison branch runs only where the gate admits the model. The Qwen 3.5 coverage is the gate predicate, the adapter's prompt-end capture test, and the family-independent scheduler path the Mellum and Nemotron-H tests drive. On CUDA no burst runs, so the gap does not occur.
+- On both Mellum MTP arms, turn 2 logged the once-per-process notice that a speculative chat turn stored no history-boundary snapshot. Turns 2 and 3 still cached what classic cached, from the warm-up entry. Read from the code: turn 2 adopted the warm-up's `Boundary` entry, which ends at its history boundary, so `history_boundary_split` builds no capture (the adopted prefix already reaches the boundary, the rule classic prefill follows too), and `burst_misses_history_boundary` does not consider the adopted prefix. The notice is a false positive in that case. Silencing it needs the adopted offset at the burst finish on both paths, which this PR does not change.
 - The B>1 batched burst still stores no snapshot; out of scope.

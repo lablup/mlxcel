@@ -11,17 +11,19 @@
 
 ## 1. 문제 정의
 
-`mtp_prefill_captures_prompt_end`는 `Qwen4ExpVLM`만 매칭했고, legacy run-to-completion burst(`MLXCEL_MTP_TICK_SLICE=0`)는 Qwen4 arm에만 prefill capture를 넘겼다. 다른 family의 adapter는 이미 prefill segment가 끝날 때마다 capture를 호출하고 있었으므로, 빈틈은 scheduler gate와 legacy arm 세 곳에 있었다.
+`mtp_prefill_captures_prompt_end`는 `Qwen4ExpVLM`만 매칭했고, legacy run-to-completion burst(`MLXCEL_MTP_TICK_SLICE=0`)는 Qwen4 arm에만 prefill capture를 넘겼다. 다른 family의 adapter는 이미 prefill segment가 끝날 때마다 capture를 호출하고 있었으므로, 빈틈은 scheduler gate와 이 family들의 legacy arm 다섯 곳(Qwen 3.5 text와 VLM, Nemotron-H text와 Omni, Mellum)에 있었다.
 
 ## 2. 측정 결과
 
-tiny model scheduler 테스트, warm-up을 사이에 둔 3턴 채팅, classic 대 MTP:
+tiny model scheduler 테스트, warm-up을 사이에 둔 3턴 채팅, classic 대 MTP, 각각 tick slice와 legacy burst(`override_mtp_tick_slice_for_test`)에서 실행:
 
-| Family | gate를 Qwen4 전용으로 되돌림 | gate 확장 |
-|---|---|---|
-| Mellum | 턴 1에서 실패: warm-up source `(Completion, 21)`, classic은 `(Completion, 16)` | 통과 |
-| Nemotron-H | 턴 1에서 실패: `(Completion, 21)` 대 `(Completion, 16)` | 통과 |
-| Qwen 3.5 | 통과: Metal이 아니면 MTP가 거절되어 모든 턴이 classic으로 실행 | 통과 |
+| Family | gate를 Qwen4 전용으로 되돌림 | legacy arm에서 capture를 뺌 | gate 확장 |
+|---|---|---|---|
+| Mellum | 턴 1에서 실패: warm-up source `(Completion, 21)`, classic은 `(Completion, 16)` | tick slice는 통과, legacy burst 턴 1에서 실패: warm-up source `None`, classic은 `(Completion, 16)` | 통과 |
+| Nemotron-H | 턴 1에서 실패: `(Completion, 21)` 대 `(Completion, 16)` | tick slice는 통과, legacy burst 턴 1에서 실패: `None` 대 `(Completion, 16)` | 통과 |
+| Qwen 3.5 | 통과: tiny model은 모든 backend에서 MTP가 거절되어 모든 턴이 classic으로 실행 | 위와 같이 통과 | 통과 |
+
+tiny Qwen 3.5 model의 linear-attention key head dim은 2다. `Qwen35Model::mtp_exactness_allows`는 Metal과 32의 배수인 key head dim(chain-parity gated-delta kernel)을 요구하므로 이 fixture는 Metal에서도 거절되며, 테스트는 backend가 아니라 `mtp_capable_target`으로 분기한다.
 
 서버, GB10(driver 580.196.07), `MLXCEL_ENABLE_MTP_B1=1`, `--ctx-size` 없음, 턴 사이 3초 대기, temperature 0, 턴당 최대 96토큰, `"model"`은 디렉터리 이름, Mellum과 Nemotron의 drafter는 체크포인트 자신. 모든 행에서 MTP와 classic의 cached token 수가 모든 턴에서 같았으므로, 비교한 각 턴은 같은 cached prefix에서 이어졌다. "thinking off"는 `chat_template_kwargs.enable_thinking=false`를 보낸 것이다.
 
@@ -52,18 +54,20 @@ Mellum thinking off의 턴 3 차이는 snapshot 규칙 때문이 아니다. 두 
 | `scheduler/burst_prefill_capture.rs` | 두 gate가 `mtp_prefill_captures_snapshots`를 따름, 테스트 전용 opt-in 제거 (#4351) |
 | `speculative_burst.rs` | Qwen 3.5, Nemotron-H, Mellum legacy arm이 `ctx.prefill_capture`를 넘김 (#4351) |
 | `mtp_prefill_capture_adapter_tests.rs` | Mellum, Nemotron-H, Qwen 3.5의 prompt-end adapter 테스트 (#4351) |
-| `scheduler_burst_first_turn_tests.rs` | family별 3턴 classic 대 MTP 비교 |
+| `scheduler_burst_first_turn_tests.rs` | family별 3턴 classic 대 MTP 비교, tick slice와 legacy burst 양쪽; Qwen 3.5는 `mtp_capable_target`으로 분기 |
+| `speculative_slice.rs` | 테스트 전용 `override_mtp_tick_slice_for_test`: 환경 변수를 건드리지 않고 scheduler 테스트가 legacy burst를 구동 |
+| `qwen3_5_mtp_yarn_tests.rs` | 두 번째 Qwen 3.5 drafter fixture 대신 `write_tiny_drafter`를 first-turn 테스트와 공유 |
 | `scheduler_burst_snapshot_tests.rs` | `mtp_burst_scheduler`가 임의의 model로 classic 또는 MTP scheduler를 만듦 |
-| `burst_donation.rs`, `docs/CONTINUOUS_BATCHING.md` | 현재 규칙 반영 |
+| `burst_donation.rs`, `prompt_end_snapshot.rs`, `scheduler.rs`, `speculative_finalize.rs`, `speculative_burst.rs`, `docs/CONTINUOUS_BATCHING.md` | 주석과 문서에 현재 규칙 반영 |
 
 ## 5. 검증
 
-- GB10, CUDA release 테스트 바이너리, `MLX_ENABLE_TF32=0 --test-threads=1`: `scheduler_burst` 22개, `mtp_prefill_capture` 9개, `prompt_end` 7개, `burst_donation` 1개, `speculative_burst` 80개 테스트 통과. 3턴 테스트는 Qwen4 전용 gate를 되살리는 임시 스위치로도 실행했으며 결과는 2절에 있다. 이 스위치는 PR에 포함되지 않는다.
+- GB10, CUDA release 테스트 바이너리, `MLX_ENABLE_TF32=0 --test-threads=1`: `scheduler_burst` 22개, `mtp_prefill_capture` 9개, `prompt_end` 7개, `burst_donation` 1개, `speculative_burst` 80개, `speculative_slice` 27개, `qwen3_5_mtp_yarn` 6개 테스트 통과. 3턴 테스트는 Qwen4 전용 gate를 되살리거나 Mellum과 Nemotron-H legacy arm에서 capture를 빼는 임시 스위치로도 실행했으며 결과는 2절에 있다. 이 스위치들은 PR에 포함되지 않는다.
 - `cargo clippy --release --features cuda --lib --tests -- -D warnings`, `cargo fmt --all -- --check`, `make verify-used-by` 통과.
 
 ## 6. 주의 사항과 후속 작업
 
 - thinking off인 Mellum은 기본 모드에서 턴 3이 classic과 다르고 `MLXCEL_SDPA_DETERMINISTIC=1`에서는 일치한다(2절).
-- Qwen 3.5 MTP는 Metal에서만 켜진다. 3턴 테스트는 Metal에서 전체 비교를 실행하지만 이 PR에서는 그 분기를 실행하지 않았다. CUDA에서는 burst가 돌지 않으므로 이 문제가 생기지 않는다.
-- Mellum MTP 두 arm 모두 턴 2에서, speculative 채팅 턴이 history-boundary snapshot을 저장하지 않았다는 프로세스당 1회 알림을 남겼다. 턴 2와 3은 warm-up entry에서 classic과 같은 수를 cache했다. 이 알림은 이 PR이 바꾸지 않는 boundary capture(#3922)에서 나오며, 더 조사하지 않았다.
+- Qwen 3.5 MTP는 Metal에서만 켜지며, tiny 테스트 model은 Metal에서도 거절된다(2절). 따라서 어떤 backend에서도 Qwen 3.5 burst를 구동하는 scheduler 테스트는 없고, 전체 비교 분기는 gate가 model을 허용하는 곳에서만 실행된다. Qwen 3.5 커버리지는 gate predicate, adapter의 prompt-end capture 테스트, 그리고 Mellum과 Nemotron-H 테스트가 구동하는 family 무관 scheduler 경로다. CUDA에서는 burst가 돌지 않으므로 이 문제가 생기지 않는다.
+- Mellum MTP 두 arm 모두 턴 2에서, speculative 채팅 턴이 history-boundary snapshot을 저장하지 않았다는 프로세스당 1회 알림을 남겼다. 턴 2와 3은 warm-up entry에서 classic과 같은 수를 cache했다. 코드에서 읽은 원인: 턴 2는 history boundary에서 끝나는 warm-up의 `Boundary` entry를 채택했으므로 `history_boundary_split`이 capture를 만들지 않으며(채택한 prefix가 이미 boundary에 닿음, classic prefill도 같은 규칙), `burst_misses_history_boundary`는 채택한 prefix를 고려하지 않는다. 이 경우 알림은 false positive다. 이를 없애려면 두 경로의 burst 종료 시점에 채택 offset이 필요하며, 이 PR은 그 부분을 바꾸지 않는다.
 - B>1 batched burst는 여전히 snapshot을 저장하지 않는다. 범위 밖이다.
