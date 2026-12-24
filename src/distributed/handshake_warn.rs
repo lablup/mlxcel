@@ -36,7 +36,7 @@
 //!   member).
 //! - [`HandshakeWarnClass::RouterDrop`]: a result frame the disaggregated
 //!   router dropped because its authenticated sender is not a configured
-//!   peer. Its own class (#2712) so a misconfigured peer that streams result
+//!   peer, or because it does not name the router's epoch (#4428). Its own class (#2712) so a misconfigured peer that streams result
 //!   frames cannot push a concurrent secret-mismatch warning to debug.
 //! - [`HandshakeWarnClass::AtCapacity`]: the typed at-capacity verdict the
 //!   connection pool is retrying with backoff (#2712); a full peer refusing

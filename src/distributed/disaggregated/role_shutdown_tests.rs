@@ -30,7 +30,8 @@ use crate::distributed::disaggregated::handoff_impl::{handoff_payload, send_hand
 use crate::distributed::disaggregated::nixl::Policy;
 use crate::distributed::disaggregated::serving::ServingMode;
 use crate::distributed::disaggregated::serving_protocol::{
-    CANCEL_REQUEST, DecodeMetaFrame, PrefillRequestFrame, control_parts, sampling_to_serializable,
+    CANCEL_REQUEST, DecodeMetaFrame, PrefillRequestFrame, RouterEpoch, control_parts,
+    sampling_to_serializable,
 };
 use crate::distributed::mock_transport::{MockRouter, MockTransport, MockTransportConfig};
 use crate::distributed::transport::{Transport, TransportMessage};
@@ -41,6 +42,9 @@ use crate::server::batch::scheduler::{
 
 /// The listener of the router. A handoff is refused unless it names an address.
 pub(super) const ROUTER: &str = "127.0.0.1:9870";
+/// The router of every request in these tests. [`next_result`] checks that each
+/// answer names it.
+pub(super) const EPOCH: RouterEpoch = RouterEpoch::for_tests(9);
 /// A budget no test decodes to the end: the model never emits a stop token.
 pub(super) const ENDLESS: u64 = 1_000_000;
 /// Longer than any test runs, so a loop that waits for it fails the watchdog.
@@ -57,6 +61,7 @@ pub(super) async fn node(router: &MockRouter, mode: ServingMode, name: &str) -> 
 
 pub(super) fn metadata(request_id: u64, max_tokens: u64) -> DecodeMetaFrame {
     DecodeMetaFrame {
+        router_epoch: EPOCH,
         request_id,
         max_tokens,
         sampling: sampling_to_serializable(&SamplingConfig::greedy()),
@@ -128,6 +133,7 @@ fn prefill_request_for(
     prompt_tokens: Vec<i32>,
 ) -> TransportMessage {
     PrefillRequestFrame {
+        router_epoch: EPOCH,
         request_id,
         prompt_tokens,
         sampling: sampling_to_serializable(&SamplingConfig::greedy()),
@@ -142,7 +148,9 @@ fn prefill_request_for(
 pub(super) async fn next_result(router: &MockTransport) -> ResultFrame {
     let (_, message) = router.recv().await.expect("a result frame");
     let (_, payload) = control_parts(message).expect("results are control frames");
-    ResultFrame::decode(&payload).expect("decode the result")
+    let result = ResultFrame::decode(&payload).expect("decode the result");
+    assert_eq!(result.router_epoch, EPOCH, "the answer to another router");
+    result
 }
 
 /// Read results until `request_id` ends, and return its terminal frame.
@@ -290,7 +298,7 @@ fn a_stopping_native_decode_node_rejects_grants_and_still_hears_cancellations() 
             drain: LONG_DRAIN,
         };
         let request = |id| native_handoff::Request {
-            router_epoch: 9,
+            router_epoch: EPOCH,
             id,
             tenant: *blake3::hash(ROUTER.as_bytes()).as_bytes(),
         };
@@ -622,7 +630,7 @@ fn a_stopping_networked_decode_node_answers_only_the_sender() {
             let meta = metadata(1, 400);
             native_handoff::Transfer {
                 request: native_handoff::Request {
-                    router_epoch: 9,
+                    router_epoch: EPOCH,
                     id: 1,
                     tenant: *blake3::hash(ROUTER.as_bytes()).as_bytes(),
                 },

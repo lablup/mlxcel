@@ -33,6 +33,9 @@
 //!    [`ResultPhase::Continuation`]. The client concatenates the two halves, the
 //!    same split a [`StreamBridge`] merges in a full router deployment (B3b2b).
 //!
+//! Each names the router process that asked by its [`RouterEpoch`], and the
+//! router takes no result without its own.
+//!
 //! All three are carried as [`TransportMessage::Control`] with a JSON payload,
 //! matching the existing convention of riding cache metadata inside JSON (the KV
 //! tensor bytes stay raw on the binary `TensorData` frame). The control payloads are
@@ -43,7 +46,10 @@
 //! [`TransportMessage::Control`]: crate::distributed::transport::TransportMessage::Control
 //! [`StreamBridge`]: super::stream_bridge::StreamBridge
 
-use anyhow::{Result, bail};
+use std::fmt;
+use std::num::NonZeroU64;
+
+use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
@@ -61,6 +67,49 @@ pub const OP_DECODE_META: &str = "serve.decode_meta";
 /// Control operation tag for a [`ResultFrame`].
 pub const OP_RESULT: &str = "serve.result";
 
+/// The random number of one router process (#4428).
+///
+/// It travels with a request, and every answer returns it, so the router can
+/// tell the answers to its own requests from frames that another cluster member
+/// caused: request ids are sequential, this is not guessable. Only the router
+/// makes one. A node copies it from the frame it answers.
+///
+/// It is a secret between the router and the nodes that serve it, so its `Debug`
+/// output does not show it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RouterEpoch(NonZeroU64);
+
+impl RouterEpoch {
+    /// The epoch of a new router.
+    pub fn random() -> Self {
+        let random = uuid::Uuid::new_v4().as_u128() as u64;
+        Self(NonZeroU64::new(random).unwrap_or(NonZeroU64::MIN))
+    }
+
+    fn from_le_bytes(bytes: [u8; 8]) -> Option<Self> {
+        NonZeroU64::new(u64::from_le_bytes(bytes)).map(Self)
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn for_tests(epoch: u64) -> Self {
+        Self(NonZeroU64::new(epoch).unwrap())
+    }
+}
+
+impl fmt::Debug for RouterEpoch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RouterEpoch(..)")
+    }
+}
+
+/// The request that an answer belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct RequestKey {
+    pub router_epoch: RouterEpoch,
+    pub request_id: u64,
+}
+
 /// A prefill-role work request a client (router) sends to a prefill node.
 ///
 /// The disaggregated path is text-only over the pool-backed Fp16 families, so a
@@ -70,6 +119,8 @@ pub const OP_RESULT: &str = "serve.result";
 /// and `request_id` correlates the frames that belong to one request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrefillRequestFrame {
+    /// The router that asks. Every answer returns it.
+    pub router_epoch: RouterEpoch,
     /// Correlates the request's frames (decode meta, results) across nodes.
     pub request_id: u64,
     /// Prompt token ids to prefill.
@@ -108,6 +159,8 @@ pub struct PrefillRequestFrame {
 /// prefill node forwards them here for the decode node to continue with.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecodeMetaFrame {
+    /// Copied from [`PrefillRequestFrame::router_epoch`].
+    pub router_epoch: RouterEpoch,
     /// Correlates with the originating [`PrefillRequestFrame::request_id`].
     pub request_id: u64,
     /// Maximum tokens to generate (matches the originating request budget).
@@ -145,6 +198,9 @@ pub enum ResultPhase {
 /// usage accounting (issue #387).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResultFrame {
+    /// Copied from the frame this answers. The router drops a result without
+    /// its own epoch.
+    pub router_epoch: RouterEpoch,
     /// Correlates with the originating [`PrefillRequestFrame::request_id`].
     pub request_id: u64,
     /// Which half of the stream this frame carries.
@@ -187,8 +243,7 @@ pub struct ResultFrame {
     /// `None` on intermediate continuation frames (only the terminal frame
     /// carries the decode total) and on frames from a sender predating this
     /// field (decoded via `serde(default)`). When no frame in the stream carries
-    /// a count, the router falls back to counting emitted text pieces, so a
-    /// mixed-version cluster (an older prefill or decode node) keeps working.
+    /// a count, the router falls back to counting emitted text pieces.
     #[serde(default)]
     pub generated_tokens: Option<u64>,
     /// Whether the prefill node has a prompt-cache store (#2715).
@@ -229,17 +284,49 @@ macro_rules! json_control_frame {
 }
 
 pub(crate) const CANCEL_REQUEST: &str = "serve.cancel_request.v1";
-static ROUTER_EPOCH: std::sync::LazyLock<u64> =
-    std::sync::LazyLock::new(|| uuid::Uuid::new_v4().as_u128() as u64);
 
-pub(crate) fn cancel_request(id: u64) -> TransportMessage {
+/// Tell a decode node that the client of a request has left.
+pub(crate) fn cancel_request(
+    RequestKey {
+        router_epoch,
+        request_id,
+    }: RequestKey,
+) -> TransportMessage {
+    let epoch = router_epoch.0.get().to_le_bytes();
     TransportMessage::Control {
         operation: CANCEL_REQUEST.into(),
-        payload: Bytes::from([ROUTER_EPOCH.to_le_bytes(), id.to_le_bytes()].concat()),
+        payload: Bytes::from([epoch, request_id.to_le_bytes()].concat()),
+    }
+}
+
+/// The request that the payload of a [`cancel_request`] names.
+pub(crate) fn cancelled_request(payload: &[u8]) -> Result<RequestKey> {
+    let (Some((epoch, id)), 16) = (payload.split_first_chunk::<8>(), payload.len()) else {
+        bail!("invalid cancellation");
+    };
+    Ok(RequestKey {
+        router_epoch: RouterEpoch::from_le_bytes(*epoch).context("invalid cancellation")?,
+        request_id: u64::from_le_bytes(id.try_into()?),
+    })
+}
+
+impl DecodeMetaFrame {
+    pub(crate) fn key(&self) -> RequestKey {
+        RequestKey {
+            router_epoch: self.router_epoch,
+            request_id: self.request_id,
+        }
     }
 }
 
 impl PrefillRequestFrame {
+    pub(crate) fn key(&self) -> RequestKey {
+        RequestKey {
+            router_epoch: self.router_epoch,
+            request_id: self.request_id,
+        }
+    }
+
     /// Accept a request that `router`, an authenticated identity, sent, or
     /// `None` if it names another return address: an answer goes to the peer
     /// that asked, never to an address its frame names.
@@ -262,30 +349,9 @@ impl PrefillRequestFrame {
         router.clone_into(&mut self.reply_to);
         Some(self)
     }
-
-    // Extend the JSON object without changing the public frame literal API.
-    pub const OPERATION: &'static str = OP_PREFILL_REQUEST;
-    pub fn decode(payload: &[u8]) -> Result<Self> {
-        Ok(serde_json::from_slice(payload)?)
-    }
-    pub fn encode(&self) -> Result<TransportMessage> {
-        let router_epoch = *ROUTER_EPOCH;
-        #[derive(Serialize)]
-        struct Routed<'a> {
-            router_epoch: u64,
-            #[serde(flatten)]
-            request: &'a PrefillRequestFrame,
-        }
-        Ok(TransportMessage::Control {
-            operation: Self::OPERATION.into(),
-            payload: serde_json::to_vec(&Routed {
-                router_epoch,
-                request: self,
-            })?
-            .into(),
-        })
-    }
 }
+
+json_control_frame!(PrefillRequestFrame, OP_PREFILL_REQUEST);
 json_control_frame!(DecodeMetaFrame, OP_DECODE_META);
 json_control_frame!(ResultFrame, OP_RESULT);
 

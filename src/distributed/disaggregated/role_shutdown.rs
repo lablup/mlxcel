@@ -25,8 +25,8 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    After, Control, DecodeMetaFrame, Outbox, PrefillRequestFrame, ResultFrame, ResultPhase,
-    ServingCoordinator, TransportMessage, control_parts, native_handoff,
+    After, Control, DecodeMetaFrame, Outbox, PrefillRequestFrame, RequestKey, ResultFrame,
+    ResultPhase, ServingCoordinator, TransportMessage, control_parts, native_handoff,
 };
 
 /// The transport counts as drained after this long without a frame. A frame
@@ -51,13 +51,14 @@ pub(crate) struct RoleShutdown {
 pub(super) type Answer = (String, TransportMessage);
 
 fn error_result(
-    request_id: u64,
+    request: RequestKey,
     reply_to: String,
     phase: ResultPhase,
     error: &str,
 ) -> Option<Answer> {
     let result = ResultFrame {
-        request_id,
+        router_epoch: request.router_epoch,
+        request_id: request.request_id,
         phase,
         tokens: Vec::new(),
         token_ids: Vec::new(),
@@ -73,7 +74,7 @@ fn error_result(
 /// The answer to a handoff the decode node had only the metadata of.
 pub(super) fn refuse_incomplete_handoff(meta: DecodeMetaFrame) -> Option<Answer> {
     error_result(
-        meta.request_id,
+        meta.key(),
         meta.reply_to,
         ResultPhase::Continuation,
         "the decode node is shutting down",
@@ -81,9 +82,9 @@ pub(super) fn refuse_incomplete_handoff(meta: DecodeMetaFrame) -> Option<Answer>
 }
 
 /// The end of a stream whose router missed a frame.
-pub(super) fn lost_stream(request_id: u64, reply_to: String) -> Option<Answer> {
+pub(super) fn lost_stream(request: RequestKey, reply_to: String) -> Option<Answer> {
     error_result(
-        request_id,
+        request,
         reply_to,
         ResultPhase::Continuation,
         "the decode node could not deliver this stream to its router in time",
@@ -91,9 +92,9 @@ pub(super) fn lost_stream(request_id: u64, reply_to: String) -> Option<Answer> {
 }
 
 /// The end of a stream that outlived the drain.
-pub(super) fn end_stream(request_id: u64, reply_to: String) -> Option<Answer> {
+pub(super) fn end_stream(request: RequestKey, reply_to: String) -> Option<Answer> {
     error_result(
-        request_id,
+        request,
         reply_to,
         ResultPhase::Continuation,
         "the decode node is shutting down and ended this stream at its drain bound",
@@ -127,7 +128,7 @@ pub(super) fn refuse_prefill(router: &str, frame: TransportMessage) -> Option<An
     let request = PrefillRequestFrame::decode(&payload).ok()?;
     let request = request.accepted_from(router)?;
     error_result(
-        request.request_id,
+        request.key(),
         request.reply_to,
         ResultPhase::FirstToken,
         "the prefill node is shutting down",

@@ -23,7 +23,7 @@ use mlxcel_core::generate::SamplingConfig;
 use std::sync::Arc;
 
 use super::super::source::PACE_GRACE_SWEEPS;
-use super::parts_tests::{ROUTER, bytes};
+use super::parts_tests::{EPOCH, ROUTER, bytes};
 use super::*;
 
 #[test]
@@ -83,7 +83,7 @@ fn small_clock_skew_preserves_both_deadlines() {
 fn offer(id: u64) -> Offer {
     Offer {
         request: Request {
-            router_epoch: 10,
+            router_epoch: EPOCH,
             id,
             tenant: [5; 32],
         },
@@ -190,6 +190,7 @@ fn cancelled_and_expired_attempts_cannot_import() {
 
 pub(super) fn prepared() -> (Offer, DecodeMetaFrame, Bytes) {
     let meta = DecodeMetaFrame {
+        router_epoch: EPOCH,
         request_id: 1,
         max_tokens: 4,
         sampling: sampling_to_serializable(&SamplingConfig::greedy()),
@@ -466,6 +467,7 @@ async fn exercise_grants(sender_policy: Policy, receiver_policy: Policy, bulk: b
     let (mut a, meta, data) = prepared();
     a.request.tenant = *blake3::hash(meta.reply_to.as_bytes()).as_bytes();
     let queued = PrefillRequestFrame {
+        router_epoch: EPOCH,
         request_id: 8,
         prompt_tokens: vec![1, 2],
         sampling: sampling_to_serializable(&SamplingConfig::greedy()),
@@ -497,10 +499,6 @@ async fn exercise_grants(sender_policy: Policy, receiver_policy: Policy, bulk: b
             panic!()
         };
         assert_eq!(PrefillRequestFrame::decode(&payload).unwrap().request_id, 8);
-        assert_ne!(
-            Request::routed(&payload, 8, ROUTER).unwrap().router_epoch,
-            0
-        );
     };
     let receiver = async {
         let mut leases = Reservations::new(2, [3; 32], 2, 1, 8);
@@ -579,6 +577,13 @@ fn refuse_wrong_tenant_and_replay_after_expiry_without_taking_slot() {
         Control::Reject(_)
     ));
     offer.request.tenant = *blake3::hash(meta.reply_to.as_bytes()).as_bytes();
+    // The metadata names another router than the grant (#4428).
+    let mut foreign = offer.clone();
+    foreign.request.router_epoch = RouterEpoch::for_tests(11);
+    assert!(matches!(
+        leases.handle("p", reserve(foreign)).unwrap(),
+        Control::Reject(_)
+    ));
     let mut expired = offer.clone();
     expired.expires_ms = wall_ms().unwrap().saturating_sub(1);
     assert!(matches!(
@@ -602,10 +607,9 @@ fn refuse_wrong_tenant_and_replay_after_expiry_without_taking_slot() {
 fn router_cancellation_fences_early_and_active_imports() {
     use super::super::serving_protocol::cancel_request;
     let (mut offer, meta, _) = prepared();
-    let TransportMessage::Control { payload, .. } = cancel_request(offer.request.id) else {
+    let TransportMessage::Control { payload, .. } = cancel_request(meta.key()) else {
         panic!()
     };
-    offer.request.router_epoch = u64::from_le_bytes(payload[..8].try_into().unwrap()).into();
     offer.request.tenant = *blake3::hash(meta.reply_to.as_bytes()).as_bytes();
     let now = Instant::now();
     let mut early = Reservations::new(2, [3; 32], 2, 1, 8);
@@ -634,7 +638,11 @@ fn router_cancellation_fences_early_and_active_imports() {
 fn early_cancellation_saturation_preserves_deadlines_and_active_ownership() {
     use super::super::serving_protocol::cancel_request;
     let payload = |id| {
-        let TransportMessage::Control { payload, .. } = cancel_request(id) else {
+        let request = RequestKey {
+            router_epoch: EPOCH,
+            request_id: id,
+        };
+        let TransportMessage::Control { payload, .. } = cancel_request(request) else {
             panic!()
         };
         payload
@@ -642,7 +650,6 @@ fn early_cancellation_saturation_preserves_deadlines_and_active_ownership() {
     let mut leases = Reservations::new(2, [3; 32], 1, 1, 8);
     let now = Instant::now();
     let mut a = offer(1);
-    a.request.router_epoch = u64::from_le_bytes(payload(1)[..8].try_into().unwrap()).into();
     a.request.tenant = *blake3::hash(ROUTER.as_bytes()).as_bytes();
     leases.reserve("p", a.clone(), 1000, now).unwrap();
     for phase in [Phase::Imported, Phase::Active] {
@@ -695,6 +702,7 @@ async fn full_prefill_queue_rejects_only_excess_request() {
     // A router bound to every interface gets this answer too (#4427).
     let port = dest.rsplit_once(':').unwrap().1;
     let request = PrefillRequestFrame {
+        router_epoch: EPOCH,
         request_id: 42,
         prompt_tokens: vec![1],
         max_tokens: 2,
@@ -723,7 +731,7 @@ async fn full_prefill_queue_rejects_only_excess_request() {
         };
         assert_eq!(from, owner);
         let err = ResultFrame::decode(&payload).unwrap();
-        assert_eq!(err.request_id, 42);
+        assert_eq!((err.request_id, err.router_epoch), (42, EPOCH));
         assert!(err.done && err.error.as_deref() == Some("prefill queue full"));
     })
     .await

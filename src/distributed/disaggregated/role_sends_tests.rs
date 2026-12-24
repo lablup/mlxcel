@@ -607,7 +607,7 @@ fn a_stream_past_its_unsent_limit_ends() {
         let slow = with_buffer(&net, SLOW, 1).await;
         stall(SLOW, &decode).await;
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut stream = DecodeStream::new(2, SLOW.to_owned(), rx, None);
+        let mut stream = DecodeStream::new(metadata(2, 8).key(), SLOW.to_owned(), rx, None);
         let mut outbox = Outbox::new(Arc::new(decode));
         let id = mlxcel_core::cache::SequenceId::from_raw(1);
         let mut flush = |text: String| {
@@ -786,7 +786,7 @@ fn a_stream_with_a_lost_frame_does_not_look_complete() {
         let _full = with_buffer(&net, "full", 1).await;
         stall("full", &decode).await;
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut stream = DecodeStream::new(2, "full".to_owned(), rx, None);
+        let mut stream = DecodeStream::new(metadata(2, 8).key(), "full".to_owned(), rx, None);
         let mut outbox = Outbox::new(decode);
         let filler = |size: usize| {
             Ok(TransportMessage::Control {
@@ -820,7 +820,7 @@ fn a_stream_with_a_lost_frame_does_not_look_complete() {
         };
         tx.send(GenerateEvent::Done(done)).unwrap();
         assert!(!stream.flush(id, &mut outbox));
-        assert!(outbox.is_lost(After::Stream(id, 2)));
+        assert!(outbox.is_lost(After::Stream(id, stream.request)));
         assert!(!outbox.has_results(), "an end was queued");
     });
 }

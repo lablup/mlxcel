@@ -513,9 +513,9 @@ What the secret protects:
   identity layer across every handshake caller), and accepting results only
   on connections the router dialed would need reads on pooled outbound
   connections, which the transport never does. The gain would be small: the
-  demux accepts any configured peer for any request id, so the residual is
-  an unconfigured secret holder sharing an IP with a configured peer, which
-  the threat model already treats as a member. Request ids are
+  residual is an unconfigured secret holder sharing an IP with a configured
+  peer, which the threat model already treats as a member, and its frames
+  still need the router epoch described next. Request ids are
   sequential, so any other holder of the secret, such as a pipeline stage
   that shares it, could otherwise inject tokens into a client's response. A
   frame from another member is dropped with a warning (`router: dropping
@@ -524,7 +524,25 @@ What the secret protects:
   bind IP replaced by the connection's source IP, so a peer must be listed
   under the address it connects from (a multi-homed node, or one bound to
   `0.0.0.0` that reaches the router over another interface, needs that
-  interface's address in the router's peer list). The decode role's handoff
+  interface's address in the router's peer list).
+- **Results belong to the router that asked.** A configured decode node also
+  serves handoffs from other members, and the metadata of a handoff names the
+  address that gets the answer. So the sender check alone does not stop another
+  secret holder from directing a decode node's results at a request of this
+  router. Each router process therefore has a random 64-bit epoch. It sends the
+  epoch with every request, the prefill node copies it into the decode metadata,
+  and both nodes return it in every result: tokens, errors, and the answers of a
+  node that is shutting down. The router drops a result with a missing or foreign
+  epoch before it looks up the request, with a warning (`router: dropping result
+  frame: it does not name this router process ...`), at most five a minute
+  together with the warning above. The cause is usually a peer of another
+  version, or an answer to a request from before a restart of the router. The
+  epoch is a secret between a router and the nodes that serve its requests: it
+  is not in the logs or in `/router/stats`, but each prefill and decode node
+  that handled a request of the router knows it, and could forge results. A
+  member that does not serve the router can still take up capacity of the
+  decode node with its own handoffs.
+- **Intake of the prefill and decode roles.** The decode role's handoff
   intake and the prefill role's request intake keep trusting any
   authenticated member; `MLXCEL_DECODE_ALLOWLIST` is unchanged.
 
@@ -591,7 +609,7 @@ mismatch, identity not owned, suite mismatch, a frame that failed
 authentication, an authenticated frame of an unknown kind; the `diagnostic`
 class) down to debug, and neither can the operational warnings with
 their own classes: a result frame the disaggregated router dropped because
-its sender is not a configured peer (`router-drop`), a capacity refusal
+its sender is not a configured peer or it lacks the router epoch (`router-drop`), a capacity refusal
 the connection pool is retrying (`at-capacity`), an error of the listener
 itself, such as no free file descriptor, after which it tries again twice a
 second (`accept-error`), a KV handoff or its cancellation that a limit per source
@@ -1015,7 +1033,11 @@ Plan for these when prompts are long:
   times a minute each. The others are
   logged at debug, and the next warning tells how many there were.
 
-Upgrade prefill and decode nodes together. A decode node without multi-part
+Upgrade routers, prefill nodes and decode nodes together. A router drops every
+result of a node that does not return the router epoch, so each request to such a
+node ends in the handoff timeout, and the router's warning names another version
+as a possible cause. A decode node refuses a handoff whose metadata has no epoch.
+With an older decode node some requests fail before that. One without multi-part
 handoffs keeps the one-frame limit, which a newer prefill node learns after it has
 computed the prompt but before it sends any KV; the request then fails with an
 error that says so. Releases up to v0.10.0-beta.2 never answer the handoff

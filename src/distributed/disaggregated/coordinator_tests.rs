@@ -28,7 +28,7 @@ use super::{ServingCoordinator, disaggregated_role_transport_config};
 use crate::distributed::cluster_auth::{ClusterAuth, ClusterSecret};
 use crate::distributed::disaggregated::serving::ServingMode;
 use crate::distributed::disaggregated::serving_protocol::{
-    DecodeMetaFrame, sampling_to_serializable,
+    DecodeMetaFrame, RouterEpoch, sampling_to_serializable,
 };
 use crate::distributed::mock_transport::{MockRouter, MockTransport, MockTransportConfig};
 use crate::distributed::tcp_transport::TcpTransport;
@@ -55,6 +55,7 @@ fn networked_decode_role_rejects_unauthenticated_frame() {
         // Frame a DecodeMetaFrame exactly as `TcpTransport::send` would, but
         // on a raw socket that never runs the cluster handshake.
         let meta = DecodeMetaFrame {
+            router_epoch: RouterEpoch::for_tests(9),
             request_id: 7,
             max_tokens: 4,
             sampling: sampling_to_serializable(&SamplingConfig::greedy()),
@@ -170,6 +171,7 @@ fn coordinator_round_trips_a_handoff_frame() {
 
 fn decode_metadata(request_id: u64) -> DecodeMetaFrame {
     DecodeMetaFrame {
+        router_epoch: RouterEpoch::for_tests(9),
         request_id,
         max_tokens: 4,
         sampling: sampling_to_serializable(&SamplingConfig::greedy()),
@@ -543,7 +545,7 @@ async fn a_stalled_listener_costs_a_reply_one_deadline() {
     let healthy = endpoint("healthy").await;
     let finish = async |id, peer: &str| {
         let rx = std::sync::mpsc::channel().1;
-        let stream = super::DecodeStream::new(id, peer.into(), rx, None);
+        let stream = super::DecodeStream::new(decode_metadata(id).key(), peer.into(), rx, None);
         let terminal = stream.terminal(None, Some(1)).unwrap();
         super::send_reply(&decode, peer, terminal).await
     };

@@ -38,7 +38,7 @@ use super::handoff_parts::discard;
 use super::native_handoff::{self, Arrival, Control, Phase, Progress, Reservations, Ticket};
 use super::serving::ServingMode;
 use super::serving_protocol::{
-    DecodeMetaFrame, PrefillRequestFrame, ResultFrame, ResultPhase, control_parts,
+    DecodeMetaFrame, PrefillRequestFrame, RequestKey, ResultFrame, ResultPhase, control_parts,
     sampling_from_serializable,
 };
 use crate::distributed::handshake_warn::{HandshakeWarnClass, handshake_warn_allowed};
@@ -527,6 +527,7 @@ impl ServingCoordinator {
             // renders this error as a chat/completions failure to the client.
             if !handoff_supported {
                 let err_result = ResultFrame {
+                    router_epoch: request.router_epoch,
                     request_id: request.request_id,
                     phase: ResultPhase::FirstToken,
                     tokens: Vec::new(),
@@ -612,6 +613,7 @@ impl ServingCoordinator {
                         "prefill role: prefill/extract failed: {e:#}; failing the request"
                     );
                     let err_result = ResultFrame {
+                        router_epoch: request.router_epoch,
                         request_id: request.request_id,
                         phase: ResultPhase::FirstToken,
                         tokens: Vec::new(),
@@ -664,6 +666,7 @@ impl ServingCoordinator {
             // the router/client went away; log and move to the next request
             // rather than tearing down the worker loop that serves everyone.
             let first_result = ResultFrame {
+                router_epoch: request.router_epoch,
                 request_id: request.request_id,
                 phase: ResultPhase::FirstToken,
                 tokens: drained.tokens,
@@ -749,6 +752,7 @@ impl ServingCoordinator {
                                  the configured decode allowlist; failing the request"
                             );
                             let err_result = ResultFrame {
+                                router_epoch: request.router_epoch,
                                 request_id: request.request_id,
                                 phase: ResultPhase::Continuation,
                                 tokens: Vec::new(),
@@ -773,6 +777,7 @@ impl ServingCoordinator {
                     None => self.peer().to_string(),
                 };
                 let meta = DecodeMetaFrame {
+                    router_epoch: request.router_epoch,
                     request_id: request.request_id,
                     max_tokens: request.max_tokens,
                     sampling: request.sampling,
@@ -780,13 +785,8 @@ impl ServingCoordinator {
                 };
                 let forwarded = async {
                     if let Some(endpoint) = self.native {
-                        let request = native_handoff::Request::routed(
-                            &payload,
-                            meta.request_id,
-                            &meta.reply_to,
-                        )?;
                         native_handoff::Transfer {
-                            request,
+                            request: native_handoff::Request::of(&meta),
                             layout: endpoint.layout,
                             prompt: prompt_len.try_into()?,
                             metadata: &meta,
@@ -808,6 +808,7 @@ impl ServingCoordinator {
                         "prefill role: decode handoff failed: {e:#}; failing the request"
                     );
                     let err_result = ResultFrame {
+                        router_epoch: request.router_epoch,
                         request_id: request.request_id,
                         phase: ResultPhase::Continuation,
                         tokens: Vec::new(),
@@ -1057,7 +1058,7 @@ impl ServingCoordinator {
                 (After::Import { ticket, .. }, Some(leases)) => {
                     imports.acknowledged(scheduler, leases, streams, outbox, ticket, &sent);
                 }
-                (After::Stream(id, request_id), leases) => {
+                (After::Stream(id, request), leases) => {
                     // It is gone already when its last frame was queued.
                     let row = streams.iter().position(|(row, _)| *row == id);
                     if sent.error.is_none() {
@@ -1072,11 +1073,12 @@ impl ServingCoordinator {
                         stream.release(leases);
                     }
                     role_outbox::warn_undelivered(format_args!(
-                        "decode role: request {request_id} ended, its reply was not delivered"
+                        "decode role: request {} ended, its reply was not delivered",
+                        request.request_id
                     ));
                     // For a router that only paused. It would wait long for the
                     // end of the request otherwise.
-                    if let Some((router, end)) = lost_stream(request_id, sent.peer) {
+                    if let Some((router, end)) = lost_stream(request, sent.peer) {
                         outbox.push(&router, After::Result, Ok(end));
                     }
                 }
@@ -1182,9 +1184,9 @@ impl ServingCoordinator {
                 }
                 let ended = streams.into_iter().map(|(_, stream)| stream);
                 for stream in ended.chain(unacknowledged) {
-                    let request_id = stream.request_id;
-                    if let Some((peer, frame)) = end_stream(request_id, stream.reply_to) {
-                        outbox.cut_off(&peer, request_id, frame);
+                    let request = stream.request;
+                    if let Some((peer, frame)) = end_stream(request, stream.reply_to) {
+                        outbox.cut_off(&peer, request, frame);
                     }
                 }
                 self.refuse_received(outbox, Default::default(), |peer, frame| {
@@ -1276,7 +1278,7 @@ impl ServingCoordinator {
                     };
                     incoming.set(self.next_decode_handoff());
                     let (tx, rx) = mpsc::channel();
-                    let stream = DecodeStream::new(meta.request_id, meta.reply_to, rx, None);
+                    let stream = DecodeStream::new(meta.key(), meta.reply_to, rx, None);
                     match scheduler.ingest_handoff_as_active(
                         bytes,
                         meta.max_tokens as usize,
@@ -1395,7 +1397,7 @@ async fn send_reply(
 /// scheduler's row order and of when other requests finish.
 struct DecodeStream {
     grant: Option<(String, Ticket)>,
-    request_id: u64,
+    request: RequestKey,
     reply_to: String,
     rx: mpsc::Receiver<GenerateEvent>,
     next_sequence: u64,
@@ -1414,14 +1416,14 @@ const MAX_UNSENT: usize = 1 << 20;
 
 impl DecodeStream {
     fn new(
-        request_id: u64,
+        request: RequestKey,
         reply_to: String,
         rx: mpsc::Receiver<GenerateEvent>,
         grant: Option<(String, Ticket)>,
     ) -> Self {
         Self {
             grant,
-            request_id,
+            request,
             reply_to,
             rx,
             next_sequence: 1, // prefill owns sequence zero
@@ -1447,17 +1449,18 @@ impl DecodeStream {
                 return true;
             }
             tracing::warn!(
-                request_id = self.request_id,
+                request_id = self.request.request_id,
                 "decode role: stream cancelled, its router reads too slowly"
             );
             error = Some("the router reads the tokens too slowly".to_owned());
             ended = true;
         }
-        let after = After::Stream(id, self.request_id);
+        let after = After::Stream(id, self.request);
         if !self.tokens.is_empty() {
             let count = self.tokens.len() as u64;
             let frame = ResultFrame {
-                request_id: self.request_id,
+                router_epoch: self.request.router_epoch,
+                request_id: self.request.request_id,
                 phase: ResultPhase::Continuation,
                 tokens: std::mem::take(&mut self.tokens),
                 token_ids: std::mem::take(&mut self.token_ids),
@@ -1489,7 +1492,8 @@ impl DecodeStream {
         generated_tokens: Option<u64>,
     ) -> Result<TransportMessage> {
         ResultFrame {
-            request_id: self.request_id,
+            router_epoch: self.request.router_epoch,
+            request_id: self.request.request_id,
             phase: ResultPhase::Continuation,
             tokens: Vec::new(),
             token_ids: Vec::new(),
@@ -1860,6 +1864,10 @@ mod role_parts_tests;
 #[cfg(test)]
 #[path = "role_import_tests.rs"]
 mod role_import_tests;
+
+#[cfg(test)]
+#[path = "router_epoch_tests.rs"]
+mod router_epoch_tests;
 
 #[cfg(test)]
 #[path = "role_sends_tests.rs"]

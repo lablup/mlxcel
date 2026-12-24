@@ -18,7 +18,10 @@ use super::handoff_parts::{
     Assembly, OffLoop, Outgoing, PART_BYTES, Payload, frame_payload, part_payload,
 };
 use super::nixl::{self, Policy, Profile};
-use super::serving_protocol::{DecodeMetaFrame, PrefillRequestFrame, ResultFrame, ResultPhase};
+use super::serving_protocol::{
+    DecodeMetaFrame, PrefillRequestFrame, RequestKey, ResultFrame, ResultPhase, RouterEpoch,
+    cancelled_request,
+};
 use super::source::{self, Pace, Source, SourceLimit};
 use crate::distributed::handshake_warn::{HandshakeWarnClass, handshake_warn_allowed};
 use crate::distributed::kv_cache_serde::CacheIngestLimits;
@@ -35,7 +38,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Hash, Eq, PartialEq)]
 pub(super) struct Request {
-    pub router_epoch: u128,
+    pub router_epoch: RouterEpoch,
     pub id: u64,
     pub tenant: [u8; 32],
 }
@@ -687,7 +690,6 @@ impl Reservations {
             || offer.model_layout != self.model_layout
             || peer.is_empty()
             || offer.attempt == 0
-            || offer.request.router_epoch == 0
             || offer.prompt_tokens == 0
             || offer.payload_bytes == 0
             || offer.payload_bytes > limit.min(self.byte_limit)
@@ -1222,18 +1224,17 @@ pub(super) fn wall_ms() -> anyhow::Result<u64> {
 }
 
 impl Request {
-    pub fn routed(payload: &[u8], id: u64, router: &str) -> anyhow::Result<Self> {
-        #[derive(Deserialize)]
-        struct Origin {
-            router_epoch: u64,
-        }
-        let origin: Origin = serde_json::from_slice(payload)?;
-        // The native router currently exposes one trust domain per listener.
-        Ok(Self {
-            router_epoch: origin.router_epoch.into(),
-            id,
+    /// The native router currently exposes one trust domain per listener.
+    pub fn new(request: RequestKey, router: &str) -> Self {
+        Self {
+            router_epoch: request.router_epoch,
+            id: request.request_id,
             tenant: *blake3::hash(router.as_bytes()).as_bytes(),
-        })
+        }
+    }
+
+    pub fn of(meta: &DecodeMetaFrame) -> Self {
+        Self::new(meta.key(), &meta.reply_to)
     }
 }
 
@@ -1256,6 +1257,7 @@ async fn reply(
                 // This request is unrelated to the in-flight grant. Reject it
                 // directly rather than aborting the transfer and losing both.
                 let rejection = ResultFrame {
+                    router_epoch: request.router_epoch,
                     request_id: request.request_id,
                     phase: ResultPhase::FirstToken,
                     start_sequence: 0,
@@ -1582,12 +1584,7 @@ impl Reservations {
     // The router may disconnect before prefill has even requested a grant.
     // Match using its transport identity, not a return address in the frame.
     pub fn cancel_router(&mut self, peer: &str, payload: &[u8]) -> anyhow::Result<Option<Ticket>> {
-        ensure!(payload.len() == 16, "invalid cancellation");
-        let key = Request {
-            router_epoch: u64::from_le_bytes(payload[..8].try_into()?).into(),
-            id: u64::from_le_bytes(payload[8..].try_into()?),
-            tenant: *blake3::hash(peer.as_bytes()).as_bytes(),
-        };
+        let key = Request::new(cancelled_request(payload)?, peer);
         let now = Instant::now();
         self.expire(now);
         if let Some(e) = self.entries.get_mut(&key) {
@@ -1750,12 +1747,12 @@ impl Reservations {
         let valid = blake3::hash(metadata.as_bytes()).as_bytes() == &offer.metadata_digest
             && serde_json::from_slice::<Header<DecodeMetaFrame>>(metadata.as_bytes()).is_ok_and(
                 |m| {
-                    m.meta.request_id == request.id
+                    // The answers name the router of the grant.
+                    Request::of(&m.meta) == request
                         && m.meta.max_tokens > 1
                         // Never a host name: its lookups would hold the threads
                         // that parse the imports.
                         && m.meta.reply_to.parse::<std::net::SocketAddr>().is_ok()
-                        && *blake3::hash(m.meta.reply_to.as_bytes()).as_bytes() == request.tenant
                 },
             );
         if !valid {

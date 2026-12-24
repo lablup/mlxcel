@@ -55,9 +55,11 @@
 //! holders on one IP (proving a port needs per-process keys, a new identity
 //! layer), accepting results only on router-dialed connections would need
 //! reads on pooled outbound connections, which `TcpTransport` never does,
-//! and the demux accepts any configured peer for any request id anyway, so
-//! the residual is an unconfigured secret holder sharing an IP with a
-//! configured peer, already a member under the threat model.
+//! so the residual is an unconfigured secret holder sharing an IP with a
+//! configured peer, already a member under the threat model. A member cannot
+//! reach a request through a configured peer either, by handing it a sequence
+//! whose metadata names this router: every result must carry the router's random
+//! [`RouterEpoch`] (#4428), which only the nodes that serve its requests know.
 //!
 //! # Output filtering (issue #198)
 //!
@@ -121,9 +123,11 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::distributed::backpressure::{BackpressureConfig, BackpressureMonitor};
 use crate::distributed::config::{ClusterConfig, ClusterMeta, NodeConfig, NodeResources, NodeRole};
+use crate::distributed::disaggregated::serving_protocol::{RequestKey, cancel_request};
 use crate::distributed::disaggregated::{
     BackpressureAction, DisaggRoutingStrategy, PrefillRequestFrame, RequestRouter, ResultFrame,
-    RouterConfig, StreamBridge, TokenEvent, TokenSource, control_parts, sampling_to_serializable,
+    RouterConfig, RouterEpoch, StreamBridge, TokenEvent, TokenSource, control_parts,
+    sampling_to_serializable,
 };
 use crate::distributed::handshake_warn::{HandshakeWarnClass, handshake_warn_allowed};
 use crate::distributed::metrics::ClusterMetrics;
@@ -167,6 +171,10 @@ pub struct RouterState {
     /// [`ResultFrame`] from: every `--prefill-peers` and `--decode-peers`
     /// address with its IP canonicalized. See [`Self::accepts_result_from`].
     pub(crate) result_senders: HashSet<SocketAddr>,
+
+    /// Sent with every request and cancellation, and required in every result:
+    /// see [`RouterEpoch`]. Never logged, and not part of `/router/stats`.
+    pub(crate) epoch: RouterEpoch,
 
     /// Monotonically increasing counter used to assign unique request ids.
     pub next_id: AtomicU64,
@@ -342,6 +350,7 @@ impl RouterState {
             transport,
             pending: Mutex::new(HashMap::new()),
             result_senders,
+            epoch: RouterEpoch::random(),
             next_id: AtomicU64::new(uuid::Uuid::new_v4().as_u128() as u64),
             reply_to,
             router: request_router,
@@ -497,6 +506,9 @@ fn canonical_socket_addr(addr: SocketAddr) -> SocketAddr {
 /// timeout, and the warn line is the diagnostic for a peer configured under
 /// the wrong address.
 ///
+/// A frame without the epoch of this router is dropped in the same way (#4428):
+/// a configured peer sent it, but not in answer to a request of this router.
+///
 /// The task exits when the transport's receive loop returns an error (e.g.
 /// on shutdown).
 pub fn spawn_result_demux(state: Arc<RouterState>) {
@@ -516,8 +528,21 @@ pub fn spawn_result_demux(state: Arc<RouterState>) {
             }
             if let Ok((op, payload)) = control_parts(msg)
                 && op == ResultFrame::OPERATION
-                && let Ok(frame) = ResultFrame::decode(&payload)
             {
+                // A frame that names no epoch does not decode.
+                let frame = ResultFrame::decode(&payload).ok();
+                let Some(frame) = frame.filter(|frame| frame.router_epoch == state.epoch) else {
+                    const HINT: &str = "it does not name this router process (the sender may run \
+                                        another mlxcel version: upgrade routers, prefill and \
+                                        decode nodes together; or it answers a request from \
+                                        before a restart of this router, or of another router)";
+                    if handshake_warn_allowed(HandshakeWarnClass::RouterDrop) {
+                        tracing::warn!(?from, "router: dropping result frame: {HINT}");
+                    } else {
+                        tracing::debug!(?from, "router: dropping result frame: {HINT}");
+                    }
+                    continue;
+                };
                 let request_id = frame.request_id;
                 let delivered = state
                     .pending
@@ -1806,6 +1831,7 @@ async fn start_handoff(
     // failover retry can reuse it without requiring the transport message to be
     // cloneable.
     let frame = PrefillRequestFrame {
+        router_epoch: state.epoch,
         request_id,
         prompt_tokens: token_ids,
         sampling,
@@ -1930,16 +1956,16 @@ impl Drop for HandoffGuard {
                     .collect(),
             };
             let transport = self.state.transport.clone();
-            let id = self.request_id;
+            let request = RequestKey {
+                router_epoch: self.state.epoch,
+                request_id: self.request_id,
+            };
             runtime.spawn(async move {
                 futures::stream::iter(peers)
                     .for_each_concurrent(8, |peer| {
                         let transport = transport.clone();
                         async move {
-                            let cancel =
-                                crate::distributed::disaggregated::serving_protocol::cancel_request(
-                                    id,
-                                );
+                            let cancel = cancel_request(request);
                             let _ = tokio::time::timeout(
                                 Duration::from_secs(2),
                                 transport.send(&peer, cancel),

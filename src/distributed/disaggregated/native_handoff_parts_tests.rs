@@ -36,6 +36,7 @@ pub(super) fn bytes(bytes: u64) -> Received {
 
 /// The listener of the router. A handoff is refused unless it names an address.
 pub(super) const ROUTER: &str = "127.0.0.1:9870";
+pub(super) const EPOCH: RouterEpoch = RouterEpoch::for_tests(10);
 
 /// What one frame carries in these tests, and the payload that needs three.
 const FRAME: usize = 8;
@@ -48,6 +49,7 @@ const TTL: Duration = Duration::from_secs(30);
 
 fn metadata(request_id: u64) -> DecodeMetaFrame {
     DecodeMetaFrame {
+        router_epoch: EPOCH,
         request_id,
         max_tokens: 4,
         sampling: sampling_to_serializable(&SamplingConfig::greedy()),
@@ -87,7 +89,7 @@ fn grant(leases: &mut Reservations, id: u64, now: Instant) -> anyhow::Result<Gra
     let header = serde_json::to_vec(&metadata(id))?;
     let offer = Offer {
         request: Request {
-            router_epoch: 10,
+            router_epoch: EPOCH,
             id,
             tenant: *blake3::hash(ROUTER.as_bytes()).as_bytes(),
         },
@@ -256,15 +258,10 @@ fn an_interrupted_transfer_frees_its_parts() {
             r.control("p", Control::Cancel(g.ticket)).unwrap();
         }),
         ("router cancel", |r, g, _| {
-            let TransportMessage::Control { payload, .. } = cancel_request(g.ticket.request.id)
-            else {
+            let request = metadata(g.ticket.request.id).key();
+            let TransportMessage::Control { payload, .. } = cancel_request(request) else {
                 panic!()
             };
-            // The cancellation names this process's router epoch.
-            let e = r.entries.remove(&g.ticket.request).unwrap();
-            let mut key = g.ticket.request;
-            key.router_epoch = u64::from_le_bytes(payload[..8].try_into().unwrap()).into();
-            r.entries.insert(key, e);
             assert_eq!(r.cancel_router(ROUTER, &payload).unwrap(), Some(g.ticket));
         }),
         ("drain", |r, _, _| {
@@ -649,7 +646,7 @@ async fn send(
 ) -> anyhow::Result<()> {
     Transfer {
         request: Request {
-            router_epoch: 10,
+            router_epoch: EPOCH,
             id: 1,
             tenant: *blake3::hash(ROUTER.as_bytes()).as_bytes(),
         },

@@ -230,6 +230,7 @@ async fn result_demux_drops_frames_from_unconfigured_senders() {
     spawn_result_demux(Arc::clone(&state));
 
     let frame_from = |tokens: &str| ResultFrame {
+        router_epoch: state.epoch,
         request_id,
         phase: ResultPhase::FirstToken,
         tokens: vec![tokens.to_string()],
@@ -264,6 +265,75 @@ async fn result_demux_drops_frames_from_unconfigured_senders() {
     stranger.shutdown().await.unwrap();
     configured.shutdown().await.unwrap();
     state.transport.shutdown().await.unwrap();
+}
+
+/// A configured peer answers for another router too, so its result reaches a
+/// request only with the epoch of this one (#4428). The warnings about the
+/// others have a budget, and no log line shows an epoch.
+#[tokio::test]
+async fn result_demux_drops_frames_without_the_epoch_of_the_router() {
+    const FLOOD: usize = 20;
+    let (log, _collecting) = crate::distributed::test_log::Log::collect();
+    let auth = test_auth();
+    let peer = bind_authenticated(Arc::clone(&auth)).await;
+    let peer_addr = peer.local_addr().unwrap().parse().unwrap();
+    let transport = bind_authenticated(auth).await;
+    let state = Arc::new(build_router_state(transport, vec![peer_addr]).unwrap());
+    let router_addr = state.transport.local_addr().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    state.pending.lock().unwrap().insert(42, tx);
+    spawn_result_demux(Arc::clone(&state));
+
+    let digits = |epoch: RouterEpoch| serde_json::to_string(&epoch).unwrap();
+    let foreign = ownership_frame(ResultPhase::FirstToken, Some("foreign"));
+    let mut missing = serde_json::to_value(&foreign).unwrap();
+    missing.as_object_mut().unwrap().remove("router_epoch");
+    for _ in 0..FLOOD {
+        let missing = crate::distributed::transport::TransportMessage::Control {
+            operation: ResultFrame::OPERATION.to_owned(),
+            payload: serde_json::to_vec(&missing).unwrap().into(),
+        };
+        for frame in [foreign.encode().unwrap(), missing] {
+            peer.send(&router_addr, frame).await.unwrap();
+        }
+    }
+    let own = ResultFrame {
+        router_epoch: state.epoch,
+        tokens: vec!["own".to_owned()],
+        ..foreign.clone()
+    };
+    peer.send(&router_addr, own.encode().unwrap())
+        .await
+        .unwrap();
+    // One connection keeps the order, so the others were looked at before.
+    let first = tokio::time::timeout(Duration::from_secs(5), rx.recv());
+    assert_eq!(first.await.unwrap().unwrap().tokens, ["own"]);
+    assert!(rx.try_recv().is_err());
+
+    let text = log.text();
+    let dropped = text
+        .lines()
+        .filter(|line| line.contains("another mlxcel version"));
+    assert_eq!(dropped.clone().count(), 2 * FLOOD, "{text}");
+    let warned = dropped.filter(|line| line.contains(" WARN ")).count();
+    let budget = crate::distributed::handshake_warn::HANDSHAKE_WARN_PER_WINDOW as usize;
+    assert!(warned <= budget, "{warned} warnings");
+
+    let stats = create_router_app(Arc::clone(&state))
+        .oneshot(
+            Request::builder()
+                .uri("/router/stats")
+                .body(Body::empty())
+                .expect("stats request"),
+        )
+        .await
+        .expect("router response");
+    assert_eq!(stats.status(), StatusCode::OK);
+    let stats = response_json(stats).await.to_string();
+    for epoch in [digits(state.epoch), digits(foreign.router_epoch)] {
+        assert!(!text.contains(&epoch), "an epoch is in the log");
+        assert!(!stats.contains(&epoch), "an epoch is in the statistics");
+    }
 }
 
 #[tokio::test]
@@ -1548,6 +1618,7 @@ async fn spawn_fake_prefill(
             let request = PrefillRequestFrame::decode(&payload).expect("prefill request");
             let (first, rest) = tokens.split_at(tokens.len().min(1));
             let mut frame = json!({
+                "router_epoch": request.router_epoch,
                 "request_id": request.request_id,
                 "phase": "first_token",
                 "tokens": first,
@@ -1562,6 +1633,7 @@ async fn spawn_fake_prefill(
             let mut frames = vec![frame];
             if !rest.is_empty() {
                 frames.push(json!({
+                    "router_epoch": request.router_epoch,
                     "request_id": request.request_id,
                     "phase": "continuation",
                     "tokens": rest,
@@ -1878,6 +1950,7 @@ async fn router_handoff_preserves_qwen4_literal_marker_prompt_ids() {
                     (ResultPhase::Continuation, 1, reply_ids.len()),
                 ] {
                     let response = ResultFrame {
+                        router_epoch: frame.router_epoch,
                         request_id: frame.request_id,
                         phase,
                         tokens: reply_text[start..end].to_vec(),
@@ -2504,6 +2577,7 @@ async fn probe_decides_transition_from_current_registry_status() {
 fn ownership_frame(phase: ResultPhase, piece: Option<&str>) -> ResultFrame {
     let continuation = phase == ResultPhase::Continuation;
     ResultFrame {
+        router_epoch: RouterEpoch::random(),
         request_id: 42,
         phase,
         tokens: piece.into_iter().map(str::to_owned).collect(),
@@ -2577,8 +2651,6 @@ mod qwen4_tool_call_tests;
 
 #[tokio::test]
 async fn dropped_handoff_notifies_static_decode_peers_but_not_prefill() {
-    use crate::distributed::disaggregated::serving_protocol::cancel_request;
-
     let auth = test_auth();
     let prefill = bind_authenticated(auth.clone()).await;
     let first = bind_authenticated(auth.clone()).await;
@@ -2607,6 +2679,10 @@ async fn dropped_handoff_notifies_static_decode_peers_but_not_prefill() {
     };
     let check = |node: Arc<TcpTransport>, id| {
         let expected_peer = state.reply_to.clone();
+        let request = RequestKey {
+            router_epoch: state.epoch,
+            request_id: id,
+        };
         async move {
             let (peer, frame) = tokio::time::timeout(Duration::from_secs(2), node.recv())
                 .await
@@ -2615,7 +2691,7 @@ async fn dropped_handoff_notifies_static_decode_peers_but_not_prefill() {
             assert_eq!(peer, expected_peer);
             assert_eq!(
                 control_parts(frame).unwrap(),
-                control_parts(cancel_request(id)).unwrap()
+                control_parts(cancel_request(request)).unwrap()
             );
         }
     };

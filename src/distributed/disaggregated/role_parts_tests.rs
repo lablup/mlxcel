@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::role_shutdown::RoleShutdown;
 use super::role_shutdown_tests::{
-    ENDLESS, LONG_DRAIN, ROUTER, endpoint, metadata, next_control, next_result, node,
+    ENDLESS, EPOCH, LONG_DRAIN, ROUTER, endpoint, metadata, next_control, next_result, node,
     prefill_request, prefilled, reserve, run, terminal,
 };
 use super::{Control, Phase, ResultFrame, control_parts, native_handoff};
@@ -54,7 +54,7 @@ pub(super) fn native(max_frame: usize) -> native_handoff::Endpoint {
 
 pub(super) fn request(id: u64) -> native_handoff::Request {
     native_handoff::Request {
-        router_epoch: 9,
+        router_epoch: EPOCH,
         id,
         tenant: *blake3::hash(ROUTER.as_bytes()).as_bytes(),
     }
