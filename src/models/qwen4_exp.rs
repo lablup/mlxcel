@@ -890,9 +890,14 @@ impl Qwen4ExpModel {
             if let Some(taps) = taps.as_deref_mut() {
                 taps.record(self, layer_idx, &hidden);
             }
-            if seq_len == 1 {
+            if seq_len == 1
+                || taps
+                    .as_deref()
+                    .is_some_and(dflash::LayerTaps::submits_each_layer)
+            {
                 // Match mlx-vlm's decode scheduling: submit each layer while
                 // the CPU builds the next one instead of queuing the whole graph.
+                // A DFlash verify block off Metal does the same (issue #4400).
                 mlxcel_core::async_eval(&hidden);
             }
         }

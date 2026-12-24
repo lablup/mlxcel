@@ -861,25 +861,22 @@ fn qwen4_dflash_target_follows_the_mtp_probe_on_every_backend() {
     }
 }
 
-/// Off Metal the Qwen4-Exp DFlash gate probes only the requested width, so
-/// the round loop must not verify a narrower one: the widths it hands the
-/// loop are that width alone, and a last round the token budget narrows
-/// below it runs classic steps (issue #4291, the #4172 contract). Metal
-/// keeps every width the loop picks.
+/// Off Metal the Qwen4-Exp round loop must not verify a width the gate never
+/// measured: the widths the family lists are the requested one and, below
+/// it, width 2 for the width policy to step down to (issue #4400), and a
+/// last round the token budget narrows to an unlisted width runs classic
+/// steps (issue #4291, the #4172 contract). Metal keeps every width the loop
+/// picks.
 #[test]
-fn qwen4_dflash_target_verifies_only_the_probed_width_off_metal() {
+fn qwen4_dflash_target_verifies_only_the_probed_widths_off_metal() {
     use crate::server::batch::dflash_target::DFlashTargetModel;
     type Target = crate::vision::Qwen4ExpVLModel;
-    for block_size in [2, 3, 8] {
+    for (block_size, expected) in [(2, vec![2]), (3, vec![2, 3]), (8, vec![2, 8])] {
         let widths = <Target as DFlashTargetModel>::b1_probed_widths(block_size, true);
         if mlxcel_core::metal_is_available() {
             assert_eq!(widths, None, "block {block_size}: Metal is unchanged");
         } else {
-            assert_eq!(
-                widths,
-                Some(vec![block_size]),
-                "block {block_size}: only the probed width verifies off Metal"
-            );
+            assert_eq!(widths, Some(expected), "block {block_size}");
         }
     }
 }

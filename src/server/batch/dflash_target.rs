@@ -424,6 +424,17 @@ pub(crate) trait DFlashTargetModel:
         let _ = (block_size, dflash2);
         None
     }
+
+    /// [`Self::b1_probed_widths`] for this loaded target: the list the burst
+    /// hands the round loop. A target whose list names a width the burst can
+    /// run without (Qwen4-Exp's narrower width, issue #4400) drops it here
+    /// when its probe did not pass, so no listed width is unmeasured or
+    /// inexact. The default is the family's list.
+    ///
+    /// Used by: [`run_dflash_on_target`].
+    fn b1_exact_widths(&self, block_size: usize, dflash2: bool) -> Option<Vec<usize>> {
+        Self::b1_probed_widths(block_size, dflash2)
+    }
 }
 
 impl DFlashTargetModel for crate::models::Qwen35Model {
@@ -713,6 +724,10 @@ impl DFlashTargetModel for crate::models::Raon1MiniModel {
     }
 }
 
+/// The narrower verify width the Qwen4-Exp width policy may step down to off
+/// Metal (issue #4400).
+const QWEN4_NARROW_VERIFY_WIDTH: usize = 2;
+
 /// Qwen4-35B-A3B (`qwen4_moe` on the `qwen4_exp` path, issue #3771), driven
 /// by a DFlash2 drafter that reads the mixed hidden of its tap layers. Both
 /// checkpoints load as the VLM wrapper, which serves a text-only request
@@ -753,7 +768,14 @@ impl DFlashTargetModel for crate::vision::Qwen4ExpVLModel {
         // per width. The taps are collapsed in the verify block's
         // decode-equivalent form, which `dflash_verify_taps_match_chained_steps`
         // holds to the single-step captures bit for bit (#4291).
-        self.text_model.mtp_exactness_allows(block_size)
+        let exact = self.text_model.mtp_exactness_allows(block_size);
+        if exact {
+            // Probe the narrower width the policy may step down to now, at
+            // startup, so the first request reads a memoized verdict
+            // (issue #4400). Its verdict does not gate the burst.
+            let _ = self.b1_exact_widths(block_size, true);
+        }
+        exact
     }
     fn required_drafter_family() -> Option<DFlashDrafterFamily> {
         Some(DFlashDrafterFamily::MixedHiddenDFlash2)
@@ -761,17 +783,47 @@ impl DFlashTargetModel for crate::vision::Qwen4ExpVLModel {
     fn supports_batched() -> bool {
         false
     }
-    /// Off Metal only the requested width is probed, so a last round the
-    /// token budget narrows below it finishes with classic steps instead of
-    /// verifying a width the gate never measured there (issue #4291). The
-    /// list is also what the acceptance-aware width policy chooses from
-    /// (`SpeculativeTarget::adapts_over_probed_widths`): each round verifies
-    /// that width or takes a one-row classic step, whichever emits more
-    /// tokens per measured millisecond. Metal hands no list, so the policy
-    /// stays off there and every width the loop picks verifies, as it has
-    /// since #3771.
+    /// Off Metal the round loop verifies only probed widths, so a last round
+    /// the token budget narrows below them finishes with classic steps
+    /// instead of verifying a width the gate never measured there (issue
+    /// #4291). The list is also what the acceptance-aware width policy
+    /// chooses from (`SpeculativeTarget::adapts_over_probed_widths`): each
+    /// round verifies one of these widths or takes a one-row classic step,
+    /// whichever emits more tokens per measured millisecond. It holds the
+    /// requested width and, below it, width 2 (issue #4400): on GB10 a
+    /// width-2 round costs about 1.5 classic steps and a width-3 round about
+    /// 1.9, so a round whose first draft lands and whose second does not
+    /// pays at width 2 and not at width 3. Metal hands no list, so the policy stays off there and every
+    /// width the loop picks verifies, as it has since #3771.
     fn b1_probed_widths(block_size: usize, _dflash2: bool) -> Option<Vec<usize>> {
-        (!mlxcel_core::metal_is_available()).then(|| vec![block_size])
+        (!mlxcel_core::metal_is_available()).then(|| {
+            if block_size > QWEN4_NARROW_VERIFY_WIDTH {
+                vec![QWEN4_NARROW_VERIFY_WIDTH, block_size]
+            } else {
+                vec![block_size]
+            }
+        })
+    }
+    /// The narrower width stays only when its own probe passed; the requested
+    /// width is the one `exactness_allows` gates the burst on.
+    fn b1_exact_widths(&self, block_size: usize, dflash2: bool) -> Option<Vec<usize>> {
+        let mut widths = Self::b1_probed_widths(block_size, dflash2)?;
+        widths.retain(|&width| {
+            width == block_size || {
+                let exact = self.text_model.mtp_exactness_allows(width);
+                if !exact {
+                    tracing::debug!(
+                        width,
+                        block_size,
+                        "Qwen4-Exp DFlash: the narrower verify width is not byte-identical to \
+                         the single-token chain on this host; the width policy keeps the \
+                         requested width"
+                    );
+                }
+                exact
+            }
+        });
+        Some(widths)
     }
 }
 
@@ -1407,7 +1459,7 @@ where
     generator.set_prompt_len(prompt_tokens.len());
     generator.set_first_context_start(first_context_start);
     if let Some(widths) =
-        T::b1_probed_widths(block_size as usize, drafter_slot.is_dflash2_drafter())
+        target.b1_exact_widths(block_size as usize, drafter_slot.is_dflash2_drafter())
     {
         generator.set_probed_widths(widths);
     }
