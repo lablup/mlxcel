@@ -333,6 +333,120 @@ class BatchDeltaTest(unittest.TestCase):
         )
 
 
+class ConcurrencyTest(unittest.IsolatedAsyncioTestCase):
+    async def test_level_is_not_capped_by_the_default_executor(self):
+        import asyncio
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+
+        # Make the default pool smaller than the requested level on every host.
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        clients = threading.Barrier(2, timeout=5)
+
+        def request(*_args):
+            clients.wait()
+            return bsc.RequestResult(ok=True)
+
+        with patch.object(bsc, "stream_request", request):
+            summary = await bsc.run_level(2, "localhost", 8080, "model", "hi", 8, 5)
+        self.assertEqual((summary.ok_count, summary.fail_count), (2, 0))
+
+    async def test_cancel_does_not_join_a_worker_on_the_event_loop(self):
+        await self.check_interruption(cancel=True)
+
+    async def test_worker_error_does_not_join_its_peer_on_the_event_loop(self):
+        await self.check_interruption(cancel=False)
+
+    async def check_interruption(self, *, cancel):
+        import asyncio
+        import threading
+        from unittest.mock import patch
+
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
+        ended = threading.Event()
+        first = threading.Lock()
+
+        def request(*_args):
+            if not first.acquire(blocking=False):
+                raise RuntimeError("worker failed")
+            loop.call_soon_threadsafe(started.set)
+            # Only this coroutine releases us. The timeout bounds the test
+            # if synchronous shutdown blocks the loop until the worker exits.
+            release.wait(timeout=2)
+            ended.set()
+            return bsc.RequestResult(ok=True)
+
+        with patch.object(bsc, "stream_request", request):
+            level = asyncio.create_task(
+                bsc.run_level(1 if cancel else 2, "localhost", 8080, "model", "hi", 8, 5)
+            )
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                if cancel:
+                    level.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await level
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "worker failed"):
+                        await level
+                self.assertFalse(ended.is_set(), "the event loop waited for the worker")
+            finally:
+                release.set()
+                self.assertTrue(await asyncio.to_thread(ended.wait, 5))
+
+    async def test_cancel_interrupts_blocked_response(self):
+        import asyncio
+        import socket
+        from unittest.mock import patch
+
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+        client, peer = socket.socketpair()
+        client.settimeout(3)
+
+        def await_response():
+            loop.call_soon_threadsafe(started.set)
+            try:
+                client.recv(1)
+            finally:
+                loop.call_soon_threadsafe(stopped.set)
+            raise ConnectionError("stream closed")
+
+        with client, peer, patch.object(bsc.http.client, "HTTPConnection") as connection:
+            connection.return_value.sock = client
+            connection.return_value.getresponse.side_effect = await_response
+            level = asyncio.create_task(bsc.run_level(1, "localhost", 8080, "model", "hi", 8, 5))
+            await asyncio.wait_for(started.wait(), timeout=5)
+            level.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await level
+            await asyncio.wait_for(stopped.wait(), timeout=5)
+            # The read timeout also unblocks the worker. Only a shutdown
+            # delivers EOF to its peer while both sockets are still open.
+            peer.setblocking(False)
+            self.assertEqual(peer.recv(1), b"")
+
+    def test_interrupted_level_does_not_send_a_late_request(self):
+        import socket
+        from unittest.mock import patch
+
+        sockets = bsc._LevelSockets()
+        with socket.socket() as sock:
+            self.assertTrue(sockets.register(sock))
+        sockets.interrupt()
+        with socket.socket() as late, patch.object(bsc.http.client, "HTTPConnection") as connection:
+            connection.return_value.sock = late
+            result = bsc.stream_request("localhost", 8080, "test", "hi", 8, 5, sockets=sockets)
+            self.assertFalse(result.ok)
+            connection.return_value.request.assert_not_called()
+            connection.return_value.close.assert_called()
+
+
 class HarnessWiringTest(unittest.TestCase):
     def test_scrape_set_carries_path_and_batch_counters(self):
         names = bsc._PATH_METRICS + bsc.BATCH_METRICS
