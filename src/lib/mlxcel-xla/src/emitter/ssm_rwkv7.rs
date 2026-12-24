@@ -148,10 +148,11 @@ fn group_norm(b: &mut Builder, x: &Val, w: &Val, bias: &Val) -> Val {
     b.add(&scaled, &bias)
 }
 
-/// Keep the small time-mix adapters feeding the f32 recurrence in f32.
-/// Rounding both adapter inputs to f16 flips the first RWKV7 0.1B oracle
-/// token on Metal. The resident weights and dense projections stay narrow.
-fn adapter_projection(b: &mut Builder, x: &Val, weight: &Val) -> Val {
+/// Preserve the inputs to the WKV recurrence and the squared-ReLU channel
+/// mix. Rounding them to f16 changed the second greedy token on RWKV7 0.1B
+/// with the checkpoint vocabulary. Keep f16 storage and the ordinary
+/// projection policy for the time-mix output and language model head.
+fn mixer_projection(b: &mut Builder, x: &Val, weight: &Val) -> Val {
     if b.precision() != Precision::F16 {
         return b.linear_seq_proj(x, weight);
     }
@@ -162,18 +163,18 @@ fn adapter_projection(b: &mut Builder, x: &Val, weight: &Val) -> Val {
         ProjectionLayout::OutIn => 1,
     };
     let shape = vec![input.ty.shape[0], weight.ty.shape[1 - axis]];
-    b.dot_general_keep_f32(&input, &weight, &[], &[], &[1], &[axis], shape)
+    b.dot_general_f32(&input, &weight, &[1], &[axis], shape)
 }
 
 /// LoRA-style low-rank adapter with its activation between the two projections.
 fn lora(b: &mut Builder, w: &LoraW, x: &Val, act: LoraAct) -> Val {
-    let hidden = adapter_projection(b, x, &w.lin1);
+    let hidden = mixer_projection(b, x, &w.lin1);
     let hidden = match act {
         LoraAct::None => hidden,
         LoraAct::Tanh => b.tanh(&hidden),
         LoraAct::Sigmoid => sigmoid(b, &hidden),
     };
-    let out = adapter_projection(b, &hidden, &w.lin2);
+    let out = mixer_projection(b, &hidden, &w.lin2);
     match &w.bias {
         Some(bias) => {
             let bias = to_f32(b, bias);
@@ -466,7 +467,7 @@ fn project_time_mix(
         shifted.push(b.add(&x, &mixed));
     }
     let project = |b: &mut Builder, x: &Val, w: &Val| {
-        let out = b.linear_seq_proj(x, w);
+        let out = mixer_projection(b, x, w);
         b.reshape(&out, vec![rows, heads, dim])
     };
     let key = project(b, &shifted[2], &w.k_proj);
@@ -565,10 +566,10 @@ fn channel_mix(b: &mut Builder, w: &Rwkv7MixerW, x: &Val, previous: &Val, sequen
     let diff = b.subtract(&x_prev, &x);
     let mixed = b.multiply(&diff, &scale);
     let xx = b.add(&x, &mixed);
-    let projected = b.linear_seq_proj(&xx, &w.ffn_key);
+    let projected = mixer_projection(b, &xx, &w.ffn_key);
     let key = relu(b, &projected);
     let key = b.multiply(&key, &key);
-    b.linear_seq_proj(&key, &w.ffn_value)
+    mixer_projection(b, &key, &w.ffn_value)
 }
 
 /// One RWKV7 prefill block: `x + time_mix(norm(x))` then the channel mix. The

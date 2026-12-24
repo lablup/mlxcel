@@ -684,9 +684,10 @@ reference, resuming from the reference after any divergence.
 | Qwen3.5 0.8B `2fc06364`, HF | 40/40 | 40/40 | 8/8, 8/8 |
 | Qwen3-Next tiny, HF | 16/16 | 16/16 | 8/8, 8/8 |
 | Kimi-Linear tiny, MLX | 40/40 | 39/40 | 8/8, 8/8 |
-| RWKV7 0.1B `7450ee04`, MLX | 40/40 | 40/40 | 8/8, 8/8 |
+| RWKV7 0.1B `7450ee04`, original MLX IDs | 40/40 | 40/40 | 8/8, 8/8 |
+| RWKV7 0.1B, checkpoint vocabulary, MLX | 40/40 | 40/40 | 8/8, 8/8 |
 
-- The Qwen3.5 and RWKV7 reference continuations repeat, so the checker
+- The original Qwen3.5 and RWKV7 continuations repeat, so the checker
   flags them as weak even on an exact match. For Qwen3.5, a fresh HF fp32
   chat reference also matched 40/40 in both settings. The chat message was
   `Give three tips for growing tomatoes on a sunny balcony. Use one short sentence per tip.`
@@ -699,28 +700,59 @@ reference, resuming from the reference after any divergence.
   top five logits so the checker can judge both margins.
 - RWKV7 encountered the scalar-predicate failure both when padding the
   scan with the identity and when retaining previous token shifts.
-  With those selects fixed, f16 chose 3591 over 3600 on step 0. The
-  Metal gap was 0.0057 but the MLX f32 gap was 0.0233. Keeping the
-  small time-mix adapter contractions in f32 restored all 40 tokens.
-  The large dense projections and resident weights retain their f16
-  policy. The synthetic f32 check against the float64 reference matched
-  tokens and measured a worst ragged logit error of 1.19e-7 on Metal
-  and `local-task`.
-- Run the GPU checks serially. An initial RWKV7 batch stopped early while
-  concurrent MLX tests reported Metal command-buffer hangs. Both isolated
-  runs completed. RWKV7 batch throughput remained low at 2.26 and 5.45
-  tokens/s (f32 and f16) against 31.16 and 31.77 sequentially.
+  With those selects fixed, f16 chose 3591 over 3600 on step 0 of the
+  original reference. The Metal gap was 0.0057 and the MLX f32 gap was
+  0.0233. Keeping the low-rank adapters in f32 restored those 40 tokens.
+  The synthetic f32 check against the float64 reference matched tokens
+  and measured a worst ragged logit error of 1.19e-7 on both Metal and
+  `local-task`.
+- Run GPU checks serially. In an earlier concurrent run an RWKV7 batch
+  stopped early while MLX tests reported Metal command-buffer hangs.
 - No RecurrentGemma run on this host (gated checkpoint, no authenticated
   access). No ROCm or CUDA execution. The Qwen3-Next and Kimi-Linear
   results cover the synthetic fixtures only.
+
+### RWKV7 with the checkpoint vocabulary
+
+The older `rwkv7_reference/mlx-eager-oracle.json` preserves the input IDs
+used for cross-device comparisons. Those IDs, `[510, 5347, 273, 6181, 310]`,
+do not encode the recorded text in this checkpoint's vocabulary.
+For `rwkv7_reference/mlx-world-oracle.json`, encode the UTF-8 bytes of
+`The capital of France is` by longest match in the
+[checkpoint vocabulary](https://huggingface.co/fla-hub/rwkv7-0.1B-g1/blob/7450ee04eb9c66baa7161b7a5c0fe09e5b2817d8/rwkv_vocab_v20230424.txt),
+without adding a BOS token. The resulting IDs are
+`[6699, 51128, 4706, 44312, 4600]`. Load the BF16 checkpoint as f32 with
+the MLX eager `Rwkv7::from_weights` path. Prefill those IDs, then feed back
+each greedy choice, recording the top five scores and IDs for 40 steps.
+This continuation contains 36 distinct IDs, compared with 5 in the older
+one. The same eager path also reproduced the original 40 tokens.
+
+With only the adapter fix, step 1 chose 5187 instead of 26528. The gaps
+were 0.0194 on Metal and 0.0307 on MLX, both above the 0.01 limit.
+The reference-following check matched 39/40, but free generation shared
+only its first token with MLX. Widening only the key projection helped
+this prompt but introduced a difference on a list continuation.
+
+On the f16 path the key, value and receptance projections now feed the
+recurrence in f32. Both projections around the squared ReLU in the channel
+mix also compute in f32. Weight storage, the time-mix output projection and
+the language model head retain their f16 policy. Both 40-token continuations
+now match without forcing tokens. Six 64-token checks (the corrected
+sentence, SQL, science, a list, primes and geography) matched at both
+precisions.
+
+There is a throughput cost. On the original prompt the diagnostic f16
+batch run went from 5.45 to 2.09 tokens/s on this M2 Pro. The corrected
+prompt measured 2.08 tokens/s in f16 and 2.22 in f32, versus 31.81
+and 29.55 sequentially. These individual runs did not control for background load.
 
 ### Reproduction
 
 Set `MLXCEL_ORACLE_PYTHON` to the reference environment's Python. Use
 `qwen3_next_fixture.py` to create the Qwen3-Next model. Pair the models
 with `qwen3_5_0.8b_oracle.json`, `qwen3_next_tiny_synthetic_oracle.json`,
-`kimi_linear_reference/oracle.json` and `rwkv7_reference/mlx-eager-oracle.json`
-under `spike/openxla`. Set `MODEL` and `ORACLE` to one pair per run.
+`kimi_linear_reference/oracle.json` and both `rwkv7_reference/mlx-*-oracle.json`
+files under `spike/openxla`. Set `MODEL` and `ORACLE` to one pair per run.
 
 ```bash
 eval "$(bash scripts/iree/setup-macos.sh --env)"
@@ -744,3 +776,17 @@ For the delta gate, build the same probe with `--release` and run
 `test-fast` probe, change the script's `PROBE` path to
 `target/test-fast/examples/xla_ssm_probe`. The oracle checker returns 3
 for near-ties only and 4 for an exact but repetitive reference.
+
+For both free-running RWKV7 regressions set `MODEL` to the 0.1B directory
+and use the same IREE environment as above.
+
+```bash
+export MLXCEL_RWKV7_MODEL="$MODEL"
+export MLXCEL_RWKV7_ORACLE="$PWD/spike/openxla/rwkv7_reference/mlx-eager-oracle.json"
+for p in f32 f16
+do
+  MLXCEL_XLA_PRECISION="$p" cargo test --locked --profile test-fast \
+    --features metal,accelerate,xla-iree,test-utils --test xla_rwkv7 -- \
+    --ignored --test-threads=1 rwkv7_world_vocabulary_continuation rwkv7_original_checkpoint_oracle_tokens
+done
+```

@@ -8,6 +8,8 @@
 //!   then slot recycling.
 //! - `rwkv7_original_checkpoint_oracle_tokens`: the fla-hub 0.1B checkpoint's
 //!   40-token greedy continuation matches the MLX eager oracle.
+//! - `rwkv7_world_vocabulary_continuation`: the same sentence encoded with
+//!   the checkpoint's own vocabulary, using the actual generated history.
 #![cfg(all(feature = "xla-iree", feature = "test-utils"))]
 
 use std::path::{Path, PathBuf};
@@ -161,14 +163,28 @@ fn rwkv7_synthetic_parity() {
 #[test]
 #[ignore = "requires the fla-hub rwkv7-0.1B-g1 checkpoint and its MLX oracle"]
 fn rwkv7_original_checkpoint_oracle_tokens() {
+    let path = std::env::var("MLXCEL_RWKV7_ORACLE").expect("MLXCEL_RWKV7_ORACLE");
+    check_continuation(&std::fs::read(path).unwrap());
+}
+
+#[test]
+#[ignore = "requires the fla-hub rwkv7-0.1B-g1 checkpoint and IREE"]
+fn rwkv7_world_vocabulary_continuation() {
+    // The older cross-backend fixture uses different IDs and repeats after
+    // ten steps. With the checkpoint vocabulary Metal f16 diverged at step 1.
+    check_continuation(include_bytes!(
+        "../spike/openxla/rwkv7_reference/mlx-world-oracle.json"
+    ));
+}
+
+fn check_continuation(bytes: &[u8]) {
     #[derive(Deserialize)]
     struct Oracle {
         prompt_ids: Vec<i32>,
         ref_token_ids: Vec<i32>,
     }
     let model = std::env::var("MLXCEL_RWKV7_MODEL").expect("MLXCEL_RWKV7_MODEL");
-    let oracle = std::env::var("MLXCEL_RWKV7_ORACLE").expect("MLXCEL_RWKV7_ORACLE");
-    let oracle: Oracle = serde_json::from_slice(&std::fs::read(oracle).unwrap()).unwrap();
+    let oracle: Oracle = serde_json::from_slice(bytes).unwrap();
     assert!(oracle.ref_token_ids.len() >= 40);
     let device = device();
     let mut engine = IreeLlama::load(Path::new(&model), &device, 64).unwrap();
