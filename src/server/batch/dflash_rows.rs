@@ -31,7 +31,7 @@ use mlxcel_core::drafter::dflash::{DFlashRow, DFlashRowsGenerator, RowSpeculativ
 use mlxcel_core::drafter::{Drafter, DrafterKind};
 use mlxcel_core::generate::{LanguageModel, SamplingConfig};
 use mlxcel_core::generation_policy::{
-    initial_token_history, merged_eos_token_ids, seed_rng_if_needed,
+    initial_token_history, merged_eos_token_ids, seed_key_sequence_if_read,
 };
 use mlxcel_core::prefill_plan::{PrefillChunk, PrefillSplits};
 
@@ -147,8 +147,8 @@ where
             let last = mlxcel_core::utils::slice_axis(out.logits(), 1, rows - 1, rows);
             mlxcel_core::eval(&hidden);
             // The global key sequence starts from the row's seed at its first
-            // draw, as in `finish_prefill` (#347).
-            seed_rng_if_needed(sampling);
+            // draw, as in `finish_prefill` (#347), when the row reads it at all.
+            seed_key_sequence_if_read(sampling);
             let first = mlxcel_core::sampling::sample_seed_rows_keyed(
                 &last,
                 sampling,

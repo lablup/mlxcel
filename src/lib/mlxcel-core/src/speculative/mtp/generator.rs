@@ -41,9 +41,8 @@
 
 use crate::drafter::{Drafter, SharedKv};
 use crate::generate::{GenerationStats, SamplingConfig};
-use crate::generation_policy::{merged_eos_token_ids, seed_rng_if_needed};
+use crate::generation_policy::{merged_eos_token_ids, seed_key_sequence_if_read};
 use crate::sampling::{LogprobsConfig, TokenLogprobData};
-use crate::sampling_keyed::draws_from_key_sequence;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -857,9 +856,7 @@ impl<T: MtpTarget> MtpGenerator<T> {
         // numbers, so seeding before it is seeding right before that draw, for
         // every target. A greedy or keyed request leaves the sequence alone:
         // the classic rows decoding beside it share it.
-        if draws_from_key_sequence(sampling) {
-            seed_rng_if_needed(sampling);
-        }
+        seed_key_sequence_if_read(sampling);
         let prefill_start = Instant::now();
         let (first_bonus, verify_out, first_bonus_lp) = self.target.prefill_and_seed(
             prompt_tokens,
