@@ -940,6 +940,9 @@ impl BatchScheduler {
         } else {
             false
         };
+        // Whether the exactness gates leave this DFlash dispatch no burst it
+        // could ever run (issue #4400).
+        let mut dflash_never_bursts = false;
         // A DFlash dispatch (issue #3374) has no adaptive policy, but the
         // endpoint still names the pairing, and its exactness verdict, so a
         // consumer can tell a served DFlash pairing from "no drafter". The
@@ -963,6 +966,14 @@ impl BatchScheduler {
                 *block_size as usize,
                 self.speculative_drafter_slot.is_dflash2_drafter(),
             );
+            dflash_never_bursts = exact == Some(false)
+                && !(2..=self.active_batch.max_size()).any(|rows| {
+                    crate::server::batch::dflash_batched_width::batched_window_is_exact(
+                        self.engine.model(),
+                        rows,
+                        *block_size,
+                    )
+                });
             exactness_veto = Some(if exact == Some(false) {
                 MtpPolicySnapshot::exactness_declined(
                     target_id,
@@ -1009,6 +1020,26 @@ impl BatchScheduler {
             }
         };
         self.batch_observability.set_mtp_policy(published);
+        if dflash_never_bursts {
+            // The verdicts are memoized for the process, so every request
+            // would decline to classic decode anyway. Dropping the dispatch
+            // makes that decode the one a server without a drafter runs: a
+            // tick a speculative dispatch drives takes another route (it is
+            // not a decode-graph step, `decode_graph_tick`). On GB10 a Muse
+            // Glimmer server with a declined drafter returned temperature-0
+            // text that changed from one run to the next until its ticks
+            // were the plain ones (issue #4420 tracks what still differs
+            // from a server without a drafter). The policy endpoint keeps
+            // the decline published above.
+            tracing::warn!(
+                "DFlash speculative dispatch disabled for this worker: the block-versus-chain \
+                 exactness probe declined the B = 1 burst and every window size on this host, \
+                 so no request could draft; serving classic decode (see the probe verdict \
+                 logged above; MLXCEL_MTP_ALLOW_INEXACT=1 engages anyway and forfeits the \
+                 temperature-0 contract)"
+            );
+            self.speculative_dispatch = crate::server::SpeculativeDispatch::Disabled;
+        }
         self
     }
 
