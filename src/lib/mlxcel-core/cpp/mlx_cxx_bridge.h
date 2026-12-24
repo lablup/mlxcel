@@ -1638,6 +1638,9 @@ void detach_all(rust::Slice<const MlxArray* const> arrays);
 
 // Synchronize stream
 void synchronize_default();
+// Same body, declared `-> Result<()>` in the bridge so cxx converts a thrown MLX
+// exception (an earlier command buffer failed) into a Rust `Err`.
+void try_synchronize_default();
 
 // Set the calling thread's default device for subsequent operations
 void set_default_device(bool gpu);

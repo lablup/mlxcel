@@ -22,6 +22,7 @@ use crate::distributed::transport::Transport;
 use mlxcel_core::generate::SamplingConfig;
 use std::sync::Arc;
 
+use super::parts_tests::bytes;
 use super::*;
 
 #[test]
@@ -989,11 +990,16 @@ fn waiting_reservations_are_granted_in_order_and_hold_no_budget() {
         ask(&mut leases, 1, "p"),
         Some(Control::Status(_, Phase::Reserved))
     ));
+    // A repeat has the same expiry, whatever the clock says by then.
+    let expires = wall().unwrap() + 30_000;
+    let wait = |leases: &mut Reservations, id: u64| {
+        ask_with(leases, id, &format!("p{id}"), |o| o.expires_ms = expires)
+    };
     for id in 2..=5 {
-        assert!(ask(&mut leases, id, &format!("p{id}")).is_none());
+        assert!(wait(&mut leases, id).is_none());
     }
     // A repeat keeps its place, and another peer cannot take the request over.
-    assert!(ask(&mut leases, 3, "p3").is_none());
+    assert!(wait(&mut leases, 3).is_none());
     assert!(matches!(ask(&mut leases, 3, "q"), Some(Control::Reject(3))));
     let now = Instant::now();
     assert!(leases.serve_waiting(wall(), now).is_empty());
@@ -1034,10 +1040,10 @@ fn waiting_for_a_row_is_bounded() {
     assert_eq!(leases.take_refused(), [("p1".to_owned(), 1)]);
     assert_eq!(leases.waiting.len(), MAX_WAITING - 1);
     for _ in 0..MAX_ROW_WAIT_SWEEPS {
-        leases.sweep(now);
+        leases.sweep(now, |_| bytes(0));
     }
     assert!(leases.serve_waiting(wall(), now).is_empty());
-    leases.sweep(now);
+    leases.sweep(now, |_| bytes(0));
     let answers = leases.serve_waiting(wall(), now);
     assert_eq!(answers.len(), MAX_WAITING - 1);
     assert!(
@@ -1110,8 +1116,9 @@ fn a_waiting_payload_that_does_not_fit_blocks_nobody() {
     assert_eq!(grants(leases.serve_waiting(wall(), now)), [3]);
     let order: Vec<_> = leases.waiting.iter().map(|w| w.offer.attempt).collect();
     assert_eq!(order, [2, 4]);
-    for _ in 0..=MAX_ROW_WAIT_SWEEPS {
-        leases.sweep(now);
+    // The two with a grant are still sending.
+    for second in 1..=MAX_ROW_WAIT_SWEEPS + 1 {
+        leases.sweep(now, |_| bytes(second.into()));
     }
     let ended = leases.serve_waiting(wall(), now);
     assert!(matches!(
@@ -1132,7 +1139,7 @@ fn an_unreadable_clock_only_delays_waiting_reservations() {
     assert!(leases.serve_waiting(None, now).is_empty());
     assert_eq!(leases.waiting.len(), 1);
     for _ in 0..=MAX_ROW_WAIT_SWEEPS {
-        leases.sweep(now);
+        leases.sweep(now, |_| bytes(0));
     }
     let ended = leases.serve_waiting(None, now);
     assert!(matches!(ended.as_slice(), [(_, Control::Reject(1))]));
