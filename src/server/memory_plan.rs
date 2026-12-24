@@ -29,7 +29,9 @@
 //!    device such as the GB10),
 //! 4. computes `kv_budget = utilization * total - (weights + max(activation
 //!    peak, cache limit) + v2 workspace)`, further bounded by what is actually
-//!    free,
+//!    free less a `(1 - utilization)` margin (of the total on a discrete
+//!    device, of free plus the weights on a unified-memory device, whose free
+//!    figure already excludes other processes),
 //! 5. refuses to start when the per-layer slabs for `--parallel` sequences at
 //!    the per-slot context do not fit, and
 //! 6. bounds MLX's buffer cache (`1.25 * activation peak` within 2 to 8 GiB unless
@@ -155,6 +157,9 @@ pub struct MemoryPlanInputs {
     /// Bytes the per-layer slabs need for `--parallel` sequences at the
     /// per-slot context.
     pub kv_need_bytes: u64,
+    /// The device shares memory with the host ([`is_unified_memory_cuda_device`]),
+    /// so `free_bytes` already excludes what the OS and other processes hold.
+    pub unified_memory: bool,
 }
 
 impl MemoryPlanInputs {
@@ -178,8 +183,10 @@ pub struct MemoryPlan {
     pub utilization_cap_bytes: u64,
     /// KV bytes left under the utilization cap.
     pub kv_from_utilization_bytes: u64,
-    /// KV bytes left in what is actually free, keeping the same
-    /// `(1 - utilization) * total` margin; `None` when free memory is unknown.
+    /// KV bytes left in what is actually free, keeping a `(1 - utilization)`
+    /// margin: of the device total on a discrete device, of the memory this
+    /// server can reach on a unified-memory device; `None` when free memory
+    /// is unknown.
     pub kv_from_free_bytes: Option<u64>,
     /// The KV byte budget: the smaller of the two.
     pub kv_budget_bytes: u64,
@@ -203,6 +210,31 @@ fn gib(bytes: u64) -> f64 {
     bytes as f64 / GIB as f64
 }
 
+/// Headroom the free-memory bound keeps beyond the plan.
+///
+/// On a discrete device this is `(1 - utilization) * total`. On a unified-memory
+/// device `free_bytes` already leaves out what the OS and other processes
+/// hold, so taking `(1 - utilization) * total` out of it again charged their
+/// share twice: lowering `--gpu-memory-utilization` shrank the KV budget
+/// until the server refused to start. There the margin is `(1 - utilization)`
+/// of the memory this server can reach, `free_bytes + active_after_load_bytes`
+/// (capped at the total), which equals the discrete margin when nothing else
+/// holds memory.
+fn free_memory_margin_bytes(
+    inputs: &MemoryPlanInputs,
+    utilization: f64,
+    utilization_cap_bytes: u64,
+) -> u64 {
+    if !inputs.unified_memory {
+        return inputs.total_bytes.saturating_sub(utilization_cap_bytes);
+    }
+    let reachable = inputs
+        .free_bytes
+        .saturating_add(inputs.active_after_load_bytes)
+        .min(inputs.total_bytes);
+    reachable.saturating_sub((reachable as f64 * utilization).floor() as u64)
+}
+
 /// Compute the plan, or the startup error when the KV slabs do not fit.
 pub fn compute_memory_plan(inputs: MemoryPlanInputs) -> Result<MemoryPlan, String> {
     let utilization = inputs.utilization.clamp(f64::MIN_POSITIVE, 1.0);
@@ -214,7 +246,7 @@ pub fn compute_memory_plan(inputs: MemoryPlanInputs) -> Result<MemoryPlan, Strin
         .saturating_add(inputs.workspace_bytes);
     let kv_from_utilization_bytes = utilization_cap_bytes.saturating_sub(committed);
     let kv_from_free_bytes = (inputs.free_bytes > 0).then(|| {
-        let margin = inputs.total_bytes.saturating_sub(utilization_cap_bytes);
+        let margin = free_memory_margin_bytes(&inputs, utilization, utilization_cap_bytes);
         inputs
             .free_bytes
             .saturating_sub(transient)
@@ -400,6 +432,7 @@ pub(crate) fn plan_worker_memory<M: LanguageModel + ?Sized>(
         workspace_bytes,
         cache_limit_bytes,
         kv_need_bytes,
+        unified_memory: unified,
     })?;
     plan.dense_kv_bytes = dense_bytes;
     if cache_override.is_none() {

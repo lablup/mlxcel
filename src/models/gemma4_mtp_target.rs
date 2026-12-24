@@ -44,6 +44,8 @@
 //! B > 1 batched surface for continuous batching.
 
 use std::cell::RefCell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mlxcel_core::cache::{LayerState, SequenceId};
 use mlxcel_core::drafter::DrafterError;
@@ -51,7 +53,7 @@ use mlxcel_core::generate::SamplingConfig;
 use mlxcel_core::sampling::sample_token_optimized_at;
 use mlxcel_core::speculative::mtp::target::{
     MtpBatchedVerifyForwardOutput, MtpBatchedVerifyOutput, MtpTarget, MtpVerifyOutput,
-    VerifyCaptured, VerifyForwardOutput,
+    VerifyCaptured, VerifyForwardOutput, every_row_cancelled,
 };
 use mlxcel_core::{MlxArray, UniquePtr};
 
@@ -762,11 +764,12 @@ impl<'a> MtpTarget for Gemma4MtpTargetAdapter<'a> {
         sampler: &SamplingConfig,
         token_history: &[i32],
         logprobs_config: &mlxcel_core::sampling::LogprobsConfig,
-    ) -> (
+        cancel: &AtomicBool,
+    ) -> Option<(
         i32,
         MtpVerifyOutput,
         Option<mlxcel_core::sampling::TokenLogprobData>,
-    ) {
+    )> {
         // Suffix-only prefill for an adopted prompt-cache prefix (issue #518).
         // When `prefill_start_offset > 0` the sequence's layer state already
         // holds the KV for `prompt_tokens[..offset]` (the scheduler's APC
@@ -799,6 +802,12 @@ impl<'a> MtpTarget for Gemma4MtpTargetAdapter<'a> {
                 .peekable();
             let mut last = None;
             while let Some(chunk) = chunks.next() {
+                // The client can leave while a piece runs (issue #4377).
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                #[cfg(test)]
+                crate::models::prefill_test_support::record_prefill_forward(chunk.len());
                 let input = mlxcel_core::from_slice_i32(chunk, &[1, chunk.len() as i32]);
                 let capture = chunks.peek().is_none().then_some(&mut sinks);
                 let logits =
@@ -808,6 +817,12 @@ impl<'a> MtpTarget for Gemma4MtpTargetAdapter<'a> {
             }
             last.expect("MTP prefill requires an uncached suffix")
         } else {
+            // One forward, which a client that leaves cannot stop.
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            #[cfg(test)]
+            crate::models::prefill_test_support::record_prefill_forward(forward_tokens.len());
             let prompt_arr =
                 mlxcel_core::from_slice_i32(forward_tokens, &[1, forward_tokens.len() as i32]);
             self.with_state(|state| {
@@ -896,7 +911,7 @@ impl<'a> MtpTarget for Gemma4MtpTargetAdapter<'a> {
             // stateful-drafter history hooks.
             verify_hidden_full: None,
         };
-        (first_bonus, seed, first_bonus_lp)
+        Some((first_bonus, seed, first_bonus_lp))
     }
 
     fn embed_token(&self, token_id: i32) -> UniquePtr<MlxArray> {
@@ -1269,13 +1284,19 @@ impl<'a> MtpTarget for Gemma4VLMtpTargetAdapter<'a> {
         sampler: &SamplingConfig,
         token_history: &[i32],
         logprobs_config: &mlxcel_core::sampling::LogprobsConfig,
-    ) -> (
+        cancel: &AtomicBool,
+    ) -> Option<(
         i32,
         MtpVerifyOutput,
         Option<mlxcel_core::sampling::TokenLogprobData>,
-    ) {
-        self.inner
-            .prefill_and_seed(prompt_tokens, sampler, token_history, logprobs_config)
+    )> {
+        self.inner.prefill_and_seed(
+            prompt_tokens,
+            sampler,
+            token_history,
+            logprobs_config,
+            cancel,
+        )
     }
 
     fn embed_token(&self, token_id: i32) -> UniquePtr<MlxArray> {
@@ -1428,13 +1449,19 @@ impl<'a> MtpTarget for Gemma4UnifiedMtpTargetAdapter<'a> {
         sampler: &SamplingConfig,
         token_history: &[i32],
         logprobs_config: &mlxcel_core::sampling::LogprobsConfig,
-    ) -> (
+        cancel: &AtomicBool,
+    ) -> Option<(
         i32,
         MtpVerifyOutput,
         Option<mlxcel_core::sampling::TokenLogprobData>,
-    ) {
-        self.inner
-            .prefill_and_seed(prompt_tokens, sampler, token_history, logprobs_config)
+    )> {
+        self.inner.prefill_and_seed(
+            prompt_tokens,
+            sampler,
+            token_history,
+            logprobs_config,
+            cancel,
+        )
     }
 
     fn embed_token(&self, token_id: i32) -> UniquePtr<MlxArray> {
@@ -2143,11 +2170,15 @@ impl<'a> Gemma4MtpBatchedTargetAdapter<'a> {
     /// layers. Outside it, the function returns `Err(DrafterError::DraftFailed)`
     /// so the burst driver declines the window and the scheduler re-enqueues the
     /// rows for per-row B = 1 service.
+    ///
+    /// The window is one forward, so it is skipped only when every row is
+    /// cancelled (`Ok(None)`, issue #4377).
     fn prefill_and_seed_batched_ragged(
         &self,
         prompt_tokens_per_row: &[Vec<i32>],
         sampler: &SamplingConfig,
-    ) -> Result<(Vec<i32>, MtpBatchedVerifyOutput), DrafterError> {
+        row_cancel: &[Arc<AtomicBool>],
+    ) -> Result<Option<(Vec<i32>, MtpBatchedVerifyOutput)>, DrafterError> {
         let LeftPaddedPrefill {
             arr: prompt_arr,
             max_len,
@@ -2167,6 +2198,12 @@ impl<'a> Gemma4MtpBatchedTargetAdapter<'a> {
                 ),
             });
         }
+
+        if every_row_cancelled(row_cancel) {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        crate::models::prefill_test_support::record_prefill_forward(max_len);
 
         // Build the per-row left-padding causal mask `[B, 1, max_len, max_len]`.
         // In the eligible non-capped regime this is correct for both the
@@ -2197,7 +2234,7 @@ impl<'a> Gemma4MtpBatchedTargetAdapter<'a> {
         // sequence as the equal-length path. At temperature 0 each row's bonus
         // is byte-identical to that row's standalone B = 1 seed.
         let first_bonus_per_row =
-            mlxcel_core::sampling::sample_seed_rows_keyed(&logits, sampler, prompt_tokens_per_row);
+            mlxcel_core::sampling::sample_seed_rows_alone(&logits, sampler, prompt_tokens_per_row);
 
         let next_hidden = self.last_position_draft_hidden(&hidden_full);
 
@@ -2214,7 +2251,7 @@ impl<'a> Gemma4MtpBatchedTargetAdapter<'a> {
             *lp = left_padding.clone();
         }
         let seed = self.build_seed_metadata(next_hidden, shared_kv, &valid_len, &left_padding);
-        Ok((first_bonus_per_row, seed))
+        Ok(Some((first_bonus_per_row, seed)))
     }
 
     /// Assemble the per-row seed/finalize metadata from each row's logical
@@ -2262,11 +2299,12 @@ impl<'a> MtpTarget for Gemma4MtpBatchedTargetAdapter<'a> {
         _sampler: &SamplingConfig,
         _token_history: &[i32],
         _logprobs_config: &mlxcel_core::sampling::LogprobsConfig,
-    ) -> (
+        _cancel: &AtomicBool,
+    ) -> Option<(
         i32,
         MtpVerifyOutput,
         Option<mlxcel_core::sampling::TokenLogprobData>,
-    ) {
+    )> {
         panic!(
             "Gemma4MtpBatchedTargetAdapter must be driven through the B > 1 \
              (`*_batched`) MtpTarget methods, not the B = 1 surface"
@@ -2324,12 +2362,13 @@ impl<'a> MtpTarget for Gemma4MtpBatchedTargetAdapter<'a> {
         &self,
         prompt_tokens_per_row: &[Vec<i32>],
         sampler: &SamplingConfig,
-    ) -> Result<(Vec<i32>, MtpBatchedVerifyOutput), DrafterError> {
+        row_cancel: &[Arc<AtomicBool>],
+    ) -> Result<Option<(Vec<i32>, MtpBatchedVerifyOutput)>, DrafterError> {
         // The row-wise geometries (31B and 12B) verify each
         // row exactly as the B = 1 linear adapter does, which needs each row's
         // prompt KV built the way classic serving builds it (issue #2190).
         if self.wrapper.mtp_row_verify_enabled() {
-            return self.prefill_and_seed_rows(prompt_tokens_per_row, sampler);
+            return self.prefill_and_seed_rows(prompt_tokens_per_row, sampler, row_cancel);
         }
 
         // Route by prompt-length uniformity. Equal-length rows take the
@@ -2340,12 +2379,24 @@ impl<'a> MtpTarget for Gemma4MtpBatchedTargetAdapter<'a> {
             .iter()
             .any(|row| row.len() != first_len);
         if is_ragged {
-            return self.prefill_and_seed_batched_ragged(prompt_tokens_per_row, sampler);
+            return self.prefill_and_seed_batched_ragged(
+                prompt_tokens_per_row,
+                sampler,
+                row_cancel,
+            );
         }
 
         // Build the rectangular [B, L] prompt batch.
         let (prompt_arr, prompt_len) =
             Self::rectangular_input(prompt_tokens_per_row, self.batch_size)?;
+
+        // One forward for the whole window: skipped only when no row is left
+        // to serve (issue #4377).
+        if every_row_cancelled(row_cancel) {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        crate::models::prefill_test_support::record_prefill_forward(prompt_len as usize);
 
         // Sink-aware prefill. The adapter's [B, ...] cache now holds
         // `prompt_len` entries per row.
@@ -2353,7 +2404,7 @@ impl<'a> MtpTarget for Gemma4MtpBatchedTargetAdapter<'a> {
         self.enable_rotating_cache_buffer();
 
         let first_bonus_per_row =
-            mlxcel_core::sampling::sample_seed_rows_keyed(&logits, sampler, prompt_tokens_per_row);
+            mlxcel_core::sampling::sample_seed_rows_alone(&logits, sampler, prompt_tokens_per_row);
 
         // Build the seed MtpBatchedVerifyOutput. After prefill every row
         // has `prompt_len` cache entries; the bonus token is NOT yet in
@@ -2373,7 +2424,7 @@ impl<'a> MtpTarget for Gemma4MtpBatchedTargetAdapter<'a> {
         let valid_len = self.positions.borrow().clone();
         let left_padding = self.left_padding.borrow().clone();
         let seed = self.build_seed_metadata(next_hidden, shared_kv, &valid_len, &left_padding);
-        Ok((first_bonus_per_row, seed))
+        Ok(Some((first_bonus_per_row, seed)))
     }
 
     fn verify_forward_batched(
@@ -2678,13 +2729,19 @@ impl<'a> MtpTarget for Gemma4VLMtpBatchedTargetAdapter<'a> {
         sampler: &SamplingConfig,
         token_history: &[i32],
         logprobs_config: &mlxcel_core::sampling::LogprobsConfig,
-    ) -> (
+        cancel: &AtomicBool,
+    ) -> Option<(
         i32,
         MtpVerifyOutput,
         Option<mlxcel_core::sampling::TokenLogprobData>,
-    ) {
-        self.inner
-            .prefill_and_seed(prompt_tokens, sampler, token_history, logprobs_config)
+    )> {
+        self.inner.prefill_and_seed(
+            prompt_tokens,
+            sampler,
+            token_history,
+            logprobs_config,
+            cancel,
+        )
     }
 
     fn embed_token(&self, token_id: i32) -> UniquePtr<MlxArray> {
@@ -2723,9 +2780,10 @@ impl<'a> MtpTarget for Gemma4VLMtpBatchedTargetAdapter<'a> {
         &self,
         prompt_tokens_per_row: &[Vec<i32>],
         sampler: &SamplingConfig,
-    ) -> Result<(Vec<i32>, MtpBatchedVerifyOutput), DrafterError> {
+        row_cancel: &[Arc<AtomicBool>],
+    ) -> Result<Option<(Vec<i32>, MtpBatchedVerifyOutput)>, DrafterError> {
         self.inner
-            .prefill_and_seed_batched(prompt_tokens_per_row, sampler)
+            .prefill_and_seed_batched(prompt_tokens_per_row, sampler, row_cancel)
     }
 
     fn verify_forward_batched(
@@ -2819,13 +2877,19 @@ impl<'a> MtpTarget for Gemma4UnifiedMtpBatchedTargetAdapter<'a> {
         sampler: &SamplingConfig,
         token_history: &[i32],
         logprobs_config: &mlxcel_core::sampling::LogprobsConfig,
-    ) -> (
+        cancel: &AtomicBool,
+    ) -> Option<(
         i32,
         MtpVerifyOutput,
         Option<mlxcel_core::sampling::TokenLogprobData>,
-    ) {
-        self.inner
-            .prefill_and_seed(prompt_tokens, sampler, token_history, logprobs_config)
+    )> {
+        self.inner.prefill_and_seed(
+            prompt_tokens,
+            sampler,
+            token_history,
+            logprobs_config,
+            cancel,
+        )
     }
 
     fn embed_token(&self, token_id: i32) -> UniquePtr<MlxArray> {
@@ -2864,9 +2928,10 @@ impl<'a> MtpTarget for Gemma4UnifiedMtpBatchedTargetAdapter<'a> {
         &self,
         prompt_tokens_per_row: &[Vec<i32>],
         sampler: &SamplingConfig,
-    ) -> Result<(Vec<i32>, MtpBatchedVerifyOutput), DrafterError> {
+        row_cancel: &[Arc<AtomicBool>],
+    ) -> Result<Option<(Vec<i32>, MtpBatchedVerifyOutput)>, DrafterError> {
         self.inner
-            .prefill_and_seed_batched(prompt_tokens_per_row, sampler)
+            .prefill_and_seed_batched(prompt_tokens_per_row, sampler, row_cancel)
     }
 
     fn verify_forward_batched(
@@ -2893,3 +2958,7 @@ impl<'a> MtpTarget for Gemma4UnifiedMtpBatchedTargetAdapter<'a> {
 #[cfg(test)]
 #[path = "gemma4_mtp_target_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "gemma4_mtp_target_cancel_tests.rs"]
+mod cancel_tests;

@@ -26,7 +26,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::generator::MtpGenerator;
 use super::target::{MtpTarget, MtpVerifyOutput, VerifyCaptured, VerifyForwardOutput};
@@ -133,18 +133,22 @@ impl MtpTarget for ToyTarget {
         sampler: &SamplingConfig,
         token_history: &[i32],
         _logprobs_config: &LogprobsConfig,
-    ) -> (i32, MtpVerifyOutput, Option<TokenLogprobData>) {
+        cancel: &AtomicBool,
+    ) -> Option<(i32, MtpVerifyOutput, Option<TokenLogprobData>)> {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         *self.cache.borrow_mut() = prompt_tokens.to_vec();
         let last = *prompt_tokens.last().expect("a non-empty prompt");
         let logits = toy_logits(&[&[last]]);
         let (token, _) =
             sample_token_optimized_at(&logits, sampler, token_history, prompt_tokens.len());
         ffi::eval(&token);
-        (
+        Some((
             ffi::item_i32(&token),
             verify_output(prompt_tokens.len()),
             None,
-        )
+        ))
     }
 
     fn embed_token(&self, _token_id: i32) -> UniquePtr<MlxArray> {
@@ -305,14 +309,16 @@ fn run_b1_counted(
     };
     let mut generator =
         MtpGenerator::new(target, Box::new(drafter), block).with_profile_probe_rounds(probes);
-    let (tokens, _, _) = generator.generate(
-        &PROMPT,
-        TOKENS,
-        sampler,
-        &[],
-        &AtomicBool::new(false),
-        &LogprobsConfig::default(),
-    );
+    let (tokens, _, _) = generator
+        .generate(
+            &PROMPT,
+            TOKENS,
+            sampler,
+            &[],
+            &AtomicBool::new(false),
+            &LogprobsConfig::default(),
+        )
+        .expect("the run is not cancelled");
     let accepted = generator
         .last_acceptance()
         .map_or(0, |summary| summary.accepted_draft_tokens);
@@ -388,5 +394,71 @@ fn an_unkeyed_mtp_request_keeps_the_argmax_verify() {
             assert_eq!(tokens.len(), TOKENS);
             assert_eq!(tokens[1..], argmax_chain(tokens[0], TOKENS - 1)[..]);
         }
+    }
+}
+
+/// A seeded sampler with a truncation filter: outside the keyed scope.
+pub(super) fn filtered_sampler(seed: Option<u64>) -> SamplingConfig {
+    SamplingConfig {
+        top_p: 0.95,
+        seed,
+        ..keyed_sampler()
+    }
+}
+
+/// The first token plain decode draws after `prompt` under an unkeyed `sampler`:
+/// the sequence restarts from the seed, then gives one draw.
+pub(super) fn classic_first_token(prompt: &[i32], sampler: &SamplingConfig) -> i32 {
+    crate::generation_policy::seed_rng_if_needed(sampler);
+    classic_keyed(prompt, sampler, 1)[0]
+}
+
+/// Issue #4377: the first token of a seeded filtered request is plain decode's,
+/// wherever earlier draws left the global key sequence.
+#[test]
+fn a_seeded_filtered_request_draws_its_first_token_from_the_seed() {
+    let mut firsts = std::collections::BTreeSet::new();
+    for seed in 0..8 {
+        let sampler = filtered_sampler(Some(seed));
+        let expected = classic_first_token(&PROMPT, &sampler);
+        firsts.insert(expected);
+        for skipped in 0..3 {
+            ffi::random_seed(1000 + skipped);
+            let tokens = run_b1(&sampler, 3, Proposals::Greedy, 0);
+            assert_eq!(tokens[0], expected, "seed {seed} after {skipped}");
+        }
+    }
+    assert!(firsts.len() > 1, "the seeds do not tell the draws apart");
+}
+
+/// Restarting the sequence is for the requests that draw from it. A greedy,
+/// a keyed and an unseeded request leave it to the rows that share it.
+#[test]
+fn a_request_that_does_not_read_the_seeded_sequence_leaves_it_alone() {
+    let next_draws = || {
+        (0..4)
+            .map(|_| classic_keyed(&PROMPT, &filtered_sampler(None), 1)[0])
+            .collect::<Vec<i32>>()
+    };
+    for start in 0..4 {
+        ffi::random_seed(start);
+        let expected = next_draws();
+        for sampler in [
+            keyed_sampler(),
+            SamplingConfig {
+                seed: Some(7),
+                ..SamplingConfig::greedy()
+            },
+        ] {
+            ffi::random_seed(start);
+            run_b1(&sampler, 3, Proposals::Greedy, 0);
+            assert_eq!(next_draws(), expected, "sequence {start}");
+        }
+        ffi::random_seed(start);
+        let first = run_b1(&filtered_sampler(None), 3, Proposals::Greedy, 0)[0];
+        assert_eq!(
+            first, expected[0],
+            "an unseeded request takes the next draw"
+        );
     }
 }

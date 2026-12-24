@@ -243,7 +243,7 @@ fn a_dense_burst_cancelled_during_its_prefill_stops_at_the_next_piece() {
             (PrefillChunk::fixed(5), PrefillSplits::NONE),
             None,
         );
-        assert!(matches!(run, Err(BurstOutcome::Error(reason)) if reason.contains("cancelled")));
+        assert!(matches!(run, Err(BurstOutcome::Cancelled)));
         assert_eq!(take_prefill_forwards(), [5, 5]);
         assert!(slot.take().is_some(), "the drafter is back in its slot");
     }
