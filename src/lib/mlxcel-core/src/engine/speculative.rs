@@ -38,6 +38,7 @@ use crate::drafter::{Drafter, DrafterError};
 use crate::ffi;
 use crate::generate::{GenerationStats, LanguageModel, SamplingConfig};
 use crate::generation_policy::{merged_eos_token_ids, seed_rng_if_needed};
+use crate::row_invariant::DecodeRowsScope;
 use crate::streams::install_thread_local_default_stream;
 use crate::{MlxArray, UniquePtr};
 
@@ -45,10 +46,13 @@ impl<M: LanguageModel> Engine<M> {
     /// A verify forward for `id`: `input` is `[1, n]`, the current token
     /// followed by a proposed block, appended to the sequence's state as
     /// speculative positions (inside a [`DecodeLookaheadAppendScope`], so a
-    /// model-owned family logs what the appends overwrote). Returns the
-    /// `[1, n, vocab]` logits; the caller samples every position, keeps the
-    /// accepted prefix with [`Engine::commit_appends`] and drops the rest
-    /// with [`Engine::unwind_appends`].
+    /// model-owned family logs what the appends overwrote). On CUDA with
+    /// `MLXCEL_SDPA_DETERMINISTIC=1` the forward also runs in a
+    /// [`DecodeRowsScope`], so its rows take the decode step's kernels
+    /// (issue #4324). Returns the `[1, n, vocab]` logits; the caller samples
+    /// every position, keeps the accepted prefix with
+    /// [`Engine::commit_appends`] and drops the rest with
+    /// [`Engine::unwind_appends`].
     pub fn verify(
         &mut self,
         id: SequenceId,
@@ -56,6 +60,7 @@ impl<M: LanguageModel> Engine<M> {
     ) -> Result<UniquePtr<MlxArray>, EngineError> {
         let logits = {
             let _speculative = DecodeLookaheadAppendScope::enter();
+            let _decode_rows = DecodeRowsScope::enter(input);
             match self.forward_layer_state_row(id, LayerStateForward::tokens(input)) {
                 Some(logits) => logits?,
                 None => {

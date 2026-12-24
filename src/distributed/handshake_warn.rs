@@ -51,6 +51,9 @@
 //!   teardown wait (#2782). A stage still finishing a long forward misses
 //!   that wait while healthy and applies the frame anyway, so one line per
 //!   command and stage unthrottled was noise.
+//! - [`HandshakeWarnClass::HandoffPart`]: a part of a KV handoff a decode node
+//!   refused (#4304). Only an authenticated peer with a grant can cause one,
+//!   but it can ask for grants in a loop.
 //!
 //! Each class has its own window of [`HANDSHAKE_WARN_PER_WINDOW`] warnings
 //! per [`HANDSHAKE_WARN_WINDOW`]. When a window rolls over and the previous
@@ -75,8 +78,9 @@
 //! Used by: `tcp_transport::accept_loop` and `handle_connection`,
 //! `stage_assignment` (its listener and rejected-frame paths), the
 //! disaggregated router's result demux (`server::router_front`), the
-//! pipeline stage service (`pipeline::remote_service`) and the pipeline
-//! coordinator's teardown broadcast (`pipeline::runtime`).
+//! pipeline stage service (`pipeline::remote_service`), the pipeline
+//! coordinator's teardown broadcast (`pipeline::runtime`), and the
+//! disaggregated decode role (`disaggregated::coordinator`).
 
 use std::fmt;
 use std::sync::Mutex;
@@ -110,10 +114,12 @@ pub(crate) enum HandshakeWarnClass {
     /// A teardown command a stage did not acknowledge within the short
     /// teardown wait (#2782).
     TeardownAck,
+    /// A refused part of a disaggregated KV handoff (#4304).
+    HandoffPart,
 }
 
 /// Number of classes, one window slot each.
-const CLASS_COUNT: usize = 6;
+const CLASS_COUNT: usize = 7;
 
 impl HandshakeWarnClass {
     fn index(self) -> usize {
@@ -124,6 +130,7 @@ impl HandshakeWarnClass {
             Self::AtCapacity => 3,
             Self::StageDrop => 4,
             Self::TeardownAck => 5,
+            Self::HandoffPart => 6,
         }
     }
 }
@@ -137,6 +144,7 @@ impl fmt::Display for HandshakeWarnClass {
             Self::AtCapacity => "at-capacity",
             Self::StageDrop => "stage-drop",
             Self::TeardownAck => "teardown-ack",
+            Self::HandoffPart => "handoff-part",
         })
     }
 }

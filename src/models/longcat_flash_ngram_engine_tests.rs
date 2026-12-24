@@ -263,6 +263,35 @@ fn tiny_weights(args: &LongcatFlashNgramConfig, kv_lora: i32, dtype: i32) -> Wei
     weights
 }
 
+/// The latent norms take a fixed 1e-6 whatever `rms_norm_eps` says (issue
+/// #4302): the `modeling_longcat_flash.py` LongCat-Flash-Chat ships builds
+/// `LongcatFlashRMSNorm(config.q_lora_rank)` and
+/// `LongcatFlashRMSNorm(self.kv_lora_rank)` with the class default, and only
+/// the block and final norms get the config eps, which is 1e-5 on the
+/// published checkpoints. Flash-Lite's `modeling_longcat_ngram.py` imports
+/// the same decoder layer from transformers. mlx-lm uses MLX's default, 1e-5.
+#[test]
+fn latent_norms_keep_their_own_eps() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    for model_type in ["longcat_flash", "longcat_flash_ngram"] {
+        let mut args = tiny_config(model_type);
+        args.rms_norm_eps = 1e-5;
+        let weights = tiny_weights(&args, KV_LORA, mlxcel_core::dtype::FLOAT32);
+        let weights = sanitize_weights(weights, &args).expect("sanitize");
+        let model = LongcatFlashNgramModel::from_weights(&weights, &args).expect("loads");
+        assert_eq!(model.norm.eps, 1e-5);
+        for layer in &model.layers {
+            for i in 0..2 {
+                let attn = &layer.self_attn[i];
+                assert_eq!(attn.q_a_layernorm.as_ref().expect("q_a norm").eps, 1e-6);
+                assert_eq!(attn.kv_a_layernorm.eps, 1e-6);
+                assert_eq!(layer.input_layernorm[i].eps, 1e-5);
+                assert_eq!(layer.post_attention_layernorm[i].eps, 1e-5);
+            }
+        }
+    }
+}
+
 pub(super) fn ids(tokens: &[i32]) -> UniquePtr<MlxArray> {
     mlxcel_core::from_slice_i32(tokens, &[1, tokens.len() as i32])
 }

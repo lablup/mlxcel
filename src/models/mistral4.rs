@@ -29,6 +29,7 @@ use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::utils::{PrefillAttention, prefill_causal_mask, slice_axis};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
+use mlxcel_model_spec::mla::LATENT_NORM_EPS;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
@@ -179,6 +180,19 @@ impl Mistral4Config {
     pub fn num_kv_heads(&self) -> usize {
         self.num_key_value_heads.unwrap_or(self.num_attention_heads)
     }
+}
+
+/// The `text_config` of a Mistral 3 wrapper around a Mistral 4 decoder, with the
+/// root's `quantization` where it has none of its own (#4358).
+///
+/// Used by: both text-only `mistral3` + `mistral4` load routes
+pub(crate) fn wrapper_text_config(config: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let mut text_config = config
+        .get("text_config")
+        .cloned()
+        .ok_or("Missing text_config in VLM wrapper config")?;
+    crate::models::inherit_config_keys_if_missing(&mut text_config, config, &["quantization"])?;
+    Ok(text_config)
 }
 
 // Llama 4 Attention Scaling.
@@ -449,7 +463,7 @@ impl Mistral4Attention {
                 bits,
             )?;
             let q_a_norm_w = get_weight_copy(weights, &format!("{prefix}.q_a_layernorm.weight"))?;
-            let q_a_norm = RMSNorm::new(q_a_norm_w, 1e-6);
+            let q_a_norm = RMSNorm::new(q_a_norm_w, LATENT_NORM_EPS);
             let q_b = UnifiedLinear::from_weights(
                 weights,
                 &format!("{prefix}.q_b_proj"),
@@ -466,7 +480,7 @@ impl Mistral4Attention {
             bits,
         )?;
         let kv_a_norm_w = get_weight_copy(weights, &format!("{prefix}.kv_a_layernorm.weight"))?;
-        let kv_a_layernorm = RMSNorm::new(kv_a_norm_w, args.rms_norm_eps);
+        let kv_a_layernorm = RMSNorm::new(kv_a_norm_w, LATENT_NORM_EPS);
 
         let kv_b_proj =
             UnifiedLinear::from_weights(weights, &format!("{prefix}.kv_b_proj"), group_size, bits)?;
@@ -936,10 +950,7 @@ impl Mistral4Model {
         let config: serde_json::Value = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {e}"))?;
 
-        let text_config = config
-            .get("text_config")
-            .ok_or("Missing text_config in VLM wrapper config")?;
-        let args: Mistral4Config = serde_json::from_value(text_config.clone())
+        let args: Mistral4Config = serde_json::from_value(wrapper_text_config(&config)?)
             .map_err(|e| format!("Failed to parse text_config: {e}"))?;
 
         let mut weights = crate::models::load_text_weights(model_dir, None)?;
@@ -1436,6 +1447,11 @@ mod batched_decode_tests {
     }
 
     fn tiny_model() -> Mistral4Model {
+        let (config, weights) = tiny_parts();
+        Mistral4Model::from_weights(&weights, &config).expect("tiny Mistral4 loads")
+    }
+
+    fn tiny_parts() -> (Mistral4Config, WeightMap) {
         let config = Mistral4Config {
             model_type: "mistral4".to_string(),
             vocab_size: 16,
@@ -1488,7 +1504,33 @@ mod batched_decode_tests {
         for proj in ["gate_proj", "up_proj", "down_proj"] {
             put(&mut weights, &format!("{p}.mlp.{proj}.weight"), &[8, 8]);
         }
-        Mistral4Model::from_weights(&weights, &config).expect("tiny Mistral4 loads")
+        (config, weights)
+    }
+
+    /// The latent norms take a fixed 1e-6 whatever `rms_norm_eps` says (issue
+    /// #4302): transformers' `Mistral4Attention` builds
+    /// `Mistral4RMSNorm(config.q_lora_rank)` and
+    /// `Mistral4RMSNorm(self.kv_lora_rank)` with the class default, and only
+    /// the block and final norms get the config eps. The checkpoint ships no
+    /// modeling code; its own `rms_norm_eps` is 1e-6 too.
+    #[test]
+    fn latent_norms_keep_their_own_eps() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+        let (mut config, mut weights) = tiny_parts();
+        config.rms_norm_eps = 1e-5;
+        config.q_lora_rank = Some(4);
+        let attn = "model.layers.0.self_attn";
+        put(&mut weights, &format!("{attn}.q_a_proj.weight"), &[4, 8]);
+        put(&mut weights, &format!("{attn}.q_a_layernorm.weight"), &[4]);
+        put(&mut weights, &format!("{attn}.q_b_proj.weight"), &[8, 4]);
+        let model = Mistral4Model::from_weights(&weights, &config).expect("tiny Mistral4 loads");
+        let layer = &model.layers[0];
+        let q_a = layer.self_attn.q_a_layernorm.as_ref().expect("q_a norm");
+        assert_eq!(q_a.eps, 1e-6);
+        assert_eq!(layer.self_attn.kv_a_layernorm.eps, 1e-6);
+        assert_eq!(layer.input_layernorm.eps, 1e-5);
+        assert_eq!(layer.post_attention_layernorm.eps, 1e-5);
+        assert_eq!(model.norm.eps, 1e-5);
     }
 
     #[test]

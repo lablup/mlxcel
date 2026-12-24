@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use super::ImageWorkerProvider;
+use super::{ImageWorkerProvider, run_guarded};
 use crate::imagegen::testing::{STUB_FAMILIES, StubModel, write_model_index};
 use crate::imagegen::{
     GeneratedImage, ImageGenerationModel, ImageRequest, ImageSamplingDefaults, ImageTask,
@@ -172,7 +172,7 @@ fn a_panic_is_an_error_and_the_worker_survives() {
     let err = p.generate(request(1, 1)).expect_err("first request panics");
     match err {
         ImageError::Internal(message) => {
-            assert!(message.contains("synthetic kernel failure"), "{message}")
+            assert_eq!(message, "the image request failed")
         }
         other => panic!("expected Internal, got {other:?}"),
     }
@@ -427,4 +427,15 @@ fn a_family_check_failure_is_invalid_input_and_never_runs_the_model() {
     ok.width = 16;
     assert_eq!(p.generate(ok).unwrap()[0].seed, 2);
     assert!(ran.load(Ordering::SeqCst));
+}
+
+#[test]
+fn an_ordinary_error_keeps_its_message() {
+    let result = run_guarded(None, || {
+        Err(ImageError::Internal("bad shape [3]".to_string()))
+    });
+    match result {
+        Err(ImageError::Internal(message)) => assert_eq!(message, "bad shape [3]"),
+        other => panic!("expected Internal, got {:?}", other.err()),
+    }
 }

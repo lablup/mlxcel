@@ -71,8 +71,9 @@ pub struct ShortConvInProjRows {
 /// The `[B, C, x]` split of an LFM2 short conv's `in_proj` for `channels`
 /// conv channels (`hidden_size`).
 ///
-/// Used by: the `mlxcel-xla` short-conv mixer (`src/models/lfm2.rs`
-/// `ShortConv` splits `in_proj` the same way).
+/// Used by: the `mlxcel-xla` short-conv mixer
+/// (`src/lib/mlxcel-xla/src/emitter/ssm_short_conv.rs`). The MLX model does not
+/// call it.
 #[must_use]
 pub fn short_conv_in_proj_rows(channels: usize) -> ShortConvInProjRows {
     ShortConvInProjRows {
@@ -87,8 +88,9 @@ pub fn short_conv_in_proj_rows(channels: usize) -> ShortConvInProjRows {
 /// Neither key means no attention layer. Mirrors `ModelArgs.__post_init__` of
 /// the mlx-lm reference.
 ///
-/// Used by: the `mlxcel-xla` LFM2 reader (`src/models/lfm2.rs`
-/// `ModelArgs::full_attn_idxs` applies the same rule).
+/// Used by: `lfm2_config` in `mlxcel-xla`
+/// (`src/lib/mlxcel-xla/src/emitter/lfm2_config.rs`), the OpenXLA LFM2 and
+/// LFM2-MoE config reader. The MLX model does not call it.
 pub fn lfm2_attention_layers(config: &Value, n_layers: usize) -> Result<Vec<bool>, String> {
     let mut attention = vec![false; n_layers];
     if let Some(idxs) = config.get("full_attn_idxs").filter(|v| !v.is_null()) {

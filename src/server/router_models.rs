@@ -56,6 +56,7 @@ use super::router_lifecycle::{
 };
 use super::router_presets::{PresetCliOverrides, PresetSection, RouterPresets};
 use super::{AppState, ChatTemplateProcessor, ModelProvider, ServerStartupConfig};
+use crate::server::panic_report::report_join_error;
 
 const ROUTER_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const ROUTER_WORKER_EXIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
@@ -1566,7 +1567,9 @@ impl RouterPool {
             build_model_app(&path, config, responses_store)
         })
         .await
-        .unwrap_or_else(|join_err| Err(anyhow::anyhow!(join_err.to_string())));
+        .unwrap_or_else(|join_err| {
+            Err(anyhow::anyhow!(report_join_error("model load", &join_err)))
+        });
         match built {
             Ok((state, router)) => {
                 if let Ok(mut guard) = entry.state.lock() {

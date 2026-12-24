@@ -1957,6 +1957,21 @@ impl PagedBlockPool {
         }
     }
 
+    /// Evaluate the slabs of `layers` and wait for them, reporting a failure
+    /// instead of aborting.
+    ///
+    /// Used by: the decode role's handoff import
+    /// (`BatchScheduler::step_handoff_import`)
+    pub fn try_eval_layers(&self, layers: std::ops::RangeInclusive<usize>) -> Result<(), String> {
+        let slabs: Vec<&MlxArray> = [&self.pool_k, &self.pool_v]
+            .into_iter()
+            .flat_map(|side| side.get(layers.clone()).unwrap_or_default())
+            .flatten()
+            .filter_map(|slab| slab.as_ref())
+            .collect();
+        crate::try_eval_all(&slabs).map_err(|e| e.what().to_string())
+    }
+
     /// [`Self::write_prefill`]'s multi-block span written as runs: blocks
     /// whose rows follow each other in one slab form one contiguous range of
     /// the slab's token-row view (`[slab_blocks * block_size, Hkv, D]`), and
@@ -2174,7 +2189,7 @@ impl PagedBlockPool {
     /// `[block_size, n_kv_heads, head_dim]` slab that [`Self::write_block`]
     /// accepts. The WHOLE block (including any trailing padding slots) is
     /// returned, so a decode node can reconstruct a byte-identical block via
-    /// [`Self::acquire_and_write_block`].
+    /// [`Self::write_block`].
     pub fn read_block_contents(
         &self,
         block_id: PagedBlockId,
@@ -2195,7 +2210,7 @@ impl PagedBlockPool {
         let block_size = self.layout.block_size as i32;
 
         // Slice the source row's [block_size, H, D] slab out of K and V (the bare
-        // layout-A slab convention `write_block`/`acquire_and_write_block` accept).
+        // layout-A slab convention `write_block` accepts).
         let slab = |pool: &MlxArray| -> UniquePtr<MlxArray> {
             let window = ffi::slice(
                 pool,
@@ -2212,8 +2227,9 @@ impl PagedBlockPool {
     /// Acquire a fresh block on `layer_idx` and write `k_block`/`v_block` (bare
     /// layout-A `[block_size, n_kv_heads, head_dim]` slabs, as produced by
     /// [`Self::read_block_contents`]) into it at slot 0. The returned block
-    /// starts at refcount 1. Used by the decode node to materialize a
-    /// transferred block on a fresh physical row (#125).
+    /// starts at refcount 1. Only for tests: a decode node takes all blocks of a
+    /// transfer first (`CachePool::begin_paged_restore`).
+    #[cfg(test)]
     pub fn acquire_and_write_block(
         &mut self,
         layer_idx: usize,
@@ -3068,7 +3084,10 @@ impl PagedBlockPool {
         Ok(())
     }
 
-    fn acquire_block(&mut self, layer_idx: usize) -> Result<PagedBlockId, String> {
+    /// Take a free block of `layer_idx`, or mint one within the budget.
+    ///
+    /// Used by: this pool's writes, `CachePool::begin_paged_restore`
+    pub(super) fn acquire_block(&mut self, layer_idx: usize) -> Result<PagedBlockId, String> {
         self.validate_layer(layer_idx)?;
         if let Some(block_id) = self.free_lists[layer_idx].pop() {
             let record = self

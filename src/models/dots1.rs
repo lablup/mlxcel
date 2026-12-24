@@ -39,6 +39,7 @@ use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::utils::{slice_axis, stack_arrays};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
+use mlxcel_model_spec::expert_layout::stacked_bank_stem;
 use serde::Deserialize;
 use std::path::Path;
 
@@ -448,8 +449,9 @@ impl Dots1MoE {
         let e_score_correction_bias =
             get_weight_copy(weights, &format!("{}.gate.e_score_correction_bias", prefix))?;
 
+        let bank = stacked_bank_stem("dots1");
         let experts =
-            SwitchGLU::from_weights(weights, &format!("{}.experts", prefix), group_size, bits)?;
+            SwitchGLU::from_weights(weights, &format!("{prefix}.{bank}"), group_size, bits)?;
 
         let shared_experts =
             MLP::from_weights(weights, args, &format!("{}.shared_experts", prefix))?;
@@ -697,7 +699,8 @@ impl Dots1Model {
 
                     if !expert_arrays.is_empty() {
                         let stacked = stack_arrays(&expert_arrays, 0);
-                        weights.insert(format!("{}.experts.{}.{}", prefix, m, k), stacked);
+                        let bank = stacked_bank_stem("dots1");
+                        weights.insert(format!("{prefix}.{bank}.{m}.{k}"), stacked);
 
                         for e in 0..args.n_routed_experts {
                             weights.remove(&format!("{}.experts.{}.{}.{}", prefix, e, m, k));

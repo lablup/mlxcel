@@ -2956,3 +2956,137 @@ async fn disaggregated_prefill_node_ends_a_long_prompt_on_sigterm() {
         "{status} {reply}"
     );
 }
+
+/// A prompt whose KV needs several transport frames (#4304) produces the
+/// single-node completion, as does a short one before and after it. An active
+/// stream keeps going during the KV imports (#4353), and its output is the
+/// single-node one as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "spawns real mlxcel-server processes loading qwen3-0.6b-4bit; run with --ignored"]
+async fn disaggregated_router_completes_a_prompt_above_the_frame_limit() {
+    /// `TcpTransportConfig::default().max_frame_size`.
+    const FRAME_LIMIT: u64 = 256 << 20;
+    /// Fp16 K and V of 28 layers with 8 heads of 128 values.
+    const KV_BYTES_PER_TOKEN: u64 = 28 * 2 * 8 * 128 * 2;
+
+    let model_dir = repo_model_dir(QWEN3_DIR);
+    if !model_dir.exists() {
+        eprintln!("Skipping {QWEN3_DIR}: model directory not found");
+        return;
+    }
+    let model_arg = model_dir.to_string_lossy().to_string();
+    // The second is above one frame, the third above two.
+    let counting = |lines: usize| {
+        (0..lines)
+            .map(|i| format!("Item {i} costs {} dollars.\n", i * 7 % 100))
+            .collect::<String>()
+    };
+    let prompts = [
+        "The capital of France is".to_owned(),
+        counting(260),
+        counting(700),
+        "The largest ocean on Earth is".to_owned(),
+    ];
+    let client = mlxcel::http_tls::client();
+    let complete = async |url: &str, prompt: &str| {
+        let started = Instant::now();
+        let response = client
+            .post(url)
+            .json(&serde_json::json!({
+                "model": "qwen3", "prompt": prompt, "max_tokens": 32, "temperature": 0.0
+            }))
+            .send()
+            .await
+            .expect("POST /v1/completions");
+        let status = response.status();
+        let body = response.text().await.expect("read the reply");
+        assert!(status.is_success(), "{status} {body}");
+        let body: serde_json::Value = serde_json::from_str(&body).expect("a JSON completion");
+        eprintln!("{:?}: {body}", started.elapsed());
+        let usage = |field: &str| body["usage"][field].as_u64().expect("usage");
+        (
+            body["choices"][0]["text"].as_str().unwrap().to_owned(),
+            body["choices"][0]["finish_reason"].clone(),
+            usage("prompt_tokens"),
+            usage("completion_tokens"),
+        )
+    };
+
+    // A stream that outlives the long prompts, and the gap between its chunks.
+    const STREAM_TOKENS: u32 = 3000;
+    let stream = |url: String| {
+        let request = client.post(url).json(&serde_json::json!({
+            "model": "qwen3", "prompt": "1, 2, 3,", "max_tokens": STREAM_TOKENS,
+            "temperature": 0.0, "stream": true
+        }));
+        async move {
+            let mut response = request.send().await.expect("POST the stream");
+            assert!(response.status().is_success());
+            let (mut body, mut arrivals) = (Vec::new(), Vec::new());
+            while let Some(chunk) = response.chunk().await.expect("read the stream") {
+                body.extend_from_slice(&chunk);
+                arrivals.push(Instant::now());
+            }
+            let text: String = parse_completion_chunks(&String::from_utf8(body).unwrap())
+                .iter()
+                .filter_map(|chunk| chunk["choices"][0]["text"].as_str())
+                .collect();
+            (text, arrivals)
+        }
+    };
+
+    let mut expected = Vec::new();
+    let expected_stream;
+    {
+        let http = reserve_ports(1)[0].to_string();
+        let _single = spawn_role_server(&[
+            "-m",
+            &model_arg,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &http,
+            "--no-warmup",
+        ]);
+        let deadline = Instant::now() + Duration::from_secs(240);
+        let health = format!("http://127.0.0.1:{http}/health");
+        assert!(
+            wait_for_http_health(&health, deadline).await,
+            "the single node never came up"
+        );
+        let url = format!("http://127.0.0.1:{http}/v1/completions");
+        for prompt in &prompts {
+            expected.push(complete(&url, prompt).await);
+        }
+        expected_stream = stream(url).await.0;
+        assert!(expected_stream.len() > 1000, "{expected_stream}");
+    }
+    let kv: Vec<u64> = expected.iter().map(|e| e.2 * KV_BYTES_PER_TOKEN).collect();
+    assert!(
+        kv[0] < FRAME_LIMIT && kv[1] > FRAME_LIMIT && kv[2] > 2 * FRAME_LIMIT,
+        "the prompts must straddle the frame limit: {kv:?}"
+    );
+    assert!(expected.iter().all(|e| !e.0.is_empty()), "{expected:?}");
+
+    let roles = ClusterRoles::new();
+    let (_nodes, url, _) = completion_cluster(&roles, &model_arg, &model_arg).await;
+    for (prompt, expected) in prompts.iter().zip(&expected) {
+        assert_eq!(&complete(&url, prompt).await, expected);
+    }
+
+    let active = tokio::spawn(stream(url.clone()));
+    let mut requests = Vec::new();
+    for (prompt, expected) in prompts.iter().zip(&expected).skip(1).take(2) {
+        let start = Instant::now();
+        assert_eq!(&complete(&url, prompt).await, expected);
+        requests.push((start, Instant::now()));
+    }
+    assert!(!active.is_finished(), "the stream ended before the imports");
+    let (text, arrivals) = active.await.expect("the stream task");
+    assert_eq!(text, expected_stream);
+    for (start, end) in requests {
+        let gaps = arrivals.windows(2).filter(|w| w[0] < end && w[1] > start);
+        let longest = gaps.map(|w| w[1] - w[0]).max();
+        eprintln!("longest gap of the active stream: {longest:?}");
+    }
+}

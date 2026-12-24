@@ -24,6 +24,7 @@
 //! Used by: model loading pipeline (weight sharding), server startup
 
 use anyhow::Result;
+use mlxcel_model_spec::llama4::FEED_FORWARD;
 
 use super::config::{EmbeddingMode, MoeShardMode, ShardConfig};
 use super::shard_strategy::{CommPattern, LayerShardPlan, ModelShardPlan, ShardStrategy};
@@ -228,24 +229,31 @@ fn attention_plans(prefix: &str) -> Vec<LayerShardPlan> {
 ///
 /// Used by: Llama, Qwen, Gemma, Phi, OLMo, InternLM, ExaOne, Baichuan, etc.
 fn ffn_plans(prefix: &str) -> Vec<LayerShardPlan> {
+    ffn_plans_under(prefix, "mlp")
+}
+
+/// [`ffn_plans`] for a model that keeps its FFN under `submodule`.
+///
+/// Used by: [`ffn_plans`] (`mlp`), Llama 4 (`feed_forward`).
+fn ffn_plans_under(prefix: &str, submodule: &str) -> Vec<LayerShardPlan> {
     vec![
         // Gate projection: column-parallel
         LayerShardPlan {
-            weight_pattern: format!("{prefix}.mlp.gate_proj.weight"),
+            weight_pattern: format!("{prefix}.{submodule}.gate_proj.weight"),
             strategy: ShardStrategy::ColumnParallel,
             shard_axis: 0,
             comm_pattern: CommPattern::None,
         },
         // Up projection: column-parallel
         LayerShardPlan {
-            weight_pattern: format!("{prefix}.mlp.up_proj.weight"),
+            weight_pattern: format!("{prefix}.{submodule}.up_proj.weight"),
             strategy: ShardStrategy::ColumnParallel,
             shard_axis: 0,
             comm_pattern: CommPattern::None,
         },
         // Down projection: row-parallel
         LayerShardPlan {
-            weight_pattern: format!("{prefix}.mlp.down_proj.weight"),
+            weight_pattern: format!("{prefix}.{submodule}.down_proj.weight"),
             strategy: ShardStrategy::RowParallel,
             shard_axis: 1,
             comm_pattern: CommPattern::AllReduce,
@@ -333,10 +341,9 @@ fn build_llama4_plan(num_layers: usize, config: &ShardConfig) -> Result<ModelSha
     let prefix = "model.layers.{}";
     let mut plans = attention_plans(prefix);
     // Llama 4 has both dense FFN layers and MoE layers (interleaved).
-    // Dense FFN
-    plans.extend(ffn_plans(prefix));
-    // MoE layers use `feed_forward` submodule
-    plans.extend(moe_expert_plans(prefix, "feed_forward", config));
+    // Both sit under `feed_forward`.
+    plans.extend(ffn_plans_under(prefix, FEED_FORWARD));
+    plans.extend(moe_expert_plans(prefix, FEED_FORWARD, config));
     Ok(ModelShardPlan {
         tp_size: config.tp_size,
         num_layers,

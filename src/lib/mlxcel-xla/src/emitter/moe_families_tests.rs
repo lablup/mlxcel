@@ -197,6 +197,30 @@ fn granitemoe_splits_the_fused_gate_up_bank_through_the_spec_rule() {
     assert!(error.contains("input_linear"), "{error}");
 }
 
+/// GraniteMoE and GraniteMoeHybrid read one router from the same fields, and
+/// refuse the same bad counts.
+#[test]
+fn both_granite_readers_return_the_same_router() {
+    use super::moe_families::granitemoe;
+    use super::moe_families_hybrid::granite_hybrid_moe;
+    let mut v: serde_json::Value = serde_json::from_str(GRANITE).unwrap();
+    let plain = granitemoe(&v).unwrap();
+    let hybrid = granite_hybrid_moe(&v).unwrap().expect("declares experts");
+    let router = |m: &super::config::MoeConfig| {
+        (
+            (m.n_experts, m.top_k, m.intermediate),
+            (m.norm_topk_prob, m.routed_scaling_factor, m.scoring),
+            (m.weight_prefix, m.names.router),
+        )
+    };
+    assert_eq!(router(&plain), router(&hybrid));
+
+    v["num_experts_per_tok"] = serde_json::json!(plain.n_experts + 1);
+    let plain = granitemoe(&v).unwrap_err();
+    let hybrid = granite_hybrid_moe(&v).unwrap_err();
+    assert_eq!(plain.replace("granitemoe ", "granitemoehybrid "), hybrid);
+}
+
 /// Widths whose products overflow a `usize` are refused by name while the
 /// config is read, not wrapped into a wrong shape.
 #[test]

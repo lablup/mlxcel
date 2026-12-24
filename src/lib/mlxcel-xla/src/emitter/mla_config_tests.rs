@@ -254,7 +254,7 @@ fn deepseek_v2_routing_variants() {
         ("topk_group", json!(8)),
     ]);
     assert!(keeps_all.is_ok(), "an all-groups limit is greedy");
-    let refused: [(Vec<(&str, Value)>, &str); 4] = [
+    let refused: [(Vec<(&str, Value)>, &str); 5] = [
         (
             vec![
                 ("topk_method", json!("group_limited_greedy")),
@@ -266,6 +266,14 @@ fn deepseek_v2_routing_variants() {
         (vec![("moe_layer_freq", json!(2))], "moe_layer_freq"),
         (vec![("scoring_func", json!("sigmoid"))], "scoring_func"),
         (vec![("topk_method", json!("noaux_tc"))], "noaux_tc"),
+        // DeepSeek-VL2 27B's router, which only MLX runs.
+        (
+            vec![
+                ("scoring_func", json!("sigmoid")),
+                ("topk_method", json!("noaux_tc")),
+            ],
+            "on OpenXLA",
+        ),
     ];
     for (pairs, needle) in refused {
         let started = std::time::Instant::now();

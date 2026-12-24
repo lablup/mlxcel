@@ -20,7 +20,7 @@
 //! vector per logical layer.  Keep that contract explicit so an unsupported or
 //! malformed checkpoint fails before graph compilation or buffer upload.
 
-use mlxcel_model_spec::kv_sharing::{first_kv_shared_layer, kv_donor};
+use mlxcel_model_spec::kv_sharing::{check_layer_types_len, first_kv_shared_layer, kv_donor};
 
 use super::config::{QuantConfig, check_layer_count};
 use super::config_bounds::check_attention_dims;
@@ -272,16 +272,15 @@ impl Gemma3nConfig {
                     .into(),
             );
         }
+        check_layer_types_len("Gemma3n", self.layer_types.len(), self.n_layers)?;
         if self.intermediate.len() != self.n_layers
-            || self.layer_types.len() != self.n_layers
             || self.activation_sparsity.len() != self.n_layers
         {
             return Err(format!(
                 "Gemma3n per-layer arrays must all have num_hidden_layers={} entries \
-                 (intermediate={}, layer_types={}, activation_sparsity={})",
+                 (intermediate={}, activation_sparsity={})",
                 self.n_layers,
                 self.intermediate.len(),
-                self.layer_types.len(),
                 self.activation_sparsity.len()
             ));
         }
@@ -853,6 +852,12 @@ mod tests {
             Gemma3nConfig::from_json_str(&bad)
                 .unwrap_err()
                 .contains("per-layer arrays")
+        );
+        let short = tiny_config().replacen("\"num_hidden_layers\":4", "\"num_hidden_layers\":3", 1);
+        let err = Gemma3nConfig::from_json_str(&short).unwrap_err();
+        assert!(
+            err.contains("`layer_types` has 4 entries for `num_hidden_layers = 3`"),
+            "{err}"
         );
     }
 

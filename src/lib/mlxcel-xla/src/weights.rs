@@ -191,16 +191,6 @@ fn raw_parts(name: &str, biases: bool) -> impl Iterator<Item = (QuantPart, Strin
     .flatten()
 }
 
-/// The tensor prefix of the MoE block of the layer under `p`. Gemma 4's MoE
-/// tensors sit directly under the layer (an empty prefix, #4233).
-fn moe_tensor_prefix(m: &MoeConfig, p: &str) -> String {
-    if m.weight_prefix.is_empty() {
-        p.to_string()
-    } else {
-        format!("{p}{}.", m.weight_prefix)
-    }
-}
-
 /// The checkpoint weight of each expert projection of `layer`, routed then
 /// shared, in the emitter's arg order; empty for a layer without a MoE block. A
 /// fused gate/up projection is listed for both of its slots. The one list
@@ -212,7 +202,7 @@ pub(crate) fn moe_projection_names(cfg: &Config, layer: usize) -> Vec<(ExpertSlo
     };
     let stem = crate::weight_names::scheme_names(cfg.weight_scheme).layer_stem;
     let p = format!("{stem}{layer}.");
-    let mp = moe_tensor_prefix(m, &p);
+    let mp = crate::weight_names::moe_tensor_prefix(&p, m.weight_prefix);
     let gated = m.expert_act.has_gate();
     let mut out = Vec::new();
     let mut push = |slot, name: String| out.push((slot, format!("{name}.weight")));
@@ -1056,7 +1046,7 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
         // the emitted args, so the loaded buffers line up with the graph.
         if moe_layer {
             let m = cfg.moe.as_ref().expect("a MoE layer has a MoeConfig");
-            let mp = moe_tensor_prefix(m, &p);
+            let mp = crate::weight_names::moe_tensor_prefix(&p, m.weight_prefix);
             let names = m.names;
             let router = names
                 .router

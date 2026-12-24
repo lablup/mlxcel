@@ -82,8 +82,11 @@ pub struct Inkling2Model {
     norm: RMSNorm,
     head: Head,
     /// Build dense products with the row-invariant kernel (issue #3280), so
-    /// a verify block reproduces decode steps; [`kernels::KERNELS_ENV`] at
-    /// build time.
+    /// a verify block reproduces decode steps. Fixed at build time by
+    /// [`kernels::KERNELS_ENV`], and off where the kernel is unavailable:
+    /// without it a block is not known to equal the steps (on CUDA it does
+    /// not), so the model refuses prompt lookup and claims no width exact
+    /// without a probe (issue #4205).
     row_kernel: bool,
     eos_token_ids: Vec<i32>,
     sequence_state: ModelOwnedSequenceState<InklingLayerCache>,
@@ -254,7 +257,7 @@ impl Inkling2Model {
             final_input,
             norm,
             head,
-            row_kernel: kernels::enabled(),
+            row_kernel: kernels::enabled() && row_invariant::available(),
             eos_token_ids,
             sequence_state: ModelOwnedSequenceState::new(state),
         })
@@ -268,6 +271,12 @@ impl Inkling2Model {
             kernel: self.row_kernel,
             verify_block: row_invariant::is_verify_block(shape),
         })
+    }
+
+    /// Whether the row-invariant products are on: [`kernels::KERNELS_ENV`]
+    /// allows them and [`row_invariant::available`] says the kernel runs here.
+    pub(crate) fn row_kernel_enabled(&self) -> bool {
+        self.row_kernel
     }
 
     pub fn config(&self) -> &Inkling2Config {

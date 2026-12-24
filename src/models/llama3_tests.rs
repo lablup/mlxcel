@@ -1147,3 +1147,25 @@ fn modelopt_nvfp4_declares_the_effective_llama_group_size() {
     }
     assert_eq!(parse_llama_config("").group_size(), 64);
 }
+
+/// A beta without a frequency table: the only thing that keeps this block off
+/// the launchers is the query scale, and the prefill launcher attends in C++
+/// before the scale could be applied (#4358).
+#[test]
+fn a_query_scale_alone_routes_around_the_fused_launchers() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let with_beta = |beta: &str| {
+        quantized_attention_with(
+            false,
+            &format!(
+                r#""rope_parameters": {{"rope_type": "default", "rope_theta": 10000.0,
+                    "llama_4_scaling_beta": {beta}, "original_max_position_embeddings": 8}}"#
+            ),
+        )
+    };
+    let scaled = with_beta("0.1");
+    assert!(scaled.query_scale.is_some() && scaled.rope_freqs.is_none());
+    assert!(!scaled.fused_rope_launchers_usable());
+    let unscaled = with_beta("0");
+    assert!(unscaled.query_scale.is_none() && unscaled.fused_rope_launchers_usable());
+}

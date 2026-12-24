@@ -431,7 +431,7 @@ gpt-oss (`gpt_oss`) is a reader on two shared pieces this issue added, plus the 
 
 - **Attention sinks** (`Config::attn_sinks`). Each attention layer takes its `self_attn.sinks` `[n_q]` logits, and the shared attention core's softmax adds `exp(sink - m)` to the denominator with `m = max(max_k s_k, sink)`, which is `softmax([scores, sink])` with the sink column dropped. The one helper (`attention_probs`) serves the single-token decode, the ragged decode and prefill; `AttnLayout::sink_logits` maps query head `h = kv * g + j` onto each graph's score layout. The superseded uniform batched decode keeps its own attention and refuses a sink config.
 - **Clamped SwiGLU experts** (`ExpertAct::ClampedSwiGlu { limit, alpha }`, `MoeConfig::expert_bias`). `g = min(gate, limit)`, `u = clamp(up, -limit, limit)`, `out = (g * sigmoid(alpha * g)) * (u + 1)`. `moe::expert_activation` is the single activation of the masked-dense bank, both packed dispatches and the shared expert. The router bias `[E]` is added to the logits, and the stacked `gate_proj` / `up_proj` / `down_proj` biases are added per expert (gathered by expert id on the packed decode, sliced per chunk on packed prefill).
-- Routing is the renormalized softmax top-k (the softmax of the selected biased logits). The layers alternate sliding (window `sliding_window`) and full attention as `layer_types` declares; all-full attention is accepted too, and any other schedule is refused by name until the gpt-oss reader fills a per-layer attention table.
+- Routing is the renormalized softmax top-k (the softmax of the selected biased logits). The layers alternate sliding (window `sliding_window`) and full attention as `layer_types` declares; all-full attention needs no window, and any other schedule is stored as a per-layer attention table whose rows differ only in kind and window (#4254).
 - The expert bank stays packed off Metal, as mxfp4 (gpt-oss-20b, #4249) or affine (gpt-oss-120b-4bit), so decode computes only the four routed experts. Dequantized (`MLXCEL_XLA_QUANT_EXPERTS=dequant`, or Metal), the 20B bank takes about 71 GiB of f32.
 
 ### Llama 4 (issue #4201)
@@ -439,7 +439,7 @@ gpt-oss (`gpt_oss`) is a reader on two shared pieces this issue added, plus the 
 Llama 4 (`llama4` wrapper, text decoder `llama4_text`) is a block row in `src/emitter/dense_family.rs` (outside `FAMILIES`, like GraniteMoE) with the reader in `src/emitter/llama4_config.rs` and the MoE reader `moe_families::llama4`. The layer schedules, defaults and the scalar temperature reference live in `mlxcel_model_spec::llama4`, which the MLX model reads too. Only the text decoder is compiled; the vision tower and projector are not read.
 
 - **Per-layer table.** A RoPE layer (`no_rope_layers[i] == 1`; without the list, or with an empty one, every layer `i` with `(i + 1) % no_rope_layer_interval != 0`, interval 4 by default, as in Hugging Face) is `AttnKind::Chunked` with window `attention_chunk_size` (default 8192); a NoPE layer attends to the whole causal context without RoPE. RoPE is interleaved (complex pairs) with the `llama3` scaling.
-- **q/k L2 norm** (`use_qk_norm`). `QkNorm { weightless, rope_layers_only }`: `x * rsqrt(mean(x^2) + rms_norm_eps)` per head after RoPE, on RoPE layers only, with no checkpoint tensor. MLX's model uses eps 1e-6 here where Hugging Face uses `rms_norm_eps` (1e-5 in Scout); the emitter follows Hugging Face.
+- **q/k L2 norm** (`use_qk_norm`). `QkNorm { weightless, rope_layers_only }`: `x * rsqrt(mean(x^2) + rms_norm_eps)` per head after RoPE, on RoPE layers only, with no checkpoint tensor. mlx-lm uses eps 1e-6 here where Hugging Face uses `rms_norm_eps` (1e-5 in Scout); the emitter and the MLX model follow Hugging Face.
 - **Temperature tuning** (`attn_temperature_tuning`, `Config::attn_temperature`). Every NoPE layer scales its queries by `log1p(floor((pos + 1) / floor_scale)) * attn_scale + 1`, computed once per graph from the RoPE positions (a scalar on decode, `[B]` on ragged decode, `[Lp]` on prefill). It stays 1 until `pos + 1` reaches `floor_scale` (position 8191 by default).
 - **Routing** (`MoeScoring::SigmoidInputScaled`). The router picks the top `num_experts_per_tok` raw logits (lower index on a tie) and each pick's `sigmoid(logit)` scales that expert's input, not its output: `shared_expert(x) + sum_k expert_k(x * w_k)`. The masked-dense bank, the packed decode gather and the packed prefill chunks all take the scaled input and sum the outputs through the 0/1 selection matrix. The shared expert is ungated and has the routed width (`intermediate_size`). `moe_layers` (else every `interleave_moe_layer_step`-th layer) are MoE; the other layers are dense `feed_forward` MLPs of `intermediate_size_mlp`.
 - Refused by name: a `layer_types` value that is not an array or holds an entry other than `chunked_attention` / `full_attention`, a `no_rope_layer_interval` that is not a positive integer below 2^31, an `attention_chunk_size` of 0 or `null` with chunked layers, a `floor_scale` that is not a positive integer while tuning is on, and `no_rope_layers` / `moe_layers` that do not fit the layer count.
@@ -455,7 +455,7 @@ Multi-head latent attention is an attention variant of the standard decoder, not
 - RoPE is interleaved for DeepSeek-V2, follows `rope_interleave` (default on) for DeepSeek-V3, GLM-4.7-Flash and Youtu-VL, and is half-split for MiniCPM3 (LongRoPE).
 - The softmax scale is `q_head_dim^-0.5`, times `mscale(factor, mscale_all_dim)^2` under DeepSeek YaRN (`mlxcel_model_spec::mla::softmax_mscale`, shared with the MLX DeepSeek-V3 model). The cos/sin `attention_factor` stays the mscale ratio, so the correction is applied once.
 - The latent RMSNorms (`q_a_layernorm`, `kv_a_layernorm`) use the references' fixed 1e-6 (`mlxcel_model_spec::mla::LATENT_NORM_EPS`), not `rms_norm_eps`; Kimi-Linear keeps its model eps.
-- DeepSeek-V2 routes with the softmax top-k (`greedy`, or a `group_limited_greedy` that keeps every group); with `norm_topk_prob` and `top_k > 1` the picks are renormalized and not scaled, otherwise they are scaled by `routed_scaling_factor`. A group limit that drops groups is refused by name. DeepSeek-V3 and GLM-4.7-Flash use the grouped sigmoid router with the correction bias.
+- DeepSeek-V2 routes with the softmax top-k (`greedy`, or a `group_limited_greedy` that keeps every group); with `norm_topk_prob` and `top_k > 1` the picks are renormalized and not scaled, otherwise they are scaled by `routed_scaling_factor`. `mlxcel_model_spec::moe_router::DeepSeekV2Router::resolve` resolves `scoring_func`, `topk_method`, `n_group` and `topk_group` for both backends. A group limit that drops groups and the corrected sigmoid router (`sigmoid` with `noaux_tc`) run on MLX and are refused by name here. DeepSeek-V3 and GLM-4.7-Flash use the grouped sigmoid router with the correction bias.
 - MLA configs stay on f32 resident weights; the routed expert bank stays packed.
 - Decode absorbs the latent expansion (issue #4251, `emitter/model_mla.rs`, one implementation for every MLA family and both `kv_b_proj` and `embed_q` / `unembed_out`). The cache holds the latent `c`, and the expanded form rebuilds `W_UK c` and `W_UV c` for every cached position on every step, at a cost that grows with the context capacity. The absorbed form folds the factors into the query and the output instead: `q_nope . (W_UK c) == (W_UK^T q_nope) . c` and `attn @ (W_UV c) == (attn @ c) @ W_UV`. It applies to the single-sequence and the ragged decode graphs; prefill always expands, where one expansion serves the whole prompt. The weights, the graph arguments and the cache layout are the same in both forms. The two forms round differently, so a near-tie between two tokens can resolve differently. `MLXCEL_XLA_MLA_ABSORB=0` selects the expanded form.
 
@@ -782,6 +782,27 @@ own optimized kernels; what transfers is the graph, not the Metal tuning.
   below).
 - **Out of scope:** hand-writing Metal kernels or tuning IREE's `metal-spirv`
   codegen to chase MLX.
+
+### Decode fusion and lockstep decode on GB10 (issue #4255, 2026-12)
+
+Three conservative choices in the decode graphs were measured on a GB10 (IREE 3.14.0, CUDA) and all three stay. There is no environment override for any of them. The rule was to change a choice only for an alternative that is correct and faster by more than the run-to-run spread. The numbers describe the GB10 only.
+
+| Choice | Alternative | Result |
+|---|---|---|
+| A multi-row decode with MoE top-k above 6 uses the IREE default flags (`Config::multi_row_decode_needs_default_fusion`) | Aggressive fusion | GLM-4.5-Air (top-8) did not compile within 600 s at batch 4 or 8. The default flags compile it in 40 s and 50 s. |
+| Decodes with per-layer input embeddings use the default flags (Gemma 3n, Gemma 4 E2B / E4B) | Aggressive fusion | iree-compile still fails with `'func.func' op failed to distribute`, single-row and ragged. |
+| The uniform batched decode refuses a per-layer attention table | A lockstep prototype on the shared `layer_attn` accessors | Same tokens as the ragged graph and no measurable speed difference on Gemma 4 31B and Llama 4 Scout. |
+
+Decode rates after a 512-token prompt at context capacity 640, greedy, median of three alternating runs with the range in brackets:
+
+| Checkpoint | Batch | Ragged tok/s | Lockstep prototype tok/s |
+|---|---|---|---|
+| gemma-4-31b-it-4bit, 128 tokens | 4 | 2.473 (2.463 to 2.484) | 2.458 (2.454 to 2.497) |
+| gemma-4-31b-it-4bit, 128 tokens | 8 | 5.051 (5.021 to 5.186) | 5.031 (5.024 to 5.196) |
+| llama-4-scout-17b-16e-instruct-4bit, 48 tokens | 4 | 1.004 (1.002 to 1.004) | 1.008 (0.998 to 1.037) |
+| llama-4-scout-17b-16e-instruct-4bit, 48 tokens | 8 | 1.151 (1.139 to 1.162) | 1.150 (1.146 to 1.152) |
+
+GLM-4.5-Air with the default flags decodes at 1.07 tok/s at batch 4 and 1.12 at batch 8 (one 16-token run each). With its top-k lowered to 6 only to make both flag sets compile, aggressive fusion gave the same tokens and 1.473 against 1.381 tok/s at batch 4, about 7% faster. A top-k selection that does not unroll one argmax-and-mask step per expert might bring that gain to top-8 models; nothing measured here shows that it would.
 
 ### int8 packed dequant on GB10 / CUDA: the fusion gate (2026-07-01)
 

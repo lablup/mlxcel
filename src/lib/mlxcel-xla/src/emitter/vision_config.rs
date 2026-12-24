@@ -248,12 +248,10 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires LLAVA_HF_MODEL_DIR pointing at llava-hf/llava-interleave-qwen-0.5b-hf at 1090956d, or its -bf16 conversion"]
     fn pinned_siglip_contract_has_exact_schema() {
-        let path = Path::new("/tmp/mlxcel-llava-hf-1090956d");
-        if !path.join("config.json").is_file() {
-            return;
-        }
-        let config = LlavaVisionConfig::from_model_dir(path).unwrap();
+        let path = std::env::var_os("LLAVA_HF_MODEL_DIR").expect("LLAVA_HF_MODEL_DIR");
+        let config = LlavaVisionConfig::from_model_dir(Path::new(&path)).unwrap();
         assert_eq!(config.image_size, 384);
         assert_eq!(config.patch_size, 14);
         assert_eq!(config.hidden, 1152);
