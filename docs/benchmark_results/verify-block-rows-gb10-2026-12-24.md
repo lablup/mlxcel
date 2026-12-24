@@ -80,4 +80,4 @@ EXACTNESS_SURVEY_WIDTHS=2,3,4,7,8,9,16 EXACTNESS_SURVEY_PROMPTS=250,600,1020,210
 cargo test --profile test-fast --features cuda --test cuda_verify_block_rows -- --test-threads=1
 ```
 
-Raw survey lines, the generated texts and per-run throughput are in [data/verify-block-rows-gb10-2026-12-24](data/verify-block-rows-gb10-2026-12-24/).
+Raw survey lines, the plain against drafted text comparison (lengths, first difference, hashes) and per-run throughput are in [data/verify-block-rows-gb10-2026-12-24](data/verify-block-rows-gb10-2026-12-24/).
