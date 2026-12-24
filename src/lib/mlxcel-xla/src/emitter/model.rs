@@ -2310,8 +2310,8 @@ enum AttnLayout {
         mask: Val,
         mask_local: Option<Val>,
         cache_len: Val,
-        /// Llama 4's NoPE-layer query scale at the decode position (a
-        /// scalar), `Some` only under `Config::attn_temperature` (#4201).
+        /// The query scale at the decode position (a scalar), `Some` only
+        /// under `Config::attn_temperature` (Llama 4, Ministral 3).
         qscale: Option<Val>,
     },
     /// Ragged (continuous-batching) decode: `[B, ...]` activations, a per-row
@@ -2328,7 +2328,7 @@ enum AttnLayout {
         mask_local: Option<Val>,
         pos: Val,
         row_idx: Vec<Val>,
-        /// The per-row `[B]` NoPE-layer query scale (#4201).
+        /// The per-row `[B]` query scale (`Config::attn_temperature`).
         qscale: Option<Val>,
     },
     /// Prefill: `[Lp, ...]` activations, a per-position `[Lp, d]` RoPE gather, an
@@ -2343,7 +2343,7 @@ enum AttnLayout {
         sin_local: Option<Val>,
         mask: Val,
         mask_local: Option<Val>,
-        /// The per-position `[Lp]` NoPE-layer query scale (#4201).
+        /// The per-position `[Lp]` query scale (`Config::attn_temperature`).
         qscale: Option<Val>,
     },
 }
@@ -2369,7 +2369,7 @@ fn qkv_post(
 }
 
 impl AttnLayout {
-    /// The NoPE-layer query scale (Llama 4 temperature tuning, #4201).
+    /// The position-dependent query scale (Llama 4, Ministral 3).
     fn qscale(&self) -> Option<&Val> {
         match self {
             Self::Single { qscale, .. }
@@ -3725,11 +3725,12 @@ fn post_attn_norm(
     }
 }
 
-/// Llama 4's temperature-tuning query scale (#4201) at each of `pos`'s
-/// positions, f32 of `pos`'s shape: `log1p(floor((pos + 1) / floor_scale)) *
-/// attn_scale + 1`. The floor is the i32 quotient (positions are
-/// non-negative); [`mlxcel_model_spec::llama4::temperature_scale`] is the
-/// scalar reference. `None` without `Config::attn_temperature` or a KV cache.
+/// The query scale of Llama 4 (#4201) and Ministral 3 (#4282) at each of
+/// `pos`'s positions, f32 of `pos`'s shape: `log1p(floor((pos +
+/// position_offset) / floor_scale)) * attn_scale + 1`. The floor is the i32
+/// quotient (positions are non-negative);
+/// [`mlxcel_model_spec::llama4::query_scale`] is the scalar reference. `None`
+/// without `Config::attn_temperature` or a KV cache.
 pub(crate) fn temperature_qscale(
     b: &mut Builder,
     c: &Config,
@@ -3738,12 +3739,16 @@ pub(crate) fn temperature_qscale(
 ) -> Option<Val> {
     let t = c.attn_temperature.filter(|_| has_kv)?;
     let shape = pos.ty.shape.clone();
-    let one = b.const_i32(1);
-    let one = b.broadcast(&one, &[], shape.clone());
-    let next = b.add(pos, &one);
+    let shifted = if t.position_offset == 0 {
+        pos.clone()
+    } else {
+        let offset = b.const_i32(t.position_offset as i32);
+        let offset = b.broadcast(&offset, &[], shape.clone());
+        b.add(pos, &offset)
+    };
     let floor_scale = b.const_i32(t.floor_scale as i32);
     let floor_scale = b.broadcast(&floor_scale, &[], shape.clone());
-    let steps = b.divide(&next, &floor_scale);
+    let steps = b.divide(&shifted, &floor_scale);
     let steps = b.convert(&steps, "f32");
     let log = b.log_plus_one(&steps);
     let attn_scale = b.const_f32(t.attn_scale);
@@ -3831,11 +3836,10 @@ fn emit_attention(
     } else {
         (q, kk)
     };
-    // Llama 4 temperature tuning (#4201): a NoPE layer scales its queries
-    // by the position's `log1p(floor((pos + 1) / floor_scale)) *
-    // attn_scale + 1`.
+    // The position-dependent query scale after RoPE: Llama 4 on its NoPE
+    // layers (#4201), Ministral 3 on every layer (#4282).
     let q = match layout.qscale() {
-        Some(scale) if !c.layer_uses_rope(li) => {
+        Some(scale) if c.layer_scales_query(li) => {
             let lead: Vec<usize> = (0..scale.ty.shape.len()).collect();
             let scale = b.broadcast(scale, &lead, q.ty.shape.clone());
             b.multiply(&q, &scale)
@@ -4581,6 +4585,13 @@ pub fn emit_decode_batched_with(
         return Err(
             "uniform batched decode keeps its own attention, which has no \
                     attention sinks; use the ragged decode for this model"
+                .to_string(),
+        );
+    }
+    if c.attn_temperature.is_some() {
+        return Err(
+            "the OpenXLA uniform batched decode graph has no position-dependent query \
+             scale (Ministral 3 `llama_4_scaling_beta`); use the ragged decode graph"
                 .to_string(),
         );
     }

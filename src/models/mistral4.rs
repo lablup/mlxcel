@@ -34,6 +34,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
 
+use super::ministral3::get_llama4_attn_scale;
 use super::switch_layers::SwitchGLU;
 
 // Configuration.
@@ -193,23 +194,6 @@ pub(crate) fn wrapper_text_config(config: &serde_json::Value) -> Result<serde_js
         .ok_or("Missing text_config in VLM wrapper config")?;
     crate::models::inherit_config_keys_if_missing(&mut text_config, config, &["quantization"])?;
     Ok(text_config)
-}
-
-// Llama 4 Attention Scaling.
-// Used by: Mistral4, Ministral3
-fn get_llama4_attn_scale(
-    size: i32,
-    offset: i32,
-    beta: f32,
-    max_position_embeddings: usize,
-) -> Vec<f32> {
-    (0..size)
-        .map(|i| {
-            let pos = (i + offset) as f32;
-            let max_pos = max_position_embeddings as f32;
-            1.0 + beta * (1.0 + (pos / max_pos).floor()).ln()
-        })
-        .collect()
 }
 
 // MLA Attention.

@@ -449,12 +449,13 @@ def _is_tower_tensor(name: str) -> bool:
     return not _TOWER_PARTS.isdisjoint(name.split("."))
 
 
-def _gemma4_tensor_name(name: str) -> str | None:
-    """The HF name of an MLX Gemma 4 checkpoint tensor, or ``None`` for the
-    vision and audio parts, whose layouts differ (issue #4248).
+def _wrapped_tensor_name(name: str) -> str | None:
+    """The HF name of a tensor of an MLX Gemma 4 or ``mistral3`` checkpoint, or
+    ``None`` for the vision and audio parts, whose layouts differ (issues #4248,
+    #4282).
 
     MLX stores the decoder under ``language_model.model.``; HF's
-    ``Gemma4(Unified)ForConditionalGeneration`` under ``model.language_model.``.
+    ``...ForConditionalGeneration`` classes under ``model.language_model.``.
     """
     if _is_tower_tensor(name):
         return None
@@ -514,8 +515,8 @@ def dequant_checkpoint(model_dir: str, out_dir: str, quant: dict) -> None:
                 out_name = name
                 if llama4:
                     out_name = _llama4_tensor_name(name)
-                elif gemma4:
-                    out_name = _gemma4_tensor_name(name)
+                elif gemma4 or model_type == "mistral3":
+                    out_name = _wrapped_tensor_name(name)
                 if out_name is None:
                     continue  # the vision and audio towers are not part of the oracle
                 base = name[: -len(".weight")] if name.endswith(".weight") else None
@@ -635,6 +636,11 @@ def _causal_lm_class(model_dir: str):
         cls = getattr(transformers, "Qwen3_5ForConditionalGeneration", None)
         if cls is not None:
             return cls
+    if model_type == "mistral3":
+        # Ministral 3 and Devstral Small 2 (#4282): no causal-LM auto class.
+        from transformers import AutoModelForImageTextToText
+
+        return AutoModelForImageTextToText
     return AutoModelForCausalLM
 
 

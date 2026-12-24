@@ -30,6 +30,7 @@ use mlxcel_core::{MlxArray, UniquePtr};
 use serde::Deserialize;
 
 use crate::models::gpt_oss_common::{YarnRopeParams, yarn_rope_freqs};
+use mlxcel_model_spec::llama4::{MINISTRAL3_POSITION_OFFSET, query_scale};
 use std::path::Path;
 
 // Configuration.
@@ -188,12 +189,16 @@ pub(crate) fn wrapper_text_config(config: &serde_json::Value) -> Result<serde_js
 /// Compute Llama 4 attention scale per position
 /// scale = 1 + beta * ln(1 + floor(pos / max_pos))
 ///
+/// The scalar is [`mlxcel_model_spec::llama4::query_scale`], which the OpenXLA
+/// emitter is checked against too.
+///
 /// Used by: Ministral 3 generation and the ERNIE-Image text conditioner and
 /// prompt enhancer (`Ministral3Model::forward_hidden_states`),
 /// Nemotron-3-Embed (`crate::models::ministral3_embedding`), which needs the
 /// same schedule at offset 0 for its single bidirectional prefill, the
 /// Nemotron-Labs-Diffusion block-diffusion forward
-/// (`crate::models::nemotron_labs_diffusion`), and the Llama 3 attention behind
+/// (`crate::models::nemotron_labs_diffusion`), Mistral 4
+/// (`crate::models::mistral4`), and the Llama 3 attention behind
 /// the Mistral 3 VLM (`crate::models::rope_utils::Llama4QueryScale`).
 pub(crate) fn get_llama4_attn_scale(
     size: i32,
@@ -203,9 +208,12 @@ pub(crate) fn get_llama4_attn_scale(
 ) -> Vec<f32> {
     (0..size)
         .map(|i| {
-            let pos = (i + offset) as f32;
-            let max_pos = max_position_embeddings as f32;
-            1.0 + beta * (1.0 + (pos / max_pos).floor()).ln()
+            query_scale(
+                (i + offset).max(0) as usize,
+                MINISTRAL3_POSITION_OFFSET,
+                max_position_embeddings,
+                beta,
+            )
         })
         .collect()
 }
