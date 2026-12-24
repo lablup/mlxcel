@@ -268,7 +268,8 @@ fn a_slow_grant_does_not_keep_the_budget_from_another_source() {
 /// other. Several nodes on one host hold as many grants as there are rows.
 #[test]
 fn one_source_alone_uses_every_row() {
-    const ROWS: usize = 64;
+    // Above the share of any other limit, below the 64 transfers in progress.
+    const ROWS: usize = 60;
     let mut leases = node(4096, ROWS);
     for id in 1..=ROWS as u64 {
         let granted = ticket(ask(&mut leases, id, &first(1)));

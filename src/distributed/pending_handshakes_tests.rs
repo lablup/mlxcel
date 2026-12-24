@@ -170,4 +170,11 @@ fn one_source_leaves_a_quarter_of_the_connections_to_others() {
     drop((first, second));
     assert!(limiter.per_ip.lock().unwrap().is_empty());
     assert_eq!([1, 2, 3, 4, 512].map(source_share), [1, 2, 3, 3, 384]);
+
+    let limiter = SourceLimiter::connections(1);
+    let _only = limiter.try_acquire(ip(1)).unwrap();
+    for source in [1, 2] {
+        let refusal = limiter.try_acquire(ip(source)).unwrap_err();
+        assert_eq!(refusal.to_string(), "max connections (1) reached");
+    }
 }

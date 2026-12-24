@@ -175,6 +175,10 @@ impl SourceLimiter {
                 if *count == 0 {
                     counts.remove(&ip);
                 }
+                // A source that may take every slot has met the total, not a share.
+                if self.max_per_ip >= self.max_total {
+                    return Err(self.full());
+                }
                 return Err(SlotRefusal::PerIp {
                     what: self.what,
                     ip,
@@ -187,17 +191,20 @@ impl SourceLimiter {
                 ip,
             }
         };
-        let permit =
-            Arc::clone(&self.global)
-                .try_acquire_owned()
-                .map_err(|_| SlotRefusal::Global {
-                    what: self.what,
-                    max: self.max_total,
-                })?;
+        let permit = Arc::clone(&self.global)
+            .try_acquire_owned()
+            .map_err(|_| self.full())?;
         Ok(SourceSlot {
             _permit: permit,
             _per_ip: per_ip_guard,
         })
+    }
+
+    fn full(&self) -> SlotRefusal {
+        SlotRefusal::Global {
+            what: self.what,
+            max: self.max_total,
+        }
     }
 
     /// Current number of slots held from `peer_ip`'s source key
