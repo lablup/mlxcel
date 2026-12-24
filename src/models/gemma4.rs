@@ -6867,6 +6867,7 @@ impl Gemma4Wrapper {
     /// offline CLI MTP gate in `commands::generate`.
     pub fn mtp_exactness_allows(&self, block_size: usize) -> bool {
         let key = ProbeKey {
+            family: crate::models::speculative_exactness::ProbeFamily::Gemma4,
             block_size: block_size as u32,
             hidden_size: self.model.config.hidden_size as u32,
             num_hidden_layers: self.model.config.num_hidden_layers as u32,

@@ -8,7 +8,7 @@ Implementation source map:
 
 | Module | Responsibility |
 |--------|----------------|
-| `src/server/batch/mtp_policy.rs` | The policy state machine, the persisted hint, and the published `MtpPolicySnapshot`. |
+| `src/server/batch/mtp_policy/` | The policy state machine (`mod.rs`), the persisted hint (`hint.rs`), and the published `MtpPolicySnapshot` (`status.rs`). |
 | `src/server/batch/observability.rs` | Holds the last snapshot the worker published. |
 | `src/server/routes/mtp_policy.rs` | Route handler and the wire body. |
 

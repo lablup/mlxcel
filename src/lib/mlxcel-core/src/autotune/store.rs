@@ -14,14 +14,14 @@
 
 //! Persistent tactic cache for the kernel autotuner (issue #906).
 //!
-//! Deliberately mirrors [`PolicyStore`] in `src/server/batch/mtp_policy.rs`
+//! Deliberately mirrors [`PolicyStore`] in `src/server/batch/mtp_policy/hint.rs`
 //! (the adaptive MTP hint store, issue #333): one JSON file per key hash under
 //! the mlxcel cache root, atomic `write + rename` publication, and a load path
 //! that validates a version field *and every key field* before accepting an
 //! entry. Reusing that idiom rather than inventing a second cache shape means
 //! the invalidation semantics are already understood in this tree.
 //!
-//! [`PolicyStore`]: https://github.com/lablup/mlxcel/blob/main/src/server/batch/mtp_policy.rs
+//! [`PolicyStore`]: https://github.com/lablup/mlxcel/blob/main/src/server/batch/mtp_policy/hint.rs
 //!
 //! ## What invalidates an entry
 //!

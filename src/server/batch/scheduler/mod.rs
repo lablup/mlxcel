@@ -824,6 +824,13 @@ pub struct BatchScheduler {
     /// Cleared at release.
     burst_boundary_captured: std::collections::HashSet<SequenceId>,
 
+    /// Chat turns whose adopted prompt-cache prefix already covers their
+    /// history boundary (issue #4401), such as a turn that resumed from the
+    /// #1144 next-turn warm-up entry. The boundary snapshot is in the store,
+    /// so a burst finish does not log the boundary gap. Set at admission,
+    /// cleared at release.
+    prompt_cache_boundary_adopted: std::collections::HashSet<SequenceId>,
+
     /// Host-memory gate every prompt-cache snapshot and state-checkpoint
     /// growth step goes through (#2883 step 4). Production schedulers share
     /// one process-wide gate over `host_statistics64`. Unit-test schedulers

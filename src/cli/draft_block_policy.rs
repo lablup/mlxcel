@@ -324,7 +324,10 @@ pub fn peek_target_quantization(model_path: &Path) -> TargetQuantization {
 /// - ModelOpt / compressed-tensors: a root `quantization_config` whose
 ///   `config_groups.*.format` is `nvfp4-pack-quantized` or
 ///   `mxfp4-pack-quantized`, with no root `quantization` at all. This is the
-///   shape the Laguna XS 2.1 NVFP4 release ships.
+///   shape the Laguna XS 2.1 NVFP4 release ships. A mixed export whose
+///   groups declare different formats is NVFP4 when any group is. A ModelOpt
+///   export whose groups carry no `format` declares `quant_algo` instead, at
+///   the root and per layer under `quantized_layers` (Qwen4-35B-A3B-NVFP4).
 /// - Neither, which is an unquantized checkpoint and reports
 ///   [`TargetQuantization::Other`] rather than `Unknown`: the config was read
 ///   and understood, there is simply no quantization in it.
@@ -358,21 +361,64 @@ fn classify_one_scope(scope: &serde_json::Value) -> Option<TargetQuantization> {
         });
     }
     let quantization_config = scope.get("quantization_config").filter(|v| v.is_object())?;
-    let format = quantization_config
+    let mut group_formats = quantization_config
         .get("config_groups")
         .and_then(|groups| groups.as_object())
-        .and_then(|groups| {
-            groups
-                .values()
-                .find_map(|group| group.get("format").and_then(|f| f.as_str()))
+        .into_iter()
+        .flat_map(|groups| groups.values())
+        .filter_map(|group| group.get("format").and_then(|f| f.as_str()))
+        .map(mode_name_to_quantization)
+        .peekable();
+    if let Some(&first) = group_formats.peek() {
+        // A compressed-tensors `mixed-precision` export gives each group its
+        // own format, and the groups are not ordered by what they cover. Any
+        // NVFP4 group classifies the target as NVFP4, the rule
+        // `classify_modelopt_algo` applies per layer, so the answer does not
+        // depend on which group the map yields first.
+        let any_nvfp4 = group_formats.any(|found| found == TargetQuantization::Nvfp4);
+        return Some(if any_nvfp4 {
+            TargetQuantization::Nvfp4
+        } else {
+            first
         });
-    Some(match format {
-        Some(format) => mode_name_to_quantization(format),
-        // A `quantization_config` with no per-group format is a vendor fp8 or
-        // bitsandbytes style declaration; readable, but not one of the two
-        // kernel paths this policy distinguishes.
-        None => TargetQuantization::Other,
-    })
+    }
+    Some(classify_modelopt_algo(quantization_config))
+}
+
+/// Classify a `quantization_config` whose groups carry no `format` (#4401).
+///
+/// A ModelOpt export (`quant_method: modelopt`) declares the algorithm
+/// instead: a root `quant_algo` (`NVFP4`, or `MIXED_PRECISION` when layers
+/// differ) and per-layer `quantized_layers.*.quant_algo`. A mixed export
+/// whose layers include NVFP4 runs the NVFP4 kernel path for those layers,
+/// so any NVFP4 layer classifies the target as NVFP4. A declaration with
+/// neither key is a vendor fp8 or bitsandbytes style config: readable, but
+/// not one of the two kernel paths this policy distinguishes.
+fn classify_modelopt_algo(quantization_config: &serde_json::Value) -> TargetQuantization {
+    let root = quantization_config
+        .get("quant_algo")
+        .and_then(|algo| algo.as_str())
+        .map(mode_name_to_quantization);
+    if let Some(found @ (TargetQuantization::Nvfp4 | TargetQuantization::Affine)) = root {
+        return found;
+    }
+    let any_nvfp4_layer = quantization_config
+        .get("quantized_layers")
+        .and_then(|layers| layers.as_object())
+        .is_some_and(|layers| {
+            layers.values().any(|layer| {
+                layer
+                    .get("quant_algo")
+                    .and_then(|algo| algo.as_str())
+                    .map(mode_name_to_quantization)
+                    == Some(TargetQuantization::Nvfp4)
+            })
+        });
+    if any_nvfp4_layer {
+        TargetQuantization::Nvfp4
+    } else {
+        TargetQuantization::Other
+    }
 }
 
 /// Map a declared mode or compressed-tensors format string onto the coarse
