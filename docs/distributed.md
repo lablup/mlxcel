@@ -595,7 +595,8 @@ its sender is not a configured peer (`router-drop`), a capacity refusal
 the connection pool is retrying (`at-capacity`), an error of the listener
 itself, such as no free file descriptor, after which it tries again twice a
 second (`accept-error`), a KV handoff or its cancellation that a limit per source
-refused (`source-limit`), and an activation or
+refused (`source-limit`), a peer that takes no connection after all attempts
+(`unreachable`), and an activation or
 activation failure a pipeline stage dropped because nobody prepared its
 sequence there or it carried no reply nonce (`stage-drop`). Each class may log 5
 warnings per minute, the rest go to debug, and the first warning of its class
@@ -872,7 +873,7 @@ of metadata:
 |-------|-------|----------------|
 | One transport frame | 256 MiB | The payload goes in ordered 32 MiB parts under the same grant (issue #4304). |
 | One handoff | 16 GiB | The prefill node refuses the prompt before it computes anything, with an error that names both sizes. |
-| All handoffs in flight on one decode node | 16 GiB, and 64 handoffs | The reservation waits like one for a decode slot, and the request fails after about 20 seconds. |
+| All handoffs in flight on one decode node | 16 GiB, and 64 handoffs | The reservation waits like one for a decode slot. After about 20 seconds, the request fails with `the decode node had no room for the KV beside other handoffs within 20 s`. |
 | Transfer time, with the wait for a decode slot | 55 seconds, whatever the size | The request fails with `the KV transfer timed out after 55 s` and the number of acknowledged bytes. |
 | Time without a byte from the prefill node | about 20 seconds | The decode node drops the handoff. See "Lost prefill node" below. |
 | Decode slots | `--max-batch-size` | The reservation waits for a slot, before any KV is sent. |
@@ -902,9 +903,10 @@ what the other nodes need (issue #4386). A source is an IPv4 address or an IPv6
 The number of parallel streams has no limit per address: one prefill node, or
 several on one host, can use every decode slot, and no node loses a slot while
 only nodes at its own address wait. For the pace of a handoff, any bytes from its
-prefill node count, not only the KV, so a peer that really sends that much keeps
-its slot. The time in which a received payload waits for the decode node does not
-count. Older nodes get the refusals they know: `handoff refused`, or the error for
+prefill node count, not only the KV, so a peer that sends that much of anything
+keeps its slot. While a received tensor frame waits for the decode node, the clock
+stops, for at most about 20 seconds per handoff. Nothing checks such a frame at
+that point, so a peer can hold a slot for about 30 seconds with little data. Older nodes get the refusals they know: `handoff refused`, or the error for
 a full waiting list. The decode node logs who met a limit.
 
 A role node needs a file descriptor per connection. At its start it raises its
@@ -953,7 +955,10 @@ Plan for these when prompts are long:
   block and none is left, the import ends with an error.
 - **Full decode batch**: a free slot goes to the source address whose last grant
   is the oldest (issue #4386), and among the nodes of one address in arrival
-  order. A
+  order. A reservation that does not fit yet lets others pass, but not those of an
+  address that lost a handoff since that reservation came, for example through a
+  cancellation. Such an address waits until the earlier reservation is served or
+  gives up, at most about 20 seconds. A
   prefill node serves one request at a time, so one that waits holds up the
   requests behind it. The 55 seconds start before the reservation, so a transfer
   that waited 20 seconds has 35 left. A slot that frees up after more than 20

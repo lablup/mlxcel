@@ -53,6 +53,9 @@ pub(super) enum SourceLimit {
     Grants(u32),
     /// The bytes per second that a grant needs while another source waits.
     Pace(u64),
+    /// Not per source: the seconds that a reservation waited in vain for the
+    /// bytes of other handoffs, with a decode row free.
+    Room(u32),
 }
 
 /// The text reaches the client, so it does not name the address.
@@ -72,6 +75,10 @@ impl fmt::Display for SourceLimit {
                 "the KV arrived at less than {} KiB/s, the least that the decode node accepts while a node at another address waits",
                 least.div_ceil(1024)
             ),
+            Self::Room(waited) => write!(
+                f,
+                "the decode node had no room for the KV beside other handoffs within {waited} s"
+            ),
         }
     }
 }
@@ -79,6 +86,11 @@ impl fmt::Display for SourceLimit {
 /// Sweeps before a grant has to keep pace: half of the wait for a row, so that
 /// the source that waits still gets the row in time.
 pub(super) const PACE_GRACE_SWEEPS: u32 = 10;
+/// Sweeps of one grant that do not count because its payload waits for the role
+/// loop. The loop can be busy with the import of another node for some seconds.
+/// Nobody checks what such a frame holds, so without a bound a peer could stop the
+/// clock with any frame.
+const MAX_EXEMPT_SWEEPS: u32 = 20;
 /// The slowest pace, in bytes per sweep. The KV of the smallest prompt is
 /// megabytes for most models, so no transfer succeeds at less.
 const MIN_PACE: u64 = 64 * 1024;
@@ -89,6 +101,8 @@ const TRANSFER_SECONDS: u64 = super::native_handoff::OFFER_TTL_MS / 1000;
 #[derive(Debug, Default)]
 pub(super) struct Pace {
     sweeps: u32,
+    /// Sweeps that did not count.
+    exempt: u32,
     arrived: u64,
 }
 
@@ -107,7 +121,9 @@ impl Pace {
     pub fn sweep(&mut self, bytes: u64, queued: u64, payload: u64) {
         self.arrived = self.arrived.saturating_add(bytes);
         let last = queued > 0 && self.arrived >= payload;
-        if queued < MIN_PACE && !last {
+        if (queued >= MIN_PACE || last) && self.exempt < MAX_EXEMPT_SWEEPS {
+            self.exempt += 1;
+        } else {
             self.sweeps += 1;
         }
     }

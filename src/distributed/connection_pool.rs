@@ -454,12 +454,13 @@ impl ConnectionPool {
                 }
                 Ok(Err(e)) => {
                     if attempt == self.config.max_reconnect_attempts {
+                        warn_unreachable(peer, attempt + 1, &e);
                         return Err(e).context(format!(
                             "failed to connect to {peer} after {} attempts",
                             attempt + 1
                         ));
                     }
-                    tracing::warn!(
+                    tracing::debug!(
                         "Connection to {peer} failed (attempt {}/{}): {e}",
                         attempt + 1,
                         self.config.max_reconnect_attempts + 1
@@ -467,12 +468,13 @@ impl ConnectionPool {
                 }
                 Err(_) => {
                     if attempt == self.config.max_reconnect_attempts {
+                        warn_unreachable(peer, attempt + 1, &"timed out");
                         anyhow::bail!(
                             "connection to {peer} timed out after {} attempts",
                             attempt + 1
                         );
                     }
-                    tracing::warn!(
+                    tracing::debug!(
                         "Connection to {peer} timed out (attempt {}/{})",
                         attempt + 1,
                         self.config.max_reconnect_attempts + 1
@@ -507,6 +509,16 @@ impl ConnectionPool {
             total_idle,
             total_active,
         }
+    }
+}
+
+/// Tell the operator once per connect, not per attempt, that `peer` is down. A peer
+/// chooses the port it is answered at, so it can cause any number of these.
+fn warn_unreachable(peer: &str, attempts: u32, error: &dyn std::fmt::Display) {
+    if handshake_warn_allowed(HandshakeWarnClass::Unreachable) {
+        tracing::warn!("No connection to peer {peer} after {attempts} attempts: {error}");
+    } else {
+        tracing::debug!("No connection to peer {peer} after {attempts} attempts: {error}");
     }
 }
 

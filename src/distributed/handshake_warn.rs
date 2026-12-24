@@ -57,6 +57,9 @@
 //! - [`HandshakeWarnClass::SourceLimit`]: a KV handoff, or the cancellation of
 //!   one, that a decode node refused or ended by a limit per source (#4386). An
 //!   authenticated peer can cause one per request.
+//! - [`HandshakeWarnClass::Unreachable`]: the connection pool gave up on a peer
+//!   that takes no connection (#4386). An authenticated peer can name any port of
+//!   its own address as its own.
 //! - [`HandshakeWarnClass::AcceptError`]: the listener could not accept a
 //!   connection, for example without a free file descriptor (#4386). That
 //!   repeats until the cause is gone.
@@ -126,10 +129,12 @@ pub(crate) enum HandshakeWarnClass {
     AcceptError,
     /// A handoff refused or ended by a limit per source (#4386).
     SourceLimit,
+    /// A peer that takes no connection (#4386).
+    Unreachable,
 }
 
 /// Number of classes, one window slot each.
-const CLASS_COUNT: usize = 9;
+const CLASS_COUNT: usize = 10;
 
 impl HandshakeWarnClass {
     fn index(self) -> usize {
@@ -143,6 +148,7 @@ impl HandshakeWarnClass {
             Self::HandoffPart => 6,
             Self::AcceptError => 7,
             Self::SourceLimit => 8,
+            Self::Unreachable => 9,
         }
     }
 }
@@ -159,6 +165,7 @@ impl fmt::Display for HandshakeWarnClass {
             Self::HandoffPart => "handoff-part",
             Self::AcceptError => "accept-error",
             Self::SourceLimit => "source-limit",
+            Self::Unreachable => "unreachable",
         })
     }
 }

@@ -77,8 +77,7 @@ struct Entry {
     offer: Offer,
     peer: String,
     source: Source,
-    /// How many grants this node had given with this one: see
-    /// [`Reservations::serve_waiting`].
+    /// When it was given: see [`Reservations::events`].
     number: u64,
     pace: Pace,
     until: Instant,
@@ -97,12 +96,16 @@ struct Entry {
     /// The whole payload is here and [`Reservations::begin_import`] handed it
     /// out. The grant stays reserved, and keeps its row, until the import ends.
     importing: bool,
+    /// It ended without an import, which [`Reservations::expire`] has not
+    /// recorded yet.
+    failed: bool,
 }
 
 impl Entry {
     /// Every phase after `Reserved` frees the parts. A terminal entry stays as
     /// a replay fence only.
     fn enter(&mut self, phase: Phase) {
+        self.failed |= self.phase == Phase::Reserved && phase == Phase::Cancelled;
         self.phase = phase;
         self.assembly = None;
         self.importing = false;
@@ -129,6 +132,8 @@ struct Waiting {
     offer: Offer,
     metadata: String,
     until: Instant,
+    /// When it came: see [`Reservations::events`].
+    arrived: u64,
     /// Sweeps since it arrived.
     sweeps: u32,
 }
@@ -266,8 +271,12 @@ pub(super) struct Reservations {
     free_rows: usize,
     /// Reservations waiting for a row or for budget, in arrival order.
     waiting: VecDeque<Waiting>,
-    /// How many grants were given.
-    grants: u64,
+    /// Counts grants, their failures and waiting reservations, to tell which
+    /// came first.
+    events: u64,
+    /// When a grant of each source last ended without an import, as far as a
+    /// reservation still waits since before that.
+    failures: HashMap<Source, u64>,
     /// The grants since the last [`Self::note_start`].
     started: Vec<Request>,
     /// At most [`source_share`] of `max_entries` belong to one source.
@@ -301,7 +310,8 @@ impl Reservations {
             refused: Vec::new(),
             free_rows: usize::MAX,
             waiting: VecDeque::new(),
-            grants: 0,
+            events: 0,
+            failures: HashMap::new(),
             started: Vec::new(),
             entries: HashMap::new(),
             cancelled: HashMap::new(),
@@ -317,6 +327,10 @@ impl Reservations {
         let refused = &mut self.refused;
         self.entries.retain(|_, e| {
             let live = e.phase == Phase::Active || now < e.until;
+            if std::mem::take(&mut e.failed) || (!live && e.phase == Phase::Reserved) {
+                self.events += 1;
+                self.failures.insert(e.source.clone(), self.events);
+            }
             if !live && e.phase == Phase::Reserved {
                 refused.push((e.peer.clone(), e.offer.attempt));
             }
@@ -495,7 +509,13 @@ impl Reservations {
     /// with a refusal once the wait is over. The source whose last grant is the
     /// oldest comes first, and within one source the order of arrival counts. So
     /// the sources take turns, however many nodes each has and whenever they
-    /// ask. One that does not fit yet lets the others pass, and keeps its place.
+    /// ask.
+    ///
+    /// One that does not fit yet keeps its place and lets the others pass, except
+    /// those of a source that lost a grant without an import in the meantime. A
+    /// host could otherwise renew one grant after the other, and what each gives
+    /// back would never add up to what the earlier reservation needs. An honest
+    /// source waits no longer than the earlier one does.
     ///
     /// `wall` is `None` while the wall clock cannot be read. Nothing is granted
     /// then, and the waits still end.
@@ -503,9 +523,11 @@ impl Reservations {
         // `check` expires too, which must not move the queue below.
         self.expire(now);
         let mut answers = Vec::new();
-        if self.waiting.is_empty() {
+        let Some(oldest) = self.waiting.front().map(|w| w.arrived) else {
+            self.failures.clear();
             return answers;
-        }
+        };
+        self.failures.retain(|_, failed| *failed > oldest);
         let is_over = |w: &Waiting| w.sweeps > MAX_ROW_WAIT_SWEEPS;
         let mut room = self.room();
         let slow = wall.map(|_| self.slow()).unwrap_or_default();
@@ -525,11 +547,16 @@ impl Reservations {
             .into_iter()
             .enumerate()
             .collect();
-        let mut kept = Vec::new();
+        let mut kept: Vec<(usize, Waiting)> = Vec::new();
         while let Some(i) = (0..queue.len()).min_by_key(|&i| last[&queue[i].1.source]) {
             let (place, next) = queue.remove(i);
+            let failed = self.failures.get(&next.source);
+            let must_wait = failed.is_some_and(|failed| {
+                let mut earlier = kept.iter().map(|(_, w)| w);
+                earlier.any(|w| w.source != next.source && w.arrived < *failed)
+            });
             let ended = wall.and_then(|_| self.to_end(&next, &room, &slow));
-            if ended.is_none() && !is_over(&next) {
+            if (must_wait || ended.is_none()) && !is_over(&next) {
                 kept.push((place, next));
                 continue;
             }
@@ -545,12 +572,16 @@ impl Reservations {
                     room.take(&next.offer);
                     room.records -= 1;
                     let answer = self.insert(&next.peer, next.offer, next.metadata.into(), until);
-                    last.insert(next.source, Some(self.grants));
+                    last.insert(next.source, Some(self.events));
                     answer
                 }
                 (Ok(Admission::Known(status)), _) => status,
                 (Err(SOURCE_FULL), _) => self.too_many_grants(&next.peer, &next.offer),
                 (_, None) if room.rows <= 0 => no_slot(&next.offer, MAX_ROW_WAIT_SWEEPS),
+                (Ok(_), None) => {
+                    let limit = SourceLimit::Room(MAX_ROW_WAIT_SWEEPS);
+                    limited(&next.peer, &next.offer, limit)
+                }
                 _ => Control::Reject(next.offer.attempt),
             };
             answers.push((next.peer, answer));
@@ -691,7 +722,7 @@ impl Reservations {
 
     /// Grant `offer` until `until`, and return the answer that says so.
     fn insert(&mut self, peer: &str, offer: Offer, metadata: Bytes, until: Instant) -> Control {
-        self.grants += 1;
+        self.events += 1;
         self.started.push(offer.request);
         let ticket = Ticket {
             epoch: self.epoch,
@@ -715,7 +746,7 @@ impl Reservations {
                 metadata,
                 peer: peer.to_owned(),
                 source: Source::of(peer),
-                number: self.grants,
+                number: self.events,
                 pace: Pace::default(),
                 offer,
                 until,
@@ -725,6 +756,7 @@ impl Reservations {
                 received: None,
                 outdated: false,
                 importing: false,
+                failed: false,
             },
         );
         Control::Status(ticket, Phase::Reserved)
@@ -775,7 +807,9 @@ fn limited(peer: &str, offer: &Offer, limit: SourceLimit) -> Control {
     match limit {
         _ if offer.limits => Control::Limited(offer.attempt, limit),
         SourceLimit::Waiting(_) => no_slot(offer, 0),
-        SourceLimit::Grants(_) | SourceLimit::Pace(_) => Control::Reject(offer.attempt),
+        SourceLimit::Grants(_) | SourceLimit::Pace(_) | SourceLimit::Room(_) => {
+            Control::Reject(offer.attempt)
+        }
     }
 }
 
@@ -1751,7 +1785,9 @@ impl Reservations {
             if self.waiting.len() >= MAX_WAITING {
                 return Ok(Some(no_slot(&offer, 0)));
             }
+            self.events += 1;
             self.waiting.push_back(Waiting {
+                arrived: self.events,
                 peer: peer.to_owned(),
                 source,
                 offer,

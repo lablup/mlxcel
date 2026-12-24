@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use super::*;
+use crate::distributed::handshake_warn::HANDSHAKE_WARN_PER_WINDOW;
+use crate::distributed::test_log::Log;
 
 /// #2726 item 5: the reconnect backoff sleeps a uniform value in
 /// `[delay / 2, delay]`, so clients refused together spread out.
@@ -413,4 +415,36 @@ fn a_host_is_a_peer_without_its_port() {
     assert_eq!(host("[2001:db8::1]:1"), host("[2001:db8::2]:2"));
     assert_eq!(host("decode-a:1"), host("decode-a:2"));
     assert_ne!(host("decode-a:1"), host("decode-b:1"));
+}
+
+/// A peer that is down costs one line per connect, not one per attempt, and only a
+/// few of them at `warn` (#4386).
+#[tokio::test]
+async fn an_unreachable_peer_does_not_flood_the_log() {
+    const SENDS: usize = 20;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer = listener.local_addr().unwrap().to_string();
+    drop(listener);
+    let (log, guard) = Log::collect();
+    let pool = ConnectionPool::new(PoolConfig {
+        max_reconnect_attempts: 2,
+        reconnect_base_delay: Duration::from_millis(1),
+        ..PoolConfig::default()
+    });
+    for _ in 0..SENDS {
+        assert!(pool.acquire(&peer).await.is_err());
+    }
+    drop(guard);
+    let log = log.text();
+    let lines = |text: &str| log.lines().filter(|l| l.contains(text)).count();
+    assert_eq!(lines("No connection to peer"), SENDS, "{log}");
+    // The budget belongs to the process, and its window can end in this test. Its
+    // summary names no peer.
+    let loud = log
+        .lines()
+        .filter(|l| l.contains("WARN") && l.contains(&peer));
+    assert!(
+        loud.count() <= 2 * HANDSHAKE_WARN_PER_WINDOW as usize,
+        "{log}"
+    );
 }

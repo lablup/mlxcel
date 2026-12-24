@@ -98,6 +98,17 @@ async fn one_source_leaves_connections_to_another() {
     }
 }
 
+/// Without a free file descriptor, in the process or on the host.
+#[cfg(unix)]
+const EXHAUSTED: [i32; 2] = [libc::EMFILE, libc::ENFILE];
+#[cfg(windows)]
+const EXHAUSTED: [i32; 2] = [10024, 10055];
+/// The client is gone, or an argument is invalid.
+#[cfg(unix)]
+const ONE_CLIENT: [i32; 2] = [libc::ECONNABORTED, libc::EINVAL];
+#[cfg(windows)]
+const ONE_CLIENT: [i32; 2] = [10053, 10022];
+
 /// A listener whose next accepts fail.
 struct Failing {
     listener: TcpListener,
@@ -175,7 +186,7 @@ async fn the_accept_loop_waits_out_errors() {
     let _guard = tracing::subscriber::set_default(subscriber);
 
     let start = tokio::time::Instant::now();
-    let mut rig = failing(libc::EMFILE, ERRORS).await;
+    let mut rig = failing(EXHAUSTED[0], ERRORS).await;
     let client = TcpTransport::bind(TcpTransportConfig {
         bind_address: "127.0.0.1:0".to_string(),
         ..Default::default()
@@ -205,7 +216,7 @@ async fn the_accept_loop_waits_out_errors() {
 /// the next one for a moment only. macOS can report it as `EINVAL`.
 #[tokio::test(start_paused = true)]
 async fn an_aborted_connection_hardly_delays_the_next() {
-    for error in [libc::ECONNABORTED, libc::EINVAL] {
+    for error in ONE_CLIENT {
         let start = tokio::time::Instant::now();
         let rig = failing(error, 40).await;
         while rig.calls.load(Ordering::Relaxed) <= 40 {
@@ -218,6 +229,7 @@ async fn an_aborted_connection_hardly_delays_the_next() {
 }
 
 /// A transport raises a low limit on file descriptors, and leaves a high one.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_listener_raises_the_descriptor_limit() {
     let get = || {
@@ -341,7 +353,7 @@ async fn only_tensors_count_as_a_waiting_payload() {
 /// A shutdown in the middle of the wait ends the loop at once.
 #[tokio::test(start_paused = true)]
 async fn a_shutdown_ends_the_wait_after_an_accept_error() {
-    let rig = failing(libc::ENFILE, usize::MAX).await;
+    let rig = failing(EXHAUSTED[1], usize::MAX).await;
     tokio::time::sleep(Duration::from_millis(1)).await;
     assert_eq!(rig.calls.load(Ordering::Relaxed), 1);
     let start = tokio::time::Instant::now();

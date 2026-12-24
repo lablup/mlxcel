@@ -155,6 +155,7 @@ fn classifies_handshake_errors() {
     assert_eq!(HandshakeWarnClass::HandoffPart.to_string(), "handoff-part");
     assert_eq!(HandshakeWarnClass::AcceptError.to_string(), "accept-error");
     assert_eq!(HandshakeWarnClass::SourceLimit.to_string(), "source-limit");
+    assert_eq!(HandshakeWarnClass::Unreachable.to_string(), "unreachable");
 }
 
 /// An authenticated frame of an unknown kind is a diagnostic (a

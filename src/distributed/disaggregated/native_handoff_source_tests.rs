@@ -19,6 +19,7 @@ use super::super::source::PACE_GRACE_SWEEPS;
 use super::parts_tests::bytes;
 use super::tests::{ask, ask_with, prepared, wall};
 use super::*;
+use crate::distributed::test_log::Log;
 
 /// One host with a node per port, and a node on another host.
 fn first(port: u64) -> String {
@@ -339,6 +340,137 @@ fn a_renewed_grant_does_not_keep_the_bytes_from_others() {
     assert_eq!(huge, Some(Control::Reject(200)));
 }
 
+/// A host holds every row and all bytes under one port per row, and renews one
+/// grant per second, each within its grace. What one gives back is not enough for
+/// the reservation of another host, and must not go to the renewal.
+#[test]
+fn staggered_renewals_do_not_keep_a_larger_reservation_out() {
+    const PORTS: u64 = 9;
+    let mut leases = node(4096, PORTS as usize);
+    leases.byte_limit = 10 * PORTS;
+    let renew = |leases: &mut Reservations, id: u64| {
+        ask_with(leases, id, &first(id % PORTS), |o| o.payload_bytes = 10)
+    };
+    for id in 0..PORTS {
+        ticket(renew(&mut leases, id));
+    }
+    let (mut waited, mut served) = (None, 0);
+    for second in 0..60 {
+        if second >= 12 && waited.is_none() {
+            let answer = ask_with(&mut leases, 1000 + second, SECOND, |o| {
+                o.payload_bytes = 11;
+            });
+            assert!(answer.is_none());
+            waited = Some(0);
+        }
+        sweep(&mut leases, |_| 0);
+        renew(&mut leases, PORTS + second);
+        for (peer, answer) in leases.serve_waiting(wall(), Instant::now()) {
+            if peer == SECOND {
+                let ticket = ticket(Some(answer));
+                for phase in [Phase::Imported, Phase::Active, Phase::Released] {
+                    let now = Instant::now();
+                    assert!(leases.transition(SECOND, ticket, phase, now).unwrap());
+                }
+                served += 1;
+                waited = None;
+            }
+        }
+        if let Some(waited) = &mut waited {
+            *waited += 1;
+            assert!(*waited <= 3, "still waiting in second {second}");
+        }
+    }
+    assert!(served >= 12, "{served}");
+}
+
+/// A source whose grant ended early gets behind a reservation that waited by then,
+/// and is served when that one is gone. A source without a failure passes, and an
+/// offer larger than the budget never waits.
+#[test]
+fn a_failed_grant_only_delays_its_source() {
+    // Large enough that a sending peer is never too slow.
+    const PART: u64 = 8 << 20;
+    let part = |leases: &mut Reservations, id, peer: &str| {
+        ask_with(leases, id, peer, |o| o.payload_bytes = PART)
+    };
+    let answered = |leases: &mut Reservations, now| {
+        let answers = leases.serve_waiting(wall(), now).into_iter();
+        let mut answers: Vec<_> = answers
+            .map(|(peer, answer)| match answer {
+                Control::Status(ticket, Phase::Reserved) => (peer, Some(ticket)),
+                Control::Reject(_) => (peer, None),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        answers.sort_by(|(a, _), (b, _)| a.cmp(b));
+        answers
+    };
+    let large = |id, leases: &mut Reservations| {
+        ask_with(leases, id, SECOND, |o| o.payload_bytes = 3 * PART)
+    };
+    for expires in [false, true] {
+        let mut leases = node(4096, 8);
+        leases.byte_limit = 3 * PART;
+        let mut now = Instant::now();
+        ticket(part(&mut leases, 1, "10.0.0.3:1"));
+        let lost = ticket(ask_with(&mut leases, 2, &first(1), |offer| {
+            offer.payload_bytes = PART;
+            if expires {
+                offer.expires_ms -= 28_000;
+            }
+        }));
+        assert!(large(3, &mut leases).is_none());
+        if expires {
+            now += Duration::from_secs(3);
+        } else {
+            leases.control(&first(1), Control::Cancel(lost)).unwrap();
+        }
+        leases.expire(now);
+        let huge = ask_with(&mut leases, 4, "10.0.0.4:1", |o| {
+            o.payload_bytes = 3 * PART + 1
+        });
+        assert_eq!(huge, Some(Control::Reject(4)));
+        for _ in 0..5 {
+            leases.sweep(now, |_| bytes(0));
+        }
+        assert!(part(&mut leases, 5, &first(1)).is_none());
+        assert_eq!(answered(&mut leases, now), [], "{expires}");
+        assert!(part(&mut leases, 6, "10.0.0.5:1").is_none());
+        let passed = answered(&mut leases, now);
+        assert!(matches!(passed.as_slice(), [(peer, Some(_))] if peer == "10.0.0.5:1"));
+
+        // The first grant keeps sending, so the large one never fits. Its next
+        // try is behind the source that failed.
+        for second in 1..=u64::from(MAX_ROW_WAIT_SWEEPS) - 4 {
+            leases.sweep(now, |_| bytes(second << 20));
+        }
+        let after = answered(&mut leases, now);
+        assert!(
+            matches!(after.as_slice(), [(a, Some(_)), (b, None)] if *a == first(1) && b == SECOND),
+            "{after:?}"
+        );
+        assert!(large(7, &mut leases).is_none());
+        assert_eq!(answered(&mut leases, now), []);
+        assert!(leases.failures.is_empty());
+    }
+}
+
+/// A reservation that got a row but no bytes hears that.
+#[test]
+fn a_wait_for_bytes_ends_with_its_reason() {
+    let mut leases = node(4096, 8);
+    leases.byte_limit = 8;
+    ticket(ask(&mut leases, 1, &first(1)));
+    assert!(ask_new(&mut leases, 2, &first(2)).is_none());
+    for second in 0..=u64::from(MAX_ROW_WAIT_SWEEPS) {
+        sweep(&mut leases, |_| second << 20);
+    }
+    let answers = leases.serve_waiting(wall(), Instant::now());
+    let reason = Control::Limited(2, SourceLimit::Room(20));
+    assert_eq!(answers, [(first(2), reason)]);
+}
+
 /// A slow grant gives back its bytes, not only its row, and only to another
 /// source. The node that loses it hears why.
 #[test]
@@ -448,13 +580,13 @@ fn the_pace_starts_at_the_grant() {
 #[test]
 fn a_payload_that_waits_for_the_loop_is_not_slow() {
     const PAYLOAD: u64 = 1 << 20;
-    let is_slow = |arrived: u64, payload: u64| {
+    let is_slow_after = |sweeps: u32, arrived: u64, payload: u64| {
         let mut leases = node(4096, 1);
         ticket(ask_with(&mut leases, 1, &first(1), |offer| {
             offer.payload_bytes = PAYLOAD;
         }));
         leases.note_start(|_| bytes(0));
-        for _ in 0..50 {
+        for _ in 0..sweeps {
             leases.sweep(Instant::now(), |_| Received {
                 bytes: arrived,
                 waiting: true,
@@ -463,40 +595,22 @@ fn a_payload_that_waits_for_the_loop_is_not_slow() {
         }
         !leases.slow().is_empty()
     };
+    let is_slow = |arrived, payload| is_slow_after(40, arrived, payload);
     assert!(!is_slow(PAYLOAD, PAYLOAD));
     // The rest of a payload in parts can be small.
     assert!(!is_slow(PAYLOAD, 1));
     // Control messages, and tensors that are not the payload.
     assert!(is_slow(PAYLOAD / 2, 0));
     assert!(is_slow(PAYLOAD / 2, 1000));
-}
-
-/// Collects the log lines of a test.
-#[derive(Clone, Default)]
-struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Log {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().write(bytes)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    // It could be any frame, so that does not last.
+    assert!(is_slow_after(60, PAYLOAD, PAYLOAD));
 }
 
 /// The operator of the decode node sees who meets a limit.
 #[test]
 fn refusals_by_a_limit_are_logged() {
-    let log = Log::default();
-    let writer = log.clone();
     // The lines beyond the budget of the process are at debug.
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::DEBUG)
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let guard = tracing::subscriber::set_default(subscriber);
+    let (log, guard) = Log::collect();
     let mut leases = node(4, 8);
     for id in 1..=4 {
         ask(&mut leases, id, &first(id));
@@ -505,7 +619,7 @@ fn refusals_by_a_limit_are_logged() {
         let _ = leases.cancel_router(&first(id), &key);
     }
     drop(guard);
-    let log = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+    let log = log.text();
     for text in ["native handoff refused", "router cancellation ignored"] {
         let lines: Vec<_> = log.lines().filter(|l| l.contains(text)).collect();
         assert!(

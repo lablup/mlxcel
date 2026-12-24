@@ -602,6 +602,55 @@ fn a_node_on_another_host_gets_a_slot_from_a_slow_one() {
     });
 }
 
+/// What arrives right after a grant counts for its pace, although the first sweep
+/// comes later: for a grant given at once and for one after a wait. The peers read
+/// the grant only once their bytes have arrived.
+#[test]
+fn bytes_before_the_first_sweep_keep_a_grant() {
+    const PAYLOAD: u64 = 1 << 20;
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut scheduler = cycle_llama_scheduler_for_tests();
+    let kv = long_prefilled(&mut scheduler);
+    run_paused(async {
+        let net = MockRouter::default();
+        let router = endpoint(&net, "router").await;
+        let other = endpoint(&net, "10.0.0.2:1").await;
+        let early = endpoint(&net, &on_host(50)).await;
+        let mut holders = Vec::new();
+        for id in 1..=ROWS {
+            let one_slot = MockTransportConfig {
+                channel_buffer: 1,
+                ..Default::default()
+            };
+            let holder = MockTransport::new(on_host(id), net.clone(), one_slot).await;
+            let filler = Control::Probe(0).encode().unwrap();
+            router.send(&on_host(id), filler).await.unwrap();
+            holders.push(holder);
+        }
+        beside(&net, &mut scheduler, native(FRAME), async {
+            let epoch = epoch(&other).await;
+            ask(&early, epoch, 50, &kv, true).await;
+            let ticket = granted(&early).await;
+            for (id, holder) in (1..).zip(&holders) {
+                ask_with(holder, epoch, id, &kv, |o| o.payload_bytes = PAYLOAD).await;
+                if id == ROWS {
+                    let cancel = Control::Cancel(ticket).encode().unwrap();
+                    early.send("decode", cancel).await.unwrap();
+                }
+                // The grant waits for room at its peer.
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                net.trickle(&on_host(id), "decode", PAYLOAD);
+                assert!(matches!(next_control(holder).await, Control::Probe(0)));
+                granted(holder).await;
+            }
+            ask(&other, epoch, 60, &kv, true).await;
+            let answer = tokio::time::timeout(Duration::from_secs(15), other.recv());
+            assert!(answer.await.is_err(), "a grant was too slow");
+        })
+        .await;
+    });
+}
+
 /// A stop and a router cancellation refuse a waiting reservation at once.
 #[test]
 fn a_waiting_reservation_hears_a_cancellation_and_a_stop() {
