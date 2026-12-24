@@ -16,10 +16,7 @@ use super::task_failure;
 
 #[tokio::test]
 async fn a_generation_task_panic_message_stays_out_of_the_response() {
-    let join_err = tokio::task::spawn_blocking(|| panic!("internal detail"))
-        .await
-        .expect_err("the task panicked");
-    assert!(join_err.to_string().contains("internal detail"));
+    let join_err = crate::server::panic_report::tests::panicked_task().await;
     let response = crate::server::routes::generation_error_to_response(task_failure(&join_err));
     assert_eq!(
         response.status,

@@ -107,8 +107,17 @@ fn llama4_plan_has_moe() {
     let plan = generate_shard_plan("llama4", 48, &config).unwrap();
     assert_eq!(plan.architecture, "llama4");
     assert_has_attention_plans(&plan);
-    // Has both dense FFN and MoE expert plans
-    assert_has_ffn_plans(&plan);
+    // The dense layers keep their FFN under `feed_forward`, as the MoE layers do.
+    for (proj, strategy) in [
+        ("gate_proj", ShardStrategy::ColumnParallel),
+        ("up_proj", ShardStrategy::ColumnParallel),
+        ("down_proj", ShardStrategy::RowParallel),
+    ] {
+        let dense = plan.plan_for_weight(&format!("model.layers.0.feed_forward.{proj}.weight"));
+        assert_eq!(dense.expect("dense FFN plan").strategy, strategy);
+        let mlp = plan.plan_for_weight(&format!("model.layers.0.mlp.{proj}.weight"));
+        assert!(mlp.is_none(), "Llama 4 has no `mlp`");
+    }
     // MoE expert plan present
     let expert = plan.plan_for_weight("model.layers.0.feed_forward.experts");
     assert!(expert.is_some());

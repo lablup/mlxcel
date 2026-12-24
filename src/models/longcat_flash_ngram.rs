@@ -36,6 +36,7 @@ use mlxcel_core::layers::{
 use mlxcel_core::utils::{slice_axis, stack_arrays};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
+use mlxcel_model_spec::mla::LATENT_NORM_EPS;
 use serde::Deserialize;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -539,7 +540,7 @@ impl LongcatFlashMLA {
             let q_a =
                 UnifiedLinear::from_weights(weights, &format!("{prefix}.q_a_proj"), gs, bits)?;
             let q_a_norm_w = get_weight_copy(weights, &format!("{prefix}.q_a_layernorm.weight"))?;
-            let q_a_norm = RMSNorm::new(q_a_norm_w, args.rms_norm_eps);
+            let q_a_norm = RMSNorm::new(q_a_norm_w, LATENT_NORM_EPS);
             let q_b =
                 UnifiedLinear::from_weights(weights, &format!("{prefix}.q_b_proj"), gs, bits)?;
             (Some(q_a), Some(q_a_norm), Some(q_b), None)
@@ -555,7 +556,7 @@ impl LongcatFlashMLA {
             bits,
         )?;
         let kv_a_norm_w = get_weight_copy(weights, &format!("{prefix}.kv_a_layernorm.weight"))?;
-        let kv_a_layernorm = RMSNorm::new(kv_a_norm_w, args.rms_norm_eps);
+        let kv_a_layernorm = RMSNorm::new(kv_a_norm_w, LATENT_NORM_EPS);
 
         // MLA: embed_q and unembed_out (decomposed from kv_b_proj by sanitize_weights)
         let (embed_q, unembed_out) = MultiLinear::load_mla_pair(

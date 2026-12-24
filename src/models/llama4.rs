@@ -273,7 +273,15 @@ pub struct TextArgs {
     pub head_dim: usize,
     pub max_position_embeddings: usize,
     pub attention_chunk_size: usize,
+
+    /// Without `moe_layers`, every this-many-th layer is MoE; 0 makes none.
+    #[serde(default = "default_interleave_moe_layer_step")]
     pub interleave_moe_layer_step: usize,
+
+    /// The MoE layers' indices; the others are dense.
+    #[serde(default)]
+    pub moe_layers: Option<Vec<u64>>,
+
     pub num_local_experts: usize,
     pub num_experts_per_tok: usize,
 
@@ -329,6 +337,10 @@ pub(crate) struct LayerSchedule {
 
 mlxcel_core::impl_rope_lifting_deserialize!(TextArgs);
 
+fn default_interleave_moe_layer_step() -> usize {
+    1
+}
+
 fn default_rope_theta() -> f32 {
     500000.0
 }
@@ -370,11 +382,28 @@ impl TextArgs {
         let chunked = chunked_layers(layer_types.as_deref(), &uses_rope)?;
         match (uses_rope.get(layer_idx), chunked.get(layer_idx)) {
             (Some(&uses_rope), Some(&chunked)) => Ok(LayerSchedule { uses_rope, chunked }),
-            _ => Err(format!(
-                "Llama 4 layer {layer_idx} is outside num_hidden_layers = {}",
-                self.num_hidden_layers
-            )),
+            _ => Err(self.layer_out_of_range(layer_idx)),
         }
+    }
+
+    /// Whether layer `layer_idx` is a MoE layer, by the rule the OpenXLA
+    /// reader shares ([`mlxcel_model_spec::llama4::moe_layer_mask`]).
+    pub(crate) fn is_moe_layer(&self, layer_idx: usize) -> Result<bool, String> {
+        mlxcel_model_spec::llama4::moe_layer_mask(
+            self.moe_layers.as_deref(),
+            self.interleave_moe_layer_step,
+            self.num_hidden_layers,
+        )?
+        .get(layer_idx)
+        .copied()
+        .ok_or_else(|| self.layer_out_of_range(layer_idx))
+    }
+
+    fn layer_out_of_range(&self, layer_idx: usize) -> String {
+        format!(
+            "Llama 4 layer {layer_idx} is outside num_hidden_layers = {}",
+            self.num_hidden_layers
+        )
     }
 }
 
@@ -1179,7 +1208,6 @@ pub struct Llama4CxxModel {
     pub norm: RMSNorm,
     pub lm_head: UnifiedLinear,
     pub attention_chunk_size: usize,
-    pub interleave_moe_layer_step: usize,
 }
 
 impl Llama4CxxModel {
@@ -1488,7 +1516,6 @@ impl Llama4CxxModel {
             norm,
             lm_head,
             attention_chunk_size: args.attention_chunk_size,
-            interleave_moe_layer_step: args.interleave_moe_layer_step,
         })
     }
 
@@ -1552,13 +1579,7 @@ impl TransformerBlock {
         // Load attention
         let self_attn = CxxAttention::from_weights(weights, args, &prefix, layer_idx)?;
 
-        // Load feed-forward (MLP or MoE based on layer index)
-        // Python: is_moe_layer = (layer_idx % step) == (step - 1)
-        // For step=1: all layers are MoE
-        // For step=4: layers 3, 7, 11, ... are MoE
-        let is_moe_layer =
-            (layer_idx % args.interleave_moe_layer_step) == (args.interleave_moe_layer_step - 1);
-        let feed_forward = if is_moe_layer {
+        let feed_forward = if args.is_moe_layer(layer_idx)? {
             FeedForward::MoE(MoE::from_weights(weights, args, &prefix)?)
         } else {
             FeedForward::Dense(MLP::from_weights(weights, args, &prefix)?)
@@ -1628,13 +1649,14 @@ impl CxxAttention {
 }
 
 impl MLP {
-    /// Load MLP from weights
+    /// Load a dense layer's MLP from weights. Checkpoints keep it under
+    /// `feed_forward`, the name a MoE layer's block has too.
     pub fn from_weights(
         weights: &WeightMap,
         args: &TextArgs,
         prefix: &str,
     ) -> Result<Self, String> {
-        let mlp_prefix = format!("{}.mlp", prefix);
+        let mlp_prefix = format!("{prefix}.{}", mlxcel_model_spec::llama4::FEED_FORWARD);
 
         Ok(Self {
             gate_proj: load_quantized_linear(weights, &format!("{}.gate_proj", mlp_prefix), args)?,

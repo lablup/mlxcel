@@ -32,6 +32,7 @@ pub mod benchmark;
 pub mod coordinator;
 pub mod decode_scheduler;
 pub mod handoff_impl;
+mod handoff_parts;
 mod native_handoff;
 mod nixl;
 pub(crate) use native_handoff::Checkpoint;

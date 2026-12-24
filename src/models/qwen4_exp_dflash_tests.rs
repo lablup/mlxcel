@@ -22,6 +22,8 @@
 //! the drafter that tensor, `[1, L, hidden]`, and not the tensor of a
 //! neighbouring layer or the pre-mixer streams.
 
+use std::sync::atomic::AtomicBool;
+
 use mlxcel_core::{MlxArray, UniquePtr, dtype};
 
 use super::super::parity_tests::{fixture, tiny_model};
@@ -136,13 +138,16 @@ fn every_burst_path_captures_the_mixer_over_the_tap_layer_output() {
 
     // One-pass prefill of the head.
     let mut caches = model.make_dflash_caches();
-    let out = model.dflash_prefill(
-        &ids(&tokens[..head]),
-        &mut caches,
-        &TAPS,
-        0,
-        PrefillSplits::NONE,
-    );
+    let out = model
+        .dflash_prefill(
+            &ids(&tokens[..head]),
+            &mut caches,
+            &TAPS,
+            0,
+            PrefillSplits::NONE,
+            &AtomicBool::new(false),
+        )
+        .expect("not cancelled");
     assert_eq!(
         mlxcel_core::array_shape(&out.hidden_states[0]),
         vec![1, head as i32, hidden]
@@ -155,13 +160,16 @@ fn every_burst_path_captures_the_mixer_over_the_tap_layer_output() {
 
     // Chunked prefill: the pieces concatenate to the same rows.
     let mut chunked = model.make_dflash_caches();
-    let out = model.dflash_prefill(
-        &ids(&tokens[..head]),
-        &mut chunked,
-        &TAPS,
-        8,
-        PrefillSplits::NONE,
-    );
+    let out = model
+        .dflash_prefill(
+            &ids(&tokens[..head]),
+            &mut chunked,
+            &TAPS,
+            8,
+            PrefillSplits::NONE,
+            &AtomicBool::new(false),
+        )
+        .expect("not cancelled");
     assert_taps_match(
         "chunked prefill",
         &out.hidden_states,
@@ -169,13 +177,16 @@ fn every_burst_path_captures_the_mixer_over_the_tap_layer_output() {
     );
 
     // A single-row step after the prefill.
-    let step = model.dflash_prefill(
-        &ids(&tokens[head..head + 1]),
-        &mut chunked,
-        &TAPS,
-        0,
-        PrefillSplits::NONE,
-    );
+    let step = model
+        .dflash_prefill(
+            &ids(&tokens[head..head + 1]),
+            &mut chunked,
+            &TAPS,
+            0,
+            PrefillSplits::NONE,
+            &AtomicBool::new(false),
+        )
+        .expect("not cancelled");
     let at = head as i32;
     assert_taps_match(
         "single-row step",
@@ -221,7 +232,16 @@ fn a_limited_prefill_captures_only_the_newest_rows() {
     let all = reference(&model, &tokens);
     let mut caches = model.make_dflash_caches();
     model.limit_dflash_prefill_capture(&mut caches, 10);
-    let out = model.dflash_prefill(&ids(&tokens), &mut caches, &TAPS, 8, PrefillSplits::NONE);
+    let out = model
+        .dflash_prefill(
+            &ids(&tokens),
+            &mut caches,
+            &TAPS,
+            8,
+            PrefillSplits::NONE,
+            &AtomicBool::new(false),
+        )
+        .expect("not cancelled");
     assert_eq!(mlxcel_core::array_shape(&out.hidden_states[0])[1], 10);
     assert_taps_match(
         "windowed prefill",
@@ -239,13 +259,16 @@ fn rollback_through_the_verify_output_matches_a_run_without_the_rejected_rows() 
     let tokens = prompt(30);
     let head = 21;
     let mut caches = model.make_dflash_caches();
-    let _ = model.dflash_prefill(
-        &ids(&tokens[..head]),
-        &mut caches,
-        &TAPS,
-        0,
-        PrefillSplits::NONE,
-    );
+    let _ = model
+        .dflash_prefill(
+            &ids(&tokens[..head]),
+            &mut caches,
+            &TAPS,
+            0,
+            PrefillSplits::NONE,
+            &AtomicBool::new(false),
+        )
+        .expect("not cancelled");
     let rejected = [5, 9, 11];
     let block = [
         tokens[head],
@@ -269,4 +292,32 @@ fn rollback_through_the_verify_output_matches_a_run_without_the_rejected_rows() 
     ));
     let diff = rel_diff(&next.logits, &expected);
     assert!(diff <= RTOL, "post-rollback logits differ by {diff}");
+}
+
+/// A cancelled request's prefill forwards no further piece (issue #4354), for
+/// a prompt of several pieces and for one of a single piece.
+#[test]
+fn a_cancelled_prefill_stops_at_the_next_piece() {
+    use crate::models::prefill_test_support::{
+        assert_prefill_stops_between_pieces, take_prefill_forwards,
+    };
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let model = tiny_model(&fixture("model"));
+    let tokens = prompt(23);
+    let run = |tokens: &[i32], cancel: &AtomicBool| {
+        let mut caches = model.make_dflash_caches();
+        model
+            .dflash_prefill(
+                &ids(tokens),
+                &mut caches,
+                &TAPS,
+                8,
+                PrefillSplits::NONE,
+                cancel,
+            )
+            .is_some()
+    };
+    assert_prefill_stops_between_pieces(&[8, 8, 7], |cancel| run(&tokens, cancel));
+    assert!(!run(&tokens[..4], &AtomicBool::new(true)), "one piece");
+    assert!(take_prefill_forwards().is_empty(), "one piece");
 }

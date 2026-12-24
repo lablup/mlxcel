@@ -86,7 +86,8 @@ impl Drop for DecodeLookaheadAppendScope {
 /// whether a forward has to capture what a rollback over its accepted prefix
 /// needs; a plain prefill or decode step does not pay for that capture.
 ///
-/// Used by: `qwen4_exp` (`forward_sequence_hidden`, issue #2880).
+/// Used by: `qwen4_exp` (`forward_sequence_hidden`, issue #2880), and Phi3 and
+/// PhiMoE (`SuRope::qkv_per_table`, issue #4371).
 pub fn speculative_append_active() -> bool {
     SPECULATIVE_APPEND.with(Cell::get)
 }

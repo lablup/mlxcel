@@ -66,7 +66,10 @@ impl BatchScheduler {
         max_batch_prefill: usize,
         decode_storage_backend: DecodeStorageBackend,
     ) -> Self {
-        let generation_stream = new_thread_local_generation_stream();
+        // The model worker builds a scheduler per idle-sleep wake on a thread
+        // that lives as long as the server, so a fresh handle here would leave
+        // a stream behind each time (#4357).
+        let generation_stream = shared_thread_local_generation_stream();
         let max_batch_size = max_batch_size.max(1);
         let effective_decode_storage = effective_decode_storage_backend(
             decode_storage_backend,
@@ -212,7 +215,8 @@ impl BatchScheduler {
             speculative_slice_backlog: std::collections::VecDeque::new(),
             speculative_slice_grant_slices: 0,
             speculative_slice_grant_budget: 0,
-            paged_handoff_geometry: None,
+            handoff_shape: None,
+            pending_import: None,
             decode_lookahead: None,
             step_inputs: Default::default(),
             decode_padding: mlxcel_core::step_inputs::padding_enabled(),

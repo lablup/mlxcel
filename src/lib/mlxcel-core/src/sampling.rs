@@ -380,7 +380,8 @@ pub fn sample_token_optimized(
 /// Always the unkeyed draw; [`sample_seed_rows_keyed`] is the variant every
 /// burst calls, and it falls back here for a sampler outside the keyed scope.
 ///
-/// Used by: [`sample_seed_rows_keyed`] (rows outside the keyed scope)
+/// Used by: [`sample_seed_rows_keyed`] and [`sample_seed_rows_alone`] (rows
+/// outside the keyed scope)
 pub fn sample_seed_rows(
     logits: &MlxArray,
     sampler: &SamplingConfig,
@@ -408,8 +409,8 @@ pub fn sample_seed_rows(
 /// rows are built lazily and read back with one evaluation. Every other
 /// sampler takes [`sample_seed_rows`] unchanged.
 ///
-/// Used by: the batched DFlash burst (`dflash_target`), the batched Gemma 4
-/// MTP target seed (#4154)
+/// Used by: [`sample_seed_rows_alone`], the DFlash row window (`dflash_rows`),
+/// the batched Gemma 4 MTP target seed (#4154)
 pub fn sample_seed_rows_keyed(
     logits: &MlxArray,
     sampler: &SamplingConfig,
@@ -432,6 +433,34 @@ pub fn sample_seed_rows_keyed(
     let tokens = crate::ops::concatenate_many(&refs, 0);
     ffi::eval(&tokens);
     crate::drafter::dflash::materialize_argmax_i32_vec(&tokens, prompts.len())
+}
+
+/// [`sample_seed_rows_keyed`] for a window whose rows must each take the first
+/// token they would take alone (issue #4356).
+///
+/// A seeded sampler outside the keyed scope (a truncation filter) reads the
+/// global key sequence, and one draw for the whole window would give a row the
+/// noise of its place in it. Such rows are drawn one by one, each after the
+/// sequence is restarted from the seed, as a B = 1 burst and plain decode do.
+/// Every other sampler takes [`sample_seed_rows_keyed`] unchanged.
+///
+/// Used by: the batched DFlash burst (`run_dflash_batched_on_target`)
+pub fn sample_seed_rows_alone(
+    logits: &MlxArray,
+    sampler: &SamplingConfig,
+    prompts: &[Vec<i32>],
+) -> Vec<i32> {
+    if sampler.seed.is_none() || !crate::sampling_keyed::draws_from_key_sequence(sampler) {
+        return sample_seed_rows_keyed(logits, sampler, prompts);
+    }
+    (0..)
+        .zip(prompts)
+        .flat_map(|(row, prompt)| {
+            let logits = crate::utils::slice_axis(logits, 0, row, row + 1);
+            crate::generation_policy::seed_rng_if_needed(sampler);
+            sample_seed_rows(&logits, sampler, std::slice::from_ref(prompt))
+        })
+        .collect()
 }
 
 /// Incremental-state variant of [`sample_token_optimized`].
@@ -1911,7 +1940,8 @@ pub(crate) fn apply_repetition_penalty(
 /// feeds it here directly. Both produce byte-identical logits for the same
 /// history because `take_along_axis`/`put_along_axis` over the same unique
 /// index set apply the identical per-element ops, and the set of unique ids is
-/// independent of how it was assembled.
+/// independent of how it was assembled. Ids outside the vocabulary are skipped,
+/// as the other penalties do: MLX does not check the indices.
 ///
 /// Used by: apply_repetition_penalty (rebuild path), SamplerState::apply_repetition (incremental path)
 pub(crate) fn apply_repetition_penalty_sorted(
@@ -1919,6 +1949,10 @@ pub(crate) fn apply_repetition_penalty_sorted(
     seen_sorted: &[i32],
     penalty: f32,
 ) -> UniquePtr<MlxArray> {
+    let vocab = ffi::array_shape(logits).last().copied().unwrap_or(0);
+    let first = seen_sorted.partition_point(|&id| id < 0);
+    let end = seen_sorted.partition_point(|&id| id < vocab);
+    let seen_sorted = &seen_sorted[first..end.max(first)];
     if seen_sorted.is_empty() {
         return ffi::copy(logits);
     }
@@ -3486,6 +3520,24 @@ mod tests {
         assert_eq!(logit_at(&result, 0), 1.0);
         assert_eq!(logit_at(&result, 1), 1.0);
         assert_eq!(logit_at(&result, 3), 1.5);
+    }
+
+    /// Ids outside the vocabulary never reach the scatter: with only such ids
+    /// the logits come back untouched, and next to valid ids they change nothing.
+    #[test]
+    fn apply_repetition_penalty_skips_ids_outside_the_vocabulary() {
+        let logits = ffi::from_slice_f32(&[1.0, 2.0, -1.0, 3.0, -2.0], &[1, 5]);
+        let outside = [i32::MIN, -1, 5, i32::MAX];
+        assert_penalty_logits_equal(
+            &apply_repetition_penalty(&logits, &outside, 2.0),
+            &logits,
+            "only ids outside",
+        );
+        assert_penalty_logits_equal(
+            &apply_repetition_penalty(&logits, &[i32::MIN, -1, 0, 4, 5, i32::MAX], 2.0),
+            &apply_repetition_penalty(&logits, &[0, 4], 2.0),
+            "ids outside beside valid ids",
+        );
     }
 
     #[test]

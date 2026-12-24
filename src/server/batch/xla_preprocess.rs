@@ -18,12 +18,12 @@
 //! scheduler only enqueues bounded jobs and polls owned `PreparedPrefill`
 //! results, so image decoding/vision execution cannot stall active decode rows.
 
-use std::any::Any;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 
+use crate::server::panic_report::{panic_text, report_panic};
 use crate::{
     HostMultimodalPreprocessor, XlaVisionBackend, load_xla_image_preprocessor,
     server::model_provider::model_worker::decode_request_images,
@@ -104,7 +104,7 @@ impl ImagePreprocessStage {
                     Err(payload) => {
                         let _ = ready_tx.send(Err(format!(
                             "OpenXLA image preprocessor panicked during startup: {}",
-                            panic_message(payload.as_ref())
+                            panic_text(payload.as_ref())
                         )));
                         return;
                     }
@@ -200,21 +200,13 @@ fn process_job(
         match prepared {
             Ok(Ok(prepared)) => ImagePreprocessOutcome::Prepared(prepared),
             Ok(Err(error)) => ImagePreprocessOutcome::Failed(error),
-            Err(payload) => ImagePreprocessOutcome::Failed(format!(
-                "image preprocessing panicked: {}",
-                panic_message(payload.as_ref())
+            Err(payload) => ImagePreprocessOutcome::Failed(report_panic(
+                "image preprocessing",
+                payload.as_ref(),
             )),
         }
     };
     ImagePreprocessResult { job_id, outcome }
-}
-
-fn panic_message(payload: &(dyn Any + Send)) -> &str {
-    payload
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("unknown panic")
 }
 
 #[cfg(test)]
@@ -338,6 +330,39 @@ mod tests {
         };
         assert_eq!(prepared.token_ids, vec![1, -200, -200, 2]);
         assert_eq!(prepared.sequence_len, 4);
+    }
+
+    struct PanickingPreprocessor;
+
+    impl HostMultimodalPreprocessor for PanickingPreprocessor {
+        fn prepare(
+            &self,
+            _: &[i32],
+            _: &[DynamicImage],
+        ) -> Result<PreparedPrefill, HostPreprocessorError> {
+            panic!("synthetic vision failure")
+        }
+    }
+
+    #[test]
+    fn a_panic_fails_its_job_without_the_panic_message() {
+        let stage = ImagePreprocessStage::spawn_with_loader(1, || {
+            Ok(Some(Box::new(PanickingPreprocessor)))
+        })
+        .unwrap()
+        .unwrap();
+        // The second job shows that the thread survives the first.
+        for job_id in [1, 2] {
+            stage
+                .try_submit(job(job_id, 1, Arc::new(AtomicBool::new(false))))
+                .unwrap();
+            let result = receive(&stage);
+            assert_eq!(result.job_id, job_id);
+            let ImagePreprocessOutcome::Failed(error) = result.outcome else {
+                panic!("a panicking job must fail");
+            };
+            assert_eq!(error, "the image preprocessing failed");
+        }
     }
 
     #[test]

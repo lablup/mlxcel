@@ -575,6 +575,16 @@ fn load_mistral3_llama_directory_variant(path_str: &str) -> Result<LoadedModel> 
     )?))
 }
 
+/// The prefix a Mistral 3 wrapper checkpoint stores its decoder under. Nothing
+/// strips it on the pre-loaded-weights route.
+fn wrapper_language_prefix(weights: &WeightMap) -> &'static str {
+    if weights.contains_key("language_model.model.embed_tokens.weight") {
+        "language_model."
+    } else {
+        ""
+    }
+}
+
 fn load_llama_family_from_weights(
     model_type: ModelType,
     model_path: &Path,
@@ -582,13 +592,22 @@ fn load_llama_family_from_weights(
     config: &serde_json::Value,
     weights: &mut WeightMap,
 ) -> Result<LoadedModel> {
+    // This route holds the FP8 planes as raw bytes, and adapters may already be
+    // fused into them, so the rewrite the directory route runs comes too late.
+    if model_type == ModelType::Mistral3 && models::per_tensor_fp8_declared(config) {
+        anyhow::bail!(
+            "a per-tensor FP8 Mistral 3 checkpoint cannot be loaded with LoRA adapters; \
+             use a float or MLX-quantized export of it"
+        );
+    }
+
     if model_type == ModelType::Mistral3 && is_ministral3_config(config) {
-        let text_config = config
-            .get("text_config")
-            .ok_or_else(|| anyhow::anyhow!("Missing text_config for Ministral3"))?;
-        let args: models::ministral3::ModelArgs = serde_json::from_value(text_config.clone())
+        let text_config = models::ministral3::wrapper_text_config(config)
+            .map_err(|err| anyhow::anyhow!("{}", err))?;
+        let args: models::ministral3::ModelArgs = serde_json::from_value(text_config)
             .map_err(|err| anyhow::anyhow!("Failed to parse text_config: {}", err))?;
-        let model = models::Ministral3Model::from_weights(weights, &args)
+        let prefix = wrapper_language_prefix(weights);
+        let model = models::Ministral3Model::from_weights_with_prefix(weights, &args, prefix)
             .map_err(|err| anyhow::anyhow!("{}", err))?;
         return Ok(LoadedModel::Ministral3(models::Ministral3Wrapper::new(
             model,
@@ -596,14 +615,14 @@ fn load_llama_family_from_weights(
     }
 
     if model_type == ModelType::Mistral3 && is_mistral4_config(config) {
-        let text_config = config
-            .get("text_config")
-            .ok_or_else(|| anyhow::anyhow!("Missing text_config for Mistral4"))?;
-        let args: models::mistral4::Mistral4Config = serde_json::from_value(text_config.clone())
-            .map_err(|err| anyhow::anyhow!("Failed to parse text_config: {}", err))?;
-        models::mistral4::sanitize_weights(weights, &args, "")
+        let text_config = models::mistral4::wrapper_text_config(config)
             .map_err(|err| anyhow::anyhow!("{}", err))?;
-        let model = models::Mistral4Model::from_weights(weights, &args)
+        let args: models::mistral4::Mistral4Config = serde_json::from_value(text_config)
+            .map_err(|err| anyhow::anyhow!("Failed to parse text_config: {}", err))?;
+        let prefix = wrapper_language_prefix(weights);
+        models::mistral4::sanitize_weights(weights, &args, prefix)
+            .map_err(|err| anyhow::anyhow!("{}", err))?;
+        let model = models::Mistral4Model::from_weights_with_prefix(weights, &args, prefix)
             .map_err(|err| anyhow::anyhow!("{}", err))?;
         return Ok(LoadedModel::Mistral4(model));
     }

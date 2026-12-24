@@ -32,6 +32,7 @@ use crate::multimodal::video::{PrivateTempDir, VideoSource, is_video_file};
 
 use super::media_net;
 use super::media_root;
+use super::panic_report::report_join_error;
 use super::types::ChatCompletionRequest;
 use super::types::request::{InputAudio, VideoUrl};
 
@@ -1839,6 +1840,14 @@ pub(super) fn media_client_builder() -> reqwest::ClientBuilder {
         .dns_resolver(std::sync::Arc::new(media_net::PolicyResolver))
 }
 
+/// The error of an extra CA certificate task that did not return. The image
+/// routes print the whole error chain to the client, so the panic message must
+/// not be in any part of it.
+fn extra_certs_task_failure(err: &tokio::task::JoinError) -> anyhow::Error {
+    anyhow!(report_join_error("extra CA certificate load", err))
+        .context("extra CA cert loader task panicked")
+}
+
 /// Returns the shared image/media-fetch client, or an error if
 /// `MLXCEL_EXTRA_CA_CERTS` is set but invalid.
 ///
@@ -1890,7 +1899,7 @@ async fn http_image_client() -> Result<&'static reqwest::Client> {
                 crate::downloader::load_extra_ca_certificates()
             })
             .await
-            .context("extra CA cert loader task panicked")??;
+            .map_err(|err| extra_certs_task_failure(&err))??;
             for cert in extra_certs {
                 builder = builder.add_root_certificate(cert);
             }
