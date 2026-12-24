@@ -4998,6 +4998,7 @@ fn emit_decode_ragged_impl(
     let mut b = Builder::new()
         .with_precision(precision)
         .with_projection_layout(c.projection_layout)
+        .with_detached_shared_projections(c.detach_shared_projections)
         .with_native_proj(native.is_some());
     let (decls, a) = build_ragged_arg_schema(&mut b, c, bsz);
     let k = emit_consts(&mut b, c);

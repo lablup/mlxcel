@@ -198,8 +198,7 @@ pub(crate) use molmo_xla::load_molmo_host_preprocessor;
 #[cfg(feature = "xla-iree")]
 pub(crate) use molmo_xla::load_molmo_iree_host_preprocessor;
 pub(crate) use muse_glimmer::{
-    ensure_supported_muse_weight_map, load_muse_glimmer_text, load_muse_glimmer_vlm,
-    normalize_muse_glimmer_weights,
+    load_muse_glimmer_text, load_muse_glimmer_text_model, load_muse_glimmer_vlm,
 };
 pub(crate) use nemotron_h_nano_omni::load_nemotron_h_nano_omni_vlm;
 pub(crate) use nemotron_parse::{load_nemotron_parse_v35, load_nemotron_parse_vlm};
@@ -334,7 +333,9 @@ pub(crate) fn load_vlm_weights_common(
 /// (for example Qwen3-Omni speech output) that live in the same checkpoint but
 /// must not retain the entire text/vision weight map while loading.
 ///
-/// Used by: Qwen3-Omni speech-output loader (`load_qwen3_omni_speech`).
+/// Used by: Qwen3-Omni speech-output loader (`load_qwen3_omni_speech`), Muse
+/// Glimmer (VLM, text serving and `MuseGlimmerTextModel::load`), MiMo-V2,
+/// Granite Docling.
 pub(crate) fn load_vlm_weights_common_filtered<F>(
     model_path: &Path,
     transform: Option<&dyn mlxcel_core::weights::WeightTransform>,

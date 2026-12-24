@@ -1047,6 +1047,12 @@ pub struct Config {
     /// the engine that emits the graph: the single-sequence session loads
     /// `InOut`, the continuous-batching engine keeps the checkpoint's `OutIn`.
     pub projection_layout: ProjectionLayout,
+    /// Whether the ragged decode keeps the element-wise consumers of a shared
+    /// projection out of its dispatch (issue #4406). Only the RWKV7 time mix
+    /// reads it. Set by the continuous-batching engine on Metal
+    /// ([`Self::set_ragged_device`]); off for every parsed config, so every
+    /// other target's graph stays byte-identical.
+    pub detach_shared_projections: bool,
     /// Whether the graph declares the checkpoint's packed 4-bit projection
     /// tensors instead of f16-resident weights (issues #516 / #2889). Set by
     /// the loader from `MLXCEL_XLA_QUANT`; off for every test config, so the
@@ -1255,6 +1261,7 @@ impl Config {
             fused_gate_up: false,
             phi4_lora: None,
             projection_layout: ProjectionLayout::OutIn,
+            detach_shared_projections: false,
             packed_args: false,
             packed_experts: false,
             packed_expert_specs: PackedExpertSpecs::new(),
@@ -2526,6 +2533,7 @@ impl Config {
             fused_gate_up,
             phi4_lora,
             projection_layout: ProjectionLayout::OutIn,
+            detach_shared_projections: false,
             packed_args: false,
             packed_experts: false,
             packed_expert_specs: PackedExpertSpecs::new(),
@@ -2584,6 +2592,12 @@ impl Config {
         // An mlx conversion of a gated-delta model has its norms pre-shifted.
         super::recurrent_checkpoint::adopt_delta_norm_layout(&mut config, model_dir)?;
         Ok(config)
+    }
+
+    /// Shape the ragged decode graph for the HAL `device` that will run it. Only
+    /// Metal differs (issue #4406, [`Self::detach_shared_projections`]).
+    pub(crate) fn set_ragged_device(&mut self, device: &str) {
+        self.detach_shared_projections = device == "metal";
     }
 
     /// Select the static sequence shape used by all emitted graphs and caches.
