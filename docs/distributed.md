@@ -595,7 +595,7 @@ its sender is not a configured peer (`router-drop`), a capacity refusal
 the connection pool is retrying (`at-capacity`), an error of the listener
 itself, such as no free file descriptor, after which it tries again twice a
 second (`accept-error`), a KV handoff or its cancellation that a limit per source
-refused (`source-limit`), a peer that takes no connection after all attempts
+refused (`source-limit`), a peer that takes no connection
 (`unreachable`), and an activation or
 activation failure a pipeline stage dropped because nobody prepared its
 sequence there or it carried no reply nonce (`stage-drop`). Each class may log 5
@@ -958,7 +958,9 @@ Plan for these when prompts are long:
   order. A reservation that does not fit yet lets others pass, but not those of an
   address that lost a handoff since that reservation came, for example through a
   cancellation. Such an address waits until the earlier reservation is served or
-  gives up, at most about 20 seconds. A
+  gives up, at most about 20 seconds, and is refused if its own wait ends first.
+  Each grant has about 10 seconds before its pace counts, so a faulty node that
+  reserves again and again without sending KV still slows the others down. A
   prefill node serves one request at a time, so one that waits holds up the
   requests behind it. The 55 seconds start before the reservation, so a transfer
   that waited 20 seconds has 35 left. A slot that frees up after more than 20

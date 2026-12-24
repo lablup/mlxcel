@@ -377,6 +377,7 @@ impl ConnectionPool {
     /// Open a new TCP connection with exponential-backoff retry.
     async fn connect_with_retry(&self, peer: &str) -> Result<ProtectedStream> {
         let mut delay = self.config.reconnect_base_delay;
+        let mut warned = false;
 
         for attempt in 0..=self.config.max_reconnect_attempts {
             // Drawn once per attempt so the logged delay is the slept delay.
@@ -453,8 +454,8 @@ impl ConnectionPool {
                     }
                 }
                 Ok(Err(e)) => {
+                    warn_unreachable(peer, &mut warned, &e);
                     if attempt == self.config.max_reconnect_attempts {
-                        warn_unreachable(peer, attempt + 1, &e);
                         return Err(e).context(format!(
                             "failed to connect to {peer} after {} attempts",
                             attempt + 1
@@ -467,8 +468,8 @@ impl ConnectionPool {
                     );
                 }
                 Err(_) => {
+                    warn_unreachable(peer, &mut warned, &"timed out");
                     if attempt == self.config.max_reconnect_attempts {
-                        warn_unreachable(peer, attempt + 1, &"timed out");
                         anyhow::bail!(
                             "connection to {peer} timed out after {} attempts",
                             attempt + 1
@@ -512,13 +513,18 @@ impl ConnectionPool {
     }
 }
 
-/// Tell the operator once per connect, not per attempt, that `peer` is down. A peer
-/// chooses the port it is answered at, so it can cause any number of these.
-fn warn_unreachable(peer: &str, attempts: u32, error: &dyn std::fmt::Display) {
+/// Tell the operator once per connect, not per attempt, that `peer` takes no
+/// connection. The first failed attempt does, because the caller may give up before
+/// the last one. A peer chooses the port it is answered at, so it can cause any number
+/// of these.
+fn warn_unreachable(peer: &str, warned: &mut bool, error: &dyn std::fmt::Display) {
+    if std::mem::replace(warned, true) {
+        return;
+    }
     if handshake_warn_allowed(HandshakeWarnClass::Unreachable) {
-        tracing::warn!("No connection to peer {peer} after {attempts} attempts: {error}");
+        tracing::warn!("No connection to peer {peer}: {error}");
     } else {
-        tracing::debug!("No connection to peer {peer} after {attempts} attempts: {error}");
+        tracing::debug!("No connection to peer {peer}: {error}");
     }
 }
 

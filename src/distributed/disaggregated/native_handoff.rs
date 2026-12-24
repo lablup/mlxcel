@@ -515,7 +515,8 @@ impl Reservations {
     /// those of a source that lost a grant without an import in the meantime. A
     /// host could otherwise renew one grant after the other, and what each gives
     /// back would never add up to what the earlier reservation needs. An honest
-    /// source waits no longer than the earlier one does.
+    /// source waits no longer than the earlier one does, and is refused if its own
+    /// wait ends first.
     ///
     /// `wall` is `None` while the wall clock cannot be read. Nothing is granted
     /// then, and the waits still end.
@@ -555,8 +556,12 @@ impl Reservations {
                 let mut earlier = kept.iter().map(|(_, w)| w);
                 earlier.any(|w| w.source != next.source && w.arrived < *failed)
             });
-            let ended = wall.and_then(|_| self.to_end(&next, &room, &slow));
-            if (must_wait || ended.is_none()) && !is_over(&next) {
+            // This holds at the end of the wait too, or a host could queue its
+            // renewals in advance.
+            let ended = wall
+                .filter(|_| !must_wait)
+                .and_then(|_| self.to_end(&next, &room, &slow));
+            if ended.is_none() && !is_over(&next) {
                 kept.push((place, next));
                 continue;
             }

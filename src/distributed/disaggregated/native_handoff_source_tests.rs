@@ -384,6 +384,68 @@ fn staggered_renewals_do_not_keep_a_larger_reservation_out() {
     assert!(served >= 12, "{served}");
 }
 
+/// The same with renewals that were queued in advance, so that the wait of one ends
+/// each second. That must not get it past the reservation of the other host.
+#[test]
+fn queued_renewals_do_not_keep_a_larger_reservation_out() {
+    const ROWS: u64 = 9;
+    // One grant per second ends, so a wait ends each second from 21 on.
+    const QUEUED: usize = MAX_ROW_WAIT_SWEEPS as usize + 5;
+    let mut leases = node(4096, ROWS as usize);
+    leases.byte_limit = 10 * ROWS;
+    let queue = |leases: &mut Reservations, id: u64| {
+        ask_with(leases, id, &first(id), |o| o.payload_bytes = 10)
+    };
+    let mut held: VecDeque<_> = (1..=ROWS)
+        .map(|id| (first(id), ticket(queue(&mut leases, id))))
+        .collect();
+    let (mut waited, mut served, mut renewed) = (None, 0, 0);
+    let mut ids = ROWS + 1..1000;
+    for second in 0..100 {
+        // By then the queue is full, and the oldest renewal in it waited 20 s.
+        if second >= 45 && waited.is_none() {
+            let answer = ask_with(&mut leases, 1000 + second, SECOND, |o| {
+                o.payload_bytes = 11;
+            });
+            assert!(answer.is_none());
+            waited = Some(0);
+        }
+        sweep(&mut leases, |_| 0);
+        // One per second goes, and two come until the queue is full.
+        for id in ids.by_ref().take(2) {
+            if leases.waiting.len() < QUEUED {
+                assert!(queue(&mut leases, id).is_none());
+            }
+        }
+        if let Some((peer, ticket)) = held.pop_front() {
+            leases.control(&peer, Control::Cancel(ticket)).unwrap();
+        }
+        for (peer, answer) in leases.serve_waiting(wall(), Instant::now()) {
+            let Control::Status(ticket, Phase::Reserved) = answer else {
+                assert_ne!(peer, SECOND, "refused in second {second}: {answer:?}");
+                continue;
+            };
+            if peer == SECOND {
+                for phase in [Phase::Imported, Phase::Active, Phase::Released] {
+                    let now = Instant::now();
+                    assert!(leases.transition(SECOND, ticket, phase, now).unwrap());
+                }
+                served += 1;
+                waited = None;
+            } else {
+                held.push_back((peer, ticket));
+                renewed += 1;
+            }
+        }
+        if let Some(waited) = &mut waited {
+            *waited += 1;
+            assert!(*waited <= 3, "still waiting in second {second}");
+        }
+    }
+    assert!(served >= 12, "{served}");
+    assert!(renewed >= 50, "{renewed}");
+}
+
 /// A source whose grant ended early gets behind a reservation that waited by then,
 /// and is served when that one is gone. A source without a failure passes, and an
 /// offer larger than the budget never waits.
