@@ -289,7 +289,7 @@ impl TickSlice {
         let lock = crate::test_support::env_lock::env_lock();
         // SAFETY: the crate-wide env lock is held until the variable is
         // removed again.
-        unsafe { std::env::set_var("MLXCEL_MTP_TICK_SLICE", value) };
+        unsafe { mlxcel_core::native_env::set_native_var("MLXCEL_MTP_TICK_SLICE", value) };
         Self(lock)
     }
 }
@@ -297,7 +297,7 @@ impl TickSlice {
 impl Drop for TickSlice {
     fn drop(&mut self) {
         // SAFETY: as in `set`; the lock is released after this.
-        unsafe { std::env::remove_var("MLXCEL_MTP_TICK_SLICE") };
+        unsafe { mlxcel_core::native_env::remove_native_var("MLXCEL_MTP_TICK_SLICE") };
     }
 }
 
