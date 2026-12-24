@@ -1,13 +1,17 @@
 # Technical Report: PR #4389 - Store the prompt end for every MTP burst first turn
 
 **Date**: 2026-12-24
-**Status**: Complete, report recorded before merge (closes #4337, builds on #4351)
+**Status**: Complete, report recorded before merge (follow-up to #4351, refs #4337)
 **Languages**: Rust, documentation
 **Risk Level**: Low (prompt-cache snapshot choice of speculative MTP serving on Mellum, Nemotron-H and Qwen 3.5)
 
 ## Executive Summary
 
 A first chat turn has no history boundary, so a classic server stores the state at the prompt end and no end-of-generation entry (#3040). The MTP burst on Qwen3.8-Flash-Next did the same since #4228, but on Mellum, Nemotron-H and Qwen 3.5 it still stored the end-of-generation entry that verify and rollback wrote. The #1144 warm-up for turn 2 restored that entry, the longest stored prefix of the next history, and turn 2 resumed from a state classic serving never produces. Every MTP capture family now stores the prompt end, on the B=1 slice and on the legacy burst. The gate change is the commit of #4351 by Mario Cho; this PR adds per-family three-turn tests, docs and the GB10 server comparison.
+
+## Reconciliation with #4351 as merged
+
+#4351 was merged to main (e6c243250) while this PR was in review, in a revised form with its own `scheduler_burst_prompt_end_tests.rs`, and #4337 closed with it. This PR was then merged with main, keeping main's code wherever both expressed the same behavior. What this PR still adds: the legacy burst builds its prompt capture only when the block width is at least 2 and `mtp_capable_target` admits the pairing (a declined pairing such as Qwen 3.5 off Metal no longer copies the prompt prefix on every request), gate tests for that rule in `scheduler_burst_chat_turn_tests.rs`, a store footprint comparison (snapshot and state-checkpoint entry counts and bytes) in main's prompt-end tests, a declined Qwen 3.5 pairing test, and the GB10 server results in `docs/CONTINUOUS_BATCHING.md`. `scheduler_burst_first_turn_tests.rs`, the test-only tick-slice override and the generalized `mtp_burst_scheduler` described below were dropped as redundant with main; the measurements in section 2 were taken with them before the reconciliation.
 
 ## 1. Problem Statement
 
@@ -54,8 +58,8 @@ The Mellum thinking-off turn 3 is not the snapshot rule. Both servers stored and
 | `scheduler/burst_prefill_capture.rs` | Both gates follow `mtp_prefill_captures_snapshots`; the test-only opt-in is removed (#4351) |
 | `speculative_burst.rs` | The Qwen 3.5, Nemotron-H and Mellum legacy arms pass `ctx.prefill_capture` (#4351) |
 | `mtp_prefill_capture_adapter_tests.rs` | Prompt-end adapter tests for Mellum, Nemotron-H and Qwen 3.5 (#4351) |
-| `scheduler_burst_first_turn_tests.rs` | Three-turn classic against MTP comparison per family, on the tick slice and the legacy burst; the Qwen 3.5 case keys on `mtp_capable_target` |
-| `speculative_slice.rs` | Test-only `override_mtp_tick_slice_for_test`, so a scheduler test drives the legacy burst without touching the environment |
+| `scheduler_burst_prompt_end_tests.rs` (main's file) | Store footprint comparison and a declined Qwen 3.5 pairing test added; the earlier `scheduler_burst_first_turn_tests.rs` was dropped as redundant |
+| `scheduler/burst_prefill_capture.rs`, `scheduler_burst_chat_turn_tests.rs` | `legacy_burst_takes_prefill_capture` requires block width >= 2 and `mtp_capable_target`, with gate tests |
 | `qwen3_5_mtp_yarn_tests.rs` | `write_tiny_drafter` shared with the first-turn test instead of a second Qwen 3.5 drafter fixture |
 | `scheduler_burst_snapshot_tests.rs` | `mtp_burst_scheduler` builds a classic or MTP scheduler over any model |
 | `burst_donation.rs`, `prompt_end_snapshot.rs`, `scheduler.rs`, `speculative_finalize.rs`, `speculative_burst.rs`, `docs/CONTINUOUS_BATCHING.md` | Comments and docs state the rule as it now stands |

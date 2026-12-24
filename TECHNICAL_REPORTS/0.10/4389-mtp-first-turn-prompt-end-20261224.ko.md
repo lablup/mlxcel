@@ -1,13 +1,17 @@
 # 기술 보고서: PR #4389 - 모든 MTP burst 첫 턴에서 prompt end 저장
 
 **작성일**: 2026-12-24
-**상태**: 완료, 머지 전 보고서 기록 (#4337을 닫음, #4351 기반)
+**상태**: 완료, 머지 전 보고서 기록 (#4351 후속, #4337 참조)
 **언어**: Rust, 문서
 **위험도**: 낮음 (Mellum, Nemotron-H, Qwen 3.5의 speculative MTP serving에서 prompt-cache snapshot 선택만 바뀜)
 
 ## 요약
 
 첫 채팅 턴에는 history boundary가 없으므로 classic 서버는 prompt end 시점의 상태를 저장하고 end-of-generation entry는 저장하지 않는다(#3040). Qwen3.8-Flash-Next의 MTP burst는 #4228부터 같은 규칙을 따랐지만, Mellum, Nemotron-H, Qwen 3.5에서는 verify와 rollback이 쓴 end-of-generation entry를 여전히 저장했다. 턴 2를 위한 #1144 warm-up은 다음 history의 가장 긴 저장 prefix인 그 entry를 복원했고, 턴 2는 classic serving이 만들지 않는 상태에서 이어졌다. 이제 모든 MTP capture family가 B=1 slice와 legacy burst 양쪽에서 prompt end를 저장한다. gate 변경은 Mario Cho의 #4351 커밋이며, 이 PR은 family별 3턴 테스트, 문서, GB10 서버 비교를 더한다.
+
+## 머지된 #4351과의 정리
+
+이 PR이 리뷰 중일 때 #4351이 수정된 형태로 main에 머지되었고(e6c243250, 자체 `scheduler_burst_prompt_end_tests.rs` 포함), #4337도 함께 닫혔다. 이후 이 PR을 main과 병합하면서 두 쪽이 같은 동작을 표현하는 부분은 main의 코드를 따랐다. 이 PR이 여전히 더하는 것은 다음과 같다: legacy burst가 block width 2 이상이고 `mtp_capable_target`이 조합을 허용할 때만 prompt capture를 만든다(Qwen 3.5 off Metal처럼 거절된 조합은 더 이상 요청마다 prompt prefix를 복사하지 않는다). 이 규칙의 gate 테스트(`scheduler_burst_chat_turn_tests.rs`), main의 prompt-end 테스트에 추가한 store footprint 비교(snapshot과 state-checkpoint 엔트리 수와 바이트), 거절된 Qwen 3.5 조합 테스트, 그리고 `docs/CONTINUOUS_BATCHING.md`의 GB10 서버 결과다. 아래에 적힌 `scheduler_burst_first_turn_tests.rs`, 테스트 전용 tick-slice override, 일반화된 `mtp_burst_scheduler`는 main과 중복되어 제거했다. 2절의 측정은 정리 전에 그 테스트로 수행한 것이다.
 
 ## 1. 문제 정의
 
@@ -54,8 +58,8 @@ Mellum thinking off의 턴 3 차이는 snapshot 규칙 때문이 아니다. 두 
 | `scheduler/burst_prefill_capture.rs` | 두 gate가 `mtp_prefill_captures_snapshots`를 따름, 테스트 전용 opt-in 제거 (#4351) |
 | `speculative_burst.rs` | Qwen 3.5, Nemotron-H, Mellum legacy arm이 `ctx.prefill_capture`를 넘김 (#4351) |
 | `mtp_prefill_capture_adapter_tests.rs` | Mellum, Nemotron-H, Qwen 3.5의 prompt-end adapter 테스트 (#4351) |
-| `scheduler_burst_first_turn_tests.rs` | family별 3턴 classic 대 MTP 비교, tick slice와 legacy burst 양쪽; Qwen 3.5는 `mtp_capable_target`으로 분기 |
-| `speculative_slice.rs` | 테스트 전용 `override_mtp_tick_slice_for_test`: 환경 변수를 건드리지 않고 scheduler 테스트가 legacy burst를 구동 |
+| `scheduler_burst_prompt_end_tests.rs` (main의 파일) | store footprint 비교와 거절된 Qwen 3.5 조합 테스트 추가; 이전의 `scheduler_burst_first_turn_tests.rs`는 중복이라 제거 |
+| `scheduler/burst_prefill_capture.rs`, `scheduler_burst_chat_turn_tests.rs` | `legacy_burst_takes_prefill_capture`가 block width 2 이상과 `mtp_capable_target`을 요구, gate 테스트 포함 |
 | `qwen3_5_mtp_yarn_tests.rs` | 두 번째 Qwen 3.5 drafter fixture 대신 `write_tiny_drafter`를 first-turn 테스트와 공유 |
 | `scheduler_burst_snapshot_tests.rs` | `mtp_burst_scheduler`가 임의의 model로 classic 또는 MTP scheduler를 만듦 |
 | `burst_donation.rs`, `prompt_end_snapshot.rs`, `scheduler.rs`, `speculative_finalize.rs`, `speculative_burst.rs`, `docs/CONTINUOUS_BATCHING.md` | 주석과 문서에 현재 규칙 반영 |
