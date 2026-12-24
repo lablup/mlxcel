@@ -23,12 +23,26 @@ use mlxcel_core::utils::silu;
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, concatenate};
 
-use crate::models::gated_delta::{GatedDeltaCache, gated_delta_update_precise};
+use crate::models::gated_delta::{
+    GatedDeltaCache, GatedDeltaOptions, gated_delta_update_chain_parity_with_options,
+    gated_delta_update_precise,
+};
 
 use super::config::ResolvedQwen4ExpConfig;
 use super::norm::GatedOutputNorm;
 use super::rollback::GdnBlockCapture;
 use super::shapes;
+
+/// Options for the speculative verify and rollback-replay recurrence: the
+/// float32 state policy of [`gated_delta_update_precise`] on the chain-parity
+/// route. The defaults give the same `beta = sigmoid(b)` and unbounded gate
+/// as the precise entry, so Metal (where the precise kernel wins first) is
+/// unchanged.
+const PRECISE_CHAIN_PARITY: GatedDeltaOptions = GatedDeltaOptions {
+    preserve_precision: true,
+    lower_bound: None,
+    beta_scale: 1.0,
+};
 
 /// `x * rsqrt(sum(x^2) + 1e-6)` over the last axis, rounding to the input
 /// dtype after every op as upstream does.
@@ -105,7 +119,35 @@ pub(crate) struct Qwen4ExpGatedDeltaNet {
     out_proj: UnifiedLinear,
 }
 
+/// Test-only view of the projections a verify block runs, for the cost
+/// split of issue #4336 (`qwen4_exp_verify_profile_tests`).
+#[cfg(test)]
 impl Qwen4ExpGatedDeltaNet {
+    /// The input projections of a verify block (the fused decode matrix when
+    /// one serves it, else the four plain ones) and the output projection.
+    pub(crate) fn profile_linears(&self) -> (Vec<&UnifiedLinear>, &UnifiedLinear) {
+        let inputs = match &self.decode_projection {
+            Some(fused @ UnifiedLinear::Quantized { .. }) => vec![fused],
+            _ => vec![
+                &self.in_proj_qkv,
+                &self.in_proj_z,
+                &self.in_proj_b,
+                &self.in_proj_a,
+            ],
+        };
+        (inputs, &self.out_proj)
+    }
+}
+
+impl Qwen4ExpGatedDeltaNet {
+    /// The `qkv` input projection, whose storage tells a dense checkpoint
+    /// layout from a quantized one.
+    ///
+    /// Used by: `DecoderLayer::mixer_projection_is_dense` (issue #4336).
+    pub(crate) fn input_projection(&self) -> &UnifiedLinear {
+        &self.in_proj_qkv
+    }
+
     pub(crate) fn from_weights(
         weights: &WeightMap,
         config: &ResolvedQwen4ExpConfig,
@@ -202,9 +244,11 @@ impl Qwen4ExpGatedDeltaNet {
     /// `decode_equivalent` makes a multi-row call produce, at every row,
     /// the bytes the single-row decode step produces: the projections go
     /// through the fused decode matrix decode uses, and the convolution is
-    /// evaluated one output row at a time. The recurrence itself needs no
-    /// change: its state is float32 end to end, so the precise kernel's
-    /// per-step arithmetic is the same for a `T = K` block and `K` steps.
+    /// evaluated one output row at a time. Off Metal the quantized
+    /// projections run in row groups that stay on the single-row `qmv`
+    /// kernel, and the recurrence takes the chain-parity route (issue
+    /// #4228); on Metal the precise kernel's per-step arithmetic is already
+    /// the same for a `T = K` block and `K` steps.
     pub(crate) fn forward_captured(
         &self,
         inputs: &MlxArray,
@@ -221,7 +265,12 @@ impl Qwen4ExpGatedDeltaNet {
                 if mlxcel_core::array_dtype(&weight.scales) == mlxcel_core::array_dtype(inputs))
         });
         let (qkv, z, b_proj, a) = if let Some(linear) = fused {
-            let projected = linear.forward(inputs);
+            // Classic single-row decode keeps the plain call.
+            let projected = if decode_equivalent {
+                super::linear::verify_rows_projection(linear, inputs)
+            } else {
+                linear.forward(inputs)
+            };
             let widths = [
                 self.conv_dim,
                 self.num_v_heads * self.head_v_dim,
@@ -244,8 +293,8 @@ impl Qwen4ExpGatedDeltaNet {
             // Decode takes the plain projections when it cannot fuse them;
             // the prefill-only gathered form reduces in another order.
             (
-                self.in_proj_qkv.forward(inputs),
-                self.in_proj_z.forward(inputs),
+                super::linear::verify_rows_projection(&self.in_proj_qkv, inputs),
+                super::linear::verify_rows_projection(&self.in_proj_z, inputs),
                 super::linear::decode_equivalent_projection(&self.in_proj_b, inputs),
                 super::linear::decode_equivalent_projection(&self.in_proj_a, inputs),
             )
@@ -332,17 +381,39 @@ impl Qwen4ExpGatedDeltaNet {
                 conv_input: mlxcel_core::copy(&conv_input),
             });
         }
-        let (out, new_state) = gated_delta_update_precise(
-            &q,
-            &k,
-            &v,
-            &a,
-            &b_proj,
-            &self.a_log,
-            &self.dt_bias,
-            state.as_deref(),
-            None,
-        );
+        // A decode-equivalent (speculative verify) block must equal the
+        // single-token chain bit for bit. The precise Metal kernel already
+        // gives a block the per-step rounding of single steps; on the ops
+        // fallback only the chain-parity route runs a block of at most
+        // `CHAIN_PARITY_SEQUENTIAL_MAX_T` rows as those same precise single
+        // steps instead of the chunked scan (issue #4228). Prefill keeps the
+        // precise entry and its chunked scan.
+        let (out, new_state) = if decode_equivalent {
+            gated_delta_update_chain_parity_with_options(
+                &q,
+                &k,
+                &v,
+                &a,
+                &b_proj,
+                &self.a_log,
+                &self.dt_bias,
+                state.as_deref(),
+                None,
+                PRECISE_CHAIN_PARITY,
+            )
+        } else {
+            gated_delta_update_precise(
+                &q,
+                &k,
+                &v,
+                &a,
+                &b_proj,
+                &self.a_log,
+                &self.dt_bias,
+                state.as_deref(),
+                None,
+            )
+        };
         super::trace::record("gdn y", &out);
         if let Some(c) = cache {
             c.state_cache = Some(new_state);
@@ -351,20 +422,25 @@ impl Qwen4ExpGatedDeltaNet {
 
         let out = self.norm.forward(&out, &z);
         super::trace::record("gdn normed", &out);
-        self.out_proj
-            .forward(&mlxcel_core::reshape(&out, &[b, s, -1]))
+        let out = mlxcel_core::reshape(&out, &[b, s, -1]);
+        if decode_equivalent {
+            super::linear::verify_rows_projection(&self.out_proj, &out)
+        } else {
+            self.out_proj.forward(&out)
+        }
     }
 
     /// Rewind `cache` to the first `keep` positions of the block `capture`
     /// describes, dropping `trim = appended - keep` positions (issue #2880).
     ///
     /// The recurrence is replayed from the captured initial state over the
-    /// accepted rows through the same `gated_delta_update_precise` the
-    /// forward ran, so the replayed state is the state a forward of exactly
-    /// those rows would have left (the float32 state makes a `T = keep` block
-    /// and `keep` single steps agree on Metal, which the MTP exactness probe
-    /// measures per checkpoint). The convolution window is the `kernel - 1`
-    /// rows of the captured input that end at the last kept position.
+    /// accepted rows through the same chain-parity route the verify forward
+    /// ran, so the replayed state is the state `keep` single steps would have
+    /// left (the float32 state and the chain-parity route make a `T = keep`
+    /// block and `keep` single steps agree on Metal and on the ops fallback,
+    /// which the MTP exactness probe measures per checkpoint). The
+    /// convolution window is the `kernel - 1` rows of the captured input that
+    /// end at the last kept position.
     pub(crate) fn rollback(
         &self,
         cache: &mut GatedDeltaCache,
@@ -385,7 +461,7 @@ impl Qwen4ExpGatedDeltaNet {
                 stop[1] = keep;
                 mlxcel_core::slice(x, &vec![0; shape.len()], &stop)
             };
-            let (_, state) = gated_delta_update_precise(
+            let (_, state) = gated_delta_update_chain_parity_with_options(
                 &rows(&capture.q),
                 &rows(&capture.k),
                 &rows(&capture.v),
@@ -395,6 +471,7 @@ impl Qwen4ExpGatedDeltaNet {
                 &self.dt_bias,
                 capture.init_state.as_deref(),
                 None,
+                PRECISE_CHAIN_PARITY,
             );
             Some(state)
         };

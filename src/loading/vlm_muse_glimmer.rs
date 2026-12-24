@@ -111,7 +111,8 @@ pub(crate) fn load_muse_glimmer_vlm_model(model_path: &Path) -> Result<MuseGlimm
     }
     let processor = MuseGlimmerImageProcessor::from_model_dir(model_path, &config.vision_config)
         .map_err(anyhow::Error::msg)?;
-    // Glimmer 1.5 declares a video processor; 1.0 has none (issue #4131).
+    // The original 1.0 and 1.5 releases declare a video processor; some MLX
+    // conversions ship none and take no video (issues #4131, #4323).
     let video_processor = MuseGlimmerVideoProcessor::from_model_dir(model_path, &processor)
         .map_err(anyhow::Error::msg)?;
     let weights = normalize_muse_glimmer_weights(load_vlm_weights_common_filtered(
@@ -365,7 +366,8 @@ fn ensure_supported_muse_vlm_config(config: &MuseGlimmerConfig) -> Result<()> {
     config.validate().map_err(anyhow::Error::msg)?;
     if config.vision_config.patch_temporal != 2 {
         return Err(anyhow::anyhow!(
-            "Muse Glimmer VLM supports static image duplication only; video temporal layouts are not supported"
+            "Muse Glimmer VLM supports patch_temporal 2 only, got {}; other video temporal layouts are not supported",
+            config.vision_config.patch_temporal
         ));
     }
     if config.vision_config.merge_size != 2 {
@@ -445,3 +447,7 @@ mod tests;
 #[cfg(test)]
 #[path = "vlm_muse_glimmer_15_parity_tests.rs"]
 mod glimmer_15_parity_tests;
+
+#[cfg(test)]
+#[path = "vlm_muse_glimmer_10_video_parity_tests.rs"]
+mod glimmer_10_video_parity_tests;

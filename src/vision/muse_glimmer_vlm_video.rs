@@ -12,21 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Muse Glimmer 1.5 video pair encoding (issue #4131).
+//! Muse Glimmer video pair encoding (issues #4131 and #4323).
 
 use image::DynamicImage;
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::muse_glimmer_vlm::MuseGlimmerVlmModel;
+use super::processors::muse_glimmer_video::NO_VIDEO_PROCESSOR;
 
 impl MuseGlimmerVlmModel {
     /// Encode one sampled frame pair at the clip's `(height, width)` into its
-    /// projected `[(height / 56) * (width / 56), text_hidden]` features.
+    /// projected `[(height / cell) * (width / cell), text_hidden]` features.
     ///
-    /// The pair runs through the tower as one temporal patch grid; the
-    /// reference then averages every 2x2 block of tower outputs (its shared
-    /// pooling plan, `vision/precompute.py` `precompute_video_inputs`) before
-    /// the image path's 2x2 pixel shuffle and fusion.
+    /// The pair runs through the tower as one temporal patch grid. On Glimmer
+    /// 1.5 (compression 4, 56-pixel cells) the reference then averages every
+    /// 2x2 block of tower outputs (its shared pooling plan,
+    /// `vision/precompute.py` `precompute_video_inputs`) before the image
+    /// path's 2x2 pixel shuffle and fusion. On 1.0 (compression 1, 28-pixel
+    /// cells) the tower output goes to that image path unpooled, as
+    /// transformers' `get_video_features` does.
     pub fn encode_video_pair(
         &self,
         first: &DynamicImage,
@@ -34,9 +38,10 @@ impl MuseGlimmerVlmModel {
         height: u32,
         width: u32,
     ) -> Result<UniquePtr<MlxArray>, String> {
-        let video = self.video_processor.as_ref().ok_or_else(|| {
-            "this Muse Glimmer checkpoint declares no video processor".to_string()
-        })?;
+        let video = self
+            .video_processor
+            .as_ref()
+            .ok_or_else(|| NO_VIDEO_PROCESSOR.to_string())?;
         let cell = video.cell as u32;
         if height == 0 || width == 0 || !height.is_multiple_of(cell) || !width.is_multiple_of(cell)
         {
@@ -50,7 +55,11 @@ impl MuseGlimmerVlmModel {
         let (grid_h, grid_w) = ((height / patch) as i32, (width / patch) as i32);
         let patch_dim = (2 * 3 * video.patch_size * video.patch_size) as i32;
         let pixels = mlxcel_core::from_slice_f32(&values, &[grid_h * grid_w, patch_dim]);
-        let tower = self.vision_tower.forward(&pixels, &[(1, grid_h, grid_w)])?;
+        let grid = [(1, grid_h, grid_w)];
+        let tower = self.vision_tower.forward(&pixels, &grid)?;
+        if video.compression_ratio == 1 {
+            return self.vision_fusion.forward(&tower, &grid);
+        }
         let pooled = pool_2x2_mean(&tower, grid_h, grid_w)?;
         self.vision_fusion
             .forward(&pooled, &[(1, grid_h / 2, grid_w / 2)])

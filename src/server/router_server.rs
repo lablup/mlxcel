@@ -663,13 +663,23 @@ async fn ui_catalog_list(
     match result {
         Ok(Ok(response)) => Json(response).into_response(),
         Ok(Err(err)) => catalog_error_response(err),
-        Err(err) => webui_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "unavailable",
-            format!("catalog projection task failed: {err}"),
-            true,
-        ),
+        Err(err) => projection_task_failure("catalog projection", &err),
     }
+}
+
+/// The 503 of a WebUI route whose catalog task did not return. `projection`
+/// names what the route was building.
+#[cfg(feature = "webui")]
+fn projection_task_failure(projection: &str, err: &tokio::task::JoinError) -> Response {
+    webui_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        format!(
+            "{projection} task failed: {}",
+            super::panic_report::report_join_error("catalog read", err)
+        ),
+        true,
+    )
 }
 
 #[cfg(feature = "webui")]
@@ -692,12 +702,7 @@ async fn ui_catalog_get(
     match result {
         Ok(Ok(entry)) => Json(entry).into_response(),
         Ok(Err(err)) => catalog_error_response(err),
-        Err(err) => webui_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "unavailable",
-            format!("catalog projection task failed: {err}"),
-            true,
-        ),
+        Err(err) => projection_task_failure("catalog projection", &err),
     }
 }
 
@@ -792,12 +797,7 @@ async fn ui_runtime(
             webui_error(StatusCode::NOT_FOUND, "not_found", "model not found", true)
         }
         Ok(Err(err)) => catalog_error_response(err),
-        Err(err) => webui_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "unavailable",
-            format!("runtime projection task failed: {err}"),
-            true,
-        ),
+        Err(err) => projection_task_failure("runtime projection", &err),
     }
 }
 

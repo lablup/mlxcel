@@ -61,6 +61,7 @@ impl<M: LanguageModel> DirectEngine<M> {
         let mut next = None;
         if draft.is_empty()
             && remaining > 1
+            && !state.reencode_due(1)
             && let Some(params) = params
         {
             let input = lookahead_feedback_input(&pending);

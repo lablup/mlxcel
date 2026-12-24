@@ -14,9 +14,10 @@
 
 //! Per-sequence `per_layer_inputs` state for Gemma 4 E2B/E4B VLM.
 //!
-//! `Gemma4VLModel::get_input_embeddings_with_audio_and_cache` projects
-//! the Gemma 4 E2B/E4B `per_layer_inputs` tensor (shape `[1, T, L, h]`)
-//! while preparing a request's VLM embeddings. That tensor is consumed
+//! `Gemma4VLModel::get_input_embeddings_with_audio_and_cache` looks up
+//! the token part of the Gemma 4 E2B/E4B `per_layer_inputs` (shape
+//! `[1, T, L, h]`, media placeholders read as id 0) while preparing a
+//! request's VLM embeddings. That tensor is consumed
 //! later, at prefill time, by
 //! `Gemma4VLModel::forward_with_embeddings_and_sequence_id` when it calls
 //! the text wrapper's
@@ -58,8 +59,8 @@
 //!   `bind_qwen_vl_mrope_state_to_sequence`.
 //! - `take_for_sequence` / `bind_for_sequence` carry the entry across a
 //!   preemption-and-reallocate round trip so the re-prefill sees the
-//!   same projection (per_layer_inputs is **not** recomputed during
-//!   re-prefill — the request's vision encoder and per-layer projection
+//!   same tensor (per_layer_inputs is **not** recomputed during
+//!   re-prefill — the request's vision encoder and per-layer lookup
 //!   ran exactly once at enqueue time).
 //! - `release_sequence` is called from `Gemma4VLModel::release_sequence_state_by_id`
 //!   so the map drains in lock step with the scheduler's per-sequence
@@ -74,11 +75,12 @@ use mlxcel_core::{MlxArray, UniquePtr};
 /// Per-sequence container for Gemma 4 VLM `per_layer_inputs` tensors.
 ///
 /// Used by: [`crate::vision::Gemma4VLModel`] for E2B/E4B variants where
-/// `hidden_size_per_layer_input > 0`. The value stored is the projected
+/// `hidden_size_per_layer_input > 0`. The value stored is the unprojected
 /// `[1, T, num_layers, h_per_layer]` tensor that
-/// `Gemma4TextModel::project_per_layer_inputs` produces; the prefill
-/// path then adds it to its own freshly-projected output (see
-/// `Gemma4TextModel::forward` line `let sum = mlxcel_core::add(...)`).
+/// `Gemma4TextModel::get_per_layer_inputs` looks up; the prefill path
+/// projects the merged embeddings once and adds it (see
+/// `Gemma4TextModel::project_per_layer_inputs`). Storing a projected
+/// tensor here would apply the projection twice (issue #4273 item 3).
 #[derive(Default)]
 pub(crate) struct Gemma4PerLayerInputsState {
     sequences: RefCell<HashMap<SequenceId, UniquePtr<MlxArray>>>,
@@ -97,7 +99,7 @@ impl Gemma4PerLayerInputsState {
     ///
     /// `per_layer_inputs == None` clears the fallback (the E1B variant
     /// has `hidden_size_per_layer_input == 0` and produces no per-layer
-    /// projection — clearing keeps the slot consistent).
+    /// tensor — clearing keeps the slot consistent).
     pub(crate) fn set_fallback(&self, per_layer_inputs: Option<UniquePtr<MlxArray>>) {
         *self.fallback.borrow_mut() = per_layer_inputs;
     }

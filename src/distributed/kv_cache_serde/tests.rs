@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use bytes::Bytes;
 use mlxcel_core as ffi;
 
 // ---------------------------------------------------------------------------
@@ -54,7 +55,7 @@ fn cache_type_invalid_discriminant() {
 #[test]
 fn raw_tensor_data_serde_round_trip() {
     let tensor = RawTensorData {
-        data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        data: vec![1, 2, 3, 4, 5, 6, 7, 8].into(),
         shape: vec![1, 1, 2, 1],
         dtype: mlxcel_core::dtype::FLOAT32,
     };
@@ -123,6 +124,45 @@ fn kv_cache_extract_reconstruct_round_trip() {
     );
 }
 
+/// The handoff import stacks the blocks of a layer in the order it gets them.
+#[test]
+fn stacked_tensors_keep_their_order_and_must_match() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let tensor = |first: u16| {
+        let data: Vec<u8> = (first..first + 6).flat_map(u16::to_le_bytes).collect();
+        RawTensorData {
+            data: data.into(),
+            shape: vec![3, 2],
+            dtype: mlxcel_core::dtype::BFLOAT16,
+        }
+    };
+    let tensors = [tensor(40), tensor(10), tensor(70)];
+    let stacked = reconstruct_stacked_mlx_array(&tensors).unwrap();
+    assert_eq!(ffi::array_shape(&stacked), [3, 3, 2]);
+    assert_eq!(ffi::array_dtype(&stacked), mlxcel_core::dtype::BFLOAT16);
+    let bytes: Vec<u8> = tensors.iter().flat_map(|t| t.data.to_vec()).collect();
+    assert_eq!(ffi::array_to_raw_bytes(&stacked), bytes);
+
+    // The same bytes with another shape or dtype.
+    let turned = RawTensorData {
+        shape: vec![2, 3],
+        ..tensor(1)
+    };
+    let half = RawTensorData {
+        dtype: mlxcel_core::dtype::FLOAT16,
+        ..tensor(1)
+    };
+    let short = RawTensorData {
+        shape: vec![3, 3],
+        ..tensor(1)
+    };
+    for other in [turned, half, short] {
+        assert!(reconstruct_stacked_mlx_array(&[tensor(1), other]).is_err());
+    }
+    let none = reconstruct_stacked_mlx_array(&[]).err().unwrap();
+    assert!(none.to_string().contains("no tensor to stack"));
+}
+
 /// The serde restore path (`reconstruct_mlx_array` -> `from_bytes`) must
 /// round-trip 16-bit float tensors bit-exactly. Real model KV is fp16/bf16, and
 /// both the dense and paged (#125) KV serde carry it as `RawTensorData`; a
@@ -142,7 +182,7 @@ fn reconstruct_mlx_array_round_trips_16bit_floats() {
         ffi::eval(&orig);
         // Build the RawTensorData exactly as the serialize path does.
         let raw = RawTensorData {
-            data: ffi::array_to_raw_bytes(&orig),
+            data: ffi::array_to_raw_bytes(&orig).into(),
             shape: ffi::array_shape(&orig),
             dtype: ffi::array_dtype(&orig),
         };
@@ -154,6 +194,16 @@ fn reconstruct_mlx_array_round_trips_16bit_floats() {
             raw.data,
             "reconstruct_mlx_array must reproduce the exact 16-bit bytes (dtype {dt})"
         );
+        // A view of a received frame starts at any address, odd ones included.
+        let frame: Bytes = [&[0, 0], &*raw.data].concat().into();
+        for start in 1..=2 {
+            let view = RawTensorData {
+                data: frame.slice(start..start + raw.data.len()),
+                ..raw.clone()
+            };
+            let recon = reconstruct_mlx_array(&view).unwrap();
+            assert_eq!(ffi::array_to_raw_bytes(&recon), view.data, "start {start}");
+        }
     }
 }
 
@@ -306,7 +356,8 @@ fn multi_layer_state_round_trip() {
     assert_eq!(recovered.sequence_id, 7);
 
     let limits = CacheIngestLimits::default();
-    let strict = |frame: &[u8]| deserialize::decode_cache_frame(frame, &limits, true);
+    let strict =
+        |frame: &[u8]| deserialize::decode_cache_frame(&frame.to_vec().into(), &limits, true);
     strict(&bytes).unwrap();
     // A version 3 frame ends with its tensors, so no reader takes a cut one.
     let mut partial = bytes.clone();
@@ -592,7 +643,7 @@ fn rotating_cache_extract_round_trip() {
 #[test]
 fn validate_raw_tensor_valid_float32() {
     let tensor = RawTensorData {
-        data: vec![0u8; 4 * 2 * 3], // 6 f32 elements
+        data: vec![0u8; 4 * 2 * 3].into(), // 6 f32 elements
         shape: vec![2, 3],
         dtype: mlxcel_core::dtype::FLOAT32,
     };
@@ -602,7 +653,7 @@ fn validate_raw_tensor_valid_float32() {
 #[test]
 fn validate_raw_tensor_size_mismatch() {
     let tensor = RawTensorData {
-        data: vec![0u8; 10], // wrong size for 2x3 f32
+        data: vec![0u8; 10].into(), // wrong size for 2x3 f32
         shape: vec![2, 3],
         dtype: mlxcel_core::dtype::FLOAT32,
     };
@@ -613,7 +664,7 @@ fn validate_raw_tensor_size_mismatch() {
 #[test]
 fn validate_raw_tensor_negative_shape() {
     let tensor = RawTensorData {
-        data: vec![],
+        data: vec![].into(),
         shape: vec![2, -1],
         dtype: mlxcel_core::dtype::FLOAT32,
     };
@@ -628,7 +679,7 @@ fn validate_raw_tensor_negative_shape() {
 fn validate_raw_tensor_rejects_float64_and_complex64() {
     for code in [mlxcel_core::dtype::FLOAT64, mlxcel_core::dtype::COMPLEX64] {
         let tensor = RawTensorData {
-            data: vec![0u8; 8 * 2 * 3],
+            data: vec![0u8; 8 * 2 * 3].into(),
             shape: vec![2, 3],
             dtype: code,
         };
@@ -651,7 +702,7 @@ fn reconstruct_mlx_array_round_trips_16bit_integers() {
         let arr = ffi::astype(&values, code);
         ffi::eval(&arr);
         let tensor = RawTensorData {
-            data: ffi::array_to_raw_bytes(&arr),
+            data: ffi::array_to_raw_bytes(&arr).into(),
             shape: ffi::array_shape(&arr),
             dtype: code,
         };
@@ -670,7 +721,7 @@ fn reconstruct_mlx_array_round_trips_16bit_integers() {
 fn validate_raw_tensor_scalar() {
     // Scalar tensor: shape=[], 1 element of f32 = 4 bytes
     let tensor = RawTensorData {
-        data: vec![0u8; 4],
+        data: vec![0u8; 4].into(),
         shape: vec![],
         dtype: mlxcel_core::dtype::FLOAT32,
     };
@@ -891,7 +942,7 @@ fn harden_slab() -> RawTensorData {
     let elements = HARDEN_BS * HARDEN_H as usize * HARDEN_D as usize;
     let bytes = elements * types::mlx_dtype_element_size(dt).unwrap();
     RawTensorData {
-        data: vec![0u8; bytes],
+        data: vec![0u8; bytes].into(),
         shape: vec![HARDEN_BS as i32, HARDEN_H, HARDEN_D],
         dtype: dt,
     }
@@ -1081,6 +1132,23 @@ fn validate_paged_payload_rejects_cross_layer_block() {
     assert!(err.contains("declare layer"), "{err}");
 }
 
+/// Each reference and each content takes a pool block of its own, so a repeat
+/// would leave one that no table owns.
+#[test]
+fn validate_paged_payload_rejects_a_repeated_block() {
+    let limits = CacheIngestLimits::default();
+    let mut payload = coherent_paged_payload();
+    payload.paged_blocks.push(harden_block(10, 0));
+    let error = validate_paged_payload(&payload, &limits, None).unwrap_err();
+    assert!(error.to_string().contains("supplied twice"), "{error}");
+
+    let mut payload = coherent_paged_payload();
+    payload.paged_state.as_mut().unwrap().layers[0].block_ids = vec![10, 10];
+    payload.paged_blocks.remove(1);
+    let error = validate_paged_payload(&payload, &limits, None).unwrap_err();
+    assert!(error.to_string().contains("referenced twice"), "{error}");
+}
+
 #[test]
 fn validate_paged_payload_rejects_orphan_contents() {
     let mut payload = coherent_paged_payload();
@@ -1194,6 +1262,13 @@ fn version_3_frame_carries_tensor_bytes_outside_the_metadata() {
         assert_eq!((&sent.shape, sent.dtype), (&received.shape, received.dtype));
     }
 
+    // Reading a frame does not copy its KV.
+    let frame = Bytes::from(bytes.clone());
+    let limits = CacheIngestLimits::default();
+    let shared = deserialize::decode_cache_frame(&frame, &limits, false).unwrap();
+    let range = frame.as_ptr_range();
+    assert!(shared.tensors().all(|t| range.contains(&t.data.as_ptr())));
+
     // A frame cut inside its tensors, or with bytes after them, is refused.
     let cut = deserialize_cache_state(&bytes[..bytes.len() - 1]).unwrap_err();
     assert!(cut.to_string().contains("too short"), "{cut}");
@@ -1260,4 +1335,119 @@ fn deserialize_cache_state_rejects_forged_metadata_length() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("exceeds frame limit"), "{err}");
+}
+
+/// Metadata is parsed into much more memory than it takes on the wire, so its
+/// length is checked first. Tensors inside the JSON of an old unticketed frame
+/// do not count.
+#[test]
+fn metadata_is_bounded_before_it_is_parsed() {
+    let frame = |version: u8, json: &[u8]| {
+        let mut buf = vec![version, CacheType::Standard as u8];
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        buf.extend_from_slice(json);
+        buf
+    };
+    let limits = CacheIngestLimits {
+        max_metadata_bytes: 64,
+        ..CacheIngestLimits::default()
+    };
+    let refusal = |frame: &[u8], ticketed| {
+        let error =
+            deserialize::decode_cache_frame(&frame.to_vec().into(), &limits, ticketed).unwrap_err();
+        format!("{error:#}")
+    };
+    let invalid = [b'?'; 65];
+    for ticketed in [false, true] {
+        let error = refusal(&frame(CACHE_FORMAT_VERSION_V3, &invalid), ticketed);
+        assert!(error.contains("65 bytes, exceeds limit 64"), "{error}");
+        let error = refusal(&frame(CACHE_FORMAT_VERSION_V3, &invalid[..64]), ticketed);
+        assert!(error.contains("JSON"), "{error}");
+    }
+    for old in [CACHE_FORMAT_VERSION_V1, CACHE_FORMAT_VERSION_V2] {
+        let error = refusal(&frame(old, &invalid), false);
+        assert!(error.contains("JSON"), "{error}");
+        let error = refusal(&frame(old, &invalid), true);
+        assert!(error.contains("must have version 3"), "{error}");
+    }
+}
+
+/// Blocks are read in batches of 128. Each keeps its own id, layer, shape,
+/// dtype and bytes, also past the first batch.
+#[test]
+fn a_pool_sequence_of_several_batches_keeps_every_block() {
+    use mlxcel_core::cache::{CachePool, KVCache, PagedKvLayout, SequenceStateLayout};
+    struct Stub;
+    impl mlxcel_core::generate::LanguageModel for Stub {
+        fn forward(
+            &self,
+            _: &ffi::MlxArray,
+            _: &mut [KVCache],
+            _: Option<&ffi::MlxArray>,
+        ) -> ffi::UniquePtr<ffi::MlxArray> {
+            unreachable!("the test never runs the model")
+        }
+        fn make_caches(&self) -> Vec<KVCache> {
+            vec![KVCache::new(), KVCache::new()]
+        }
+        fn num_layers(&self) -> usize {
+            2
+        }
+        fn eos_token_ids(&self) -> Vec<i32> {
+            Vec::new()
+        }
+    }
+
+    const PER_LAYER: u64 = 70;
+    let mut payload = coherent_paged_payload();
+    payload.paged_blocks.clear();
+    let table = payload.paged_state.as_mut().unwrap();
+    for (layer, state) in table.layers.iter_mut().enumerate() {
+        state.block_ids = (0..PER_LAYER).map(|i| 1000 * layer as u64 + i).collect();
+        state.len = PER_LAYER as usize * HARDEN_BS;
+        for &id in &state.block_ids {
+            let mut block = harden_block(id, layer);
+            // Finite f16 values that differ in every block, K and V.
+            for (slab, sign) in [(&mut block.keys, 0x00), (&mut block.values, 0x80)] {
+                let mut data = slab.data.to_vec();
+                for (i, value) in data.chunks_exact_mut(2).enumerate() {
+                    value[0] = (id % 1000) as u8;
+                    value[1] = sign | (layer as u8) << 5 | (i % 32) as u8;
+                }
+                slab.data = data.into();
+            }
+            payload.paged_blocks.push(block);
+        }
+    }
+    let tokens = PER_LAYER as usize * HARDEN_BS;
+    payload.metadata.prompt_len = tokens;
+    payload.metadata.current_offset = tokens as i32;
+    let sent = payload.paged_blocks.clone();
+
+    let mut pool = CachePool::new(1);
+    let layout = PagedKvLayout::uniform(2, HARDEN_BS, HARDEN_BS).unwrap();
+    let id = pool
+        .allocate_with_layout(&Stub, Some(SequenceStateLayout::paged_kv_cache(layout)))
+        .unwrap();
+    restore_into_cache_pool_sequence(payload, &mut pool, id).unwrap();
+    let read = serialize_cache_pool_sequence(&pool, id, None, Vec::new()).unwrap();
+
+    let table = &read.paged_state.as_ref().unwrap().layers;
+    let ids: Vec<(u64, usize)> = table
+        .iter()
+        .enumerate()
+        .flat_map(|(layer, state)| state.block_ids.iter().map(move |&id| (id, layer)))
+        .collect();
+    assert_eq!(ids.len(), 2 * PER_LAYER as usize);
+    assert_eq!(read.paged_blocks.len(), sent.len());
+    // The pool gave the blocks ids of its own and kept their order.
+    for ((block, sent), id) in read.paged_blocks.iter().zip(&sent).zip(ids) {
+        assert_eq!((block.block_id, block.layer_idx), id);
+        assert_eq!(block.layer_idx, sent.layer_idx);
+        for (got, want) in [(&block.keys, &sent.keys), (&block.values, &sent.values)] {
+            assert_eq!((&got.shape, got.dtype), (&want.shape, want.dtype));
+            assert_eq!(got.data, want.data);
+        }
+    }
 }

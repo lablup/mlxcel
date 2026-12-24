@@ -1,0 +1,11 @@
+binary	turn	prompt_tokens	completion_tokens	cached_tokens
+before	1	3017	217	2992
+before	2	3261	644	3234
+before	3	3934	900	3905
+before	4	4852	33	0
+before	5	4898	198	4885
+after	1	3017	217	2992
+after	2	3261	644	3234
+after	3	3934	900	3905
+after	4	4861	34	4833
+after	5	4908	160	4895

@@ -87,8 +87,8 @@ pub struct K2HorizonConfig {
     #[serde(default)]
     pub mlp_bias: bool,
 
-    /// Filled from `rope_parameters.rope_theta` by the lift when the flat key is
-    /// absent or null. `None` only when neither spells a base.
+    /// Filled from `rope_parameters.rope_theta` by the lift when that is
+    /// present. `None` only when neither spells a base.
     #[serde(default)]
     pub rope_theta: Option<f32>,
     /// Filled from a non-default `rope_parameters` block by the lift.

@@ -81,6 +81,12 @@ pub(super) struct DecodeState<'s> {
     /// The prompt's token count: the next draw's absolute position is
     /// `prompt_len + generated.len()` (#4135).
     pub(super) prompt_len: usize,
+    /// The prompt itself, and its merged embeddings for a multimodal run,
+    /// to encode the sequence again at a RoPE table threshold (#4381).
+    pub(super) prompt: &'s [i32],
+    pub(super) embeddings: Option<&'s MlxArray>,
+    /// `LanguageModel::rope_table_threshold`, when a decode can reach it.
+    pub(super) rope_threshold: Option<usize>,
     /// Merged EOS ids (model EOS plus the request's stop ids).
     pub(super) eos: Vec<i32>,
     pub(super) max_tokens: usize,
@@ -90,7 +96,7 @@ pub(super) struct DecodeState<'s> {
 impl<'s> DecodeState<'s> {
     pub(super) fn new(
         id: SequenceId,
-        prompt_tokens: &[i32],
+        prompt_tokens: &'s [i32],
         sampling: &'s SamplingConfig,
         eos: Vec<i32>,
         max_tokens: usize,
@@ -102,6 +108,9 @@ impl<'s> DecodeState<'s> {
             history: initial_token_history(prompt_tokens, sampling.needs_token_history()),
             generated: Vec::new(),
             prompt_len: prompt_tokens.len(),
+            prompt: prompt_tokens,
+            embeddings: None,
+            rope_threshold: None,
             eos,
             max_tokens,
             logprobs: LogprobsConfig::default(),
@@ -134,6 +143,15 @@ impl<'s> DecodeState<'s> {
         KeyedDraw::for_row(self.sampling, position)
             .map(|draw| vec![Some(draw)])
             .unwrap_or_default()
+    }
+
+    /// Whether the next append is the one a re-encode must precede, with
+    /// `in_flight` appends past the committed stream. The last emitted token
+    /// is not appended yet, so the state holds one position less than the
+    /// stream.
+    pub(super) fn reencode_due(&self, in_flight: usize) -> bool {
+        self.rope_threshold
+            .is_some_and(|limit| self.prompt_len + self.generated.len() + in_flight == limit + 1)
     }
 
     pub(super) fn last_token(&self) -> Result<i32, DirectEngineError> {
@@ -174,6 +192,16 @@ pub(super) enum Teardown {
     /// stay and are released when the caller closes the sequence, which every
     /// caller of `decode` does right after it (see the module docs).
     Discard,
+}
+
+/// How one stretch of [`DirectEngine::decode`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Decoded {
+    /// The run finished (or the callback stopped it).
+    Finished,
+    /// The sequence must be encoded again before its next forward; nothing is
+    /// in flight.
+    AtThreshold,
 }
 
 impl<M: LanguageModel> DirectEngine<M> {
@@ -247,12 +275,27 @@ impl<M: LanguageModel> DirectEngine<M> {
     }
 
     /// Decode `state` after its first token until the finish step ends it or
-    /// `on_token` returns `false`.
+    /// `on_token` returns `false`. A pipeline drains and stops where the
+    /// sequence must be encoded again first
+    /// ([`DirectEngine::reencode_if_due`]) and restarts after it.
     pub(super) fn decode<F: FnMut(i32) -> bool>(
         &mut self,
         state: &mut DecodeState<'_>,
         on_token: &mut F,
     ) -> Result<(), DirectEngineError> {
+        loop {
+            self.reencode_if_due(state)?;
+            if self.decode_to_threshold(state, on_token)? == Decoded::Finished {
+                return Ok(());
+            }
+        }
+    }
+
+    fn decode_to_threshold<F: FnMut(i32) -> bool>(
+        &mut self,
+        state: &mut DecodeState<'_>,
+        on_token: &mut F,
+    ) -> Result<Decoded, DirectEngineError> {
         if let Some((params, teardown)) = self.decode_lookahead(state.id, state.sampling) {
             // The raised command-buffer input budget pays off only where
             // step n+1 is encoded while the device still runs step n; a
@@ -266,7 +309,8 @@ impl<M: LanguageModel> DirectEngine<M> {
             let _decode_budget = crate::DecodeCommandBufferBudget::enter();
             return self.decode_pipelined_rows(state, teardown, on_token);
         }
-        self.decode_sync(state, on_token)
+        self.decode_sync(state, on_token)?;
+        Ok(Decoded::Finished)
     }
 
     /// The synchronous loop: forward, per-row sample, host read, finish.
@@ -276,6 +320,7 @@ impl<M: LanguageModel> DirectEngine<M> {
         on_token: &mut F,
     ) -> Result<(), DirectEngineError> {
         loop {
+            self.reencode_if_due(state)?;
             let id = state.id;
             let input = crate::from_slice_i32(&[state.last_token()?], &[1, 1]);
             let batch = StepBatch {

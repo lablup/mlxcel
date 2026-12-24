@@ -354,6 +354,9 @@ pub(super) use batch_write::hip_decode_scatter_enabled;
 #[path = "paged_prefill_rows.rs"]
 mod prefill_rows;
 
+#[path = "paged_block_runs.rs"]
+mod block_runs;
+
 #[path = "paged_fp8.rs"]
 pub(super) mod paged_fp8;
 pub use paged_fp8::{PagedKvDtype, PagedKvScale, validate_paged_kv_scales};
@@ -1957,6 +1960,31 @@ impl PagedBlockPool {
         }
     }
 
+    /// Evaluate the slabs of `layers` and wait for them, reporting a failure
+    /// instead of aborting.
+    ///
+    /// This first waits for the work already submitted, such as a decode step.
+    /// While that runs it holds every slab it reads, so each pending
+    /// `slice_update` would copy a whole slab (#4374). Afterwards MLX writes a
+    /// slab in place exactly when nothing else refers to it, and an unevaluated
+    /// reader still gets its copy: the wait changes the cost, never a value.
+    /// It takes no extra time, because the writes would queue behind that work.
+    /// MLX reports a failure of that work here, and only once. A caller that
+    /// must tell it from a failure of the writes waits for the work first.
+    ///
+    /// Used by: the decode role's handoff import
+    /// (`BatchScheduler::step_handoff_import`)
+    pub fn try_eval_layers(&self, layers: std::ops::RangeInclusive<usize>) -> Result<(), String> {
+        let slabs: Vec<&MlxArray> = [&self.pool_k, &self.pool_v]
+            .into_iter()
+            .flat_map(|side| side.get(layers.clone()).unwrap_or_default())
+            .flatten()
+            .filter_map(|slab| slab.as_ref())
+            .collect();
+        ffi::try_synchronize_default().map_err(|e| e.what().to_string())?;
+        crate::try_eval_all(&slabs).map_err(|e| e.what().to_string())
+    }
+
     /// [`Self::write_prefill`]'s multi-block span written as runs: blocks
     /// whose rows follow each other in one slab form one contiguous range of
     /// the slab's token-row view (`[slab_blocks * block_size, Hkv, D]`), and
@@ -1979,18 +2007,7 @@ impl PagedBlockPool {
         let n_new = last_abs - first_abs;
         let first_block = (first_abs / block_size) as usize;
         let last_block = ((last_abs - 1) / block_size) as usize;
-        // Freed rows are pushed in release order and popped last-in first-out,
-        // so a span drawing on rows a finished sequence released gets them in
-        // descending order and every block becomes its own run: 17 writes per
-        // layer and side for a 525-token prompt instead of one, about 8600
-        // copy launches for four admitted prompts on Gemma 4 31B and a 100 ms
-        // eager step after the prefill. Popping the smallest free row first
-        // (the list kept in descending order) hands the span ascending rows,
-        // so recycled rows that were contiguous merge again.
-        let free = &mut self.free_rows[layer_idx];
-        if !free.is_sorted_by(|a, b| a >= b) {
-            free.sort_unstable_by(|a, b| b.cmp(a));
-        }
+        self.sort_free_rows(layer_idx);
         // (slab, first token row in the slab, first prefill token, length)
         let mut runs: Vec<(usize, i32, i32, i32)> = Vec::new();
         for block_index in first_block..=last_block {
@@ -2174,7 +2191,7 @@ impl PagedBlockPool {
     /// `[block_size, n_kv_heads, head_dim]` slab that [`Self::write_block`]
     /// accepts. The WHOLE block (including any trailing padding slots) is
     /// returned, so a decode node can reconstruct a byte-identical block via
-    /// [`Self::acquire_and_write_block`].
+    /// [`Self::write_block`].
     pub fn read_block_contents(
         &self,
         block_id: PagedBlockId,
@@ -2195,7 +2212,7 @@ impl PagedBlockPool {
         let block_size = self.layout.block_size as i32;
 
         // Slice the source row's [block_size, H, D] slab out of K and V (the bare
-        // layout-A slab convention `write_block`/`acquire_and_write_block` accept).
+        // layout-A slab convention `write_block` accepts).
         let slab = |pool: &MlxArray| -> UniquePtr<MlxArray> {
             let window = ffi::slice(
                 pool,
@@ -2212,8 +2229,9 @@ impl PagedBlockPool {
     /// Acquire a fresh block on `layer_idx` and write `k_block`/`v_block` (bare
     /// layout-A `[block_size, n_kv_heads, head_dim]` slabs, as produced by
     /// [`Self::read_block_contents`]) into it at slot 0. The returned block
-    /// starts at refcount 1. Used by the decode node to materialize a
-    /// transferred block on a fresh physical row (#125).
+    /// starts at refcount 1. Only for tests: a decode node takes all blocks of a
+    /// transfer first (`CachePool::begin_paged_restore`).
+    #[cfg(test)]
     pub fn acquire_and_write_block(
         &mut self,
         layer_idx: usize,
@@ -2980,6 +2998,26 @@ impl PagedBlockPool {
         self.pool_k.get(layer_idx).map(Vec::len).unwrap_or(0)
     }
 
+    /// Make [`Self::assign_row`] hand out the free rows of `layer_idx` in
+    /// ascending order, for a write that merges consecutive rows.
+    ///
+    /// Freed rows are pushed in release order and popped last-in first-out,
+    /// so a span drawing on rows a finished sequence released gets them in
+    /// descending order and every block becomes its own run: 17 writes per
+    /// layer and side for a 525-token prompt instead of one, about 8600
+    /// copy launches for four admitted prompts on Gemma 4 31B and a 100 ms
+    /// eager step after the prefill. Popping the smallest free row first
+    /// (the list kept in descending order) hands the span ascending rows,
+    /// so recycled rows that were contiguous merge again.
+    ///
+    /// Used by: `write_prefill_runs`, `write_blocks`
+    fn sort_free_rows(&mut self, layer_idx: usize) {
+        let free = &mut self.free_rows[layer_idx];
+        if !free.is_sorted_by(|a, b| a >= b) {
+            free.sort_unstable_by(|a, b| b.cmp(a));
+        }
+    }
+
     /// Resolve the physical pool row for `block_id` on `layer_idx`, assigning
     /// one lazily on first write (reusing a freed row when available) and
     /// appending pool slabs if the new row exceeds capacity.
@@ -3106,7 +3144,10 @@ impl PagedBlockPool {
         Ok(())
     }
 
-    fn acquire_block(&mut self, layer_idx: usize) -> Result<PagedBlockId, String> {
+    /// Take a free block of `layer_idx`, or mint one within the budget.
+    ///
+    /// Used by: this pool's writes, `CachePool::begin_paged_restore`
+    pub(super) fn acquire_block(&mut self, layer_idx: usize) -> Result<PagedBlockId, String> {
         self.validate_layer(layer_idx)?;
         if let Some(block_id) = self.free_lists[layer_idx].pop() {
             let record = self

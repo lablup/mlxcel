@@ -14,16 +14,16 @@
 
 //! A finished speculative burst stores no end-of-generation snapshot for a
 //! chat turn with a history boundary (issue #3934), the rule classic serving
-//! applies since #3040; a raw completion keeps it.
+//! applies since #3040. A request without a boundary stores its prompt end
+//! instead on the targets whose MTP prefill takes a capture (#4337).
 //!
 //! Every burst arm donates through
 //! [`BatchScheduler::donate_finished_burst_cache`]: the B=1 slice and the
 //! legacy run-to-completion burst through
 //! [`BatchScheduler::finish_speculative_b1`], the B>1 batched burst per row
-//! from `try_speculative_burst`. The tiny fixtures cannot run a legacy or a
-//! batched burst (the legacy arm is selected by `MLXCEL_MTP_TICK_SLICE=0`
-//! only, and only Gemma 4 and the DFlash targets batch), so those two arms are
-//! driven at the calls they make.
+//! from `try_speculative_burst`. The tests here run the slice and drive the other
+//! two arms at the calls they make; `scheduler_burst_prompt_end_tests` runs
+//! the run-to-completion burst too.
 
 use super::scheduler_burst_snapshot_tests::{
     finish_as_burst, mellum_burst_scheduler, peek_origin, run_mellum_chat,
@@ -39,10 +39,92 @@ fn mellum_checkpoint() -> tempfile::TempDir {
     dir
 }
 
-/// A raw completion chain keeps the end-of-generation entry: the next prompt
-/// extends `prompt + reply`, and adopts it.
+/// Every MTP arm of the legacy run-to-completion burst threads the prefill
+/// capture into its adapter (#4337), on the Mellum, Nemotron-H, Qwen 3.5 and
+/// Qwen3.8-Flash-Next targets alike. Before #4337 only the
+/// Qwen3.8-Flash-Next arm did, so the other families stored no prompt-end
+/// snapshot and kept the verify-written end-of-generation entry. The DFlash
+/// burst takes no capture on any target.
+///
+/// The capture is built only for a pairing the exactness gate admits: a
+/// declined pairing serves every request classically, and a capture built
+/// for it would copy the prompt prefix and be dropped unfilled. The tiny
+/// Qwen 3.5 model declines on every backend (its key head dim is 2), so its
+/// legacy burst builds none.
 #[test]
-fn raw_completion_burst_chain_adopts_its_end_of_generation_entry() {
+fn legacy_burst_takes_the_prefill_capture_for_every_mtp_arm() {
+    use super::burst_prefill_capture::{
+        legacy_burst_takes_prefill_capture, mtp_prefill_captures_snapshots,
+    };
+    use crate::models::qwen4_exp::parity_tests::{fixture, tiny_model};
+    use crate::server::batch::speculative_burst::mtp_capable_target;
+
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let dir = mellum_checkpoint();
+    let sched = mellum_burst_scheduler(test_store(), dir.path());
+    let mtp = &sched.speculative_dispatch;
+    assert!(mtp_prefill_captures_snapshots(sched.engine.model()));
+    assert!(legacy_burst_takes_prefill_capture(
+        sched.engine.model(),
+        mtp
+    ));
+
+    let qwen4 = LoadedModel::Qwen4ExpVLM(crate::vision::Qwen4ExpVLModel {
+        text_model: tiny_model(&fixture("model")),
+        vision_encoder: None,
+        text_only_path: None,
+        processor: crate::vision::processors::qwen2_vl::Qwen2VLProcessor::new_with_norm(
+            16, 2, 2, [0.5; 3], [0.5; 3],
+        ),
+        image_token_id: 0,
+        video_token_id: 0,
+        vision_start_token_id: 0,
+        spatial_merge_size: 2,
+    });
+    assert!(mtp_prefill_captures_snapshots(&qwen4));
+    assert_eq!(
+        legacy_burst_takes_prefill_capture(&qwen4, mtp),
+        mtp_capable_target(&qwen4, 2),
+        "the Qwen3.8-Flash-Next legacy arm takes the capture where the gate admits it"
+    );
+
+    let qwen35 = LoadedModel::Qwen35(crate::models::qwen3_5_tests::two_layer_model());
+    assert!(mtp_prefill_captures_snapshots(&qwen35));
+    assert!(
+        !mtp_capable_target(&qwen35, 2),
+        "the tiny Qwen 3.5 model declines MTP on every backend"
+    );
+    assert!(
+        !legacy_burst_takes_prefill_capture(&qwen35, mtp),
+        "a pairing the gate declines builds no capture"
+    );
+    let dflash = crate::server::SpeculativeDispatch::DFlash {
+        draft_model_path: dir.path().to_path_buf(),
+        block_size: 2,
+        block_size_source: crate::cli::draft_block_policy::BlockSizeSource::Override,
+        user_requested_explicit_kind: true,
+    };
+    assert!(!legacy_burst_takes_prefill_capture(&qwen4, &dflash));
+    // A block width below 2 drafts nothing, so no burst fills a capture.
+    let width_one = crate::server::SpeculativeDispatch::Mtp {
+        draft_model_path: dir.path().to_path_buf(),
+        block_size: 1,
+        block_size_source: crate::cli::draft_block_policy::BlockSizeSource::Override,
+        user_requested_explicit_kind: true,
+    };
+    assert!(!legacy_burst_takes_prefill_capture(
+        sched.engine.model(),
+        &width_one
+    ));
+}
+
+/// A raw completion chain adopts the prompt-end entry the burst captured
+/// (#4337), as a classic finish stores it (#3040): the reply rows after the
+/// prompt end are not part of the entry. Before #4337 Mellum's burst stored
+/// the verify-written end-of-generation entry instead, which covered the
+/// reply rows.
+#[test]
+fn raw_completion_burst_chain_adopts_its_prompt_end_entry() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _tail = crate::server::prompt_cache::decoded_tail::override_decoded_tail_for_test(false);
     let dir = mellum_checkpoint();
@@ -60,15 +142,111 @@ fn raw_completion_burst_chain_adopts_its_end_of_generation_entry() {
     next.extend_from_slice(&first.generated_token_ids);
     next.extend([4, 3]);
     let (origin, matched) =
-        peek_origin(&sched, &store, &next).expect("the burst stored an end-of-generation entry");
+        peek_origin(&sched, &store, &next).expect("the burst stored a prompt-end entry");
     assert_eq!(origin, SnapshotOrigin::Completion);
-    assert!(
-        matched > first_prompt.len(),
-        "the entry covers the reply rows the state holds (matched {matched})"
+    assert_eq!(
+        matched,
+        first_prompt.len(),
+        "the entry stops at the prompt end, not prompt + reply"
     );
 
     let second = run_mellum_chat(&mut sched, &next, None, 4);
     assert_eq!(second.cached_tokens, matched);
+}
+
+/// Every capture family opts into the prompt-end capture (#4337), so a first
+/// turn stores the prompt end classic serving stores instead of the
+/// verify-written end-of-generation entry. Mellum's B=1 burst path is also
+/// driven end to end below, and `scheduler_burst_prompt_end_tests` runs all
+/// three; this pins the family gate.
+#[test]
+fn prompt_end_capture_is_enabled_for_every_capture_family() {
+    use super::burst_prefill_capture::{
+        legacy_burst_takes_prefill_capture, mtp_prefill_captures_prompt_end,
+        mtp_prefill_captures_snapshots,
+    };
+
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mtp = crate::server::SpeculativeDispatch::Mtp {
+        draft_model_path: std::path::PathBuf::from("/tmp/test-mtp-drafter"),
+        block_size: 2,
+        block_size_source: crate::cli::draft_block_policy::BlockSizeSource::Override,
+        user_requested_explicit_kind: true,
+    };
+    let families: Vec<(&str, LoadedModel)> = vec![
+        (
+            "Mellum",
+            LoadedModel::Mellum(crate::models::mellum_tests::tiny_random_wrapper()),
+        ),
+        (
+            "NemotronH",
+            LoadedModel::NemotronH(crate::models::nemotron_h::tests::hybrid_mtp_model()),
+        ),
+        (
+            "Qwen35",
+            LoadedModel::Qwen35(crate::models::qwen3_5_tests::two_layer_model()),
+        ),
+    ];
+    for (name, model) in &families {
+        assert!(
+            mtp_prefill_captures_snapshots(model),
+            "{name} is a capture family"
+        );
+        assert!(
+            mtp_prefill_captures_prompt_end(model),
+            "{name} captures the prompt end of a first turn (#4337)"
+        );
+        // The legacy arm takes the capture wherever its burst runs, past the
+        // exactness gate; the tiny Qwen 3.5 model is declined there.
+        assert_eq!(
+            legacy_burst_takes_prefill_capture(model, &mtp),
+            crate::server::batch::speculative_burst::mtp_capable_target(model, 2),
+            "{name}'s legacy MTP arm threads the prefill capture where the gate admits it (#4337)"
+        );
+    }
+}
+
+/// On a family that captures the prompt end (Qwen3.8-Flash-Next #4228, and
+/// from #4337 the Mellum, Nemotron-H and Qwen 3.5 families), a burst without
+/// a history boundary stores what a classic finish stores
+/// (`insert_prompt_end_snapshot`, #3040): the prompt-end state, keyed by the
+/// prompt alone, and no end-of-generation entry. The #1144 warm-up for the
+/// next turn then restores the prompt end, as on a classic server, instead of
+/// the verify-written reply rows.
+#[test]
+fn prompt_end_capture_burst_stores_the_prompt_end_and_no_end_of_generation_entry() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _tail = crate::server::prompt_cache::decoded_tail::override_decoded_tail_for_test(false);
+    let dir = mellum_checkpoint();
+    let store = test_store();
+    let mut sched = mellum_burst_scheduler(store.clone(), dir.path());
+
+    let first_prompt = prompt(16);
+    let first = run_mellum_chat(&mut sched, &first_prompt, None, 8);
+    assert!(
+        first.speculative.is_some(),
+        "the request runs as an MTP burst"
+    );
+    assert!(
+        sched.prompt_cache_prompt_end_stored.is_empty(),
+        "the finish consumed the prompt-end bookkeeping"
+    );
+
+    let mut next = first_prompt.clone();
+    next.extend_from_slice(&first.generated_token_ids);
+    next.extend([4, 3]);
+    assert_eq!(
+        peek_origin(&sched, &store, &next),
+        Some((SnapshotOrigin::Completion, first_prompt.len())),
+        "the longest stored prefix is the prompt end, not prompt + reply"
+    );
+    assert_eq!(
+        sched
+            .batch_observability
+            .snapshot()
+            .prompt_cache_reject_state_offset_mismatch,
+        0
+    );
 }
 
 /// The #1144 warm-up for the next turn restores the burst turn's boundary

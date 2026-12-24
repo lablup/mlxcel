@@ -143,6 +143,8 @@ mod phi4_audio;
 mod qwen2_vl_runtime;
 #[cfg(feature = "iree")]
 mod qwen3_vl_runtime;
+#[cfg(all(test, feature = "iree"))]
+mod qwen_vl_packed_weight_tests;
 #[cfg(feature = "iree")]
 mod ssm_model_check;
 #[cfg(any(feature = "iree", test))]

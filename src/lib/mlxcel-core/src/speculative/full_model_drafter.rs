@@ -60,6 +60,13 @@
 //! [`prompt_lookup_unsupported_reason`] is refused at construction, the
 //! same rule the target is held to by `Engine::verify_rounds_unsupported`
 //! (#2495).
+//!
+//! A draft model that picks its RoPE table from the sequence length
+//! ([`LanguageModel::rope_table_threshold`]) is told the whole context's
+//! length on every context forward, so the chunks of one catch-up agree on
+//! the table (#4381). When the context grows past the threshold, the caches
+//! are dropped and the context is fed again, and a block stops at the
+//! threshold.
 
 use super::prompt_lookup::prompt_lookup_unsupported_reason;
 use crate::cache::can_trim_prompt_cache;
@@ -129,7 +136,8 @@ impl FullModelDraftStats {
 /// the module docs).
 pub struct DraftModelState {
     caches: Vec<KVCache>,
-    /// Draft-model EOS ids: a proposal that is one ends the block.
+    /// Draft-model EOS ids: a proposal that is one ends the block, and so does
+    /// one in the sampler's `stop_token_ids`.
     eos: Vec<i32>,
     /// Prompt followed by every emitted token.
     context: Vec<i32>,
@@ -143,6 +151,10 @@ pub struct DraftModelState {
     /// Size of the draft model's embedding table when known
     /// ([`Self::with_input_vocab`]).
     input_vocab: Option<usize>,
+    /// [`LanguageModel::rope_table_threshold`] of the draft model.
+    rope_threshold: Option<usize>,
+    /// The context length the cached positions were rotated for.
+    rope_span: usize,
 }
 
 impl std::fmt::Debug for DraftModelState {
@@ -178,6 +190,8 @@ impl DraftModelState {
             stats: FullModelDraftStats::default(),
             last_drafted: false,
             input_vocab: None,
+            rope_threshold: model.rope_table_threshold(),
+            rope_span: 0,
         })
     }
 
@@ -225,7 +239,12 @@ impl DraftModelState {
     /// Used by: `server::batch::scheduler::prompt_lookup`.
     #[must_use]
     pub fn catch_up_ticks(&self, context_len: usize, chunk_len: usize) -> usize {
-        let tail = context_len.saturating_sub(self.cached_positions());
+        let cached = if self.outgrows_table(context_len) {
+            0
+        } else {
+            self.cached_positions()
+        };
+        let tail = context_len.saturating_sub(cached);
         tail.saturating_sub(STEADY_TAIL)
             .div_ceil(chunk_len.max(MIN_CATCH_UP_CHUNK) - 1)
     }
@@ -267,6 +286,35 @@ impl DraftModelState {
         }
         self.held += confirmed;
         self.held_drafts.clear();
+        // The context outgrew the table its cached prefix was rotated with:
+        // nothing cached is usable, so the whole context is owed again.
+        if self.held > 0 && self.outgrows_table(self.context.len()) {
+            trim_caches(&mut self.caches, self.held);
+            self.held = 0;
+        }
+    }
+
+    /// Whether the cached positions were rotated for a context on the short
+    /// side of the draft model's RoPE threshold and `context_len` is past it.
+    fn outgrows_table(&self, context_len: usize) -> bool {
+        self.rope_threshold
+            .is_some_and(|limit| self.rope_span <= limit && context_len > limit)
+    }
+
+    /// Announce the whole context's length for one forward that feeds a part
+    /// of it, and remember it as what the cached positions were rotated for.
+    fn announce_context(&mut self) -> crate::prefill_span::PrefillSpan {
+        self.rope_span = self.context.len();
+        crate::prefill_span::announce(self.rope_span as i32)
+    }
+
+    /// How many proposals may follow the context before feeding one would
+    /// cross the draft model's RoPE threshold.
+    fn proposals_before_threshold(&self) -> usize {
+        match self.rope_threshold {
+            Some(limit) if self.context.len() <= limit => limit - self.context.len() + 1,
+            _ => usize::MAX,
+        }
     }
 
     fn clear(&mut self, caches: Vec<KVCache>) {
@@ -384,6 +432,7 @@ impl<'a, M: LanguageModel + ?Sized> FullModelDrafter<'a, M> {
     fn forward_chunks(&mut self, tokens: &[i32], chunk_len: usize) -> Result<(), DrafterError> {
         for chunk in tokens.chunks(chunk_len) {
             let input = self.state.input_array(chunk);
+            let _span = self.state.announce_context();
             let _logits = self
                 .model
                 .try_forward_with_sequence_id(&input, None, &mut self.state.caches, None)
@@ -430,7 +479,7 @@ impl<M: LanguageModel + ?Sized> Drafter for FullModelDrafter<'_, M> {
         last_bonus: i32,
         _hidden: Option<&MlxArray>,
         block_size: usize,
-        _sampler: &SamplingConfig,
+        sampler: &SamplingConfig,
     ) -> Result<Vec<i32>, DrafterError> {
         debug_assert!(
             self.state.context.last().is_none_or(|&t| t == last_bonus),
@@ -468,10 +517,20 @@ impl<M: LanguageModel + ?Sized> Drafter for FullModelDrafter<'_, M> {
         let (leading, last) = tail.split_at(tail.len().saturating_sub(chunk_len));
         self.forward_chunks(leading, chunk_len)?;
         let mut draft = Vec::with_capacity(block_size);
-        let mut next = self.step(last)?;
+        let mut next = {
+            let _span = self.state.announce_context();
+            self.step(last)?
+        };
         self.state.held = self.state.context.len();
+        let block_size = block_size.min(self.state.proposals_before_threshold());
         draft.push(next);
-        while draft.len() < block_size && !self.state.eos.contains(&next) {
+        // Nothing past a stop is emitted, so a proposal that is one ends the
+        // block. The target's turn-end tokens can be absent from the draft
+        // model's own list; the sampler carries them (#4301).
+        while draft.len() < block_size
+            && !self.state.eos.contains(&next)
+            && !sampler.stop_token_ids.contains(&next)
+        {
             // `next` is now a proposal in the caches; the last one is not fed.
             self.state.held_drafts.push(next);
             next = self.step(&[next])?;

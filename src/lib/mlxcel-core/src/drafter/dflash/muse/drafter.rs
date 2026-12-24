@@ -28,9 +28,7 @@ use super::cache::MuseAssistantContextCache;
 use super::config::{MUSE_ASSISTANT_INITIAL_BLOCK_SIZE, MuseAssistantConfig};
 use super::model::{MuseAssistantModel, block_input};
 use super::rows::{block_input_rows, finite_row_flags};
-use crate::drafter::dflash::drafter::{
-    apply_drafter_load_dtype_policy, sample_block_per_position_array,
-};
+use crate::drafter::dflash::drafter::apply_drafter_load_dtype_policy;
 
 /// Boxed [`Drafter`] for the Muse Glimmer assistant. Owns the model and its
 /// per-layer context windows; `reset` rebuilds the windows between runs.
@@ -135,6 +133,18 @@ impl MuseAssistantDrafter {
         let block = block_input(last_bonus, self.model.config.mask_token_id, block_size);
         Ok(self.model.forward(&block, target_hidden, &mut self.caches))
     }
+}
+
+/// The proposals of `[rows, block_size, vocab]` draft logits, lazy `int32`
+/// `[rows, block_size - 1]`: the argmax of every masked slot, whatever the
+/// request's sampler is. The round loop samples its verify rows and accepts a
+/// draft the sampler drew too, which keeps plain sampling's distribution only
+/// for a draft that is a function of the context alone (issue #4306).
+///
+/// Used by: every draft method of [`MuseAssistantDrafter`].
+fn proposals(logits: &MlxArray) -> UniquePtr<MlxArray> {
+    let slots = crate::utils::slice_axis(logits, 1, 1, ffi::array_shape(logits)[1]);
+    ffi::astype(&ffi::argmax_last_axis(&slots), crate::dtype::INT32)
 }
 
 /// The target-side facts the pairing check reads.
@@ -305,18 +315,21 @@ impl Drafter for MuseAssistantDrafter {
         true
     }
 
+    /// The proposals never depend on the sampler or its randomness.
+    fn supports_sampled_verify(&self) -> bool {
+        true
+    }
+
     fn draft_block(
         &mut self,
         last_bonus: i32,
         hidden: Option<&MlxArray>,
         block_size: usize,
-        sampler: &SamplingConfig,
+        _sampler: &SamplingConfig,
     ) -> Result<Vec<i32>, DrafterError> {
         let logits = self.logits_for(last_bonus, hidden, block_size)?;
-        let tokens = sample_block_per_position_array(&logits, block_size, sampler)?;
-        let tokens = ffi::astype(&tokens, crate::dtype::INT32);
         Ok(crate::drafter::dflash::materialize_argmax_i32_vec(
-            &tokens,
+            &proposals(&logits),
             block_size - 1,
         ))
     }
@@ -326,10 +339,10 @@ impl Drafter for MuseAssistantDrafter {
         last_bonus: i32,
         hidden: Option<&MlxArray>,
         block_size: usize,
-        sampler: &SamplingConfig,
+        _sampler: &SamplingConfig,
     ) -> Result<UniquePtr<MlxArray>, DrafterError> {
         let logits = self.logits_for(last_bonus, hidden, block_size)?;
-        sample_block_per_position_array(&logits, block_size, sampler)
+        Ok(proposals(&logits))
     }
 
     fn drafts_rows(&self) -> bool {
@@ -342,6 +355,15 @@ impl Drafter for MuseAssistantDrafter {
             .and_then(|cache| usize::try_from(cache.window()).ok())
     }
 
+    /// Every layer's context window counts the prompt rows the target left
+    /// out, so the rows that follow keep their absolute positions.
+    fn skip_context(&mut self, positions: usize) {
+        let positions = i32::try_from(positions).unwrap_or(i32::MAX);
+        for cache in &mut self.caches {
+            cache.skip(positions);
+        }
+    }
+
     fn begin_rows(&mut self, rows: usize) {
         self.row_caches = (0..rows).map(|_| self.model.make_caches()).collect();
     }
@@ -350,7 +372,7 @@ impl Drafter for MuseAssistantDrafter {
         &mut self,
         rows: &[RowDraftInput<'_>],
         block_size: usize,
-        sampler: &SamplingConfig,
+        _sampler: &SamplingConfig,
     ) -> Result<RowDrafts, DrafterError> {
         Self::ensure_block_size(block_size)?;
         let refuse = |reason: String| Err(DrafterError::DraftFailed { reason });
@@ -386,15 +408,8 @@ impl Drafter for MuseAssistantDrafter {
             }
         }
         let logits = self.model.forward_rows(&block, &hidden, &mut caches);
-        let tokens = (0..rows.len() as i32)
-            .map(|r| {
-                let row = crate::utils::slice_axis(&logits, 0, r, r + 1);
-                sample_block_per_position_array(&row, block_size, sampler)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let refs: Vec<&MlxArray> = tokens.iter().map(|t| &**t).collect();
         Ok(RowDrafts {
-            tokens: ffi::astype(&crate::concatenate_many(&refs, 0), crate::dtype::INT32),
+            tokens: proposals(&logits),
             finite: finite_row_flags(&logits),
         })
     }

@@ -1849,7 +1849,10 @@ pub(crate) fn strip_gemma4_kv_shared_weights(
         return;
     }
 
-    let first_kv_shared = num_hidden_layers.saturating_sub(num_kv_shared_layers);
+    let first_kv_shared = mlxcel_model_spec::kv_sharing::first_kv_shared_layer(
+        num_hidden_layers,
+        num_kv_shared_layers,
+    );
 
     // Suffixes that must not exist for language-model KV-shared layers.
     const KV_PROJ_SUFFIXES: &[&str] = &[
@@ -2417,6 +2420,28 @@ where
     }
 
     Ok((weights, backing))
+}
+
+/// Copy `keys` from a wrapper config into its nested text config where the
+/// nested one lacks them (or holds `null`). A value the text config sets wins.
+///
+/// Used by: the Mistral 3 wrapper loaders, text-only and VLM
+pub(crate) fn inherit_config_keys_if_missing(
+    text_config: &mut Value,
+    wrapper: &Value,
+    keys: &[&str],
+) -> Result<(), String> {
+    let text_config = text_config
+        .as_object_mut()
+        .ok_or("Expected text_config to be a JSON object")?;
+    for key in keys {
+        if text_config.get(*key).is_none_or(Value::is_null)
+            && let Some(value) = wrapper.get(*key).filter(|value| !value.is_null())
+        {
+            text_config.insert((*key).to_string(), value.clone());
+        }
+    }
+    Ok(())
 }
 
 /// Ensure lm_head weights exist for models with tied embeddings.

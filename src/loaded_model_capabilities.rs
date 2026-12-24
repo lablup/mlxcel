@@ -533,7 +533,7 @@ impl LoadedModel {
     }
 
     /// Bind any pending Gemma 4 VLM `per_layer_inputs` tensor (just
-    /// projected by `get_input_embeddings_with_audio_and_cache`) to a
+    /// built by `get_input_embeddings_with_audio_and_cache`) to a
     /// specific server sequence id so a burst of Gemma 4 VLM requests
     /// in a single drain tick cannot have one row's prefill consume
     /// another row's tensor.

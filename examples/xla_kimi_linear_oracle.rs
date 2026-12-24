@@ -275,14 +275,17 @@ fn to_f32(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-fn argmax(values: &[f32]) -> i32 {
-    let mut best = 0usize;
-    for (i, v) in values.iter().enumerate() {
-        if *v > values[best] {
-            best = i;
-        }
-    }
-    best as i32
+// The divergence gate needs the candidates and scores on both sides.
+// Stable sorting preserves the original first-maximum rule for ties.
+fn top_five(values: &[f32]) -> (Vec<i32>, Vec<f32>) {
+    assert!(values.iter().all(|v| v.is_finite()), "non-finite logits");
+    let mut ranked: Vec<_> = values.iter().copied().enumerate().collect();
+    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).expect("finite logits"));
+    ranked
+        .into_iter()
+        .take(5)
+        .map(|(id, score)| (id as i32, score))
+        .unzip()
 }
 
 fn main() {
@@ -347,20 +350,32 @@ fn main() {
     mlxcel_core::eval(&logits);
     let row = mlxcel_core::generate::logits_at_position(&logits, prompt_ids.len() - 1);
     mlxcel_core::eval(&row);
-    let mut next = argmax(&mlxcel_core::utils::array_to_vec_f32(&row));
-    let mut ref_ids = vec![next];
+    let mut ref_ids = Vec::new();
+    let mut top_ids = Vec::new();
+    let mut top_logits = Vec::new();
+    let mut record = |logits: &MlxArray| {
+        let (ids, scores) = top_five(&mlxcel_core::utils::array_to_vec_f32(logits));
+        let next = ids[0];
+        ref_ids.push(next);
+        top_ids.push(ids);
+        top_logits.push(scores);
+        next
+    };
+    let mut next = record(&row);
     for _ in 1..max_new {
         let token = mlxcel_core::from_slice_i32(&[next], &[1, 1]);
         let logits = model.forward(&token, &mut caches);
         mlxcel_core::eval(&logits);
-        next = argmax(&mlxcel_core::utils::array_to_vec_f32(&logits));
-        ref_ids.push(next);
+        next = record(&logits);
     }
 
     let oracle = serde_json::json!({
+        "oracle_kind": "mlx",
         "prompt_text": "kimi-linear-tiny synthetic prompt",
         "prompt_ids": prompt_ids,
         "ref_token_ids": ref_ids,
+        "ref_top5_ids": top_ids,
+        "ref_top5_logits": top_logits,
     });
     std::fs::write(
         out.join("oracle.json"),
@@ -385,4 +400,11 @@ fn main() {
         ref_ids.len(),
         out.display()
     );
+}
+
+#[test]
+fn top_five_keeps_the_first_maximum_and_aligns_scores() {
+    let (ids, scores) = top_five(&[0.0, 2.0, 2.0, -1.0, 0.5, 1.0]);
+    assert_eq!(ids, [1, 2, 5, 4, 0]);
+    assert_eq!(scores, [2.0, 2.0, 1.0, 0.5, 0.0]);
 }

@@ -834,16 +834,17 @@ pub(super) fn validate_muse_glimmer_cli_unsupported_options(
             );
         }
     }
-    // Glimmer 1.5 declares a video processor (issue #4131); 1.0 does not.
-    ensure!(
-        args.generation.video.is_empty()
-            || mlxcel::models::model_has_native_video(
-                mlxcel::models::ModelType::MuseGlimmerVLM,
-                &args.model.model
-            ),
-        "this Muse Glimmer checkpoint declares no video processor (only Glimmer 1.5 takes \
-         video); use --image for static images"
-    );
+    // The original 1.0 and 1.5 releases declare a video processor; some MLX
+    // conversions do not, and a malformed one is refused with its reason
+    // (issues #4131, #4323).
+    if !args.generation.video.is_empty()
+        && let Some(reason) =
+            mlxcel::vision::processors::muse_glimmer_video::muse_glimmer_video_refusal(
+                &args.model.model,
+            )
+    {
+        return Err(anyhow!(reason));
+    }
     // `q4` stores the global layers as 4-bit and keeps the sliding
     // layers FP16 (issue #4134); the other quantized modes are not wired.
     ensure!(
@@ -1255,7 +1256,7 @@ fn cli_video_content_part_count(model_path: &Path, num_videos: usize) -> usize {
             | mlxcel::models::ModelType::Qwen4ExpVLM
             | mlxcel::models::ModelType::Glm5NextVLM,
         ) => num_videos,
-        // Glimmer 1.5 renders a `<|video|>` part per clip (issue #4131).
+        // Muse Glimmer renders a `<|video|>` part per clip (issue #4131).
         Ok(model_type @ mlxcel::models::ModelType::MuseGlimmerVLM)
             if mlxcel::models::model_has_native_video(model_type, model_path) =>
         {
@@ -1670,15 +1671,6 @@ fn filter_reasoning_for_display(
     generated_text: &str,
     show_reasoning: bool,
 ) -> String {
-    let dim = io::stdout().is_terminal();
-    if let Some(rendered) = mlxcel::server::tool_calls::render_muse_channels_for_display(
-        generated_text,
-        show_reasoning,
-        dim,
-    ) {
-        return rendered;
-    }
-
     let markers = mlxcel::server::chat_front::thinking_markers_for_model(model_path, tokenizer);
     // When the rendered prompt primed an open thinking marker (`<think>\n` for
     // Qwen-style, `<|channel>thought\n` for a thinking-on Gemma-4 channel) the
@@ -1686,7 +1678,31 @@ fn filter_reasoning_for_display(
     // start the filter in the reasoning state to keep the primed thought body
     // and its raw close marker off the terminal.
     let primed = mlxcel::reasoning_display::prompt_primed_open_thinking(&markers, prompt);
-    mlxcel::reasoning_display::render_full(generated_text, primed, show_reasoning, dim)
+    render_reply_for_display(
+        generated_text,
+        primed,
+        show_reasoning,
+        io::stdout().is_terminal(),
+    )
+}
+
+/// Render a complete decoded reply for the terminal. Muse envelopes keep their
+/// own renderer (it puts a newline between shown reasoning and content); every
+/// other reply, Harmony included, goes through the shared `StreamFilter`.
+fn render_reply_for_display(
+    generated_text: &str,
+    primed: bool,
+    show_reasoning: bool,
+    dim: bool,
+) -> String {
+    mlxcel::server::tool_calls::render_muse_channels_for_display(
+        generated_text,
+        show_reasoning,
+        dim,
+    )
+    .unwrap_or_else(|| {
+        mlxcel::reasoning_display::render_full(generated_text, primed, show_reasoning, dim)
+    })
 }
 
 /// Print the generation and its timing line.
@@ -2397,14 +2413,9 @@ fn run_prompt_lookup(
     // has to be byte-identical to the chain for the same reason an MTP block
     // does, and the same gate decides it (the widest block a round can run):
     // on GPU generation 15+ the probe fails under `qmv_wide` and passes once
-    // the gate switches it off for the process.
-    if matches!(model, mlxcel::LoadedModel::Qwen4ExpVLM(_)) && !mlxcel_core::metal_is_available() {
-        anyhow::bail!(
-            "--prompt-lookup requires the Metal backend on Qwen4-Exp: its temperature-0 \
-             exactness rests on the Metal precise gated-delta kernel, whose block and chain \
-             arithmetic agree; the ops fallback's does not."
-        );
-    }
+    // the gate switches it off for the process. On CUDA the verify block and
+    // the rollback replay take the chain-parity gated-delta route (#4228), so
+    // the probe decides there too.
     if let mlxcel::LoadedModel::Qwen4ExpVLM(vlm) = model
         && !vlm.text_model.mtp_exactness_allows(config.max_draft + 1)
     {
@@ -2651,14 +2662,16 @@ where
     let logprobs = LogprobsConfig::default();
     let cancel = AtomicBool::new(false);
     let mut generator = MtpGenerator::new(adapter, drafter, block_size);
-    let (tokens, _logprobs, stats) = generator.generate(
-        prompt_tokens,
-        max_tokens,
-        sampling,
-        token_history,
-        &cancel,
-        &logprobs,
-    );
+    let (tokens, _logprobs, stats) = generator
+        .generate(
+            prompt_tokens,
+            max_tokens,
+            sampling,
+            token_history,
+            &cancel,
+            &logprobs,
+        )
+        .expect("the offline flag is never set");
     // The CLI installs no tracing subscriber, so the acceptance facts an A/B
     // needs (rounds, proposed and accepted draft tokens, the realized tokens
     // per round including the bonus) are printed here.
@@ -2798,11 +2811,9 @@ fn run_offline_mtp(
     }
 
     // Qwen3.8-Flash-Next (`qwen4_exp`, #2880): the same single call the
-    // server's `mtp_capable_target` makes. Metal is a precondition of its
-    // exactness too (the float32-state gated-delta kernel), and the measured
-    // block-vs-chain probe decides the rest.
+    // server's `mtp_capable_target` makes. The measured block-vs-chain probe
+    // decides on every backend (#4228).
     if let LoadedModel::Qwen4ExpVLM(vlm) = model
-        && mlxcel_core::metal_is_available()
         && !vlm.text_model.mtp_exactness_allows(block_size)
     {
         return Err(anyhow!(
@@ -2813,6 +2824,16 @@ fn run_offline_mtp(
              smaller --draft-block-size, or set MLXCEL_MTP_ALLOW_INEXACT=1 to \
              engage anyway and forfeit the byte-identity contract."
         ));
+    }
+    // A Qwen4-Exp target whose verify block is known to cost more than the
+    // tokens it adds (issue #4336): offline MTP still drafts, as asked, but
+    // says that classic decode is faster here. The server declines the same
+    // pairing.
+    if let LoadedModel::Qwen4ExpVLM(vlm) = model
+        && let Some(warning) =
+            mlxcel::models::qwen4_exp::mtp_slower_than_decode_warning(&vlm.text_model)
+    {
+        eprintln!("{warning}");
     }
 
     // Gemma 4 exactness gate: same call as the server's `mtp_capable_target`,
@@ -2934,17 +2955,8 @@ fn run_offline_mtp(
         }
         LoadedModel::Qwen35(qwen) | LoadedModel::Qwen35Moe(qwen) => qwen as &dyn LanguageModel,
         LoadedModel::Qwen35VLM(vlm) | LoadedModel::Qwen35MoeVLM(vlm) => vlm as &dyn LanguageModel,
-        // Qwen3.8-Flash-Next (#2880): Metal-only for the same kind of reason
-        // as Qwen 3.5, the float32-state gated-delta kernel that makes a
-        // verify block agree with the single-token chain.
-        LoadedModel::Qwen4ExpVLM(_) if !mlxcel_core::metal_is_available() => {
-            return Err(anyhow!(
-                "Qwen4-Exp MTP speculative decoding requires the Metal backend: its \
-                 temperature-0 exactness rests on the Metal precise gated-delta kernel, \
-                 whose block and chain arithmetic agree; the ops fallback's does not. Omit \
-                 --draft-model to run classic decode."
-            ));
-        }
+        // Qwen3.8-Flash-Next (#2880): every backend; the block-vs-chain probe
+        // in `run_offline_mtp` gates it per block width (#4228).
         LoadedModel::Qwen4ExpVLM(vlm) => vlm as &dyn LanguageModel,
         LoadedModel::Inkling(inkling) => inkling as &dyn LanguageModel,
         LoadedModel::InklingVLM(vlm) => &vlm.text as &dyn LanguageModel,

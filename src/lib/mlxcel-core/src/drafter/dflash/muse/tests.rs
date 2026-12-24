@@ -410,6 +410,35 @@ fn prompt_longer_than_window_skips_oldest_context() {
     }
 }
 
+/// A B = 1 burst that hands over only the newest rows of its prompt and
+/// reports the rest through `skip_context` drafts what the whole context
+/// drafts, now and on the next round, with the same absolute positions.
+#[test]
+fn skipped_context_rows_keep_their_absolute_positions() {
+    let window = WINDOW as i32;
+    let rows = window + 6;
+    let full = row_hidden(rows, 5);
+    let run = |left_out: i32| {
+        let mut drafter = MuseAssistantDrafter::from_model(tiny_model(WINDOW));
+        drafter.reset(&StubTarget::muse()).expect("reset");
+        drafter.skip_context(left_out as usize);
+        let tail = crate::utils::slice_axis(&full, 1, left_out, rows);
+        let first = drafter.draft_block(1, Some(&tail), 4, &greedy());
+        let next = drafter.draft_block(2, Some(&row_hidden(3, 9)), 4, &greedy());
+        let state: Vec<_> = drafter
+            .caches()
+            .iter()
+            .map(|c| (c.offset, c.key_start(), c.len()))
+            .collect();
+        (first.expect("draft"), next.expect("next draft"), state)
+    };
+    let whole = run(0);
+    assert_eq!(whole.2, vec![(rows + 3, 9, window); whole.2.len()]);
+    // Exactly the rows past the window, and fewer of them.
+    assert_eq!(run(6), whole);
+    assert_eq!(run(2), whole);
+}
+
 /// The published checkpoint ships neither table: both are tombstones until
 /// `bind`, and a target that cannot hand out an untied head is refused.
 #[test]
@@ -666,3 +695,6 @@ fn a_non_finite_context_flags_its_own_row() {
         draft_window(&mut drafter, &[(0, 1, &*clean), (1, 2, &*poisoned)]).expect("draft");
     assert_eq!(finite, [1, 0]);
 }
+
+#[path = "sampled_tests.rs"]
+mod sampled;

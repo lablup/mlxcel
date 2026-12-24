@@ -18,8 +18,10 @@
 //! The rows are prefilled one after another, each as its own B = 1 burst
 //! prefills, and then share one draft and one verify forward per round
 //! (`mlxcel_core::drafter::dflash::round_loop_rows`). A request's text is the
-//! text of its B = 1 burst. Each row is finalized the moment it ends, so a
-//! short request is answered while the longer ones go on.
+//! text of its B = 1 burst, sampled and penalized requests included, except a
+//! seeded one with a truncation filter (issue #4306). Each row is finalized
+//! the moment it ends, so a short request is answered while the longer ones
+//! go on.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,12 +30,15 @@ use std::time::Instant;
 use mlxcel_core::drafter::dflash::{DFlashRow, DFlashRowsGenerator, RowSpeculativeTarget};
 use mlxcel_core::drafter::{Drafter, DrafterKind};
 use mlxcel_core::generate::{LanguageModel, SamplingConfig};
-use mlxcel_core::generation_policy::merged_eos_token_ids;
+use mlxcel_core::generation_policy::{
+    initial_token_history, merged_eos_token_ids, seed_rng_if_needed,
+};
+use mlxcel_core::prefill_plan::{PrefillChunk, PrefillSplits};
 
 use super::dflash_batched_width::{row_window_target, row_window_widths};
 use super::dflash_target::{
     DFlashTargetModel, DFlashVerifyOutput, batched_max_tokens_within_context,
-    concat_captured_hidden, target_family_pairing_error,
+    concat_captured_hidden, first_context_start, target_family_pairing_error,
 };
 use super::sequence::{SequenceInfo, SequenceState};
 use super::speculative_burst::{
@@ -41,12 +46,13 @@ use super::speculative_burst::{
     emit_error_and_finalize, finalize_burst_success,
 };
 use crate::LoadedModel;
-use crate::models::muse_glimmer::owned_copy;
 use crate::server::model_provider::SpeculativeStats;
 
 /// One request of a window as the burst sees it.
 pub(crate) struct RowRequest {
     pub(crate) prompt: Vec<i32>,
+    /// The snapshot boundaries classic decode splits this prompt at.
+    pub(crate) prefill_splits: PrefillSplits,
     pub(crate) max_tokens: usize,
     pub(crate) cancel: Arc<AtomicBool>,
 }
@@ -62,9 +68,10 @@ pub(crate) struct RowBurst {
 
 /// Prefill `rows` one by one and run them as one window on `target`, calling
 /// `on_row(index, burst)` as each ends (a row cancelled before its own prefill
-/// is skipped and never reported). `block_size` is the B = 1 ceiling,
-/// which sizes each row's speculative buffers as its own burst would, and
-/// `widths` the exact widths per live row count
+/// ends is dropped and never reported). Each prompt is forwarded in the pieces
+/// `prefill_chunk` and the row's own splits give it. `block_size` is the
+/// B = 1 ceiling, which sizes each row's speculative buffers as its own burst
+/// would, and `widths` the exact widths per live row count
 /// ([`row_window_widths`]).
 ///
 /// Used by: [`run_row_window`] on both Muse targets.
@@ -75,6 +82,7 @@ pub(crate) fn run_dflash_rows_on_target<T>(
     sampling: &SamplingConfig,
     eos_token_ids: &[i32],
     drafter: Box<dyn Drafter>,
+    prefill_chunk: PrefillChunk,
     block_size: u32,
     widths: Vec<Vec<usize>>,
     drafter_slot: &mut WorkerDrafterSlot,
@@ -106,57 +114,56 @@ where
         .filter(|ids| !ids.is_empty())
         .map(<[usize]>::to_vec)
         .unwrap_or_else(|| target.capture_layer_ids().to_vec());
-    let context_window = drafter.context_window().unwrap_or(usize::MAX);
+    let context_rows = drafter.context_window();
     // A request cancelled while earlier rows were prefilled costs no prefill
-    // of its own; its row is not reported.
+    // of its own, and one cancelled during its own costs no further piece;
+    // its row is not reported.
     let mut served: Vec<usize> = Vec::with_capacity(rows.len());
     let live: Vec<DFlashRow<'_, T::Cache>> = rows
         .iter()
         .enumerate()
         .filter(|(_, row)| !row.cancel.load(Ordering::Relaxed))
-        .map(|(index, row)| {
-            served.push(index);
+        .filter_map(|(index, row)| {
             let mut caches = target.make_dflash_caches();
             target.enable_speculative_buffers(&mut caches, block_size as usize);
             let input = mlxcel_core::from_slice_i32(&row.prompt, &[1, row.prompt.len() as i32]);
-            let out =
-                target.prefill_forward_with_capture_layers(&input, &mut caches, &capture_layer_ids);
-            let shape = mlxcel_core::array_shape(out.logits());
-            let last = mlxcel_core::slice(
-                out.logits(),
-                &[0, shape[1] - 1, 0],
-                &[1, shape[1], shape[2]],
-            );
             // Every row's prompt context is held until the first shared
             // draft, and five streams of a 30B target are five times the size
             // of the KV of the same tokens: keep what the drafter reads.
-            let first_hidden_start = row.prompt.len().saturating_sub(context_window);
-            let newest: Vec<_> = out
-                .hidden_states()
-                .iter()
-                .map(|slab| {
-                    let end = row.prompt.len() as i32;
-                    mlxcel_core::utils::slice_axis(slab, 1, first_hidden_start as i32, end)
-                })
-                .collect();
-            let hidden = concat_captured_hidden(&newest);
-            mlxcel_core::eval(&last);
+            let out = target.prefill_burst(
+                &input,
+                &mut caches,
+                &capture_layer_ids,
+                prefill_chunk,
+                row.prefill_splits,
+                context_rows,
+                &row.cancel,
+            )?;
+            served.push(index);
+            let hidden = concat_captured_hidden(out.hidden_states());
+            let first_hidden_start =
+                first_context_start(T::first_hidden_rows(), row.prompt.len(), &hidden);
+            let rows = mlxcel_core::array_shape(out.logits())[1];
+            let last = mlxcel_core::utils::slice_axis(out.logits(), 1, rows - 1, rows);
             mlxcel_core::eval(&hidden);
-            // `last` pins the whole `[1, L, vocab]` slab it was cut from; the
-            // owned row lets it go before the next prompt is prefilled.
+            // The global key sequence starts from the row's seed at its first
+            // draw, as in `finish_prefill` (#347).
+            seed_rng_if_needed(sampling);
             let first = mlxcel_core::sampling::sample_seed_rows_keyed(
-                &owned_copy(&last),
+                &last,
                 sampling,
                 std::slice::from_ref(&row.prompt),
             );
-            DFlashRow {
+            Some(DFlashRow {
                 caches,
                 first_bonus: first[0],
+                prompt_len: row.prompt.len(),
+                history: initial_token_history(&row.prompt, sampling.needs_token_history()),
                 first_hidden: hidden,
                 first_hidden_start,
                 max_tokens: row.max_tokens,
                 cancel: &row.cancel,
-            }
+            })
         })
         .collect();
     let first_bonus: Vec<i32> = live.iter().map(|row| row.first_bonus).collect();
@@ -283,10 +290,12 @@ pub(super) fn run_row_window(
     let eos = merged_eos_token_ids(ctx.model.eos_token_ids(), &sampling.stop_token_ids);
     let requests: Vec<RowRequest> = seqs
         .iter_mut()
-        .map(|seq| {
+        .enumerate()
+        .map(|(row, seq)| {
             seq.prefill_start = Some(burst_start);
             RowRequest {
                 prompt: seq.prompt_tokens.clone(),
+                prefill_splits: ctx.prefill_boundaries.get(row).copied().unwrap_or_default(),
                 max_tokens: batched_max_tokens_within_context(
                     seq.max_tokens,
                     seq.prompt_tokens.len(),
@@ -317,9 +326,10 @@ pub(super) fn run_row_window(
                 dispatch,
                 profile_probe_rounds: 0,
                 prefill_chunk_size,
-                prefill_boundary: mlxcel_core::prefill_plan::PrefillSplits::NONE,
+                prefill_boundary: PrefillSplits::NONE,
                 context_bound,
                 prefill_boundaries: Vec::new(),
+                prefill_capture: None,
             };
             if let Err(err) = seq.state.transition_to(SequenceState::Prefilling) {
                 finished.push(failed_row(&seq));
@@ -351,6 +361,7 @@ pub(super) fn run_row_window(
                     &sampling,
                     &eos,
                     drafter,
+                    prefill_chunk_size,
                     block_size,
                     widths,
                     ctx.drafter_slot,
@@ -372,10 +383,11 @@ pub(super) fn run_row_window(
         Ok(()) => "the window ended without this row".to_string(),
         Err(BurstOutcome::Error(reason)) => reason,
         Err(BurstOutcome::DeclineToClassic) => "the window was declined midway".to_string(),
+        Err(BurstOutcome::Cancelled) => "the window was cancelled midway".to_string(),
     };
     for seq in waiting.into_iter().flatten() {
         finished.push(failed_row(&seq));
-        // Cancelled before its prefill: dropped, as admission drops a
+        // Cancelled before its prefill ended: dropped, as admission drops a
         // cancelled queue head.
         if !seq.cancelled.load(Ordering::Relaxed) {
             emit_error_and_finalize(ctx.reborrow(), seq, &reason);

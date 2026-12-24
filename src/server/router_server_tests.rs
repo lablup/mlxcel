@@ -1814,3 +1814,51 @@ fn explicit_model_store_root_requires_readable_directory_but_default_absent_is_o
         std::env::remove_var("MLXCEL_MODELS_DIR");
     }
 }
+
+#[cfg(feature = "webui")]
+#[tokio::test]
+async fn a_catalog_task_panic_message_stays_out_of_the_response() {
+    let err = crate::server::panic_report::tests::panicked_task().await;
+    let response = super::projection_task_failure("runtime projection", &err);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("body");
+    let body: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON");
+    assert_eq!(body["error"]["code"], "unavailable");
+    assert_eq!(
+        body["error"]["message"],
+        "runtime projection task failed: the catalog read failed"
+    );
+}
+
+#[tokio::test]
+async fn a_model_load_panic_message_stays_out_of_the_response() {
+    let root = temp_models_dir("load-panic");
+    add_fake_model(&root, "panics");
+    add_fake_model(&root, "refuses");
+    let sources = RouterSources {
+        models_dir: Some(root),
+        cache: None,
+        presets: Default::default(),
+    };
+    let state = router_state_from(sources, ServerConfig::default(), true);
+    state
+        .pool
+        .set_model_app_factory_for_tests(Some(Arc::new(|path, _config| {
+            if path.ends_with("panics") {
+                panic!("{}", crate::server::panic_report::tests::MARKER);
+            }
+            anyhow::bail!("no tokenizer in the model directory")
+        })));
+    let app = create_router_app(state);
+    for (model, message) in [
+        ("panics", "the model load failed"),
+        ("refuses", "no tokenizer in the model directory"),
+    ] {
+        let body = format!(r#"{{"model":"{model}"}}"#);
+        let (status, body) = send(app.clone(), Method::POST, "/models/load", &body, None).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["error"]["message"], message, "{body}");
+    }
+}

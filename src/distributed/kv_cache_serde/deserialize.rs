@@ -22,12 +22,13 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, bail};
+use bytes::Bytes;
 
 use super::serialize::CACHE_FORMAT_VERSION;
 use super::types::{
     CACHE_FORMAT_VERSION_V1, CACHE_FORMAT_VERSION_V2, CACHE_FORMAT_VERSION_V3, CacheIngestLimits,
     CacheType, ExpectedBlockGeometry, RawTensorData, SerializableCacheState,
-    SerializableSequenceBackend, validate_raw_tensor,
+    SerializableSequenceBackend, mlx_dtype_element_size, validate_raw_tensor,
 };
 
 /// Deserialize a `SerializableCacheState` from the binary wire format, applying
@@ -51,25 +52,32 @@ pub fn deserialize_cache_state_with_limits(
     buf: &[u8],
     limits: &CacheIngestLimits,
 ) -> Result<SerializableCacheState> {
-    decode_cache_frame(buf, limits, false)
+    check_frame_size(buf.len(), limits)?;
+    decode_cache_frame(&Bytes::copy_from_slice(buf), limits, false)
+}
+
+fn check_frame_size(bytes: usize, limits: &CacheIngestLimits) -> Result<()> {
+    if bytes > limits.max_frame_bytes {
+        bail!(
+            "cache state frame is {bytes} bytes, exceeds limit {}",
+            limits.max_frame_bytes
+        );
+    }
+    Ok(())
 }
 
 /// Negotiated transfers require the complete frame of the current version,
 /// including exactly one presence flag per layer. Legacy readers only consumed
 /// the JSON prefix of a version 1 or 2 frame; a version 3 frame's tensors
 /// follow its flags, so every reader of one checks it to its last byte.
+///
+/// The tensors of a version 3 frame are views of `buf`, not copies.
 pub(crate) fn decode_cache_frame(
-    buf: &[u8],
+    buf: &Bytes,
     limits: &CacheIngestLimits,
     ticketed: bool,
 ) -> Result<SerializableCacheState> {
-    if buf.len() > limits.max_frame_bytes {
-        bail!(
-            "cache state frame is {} bytes, exceeds limit {}",
-            buf.len(),
-            limits.max_frame_bytes
-        );
-    }
+    check_frame_size(buf.len(), limits)?;
     if buf.len() < 10 {
         bail!(
             "cache state buffer too short: need at least 10 bytes, got {}",
@@ -87,6 +95,10 @@ pub(crate) fn decode_cache_frame(
         );
     }
 
+    if ticketed && version != CACHE_FORMAT_VERSION {
+        bail!("a ticketed cache frame must have version {CACHE_FORMAT_VERSION}, got {version}");
+    }
+
     let _cache_type = CacheType::try_from(buf[1]).context("invalid cache type discriminant")?;
 
     let num_layers = u32::from_le_bytes(buf[2..6].try_into()?) as usize;
@@ -97,6 +109,12 @@ pub(crate) fn decode_cache_frame(
             "cache metadata length {} exceeds frame limit {}",
             metadata_len,
             limits.max_frame_bytes
+        );
+    }
+    if version == CACHE_FORMAT_VERSION_V3 && metadata_len > limits.max_metadata_bytes {
+        bail!(
+            "cache metadata is {metadata_len} bytes, exceeds limit {}",
+            limits.max_metadata_bytes
         );
     }
 
@@ -130,7 +148,7 @@ pub(crate) fn decode_cache_frame(
             }
             let len = u64::from_le_bytes(take(&mut rest, 8, "a tensor's length")?.try_into()?);
             let len = usize::try_from(len).context("a tensor's length exceeds this host's")?;
-            tensor.data = take(&mut rest, len, "a tensor's bytes")?.to_vec();
+            tensor.data = buf.slice_ref(take(&mut rest, len, "a tensor's bytes")?);
         }
         if !rest.is_empty() {
             bail!("{} bytes follow the last tensor of the frame", rest.len());
@@ -153,19 +171,15 @@ pub(crate) fn decode_cache_frame(
     }
 
     if ticketed {
-        if version != CACHE_FORMAT_VERSION || buf[1] != state.cache_type as u8 {
+        if buf[1] != state.cache_type as u8 {
             bail!("inconsistent ticketed cache header");
         }
         let flags = state
             .entries
             .iter()
             .map(|entry| u8::from(entry.keys.is_some() && entry.values.is_some()));
-        // The tensors after a version 3 frame's flags were checked above.
-        let written = if version == CACHE_FORMAT_VERSION_V3 {
-            buf.get(metadata_end..metadata_end + num_layers)
-        } else {
-            buf.get(metadata_end..)
-        };
+        // The tensors after the flags were checked above.
+        let written = buf.get(metadata_end..metadata_end + num_layers);
         if !written.is_some_and(|written| written.iter().copied().eq(flags)) {
             bail!("missing or inconsistent cache layer flags");
         }
@@ -204,11 +218,43 @@ pub fn reconstruct_mlx_array(
     tensor: &RawTensorData,
 ) -> Result<mlxcel_core::UniquePtr<mlxcel_core::MlxArray>> {
     validate_raw_tensor(tensor)?;
-    Ok(mlxcel_core::from_bytes(
-        &tensor.data,
-        &tensor.shape,
-        tensor.dtype,
-    ))
+    // The FFI reads the bytes through a pointer to the element type, and a view
+    // of a frame can start at any address. A fresh allocation is aligned.
+    let aligned;
+    let mut data: &[u8] = &tensor.data;
+    if !(data.as_ptr() as usize).is_multiple_of(mlx_dtype_element_size(tensor.dtype)?) {
+        aligned = data.to_vec();
+        data = &aligned;
+    }
+    Ok(mlxcel_core::from_bytes(data, &tensor.shape, tensor.dtype))
+}
+
+/// [`reconstruct_mlx_array`] for several tensors of one shape and dtype, stacked
+/// along a new first axis.
+///
+/// Used by: the decode role's handoff import
+/// (`BatchScheduler::step_handoff_import`)
+pub fn reconstruct_stacked_mlx_array(
+    tensors: &[RawTensorData],
+) -> Result<mlxcel_core::UniquePtr<mlxcel_core::MlxArray>> {
+    let first = tensors.first().context("no tensor to stack")?;
+    let mut data = Vec::with_capacity(tensors.len() * first.data.len());
+    for tensor in tensors {
+        validate_raw_tensor(tensor)?;
+        if tensor.shape != first.shape || tensor.dtype != first.dtype {
+            bail!(
+                "cannot stack tensors of shapes {:?} and {:?}, dtypes {} and {}",
+                first.shape,
+                tensor.shape,
+                first.dtype,
+                tensor.dtype
+            );
+        }
+        data.extend_from_slice(&tensor.data);
+    }
+    let mut shape = vec![i32::try_from(tensors.len())?];
+    shape.extend(&first.shape);
+    Ok(mlxcel_core::from_bytes(&data, &shape, first.dtype))
 }
 
 /// Restore serialized cache entries into a pre-allocated `KVCache` slice.
@@ -379,9 +425,10 @@ pub fn validate_paged_payload(
                 }
             }
         }
-        if let Some(prev) = block_layer.insert(block.block_id, block.layer_idx)
-            && prev != block.layer_idx
-        {
+        if let Some(prev) = block_layer.insert(block.block_id, block.layer_idx) {
+            if prev == block.layer_idx {
+                bail!("paged block id {} is supplied twice", block.block_id);
+            }
             bail!(
                 "paged block id {} supplied for both layer {prev} and layer {} (block ids are layer-unique)",
                 block.block_id,
@@ -400,7 +447,9 @@ pub fn validate_paged_payload(
     for (layer_idx, layer) in paged_state.layers.iter().enumerate() {
         for &block_id in &layer.block_ids {
             referenced_count += 1;
-            referenced.insert(block_id);
+            if !referenced.insert(block_id) {
+                bail!("block {block_id} is referenced twice, last by layer {layer_idx}");
+            }
             if has_blocks {
                 match block_layer.get(&block_id) {
                     Some(&l) if l == layer_idx => {}
@@ -445,7 +494,7 @@ pub fn validate_paged_payload(
 /// [`restore_into_cache_pool_sequence_anchored`] on the live disaggregated path
 /// so transferred slabs are pinned to the decode model.
 pub fn restore_into_cache_pool_sequence(
-    state: &SerializableCacheState,
+    state: SerializableCacheState,
     cache_pool: &mut mlxcel_core::cache::CachePool,
     seq_id: mlxcel_core::cache::SequenceId,
 ) -> Result<()> {
@@ -460,19 +509,20 @@ pub fn restore_into_cache_pool_sequence(
 
 /// Restore serialized cache state into an active `CachePool` slot, validating
 /// the payload against `limits` and (when supplied) the decode model's real KV
-/// geometry before any pool block is acquired.
+/// geometry before any pool block is acquired. It takes the state so that each
+/// block's bytes are freed once their array exists.
 ///
 /// Used by: decode-side distributed cache ingestion where paged allocator
 /// bookkeeping must be rebuilt alongside the sequence state, and the untrusted
 /// wire payload must be anchored to the local model.
 pub fn restore_into_cache_pool_sequence_anchored(
-    state: &SerializableCacheState,
+    state: SerializableCacheState,
     cache_pool: &mut mlxcel_core::cache::CachePool,
     seq_id: mlxcel_core::cache::SequenceId,
     limits: &CacheIngestLimits,
     expected: Option<&ExpectedBlockGeometry>,
 ) -> Result<()> {
-    validate_paged_payload(state, limits, expected)?;
+    validate_paged_payload(&state, limits, expected)?;
 
     // A true pool-backed cross-node handoff carries the pool block CONTENTS in
     // `paged_blocks` (#125). That path materializes fresh pool blocks rather
@@ -489,7 +539,7 @@ pub fn restore_into_cache_pool_sequence_anchored(
         // empty) and `restore_paged_state_with_contents` sets their RoPE
         // offsets, so restoring dense buffers here would only zero those offsets.
         if !content_path && (!state.entries.is_empty() || !cache_set.caches.is_empty()) {
-            restore_into_kv_caches(state, &mut cache_set.caches)?;
+            restore_into_kv_caches(&state, &mut cache_set.caches)?;
         }
         cache_set.prompt_len = state.metadata.prompt_len;
         cache_set.current_offset = state.metadata.current_offset;
@@ -504,7 +554,7 @@ pub fn restore_into_cache_pool_sequence_anchored(
             })?
             .to_runtime()?;
         let mut contents = Vec::with_capacity(state.paged_blocks.len());
-        for (i, block) in state.paged_blocks.iter().enumerate() {
+        for (i, block) in state.paged_blocks.into_iter().enumerate() {
             let keys = reconstruct_mlx_array(&block.keys)
                 .with_context(|| format!("paged block {i} keys"))?;
             let values = reconstruct_mlx_array(&block.values)

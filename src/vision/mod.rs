@@ -54,6 +54,9 @@ pub mod gemma3n_per_layer_inputs_state;
 pub mod gemma3n_vl;
 pub mod gemma4_multimodal_embedder;
 pub mod gemma4_per_layer_inputs_state;
+#[cfg(test)]
+#[path = "gemma4_per_layer_merge_tests.rs"]
+mod gemma4_per_layer_merge_tests;
 pub mod gemma4_unified;
 pub mod gemma4_unified_config;
 pub mod gemma4_unified_mask;
@@ -432,10 +435,23 @@ impl LanguageModel for VisionLanguageModel {
     }
 
     /// Delegated so a VLM whose text backbone selects a RoPE table by position
-    /// (Phi-3 Vision, Phi4MM, Phi4 SigLIP through `Phi3Model`) keeps its
-    /// prompt-cache reuse regime-aware (#1358).
+    /// keeps its prompt-cache reuse regime-aware (#1358).
     fn rope_table_regime(&self, total_prompt_len: usize) -> Option<u8> {
         self.text_model.rope_table_regime(total_prompt_len)
+    }
+
+    fn extend_prompt_embeddings(
+        &self,
+        seq_id: Option<mlxcel_core::cache::SequenceId>,
+        prompt: &MlxArray,
+        generated: &[i32],
+    ) -> Option<UniquePtr<MlxArray>> {
+        self.text_model
+            .extend_prompt_embeddings(seq_id, prompt, generated)
+    }
+
+    fn rope_table_threshold(&self) -> Option<usize> {
+        self.text_model.rope_table_threshold()
     }
 
     fn after_prefill(&self) {

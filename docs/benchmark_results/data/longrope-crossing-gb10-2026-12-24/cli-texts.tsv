@@ -1,0 +1,13 @@
+prompt	plain_before	plain_after	lookup_after	lookup_equals_plain	plain_unchanged
+code-3000	861952ce20c2	861952ce20c2	861952ce20c2	True	True
+code-4040	c10b21295ff9	12d0d1f5a063	12d0d1f5a063	True	False
+code-4060	05811e9f17a6	d207d2a3765d	d207d2a3765d	True	False
+code-4075	33a2cf6946c3	bca7b9d2dd57	bca7b9d2dd57	True	False
+code-4085	c4fb835d7e77	7b4b3beeae46	7b4b3beeae46	True	False
+code-4092	cc6d9b966c00	b12208858d20	b12208858d20	True	False
+copy-3000	c69dee1f31f8	c69dee1f31f8	c69dee1f31f8	True	True
+copy-4040	92bbc30ee101	61d480165bee	61d480165bee	True	False
+copy-4060	1b33dfe67fe6	d976b72e89ec	d976b72e89ec	True	False
+copy-4075	5e19b5528be9	6e0f23fac133	6e0f23fac133	True	False
+copy-4085	9b56e21b0aeb	53811ee61b82	53811ee61b82	True	False
+copy-4092	2fbcac82e682	1eb696d80b56	1eb696d80b56	True	False

@@ -1162,6 +1162,8 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                         profile_tokens: piece
                             .max(max_batch_prefill_tokens.unwrap_or(0).div_ceil(batch)),
                         pool_one_byte,
+                        // The ROCm slab plan takes its budget separately.
+                        kv_cache_budget_bytes: None,
                     };
                     match rocm_slabs::plan(request, paged_block_budget) {
                         Ok(plan) => plan,
@@ -1460,9 +1462,10 @@ pub(crate) fn spawn_model_worker_with_batch_config(
 /// Run the CUDA server startup memory plan when it applies (issue #3664).
 ///
 /// `Ok(None)` when it does not: a non-CUDA backend (Metal and ROCm keep their
-/// startup path), a model without per-layer geometry, dense decode storage, an
-/// explicit or disabled `--kv-cache-budget`, or `MLXCEL_PAGED_SLAB_BLOCKS` set
-/// (a benchmark override of the slab sizes the plan would account for).
+/// startup path), a model without per-layer geometry, dense decode storage, a
+/// disabled `--kv-cache-budget`, or `MLXCEL_PAGED_SLAB_BLOCKS` set (a benchmark
+/// override of the slab sizes the plan would account for). An explicit byte
+/// budget runs the plan and caps its KV budget (issue #4313).
 /// `Err` is a startup failure: the slabs for `--parallel` sequences at the
 /// per-slot context do not fit.
 /// The per-sequence context the startup plan sizes slabs for: the KV cap, or
@@ -1504,10 +1507,12 @@ fn run_startup_memory_plan(
     let Some(geometry) = geometry.filter(|g| g.len() == model.num_layers()) else {
         return Ok(None);
     };
-    if !matches!(
-        sched_config.kv_cache_budget,
-        Some(crate::memory_estimate::PagedBudgetDirective::Auto)
-    ) || matches!(
+    let Some(kv_cache_budget_bytes) =
+        memory_plan::startup_plan_kv_cap(sched_config.kv_cache_budget)
+    else {
+        return Ok(None);
+    };
+    if matches!(
         sched_config.decode_storage_backend,
         crate::server::DecodeStorageBackend::Dense
     ) || std::env::var_os(crate::memory_estimate::PAGED_SLAB_BLOCKS_ENV).is_some()
@@ -1535,6 +1540,7 @@ fn run_startup_memory_plan(
             sliding_extra_rows,
             profile_tokens,
             pool_one_byte,
+            kv_cache_budget_bytes,
         },
     )?;
     tracing::info!(
@@ -4100,15 +4106,15 @@ fn prepare_request_video_embeddings(
         .map(Some);
     }
 
-    // Muse Glimmer 1.5 (issue #4131): timestamped frame pairs through the
+    // Muse Glimmer (issue #4131): timestamped frame pairs through the
     // two-plane patch kernel, mixed with images in prompt order.
     if let LoadedModel::MuseGlimmerVLM(glimmer) = model {
         if video_knobs != video::VideoFrameKnobs::default()
             || videos.iter().any(|resolved| resolved.fps.is_some())
         {
             tracing::warn!(
-                "Muse Glimmer samples video with its processor's fixed rule (2 fps, up to 600 \
-                 frames); per-video fps and the frame-count options are ignored"
+                "Muse Glimmer samples video with the fps and frame limit of the checkpoint's \
+                 video processor; per-video fps and the frame-count options are ignored"
             );
         }
         return crate::server::muse_glimmer_video::prepare_muse_glimmer_video_embeddings(
@@ -5133,6 +5139,10 @@ pub(crate) fn build_generation_result_with_cache(
         // work, not an exact one, and it does not reach the histogram.
         decode_window_tokens: Some(completion_tokens.saturating_sub(1)),
         finish_reason: finish_reason.to_string(),
+        // The scheduler and the XLA worker build a result only for a request
+        // that ended on its own, except where the scheduler's template says
+        // otherwise. The diffusion worker overrides this for a cut-off run.
+        ran_to_end: true,
         // The EOS-or-length split this function has always made. A string
         // stop-sequence match cannot be seen from the token counts, so the
         // scheduler overrides this through `finish_stopped_by_word`

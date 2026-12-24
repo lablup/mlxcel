@@ -276,6 +276,39 @@ fn lfm2_checkpoint_bounds_the_conv_state_by_the_stored_kernel() {
     assert!(error.contains("conv_bias"), "{error}");
 }
 
+/// An OptiQ export stores a few layers' conv projections at 8 bits under a
+/// 4-bit default (issue #4298); each is checked at its module's own width.
+#[test]
+fn lfm2_checks_a_mixed_width_conv_projection_at_its_declared_width() {
+    let module = "model.layers.0.conv.in_proj";
+    let mut shapes = lfm2_shapes([16, 3, 1]);
+    for (name, shape) in &mut shapes {
+        if name == &format!("{module}.weight") {
+            *shape = vec![48, 4];
+        }
+    }
+    shapes.push((format!("{module}.scales"), vec![48, 1]));
+    shapes.push((format!("{module}.biases"), vec![48, 1]));
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_safetensors(&dir.path().join("model.safetensors"), &shapes);
+    let quantized = |declared: bool| {
+        parse(&edit(LFM2, |o| {
+            let mut q = serde_json::json!({"bits": 4, "group_size": 16});
+            if declared {
+                q[module] = serde_json::json!({"bits": 8, "group_size": 16});
+            }
+            o.insert("quantization".into(), q);
+        }))
+    };
+    quantized(true)
+        .validate_recurrent_checkpoint(dir.path())
+        .expect("the declared width is honored");
+    let error = quantized(false)
+        .validate_recurrent_checkpoint(dir.path())
+        .expect_err("an 8-bit projection read at the 4-bit default");
+    assert!(error.contains(module), "{error}");
+}
+
 #[test]
 fn unsupported_variants_are_refused_with_a_reason() {
     let scaled = edit(LFM2, |o| {
@@ -461,4 +494,31 @@ fn granite_hybrid_checks_a_mixed_bit_router_at_its_declared_width() {
         .validate_recurrent_checkpoint(dir.path())
         .expect_err("an 8-bit router read at the 4-bit default");
     assert!(error.contains(router), "{error}");
+}
+
+/// LFM2-MoE renormalizes with its reference's `1e-6` (transformers
+/// `Lfm2MoeSparseMoeBlock`, mlx-lm `lfm2_moe.py`), not the `1e-20` of the
+/// DeepSeek-V3 router (issue #4245), and the constant reaches the graph.
+#[test]
+fn lfm2_moe_renormalizes_with_its_own_eps() {
+    let c = parse(LFM2_MOE);
+    let mut deepseek = c.clone();
+    let MoeScoring::Sigmoid { norm_eps, .. } = &mut deepseek.moe.as_mut().expect("moe").scoring
+    else {
+        panic!("sigmoid router");
+    };
+    assert_eq!(*norm_eps, 1e-6);
+    *norm_eps = 1e-20;
+    let decode = |c: &Config| emit_decode(c, true);
+    let (own, other) = (decode(&c), decode(&deepseek));
+    let changed: Vec<(&str, &str)> = own
+        .lines()
+        .zip(other.lines())
+        .filter(|(a, b)| a != b)
+        .collect();
+    assert_eq!(own.lines().count(), other.lines().count());
+    assert!(!changed.is_empty());
+    for (a, _) in changed {
+        assert!(a.contains("stablehlo.constant"), "{a}");
+    }
 }

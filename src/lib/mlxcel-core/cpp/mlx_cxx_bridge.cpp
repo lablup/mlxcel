@@ -25,10 +25,13 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
+#include <string>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -879,6 +882,24 @@ rust::Vec<uint8_t> array_evaluated_bytes(const MlxArray& arr) {
     return result;
 }
 
+void array_copy_bytes(const MlxArray& arr, rust::Slice<uint8_t> out) {
+    auto a = arr.inner;
+    a.eval();
+    // As in `array_evaluated_bytes`: never read a strided view directly.
+    if (!a.flags().row_contiguous) {
+        a = mlx::core::contiguous(a);
+        a.eval();
+    }
+    if (out.size() != a.nbytes()) {
+        throw std::invalid_argument("array_copy_bytes: the buffer has " +
+            std::to_string(out.size()) + " bytes, the array " +
+            std::to_string(a.nbytes()));
+    }
+    if (!out.empty()) {
+        std::memcpy(out.data(), host_read_data(a), out.size());
+    }
+}
+
 std::unique_ptr<MlxArray> array_with_failed_event_for_test() {
     auto stream = mlx::core::default_stream(mlx::core::default_device());
     mlx::core::Event event(stream);
@@ -946,6 +967,10 @@ void eval_all(rust::Slice<const MlxArray* const> arrays) {
         arrs.push_back(a->inner);
     }
     mlx::core::eval(arrs);
+}
+
+void try_eval_all(rust::Slice<const MlxArray* const> arrays) {
+    eval_all(arrays);
 }
 
 // Element-wise binary operations.
@@ -5384,6 +5409,10 @@ void detach_all(rust::Slice<const MlxArray* const> arrays) {
 
 void synchronize_default() {
     mlx::core::synchronize();
+}
+
+void try_synchronize_default() {
+    synchronize_default();
 }
 
 void set_default_device(bool gpu) {

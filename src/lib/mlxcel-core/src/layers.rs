@@ -492,7 +492,8 @@ impl QuantizedEmbedding {
 
     /// Use embedding as linear projection (for tied embeddings/lm_head)
     pub fn as_linear(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
-        let y = unsafe {
+        // A verify block may need its rows on the decode step's kernel (#4324).
+        let y = crate::row_invariant::quantized_rows(x, |x| unsafe {
             ffi::quantized_linear_forward(
                 x,
                 &self.weight,
@@ -503,7 +504,7 @@ impl QuantizedEmbedding {
                 self.bits,
                 &self.mode,
             )
-        };
+        });
         match &self.runtime_loras {
             Some(terms) => terms.apply_head(x, y),
             None => y,
@@ -2240,7 +2241,7 @@ impl Linear {
 
     /// Whether [`Self::forward`] adds any LoRA term to the base product: a
     /// selected named adapter, or an active server-managed term. A caller
-    /// that forms `x @ weight^T` itself (`gemv_rows::linear`) checks this
+    /// that forms `x @ weight^T` itself (`gemv_rows::try_linear`) checks this
     /// and leaves such a layer to its own forward.
     #[must_use]
     pub fn has_active_lora(&self) -> bool {
@@ -3668,7 +3669,13 @@ impl UnifiedLinear {
 
     /// Forward pass
     pub fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
-        let y = self.forward_inner(x);
+        // A verify block may need its rows on the decode step's kernel (#4324).
+        let y = match self {
+            Self::Quantized { .. } | Self::HadamardQuantized { .. } => {
+                crate::row_invariant::quantized_rows(x, |x| self.forward_inner(x))
+            }
+            Self::Regular(_) => self.forward_inner(x),
+        };
         // Unfused LoRA terms on a quantized base (issue #1439). The Regular
         // variant applies its own terms inside `Linear::forward`, so only
         // the quantized arm adds them here. With every scale at zero the
@@ -3904,31 +3911,33 @@ impl UnifiedLinear {
             // 1-bit kernel (issue #1370): take the caller's graph path.
             Self::Quantized { weight, .. } if weight.is_one_bit() => None,
             Self::Quantized { weight, .. } => {
-                let mut q = cxx::UniquePtr::null();
-                let mut k = cxx::UniquePtr::null();
-                let mut v = cxx::UniquePtr::null();
-                unsafe {
-                    ffi::fused_qkv_project_split_su_scaled_rope(
-                        x,
-                        &weight.weight,
-                        &weight.scales,
-                        weight.biases_ptr(),
-                        num_heads,
-                        num_kv_heads,
-                        head_dim,
-                        rope_dims,
-                        rope_freqs,
-                        rope_input_scale,
-                        cache_offset,
-                        weight.group_size,
-                        weight.bits,
-                        &weight.mode,
-                        &mut q,
-                        &mut k,
-                        &mut v,
-                    );
-                }
-                Some((q, k, v))
+                Some(crate::row_invariant::quantized_qkv_rows(x, |x, row| {
+                    let mut q = cxx::UniquePtr::null();
+                    let mut k = cxx::UniquePtr::null();
+                    let mut v = cxx::UniquePtr::null();
+                    unsafe {
+                        ffi::fused_qkv_project_split_su_scaled_rope(
+                            x,
+                            &weight.weight,
+                            &weight.scales,
+                            weight.biases_ptr(),
+                            num_heads,
+                            num_kv_heads,
+                            head_dim,
+                            rope_dims,
+                            rope_freqs,
+                            rope_input_scale,
+                            cache_offset + row,
+                            weight.group_size,
+                            weight.bits,
+                            &weight.mode,
+                            &mut q,
+                            &mut k,
+                            &mut v,
+                        );
+                    }
+                    (q, k, v)
+                }))
             }
             // The fused launcher reads the packed plane without the input
             // rotation, so a rotated plane takes the caller's graph path.
@@ -4972,30 +4981,32 @@ impl FusedQKVLinear {
         UniquePtr<MlxArray>,
     )> {
         let weight = self.fused_quantized_weight()?;
-        let mut q = cxx::UniquePtr::null();
-        let mut k = cxx::UniquePtr::null();
-        let mut v = cxx::UniquePtr::null();
-        unsafe {
-            ffi::fused_qkv_project_split_rope(
-                x,
-                &weight.weight,
-                &weight.scales,
-                weight.biases_ptr(),
-                self.n_heads,
-                self.n_kv_heads,
-                self.head_dim,
-                rope_dims,
-                rope_base,
-                cache_offset,
-                weight.group_size,
-                weight.bits,
-                &weight.mode,
-                &mut q,
-                &mut k,
-                &mut v,
-            );
-        }
-        Some((q, k, v))
+        Some(crate::row_invariant::quantized_qkv_rows(x, |x, row| {
+            let mut q = cxx::UniquePtr::null();
+            let mut k = cxx::UniquePtr::null();
+            let mut v = cxx::UniquePtr::null();
+            unsafe {
+                ffi::fused_qkv_project_split_rope(
+                    x,
+                    &weight.weight,
+                    &weight.scales,
+                    weight.biases_ptr(),
+                    self.n_heads,
+                    self.n_kv_heads,
+                    self.head_dim,
+                    rope_dims,
+                    rope_base,
+                    cache_offset + row,
+                    weight.group_size,
+                    weight.bits,
+                    &weight.mode,
+                    &mut q,
+                    &mut k,
+                    &mut v,
+                );
+            }
+            (q, k, v)
+        }))
     }
 
     /// Fused concatenated QKV projection + split + reshape + transpose +
@@ -5914,7 +5925,7 @@ pub fn compiled_swiglu_mlp(
         && down_proj.quantized_weight().is_some();
     if all_quantized {
         let (gate_qw, up_qw, down_qw) = fused_mlp_quantized_weights(gate_proj, up_proj, down_proj)?;
-        return Some(unsafe {
+        return Some(crate::row_invariant::quantized_rows(x, |x| unsafe {
             ffi::compiled_moe_expert_forward(
                 x,
                 &gate_qw.weight,
@@ -5930,7 +5941,7 @@ pub fn compiled_swiglu_mlp(
                 gate_qw.bits,
                 &gate_qw.mode,
             )
-        });
+        }));
     }
 
     compiled_swiglu_mlp_fp16(x, gate_proj, up_proj, down_proj)

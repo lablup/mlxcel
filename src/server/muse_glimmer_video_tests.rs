@@ -89,6 +89,35 @@ fn downscaled_frames_keep_the_clip_frame_size() {
     assert!(u64::from(w) * u64::from(h) < 3840 * 2160 / 2, "{w}x{h}");
 }
 
+/// 1.0's smaller frames put its decode target at 0.23 Mpx, so ordinary clips
+/// are downscaled while decoding and must still land on their own grid.
+#[test]
+fn downscaled_1_0_frames_keep_the_clip_frame_size() {
+    let processor = crate::vision::processors::muse_glimmer_video::tests::glimmer_10();
+    let geometry = MuseGlimmerGeometry(&processor);
+    let budget = VideoDecodeBudget::for_server_request(usize::MAX);
+    let target = muse_glimmer_pixel_target(&processor);
+    let ceiling = (144 * 28 * 28) as u64;
+    assert!(target.max_frame_pixels(96).is_some_and(|px| px >= ceiling));
+    let control = DecodeControl::new(&budget, target).with_geometry(&geometry);
+    for (width, height) in [
+        (640, 360),
+        (640, 480),
+        (1280, 720),
+        (1920, 1080),
+        (1080, 1920),
+        (3840, 2160),
+        (4095, 17),
+    ] {
+        let (w, h) = control.decoded_dims(96, width, height);
+        assert_eq!(
+            processor.frame_size(h, w),
+            processor.frame_size(height, width),
+            "{width}x{height} decoded at {w}x{h} changed the pair frame size"
+        );
+    }
+}
+
 #[test]
 fn assemble_pairs_moves_frames_and_refuses_a_short_decode() {
     let frames = vec![frame(0), frame(1), frame(2), frame(3)];

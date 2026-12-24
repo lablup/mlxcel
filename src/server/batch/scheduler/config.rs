@@ -66,7 +66,10 @@ impl BatchScheduler {
         max_batch_prefill: usize,
         decode_storage_backend: DecodeStorageBackend,
     ) -> Self {
-        let generation_stream = new_thread_local_generation_stream();
+        // The model worker builds a scheduler per idle-sleep wake on a thread
+        // that lives as long as the server, so a fresh handle here would leave
+        // a stream behind each time (#4357).
+        let generation_stream = shared_thread_local_generation_stream();
         let max_batch_size = max_batch_size.max(1);
         let effective_decode_storage = effective_decode_storage_backend(
             decode_storage_backend,
@@ -212,7 +215,8 @@ impl BatchScheduler {
             speculative_slice_backlog: std::collections::VecDeque::new(),
             speculative_slice_grant_slices: 0,
             speculative_slice_grant_budget: 0,
-            paged_handoff_geometry: None,
+            handoff_shape: None,
+            pending_import: None,
             decode_lookahead: None,
             step_inputs: Default::default(),
             decode_padding: mlxcel_core::step_inputs::padding_enabled(),
@@ -224,6 +228,7 @@ impl BatchScheduler {
             admission_joins: 0,
             output_worker: None,
             decode_pad_rows: Vec::new(),
+            rope_reencodes: std::collections::HashMap::new(),
             #[cfg(test)]
             decode_padded_forwards: 0,
             // Honor MLXCEL_FORCE_SYNC=1 as the pipeline kill switch, probed once
@@ -856,6 +861,11 @@ impl BatchScheduler {
         // (issue #3929); read after the exactness gate has run at the served
         // width, and fed to both the adaptive and the static B = 1 default.
         let mut mtp_verify_batches_weight_reads = false;
+        // A target whose verify block is known to cost more than classic
+        // decode on this backend (issue #4336): the policy declines it
+        // without profiling and the static gate declines it too.
+        let mtp_verify_slower =
+            crate::server::batch::mtp_policy::mtp_verify_slower_than_decode(self.engine.model());
         let mtp_dispatch = if let crate::server::SpeculativeDispatch::Mtp {
             draft_model_path,
             block_size,
@@ -894,6 +904,7 @@ impl BatchScheduler {
                 *block_size,
                 self.engine.model().supports_batching(),
                 mtp_verify_batches_weight_reads,
+                mtp_verify_slower,
             );
             true
         } else {
@@ -951,12 +962,14 @@ impl BatchScheduler {
                 // consumer to guess whether MTP runs.
                 (None, true) => MtpPolicySnapshot::unavailable(
                     MtpPolicyUnavailableReason::AdaptiveDisabled,
-                    Some(
+                    Some(crate::server::batch::mtp_policy::static_b1_gate(
+                        std::env::var("MLXCEL_ENABLE_MTP_B1").ok().as_deref(),
                         crate::server::batch::speculative_burst::mtp_b1_burst_enabled(
                             self.engine.model().supports_batching(),
                             mtp_verify_batches_weight_reads,
                         ),
-                    ),
+                        mtp_verify_slower,
+                    )),
                 ),
                 // No MTP dispatch at all: there is no pairing and no burst.
                 (None, false) => MtpPolicySnapshot::unavailable(

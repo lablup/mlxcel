@@ -827,6 +827,8 @@ into the JSON as number arrays, several characters per byte. A decode node
 reads version 1 and 2 frames on the unticketed handoff, but a decode node older
 than version 3 refuses a version 3 frame with `unsupported cache format
 version: 3`, so upgrade the prefill and decode nodes of a cluster together.
+[Handoff size limits](#handoff-size-limits) covers how much KV one handoff may
+carry.
 
 A `--node-role router` front balances independent prefill and decode pools. It
 picks both the prefill node and the decode node per request (round-robin over
@@ -849,6 +851,94 @@ for the flags and behavior.
 The front serves chat and text completions only. `POST /v1/responses` returns
 a 400 that says to send Responses API requests, background mode included, to a
 serving node; see [`responses-api.md`](responses-api.md#serving-roles).
+
+### Handoff size limits
+
+A handoff carries the KV of the whole prompt, in blocks of 32 tokens. At Fp16 it
+takes `layers x 2 x kv_heads x head_dim x 2` bytes per token, plus well under 1%
+of metadata:
+
+| Model | KV per token | KV of 8,192 tokens | Tokens in one frame |
+|-------|--------------|--------------------|---------------------|
+| Qwen3 0.6B | 114,688 bytes | 0.88 GiB | about 2,300 |
+| Llama 3.1 8B | 131,072 bytes | 1.0 GiB | about 2,000 |
+
+| Limit | Value | Past the limit |
+|-------|-------|----------------|
+| One transport frame | 256 MiB | The payload goes in ordered 32 MiB parts under the same grant (issue #4304). |
+| One handoff | 16 GiB | The prefill node refuses the prompt before it computes anything, with an error that names both sizes. |
+| All handoffs in flight on one decode node | 16 GiB | The decode node refuses the new handoff. |
+| Transfer time, with the wait for a decode slot | 55 seconds, whatever the size | The request fails with `the KV transfer timed out after 55 s` and the number of acknowledged bytes. |
+| Time without a byte from the prefill node | about 20 seconds | The decode node drops the handoff. See "Lost prefill node" below. |
+| Decode slots | `--max-batch-size` | The reservation waits for a slot, before any KV is sent. |
+| Wait for a decode slot | about 20 seconds | The request fails with `the decode node had no free batch slot within 20 s`. |
+| Prefill nodes waiting for a slot of one decode node | 64, with one reservation each | The request fails with `too many requests wait for a batch slot of the decode node`. |
+| KV blocks of the decode node | its KV cache budget | The request fails. Unused cached prefixes are evicted first, and no active stream gives up blocks for it. |
+
+The decode node acknowledges each part before the next one is sent, runs a decode
+step for its active streams in between, and imports the KV only after the size
+and the digest of the whole payload match. A grant holds a slot of the decode
+batch from the reservation until the handoff ends, so a granted handoff is never
+refused for a full batch. The KV must cover exactly the reserved prompt, and
+every token id must be inside the vocabulary of the model.
+
+Plan for these when prompts are long:
+
+- **Link speed**: the transfer time makes the link the practical limit. 1 GiB
+  needs about 20 MB/s and 16 GiB about 320 MB/s. Active streams on the decode
+  node slow a transfer down, because it takes at most one part per decode step.
+- **Memory**: beside the KV in its own pool, a prefill node holds one serialized
+  copy of the payload for the whole handoff, and a second one while it builds it.
+  A decode node holds the arriving bytes until the end of the import. Frames
+  that wait for the role loop add at most 512 MiB, plus the one each connection
+  is reading.
+- **Import**: the decode node writes the KV into its pool in steps of about
+  32 MiB, with a decode step for its active streams after each (issue #4353). The
+  pause of an active stream therefore does not grow with the prompt. While the
+  node is decoding, the import also hardly depends on the storage of the KV pool,
+  which covers `--ctx-size` and the number of slots (issue #4374). On an M1 Ultra
+  with other work running, 0.8 GiB beside an active stream took about 0.26
+  seconds with storage for 16,384 tokens and 0.36 seconds with storage for
+  327,680. The longest pause was typically 0.03 to 0.13 seconds. While other
+  programs loaded the machine heavily, it reached 0.26 seconds as the median of
+  four imports, and 0.5 seconds once.
+- **First import after an idle time (macOS)**: after about a second without GPU
+  work, macOS drops the GPU mapping of the KV pool, and the next GPU work waits
+  until it is back. That took 0.6 to 1.3 seconds with storage for 327,680 tokens
+  (38 GB for Qwen3 0.6B). While a grant waits for its KV and no stream is active,
+  the decode node therefore submits a tiny GPU operation twice a second, and the
+  mapping comes back during the transfer. The KV of a short prompt arrives before
+  that is done and still waits for most of it. The MLX setting
+  `MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS=250` avoids the wait, and keeps that
+  memory wired while the server is idle. It is off by default.
+- **One import at a time**: a decode node imports one handoff at a time. An
+  import takes all its KV blocks at the start. If an active stream then needs a
+  block and none is left, the import ends with an error.
+- **Full decode batch**: waiting reservations get slots in arrival order. A
+  prefill node serves one request at a time, so one that waits holds up the
+  requests behind it. The 55 seconds start before the reservation, so a transfer
+  that waited 20 seconds has 35 left. A slot that frees up after more than 20
+  seconds comes too late, even for a payload whose transfer takes longer than
+  that. Size `--max-batch-size` for the expected streams.
+- **Lost prefill node**: a decode node that gets nothing from a prefill node for
+  about 20 seconds after the reservation, or in the middle of the payload, frees
+  the slot and tells the prefill node (issue #4374). It counts the bytes of a
+  frame while they arrive, so a slow link keeps its slot as long as anything
+  arrives, whatever the size of the payload. A frame that has arrived and waits
+  for the decode loop counts too. This works with older prefill nodes. With NIXL,
+  the request to read the payload must come within the same time. A read in
+  progress is not interrupted, so a prefill node that dies during one holds the
+  slot for up to 58 seconds after the reservation. A connection whose frame stops
+  in the middle for 60 seconds is closed. A prefill node that comes back at the
+  same address frees its old slot with its next reservation.
+
+Upgrade prefill and decode nodes together. A decode node without multi-part
+handoffs keeps the one-frame limit, which a newer prefill node learns after it has
+computed the prompt but before it sends any KV; the request then fails with an
+error that says so. Releases up to v0.10.0-beta.2 never answer the handoff
+request, so every handoff to such a decode node fails after 10 seconds. An older
+prefill node waits for a decode slot too, but reports the refusal as
+`handoff refused`.
 
 ### HTTP on a prefill or decode node
 
@@ -884,8 +974,9 @@ second signal exits `1` at once
 ([graceful shutdown](server-features.md#graceful-shutdown)). An idle prefill or
 decode node exits within a few seconds. With work in progress:
 
-- **Decode**: new handoffs, and handoffs whose KV has not arrived, are refused
-  at once, so the router gets an error instead of a timeout. Active streams
+- **Decode**: new handoffs, and handoffs whose KV has not arrived or is not
+  completely imported, are refused at once, so the router gets an error instead
+  of a timeout. So are reservations that wait for a decode slot. Active streams
   keep decoding for up to `--shutdown-timeout` seconds (default `30`, `0` ends
   them at once), capped at 90. A stream still active then ends with an error
   result.
@@ -946,7 +1037,9 @@ including a different wheel for the same release, can fail these checks.
 
 - `nixl` requires a matching peer. `prefer-nixl` permits TCP when negotiating
   with a TCP-only worker of this release or when the payload exceeds the
-  NIXL limit but fits the TCP limit. Upgrade both workers before opting in.
+  64 MiB NIXL limit; above one transport frame it then goes in
+  [parts](#handoff-size-limits). `nixl` refuses such a prompt. Upgrade both
+  workers before opting in.
   Neither mode retries a failed registration or partial read over TCP.
 - The grant binds the transport peer, receiver epoch, request, attempt,
   layout, payload size and digests. The receiver allows one outstanding
@@ -959,6 +1052,9 @@ including a different wheel for the same release, can fail these checks.
   The worker validates the grant and digest, restores KV and synchronizes
   before acknowledging import and scheduling decode. This is neither RDMA
   nor direct GPU transfer.
+- The source helper has to start and register the payload within about 20
+  seconds of the grant, because nothing reaches the decode node before the
+  descriptor. After that the decode node gives the grant up.
 - A cancelled read retains its budget while draining. The receiver discards
   late data and reaps a timed-out reader before returning capacity. The
   source holds its registration until import acknowledgement or kills

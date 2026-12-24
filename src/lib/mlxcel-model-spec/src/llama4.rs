@@ -22,16 +22,23 @@
 //!   RoPE and 0 when it skips it; without the list every
 //!   `no_rope_layer_interval`-th layer is NoPE ([`interval_uses_rope`]),
 //!   every fourth one by default ([`default_uses_rope`]).
+//! - **Query/key norm.** With `use_qk_norm`, a RoPE layer divides each query
+//!   and key head by its root mean square, with the config's `rms_norm_eps`
+//!   inside the root. A NoPE layer has no such norm.
 //! - **Chunked attention.** A RoPE layer attends only within its
 //!   `attention_chunk_size` block of positions; a NoPE layer attends to the
-//!   whole causal context.
+//!   whole causal context. `layer_types` overrides that per layer
+//!   ([`chunked_layers`]).
 //! - **Attention temperature tuning.** A NoPE layer scales its queries by
 //!   [`temperature_scale`] of the absolute position.
 //! - **MoE schedule.** `moe_layers` lists the MoE layers; without it every
 //!   `interleave_moe_layer_step`-th layer is one ([`interleaved_moe_layer`]).
 //!
 //! The values follow Hugging Face `Llama4TextConfig` and
-//! `Llama4TextAttention`.
+//! `Llama4TextAttention`. Meta's own `llama_models/llama4/model.py` agrees: its
+//! `nope_layer_interval` is a config field, and its q/k `rmsnorm` takes
+//! `args.norm_eps` (1e-5). mlx-lm `llama4.py` hard-codes every fourth layer and
+//! an eps of 1e-6 instead (issue #4245).
 
 /// The default `attention_chunk_size` (Hugging Face `Llama4TextConfig`).
 pub const DEFAULT_ATTENTION_CHUNK_SIZE: usize = 8192;
@@ -50,7 +57,7 @@ pub const DEFAULT_INTERMEDIATE_SIZE_MLP: usize = 16384;
 /// `no_rope_layers` list.
 pub const NO_ROPE_LAYER_INTERVAL: usize = 4;
 
-/// The MoE FFN prefix under a decoder layer.
+/// The FFN prefix under a decoder layer, MoE or dense.
 pub const FEED_FORWARD: &str = "feed_forward";
 
 /// The router stem under [`FEED_FORWARD`] (`router.weight`).
@@ -115,6 +122,42 @@ pub fn uses_rope_layers(
             })
             .collect(),
     }
+}
+
+/// Whether each layer attends within its chunk only: the declared
+/// `layer_types` when present, else the RoPE layers (`uses_rope`, from
+/// [`uses_rope_layers`]).
+///
+/// # Errors
+/// When the declared list does not have one entry per layer, or names a kind
+/// other than `chunked_attention` and `full_attention`.
+pub fn chunked_layers(
+    layer_types: Option<&[&str]>,
+    uses_rope: &[bool],
+) -> Result<Vec<bool>, String> {
+    let Some(types) = layer_types else {
+        return Ok(uses_rope.to_vec());
+    };
+    if let Some(kind) = types
+        .iter()
+        .find(|kind| !matches!(**kind, "chunked_attention" | "full_attention"))
+    {
+        return Err(format!(
+            "Llama 4 layer_types entry {kind:?} is not supported; the layers are \
+             chunked_attention or full_attention"
+        ));
+    }
+    if types.len() != uses_rope.len() {
+        return Err(format!(
+            "Llama 4 layer_types has {} entries for {} layers",
+            types.len(),
+            uses_rope.len()
+        ));
+    }
+    Ok(types
+        .iter()
+        .map(|kind| *kind == "chunked_attention")
+        .collect())
 }
 
 /// Whether layer `li` is a MoE layer under `interleave_moe_layer_step`:
@@ -213,6 +256,18 @@ mod tests {
             [true, true]
         );
         assert!(uses_rope_layers(None, Some(0), 4).is_err());
+    }
+
+    #[test]
+    fn chunked_layers_follow_rope_unless_declared() {
+        let rope = [true, false];
+        assert_eq!(chunked_layers(None, &rope).unwrap(), rope);
+        assert_eq!(
+            chunked_layers(Some(&["full_attention", "chunked_attention"]), &rope).unwrap(),
+            [false, true]
+        );
+        assert!(chunked_layers(Some(&["full_attention"]), &rope).is_err());
+        assert!(chunked_layers(Some(&["sliding_attention"; 2]), &rope).is_err());
     }
 
     #[test]

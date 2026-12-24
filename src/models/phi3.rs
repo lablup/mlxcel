@@ -163,6 +163,13 @@ impl ModelArgs {
 
 // SuScaledRoPE / LongRoPE tables.
 
+/// Rotated queries, keys and values, `[B, H, L, D]` each.
+pub(crate) type Qkv = (
+    UniquePtr<MlxArray>,
+    UniquePtr<MlxArray>,
+    UniquePtr<MlxArray>,
+);
+
 /// One LongRoPE frequency table and the attention-magnitude scale that belongs
 /// to it.
 ///
@@ -327,6 +334,14 @@ impl SuRope {
         u8::from(total_prompt_len > self.original_max.max(0) as usize)
     }
 
+    /// The longest sequence the short table covers, for
+    /// `LanguageModel::rope_table_threshold`.
+    ///
+    /// Used by: Phi3 (and the VLMs over it), PhiMoE
+    pub(crate) fn threshold(&self) -> Option<usize> {
+        usize::try_from(self.original_max).ok()
+    }
+
     /// Pick the table for one forward pass.
     ///
     /// The choice belongs to the whole sequence, not to this pass. A prompt
@@ -345,6 +360,10 @@ impl SuRope {
     /// short-table keys already in the cache alone. Transformers instead drops
     /// the cache and re-encodes the sequence with the long table at that point;
     /// see `docs/supported-models.md` for the divergence this leaves.
+    ///
+    /// A single-sequence attention forward goes through
+    /// [`Self::qkv_per_table`], which asks this once per side of the threshold
+    /// for a verify block that crosses it. Batched decode asks once per row.
     pub(crate) fn table_for(&self, offset: i32, seq_len: i32) -> &SuRopeTable {
         let pass_end = offset.saturating_add(seq_len);
         let span =
@@ -354,6 +373,54 @@ impl SuRope {
         } else {
             &self.short
         }
+    }
+
+    /// Q, K and V of one attention forward over `x` (`[B, L, hidden]`) at
+    /// `offset`: `f(rows, table, start)` projects `rows` and rotates them from
+    /// position `start` with `table`.
+    ///
+    /// `f` runs once over all of `x`, except for a speculative verify block
+    /// that crosses the threshold. Its rows are decode steps, and each step
+    /// picks its own table, so `f` runs once per side and the parts are joined
+    /// on the sequence axis (#4371).
+    ///
+    /// Used by: Phi3 (and the VLMs over it), PhiMoE
+    pub(crate) fn qkv_per_table(
+        &self,
+        x: &MlxArray,
+        offset: i32,
+        f: impl Fn(&MlxArray, &SuRopeTable, i32) -> Qkv,
+    ) -> Qkv {
+        let seq_len = mlxcel_core::array_shape(x)[1];
+        let Some(head) = self.verify_block_split(offset, seq_len) else {
+            return f(x, self.table_for(offset, seq_len), offset);
+        };
+        let part = |start: i32, end: i32| {
+            f(
+                &mlxcel_core::utils::slice_axis(x, 1, start, end),
+                self.table_for(offset + start, end - start),
+                offset + start,
+            )
+        };
+        let (short, long) = (part(0, head), part(head, seq_len));
+        (
+            mlxcel_core::concatenate(&short.0, &long.0, 2),
+            mlxcel_core::concatenate(&short.1, &long.1, 2),
+            mlxcel_core::concatenate(&short.2, &long.2, 2),
+        )
+    }
+
+    /// Rows of a verify block that sit below the threshold, when others sit
+    /// above it. `None` for every other pass: a prefill keeps one table for
+    /// the whole prompt, and an unannounced single-pass prefill is told apart
+    /// only by not running in the speculative scope.
+    fn verify_block_split(&self, offset: i32, seq_len: i32) -> Option<i32> {
+        let head = self.original_max.saturating_sub(offset);
+        (head > 0
+            && head < seq_len
+            && mlxcel_core::cache::speculative_append_active()
+            && mlxcel_core::prefill_span::current().is_none())
+        .then_some(head)
     }
 }
 
@@ -400,25 +467,26 @@ impl Phi3Attention {
         // scales only the rotary prefix and keeps the
         // projection/split/reshape/transpose/RoPE chain in one bridge call.
         // Both paths take the table selected here, so they cannot disagree
-        // about which one this pass rotates with.
-        let su_table = self.su_rope.as_ref().map(|su| su.table_for(offset, l));
-        let (q, k, v) = if let Some(table) = su_table {
-            if let Some((q, k, v)) = self.qkv_proj.forward_fused_qkv_split_su_scaled_rope(
-                x,
-                self.num_heads,
-                self.num_kv_heads,
-                self.head_dim,
-                self.rope_dims,
-                &table.freqs,
-                table.scale,
-                offset,
-            ) {
-                (q, k, v)
-            } else {
-                self.prepare_qkv_with_rope(x, b, l, offset, Some(table))
-            }
-        } else {
-            self.prepare_qkv_with_rope(x, b, l, offset, None)
+        // about which one these rows rotate with.
+        let (q, k, v) = match self.su_rope.as_ref() {
+            Some(su) => su.qkv_per_table(x, offset, |x, table, offset| {
+                self.qkv_proj
+                    .forward_fused_qkv_split_su_scaled_rope(
+                        x,
+                        self.num_heads,
+                        self.num_kv_heads,
+                        self.head_dim,
+                        self.rope_dims,
+                        &table.freqs,
+                        table.scale,
+                        offset,
+                    )
+                    .unwrap_or_else(|| {
+                        let rows = mlxcel_core::array_shape(x)[1];
+                        self.prepare_qkv_with_rope(x, b, rows, offset, Some(table))
+                    })
+            }),
+            None => self.prepare_qkv_with_rope(x, b, l, offset, None),
         };
 
         // Update KV cache and get sliced views
@@ -453,11 +521,7 @@ impl Phi3Attention {
         l: i32,
         offset: i32,
         su_table: Option<&SuRopeTable>,
-    ) -> (
-        UniquePtr<MlxArray>,
-        UniquePtr<MlxArray>,
-        UniquePtr<MlxArray>,
-    ) {
+    ) -> Qkv {
         let qkv = self.qkv_proj.forward(x);
         let q_size = self.num_heads * self.head_dim;
         let kv_size = self.num_kv_heads * self.head_dim;
@@ -1086,6 +1150,10 @@ impl LanguageModel for Phi3Model {
     fn rope_table_regime(&self, total_prompt_len: usize) -> Option<u8> {
         let su = self.layers.first()?.self_attn.su_rope.as_ref()?;
         Some(su.regime(total_prompt_len))
+    }
+
+    fn rope_table_threshold(&self) -> Option<usize> {
+        self.layers.first()?.self_attn.su_rope.as_ref()?.threshold()
     }
 
     fn forward_batched(

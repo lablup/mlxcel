@@ -126,6 +126,194 @@ async fn tcp_transport_send_recv_tensor_data() {
     recv_transport.shutdown().await.unwrap();
 }
 
+/// A server that reads frames of at most `frame` payload bytes, and a client.
+async fn small_frame_pair(frame: usize) -> (TcpTransport, TcpTransport, String) {
+    let config = TcpTransportConfig {
+        bind_address: "127.0.0.1:0".to_string(),
+        ..Default::default()
+    };
+    let client = TcpTransport::bind(config.clone()).await.unwrap();
+    let server = TcpTransport::bind(TcpTransportConfig {
+        max_frame_size: frame,
+        ..config
+    })
+    .await
+    .unwrap();
+    let address = server.local_addr().unwrap();
+    (server, client, address)
+}
+
+/// A message whose frame payload is exactly `frame` bytes.
+fn full_frame(id: u8, frame: usize) -> TransportMessage {
+    let message = TransportMessage::Control {
+        operation: "x".to_string(),
+        payload: vec![id; frame - 5].into(),
+    };
+    assert_eq!(serialize_message(&message).1.len(), frame);
+    message
+}
+
+/// Wait until `ready`, and then long enough for what must not follow it.
+async fn settle(ready: impl AsyncFn() -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while !ready().await {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the queue never filled");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+}
+
+/// Frames nobody receives are bounded by bytes, not only by count (#4304), and
+/// none is lost or reordered.
+#[tokio::test]
+async fn unreceived_frames_stay_inside_the_byte_budget() {
+    // Not a multiple of the budget's unit.
+    const FRAME: usize = 100_001;
+    let (server, client, address) = small_frame_pair(FRAME).await;
+    let send = async {
+        for id in 0..10 {
+            client.send(&address, full_frame(id, FRAME)).await.unwrap();
+        }
+    };
+    let receive = async {
+        let queued = async || server.inbound_rx.lock().await.len();
+        settle(async || queued().await == INBOUND_BUDGET_FRAMES).await;
+        assert_eq!(queued().await, INBOUND_BUDGET_FRAMES);
+        for id in 0..10 {
+            let (_, message) = server.recv().await.unwrap();
+            let TransportMessage::Control { payload, .. } = message else {
+                panic!("expected a control message")
+            };
+            assert!(payload.len() == FRAME - 5 && payload.iter().all(|&b| b == id));
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::join!(send, receive)
+    })
+    .await
+    .expect("a maximum frame always fits");
+    let all = INBOUND_BUDGET_FRAMES * inbound_permits(FRAME) as usize;
+    assert_eq!(server.inbound_budget.available_permits(), all);
+}
+
+/// The bytes of a frame count as they arrive, long before `recv` returns it, so
+/// a slow sender can be told from a dead one (#4374).
+#[tokio::test]
+async fn an_incomplete_frame_shows_that_its_sender_is_alive() {
+    use tokio::io::AsyncWriteExt;
+    let (server, _client, address) = small_frame_pair(1000).await;
+    let mut slow = tokio::net::TcpStream::connect(address).await.unwrap();
+    let peer = slow.local_addr().unwrap().to_string();
+    let message = full_frame(1, 1000);
+    let (kind, mut frame) = encode_message_frame(&message);
+    crate::distributed::tcp_frame::finish_frame(None, kind, &mut frame).unwrap();
+    let body = frame.len() - 9;
+    assert_eq!(server.received_from(&peer).bytes, 0);
+    slow.write_all(&frame[..9 + 400]).await.unwrap();
+    settle(async || server.received_from(&peer).bytes == 400).await;
+    let quiet = std::time::Duration::from_millis(20);
+    assert!(tokio::time::timeout(quiet, server.recv()).await.is_err());
+    assert!(!server.received_from(&peer).waiting);
+    slow.write_all(&frame[9 + 400..]).await.unwrap();
+    settle(async || server.received_from(&peer).waiting).await;
+    let (from, received) = server.recv().await.unwrap();
+    assert_eq!(
+        (from, received.payload_size()),
+        (peer.clone(), message.payload_size())
+    );
+    let seen = server.received_from(&peer);
+    assert_eq!((seen.bytes, seen.waiting), (body as u64, false));
+    assert_eq!(server.received_from("127.0.0.1:1"), Default::default());
+    drop(slow);
+    settle(async || server.received_from(&peer).bytes == 0).await;
+}
+
+/// Wait until `ready` without letting a paused clock run: it only moves by
+/// itself while the runtime has nothing to do.
+async fn spin(ready: impl Fn() -> bool) {
+    let start = std::time::Instant::now();
+    while !ready() {
+        assert!(start.elapsed().as_secs() < 20, "it never happened");
+        tokio::task::yield_now().await;
+    }
+}
+
+/// A sender whose host died in the middle of a frame gives its place back after
+/// a minute. One that is merely slow keeps its connection.
+#[tokio::test]
+async fn a_frame_that_stops_in_its_body_ends_its_connection() {
+    use tokio::io::AsyncWriteExt;
+    let (server, _client, address) = small_frame_pair(1000).await;
+    let message = full_frame(1, 1000);
+    let (kind, mut frame) = encode_message_frame(&message);
+    crate::distributed::tcp_frame::finish_frame(None, kind, &mut frame).unwrap();
+    let header = frame.len() - 1000;
+    let seconds = std::time::Duration::from_secs;
+
+    let mut slow = tokio::net::TcpStream::connect(&address).await.unwrap();
+    let peer = slow.local_addr().unwrap().to_string();
+    let seen = || server.received_from(&peer);
+    slow.write_all(&frame[..header + 1]).await.unwrap();
+    spin(|| seen().bytes == 1).await;
+    tokio::time::pause();
+    for sent in 1..5 {
+        tokio::time::advance(seconds(55)).await;
+        slow.write_all(&frame[header + sent..][..1]).await.unwrap();
+        spin(|| seen().bytes == sent as u64 + 1).await;
+    }
+    slow.write_all(&frame[header + 5..]).await.unwrap();
+    spin(|| seen().waiting).await;
+    let (_, received) = server.recv().await.unwrap();
+    assert_eq!(received.payload_size(), message.payload_size());
+
+    slow.write_all(&frame[..header + 500]).await.unwrap();
+    spin(|| seen().bytes == 1500).await;
+    tokio::time::advance(seconds(59)).await;
+    let start = std::time::Instant::now();
+    spin(|| start.elapsed().as_millis() > 100).await;
+    assert_eq!(seen().bytes, 1500, "closed too early");
+    tokio::time::advance(seconds(2)).await;
+    // The count starts again when the connection closes.
+    spin(|| seen().bytes == 0).await;
+}
+
+/// An idle connection has no frame that could stop, so the kernel looks after
+/// it, at both ends.
+#[tokio::test]
+async fn idle_connections_have_keepalive() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let pool = ConnectionPool::new(PoolConfig::default());
+    let (connected, accepted) = tokio::join!(pool.acquire(&address), super::accept(&listener));
+    assert!(connected.unwrap().socket().keepalive().unwrap());
+    let (accepted, _) = accepted.unwrap();
+    assert!(socket2::SockRef::from(&accepted).keepalive().unwrap());
+}
+
+/// A connection that waits for room in the queue ends at the shutdown, though
+/// nobody makes room.
+#[tokio::test]
+async fn shutdown_ends_a_connection_that_waits_for_the_budget() {
+    const FRAME: usize = 4096;
+    let (server, client, address) = small_frame_pair(FRAME).await;
+    for id in 0..3 {
+        client.send(&address, full_frame(id, FRAME)).await.unwrap();
+    }
+    settle(async || server.inbound_rx.lock().await.len() == INBOUND_BUDGET_FRAMES).await;
+    server.shutdown().await.unwrap();
+    // Every connection task holds a sender of the queue.
+    let ended = async {
+        while server.inbound_tx.strong_count() > 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), ended)
+        .await
+        .expect("the connection task still waits");
+}
+
 #[test]
 fn serialize_deserialize_roundtrip_control() {
     let msg = TransportMessage::Control {

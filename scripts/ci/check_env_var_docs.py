@@ -352,6 +352,10 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
      "real-checkpoint gate in drafter/qwen3_5_mtp/tests.rs", (
         "MLXCEL_TEST_QWEN35_MTP_BASE",
     )),
+    ("test-only: target directory of the Qwen 3.5 MTP-versus-classic prefill "
+     "byte comparison in models/qwen3_5_mtp_prefill_tests.rs", (
+        "MLXCEL_TEST_QWEN35_MTP_TARGET",
+    )),
     ("test-only: checkpoint directory of the FLUX.2 real-checkpoint parity "
      "tests in imagegen/flux2/parity_tests.rs", (
         "MLXCEL_TEST_FLUX2_DIR",
@@ -411,6 +415,12 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("test-only: checkpoint path of the ignored Qwen4 ModelOpt NVFP4 "
      "released-pack test in qwen4_exp_modelopt_tests.rs", (
         "MLXCEL_QWEN4_NVFP4_MODEL",
+    )),
+    ("test-only: checkpoint, verify widths and repeats of the ignored Qwen4 "
+     "verify-forward cost split in qwen4_exp_verify_profile_tests.rs", (
+        "MLXCEL_QWEN4_PROFILE_MODEL",
+        "MLXCEL_QWEN4_PROFILE_REPS",
+        "MLXCEL_QWEN4_PROFILE_WIDTHS",
     )),
     ("test-only: checkpoint inputs of the opt-in SAM 3 BF16 parity and affine "
      "4-bit loader tests in real_tests.rs", (

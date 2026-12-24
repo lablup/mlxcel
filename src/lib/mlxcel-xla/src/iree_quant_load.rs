@@ -19,9 +19,10 @@
 //! [`QuantSpec`] by the config's [`QuantPlan`](mlxcel_model_spec::quant::QuantPlan)
 //! from its header (so a mixed-bit export gets each tensor's bits and a
 //! gpt-oss-style export its per-module mode), then decoded with the affine or
-//! block-float decoder for that spec. [`packed_parts_match_top_level`] keeps
-//! the packed in-graph paths, which run only the top-level affine pair, off
-//! any tensor whose own spec differs.
+//! block-float decoder for that spec. [`resolve_packed_specs`] resolves the
+//! tensors the packed in-graph paths would keep packed the same way: an expert
+//! bank runs each projection's own spec (issue #4298), the other packed tensors
+//! only the top-level one.
 //!
 //! The tensor and its companions (`.scales`, `.biases`, `.global_scale`) are
 //! read by name through the checkpoint's cross-shard index, not from the
@@ -29,17 +30,20 @@
 //! is restacked first (issue #4191). The header check resolves names the same
 //! way, over the same shard set.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use mlxcel_model_spec::quant::{QuantMode, QuantSpec};
 use safetensors::Dtype;
 
-use super::{RuntimeConfig, checkpoint_shard_paths};
+use super::RuntimeConfig;
 use crate::checkpoint_shards::{Shards, TensorRef};
-use crate::emitter::{QuantConfig, check_global_scale};
+use crate::emitter::{
+    ExpertSlot, PackedExpertSpecs, QuantConfig, check_global_scale, check_packed_spec,
+};
 use crate::weights::{
     QuantPart, dequantize_affine, dequantize_affine_bf16_sequential, dequantize_affine_f32,
-    dequantize_affine_stacked, f32_le_to_f32,
+    dequantize_affine_stacked, f32_le_to_f32, moe_projection_names,
 };
 use crate::weights_block_float::{dequantize_block_float, dequantize_block_float_stacked};
 
@@ -281,65 +285,127 @@ fn dequantize_affine_tensor(
     Ok((d, vec![out, in_]))
 }
 
-/// Refuse the packed in-graph paths when a tensor they would keep packed has
-/// a spec other than the top-level affine pair they run (a 6-bit override in
-/// a 4-bit export, an mxfp4 expert bank): the caller then dequantizes at load.
-pub(super) fn packed_parts_match_top_level(
+/// The input width of the expert projection in `slot`, as the graph sizes it.
+fn expert_input_width(config: &crate::emitter::Config, slot: ExpertSlot) -> Option<usize> {
+    let moe = config.moe.as_ref()?;
+    match slot {
+        ExpertSlot::Down => Some(moe.intermediate),
+        ExpertSlot::SharedDown => moe.shared.map(|shared| shared.intermediate),
+        _ => Some(config.hidden),
+    }
+}
+
+/// Resolve every tensor `cfg` declares packed from the checkpoint's headers, or
+/// say by name why the packed in-graph paths cannot run one: the caller then
+/// dequantizes at load.
+///
+/// Returns the spec of each packed expert projection (issue #4298; empty when
+/// the bank is not declared packed), which the graph runs per projection. The
+/// bank may mix affine widths and groups, but not affine with mxfp4, because
+/// one scale dtype serves every packed part. Every other packed tensor (a
+/// projection, the per-layer embedding table) runs the top-level spec, so it
+/// must have it. Only an expert bank packs under a non-affine top level
+/// (`Config::supports_packed_experts`).
+pub(super) fn resolve_packed_specs(
     model_dir: &Path,
     cfg: &RuntimeConfig,
-) -> Result<(), String> {
+) -> Result<PackedExpertSpecs, String> {
+    let mut specs = PackedExpertSpecs::new();
     let Some(quant) = cfg.quantization() else {
-        return Ok(());
+        return Ok(specs);
     };
-    if !quant.is_affine() {
+    // Only an expert bank runs mxfp4; the projections and the per-layer table
+    // of a dense mxfp4 checkpoint are affine-only.
+    let packs_bank =
+        matches!(cfg, RuntimeConfig::Dense(config) if config.supports_packed_experts());
+    if !quant.is_affine() && !packs_bank {
         return Err(format!(
-            "the top-level quantization is {}, and the packed path runs affine only",
+            "the top-level quantization is {}, and the packed path runs affine only, or mxfp4 \
+             for a MoE expert bank",
             quant.mode()
         ));
     }
-    let packed: Vec<String> = cfg
+    let bank: Vec<(usize, ExpertSlot, String)> = match cfg {
+        RuntimeConfig::Dense(config) if config.packed_expert_bank() => (0..config.n_layers)
+            .flat_map(|layer| {
+                moe_projection_names(config, layer)
+                    .into_iter()
+                    .map(move |(slot, name)| (layer, slot, name))
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let bank_names: HashSet<&str> = bank.iter().map(|(_, _, name)| name.as_str()).collect();
+    let others: Vec<String> = cfg
         .weight_specs()
         .into_iter()
         .filter_map(|spec| match spec.quant_raw_part() {
-            Some((name, QuantPart::Packed)) => Some(name.to_string()),
+            Some((name, QuantPart::Packed)) if !bank_names.contains(name) => Some(name.to_string()),
             _ => None,
         })
         .collect();
-    if packed.is_empty() {
-        return Ok(());
+    if bank.is_empty() && others.is_empty() {
+        return Ok(specs);
     }
-    quant.check_packed_width()?;
-    let top = quant.top_affine();
-    // The shard set and name resolution the dtype probes and the upload use
-    // (#4191): a wrapper root, a `language_model.` prefix, or per-expert
-    // tensors restacked into the bank, with companions from any shard.
-    let header = crate::emitter::checkpoint_header(checkpoint_shard_paths(model_dir, &[])?)?;
-    let (root, experts) = match cfg {
+    // The shard set and name resolution of the upload (#4191): a wrapper root,
+    // a `language_model.` prefix, or per-expert tensors restacked into the bank.
+    let (scheme, experts) = match cfg {
         RuntimeConfig::Dense(config) => (
-            crate::checkpoint_root::CheckpointRoot::resolve(config.weight_scheme, &|n| {
-                header.contains_key(n)
-            })
-            .unwrap_or(crate::checkpoint_root::CheckpointRoot::IDENTITY),
+            Some(config.weight_scheme),
             config.moe.as_ref().map(|moe| moe.n_experts),
         ),
-        RuntimeConfig::Gemma3n(_) => (crate::checkpoint_root::CheckpointRoot::IDENTITY, None),
+        RuntimeConfig::Gemma3n(_) => (None, None),
     };
-    for name in &packed {
-        let Some((checkpoint, (_, shape))) =
-            crate::emitter::header_checkpoint_tensor(&header, root, name, experts)?
-        else {
-            continue;
-        };
-        let Some(prefix) = checkpoint.strip_suffix(".weight") else {
-            continue;
-        };
-        let spec =
-            crate::emitter::resolve_header_tensor(quant.plan(), &header, prefix, &shape, experts)?;
-        if spec != top {
+    let probe = crate::emitter::HeaderProbe::open(model_dir, scheme)?
+        .ok_or_else(|| format!("{}: no safetensors weights found", model_dir.display()))?;
+    let resolve = |name: &str| probe.packed_tensor(quant.plan(), name, experts);
+    let top = quant.packed_spec();
+    if !others.is_empty() {
+        check_packed_spec(top)?;
+    }
+    for name in &others {
+        if let Some((checkpoint, spec, _)) = resolve(name)?
+            && spec != top
+        {
             return Err(format!(
                 "{checkpoint} is {spec}, but the packed path runs the top-level {top}"
             ));
         }
     }
-    Ok(())
+    // One tensor of each kind, to name when the bank mixes affine and mxfp4.
+    let (mut top_mode, mut other_mode) = (false, None);
+    for (layer, slot, name) in &bank {
+        // `resolve_packed_parts` has already required every packed tensor to be
+        // stored packed, so an absent one cannot leave the bank half recorded.
+        let Some((checkpoint, spec, cols)) = resolve(name)? else {
+            continue;
+        };
+        check_packed_spec(spec).map_err(|why| format!("{checkpoint} is {spec}, and {why}"))?;
+        // The graph sizes the packed parts from the config's width, so a tensor
+        // of another width must not reach it.
+        if let RuntimeConfig::Dense(config) = cfg
+            && let Some(width) = expert_input_width(config, *slot)
+            && (cols.checked_mul(32) != width.checked_mul(spec.bits)
+                || !width.is_multiple_of(spec.group_size))
+        {
+            return Err(format!(
+                "{checkpoint} is {spec} with {cols} packed columns, which is not the input width \
+                 {width} config.json implies"
+            ));
+        }
+        if spec.mode == top.mode {
+            top_mode = true;
+        } else if other_mode.is_none() {
+            other_mode = Some(format!("{checkpoint} is {spec}"));
+        }
+        specs.insert((*layer, *slot), spec);
+    }
+    match other_mode {
+        Some(tensor) if top_mode => Err(format!(
+            "{tensor}, but the bank also has expert tensors in the top-level {}, and one bank \
+             cannot mix the two",
+            top.mode
+        )),
+        _ => Ok(specs),
+    }
 }

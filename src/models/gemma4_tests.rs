@@ -31,6 +31,13 @@ fn parse_text_config(json: serde_json::Value) -> TextConfig {
     serde_json::from_value(json).expect("TextConfig must deserialize")
 }
 
+/// Tiny 3-layer Gemma 4 wrapper that carries a per-layer input table
+/// (`hidden_size_per_layer_input == 2`), for the Gemma 4 VLM / Unified
+/// per-layer-input projection-order tests (#4273 item 3).
+pub(crate) fn build_per_layer_fixture_wrapper() -> super::Gemma4Wrapper {
+    cache_isolation::build_per_layer_fixture_wrapper()
+}
+
 /// Re-export the tiny synthetic 1-layer Gemma 4 wrapper builder so sibling
 /// test modules (e.g. `gemma4_mtp_target_tests`) can drive the *real*
 /// speculative forward against a hermetic in-process model instead of
@@ -263,6 +270,13 @@ mod cache_isolation {
         let args = make_test_gemma4_args_with_layer(layer_type);
         let weights = make_test_gemma4_weight_map();
         Gemma4Wrapper::new(Gemma4Model::from_weights(&weights, &args).unwrap())
+    }
+
+    /// Tiny 3-layer Gemma 4 fixture with a per-layer input table
+    /// (`hidden_size_per_layer_input == 2`). Shared with the VLM/Unified
+    /// per-layer-input projection-order tests (#4273 item 3).
+    pub(crate) fn build_per_layer_fixture_wrapper() -> Gemma4Wrapper {
+        build_native_batch_wrapper()
     }
 
     pub(super) fn build_linear_mtp_dispatch_wrapper() -> Gemma4Wrapper {
@@ -2512,6 +2526,20 @@ mod kv_shared_tail_trim {
             );
         }
     }
+}
+
+/// The KV-shared tail counts from `num_hidden_layers`, so a `layer_types` list
+/// of another length is refused before it can move the tail (#4254).
+#[test]
+fn a_layer_types_list_of_another_length_is_refused() {
+    let short = per_layer_model_args(serde_json::json!({"num_hidden_layers": 7}));
+    let err = short.validate_text_config().unwrap_err();
+    assert!(
+        err.contains("`layer_types` has 6 entries for `num_hidden_layers = 7`"),
+        "{err}"
+    );
+    let long = per_layer_model_args(serde_json::json!({"num_hidden_layers": 5}));
+    assert!(long.validate_text_config().is_err());
 }
 
 // `per_layer_config` (#3215): transformers 5.15+ writes the full-attention

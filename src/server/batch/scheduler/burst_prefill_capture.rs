@@ -26,11 +26,22 @@
 //! the insert path classic serving uses, keyed by `prompt[..boundary]` with
 //! [`SnapshotOrigin::Boundary`].
 //!
-//! Covered: the Mellum, Nemotron-H and Qwen 3.5 targets
-//! ([`mtp_prefill_captures_snapshots`]). The B>1 batched burst and the legacy
-//! run-to-completion burst (`MLXCEL_MTP_TICK_SLICE=0`) still store no boundary
-//! snapshot. No burst chat turn with a boundary stores an end-of-generation
-//! entry (issue #3934); see `BatchScheduler::donate_finished_burst_cache`.
+//! Covered: the Mellum, Nemotron-H, Qwen 3.5 and Qwen3.8-Flash-Next targets
+//! ([`mtp_prefill_captures_snapshots`]). The B>1 batched burst still stores no
+//! boundary snapshot; the legacy run-to-completion burst
+//! (`MLXCEL_MTP_TICK_SLICE=0`) takes the same capture on every MTP arm
+//! ([`legacy_burst_takes_prefill_capture`], #4337). No burst chat turn with a
+//! boundary stores an end-of-generation entry (issue #3934); see
+//! `BatchScheduler::donate_finished_burst_cache`.
+//!
+//! A request without a history boundary (a first chat turn, a raw
+//! completion) stores the state at the prompt end on a classic finish
+//! ([`BatchScheduler::insert_prompt_end_snapshot`], #3040). Every capture
+//! family captures that state too ([`mtp_prefill_captures_prompt_end`]) and
+//! donates no end-of-generation entry (#4228, #4337): the end-of-generation
+//! rows were written by verify and rollback, and the #1144 warm-up that
+//! extends the longest stored entry to the next turn's history would otherwise
+//! restore them instead of the prompt end classic restores.
 
 use std::cell::RefCell;
 
@@ -54,7 +65,8 @@ pub(super) enum SnapshotSource {
 /// Whether `model`'s MTP target adapter takes a [`PrefillCapture`], so a burst
 /// on it stores the history-boundary snapshot classic serving stores.
 ///
-/// Used by: [`BatchScheduler::burst_prefill_capture`].
+/// Used by: [`BatchScheduler::burst_prefill_capture`],
+/// [`legacy_burst_takes_prefill_capture`], [`mtp_prefill_captures_prompt_end`].
 pub(super) fn mtp_prefill_captures_snapshots(model: &LoadedModel) -> bool {
     matches!(
         model,
@@ -65,15 +77,70 @@ pub(super) fn mtp_prefill_captures_snapshots(model: &LoadedModel) -> bool {
             | LoadedModel::Qwen35Moe(_)
             | LoadedModel::Qwen35VLM(_)
             | LoadedModel::Qwen35MoeVLM(_)
+            | LoadedModel::Qwen4ExpVLM(_)
     )
 }
 
-/// The history-boundary capture of one burst's slice-0 prefill.
+/// Whether the legacy run-to-completion B=1 burst hands the target adapter of
+/// `model` under `dispatch` a [`PrefillCapture`]. Every MTP arm of
+/// `run_mtp_burst` threads the capture into its adapter (#4337); the DFlash
+/// burst takes none.
+///
+/// The legacy arm builds the capture before `run_mtp_burst` checks the
+/// exactness gate ([`mtp_capable_target`]), so the gate is checked here too,
+/// as the tick slice checks it before slice 0. A pairing it declines (Qwen 3.5
+/// off Metal, a block width the probe declines) serves every request
+/// classically, and a capture built for it would copy the prompt prefix on
+/// every request and be dropped unfilled. The verdict is memoized per model
+/// and width, so the check is a lookup.
+///
+/// [`mtp_capable_target`]: crate::server::batch::speculative_burst::mtp_capable_target
+///
+/// Used by: the legacy B=1 burst arm.
+pub(super) fn legacy_burst_takes_prefill_capture(
+    model: &LoadedModel,
+    dispatch: &crate::server::SpeculativeDispatch,
+) -> bool {
+    let crate::server::SpeculativeDispatch::Mtp { block_size, .. } = dispatch else {
+        return false;
+    };
+    let block_size = *block_size as usize;
+    block_size >= 2
+        && mtp_prefill_captures_snapshots(model)
+        && crate::server::batch::speculative_burst::mtp_capable_target(model, block_size)
+}
+
+/// Whether a burst on `model` also captures the prompt-end state of a request
+/// without a history boundary, which classic serving stores in place of an
+/// end-of-generation entry (#3040), and so donates no end-of-generation
+/// entry (#4228).
+///
+/// Every snapshot capture family opts in (#4337): leaving it out stored the
+/// verify-written end-of-generation entry of a first turn (#4295).
+///
+/// Used by: [`BatchScheduler::burst_prefill_capture`].
+pub(super) fn mtp_prefill_captures_prompt_end(model: &LoadedModel) -> bool {
+    mtp_prefill_captures_snapshots(model)
+}
+
+/// Which classic snapshot a [`BurstPrefillCapture`] stands in for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BurstCaptureKind {
+    /// The history boundary (#1143), stored as [`SnapshotOrigin::Boundary`].
+    HistoryBoundary,
+    /// The prompt end of a request without a boundary (#3040), stored as
+    /// [`SnapshotOrigin::Completion`]; the finish then donates nothing.
+    PromptEnd,
+}
+
+/// The history-boundary or prompt-end capture of one burst's prefill.
 pub(super) struct BurstPrefillCapture {
     seq_id: SequenceId,
-    /// The capture positions handed to the adapter: the history boundary.
+    kind: BurstCaptureKind,
+    /// The capture positions handed to the adapter: the history boundary, or
+    /// the prompt end.
     points: [usize; 1],
-    /// `prompt[..boundary]`, the key the snapshot is stored under.
+    /// `prompt[..point]`, the key the snapshot is stored under.
     boundary_tokens: Vec<i32>,
     /// The whole prompt length, which selects the RoPE regime of the key.
     encoded_span: usize,
@@ -97,50 +164,85 @@ impl PrefillCaptureSink for BurstPrefillCapture {
 }
 
 impl BatchScheduler {
-    /// The capture slice 0 hands `seq`'s MTP target adapter, or `None` when
+    /// The capture a burst hands `seq`'s MTP target adapter, or `None` when
     /// classic serving would store no history-boundary snapshot for `seq`
-    /// either ([`Self::history_boundary_split`]), the family's adapter takes
-    /// no capture, or no snapshot of this state could be stored.
+    /// either ([`Self::history_boundary_split`]) and no prompt-end one the
+    /// family captures ([`Self::burst_prompt_end_capture_applies`]), the
+    /// family's adapter takes no capture, or no snapshot of this state could
+    /// be stored.
     ///
-    /// Built before slice 0 borrows the pool: the capture holds everything it
-    /// needs from the model and the scheduler.
+    /// Built before the burst borrows the pool: the capture holds everything
+    /// it needs from the model and the scheduler.
     ///
-    /// Used by: `start_mtp_slice_b1`.
+    /// Used by: `start_mtp_slice_b1` and the legacy B=1 burst arm.
     pub(super) fn burst_prefill_capture(&self, seq: &SequenceInfo) -> Option<BurstPrefillCapture> {
         if !mtp_prefill_captures_snapshots(self.engine.model())
             || self.snapshot_unsupported_kv_mode().is_some()
         {
             return None;
         }
-        let boundary = self.history_boundary_split(seq)?;
+        let (kind, point) = match self.history_boundary_split(seq) {
+            Some(boundary) => (BurstCaptureKind::HistoryBoundary, boundary),
+            None if self.burst_prompt_end_capture_applies(seq) => {
+                (BurstCaptureKind::PromptEnd, seq.prompt_tokens.len())
+            }
+            None => return None,
+        };
         let capture = LayerStateCapture::new(self.engine.model(), seq.seq_id)?;
         Some(BurstPrefillCapture {
             seq_id: seq.seq_id,
-            points: [boundary],
-            boundary_tokens: seq.prompt_tokens[..boundary].to_vec(),
+            kind,
+            points: [point],
+            boundary_tokens: seq.prompt_tokens[..point].to_vec(),
             encoded_span: seq.prompt_tokens.len(),
             capture,
             taken: RefCell::new(None),
         })
     }
 
-    /// Store what slice 0's prefill captured, through the same insert path
-    /// and gates as [`Self::insert_history_boundary_snapshot`]. Runs after the
-    /// adapter released the pool and before the slice can finish, while the
-    /// request's prompt-cache context is still held.
+    /// Whether a burst on `seq` captures the prompt-end state classic
+    /// serving stores for it ([`Self::insert_prompt_end_snapshot`]): a family
+    /// that opts in ([`mtp_prefill_captures_prompt_end`]), a snapshot family
+    /// with the prompt cache on, `MLXCEL_PROMPT_CACHE_DECODED_TAIL` off, and a
+    /// request whose prompt-cache context names no history boundary.
+    fn burst_prompt_end_capture_applies(&self, seq: &SequenceInfo) -> bool {
+        mtp_prefill_captures_prompt_end(self.engine.model())
+            && self.engine.model().supports_snapshot_reuse()
+            && self.prompt_cache_active()
+            && !crate::server::prompt_cache::decoded_tail_snapshot_enabled()
+            && seq.vlm_embeddings.is_none()
+            && self
+                .prompt_cache_seq_ctx
+                .get(&seq.seq_id)
+                .is_some_and(|ctx| ctx.history_prefix_tokens.is_none())
+    }
+
+    /// Store what the burst's prefill captured, through the same insert path
+    /// and gates as [`Self::insert_history_boundary_snapshot`] (a history
+    /// boundary) or [`Self::insert_prompt_end_snapshot`] (a prompt end). Runs
+    /// after the adapter released the pool and before the burst's finish
+    /// donates, while the request's prompt-cache context is still held.
     ///
     /// A prefill that never reached the boundary (the adapter declined the
-    /// capture, or the boundary ended no prefill piece) stores nothing.
+    /// capture, or the boundary ended no prefill piece) stores nothing. A
+    /// prompt-end capture records the sequence in
+    /// `prompt_cache_prompt_end_stored` whether or not it stored an entry, as
+    /// the classic finish does, so the finish donates no end-of-generation
+    /// entry.
     ///
-    /// Used by: `start_mtp_slice_b1`.
+    /// Used by: `start_mtp_slice_b1` and the legacy B=1 burst arm.
     pub(super) fn store_burst_prefill_capture(&mut self, capture: BurstPrefillCapture) {
         let BurstPrefillCapture {
             seq_id,
+            kind,
             boundary_tokens,
             encoded_span,
             taken,
             ..
         } = capture;
+        if kind == BurstCaptureKind::PromptEnd {
+            self.prompt_cache_prompt_end_stored.insert(seq_id);
+        }
         let Some(snapshot) = taken.into_inner() else {
             tracing::debug!(
                 seq_id = %seq_id,
@@ -152,10 +254,27 @@ impl BatchScheduler {
         let Some(ctx) = self.prompt_cache_seq_ctx.get(&seq_id).cloned() else {
             return;
         };
+        if kind == BurstCaptureKind::PromptEnd {
+            let _span = tracing::info_span!(
+                "burst_prompt_end_snapshot",
+                seq_id = %seq_id,
+                prompt_len = encoded_span,
+            )
+            .entered();
+            self.insert_captured_state_snapshot(
+                seq_id,
+                &ctx,
+                boundary_tokens,
+                SnapshotOrigin::Completion,
+                encoded_span,
+                Some(snapshot),
+            );
+            return;
+        }
         let inserts_before = self
             .prompt_cache
             .as_ref()
-            .map(|store| store.stats().inserts);
+            .map(|store| store.stats().snapshot_inserts);
         let _span = tracing::info_span!(
             "burst_history_boundary_snapshot",
             seq_id = %seq_id,
@@ -172,11 +291,12 @@ impl BatchScheduler {
             Some(snapshot),
         );
         // Only a stored entry closes the gap; a declined one (prefix too
-        // short, memory reserve) leaves it for the finish to log.
+        // short, memory reserve) leaves it for the finish to log. The store
+        // counts snapshots apart from its KV entries (`inserts`).
         let inserts_after = self
             .prompt_cache
             .as_ref()
-            .map(|store| store.stats().inserts);
+            .map(|store| store.stats().snapshot_inserts);
         if inserts_after > inserts_before {
             self.burst_boundary_captured.insert(seq_id);
         }

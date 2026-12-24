@@ -48,7 +48,7 @@
 //! host read ends the run with that error, as the synchronous step's does.
 
 use super::direct::{DirectEngine, DirectEngineError, delivers_to_callback};
-use super::direct_decode::{DecodeState, Teardown, single};
+use super::direct_decode::{DecodeState, Decoded, Teardown, single};
 use super::lookahead::lookahead_feedback_input;
 use super::{EngineError, StepBatch};
 use crate::cache::SequenceId;
@@ -64,28 +64,30 @@ impl<M: LanguageModel> DirectEngine<M> {
         state: &mut DecodeState<'_>,
         teardown: Teardown,
         on_token: &mut F,
-    ) -> Result<(), DirectEngineError> {
+    ) -> Result<Decoded, DirectEngineError> {
         let id = state.id;
         let input = crate::from_slice_i32(&[state.last_token()?], &[1, 1]);
         let logits = match self.submit_row_forward(id, &input) {
             Ok(logits) => logits,
             Err(err) => {
                 self.unwind_failed_submit(id, &err, 0, teardown)?;
-                return self.decode_sync(state, on_token);
+                return self.decode_rest_sync(state, on_token);
             }
         };
         let mut pending = match self.engine_mut().draw_row(&logits, &mut state.row()) {
             Ok(token) => token,
             Err(err) => {
                 self.unwind_failed_draw(id, &err, &logits, teardown)?;
-                return self.decode_sync(state, on_token);
+                return self.decode_rest_sync(state, on_token);
             }
         };
         loop {
             // `pending` holds token number `generated.len()`; when that one
             // spends the budget no forward follows it.
             let spends_budget = state.generated.len() + 1 >= state.max_tokens;
-            let next = if spends_budget {
+            // Nor does one follow it across a RoPE table threshold.
+            let at_threshold = state.reencode_due(1);
+            let next = if spends_budget || at_threshold {
                 None
             } else {
                 let input = lookahead_feedback_input(&pending);
@@ -94,30 +96,44 @@ impl<M: LanguageModel> DirectEngine<M> {
                     Err(err) => {
                         self.unwind_failed_submit(id, &err, 0, teardown)?;
                         if self.commit_row_pending(state, pending, None, teardown, on_token)? {
-                            return Ok(());
+                            return Ok(Decoded::Finished);
                         }
-                        return self.decode_sync(state, on_token);
+                        return self.decode_rest_sync(state, on_token);
                     }
                 }
             };
             if self.commit_row_pending(state, pending, next.as_deref(), teardown, on_token)? {
-                return Ok(());
+                return Ok(Decoded::Finished);
+            }
+            if next.is_none() && at_threshold {
+                return Ok(Decoded::AtThreshold);
             }
             // The budget check above and the finish step's length rule agree,
             // so `None` is unreachable; the synchronous loop continues from
             // the committed state if it ever is not.
             let Some(logits) = next else {
-                return self.decode_sync(state, on_token);
+                return self.decode_rest_sync(state, on_token);
             };
             // The token just committed is now in the history: draw the next.
             pending = match self.engine_mut().draw_row(&logits, &mut state.row()) {
                 Ok(token) => token,
                 Err(err) => {
                     self.unwind_failed_draw(id, &err, &logits, teardown)?;
-                    return self.decode_sync(state, on_token);
+                    return self.decode_rest_sync(state, on_token);
                 }
             };
         }
+    }
+
+    /// The rest of the run on the synchronous loop, which encodes the
+    /// sequence again itself where that is due.
+    fn decode_rest_sync<F: FnMut(i32) -> bool>(
+        &mut self,
+        state: &mut DecodeState<'_>,
+        on_token: &mut F,
+    ) -> Result<Decoded, DirectEngineError> {
+        self.decode_sync(state, on_token)?;
+        Ok(Decoded::Finished)
     }
 
     /// Read and commit the pending draw, shared by normal and failed submits.

@@ -34,7 +34,9 @@ fn bursts<T: DFlashTargetModel>(
         assert_eq!(drafter.kind(), DrafterKind::Dflash);
         result.map_err(|outcome| match outcome {
             BurstOutcome::Error(reason) => reason,
-            BurstOutcome::DeclineToClassic => panic!("a decline hides the reason"),
+            BurstOutcome::DeclineToClassic | BurstOutcome::Cancelled => {
+                panic!("this outcome hides the reason")
+            }
         })
     };
 
@@ -56,9 +58,18 @@ fn bursts<T: DFlashTargetModel>(
     )
     .map(|run| vec![run.tokens]);
     let single = finish(&mut slot, single);
-    let batched =
-        run_dflash_batched_on_target(target, &prompts, &sampling, &[], drafter(), 4, 6, &mut slot)
-            .map(|(rows, _)| rows);
+    let batched = run_dflash_batched_on_target(
+        target,
+        &prompts,
+        &sampling,
+        &[],
+        drafter(),
+        4,
+        6,
+        Vec::new(),
+        &mut slot,
+    )
+    .map(|(rows, _)| rows);
     [single, finish(&mut slot, batched)]
 }
 

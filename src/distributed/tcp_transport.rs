@@ -89,7 +89,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, Notify, Semaphore, mpsc};
+use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 
 use super::cluster_auth::ClusterAuth;
 use super::cluster_handshake::{
@@ -99,6 +99,7 @@ use super::cluster_handshake::{
 use super::connection_pool::{ConnectionPool, PoolConfig};
 use super::frame_protection::{FrameChannel, FrameRejected, FrameSuite};
 use super::handshake_warn::{HandshakeWarnClass, handshake_warn_allowed, handshake_warn_class};
+use super::peer_progress::{PeerProgress, WaitingFrame};
 use super::pending_handshakes::PendingHandshakeLimiter;
 pub use super::pending_handshakes::{
     DEFAULT_MAX_PENDING_HANDSHAKES, DEFAULT_MAX_PENDING_HANDSHAKES_PER_IP,
@@ -107,7 +108,8 @@ use super::tcp_frame::{
     ProtectedStream, UnknownAuthenticatedKind, deserialize_message, encode_message_frame,
 };
 use super::transport::{
-    BoxedAsyncRead, MessageKind, RpcHandler, Transport, TransportBackend, TransportMessage,
+    BoxedAsyncRead, MessageKind, Received, RpcHandler, Transport, TransportBackend,
+    TransportMessage,
 };
 
 /// Default maximum number of concurrent inbound connections.
@@ -119,6 +121,26 @@ const DEFAULT_MAX_CONNECTIONS: usize = 512;
 /// or a party on the path, force that allocation per call. The only caller
 /// (the latency benchmark) exchanges a few bytes.
 const MAX_RPC_RESPONSE_FRAME: usize = 1 << 20;
+
+/// Received frames may hold this many times `max_frame_size` while they wait
+/// for `recv` (#4304). One maximum frame can then arrive while another waits.
+const INBOUND_BUDGET_FRAMES: usize = 2;
+/// Payload bytes per permit of the inbound budget, whose permit count is a `u32`.
+const INBOUND_BUDGET_UNIT: usize = 1024;
+
+/// The permits a payload of `bytes` bytes takes from the inbound budget.
+fn inbound_permits(bytes: usize) -> u32 {
+    u32::try_from(bytes.div_ceil(INBOUND_BUDGET_UNIT)).unwrap_or(u32::MAX / 2)
+}
+
+/// A received message, with what it holds until `recv` takes it: its share of
+/// the inbound budget, and its place in the count of waiting frames.
+struct Inbound {
+    from: String,
+    message: TransportMessage,
+    _budget: OwnedSemaphorePermit,
+    _waiting: WaitingFrame,
+}
 
 /// TCP transport configuration.
 #[derive(Debug, Clone)]
@@ -190,8 +212,12 @@ pub struct TcpTransport {
     /// it is immutable after `bind()`.
     listener_addr: String,
     /// Channel for inbound messages from the accept loop.
-    inbound_tx: mpsc::Sender<(String, TransportMessage)>,
-    inbound_rx: Mutex<mpsc::Receiver<(String, TransportMessage)>>,
+    inbound_tx: mpsc::Sender<Inbound>,
+    inbound_rx: Mutex<mpsc::Receiver<Inbound>>,
+    /// Bounds the bytes in that channel; closed at shutdown.
+    inbound_budget: Arc<Semaphore>,
+    /// Bytes received per peer, before their frame is complete.
+    progress: PeerProgress,
     /// Channel for inbound stream data.
     stream_tx: mpsc::Sender<(String, BoxedAsyncRead)>,
     stream_rx: Mutex<mpsc::Receiver<(String, BoxedAsyncRead)>>,
@@ -235,6 +261,10 @@ impl TcpTransport {
             config.frame_suite,
         );
         let (inbound_tx, inbound_rx) = mpsc::channel(256);
+        let inbound_budget = Arc::new(Semaphore::new(
+            INBOUND_BUDGET_FRAMES * inbound_permits(config.max_frame_size) as usize,
+        ));
+        let progress = PeerProgress::default();
         let (stream_tx, stream_rx) = mpsc::channel(64);
         let shutdown = Arc::new(Notify::new());
         let shutdown_flag = Arc::new(AtomicBool::new(false));
@@ -246,6 +276,8 @@ impl TcpTransport {
             listener_addr: local_addr,
             inbound_tx,
             inbound_rx: Mutex::new(inbound_rx),
+            inbound_budget: inbound_budget.clone(),
+            progress: progress.clone(),
             stream_tx,
             stream_rx: Mutex::new(stream_rx),
             rpc_next_id: Mutex::new(0),
@@ -274,6 +306,8 @@ impl TcpTransport {
         let handle = tokio::spawn(accept_loop(
             listener,
             inbound_tx_clone,
+            inbound_budget,
+            progress,
             stream_tx_clone,
             rpc_handler,
             max_frame,
@@ -350,10 +384,16 @@ impl Transport for TcpTransport {
     {
         Box::pin(async move {
             let mut rx = self.inbound_rx.lock().await;
-            rx.recv()
+            let next = rx
+                .recv()
                 .await
-                .ok_or_else(|| anyhow::anyhow!("transport inbound channel closed"))
+                .ok_or_else(|| anyhow::anyhow!("transport inbound channel closed"))?;
+            Ok((next.from, next.message))
         })
+    }
+
+    fn received_from(&self, peer: &str) -> Received {
+        self.progress.received_from(peer)
     }
 
     fn send_stream(
@@ -471,6 +511,8 @@ impl Transport for TcpTransport {
             // Set the atomic flag first so spawned tasks see it immediately.
             self.shutdown_flag.store(true, Ordering::Release);
             self.shutdown.notify_waiters();
+            // Ends the connection tasks that wait for room in the queue.
+            self.inbound_budget.close();
             self.pool.shutdown().await;
             if let Some(handle) = self.accept_handle.lock().await.take() {
                 handle.abort();
@@ -518,7 +560,9 @@ struct AcceptAuth {
 #[allow(clippy::too_many_arguments)]
 async fn accept_loop(
     listener: TcpListener,
-    inbound_tx: mpsc::Sender<(String, TransportMessage)>,
+    inbound_tx: mpsc::Sender<Inbound>,
+    inbound_budget: Arc<Semaphore>,
+    progress: PeerProgress,
     _stream_tx: mpsc::Sender<(String, BoxedAsyncRead)>,
     rpc_handler: Arc<Mutex<Option<RpcHandler>>>,
     max_frame_size: usize,
@@ -535,7 +579,7 @@ async fn accept_loop(
                 tracing::info!("TCP accept loop shutting down");
                 break;
             }
-            accept_result = listener.accept() => {
+            accept_result = accept(&listener) => {
                 match accept_result {
                     Ok((mut stream, peer_addr)) => {
                         // Without auth, acquire the connection permit at
@@ -574,6 +618,8 @@ async fn accept_loop(
 
                         let mut peer = peer_addr.to_string();
                         let inbound_tx = inbound_tx.clone();
+                        let inbound_budget = inbound_budget.clone();
+                        let progress = progress.clone();
                         let rpc_handler = rpc_handler.clone();
                         let shutdown_flag = shutdown_flag.clone();
                         let shutdown = shutdown.clone();
@@ -653,6 +699,8 @@ async fn accept_loop(
                                 &mut stream,
                                 &peer,
                                 &inbound_tx,
+                                &inbound_budget,
+                                &progress,
                                 &rpc_handler,
                                 max_frame_size,
                                 &shutdown_flag,
@@ -670,6 +718,28 @@ async fn accept_loop(
     }
 }
 
+/// Accept a connection and let the kernel watch it: see [`enable_keepalive`].
+async fn accept(
+    listener: &TcpListener,
+) -> std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
+    let (stream, address) = listener.accept().await?;
+    enable_keepalive(&stream);
+    Ok((stream, address))
+}
+
+/// Let the kernel probe a connection that has been quiet for a minute, so that
+/// one whose host is gone ends and gives its place back. Both ends do this. If
+/// only the accepting end gave up, for example while the link was down, the
+/// other would lose its next frame on a connection that it takes for open.
+pub(super) fn enable_keepalive(stream: &tokio::net::TcpStream) {
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(std::time::Duration::from_secs(60))
+        .with_interval(std::time::Duration::from_secs(15));
+    if let Err(error) = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive) {
+        tracing::debug!("no TCP keepalive on a connection: {error}");
+    }
+}
+
 /// Handle a single inbound TCP connection, reading frames in a loop.
 ///
 /// The loop ends on the first read error. A frame that fails authentication
@@ -679,15 +749,22 @@ async fn accept_loop(
 /// (debug once the window is exhausted), without payload bytes; any other
 /// error (peer closed, malformed or oversize header) ends the loop quietly as
 /// before.
+///
+/// A message waits for its share of `inbound_budget` before it is queued, so a
+/// slow `recv` holds back the peers instead of collecting their frames.
+#[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     stream: &mut ProtectedStream,
     peer: &str,
-    inbound_tx: &mpsc::Sender<(String, TransportMessage)>,
+    inbound_tx: &mpsc::Sender<Inbound>,
+    inbound_budget: &Arc<Semaphore>,
+    progress: &PeerProgress,
     rpc_handler: &Arc<Mutex<Option<RpcHandler>>>,
     max_frame_size: usize,
     shutdown_flag: &Arc<AtomicBool>,
     shutdown: &Arc<Notify>,
 ) {
+    let connection = progress.connect(peer);
     loop {
         // Check the atomic flag for fast shutdown detection even when
         // not blocked in select.
@@ -697,13 +774,26 @@ async fn handle_connection(
 
         tokio::select! {
             _ = shutdown.notified() => break,
-            frame = stream.read_frame(max_frame_size) => {
+            frame = stream.read_frame_counting(max_frame_size, |n| connection.received(n)) => {
                 match frame {
                     Ok((kind, payload)) => {
                         match kind {
                             MessageKind::TensorData | MessageKind::Control => {
-                                if let Ok(msg) = deserialize_message(kind, &payload) {
-                                    let _ = inbound_tx.send((peer.to_string(), msg)).await;
+                                let waiting = connection.frame();
+                                // Closed only by the shutdown.
+                                let Ok(budget) = inbound_budget
+                                    .clone()
+                                    .acquire_many_owned(inbound_permits(payload.len()))
+                                    .await
+                                else {
+                                    break;
+                                };
+                                if let Ok(message) = deserialize_message(kind, &payload) {
+                                    drop(payload);
+                                    let from = peer.to_string();
+                                    let _ = inbound_tx
+                                        .send(Inbound { from, message, _budget: budget, _waiting: waiting })
+                                        .await;
                                 }
                             }
                             MessageKind::RpcResponse => {
@@ -747,14 +837,17 @@ async fn handle_connection(
                         }
                     }
                     Err(err) => {
-                        if err.downcast_ref::<FrameRejected>().is_some() {
+                        let stalled = err
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut);
+                        if stalled || err.downcast_ref::<FrameRejected>().is_some() {
                             if handshake_warn_allowed(HandshakeWarnClass::Diagnostic) {
                                 tracing::warn!(
-                                    "Closing connection from {peer}: {err}"
+                                    "Closing connection from {peer}: {err:#}"
                                 );
                             } else {
                                 tracing::debug!(
-                                    "Closing connection from {peer}: {err}"
+                                    "Closing connection from {peer}: {err:#}"
                                 );
                             }
                         } else if err.downcast_ref::<UnknownAuthenticatedKind>().is_some() {

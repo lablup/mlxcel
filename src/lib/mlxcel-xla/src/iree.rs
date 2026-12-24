@@ -57,8 +57,8 @@ use mlxcel_core::session::PreparedPrefill;
 use safetensors::{Dtype, SafeTensors};
 
 use crate::emitter::{
-    Config, DeepStackConfig, Gemma3nConfig, LlavaVisionConfig, Precision, ProjectionLayout,
-    QuantConfig, QuantScaleDtype, StateTensorSpec, VisionProjector, WeightScheme,
+    Config, DeepStackConfig, Gemma3nConfig, LlavaVisionConfig, PackedExpertSpecs, Precision,
+    ProjectionLayout, QuantConfig, QuantScaleDtype, StateTensorSpec, VisionProjector, WeightScheme,
     check_packed_supported, emit_decode_ragged_with_native, emit_decode_with_native,
     emit_gemma3n_decode_ragged_with_qmv, emit_gemma3n_decode_with_qmv,
     emit_gemma3n_prefill_embeddings_ple_with_qmv, emit_gemma3n_prefill_with_qmv,
@@ -81,6 +81,7 @@ use crate::prepared_gemma3::{
     GEMMA3_VLM_NEWLINE_WRAPPER_TOKEN_ID, Gemma3VlmCompatibilityContract,
     bind_gemma3_vlm_compatibility,
 };
+use crate::shard_path::required_shard_files;
 use crate::state_ffi::StateFfi;
 use crate::{DeepStackFeatures, DeepStackPreparedPrefill, Gemma3nDensePle, Gemma3nPreparedPrefill};
 // The loader reads the per-architecture checkpoint-weight order from
@@ -98,9 +99,9 @@ use crate::weights::{
 
 /// Weight-buffer element dtype passed to the C shim (issue #516 per-weight ABI):
 /// f32 (a widened / dequantized weight), or f16 / packed-U32 for the raw parts of an
-/// MLX affine-quantized projection on the packed path. Kept in sync with the
+/// MLX-quantized projection on the packed path. Kept in sync with the
 /// `switch` in `csrc/xla_iree.c`. The packed path's scales/biases take
-/// [`QuantScaleDtype::weight_dtype_code`] instead (1 f16, 3 bf16 or 0 f32, issue #603).
+/// [`QuantScaleDtype::weight_dtype_code`] instead (1 f16, 3 bf16, 0 f32 or 4 uint8, issue #603).
 const WDT_F32: c_int = 0;
 const WDT_F16: c_int = 1;
 const WDT_U32: c_int = 2;
@@ -187,7 +188,7 @@ impl XlaTensorDesc {
 /// A resident-weight host buffer, kept alive until the shim copies it to the device.
 /// f32 values (a widened / dequantized weight, the proven path), f16 values (an
 /// f16-resident projection, issue #572), or raw bytes (an MLX packed-U32 weight or
-/// its f16, bf16 or f32 scales / biases, issue #516 packed path).
+/// its f16, bf16, f32 or uint8 scales / biases, issue #516 packed path).
 enum WeightBuf {
     F32(Vec<f32>),
     F16(Vec<u16>),
@@ -812,10 +813,12 @@ fn native_head_supported(model_dir: &Path, cfg: &RuntimeConfig) -> Result<bool, 
 fn native_scale_dtype_check(model_dir: &Path, cfg: &RuntimeConfig) -> Result<(), String> {
     match packed_experts::packed_parts_scale_dtype(model_dir, cfg) {
         Ok(QuantScaleDtype::F16) => Ok(()),
-        Ok(dtype @ (QuantScaleDtype::Bf16 | QuantScaleDtype::F32)) => Err(format!(
-            "MLXCEL_XLA_QUANT=native needs f16 scales/biases and this checkpoint stores {}",
-            dtype.elt()
-        )),
+        Ok(dtype @ (QuantScaleDtype::Bf16 | QuantScaleDtype::F32 | QuantScaleDtype::U8)) => {
+            Err(format!(
+                "MLXCEL_XLA_QUANT=native needs f16 scales/biases and this checkpoint stores {}",
+                dtype.elt()
+            ))
+        }
         Err(error) => Err(format!(
             "MLXCEL_XLA_QUANT=native cannot read this checkpoint's affine metadata ({error})"
         )),
@@ -879,15 +882,13 @@ fn checkpoint_tensor_dtypes(
     Ok(found)
 }
 
-/// The element type of the affine `scales` / `biases` the packed path uploads
+/// The element type of the `scales` / `biases` the packed path uploads
 /// raw (issue #603), read from the safetensors headers of every shard. `cfg`
-/// must already have its packed flags set, so the probed tensors are exactly
-/// the `QuantRaw` specs the loader will upload. An error (mixed
-/// f16 / bf16 / f32 metadata, or another dtype) means the packed path cannot serve this
+/// must already have its packed flags and expert specs set, so the probed
+/// tensors are exactly the `QuantRaw` specs the loader will upload. An error (mixed
+/// metadata dtypes, or an unsupported one) means the packed path cannot serve this
 /// checkpoint; callers fall back to the dequant-at-load path.
 fn packed_scale_dtype(model_dir: &Path, cfg: &RuntimeConfig) -> Result<QuantScaleDtype, String> {
-    // The packed paths run the top-level affine pair only (issue #4193).
-    quant_load::packed_parts_match_top_level(model_dir, cfg)?;
     let wanted: Vec<String> = cfg
         .weight_specs()
         .into_iter()
@@ -909,6 +910,8 @@ fn packed_scale_dtype(model_dir: &Path, cfg: &RuntimeConfig) -> Result<QuantScal
             Dtype::F16 => Some(QuantScaleDtype::F16),
             Dtype::BF16 => Some(QuantScaleDtype::Bf16),
             Dtype::F32 => Some(QuantScaleDtype::F32),
+            // Block-float scales; `resolve_packed_specs` ties them to an MXFP4 bank.
+            Dtype::U8 => Some(QuantScaleDtype::U8),
             _ => None,
         };
         parts.push((name.as_str(), resolved, format!("{dtype:?}")));
@@ -1064,11 +1067,12 @@ impl RuntimeConfig {
         }
     }
 
-    /// Keep the MoE expert bank packed (issue #3585); see
+    /// Keep the MoE expert bank packed with these per-tensor specs, or
+    /// (`None`) as f32 (issues #3585, #4298); see
     /// `iree_packed_experts::resolve_packed_experts`.
-    fn set_packed_experts(&mut self, packed: bool) {
+    fn set_packed_experts(&mut self, specs: Option<PackedExpertSpecs>) {
         if let Self::Dense(config) = self {
-            config.packed_experts = packed;
+            config.set_packed_experts(specs);
         }
     }
 
@@ -1192,12 +1196,16 @@ impl RuntimeConfig {
         }
     }
 
-    /// The routed expert count a per-expert checkpoint must match.
-    fn experts(&self) -> Option<usize> {
+    fn moe(&self) -> Option<&crate::emitter::MoeConfig> {
         match self {
-            Self::Dense(config) => config.moe.as_ref().map(|moe| moe.n_experts),
+            Self::Dense(config) => config.moe.as_ref(),
             Self::Gemma3n(_) => None,
         }
+    }
+
+    /// The routed expert count a per-expert checkpoint must match.
+    fn experts(&self) -> Option<usize> {
+        self.moe().map(|moe| moe.n_experts)
     }
 
     fn artifact_identity(&self) -> String {
@@ -1806,10 +1814,11 @@ const AGGRESSIVE_FUSION_FLAG: &str = "--iree-dispatch-creation-enable-aggressive
 /// unreduced result (`main_dispatch_10_reduction_2048_f32` on gemma-3n-e2b),
 /// and the CUDA `VectorDistribute` pipeline cannot distribute that extra store,
 /// so iree-compile fails with `'func.func' op failed to distribute` (IREE
-/// 3.12.0rc20260721; local-task compiles it). The flag was only ever measured
-/// on the Dense graph, so the exemption covers the Gemma3n family on every
-/// device. Revisit it on an IREE upgrade by compiling the Gemma3n decode with
-/// the flag (`decode_flags_tests::gemma3n_cuda_decode_compiles`).
+/// 3.12.0rc20260721, and still 3.14.0 in issue #4255; local-task compiles it).
+/// The flag was only ever measured on the Dense graph, so the exemption covers
+/// the Gemma3n family on every device. Revisit it on an IREE upgrade by
+/// compiling the Gemma3n decode with the flag
+/// (`decode_flags_tests::gemma3n_cuda_decode_compiles`).
 ///
 /// issue #3349: a softmax-routed MoE decode stays on the defaults too. Its
 /// router feeds the softmax probabilities to the tuple-reduction top-k
@@ -1831,7 +1840,8 @@ const AGGRESSIVE_FUSION_FLAG: &str = "--iree-dispatch-creation-enable-aggressive
 /// single-row decode compiles in 2 s at top-k 8 and keeps the flag. The rule
 /// reads only top-k, so it also moves GLM-4.5 (top-8) and Kimi-Linear (top-8
 /// sigmoid) ragged decodes to the defaults; Nemotron-H and dots.llm1 (top-6)
-/// keep the flag.
+/// keep the flag. Issue #4255 gave the full GLM-4.5-Air graph 600 s with the
+/// flag at batch 4 and 8 and neither finished, so the rule stays.
 ///
 /// issue #4234: a decode with per-layer input embeddings (Gemma 4 E2B / E4B)
 /// stays on the defaults, for the reason Gemma3n does. The scaled input
@@ -1846,6 +1856,13 @@ const AGGRESSIVE_FUSION_FLAG: &str = "--iree-dispatch-creation-enable-aggressive
 fn decode_compile_flags(cfg: &RuntimeConfig, decode_rows: usize, flags: &[String]) -> Vec<String> {
     let mut decode_flags = flags.to_vec();
     match cfg {
+        // IREE 3.14 on Metal cannot lower the workgroup allocation in the
+        // aggressively fused Kimi-Linear MLA softmax (issue #3358).
+        RuntimeConfig::Dense(config)
+            if config.weight_scheme == WeightScheme::KimiLinear
+                && flags
+                    .iter()
+                    .any(|flag| flag == "--iree-hal-target-device=metal") => {}
         RuntimeConfig::Dense(config) if config.has_softmax_moe() => {}
         RuntimeConfig::Dense(config)
             if config.multi_row_decode_needs_default_fusion(decode_rows) => {}
@@ -2133,17 +2150,11 @@ fn merge_dense_name_scheme(
     }
 }
 
-/// The shard files a checkpoint's tensors may live in: the single
-/// `model.safetensors` when present, else every shard the index names (or the
-/// directory's shards for a stale index), plus any `extra` shard a family
-/// resolver found its tensors in.
+/// The shard files a checkpoint's tensors may live in
+/// ([`required_shard_files`], the list the config probes read), plus any
+/// `extra` shard a family resolver found its tensors in.
 fn checkpoint_shard_paths(model_dir: &Path, extra: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
-    let single = model_dir.join("model.safetensors");
-    let mut paths = if single.exists() {
-        vec![single]
-    } else {
-        checkpoint_candidate_shards(model_dir)?
-    };
+    let mut paths = required_shard_files(model_dir)?;
     paths.extend(extra.iter().cloned());
     paths.sort();
     paths.dedup();
@@ -2224,17 +2235,7 @@ fn resolve_molmo2_weight_sources(
     model_dir: &Path,
     names: &[String],
 ) -> Result<Vec<PathBuf>, String> {
-    let mut shards = std::fs::read_dir(model_dir)
-        .map_err(|error| format!("read {}: {error}", model_dir.display()))?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.ends_with(".safetensors"))
-        })
-        .collect::<Vec<_>>();
-    shards.sort();
+    let shards = required_shard_files(model_dir)?;
     let mut resolved = vec![None::<PathBuf>; names.len()];
     for shard in shards {
         let file =
@@ -2312,67 +2313,11 @@ fn merge_gemma3n_name_scheme(
     }
 }
 
-pub(crate) use crate::shard_path::index_shard_path;
-
-fn checkpoint_candidate_shards(model_dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let index = model_dir.join("model.safetensors.index.json");
-    let mut hostile_index = false;
-    let indexed = std::fs::read_to_string(&index)
-        .map_err(|error| format!("read {}: {error}", index.display()))
-        .and_then(|text| {
-            let value: serde_json::Value = serde_json::from_str(&text)
-                .map_err(|error| format!("parse {}: {error}", index.display()))?;
-            let weight_map = value
-                .get("weight_map")
-                .and_then(serde_json::Value::as_object)
-                .ok_or_else(|| format!("{}: missing object `weight_map`", index.display()))?;
-            let mut paths = weight_map
-                .values()
-                .filter_map(serde_json::Value::as_str)
-                .map(|file| index_shard_path(model_dir, &index, file))
-                .collect::<Result<Vec<_>, _>>()
-                .inspect_err(|_| hostile_index = true)?;
-            paths.sort();
-            paths.dedup();
-            if paths.is_empty() || paths.iter().any(|path| !path.is_file()) {
-                return Err(format!(
-                    "{} does not name a complete set of existing safetensors shards",
-                    index.display()
-                ));
-            }
-            Ok(paths)
-        });
-    let indexed_error = match indexed {
-        Ok(paths) => return Ok(paths),
-        // A traversal entry is a hostile index, not a stale one: fail the load
-        // rather than quietly scanning the directory instead.
-        Err(error) if hostile_index => return Err(error),
-        Err(error) => error,
-    };
-    let mut actual: Vec<PathBuf> = std::fs::read_dir(model_dir)
-        .map_err(|error| format!("read {}: {error}", model_dir.display()))?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_file()
-                && path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.ends_with(".safetensors"))
-        })
-        .collect();
-    actual.sort();
-    if actual.is_empty() {
-        return Err(indexed_error);
-    }
-    Ok(actual)
-}
-
 fn resolve_gemma3n_weight_sources(
     model_dir: &Path,
     names: &[String],
 ) -> Result<(Vec<PathBuf>, Gemma3nCheckpointNames), String> {
-    let candidate_shards = checkpoint_candidate_shards(model_dir)?;
+    let candidate_shards = required_shard_files(model_dir)?;
     let mut resolved: Vec<Option<PathBuf>> = vec![None; names.len()];
     let mut scheme = None;
     for shard in candidate_shards {
@@ -2451,6 +2396,7 @@ fn checkpoint_tensor_name(
 #[cfg(test)]
 mod checkpoint_name_tests {
     use super::*;
+    use crate::shard_path::index_shard_path;
 
     fn tiny_gemma3n_runtime() -> RuntimeConfig {
         RuntimeConfig::Gemma3n(Box::new(
@@ -2678,7 +2624,7 @@ mod checkpoint_name_tests {
         .unwrap();
 
         assert_eq!(
-            checkpoint_candidate_shards(&model_dir).unwrap(),
+            required_shard_files(&model_dir).unwrap(),
             vec![first, second]
         );
         std::fs::remove_dir_all(model_dir).unwrap();
@@ -2720,7 +2666,7 @@ mod checkpoint_name_tests {
                 .to_string(),
             )
             .unwrap();
-            let error = checkpoint_candidate_shards(&model_dir).unwrap_err();
+            let error = required_shard_files(&model_dir).unwrap_err();
             assert!(error.contains("plain file names"), "{hostile}: {error}");
         }
         let index = model_dir.join("model.safetensors.index.json");
@@ -2831,6 +2777,7 @@ fn check_checkpoint_shapes(
     crate::checkpoint_shapes::check_weight_shapes(
         &cfg.graph_weight_shapes()?,
         cfg.quantization().as_ref(),
+        cfg.moe(),
         &resolved,
         &|name| {
             Ok(shards
@@ -2989,6 +2936,7 @@ where
                                 QuantScaleDtype::F16 => Dtype::F16,
                                 QuantScaleDtype::Bf16 => Dtype::BF16,
                                 QuantScaleDtype::F32 => Dtype::F32,
+                                QuantScaleDtype::U8 => Dtype::U8,
                             };
                             (dtype.weight_dtype_code() as c_int, expect)
                         }
@@ -3046,7 +2994,7 @@ where
                 let mut dims = [0i64; 4];
                 match &specs[i] {
                     WeightSpec::Whole(_) => {
-                        let shape = &whole_graph_shape(name, shape);
+                        let shape = &whole_graph_shape(cfg.moe(), name, shape);
                         let rank = checked_ffi_int(shape.len(), &format!("weight {name} rank"))?;
                         for (k, &s) in shape.iter().enumerate() {
                             dims[k] = checked_ffi_i64(s, &format!("weight {name} dim {k}"))?;

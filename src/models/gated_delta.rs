@@ -18,9 +18,9 @@
 //! that employ hybrid transformer + linear attention architectures.
 //!
 //! Used by: Qwen3Next, Qwen3.5, Qwen4-Exp, KimiLinear, KimiK3, Glm5Next (through KimiK3's
-//! KDA layer), BailingMoeV3, Raon1Mini, Raon1Nano, OlmoHybrid
+//! KDA layer), BailingMoeV3, Raon1Mini, Raon1Nano, OlmoHybrid, Omoikane
 //!
-//! Reference: https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/models/gated_delta.py
+//! Reference: https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/kernels/gated_delta.py
 
 #[path = "gated_delta_sequence.rs"]
 pub mod sequence;
@@ -401,9 +401,11 @@ pub fn gated_delta_step(
 ///   - v: [B, T, Hv, Dv]
 ///   - g: [B, T, Hv] (scalar) or [B, T, Hv, Dk] (vectorized), float32
 ///   - beta: [B, T, Hv]
-///   - state: [B, Hv, Dv, Dk] (float32)
+///   - state: [B, Hv, Dv, Dk]
 ///
-/// Returns: (y: [B, T, Hv, Dv] in q dtype, state: [B, Hv, Dv, Dk] in float32)
+/// Returns y with shape [B, T, Hv, Dv] in the query dtype and state with
+/// shape [B, Hv, Dv, Dk]. The standard Metal kernel stores state in the
+/// query dtype. Use [`gated_delta_ops_precise`] to keep float32 state.
 ///
 /// Used by: Qwen3Next, Qwen3.5, Qwen4-Exp, KimiLinear, KimiK3, BailingMoeV3
 pub fn gated_delta_ops(
@@ -498,7 +500,22 @@ fn gated_delta_ops_with_parity(
         // SAFETY: Metal kernel reads from valid input arrays, writes to output/new_state.
         // mask_ptr is null when mask is None, which the C++ side handles correctly.
         unsafe {
-            if preserve_precision {
+            if packed_prefill_candidate(t, dk, dv, mask.is_some(), chain_parity)
+                && packed_prefill_enabled()
+            {
+                let packed = mlxcel_core::metal_gated_delta_forward_prefill(
+                    q,
+                    k,
+                    v,
+                    g,
+                    beta,
+                    &current_state,
+                    preserve_precision,
+                    &mut output,
+                    &mut new_state,
+                );
+                tracing::debug!(t, hk, hv, dk, dv, packed, "Metal gated-delta prefill");
+            } else if preserve_precision {
                 mlxcel_core::metal_gated_delta_forward_precise(
                     q,
                     k,
@@ -1225,8 +1242,8 @@ pub fn gated_delta_update_chain_parity(
 /// the same precise single steps. The default options are
 /// [`gated_delta_update_chain_parity`] exactly.
 ///
-/// Used by: Qwen3.5 (the verify pass and the rollback replay),
-/// [`gated_delta_update_chain_parity`]
+/// Used by: Qwen3.5 and Qwen4-Exp (`preserve_precision`; the verify pass and
+/// the rollback replay), [`gated_delta_update_chain_parity`]
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_update_chain_parity_with_options(
     q: &MlxArray,
@@ -1270,6 +1287,24 @@ fn chain_parity_enabled() -> bool {
     })
 }
 
+/// The C++ prefill entry also checks the gate rank and storage dtypes.
+/// Exclude parity here, before the precise branch drops the parity flag.
+///
+/// Reached by the families with a scalar gate and Dk 128: Qwen3Next, Qwen3.5,
+/// Qwen4-Exp and Omoikane. KimiLinear, KimiK3, Glm5Next, BailingMoeV3 and Raon
+/// use a vector gate, and OLMo Hybrid has Dk 96, so they keep the generic
+/// kernels.
+///
+/// Used by: gated_delta_ops_with_parity
+fn packed_prefill_candidate(t: usize, dk: i32, dv: i32, masked: bool, chain_parity: bool) -> bool {
+    t > 1 && dk == 128 && dv % 8 == 0 && !masked && !chain_parity
+}
+
+fn packed_prefill_enabled() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var("MLXCEL_GDN_PACKED").as_deref() != Ok("0"))
+}
+
 /// Warn once when a chain-parity request cannot be honored by shape.
 ///
 /// The C++ dispatch (`metal_gated_delta_forward_impl` in
@@ -1291,7 +1326,8 @@ fn chain_parity_enabled() -> bool {
 /// path is reachable from both binaries.
 ///
 /// Mirrors the C++ shape dispatch in `metal_gated_delta_forward_impl`
-/// exactly: `vectorized || has_mask` takes the standard kernel branches
+/// for non-precise parity requests. Packed prefill is never eligible here.
+/// `vectorized || has_mask` takes the standard kernel branches
 /// (`gated_delta_step_vec[_mask]` / `gated_delta_step_mask`) even when the
 /// caller passed `chain_parity = true`; only `!vectorized && !has_mask`
 /// reaches the `chain_parity` check and dispatches
@@ -1442,3 +1478,7 @@ mod normalize_qk_tests;
 #[cfg(test)]
 #[path = "gated_delta_gate_precision_tests.rs"]
 mod gate_precision_tests;
+
+#[cfg(test)]
+#[path = "gated_delta_packed_tests.rs"]
+mod packed_tests;
