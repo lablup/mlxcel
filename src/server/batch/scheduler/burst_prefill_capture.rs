@@ -65,7 +65,8 @@ pub(super) enum SnapshotSource {
 /// Whether `model`'s MTP target adapter takes a [`PrefillCapture`], so a burst
 /// on it stores the history-boundary snapshot classic serving stores.
 ///
-/// Used by: [`BatchScheduler::burst_prefill_capture`].
+/// Used by: [`BatchScheduler::burst_prefill_capture`],
+/// [`legacy_burst_takes_prefill_capture`], [`mtp_prefill_captures_prompt_end`].
 pub(super) fn mtp_prefill_captures_snapshots(model: &LoadedModel) -> bool {
     matches!(
         model,

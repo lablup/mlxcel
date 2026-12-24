@@ -119,7 +119,33 @@ use super::speculative_burst::{BurstStreamState, begin_burst_stream, stream_burs
 /// the legacy run-to-completion burst (operator escape hatch; every other
 /// env gate keeps its existing meaning).
 pub(crate) fn mtp_tick_slice_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = TICK_SLICE_FOR_TEST.with(std::cell::Cell::get) {
+        return enabled;
+    }
     mtp_tick_slice_default(std::env::var("MLXCEL_MTP_TICK_SLICE").ok().as_deref())
+}
+
+#[cfg(test)]
+thread_local! {
+    static TICK_SLICE_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Pin [`mtp_tick_slice_enabled`] for the current test thread until the guard
+/// drops, without touching the process environment, so a scheduler test can
+/// drive the legacy run-to-completion burst (issue #4337).
+///
+/// Used by: `scheduler_burst_first_turn_tests`.
+#[cfg(test)]
+pub(crate) fn override_mtp_tick_slice_for_test(enabled: bool) -> impl Drop {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TICK_SLICE_FOR_TEST.with(|cell| cell.set(self.0));
+        }
+    }
+    let previous = TICK_SLICE_FOR_TEST.with(|cell| cell.replace(Some(enabled)));
+    Reset(previous)
 }
 
 /// Pure decision core of [`mtp_tick_slice_enabled`], separated for unit

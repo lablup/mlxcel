@@ -125,9 +125,9 @@ fn raw_completion_burst_chain_adopts_its_prompt_end_entry() {
 
 /// Every capture family opts into the prompt-end capture (#4337), so a first
 /// turn stores the prompt end classic serving stores instead of the
-/// verify-written end-of-generation entry. Mellum's B=1 burst path is also
-/// driven end to end below; this pins the family gate for the two families
-/// whose tiny models have no on-disk MTP drafter checkpoint.
+/// verify-written end-of-generation entry. This pins the family gate; the
+/// burst itself is driven end to end per family, on the tick slice and the
+/// legacy burst, in `scheduler_burst_first_turn_tests`.
 #[test]
 fn prompt_end_capture_is_enabled_for_every_capture_family() {
     use super::burst_prefill_capture::{

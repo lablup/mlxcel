@@ -26,6 +26,9 @@
 //! Each test runs the same three turns on a classic scheduler and on an MTP
 //! scheduler over the same tiny model and compares, per turn, the reply, the
 //! cached-token count, and the source the warm-up for the next turn restores.
+//! The Mellum and Nemotron-H tests run on the tick slice and on the legacy
+//! run-to-completion burst (`MLXCEL_MTP_TICK_SLICE=0`), whose arms of
+//! `run_mtp_burst` thread the capture separately.
 
 use super::scheduler_burst_snapshot_tests::{mtp_burst_scheduler, peek_origin, run_mellum_chat};
 use super::scheduler_model_owned_cache_tests::{cache_ctx, prompt, test_store};
@@ -79,14 +82,23 @@ fn three_turn_trace(sched: &mut BatchScheduler, store: &PromptCacheStore) -> (Ve
 }
 
 /// Run [`three_turn_trace`] on a classic and an MTP scheduler built over
-/// `model()` and assert they agree on every turn.
+/// `model()` and assert they agree on every turn. `tick_slice` picks the MTP
+/// path: the tick-cooperative slice, or the legacy run-to-completion burst.
+///
+/// The caller holds the MLX test guard and pins the decoded-tail switch off.
 fn assert_burst_matches_classic(
     name: &str,
     model: impl Fn() -> LoadedModel,
     drafter: &std::path::Path,
+    tick_slice: bool,
 ) {
-    let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    let _tail = crate::server::prompt_cache::decoded_tail::override_decoded_tail_for_test(false);
+    let _slice =
+        crate::server::batch::speculative_slice::override_mtp_tick_slice_for_test(tick_slice);
+    let path = if tick_slice {
+        "tick slice"
+    } else {
+        "legacy burst"
+    };
 
     let classic_store = test_store();
     let mut classic = mtp_burst_scheduler(model(), name, Some(classic_store.clone()), None);
@@ -99,7 +111,10 @@ fn assert_burst_matches_classic(
     let mtp_store = test_store();
     let mut mtp = mtp_burst_scheduler(model(), name, Some(mtp_store.clone()), Some(drafter));
     let (mtp_turns, mtp_speculative) = three_turn_trace(&mut mtp, &mtp_store);
-    assert!(mtp_speculative, "{name}: every turn runs as an MTP burst");
+    assert!(
+        mtp_speculative,
+        "{name}: every turn runs as an MTP burst on the {path}"
+    );
 
     // Turn 1 has no history boundary: the warm-up restores the prompt end.
     assert_eq!(
@@ -111,130 +126,96 @@ fn assert_burst_matches_classic(
         assert_eq!(
             mtp,
             classic,
-            "{name}: turn {} of the MTP burst stores what classic serving stores",
+            "{name}: turn {} of the MTP burst on the {path} stores what classic serving stores",
             turn + 1
         );
     }
 }
 
-/// Mellum (#3263) with its bundled MTP head.
+/// Mellum (#3263) with its bundled MTP head, on the tick slice and on the
+/// legacy burst.
 #[test]
 fn mellum_three_turn_burst_stores_what_classic_stores() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _tail = crate::server::prompt_cache::decoded_tail::override_decoded_tail_for_test(false);
     let dir = tempfile::tempdir().expect("tempdir");
     crate::models::mellum_mtp_drafter::tests::write_target_checkpoint(dir.path(), 1);
-    assert_burst_matches_classic(
-        "tiny-mellum",
-        || LoadedModel::Mellum(crate::models::mellum_tests::tiny_random_wrapper()),
-        dir.path(),
-    );
+    let model = || LoadedModel::Mellum(crate::models::mellum_tests::tiny_random_wrapper());
+    for tick_slice in [true, false] {
+        assert_burst_matches_classic("tiny-mellum", model, dir.path(), tick_slice);
+    }
 }
 
-/// Nemotron-H (#3260) with a split `nemotron_h_mtp` head of the same width.
+/// Nemotron-H (#3260) with a split `nemotron_h_mtp` head of the same width,
+/// on the tick slice and on the legacy burst.
 #[test]
 fn nemotron_h_three_turn_burst_stores_what_classic_stores() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _tail = crate::server::prompt_cache::decoded_tail::override_decoded_tail_for_test(false);
     let dir = tempfile::tempdir().expect("tempdir");
     crate::models::nemotron_h_mtp_drafter::tests::write_split_drafter(dir.path());
-    assert_burst_matches_classic(
-        "tiny-nemotron-h",
-        || LoadedModel::NemotronH(crate::models::nemotron_h::tests::hybrid_mtp_model()),
-        dir.path(),
-    );
+    let model = || LoadedModel::NemotronH(crate::models::nemotron_h::tests::hybrid_mtp_model());
+    for tick_slice in [true, false] {
+        assert_burst_matches_classic("tiny-nemotron-h", model, dir.path(), tick_slice);
+    }
 }
 
-/// Qwen 3.5 (#1165) with the bundled `mtp.*` head of a `qwen3_5_text` base
-/// checkpoint of the same width.
+/// Qwen 3.5 (#1165) with a `qwen3_5_mtp` head of the same width.
 ///
-/// Qwen 3.5 MTP engages only on Metal ([`Qwen35Model::mtp_exactness_allows`]:
-/// its exactness rests on the Metal chain-parity gated-delta kernel). On any
-/// other backend the burst declines to classic decode on every arm, so no
-/// burst can store a snapshot there and the gap is absent; the test then
-/// checks that the MTP scheduler served the three turns classically and
-/// stored what classic stores. The prompt-end capture itself is covered on
-/// every backend by `qwen35_prefill_capture_reads_the_prompt_end_state`.
+/// Qwen 3.5 MTP engages only where [`Qwen35Model::mtp_exactness_allows`]
+/// holds: on Metal, with a gated-delta geometry the chain-parity kernel
+/// runs (a key head dim that is a multiple of 32), and a passing
+/// block-versus-chain probe. The tiny model's key head dim is 2, so it
+/// declines on every backend, and on every arm: the B=1 slice start and the
+/// legacy `run_mtp_burst` both check the gate before the drafter loads. No
+/// burst runs, so no burst can store a snapshot and the gap is absent; the
+/// test then checks that the MTP scheduler served the three turns classically
+/// and stored what classic stores. Where the gate admits the model, the full
+/// comparison runs instead. The prompt-end capture of the Qwen 3.5 adapter is
+/// covered on every backend by `qwen35_prefill_capture_reads_the_prompt_end_state`.
 ///
 /// [`Qwen35Model::mtp_exactness_allows`]: crate::models::qwen3_5::Qwen35Model::mtp_exactness_allows
 #[test]
 fn qwen35_three_turn_burst_stores_what_classic_stores() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    write_qwen35_mtp_head(dir.path());
-    let model =
-        || LoadedModel::Qwen35(crate::models::qwen3_5_tests::two_layer_model_with_vocab(16));
-    if mlxcel_core::metal_is_available() {
-        assert_burst_matches_classic("tiny-qwen35", model, dir.path());
-        return;
-    }
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _tail = crate::server::prompt_cache::decoded_tail::override_decoded_tail_for_test(false);
-    assert!(!crate::server::batch::speculative_burst::mtp_capable_target(&model(), 2));
+    let dir = tempfile::tempdir().expect("tempdir");
+    crate::models::qwen3_5_mtp_yarn_tests::write_tiny_drafter(
+        dir.path(),
+        serde_json::json!({"rope_theta": 10000.0, "partial_rotary_factor": 0.5}),
+    );
+    let model =
+        || LoadedModel::Qwen35(crate::models::qwen3_5_tests::two_layer_model_with_vocab(16));
+    if crate::server::batch::speculative_burst::mtp_capable_target(&model(), 2) {
+        for tick_slice in [true, false] {
+            assert_burst_matches_classic("tiny-qwen35", model, dir.path(), tick_slice);
+        }
+        return;
+    }
     let classic_store = test_store();
     let mut classic =
         mtp_burst_scheduler(model(), "tiny-qwen35", Some(classic_store.clone()), None);
     let (classic_turns, _) = three_turn_trace(&mut classic, &classic_store);
-    let mtp_store = test_store();
-    let mut mtp = mtp_burst_scheduler(
-        model(),
-        "tiny-qwen35",
-        Some(mtp_store.clone()),
-        Some(dir.path()),
+    assert_eq!(
+        classic_turns[0].warmup_source,
+        Some((SnapshotOrigin::Completion, 16)),
+        "classic stores the prompt end of turn 1"
     );
-    let (mtp_turns, mtp_speculative) = three_turn_trace(&mut mtp, &mtp_store);
-    assert!(!mtp_speculative, "Qwen 3.5 MTP declines off Metal");
-    assert_eq!(mtp_turns, classic_turns);
-}
-
-/// A `qwen3_5_text` base checkpoint holding only its bundled MTP head, at the
-/// width of [`crate::models::qwen3_5_tests::two_layer_model_with_vocab`]
-/// (hidden 8, vocabulary 16), in the raw Hugging Face `mtp.*` layout the
-/// drafter loader sanitizes.
-fn write_qwen35_mtp_head(dir: &std::path::Path) {
-    use crate::models::embedding_test_support::{Rng, write_f32_safetensors};
-
-    let config = serde_json::json!({
-        "model_type": "qwen3_5_text",
-        "hidden_size": 8,
-        "num_attention_heads": 2,
-        "num_key_value_heads": 1,
-        "head_dim": 4,
-        "intermediate_size": 16,
-        "vocab_size": 16,
-        "rms_norm_eps": 1e-6,
-        "rope_parameters": {"rope_theta": 10000.0, "partial_rotary_factor": 0.5},
-        "mtp_num_hidden_layers": 1,
-        "tie_word_embeddings": false,
-    });
-    std::fs::write(dir.join("config.json"), config.to_string()).expect("config.json");
-    let mut rng = Rng::new(4337);
-    let tensors: Vec<(String, Vec<i32>, Vec<f32>)> = [
-        ("mtp.fc.weight", vec![8, 16]),
-        ("mtp.pre_fc_norm_embedding.weight", vec![8]),
-        ("mtp.pre_fc_norm_hidden.weight", vec![8]),
-        ("mtp.norm.weight", vec![8]),
-        ("mtp.layers.0.input_layernorm.weight", vec![8]),
-        ("mtp.layers.0.post_attention_layernorm.weight", vec![8]),
-        ("mtp.layers.0.self_attn.q_proj.weight", vec![16, 8]),
-        ("mtp.layers.0.self_attn.k_proj.weight", vec![4, 8]),
-        ("mtp.layers.0.self_attn.v_proj.weight", vec![4, 8]),
-        ("mtp.layers.0.self_attn.o_proj.weight", vec![8, 8]),
-        ("mtp.layers.0.self_attn.q_norm.weight", vec![4]),
-        ("mtp.layers.0.self_attn.k_norm.weight", vec![4]),
-        ("mtp.layers.0.mlp.gate_proj.weight", vec![16, 8]),
-        ("mtp.layers.0.mlp.up_proj.weight", vec![16, 8]),
-        ("mtp.layers.0.mlp.down_proj.weight", vec![8, 16]),
-    ]
-    .into_iter()
-    .map(|(name, shape)| {
-        let count = shape.iter().product::<i32>() as usize;
-        (name.to_string(), shape, rng.values(count, 0.3))
-    })
-    .collect();
-    write_f32_safetensors(&dir.join("mtp.safetensors"), &tensors);
-    let weight_map: serde_json::Map<String, serde_json::Value> = tensors
-        .iter()
-        .map(|(name, _, _)| (name.clone(), serde_json::json!("mtp.safetensors")))
-        .collect();
-    std::fs::write(
-        dir.join("model.safetensors.index.json"),
-        serde_json::json!({"metadata": {}, "weight_map": weight_map}).to_string(),
-    )
-    .expect("index");
+    for tick_slice in [true, false] {
+        let _slice =
+            crate::server::batch::speculative_slice::override_mtp_tick_slice_for_test(tick_slice);
+        let mtp_store = test_store();
+        let mut mtp = mtp_burst_scheduler(
+            model(),
+            "tiny-qwen35",
+            Some(mtp_store.clone()),
+            Some(dir.path()),
+        );
+        let (mtp_turns, mtp_speculative) = three_turn_trace(&mut mtp, &mtp_store);
+        assert!(
+            !mtp_speculative,
+            "the gate declines the tiny Qwen 3.5 (tick slice {tick_slice})"
+        );
+        assert_eq!(mtp_turns, classic_turns, "tick slice {tick_slice}");
+    }
 }

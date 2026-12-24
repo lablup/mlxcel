@@ -2274,7 +2274,7 @@ mod prism_hadamard_tests;
 
 #[cfg(test)]
 #[path = "qwen3_5_mtp_yarn_tests.rs"]
-mod qwen3_5_mtp_yarn_tests;
+pub(crate) mod qwen3_5_mtp_yarn_tests;
 
 #[cfg(test)]
 #[path = "qwen3_5_checkpoint_tests.rs"]
