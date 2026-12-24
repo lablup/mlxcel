@@ -963,6 +963,10 @@ pub struct BatchScheduler {
     /// ENV lock and allocates). Runtime tunability stays at the same
     /// per-request cadence as the `mtp_tick_slice_enabled()` gate.
     speculative_slice_grant_budget: usize,
+    /// Speculative rounds in a row that found no room in the KV budget and ran
+    /// nothing (issue #4314). A round that runs resets it. See
+    /// [`Self::speculative_round_can_wait`].
+    speculative_short_rounds: usize,
 
     /// Fairness flag for the slice tick-arbitration
     /// ([`super::speculative_slice::slice_takes_tick`]): `true` when the
@@ -1369,6 +1373,9 @@ mod scheduler_muse_glimmer_parallel_tests;
 #[path = "../scheduler_model_owned_cache_tests.rs"]
 mod scheduler_model_owned_cache_tests;
 
+#[cfg(test)]
+#[path = "../scheduler_paged_slab_budget_tests.rs"]
+mod scheduler_paged_slab_budget_tests;
 #[cfg(test)]
 #[path = "../scheduler_paged_sliding_tests.rs"]
 mod scheduler_paged_sliding_tests;

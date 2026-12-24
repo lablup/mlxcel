@@ -544,6 +544,8 @@ prefixes, then preempts, before rejecting a request. `GET /v1/cache/stats`
 reports paged block usage (block size, allocated, live, free, bytes
 reserved/in use, and the budget).
 
+A pool with a per-layer slab plan (Gemma 4) also counts the slabs a layer appended after it outgrew its planned one, as `paged_appended_slabs` and `paged_appended_slab_bytes` there and `mlxcel_cache_pool_paged_appended_slabs` and `mlxcel_cache_pool_paged_appended_slab_bytes` in `/metrics`. Their bytes are part of `paged_bytes_reserved` (`mlxcel_cache_pool_paged_bytes_reserved`), which is the KV memory the pool has allocated. Both stay 0 for every other family, whose slabs grow on demand by design.
+
 ### Measured payoff
 
 Numbers below are from an M1 Ultra with `models/qwen3-0.6b-4bit` (28 layers, 8 KV

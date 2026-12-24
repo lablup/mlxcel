@@ -2043,6 +2043,45 @@ pub fn paged_slab_bytes(
         .sum()
 }
 
+/// The byte budget planned per-layer slabs are held to (issue #4314): what
+/// `block_budget` blocks of the mean pooled size take. Counting slab rows
+/// against `block_budget` instead would let a wide layer's slab pass as cheaply
+/// as a narrow one's. `None` without a budget or a per-layer geometry, and
+/// under the `MLXCEL_PAGED_SLAB_BLOCKS` override, whose uniform size is no plan.
+///
+/// Used by: the model worker, for `BatchScheduler::with_paged_slab_budget`.
+#[must_use]
+pub fn paged_slab_budget(
+    model_dir: &Path,
+    num_layers: usize,
+    block_size: usize,
+    kv_dtype_int8: bool,
+    block_budget: Option<usize>,
+    geometry: Option<&[PagedLayerGeometry]>,
+) -> Option<mlxcel_core::cache::PagedSlabBudget> {
+    let geometry = geometry.filter(|g| g.len() == num_layers && !g.is_empty())?;
+    if std::env::var_os(PAGED_SLAB_BLOCKS_ENV).is_some() {
+        return None;
+    }
+    let blocks = block_budget? as u64;
+    let per_block = paged_block_bytes_with_geometry(
+        model_dir,
+        num_layers,
+        block_size,
+        kv_dtype_int8,
+        Some(geometry),
+    )?;
+    let layer_block_bytes = paged_layer_block_bytes(geometry, block_size, kv_dtype_int8)
+        .into_iter()
+        .zip(geometry)
+        .map(|(bytes, layer)| if layer.in_pool() { bytes } else { 0 })
+        .collect();
+    Some(mlxcel_core::cache::PagedSlabBudget {
+        layer_block_bytes,
+        max_bytes: blocks.saturating_mul(per_block),
+    })
+}
+
 /// KV bytes the layers kept outside the pool hold for `batch` sequences at
 /// `per_slot_ctx` tokens (issue #3664): a sliding layer's dense ring keeps
 /// `min(window, ctx)` tokens, a dense full layer keeps `ctx`. The plan

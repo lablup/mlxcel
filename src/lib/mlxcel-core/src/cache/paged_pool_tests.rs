@@ -1611,3 +1611,98 @@ fn per_layer_slab_sizes_allocate_and_map_rows_independently() {
     assert!(fresh.set_layer_slab_blocks(&[4]).is_err());
     assert!(fresh.set_layer_slab_blocks(&[4, 0]).is_err());
 }
+
+/// Write `n` blocks on `layer`, each one block of `block_size` tokens, and
+/// return the result of each `write_block` call in order.
+fn write_blocks(
+    pool: &mut PagedBlockPool,
+    state: &mut PagedSequenceState,
+    layer: usize,
+    n: usize,
+    block_size: usize,
+) -> Vec<Result<(), String>> {
+    pool.append_tokens(state, layer, n * block_size).unwrap();
+    let ids = state.layer(layer).unwrap().block_ids.clone();
+    ids.iter()
+        .enumerate()
+        .map(|(b, &block_id)| {
+            let base = (layer * 100 + b) as f32;
+            let k = make_block(base, block_size as i32);
+            let v = make_block(base + 50.0, block_size as i32);
+            pool.write_block(block_id, layer, 0, &k, &v)
+        })
+        .collect()
+}
+
+/// A planned pool whose slabs already fill the block budget refuses the
+/// extra slab a planning miss would append (issue #4314). The error names the
+/// exhausted block budget, the message the scheduler already handles for a
+/// minted block, and the refused row is not consumed: once the budget allows
+/// it, the same write lands on the next row and reads back intact.
+#[test]
+fn planning_miss_at_the_block_budget_refuses_the_extra_slab() {
+    let block_size = 4usize;
+    let mut pool = fp16_pool(block_size, 2);
+    pool.set_layer_slab_blocks(&[2, 8]).unwrap();
+    // 2 + 8 slab rows: the planned slabs are the whole budget.
+    pool.set_block_budget(Some(10));
+    let mut state = PagedSequenceState::new(pool.layout());
+
+    let layer1 = write_blocks(&mut pool, &mut state, 1, 1, block_size);
+    assert!(layer1.iter().all(Result::is_ok), "{layer1:?}");
+    let layer0 = write_blocks(&mut pool, &mut state, 0, 3, block_size);
+    assert!(layer0[0].is_ok() && layer0[1].is_ok(), "{layer0:?}");
+    let err = layer0[2].clone().unwrap_err();
+    assert!(err.contains("block budget exhausted"), "{err}");
+    assert_eq!(pool.slab_count(0), 1, "no slab appended past the budget");
+    let bytes_at_budget = pool.pool_tensor_bytes();
+
+    // Raising the budget lets the same block append its slab, on row 2.
+    pool.set_block_budget(Some(12));
+    let block_id = state.layer(0).unwrap().block_ids[2];
+    let k = make_block(2.0, block_size as i32);
+    let v = make_block(52.0, block_size as i32);
+    pool.write_block(block_id, 0, 0, &k, &v).unwrap();
+    assert_eq!(pool.slab_count(0), 2);
+    assert!(pool.pool_tensor_bytes() > bytes_at_budget);
+    let total = (3 * block_size) as i32;
+    let (gk, _) = pool.gather_visible(&state, 0).unwrap().unwrap();
+    let blocks: Vec<(UniquePtr<MlxArray>, usize)> = (0..3)
+        .map(|b| (make_block(b as f32, block_size as i32), b * block_size))
+        .collect();
+    assert_eq!(
+        flatten_fp32(&gk),
+        flatten_fp32(&dense_reference(&blocks, total, 0, total))
+    );
+}
+
+/// A planning miss that still fits the block budget appends the second slab
+/// as before (issue #4314).
+#[test]
+fn planning_miss_within_the_block_budget_still_appends() {
+    let block_size = 4usize;
+    let mut pool = fp16_pool(block_size, 2);
+    pool.set_layer_slab_blocks(&[2, 8]).unwrap();
+    pool.set_block_budget(Some(12));
+    let mut state = PagedSequenceState::new(pool.layout());
+    let layer1 = write_blocks(&mut pool, &mut state, 1, 1, block_size);
+    assert!(layer1.iter().all(Result::is_ok), "{layer1:?}");
+    let layer0 = write_blocks(&mut pool, &mut state, 0, 3, block_size);
+    assert!(layer0.iter().all(Result::is_ok), "{layer0:?}");
+    assert_eq!(pool.slab_count(0), 2);
+}
+
+/// Without planned slabs the block budget does not bound slab growth: the
+/// default 32-row slabs keep growing on demand (issue #4314 changes only the
+/// planned path).
+#[test]
+fn unplanned_slab_growth_ignores_the_slab_row_count() {
+    let block_size = 4usize;
+    let mut pool = fp16_pool(block_size, 1);
+    pool.set_slab_blocks(2).unwrap();
+    pool.set_block_budget(Some(3));
+    let mut state = PagedSequenceState::new(pool.layout());
+    let layer0 = write_blocks(&mut pool, &mut state, 0, 3, block_size);
+    assert!(layer0.iter().all(Result::is_ok), "{layer0:?}");
+    assert_eq!(pool.slab_count(0), 2);
+}

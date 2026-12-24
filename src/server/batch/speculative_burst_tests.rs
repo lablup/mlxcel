@@ -2385,14 +2385,9 @@ const MTP_DISPATCH_SITES: &[(&str, &str, &str)] = &[
         "fn execute_speculative_slice_round(",
     ),
     (
-        "BatchScheduler::park_speculative_slice (drafter return)",
+        "BatchScheduler::return_slice_drafter",
         SRC_SCHEDULER,
-        "fn park_speculative_slice(",
-    ),
-    (
-        "BatchScheduler::finalize_speculative_slice (drafter return)",
-        SRC_SCHEDULER,
-        "fn finalize_speculative_slice(",
+        "fn return_slice_drafter(",
     ),
     (
         "run_offline_mtp (offline CLI gate + adapter selection)",

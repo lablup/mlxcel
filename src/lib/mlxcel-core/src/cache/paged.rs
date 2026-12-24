@@ -347,6 +347,10 @@ pub(super) mod trace;
 pub(super) mod window;
 pub use window::REWIND_RESERVE_BLOCKS;
 
+#[path = "paged_slab_budget.rs"]
+mod slab_budget;
+pub use slab_budget::{PagedBlockNeed, PagedSlabBudget};
+
 #[path = "paged_batch_write.rs"]
 mod batch_write;
 pub(super) use batch_write::hip_decode_scatter_enabled;
@@ -459,6 +463,10 @@ pub struct PagedCacheStats {
     pub free_blocks: usize,
     pub bytes_reserved: usize,
     pub bytes_in_use: usize,
+    /// Slabs appended past the startup plan's one per layer (issue #4314).
+    pub appended_slabs: usize,
+    /// Bytes of `appended_slabs`, which `bytes_reserved` includes.
+    pub appended_slab_bytes: usize,
 }
 
 /// Per-page Turbo4 sidecar storage. Each field is keyed by [`PagedBlockId`]
@@ -641,6 +649,11 @@ pub struct PagedBlockPool {
     /// ([`Self::set_layer_slab_blocks`]). A planned layer that still has to
     /// append a second slab is a planning miss and is logged once per layer.
     planned_slabs: bool,
+    /// Byte budget of the planned slabs ([`Self::set_slab_budget`], issue
+    /// #4314). `None` holds the slab rows to `block_budget` instead.
+    slab_budget: Option<PagedSlabBudget>,
+    /// Per-layer count of the entries of `blocks`, live and free.
+    minted_blocks: Vec<usize>,
     /// Per-layer "planning miss already logged" latch for `planned_slabs`.
     slab_miss_logged: Vec<bool>,
     /// Whether blocks leaving a sliding window stay pinned on their sequence
@@ -830,6 +843,8 @@ impl PagedBlockPool {
             decode_v2_cache: crate::paged_v2::PagedDecodeV2Cache::new(),
             layer_slab_blocks: vec![POOL_SLAB_BLOCKS; num_layers],
             planned_slabs: false,
+            slab_budget: None,
+            minted_blocks: vec![0; num_layers],
             slab_miss_logged: vec![false; num_layers],
             retain_retired: false,
             retired_cap_blocks: usize::MAX,
@@ -1058,27 +1073,20 @@ impl PagedBlockPool {
     /// preempt) until it covers the need. `Some(0)` means no further uniform
     /// step fits; admission must reclaim or defer.
     pub fn free_block_budget(&self) -> Option<usize> {
+        self.free_block_budget_over(|layer| self.live_layer_blocks(layer))
+    }
+
+    /// [`Self::free_block_budget`] with `live(layer)` blocks in use on each
+    /// layer. Read several times per scheduler tick, so it uses the per-layer
+    /// counts and does not walk the blocks.
+    fn free_block_budget_over(&self, live: impl Fn(usize) -> usize) -> Option<usize> {
         let max = self.block_budget?;
         let num_layers = self.layout.num_layers;
-        let mut minted = vec![false; num_layers];
-        let mut live = 0usize;
-        for record in self.blocks.values() {
-            if let Some(flag) = minted.get_mut(record.layer_idx) {
-                *flag = true;
-            }
-            if record.is_in_use() {
-                live += 1;
-            }
-        }
-        debug_assert_eq!(
-            live + self.free_lists.iter().map(Vec::len).sum::<usize>(),
-            self.blocks.len(),
-            "every refcount-0 block sits on exactly one layer free list"
-        );
-        let pool_wide = max.saturating_sub(live);
+        debug_assert_eq!(self.minted_blocks.iter().sum::<usize>(), self.blocks.len());
+        let pool_wide = max.saturating_sub((0..num_layers).map(&live).sum());
         let free_per_layer: Vec<usize> = (0..num_layers)
-            .filter(|&layer| minted[layer])
-            .map(|layer| self.free_lists[layer].len())
+            .filter(|&layer| self.minted_blocks[layer] > 0)
+            .map(|layer| self.minted_blocks[layer].saturating_sub(live(layer)))
             .collect();
         let headroom = max.saturating_sub(self.blocks.len());
         Some(uniform_acquirable_blocks(&free_per_layer, headroom, num_layers).min(pool_wide))
@@ -1320,12 +1328,16 @@ impl PagedBlockPool {
             })
             .sum();
 
+        let (appended_slabs, appended_slab_bytes) = self.appended_slabs();
+
         PagedCacheStats {
             allocated_blocks,
             live_blocks,
             free_blocks,
             bytes_reserved,
             bytes_in_use,
+            appended_slabs,
+            appended_slab_bytes,
         }
     }
 
@@ -1658,7 +1670,7 @@ impl PagedBlockPool {
             }
             None => {
                 let initial = self.layer_slab_blocks(layer_idx);
-                self.create_layer_pool(layer_idx, initial, n_kv_heads, head_dim, k_dtype);
+                self.create_layer_pool(layer_idx, initial, n_kv_heads, head_dim, k_dtype)?;
             }
         }
 
@@ -1719,7 +1731,9 @@ impl PagedBlockPool {
 
     /// Allocate the FIRST slabs for a layer, capturing its geometry. The
     /// capacity is rounded up to whole [`POOL_SLAB_BLOCKS`] slabs. Creation is
-    /// not a growth episode (`grow_events` unchanged).
+    /// not a growth episode (`grow_events` unchanged). A first write larger
+    /// than the planned slab needs further slabs, which
+    /// [`Self::check_slab_append`] may refuse; nothing is allocated then.
     fn create_layer_pool(
         &mut self,
         layer_idx: usize,
@@ -1727,10 +1741,14 @@ impl PagedBlockPool {
         n_kv_heads: i32,
         head_dim: i32,
         dtype: i32,
-    ) {
+    ) -> Result<(), String> {
         debug_assert!(self.pool_meta[layer_idx].is_none());
         let per_slab = self.layer_slab_blocks(layer_idx);
         let slabs = min_capacity_blocks.div_ceil(per_slab).max(1);
+        self.check_slab_append(layer_idx, slabs)?;
+        if slabs > 1 {
+            self.log_planning_miss(layer_idx, min_capacity_blocks);
+        }
         let block_size = self.layout.block_size as i32;
         let shape = [per_slab as i32, block_size, n_kv_heads, head_dim];
         for _ in 0..slabs {
@@ -1743,6 +1761,28 @@ impl PagedBlockPool {
             dtype,
             capacity_blocks: slabs * per_slab,
         });
+        Ok(())
+    }
+
+    /// Say once per layer that it outgrew the slab the startup plan gave it.
+    ///
+    /// The plan sized the slab for the configured batch and context (issue
+    /// #3664); outgrowing it means the plan under-counted something (an
+    /// over-long sequence, retained prompt cache blocks). Serving continues on
+    /// the appended slab, but the fused decode path declines this layer from
+    /// now on.
+    fn log_planning_miss(&mut self, layer_idx: usize, needed_blocks: usize) {
+        if !self.planned_slabs || self.slab_miss_logged[layer_idx] {
+            return;
+        }
+        self.slab_miss_logged[layer_idx] = true;
+        tracing::warn!(
+            layer_idx,
+            planned_blocks = self.layer_slab_blocks(layer_idx),
+            needed_blocks,
+            "paged KV planning miss: layer outgrew its planned slab and appends a \
+             second one (fused decode declines this layer from now on)"
+        );
     }
 
     /// Write a whole prefill's worth of K/V for one layer into the pool.
@@ -2124,10 +2164,7 @@ impl PagedBlockPool {
         match self.pool_meta[layer_idx] {
             Some(meta) if target <= meta.capacity_blocks => Ok(()),
             Some(_) => self.ensure_layer_capacity(layer_idx, target),
-            None => {
-                self.create_layer_pool(layer_idx, target, n_kv_heads, head_dim, dtype);
-                Ok(())
-            }
+            None => self.create_layer_pool(layer_idx, target, n_kv_heads, head_dim, dtype),
         }
     }
 
@@ -3025,20 +3062,28 @@ impl PagedBlockPool {
         if let Some(&row) = self.block_rows[layer_idx].get(&block_id) {
             return Ok(row);
         }
-        let row = match self.free_rows[layer_idx].pop() {
-            Some(row) => row,
+        let (row, minted_row) = match self.free_rows[layer_idx].pop() {
+            Some(row) => (row, false),
             None => {
                 let row = self.next_row[layer_idx];
                 self.next_row[layer_idx] += 1;
-                row
+                (row, true)
             }
         };
         if row
             >= self.pool_meta[layer_idx]
                 .map(|m| m.capacity_blocks)
                 .unwrap_or(0)
+            && let Err(err) = self.ensure_layer_capacity(layer_idx, row + 1)
         {
-            self.ensure_layer_capacity(layer_idx, row + 1)?;
+            // Give the row back so a later attempt (after the scheduler
+            // reclaimed blocks) lands on the same row (issue #4314).
+            if minted_row {
+                self.next_row[layer_idx] -= 1;
+            } else {
+                self.free_rows[layer_idx].push(row);
+            }
+            return Err(err);
         }
         self.block_rows[layer_idx].insert(block_id, row);
         // A block that previously had no row now has one, so any cached CSR
@@ -3049,6 +3094,11 @@ impl PagedBlockPool {
 
     /// Ensure the layer can hold at least `min_capacity` rows by APPENDING
     /// fresh [`POOL_SLAB_BLOCKS`]-row slabs (#235).
+    ///
+    /// On planned slabs ([`Self::set_layer_slab_blocks`]) with a budget, an
+    /// append that would take the slabs of all layers past it is refused with
+    /// a `block budget exhausted` error ([`Self::check_slab_append`], issue
+    /// #4314).
     ///
     /// Existing slabs are never reallocated or copied, so growth costs only
     /// the new slabs' allocation: no transient old+new pair (the #224
@@ -3069,21 +3119,11 @@ impl PagedBlockPool {
         let target_slabs = min_capacity.div_ceil(per_slab);
         let block_size = self.layout.block_size as i32;
         let shape = [per_slab as i32, block_size, meta.n_kv_heads, meta.head_dim];
-        if self.planned_slabs && !self.slab_miss_logged[layer_idx] {
-            // The startup plan sized this layer's slab for the configured
-            // batch and context (issue #3664); outgrowing it means the plan
-            // under-counted something (an over-long sequence, retained prompt
-            // cache blocks). Serving continues on the appended slab, but the
-            // fused decode path declines this layer from now on.
-            self.slab_miss_logged[layer_idx] = true;
-            tracing::warn!(
-                layer_idx,
-                planned_blocks = per_slab,
-                needed_blocks = min_capacity,
-                "paged KV planning miss: layer outgrew its planned slab and appends a \
-                 second one (fused decode declines this layer from now on)"
-            );
-        }
+        // The planned slabs are the KV memory the startup plan budgeted (issue
+        // #3664), and one appended slab is a whole planned slab, so a miss
+        // must not grow the pool past that budget (issue #4314).
+        self.check_slab_append(layer_idx, target_slabs)?;
+        self.log_planning_miss(layer_idx, min_capacity);
         while self.pool_k[layer_idx].len() < target_slabs {
             self.pool_k[layer_idx].push(ffi::zeros(&shape, meta.dtype));
             self.pool_v[layer_idx].push(ffi::zeros(&shape, meta.dtype));
@@ -3140,6 +3180,7 @@ impl PagedBlockPool {
         self.next_block_id += 1;
         self.blocks
             .insert(block_id, PagedBlockRecord::new(layer_idx));
+        self.minted_blocks[layer_idx] += 1;
         self.bump_block_epoch();
         Ok(block_id)
     }
@@ -3169,6 +3210,7 @@ impl PagedBlockPool {
         } else {
             self.blocks
                 .insert(block_id, PagedBlockRecord::new(layer_idx));
+            self.minted_blocks[layer_idx] += 1;
         }
 
         self.next_block_id = self.next_block_id.max(block_id.as_u64().saturating_add(1));

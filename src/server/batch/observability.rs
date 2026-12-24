@@ -282,6 +282,11 @@ pub struct BatchObservability {
     pub cache_pool_paged_bytes_reserved: AtomicU64,
     /// Visible bytes currently in use across active paged sequences.
     pub cache_pool_paged_bytes_in_use: AtomicU64,
+    /// Slabs the paged pool appended past the startup plan's one per layer
+    /// (issue #4314).
+    pub cache_pool_paged_appended_slabs: AtomicU64,
+    /// Bytes of those slabs, part of `cache_pool_paged_bytes_reserved`.
+    pub cache_pool_paged_appended_slab_bytes: AtomicU64,
     /// Configured paged KV block-budget cap (epic #116 #122). `0` means
     /// unbounded (no `--kv-cache-budget` set) — the acquirable headroom under
     /// a cap is `budget - blocks_live`.
@@ -479,6 +484,8 @@ impl BatchObservability {
             cache_pool_paged_blocks_free: AtomicU64::new(0),
             cache_pool_paged_bytes_reserved: AtomicU64::new(0),
             cache_pool_paged_bytes_in_use: AtomicU64::new(0),
+            cache_pool_paged_appended_slabs: AtomicU64::new(0),
+            cache_pool_paged_appended_slab_bytes: AtomicU64::new(0),
             cache_pool_paged_block_budget: AtomicU64::new(0),
             decode_storage_fallbacks: AtomicU64::new(0),
             sliding_retired_blocks: AtomicU64::new(0),
@@ -896,6 +903,10 @@ impl BatchObservability {
             .store(stats.bytes_reserved as u64, Ordering::Relaxed);
         self.cache_pool_paged_bytes_in_use
             .store(stats.bytes_in_use as u64, Ordering::Relaxed);
+        self.cache_pool_paged_appended_slabs
+            .store(stats.appended_slabs as u64, Ordering::Relaxed);
+        self.cache_pool_paged_appended_slab_bytes
+            .store(stats.appended_slab_bytes as u64, Ordering::Relaxed);
         self.cache_pool_paged_block_budget
             .store(paged_block_budget, Ordering::Relaxed);
     }
@@ -980,6 +991,12 @@ impl BatchObservability {
                 .load(Ordering::Relaxed),
             cache_pool_paged_bytes_in_use: self
                 .cache_pool_paged_bytes_in_use
+                .load(Ordering::Relaxed),
+            cache_pool_paged_appended_slabs: self
+                .cache_pool_paged_appended_slabs
+                .load(Ordering::Relaxed),
+            cache_pool_paged_appended_slab_bytes: self
+                .cache_pool_paged_appended_slab_bytes
                 .load(Ordering::Relaxed),
             cache_pool_paged_block_budget: self
                 .cache_pool_paged_block_budget
@@ -1140,6 +1157,8 @@ pub struct ObservabilitySnapshot {
     pub cache_pool_paged_blocks_free: u64,
     pub cache_pool_paged_bytes_reserved: u64,
     pub cache_pool_paged_bytes_in_use: u64,
+    pub cache_pool_paged_appended_slabs: u64,
+    pub cache_pool_paged_appended_slab_bytes: u64,
     pub cache_pool_paged_block_budget: u64,
     pub decode_storage_fallbacks: u64,
     /// Retired sliding-window blocks pinned for reuse (issue #3256).
@@ -1413,6 +1432,8 @@ mod tests {
                 free_blocks: 4,
                 bytes_reserved: 8192,
                 bytes_in_use: 6144,
+                appended_slabs: 2,
+                appended_slab_bytes: 1024,
             }),
             64,
         );
@@ -1427,6 +1448,8 @@ mod tests {
         assert_eq!(snap.cache_pool_paged_blocks_free, 4);
         assert_eq!(snap.cache_pool_paged_bytes_reserved, 8192);
         assert_eq!(snap.cache_pool_paged_bytes_in_use, 6144);
+        assert_eq!(snap.cache_pool_paged_appended_slabs, 2);
+        assert_eq!(snap.cache_pool_paged_appended_slab_bytes, 1024);
         assert_eq!(snap.cache_pool_paged_block_budget, 64);
     }
 
