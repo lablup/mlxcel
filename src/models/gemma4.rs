@@ -265,15 +265,15 @@ pub struct TextConfig {
     pub final_logit_softcapping: Option<f32>,
     #[serde(default)]
     pub use_double_wide_mlp: bool,
-    /// Gemma 4 Unified blockwise bidirectional attention selector.
+    /// Gemma 4 blockwise bidirectional attention selector.
     ///
-    /// When set to `"vision"` (the only value emitted by current
-    /// `gemma4_unified` checkpoints), image/video token spans attend
-    /// bidirectionally *within each contiguous span* during prefill, while
-    /// everything else stays causal/windowed. `None`/absent (the value on
-    /// every `gemma4`/`gemma4_text` checkpoint) preserves the standard
-    /// fully-causal behaviour. The blockwise overlay itself is driven by the
-    /// `bidirectional_block_ids` argument passed into
+    /// When set to `"vision"` (the `gemma4_unified` 12B and the `gemma4` 31B
+    /// and 26B-A4B checkpoints), image/video token spans attend
+    /// bidirectionally *within each contiguous span* during prefill on the
+    /// sliding-attention layers, while everything else stays causal/windowed
+    /// (issue #4273). `None`/absent (E2B, E4B and text-only exports)
+    /// preserves the standard fully-causal behaviour. The blockwise overlay
+    /// itself is driven by the `bidirectional_block_ids` argument passed into
     /// [`Gemma4TextModel::forward_with_speculative_sinks`]; this flag only
     /// records the checkpoint's intent.
     #[serde(default)]
@@ -497,8 +497,8 @@ impl TextConfig {
     }
 
     /// Whether the checkpoint requests blockwise bidirectional attention over
-    /// vision token spans (the `gemma4_unified` `"vision"` mode). Used by the
-    /// Gemma 4 Unified runtime to decide whether to build the `same_block`
+    /// vision token spans (the `"vision"` mode). Used by the Gemma 4 VLM and
+    /// Gemma 4 Unified runtimes to decide whether to build the `same_block`
     /// overlay during image/video prefill.
     pub fn uses_bidirectional_vision_attention(&self) -> bool {
         self.use_bidirectional_attention.as_deref() == Some("vision")
@@ -646,11 +646,38 @@ fn get_weight_copy(weights: &WeightMap, name: &str) -> Result<UniquePtr<MlxArray
 /// `no_chunked_prefill`), so `offset == 0` and `block_ids` aligns with both the
 /// query and key axes.
 ///
-/// Used by: Gemma 4 Unified prefill masks, DiffusionGemma image prefill
-/// (`DiffusionGemmaModel::forward_encoder_embeds`, issue #217 phase 2).
+/// Used by: DiffusionGemma image prefill
+/// (`DiffusionGemmaModel::forward_encoder_embeds`, issue #217 phase 2, all
+/// layers), and through [`overlay_block_bidirectional_windowed`] the Gemma 4
+/// and Gemma 4 Unified sliding-layer prefill masks.
 pub(crate) fn overlay_block_bidirectional(
     base: &MlxArray,
     block_ids: &MlxArray,
+) -> UniquePtr<MlxArray> {
+    overlay_block_bidirectional_windowed(base, block_ids, None)
+}
+
+/// [`overlay_block_bidirectional`] with an optional sliding-window bound on
+/// the opened pairs.
+///
+/// With `window = Some(w)` a same-block key that lies *behind* the query is
+/// opened only while it is still inside the window (`q - k < w`); same-block
+/// keys ahead of the query are opened without a bound. This is the
+/// transformers sliding-layer composition `AND(sliding_window, OR(causal,
+/// blockwise))` (`create_masks_for_vision_model`), so an image longer than the
+/// window (the 1120-token budget against a 1024 window) never reaches past the
+/// window through the overlay. `window = None` is the unbounded overlay.
+///
+/// The key axis is right-aligned with the query axis: query row `r` sits at
+/// key column `r + (k - q)`, which holds for the fresh prefill (`k == q`), a
+/// cached prefix (`k > q`) and the capped window (`k < q`).
+///
+/// Used by: Gemma 4 and Gemma 4 Unified sliding-layer prefill masks
+/// (`Gemma4TextModel::forward_with_speculative_sinks`).
+pub(crate) fn overlay_block_bidirectional_windowed(
+    base: &MlxArray,
+    block_ids: &MlxArray,
+    window: Option<i32>,
 ) -> UniquePtr<MlxArray> {
     let base_shape = mlxcel_core::array_shape(base);
     debug_assert!(
@@ -702,7 +729,18 @@ pub(crate) fn overlay_block_bidirectional(
     let zero = mlxcel_core::from_slice_i32(&[0], &[1]);
     let q_non_neg = mlxcel_core::greater_equal(&q_ids, &zero);
     let eq = mlxcel_core::equal(&q_ids, &k_ids);
-    let same_block = mlxcel_core::logical_and(&q_non_neg, &eq);
+    let mut same_block = mlxcel_core::logical_and(&q_non_neg, &eq);
+    if let Some(w) = window {
+        // Logical distance q_pos - k_pos with the query rows right-aligned on
+        // the key axis; keep same-block pairs with distance < w (future keys
+        // have a negative distance and always pass).
+        let q_pos = mlxcel_core::reshape(&mlxcel_core::arange_i32(k - q, k, 1), &[q, 1]);
+        let k_pos = mlxcel_core::reshape(&mlxcel_core::arange_i32(0, k, 1), &[1, k]);
+        let dist = mlxcel_core::subtract(&q_pos, &k_pos);
+        let limit = mlxcel_core::from_slice_i32(&[w], &[1]);
+        let in_window = mlxcel_core::less(&dist, &limit);
+        same_block = mlxcel_core::logical_and(&same_block, &in_window);
+    }
 
     // new_mask = where(same_block, 0.0, base).
     let zero_f32 = mlxcel_core::full_f32(&base_shape, 0.0, mlxcel_core::dtype::FLOAT32);
@@ -4552,17 +4590,27 @@ impl Gemma4TextModel {
                 lp,
             );
             (Some(global_mask), Some(sliding_mask))
-        } else if l > 1 && bidirectional_block_ids.is_none() && per_row_valid_end.is_none() {
+        } else if l > 1 && per_row_valid_end.is_none() {
             // Text-only prefill / verify with no padding: see
             // [`text_prefill_masks`], which the pipeline stage model shares so
             // both run the same attention kernels (issue #2654).
-            text_prefill_masks(
-                self.first_sliding_attention(),
-                &h,
-                caches,
-                l,
-                self.config.sliding_window as i32,
-            )
+            let window = self.config.sliding_window as i32;
+            let (global_mask, sliding_mask) =
+                text_prefill_masks(self.first_sliding_attention(), &h, caches, l, window);
+            // A vision prefill keeps the text masks for the full-attention
+            // layers (they stay causal, see the overlay below) and needs an
+            // explicit sliding base for the image-block overlay.
+            let sliding_mask = match bidirectional_block_ids {
+                Some(_) if self.first_sliding_attention().is_some() => sliding_mask.or_else(|| {
+                    Some(create_sliding_window_prefill_mask(
+                        l,
+                        first_cache_live_len(caches, "sliding_attention"),
+                        window,
+                    ))
+                }),
+                _ => sliding_mask,
+            };
+            (global_mask, sliding_mask)
         } else if l > 1 {
             // Non-ragged prefill / multi-token verify: derive both masks from
             // the cache's live window (`live_len`), not the monotonic
@@ -4653,21 +4701,28 @@ impl Gemma4TextModel {
             (global_mask, sliding_mask)
         };
 
-        // Gemma 4 Unified blockwise bidirectional overlay. When the caller
-        // (the `gemma4_unified` runtime) supplies per-position vision block
-        // ids during prefill, allow bidirectional attention *within* each
-        // image/video span on both the full-attention and sliding-window base
-        // masks. Text↔text, text↔vision and cross-block pairs keep the causal
-        // (and, for sliding layers, windowed) base value. Decode (`l == 1`)
-        // leaves the masks `None` and is unaffected.
+        // Gemma 4 blockwise bidirectional image overlay (issue #4273). When the
+        // caller (the `gemma4` VLM or `gemma4_unified` runtime) supplies
+        // per-position vision block ids during prefill, each image/video span
+        // attends bidirectionally within itself on the sliding-attention
+        // layers, bounded by the sliding window for keys behind the query.
+        // Full-attention layers stay causal. This is the transformers rule
+        // used by `generate` (`create_masks_for_vision_model`:
+        // `AND(sliding_window, OR(causal, blockwise))` on sliding layers,
+        // causal on full layers); first-token logits for the three candidate
+        // rules are recorded in the issue #4273 PR. Text<->text, text<->vision
+        // and cross-block pairs keep the base value. Decode (`l == 1`) leaves
+        // the masks `None` and is unaffected.
         let (mut global_mask, mut sliding_mask) = match bidirectional_block_ids {
             Some(block_ids) if l > 1 => (
-                global_mask
-                    .as_ref()
-                    .map(|m| overlay_block_bidirectional(m.as_ref().unwrap(), block_ids)),
-                sliding_mask
-                    .as_ref()
-                    .map(|m| overlay_block_bidirectional(m.as_ref().unwrap(), block_ids)),
+                global_mask,
+                sliding_mask.as_ref().map(|m| {
+                    overlay_block_bidirectional_windowed(
+                        m.as_ref().unwrap(),
+                        block_ids,
+                        Some(self.config.sliding_window as i32),
+                    )
+                }),
             ),
             _ => (global_mask, sliding_mask),
         };
@@ -5862,11 +5917,11 @@ impl Gemma4Model {
         self.logits_at(&hidden, row)
     }
 
-    /// Gemma 4 Unified forward with the optional blockwise bidirectional
-    /// vision overlay. Identical to [`Self::forward_with_caches_and_embeddings`]
-    /// except it forwards `bidirectional_block_ids` (per-position image/video
-    /// span ids; `None` for fully-causal prefill) into the text model so a
-    /// vision span attends bidirectionally within itself during prefill.
+    /// Gemma 4 / Gemma 4 Unified embeddings forward with the optional
+    /// blockwise bidirectional vision overlay. Forwards
+    /// `bidirectional_block_ids` (per-position image/video span ids; `None`
+    /// for fully-causal prefill) into the text model so a vision span attends
+    /// bidirectionally within itself during prefill.
     fn forward_unified_with_caches_and_embeddings<C: Gemma4LayerCache>(
         &self,
         input_ids: &MlxArray,
@@ -7087,38 +7142,11 @@ impl Gemma4Wrapper {
         }
     }
 
-    /// Id-less VLM-prefill / VLM-step fallback path (CLI / single-row tests).
-    /// Scheduler sequences reach [`Self::forward_layer_state_with_vlm_inputs`].
+    /// Id-less embeddings forward that projects only the `last_pos` hidden
+    /// row through the LM head, for prefill callers that sample a single
+    /// position. No bidirectional overlay.
     ///
-    /// Used by: [`crate::vision::Gemma4VLModel::forward_with_embeddings_and_sequence_id`].
-    pub(crate) fn forward_with_inputs_and_sequence_id(
-        &self,
-        input_ids: &MlxArray,
-        input_embeddings: Option<&MlxArray>,
-        per_layer_inputs: Option<&MlxArray>,
-        mask: Option<&MlxArray>,
-        seq_id: Option<SequenceId>,
-    ) -> UniquePtr<MlxArray> {
-        if let Some(seq_id) = seq_id {
-            Self::refuse_sequence_id(seq_id);
-        }
-        self.with_layer_state(None, |sequence_caches| {
-            self.model.forward_with_caches_and_embeddings(
-                input_ids,
-                input_embeddings,
-                sequence_caches,
-                mask,
-                per_layer_inputs,
-            )
-        })
-    }
-
-    /// [`Self::forward_with_inputs_and_sequence_id`] variant that projects
-    /// only the `last_pos` hidden row through the LM head, for prefill
-    /// callers that sample a single position.
-    ///
-    /// Used by: the three `forward_last_logits*` overrides on this wrapper and
-    /// [`crate::vision::Gemma4VLModel`]'s embeddings prefill.
+    /// Used by: the three `forward_last_logits*` overrides on this wrapper.
     pub(crate) fn last_logits_with_inputs_and_sequence_id(
         &self,
         input_ids: &MlxArray,
@@ -7146,7 +7174,8 @@ impl Gemma4Wrapper {
     /// [`Self::forward_unified_with_inputs_and_sequence_id`] variant that
     /// projects only the `last_pos` hidden row through the LM head.
     ///
-    /// Used by: [`crate::vision::Gemma4UnifiedModel`]'s embeddings prefill.
+    /// Used by: [`crate::vision::Gemma4UnifiedModel`] and
+    /// [`crate::vision::Gemma4VLModel`] embeddings prefill.
     pub(crate) fn unified_last_logits_with_inputs_and_sequence_id(
         &self,
         input_ids: &MlxArray,
@@ -7173,11 +7202,12 @@ impl Gemma4Wrapper {
         })
     }
 
-    /// Gemma 4 Unified VLM-prefill / step fallback forward (id-less CLI /
+    /// Gemma 4 / Gemma 4 Unified VLM-prefill / step fallback forward (id-less CLI /
     /// single-row tests). Scheduler sequences reach
     /// [`Self::forward_layer_state_with_vlm_inputs`].
     ///
-    /// Used by: [`crate::vision::Gemma4UnifiedModel::forward_with_embeddings_and_sequence_id`].
+    /// Used by: [`crate::vision::Gemma4UnifiedModel::forward_with_embeddings_and_sequence_id`],
+    /// [`crate::vision::Gemma4VLModel::forward_with_embeddings_and_sequence_id`].
     pub(crate) fn forward_unified_with_inputs_and_sequence_id(
         &self,
         input_ids: &MlxArray,
@@ -8169,6 +8199,43 @@ mod gemma4_unified_mask_tests {
         assert!(
             neg_inf_is(mask_at(&out, 1, 3)),
             "img1 must NOT attend forward to text3",
+        );
+    }
+
+    #[test]
+    fn windowed_overlay_keeps_the_block_inside_the_window() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+        let neg_inf_is = |v: f32| v.is_infinite() && v < 0.0;
+        // Six image rows against a window of 3 (issue #4273): the unbounded
+        // overlay reopens keys the window had closed; the windowed one opens
+        // only keys ahead of the query.
+        let base = mlxcel_core::utils::create_causal_mask_with_window_full(6, 0, Some(3));
+        let block_ids = mlxcel_core::from_slice_i32(&[0; 6], &[6]);
+        let unbounded = overlay_block_bidirectional(&base, &block_ids);
+        let windowed = overlay_block_bidirectional_windowed(&base, &block_ids, Some(3));
+        mlxcel_core::eval(&unbounded);
+        mlxcel_core::eval(&windowed);
+        assert_eq!(mask_at(&unbounded, 5, 0), 0.0);
+        assert!(neg_inf_is(mask_at(&windowed, 5, 0)), "dist 5 >= window");
+        assert!(neg_inf_is(mask_at(&windowed, 5, 2)), "dist 3 >= window");
+        assert_eq!(mask_at(&windowed, 5, 3), 0.0);
+        assert_eq!(mask_at(&windowed, 0, 5), 0.0, "keys ahead are unbounded");
+
+        // Cached prefix (key axis wider than the query axis): the query rows
+        // sit at the trailing columns, and prefix columns never match.
+        let base = mlxcel_core::utils::create_causal_mask_with_window_full(3, 3, Some(2));
+        let block_ids = mlxcel_core::from_slice_i32(&[0, 0, 0], &[3]);
+        let windowed = overlay_block_bidirectional_windowed(&base, &block_ids, Some(2));
+        mlxcel_core::eval(&windowed);
+        assert_eq!(
+            mask_at(&windowed, 0, 5),
+            0.0,
+            "row 0 (col 3) sees col 5 ahead"
+        );
+        assert!(neg_inf_is(mask_at(&windowed, 2, 3)), "dist 2 >= window");
+        assert!(
+            neg_inf_is(mask_at(&windowed, 2, 0)),
+            "cached prefix stays closed"
         );
     }
 

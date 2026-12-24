@@ -44,7 +44,7 @@ use super::processors::gemma4_unified::{Gemma4UnifiedImageInput, Gemma4UnifiedPr
 const HIDDEN: usize = 4;
 const VISION_HIDDEN: usize = 8;
 const UNIFIED_EMBED: usize = 8;
-const IMAGE_TOKEN: i32 = 6;
+pub(super) const IMAGE_TOKEN: i32 = 6;
 const AUDIO_TOKEN: i32 = 7;
 /// Image soft tokens for a 2x2 patch grid at pooling 1.
 const IMAGE_TOKENS: usize = 4;
@@ -84,7 +84,7 @@ fn insert_const(weights: &mut WeightMap, name: &str, shape: &[i32], value: f32) 
     );
 }
 
-fn cpu_guard() -> (
+pub(super) fn cpu_guard() -> (
     DefaultDeviceGuard,
     crate::models::embedding_test_support::MlxTestGuard,
 ) {
@@ -310,6 +310,18 @@ fn tiny_audio_config() -> crate::audio::AudioConfig {
 }
 
 fn build_vl_model(with_audio: bool) -> Gemma4VLModel {
+    build_vl_model_on(
+        crate::models::gemma4_tests::build_per_layer_fixture_wrapper(),
+        with_audio,
+    )
+}
+
+/// Tiny Gemma 4 VLM (vision tower, embedder, optional audio) around the given
+/// text wrapper. Shared with the bidirectional image-attention tests.
+pub(super) fn build_vl_model_on(
+    text_model: crate::models::Gemma4Wrapper,
+    with_audio: bool,
+) -> Gemma4VLModel {
     let mut weights = WeightMap::new();
     let mut rng = Lcg(0x51A7_0000_0000_0001);
     insert_vision_tower(&mut weights, &mut rng, "vision_tower");
@@ -342,7 +354,7 @@ fn build_vl_model(with_audio: bool) -> Gemma4VLModel {
     .expect("tiny vision embedder loads");
     let processor = Gemma4Processor::new(2, IMAGE_TOKENS, 1);
     let mut model = Gemma4VLModel::new(
-        crate::models::gemma4_tests::build_per_layer_fixture_wrapper(),
+        text_model,
         tower,
         embed_vision,
         processor,
@@ -387,7 +399,7 @@ fn audio_features(seed: f32) -> UniquePtr<MlxArray> {
     mlxcel_core::from_slice_f32(&values, &[1, MEL_T as i32, 128])
 }
 
-fn values(array: &MlxArray) -> Vec<f32> {
+pub(super) fn values(array: &MlxArray) -> Vec<f32> {
     let array = mlxcel_core::astype(array, mlxcel_core::dtype::FLOAT32);
     mlxcel_core::eval(&array);
     mlxcel_core::utils::array_to_vec_f32(&array)
@@ -425,9 +437,10 @@ fn assert_prefill_matches_reference(
         .collect();
     let text_ids = mlxcel_core::from_slice_i32(&text_ids, &[1, ids.len() as i32]);
     let reference = crate::models::gemma4_tests::build_per_layer_fixture_wrapper();
-    let expected = values(&reference.forward_with_inputs_and_sequence_id(
+    let expected = values(&reference.forward_unified_with_inputs_and_sequence_id(
         &text_ids,
         Some(embeds),
+        None,
         None,
         None,
         None,
