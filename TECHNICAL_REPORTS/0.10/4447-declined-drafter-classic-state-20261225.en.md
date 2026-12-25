@@ -107,7 +107,9 @@ The slowdown the issue recorded (Mini 1 to 8% below classic in each of four roun
 
 ## 6. Tests
 
-- `scheduler_startup_probe_release_tests::a_declined_dflash_worker_releases_the_probe_buffers`: a Qwen4 fixture worker with a DFlash pairing the gate declines starts serving with an empty allocator cache. With the fix reverted it fails (`left: 16787984, right: 0`).
+- `scheduler_startup_probe_release_tests::a_declined_dflash_worker_releases_the_probe_buffers`: a Qwen4 fixture worker with a DFlash pairing the gate declines starts serving with the allocator cache released, and an array it still holds keeps its contents. With the fix reverted it fails (`declined DFlash: the worker serves its first request with 16788000 bytes left in the allocator cache`).
+- `scheduler_startup_probe_release_tests::an_admitted_dflash_worker_releases_the_probe_buffers_and_keeps_its_dispatch`: an admitted pairing keeps its dispatch, its cache is released and a held array keeps its contents. Fails with the fix reverted.
+- `scheduler_startup_probe_release_tests::declined_prompt_lookup_releases_the_probe_buffers`: prompt lookup the Qwen4-Exp gate declines turns off in `with_speculative_dispatch` and releases the cache there. Fails with the fix reverted.
 - `scheduler_startup_probe_release_tests::a_worker_without_a_drafter_keeps_its_allocator_cache`: a worker without a drafter keeps its cache.
 
 The byte-level failure needs a real checkpoint and CUDA, so it is not a unit test. Reproduction: build `mlxcel-server` with `--features cuda` on GB10, start a server with `-m models/muse-glimmer-30b-4bit` and one with `--model-draft models/muse-glimmer-30b-assistant` added (no `--ctx-size`), send each the warm-up `Say hello in one short sentence.` (`max_tokens` 24), then `Write a Python class implementing an LRU cache with get and put methods, with type hints and docstrings, followed by a few unit tests.` and `Describe the history of the city of Rome from its founding to the fall of the western empire, in a few paragraphs.` in that order (`temperature` 0, `max_tokens` 256, `model` the directory name), and compare `choices[0].message`. Before this change the prose replies differ at character 814 of `reasoning`; after it they are equal.
@@ -118,8 +120,8 @@ Hardware: NVIDIA GB10 (sm_121, `MLX_CUDA_ARCHITECTURES=121`), driver 580.196.07,
 
 | Check | Result |
 |---|---|
-| Release lib test binary, `scheduler_startup_probe_release` (`MLX_ENABLE_TF32=0`, `--test-threads=1`) | 2 passed; with the fix reverted 1 failed, as above |
-| Release lib test binary, filters `server::batch`, `dflash`, `speculative`, `mtp_policy` (`--skip honest`, `--test-threads=1`, `MLX_ENABLE_TF32=0`) | 1065 passed, 0 failed, 68 ignored |
+| Release lib test binary, `scheduler_startup_probe_release` (`MLX_ENABLE_TF32=0`, `--test-threads=1`) | 4 passed; with `config.rs` at the base commit the three probing paths fail and the no-drafter case passes |
+| Release lib test binary, filters `server::batch`, `dflash`, `speculative`, `mtp_policy` (`--skip honest`, `--test-threads=1`, `MLX_ENABLE_TF32=0`) | 1067 passed, 0 failed, 68 ignored (rerun after review) |
 | `cuda_qmm_determinism` with `--include-ignored` (the `verify-test-cuda-qmm-determinism` test, built in the release profile and run under the lock; `MLXCEL_REQUIRE_MODELS=1`, `MLX_ENABLE_TF32=0`) | 5 passed |
 | Byte identity, five fresh-server rounds (section 4) | 60/60 |
 | Inkling 2 Mini null-arm session (section 5) | 24/24 replies equal classic |
@@ -130,4 +132,5 @@ Not run: `cargo clippy` (no scoped release clippy cache on this host, and the wo
 ## 8. Follow-ups
 
 - The stream-K decode engine stays the CUDA default (#3928 kept `MLXCEL_SDPA_DETERMINISTIC` opt-in). Any other change to the allocator state before the first request, not only a probe, can move a GB10 server's temperature-0 text past 256 positions; this PR removes the one a declined drafter caused.
+- PR #4433 (open) turns the Qwen4-Exp prompt-lookup decline in `with_speculative_dispatch` into a token-only decline that also covers the full-model drafter. Whichever of the two merges second keeps the `release_startup_probe_buffers` call in that decline block; `declined_prompt_lookup_releases_the_probe_buffers` fails if it is lost.
 - #4419 (open) works on an exact CUDA verify for Muse Glimmer and Inkling 2. A pairing it admits keeps its dispatch, and this release still runs after its probes.

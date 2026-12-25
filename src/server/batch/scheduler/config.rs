@@ -869,17 +869,21 @@ impl BatchScheduler {
     /// cuDNN engine that serves the one-row decode attention from 256 cached
     /// positions (`eng8_..._k38=1`, stream-K, #2128) is not bitwise
     /// reproducible, and its result moved with the allocator state the
-    /// probes left. A Muse Glimmer 30B 4-bit server whose drafter the probe declined
-    /// returned other temperature-0 text than the classic server, the same
-    /// text every run, until the cache was cleared here; with
+    /// probes left. A Muse Glimmer 30B 4-bit server whose drafter the probe
+    /// declined returned other temperature-0 text than the classic server,
+    /// the same text every run, until the cache was cleared here; with
     /// `MLXCEL_SDPA_DETERMINISTIC=1` the two agreed without it.
+    ///
+    /// Only the cache of freed buffers goes: arrays still referenced (the
+    /// weights, an accepted dispatch's state) keep their buffers. The clear
+    /// is process-wide, as the idle-sleep and worker-exit clears are.
     ///
     /// Used by: [`Self::with_mtp_policy`] (after its probes, whenever a
     /// speculative dispatch was attached) and [`Self::with_speculative_dispatch`]
     /// (when it declines prompt lookup).
     fn release_startup_probe_buffers(&self) {
         crate::server::batch::dflash_batched_width::release_probe_chains(self.engine.model());
-        let cached_bytes = mlxcel_core::get_cache_memory();
+        let cached_bytes = mlxcel_core::memory::cache_memory();
         mlxcel_core::memory::clear_cache();
         tracing::debug!(
             cached_bytes,

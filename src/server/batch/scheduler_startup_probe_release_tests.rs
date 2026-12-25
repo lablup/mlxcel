@@ -22,7 +22,11 @@
 //!
 //! The byte-level failure needs a real checkpoint on CUDA; the reproduction
 //! is in `TECHNICAL_REPORTS/0.10/` (the #4420 report). These tests pin the
-//! mechanism: the probes' freed buffers stand in as a filled cache.
+//! mechanism on each attach path that probes (a declined DFlash pairing, an
+//! admitted one, and prompt lookup the gate declines): the probes' freed
+//! buffers stand in as a filled cache. The allocator is process-wide, so the
+//! assertions compare with what was filled rather than with zero, as
+//! `observe_worker_exit_releases_the_workers_mlx_cache` does.
 
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -67,10 +71,15 @@ fn scheduler(model: LoadedModel) -> BatchScheduler {
     )
 }
 
+/// Elements of the scratch array [`fill_allocator_cache`] frees (16 MiB).
+const SCRATCH_FLOATS: i32 = 4 * 1024 * 1024;
+
 /// Leave about 16 MiB of freed buffers in the allocator's cache, as a probe
-/// leaves the arrays it evaluated, and return the cache size.
-fn fill_allocator_cache() -> usize {
-    let scratch = mlxcel_core::ones(&[4 * 1024 * 1024], mlxcel_core::dtype::FLOAT32);
+/// leaves the arrays it evaluated, and return the cache size; `None` on a
+/// backend whose allocator reports no cache (MLX's no-gpu CPU allocator
+/// returns 0 by upstream design), where there is nothing to observe.
+fn fill_allocator_cache() -> Option<u64> {
+    let scratch = mlxcel_core::ones(&[SCRATCH_FLOATS], mlxcel_core::dtype::FLOAT32);
     let total = mlxcel_core::sum_all(&scratch);
     mlxcel_core::eval(&total);
     drop(total);
@@ -78,23 +87,45 @@ fn fill_allocator_cache() -> usize {
     // The GPU backends return a buffer to the cache once the work that used
     // it has completed.
     mlxcel_core::synchronize_default();
-    mlxcel_core::get_cache_memory()
+    let filled = mlxcel_core::memory::cache_memory();
+    if filled < SCRATCH_FLOATS as u64 * 4 / 2 {
+        eprintln!(
+            "skipped: the allocator cache reads {filled} bytes after freeing a 16 MiB array; \
+             this MLX backend does not track the free-buffer cache"
+        );
+        return None;
+    }
+    Some(filled)
 }
 
-/// A DFlash pairing the gate declines (seeded at a width no other test
-/// probes or seeds; the verdict cache is process-wide) starts serving with an
-/// empty allocator cache, whatever its startup left there.
-#[test]
-fn a_declined_dflash_worker_releases_the_probe_buffers() {
+/// Assert the startup released the cache [`fill_allocator_cache`] filled.
+fn assert_cache_released(filled: u64, path: &str) {
+    let after = mlxcel_core::memory::cache_memory();
+    assert!(
+        after < filled / 2,
+        "{path}: the worker serves its first request with {after} bytes left in the allocator \
+         cache ({filled} bytes were cached before the dispatch was attached)"
+    );
+}
+
+/// A buffer the worker still holds across the attach.
+fn live_array() -> mlxcel_core::UniquePtr<mlxcel_core::MlxArray> {
+    let live = mlxcel_core::ones(&[1024], mlxcel_core::dtype::FLOAT32);
+    mlxcel_core::eval(&live);
+    live
+}
+
+/// The release clears only freed buffers: an array still referenced keeps
+/// its contents.
+fn assert_live_kept(live: &mlxcel_core::MlxArray) {
+    let total = mlxcel_core::sum_all(live);
+    mlxcel_core::eval(&total);
+    assert_eq!(mlxcel_core::item_f32(&total), 1024.0);
+}
+
+/// Seed the gate's verdict for the tiny Qwen4-Exp fixture at `block_size`.
+fn seed_qwen4_verdict(text_model: &crate::models::Qwen4ExpModel, block_size: u32, exact: bool) {
     use crate::models::speculative_exactness::{ProbeFamily, ProbeKey, seed_decision_for_test};
-    let _runtime = crate::initialize_runtime();
-    let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    if std::env::var_os("MLXCEL_MTP_ALLOW_INEXACT").is_some() {
-        eprintln!("MLXCEL_MTP_ALLOW_INEXACT is set; skipping");
-        return;
-    }
-    let block_size = 31u32;
-    let text_model = tiny_model(&fixture("model"));
     seed_decision_for_test(
         ProbeKey {
             family: ProbeFamily::Qwen4Exp,
@@ -102,21 +133,52 @@ fn a_declined_dflash_worker_releases_the_probe_buffers() {
             hidden_size: text_model.config().raw.hidden_size as u32,
             num_hidden_layers: text_model.config().raw.num_hidden_layers as u32,
         },
-        false,
+        exact,
     );
+}
+
+fn dflash_dispatch(block_size: u32) -> crate::server::SpeculativeDispatch {
+    crate::server::SpeculativeDispatch::DFlash {
+        draft_model_path: std::path::PathBuf::from(
+            "/nonexistent/mlxcel-4420-startup-probe-release/must-not-load-drafter",
+        ),
+        block_size,
+        block_size_source: crate::cli::draft_block_policy::BlockSizeSource::Override,
+        user_requested_explicit_kind: true,
+    }
+}
+
+/// The process environment pins the gate when it is set; the verdicts these
+/// tests seed only decide without it.
+fn gate_pinned() -> bool {
+    let pinned = std::env::var_os("MLXCEL_MTP_ALLOW_INEXACT").is_some();
+    if pinned {
+        eprintln!("MLXCEL_MTP_ALLOW_INEXACT is set; skipping");
+    }
+    pinned
+}
+
+/// A DFlash pairing the gate declines (seeded at a width no other test
+/// probes or seeds; the verdict cache is process-wide) starts serving with the
+/// allocator cache released, whatever its startup left there.
+#[test]
+fn a_declined_dflash_worker_releases_the_probe_buffers() {
+    let _runtime = crate::initialize_runtime();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if gate_pinned() {
+        return;
+    }
+    let block_size = 31u32;
+    let text_model = tiny_model(&fixture("model"));
+    seed_qwen4_verdict(&text_model, block_size, false);
     let sched = scheduler(qwen4(text_model));
-    let filled = fill_allocator_cache();
-    assert!(filled > 0, "the allocator keeps freed buffers in its cache");
+    let live = live_array();
+    let Some(filled) = fill_allocator_cache() else {
+        return;
+    };
 
     let sched = sched
-        .with_speculative_dispatch(crate::server::SpeculativeDispatch::DFlash {
-            draft_model_path: std::path::PathBuf::from(
-                "/nonexistent/mlxcel-4420-declined-dflash/must-not-load-drafter",
-            ),
-            block_size,
-            block_size_source: crate::cli::draft_block_policy::BlockSizeSource::Override,
-            user_requested_explicit_kind: true,
-        })
+        .with_speculative_dispatch(dflash_dispatch(block_size))
         .with_mtp_policy(Some("tiny-qwen4-4420".to_string()));
     let snapshot = sched
         .batch_observability
@@ -126,12 +188,81 @@ fn a_declined_dflash_worker_releases_the_probe_buffers() {
         snapshot.status,
         crate::server::batch::mtp_policy::MtpPolicyStatus::ExactnessDeclined
     );
-    assert_eq!(
-        mlxcel_core::get_cache_memory(),
-        0,
-        "the worker serves its first request on an empty allocator cache \
-         ({filled} bytes were cached before the dispatch was attached)"
+    assert_cache_released(filled, "declined DFlash");
+    assert_live_kept(&live);
+}
+
+/// A DFlash pairing the gate admits keeps its dispatch and also starts on a
+/// released cache: the clear drops only buffers nothing holds. Seeded at a
+/// width no other test probes or seeds; width 2, which an admitted Qwen4-Exp
+/// pairing also probes off Metal, is left to its real probe, since other
+/// tests read the fixture's width-2 verdict.
+#[test]
+fn an_admitted_dflash_worker_releases_the_probe_buffers_and_keeps_its_dispatch() {
+    let _runtime = crate::initialize_runtime();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if gate_pinned() {
+        return;
+    }
+    let block_size = 21u32;
+    let text_model = tiny_model(&fixture("model"));
+    seed_qwen4_verdict(&text_model, block_size, true);
+    let sched = scheduler(qwen4(text_model));
+    let live = live_array();
+    let Some(filled) = fill_allocator_cache() else {
+        return;
+    };
+
+    let sched = sched
+        .with_speculative_dispatch(dflash_dispatch(block_size))
+        .with_mtp_policy(Some("tiny-qwen4-4420".to_string()));
+    assert!(
+        matches!(
+            sched.speculative_dispatch(),
+            crate::server::SpeculativeDispatch::DFlash { .. }
+        ),
+        "an admitted pairing keeps its dispatch"
     );
+    assert_cache_released(filled, "admitted DFlash");
+    assert_live_kept(&live);
+}
+
+/// Prompt lookup the Qwen4-Exp gate declines turns off in
+/// `with_speculative_dispatch`, so `with_mtp_policy` sees no dispatch; the
+/// release runs at the decline instead. Seeded at a width no other test
+/// probes or seeds.
+#[test]
+fn declined_prompt_lookup_releases_the_probe_buffers() {
+    let _runtime = crate::initialize_runtime();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if gate_pinned() {
+        return;
+    }
+    let max_draft = 22usize;
+    let text_model = tiny_model(&fixture("model"));
+    seed_qwen4_verdict(&text_model, max_draft as u32 + 1, false);
+    let sched = scheduler(qwen4(text_model));
+    let Some(filled) = fill_allocator_cache() else {
+        return;
+    };
+
+    let sched = sched
+        .with_speculative_dispatch(crate::server::SpeculativeDispatch::PromptLookup {
+            config: mlxcel_core::speculative::prompt_lookup::PromptLookupConfig {
+                max_draft,
+                ..Default::default()
+            },
+            max_batch: 4,
+        })
+        .with_mtp_policy(Some("tiny-qwen4-4420".to_string()));
+    assert!(
+        matches!(
+            sched.speculative_dispatch(),
+            crate::server::SpeculativeDispatch::Disabled
+        ),
+        "the gate turns declined prompt lookup off"
+    );
+    assert_cache_released(filled, "declined prompt lookup");
 }
 
 /// A worker without a drafter runs no probe, so attaching its (disabled)
@@ -141,14 +272,15 @@ fn a_worker_without_a_drafter_keeps_its_allocator_cache() {
     let _runtime = crate::initialize_runtime();
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let sched = scheduler(qwen4(tiny_model(&fixture("model"))));
-    let filled = fill_allocator_cache();
-    assert!(filled > 0, "the allocator keeps freed buffers in its cache");
+    let Some(filled) = fill_allocator_cache() else {
+        return;
+    };
 
     let _sched = sched
         .with_speculative_dispatch(crate::server::SpeculativeDispatch::Disabled)
         .with_mtp_policy(Some("tiny-qwen4-4420".to_string()));
     assert!(
-        mlxcel_core::get_cache_memory() >= filled,
+        mlxcel_core::memory::cache_memory() >= filled,
         "a server without a drafter keeps the allocator state it had"
     );
     mlxcel_core::memory::clear_cache();
