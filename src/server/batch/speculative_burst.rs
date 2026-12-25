@@ -1508,11 +1508,7 @@ fn run_mtp_burst(
     // while profiling (0 otherwise). Copied out before the match borrows
     // `ctx.model`.
     let profile_probe_rounds = ctx.profile_probe_rounds;
-    let mut observer = burst_observer(
-        ctx.tokenizer,
-        std::slice::from_mut(seq),
-        std::slice::from_mut(stream),
-    );
+    let mut observer = burst_observer(ctx.tokenizer, seq, stream);
     let run = match ctx.model {
         LoadedModel::Gemma4(wrapper) => {
             let Some(layer_state) = ctx.layer_state.take() else {
@@ -2336,11 +2332,7 @@ fn run_dflash_burst(
     // responses carry the same `TokenWithLogprobs` events as the classic
     // decode path.
     let logprobs_config = seq.logprobs_config.clone();
-    let mut observer = burst_observer(
-        ctx.tokenizer,
-        std::slice::from_mut(seq),
-        std::slice::from_mut(stream),
-    );
+    let mut observer = burst_observer(ctx.tokenizer, seq, stream);
 
     // The multimodal gate above rejects image/audio payloads, so a VLM
     // wrapper here is serving a text-only request through its text backbone.
@@ -2431,7 +2423,10 @@ fn run_dflash_burst(
 /// `<think>` block. The budget enforcement still injects `</think>` at the
 /// correct boundary; the post-close tokens are the burst's own output. This
 /// is an inherent property of Option-B burst dispatch and is documented on
-/// [`should_burst_for_sequence`].
+/// [`should_burst_for_sequence`]. It also means that the model state holds the
+/// token the model produced where the committed stream holds the forced one, so
+/// such a stream stores nothing at its end
+/// ([`BurstStreamState::replaced_token`]).
 pub(crate) fn apply_burst_thinking_budget(
     thinking: &mut crate::server::thinking_budget::ThinkingState,
     token: i32,
@@ -2450,32 +2445,23 @@ pub(crate) fn apply_burst_thinking_budget(
     (final_token, final_token != token)
 }
 
-/// The [`RoundObserver`] of a burst: row `r`'s new tokens go through the finish
-/// step of `seqs[r]`, and a finished request ends its row.
+/// The [`RoundObserver`] of a B = 1 burst: the new tokens go through the
+/// request's finish step, and a finished request ends the run.
 ///
-/// This is the only place where a run-to-completion burst feeds tokens to the
-/// finish step. The runs return no tokens, and [`finalize_burst_stream`] takes
-/// the stream alone, so no token can go through the step twice. The first
-/// token arrives when the target prefill ends, which is therefore where the
-/// request's prompt time ends and its generation time starts (issue #1592).
+/// This and [`BurstWindow::observer`] are the only places where a
+/// run-to-completion burst feeds tokens to the finish step. The runs return no
+/// tokens, and [`finalize_burst_stream`] takes the stream alone, so no token
+/// can go through the step twice. The first token arrives when the target
+/// prefill ends, which is therefore where the request's prompt time ends and
+/// its generation time starts (issue #1592).
 ///
-/// Used by: the B = 1 MTP and DFlash bursts, the batched MTP window, the
-/// equal-length DFlash window; `dflash_rows::run_row_window` has its own, whose
-/// rows leave one by one.
+/// Used by: the B = 1 MTP and DFlash bursts
 fn burst_observer<'a>(
     tokenizer: &'a crate::tokenizer::MlxcelTokenizer,
-    seqs: &'a mut [SequenceInfo],
-    streams: &'a mut [BurstStreamState],
+    seq: &'a mut SequenceInfo,
+    stream: &'a mut BurstStreamState,
 ) -> impl FnMut(usize, &[i32], &[Option<TokenLogprobData>]) -> ControlFlow<()> + 'a {
-    move |row, tokens, logprobs| {
-        observe_round(
-            tokenizer,
-            &mut seqs[row],
-            &mut streams[row],
-            tokens,
-            logprobs,
-        )
-    }
+    move |_, tokens, logprobs| observe_round(tokenizer, seq, stream, tokens, logprobs)
 }
 
 /// [`stream_burst_tokens`] as an observer's answer.
@@ -2530,6 +2516,12 @@ pub(crate) struct BurstStreamState {
     /// keyed by the committed tokens would restore the uncommitted tail
     /// into the next turn.
     uncommitted_tail: bool,
+    /// The thinking budget replaced a token of this stream. The model state
+    /// holds the token the model produced at that position, not the one in
+    /// `generated_tokens`, and both have the same length, so nothing past the
+    /// prompt may go to the prompt cache under the committed tokens (issue
+    /// #4453).
+    replaced_token: bool,
     /// Whether any token reached the stream. A committed count of zero does
     /// not say so: an EOS token is not committed.
     started: bool,
@@ -2562,6 +2554,7 @@ pub(crate) fn begin_burst_stream(
         logprobs_enabled: seq.logprobs_config.enabled,
         done: false,
         uncommitted_tail: false,
+        replaced_token: false,
         started: false,
     }
 }
@@ -2611,6 +2604,7 @@ pub(crate) fn stream_burst_tokens(
         // classic path drops the logprob in exactly this case
         // (`scheduler.rs::decode_single_step`).
         let (final_token, override_fired) = apply_burst_thinking_budget(&mut seq.thinking, token);
+        stream.replaced_token |= override_fired;
 
         // `logprobs[idx]` mirrors the classic path's per-token
         // `compute_logprobs(...)` result: `Some(lp)` emits
@@ -2697,8 +2691,10 @@ pub(crate) fn finalize_burst_stream(
     // state under that shorter key, and a later whole-entry prompt-cache
     // match would restore the uncommitted tail into the next turn. A finish
     // on the last token of a batch leaves the state in step and donates as
-    // classic decode does.
+    // classic decode does. A stream with a token the thinking budget replaced
+    // never donates either: its state was built from the original token.
     let healthy_finish = !stream.uncommitted_tail
+        && !stream.replaced_token
         && matches!(
             finish_reason,
             FinishReason::Stop
@@ -2805,9 +2801,8 @@ pub(crate) fn log_mtp_prefill_stopped() {
 // for what it costs and `try_run_burst_batched` for how a window is formed.
 //
 // Per-row early-EOS is the batched round-loop drivers' contract, stated in
-// the `round_loop_batched` module doc. The burst side of it is the tail of
-// `try_run_burst_batched`, which classifies each row's finish reason
-// independently.
+// the `round_loop_batched` module doc. The burst side of it is
+// `BurstWindow::observer`, which answers each row in the round that ends it.
 
 /// One finalized row of a batched burst — the per-row analogue of
 /// [`BurstFinalized`].
@@ -2860,6 +2855,83 @@ impl BatchedBurstRow {
             prompt_tokens: Vec::new(),
             generated_tokens: Vec::new(),
             healthy_finish: false,
+        }
+    }
+
+    /// Answer a row of a window: classify its finish and send its final event
+    /// ([`finalize_burst_stream`]). The payload keeps what the scheduler needs
+    /// when the window ends.
+    ///
+    /// Used by: the equal-length DFlash and batched MTP windows
+    /// ([`BurstWindow`], [`try_run_burst_batched`]), the Muse Glimmer row
+    /// window (`dflash_rows::run_row_window`)
+    pub(super) fn finalized(
+        tokenizer: &crate::tokenizer::MlxcelTokenizer,
+        mut seq: SequenceInfo,
+        stream: &BurstStreamState,
+        speculative: Option<SpeculativeStats>,
+    ) -> Self {
+        // Queued -> Prefilling only now: a window that declines hands its rows
+        // to the classic prefill, which makes this transition itself.
+        if let Err(err) = seq.state.transition_to(SequenceState::Prefilling) {
+            let row = Self::failed(&seq);
+            emit_error_and_finalize(seq, &format!("State transition error: {err}"));
+            return row;
+        }
+        let seq_id = seq.seq_id;
+        let finalized = finalize_burst_stream(tokenizer, seq, stream, speculative);
+        Self {
+            seq_id,
+            tokens_generated: finalized.tokens_generated,
+            prompt_tokens: finalized.prompt_tokens,
+            generated_tokens: finalized.generated_tokens,
+            healthy_finish: finalized.healthy_finish,
+        }
+    }
+}
+
+/// The requests of an equal-length DFlash or batched MTP window while it runs.
+///
+/// A request is answered in the round that ends it (issue #4453): it leaves
+/// `seqs` and its payload goes to `ended`. The batched forward keeps the row,
+/// so its cache slot is released only when the window ends.
+struct BurstWindow {
+    /// The requests not answered yet, in window order.
+    seqs: Vec<SequenceInfo>,
+    /// The stream state of each request in `seqs`.
+    streams: Vec<BurstStreamState>,
+    /// Per window row, the payload of a request that was answered.
+    ended: Vec<Option<BatchedBurstRow>>,
+}
+
+impl BurstWindow {
+    /// The [`RoundObserver`] of the window: row `r`'s new tokens go through its
+    /// request's finish step, and a finished request is answered at once and
+    /// ends its row.
+    ///
+    /// The batched round loops return no per-row acceptance counters, so the
+    /// answer reports no `draft_*` block rather than an invented or a
+    /// window-wide one (#1314). They capture no per-row logprobs either:
+    /// [`can_join_batched_burst_window`] keeps a request that asks for them on
+    /// the B = 1 burst.
+    ///
+    /// Used by: the batched MTP window, the equal-length DFlash window
+    fn observer<'a>(
+        &'a mut self,
+        tokenizer: &'a crate::tokenizer::MlxcelTokenizer,
+    ) -> impl FnMut(usize, &[i32], &[Option<TokenLogprobData>]) -> ControlFlow<()> + 'a {
+        move |row, tokens, logprobs| {
+            if self.ended[row].is_some() {
+                return ControlFlow::Break(());
+            }
+            let at = self.ended[..row].iter().filter(|r| r.is_none()).count();
+            let (seq, stream) = (&mut self.seqs[at], &mut self.streams[at]);
+            let answer = observe_round(tokenizer, seq, stream, tokens, logprobs);
+            if answer.is_break() {
+                let (seq, stream) = (self.seqs.remove(at), self.streams.remove(at));
+                self.ended[row] = Some(BatchedBurstRow::finalized(tokenizer, seq, &stream, None));
+            }
+            answer
         }
     }
 }
@@ -2969,19 +3041,24 @@ pub(crate) fn try_run_burst_batched(
     for seq in seqs.iter_mut() {
         seq.prefill_start = Some(burst_start);
     }
-    let mut streams: Vec<BurstStreamState> = seqs
+    let streams = seqs
         .iter()
         .map(|seq| begin_burst_stream(ctx.model.eos_token_ids(), seq, ctx.context_bound))
         .collect();
+    let mut window = BurstWindow {
+        seqs,
+        streams,
+        ended: vec![None; batch_size],
+    };
 
     let result = match ctx.dispatch {
         crate::server::SpeculativeDispatch::Mtp { block_size, .. } => {
             let bs = *block_size;
-            run_mtp_burst_batched(ctx.reborrow(), &mut seqs, &mut streams, bs)
+            run_mtp_burst_batched(ctx.reborrow(), &mut window, bs)
         }
         crate::server::SpeculativeDispatch::DFlash { block_size, .. } => {
             let bs = *block_size;
-            run_dflash_burst_batched(ctx.reborrow(), &mut seqs, &mut streams, bs)
+            run_dflash_burst_batched(ctx.reborrow(), &mut window, bs)
         }
         // Prompt lookup and the full-model drafter never burst (they are
         // not kind-specific); their verify rounds run inside the regular
@@ -2993,11 +3070,17 @@ pub(crate) fn try_run_burst_batched(
         }
     };
 
+    let BurstWindow {
+        mut seqs,
+        streams,
+        ended,
+    } = window;
     let failure = match result {
         Ok(()) => None,
         Err(BurstOutcome::DeclineToClassic) => {
             // Every row is still in `Queued`. Clear the burst timer so
             // the classic path's measurement starts fresh.
+            debug_assert!(ended.iter().all(Option::is_none));
             debug_assert!(streams.iter().all(|stream| !stream.started));
             for seq in seqs.iter_mut() {
                 seq.prefill_start = None;
@@ -3009,43 +3092,30 @@ pub(crate) fn try_run_burst_batched(
 
     let window_failed = failure.is_some();
     let mut rows = Vec::with_capacity(batch_size);
-    for (mut seq, stream) in seqs.into_iter().zip(&streams) {
-        // A row the finish step ended before the window failed has its answer;
-        // the failure is the other rows'.
-        let failure = match &failure {
-            Some(failure) => (!stream.done).then_some(failure),
-            // Only a row cancelled during the window's prefill ends without
-            // its first token (issue #4377).
-            None => (!stream.started).then_some(&BurstOutcome::Cancelled),
-        };
+    let mut running = seqs.into_iter().zip(&streams);
+    for ended in ended {
+        // A row the finish step ended has its answer, also when the window
+        // failed afterwards; the failure is the other rows'. A failed window's
+        // caches are assumed tainted, so nothing of it goes to the prompt cache.
+        if let Some(mut row) = ended {
+            row.healthy_finish &= !window_failed;
+            rows.push(row);
+            continue;
+        }
+        let (seq, stream) = running.next().expect("every other row is running");
+        // Only a row cancelled during the window's prefill ends without its
+        // first token (issue #4377).
+        let failure = failure
+            .as_ref()
+            .or((!stream.started).then_some(&BurstOutcome::Cancelled));
         if let Some(failure) = failure {
             rows.push(BatchedBurstRow::failed(&seq));
             emit_failure_and_finalize(seq, failure);
             continue;
         }
-        // Transition Queued -> Prefilling now that the burst owned the row's
-        // lifecycle.
-        if let Err(err) = seq.state.transition_to(SequenceState::Prefilling) {
-            rows.push(BatchedBurstRow::failed(&seq));
-            emit_error_and_finalize(seq, &format!("State transition error: {err}"));
-            continue;
-        }
-        let seq_id = seq.seq_id;
-        // The batched round loops return no per-row acceptance counters, so
-        // this arm reports no `draft_*` block rather than an invented or a
-        // window-wide one (#1314). They capture no per-row logprobs either:
-        // `can_join_batched_burst_window` keeps a request that asks for them
-        // on the B = 1 burst.
-        let finalized = finalize_burst_stream(ctx.tokenizer, seq, stream, None);
-        rows.push(BatchedBurstRow {
-            seq_id,
-            tokens_generated: finalized.tokens_generated,
-            prompt_tokens: finalized.prompt_tokens,
-            generated_tokens: finalized.generated_tokens,
-            // A failed window's caches are assumed tainted, so nothing of it
-            // goes to the prompt cache.
-            healthy_finish: finalized.healthy_finish && !window_failed,
-        });
+        // The round loop ended the row itself, for example because its client
+        // left.
+        rows.push(BatchedBurstRow::finalized(ctx.tokenizer, seq, stream, None));
     }
     Ok(BatchedBurstFinalized { rows })
 }
@@ -3210,10 +3280,10 @@ impl RowWiseBatchedWindow {
 /// before generator construction — same contracts as the B = 1 path.
 fn run_mtp_burst_batched(
     ctx: BurstContext<'_>,
-    seqs: &mut [SequenceInfo],
-    streams: &mut [BurstStreamState],
+    window: &mut BurstWindow,
     block_size: u32,
 ) -> Result<(), BurstOutcome> {
+    let seqs = &mut window.seqs;
     let block_size = block_size as usize;
     if block_size < 2 {
         return Err(BurstOutcome::Error(format!(
@@ -3316,7 +3386,7 @@ fn run_mtp_burst_batched(
     let sampling = seqs[0].sampling.clone();
     let max_tokens = seqs[0].max_tokens.max(1);
     let row_cancel = seqs.iter().map(|s| s.cancelled.clone()).collect();
-    let mut observer = burst_observer(ctx.tokenizer, seqs, streams);
+    let mut observer = window.observer(ctx.tokenizer);
 
     let (ran, recovered_drafter) = match ctx.model {
         LoadedModel::Gemma4(wrapper) => {
@@ -3440,10 +3510,10 @@ where
 /// hands them to `super::dflash_rows` (issue #4260).
 fn run_dflash_burst_batched(
     ctx: BurstContext<'_>,
-    seqs: &mut [SequenceInfo],
-    streams: &mut [BurstStreamState],
+    window: &mut BurstWindow,
     block_size: u32,
 ) -> Result<(), BurstOutcome> {
+    let seqs = &mut window.seqs;
     if let Some(seq) = seqs
         .iter()
         .find(|seq| seq.vlm_embeddings.is_some() || !seq.images.is_empty() || !seq.audio.is_empty())
@@ -3527,7 +3597,7 @@ fn run_dflash_burst_batched(
     let eos_token_ids = merged_eos_token_ids(ctx.model.eos_token_ids(), &sampling.stop_token_ids);
     let prompts: Vec<Vec<i32>> = seqs.iter().map(|s| s.prompt_tokens.clone()).collect();
     let row_cancel = seqs.iter().map(|s| s.cancelled.clone()).collect();
-    let mut observer = burst_observer(ctx.tokenizer, seqs, streams);
+    let mut observer = window.observer(ctx.tokenizer);
 
     macro_rules! drive {
         ($target:expr) => {

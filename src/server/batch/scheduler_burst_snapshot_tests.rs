@@ -23,6 +23,8 @@
 //! a classic request mid-decode, take it out of the batch and hand it to
 //! [`BatchScheduler::finish_speculative_b1`] the way a burst finish does.
 
+use super::scheduler_burst_cancel_tests::{TickSlice, enqueue_chat, result, tick};
+use super::scheduler_burst_prompt_end_tests::{mellum, serve};
 use super::scheduler_completion_snapshot_tests::stored_len_and_offset;
 use super::scheduler_model_owned_cache_tests::{cache_ctx, options, prompt, scheduler, test_store};
 use super::*;
@@ -31,6 +33,7 @@ use std::sync::{Arc, mpsc};
 
 use crate::server::batch::speculative_burst::BurstFinalized;
 use crate::server::prompt_cache::PromptCacheStore;
+use crate::server::thinking_budget::{ThinkingBudget, ThinkingState, ThinkingTokenIds};
 
 /// A scheduler holding one sequence that prefilled `prompt_len` tokens and
 /// ran `decode_steps` decode steps, removed from the batch before any
@@ -490,4 +493,70 @@ fn extending_chat_turn_after_a_burst_adopts_the_boundary_not_a_completion() {
         history.len(),
         "turn 2 resumes from turn 1's history boundary"
     );
+}
+
+/// A burst goes on from the token the model produced when the thinking budget
+/// puts `</think>` in its place, so its state does not hold the tokens it
+/// returned: nothing past the prompt is stored, and the next turn resumes from
+/// the history snapshot the prefill took and answers as a cold run does. A
+/// budget that never fires changes nothing (issue #4453).
+#[test]
+fn a_burst_whose_token_was_replaced_stores_no_entry_past_its_prompt() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _runtime = crate::initialize_runtime();
+    let _tail = crate::server::prompt_cache::decoded_tail::override_decoded_tail_for_test(true);
+    let turn = prompt(16);
+    let history = &turn[..10];
+    for slice in ["1", "0"] {
+        let _env = TickSlice::set(slice);
+        let run = |thinking: ThinkingState| {
+            let (mut sched, store) = serve(mellum(), true, 512);
+            let (rx, _) = enqueue_chat(&mut sched, &turn, 8);
+            let id = sched.prefill_queue.iter().next().expect("queued").seq_id;
+            sched.prefill_queue.get_mut(id).expect("queued").thinking = thinking;
+            for _ in 0..16 {
+                tick(&mut sched);
+            }
+            let answer = result(&rx);
+            assert!(answer.speculative.is_some(), "slice {slice}: a burst");
+            let next = [&turn[..], &answer.generated_token_ids, &[1, 2]].concat();
+            let entry = peek_origin(&sched, &store, &next);
+            let reply = run_mellum_chat(&mut sched, &next, Some(history), 8);
+            (answer.generated_token_ids, entry, next, reply)
+        };
+        let (ids, entry, ..) = run(ThinkingState::disabled());
+        assert!(
+            matches!(entry, Some((SnapshotOrigin::Completion, len)) if len > turn.len()),
+            "slice {slice}: this request stores its reply, got {entry:?}"
+        );
+
+        let close = (0..8).find(|id| !ids.contains(id)).expect("an unused id");
+        let budget = |tokens| {
+            let budget = ThinkingBudget::from_raw_i32(tokens).expect("a valid budget");
+            ThinkingState::new(Some(ThinkingTokenIds::new(1000, close)), budget, true)
+        };
+        let (kept, unfired, ..) = run(budget(100));
+        assert_eq!((kept, unfired), (ids.clone(), entry), "slice {slice}");
+
+        for tokens in [0, 3, 7] {
+            let name = format!("slice {slice}, budget {tokens}");
+            let (forced, entry, next, reply) = run(budget(tokens));
+            let mut want = ids.clone();
+            want[tokens as usize] = close;
+            assert_eq!(forced, want, "{name}: one token is replaced");
+            assert_eq!(
+                entry,
+                Some((SnapshotOrigin::Boundary, history.len())),
+                "{name}"
+            );
+            assert_eq!(reply.cached_tokens, history.len(), "{name}");
+            let (mut cold, _) = serve(mellum(), true, 512);
+            let cold = run_mellum_chat(&mut cold, &next, Some(history), 8);
+            assert_eq!(cold.cached_tokens, 0);
+            assert_eq!(
+                reply.generated_token_ids, cold.generated_token_ids,
+                "{name}"
+            );
+        }
+    }
 }

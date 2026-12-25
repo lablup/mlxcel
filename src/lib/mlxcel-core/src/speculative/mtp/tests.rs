@@ -789,6 +789,7 @@ fn run_script_via_steps(
         .expect("the run is not cancelled");
     let mut tokens = first.new_tokens.clone();
     let mut per_step: Vec<Vec<i32>> = vec![first.new_tokens];
+    let mut counts = [0; 3];
     while !state.finished() {
         // Tear the generator down to (target, drafter) and rebuild it, as
         // the scheduler does across ticks. The mock target carries the
@@ -799,13 +800,19 @@ fn run_script_via_steps(
         let out = gen_.step_session(&mut state, &sampling, &cancel, &logprobs_config);
         tokens.extend_from_slice(&out.new_tokens);
         per_step.push(out.new_tokens);
+        let step = [out.proposed_tokens, out.accepted_draft_tokens, out.rounds];
+        assert!(out.rounds <= 1, "one step runs at most one round");
+        counts = std::array::from_fn(|i| counts[i] + step[i]);
     }
     let (_stats, summary) = gen_.finish_session(state);
-    (
-        tokens,
-        summary.expect("summary after finish_session"),
-        per_step,
-    )
+    let summary = summary.expect("summary after finish_session");
+    let total = [
+        summary.proposed_tokens,
+        summary.accepted_draft_tokens,
+        summary.rounds,
+    ];
+    assert_eq!(counts, total, "the steps add up to the session (#4453)");
+    (tokens, summary, per_step)
 }
 
 /// Assert the count fields of two acceptance summaries match. The `_ms`

@@ -574,13 +574,13 @@ pub(crate) fn step_slice_session<T: MtpTarget>(
         &logprobs_config,
         &mut |_, tokens, logprobs| observe_round(tokenizer, seq, stream, tokens, logprobs),
     );
-    // One speculative verification round: `block_size` draft tokens were
-    // proposed, and the round emitted its accepted prefix plus one bonus
-    // token (b10621 spec_decode_* counters, #1440).
+    // The slice's own share of the b10621 spec_decode_* counters (#1440). A
+    // probe round, a run of classic steps and a cancelled slice drafted
+    // nothing, so they add nothing.
     super::observability::spec_counters::record(
-        job.block_size,
-        out.new_tokens.len().saturating_sub(1),
-        1,
+        out.proposed_tokens,
+        out.accepted_draft_tokens,
+        out.rounds,
     );
 
     job.session = Some(session);
