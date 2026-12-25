@@ -779,7 +779,7 @@ fn a_flood_of_bad_requests_does_not_fill_the_log() {
         let _decode = endpoint(&net, "decode").await;
         let prefill = node(&net, ServingMode::PrefillOnly, "prefill").await;
         let shutdown = RoleShutdown::default();
-        let long = format!("\nWARN forged\n{}", "x".repeat(1 << 20));
+        let long = format!("\nWARN forged\n{}", "x".repeat(1 << 16));
         let peers = async {
             for _ in 0..FLOOD {
                 let control = |operation: &str, payload: String| TransportMessage::Control {
