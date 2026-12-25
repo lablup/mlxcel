@@ -374,6 +374,15 @@ impl ExpectedThroughputWidth {
         )
     }
 
+    /// Whether a classic step has been timed, so [`Self::decide`] compares
+    /// drafted rounds against a measured step and not an interpolated one.
+    ///
+    /// Used by: the round loop's classic handoff (issue #4421), which keeps
+    /// the first classic run of a policy in the loop for that measurement.
+    pub(crate) fn classic_step_measured(&self) -> bool {
+        self.cost[0].is_some()
+    }
+
     /// How many classic steps the round loop should run back to back once
     /// [`Self::decide`] picked width 1: up to the next re-try of the drafter.
     pub(crate) fn classic_run_len(&self) -> usize {

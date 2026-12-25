@@ -983,6 +983,11 @@ pub struct BatchScheduler {
     /// alternation under contention.
     speculative_slice_yielded: bool,
 
+    /// The DFlash burst whose sequence is decoding a classic run in the
+    /// active batch (issue #4421, `dflash_handback`). `None` on every
+    /// scheduler whose DFlash target keeps caches of its own.
+    dflash_handback: Option<Box<dflash_handback::DFlashHandback>>,
+
     // -- Disaggregated serving-role handoff --
     /// Cached shape of the payloads this model takes in a cross-node KV handoff
     /// ([`crate::distributed::disaggregated::handoff_impl`]).
@@ -1314,6 +1319,7 @@ mod burst_prefill_capture;
 mod config;
 mod decode_graphs;
 mod decode_tick;
+mod dflash_handback;
 pub(crate) mod external_prefix;
 mod external_prefix_attach;
 mod external_prefix_publish;
@@ -1445,6 +1451,10 @@ mod scheduler_burst_early_stop_tests;
 #[cfg(test)]
 #[path = "../scheduler_dflash_routing_tests.rs"]
 mod scheduler_dflash_routing_tests;
+
+#[cfg(test)]
+#[path = "../scheduler_dflash_handback_tests.rs"]
+mod scheduler_dflash_handback_tests;
 
 #[cfg(test)]
 #[path = "../scheduler_qwen35_slice_guard_tests.rs"]

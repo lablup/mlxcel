@@ -624,6 +624,10 @@ pub struct Qwen4ExpModel {
     /// adapter's finalize.
     fallback_rollback_log: RefCell<RollbackLog>,
     sequence_rollback_logs: RefCell<HashMap<SequenceId, RollbackLog>>,
+    /// The drafter rows the classic decode steps of a scheduler sequence
+    /// capture while a DFlash burst waits for it (issue #4421,
+    /// [`dflash::DecodeTaps`]). Empty unless such a burst is parked.
+    decode_taps: RefCell<HashMap<SequenceId, dflash::DecodeTaps>>,
     kv_cache_layer_modes: KvCacheLayerModes,
     mrope_state: MRopeState,
 }
@@ -677,6 +681,7 @@ impl Qwen4ExpModel {
             fallback: RefCell::new(Vec::new()),
             fallback_rollback_log: RefCell::new(RollbackLog::default()),
             sequence_rollback_logs: RefCell::new(HashMap::new()),
+            decode_taps: RefCell::new(HashMap::new()),
             kv_cache_layer_modes: KvCacheLayerModes::new(),
             mrope_state: MRopeState::new(),
         };
@@ -847,8 +852,10 @@ impl Qwen4ExpModel {
     /// streams the next layer reads are untouched.
     ///
     /// Used by: [`Self::forward_hidden_streams`] (MTP, prompt lookup, classic
-    /// decode), the DFlash target (`Qwen4ExpModel::dflash_prefill`,
-    /// `Qwen4ExpModel::dflash_verify`).
+    /// decode), the DFlash target over burst-owned caches and over a
+    /// scheduler sequence's layer state (`Qwen4ExpModel::dflash_prefill`,
+    /// `dflash_prefill_for_sequence`, `dflash_verify`,
+    /// `dflash_verify_for_sequence`).
     pub(crate) fn forward_hidden_streams_tapped<C: Qwen4ExpLayerCache>(
         &self,
         input_ids: &MlxArray,
@@ -1167,6 +1174,17 @@ impl Qwen4ExpModel {
             self.collapse_streams(&streams, true)
         } else {
             self.with_rollback_log(seq_id, RollbackLog::clear);
+            // A decode step of a sequence a DFlash burst handed to classic
+            // decode also captures the rows that burst's drafter reads
+            // (issue #4421). The capture is a side branch of the same forward.
+            if ids_shape[..] == [1, 1]
+                && input_embeddings.is_none()
+                && let Some(seq_id) = seq_id
+                && let Some(taps) = self.decode_tap_layers(seq_id)
+            {
+                return self
+                    .forward_decode_step_tapped(input_ids, caches, positions, seq_id, &taps);
+            }
             self.forward_hidden(input_ids, input_embeddings, caches, positions)
         }
     }
@@ -1850,6 +1868,7 @@ impl LanguageModel for Qwen4ExpModel {
 
     fn release_sequence_state_by_id(&self, seq_id: SequenceId) {
         self.sequence_rollback_logs.borrow_mut().remove(&seq_id);
+        self.decode_taps.borrow_mut().remove(&seq_id);
         self.mrope_state.release_sequence(seq_id);
     }
 
