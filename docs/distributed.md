@@ -1038,17 +1038,21 @@ Plan for these when prompts are long:
   times a minute each. The others are
   logged at debug, and the next warning tells how many there were.
 
-Upgrade routers, prefill nodes and decode nodes together. No mix with a release
-up to v0.10.0-rc.1 completes a request:
+Upgrade routers, prefill nodes and decode nodes together; mixed versions are not
+supported:
 
-- A new router drops the results of an older node, because they lack the router
-  epoch. Its `router-epoch` warning names another version as a possible cause.
-- A new prefill node drops the requests of an older router for the same reason,
-  with a `prefill-intake` warning that names another version.
-- A new decode node refuses a handoff whose metadata has no epoch.
+- A router drops the results of a node of v0.10.0-rc.1 or earlier, because they
+  lack the router epoch. Its `router-epoch` warning names another version as a
+  possible cause.
+- A prefill node drops the requests of a router of v0.10.0-beta.2 or earlier for
+  the same reason, with a `prefill-intake` warning that names another version.
+- A decode node refuses a handoff from a prefill node of v0.10.0-rc.1 or earlier,
+  because its metadata has no epoch.
+- A router of v0.10.0-rc.1 or earlier does not check the epoch, so it does not
+  have the protection.
 
-Unless a new node reports another error first, the client waits until the handoff
-timeout (120 seconds by default).
+Without another error, the client waits until the handoff timeout (120 seconds by
+default).
 
 ### HTTP on a prefill or decode node
 

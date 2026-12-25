@@ -1288,7 +1288,7 @@ strategy that actually spreads load). The chosen decode node travels to the
 prefill node in the request frame's `decode_target` field, so the prefill node
 hands the KV cache to the router-balanced decode node rather than to its own
 `--decode-peers` config. Upgrade routers, prefill nodes and decode nodes
-together: a pool of mixed versions does not complete requests (see
+together, mixed versions are not supported (see
 [distributed inference](distributed.md)).
 
 As opt-in defense-in-depth (issue #389), a prefill node can validate the
