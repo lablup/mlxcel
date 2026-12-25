@@ -1222,6 +1222,38 @@ mod ffi {
             alpha_down: &MlxArray,
         ) -> Result<UniquePtr<MlxArray>>;
 
+        /// Fused NVFP4 MoE experts on CUDA compute capability 12.x
+        /// (lablup/mlxcel#4390): `x` [T, H] bf16|f16, `topk_ids` and
+        /// `topk_weights` [T, K], per-expert gate/up [E, I, H/8] and down
+        /// [E, H, I/8] uint32 weights with e4m3 block scales, per-expert global
+        /// scales `gs_*` [E] f32, per-layer static input scales `in13`/`in2`
+        /// [1] f32, `activation` 0 = GeGLU-tanh, 1 = SwiGLU. Returns [T, H]
+        /// with the top-k weighted sum done in f32. Errors on a build without
+        /// the CUDA backend, on a device that is not 12.x, or on a shape,
+        /// dtype or range the op does not take; callers fall back to the
+        /// unfused path. Reads no environment variable.
+        fn fused_moe_nvfp4(
+            x: &MlxArray,
+            topk_ids: &MlxArray,
+            topk_weights: &MlxArray,
+            w_gate: &MlxArray,
+            w_gate_scales: &MlxArray,
+            w_up: &MlxArray,
+            w_up_scales: &MlxArray,
+            w_down: &MlxArray,
+            w_down_scales: &MlxArray,
+            gs_gate: &MlxArray,
+            gs_up: &MlxArray,
+            gs_down: &MlxArray,
+            in13: &MlxArray,
+            in2: &MlxArray,
+            activation: i32,
+        ) -> Result<UniquePtr<MlxArray>>;
+
+        /// True when this build carries the fused MoE kernels and the
+        /// default GPU is compute capability 12.x. Always false off CUDA.
+        fn fused_moe_nvfp4_available() -> bool;
+
         /// Compiled GeGLU SwitchGLU MLP forward for quantized MoE experts.
         /// Wraps three `gather_qmm` calls (gate/up/down) plus a tanh-approx
         /// GeGLU activation into a single `mx::core::compile` window so
@@ -5370,6 +5402,10 @@ mod native_env_tests;
 #[cfg(test)]
 #[path = "affine_qmv_tc_tests.rs"]
 mod affine_qmv_tc_tests;
+
+#[cfg(test)]
+#[path = "fused_moe_nvfp4_tests.rs"]
+mod fused_moe_nvfp4_tests;
 
 pub mod attention_budget;
 /// Signed blockwise Hadamard rotation for Prism `prism_hadamard_qwen35` packs.

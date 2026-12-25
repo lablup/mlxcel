@@ -227,6 +227,130 @@ pub(crate) fn fused_moe_max_dff_from(env: Option<&str>, metal_available: bool) -
         })
 }
 
+/// The opt-in numeric mode of the fused NVFP4 MoE primitive,
+/// `MLXCEL_FUSED_MOE_NVFP4`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FusedMoeNvfp4Mode {
+    /// Unset, `0`, or an unknown value: the experts keep the W4A16
+    /// `gather_qmm` path.
+    Off,
+    /// `w4a4`: activations quantized to NVFP4 with the checkpoint's static
+    /// `input_scale`, so the expert outputs differ from the W4A16 path.
+    W4a4,
+}
+
+/// Which implementation runs a Gemma 4 NVFP4 expert block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FusedMoeNvfp4Backend {
+    /// The existing path (sorted `gather_qmm` and the single-token kernel).
+    None,
+    /// `mlxcel_core::fused_moe_nvfp4` on a compute capability 12.x device.
+    CudaSm12x,
+}
+
+/// Pure parse behind [`fused_moe_nvfp4_mode`]: `None`, empty and `0` are off,
+/// `w4a4` (case-insensitive, trimmed) is on. Any other value is off, and the
+/// second element says so, so the caller can warn once.
+pub(crate) fn fused_moe_nvfp4_mode_from(value: Option<&str>) -> (FusedMoeNvfp4Mode, bool) {
+    let Some(raw) = value else {
+        return (FusedMoeNvfp4Mode::Off, false);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "0" => (FusedMoeNvfp4Mode::Off, false),
+        "w4a4" => (FusedMoeNvfp4Mode::W4a4, false),
+        _ => (FusedMoeNvfp4Mode::Off, true),
+    }
+}
+
+/// `MLXCEL_FUSED_MOE_NVFP4`, read once. The only reader of the variable.
+pub(crate) fn fused_moe_nvfp4_mode() -> FusedMoeNvfp4Mode {
+    static MODE: std::sync::OnceLock<FusedMoeNvfp4Mode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = std::env::var("MLXCEL_FUSED_MOE_NVFP4").ok();
+        let (mode, unknown) = fused_moe_nvfp4_mode_from(value.as_deref());
+        if unknown {
+            eprintln!(
+                "MLXCEL_FUSED_MOE_NVFP4={:?} is not one of `0` or `w4a4`; the fused NVFP4 MoE \
+                 primitive stays off",
+                value.unwrap_or_default()
+            );
+        }
+        mode
+    })
+}
+
+/// Pure decision behind [`fused_moe_nvfp4_backend`], so the architecture rule
+/// is testable without a device: the primitive runs only when the flag asks
+/// for it, the live device is compute capability 12.x (GB10 is 12.1, RTX 50
+/// series 12.0), and the build carries the primitive. Compute capability 10.x
+/// (B200), 9.x, 8.x and a non-CUDA backend (`cc = None`: Metal, ROCm, CPU)
+/// keep the existing path whatever the flag says.
+pub(crate) fn fused_moe_nvfp4_backend_from(
+    mode: FusedMoeNvfp4Mode,
+    cc: Option<(u32, u32)>,
+    available: impl FnOnce() -> bool,
+) -> FusedMoeNvfp4Backend {
+    if mode == FusedMoeNvfp4Mode::Off || !matches!(cc, Some((12, _))) || !available() {
+        return FusedMoeNvfp4Backend::None;
+    }
+    FusedMoeNvfp4Backend::CudaSm12x
+}
+
+/// Whether Gemma 4's NVFP4 experts run through the fused primitive in this
+/// process. Decided once from `MLXCEL_FUSED_MOE_NVFP4`, the live device and
+/// `mlxcel_core::fused_moe_nvfp4_available()`, and logged in one line when
+/// the flag is set, since the flag changes the output numerics.
+///
+/// Used by: the ModelOpt NVFP4 repack and Gemma 4 expert stacking
+/// (`src/models/sanitize.rs`, to keep the experts' `input_scale`), and
+/// `gemma4::Experts` (`from_weights` and `forward`)
+pub fn fused_moe_nvfp4_backend() -> FusedMoeNvfp4Backend {
+    static BACKEND: std::sync::OnceLock<FusedMoeNvfp4Backend> = std::sync::OnceLock::new();
+    *BACKEND.get_or_init(|| {
+        let mode = fused_moe_nvfp4_mode();
+        let cc = mlxcel_core::cuda_arch::cuda_compute_capability();
+        let backend =
+            fused_moe_nvfp4_backend_from(mode, cc, mlxcel_core::fused_moe_nvfp4_available);
+        if mode != FusedMoeNvfp4Mode::Off {
+            eprintln!("{}", fused_moe_nvfp4_log_line(mode, cc, backend));
+        }
+        backend
+    })
+}
+
+/// The startup line [`fused_moe_nvfp4_backend`] logs: the selected backend,
+/// the mode, and the compute capability it was decided on.
+pub(crate) fn fused_moe_nvfp4_log_line(
+    mode: FusedMoeNvfp4Mode,
+    cc: Option<(u32, u32)>,
+    backend: FusedMoeNvfp4Backend,
+) -> String {
+    let cc = cc.map_or_else(
+        || "none".to_string(),
+        |(major, minor)| format!("{major}.{minor}"),
+    );
+    let mode = match mode {
+        FusedMoeNvfp4Mode::Off => "off",
+        FusedMoeNvfp4Mode::W4a4 => "w4a4",
+    };
+    let backend = match backend {
+        FusedMoeNvfp4Backend::None => "none (existing expert path)",
+        FusedMoeNvfp4Backend::CudaSm12x => "cuda-sm12x",
+    };
+    format!("fused NVFP4 MoE: backend={backend} mode={mode} compute_capability={cc}")
+}
+
+/// One NVFP4 expert stack as the fused primitive reads it, borrowed from a
+/// [`SwitchLinear`] so the planes are not held twice.
+pub(crate) struct Nvfp4ExpertPlane<'a> {
+    /// `[E, N, K/8]` uint32 codes.
+    pub(crate) weight: &'a MlxArray,
+    /// `[E, N, K/16]` uint8 E4M3 block scales.
+    pub(crate) scales: &'a MlxArray,
+    /// `[E]` f32 per-expert multiplier (ModelOpt `weight_scale_2`).
+    pub(crate) global_scale: &'a MlxArray,
+}
+
 /// Refuse an f16/bf16 unquantized expert plane on a CPU process.
 ///
 /// Unquantized MoE planes reach MLX through `gather_mm`, whose CPU backend
@@ -592,6 +716,35 @@ impl SwitchLinear {
     ///          projections)
     pub fn forward(&self, x: &MlxArray, indices: &MlxArray, sorted: bool) -> UniquePtr<MlxArray> {
         self.forward_indexed(x, None, indices, sorted)
+    }
+
+    /// The plane in the layout the fused NVFP4 MoE primitive takes, or `None`
+    /// when it is anything else: not quantized, not `nvfp4` with 4 bits and
+    /// group size 16, carrying affine biases, or without the per-expert
+    /// output multiplier a ModelOpt export stacks as `inv_global_scale`
+    /// (`W = code * E4M3(scale) * weight_scale_2[e]`). An mlx-lm
+    /// `native_global_scale` means a different dequantization and is not
+    /// taken.
+    ///
+    /// Used by: `gemma4::Experts::from_weights` and `gemma4::Experts::forward`
+    pub(crate) fn nvfp4_expert_plane(&self) -> Option<Nvfp4ExpertPlane<'_>> {
+        match self {
+            SwitchLinear::Quantized {
+                weight,
+                scales,
+                biases: None,
+                group_size: 16,
+                bits: 4,
+                mode,
+                inv_global_scale: Some(global_scale),
+                native_global_scale: None,
+            } if mode == "nvfp4" => Some(Nvfp4ExpertPlane {
+                weight,
+                scales,
+                global_scale,
+            }),
+            _ => None,
+        }
     }
 
     /// Like [`Self::forward`], with the gather indices supplied by the caller.
@@ -3044,6 +3197,10 @@ mod expert_shape_tests;
 #[cfg(test)]
 #[path = "switch_layers_plane_dtype_tests.rs"]
 mod plane_dtype_tests;
+
+#[cfg(test)]
+#[path = "switch_layers_fused_moe_nvfp4_tests.rs"]
+mod fused_moe_nvfp4_tests;
 
 #[cfg(test)]
 #[path = "switch_layers_sorted_gather_test_support.rs"]
