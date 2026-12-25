@@ -157,7 +157,7 @@ fn scheduler_with_storage(
         MlxcelTokenizer::stub(),
         Vec::new(),
         rx,
-        4,
+        max_batch.unwrap_or(4).max(4),
         8,
         Arc::new(BatchMetrics::new()),
         Arc::new(BatchObservability::new()),
@@ -435,6 +435,109 @@ fn a_prompt_lookup_row_emits_the_plain_tokens_and_counts_acceptance() {
         accepted > 0 && accepted <= proposed,
         "{accepted}/{proposed}"
     );
+}
+
+/// A verify can cross a page even when a plain step would not. The last
+/// free block belongs to the second row until it gets its turn (#4456).
+#[test]
+fn prompt_lookup_leaves_the_next_row_its_decode_block() {
+    let first = cycle_from(0, 31);
+    let second = cycle_from(4, 32);
+    let mut plain = scheduler_with_storage(None, DecodeStorageBackend::Paged);
+    let mut reference = Done::new();
+    let _first = enqueue(&mut plain, &first, 24);
+    let _second = enqueue(&mut plain, &second, 24);
+    drain(&mut plain, &mut reference);
+
+    for free in [1, 2] {
+        let mut sched = scheduler_with_storage(Some(2), DecodeStorageBackend::Paged);
+        sched.paged_block_size_override = Some(16);
+        let mut done = Done::new();
+        let _first = enqueue(&mut sched, &first, 24);
+        assert_eq!(tick(&mut sched, &mut done), Tick::Prefill);
+        let a = only_row(&sched);
+        let _second = enqueue(&mut sched, &second, 24);
+        assert_eq!(tick(&mut sched, &mut done), Tick::Prefill);
+        let b = sched
+            .active_batch
+            .iter_sequences()
+            .find(|seq| seq.seq_id != a)
+            .unwrap()
+            .seq_id;
+        let pool = sched.engine.pool();
+        assert_eq!(pool.paged_blocks_to_append(a, 1), 0);
+        assert_eq!(pool.paged_blocks_to_append(a, 2), 1);
+        assert_eq!(pool.paged_blocks_to_append(b, 1), 1);
+        let live = pool.paged_pool_ref().unwrap().live_block_count();
+        sched
+            .engine
+            .pool_mut()
+            .set_paged_block_budget(Some(live + free));
+        assert_eq!(sched.engine.pool().free_paged_block_budget(), Some(free));
+        assert_eq!(len_of(&sched, a), Some(1));
+        assert_eq!(len_of(&sched, b), Some(1));
+
+        // Fix the order: A proposes first. With room for both drafts,
+        // neither row should be forced into single-token decode.
+        sched.execute_decode_step(&[a, b]);
+        assert_synchronous_state(&mut sched);
+        if free == 1 {
+            assert_eq!(len_of(&sched, a), Some(2), "A must fall back in this tick");
+        } else {
+            assert!(len_of(&sched, a).unwrap() > 2, "A can verify");
+        }
+        assert!(len_of(&sched, b).unwrap() > 2, "B can always verify");
+
+        sched.engine.pool_mut().set_paged_block_budget(None);
+        drain(&mut sched, &mut done);
+        for prompt in [&first, &second] {
+            assert_eq!(tokens_of(&done, prompt), tokens_of(&reference, prompt));
+        }
+    }
+}
+
+/// Six plain rows run before one proposer. Padding to eight requires two
+/// blocks as well as the one the proposer needs even for a plain step.
+#[test]
+fn prompt_lookup_keeps_a_decode_block_when_plain_rows_can_pad() {
+    let mut sched = scheduler_with_storage(Some(8), DecodeStorageBackend::Paged);
+    sched.paged_block_size_override = Some(16);
+    sched.paged_admission_watermark = 0.0;
+    let mut done = Done::new();
+    let _copy = enqueue(&mut sched, &cycle_from(0, 32), 24);
+    assert_eq!(tick(&mut sched, &mut done), Tick::Prefill);
+    let proposer = only_row(&sched);
+    let mut receivers = Vec::new();
+    for _ in 0..6 {
+        receivers.push(enqueue(&mut sched, PLAIN_PROMPT, 24));
+        assert_eq!(tick(&mut sched, &mut done), Tick::Prefill);
+    }
+
+    let mut plain = sched.active_batch.sequence_ids();
+    plain.retain(|&id| id != proposer);
+    assert_eq!(plain.len(), 6);
+    let pool = sched.engine.pool();
+    assert_eq!(pool.paged_blocks_to_append(proposer, 1), 1);
+    let live = pool.paged_pool_ref().unwrap().live_block_count();
+    // Exercise the budget decision even without CUDA step-input buffers.
+    for free in [3, 2] {
+        sched
+            .engine
+            .pool_mut()
+            .set_paged_block_budget(Some(live + free));
+        assert_eq!(sched.ensure_decode_pad_rows(&plain, 2), free == 3);
+        if free == 3 {
+            sched.release_decode_pad_rows();
+        }
+        assert!(sched.decode_pad_rows.is_empty());
+    }
+
+    assert_eq!(tick(&mut sched, &mut done), Tick::Decode);
+    assert!(len_of(&sched, proposer).unwrap() > 2);
+    assert_eq!(sched.decode_padded_forwards, 0);
+    for id in plain {
+        assert_eq!(len_of(&sched, id), Some(2));
+    }
 }
 
 /// No burst: while the prompt-lookup row verifies, a concurrent plain row

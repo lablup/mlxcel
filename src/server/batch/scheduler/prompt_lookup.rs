@@ -636,8 +636,8 @@ impl BatchScheduler {
             self.dispatch_sync_decode(&plain);
         }
         let verified = !proposing.is_empty();
-        for (id, draft) in proposing {
-            self.run_prompt_lookup_round(id, &draft);
+        for (i, (id, draft)) in proposing.iter().enumerate() {
+            self.run_prompt_lookup_round(*id, draft, &proposing[i + 1..]);
         }
         if !verified {
             let _decode_budget = mlxcel_core::DecodeCommandBufferBudget::enter();
@@ -687,7 +687,12 @@ impl BatchScheduler {
     }
 
     /// One verify round for row `id` on `draft` (see the module docs).
-    fn run_prompt_lookup_round(&mut self, id: SequenceId, draft: &[i32]) {
+    fn run_prompt_lookup_round(
+        &mut self,
+        id: SequenceId,
+        draft: &[i32],
+        remaining: &[(SequenceId, Vec<i32>)],
+    ) {
         // A --max-kv-size trim runs before the verify forward, as before a
         // step.
         let retention = self
@@ -696,11 +701,14 @@ impl BatchScheduler {
             .map(|seq| seq.retention)
             .unwrap_or_default();
         self.enforce_max_kv_size_for(id, retention);
-        // The decode reservation covers one position per row; a verify block
-        // that would need a paged block the budget cannot give decodes the
-        // row plainly instead of reclaiming for speculative work.
+        // The tick checked one token per row but did not hold those blocks.
+        // A verify must leave every later proposer room for its plain step.
         let width = draft.len() + 1;
-        if !self.has_room(&self.blocks_to_append(id, width)) {
+        let mut need = self.blocks_to_append(id, width);
+        for &(next, _) in remaining {
+            need += &self.blocks_to_append(next, 1);
+        }
+        if !self.has_room(&need) {
             self.retract_prompt_lookup(&[(id, draft.to_vec())]);
             self.decode_single_step(id);
             return;
