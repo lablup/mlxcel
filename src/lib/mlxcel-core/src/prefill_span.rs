@@ -50,6 +50,17 @@
 //! seq_len` already equals the sequence length, which is what the reader falls
 //! back to.
 //!
+//! # Padding
+//!
+//! A piece may be right-padded to the accelerator tile, and then its forward
+//! sees more positions than the sequence has. [`Engine::prefill`] reports the
+//! pads of the running piece through [`announce_padding`], and a reader takes
+//! them off its own `seq_len` ([`current_padding`]). Counting them would
+//! put a prompt just below a threshold on the wrong side of it, while the
+//! decode that follows, whose pads are trimmed, stays on the right one.
+//!
+//! [`Engine::prefill`]: crate::engine::Engine::prefill
+//!
 //! Used by: the CLI/bench chunked prefill in [`crate::generate`], the server
 //! batch scheduler's chunked prefill, and Phi-3 / Phi-4 LongRoPE table
 //! selection.
@@ -59,6 +70,8 @@ use std::cell::Cell;
 thread_local! {
     /// Total positions of the sequence whose prefill is running on this thread.
     static SPAN: Cell<Option<i32>> = const { Cell::new(None) };
+    /// Trailing pad positions of the forward running on this thread.
+    static PADDING: Cell<i32> = const { Cell::new(0) };
 }
 
 /// Live announcement of the current prefill's total position span.
@@ -103,6 +116,39 @@ pub fn announce(total_positions: i32) -> PrefillSpan {
 #[must_use]
 pub fn current() -> Option<i32> {
     SPAN.with(Cell::get)
+}
+
+/// Live report of the running forward's trailing pad positions. Restores the
+/// previous count on drop.
+#[derive(Debug)]
+pub struct PrefillPadding {
+    previous: i32,
+}
+
+impl Drop for PrefillPadding {
+    fn drop(&mut self) {
+        PADDING.with(|padding| padding.set(self.previous));
+    }
+}
+
+/// Report that the last `pads` positions of the forward made while the returned
+/// guard is alive are padding, not part of the sequence.
+///
+/// Used by: `Engine::prefill`, `Engine::score`
+#[must_use = "the report ends as soon as the guard is dropped"]
+pub fn announce_padding(pads: i32) -> PrefillPadding {
+    PrefillPadding {
+        previous: PADDING.with(|padding| padding.replace(pads.max(0))),
+    }
+}
+
+/// Trailing pad positions of the forward running on this thread, `0` outside a
+/// padded prefill piece.
+///
+/// Used by: Phi-3 / Phi-4 and PhiMoE LongRoPE table selection
+#[must_use]
+pub fn current_padding() -> i32 {
+    PADDING.with(Cell::get)
 }
 
 #[cfg(test)]
