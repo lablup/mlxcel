@@ -2241,9 +2241,9 @@ fn run_dflash_burst(
     };
     if !exact {
         // `warn`, not `debug`, and named for this dispatch: the probe's own
-        // verdict line comes from the shared `mtp_exactness_gate` and says
-        // "MTP declined", which an operator who configured `--draft-model`
-        // with a DSpark drafter has no reason to connect to their request
+        // verdict line comes from the shared `mtp_exactness_gate` and does
+        // not name the drafter, so an operator who configured `--draft-model`
+        // with a DSpark drafter has no reason to connect it to their request
         // falling back to classic decode. Per-request like the sibling MTP
         // gate in `scheduler.rs`; the probe itself is memoized and runs once.
         tracing::warn!(

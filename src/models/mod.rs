@@ -395,6 +395,7 @@ pub mod qwen4_exp;
 pub mod qwen4_exp_mtp_config;
 pub mod qwen4_exp_mtp_drafter;
 pub mod qwen4_exp_mtp_target;
+pub mod qwen4_exp_token_only_gate;
 pub mod raon1_mini;
 mod raon1_mini_config;
 pub(crate) mod raon1_mini_moe;
