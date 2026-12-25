@@ -51,6 +51,16 @@ use crate::models::speculative_exactness::{
 /// Independent synthetic draws the exactness probe compares.
 const PROBE_DRAWS: usize = 3;
 
+/// The verify widths a CUDA burst probes below the requested one, so the
+/// width policy can step down before it gives up on drafting (issue #4419).
+/// A verify block there attends one row at a time, so its cost grows with
+/// the width while the drafter's later positions are accepted less often; a
+/// round that would lose at the bundled drafter's 8 rows can still pay at 4
+/// or 2. A width whose own probe fails is left out.
+///
+/// Used by: the Inkling 2 `DFlashTargetModel::b1_probed_widths`.
+pub const CUDA_NARROW_VERIFY_WIDTHS: [usize; 2] = [2, 4];
+
 /// Prompt length of each probe draw.
 const PROBE_PROMPT_LEN: usize = 8;
 
@@ -179,6 +189,18 @@ impl Inkling2Model {
             lm_head,
             shape: self.dspark_target_shape(),
         }
+    }
+
+    /// Without the row kernel the gate measures a list of widths (on CUDA,
+    /// [`CUDA_NARROW_VERIFY_WIDTHS`] below the requested one), and the round
+    /// loop's width policy picks among those and a one-row classic step
+    /// (issue #4419). With the kernel the policy already runs over every
+    /// width, and a host that hands the loop no list is unchanged.
+    ///
+    /// Used by: `SpeculativeTarget::adapts_over_probed_widths` on the text
+    /// model and the image-language wrapper.
+    pub(crate) fn adapts_over_probed_widths_without_the_row_kernel(&self) -> bool {
+        !self.row_kernel_enabled()
     }
 
     /// Whether the DSpark burst may engage at `block_size` verify rows on
@@ -443,6 +465,10 @@ impl SpeculativeTarget for Inkling2Model {
         self.row_kernel_enabled()
     }
 
+    fn adapts_over_probed_widths(&self) -> bool {
+        self.adapts_over_probed_widths_without_the_row_kernel()
+    }
+
     fn rollback_partial(
         &self,
         caches: &mut [Self::Cache],
@@ -510,6 +536,10 @@ impl SpeculativeTarget for crate::vision::Inkling2VlModel {
 
     fn exact_at_every_verify_width(&self) -> bool {
         self.text.exact_at_every_verify_width()
+    }
+
+    fn adapts_over_probed_widths(&self) -> bool {
+        self.text.adapts_over_probed_widths_without_the_row_kernel()
     }
 
     fn rollback_partial(

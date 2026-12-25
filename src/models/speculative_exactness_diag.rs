@@ -78,14 +78,37 @@ pub fn capturing() -> bool {
 /// stages) and startup probe, the Inkling layer loop and startup probe, and
 /// the DeepSeek V3, V3.2 and V2, Xing4.0, Arcee, OLMoE and Llama 3 (K2
 /// Horizon) layer loops (survey diagnostic), and the Qwen3 dense attention
-/// and layer stages (issue #4121), and the ERNIE 4.5 dense stages (issue
-/// #4324).
+/// and layer stages (issue #4121), the ERNIE 4.5 dense stages (issue
+/// #4324), the Muse Glimmer embedding, layer, attention, MLP and head stages
+/// (issue #4419), and [`capture_here`] (the Inkling 2 stages).
 pub fn capture(layer: usize, kind: &str, op: &'static str, tensor: &MlxArray) {
     CAPTURE.with(|slot| {
         let mut slot = slot.borrow_mut();
         let Some(stages) = slot.as_mut() else { return };
         stages.push(Stage::of(layer, kind, op, tensor));
     });
+}
+
+thread_local! {
+    static CONTEXT_LAYER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Name the layer (or layer visit) the [`capture_here`] calls that follow
+/// belong to, for a family whose sublayers do not know their own index.
+/// One thread-local write; the value is read only while capturing.
+///
+/// Used by: the Inkling 2 visit loop (issue #4419).
+pub fn set_context_layer(layer: usize) {
+    CONTEXT_LAYER.with(|cell| cell.set(layer));
+}
+
+/// [`capture`] at the layer [`set_context_layer`] last named.
+///
+/// Used by: the Inkling 2 layer, attention and MoE stages (issue #4419).
+pub fn capture_here(kind: &str, op: &'static str, tensor: &MlxArray) {
+    if capturing() {
+        capture(CONTEXT_LAYER.with(std::cell::Cell::get), kind, op, tensor);
+    }
 }
 
 /// Run `run` with capture on and return what it recorded.
@@ -207,6 +230,29 @@ pub fn report(block: &[Stage], chain: &[Vec<Stage>]) -> Vec<String> {
             }
             line
         })
+        .collect()
+}
+
+/// The first `limit` lines of [`report`] whose rows differ: the stages from
+/// the first divergence on, without the agreeing ones before and between.
+///
+/// Used by: the Muse Glimmer and Inkling 2 per-op diagnostics (issue #4419).
+pub fn differing_report(block: &[Stage], chain: &[Vec<Stage>], limit: usize) -> Vec<String> {
+    if locate(block, chain).is_err() {
+        return Vec::new();
+    }
+    let differs = |index: usize| {
+        chain
+            .iter()
+            .enumerate()
+            .any(|(position, token)| block[index].rows[position] != token[index].rows[0])
+    };
+    report(block, chain)
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| differs(*index))
+        .map(|(_, line)| line)
+        .take(limit)
         .collect()
 }
 

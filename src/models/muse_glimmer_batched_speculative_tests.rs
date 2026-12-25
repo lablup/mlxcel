@@ -180,9 +180,20 @@ fn a_window_classic_step_is_each_rows_own_step() {
 fn batched_probe_runs_on_the_synthetic_model() {
     let _guard = mlx_test_guard();
     let model = spec_model(WINDOW);
-    // The gate's draw plan, the past-window draw included, as the B = 1 probe.
-    let lengths = draws::prompt_lengths(8, 2, model.probe_long_context());
+    // The gate's draw plan as the B = 1 probe, the past-window draw included
+    // wherever a one-row decode attention is reproducible at that length
+    // (everywhere but CUDA without `MLXCEL_SDPA_DETERMINISTIC=1`, issue
+    // #4419). The probe below runs that draw on every backend: this model's
+    // window is far below the 256 positions where CUDA's kernel choice
+    // starts to matter.
+    let gate = draws::prompt_lengths(8, 2, model.probe_long_context());
+    let lengths = draws::prompt_lengths(8, 2, Some(draws::past_window(WINDOW)));
     assert_eq!(lengths.last(), Some(&draws::past_window(WINDOW)));
+    if mlxcel_core::row_invariant::long_context_decode_reproducible() {
+        assert_eq!(gate, lengths);
+    } else {
+        assert_eq!(gate, lengths[..lengths.len() - 1]);
+    }
     let verdict = model.probe_batched_block_chain_exactness_at(2, 4, &lengths);
     assert!(
         !matches!(verdict, BlockChainExactness::NotRun(_)),

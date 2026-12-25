@@ -2033,9 +2033,11 @@ where
 ///
 /// `dflash2_drafter` says whether the configured drafter is a
 /// `DFlash2DraftModel` one ([`WorkerDrafterSlot::is_dflash2_drafter`]): a
-/// Muse Glimmer target probes only `block_size` for it, which it verifies at
-/// every round, and every width its assistant's adaptive loop can settle on
-/// otherwise (issue #4133).
+/// Muse Glimmer target gates it on `block_size` alone (issue #4133) and, once
+/// that passes, also probes the narrower CUDA width its round loop may step
+/// down to (`muse_glimmer::dflash2_verify_widths`, issue #4419), which does
+/// not gate the burst; with its assistant it gates on every width the
+/// adaptive loop can settle on.
 ///
 /// Used by: the B = 1 and batched DFlash bursts (before any drafter IO),
 /// [`dflash_burst_would_engage`] and the scheduler's policy snapshot.
@@ -2045,9 +2047,25 @@ pub(crate) fn dflash_target_exactness_allows(
     dflash2_drafter: bool,
 ) -> Option<bool> {
     let bs = block_size;
+    // A DFlash2 drafter's gate is the requested width. Once it passes, the
+    // narrower width a CUDA burst may step down to is probed here too, on the
+    // first call (the startup warm), so no request pays for it (issue #4419).
+    let muse_dflash2 = |allows: &dyn Fn(usize) -> bool| {
+        let exact = allows(bs);
+        if exact {
+            for width in crate::models::muse_glimmer::dflash2_verify_widths(bs) {
+                let _ = allows(width);
+            }
+        }
+        exact
+    };
     Some(match model {
-        LoadedModel::MuseGlimmerVLM(m) if dflash2_drafter => m.text.dflash_exactness_allows(bs),
-        LoadedModel::MuseGlimmer(m) if dflash2_drafter => m.dflash_exactness_allows(bs),
+        LoadedModel::MuseGlimmerVLM(m) if dflash2_drafter => {
+            muse_dflash2(&|width| m.text.dflash_exactness_allows(width))
+        }
+        LoadedModel::MuseGlimmer(m) if dflash2_drafter => {
+            muse_dflash2(&|width| m.dflash_exactness_allows(width))
+        }
         LoadedModel::Qwen35(m) | LoadedModel::Qwen35Moe(m) => m.exactness_allows(bs),
         LoadedModel::Qwen35VLM(m) | LoadedModel::Qwen35MoeVLM(m) => m.exactness_allows(bs),
         LoadedModel::Lfm2(m) | LoadedModel::Lfm2Moe(m) => m.exactness_allows(bs),

@@ -22,6 +22,7 @@ use mlxcel_core::layers::RMSNorm;
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, dtype};
 
+use super::KIND;
 use super::attention::Inkling2Attention;
 use super::batched::with_stacked_state;
 use super::config::Inkling2TextConfig;
@@ -29,6 +30,7 @@ use super::conv::ShortConv;
 use super::moe::Inkling2Moe;
 use super::quant::Inkling2QuantTable;
 use super::residual::{AttentionResidual, MessageController};
+use crate::models::speculative_exactness_diag as diag;
 
 /// Sliding layers share one input norm; global layers norm q, k, v apart.
 enum InputNorms {
@@ -200,6 +202,7 @@ impl Inkling2DecoderLayer {
             Some(residual) => residual.forward(blocks, x),
             None => mlxcel_core::expand_dims(x, -2),
         };
+        diag::capture_here(KIND, "attention_input mix", &mixed);
         let attn = match (&self.input_norms, messages) {
             (InputNorms::Shared(norm), None) => {
                 let input = mlxcel_core::astype(&norm.forward(&slice_part(&mixed, 0)), x_dtype);
@@ -234,6 +237,7 @@ impl Inkling2DecoderLayer {
                 self.attn.forward(&normed[0], &normed[1], &normed[2], rows)
             }
         };
+        diag::capture_here(KIND, "attention", &attn);
         let kernel = self.attn_sconv.kernel();
         let residual = with_stacked_state(rows, 2, kernel, &attn, |state| {
             self.attn_sconv.forward(
@@ -243,19 +247,25 @@ impl Inkling2DecoderLayer {
                 dtype::FLOAT32,
             )
         });
+        diag::capture_here(KIND, "attn_sconv", &residual);
         if self.is_block_boundary {
             blocks.push(mlxcel_core::copy(x));
         }
         let mut hidden = slice_part(&self.mlp_input.forward(blocks, &residual), 0);
+        diag::capture_here(KIND, "mlp_input mix", &hidden);
         if let (Some(messages), Some(controllers)) = (messages, &self.controllers) {
             hidden = controllers[3].forward(&hidden, &slice_part(messages, 3));
         }
         let hidden = mlxcel_core::astype(&self.post_attention_layernorm.forward(&hidden), x_dtype);
+        diag::capture_here(KIND, "post_attention_norm", &hidden);
         let hidden = self.mlp.forward(&hidden);
+        diag::capture_here(KIND, "moe", &hidden);
         let kernel = self.mlp_sconv.kernel();
-        with_stacked_state(rows, 3, kernel, &hidden, |state| {
+        let out = with_stacked_state(rows, 3, kernel, &hidden, |state| {
             self.mlp_sconv
                 .forward(&hidden, state, Some(&residual), x_dtype)
-        })
+        });
+        diag::capture_here(KIND, "mlp_sconv", &out);
+        out
     }
 }
