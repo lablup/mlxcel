@@ -3551,7 +3551,8 @@ impl UnifiedLinear {
     /// Used by: Flint, Raon1Mini (every RDA, MLA, MLP, shared expert and
     ///          `lm_head` projection), Raon1Nano (the same RDA and MLA
     ///          projections, its SiLU MLP and per-layer embedding projections),
-    ///          and [`Self::check_shape`]
+    ///          [`Self::check_shape`], and
+    ///          [`FusedQKVLinear::from_weights_separate_with_width`]
     pub fn check_input_width(&self, label: &str, in_features: usize) -> Result<(), String> {
         match self {
             Self::Quantized { weight, .. } | Self::HadamardQuantized { weight, .. } => {

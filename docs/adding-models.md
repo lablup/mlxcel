@@ -286,8 +286,10 @@ exactly this reason.
       check a gated MLP with `check_swiglu_shapes`
       (`src/models/projection_shapes.rs`). All of them compare logical widths,
       so a packed plane passes at any layout.
+    - Load an LM head with `UnifiedLinear::from_weights_with_input_width`,
+      which leaves the row count open.
     - Keep loading what computes correctly: a table with more rows than
-      `vocab_size` is a padded vocabulary.
+      `vocab_size` is a padded vocabulary, and a head with fewer works.
 
 ## VLM Checklist
 

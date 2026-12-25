@@ -665,3 +665,31 @@ fn a_zero_sliding_window_pattern_still_validates_the_window() {
     assert!(err.to_string().contains("Gemma 3 embedding"), "{err}");
     assert!(err.to_string().contains("got 0"), "{err}");
 }
+
+/// A table or head that does not fit the config is a load error (issue #4451).
+#[test]
+fn a_module_that_does_not_fit_the_config_is_refused() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut args = tiny_args(1, 2);
+    let weights = || tiny_weights(&args, false);
+    let rows = mlxcel_core::array_shape(&weights()["model.embed_tokens.weight"])[0];
+    let width = HIDDEN as i32;
+    args.vocab_size = rows as usize;
+    let weights = || tiny_weights(&args, false);
+    let build = |w: &WeightMap| {
+        Gemma3EmbeddingModel::from_weights(w, &args, PoolingMode::Mean, true)
+            .map(|_| ())
+            .map_err(|err| format!("{err:#}"))
+    };
+    build(&weights()).expect("the exact shapes load");
+    for (name, shape) in [
+        ("model.embed_tokens.weight", [rows - 1, width]),
+        ("model.embed_tokens.weight", [rows, width / 2]),
+    ] {
+        let mut weights = weights();
+        let zeros = mlxcel_core::zeros(&shape, mlxcel_core::dtype::FLOAT32);
+        assert!(weights.insert(name.to_string(), zeros).is_some(), "{name}");
+        let err = build(&weights).expect_err(name);
+        assert!(err.contains(name), "{err}");
+    }
+}

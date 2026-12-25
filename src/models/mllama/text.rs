@@ -1008,4 +1008,36 @@ pub(crate) mod tests {
             "an all-zero mask must not perturb the attention output"
         );
     }
+
+    /// A table or head that does not fit the config is a load error (issue #4451).
+    #[test]
+    fn a_module_that_does_not_fit_the_config_is_refused() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+        // No layers, so the map holds only the modules under test.
+        let config: MllamaTextConfig = serde_json::from_str(
+            r#"{"hidden_size": 4, "num_attention_heads": 2, "num_key_value_heads": 1,
+            "num_hidden_layers": 0, "vocab_size": 6, "tie_word_embeddings": false}"#,
+        )
+        .expect("config");
+        let weights = || {
+            let mut w = WeightMap::new();
+            // The released table is padded by the image tokens.
+            put(&mut w, "model.embed_tokens.weight", &[8, HIDDEN], 1);
+            put(&mut w, "lm_head.weight", &[6, HIDDEN], 2);
+            put_const(&mut w, "model.norm.weight", &[HIDDEN], 1.0);
+            w
+        };
+        let build = |w: &WeightMap| MllamaTextModel::from_weights(w, &config).map(|_| ());
+        build(&weights()).expect("a padded table loads");
+        for (name, shape) in [
+            ("model.embed_tokens.weight", [5, HIDDEN]),
+            ("lm_head.weight", [6, HIDDEN / 2]),
+        ] {
+            let mut weights = weights();
+            let zeros = mlxcel_core::zeros(&shape, mlxcel_core::dtype::FLOAT32);
+            assert!(weights.insert(name.to_string(), zeros).is_some(), "{name}");
+            let err = build(&weights).expect_err(name);
+            assert!(err.contains(name), "{err}");
+        }
+    }
 }

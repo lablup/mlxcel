@@ -98,7 +98,8 @@ impl UnifiedLinear {
     /// a dense weight, and for a packed one its rows and the input width it
     /// dequantizes to.
     ///
-    /// Used by: [`Self::check_shape`], the shared SwiGLU check in
+    /// Used by: [`Self::check_shape`], [`Self::from_weights_with_input_width`],
+    ///          [`FusedQKVLinear::from_weights_separate_with_width`], the SwiGLU check in
     ///          `models::projection_shapes`, the Mixtral router
     #[must_use]
     pub fn logical_widths(&self) -> (i32, i32) {
@@ -219,8 +220,9 @@ impl UnifiedEmbedding {
     /// is garbage. More rows are a padded vocabulary and pass. The row count is
     /// the first axis of a dense and of a packed table alike.
     ///
-    /// Used by: Llama3 (and Mistral, Qwen2), Qwen3, Gemma3, Mixtral, and their
-    ///          pipeline stage executors
+    /// Used by: Llama3 (and Mistral, Qwen2), Qwen3, Gemma3, Mixtral and their
+    ///          pipeline stage executors, Arcee, Nanbeige, Mllama, the headless
+    ///          Llama and the Gemma 3 embedding model
     pub fn check_shape(&self, label: &str, vocab_size: usize, width: usize) -> Result<(), String> {
         let (weight, packed) = match self {
             Self::Quantized(table) | Self::HadamardQuantized { table, .. } => {
@@ -278,8 +280,9 @@ impl UnifiedEmbedding {
 
     /// [`Self::from_weights`], then [`Self::check_shape`].
     ///
-    /// Used by: Llama3 (and Mistral, Qwen2), Qwen3, Gemma3, Mixtral, and their
-    ///          pipeline stage executors
+    /// Used by: Llama3 (and Mistral, Qwen2), Qwen3, Gemma3, Mixtral and their
+    ///          pipeline stage executors, Arcee, Nanbeige, Mllama, the headless
+    ///          Llama and the Gemma 3 embedding model
     pub fn from_weights_with_shape(
         weights: &WeightMap,
         prefix: &str,

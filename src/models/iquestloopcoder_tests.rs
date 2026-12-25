@@ -1002,3 +1002,24 @@ fn rejects_loop_window_sizes_a_rotating_cache_cannot_take() {
         assert!(err.contains(&format!("got {window}")), "{err}");
     }
 }
+
+/// A table or head that does not fit the config is a load error (issue #4451).
+#[test]
+fn a_module_that_does_not_fit_the_config_is_refused() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = tiny_args(4, 1);
+    let (inner, width) = (args.intermediate_size as i32, args.hidden_size as i32);
+    let weights = || synthetic_weights(&args);
+    let build = |w: &WeightMap| IQuestLoopCoderModel::from_weights(w, &args).map(|_| ());
+    build(&weights()).expect("the exact shapes load");
+    for (name, shape) in [
+        ("model.layers.0.mlp.up_proj.weight", [inner / 2, width]),
+        ("model.layers.0.mlp.down_proj.weight", [width, inner / 2]),
+    ] {
+        let mut weights = weights();
+        let zeros = mlxcel_core::zeros(&shape, mlxcel_core::dtype::FLOAT32);
+        assert!(weights.insert(name.to_string(), zeros).is_some(), "{name}");
+        let err = build(&weights).expect_err(name);
+        assert!(err.contains(name), "{err}");
+    }
+}
