@@ -129,7 +129,7 @@ async fn serve_one(
         payload.len(),
         4 + "pipeline_stage_response".len() + LOGITS_REPLY_BYTES
     );
-    (kind, deserialize_message(kind, &payload).unwrap())
+    (kind, deserialize_message(kind, payload.freeze()).unwrap())
 }
 
 async fn round_trip(protected: bool) {
@@ -198,4 +198,91 @@ fn finish_frame_rejects_a_buffer_shorter_than_the_header() {
     }
     let mut ok = vec![0u8; FRAME_HEADER_LEN];
     finish_frame(None, MessageKind::Control, &mut ok).unwrap();
+}
+
+/// A payload that names a length and then holds `rest`.
+fn named(len: usize, rest: &[u8]) -> Bytes {
+    [&(len as u32).to_be_bytes(), rest].concat().into()
+}
+
+/// The bytes of a message are a view of the received buffer, at any address. The
+/// names and the shape are copies.
+#[test]
+fn messages_share_the_received_buffer() {
+    for name in ["", "x", "tag"] {
+        let bytes = Bytes::from((0..100).collect::<Vec<u8>>());
+        let shape = vec![4, 25, usize::MAX];
+        let tensor = TransportMessage::TensorData {
+            tensor_id: name.to_owned(),
+            shape: shape.clone(),
+            data: bytes.clone(),
+        };
+        let control = TransportMessage::Control {
+            operation: name.to_owned(),
+            payload: bytes.clone(),
+        };
+        for (message, header) in [(tensor, 8 + name.len() + 24), (control, 4 + name.len())] {
+            let (kind, payload) = serialize_message(&message);
+            let payload = Bytes::from(payload);
+            let start = payload.as_ptr() as usize;
+            let (got, view) = match deserialize_message(kind, payload).unwrap() {
+                TransportMessage::TensorData {
+                    tensor_id,
+                    shape: dims,
+                    data,
+                } => {
+                    assert_eq!(dims, shape);
+                    (tensor_id, data)
+                }
+                TransportMessage::Control { operation, payload } => (operation, payload),
+            };
+            assert_eq!((got.as_str(), &view), (name, &bytes));
+            assert_eq!(view.as_ptr() as usize, start + header);
+        }
+    }
+}
+
+#[test]
+fn messages_without_data_round_trip() {
+    let (kind, payload) = serialize_message(&TransportMessage::TensorData {
+        tensor_id: String::new(),
+        shape: Vec::new(),
+        data: Bytes::new(),
+    });
+    let message = deserialize_message(kind, payload.into()).unwrap();
+    assert!(matches!(
+        message,
+        TransportMessage::TensorData { tensor_id, shape, data }
+            if tensor_id.is_empty() && shape.is_empty() && data.is_empty()
+    ));
+}
+
+/// Names and shapes end at their limits, which are checked before the length of
+/// the rest, and so before anything of that size is allocated.
+#[test]
+fn oversize_headers_are_refused() {
+    let error = |kind, payload| match deserialize_message(kind, payload) {
+        Ok(message) => panic!("{message:?}"),
+        Err(error) => error.to_string(),
+    };
+    for kind in [MessageKind::Control, MessageKind::TensorData] {
+        for len in [MAX_NAME + 1, u32::MAX as usize] {
+            assert!(error(kind, named(len, &[])).contains("limit is 1024"));
+            assert!(error(kind, named(len, &[b'x'; 5000])).contains("limit is 1024"));
+        }
+        assert!(error(kind, named(MAX_NAME, &[b'x'; 1023])).contains("too short"));
+        assert!(error(kind, named(1, &[0xff; 9])).contains("invalid"));
+    }
+    let name = "x".repeat(MAX_NAME);
+    let message = |shape| TransportMessage::TensorData {
+        tensor_id: name.clone(),
+        shape,
+        data: Bytes::from_static(b"data"),
+    };
+    let (kind, payload) = serialize_message(&message(vec![1; MAX_DIMENSIONS]));
+    assert!(deserialize_message(kind, payload.into()).is_ok());
+    let (kind, payload) = serialize_message(&message(vec![1; MAX_DIMENSIONS + 1]));
+    assert!(error(kind, payload.into()).contains("limit is 64"));
+    let short = [&[0; 4][..], &2u32.to_be_bytes(), &[0; 15]].concat();
+    assert!(error(MessageKind::TensorData, short.into()).contains("too short"));
 }
