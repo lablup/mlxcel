@@ -40,17 +40,24 @@
 //! - the verify block's rollback capture travels in its own output and is
 //!   rolled back once; the model's per-sequence rollback log is not touched.
 //!
-//! The burst owns fresh caches ([`Qwen4ExpDFlashCache`]), as every server
-//! DFlash target does, and is B = 1.
+//! The burst is B = 1. Off Metal the server runs it over the sequence's
+//! scheduler-owned layer state ([`Qwen4ExpSequenceDFlashTarget`], issue
+//! #4421), the state the native MTP adapter and classic decode use, so it
+//! can start from an adopted prompt-cache prefix and hand the sequence to
+//! the scheduler's decode step between drafted rounds. On Metal, and offline,
+//! it owns fresh caches ([`Qwen4ExpDFlashCache`]), as every other server
+//! DFlash target does.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use mlxcel_core::cache::{LayerState, SequenceId};
 use mlxcel_core::drafter::dflash::SpeculativeTarget;
-use mlxcel_core::prefill_plan::{PrefillCaps, PrefillPlan, PrefillSplits};
+use mlxcel_core::prefill_plan::{PrefillCaps, PrefillChunk, PrefillPlan, PrefillSplits};
 use mlxcel_core::{MlxArray, UniquePtr};
 
-use super::rollback::SpeculativeCapture;
-use super::{Qwen4ExpCache, Qwen4ExpLayerCache, Qwen4ExpModel};
+use super::rollback::{RollbackLog, SpeculativeCapture};
+use super::{Qwen4ExpCache, Qwen4ExpLayerCache, Qwen4ExpModel, attention_offset_of};
+use crate::models::mtp_prefill_capture::PrefillCapture;
 
 /// One layer's state in a DFlash burst.
 pub struct Qwen4ExpDFlashCache {
@@ -186,16 +193,100 @@ impl Qwen4ExpModel {
         input_ids: &MlxArray,
         caches: &mut [Qwen4ExpDFlashCache],
         taps: &[usize],
-        chunk: impl Into<mlxcel_core::prefill_plan::PrefillChunk>,
+        chunk: impl Into<PrefillChunk>,
         boundary: PrefillSplits,
         cancel: &AtomicBool,
     ) -> Option<Qwen4ExpDFlashOutput> {
+        let window = caches.first().and_then(|c| c.capture_tail);
+        self.dflash_prefill_pieces(
+            input_ids,
+            caches,
+            taps,
+            0,
+            chunk.into(),
+            boundary,
+            window,
+            cancel,
+            |_, _| None,
+            |_, _, _| {},
+        )
+    }
+
+    /// [`Self::dflash_prefill`] on a scheduler sequence's layer state, for the
+    /// prompt suffix `input_ids` that starts at prompt position `adopted` (an
+    /// adopted prompt-cache prefix, `0` for a cold prompt). The pieces are the
+    /// ones classic serving and the MTP adapter run
+    /// ([`Qwen4ExpModel::forward_prefill_split_with_streams_for_sequence`]),
+    /// `capture` copies the state at the scheduler's snapshot position as
+    /// that prefill does (issue #3922), and `window` keeps only the newest
+    /// that many prompt rows of each tap. Not speculative: clears the
+    /// sequence's rollback log.
+    ///
+    /// Used by: the server DFlash burst over scheduler-owned state
+    /// (`dflash_pooled`, issue #4421).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn dflash_prefill_for_sequence(
+        &self,
+        input_ids: &MlxArray,
+        seq_id: SequenceId,
+        state: &mut [LayerState],
+        taps: &[usize],
+        adopted: usize,
+        chunk: PrefillChunk,
+        boundary: PrefillSplits,
+        window: Option<usize>,
+        capture: Option<&PrefillCapture<'_>>,
+        cancel: &AtomicBool,
+    ) -> Option<Qwen4ExpDFlashOutput> {
+        self.with_rollback_log(Some(seq_id), RollbackLog::clear);
+        self.dflash_prefill_pieces(
+            input_ids,
+            state,
+            taps,
+            adopted,
+            chunk,
+            boundary,
+            window,
+            cancel,
+            |rows, caches| {
+                self.resolve_positions(Some(seq_id), 1, rows, attention_offset_of(caches))
+            },
+            |end, streams, caches| {
+                if let Some(capture) = capture.filter(|c| c.captures_at(end)) {
+                    // Materialize the piece before the copy, as classic
+                    // prefill evaluates the piece that ends on a snapshot
+                    // boundary.
+                    mlxcel_core::eval(streams);
+                    capture.take(end, caches);
+                }
+            },
+        )
+    }
+
+    /// The pieces of a DFlash prefill over any layer cache. `input_ids` are
+    /// the prompt tokens from position `adopted` on; `positions` gives a
+    /// piece's position ids (`None` for plain text positions) and
+    /// `after_piece` sees the state right after the piece ending at an
+    /// absolute prompt position.
+    #[allow(clippy::too_many_arguments)]
+    fn dflash_prefill_pieces<C: Qwen4ExpLayerCache>(
+        &self,
+        input_ids: &MlxArray,
+        caches: &mut [C],
+        taps: &[usize],
+        adopted: usize,
+        chunk: PrefillChunk,
+        boundary: PrefillSplits,
+        window: Option<usize>,
+        cancel: &AtomicBool,
+        positions: impl Fn(i32, &[C]) -> Option<UniquePtr<MlxArray>>,
+        after_piece: impl Fn(usize, &MlxArray, &mut [C]),
+    ) -> Option<Qwen4ExpDFlashOutput> {
         let shape = mlxcel_core::array_shape(input_ids);
         assert_eq!(shape[0], 1, "Qwen4-Exp DFlash prefill is B = 1");
-        let length = shape[1].max(0) as usize;
+        let length = adopted + shape[1].max(0) as usize;
         let caps = PrefillCaps::for_model(self, false);
-        let ranges = PrefillPlan::with_prefix(length, 0, boundary, chunk, caps).ranges();
-        let window = caches.first().and_then(|c| c.capture_tail);
+        let ranges = PrefillPlan::with_prefix(length, adopted, boundary, chunk, caps).ranges();
         let first_captured = window.map_or(0, |rows| length.saturating_sub(rows));
         let mut parts: Vec<Vec<UniquePtr<MlxArray>>> = taps.iter().map(|_| Vec::new()).collect();
         let mut logits = None;
@@ -205,21 +296,26 @@ impl Qwen4ExpModel {
             }
             #[cfg(test)]
             crate::models::prefill_test_support::record_prefill_forward(range.len());
-            let ids =
-                mlxcel_core::slice(input_ids, &[0, range.start as i32], &[1, range.end as i32]);
+            let ids = mlxcel_core::slice(
+                input_ids,
+                &[0, (range.start - adopted) as i32],
+                &[1, (range.end - adopted) as i32],
+            );
             // Rows of this piece inside the capture window.
             let keep = range.end.saturating_sub(first_captured.max(range.start));
             let piece_taps: &[usize] = if keep == 0 { &[] } else { taps };
             let mut layer_taps = LayerTaps::new(piece_taps, false, Some(keep as i32));
+            let position_ids = positions(range.len() as i32, caches);
             let streams = self.forward_hidden_streams_tapped(
                 &ids,
                 None,
                 caches,
-                None,
+                position_ids,
                 None,
                 Some(&mut layer_taps),
             );
             let captured = layer_taps.into_captured();
+            after_piece(range.end, &streams, caches);
             if index + 1 == ranges.len() {
                 let hidden = self.collapse_streams(&streams, false);
                 let s = mlxcel_core::array_shape(&hidden);
@@ -262,6 +358,36 @@ impl Qwen4ExpModel {
         caches: &mut [Qwen4ExpDFlashCache],
         taps: &[usize],
     ) -> Qwen4ExpDFlashOutput {
+        self.dflash_verify_on(input_ids, caches, taps, None)
+    }
+
+    /// [`Self::dflash_verify`] on a scheduler sequence's layer state. The
+    /// rollback capture travels in the output, as there; the sequence's
+    /// rollback log is cleared, because its entries describe the tail of the
+    /// sequence before this block.
+    ///
+    /// Used by: [`Qwen4ExpSequenceDFlashTarget`] (issue #4421).
+    pub(crate) fn dflash_verify_for_sequence(
+        &self,
+        input_ids: &MlxArray,
+        seq_id: SequenceId,
+        state: &mut [LayerState],
+        taps: &[usize],
+    ) -> Qwen4ExpDFlashOutput {
+        let shape = mlxcel_core::array_shape(input_ids);
+        let positions =
+            self.resolve_positions(Some(seq_id), shape[0], shape[1], attention_offset_of(state));
+        self.with_rollback_log(Some(seq_id), RollbackLog::clear);
+        self.dflash_verify_on(input_ids, state, taps, positions)
+    }
+
+    fn dflash_verify_on<C: Qwen4ExpLayerCache>(
+        &self,
+        input_ids: &MlxArray,
+        caches: &mut [C],
+        taps: &[usize],
+        position_ids: Option<UniquePtr<MlxArray>>,
+    ) -> Qwen4ExpDFlashOutput {
         let appended = mlxcel_core::array_shape(input_ids)[1];
         let mut layers = Vec::with_capacity(self.layers.len());
         let mut layer_taps = LayerTaps::new(taps, true, None);
@@ -269,7 +395,7 @@ impl Qwen4ExpModel {
             input_ids,
             None,
             caches,
-            None,
+            position_ids,
             Some(&mut layers),
             Some(&mut layer_taps),
         );
@@ -294,6 +420,18 @@ impl Qwen4ExpModel {
         out: &Qwen4ExpDFlashOutput,
         accepted: i32,
     ) {
+        self.dflash_rollback_on(caches, out, accepted);
+    }
+
+    /// [`Self::dflash_rollback`] over any layer cache.
+    ///
+    /// Used by: [`Self::dflash_rollback`], [`Qwen4ExpSequenceDFlashTarget`].
+    fn dflash_rollback_on<C: Qwen4ExpLayerCache>(
+        &self,
+        caches: &mut [C],
+        out: &Qwen4ExpDFlashOutput,
+        accepted: i32,
+    ) {
         let capture = out
             .capture
             .as_ref()
@@ -302,6 +440,232 @@ impl Qwen4ExpModel {
         if let Err(err) = self.rollback_speculative(caches, capture, keep) {
             panic!("Qwen4-Exp DFlash rollback failed: {err}");
         }
+    }
+}
+
+/// The drafter rows of a scheduler sequence's classic decode steps (issue
+/// #4421): while a DFlash burst waits for the classic run it handed to the
+/// scheduler, each decode step of its sequence captures the row the burst's
+/// own classic step would have captured, so the drafter's context has no
+/// hole when the burst resumes.
+pub(crate) struct DecodeTaps {
+    /// The drafter's `target_layer_ids`.
+    layers: Vec<usize>,
+    /// One `[1, 1, taps * hidden]` row per decode step, oldest first. Lazy:
+    /// a row is a side branch of a forward whose layer outputs were submitted
+    /// for evaluation, and it is evaluated with the draft that reads it.
+    rows: Vec<UniquePtr<MlxArray>>,
+}
+
+impl Qwen4ExpModel {
+    /// Capture the drafter rows of `seq_id`'s classic decode steps from now
+    /// on, at `layers`. Replaces a capture already running for the sequence.
+    ///
+    /// Used by: `BatchScheduler::begin_dflash_handback`.
+    pub(crate) fn start_decode_taps(&self, seq_id: SequenceId, layers: &[usize]) {
+        self.decode_taps.borrow_mut().insert(
+            seq_id,
+            DecodeTaps {
+                layers: layers.to_vec(),
+                rows: Vec::new(),
+            },
+        );
+    }
+
+    /// Decode steps captured for `seq_id` since [`Self::start_decode_taps`];
+    /// `0` when no capture is running.
+    pub(crate) fn decode_tap_rows(&self, seq_id: SequenceId) -> usize {
+        self.decode_taps
+            .borrow()
+            .get(&seq_id)
+            .map_or(0, |taps| taps.rows.len())
+    }
+
+    /// End the capture for `seq_id` and return its rows as one
+    /// `[1, steps, taps * hidden]` array, or `None` when no step was
+    /// captured.
+    ///
+    /// Used by: `BatchScheduler::resume_dflash_handback`, and to drop the
+    /// capture when the burst's session ends.
+    pub(crate) fn take_decode_taps(&self, seq_id: SequenceId) -> Option<UniquePtr<MlxArray>> {
+        let taps = self.decode_taps.borrow_mut().remove(&seq_id)?;
+        match taps.rows.len() {
+            0 => None,
+            1 => taps.rows.into_iter().next(),
+            _ => {
+                let refs: Vec<&MlxArray> = taps.rows.iter().map(|row| &**row).collect();
+                Some(mlxcel_core::concatenate_many(&refs, 1))
+            }
+        }
+    }
+
+    /// The tap layers of the capture running for `seq_id`, if any.
+    ///
+    /// Used by: `Qwen4ExpModel::forward_layer_state_hidden`.
+    pub(super) fn decode_tap_layers(&self, seq_id: SequenceId) -> Option<Vec<usize>> {
+        let taps = self.decode_taps.borrow();
+        if taps.is_empty() {
+            return None;
+        }
+        taps.get(&seq_id).map(|taps| taps.layers.clone())
+    }
+
+    /// One classic decode step that also records the drafter row: the plain
+    /// forward of [`Qwen4ExpModel::forward_hidden`] with the tap layers
+    /// collapsed on the side, which changes nothing the next layer reads.
+    /// The row is the one a prefill step captures ([`LayerTaps::record`] in
+    /// its plain form), which `dflash_verify_taps_match_chained_steps` holds
+    /// to a verify row's bytes.
+    ///
+    /// Used by: `Qwen4ExpModel::forward_layer_state_hidden`.
+    pub(super) fn forward_decode_step_tapped(
+        &self,
+        input_ids: &MlxArray,
+        caches: &mut [LayerState],
+        position_ids: Option<UniquePtr<MlxArray>>,
+        seq_id: SequenceId,
+        layers: &[usize],
+    ) -> UniquePtr<MlxArray> {
+        let mut layer_taps = LayerTaps::new(layers, false, None);
+        let streams = self.forward_hidden_streams_tapped(
+            input_ids,
+            None,
+            caches,
+            position_ids,
+            None,
+            Some(&mut layer_taps),
+        );
+        let captured = layer_taps.into_captured();
+        if captured.len() == layers.len()
+            && !captured.is_empty()
+            && let Some(taps) = self.decode_taps.borrow_mut().get_mut(&seq_id)
+        {
+            let refs: Vec<&MlxArray> = captured.iter().map(|h| &**h).collect();
+            taps.rows.push(mlxcel_core::concatenate_many(&refs, -1));
+        }
+        self.collapse_streams(&streams, false)
+    }
+}
+
+/// The captured tap layers of `out`, joined along the feature axis: the
+/// `[1, L, taps * hidden]` rows the drafter's `fc` reads.
+fn drafter_rows(out: &Qwen4ExpDFlashOutput) -> UniquePtr<MlxArray> {
+    assert!(
+        !out.hidden_states.is_empty(),
+        "Qwen4-Exp DFlash verify output must carry the captured tap layers"
+    );
+    let refs: Vec<&MlxArray> = out.hidden_states.iter().map(|h| &**h).collect();
+    mlxcel_core::concatenate_many(&refs, -1)
+}
+
+/// The DFlash target over one scheduler sequence's pool-owned layer state
+/// (issue #4421): the round loop's `caches` are the sequence's
+/// [`LayerState`] row, borrowed from the pool for the burst.
+///
+/// The forwards are the ones the burst-owned target runs, generic over the
+/// layer cache, so the verify block is the forward the exactness probe
+/// measures. What differs is who keeps the state: the prompt cache snapshots
+/// it and classic decode continues from it, so the run's last round is
+/// rolled back like every other
+/// ([`SpeculativeTarget::rolls_back_final_round`]).
+pub struct Qwen4ExpSequenceDFlashTarget<'a> {
+    model: &'a crate::vision::Qwen4ExpVLModel,
+    seq_id: SequenceId,
+}
+
+impl<'a> Qwen4ExpSequenceDFlashTarget<'a> {
+    pub fn new(model: &'a crate::vision::Qwen4ExpVLModel, seq_id: SequenceId) -> Self {
+        Self { model, seq_id }
+    }
+}
+
+impl SpeculativeTarget for Qwen4ExpSequenceDFlashTarget<'_> {
+    type Cache = LayerState;
+    type VerifyOut = Qwen4ExpDFlashOutput;
+
+    fn capture_layer_ids(&self) -> &[usize] {
+        // The drafter owns the list (`target_layer_ids`).
+        &[]
+    }
+
+    fn verify_forward(
+        &self,
+        verify_input: &MlxArray,
+        caches: &mut [Self::Cache],
+    ) -> Self::VerifyOut {
+        self.model
+            .text_model
+            .dflash_verify_for_sequence(verify_input, self.seq_id, caches, &[])
+    }
+
+    fn verify_forward_with_capture_layers(
+        &self,
+        verify_input: &MlxArray,
+        caches: &mut [Self::Cache],
+        capture_layer_ids: &[usize],
+    ) -> Self::VerifyOut {
+        self.model.text_model.dflash_verify_for_sequence(
+            verify_input,
+            self.seq_id,
+            caches,
+            capture_layer_ids,
+        )
+    }
+
+    /// The prompt in one plain pass; the server burst runs
+    /// [`Qwen4ExpModel::dflash_prefill_for_sequence`] with the classic
+    /// partition instead.
+    fn prefill_forward_with_capture_layers(
+        &self,
+        verify_input: &MlxArray,
+        caches: &mut [Self::Cache],
+        capture_layer_ids: &[usize],
+    ) -> Self::VerifyOut {
+        self.model
+            .text_model
+            .dflash_prefill_for_sequence(
+                verify_input,
+                self.seq_id,
+                caches,
+                capture_layer_ids,
+                0,
+                PrefillChunk::from(0),
+                PrefillSplits::NONE,
+                None,
+                None,
+                &AtomicBool::new(false),
+            )
+            .expect("never cancelled")
+    }
+
+    /// As the burst-owned target: the policy chooses among the probed widths
+    /// and a one-row classic step.
+    fn adapts_over_probed_widths(&self) -> bool {
+        true
+    }
+
+    fn rolls_back_final_round(&self) -> bool {
+        true
+    }
+
+    fn rollback_partial(
+        &self,
+        caches: &mut [Self::Cache],
+        verify_out: &Self::VerifyOut,
+        accepted: i32,
+        _block_size: i32,
+    ) {
+        self.model
+            .text_model
+            .dflash_rollback_on(caches, verify_out, accepted);
+    }
+
+    fn concat_hidden_for_drafter(&self, verify_out: &Self::VerifyOut) -> UniquePtr<MlxArray> {
+        drafter_rows(verify_out)
+    }
+
+    fn verify_logits<'b>(&self, verify_out: &'b Self::VerifyOut) -> &'b MlxArray {
+        &verify_out.logits
     }
 }
 
@@ -380,12 +744,7 @@ impl SpeculativeTarget for crate::vision::Qwen4ExpVLModel {
     }
 
     fn concat_hidden_for_drafter(&self, verify_out: &Self::VerifyOut) -> UniquePtr<MlxArray> {
-        assert!(
-            !verify_out.hidden_states.is_empty(),
-            "Qwen4-Exp DFlash verify output must carry the captured tap layers"
-        );
-        let refs: Vec<&MlxArray> = verify_out.hidden_states.iter().map(|h| &**h).collect();
-        mlxcel_core::concatenate_many(&refs, -1)
+        drafter_rows(verify_out)
     }
 
     fn verify_logits<'a>(&self, verify_out: &'a Self::VerifyOut) -> &'a MlxArray {
@@ -400,3 +759,7 @@ mod tests;
 #[cfg(test)]
 #[path = "qwen4_exp_dflash_checkpoint_tests.rs"]
 mod checkpoint_tests;
+
+#[cfg(test)]
+#[path = "qwen4_exp_dflash_sequence_tests.rs"]
+mod sequence_tests;

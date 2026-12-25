@@ -80,9 +80,12 @@ impl BatchScheduler {
     /// captured the prompt end (#4228, #4337: `store_burst_prefill_capture`
     /// records it). Such a request on an MTP target that takes no capture,
     /// detached-KV families and `MLXCEL_PROMPT_CACHE_DECODED_TAIL=1` keep the
-    /// end-of-generation entry. A DFlash burst stores none on any family: it
-    /// runs over caches of its own, so its pool entry reads offset 0 and the
-    /// donation below is declined (issue #4401).
+    /// end-of-generation entry. A DFlash burst over caches of its own stores
+    /// none: its pool entry reads offset 0 and the donation below is declined
+    /// (issue #4401). The Qwen4-35B-A3B burst off Metal runs over the pool
+    /// entry itself (issue #4421) and follows the rules above, as an MTP burst
+    /// on that family does; so does a row such a burst handed to the decode
+    /// batch, which `finalize_completed` donates through here.
     pub(super) fn donate_finished_burst_cache(
         &mut self,
         seq_id: SequenceId,
@@ -172,8 +175,9 @@ impl BatchScheduler {
     /// `burst_boundary_captured`, so it does not log. Neither does a turn
     /// whose adopted prompt-cache prefix already covers the boundary
     /// (`prompt_cache_boundary_adopted`, issue #4401), such as one that
-    /// resumed from the #1144 warm-up entry. The B>1 batched burst,
-    /// the DFlash burst and the other drafter targets capture nothing, and the
+    /// resumed from the #1144 warm-up entry. The B>1 batched burst, a
+    /// DFlash burst over caches of its own (every target but Qwen4-35B-A3B
+    /// off Metal, issue #4421) and the other drafter targets capture nothing, and the
     /// turn's end-of-generation entry
     /// is not stored either (#3934, the #3040 rule), so the next chat turn
     /// resumes only from a boundary snapshot an earlier request stored, or

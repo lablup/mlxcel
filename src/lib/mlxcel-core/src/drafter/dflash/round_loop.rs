@@ -261,6 +261,21 @@ pub trait SpeculativeTarget {
         self.verify_forward_with_capture_layers(input, caches, capture_layer_ids)
     }
 
+    /// Whether the round loop also rolls back the rejected rows of the round
+    /// a run ends on (issue #4421).
+    ///
+    /// A run that ends inside a round (an EOS token, the emission budget, the
+    /// observer's `Break`) leaves that round's verify rows in `caches`; the
+    /// default skips the rollback, because a burst that owns its caches drops
+    /// them next. A target that runs over state someone else keeps (the
+    /// scheduler's per-sequence layer state, which the prompt cache snapshots
+    /// and classic decode continues from) says `true`: the loop then keeps the
+    /// bonus row and one row per token the round emitted before the last, so
+    /// the state holds exactly what classic decode would have forwarded.
+    fn rolls_back_final_round(&self) -> bool {
+        false
+    }
+
     /// Rewind the target's caches to the accepted-prefix position.
     ///
     /// Called only when `accepted < block_size - 1`. The implementation
@@ -492,6 +507,48 @@ pub struct DFlashGenerator {
     /// at an unprobed width, so the loop finishes the remaining tokens with
     /// classic steps instead. `None` keeps every width, as before.
     probed_widths: Option<Vec<usize>>,
+    /// Hand a classic run to the caller instead of running it in the loop
+    /// ([`Self::set_classic_handoff`], issue #4421).
+    classic_handoff: bool,
+    /// The loop state of a run that handed a classic run to the caller, kept
+    /// for [`Self::resume_observed`].
+    suspended: Option<Box<LoopState>>,
+}
+
+/// A classic run the round loop hands to its caller (issue #4421): the
+/// caller decodes [`Self::steps`] tokens with its own decode step, starting
+/// from the last token the run emitted, on the state the run was given, and
+/// captures for each step the hidden row the drafter reads
+/// ([`SpeculativeTarget::concat_hidden_for_drafter`] of a one-row forward).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClassicHandoff {
+    /// Classic steps the caller runs.
+    pub steps: usize,
+    /// Whether the loop wants the sequence back after those steps
+    /// ([`DFlashGenerator::resume_observed`]). `false` when the steps are the
+    /// rest of the emission budget.
+    pub resumes: bool,
+}
+
+/// Fewest classic steps worth handing to the caller. Below it the run stays
+/// in the loop: the first classic run of a policy over probed widths is
+/// three steps that only time a decode step.
+pub(crate) const HANDOFF_MIN_STEPS: usize = 4;
+
+/// What the round loop carries from one round to the next.
+struct LoopState {
+    width_controller: Option<BlockThroughputController>,
+    width_policy: Option<super::width_policy::ExpectedThroughputWidth>,
+    sampler_state: Option<crate::sampling::SamplerState>,
+    first_bonus: i32,
+    bonus: i32,
+    /// Committed target hidden rows the drafter has not consumed yet.
+    hidden: UniquePtr<MlxArray>,
+    emitted: usize,
+    logprobs: Vec<Option<crate::sampling::TokenLogprobData>>,
+    diagnostics: DFlashDiagnostics,
+    capture_layer_ids: Vec<usize>,
+    decode_start: Instant,
 }
 
 impl DFlashGenerator {
@@ -522,7 +579,56 @@ impl DFlashGenerator {
             prompt_len: None,
             first_context_start: 0,
             probed_widths: None,
+            classic_handoff: false,
+            suspended: None,
         }
+    }
+
+    /// Hand classic runs to the caller (issue #4421).
+    ///
+    /// When the width policy asks for a classic run long enough to be worth
+    /// it, a greedy run without logprobs then returns from
+    /// [`Self::run_observed`] with [`DFlashRunOutput::handoff`] set instead
+    /// of running the steps itself, and waits for
+    /// [`Self::resume_observed`]. The caller owns a decode step that is
+    /// faster than a one-row verify forward with a rollback capture (the
+    /// scheduler's decode tick), runs it over the same state, and captures
+    /// the drafter's hidden row of every step, so the drafter's context is
+    /// the one the loop's own classic steps would have built. Off by
+    /// default: the loop then runs every classic step itself, as before.
+    pub fn set_classic_handoff(&mut self, enabled: bool) {
+        self.classic_handoff = enabled;
+    }
+
+    /// Whether a run handed a classic run to the caller and waits for
+    /// [`Self::resume_observed`].
+    pub fn is_suspended(&self) -> bool {
+        self.suspended.is_some()
+    }
+
+    /// End a suspended run without resuming it: the caller decoded the rest
+    /// of the request, or keeps the sequence, after `classic_steps` tokens of
+    /// its own in `classic_ms`. Returns the run's diagnostics with those
+    /// steps counted, or `None` when no run is suspended.
+    pub fn abandon_suspended(
+        &mut self,
+        classic_steps: usize,
+        classic_ms: f64,
+    ) -> Option<DFlashDiagnostics> {
+        let state = self.suspended.take()?;
+        let mut diagnostics = state.diagnostics;
+        diagnostics.rounds += classic_steps;
+        diagnostics.classic_steps += classic_steps;
+        diagnostics.zero_accept_rounds += classic_steps;
+        diagnostics.handed_classic_steps += classic_steps;
+        diagnostics.handed_classic_time_ms += classic_ms;
+        diagnostics.emitted_tokens = self.generated_tokens.len() + classic_steps;
+        diagnostics.total_decode_time_ms = state.decode_start.elapsed().as_secs_f64() * 1000.0;
+        if let Some(policy) = &state.width_policy {
+            tracing::debug!(policy = %policy.summary(), "DFlash acceptance-aware verify width");
+        }
+        self.reset_run_state();
+        Some(diagnostics)
     }
 
     /// Restrict verify rounds to the widths the exactness gate measured
@@ -700,8 +806,16 @@ pub struct DFlashRunOutput {
     /// responsibility (the loop runs after prefill).
     pub stats: GenerationStats,
     /// Acceptance counters and per-phase timings for real-model
-    /// performance diagnosis.
+    /// performance diagnosis. Cumulative over the whole run, the segments
+    /// before a [`Self::handoff`] included.
     pub diagnostics: DFlashDiagnostics,
+    /// `Some` when the run stopped to hand a classic run to the caller
+    /// ([`DFlashGenerator::set_classic_handoff`], issue #4421). The run is
+    /// then not over: [`Self::tokens`], [`Self::logprobs`] and
+    /// [`Self::accept_lens`] are empty and arrive with the output of the
+    /// final [`DFlashGenerator::resume_observed`]. The observer has seen
+    /// every token emitted so far.
+    pub handoff: Option<ClassicHandoff>,
 }
 
 /// Acceptance counters and per-phase timings for one B=1 DFlash run.
@@ -733,6 +847,11 @@ pub struct DFlashDiagnostics {
     /// Rounds the acceptance-aware width policy ran as a one-row classic
     /// decode step, with no draft (issue #3410). Counted in [`Self::rounds`].
     pub classic_steps: usize,
+    /// Of [`Self::classic_steps`], the ones the caller ran with its own
+    /// decode step after a [`ClassicHandoff`] (issue #4421).
+    pub handed_classic_steps: usize,
+    /// Wall time of the handed classic steps, as the caller reported it.
+    pub handed_classic_time_ms: f64,
     /// Time spent binding/resetting the drafter at the start of the run.
     pub bind_reset_time_ms: f64,
     /// Time spent inside drafter `draft_block`.
@@ -898,7 +1017,7 @@ impl DFlashGenerator {
         }
         let bind_reset_time = bind_reset_start.elapsed();
 
-        let mut diagnostics = DFlashDiagnostics {
+        let diagnostics = DFlashDiagnostics {
             block_size: self.block_size,
             bind_reset_time_ms: bind_reset_time.as_secs_f64() * 1000.0,
             ..DFlashDiagnostics::default()
@@ -918,6 +1037,7 @@ impl DFlashGenerator {
                 accept_lens: Vec::new(),
                 stats: build_zero_stats(),
                 diagnostics,
+                handoff: None,
             });
         }
 
@@ -960,7 +1080,7 @@ impl DFlashGenerator {
         // width, each round's width maximizes expected tokens per measured
         // millisecond, down to a one-row classic step when no draft pays.
         let adaptive = super::width_policy::adaptive_width_enabled() && block_size_cfg > 1;
-        let mut width_policy = if !adaptive {
+        let width_policy = if !adaptive {
             None
         } else if target.exact_at_every_verify_width() {
             Some(super::width_policy::ExpectedThroughputWidth::new(
@@ -998,25 +1118,159 @@ impl DFlashGenerator {
         if width_policy.is_some() {
             width_controller = None;
         }
+        self.drive(
+            target,
+            caches,
+            LoopState {
+                width_controller,
+                width_policy,
+                sampler_state: None,
+                first_bonus,
+                bonus: first_bonus,
+                hidden: first_hidden,
+                // `emitted` counts ALL tokens the caller will see, including
+                // `first_bonus`, which is emitted before the loop.
+                emitted: 1,
+                logprobs: Vec::new(),
+                diagnostics,
+                capture_layer_ids,
+                decode_start,
+            },
+            eos_token_ids,
+            max_tokens,
+            cancel,
+            logprobs_config,
+            observer,
+        )
+    }
+
+    /// Continue a run that handed a classic run to the caller
+    /// ([`DFlashRunOutput::handoff`], issue #4421).
+    ///
+    /// `classic_tokens` are the tokens the caller's decode step produced
+    /// after the last token the run emitted, in order, `classic_rows` the
+    /// drafter's hidden row of each of those steps (`[1, steps, dim]`, the
+    /// rows [`SpeculativeTarget::concat_hidden_for_drafter`] gives for the
+    /// same one-row forwards), and `classic_ms` the time the steps took.
+    /// `caches` hold every one of the tokens except the last, the state a
+    /// classic step leaves; the last is the next bonus. The observer is not
+    /// shown these tokens: the caller streamed them.
+    ///
+    /// # Errors
+    /// [`DrafterError::DraftFailed`] when no run is suspended, when
+    /// `classic_tokens` is empty (the caller decodes at least one token
+    /// before it resumes), or when `classic_rows` does not hold one row per
+    /// token. The run stays suspended in the last two cases, so the caller
+    /// can end it with [`Self::abandon_suspended`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume_observed<T: SpeculativeTarget>(
+        &mut self,
+        target: &T,
+        caches: &mut [T::Cache],
+        classic_tokens: &[i32],
+        classic_rows: UniquePtr<MlxArray>,
+        classic_ms: f64,
+        eos_token_ids: &[i32],
+        max_tokens: usize,
+        cancel: &AtomicBool,
+        logprobs_config: &crate::sampling::LogprobsConfig,
+        observer: &mut RoundObserver<'_>,
+    ) -> Result<DFlashRunOutput, DrafterError> {
+        if self.suspended.is_none() {
+            return Err(DrafterError::DraftFailed {
+                reason: "DFlash round loop resumed without a suspended run".to_string(),
+            });
+        }
+        let Some(&last) = classic_tokens.last() else {
+            return Err(DrafterError::DraftFailed {
+                reason: "DFlash round loop resumed without a classic token".to_string(),
+            });
+        };
+        let ran = classic_tokens.len();
+        let rows = if classic_rows.is_null() {
+            Vec::new()
+        } else {
+            ffi::array_shape(&classic_rows)
+        };
+        if rows.len() != 3 || rows[0] != 1 || rows[1] as usize != ran {
+            return Err(DrafterError::DraftFailed {
+                reason: format!(
+                    "DFlash round loop resumed with hidden rows of shape {rows:?} for {ran} \
+                     classic tokens"
+                ),
+            });
+        }
+        let mut state = *self.suspended.take().expect("checked above");
+        self.generated_tokens.extend_from_slice(classic_tokens);
+        self.accept_lens.extend(std::iter::repeat_n(0, ran));
+        state.emitted += ran;
+        state.bonus = last;
+        state.diagnostics.rounds += ran;
+        state.diagnostics.classic_steps += ran;
+        state.diagnostics.zero_accept_rounds += ran;
+        state.diagnostics.handed_classic_steps += ran;
+        state.diagnostics.handed_classic_time_ms += classic_ms;
+        if let Some(policy) = &mut state.width_policy {
+            let step_ms = policy.classic_cost_sample(ran, classic_ms, None);
+            policy.record_classic_steps(ran, step_ms);
+        }
+        // The rows of the handed steps follow the ones the run had not
+        // drafted from yet, as the rows of the loop's own classic steps do.
+        state.hidden = if state.hidden.is_null() {
+            classic_rows
+        } else {
+            crate::concatenate(&state.hidden, &classic_rows, 1)
+        };
+        self.drive(
+            target,
+            caches,
+            state,
+            eos_token_ids,
+            max_tokens,
+            cancel,
+            logprobs_config,
+            observer,
+        )
+    }
+
+    /// The round loop proper, from `state` to the end of the run or to a
+    /// [`ClassicHandoff`].
+    #[allow(clippy::too_many_arguments)]
+    fn drive<T: SpeculativeTarget>(
+        &mut self,
+        target: &T,
+        caches: &mut [T::Cache],
+        state: LoopState,
+        eos_token_ids: &[i32],
+        max_tokens: usize,
+        cancel: &AtomicBool,
+        logprobs_config: &crate::sampling::LogprobsConfig,
+        observer: &mut RoundObserver<'_>,
+    ) -> Result<DFlashRunOutput, DrafterError> {
+        let LoopState {
+            mut width_controller,
+            mut width_policy,
+            mut sampler_state,
+            first_bonus,
+            mut bonus,
+            // Committed target hidden rows the drafter has not consumed yet:
+            // the last drafted round's accepted rows, then one row per
+            // classic step.
+            mut hidden,
+            mut emitted,
+            // Per-token logprobs, index-aligned with `self.generated_tokens`
+            // (which EXCLUDES the first bonus, whose logprob is the caller's
+            // responsibility). Stays empty when logprobs are disabled.
+            mut logprobs,
+            mut diagnostics,
+            capture_layer_ids,
+            decode_start,
+        } = state;
+        let block_size_cfg = self.block_size as usize;
         let reproducible = stream_must_reproduce(&self.sampler);
         let sampled_verify =
             super::sampled_verify::uses_sampled_verify(self.drafter.as_ref(), &self.sampler);
-        let mut sampler_state = None;
-        let mut bonus = first_bonus;
-        // Committed target hidden rows the drafter has not consumed yet: the
-        // last drafted round's accepted rows, then one row per classic step.
-        let mut hidden: UniquePtr<MlxArray> = first_hidden;
         let mut classic_hidden: Vec<UniquePtr<MlxArray>> = Vec::new();
-        // `emitted` counts ALL tokens the caller will see, including
-        // `first_bonus`. The round-loop body has already advanced
-        // `emitted` from 0 → 1 conceptually (the first bonus is
-        // emitted before we enter the loop).
-        let mut emitted: usize = 1;
-        // Per-token logprobs, index-aligned with `self.generated_tokens`
-        // (which EXCLUDES the first bonus — that token's logprob is the
-        // caller's responsibility). Stays empty (no allocation) when
-        // logprobs are disabled.
-        let mut logprobs: Vec<Option<crate::sampling::TokenLogprobData>> = Vec::new();
 
         loop {
             if emitted >= max_tokens {
@@ -1076,6 +1330,56 @@ impl DFlashGenerator {
                         .map_or(1, |p| p.classic_run_len())
                         .min(max_tokens - emitted)
                 };
+                // Hand the run to the caller's decode step when it is long
+                // enough (issue #4421). The caller's sampler and logprobs are
+                // its own, so only a greedy run without logprobs is handed;
+                // the first classic run of a policy stays here, because it
+                // times the step the policy compares drafted rounds against.
+                if self.classic_handoff
+                    && !sampled_verify
+                    && !logprobs_config.enabled
+                    && steps >= HANDOFF_MIN_STEPS
+                    && (unprobed
+                        || width_policy
+                            .as_ref()
+                            .is_some_and(|policy| policy.classic_step_measured()))
+                {
+                    // The rows the drafter has not read yet wait with the run.
+                    if !classic_hidden.is_empty() {
+                        let mut rows: Vec<&MlxArray> = hidden.as_ref().into_iter().collect();
+                        rows.extend(classic_hidden.iter().map(|row| &**row));
+                        hidden = crate::concatenate_many(&rows, 1);
+                    }
+                    diagnostics.emitted_tokens = self.generated_tokens.len();
+                    diagnostics.total_decode_time_ms =
+                        decode_start.elapsed().as_secs_f64() * 1000.0;
+                    let handoff = ClassicHandoff {
+                        steps,
+                        resumes: !unprobed,
+                    };
+                    let reported = diagnostics.clone();
+                    self.suspended = Some(Box::new(LoopState {
+                        width_controller,
+                        width_policy,
+                        sampler_state,
+                        first_bonus,
+                        bonus,
+                        hidden,
+                        emitted,
+                        logprobs,
+                        diagnostics,
+                        capture_layer_ids,
+                        decode_start,
+                    }));
+                    return Ok(DFlashRunOutput {
+                        tokens: Vec::new(),
+                        logprobs: Vec::new(),
+                        accept_lens: Vec::new(),
+                        stats: build_zero_stats(),
+                        diagnostics: reported,
+                        handoff: Some(handoff),
+                    });
+                }
                 let run = super::classic_steps::run_classic_steps(
                     target,
                     caches,
@@ -1345,6 +1649,16 @@ impl DFlashGenerator {
                 &logprobs[seen_logprobs..],
             )
             .is_break();
+            // The round the run ends on: the bonus row and one row per token
+            // emitted before the last stay, for a target whose state outlives
+            // the run (issue #4421).
+            let ending = ended || emitted >= max_tokens;
+            let kept = self.generated_tokens.len() - seen;
+            if ending && kept < bs && kept > 0 && target.rolls_back_final_round() {
+                let phase_start = Instant::now();
+                target.rollback_partial(caches, &verify_out, kept as i32 - 1, bs as i32);
+                diagnostics.rollback_time_ms += phase_start.elapsed().as_secs_f64() * 1000.0;
+            }
             if ended {
                 break;
             }
@@ -1437,6 +1751,7 @@ impl DFlashGenerator {
             accept_lens: std::mem::take(&mut self.accept_lens),
             stats,
             diagnostics,
+            handoff: None,
         })
     }
 }
@@ -1558,6 +1873,10 @@ fn tokens_per_second(tokens: usize, elapsed: Duration) -> f64 {
         0.0
     }
 }
+
+#[cfg(test)]
+#[path = "round_loop_handoff_tests.rs"]
+mod handoff_tests;
 
 #[cfg(test)]
 mod tests {

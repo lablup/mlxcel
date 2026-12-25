@@ -261,6 +261,7 @@ fn run_window(
     let Ok(ended) = try_run_burst_batched(
         BurstContext {
             layer_state: None,
+            classic_handoff: false,
             model: sched.engine.model(),
             tokenizer: &tokenizer,
             drafter_slot: &mut sched.speculative_drafter_slot,

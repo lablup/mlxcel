@@ -214,6 +214,7 @@ impl BatchScheduler {
             // and nothing waiting for a slot grant (issue #746).
             speculative_slice: None,
             speculative_slice_yielded: false,
+            dflash_handback: None,
             speculative_slice_backlog: std::collections::VecDeque::new(),
             speculative_slice_grant_slices: 0,
             speculative_slice_grant_budget: 0,

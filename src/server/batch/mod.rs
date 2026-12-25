@@ -31,6 +31,9 @@ mod active;
 /// bursts (issue #1339): `DFlashTargetModel`, its per-family impls and the
 /// generic target drivers.
 pub(crate) mod dflash_batched_width;
+/// The B = 1 DFlash burst over a sequence's scheduler-owned layer state
+/// (issue #4421): adopted prefixes and the classic handoff.
+pub(crate) mod dflash_pooled;
 pub(crate) mod dflash_rows;
 pub(crate) mod dflash_target;
 /// The server side of the shared post-sample finish step (#2168): the
