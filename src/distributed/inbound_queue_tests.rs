@@ -256,7 +256,7 @@ async fn a_push_without_room_waits() {
     for (bytes, first) in [(MAX_FRAME, Some(0)), (3 * MAX_FRAME, None)] {
         let queue = InboundQueue::new(MAX_FRAME);
         let progress = PeerProgress::default();
-        for id in first {
+        if let Some(id) = first {
             assert!(soon("push", push(&queue, &progress, 1, id, MAX_FRAME)).await);
         }
         let mut second = std::pin::pin!(push(&queue, &progress, 1, 1, bytes));
