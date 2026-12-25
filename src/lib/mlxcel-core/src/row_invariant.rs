@@ -53,6 +53,13 @@
 //! of at most 7 rows, and causal attention into single rows over the keys
 //! that row's decode step reads. The shared mask builders leave the mask out
 //! there, so families that build it once per forward reach that attention.
+//!
+//! [`decode_step_linear`] and [`decode_step_dense`] are the same idea for a
+//! family that opts in from its own verify forward without the switch (Muse
+//! Glimmer's DFlash verify and Inkling 2's DSpark verify, issue #4419): a
+//! block's quantized products in groups of at most 7 rows and its dense ones
+//! through [`crate::gemv_rows`]. They read no scope; the caller decides when
+//! a forward is a CUDA verify block ([`on_cuda`]).
 
 use crate::layers::UnifiedLinear;
 use crate::{MlxArray, UniquePtr, dtype, ffi};
@@ -414,7 +421,8 @@ pub fn in_row_chunks(
 /// - a dense layer through [`crate::gemv_rows::try_linear`] (one weight read
 ///   for 2 to 16 rows with the one-row `gemv`'s arithmetic), one row at a
 ///   time where that kernel does not apply;
-/// - anything else one row at a time.
+/// - anything else, and a quantized layer with an active runtime LoRA term
+///   (a dense product inside its forward), one row at a time.
 ///
 /// The rows are flattened first, so a `[B, L, K]` block is `B * L` rows of
 /// one product and MLX's batch folding does not move the kernel boundary.
@@ -431,6 +439,11 @@ pub fn decode_step_linear(layer: &UnifiedLinear, x: &MlxArray) -> UniquePtr<MlxA
     }
     let forward = |rows: &MlxArray| layer.forward(rows);
     match layer {
+        // A runtime LoRA term is a dense product inside the layer's forward,
+        // which several rows would take off the one-row `gemv`.
+        UnifiedLinear::Quantized { .. } if layer.has_active_runtime_lora() => {
+            in_row_chunks(x, 1, forward)
+        }
         UnifiedLinear::Quantized { .. } => in_row_chunks(x, QMV_ROWS, forward),
         UnifiedLinear::Regular(_) => {
             crate::gemv_rows::try_linear(layer, x).unwrap_or_else(|| in_row_chunks(x, 1, forward))

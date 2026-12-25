@@ -83,8 +83,8 @@ fn real_checkpoint_probe_passes_at_the_dspark_width() {
         std::env::var("INKLING2_DIAG_MODEL").unwrap_or_else(|_| "models/inkling-2-mini".into());
     if !std::path::Path::new(&path).join("config.json").exists() {
         assert!(
-            std::env::var("MLXCEL_REQUIRE_MODELS").is_err(),
-            "{path} is not present"
+            !std::env::var("MLXCEL_REQUIRE_MODELS").is_ok_and(|v| v != "0"),
+            "MLXCEL_REQUIRE_MODELS is set: {path} is not present"
         );
         eprintln!("skipping: {path} is not present");
         return;

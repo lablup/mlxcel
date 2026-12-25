@@ -215,6 +215,13 @@ fn wide_quantized_verify_matches_the_decode_chain_on_cuda() {
 /// Issue #4419: the same for the dense decoder (the bf16 checkpoint), from
 /// the assistant's 4 rows up. A dense `matmul` of several rows leaves the
 /// one-row `gemv` on CUDA; the verify block runs `gemv_rows` instead.
+///
+/// This holds the `gemv_rows` route to the chain; it does not fail without
+/// it, because at this model's 64-wide products the kernels happen to round
+/// alike. The difference needs wider products: the real bf16 checkpoint
+/// (`real_checkpoint_probe_passes_at_the_drafter_widths`, 140626 of 404096
+/// logit bytes at width 4 without the route) and, without a checkpoint,
+/// `decode_step_linear_rows_match_one_row_forwards_on_cuda` in `mlxcel-core`.
 #[test]
 fn dense_verify_matches_the_decode_chain_on_cuda() {
     let _guard = mlx_test_guard();
@@ -435,8 +442,8 @@ fn real_checkpoint_probe_passes_at_the_drafter_widths() {
         .unwrap_or_else(|_| "models/muse-glimmer-30b-4bit".to_string());
     if !std::path::Path::new(&path).join("config.json").exists() {
         assert!(
-            std::env::var("MLXCEL_REQUIRE_MODELS").is_err(),
-            "{path} is not present"
+            !std::env::var("MLXCEL_REQUIRE_MODELS").is_ok_and(|v| v != "0"),
+            "MLXCEL_REQUIRE_MODELS is set: {path} is not present"
         );
         eprintln!("skipping: {path} is not present");
         return;
