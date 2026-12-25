@@ -979,7 +979,8 @@ fn networked_decode_drains_live_requests_on_framing_error() {
 
 fn check_networked_decode(bad_frame: bool) {
     use crate::distributed::disaggregated::serving_protocol::{
-        DecodeMetaFrame, ResultFrame, ResultPhase, control_parts, sampling_to_serializable,
+        DecodeMetaFrame, ResultFrame, ResultPhase, RouterEpoch, control_parts,
+        sampling_to_serializable,
     };
     let _runtime = crate::initialize_runtime();
     let dir = repo_model_dir(QWEN3_DIR);
@@ -1006,7 +1007,9 @@ fn check_networked_decode(bad_frame: bool) {
         let client = MockTransport::new("client".into(), router.clone(), Default::default()).await;
         let transport = MockTransport::new("decode".into(), router, Default::default()).await;
         let decode = ServingCoordinator::new(ServingMode::DecodeOnly, Box::new(transport), "");
+        let router_epoch = RouterEpoch::for_tests(9);
         let metadata = |id: usize| DecodeMetaFrame {
+            router_epoch,
             request_id: id as u64,
             max_tokens: budgets.get(id).copied().unwrap_or(4),
             sampling: sampling_to_serializable(&SamplingConfig::greedy()),
@@ -1039,6 +1042,7 @@ fn check_networked_decode(bad_frame: bool) {
                 let (_, payload) = control_parts(message).unwrap();
                 let result = ResultFrame::decode(&payload).unwrap();
                 let id = result.request_id as usize;
+                assert_eq!(result.router_epoch, router_epoch);
                 assert_eq!(result.phase, ResultPhase::Continuation);
                 if id >= budgets.len() {
                     assert!(bad_frame && result.done && result.error.is_some());

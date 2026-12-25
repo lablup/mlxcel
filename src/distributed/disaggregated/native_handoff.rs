@@ -18,10 +18,14 @@ use super::handoff_parts::{
     Assembly, OffLoop, Outgoing, PART_BYTES, Payload, frame_payload, part_payload,
 };
 use super::nixl::{self, Policy, Profile};
-use super::serving_protocol::{DecodeMetaFrame, PrefillRequestFrame, ResultFrame, ResultPhase};
+use super::serving_protocol::{
+    DecodeMetaFrame, PrefillRequestFrame, RequestHead, RequestKey, ResultFrame, ResultPhase,
+    RouterEpoch, cancelled_request, warn_undecodable_request,
+};
 use super::source::{self, Pace, Source, SourceLimit};
 use crate::distributed::handshake_warn::{HandshakeWarnClass, handshake_warn_allowed};
 use crate::distributed::kv_cache_serde::CacheIngestLimits;
+use crate::distributed::peer_identity::same_address;
 use crate::distributed::pending_handshakes::source_share;
 use crate::distributed::tcp_transport::TcpTransportConfig;
 use crate::distributed::transport::{Received, Transport, TransportMessage};
@@ -35,7 +39,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Hash, Eq, PartialEq)]
 pub(super) struct Request {
-    pub router_epoch: u128,
+    pub router_epoch: RouterEpoch,
     pub id: u64,
     pub tenant: [u8; 32],
 }
@@ -687,7 +691,6 @@ impl Reservations {
             || offer.model_layout != self.model_layout
             || peer.is_empty()
             || offer.attempt == 0
-            || offer.request.router_epoch == 0
             || offer.prompt_tokens == 0
             || offer.payload_bytes == 0
             || offer.payload_bytes > limit.min(self.byte_limit)
@@ -827,7 +830,7 @@ fn no_slot(offer: &Offer, waited: u32) -> Control {
     }
 }
 
-const OP: &str = "serve.native_handoff.v1";
+pub(super) const OP: &str = "serve.native_handoff.v1";
 pub(super) const OFFER_TTL_MS: u64 = 58_000;
 const MAX_CONTROL: usize = 16 * 1024;
 
@@ -1156,7 +1159,134 @@ impl Reservations {
     }
 }
 
-pub(super) type Inbox = VecDeque<(String, TransportMessage)>;
+/// Largest request a prefill node takes, in bytes of its JSON. The largest one a
+/// router sends is about 31 MiB: its 2 MiB HTTP body holds at most 2 Mi tokens of up
+/// to 7 bytes each, and a bias on every token of a 262,144 token vocabulary takes up
+/// to 67 bytes each. A prompt of 128 Ki tokens without a bias is under 1 MiB.
+const MAX_REQUEST: usize = 64 << 20;
+/// Requests that wait while a handoff runs, and their bytes together: 4 MiB each if
+/// all places are taken.
+const MAX_QUEUED: usize = 64;
+const MAX_QUEUED_BYTES: usize = 256 << 20;
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct InboxLimits {
+    pub request: usize,
+    pub total: usize,
+}
+
+impl Default for InboxLimits {
+    fn default() -> Self {
+        Self {
+            request: MAX_REQUEST,
+            total: MAX_QUEUED_BYTES,
+        }
+    }
+}
+
+impl InboxLimits {
+    /// Why a request of `bytes` bytes is not taken, whether the node is idle or not.
+    pub fn refuses(self, bytes: usize) -> Option<&'static str> {
+        (bytes > self.request).then_some("the request is too large for the prefill node")
+    }
+}
+
+/// The requests that reached a prefill node while a handoff ran.
+#[derive(Default)]
+pub(super) struct Inbox {
+    frames: VecDeque<(String, TransportMessage)>,
+    bytes: usize,
+    limits: InboxLimits,
+}
+
+impl Inbox {
+    pub fn new(limits: InboxLimits) -> Self {
+        Self {
+            limits,
+            ..Self::default()
+        }
+    }
+
+    /// Queue a request, or give it back with the reason of its refusal.
+    fn push(
+        &mut self,
+        from: &str,
+        frame: TransportMessage,
+    ) -> Result<(), (TransportMessage, &'static str)> {
+        let bytes = frame.payload_size();
+        if let Some(why) = self.limits.refuses(bytes) {
+            return Err((frame, why));
+        }
+        if self.frames.len() >= MAX_QUEUED || bytes > self.limits.total.saturating_sub(self.bytes) {
+            return Err((frame, "prefill queue full"));
+        }
+        self.bytes += bytes;
+        self.frames.push_back((from.to_owned(), frame));
+        Ok(())
+    }
+
+    pub fn pop_front(&mut self) -> Option<(String, TransportMessage)> {
+        let next = self.frames.pop_front()?;
+        self.bytes -= next.1.payload_size();
+        Some(next)
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+}
+
+#[cfg(test)]
+impl FromIterator<(String, TransportMessage)> for Inbox {
+    fn from_iter<T: IntoIterator<Item = (String, TransportMessage)>>(frames: T) -> Self {
+        let frames = VecDeque::from_iter(frames);
+        Self {
+            bytes: frames.iter().map(|(_, frame)| frame.payload_size()).sum(),
+            frames,
+            ..Self::default()
+        }
+    }
+}
+
+/// End a request that this node does not take. The refusal goes to the peer that
+/// asked, which may not read it.
+///
+/// Used by: the prefill role loop, and its requests while a handoff runs.
+pub(super) async fn refuse_request(
+    transport: &dyn Transport,
+    from: &str,
+    frame: TransportMessage,
+    why: &str,
+) {
+    let TransportMessage::Control { payload, .. } = frame else {
+        return;
+    };
+    let head = match RequestHead::decode(&payload) {
+        Ok(head) => head,
+        Err(e) => return warn_undecodable_request(&e),
+    };
+    drop(payload);
+    let Some(head) = head.accepted_from(from) else {
+        return;
+    };
+    let refusal = ResultFrame {
+        router_epoch: head.key().router_epoch,
+        request_id: head.key().request_id,
+        phase: ResultPhase::FirstToken,
+        start_sequence: 0,
+        tokens: Vec::new(),
+        token_ids: Vec::new(),
+        done: true,
+        error: Some(why.to_owned()),
+        generated_tokens: None,
+        prompt_cache_enabled: None,
+    };
+    if let Ok(refusal) = refusal.encode() {
+        let sent = transport.send(&head.reply_to, refusal);
+        let _ = tokio::time::timeout(Duration::from_millis(100), sent).await;
+    }
+}
 
 pub(crate) struct Checkpoint<'a> {
     pub model: &'a std::path::Path,
@@ -1222,18 +1352,17 @@ pub(super) fn wall_ms() -> anyhow::Result<u64> {
 }
 
 impl Request {
-    pub fn routed(payload: &[u8], id: u64, router: &str) -> anyhow::Result<Self> {
-        #[derive(Deserialize)]
-        struct Origin {
-            router_epoch: u64,
-        }
-        let origin: Origin = serde_json::from_slice(payload)?;
-        // The native router currently exposes one trust domain per listener.
-        Ok(Self {
-            router_epoch: origin.router_epoch.into(),
-            id,
+    /// The native router currently exposes one trust domain per listener.
+    pub fn new(request: RequestKey, router: &str) -> Self {
+        Self {
+            router_epoch: request.router_epoch,
+            id: request.request_id,
             tenant: *blake3::hash(router.as_bytes()).as_bytes(),
-        })
+        }
+    }
+
+    pub fn of(meta: &DecodeMetaFrame) -> Self {
+        Self::new(meta.key(), &meta.reply_to)
     }
 }
 
@@ -1247,36 +1376,21 @@ async fn reply(
         let (from, frame) = transport.recv().await?;
         if matches!(&frame,TransportMessage::Control{operation,..} if operation==PrefillRequestFrame::OPERATION)
         {
-            if inbox.len() < 64 {
-                inbox.push_back((from, frame));
-            } else if let TransportMessage::Control { payload, .. } = frame
-                && let Ok(request) = PrefillRequestFrame::decode(&payload)
-                && request.reply_to == from
-            {
+            if let Err((frame, why)) = inbox.push(&from, frame) {
                 // This request is unrelated to the in-flight grant. Reject it
                 // directly rather than aborting the transfer and losing both.
-                let rejection = ResultFrame {
-                    request_id: request.request_id,
-                    phase: ResultPhase::FirstToken,
-                    start_sequence: 0,
-                    tokens: Vec::new(),
-                    token_ids: Vec::new(),
-                    done: true,
-                    error: Some("prefill queue full".into()),
-                    generated_tokens: None,
-                    prompt_cache_enabled: None,
-                };
-                if let Ok(msg) = rejection.encode() {
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(100),
-                        transport.send(&from, msg),
-                    )
-                    .await;
-                }
+                refuse_request(transport, &from, frame, why).await;
             }
             continue;
         }
-        if from != peer {
+        // An unspecified IP is no pattern here: every member could answer.
+        if !same_address(peer, &from) {
+            continue;
+        }
+        // The decode node sends more than handoff controls: another member can
+        // direct the results of its own handoff here (#4428). Every caller has a
+        // deadline, which such frames do not move.
+        if !matches!(&frame, TransportMessage::Control { operation, .. } if operation == OP) {
             continue;
         }
         match Control::decode(frame)? {
@@ -1582,12 +1696,7 @@ impl Reservations {
     // The router may disconnect before prefill has even requested a grant.
     // Match using its transport identity, not a return address in the frame.
     pub fn cancel_router(&mut self, peer: &str, payload: &[u8]) -> anyhow::Result<Option<Ticket>> {
-        ensure!(payload.len() == 16, "invalid cancellation");
-        let key = Request {
-            router_epoch: u64::from_le_bytes(payload[..8].try_into()?).into(),
-            id: u64::from_le_bytes(payload[8..].try_into()?),
-            tenant: *blake3::hash(peer.as_bytes()).as_bytes(),
-        };
+        let key = Request::new(cancelled_request(payload)?, peer);
         let now = Instant::now();
         self.expire(now);
         if let Some(e) = self.entries.get_mut(&key) {
@@ -1750,15 +1859,21 @@ impl Reservations {
         let valid = blake3::hash(metadata.as_bytes()).as_bytes() == &offer.metadata_digest
             && serde_json::from_slice::<Header<DecodeMetaFrame>>(metadata.as_bytes()).is_ok_and(
                 |m| {
-                    m.meta.request_id == request.id
+                    // The answers name the router of the grant.
+                    Request::of(&m.meta) == request
                         && m.meta.max_tokens > 1
                         // Never a host name: its lookups would hold the threads
                         // that parse the imports.
                         && m.meta.reply_to.parse::<std::net::SocketAddr>().is_ok()
-                        && *blake3::hash(m.meta.reply_to.as_bytes()).as_bytes() == request.tenant
                 },
             );
         if !valid {
+            // Without the metadata: it has the epoch of the router.
+            super::coordinator::warn_refused(format_args!(
+                "decode role: refused the handoff metadata of {peer}, which does not decode or \
+                 does not match its grant (if that prefill node runs another mlxcel version, \
+                 upgrade routers, prefill and decode nodes together)"
+            ));
             return Ok(Some(Control::Reject(attempt)));
         }
         if let Some(w) = self.waiting.iter().find(|w| w.offer.request == request) {

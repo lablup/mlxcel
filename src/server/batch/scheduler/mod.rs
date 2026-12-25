@@ -1458,6 +1458,10 @@ mod scheduler_mtp_known_slower_tests;
 mod scheduler_token_only_gate_tests;
 
 #[cfg(test)]
+#[path = "../scheduler_startup_probe_release_tests.rs"]
+mod scheduler_startup_probe_release_tests;
+
+#[cfg(test)]
 #[path = "../scheduler_completion_snapshot_tests.rs"]
 mod scheduler_completion_snapshot_tests;
 

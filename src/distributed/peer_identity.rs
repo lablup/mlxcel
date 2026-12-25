@@ -28,7 +28,8 @@
 //! authenticated identity with that port; the handshake has already bound
 //! that identity to the peer's real source IP.
 //!
-//! Used by: pipeline runtime, pipeline remote_service.
+//! Used by: pipeline runtime, pipeline remote_service, and the return address of a
+//! disaggregated request (`disaggregated::serving_protocol`).
 
 use std::net::SocketAddr;
 
@@ -41,6 +42,16 @@ pub struct PeerMatcher {
 
 fn canonical(addr: SocketAddr) -> SocketAddr {
     SocketAddr::new(addr.ip().to_canonical(), addr.port())
+}
+
+/// Whether two addresses are the same, whatever form they are written in. Unlike
+/// [`PeerMatcher`], an unspecified IP is only the same as itself.
+///
+/// Used by: the answers of the decode node to a handoff
+/// (`disaggregated::native_handoff`).
+pub(crate) fn same_address(a: &str, b: &str) -> bool {
+    let parse = |addr: &str| addr.parse::<SocketAddr>().map(canonical);
+    a == b || matches!((parse(a), parse(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 impl PeerMatcher {
@@ -115,6 +126,17 @@ mod tests {
         assert!(symbolic.matches("stage-0:9000"));
         assert!(!symbolic.matches("stage-1:9000"));
         assert!(!symbolic.matches("127.0.0.1:9000"));
+    }
+
+    #[test]
+    fn the_same_address_has_no_wildcard() {
+        assert!(same_address("10.0.0.2:1", "[::ffff:10.0.0.2]:1"));
+        assert!(same_address("stage-0:1", "stage-0:1"));
+        assert!(same_address("0.0.0.0:1", "0.0.0.0:1"));
+        for other in ["10.0.0.2:1", "[::]:1", "0.0.0.0:2", "stage-0:1"] {
+            assert!(!same_address("0.0.0.0:1", other), "{other}");
+        }
+        assert!(!same_address("stage-0:1", "stage-1:1"));
     }
 
     #[tokio::test]

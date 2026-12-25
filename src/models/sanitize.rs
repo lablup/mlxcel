@@ -762,6 +762,90 @@ pub(crate) fn w4a4_mlp_switch(env: Option<&str>, cc: Option<(u32, u32)>) -> bool
     !off && matches!(cc, Some((10, _)))
 }
 
+/// Whether the native NVFP4 repack keeps `{prefix}.input_scale`: for every
+/// linear when the W4A4 MLP is on ([`nvfp4_w4a4_mlp_enabled`], compute
+/// capability 10.x, unchanged), and for a routed expert's projection when the
+/// fused NVFP4 MoE primitive runs (`MLXCEL_FUSED_MOE_NVFP4=w4a4` on 12.x),
+/// which quantizes the experts' activations with the layer's largest
+/// `input_scale`. Otherwise the key is dropped as before, so with the flag
+/// off the weight map is the one the repack always produced.
+fn keep_static_input_scale(prefix: &str) -> bool {
+    nvfp4_w4a4_mlp_enabled()
+        || (is_numbered_expert_projection(prefix)
+            && crate::models::switch_layers::fused_moe_nvfp4_backend()
+                == crate::models::switch_layers::FusedMoeNvfp4Backend::CudaSm12x)
+}
+
+/// Whether `prefix` names one numbered expert's projection,
+/// `….experts.{e}.{gate_proj|up_proj|down_proj}`.
+pub(crate) fn is_numbered_expert_projection(prefix: &str) -> bool {
+    let mut parts = prefix.rsplit('.');
+    let (Some(proj), Some(index), Some(container)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    matches!(proj, "gate_proj" | "up_proj" | "down_proj")
+        && !index.is_empty()
+        && index.bytes().all(|b| b.is_ascii_digit())
+        && container == "experts"
+}
+
+/// The static activation scale of one expert projection stack: the largest
+/// `input_scale` over the layer's experts, the way vLLM serves these
+/// checkpoints. An expert the calibration never routed to carries `0`, which
+/// the maximum skips; a NaN anywhere makes the result NaN, so a malformed
+/// checkpoint is refused by the caller's finite-and-positive check instead
+/// of being hidden by `f32::max`.
+pub(crate) fn layer_input_scale_max(values: &[f32]) -> Option<f32> {
+    if values.is_empty() {
+        return None;
+    }
+    if values.iter().any(|v| v.is_nan()) {
+        return Some(f32::NAN);
+    }
+    values.iter().copied().reduce(f32::max)
+}
+
+/// Move the per-expert `{experts_root}.{e}.{src_proj}.input_scale` scalars
+/// out of `weights` and store their maximum ([`layer_input_scale_max`]) as a
+/// `[1]` f32 under `{stacked_prefix}.input_scale`. Nothing is stored when an
+/// expert lacks the scalar, and the fused primitive then declines the layer.
+/// Runs before [`crate::models::switch_layers::drain_numbered_expert_planes`],
+/// whose loop ends at the first expert without a `weight`.
+///
+/// Used by: [`stack_gemma4_per_expert_planes`] when the fused NVFP4 MoE
+/// primitive runs
+pub(crate) fn stack_expert_input_scale_max(
+    weights: &mut mlxcel_core::weights::WeightMap,
+    experts_root: &str,
+    src_proj: &str,
+    stacked_prefix: &str,
+) {
+    let mut values = Vec::new();
+    let mut every_expert = true;
+    let mut expert = 0;
+    while weights.contains_key(&format!("{experts_root}.{expert}.{src_proj}.weight")) {
+        match weights.remove(&format!("{experts_root}.{expert}.{src_proj}.input_scale")) {
+            Some(scale) => {
+                let scale = mlxcel_core::astype(&scale, mlxcel_core::dtype::FLOAT32);
+                mlxcel_core::eval(&scale);
+                values.extend(mlxcel_core::utils::array_to_vec_f32(&scale));
+            }
+            None => every_expert = false,
+        }
+        expert += 1;
+    }
+    if !every_expert {
+        return;
+    }
+    if let Some(max) = layer_input_scale_max(&values) {
+        weights.insert(
+            format!("{stacked_prefix}.input_scale"),
+            mlxcel_core::from_slice_f32(&[max], &[1]),
+        );
+    }
+}
+
 /// Repack ModelOpt NVFP4-packed weights to an MLX quantized layout in-place.
 ///
 /// Detects weight groups by the presence of `{prefix}.weight_scale_2` keys.
@@ -881,9 +965,10 @@ fn repack_nvfp4_weights_with_route(
             weights.remove(&repacked_biases_key);
             weights.remove(&scale_key);
             weights.remove(&scale2_key);
-            // The opt-in W4A4 MLP quantizes activations with the checkpoint's
-            // static input scale, so it stays in the map for that path.
-            if !nvfp4_w4a4_mlp_enabled() {
+            // The opt-in W4A4 MLP and the fused NVFP4 MoE primitive quantize
+            // activations with the checkpoint's static input scale, so it
+            // stays in the map for those paths.
+            if !keep_static_input_scale(&prefix) {
                 weights.remove(&input_scale_key);
             }
             profile.device_transcoded += 1;
@@ -1162,7 +1247,7 @@ fn repack_nvfp4_weights_with_route(
             weights.remove(&repacked_biases_key);
             weights.remove(&scale_key);
             weights.remove(&scale2_key);
-            if !nvfp4_w4a4_mlp_enabled() {
+            if !keep_static_input_scale(&prefix) {
                 weights.remove(&input_scale_key); // may not exist; remove is a no-op then
             }
             profile.host_transcoded += 1;
@@ -1383,8 +1468,18 @@ fn stack_gemma4_per_expert_planes(
         .map(|layer| format!("{layer}.experts"))
         .collect();
     expert_roots.sort();
+    let keep_input_scale = crate::models::switch_layers::fused_moe_nvfp4_backend()
+        == crate::models::switch_layers::FusedMoeNvfp4Backend::CudaSm12x;
     for root in expert_roots {
         for proj in ["gate_proj", "up_proj", "down_proj"] {
+            if keep_input_scale {
+                stack_expert_input_scale_max(
+                    weights,
+                    &root,
+                    proj,
+                    &format!("{root}.switch_glu.{proj}"),
+                );
+            }
             crate::models::switch_layers::drain_numbered_expert_planes(
                 weights,
                 &root,
