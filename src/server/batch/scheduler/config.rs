@@ -895,7 +895,8 @@ impl BatchScheduler {
     ///
     /// Used by: [`Self::with_mtp_policy`] (after its probes, whenever a
     /// speculative dispatch was attached) and [`Self::with_speculative_dispatch`]
-    /// (when it declines prompt lookup).
+    /// (when the gate declines a token-only dispatch: prompt lookup or the
+    /// full-model drafter).
     fn release_startup_probe_buffers(&self) {
         crate::server::batch::dflash_batched_width::release_probe_chains(self.engine.model());
         let cached_bytes = mlxcel_core::memory::cache_memory();

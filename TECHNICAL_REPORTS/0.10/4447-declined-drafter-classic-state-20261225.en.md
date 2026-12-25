@@ -44,7 +44,7 @@ The plan cache itself is not the carrier: the decode plans at extents 256 and 51
 
 ## 3. Fix
 
-`BatchScheduler::with_mtp_policy`, the last startup step that runs exactness probes, now ends with `release_startup_probe_buffers` whenever a speculative dispatch was attached: it releases the probe chains a row-window target keeps (`release_probe_chains`) and clears the allocator cache. `with_speculative_dispatch` calls it as well when it declines prompt lookup, since `with_mtp_policy` then no longer sees a dispatch. A server without a drafter ran no probe and keeps its allocator state, so its bytes are unchanged. The clear runs on every backend; it returns cached buffers and was measured only on GB10.
+`BatchScheduler::with_mtp_policy`, the last startup step that runs exactness probes, now ends with `release_startup_probe_buffers` whenever a speculative dispatch was attached: it releases the probe chains a row-window target keeps (`release_probe_chains`) and clears the allocator cache. `with_speculative_dispatch` calls it as well when it declines a token-only dispatch (prompt lookup or the full-model drafter), since `with_mtp_policy` then no longer sees a dispatch. A server without a drafter ran no probe and keeps its allocator state, so its bytes are unchanged. The clear runs on every backend; it returns cached buffers and was measured only on GB10.
 
 ## 4. Byte identity
 
@@ -110,6 +110,7 @@ The slowdown the issue recorded (Mini 1 to 8% below classic in each of four roun
 - `scheduler_startup_probe_release_tests::a_declined_dflash_worker_releases_the_probe_buffers`: a Qwen4 fixture worker with a DFlash pairing the gate declines starts serving with the allocator cache released, and an array it still holds keeps its contents. With the fix reverted it fails (`declined DFlash: the worker serves its first request with 16788000 bytes left in the allocator cache`).
 - `scheduler_startup_probe_release_tests::an_admitted_dflash_worker_releases_the_probe_buffers_and_keeps_its_dispatch`: an admitted pairing keeps its dispatch, its cache is released and a held array keeps its contents. Fails with the fix reverted.
 - `scheduler_startup_probe_release_tests::declined_prompt_lookup_releases_the_probe_buffers`: prompt lookup the Qwen4-Exp gate declines turns off in `with_speculative_dispatch` and releases the cache there. Fails with the fix reverted.
+- `scheduler_startup_probe_release_tests::a_declined_full_model_drafter_releases_the_probe_buffers`: a full-model drafter the same gate declines releases the cache at the same place.
 - `scheduler_startup_probe_release_tests::a_worker_without_a_drafter_keeps_its_allocator_cache`: a worker without a drafter keeps its cache.
 
 The byte-level failure needs a real checkpoint and CUDA, so it is not a unit test. Reproduction: build `mlxcel-server` with `--features cuda` on GB10, start a server with `-m models/muse-glimmer-30b-4bit` and one with `--model-draft models/muse-glimmer-30b-assistant` added (no `--ctx-size`), send each the warm-up `Say hello in one short sentence.` (`max_tokens` 24), then `Write a Python class implementing an LRU cache with get and put methods, with type hints and docstrings, followed by a few unit tests.` and `Describe the history of the city of Rome from its founding to the fall of the western empire, in a few paragraphs.` in that order (`temperature` 0, `max_tokens` 256, `model` the directory name), and compare `choices[0].message`. Before this change the prose replies differ at character 814 of `reasoning`; after it they are equal.
@@ -120,17 +121,18 @@ Hardware: NVIDIA GB10 (sm_121, `MLX_CUDA_ARCHITECTURES=121`), driver 580.196.07,
 
 | Check | Result |
 |---|---|
-| Release lib test binary, `scheduler_startup_probe_release` (`MLX_ENABLE_TF32=0`, `--test-threads=1`) | 4 passed; with `config.rs` at the base commit the three probing paths fail and the no-drafter case passes |
-| Release lib test binary, filters `server::batch`, `dflash`, `speculative`, `mtp_policy` (`--skip honest`, `--test-threads=1`, `MLX_ENABLE_TF32=0`) | 1067 passed, 0 failed, 68 ignored (rerun after review) |
+| Release lib test binary, `scheduler_startup_probe_release` (`MLX_ENABLE_TF32=0`, `--test-threads=1`) | 5 passed (after merging main); before the merge, with `config.rs` at the base commit, the three probing paths then covered failed and the no-drafter case passed |
+| Release lib test binary, filters `server::batch`, `dflash`, `speculative`, `mtp_policy` (`--skip honest`, `--test-threads=1`, `MLX_ENABLE_TF32=0`) | 1073 passed, 0 failed, 68 ignored (rerun after merging main) |
+| `cargo clippy --release --features cuda --lib --tests -- -D warnings` (after merging main) | pass |
 | `cuda_qmm_determinism` with `--include-ignored` (the `verify-test-cuda-qmm-determinism` test, built in the release profile and run under the lock; `MLXCEL_REQUIRE_MODELS=1`, `MLX_ENABLE_TF32=0`) | 5 passed |
 | Byte identity, five fresh-server rounds (section 4) | 60/60 |
 | Inkling 2 Mini null-arm session (section 5) | 24/24 replies equal classic |
 | `cargo fmt --check` on the changed Rust files, `make verify-used-by`, `make verify-env-var-docs`, `scripts/ci/check_cross_repo_refs.py`, `check_technical_reports_layout.py`, `gen_reports_index.py --check` | pass |
 
-Not run: `cargo clippy` (no scoped release clippy cache on this host, and the workspace run is outside this session's limits), the full CUDA suite (`make verify-test-cuda`), and anything on Metal or ROCm. On Metal the change only clears the allocator cache after the startup probes; its bytes there were not measured.
+The `cuda_qmm_determinism`, byte-identity and Inkling 2 Mini rows were measured before main was merged into the branch and were not repeated. Not run: the workspace-wide all-targets clippy, the full CUDA suite (`make verify-test-cuda`), and anything on Metal or ROCm. On Metal the change only clears the allocator cache after the startup probes; its bytes there were not measured.
 
 ## 8. Follow-ups
 
 - The stream-K decode engine stays the CUDA default (#3928 kept `MLXCEL_SDPA_DETERMINISTIC` opt-in). Any other change to the allocator state before the first request, not only a probe, can move a GB10 server's temperature-0 text past 256 positions; this PR removes the one a declined drafter caused.
-- PR #4433 (open) turns the Qwen4-Exp prompt-lookup decline in `with_speculative_dispatch` into a token-only decline that also covers the full-model drafter. Whichever of the two merges second keeps the `release_startup_probe_buffers` call in that decline block; `declined_prompt_lookup_releases_the_probe_buffers` fails if it is lost.
+- PR #4433 (merged into main before this PR) turned the Qwen4-Exp prompt-lookup decline in `with_speculative_dispatch` into a token-only decline that also covers the full-model drafter, whose weights a declined target no longer loads. The `release_startup_probe_buffers` call stays in that block; `declined_prompt_lookup_releases_the_probe_buffers` and `a_declined_full_model_drafter_releases_the_probe_buffers` fail if it is lost.
 - #4419 (open) works on an exact CUDA verify for Muse Glimmer and Inkling 2. A pairing it admits keeps its dispatch, and this release still runs after its probes.

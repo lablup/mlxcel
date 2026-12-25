@@ -23,7 +23,8 @@
 //! The byte-level failure needs a real checkpoint on CUDA; the reproduction
 //! is in `TECHNICAL_REPORTS/0.10/` (the #4420 report). These tests pin the
 //! mechanism on each attach path that probes (a declined DFlash pairing, an
-//! admitted one, and prompt lookup the gate declines): the probes' freed
+//! admitted one, and each token-only dispatch the gate declines, prompt
+//! lookup and the full-model drafter): the probes' freed
 //! buffers stand in as a filled cache. The allocator is process-wide, so the
 //! assertions compare with what was filled rather than with zero, as
 //! `observe_worker_exit_releases_the_workers_mlx_cache` does.
@@ -263,6 +264,43 @@ fn declined_prompt_lookup_releases_the_probe_buffers() {
         "the gate turns declined prompt lookup off"
     );
     assert_cache_released(filled, "declined prompt lookup");
+}
+
+/// The full-model drafter (#4426) takes the same token-only decline as
+/// prompt lookup, so its worker releases there too. Seeded at a width no
+/// other test probes or seeds.
+#[test]
+fn a_declined_full_model_drafter_releases_the_probe_buffers() {
+    let _runtime = crate::initialize_runtime();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if gate_pinned() {
+        return;
+    }
+    let block_size = 51u32;
+    let text_model = tiny_model(&fixture("model"));
+    seed_qwen4_verdict(&text_model, block_size + 1, false);
+    let sched = scheduler(qwen4(text_model));
+    let Some(filled) = fill_allocator_cache() else {
+        return;
+    };
+
+    let sched = sched
+        .with_speculative_dispatch(crate::server::SpeculativeDispatch::FullModel {
+            draft_model_path: std::path::PathBuf::from("unused-draft-model"),
+            block_size,
+            block_size_source: crate::cli::draft_block_policy::BlockSizeSource::Override,
+            user_requested_explicit_kind: true,
+            max_batch: 2,
+        })
+        .with_mtp_policy(Some("tiny-qwen4-4420".to_string()));
+    assert!(
+        matches!(
+            sched.speculative_dispatch(),
+            crate::server::SpeculativeDispatch::Disabled
+        ),
+        "the gate turns a declined full-model drafter off"
+    );
+    assert_cache_released(filled, "declined full-model drafter");
 }
 
 /// A worker without a drafter runs no probe, so attaching its (disabled)

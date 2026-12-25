@@ -44,7 +44,7 @@ plan cache 자체가 원인을 옮기는 것은 아닙니다. extent 256과 512�
 
 ## 3. 수정
 
-exactness probe를 실행하는 마지막 시작 단계인 `BatchScheduler::with_mtp_policy`는 이제 speculative dispatch가 붙어 있었으면 마지막에 `release_startup_probe_buffers`를 호출합니다. 이 함수는 row-window target이 보관하는 probe chain을 해제하고(`release_probe_chains`) allocator cache를 비웁니다. `with_speculative_dispatch`도 prompt lookup을 거부할 때 이를 호출합니다. 그 경우 `with_mtp_policy`에는 dispatch가 보이지 않기 때문입니다. drafter 없는 서버는 probe를 실행하지 않았으므로 allocator 상태를 유지하고, byte도 바뀌지 않습니다. cache 비우기는 모든 backend에서 실행되며, 캐시된 buffer를 반납할 뿐입니다. 측정은 GB10에서만 했습니다.
+exactness probe를 실행하는 마지막 시작 단계인 `BatchScheduler::with_mtp_policy`는 이제 speculative dispatch가 붙어 있었으면 마지막에 `release_startup_probe_buffers`를 호출합니다. 이 함수는 row-window target이 보관하는 probe chain을 해제하고(`release_probe_chains`) allocator cache를 비웁니다. `with_speculative_dispatch`도 token-only dispatch(prompt lookup 또는 full-model drafter)를 거부할 때 이를 호출합니다. 그 경우 `with_mtp_policy`에는 dispatch가 보이지 않기 때문입니다. drafter 없는 서버는 probe를 실행하지 않았으므로 allocator 상태를 유지하고, byte도 바뀌지 않습니다. cache 비우기는 모든 backend에서 실행되며, 캐시된 buffer를 반납할 뿐입니다. 측정은 GB10에서만 했습니다.
 
 ## 4. Byte 일치
 
@@ -110,6 +110,7 @@ GB10, 번들된 DSpark drafter(`--model-draft`를 target 디렉터리로 지정,
 - `scheduler_startup_probe_release_tests::a_declined_dflash_worker_releases_the_probe_buffers`: gate가 거부하는 DFlash pairing을 가진 Qwen4 fixture worker가 allocator cache를 해제한 상태로 요청을 받기 시작하고, 계속 들고 있는 array는 내용을 유지합니다. 수정을 되돌리면 실패합니다(`declined DFlash: the worker serves its first request with 16788000 bytes left in the allocator cache`).
 - `scheduler_startup_probe_release_tests::an_admitted_dflash_worker_releases_the_probe_buffers_and_keeps_its_dispatch`: 허용된 pairing은 dispatch를 유지하고, cache는 해제되며, 들고 있는 array는 내용을 유지합니다. 수정을 되돌리면 실패합니다.
 - `scheduler_startup_probe_release_tests::declined_prompt_lookup_releases_the_probe_buffers`: Qwen4-Exp gate가 거부한 prompt lookup은 `with_speculative_dispatch`에서 꺼지고 그 자리에서 cache를 해제합니다. 수정을 되돌리면 실패합니다.
+- `scheduler_startup_probe_release_tests::a_declined_full_model_drafter_releases_the_probe_buffers`: 같은 gate가 거부한 full-model drafter는 같은 자리에서 cache를 해제합니다.
 - `scheduler_startup_probe_release_tests::a_worker_without_a_drafter_keeps_its_allocator_cache`: drafter 없는 worker는 cache를 유지합니다.
 
 byte 수준의 실패는 실제 checkpoint와 CUDA가 필요하므로 unit test로 두지 않았습니다. 재현 방법: GB10에서 `--features cuda`로 `mlxcel-server`를 빌드하고, `-m models/muse-glimmer-30b-4bit` 서버와 여기에 `--model-draft models/muse-glimmer-30b-assistant`를 더한 서버를 띄웁니다(`--ctx-size` 없음). 각각에 warm-up `Say hello in one short sentence.`(`max_tokens` 24)를 보낸 뒤 `Write a Python class implementing an LRU cache with get and put methods, with type hints and docstrings, followed by a few unit tests.`와 `Describe the history of the city of Rome from its founding to the fall of the western empire, in a few paragraphs.`를 이 순서로 보내고(`temperature` 0, `max_tokens` 256, `model`은 디렉터리 이름), `choices[0].message`를 비교합니다. 이 변경 전에는 산문 응답이 `reasoning`의 814번째 문자에서 달라지고, 변경 후에는 같습니다.
@@ -120,17 +121,18 @@ byte 수준의 실패는 실제 checkpoint와 CUDA가 필요하므로 unit test�
 
 | 검사 | 결과 |
 |---|---|
-| Release lib test binary, `scheduler_startup_probe_release` (`MLX_ENABLE_TF32=0`, `--test-threads=1`) | 4 통과. `config.rs`를 base commit으로 되돌리면 probe를 실행하는 세 경로가 실패하고 drafter 없는 경우는 통과 |
-| Release lib test binary, filter `server::batch`, `dflash`, `speculative`, `mtp_policy` (`--skip honest`, `--test-threads=1`, `MLX_ENABLE_TF32=0`) | 1067 통과, 0 실패, 68 ignored (리뷰 후 재실행) |
+| Release lib test binary, `scheduler_startup_probe_release` (`MLX_ENABLE_TF32=0`, `--test-threads=1`) | 5 통과 (main merge 후). merge 전에 `config.rs`를 base commit으로 되돌렸을 때는 당시 검증하던 probe 실행 세 경로가 실패하고 drafter 없는 경우는 통과 |
+| Release lib test binary, filter `server::batch`, `dflash`, `speculative`, `mtp_policy` (`--skip honest`, `--test-threads=1`, `MLX_ENABLE_TF32=0`) | 1073 통과, 0 실패, 68 ignored (main merge 후 재실행) |
+| `cargo clippy --release --features cuda --lib --tests -- -D warnings` (main merge 후) | 통과 |
 | `cuda_qmm_determinism`, `--include-ignored` (`verify-test-cuda-qmm-determinism`의 test를 release profile로 빌드해 lock 아래에서 실행, `MLXCEL_REQUIRE_MODELS=1`, `MLX_ENABLE_TF32=0`) | 5 통과 |
 | Byte 일치, 새 서버 다섯 round (4절) | 60/60 |
 | Inkling 2 Mini null arm 측정 (5절) | 응답 24/24가 classic과 같음 |
 | 변경한 Rust 파일의 `cargo fmt --check`, `make verify-used-by`, `make verify-env-var-docs`, `scripts/ci/check_cross_repo_refs.py`, `check_technical_reports_layout.py`, `gen_reports_index.py --check` | 통과 |
 
-실행하지 않은 것: `cargo clippy`(이 host에 범위를 좁힌 release clippy cache가 없고, workspace 전체 실행은 이번 session의 제한을 넘음), 전체 CUDA suite(`make verify-test-cuda`), Metal과 ROCm의 모든 검사. Metal에서 이 변경은 시작 probe 뒤에 allocator cache를 비우는 것뿐이며, 그곳의 byte는 측정하지 않았습니다.
+`cuda_qmm_determinism`, byte 일치, Inkling 2 Mini 행은 main을 branch에 merge하기 전에 측정했으며 다시 실행하지 않았습니다. 실행하지 않은 것: workspace 전체 all-targets clippy, 전체 CUDA suite(`make verify-test-cuda`), Metal과 ROCm의 모든 검사. Metal에서 이 변경은 시작 probe 뒤에 allocator cache를 비우는 것뿐이며, 그곳의 byte는 측정하지 않았습니다.
 
 ## 8. 후속 작업
 
 - stream-K decode engine은 CUDA 기본값으로 남습니다(#3928은 `MLXCEL_SDPA_DETERMINISTIC`을 opt-in으로 유지). probe뿐 아니라 첫 요청 전에 allocator 상태를 바꾸는 다른 변경도 GB10 서버의 temperature-0 텍스트를 256 위치 이후에서 바꿀 수 있습니다. 이 PR은 거부된 drafter가 일으킨 경우를 없앱니다.
-- PR #4433(진행 중)은 `with_speculative_dispatch`의 Qwen4-Exp prompt-lookup 거부를 full-model drafter까지 포함하는 token-only 거부로 바꿉니다. 둘 중 나중에 merge되는 쪽은 그 거부 블록의 `release_startup_probe_buffers` 호출을 유지해야 하며, 이 호출이 빠지면 `declined_prompt_lookup_releases_the_probe_buffers`가 실패합니다.
+- PR #4433(이 PR보다 먼저 main에 merge됨)은 `with_speculative_dispatch`의 Qwen4-Exp prompt-lookup 거부를 full-model drafter까지 포함하는 token-only 거부로 바꿨고, 거부된 target은 그 drafter의 가중치를 더 이상 load하지 않습니다. `release_startup_probe_buffers` 호출은 그 블록에 그대로 있으며, 이 호출이 빠지면 `declined_prompt_lookup_releases_the_probe_buffers`와 `a_declined_full_model_drafter_releases_the_probe_buffers`가 실패합니다.
 - #4419(진행 중)는 Muse Glimmer와 Inkling 2의 CUDA verify를 정확하게 만드는 작업입니다. 그 작업이 허용하는 pairing은 dispatch를 유지하며, 이 해제는 그 probe 뒤에도 그대로 실행됩니다.
