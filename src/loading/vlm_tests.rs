@@ -13,9 +13,9 @@
 // limitations under the License.
 
 use super::{
-    QwenVisionTokenIds, inherit_qwen_vision_quantization, is_model_quantized,
-    load_vlm_weights_common, load_vlm_weights_common_filtered, qwen_vl_token_ids,
-    qwen35_vl_token_ids, require_object_mut, rewrite_qwen3_vl_weight_key,
+    QwenVisionTokenIds, inherit_qwen_vision_quantization, load_vlm_weights_common,
+    load_vlm_weights_common_filtered, qwen_vl_token_ids, qwen35_vl_token_ids, require_object_mut,
+    rewrite_qwen3_vl_weight_key,
 };
 use crate::vision::encoders::qwen3_vl::Qwen3VLVisionConfig;
 use serde_json::json;
@@ -457,7 +457,6 @@ fn quantization_config_keeps_vlm_bf16_weights_at_load() {
     ] {
         let norm = "language_model.model.norm.weight";
         let dir = write_vlm_checkpoint_bytes(&config, &[(norm, "BF16", &[2], BF16_ONE.repeat(2))]);
-        assert_eq!(is_model_quantized(dir.path()), is_quantized, "{config}");
         let weights = load_vlm_weights_common(dir.path(), None).expect("loads");
         assert_eq!(
             mlxcel_core::array_dtype(&weights[norm]),

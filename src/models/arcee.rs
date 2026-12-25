@@ -704,8 +704,14 @@ impl ArceeModel {
     fn from_llama3_args(weights: &WeightMap, args: &llama3::ModelArgs) -> Result<Self, String> {
         let group_size = args.group_size();
         let bits = args.bits();
-        let embed_tokens =
-            UnifiedEmbedding::from_weights(weights, "model.embed_tokens", group_size, bits)?;
+        let embed_tokens = UnifiedEmbedding::from_weights_with_shape(
+            weights,
+            "model.embed_tokens",
+            group_size,
+            bits,
+            args.vocab_size,
+            args.hidden_size,
+        )?;
         // One frequency table for the whole stack.
         let rope = args.rope_scaling_kind();
         let layers = (0..args.num_hidden_layers)
@@ -716,9 +722,21 @@ impl ArceeModel {
             args.rms_norm_eps,
         );
         let lm_head = if args.tie_word_embeddings {
-            UnifiedLinear::from_weights(weights, "model.embed_tokens", group_size, bits)?
+            UnifiedLinear::from_weights_with_input_width(
+                weights,
+                "model.embed_tokens",
+                group_size,
+                bits,
+                args.hidden_size,
+            )?
         } else {
-            UnifiedLinear::from_weights(weights, "lm_head", group_size, bits)?
+            UnifiedLinear::from_weights_with_input_width(
+                weights,
+                "lm_head",
+                group_size,
+                bits,
+                args.hidden_size,
+            )?
         };
         Ok(Self {
             embed_tokens,

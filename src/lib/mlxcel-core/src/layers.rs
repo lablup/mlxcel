@@ -3551,8 +3551,7 @@ impl UnifiedLinear {
     /// Used by: Flint, Raon1Mini (every RDA, MLA, MLP, shared expert and
     ///          `lm_head` projection), Raon1Nano (the same RDA and MLA
     ///          projections, its SiLU MLP and per-layer embedding projections),
-    ///          the untied `lm_head` of Llama3, Qwen3, Gemma3 and Mixtral, the
-    ///          Mixtral router, and [`Self::check_shape`]
+    ///          and [`Self::check_shape`]
     pub fn check_input_width(&self, label: &str, in_features: usize) -> Result<(), String> {
         match self {
             Self::Quantized { weight, .. } | Self::HadamardQuantized { weight, .. } => {
@@ -5752,6 +5751,7 @@ mod plane_dtype;
 mod shape_check;
 pub use mla_plane::{MlaPlaneDims, check_dense_mla_plane, check_mla_plane_dims};
 pub use plane_dtype::{check_block_float_scales_dtype, check_packed_weight_dtype};
+pub use shape_check::check_head_geometry;
 
 // MultiLinear Layer (for MLA attention: embed_q, unembed_out).
 /// MultiLinear layer for per-head linear projections.

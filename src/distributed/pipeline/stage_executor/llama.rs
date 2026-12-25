@@ -125,11 +125,23 @@ impl LlamaStageExecutor {
             let norm_weight = get_weight_copy(&weights, "model.norm.weight")?;
             let norm = RMSNorm::new(norm_weight, args.rms_norm_eps);
             let lm_head = if args.tie_word_embeddings {
-                UnifiedLinear::from_weights(&weights, "model.embed_tokens", group_size, bits)
-                    .map_err(anyhow::Error::msg)?
+                UnifiedLinear::from_weights_with_input_width(
+                    &weights,
+                    "model.embed_tokens",
+                    group_size,
+                    bits,
+                    args.hidden_size,
+                )
+                .map_err(anyhow::Error::msg)?
             } else {
-                UnifiedLinear::from_weights(&weights, "lm_head", group_size, bits)
-                    .map_err(anyhow::Error::msg)?
+                UnifiedLinear::from_weights_with_input_width(
+                    &weights,
+                    "lm_head",
+                    group_size,
+                    bits,
+                    args.hidden_size,
+                )
+                .map_err(anyhow::Error::msg)?
             };
             (Some(norm), Some(lm_head))
         } else {

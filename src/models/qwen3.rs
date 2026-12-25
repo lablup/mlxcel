@@ -576,6 +576,7 @@ impl MLP {
             &down_proj,
             args.hidden_size,
             args.intermediate_size,
+            args.hidden_size,
         )?;
 
         Ok(Self {
@@ -984,9 +985,13 @@ impl Qwen3Model {
         let lm_head = if args.tie_word_embeddings {
             None
         } else {
-            let head = UnifiedLinear::from_weights(weights, "lm_head", group_size, bits)?;
-            head.check_input_width("lm_head", args.hidden_size)?;
-            Some(head)
+            Some(UnifiedLinear::from_weights_with_input_width(
+                weights,
+                "lm_head",
+                group_size,
+                bits,
+                args.hidden_size,
+            )?)
         };
 
         Ok(Self {

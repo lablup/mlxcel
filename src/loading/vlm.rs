@@ -452,7 +452,12 @@ fn finish_vlm_weights_common(
     // re-derive it here: this site used to own a copy, and the copy is why every
     // VLM family stayed on bf16 under CUDA after the text path gained an opt-in.
     let vlm_config = read_sanitized_vlm_config(model_path).ok().map(|(_, c)| c);
-    if crate::models::bf16_to_f16_at_load(is_model_quantized(model_path), vlm_config.as_ref()) {
+    // The text loader's predicate, so both loaders give a checkpoint the same
+    // load dtype (issue #4451).
+    let is_quantized = vlm_config
+        .as_ref()
+        .is_some_and(crate::models::config_has_quantization_metadata);
+    if crate::models::bf16_to_f16_at_load(is_quantized, vlm_config.as_ref()) {
         {
             let had_bf16 = if is_gemma3n_model(model_path) {
                 crate::models::convert_bf16_weights_with_keep(
@@ -563,14 +568,6 @@ fn finish_vlm_weights_common(
     }
 
     Ok(())
-}
-
-/// Whether `config.json` declares any quantization, answered by the predicate
-/// the text loader uses, so both loaders give a checkpoint the same load dtype
-/// (issue #4451).
-fn is_model_quantized(model_path: &Path) -> bool {
-    read_sanitized_vlm_config(model_path)
-        .is_ok_and(|(_, config)| crate::models::config_has_quantization_metadata(&config))
 }
 
 /// Match detection's case-insensitive model type in both dtype policy and graph construction.

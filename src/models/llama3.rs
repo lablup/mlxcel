@@ -1040,6 +1040,27 @@ impl MLP {
         args: &ModelArgs,
         prefix: &str,
     ) -> Result<Self, String> {
+        Self::from_weights_with_widths(
+            weights,
+            args,
+            prefix,
+            args.hidden_size,
+            args.intermediate_size,
+        )
+    }
+
+    /// [`Self::from_weights`] for an MLP that takes `in_features` and is
+    /// `intermediate_size` wide inside, instead of the decoder's widths. The
+    /// output is always `args.hidden_size`.
+    ///
+    /// Used by: the Idefics2 connector
+    pub(crate) fn from_weights_with_widths(
+        weights: &WeightMap,
+        args: &ModelArgs,
+        prefix: &str,
+        in_features: usize,
+        intermediate_size: usize,
+    ) -> Result<Self, String> {
         let group_size = args.group_size();
         let bits = args.bits();
 
@@ -1063,8 +1084,9 @@ impl MLP {
             &gate_proj,
             &up_proj,
             &down_proj,
+            in_features,
+            intermediate_size,
             args.hidden_size,
-            args.intermediate_size,
         )?;
 
         Ok(Self {
@@ -1437,14 +1459,19 @@ impl Llama3Model {
         let norm = RMSNorm::new(norm_weight, args.rms_norm_eps);
 
         // Load LM head
-        let lm_head = if args.tie_word_embeddings {
+        let head_prefix = if args.tie_word_embeddings {
             // Use embedding weights for lm_head
-            UnifiedLinear::from_weights(weights, "model.embed_tokens", group_size, bits)?
+            "model.embed_tokens"
         } else {
-            let head = UnifiedLinear::from_weights(weights, "lm_head", group_size, bits)?;
-            head.check_input_width("lm_head", args.hidden_size)?;
-            head
+            "lm_head"
         };
+        let lm_head = UnifiedLinear::from_weights_with_input_width(
+            weights,
+            head_prefix,
+            group_size,
+            bits,
+            args.hidden_size,
+        )?;
 
         Ok(Self {
             embed_tokens,

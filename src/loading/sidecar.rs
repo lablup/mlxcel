@@ -47,8 +47,9 @@ pub(super) fn read_sidecar(path: &Path, limit: u64) -> Option<String> {
                     .unwrap_or_else(PoisonError::into_inner)
                     .insert(path.to_path_buf())
             {
-                // The error names the file and, when it is too large, the limit.
-                tracing::warn!("{error}; continuing without this file");
+                // The error names the file and, when it is too large, the
+                // limit. Escaped, so a path cannot forge a log line.
+                tracing::warn!("{}; continuing without this file", error.escape_debug());
             }
             None
         }

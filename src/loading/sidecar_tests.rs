@@ -30,7 +30,8 @@ const GEMMA3: &str = r#"{"model_type": "gemma3_text"}"#;
 const END_OF_TURN: &str = r#"{"added_tokens_decoder": {"106": {"content": "<end_of_turn>"}}}"#;
 
 /// Valid JSON that a reader without a limit would parse: `json`, then spaces
-/// up to `len` bytes.
+/// up to `len` bytes. Not a sparse file, because its NUL bytes would fail to
+/// parse and hide a missing limit.
 fn write_padded(path: &Path, json: &str, len: u64) {
     let mut file = File::create(path).expect("create");
     file.write_all(json.as_bytes()).expect("json");
@@ -151,6 +152,17 @@ fn a_directory_in_place_of_a_file_is_refused_with_a_warning() {
         "{}",
         log.text()
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_newline_in_the_path_cannot_forge_a_log_line() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let model = dir.path().join("model\nERROR forged");
+    fs::create_dir_all(model.join("generation_config.json")).expect("directory");
+    let (log, _guard) = Log::collect();
+    read_generation_config_defaults(&model);
+    assert_eq!(log.text().lines().count(), 1, "{}", log.text());
 }
 
 #[test]

@@ -73,8 +73,16 @@ fn check_linear_bias(
 ) -> Result<(), String> {
     let Some(bias) = bias else { return Ok(()) };
     let shape = ffi::array_shape(bias);
-    // A one-element bias broadcasts, so it is not a mismatch.
-    if same_shape(&shape, &[out_features]) || shape.iter().all(|&axis| axis == 1) {
+    // A bias broadcasts to `[batch, positions, out]`, so one element or leading
+    // axes of 1 compute correctly. A fourth axis would change the output's rank.
+    if let Some((&last, leading)) = shape.split_last()
+        && shape.len() <= 3
+        && leading.iter().all(|&axis| axis == 1)
+        && (last == 1 || usize::try_from(last) == Ok(out_features))
+    {
+        return Ok(());
+    }
+    if shape.is_empty() {
         return Ok(());
     }
     Err(shape_error(
@@ -91,7 +99,7 @@ impl UnifiedLinear {
     /// dequantizes to.
     ///
     /// Used by: [`Self::check_shape`], the shared SwiGLU check in
-    ///          `models::projection_shapes`
+    ///          `models::projection_shapes`, the Mixtral router
     #[must_use]
     pub fn logical_widths(&self) -> (i32, i32) {
         match self {
@@ -175,13 +183,38 @@ impl UnifiedLinear {
         layer.check_shape(prefix, in_features, out_features)?;
         Ok(layer)
     }
+
+    /// [`Self::from_weights`] for a layer whose row count the config does not
+    /// fix: an LM head may be padded, and one with fewer rows than
+    /// `vocab_size` computes correctly. Everything else of the shape is
+    /// checked: two axes, at least one row, the input width, and a bias that
+    /// fits the layer's own rows.
+    ///
+    /// Used by: the LM heads (tied and untied) of Llama3, Qwen3, Gemma3,
+    ///          Mixtral, Arcee, Nanbeige, Mllama and the pipeline stage
+    ///          executors, and the Mixtral router
+    pub fn from_weights_with_input_width(
+        weights: &WeightMap,
+        prefix: &str,
+        group_size: i32,
+        bits: i32,
+        in_features: usize,
+    ) -> Result<Self, String> {
+        let layer = Self::from_weights(weights, prefix, group_size, bits)?;
+        let (_, rows) = layer.logical_widths();
+        // At least one row is required; a rank other than 2 fails the check.
+        let rows = usize::try_from(rows).unwrap_or(0).max(1);
+        layer.check_shape(prefix, in_features, rows)?;
+        Ok(layer)
+    }
 }
 
 impl UnifiedEmbedding {
     /// Check the table against the config's `vocab_size` and embedding width
     /// (issue #4451). `label` is the tensor prefix.
     ///
-    /// Fewer rows than `vocab_size` are refused: a lookup does not range-check
+    /// `vocab_size` 0 stands for an undeclared size, and then any table with a
+    /// row passes. Fewer rows than `vocab_size` are refused: a lookup does not range-check
     /// its ids, so a token past the last row reads other memory and the output
     /// is garbage. More rows are a padded vocabulary and pass. The row count is
     /// the first axis of a dense and of a packed table alike.
@@ -213,12 +246,17 @@ impl UnifiedEmbedding {
             } else {
                 &stored[..]
             };
+            let rows = usize::try_from(rows).unwrap_or(0);
+            let expected_rows = if vocab_size == 0 { rows } else { vocab_size };
             return Err(shape_error(
                 &format!("{label}.weight"),
-                &[vocab_size, width],
+                &[expected_rows, width],
                 found,
                 packing.as_ref(),
             ));
+        }
+        if rows == 0 {
+            return Err(format!("{label}.weight: the embedding table has no rows"));
         }
         if usize::try_from(rows).unwrap_or(0) < vocab_size {
             return Err(format!(
@@ -276,6 +314,7 @@ impl FusedQKVLinear {
         head_dim: i32,
         hidden_size: usize,
     ) -> Result<Self, String> {
+        check_head_geometry(prefix, n_heads, n_kv_heads, head_dim)?;
         let rows = |heads: i32| {
             usize::try_from(i64::from(heads) * i64::from(head_dim))
                 .map_err(|_| format!("{prefix}: invalid head count {heads} or width {head_dim}"))
@@ -295,6 +334,9 @@ impl FusedQKVLinear {
         let qkv = Self::from_weights_separate(
             weights, prefix, group_size, bits, n_heads, n_kv_heads, head_dim,
         )?;
+        if matches!(qkv.qkv_proj, QkvProjection::Fused(_)) {
+            check_companions(weights, &planes)?;
+        }
         match &qkv.qkv_proj {
             // The three planes share one packing here, so the input width of
             // the fused plane is the width of each of them.
@@ -332,6 +374,43 @@ impl FusedQKVLinear {
         }
         Ok(qkv)
     }
+}
+
+/// Refuse head counts and a head width that no attention can run with. Tensors
+/// of the same degenerate shape would pass every width check.
+///
+/// Used by: [`FusedQKVLinear::from_weights_separate_with_width`], Mixtral
+pub fn check_head_geometry(
+    prefix: &str,
+    n_heads: i32,
+    n_kv_heads: i32,
+    head_dim: i32,
+) -> Result<(), String> {
+    if n_heads > 0 && n_kv_heads > 0 && head_dim > 0 && n_heads % n_kv_heads == 0 {
+        return Ok(());
+    }
+    Err(format!(
+        "{prefix}: config.json gives {n_heads} attention heads, {n_kv_heads} key/value heads and \
+         a head width of {head_dim}; all must be positive, and the key/value heads must divide \
+         the attention heads"
+    ))
+}
+
+/// Refuse a `.bias` or `.biases` that only some of the fused planes have. The
+/// loader keeps such a companion only when all three have it, so the others'
+/// values would be dropped without a message.
+fn check_companions(weights: &WeightMap, planes: &[(String, usize); 3]) -> Result<(), String> {
+    for suffix in ["bias", "biases"] {
+        let has = |plane: &str| weights.contains_key(&format!("{plane}.{suffix}"));
+        let with = planes.iter().find(|(plane, _)| has(plane));
+        let without = planes.iter().find(|(plane, _)| !has(plane));
+        if let (Some((with, _)), Some((without, _))) = (with, without) {
+            return Err(format!(
+                "Weight not found: {without}.{suffix}, although the checkpoint has {with}.{suffix}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Check one q/k/v plane while it is still a separate tensor: the rows of a

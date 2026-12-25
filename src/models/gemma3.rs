@@ -558,6 +558,7 @@ impl MLP {
             &down_proj,
             args.hidden_size,
             args.intermediate_size,
+            args.hidden_size,
         )?;
 
         Ok(Self {
@@ -1487,8 +1488,13 @@ impl Gemma3Model {
         let norm = GemmaRMSNorm::new(norm_weight, args.rms_norm_eps);
 
         // Load LM head
-        let lm_head = UnifiedLinear::from_weights(weights, "lm_head", group_size, bits)?;
-        lm_head.check_input_width("lm_head", args.hidden_size)?;
+        let lm_head = UnifiedLinear::from_weights_with_input_width(
+            weights,
+            "lm_head",
+            group_size,
+            bits,
+            args.hidden_size,
+        )?;
 
         Ok(Self {
             embed_tokens,
@@ -1568,8 +1574,13 @@ impl Gemma3StageModel {
         let (norm, lm_head) = if filter.has_lm_head {
             let norm_weight = get_weight_copy(weights, "model.norm.weight")?;
             let norm = GemmaRMSNorm::new(norm_weight, args.rms_norm_eps);
-            let lm_head = UnifiedLinear::from_weights(weights, "lm_head", group_size, bits)?;
-            lm_head.check_input_width("lm_head", args.hidden_size)?;
+            let lm_head = UnifiedLinear::from_weights_with_input_width(
+                weights,
+                "lm_head",
+                group_size,
+                bits,
+                args.hidden_size,
+            )?;
             (Some(norm), Some(lm_head))
         } else {
             (None, None)

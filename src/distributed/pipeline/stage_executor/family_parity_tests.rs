@@ -446,6 +446,64 @@ fn qwen2_tied_two_stage_logits_match_the_single_process_forward() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A stage refuses the embedding table and the head it owns when their shape
+/// does not fit the config (issue #4451). Qwen2 loads through the Llama stage;
+/// the same tensors and config load as Mistral and, with a `head_dim`, Qwen3.
+#[test]
+fn a_stage_refuses_a_table_or_head_that_does_not_fit_the_config() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    for model_type in ["qwen2", "mistral", "qwen3"] {
+        let load = |table: [usize; 2], head: [usize; 2], index: usize| {
+            let dir = temp_dir("stage_shapes");
+            write_qwen2(&dir);
+            let path = dir.join("config.json");
+            let mut config: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            config["model_type"] = model_type.into();
+            config["tie_word_embeddings"] = false.into();
+            config["head_dim"] = 8.into();
+            std::fs::write(&path, config.to_string()).unwrap();
+            // A second shard with the two tensors under test; the first one
+            // still holds a table, so it is rewritten without it.
+            let bytes = std::fs::read(dir.join("model.safetensors")).unwrap();
+            let shard = safetensors::SafeTensors::deserialize(&bytes).unwrap();
+            let mut ckpt = Checkpoint::new(7);
+            for (name, view) in shard.tensors() {
+                if name != "model.embed_tokens.weight" {
+                    ckpt.tensors.insert(
+                        name,
+                        F32Tensor {
+                            shape: view.shape().to_vec(),
+                            data: view.data().to_vec(),
+                        },
+                    );
+                }
+            }
+            for layer in 0..QWEN2_LAYERS {
+                for norm in ["q_norm", "k_norm"] {
+                    ckpt.norm(&format!("model.layers.{layer}.self_attn.{norm}.weight"), 8);
+                }
+            }
+            ckpt.random("model.embed_tokens.weight", &table);
+            ckpt.random("lm_head.weight", &head);
+            ckpt.write(&dir, config);
+            let range = [0..2, 2..QWEN2_LAYERS][index].clone();
+            let loaded =
+                LoadedStageExecutor::load(&dir, &stage(index, range, QWEN2_LAYERS)).map(|_| ());
+            let _ = std::fs::remove_dir_all(&dir);
+            loaded.map_err(|err| format!("{err:#}"))
+        };
+        let good = [QWEN2_VOCAB, 16];
+        for index in [0, 1] {
+            load(good, good, index).unwrap_or_else(|e| panic!("{model_type} {index}: {e}"));
+        }
+        let err = load([QWEN2_VOCAB - 1, 16], good, 0).unwrap_err();
+        assert!(err.contains("31 rows"), "{model_type}: {err}");
+        let err = load(good, [QWEN2_VOCAB, 8], 1).unwrap_err();
+        assert!(err.contains("lm_head.weight"), "{model_type}: {err}");
+    }
+}
+
 // --- DeepSeek-V3.2 -----------------------------------------------------------
 
 const DSV32_LAYERS: usize = 4;

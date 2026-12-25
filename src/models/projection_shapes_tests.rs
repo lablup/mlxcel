@@ -216,20 +216,113 @@ fn an_mlp_that_agrees_on_another_width_still_loads() {
 }
 
 #[test]
-fn a_mixtral_router_past_the_expert_stack_is_refused() {
+fn a_mixtral_router_that_does_not_fit_the_expert_stack_is_refused() {
     let _guard = mlx_test_guard();
     let mixtral = &FAMILIES[3];
     let router = "model.layers.0.block_sparse_moe.gate";
-    let mut weights = mixtral_weights();
-    resize(&mut weights, router, 2, |experts| experts + 1);
-    assert_refused(
-        mixtral,
-        &weights,
-        &[&format!("{router}.weight"), "5 experts"],
-    );
+    for routed in [5, 2] {
+        let mut weights = mixtral_weights();
+        resize(&mut weights, router, 2, |_| routed);
+        assert_refused(
+            mixtral,
+            &weights,
+            &[&format!("{router}.weight"), &format!("{routed} experts")],
+        );
+    }
+    for selected in [0, 5] {
+        let args = crate::models::mixtral::ModelArgs {
+            num_experts_per_tok: selected,
+            ..mixtral_args()
+        };
+        let err = MixtralModel::from_weights(&mixtral_weights(), &args)
+            .err()
+            .expect("the top-k must fit the router");
+        assert!(err.contains("num_experts_per_tok"), "{err}");
+    }
     let mut weights = mixtral_weights();
     resize(&mut weights, router, 1, |hidden| hidden / 2);
     assert_refused(mixtral, &weights, &[&format!("{router}.weight")]);
+}
+
+/// The Qwen3 config ties the head, so it has none to damage.
+#[test]
+fn an_untied_head_of_another_width_is_refused_and_a_short_one_loads() {
+    let _guard = mlx_test_guard();
+    for family in FAMILIES.iter().filter(|family| family.name != "qwen3") {
+        let mut short = (family.weights)();
+        resize(&mut short, "lm_head", 2, |rows| rows - 1);
+        (family.load)(&short).unwrap_or_else(|e| panic!("{}: {e}", family.name));
+        let mut narrow = (family.weights)();
+        resize(&mut narrow, "lm_head", 1, |width| width / 2);
+        assert_refused(family, &narrow, &["lm_head.weight"]);
+    }
+}
+
+/// The Idefics2 connector builds its MLPs with the Llama loader at widths of
+/// its own: vision to text for the projection, four times the text width
+/// inside the perceiver. The released checkpoint has 1152, 4096 and 16384.
+#[test]
+fn the_idefics2_connector_loads_at_its_own_widths() {
+    use crate::vision::idefics2::{Idefics2Connector, Idefics2PerceiverHeads};
+    let _guard = mlx_test_guard();
+    let args = tiny::tiny_llama_args();
+    let text = i32::try_from(args.hidden_size).unwrap();
+    let inner = i32::try_from(args.intermediate_size).unwrap();
+    let vision = text / 2;
+    let heads = Idefics2PerceiverHeads {
+        n_heads: 2,
+        head_dim: 4,
+        n_kv_heads: 1,
+    };
+    let build = |projection_input: i32| {
+        let mut weights = WeightMap::new();
+        let mut put = |name: &str, shape: &[i32]| {
+            weights.insert(format!("connector.{name}"), zeros(shape));
+        };
+        put(
+            "modality_projection.gate_proj.weight",
+            &[inner, projection_input],
+        );
+        put(
+            "modality_projection.up_proj.weight",
+            &[inner, projection_input],
+        );
+        put("modality_projection.down_proj.weight", &[text, inner]);
+        put("perceiver_resampler.latents", &[3, text]);
+        put("perceiver_resampler.norm.weight", &[text]);
+        let layer = "perceiver_resampler.layers.0";
+        for norm in [
+            "input_latents_norm",
+            "input_context_norm",
+            "post_attention_layernorm",
+        ] {
+            put(&format!("{layer}.{norm}.weight"), &[text]);
+        }
+        for (leaf, shape) in [
+            ("self_attn.q_proj", [8, text]),
+            ("self_attn.k_proj", [4, text]),
+            ("self_attn.v_proj", [4, text]),
+            ("self_attn.o_proj", [text, 8]),
+            ("mlp.gate_proj", [4 * text, text]),
+            ("mlp.up_proj", [4 * text, text]),
+            ("mlp.down_proj", [text, 4 * text]),
+        ] {
+            put(&format!("{layer}.{leaf}.weight"), &shape);
+        }
+        let vision_hidden = usize::try_from(vision).unwrap();
+        Idefics2Connector::from_weights(&weights, "connector", &args, vision_hidden, heads, 1e-5)
+    };
+    let connector = build(vision).expect("the released layout loads");
+    let features = zeros(&[1, 5, vision]);
+    assert_eq!(
+        mlxcel_core::array_shape(&connector.forward(&features)),
+        [1, 3, text]
+    );
+    let err = build(text).err().expect("not the vision width");
+    assert!(
+        err.contains("connector.modality_projection.gate_proj.weight"),
+        "{err}"
+    );
 }
 
 /// The published multimodal Gemma 3 configs do not declare `vocab_size`.

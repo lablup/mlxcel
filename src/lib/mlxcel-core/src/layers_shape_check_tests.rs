@@ -16,7 +16,7 @@
 //! is served today passes at its logical shape, and a module of another shape
 //! is a load error that names the tensor and both shapes.
 
-use super::{FusedQKVLinear, UnifiedEmbedding, UnifiedLinear};
+use super::{FusedQKVLinear, UnifiedEmbedding, UnifiedLinear, check_head_geometry};
 use crate::{MlxArray, UniquePtr, dtype, ffi, weights::WeightMap};
 
 fn dense(rows: i32, width: i32) -> UniquePtr<MlxArray> {
@@ -139,8 +139,57 @@ fn a_linear_bias_must_fit_the_output_width() {
             .check_shape("p", 64, 6)
     };
     with_bias(&[6]).expect("a bias of the output width");
-    with_bias(&[1]).expect("a bias that broadcasts");
+    for broadcast in [&[1][..], &[], &[1, 6], &[1, 1, 1]] {
+        with_bias(broadcast).unwrap_or_else(|e| panic!("{broadcast:?} broadcasts: {e}"));
+    }
     assert_names(&with_bias(&[3]).unwrap_err(), &["p.bias", "[6]", "[3]"]);
+    // A fourth axis would raise the rank of the activation.
+    for shape in [&[1, 1, 1, 1][..], &[6, 6], &[6, 1]] {
+        assert_names(
+            &with_bias(shape).unwrap_err(),
+            &["p.bias", &format!("{shape:?}")],
+        );
+    }
+}
+
+/// An LM head may have any positive number of rows, and nothing else may
+/// differ from what the forward needs.
+#[test]
+fn a_head_is_checked_on_everything_but_its_row_count() {
+    let _lock = crate::streams::lock_default_device();
+    let head = |shape: &[i32], bias: Option<&[i32]>| {
+        let mut weights = WeightMap::new();
+        weights.insert("lm_head.weight".into(), ffi::zeros(shape, dtype::FLOAT32));
+        if let Some(bias) = bias {
+            weights.insert("lm_head.bias".into(), ffi::zeros(bias, dtype::FLOAT32));
+        }
+        UnifiedLinear::from_weights_with_input_width(&weights, "lm_head", 64, 4, 64).map(|_| ())
+    };
+    for rows in [1, 9, 10, 16] {
+        head(&[rows, 64], None).expect("any row count");
+        head(&[rows, 64], Some(&[rows])).expect("a bias of the same length");
+    }
+    for shape in [&[10, 32][..], &[64], &[3, 10, 64], &[0, 64]] {
+        let err = head(shape, None).unwrap_err();
+        assert_names(&err, &["lm_head.weight", &format!("{shape:?}")]);
+    }
+    let err = head(&[10, 64], Some(&[7])).unwrap_err();
+    assert_names(&err, &["lm_head.bias", "[10]", "[7]"]);
+}
+
+#[test]
+fn an_undeclared_vocab_size_accepts_any_table_with_a_row() {
+    let _lock = crate::streams::lock_default_device();
+    let table = |rows: i32| {
+        let mut weights = WeightMap::new();
+        weights.insert("e.weight".into(), ffi::zeros(&[rows, 64], dtype::FLOAT32));
+        UnifiedEmbedding::from_weights(&weights, "e", 64, 4).expect("loads")
+    };
+    table(3).check_shape("e", 0, 64).expect("any row count");
+    let err = table(3).check_shape("e", 0, 32).unwrap_err();
+    assert_names(&err, &["e.weight", "[3, 32]", "[3, 64]"]);
+    let err = table(0).check_shape("e", 0, 64).unwrap_err();
+    assert_names(&err, &["e.weight", "no rows"]);
 }
 
 fn embedding(layout: Option<(&str, i32, i32)>, rows: i32) -> Result<UnifiedEmbedding, String> {
@@ -224,6 +273,39 @@ fn a_dense_plane_of_another_input_width_is_refused_before_the_concatenation() {
             .err()
             .expect("narrow keys");
     assert_names(&err, &["attn.k_proj.weight", "[32, 192]", "[32, 128]"]);
+}
+
+/// The loader drops a companion that only some of the planes have.
+#[test]
+fn a_companion_that_one_fused_plane_lacks_is_refused() {
+    let _lock = crate::streams::lock_default_device();
+    let load = |weights: &WeightMap| {
+        FusedQKVLinear::from_weights_separate_with_width(weights, "attn", 64, 4, 4, 2, 16, 192)
+            .map(|_| ())
+    };
+    for layout in [None, LAYOUTS[1]] {
+        let mut weights = WeightMap::new();
+        for (plane, rows) in [("q_proj", 64), ("k_proj", 32), ("v_proj", 32)] {
+            insert(&mut weights, &format!("attn.{plane}"), layout, rows, 192);
+            let bias = ffi::zeros(&[rows], dtype::FLOAT32);
+            weights.insert(format!("attn.{plane}.bias"), bias);
+        }
+        load(&weights).expect("all three biases");
+        weights.remove("attn.k_proj.bias");
+        assert_names(&load(&weights).unwrap_err(), &["attn.k_proj.bias"]);
+    }
+}
+
+#[test]
+fn head_counts_no_attention_can_run_with_are_refused() {
+    for (heads, kv_heads, head_dim) in [(4, 4, 16), (4, 2, 16), (4, 1, 16)] {
+        check_head_geometry("attn", heads, kv_heads, head_dim).expect("a valid split");
+    }
+    for (heads, kv_heads, head_dim) in [(0, 1, 16), (4, 0, 16), (4, 3, 16), (4, 2, 0), (-4, 2, 16)]
+    {
+        let err = check_head_geometry("attn", heads, kv_heads, head_dim).unwrap_err();
+        assert_names(&err, &["attn", &format!("{kv_heads} key/value heads")]);
+    }
 }
 
 /// A mixed-precision layer keeps its planes apart, and each is checked.

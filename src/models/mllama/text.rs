@@ -326,8 +326,14 @@ impl MllamaTextModel {
         let group_size = args.group_size();
         let bits = args.bits();
 
-        let embed_tokens =
-            UnifiedEmbedding::from_weights(weights, "model.embed_tokens", group_size, bits)?;
+        let embed_tokens = UnifiedEmbedding::from_weights_with_shape(
+            weights,
+            "model.embed_tokens",
+            group_size,
+            bits,
+            args.vocab_size,
+            args.hidden_size,
+        )?;
 
         // Resolved once for the decoder. `TransformerBlock::from_weights`
         // resolves per call, which on a 40-layer Llama 3.2 Vision decoder is 40
@@ -350,9 +356,21 @@ impl MllamaTextModel {
 
         let norm = load_rms_norm(weights, "model.norm", config.rms_norm_eps)?;
         let lm_head = if config.tie_word_embeddings {
-            UnifiedLinear::from_weights(weights, "model.embed_tokens", group_size, bits)?
+            UnifiedLinear::from_weights_with_input_width(
+                weights,
+                "model.embed_tokens",
+                group_size,
+                bits,
+                args.hidden_size,
+            )?
         } else {
-            UnifiedLinear::from_weights(weights, "lm_head", group_size, bits)?
+            UnifiedLinear::from_weights_with_input_width(
+                weights,
+                "lm_head",
+                group_size,
+                bits,
+                args.hidden_size,
+            )?
         };
 
         Ok(Self {
