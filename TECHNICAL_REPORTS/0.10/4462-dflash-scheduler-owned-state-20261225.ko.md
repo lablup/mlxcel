@@ -102,3 +102,19 @@ GB10, release test binary, `--test-threads=1`, `MLX_ENABLE_TF32=0`, `gpu-lock` �
 - policy가 손익분기 수준의 acceptance로 계속 drafting하는 곳(round 2)에서는 산문이 여전히 손해를 봅니다. 이는 classic step이 아니라 width policy의 결정입니다.
 - burst가 넘긴 row는 output thread를 쓸 수 없습니다. 넘겨받은 step은 classic 서버의 step과 길이가 비슷하므로 얻을 것은 작습니다.
 - `speculative_burst.rs`는 handback 진입점만큼 커졌고, 이미 넘어 있던 파일 크기 지침을 더 넘었습니다.
+
+## 11. 리뷰 수정
+
+구현 리뷰에서 `main`의 `e232bee4c`를 branch에 병합했습니다. 여기에는 #4458이 들어 있습니다. #4458은 thinking budget이 바꿔 넣은 첫 token을 기록하고, burst가 그 token까지 닿는 prompt-cache 항목을 donate하지 못하게 합니다. branch의 B = 1 종료 helper는 이 값을 전달하고, burst가 decode batch에 넘긴 row는 바뀐 token이 없는 것으로 donate합니다. handoff는 thinking budget과 reasoning control이 없는 row에만 일어나기 때문입니다. 리뷰는 다음 세 가지도 고쳤습니다.
+
+| 발견 사항 | 수정 |
+|---|---|
+| token budget이 중간에 끊는 policy classic run이 `resumes: true`로 넘겨져, decode tick이 남은 step마다 drafter row를 수집하고 평가한 뒤 읽지 않고 버렸음 | unprobed tail처럼 `resumes: false`로 넘김 |
+| 새 `run_observed`가 suspend된 run의 `LoopState`를 그대로 두어, 이후 `resume_observed`가 서로 관계없는 두 run을 이어 붙일 수 있었음 | `reset_run_state`가 suspend 상태를 끝냄 |
+| round loop 안의 classic run이 EOS나 stop으로 끝날 때 이미 다음 pipelined step을 걸어 두었고, 그 step이 마지막 token을 scheduler 소유 state에 forward했음. 그 결과 생성 종료 donation이 state offset 불일치로 거절됐음 | state를 유지하는 target에서는 걸어 둔 step을 rollback해 그 row를 하나도 남기지 않음(한 row block의 `accepted == -1`). 자기 cache를 쓰는 target은 그대로 |
+
+새 테스트: `round_loop_handoff_tests`의 `a_classic_run_the_budget_ends_is_handed_without_a_resume`, `a_fresh_run_ends_a_suspended_one`, `a_classic_run_that_ends_on_eos_leaves_the_state_classic_decode_leaves`, 그리고 작은 `qwen4_exp` fixture 위의 `a_one_row_step_rolls_back_to_the_state_before_it`. 세 handoff 테스트는 각각 해당 수정을 되돌리면 실패하고(`drafter::dflash`: 232 통과, 3 실패), 수정이 있으면 통과합니다.
+
+병합한 tree는 GB10에서 `a_replaced_token_ends_the_stored_kv_before_it`(#4458)도 실패했습니다. 이 테스트의 synthetic Gemma 4 model은 CUDA에서 block-vs-chain exactness probe가 거절되므로, 요청이 classic decode로 처리되어 테스트가 확인하려는 donation에 닿지 못했습니다. 테스트를 바꾸지 않고 `MLXCEL_MTP_ALLOW_INEXACT=1`로 돌리면 통과했고, 이제 테스트는 paged slab budget 테스트처럼 그 model과 width의 판정을 미리 넣습니다. handoff 테스트의 assertion 하나도 `-p mlxcel-core --tests`에서 `clippy::int_plus_one`에 걸리지 않게 고쳤습니다.
+
+리뷰 후 검증은 GB10에서 release test binary, `--test-threads=1`, `MLX_ENABLE_TF32=0`, `gpu-lock` 아래에서 했습니다. core `drafter::` 464 통과. root `dflash_handback` 5, `dflash_pooled` 4, `scheduler_dflash` 15, `qwen4_exp` 334, `dflash` 102, `speculative` 256, `scheduler_burst` 44, `finish_step` 13, `scheduler_prompt_cache` 53, `mtp_policy` 72, `scheduler_model_owned` 32, `scheduler_paged_slab` 16, `scheduler_paged_sliding` 10 통과, 실패 없음. `cargo clippy --release --features cuda --lib --tests -- -D warnings`는 root package와 `-p mlxcel-core` 모두 통과합니다. Metal, ROCm, 전체 `make verify-test-cuda`와 실제 서버 실행은 이 수정 뒤에 다시 하지 않았습니다.

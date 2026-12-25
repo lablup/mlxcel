@@ -102,3 +102,19 @@ GB10, release test binaries, `--test-threads=1`, `MLX_ENABLE_TF32=0`, under `gpu
 - Prose still loses where the policy keeps drafting at break-even acceptance (round 2); that is the width policy's decision, not the classic step.
 - A row a burst handed back cannot use the output thread; a handed step is about as long as a classic server's, so the gain would be small.
 - `speculative_burst.rs` grew by the handback entry points and is past the file-size guideline it was already past.
+
+## 11. Review fixes
+
+The implementation review merged `main` at `e232bee4c` into the branch. It brings #4458, which records the first token the thinking budget replaced and keeps a burst from donating a prompt-cache entry that reaches it; the branch's B = 1 finish helpers carry that field, and a row a burst handed to the decode batch donates with none replaced, because the handoff is taken only for a row with no thinking budget or reasoning control. The review also fixed three gaps:
+
+| Finding | Fix |
+|---|---|
+| A policy classic run that the token budget cuts short was handed with `resumes: true`, so the decode tick captured and evaluated a drafter row on every remaining step and dropped them unread | Handed with `resumes: false`, as the unprobed tail is |
+| A fresh `run_observed` kept a suspended run's `LoopState`, so a later `resume_observed` could join two unrelated runs | `reset_run_state` ends the suspension |
+| A classic run inside the round loop that ends on EOS or a stop has already queued the next pipelined step, which forwarded the ending token into the scheduler-owned state; the end-of-generation donation was then declined as a state offset mismatch | For a target that keeps its state the queued step is rolled back, keeping no row of it (`accepted == -1` of a one-row block); targets that own their caches are unchanged |
+
+New tests: `a_classic_run_the_budget_ends_is_handed_without_a_resume`, `a_fresh_run_ends_a_suspended_one` and `a_classic_run_that_ends_on_eos_leaves_the_state_classic_decode_leaves` in `round_loop_handoff_tests`, and `a_one_row_step_rolls_back_to_the_state_before_it` on the tiny `qwen4_exp` fixture. Each of the three handoff tests fails with its fix reverted (`drafter::dflash`: 232 passed, 3 failed) and passes with it.
+
+The merged tree also failed `a_replaced_token_ends_the_stored_kv_before_it` (#4458) on GB10: the block-vs-chain exactness probe of its synthetic Gemma 4 model declines on CUDA, so the request decoded classically before reaching the donation the test checks. The unchanged test passed with `MLXCEL_MTP_ALLOW_INEXACT=1`, and it now seeds the verdict for that model and width, as the paged slab budget tests do. A handoff test assertion no longer trips `clippy::int_plus_one` under `-p mlxcel-core --tests`.
+
+Verification after the review, GB10, release test binaries, `--test-threads=1`, `MLX_ENABLE_TF32=0`, under `gpu-lock`: core `drafter::` 464 passed; root `dflash_handback` 5, `dflash_pooled` 4, `scheduler_dflash` 15, `qwen4_exp` 334, `dflash` 102, `speculative` 256, `scheduler_burst` 44, `finish_step` 13, `scheduler_prompt_cache` 53, `mtp_policy` 72, `scheduler_model_owned` 32, `scheduler_paged_slab` 16 and `scheduler_paged_sliding` 10 passed, none failed. `cargo clippy --release --features cuda --lib --tests -- -D warnings` passes for the root package and for `-p mlxcel-core`. Metal, ROCm, the full `make verify-test-cuda` suite and a live server run were not repeated after these fixes.
