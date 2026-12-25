@@ -286,6 +286,24 @@ fn a_chunked_prefill_pins_one_table_for_the_whole_prompt() {
     }
 }
 
+/// A tail that starts at an unaligned position can be padded past the trained
+/// context while the prompt still fits in it. The pads are trimmed after the
+/// forward, so they must not move the tail to the long table.
+#[test]
+fn tile_padding_does_not_count_toward_the_table_choice() {
+    let su = su_rope_with(4096, 131072);
+    let prompt_len = 4090;
+    let _span = mlxcel_core::prefill_span::announce(prompt_len);
+    assert!(!picks_long(&su, 0, 100), "the head up to the split");
+    // 3990 real tokens from position 100, padded to 4000.
+    let _padding = mlxcel_core::prefill_span::announce_padding(10);
+    assert!(!picks_long(&su, 100, 4000), "the padded tail");
+    // Seven more real tokens are past the trained context.
+    let _span = mlxcel_core::prefill_span::announce(prompt_len + 7);
+    let _padding = mlxcel_core::prefill_span::announce_padding(3);
+    assert!(picks_long(&su, 100, 4000));
+}
+
 #[test]
 fn a_server_prefill_pins_one_table_across_the_boundary_segment_and_every_chunk() {
     // The shape the server actually runs, and the one that regressed after the

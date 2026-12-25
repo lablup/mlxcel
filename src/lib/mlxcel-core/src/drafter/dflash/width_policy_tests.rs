@@ -359,3 +359,191 @@ fn a_short_classic_run_over_widths_is_costed_by_its_whole_time() {
     let every = ExpectedThroughputWidth::new(8);
     assert_eq!(every.classic_cost_sample(steps, elapsed, steady), steady);
 }
+
+/// Qwen4-35B-A3B on GB10 (issue #4400): a 27.5 ms classic step inside the
+/// round loop, a 52 ms round at width 3, and width 2 on the line between.
+fn qwen4_gb10_cost(width: usize) -> f64 {
+    match width {
+        1 => 27.5,
+        2 => 40.0,
+        3 => 52.0,
+        other => panic!("width {other} was never probed"),
+    }
+}
+
+/// A policy whose average says drafting loses, which has lost a re-try and
+/// is due the next one: measured at width 3 and one row, then rounds without
+/// an accept and the classic runs between them.
+fn over_widths_due_a_retry(widths: &[usize]) -> ExpectedThroughputWidth {
+    let mut policy = ExpectedThroughputWidth::over_widths(widths, 3).repeating_paying_rounds();
+    for _ in 0..200 {
+        let width = policy.decide(1000);
+        if width == 1 {
+            let run = policy.classic_run_len();
+            policy.record_classic_steps(run, Some(qwen4_gb10_cost(1)));
+        } else if policy.probe_period() > PROBE_AFTER_CLASSIC {
+            return policy;
+        } else {
+            policy.record_round(width, 0, qwen4_gb10_cost(width));
+        }
+    }
+    panic!("no re-try was lost: {}", policy.summary());
+}
+
+#[test]
+fn over_widths_repeats_a_drafted_round_that_paid() {
+    // Issue #4400: accepts come in runs, so a re-try that lands every draft
+    // is followed by another drafted round although the decayed average
+    // still says a round emits fewer tokens than it costs.
+    let mut policy = over_widths_due_a_retry(&[3]);
+    let period = policy.probe_period();
+    assert!(period > PROBE_AFTER_CLASSIC, "the lost re-tries backed off");
+    policy.record_round(3, 2, qwen4_gb10_cost(3));
+    assert!(
+        policy.expected_emitted(3) * qwen4_gb10_cost(1) < qwen4_gb10_cost(3),
+        "the average alone would return to classic steps: {}",
+        policy.summary()
+    );
+    assert_eq!(policy.decide(1000), 3, "{}", policy.summary());
+    // A round that only repeats a paying one does not mark the re-try as
+    // won: the classic run before the next re-try keeps its length.
+    policy.record_round(3, 2, qwen4_gb10_cost(3));
+    assert_eq!(policy.probe_period(), period);
+    // One slow round does not end the run: the running cost decides.
+    policy.record_round(3, 2, 1.5 * qwen4_gb10_cost(3));
+    assert_eq!(policy.decide(1000), 3, "{}", policy.summary());
+    // Once the average itself asks for the next round, the re-try has won.
+    for _ in 0..12 {
+        policy.record_round(3, 2, qwen4_gb10_cost(3));
+    }
+    assert!(
+        policy.expected_emitted(3) * qwen4_gb10_cost(1) > qwen4_gb10_cost(3),
+        "{}",
+        policy.summary()
+    );
+    assert_eq!(policy.probe_period(), PROBE_AFTER_CLASSIC);
+}
+
+#[test]
+fn over_widths_returns_to_classic_after_a_round_that_did_not_pay() {
+    let mut policy = over_widths_due_a_retry(&[3]);
+    let period = policy.probe_period();
+    policy.record_round(3, 0, qwen4_gb10_cost(3));
+    assert_eq!(policy.decide(1000), 1, "{}", policy.summary());
+    let run = policy.classic_run_len();
+    policy.record_classic_steps(run, Some(qwen4_gb10_cost(1)));
+    assert_eq!(
+        policy.probe_period(),
+        (period * 2).min(OVER_WIDTHS_PROBE_CAP),
+        "a re-try that did not pay still backs off"
+    );
+    // A run of accepts that ends is left after the first round that loses,
+    // once the average agrees.
+    let mut policy = over_widths_due_a_retry(&[3]);
+    let period = policy.probe_period();
+    policy.record_round(3, 2, qwen4_gb10_cost(3));
+    assert_eq!(policy.decide(1000), 3);
+    policy.record_round(3, 0, qwen4_gb10_cost(3));
+    assert_eq!(policy.decide(1000), 1, "{}", policy.summary());
+    let run = policy.classic_run_len();
+    policy.record_classic_steps(run, Some(qwen4_gb10_cost(1)));
+    assert_eq!(
+        policy.probe_period(),
+        (period * 2).min(OVER_WIDTHS_PROBE_CAP),
+        "a run of repeats that ends in classic steps is a lost re-try"
+    );
+}
+
+#[test]
+fn a_policy_that_was_not_asked_to_does_not_repeat_a_paying_round() {
+    // The probed-list policy as Metal runs it (Muse Glimmer): same history,
+    // one re-try that lands every draft, and the average sends the next
+    // round back to classic steps, as before issue #4400.
+    let asked = over_widths_due_a_retry(&[3]);
+    let mut plain = ExpectedThroughputWidth::over_widths(&[3], 3).with_acceptance_of(&asked);
+    plain.cost.clone_from(&asked.cost);
+    plain.record_classic_steps(PROBE_AFTER_CLASSIC, Some(qwen4_gb10_cost(1)));
+    assert_eq!(plain.decide(1000), 3, "the re-try is due");
+    plain.record_round(3, 2, qwen4_gb10_cost(3));
+    assert_eq!(plain.decide(1000), 1, "{}", plain.summary());
+
+    // Inkling 2 and the MTP loop, over every width, keep the average alone
+    // too (not measured for issue #4400).
+    let mut policy = ExpectedThroughputWidth::new(3);
+    for _ in 0..2 {
+        policy.record_round(3, 0, qwen4_gb10_cost(3));
+    }
+    policy.record_classic_steps(1, Some(qwen4_gb10_cost(1)));
+    for _ in 0..4 {
+        policy.record_round(3, 0, qwen4_gb10_cost(3));
+    }
+    policy.record_classic_steps(PROBE_AFTER_CLASSIC, Some(qwen4_gb10_cost(1)));
+    policy.record_round(3, 2, qwen4_gb10_cost(3));
+    assert_eq!(policy.decide(1000), 1, "{}", policy.summary());
+}
+
+#[test]
+fn over_widths_steps_down_to_a_narrower_probed_width() {
+    // Issue #4400: with width 2 probed beside the requested 3, a drafter
+    // whose first draft lands and whose second does not runs width 2, which
+    // pays (1.9 tokens per 40 ms against one per 27.5 ms) where width 3
+    // does not add a token for its extra 12 ms.
+    let mut policy = ExpectedThroughputWidth::over_widths(&[2, 3], 3).repeating_paying_rounds();
+    let widths = drive_over_widths(&mut policy, 80, qwen4_gb10_cost, |j| j == 1);
+    assert_eq!(widths[..3], [3, 3, 1], "warm-up, cost sample, classic run");
+    // Width 3 is tried again now and then, as the evidence about its second
+    // draft ages; no round goes back to a classic step.
+    let tail = &widths[20..];
+    assert!(tail.iter().all(|&w| w > 1), "{widths:?}");
+    assert!(
+        tail.iter().filter(|&&w| w == 2).count() * 5 >= tail.len() * 4,
+        "{widths:?} {}",
+        policy.summary()
+    );
+    // The requested width alone can only alternate with classic steps.
+    let mut policy = ExpectedThroughputWidth::over_widths(&[3], 3);
+    let widths = drive_over_widths(&mut policy, 80, qwen4_gb10_cost, |j| j == 1);
+    assert!(widths.iter().all(|&w| w != 2), "{widths:?}");
+}
+
+#[test]
+fn a_repeated_paying_round_never_leaves_the_probed_list() {
+    // Issue #4400: repeating a paying round is a second way through
+    // `decide`, and the round loop verifies whatever width it returns. At
+    // every budget it must still return a classic step or a listed width
+    // that fits, never an unprobed width between, below or above them.
+    let listed = [3, 5];
+    let mut policy = ExpectedThroughputWidth::over_widths(&listed, 5).repeating_paying_rounds();
+    let cost = |width: usize| 27.5 + 8.0 * (width - 1) as f64;
+    let (mut repeats, mut drafted) = (0, 0);
+    for round in 0..600 {
+        let budget = 2 + round % 6;
+        let repeat_only = policy.last_paid && !policy.average_drafts();
+        let width = policy.decide(budget);
+        assert!(
+            width == 1 || (listed.contains(&width) && width <= budget),
+            "round {round}, budget {budget}: width {width}; {}",
+            policy.summary()
+        );
+        if width == 1 {
+            let steps = policy.classic_run_len();
+            policy.record_classic_steps(steps, Some(cost(1)));
+            continue;
+        }
+        if repeat_only {
+            repeats += 1;
+        }
+        // Long runs of rounds that accept nothing, long enough for re-tries
+        // to back off, then a short run that accepts every draft, as the
+        // Qwen4 answers of issue #4400 do: the first round of that run pays
+        // while the average still says drafting loses.
+        let accepted = if drafted % 40 >= 36 { width - 1 } else { 0 };
+        drafted += 1;
+        policy.record_round(width, accepted, cost(width));
+    }
+    assert!(
+        repeats > 0,
+        "no round was drafted only because the last one paid: {}",
+        policy.summary()
+    );
+}
