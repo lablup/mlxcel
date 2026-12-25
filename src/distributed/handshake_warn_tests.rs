@@ -162,6 +162,10 @@ fn classifies_handshake_errors() {
         HandshakeWarnClass::PrefillIntake.to_string(),
         "prefill-intake"
     );
+    assert_eq!(
+        HandshakeWarnClass::RequestFailed.to_string(),
+        "request-failed"
+    );
 }
 
 /// An authenticated frame of an unknown kind is a diagnostic (a

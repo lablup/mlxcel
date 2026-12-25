@@ -657,7 +657,7 @@ async fn send(
         bytes,
         max_frame,
     }
-    .send(transport, DECODE, &mut Inbox::new(), policy)
+    .send(transport, DECODE, &mut Inbox::default(), policy)
     .await
 }
 

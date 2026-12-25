@@ -89,7 +89,7 @@ pub(super) async fn start_stream_within(
     .send(
         peer,
         "decode",
-        &mut native_handoff::Inbox::new(),
+        &mut native_handoff::Inbox::default(),
         Policy::Tcp,
     )
     .await

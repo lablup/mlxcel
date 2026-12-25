@@ -25,8 +25,8 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    After, Control, DecodeMetaFrame, Outbox, PrefillRequestFrame, RequestKey, ResultFrame,
-    ResultPhase, ServingCoordinator, TransportMessage, control_parts, native_handoff,
+    After, Control, DecodeMetaFrame, Outbox, PrefillRequestFrame, RequestHead, RequestKey,
+    ResultFrame, ResultPhase, ServingCoordinator, TransportMessage, control_parts, native_handoff,
 };
 
 /// The transport counts as drained after this long without a frame. A frame
@@ -125,7 +125,7 @@ pub(super) fn refuse_prefill(router: &str, frame: TransportMessage) -> Option<An
     if operation != PrefillRequestFrame::OPERATION {
         return None;
     }
-    let request = PrefillRequestFrame::decode(&payload).ok()?;
+    let request = RequestHead::decode(&payload).ok()?;
     let request = request.accepted_from(router)?;
     error_result(
         request.key(),

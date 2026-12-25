@@ -418,7 +418,13 @@ fn a_flood_of_bad_frames_does_not_fill_the_log() {
                 // Not the length that was offered.
                 let short = ticket.payload(vec![0].into());
                 let read = Control::Read(ticket, String::new()).encode().unwrap();
-                for frame in [unknown, short, read] {
+                // Its error repeats the name.
+                let forged = format!("\nWARN forged {}", "x".repeat(1 << 13));
+                let forged = TransportMessage::Control {
+                    operation: native_handoff::OP.to_owned(),
+                    payload: serde_json::json!({ forged: 1 }).to_string().into(),
+                };
+                for frame in [unknown, short, read, forged] {
                     peer.send("decode", frame).await.unwrap();
                 }
             }
@@ -427,14 +433,19 @@ fn a_flood_of_bad_frames_does_not_fill_the_log() {
         .await;
     });
     let log = log.text();
-    for text in [
-        "invalid native handoff",
-        "native handoff import refused",
-        "NIXL read rejected",
-        "frame for gone not delivered",
+    let forged = log.lines().filter(|line| line.contains("WARN forged"));
+    let forged: Vec<_> = forged.collect();
+    assert_eq!(forged.len(), FLOOD);
+    let one_line = |line: &&str| line.contains("invalid native handoff") && line.len() < 2048;
+    assert!(forged.iter().all(one_line));
+    for (text, expected) in [
+        ("invalid native handoff", 2 * FLOOD),
+        ("native handoff import refused", FLOOD),
+        ("NIXL read rejected", FLOOD),
+        ("frame for gone not delivered", FLOOD),
     ] {
         let (all, warned) = lines(&log, text);
-        assert_eq!(all, FLOOD, "{text}");
+        assert_eq!(all, expected, "{text}");
         // The minute of the budget may end during the test.
         assert!(
             warned <= 2 * HANDSHAKE_WARN_PER_WINDOW as usize,

@@ -329,14 +329,60 @@ pub(super) fn warn_prefill_intake(what: std::fmt::Arguments<'_>) {
     }
 }
 
-impl PrefillRequestFrame {
-    pub(crate) fn key(&self) -> RequestKey {
+/// Report a request that does not decode. The error can repeat a long string of it.
+pub(super) fn warn_undecodable_request(error: &anyhow::Error) {
+    warn_prefill_intake(format_args!(
+        "prefill role: dropping undecodable prefill request frame (if its router runs another \
+         mlxcel version, upgrade routers, prefill and decode nodes together): {}",
+        loggable_peer_text(&format!("{error:#}"))
+    ));
+}
+
+/// What the refusal of a request needs of it. Decoding it takes no memory for the
+/// rest, which can be large.
+///
+/// Used by: the limits of a prefill node on requests, and its shutdown.
+#[derive(Deserialize)]
+pub(super) struct RequestHead {
+    router_epoch: RouterEpoch,
+    request_id: u64,
+    pub reply_to: String,
+}
+
+impl RequestHead {
+    pub fn decode(payload: &[u8]) -> Result<Self> {
+        Ok(serde_json::from_slice(payload)?)
+    }
+
+    pub fn key(&self) -> RequestKey {
         RequestKey {
             router_epoch: self.router_epoch,
             request_id: self.request_id,
         }
     }
 
+    /// See [`PrefillRequestFrame::accepted_from`].
+    pub fn accepted_from(mut self, router: &str) -> Option<Self> {
+        bind_return_address(self.request_id, &mut self.reply_to, router).then_some(self)
+    }
+}
+
+/// Make `router` the return address of a request that names it. Another address is
+/// reported and refused.
+fn bind_return_address(request_id: u64, reply_to: &mut String, router: &str) -> bool {
+    if !PeerMatcher::literal(reply_to).matches(router) {
+        warn_prefill_intake(format_args!(
+            "prefill role: request {request_id} dropped, its return address {} is not the \
+             authenticated router's, {router}",
+            loggable_peer_text(reply_to)
+        ));
+        return false;
+    }
+    router.clone_into(reply_to);
+    true
+}
+
+impl PrefillRequestFrame {
     /// Accept a request that `router`, an authenticated identity, sent, or
     /// `None` if it names another return address: an answer goes to the peer
     /// that asked, never to an address its frame names.
@@ -345,19 +391,9 @@ impl PrefillRequestFrame {
     /// in the handshake. `reply_to` becomes the identity, so that everything
     /// derived from the request, on the decode node too, has a concrete address.
     ///
-    /// Used by: the prefill role loop, its shutdown, and the full prefill queue.
+    /// Used by: the prefill role loop. Its refusals use [`RequestHead`].
     pub(crate) fn accepted_from(mut self, router: &str) -> Option<Self> {
-        if !PeerMatcher::literal(&self.reply_to).matches(router) {
-            warn_prefill_intake(format_args!(
-                "prefill role: request {} dropped, its return address {} is not the authenticated \
-                 router's, {router}",
-                self.request_id,
-                loggable_peer_text(&self.reply_to)
-            ));
-            return None;
-        }
-        router.clone_into(&mut self.reply_to);
-        Some(self)
+        bind_return_address(self.request_id, &mut self.reply_to, router).then_some(self)
     }
 }
 

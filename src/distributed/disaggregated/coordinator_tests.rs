@@ -232,6 +232,23 @@ fn incomplete_handoffs_are_bounded_and_duplicate_metadata_is_not_a_payload() {
     assert!(!intake.pending.contains_key("0"));
 }
 
+/// The name of an unknown operation cannot write a line of its own.
+#[test]
+fn an_unknown_operation_stays_on_one_line_of_the_log() {
+    let (log, collecting) = crate::distributed::test_log::Log::collect();
+    let unknown = TransportMessage::Control {
+        operation: format!("\nWARN forged {}", "x".repeat(1 << 16)),
+        payload: Bytes::new(),
+    };
+    let taken = super::DecodeIntake::default().accept("peer".into(), unknown);
+    assert!(taken.unwrap().is_none());
+    drop(collecting);
+    let log = log.text();
+    let line = log.lines().find(|line| line.contains("WARN forged"));
+    let line = line.expect("the refusal is logged");
+    assert!(line.contains("unexpected control op") && line.len() < 2048);
+}
+
 /// Hold one prefill between metadata and KV while another completes over
 /// the same decode listener. Use a receive barrier, not a wall-clock delay.
 #[tokio::test]

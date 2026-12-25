@@ -319,7 +319,7 @@ fn a_stopping_native_decode_node_rejects_grants_and_still_hears_cancellations() 
             .send(
                 &prefill,
                 "decode",
-                &mut native_handoff::Inbox::new(),
+                &mut native_handoff::Inbox::default(),
                 Policy::Tcp,
             )
             .await
@@ -646,7 +646,7 @@ fn a_stopping_networked_decode_node_answers_only_the_sender() {
             .send(
                 &prefill,
                 "decode",
-                &mut native_handoff::Inbox::new(),
+                &mut native_handoff::Inbox::default(),
                 Policy::Tcp,
             )
             .await
@@ -802,12 +802,20 @@ fn a_flood_of_bad_requests_does_not_fill_the_log() {
                     control(&long, String::new()),
                     control(PrefillRequestFrame::OPERATION, id),
                     prefill_request_for(&long, 5, vec![1]),
+                    // It cannot be served.
+                    prefill_request(8, Vec::new()),
+                    // What a decode node sends here after a handoff ended.
+                    control(ResultFrame::OPERATION, String::new()),
+                    control(native_handoff::OP, String::new()),
                 ] {
                     router.send("prefill", frame).await.unwrap();
                 }
             }
             let request = prefill_request(6, vec![1, 2, 3, 4]);
             router.send("prefill", request).await.unwrap();
+            for _ in 0..FLOOD {
+                assert_eq!(next_result(&router).await.request_id, 8);
+            }
             assert_eq!(next_result(&router).await.request_id, 6);
             shutdown.stop.cancel();
         };
@@ -818,6 +826,15 @@ fn a_flood_of_bad_requests_does_not_fill_the_log() {
         status.expect("a requested stop is not an error");
     });
     let log = log.text();
+    let count = |text: &str| {
+        let lines = log.lines().filter(|line| line.contains(text));
+        let warned = lines.clone().filter(|line| line.contains(" WARN "));
+        (lines.count(), warned.count())
+    };
+    assert_eq!(count("ignoring a stray frame"), (2 * FLOOD, 0));
+    let (failed, loud) = count("prefill/extract failed");
+    assert_eq!(failed, FLOOD);
+    assert!(loud <= 2 * HANDSHAKE_WARN_PER_WINDOW as usize, "{loud}");
     let mut warned = 0;
     for text in [
         "ignoring non-control frame",
@@ -836,6 +853,39 @@ fn a_flood_of_bad_requests_does_not_fill_the_log() {
     assert!(!log.lines().any(|line| line.starts_with("WARN forged")));
 }
 
+/// A request that would not be queued beside a handoff is not served by an idle node
+/// either, and its router hears of it.
+#[test]
+fn a_prefill_node_refuses_a_request_that_is_too_large() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut scheduler = cycle_llama_scheduler_for_tests();
+    run(async {
+        let net = MockRouter::new();
+        let router = endpoint(&net, ROUTER).await;
+        let _decode = endpoint(&net, "decode").await;
+        let mut prefill = node(&net, ServingMode::PrefillOnly, "prefill").await;
+        let fits = prefill_request(2, vec![1, 2, 3, 4]);
+        prefill.inbox_limits.request = fits.payload_size();
+        let shutdown = RoleShutdown::default();
+        let peers = async {
+            let large = prefill_request(1, vec![1, 2, 3, 4, 5]);
+            router.send("prefill", large).await.unwrap();
+            router.send("prefill", fits).await.unwrap();
+            let refusal = next_result(&router).await;
+            assert_eq!((refusal.request_id, refusal.done), (1, true));
+            assert!(refusal.error.unwrap().contains("too large"));
+            let served = next_result(&router).await;
+            assert_eq!((served.request_id, served.error), (2, None));
+            shutdown.stop.cancel();
+        };
+        let (status, ()) = tokio::join!(
+            prefill.run_prefill_role_networked(&mut scheduler, &shutdown),
+            peers
+        );
+        status.expect("a requested stop is not an error");
+    });
+}
+
 /// Frames that are costly to read do not hold the exit: the time bound applies
 /// while more of them are ready, whether queued before the stop or received
 /// after it.
@@ -851,7 +901,7 @@ fn refusing_a_full_queue_is_bounded_in_time() {
         }
         let queued: native_handoff::Inbox =
             (0..200).map(|_| ("peer".to_owned(), probe())).collect();
-        for queued in [queued, native_handoff::Inbox::new()] {
+        for queued in [queued, native_handoff::Inbox::default()] {
             let started = Instant::now();
             let mut outbox = Outbox::new(decode.transport.clone());
             decode

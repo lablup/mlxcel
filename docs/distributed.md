@@ -538,16 +538,22 @@ What the secret protects:
   class `router-epoch`). The cause is usually a peer of another version, or an
   answer to a request from before a restart of the router.
 
-  Whoever knows the epoch and can send as a configured peer can forge results.
-  The epoch is not in the logs or in `/router/stats`, but these members can learn
-  it: the prefill and decode nodes that handled a request, every decode peer that
-  got a cancellation, a secret holder that captures the router's traffic from the
-  handshake on (the frame keys derive from the secret and clear nonces), and one
-  that takes over the address of a configured peer. A member that does not serve
-  the router can still take up capacity of a decode node with its own handoffs.
+  A secret holder that knows the epoch can forge results, although it is no
+  peer of the router: it can hand a sequence to a configured decode node, whose
+  intake trusts every member, with that epoch in the metadata. The epoch is not
+  in the logs or in `/router/stats`, but these members can learn it: the
+  prefill and decode nodes that handled a request, every decode peer that got a
+  cancellation, a secret holder that captures the router's traffic from the
+  handshake on (the frame keys derive from the secret and clear nonces), and
+  one that takes over the address of a configured peer. A member that does not
+  serve the router can still take up capacity of a decode node with its own
+  handoffs.
 - **Intake of the prefill and decode roles.** The decode role's handoff
   intake and the prefill role's request intake keep trusting any
-  authenticated member; `MLXCEL_DECODE_ALLOWLIST` is unchanged.
+  authenticated member; `MLXCEL_DECODE_ALLOWLIST` is unchanged. A prefill node
+  refuses a request frame above 64 MiB, about twice the largest one a router
+  sends. While it hands off a prompt, it queues at most 64 requests and 256 MiB
+  of them, and refuses the rest with `prefill queue full`.
 
 Fail-closed scope: `--pp-auto`, `--pp-peer`, any `--distributed-config` whose
 `pipeline_parallel_size` is 2 or more, and `--node-role prefill`, `decode` and
@@ -619,7 +625,8 @@ file descriptor, after which it tries again twice a second (`accept-error`), a
 KV handoff or its cancellation that a limit per source refused
 (`source-limit`), a peer that takes no connection (`unreachable`), a frame a
 prefill node dropped because it is no request or names a return address that
-is not its sender's (`prefill-intake`), and an activation or activation
+is not its sender's (`prefill-intake`), a request a prefill node could not
+serve or answer (`request-failed`), and an activation or activation
 failure a pipeline stage dropped because nobody prepared its sequence there or
 it carried no reply nonce (`stage-drop`). Each class may log 5 warnings per
 minute, the rest go to debug, and the first warning of its class after a
@@ -1047,7 +1054,9 @@ supported:
 - A prefill node drops the requests of a router of v0.10.0-beta.2 or earlier for
   the same reason, with a `prefill-intake` warning that names another version.
 - A decode node refuses a handoff from a prefill node of v0.10.0-rc.1 or earlier,
-  because its metadata has no epoch.
+  with a `handoff-part` warning. The metadata of v0.10.0-rc.1 has no epoch, and
+  the warning names another version. v0.10.0-beta.2 and earlier have no native
+  handoff, and the warning is `invalid native handoff`.
 - A router of v0.10.0-rc.1 or earlier does not check the epoch, so it does not
   have the protection.
 
@@ -1208,7 +1217,7 @@ A router may bind `--serving-bind` to `0.0.0.0`, or to `[::]` if a peer connects
 - The router shares a host with a prefill node and reaches it over loopback, while a decode node is on another host. The decode node would get `127.0.0.1:<port>`, which is not the router. With a concrete `--serving-bind` IP, list the prefill node under its non-loopback address too, because the identity check above also applies to that connection.
 - The router reaches the prefill and the decode nodes over different interfaces, and a decode node cannot reach the IP that the prefill nodes see. Even when it can, it does not recognize a cancellation from the router, whose source IP differs there, so a request whose client left decodes to its end.
 
-Prefer a concrete IP on a macOS host with other local users: another process there can bind the specific address on the same port and receive the connections.
+Always give `--decode-peers` concrete IPs: a prefill node takes the answers to a handoff only from the exact address it sent the handoff to, so a decode node listed as `0.0.0.0:<port>` never completes one.
 
 A prefill node drops a request that names any other return address (another port, or a concrete IP that is not the source IP) with a warning that its return address is not the authenticated router's (`prefill-intake`), and the router gets no answer until the handoff timeout.
 
@@ -1218,7 +1227,7 @@ Two specific operational notes for the multi-node routing surface, both hardened
 
 - A prefill node connects to the address in the `decode_target` field of the incoming request frame to deliver the KV cache handoff, which encodes the prompt. The router populates that field only from its own configured node registry, so under the trusted-segment assumption the addresses are operator-controlled. As opt-in defense-in-depth the prefill node can validate `decode_target` against an allowlist before connecting: a target outside the allowlist is rejected (the request fails with a clear error and the KV cache never leaves for an unknown address) instead of connected to, so a forged frame from a breached segment cannot redirect the handoff off-cluster. The allowlist source is the dedicated `MLXCEL_DECODE_ALLOWLIST` environment variable, a comma-separated list of `host:port` addresses set to the FULL set of router-selectable decode nodes (the shared cluster config).
 
-  Why a dedicated variable rather than `--decode-peers`: the router may hand any prefill node a `decode_target` for any decode node in its pool, so the allowlist must cover every router-selectable decode node, while a prefill's `--decode-peers` is only its static handoff fallback (its first entry, used when the router omits `decode_target`) and may legitimately list just one peer. Sourcing the allowlist from `--decode-peers` would reject every router-balanced target outside that static set and break the multi-node decode balancing added in issue #201. Keep the two independent: set `MLXCEL_DECODE_ALLOWLIST` to the full pool on each prefill node, and leave `--decode-peers` as the local fallback. When `MLXCEL_DECODE_ALLOWLIST` is unset (or parses to no valid entry), the prefill stays permissive and logs a warning rather than rejecting, so a missing allowlist source never silently disables balancing. Entries must be numeric `IP:port` values (parsed as `SocketAddr`); hostname:port entries do not parse and are skipped with a warning, so they will never match a router-chosen target. An entry that does not parse is skipped with a warning rather than failing startup. A request frame without `decode_target` (an older router) still falls back to the prefill's first static `--decode-peers` entry, which needs no validation because it is operator config rather than a wire-supplied address.
+  Why a dedicated variable rather than `--decode-peers`: the router may hand any prefill node a `decode_target` for any decode node in its pool, so the allowlist must cover every router-selectable decode node, while a prefill's `--decode-peers` is only its static handoff fallback (its first entry, used when the router omits `decode_target`) and may legitimately list just one peer. Sourcing the allowlist from `--decode-peers` would reject every router-balanced target outside that static set and break the multi-node decode balancing added in issue #201. Keep the two independent: set `MLXCEL_DECODE_ALLOWLIST` to the full pool on each prefill node, and leave `--decode-peers` as the local fallback. When `MLXCEL_DECODE_ALLOWLIST` is unset (or parses to no valid entry), the prefill stays permissive and logs a warning rather than rejecting, so a missing allowlist source never silently disables balancing. Entries must be numeric `IP:port` values (parsed as `SocketAddr`); hostname:port entries do not parse and are skipped with a warning, so they will never match a router-chosen target. An entry that does not parse is skipped with a warning rather than failing startup. A request frame without `decode_target` falls back to the prefill's first static `--decode-peers` entry, which needs no validation because it is operator config rather than a wire-supplied address.
 
 ## Common limitations
 

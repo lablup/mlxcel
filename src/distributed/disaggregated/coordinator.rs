@@ -38,8 +38,8 @@ use super::handoff_parts::discard;
 use super::native_handoff::{self, Arrival, Control, Phase, Progress, Reservations, Ticket};
 use super::serving::ServingMode;
 use super::serving_protocol::{
-    DecodeMetaFrame, PrefillRequestFrame, RequestKey, ResultFrame, ResultPhase, control_parts,
-    sampling_from_serializable, warn_prefill_intake,
+    DecodeMetaFrame, PrefillRequestFrame, RequestHead, RequestKey, ResultFrame, ResultPhase,
+    control_parts, sampling_from_serializable, warn_prefill_intake, warn_undecodable_request,
 };
 use crate::distributed::handshake_warn::{HandshakeWarnClass, handshake_warn_allowed};
 use crate::distributed::peer_text::loggable_peer_text;
@@ -201,7 +201,8 @@ impl DecodeIntake {
         };
         if operation != DecodeMetaFrame::OPERATION {
             warn_refused(format_args!(
-                "decode role: ignoring unexpected control op '{operation}'"
+                "decode role: ignoring unexpected control op '{}'",
+                loggable_peer_text(&operation)
             ));
             return Ok(None);
         }
@@ -258,6 +259,8 @@ pub struct ServingCoordinator {
     // One reader owns the transport until a complete pair is ready.
     intake: tokio::sync::Mutex<DecodeIntake>,
     native: Option<native_handoff::Endpoint>,
+    /// What this prefill node takes of requests.
+    inbox_limits: native_handoff::InboxLimits,
 }
 
 impl std::fmt::Debug for ServingCoordinator {
@@ -279,6 +282,7 @@ impl ServingCoordinator {
             transport: transport.into(),
             peer: peer.into(),
             decode_allowlist: DecodeAllowlist::default(),
+            inbox_limits: Default::default(),
             intake: Default::default(),
             native: None,
         }
@@ -465,7 +469,7 @@ impl ServingCoordinator {
                  llama3) for disaggregated prefill."
             );
         }
-        let mut inbox = native_handoff::Inbox::new();
+        let mut inbox = native_handoff::Inbox::new(self.inbox_limits);
         // Besides the prompt itself, read `stop` only between requests: once P
         // has sent the first token, abandoning the handoff would leave the
         // router waiting for a continuation nobody owns.
@@ -496,12 +500,25 @@ impl ServingCoordinator {
                     continue;
                 }
             };
+            // Late frames of a handoff that ended, and the results another member
+            // directs here through a decode node (#4428).
+            if [ResultFrame::OPERATION, native_handoff::OP].contains(&operation.as_str()) {
+                tracing::debug!(%router, %operation, "prefill role: ignoring a stray frame");
+                continue;
+            }
             if operation != PrefillRequestFrame::OPERATION {
                 warn_prefill_intake(format_args!(
                     "prefill role: ignoring unexpected control op '{}' (expected '{}')",
                     loggable_peer_text(&operation),
                     PrefillRequestFrame::OPERATION
                 ));
+                continue;
+            }
+            // As while a handoff runs: whether a request is too large does not
+            // depend on when it arrives.
+            if let Some(why) = self.inbox_limits.refuses(payload.len()) {
+                let request = TransportMessage::Control { operation, payload };
+                native_handoff::refuse_request(self.transport(), &router, request, why).await;
                 continue;
             }
             // A malformed-but-well-framed request payload is a per-request
@@ -511,13 +528,7 @@ impl ServingCoordinator {
             let request = match PrefillRequestFrame::decode(&payload) {
                 Ok(request) => request,
                 Err(e) => {
-                    // The error can repeat a long string of the frame.
-                    warn_prefill_intake(format_args!(
-                        "prefill role: dropping undecodable prefill request frame (if its \
-                         router runs another mlxcel version, upgrade routers, prefill and \
-                         decode nodes together): {}",
-                        loggable_peer_text(&format!("{e:#}"))
-                    ));
+                    warn_undecodable_request(&e);
                     continue;
                 }
             };
@@ -562,12 +573,11 @@ impl ServingCoordinator {
                     }
                 };
                 if let Err(e) = send_reply(self.transport(), &request.reply_to, encoded).await {
-                    tracing::warn!(
-                        request_id = request.request_id,
-                        reply_to = %request.reply_to,
-                        "prefill role: failed to return the model-owned rejection: {e}; \
-                         dropping request"
-                    );
+                    warn_request_failed(format_args!(
+                        "prefill role: failed to return the model-owned rejection of request {} \
+                         to {}: {e}; dropping request",
+                        request.request_id, request.reply_to
+                    ));
                 }
                 continue;
             }
@@ -614,11 +624,12 @@ impl ServingCoordinator {
                 // frame for this request and keep serving; loop exit is reserved
                 // for the transport-level/fatal condition on the recv() arm above.
                 Err(e) => {
-                    tracing::warn!(
-                        request_id = request.request_id,
-                        reply_to = %request.reply_to,
-                        "prefill role: prefill/extract failed: {e:#}; failing the request"
-                    );
+                    warn_request_failed(format_args!(
+                        "prefill role: prefill/extract failed: {}; failing request {} of {}",
+                        loggable_peer_text(&format!("{e:#}")),
+                        request.request_id,
+                        request.reply_to
+                    ));
                     let err_result = ResultFrame {
                         router_epoch: request.router_epoch,
                         request_id: request.request_id,
@@ -645,12 +656,11 @@ impl ServingCoordinator {
                     if let Err(send_err) =
                         send_reply(self.transport(), &request.reply_to, encoded).await
                     {
-                        tracing::warn!(
-                            request_id = request.request_id,
-                            reply_to = %request.reply_to,
-                            "prefill role: failed to return the prefill error: {send_err}; \
-                             dropping request"
-                        );
+                        warn_request_failed(format_args!(
+                            "prefill role: failed to return the prefill error of request {} to \
+                             {}: {send_err}; dropping request",
+                            request.request_id, request.reply_to
+                        ));
                     }
                     continue;
                 }
@@ -697,11 +707,11 @@ impl ServingCoordinator {
                 }
             };
             if let Err(e) = send_reply(self.transport(), &request.reply_to, first_encoded).await {
-                tracing::warn!(
-                    request_id = request.request_id,
-                    reply_to = %request.reply_to,
-                    "prefill role: failed to return the first token: {e}; dropping request"
-                );
+                warn_request_failed(format_args!(
+                    "prefill role: failed to return the first token of request {} to {}: {e}; \
+                     dropping request",
+                    request.request_id, request.reply_to
+                ));
                 continue;
             }
 
@@ -752,12 +762,13 @@ impl ServingCoordinator {
                             target.to_string()
                         }
                         DecodeTargetDecision::Reject => {
-                            tracing::warn!(
-                                request_id = request.request_id,
-                                decode_target = %loggable_peer_text(target),
+                            warn_request_failed(format_args!(
                                 "prefill role: rejecting KV handoff to a decode_target outside \
-                                 the configured decode allowlist; failing the request"
-                            );
+                                 the configured decode allowlist, {}; failing request {} of {}",
+                                loggable_peer_text(target),
+                                request.request_id,
+                                request.reply_to
+                            ));
                             let err_result = ResultFrame {
                                 router_epoch: request.router_epoch,
                                 request_id: request.request_id,
@@ -809,12 +820,13 @@ impl ServingCoordinator {
                 }
                 .await;
                 if let Err(e) = forwarded {
-                    tracing::warn!(
-                        request_id = request.request_id,
-                        decode_peer = %loggable_peer_text(&decode_peer),
-                        "prefill role: decode handoff failed: {}; failing the request",
-                        loggable_peer_text(&format!("{e:#}"))
-                    );
+                    warn_request_failed(format_args!(
+                        "prefill role: decode handoff failed: {}; failing request {} for the \
+                         decode node {}",
+                        loggable_peer_text(&format!("{e:#}")),
+                        request.request_id,
+                        loggable_peer_text(&decode_peer)
+                    ));
                     let err_result = ResultFrame {
                         router_epoch: request.router_epoch,
                         request_id: request.request_id,
@@ -992,7 +1004,10 @@ impl ServingCoordinator {
                     }
                     Ok(Progress::Complete(payload)) => payload,
                     Err(e) => {
-                        warn_refused(format_args!("native handoff part refused: {e:#}"));
+                        warn_refused(format_args!(
+                            "native handoff part refused: {}",
+                            loggable_peer_text(&format!("{e:#}"))
+                        ));
                         answer(outbox, &peer, Control::Reject(ticket.attempt));
                         return;
                     }
@@ -1006,7 +1021,10 @@ impl ServingCoordinator {
                 Ok(Arrival::Running) => {}
                 Ok(Arrival::Duplicate(status)) => answer(outbox, &peer, status),
                 Err(e) => {
-                    warn_refused(format_args!("native handoff import refused: {e:#}"));
+                    warn_refused(format_args!(
+                        "native handoff import refused: {}",
+                        loggable_peer_text(&format!("{e:#}"))
+                    ));
                     answer(outbox, &peer, Control::Reject(ticket.attempt));
                 }
             }
@@ -1014,7 +1032,10 @@ impl ServingCoordinator {
             let control = match Control::decode(frame) {
                 Ok(Control::Read(ticket, desc)) => {
                     if let Err(e) = leases.start(&peer, ticket, desc) {
-                        warn_refused(format_args!("NIXL read rejected: {e}"));
+                        warn_refused(format_args!(
+                            "NIXL read rejected: {}",
+                            loggable_peer_text(&e.to_string())
+                        ));
                         answer(outbox, &peer, Control::Reject(ticket.attempt));
                     }
                     return;
@@ -1039,7 +1060,10 @@ impl ServingCoordinator {
                     }
                     answer(outbox, &peer, reply);
                 }
-                Err(e) => warn_refused(format_args!("invalid native handoff: {e:#}")),
+                Err(e) => warn_refused(format_args!(
+                    "invalid native handoff: {}",
+                    loggable_peer_text(&format!("{e:#}"))
+                )),
             }
         }
     }
@@ -1252,7 +1276,10 @@ impl ServingCoordinator {
                             );
                         }
                         Err(e) => {
-                            warn_refused(format_args!("NIXL read failed: {e}"));
+                            warn_refused(format_args!(
+                                "NIXL read failed: {}",
+                                loggable_peer_text(&e.to_string())
+                            ));
                             let _ = leases.transition(
                                 &peer, ticket, Phase::Cancelled, std::time::Instant::now(),
                             );
@@ -1357,8 +1384,18 @@ const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Report a refused handoff. A peer can cause one per frame, so the warnings
 /// have a budget and the rest is logged at debug.
-fn warn_refused(what: std::fmt::Arguments<'_>) {
+pub(super) fn warn_refused(what: std::fmt::Arguments<'_>) {
     if handshake_warn_allowed(HandshakeWarnClass::HandoffPart) {
+        tracing::warn!("{what}");
+    } else {
+        tracing::debug!("{what}");
+    }
+}
+
+/// Report a request that this prefill node could not serve or answer. A peer can cause
+/// one per request, so the warnings have a budget, like [`warn_refused`].
+fn warn_request_failed(what: std::fmt::Arguments<'_>) {
+    if handshake_warn_allowed(HandshakeWarnClass::RequestFailed) {
         tracing::warn!("{what}");
     } else {
         tracing::debug!("{what}");

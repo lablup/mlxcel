@@ -73,6 +73,8 @@
 //! - [`HandshakeWarnClass::PrefillIntake`]: a frame a prefill node dropped,
 //!   because it is no request or names a return address that is not its sender's
 //!   (#4427). An authenticated peer can send them in a loop.
+//! - [`HandshakeWarnClass::RequestFailed`]: a request a prefill node took and
+//!   could not serve or answer (#4428). An empty prompt is enough to cause one.
 //!
 //! Each class has its own window of [`HANDSHAKE_WARN_PER_WINDOW`] warnings
 //! per [`HANDSHAKE_WARN_WINDOW`]. When a window rolls over and the previous
@@ -148,10 +150,12 @@ pub(crate) enum HandshakeWarnClass {
     PrefillIntake,
     /// A result frame without the epoch of the router (#4428).
     RouterEpoch,
+    /// A request a prefill node could not serve or answer (#4428).
+    RequestFailed,
 }
 
 /// Number of classes, one window slot each.
-const CLASS_COUNT: usize = 13;
+const CLASS_COUNT: usize = 14;
 
 impl HandshakeWarnClass {
     fn index(self) -> usize {
@@ -169,6 +173,7 @@ impl HandshakeWarnClass {
             Self::Unreachable => 10,
             Self::PrefillIntake => 11,
             Self::RouterEpoch => 12,
+            Self::RequestFailed => 13,
         }
     }
 }
@@ -189,6 +194,7 @@ impl fmt::Display for HandshakeWarnClass {
             Self::Unreachable => "unreachable",
             Self::PrefillIntake => "prefill-intake",
             Self::RouterEpoch => "router-epoch",
+            Self::RequestFailed => "request-failed",
         })
     }
 }
