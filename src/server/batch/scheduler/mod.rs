@@ -592,8 +592,8 @@ pub struct BatchScheduler {
     /// #715: padded-token budget bounding a single batched-prefill window.
     ///
     /// The padded batched path pads every row of a cohort to the window's
-    /// longest prompt `L` and materializes a stacked `[B, L, L]` FP32 attention
-    /// mask, an `O(B*L^2)` transient. This caps `B*L` (`rows * max_len`) so the
+    /// longest prompt `L`, and some families also build a stacked `[B, L, L]`
+    /// FP32 attention mask, an `O(B*L^2)` transient. This caps `B*L` (`rows * max_len`) so the
     /// mask stays within `budget^2 / 2` elements; rows past the budget spill to
     /// the next tick and prefill via the chunked single-sequence path. `0`
     /// disables the cap (uncapped). Resolved once in [`Self::with_config`] /

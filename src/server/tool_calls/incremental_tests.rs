@@ -903,6 +903,18 @@ fn a_tool_name_with_a_newline_stays_on_one_log_line() {
     assert!(log.contains(r"get\nweather"), "{log}");
 }
 
+/// The parser's rejection warning quotes a name the model wrote (#4454).
+#[test]
+fn a_rejected_tool_name_with_a_newline_stays_on_one_log_line() {
+    let text = "<tool_call>{\"name\": \"no\\nsuch\", \"arguments\": {}}</tool_call>";
+    let capture = LogCapture::new();
+    let result = capture.run(|| parse_tool_calls(text, Some(&tools())));
+    assert!(result.tool_calls.is_empty());
+    let log = capture.text();
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(log.contains(r"no\nsuch"), "{log}");
+}
+
 /// #3209 item c: a `nullable: true` string may coerce to JSON null, so the
 /// streamer holds it and sends it whole instead of streaming the text `null`.
 #[test]

@@ -574,8 +574,9 @@ Within a step the decode forward runs first (the replayed decode graph on CUDA w
 The `--kv-cache-budget` guard above bounds steady-state KV, not the transient a
 batched prefill allocates while it runs. When two or more cold prompts share one
 padded batched prefill, the path pads every row to the window's longest prompt
-`L` and materializes a stacked `[B, L, L]` FP32 attention mask plus a
-`[B, L, hidden]` forward. Left uncapped, `B` long prompts arriving together
+`L` and runs a `[B, L, hidden]` forward. A family that needs an explicit mask for
+the padding also materializes a stacked `[B, L, L]` FP32 attention mask (Gemma 4,
+Llama 3 and Qwen 3 do not). There, `B` long uncapped prompts arriving together
 allocate an `O(B*L^2)` mask that ignores `--prefill-chunk-size`: four 8k prompts
 build a `[4, 8192, 8192]` FP32 mask, about 1 GiB, a spike far above the working
 set of the sequential chunked prefill those prompts take when batched prefill is
@@ -611,7 +612,8 @@ takes precedence over the derived default (see
 The derived 4096 is not what every model runs with. A model that pads prompts of different lengths into one forward (Gemma 4, Llama 3 and Qwen 3 among them) uses 64 requests and 16384 tokens when neither flag nor the variable is changed from its default; `MLXCEL_PREFILL_COHORT_CAPS=0` keeps the derived budget. The mask bound at 16384 is `2 * 16384^2` bytes, 512 MiB, for a family that builds the mask; Gemma 4, Llama 3 and Qwen 3 do not. The table below compares no cap with a cap of 4096.
 
 The analytic prediction for four concurrent 8k-token prompts on
-`meta-llama-3.1-8b-instruct-4bit` (Apple M1 Ultra, Metal):
+`meta-llama-3.1-8b-instruct-4bit` (Apple M1 Ultra, Metal). It counts the mask, which
+Llama 3 does not build, so it applies to families that do:
 
 | config | prefill mask window | mask transient (analytic) | path |
 |--------|--------------------:|--------------------------:|------|

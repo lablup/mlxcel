@@ -168,9 +168,9 @@ fn flush_sequential(cohorts: &mut Vec<PrefillCohort>, pending: &mut Vec<usize>) 
 // `plan_prefill_cohorts` decides *which contiguous rows* may batch together;
 // this cap decides *how many* of them a single drained window may hold so the
 // padded batched transient stays bounded. The padded path (`run_padded_batched_prefill`)
-// pads every row of a cohort to the window's longest prompt `L` and runs one
-// stacked `[B, L, L]` FP32 attention mask plus a `[B, L, hidden]` forward. Left
-// uncapped, `B` long prompts arriving together allocate an `O(B*L^2)` mask (four
+// pads every row of a cohort to the window's longest prompt `L` and runs a
+// `[B, L, hidden]` forward, plus a stacked `[B, L, L]` FP32 attention mask on
+// families that need one. On those, left uncapped, `B` long prompts arriving together allocate an `O(B*L^2)` mask (four
 // 8k prompts => a `[4, 8192, 8192]` FP32 mask ~= 1 GiB), a transient the serving
 // path does not model in its steady-state KV budget and which aborts the process
 // on OOM (an uncatchable MLX C++ throw). Bounding `B*L` (`rows * max_len`) to a
