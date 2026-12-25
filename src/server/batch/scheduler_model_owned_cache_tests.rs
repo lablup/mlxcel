@@ -984,3 +984,234 @@ fn iquestloopcoder_scheduler_runs_under_paged_override() {
     let result = run_to_completion(&mut sched, &rx);
     assert_eq!(result.generated_token_ids.len(), 1);
 }
+
+// ── GLM-5 Next: model-owned state without snapshot reuse (issue #3881) ──────
+
+/// The tiny `glm5_next` VLM from the shared fixture checkpoint
+/// (`tests/fixtures/glm5_next/`): KDA and HyperConnection state lives outside
+/// the KV cache and the family does not override `supports_snapshot_reuse`.
+fn glm5_next_fixture_vlm() -> crate::vision::Glm5NextVLModel {
+    use crate::models::Glm5NextModel;
+    use crate::models::glm5_next::Glm5NextTextConfig;
+    use crate::models::glm5_next::sanitize::sanitize_weights;
+    use crate::vision::encoders::glm5_next::{Glm5NextVisionConfig, Glm5NextVisionEncoder};
+    use crate::vision::glm5_next::Glm5NextMediaTokenIds;
+
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/glm5_next");
+    let text = std::fs::read_to_string(dir.join("config.json")).expect("config.json");
+    let cfg: serde_json::Value = serde_json::from_str(&text).expect("parse config.json");
+    let text_config =
+        Glm5NextTextConfig::from_value(cfg["text_config"].clone()).expect("text_config");
+    let (group_size, bits) = text_config.group_size_and_bits();
+    let mut vision_config: Glm5NextVisionConfig =
+        serde_json::from_value(cfg["vision_config"].clone()).expect("vision_config");
+    vision_config.quant_group_size = group_size;
+    vision_config.quant_bits = bits;
+    let raw = mlxcel_core::weights::load_safetensors(dir.join("model.safetensors"))
+        .expect("model.safetensors");
+    let weights =
+        sanitize_weights(raw, &text_config, vision_config.in_channels as i32).expect("sanitize");
+    let id = |key: &str| cfg[key].as_i64().expect("token id") as i32;
+
+    crate::vision::Glm5NextVLModel {
+        text: Glm5NextModel::from_weights(&weights, &text_config).expect("text stack"),
+        vision: Glm5NextVisionEncoder::from_weights(&weights, &vision_config, "visual")
+            .expect("vision tower"),
+        processor: Default::default(),
+        tokens: Glm5NextMediaTokenIds {
+            image: id("image_token_id"),
+            video: id("video_token_id"),
+            image_start: id("image_start_token_id"),
+            image_end: id("image_end_token_id"),
+            video_start: id("video_start_token_id"),
+            video_end: id("video_end_token_id"),
+        },
+    }
+}
+
+/// A scheduler with GLM-5 Next loaded on the paged decode backend, optionally
+/// with a prompt cache installed.
+fn glm5_next_scheduler(store: Option<Arc<PromptCacheStore>>) -> BatchScheduler {
+    let (_tx, rx) = mpsc::channel();
+    let sched = BatchScheduler::with_config(
+        LoadedModel::Glm5NextVLM(glm5_next_fixture_vlm()),
+        MlxcelTokenizer::stub_all_byte_fallback(),
+        vec![EOS_ID],
+        rx,
+        4,
+        8,
+        Arc::new(BatchMetrics::new()),
+        Arc::new(BatchObservability::new()),
+        0,
+        false,
+        PreemptionPolicy::default(),
+        1,
+        DecodeStorageBackend::Paged,
+    )
+    .with_prompt_cache(store);
+    install_thread_local_default_stream(sched.generation_stream.as_ref());
+    sched
+}
+
+/// Sorted `(token id, logprob)` pairs of one streamed step.
+fn sorted_step(payload: mlxcel_core::sampling::TokenLogprobData) -> Vec<(i32, f32)> {
+    let mut pairs = payload.top_alternatives;
+    pairs.sort_by_key(|&(id, _)| id);
+    pairs
+}
+
+/// Run one greedy request to completion, returning its result and the
+/// per-step logprob tables. Drives the scheduler tick by tick so the
+/// `TokenWithLogprobs` events can be collected before `Done`.
+fn run_glm5_next_request(
+    sched: &mut BatchScheduler,
+    tokens: Vec<i32>,
+) -> (
+    crate::server::model_provider::GenerationResult,
+    Vec<Vec<(i32, f32)>>,
+) {
+    let (tx, rx) = mpsc::channel();
+    let mut opts = options();
+    opts.max_tokens = 2;
+    opts.ignore_eos = true;
+    opts.logprobs = mlxcel_core::sampling::LogprobsConfig {
+        enabled: true,
+        top_k: 64,
+        ..Default::default()
+    };
+    sched.enqueue_request(
+        "prompt".to_string(),
+        Some(tokens),
+        opts,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        tx,
+        Arc::new(AtomicBool::new(false)),
+        true,
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    let mut steps = Vec::new();
+    loop {
+        match sched.decide_action() {
+            BatchSchedulerAction::Prefill(id) => {
+                sched.prepare_admission();
+                sched.execute_prefill_action(id);
+            }
+            BatchSchedulerAction::Decode(ids) => sched.execute_decode_step(&ids),
+            BatchSchedulerAction::Idle => {}
+            other => panic!("unexpected scheduler action {other:?}"),
+        }
+        sched.finalize_completed();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                GenerateEvent::TokenWithLogprobs(_, _, payload) => steps.push(sorted_step(payload)),
+                GenerateEvent::Done(result) => return (result, steps),
+                GenerateEvent::Error(err) => panic!("generation failed: {err}"),
+                _ => {}
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the request never finished"
+        );
+    }
+}
+
+/// Largest per-entry difference between two step-logprob tables, asserting
+/// both tables describe the same tokens in the same order.
+fn max_logprob_step_diff(a: &[Vec<(i32, f32)>], b: &[Vec<(i32, f32)>]) -> f32 {
+    assert_eq!(a.len(), b.len(), "step count mismatch");
+    let mut max_diff = 0.0f32;
+    for (step_a, step_b) in a.iter().zip(b) {
+        assert_eq!(step_a.len(), step_b.len(), "vocab logprob count mismatch");
+        for (&(id_a, lp_a), &(id_b, lp_b)) in step_a.iter().zip(step_b) {
+            assert_eq!(id_a, id_b, "token id mismatch");
+            max_diff = max_diff.max((lp_a - lp_b).abs());
+        }
+    }
+    max_diff
+}
+
+/// Issue #3881: GLM-5 Next keeps KDA and HyperConnection state outside the
+/// KV cache and does not override `supports_snapshot_reuse`, so a second
+/// request sharing a prefix must be declined with `ModelOwnedState` and answer
+/// exactly like a cold run.
+///
+/// Fails if the decline is removed: the reject counter stays at zero and the
+/// shared prefix would be reused without the state it depends on.
+#[test]
+fn glm5_next_shared_prefix_declines_with_model_owned_state_and_matches_cold_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _runtime = crate::initialize_runtime();
+    let store = test_store();
+
+    // Precondition: the family has no snapshot reuse and its state is
+    // scheduler-owned (it cannot be restored from a KV snapshot).
+    let model = glm5_next_fixture_vlm();
+    assert!(
+        !LanguageModel::supports_snapshot_reuse(&model),
+        "GLM-5 Next must not claim snapshot reuse"
+    );
+    assert_eq!(
+        LanguageModel::sequence_state_layout(&model).backend,
+        SequenceStateBackend::SchedulerOwned,
+        "GLM-5 Next state is scheduler-owned"
+    );
+
+    let shared = [3, 9, 14, 22, 31, 40, 5, 17, 28, 36, 11, 44];
+    let mut first_prompt = shared.to_vec();
+    first_prompt.extend([2, 6, 13, 19]);
+    let mut second_prompt = shared.to_vec();
+    second_prompt.extend([8, 16, 23, 37]);
+
+    let mut sched = glm5_next_scheduler(Some(store.clone()));
+    let (first, _) = run_glm5_next_request(&mut sched, first_prompt);
+    assert!(
+        !first.generated_token_ids.is_empty(),
+        "the first request must generate a token"
+    );
+    assert_eq!(
+        sched
+            .batch_observability
+            .snapshot()
+            .prompt_cache_reject_model_owned_state,
+        1,
+        "a finished GLM-5 Next request must record the ModelOwnedState decline"
+    );
+    let stats = store.stats();
+    assert_eq!(stats.entries, 0, "no prompt-cache entry may be stored");
+    assert_eq!(
+        stats.snapshot_entries, 0,
+        "no model-state snapshot may be stored either"
+    );
+    assert_eq!(stats.inserts, 0, "no detached K/V set was donated");
+
+    // Turn 2 shares the prefix: it is declined again and must not reuse it.
+    let (second, second_logprobs) = run_glm5_next_request(&mut sched, second_prompt.clone());
+    assert_eq!(
+        second.cached_tokens, 0,
+        "the shared prefix must not be reused on a model without snapshot reuse"
+    );
+    assert_eq!(
+        sched
+            .batch_observability
+            .snapshot()
+            .prompt_cache_reject_model_owned_state,
+        2,
+        "the second request declines again"
+    );
+    assert_eq!(store.stats().entries, 0, "still nothing stored");
+
+    // The same prompt on a cold scheduler (no prompt cache at all) must
+    // produce identical tokens and logits.
+    let mut cold = glm5_next_scheduler(None);
+    let (cold_result, cold_logprobs) = run_glm5_next_request(&mut cold, second_prompt);
+    assert_eq!(second.generated_token_ids, cold_result.generated_token_ids);
+    assert!(!second_logprobs.is_empty(), "logprobs must have streamed");
+    let diff = max_logprob_step_diff(&second_logprobs, &cold_logprobs);
+    assert!(
+        diff < 2e-3,
+        "a declined GLM-5 Next request must match the cold run, max diff {diff}"
+    );
+}
