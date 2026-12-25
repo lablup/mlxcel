@@ -610,6 +610,19 @@ Admission uses `effective_prompt_len + max_new_tokens <= context_capacity`. Text
 
 Larger capacities trade flexibility for resources: KV memory grows linearly with capacity, and the attention mask and scores of a one-pass prefill grow quadratically. A chunked prefill (below) scores each chunk against the whole capacity, so its scratch memory grows linearly. Compilation can take longer. This backend emits a separate static StableHLO graph for each capacity; it does not claim or rely on dynamic StableHLO sequence shapes.
 
+`XlaBatchEngine` runs many sequences at once: `B_max` slots share one rank-5 KV
+cache and serve a request stream, so the device stays full. Requests of different
+lengths join and leave the batch at different times; a freed slot is recycled by
+a new request whose prompt KV is written **device-side** into just that slot
+(no host round-trip), so admitting one sequence does not disturb the others. The
+ragged decode graph advances every active slot one token per step, each at its
+own position. Greedy, fixed `B_max ∈ {4, 8}` (the bundled ragged graphs),
+contiguous per-slot KV.
+
+The engine is backend-neutral at the request level (`submit` a prompt + budget +
+[`SampleParams`](src/sampler.rs), `pump` a step, read per-request `EngineEvent`s,
+`cancel`); it holds no server types, so the server adapter wraps it unchanged.
+
 ### Chunked prefill
 
 A prefill runs in chunks of 1024 tokens against the KV cache (issue #4417), so the number of graph calls follows the prompt and not the context capacity. Each call scores 1024 rows against the whole cache, so its time and scratch memory grow linearly with the capacity, where a one-pass prefill grows quadratically. `prefill.main` takes one chunk, its first cache row and the cache, and returns the chunk's new K/V rows plus the hidden row of its last prompt token; it scores the chunk against `past + chunk` keys and never builds a mask or score with two capacity-sized axes. The C shim (`csrc/xla_prefill_chunk.h`) calls it `ceil(prompt / 1024)` times, copies each chunk's real rows into the cache on the device, and calls `prefill.head` once for the final norm and the LM head. `prefill_embeddings.main` works the same way and takes its chunk's rows of the attention bias. A batch slot is invalid from before the first chunk until the last one, the head and the readback have succeeded, and a prefill writes only its own slot's rows.
@@ -635,19 +648,6 @@ A slot or cache that an earlier prompt used is zeroed before the first chunk: th
 An embeddings prompt still builds its attention bias as `[capacity, capacity]` f32 on the host (4 GiB at 32768); only the chunk's rows go to the device.
 
 The embeddings entry refuses, before any device call, an attention bias that lets a prompt position attend past the end of its own chunk.
-
-`XlaBatchEngine` runs many sequences at once: `B_max` slots share one rank-5 KV
-cache and serve a request stream, so the device stays full. Requests of different
-lengths join and leave the batch at different times; a freed slot is recycled by
-a new request whose prompt KV is written **device-side** into just that slot
-(no host round-trip), so admitting one sequence does not disturb the others. The
-ragged decode graph advances every active slot one token per step, each at its
-own position. Greedy, fixed `B_max ∈ {4, 8}` (the bundled ragged graphs),
-contiguous per-slot KV.
-
-The engine is backend-neutral at the request level (`submit` a prompt + budget +
-[`SampleParams`](src/sampler.rs), `pump` a step, read per-request `EngineEvent`s,
-`cancel`); it holds no server types, so the server adapter wraps it unchanged.
 
 ### Sampling (Stage 2d)
 

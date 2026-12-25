@@ -15,9 +15,10 @@
 //! The chunked prefill against the one-pass graph (issue #4417).
 //!
 //! Each equivalence test evaluates both modules on the same random weights and
-//! drives the chunked one as the C shim does: a cache that holds an earlier
-//! prompt's rows, `ceil(len / C)` calls, only the real rows written back, and
-//! one head call. The capacity is not a multiple of the chunk, so the last
+//! drives the chunked one as the C shim does: `ceil(len / C)` calls, only the
+//! real rows written back, and one head call. The shim clears a reused cache;
+//! here it starts with large stale rows, to show that the mask hides them. The
+//! capacity is not a multiple of the chunk, so the last
 //! chunk also runs past it.
 
 use super::config::{Config, MropeConfig, MropeLayout, NormStyle, QkNorm};

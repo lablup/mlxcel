@@ -181,8 +181,8 @@ fn emit_main(
     let (cos, sin, cos_local, sin_local) = prefill_rope(&mut b, c, &k, &positions, chunk);
 
     // The cache row of each query, and of each key. A past row at or after
-    // `start` holds nothing of this prompt (zeros, or an earlier occupant of
-    // the slot), so it gets a row number no query reaches.
+    // `start` holds nothing of this prompt (the runtime cleared it), so it gets
+    // a row number no query reaches.
     let rows = b.iota(chunk);
     let start_rows = b.broadcast(&start, &[], vec![chunk]);
     let query_rows = b.add(&start_rows, &rows);

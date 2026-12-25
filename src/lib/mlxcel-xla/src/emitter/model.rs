@@ -4181,7 +4181,7 @@ fn causal_masks(
     row: &Val,
     col: &Val,
 ) -> (Val, Option<Val>) {
-    let (cmask, negs) = causal_mask(b, k, row, col); // [Lp, Lp]
+    let (cmask, negs) = causal_mask(b, k, row, col); // [queries, keys]
     // Gemma2 local (sliding-window) mask (issue #495): a local layer keeps key j
     // for query i iff `i - j < W`. And it into the causal `cmask` with one
     // more `select`. Emitted only for a windowed config; reused by every
