@@ -75,6 +75,9 @@ fn fill_allocator_cache() -> usize {
     mlxcel_core::eval(&total);
     drop(total);
     drop(scratch);
+    // The GPU backends return a buffer to the cache once the work that used
+    // it has completed.
+    mlxcel_core::synchronize_default();
     mlxcel_core::get_cache_memory()
 }
 
