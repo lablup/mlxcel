@@ -3381,13 +3381,14 @@ fn refuse_unchunkable_bias(
     chunk: Option<usize>,
 ) -> Result<(), String> {
     match chunk {
-        Some(chunk) => refuse_attention_past_chunk(
+        // A causal bias masks every later key already.
+        Some(chunk) if !prepared.causal => refuse_attention_past_chunk(
             &prepared.attention_bias,
             prepared.context_capacity,
             prepared.effective_len,
             chunk,
         ),
-        None => Ok(()),
+        _ => Ok(()),
     }
 }
 

@@ -384,6 +384,14 @@ static bool xla_is_prefill_cache(const xla_ctx* c,
   return true;
 }
 
+// Zero a cache another prompt has used. A chunk reads every past row and hides
+// the unwritten ones by adding a large negative number to their scores, which
+// hides any finite value but not a NaN or an infinity.
+static iree_status_t xla_clear_cache(xla_ctx* c, iree_hal_buffer_view_t* cache) {
+  return xla_zero_fill_device(c, iree_hal_buffer_view_buffer(cache),
+                              c->prefill_kv_bytes);
+}
+
 // Prefill the single-sequence cache. The context owns no cache while the chunks
 // run, so a failure leaves the decode nothing to continue from.
 static iree_status_t xla_prefill_chunks_single(xla_ctx* c,
@@ -395,7 +403,10 @@ static iree_status_t xla_prefill_chunks_single(xla_ctx* c,
   c->kv_import_pending = 0;
   iree_status_t status = iree_ok_status();
   for (int32_t i = 0; i < 2 && iree_status_is_ok(status); ++i) {
-    if (xla_is_prefill_cache(c, kv[i])) continue;
+    if (xla_is_prefill_cache(c, kv[i])) {
+      status = xla_clear_cache(c, kv[i]);
+      continue;
+    }
     if (kv[i]) iree_hal_buffer_view_release(kv[i]);
     kv[i] = NULL;
     status = xla_alloc_zeroed_bv(c, 4, c->prefill_kv_dims,
@@ -454,6 +465,9 @@ static iree_status_t xla_prefill_chunks_slot(xla_ctx* c, int32_t slot,
   iree_status_t status = xla_slot_cache_view(c, c->kcache_b, slot, &kv[0]);
   if (iree_status_is_ok(status)) {
     status = xla_slot_cache_view(c, c->vcache_b, slot, &kv[1]);
+  }
+  for (int32_t i = 0; i < 2 && iree_status_is_ok(status); ++i) {
+    status = xla_clear_cache(c, kv[i]);
   }
   if (iree_status_is_ok(status)) {
     status = xla_run_prefill_chunks(c, in, kv, &result);

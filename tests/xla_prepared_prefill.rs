@@ -626,9 +626,6 @@ const GEMMA3_CAPACITY: usize = 16;
 const GEMMA3_PAD: i32 = 0;
 const GEMMA3_IMAGE: i32 = 9;
 
-/// `(((index + seed * 17) % 29) - 14) / 14 * scale`: deterministic values in
-/// `[-scale, scale]`, large enough that a masking difference moves the logits
-/// well past the parity tolerance.
 /// Issue #4417: an embeddings prompt prefilled in chunks returns the logits of
 /// the one-pass prefill, with a causal bias and with one that hides a key and
 /// looks ahead inside a chunk. A bias that looks past its chunk is refused.
@@ -695,6 +692,9 @@ fn local_task_chunked_embeddings_prefill_matches_one_pass() {
     assert!(error.contains("position 5 attends position 8"), "{error}");
 }
 
+/// `(((index + seed * 17) % 29) - 14) / 14 * scale`: deterministic values in
+/// `[-scale, scale]`, large enough that a masking difference moves the logits
+/// well past the parity tolerance.
 fn scaled_values(elements: usize, seed: usize, scale: f32) -> Vec<f32> {
     (0..elements)
         .map(|index| (((index + seed * 17) % 29) as f32 - 14.0) / 14.0 * scale)

@@ -612,7 +612,7 @@ Larger capacities trade flexibility for resources: KV memory grows linearly with
 
 ### Chunked prefill
 
-A prefill runs in chunks of 1024 tokens against the KV cache (issue #4417), so its time and scratch memory follow the prompt and not the context capacity. `prefill.main` takes one chunk, its first cache row and the cache, and returns the chunk's new K/V rows plus the hidden row of its last prompt token; it scores the chunk against `past + chunk` keys and never builds a mask or score with two capacity-sized axes. The C shim (`csrc/xla_prefill_chunk.h`) calls it `ceil(prompt / 1024)` times, copies each chunk's real rows into the cache on the device, and calls `prefill.head` once for the final norm and the LM head. `prefill_embeddings.main` works the same way and takes its chunk's rows of the attention bias. A batch slot is invalid from before the first chunk until the last one, the head and the readback have succeeded, and a prefill writes only its own slot's rows.
+A prefill runs in chunks of 1024 tokens against the KV cache (issue #4417), so the number of graph calls follows the prompt and not the context capacity. Each call scores 1024 rows against the whole cache, so its time and scratch memory grow linearly with the capacity, where a one-pass prefill grows quadratically. `prefill.main` takes one chunk, its first cache row and the cache, and returns the chunk's new K/V rows plus the hidden row of its last prompt token; it scores the chunk against `past + chunk` keys and never builds a mask or score with two capacity-sized axes. The C shim (`csrc/xla_prefill_chunk.h`) calls it `ceil(prompt / 1024)` times, copies each chunk's real rows into the cache on the device, and calls `prefill.head` once for the final norm and the LM head. `prefill_embeddings.main` works the same way and takes its chunk's rows of the attention bias. A batch slot is invalid from before the first chunk until the last one, the head and the readback have succeeded, and a prefill writes only its own slot's rows.
 
 `Config::prefill_plan` is the single decision: the emitter, the loader and the artifact identity read it. It keeps one pass, whose attention scores are `[capacity, capacity]`, in these cases:
 
@@ -625,6 +625,14 @@ A prefill runs in chunks of 1024 tokens against the KV cache (issue #4417), so i
 | caller-supplied bidirectional mask | An image block of the Gemma 3 VLM attends forward, past the end of a chunk. Text prompts of the same model are chunked. |
 | Gemma 3n | It has its own emitter. |
 | capacity within one chunk | There is nothing to split at a capacity of 1024 or less. |
+
+A slot or cache that an earlier prompt used is zeroed before the first chunk: the mask hides finite stale rows, but not a NaN or an infinity.
+
+`prefill.head` contracts the `[V, H]` head of the server layout in place. A one-pass prefill of that layout still makes a transposed f16 copy of the head on every call.
+
+`MLXCEL_XLA_QUANT=packed` dequantizes the packed projections inside the prefill graph, so a prompt of N chunks pays for that N times.
+
+An embeddings prompt still builds its attention bias as `[capacity, capacity]` f32 on the host (4 GiB at 32768); only the chunk's rows go to the device.
 
 The embeddings entry refuses, before any device call, an attention bias that lets a prompt position attend past the end of its own chunk.
 

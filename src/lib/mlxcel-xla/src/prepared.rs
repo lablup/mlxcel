@@ -84,6 +84,9 @@ pub(crate) struct PreparedIreePrefill {
     pub(crate) embeddings: Vec<f32>,
     pub(crate) positions: PreparedIreePositions,
     pub(crate) attention_bias: Vec<f32>,
+    /// `attention_bias` masks every key after its query.
+    #[cfg_attr(not(feature = "iree"), allow(dead_code))]
+    pub(crate) causal: bool,
     pub(crate) effective_len: usize,
     pub(crate) hidden_size: usize,
     pub(crate) context_capacity: usize,
@@ -645,6 +648,7 @@ impl PreparedIreePrefill {
             embeddings,
             positions,
             attention_bias,
+            causal: value.attention_bias.causal,
             effective_len,
             hidden_size,
             context_capacity,

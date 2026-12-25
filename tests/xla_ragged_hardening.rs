@@ -72,15 +72,40 @@ fn add_tensor(
 }
 
 fn create_tiny_model() -> TinyModel {
+    tiny_model(true, deterministic_values(VOCAB * HIDDEN, 1))
+}
+
+/// The token whose embedding is NaN in [`create_poison_model`]. It is not the
+/// padding token 0, and `chunk_prompt(9, 3)` does not contain it.
+const POISON: i32 = 1;
+
+/// The tiny model with an untied head and one NaN embedding row, so a prompt
+/// with [`POISON`] leaves NaN K/V rows behind.
+fn create_poison_model() -> TinyModel {
+    let mut embeddings = deterministic_values(VOCAB * HIDDEN, 1);
+    let row = POISON as usize * HIDDEN;
+    embeddings[row..row + HIDDEN].fill(f32::NAN);
+    tiny_model(false, embeddings)
+}
+
+fn tiny_model(tied: bool, embeddings: Vec<f32>) -> TinyModel {
     let dir = tempfile::tempdir().expect("temporary model directory");
     std::fs::write(
         dir.path().join("config.json"),
-        r#"{"model_type":"llama","hidden_size":8,"intermediate_size":16,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":4,"vocab_size":32,"rms_norm_eps":1e-6,"rope_theta":10000.0,"tie_word_embeddings":true}"#,
+        r#"{"model_type":"llama","hidden_size":8,"intermediate_size":16,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":4,"vocab_size":32,"rms_norm_eps":1e-6,"rope_theta":10000.0,"tie_word_embeddings":TIED}"#
+            .replace("TIED", if tied { "true" } else { "false" }),
     )
     .expect("model config");
 
-    let embeddings = deterministic_values(VOCAB * HIDDEN, 1);
     let mut tensors = Vec::new();
+    if !tied {
+        add_tensor(
+            &mut tensors,
+            "lm_head.weight",
+            &[VOCAB, HIDDEN],
+            deterministic_values(VOCAB * HIDDEN, 9),
+        );
+    }
     add_tensor(
         &mut tensors,
         "model.embed_tokens.weight",
@@ -573,6 +598,39 @@ fn chunked_slot_prefill_matches_one_pass_over_a_reused_slot() {
         );
         assert_eq!(slot_rows(&mut chunked, 1, neighbour.len()), kept);
     }
+}
+
+/// Issue #4417: the mask hides a finite stale row but not a NaN one, so a
+/// prompt that overflowed must leave nothing for the next prompt to read.
+/// The capacity is a whole number of chunks, as the real ones are.
+#[test]
+#[ignore = "requires the pinned IREE runtime and compiler"]
+fn a_nan_prompt_does_not_reach_the_next_one_in_its_slot_or_cache() {
+    const CAPACITY: usize = 4 * CHUNK;
+    let fixture = create_poison_model();
+    let device = device();
+    let (clean, poison) = (chunk_prompt(9, 3), vec![POISON; CAPACITY]);
+    assert!(!clean.contains(&POISON));
+
+    let load = || IreeRaggedLlama::load(fixture.path(), &device, 4, CAPACITY);
+    let want = with_chunk(CAPACITY, load)
+        .prefill_slot_logits(0, &clean)
+        .expect("one pass");
+    let mut engine = with_chunk(CHUNK, load);
+    engine.prefill_slot_logits(0, &poison).expect("poison");
+    let left = slot_rows(&mut engine, 0, CAPACITY);
+    assert!(left.iter().all(|v| v.is_nan()), "the fixture poisons K/V");
+    let got = engine.prefill_slot_logits(0, &clean).expect("clean");
+    assert_close("logits after a NaN prompt", &got, &want);
+
+    let load = || IreeLlama::load(fixture.path(), &device, CAPACITY);
+    let want = with_chunk(CAPACITY, load)
+        .prefill_first(&clean)
+        .expect("one pass");
+    let mut engine = with_chunk(CHUNK, load);
+    engine.prefill_first(&poison).expect("poison");
+    assert_eq!(engine.prefill_first(&clean).expect("clean"), want);
+    assert_ne!(want, 0, "argmax of all-NaN logits would also be token 0");
 }
 
 /// Issue #4417: a failure in the second chunk leaves its slot invalid, the
