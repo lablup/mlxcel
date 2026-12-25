@@ -1861,13 +1861,16 @@ const AGGRESSIVE_FUSION_FLAG: &str = "--iree-dispatch-creation-enable-aggressive
 /// ragged; IREE 3.14.0). The tiny fixture compiles either way, so the guard is
 /// `decode_flags_tests::gemma4_e2b_cuda_decode_compiles` on the checkpoint's
 /// own config.
+///
+/// issue #4452: on Metal, a decode with a key mask that only one attention
+/// layer reads (such as the tiny Kimi-Linear graph of issue #3358), a decode
+/// with a wide MoE router, and a multi-row decode with a wide embedding stay
+/// on the defaults ([`Config::metal_decode_needs_default_fusion`]).
 fn decode_compile_flags(cfg: &RuntimeConfig, decode_rows: usize, flags: &[String]) -> Vec<String> {
     let mut decode_flags = flags.to_vec();
     match cfg {
-        // IREE 3.14 on Metal cannot lower the workgroup allocation in the
-        // aggressively fused Kimi-Linear MLA softmax (issue #3358).
         RuntimeConfig::Dense(config)
-            if config.weight_scheme == WeightScheme::KimiLinear
+            if config.metal_decode_needs_default_fusion(decode_rows)
                 && flags
                     .iter()
                     .any(|flag| flag == "--iree-hal-target-device=metal") => {}
@@ -1879,6 +1882,36 @@ fn decode_compile_flags(cfg: &RuntimeConfig, decode_rows: usize, flags: &[String
         RuntimeConfig::Gemma3n(_) => {}
     }
     decode_flags
+}
+
+/// The config a ragged bundle of `b_max` rows is emitted from on `device`. It
+/// reads only the model directory, so a test needs no weights or device.
+///
+/// # Errors
+/// When the config is refused, `b_max` is not one of [`RAGGED_B_VALUES`], or
+/// the vocabulary table is too large for a batch on Metal
+/// ([`Config::check_metal_ragged_table`]).
+fn ragged_runtime_config(
+    model_dir: &Path,
+    device: &str,
+    b_max: usize,
+    context_capacity: usize,
+) -> Result<RuntimeConfig, String> {
+    let mut cfg = RuntimeConfig::from_json(model_dir, context_capacity)?;
+    checked_ffi_int(b_max, "b_max")?;
+    if !RAGGED_B_VALUES.contains(&b_max) {
+        return Err(format!(
+            "the OpenXLA serve worker selects B_max from {RAGGED_B_VALUES:?}; \
+             {b_max} is not one of them"
+        ));
+    }
+    if let RuntimeConfig::Dense(config) = &cfg
+        && device == "metal"
+    {
+        config.check_metal_ragged_table()?;
+    }
+    cfg.set_ragged_device(device);
+    Ok(cfg)
 }
 
 /// The flags of a bundle's prefill members and of its decode.
@@ -4306,15 +4339,7 @@ impl IreeRaggedLlama {
                 <= 1
         );
         let load_started = std::time::Instant::now();
-        let mut cfg = RuntimeConfig::from_json(model_dir, context_capacity)?;
-        checked_ffi_int(b_max, "b_max")?;
-        if !RAGGED_B_VALUES.contains(&b_max) {
-            return Err(format!(
-                "the OpenXLA serve worker selects B_max from {RAGGED_B_VALUES:?}; \
-                 {b_max} is not one of them"
-            ));
-        }
-        cfg.set_ragged_device(device);
+        let mut cfg = ragged_runtime_config(model_dir, device, b_max, context_capacity)?;
         // issue #2922: run the ragged batch engine's projections from the
         // checkpoint's packed 4-bit weights through the native multi-row HIP
         // GEMV. As on the single-sequence path, any unsupported checkpoint or

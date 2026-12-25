@@ -1584,6 +1584,11 @@ jobs:
   #     but only by hand.
   #   - macOS and `IREE_DIST` builds of the same features. Neither has a runner
   #     with the required distribution.
+  #   - The tests that compile graphs for Metal (`recurrent_metal_compile_tests`
+  #     and `decode_flags_tests::metal_decodes_compile_with_the_production_flags`).
+  #     They are built only on macOS, so no workflow runs them. Run them by hand
+  #     on a Mac after `scripts/iree/setup-macos.sh`, above all when the IREE pin
+  #     moves.
   xla-compile:
     name: OpenXLA feature compile
     needs: changes

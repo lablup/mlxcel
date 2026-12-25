@@ -816,6 +816,22 @@ Decode rates after a 512-token prompt at context capacity 640, greedy, median of
 
 GLM-4.5-Air with the default flags decodes at 1.07 tok/s at batch 4 and 1.12 at batch 8 (one 16-token run each). With its top-k lowered to 6 only to make both flag sets compile, aggressive fusion gave the same tokens and 1.473 against 1.381 tok/s at batch 4, about 7% faster. A top-k selection that does not unroll one argmax-and-mask step per expert might bring that gain to top-8 models; nothing measured here shows that it would.
 
+### Decode fusion on Metal (issue #4452, 2026-12)
+
+`Config::metal_decode_needs_default_fusion` keeps three kinds of decode on the IREE default flags on `metal`, because IREE 3.14.0 cannot compile them with aggressive fusion. The flags on the other devices do not depend on it.
+
+| Decode | What aggressive fusion does | Affects |
+|---|---|---|
+| A key mask that only one attention layer reads, at any row count | Computes the mask inside the softmax dispatch | Tiny fixtures of Cohere2, LFM2, LFM2-MoE, Nemotron-H, PLaMo 2 and Kimi-Linear. Released checkpoints share each mask between layers |
+| Four or eight rows with a hidden size above 4096, or with an odd part above 32 (2880 = 64 x 45), when the first layer norms its input | Computes the embedding gather inside the first norm's dispatch | Any family, for example Nemotron-Nano-9B-v2 (4480) |
+| An MoE with more than 56 experts, unless the count is an odd multiple of 32 (96, 160) | Computes the expert indices inside the router's reductions | Gemma 4 26B-A4B (128 experts, top-8) |
+
+In each case the dispatch needs a workgroup buffer of `index` values, which the SPIR-V conversion rejects, or more than 32 KiB of workgroup memory. The sizes come from compiling two-layer graphs at 59 widths and 27 expert counts, and every fixture at a width of 5120. After an IREE upgrade, check them with `decode_flags_tests::metal_decodes_compile_with_the_production_flags` on a Mac; no CI job runs it.
+
+The flags do not help two other cases, which fail for Metal with either set: a router of 64, 128, 192, 256 or 320 experts at the tested top-k of 1, 2, 4 and 6 (Nemotron-3-Nano-30B-A3B, GLM-4.7-Flash, DeepSeek-V2-Lite), and the eight-row Gemma 4 E2B decode.
+
+A batch on Metal is also refused at load when the f32 vocabulary table (`vocab_size` x `hidden_size` x 4 bytes) is larger than 4 GiB, for example Gemma 4 31B (5.25 GiB). The four-row graph compiles with the default flags, but on Metal it reads the table wrong past 4 GiB: in a 300000 x 4096 graph the logits are wrong from id 262144 on, which is the 4 GiB offset, and gathering that row fails the GPU command. Splitting the head into smaller slices did not help. The other devices do not have this check.
+
 ### int8 packed dequant on GB10 / CUDA: the fusion gate (2026-07-01)
 
 The int8 lever was picked up on a GB10 (Grace-Blackwell, CUDA via the source-built

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Decode compile flag selection (issues #3043, #3363 and #4196).
+//! Decode compile flag selection (issues #3043, #3363, #4196 and #4452).
 
 use super::*;
 use crate::iree_compile_check::{available_or_skip, cuda_compiler_or_skip};
@@ -66,19 +66,303 @@ fn dense_decode_keeps_aggressive_fusion_on_every_device() {
     }
 }
 
-#[test]
-fn kimi_linear_uses_default_decode_fusion_on_metal() {
-    let config = Config::from_json_str(include_str!("../assets/kimi_linear/config.json")).unwrap();
-    let cfg = RuntimeConfig::Dense(Box::new(config));
-    let flags = target_flags("metal").unwrap();
-    for rows in [1, 4] {
-        assert_eq!(decode_compile_flags(&cfg, rows, &flags), flags);
+/// The fixtures whose decode fails to compile for Metal with aggressive fusion
+/// because one attention layer alone reads a key mask (issues #3358 and #4452).
+const ONE_READER_FIXTURES: [(&str, &str); 6] = [
+    ("cohere2", include_str!("../assets/cohere2/config.json")),
+    ("lfm2", include_str!("../assets/lfm2-tiny/config.json")),
+    (
+        "lfm2_moe",
+        include_str!("../assets/lfm2-moe-tiny/config.json"),
+    ),
+    (
+        "nemotron_h",
+        include_str!("../assets/nemotron_h/config.json"),
+    ),
+    ("plamo2", include_str!("../assets/plamo2/config.json")),
+    (
+        "kimi_linear",
+        include_str!("../assets/kimi_linear/config.json"),
+    ),
+];
+
+/// The parsed `json` with `edits` applied to its top level, at the default
+/// context capacity.
+fn dense_config(json: &str, edits: &[(&str, serde_json::Value)]) -> RuntimeConfig {
+    let mut root: serde_json::Value = serde_json::from_str(json).unwrap();
+    for (key, value) in edits {
+        root[*key] = value.clone();
     }
-    for device in ["cuda", "local-task"] {
-        let flags = target_flags(device).unwrap();
-        assert!(has_aggressive_fusion(&decode_compile_flags(
-            &cfg, 1, &flags
-        )));
+    RuntimeConfig::Dense(Box::new(
+        Config::from_json_str(&root.to_string())
+            .unwrap()
+            .with_context_capacity(crate::DEFAULT_CONTEXT_CAPACITY)
+            .unwrap(),
+    ))
+}
+
+/// A two-layer dense config of hidden size `hidden`.
+fn dense_of_width(hidden: usize) -> RuntimeConfig {
+    dense_config(
+        include_str!("../assets/mistral/config.json"),
+        &[
+            ("hidden_size", hidden.into()),
+            ("num_attention_heads", 8.into()),
+            ("num_key_value_heads", 8.into()),
+        ],
+    )
+}
+
+/// issue #4452: a decode whose key mask has one reader drops aggressive fusion
+/// on Metal, and keeps the flags it had on every other device.
+#[test]
+fn one_reader_mask_decode_drops_aggressive_fusion_on_metal() {
+    let metal = target_flags("metal").unwrap();
+    for (what, json) in ONE_READER_FIXTURES {
+        let cfg = dense_config(json, &[]);
+        for rows in [1, 4, 8] {
+            assert_eq!(
+                decode_compile_flags(&cfg, rows, &metal),
+                metal,
+                "{what} x {rows} rows"
+            );
+            for device in ["cuda", "local-task"] {
+                let decode = decode_compile_flags(&cfg, rows, &target_flags(device).unwrap());
+                assert!(has_aggressive_fusion(&decode), "{device} {what} x {rows}");
+            }
+        }
+    }
+    // The same families with every mask shared, as released checkpoints have.
+    for (what, json, edit) in [
+        (
+            "cohere2",
+            ONE_READER_FIXTURES[0].1,
+            ("num_hidden_layers", serde_json::json!(4)),
+        ),
+        (
+            "lfm2",
+            ONE_READER_FIXTURES[1].1,
+            ("full_attn_idxs", serde_json::json!([1, 2])),
+        ),
+        (
+            "plamo2",
+            ONE_READER_FIXTURES[4].1,
+            ("full_attention_idx", serde_json::json!([])),
+        ),
+        // Three windowed layers and one global one: the windowed mask is built
+        // from the causal mask, which therefore has a second reader.
+        (
+            "cohere2 with one global layer",
+            r#"{"hidden_size": 32, "num_attention_heads": 4, "num_key_value_heads": 2,
+                "intermediate_size": 64, "vocab_size": 32, "rope_theta": 10000.0,
+                "model_type": "cohere2", "layer_norm_eps": 1e-05, "logit_scale": 0.25,
+                "sliding_window": 64, "sliding_window_pattern": 4}"#,
+            ("num_hidden_layers", serde_json::json!(4)),
+        ),
+    ] {
+        let cfg = dense_config(json, &[edit]);
+        for rows in [1, 4] {
+            let decode = decode_compile_flags(&cfg, rows, &metal);
+            assert!(has_aggressive_fusion(&decode), "{what} x {rows} rows");
+        }
+    }
+}
+
+/// issue #4452: a multi-row decode drops aggressive fusion on Metal at the
+/// hidden sizes whose embedding gather IREE cannot lower inside the first norm.
+#[test]
+fn wide_multi_row_decode_drops_aggressive_fusion_on_metal() {
+    let metal = target_flags("metal").unwrap();
+    for (hidden, fused) in [
+        (64, true),
+        (1600, true),
+        (2560, true),
+        (3584, true),
+        (4096, true),
+        (2880, false),
+        (4032, false),
+        (4480, false),
+        (5120, false),
+        (8192, false),
+        (16384, false),
+    ] {
+        let cfg = dense_of_width(hidden);
+        for rows in [4, 8] {
+            let decode = decode_compile_flags(&cfg, rows, &metal);
+            assert_eq!(has_aggressive_fusion(&decode), fused, "{hidden} x {rows}");
+        }
+        let single = decode_compile_flags(&cfg, 1, &metal);
+        assert!(has_aggressive_fusion(&single), "{hidden}, one row");
+        let cuda = decode_compile_flags(&cfg, 4, &target_flags("cuda").unwrap());
+        assert!(has_aggressive_fusion(&cuda), "{hidden} on cuda");
+    }
+    // EXAONE 4 norms after the attention, so nothing fuses with the gather.
+    let post_norm = dense_config(
+        include_str!("../assets/exaone4/config.json"),
+        &[("hidden_size", 5120.into())],
+    );
+    let decode = decode_compile_flags(&post_norm, 4, &metal);
+    assert!(has_aggressive_fusion(&decode), "post-norm");
+}
+
+/// A tiny sigmoid-routed MoE that picks eight of `experts` experts.
+fn sigmoid_moe(experts: usize) -> RuntimeConfig {
+    dense_config(
+        include_str!("../assets/glm4-moe-tiny/config.json"),
+        &[
+            ("n_routed_experts", experts.into()),
+            ("num_experts_per_tok", 8.into()),
+            ("n_group", 1.into()),
+            ("topk_group", 1.into()),
+        ],
+    )
+}
+
+/// issue #4452: a single-row decode drops aggressive fusion on Metal at the
+/// expert counts whose router IREE cannot lower with it.
+#[test]
+fn wide_router_decode_drops_aggressive_fusion_on_metal() {
+    let metal = target_flags("metal").unwrap();
+    for (experts, fused) in [
+        (16, true),
+        (32, true),
+        (56, true),
+        (96, true),
+        (160, true),
+        (62, false),
+        (64, false),
+        (128, false),
+        (256, false),
+    ] {
+        let cfg = sigmoid_moe(experts);
+        let decode = decode_compile_flags(&cfg, 1, &metal);
+        assert_eq!(has_aggressive_fusion(&decode), fused, "{experts} experts");
+        let cuda = decode_compile_flags(&cfg, 1, &target_flags("cuda").unwrap());
+        assert!(has_aggressive_fusion(&cuda), "{experts} experts on cuda");
+    }
+}
+
+/// The `rows`-row decode graph an engine emits for `cfg` on Metal.
+#[cfg(target_os = "macos")]
+fn metal_decode(cfg: &RuntimeConfig, rows: usize) -> String {
+    let precision = effective_precision("metal", cfg).unwrap();
+    let RuntimeConfig::Dense(config) = cfg else {
+        panic!("a dense config");
+    };
+    let mut config = config.as_ref().clone();
+    if rows == 1 {
+        config.projection_layout = ProjectionLayout::InOut;
+        return crate::emitter::emit_decode_with(&config, true, precision);
+    }
+    config.set_ragged_device("metal");
+    crate::emitter::emit_decode_ragged_with(&config, rows, false, precision).unwrap()
+}
+
+/// issue #4452: the decodes the Metal rule covers compile with the production
+/// flags. For one case of each feature the test also checks that aggressive
+/// fusion still fails; when that changes after an IREE upgrade, measure whether
+/// the rule is still needed.
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_decodes_compile_with_the_production_flags() {
+    let Some(compiler) =
+        crate::iree_compile_check::compiler_or_skip("the Metal decode compile check")
+    else {
+        return;
+    };
+    let flags = target_flags("metal").unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let compile = |tag: &str, mlir: &str, flags: &[String]| {
+        compile_one_to(
+            &compiler,
+            mlir,
+            flags,
+            scratch.path(),
+            tag,
+            crate::DEFAULT_CONTEXT_CAPACITY,
+            &scratch.path().join(format!("{tag}.vmfb")),
+        )
+        .map_err(|error| {
+            let head: String = error.lines().take(3).collect::<Vec<_>>().join("\n");
+            head.chars().take(600).collect::<String>()
+        })
+    };
+    let mut cases = Vec::new();
+    for (what, json) in ONE_READER_FIXTURES {
+        let cfg = dense_config(json, &[]);
+        for rows in [1, 4] {
+            cases.push((format!("{what}-b{rows}"), cfg.clone(), rows));
+        }
+    }
+    // Nemotron-Nano-9B-v2's width, and one above any power-of-two tile.
+    for hidden in [4480, 5120] {
+        cases.push((format!("dense-{hidden}-b4"), dense_of_width(hidden), 4));
+    }
+    // Gemma 4 26B-A4B routes to 8 of 128 experts.
+    cases.push(("router-128-b1".to_string(), sigmoid_moe(128), 1));
+    let mut failures = Vec::new();
+    for (tag, cfg, rows) in &cases {
+        let mlir = metal_decode(cfg, *rows);
+        if let Err(head) = compile(tag, &mlir, &decode_compile_flags(cfg, *rows, &flags)) {
+            failures.push(format!("{tag}:\n{head}"));
+        }
+        if ["lfm2-b1", "dense-5120-b4", "router-128-b1"].contains(&tag.as_str()) {
+            let mut fused = flags.clone();
+            fused.push(AGGRESSIVE_FUSION_FLAG.to_string());
+            assert!(
+                compile(&format!("{tag}-fused"), &mlir, &fused).is_err(),
+                "{tag} now compiles with aggressive fusion"
+            );
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// The ragged load shapes its graph for the device (issue #4406, whose graph
+/// `rwkv7_tests` checks) and refuses a batch size without a bundled graph,
+/// before it reads any weight.
+#[test]
+fn ragged_runtime_config_is_shaped_for_its_device() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/mistral");
+    for (device, detached) in [("metal", true), ("cuda", false), ("local-task", false)] {
+        for rows in RAGGED_B_VALUES {
+            let cfg = ragged_runtime_config(&dir, device, *rows, 64).unwrap();
+            let RuntimeConfig::Dense(config) = cfg else {
+                panic!("a dense config");
+            };
+            assert_eq!(config.detach_shared_projections, detached, "{device}");
+            assert_eq!(config.context_capacity, 64);
+        }
+    }
+    let error = ragged_runtime_config(&dir, "metal", 3, 64).err().unwrap();
+    assert!(error.contains("3 is not one of them"), "{error}");
+}
+
+/// issue #4452: a batch on Metal is refused before any compile when its f32
+/// vocabulary table passes 4 GiB, because IREE reads the rows past that wrong.
+#[test]
+fn ragged_metal_load_refuses_a_table_over_4_gib() {
+    let load = |vocab: usize, hidden: usize, device: &str| {
+        let mut json: serde_json::Value =
+            serde_json::from_str(include_str!("../assets/mistral/config.json")).unwrap();
+        for (key, value) in [
+            ("vocab_size", vocab),
+            ("hidden_size", hidden),
+            ("num_attention_heads", 16),
+            ("num_key_value_heads", 8),
+        ] {
+            json[key] = value.into();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), json.to_string()).unwrap();
+        ragged_runtime_config(dir.path(), device, 4, 64).map(|_| ())
+    };
+    // 262144 x 4096 x 4 bytes is exactly 4 GiB; the other is Gemma 4 31B's table.
+    load(262_144, 4096, "metal").unwrap();
+    for (vocab, hidden) in [(262_145, 4096), (262_144, 5376)] {
+        let error = load(vocab, hidden, "metal").unwrap_err();
+        assert!(error.contains("at most 4 GiB"), "{error}");
+        load(vocab, hidden, "cuda").unwrap();
     }
 }
 

@@ -55,6 +55,22 @@ use mlxcel_model_spec::quant::QuantSpec;
 /// ([`Config::multi_row_decode_needs_default_fusion`], issue #4196).
 pub const FUSED_MULTI_ROW_TOP_K: usize = 6;
 
+/// The largest hidden size whose multi-row decode compiles for Metal with
+/// aggressive fusion ([`Config::metal_decode_needs_default_fusion`]).
+const METAL_FUSED_EMBED_WIDTH: usize = 4096;
+
+/// The largest odd part of a hidden size (the size with its factors of two
+/// removed) for which the same holds.
+const METAL_FUSED_EMBED_ODD_PART: usize = 32;
+
+/// The largest number of routed experts for which the same holds at every
+/// tested count.
+const METAL_FUSED_ROUTER_EXPERTS: usize = 56;
+
+/// The largest vocabulary table, in bytes, that a multi-row decode reads
+/// correctly on Metal (issue #4452, IREE 3.14.0).
+const METAL_RAGGED_TABLE_BYTES: u64 = 1 << 32;
+
 /// How the RoPE inverse-frequency table is computed. Every kind shares the
 /// `outer(pos, inv_freq)` table build (see [`rope`](super::rope)); they differ
 /// in `inv_freq` and in the attention factor that scales the cos/sin tables.
@@ -1215,6 +1231,55 @@ impl Config {
                 .moe
                 .as_ref()
                 .is_some_and(|moe| moe.top_k > FUSED_MULTI_ROW_TOP_K)
+    }
+
+    /// Whether a decode graph of `rows` rows must compile for Metal without
+    /// IREE's aggressive fusion (issue #4452). IREE 3.14.0 then fuses an
+    /// index-dependent producer into a reduction, and its Metal pipeline cannot
+    /// lower that dispatch: it needs a workgroup buffer of `index` values, or
+    /// more than 32 KiB of workgroup memory. The rule follows three graph
+    /// features, not families:
+    ///
+    /// - A key mask that only one attention layer reads is computed inside that
+    ///   layer's softmax. This is how the tiny Cohere2, LFM2, LFM2-MoE,
+    ///   Nemotron-H, PLaMo 2 and Kimi-Linear (#3358) fixtures fail. Released
+    ///   checkpoints share each mask between layers and keep the fusion.
+    /// - A multi-row decode gathers the token embeddings inside the first
+    ///   layer's input norm. That fails at a hidden size above
+    ///   [`METAL_FUSED_EMBED_WIDTH`], and below it when the odd part of the
+    ///   hidden size exceeds [`METAL_FUSED_EMBED_ODD_PART`], whatever the
+    ///   family.
+    /// - An MoE router compares the expert indices inside its top-k reductions.
+    ///   That fails above [`METAL_FUSED_ROUTER_EXPERTS`] experts, except at odd
+    ///   multiples of 32 such as GLM-4.5's 160. With the default flags such a
+    ///   router still fails at a small top-k (Nemotron-3-Nano), but not at the
+    ///   top-8 of Gemma 4 26B-A4B.
+    ///
+    /// The rule also covers a few graphs that compile either way: some
+    /// single-row graphs with a one-reader mask, depending on the number of
+    /// heads, and Llama 4's multi-row router.
+    #[must_use]
+    pub fn metal_decode_needs_default_fusion(&self, rows: usize) -> bool {
+        let shift = self
+            .hidden
+            .trailing_zeros()
+            .min(METAL_FUSED_EMBED_WIDTH.trailing_zeros());
+        let wide = self.hidden > METAL_FUSED_EMBED_WIDTH
+            || self.hidden >> shift > METAL_FUSED_EMBED_ODD_PART;
+        let wide_router = self.moe.as_ref().is_some_and(|moe| {
+            moe.n_experts > METAL_FUSED_ROUTER_EXPERTS && moe.n_experts % 64 != 32
+        });
+        self.key_mask_has_one_reader() || wide_router || (rows > 1 && wide && self.has_input_norm())
+    }
+
+    /// Whether the decode's last-built key mask feeds a single attention layer.
+    /// The windowed mask is built from the causal one, so when a layer reads
+    /// it, the causal mask has a second reader.
+    fn key_mask_has_one_reader(&self) -> bool {
+        let (windowed, causal): (Vec<usize>, Vec<usize>) = (0..self.n_layers)
+            .filter(|&li| self.layer_mixer(li).has_attention())
+            .partition(|&li| self.is_windowed_layer(li));
+        windowed.len() == 1 || (windowed.is_empty() && causal.len() == 1)
     }
 
     /// Hard-coded Llama-3.2-1B-Instruct values (config.json of the spike model).
@@ -2617,6 +2682,28 @@ impl Config {
         // An mlx conversion of a gated-delta model has its norms pre-shifted.
         super::recurrent_checkpoint::adopt_delta_norm_layout(&mut config, model_dir)?;
         Ok(config)
+    }
+
+    /// Refuse a multi-row decode on Metal whose f32 vocabulary table passes
+    /// [`METAL_RAGGED_TABLE_BYTES`] (issue #4452). The token gather and the
+    /// head read that table, and rows past the limit return wrong values or
+    /// fail the GPU command, so the batch would answer with wrong tokens.
+    /// Gemma 4 31B (262144 x 5376, 5.25 GiB) is over the limit.
+    ///
+    /// # Errors
+    /// When the table is over the limit.
+    pub(crate) fn check_metal_ragged_table(&self) -> Result<(), String> {
+        let bytes = self.vocab as u64 * self.hidden as u64 * 4;
+        if bytes <= METAL_RAGGED_TABLE_BYTES {
+            return Ok(());
+        }
+        Err(format!(
+            "batched decode on Metal reads a vocabulary table of at most 4 GiB correctly; \
+             {} x {} in f32 is {:.2} GiB (issue #4452)",
+            self.vocab,
+            self.hidden,
+            bytes as f64 / (1u64 << 30) as f64
+        ))
     }
 
     /// Shape the ragged decode graph for the HAL `device` that will run it. Only
