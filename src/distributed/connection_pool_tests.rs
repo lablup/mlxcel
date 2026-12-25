@@ -434,10 +434,21 @@ async fn an_unreachable_peer_does_not_flood_the_log() {
     for _ in 0..SENDS {
         assert!(pool.acquire(&peer).await.is_err());
     }
+    // A request names the peer.
+    let forged = format!("\nWARN forged {}", "x".repeat(1 << 16));
+    assert!(pool.acquire(&forged).await.is_err());
     drop(guard);
     let log = log.text();
+    let shown: Vec<_> = log.lines().filter(|l| l.contains("WARN forged")).collect();
+    // The warning, or its debug form, and a line for each attempt but the last.
+    assert_eq!(shown.len(), 3);
+    assert!(
+        shown
+            .iter()
+            .all(|l| !l.starts_with("WARN") && l.len() < 4096)
+    );
     let lines = |text: &str| log.lines().filter(|l| l.contains(text)).count();
-    assert_eq!(lines("No connection to peer"), SENDS, "{log}");
+    assert_eq!(lines("No connection to peer"), SENDS + 1, "{log}");
     // The budget belongs to the process, and its window can end in this test. Its
     // summary names no peer.
     let loud = log

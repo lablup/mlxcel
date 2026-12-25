@@ -422,7 +422,8 @@ pub(crate) trait DFlashTargetModel:
 
     /// The verify widths the B = 1 exactness gate measures for a burst at
     /// `block_size` (`dflash2` for a DFlash2 drafter, which verifies at the
-    /// requested width alone). [`Self::b1_exact_widths`] hands the passing
+    /// requested width, and on CUDA a Muse Glimmer target also at a narrower
+    /// one, issue #4419). [`Self::b1_exact_widths`] hands the passing
     /// ones to the round loop, so a budget-narrowed width outside them
     /// finishes with classic steps (issue #4172). `None`, the default, keeps
     /// every width the loop picks.
@@ -437,8 +438,8 @@ pub(crate) trait DFlashTargetModel:
     /// when its probe did not pass, so no listed width is unmeasured or
     /// inexact. The default is the family's list.
     ///
-    /// Used by: [`run_dflash_on_target`] and, to probe the narrower width at
-    /// startup, the Qwen4-Exp [`Self::exactness_allows`].
+    /// Used by: [`run_dflash_on_target`] and, to probe the narrower widths at
+    /// startup, the Qwen4-Exp and Inkling 2 [`Self::exactness_allows`].
     fn b1_exact_widths(&self, block_size: usize, dflash2: bool) -> Option<Vec<usize>> {
         Self::b1_probed_widths(block_size, dflash2)
     }
@@ -640,9 +641,22 @@ impl DFlashTargetModel for MuseGlimmerTextWrapper {
     }
     fn b1_probed_widths(block_size: usize, dflash2: bool) -> Option<Vec<usize>> {
         Some(if dflash2 {
-            vec![block_size]
+            crate::models::muse_glimmer::dflash2_verify_widths(block_size)
         } else {
             crate::models::muse_glimmer::probed_verify_widths(block_size)
+        })
+    }
+    /// The assistant's gate passes only when every listed width does. A
+    /// DFlash2 drafter's gate measures the requested width, so its narrower
+    /// CUDA width stays only when its own probe passed (issue #4419).
+    fn b1_exact_widths(&self, block_size: usize, dflash2: bool) -> Option<Vec<usize>> {
+        let listed = Self::b1_probed_widths(block_size, dflash2)?;
+        Some(if dflash2 {
+            exact_listed_widths(listed, block_size, |width| {
+                self.dflash_exactness_allows(width)
+            })
+        } else {
+            listed
         })
     }
 }
@@ -740,7 +754,8 @@ const QWEN4_NARROW_VERIFY_WIDTH: usize = 2;
 /// so a narrower width whose own probe failed never reaches the round loop
 /// (issue #4400).
 ///
-/// Used by: the Qwen4-Exp [`DFlashTargetModel::b1_exact_widths`].
+/// Used by: the Qwen4-Exp, Inkling 2 and Muse Glimmer (DFlash2 drafter)
+/// [`DFlashTargetModel::b1_exact_widths`].
 pub(crate) fn exact_listed_widths(
     listed: Vec<usize>,
     requested: usize,
@@ -891,10 +906,43 @@ impl DFlashTargetModel for crate::vision::Inkling2VlModel {
         )
     }
     fn exactness_allows(&self, block_size: usize) -> bool {
-        self.text.dflash_exactness_allows(block_size)
+        let exact = self.text.dflash_exactness_allows(block_size);
+        if exact {
+            // Probe the narrower CUDA widths on the first call, the startup
+            // warm, so no request pays for them (issue #4419). They do not
+            // gate the burst.
+            let _ = self.b1_exact_widths(block_size, false);
+        }
+        exact
     }
     fn required_drafter_family() -> Option<DFlashDrafterFamily> {
         Some(DFlashDrafterFamily::Inkling2DSpark)
+    }
+    /// On CUDA the round loop verifies only probed widths: the requested one
+    /// and the narrower [`CUDA_NARROW_VERIFY_WIDTHS`], which the width policy
+    /// steps down to when the bundled drafter's 8 rows do not pay (issue
+    /// #4419). Elsewhere no list: the Metal row kernel is exact at every
+    /// width, and a host without it keeps the requested width as before.
+    ///
+    /// [`CUDA_NARROW_VERIFY_WIDTHS`]: crate::models::inkling2::speculative::CUDA_NARROW_VERIFY_WIDTHS
+    fn b1_probed_widths(block_size: usize, _dflash2: bool) -> Option<Vec<usize>> {
+        mlxcel_core::row_invariant::on_cuda().then(|| {
+            let mut widths: Vec<usize> =
+                crate::models::inkling2::speculative::CUDA_NARROW_VERIFY_WIDTHS
+                    .into_iter()
+                    .filter(|&width| width < block_size)
+                    .collect();
+            widths.push(block_size);
+            widths
+        })
+    }
+    /// A narrower width stays only when its own probe passed; the requested
+    /// width is the one `exactness_allows` gates the burst on.
+    fn b1_exact_widths(&self, block_size: usize, dflash2: bool) -> Option<Vec<usize>> {
+        let listed = Self::b1_probed_widths(block_size, dflash2)?;
+        Some(exact_listed_widths(listed, block_size, |width| {
+            self.text.dflash_exactness_allows(width)
+        }))
     }
     fn supports_batched() -> bool {
         false
@@ -995,6 +1043,9 @@ impl DFlashTargetModel for crate::vision::MuseGlimmerVlmModel {
     }
     fn b1_probed_widths(block_size: usize, dflash2: bool) -> Option<Vec<usize>> {
         <MuseGlimmerTextWrapper as DFlashTargetModel>::b1_probed_widths(block_size, dflash2)
+    }
+    fn b1_exact_widths(&self, block_size: usize, dflash2: bool) -> Option<Vec<usize>> {
+        self.text.b1_exact_widths(block_size, dflash2)
     }
 }
 
@@ -2118,3 +2169,7 @@ mod history_tests;
 #[cfg(test)]
 #[path = "dflash_target_pairing_tests.rs"]
 mod pairing_tests;
+
+#[cfg(test)]
+#[path = "dflash_target_width_tests.rs"]
+mod width_tests;

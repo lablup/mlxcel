@@ -45,6 +45,7 @@ fn experts() -> Experts {
             4,
         )
         .expect("tiny experts must load"),
+        fused: None,
     }
 }
 

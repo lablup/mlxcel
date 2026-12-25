@@ -527,7 +527,7 @@ fn a_full_batch_refuses_the_reservation_after_a_bounded_wait() {
                 start.elapsed().as_secs()
             };
             let meta = metadata(9, 8);
-            let mut inbox = native_handoff::Inbox::new();
+            let mut inbox = native_handoff::Inbox::default();
             let transfer = native_handoff::Transfer {
                 request: request(9),
                 layout: LAYOUT,

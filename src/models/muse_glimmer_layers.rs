@@ -18,9 +18,16 @@ use super::muse_glimmer_kv_modes::rotary_groups_contiguous;
 use super::muse_glimmer_numerics::{
     MuseLinear, MuseNumerics, fractional_q4_qdq, fractional_q4_qdq_rotary_halves, swiglu_fp32,
 };
+use super::speculative_exactness_diag as diag;
 use super::speculative_verify_attention::attend_verify_rows;
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
+
+/// The stage kind of this family's [`diag::capture`] points (issue #4419).
+///
+/// Used by: the layer, attention and MLP stages here, and the embedding and
+/// head stages of the speculative forward (`muse_glimmer_speculative.rs`).
+pub(crate) const KIND: &str = "muse";
 
 /// Widest verify block the row-wise attention serves. Every DFlash width the
 /// Glimmer drafters run at (the assistant's 4 rows, DFlash2's default 8 and
@@ -147,6 +154,8 @@ pub struct MuseGlimmerAttention {
     query_prescale: Option<f32>,
     /// Glimmer 1.5 global layers: the K/V fake-quant group size.
     kv_fq4_group_size: Option<i32>,
+    /// This layer's index, for the exactness diagnostic's stages.
+    layer_idx: usize,
 }
 
 impl MuseGlimmerAttention {
@@ -205,12 +214,17 @@ impl MuseGlimmerAttention {
         let q = self.q_proj.forward_prepared(x);
         let k = self.k_proj.forward_prepared(x);
         let v = self.v_proj.forward_prepared(x);
+        diag::capture(self.layer_idx, KIND, "q_proj", &q);
+        diag::capture(self.layer_idx, KIND, "k_proj", &k);
+        diag::capture(self.layer_idx, KIND, "v_proj", &v);
 
         let q = mlxcel_core::reshape(&q, &[b, l, self.num_heads, self.head_dim]);
         let k = mlxcel_core::reshape(&k, &[b, l, self.num_kv_heads, self.head_dim]);
         let v = mlxcel_core::reshape(&v, &[b, l, self.num_kv_heads, self.head_dim]);
         let q = self.q_norm.forward(&q);
         let k = self.k_norm.forward(&k);
+        diag::capture(self.layer_idx, KIND, "q_norm", &q);
+        diag::capture(self.layer_idx, KIND, "k_norm", &k);
         let q = match self.query_prescale {
             Some(q_scale) => {
                 let q32 = mlxcel_core::astype(&q, mlxcel_core::dtype::FLOAT32);
@@ -318,12 +332,17 @@ impl MuseGlimmerAttention {
         let shape = mlxcel_core::array_shape(x);
         let (b, l) = (shape[0], shape[1]);
         let attn_out = mlxcel_core::transpose_axes(attn_out, &[0, 2, 1, 3]);
+        diag::capture(self.layer_idx, KIND, "sdpa", &attn_out);
         let gate = self.gate_proj.forward_prepared(x);
+        diag::capture(self.layer_idx, KIND, "attn gate_proj", &gate);
         let gate = mlxcel_core::reshape(&gate, &[b, l, self.num_heads, self.head_dim]);
         let gate = mlxcel_core::sigmoid(&gate);
         let attn_out = mlxcel_core::multiply(&attn_out, &gate);
         let attn_out = mlxcel_core::reshape(&attn_out, &[b, l, self.num_heads * self.head_dim]);
-        self.o_proj.forward(&attn_out)
+        diag::capture(self.layer_idx, KIND, "gated attention", &attn_out);
+        let out = self.o_proj.forward(&attn_out);
+        diag::capture(self.layer_idx, KIND, "o_proj", &out);
+        out
     }
 
     /// Append to the cache, fetch its window and run the fused SDPA: causal
@@ -468,6 +487,7 @@ impl MuseGlimmerAttention {
             sliding_window: if sliding { sliding_cache_window } else { 0 },
             query_prescale: numerics.query_prescale.then_some(config.qk_scale_factor),
             kv_fq4_group_size: numerics.kv_fq4_group_for_layer(sliding),
+            layer_idx,
         })
     }
 }
@@ -477,6 +497,8 @@ pub struct MuseGlimmerMlp {
     up_proj: MuseLinear,
     down_proj: MuseLinear,
     swiglu_fp32: bool,
+    /// This layer's index, for the exactness diagnostic's stages.
+    layer_idx: usize,
 }
 
 impl MuseGlimmerMlp {
@@ -485,22 +507,29 @@ impl MuseGlimmerMlp {
         let x = prepared.as_deref().unwrap_or(x);
         let gate = self.gate_proj.forward_prepared(x);
         let up = self.up_proj.forward_prepared(x);
+        diag::capture(self.layer_idx, KIND, "mlp gate_proj", &gate);
+        diag::capture(self.layer_idx, KIND, "mlp up_proj", &up);
         let activated = if self.swiglu_fp32 {
             swiglu_fp32(&gate, &up)
         } else {
             mlxcel_core::compiled_swiglu_activation(&gate, &up)
         };
-        self.down_proj.forward(&activated)
+        diag::capture(self.layer_idx, KIND, "swiglu", &activated);
+        let out = self.down_proj.forward(&activated);
+        diag::capture(self.layer_idx, KIND, "mlp down_proj", &out);
+        out
     }
 
     fn from_weights(
         weights: &WeightMap,
         config: &MuseGlimmerTextConfig,
+        layer_idx: usize,
         prefix: &str,
     ) -> Result<Self, String> {
         let group_size = config.group_size();
         let bits = config.bits();
         Ok(Self {
+            layer_idx,
             gate_proj: MuseLinear::from_weights(
                 weights,
                 &format!("{prefix}.gate_proj"),
@@ -535,6 +564,8 @@ pub struct MuseGlimmerDecoderLayer {
     pre_feedforward_layernorm: MuseRmsNorm,
     post_feedforward_layernorm: MuseRmsNorm,
     pub(crate) use_sliding: bool,
+    /// This layer's index, for the exactness diagnostic's stages.
+    layer_idx: usize,
 }
 
 impl MuseGlimmerDecoderLayer {
@@ -575,17 +606,24 @@ impl MuseGlimmerDecoderLayer {
         x: &MlxArray,
         attention: impl FnOnce(&MlxArray) -> UniquePtr<MlxArray>,
     ) -> UniquePtr<MlxArray> {
+        let layer = self.layer_idx;
         let residual = mlxcel_core::copy(x);
         let h = self.input_layernorm.forward(x);
+        diag::capture(layer, KIND, "input_norm", &h);
         let h = attention(&h);
         let h = self.post_attention_layernorm.forward(&h);
+        diag::capture(layer, KIND, "post_attention_norm", &h);
         let h = mlxcel_core::add(&residual, &h);
 
         let residual = mlxcel_core::copy(&h);
         let h = self.pre_feedforward_layernorm.forward(&h);
+        diag::capture(layer, KIND, "pre_feedforward_norm", &h);
         let h = self.mlp.forward(&h);
         let h = self.post_feedforward_layernorm.forward(&h);
-        mlxcel_core::add(&residual, &h)
+        diag::capture(layer, KIND, "post_feedforward_norm", &h);
+        let out = mlxcel_core::add(&residual, &h);
+        diag::capture(layer, KIND, "layer output", &out);
+        out
     }
 
     pub fn from_weights(
@@ -604,7 +642,8 @@ impl MuseGlimmerDecoderLayer {
             &format!("{prefix}.self_attn"),
             sliding_cache_window,
         )?;
-        let mlp = MuseGlimmerMlp::from_weights(weights, config, &format!("{prefix}.mlp"))?;
+        let mlp =
+            MuseGlimmerMlp::from_weights(weights, config, layer_idx, &format!("{prefix}.mlp"))?;
         let load = |suffix: &str| load_weight(weights, &format!("{prefix}.{suffix}.weight"));
         let numerics: MuseNumerics = config.numerics;
         let (pre, post) = (numerics.pre_norm_dtype(), numerics.post_norm_dtype());
@@ -636,6 +675,7 @@ impl MuseGlimmerDecoderLayer {
                 post,
             ),
             use_sliding: config.is_sliding_layer(layer_idx),
+            layer_idx,
         })
     }
 }
