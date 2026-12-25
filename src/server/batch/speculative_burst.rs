@@ -2045,9 +2045,25 @@ pub(crate) fn dflash_target_exactness_allows(
     dflash2_drafter: bool,
 ) -> Option<bool> {
     let bs = block_size;
+    // A DFlash2 drafter's gate is the requested width. Once it passes, the
+    // narrower width a CUDA burst may step down to is probed here too, on the
+    // first call (the startup warm), so no request pays for it (issue #4419).
+    let muse_dflash2 = |allows: &dyn Fn(usize) -> bool| {
+        let exact = allows(bs);
+        if exact {
+            for width in crate::models::muse_glimmer::dflash2_verify_widths(bs) {
+                let _ = allows(width);
+            }
+        }
+        exact
+    };
     Some(match model {
-        LoadedModel::MuseGlimmerVLM(m) if dflash2_drafter => m.text.dflash_exactness_allows(bs),
-        LoadedModel::MuseGlimmer(m) if dflash2_drafter => m.dflash_exactness_allows(bs),
+        LoadedModel::MuseGlimmerVLM(m) if dflash2_drafter => {
+            muse_dflash2(&|width| m.text.dflash_exactness_allows(width))
+        }
+        LoadedModel::MuseGlimmer(m) if dflash2_drafter => {
+            muse_dflash2(&|width| m.dflash_exactness_allows(width))
+        }
         LoadedModel::Qwen35(m) | LoadedModel::Qwen35Moe(m) => m.exactness_allows(bs),
         LoadedModel::Qwen35VLM(m) | LoadedModel::Qwen35MoeVLM(m) => m.exactness_allows(bs),
         LoadedModel::Lfm2(m) | LoadedModel::Lfm2Moe(m) => m.exactness_allows(bs),

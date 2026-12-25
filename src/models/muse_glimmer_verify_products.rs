@@ -38,6 +38,18 @@
 //!   ([`Scope`]) every projection with more than [`VERIFY_PRODUCT_ROWS`]
 //!   rows runs as products of at most that many rows, concatenated.
 //!
+//! - On CUDA (issue #4419), inside a verify [`Scope`]: the decode step's own
+//!   kernels through `mlxcel_core::row_invariant::decode_step_linear`. A
+//!   quantized product runs in groups of at most 7 rows, since MLX's CUDA
+//!   `QuantizedMatmul` keeps the multirow `qmv` (bit-identical per row to the
+//!   one-row `qmv`) below 8 rows and takes `qmm_sm80` from 8, which is what
+//!   the 8-row groups above ran: on GB10 a width-8 block's first projection
+//!   differed from the chain in 2622 of 8192 bytes. A dense product (the bf16
+//!   checkpoint) goes through `mlxcel_core::gemv_rows`, which gives 2 to 16
+//!   rows the one-row `gemv`'s arithmetic in one weight read; a plain
+//!   `matmul` of 2 to 8 rows takes the tensor-core skinny GEMM instead and
+//!   differed at width 4.
+//!
 //! Decode steps of several rows (a classic batch) and prefill never take the
 //! row-invariant route: nothing compares them against another row count.
 
@@ -114,6 +126,11 @@ pub(crate) fn forward_in_row_chunks(layer: &UnifiedLinear, x: &MlxArray) -> Uniq
         && let Some(y) = mlxcel_core::row_invariant::quantized(layer, x)
     {
         return y;
+    }
+    // On CUDA `qmv` serves fewer rows than `VERIFY_PRODUCT_ROWS` and a dense
+    // product of several rows leaves the one-row `gemv` (issue #4419).
+    if verify && rows > 1 && mlxcel_core::row_invariant::on_cuda() {
+        return mlxcel_core::row_invariant::decode_step_linear(layer, x);
     }
     if !verify || rows <= VERIFY_PRODUCT_ROWS {
         return layer.forward(x);

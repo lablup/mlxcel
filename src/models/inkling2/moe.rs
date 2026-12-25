@@ -26,8 +26,10 @@
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, dtype};
 
+use super::KIND;
 use super::config::Inkling2TextConfig;
 use super::quant::{ExpertQuant, Inkling2QuantTable, MXFP8, NVFP4};
+use crate::models::speculative_exactness_diag as diag;
 use crate::models::switch_layers::{SwitchGLU, SwitchGluActivation};
 
 pub struct Inkling2Moe {
@@ -181,7 +183,7 @@ impl Inkling2Moe {
 
     /// `(indices [N, k] uint32-compatible, weights [N, k] f32)`.
     fn route(&self, x: &MlxArray) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
-        let scores = mlxcel_core::sigmoid(&mlxcel_core::row_invariant::dense(
+        let scores = mlxcel_core::sigmoid(&super::rows::dense(
             &mlxcel_core::astype(x, dtype::FLOAT32),
             &self.gate_weight,
         ));
@@ -212,6 +214,12 @@ impl Inkling2Moe {
             Some(out) => out,
             None => expert_projections(&self.experts, &flat, &indices),
         };
+        if diag::capturing() {
+            let rows = |value: &MlxArray| mlxcel_core::expand_dims(value, 0);
+            diag::capture_here(KIND, "route indices", &rows(&indices));
+            diag::capture_here(KIND, "route weights", &rows(&weights));
+            diag::capture_here(KIND, "expert outputs", &rows(&out));
+        }
         let out_dtype = mlxcel_core::array_dtype(&out);
         let weighted = mlxcel_core::multiply(
             &mlxcel_core::astype(&out, dtype::FLOAT32),

@@ -348,6 +348,114 @@ fn decode_rows_available() -> bool {
     })
 }
 
+/// Whether the default device is CUDA, where [`decode_step_linear`] and
+/// [`decode_step_dense`] were measured (issue #4419).
+pub fn on_cuda() -> bool {
+    crate::hardware::gpu_backend_kind() == crate::hardware::GpuBackendKind::Cuda
+}
+
+/// Whether a one-row decode attention past 256 cached positions is
+/// bit-reproducible here: everywhere but CUDA, and on CUDA with
+/// `MLXCEL_SDPA_DETERMINISTIC=1`. By default MLX's CUDA backend sends that
+/// call to cuDNN when its keys are a leading slice of a 256-step cache
+/// buffer and to `sdpa_vector` otherwise, and the cuDNN engine rounds
+/// differently from call to call (issues #2128, #3898). A block-versus-chain
+/// comparison at such a context then measures the kernel choice, not the
+/// verify forward.
+///
+/// Used by: the Muse Glimmer exactness probe's long draw (issue #4419).
+pub fn long_context_decode_reproducible() -> bool {
+    !on_cuda() || decode_rows_available()
+}
+
+/// `f` over consecutive groups of at most `chunk` of the leading rows of
+/// `x [.., K]` (flattened to `[rows, K]`), concatenated back into the
+/// leading shape of `x`. One group is one call, with no concatenation.
+///
+/// Used by: [`decode_step_linear`], [`decode_step_dense`].
+pub fn in_row_chunks(
+    x: &MlxArray,
+    chunk: i32,
+    f: impl Fn(&MlxArray) -> UniquePtr<MlxArray>,
+) -> UniquePtr<MlxArray> {
+    let shape = crate::array_shape(x);
+    let (&width, leading) = shape.split_last().expect("rank >= 1");
+    let rows: i32 = leading.iter().product();
+    let chunk = chunk.max(1);
+    let flat = crate::reshape(x, &[rows, width]);
+    let mut parts: Vec<UniquePtr<MlxArray>> = (0..rows.max(1))
+        .step_by(chunk as usize)
+        .map(|start| {
+            let end = (start + chunk).min(rows);
+            f(&crate::utils::slice_axis(&flat, 0, start, end))
+        })
+        .collect();
+    let y = if parts.len() == 1 {
+        parts.pop().expect("one part")
+    } else {
+        let refs: Vec<&MlxArray> = parts.iter().map(|part| &**part).collect();
+        crate::concatenate_many(&refs, 0)
+    };
+    let mut out_shape = leading.to_vec();
+    out_shape.push(*crate::array_shape(&y).last().expect("rank >= 1"));
+    crate::reshape(&y, &out_shape)
+}
+
+/// `layer.forward` over the rows of a CUDA verify block `x [.., K]`, every
+/// row with the bytes of that row's own one-row forward (the decode step's
+/// call), in as few weight reads as the decode step's kernels allow (issue
+/// #4419):
+///
+/// - a quantized layer in groups of at most 7 rows: MLX's CUDA
+///   `QuantizedMatmul` keeps the multirow `qmv` kernel, bit-identical per row
+///   to the one-row `qmv`, below 8 rows and takes `qmm_sm80` from 8 (measured
+///   on compute capability 12.1; other devices dispatch differently, and
+///   there the caller's exactness probe decides);
+/// - a dense layer through [`crate::gemv_rows::try_linear`] (one weight read
+///   for 2 to 16 rows with the one-row `gemv`'s arithmetic), one row at a
+///   time where that kernel does not apply;
+/// - anything else one row at a time.
+///
+/// The rows are flattened first, so a `[B, L, K]` block is `B * L` rows of
+/// one product and MLX's batch folding does not move the kernel boundary.
+/// The caller decides when this applies ([`on_cuda`], inside a verify block);
+/// nothing here reads a scope.
+///
+/// Used by: `models::muse_glimmer_numerics::verify_rows::forward_in_row_chunks`
+/// and the Inkling 2 verify projections (`models::inkling2::rows`).
+pub fn decode_step_linear(layer: &UnifiedLinear, x: &MlxArray) -> UniquePtr<MlxArray> {
+    let shape = crate::array_shape(x);
+    let rows: i32 = shape[..shape.len().saturating_sub(1)].iter().product();
+    if shape.len() < 2 || rows <= 1 {
+        return layer.forward(x);
+    }
+    let forward = |rows: &MlxArray| layer.forward(rows);
+    match layer {
+        UnifiedLinear::Quantized { .. } => in_row_chunks(x, QMV_ROWS, forward),
+        UnifiedLinear::Regular(_) => {
+            crate::gemv_rows::try_linear(layer, x).unwrap_or_else(|| in_row_chunks(x, 1, forward))
+        }
+        UnifiedLinear::HadamardQuantized { .. } => in_row_chunks(x, 1, forward),
+    }
+}
+
+/// [`decode_step_linear`] for a bare dense weight: `x [.., K] @ w [N, K]^T`
+/// with every row's bytes those of `matmul` of that row alone, through
+/// [`crate::gemv_rows::product`] where it applies and one row at a time
+/// otherwise.
+///
+/// Used by: the Inkling 2 router, LM head and message controllers
+/// (`models::inkling2::rows`).
+pub fn decode_step_dense(x: &MlxArray, w: &MlxArray) -> UniquePtr<MlxArray> {
+    let matmul = |x: &MlxArray| crate::matmul(x, &crate::transpose(w));
+    let shape = crate::array_shape(x);
+    let rows: i32 = shape[..shape.len().saturating_sub(1)].iter().product();
+    if shape.len() < 2 || rows <= 1 {
+        return matmul(x);
+    }
+    crate::gemv_rows::product(x, w).unwrap_or_else(|| in_row_chunks(x, 1, matmul))
+}
+
 /// Non-zero under C's `atoi`, which is how MLX reads its variables: leading
 /// spaces and a sign, then digits up to the first other character.
 fn deterministic_from(value: Option<&str>) -> bool {

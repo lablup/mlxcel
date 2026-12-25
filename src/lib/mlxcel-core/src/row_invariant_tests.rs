@@ -542,3 +542,112 @@ fn quantized_qkv_rows_moves_the_position_with_each_chunk() {
         assert_eq!(bytes(part), bytes(&x));
     }
 }
+
+/// Issue #4419: `in_row_chunks` keeps the leading shape and the row order
+/// whatever the group size, on every backend.
+#[test]
+fn in_row_chunks_keeps_shape_and_row_order() {
+    let x = crate::reshape(&array(12, 8, 3, FLOAT32), &[2, 6, 8]);
+    let double = |rows: &MlxArray| crate::add(rows, rows);
+    let whole = double(&x);
+    for chunk in [1, 5, 7, 12, 64] {
+        let chunked = in_row_chunks(&x, chunk, double);
+        assert_eq!(crate::array_shape(&chunked), vec![2, 6, 8], "chunk {chunk}");
+        assert_eq!(bytes(&chunked), bytes(&whole), "chunk {chunk}");
+    }
+}
+
+/// Whether the CUDA decode-step products were measured on this device:
+/// compute capability 12.1 (GB10). Elsewhere the tests print what they see,
+/// since the callers' exactness probes decide there.
+fn decode_step_rows_measured() -> bool {
+    crate::cuda_arch::cuda_compute_capability() == Some((12, 1))
+}
+
+/// Issue #4419: on CUDA every row of a `decode_step_linear` block equals the
+/// layer's own one-row forward byte for byte, for a quantized layer (groups
+/// of at most 7 rows of the multirow `qmv`) and a dense one (`gemv_rows`), at
+/// the widths the Glimmer and Inkling 2 drafters verify at. A plain block
+/// forward does not: the same loop over `layer.forward(block)` is reported
+/// next to it, and at 8 rows and more of the quantized layer, or 2 and more
+/// of the dense one, it must differ somewhere or the helper is not needed.
+#[test]
+fn decode_step_linear_rows_match_one_row_forwards_on_cuda() {
+    if !on_cuda() {
+        eprintln!("skipping: decode-step row products are the CUDA route");
+        return;
+    }
+    let measured = decode_step_rows_measured();
+    let (n, k) = (1024, 2048);
+    let dense =
+        |dt: i32| UnifiedLinear::Regular(crate::layers::Linear::new(array(n, k, 21, dt), None));
+    let layers = [
+        ("4-bit", quantized_layer(n, k, 64, BFLOAT16), BFLOAT16),
+        ("dense bf16", dense(BFLOAT16), BFLOAT16),
+        ("dense f32", dense(FLOAT32), FLOAT32),
+    ];
+    for (name, layer, dt) in &layers {
+        let x = array(16, k, 5, *dt);
+        let mut plain_differs = false;
+        for rows in [2, 4, 7, 8, 16] {
+            let block = crate::reshape(&crate::utils::slice_axis(&x, 0, 0, rows), &[1, rows, k]);
+            let exact = decode_step_linear(layer, &block);
+            let plain = layer.forward(&block);
+            assert_eq!(
+                crate::array_shape(&exact),
+                vec![1, rows, n],
+                "{name} rows {rows}"
+            );
+            for r in 0..rows {
+                let one = layer.forward(&crate::utils::slice_axis(&block, 1, r, r + 1));
+                let row = |y: &MlxArray| bytes(&crate::utils::slice_axis(y, 1, r, r + 1));
+                plain_differs |= row(&plain) != bytes(&one);
+                if measured {
+                    assert_eq!(row(&exact), bytes(&one), "{name} rows {rows} row {r}");
+                } else if row(&exact) != bytes(&one) {
+                    eprintln!("{name} rows {rows} row {r}: differs on this device");
+                }
+            }
+        }
+        if measured {
+            assert!(
+                plain_differs,
+                "{name}: a plain block forward already matched every one-row forward"
+            );
+        }
+    }
+}
+
+/// [`decode_step_dense`] is the same contract for a bare weight.
+#[test]
+fn decode_step_dense_rows_match_one_row_products_on_cuda() {
+    if !on_cuda() {
+        eprintln!("skipping: decode-step row products are the CUDA route");
+        return;
+    }
+    let measured = decode_step_rows_measured();
+    for (n, k, dt) in [
+        (128, 2304, FLOAT32),
+        (2304, 64, FLOAT32),
+        (64, 4608, BFLOAT16),
+    ] {
+        let w = array(n, k, 31, dt);
+        let x = array(16, k, 7, dt);
+        for rows in [2, 8, 16] {
+            let block = crate::reshape(&crate::utils::slice_axis(&x, 0, 0, rows), &[1, rows, k]);
+            let exact = decode_step_dense(&block, &w);
+            for r in 0..rows {
+                let one = crate::matmul(
+                    &crate::utils::slice_axis(&block, 1, r, r + 1),
+                    &crate::transpose(&w),
+                );
+                let row = bytes(&crate::utils::slice_axis(&exact, 1, r, r + 1));
+                if measured {
+                    assert_eq!(row, bytes(&one), "n {n} k {k} rows {rows} row {r}");
+                } else if row != bytes(&one) {
+                    eprintln!("n {n} k {k} rows {rows} row {r}: differs on this device");
+                }
+            }
+        }
+    }
+}

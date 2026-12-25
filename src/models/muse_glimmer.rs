@@ -49,8 +49,8 @@ use super::muse_glimmer_numerics::{MuseLinear, MuseNumerics};
 /// model fields without widening their visibility.
 #[path = "muse_glimmer_speculative.rs"]
 mod speculative;
-pub(crate) use speculative::probed_verify_widths;
 pub use speculative::{VerifyOutput, speculative_buffer_size};
+pub(crate) use speculative::{dflash2_verify_widths, probed_verify_widths};
 
 /// The burst's prompt prefill over classic decode's pieces (issue #4308).
 #[path = "muse_glimmer_prefill.rs"]
@@ -657,3 +657,7 @@ mod verify_rows_tests;
 #[cfg(test)]
 #[path = "muse_glimmer_verify_profile_tests.rs"]
 mod verify_profile_tests;
+
+#[cfg(test)]
+#[path = "muse_glimmer_exactness_diag_tests.rs"]
+mod exactness_diag_tests;

@@ -77,9 +77,21 @@ impl AttentionResidual {
         // 12 float32 rows since the MLX pin reached ml-explore/mlx#4977
         // (#3685), with a per-lane K share set by the row count (issue
         // #3797). Either way a verify block parts from the chain, so inside
-        // one each position runs alone, at its decode step's shapes. CUDA and
-        // ROCm have neither route and keep the single mix.
-        if mlxcel_core::hardware::get_hardware().dense_kernel_follows_row_count() {
+        // one each position runs alone, at its decode step's shapes. ROCm has
+        // neither route and keeps the single mix.
+        //
+        // On CUDA both products go to cuBLAS for some shape and a verify
+        // block changes that shape (issue #4419): a global layer's three
+        // queries make the first one a GEMM over `L * S` rows where the
+        // decode step's is over `S`, and the second is a batch of `L`
+        // products where the decode step runs one. On GB10 an 8-row block
+        // then differed from the chain at every row, at a global layer's
+        // attention mix and, once five states were stacked, at a one-query
+        // MLP mix (607 of 9216 bytes). So a CUDA verify block mixes one
+        // position at a time too.
+        let per_position = mlxcel_core::hardware::get_hardware().dense_kernel_follows_row_count()
+            || super::rows::decode_step_block();
+        if per_position {
             mlxcel_core::row_invariant::per_position(&states, |states| self.mix(states))
         } else {
             self.mix(&states)
@@ -147,7 +159,7 @@ impl MessageController {
             -1,
         );
         let pair = mlxcel_core::astype(&pair, mlxcel_core::array_dtype(&self.down));
-        let rw = mlxcel_core::row_invariant::dense;
+        let rw = super::rows::dense;
         let hidden = f32(&rw(&pair, &self.down));
         let forget = mlxcel_core::tanh(&rw(&hidden, &self.forget));
         let gain = mlxcel_core::tanh(&rw(&hidden, &self.gain));
