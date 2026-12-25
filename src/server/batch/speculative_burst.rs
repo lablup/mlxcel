@@ -994,16 +994,20 @@ pub(crate) struct BurstFinalized {
     /// 0), so this is about one round's worker occupancy. The legacy
     /// run-to-completion arms (DFlash, and MTP with
     /// `MLXCEL_MTP_TICK_SLICE=0`) still serve the whole request in one
-    /// tick, so for them this remains the whole-burst wall clock.
+    /// tick, so for them this remains the whole-burst wall clock. A DFlash
+    /// burst that handed classic runs to the scheduler's decode batch (issue
+    /// #4421) reports its longest segment ([`BurstHold`]).
     pub burst_wall_ms: f64,
     /// Cumulative worker-thread occupancy across every slice of the
     /// request, in milliseconds (issue #734). Equals [`Self::burst_wall_ms`]
-    /// on the run-to-completion arms (one slice = the whole burst).
+    /// on the run-to-completion arms (one slice = the whole burst); the sum
+    /// of the segments for a burst that handed classic runs back.
     pub burst_active_ms: f64,
     /// Number of scheduler-tick slices the request consumed (issue #734).
     /// `1` on the run-to-completion arms; `>= 1` on the tick-cooperative
     /// MTP slice path (prefill + seed is slice 1, each speculative round
-    /// adds one).
+    /// adds one), and the number of segments for a burst that handed
+    /// classic runs back.
     pub slices: usize,
 }
 
@@ -1090,6 +1094,7 @@ pub(crate) fn try_run_burst_b1(
             stream,
             session,
             burst_start,
+            hold: BurstHold::first(burst_start.elapsed().as_secs_f64() * 1000.0),
         }))),
         Ok(BurstSuccess {
             profile,
@@ -1137,6 +1142,47 @@ pub(crate) struct HandedBackBurst {
     pub(crate) stream: BurstStreamState,
     pub(crate) session: Box<PooledDFlashSession>,
     pub(crate) burst_start: Instant,
+    /// The worker time of the burst's segments so far, without the classic
+    /// runs between them.
+    pub(crate) hold: BurstHold,
+}
+
+/// How long a B = 1 burst that hands classic runs to the scheduler (issue
+/// #4421) held the worker: the longest segment, every segment together and
+/// how many there were, which [`BurstFinalized`] reports as
+/// `burst_wall_ms`, `burst_active_ms` and `slices`. The classic runs between
+/// the segments are decode ticks, which stall no other row, so they are not
+/// counted, as the tick-cooperative MTP slice counts only its own slices.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct BurstHold {
+    longest_ms: f64,
+    total_ms: f64,
+    segments: usize,
+}
+
+impl BurstHold {
+    /// The hold after a burst's first segment, `segment_ms` long.
+    pub(crate) fn first(segment_ms: f64) -> Self {
+        Self {
+            longest_ms: segment_ms,
+            total_ms: segment_ms,
+            segments: 1,
+        }
+    }
+
+    /// Add a segment `segment_ms` long.
+    pub(crate) fn record(&mut self, segment_ms: f64) {
+        self.longest_ms = self.longest_ms.max(segment_ms);
+        self.total_ms += segment_ms;
+        self.segments += 1;
+    }
+
+    /// Report the hold in place of the whole request's wall clock.
+    pub(crate) fn apply(self, finalized: &mut BurstFinalized) {
+        finalized.burst_wall_ms = self.longest_ms;
+        finalized.burst_active_ms = self.total_ms;
+        finalized.slices = self.segments;
+    }
 }
 
 /// Continue a handed-back burst after the scheduler decoded `classic_steps`
@@ -1158,16 +1204,25 @@ pub(crate) fn resume_burst_b1(
         mut stream,
         session,
         burst_start,
+        mut hold,
     } = handed;
-    let (Some(target), Some(state)) = (
-        super::dflash_pooled::pooled_dflash_target(ctx.model),
-        ctx.layer_state,
-    ) else {
-        // The session only exists for a pooled target with its state.
+    let segment_start = Instant::now();
+    let segment_ms = || segment_start.elapsed().as_secs_f64() * 1000.0;
+    let pooled = super::dflash_pooled::pooled_dflash_target(ctx.model);
+    let (Some(target), Some(state)) = (pooled, ctx.layer_state) else {
+        // The session only exists for a pooled target with its state. Its
+        // drafter goes back to the worker's slot before the request fails,
+        // as on every other end of a session.
+        if let Some(target) = pooled {
+            let _ = session.close(target, ctx.drafter_slot, classic_steps, classic_ms);
+        }
         let failure = BurstOutcome::Error(
             "DFlash handback resumed without the sequence's layer state".to_string(),
         );
-        return B1Burst::Finalized(finalize_b1_failure(seq, &failure, burst_start));
+        let mut finalized = finalize_b1_failure(seq, &failure, burst_start);
+        hold.record(segment_ms());
+        hold.apply(&mut finalized);
+        return B1Burst::Finalized(finalized);
     };
     let committed = seq.generated_tokens.len();
     let classic_tokens = seq.generated_tokens[committed.saturating_sub(classic_steps)..].to_vec();
@@ -1195,23 +1250,25 @@ pub(crate) fn resume_burst_b1(
             &mut observer,
         )
     };
-    match result {
-        Ok(PooledRun::HandedBack(session)) => B1Burst::HandedBack(Box::new(HandedBackBurst {
-            seq,
-            stream,
-            session,
-            burst_start,
-        })),
-        Ok(PooledRun::Finished(speculative)) => B1Burst::Finalized(finalize_b1_success(
-            ctx.tokenizer,
-            seq,
-            &stream,
-            None,
-            speculative,
-            burst_start,
-        )),
-        Err(failure) => B1Burst::Finalized(finalize_b1_failure(seq, &failure, burst_start)),
-    }
+    let mut finalized = match result {
+        Ok(PooledRun::HandedBack(session)) => {
+            hold.record(segment_ms());
+            return B1Burst::HandedBack(Box::new(HandedBackBurst {
+                seq,
+                stream,
+                session,
+                burst_start,
+                hold,
+            }));
+        }
+        Ok(PooledRun::Finished(speculative)) => {
+            finalize_b1_success(ctx.tokenizer, seq, &stream, None, speculative, burst_start)
+        }
+        Err(failure) => finalize_b1_failure(seq, &failure, burst_start),
+    };
+    hold.record(segment_ms());
+    hold.apply(&mut finalized);
+    B1Burst::Finalized(finalized)
 }
 
 /// The finish of a B = 1 burst that served its request: the state

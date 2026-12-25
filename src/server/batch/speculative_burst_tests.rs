@@ -2876,3 +2876,33 @@ fn sampling_config_eq_distinguishes_p_less() {
     };
     assert!(super::speculative_burst::sampling_config_eq(&g, &gp));
 }
+
+/// A DFlash burst that handed classic runs to the scheduler (issue #4421)
+/// reports the worker time of its own segments, not the request's wall
+/// clock: the classic runs between them are decode ticks that stall no
+/// other row, so the finalize log's head-of-line bound is the longest
+/// segment and the occupancy is their sum.
+#[test]
+fn a_handed_back_burst_reports_the_worker_time_of_its_segments() {
+    use super::speculative_burst::{BurstFinalized, BurstHold};
+    let mut hold = BurstHold::first(40.0);
+    hold.record(120.0);
+    hold.record(15.0);
+    let mut finalized = BurstFinalized {
+        seq_id: SequenceId::from_raw(4421),
+        tokens_generated: 0,
+        prompt_tokens: Vec::new(),
+        generated_tokens: Vec::new(),
+        healthy_finish: true,
+        replaced_at: None,
+        mtp_profile: None,
+        // The request's wall clock, classic runs included.
+        burst_wall_ms: 900.0,
+        burst_active_ms: 900.0,
+        slices: 1,
+    };
+    hold.apply(&mut finalized);
+    assert_eq!(finalized.burst_wall_ms, 120.0);
+    assert_eq!(finalized.burst_active_ms, 175.0);
+    assert_eq!(finalized.slices, 3);
+}

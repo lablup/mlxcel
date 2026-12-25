@@ -194,7 +194,21 @@ fn enqueue(
     max_tokens: usize,
     sampling: SamplingConfig,
 ) -> mpsc::Receiver<GenerateEvent> {
+    enqueue_cancellable(sched, tokens, max_tokens, sampling).0
+}
+
+/// [`enqueue`], with the flag a client disconnect sets.
+fn enqueue_cancellable(
+    sched: &mut BatchScheduler,
+    tokens: &[i32],
+    max_tokens: usize,
+    sampling: SamplingConfig,
+) -> (
+    mpsc::Receiver<GenerateEvent>,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
     let (tx, rx) = mpsc::channel();
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut opts = options();
     opts.ignore_eos = true;
     opts.max_tokens = max_tokens;
@@ -210,10 +224,10 @@ fn enqueue(
         Vec::new(),
         Vec::new(),
         tx,
-        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        cancelled.clone(),
         true,
     );
-    rx
+    (rx, cancelled)
 }
 
 fn drain(sched: &mut BatchScheduler) {
@@ -538,4 +552,282 @@ fn a_request_arriving_during_a_handback_decodes_beside_it() {
         "the second request decodes classically"
     );
     assert!(sched.speculative_drafter_slot.take().is_some());
+}
+
+/// A classic request that adopts the history snapshot a burst stored gets
+/// the tokens it gets from the snapshot classic prefill stores: the burst's
+/// prefill over the sequence's own state leaves nothing in the prompt cache
+/// that a request of another path, or another client, would read differently.
+/// The second turn is a Mirostat request, which no burst serves.
+#[test]
+fn a_classic_turn_resumes_from_the_snapshot_a_burst_stored() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _runtime = crate::initialize_runtime();
+    let block = 3usize;
+    if !host_runs(block) {
+        return;
+    }
+    let first = prompt(16);
+    let mut second = first[..HISTORY].to_vec();
+    second.extend([3, 0, 4, 1, 5, 2]);
+    let mirostat = || SamplingConfig {
+        mirostat: 2,
+        seed: Some(4421),
+        ..SamplingConfig::greedy()
+    };
+    let second_turn = |sched: &mut BatchScheduler| {
+        let rx = enqueue(sched, &second, 16, mirostat());
+        drain(sched);
+        result(&rx)
+    };
+
+    let mut classic = scheduler(None, &store());
+    let expected_first = chat(&mut classic, &first, 12);
+    let expected_second = second_turn(&mut classic);
+    assert_eq!(expected_second.cached_tokens, HISTORY);
+
+    let burst_store = store();
+    let mut sched = scheduler(Some(dflash(block as u32)), &burst_store);
+    let wrong = absent_from(&expected_first.generated_token_ids);
+    let calls = install(&mut sched, None, wrong);
+    let served_first = chat(&mut sched, &first, 12);
+    let drafted = calls.load(Ordering::Relaxed);
+    assert!(drafted > 0, "the first turn drafts");
+    assert_eq!(
+        served_first.generated_token_ids,
+        expected_first.generated_token_ids
+    );
+    assert_eq!(burst_store.stats().snapshot_inserts, 1);
+
+    let served_second = second_turn(&mut sched);
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        drafted,
+        "the Mirostat turn decodes classically"
+    );
+    assert_eq!(
+        served_second.cached_tokens, HISTORY,
+        "it resumes from the burst's snapshot"
+    );
+    assert_eq!(
+        served_second.generated_token_ids,
+        expected_second.generated_token_ids
+    );
+    assert_eq!(served_second.text, expected_second.text);
+}
+
+/// A client that leaves while its burst is parked on a row of the decode
+/// batch ends the request there: the row finishes as cancelled, the session
+/// gives the drafter back to the worker, and the sequence's slot and the
+/// drafter rows its decode steps captured are released.
+#[test]
+fn a_handed_back_row_the_client_leaves_returns_the_drafter_and_its_slot() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _runtime = crate::initialize_runtime();
+    let block = 7usize;
+    if !host_runs(block) {
+        return;
+    }
+    let _fixed = FixedWidth::set();
+    let (turn, max_tokens) = (prompt(16), 20);
+    let expected = chat(&mut scheduler(None, &store()), &turn, max_tokens);
+
+    let mut sched = scheduler(Some(dflash(block as u32)), &store());
+    let calls = install(&mut sched, None, absent_from(&expected.generated_token_ids));
+    let (rx, cancelled) =
+        enqueue_cancellable(&mut sched, &turn, max_tokens, SamplingConfig::greedy());
+    tick(&mut sched);
+    assert!(
+        sched.dflash_handback_parked(),
+        "the burst handed its row back"
+    );
+    let seq_id = sched.active_batch.sequence_ids()[0];
+    let drafted = calls.load(Ordering::Relaxed);
+
+    cancelled.store(true, Ordering::Relaxed);
+    tick(&mut sched);
+    assert!(!sched.dflash_handback_parked(), "the session is closed");
+    assert!(sched.active_batch.is_empty());
+    let served = result(&rx);
+    assert!(
+        served.generated_token_ids.len() < max_tokens,
+        "it ended early"
+    );
+    assert!(
+        expected
+            .generated_token_ids
+            .starts_with(&served.generated_token_ids),
+        "the tokens before the client left are classic decode's"
+    );
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        drafted,
+        "no draft after it left"
+    );
+    assert!(
+        sched.speculative_drafter_slot.take().is_some(),
+        "the drafter is back for the next burst"
+    );
+    assert_eq!(
+        sched.engine.pool().active_count(),
+        0,
+        "the slot is released"
+    );
+    let target = crate::server::batch::dflash_pooled::pooled_dflash_target(sched.engine.model())
+        .expect("the pooled target");
+    assert_eq!(target.text_model.decode_tap_rows(seq_id), 0);
+}
+
+/// A row preempted out of the decode batch while its burst is parked leaves
+/// without finishing there. The next tick's service closes the session, so
+/// the drafter goes back to the worker rather than staying with a sequence
+/// id the batch no longer has, and the re-queued request is served under its
+/// new id with classic decode's tokens.
+#[test]
+fn a_handed_back_row_preempted_from_the_batch_closes_its_session() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _runtime = crate::initialize_runtime();
+    let block = 7usize;
+    if !host_runs(block) {
+        return;
+    }
+    let _fixed = FixedWidth::set();
+    let (turn, max_tokens) = (prompt(16), 20);
+    let expected = chat(&mut scheduler(None, &store()), &turn, max_tokens);
+
+    let mut sched = scheduler(Some(dflash(block as u32)), &store());
+    let _calls = install(&mut sched, None, absent_from(&expected.generated_token_ids));
+    let rx = enqueue(&mut sched, &turn, max_tokens, SamplingConfig::greedy());
+    tick(&mut sched);
+    assert!(
+        sched.dflash_handback_parked(),
+        "the burst handed its row back"
+    );
+    let seq_id = sched.active_batch.sequence_ids()[0];
+
+    assert!(sched.preempt_sequence(seq_id), "the row leaves the batch");
+    assert!(sched.active_batch.get(seq_id).is_none());
+    tick(&mut sched);
+    assert!(
+        !sched.dflash_handback_parked(),
+        "the session of a row that left the batch is closed"
+    );
+    drain(&mut sched);
+    let served = result(&rx);
+    assert_eq!(served.generated_token_ids, expected.generated_token_ids);
+    assert!(
+        sched.speculative_drafter_slot.take().is_some(),
+        "the drafter is back for the next burst"
+    );
+    assert_eq!(
+        sched.engine.pool().active_count(),
+        0,
+        "every slot is released"
+    );
+}
+
+/// What keeps a parked burst's row in classic decode once its run is done:
+/// another row, a chunked prefill, or a queued request that can join the
+/// batch beside it. A request waiting for a one-slot batch that no
+/// preemption frees is served only after the row finishes, so it does not
+/// keep the row from drafting (it would only wait longer).
+#[test]
+fn a_waiter_that_cannot_join_the_batch_does_not_keep_the_row_classic() {
+    use super::dflash_handback::handback_shares_worker;
+    // (rows, batch_full, preemption, queued, chunked_prefill)
+    assert!(
+        !handback_shares_worker(1, false, false, false, false),
+        "alone"
+    );
+    assert!(
+        handback_shares_worker(2, false, false, false, false),
+        "a second row"
+    );
+    assert!(
+        handback_shares_worker(1, false, false, false, true),
+        "a chunked prefill"
+    );
+    assert!(
+        handback_shares_worker(1, false, false, true, false),
+        "a waiter the batch has a slot for"
+    );
+    assert!(
+        handback_shares_worker(1, true, true, true, false),
+        "a waiter that may preempt the row"
+    );
+    assert!(
+        !handback_shares_worker(1, true, false, true, false),
+        "a waiter for a full one-slot batch without preemption"
+    );
+}
+
+/// A resume that finds no layer state for its sequence fails the request
+/// with an error event, as a burst that loses its state mid-flight does, and
+/// gives the session's drafter back to the worker first: a later request
+/// drafts with it instead of loading a new one from disk.
+#[test]
+fn a_resume_without_the_sequence_state_returns_the_drafter() {
+    use crate::server::batch::speculative_burst::{B1Burst, BurstContext, resume_burst_b1};
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _runtime = crate::initialize_runtime();
+    let block = 7usize;
+    if !host_runs(block) {
+        return;
+    }
+    let _fixed = FixedWidth::set();
+    let (turn, max_tokens) = (prompt(16), 20);
+    let expected = chat(&mut scheduler(None, &store()), &turn, max_tokens);
+
+    let mut sched = scheduler(Some(dflash(block as u32)), &store());
+    let _calls = install(&mut sched, None, absent_from(&expected.generated_token_ids));
+    let rx = enqueue(&mut sched, &turn, max_tokens, SamplingConfig::greedy());
+    tick(&mut sched);
+    let handed = sched
+        .take_parked_burst()
+        .expect("the burst handed its row back");
+    let seq_id = handed.seq.seq_id;
+    assert!(
+        sched.speculative_drafter_slot.take().is_none(),
+        "the session holds it"
+    );
+
+    let prefill_chunk_size = sched.speculative_prefill_chunk();
+    let context_bound = sched.context_bound();
+    let ctx = BurstContext {
+        model: sched.engine.model(),
+        layer_state: None,
+        tokenizer: &sched.tokenizer,
+        drafter_slot: &mut sched.speculative_drafter_slot,
+        dispatch: &sched.speculative_dispatch,
+        prefill_chunk_size,
+        profile_probe_rounds: 0,
+        prefill_boundary: mlxcel_core::prefill_plan::PrefillSplits::NONE,
+        context_bound,
+        prefill_boundaries: Vec::new(),
+        prefill_capture: None,
+        classic_handoff: false,
+    };
+    match resume_burst_b1(ctx, handed, 0, mlxcel_core::UniquePtr::null(), 0.0) {
+        B1Burst::Finalized(finalized) => {
+            assert!(
+                !finalized.healthy_finish,
+                "a failed request donates nothing"
+            );
+            assert_eq!(
+                finalized.slices, 2,
+                "the first segment and the failed resume"
+            );
+        }
+        B1Burst::HandedBack(_) => panic!("a resume without state cannot hand back"),
+    }
+    assert!(
+        rx.try_iter()
+            .any(|event| matches!(event, GenerateEvent::Error(_))),
+        "the client sees the failure"
+    );
+    assert!(
+        sched.speculative_drafter_slot.take().is_some(),
+        "the drafter is back for the next burst"
+    );
+    sched.release_sequence_caches(seq_id);
 }

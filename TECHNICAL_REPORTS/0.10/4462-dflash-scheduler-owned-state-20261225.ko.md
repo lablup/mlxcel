@@ -118,3 +118,20 @@ GB10, release test binary, `--test-threads=1`, `MLX_ENABLE_TF32=0`, `gpu-lock` �
 병합한 tree는 GB10에서 `a_replaced_token_ends_the_stored_kv_before_it`(#4458)도 실패했습니다. 이 테스트의 synthetic Gemma 4 model은 CUDA에서 block-vs-chain exactness probe가 거절되므로, 요청이 classic decode로 처리되어 테스트가 확인하려는 donation에 닿지 못했습니다. 테스트를 바꾸지 않고 `MLXCEL_MTP_ALLOW_INEXACT=1`로 돌리면 통과했고, 이제 테스트는 paged slab budget 테스트처럼 그 model과 width의 판정을 미리 넣습니다. handoff 테스트의 assertion 하나도 `-p mlxcel-core --tests`에서 `clippy::int_plus_one`에 걸리지 않게 고쳤습니다.
 
 리뷰 후 검증은 GB10에서 release test binary, `--test-threads=1`, `MLX_ENABLE_TF32=0`, `gpu-lock` 아래에서 했습니다. core `drafter::` 464 통과. root `dflash_handback` 5, `dflash_pooled` 4, `scheduler_dflash` 15, `qwen4_exp` 334, `dflash` 102, `speculative` 256, `scheduler_burst` 44, `finish_step` 13, `scheduler_prompt_cache` 53, `mtp_policy` 72, `scheduler_model_owned` 32, `scheduler_paged_slab` 16, `scheduler_paged_sliding` 10 통과, 실패 없음. `cargo clippy --release --features cuda --lib --tests -- -D warnings`는 root package와 `-p mlxcel-core` 모두 통과합니다. Metal, ROCm, 전체 `make verify-test-cuda`와 실제 서버 실행은 이 수정 뒤에 다시 하지 않았습니다.
+
+## 12. 보안 및 성능 리뷰
+
+보안·성능 리뷰는 요청 사이의 누출을 찾지 못했습니다. park된 세션은 sequence id로 찾고, preemption은 그 id를 새로 바꿉니다. drafter는 worker의 slot으로 돌아갈 때 reset되고, run이 시작될 때마다 다시 bind와 reset을 거칩니다. 수집한 drafter row는 세션이 끝나는 모든 경로에서, 그리고 sequence 상태와 함께 버려집니다. burst의 prefill은 snapshot을 classic과 같은 insert 경로로, 요청 자신의 prompt-cache context 아래에 저장하고, decode batch에서 끝난 row는 state offset이 뒷받침하는 key로만 donate합니다. burst가 저장한 history snapshot을 채택한 Mirostat turn은 classic server의 snapshot에서 decode하는 것과 같은 token을 냅니다. park된 세션이 없으면 decode tick이 더하는 일은 tick마다, 그리고 끝난 row마다 `Option` 검사 하나와, 이 family에서 row step마다 tap map이 비었는지 보는 검사 하나입니다. 리뷰는 다음 작은 문제 넷을 고쳤습니다.
+
+| 발견 사항 | 수정 |
+|---|---|
+| batch에 들어올 수 없는 대기 요청(`--enable-preemption` 없는 단일 slot)도 park된 row를 classic decode에 묶어 두어, row는 남은 생성 동안 drafting을 잃었고 대기 요청은 어차피 그 row를 기다렸음 (MEDIUM) | `handback_shares_worker`는 batch에 자리가 있거나 row를 preempt할 수 있는 대기 요청만 셈 |
+| 재개된 burst의 finalize log에서 `burst_wall_ms`, `burst_active_ms`, `slices`가 다른 row를 막지 않는 decode batch의 classic run까지 burst 시간으로 셈 (LOW) | `BurstHold`가 burst의 segment마다 기록하고, 종료 시 가장 긴 segment, 합, 개수를 보고함 |
+| sequence의 layer state를 찾지 못한 재개가 세션의 drafter를 돌려주지 않고 요청을 실패시켜, 다음 요청이 drafter를 디스크에서 다시 읽게 됨 (LOW, 방어 경로) | 세션을 먼저 닫음 |
+| `pooled_dflash_target`의 `Used by:`가 존재하지 않는 decode-graph gate를 적고 handback 호출자를 빠뜨림 (LOW) | 바로잡음 |
+
+`scheduler_dflash_handback_tests`에 새 테스트 `a_classic_turn_resumes_from_the_snapshot_a_burst_stored`, `a_handed_back_row_the_client_leaves_returns_the_drafter_and_its_slot`, `a_handed_back_row_preempted_from_the_batch_closes_its_session`, `a_resume_without_the_sequence_state_returns_the_drafter`, `a_waiter_that_cannot_join_the_batch_does_not_keep_the_row_classic`를, `speculative_burst_tests`에 `a_handed_back_burst_reports_the_worker_time_of_its_segments`를 더했습니다.
+
+고치지 않은 것: 넘겨진 run 도중 다른 요청이 worker를 함께 쓰다가 run이 끝나기 전에 떠나면, 재개가 보고하는 classic 시간에 그 요청의 작업이 들어가 width policy가 부풀려진 classic step 비용을 한 번 받습니다(가중치 0.3의 지수 평균이며, 다음 classic run이 다시 잽니다). 이런 run의 시간을 어떻게 잴지(표본을 버릴지, row가 혼자 decode한 tick에서 외삽할지, row를 classic에 둘지)는 따로 정할 일이라 후속으로 남깁니다.
+
+검증은 GB10(CUDA, sm_121)에서 release lib test binary로 `MLX_ENABLE_TF32=0 --test-threads=1 --skip honest`를 붙여 했습니다. `dflash_handback` 10 통과, `dflash_pooled` 4, `scheduler_dflash` 20, `qwen4_exp` 334(무시 5), `dflash` 107(무시 11), `speculative` 257(무시 8), `scheduler_burst` 44, `scheduler_prompt_cache` 53, `mtp_policy` 72, `scheduler_model_owned` 32, 실패 없음. sharing 규칙과 drafter 반환을 되돌리면 `a_waiter_that_cannot_join_the_batch_does_not_keep_the_row_classic`와 `a_resume_without_the_sequence_state_returns_the_drafter`가 실패합니다. `cargo clippy --release --features cuda --lib --tests -- -D warnings`는 root package에서 통과합니다(이 수정은 `mlxcel-core`를 바꾸지 않음). Metal, ROCm, 전체 `make verify-test-cuda`와 실제 checkpoint 서버 실행은 이 수정 뒤에 다시 하지 않았습니다.

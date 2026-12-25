@@ -56,9 +56,30 @@ use crate::server::batch::dflash_pooled::{
     PooledDFlashSession, classic_handoff_enabled, pooled_dflash_target,
 };
 use crate::server::batch::speculative_burst::{
-    B1Burst, BurstContext, BurstStreamState, HandedBackBurst, resume_burst_b1,
+    B1Burst, BurstContext, BurstHold, BurstStreamState, HandedBackBurst, resume_burst_b1,
 };
 use crate::server::model_provider::SpeculativeStats;
+
+/// Whether the row of a parked DFlash burst shares the worker with other
+/// work, which a resumed burst would hold up for as many rounds as it
+/// drafts: another row of the batch (`rows` counts the parked one), a prompt
+/// prefilling in chunks, or a queued request that can join the batch.
+///
+/// A queued request cannot join a batch the parked row fills when no
+/// preemption frees a slot (`--parallel 1` without `--enable-preemption`):
+/// it is served only after the row finishes, so a row kept classic for it
+/// only makes that wait longer, and the burst resumes.
+///
+/// Used by: [`BatchScheduler::service_dflash_handback`].
+pub(super) fn handback_shares_worker(
+    rows: usize,
+    batch_full: bool,
+    preemption: bool,
+    queued: bool,
+    chunked_prefill: bool,
+) -> bool {
+    rows > 1 || chunked_prefill || (queued && (!batch_full || preemption))
+}
 
 /// A DFlash burst waiting for the classic run it handed to the decode batch.
 pub(super) struct DFlashHandback {
@@ -66,6 +87,8 @@ pub(super) struct DFlashHandback {
     stream: BurstStreamState,
     session: Box<PooledDFlashSession>,
     burst_start: Instant,
+    /// The worker time of the burst's segments so far.
+    hold: BurstHold,
     /// `generated_tokens.len()` when the sequence entered the decode batch.
     handed_at: usize,
     /// When it entered, for the policy's measured step time.
@@ -126,6 +149,7 @@ impl BatchScheduler {
             stream,
             session,
             burst_start,
+            hold,
         } = handed;
         let seq_id = seq.seq_id;
         // The burst defers the transitions until it knows it served the
@@ -188,6 +212,7 @@ impl BatchScheduler {
             stream,
             session,
             burst_start,
+            hold,
             handed_at,
             started: Instant::now(),
             stays_classic: false,
@@ -284,14 +309,19 @@ impl BatchScheduler {
             return;
         }
         // A resumed burst holds the worker for as many rounds as it drafts.
-        // With another request decoding or waiting, the row stays classic,
-        // the batch keeps ticking for all of them, and the session ends when
-        // the row finishes. So does a row whose decode steps did not all
-        // capture the drafter's row (a step that took another forward): the
-        // burst resumes only on a context without a hole.
-        let shares_worker = self.active_batch.len() > 1
-            || !self.prefill_queue.is_empty()
-            || self.chunked_prefill_seq.is_some();
+        // With another request decoding or waiting to join the batch, the row
+        // stays classic, the batch keeps ticking for all of them, and the
+        // session ends when the row finishes. So does a row whose decode
+        // steps did not all capture the drafter's row (a step that took
+        // another forward): the burst resumes only on a context without a
+        // hole.
+        let shares_worker = handback_shares_worker(
+            self.active_batch.len(),
+            self.active_batch.is_full(),
+            self.enable_preemption,
+            !self.prefill_queue.is_empty(),
+            self.chunked_prefill_seq.is_some(),
+        );
         let captured = pooled_dflash_target(self.engine.model())
             .map_or(0, |target| target.text_model.decode_tap_rows(seq_id));
         if shares_worker || captured != decoded {
@@ -306,6 +336,22 @@ impl BatchScheduler {
         self.resume_dflash_handback();
     }
 
+    /// Take the parked burst and its row out of the scheduler, as
+    /// [`Self::resume_dflash_handback`] does before it resumes them, for a
+    /// test that drives `resume_burst_b1` itself.
+    #[cfg(test)]
+    pub(super) fn take_parked_burst(&mut self) -> Option<HandedBackBurst> {
+        let handback = *self.dflash_handback.take()?;
+        let seq = self.active_batch.remove(handback.seq_id)?;
+        Some(HandedBackBurst {
+            seq,
+            stream: handback.stream,
+            session: handback.session,
+            burst_start: handback.burst_start,
+            hold: handback.hold,
+        })
+    }
+
     /// Take the parked session's row out of the decode batch and continue its
     /// burst from the last token the batch decoded.
     fn resume_dflash_handback(&mut self) {
@@ -317,6 +363,7 @@ impl BatchScheduler {
             stream,
             session,
             burst_start,
+            hold,
             handed_at,
             started,
             stays_classic: _,
@@ -358,6 +405,7 @@ impl BatchScheduler {
             stream,
             session,
             burst_start,
+            hold,
         };
         match resume_burst_b1(ctx, handed, classic_steps, classic_rows, classic_ms) {
             B1Burst::Finalized(finalized) => self.finish_speculative_b1(finalized),

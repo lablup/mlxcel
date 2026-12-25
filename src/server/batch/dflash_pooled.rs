@@ -81,7 +81,8 @@ pub(crate) fn classic_handoff_enabled_from(value: Option<&str>) -> bool {
 
 /// Whether [`CLASSIC_HANDOFF_ENV`] leaves the handoff on.
 ///
-/// Used by: the scheduler's B = 1 DFlash arm.
+/// Used by: `BatchScheduler::dflash_classic_handoff_applies`, which the
+/// scheduler's B = 1 DFlash arm and the resume of a handed-back burst read.
 pub(crate) fn classic_handoff_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -93,8 +94,12 @@ pub(crate) fn classic_handoff_enabled() -> bool {
 /// or `None` for every other family and on Metal.
 ///
 /// Used by: `speculative_burst::run_dflash_burst`,
-/// `speculative_burst::dflash_adopted_prefix_reusable`, the scheduler's
-/// prefill-capture and decode-graph gates.
+/// `speculative_burst::dflash_adopted_prefix_reusable`,
+/// `speculative_burst::resume_burst_b1`, the scheduler's prefill-capture gate
+/// (`legacy_burst_takes_prefill_capture`) and its handback
+/// (`BatchScheduler::dflash_runs_over_pool_state`, `begin_dflash_handback`,
+/// `service_dflash_handback`, `resume_dflash_handback`, and the session's
+/// close).
 pub(crate) fn pooled_dflash_target(model: &LoadedModel) -> Option<&Qwen4ExpVLModel> {
     pooled_dflash_target_on(model, mlxcel_core::metal_is_available())
 }
