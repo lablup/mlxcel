@@ -2033,9 +2033,11 @@ where
 ///
 /// `dflash2_drafter` says whether the configured drafter is a
 /// `DFlash2DraftModel` one ([`WorkerDrafterSlot::is_dflash2_drafter`]): a
-/// Muse Glimmer target probes only `block_size` for it, which it verifies at
-/// every round, and every width its assistant's adaptive loop can settle on
-/// otherwise (issue #4133).
+/// Muse Glimmer target gates it on `block_size` alone (issue #4133) and, once
+/// that passes, also probes the narrower CUDA width its round loop may step
+/// down to (`muse_glimmer::dflash2_verify_widths`, issue #4419), which does
+/// not gate the burst; with its assistant it gates on every width the
+/// adaptive loop can settle on.
 ///
 /// Used by: the B = 1 and batched DFlash bursts (before any drafter IO),
 /// [`dflash_burst_would_engage`] and the scheduler's policy snapshot.

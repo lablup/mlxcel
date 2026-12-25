@@ -33,15 +33,16 @@ fn gqa16_model() -> MuseGlimmerTextModel {
 
 /// The decoder with its floating-point weights in `dtype`.
 pub(super) fn gqa16_model_in(dtype: i32) -> MuseGlimmerTextModel {
-    gqa16_model_with(dtype, true)
+    gqa16_model_with(dtype, true, 64)
 }
 
-/// [`gqa16_model_in`], with the projections and the head 4-bit affine
-/// (`quantized`, as the 4-bit checkpoints) or left dense (as the bf16 one).
-fn gqa16_model_with(dtype: i32, quantized: bool) -> MuseGlimmerTextModel {
+/// [`gqa16_model_in`] with a `hidden`-wide residual stream, and the
+/// projections and the head 4-bit affine (`quantized`, as the 4-bit
+/// checkpoints) or left dense (as the bf16 one).
+fn gqa16_model_with(dtype: i32, quantized: bool, hidden: usize) -> MuseGlimmerTextModel {
     let config: MuseGlimmerTextConfig = serde_json::from_value(serde_json::json!({
         "model_type": "muse_glimmer_text",
-        "hidden_size": 64,
+        "hidden_size": hidden,
         "intermediate_size": 64,
         "num_hidden_layers": 2,
         "num_attention_heads": 32,
@@ -216,12 +217,9 @@ fn wide_quantized_verify_matches_the_decode_chain_on_cuda() {
 /// the assistant's 4 rows up. A dense `matmul` of several rows leaves the
 /// one-row `gemv` on CUDA; the verify block runs `gemv_rows` instead.
 ///
-/// This holds the `gemv_rows` route to the chain; it does not fail without
-/// it, because at this model's 64-wide products the kernels happen to round
-/// alike. The difference needs wider products: the real bf16 checkpoint
-/// (`real_checkpoint_probe_passes_at_the_drafter_widths`, 140626 of 404096
-/// logit bytes at width 4 without the route) and, without a checkpoint,
-/// `decode_step_linear_rows_match_one_row_forwards_on_cuda` in `mlxcel-core`.
+/// The residual stream is 2048 wide here: at the 64 of the 4-bit decoder
+/// above the block and one-row kernels happen to round alike, so the test
+/// would pass without the route.
 #[test]
 fn dense_verify_matches_the_decode_chain_on_cuda() {
     let _guard = mlx_test_guard();
@@ -229,7 +227,7 @@ fn dense_verify_matches_the_decode_chain_on_cuda() {
         eprintln!("skipping: the decode-step verify products are the CUDA route");
         return;
     }
-    let model = gqa16_model_with(mlxcel_core::dtype::BFLOAT16, false);
+    let model = gqa16_model_with(mlxcel_core::dtype::BFLOAT16, false, 2048);
     let off = rows_off_the_decode_chain(&model, &[2, 4, 8, 16]);
     if cuda_verify_rows_measured() {
         assert!(

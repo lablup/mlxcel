@@ -422,7 +422,8 @@ pub(crate) trait DFlashTargetModel:
 
     /// The verify widths the B = 1 exactness gate measures for a burst at
     /// `block_size` (`dflash2` for a DFlash2 drafter, which verifies at the
-    /// requested width alone). [`Self::b1_exact_widths`] hands the passing
+    /// requested width, and on CUDA a Muse Glimmer target also at a narrower
+    /// one, issue #4419). [`Self::b1_exact_widths`] hands the passing
     /// ones to the round loop, so a budget-narrowed width outside them
     /// finishes with classic steps (issue #4172). `None`, the default, keeps
     /// every width the loop picks.
@@ -437,8 +438,8 @@ pub(crate) trait DFlashTargetModel:
     /// when its probe did not pass, so no listed width is unmeasured or
     /// inexact. The default is the family's list.
     ///
-    /// Used by: [`run_dflash_on_target`] and, to probe the narrower width at
-    /// startup, the Qwen4-Exp [`Self::exactness_allows`].
+    /// Used by: [`run_dflash_on_target`] and, to probe the narrower widths at
+    /// startup, the Qwen4-Exp and Inkling 2 [`Self::exactness_allows`].
     fn b1_exact_widths(&self, block_size: usize, dflash2: bool) -> Option<Vec<usize>> {
         Self::b1_probed_widths(block_size, dflash2)
     }
@@ -1842,37 +1843,6 @@ mod prefill_tests;
 mod tests {
     use super::*;
 
-    /// Issue #4419: on CUDA an Inkling 2 burst hands the round loop the
-    /// requested width and the narrower widths the gate probes below it;
-    /// elsewhere no list, so Metal's every-width policy and a host without
-    /// the row kernel are unchanged.
-    #[test]
-    fn inkling2_probed_widths_are_listed_on_cuda_only() {
-        type Target = crate::vision::Inkling2VlModel;
-        let widths = |block| <Target as DFlashTargetModel>::b1_probed_widths(block, false);
-        if mlxcel_core::row_invariant::on_cuda() {
-            assert_eq!(widths(8), Some(vec![2, 4, 8]));
-            assert_eq!(widths(4), Some(vec![2, 4]));
-            assert_eq!(widths(2), Some(vec![2]));
-        } else {
-            assert_eq!(widths(8), None);
-        }
-    }
-
-    /// Issue #4419: the Glimmer targets list the DFlash2 widths the gate
-    /// measures, and the assistant's list is unchanged.
-    #[test]
-    fn glimmer_probed_widths_follow_the_drafter() {
-        type Target = MuseGlimmerTextWrapper;
-        let widths =
-            |block, dflash2| <Target as DFlashTargetModel>::b1_probed_widths(block, dflash2);
-        assert_eq!(
-            widths(8, true),
-            Some(crate::models::muse_glimmer::dflash2_verify_widths(8))
-        );
-        assert_eq!(widths(16, false), Some(vec![4, 16]));
-    }
-
     /// The one policy split this trait exists to carry (issue #1339): a Qwen
     /// 3.5 DFlash drafter starts from the last prompt position, an LFM2
     /// DSpark drafter from the whole prompt. Both branches of
@@ -2199,3 +2169,7 @@ mod history_tests;
 #[cfg(test)]
 #[path = "dflash_target_pairing_tests.rs"]
 mod pairing_tests;
+
+#[cfg(test)]
+#[path = "dflash_target_width_tests.rs"]
+mod width_tests;

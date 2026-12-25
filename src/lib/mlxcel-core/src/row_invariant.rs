@@ -357,6 +357,12 @@ fn decode_rows_available() -> bool {
 
 /// Whether the default device is CUDA, where [`decode_step_linear`] and
 /// [`decode_step_dense`] were measured (issue #4419).
+///
+/// Used by: [`long_context_decode_reproducible`], the Muse Glimmer CUDA
+/// verify products and DFlash2 widths (`models::muse_glimmer_verify_products`,
+/// `models::muse_glimmer::dflash2_verify_widths`), the Inkling 2 CUDA verify
+/// block (`models::inkling2::rows`) and its probed widths
+/// (`server::batch::dflash_target`).
 pub fn on_cuda() -> bool {
     crate::hardware::gpu_backend_kind() == crate::hardware::GpuBackendKind::Cuda
 }
@@ -380,7 +386,7 @@ pub fn long_context_decode_reproducible() -> bool {
 /// leading shape of `x`. One group is one call, with no concatenation.
 ///
 /// Used by: [`decode_step_linear`], [`decode_step_dense`].
-pub fn in_row_chunks(
+fn in_row_chunks(
     x: &MlxArray,
     chunk: i32,
     f: impl Fn(&MlxArray) -> UniquePtr<MlxArray>,
@@ -419,15 +425,18 @@ pub fn in_row_chunks(
 ///   on compute capability 12.1; other devices dispatch differently, and
 ///   there the caller's exactness probe decides);
 /// - a dense layer through [`crate::gemv_rows::try_linear`] (one weight read
-///   for 2 to 16 rows with the one-row `gemv`'s arithmetic), one row at a
-///   time where that kernel does not apply;
+///   per group of 2 to [`crate::gemv_rows::MAX_ROWS`] rows with the one-row
+///   `gemv`'s arithmetic, so a batched window wider than that still reads
+///   each weight once per group), one row at a time where that kernel does
+///   not apply;
 /// - anything else, and a quantized layer with an active runtime LoRA term
 ///   (a dense product inside its forward), one row at a time.
 ///
 /// The rows are flattened first, so a `[B, L, K]` block is `B * L` rows of
 /// one product and MLX's batch folding does not move the kernel boundary.
 /// The caller decides when this applies ([`on_cuda`], inside a verify block);
-/// nothing here reads a scope.
+/// nothing here reads a scope. The Qwen4-Exp verify block keeps its own copy
+/// of these rules (`models::qwen4_exp_linear::decode_equivalent_projection`).
 ///
 /// Used by: `models::muse_glimmer_numerics::verify_rows::forward_in_row_chunks`
 /// and the Inkling 2 verify projections (`models::inkling2::rows`).
@@ -445,16 +454,18 @@ pub fn decode_step_linear(layer: &UnifiedLinear, x: &MlxArray) -> UniquePtr<MlxA
             in_row_chunks(x, 1, forward)
         }
         UnifiedLinear::Quantized { .. } => in_row_chunks(x, QMV_ROWS, forward),
-        UnifiedLinear::Regular(_) => {
-            crate::gemv_rows::try_linear(layer, x).unwrap_or_else(|| in_row_chunks(x, 1, forward))
-        }
+        UnifiedLinear::Regular(_) => in_row_chunks(x, crate::gemv_rows::MAX_ROWS, |group| {
+            crate::gemv_rows::try_linear(layer, group)
+                .unwrap_or_else(|| in_row_chunks(group, 1, forward))
+        }),
         UnifiedLinear::HadamardQuantized { .. } => in_row_chunks(x, 1, forward),
     }
 }
 
 /// [`decode_step_linear`] for a bare dense weight: `x [.., K] @ w [N, K]^T`
 /// with every row's bytes those of `matmul` of that row alone, through
-/// [`crate::gemv_rows::product`] where it applies and one row at a time
+/// [`crate::gemv_rows::product`] in groups of at most
+/// [`crate::gemv_rows::MAX_ROWS`] rows where it applies and one row at a time
 /// otherwise.
 ///
 /// Used by: the Inkling 2 router, LM head and message controllers
@@ -466,7 +477,9 @@ pub fn decode_step_dense(x: &MlxArray, w: &MlxArray) -> UniquePtr<MlxArray> {
     if shape.len() < 2 || rows <= 1 {
         return matmul(x);
     }
-    crate::gemv_rows::product(x, w).unwrap_or_else(|| in_row_chunks(x, 1, matmul))
+    in_row_chunks(x, crate::gemv_rows::MAX_ROWS, |group| {
+        crate::gemv_rows::product(group, w).unwrap_or_else(|| in_row_chunks(group, 1, matmul))
+    })
 }
 
 /// Non-zero under C's `atoi`, which is how MLX reads its variables: leading

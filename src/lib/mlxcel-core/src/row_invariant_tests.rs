@@ -567,10 +567,12 @@ fn decode_step_rows_measured() -> bool {
 /// Issue #4419: on CUDA every row of a `decode_step_linear` block equals the
 /// layer's own one-row forward byte for byte, for a quantized layer (groups
 /// of at most 7 rows of the multirow `qmv`) and a dense one (`gemv_rows`), at
-/// the widths the Glimmer and Inkling 2 drafters verify at. A plain block
-/// forward does not: the same loop over `layer.forward(block)` is reported
-/// next to it, and at 8 rows and more of the quantized layer, or 2 and more
-/// of the dense one, it must differ somewhere or the helper is not needed.
+/// the widths the Glimmer and Inkling 2 drafters verify at and past
+/// `gemv_rows::MAX_ROWS` (17 and 20 rows, a batched window's flattened rows,
+/// which the dense layer runs as groups of at most 16). A plain block forward
+/// does not: the same loop over `layer.forward(block)` is reported next to
+/// it, and at 8 rows and more of the quantized layer, or 2 and more of the
+/// dense one, it must differ somewhere or the helper is not needed.
 #[test]
 fn decode_step_linear_rows_match_one_row_forwards_on_cuda() {
     if !on_cuda() {
@@ -587,9 +589,9 @@ fn decode_step_linear_rows_match_one_row_forwards_on_cuda() {
         ("dense f32", dense(FLOAT32), FLOAT32),
     ];
     for (name, layer, dt) in &layers {
-        let x = array(16, k, 5, *dt);
+        let x = array(20, k, 5, *dt);
         let mut plain_differs = false;
-        for rows in [2, 4, 7, 8, 16] {
+        for rows in [2, 4, 7, 8, 16, 17, 20] {
             let block = crate::reshape(&crate::utils::slice_axis(&x, 0, 0, rows), &[1, rows, k]);
             let exact = decode_step_linear(layer, &block);
             let plain = layer.forward(&block);
@@ -632,8 +634,8 @@ fn decode_step_dense_rows_match_one_row_products_on_cuda() {
         (64, 4608, BFLOAT16),
     ] {
         let w = array(n, k, 31, dt);
-        let x = array(16, k, 7, dt);
-        for rows in [2, 8, 16] {
+        let x = array(20, k, 7, dt);
+        for rows in [2, 8, 16, 17, 20] {
             let block = crate::reshape(&crate::utils::slice_axis(&x, 0, 0, rows), &[1, rows, k]);
             let exact = decode_step_dense(&block, &w);
             for r in 0..rows {
@@ -649,5 +651,54 @@ fn decode_step_dense_rows_match_one_row_products_on_cuda() {
                 }
             }
         }
+    }
+}
+
+/// Issue #4419: a quantized layer with an active runtime LoRA term runs a
+/// verify block one row at a time in `decode_step_linear`. The term is a
+/// dense f32 product inside the layer's forward, so the 7-row groups a plain
+/// quantized layer takes would move it off the one-row `gemv`: those groups
+/// are reported next to it and, on the measured device, must differ from the
+/// one-row forwards somewhere, or the LoRA arm is not needed.
+#[test]
+fn decode_step_linear_runs_lora_carrying_quantized_rows_alone_on_cuda() {
+    if !on_cuda() {
+        eprintln!("skipping: decode-step row products are the CUDA route");
+        return;
+    }
+    let measured = decode_step_rows_measured();
+    let (n, k, rank) = (1024, 2048, 16);
+    let layer = quantized_parts(&quantized_layer(n, k, 64, BFLOAT16), |weight| {
+        weight
+            .runtime_loras
+            .push(crate::runtime_lora::RuntimeLoraTerm {
+                handle: crate::runtime_lora::SharedLoraScale::new(1.0),
+                base_scale: 0.5,
+                a_t: array(k, rank, 41, FLOAT32),
+                b_t: array(rank, n, 43, FLOAT32),
+            });
+    });
+    assert!(layer.has_active_runtime_lora());
+    let x = array(16, k, 5, BFLOAT16);
+    let mut grouped_differs = false;
+    for rows in [2, 4, 7, 8, 16] {
+        let block = crate::reshape(&crate::utils::slice_axis(&x, 0, 0, rows), &[1, rows, k]);
+        let exact = decode_step_linear(&layer, &block);
+        let grouped = in_row_chunks(&block, QMV_ROWS, |group| layer.forward(group));
+        assert_eq!(crate::array_shape(&exact), vec![1, rows, n], "rows {rows}");
+        for r in 0..rows {
+            let one = layer.forward(&crate::utils::slice_axis(&block, 1, r, r + 1));
+            let row = |y: &MlxArray| bytes(&crate::utils::slice_axis(y, 1, r, r + 1));
+            assert_eq!(row(&exact), bytes(&one), "rows {rows} row {r}");
+            grouped_differs |= row(&grouped) != bytes(&one);
+        }
+    }
+    if measured {
+        assert!(
+            grouped_differs,
+            "7-row groups of the LoRA-carrying layer already matched every one-row forward"
+        );
+    } else {
+        eprintln!("7-row groups differ from one-row forwards on this device: {grouped_differs}");
     }
 }

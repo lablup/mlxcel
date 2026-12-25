@@ -327,6 +327,14 @@ pub fn repeat_kv_heads(x: &MlxArray, n_heads: i32, n_kv: i32) -> UniquePtr<MlxAr
     crate::reshape(&expanded, &[batch, n_heads, length, head_dim])
 }
 
+/// The additive attention mask `[batch, heads, length, source]` of the
+/// Inkling banded relative-position bias: [`banded_relative_logits`] of `r`
+/// gathered by each query's distance to each key, zero past `rel_extent`, and
+/// blocked for future keys and keys outside `sliding_window`.
+///
+/// Used by: [`InklingAttention`] (the Inkling target and its MTP head) and
+/// the Inkling 2 attention (`models::inkling2::attention`) outside a CUDA
+/// verify block.
 pub fn banded_additive_mask(
     r: &MlxArray,
     projection: &MlxArray,

@@ -79,8 +79,8 @@ pub fn capturing() -> bool {
 /// the DeepSeek V3, V3.2 and V2, Xing4.0, Arcee, OLMoE and Llama 3 (K2
 /// Horizon) layer loops (survey diagnostic), and the Qwen3 dense attention
 /// and layer stages (issue #4121), the ERNIE 4.5 dense stages (issue
-/// #4324), and the Muse Glimmer layer, attention and MLP stages (issue
-/// #4419).
+/// #4324), the Muse Glimmer embedding, layer, attention, MLP and head stages
+/// (issue #4419), and [`capture_here`] (the Inkling 2 stages).
 pub fn capture(layer: usize, kind: &str, op: &'static str, tensor: &MlxArray) {
     CAPTURE.with(|slot| {
         let mut slot = slot.borrow_mut();
