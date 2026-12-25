@@ -598,8 +598,10 @@ The same archives and image carry the CUTLASS v4.4.2 headers
 under the BSD 3-Clause License, reproduced as required below. The source tree
 also carries modified copies of two of those headers under
 src/lib/mlxcelverse/overlays/cuda/cutlass/include (the SM100 block-scaled
-GEMM collective and its builder helpers), which keep their upstream license
-headers and are covered by the same terms:
+GEMM collective and its builder helpers), and a kernel file modified from
+the CUTLASS example 79d_blackwell_geforce_nvfp4_grouped_gemm.cu at
+src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/fused_moe_sm120.cu,
+which keep their upstream license headers and are covered by the same terms:
 
     Copyright (c) 2017 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
     SPDX-License-Identifier: BSD-3-Clause
