@@ -818,7 +818,7 @@ GLM-4.5-Air with the default flags decodes at 1.07 tok/s at batch 4 and 1.12 at 
 
 ### Decode fusion on Metal (issue #4452, 2026-12)
 
-`Config::metal_decode_needs_default_fusion` keeps three kinds of decode on the IREE default flags on `metal`, because IREE 3.14.0 cannot compile them with aggressive fusion. The flags on the other devices do not depend on it.
+`Config::metal_decode_needs_default_fusion` keeps three kinds of decode on the IREE default flags on `metal`, because IREE 3.14.0 cannot compile them with aggressive fusion. It also covers some sizes that compile either way, for example 72 experts at one row; its doc comment lists them. The flags on the other devices do not depend on it.
 
 | Decode | What aggressive fusion does | Affects |
 |---|---|---|
@@ -828,9 +828,30 @@ GLM-4.5-Air with the default flags decodes at 1.07 tok/s at batch 4 and 1.12 at 
 
 In each case the dispatch needs a workgroup buffer of `index` values, which the SPIR-V conversion rejects, or more than 32 KiB of workgroup memory. The sizes come from compiling two-layer graphs at 59 widths and 27 expert counts, and every fixture at a width of 5120. After an IREE upgrade, check them with `decode_flags_tests::metal_decodes_compile_with_the_production_flags` on a Mac; no CI job runs it.
 
-The flags do not help two other cases, which fail for Metal with either set: a router of 64, 128, 192, 256 or 320 experts at the tested top-k of 1, 2, 4 and 6 (Nemotron-3-Nano-30B-A3B, GLM-4.7-Flash, DeepSeek-V2-Lite), and the eight-row Gemma 4 E2B decode.
+The flags do not help these cases, which fail for Metal with either set:
 
-A batch on Metal is also refused at load when the f32 vocabulary table (`vocab_size` x `hidden_size` x 4 bytes) is larger than 4 GiB, for example Gemma 4 31B (5.25 GiB). The four-row graph compiles with the default flags, but on Metal it reads the table wrong past 4 GiB: in a 300000 x 4096 graph the logits are wrong from id 262144 on, which is the 4 GiB offset, and gathering that row fails the GPU command. Splitting the head into smaller slices did not help. The other devices do not have this check.
+- A router of 64, 128, 192, 256 or 320 experts at the tested top-k of 1, 2, 4 and 6 (Nemotron-3-Nano-30B-A3B, GLM-4.7-Flash, DeepSeek-V2-Lite). At top-8 it depends on the precision: OLMoE-1B-7B (64 experts) fails in f16 and compiles in f32, and Gemma 4 26B-A4B the other way round.
+- Gemma 4 E2B, whose prefill does not compile at any tested capacity (16 to 2048) in f16 or f32. Its eight-row decode fails too.
+
+### Buffers over 4 GiB on Metal (issue #4452, 2026-12)
+
+IREE 3.14.0 addresses the part of a Metal buffer past 4 GiB wrong, so a graph that reads or writes there returns wrong tokens or fails the GPU command. `Config::check_metal_buffers` therefore refuses a load on `metal` when one of these f32 buffers is larger than 4 GiB:
+
+- The token embedding, `vocab_size` x `hidden_size`: 5.25 GiB for Gemma 4 31B.
+- The per-layer embedding: 8.75 GiB for Gemma 4 E2B.
+- The K or the V cache, rows x layers x context capacity x KV width: 6 GiB for Gemma 4 12B with four rows of 4096 tokens. The server drops a capacity bucket over the limit with a warning and serves the smaller ones; a lower `MLXCEL_XLA_CONTEXT_CAPACITY` avoids it elsewhere.
+
+Measured on an M3 Ultra with inputs that must give equal results, such as copies of one table row on both sides of the limit, or four identical batch rows:
+
+| Buffer | Graph | Result |
+|---|---|---|
+| Token table 300000 x 4096 (4.58 GiB) | Prefill of both engines, one-row and four-row decode | Rows up to 4 GiB right, rows past it wrong; the four-row decode can also fail the GPU command |
+| Token table 262144 x 5376 (Gemma 4 31B, two layers) | Single-sequence prefill | Wrong from id 199729 on |
+| Per-layer table 262144 x 8960 (Gemma 4 E2B) | Four-row decode | Wrong from id 119838 on |
+| K and V caches of 40 layers x 2048 | Four-row decode | Right at 3.999 GiB; at 4.0002 GiB the fourth row's logits are wrong and cache entries of every row change |
+| The same | One-row decode | Right at 3.97 GiB, wrong at 5 GiB |
+
+In the four-row decode the logits of the ids past the limit are wrong as well, and splitting the head into smaller slices did not help. The other devices do not have this check.
 
 ### int8 packed dequant on GB10 / CUDA: the fusion gate (2026-07-01)
 

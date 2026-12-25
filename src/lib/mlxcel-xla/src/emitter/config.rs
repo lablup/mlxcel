@@ -67,9 +67,9 @@ const METAL_FUSED_EMBED_ODD_PART: usize = 32;
 /// tested count.
 const METAL_FUSED_ROUTER_EXPERTS: usize = 56;
 
-/// The largest vocabulary table, in bytes, that a multi-row decode reads
-/// correctly on Metal (issue #4452, IREE 3.14.0).
-const METAL_RAGGED_TABLE_BYTES: u64 = 1 << 32;
+/// The largest buffer, in bytes, that a graph addresses correctly on Metal
+/// ([`Config::check_metal_buffers`]).
+const METAL_BUFFER_BYTES: u64 = 1 << 32;
 
 /// How the RoPE inverse-frequency table is computed. Every kind shares the
 /// `outer(pos, inv_freq)` table build (see [`rope`](super::rope)); they differ
@@ -1255,9 +1255,10 @@ impl Config {
     ///   router still fails at a small top-k (Nemotron-3-Nano), but not at the
     ///   top-8 of Gemma 4 26B-A4B.
     ///
-    /// The rule also covers a few graphs that compile either way: some
-    /// single-row graphs with a one-reader mask, depending on the number of
-    /// heads, and Llama 4's multi-row router.
+    /// The rule also covers some graphs that compile either way: single-row
+    /// graphs with a one-reader mask, depending on the number of heads; expert
+    /// counts that are not a multiple of 32, such as 72, at one row and partly at
+    /// four; Llama 4's multi-row router; and a few small widths such as 1000.
     #[must_use]
     pub fn metal_decode_needs_default_fusion(&self, rows: usize) -> bool {
         let shift = self
@@ -2684,26 +2685,61 @@ impl Config {
         Ok(config)
     }
 
-    /// Refuse a multi-row decode on Metal whose f32 vocabulary table passes
-    /// [`METAL_RAGGED_TABLE_BYTES`] (issue #4452). The token gather and the
-    /// head read that table, and rows past the limit return wrong values or
-    /// fail the GPU command, so the batch would answer with wrong tokens.
-    /// Gemma 4 31B (262144 x 5376, 5.25 GiB) is over the limit.
+    /// Refuse a model on Metal when one of its f32 buffers passes
+    /// [`METAL_BUFFER_BYTES`] at `rows` decode rows (issue #4452). IREE 3.14.0
+    /// addresses the part past the limit wrong, in the prefill and in the decode
+    /// of either engine, so the model would answer with wrong tokens or fail the
+    /// GPU command. Three buffers get there:
+    ///
+    /// - the token embedding, for example Gemma 4 31B's (5.25 GiB);
+    /// - the per-layer embedding of Gemma 4 E2B (8.75 GiB), which never stays
+    ///   packed on Metal;
+    /// - each of the K and V caches, which grow with the rows and the context
+    ///   capacity. Gemma 4 12B passes the limit at four rows of 4096 tokens.
     ///
     /// # Errors
-    /// When the table is over the limit.
-    pub(crate) fn check_metal_ragged_table(&self) -> Result<(), String> {
-        let bytes = self.vocab as u64 * self.hidden as u64 * 4;
-        if bytes <= METAL_RAGGED_TABLE_BYTES {
-            return Ok(());
+    /// When a buffer is over the limit.
+    pub(crate) fn check_metal_buffers(&self, rows: usize) -> Result<(), String> {
+        const OTHER_BACKEND: &str = "use the MLX backend, or MLXCEL_XLA_DEVICE=local-task";
+        let mut buffers = vec![
+            (
+                "token embedding",
+                vec![self.vocab, self.hidden],
+                OTHER_BACKEND,
+            ),
+            (
+                "KV cache",
+                vec![
+                    rows,
+                    self.attn_layer_count(),
+                    self.context_capacity,
+                    self.cache_heads(),
+                    self.cache_dim(),
+                ],
+                "lower MLXCEL_XLA_CONTEXT_CAPACITY, or use the MLX backend",
+            ),
+        ];
+        if let Some(input) = self.per_layer_input {
+            buffers.push((
+                "per-layer embedding",
+                vec![input.vocab, self.n_layers * input.width],
+                OTHER_BACKEND,
+            ));
         }
-        Err(format!(
-            "batched decode on Metal reads a vocabulary table of at most 4 GiB correctly; \
-             {} x {} in f32 is {:.2} GiB (issue #4452)",
-            self.vocab,
-            self.hidden,
-            bytes as f64 / (1u64 << 30) as f64
-        ))
+        for (what, shape, remedy) in buffers {
+            let bytes = shape
+                .iter()
+                .fold(4u64, |bytes, &dim| bytes.saturating_mul(dim as u64));
+            if bytes > METAL_BUFFER_BYTES {
+                return Err(format!(
+                    "the OpenXLA backend cannot run this model on Metal: its {what} {shape:?} \
+                     takes {:.2} GiB in f32, and IREE addresses a buffer past 4 GiB wrong there \
+                     (issue #4452); {remedy}",
+                    bytes as f64 / (1u64 << 30) as f64
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Shape the ragged decode graph for the HAL `device` that will run it. Only

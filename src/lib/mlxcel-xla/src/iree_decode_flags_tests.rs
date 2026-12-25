@@ -338,31 +338,71 @@ fn ragged_runtime_config_is_shaped_for_its_device() {
     assert!(error.contains("3 is not one of them"), "{error}");
 }
 
-/// issue #4452: a batch on Metal is refused before any compile when its f32
-/// vocabulary table passes 4 GiB, because IREE reads the rows past that wrong.
+/// issue #4452: both engines refuse a model on Metal, before any compile, when
+/// one of its f32 buffers passes 4 GiB, because IREE addresses the part past
+/// that wrong. Every other device loads it.
 #[test]
-fn ragged_metal_load_refuses_a_table_over_4_gib() {
-    let load = |vocab: usize, hidden: usize, device: &str| {
+fn metal_loads_refuse_a_buffer_over_4_gib() {
+    let mistral = |edits: &[(&str, usize)]| {
         let mut json: serde_json::Value =
             serde_json::from_str(include_str!("../assets/mistral/config.json")).unwrap();
-        for (key, value) in [
+        for (key, value) in edits {
+            json[*key] = (*value).into();
+        }
+        json.to_string()
+    };
+    let table = |vocab: usize, hidden: usize| {
+        mistral(&[
             ("vocab_size", vocab),
             ("hidden_size", hidden),
             ("num_attention_heads", 16),
             ("num_key_value_heads", 8),
-        ] {
-            json[key] = value.into();
-        }
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("config.json"), json.to_string()).unwrap();
-        ragged_runtime_config(dir.path(), device, 4, 64).map(|_| ())
+        ])
     };
-    // 262144 x 4096 x 4 bytes is exactly 4 GiB; the other is Gemma 4 31B's table.
-    load(262_144, 4096, "metal").unwrap();
-    for (vocab, hidden) in [(262_145, 4096), (262_144, 5376)] {
-        let error = load(vocab, hidden, "metal").unwrap_err();
-        assert!(error.contains("at most 4 GiB"), "{error}");
-        load(vocab, hidden, "cuda").unwrap();
+    // 40 layers of 8 x 256: 4 GiB is 13107.2 positions of one row, or 3276.8
+    // of four.
+    let cache = mistral(&[
+        ("num_hidden_layers", 40),
+        ("num_attention_heads", 8),
+        ("num_key_value_heads", 8),
+        ("head_dim", 256),
+    ]);
+    let e2b = include_str!("../assets/gemma4-e2b/config.json").to_string();
+    let dir = tempfile::tempdir().unwrap();
+    // The refusal of each engine: the single-sequence one, then four rows.
+    let refusals = |json: &str, device: &str, capacity: usize| {
+        std::fs::write(dir.path().join("config.json"), json).unwrap();
+        [
+            RuntimeConfig::from_json(dir.path(), device, 1, capacity).err(),
+            ragged_runtime_config(dir.path(), device, 4, capacity).err(),
+        ]
+    };
+    for (json, capacity, refused, needle) in [
+        // Exactly 4 GiB, one row more, and Gemma 4 31B's table.
+        (table(262_144, 4096), 64, [false, false], ""),
+        (table(262_145, 4096), 64, [true, true], "token embedding"),
+        (table(262_144, 5376), 64, [true, true], "takes 5.25 GiB"),
+        (e2b, 64, [true, true], "per-layer embedding [262144, 8960]"),
+        (cache.clone(), 3276, [false, false], ""),
+        (
+            cache.clone(),
+            3277,
+            [false, true],
+            "KV cache [4, 40, 3277, 8, 256]",
+        ),
+        (cache.clone(), 13_107, [false, true], "KV cache"),
+        (cache, 13_108, [true, true], "MLXCEL_XLA_CONTEXT_CAPACITY"),
+    ] {
+        let errors = refusals(&json, "metal", capacity);
+        for (error, refused) in errors.iter().zip(refused) {
+            assert_eq!(error.is_some(), refused, "{capacity} {needle}: {error:?}");
+            if let Some(error) = error {
+                assert!(error.contains(needle), "{needle}: {error}");
+            }
+        }
+        for device in ["cuda", "hip", "local-task"] {
+            assert_eq!(refusals(&json, device, capacity), [None, None], "{device}");
+        }
     }
 }
 
@@ -483,7 +523,7 @@ fn gemma3n_cuda_decode_compiles() {
         return;
     }
     let context_capacity = 256;
-    let cfg = RuntimeConfig::from_json(&model_dir, context_capacity).unwrap();
+    let cfg = RuntimeConfig::from_json(&model_dir, "cuda", 1, context_capacity).unwrap();
     let RuntimeConfig::Gemma3n(config) = &cfg else {
         panic!("{} is not a Gemma3n checkpoint", model_dir.display());
     };
@@ -546,7 +586,7 @@ fn gemma4_e2b_cuda_decode_compiles() {
         return;
     };
     let context_capacity = 256;
-    let mut cfg = RuntimeConfig::from_json(&model_dir, context_capacity).unwrap();
+    let mut cfg = RuntimeConfig::from_json(&model_dir, "cuda", 1, context_capacity).unwrap();
     // What `resolve_packed_parts` records for the checkpoint, whose weights the
     // config-only asset lacks.
     cfg.set_packed_ple(true);
