@@ -71,6 +71,19 @@ const METAL_FUSED_ROUTER_EXPERTS: usize = 56;
 /// ([`Config::check_metal_buffers`]).
 const METAL_BUFFER_BYTES: u64 = 1 << 32;
 
+/// The same for one stacked expert weight, measured right at 3 GiB and wrong at
+/// 3.98.
+const METAL_EXPERT_BYTES: u64 = 3 << 30;
+
+/// The attention scores (query heads x capacity x capacity) up to which a Metal
+/// prefill is right at any context capacity. Past it, IREE 3.14.0 computes wrong
+/// K, V and logits unless the capacity is a multiple of
+/// [`METAL_CAPACITY_MULTIPLE`] ([`Config::check_metal_buffers`]).
+const METAL_ANY_CAPACITY_SCORES: u64 = 1 << 27;
+
+/// Multiples of 16 were right in f16 and f32. In f32 a multiple of 8 was too.
+const METAL_CAPACITY_MULTIPLE: usize = 16;
+
 /// How the RoPE inverse-frequency table is computed. Every kind shares the
 /// `outer(pos, inv_freq)` table build (see [`rope`](super::rope)); they differ
 /// in `inv_freq` and in the attention factor that scales the cos/sin tables.
@@ -2686,25 +2699,34 @@ impl Config {
     }
 
     /// Refuse a model on Metal when one of its f32 buffers passes
-    /// [`METAL_BUFFER_BYTES`] at `rows` decode rows (issue #4452). IREE 3.14.0
-    /// addresses the part past the limit wrong, in the prefill and in the decode
-    /// of either engine, so the model would answer with wrong tokens or fail the
-    /// GPU command. Three buffers get there:
+    /// [`METAL_BUFFER_BYTES`] at `rows` decode rows, or a stacked expert weight
+    /// passes [`METAL_EXPERT_BYTES`] (issue #4452). IREE 3.14.0 addresses the
+    /// part past the limit wrong, in the prefill and in the decode of either
+    /// engine, so the model would answer with wrong tokens or fail the GPU
+    /// command. Four buffers get there:
     ///
     /// - the token embedding, for example Gemma 4 31B's (5.25 GiB);
     /// - the per-layer embedding of Gemma 4 E2B (8.75 GiB), which never stays
     ///   packed on Metal;
     /// - each of the K and V caches, which grow with the rows and the context
-    ///   capacity. Gemma 4 12B passes the limit at four rows of 4096 tokens.
+    ///   capacity. Gemma 4 12B passes the limit at four rows of 4096 tokens;
+    /// - a stacked expert weight, which never stays packed on Metal. The one of
+    ///   gpt-oss-120b takes 3.96 GiB; its router does not compile either.
+    ///
+    /// The attention scores of a prefill have no size limit: at 7168 tokens
+    /// those of Llama 3.2 1B take 6.1 GiB and the tokens are right. Past
+    /// [`METAL_ANY_CAPACITY_SCORES`] they need an aligned capacity instead: the
+    /// same model answers with wrong tokens at 3000 and right ones at 3008.
     ///
     /// # Errors
-    /// When a buffer is over the limit.
+    /// When a buffer is over its limit, or the capacity is not aligned.
     pub(crate) fn check_metal_buffers(&self, rows: usize) -> Result<(), String> {
         const OTHER_BACKEND: &str = "use the MLX backend, or MLXCEL_XLA_DEVICE=local-task";
         let mut buffers = vec![
             (
                 "token embedding",
                 vec![self.vocab, self.hidden],
+                METAL_BUFFER_BYTES,
                 OTHER_BACKEND,
             ),
             (
@@ -2716,28 +2738,53 @@ impl Config {
                     self.cache_heads(),
                     self.cache_dim(),
                 ],
-                "lower MLXCEL_XLA_CONTEXT_CAPACITY, or use the MLX backend",
+                METAL_BUFFER_BYTES,
+                "set MLXCEL_XLA_CONTEXT_CAPACITY to a lower multiple of 16, or use the MLX backend",
             ),
         ];
         if let Some(input) = self.per_layer_input {
             buffers.push((
                 "per-layer embedding",
                 vec![input.vocab, self.n_layers * input.width],
+                METAL_BUFFER_BYTES,
                 OTHER_BACKEND,
             ));
         }
-        for (what, shape, remedy) in buffers {
+        if let Some(moe) = &self.moe {
+            buffers.push((
+                "expert weight",
+                vec![moe.n_experts, moe.intermediate, self.hidden],
+                METAL_EXPERT_BYTES,
+                OTHER_BACKEND,
+            ));
+        }
+        for (what, shape, limit, remedy) in buffers {
             let bytes = shape
                 .iter()
                 .fold(4u64, |bytes, &dim| bytes.saturating_mul(dim as u64));
-            if bytes > METAL_BUFFER_BYTES {
+            if bytes > limit {
                 return Err(format!(
                     "the OpenXLA backend cannot run this model on Metal: its {what} {shape:?} \
-                     takes {:.2} GiB in f32, and IREE addresses a buffer past 4 GiB wrong there \
-                     (issue #4452); {remedy}",
-                    bytes as f64 / (1u64 << 30) as f64
+                     takes {:.2} GiB in f32, and IREE handles at most {} GiB of it correctly \
+                     there (issue #4452); {remedy}",
+                    bytes as f64 / (1u64 << 30) as f64,
+                    limit >> 30
                 ));
             }
+        }
+        // Zero without attention: such a config has no query heads.
+        let capacity = self.context_capacity;
+        let scores = (self.n_q as u64)
+            .saturating_mul(capacity as u64)
+            .saturating_mul(capacity as u64);
+        if scores > METAL_ANY_CAPACITY_SCORES && !capacity.is_multiple_of(METAL_CAPACITY_MULTIPLE) {
+            return Err(format!(
+                "the OpenXLA backend cannot run this model on Metal at a context capacity of \
+                 {capacity}: with {} attention heads IREE computes a prefill of that size wrong \
+                 there (issue #4452); set MLXCEL_XLA_CONTEXT_CAPACITY to a multiple of \
+                 {METAL_CAPACITY_MULTIPLE}",
+                self.n_q
+            ));
         }
         Ok(())
     }

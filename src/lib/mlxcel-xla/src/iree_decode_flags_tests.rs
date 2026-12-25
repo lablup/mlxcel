@@ -339,10 +339,11 @@ fn ragged_runtime_config_is_shaped_for_its_device() {
 }
 
 /// issue #4452: both engines refuse a model on Metal, before any compile, when
-/// one of its f32 buffers passes 4 GiB, because IREE addresses the part past
-/// that wrong. Every other device loads it.
+/// one of its f32 buffers passes 4 GiB, or an expert weight 3 GiB, because IREE
+/// addresses the part past that wrong, and when a long prefill has a context
+/// capacity that is not a multiple of 16. Every other device loads it.
 #[test]
-fn metal_loads_refuse_a_buffer_over_4_gib() {
+fn metal_loads_refuse_what_iree_computes_wrong() {
     let mistral = |edits: &[(&str, usize)]| {
         let mut json: serde_json::Value =
             serde_json::from_str(include_str!("../assets/mistral/config.json")).unwrap();
@@ -360,7 +361,7 @@ fn metal_loads_refuse_a_buffer_over_4_gib() {
         ])
     };
     // 40 layers of 8 x 256: 4 GiB is 13107.2 positions of one row, or 3276.8
-    // of four.
+    // of four. One row uses multiples of 16, which its prefill needs there.
     let cache = mistral(&[
         ("num_hidden_layers", 40),
         ("num_attention_heads", 8),
@@ -368,6 +369,27 @@ fn metal_loads_refuse_a_buffer_over_4_gib() {
         ("head_dim", 256),
     ]);
     let e2b = include_str!("../assets/gemma4-e2b/config.json").to_string();
+    // 32 experts of hidden size 4096: 3 GiB at 6144 per expert.
+    let experts = |intermediate: usize| {
+        let mut json: serde_json::Value =
+            serde_json::from_str(include_str!("../assets/glm4-moe-tiny/config.json")).unwrap();
+        for (key, value) in [
+            ("hidden_size", 4096),
+            ("n_routed_experts", 32),
+            ("moe_intermediate_size", intermediate),
+        ] {
+            json[key] = value.into();
+        }
+        json.to_string()
+    };
+    let heads = |heads: usize| {
+        mistral(&[
+            ("hidden_size", 2048),
+            ("num_attention_heads", heads),
+            ("num_key_value_heads", 8),
+            ("num_hidden_layers", 2),
+        ])
+    };
     let dir = tempfile::tempdir().unwrap();
     // The refusal of each engine: the single-sequence one, then four rows.
     let refusals = |json: &str, device: &str, capacity: usize| {
@@ -390,8 +412,22 @@ fn metal_loads_refuse_a_buffer_over_4_gib() {
             [false, true],
             "KV cache [4, 40, 3277, 8, 256]",
         ),
-        (cache.clone(), 13_107, [false, true], "KV cache"),
-        (cache, 13_108, [true, true], "MLXCEL_XLA_CONTEXT_CAPACITY"),
+        (cache.clone(), 13_104, [false, true], "KV cache"),
+        (cache, 13_120, [true, true], "MLXCEL_XLA_CONTEXT_CAPACITY"),
+        (experts(6144), 64, [false, false], ""),
+        (
+            experts(6145),
+            64,
+            [true, true],
+            "expert weight [32, 6145, 4096]",
+        ),
+        // 32 heads reach 2^27 attention scores at 2048 tokens.
+        (heads(32), 2047, [false, false], ""),
+        (heads(32), 2048, [false, false], ""),
+        (heads(32), 2049, [true, true], "a multiple of 16"),
+        (heads(32), 2056, [true, true], "context capacity of 2056"),
+        (heads(32), 2064, [false, false], ""),
+        (heads(8), 3000, [false, false], ""),
     ] {
         let errors = refusals(&json, "metal", capacity);
         for (error, refused) in errors.iter().zip(refused) {
@@ -404,6 +440,12 @@ fn metal_loads_refuse_a_buffer_over_4_gib() {
             assert_eq!(refusals(&json, device, capacity), [None, None], "{device}");
         }
     }
+    // RWKV-7 has no attention, so no scores. Its loader wants weights, so this
+    // calls the check itself.
+    let rwkv7 = Config::from_json_str(include_str!("../assets/rwkv7/config.json"))
+        .and_then(|config| config.with_context_capacity(20_001))
+        .unwrap();
+    assert_eq!(rwkv7.check_metal_buffers(4), Ok(()));
 }
 
 #[test]

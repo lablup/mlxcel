@@ -835,11 +835,12 @@ The flags do not help these cases, which fail for Metal with either set:
 
 ### Buffers over 4 GiB on Metal (issue #4452, 2026-12)
 
-IREE 3.14.0 addresses the part of a Metal buffer past 4 GiB wrong, so a graph that reads or writes there returns wrong tokens or fails the GPU command. `Config::check_metal_buffers` therefore refuses a load on `metal` when one of these f32 buffers is larger than 4 GiB:
+IREE 3.14.0 addresses the part of a Metal buffer past 4 GiB wrong, so a graph that reads or writes there returns wrong tokens or fails the GPU command. `Config::check_metal_buffers` therefore refuses a load on `metal` when one of the first three f32 buffers below is larger than 4 GiB, or the last one larger than 3 GiB:
 
 - The token embedding, `vocab_size` x `hidden_size`: 5.25 GiB for Gemma 4 31B.
 - The per-layer embedding: 8.75 GiB for Gemma 4 E2B.
-- The K or the V cache, rows x layers x context capacity x KV width: 6 GiB for Gemma 4 12B with four rows of 4096 tokens. The server drops a capacity bucket over the limit with a warning and serves the smaller ones; a lower `MLXCEL_XLA_CONTEXT_CAPACITY` avoids it elsewhere.
+- The K or the V cache, rows x layers x context capacity x KV width: 6 GiB for Gemma 4 12B with four rows of 4096 tokens. The server drops a capacity bucket over the limit with a warning and serves the smaller ones; a lower `MLXCEL_XLA_CONTEXT_CAPACITY`, in a multiple of 16, avoids it elsewhere.
+- A stacked expert weight, experts x expert width x `hidden_size`: 3.96 GiB for gpt-oss-120b, whose router does not compile for Metal either. Its limit is lower because results are wrong at 3.98 GiB already.
 
 Measured on an M3 Ultra with inputs that must give equal results, such as copies of one table row on both sides of the limit, or four identical batch rows:
 
@@ -850,8 +851,23 @@ Measured on an M3 Ultra with inputs that must give equal results, such as copies
 | Per-layer table 262144 x 8960 (Gemma 4 E2B) | Four-row decode | Wrong from id 119838 on |
 | K and V caches of 40 layers x 2048 | Four-row decode | Right at 3.999 GiB; at 4.0002 GiB the fourth row's logits are wrong and cache entries of every row change |
 | The same | One-row decode | Right at 3.97 GiB, wrong at 5 GiB |
+| Token table 1048576 x 1024 | Single-sequence prefill | Right at exactly 4 GiB; one more row is wrong |
+| K and V caches of 32 layers x 1024 (Llama 3.1 8B) | Eight-row decode | Right at exactly 4 GiB (4096 tokens), wrong at 4.001 GiB |
+| Expert weight 32 x width x 4096 | Prefill, against the CPU | Right at 3 GiB, wrong at 3.98 and 4.02 GiB |
 
 In the four-row decode the logits of the ids past the limit are wrong as well, and splitting the head into smaller slices did not help. The other devices do not have this check.
+
+The same function refuses a context capacity that is not a multiple of 16 once query heads x capacity x capacity is over 2^27, for example over 2048 tokens with 32 heads. IREE 3.14.0 computes such a prefill wrong on Metal, with no error. The capacities that mlxcel chooses itself (256 to 32768 in powers of two) are not affected, unless the checkpoint's context window caps them; a value in `MLXCEL_XLA_CONTEXT_CAPACITY` or `MLXCEL_XLA_CONTEXT_BUCKETS` can be. K, V and logits of the Metal prefill against the CPU, with random weights:
+
+| Model shape | Precision | Right | Wrong |
+|---|---|---|---|
+| 32 heads x 64 (Llama 3.2 1B) | f16 | 1500, 2047, 2064, 3024, 4112, 5008, 6160, 7168, 8192 | 2049, 2050, 2056, 2500, 3000, 4097, 4104, 5793, 6500 |
+| 64 heads x 64 | f16 | 1001, 1447, 1456, 3024, 4096, 4608 | 1449, 1500, 2001, 3000 |
+| 28 heads x 128 | f16 | 2189, 2192 | 2190 |
+| 16 heads x 256 (Gemma 4 12B) | f16 | 1001, 2001, 3024 | 3000 |
+| 32 heads x 64 (Llama 3.2 1B) | f32 | 1450, 2047, 2912, 3000 | 2050, 2897, 2898 |
+
+The real Llama 3.2 1B 4-bit agrees: its tokens at 3008, 4096, 6144 and 7168 are the same, and at 3000 and 5793 they are wrong. Heads of width 8 were right at some of the refused capacities, but no released model has them. MLA prefills were not measured and follow the same rule.
 
 ### int8 packed dequant on GB10 / CUDA: the fusion gate (2026-07-01)
 
