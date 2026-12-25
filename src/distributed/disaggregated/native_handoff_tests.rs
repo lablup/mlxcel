@@ -23,8 +23,9 @@ use mlxcel_core::generate::SamplingConfig;
 use std::sync::Arc;
 
 use super::super::source::PACE_GRACE_SWEEPS;
-use super::parts_tests::{ROUTER, bytes};
+use super::parts_tests::{EPOCH, ROUTER, bytes};
 use super::*;
+use crate::distributed::handshake_warn::reset_handshake_warn;
 use crate::distributed::test_log::Log;
 
 #[test]
@@ -84,7 +85,7 @@ fn small_clock_skew_preserves_both_deadlines() {
 fn offer(id: u64) -> Offer {
     Offer {
         request: Request {
-            router_epoch: 10,
+            router_epoch: EPOCH,
             id,
             tenant: [5; 32],
         },
@@ -191,6 +192,7 @@ fn cancelled_and_expired_attempts_cannot_import() {
 
 pub(super) fn prepared() -> (Offer, DecodeMetaFrame, Bytes) {
     let meta = DecodeMetaFrame {
+        router_epoch: EPOCH,
         request_id: 1,
         max_tokens: 4,
         sampling: sampling_to_serializable(&SamplingConfig::greedy()),
@@ -467,6 +469,7 @@ async fn exercise_grants(sender_policy: Policy, receiver_policy: Policy, bulk: b
     let (mut a, meta, data) = prepared();
     a.request.tenant = *blake3::hash(meta.reply_to.as_bytes()).as_bytes();
     let queued = PrefillRequestFrame {
+        router_epoch: EPOCH,
         request_id: 8,
         prompt_tokens: vec![1, 2],
         sampling: sampling_to_serializable(&SamplingConfig::greedy()),
@@ -475,7 +478,7 @@ async fn exercise_grants(sender_policy: Policy, receiver_policy: Policy, bulk: b
         decode_target: None,
     };
     let sender = async {
-        let mut inbox = Inbox::new();
+        let mut inbox = Inbox::default();
         for id in 1..=2 {
             let mut header = meta.clone();
             header.request_id = id;
@@ -498,10 +501,6 @@ async fn exercise_grants(sender_policy: Policy, receiver_policy: Policy, bulk: b
             panic!()
         };
         assert_eq!(PrefillRequestFrame::decode(&payload).unwrap().request_id, 8);
-        assert_ne!(
-            Request::routed(&payload, 8, ROUTER).unwrap().router_epoch,
-            0
-        );
     };
     let receiver = async {
         let mut leases = Reservations::new(2, [3; 32], 2, 1, 8);
@@ -580,6 +579,21 @@ fn refuse_wrong_tenant_and_replay_after_expiry_without_taking_slot() {
         Control::Reject(_)
     ));
     offer.request.tenant = *blake3::hash(meta.reply_to.as_bytes()).as_bytes();
+    // The metadata names another router than the grant (#4428).
+    let mut foreign = offer.clone();
+    foreign.request.router_epoch = RouterEpoch::for_tests(11);
+    reset_handshake_warn(HandshakeWarnClass::HandoffPart);
+    let (log, collecting) = Log::collect();
+    assert!(matches!(
+        leases.handle("p", reserve(foreign)).unwrap(),
+        Control::Reject(_)
+    ));
+    drop(collecting);
+    let log = log.text();
+    let line = log.lines().find(|l| l.contains("handoff metadata of p"));
+    let line = line.expect("a version mismatch leaves a trace");
+    assert!(line.contains(" WARN ") && line.contains("another mlxcel version"));
+    assert!(!log.contains("router_epoch") && !log.contains(&meta.reply_to));
     let mut expired = offer.clone();
     expired.expires_ms = wall_ms().unwrap().saturating_sub(1);
     assert!(matches!(
@@ -603,10 +617,9 @@ fn refuse_wrong_tenant_and_replay_after_expiry_without_taking_slot() {
 fn router_cancellation_fences_early_and_active_imports() {
     use super::super::serving_protocol::cancel_request;
     let (mut offer, meta, _) = prepared();
-    let TransportMessage::Control { payload, .. } = cancel_request(offer.request.id) else {
+    let TransportMessage::Control { payload, .. } = cancel_request(meta.key()) else {
         panic!()
     };
-    offer.request.router_epoch = u64::from_le_bytes(payload[..8].try_into().unwrap()).into();
     offer.request.tenant = *blake3::hash(meta.reply_to.as_bytes()).as_bytes();
     let now = Instant::now();
     let mut early = Reservations::new(2, [3; 32], 2, 1, 8);
@@ -635,7 +648,11 @@ fn router_cancellation_fences_early_and_active_imports() {
 fn early_cancellation_saturation_preserves_deadlines_and_active_ownership() {
     use super::super::serving_protocol::cancel_request;
     let payload = |id| {
-        let TransportMessage::Control { payload, .. } = cancel_request(id) else {
+        let request = RequestKey {
+            router_epoch: EPOCH,
+            request_id: id,
+        };
+        let TransportMessage::Control { payload, .. } = cancel_request(request) else {
             panic!()
         };
         payload
@@ -643,7 +660,6 @@ fn early_cancellation_saturation_preserves_deadlines_and_active_ownership() {
     let mut leases = Reservations::new(2, [3; 32], 1, 1, 8);
     let now = Instant::now();
     let mut a = offer(1);
-    a.request.router_epoch = u64::from_le_bytes(payload(1)[..8].try_into().unwrap()).into();
     a.request.tenant = *blake3::hash(ROUTER.as_bytes()).as_bytes();
     leases.reserve("p", a.clone(), 1000, now).unwrap();
     for phase in [Phase::Imported, Phase::Active] {
@@ -696,6 +712,7 @@ async fn full_prefill_queue_rejects_only_excess_request() {
     // A router bound to every interface gets this answer too (#4427).
     let port = dest.rsplit_once(':').unwrap().1;
     let request = PrefillRequestFrame {
+        router_epoch: EPOCH,
         request_id: 42,
         prompt_tokens: vec![1],
         max_tokens: 2,
@@ -736,7 +753,7 @@ async fn full_prefill_queue_rejects_only_excess_request() {
         };
         assert_eq!(from, owner);
         let err = ResultFrame::decode(&payload).unwrap();
-        assert_eq!(err.request_id, 42);
+        assert_eq!((err.request_id, err.router_epoch), (42, EPOCH));
         assert!(err.done && err.error.as_deref() == Some("prefill queue full"));
     })
     .await
@@ -767,11 +784,83 @@ async fn answers_of_a_decode_node_match_its_address_in_another_form() {
         from.send("prefill", answer).await.unwrap();
     }
     let peer = "[::ffff:10.0.0.2]:8304";
-    let mut inbox = Inbox::new();
+    let mut inbox = Inbox::default();
     let answer = reply(&prefill, peer, &mut inbox, 7);
     let answer = tokio::time::timeout(Duration::from_secs(5), answer).await;
     let answer = answer.expect("the answer is recognized").unwrap();
     assert!(matches!(answer, Control::Capabilities(7, 2, ..)));
+}
+
+/// The address of a decode node with an unspecified IP is no pattern that every
+/// member with that port matches.
+#[tokio::test]
+async fn an_unspecified_decode_address_accepts_no_answer_of_another_node() {
+    use crate::distributed::mock_transport::{MockRouter, MockTransport};
+    let net = MockRouter::new();
+    let node = |name: &str| MockTransport::new(name.to_owned(), net.clone(), Default::default());
+    let prefill = node("prefill").await;
+    let stranger = node("10.0.0.3:8304").await;
+    let answer = Control::Capabilities(7, 1, [3; 32], 8).encode().unwrap();
+    stranger.send("prefill", answer).await.unwrap();
+    let mut inbox = Inbox::default();
+    let answer = reply(&prefill, "0.0.0.0:8304", &mut inbox, 7);
+    let answer = tokio::time::timeout(Duration::from_millis(200), answer).await;
+    assert!(answer.is_err(), "another node answered");
+}
+
+/// The requests that wait for a handoff are bounded in bytes, not only in number.
+#[tokio::test]
+async fn the_requests_beside_a_handoff_take_bounded_memory() {
+    use crate::distributed::mock_transport::{MockRouter, MockTransport};
+    let net = MockRouter::new();
+    let node = |name: &str| MockTransport::new(name.to_owned(), net.clone(), Default::default());
+    let prefill = node("prefill").await;
+    let router = node(ROUTER).await;
+    let decode = node("decode").await;
+    let request = |request_id, prompt: usize| {
+        PrefillRequestFrame {
+            router_epoch: EPOCH,
+            request_id,
+            prompt_tokens: vec![1; prompt],
+            max_tokens: 2,
+            reply_to: ROUTER.into(),
+            decode_target: None,
+            sampling: sampling_to_serializable(&SamplingConfig::greedy()),
+        }
+        .encode()
+        .unwrap()
+    };
+    let size = request(1, 100).payload_size();
+    let mut inbox = Inbox::new(InboxLimits {
+        request: size,
+        total: 3 * size + size / 2,
+    });
+    let limit = Duration::from_secs(5);
+    let capabilities = || Control::Capabilities(7, 2, [3; 32], 8).encode().unwrap();
+    // One is too large, and three of the others fit.
+    for (id, prompt) in [(1, 101), (2, 100), (3, 100), (4, 100), (5, 100)] {
+        router.send("prefill", request(id, prompt)).await.unwrap();
+    }
+    decode.send("prefill", capabilities()).await.unwrap();
+    let answer = tokio::time::timeout(limit, reply(&prefill, "decode", &mut inbox, 7)).await;
+    answer.expect("the handoff goes on").unwrap();
+    assert_eq!(inbox.len(), 3);
+    for (id, why) in [(1, "too large"), (5, "prefill queue full")] {
+        let refusal = tokio::time::timeout(limit, router.recv()).await;
+        let (_, TransportMessage::Control { payload, .. }) = refusal.unwrap().unwrap() else {
+            panic!()
+        };
+        let refusal = ResultFrame::decode(&payload).unwrap();
+        assert_eq!((refusal.request_id, refusal.router_epoch), (id, EPOCH));
+        assert!(refusal.done && refusal.error.unwrap().contains(why));
+    }
+    // A request that starts leaves its room to another.
+    inbox.pop_front().unwrap();
+    router.send("prefill", request(6, 100)).await.unwrap();
+    decode.send("prefill", capabilities()).await.unwrap();
+    let answer = tokio::time::timeout(limit, reply(&prefill, "decode", &mut inbox, 7)).await;
+    answer.expect("the handoff goes on").unwrap();
+    assert_eq!(inbox.len(), 3);
 }
 
 #[test]
