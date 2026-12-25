@@ -1455,6 +1455,10 @@ mod scheduler_qwen35_slice_guard_tests;
 mod scheduler_mtp_known_slower_tests;
 
 #[cfg(test)]
+#[path = "../scheduler_startup_probe_release_tests.rs"]
+mod scheduler_startup_probe_release_tests;
+
+#[cfg(test)]
 #[path = "../scheduler_completion_snapshot_tests.rs"]
 mod scheduler_completion_snapshot_tests;
 

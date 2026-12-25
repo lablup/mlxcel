@@ -853,8 +853,39 @@ impl BatchScheduler {
                  to the single-token chain on this GPU; serving classic decode"
             );
             self.speculative_dispatch = crate::server::SpeculativeDispatch::Disabled;
+            // `with_mtp_policy` no longer sees a dispatch, so release the
+            // probe's buffers here.
+            self.release_startup_probe_buffers();
         }
         self
+    }
+
+    /// Release what the startup exactness probes left behind, so the first
+    /// request runs on the allocator state of a server without a drafter
+    /// (issue #4420): the probe chains and row-window caches a family keeps,
+    /// then the allocator's cache of the buffers the probes freed.
+    ///
+    /// The cache matters for the bytes, not only for memory. On GB10 the
+    /// cuDNN engine that serves the one-row decode attention from 256 cached
+    /// positions (`eng8_..._k38=1`, stream-K, #2128) rounds differently
+    /// depending on the buffers it is handed, and buffers reused from a cache
+    /// the probes filled are not the ones a server without a drafter hands
+    /// it. A Muse Glimmer 30B 4-bit server whose drafter the probe declined
+    /// returned other temperature-0 text than the classic server, the same
+    /// text every run, until the cache was cleared here; with
+    /// `MLXCEL_SDPA_DETERMINISTIC=1` the two agreed without it.
+    ///
+    /// Used by: [`Self::with_mtp_policy`] (after its probes, whenever a
+    /// speculative dispatch was attached) and [`Self::with_speculative_dispatch`]
+    /// (when it declines prompt lookup).
+    fn release_startup_probe_buffers(&self) {
+        crate::server::batch::dflash_batched_width::release_probe_chains(self.engine.model());
+        let cached_bytes = mlxcel_core::get_cache_memory();
+        mlxcel_core::memory::clear_cache();
+        tracing::debug!(
+            cached_bytes,
+            "released the allocator cache the startup exactness probes filled"
+        );
     }
 
     /// Attach the adaptive MTP enable/decline policy (issue #333).
@@ -879,6 +910,15 @@ impl BatchScheduler {
     /// worker thread owns unsynchronized.
     pub fn with_mtp_policy(mut self, target_model_id: Option<String>) -> Self {
         use crate::server::batch::mtp_policy::{MtpPolicySnapshot, MtpPolicyUnavailableReason};
+
+        // Every speculative dispatch can run exactness probes here or in
+        // `with_speculative_dispatch`; their buffers are released at the end
+        // (issue #4420). A server without a drafter ran none and keeps its
+        // allocator state untouched.
+        let probes_may_have_run = !matches!(
+            self.speculative_dispatch,
+            crate::server::SpeculativeDispatch::Disabled
+        );
 
         // Snapshot to publish when the exactness gate has vetoed the
         // pairing (issue #1298). Checked here, at attach time, because the
@@ -1031,9 +1071,9 @@ impl BatchScheduler {
             // not a decode-graph step, `decode_graph_tick`). On GB10 a Muse
             // Glimmer server with a declined drafter returned temperature-0
             // text that changed from one run to the next until its ticks
-            // were the plain ones (issue #4420 tracks what still differs
-            // from a server without a drafter). The policy endpoint keeps
-            // the decline published above.
+            // were the plain ones; what the probes left in the allocator is
+            // released below (issue #4420). The policy endpoint keeps the
+            // decline published above.
             tracing::warn!(
                 "DFlash speculative dispatch disabled for this worker: the block-versus-chain \
                  exactness probe declined the B = 1 burst and every window size on this host, \
@@ -1042,6 +1082,9 @@ impl BatchScheduler {
                  temperature-0 contract)"
             );
             self.speculative_dispatch = crate::server::SpeculativeDispatch::Disabled;
+        }
+        if probes_may_have_run {
+            self.release_startup_probe_buffers();
         }
         self
     }
