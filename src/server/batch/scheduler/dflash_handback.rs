@@ -131,11 +131,11 @@ impl BatchScheduler {
         // The burst defers the transitions until it knows it served the
         // request; a sequence that came back once is already decoding.
         for next in [SequenceState::Prefilling, SequenceState::Decoding] {
-            let due = match (&seq.state, &next) {
-                (SequenceState::Queued, SequenceState::Prefilling) => true,
-                (SequenceState::Prefilling, SequenceState::Decoding) => true,
-                _ => false,
-            };
+            let due = matches!(
+                (&seq.state, &next),
+                (SequenceState::Queued, SequenceState::Prefilling)
+                    | (SequenceState::Prefilling, SequenceState::Decoding)
+            );
             if due && let Err(err) = seq.state.transition_to(next) {
                 self.fail_dflash_handback(seq, session, &format!("State transition error: {err}"));
                 return;
