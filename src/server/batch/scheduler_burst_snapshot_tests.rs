@@ -23,7 +23,9 @@
 //! a classic request mid-decode, take it out of the batch and hand it to
 //! [`BatchScheduler::finish_speculative_b1`] the way a burst finish does.
 
-use super::scheduler_burst_cancel_tests::{TickSlice, enqueue_chat, result, tick};
+use super::scheduler_burst_cancel_tests::{
+    Leaving, TickSlice, WrongDrafter, enqueue_chat, result, tick,
+};
 use super::scheduler_burst_prompt_end_tests::{mellum, serve};
 use super::scheduler_completion_snapshot_tests::stored_len_and_offset;
 use super::scheduler_model_owned_cache_tests::{cache_ctx, options, prompt, scheduler, test_store};
@@ -103,6 +105,7 @@ pub(super) fn finish_as_burst(sched: &mut BatchScheduler, seq: &SequenceInfo, ge
         prompt_tokens: seq.prompt_tokens.clone(),
         generated_tokens: generated.to_vec(),
         healthy_finish: true,
+        replaced_at: None,
         mtp_profile: None,
         burst_wall_ms: 0.0,
         burst_active_ms: 0.0,
@@ -557,6 +560,79 @@ fn a_burst_whose_token_was_replaced_stores_no_entry_past_its_prompt() {
                 reply.generated_token_ids, cold.generated_token_ids,
                 "{name}"
             );
+        }
+    }
+}
+
+/// Detached KV is cut to the matched length when it is adopted, so a family
+/// that stores it keeps what comes before a replaced token: the entry's key
+/// ends there, and the next turn resumes from it and answers as a cold run
+/// does (issue #4453).
+#[test]
+fn a_replaced_token_ends_the_stored_kv_before_it() {
+    use super::scheduler_paged_sliding_tests::{make_scheduler, paged_store};
+    const BLOCK: usize = 16;
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _runtime = crate::initialize_runtime();
+    let gemma4 = || {
+        let store = paged_store(1 << 30);
+        let model = crate::models::gemma4_tests::build_synthetic_kv_shared_wrapper_with_window(32);
+        let dispatch = crate::server::SpeculativeDispatch::Mtp {
+            draft_model_path: "/nonexistent/mlxcel-4453/must-not-load-drafter".into(),
+            block_size: 2,
+            block_size_source: crate::cli::draft_block_policy::BlockSizeSource::Override,
+            user_requested_explicit_kind: true,
+        };
+        let mut sched = make_scheduler(LoadedModel::Gemma4(model), Some(store.clone()), 0)
+            .with_speculative_dispatch(dispatch);
+        force_mtp(&mut sched, 2);
+        let drafter = WrongDrafter(Leaving::new(0, Vec::new()));
+        sched
+            .speculative_drafter_slot
+            .restore_unused(Box::new(drafter));
+        (sched, store)
+    };
+    let turn: Vec<i32> = (0..46).map(|i| 1 + (i * 3) % 7).collect();
+    for slice in ["1", "0"] {
+        let _env = TickSlice::set(slice);
+        let run = |thinking: ThinkingState| {
+            let (mut sched, store) = gemma4();
+            let (rx, _) = enqueue_chat(&mut sched, &turn, 8);
+            let id = sched.prefill_queue.iter().next().expect("queued").seq_id;
+            sched.prefill_queue.get_mut(id).expect("queued").thinking = thinking;
+            for _ in 0..16 {
+                tick(&mut sched);
+            }
+            let answer = result(&rx);
+            assert!(answer.speculative.is_some(), "slice {slice}: a burst");
+            let next = [&turn[..], &answer.generated_token_ids, &[1, 2]].concat();
+            let ctx = cache_ctx();
+            let regime = sched.rope_regime_for(next.len());
+            let key = BatchScheduler::compose_prompt_cache_key(&ctx, &next, regime);
+            let entry = store
+                .lookup_longest_prefix(&key, &next)
+                .map(|(entry, _)| entry.tokens.to_vec());
+            let reply = run_mellum_chat(&mut sched, &next, None, 8);
+            (answer.generated_token_ids, entry, next, reply)
+        };
+        let (ids, entry, next, _) = run(ThinkingState::disabled());
+        let whole = entry.expect("the reply is stored");
+        assert!(whole.len() > turn.len() + 4 && next.starts_with(&whole));
+
+        let close = (0..8).find(|id| !ids.contains(id)).expect("an unused id");
+        for at in [0, 1, 3] {
+            let name = format!("slice {slice}, budget {at}");
+            let budget = ThinkingBudget::from_raw_i32(at as i32).expect("a valid budget");
+            let pair = ThinkingTokenIds::new(1000, close);
+            let (forced, entry, next, reply) = run(ThinkingState::new(Some(pair), budget, true));
+            assert_eq!(forced[at], close, "{name}");
+            let held = turn.len() + at;
+            assert_eq!(entry.as_deref(), Some(&next[..held]), "{name}");
+            assert_eq!(reply.cached_tokens, held / BLOCK * BLOCK, "{name}");
+            let cold = run_mellum_chat(&mut gemma4().0, &next, None, 8);
+            assert_eq!(cold.cached_tokens, 0, "{name}");
+            let answers = [reply, cold].map(|result| result.generated_token_ids);
+            assert_eq!(answers[0], answers[1], "{name}");
         }
     }
 }

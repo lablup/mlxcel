@@ -388,6 +388,7 @@ impl BatchScheduler {
                             &prompt_tokens,
                             &generated_tokens,
                             healthy_finish,
+                            None,
                         );
                         // Defensive non-donate cleanup: the donate path
                         // above already removed the `prompt_cache_seq_ctx`
@@ -539,6 +540,7 @@ impl BatchScheduler {
             prompt_tokens,
             generated_tokens,
             healthy_finish,
+            replaced_at,
             mtp_profile,
             burst_wall_ms,
             burst_active_ms,
@@ -558,7 +560,13 @@ impl BatchScheduler {
         // it in removes the structural asymmetry between the two
         // paths and future-proofs the burst for any reusable model
         // family that later becomes burst-eligible.
-        self.donate_finished_burst_cache(seq_id, &prompt_tokens, &generated_tokens, healthy_finish);
+        self.donate_finished_burst_cache(
+            seq_id,
+            &prompt_tokens,
+            &generated_tokens,
+            healthy_finish,
+            replaced_at,
+        );
         // Release the pre-allocated cache slot for symmetry
         // with `finalize_completed`, and mirror the classic
         // path's per-sequence metric recording so Prometheus
@@ -848,6 +856,7 @@ impl BatchScheduler {
             prompt_tokens: Vec::new(),
             generated_tokens: Vec::new(),
             healthy_finish: false,
+            replaced_at: None,
             mtp_profile: None,
             burst_wall_ms: wall_ms,
             burst_active_ms: wall_ms,

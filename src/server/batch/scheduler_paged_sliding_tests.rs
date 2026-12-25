@@ -56,7 +56,7 @@ fn token_seq(start: i32, len: usize) -> Vec<i32> {
         .collect()
 }
 
-fn paged_store(capacity_bytes: usize) -> Arc<PromptCacheStore> {
+pub(super) fn paged_store(capacity_bytes: usize) -> Arc<PromptCacheStore> {
     Arc::new(PromptCacheStore::with_config(PromptCacheConfig::new(
         true,
         capacity_bytes,
@@ -66,7 +66,7 @@ fn paged_store(capacity_bytes: usize) -> Arc<PromptCacheStore> {
     )))
 }
 
-fn make_scheduler(
+pub(super) fn make_scheduler(
     model: LoadedModel,
     store: Option<Arc<PromptCacheStore>>,
     prefill_chunk_size: usize,

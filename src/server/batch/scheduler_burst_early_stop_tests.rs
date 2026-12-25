@@ -259,9 +259,7 @@ fn run_window_with(
         Window::QwenEqualLength => qwen(),
         Window::GemmaMtp => scheduler_over(
             LoadedModel::Gemma4(
-                crate::models::gemma4_tests::build_synthetic_wrapper_with_layer(
-                    "sliding_attention",
-                ),
+                crate::models::gemma4_tests::build_synthetic_wrapper_with_distinct_replies(),
             ),
             Some(crate::server::SpeculativeDispatch::Mtp {
                 draft_model_path: "/nonexistent/mlxcel-4403/must-not-load-drafter".into(),
@@ -1008,4 +1006,61 @@ fn a_failed_slice_counts_the_tokens_it_sent() {
     let load = |counter: &std::sync::atomic::AtomicU64| counter.load(Ordering::Relaxed);
     assert_eq!(load(&metrics.total_tokens_generated), sent);
     assert_eq!(load(&metrics.total_sequences_processed), 1);
+}
+
+/// Issue #4453: a batched MTP window ends a row also on a stop token that is the
+/// row's first one, which the finish step does not see if the thinking budget
+/// replaced it. The row is answered before the next round, and a later failure
+/// takes nothing back. An equal-length DFlash window goes on from such a token.
+#[test]
+fn a_replaced_first_stop_token_answers_the_row_if_its_round_loop_ends() {
+    use crate::server::thinking_budget::{ThinkingBudget, ThinkingState, ThinkingTokenIds};
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _runtime = crate::initialize_runtime();
+    let requests = [&[1, 2, 3], &[3, 1, 2]].map(|p| request(p));
+    for (path, fails_at) in [
+        (Window::GemmaMtp, 0),
+        (Window::GemmaMtp, 2),
+        (Window::QwenEqualLength, 0),
+    ] {
+        let name = format!("{path:?}, failing at draft {fails_at}");
+        let (whole, _) = serve_window(path, &requests, Leaving::new(0, Vec::new()));
+        let stop = whole[0].result.generated_token_ids[0];
+        let close = (2..8).find(|&id| id != stop).expect("another token");
+        let (mut rows, channels): (Vec<_>, Vec<_>) = requests
+            .iter()
+            .enumerate()
+            .map(|(row, req)| sequence(row, req))
+            .unzip();
+        for seq in &mut rows {
+            seq.sampling.stop_token_ids = vec![stop];
+        }
+        let budget = ThinkingBudget::from_raw_i32(0).expect("a valid budget");
+        let pair = ThinkingTokenIds::new(1000, close);
+        rows[0].thinking = ThinkingState::new(Some(pair), budget, true);
+        let clients = Arc::new(Mutex::new(Clients {
+            channels,
+            events: vec![Vec::new(), Vec::new()],
+            answered_at: vec![None; 2],
+        }));
+        let drafter = Watching {
+            clients: clients.clone(),
+            drafts: 0,
+            fails_at,
+        };
+        run_window_with(path, rows, Box::new(drafter));
+        let mut clients = clients.lock().unwrap();
+        clients.read(usize::MAX);
+        let (tx, rx) = mpsc::channel();
+        let events = clients.events[0].drain(..);
+        events.for_each(|event| tx.send(event).unwrap());
+        let got = answer(&rx).result.generated_token_ids;
+        assert_eq!(got[0], close, "{name}");
+        if path == Window::GemmaMtp {
+            assert_eq!(got.len(), 1, "{name}");
+            assert_eq!(clients.answered_at[0], Some(1), "{name}");
+        } else {
+            assert!(clients.answered_at[0] > Some(1), "{name}");
+        }
+    }
 }
