@@ -832,6 +832,7 @@ The flags do not help these cases, which fail for Metal with either set:
 
 - A router of 64, 128, 192, 256 or 320 experts at the tested top-k of 1, 2, 4 and 6 (Nemotron-3-Nano-30B-A3B, GLM-4.7-Flash, DeepSeek-V2-Lite). At top-8 it depends on the precision: OLMoE-1B-7B (64 experts) fails in f16 and compiles in f32, and Gemma 4 26B-A4B the other way round.
 - Gemma 4 E2B, whose prefill does not compile at any tested capacity (16 to 2048) in f16 or f32. Its eight-row decode fails too.
+- PLaMo 2 1B, whose prefill does not compile at 256 tokens in f16 or f32, so the model does not load. Its decodes compile.
 
 A long prefill can also compile and then exceed the GPU time limit of macOS, which fails the request with `Metal command buffer failed (status 5)`. On an M3 Ultra this happened to Llama 3.2 1B at a capacity of 8192 tokens, and to Gemma 4 26B-A4B 4-bit at 1024, 2048 and 4096 and in one of two runs at 2978. The latter works at 256.
 
