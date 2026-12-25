@@ -631,9 +631,8 @@ speculative burst that is decoding stops within one round, and requests that sha
 window keep their output. The same holds for a request that ends on a stop string, a
 generation bound or a detected loop (#4403): it runs no round after the one that
 completed it, on DFlash and MTP alike, and its tokens stream after every round. In a
-window of Muse Glimmer requests it is answered at once; in the other batched windows its
-text is complete at once, but its final event (finish reason and usage) comes when the
-last request of the window ends. An MTP burst that is still prefilling stops before its next
+batched window it is answered at once, with its finish reason and usage, while the other
+requests go on (#4453). An MTP burst that is still prefilling stops before its next
 prefill piece on Gemma 4 31B, on Gemma 4 12B with CUDA or Metal, on Gemma 4 26B A4B with
 Metal, and on Mellum, Nemotron-H, the Qwen 3.5 family, Qwen3.8-Flash-Next and
 Qwen4-35B-A3B. The other Gemma 4 targets, Inkling and GLM-4.7-Flash prefill in one

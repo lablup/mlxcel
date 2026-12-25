@@ -44,11 +44,10 @@ use super::dflash_target::{
     DFlashTargetModel, DFlashVerifyOutput, batched_max_tokens_within_context,
     concat_captured_hidden, first_context_start, target_family_pairing_error,
 };
-use super::sequence::{SequenceInfo, SequenceState};
+use super::sequence::SequenceInfo;
 use super::speculative_burst::{
     BatchedBurstFinalized, BatchedBurstRow, BurstContext, BurstOutcome, BurstStreamState,
-    WorkerDrafterSlot, begin_burst_stream, emit_error_and_finalize, finalize_burst_stream,
-    observe_round,
+    WorkerDrafterSlot, begin_burst_stream, emit_error_and_finalize, observe_round,
 };
 use crate::LoadedModel;
 use crate::server::model_provider::SpeculativeStats;
@@ -326,7 +325,7 @@ pub(super) fn run_row_window(
     let run = {
         let tokenizer = ctx.tokenizer;
         // The only place a row's tokens enter its finish step; see
-        // `speculative_burst::burst_observer`.
+        // `speculative_burst::BurstWindow::observer`.
         let mut observer = |index: usize, tokens: &[i32], logprobs: &[Option<TokenLogprobData>]| {
             let mut waiting = waiting.borrow_mut();
             let Some((seq, stream)) = &mut waiting[index] else {
@@ -335,23 +334,15 @@ pub(super) fn run_row_window(
             observe_round(tokenizer, seq, stream, tokens, logprobs)
         };
         let mut on_row = |index: usize, speculative: Option<SpeculativeStats>| {
-            let Some((mut seq, stream)) = waiting.borrow_mut()[index].take() else {
+            let Some((seq, stream)) = waiting.borrow_mut()[index].take() else {
                 return;
             };
-            if let Err(err) = seq.state.transition_to(SequenceState::Prefilling) {
-                finished.push(BatchedBurstRow::failed(&seq));
-                emit_error_and_finalize(seq, &format!("State transition error: {err}"));
-                return;
-            }
-            let seq_id = seq.seq_id;
-            let done = finalize_burst_stream(tokenizer, seq, &stream, speculative);
-            finished.push(BatchedBurstRow {
-                seq_id,
-                tokens_generated: done.tokens_generated,
-                prompt_tokens: done.prompt_tokens,
-                generated_tokens: done.generated_tokens,
-                healthy_finish: done.healthy_finish,
-            });
+            finished.push(BatchedBurstRow::finalized(
+                tokenizer,
+                seq,
+                &stream,
+                speculative,
+            ));
         };
         macro_rules! drive {
             ($target:expr) => {

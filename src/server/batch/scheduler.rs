@@ -1133,6 +1133,7 @@ impl BatchScheduler {
             prompt_tokens: outcome.prompt_tokens,
             generated_tokens: outcome.generated_tokens,
             healthy_finish: outcome.healthy_finish,
+            replaced_at: outcome.replaced_at,
             mtp_profile: profile,
             // Per-slice HOL accounting (issue #734): the max single-tick
             // wall is the realized HOL bound; the total is the cumulative
