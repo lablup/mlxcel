@@ -170,6 +170,7 @@ fn device() -> bool {
 /// G2: the same input twice gives the same bits.
 #[test]
 fn device_output_is_deterministic() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !device() {
         return;
     }
@@ -190,6 +191,7 @@ fn device_output_is_deterministic() {
 /// at E = 8).
 #[test]
 fn device_rows_do_not_mix_across_a_batch() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !device() {
         return;
     }
@@ -221,6 +223,7 @@ fn device_rows_do_not_mix_across_a_batch() {
 /// Reversing the rows of a batch reverses the rows of the output.
 #[test]
 fn device_row_order_permutes_the_output() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !device() {
         return;
     }
@@ -253,6 +256,7 @@ fn device_row_order_permutes_the_output() {
 /// has dirtied the buffer cache.
 #[test]
 fn device_reused_workspace_does_not_leak_into_the_output() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !device() {
         return;
     }
