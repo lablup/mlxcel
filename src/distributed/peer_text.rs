@@ -25,7 +25,8 @@
 //! Used by: `pipeline::runtime` (stage error replies), `pipeline::
 //! remote_service` (upstream request ids), `stage_assignment` (abort
 //! details, where the same bound also cuts the detail the coordinator
-//! sends).
+//! sends), `connection_pool` (the address of an unreachable peer), and the
+//! prefill intake of `disaggregated` (what a dropped request names).
 
 /// Longest peer text kept (bytes); a longer one is cut at a character
 /// boundary before escaping.

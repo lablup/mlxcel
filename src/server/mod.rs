@@ -46,6 +46,7 @@ pub mod embedding_model;
 pub mod embedding_worker;
 pub mod engine_probe;
 pub(crate) mod florence2_worker;
+mod full_model_drafter_load;
 pub mod gbnf;
 pub mod gcp_compat;
 pub mod grammar;
