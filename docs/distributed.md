@@ -1039,7 +1039,7 @@ Plan for these when prompts are long:
   logged at debug, and the next warning tells how many there were.
 
 Upgrade routers, prefill nodes and decode nodes together. No mix with a release
-up to v0.10.0-beta.2 completes a request:
+up to v0.10.0-rc.1 completes a request:
 
 - A new router drops the results of an older node, because they lack the router
   epoch. Its `router-epoch` warning names another version as a possible cause.
