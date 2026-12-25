@@ -355,8 +355,12 @@ fn decode_rows_available() -> bool {
     })
 }
 
-/// Whether the default device is CUDA, where [`decode_step_linear`] and
-/// [`decode_step_dense`] were measured (issue #4419).
+/// Whether the products built now run on CUDA, where [`decode_step_linear`]
+/// and [`decode_step_dense`] were measured (issue #4419): MLX's GPU backend
+/// is CUDA and this thread's default device is the GPU. A CUDA build whose
+/// default device was moved to the CPU (`MLXCEL_DEVICE=cpu`) is not, and
+/// keeps the routes it took before: there `gemv_rows` does not run, so the
+/// CUDA routes would multiply every dense row alone.
 ///
 /// Used by: [`long_context_decode_reproducible`], the Muse Glimmer CUDA
 /// verify products and DFlash2 widths (`models::muse_glimmer_verify_products`,
@@ -365,6 +369,7 @@ fn decode_rows_available() -> bool {
 /// (`server::batch::dflash_target`).
 pub fn on_cuda() -> bool {
     crate::hardware::gpu_backend_kind() == crate::hardware::GpuBackendKind::Cuda
+        && ffi::default_device_is_gpu()
 }
 
 /// Whether a one-row decode attention past 256 cached positions is

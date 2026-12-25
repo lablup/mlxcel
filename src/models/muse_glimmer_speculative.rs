@@ -51,6 +51,7 @@ use mlxcel_core::drafter::dflash::muse::MUSE_ASSISTANT_INITIAL_BLOCK_SIZE;
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::{MuseCache, MuseGlimmerDecoderLayer, MuseGlimmerTextModel, MuseGlimmerTextWrapper};
+use crate::models::muse_glimmer_layers::KIND as DIAG_KIND;
 use crate::models::speculative_exactness::{
     BlockChainExactness, ProbeKey, compare_block_against_chain, mtp_exactness_gate,
 };
@@ -327,7 +328,7 @@ impl MuseGlimmerTextModel {
             .numerics
             .residual_input(self.embed_input_ids(input_ids));
         let shape = mlxcel_core::array_shape(&h);
-        diag::capture(0, "muse", "embedding", &h);
+        diag::capture(0, DIAG_KIND, "embedding", &h);
         #[cfg(test)]
         if !verify {
             crate::models::prefill_test_support::record_prefill_forward(shape[1] as usize);
@@ -372,15 +373,15 @@ impl MuseGlimmerTextModel {
         let h = self
             .norm
             .forward(&mlxcel_core::generate::select_row(h, last_row));
-        diag::capture(self.layers.len(), "muse", "final_norm", &h);
+        diag::capture(self.layers.len(), DIAG_KIND, "final_norm", &h);
         let logits = self.lm_head.forward(&h);
-        diag::capture(self.layers.len(), "muse", "lm_head", &logits);
+        diag::capture(self.layers.len(), DIAG_KIND, "lm_head", &logits);
         let logits = Self::softcap_logits(
             &logits,
             self.output_multiplier,
             self.final_logit_softcapping,
         );
-        diag::capture(self.layers.len(), "muse", "logits", &logits);
+        diag::capture(self.layers.len(), DIAG_KIND, "logits", &logits);
         VerifyOutput {
             logits,
             hidden_states,

@@ -24,7 +24,10 @@ use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
 /// The stage kind of this family's [`diag::capture`] points (issue #4419).
-const KIND: &str = "muse";
+///
+/// Used by: the layer, attention and MLP stages here, and the embedding and
+/// head stages of the speculative forward (`muse_glimmer_speculative.rs`).
+pub(crate) const KIND: &str = "muse";
 
 /// Widest verify block the row-wise attention serves. Every DFlash width the
 /// Glimmer drafters run at (the assistant's 4 rows, DFlash2's default 8 and

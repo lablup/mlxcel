@@ -702,3 +702,19 @@ fn decode_step_linear_runs_lora_carrying_quantized_rows_alone_on_cuda() {
         eprintln!("7-row groups differ from one-row forwards on this device: {grouped_differs}");
     }
 }
+
+/// Issue #4419: the CUDA decode-step routes follow this thread's default
+/// device, not only the backend MLX was built with. A CUDA build whose
+/// default device is the CPU (`MLXCEL_DEVICE=cpu`) keeps the routes it took
+/// before them, and its long decode attention is not the cuDNN one.
+#[test]
+fn on_cuda_follows_the_default_device() {
+    let _lock = crate::streams::lock_default_device();
+    let cuda = crate::hardware::gpu_backend_kind() == crate::hardware::GpuBackendKind::Cuda;
+    {
+        let _cpu = crate::streams::DefaultDeviceGuard::cpu();
+        assert!(!on_cuda(), "a CPU default device took the CUDA routes");
+        assert!(long_context_decode_reproducible());
+    }
+    assert_eq!(on_cuda(), cuda && crate::ffi::default_device_is_gpu());
+}
