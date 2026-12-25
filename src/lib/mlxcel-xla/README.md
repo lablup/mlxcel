@@ -833,6 +833,8 @@ The flags do not help these cases, which fail for Metal with either set:
 - A router of 64, 128, 192, 256 or 320 experts at the tested top-k of 1, 2, 4 and 6 (Nemotron-3-Nano-30B-A3B, GLM-4.7-Flash, DeepSeek-V2-Lite). At top-8 it depends on the precision: OLMoE-1B-7B (64 experts) fails in f16 and compiles in f32, and Gemma 4 26B-A4B the other way round.
 - Gemma 4 E2B, whose prefill does not compile at any tested capacity (16 to 2048) in f16 or f32. Its eight-row decode fails too.
 
+A long prefill can also compile and then exceed the GPU time limit of macOS, which fails the request with `Metal command buffer failed (status 5)`. On an M3 Ultra this happened to Llama 3.2 1B at a capacity of 8192 tokens, and to Gemma 4 26B-A4B 4-bit at 1024, 2048 and 4096 and in one of two runs at 2978. The latter works at 256.
+
 ### Buffers over 4 GiB on Metal (issue #4452, 2026-12)
 
 IREE 3.14.0 addresses the part of a Metal buffer past 4 GiB wrong, so a graph that reads or writes there returns wrong tokens or fails the GPU command. `Config::check_metal_buffers` therefore refuses a load on `metal` when one of the first three f32 buffers below is larger than 4 GiB, or the last one larger than 3 GiB:
