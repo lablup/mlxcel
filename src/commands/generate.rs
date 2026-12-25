@@ -59,9 +59,14 @@ use mlxcel_core::lang_analyzer::LangBiasConfig;
 use mlxcel_core::sampling::{TokenBiasMap, sample_token_optimized_at};
 use mlxcel_core::sampling_token_bias::compose_token_bias;
 
-use mlxcel::cli::speculative_args::resolve_draft_block_size_for_target;
+use mlxcel::cli::speculative_args::{
+    full_model_block_size_problem, resolve_draft_block_size_for_target,
+};
 use mlxcel::cli::turbo_args::{resolve_and_announce_kv_cache_mode, resolve_kv_cache_mode};
 use mlxcel::models::drafter_loader::load_drafter;
+use mlxcel::models::qwen4_exp_token_only_gate::{
+    TokenOnlyExactness, token_only_declined_width, token_only_refusal,
+};
 use mlxcel_core::drafter::{
     DrafterKind, auto_detected_full_model_dir, checkpoint_vocab_size, drafter_config_problem,
     full_model_vocab_problem, resolve_drafter_kind,
@@ -2377,6 +2382,27 @@ pub(super) fn validate_prompt_lookup_args(args: &GenerateArgs) -> Result<()> {
     Ok(())
 }
 
+/// Refuse an out-of-range `--draft-block-size` for a full-model drafter before
+/// any checkpoint is loaded (#4426). Every other drafter kind, and a drafter
+/// whose kind cannot be told yet, is left to the later checks.
+pub(super) fn validate_full_model_block_size(args: &GenerateArgs) -> Result<()> {
+    let (Some(path), Some(width)) = (&args.model.draft_model, args.speculative.draft_block_size)
+    else {
+        return Ok(());
+    };
+    let Ok(explicit) = args.speculative.parse_kind() else {
+        return Ok(());
+    };
+    let full_model = explicit == Some(DrafterKind::FullModel)
+        || resolve_drafter_kind(path, explicit).is_ok_and(|kind| {
+            kind == DrafterKind::FullModel || auto_detected_full_model_dir(path, explicit, kind)
+        });
+    if full_model && let Some(problem) = full_model_block_size_problem(width as usize) {
+        anyhow::bail!(problem);
+    }
+    Ok(())
+}
+
 /// Offline prompt-lookup speculative decoding (`--prompt-lookup`), on the
 /// engine's token-only speculative loop with the prompt-lookup drafter.
 ///
@@ -2409,24 +2435,13 @@ fn run_prompt_lookup(
     config
         .validate()
         .map_err(|err| anyhow!("--prompt-lookup: {err}"))?;
-    // Qwen3.8-Flash-Next (#2880) rewinds its own state, so a verify block
-    // has to be byte-identical to the chain for the same reason an MTP block
-    // does, and the same gate decides it (the widest block a round can run):
-    // on GPU generation 15+ the probe fails under `qmv_wide` and passes once
-    // the gate switches it off for the process. On CUDA the verify block and
-    // the rollback replay take the chain-parity gated-delta route (#4228), so
-    // the probe decides there too.
-    if let mlxcel::LoadedModel::Qwen4ExpVLM(vlm) = model
-        && !vlm.text_model.mtp_exactness_allows(config.max_draft + 1)
-    {
-        anyhow::bail!(
-            "--prompt-lookup declined on Qwen4-Exp: a {}-wide verify block is not \
-             byte-identical to the single-token decode chain on this GPU, so temperature-0 \
-             output would silently differ from classic decode. Lower \
-             --prompt-lookup-max-draft, or set MLXCEL_MTP_ALLOW_INEXACT=1 to run anyway and \
-             forfeit the byte-identity contract.",
-            config.max_draft + 1
-        );
+    // Qwen4-Exp rewinds its own state, so its verify block must be exact.
+    if let Some(width) = token_only_declined_width(model, config.max_draft) {
+        anyhow::bail!(token_only_refusal(
+            "--prompt-lookup",
+            "--prompt-lookup-max-draft",
+            width
+        ));
     }
 
     // The engine's token-only speculative loop driving the prompt-lookup
@@ -2547,13 +2562,72 @@ fn resolve_offline_draft_route(
     ))
 }
 
+/// The loaded drafter of an offline full-model run and the block size the
+/// checks passed, which is the one the round loop runs.
+struct OfflineFullModelDrafter {
+    model: mlxcel::LoadedModel,
+    block_size: usize,
+}
+
+/// The drafter of an offline full-model run, loaded after every check that
+/// needs only the target and the two configs: a block size outside the
+/// limit, a target whose state cannot be
+/// rewound, a drafter vocabulary the target cannot index, and a target whose
+/// exactness gate declines a `block_size + 1` wide verify block (#4426).
+fn load_offline_full_model_drafter<M>(
+    target: &M,
+    draft_model_path: &Path,
+    target_model_path: &Path,
+    block_size: usize,
+) -> Result<OfflineFullModelDrafter>
+where
+    M: mlxcel::LanguageModel + TokenOnlyExactness,
+{
+    if let Some(problem) = full_model_block_size_problem(block_size) {
+        anyhow::bail!(problem);
+    }
+    if let Some(reason) = mlxcel::prompt_lookup_unsupported_reason(target) {
+        anyhow::bail!("--draft-model cannot draft for this target: {reason}");
+    }
+    if let Some(problem) = full_model_vocab_problem(draft_model_path, target_model_path) {
+        anyhow::bail!("--draft-model {}: {problem}", draft_model_path.display());
+    }
+
+    if let Some(width) = token_only_declined_width(target, block_size) {
+        anyhow::bail!(token_only_refusal(
+            "--draft-kind full-model",
+            "--draft-block-size",
+            width
+        ));
+    }
+
+    // Both lines go to stderr: stdout holds the echoed prompt without a
+    // trailing newline at this point, and the reply follows it.
+    eprintln!("Loading full-model drafter from {draft_model_path:?}...");
+    let before = mlxcel_core::memory::snapshot().active_bytes;
+    let load_start = Instant::now();
+    let (draft_model, _draft_tokenizer) = select_backend()
+        .load_model(draft_model_path)
+        .map_err(|err| anyhow!("--draft-model {}: {err}", draft_model_path.display()))?;
+    let after = mlxcel_core::memory::snapshot().active_bytes;
+    eprintln!(
+        "Drafter loaded in {:.2}s (+{:.2} GB resident)",
+        load_start.elapsed().as_secs_f64(),
+        after.saturating_sub(before) as f64 / (1024.0 * 1024.0 * 1024.0)
+    );
+    Ok(OfflineFullModelDrafter {
+        model: draft_model,
+        block_size,
+    })
+}
+
 /// Offline speculative decoding with an ordinary full model as the drafter
 /// (#2757), on the engine's token-only loop with [`FullModelDrafter`]: the
 /// loop `--prompt-lookup` runs, with the drafter's own KV caches rolled back
-/// alongside the target's. Refuses, before the drafter loads, a target whose
-/// state cannot be rewound, a drafter whose vocabulary the target cannot
-/// index, and multimodal prompts; the drafter itself is refused after the
-/// load when its state cannot be rewound (the same rule, #2495). Warms up
+/// alongside the target's. Refuses multimodal prompts and, through
+/// [`load_offline_full_model_drafter`], an unusable pairing before the drafter
+/// loads; the drafter itself is refused after the load when its state cannot
+/// be rewound (the same rule, #2495). Warms up
 /// as `run_prompt_lookup` does. The returned stats time the whole call,
 /// prefill included, as `generate_standard` does.
 #[allow(clippy::too_many_arguments)]
@@ -2572,31 +2646,10 @@ fn run_offline_full_model(
         !has_multimodal_input,
         "--draft-kind full-model supports text-only prompts; drop --image/--audio/--video"
     );
-    ensure!(
-        block_size >= 1,
-        "--draft-kind full-model needs --draft-block-size of at least 1"
-    );
-    if let Some(reason) = mlxcel::prompt_lookup_unsupported_reason(model) {
-        anyhow::bail!("--draft-model cannot draft for this target: {reason}");
-    }
-    if let Some(problem) = full_model_vocab_problem(draft_model_path, &args.model.model) {
-        anyhow::bail!("--draft-model {}: {problem}", draft_model_path.display());
-    }
-
-    // Both lines go to stderr: stdout holds the echoed prompt without a
-    // trailing newline at this point, and the reply follows it.
-    eprintln!("Loading full-model drafter from {draft_model_path:?}...");
-    let before = mlxcel_core::memory::snapshot().active_bytes;
-    let load_start = Instant::now();
-    let (draft_model, _draft_tokenizer) = select_backend()
-        .load_model(draft_model_path)
-        .map_err(|err| anyhow!("--draft-model {}: {err}", draft_model_path.display()))?;
-    let after = mlxcel_core::memory::snapshot().active_bytes;
-    eprintln!(
-        "Drafter loaded in {:.2}s (+{:.2} GB resident)",
-        load_start.elapsed().as_secs_f64(),
-        after.saturating_sub(before) as f64 / (1024.0 * 1024.0 * 1024.0)
-    );
+    let OfflineFullModelDrafter {
+        model: draft_model,
+        block_size,
+    } = load_offline_full_model_drafter(model, draft_model_path, &args.model.model, block_size)?;
     let mut state = DraftModelState::new(&draft_model)
         .map_err(|err| anyhow!("--draft-model {}: {err}", draft_model_path.display()))?
         .with_input_vocab(checkpoint_vocab_size(draft_model_path));
@@ -3416,6 +3469,7 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
     // Model-independent too, so a bad `--prompt-lookup` combination fails
     // before the resolver below can auto-download the checkpoint.
     validate_prompt_lookup_args(&args)?;
+    validate_full_model_block_size(&args)?;
 
     // Native Windows is single-node only (#58). Refused before the model is
     // resolved, so a repo id is not downloaded only to be turned away.

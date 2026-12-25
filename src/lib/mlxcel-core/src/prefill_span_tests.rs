@@ -14,7 +14,7 @@
 
 //! Unit tests for the prefill-span announcement (#1358).
 
-use super::{announce, current};
+use super::{announce, announce_padding, current, current_padding};
 
 #[test]
 fn nothing_is_announced_outside_a_prefill() {
@@ -60,4 +60,17 @@ fn an_announcement_does_not_reach_another_thread() {
     let seen = std::thread::spawn(current).join().expect("thread joins");
     assert_eq!(seen, None);
     assert_eq!(current(), Some(5136));
+}
+
+#[test]
+fn padding_is_visible_only_while_its_guard_lives() {
+    assert_eq!(current_padding(), 0);
+    let outer = announce_padding(30);
+    {
+        let _unpadded = announce_padding(0);
+        assert_eq!(current_padding(), 0);
+    }
+    assert_eq!(current_padding(), 30);
+    drop(outer);
+    assert_eq!(current_padding(), 0);
 }

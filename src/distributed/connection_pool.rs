@@ -56,6 +56,7 @@ use super::cluster_auth::ClusterAuth;
 use super::cluster_handshake::{ServerAtCapacity, client_handshake};
 use super::frame_protection::FrameSuite;
 use super::handshake_warn::{HandshakeWarnClass, handshake_warn_allowed, handshake_warn_class};
+use super::peer_text::loggable_peer_text;
 use super::pending_handshakes::{source_key, source_share};
 use super::tcp_frame::{IdleProbe, ProtectedStream};
 
@@ -521,6 +522,9 @@ fn warn_unreachable(peer: &str, warned: &mut bool, error: &dyn std::fmt::Display
     if std::mem::replace(warned, true) {
         return;
     }
+    // A request can name the address, of any length.
+    let peer = loggable_peer_text(peer);
+    let error = loggable_peer_text(&error.to_string());
     if handshake_warn_allowed(HandshakeWarnClass::Unreachable) {
         tracing::warn!("No connection to peer {peer}: {error}");
     } else {

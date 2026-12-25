@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::models::qwen4_exp_token_only_gate::token_only_declined_width;
 
 impl BatchScheduler {
     /// Create a new batch scheduler, taking ownership of the model and channel.
@@ -723,13 +724,15 @@ impl BatchScheduler {
     /// [`crate::server::SpeculativeDispatch::FullModel`] dispatch (#2757).
     /// The worker loads it on its own thread, next to the target, after
     /// [`Self::with_speculative_dispatch`]; without it a full-model dispatch
-    /// primes no row and every request decodes plainly.
+    /// primes no row and every request decodes plainly. A dispatch the
+    /// exactness gate turned off keeps no drafter.
     pub fn with_full_model_drafter(mut self, drafter: Option<LoadedModel>) -> Self {
         self.full_model_input_vocab = self
             .speculative_dispatch
             .full_model_draft_path()
             .and_then(mlxcel_core::drafter::checkpoint_vocab_size);
-        self.full_model_drafter = drafter;
+        self.full_model_drafter =
+            drafter.filter(|_| self.speculative_dispatch.full_model_draft_path().is_some());
         self
     }
 
@@ -834,27 +837,78 @@ impl BatchScheduler {
                 "DFlash exactness warm finished"
             );
         }
-        // Prompt lookup on Qwen3.8-Flash-Next (#2880) rewinds the model's
-        // own state, so its verify block must be byte-identical to the chain
-        // for the same reason an MTP block must, and the same gate decides it
-        // at the widest block a round can run: on GPU generation 15+ the
-        // probe fails under `qmv_wide` and passes once the gate switches it
-        // off for the process. A decline turns prompt lookup off for this
-        // worker rather than serving rows whose temperature-0 output could
-        // differ from classic decode.
-        if let crate::server::SpeculativeDispatch::PromptLookup { config, .. } =
-            &self.speculative_dispatch
-            && let crate::LoadedModel::Qwen4ExpVLM(vlm) = self.engine.model()
-            && !vlm.text_model.mtp_exactness_allows(config.max_draft + 1)
+        // Token-only rounds (prompt lookup #2880, the full-model drafter
+        // #4426) on Qwen4-Exp need the same byte-identical verify block an MTP
+        // block does; see `qwen4_exp_token_only_gate`. A decline turns the
+        // dispatch off for this worker rather than serving rows whose
+        // temperature-0 output could differ from classic decode.
+        if let Some(rounds) = self.speculative_dispatch.token_only_rounds()
+            && let Some(width) = token_only_declined_width(self.engine.model(), rounds.max_draft)
         {
+            let kind = self
+                .speculative_dispatch
+                .drafter_kind()
+                .map_or_else(String::new, |kind| kind.to_string());
             tracing::warn!(
-                block_size = config.max_draft + 1,
-                "prompt lookup declined on Qwen4-Exp: the verify block is not byte-identical \
+                block_size = width,
+                "{kind} declined on Qwen4-Exp: the verify block is not byte-identical \
                  to the single-token chain on this GPU; serving classic decode"
             );
             self.speculative_dispatch = crate::server::SpeculativeDispatch::Disabled;
+            // `with_mtp_policy` no longer sees a dispatch, so release the
+            // probe's buffers here.
+            self.release_startup_probe_buffers();
         }
         self
+    }
+
+    /// Release what the startup exactness probes left behind (issue #4420):
+    /// the probe chains a row-window target keeps, then the allocator's cache
+    /// of the buffers the probes freed. A fresh CUDA start that runs the
+    /// startup memory plan has cleared that cache after the load, so the
+    /// first request runs on the allocator state of a server without a
+    /// drafter.
+    ///
+    /// The cache matters for the bytes, not only for memory. On GB10 the
+    /// cuDNN engine that serves the one-row decode attention from 256 cached
+    /// positions (`eng8_..._k38=1`, stream-K, #2128) is not bitwise
+    /// reproducible, and its result moved with the allocator state the
+    /// probes left. A Muse Glimmer 30B 4-bit server whose drafter the probe
+    /// declined returned other temperature-0 text than the classic server,
+    /// the same text every run, until the cache was cleared here; with
+    /// `MLXCEL_SDPA_DETERMINISTIC=1` the two agreed without it.
+    ///
+    /// Only the cache of freed buffers goes: arrays still referenced (the
+    /// weights, an accepted dispatch's state, a captured decode step) keep
+    /// their buffers, and MLX returns a buffer to the cache only after the
+    /// GPU work that used it has completed. The clear is process-wide, as the
+    /// idle-sleep and worker-exit clears are: in a router process it also
+    /// drops the cached buffers of the other loaded models, and it cannot
+    /// break a CUDA graph capture on another worker's thread (MLX captures
+    /// in thread-local mode).
+    ///
+    /// An idle-sleep wake reruns this with the verdicts memoized, so no
+    /// probe runs and the clear drops what the reload freed. A server
+    /// without a drafter keeps those buffers after a wake, because the
+    /// memory plan does not rerun; the two were compared on fresh servers
+    /// only.
+    ///
+    /// Used by: [`Self::with_mtp_policy`] (after its probes, whenever a
+    /// speculative dispatch was attached) and [`Self::with_speculative_dispatch`]
+    /// (when the gate declines a token-only dispatch: prompt lookup or the
+    /// full-model drafter).
+    fn release_startup_probe_buffers(&self) {
+        crate::server::batch::dflash_batched_width::release_probe_chains(self.engine.model());
+        let cached_bytes = mlxcel_core::memory::cache_memory();
+        let started = std::time::Instant::now();
+        mlxcel_core::memory::clear_cache();
+        // The cache also holds what the load freed, and only that after an
+        // idle-sleep wake, so the bytes are not attributed to the probes.
+        tracing::debug!(
+            cached_bytes,
+            elapsed_us = started.elapsed().as_micros() as u64,
+            "cleared the allocator cache before serving (startup exactness probes, issue #4420)"
+        );
     }
 
     /// Attach the adaptive MTP enable/decline policy (issue #333).
@@ -879,6 +933,15 @@ impl BatchScheduler {
     /// worker thread owns unsynchronized.
     pub fn with_mtp_policy(mut self, target_model_id: Option<String>) -> Self {
         use crate::server::batch::mtp_policy::{MtpPolicySnapshot, MtpPolicyUnavailableReason};
+
+        // Every speculative dispatch can run exactness probes here or in
+        // `with_speculative_dispatch`; their buffers are released at the end
+        // (issue #4420). A server without a drafter ran none and keeps its
+        // allocator state untouched.
+        let probes_may_have_run = !matches!(
+            self.speculative_dispatch,
+            crate::server::SpeculativeDispatch::Disabled
+        );
 
         // Snapshot to publish when the exactness gate has vetoed the
         // pairing (issue #1298). Checked here, at attach time, because the
@@ -1031,9 +1094,9 @@ impl BatchScheduler {
             // not a decode-graph step, `decode_graph_tick`). On GB10 a Muse
             // Glimmer server with a declined drafter returned temperature-0
             // text that changed from one run to the next until its ticks
-            // were the plain ones (issue #4420 tracks what still differs
-            // from a server without a drafter). The policy endpoint keeps
-            // the decline published above.
+            // were the plain ones; what the probes left in the allocator is
+            // released below (issue #4420). The policy endpoint keeps the
+            // decline published above.
             tracing::warn!(
                 "DFlash speculative dispatch disabled for this worker: the block-versus-chain \
                  exactness probe declined the B = 1 burst and every window size on this host, \
@@ -1042,6 +1105,9 @@ impl BatchScheduler {
                  temperature-0 contract)"
             );
             self.speculative_dispatch = crate::server::SpeculativeDispatch::Disabled;
+        }
+        if probes_may_have_run {
+            self.release_startup_probe_buffers();
         }
         self
     }

@@ -1190,13 +1190,13 @@ report the worker as unavailable and `/health` never turns ready. The startup
 log reports the resident memory after the load. An eligible request gets a
 `DraftModelState` at prefill completion that records its prompt and holds no
 draft KV. Once gated in it catches the draft model up on the prompt, one chunk
-per tick, and every round after that costs `--draft-block-size` (default 4) draft
+per tick, and every round after that costs `--draft-block-size` (default 4, at most 64; a larger value is refused at startup) draft
 forwards plus one verify forward on the target; a rejected block is trimmed from
 both. The drafter proposes its argmax
 and the target's own draw decides every position, so a sampled stream keeps the
 target's distribution. Temperature 0 follows the target's greedy choice at the
 token-only loop's bar, which is not byte-identity with plain decode: see
-[`docs/speculative-acceptance.md`](speculative-acceptance.md#offline-routing).
+[`docs/speculative-acceptance.md`](speculative-acceptance.md#offline-routing). On Qwen4-Exp the exactness probe decides first, for this drafter and for prompt lookup: a declined pairing loads no drafter and serves classic decode with a startup warning (#4426).
 
 **Batch widths.** Each row drafts and rolls back on its own caches, so no batched
 drafter is needed, but verification is per row and serial, not batched.
@@ -1276,7 +1276,7 @@ Networking flags:
 | `--decode-peers <addr,...>` | prefill, router | On a router, the decode pool it balances and the only decode addresses it accepts result frames from; on a prefill node, the static fallback used only when the router does not pick a decode target for a request. |
 | `--prefill-peers <addr,...>` | decode, router | On a router, the prefill pool it balances and the only prefill addresses it accepts result frames from; on a decode node, the prefill node(s) it accepts handoffs from. |
 
-On a router, each peer entry must be the address the node connects from: its `--serving-bind` address, with an unspecified bind IP (`0.0.0.0`, `::`) replaced by the IP the router sees the connection come from. A result frame from any other authenticated address is dropped with a `router: dropping result frame` warning and the request fails with the handoff timeout (see `docs/distributed.md`).
+On a router, each peer entry must be the address the node connects from: its `--serving-bind` address, with an unspecified bind IP (`0.0.0.0`, `::`) replaced by the IP the router sees the connection come from. A result frame from any other authenticated address is dropped with a `router: dropping result frame` warning and the request fails with the handoff timeout (see `docs/distributed.md`). The router itself may bind `0.0.0.0` or `[::]` when every decode node reaches it under the IP that the prefill node sees ([when a concrete IP is needed](distributed.md#security-and-trust-model)).
 
 ### Multi-node routing, load balancing, and failover
 

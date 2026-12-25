@@ -944,6 +944,29 @@ std::unique_ptr<MlxArray> nvfp4_w4a4_gelu_mlp(
     const MlxArray& input_scale_down,
     const MlxArray& alpha_gate_up,
     const MlxArray& alpha_down);
+// Fused NVFP4 MoE experts on CUDA compute capability 12.x: route map,
+// static-scale FP4 activations, gate/up and down grouped GEMMs with per-expert
+// alpha, GeGLU (0) or SwiGLU (1), and the f32 top-k weighted sum. Throws on a
+// build without the CUDA backend. Used by: Gemma 4 experts (opt-in).
+std::unique_ptr<MlxArray> fused_moe_nvfp4(
+    const MlxArray& x,
+    const MlxArray& topk_ids,
+    const MlxArray& topk_weights,
+    const MlxArray& w_gate,
+    const MlxArray& w_gate_scales,
+    const MlxArray& w_up,
+    const MlxArray& w_up_scales,
+    const MlxArray& w_down,
+    const MlxArray& w_down_scales,
+    const MlxArray& gs_gate,
+    const MlxArray& gs_up,
+    const MlxArray& gs_down,
+    const MlxArray& in13,
+    const MlxArray& in2,
+    int32_t activation);
+// True when this build carries the fused MoE kernels and the default GPU is
+// compute capability 12.x; false on every other build or device.
+bool fused_moe_nvfp4_available();
 // Compiled GELU-approx MLP forward with per-projection NVFP4 global-scale
 // sidecars folded in (issues #698/#705). The gate scale is applied before the
 // GeGLU activation, the up scale on the up product, and the down scale on the

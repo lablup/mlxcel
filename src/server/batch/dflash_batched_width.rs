@@ -150,7 +150,8 @@ pub(crate) fn warm_batched_dflash_gates(
 /// (issue #4185) once every verdict it serves from is cached. A no-op on any
 /// other model.
 ///
-/// Used by: `BatchScheduler::with_speculative_dispatch`.
+/// Used by: `BatchScheduler::with_speculative_dispatch` (after the Muse Glimmer
+/// warm) and `BatchScheduler::release_startup_probe_buffers` (issue #4420).
 pub(crate) fn release_probe_chains(model: &LoadedModel) {
     if let Some(target) = row_window_target(model) {
         target.release_probe_chains();
