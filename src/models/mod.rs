@@ -377,6 +377,7 @@ pub mod plamo3;
 pub mod plamo3_config;
 pub mod plamo3_layers;
 mod plamo3_lm;
+pub(crate) mod projection_shapes;
 pub mod qwen2;
 pub mod qwen2_moe;
 pub mod qwen2_vl;

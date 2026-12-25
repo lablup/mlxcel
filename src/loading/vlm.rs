@@ -483,7 +483,9 @@ fn finish_vlm_weights_common(
                 // through f16 (issue #3239): the released checkpoint's scalars
                 // sit at 1.35e-4 to 4.8e-4, and anything below about 6.1e-5
                 // becomes an f16 subnormal whose value moves by more than the
-                // 1% the scale itself carries.
+                // 1% the scale itself carries. The declaration counts as
+                // quantization, so only a policy that converts quantized
+                // checkpoints reaches this arm (issue #4451).
                 crate::models::convert_bf16_weights_with_keep(
                     weights,
                     crate::models::is_per_tensor_fp8_sidecar,
@@ -563,27 +565,12 @@ fn finish_vlm_weights_common(
     Ok(())
 }
 
-/// Check if a model is quantized by looking for `.scales` keys in weights
-/// or a `quantization` field in config.json.
+/// Whether `config.json` declares any quantization, answered by the predicate
+/// the text loader uses, so both loaders give a checkpoint the same load dtype
+/// (issue #4451).
 fn is_model_quantized(model_path: &Path) -> bool {
-    let config_path = model_path.join("config.json");
-    if let Ok(config_str) = mlxcel_core::weights::read_regular_file_bounded(
-        &config_path,
-        mlxcel_core::weights::MAX_CONFIG_JSON_BYTES,
-    ) {
-        let config_str = crate::models::sanitize_config_json(&config_str);
-        if let Ok(config) = serde_json::from_str::<serde_json::Value>(&config_str) {
-            if config.get("quantization").is_some() {
-                return true;
-            }
-            if let Some(tc) = config.get("text_config")
-                && tc.get("quantization").is_some()
-            {
-                return true;
-            }
-        }
-    }
-    false
+    read_sanitized_vlm_config(model_path)
+        .is_ok_and(|(_, config)| crate::models::config_has_quantization_metadata(&config))
 }
 
 /// Match detection's case-insensitive model type in both dtype policy and graph construction.

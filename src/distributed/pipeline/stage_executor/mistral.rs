@@ -84,8 +84,15 @@ impl MistralStageExecutor {
             filter.has_embedding || (args.tie_word_embeddings && filter.has_lm_head);
         let embed_tokens = if load_embeddings {
             Some(
-                UnifiedEmbedding::from_weights(&weights, "model.embed_tokens", group_size, bits)
-                    .map_err(anyhow::Error::msg)?,
+                UnifiedEmbedding::from_weights_with_shape(
+                    &weights,
+                    "model.embed_tokens",
+                    group_size,
+                    bits,
+                    args.vocab_size,
+                    args.hidden_size,
+                )
+                .map_err(anyhow::Error::msg)?,
             )
         } else {
             None

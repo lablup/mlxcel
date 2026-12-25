@@ -764,12 +764,39 @@ impl SwitchLinear {
         }
     }
 
+    /// The stack's logical `[experts, out_features, in_features]`; a packed
+    /// stack reports the input width it dequantizes to. All zero for a stack
+    /// that is not 3-D, which no config matches.
+    ///
+    /// Used by: [`SwitchGLU::check_shapes`]
+    fn logical_shape(&self) -> [i32; 3] {
+        let (weight, packed) = match self {
+            Self::Quantized {
+                weight,
+                scales,
+                group_size,
+                ..
+            } => (weight, Some((scales, *group_size))),
+            Self::Regular { weight } => (weight, None),
+        };
+        let shape = mlxcel_core::array_shape(weight);
+        let [experts, out_features, stored] = shape[..] else {
+            return [0; 3];
+        };
+        let in_features = packed.map_or(stored, |(scales, group_size)| {
+            mlxcel_core::array_shape(scales)
+                .last()
+                .map_or(0, |groups| groups.saturating_mul(group_size))
+        });
+        [experts, out_features, in_features]
+    }
+
     /// Check the stack's input width against the config's `in_features`
     /// (issue #3457), as `UnifiedLinear::check_input_width` does for a
     /// dense projection: a mismatch would abort inside `gather_qmm` /
     /// `gather_mm` at the first routed forward pass.
     ///
-    /// Used by: [`SwitchGLU::check_input_widths`]
+    /// Used by: [`SwitchGLU::check_input_widths`], [`SwitchGLU::check_shapes`]
     pub fn check_input_width(&self, label: &str, in_features: usize) -> Result<(), String> {
         match self {
             Self::Quantized {
@@ -1886,6 +1913,54 @@ impl SwitchGLU {
             .check_input_width(&format!("{prefix}.up_proj"), hidden)?;
         self.down_proj
             .check_input_width(&format!("{prefix}.down_proj"), intermediate)
+    }
+
+    /// Check both axes of the three stacks against the config (issue #4451):
+    /// `[experts, intermediate, hidden]` for the gate and up projections and
+    /// `[experts, hidden, intermediate]` for the down one, over one expert
+    /// count. `leaves` are the projection names under `prefix`, in gate, up,
+    /// down order; the error names the tensor and both shapes.
+    ///
+    /// Used by: Mixtral
+    pub(crate) fn check_shapes(
+        &self,
+        prefix: &str,
+        leaves: [&str; 3],
+        hidden: usize,
+        intermediate: usize,
+    ) -> Result<(), String> {
+        let [gate, up, down] = self.projections().map(SwitchLinear::logical_shape);
+        let inner = crate::models::projection_shapes::served_intermediate_size(
+            prefix,
+            [gate[1], up[1], down[2]],
+            intermediate,
+        );
+        let experts = usize::try_from(self.num_experts()).unwrap_or(0);
+        for ((proj, leaf), [out_features, in_features]) in self
+            .projections()
+            .into_iter()
+            .zip(leaves)
+            .zip([[inner, hidden], [inner, hidden], [hidden, inner]])
+        {
+            let label = format!("{prefix}.{leaf}");
+            let expected = [experts, out_features, in_features];
+            let found = proj.logical_shape();
+            if found.map(|axis| usize::try_from(axis).unwrap_or(0)) != expected {
+                return Err(format!(
+                    "{label}.weight: config.json implies the stacked shape {expected:?}, but the \
+                     checkpoint has {found:?}"
+                ));
+            }
+            proj.check_input_width(&label, in_features)?;
+        }
+        Ok(())
+    }
+
+    /// The number of experts in the gate projection's stack.
+    ///
+    /// Used by: [`Self::check_shapes`], Mixtral
+    pub(crate) fn num_experts(&self) -> i32 {
+        self.gate_proj.logical_shape()[0]
     }
 
     /// Replace the gating nonlinearity. Every constructor starts at

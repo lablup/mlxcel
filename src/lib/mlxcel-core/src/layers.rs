@@ -2096,7 +2096,7 @@ impl Linear {
         // Unfused LoRA terms staged for this layer (issue #1439), pinned to
         // the weight's `[out, in]` (issue #2437).
         let runtime_loras = if crate::runtime_lora::has_pending() {
-            let (in_features, out_features) = runtime_lora_widths(&ffi::array_shape(&weight), None);
+            let (in_features, out_features) = logical_widths(&ffi::array_shape(&weight), None);
             crate::runtime_lora::claim_linear(prefix, in_features, out_features)?
         } else {
             Vec::new()
@@ -3267,12 +3267,15 @@ pub(crate) fn check_packed_width_against_scales(
     Ok(())
 }
 
-/// The `(in_features, out_features)` a runtime LoRA term must have on a linear
-/// weight of `weight_shape` (issue #2437): the rows, and the columns of a dense
-/// weight or, for a packed one (`quantized = Some((scales_shape, group_size))`),
-/// its group count times the group size it is served with. A degenerate shape
-/// gives `0`, which no term matches.
-fn runtime_lora_widths(weight_shape: &[i32], quantized: Option<(&[i32], i32)>) -> (i32, i32) {
+/// The logical `(in_features, out_features)` of a linear weight of
+/// `weight_shape`: the rows, and the columns of a dense weight or, for a packed
+/// one (`quantized = Some((scales_shape, group_size))`), its group count times
+/// the group size it is served with. A degenerate shape gives `0`, which no
+/// runtime LoRA term (issue #2437) and no config width matches.
+///
+/// Used by: the runtime LoRA claims of the linear loaders, and the
+///          config-against-checkpoint checks of `shape_check` (issue #4451)
+fn logical_widths(weight_shape: &[i32], quantized: Option<(&[i32], i32)>) -> (i32, i32) {
     let out_features = weight_shape
         .len()
         .checked_sub(2)
@@ -3468,7 +3471,7 @@ impl UnifiedLinear {
             // the logical input width, groups times the reconciled group size,
             // which the packed plane hides from the loader (issue #2437).
             let (in_features, out_features) =
-                runtime_lora_widths(&w_shape, Some((&s_shape, effective_group_size)));
+                logical_widths(&w_shape, Some((&s_shape, effective_group_size)));
             let runtime_loras =
                 crate::runtime_lora::claim_linear(prefix, in_features, out_features)?;
 
@@ -3547,7 +3550,9 @@ impl UnifiedLinear {
     ///
     /// Used by: Flint, Raon1Mini (every RDA, MLA, MLP, shared expert and
     ///          `lm_head` projection), Raon1Nano (the same RDA and MLA
-    ///          projections, its SiLU MLP and per-layer embedding projections)
+    ///          projections, its SiLU MLP and per-layer embedding projections),
+    ///          the untied `lm_head` of Llama3, Qwen3, Gemma3 and Mixtral, the
+    ///          Mixtral router, and [`Self::check_shape`]
     pub fn check_input_width(&self, label: &str, in_features: usize) -> Result<(), String> {
         match self {
             Self::Quantized { weight, .. } | Self::HadamardQuantized { weight, .. } => {
@@ -4649,7 +4654,7 @@ impl FusedQKVLinear {
                     .unwrap_or_default()
             };
             let scales_shape = fused_group_size.map(|_| shape_of("scales"));
-            let (in_features, out_features) = runtime_lora_widths(
+            let (in_features, out_features) = logical_widths(
                 &shape_of("weight"),
                 scales_shape.as_deref().zip(fused_group_size),
             );
@@ -5743,6 +5748,8 @@ impl Attention {
 mod mla_plane;
 #[path = "layers_plane_dtype.rs"]
 mod plane_dtype;
+#[path = "layers_shape_check.rs"]
+mod shape_check;
 pub use mla_plane::{MlaPlaneDims, check_dense_mla_plane, check_mla_plane_dims};
 pub use plane_dtype::{check_block_float_scales_dtype, check_packed_weight_dtype};
 
@@ -11991,3 +11998,7 @@ mod block_float_layout_tests;
 #[cfg(test)]
 #[path = "layers_plane_dtype_tests.rs"]
 mod plane_dtype_tests;
+
+#[cfg(test)]
+#[path = "layers_shape_check_tests.rs"]
+mod shape_check_tests;

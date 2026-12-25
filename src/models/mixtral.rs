@@ -380,14 +380,23 @@ impl Attention {
         let group_size = args.group_size();
         let bits = args.bits();
 
-        let q_proj =
-            UnifiedLinear::from_weights(weights, &format!("{}.q_proj", prefix), group_size, bits)?;
-        let k_proj =
-            UnifiedLinear::from_weights(weights, &format!("{}.k_proj", prefix), group_size, bits)?;
-        let v_proj =
-            UnifiedLinear::from_weights(weights, &format!("{}.v_proj", prefix), group_size, bits)?;
-        let o_proj =
-            UnifiedLinear::from_weights(weights, &format!("{}.o_proj", prefix), group_size, bits)?;
+        let hidden_size = args.hidden_size;
+        let q_width = args.num_attention_heads.saturating_mul(args.head_dim());
+        let kv_width = args.num_kv_heads().saturating_mul(args.head_dim());
+        let load = |leaf: &str, in_features: usize, out_features: usize| {
+            UnifiedLinear::from_weights_with_shape(
+                weights,
+                &format!("{prefix}.{leaf}"),
+                group_size,
+                bits,
+                in_features,
+                out_features,
+            )
+        };
+        let q_proj = load("q_proj", hidden_size, q_width)?;
+        let k_proj = load("k_proj", hidden_size, kv_width)?;
+        let v_proj = load("v_proj", hidden_size, kv_width)?;
+        let o_proj = load("o_proj", q_width, hidden_size)?;
 
         let head_dim = args.head_dim() as i32;
 
@@ -619,8 +628,14 @@ impl MixtralModel {
         let bits = args.bits();
 
         // Load quantized embedding
-        let embed_tokens =
-            UnifiedEmbedding::from_weights(weights, "model.embed_tokens", group_size, bits)?;
+        let embed_tokens = UnifiedEmbedding::from_weights_with_shape(
+            weights,
+            "model.embed_tokens",
+            group_size,
+            bits,
+            args.vocab_size,
+            args.hidden_size,
+        )?;
 
         // Load layers
         let mut layers = Vec::with_capacity(args.num_hidden_layers);
@@ -635,9 +650,9 @@ impl MixtralModel {
 
         // Load LM head (optional when tie_word_embeddings is true)
         let lm_head = if !args.tie_word_embeddings {
-            Some(UnifiedLinear::from_weights(
-                weights, "lm_head", group_size, bits,
-            )?)
+            let head = UnifiedLinear::from_weights(weights, "lm_head", group_size, bits)?;
+            head.check_input_width("lm_head", args.hidden_size)?;
+            Some(head)
         } else {
             None
         };
@@ -664,6 +679,7 @@ impl SparseMoeBlock {
             args.group_size(),
             args.bits(),
         )?;
+        router.check_input_width(&format!("{}.gate", prefix), args.hidden_size)?;
 
         // Mixtral stores its experts under the w1/w2/w3 convention at
         // `{prefix}.experts.{idx}.{w1,w2,w3}.{weight,scales,biases}`, mapping
@@ -679,6 +695,22 @@ impl SparseMoeBlock {
             // gate=w1, up=w3, down=w2, the rule the OpenXLA restack reads too.
             mlxcel_model_spec::expert_layout::MIXTRAL_EXPERT_LEAVES,
         )?;
+        experts.check_shapes(
+            &format!("{}.switch_mlp", prefix),
+            mlxcel_model_spec::expert_layout::MIXTRAL_EXPERT_LEAVES,
+            args.hidden_size,
+            args.intermediate_size,
+        )?;
+        // A router with more rows than there are experts selects one past the
+        // end of the stack.
+        let (_, routed) = router.logical_widths();
+        if experts.num_experts() < routed {
+            return Err(format!(
+                "{prefix}.gate.weight: the router scores {routed} experts, but the checkpoint has \
+                 {} under {prefix}",
+                experts.num_experts()
+            ));
+        }
 
         Ok(Self {
             router,

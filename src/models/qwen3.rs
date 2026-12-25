@@ -28,6 +28,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::models::projection_shapes::check_swiglu_shapes;
 use crate::models::rope_utils::{
     RopeScalingKind, RopeScalingSpec, deserialize_lifting_rope_parameters,
 };
@@ -454,8 +455,14 @@ impl Attention {
         let group_size = args.group_size();
         let bits = args.bits();
 
-        let o_proj =
-            UnifiedLinear::from_weights(weights, &format!("{}.o_proj", prefix), group_size, bits)?;
+        let o_proj = UnifiedLinear::from_weights_with_shape(
+            weights,
+            &format!("{}.o_proj", prefix),
+            group_size,
+            bits,
+            args.num_attention_heads.saturating_mul(args.head_dim),
+            args.hidden_size,
+        )?;
 
         // Load Q/K normalization weights
         let q_norm_weight = get_weight_copy(weights, &format!("{}.q_norm.weight", prefix))?;
@@ -484,7 +491,7 @@ impl Attention {
         }
 
         // Fused QKV: concatenate q/k/v weights into one projection at load time
-        let qkv_proj = FusedQKVLinear::from_weights_separate(
+        let qkv_proj = FusedQKVLinear::from_weights_separate_with_width(
             weights,
             prefix,
             group_size,
@@ -492,6 +499,7 @@ impl Attention {
             num_heads,
             num_kv_heads,
             head_dim,
+            args.hidden_size,
         )?;
 
         Ok(Self {
@@ -559,6 +567,15 @@ impl MLP {
             &format!("{}.down_proj", prefix),
             group_size,
             bits,
+        )?;
+
+        check_swiglu_shapes(
+            prefix,
+            &gate_proj,
+            &up_proj,
+            &down_proj,
+            args.hidden_size,
+            args.intermediate_size,
         )?;
 
         Ok(Self {
@@ -943,8 +960,14 @@ impl Qwen3Model {
         let rope = args.rope_scaling_kind();
 
         // Load quantized embedding
-        let embed_tokens =
-            UnifiedEmbedding::from_weights(weights, "model.embed_tokens", group_size, bits)?;
+        let embed_tokens = UnifiedEmbedding::from_weights_with_shape(
+            weights,
+            "model.embed_tokens",
+            group_size,
+            bits,
+            args.vocab_size,
+            args.hidden_size,
+        )?;
 
         // Load layers
         let mut layers = Vec::with_capacity(args.num_hidden_layers);
@@ -961,9 +984,9 @@ impl Qwen3Model {
         let lm_head = if args.tie_word_embeddings {
             None
         } else {
-            Some(UnifiedLinear::from_weights(
-                weights, "lm_head", group_size, bits,
-            )?)
+            let head = UnifiedLinear::from_weights(weights, "lm_head", group_size, bits)?;
+            head.check_input_width("lm_head", args.hidden_size)?;
+            Some(head)
         };
 
         Ok(Self {
