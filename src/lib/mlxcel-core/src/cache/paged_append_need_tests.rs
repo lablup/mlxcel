@@ -16,7 +16,12 @@
 //! decode budget from this figure, so it must match what `append_tokens` and
 //! the copy-on-write in `write_prefill` actually acquire.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use super::KVCache;
 use super::paged::{PagedBlockPool, PagedKvLayout, PagedSequenceState};
+use crate::{dtype, ffi};
 
 fn layout() -> PagedKvLayout {
     // 2 layers, block_size 4.
@@ -98,4 +103,23 @@ fn reaching_a_prompt_length_charges_only_the_suffix() {
     // A fresh sequence is charged the whole prompt.
     let fresh = PagedSequenceState::new(&layout);
     assert_eq!(pool.blocks_to_reach(&fresh, 13), 8);
+}
+
+/// The contract that makes the reservation necessary (issue #4454): a write
+/// that needs a block a full pool cannot give panics with the pool's own
+/// message, because a model's `forward` cannot return an error.
+#[test]
+#[should_panic(expected = "block budget exhausted")]
+fn a_write_to_a_full_pool_panics_with_the_pool_message() {
+    let layout = PagedKvLayout::uniform(1, 4, 128).unwrap();
+    let mut pool = PagedBlockPool::new(layout.clone());
+    pool.set_block_budget(Some(1));
+    let state = Rc::new(RefCell::new(PagedSequenceState::new(&layout)));
+    let mut cache = KVCache::new_paged(Rc::new(RefCell::new(pool)), state, 0);
+    let tokens = |n| ffi::ones(&[1, 2, n, 4], dtype::FLOAT32);
+    // Fills the only block. It returns its error, so only the write below can
+    // raise the expected panic.
+    let first = cache.try_append_paged(&tokens(4), &tokens(4));
+    assert!(first.is_ok(), "the first block must fit");
+    cache.update(tokens(1), tokens(1));
 }

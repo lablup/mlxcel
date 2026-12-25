@@ -210,7 +210,7 @@ pub struct ServerStartupInput {
     pub preemption_policy: String,
     /// Disable continuous batching; force the legacy sequential worker.
     pub no_batch: bool,
-    /// Maximum number of pending requests to batch together for prefill (default: 1).
+    /// Maximum number of pending requests to batch together for prefill (default: 4).
     pub max_batch_prefill: usize,
     /// #715: `--max-batch-prefill-tokens` cap on the batched-prefill transient.
     /// `None` = env override / derived default; `Some(0)` = uncapped.

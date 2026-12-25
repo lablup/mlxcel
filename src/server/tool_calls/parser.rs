@@ -1041,7 +1041,9 @@ fn report_errors(mut result: ToolCallParseResult, tools: Option<&[Tool]>) -> Too
         result.errors.clear();
     } else if let Some(format) = result.format {
         for error in &result.errors {
-            tracing::warn!(%format, %error, "Rejected tool call");
+            // A string field is logged quoted: the error can hold a name the
+            // model wrote.
+            tracing::warn!(%format, error = error.as_str(), "Rejected tool call");
         }
     }
     result

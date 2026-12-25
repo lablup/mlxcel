@@ -168,7 +168,7 @@ impl IncrementalToolCallStreamer {
                             target: "mlxcel::tool_calls",
                             request_id,
                             index = i,
-                            name = %call.name,
+                            name = call.name.as_str(),
                             "streamed tool-call arguments disagree with the final parse; \
                              no further argument deltas for this call"
                         );
@@ -186,8 +186,8 @@ impl IncrementalToolCallStreamer {
                             target: "mlxcel::tool_calls",
                             request_id,
                             index = i,
-                            streamed_name = %self.calls[pos].name,
-                            parsed_name = %call.name,
+                            streamed_name = self.calls[pos].name.as_str(),
+                            parsed_name = call.name.as_str(),
                             "streamed tool-call name disagrees with the final parse; \
                              emitting the parsed call under a new index"
                         );
@@ -217,7 +217,7 @@ impl IncrementalToolCallStreamer {
                         target: "mlxcel::tool_calls",
                         request_id,
                         index = call.index,
-                        name = %call.name,
+                        name = call.name.as_str(),
                         parsed_calls = parsed.len(),
                         "streamed tool call is missing from the final parse"
                     );
