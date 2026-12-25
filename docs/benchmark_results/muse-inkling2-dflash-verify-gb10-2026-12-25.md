@@ -132,6 +132,20 @@ Reading the table:
 
 So the acceptance criterion "temperature-0 output is byte-identical to a classic server" holds for Inkling 2 as measured, and for Glimmer below 256 cached positions or with `MLXCEL_SDPA_DETERMINISTIC=1` on both servers. It does not hold for Glimmer by default past that length, and no drafter-less configuration reproduces a default burst there: a burst's global layers still take cuDNN and its sliding layers `sdpa_vector`. Turning the switch on for a Glimmer process that arms a drafter would make the default exact against a server started with the switch; classic decode with it measured 12.8 tok/s on code in both rounds against 11.5 to 12.6 without. That is a behavior change for every forward of the process and is left as a decision.
 
+## Concurrent requests (batched windows)
+
+The probe passing also opens Glimmer's batched windows on CUDA, which no Glimmer drafter reached on GB10 before: the window gates warm at startup and 2, 3 and 4 rows draft at widths 4, 3 and 2 with the assistant. Measured on `muse-glimmer-30b-4bit` with the assistant at `7f5dcb6ac`: `mlxcel-server --no-cache-prompt` at its default four rows, four identical temperature-0 requests of 256 tokens released at once (code, then prose), fresh server per arm, classic A / assistant / classic B, three rounds. The tok/s figures are the four replies' tokens over the wall time from release to the last reply. Every assistant request ran as one 4-row window (`DFlash row window diagnostics rows=4`).
+
+| Prompt | Classic A | Classic B | Null % | Assistant | Delta % | Drafted rounds / shared classic steps | Window rows == classic A |
+|---|---|---|---|---|---|---|---|
+| code | 14.73 / 14.25 / 13.46 | 15.01 / 14.35 / 12.91 | +1.9 / +0.7 / -4.1 | 29.23 / 29.83 / 29.64 | +96.6 / +108.6 / +124.7 | 8/237, 7/237, 7/236 | 2/4, 4/4, 2/4 |
+| prose | 14.76 / 14.45 / 13.80 | 14.81 / 13.78 / 14.24 | +0.3 / -4.6 / +3.2 | 30.57 / 29.79 / 29.59 | +106.7 / +111.0 / +111.1 | 7/238, 7/239, 7/238 | 0/4, 0/4, 0/4 |
+| code, `MLXCEL_SDPA_DETERMINISTIC=1` | 14.08 | 13.78 | -2.1 | 29.98 | +115.2 | 7/237 | 4/4 |
+| prose, `MLXCEL_SDPA_DETERMINISTIC=1` | 14.15 | 13.89 | -1.8 | 29.34 | +109.3 | 7/239 | 4/4 |
+
+- **A 4-row window is about twice as fast as classic decode of the same four requests**, and the policy drafts in about 3% of its rounds: the window's shared classic step alone outruns the scheduler's 4-row decode step, which gave 3.2 to 3.8 tok/s per request against 11.5 to 12.6 for one request alone (the B = 1 table above). Why that step is slow was not investigated here.
+- **Byte identity follows the B = 1 rule.** By default the replies leave classic decode's text past 256 cached positions (first difference at character 837 to 979 of the reasoning), and two rows of one window can part from each other, since each row's cache layout picks its one-row attention kernel. With the switch on every server all 8 rows are identical, at the same speed. The four classic replies of each arm were identical to each other and classic A matched classic B in every round.
+
 ## Not measured
 
-Metal, ROCm, Inkling 2 Small, Muse Glimmer 1.5, concurrent requests (batched windows) and sampled requests were not run.
+Metal, ROCm, Inkling 2 Small, Muse Glimmer 1.5, batched windows on the OptiQ 4-bit and bf16 targets or at 2 and 3 rows, and sampled requests were not run.
