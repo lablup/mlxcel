@@ -967,7 +967,8 @@ pub(crate) struct BurstFinalized {
     /// Whether the burst reached a healthy finish (`Stop` / `Length`).
     /// Mirrors the classic path's `healthy` gate in `finalize_completed`
     /// — only healthy finishes donate their cache back. `false` on the
-    /// error / transition-failure paths.
+    /// error / transition-failure paths, and when the state does not hold the
+    /// committed tokens ([`finalize_burst_stream`]).
     pub healthy_finish: bool,
     /// Coarse MTP profile for the adaptive policy (issue #333). `Some` only
     /// for a successful MTP B=1 burst that ran at least one speculative round;
@@ -1187,7 +1188,9 @@ pub(crate) struct FinalizeOutcome {
     pub(crate) prompt_tokens: Vec<i32>,
     /// The tokens committed to the sequence after early-EOS truncation.
     pub(crate) generated_tokens: Vec<i32>,
-    /// `true` for `FinishReason::Stop` / `FinishReason::Length`.
+    /// Whether the scheduler may donate the state: the request finished without
+    /// an error, and its model state matches the committed tokens (see
+    /// [`finalize_burst_stream`]).
     pub(crate) healthy_finish: bool,
 }
 
@@ -2516,11 +2519,11 @@ pub(crate) struct BurstStreamState {
     /// keyed by the committed tokens would restore the uncommitted tail
     /// into the next turn.
     uncommitted_tail: bool,
-    /// The thinking budget replaced a token of this stream. The model state
-    /// holds the token the model produced at that position, not the one in
-    /// `generated_tokens`, and both have the same length, so nothing past the
-    /// prompt may go to the prompt cache under the committed tokens (issue
-    /// #4453).
+    /// The thinking budget, or a `reasoning_end` request (#1444), replaced a
+    /// token of this stream. The model state holds the token the model produced
+    /// at that position, not the one in `generated_tokens`, and both have the
+    /// same length, so nothing past the prompt may go to the prompt cache under
+    /// the committed tokens (issue #4453).
     replaced_token: bool,
     /// Whether any token reached the stream. A committed count of zero does
     /// not say so: an EOS token is not committed.
@@ -2840,8 +2843,8 @@ pub(crate) struct BatchedBurstRow {
     /// error rows. Mirrors [`BurstFinalized::generated_tokens`].
     pub generated_tokens: Vec<i32>,
     /// Whether this row reached a healthy finish (`Stop` / `Length`).
-    /// `false` on the error / transition-failure rows. Mirrors
-    /// [`BurstFinalized::healthy_finish`].
+    /// `false` on the error / transition-failure rows and for every row of a
+    /// window that failed. Mirrors [`BurstFinalized::healthy_finish`].
     pub healthy_finish: bool,
 }
 
@@ -2926,12 +2929,20 @@ impl BurstWindow {
             }
             let at = self.ended[..row].iter().filter(|r| r.is_none()).count();
             let (seq, stream) = (&mut self.seqs[at], &mut self.streams[at]);
+            // After its first token, a row also ends on a stop token of the
+            // model that the thinking budget replaced, so that its finish step
+            // sees another token.
+            let stop_token = stream.started
+                && tokens
+                    .last()
+                    .is_some_and(|token| stream.eos.contains(token));
             let answer = observe_round(tokenizer, seq, stream, tokens, logprobs);
-            if answer.is_break() {
-                let (seq, stream) = (self.seqs.remove(at), self.streams.remove(at));
-                self.ended[row] = Some(BatchedBurstRow::finalized(tokenizer, seq, &stream, None));
+            if answer.is_continue() && !stop_token {
+                return answer;
             }
-            answer
+            let (seq, stream) = (self.seqs.remove(at), self.streams.remove(at));
+            self.ended[row] = Some(BatchedBurstRow::finalized(tokenizer, seq, &stream, None));
+            ControlFlow::Break(())
         }
     }
 }
@@ -3982,6 +3993,64 @@ mod tests {
             8 <= window,
             "max_prompt_len 8 == window 8 is eligible (non-capped)"
         );
+    }
+
+    /// Issue #4453: the round loops end a row on a stop token of the model also
+    /// when the thinking budget gives the client another token in its place. The
+    /// finish step does not end that row, but the window answers it in the same
+    /// round, only once, and the rows beside it keep their own tokens.
+    #[test]
+    fn a_window_answers_a_row_that_ended_on_a_replaced_stop_token() {
+        use super::super::speculative_burst_tests::make_test_sequence;
+        use super::{BurstWindow, begin_burst_stream};
+        use crate::server::model_provider::GenerateEvent;
+        use crate::server::thinking_budget::{ThinkingBudget, ThinkingState, ThinkingTokenIds};
+
+        const STOP: i32 = 7;
+        const CLOSE: i32 = 9;
+        let tokenizer = crate::tokenizer::MlxcelTokenizer::stub();
+        let (mut seqs, clients): (Vec<_>, Vec<_>) = (0..3).map(|_| make_test_sequence()).unzip();
+        // The budget replaces the first token of row 0 and the second of row 1.
+        for (seq, tokens) in seqs.iter_mut().zip([0, 1]) {
+            let budget = ThinkingBudget::from_raw_i32(tokens).expect("a valid budget");
+            let ids = ThinkingTokenIds::new(1000, CLOSE);
+            seq.thinking = ThinkingState::new(Some(ids), budget, true);
+        }
+        let mut window = BurstWindow {
+            streams: seqs
+                .iter()
+                .map(|seq| begin_burst_stream(vec![STOP], seq, Default::default()))
+                .collect(),
+            seqs,
+            ended: vec![None; 3],
+        };
+        let answers = |row: usize| -> Vec<Vec<i32>> {
+            let answer = |event| match event {
+                GenerateEvent::Done(result) => Some(result.generated_token_ids),
+                _ => None,
+            };
+            clients[row].try_iter().filter_map(answer).collect()
+        };
+
+        let mut observer = window.observer(&tokenizer);
+        // A DFlash window goes on after a first token that was replaced.
+        for (row, first) in [STOP, 5, 5].into_iter().enumerate() {
+            assert!(observer(row, &[first], &[]).is_continue(), "row {row}");
+        }
+        assert!(observer(0, &[5], &[]).is_continue());
+        assert!(observer(1, &[STOP], &[]).is_break());
+        assert_eq!(answers(1), [[5, CLOSE]]);
+        assert!(observer(1, &[5], &[]).is_break());
+        assert!(observer(2, &[6, STOP], &[]).is_break());
+        assert_eq!(answers(2), [[5, 6]]);
+        assert!(observer(0, &[6], &[]).is_continue());
+        drop(observer);
+
+        assert!(answers(0).is_empty() && answers(1).is_empty());
+        assert_eq!(window.seqs.len(), 1);
+        assert_eq!(window.seqs[0].generated_tokens, [CLOSE, 5, 6]);
+        let ended: Vec<_> = window.ended.iter().map(Option::is_some).collect();
+        assert_eq!(ended, [false, true, true]);
     }
 
     #[test]
