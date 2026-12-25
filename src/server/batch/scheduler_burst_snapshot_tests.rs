@@ -589,6 +589,19 @@ fn a_replaced_token_ends_the_stored_kv_before_it() {
         let mut sched = make_scheduler(LoadedModel::Gemma4(model), Some(store.clone()), 0)
             .with_speculative_dispatch(dispatch);
         force_mtp(&mut sched, 2);
+        // The block-vs-chain probe of this synthetic model declines on CUDA
+        // (GB10), which leaves the request on classic decode. The test is
+        // about what a burst stores, so the verdict is seeded, as the paged
+        // slab tests seed it for the same model.
+        crate::models::speculative_exactness::seed_decision_for_test(
+            crate::models::speculative_exactness::ProbeKey {
+                family: crate::models::speculative_exactness::ProbeFamily::Gemma4,
+                block_size: 2,
+                hidden_size: 4,
+                num_hidden_layers: 4,
+            },
+            true,
+        );
         let drafter = WrongDrafter(Leaving::new(0, Vec::new()));
         sched
             .speculative_drafter_slot
