@@ -7,7 +7,7 @@
 
 ## 요약
 
-Metal이 아닌 환경에서 Qwen4-35B-A3B DFlash burst는 이제 sequence의 scheduler 소유 layer state 위에서 실행됩니다. 두 번째 chat turn은 prompt-cache prefix를 채택한 뒤에도 drafting을 하고(기준 binary의 DFlash 서버는 이 turn에서 아무것도 cache하지 못했습니다), width policy가 요청하는 classic run은 scheduler의 decode tick이 처리하며 이 tick이 drafter가 읽는 hidden row도 함께 수집합니다. GB10에서 교차 실행한 네 round 동안 영어 산문 prompt는 classic decode 대비 +1.6, -4.5, +2.5, -1.1%였고 null floor는 1.0~4.5%였으며, 코드 prompt는 +12.5~+30.8%였습니다. 최종 binary의 DFlash 응답 20개는 모두 classic과 byte 단위로 같습니다. 넘겨받은 step은 일반 decode tick입니다. 이 계열은 어떤 서버에서도 decode graph를 replay하지 않으므로 issue가 지목한 메커니즘은 여기에 존재하지 않습니다. Metal과 ROCm에서는 측정하지 않았습니다.
+Metal이 아닌 환경에서 Qwen4-35B-A3B DFlash burst는 이제 sequence의 scheduler 소유 layer state 위에서 실행됩니다. 두 번째 chat turn은 prompt-cache prefix를 채택한 뒤에도 drafting을 하고(기준 binary의 DFlash 서버는 이 turn에서 아무것도 cache하지 못했습니다), width policy가 요청하는 classic run은 scheduler의 decode tick이 처리하며 이 tick이 drafter가 읽는 hidden row도 함께 수집합니다. GB10에서 교차 실행한 네 round 동안 영어 산문 prompt는 classic decode 대비 +1.6, -4.5, +2.5, -1.1%였고 null floor는 1.0~4.5%였으며, 코드 prompt는 +12.5~+30.8%였습니다. 측정한 binary의 DFlash 응답 20개는 모두 classic과 byte 단위로 같습니다. 11절과 12절의 리뷰 수정 뒤에 최종 코드로 다시 한 실제 서버 확인(13절)에서도 byte 단위로 같습니다. 넘겨받은 step은 일반 decode tick입니다. 이 계열은 어떤 서버에서도 decode graph를 replay하지 않으므로 issue가 지목한 메커니즘은 여기에 존재하지 않습니다. Metal과 ROCm에서는 측정하지 않았습니다.
 
 ## 1. 문제
 
@@ -26,9 +26,9 @@ issue는 이 step의 비용을 decode-graph replay 때문이라고 보았습니�
 | sequence의 layer state 위에서 도는 burst | Metal이 아닌 환경에서 `run_dflash_burst`는 `BurstContext::layer_state`, 즉 native MTP adapter와 classic decode가 쓰는 pool row 위에서 `Qwen4ExpSequenceDFlashTarget`을 구동합니다. prefill, verify, rollback은 burst 소유 target의 forward를 layer cache에 대해 generic하게 만든 것이므로, verify block은 여전히 exactness probe가 측정하는 forward입니다. Metal과 offline CLI는 `Qwen4ExpDFlashCache`를 유지합니다. |
 | 채택한 prefix에서 시작 | `dflash_prefill_for_sequence`는 `prefill_start_offset` 뒤의 prompt suffix만, classic prefill이 나누는 조각대로 forward하고, 수집한 row 앞에 몇 row가 있는지 drafter에 알립니다. `dflash_burst_would_engage`와 `run_dflash_burst`는 하나의 조건(`dflash_adopted_prefix_reusable`)으로 prefix를 받아들입니다. prompt 전체를 덮는 prefix는 여전히 classic decode로 갑니다. |
 | prompt-cache snapshot | burst는 MTP burst가 받는 capture를 받습니다(`legacy_burst_takes_prefill_capture`). 그래서 chat turn은 history 경계 snapshot을, 첫 turn은 prompt 끝 snapshot을 classic prefill처럼 저장합니다. 종료 시에는 #3794와 #3934의 burst donation 규칙을 따릅니다. |
-| 마지막 round의 rollback | round 도중에 끝난 run은 그 round에서 거부된 row를 cache에 남겼습니다. cache를 버리는 burst에서는 드러나지 않던 문제입니다. `SpeculativeTarget::rolls_back_final_round`가 켜지면 loop는 bonus row와, 그 round가 마지막 token 전까지 낸 token마다 한 row만 남기므로 state는 classic decode가 forward한 내용과 같아집니다. 기본값은 `false`이고 sequence target만 `true`입니다. |
-| classic handoff | `DFlashGenerator::set_classic_handoff`가 켜져 있으면, logprobs가 없는 greedy run은 policy가 네 step 이상의 classic run을 요청할 때 `ClassicHandoff { steps, resumes }`와 함께 loop에서 돌아옵니다(step 시간을 재는 첫 run은 loop에 남습니다). `resume_observed`는 호출자가 만든 token과 hidden row에서 이어 가고, `abandon_suspended`는 호출자가 끝낸 run을 닫습니다. |
-| scheduler handback | `begin_dflash_handback`는 sequence를 decoding row로 active batch에 넣고, 멈춘 loop와 drafter는 `DFlashHandback`에서 기다립니다. tick마다 `service_dflash_handback`이 row가 요청된 run을 다 decode했는지 보고 burst를 재개합니다. 다른 요청이 worker를 같이 쓰면 그 row는 classic으로 남습니다. batch에서 끝난 row는 `finalize_completed`가 마무리하며, 이때 session을 닫아 응답의 drafter counter와 `DFlash diagnostics` 줄을 냅니다. session이 대기 중일 때 도착한 요청은 classic으로 decode합니다. |
+| 마지막 round의 rollback | round 도중에 끝난 run은 그 round에서 거부된 row를 cache에 남겼습니다. cache를 버리는 burst에서는 드러나지 않던 문제입니다. `SpeculativeTarget::rolls_back_final_round`가 켜지면 loop는 bonus row와, 그 round가 마지막 token 전까지 낸 token마다 한 row만 남기므로 state는 classic decode가 forward한 내용과 같아집니다. loop 안의 classic run이 요청을 끝낼 때에도 이미 걸어 둔 pipelined step을 rollback합니다(11절). 기본값은 `false`이고 sequence target만 `true`입니다. |
+| classic handoff | `DFlashGenerator::set_classic_handoff`가 켜져 있으면, logprobs가 없는 greedy run은 policy가 네 step 이상의 classic run을 요청할 때 `ClassicHandoff { steps, resumes }`와 함께 loop에서 돌아옵니다(step 시간을 재는 첫 run은 loop에 남습니다). probe되지 않은 width로 좁아진 꼬리와 token budget이 끝내는 run은 `resumes`가 `false`이므로, decode step이 drafter row를 수집하지 않습니다. `resume_observed`는 호출자가 만든 token과 hidden row에서 이어 가고, `abandon_suspended`는 호출자가 끝낸 run을 닫습니다. |
+| scheduler handback | `begin_dflash_handback`는 sequence를 decoding row로 active batch에 넣고, 멈춘 loop와 drafter는 `DFlashHandback`에서 기다립니다. tick마다 `service_dflash_handback`이 row가 요청된 run을 다 decode했는지 보고 burst를 재개합니다. 다른 요청이 worker를 같이 쓰면 그 row는 classic으로 남습니다. 대기 요청은 batch에 자리가 있거나 row를 preempt할 수 있을 때만 셉니다(`handback_shares_worker`, 12절). finalize log의 burst 시간은 burst 자신의 segment만 세고 사이의 classic run은 세지 않습니다(`BurstHold`). batch에서 끝난 row는 `finalize_completed`가 마무리하며, 이때 session을 닫아 응답의 drafter counter와 `DFlash diagnostics` 줄을 냅니다. session이 대기 중일 때 도착한 요청은 classic으로 decode합니다. |
 | 넘겨받은 step의 hidden row | session이 기다리는 동안 row의 decode step은 tap이 붙은 forward를 실행해 step마다 drafter row를 보관합니다(`Qwen4ExpModel::start_decode_taps`). 같은 forward의 곁가지입니다. burst는 넘겨받은 token마다 한 row를 가지고 재개하므로 drafter의 context는 loop의 classic step이 만들었을 context와 같습니다. |
 | kill switch | `MLXCEL_DFLASH_CLASSIC_HANDOFF=0`은 모든 classic step을 round loop 안에 둡니다. burst는 여전히 pool state 위에서 돌고, 채택한 prefix에서 시작합니다. |
 
@@ -135,3 +135,18 @@ GB10, release test binary, `--test-threads=1`, `MLX_ENABLE_TF32=0`, `gpu-lock` �
 고치지 않은 것: 넘겨진 run 도중 다른 요청이 worker를 함께 쓰다가 run이 끝나기 전에 떠나면, 재개가 보고하는 classic 시간에 그 요청의 작업이 들어가 width policy가 부풀려진 classic step 비용을 한 번 받습니다(가중치 0.3의 지수 평균이며, 다음 classic run이 다시 잽니다). 이런 run의 시간을 어떻게 잴지(표본을 버릴지, row가 혼자 decode한 tick에서 외삽할지, row를 classic에 둘지)는 따로 정할 일이라 후속으로 남깁니다.
 
 검증은 GB10(CUDA, sm_121)에서 release lib test binary로 `MLX_ENABLE_TF32=0 --test-threads=1 --skip honest`를 붙여 했습니다. `dflash_handback` 10 통과, `dflash_pooled` 4, `scheduler_dflash` 20, `qwen4_exp` 334(무시 5), `dflash` 107(무시 11), `speculative` 257(무시 8), `scheduler_burst` 44, `scheduler_prompt_cache` 53, `mtp_policy` 72, `scheduler_model_owned` 32, 실패 없음. sharing 규칙과 drafter 반환을 되돌리면 `a_waiter_that_cannot_join_the_batch_does_not_keep_the_row_classic`와 `a_resume_without_the_sequence_state_returns_the_drafter`가 실패합니다. `cargo clippy --release --features cuda --lib --tests -- -D warnings`는 root package에서 통과합니다(이 수정은 `mlxcel-core`를 바꾸지 않음). Metal, ROCm, 전체 `make verify-test-cuda`와 실제 checkpoint 서버 실행은 이 수정 뒤에 다시 하지 않았습니다.
+
+## 13. 최종 코드의 실제 서버 확인
+
+11절과 12절의 수정이 park된 row가 재개되는 조건을 바꿨으므로, `945fb9ecf`로 `mlxcel-server`를 다시 build해(이 절을 더하는 commit은 테스트와 문서만 바꿉니다) GB10에서 한 번 확인했습니다. `gpu-lock`을 한 번 잡고 classic 서버, 그다음 DFlash 서버를 각각 새로 띄웠으며, checkpoint, flag, prompt는 4절과 같고 `--ctx-size` 없음, `temperature: 0`, 256 token, prompt마다 두 turn입니다. 정확성 확인이며, host가 compile 중이었으므로 처리량은 비교하지 않습니다.
+
+| Prompt | Turn | `choices[0].message`가 classic과 동일 | `cached_tokens` classic / DFlash | DFlash `rounds` / `handed_classic_steps` |
+|---|---|---|---|---|
+| code | 1 | 예 | 0 / 0 | 133 / 48 |
+| code | 2 | 예 | 55 / 55 | 155 / 16 |
+| prose | 1 | 예 | 0 / 0 | 218 / 159 |
+| prose | 2 | 예 | 45 / 45 | 175 / 64 |
+
+round 수와 handed step 수는 각 요청의 `DFlash diagnostics` 줄에서 읽었습니다. 두 번째 turn 모두 prefix를 채택하고 drafting을 했으며 classic run을 decode batch에 넘겼습니다.
+
+같은 작업에서 pooled burst의 prompt 끝 capture를 다루는 `a_burst_stores_the_prompt_end_of_a_request_without_a_history_boundary`(`scheduler_dflash_handback_tests`)를 더했습니다. release lib test binary, `MLX_ENABLE_TF32=0 --test-threads=1 --skip honest`, `gpu-lock` 아래에서 `dflash_handback` 11 통과, `dflash_pooled` 4, `scheduler_dflash` 21, `qwen4_exp` 334(무시 5), `speculative` 257(무시 8), `scheduler_burst` 44이며 실패는 없습니다. `cargo clippy --release --features cuda --lib --tests -- -D warnings`는 root package와 `-p mlxcel-core` 모두 통과합니다. Metal, ROCm, 전체 `make verify-test-cuda` suite는 실행하지 않았습니다.

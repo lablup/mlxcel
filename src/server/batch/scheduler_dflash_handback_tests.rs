@@ -472,6 +472,88 @@ fn a_burst_stores_the_history_snapshot_the_next_burst_resumes_from() {
     assert_eq!(served_second.text, expected_second.text);
 }
 
+/// A request without a history boundary (a first chat turn, a raw
+/// completion) stores the prompt end, as classic prefill does, and nothing at
+/// its finish; the next request of the chain resumes there and drafts.
+#[test]
+fn a_burst_stores_the_prompt_end_of_a_request_without_a_history_boundary() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _runtime = crate::initialize_runtime();
+    let block = 3usize;
+    if !host_runs(block) {
+        return;
+    }
+    let first = prompt(16);
+    let mut second = first.clone();
+    second.extend([2, 2, 5, 0, 3, 1]);
+    let raw = |sched: &mut BatchScheduler, tokens: &[i32]| {
+        let (tx, rx) = mpsc::channel();
+        let mut opts = options();
+        opts.ignore_eos = true;
+        opts.max_tokens = 12;
+        opts.prompt_cache_ctx = Some(cache_ctx());
+        sched.enqueue_request(
+            "prompt".to_string(),
+            Some(tokens.to_vec()),
+            opts,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            tx,
+            Arc::default(),
+            true,
+        );
+        drain(sched);
+        result(&rx)
+    };
+
+    let classic_store = store();
+    let mut classic = scheduler(None, &classic_store);
+    let expected_first = raw(&mut classic, &first);
+    let classic_inserts = classic_store.stats().snapshot_inserts;
+    let expected_second = raw(&mut classic, &second);
+    assert_eq!(expected_second.cached_tokens, first.len());
+
+    let burst_store = store();
+    let mut sched = scheduler(Some(dflash(block as u32)), &burst_store);
+    let wrong = absent_from(
+        &[
+            expected_first.generated_token_ids.clone(),
+            expected_second.generated_token_ids.clone(),
+        ]
+        .concat(),
+    );
+    let calls = install(&mut sched, None, wrong);
+    let served_first = raw(&mut sched, &first);
+    let first_calls = calls.load(Ordering::Relaxed);
+    assert!(first_calls > 0, "the first request drafts");
+    assert_eq!(
+        served_first.generated_token_ids,
+        expected_first.generated_token_ids
+    );
+    assert_eq!(
+        burst_store.stats().snapshot_inserts,
+        classic_inserts,
+        "the burst stores what classic serving stores"
+    );
+
+    let served_second = raw(&mut sched, &second);
+    assert_eq!(
+        served_second.cached_tokens,
+        first.len(),
+        "resumed from the prompt end"
+    );
+    assert!(
+        calls.load(Ordering::Relaxed) > first_calls,
+        "the second request drafts from its adopted prefix"
+    );
+    assert_eq!(
+        served_second.generated_token_ids,
+        expected_second.generated_token_ids
+    );
+    assert_eq!(served_second.text, expected_second.text);
+}
+
 /// A drafter that is always right and one that never is both reproduce
 /// classic decode, whatever the width policy decides from its timings: every
 /// drafted round, classic step in the loop, handback and resume leaves the
