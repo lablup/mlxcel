@@ -369,6 +369,25 @@ fn write_tiny_vlm_checkpoint(
     config: &serde_json::Value,
     tensors: &[(&str, &[i64])],
 ) -> tempfile::TempDir {
+    let tensors: Vec<_> = tensors
+        .iter()
+        .map(|&(name, shape)| {
+            let count: i64 = shape.iter().product();
+            let data = (0..count)
+                .flat_map(|i| (1.0_f32 + i as f32).to_le_bytes())
+                .collect();
+            (name, "F32", shape, data)
+        })
+        .collect();
+    write_vlm_checkpoint_bytes(config, &tensors)
+}
+
+/// Write `config` and one safetensors shard of `tensors` (name, safetensors
+/// dtype, shape, little-endian data) into a fresh model directory.
+fn write_vlm_checkpoint_bytes(
+    config: &serde_json::Value,
+    tensors: &[(&str, &str, &[i64], Vec<u8>)],
+) -> tempfile::TempDir {
     use std::io::Write;
     let dir = tempfile::tempdir().expect("temp dir");
     std::fs::write(
@@ -378,15 +397,12 @@ fn write_tiny_vlm_checkpoint(
     .unwrap();
     let mut data: Vec<u8> = Vec::new();
     let mut header = serde_json::Map::new();
-    for (name, shape) in tensors {
+    for (name, dtype, shape, bytes) in tensors {
         let start = data.len();
-        let count: i64 = shape.iter().product();
-        for i in 0..count {
-            data.extend_from_slice(&(1.0_f32 + i as f32).to_le_bytes());
-        }
+        data.extend_from_slice(bytes);
         header.insert(
             name.to_string(),
-            json!({"dtype": "F32", "shape": shape, "data_offsets": [start, data.len()]}),
+            json!({"dtype": dtype, "shape": shape, "data_offsets": [start, data.len()]}),
         );
     }
     let header = serde_json::to_string(&header).unwrap();
@@ -396,6 +412,103 @@ fn write_tiny_vlm_checkpoint(
     file.write_all(header.as_bytes()).unwrap();
     file.write_all(&data).unwrap();
     dir
+}
+
+/// bf16 1.0, little-endian.
+const BF16_ONE: [u8; 2] = [0x80, 0x3f];
+
+/// A `quantization_config` counts as quantization at both levels, as it does
+/// for the text loader (issue #4451), and the bf16 weights then keep their
+/// dtype. An unquantized checkpoint still follows the platform's policy.
+#[test]
+fn quantization_config_keeps_vlm_bf16_weights_at_load() {
+    use mlxcel_core::dtype;
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let nvfp4 = json!({"quant_method": "modelopt", "quant_algo": "NVFP4"});
+    let unquantized = if crate::models::bf16_to_f16_at_load(false, None) {
+        dtype::FLOAT16
+    } else {
+        dtype::BFLOAT16
+    };
+    let quantized = if crate::models::bf16_to_f16_at_load(true, None) {
+        dtype::FLOAT16
+    } else {
+        dtype::BFLOAT16
+    };
+    for (config, is_quantized) in [
+        (json!({"model_type": "llava"}), false),
+        (
+            json!({"model_type": "llava", "quantization_config": nvfp4}),
+            true,
+        ),
+        (
+            json!({"model_type": "llava", "text_config": {"quantization_config": nvfp4}}),
+            true,
+        ),
+        (
+            json!({"model_type": "llava", "quantization": {"group_size": 64, "bits": 4}}),
+            true,
+        ),
+        (
+            json!({"model_type": "llava",
+                   "text_config": {"quantization": {"group_size": 64, "bits": 4}}}),
+            true,
+        ),
+    ] {
+        let norm = "language_model.model.norm.weight";
+        let dir = write_vlm_checkpoint_bytes(&config, &[(norm, "BF16", &[2], BF16_ONE.repeat(2))]);
+        let weights = load_vlm_weights_common(dir.path(), None).expect("loads");
+        assert_eq!(
+            mlxcel_core::array_dtype(&weights[norm]),
+            if is_quantized { quantized } else { unquantized },
+            "{config}"
+        );
+    }
+}
+
+/// A per-tensor FP8 VLM declares only `quantization_config`, so it now counts
+/// as quantized and skips the bf16 to f16 conversion with its FP8 arm. Its
+/// scale still arrives as bf16, and the rewritten projection computes
+/// `e4m3 * scale` in the dtype of the activation.
+#[test]
+fn a_per_tensor_fp8_vlm_keeps_its_scale_and_its_output() {
+    use mlxcel_core::dtype;
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let config = json!({
+        "model_type": "mistral3",
+        "quantization_config": {"quant_method": "fp8", "weight_block_size": null}
+    });
+    let proj = "language_model.model.layers.0.mlp.up_proj";
+    let weight = format!("{proj}.weight");
+    let scale_key = format!("{proj}.weight_scale_inv");
+    let norm = "language_model.model.norm.weight";
+    // E4M3 0x38 is 1.0. bf16 0x3580 is 2^-20, an f16 subnormal; 0x35c0 is 1.5
+    // times that.
+    let dir = write_vlm_checkpoint_bytes(
+        &config,
+        &[
+            (&weight, "F8_E4M3", &[4, 32], vec![0x38; 4 * 32]),
+            (&scale_key, "BF16", &[], vec![0xc0, 0x35]),
+            (norm, "BF16", &[32], BF16_ONE.repeat(32)),
+        ],
+    );
+    let mut weights = load_vlm_weights_common(dir.path(), None).expect("loads");
+    assert_eq!(
+        mlxcel_core::array_dtype(&weights[&scale_key]),
+        dtype::BFLOAT16
+    );
+    crate::models::rewrite_per_tensor_fp8(&mut weights).expect("rewrite");
+    let layer = mlxcel_core::layers::UnifiedLinear::from_weights(&weights, proj, 32, 8)
+        .expect("the rewritten projection loads");
+    layer.check_shape(proj, 32, 4).expect("its logical shape");
+    let x = mlxcel_core::ones(&[1, 32], dtype::FLOAT32);
+    let y = mlxcel_core::astype(&layer.forward(&x), dtype::FLOAT32);
+    mlxcel_core::eval(&y);
+    // 32 weights of 1.0 at the scale 1.5 * 2^-20.
+    let want = 32.0 * 1.5 * 2f32.powi(-20);
+    for got in mlxcel_core::utils::array_to_vec_f32(&y) {
+        assert!((got - want).abs() <= want * 1e-3, "{got}, not {want}");
+    }
 }
 
 /// `native_global_scale` is the loader's own name for a resolved NVFP4 tensor

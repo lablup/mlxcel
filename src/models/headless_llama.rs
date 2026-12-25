@@ -45,8 +45,14 @@ impl HeadlessLlama {
     pub(crate) fn from_weights(weights: &WeightMap, args: &ModelArgs) -> Result<Self, String> {
         let group_size = args.group_size();
         let bits = args.bits();
-        let embed_tokens =
-            UnifiedEmbedding::from_weights(weights, "model.embed_tokens", group_size, bits)?;
+        let embed_tokens = UnifiedEmbedding::from_weights_with_shape(
+            weights,
+            "model.embed_tokens",
+            group_size,
+            bits,
+            args.vocab_size,
+            args.hidden_size,
+        )?;
 
         // The rope table is identical for every layer, so it is resolved once
         // here the way `Llama3Model::from_weights` does.

@@ -277,6 +277,19 @@ exactly this reason.
    - `src/models/last_row_logits_coverage_tests.rs` lists every implementation
      that keeps the full-logits default, with the reason. A model that cannot
      take the hook is added there.
+10. Check the loaded shapes against the config in the constructors. A
+    projection of another width otherwise aborts the process at the first
+    forward, and an embedding table shorter than `vocab_size` generates garbage.
+    - Load with `from_weights_with_shape` on `UnifiedLinear` and
+      `UnifiedEmbedding`, with
+      `FusedQKVLinear::from_weights_separate_with_width` for fused q/k/v, and
+      check a gated MLP with `check_swiglu_shapes`
+      (`src/models/projection_shapes.rs`). All of them compare logical widths,
+      so a packed plane passes at any layout.
+    - Load an LM head with `UnifiedLinear::from_weights_with_input_width`,
+      which leaves the row count open.
+    - Keep loading what computes correctly: a table with more rows than
+      `vocab_size` is a padded vocabulary, and a head with fewer works.
 
 ## VLM Checklist
 

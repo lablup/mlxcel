@@ -192,7 +192,14 @@ impl NanbeigeModel {
         };
         let base = &args.base;
         let (gs, bits) = (args.group_size(), args.bits());
-        let embed_tokens = UnifiedEmbedding::from_weights(weights, "model.embed_tokens", gs, bits)?;
+        let embed_tokens = UnifiedEmbedding::from_weights_with_shape(
+            weights,
+            "model.embed_tokens",
+            gs,
+            bits,
+            base.vocab_size,
+            base.hidden_size,
+        )?;
         // One frequency table for every layer, as `Llama3Model` resolves it.
         let rope = base.rope_scaling_kind();
         let layers = (0..base.num_hidden_layers)
@@ -207,7 +214,13 @@ impl NanbeigeModel {
         } else {
             "lm_head"
         };
-        let lm_head = UnifiedLinear::from_weights(weights, head_prefix, gs, bits)?;
+        let lm_head = UnifiedLinear::from_weights_with_input_width(
+            weights,
+            head_prefix,
+            gs,
+            bits,
+            base.hidden_size,
+        )?;
         Ok(Self {
             embed_tokens,
             layers,

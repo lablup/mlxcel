@@ -345,3 +345,23 @@ crate::models::last_row_logits_harness::last_row_case!(
     || model(base_config()),
     embeddings
 );
+
+/// A table or head that does not fit the config is a load error (issue #4451).
+#[test]
+fn a_module_that_does_not_fit_the_config_is_refused() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = parse(base_config()).expect("config parses");
+    let weights = || weights_with(2, |i| i);
+    let build = |w: &WeightMap| NanbeigeModel::from_weights(w, &args).map(|_| ());
+    build(&weights()).expect("the exact shapes load");
+    for (name, shape) in [
+        ("model.embed_tokens.weight", [VOCAB - 1, HIDDEN]),
+        ("lm_head.weight", [VOCAB, HIDDEN / 2]),
+    ] {
+        let mut weights = weights();
+        let zeros = mlxcel_core::zeros(&shape, mlxcel_core::dtype::FLOAT32);
+        assert!(weights.insert(name.to_string(), zeros).is_some(), "{name}");
+        let err = build(&weights).expect_err(name);
+        assert!(err.contains(name), "{err}");
+    }
+}

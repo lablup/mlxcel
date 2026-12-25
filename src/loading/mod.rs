@@ -41,7 +41,7 @@ use crate::model_metadata::{
 };
 use crate::models::{self, ModelType, get_model_type, sanitize_config_json};
 use crate::tokenizer::{self, MlxcelTokenizer};
-use mlxcel_core::weights::WeightMap;
+use mlxcel_core::weights::{MAX_CONFIG_JSON_BYTES, WeightMap};
 
 pub(crate) mod config_backed;
 mod materialize;
@@ -49,6 +49,7 @@ pub(crate) mod muse_glimmer_dflash2;
 pub(crate) mod muse_glimmer_fractional_q4;
 pub(crate) mod muse_glimmer_vision_packed;
 pub(crate) mod nonstandard;
+mod sidecar;
 pub(crate) mod special;
 mod stop_tokens;
 mod vlm;
@@ -58,6 +59,7 @@ use self::config_backed::{
 };
 use self::materialize::with_weight_materialization;
 use self::nonstandard::try_load_nonstandard_model_from_dir;
+use self::sidecar::{MAX_TOKENIZER_JSON_BYTES, read_sidecar};
 use self::special::try_load_special_model_from_weights;
 /// The common VLM weight load (dtype policy included), for model-level tests
 /// that check it on a synthetic checkpoint (#3217).
@@ -260,7 +262,8 @@ fn tokenizer_json_eos_token_ids(
 /// The `added_tokens` of `tokenizer.json` as `(content, id)` pairs, in file
 /// order. Only `added_tokens` is deserialized; the vocabulary, which is most
 /// of the file, is skipped. Entries without content or with an id outside
-/// `0..=i32::MAX` are dropped; a missing or malformed file yields nothing.
+/// `0..=i32::MAX` are dropped; a missing or malformed file yields nothing, and
+/// so does one over [`MAX_TOKENIZER_JSON_BYTES`], with a warning.
 ///
 /// Used by: [`tokenizer_json_eos_token_ids`], `stop_tokens::with_family_stop_ids`
 fn tokenizer_json_added_tokens(model_dir: &Path) -> Vec<(String, i32)> {
@@ -279,7 +282,8 @@ fn tokenizer_json_added_tokens(model_dir: &Path) -> Vec<(String, i32)> {
         added_tokens: Vec<AddedToken>,
     }
 
-    let Ok(content) = std::fs::read_to_string(model_dir.join("tokenizer.json")) else {
+    let Some(content) = read_sidecar(&model_dir.join("tokenizer.json"), MAX_TOKENIZER_JSON_BYTES)
+    else {
         return Vec::new();
     };
     let Ok(tokenizer) = serde_json::from_str::<AddedTokens>(&content) else {
@@ -635,7 +639,9 @@ fn load_llama_family_from_weights(
 /// Read generation defaults from generation_config.json.
 ///
 /// Returns an empty default set when the file is missing, unreadable, or
-/// malformed so legacy callers keep their built-in sampling defaults.
+/// malformed so legacy callers keep their built-in sampling defaults. A file
+/// that exists but is refused (over [`MAX_CONFIG_JSON_BYTES`], or not a regular
+/// file) is reported once.
 pub fn read_generation_config_defaults(model_dir: &Path) -> GenerationConfigDefaults {
     // An empty path (image-only serving, #2825) would resolve to the process
     // working directory; there is no checkpoint there to read.
@@ -643,7 +649,7 @@ pub fn read_generation_config_defaults(model_dir: &Path) -> GenerationConfigDefa
         return GenerationConfigDefaults::default();
     }
     let config_path = model_dir.join("generation_config.json");
-    let Ok(content) = std::fs::read_to_string(&config_path) else {
+    let Some(content) = read_sidecar(&config_path, MAX_CONFIG_JSON_BYTES) else {
         return GenerationConfigDefaults::default();
     };
     let Ok(config) = serde_json::from_str::<serde_json::Value>(&content) else {
@@ -693,7 +699,7 @@ pub fn read_eos_token_ids(model_dir: &Path) -> Vec<i32> {
         ),
         ("config.json", parse_eos_token_ids),
     ] {
-        let Ok(content) = std::fs::read_to_string(model_dir.join(file_name)) else {
+        let Some(content) = read_sidecar(&model_dir.join(file_name), MAX_CONFIG_JSON_BYTES) else {
             continue;
         };
         let content = if file_name == "config.json" {
