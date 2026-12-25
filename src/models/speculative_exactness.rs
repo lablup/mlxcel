@@ -456,7 +456,7 @@ where
     } else {
         tracing::warn!(
             block_size = key.block_size,
-            "MTP declined: {} Falling back to classic decode. Set \
+            "Speculative drafting declined: {} Falling back to classic decode. Set \
              MLXCEL_MTP_ALLOW_INEXACT=1 to engage anyway and forfeit the \
              temperature-0 byte-identity contract.",
             failure_reason.as_deref().unwrap()

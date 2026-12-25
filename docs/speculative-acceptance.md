@@ -172,7 +172,7 @@ or the full-model drafter (#2757): an ordinary smaller checkpoint, auto-detected
 when the directory carries no DFlash-family marker and no MTP `model_type`, or
 selected with `--draft-kind full-model`. The full-model drafter is the engine's
 token-only loop, the one `--prompt-lookup` runs, with the draft model's own KV
-caches rolled back next to the target's; it needs a drafter that shares the
+caches rolled back next to the target's; `--draft-block-size` is at most 64 for it (the prompt-lookup limit), and it needs a drafter that shares the
 target's tokenizer, and a draft vocabulary larger than the target's is refused
 before the load. Anything else fails before any drafter load, with an error
 naming `--draft-kind mtp`, `--draft-kind dflash`, `--draft-kind full-model` and
@@ -198,7 +198,7 @@ Gemma 4 assistant loader; `glm4_moe_lite` points at `mlxcel split-mtp`.
 Greedy exactness is the token-only loop's, which does not reach the bar the MTP
 and DFlash paths reach through their block-versus-chain probe: at temperature 0
 the stream is the target's own argmax at every position, but it is not guaranteed
-byte-identical to plain decode, and nothing gates on the difference. On CUDA,
+byte-identical to plain decode, and nothing gates on the difference, except on Qwen4-Exp (below). On CUDA,
 `MLXCEL_SDPA_DETERMINISTIC=1` makes the block byte-identical on the 4-bit dense
 decoders surveyed in #4324 (see the table below). On the
 M1 Ultra record for #2757, 32 of 36 real-pair runs matched plain decode. The other
@@ -210,9 +210,11 @@ A drafter's proposals cannot move the stream on their own, because the
 target decides every position from its own caches; a misaligned draft cache costs
 acceptance only. The sampled stream passes the chi-square and Markov guards.
 
+Qwen4-Exp (`qwen4_exp`, `qwen4_moe`) is the one gated family: it rewinds its own state, so both token-only drafters (prompt lookup and the full-model drafter, #2880 and #4426) first ask the block-versus-chain probe that MTP asks, at the widest block a round can verify, one row more than the proposal size (`--prompt-lookup-max-draft`, or `--draft-block-size`). When it declines, `mlxcel generate` stops with an error before loading a drafter, and the server logs a warning, turns the dispatch off, loads no drafter and serves classic decode. `MLXCEL_MTP_ALLOW_INEXACT=1` overrides the decline.
+
 ### Token-only verify blocks, per family
 
-Issue #3418 traced where a token-only verify block parts from single-token decode and decided each family by cost. Nothing gates on the result: prompt lookup and the full-model drafter run on every model they ran on before. Numbers and commands are in [speculative-exactness-followup-m3ultra-2026-11-25.md](benchmark_results/speculative-exactness-followup-m3ultra-2026-11-25.md).
+Issue #3418 traced where a token-only verify block parts from single-token decode and decided each family by cost. Nothing gates on the result for these families: prompt lookup and the full-model drafter run on every one they ran on before. Numbers and commands are in [speculative-exactness-followup-m3ultra-2026-11-25.md](benchmark_results/speculative-exactness-followup-m3ultra-2026-11-25.md).
 
 | Family | First difference | Decision |
 |--------|------------------|----------|
