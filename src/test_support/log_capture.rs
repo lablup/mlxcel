@@ -30,8 +30,8 @@
 //! rises to TRACE; what a capture takes is still up to its own filter.
 //!
 //! Used by: the decision worker and route tests, the OpenXLA image and audio
-//! preprocessor tests, the panic report tests, and the scheduler's
-//! quantized-snapshot tests.
+//! preprocessor tests, the panic report tests, the incremental tool-call
+//! streamer tests, and the scheduler's quantized-snapshot tests.
 
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex, OnceLock};

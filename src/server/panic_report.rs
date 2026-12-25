@@ -21,7 +21,8 @@
 //!
 //! Used by: the embedding, rerank, image, audio, decision and realtime worker
 //! threads, the batch output thread, the OpenXLA image and audio preprocessors,
-//! the media HTTP client, and the routes that wait on a blocking task.
+//! the media HTTP client, the incremental tool-call streamer, and the routes
+//! that wait on a blocking task.
 
 use std::any::Any;
 

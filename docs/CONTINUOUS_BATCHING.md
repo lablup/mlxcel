@@ -52,7 +52,7 @@ the speculative burst generators stay in the scheduler. Relevant flags:
 |------|---------|---------|
 | `--parallel N` | 4 | Maximum active (in-flight) sequences; caps the concurrent decode batch. |
 | `--max-batch-size N` | (= `--parallel`) | Maximum sequences decoded together in one batched step. |
-| `--max-batch-prefill N` | 4 | Waiting requests taken into one prefill window: one padded forward on families that support it, otherwise one unchunked forward each. It can change greedy text: see [below](#when-a-long-prompt-answers-differently-next-to-other-requests). |
+| `--max-batch-prefill N` | 4 | Waiting requests taken into one prefill window: one padded forward on families that support it, otherwise one unchunked forward each. With `--max-num-batched-tokens` it is also the largest number of prompts prefilled in one step. Models that pad prompts of different lengths into one forward (Gemma 4, Llama 3 and Qwen 3 among them) raise it to 64, and the token cap to 16384, when both are left at their defaults. It can change greedy text: see [below](#when-a-long-prompt-answers-differently-next-to-other-requests). |
 | `--max-batch-prefill-tokens N` | (derived) | Padded-token budget bounding one batched prefill's transient memory. Unset derives `2 * max_batch_prefill * min(prefill_chunk_size, 512)`; `0` disables the cap. |
 | `--max-queue-depth N` | 32, or the slot count when larger | Maximum queued (not yet admitted) requests. Without the flag the queue holds at least one wave of `--parallel` requests. |
 | `--prefill-chunk-size N` | 2048 alone; 512 with live decode | Token chunk size for both scheduler states when explicitly set. `--batch-size` / `LLAMA_ARG_BATCH` and `MLXCEL_PREFILL_CHUNK` are equivalent overrides. Without one, the scheduler chooses per tick to preserve single-stream TTFT while bounding admission's effect on active decode latency (#2228), and on Metal an idle tick folds a trailing piece shorter than half a chunk into the piece before it (#3052). An explicit value, `2048` included, keeps the plain split, and so does `--max-num-batched-tokens`. Because the default follows the decode state, it can change greedy text: see [below](#when-a-long-prompt-answers-differently-next-to-other-requests). |
@@ -176,8 +176,8 @@ roofline, while per-request decode rate falls proportionally. The defaults:
   At startup the worker reports either `decode path: native batched forward` or `decode path: per-row fallback (aggregate decode throughput will not scale with --parallel)` for every batching-capable model. Qwen 4 Exp and Muse Glimmer currently report the fallback because their serving decode-width paths still dispatch identified rows sequentially; an anonymous-batch or batched-prefill override does not make serving decode native. Hy4 (`hy_v4`) reports it as well: its attention sinks rule out the shared batched MLA decode rows, so every attention step is per sequence (#2354).
 - `--max-batch-prefill 4`: batch up to 4 pending prompts into one prefill pass.
   Only families that opt into `supports_batched_prefill()` (Llama 3, Qwen 3,
-  Qwen 3.5, and aliases such as Qwen 2.5) use it; others fall back to sequential
-  prefill automatically.
+  Qwen 3.5, Gemma 4, and aliases such as Qwen 2.5) run it as one forward; others
+  take as many prompts and run one forward each.
 - Prompt-prefix cache on, bounded to a 2 GiB KV budget (`--prompt-cache-*` to
   retune). A repeated shared prefix (for example a long system prompt) is
   prefilled once and reused.
@@ -606,6 +606,8 @@ negligible beside model activation memory. `0` (the flag, or
 behavior. The flag takes precedence over `MLXCEL_MAX_BATCH_PREFILL_TOKENS`, which
 takes precedence over the derived default (see
 [environment-variables.md](environment-variables.md)).
+
+The derived 4096 is not what every model runs with. A model that pads prompts of different lengths into one forward (Gemma 4, Llama 3 and Qwen 3 among them) uses 64 requests and 16384 tokens when neither flag nor the variable is changed from its default; `MLXCEL_PREFILL_COHORT_CAPS=0` keeps the derived budget. The figures in this section assume 4096.
 
 The analytic prediction for four concurrent 8k-token prompts on
 `meta-llama-3.1-8b-instruct-4bit` (Apple M1 Ultra, Metal):

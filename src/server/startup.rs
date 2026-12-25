@@ -329,7 +329,7 @@ pub struct ServerStartupConfig {
     pub preemption_policy: String,
     /// Force the legacy sequential worker, bypassing the batch scheduler.
     pub no_batch: bool,
-    /// Maximum number of pending requests to batch together for prefill (default: 1).
+    /// Maximum number of pending requests to batch together for prefill (default: 4).
     pub max_batch_prefill: usize,
     /// #715: `--max-batch-prefill-tokens` cap on the batched-prefill transient.
     /// `None` keeps the env override / derived default; `Some(0)` = uncapped.

@@ -62,6 +62,7 @@ use super::formats::TAGGED_MAX_CALLS;
 use super::granite_native::{BlockEnd, ENCLOSING_BLOCKS, PRECEDING_OPENERS, TOOL_CALL_LIST};
 use super::inkling;
 use super::parser::{THINKING_MARKER_PAIRS, resolve_tool_name};
+use crate::server::panic_report::panic_text;
 use crate::server::types::request::Tool;
 
 /// Longest held argument text: a string-encoded `arguments` value, arguments
@@ -383,7 +384,7 @@ impl IncrementalToolCallStreamer {
     /// callbacks (under the Chat callback's state mutex), so a panic in the
     /// scanner is contained here: the fragment's events are dropped, the
     /// streamer stops, and the end-of-generation emission sends every call
-    /// from the authoritative parse.
+    /// from the authoritative parse. The panic message goes to the log only.
     pub fn feed(&mut self, fragment: &str) -> Vec<ToolCallStreamEvent> {
         self.feed_with_literal_prefix(fragment, 0)
     }
@@ -425,7 +426,7 @@ impl IncrementalToolCallStreamer {
         let last_sent = self.calls.last().map(|c| c.sent.len());
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step(self))) {
             Ok(events) => events,
-            Err(_) => {
+            Err(payload) => {
                 self.calls.truncate(calls_before);
                 self.inkling_starts.truncate(calls_before);
                 if let (Some(call), Some(len)) = (self.calls.last_mut(), last_sent) {
@@ -438,6 +439,9 @@ impl IncrementalToolCallStreamer {
                 tracing::error!(
                     target: "mlxcel::tool_calls",
                     streamed_calls = calls_before,
+                    // A field, not message text: it is logged quoted, so model
+                    // output quoted by the panic cannot start a new log line.
+                    panic = panic_text(&*payload),
                     "incremental tool-call streamer panicked; streaming disabled for \
                      this request, the final parse emits the remaining calls"
                 );
