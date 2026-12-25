@@ -339,7 +339,7 @@ fn serialize_deserialize_roundtrip_control() {
     };
     let (kind, payload) = serialize_message(&msg);
     assert_eq!(kind, MessageKind::Control);
-    let deserialized = deserialize_message(kind, &payload).unwrap();
+    let deserialized = deserialize_message(kind, payload.into()).unwrap();
     match deserialized {
         TransportMessage::Control { operation, payload } => {
             assert_eq!(operation, "test_op");
@@ -358,7 +358,7 @@ fn serialize_deserialize_roundtrip_tensor() {
     };
     let (kind, payload) = serialize_message(&msg);
     assert_eq!(kind, MessageKind::TensorData);
-    let deserialized = deserialize_message(kind, &payload).unwrap();
+    let deserialized = deserialize_message(kind, payload.into()).unwrap();
     match deserialized {
         TransportMessage::TensorData {
             tensor_id,
@@ -377,13 +377,13 @@ fn serialize_deserialize_roundtrip_tensor() {
 #[test]
 fn deserialize_rejects_truncated_control() {
     // Too short for operation length.
-    assert!(deserialize_message(MessageKind::Control, &[0, 0]).is_err());
+    assert!(deserialize_message(MessageKind::Control, Bytes::from_static(&[0, 0])).is_err());
 }
 
 #[test]
 fn deserialize_rejects_truncated_tensor() {
     // Too short for id length.
-    assert!(deserialize_message(MessageKind::TensorData, &[0]).is_err());
+    assert!(deserialize_message(MessageKind::TensorData, Bytes::from_static(&[0])).is_err());
 }
 
 mod cluster_auth {

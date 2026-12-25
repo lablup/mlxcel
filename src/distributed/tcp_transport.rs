@@ -108,7 +108,9 @@ use super::pending_handshakes::SourceLimiter;
 pub use super::pending_handshakes::{
     DEFAULT_MAX_PENDING_HANDSHAKES, DEFAULT_MAX_PENDING_HANDSHAKES_PER_IP,
 };
-use super::tcp_frame::{ProtectedStream, UnknownAuthenticatedKind, encode_message_frame};
+use super::tcp_frame::{
+    ProtectedStream, UnknownAuthenticatedKind, deserialize_message, encode_message_frame,
+};
 use super::transport::{
     BoxedAsyncRead, MessageKind, Received, RpcHandler, Transport, TransportBackend,
     TransportMessage,
@@ -841,7 +843,19 @@ async fn handle_connection(
                             MessageKind::TensorData | MessageKind::Control => {
                                 let tensor = kind == MessageKind::TensorData;
                                 let waiting = connection.frame(if tensor { payload.len() } else { 0 });
-                                if !inbound.push(address, peer, (kind, payload), waiting).await {
+                                let bytes = payload.len();
+                                // Here and not in `recv`, whose caller has other
+                                // work to do meanwhile.
+                                let message = match deserialize_message(kind, payload.freeze()) {
+                                    Ok(message) => message,
+                                    Err(err) => {
+                                        tracing::debug!(
+                                            "Dropping a malformed {kind:?} frame from {peer}: {err:#}"
+                                        );
+                                        continue;
+                                    }
+                                };
+                                if !inbound.push(address, peer, message, bytes, waiting).await {
                                     break;
                                 }
                             }

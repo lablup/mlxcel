@@ -194,6 +194,10 @@ pub trait Transport: Send + Sync {
 
     /// Receive the next inbound message, returning the sender address and the
     /// message.
+    ///
+    /// Fails after [`Self::shutdown`], which drops the messages that nobody has
+    /// received. The TCP transports then also end a call that waits. A caller that
+    /// loops should take the error as the end of the transport.
     fn recv(
         &self,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<(String, TransportMessage)>> + Send + '_>>;

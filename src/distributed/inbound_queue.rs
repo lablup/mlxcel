@@ -25,21 +25,22 @@
 //! not need the queue to be received, so no frame of another source can hold it up
 //! by taking the room. Frames of one source leave in the order they came here.
 //!
-//! Memory: the queued frames, those being decoded for it included, stay inside the
-//! byte limit, and each connection holds at most one more frame.
+//! The connections decode their frames before they come here, so a call of `recv`
+//! only takes one, whatever its size: the role loops call it between the steps of
+//! their active streams.
+//!
+//! Memory: the queued frames stay inside the byte limit, and each connection holds
+//! at most one more frame.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use bytes::BytesMut;
 use tokio::sync::{Notify, oneshot};
 
 use super::peer_progress::WaitingFrame;
 use super::pending_handshakes::{source_key, source_share};
-use super::tcp_frame::deserialize_message;
-use super::transport::{MessageKind, TransportMessage};
+use super::transport::TransportMessage;
 
 /// The most messages that wait in the queue.
 const MAX_MESSAGES: usize = 256;
@@ -55,68 +56,52 @@ struct Space {
 }
 
 impl Space {
-    fn message(bytes: usize) -> Self {
-        Self { messages: 1, bytes }
+    fn add(&mut self, bytes: usize) {
+        self.messages += 1;
+        self.bytes += bytes;
     }
 
-    fn plus(self, other: Self) -> Self {
-        Self {
-            messages: self.messages + other.messages,
-            bytes: self.bytes + other.bytes,
-        }
+    fn remove(&mut self, bytes: usize) {
+        self.messages -= 1;
+        self.bytes -= bytes;
     }
 
-    fn minus(self, other: Self) -> Self {
-        Self {
-            messages: self.messages - other.messages,
-            bytes: self.bytes - other.bytes,
-        }
-    }
-
-    fn fits(self, limit: Self) -> bool {
-        self.messages <= limit.messages && self.bytes <= limit.bytes
+    /// Whether a frame of `bytes` bytes stays inside `limit`.
+    fn has_room(self, bytes: usize, limit: Self) -> bool {
+        self.messages < limit.messages
+            && self.bytes <= limit.bytes
+            && bytes <= limit.bytes - self.bytes
     }
 }
+
+/// Lets a connection go on when it is dropped, best without a lock.
+type Release = oneshot::Sender<()>;
 
 /// A frame that has no room yet.
 struct Waiting<T> {
     bytes: usize,
     frame: T,
-    /// Dropped once the connection may go on.
-    connection: oneshot::Sender<()>,
+    connection: Release,
 }
 
 struct Source<T> {
-    /// What this source takes from the limits: its queued frames, and those on
-    /// their way into the queue or out of it.
+    /// What the queued frames take from the limits.
     held: Space,
     queued: VecDeque<(usize, T)>,
     /// All of them came after the queued ones. At most one per connection.
     waiting: VecDeque<Waiting<T>>,
 }
 
-/// A frame that left the queue.
-struct Next<T> {
-    source: IpAddr,
-    frame: T,
-    from: Left,
-}
-
-enum Left {
-    /// Its bytes count until [`Turns::release`].
-    Queue(usize),
-    /// It never had room. Its connection goes on when this is dropped.
-    Connection(oneshot::Sender<()>),
-}
-
-/// The state of the queue. A source is in `sources` while it has a frame or holds
-/// space, and in `turns`, once, while it has a frame.
+/// The state of the queue. A source is in `sources` and, once, in `turns` while it
+/// has a frame.
 struct Turns<T> {
     limit: Space,
     share: Space,
     held: Space,
     sources: HashMap<IpAddr, Source<T>>,
     turns: VecDeque<IpAddr>,
+    /// The frames without room, of all sources.
+    waiting: usize,
     closed: bool,
 }
 
@@ -131,131 +116,95 @@ impl<T> Turns<T> {
             held: Space::default(),
             sources: HashMap::new(),
             turns: VecDeque::new(),
+            waiting: 0,
             closed: false,
         }
     }
 
-    fn source(&mut self, source: IpAddr) -> &mut Source<T> {
-        self.sources.entry(source).or_insert_with(|| Source {
-            held: Space::default(),
-            queued: VecDeque::new(),
-            waiting: VecDeque::new(),
-        })
-    }
-
-    fn has_room(&self, held: Space, bytes: usize) -> bool {
-        let new = Space::message(bytes);
-        held.plus(new).fits(self.share) && self.held.plus(new).fits(self.limit)
-    }
-
-    /// Take room for a frame, unless there is none or an earlier frame of the same
-    /// source waits for it. Follow up with [`Self::push`] or [`Self::release`].
-    fn reserve(&mut self, source: IpAddr, bytes: usize) -> bool {
-        let (held, behind) = self
-            .sources
-            .get(&source)
-            .map_or((Space::default(), false), |s| {
-                (s.held, !s.waiting.is_empty())
-            });
-        if behind || !self.has_room(held, bytes) {
-            return false;
+    /// Queue a frame. If there is no room, or an earlier frame of the source waits
+    /// for some, it waits too, and its connection until the result ends.
+    fn add(&mut self, source: IpAddr, bytes: usize, frame: T) -> Option<oneshot::Receiver<()>> {
+        let turns = &mut self.turns;
+        let entry = self.sources.entry(source).or_insert_with(|| {
+            turns.push_back(source);
+            Source {
+                held: Space::default(),
+                queued: VecDeque::new(),
+                waiting: VecDeque::new(),
+            }
+        });
+        if entry.waiting.is_empty()
+            && entry.held.has_room(bytes, self.share)
+            && self.held.has_room(bytes, self.limit)
+        {
+            entry.held.add(bytes);
+            self.held.add(bytes);
+            entry.queued.push_back((bytes, frame));
+            return None;
         }
-        let new = Space::message(bytes);
-        self.source(source).held = held.plus(new);
-        self.held = self.held.plus(new);
-        true
-    }
-
-    /// Queue a frame that has its room.
-    fn push(&mut self, source: IpAddr, bytes: usize, frame: T) {
-        if self.closed {
-            return;
-        }
-        self.enter(source);
-        self.source(source).queued.push_back((bytes, frame));
-    }
-
-    /// Add a frame that has no room. The result ends when its connection may go on.
-    fn wait(&mut self, source: IpAddr, bytes: usize, frame: T) -> oneshot::Receiver<()> {
         let (connection, released) = oneshot::channel();
-        self.enter(source);
-        self.source(source).waiting.push_back(Waiting {
+        entry.waiting.push_back(Waiting {
             bytes,
             frame,
             connection,
         });
-        released
+        self.waiting += 1;
+        Some(released)
     }
 
-    /// A source that gets its first frame takes the last turn.
-    fn enter(&mut self, source: IpAddr) {
-        let entry = self.source(source);
-        if entry.queued.is_empty() && entry.waiting.is_empty() {
-            self.turns.push_back(source);
-        }
-    }
-
-    /// The next frame of the source whose turn it is.
-    fn next(&mut self) -> Option<Next<T>> {
+    /// The next frame of the source whose turn it is, and the connections that may
+    /// go on now.
+    fn next(&mut self) -> Option<(T, Vec<Release>)> {
         let source = self.turns.pop_front()?;
-        let entry = self.source(source);
-        let (frame, from) = if let Some((bytes, frame)) = entry.queued.pop_front() {
-            (frame, Left::Queue(bytes))
-        } else {
-            let waiting = entry.waiting.pop_front()?;
-            (waiting.frame, Left::Connection(waiting.connection))
-        };
-        if !(entry.queued.is_empty() && entry.waiting.is_empty()) {
-            self.turns.push_back(source);
-        } else if entry.held == Space::default() {
-            self.sources.remove(&source);
-        }
-        Some(Next {
-            source,
-            frame,
-            from,
-        })
-    }
-
-    /// Give back the room of one frame, and hand it to those that wait. Their
-    /// connections go on when the result is dropped, best without a lock.
-    fn release(&mut self, source: IpAddr, bytes: usize) -> Vec<oneshot::Sender<()>> {
+        let entry = self.sources.get_mut(&source)?;
         let mut released = Vec::new();
-        if self.closed {
-            return released;
-        }
-        let old = Space::message(bytes);
-        self.held = self.held.minus(old);
-        let entry = self.source(source);
-        entry.held = entry.held.minus(old);
-        if entry.held == Space::default() && entry.queued.is_empty() && entry.waiting.is_empty() {
+        let queued = entry.queued.pop_front();
+        let was_queued = queued.is_some();
+        let frame = if let Some((bytes, frame)) = queued {
+            entry.held.remove(bytes);
+            self.held.remove(bytes);
+            frame
+        } else {
+            let first = entry.waiting.pop_front()?;
+            self.waiting -= 1;
+            released.push(first.connection);
+            first.frame
+        };
+        if entry.queued.is_empty() && entry.waiting.is_empty() {
             self.sources.remove(&source);
-        }
-        for source in std::mem::take(&mut self.turns) {
-            self.queue_waiting(source, &mut released);
+        } else {
             self.turns.push_back(source);
         }
-        released
+        if self.waiting == 0 {
+            return Some((frame, released));
+        }
+        if was_queued {
+            // Its room goes to the first that can use it, in the order of turns.
+            for turn in 0..self.turns.len() {
+                self.queue_waiting(self.turns[turn], &mut released);
+            }
+        } else {
+            // No room came free, but smaller frames may have waited behind this one.
+            self.queue_waiting(source, &mut released);
+        }
+        Some((frame, released))
     }
 
-    fn queue_waiting(&mut self, source: IpAddr, released: &mut Vec<oneshot::Sender<()>>) {
-        while let Some(entry) = self.sources.get(&source)
-            && let Some(first) = entry.waiting.front()
-            && self.has_room(entry.held, first.bytes)
+    /// Queue the waiting frames of `source`, up to the first without room.
+    fn queue_waiting(&mut self, source: IpAddr, released: &mut Vec<Release>) {
+        let Some(entry) = self.sources.get_mut(&source) else {
+            return;
+        };
+        while let Some(first) = entry.waiting.front()
+            && entry.held.has_room(first.bytes, self.share)
+            && self.held.has_room(first.bytes, self.limit)
+            && let Some(first) = entry.waiting.pop_front()
         {
-            let entry = self.source(source);
-            let Some(waiting) = entry.waiting.pop_front() else {
-                return;
-            };
-            let Waiting {
-                bytes,
-                frame,
-                connection,
-            } = waiting;
-            released.push(connection);
-            entry.queued.push_back((bytes, frame));
-            entry.held = entry.held.plus(Space::message(bytes));
-            self.held = self.held.plus(Space::message(bytes));
+            entry.held.add(first.bytes);
+            self.held.add(first.bytes);
+            self.waiting -= 1;
+            entry.queued.push_back((first.bytes, first.frame));
+            released.push(first.connection);
         }
     }
 
@@ -263,44 +212,25 @@ impl<T> Turns<T> {
     fn close(&mut self) {
         self.closed = true;
         self.held = Space::default();
+        self.waiting = 0;
         self.sources.clear();
         self.turns.clear();
+    }
+
+    #[cfg(test)]
+    fn is_clear(&self) -> bool {
+        self.held == Space::default()
+            && self.waiting == 0
+            && self.sources.is_empty()
+            && self.turns.is_empty()
     }
 }
 
 struct Frame {
     from: String,
-    body: Body,
+    message: TransportMessage,
     /// The frame counts as waiting until `recv` returns it.
     _waiting: WaitingFrame,
-}
-
-enum Body {
-    Message(TransportMessage),
-    /// As it arrived. A decoded copy beside it would need room of its own.
-    Payload(MessageKind, BytesMut),
-}
-
-/// The room of a frame while it is decoded.
-struct Room<'a> {
-    queue: &'a InboundQueue,
-    source: IpAddr,
-    bytes: usize,
-}
-
-impl Room<'_> {
-    /// Queue `frame` in this room.
-    fn fill(self, frame: Frame) {
-        self.queue.turns().push(self.source, self.bytes, frame);
-        std::mem::forget(self);
-    }
-}
-
-impl Drop for Room<'_> {
-    fn drop(&mut self) {
-        let released = self.queue.turns().release(self.source, self.bytes);
-        drop(released);
-    }
 }
 
 /// See the module text.
@@ -312,8 +242,6 @@ pub(super) struct InboundQueue {
     changed: Notify,
     /// Held by the one `recv` that waits for `changed`.
     receiving: tokio::sync::Mutex<()>,
-    /// Set before the waits end. Spares each message a lock.
-    closed: AtomicBool,
 }
 
 impl InboundQueue {
@@ -325,7 +253,6 @@ impl InboundQueue {
             })),
             changed: Notify::new(),
             receiving: tokio::sync::Mutex::new(()),
-            closed: AtomicBool::new(false),
         }
     }
 
@@ -333,60 +260,36 @@ impl InboundQueue {
         self.turns.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Hand over a frame from a connection of `address`, and wait until the
-    /// connection may read the next one. False means that the queue is closed. A
-    /// frame whose payload is malformed is dropped.
+    /// Hand over a message from a connection of `address`, and wait until the
+    /// connection may read the next frame. `bytes` is the size of the buffer that
+    /// the message keeps. False means that the queue is closed.
     pub async fn push(
         &self,
         address: IpAddr,
         from: &str,
-        frame: (MessageKind, BytesMut),
+        message: TransportMessage,
+        bytes: usize,
         waiting: WaitingFrame,
     ) -> bool {
-        if let Some(released) = self.accept(source_key(address), from, frame, waiting) {
-            // Ends when the sender is dropped, which is all that happens to it.
-            let _ = released.await;
-        }
-        !self.closed.load(Ordering::Relaxed)
-    }
-
-    /// Queue a frame, or let it wait for room until the result ends.
-    fn accept(
-        &self,
-        source: IpAddr,
-        from: &str,
-        (kind, payload): (MessageKind, BytesMut),
-        waiting: WaitingFrame,
-    ) -> Option<oneshot::Receiver<()>> {
-        let bytes = payload.len();
-        let frame = |body| Frame {
+        let frame = Frame {
             from: from.to_owned(),
-            body,
+            message,
             _waiting: waiting,
         };
-        let mut turns = self.turns();
-        if turns.closed {
-            return None;
-        }
-        if !turns.reserve(source, bytes) {
-            let released = turns.wait(source, bytes, frame(Body::Payload(kind, payload)));
-            drop(turns);
-            self.changed.notify_one();
-            return Some(released);
-        }
-        drop(turns);
-        let queue = self;
-        let room = Room {
-            queue,
-            source,
-            bytes,
+        let released = {
+            let mut turns = self.turns();
+            if turns.closed {
+                return false;
+            }
+            turns.add(source_key(address), bytes, frame)
         };
-        if let Ok(message) = deserialize_message(kind, &payload) {
-            drop(payload);
-            room.fill(frame(Body::Message(message)));
-            self.changed.notify_one();
-        }
-        None
+        self.changed.notify_one();
+        let Some(released) = released else {
+            return true;
+        };
+        // Ends when the sender is dropped, which is all that happens to it.
+        let _ = released.await;
+        !self.turns().closed
     }
 
     /// The next message with its sender, or `None` once the queue is closed. A
@@ -394,76 +297,38 @@ impl InboundQueue {
     pub async fn recv(&self) -> Option<(String, TransportMessage)> {
         let _receiving = self.receiving.lock().await;
         loop {
-            let mut _released = Vec::new();
             let next = {
                 let mut turns = self.turns();
                 if turns.closed {
                     return None;
                 }
-                let next = turns.next();
-                // A decoded message leaves with its caller.
-                if let Some(next) = &next
-                    && let (Body::Message(_), Left::Queue(bytes)) = (&next.frame.body, &next.from)
-                {
-                    _released = turns.release(next.source, *bytes);
-                }
-                next
+                turns.next()
             };
-            let Some(Next {
-                source,
-                frame,
-                from,
-            }) = next
-            else {
-                self.changed.notified().await;
-                continue;
-            };
-            let (kind, payload) = match frame.body {
-                Body::Message(message) => return Some((frame.from, message)),
-                Body::Payload(kind, payload) => (kind, payload),
-            };
-            // Both are held until the frame is decoded, so that nothing takes its
-            // place in memory before.
-            let queue = self;
-            let (_room, _connection) = match from {
-                Left::Queue(bytes) => {
-                    let room = Room {
-                        queue,
-                        source,
-                        bytes,
-                    };
-                    (Some(room), None)
-                }
-                Left::Connection(connection) => (None, Some(connection)),
-            };
-            let message = deserialize_message(kind, &payload);
-            drop(payload);
-            if let Ok(message) = message {
-                return Some((frame.from, message));
+            if let Some((frame, released)) = next {
+                drop(released);
+                return Some((frame.from, frame.message));
             }
+            self.changed.notified().await;
         }
     }
 
     /// Drop every frame, and end every call of `push` and `recv`.
     pub fn close(&self) {
-        self.closed.store(true, Ordering::Relaxed);
         self.turns().close();
         self.changed.notify_one();
     }
 
-    /// Queued messages, and frames that wait for room.
+    /// Queued frames, and frames that wait for room.
     #[cfg(test)]
     pub fn len(&self) -> (usize, usize) {
         let turns = self.turns();
-        let waiting = turns.sources.values().map(|s| s.waiting.len()).sum();
-        (turns.held.messages, waiting)
+        (turns.held.messages, turns.waiting)
     }
 
     /// Whether nothing is left of any source.
     #[cfg(test)]
     pub fn is_clear(&self) -> bool {
-        let turns = self.turns();
-        turns.held == Space::default() && turns.sources.is_empty() && turns.turns.is_empty()
+        self.turns().is_clear()
     }
 }
 

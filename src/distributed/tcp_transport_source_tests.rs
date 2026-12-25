@@ -172,6 +172,55 @@ async fn a_flood_of_one_source_lets_another_through() {
     }
 }
 
+/// Malformed frames end in the task of their connection, so they take neither room
+/// nor time from `recv`, and the connection goes on.
+#[tokio::test]
+async fn malformed_frames_never_reach_the_queue() {
+    use crate::distributed::tcp_frame::{encode_message_frame, finish_frame};
+    use tokio::io::AsyncWriteExt;
+    const MIB: usize = 1 << 20;
+    let server = TcpTransport::bind(TcpTransportConfig {
+        bind_address: "127.0.0.1:0".to_string(),
+        max_frame_size: MIB,
+        ..Default::default()
+    });
+    let server = server.await.unwrap();
+    // More than the queue holds. The name of the operation is not UTF-8, or too long.
+    let mut stream = TcpStream::connect(server.local_addr().unwrap())
+        .await
+        .unwrap();
+    let peer = stream.local_addr().unwrap().to_string();
+    let send = async {
+        for n in 0..8 {
+            let mut frame = vec![0xff; 9 + MIB];
+            if n % 2 == 0 {
+                frame[9..13].copy_from_slice(&100u32.to_be_bytes());
+            }
+            finish_frame(None, MessageKind::Control, &mut frame).unwrap();
+            stream.write_all(&frame).await.unwrap();
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), send)
+        .await
+        .expect("a malformed frame holds its connection up");
+    let arrived = async {
+        while server.received_from(&peer).bytes < 8 * MIB as u64 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), arrived)
+        .await
+        .expect("the frames did not arrive");
+    assert!(server.inbound.is_clear());
+
+    let (kind, mut frame) = encode_message_frame(&ping());
+    finish_frame(None, kind, &mut frame).unwrap();
+    stream.write_all(&frame).await.unwrap();
+    assert_eq!(received(&server).await, peer);
+    assert!(!server.received_from(&peer).waiting);
+    server.shutdown().await.unwrap();
+}
+
 /// Without a free file descriptor, in the process or on the host.
 #[cfg(unix)]
 const EXHAUSTED: [i32; 2] = [libc::EMFILE, libc::ENFILE];

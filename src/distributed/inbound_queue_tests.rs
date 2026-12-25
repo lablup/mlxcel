@@ -12,13 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
 
 use super::super::peer_progress::PeerProgress;
-use super::super::tcp_frame::serialize_message;
 use super::*;
+
+/// Every wait ends after this at the latest, so that a lost wakeup fails a test
+/// instead of hanging it.
+const LIMIT_OF_WAITS: Duration = Duration::from_secs(20);
+
+async fn soon<T>(what: &str, wait: impl Future<Output = T>) -> T {
+    let ended = tokio::time::timeout(LIMIT_OF_WAITS, wait).await;
+    ended.unwrap_or_else(|_| panic!("{what} never ended"))
+}
 
 fn source(n: u8) -> IpAddr {
     IpAddr::from([10, 0, 0, n])
@@ -29,37 +40,12 @@ const LIMIT: Space = Space {
     bytes: 200,
 };
 
-/// What a connection task does with its frame. The receiver is there while the
-/// frame waits.
-fn arrive(
-    turns: &mut Turns<u32>,
-    from: IpAddr,
-    bytes: usize,
-    id: u32,
-) -> Option<oneshot::Receiver<()>> {
-    if turns.reserve(from, bytes) {
-        turns.push(from, bytes, id);
-        return None;
-    }
-    Some(turns.wait(from, bytes, id))
-}
-
-/// What `recv` does.
 fn take(turns: &mut Turns<u32>) -> Option<u32> {
-    let next = turns.next()?;
-    if let Left::Queue(bytes) = next.from {
-        turns.release(next.source, bytes);
-    }
-    Some(next.frame)
+    turns.next().map(|(frame, _)| frame)
 }
 
 fn waits(released: &mut oneshot::Receiver<()>) -> bool {
     released.try_recv() == Err(oneshot::error::TryRecvError::Empty)
-}
-
-fn assert_clear<T>(turns: &Turns<T>) {
-    assert_eq!(turns.held, Space::default());
-    assert!(turns.sources.is_empty() && turns.turns.is_empty());
 }
 
 /// Each source with a frame gets one through per round.
@@ -67,17 +53,15 @@ fn assert_clear<T>(turns: &Turns<T>) {
 fn sources_take_turns() {
     let mut turns = Turns::new(LIMIT);
     let mut flood: Vec<_> = (0..20)
-        .filter_map(|id| arrive(&mut turns, source(1), 1, id))
+        .filter_map(|id| turns.add(source(1), 1, id))
         .collect();
     assert_eq!(flood.len(), 20 - 6);
-    arrive(&mut turns, source(2), 1, 100);
-    arrive(&mut turns, source(3), 1, 200);
-    arrive(&mut turns, source(2), 1, 101);
+    let _others = [(2, 100), (3, 200), (2, 101)].map(|(n, id)| turns.add(source(n), 1, id));
     let order: Vec<_> = std::iter::from_fn(|| take(&mut turns)).collect();
     assert_eq!(order[..7], [0, 100, 200, 1, 101, 2, 3]);
     assert_eq!(order[7..], (4..20).collect::<Vec<_>>());
     assert!(flood.iter_mut().all(|released| !waits(released)));
-    assert_clear(&turns);
+    assert!(turns.is_clear());
 }
 
 /// A source that comes back after each frame does not overtake the others.
@@ -85,13 +69,13 @@ fn sources_take_turns() {
 fn a_returning_source_takes_the_last_turn() {
     let mut turns = Turns::new(LIMIT);
     for n in 1..=3 {
-        arrive(&mut turns, source(n), 1, n.into());
+        assert!(turns.add(source(n), 1, n.into()).is_none());
     }
     let mut order = Vec::new();
     for _ in 0..6 {
         let id = take(&mut turns).unwrap();
         order.push(id);
-        arrive(&mut turns, source(id as u8), 1, id);
+        assert!(turns.add(source(id as u8), 1, id).is_none());
     }
     assert_eq!(order, [1, 2, 3, 1, 2, 3]);
 }
@@ -103,93 +87,78 @@ fn one_source_leaves_room_for_another() {
     for (bytes, fit) in [(1, 6), (50, 3), (100, 1)] {
         let mut turns = Turns::new(LIMIT);
         let mut late: Vec<_> = (0..10)
-            .filter_map(|id| arrive(&mut turns, source(1), bytes, id))
+            .filter_map(|id| turns.add(source(1), bytes, id))
             .collect();
         assert_eq!(turns.held.messages, fit);
         assert!(late.iter_mut().all(waits));
-        assert!(arrive(&mut turns, source(2), 50, 100).is_none());
-        // Room that comes free goes to the one that waited longest.
-        assert_eq!(take(&mut turns), Some(0));
-        assert_eq!(
-            late.iter_mut()
-                .filter_map(|w| (!waits(w)).then_some(()))
-                .count(),
-            1
-        );
-        assert!(!waits(&mut late[0]));
+        assert!(turns.add(source(2), 50, 100).is_none());
+        // Room that comes free goes to the one that waited longest, whose
+        // connection goes on once the result is dropped.
+        let (first, released) = turns.next().unwrap();
+        assert_eq!((first, released.len()), (0, 1));
+        assert!(late.iter_mut().all(waits));
+        drop(released);
+        assert!(!waits(&mut late[0]) && late[1..].iter_mut().all(waits));
         assert_eq!(turns.sources[&source(1)].held.messages, fit);
     }
 }
 
 /// A frame as large as allowed is received in its turn, though others hold too
 /// much for it to ever fit. Meanwhile it lets no later frame of its own source
-/// pass, and holds up no other source.
+/// pass, and holds up no other source. Those behind it that fit are queued as soon
+/// as it is gone.
 #[test]
 fn a_large_frame_needs_no_room_to_be_received() {
     let mut turns = Turns::new(LIMIT);
     for id in 0..3 {
-        arrive(&mut turns, source(1), 50, id);
+        assert!(turns.add(source(1), 50, id).is_none());
     }
-    let mut large = arrive(&mut turns, source(2), 100, 100).unwrap();
-    let mut behind = arrive(&mut turns, source(2), 1, 101).unwrap();
-    assert!(arrive(&mut turns, source(3), 1, 200).is_none());
+    let mut large = turns.add(source(2), 100, 100).unwrap();
+    let mut behind = turns.add(source(2), 1, 101).unwrap();
+    assert!(turns.add(source(3), 1, 200).is_none());
     assert_eq!(take(&mut turns), Some(0));
     // Keep the first source at its share.
-    arrive(&mut turns, source(1), 50, 3);
+    assert!(turns.add(source(1), 50, 3).is_none());
     assert!(waits(&mut large) && waits(&mut behind));
 
-    let next = turns.next().unwrap();
-    assert_eq!((next.source, next.frame), (source(2), 100));
-    // The connection reads on once the frame is out of its hands.
-    assert!(waits(&mut large));
-    assert!(matches!(next.from, Left::Connection(_)));
-    drop(next.from);
-    assert!(!waits(&mut large));
+    assert_eq!(take(&mut turns), Some(100));
+    assert!(!waits(&mut large) && !waits(&mut behind));
+    assert_eq!((turns.waiting, turns.held.messages), (0, 5));
 
     let rest: Vec<_> = std::iter::from_fn(|| take(&mut turns)).collect();
     assert_eq!(rest, [200, 1, 101, 2, 3]);
-    assert_clear(&turns);
+    assert!(turns.is_clear());
 }
 
-/// A frame that is decoded for the queue, or was taken from it and is not decoded
-/// yet, still has its room, and the source is kept until that is returned.
-#[test]
-fn room_counts_until_it_is_released() {
-    let mut turns = Turns::new(LIMIT);
-    assert!(turns.reserve(source(1), 100));
-    assert!(!turns.reserve(source(1), 100));
-    assert!(turns.next().is_none());
-    turns.push(source(1), 100, 1);
-    assert!(turns.next().is_some());
-    assert!(!turns.reserve(source(1), 100));
-    turns.release(source(1), 100);
-    assert_clear(&turns);
-}
-
-/// Closing releases every connection, and nothing that was under way comes back.
+/// Closing releases every connection and drops every frame.
 #[test]
 fn a_closed_queue_keeps_nothing() {
     let mut turns = Turns::new(LIMIT);
-    assert!(turns.reserve(source(1), 100));
-    let mut waiting = arrive(&mut turns, source(1), 100, 1).unwrap();
-    arrive(&mut turns, source(2), 1, 2);
+    assert!(turns.add(source(1), 100, 0).is_none());
+    let mut waiting = turns.add(source(1), 100, 1).unwrap();
+    assert!(turns.add(source(2), 1, 2).is_none());
     turns.close();
     assert!(!waits(&mut waiting));
-    turns.push(source(1), 100, 3);
-    turns.release(source(2), 1);
-    assert_clear(&turns);
+    assert!(turns.is_clear());
 }
 
 const MAX_FRAME: usize = 1000;
 
-fn message(id: usize, bytes: usize) -> TransportMessage {
+fn message(id: impl ToString) -> TransportMessage {
     TransportMessage::Control {
         operation: id.to_string(),
-        payload: Bytes::from(vec![0; bytes]),
+        payload: Bytes::new(),
     }
 }
 
-/// `push` as a connection task calls it.
+fn id<T: std::str::FromStr<Err: std::fmt::Debug>>(message: TransportMessage) -> T {
+    match message {
+        TransportMessage::Control { operation, .. } => operation.parse().unwrap(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// `push` as the task of the only connection of source `n` calls it.
 async fn push(
     queue: &InboundQueue,
     progress: &PeerProgress,
@@ -198,18 +167,48 @@ async fn push(
     bytes: usize,
 ) -> bool {
     let peer = source(n).to_string();
-    let (kind, payload) = serialize_message(&message(id, bytes));
     let waiting = progress.connect(&peer).frame(0);
-    let frame = (kind, BytesMut::from(&payload[..]));
-    queue.push(source(n), &peer, frame, waiting).await
+    queue
+        .push(source(n), &peer, message(id), bytes, waiting)
+        .await
 }
 
 async fn received(queue: &InboundQueue) -> usize {
-    let next = tokio::time::timeout(Duration::from_secs(20), queue.recv());
-    match next.await.expect("nothing to receive") {
-        Some((_, TransportMessage::Control { operation, .. })) => operation.parse().unwrap(),
-        other => panic!("{other:?}"),
+    let next = soon("recv", queue.recv()).await;
+    id(next.expect("the queue closed").1)
+}
+
+/// The queue counts a source like the connection limits do: an IPv6 host has a
+/// whole /64, and an IPv4 address can arrive mapped to IPv6.
+#[tokio::test]
+async fn addresses_of_one_source_share_its_turns() {
+    let queue = InboundQueue::new(MAX_FRAME);
+    let progress = PeerProgress::default();
+    for (order, address) in [
+        "2001:db8::1",
+        "2001:db8::2:1",
+        "::ffff:10.0.0.1",
+        "10.0.0.1",
+        "2001:db8:0:1::1",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let waiting = progress.connect(address).frame(0);
+        let push = queue.push(
+            address.parse().unwrap(),
+            address,
+            message(order),
+            1,
+            waiting,
+        );
+        assert!(soon("push", push).await);
     }
+    let mut order = Vec::new();
+    for _ in 0..5 {
+        order.push(received(&queue).await);
+    }
+    assert_eq!(order, [0, 2, 4, 1, 3]);
 }
 
 /// Cancelled calls of `recv` lose no frame and no turn, and several at once share
@@ -223,8 +222,8 @@ async fn a_cancelled_receive_loses_nothing() {
             let wait = tokio::time::timeout(Duration::from_millis(quiet), queue.recv());
             assert!(wait.await.is_err());
         }
-        assert!(push(&queue, &progress, 1, 2 * id, 1).await);
-        assert!(push(&queue, &progress, 2, 2 * id + 1, 1).await);
+        assert!(soon("push", push(&queue, &progress, 1, 2 * id, 1)).await);
+        assert!(soon("push", push(&queue, &progress, 2, 2 * id + 1, 1)).await);
         let (one, two) = tokio::join!(received(&queue), received(&queue));
         assert_eq!((one, two), (2 * id, 2 * id + 1));
         assert!(queue.is_clear());
@@ -238,8 +237,8 @@ async fn a_frame_without_room_counts_and_survives_its_connection() {
     let queue = InboundQueue::new(MAX_FRAME);
     let progress = PeerProgress::default();
     let peer = source(1).to_string();
-    assert!(push(&queue, &progress, 1, 0, MAX_FRAME - 5).await);
-    let second = push(&queue, &progress, 1, 1, MAX_FRAME - 5);
+    assert!(soon("push", push(&queue, &progress, 1, 0, MAX_FRAME)).await);
+    let second = push(&queue, &progress, 1, 1, MAX_FRAME);
     let second = tokio::time::timeout(Duration::from_millis(20), second);
     assert!(second.await.is_err());
     assert_eq!(queue.len(), (1, 1));
@@ -250,28 +249,17 @@ async fn a_frame_without_room_counts_and_survives_its_connection() {
     assert!(queue.is_clear());
 }
 
-/// A malformed payload costs its connection nothing and is never received, with
-/// room and without.
+/// A `recv` that already waits wakes up for a frame that no queue could hold.
 #[tokio::test]
-async fn malformed_frames_are_skipped() {
+async fn a_frame_without_room_wakes_the_receiver() {
     let queue = InboundQueue::new(MAX_FRAME);
     let progress = PeerProgress::default();
-    let malformed = |bytes: usize| {
-        let waiting = progress.connect("x").frame(0);
-        let frame = (MessageKind::Control, BytesMut::from(&vec![0xff; bytes][..]));
-        queue.push(source(1), "x", frame, waiting)
-    };
-    assert!(malformed(MAX_FRAME).await);
-    assert!(queue.is_clear());
-    assert!(push(&queue, &progress, 1, 0, MAX_FRAME - 5).await);
-    let receive = async {
-        assert_eq!(received(&queue).await, 0);
-        assert_eq!(received(&queue).await, 1);
-    };
-    let (skipped, (), last) = tokio::join!(malformed(MAX_FRAME), receive, async {
-        push(&queue, &progress, 1, 1, MAX_FRAME - 5).await
-    });
-    assert!(skipped && last);
+    let (first, pushed) = tokio::join!(
+        biased;
+        received(&queue),
+        soon("push", push(&queue, &progress, 1, 7, 3 * MAX_FRAME))
+    );
+    assert!(first == 7 && pushed);
     assert!(queue.is_clear());
 }
 
@@ -280,20 +268,147 @@ async fn malformed_frames_are_skipped() {
 async fn closing_ends_every_wait() {
     let queue = InboundQueue::new(MAX_FRAME);
     let progress = PeerProgress::default();
-    let (one, two, ()) = tokio::join!(queue.recv(), queue.recv(), async {
+    let both = async { tokio::join!(queue.recv(), queue.recv()) };
+    let ((one, two), ()) = tokio::join!(soon("recv", both), async {
         tokio::task::yield_now().await;
         queue.close();
     });
     assert!(one.is_none() && two.is_none());
 
     let queue = InboundQueue::new(MAX_FRAME);
-    assert!(push(&queue, &progress, 1, 0, MAX_FRAME - 5).await);
-    let (went_on, ()) = tokio::join!(push(&queue, &progress, 1, 1, MAX_FRAME - 5), async {
+    assert!(soon("push", push(&queue, &progress, 1, 0, MAX_FRAME)).await);
+    let second = soon("push", push(&queue, &progress, 1, 1, MAX_FRAME));
+    let (went_on, ()) = tokio::join!(second, async {
         tokio::task::yield_now().await;
         assert_eq!(queue.len(), (1, 1));
         queue.close();
     });
     assert!(!went_on && queue.is_clear());
     assert!(!progress.received_from(&source(1).to_string()).waiting);
-    assert!(!push(&queue, &progress, 1, 2, 1).await);
+    assert!(!soon("push", push(&queue, &progress, 1, 2, 1)).await);
+}
+
+/// A task that hands over frames of connection `c`, which are `(c, sequence)`,
+/// until the queue closes or `frames` are through.
+fn connection(
+    queue: &Arc<InboundQueue>,
+    progress: &PeerProgress,
+    c: usize,
+    frames: usize,
+) -> tokio::task::JoinHandle<()> {
+    let (queue, progress) = (Arc::clone(queue), progress.clone());
+    tokio::spawn(async move {
+        let peer = c.to_string();
+        let connection = progress.connect(&peer);
+        for sequence in 0..frames {
+            let bytes = [1, 1, 1, 300, 900][(sequence * 7 + c) % 5];
+            let message = message(c * 1_000_000 + sequence);
+            let frame = connection.frame(0);
+            let address = source((c % 5) as u8);
+            if !queue.push(address, &peer, message, bytes, frame).await {
+                return;
+            }
+        }
+    })
+}
+
+/// On several threads, with receivers that give up at any point, every frame
+/// arrives once and in the order of its connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_connections_lose_and_reorder_nothing() {
+    const CONNECTIONS: usize = 16;
+    const FRAMES: usize = 200;
+    for _ in 0..20 {
+        let queue = Arc::new(InboundQueue::new(MAX_FRAME));
+        let progress = PeerProgress::default();
+        let connections: Vec<_> = (0..CONNECTIONS)
+            .map(|c| connection(&queue, &progress, c, FRAMES))
+            .collect();
+        let mut seen = HashMap::<usize, usize>::new();
+        for n in 0..CONNECTIONS * FRAMES {
+            let next = loop {
+                if n % 3 > 0 {
+                    break received(&queue).await;
+                }
+                tokio::select! {
+                    biased;
+                    next = queue.recv() => break id(next.unwrap().1),
+                    () = tokio::task::yield_now() => {}
+                }
+            };
+            let (c, sequence) = (next / 1_000_000, next % 1_000_000);
+            let expected = seen.entry(c).or_default();
+            assert_eq!(*expected, sequence, "connection {c}");
+            *expected += 1;
+        }
+        for connection in connections {
+            soon("a connection", connection).await.unwrap();
+        }
+        assert!(queue.is_clear());
+    }
+}
+
+/// A frame that comes just as `recv` finds the queue empty still wakes it, though no
+/// other frame follows. The gap is a few nanoseconds wide, so this tries often, with
+/// the frame a little later each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frame_in_the_last_moment_wakes_the_receiver() {
+    const FRAMES: usize = 20_000;
+    let queue = Arc::new(InboundQueue::new(MAX_FRAME));
+    let taken = Arc::new(AtomicUsize::new(0));
+    let receiver = {
+        let (queue, taken) = (Arc::clone(&queue), Arc::clone(&taken));
+        tokio::spawn(async move {
+            while queue.recv().await.is_some() {
+                taken.fetch_add(1, Ordering::Release);
+            }
+        })
+    };
+    let progress = PeerProgress::default();
+    let connection = progress.connect("x");
+    let mut start = std::time::Instant::now();
+    for n in 0..FRAMES {
+        while taken.load(Ordering::Acquire) < n {
+            assert!(start.elapsed() < LIMIT_OF_WAITS, "frame {n} never arrived");
+            std::hint::spin_loop();
+        }
+        for _ in 0..n % 100 {
+            std::hint::spin_loop();
+        }
+        start = std::time::Instant::now();
+        let push = queue.push(source(1), "x", message(n), 1, connection.frame(0));
+        assert!(push.await);
+    }
+    queue.close();
+    soon("recv", receiver).await.unwrap();
+}
+
+/// A queue that closes at any moment ends every call and keeps nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_under_load_leaves_nothing() {
+    for round in 0..100 {
+        let queue = Arc::new(InboundQueue::new(MAX_FRAME));
+        let progress = PeerProgress::default();
+        let taken = Arc::new(AtomicUsize::new(0));
+        let mut tasks: Vec<_> = (0..12)
+            .map(|c| connection(&queue, &progress, c, 10_000))
+            .collect();
+        for _ in 0..3 {
+            let (queue, taken) = (Arc::clone(&queue), Arc::clone(&taken));
+            tasks.push(tokio::spawn(async move {
+                while queue.recv().await.is_some() {
+                    taken.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+        }
+        while taken.load(Ordering::Relaxed) < round {
+            tokio::task::yield_now().await;
+        }
+        queue.close();
+        for task in tasks {
+            soon("a task", task).await.unwrap();
+        }
+        assert!(queue.is_clear());
+        assert!((0..12).all(|c| !progress.received_from(&c.to_string()).waiting));
+    }
 }

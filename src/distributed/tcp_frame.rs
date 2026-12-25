@@ -353,56 +353,68 @@ pub(crate) fn serialize_message(msg: &TransportMessage) -> (MessageKind, Vec<u8>
     (kind, frame[FRAME_HEADER_LEN..].to_vec())
 }
 
+/// The longest `tensor_id` or `operation` that a node accepts, in bytes. The
+/// longest one in use, the tag of a KV handoff, has 85.
+const MAX_NAME: usize = 1024;
+/// The most dimensions of a tensor that a node accepts. Real shapes have a few.
+const MAX_DIMENSIONS: usize = 64;
+
+/// Split the next big-endian `u32` off `rest`.
+fn take_u32(rest: &mut Bytes, what: &str) -> Result<usize> {
+    if rest.len() < 4 {
+        anyhow::bail!("message too short for the {what}");
+    }
+    let value = rest.split_to(4);
+    Ok(u32::from_be_bytes(value[..].try_into()?) as usize)
+}
+
+/// Split a name with its length off `rest`, as a copy.
+fn take_name(rest: &mut Bytes, what: &str) -> Result<String> {
+    let len = take_u32(rest, what)?;
+    if len > MAX_NAME {
+        anyhow::bail!("{what} of {len} bytes, the limit is {MAX_NAME}");
+    }
+    if rest.len() < len {
+        anyhow::bail!("message too short for the {what}");
+    }
+    let name = rest.split_to(len);
+    let name = std::str::from_utf8(&name).with_context(|| format!("invalid {what}"))?;
+    Ok(name.to_owned())
+}
+
 /// Deserialize a [`TransportMessage`] from a raw payload and its kind tag.
-pub(crate) fn deserialize_message(kind: MessageKind, payload: &[u8]) -> Result<TransportMessage> {
+///
+/// The bytes of the message are a view of `payload`, not a copy, and can start at
+/// any address. The view keeps the whole buffer alive, which is larger by the
+/// header only: the limits above bound it, and are checked before anything is
+/// allocated.
+pub(crate) fn deserialize_message(kind: MessageKind, payload: Bytes) -> Result<TransportMessage> {
+    let mut rest = payload;
     match kind {
         MessageKind::TensorData => {
-            if payload.len() < 4 {
-                anyhow::bail!("tensor message too short for id length");
+            let tensor_id = take_name(&mut rest, "tensor id")?;
+            let dimensions = take_u32(&mut rest, "shape")?;
+            if dimensions > MAX_DIMENSIONS {
+                anyhow::bail!("tensor of {dimensions} dimensions, the limit is {MAX_DIMENSIONS}");
             }
-            let id_len = u32::from_be_bytes(payload[..4].try_into()?) as usize;
-            let pos = 4;
-            if payload.len() < pos + id_len + 4 {
-                anyhow::bail!("tensor message too short for id + shape length");
+            if rest.len() < dimensions * 8 {
+                anyhow::bail!("message too short for the shape");
             }
-            let tensor_id = String::from_utf8(payload[pos..pos + id_len].to_vec())
-                .context("invalid tensor id")?;
-            let pos = pos + id_len;
-            let ndims = u32::from_be_bytes(payload[pos..pos + 4].try_into()?) as usize;
-            let pos = pos + 4;
-            if payload.len() < pos + ndims * 8 {
-                anyhow::bail!("tensor message too short for shape");
-            }
-            let mut shape = Vec::with_capacity(ndims);
-            for i in 0..ndims {
-                let offset = pos + i * 8;
-                let dim = u64::from_be_bytes(payload[offset..offset + 8].try_into()?) as usize;
-                shape.push(dim);
-            }
-            let data_start = pos + ndims * 8;
-            let data = Bytes::copy_from_slice(&payload[data_start..]);
+            let shape = rest.split_to(dimensions * 8);
+            let (shape, _) = shape.as_chunks::<8>();
             Ok(TransportMessage::TensorData {
                 tensor_id,
-                shape,
-                data,
+                shape: shape
+                    .iter()
+                    .map(|dim| u64::from_be_bytes(*dim) as usize)
+                    .collect(),
+                data: rest,
             })
         }
-        MessageKind::Control => {
-            if payload.len() < 4 {
-                anyhow::bail!("control message too short for operation length");
-            }
-            let op_len = u32::from_be_bytes(payload[..4].try_into()?) as usize;
-            if payload.len() < 4 + op_len {
-                anyhow::bail!("control message too short for operation");
-            }
-            let operation =
-                String::from_utf8(payload[4..4 + op_len].to_vec()).context("invalid operation")?;
-            let data = Bytes::copy_from_slice(&payload[4 + op_len..]);
-            Ok(TransportMessage::Control {
-                operation,
-                payload: data,
-            })
-        }
+        MessageKind::Control => Ok(TransportMessage::Control {
+            operation: take_name(&mut rest, "operation")?,
+            payload: rest,
+        }),
         _ => anyhow::bail!("unexpected message kind for deserialization: {kind:?}"),
     }
 }
