@@ -188,16 +188,20 @@ fn fused_moe_nvfp4_rejects_bad_inputs_before_device_checks() {
         err_text(moe_call(&a, 2)).contains("invalid input"),
         "activation 2"
     );
-    let a = moe_args(1, 1025, 1, 32, 16);
+    let a = moe_args(1, 1025, 1, 64, 64);
     assert!(
         err_text(moe_call(&a, 0)).contains("invalid input"),
         "E = 1025"
     );
-    let a = moe_args(t, e, k, h, 24);
-    assert!(
-        err_text(moe_call(&a, 0)).contains("invalid input"),
-        "I = 24"
-    );
+    // Multiples of 16 that the kernels refuse must fail here, where the caller
+    // can still fall back, and not when the graph is evaluated.
+    for (h, i) in [(h, 24), (h, 80), (80, i)] {
+        let a = moe_args(t, e, k, h, i);
+        assert!(
+            err_text(moe_call(&a, 0)).contains("invalid input"),
+            "H = {h}, I = {i}"
+        );
+    }
 }
 
 /// Quantize [E, N, Kd] f32 weights to NVFP4 per expert; returns the packed
