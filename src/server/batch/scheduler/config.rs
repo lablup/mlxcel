@@ -860,10 +860,12 @@ impl BatchScheduler {
         self
     }
 
-    /// Release what the startup exactness probes left behind, so the first
-    /// request runs on the allocator state of a server without a drafter
-    /// (issue #4420): the probe chains a row-window target keeps, then the
-    /// allocator's cache of the buffers the probes freed.
+    /// Release what the startup exactness probes left behind (issue #4420):
+    /// the probe chains a row-window target keeps, then the allocator's cache
+    /// of the buffers the probes freed. A fresh CUDA start that runs the
+    /// startup memory plan has cleared that cache after the load, so the
+    /// first request runs on the allocator state of a server without a
+    /// drafter.
     ///
     /// The cache matters for the bytes, not only for memory. On GB10 the
     /// cuDNN engine that serves the one-row decode attention from 256 cached
@@ -875,8 +877,19 @@ impl BatchScheduler {
     /// `MLXCEL_SDPA_DETERMINISTIC=1` the two agreed without it.
     ///
     /// Only the cache of freed buffers goes: arrays still referenced (the
-    /// weights, an accepted dispatch's state) keep their buffers. The clear
-    /// is process-wide, as the idle-sleep and worker-exit clears are.
+    /// weights, an accepted dispatch's state, a captured decode step) keep
+    /// their buffers, and MLX returns a buffer to the cache only after the
+    /// GPU work that used it has completed. The clear is process-wide, as the
+    /// idle-sleep and worker-exit clears are: in a router process it also
+    /// drops the cached buffers of the other loaded models, and it cannot
+    /// break a CUDA graph capture on another worker's thread (MLX captures
+    /// in thread-local mode).
+    ///
+    /// An idle-sleep wake reruns this with the verdicts memoized, so no
+    /// probe runs and the clear drops what the reload freed. A server
+    /// without a drafter keeps those buffers after a wake, because the
+    /// memory plan does not rerun; the two were compared on fresh servers
+    /// only.
     ///
     /// Used by: [`Self::with_mtp_policy`] (after its probes, whenever a
     /// speculative dispatch was attached) and [`Self::with_speculative_dispatch`]
@@ -884,10 +897,14 @@ impl BatchScheduler {
     fn release_startup_probe_buffers(&self) {
         crate::server::batch::dflash_batched_width::release_probe_chains(self.engine.model());
         let cached_bytes = mlxcel_core::memory::cache_memory();
+        let started = std::time::Instant::now();
         mlxcel_core::memory::clear_cache();
+        // The cache also holds what the load freed, and only that after an
+        // idle-sleep wake, so the bytes are not attributed to the probes.
         tracing::debug!(
             cached_bytes,
-            "released the allocator cache the startup exactness probes filled"
+            elapsed_us = started.elapsed().as_micros() as u64,
+            "cleared the allocator cache before serving (startup exactness probes, issue #4420)"
         );
     }
 
