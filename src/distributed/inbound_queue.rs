@@ -208,13 +208,15 @@ impl<T> Turns<T> {
         }
     }
 
-    /// Drop every frame, which lets all connections go on, and take no more.
-    fn close(&mut self) {
+    /// Give up every frame, and take no more. The connections go on when the
+    /// result is dropped, best without a lock: it can be large.
+    #[must_use]
+    fn close(&mut self) -> HashMap<IpAddr, Source<T>> {
         self.closed = true;
         self.held = Space::default();
         self.waiting = 0;
-        self.sources.clear();
         self.turns.clear();
+        std::mem::take(&mut self.sources)
     }
 
     #[cfg(test)]
@@ -314,8 +316,9 @@ impl InboundQueue {
 
     /// Drop every frame, and end every call of `push` and `recv`.
     pub fn close(&self) {
-        self.turns().close();
+        let frames = self.turns().close();
         self.changed.notify_one();
+        drop(frames);
     }
 
     /// Queued frames, and frames that wait for room.

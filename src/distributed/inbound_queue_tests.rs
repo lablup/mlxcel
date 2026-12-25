@@ -137,7 +137,7 @@ fn a_closed_queue_keeps_nothing() {
     assert!(turns.add(source(1), 100, 0).is_none());
     let mut waiting = turns.add(source(1), 100, 1).unwrap();
     assert!(turns.add(source(2), 1, 2).is_none());
-    turns.close();
+    drop(turns.close());
     assert!(!waits(&mut waiting));
     assert!(turns.is_clear());
 }
@@ -350,16 +350,19 @@ async fn concurrent_connections_lose_and_reorder_nothing() {
             .collect();
         let mut seen = HashMap::<usize, usize>::new();
         for n in 0..CONNECTIONS * FRAMES {
-            let next = loop {
-                if n % 3 > 0 {
-                    break received(&queue).await;
-                }
-                tokio::select! {
-                    biased;
-                    next = queue.recv() => break id(next.unwrap().1),
-                    () = tokio::task::yield_now() => {}
+            let next = async {
+                loop {
+                    if n % 3 > 0 {
+                        break received(&queue).await;
+                    }
+                    tokio::select! {
+                        biased;
+                        next = queue.recv() => break id(next.unwrap().1),
+                        () = tokio::task::yield_now() => {}
+                    }
                 }
             };
+            let next: usize = soon("a frame", next).await;
             let (c, sequence) = (next / 1_000_000, next % 1_000_000);
             let expected = seen.entry(c).or_default();
             assert_eq!(*expected, sequence, "connection {c}");

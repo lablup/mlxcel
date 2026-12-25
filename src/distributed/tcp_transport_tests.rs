@@ -303,7 +303,8 @@ async fn shutdown_ends_a_connection_that_waits_for_the_budget() {
     settle(async || server.inbound.len() == (1, 1)).await;
     server.shutdown().await.unwrap();
     assert!(server.inbound.is_clear());
-    assert!(server.recv().await.is_err());
+    let after = tokio::time::timeout(std::time::Duration::from_secs(10), server.recv());
+    assert!(after.await.expect("recv still waits").is_err());
     // Every connection task holds the queue.
     let ended = async {
         while Arc::strong_count(&server.inbound) > 1 {

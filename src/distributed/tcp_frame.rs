@@ -314,6 +314,8 @@ pub(crate) fn finish_frame(
 /// Encode a [`TransportMessage`] straight into a prepared frame: the frame
 /// kind plus a buffer holding the reserved header and the payload, with
 /// [`MAX_TAG_LEN`] spare bytes, for [`ProtectedStream::write_prepared_frame`].
+///
+/// The receiver drops a message above [`MAX_NAME`] or [`MAX_DIMENSIONS`].
 pub(crate) fn encode_message_frame(msg: &TransportMessage) -> (MessageKind, Vec<u8>) {
     match msg {
         TransportMessage::TensorData {
@@ -323,6 +325,7 @@ pub(crate) fn encode_message_frame(msg: &TransportMessage) -> (MessageKind, Vec<
         } => {
             // Format: [tensor_id_len: u32][tensor_id][shape_dims: u32][shape...][data]
             let id_bytes = tensor_id.as_bytes();
+            debug_assert!(id_bytes.len() <= MAX_NAME && shape.len() <= MAX_DIMENSIONS);
             let mut buf = prepared_frame(4 + id_bytes.len() + 4 + shape.len() * 8 + data.len());
             buf.extend_from_slice(&(id_bytes.len() as u32).to_be_bytes());
             buf.extend_from_slice(id_bytes);
@@ -335,6 +338,7 @@ pub(crate) fn encode_message_frame(msg: &TransportMessage) -> (MessageKind, Vec<
         }
         TransportMessage::Control { operation, payload } => {
             let op_bytes = operation.as_bytes();
+            debug_assert!(op_bytes.len() <= MAX_NAME);
             let mut buf = prepared_frame(4 + op_bytes.len() + payload.len());
             buf.extend_from_slice(&(op_bytes.len() as u32).to_be_bytes());
             buf.extend_from_slice(op_bytes);
