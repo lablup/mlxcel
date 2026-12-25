@@ -1198,8 +1198,8 @@ pub(crate) struct FinalizeOutcome {
     /// an error, and its model state does not run past the committed tokens
     /// (see [`finalize_burst_stream`]).
     pub(crate) healthy_finish: bool,
-    /// The index in `generated_tokens` of the first token the thinking budget
-    /// put in place of the model's. From there on the state holds other tokens
+    /// The index in `generated_tokens` of the first token the thinking budget,
+    /// or a `reasoning_end` request, put in place of the model's. From there on the state holds other tokens
     /// than the committed ones, so no prompt-cache key may reach it
     /// ([`BurstStreamState::replaced_at`]).
     pub(crate) replaced_at: Option<usize>,
@@ -2439,7 +2439,7 @@ fn run_dflash_burst(
 /// is an inherent property of Option-B burst dispatch and is documented on
 /// [`should_burst_for_sequence`]. It also means that the model state holds the
 /// token the model produced where the committed stream holds the forced one, so
-/// a prompt-cache entry of such a stream ends before that token
+/// no prompt-cache entry of such a stream reaches that token
 /// ([`BurstStreamState::replaced_at`]).
 pub(crate) fn apply_burst_thinking_budget(
     thinking: &mut crate::server::thinking_budget::ThinkingState,
@@ -2497,8 +2497,8 @@ pub(super) fn observe_round(
 /// (issue #734).
 ///
 /// The run-to-completion burst streams each round's tokens from inside its
-/// round loop ([`burst_observer`]); the tick-cooperative MTP slice streams
-/// them across scheduler ticks. Both paths drive the same three helpers
+/// round loop ([`burst_observer`], or [`BurstWindow::observer`] in a batched
+/// window); the tick-cooperative MTP slice streams them across scheduler ticks. Both paths drive the same three helpers
 /// ([`begin_burst_stream`], [`stream_burst_tokens`] once per round, and
 /// [`finalize_burst_stream`]), so the client-visible event stream, the
 /// thinking-budget enforcement, and the finish classification are

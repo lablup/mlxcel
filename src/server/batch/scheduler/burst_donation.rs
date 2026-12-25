@@ -84,9 +84,9 @@ impl BatchScheduler {
     /// runs over caches of its own, so its pool entry reads offset 0 and the
     /// donation below is declined (issue #4401).
     ///
-    /// `replaced_at` is the first of `generated_tokens` that the thinking budget
-    /// put in place of the model's token, so the state holds another one there
-    /// (issue #4453). A snapshot family then stores nothing: a snapshot carries
+    /// `replaced_at` is the first of `generated_tokens` that the thinking budget,
+    /// or a `reasoning_end` request, put in place of the model's token, so the
+    /// state holds another one there (issue #4453). A snapshot family then stores nothing: a snapshot carries
     /// the whole state. Detached KV is stored under the tokens before the
     /// replaced one, as adoption cuts it to the matched length; without that a
     /// family that stores no entry during its prefill (Gemma 4) would prefill

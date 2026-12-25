@@ -22,6 +22,9 @@
 //! they do not hold. The tiny Gemma 3 cannot run a burst, so these tests stop
 //! a classic request mid-decode, take it out of the batch and hand it to
 //! [`BatchScheduler::finish_speculative_b1`] the way a burst finish does.
+//!
+//! The tests of a replaced token (issue #4453) run real bursts, on a tiny
+//! Mellum and a tiny Gemma 4, with a thinking budget that forces `</think>`.
 
 use super::scheduler_burst_cancel_tests::{
     Leaving, TickSlice, WrongDrafter, enqueue_chat, result, tick,
