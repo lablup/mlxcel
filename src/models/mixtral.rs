@@ -26,7 +26,7 @@ use crate::models::switch_layers::SwitchGLU;
 use mlxcel_core::batched_decode::{SplitAttention, SplitAttentionShape, forward_split_attention};
 use mlxcel_core::cache::BatchedAttentionMetadata;
 use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode};
-use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
+use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear, check_head_geometry};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 use serde::Deserialize;
@@ -380,14 +380,30 @@ impl Attention {
         let group_size = args.group_size();
         let bits = args.bits();
 
-        let q_proj =
-            UnifiedLinear::from_weights(weights, &format!("{}.q_proj", prefix), group_size, bits)?;
-        let k_proj =
-            UnifiedLinear::from_weights(weights, &format!("{}.k_proj", prefix), group_size, bits)?;
-        let v_proj =
-            UnifiedLinear::from_weights(weights, &format!("{}.v_proj", prefix), group_size, bits)?;
-        let o_proj =
-            UnifiedLinear::from_weights(weights, &format!("{}.o_proj", prefix), group_size, bits)?;
+        let hidden_size = args.hidden_size;
+        let q_width = args.num_attention_heads.saturating_mul(args.head_dim());
+        let kv_width = args.num_kv_heads().saturating_mul(args.head_dim());
+        let as_i32 = |n: usize| i32::try_from(n).unwrap_or(0);
+        check_head_geometry(
+            prefix,
+            as_i32(args.num_attention_heads),
+            as_i32(args.num_kv_heads()),
+            as_i32(args.head_dim()),
+        )?;
+        let load = |leaf: &str, in_features: usize, out_features: usize| {
+            UnifiedLinear::from_weights_with_shape(
+                weights,
+                &format!("{prefix}.{leaf}"),
+                group_size,
+                bits,
+                in_features,
+                out_features,
+            )
+        };
+        let q_proj = load("q_proj", hidden_size, q_width)?;
+        let k_proj = load("k_proj", hidden_size, kv_width)?;
+        let v_proj = load("v_proj", hidden_size, kv_width)?;
+        let o_proj = load("o_proj", q_width, hidden_size)?;
 
         let head_dim = args.head_dim() as i32;
 
@@ -619,8 +635,14 @@ impl MixtralModel {
         let bits = args.bits();
 
         // Load quantized embedding
-        let embed_tokens =
-            UnifiedEmbedding::from_weights(weights, "model.embed_tokens", group_size, bits)?;
+        let embed_tokens = UnifiedEmbedding::from_weights_with_shape(
+            weights,
+            "model.embed_tokens",
+            group_size,
+            bits,
+            args.vocab_size,
+            args.hidden_size,
+        )?;
 
         // Load layers
         let mut layers = Vec::with_capacity(args.num_hidden_layers);
@@ -635,8 +657,12 @@ impl MixtralModel {
 
         // Load LM head (optional when tie_word_embeddings is true)
         let lm_head = if !args.tie_word_embeddings {
-            Some(UnifiedLinear::from_weights(
-                weights, "lm_head", group_size, bits,
+            Some(UnifiedLinear::from_weights_with_input_width(
+                weights,
+                "lm_head",
+                group_size,
+                bits,
+                args.hidden_size,
             )?)
         } else {
             None
@@ -658,11 +684,12 @@ impl SparseMoeBlock {
         args: &ModelArgs,
         prefix: &str,
     ) -> Result<Self, String> {
-        let router = UnifiedLinear::from_weights(
+        let router = UnifiedLinear::from_weights_with_input_width(
             weights,
             &format!("{}.gate", prefix),
             args.group_size(),
             args.bits(),
+            args.hidden_size,
         )?;
 
         // Mixtral stores its experts under the w1/w2/w3 convention at
@@ -679,6 +706,37 @@ impl SparseMoeBlock {
             // gate=w1, up=w3, down=w2, the rule the OpenXLA restack reads too.
             mlxcel_model_spec::expert_layout::MIXTRAL_EXPERT_LEAVES,
         )?;
+        // The label follows the layout the file stores its experts in.
+        let stacked = format!("{prefix}.switch_mlp");
+        let label = if weights.contains_key(&format!("{stacked}.w1.weight")) {
+            stacked
+        } else {
+            format!("{prefix}.experts.*")
+        };
+        experts.check_shapes(
+            &label,
+            mlxcel_model_spec::expert_layout::MIXTRAL_EXPERT_LEAVES,
+            args.hidden_size,
+            args.intermediate_size,
+        )?;
+        // A router with more rows than there are experts selects one past the
+        // end of the stack, and one with fewer never uses the rest. Compared
+        // with the stack, because nothing reads `num_local_experts`.
+        let (_, routed) = router.logical_widths();
+        if experts.num_experts() != routed {
+            return Err(format!(
+                "{prefix}.gate.weight: the router scores {routed} experts, but the checkpoint has \
+                 {} under {prefix}",
+                experts.num_experts()
+            ));
+        }
+        if !(1..=usize::try_from(routed).unwrap_or(0)).contains(&args.num_experts_per_tok) {
+            return Err(format!(
+                "{prefix}: config.json selects {} experts per token (num_experts_per_tok), but the \
+                 router scores {routed}",
+                args.num_experts_per_tok
+            ));
+        }
 
         Ok(Self {
             router,

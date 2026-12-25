@@ -15,7 +15,7 @@
 use bytes::Bytes;
 
 use super::*;
-use crate::distributed::tcp_frame::serialize_message;
+use crate::distributed::tcp_frame::{deserialize_message, serialize_message};
 use crate::distributed::transport::{Transport, TransportBackend, TransportMessage};
 
 #[tokio::test]
@@ -169,7 +169,6 @@ async fn settle(ready: impl AsyncFn() -> bool) {
 /// none is lost or reordered.
 #[tokio::test]
 async fn unreceived_frames_stay_inside_the_byte_budget() {
-    // Not a multiple of the budget's unit.
     const FRAME: usize = 100_001;
     let (server, client, address) = small_frame_pair(FRAME).await;
     let send = async {
@@ -178,9 +177,10 @@ async fn unreceived_frames_stay_inside_the_byte_budget() {
         }
     };
     let receive = async {
-        let queued = async || server.inbound_rx.lock().await.len();
-        settle(async || queued().await == INBOUND_BUDGET_FRAMES).await;
-        assert_eq!(queued().await, INBOUND_BUDGET_FRAMES);
+        // One source leaves a quarter of the two frames that the queue may hold,
+        // so its second one stays with the connection.
+        settle(async || server.inbound.len() == (1, 1)).await;
+        assert_eq!(server.inbound.len(), (1, 1));
         for id in 0..10 {
             let (_, message) = server.recv().await.unwrap();
             let TransportMessage::Control { payload, .. } = message else {
@@ -194,8 +194,7 @@ async fn unreceived_frames_stay_inside_the_byte_budget() {
     })
     .await
     .expect("a maximum frame always fits");
-    let all = INBOUND_BUDGET_FRAMES * inbound_permits(FRAME) as usize;
-    assert_eq!(server.inbound_budget.available_permits(), all);
+    assert!(server.inbound.is_clear());
 }
 
 /// The bytes of a frame count as they arrive, long before `recv` returns it, so
@@ -301,17 +300,36 @@ async fn shutdown_ends_a_connection_that_waits_for_the_budget() {
     for id in 0..3 {
         client.send(&address, full_frame(id, FRAME)).await.unwrap();
     }
-    settle(async || server.inbound_rx.lock().await.len() == INBOUND_BUDGET_FRAMES).await;
+    settle(async || server.inbound.len() == (1, 1)).await;
     server.shutdown().await.unwrap();
-    // Every connection task holds a sender of the queue.
+    assert!(server.inbound.is_clear());
+    let after = tokio::time::timeout(std::time::Duration::from_secs(10), server.recv());
+    assert!(after.await.expect("recv still waits").is_err());
+    // Every connection task holds the queue.
     let ended = async {
-        while server.inbound_tx.strong_count() > 1 {
+        while Arc::strong_count(&server.inbound) > 1 {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     };
     tokio::time::timeout(std::time::Duration::from_secs(10), ended)
         .await
         .expect("the connection task still waits");
+}
+
+/// So does one whose transport is dropped, and the frames go with it.
+#[tokio::test]
+async fn dropping_the_transport_releases_the_waiting_frames() {
+    const FRAME: usize = 4096;
+    let (server, client, address) = small_frame_pair(FRAME).await;
+    for id in 0..3 {
+        client.send(&address, full_frame(id, FRAME)).await.unwrap();
+    }
+    settle(async || server.inbound.len() == (1, 1)).await;
+    let inbound = Arc::clone(&server.inbound);
+    drop(server);
+    assert!(inbound.is_clear());
+    // The accept loop keeps its own, beside the one of this test.
+    settle(async || Arc::strong_count(&inbound) == 2).await;
 }
 
 #[test]
@@ -322,7 +340,7 @@ fn serialize_deserialize_roundtrip_control() {
     };
     let (kind, payload) = serialize_message(&msg);
     assert_eq!(kind, MessageKind::Control);
-    let deserialized = deserialize_message(kind, &payload).unwrap();
+    let deserialized = deserialize_message(kind, payload.into()).unwrap();
     match deserialized {
         TransportMessage::Control { operation, payload } => {
             assert_eq!(operation, "test_op");
@@ -341,7 +359,7 @@ fn serialize_deserialize_roundtrip_tensor() {
     };
     let (kind, payload) = serialize_message(&msg);
     assert_eq!(kind, MessageKind::TensorData);
-    let deserialized = deserialize_message(kind, &payload).unwrap();
+    let deserialized = deserialize_message(kind, payload.into()).unwrap();
     match deserialized {
         TransportMessage::TensorData {
             tensor_id,
@@ -360,13 +378,13 @@ fn serialize_deserialize_roundtrip_tensor() {
 #[test]
 fn deserialize_rejects_truncated_control() {
     // Too short for operation length.
-    assert!(deserialize_message(MessageKind::Control, &[0, 0]).is_err());
+    assert!(deserialize_message(MessageKind::Control, Bytes::from_static(&[0, 0])).is_err());
 }
 
 #[test]
 fn deserialize_rejects_truncated_tensor() {
     // Too short for id length.
-    assert!(deserialize_message(MessageKind::TensorData, &[0]).is_err());
+    assert!(deserialize_message(MessageKind::TensorData, Bytes::from_static(&[0])).is_err());
 }
 
 mod cluster_auth {

@@ -452,7 +452,12 @@ fn finish_vlm_weights_common(
     // re-derive it here: this site used to own a copy, and the copy is why every
     // VLM family stayed on bf16 under CUDA after the text path gained an opt-in.
     let vlm_config = read_sanitized_vlm_config(model_path).ok().map(|(_, c)| c);
-    if crate::models::bf16_to_f16_at_load(is_model_quantized(model_path), vlm_config.as_ref()) {
+    // The text loader's predicate, so both loaders give a checkpoint the same
+    // load dtype (issue #4451).
+    let is_quantized = vlm_config
+        .as_ref()
+        .is_some_and(crate::models::config_has_quantization_metadata);
+    if crate::models::bf16_to_f16_at_load(is_quantized, vlm_config.as_ref()) {
         {
             let had_bf16 = if is_gemma3n_model(model_path) {
                 crate::models::convert_bf16_weights_with_keep(
@@ -483,7 +488,9 @@ fn finish_vlm_weights_common(
                 // through f16 (issue #3239): the released checkpoint's scalars
                 // sit at 1.35e-4 to 4.8e-4, and anything below about 6.1e-5
                 // becomes an f16 subnormal whose value moves by more than the
-                // 1% the scale itself carries.
+                // 1% the scale itself carries. The declaration counts as
+                // quantization, so only a policy that converts quantized
+                // checkpoints reaches this arm (issue #4451).
                 crate::models::convert_bf16_weights_with_keep(
                     weights,
                     crate::models::is_per_tensor_fp8_sidecar,
@@ -561,29 +568,6 @@ fn finish_vlm_weights_common(
     }
 
     Ok(())
-}
-
-/// Check if a model is quantized by looking for `.scales` keys in weights
-/// or a `quantization` field in config.json.
-fn is_model_quantized(model_path: &Path) -> bool {
-    let config_path = model_path.join("config.json");
-    if let Ok(config_str) = mlxcel_core::weights::read_regular_file_bounded(
-        &config_path,
-        mlxcel_core::weights::MAX_CONFIG_JSON_BYTES,
-    ) {
-        let config_str = crate::models::sanitize_config_json(&config_str);
-        if let Ok(config) = serde_json::from_str::<serde_json::Value>(&config_str) {
-            if config.get("quantization").is_some() {
-                return true;
-            }
-            if let Some(tc) = config.get("text_config")
-                && tc.get("quantization").is_some()
-            {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// Match detection's case-insensitive model type in both dtype policy and graph construction.

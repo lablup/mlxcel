@@ -166,9 +166,15 @@ impl Gemma3EmbeddingModel {
             args.num_hidden_layers > 0 && args.sliding_window_pattern != 1,
         )
         .map_err(anyhow::Error::msg)?;
-        let embed_tokens =
-            UnifiedEmbedding::from_weights(weights, "model.embed_tokens", group_size, bits)
-                .map_err(|e| anyhow::anyhow!("EmbeddingGemma: {e}"))?;
+        let embed_tokens = UnifiedEmbedding::from_weights_with_shape(
+            weights,
+            "model.embed_tokens",
+            group_size,
+            bits,
+            args.vocab_size,
+            args.hidden_size,
+        )
+        .map_err(|e| anyhow::anyhow!("EmbeddingGemma: {e}"))?;
 
         let mut layers = Vec::with_capacity(args.num_hidden_layers);
         for i in 0..args.num_hidden_layers {

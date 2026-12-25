@@ -360,7 +360,7 @@ fn batched_burst_chat_row_stores_no_end_of_generation_entry() {
     seen.extend_from_slice(&committed);
     let inserts_before = store.stats().snapshot_inserts;
 
-    sched.donate_finished_burst_cache(seq.seq_id, &seq.prompt_tokens, &committed, true);
+    sched.donate_finished_burst_cache(seq.seq_id, &seq.prompt_tokens, &committed, true, None);
     sched.prompt_cache_seq_ctx.remove(&seq.seq_id);
     sched.release_sequence_caches(seq.seq_id);
 

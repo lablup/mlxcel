@@ -27,6 +27,7 @@ use mlxcel_core::{MlxArray, UniquePtr};
 use serde::Deserialize;
 use std::path::Path;
 
+use crate::models::projection_shapes::check_swiglu_shapes;
 use crate::models::rope_utils::{Llama4QueryScale, RopeScalingKind};
 
 // Configuration.
@@ -962,7 +963,7 @@ impl Attention {
         report_fused_rope_bypass_once(&bypass_reasons, rope_freqs.is_some());
 
         // Fused QKV: concatenate q/k/v weights into one projection at load time
-        let qkv_proj = FusedQKVLinear::from_weights_separate(
+        let qkv_proj = FusedQKVLinear::from_weights_separate_with_width(
             weights,
             prefix,
             group_size,
@@ -970,9 +971,16 @@ impl Attention {
             num_heads,
             num_kv_heads,
             head_dim,
+            args.hidden_size,
         )?;
-        let o_proj =
-            UnifiedLinear::from_weights(weights, &format!("{}.o_proj", prefix), group_size, bits)?;
+        let o_proj = UnifiedLinear::from_weights_with_shape(
+            weights,
+            &format!("{}.o_proj", prefix),
+            group_size,
+            bits,
+            args.num_attention_heads.saturating_mul(args.head_dim()),
+            args.hidden_size,
+        )?;
 
         Ok(Self {
             qkv_proj,
@@ -1032,6 +1040,27 @@ impl MLP {
         args: &ModelArgs,
         prefix: &str,
     ) -> Result<Self, String> {
+        Self::from_weights_with_widths(
+            weights,
+            args,
+            prefix,
+            args.hidden_size,
+            args.intermediate_size,
+        )
+    }
+
+    /// [`Self::from_weights`] for an MLP that takes `in_features` and is
+    /// `intermediate_size` wide inside, instead of the decoder's widths. The
+    /// output is always `args.hidden_size`.
+    ///
+    /// Used by: the Idefics2 connector
+    pub(crate) fn from_weights_with_widths(
+        weights: &WeightMap,
+        args: &ModelArgs,
+        prefix: &str,
+        in_features: usize,
+        intermediate_size: usize,
+    ) -> Result<Self, String> {
         let group_size = args.group_size();
         let bits = args.bits();
 
@@ -1048,6 +1077,16 @@ impl MLP {
             &format!("{}.down_proj", prefix),
             group_size,
             bits,
+        )?;
+
+        check_swiglu_shapes(
+            prefix,
+            &gate_proj,
+            &up_proj,
+            &down_proj,
+            in_features,
+            intermediate_size,
+            args.hidden_size,
         )?;
 
         Ok(Self {
@@ -1394,8 +1433,14 @@ impl Llama3Model {
         let bits = args.bits();
 
         // Load quantized embedding
-        let embed_tokens =
-            UnifiedEmbedding::from_weights(weights, "model.embed_tokens", group_size, bits)?;
+        let embed_tokens = UnifiedEmbedding::from_weights_with_shape(
+            weights,
+            "model.embed_tokens",
+            group_size,
+            bits,
+            args.vocab_size,
+            args.hidden_size,
+        )?;
 
         // The `rope_scaling` frequency table is identical for every layer of a
         // model, so it is resolved once here and duplicated into each block
@@ -1414,12 +1459,19 @@ impl Llama3Model {
         let norm = RMSNorm::new(norm_weight, args.rms_norm_eps);
 
         // Load LM head
-        let lm_head = if args.tie_word_embeddings {
+        let head_prefix = if args.tie_word_embeddings {
             // Use embedding weights for lm_head
-            UnifiedLinear::from_weights(weights, "model.embed_tokens", group_size, bits)?
+            "model.embed_tokens"
         } else {
-            UnifiedLinear::from_weights(weights, "lm_head", group_size, bits)?
+            "lm_head"
         };
+        let lm_head = UnifiedLinear::from_weights_with_input_width(
+            weights,
+            head_prefix,
+            group_size,
+            bits,
+            args.hidden_size,
+        )?;
 
         Ok(Self {
             embed_tokens,

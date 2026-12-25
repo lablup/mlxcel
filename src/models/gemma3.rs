@@ -29,6 +29,7 @@ use crate::distributed::pipeline::StageExecutionOutput;
 use crate::distributed::pipeline::partial_loading::filter_weight_map;
 use crate::models::kv_snapshot::{self, KvSnapshotNames};
 use crate::models::model_owned::KvCacheLayerModes;
+use crate::models::projection_shapes::check_swiglu_shapes;
 use crate::models::rope_utils::{RopeScalingSpec, printable_label};
 use mlxcel_core::cache::{
     DECODE_LOOKAHEAD_MAX_SPECULATIVE_APPENDS, KVCacheMode, KvAttention, LayerState,
@@ -59,6 +60,10 @@ pub struct ModelArgs {
     pub num_attention_heads: usize,
     pub head_dim: usize,
     pub rms_norm_eps: f32,
+    /// `0` when the config does not declare it. The published multimodal
+    /// configs leave it out, and the reference implementations default it to
+    /// different values (262208 and 262144), so an undeclared size does not
+    /// constrain the embedding table.
     pub vocab_size: usize,
     pub num_key_value_heads: usize,
     /// Global RoPE base frequency (used for non-sliding-window layers)
@@ -79,7 +84,8 @@ mlxcel_core::impl_rope_lifting_deserialize!(ModelArgs);
 
 impl Default for ModelArgs {
     fn default() -> Self {
-        // Defaults match Python mlx-vlm TextConfig for Gemma3
+        // Defaults match Python mlx-vlm TextConfig for Gemma3, except
+        // `vocab_size`, which stays undeclared.
         Self {
             model_type: "gemma3_text".to_string(),
             hidden_size: 2048,
@@ -88,7 +94,7 @@ impl Default for ModelArgs {
             num_attention_heads: 8,
             head_dim: 256,
             rms_norm_eps: 1e-6,
-            vocab_size: 262208,
+            vocab_size: 0,
             num_key_value_heads: 4,
             rope_theta: 1_000_000.0,
             rope_local_base_freq: 10_000.0,
@@ -425,8 +431,14 @@ impl Attention {
         let group_size = args.group_size();
         let bits = args.bits();
 
-        let o_proj =
-            UnifiedLinear::from_weights(weights, &format!("{}.o_proj", prefix), group_size, bits)?;
+        let o_proj = UnifiedLinear::from_weights_with_shape(
+            weights,
+            &format!("{}.o_proj", prefix),
+            group_size,
+            bits,
+            args.num_attention_heads.saturating_mul(args.head_dim),
+            args.hidden_size,
+        )?;
 
         let head_dim = args.head_dim as i32;
         let num_heads = args.num_attention_heads as i32;
@@ -446,7 +458,7 @@ impl Attention {
         let k_norm = GemmaRMSNorm::new(k_norm_weight, args.rms_norm_eps);
 
         // Fused QKV: concatenate q/k/v weights into one projection at load time
-        let qkv_proj = FusedQKVLinear::from_weights_separate(
+        let qkv_proj = FusedQKVLinear::from_weights_separate_with_width(
             weights,
             prefix,
             group_size,
@@ -454,6 +466,7 @@ impl Attention {
             num_heads,
             num_kv_heads,
             head_dim,
+            args.hidden_size,
         )?;
 
         Ok(Self {
@@ -536,6 +549,16 @@ impl MLP {
             &format!("{}.down_proj", prefix),
             group_size,
             bits,
+        )?;
+
+        check_swiglu_shapes(
+            prefix,
+            &gate_proj,
+            &up_proj,
+            &down_proj,
+            args.hidden_size,
+            args.intermediate_size,
+            args.hidden_size,
         )?;
 
         Ok(Self {
@@ -1444,8 +1467,14 @@ impl Gemma3Model {
         let bits = args.bits();
 
         // Load quantized embedding
-        let embed_tokens =
-            UnifiedEmbedding::from_weights(weights, "model.embed_tokens", group_size, bits)?;
+        let embed_tokens = UnifiedEmbedding::from_weights_with_shape(
+            weights,
+            "model.embed_tokens",
+            group_size,
+            bits,
+            args.vocab_size,
+            args.hidden_size,
+        )?;
 
         // Load layers
         let mut layers = Vec::with_capacity(args.num_hidden_layers);
@@ -1459,7 +1488,13 @@ impl Gemma3Model {
         let norm = GemmaRMSNorm::new(norm_weight, args.rms_norm_eps);
 
         // Load LM head
-        let lm_head = UnifiedLinear::from_weights(weights, "lm_head", group_size, bits)?;
+        let lm_head = UnifiedLinear::from_weights_with_input_width(
+            weights,
+            "lm_head",
+            group_size,
+            bits,
+            args.hidden_size,
+        )?;
 
         Ok(Self {
             embed_tokens,
@@ -1512,11 +1547,13 @@ impl Gemma3StageModel {
         let group_size = args.group_size();
         let bits = args.bits();
         let embed_tokens = if filter.has_embedding {
-            Some(UnifiedEmbedding::from_weights(
+            Some(UnifiedEmbedding::from_weights_with_shape(
                 weights,
                 "model.embed_tokens",
                 group_size,
                 bits,
+                args.vocab_size,
+                args.hidden_size,
             )?)
         } else {
             None
@@ -1537,7 +1574,13 @@ impl Gemma3StageModel {
         let (norm, lm_head) = if filter.has_lm_head {
             let norm_weight = get_weight_copy(weights, "model.norm.weight")?;
             let norm = GemmaRMSNorm::new(norm_weight, args.rms_norm_eps);
-            let lm_head = UnifiedLinear::from_weights(weights, "lm_head", group_size, bits)?;
+            let lm_head = UnifiedLinear::from_weights_with_input_width(
+                weights,
+                "lm_head",
+                group_size,
+                bits,
+                args.hidden_size,
+            )?;
             (Some(norm), Some(lm_head))
         } else {
             (None, None)

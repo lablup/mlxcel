@@ -1530,11 +1530,15 @@ impl BatchScheduler {
                     // The burst's prefill stored this turn's prompt-cache
                     // snapshot, so the finish follows the burst's donation
                     // rules, keyed by what the state holds (#3794, #3934).
+                    // No token of it was replaced (issue #4453): the handoff
+                    // is taken only for a row with no thinking budget or
+                    // reasoning control (`dflash_classic_handoff_applies`).
                     self.donate_finished_burst_cache(
                         id,
                         &seq.prompt_tokens,
                         &seq.generated_tokens,
                         healthy,
+                        None,
                     );
                 } else {
                     // Only the generated tokens the model state actually holds

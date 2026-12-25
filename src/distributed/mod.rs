@@ -60,6 +60,7 @@ pub mod frame_protection;
 pub mod handoff_queue;
 pub(crate) mod handshake_warn;
 pub mod heartbeat;
+mod inbound_queue;
 pub mod kv_cache_serde;
 pub mod kv_cache_transfer;
 pub mod metrics;

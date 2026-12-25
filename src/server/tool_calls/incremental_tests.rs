@@ -21,8 +21,10 @@ use std::collections::BTreeMap;
 use serde_json::json;
 
 use super::{IncrementalToolCallStreamer, ToolCallStreamEvent};
+use crate::server::panic_report::tests::MARKER;
 use crate::server::tool_calls::parse_tool_calls;
 use crate::server::types::request::{FunctionDefinition, Tool};
+use crate::test_support::log_capture::LogCapture;
 
 fn tool(name: &str, parameters: serde_json::Value) -> Tool {
     Tool {
@@ -844,6 +846,73 @@ fn a_panicking_fragment_disables_the_streamer_and_keeps_the_plan_consistent() {
         .as_deref()
         .expect("sent is a prefix");
     assert_eq!(format!("{sent}{rest}"), parsed[0].arguments);
+}
+
+/// #4454: the log says what panicked, on one line even when the message quotes
+/// model output with a newline. The client gets none of it, and the calls the
+/// streamer had not started still come from the final parse.
+#[test]
+fn a_contained_panic_is_logged_with_its_message_and_not_returned() {
+    let tools = tools();
+    let mut streamer = IncrementalToolCallStreamer::new(&tools, None, false);
+    let first = "<tool_call>{\"name\": \"get_weather\", \"arguments\": {}}</tool_call>";
+    let second = "<tool_call>{\"name\": \"get_time\", \"arguments\": {}}</tool_call>";
+    streamer.feed(first);
+    assert_eq!(streamer.calls().len(), 1);
+
+    let capture = LogCapture::new();
+    let mut events = capture.run(|| {
+        streamer.contained(|st| {
+            st.feed_inner(second, 0);
+            panic!("{MARKER}\nin `{second}`");
+        })
+    });
+    events.extend(streamer.feed(second));
+    assert!(events.is_empty(), "{events:?}");
+
+    capture.assert_one_error_line(MARKER);
+    let log = capture.text();
+    for part in ["mlxcel::tool_calls", "streamed_calls=1", "get_time"] {
+        assert!(log.contains(part), "{part} missing: {log}");
+    }
+
+    let mut parsed = parse_tool_calls(&format!("{first}{second}"), Some(&tools)).tool_calls;
+    let plan = streamer.plan_final(&mut parsed, "req");
+    assert!(plan.orphans.is_empty());
+    assert_eq!(plan.calls.len(), 2);
+    assert!(plan.calls[0].streamed.is_some());
+    assert!(plan.calls[1].streamed.is_none(), "sent by the final parse");
+    assert_eq!(parsed[1].name, "get_time");
+}
+
+/// A tool name comes from the request or the model, so its newline must not
+/// start a new log line either (#4454).
+#[test]
+fn a_tool_name_with_a_newline_stays_on_one_log_line() {
+    let name = "get\nweather";
+    let tools = vec![tool(name, json!({"type": "object"}))];
+    let mut streamer = IncrementalToolCallStreamer::new(&tools, None, false);
+    streamer.feed("<tool_call>{\"name\": \"get\\nweather\", \"arguments\": {");
+    assert_eq!(streamer.calls()[0].name, name);
+
+    let capture = LogCapture::new();
+    let plan = capture.run(|| streamer.plan_final(&mut Vec::new(), "req"));
+    assert_eq!(plan.orphans, [0]);
+    let log = capture.text();
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(log.contains(r"get\nweather"), "{log}");
+}
+
+/// The parser's rejection warning quotes a name the model wrote (#4454).
+#[test]
+fn a_rejected_tool_name_with_a_newline_stays_on_one_log_line() {
+    let text = "<tool_call>{\"name\": \"no\\nsuch\", \"arguments\": {}}</tool_call>";
+    let capture = LogCapture::new();
+    let result = capture.run(|| parse_tool_calls(text, Some(&tools())));
+    assert!(result.tool_calls.is_empty());
+    let log = capture.text();
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(log.contains(r"no\nsuch"), "{log}");
 }
 
 /// #3209 item c: a `nullable: true` string may coerce to JSON null, so the

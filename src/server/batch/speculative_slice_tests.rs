@@ -1522,3 +1522,102 @@ fn a_stop_inside_a_run_of_classic_steps_ends_the_slice_there() {
     }
     assert!(inside_a_run > 0, "a run ended with a step in flight");
 }
+
+/// What `run` adds to the process-wide `spec_decode_*` counters: proposed
+/// tokens, accepted tokens and rounds.
+fn counted(run: impl FnOnce() -> MtpSliceJob) -> (MtpSliceJob, (u64, u64, u64)) {
+    use super::observability::spec_counters::snapshot;
+    let before = snapshot();
+    let job = run();
+    let after = snapshot();
+    let added = (after.0 - before.0, after.1 - before.1, after.2 - before.2);
+    (job, added)
+}
+
+/// Issue #4453: over a whole session the `spec_decode_*` counters move by what
+/// its acceptance summary reports. A probe round, a run of classic steps and a
+/// cancelled slice draft nothing and add nothing.
+#[test]
+fn the_draft_counters_of_a_slice_session_match_its_acceptance_summary() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let tokenizer = crate::tokenizer::MlxcelTokenizer::stub();
+    let probed = || {
+        let script = vec![vec![10], vec![11], vec![20, 99, 22, 23]];
+        let target = MockMtpTarget::new(script, vec![99]);
+        let drafter = ScriptedDrafter::new(vec![vec![20, 21, 22]], Arc::default());
+        let (seq, _rx) = make_slice_sequence(64);
+        let mut job = begin_slice_session(
+            &target,
+            Box::new(drafter),
+            seq,
+            &tokenizer,
+            vec![99],
+            /* block_size */ 4,
+            /* profile_probe_rounds */ 2,
+            /* prefill_start_offset */ 0,
+            &[],
+            Default::default(),
+        )
+        .unwrap_or_else(|_| panic!("the prefill is not cancelled"));
+        while !job.finished() {
+            step_slice_session(&target, &mut job, &tokenizer);
+        }
+        job
+    };
+    let classic = || {
+        let target = CountingTarget::default();
+        let (seq, _rx) = make_slice_sequence(90);
+        let mut job = begin_slice_session(
+            &target,
+            Box::new(RefusedDrafter),
+            seq,
+            &tokenizer,
+            Vec::new(),
+            /* block_size */ 4,
+            /* profile_probe_rounds */ 0,
+            /* prefill_start_offset */ 0,
+            &[],
+            Default::default(),
+        )
+        .unwrap_or_else(|_| panic!("the prefill is not cancelled"));
+        while !job.finished() {
+            step_slice_session(&target, &mut job, &tokenizer);
+        }
+        job
+    };
+    let sessions = [
+        (
+            "drafted",
+            counted(|| run_slices(64, None).0),
+            Some((6, 6, 2)),
+        ),
+        ("probed", counted(probed), Some((3, 1, 1))),
+        (
+            "cancelled",
+            counted(|| run_slices(64, Some(1)).0),
+            Some((3, 3, 1)),
+        ),
+        ("classic", counted(classic), None),
+    ];
+    for (name, (mut job, added), want) in sessions {
+        let summary = job.finish.take().and_then(|finish| finish.summary);
+        let summary = summary.expect("a finished session has a summary");
+        let counts = [
+            summary.proposed_tokens,
+            summary.accepted_draft_tokens,
+            summary.rounds,
+        ]
+        .map(|count| count as u64);
+        assert_eq!(added, counts.into(), "{name}");
+        if let Some(want) = want {
+            assert_eq!(added, want, "{name}");
+        } else {
+            // Every drafted round was refused, and classic steps made the rest.
+            let sent = job.seq.generated_tokens.len() as u64;
+            assert!(
+                added.1 == 0 && added.2 > 0 && added.2 < sent - 1,
+                "{added:?}"
+            );
+        }
+    }
+}

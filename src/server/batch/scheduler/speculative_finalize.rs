@@ -362,7 +362,10 @@ impl BatchScheduler {
             };
             match crate::server::batch::speculative_burst::try_run_burst_batched(ctx, window) {
                 Ok(crate::server::batch::speculative_burst::BatchedBurstFinalized { rows }) => {
-                    // Every row handled inline. For each row: donate the
+                    // Every row handled inline, and answered already (a row
+                    // that stopped early while the window still ran, #4453).
+                    // The cache slots are held until here because the batched
+                    // forward keeps ended rows. For each row: donate the
                     // finished sequence's KV cache back to the
                     // prompt-cache store, release its cache slot, and
                     // record its per-sequence metric — the batched
@@ -397,6 +400,7 @@ impl BatchScheduler {
                             &prompt_tokens,
                             &generated_tokens,
                             healthy_finish,
+                            None,
                         );
                         // Defensive non-donate cleanup: the donate path
                         // above already removed the `prompt_cache_seq_ctx`
@@ -571,6 +575,7 @@ impl BatchScheduler {
             prompt_tokens,
             generated_tokens,
             healthy_finish,
+            replaced_at,
             mtp_profile,
             burst_wall_ms,
             burst_active_ms,
@@ -590,7 +595,13 @@ impl BatchScheduler {
         // it in removes the structural asymmetry between the two
         // paths and future-proofs the burst for any reusable model
         // family that later becomes burst-eligible.
-        self.donate_finished_burst_cache(seq_id, &prompt_tokens, &generated_tokens, healthy_finish);
+        self.donate_finished_burst_cache(
+            seq_id,
+            &prompt_tokens,
+            &generated_tokens,
+            healthy_finish,
+            replaced_at,
+        );
         // Release the pre-allocated cache slot for symmetry
         // with `finalize_completed`, and mirror the classic
         // path's per-sequence metric recording so Prometheus
@@ -813,7 +824,8 @@ impl BatchScheduler {
     /// of [`Self::execute_speculative_slice_round`] and by
     /// drafter-acquisition failures at parked-job promotion (issue #746).
     /// A drafter the job still holds goes back to the worker slot, so the next
-    /// speculative request does not reload it.
+    /// speculative request does not reload it. The tokens the client got before
+    /// the error count as generated, as they do for a failed burst.
     pub(super) fn fail_inflight_slice_job(
         &mut self,
         mut job: crate::server::batch::speculative_slice::MtpSliceJob,
@@ -821,6 +833,7 @@ impl BatchScheduler {
     ) {
         self.return_slice_drafter(&mut job);
         let seq_id = job.seq.seq_id;
+        let tokens_generated = job.seq.generated_tokens.len();
         let _ = job
             .seq
             .response_tx
@@ -828,7 +841,8 @@ impl BatchScheduler {
         drop(job);
         self.prompt_cache_seq_ctx.remove(&seq_id);
         self.release_sequence_caches(seq_id);
-        self.batch_metrics.record_sequence_completed(0);
+        self.batch_metrics
+            .record_sequence_completed(tokens_generated);
         self.batch_observability.record_sequence_completed();
         self.publish_metrics();
     }
@@ -877,6 +891,7 @@ impl BatchScheduler {
             prompt_tokens: Vec::new(),
             generated_tokens: Vec::new(),
             healthy_finish: false,
+            replaced_at: None,
             mtp_profile: None,
             burst_wall_ms: wall_ms,
             burst_active_ms: wall_ms,

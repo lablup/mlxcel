@@ -69,6 +69,7 @@ use mlxcel_core::{MlxArray, UniquePtr};
 use serde::Deserialize;
 
 use crate::models::llama3::MLP;
+use crate::models::projection_shapes::check_swiglu_shapes;
 use crate::models::rope_utils::{RopeScalingKind, RopeScalingSpec};
 
 /// The only `loop_num` this module implements.
@@ -716,6 +717,15 @@ impl TransformerBlock {
                 &mode,
             )?,
         };
+        check_swiglu_shapes(
+            &mlp_prefix,
+            &mlp.gate_proj,
+            &mlp.up_proj,
+            &mlp.down_proj,
+            args.hidden_size,
+            args.intermediate_size,
+            args.hidden_size,
+        )?;
 
         let input_layernorm = RMSNorm::new(
             get_weight_copy(weights, &format!("{prefix}.input_layernorm.weight"))?,

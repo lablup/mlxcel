@@ -1169,30 +1169,44 @@ struct ServerArgs {
     #[arg(long = "preemption-policy", default_value = "longest-first")]
     preemption_policy: String,
 
-    /// Maximum number of requests to batch together for prefill (default: 4)
+    /// Maximum number of waiting requests to prefill together (default: 4)
     ///
-    /// When > 1, the scheduler collects up to this many pending requests and
-    /// runs a single batched forward pass [batch_size, max_seq_len] for better
-    /// Neural Accelerator utilization and lower time-to-first-token under
-    /// concurrent arrivals. Only engages for model families that opt into
-    /// batched prefill (`supports_batched_prefill()`); other families fall back
-    /// to sequential prefill automatically. Set to 1 to disable. A model
-    /// that prefills padded cohorts (Gemma 4) raises this to 64 rows and the
-    /// token cap to 16384 when both are left at their defaults
-    /// (`MLXCEL_PREFILL_COHORT_CAPS=0` keeps them).
+    /// When two or more requests wait, the scheduler takes up to this many
+    /// into one prefill window, unless the first prompt is longer than half
+    /// the `--max-batch-prefill-tokens` cap. Model families with batched
+    /// prefill can run the window's uncached text prompts as one padded
+    /// forward pass, which lowers time-to-first-token under concurrent
+    /// arrivals. Other families take just as many requests and run one
+    /// forward pass per prompt.
+    ///
+    /// Prompts in a window are not split into `--prefill-chunk-size` pieces,
+    /// so this setting can change greedy text. Set to 1 to prefill waiting
+    /// requests one at a time. Batches that speculative decoding forms are
+    /// not limited by this setting.
+    ///
+    /// With `--max-num-batched-tokens`, this is also the largest number of
+    /// prompts prefilled in one step, including one that an earlier step left
+    /// unfinished.
+    ///
+    /// Models that pad prompts of different lengths into one pass (Gemma 4,
+    /// Llama 3 and Qwen 3 among them) raise the default to 64 requests and
+    /// the token cap to 16384 when both are left at their defaults. An
+    /// explicit 4 counts as the default; `MLXCEL_PREFILL_COHORT_CAPS=0` keeps
+    /// the lower defaults.
     #[arg(long = "max-batch-prefill", default_value_t = 4)]
     max_batch_prefill: usize,
 
     /// Cap on the transient memory of a single batched prefill (#715).
     ///
-    /// The batched-prefill path pads every prompt in a cohort to the window's
-    /// longest prompt L and materializes a stacked `[B, L, L]` FP32 attention
-    /// mask, an O(B*L^2) transient. This caps the drained window by total
-    /// padded tokens (rows * L): rows past the budget spill to the next tick
-    /// and prefill via the chunked single-sequence path. Unset derives the
-    /// default `2 * max_batch_prefill * min(prefill_chunk_size, 512)` (2 * 4 * 512 = 4096).
-    /// `0` disables the cap (uncapped). Env: `MLXCEL_MAX_BATCH_PREFILL_TOKENS`
-    /// overrides both.
+    /// The batched-prefill path pads every prompt in a window to the longest
+    /// prompt L, and some model families also build a stacked `[B, L, L]` FP32
+    /// attention mask, an O(B*L^2) transient. This caps the window by total
+    /// padded tokens (rows * L): prompts past the budget wait for a later
+    /// tick, and one longer than half the budget prefills on its own in
+    /// chunks. Unset derives `2 * max_batch_prefill * min(prefill_chunk_size,
+    /// 512)` (2 * 4 * 512 = 4096), or 16384 for a model that raises the
+    /// `--max-batch-prefill` default. `0` disables the cap.
+    /// `MLXCEL_MAX_BATCH_PREFILL_TOKENS` applies when this flag is not given.
     #[arg(long = "max-batch-prefill-tokens")]
     max_batch_prefill_tokens: Option<usize>,
 

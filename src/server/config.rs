@@ -1046,21 +1046,21 @@ pub struct ServerConfig {
     /// what it drops is the batching, and features only the batched worker
     /// wires (prompt cache, speculative dispatch, multi-adapter LoRA).
     pub no_batch: bool,
-    /// Maximum number of requests to batch together for prefill.
+    /// Maximum number of waiting requests taken into one prefill window, and
+    /// of prompts prefilled per step under `max_num_batched_tokens`.
     ///
-    /// When `> 1`, the scheduler collects up to this many pending requests and
-    /// runs a single batched forward pass `[batch_size, max_seq_len]` so that
-    /// larger matmul operations better saturate Neural Accelerator cores.
-    /// Falls back to sequential (per-request) prefill when only one request
-    /// is pending or on any error.
+    /// Families with batched prefill can run the window as one padded forward
+    /// pass `[batch_size, max_seq_len]`; others run one unchunked forward per
+    /// prompt. `1` prefills waiting requests one at a time.
     ///
-    /// Default: 1 (no batching, backward compatible).
-    /// Recommended: 4–8 on M5 Pro/Max hardware.
+    /// Default: [`DEFAULT_MAX_BATCH_PREFILL`] (4), which a model that prefills
+    /// padded cohorts raises (`prefill_cohort::resolve_prefill_caps`).
     pub max_batch_prefill: usize,
     /// #715: padded-token budget bounding the batched-prefill transient
     /// (`--max-batch-prefill-tokens`). `None` (the default) lets the scheduler
     /// use `MLXCEL_MAX_BATCH_PREFILL_TOKENS` or the derived default
-    /// (`max_batch_prefill * prefill_chunk_size`); `Some(0)` disables the cap
+    /// (`2 * max_batch_prefill * min(prefill_chunk_size, 512)`, or 16384 for a
+    /// model that prefills padded cohorts); `Some(0)` disables the cap
     /// (uncapped); `Some(n)` sets an explicit budget.
     pub max_batch_prefill_tokens: Option<usize>,
     /// Decode-time storage backend used by the batch scheduler.

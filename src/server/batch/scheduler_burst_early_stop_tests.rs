@@ -16,13 +16,15 @@
 //! finish step runs after every round, so a stop string, a bound or a loop
 //! costs no round past the one that completed it, a window every client left
 //! runs no prefill, and a request that draws nothing from the global key
-//! sequence leaves it to the rows that do.
+//! sequence leaves it to the rows that do. A stopped row of a window is
+//! answered in that round too, and a burst that fails counts the tokens it had
+//! sent (#4453).
 //!
 //! The drafters propose one fixed token, so a round commits one token unless a
 //! test asks for the token the fixture repeats.
 
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 
 use mlxcel_core::MlxArray;
 use mlxcel_core::drafter::{Drafter, DrafterError, DrafterKind, SharedKv};
@@ -238,14 +240,26 @@ fn run_window(
     rows: Vec<SequenceInfo>,
     drafter: Box<dyn Drafter>,
 ) -> Vec<crate::server::batch::speculative_burst::BatchedBurstRow> {
+    let (ended, kept) = run_window_with(path, rows, drafter);
+    assert!(kept, "{path:?}: the drafter is back for the next burst");
+    ended
+}
+
+/// [`run_window`] that also says whether the drafter came back.
+fn run_window_with(
+    path: Window,
+    rows: Vec<SequenceInfo>,
+    drafter: Box<dyn Drafter>,
+) -> (
+    Vec<crate::server::batch::speculative_burst::BatchedBurstRow>,
+    bool,
+) {
     let mut sched = match path {
         Window::GlimmerRows => glimmer(),
         Window::QwenEqualLength => qwen(),
         Window::GemmaMtp => scheduler_over(
             LoadedModel::Gemma4(
-                crate::models::gemma4_tests::build_synthetic_wrapper_with_layer(
-                    "sliding_attention",
-                ),
+                crate::models::gemma4_tests::build_synthetic_wrapper_with_distinct_replies(),
             ),
             Some(crate::server::SpeculativeDispatch::Mtp {
                 draft_model_path: "/nonexistent/mlxcel-4403/must-not-load-drafter".into(),
@@ -277,11 +291,8 @@ fn run_window(
     ) else {
         panic!("{path:?}: the window must not go back to classic decode");
     };
-    assert!(
-        sched.speculative_drafter_slot.take().is_some(),
-        "{path:?}: the drafter is back for the next burst"
-    );
-    ended.rows
+    let kept = sched.speculative_drafter_slot.take().is_some();
+    (ended.rows, kept)
 }
 
 fn serve_window(path: Window, requests: &[Request], leaving: Leaving) -> (Vec<Answer>, usize) {
@@ -808,5 +819,249 @@ fn a_request_that_draws_nothing_leaves_the_key_sequence_alone() {
         // The control: the filtered request starts from its seed, so where the
         // sequence stood before does not matter.
         assert_eq!(after(&filtered, 0), after(&filtered, 1), "{path}");
+    }
+}
+
+/// Every event the clients of a window got, and the draft call before which
+/// each got its final one.
+struct Clients {
+    channels: Vec<mpsc::Receiver<GenerateEvent>>,
+    events: Vec<Vec<GenerateEvent>>,
+    answered_at: Vec<Option<usize>>,
+}
+
+impl Clients {
+    fn read(&mut self, draft: usize) {
+        for (row, rx) in self.channels.iter().enumerate() {
+            for event in rx.try_iter() {
+                if matches!(event, GenerateEvent::Done(_)) {
+                    let before = self.answered_at[row].replace(draft);
+                    assert_eq!(before, None, "row {row} is answered once");
+                }
+                self.events[row].push(event);
+            }
+        }
+    }
+}
+
+/// A drafter that is always wrong, so a round commits one token per row. It
+/// reads what the clients have before every draft and fails at `fails_at`.
+struct Watching {
+    clients: Arc<Mutex<Clients>>,
+    drafts: usize,
+    fails_at: usize,
+}
+
+impl Drafter for Watching {
+    fn bind(&mut self, _: &dyn LanguageModel) -> Result<(), DrafterError> {
+        Ok(())
+    }
+    fn set_shared_kv(
+        &mut self,
+        _: SharedKv<'_>,
+        _: usize,
+        _: usize,
+        _: usize,
+    ) -> Result<(), DrafterError> {
+        Ok(())
+    }
+    fn prefer_requested_block_size(&self) -> bool {
+        true
+    }
+    fn draft_block(
+        &mut self,
+        _: i32,
+        _: Option<&MlxArray>,
+        _: usize,
+        _: &SamplingConfig,
+    ) -> Result<Vec<i32>, DrafterError> {
+        unreachable!("these windows draft all rows at once")
+    }
+    fn draft_block_batched(
+        &mut self,
+        bonuses: &[i32],
+        _: Option<&MlxArray>,
+        width: usize,
+        _: &SamplingConfig,
+    ) -> Result<Vec<Vec<i32>>, DrafterError> {
+        self.drafts += 1;
+        self.clients.lock().unwrap().read(self.drafts);
+        if self.drafts == self.fails_at {
+            return Err(DrafterError::DraftFailed {
+                reason: "scripted".to_string(),
+            });
+        }
+        Ok(vec![vec![0; width - 1]; bonuses.len()])
+    }
+    fn sanitize(&mut self, _: &mut mlxcel_core::weights::WeightMap) -> Result<(), DrafterError> {
+        Ok(())
+    }
+    fn kind(&self) -> DrafterKind {
+        DrafterKind::Dflash
+    }
+}
+
+/// Issue #4453: a row of an equal-length DFlash or batched MTP window that
+/// stops gets its final event before the next round of the others, and only
+/// once. Its events are the ones it gets in a window it ends with, the others'
+/// do not change, and a window that fails later takes nothing back.
+#[test]
+fn a_stopped_row_is_answered_before_the_next_round_of_its_window() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _runtime = crate::initialize_runtime();
+    for path in [Window::QwenEqualLength, Window::GemmaMtp] {
+        let requests = [&[1, 2, 3], &[3, 2, 1], &[2, 2, 1]].map(|p| request(p));
+        let (whole, _) = serve_window(path, &requests, Leaving::new(0, Vec::new()));
+        // Two rows stop, in rounds of their own; the last one runs on.
+        let stops: Vec<String> = whole[..2]
+            .iter()
+            .enumerate()
+            .map(|(row, answer)| text_of(&answer.result.generated_token_ids[..5 - 2 * row]))
+            .collect();
+        for fails_at in [0, 9] {
+            let name = format!("{path:?}, failing at draft {fails_at}");
+            let (mut rows, channels): (Vec<_>, Vec<_>) = requests
+                .iter()
+                .enumerate()
+                .map(|(row, req)| sequence(row, req))
+                .unzip();
+            for (seq, stop) in rows.iter_mut().zip(&stops) {
+                seq.stop_matcher = StopMatcher::new(Some(stop.clone()));
+            }
+            let clients = Arc::new(Mutex::new(Clients {
+                channels,
+                events: (0..3).map(|_| Vec::new()).collect(),
+                answered_at: vec![None; 3],
+            }));
+            let (ended, _) = run_window_with(
+                path,
+                rows,
+                Box::new(Watching {
+                    clients: clients.clone(),
+                    drafts: 0,
+                    fails_at,
+                }),
+            );
+            let mut clients = clients.lock().unwrap();
+            clients.read(usize::MAX);
+            let ids: Vec<_> = ended.iter().map(|end| end.seq_id.as_u64()).collect();
+            assert_eq!(ids, [4403, 4404, 4405], "{name}: each row once, in order");
+            for (row, events) in std::mem::take(&mut clients.events).into_iter().enumerate() {
+                let name = format!("{name}, row {row}");
+                let (tx, rx) = mpsc::channel();
+                events.into_iter().for_each(|event| tx.send(event).unwrap());
+                if let Some(stop) = stops.get(row) {
+                    let got = answer(&rx);
+                    assert_stopped(&name, &got, &whole[row], stop);
+                    let kept = got.result.generated_token_ids.len();
+                    // The prefill commits the first token and draft `n` the
+                    // token after `n`, so the next draft is number `kept`.
+                    assert_eq!(clients.answered_at[row], Some(kept), "{name}");
+                    assert_eq!(ended[row].tokens_generated, kept, "{name}");
+                    assert_eq!(ended[row].healthy_finish, fails_at == 0, "{name}");
+                } else if fails_at == 0 {
+                    assert_eq!(answer(&rx).events, whole[row].events, "{name}");
+                } else {
+                    let events: Vec<_> = rx.try_iter().collect();
+                    let sent = events
+                        .iter()
+                        .filter(|event| matches!(event, GenerateEvent::Token(..)))
+                        .count();
+                    assert_eq!(sent, fails_at, "{name}");
+                    assert!(matches!(events.last(), Some(GenerateEvent::Error(_))));
+                    assert_eq!(ended[row].tokens_generated, sent, "{name}");
+                    assert!(!ended[row].healthy_finish, "{name}");
+                }
+            }
+        }
+    }
+}
+
+/// Issue #4453: a tick-cooperative slice that fails counts the tokens its
+/// client got, as a failed burst does.
+#[test]
+fn a_failed_slice_counts_the_tokens_it_sent() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _runtime = crate::initialize_runtime();
+    let _env = TickSlice::set("1");
+    let (mut sched, _store) = serve(mellum(), true, 512);
+    // The default stub decodes to no text, so its tokens send no event.
+    sched.tokenizer = Arc::new(crate::tokenizer::MlxcelTokenizer::stub_all_byte_fallback());
+    let (rx, _) = enqueue_chat(&mut sched, &prompt(16), 20);
+    for _ in 0..4 {
+        tick(&mut sched);
+    }
+    let job = sched
+        .speculative_slice
+        .take()
+        .expect("the slice is running");
+    sched.fail_inflight_slice_job(*job, "scripted");
+    let events: Vec<_> = rx.try_iter().collect();
+    assert!(matches!(events.last(), Some(GenerateEvent::Error(_))));
+    let sent = events
+        .iter()
+        .filter(|event| matches!(event, GenerateEvent::Token(..)))
+        .count() as u64;
+    assert!(sent > 1, "{sent} tokens before the failure");
+    let metrics = &sched.batch_metrics;
+    let load = |counter: &std::sync::atomic::AtomicU64| counter.load(Ordering::Relaxed);
+    assert_eq!(load(&metrics.total_tokens_generated), sent);
+    assert_eq!(load(&metrics.total_sequences_processed), 1);
+}
+
+/// Issue #4453: a batched MTP window ends a row also on a stop token that is the
+/// row's first one, which the finish step does not see if the thinking budget
+/// replaced it. The row is answered before the next round, and a later failure
+/// takes nothing back. An equal-length DFlash window goes on from such a token.
+#[test]
+fn a_replaced_first_stop_token_answers_the_row_if_its_round_loop_ends() {
+    use crate::server::thinking_budget::{ThinkingBudget, ThinkingState, ThinkingTokenIds};
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _runtime = crate::initialize_runtime();
+    let requests = [&[1, 2, 3], &[3, 1, 2]].map(|p| request(p));
+    for (path, fails_at) in [
+        (Window::GemmaMtp, 0),
+        (Window::GemmaMtp, 2),
+        (Window::QwenEqualLength, 0),
+    ] {
+        let name = format!("{path:?}, failing at draft {fails_at}");
+        let (whole, _) = serve_window(path, &requests, Leaving::new(0, Vec::new()));
+        let stop = whole[0].result.generated_token_ids[0];
+        let close = (2..8).find(|&id| id != stop).expect("another token");
+        let (mut rows, channels): (Vec<_>, Vec<_>) = requests
+            .iter()
+            .enumerate()
+            .map(|(row, req)| sequence(row, req))
+            .unzip();
+        for seq in &mut rows {
+            seq.sampling.stop_token_ids = vec![stop];
+        }
+        let budget = ThinkingBudget::from_raw_i32(0).expect("a valid budget");
+        let pair = ThinkingTokenIds::new(1000, close);
+        rows[0].thinking = ThinkingState::new(Some(pair), budget, true);
+        let clients = Arc::new(Mutex::new(Clients {
+            channels,
+            events: vec![Vec::new(), Vec::new()],
+            answered_at: vec![None; 2],
+        }));
+        let drafter = Watching {
+            clients: clients.clone(),
+            drafts: 0,
+            fails_at,
+        };
+        run_window_with(path, rows, Box::new(drafter));
+        let mut clients = clients.lock().unwrap();
+        clients.read(usize::MAX);
+        let (tx, rx) = mpsc::channel();
+        let events = clients.events[0].drain(..);
+        events.for_each(|event| tx.send(event).unwrap());
+        let got = answer(&rx).result.generated_token_ids;
+        assert_eq!(got[0], close, "{name}");
+        if path == Window::GemmaMtp {
+            assert_eq!(got.len(), 1, "{name}");
+            assert_eq!(clients.answered_at[0], Some(1), "{name}");
+        } else {
+            assert!(clients.answered_at[0] > Some(1), "{name}");
+        }
     }
 }

@@ -60,7 +60,10 @@ fn is_gemma4_model_config(config: &Value) -> bool {
 /// its dense projections converted around uint8 / uint32 expert planes.
 pub(crate) fn config_has_quantization_metadata(config: &Value) -> bool {
     fn has_quantization(obj: &Value) -> bool {
-        obj.get("quantization").is_some() || obj.get("quantization_config").is_some()
+        // An explicit `null` is how some exporters spell "not quantized".
+        ["quantization", "quantization_config"]
+            .iter()
+            .any(|key| obj.get(*key).is_some_and(|value| !value.is_null()))
     }
 
     has_quantization(config) || config.get("text_config").is_some_and(has_quantization)
@@ -4432,6 +4435,12 @@ mod tests {
         })));
         assert!(config_has_quantization_metadata(&serde_json::json!({
             "text_config": { "quantization": { "group_size": 64, "bits": 4 } }
+        })));
+
+        // A `null` declares nothing, at either level.
+        assert!(!config_has_quantization_metadata(&serde_json::json!({
+            "quantization": null,
+            "text_config": { "quantization_config": null }
         })));
     }
 

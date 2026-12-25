@@ -101,9 +101,9 @@ pub const MAX_CONFIG_JSON_BYTES: u64 = 16 * 1024 * 1024;
 /// Read a whole regular file with a hard byte limit (#3954).
 ///
 /// Requires a regular file, following symlinks the Hugging Face cache needs;
-/// a FIFO or a directory is refused before it can block. Reads at most
-/// `limit + 1` bytes so an oversized file is refused without being buffered,
-/// and the error names the file and the limit.
+/// a FIFO or a directory is refused before it can block. A file whose size is
+/// over `limit` is refused unread; one that grows meanwhile is cut off after
+/// `limit + 1` bytes. The error names the file and the limit.
 pub fn read_regular_file_bounded(path: &Path, limit: u64) -> Result<String, String> {
     use std::io::Read;
 
@@ -115,6 +115,10 @@ pub fn read_regular_file_bounded(path: &Path, limit: u64) -> Result<String, Stri
             path.display()
         ));
     }
+    let too_large = || format!("{} exceeds the {} byte limit", path.display(), limit);
+    if metadata.len() > limit {
+        return Err(too_large());
+    }
     let file =
         std::fs::File::open(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
     let mut bytes = Vec::new();
@@ -122,11 +126,7 @@ pub fn read_regular_file_bounded(path: &Path, limit: u64) -> Result<String, Stri
         .read_to_end(&mut bytes)
         .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
     if bytes.len() as u64 > limit {
-        return Err(format!(
-            "{} exceeds the {} byte limit",
-            path.display(),
-            limit
-        ));
+        return Err(too_large());
     }
     String::from_utf8(bytes).map_err(|e| format!("{} is not UTF-8: {e}", path.display()))
 }

@@ -263,7 +263,14 @@ impl Idefics2PerceiverLayer {
                 &format!("{prefix}.post_attention_layernorm"),
                 eps,
             )?,
-            mlp: MLP::from_weights(weights, args, &format!("{prefix}.mlp"))?,
+            // Four times the text width, not the text `intermediate_size`.
+            mlp: MLP::from_weights_with_widths(
+                weights,
+                args,
+                &format!("{prefix}.mlp"),
+                args.hidden_size,
+                args.hidden_size.saturating_mul(4),
+            )?,
         })
     }
 
@@ -384,11 +391,17 @@ impl Idefics2Connector {
         weights: &WeightMap,
         prefix: &str,
         args: &ModelArgs,
+        vision_hidden_size: usize,
         heads: Idefics2PerceiverHeads,
         eps: f32,
     ) -> Result<Self, String> {
-        let modality_projection =
-            MLP::from_weights(weights, args, &format!("{prefix}.modality_projection"))?;
+        let modality_projection = MLP::from_weights_with_widths(
+            weights,
+            args,
+            &format!("{prefix}.modality_projection"),
+            vision_hidden_size,
+            args.intermediate_size,
+        )?;
         let perceiver_resampler = Idefics2PerceiverResampler::from_weights(
             weights,
             &format!("{prefix}.perceiver_resampler"),
