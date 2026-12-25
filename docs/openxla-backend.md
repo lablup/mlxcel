@@ -60,6 +60,8 @@ MLXCEL_BACKEND=xla MLXCEL_XLA_DEVICE=hip MLXCEL_XLA_ROCM_TARGET=gfx1151 \
 
 Compiled VMFB artifacts are cached per user under `${MLXCEL_CACHE_DIR:-$HOME/.cache/mlxcel}/xla/`, so subsequent loads of the same model geometry reuse the compiled module.
 
+On CUDA the prefill is compiled for the compute capability of the GPU that runs it, which lets its matmuls use the tensor cores. On a GB10 this made a 512-token prefill 10 times faster on Gemma 4 31B and 3.8 times faster on GLM-4.5-Air than IREE's default target; see [the measurements](benchmark_results/xla-cuda-prefill-gb10-2026-12-24.md).
+
 ---
 
 ## Supported targets and quantization

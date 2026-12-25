@@ -126,6 +126,22 @@ impl<'a> LayerTaps<'a> {
         self.captured.push(mixed);
     }
 
+    /// Whether the layer loop submits each layer's output for evaluation as
+    /// it is built, as a one-row decode step does: a verify block off Metal
+    /// (issue #4400). Its rows run one at a time there to keep decode's bytes,
+    /// so the lazy graph of a 3-row block takes about 8 ms of host time to
+    /// build on GB10; submitted whole, the GPU idles for that long every
+    /// round (a width-3 round measured 59 ms, and 51 to 56 ms layer by
+    /// layer). Evaluation order does not change a kernel or its inputs, and
+    /// `dflash_verify_logits_match_the_probed_verify_forward` holds the
+    /// logits to the forward the exactness probe measures. Metal keeps the
+    /// single submission it was measured with.
+    ///
+    /// Used by: [`Qwen4ExpModel::forward_hidden_streams_tapped`].
+    pub(crate) fn submits_each_layer(&self) -> bool {
+        self.decode_equivalent && !mlxcel_core::metal_is_available()
+    }
+
     pub(crate) fn into_captured(self) -> Vec<UniquePtr<MlxArray>> {
         self.captured
     }
@@ -341,12 +357,13 @@ impl SpeculativeTarget for crate::vision::Qwen4ExpVLModel {
     /// The acceptance-aware width policy may choose, each round, between the
     /// widths the gate probed and a one-row classic step (issue #4260).
     /// Only off Metal does the server hand the loop that list
-    /// (`DFlashTargetModel::b1_probed_widths`, the requested width alone), so
-    /// on Metal the policy stays off and every round keeps the requested
-    /// width, as before. On GB10 a width-3 verify round costs more than the
-    /// drafts it lands on prose, and without the policy the burst runs below
-    /// classic decode (issue #4291). A one-row step is the decode chain the
-    /// probe compares against, so it needs no measurement of its own.
+    /// (`DFlashTargetModel::b1_exact_widths`: the requested width and, since
+    /// issue #4400, width 2 when its own probe passes), so on Metal the
+    /// policy stays off and every round keeps the requested width, as
+    /// before. On GB10 a width-3 verify round costs more than the drafts it
+    /// lands on prose, and without the policy the burst runs below classic
+    /// decode (issue #4291). A one-row step is the decode chain the probe
+    /// compares against, so it needs no measurement of its own.
     fn adapts_over_probed_widths(&self) -> bool {
         true
     }

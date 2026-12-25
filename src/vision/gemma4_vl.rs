@@ -47,6 +47,10 @@ pub struct Gemma4VLModel {
     /// Per-`SequenceId` storage for projected `per_layer_inputs`
     /// Mirrors `MRopeState`.
     per_layer_inputs_state: Gemma4PerLayerInputsState,
+    /// Whether the checkpoint declares `use_bidirectional_attention:
+    /// "vision"` (31B, 26B-A4B): each image span then attends
+    /// bidirectionally within itself during prefill (issue #4273).
+    use_bidirectional_vision: bool,
     _weight_backing: crate::models::Gemma4WeightBacking,
 }
 
@@ -60,6 +64,9 @@ impl Gemma4VLModel {
         boi_token_id: i32,
         eoi_token_id: i32,
     ) -> Self {
+        let use_bidirectional_vision = text_model
+            .text_config()
+            .uses_bidirectional_vision_attention();
         Self {
             text_model,
             vision_tower,
@@ -75,8 +82,26 @@ impl Gemma4VLModel {
             eoa_token_id: 258_883,
             audio_extractor_config: audio::AudioFeatureExtractorConfig::default(),
             per_layer_inputs_state: Gemma4PerLayerInputsState::new(),
+            use_bidirectional_vision,
             _weight_backing: crate::models::Gemma4WeightBacking::default(),
         }
+    }
+
+    /// Per-position image block ids for the bidirectional overlay during an
+    /// embeddings-driven prefill, or `None` when the checkpoint is causal or
+    /// the prompt holds no image token. Shares the Gemma 4 Unified derivation
+    /// ([`super::gemma4_unified_mask::vision_block_ids_array`]). Video frames are
+    /// merged through `image_token_id` placeholders on this path, so each
+    /// frame is its own block.
+    fn block_ids_array_for(&self, input_ids: &MlxArray) -> Option<UniquePtr<MlxArray>> {
+        if !self.use_bidirectional_vision {
+            return None;
+        }
+        super::gemma4_unified_mask::vision_block_ids_array(
+            input_ids,
+            self.image_token_id,
+            self.image_token_id,
+        )
     }
 
     pub(crate) fn set_weight_backing(
@@ -568,12 +593,18 @@ impl LanguageModel for Gemma4VLModel {
                     .or_else(|| self.per_layer_inputs_state.take_fallback()),
                 None => self.per_layer_inputs_state.take_fallback(),
             };
-            self.text_model.forward_with_inputs_and_sequence_id(
+            let block_ids = if mask.is_none() {
+                self.block_ids_array_for(input_ids)
+            } else {
+                None
+            };
+            self.text_model.forward_unified_with_inputs_and_sequence_id(
                 input_ids,
                 Some(embeds),
                 per_layer_inputs.as_ref().and_then(|arr| arr.as_ref()),
                 mask,
                 seq_id,
+                block_ids.as_ref().and_then(|arr| arr.as_ref()),
             )
         } else {
             self.text_model
@@ -625,14 +656,21 @@ impl LanguageModel for Gemma4VLModel {
                     .or_else(|| self.per_layer_inputs_state.take_fallback()),
                 None => self.per_layer_inputs_state.take_fallback(),
             };
-            self.text_model.last_logits_with_inputs_and_sequence_id(
-                input_ids,
-                Some(embeds),
-                per_layer_inputs.as_ref().and_then(|arr| arr.as_ref()),
-                mask,
-                seq_id,
-                last_pos,
-            )
+            let block_ids = if mask.is_none() {
+                self.block_ids_array_for(input_ids)
+            } else {
+                None
+            };
+            self.text_model
+                .unified_last_logits_with_inputs_and_sequence_id(
+                    input_ids,
+                    Some(embeds),
+                    per_layer_inputs.as_ref().and_then(|arr| arr.as_ref()),
+                    mask,
+                    seq_id,
+                    block_ids.as_ref().and_then(|arr| arr.as_ref()),
+                    last_pos,
+                )
         } else {
             self.text_model
                 .forward_last_logits_with_sequence_id(input_ids, seq_id, caches, mask, last_pos)
@@ -691,22 +729,28 @@ impl LanguageModel for Gemma4VLModel {
         request: &mlxcel_core::cache::LayerStateForward<'_>,
         rows: &mut [&mut [mlxcel_core::cache::LayerState]],
     ) -> Result<UniquePtr<MlxArray>, String> {
-        let per_layer_inputs = if request.input_embeddings.is_some() {
-            match request.seq_ids.and_then(|ids| ids.first().copied()) {
+        let (per_layer_inputs, block_ids) = if request.input_embeddings.is_some() {
+            let per_layer_inputs = match request.seq_ids.and_then(|ids| ids.first().copied()) {
                 Some(id) => self
                     .per_layer_inputs_state
                     .take_for_sequence(id)
                     .or_else(|| self.per_layer_inputs_state.take_fallback()),
                 None => self.per_layer_inputs_state.take_fallback(),
-            }
+            };
+            let block_ids = if request.mask.is_none() {
+                self.block_ids_array_for(request.input_ids)
+            } else {
+                None
+            };
+            (per_layer_inputs, block_ids)
         } else {
-            None
+            (None, None)
         };
         self.text_model.forward_layer_state_with_vlm_inputs(
             request,
             rows,
             per_layer_inputs.as_ref().and_then(|arr| arr.as_ref()),
-            None,
+            block_ids.as_ref().and_then(|arr| arr.as_ref()),
         )
     }
 

@@ -176,3 +176,106 @@ fn qwen4_targets_outside_the_measured_layout_still_profile() {
         );
     }
 }
+
+/// A scheduler serving `model` with a DFlash dispatch at `block_size`, its
+/// policy state attached the way `model_worker` attaches it. The drafter
+/// path is never read: the slot loads lazily, on the first burst.
+fn dflash_scheduler(model: LoadedModel, block_size: u32) -> BatchScheduler {
+    use crate::server::config::{DecodeStorageBackend, PreemptionPolicy, ServerConfig};
+    use crate::server::state::BatchMetrics;
+
+    let (_tx, rx) = mpsc::channel();
+    BatchScheduler::with_config(
+        model,
+        crate::tokenizer::MlxcelTokenizer::stub(),
+        Vec::new(),
+        rx,
+        4,
+        8,
+        Arc::new(BatchMetrics::new()),
+        Arc::new(BatchObservability::new()),
+        0,
+        false,
+        PreemptionPolicy::default(),
+        ServerConfig::default().max_batch_prefill,
+        DecodeStorageBackend::Dense,
+    )
+    .with_speculative_dispatch(crate::server::SpeculativeDispatch::DFlash {
+        draft_model_path: std::path::PathBuf::from(
+            "/nonexistent/mlxcel-4400-declined-dflash/must-not-load-drafter",
+        ),
+        block_size,
+        block_size_source: crate::cli::draft_block_policy::BlockSizeSource::Override,
+        user_requested_explicit_kind: true,
+    })
+    .with_mtp_policy(Some("tiny-qwen4-4400".to_string()))
+}
+
+/// A DFlash pairing the exactness gate declines can never burst: the verdict
+/// is memoized for the process. Off Metal the worker then drops the dispatch,
+/// so its ticks are the ones a server without a drafter runs (decode-graph
+/// steps on CUDA) and not ticks "a speculative dispatch drives", while the
+/// policy endpoint still reports the decline (issue #4400). Metal, where the
+/// drop was not measured, keeps the dispatch and declines per request, as
+/// before. A pairing the gate admits keeps its dispatch. The verdicts are seeded at widths no other
+/// fixture test probes; width 2, which the admitted pairing also probes, is
+/// left to its real probe, since the verdict cache is process-wide and other
+/// tests read the fixture's width-2 verdict.
+#[test]
+fn a_dflash_dispatch_the_exactness_gate_declines_is_dropped() {
+    use crate::models::speculative_exactness::{ProbeFamily, ProbeKey, seed_decision_for_test};
+    let _runtime = crate::initialize_runtime();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if std::env::var_os("MLXCEL_MTP_ALLOW_INEXACT").is_some() {
+        eprintln!("MLXCEL_MTP_ALLOW_INEXACT is set; skipping");
+        return;
+    }
+    let (declined_width, admitted_width) = (6u32, 5u32);
+    for (block_size, decision) in [(declined_width, false), (admitted_width, true)] {
+        let text_model = tiny_model(&fixture("model"));
+        seed_decision_for_test(
+            ProbeKey {
+                family: ProbeFamily::Qwen4Exp,
+                block_size,
+                hidden_size: text_model.config().raw.hidden_size as u32,
+                num_hidden_layers: text_model.config().raw.num_hidden_layers as u32,
+            },
+            decision,
+        );
+    }
+
+    let sched = dflash_scheduler(qwen4(tiny_model(&fixture("model"))), declined_width);
+    if mlxcel_core::metal_is_available() {
+        assert!(
+            matches!(
+                sched.speculative_dispatch(),
+                crate::server::SpeculativeDispatch::DFlash { .. }
+            ),
+            "Metal keeps a declined pairing's dispatch, as before issue #4400"
+        );
+    } else {
+        assert!(
+            matches!(
+                sched.speculative_dispatch(),
+                crate::server::SpeculativeDispatch::Disabled
+            ),
+            "a declined pairing leaves no dispatch"
+        );
+        assert!(!sched.should_dispatch_speculative());
+    }
+    let snapshot = sched
+        .batch_observability
+        .mtp_policy_snapshot()
+        .expect("the policy state is published at attach");
+    assert_eq!(snapshot.status, MtpPolicyStatus::ExactnessDeclined);
+
+    let sched = dflash_scheduler(qwen4(tiny_model(&fixture("model"))), admitted_width);
+    assert!(
+        matches!(
+            sched.speculative_dispatch(),
+            crate::server::SpeculativeDispatch::DFlash { .. }
+        ),
+        "an admitted pairing keeps its dispatch"
+    );
+    assert!(sched.should_dispatch_speculative());
+}

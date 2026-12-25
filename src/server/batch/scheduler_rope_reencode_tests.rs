@@ -21,6 +21,7 @@ use std::sync::{Arc, mpsc};
 
 use mlxcel_core::speculative::prompt_lookup::PromptLookupConfig;
 
+use super::pad_trim::set_alignment_override_for_test;
 use super::scheduler_model_owned_cache_tests::test_store;
 use super::scheduler_prompt_cache_plan_tests::run_turn;
 use super::scheduler_prompt_lookup_tests::enqueue;
@@ -134,6 +135,40 @@ fn a_single_row_re_encodes_at_the_threshold() {
                 assert!(sched.rope_reencodes.is_empty(), "state left behind");
             }
         }
+    }
+}
+
+/// Tile padding is not part of the sequence: a prompt below the threshold keeps
+/// the short table when its last piece is padded past it, whether that piece
+/// starts the prompt or follows another one.
+#[test]
+fn a_padded_prefill_keeps_the_table_of_the_real_length() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let model = tiny_longrope_model_with(false);
+    for aligned in [true, false] {
+        set_alignment_override_for_test(Some(aligned));
+        for (len, chunk) in [(L - 1, 0), (L, 0), (L, 2), (L + 2, 0), (L + 2, 2)] {
+            let prompt = telling_or_any_prompt(&model, len);
+            let mut sched = scheduler(DecodeStorageBackend::Dense, chunk, false);
+            let _rx = enqueue(&mut sched, &prompt, STEPS);
+            let (done, _) = drain(&mut sched);
+            assert_eq!(
+                reply(&done, &prompt),
+                fresh_greedy(&model, &prompt, STEPS),
+                "aligned {aligned}, chunk {chunk}, {prompt:?}"
+            );
+        }
+    }
+    set_alignment_override_for_test(None);
+}
+
+/// A prompt past the threshold never crosses it, so none separates a re-encode
+/// from the in-place switch there.
+fn telling_or_any_prompt(model: &crate::models::Phi3Model, len: usize) -> Vec<i32> {
+    if len <= L {
+        telling_prompt(model, len, STEPS)
+    } else {
+        (0..len as i32).map(|i| (7 + 5 * i) % 32).collect()
     }
 }
 
