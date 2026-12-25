@@ -218,6 +218,7 @@ struct Run {
     /// Tokens the observer was shown.
     observed: Rc<RefCell<Vec<i32>>>,
     max_tokens: usize,
+    eos: Vec<i32>,
 }
 
 impl Run {
@@ -248,6 +249,7 @@ impl Run {
             seen,
             observed: Rc::default(),
             max_tokens: max,
+            eos: Vec::new(),
         }
     }
 
@@ -264,7 +266,7 @@ impl Run {
                 &mut self.caches,
                 FIRST_BONUS,
                 ffi::zeros(&[1, 1, HIDDEN], crate::dtype::FLOAT32),
-                &[],
+                &self.eos,
                 self.max_tokens,
                 &AtomicBool::new(false),
                 logprobs,
@@ -305,7 +307,7 @@ impl Run {
                 tokens,
                 rows,
                 ms,
-                &[],
+                &self.eos,
                 self.max_tokens,
                 &AtomicBool::new(false),
                 &LogprobsConfig::default(),
@@ -394,7 +396,7 @@ fn a_long_classic_run_is_handed_to_the_caller_and_the_loop_resumes() {
     let rows = run.seen.rows.borrow();
     assert_eq!(rows[..3], [1, 1, 9], "{rows:?}");
     assert!(rows.iter().all(|&r| r >= 1));
-    assert!(rows.iter().sum::<i32>() as usize <= max - 1, "{rows:?}");
+    assert!((rows.iter().sum::<i32>() as usize) < max, "{rows:?}");
     assert!(
         out.diagnostics.accepted_tokens > 0,
         "a round drafted after a resume"
@@ -546,4 +548,112 @@ fn resuming_without_a_suspended_run_is_an_error() {
     );
     assert!(matches!(result, Err(DrafterError::DraftFailed { .. })));
     assert!(run.generator.abandon_suspended(1, 1.0).is_none());
+}
+
+/// A classic run of the policy that the emission budget ends is handed with
+/// no resume: the caller finishes the request, so it need not capture the
+/// drafter's rows for a draft that never comes.
+#[test]
+fn a_classic_run_the_budget_ends_is_handed_without_a_resume() {
+    // The schedule of the first test: two drafted rounds and three classic
+    // steps that time a step leave five of the eleven tokens to emit, which
+    // is the rest of the policy's first classic run of eight.
+    let max = 11;
+    let mut run = Run::new(adaptive_target(), 3, &[2, 3], usize::MAX, max);
+    run.generator.set_classic_handoff(true);
+    let out = run.start(&LogprobsConfig::default());
+    let handoff = out.handoff.expect("the classic run is handed");
+    let emitted = 1 + run.observed.borrow().len();
+    assert_eq!(emitted + handoff.steps, max, "{handoff:?} after {emitted}");
+    assert_eq!(
+        handoff,
+        ClassicHandoff {
+            steps: 5,
+            resumes: false
+        }
+    );
+    let last = *run.observed.borrow().last().expect("a token");
+    let (tokens, _rows, ms) = run.caller_steps(last, handoff.steps);
+    let mut all = vec![FIRST_BONUS];
+    all.extend(run.observed.borrow().iter());
+    all.extend_from_slice(&tokens);
+    assert_eq!(all[1..], chain(FIRST_BONUS, max - 1));
+    let diagnostics = run
+        .generator
+        .abandon_suspended(handoff.steps, ms)
+        .expect("a suspended run");
+    assert_eq!(diagnostics.handed_classic_steps, 5);
+    assert_eq!(diagnostics.emitted_tokens, max - 1);
+    assert!(!run.generator.is_suspended());
+}
+
+/// A classic run inside the loop that ends on EOS has already queued the
+/// step after it, which forwarded the EOS token. A target that keeps its
+/// state gets that step rolled back, so the state holds what classic decode
+/// forwarded (every token before the EOS); a target that drops its caches
+/// keeps the row, as before.
+#[test]
+fn a_classic_run_that_ends_on_eos_leaves_the_state_classic_decode_leaves() {
+    for final_rollback in [true, false] {
+        let target = ChainTarget {
+            adapts: true,
+            final_rollback,
+            row_cost: ROW_COST,
+        };
+        let max = 48;
+        let mut run = Run::new(target, 3, &[2, 3], usize::MAX, max);
+        // The seventh token: the second step of the policy's second classic
+        // run, after two drafted rounds and the three steps that time one.
+        let tokens = chain(FIRST_BONUS, max - 1);
+        let eos = tokens[6];
+        assert!(!tokens[..6].contains(&eos));
+        run.eos = vec![eos];
+        let out = run.start(&LogprobsConfig::default());
+        assert!(out.handoff.is_none());
+        assert_eq!(out.tokens, tokens[..7], "final_rollback {final_rollback}");
+        assert_eq!(run.seen.drafts.get(), 2, "the EOS lands in a classic run");
+        let mut classic = vec![FIRST_BONUS];
+        classic.extend_from_slice(&tokens[..6]);
+        if final_rollback {
+            assert_eq!(run.caches[0], classic, "the EOS is not forwarded");
+        } else {
+            classic.push(eos);
+            assert_eq!(run.caches[0], classic, "the queued step stays");
+        }
+    }
+}
+
+/// A fresh run on a generator that waits for a resume ends the suspended
+/// run: its loop state describes caches and a drafter context the new run
+/// resets, so it can be neither resumed nor reported afterwards.
+#[test]
+fn a_fresh_run_ends_a_suspended_one() {
+    let mut run = Run::new(adaptive_target(), 3, &[2, 3], usize::MAX, 64);
+    run.generator.set_classic_handoff(true);
+    assert!(run.start(&LogprobsConfig::default()).handoff.is_some());
+    assert!(run.generator.is_suspended());
+
+    run.generator.set_classic_handoff(false);
+    run.caches = vec![Vec::new()];
+    run.max_tokens = 3;
+    let out = run.start(&LogprobsConfig::default());
+    assert!(out.handoff.is_none());
+    assert_eq!(out.tokens, chain(FIRST_BONUS, 2));
+    assert!(!run.generator.is_suspended());
+    let mut unseen =
+        |_: usize, _: &[i32], _: &[Option<TokenLogprobData>]| ControlFlow::Continue(());
+    let resumed = run.generator.resume_observed(
+        &run.target,
+        &mut run.caches,
+        &[1],
+        ffi::zeros(&[1, 1, HIDDEN], crate::dtype::FLOAT32),
+        1.0,
+        &[],
+        3,
+        &AtomicBool::new(false),
+        &LogprobsConfig::default(),
+        &mut unseen,
+    );
+    assert!(matches!(resumed, Err(DrafterError::DraftFailed { .. })));
+    assert!(run.generator.abandon_suspended(0, 0.0).is_none());
 }

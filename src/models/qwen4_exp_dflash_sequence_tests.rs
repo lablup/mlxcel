@@ -186,6 +186,59 @@ fn the_sequence_target_runs_the_forwards_of_the_burst_owned_target() {
     }
 }
 
+/// A classic run that ends on a token rolls back the one-row step it had
+/// queued past it, keeping no row of it (`accepted == -1`, issue #4421): the
+/// state is the one before that step, so the next two steps (the second
+/// reads the recurrent state and convolution window the first left) are the
+/// ones classic decode runs.
+#[test]
+fn a_one_row_step_rolls_back_to_the_state_before_it() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let tokens = prompt(20);
+    let head = 14;
+    for (index, (label, vlm)) in fixtures().into_iter().enumerate() {
+        let model = &vlm.text_model;
+        let seq = SequenceId::from_raw(4521 + index as u64);
+        let target = Qwen4ExpSequenceDFlashTarget::new(&vlm, seq);
+        let mut state = model.make_layer_state().expect("layer state");
+        let mut owned = model.make_dflash_caches();
+        sequence_prefill(
+            model,
+            seq,
+            &mut state,
+            &tokens[..head],
+            0,
+            5,
+            PrefillSplits::NONE,
+            None,
+        );
+        model
+            .dflash_prefill(
+                &ids(&tokens[..head]),
+                &mut owned,
+                &TAPS,
+                5,
+                PrefillSplits::NONE,
+                &AtomicBool::new(false),
+            )
+            .expect("not cancelled");
+
+        let queued =
+            target.classic_step_forward(&ids(&tokens[head + 3..head + 4]), &mut state, &TAPS, true);
+        target.rollback_partial(&mut state, &queued, -1, 1);
+        for at in [head, head + 1] {
+            let step = ids(&tokens[at..at + 1]);
+            let pooled = target.classic_step_forward(&step, &mut state, &TAPS, true);
+            let reference = vlm.classic_step_forward(&step, &mut owned, &TAPS, true);
+            assert_same(
+                &format!("{label} step {at} after a keep-none rollback"),
+                &pooled,
+                &reference,
+            );
+        }
+    }
+}
+
 /// A prefill that starts past an adopted prefix forwards only the suffix and
 /// lands on the cold prefill's logits and state: the cold run is cut at the
 /// adopted position, as the prompt cache's snapshot boundary cuts it. Its

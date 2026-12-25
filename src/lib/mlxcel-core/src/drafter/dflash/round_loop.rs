@@ -271,7 +271,10 @@ pub trait SpeculativeTarget {
     /// scheduler's per-sequence layer state, which the prompt cache snapshots
     /// and classic decode continues from) says `true`: the loop then keeps the
     /// bonus row and one row per token the round emitted before the last, so
-    /// the state holds exactly what classic decode would have forwarded.
+    /// the state holds exactly what classic decode would have forwarded. A
+    /// classic run that ends on a token rolls back the one-row step it had
+    /// queued past it with `accepted == -1` and `block_size == 1` (keep no
+    /// row), which such a target's [`Self::rollback_partial`] must accept.
     fn rolls_back_final_round(&self) -> bool {
         false
     }
@@ -721,6 +724,9 @@ impl DFlashGenerator {
     fn reset_run_state(&mut self) {
         self.generated_tokens.clear();
         self.accept_lens.clear();
+        // A fresh run ends a suspended one: its loop state describes caches
+        // and a drafter context the new run resets (issue #4421).
+        self.suspended = None;
     }
 }
 
@@ -1353,9 +1359,13 @@ impl DFlashGenerator {
                     diagnostics.emitted_tokens = self.generated_tokens.len();
                     diagnostics.total_decode_time_ms =
                         decode_start.elapsed().as_secs_f64() * 1000.0;
+                    // A run that reaches the end of the emission budget, the
+                    // unprobed tail or a policy run the budget cut short,
+                    // has nothing to come back to: the caller finishes the
+                    // request and need not capture the drafter's rows.
                     let handoff = ClassicHandoff {
                         steps,
-                        resumes: !unprobed,
+                        resumes: !unprobed && emitted + steps < max_tokens,
                     };
                     let reported = diagnostics.clone();
                     self.suspended = Some(Box::new(LoopState {
