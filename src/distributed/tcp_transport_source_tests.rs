@@ -103,6 +103,8 @@ async fn one_source_leaves_connections_to_another() {
 #[tokio::test]
 async fn a_flood_of_one_source_lets_another_through() {
     const FLOODING: usize = 8;
+    // Far more than the queue holds, and little enough to keep all of them.
+    const FRAMES: usize = 5000;
     let bind = async |address: &str| {
         let config = TcpTransportConfig {
             bind_address: address.to_string(),
@@ -123,7 +125,11 @@ async fn a_flood_of_one_source_lets_another_through() {
     for _ in 0..FLOODING {
         let (client, server) = (bind("[::1]:0").await, format!("[::1]:{port}"));
         flood.push(tokio::spawn(async move {
-            while client.send(&server, ping()).await.is_ok() {}
+            for _ in 0..FRAMES {
+                if client.send(&server, ping()).await.is_err() {
+                    break;
+                }
+            }
         }));
     }
     let healthy = bind("127.0.0.1:0").await;

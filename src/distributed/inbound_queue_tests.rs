@@ -249,6 +249,30 @@ async fn a_frame_without_room_counts_and_survives_its_connection() {
     assert!(queue.is_clear());
 }
 
+/// A connection without room does not go on before its frame is queued, or received
+/// if it never fits.
+#[tokio::test]
+async fn a_push_without_room_waits() {
+    for (bytes, first) in [(MAX_FRAME, Some(0)), (3 * MAX_FRAME, None)] {
+        let queue = InboundQueue::new(MAX_FRAME);
+        let progress = PeerProgress::default();
+        for id in first {
+            assert!(soon("push", push(&queue, &progress, 1, id, MAX_FRAME)).await);
+        }
+        let mut second = std::pin::pin!(push(&queue, &progress, 1, 1, bytes));
+        for _ in 0..10 {
+            tokio::select! {
+                biased;
+                _ = &mut second => panic!("the connection went on without room"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+        assert_eq!(received(&queue).await, first.unwrap_or(1));
+        assert!(soon("push", second).await);
+        assert_eq!(queue.len(), (first.map_or(0, |_| 1), 0));
+    }
+}
+
 /// A `recv` that already waits wakes up for a frame that no queue could hold.
 #[tokio::test]
 async fn a_frame_without_room_wakes_the_receiver() {
@@ -383,15 +407,17 @@ async fn a_frame_in_the_last_moment_wakes_the_receiver() {
     soon("recv", receiver).await.unwrap();
 }
 
-/// A queue that closes at any moment ends every call and keeps nothing.
+/// A queue that closes at any moment ends every call and keeps nothing. The frames
+/// of a round are few enough to fit in memory if nothing held the connections back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn closing_under_load_leaves_nothing() {
+    const FRAMES: usize = 500;
     for round in 0..100 {
         let queue = Arc::new(InboundQueue::new(MAX_FRAME));
         let progress = PeerProgress::default();
         let taken = Arc::new(AtomicUsize::new(0));
         let mut tasks: Vec<_> = (0..12)
-            .map(|c| connection(&queue, &progress, c, 10_000))
+            .map(|c| connection(&queue, &progress, c, FRAMES))
             .collect();
         for _ in 0..3 {
             let (queue, taken) = (Arc::clone(&queue), Arc::clone(&taken));
@@ -401,9 +427,12 @@ async fn closing_under_load_leaves_nothing() {
                 }
             }));
         }
-        while taken.load(Ordering::Relaxed) < round {
-            tokio::task::yield_now().await;
-        }
+        let some = async {
+            while taken.load(Ordering::Relaxed) < round {
+                tokio::task::yield_now().await;
+            }
+        };
+        soon("the first receives", some).await;
         queue.close();
         for task in tasks {
             soon("a task", task).await.unwrap();
