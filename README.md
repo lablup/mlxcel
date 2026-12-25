@@ -33,10 +33,25 @@ Prebuilt `mlxcel-macos-aarch64.zip` archives are also attached to the [latest re
 
 ### Install on Linux
 
-Linux binaries are not published to the Homebrew tap. Download an archive from the [latest release](https://github.com/lablup/mlxcel/releases/latest) or [build from source](#build-from-source):
+Linux binaries are not published to the Homebrew tap. Install them with the one-line installer:
+
+```bash
+curl -fsSL https://github.com/lablup/mlxcel/releases/latest/download/install.sh | sh
+```
+
+It detects the host architecture (x86_64 or aarch64) and the GPU stack (NVIDIA CUDA or AMD ROCm), downloads the matching `mlxcel` and `mlxcel-server` archives with their `.sha256` checksums, verifies them, and installs into `~/.local/bin` (override with `MLXCEL_INSTALL_DIR`). A checksum mismatch aborts before installing anything, and a host with no supported GPU stack fails instead of installing a CPU-only build. See [the installer section](docs/installation.md#one-line-installer) for the environment overrides.
+
+<details>
+<summary>Install manually from the release archives</summary>
+
+Download an archive from the [latest release](https://github.com/lablup/mlxcel/releases/latest) or [build from source](#build-from-source):
 
 - **NVIDIA:** Download `mlxcel-linux-*-cuda13.zip` for the CLI or `mlxcel-server-linux-*-cuda13.zip` for the server (both `x86_64` and `aarch64` are published).
 - **AMD (x86_64):** Download `mlxcel-linux-x86_64-rocm.zip` for the CLI or `mlxcel-server-linux-x86_64-rocm.zip` for the server. Both require a [ROCm 10 runtime with hipRTC headers](docs/installation.md#runtime-bundle), OpenBLAS and OpenSSL 3.
+
+Each archive contains `bin/mlxcel` (or `bin/mlxcel-server`); extract it to a directory on your `PATH` and verify the `.sha256` file next to it first with `sha256sum -c`.
+
+</details>
 
 On Linux with an NVIDIA GPU, releases also ship the CUDA container image `ghcr.io/lablup/mlxcel:vX.Y.Z-cuda13` and the Helm chart `oci://ghcr.io/lablup/charts/mlxcel`; see [Docker](docs/docker.md) and [Kubernetes](docs/kubernetes.md).
 

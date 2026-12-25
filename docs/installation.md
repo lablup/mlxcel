@@ -186,6 +186,36 @@ The macOS release workflow also packages a `mlx.metallib` artifact when needed.
 If you distribute binaries manually, verify the runtime package layout against the
 release workflow rather than assuming the executable alone is always sufficient.
 
+## One-line installer
+
+The prebuilt Linux GPU archives can be installed with a single command:
+
+```bash
+curl -fsSL https://github.com/lablup/mlxcel/releases/latest/download/install.sh | sh
+```
+
+`scripts/install.sh` is attached to every release next to the
+`mlxcel-linux-*` archives. It detects the host architecture and GPU stack,
+downloads the matching `mlxcel` and `mlxcel-server` archives plus their
+`.sha256` files, verifies each archive, and installs the binaries into
+`$HOME/.local/bin`.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `MLXCEL_VERSION` | `latest` | Release tag to install (for example `v0.9.0`). |
+| `MLXCEL_INSTALL_DIR` | `$HOME/.local` | Install prefix; binaries go to `<prefix>/bin`. |
+| `MLXCEL_GPU_STACK` | detected | Force `cuda` or `rocm` instead of probing the host. |
+| `MLXCEL_SKIP_PREREQS` | `0` | Set to `1` to skip the missing-prerequisite report. |
+
+The installer never installs a CPU-only build. It exits non-zero and names the
+missing stack when neither an NVIDIA CUDA driver nor an AMD ROCm runtime is
+found, and aborts before installing anything when a checksum does not match.
+The ROCm archive is published for `x86_64` only; `aarch64` hosts need the CUDA
+archive.
+
+The manual archive layout it relies on is shown under [Linux with
+CUDA](#linux-with-cuda) and [Linux with AMD ROCm](#linux-with-amd-rocm).
+
 ## Linux with CUDA
 
 Prerequisites vary by distribution and CUDA version. At minimum you need:
