@@ -1032,13 +1032,23 @@ async fn completion_cluster(
     model_arg: &str,
     decode_model: &str,
 ) -> ([ChildGuard; 3], String, String) {
+    completion_cluster_with_router_ip(roles, model_arg, decode_model, "127.0.0.1").await
+}
+
+/// [`completion_cluster`] with the IP of the router's `--serving-bind`.
+async fn completion_cluster_with_router_ip(
+    roles: &ClusterRoles,
+    model_arg: &str,
+    decode_model: &str,
+    router_ip: &str,
+) -> ([ChildGuard; 3], String, String) {
     let ports = reserve_ports(6);
     let prefill_http = ports[0].to_string();
     let decode_http = ports[1].to_string();
     let router_http = ports[2].to_string();
     let prefill_serving_addr = format!("127.0.0.1:{}", ports[3]);
     let decode_serving_addr = format!("127.0.0.1:{}", ports[4]);
-    let router_serving_addr = format!("127.0.0.1:{}", ports[5]);
+    let router_serving_addr = format!("{router_ip}:{}", ports[5]);
 
     let _decode = spawn_decode(roles, decode_model, &decode_http, &decode_serving_addr);
     let _prefill = spawn_prefill(
@@ -1091,6 +1101,37 @@ async fn completion_cluster(
         router_completions_url,
         router_http,
     )
+}
+
+/// A router bound to every interface gets the first token from the prefill node
+/// and the continuation from the decode node (#4427). Without the return address
+/// the prefill node resolves, the request ends in the handoff timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "spawns three real mlxcel-server processes loading qwen3-0.6b-4bit; run with --ignored"]
+async fn disaggregated_router_bound_to_every_interface_completes_requests() {
+    let model_dir = repo_model_dir(QWEN3_DIR);
+    if !model_dir.exists() {
+        eprintln!("Skipping {QWEN3_DIR}: model directory not found");
+        return;
+    }
+    let model_arg = model_dir.to_string_lossy().to_string();
+    let client = mlxcel::http_tls::client();
+    let mut texts = Vec::new();
+    for router_ip in ["127.0.0.1", "0.0.0.0"] {
+        let roles = ClusterRoles::new();
+        let (_nodes, url, _) =
+            completion_cluster_with_router_ip(&roles, &model_arg, &model_arg, router_ip).await;
+        let prompt = "The capital of France is";
+        let answer = tokio::time::timeout(
+            Duration::from_secs(60),
+            post_completion(&client, &url, COMPLETION_MODEL_ALIAS, prompt),
+        );
+        let (status, text) = answer.await.expect("an answer before the handoff timeout");
+        assert!(status.is_success(), "{router_ip}: {status} {text}");
+        assert!(text.contains("Paris"), "{router_ip}: {text:?}");
+        texts.push(text);
+    }
+    assert_eq!(texts[0], texts[1]);
 }
 
 // A different stop policy is incompatible even with identical weights and

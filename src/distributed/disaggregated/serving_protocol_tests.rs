@@ -54,6 +54,52 @@ fn prefill_request_frame_round_trips_through_a_control_message() {
     assert!(decoded.sampling.thinking_enter_block_on_start);
 }
 
+/// A request is answered at the authenticated identity of its router (#4427). An
+/// unspecified IP stands for it; another port or another concrete IP does not.
+#[test]
+fn a_return_address_is_the_authenticated_router_or_refused() {
+    let accepted = |reply_to: &str, router: &str| {
+        let frame = PrefillRequestFrame {
+            request_id: 1,
+            prompt_tokens: vec![1],
+            sampling: sample_sampling(),
+            max_tokens: 8,
+            reply_to: reply_to.to_owned(),
+            decode_target: None,
+        };
+        frame.accepted_from(router).map(|frame| frame.reply_to)
+    };
+    let (v4, v6) = ("10.0.0.3:8306", "[2001:db8::3]:8306");
+    for (reply_to, router) in [
+        (v4, v4),
+        ("0.0.0.0:8306", v4),
+        ("[::]:8306", v4),
+        ("[::ffff:0.0.0.0]:8306", v4),
+        ("[::ffff:10.0.0.3]:8306", v4),
+        (v6, v6),
+        ("[::]:8306", v6),
+    ] {
+        assert_eq!(accepted(reply_to, router).as_deref(), Some(router));
+    }
+    for (reply_to, router) in [
+        ("0.0.0.0:8307", v4),
+        ("10.0.0.3:8307", v4),
+        ("10.0.0.4:8306", v4),
+        ("127.0.0.1:8306", v4),
+        ("[::ffff:10.0.0.4]:8306", v4),
+        (v6, v4),
+        ("[::]:8307", v6),
+        ("[2001:db8::3]:8307", v6),
+        ("[2001:db8::4]:8306", v6),
+        ("[::1]:8306", v6),
+        (v4, v6),
+        ("router:8306", v4),
+        ("", v4),
+    ] {
+        assert_eq!(accepted(reply_to, router), None, "{reply_to} from {router}");
+    }
+}
+
 /// Issue #201: a router-chosen decode target round-trips through the frame so
 /// the prefill node forwards the KV handoff to the router-balanced decode node.
 #[test]

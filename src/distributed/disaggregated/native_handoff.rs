@@ -22,6 +22,7 @@ use super::serving_protocol::{DecodeMetaFrame, PrefillRequestFrame, ResultFrame,
 use super::source::{self, Pace, Source, SourceLimit};
 use crate::distributed::handshake_warn::{HandshakeWarnClass, handshake_warn_allowed};
 use crate::distributed::kv_cache_serde::CacheIngestLimits;
+use crate::distributed::peer_identity::PeerMatcher;
 use crate::distributed::pending_handshakes::source_share;
 use crate::distributed::tcp_transport::TcpTransportConfig;
 use crate::distributed::transport::{Received, Transport, TransportMessage};
@@ -1243,6 +1244,8 @@ async fn reply(
     inbox: &mut Inbox,
     attempt: u128,
 ) -> anyhow::Result<Control> {
+    // The configured spelling of an address may differ from the authenticated one.
+    let decode = PeerMatcher::literal(peer);
     loop {
         let (from, frame) = transport.recv().await?;
         if matches!(&frame,TransportMessage::Control{operation,..} if operation==PrefillRequestFrame::OPERATION)
@@ -1251,7 +1254,7 @@ async fn reply(
                 inbox.push_back((from, frame));
             } else if let TransportMessage::Control { payload, .. } = frame
                 && let Ok(request) = PrefillRequestFrame::decode(&payload)
-                && request.reply_to == from
+                && let Some(request) = request.accepted_from(&from)
             {
                 // This request is unrelated to the in-flight grant. Reject it
                 // directly rather than aborting the transfer and losing both.
@@ -1269,14 +1272,14 @@ async fn reply(
                 if let Ok(msg) = rejection.encode() {
                     let _ = tokio::time::timeout(
                         Duration::from_millis(100),
-                        transport.send(&from, msg),
+                        transport.send(&request.reply_to, msg),
                     )
                     .await;
                 }
             }
             continue;
         }
-        if from != peer {
+        if !decode.matches(&from) {
             continue;
         }
         match Control::decode(frame)? {
