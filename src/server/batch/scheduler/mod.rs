@@ -584,10 +584,10 @@ pub struct BatchScheduler {
     consecutive_decode_eval_failures: u32,
 
     // -- Batched prefill config --
-    /// Maximum number of pending requests to batch together for prefill.
-    /// When `> 1`, the scheduler may collect multiple queued requests and
-    /// run a single batched forward pass. Falls back to sequential prefill
-    /// when only one request is pending or on any error.
+    /// Maximum number of pending requests taken into one prefill window, and
+    /// of prompts prefilled per step under `max_num_batched_tokens`. The
+    /// window runs as one padded forward pass where the family supports it,
+    /// otherwise as one unchunked forward per prompt.
     max_batch_prefill: usize,
     /// #715: padded-token budget bounding a single batched-prefill window.
     ///
@@ -598,7 +598,7 @@ pub struct BatchScheduler {
     /// the next tick and prefill via the chunked single-sequence path. `0`
     /// disables the cap (uncapped). Resolved once in [`Self::with_config`] /
     /// [`Self::with_max_batch_prefill_tokens`] from the env override, the CLI
-    /// value, or the derived default (`2 * max_batch_prefill * prefill_chunk_size`).
+    /// value, or the derived default (`2 * max_batch_prefill * min(prefill_chunk_size, 512)`).
     max_batch_prefill_tokens: usize,
     /// Decode-time sequence-state backend used by this scheduler.
     decode_storage_backend: DecodeStorageBackend,

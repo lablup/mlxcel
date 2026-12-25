@@ -78,7 +78,7 @@ pub(crate) struct PrefillRow {
 /// Partition a priority-ordered prefill window into execution cohorts.
 ///
 /// `can_batch` is the model-level `supports_batched_prefill()` capability and
-/// `can_pad` is `supports_padded_prefill()`. When `can_batch` is false the
+/// `can_pad` is `supports_padded_cohort_prefill()`. When `can_batch` is false the
 /// model cannot batch any prefill, so the whole window is one sequential cohort.
 ///
 /// See the module documentation for the order-preservation, offset-isolation,

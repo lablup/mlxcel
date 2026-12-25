@@ -117,9 +117,9 @@ fn a_write_to_a_full_pool_panics_with_the_pool_message() {
     let state = Rc::new(RefCell::new(PagedSequenceState::new(&layout)));
     let mut cache = KVCache::new_paged(Rc::new(RefCell::new(pool)), state, 0);
     let tokens = |n| ffi::ones(&[1, 2, n, 4], dtype::FLOAT32);
-    // Fills the only block; were this the write that failed, `offset` would
-    // not reach 4 and the test would fail on the other message.
-    cache.update(tokens(4), tokens(4));
-    assert_eq!(cache.offset, 4);
+    // Fills the only block. It returns its error, so only the write below can
+    // raise the expected panic.
+    let first = cache.try_append_paged(&tokens(4), &tokens(4));
+    assert!(first.is_ok(), "the first block must fit");
     cache.update(tokens(1), tokens(1));
 }

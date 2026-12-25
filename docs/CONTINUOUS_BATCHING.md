@@ -53,7 +53,7 @@ the speculative burst generators stay in the scheduler. Relevant flags:
 | `--parallel N` | 4 | Maximum active (in-flight) sequences; caps the concurrent decode batch. |
 | `--max-batch-size N` | (= `--parallel`) | Maximum sequences decoded together in one batched step. |
 | `--max-batch-prefill N` | 4 | Waiting requests taken into one prefill window: one padded forward on families that support it, otherwise one unchunked forward each. With `--max-num-batched-tokens` it is also the largest number of prompts prefilled in one step. Models that pad prompts of different lengths into one forward (Gemma 4, Llama 3 and Qwen 3 among them) raise it to 64, and the token cap to 16384, when both are left at their defaults. It can change greedy text: see [below](#when-a-long-prompt-answers-differently-next-to-other-requests). |
-| `--max-batch-prefill-tokens N` | (derived) | Padded-token budget bounding one batched prefill's transient memory. Unset derives `2 * max_batch_prefill * min(prefill_chunk_size, 512)`; `0` disables the cap. |
+| `--max-batch-prefill-tokens N` | (derived) | Padded-token budget bounding one batched prefill's transient memory. Unset derives `2 * max_batch_prefill * min(prefill_chunk_size, 512)`, or 16384 for a model that raises the `--max-batch-prefill` default; `0` disables the cap. |
 | `--max-queue-depth N` | 32, or the slot count when larger | Maximum queued (not yet admitted) requests. Without the flag the queue holds at least one wave of `--parallel` requests. |
 | `--prefill-chunk-size N` | 2048 alone; 512 with live decode | Token chunk size for both scheduler states when explicitly set. `--batch-size` / `LLAMA_ARG_BATCH` and `MLXCEL_PREFILL_CHUNK` are equivalent overrides. Without one, the scheduler chooses per tick to preserve single-stream TTFT while bounding admission's effect on active decode latency (#2228), and on Metal an idle tick folds a trailing piece shorter than half a chunk into the piece before it (#3052). An explicit value, `2048` included, keeps the plain split, and so does `--max-num-batched-tokens`. Because the default follows the decode state, it can change greedy text: see [below](#when-a-long-prompt-answers-differently-next-to-other-requests). |
 | `--prefill-grant-interval N` | 16 | Decode ticks a parked chunked prefill yields before it is granted one; bounds an admitted long prompt's time to first token. `0` disables the grant (unbounded wait). Ignored while `--max-num-batched-tokens` is set. |
@@ -174,10 +174,11 @@ roofline, while per-request decode rate falls proportionally. The defaults:
   Batched decode projects index keys and queries once for the full batch, then
   slices them by row after each row's cached prefill.
   At startup the worker reports either `decode path: native batched forward` or `decode path: per-row fallback (aggregate decode throughput will not scale with --parallel)` for every batching-capable model. Qwen 4 Exp and Muse Glimmer currently report the fallback because their serving decode-width paths still dispatch identified rows sequentially; an anonymous-batch or batched-prefill override does not make serving decode native. Hy4 (`hy_v4`) reports it as well: its attention sinks rule out the shared batched MLA decode rows, so every attention step is per sequence (#2354).
-- `--max-batch-prefill 4`: batch up to 4 pending prompts into one prefill pass.
-  Only families that opt into `supports_batched_prefill()` (Llama 3, Qwen 3,
-  Qwen 3.5, Gemma 4, and aliases such as Qwen 2.5) run it as one forward; others
-  take as many prompts and run one forward each.
+- `--max-batch-prefill 4`: take up to 4 pending prompts into one prefill window
+  (64 on models that raise the default, see the table above). Only families that
+  opt into `supports_batched_prefill()`, for example Llama 3, Qwen 3 and Gemma 4,
+  run it as one forward. Qwen 3.5 does so only for prompts of equal length. Other
+  families take as many prompts and run one forward each.
 - Prompt-prefix cache on, bounded to a 2 GiB KV budget (`--prompt-cache-*` to
   retune). A repeated shared prefix (for example a long system prompt) is
   prefilled once and reused.
@@ -424,7 +425,7 @@ To make concurrent and one-at-a-time text agree on a model that reports `decode 
 
 - Set `--prefill-chunk-size` to one value. 2048 and 512 were measured, on Metal only. Do not use `0` for this: it turns chunking off, so a long prompt runs as one forward whose memory grows with its length and which holds every decoding stream until it ends.
 - Add `--no-cache-prompt`, or send `cache_prompt: false` with the request, since a prompt-cache hit is another cut.
-- Add `--max-batch-prefill 1`. When two or more prompts wait together and the first is at most half the `--max-batch-prefill-tokens` budget (2,048 tokens by default), they share one padded forward or each run as one forward, whatever the chunk size. With twelve LFM3 prompts of 1,113 to 2,097 tokens at `--prefill-chunk-size 512`, 9 of 12 concurrent texts matched without this flag and 12 of 12 with it: the three that differed had been prefilled whole while they waited together.
+- Add `--max-batch-prefill 1`. When two or more prompts wait together and the first is at most half the `--max-batch-prefill-tokens` budget (2,048 tokens by default, 8,192 on models that raise the cap to 16384), they share one padded forward or each run as one forward, whatever the chunk size. With twelve LFM3 prompts of 1,113 to 2,097 tokens at `--prefill-chunk-size 512`, 9 of 12 concurrent texts matched without this flag and 12 of 12 with it: the three that differed had been prefilled whole while they waited together.
 - Leave `--max-num-batched-tokens` unset, since a token budget sizes the pieces by load.
 
 These settings make concurrent and one-at-a-time runs agree with each other; the text can still differ from what the default setting answers. They also cost latency. The adaptive default exists because no single size is best, as PR #2226 (above) measured with four Llama-3.2-1B streams on GB10 and an 8,192-token prompt admitted next to them. Fixed at 2048, the streams' ITL p95 during the admission was about 128 ms instead of 56 ms at 512, while the admitted prompt's time to first token was 1.9 to 2.1 s instead of 3.8 to 4.1 s. Fixed at 512, a prompt admitted next to decoding streams is cut almost as it is by default (the default runs a remainder of up to 768 tokens as one piece), and a prompt sent to an idle server pays: at 8,192 tokens its time to first token was 15% (Llama-3.2-1B) and 23% (Qwen3-1.7B) higher on GB10 ([ADR 0007](adr/0007-unified-batch-native-engine.md)). Without the prompt cache every chat turn prefills its whole prompt, and with `--max-batch-prefill 1` waiting short prompts prefill one after another.
@@ -607,7 +608,7 @@ behavior. The flag takes precedence over `MLXCEL_MAX_BATCH_PREFILL_TOKENS`, whic
 takes precedence over the derived default (see
 [environment-variables.md](environment-variables.md)).
 
-The derived 4096 is not what every model runs with. A model that pads prompts of different lengths into one forward (Gemma 4, Llama 3 and Qwen 3 among them) uses 64 requests and 16384 tokens when neither flag nor the variable is changed from its default; `MLXCEL_PREFILL_COHORT_CAPS=0` keeps the derived budget. The figures in this section assume 4096.
+The derived 4096 is not what every model runs with. A model that pads prompts of different lengths into one forward (Gemma 4, Llama 3 and Qwen 3 among them) uses 64 requests and 16384 tokens when neither flag nor the variable is changed from its default; `MLXCEL_PREFILL_COHORT_CAPS=0` keeps the derived budget. The mask bound at 16384 is `2 * 16384^2` bytes, 512 MiB, for a family that builds the mask; Gemma 4, Llama 3 and Qwen 3 do not. The table below compares no cap with a cap of 4096.
 
 The analytic prediction for four concurrent 8k-token prompts on
 `meta-llama-3.1-8b-instruct-4bit` (Apple M1 Ultra, Metal):
@@ -615,12 +616,12 @@ The analytic prediction for four concurrent 8k-token prompts on
 | config | prefill mask window | mask transient (analytic) | path |
 |--------|--------------------:|--------------------------:|------|
 | uncapped (`--max-batch-prefill-tokens 0`) | `[4, 8192, 8192]` FP32 | `4 * 8192^2 * 4 B` = 1024 MiB | single unchunked batched forward |
-| default cap (4096) | four `[≤2048, 8192]` chunk masks | `2048 * 8192 * 4 B` = 64 MiB (one at a time) | 8k prompts spill to the chunked single-sequence path |
+| `--max-batch-prefill-tokens 4096` | four `[≤2048, 8192]` chunk masks | `2048 * 8192 * 4 B` = 64 MiB (one at a time) | 8k prompts spill to the chunked single-sequence path |
 
 The empirical A/B (server phys-footprint peak: RSS does not capture MLX Metal
 buffers on Apple Silicon, so use `/usr/bin/footprint -p <pid>` for
 `phys_footprint_peak`) is pending a measurement session. Reproduce with a server
-started at `--max-batch-prefill-tokens 0` versus the default, driven by four
+started at `--max-batch-prefill-tokens 0` versus `4096`, driven by four
 concurrent 8k-token requests (`scripts/bench_serving_concurrency.py --concurrency 4
 --prompt-tokens 8192`, `--max-tokens` small to isolate prefill).
 

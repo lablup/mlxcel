@@ -839,7 +839,9 @@ impl KVCache {
     /// This constructor never fails. Geometry mismatches (wrong `layer_idx`,
     /// non-`[1, n_kv_heads, n_new, head_dim]` K/V, `B != 1`) surface as a
     /// panic from [`Self::update_and_fetch`] on first write, because the model
-    /// forward signature cannot return a `Result`.
+    /// forward signature cannot return a `Result`. Any later write panics too
+    /// when the pool's block budget is exhausted, so the caller reserves the
+    /// blocks first or writes with [`Self::try_append_paged`].
     pub fn new_paged(
         pool: Rc<RefCell<PagedBlockPool>>,
         state: Rc<RefCell<PagedSequenceState>>,
@@ -3460,7 +3462,7 @@ impl KVCache {
     ///
     /// Panics (with a descriptive message) if the backing is missing, the K/V
     /// batch dim is not `1`, the pool `write_prefill`/`gather_visible` calls
-    /// fail (e.g. geometry mismatch), or the gather is unexpectedly empty after
+    /// fail (see [`Self::write_paged`]), or the gather is unexpectedly empty after
     /// a non-empty write. The model `forward` signature returns a plain tuple,
     /// so there is no `Result` to thread these through; a misuse is a hard bug,
     /// not a recoverable condition.
@@ -3510,8 +3512,9 @@ impl KVCache {
     /// # Panics
     ///
     /// Panics if the pool write fails or the rows keep windows of different
-    /// lengths. The write fails on mismatched geometry and on an exhausted
-    /// block budget. Under a budget the caller must therefore reserve the
+    /// lengths. The write fails on an exhausted block budget. Mismatched
+    /// geometry returns `None` instead, and the row-by-row write then panics
+    /// (see [`Self::write_paged`]). Under a budget the caller must therefore reserve the
     /// blocks before the forward, as for [`Self::write_paged`]. The server
     /// scheduler does so in `run_padded_batched_prefill`, through
     /// `reclaim_idle_blocks` in `src/server/batch/scheduler/block_reclaim.rs`,

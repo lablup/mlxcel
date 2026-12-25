@@ -885,6 +885,24 @@ fn a_contained_panic_is_logged_with_its_message_and_not_returned() {
     assert_eq!(parsed[1].name, "get_time");
 }
 
+/// A tool name comes from the request or the model, so its newline must not
+/// start a new log line either (#4454).
+#[test]
+fn a_tool_name_with_a_newline_stays_on_one_log_line() {
+    let name = "get\nweather";
+    let tools = vec![tool(name, json!({"type": "object"}))];
+    let mut streamer = IncrementalToolCallStreamer::new(&tools, None, false);
+    streamer.feed("<tool_call>{\"name\": \"get\\nweather\", \"arguments\": {");
+    assert_eq!(streamer.calls()[0].name, name);
+
+    let capture = LogCapture::new();
+    let plan = capture.run(|| streamer.plan_final(&mut Vec::new(), "req"));
+    assert_eq!(plan.orphans, [0]);
+    let log = capture.text();
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(log.contains(r"get\nweather"), "{log}");
+}
+
 /// #3209 item c: a `nullable: true` string may coerce to JSON null, so the
 /// streamer holds it and sends it whole instead of streaming the text `null`.
 #[test]

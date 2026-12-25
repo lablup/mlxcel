@@ -1059,7 +1059,8 @@ pub struct ServerConfig {
     /// #715: padded-token budget bounding the batched-prefill transient
     /// (`--max-batch-prefill-tokens`). `None` (the default) lets the scheduler
     /// use `MLXCEL_MAX_BATCH_PREFILL_TOKENS` or the derived default
-    /// (`max_batch_prefill * prefill_chunk_size`); `Some(0)` disables the cap
+    /// (`2 * max_batch_prefill * min(prefill_chunk_size, 512)`, or 16384 for a
+    /// model that prefills padded cohorts); `Some(0)` disables the cap
     /// (uncapped); `Some(n)` sets an explicit budget.
     pub max_batch_prefill_tokens: Option<usize>,
     /// Decode-time storage backend used by the batch scheduler.

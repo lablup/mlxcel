@@ -872,8 +872,9 @@ const DRAFT_MODEL_GROUP: &[&str] = &["--draft-model", "--model-draft"];
 const DRAFT_MAX_GROUP: &[&str] = &["--draft-max", "--draft"];
 /// Chat Completions reasoning alias policy (#1308).
 const REASONING_ALIAS_FIELD_GROUP: &[&str] = &["--reasoning-alias-field"];
-/// Prefill window size (#4454).
+/// Prefill window size and its token cap (#4454).
 const MAX_BATCH_PREFILL_GROUP: &[&str] = &["--max-batch-prefill"];
+const MAX_BATCH_PREFILL_TOKENS_GROUP: &[&str] = &["--max-batch-prefill-tokens"];
 
 /// Every concept whose spellings must be interchangeable across the two
 /// server binaries. Order inside a group is irrelevant: the assertion compares
@@ -905,6 +906,7 @@ const SHARED_SERVER_FLAG_DESCRIPTIONS: &[&[&str]] = &[
     DRY_BREAKER_GROUP,
     REASONING_ALIAS_FIELD_GROUP,
     MAX_BATCH_PREFILL_GROUP,
+    MAX_BATCH_PREFILL_TOKENS_GROUP,
 ];
 
 /// Long names that legitimately exist on `mlxcel serve` and not on
