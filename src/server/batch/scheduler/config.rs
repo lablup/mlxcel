@@ -862,15 +862,14 @@ impl BatchScheduler {
 
     /// Release what the startup exactness probes left behind, so the first
     /// request runs on the allocator state of a server without a drafter
-    /// (issue #4420): the probe chains and row-window caches a family keeps,
-    /// then the allocator's cache of the buffers the probes freed.
+    /// (issue #4420): the probe chains a row-window target keeps, then the
+    /// allocator's cache of the buffers the probes freed.
     ///
     /// The cache matters for the bytes, not only for memory. On GB10 the
     /// cuDNN engine that serves the one-row decode attention from 256 cached
-    /// positions (`eng8_..._k38=1`, stream-K, #2128) rounds differently
-    /// depending on the buffers it is handed, and buffers reused from a cache
-    /// the probes filled are not the ones a server without a drafter hands
-    /// it. A Muse Glimmer 30B 4-bit server whose drafter the probe declined
+    /// positions (`eng8_..._k38=1`, stream-K, #2128) is not bitwise
+    /// reproducible, and its result moved with the allocator state the
+    /// probes left. A Muse Glimmer 30B 4-bit server whose drafter the probe declined
     /// returned other temperature-0 text than the classic server, the same
     /// text every run, until the cache was cleared here; with
     /// `MLXCEL_SDPA_DETERMINISTIC=1` the two agreed without it.
