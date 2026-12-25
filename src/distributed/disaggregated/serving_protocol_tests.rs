@@ -22,6 +22,8 @@ use crate::distributed::transport::TransportMessage;
 use bytes::Bytes;
 use mlxcel_core::generate::SamplingConfig;
 
+const EPOCH: RouterEpoch = RouterEpoch::for_tests(9);
+
 fn sample_sampling() -> SerializableSamplingState {
     sampling_to_serializable(&SamplingConfig::greedy())
 }
@@ -32,6 +34,7 @@ fn prefill_request_frame_round_trips_through_a_control_message() {
     sampling.reasoning_budget = 12;
     sampling.thinking_enter_block_on_start = true;
     let frame = PrefillRequestFrame {
+        router_epoch: EPOCH,
         request_id: 7,
         prompt_tokens: vec![1, 2, 3, 42],
         sampling,
@@ -60,6 +63,7 @@ fn prefill_request_frame_round_trips_through_a_control_message() {
 fn a_return_address_is_the_authenticated_router_or_refused() {
     let accepted = |reply_to: &str, router: &str| {
         let frame = PrefillRequestFrame {
+            router_epoch: EPOCH,
             request_id: 1,
             prompt_tokens: vec![1],
             sampling: sample_sampling(),
@@ -105,6 +109,7 @@ fn a_return_address_is_the_authenticated_router_or_refused() {
 #[test]
 fn prefill_request_frame_carries_router_chosen_decode_target() {
     let frame = PrefillRequestFrame {
+        router_epoch: EPOCH,
         request_id: 9,
         prompt_tokens: vec![5, 6],
         sampling: sample_sampling(),
@@ -124,6 +129,7 @@ fn prefill_request_frame_carries_router_chosen_decode_target() {
 #[test]
 fn prefill_request_frame_decode_target_defaults_to_none() {
     let payload = serde_json::json!({
+        "router_epoch": 9,
         "request_id": 4,
         "prompt_tokens": [1, 2],
         "sampling": sample_sampling(),
@@ -141,6 +147,7 @@ fn decode_meta_frame_round_trips_through_a_control_message() {
     sampling.reasoning_budget = 7;
     sampling.thinking_enter_block_on_start = true;
     let frame = DecodeMetaFrame {
+        router_epoch: EPOCH,
         request_id: 11,
         max_tokens: 32,
         sampling,
@@ -161,6 +168,7 @@ fn decode_meta_frame_round_trips_through_a_control_message() {
 #[test]
 fn result_frame_round_trips_both_phases() {
     let first = ResultFrame {
+        router_epoch: EPOCH,
         request_id: 3,
         phase: ResultPhase::FirstToken,
         tokens: vec![" Hello".to_string()],
@@ -172,6 +180,7 @@ fn result_frame_round_trips_both_phases() {
         prompt_cache_enabled: Some(true),
     };
     let cont = ResultFrame {
+        router_epoch: EPOCH,
         request_id: 3,
         phase: ResultPhase::Continuation,
         tokens: vec![" world".to_string(), "!".to_string()],
@@ -200,6 +209,7 @@ fn result_frame_round_trips_both_phases() {
 #[test]
 fn result_frame_token_ids_are_backward_compatible() {
     let mut payload = serde_json::json!({
+        "router_epoch": 9,
         "request_id": 8,
         "phase": "continuation",
         "tokens": ["</think>", "x"],
@@ -224,6 +234,7 @@ fn result_frame_token_ids_are_backward_compatible() {
 #[test]
 fn result_frame_carries_authoritative_generated_token_count() {
     let frame = ResultFrame {
+        router_epoch: EPOCH,
         request_id: 21,
         phase: ResultPhase::Continuation,
         tokens: Vec::new(),
@@ -242,11 +253,11 @@ fn result_frame_carries_authoritative_generated_token_count() {
 
 /// Issue #387: `generated_tokens` is `serde(default)` so a frame from a sender
 /// predating the field (no `generated_tokens` key) decodes to `None`, which
-/// makes the router fall back to counting emitted text pieces in a mixed-version
-/// cluster.
+/// makes the router fall back to counting emitted text pieces.
 #[test]
 fn result_frame_generated_tokens_defaults_to_none() {
     let payload = serde_json::json!({
+        "router_epoch": 9,
         "request_id": 8,
         "phase": "continuation",
         "tokens": ["x"],
@@ -265,6 +276,7 @@ fn result_frame_generated_tokens_defaults_to_none() {
 #[test]
 fn result_frame_prompt_cache_enabled_defaults_to_none() {
     let mut payload = serde_json::json!({
+        "router_epoch": 9,
         "request_id": 9,
         "phase": "first_token",
         "tokens": ["x"],
@@ -288,6 +300,7 @@ fn result_frame_prompt_cache_enabled_defaults_to_none() {
 #[test]
 fn result_frame_start_sequence_defaults_to_zero() {
     let payload = serde_json::json!({
+        "router_epoch": 9,
         "request_id": 7,
         "phase": "continuation",
         "tokens": ["x"],
@@ -586,4 +599,80 @@ fn sampling_state_from_an_older_peer_without_p_less_defaults_to_disabled() {
         serde_json::from_value(value).expect("deserialize legacy sampling state");
     assert!(!state.p_less);
     assert!(!sampling_from_serializable(&state).p_less);
+}
+
+/// Every frame carries the epoch of the router (#4428), and none decodes without
+/// one, so a node cannot answer a request whose router it does not know. An
+/// epoch of zero is none.
+#[test]
+fn every_frame_carries_the_epoch_and_needs_it() {
+    const DIGITS: &str = "1234567890123456789";
+    let router_epoch = RouterEpoch::for_tests(DIGITS.parse().unwrap());
+    let request = PrefillRequestFrame {
+        router_epoch,
+        request_id: 1,
+        prompt_tokens: vec![1],
+        sampling: sample_sampling(),
+        max_tokens: 8,
+        reply_to: "127.0.0.1:5555".to_owned(),
+        decode_target: None,
+    };
+    let meta = DecodeMetaFrame {
+        router_epoch,
+        request_id: 1,
+        max_tokens: 8,
+        sampling: sample_sampling(),
+        reply_to: "127.0.0.1:5555".to_owned(),
+    };
+    let result = ResultFrame {
+        router_epoch,
+        request_id: 1,
+        phase: ResultPhase::FirstToken,
+        tokens: Vec::new(),
+        token_ids: Vec::new(),
+        start_sequence: 0,
+        done: true,
+        error: None,
+        generated_tokens: None,
+        prompt_cache_enabled: None,
+    };
+    type Epoch = fn(&[u8]) -> Result<RouterEpoch>;
+    let frames: [(TransportMessage, String, Epoch); 3] = [
+        (request.encode().unwrap(), format!("{request:?}"), |p| {
+            Ok(PrefillRequestFrame::decode(p)?.router_epoch)
+        }),
+        (meta.encode().unwrap(), format!("{meta:?}"), |p| {
+            Ok(DecodeMetaFrame::decode(p)?.router_epoch)
+        }),
+        (result.encode().unwrap(), format!("{result:?}"), |p| {
+            Ok(ResultFrame::decode(p)?.router_epoch)
+        }),
+    ];
+    for (message, debug, epoch) in frames {
+        let (_, payload) = control_parts(message).unwrap();
+        assert_eq!(epoch(&payload).unwrap(), router_epoch);
+        assert!(!debug.contains(DIGITS), "{debug}");
+        let mut json: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(json["router_epoch"].to_string(), DIGITS);
+        for none in [Some(serde_json::json!(0)), None] {
+            json.as_object_mut().unwrap().remove("router_epoch");
+            if let Some(none) = none {
+                json["router_epoch"] = none;
+            }
+            assert!(epoch(&serde_json::to_vec(&json).unwrap()).is_err());
+        }
+    }
+}
+
+#[test]
+fn a_cancellation_names_its_request() {
+    let request = RequestKey {
+        router_epoch: EPOCH,
+        request_id: 77,
+    };
+    let (_, payload) = control_parts(cancel_request(request)).unwrap();
+    assert_eq!(cancelled_request(&payload).unwrap(), request);
+    assert!(cancelled_request(&payload[..15]).is_err());
+    assert!(cancelled_request(&[&payload[..], &[0]].concat()).is_err());
+    assert!(cancelled_request(&[0; 16]).is_err());
 }

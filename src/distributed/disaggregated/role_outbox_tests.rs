@@ -17,14 +17,16 @@
 
 use super::*;
 use crate::distributed::disaggregated::native_handoff::Request;
-use crate::distributed::disaggregated::serving_protocol::ResultFrame;
+use crate::distributed::disaggregated::serving_protocol::{ResultFrame, RouterEpoch};
 use crate::distributed::mock_transport::{MockRouter, MockTransport, MockTransportConfig};
 use crate::distributed::tcp_transport::{TcpTransport, TcpTransportConfig};
 use crate::distributed::test_log::Log;
 
+const EPOCH: RouterEpoch = RouterEpoch::for_tests(1);
+
 fn ticket(nonce: u128) -> Ticket {
     let request = Request {
-        router_epoch: 1,
+        router_epoch: EPOCH,
         id: 1,
         tenant: [0; 32],
     };
@@ -71,7 +73,11 @@ async fn node(net: &MockRouter, latency: Duration) -> Arc<MockTransport> {
 
 /// The result frames of request `id`.
 fn stream(id: u64) -> After {
-    After::Stream(SequenceId::from_raw(id), id)
+    let request = RequestKey {
+        router_epoch: EPOCH,
+        request_id: id,
+    };
+    After::Stream(SequenceId::from_raw(id), request)
 }
 
 fn ends(sent: &[Sent]) -> Vec<(After, bool)> {
@@ -341,9 +347,10 @@ async fn a_peer_is_lost_when_nothing_was_delivered_for_the_limit() {
     let all = all_ends(&mut outbox).await;
     assert_eq!(all.len(), 16);
     for (ended, after, delivered) in all {
-        let After::Stream(_, id) = after else {
+        let After::Stream(_, request) = after else {
             panic!("{after:?}")
         };
+        let id = request.request_id;
         assert_eq!(delivered, id >= 8);
         assert!(
             delivered || ended <= REPLY_LIMIT,

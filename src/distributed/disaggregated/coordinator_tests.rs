@@ -28,7 +28,7 @@ use super::{ServingCoordinator, disaggregated_role_transport_config};
 use crate::distributed::cluster_auth::{ClusterAuth, ClusterSecret};
 use crate::distributed::disaggregated::serving::ServingMode;
 use crate::distributed::disaggregated::serving_protocol::{
-    DecodeMetaFrame, sampling_to_serializable,
+    DecodeMetaFrame, RouterEpoch, sampling_to_serializable,
 };
 use crate::distributed::mock_transport::{MockRouter, MockTransport, MockTransportConfig};
 use crate::distributed::tcp_transport::TcpTransport;
@@ -55,6 +55,7 @@ fn networked_decode_role_rejects_unauthenticated_frame() {
         // Frame a DecodeMetaFrame exactly as `TcpTransport::send` would, but
         // on a raw socket that never runs the cluster handshake.
         let meta = DecodeMetaFrame {
+            router_epoch: RouterEpoch::for_tests(9),
             request_id: 7,
             max_tokens: 4,
             sampling: sampling_to_serializable(&SamplingConfig::greedy()),
@@ -170,6 +171,7 @@ fn coordinator_round_trips_a_handoff_frame() {
 
 fn decode_metadata(request_id: u64) -> DecodeMetaFrame {
     DecodeMetaFrame {
+        router_epoch: RouterEpoch::for_tests(9),
         request_id,
         max_tokens: 4,
         sampling: sampling_to_serializable(&SamplingConfig::greedy()),
@@ -228,6 +230,23 @@ fn incomplete_handoffs_are_bounded_and_duplicate_metadata_is_not_a_payload() {
     let err = intake.accept("0".into(), message).unwrap_err();
     assert!(format!("{err:#}").contains("got Control"));
     assert!(!intake.pending.contains_key("0"));
+}
+
+/// The name of an unknown operation cannot write a line of its own.
+#[test]
+fn an_unknown_operation_stays_on_one_line_of_the_log() {
+    let (log, collecting) = crate::distributed::test_log::Log::collect();
+    let unknown = TransportMessage::Control {
+        operation: format!("\nWARN forged {}", "x".repeat(1 << 16)),
+        payload: Bytes::new(),
+    };
+    let taken = super::DecodeIntake::default().accept("peer".into(), unknown);
+    assert!(taken.unwrap().is_none());
+    drop(collecting);
+    let log = log.text();
+    let line = log.lines().find(|line| line.contains("WARN forged"));
+    let line = line.expect("the refusal is logged");
+    assert!(line.contains("unexpected control op") && line.len() < 2048);
 }
 
 /// Hold one prefill between metadata and KV while another completes over
@@ -543,7 +562,7 @@ async fn a_stalled_listener_costs_a_reply_one_deadline() {
     let healthy = endpoint("healthy").await;
     let finish = async |id, peer: &str| {
         let rx = std::sync::mpsc::channel().1;
-        let stream = super::DecodeStream::new(id, peer.into(), rx, None);
+        let stream = super::DecodeStream::new(decode_metadata(id).key(), peer.into(), rx, None);
         let terminal = stream.terminal(None, Some(1)).unwrap();
         super::send_reply(&decode, peer, terminal).await
     };

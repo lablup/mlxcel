@@ -38,6 +38,10 @@
 //!   router dropped because its authenticated sender is not a configured
 //!   peer. Its own class (#2712) so a misconfigured peer that streams result
 //!   frames cannot push a concurrent secret-mismatch warning to debug.
+//! - [`HandshakeWarnClass::RouterEpoch`]: a result frame of a configured peer
+//!   the router dropped because it does not name the router's epoch (#4428),
+//!   probably from another version. Its own class, so that a member that is no
+//!   peer of the router cannot hide it.
 //! - [`HandshakeWarnClass::AtCapacity`]: the typed at-capacity verdict the
 //!   connection pool is retrying with backoff (#2712); a full peer refusing
 //!   every attempt must not spend the diagnostic budget either.
@@ -69,6 +73,8 @@
 //! - [`HandshakeWarnClass::PrefillIntake`]: a frame a prefill node dropped,
 //!   because it is no request or names a return address that is not its sender's
 //!   (#4427). An authenticated peer can send them in a loop.
+//! - [`HandshakeWarnClass::RequestFailed`]: a request a prefill node took and
+//!   could not serve or answer (#4428). An empty prompt is enough to cause one.
 //!
 //! Each class has its own window of [`HANDSHAKE_WARN_PER_WINDOW`] warnings
 //! per [`HANDSHAKE_WARN_WINDOW`]. When a window rolls over and the previous
@@ -142,10 +148,14 @@ pub(crate) enum HandshakeWarnClass {
     Unreachable,
     /// A frame a prefill node dropped (#4427).
     PrefillIntake,
+    /// A result frame without the epoch of the router (#4428).
+    RouterEpoch,
+    /// A request a prefill node could not serve or answer (#4428).
+    RequestFailed,
 }
 
 /// Number of classes, one window slot each.
-const CLASS_COUNT: usize = 12;
+const CLASS_COUNT: usize = 14;
 
 impl HandshakeWarnClass {
     fn index(self) -> usize {
@@ -162,6 +172,8 @@ impl HandshakeWarnClass {
             Self::SourceLimit => 9,
             Self::Unreachable => 10,
             Self::PrefillIntake => 11,
+            Self::RouterEpoch => 12,
+            Self::RequestFailed => 13,
         }
     }
 }
@@ -181,6 +193,8 @@ impl fmt::Display for HandshakeWarnClass {
             Self::SourceLimit => "source-limit",
             Self::Unreachable => "unreachable",
             Self::PrefillIntake => "prefill-intake",
+            Self::RouterEpoch => "router-epoch",
+            Self::RequestFailed => "request-failed",
         })
     }
 }
@@ -302,6 +316,13 @@ pub(crate) fn handshake_warn_allowed(class: HandshakeWarnClass) -> bool {
         );
     }
     decision.warn
+}
+
+/// Start a new window of `class` in the process-wide budget, for a test that
+/// expects a warning whatever ran before it.
+#[cfg(test)]
+pub(crate) fn reset_handshake_warn(class: HandshakeWarnClass) {
+    BUDGET.windows.lock().unwrap()[class.index()] = None;
 }
 
 #[cfg(test)]

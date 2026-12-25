@@ -157,9 +157,14 @@ fn classifies_handshake_errors() {
     assert_eq!(HandshakeWarnClass::AcceptError.to_string(), "accept-error");
     assert_eq!(HandshakeWarnClass::SourceLimit.to_string(), "source-limit");
     assert_eq!(HandshakeWarnClass::Unreachable.to_string(), "unreachable");
+    assert_eq!(HandshakeWarnClass::RouterEpoch.to_string(), "router-epoch");
     assert_eq!(
         HandshakeWarnClass::PrefillIntake.to_string(),
         "prefill-intake"
+    );
+    assert_eq!(
+        HandshakeWarnClass::RequestFailed.to_string(),
+        "request-failed"
     );
 }
 

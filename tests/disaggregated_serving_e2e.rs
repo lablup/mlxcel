@@ -53,7 +53,8 @@ use common::{TestClusterSecretFile, repo_binary_path, repo_model_dir};
 
 use mlxcel::SamplingConfig;
 use mlxcel::distributed::disaggregated::{
-    PrefillRequestFrame, ResultFrame, ResultPhase, control_parts, sampling_to_serializable,
+    PrefillRequestFrame, ResultFrame, ResultPhase, RouterEpoch, control_parts,
+    sampling_to_serializable,
 };
 use mlxcel::distributed::tcp_transport::{TcpTransport, TcpTransportConfig};
 use mlxcel::distributed::transport::Transport;
@@ -271,7 +272,9 @@ async fn disaggregated_two_process_handoff_matches_single_node() {
     );
 
     // Send the prefill request to the prefill node.
+    let router_epoch = RouterEpoch::random();
     let request = PrefillRequestFrame {
+        router_epoch,
         request_id: 1,
         prompt_tokens: PROMPT_TOKENS.to_vec(),
         sampling: sampling_to_serializable(&SamplingConfig::greedy()),
@@ -306,6 +309,7 @@ async fn disaggregated_two_process_handoff_matches_single_node() {
         };
         let (_op, payload) = control_parts(message).expect("result is a control frame");
         let frame = ResultFrame::decode(&payload).expect("decode result frame");
+        assert_eq!(frame.router_epoch, router_epoch);
         if let Some(err) = frame.error {
             panic!("a serving node returned a generation error: {err}");
         }
