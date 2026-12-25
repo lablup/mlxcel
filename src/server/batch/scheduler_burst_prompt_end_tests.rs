@@ -26,6 +26,7 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, mpsc};
 
+use super::pad_trim::set_alignment_override_for_test;
 use super::scheduler_burst_cancel_tests::{Leaving, TickSlice, WrongDrafter, enqueue_chat, tick};
 use super::scheduler_burst_snapshot_tests::{force_mtp, run_mellum_chat};
 use super::scheduler_dflash_routing_tests::scheduler_over;
@@ -228,6 +229,10 @@ fn assert_bursts_store_what_classic_stores(
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     let _tail = crate::server::prompt_cache::decoded_tail::override_decoded_tail_for_test(false);
+    // Classic serving pads a prefill to the accelerator tile where there is one
+    // and a burst does not. The padded shape moves the last bits of the keys and
+    // where a rotating window starts in its ring, and both are compared here.
+    set_alignment_override_for_test(Some(false));
     for slice in ["1", "0"] {
         let _env = TickSlice::set(slice);
         for &chunk in chunks {
@@ -262,6 +267,7 @@ fn assert_bursts_store_what_classic_stores(
             }
         }
     }
+    set_alignment_override_for_test(None);
 }
 
 #[test]

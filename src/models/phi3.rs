@@ -353,7 +353,9 @@ impl SuRope {
     /// chunk; a single-pass prefill announces nothing because its own
     /// `offset + seq_len` is already the sequence length. Taking the larger of
     /// the two means an under-announcing driver still cannot make a long
-    /// sequence look short.
+    /// sequence look short. The pads of a tile-aligned piece are not part of
+    /// the sequence, so they come off `seq_len`: they are trimmed after the
+    /// forward, and decode would go on with the other table.
     ///
     /// Decode announces nothing either, so a generation that crosses the
     /// threshold flips to the long table at `offset + 1 > L` and leaves the
@@ -365,7 +367,8 @@ impl SuRope {
     /// [`Self::qkv_per_table`], which asks this once per side of the threshold
     /// for a verify block that crosses it. Batched decode asks once per row.
     pub(crate) fn table_for(&self, offset: i32, seq_len: i32) -> &SuRopeTable {
-        let pass_end = offset.saturating_add(seq_len);
+        let pads = mlxcel_core::prefill_span::current_padding();
+        let pass_end = offset.saturating_add(seq_len - pads);
         let span =
             mlxcel_core::prefill_span::current().map_or(pass_end, |total| total.max(pass_end));
         if span > self.original_max {

@@ -108,6 +108,9 @@ impl<M: LanguageModel> Engine<M> {
     /// `BatchScheduler::run_next_prompt_cache_warmup` (the server, which
     /// `mlxcel run` and chat also run on).
     pub fn prefill(&mut self, step: &PrefillStep<'_>) -> Result<PrefillOutcome, EngineError> {
+        // A model that picks its RoPE table from the sequence length must not
+        // count the pads this piece carries.
+        let padding = crate::prefill_span::announce_padding(step.trim_excess);
         let request = LayerStateForward::tokens(step.input)
             .with_embeddings(step.embeddings)
             .with_mask(step.mask)
@@ -143,6 +146,7 @@ impl<M: LanguageModel> Engine<M> {
                 }
             }
         };
+        drop(padding);
         let eval = if step.eval || step.embeddings.is_some() {
             crate::try_eval(&logits).map_err(|e| e.to_string())
         } else {
@@ -171,6 +175,9 @@ impl<M: LanguageModel> Engine<M> {
     ///
     /// Used by: `DirectEngine::loglikelihoods`.
     pub fn score(&mut self, step: &PrefillStep<'_>) -> Result<PrefillOutcome, EngineError> {
+        // A model that picks its RoPE table from the sequence length must not
+        // count the pads this piece carries.
+        let padding = crate::prefill_span::announce_padding(step.trim_excess);
         let request = LayerStateForward::tokens(step.input)
             .with_embeddings(step.embeddings)
             .with_mask(step.mask);
@@ -201,6 +208,7 @@ impl<M: LanguageModel> Engine<M> {
                 }
             }
         };
+        drop(padding);
         let eval = if step.eval {
             crate::try_eval(&logits).map_err(|e| e.to_string())
         } else {

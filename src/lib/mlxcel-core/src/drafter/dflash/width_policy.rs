@@ -61,6 +61,24 @@
 //! own depth instead of the ceiling. The batched round loop over per-row
 //! caches (`super::round_loop_rows`) runs that same policy on the counts and
 //! round times of the whole window.
+//!
+//! That policy can also repeat a drafted round that paid
+//! ([`ExpectedThroughputWidth::repeating_paying_rounds`], issue #4400, which
+//! the B = 1 round loop asks for off Metal, where it was measured). A
+//! drafter's accepts come in runs: on Qwen4-35B-A3B at width 3, 13 of 24
+//! drafted rounds of one answer accepted every draft and 8 accepted none, so
+//! the last round says more about the next one than a decayed average does.
+//! A round whose own tokens beat classic decode by [`REPEAT_MARGIN`] over
+//! the running cost of its width is therefore followed by another drafted
+//! round, whatever the average says. Without the rule the average needed
+//! several paying re-tries in a row to recover while each one counted as
+//! lost: that answer ran 202 of its 255 tokens as classic steps although its
+//! drafted rounds emitted a token every 23.6 ms against a 27.5 ms step. A
+//! re-try still counts as won, and resets the classic run before the next
+//! one, only when the averages ask for the following drafted round: a run
+//! that merely repeats paying rounds leaves the backoff where it was, and it
+//! doubles when the run ends in classic steps, so prose is not re-tried more
+//! often for an occasional round that lands.
 
 /// Kill switch: `0` (or `false`/`off`/`no`) keeps the requested width every
 /// round, as before issue #3410. Read once per run.
@@ -97,6 +115,11 @@ pub(crate) const PROBE_AFTER_CLASSIC: usize = 8;
 /// Classic steps [`ExpectedThroughputWidth::over_widths`] runs to measure the
 /// decode step the first time.
 const CLASSIC_MEASURE_STEPS: usize = 3;
+/// How far a drafted round's own tokens must beat classic decode over the
+/// cost of its width to be repeated. On Qwen4-35B-A3B (GB10) a width-3 round
+/// costs 1.9 to 2.1 steps, so only a round that lands both drafts qualifies,
+/// and a width-2 round (about 1.5 steps) qualifies when its draft lands.
+const REPEAT_MARGIN: f64 = 1.1;
 /// Cap on the classic run between two re-tries for
 /// [`ExpectedThroughputWidth::over_widths`].
 const OVER_WIDTHS_PROBE_CAP: usize = 64;
@@ -129,6 +152,12 @@ pub(crate) struct ExpectedThroughputWidth {
     /// The width measured first: the ceiling, or the drafter's own depth
     /// under [`Self::over_widths`].
     start: usize,
+    /// Draft again after a drafted round that paid
+    /// ([`Self::repeating_paying_rounds`]).
+    repeat_paid: bool,
+    /// The last round was drafted and its own tokens beat classic decode over
+    /// the running cost of its width.
+    last_paid: bool,
 }
 
 impl ExpectedThroughputWidth {
@@ -146,6 +175,8 @@ impl ExpectedThroughputWidth {
             probing: false,
             drafted: None,
             start: ceiling,
+            repeat_paid: false,
+            last_paid: false,
         }
     }
 
@@ -177,6 +208,15 @@ impl ExpectedThroughputWidth {
             start,
             ..Self::new(ceiling).with_probe_backoff(OVER_WIDTHS_PROBE_CAP)
         }
+    }
+
+    /// Follow a drafted round that paid with another one (issue #4400, see
+    /// the module documentation), and count a re-try as won only when the
+    /// averages ask for the round after it.
+    #[must_use]
+    pub(crate) fn repeating_paying_rounds(mut self) -> Self {
+        self.repeat_paid = true;
+        self
     }
 
     /// Start from the acceptance another policy measured: a row window whose
@@ -305,7 +345,7 @@ impl ExpectedThroughputWidth {
             return 1;
         }
         let drafted = (2..=cap).filter(|&w| self.may_draft_at(w));
-        if self.classic_streak >= self.probe_after {
+        if self.classic_streak >= self.probe_after || (self.repeat_paid && self.last_paid) {
             return self.best_in(drafted).unwrap_or(widest);
         }
         self.best_in(std::iter::once(1).chain(drafted))
@@ -376,6 +416,7 @@ impl ExpectedThroughputWidth {
             // The re-try lost: classic decode came straight back.
             self.probe_after = (self.probe_after * 2).min(self.probe_after_cap);
         }
+        self.last_paid = false;
         self.rounds_at[0] += steps;
         self.classic_streak += steps;
         if let Some(ms) = step_ms.filter(|&ms| ms > 0.0) {
@@ -414,11 +455,14 @@ impl ExpectedThroughputWidth {
             return;
         }
         self.rounds_at[width - 1] += 1;
-        if std::mem::take(&mut self.probing) {
-            // Two drafted rounds in a row: the re-try won.
+        if self.probing && (!self.repeat_paid || self.average_drafts()) {
+            // A second drafted round the average asked for: the re-try won.
+            // One that only repeats a paying round leaves the question open
+            // until the run ends.
+            self.probing = false;
             self.probe_after = PROBE_AFTER_CLASSIC;
         }
-        self.probing = self.classic_streak >= self.probe_after;
+        self.probing |= self.classic_streak >= self.probe_after;
         self.classic_streak = 0;
         for value in self.tried.iter_mut().chain(self.hit.iter_mut()) {
             *value *= DECAY;
@@ -435,6 +479,31 @@ impl ExpectedThroughputWidth {
         if self.rounds_at[width - 1] > 1 && round_ms > 0.0 {
             self.add_cost_sample(width, round_ms);
         }
+        self.last_paid = self.round_paid(width, accepted);
+    }
+
+    /// Whether a `width`-row round that accepted `accepted` drafts per row
+    /// emitted more tokens per row than classic decode does over the running
+    /// cost of that width. The running cost, not the round's own time: one
+    /// slow round on a busy host must not end a run of accepts. `false` until
+    /// both costs are measured.
+    fn round_paid(&self, width: usize, accepted: &[usize]) -> bool {
+        let (Some(step_ms), Some(round_ms)) = (self.cost[0], self.cost[width - 1]) else {
+            return false;
+        };
+        if accepted.is_empty() {
+            return false;
+        }
+        let emitted: usize = accepted.iter().map(|&a| a.min(width - 1) + 1).sum();
+        emitted as f64 / accepted.len() as f64 * step_ms > REPEAT_MARGIN * round_ms
+    }
+
+    /// Whether the averages alone, without the repeat of a paying round,
+    /// pick a drafted width over a classic step.
+    fn average_drafts(&self) -> bool {
+        let drafted = (2..=self.ceiling).filter(|&w| self.may_draft_at(w));
+        self.best_in(std::iter::once(1).chain(drafted))
+            .is_none_or(|w| w > 1)
     }
 }
 

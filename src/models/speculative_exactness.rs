@@ -225,7 +225,9 @@ fn verdict_cache() -> &'static Mutex<HashMap<ProbeKey, CachedDecision>> {
 /// exactly as [`mtp_exactness_gate`] returned it.
 ///
 /// Used by: the request-time batched DFlash width lookup, which must never
-/// probe on the model worker while requests wait (issue #4172).
+/// probe on the model worker while requests wait (issue #4172), and the
+/// Qwen4-Exp DFlash target's `b1_exact_widths`, which logs a failing
+/// narrower width once, on its first probe (issue #4400).
 pub fn cached_exactness_verdict(key: ProbeKey) -> Option<bool> {
     verdict_cache()
         .lock()

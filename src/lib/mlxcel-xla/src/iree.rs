@@ -1881,6 +1881,30 @@ fn decode_compile_flags(cfg: &RuntimeConfig, decode_rows: usize, flags: &[String
     decode_flags
 }
 
+/// The flags of a bundle's prefill members and of its decode.
+///
+/// issue #4365: on CUDA the prefills name the GPU they run on
+/// ([`cuda_target::prefill_flags`]), which `capability` reports. The decode
+/// keeps IREE's default target: its few-row matmuls ran at the same speed
+/// either way at batch 4.
+fn member_compile_flags(
+    device: &str,
+    cfg: &RuntimeConfig,
+    embeds_cuda_ptx: bool,
+    decode_rows: usize,
+    cache: &Path,
+    capability: impl FnOnce() -> Option<(u32, u32)>,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let flags = bundle_compile_flags(device, cfg, embeds_cuda_ptx, cache)?;
+    let decode = decode_compile_flags(cfg, decode_rows, &flags);
+    Ok((
+        cuda_target::prefill_flags(device, &flags, capability),
+        decode,
+    ))
+}
+
+#[path = "iree_cuda_target.rs"]
+mod cuda_target;
 #[path = "iree_packed_experts.rs"]
 mod packed_experts;
 #[path = "iree_packed_ple.rs"]
@@ -1931,12 +1955,18 @@ fn compile_bundle(
         ));
     }
     let cache = crate::cache_dir::xla_cache_dir(crate::cache_dir::XlaCache::Vmfb)?;
-    let flags = bundle_compile_flags(device, cfg, gemma3n_qmv || native_cuda_ptx, &cache)?;
-    let decode_flags = decode_compile_flags(cfg, decode_rows, &flags);
+    let (prefill_flags, decode_flags) = member_compile_flags(
+        device,
+        cfg,
+        gemma3n_qmv || native_cuda_ptx,
+        decode_rows,
+        &cache,
+        cuda_target::device_capability,
+    )?;
     let pre = compile_one(
         &iree_compile,
         prefill_mlir,
-        &flags,
+        &prefill_flags,
         &cache,
         prefill_tag,
         cfg.context_capacity(),
@@ -1946,7 +1976,7 @@ fn compile_bundle(
             compile_one(
                 &iree_compile,
                 mlir,
-                &flags,
+                &prefill_flags,
                 &cache,
                 tag,
                 cfg.context_capacity(),
@@ -1958,7 +1988,7 @@ fn compile_bundle(
             compile_one(
                 &iree_compile,
                 mlir,
-                &flags,
+                &prefill_flags,
                 &cache,
                 tag,
                 cfg.context_capacity(),

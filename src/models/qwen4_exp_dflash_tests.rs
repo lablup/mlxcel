@@ -425,6 +425,54 @@ fn dflash_verify_taps_match_chained_steps() {
     }
 }
 
+/// The verify block the burst runs is the forward the exactness probe
+/// measures, with tap captures on the side and, off Metal, each layer
+/// submitted for evaluation as it is built (issue #4400): its logits equal
+/// `forward_speculative`'s bit for bit, row by row, from the same prefill.
+/// Dense and packed fixtures, widths 2, 3 and 8.
+#[test]
+fn dflash_verify_logits_match_the_probed_verify_forward() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _qmv_wide_off = super::super::rollback_tests::QmvWideOff::enter();
+    let tokens = prompt(28);
+    let head = 20;
+    for (label, model) in [
+        ("dense", tiny_model(&fixture("model"))),
+        ("packed", quantized_tiny_model(&fixture("model"))),
+    ] {
+        for width in [2usize, 3, 8] {
+            let block = &tokens[head..head + width];
+            let mut burst_caches = model.make_dflash_caches();
+            let _ = model
+                .dflash_prefill(
+                    &ids(&tokens[..head]),
+                    &mut burst_caches,
+                    &TAPS,
+                    0,
+                    PrefillSplits::NONE,
+                    &AtomicBool::new(false),
+                )
+                .expect("not cancelled");
+            let burst = model.dflash_verify(&ids(block), &mut burst_caches, &TAPS);
+
+            let mut probe_caches = model.make_internal_caches();
+            let _ = model.forward_hidden(&ids(&tokens[..head]), None, &mut probe_caches, None);
+            let probed = model.forward_speculative(&ids(block), &mut probe_caches, None);
+
+            let differing: Vec<usize> = (0..width)
+                .filter(|&row| {
+                    row_bytes(&burst.logits, row as i32) != row_bytes(&probed.logits, row as i32)
+                })
+                .collect();
+            assert!(
+                differing.is_empty(),
+                "{label} width {width}: verify logits rows {differing:?} differ from the \
+                 probed forward"
+            );
+        }
+    }
+}
+
 /// A fixture backbone in the VLM wrapper the server burst drives.
 fn wrapped(text_model: Qwen4ExpModel) -> crate::vision::Qwen4ExpVLModel {
     crate::vision::Qwen4ExpVLModel {
@@ -443,27 +491,96 @@ fn wrapped(text_model: Qwen4ExpModel) -> crate::vision::Qwen4ExpVLModel {
 
 /// The acceptance-aware width policy runs over the probed widths only where
 /// the server hands the round loop a list: off Metal, the requested width
-/// alone, so a round there either verifies that width or takes a one-row
-/// classic step. On Metal no list is handed, the policy stays off, and every
-/// round keeps the requested width, as before (issue #4291).
+/// and width 2 below it, each only when its own probe passed, so a round
+/// there verifies an exact width or takes a one-row classic step (issue
+/// #4400). On Metal no list is handed, the policy stays off, and every round
+/// keeps the requested width, as before (issue #4291).
 #[test]
-fn the_width_policy_adapts_only_over_the_width_probed_off_metal() {
+fn the_width_policy_adapts_only_over_the_widths_probed_off_metal() {
     use crate::server::batch::dflash_target::DFlashTargetModel;
     use mlxcel_core::drafter::dflash::SpeculativeTarget;
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _qmv_wide_off = super::super::rollback_tests::QmvWideOff::enter();
     let vlm = wrapped(tiny_model(&fixture("model")));
     assert!(vlm.adapts_over_probed_widths());
     assert!(
         !vlm.exact_at_every_verify_width(),
-        "the probe measures one width, not every width up to it"
+        "the probe measures listed widths, not every width up to the requested one"
     );
     for block_size in [2, 3, 8] {
-        let widths = <crate::vision::Qwen4ExpVLModel as DFlashTargetModel>::b1_probed_widths(
-            block_size, true,
+        let widths = vlm.b1_exact_widths(block_size, true);
+        if mlxcel_core::metal_is_available() {
+            assert_eq!(widths, None, "block {block_size}: Metal is unchanged");
+            continue;
+        }
+        let widths = widths.expect("off Metal the loop gets a list");
+        assert_eq!(widths.last(), Some(&block_size), "block {block_size}");
+        assert!(
+            widths.iter().all(|&w| w == block_size || w == 2),
+            "block {block_size}: {widths:?}"
         );
-        let expected = (!mlxcel_core::metal_is_available()).then(|| vec![block_size]);
-        assert_eq!(widths, expected, "block {block_size}");
+        for &width in &widths[..widths.len() - 1] {
+            assert!(
+                vlm.text_model.mtp_exactness_allows(width),
+                "block {block_size}: width {width} is listed only when its probe passed"
+            );
+        }
+        if block_size > 2 {
+            assert_eq!(
+                widths.contains(&2),
+                vlm.text_model.mtp_exactness_allows(2),
+                "block {block_size}: width 2 follows its own probe"
+            );
+        }
     }
+}
+
+/// A narrower width whose own probe fails is left out of the list the round
+/// loop gets, while the requested width, which the burst's gate passed, stays
+/// (issue #4400): the loop then verifies only the requested width and runs a
+/// budget-narrowed last round as classic steps. A narrower width that passes
+/// stays, and the requested width is never re-asked.
+#[test]
+fn a_narrower_width_whose_probe_fails_is_never_listed() {
+    use crate::server::batch::dflash_target::exact_listed_widths;
+    for (requested, listed) in [(3, vec![2, 3]), (8, vec![2, 8])] {
+        let mut asked = Vec::new();
+        let widths = exact_listed_widths(listed.clone(), requested, |width| {
+            asked.push(width);
+            width != 2
+        });
+        assert_eq!(widths, vec![requested], "requested {requested}");
+        assert_eq!(
+            asked,
+            vec![2],
+            "requested {requested}: only width 2 is probed"
+        );
+        let widths = exact_listed_widths(listed.clone(), requested, |_| true);
+        assert_eq!(
+            widths, listed,
+            "requested {requested}: a passing width 2 stays"
+        );
+    }
+    let widths = exact_listed_widths(vec![2], 2, |_| {
+        panic!("the requested width is not re-asked")
+    });
+    assert_eq!(widths, vec![2]);
+}
+
+/// Only a verify block's taps submit each layer for evaluation as it is
+/// built, and only off Metal (issue #4400): a prefill keeps its submission per
+/// piece, and Metal the single submission per block it was measured with.
+#[test]
+fn only_a_verify_block_off_metal_submits_each_layer() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let verify = super::LayerTaps::new(&TAPS, true, None);
+    let prefill = super::LayerTaps::new(&TAPS, false, Some(4));
+    assert_eq!(
+        verify.submits_each_layer(),
+        !mlxcel_core::metal_is_available(),
+        "a verify block submits each layer off Metal only"
+    );
+    assert!(!prefill.submits_each_layer(), "a prefill is unchanged");
 }
 
 /// Off Metal the round loop runs one-row classic steps for this target: when
