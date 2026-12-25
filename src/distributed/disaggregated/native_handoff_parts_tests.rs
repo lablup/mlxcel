@@ -1000,13 +1000,15 @@ async fn results_of_the_decode_node_do_not_end_a_transfer() {
 async fn a_stream_of_results_does_not_extend_a_transfer() {
     let (prefill, decode) = pair().await;
     let started = tokio::time::Instant::now();
+    let step = Duration::from_millis(10);
     let flood = async {
-        loop {
+        for _ in 0..2 * PROBE_LIMIT.as_millis() / step.as_millis() {
             for _ in 0..8 {
                 decode.send(PREFILL, stray_result()).await.unwrap();
             }
-            tokio::time::advance(Duration::from_millis(10)).await;
+            tokio::time::advance(step).await;
         }
+        std::future::pending().await
     };
     let data = Bytes::from_static(b"abcdefgh");
     let sent = tokio::select! {

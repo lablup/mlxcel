@@ -276,7 +276,9 @@ async fn result_demux_drops_frames_without_the_epoch_of_the_router() {
     const FLOOD: usize = 20;
     let (log, _collecting) = crate::distributed::test_log::Log::collect();
     // Frames of unconfigured senders do not use up the budget of these warnings.
-    while handshake_warn_allowed(HandshakeWarnClass::RouterDrop) {}
+    for _ in 0..HANDSHAKE_WARN_PER_WINDOW {
+        handshake_warn_allowed(HandshakeWarnClass::RouterDrop);
+    }
     reset_handshake_warn(HandshakeWarnClass::RouterEpoch);
     let auth = test_auth();
     let peer = bind_authenticated(Arc::clone(&auth)).await;
