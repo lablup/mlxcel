@@ -45,6 +45,7 @@
 
 use clap::Args;
 use mlxcel_core::drafter::{DrafterKind, KNOWN_DRAFTER_KINDS};
+use mlxcel_core::speculative::prompt_lookup::MAX_DRAFT_LIMIT;
 
 use crate::cli::draft_block_policy::{
     BlockSizeSource, ResolvedBlockSize, TargetQuantization, peek_target_quantization,
@@ -151,6 +152,8 @@ pub struct SpeculativeArgs {
     /// `full-model`, the first two mirroring the upstream per-drafter
     /// `block_size` config field). The resolved value and which of those
     /// produced it are logged at startup.
+    ///
+    /// A `full-model` drafter takes at most 64, the prompt-lookup limit.
     ///
     /// Also read from `LLAMA_ARG_DRAFT_BLOCK_SIZE` (and the mlxcel-native
     /// alias `MLXCEL_DRAFT_BLOCK_SIZE`).
@@ -368,6 +371,24 @@ pub fn resolve_draft_block_size_detailed(
         target_quantization,
         default_block_size_for_kind(kind),
     )
+}
+
+/// Why `width` cannot be the `--draft-block-size` of a full-model drafter, or
+/// `None` when it can. The upper bound is prompt lookup's
+/// [`MAX_DRAFT_LIMIT`]: the two share a round loop, and the exactness gate and
+/// the width warm-up run forwards at every width up to this one (#4426).
+///
+/// Used by: the server's dispatch resolution and `mlxcel generate`.
+pub fn full_model_block_size_problem(width: usize) -> Option<String> {
+    if width == 0 {
+        return Some("--draft-kind full-model needs --draft-block-size of at least 1".to_string());
+    }
+    (width > MAX_DRAFT_LIMIT).then(|| {
+        format!(
+            "--draft-kind full-model takes --draft-block-size of at most {MAX_DRAFT_LIMIT}, got \
+             {width}"
+        )
+    })
 }
 
 /// [`resolve_draft_block_size_detailed`] reduced to the width alone, for
