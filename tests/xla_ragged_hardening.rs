@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use mlxcel_xla::{
     IreeLlama, IreeRaggedLlama, SampleParams, XlaBatchEngine, XlaReferenceEngine,
     batch_kv_allocation_counters, reset_batch_kv_allocation_counters, reset_weight_upload_counters,
-    weight_upload_counters,
+    set_prefill_chunk_for_thread, weight_upload_counters,
 };
 use safetensors::{Dtype, tensor::TensorView};
 use tempfile::TempDir;
@@ -500,6 +500,155 @@ fn prefill_c_entry_points_reject_out_of_range_positions() {
         VOCAB,
         "a valid M-RoPE slot prefill must return one row of logits"
     );
+}
+
+/// Not a multiple of the chunk, so the last chunk runs past the capacity.
+const CHUNK_CAPACITY: usize = 14;
+const CHUNK: usize = 4;
+
+/// Load with prefills of `chunk` tokens per call; `CHUNK_CAPACITY` is one pass.
+fn with_chunk<T>(chunk: usize, load: impl FnOnce() -> Result<T, String>) -> T {
+    set_prefill_chunk_for_thread(Some(chunk));
+    let engine = load();
+    set_prefill_chunk_for_thread(None);
+    engine.expect("engine")
+}
+
+fn chunk_prompt(len: usize, seed: i32) -> Vec<i32> {
+    let vocab = VOCAB as i32;
+    (0..len as i32)
+        .map(|i| (i * 7 + seed).rem_euclid(vocab))
+        .collect()
+}
+
+/// Every K/V row of `slot` that belongs to a prompt of `len` tokens.
+fn slot_rows(engine: &mut IreeRaggedLlama, slot: usize, len: usize) -> Vec<f32> {
+    (0..len)
+        .flat_map(|row| engine.read_slot_kv(slot, row, 4).expect("slot K/V"))
+        .collect()
+}
+
+fn assert_close(what: &str, got: &[f32], want: &[f32]) {
+    assert_eq!(got.len(), want.len(), "{what}");
+    let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+    assert!(scale > 0.0 && scale.is_finite(), "{what}: scale {scale}");
+    // Both graphs contract in the device's narrow type.
+    let limit = 5e-3 * scale;
+    for (index, (g, w)) in got.iter().zip(want).enumerate() {
+        assert!((g - w).abs() <= limit, "{what}: [{index}] {g} != {w}");
+    }
+}
+
+/// Issue #4417: the driver writes the K/V and returns the logits of the
+/// one-pass prefill at every chunk edge. The slots are reused from the longest
+/// prompt down, so each prompt starts over an earlier occupant's rows, and a
+/// neighbour slot keeps its rows bit for bit.
+#[test]
+#[ignore = "requires the pinned IREE runtime and compiler"]
+fn chunked_slot_prefill_matches_one_pass_over_a_reused_slot() {
+    let fixture = create_tiny_model();
+    let device = device();
+    let load = || IreeRaggedLlama::load(fixture.path(), &device, 4, CHUNK_CAPACITY);
+    let mut one = with_chunk(CHUNK_CAPACITY, load);
+    let mut chunked = with_chunk(CHUNK, load);
+    assert_ne!(
+        one.compatibility_fingerprint(),
+        chunked.compatibility_fingerprint(),
+        "the chunk length is part of the artifact identity"
+    );
+    let neighbour = chunk_prompt(6, 5);
+    chunked
+        .prefill_slot_logits(1, &neighbour)
+        .expect("neighbour");
+    let kept = slot_rows(&mut chunked, 1, neighbour.len());
+    for len in [CHUNK_CAPACITY, 9, 8, CHUNK + 1, CHUNK, CHUNK - 1, 1] {
+        let prompt = chunk_prompt(len, 3);
+        let want = one.prefill_slot_logits(2, &prompt).expect("one pass");
+        let got = chunked.prefill_slot_logits(2, &prompt).expect("chunks");
+        assert_close(&format!("{len} tokens, logits"), &got, &want);
+        assert_close(
+            &format!("{len} tokens, K/V"),
+            &slot_rows(&mut chunked, 2, len),
+            &slot_rows(&mut one, 2, len),
+        );
+        assert_eq!(slot_rows(&mut chunked, 1, neighbour.len()), kept);
+    }
+}
+
+/// Issue #4417: a failure in the second chunk leaves its slot invalid, the
+/// other slots unchanged, and the slot usable by the next prefill.
+#[test]
+#[ignore = "requires the pinned IREE runtime and compiler"]
+fn a_failed_second_chunk_invalidates_only_its_slot() {
+    let fixture = create_tiny_model();
+    let device = device();
+    let mut engine = with_chunk(CHUNK, || {
+        IreeRaggedLlama::load(fixture.path(), &device, 4, CHUNK_CAPACITY)
+    });
+    let (prompt, neighbour) = (chunk_prompt(9, 3), chunk_prompt(6, 5));
+    let want = engine
+        .prefill_slot_logits(0, &prompt)
+        .expect("valid prefill");
+    engine
+        .prefill_slot_logits(1, &neighbour)
+        .expect("neighbour");
+    let kept = slot_rows(&mut engine, 1, neighbour.len());
+
+    engine.test_set_prefill_chunk_failure(2);
+    // A different prompt, so the first chunk really overwrites rows.
+    engine
+        .prefill_slot_logits(0, &chunk_prompt(9, 11))
+        .expect_err("the second chunk fails");
+    assert_eq!(engine.test_slot_valid(0), Some(false));
+    assert_eq!(engine.test_slot_valid(1), Some(true));
+    assert_eq!(slot_rows(&mut engine, 1, neighbour.len()), kept);
+    engine
+        .decode_ragged_logits_with_modes(&[0; 4], &[7, 0, 0, 0], &[9, 0, 0, 0], &[9, 0, 0, 0])
+        .expect_err("an active row on the failed slot is refused");
+    // A prompt of one chunk does not reach the failing one.
+    engine
+        .prefill_slot_logits(2, &chunk_prompt(CHUNK, 3))
+        .expect("one chunk");
+
+    engine.test_set_prefill_chunk_failure(0);
+    let got = engine.prefill_slot_logits(0, &prompt).expect("retry");
+    assert_eq!(engine.test_slot_valid(0), Some(true));
+    assert_eq!(got, want, "the retry leaves nothing of the failed prefill");
+}
+
+/// Issue #4417: the single-sequence engine takes the same driver. A failed
+/// chunk leaves no cache to decode from.
+#[test]
+#[ignore = "requires the pinned IREE runtime and compiler"]
+fn chunked_single_sequence_matches_one_pass_and_drops_a_failed_cache() {
+    let fixture = create_tiny_model();
+    let device = device();
+    let load = || IreeLlama::load(fixture.path(), &device, CHUNK_CAPACITY);
+    let mut one = with_chunk(CHUNK_CAPACITY, load);
+    let mut chunked = with_chunk(CHUNK, load);
+    let stream = |engine: &mut IreeLlama, prompt: &[i32]| {
+        let mut out = vec![engine.prefill_first(prompt).expect("prefill")];
+        for len in prompt.len()..CHUNK_CAPACITY {
+            let last = *out.last().expect("a token");
+            out.push(engine.decode(last, len as i32).expect("decode"));
+        }
+        out
+    };
+    for len in [CHUNK_CAPACITY, 9, 8, CHUNK + 1, CHUNK, 1] {
+        let prompt = chunk_prompt(len, 3);
+        let want = stream(&mut one, &prompt);
+        assert_eq!(stream(&mut chunked, &prompt), want, "{len} tokens");
+    }
+    chunked.test_set_prefill_chunk_failure(2);
+    chunked
+        .prefill_first(&chunk_prompt(9, 3))
+        .expect_err("the second chunk fails");
+    chunked
+        .decode(1, 9)
+        .expect_err("no cache survives a failed prefill");
+    chunked.test_set_prefill_chunk_failure(0);
+    let prompt = chunk_prompt(9, 3);
+    assert_eq!(stream(&mut chunked, &prompt), stream(&mut one, &prompt));
 }
 
 #[path = "common/xla_fault_isolation.rs"]

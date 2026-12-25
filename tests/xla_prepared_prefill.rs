@@ -33,7 +33,7 @@ use mlxcel_core::cache::SequenceId;
 use mlxcel_xla::{
     DeepStackFeatures, DeepStackPreparedPrefill, EngineEvent, SampleParams, XlaBatchEngine,
     XlaInferenceSession, XlaPreparedPrefillLogits, local_task_executor_probe,
-    prepare_gemma3_vlm_prefill,
+    prepare_gemma3_vlm_prefill, set_prefill_chunk_for_thread,
 };
 use safetensors::{Dtype, tensor::TensorView};
 use tempfile::TempDir;
@@ -629,6 +629,72 @@ const GEMMA3_IMAGE: i32 = 9;
 /// `(((index + seed * 17) % 29) - 14) / 14 * scale`: deterministic values in
 /// `[-scale, scale]`, large enough that a masking difference moves the logits
 /// well past the parity tolerance.
+/// Issue #4417: an embeddings prompt prefilled in chunks returns the logits of
+/// the one-pass prefill, with a causal bias and with one that hides a key and
+/// looks ahead inside a chunk. A bias that looks past its chunk is refused.
+#[test]
+#[ignore = "requires the pinned IREE runtime and compiler"]
+fn local_task_chunked_embeddings_prefill_matches_one_pass() {
+    const CAPACITY: usize = 14;
+    const CHUNK: usize = 4;
+    let fixture = create_tiny_model();
+    let load = |chunk| {
+        set_prefill_chunk_for_thread(Some(chunk));
+        let engine = XlaPreparedPrefillLogits::load_with_context_capacity(
+            fixture.path(),
+            "local-task",
+            CAPACITY,
+        );
+        set_prefill_chunk_for_thread(None);
+        engine.expect("engine")
+    };
+    let (mut one, mut chunked) = (load(CAPACITY), load(CHUNK));
+    // `edges` are extra `(query, key, bias)` cells over a causal mask.
+    let explicit = |tokens: &[i32], edges: &[(usize, usize, f32)]| {
+        let len = tokens.len();
+        let mut bias: Vec<f32> = (0..len * len)
+            .map(|cell| if cell % len <= cell / len { 0.0 } else { -1e30 })
+            .collect();
+        for &(query, key, value) in edges {
+            bias[query * len + key] = value;
+        }
+        let mut prepared = fixture.prepared(tokens);
+        prepared.attention_bias = PreparedAttentionBias {
+            tensor: tensor_f32(&[1, 1, len, len], &bias),
+            causal: false,
+        };
+        prepared
+    };
+    let assert_same = |what: &str, got: &[f32], want: &[f32]| {
+        let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(scale > 0.0 && scale.is_finite(), "{what}: scale {scale}");
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() <= 5e-3 * scale, "{what}: {g} != {w}");
+        }
+    };
+    for len in [CAPACITY, 9, 8, CHUNK + 1, CHUNK, CHUNK - 1, 1] {
+        let tokens: Vec<i32> = (0..len as i32).map(|i| (i * 7 + 3) % 32).collect();
+        let prepared = fixture.prepared(&tokens);
+        let want = one.prefill_logits(&prepared).expect("one pass");
+        let got = chunked.prefill_logits(&prepared).expect("chunks");
+        assert_same(&format!("{len} embeddings"), &got, &want);
+    }
+    let tokens: Vec<i32> = (0..9).map(|i| (i * 7 + 3) % 32).collect();
+    let causal = one.prefill_logits(&fixture.prepared(&tokens)).unwrap();
+    let custom = explicit(&tokens, &[(8, 1, -1e30), (8, 6, -1e30), (5, 6, 0.0)]);
+    let want = one.prefill_logits(&custom).expect("one pass");
+    assert_ne!(want, causal, "the fixture must read the bias");
+    let got = chunked.prefill_logits(&custom).expect("chunks");
+    assert_same("explicit bias", &got, &want);
+
+    let past_the_chunk = explicit(&tokens, &[(5, 8, 0.0)]);
+    one.prefill_logits(&past_the_chunk).expect("one pass");
+    let error = chunked
+        .prefill_logits(&past_the_chunk)
+        .expect_err("row 8 has no K/V when row 5 runs");
+    assert!(error.contains("position 5 attends position 8"), "{error}");
+}
+
 fn scaled_values(elements: usize, seed: usize, scale: f32) -> Vec<f32> {
     (0..elements)
         .map(|index| (((index + seed * 17) % 29) as f32 - 14.0) / 14.0 * scale)

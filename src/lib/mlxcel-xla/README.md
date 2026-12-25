@@ -323,8 +323,10 @@ token module remains byte-identical at the compatibility capacity. `Lp` is the
 configured static context capacity for both modules, not a separate embeddings
 limit. Runtime and C-ABI wiring is intentionally a separate integration step.
 
-After the model weights, the embeddings entry has one deterministic argument
+After the model weights, the one-pass embeddings entry has one deterministic argument
 order: `embeddings`, `positions`, `real_len`, `attention_bias`.
+
+The caller always supplies these full-capacity tensors. When the entry runs in chunks ([Chunked prefill](#chunked-prefill)), the C shim cuts each chunk's rows out of them and the module takes `start`, `last_index` and the cache in place of `real_len`.
 
 - `embeddings` is `[Lp, hidden_size]` f32 and contains post-token-embedding-scale hidden states. The graph performs no token lookup and applies neither Gemma's `sqrt(hidden_size)` scale nor an architecture embedding multiplier again.
 - `positions` is `[Lp]` i32 and retains the existing one-dimensional text position contract. M-RoPE uses a later, distinct schema rather than changing this argument's meaning.
@@ -606,7 +608,25 @@ Set `MLXCEL_XLA_CONTEXT_CAPACITY` before loading a model to select the sequence 
 
 Admission uses `effective_prompt_len + max_new_tokens <= context_capacity`. Text requests use their token count. A multimodal preprocessor must supply the length after placeholder expansion to the same validation helper before native execution. Both the CLI and the serve worker take that length from the prepared prefill (`PreparedPrefill::sequence_len`): the CLI prepares the images before it compiles its single shape and sizes the shape from it, and the server routes it to the smallest compiled bucket. The config-derived worst-case image floor only chooses the server's startup bucket set. The error reports the effective prompt length, requested generation budget, and configured capacity, and batch rejection occurs before a request id or slot is consumed.
 
-Larger capacities trade flexibility for resources: KV memory grows linearly with capacity, while the static prefill attention mask and score tensors grow quadratically and compilation can take longer. This backend emits a separate static StableHLO graph for each capacity; it does not claim or rely on dynamic StableHLO sequence shapes.
+Larger capacities trade flexibility for resources: KV memory grows linearly with capacity, and the attention mask and scores of a one-pass prefill grow quadratically. A chunked prefill (below) scores each chunk against the whole capacity, so its scratch memory grows linearly. Compilation can take longer. This backend emits a separate static StableHLO graph for each capacity; it does not claim or rely on dynamic StableHLO sequence shapes.
+
+### Chunked prefill
+
+A prefill runs in chunks of 1024 tokens against the KV cache (issue #4417), so its time and scratch memory follow the prompt and not the context capacity. `prefill.main` takes one chunk, its first cache row and the cache, and returns the chunk's new K/V rows plus the hidden row of its last prompt token; it scores the chunk against `past + chunk` keys and never builds a mask or score with two capacity-sized axes. The C shim (`csrc/xla_prefill_chunk.h`) calls it `ceil(prompt / 1024)` times, copies each chunk's real rows into the cache on the device, and calls `prefill.head` once for the final norm and the LM head. `prefill_embeddings.main` works the same way and takes its chunk's rows of the attention bias. A batch slot is invalid from before the first chunk until the last one, the head and the readback have succeeded, and a prefill writes only its own slot's rows.
+
+`Config::prefill_plan` is the single decision: the emitter, the loader and the artifact identity read it. It keeps one pass, whose attention scores are `[capacity, capacity]`, in these cases:
+
+| One pass | Reason |
+|---|---|
+| recurrent-state and hybrid models | The state advances through the rows of the padded prompt, and the graph has no state contract between calls. |
+| multi-head latent attention (MLA) | Its scores read the expanded latent of the whole prompt, not a K/V slab. |
+| packed expert bank | Every graph call dequantizes the whole bank, so N chunks would pay for it N times. Expert banks that are not packed are chunked. |
+| DeepStack embeddings entry | Its visual residuals are addressed by prompt position across the whole capacity. Text prompts of the same model are chunked. |
+| caller-supplied bidirectional mask | An image block of the Gemma 3 VLM attends forward, past the end of a chunk. Text prompts of the same model are chunked. |
+| Gemma 3n | It has its own emitter. |
+| capacity within one chunk | There is nothing to split at a capacity of 1024 or less. |
+
+The embeddings entry refuses, before any device call, an attention bias that lets a prompt position attend past the end of its own chunk.
 
 `XlaBatchEngine` runs many sequences at once: `B_max` slots share one rank-5 KV
 cache and serve a request stream, so the device stays full. Requests of different

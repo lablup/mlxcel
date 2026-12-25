@@ -95,6 +95,7 @@ pub(crate) mod numeric_ops;
 mod phi4_audio;
 mod plamo2_config;
 mod ple;
+mod prefill_plan;
 pub(crate) mod production_probe_ops;
 mod quant_plan;
 mod quant_scale;
@@ -151,6 +152,8 @@ mod nemotron_h_tests;
 mod packed_layer_tests;
 #[cfg(test)]
 mod plamo2_tests;
+#[cfg(test)]
+mod prefill_chunk_tests;
 #[cfg(test)]
 mod recurrent_gemma_tests;
 #[cfg(all(test, target_os = "macos"))]
@@ -327,6 +330,12 @@ pub(crate) use molmo2_config::{Molmo2VisionConfig, Molmo2VisionWeightSpec};
 pub(crate) use molmo2_vision::emit_molmo2_vision;
 #[cfg(feature = "diagnostics")]
 pub(crate) use molmo2_vision::emit_molmo2_vision_diagnostics;
+#[cfg(feature = "test-support")]
+pub(crate) use prefill_plan::set_prefill_chunk_for_thread;
+#[allow(unused_imports)]
+pub(crate) use prefill_plan::{
+    OnePassReason, PrefillEntry, PrefillPlan, refuse_attention_past_chunk,
+};
 // Fixed contraction precision of each vision graph, shared with the runtime's
 // operator numeric contract (issue #3211).
 #[allow(unused_imports)]
