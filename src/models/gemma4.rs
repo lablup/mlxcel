@@ -1420,6 +1420,76 @@ impl Router {
 
 pub struct Experts {
     switch_geglu: SwitchGeGLU,
+    /// The fused NVFP4 MoE primitive's per-layer activation scales, present
+    /// only when it runs in this process
+    /// ([`crate::models::switch_layers::fused_moe_nvfp4_backend`]) and the
+    /// layer qualifies ([`FusedNvfp4Experts::from_weights`]). The weight
+    /// planes are not copied: `forward` borrows them from `switch_geglu`.
+    fused: Option<FusedNvfp4Experts>,
+}
+
+/// The two static activation scales the fused NVFP4 MoE primitive takes for
+/// one layer, each a `[1]` f32: `in13` for the gate and up GEMM, `in2` for
+/// the down GEMM.
+struct FusedNvfp4Experts {
+    in13: UniquePtr<MlxArray>,
+    in2: UniquePtr<MlxArray>,
+}
+
+/// `MoeActivation::kMoeGeGluTanh` of the primitive: Gemma 4's experts use the
+/// tanh-approximated GELU.
+const FUSED_MOE_ACTIVATION_GEGLU_TANH: i32 = 0;
+
+/// The layer's activation scales from the per-projection maxima the loader
+/// stored (`stack_expert_input_scale_max`): `in13` is the larger of gate and
+/// up, `in2` is down's. `None`, so the layer keeps the existing path, unless
+/// both are finite and positive: the quantize kernels divide by them, and a
+/// checkpoint can carry 0, a negative value, NaN or Inf.
+fn fused_activation_scales(gate: f32, up: f32, down: f32) -> Option<(f32, f32)> {
+    let usable = |v: f32| v.is_finite() && v > 0.0;
+    if !usable(gate) || !usable(up) || !usable(down) {
+        return None;
+    }
+    Some((gate.max(up), down))
+}
+
+impl FusedNvfp4Experts {
+    /// Build the layer's scales when the primitive runs and every condition
+    /// holds: all three stacks are NVFP4 with group size 16 and a per-expert
+    /// multiplier ([`SwitchLinear::nvfp4_expert_plane`]), and the loader
+    /// stored a usable `input_scale` for each ([`fused_activation_scales`]).
+    fn from_weights(weights: &WeightMap, prefix: &str, switch_geglu: &SwitchGeGLU) -> Option<Self> {
+        if crate::models::switch_layers::fused_moe_nvfp4_backend()
+            != crate::models::switch_layers::FusedMoeNvfp4Backend::CudaSm12x
+        {
+            return None;
+        }
+        switch_geglu.gate_proj.nvfp4_expert_plane()?;
+        switch_geglu.up_proj.nvfp4_expert_plane()?;
+        switch_geglu.down_proj.nvfp4_expert_plane()?;
+        let scale = |proj: &str| -> Option<f32> {
+            let a = weights.get(&format!("{prefix}.{proj}.input_scale"))?;
+            let a = mlxcel_core::astype(a, mlxcel_core::dtype::FLOAT32);
+            mlxcel_core::eval(&a);
+            let v = mlxcel_core::utils::array_to_vec_f32(&a);
+            (v.len() == 1).then(|| v[0])
+        };
+        let (in13, in2) =
+            fused_activation_scales(scale("gate_proj")?, scale("up_proj")?, scale("down_proj")?)?;
+        Some(Self {
+            in13: mlxcel_core::from_slice_f32(&[in13], &[1]),
+            in2: mlxcel_core::from_slice_f32(&[in2], &[1]),
+        })
+    }
+}
+
+/// Warn once per process that the fused NVFP4 MoE primitive refused a call
+/// and the experts fell back to the existing path.
+fn warn_fused_moe_nvfp4_fallback(err: &dyn std::fmt::Display) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        eprintln!("fused NVFP4 MoE primitive declined ({err}); using the existing expert path");
+    });
 }
 
 /// Whether an MTP verify block runs the routed experts one position at a
@@ -1489,6 +1559,13 @@ impl Experts {
         let x_flat = mlxcel_core::reshape(x, &[b * s, h]);
         let indices_flat = mlxcel_core::reshape(top_k_indices, &[b * s, k]);
 
+        // Fused NVFP4 MoE primitive (opt-in, compute capability 12.x), at
+        // every token count. Any refusal keeps the paths below.
+        if let Some(out) = self.forward_fused_nvfp4(&x_flat, &indices_flat, top_k_weights, b * s, k)
+        {
+            return mlxcel_core::reshape(&out, &[b, s, h]);
+        }
+
         // Fused single-token decode GeGLU kernel (#268) on by default
         // (MLXCEL_FUSED_MOE=0 disables); otherwise SwitchGeGLU + weighted combine
         // (also the kernel's automatic fallback).
@@ -1508,18 +1585,69 @@ impl Experts {
         mlxcel_core::reshape(&reduced, &[b, s, h])
     }
 
+    /// The fused NVFP4 MoE primitive for `[T, H]` rows, or `None` for the
+    /// existing path: the primitive does not run here or the layer does not
+    /// qualify (`fused` is `None`), `x` is neither bf16 nor f16, or the
+    /// primitive returned an error (warned once per process).
+    fn forward_fused_nvfp4(
+        &self,
+        x_flat: &MlxArray,
+        indices_flat: &MlxArray,
+        top_k_weights: &MlxArray,
+        rows: i32,
+        k: i32,
+    ) -> Option<UniquePtr<MlxArray>> {
+        let fused = self.fused.as_ref()?;
+        if crate::models::switch_layers::fused_moe_nvfp4_backend()
+            != crate::models::switch_layers::FusedMoeNvfp4Backend::CudaSm12x
+        {
+            return None;
+        }
+        let x_dtype = mlxcel_core::array_dtype(x_flat);
+        if x_dtype != mlxcel_core::dtype::BFLOAT16 && x_dtype != mlxcel_core::dtype::FLOAT16 {
+            return None;
+        }
+        let gate = self.switch_geglu.gate_proj.nvfp4_expert_plane()?;
+        let up = self.switch_geglu.up_proj.nvfp4_expert_plane()?;
+        let down = self.switch_geglu.down_proj.nvfp4_expert_plane()?;
+        let weights_flat = mlxcel_core::reshape(top_k_weights, &[rows, k]);
+        match mlxcel_core::fused_moe_nvfp4(
+            x_flat,
+            indices_flat,
+            &weights_flat,
+            gate.weight,
+            gate.scales,
+            up.weight,
+            up.scales,
+            down.weight,
+            down.scales,
+            gate.global_scale,
+            up.global_scale,
+            down.global_scale,
+            &fused.in13,
+            &fused.in2,
+            FUSED_MOE_ACTIVATION_GEGLU_TANH,
+        ) {
+            Ok(out) => Some(out),
+            Err(err) => {
+                warn_fused_moe_nvfp4_fallback(&err);
+                None
+            }
+        }
+    }
+
     pub fn from_weights(
         weights: &WeightMap,
         config: &TextConfig,
         prefix: &str,
     ) -> Result<Self, String> {
+        let switch_prefix = format!("{}.{}", prefix, gemma4_moe::SWITCH_GLU);
+        let switch_geglu =
+            SwitchGeGLU::from_weights(weights, &switch_prefix, config.group_size(), config.bits())?;
+        let fused = FusedNvfp4Experts::from_weights(weights, &switch_prefix, &switch_geglu);
         Ok(Self {
-            switch_geglu: SwitchGeGLU::from_weights(
-                weights,
-                &format!("{}.{}", prefix, gemma4_moe::SWITCH_GLU),
-                config.group_size(),
-                config.bits(),
-            )?,
+            switch_geglu,
+            fused,
         })
     }
 }
@@ -9794,3 +9922,7 @@ mod gemma4_stage_width_tests;
 #[cfg(test)]
 #[path = "gemma4_moe_verify_tests.rs"]
 mod moe_verify_tests;
+
+#[cfg(test)]
+#[path = "gemma4_fused_moe_nvfp4_tests.rs"]
+mod fused_moe_nvfp4_tests;

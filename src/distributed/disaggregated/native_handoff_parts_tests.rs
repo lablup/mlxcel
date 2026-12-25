@@ -36,6 +36,7 @@ pub(super) fn bytes(bytes: u64) -> Received {
 
 /// The listener of the router. A handoff is refused unless it names an address.
 pub(super) const ROUTER: &str = "127.0.0.1:9870";
+pub(super) const EPOCH: RouterEpoch = RouterEpoch::for_tests(10);
 
 /// What one frame carries in these tests, and the payload that needs three.
 const FRAME: usize = 8;
@@ -48,6 +49,7 @@ const TTL: Duration = Duration::from_secs(30);
 
 fn metadata(request_id: u64) -> DecodeMetaFrame {
     DecodeMetaFrame {
+        router_epoch: EPOCH,
         request_id,
         max_tokens: 4,
         sampling: sampling_to_serializable(&SamplingConfig::greedy()),
@@ -87,7 +89,7 @@ fn grant(leases: &mut Reservations, id: u64, now: Instant) -> anyhow::Result<Gra
     let header = serde_json::to_vec(&metadata(id))?;
     let offer = Offer {
         request: Request {
-            router_epoch: 10,
+            router_epoch: EPOCH,
             id,
             tenant: *blake3::hash(ROUTER.as_bytes()).as_bytes(),
         },
@@ -256,15 +258,10 @@ fn an_interrupted_transfer_frees_its_parts() {
             r.control("p", Control::Cancel(g.ticket)).unwrap();
         }),
         ("router cancel", |r, g, _| {
-            let TransportMessage::Control { payload, .. } = cancel_request(g.ticket.request.id)
-            else {
+            let request = metadata(g.ticket.request.id).key();
+            let TransportMessage::Control { payload, .. } = cancel_request(request) else {
                 panic!()
             };
-            // The cancellation names this process's router epoch.
-            let e = r.entries.remove(&g.ticket.request).unwrap();
-            let mut key = g.ticket.request;
-            key.router_epoch = u64::from_le_bytes(payload[..8].try_into().unwrap()).into();
-            r.entries.insert(key, e);
             assert_eq!(r.cancel_router(ROUTER, &payload).unwrap(), Some(g.ticket));
         }),
         ("drain", |r, _, _| {
@@ -649,7 +646,7 @@ async fn send(
 ) -> anyhow::Result<()> {
     Transfer {
         request: Request {
-            router_epoch: 10,
+            router_epoch: EPOCH,
             id: 1,
             tenant: *blake3::hash(ROUTER.as_bytes()).as_bytes(),
         },
@@ -660,7 +657,7 @@ async fn send(
         bytes,
         max_frame,
     }
-    .send(transport, DECODE, &mut Inbox::new(), policy)
+    .send(transport, DECODE, &mut Inbox::default(), policy)
     .await
 }
 
@@ -924,6 +921,107 @@ async fn a_single_frame_handoff_keeps_its_wire_format() {
     };
     let (sent, ()) = tokio::join!(send(&prefill, data, 256 << 20, Policy::Tcp), peer);
     sent.unwrap();
+}
+
+/// What a decode node sends to the prefill node when another member names that node
+/// as the router of its own handoff.
+fn stray_result() -> TransportMessage {
+    let result = ResultFrame {
+        router_epoch: RouterEpoch::random(),
+        request_id: 1,
+        phase: ResultPhase::Continuation,
+        tokens: vec!["stray".to_owned()],
+        token_ids: vec![1],
+        start_sequence: 1,
+        done: true,
+        error: None,
+        generated_tokens: Some(1),
+        prompt_cache_enabled: None,
+    };
+    result.encode().unwrap()
+}
+
+/// Frames of the decode node that are no handoff controls do not end a transfer
+/// (#4428). A malformed handoff control does.
+#[tokio::test(start_paused = true)]
+async fn results_of_the_decode_node_do_not_end_a_transfer() {
+    for malformed in [false, true] {
+        let (prefill, decode) = pair().await;
+        let peer = async {
+            let control = async || Control::decode(decode.recv().await.unwrap().1).unwrap();
+            let reply = async |c: Control| {
+                let tensor = TransportMessage::TensorData {
+                    tensor_id: "stray".to_owned(),
+                    shape: vec![0],
+                    data: Bytes::new(),
+                };
+                for frame in [stray_result(), tensor, c.encode().unwrap()] {
+                    decode.send(PREFILL, frame).await.unwrap();
+                }
+            };
+            let Control::Probe(attempt) = control().await else {
+                panic!()
+            };
+            if malformed {
+                let frame = TransportMessage::Control {
+                    operation: OP.to_owned(),
+                    payload: Bytes::from_static(b"{}"),
+                };
+                return decode.send(PREFILL, frame).await.unwrap();
+            }
+            reply(Control::Capabilities(attempt, 2, [3; 32], 8)).await;
+            let Control::Reserve(offer, _) = control().await else {
+                panic!()
+            };
+            let ticket = Ticket {
+                epoch: 2,
+                nonce: 5,
+                attempt,
+                request: offer.request,
+            };
+            reply(Control::Status(ticket, Phase::Reserved)).await;
+            decode.recv().await.unwrap();
+            reply(Control::Status(ticket, Phase::Imported)).await;
+        };
+        let started = tokio::time::Instant::now();
+        let data = Bytes::from_static(b"abcdefgh");
+        let sent = tokio::select! {
+            sent = send(&prefill, data, 256 << 20, Policy::Tcp) => sent,
+            // The peer would wait forever for a sender that gave up.
+            () = async { peer.await; std::future::pending().await } => unreachable!(),
+        };
+        assert_eq!(sent.is_err(), malformed, "{sent:?}");
+        assert!(started.elapsed() < PROBE_LIMIT);
+    }
+}
+
+/// A stream of such frames does not move the deadline of a wait.
+#[tokio::test(start_paused = true)]
+async fn a_stream_of_results_does_not_extend_a_transfer() {
+    let (prefill, decode) = pair().await;
+    let started = tokio::time::Instant::now();
+    let step = Duration::from_millis(10);
+    let flood = async {
+        for _ in 0..2 * PROBE_LIMIT.as_millis() / step.as_millis() {
+            for _ in 0..8 {
+                decode.send(PREFILL, stray_result()).await.unwrap();
+            }
+            tokio::time::advance(step).await;
+        }
+        std::future::pending().await
+    };
+    let data = Bytes::from_static(b"abcdefgh");
+    let sent = tokio::select! {
+        sent = send(&prefill, data, 256 << 20, Policy::Tcp) => sent,
+        () = flood => unreachable!(),
+        () = tokio::time::sleep(PROBE_LIMIT * 2) => panic!("the probe has no deadline"),
+    };
+    let error = sent.unwrap_err().to_string();
+    assert!(
+        error.contains("did not answer the handoff probe"),
+        "{error}"
+    );
+    assert!(started.elapsed() < PROBE_LIMIT + Duration::from_secs(1));
 }
 
 /// A decode node that predates parts answers the probe with its one-frame

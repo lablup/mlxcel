@@ -66,6 +66,10 @@ pub fn available() -> bool {
 /// `matmul` of that row alone. `None` when the kernel is not [`available`]
 /// or the product is outside its contract: 2 to [`MAX_ROWS`] rows over the
 /// leading axes, and one dtype of bf16, f16 or f32 for `x` and `w`.
+///
+/// Used by: [`try_linear`], [`try_tied_head`], and
+/// [`crate::row_invariant::decode_step_dense`] (the Inkling 2 router, dense
+/// LM head and message controllers on CUDA, issue #4419).
 pub fn product(x: &MlxArray, w: &MlxArray) -> Option<UniquePtr<MlxArray>> {
     if !available() {
         return None;
@@ -107,7 +111,9 @@ pub fn linear(layer: &UnifiedLinear, x: &MlxArray) -> UniquePtr<MlxArray> {
 /// step's bytes (one row at a time) instead of a block `matmul`.
 ///
 /// Used by: [`linear`], the Qwen4-Exp verify block's dense projections
-/// (`qwen4_exp_linear.rs`, issue #4336).
+/// (`qwen4_exp_linear.rs`, issue #4336), and
+/// [`crate::row_invariant::decode_step_linear`] (the Muse Glimmer and
+/// Inkling 2 verify blocks on CUDA, issue #4419).
 pub fn try_linear(layer: &UnifiedLinear, x: &MlxArray) -> Option<UniquePtr<MlxArray>> {
     let UnifiedLinear::Regular(dense) = layer else {
         return None;

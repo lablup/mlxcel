@@ -295,7 +295,7 @@ fn gate_proj_is_refused() {
 }
 
 /// Two layers, hidden 8, 2 heads over 1 KV head of width 4, YaRN RoPE.
-fn tiny_model() -> ArceeModel {
+fn tiny_model_parts() -> (WeightMap, ArceeConfig) {
     let config = parse(&json!({
         "model_type": "arcee",
         "hidden_act": "relu2",
@@ -356,6 +356,11 @@ fn tiny_model() -> ArceeModel {
     }
     put(&mut w, "model.norm.weight", &[8], 1.0);
     put(&mut w, "lm_head.weight", &[32, 8], 0.02);
+    (w, config)
+}
+
+fn tiny_model() -> ArceeModel {
+    let (w, config) = tiny_model_parts();
     ArceeModel::from_weights(&w, &config).unwrap()
 }
 
@@ -378,4 +383,25 @@ fn native_batched_decode_matches_three_unequal_rows() {
         3,
     );
     crate::models::batched_decode_harness::assert_empty_batch_returns_empty_logits(&model);
+}
+
+/// A table or head that does not fit the config is a load error (issue #4451).
+#[test]
+fn a_module_that_does_not_fit_the_config_is_refused() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let (_, config) = tiny_model_parts();
+    let weights = || tiny_model_parts().0;
+    let build = |w: &WeightMap| ArceeModel::from_weights(w, &config).map(|_| ());
+    build(&weights()).expect("the exact shapes load");
+    for (name, shape) in [
+        ("model.embed_tokens.weight", [31, 8]),
+        ("lm_head.weight", [32, 4]),
+        ("model.layers.0.self_attn.o_proj.weight", [8, 4]),
+    ] {
+        let mut weights = weights();
+        let zeros = mlxcel_core::zeros(&shape, mlxcel_core::dtype::FLOAT32);
+        assert!(weights.insert(name.to_string(), zeros).is_some(), "{name}");
+        let err = build(&weights).expect_err(name);
+        assert!(err.contains(name), "{err}");
+    }
 }

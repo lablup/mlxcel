@@ -33,9 +33,16 @@ fn gqa16_model() -> MuseGlimmerTextModel {
 
 /// The decoder with its floating-point weights in `dtype`.
 pub(super) fn gqa16_model_in(dtype: i32) -> MuseGlimmerTextModel {
+    gqa16_model_with(dtype, true, 64)
+}
+
+/// [`gqa16_model_in`] with a `hidden`-wide residual stream, and the
+/// projections and the head 4-bit affine (`quantized`, as the 4-bit
+/// checkpoints) or left dense (as the bf16 one).
+fn gqa16_model_with(dtype: i32, quantized: bool, hidden: usize) -> MuseGlimmerTextModel {
     let config: MuseGlimmerTextConfig = serde_json::from_value(serde_json::json!({
         "model_type": "muse_glimmer_text",
-        "hidden_size": 64,
+        "hidden_size": hidden,
         "intermediate_size": 64,
         "num_hidden_layers": 2,
         "num_attention_heads": 32,
@@ -64,6 +71,7 @@ pub(super) fn gqa16_model_in(dtype: i32) -> MuseGlimmerTextModel {
     let names: Vec<String> = weights
         .keys()
         .filter(|name| name.ends_with("proj.weight") || name.as_str() == "lm_head.weight")
+        .filter(|_| quantized)
         .cloned()
         .collect();
     for name in names {
@@ -140,6 +148,116 @@ fn width_four_verify_matches_the_decode_chain_past_the_window() {
             }
             model.rollback_speculative_cache(&mut block_caches, accepted, WIDTH as i32);
         }
+    }
+}
+
+/// Whether the CUDA verify products were measured on this device: compute
+/// capability 12.1 (GB10, issue #4419). On other CUDA devices the tests print
+/// what they see, since the exactness probe decides there.
+fn cuda_verify_rows_measured() -> bool {
+    mlxcel_core::cuda_arch::cuda_compute_capability() == Some((12, 1))
+}
+
+/// Every verify row of `model` at each of `widths`, from a short prompt and
+/// from one past the window, against the decode chain: the `(width, prompt,
+/// row)` triples that differ.
+fn rows_off_the_decode_chain(
+    model: &MuseGlimmerTextModel,
+    widths: &[usize],
+) -> Vec<(usize, usize, usize)> {
+    let mut off = Vec::new();
+    for &width in widths {
+        for prompt_len in [6usize, WINDOW + 13] {
+            let prompt: Vec<i32> = (0..prompt_len)
+                .map(|i| ((i * 7 + 3) % VOCAB) as i32)
+                .collect();
+            let block: Vec<i32> = (0..width).map(|i| ((i * 5 + 1) % VOCAB) as i32).collect();
+            let mut block_caches = model.make_speculative_caches();
+            model.enable_speculative_buffers(&mut block_caches, speculative_buffer_size(width));
+            let _ = model.forward_speculative(&ids(&prompt), &mut block_caches, &[], false);
+            let mut chain_caches = model.make_speculative_caches();
+            let _ = model.forward_speculative(&ids(&prompt), &mut chain_caches, &[], false);
+            let out = model.forward_speculative(&ids(&block), &mut block_caches, &[], true);
+            for (row, token) in block.iter().enumerate() {
+                let step =
+                    model.forward_speculative(&ids(&[*token]), &mut chain_caches, &[], false);
+                if row_bytes(&out.logits, row as i32) != row_bytes(&step.logits, 0) {
+                    off.push((width, prompt_len, row));
+                }
+            }
+        }
+    }
+    off
+}
+
+/// Issue #4419: on CUDA a verify block of the 4-bit decoder at the widths the
+/// Glimmer drafters use past 7 rows (DFlash2's 8, the assistant's ceiling of
+/// 16) equals the decode chain byte for byte. Before, its projections ran in
+/// groups of 8 rows, which CUDA's `QuantizedMatmul` sends to `qmm_sm80` while
+/// a decode step runs `qmv`.
+#[test]
+fn wide_quantized_verify_matches_the_decode_chain_on_cuda() {
+    let _guard = mlx_test_guard();
+    if !mlxcel_core::row_invariant::on_cuda() {
+        eprintln!("skipping: the decode-step verify products are the CUDA route");
+        return;
+    }
+    let off = rows_off_the_decode_chain(&gqa16_model(), &[8, 12, 16]);
+    if cuda_verify_rows_measured() {
+        assert!(
+            off.is_empty(),
+            "(width, prompt, row) off the chain: {off:?}"
+        );
+    } else {
+        eprintln!("(width, prompt, row) off the chain on this device: {off:?}");
+    }
+}
+
+/// Issue #4419: the same for the dense decoder (the bf16 checkpoint), from
+/// the assistant's 4 rows up. A dense `matmul` of several rows leaves the
+/// one-row `gemv` on CUDA; the verify block runs `gemv_rows` instead.
+///
+/// The residual stream is 2048 wide here: at the 64 of the 4-bit decoder
+/// above the block and one-row kernels happen to round alike, so the test
+/// would pass without the route.
+#[test]
+fn dense_verify_matches_the_decode_chain_on_cuda() {
+    let _guard = mlx_test_guard();
+    if !mlxcel_core::row_invariant::on_cuda() {
+        eprintln!("skipping: the decode-step verify products are the CUDA route");
+        return;
+    }
+    let model = gqa16_model_with(mlxcel_core::dtype::BFLOAT16, false, 2048);
+    let off = rows_off_the_decode_chain(&model, &[2, 4, 8, 16]);
+    if cuda_verify_rows_measured() {
+        assert!(
+            off.is_empty(),
+            "(width, prompt, row) off the chain: {off:?}"
+        );
+    } else {
+        eprintln!("(width, prompt, row) off the chain on this device: {off:?}");
+    }
+}
+
+/// Issue #4419: the gate's past-window draw runs wherever a one-row decode
+/// attention is reproducible at that length, and is left out on CUDA without
+/// `MLXCEL_SDPA_DETERMINISTIC=1`, where the kernel choice differs between the
+/// two arms whatever the verify does.
+#[test]
+fn the_long_draw_follows_the_reproducible_decode_attention() {
+    let _guard = mlx_test_guard();
+    let model = gqa16_model();
+    let long = model.probe_long_context();
+    if mlxcel_core::row_invariant::long_context_decode_reproducible() {
+        assert_eq!(
+            long,
+            Some(crate::models::speculative_exactness_draws::past_window(
+                model.sliding_cache_window as usize
+            ))
+        );
+    } else {
+        assert!(mlxcel_core::row_invariant::on_cuda());
+        assert_eq!(long, None);
     }
 }
 
@@ -303,6 +421,49 @@ fn real_checkpoint_survey_of_wide_verify_exactness() {
         inexact.is_empty(),
         "inexact widths on this host: {inexact:?}"
     );
+}
+
+/// The B = 1 gate's own probe at the widths the Glimmer drafters verify at
+/// (the assistant's 4 and 16, DFlash2's 8), one target per run (issue #4419):
+///
+/// `MLXCEL_GLIMMER_CHECKPOINT=models/muse-glimmer-30b-4bit cargo test ... -- --ignored --nocapture`
+///
+/// and the same for `muse-glimmer-30b-optiq-4bit` and `muse-glimmer-30b`.
+/// On CUDA the gate leaves out its past-window draw unless
+/// `MLXCEL_SDPA_DETERMINISTIC=1` (see `probe_long_context`); with the switch
+/// this covers that draw too.
+#[test]
+#[ignore = "needs a Muse Glimmer checkpoint and the GPU lock"]
+fn real_checkpoint_probe_passes_at_the_drafter_widths() {
+    let _guard = mlx_test_guard();
+    let path = std::env::var("MLXCEL_GLIMMER_CHECKPOINT")
+        .unwrap_or_else(|_| "models/muse-glimmer-30b-4bit".to_string());
+    if !std::path::Path::new(&path).join("config.json").exists() {
+        assert!(
+            !std::env::var("MLXCEL_REQUIRE_MODELS").is_ok_and(|v| v != "0"),
+            "MLXCEL_REQUIRE_MODELS is set: {path} is not present"
+        );
+        eprintln!("skipping: {path} is not present");
+        return;
+    }
+    let (loaded, _) = crate::loading::load_model(std::path::Path::new(&path))
+        .expect("load the Glimmer checkpoint");
+    let model = glimmer_text(&loaded, &path);
+    eprintln!(
+        "{path}: long draw {:?}",
+        model
+            .probe_long_context()
+            .map(|len| format!("{len} tokens"))
+    );
+    let mut inexact = Vec::new();
+    for width in [4usize, 16, 8] {
+        let verdict = model.probe_block_chain_exactness(width);
+        eprintln!("width {width}: {}", verdict.reason());
+        if !verdict.is_equal() {
+            inexact.push(width);
+        }
+    }
+    assert!(inexact.is_empty(), "{path}: inexact widths {inexact:?}");
 }
 
 /// The `qmv_wide` setting serving runs `model` under: on once the target is

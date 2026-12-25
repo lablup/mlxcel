@@ -19,7 +19,10 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use mlxcel_core::weights::MAX_CONFIG_JSON_BYTES;
 use mlxcel_model_spec::stop_tokens::{StopToken, family_stop_tokens, resolve_stop_ids};
+
+use super::sidecar::read_sidecar;
 
 /// `declared`, then each family stop token of the checkpoint's `model_type`
 /// that its tokenizer resolves, without duplicates.
@@ -46,7 +49,7 @@ pub(super) fn with_family_stop_ids(model_dir: &Path, declared: Vec<i32>) -> Vec<
 /// The `model_type` whose stop table applies, or `None` when neither the top
 /// level nor `text_config` names a family with table entries.
 fn family_model_type(model_dir: &Path) -> Option<String> {
-    let content = std::fs::read_to_string(model_dir.join("config.json")).ok()?;
+    let content = read_sidecar(&model_dir.join("config.json"), MAX_CONFIG_JSON_BYTES)?;
     let config: serde_json::Value =
         serde_json::from_str(&crate::models::sanitize_config_json(&content)).ok()?;
     [Some(&config), config.get("text_config")]
@@ -63,9 +66,11 @@ fn family_model_type(model_dir: &Path) -> Option<String> {
 /// token strings.
 fn added_tokens(model_dir: &Path, family: &[StopToken]) -> HashMap<String, i32> {
     let mut tokens = HashMap::new();
-    let tokenizer_config = std::fs::read_to_string(model_dir.join("tokenizer_config.json"))
-        .ok()
-        .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok());
+    let tokenizer_config = read_sidecar(
+        &model_dir.join("tokenizer_config.json"),
+        MAX_CONFIG_JSON_BYTES,
+    )
+    .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok());
     let decoder = tokenizer_config
         .as_ref()
         .and_then(|config| config.get("added_tokens_decoder")?.as_object());

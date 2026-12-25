@@ -51,9 +51,11 @@ use mlxcel_core::drafter::dflash::muse::MUSE_ASSISTANT_INITIAL_BLOCK_SIZE;
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::{MuseCache, MuseGlimmerDecoderLayer, MuseGlimmerTextModel, MuseGlimmerTextWrapper};
+use crate::models::muse_glimmer_layers::KIND as DIAG_KIND;
 use crate::models::speculative_exactness::{
     BlockChainExactness, ProbeKey, compare_block_against_chain, mtp_exactness_gate,
 };
+use crate::models::speculative_exactness_diag as diag;
 use crate::models::speculative_exactness_draws as draws;
 
 /// Independent synthetic inputs the exactness probe compares before it
@@ -97,6 +99,31 @@ pub(crate) fn probed_verify_widths(block_size: usize) -> Vec<usize> {
     let depth = MUSE_ASSISTANT_INITIAL_BLOCK_SIZE.min(block_size);
     if depth > 1 && depth != block_size {
         vec![depth, block_size]
+    } else {
+        vec![block_size]
+    }
+}
+
+/// The verify width a CUDA burst with a DFlash2 drafter probes below the
+/// requested one (issue #4419). A verify block there attends one row at a
+/// time and reads each quantized weight once per 7 rows, so its cost grows
+/// with the width: on GB10 with the 4-bit target the drafter's default 8
+/// rows decoded a code prompt at 13.3 tok/s and 4 rows at 16.7, against 12.3
+/// classic. With both widths probed the round loop's width policy picks per
+/// round.
+const DFLASH2_CUDA_NARROW_VERIFY_WIDTH: usize = 4;
+
+/// The verify widths the B = 1 gate measures for a DFlash2 drafter at
+/// `block_size`: the requested width, which these drafters verify at on
+/// every backend, and on CUDA [`DFLASH2_CUDA_NARROW_VERIFY_WIDTH`] below it.
+/// The requested width gates the burst; the narrower one is kept only when
+/// its own probe passes.
+///
+/// Used by: the Muse Glimmer `DFlashTargetModel::b1_probed_widths` and the
+/// startup warm in `speculative_burst::dflash_target_exactness_allows`.
+pub(crate) fn dflash2_verify_widths(block_size: usize) -> Vec<usize> {
+    if mlxcel_core::row_invariant::on_cuda() && block_size > DFLASH2_CUDA_NARROW_VERIFY_WIDTH {
+        vec![DFLASH2_CUDA_NARROW_VERIFY_WIDTH, block_size]
     } else {
         vec![block_size]
     }
@@ -301,6 +328,7 @@ impl MuseGlimmerTextModel {
             .numerics
             .residual_input(self.embed_input_ids(input_ids));
         let shape = mlxcel_core::array_shape(&h);
+        diag::capture(0, DIAG_KIND, "embedding", &h);
         #[cfg(test)]
         if !verify {
             crate::models::prefill_test_support::record_prefill_forward(shape[1] as usize);
@@ -345,12 +373,15 @@ impl MuseGlimmerTextModel {
         let h = self
             .norm
             .forward(&mlxcel_core::generate::select_row(h, last_row));
+        diag::capture(self.layers.len(), DIAG_KIND, "final_norm", &h);
         let logits = self.lm_head.forward(&h);
+        diag::capture(self.layers.len(), DIAG_KIND, "lm_head", &logits);
         let logits = Self::softcap_logits(
             &logits,
             self.output_multiplier,
             self.final_logit_softcapping,
         );
+        diag::capture(self.layers.len(), DIAG_KIND, "logits", &logits);
         VerifyOutput {
             logits,
             hidden_states,
@@ -556,11 +587,38 @@ impl MuseGlimmerTextModel {
     /// a verify block's rows and the decode steps stop seeing the same keys
     /// unless the model accounts for it (issue #3409). `None` without a
     /// sliding layer.
+    ///
+    /// `None` on CUDA too unless `MLXCEL_SDPA_DETERMINISTIC=1` (issue #4419).
+    /// By default a one-row decode attention there goes to cuDNN once its
+    /// keys are a leading slice of a 256-step cache buffer and to
+    /// `sdpa_vector` otherwise, and the cuDNN engine is not bit-reproducible
+    /// (#2128, #3898). The chain's plain sliding caches and the block's
+    /// armed ones are laid out differently, so past 256 positions the two
+    /// arms part at the first sliding layer's attention whatever the verify
+    /// does (881 of 8192 bytes at 300 positions on GB10), and classic decode
+    /// does not repeat itself there either. With the switch every one-row
+    /// attention is `sdpa_vector` and the long draw is byte-identical. The
+    /// ring order past the window is held on CUDA by the tiny-model tests,
+    /// whose window is below 256 positions.
     pub(super) fn probe_long_context(&self) -> Option<usize> {
-        self.make_muse_caches()
+        let sliding = self
+            .make_muse_caches()
             .iter()
-            .any(|cache| matches!(cache, MuseCache::Rotating(_)))
-            .then(|| draws::past_window(self.sliding_cache_window as usize))
+            .any(|cache| matches!(cache, MuseCache::Rotating(_)));
+        if sliding && !mlxcel_core::row_invariant::long_context_decode_reproducible() {
+            static NOTICE: std::sync::Once = std::sync::Once::new();
+            NOTICE.call_once(|| {
+                tracing::info!(
+                    "Muse Glimmer: on CUDA the default one-row decode attention is not \
+                     bit-reproducible from 256 cached positions (cuDNN), so the exactness \
+                     probe compares its short draws only. Set MLXCEL_SDPA_DETERMINISTIC=1 \
+                     on every server whose temperature-0 output must match past that \
+                     context; the probe then also runs its past-window draw"
+                );
+            });
+            return None;
+        }
+        sliding.then(|| draws::past_window(self.sliding_cache_window as usize))
     }
 
     /// [`Self::probe_block_chain_exactness`] over draws of the given prompt

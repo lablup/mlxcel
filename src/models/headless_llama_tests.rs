@@ -181,3 +181,24 @@ fn a_missing_final_norm_names_the_key() {
     };
     assert!(error.contains("model.norm.weight"), "{error}");
 }
+
+/// A table or head that does not fit the config is a load error (issue #4451).
+#[test]
+fn a_module_that_does_not_fit_the_config_is_refused() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = tiny_args();
+    let (rows, width) = (args.vocab_size as i32, args.hidden_size as i32);
+    let weights = || tiny_weights(&args);
+    let build = |w: &WeightMap| HeadlessLlama::from_weights(w, &args).map(|_| ());
+    build(&weights()).expect("the exact shapes load");
+    for (name, shape) in [
+        ("model.embed_tokens.weight", [rows - 1, width]),
+        ("model.embed_tokens.weight", [rows, width / 2]),
+    ] {
+        let mut weights = weights();
+        let zeros = mlxcel_core::zeros(&shape, mlxcel_core::dtype::FLOAT32);
+        assert!(weights.insert(name.to_string(), zeros).is_some(), "{name}");
+        let err = build(&weights).expect_err(name);
+        assert!(err.contains(name), "{err}");
+    }
+}

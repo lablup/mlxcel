@@ -71,7 +71,7 @@ pub use serving::{
     DisaggregatedServingConfig, HybridModeGuard, ServingMode,
 };
 pub use serving_protocol::{
-    DecodeMetaFrame, PrefillRequestFrame, ResultFrame, ResultPhase, control_parts,
+    DecodeMetaFrame, PrefillRequestFrame, ResultFrame, ResultPhase, RouterEpoch, control_parts,
     sampling_from_serializable, sampling_to_serializable,
 };
 pub use stream_bridge::{StreamBridge, StreamBridgeError, StreamPhase, TokenEvent, TokenSource};

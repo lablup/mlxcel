@@ -78,6 +78,25 @@ array mlxcel_nvfp4_w4a4_gelu_mlp(
     const array& alpha_gate_up,
     const array& alpha_down,
     StreamOrDevice s);
+// Defined in the mlxcel overlay backend/cuda/quantized/fused_moe.cpp.
+bool mlxcel_fused_moe_nvfp4_available();
+array mlxcel_fused_moe_nvfp4(
+    const array& x,
+    const array& topk_ids,
+    const array& topk_weights,
+    const array& w_gate,
+    const array& w_gate_scales,
+    const array& w_up,
+    const array& w_up_scales,
+    const array& w_down,
+    const array& w_down_scales,
+    const array& gs_gate,
+    const array& gs_up,
+    const array& gs_down,
+    const array& in13,
+    const array& in2,
+    int activation,
+    StreamOrDevice s);
 } // namespace mlx::core
 #endif
 
@@ -3195,6 +3214,47 @@ std::unique_ptr<MlxArray> nvfp4_w4a4_gelu_mlp(
     (void)x; (void)gate_up_w; (void)gate_up_scales; (void)down_w; (void)down_scales; (void)input_scale_gate_up;
     (void)input_scale_down; (void)alpha_gate_up; (void)alpha_down;
     throw std::runtime_error("nvfp4_w4a4_gelu_mlp needs the CUDA backend");
+#endif
+}
+
+std::unique_ptr<MlxArray> fused_moe_nvfp4(
+    const MlxArray& x,
+    const MlxArray& topk_ids,
+    const MlxArray& topk_weights,
+    const MlxArray& w_gate,
+    const MlxArray& w_gate_scales,
+    const MlxArray& w_up,
+    const MlxArray& w_up_scales,
+    const MlxArray& w_down,
+    const MlxArray& w_down_scales,
+    const MlxArray& gs_gate,
+    const MlxArray& gs_up,
+    const MlxArray& gs_down,
+    const MlxArray& in13,
+    const MlxArray& in2,
+    int32_t activation) {
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+    return std::make_unique<MlxArray>(::mlx::core::mlxcel_fused_moe_nvfp4(
+        x.inner, topk_ids.inner, topk_weights.inner, w_gate.inner, w_gate_scales.inner, w_up.inner,
+        w_up_scales.inner, w_down.inner, w_down_scales.inner, gs_gate.inner, gs_up.inner, gs_down.inner,
+        in13.inner, in2.inner, static_cast<int>(activation), {}));
+#else
+    (void)x; (void)topk_ids; (void)topk_weights; (void)w_gate; (void)w_gate_scales; (void)w_up;
+    (void)w_up_scales; (void)w_down; (void)w_down_scales; (void)gs_gate; (void)gs_up; (void)gs_down;
+    (void)in13; (void)in2; (void)activation;
+    throw std::runtime_error("fused_moe_nvfp4 needs the CUDA backend");
+#endif
+}
+
+bool fused_moe_nvfp4_available() {
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+    try {
+        return ::mlx::core::mlxcel_fused_moe_nvfp4_available();
+    } catch (const std::exception&) {
+        return false;
+    }
+#else
+    return false;
 #endif
 }
 

@@ -170,7 +170,7 @@ impl Imports {
         }) {
             warn_refused(format_args!(
                 "native handoff import of request {} given up: its grant ended",
-                job.stream.request_id
+                job.stream.request.request_id
             ));
             if let Stage::Parsing(task, _) = job.stage {
                 job.stage = Stage::Abandoned(task);
@@ -205,7 +205,7 @@ impl Imports {
         };
         let (ticket, payload) = (import.ticket, import.data.clone());
         let grant = Some((peer.clone(), ticket));
-        let stream = DecodeStream::new(meta.request_id, meta.reply_to.clone(), rx, grant);
+        let stream = DecodeStream::new(meta.key(), meta.reply_to.clone(), rx, grant);
         let shape = shape.clone();
         #[cfg(test)]
         let before = BEFORE_PARSE.take();
@@ -365,7 +365,7 @@ impl Imports {
         };
         let (peer, ticket) = (&job.peer, job.ticket);
         tracing::debug!(
-            request_id = job.stream.request_id,
+            request_id = job.stream.request.request_id,
             steps = job.steps,
             elapsed = ?job.started.elapsed(),
             "native handoff import ended"

@@ -35,6 +35,7 @@ mod layer;
 mod moe;
 pub mod quant;
 mod residual;
+mod rows;
 use mlxcel_core::row_invariant;
 mod runtime;
 pub(crate) mod sanitize;
@@ -56,6 +57,11 @@ use self::quant::Inkling2QuantTable;
 use self::residual::AttentionResidual;
 use self::sanitize::{HEAD_KEY, TEXT_PREFIX};
 use super::model_owned::ModelOwnedSequenceState;
+use super::speculative_exactness_diag as diag;
+
+/// The stage kind of this family's [`diag::capture_here`] points (issue
+/// #4419).
+pub(crate) const KIND: &str = "inkling2";
 
 /// Diagnostic override of Mini's `loop_config.num_passes` (the one-pass
 /// ablation in issue #3228). Unset uses the checkpoint's value.
@@ -393,12 +399,19 @@ impl Inkling2Model {
                 _ => None,
             };
             capture(visit, &x);
+            diag::set_context_layer(visit);
+            diag::capture_here(KIND, "visit input", &x);
+            if let Some(messages) = messages.as_deref() {
+                diag::capture_here(KIND, "messages", messages);
+            }
             let mut visit_rows: Vec<&mut InklingLayerCache> =
                 rows.iter_mut().map(|caches| &mut caches[visit]).collect();
             x = self.layers[index].forward(&x, &mut blocks, &mut visit_rows, messages.as_deref());
         }
         let out = self.final_input.forward(&blocks, &x);
         let out = mlxcel_core::squeeze_axis(&mlxcel_core::utils::slice_axis(&out, -2, 0, 1), -2);
+        diag::set_context_layer(self.layer_indices.len());
+        diag::capture_here(KIND, "final_input mix", &out);
         let visits = self.layer_indices.len();
         if capture_ids.contains(&visits) {
             let normalized =
@@ -429,10 +442,11 @@ impl Inkling2Model {
             &mlxcel_core::astype(&h, mlxcel_core::array_dtype(&self.embed_norm.weight)),
             dtype::FLOAT32,
         );
+        diag::capture_here(KIND, "final_norm", &h);
         let _rows = self.row_invariant_scope(&mlxcel_core::array_shape(&h));
         let mut logits = match &self.head {
-            Head::Dense(weight) => row_invariant::dense(&h, weight),
-            Head::Quantized(head) => row_invariant::per_row(&h, |h| head.forward(h)),
+            Head::Dense(weight) => rows::dense(&h, weight),
+            Head::Quantized(head) => rows::forward_rows(head, &h),
         };
         let cap = text.final_logit_softcapping;
         if cap > 0.0 {
@@ -441,6 +455,7 @@ impl Inkling2Model {
                 cap,
             );
         }
+        diag::capture_here(KIND, "logits", &logits);
         let width = text.logits_width() as i32;
         if *mlxcel_core::array_shape(&logits).last().unwrap_or(&0) > width {
             mlxcel_core::utils::slice_axis(&logits, -1, 0, width)

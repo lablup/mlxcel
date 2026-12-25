@@ -41,7 +41,7 @@ use tokio::time::error::Elapsed;
 use tokio::time::{Instant, Sleep};
 
 use super::role_shutdown::lost_stream;
-use super::{REPLY_LIMIT, Ticket};
+use super::{REPLY_LIMIT, RequestKey, Ticket};
 use crate::distributed::disaggregated::source::Source;
 use crate::distributed::handshake_warn::{HandshakeWarnClass, handshake_warn_allowed};
 use crate::distributed::pending_handshakes::source_share;
@@ -86,8 +86,8 @@ pub(super) enum After {
     },
     /// The end of a request that has no row (any more).
     Result,
-    /// A result frame of this row, for the request with this number.
-    Stream(SequenceId, u64),
+    /// A result frame of this row, for this request.
+    Stream(SequenceId, RequestKey),
 }
 
 impl After {
@@ -366,7 +366,7 @@ fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
 struct Ended {
     sent: Vec<Sent>,
     /// The streams that lost a frame.
-    lost: HashSet<(SequenceId, u64)>,
+    lost: HashSet<(SequenceId, RequestKey)>,
 }
 
 impl Ended {
@@ -402,8 +402,8 @@ pub(super) struct Outbox {
     first: String,
     /// Not returned by [`Self::progress`] yet.
     ended: Ended,
-    /// The router and number of each request that [`Self::cut_off`] ended.
-    cut_off: HashSet<(String, u64)>,
+    /// The router and key of each request that [`Self::cut_off`] ended.
+    cut_off: HashSet<(String, RequestKey)>,
     /// Wakes a loop that waits at the next deadline of a queued frame.
     timer: Option<Pin<Box<Sleep>>>,
 }
@@ -479,8 +479,8 @@ impl Outbox {
 
     /// Queue `end` for the router of a stream that the end of the role loop cuts
     /// off. If an earlier frame is lost, [`Self::drain`] queues no other end.
-    pub fn cut_off(&mut self, router: &str, request_id: u64, end: TransportMessage) {
-        self.cut_off.insert((router.to_owned(), request_id));
+    pub fn cut_off(&mut self, router: &str, request: RequestKey, end: TransportMessage) {
+        self.cut_off.insert((router.to_owned(), request));
         self.push(router, After::Result, Ok(end));
     }
 

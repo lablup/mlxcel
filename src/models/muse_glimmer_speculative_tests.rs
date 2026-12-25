@@ -439,6 +439,24 @@ fn probed_widths_cover_the_warm_up_depth_and_the_ceiling() {
     assert_eq!(super::speculative::probed_verify_widths(2), vec![2]);
 }
 
+/// Issue #4419: a DFlash2 drafter verifies at the requested width; on CUDA
+/// the gate also measures 4 rows below it, which the width policy may step
+/// down to. Other backends keep the one width.
+#[test]
+fn dflash2_widths_add_the_narrow_width_on_cuda_only() {
+    use super::speculative::dflash2_verify_widths as widths;
+    if mlxcel_core::row_invariant::on_cuda() {
+        assert_eq!(widths(8), vec![4, 8]);
+        assert_eq!(widths(16), vec![4, 16]);
+    } else {
+        assert_eq!(widths(8), vec![8]);
+        assert_eq!(widths(16), vec![16]);
+    }
+    // At or below the narrow width there is nothing to step down to.
+    assert_eq!(widths(4), vec![4]);
+    assert_eq!(widths(2), vec![2]);
+}
+
 /// The drafter binds the RAW table and the untied head: what the wrapper
 /// hands out through `embed_tokens_module` is not the `embed_norm`-wrapped
 /// lookup `embed_tokens` applies, and the head is the plain projection.

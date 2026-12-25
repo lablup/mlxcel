@@ -111,7 +111,10 @@ fn mlp_quantized_at(bits: [i32; 3]) -> super::MLP {
             weights.insert(format!("mlp.{name}.{part}"), tensor);
         }
     }
-    let declared = args(r#"{"quantization": {"group_size": 64, "bits": 4}}"#);
+    let declared = args(
+        r#"{"hidden_size": 64, "intermediate_size": 128,
+            "quantization": {"group_size": 64, "bits": 4}}"#,
+    );
     super::MLP::from_weights(&weights, &declared, "mlp").expect("the MLP must load")
 }
 

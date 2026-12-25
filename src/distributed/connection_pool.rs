@@ -379,6 +379,8 @@ impl ConnectionPool {
     async fn connect_with_retry(&self, peer: &str) -> Result<ProtectedStream> {
         let mut delay = self.config.reconnect_base_delay;
         let mut warned = false;
+        // A request can name the address, of any length.
+        let name = loggable_peer_text(peer);
 
         for attempt in 0..=self.config.max_reconnect_attempts {
             // Drawn once per attempt so the logged delay is the slept delay.
@@ -420,11 +422,11 @@ impl ConnectionPool {
                                 };
                                 if handshake_warn_allowed(class) {
                                     tracing::warn!(
-                                        "Cluster handshake with peer {peer} failed: {err}"
+                                        "Cluster handshake with peer {name} failed: {err}"
                                     );
                                 } else {
                                     tracing::debug!(
-                                        "Cluster handshake with peer {peer} failed: {err}"
+                                        "Cluster handshake with peer {name} failed: {err}"
                                     );
                                 }
                                 if !at_capacity || attempt == self.config.max_reconnect_attempts {
@@ -433,7 +435,7 @@ impl ConnectionPool {
                                     });
                                 }
                                 tracing::debug!(
-                                    "Peer {peer} is at capacity (attempt {}/{}); retrying in {retry_delay:?}",
+                                    "Peer {name} is at capacity (attempt {}/{}); retrying in {retry_delay:?}",
                                     attempt + 1,
                                     self.config.max_reconnect_attempts + 1
                                 );
@@ -444,10 +446,10 @@ impl ConnectionPool {
                     };
                     if let Some(stream) = stream {
                         if attempt == 0 {
-                            tracing::info!("Connected to peer {peer}");
+                            tracing::info!("Connected to peer {name}");
                         } else {
                             tracing::info!(
-                                "Reconnected to peer {peer} after {} attempts",
+                                "Reconnected to peer {name} after {} attempts",
                                 attempt + 1
                             );
                         }
@@ -455,7 +457,7 @@ impl ConnectionPool {
                     }
                 }
                 Ok(Err(e)) => {
-                    warn_unreachable(peer, &mut warned, &e);
+                    warn_unreachable(&name, &mut warned, &e);
                     if attempt == self.config.max_reconnect_attempts {
                         return Err(e).context(format!(
                             "failed to connect to {peer} after {} attempts",
@@ -463,13 +465,14 @@ impl ConnectionPool {
                         ));
                     }
                     tracing::debug!(
-                        "Connection to {peer} failed (attempt {}/{}): {e}",
+                        "Connection to {name} failed (attempt {}/{}): {}",
                         attempt + 1,
-                        self.config.max_reconnect_attempts + 1
+                        self.config.max_reconnect_attempts + 1,
+                        loggable_peer_text(&e.to_string())
                     );
                 }
                 Err(_) => {
-                    warn_unreachable(peer, &mut warned, &"timed out");
+                    warn_unreachable(&name, &mut warned, &"timed out");
                     if attempt == self.config.max_reconnect_attempts {
                         anyhow::bail!(
                             "connection to {peer} timed out after {} attempts",
@@ -477,7 +480,7 @@ impl ConnectionPool {
                         );
                     }
                     tracing::debug!(
-                        "Connection to {peer} timed out (attempt {}/{})",
+                        "Connection to {name} timed out (attempt {}/{})",
                         attempt + 1,
                         self.config.max_reconnect_attempts + 1
                     );
@@ -517,13 +520,11 @@ impl ConnectionPool {
 /// Tell the operator once per connect, not per attempt, that `peer` takes no
 /// connection. The first failed attempt does, because the caller may give up before
 /// the last one. A peer chooses the port it is answered at, so it can cause any number
-/// of these.
+/// of these. `peer` is its [`loggable_peer_text`].
 fn warn_unreachable(peer: &str, warned: &mut bool, error: &dyn std::fmt::Display) {
     if std::mem::replace(warned, true) {
         return;
     }
-    // A request can name the address, of any length.
-    let peer = loggable_peer_text(peer);
     let error = loggable_peer_text(&error.to_string());
     if handshake_warn_allowed(HandshakeWarnClass::Unreachable) {
         tracing::warn!("No connection to peer {peer}: {error}");

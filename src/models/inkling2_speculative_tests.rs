@@ -205,6 +205,37 @@ fn the_verify_block_matches_the_chain_on_metal() {
     }
 }
 
+/// Issue #4419: on CUDA, where there is no row kernel, a verify block is
+/// byte-identical to single-token decode steps too, looped or not, at every
+/// width up to the row limit. Before, the block's masked attention and the
+/// global layers' three-query mix took other kernels than a decode step, and
+/// the probe failed at every width (23 to 32 of 120 logit bytes on this
+/// model).
+#[test]
+fn the_verify_block_matches_the_chain_on_cuda() {
+    if !mlxcel_core::row_invariant::on_cuda() {
+        eprintln!("skipping: the decode-step verify block is the CUDA route");
+        return;
+    }
+    // Measured on compute capability 12.1 (GB10); the probe decides elsewhere.
+    let measured = mlxcel_core::cuda_arch::cuda_compute_capability() == Some((12, 1));
+    for passes in [1, 3] {
+        let model = model(passes, false);
+        assert!(!model.row_kernel_enabled());
+        for width in [2, 4, 8, 16] {
+            let verdict = model.probe_block_chain_exactness(width);
+            if measured {
+                assert!(
+                    verdict.is_equal(),
+                    "passes {passes} width {width}: {verdict:?}"
+                );
+            } else {
+                eprintln!("passes {passes} width {width}: {verdict:?}");
+            }
+        }
+    }
+}
+
 // ── Round loop ─────────────────────────────────────────────────────────────
 
 /// Delegates to the model and records every verify block's argmax rows.

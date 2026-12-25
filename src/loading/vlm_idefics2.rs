@@ -257,6 +257,7 @@ pub(crate) fn load_idefics2_vlm(model_path: &Path) -> Result<LoadedModel> {
         &weights,
         "connector",
         &text_args,
+        vision_config.hidden_size,
         heads,
         text_args.rms_norm_eps,
     )

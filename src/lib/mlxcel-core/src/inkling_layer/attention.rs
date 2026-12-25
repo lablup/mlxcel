@@ -327,6 +327,14 @@ pub fn repeat_kv_heads(x: &MlxArray, n_heads: i32, n_kv: i32) -> UniquePtr<MlxAr
     crate::reshape(&expanded, &[batch, n_heads, length, head_dim])
 }
 
+/// The additive attention mask `[batch, heads, length, source]` of the
+/// Inkling banded relative-position bias: [`banded_relative_logits`] of `r`
+/// gathered by each query's distance to each key, zero past `rel_extent`, and
+/// blocked for future keys and keys outside `sliding_window`.
+///
+/// Used by: [`InklingAttention`] (the Inkling target and its MTP head) and
+/// the Inkling 2 attention (`models::inkling2::attention`) outside a CUDA
+/// verify block.
 pub fn banded_additive_mask(
     r: &MlxArray,
     projection: &MlxArray,
@@ -335,10 +343,41 @@ pub fn banded_additive_mask(
     sliding_window: Option<i32>,
     rel_extent: i32,
 ) -> UniquePtr<MlxArray> {
-    let shape = crate::array_shape(r);
-    let (batch, length, heads) = (shape[0], shape[1], shape[2]);
-    let relative = crate::matmul(r, projection);
-    let relative = crate::transpose_axes(&relative, &[0, 2, 1, 3]);
+    banded_additive_mask_from_logits(
+        &banded_relative_logits(r, projection),
+        offset,
+        source,
+        sliding_window,
+        rel_extent,
+    )
+}
+
+/// The relative-position logits `[batch, heads, length, rel_extent]` of
+/// `r [batch, length, heads, d_rel]`: the one product of
+/// [`banded_additive_mask`], whose kernel follows `length * heads`.
+///
+/// Used by: [`banded_additive_mask`], and the Inkling 2 verify block on CUDA
+/// (`models::inkling2::attention`, issue #4419), which forms it one position
+/// at a time so each row's logits are its decode step's.
+pub fn banded_relative_logits(r: &MlxArray, projection: &MlxArray) -> UniquePtr<MlxArray> {
+    crate::transpose_axes(&crate::matmul(r, projection), &[0, 2, 1, 3])
+}
+
+/// [`banded_additive_mask`] from logits [`banded_relative_logits`] already
+/// formed: gathers and comparisons only, so every row of the result depends
+/// on that row's logits and distances alone.
+///
+/// Used by: [`banded_additive_mask`], and the Inkling 2 verify block on CUDA
+/// (`models::inkling2::attention`, issue #4419).
+pub fn banded_additive_mask_from_logits(
+    relative: &MlxArray,
+    offset: i32,
+    source: i32,
+    sliding_window: Option<i32>,
+    rel_extent: i32,
+) -> UniquePtr<MlxArray> {
+    let shape = crate::array_shape(relative);
+    let (batch, heads, length) = (shape[0], shape[1], shape[2]);
     let queries = crate::arange_i32(offset, offset + length, 1);
     let queries = crate::reshape(&queries, &[length, 1]);
     let keys = crate::arange_i32(0, source, 1);
@@ -349,7 +388,7 @@ pub fn banded_additive_mask(
     let low = crate::from_slice_i32(&[0], &[1]);
     let high = crate::from_slice_i32(&[rel_extent - 1], &[1]);
     let gather = crate::clip(&dist, &low, &high);
-    let gathered = crate::take_along_axis(&relative, &gather, -1);
+    let gathered = crate::take_along_axis(relative, &gather, -1);
     let extent = crate::from_slice_i32(&[rel_extent], &[1]);
     let past_extent = crate::greater_equal(&dist, &extent);
     let zeros = crate::zeros_like(&gathered);

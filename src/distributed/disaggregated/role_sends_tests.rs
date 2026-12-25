@@ -418,7 +418,13 @@ fn a_flood_of_bad_frames_does_not_fill_the_log() {
                 // Not the length that was offered.
                 let short = ticket.payload(vec![0].into());
                 let read = Control::Read(ticket, String::new()).encode().unwrap();
-                for frame in [unknown, short, read] {
+                // Its error repeats the name.
+                let forged = format!("\nWARN forged {}", "x".repeat(1 << 13));
+                let forged = TransportMessage::Control {
+                    operation: native_handoff::OP.to_owned(),
+                    payload: serde_json::json!({ forged: 1 }).to_string().into(),
+                };
+                for frame in [unknown, short, read, forged] {
                     peer.send("decode", frame).await.unwrap();
                 }
             }
@@ -427,14 +433,19 @@ fn a_flood_of_bad_frames_does_not_fill_the_log() {
         .await;
     });
     let log = log.text();
-    for text in [
-        "invalid native handoff",
-        "native handoff import refused",
-        "NIXL read rejected",
-        "frame for gone not delivered",
+    let forged = log.lines().filter(|line| line.contains("WARN forged"));
+    let forged: Vec<_> = forged.collect();
+    assert_eq!(forged.len(), FLOOD);
+    let one_line = |line: &&str| line.contains("invalid native handoff") && line.len() < 2048;
+    assert!(forged.iter().all(one_line));
+    for (text, expected) in [
+        ("invalid native handoff", 2 * FLOOD),
+        ("native handoff import refused", FLOOD),
+        ("NIXL read rejected", FLOOD),
+        ("frame for gone not delivered", FLOOD),
     ] {
         let (all, warned) = lines(&log, text);
-        assert_eq!(all, FLOOD, "{text}");
+        assert_eq!(all, expected, "{text}");
         // The minute of the budget may end during the test.
         assert!(
             warned <= 2 * HANDSHAKE_WARN_PER_WINDOW as usize,
@@ -607,7 +618,7 @@ fn a_stream_past_its_unsent_limit_ends() {
         let slow = with_buffer(&net, SLOW, 1).await;
         stall(SLOW, &decode).await;
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut stream = DecodeStream::new(2, SLOW.to_owned(), rx, None);
+        let mut stream = DecodeStream::new(metadata(2, 8).key(), SLOW.to_owned(), rx, None);
         let mut outbox = Outbox::new(Arc::new(decode));
         let id = mlxcel_core::cache::SequenceId::from_raw(1);
         let mut flush = |text: String| {
@@ -786,7 +797,7 @@ fn a_stream_with_a_lost_frame_does_not_look_complete() {
         let _full = with_buffer(&net, "full", 1).await;
         stall("full", &decode).await;
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut stream = DecodeStream::new(2, "full".to_owned(), rx, None);
+        let mut stream = DecodeStream::new(metadata(2, 8).key(), "full".to_owned(), rx, None);
         let mut outbox = Outbox::new(decode);
         let filler = |size: usize| {
             Ok(TransportMessage::Control {
@@ -820,7 +831,7 @@ fn a_stream_with_a_lost_frame_does_not_look_complete() {
         };
         tx.send(GenerateEvent::Done(done)).unwrap();
         assert!(!stream.flush(id, &mut outbox));
-        assert!(outbox.is_lost(After::Stream(id, 2)));
+        assert!(outbox.is_lost(After::Stream(id, stream.request)));
         assert!(!outbox.has_results(), "an end was queued");
     });
 }
