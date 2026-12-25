@@ -451,9 +451,8 @@ impl Qwen4ExpModel {
 pub(crate) struct DecodeTaps {
     /// The drafter's `target_layer_ids`.
     layers: Vec<usize>,
-    /// One `[1, 1, taps * hidden]` row per decode step, oldest first. Lazy:
-    /// a row is a side branch of a forward whose layer outputs were submitted
-    /// for evaluation, and it is evaluated with the draft that reads it.
+    /// One `[1, 1, taps * hidden]` row per decode step, oldest first, each
+    /// submitted for evaluation with its step.
     rows: Vec<UniquePtr<MlxArray>>,
 }
 
@@ -541,7 +540,13 @@ impl Qwen4ExpModel {
             && let Some(taps) = self.decode_taps.borrow_mut().get_mut(&seq_id)
         {
             let refs: Vec<&MlxArray> = captured.iter().map(|h| &**h).collect();
-            taps.rows.push(mlxcel_core::concatenate_many(&refs, -1));
+            let row = mlxcel_core::concatenate_many(&refs, -1);
+            // Evaluated with its own step, as the round loop's classic step
+            // evaluates its row. Left lazy, the rows of a long run reach the
+            // device as one commit of thousands of small kernels when the
+            // burst resumes, which costs more host time than the steps saved.
+            mlxcel_core::async_eval(&row);
+            taps.rows.push(row);
         }
         self.collapse_streams(&streams, false)
     }
