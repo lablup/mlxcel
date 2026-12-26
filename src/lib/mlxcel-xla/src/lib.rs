@@ -316,6 +316,15 @@ pub use ssm_probe::{
 pub fn set_decode_scalar_abi_for_thread(enabled: Option<bool>) {
     emitter::set_decode_scalar_abi_for_thread(enabled);
 }
+
+/// Test support only (issue #4417): build prefills with `chunk` tokens per
+/// chunk on this thread (`None` restores the default), so a fixture of a few
+/// tokens crosses chunk edges.
+#[cfg(feature = "test-support")]
+pub fn set_prefill_chunk_for_thread(chunk: Option<usize>) {
+    emitter::set_prefill_chunk_for_thread(chunk);
+}
+
 /// Test support only (issue #2961): resident-weight upload instrumentation.
 #[cfg(feature = "test-support")]
 pub use iree::{reset_weight_upload_counters, weight_upload_counters};

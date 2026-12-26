@@ -62,6 +62,8 @@ Compiled VMFB artifacts are cached per user under `${MLXCEL_CACHE_DIR:-$HOME/.ca
 
 On CUDA the prefill is compiled for the compute capability of the GPU that runs it, which lets its matmuls use the tensor cores. On a GB10 this made a 512-token prefill 10 times faster on Gemma 4 31B and 3.8 times faster on GLM-4.5-Air than IREE's default target; see [the measurements](benchmark_results/xla-cuda-prefill-gb10-2026-12-24.md).
 
+The prefill runs in chunks of 1024 tokens against the KV cache, so the number of graph calls follows the prompt and not the context capacity. The time and scratch memory of one call grow linearly with the capacity. Some model families still prefill in one pass over the whole capacity; the [crate README](../src/lib/mlxcel-xla/README.md#chunked-prefill) lists them with the reason. The memory and timings are in [the chunked prefill measurements](benchmark_results/xla-chunked-prefill-gb10-2026-12-25.md).
+
 ---
 
 ## Supported targets and quantization

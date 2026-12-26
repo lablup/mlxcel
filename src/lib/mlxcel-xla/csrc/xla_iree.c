@@ -229,6 +229,16 @@ typedef struct xla_ctx {
   // Test-only hook (issue #3339): fail preparing the zero state, so a device
   // test can drive the failed-reset path.
   int32_t fail_state_zero;
+  // issue #4417: tokens per chunk of the token and embeddings prefill entries
+  // (0 for a one-pass entry), and the `[L,S,h,d]` f32 cache a chunk reads and
+  // its rows are written into. Set once by `xla_llama_set_prefill_chunks`.
+  int32_t prefill_token_chunk;
+  int32_t prefill_embeddings_chunk;
+  iree_hal_dim_t prefill_kv_dims[4];
+  iree_device_size_t prefill_kv_bytes;
+#ifdef MLXCEL_XLA_TEST_SUPPORT
+  int32_t prefill_fail_chunk;
+#endif
   iree_host_size_t rg_per;
   iree_hal_dim_t rg_dims[4];
 } xla_ctx;
@@ -1829,6 +1839,13 @@ xla_ctx* xla_llama_create(const char* device_uri, const char* prefill_vmfb,
   return c;
 }
 
+static int xla_prefill_token_chunks(xla_ctx* c, const char* caller,
+                                    int32_t slot, int32_t adapter_mode,
+                                    const int32_t* tokens,
+                                    const int32_t* positions, int32_t real_len,
+                                    int32_t vocab, int32_t* out_token,
+                                    float* out_logits);
+
 // prefill: tokens[lp], positions[lp] or positions[3, lp], real_len -> first token
 // id; the returned KV cache becomes the resident cache decode threads forward.
 //
@@ -1862,6 +1879,11 @@ int xla_llama_prefill(xla_ctx* c, int32_t adapter_mode,
           c->position_mode == 1 ? 3 : 1, c->context_capacity) != 0) {
     xla_drop_state(c);
     return 1;
+  }
+  if (c->prefill_token_chunk > 0) {
+    return xla_prefill_token_chunks(c, "xla_llama_prefill", -1, adapter_mode,
+                                    tokens, positions, real_len, 0, out_token,
+                                    NULL);
   }
   int rc = 0;
   bool call_ready = false;
@@ -2388,6 +2410,27 @@ static int xla_store_prefill_slot(xla_ctx* c, int32_t slot,
   return 0;
 }
 
+#include "xla_prefill_chunk.h"
+
+static int xla_prefill_token_chunks(xla_ctx* c, const char* caller,
+                                    int32_t slot, int32_t adapter_mode,
+                                    const int32_t* tokens,
+                                    const int32_t* positions, int32_t real_len,
+                                    int32_t vocab, int32_t* out_token,
+                                    float* out_logits) {
+  const xla_chunk_input in = {
+      .entry = "prefill.main",
+      .chunk = c->prefill_token_chunk,
+      .adapter_mode = adapter_mode,
+      .real_len = real_len,
+      .tokens = tokens,
+      .positions = positions,
+  };
+  const xla_chunk_output out = {
+      .token = out_token, .logits = out_logits, .vocab = vocab};
+  return xla_prefill_in_chunks(c, caller, slot, &in, &out);
+}
+
 // Record the batch size compiled into this context's ragged decode graph.
 // Must be called once after the context is created and before the first reset;
 // the graph's static [B,...] shapes cannot be renegotiated at runtime.
@@ -2516,6 +2559,11 @@ int xla_llama_prefill_slot_logits(
           "xla_llama_prefill_slot_logits", positions, lp,
           c->position_mode == 1 ? 3 : 1, c->context_capacity) != 0) {
     return 1;
+  }
+  if (c->prefill_token_chunk > 0) {
+    return xla_prefill_token_chunks(c, "xla_llama_prefill_slot_logits", slot,
+                                    adapter_mode, tokens, positions, real_len,
+                                    vocab, NULL, out_logits);
   }
 
   int rc = 0;
@@ -2800,6 +2848,27 @@ static int xla_llama_prefill_embeddings_impl(
     fprintf(stderr,
             "xla_llama_prefill_embeddings: invalid slot/output/vocab contract\n");
     return 1;
+  }
+  if (c->prefill_embeddings_chunk > 0) {
+    const xla_chunk_input in = {
+        .entry = "prefill_embeddings.main",
+        .chunk = c->prefill_embeddings_chunk,
+        .adapter_mode = adapter_mode,
+        .real_len = real_len,
+        .embeddings = (const float*)embeddings->data,
+        .bias = (const float*)attention_bias->data,
+        .positions = (const int32_t*)positions->data,
+    };
+    const xla_chunk_output out = {
+        .token = batched ? NULL : out_token,
+        .logits = batched ? out_logits : NULL,
+        .vocab = vocab,
+        .kv_layer_rows = kv_layer_rows,
+        .kv_width = kv_width,
+        .kv = out_kv,
+    };
+    return xla_prefill_in_chunks(c, "xla_llama_prefill_embeddings", slot, &in,
+                                 &out);
   }
 
   int rc = 0;

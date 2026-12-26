@@ -45,6 +45,7 @@ use super::delta_model;
 use super::layer_attn::{AttnWindow, LayerAttn, RopeTableId};
 use super::moe::{self, MoeBiasW, MoeDispatch, MoeLayerW, MoeSharedW, StoredWeight};
 use super::moe_packed::{ExpertSlot, PackedFormat, PackedParts, PackedProj};
+use super::prefill_plan::PrefillEntry;
 use super::quant_plan::packed_spec_biases;
 use super::rope;
 use super::ssm::{self, BcdtNormW, Mamba1MixerW, Mamba2MixerW, SsmLayerState, SsmMixerW};
@@ -53,10 +54,13 @@ use super::ssm_scan::SsmPrefillForm;
 
 #[path = "model_plamo2.rs"]
 mod plamo2;
+#[path = "model_prefill_chunk.rs"]
+mod prefill_chunk;
 #[path = "model_recurrent.rs"]
 mod recurrent;
 #[path = "model_rwkv7.rs"]
 mod rwkv7;
+use prefill_chunk::PrefillPast;
 use recurrent::RecurrentLayers;
 #[path = "kimi_linear_emit.rs"]
 mod kimi;
@@ -2345,6 +2349,9 @@ enum AttnLayout {
         mask_local: Option<Val>,
         /// The per-position `[Lp]` query scale (`Config::attn_temperature`).
         qscale: Option<Val>,
+        /// The cached rows before this chunk (issue #4417); `None` in a
+        /// one-pass prefill, whose block is the whole prompt.
+        past: Option<PrefillPast>,
     },
 }
 
@@ -2801,7 +2808,10 @@ impl AttnLayout {
     ) -> (Val, Val) {
         self.write_kv(b, k, c, li, kk, vv, kcache, vcache);
         match self {
-            AttnLayout::Prefill { .. } => (kk.clone(), vv.clone()),
+            AttnLayout::Prefill { past: None, .. } => (kk.clone(), vv.clone()),
+            AttnLayout::Prefill {
+                past: Some(past), ..
+            } => past.join(b, c, li, kk, vv),
             _ => self.read_kv(b, c, li, kcache, vcache),
         }
     }
@@ -2905,6 +2915,7 @@ impl AttnLayout {
         kcache: &Val,
         vcache: &Val,
     ) -> (Val, Val) {
+        let layer = li;
         let la = c.layer_attn(li);
         let (ch, cw) = c.kv_row_dims(li);
         let li = c
@@ -2937,12 +2948,15 @@ impl AttnLayout {
             // Prefill scores against the block it has just written; only a
             // KV-shared layer reads one back, in the `[Lp, nkv, d]` layout
             // the freshly projected block has.
-            AttnLayout::Prefill { lp, .. } => {
+            AttnLayout::Prefill { lp, past, .. } => {
                 let kl = b.slice(kcache, &[(li, li + 1), (0, *lp), (0, ch), (0, cw)]);
                 let kl = b.reshape(&kl, vec![*lp, nkv, d]);
                 let vl = b.slice(vcache, &[(li, li + 1), (0, *lp), (0, ch), (0, cw)]);
                 let vl = b.reshape(&vl, vec![*lp, nkv, d]);
-                (kl, vl)
+                match past {
+                    Some(past) => past.join(b, c, layer, &kl, &vl),
+                    None => (kl, vl),
+                }
             }
         }
     }
@@ -2973,9 +2987,27 @@ impl AttnLayout {
                 );
                 b.reshape(&scores, vec![*bsz, nq, seq])
             }
+            // One row block per query head, `[nq, lp, 1, keys]`, for a mask that
+            // is a `[lp, keys]` tensor: IREE fuses that addition into the score
+            // matmul only without a group axis between the two, and repeating K
+            // per head is cheaper than an extra pass over the scores.
+            AttnLayout::Prefill {
+                lp,
+                past: Some(past),
+                ..
+            } if !past.splits_mask(c, li) => {
+                let keys = kslab.ty.shape[0];
+                let q3 = b.reshape(q, vec![*lp, nq, d]);
+                let per_head = b.broadcast(kslab, &[0, 1, 3], vec![keys, nkv, g, d]);
+                let per_head = b.reshape(&per_head, vec![keys, nq, d]);
+                let scores =
+                    b.dot_general(&q3, &per_head, &[1], &[1], &[2], &[2], vec![nq, *lp, keys]);
+                b.reshape(&scores, vec![nq, *lp, 1, keys])
+            }
             AttnLayout::Prefill { lp, .. } => {
                 let q4 = b.reshape(q, vec![*lp, nkv, g, d]);
-                b.dot_general(&q4, kslab, &[1], &[1], &[3], &[2], vec![nkv, *lp, g, *lp])
+                let keys = kslab.ty.shape[0];
+                b.dot_general(&q4, kslab, &[1], &[1], &[3], &[2], vec![nkv, *lp, g, keys])
             }
         }
     }
@@ -2986,7 +3018,7 @@ impl AttnLayout {
     /// causal `mask` (same handle, so the emitted op is byte-identical for them).
     /// See [`layer_mask`].
     fn add_mask(&self, b: &mut Builder, c: &Config, li: usize, scores: &Val) -> Val {
-        let (nq, nkv, g) = (c.n_q, c.layer_attn(li).n_kv, c.layer_group(li));
+        let nq = c.n_q;
         let seq = c.context_capacity;
         match self {
             AttnLayout::Single {
@@ -3007,13 +3039,22 @@ impl AttnLayout {
                 b.add(scores, &mb)
             }
             AttnLayout::Prefill {
-                lp,
                 mask,
                 mask_local,
+                past,
                 ..
             } => {
+                let shape = scores.ty.shape.clone();
+                let split = past
+                    .as_ref()
+                    .and_then(|past| past.split_mask(c, li, &shape));
+                if let Some((causal, unwritten)) = split {
+                    let scores = b.add(scores, causal);
+                    let unwritten = b.broadcast(unwritten, &[3], shape);
+                    return b.add(&scores, &unwritten);
+                }
                 let m = layer_mask(mask, mask_local, c, li);
-                let mb = b.broadcast(m, &[1, 3], vec![nkv, *lp, g, *lp]);
+                let mb = b.broadcast(m, &[1, 3], shape);
                 b.add(scores, &mb)
             }
         }
@@ -3021,14 +3062,15 @@ impl AttnLayout {
 
     /// The per-head sink logits `[n_q]` (issue #4198) broadcast to this kind's
     /// score shape without the key axis, the shape of the softmax row max.
-    fn sink_logits(&self, b: &mut Builder, c: &Config, sinks: &Val) -> Val {
-        let (nq, nkv, g) = (c.n_q, c.n_kv, c.group());
+    fn sink_logits(&self, b: &mut Builder, c: &Config, scores: &Val, sinks: &Val) -> Val {
+        let nq = c.n_q;
         match self {
             AttnLayout::Single { .. } => sinks.clone(),
             AttnLayout::Ragged { bsz, .. } => b.broadcast(sinks, &[1], vec![*bsz, nq]),
-            AttnLayout::Prefill { lp, .. } => {
-                let per_group = b.reshape(sinks, vec![nkv, g]);
-                b.broadcast(&per_group, &[0, 2], vec![nkv, *lp, g])
+            AttnLayout::Prefill { .. } => {
+                let (blocks, lp, g) = (scores.ty.shape[0], scores.ty.shape[1], scores.ty.shape[2]);
+                let per_group = b.reshape(sinks, vec![blocks, g]);
+                b.broadcast(&per_group, &[0, 2], vec![blocks, lp, g])
             }
         }
     }
@@ -3068,6 +3110,13 @@ impl AttnLayout {
                 );
                 let o = b.reshape(&o, vec![*bsz, nq, d]);
                 b.reshape(&o, vec![*bsz, nq * d])
+            }
+            // Scores in one block per query head; see `raw_scores`.
+            AttnLayout::Prefill { lp, .. } if attn.ty.shape[2] != g => {
+                let attn = b.reshape(attn, vec![nkv, g, *lp, attn.ty.shape[3]]);
+                let o = b.dot_general(&attn, vslab, &[0], &[1], &[3], &[0], vec![nkv, g, *lp, d]);
+                let o = b.transpose(&o, &[2, 0, 1, 3]);
+                b.reshape(&o, vec![*lp, nq * d])
             }
             AttnLayout::Prefill { lp, .. } => {
                 let o = b.dot_general(attn, vslab, &[0], &[1], &[3], &[0], vec![nkv, *lp, g, d]);
@@ -3172,7 +3221,7 @@ fn attention_probs(
     let axis = layout.score_axis();
     match sinks {
         Some(sinks) => {
-            let sink = layout.sink_logits(b, c, sinks);
+            let sink = layout.sink_logits(b, c, scores, sinks);
             attn_softmax_with_sinks(b, k, scores, axis, &sink)
         }
         None => attn_softmax(b, k, scores, axis),
@@ -3246,6 +3295,7 @@ pub(crate) fn attention_probs_for_tests(
             mask: any,
             mask_local: None,
             qscale: None,
+            past: None,
         },
     };
     attention_probs(b, c, k, &layout, scores, sinks)
@@ -4119,17 +4169,35 @@ pub(crate) fn token_prefill_masks(
     let row = b.broadcast(&irow, &[0], vec![lp, lp]); // entry[i,j] = i
     let jcol = b.iota(lp);
     let col = b.broadcast(&jcol, &[1], vec![lp, lp]); // entry[i,j] = j
-    let le = b.compare("LE", &col, &row, "SIGNED"); // j <= i
-    let zeros = b.broadcast(&k.zero, &[], vec![lp, lp]);
-    let negs = b.broadcast(&k.neg_big, &[], vec![lp, lp]);
-    let cmask = b.select(&le, &zeros, &negs); // [Lp, Lp]
+    causal_masks(b, c, k, &row, &col)
+}
+
+/// The causal and windowed prefill masks for the query positions `row` and the
+/// key positions `col`, both broadcast to the `[queries, keys]` mask shape.
+fn causal_masks(
+    b: &mut Builder,
+    c: &Config,
+    k: &Consts,
+    row: &Val,
+    col: &Val,
+) -> (Val, Option<Val>) {
+    let (cmask, negs) = causal_mask(b, k, row, col); // [queries, keys]
     // Gemma2 local (sliding-window) mask (issue #495): a local layer keeps key j
     // for query i iff `i - j < W`. And it into the causal `cmask` with one
     // more `select`. Emitted only for a windowed config; reused by every
     // windowed layer. No-op on the value when `W >= Lp`, so a short-prompt
     // Gemma2 prefill is unchanged.
-    let cmask_local = windowed_mask(b, c, &row, &col, &cmask, &negs);
+    let cmask_local = windowed_mask(b, c, row, col, &cmask, &negs);
     (cmask, cmask_local)
+}
+
+/// `0` where `col <= row`, `neg_big` elsewhere, and the all-`neg_big` tensor.
+fn causal_mask(b: &mut Builder, k: &Consts, row: &Val, col: &Val) -> (Val, Val) {
+    let shape = row.ty.shape.clone();
+    let le = b.compare("LE", col, row, "SIGNED"); // j <= i
+    let zeros = b.broadcast(&k.zero, &[], shape.clone());
+    let negs = b.broadcast(&k.neg_big, &[], shape);
+    (b.select(&le, &zeros, &negs), negs)
 }
 
 /// The windowed layers' key mask over the base (causal) `mask`, for query
@@ -5203,6 +5271,15 @@ struct DeepStackPrefillInput {
 /// - token: `tokens`, `positions`, `real_len`;
 /// - embeddings: `embeddings`, `positions`, `real_len`, `attention_bias`.
 struct PrefillArgs {
+    weights: PrefillWeights,
+    adapter_mode: Option<Val>,
+    input: PrefillInput,
+    positions: Val,
+    real_len: Val,
+}
+
+/// The weight arguments every prefill function declares first.
+struct PrefillWeights {
     embed: Val,
     /// `None` for a norm without a weight (`Config::norm_weightless`).
     final_norm: Option<Val>,
@@ -5211,10 +5288,6 @@ struct PrefillArgs {
     /// The model-level per-layer input embedding weights (#4234).
     ple: Option<ple_core::PleModelW>,
     layers: Vec<LayerW>,
-    adapter_mode: Option<Val>,
-    input: PrefillInput,
-    positions: Val,
-    real_len: Val,
 }
 
 fn build_prefill_arg_schema(
@@ -5224,29 +5297,11 @@ fn build_prefill_arg_schema(
     input_kind: PrefillInputKind,
 ) -> (Vec<ArgDecl>, PrefillArgs) {
     let h = c.hidden;
-    let v = c.vocab;
 
     let mut decls: Vec<ArgDecl> = Vec::new();
     let mut idx = 0usize;
 
-    let embed = take_arg(
-        &mut decls,
-        &mut idx,
-        Ty::f32(vec![v, h]),
-        "params['embed']".into(),
-    );
-    let final_norm = take_norm_weight(&mut decls, &mut idx, c, "params['final_norm']".into());
-    let final_norm = final_norm.map(|w| plamo2::offset_final_norm(b, c, w));
-    let final_norm_bias = take_final_norm_bias(&mut decls, &mut idx, c);
-    let lm_head = take_lm_head(&mut decls, &mut idx, c, b);
-    // Model-level per-layer input embedding weights (#4234), after the head
-    // and before the layers, where `weight_specs` lists them.
-    let ple = ple_core::take_model_weights(b, &mut decls, &mut idx, c);
-
-    let mut layers = Vec::with_capacity(c.n_layers);
-    for li in 0..c.n_layers {
-        layers.push(take_layer_weights(b, &mut decls, &mut idx, c, li));
-    }
+    let weights = take_prefill_weights(b, &mut decls, &mut idx, c);
 
     let adapter_mode = c.phi4_lora.map(|_| {
         take_arg(
@@ -5354,18 +5409,47 @@ fn build_prefill_arg_schema(
     (
         decls,
         PrefillArgs {
-            embed,
-            final_norm,
-            final_norm_bias,
-            lm_head,
-            ple,
-            layers,
+            weights,
             adapter_mode,
             input,
             positions,
             real_len,
         },
     )
+}
+
+/// Declare every weight argument of a prefill function, in `weight_specs`
+/// order.
+fn take_prefill_weights(
+    b: &mut Builder,
+    decls: &mut Vec<ArgDecl>,
+    idx: &mut usize,
+    c: &Config,
+) -> PrefillWeights {
+    let embed = take_arg(
+        decls,
+        idx,
+        Ty::f32(vec![c.vocab, c.hidden]),
+        "params['embed']".into(),
+    );
+    let final_norm = take_norm_weight(decls, idx, c, "params['final_norm']".into());
+    let final_norm = final_norm.map(|w| plamo2::offset_final_norm(b, c, w));
+    let final_norm_bias = take_final_norm_bias(decls, idx, c);
+    let lm_head = take_lm_head(decls, idx, c, b);
+    // Model-level per-layer input embedding weights (#4234), after the head
+    // and before the layers, where `weight_specs` lists them.
+    let ple = ple_core::take_model_weights(b, decls, idx, c);
+    let layers = (0..c.n_layers)
+        .map(|li| take_layer_weights(b, decls, idx, c, li))
+        .collect();
+    PrefillWeights {
+        embed,
+        final_norm,
+        final_norm_bias,
+        lm_head,
+        ple,
+        layers,
+    }
 }
 
 /// RMSNorm over a sequence: x:[Lp, H] -> per-row x * rsqrt(mean(x*x)+eps) * w.
@@ -5545,6 +5629,9 @@ pub fn emit_prefill(c: &Config, sample: bool) -> String {
 }
 
 pub fn emit_prefill_with(c: &Config, sample: bool, precision: Precision) -> String {
+    if let Some(chunk) = c.prefill_plan(PrefillEntry::Tokens).chunk() {
+        return prefill_chunk::emit_tokens(c, chunk, sample, precision);
+    }
     emit_prefill_module(c, sample, precision, PrefillInputKind::Tokens, false)
 }
 
@@ -5566,6 +5653,9 @@ pub(crate) fn emit_prefill_embeddings_with(
 ) -> Result<String, String> {
     c.reject_recurrent("embeddings prefill")?;
     c.reject_per_layer_input("embeddings prefill")?;
+    if let Some(chunk) = c.prefill_plan(PrefillEntry::Embeddings).chunk() {
+        return Ok(prefill_chunk::emit_embeddings(c, chunk, precision));
+    }
     Ok(emit_prefill_module(
         c,
         sample,
@@ -5731,6 +5821,29 @@ fn embeddings_prefill_window_mask(
     }
 }
 
+/// The `[rows, d]` RoPE cos / sin of a prefill's positions, and the local-base
+/// pair the sliding layers of a dual-RoPE config (Gemma3 / OLMo3) read.
+fn prefill_rope(
+    b: &mut Builder,
+    c: &Config,
+    k: &Consts,
+    positions: &Val,
+    rows: usize,
+) -> (Val, Val, Option<Val>, Option<Val>) {
+    if c.uses_mrope() {
+        let (cos, sin) = mrope_cos_sin(b, c, positions, rows);
+        return (cos, sin, None, None);
+    }
+    let pos_idx = b.reshape(positions, vec![rows, 1]);
+    let cos = b.gather(k.cos_table(), &pos_idx); // [Lp, d]
+    let sin = b.gather(k.sin_table(), &pos_idx); // [Lp, d]
+    let (cos_local, sin_local) = match (&k.cos_local, &k.sin_local) {
+        (Some(ct), Some(st)) => (Some(b.gather(ct, &pos_idx)), Some(b.gather(st, &pos_idx))),
+        _ => (None, None),
+    };
+    (cos, sin, cos_local, sin_local)
+}
+
 fn emit_prefill_module(
     c: &Config,
     sample: bool,
@@ -5747,6 +5860,7 @@ fn emit_prefill_module(
         .with_precision(precision)
         .with_projection_layout(c.projection_layout);
     let (mut decls, a) = build_prefill_arg_schema(&mut b, c, lp, input_kind);
+    let w = &a.weights;
     // Recurrent state inputs follow `real_len`, one per state tensor at its
     // per-sequence shape (issue #3338). Only the token entry threads state; the
     // embeddings entries reject recurrent configs before reaching here.
@@ -5769,7 +5883,7 @@ fn emit_prefill_module(
     let mut x = match &a.input {
         PrefillInput::Tokens(tokens) => {
             let tok_idx = b.reshape(tokens, vec![lp, 1]);
-            let emb = b.gather(&a.embed, &tok_idx); // [Lp, H]
+            let emb = b.gather(&w.embed, &tok_idx); // [Lp, H]
             scale_embedding(&mut b, c, emb, vec![lp, h])
         }
         PrefillInput::Embeddings { hidden, .. } => hidden.clone(),
@@ -5778,10 +5892,10 @@ fn emit_prefill_module(
     // The prompt's per-layer input embeddings (#4234), `[Lp, layers, width]`.
     // They are a function of the token ids, so only the token entry has
     // them; the embeddings entries refuse a per-layer-input config.
-    let ple = match (&a.ple, &a.input) {
-        (Some(w), PrefillInput::Tokens(tokens)) => {
-            Some(ple_core::emit_input_head(&mut b, c, &k, w, tokens, &x, lp))
-        }
+    let ple = match (&w.ple, &a.input) {
+        (Some(ple), PrefillInput::Tokens(tokens)) => Some(ple_core::emit_input_head(
+            &mut b, c, &k, ple, tokens, &x, lp,
+        )),
         _ => None,
     };
 
@@ -5790,19 +5904,8 @@ fn emit_prefill_module(
     // layout carries unread scalar placeholders instead.
     let (cos, sin, cos_local, sin_local) = if !has_kv {
         (k.zero.clone(), k.zero.clone(), None, None)
-    } else if c.uses_mrope() {
-        let (cos, sin) = mrope_cos_sin(&mut b, c, &a.positions, lp);
-        (cos, sin, None, None)
     } else {
-        let pos_idx = b.reshape(&a.positions, vec![lp, 1]);
-        let cos = b.gather(k.cos_table(), &pos_idx); // [Lp, d]
-        let sin = b.gather(k.sin_table(), &pos_idx); // [Lp, d]
-        // Dual-RoPE (Gemma3 / OLMo3): per-position local-base gathers for sliding layers.
-        let (cos_local, sin_local) = match (&k.cos_local, &k.sin_local) {
-            (Some(ct), Some(st)) => (Some(b.gather(ct, &pos_idx)), Some(b.gather(st, &pos_idx))),
-            _ => (None, None),
-        };
-        (cos, sin, cos_local, sin_local)
+        prefill_rope(&mut b, c, &k, &a.positions, lp)
     };
 
     // --- attention-bias preparation ---
@@ -5836,6 +5939,7 @@ fn emit_prefill_module(
         mask: cmask,
         mask_local: cmask_local,
         qscale: temperature_qscale(&mut b, c, &a.positions, has_kv),
+        past: None,
     };
 
     // caches start as zeros; prefill writes the [0:Lp] block and returns them
@@ -5851,7 +5955,7 @@ fn emit_prefill_module(
     let mut deepstack_states: Option<Val> = None;
 
     for li in 0..c.n_layers {
-        let lw = &a.layers[li];
+        let lw = &w.layers[li];
         // Full transformer layer, shared with the single / ragged graphs.
         x = emit_transformer_layer(
             &mut b,
@@ -5890,14 +5994,14 @@ fn emit_prefill_module(
 
     // --- tail: final norm (+ LayerNorm bias), take the row at real_len-1, LM head
     // (tied embed or untied lm_head), then the arch's final logit scaling ---
-    let final_w = scale_norm_w(&mut b, &a.final_norm, c, &k);
+    let final_w = scale_norm_w(&mut b, &w.final_norm, c, &k);
     let xf = normalize_seq(
         &mut b,
         c,
         &k,
         &x,
         final_w.as_ref(),
-        a.final_norm_bias.as_ref(),
+        w.final_norm_bias.as_ref(),
         lp,
         h,
     ); // [Lp, H]
@@ -5905,7 +6009,7 @@ fn emit_prefill_module(
     let last_idx = b.subtract(&a.real_len, &one_i); // real_len - 1
     let last_row = b.dynamic_slice(&xf, &[&last_idx, &k.c0], vec![1, h]); // [1, H]
     let last = b.reshape(&last_row, vec![h]); // [H]
-    let logits = b.linear_proj(&last, head_weight(&a.embed, &a.lm_head)); // [V]
+    let logits = b.linear_proj(&last, head_weight(&w.embed, &w.lm_head)); // [V]
     let logits = apply_logit_scale(&mut b, c, logits);
     let (out_val, out_ty) = if sample {
         let tok = b.argmax(&logits);
