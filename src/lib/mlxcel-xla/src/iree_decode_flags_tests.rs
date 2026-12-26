@@ -340,8 +340,8 @@ fn ragged_runtime_config_is_shaped_for_its_device() {
 
 /// issue #4452: both engines refuse a model on Metal, before any compile, when
 /// one of its f32 buffers passes 4 GiB, or an expert weight 3 GiB, because IREE
-/// addresses the part past that wrong, and when a long prefill has a context
-/// capacity that is not a multiple of 16. Every other device loads it.
+/// addresses the part past that wrong, and when a long one-pass prefill has a
+/// context capacity that is not a multiple of 16. Every other device loads it.
 #[test]
 fn metal_loads_refuse_what_iree_computes_wrong() {
     let mistral = |edits: &[(&str, usize)]| {
@@ -361,7 +361,7 @@ fn metal_loads_refuse_what_iree_computes_wrong() {
         ])
     };
     // 40 layers of 8 x 256: 4 GiB is 13107.2 positions of one row, or 3276.8
-    // of four. One row uses multiples of 16, which its prefill needs there.
+    // of four.
     let cache = mistral(&[
         ("num_hidden_layers", 40),
         ("num_attention_heads", 8),
@@ -421,13 +421,8 @@ fn metal_loads_refuse_what_iree_computes_wrong() {
             [true, true],
             "expert weight [32, 6145, 4096]",
         ),
-        // 32 heads reach 2^27 attention scores at 2048 tokens.
-        (heads(32), 2047, [false, false], ""),
-        (heads(32), 2048, [false, false], ""),
-        (heads(32), 2049, [true, true], "a multiple of 16"),
-        (heads(32), 2056, [true, true], "context capacity of 2056"),
-        (heads(32), 2064, [false, false], ""),
-        (heads(8), 3000, [false, false], ""),
+        // This prefill runs in chunks, which take any capacity.
+        (heads(32), 3000, [false, false], ""),
     ] {
         let errors = refusals(&json, "metal", capacity);
         for (error, refused) in errors.iter().zip(refused) {
@@ -439,6 +434,27 @@ fn metal_loads_refuse_what_iree_computes_wrong() {
         for device in ["cuda", "hip", "local-task"] {
             assert_eq!(refusals(&json, device, capacity), [None, None], "{device}");
         }
+    }
+    // A Gemma 3 image mask keeps the embeddings prefill in one pass. 32 heads
+    // reach 2^27 attention scores at 2048 tokens.
+    for (count, capacity, refused) in [
+        (32, 2047, false),
+        (32, 2048, false),
+        (32, 2049, true),
+        (32, 2056, true),
+        (32, 2064, false),
+        (8, 3000, false),
+    ] {
+        let mut config = Config::from_json_str(&heads(count))
+            .and_then(|config| config.with_context_capacity(capacity))
+            .unwrap();
+        config.embeddings_prefill_uses_authoritative_mask = true;
+        let error = config.check_metal_buffers(1).err();
+        assert_eq!(error.is_some(), refused, "{count} {capacity}: {error:?}");
+        assert!(error.is_none_or(|error| {
+            error.contains(&format!("context capacity of {capacity}"))
+                && error.contains("a multiple of 16")
+        }));
     }
     // RWKV-7 has no attention, so no scores. Its loader wants weights, so this
     // calls the check itself.

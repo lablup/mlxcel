@@ -45,6 +45,7 @@ use super::builder::ProjectionLayout;
 use super::mamba1_config::mamba1_from_json;
 use super::moe_families::MoeTensorNames;
 use super::moe_packed::{ExpertSlot, PackedExpertSpecs};
+use super::prefill_plan::PrefillEntry;
 use super::recurrent_config::mamba2_from_json;
 pub use super::recurrent_config::{MixerKind, StateElem, StateTensorSpec};
 use super::recurrent_gemma_config::recurrent_gemma_from_json;
@@ -75,9 +76,9 @@ const METAL_BUFFER_BYTES: u64 = 1 << 32;
 /// 3.98.
 const METAL_EXPERT_BYTES: u64 = 3 << 30;
 
-/// The attention scores (query heads x capacity x capacity) up to which a Metal
-/// prefill is right at any context capacity. Past it, IREE 3.14.0 computes wrong
-/// K, V and logits unless the capacity is a multiple of
+/// The attention scores (query heads x capacity x capacity) up to which a
+/// one-pass Metal prefill is right at any context capacity. Past it, IREE
+/// 3.14.0 computes wrong K, V and logits unless the capacity is a multiple of
 /// [`METAL_CAPACITY_MULTIPLE`] ([`Config::check_metal_buffers`]).
 const METAL_ANY_CAPACITY_SCORES: u64 = 1 << 27;
 
@@ -2714,9 +2715,11 @@ impl Config {
     ///   gpt-oss-120b takes 3.96 GiB; its router does not compile either.
     ///
     /// The attention scores of a prefill have no size limit: at 7168 tokens
-    /// those of Llama 3.2 1B take 6.1 GiB and the tokens are right. Past
-    /// [`METAL_ANY_CAPACITY_SCORES`] they need an aligned capacity instead: the
-    /// same model answers with wrong tokens at 3000 and right ones at 3008.
+    /// those of Llama 3.2 1B took 6.1 GiB in one pass and the tokens were right.
+    /// Past [`METAL_ANY_CAPACITY_SCORES`] a one-pass prefill needs an aligned
+    /// capacity instead: the same model answered with wrong tokens at 3000 and
+    /// right ones at 3008. A chunked prefill (issue #4417) is right at any
+    /// capacity, because its scores span whole chunks.
     ///
     /// # Errors
     /// When a buffer is over its limit, or the capacity is not aligned.
@@ -2772,12 +2775,21 @@ impl Config {
                 ));
             }
         }
+        let one_pass = self.prefill_plan(PrefillEntry::Tokens).chunk().is_none()
+            || self
+                .prefill_plan(PrefillEntry::Embeddings)
+                .chunk()
+                .is_none()
+            || self.deepstack.is_some();
         // Zero without attention: such a config has no query heads.
         let capacity = self.context_capacity;
         let scores = (self.n_q as u64)
             .saturating_mul(capacity as u64)
             .saturating_mul(capacity as u64);
-        if scores > METAL_ANY_CAPACITY_SCORES && !capacity.is_multiple_of(METAL_CAPACITY_MULTIPLE) {
+        if one_pass
+            && scores > METAL_ANY_CAPACITY_SCORES
+            && !capacity.is_multiple_of(METAL_CAPACITY_MULTIPLE)
+        {
             return Err(format!(
                 "the OpenXLA backend cannot run this model on Metal at a context capacity of \
                  {capacity}: with {} attention heads IREE computes a prefill of that size wrong \

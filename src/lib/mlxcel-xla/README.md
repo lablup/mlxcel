@@ -862,7 +862,7 @@ The flags do not help these cases, which fail for Metal with either set:
 - Gemma 4 E2B, whose prefill does not compile at any tested capacity (16 to 2048) in f16 or f32. Its eight-row decode fails too.
 - PLaMo 2 1B, whose prefill does not compile at 256 tokens in f16 or f32, so the model does not load. Its decodes compile.
 
-A long prefill can also compile and then exceed the GPU time limit of macOS, which fails the request with `Metal command buffer failed (status 5)`. On an M3 Ultra this happened to Llama 3.2 1B at a capacity of 8192 tokens, and to Gemma 4 26B-A4B 4-bit at 1024, 2048 and 4096 and in one of two runs at 2978. The latter works at 256.
+A long one-pass prefill can also compile and then exceed the GPU time limit of macOS, which fails the request with `Metal command buffer failed (status 5)`. On an M3 Ultra this happened to Gemma 4 26B-A4B 4-bit at a capacity of 1024 tokens; it works at 256. Before the prefill ran in chunks (issue #4417) it also happened at 2048 and 4096, and to Llama 3.2 1B at 8192. In chunks, Gemma 4 26B-A4B works at 2048 and Llama 3.2 1B at 8192; Gemma 4 26B-A4B was not run again at 4096.
 
 ### Buffers over 4 GiB on Metal (issue #4452, 2026-12)
 
@@ -888,7 +888,7 @@ Measured on an M3 Ultra with inputs that must give equal results, such as copies
 
 In the four-row decode the logits of the ids past the limit are wrong as well, and splitting the head into smaller slices did not help. The other devices do not have this check.
 
-The same function refuses a context capacity that is not a multiple of 16 once query heads x capacity x capacity is over 2^27, for example over 2048 tokens with 32 heads. IREE 3.14.0 computes such a prefill wrong on Metal, with no error. The capacities that mlxcel chooses itself (256 to 32768 in powers of two) are not affected, unless the checkpoint's context window caps them; a value in `MLXCEL_XLA_CONTEXT_CAPACITY` or `MLXCEL_XLA_CONTEXT_BUCKETS` can be. K, V and logits of the Metal prefill against the CPU, with random weights:
+The same function refuses a context capacity that is not a multiple of 16 once query heads x capacity x capacity is over 2^27, for example over 2048 tokens with 32 heads, when a prefill entry of the model still runs in one pass (see "Chunked prefill"). IREE 3.14.0 computes such a one-pass prefill wrong on Metal, with no error. A chunked prefill is not affected, because its scores span whole chunks: Llama 3.2 1B gives the same tokens at 2048, 2049, 2500, 3000, 3008, 4096 and 5793 as on the CPU at 2048, for prompts of 1000 to 1500 tokens. The capacities that mlxcel chooses itself (256 to 32768 in powers of two) are not affected, unless the checkpoint's context window caps them; a value in `MLXCEL_XLA_CONTEXT_CAPACITY` or `MLXCEL_XLA_CONTEXT_BUCKETS` can be. K, V and logits of the one-pass Metal prefill against the CPU, with random weights:
 
 | Model shape | Precision | Right | Wrong |
 |---|---|---|---|
@@ -898,7 +898,7 @@ The same function refuses a context capacity that is not a multiple of 16 once q
 | 16 heads x 256 (Gemma 4 12B) | f16 | 1001, 2001, 3024 | 3000 |
 | 32 heads x 64 (Llama 3.2 1B) | f32 | 1450, 2047, 2912, 3000 | 2050, 2897, 2898 |
 
-The real Llama 3.2 1B 4-bit agrees: its tokens at 3008, 4096, 6144 and 7168 are the same, and at 3000 and 5793 they are wrong. Heads of width 8 were right at some of the refused capacities, but no released model has them. MLA prefills were not measured and follow the same rule.
+The real Llama 3.2 1B 4-bit agreed while its prefill ran in one pass: its tokens at 3008, 4096, 6144 and 7168 were the same, and at 3000 and 5793 they were wrong. Heads of width 8 were right at some of the refused capacities, but no released model has them. MLA prefills were not measured and follow the same rule.
 
 ### int8 packed dequant on GB10 / CUDA: the fusion gate (2026-07-01)
 
