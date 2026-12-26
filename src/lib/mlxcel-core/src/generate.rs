@@ -443,7 +443,8 @@ fn assert_one_position_per_row(hidden: &MlxArray, positions: &[usize]) {
 /// wrapper that prepares positions, injects features or post-processes the
 /// logits implements the hook itself.
 ///
-/// Used by: VLM wrappers around a text `LanguageModel` (`src/vision/`)
+/// Used by: VLM and audio/omni wrappers around a text `LanguageModel`
+/// (`src/vision/`, `src/audio/lfm3_audio/`, `src/models/lfm3_omni_language.rs`)
 pub fn last_row_logits_from<M: LanguageModel + ?Sized>(
     inner: &M,
     input_ids: &MlxArray,
