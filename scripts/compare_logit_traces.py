@@ -112,6 +112,19 @@ def main() -> int:
         )
         return 2
 
+    # BOS changes the context without changing coordinates or targets. Compare
+    # both the prefix and its chunk coverage; a missing header (older traces
+    # and some reference arms) is unknown, not an explicit "none".
+    ref_bos = ref_meta.get("bos_anchor")
+    cand_bos = cand_meta.get("bos_anchor")
+    if ref_bos is not None and cand_bos is not None and ref_bos != cand_bos:
+        print(
+            f"traces disagree on bos_anchor: reference {' '.join(ref_bos)}, "
+            f"candidate {' '.join(cand_bos)}; they are not comparable",
+            file=sys.stderr,
+        )
+        return 2
+
     print(f"reference  {ref_meta.get('model', ['?'])[0]}")
     print(f"candidate  {cand_meta.get('model', ['?'])[0]}")
     print(f"positions  {len(ref)}\n")
