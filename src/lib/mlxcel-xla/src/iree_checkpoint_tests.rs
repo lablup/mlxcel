@@ -395,7 +395,7 @@ enum Swept {
 /// upload does, from headers alone.
 fn sweep_one(dir: &Path) -> Swept {
     let resolved = || -> Result<Result<(), String>, String> {
-        let cfg = RuntimeConfig::from_json(dir, 512)?;
+        let cfg = RuntimeConfig::from_json(dir, "local-task", 1, 512)?;
         let names: Vec<String> = cfg
             .weight_specs()
             .iter()
