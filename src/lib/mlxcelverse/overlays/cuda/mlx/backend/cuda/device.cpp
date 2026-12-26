@@ -23,11 +23,12 @@
 // that is instantiated once and replayed by launch_step_graph, and
 // abort_step_capture launches a failed capture's nodes once, adding a graph's
 // edges at most once and leaving the encoder clean (lablup/mlxcel#3668).
-// Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/device.cpp
+// Modified from upstream MLX de54280a69d82dbdb0e7394b696773e7961317cc mlx/backend/cuda/device.cpp
 
 #include "mlx/backend/cuda/device.h"
 #include "mlx/backend/cuda/worker.h"
 #include "mlx/backend/gpu/device_info.h"
+#include "mlx/small_unordered_set.h"
 #include "mlx/utils.h"
 
 #include <fmt/format.h>
@@ -151,6 +152,10 @@ Device::Device(int device) : device_(device) {
       &managed_memory_, cudaDevAttrManagedMemory, device_));
   CHECK_CUDA_ERROR(cudaDeviceGetAttribute(
       &memory_pools_, cudaDevAttrMemoryPoolsSupported, device_));
+  CHECK_CUDA_ERROR(cudaDeviceGetAttribute(
+      &max_shared_memory_per_block_optin_,
+      cudaDevAttrMaxSharedMemoryPerBlockOptin,
+      device_));
 }
 
 Device::~Device() = default;
@@ -289,7 +294,7 @@ void CommandEncoder::insert_graph_dependencies(std::vector<GraphNode> nodes) {
   {
     // Dependencies must be added in the same order to produce a consistent
     // topology
-    std::unordered_set<cudaGraphNode_t> set_deps;
+    SmallUnorderedSet<cudaGraphNode_t> set_deps;
     for (auto d : active_deps_) {
       if (auto it = node_map_.find(d); it != node_map_.end()) {
         auto [_, inserted] = set_deps.insert(it->second.node);
@@ -395,8 +400,8 @@ std::pair<int, int> get_graph_limits(Device& d) {
       ops = 100;
       mb = 1000;
       break;
-    case 1210: // DGX Spark
-      ops = 20;
+    case 1210: // DGX/RTX Spark
+      ops = 100;
       mb = 25;
       break;
   }

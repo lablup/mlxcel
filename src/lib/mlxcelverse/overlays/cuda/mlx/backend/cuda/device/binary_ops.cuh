@@ -6,7 +6,7 @@
 // their computation graphs produce mixed bf16/float intermediates in the
 // compiled DAG.
 //
-// Modified from upstream MLX 9f806b3606eaa9f7c807238f6bd465185cd94d6d mlx/backend/cuda/device/binary_ops.cuh
+// Modified from upstream MLX de54280a69d82dbdb0e7394b696773e7961317cc mlx/backend/cuda/device/binary_ops.cuh
 
 #include "mlx/backend/cuda/device/unary_ops.cuh"
 
@@ -352,6 +352,22 @@ struct ArcTan2 {
     return cuda::std::atan2(y, x);
   }
   MLX_MIXED_BINARY_OP(cuda::std::atan2(float(x), float(y)))
+};
+
+struct Hypot {
+  template <typename T>
+  __device__ T operator()(T x, T y) {
+    if constexpr (cuda::std::is_same_v<T, double>) {
+      return ::hypot(x, y);
+    } else if constexpr (cuda::std::is_same_v<T, __half>) {
+      return __float2half(::hypotf(__half2float(x), __half2float(y)));
+    } else if constexpr (cuda::std::is_same_v<T, __nv_bfloat16>) {
+      return __float2bfloat16(
+          ::hypotf(__bfloat162float(x), __bfloat162float(y)));
+    } else {
+      return ::hypotf(x, y);
+    }
+  }
 };
 
 struct DivMod {

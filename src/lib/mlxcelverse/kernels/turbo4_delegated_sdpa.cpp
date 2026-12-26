@@ -737,7 +737,7 @@ mlx::core::array turbo4_delegated_cold_weighted_sum(
         template_args,
         std::nullopt,
         false,
-        {});
+        mlx::core::StreamOrDevice{});
 
     return results[0];
 }
@@ -785,7 +785,7 @@ mlx::core::array turbo4_delegated_bulk_dequant_rotated(
         template_args,
         std::nullopt,
         false,
-        {});
+        mlx::core::StreamOrDevice{});
 
     return results[0];
 }
@@ -883,7 +883,7 @@ std::vector<mlx::core::array> turbo4_delegated_steel_sdpa(
         template_args,
         std::nullopt,
         false,
-        {});
+        mlx::core::StreamOrDevice{});
 
     return results;
 }

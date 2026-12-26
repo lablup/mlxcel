@@ -50,13 +50,14 @@ def trace(pool, port, requests, offsets, vram):
         barrier.wait(timeout=5)
         if delay:
             time.sleep(delay / 1000)
-        start = time.monotonic()
+        # monotonic() ticks every 15.6 ms on Windows, so a short trace took 0 s.
+        start = time.perf_counter()
         result = stream(port, request)
         if (result["output_tokens"] != 6 or result["input_tokens"] != 32
                 or result["stop"] != "limit" or result["truncated"]
                 or len(result["token_ids"]) != 6):
             raise ValueError(result)
-        return start, time.monotonic(), result
+        return start, time.perf_counter(), result
 
     jobs = [pool.submit(client, r, delay) for r, delay in zip(requests, offsets, strict=True)]
     peak = None

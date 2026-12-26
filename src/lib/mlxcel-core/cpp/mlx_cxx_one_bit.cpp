@@ -345,7 +345,7 @@ array one_bit_qmv(const array& x2d, const array& w, const array& scales,
         {x2d, w, scales, biases}, {Shape{m, n}}, {T},
         std::make_tuple(tgs * 64, m, 1),
         std::make_tuple(64, 1, 1),
-        ta, std::nullopt, false, {});
+        ta, std::nullopt, false, mlx::core::StreamOrDevice{});
     return results[0];
 }
 
@@ -365,7 +365,7 @@ array one_bit_qmm(const array& x2d, const array& w, const array& scales,
         {x2d, w, scales, biases, array(m, int32)}, {Shape{m, n}}, {T},
         std::make_tuple(((n + 31) / 32) * 128, (m + 31) / 32, 1),
         std::make_tuple(128, 1, 1),
-        ta, std::nullopt, false, {});
+        ta, std::nullopt, false, mlx::core::StreamOrDevice{});
     return results[0];
 }
 

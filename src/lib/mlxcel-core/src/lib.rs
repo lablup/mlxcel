@@ -6079,11 +6079,12 @@ fn pin_full_precision_f32_matmuls_for_tests() {
 /// Pin quantized-matmul activations to the full input dtype for this test
 /// process (#3877).
 ///
-/// `MLX_ENABLE_INT8_QMM` defaults to 1 (upstream ml-explore/mlx#4802), and on
-/// a NAX Apple GPU (`metal::is_nax_available()`, generation 17 and later on
-/// macOS 26.2+) an affine 4-, 6- or 8-bit `quantized_matmul` with at least 32
-/// rows, group size 64 or more and a large enough output first quantizes each
-/// activation group to signed 8 bits. That adds an error as large as 8-bit
+/// With `MLX_ENABLE_INT8_QMM=1` (upstream ml-explore/mlx#4802; the default
+/// until ml-explore/mlx#5178 made it 0), on a NAX Apple GPU
+/// (`metal::is_nax_available()`, generation 17 and later on macOS 26.2+) an
+/// affine 4-, 6- or 8-bit `quantized_matmul` with at least 32 rows, group size
+/// 64 or more and a large enough output first quantizes each activation group
+/// to signed 8 bits. That adds an error as large as 8-bit
 /// weights, so a test comparing `quantized_matmul` against an f32 dequantized
 /// weight on a NAX host measures the activation quantization instead of the
 /// kernel it was written for; `affine_qmv_tc_tests` is one such test and red

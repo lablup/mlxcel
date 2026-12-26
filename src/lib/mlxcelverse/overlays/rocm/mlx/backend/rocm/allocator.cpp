@@ -788,7 +788,10 @@ void RocmAllocator::free(Buffer buffer, bool force) {
   // same-sized activations that the *next* step needs, and hipFree is a
   // blocking drain. Bound HBM only from malloc_async (the hbm_cap reclaim
   // and the max_pool_size_ trim on a miss), where a miss already has to wait.
-  buffer_cache_.recycle_to_cache(buf);
+  if (!buffer_cache_.recycle_to_cache(buf)) {
+    // No host memory for the cache entry: free the buffer rather than leak it.
+    free_rocm_buffer(buf);
+  }
 }
 
 Buffer RocmAllocator::make_buffer(void* ptr, size_t size) {

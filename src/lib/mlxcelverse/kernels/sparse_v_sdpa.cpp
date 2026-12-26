@@ -298,7 +298,7 @@ mlx::core::array sparse_v_weighted_sum(
         template_args,
         std::nullopt,
         false,
-        {});
+        mlx::core::StreamOrDevice{});
 
     return results[0];
 }

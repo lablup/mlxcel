@@ -759,7 +759,7 @@ std::vector<mlx::core::array> gemma_norm_add_norm(
         template_args,
         std::nullopt,
         false,
-        {});
+        mlx::core::StreamOrDevice{});
 }
 
 std::vector<mlx::core::array> gemma_norm_add_scale(
@@ -800,7 +800,7 @@ std::vector<mlx::core::array> gemma_norm_add_scale(
         template_args,
         std::nullopt,
         false,
-        {});
+        mlx::core::StreamOrDevice{});
 }
 
 std::vector<mlx::core::array> gemma_norm_add_scale_norm(
@@ -845,7 +845,7 @@ std::vector<mlx::core::array> gemma_norm_add_scale_norm(
         template_args,
         std::nullopt,
         false,
-        {});
+        mlx::core::StreamOrDevice{});
 }
 
 } // namespace mlxcel::turbo

@@ -1,5 +1,5 @@
 // Copyright © 2025 Apple Inc.
-// Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/device.h
+// Modified from upstream MLX de54280a69d82dbdb0e7394b696773e7961317cc mlx/backend/cuda/device.h
 // Modified by mlxcel: CaptureContext holds capture_lifetime_mutex shared for
 // the whole capture, so handle teardown that synchronizes the context waits
 // until no capture is open (lablup/mlxcel#3574). Step capture: between
@@ -268,6 +268,10 @@ class MLX_API Device {
   bool memory_pools() const {
     return memory_pools_ == 1;
   }
+  // Largest dynamic shared memory a kernel can opt in to, in bytes.
+  int max_shared_memory_per_block_optin() const {
+    return max_shared_memory_per_block_optin_;
+  }
 
  private:
   int device_;
@@ -277,6 +281,7 @@ class MLX_API Device {
   int host_native_atomic_;
   int managed_memory_;
   int memory_pools_;
+  int max_shared_memory_per_block_optin_;
   std::string device_name_;
 };
 

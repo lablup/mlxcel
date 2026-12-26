@@ -2,7 +2,7 @@
 //
 // CUDA patch: Mixed-precision binary operation kernels for bf16
 //
-// Modified from upstream MLX 243bdf09c0cccbb85ca6a686dab3cc0102cf1f7e mlx/backend/cuda/binary/binary.cuh
+// Modified from upstream MLX de54280a69d82dbdb0e7394b696773e7961317cc mlx/backend/cuda/binary/binary.cuh
 //
 // Changes:
 //   - Added mixed-type kernel templates (binary_ss_mixed, binary_sv_mixed, etc.)
@@ -484,7 +484,7 @@ constexpr bool supports_binary_op() {
   if (std::is_same_v<Op, LogAddExp>) {
     return std::is_same_v<In, Out> && is_inexact_v<In>;
   }
-  if (std::is_same_v<Op, ArcTan2>) {
+  if (std::is_same_v<Op, ArcTan2> || std::is_same_v<Op, Hypot>) {
     return std::is_same_v<In, Out> && is_floating_v<In>;
   }
   if (std::is_same_v<Op, BitwiseAnd> || std::is_same_v<Op, BitwiseOr> ||

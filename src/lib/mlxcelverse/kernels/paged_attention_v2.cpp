@@ -832,7 +832,7 @@ std::vector<mlx::core::array> paged_attention_decode_v2_partial(
         template_args,
         std::nullopt,
         false,
-        {});
+        mlx::core::StreamOrDevice{});
 }
 
 } // namespace mlxcel::turbo

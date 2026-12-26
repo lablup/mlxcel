@@ -311,7 +311,7 @@ std::unique_ptr<MlxArray> bitlinear_matmul(
         inputs, { Shape{total_batch, out_features} }, { T },
         std::make_tuple(total_batch * (out_features / 4), 32, 1),
         std::make_tuple(1, 32, 1),
-        ta, std::nullopt, false, {});
+        ta, std::nullopt, false, mlx::core::StreamOrDevice{});
 
     Shape out_shape(xs.begin(), xs.end() - 1);
     out_shape.push_back(out_features);
@@ -598,7 +598,7 @@ std::unique_ptr<MlxArray> fused_xielu(
         inputs, {Shape{(int)n}}, {T},
         std::make_tuple(grid, 1, 1),
         std::make_tuple(tg, 1, 1),
-        ta, std::nullopt, false, {});
+        ta, std::nullopt, false, mlx::core::StreamOrDevice{});
 
     return std::make_unique<MlxArray>(reshape(results[0], xs));
 }
@@ -1527,7 +1527,7 @@ static bool metal_gated_delta_forward_impl(
         template_args,
         std::nullopt,  // init_value
         false,         // verbose
-        {}             // stream (default)
+        mlx::core::StreamOrDevice{}             // stream (default)
     );
 
     output = std::make_unique<MlxArray>(std::move(results[0]));
@@ -1606,7 +1606,7 @@ std::unique_ptr<MlxArray> qwen4_mrope_apply(
     int work_size = shape[0] * shape[1] * shape[2] * (shape[3] - half_dim);
     auto output = kernel({contiguous(x.inner), contiguous(positions.inner), frequencies.inner, selector.inner},
         {shape}, {x.inner.dtype()}, std::make_tuple(work_size, 1, 1), std::make_tuple(256, 1, 1),
-        {{"T", x.inner.dtype()}, {"ROTARY_DIM", half_dim * 2}}, std::nullopt, false, {});
+        {{"T", x.inner.dtype()}, {"ROTARY_DIM", half_dim * 2}}, std::nullopt, false, mlx::core::StreamOrDevice{});
     return std::make_unique<MlxArray>(std::move(output[0]));
 }
 
@@ -1634,7 +1634,7 @@ std::unique_ptr<MlxArray> qwen4_qsa_attention(
     };
     auto output = kernel(inputs, {qs}, {q.inner.dtype()},
         std::make_tuple(1024, qs[0] * qs[1] * qs[2], 1), std::make_tuple(1024, 1, 1),
-        args, std::nullopt, false, {});
+        args, std::nullopt, false, mlx::core::StreamOrDevice{});
     return std::make_unique<MlxArray>(std::move(output[0]));
 }
 
@@ -1858,7 +1858,7 @@ void inkling_moe_route_kernel(
         template_args,
         std::nullopt,  // init_value
         false,         // verbose
-        {}             // stream (default)
+        mlx::core::StreamOrDevice{}             // stream (default)
     );
     indices_out = std::make_unique<MlxArray>(std::move(results[0]));
     weights_out = std::make_unique<MlxArray>(std::move(results[1]));
@@ -1992,7 +1992,7 @@ void inkling_moe_down_combine_kernel(
         template_args,
         std::nullopt,  // init_value
         false,         // verbose
-        {}             // stream (default)
+        mlx::core::StreamOrDevice{}             // stream (default)
     );
     out = std::make_unique<MlxArray>(std::move(results[0]));
 }
@@ -2251,7 +2251,7 @@ void moe_switch_gate_up_kernel(
         template_args,
         std::nullopt,  // init_value
         false,         // verbose
-        {}             // stream (default)
+        mlx::core::StreamOrDevice{}             // stream (default)
     );
     up_out = std::make_unique<MlxArray>(std::move(results[0]));
     gate_out = std::make_unique<MlxArray>(std::move(results[1]));
@@ -2398,7 +2398,7 @@ std::unique_ptr<MlxArray> fused_moe_forward(
             inA, { Shape{k, dff} }, { float32 },
             std::make_tuple(32, round_up(dff, sgy), k),
             std::make_tuple(32, sgy, 1),
-            ta, std::nullopt, false, {});
+            ta, std::nullopt, false, mlx::core::StreamOrDevice{});
 
         // B) fc2 * score -> f32 partial[K, Din]; summed over K in f32 and
         // rounded to the activation dtype once, mirroring the #886 change to
@@ -2413,7 +2413,7 @@ std::unique_ptr<MlxArray> fused_moe_forward(
             inB, { Shape{k, din} }, { float32 },
             std::make_tuple(32, round_up(din, sgy), k),
             std::make_tuple(32, sgy, 1),
-            ta, std::nullopt, false, {});
+            ta, std::nullopt, false, mlx::core::StreamOrDevice{});
         if (profile_nemotron_moe) {
             // moe_down folds score multiplication into fc2 on this experimental
             // path. routed_ms includes it; combine_ms is the final K reduction.
@@ -2631,7 +2631,7 @@ void ssm_update_kernel(
         template_args,
         std::nullopt,  // init_value
         false,         // verbose
-        {}             // stream (default)
+        mlx::core::StreamOrDevice{}             // stream (default)
     );
 
     output = std::make_unique<MlxArray>(std::move(results[0]));
@@ -3135,7 +3135,7 @@ void mamba1_selective_scan(
         template_args,
         std::nullopt,
         false,
-        {}
+        mlx::core::StreamOrDevice{}
     );
     y = std::make_unique<MlxArray>(std::move(results[0]));
     state_out = std::make_unique<MlxArray>(std::move(results[1]));
@@ -3989,7 +3989,7 @@ std::unique_ptr<MlxArray> run_fused_moe_two_kernel(
         inA, { Shape{k, dff} }, { float32 },
         std::make_tuple(32, round_up(dff, sgy), k),
         std::make_tuple(32, sgy, 1),
-        taA, std::nullopt, false, {}
+        taA, std::nullopt, false, mlx::core::StreamOrDevice{}
     );
 
     // B) down * score -> f32 partial[K, Din]; summed over K in f32 and rounded
@@ -4008,7 +4008,7 @@ std::unique_ptr<MlxArray> run_fused_moe_two_kernel(
         inB, { Shape{k, din} }, { float32 },
         std::make_tuple(32, round_up(din, sgy), k),
         std::make_tuple(32, sgy, 1),
-        taB, std::nullopt, false, {}
+        taB, std::nullopt, false, mlx::core::StreamOrDevice{}
     );
     auto summed = astype(
         sum(rB[0], /*axis=*/0, /*keepdims=*/false), T);
@@ -4044,7 +4044,7 @@ std::unique_ptr<MlxArray> run_fused_moe_two_kernel(
             inA, { Shape{k, dff} }, { float32 },
             std::make_tuple(32, round_up(dff, sgy), k),
             std::make_tuple(32, sgy, 1),
-            taA, std::nullopt, false, {}
+            taA, std::nullopt, false, mlx::core::StreamOrDevice{}
         );
         std::vector<array> inB2 = {
             astype(indices.inner, uint32),
@@ -4055,7 +4055,7 @@ std::unique_ptr<MlxArray> run_fused_moe_two_kernel(
             inB2, { Shape{k, din} }, { float32 },
             std::make_tuple(32, round_up(din, sgy), k),
             std::make_tuple(32, sgy, 1),
-            taB, std::nullopt, false, {}
+            taB, std::nullopt, false, mlx::core::StreamOrDevice{}
         );
         auto summed2 = astype(
             sum(rB2[0], /*axis=*/0, /*keepdims=*/false), T);
@@ -4783,7 +4783,7 @@ void fused_add3_layer_norm(
         inputs, {shape, shape}, {T, T},
         std::make_tuple(static_cast<int>(rows * tg), 1, 1),
         std::make_tuple(tg, 1, 1),
-        ta, std::nullopt, false, {});
+        ta, std::nullopt, false, mlx::core::StreamOrDevice{});
     x_out = std::make_unique<MlxArray>(std::move(results[0]));
     h_out = std::make_unique<MlxArray>(std::move(results[1]));
 }

@@ -509,7 +509,7 @@ mlx::core::array gumbel_max_sample(
         template_args,
         std::nullopt,
         false,
-        {});
+        mlx::core::StreamOrDevice{});
 
     if (num_splits == 1) {
         return mlx::core::reshape(results[1], Shape{batch});

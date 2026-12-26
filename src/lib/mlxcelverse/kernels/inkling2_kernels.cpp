@@ -285,7 +285,7 @@ Inkling2ShortConvolution inkling2_short_convolution(
         {{"T", x.dtype()}, {"OT", output_dtype}, {"W", W}, {"MARGIN", margin}},
         std::nullopt,
         false,
-        {});
+        mlx::core::StreamOrDevice{});
     return {std::move(outputs[0]), std::move(outputs[1])};
 }
 
@@ -331,7 +331,7 @@ Inkling2AttentionHeads inkling2_prepare_attention_heads(
         {},
         std::nullopt,
         false,
-        {});
+        mlx::core::StreamOrDevice{});
     return {
         std::move(outputs[0]), std::move(outputs[1]), std::move(outputs[2]),
         std::move(outputs[3])};

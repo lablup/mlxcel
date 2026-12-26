@@ -23,6 +23,7 @@ Run with:
 import os
 import pathlib
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -45,6 +46,7 @@ done
 """
 
 
+@unittest.skipIf(sys.platform == "win32", "needs bash and POSIX tools (scripts/xla/validate_arch.sh); the Linux python-tooling CI job runs it")
 class ValidateArchTests(unittest.TestCase):
     def setUp(self) -> None:
         temp = tempfile.TemporaryDirectory()

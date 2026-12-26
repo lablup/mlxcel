@@ -595,7 +595,7 @@ mlx::core::array topk_sample(
          {"LogitsType", logits.dtype()}},
         std::nullopt,
         false,
-        {});
+        mlx::core::StreamOrDevice{});
 
     auto rng_key = mlx::core::random::bits(Shape{2}, 4, sample_key_override());
     auto params_i = mlx::core::array({top_k}, mlx::core::int32);
@@ -612,7 +612,7 @@ mlx::core::array topk_sample(
          {"CandType", mlx::core::float32}},
         std::nullopt,
         false,
-        {});
+        mlx::core::StreamOrDevice{});
     return token[0];
 }
 

@@ -618,7 +618,7 @@ mlx::core::array paged_attention_decode(
         template_args,
         std::nullopt,
         false,
-        {});
+        mlx::core::StreamOrDevice{});
 
     return results[0];
 }

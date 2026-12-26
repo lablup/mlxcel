@@ -3,7 +3,7 @@
 // quantized matmul for up to 8 activation rows, and the one-row `nv_1`
 // affine `qmv_wide` tile the row-invariant product runs for a single row
 // (lablup/mlxcel#4185).
-// Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/metal/kernels/quantized.metal
+// Modified from upstream MLX de54280a69d82dbdb0e7394b696773e7961317cc mlx/backend/metal/kernels/quantized.metal
 //
 // Why it exists. On GPU generations 13 and 14 (M1 and M2 class) an affine
 // quantized matmul with 2 <= M < get_qmv_batch_limit runs `qmv_fast` once per
@@ -135,11 +135,12 @@
 
 #define instantiate_qvm_splitk(name, type, group_size, bits, split_k) \
   instantiate_kernel( \
-      #name "_" #type "_gs_" #group_size "_b_" #bits "_spk_" #split_k, \
+      #name "_" #type "_gs_" #group_size "_b_" #bits "_hgs_0_spk_" #split_k, \
       name,           \
       type,           \
       group_size,     \
       bits,           \
+      false,          \
       split_k)
 
 #define instantiate_qvm_splitk_all(type, group_size, bits)              \
@@ -192,11 +193,12 @@
 
 #define instantiate_qmv_wide(name, type, group_size, bits, vecs_per_tg, k_lanes, batched) \
   instantiate_kernel( \
-      #name "_" #type "_gs_" #group_size "_b_" #bits "_nv_" #vecs_per_tg "_kl_" #k_lanes "_batch_" #batched, \
+      #name "_" #type "_gs_" #group_size "_b_" #bits "_hgs_0_nv_" #vecs_per_tg "_kl_" #k_lanes "_batch_" #batched, \
       name,           \
       type,           \
       group_size,     \
       bits,           \
+      false,          \
       vecs_per_tg,    \
       k_lanes,        \
       batched)
@@ -221,11 +223,12 @@
 
 #define instantiate_qmv_mma(name, type, group_size, bits, wk, bn, tm) \
   instantiate_kernel( \
-      #name "_" #type "_gs_" #group_size "_b_" #bits "_wk_" #wk "_bn_" #bn "_tm_" #tm, \
+      #name "_" #type "_gs_" #group_size "_b_" #bits "_hgs_0_wk_" #wk "_bn_" #bn "_tm_" #tm, \
       name,           \
       type,           \
       group_size,     \
       bits,           \
+      false,          \
       wk,             \
       bn,             \
       tm)

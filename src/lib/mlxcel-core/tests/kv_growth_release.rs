@@ -22,7 +22,6 @@ use cxx::UniquePtr;
 use mlxcel_core::MlxArray;
 use mlxcel_core::cache::KVCache;
 use std::sync::Mutex;
-use std::time::Duration;
 
 /// The cases share the process's MLX memory counters; run them one at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -45,10 +44,13 @@ fn rows(n: i32, value: f32) -> UniquePtr<MlxArray> {
     )
 }
 
-/// The CPU time a model spends building one layer's graph, during which the
-/// previous layer's queued copy runs on the GPU.
+/// Stands in for the time a model spends building one layer's graph, during
+/// which the previous layer's queued copy runs on the GPU. It waits for the
+/// queue instead of sleeping: with the GPU behind, no copy finishes during a
+/// fixed sleep, and the releasing piece parks every old buffer too. The lazy
+/// piece queues nothing, so the wait does not change what it parks.
 fn build_layer_graph() {
-    std::thread::sleep(Duration::from_millis(5));
+    mlxcel_core::synchronize_default();
 }
 
 /// Runs one lazy piece over `LAYERS` layers, each appending `PIECE` rows

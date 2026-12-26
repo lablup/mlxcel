@@ -1,5 +1,5 @@
-// Copyright © 2025 Apple Inc.
-// Modified from upstream MLX 7ca40033132dae444d45f7fc3daae57e24c13f6c mlx/backend/cuda/jit_module.cpp
+// Copyright © 2025-2026 Apple Inc.
+// Modified from upstream MLX de54280a69d82dbdb0e7394b696773e7961317cc mlx/backend/cuda/jit_module.cpp
 // Modified by mlxcel (rebased onto 9a795735 in #1198):
 // - CCCL include resolution honors the MLXCEL_CCCL_DIR override and resolves
 //   the executable directory from /proc/self/exe, so the bundled headers are
@@ -117,6 +117,11 @@
 //   validated against its manifest, and a cache hit would load bytes that were
 //   never compared to it. The parameter is trailing and defaults to
 //   DiskCache::Use.
+// - ml-explore/mlx#5050 gave upstream's cache atomic publishing, a size check
+//   and a retry of an entry that does not load. mlxcel's own versions of
+//   those (issue #2492 above) stay, with the entry format unchanged, so
+//   existing caches keep hitting. `JitModule::load`, the RAII module handle
+//   and `jit_cache_signature` are upstream's.
 // - Redistributable headers only (lablup/mlxcel#3538): mlxcel_grid.cuh joins
 //   the embedded device headers, and two more embedded texts answer to the
 //   toolkit names cuda_runtime.h and mma.h (mlxcel_cuda_runtime_shim.h,
@@ -1333,35 +1338,49 @@ void compile(
   }
 }
 
-void load_module(
+} // namespace
+
+bool JitModule::load(
     const std::string& module_name,
     const std::string& ptx,
     const std::vector<std::pair<std::string, std::string>>& ptx_kernels,
-    CUmodule& module_,
-    std::unordered_map<std::string, std::tuple<CUfunction, bool, uint32_t>>&
-        kernels) {
+    bool from_cache) {
   // Load module.
   char jit_log[4089] = {};
   CUjit_option options[] = {
       CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES};
   void* values[] = {jit_log, reinterpret_cast<void*>(std::size(jit_log) - 1)};
+  CUmodule module;
   CUresult jit_result = cuModuleLoadDataEx(
-      &module_, ptx.data(), std::size(options), options, values);
+      &module, ptx.data(), std::size(options), options, values);
   if (jit_result != CUDA_SUCCESS) {
+    if (from_cache &&
+        (jit_result == CUDA_ERROR_INVALID_IMAGE ||
+         jit_result == CUDA_ERROR_INVALID_PTX ||
+         jit_result == CUDA_ERROR_UNSUPPORTED_PTX_VERSION ||
+         jit_result == CUDA_ERROR_NO_BINARY_FOR_GPU)) {
+      return false;
+    }
     throw std::runtime_error(
         fmt::format(
             "Failed to load compiled {} kernel: {}.", module_name, jit_log));
   }
+  module_.reset(module);
 
   // Load kernels.
   for (const auto& [name, mangled] : ptx_kernels) {
     CUfunction kernel;
-    CHECK_CUDA_ERROR(cuModuleGetFunction(&kernel, module_, mangled.c_str()));
-    kernels[name] = std::make_tuple(kernel, false, 0);
+    auto result = cuModuleGetFunction(&kernel, module, mangled.c_str());
+    if (from_cache && result == CUDA_ERROR_NOT_FOUND) {
+      kernels_.clear();
+      module_.reset();
+      return false;
+    }
+    check_cuda_error("cuModuleGetFunction", result);
+    kernels_[name] = std::make_tuple(kernel, false, 0);
   }
+  return true;
 }
-
-} // namespace
 
 JitModule::JitModule(
     Device& device,
@@ -1440,39 +1459,36 @@ JitModule::JitModule(
 
   // Load the module
   if (!cache_hit) {
-    load_module(module_name, ptx, ptx_kernels, module_, kernels_);
-  } else {
-    // [mlxcel #2492] A cached entry that fails to load (a truncated or
-    // corrupt file, or code built for another device) is discarded and
-    // rebuilt once, so a bad entry cannot break the kernel permanently. A
-    // second failure takes the original error path.
-    try {
-      load_module(module_name, ptx, ptx_kernels, module_, kernels_);
-    } catch (const std::exception&) {
-      kernels_.clear();
-      // A failure in cuModuleGetFunction leaves the module loaded; unload it
-      // so the retry does not leak the first handle.
-      if (module_ != nullptr) {
-        cuModuleUnload(module_);
-        module_ = nullptr;
-      }
-      auto bad_path = get_ptx_path(cache_dir, module_name);
-#if defined(_WIN32)
-      std::error_code remove_error;
-      std::filesystem::remove(bad_path, remove_error);
-#else
-      // [mlxcel #3503] Through the pinned directory when there is one.
-      const auto bad_ref = cache_entry_ref(bad_path);
-      ::unlinkat(bad_ref.dir_fd, bad_ref.name.c_str(), 0);
-#endif
-      compile_and_publish();
-      load_module(module_name, ptx, ptx_kernels, module_, kernels_);
-    }
+    load(module_name, ptx, ptx_kernels, /* from_cache */ false);
+    return;
   }
-}
-
-JitModule::~JitModule() {
-  CHECK_CUDA_ERROR(cuModuleUnload(module_));
+  // [mlxcel #2492] A cached entry that fails to load (a truncated or corrupt
+  // file, or code built for another device) is discarded and rebuilt once, so
+  // a bad entry cannot break the kernel permanently. Upstream's `load` reports
+  // the usual load errors of a cached entry by returning false; any other
+  // error it throws gets the same single retry here. A second failure takes
+  // the original error path.
+  bool loaded = false;
+  try {
+    loaded = load(module_name, ptx, ptx_kernels, /* from_cache */ true);
+  } catch (const std::exception&) {
+  }
+  if (loaded) {
+    return;
+  }
+  kernels_.clear();
+  module_.reset();
+  auto bad_path = get_ptx_path(cache_dir, module_name);
+#if defined(_WIN32)
+  std::error_code remove_error;
+  std::filesystem::remove(bad_path, remove_error);
+#else
+  // [mlxcel #3503] Through the pinned directory when there is one.
+  const auto bad_ref = cache_entry_ref(bad_path);
+  ::unlinkat(bad_ref.dir_fd, bad_ref.name.c_str(), 0);
+#endif
+  compile_and_publish();
+  load(module_name, ptx, ptx_kernels, /* from_cache */ false);
 }
 
 std::pair<CUfunction, uint32_t> JitModule::get_kernel_and_dims(
@@ -1521,6 +1537,27 @@ CUfunction JitModule::get_kernel(
     const std::string& kernel_name,
     std::function<void(CUfunction)> configure_kernel) {
   return get_kernel_and_dims(kernel_name, std::move(configure_kernel)).first;
+}
+
+std::string jit_cache_signature(Device& device) {
+  static auto signature = [] {
+    int major, minor;
+    CHECK_NVRTC_ERROR(nvrtcVersion(&major, &minor));
+    std::string inputs =
+        fmt::format("{}_{}_{}_{}", version(), major, minor, CUDART_VERSION);
+    for (const auto* header : g_headers) {
+      inputs += header;
+    }
+    for (const auto& path : include_path_args()) {
+      inputs += path;
+    }
+    return std::hash<std::string>{}(inputs);
+  }();
+  return fmt::format(
+      "sm{}{}_{:x}",
+      device.compute_capability_major(),
+      device.compute_capability_minor(),
+      signature);
 }
 
 JitModule& get_jit_module(

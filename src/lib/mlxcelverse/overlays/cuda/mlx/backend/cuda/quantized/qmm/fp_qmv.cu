@@ -1,5 +1,5 @@
 // Copyright © 2025-2026 Apple Inc.
-// Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/quantized/qmm/fp_qmv.cu
+// Modified from upstream MLX de54280a69d82dbdb0e7394b696773e7961317cc mlx/backend/cuda/quantized/qmm/fp_qmv.cu
 // Patched by mlxcel: a tensor-core NVFP4 matrix-vector kernel
 // (`fp_qmv_tc_single`) for single-vector decode on compute capability 10.x
 // (B200, B300). The stock `fp_qmv_single` dequantizes every weight on CUDA
@@ -86,13 +86,14 @@ __device__ void adjust_matrix_offsets(
   if (x_batch_ndims == 1) {
     x += idx * x_strides[0];
   } else {
-    x += elem_to_loc(idx, x_shape.data(), x_strides.data(), x_batch_ndims);
+    x += elem_to_loc<int64_t>(
+        idx, x_shape.data(), x_strides.data(), x_batch_ndims);
   }
   if (w_batch_ndims == 1) {
     w += idx * w_strides[0];
     scales += idx * s_strides[0];
   } else {
-    auto [w_idx, s_idx] = elem_to_loc(
+    auto [w_idx, s_idx] = elem_to_loc<int64_t>(
         idx, w_shape.data(), w_strides.data(), s_strides.data(), w_batch_ndims);
     w += w_idx;
     scales += s_idx;

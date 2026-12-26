@@ -3,7 +3,7 @@
 // mlxcel_grid.cuh instead of cooperative_groups.h, a CUDA toolkit header that
 // is not on the CUDA EULA's redistributable list, so the NVRTC JIT no longer
 // needs it (lablup/mlxcel#3538).
-// Modified from upstream MLX fc344c986c4169d99f76b5d95ae6b4a58a359a63 mlx/backend/cuda/device/scatter.cuh
+// Modified from upstream MLX de54280a69d82dbdb0e7394b696773e7961317cc mlx/backend/cuda/device/scatter.cuh
 
 #include "mlx/backend/cuda/device/indexing.cuh"
 #include "mlx/backend/cuda/device/scatter_ops.cuh"
@@ -66,6 +66,39 @@ __global__ void scatter(
       upd_ndim);
 
   Op{}(out + out_idx, upd[upd_loc]);
+}
+
+// Add rows of half or bfloat16 values, with atomic adds of 2 values. Each block
+// does blockDim.y rows, and consecutive threads add consecutive pairs. A wide
+// row is split over gridDim.y blocks.
+template <typename T, typename IdxT>
+__global__ void scatter_add_rows(
+    const T* upd,
+    T* out,
+    const IdxT* indices,
+    int64_t num_rows,
+    int32_t out_rows,
+    int64_t row_size) {
+  using T2 = cuda::std::
+      conditional_t<cuda::std::is_same_v<T, __half>, __half2, __nv_bfloat162>;
+  int64_t row = static_cast<int64_t>(blockIdx.x) * blockDim.y + threadIdx.y;
+  if (row >= num_rows) {
+    return;
+  }
+  int64_t idx = absolute_index(indices[row], out_rows);
+  auto* u = reinterpret_cast<const T2*>(upd) + row * row_size;
+  auto* o = reinterpret_cast<T2*>(out) + idx * row_size;
+  int64_t stride = static_cast<int64_t>(gridDim.y) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.y) * blockDim.x + threadIdx.x;
+       i < row_size;
+       i += stride) {
+#if __CUDA_ARCH__ >= 800
+    atomicAdd(o + i, u[i]);
+#else
+    atomic_add(&o[i].x, u[i].x);
+    atomic_add(&o[i].y, u[i].y);
+#endif
+  }
 }
 
 template <typename T, bool SrcContiguous, bool DstContiguous, typename IdxT>

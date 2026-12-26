@@ -1,4 +1,4 @@
-// Copyright © 2025 Apple Inc.
+// Copyright © 2025-2026 Apple Inc.
 //
 // Modified by mlxcel (lablup/mlxcel#1566): serialize the per-kernel lazy
 // configuration in JitModule::get_kernel_and_dims.
@@ -7,7 +7,7 @@
 // JitModule and get_jit_module lets one module skip the PTX disk cache (see
 // jit_module.cpp).
 //
-// Modified from upstream MLX 9a795735 mlx/backend/cuda/jit_module.h
+// Modified from upstream MLX de54280a69d82dbdb0e7394b696773e7961317cc mlx/backend/cuda/jit_module.h
 //
 // Upstream stores each kernel as (CUfunction, configured_flag, max_block_dim)
 // and fills the last two on first use with no lock, while publishing the flag
@@ -17,8 +17,7 @@
 // computation. The kernels_ map itself is safe: it is filled once in the
 // constructor under the write lock in get_jit_module and never restructured.
 // Only the two mapped fields race, so a per-module mutex around the lazy
-// initialization is sufficient. Everything else is byte-identical upstream
-// (pin 9a795735).
+// initialization is sufficient. Everything else is upstream verbatim.
 
 #pragma once
 
@@ -28,7 +27,9 @@
 #include "mlx/backend/cuda/device/config.h"
 
 #include <deque>
+#include <memory>
 #include <mutex>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -123,7 +124,6 @@ class JitModule {
       const KernelBuilder& builder,
       bool use_disk_cache,
       DiskCache disk_cache = DiskCache::Use);
-  ~JitModule();
 
   JitModule(const JitModule&) = delete;
   JitModule& operator=(const JitModule&) = delete;
@@ -136,7 +136,12 @@ class JitModule {
       std::function<void(CUfunction)> configure_kernel = nullptr);
 
  private:
-  CUmodule module_{nullptr};
+  bool load(
+      const std::string& module_name,
+      const std::string& ptx,
+      const std::vector<std::pair<std::string, std::string>>& ptx_kernels,
+      bool from_cache);
+  CudaHandle<CUmodule, cuModuleUnload> module_;
   std::unordered_map<std::string, std::tuple<CUfunction, bool, uint32_t>>
       kernels_;
   // [mlxcel #1566] Guards the lazy (configured_flag, max_block_dim) fill in
@@ -144,6 +149,8 @@ class JitModule {
   // once per kernel; steady-state launches take an uncontended lock.
   std::mutex kernels_mtx_;
 };
+
+std::string jit_cache_signature(Device& device);
 
 JitModule& get_jit_module(
     Device& device,

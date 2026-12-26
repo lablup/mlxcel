@@ -45,6 +45,8 @@ NO_GPU(GatherQQMM)
 // Added upstream at pin 5a48f9cc (LOCAL_FIXES.md item 79); no ROCm kernels yet.
 NO_GPU(GroupedMM)
 NO_GPU(SignBit)
+// Added upstream at pin de54280a (LOCAL_FIXES.md item 93); no ROCm kernel yet.
+NO_GPU(Hypot)
 // SearchSorted is implemented in sort.hip (mlxcelverse, lablup/mlxcel#1825).
 
 namespace fast {
