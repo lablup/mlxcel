@@ -3,7 +3,7 @@
 // Patched by mlxcel: include <metal_simdgroup_matrix> and qualify metal::vec<IdxT, N>
 // in elem_to_loc_{2,3}_nd for macOS 26.4 Metal compiler compatibility.
 //
-// Modified from upstream MLX 243bdf09c0cccbb85ca6a686dab3cc0102cf1f7e mlx/backend/metal/kernels/utils.h
+// Modified from upstream MLX de54280a69d82dbdb0e7394b696773e7961317cc mlx/backend/metal/kernels/utils.h
 
 #pragma once
 
@@ -382,9 +382,25 @@ inline float hypot(float x, float y) {
   return metal::select(metal::select(h3, h2, is_h2), h1, is_h1);
 }
 
+inline float abs(complex64_t x) {
+  return ::hypot(x.real, x.imag);
+}
+
+inline float conj(float x) {
+  return x;
+}
+
+inline complex64_t conj(complex64_t x) {
+  return {x.real, -x.imag};
+}
+
 ///////////////////////////////////////////////////////////////////////////////
-// SIMD shuffle ops
+// SIMD ops
 ///////////////////////////////////////////////////////////////////////////////
+
+inline complex64_t simd_sum(complex64_t x) {
+  return metal::simd_sum(float2(x));
+}
 
 inline uint64_t simd_shuffle_down(uint64_t data, uint16_t delta) {
   return as_type<uint64_t>(

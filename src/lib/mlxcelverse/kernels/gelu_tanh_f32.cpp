@@ -253,7 +253,7 @@ mlx::core::array fused_gelu_tanh_f32(const mlx::core::array& x) {
         ta,
         std::nullopt,
         false,
-        {});
+        mlx::core::StreamOrDevice{});
 
     return reshape(results[0], xs);
 }

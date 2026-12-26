@@ -1,17 +1,19 @@
 // Copyright © 2025 Apple Inc.
 // Modified by mlxcel: Added general GatherMM case using CUTLASS grouped GEMM
 // (copied at b98831ad and merged with upstream 4652b0086 at 9a795735 in #1198).
-// Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/matmul.cpp
+// Modified from upstream MLX de54280a69d82dbdb0e7394b696773e7961317cc mlx/backend/cuda/matmul.cpp
 // BlockMaskedMM::eval_gpu taken verbatim from upstream bff10220 (#58): the
 // overlay predated it, so the BlockMaskedMM vtable referenced an undefined
 // symbol. GNU ld dropped the unused vtable; MSVC's link refuses it.
 // MLXCEL_CUDA_DISABLE_GEMV diagnostic switch on the dense gemv dispatch
 // (gemv-vs-cuBLASLt decode A/B).
 // Grouped GEMM operands whose batch axes are not packed against the matrix
-// (a middle-axis slice of a fused expert stack) are copied first: see
-// `batch_packed` (lablup/mlxcel#3760).
+// (lablup/mlxcel#3760) and the leading dimension of a sorted one-row gather
+// (lablup/mlxcel#2462) are upstream's own since ml-explore/mlx#4954 and
+// ml-explore/mlx#5060: `ensure_batch_strided` and `broadcast_to_indices`.
 
 #include "mlx/backend/common/matmul.h"
+#include "mlx/backend/common/broadcasting.h"
 #include "mlx/backend/cuda/device.h"
 #include "mlx/backend/cuda/gemms/block_mask.h"
 #include "mlx/backend/cuda/gemms/cublas_gemm.h"
@@ -23,6 +25,7 @@
 #include <nvtx3/nvtx3.hpp>
 #include <cstdlib>
 #include <numeric>
+#include <optional>
 
 namespace mlx::core::cu {
 // [mlxcel] Defined in gemms/gemv.cu.
@@ -60,43 +63,53 @@ check_transpose(cu::CommandEncoder& enc, const Stream& s, const array& arr) {
   }
 }
 
-// [mlxcel #3760] The grouped GEMMs (`cutlass_grouped_gemm_unaligned`,
-// `cutlass_gather_mm`, `grouped_mm`) step from one batch matrix to the next by
-// rows * cols elements. A view whose last two axes are packed (row or column
-// major) but whose batch axis is not, such as the gate or up half of a fused
-// `[experts, 2 * ffn, hidden]` expert stack cut along axis 1 (an expert stride
-// of 2 * ffn * hidden), would otherwise be read as packed and every expert
-// after the first taken from the wrong offset. Size-1 axes carry no stride.
-bool batch_packed(const array& x) {
-  int64_t expected = static_cast<int64_t>(x.shape(-2)) * x.shape(-1);
-  for (int i = static_cast<int>(x.ndim()) - 3; i >= 0; --i) {
-    if (x.shape(i) != 1 && x.strides(i) != expected) {
-      return false;
+// The stride between consecutive matrices of the flattened batch of |x|, or
+// nullopt if the batch axes can not be addressed with a single stride.
+std::optional<int64_t> collapsed_batch_stride(const array& x) {
+  int64_t stride = 0;
+  int64_t count = 1;
+  for (int i = static_cast<int>(x.ndim()) - 3; i >= 0; i--) {
+    if (x.shape(i) == 1) {
+      continue;
     }
-    expected *= x.shape(i);
+    if (count == 1) {
+      stride = x.strides(i);
+    } else if (x.strides(i) != stride * count) {
+      return std::nullopt;
+    }
+    count *= x.shape(i);
   }
-  return true;
+  if (count == 1) {
+    return static_cast<int64_t>(x.shape(-2)) * x.shape(-1);
+  }
+  return stride;
 }
 
-std::tuple<bool, int64_t, array>
-ensure_batch_contiguous(const array& x, cu::CommandEncoder& encoder, Stream s) {
+// A matmul operand with packed matrices whose batch is addressed with
+// |batch_stride|.
+struct BatchedOperand {
+  bool transposed;
+  int64_t ld;
+  int64_t batch_stride;
+  array x;
+};
+
+BatchedOperand
+ensure_batch_strided(const array& x, cu::CommandEncoder& encoder, Stream s) {
   if (x.flags().row_contiguous) {
-    return std::make_tuple(false, x.shape(-1), x);
+    return {false, x.shape(-1), int64_t(x.shape(-2)) * x.shape(-1), x};
   }
-
-  // [mlxcel #3760] `batch_packed` checks every batch axis. Upstream's loop
-  // here compared `strides(i + 1) * shape(i)` with `strides(i)` (it should
-  // be `shape(i + 1)`), so a packed 4-D `[A, B, rows, cols]` operand with
-  // A != B was copied for nothing, and the loop never ran for a 3-D expert
-  // stack, so it could not see an unpacked expert stride.
-  bool rc = batch_packed(x);
-  if (rc) {
-    return check_transpose(encoder, s, x);
+  auto [transposed, ld, y] = check_transpose(encoder, s, x);
+  if (auto batch_stride = collapsed_batch_stride(y)) {
+    return {transposed, ld, *batch_stride, y};
   }
-
-  array x_copy = contiguous_copy_gpu(x, s);
-  encoder.add_temporary(x_copy);
-  return std::make_tuple(false, x_copy.strides(-2), x_copy);
+  array y_copy = contiguous_copy_gpu(y, s);
+  encoder.add_temporary(y_copy);
+  return {
+      false,
+      y.shape(-1),
+      int64_t(y.shape(-2)) * y.shape(-1),
+      std::move(y_copy)};
 }
 
 array ensure_row_contiguous(
@@ -110,6 +123,24 @@ array ensure_row_contiguous(
   } else {
     return x;
   }
+}
+
+// Broadcast the batch of |x| to the shape of |indices| and make it row
+// contiguous.
+array broadcast_to_indices(
+    const array& x,
+    const array& indices,
+    cu::CommandEncoder& encoder,
+    Stream s) {
+  if (x.size() / x.shape(-2) / x.shape(-1) == indices.size()) {
+    return ensure_row_contiguous(x, encoder, s);
+  }
+  auto shape = indices.shape();
+  shape.push_back(x.shape(-2));
+  shape.push_back(x.shape(-1));
+  array x_broadcast(std::move(shape), x.dtype(), nullptr, {});
+  broadcast(x, x_broadcast);
+  return ensure_row_contiguous(x_broadcast, encoder, s);
 }
 
 void gemm_and_bias(
@@ -203,51 +234,6 @@ void gemm_and_bias(
   }
   gemm.run(
       encoder, out, a, b, batch_shape, a_batch_strides, b_batch_strides, alpha);
-}
-
-void gather_mm_rhs(
-    const array& a_,
-    const array& b_,
-    const array& indices_,
-    array& out,
-    cu::CommandEncoder& encoder,
-    Stream s) {
-  if (a_.size() / a_.shape(-2) / a_.shape(-1) != indices_.size()) {
-    throw std::runtime_error("[gather_mm] Broadcasting lhs is not supported.");
-  }
-
-  int group_count = b_.size() / b_.shape(-1) / b_.shape(-2);
-  if (group_count > 1024) {
-    throw std::runtime_error(
-        "[gather_mm] Group count can not be larger than 1024.");
-  }
-
-  // [mlxcel #2462] This branch only runs for M == 1, so `a` is `[..., 1, K]`
-  // and the grouped GEMM stacks consecutive gathered rows into one problem,
-  // walking them with the batch stride. `ensure_batch_contiguous` returned
-  // `strides(-2)` as that leading dimension, which is the stride of a size-1
-  // axis: MLX ignores it when it flags an array row-contiguous, so it is
-  // whatever the producer left there (1 after a transpose of `[..., K, 1]`),
-  // and every row after the first of a group then read the wrong memory.
-  // Row-contiguous `[..., 1, K]` is K consecutive elements per row by
-  // definition; anything else is copied into that layout.
-  auto a = ensure_row_contiguous(a_, encoder, s);
-  bool a_transposed = false;
-  int64_t lda = a.shape(-1);
-  auto [b_transposed, ldb, b] = ensure_batch_contiguous(b_, encoder, s);
-  auto indices = ensure_row_contiguous(indices_, encoder, s);
-
-  cutlass_grouped_gemm_unaligned(
-      a_transposed,
-      lda,
-      b_transposed,
-      ldb,
-      group_count,
-      a,
-      b,
-      indices,
-      out,
-      encoder);
 }
 
 } // namespace
@@ -488,14 +474,12 @@ void GatherMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto& encoder = cu::get_command_encoder(s);
 
   assert(inputs.size() == 4);
-  auto& a = inputs[0];
-  auto& b = inputs[1];
-  auto& lhs_indices = inputs[2];
-  auto& rhs_indices = inputs[3];
+  auto& a_pre = inputs[0];
+  auto& b_pre = inputs[1];
 
   // Return 0s if the output or either input is empty.
-  if (out.size() == 0 || a.size() == 0 || b.size() == 0) {
-    array zero(0, a.dtype());
+  if (out.size() == 0 || a_pre.size() == 0 || b_pre.size() == 0) {
+    array zero(0, a_pre.dtype());
     encoder.add_temporary(zero);
     fill_gpu(zero, out, s);
     return;
@@ -504,63 +488,63 @@ void GatherMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   out.set_data(cu::malloc_async(out.nbytes(), encoder));
 
   // Extract shapes from inputs.
-  int M = a.shape(-2);
-  int N = b.shape(-1);
-  int K = a.shape(-1);
+  int M = a_pre.shape(-2);
+  int N = b_pre.shape(-1);
+  int K = a_pre.shape(-1);
+
+  auto b = ensure_batch_strided(b_pre, encoder, s);
+  auto lhs_indices = ensure_row_contiguous(inputs[2], encoder, s);
+  auto rhs_indices = ensure_row_contiguous(inputs[3], encoder, s);
 
   // We are walking a in order and b is also in order so we can batch up the
-  // matmuls and reuse reading a and b.
+  // matmuls and reuse reading a and b. The rows of a are read as one matrix,
+  // so a is broadcast with the indices and made row contiguous.
   if (M == 1 && right_sorted_ == true) {
-    gather_mm_rhs(a, b, rhs_indices, out, encoder, s);
+    auto a = broadcast_to_indices(a_pre, rhs_indices, encoder, s);
+    cutlass_grouped_gemm_unaligned(
+        false,
+        K,
+        b.transposed,
+        b.ld,
+        b.batch_stride,
+        b.x.size() / b.x.shape(-1) / b.x.shape(-2), // group_count
+        a,
+        b.x,
+        rhs_indices,
+        out,
+        encoder);
     return;
   }
 
-  auto [transposed_a, lda, a_] = check_transpose(encoder, s, a);
-  auto [transposed_b, ldb, b_] = check_transpose(encoder, s, b);
-  auto use_gemv = cu::can_use_gemv(M, N, K, transposed_a, transposed_b);
+  auto a = ensure_batch_strided(a_pre, encoder, s);
+  auto use_gemv = cu::can_use_gemv(M, N, K, a.transposed, b.transposed);
   if (M == 1 && use_gemv) {
-    gather_mv(b_, a_, rhs_indices, lhs_indices, out, N, K, encoder);
+    gather_mv(b.x, a.x, rhs_indices, lhs_indices, out, N, K, encoder);
     return;
   }
 
   if (N == 1 && use_gemv) {
-    gather_mv(a_, b_, lhs_indices, rhs_indices, out, M, K, encoder);
+    gather_mv(a.x, b.x, lhs_indices, rhs_indices, out, M, K, encoder);
     return;
   }
 
   // [mlxcel] General case: M>1, N>1
   // Use CUTLASS grouped GEMM with GPU-side pointer preparation.
   // Each output batch element selects A and B matrices via indices.
-  // [mlxcel #3760] `check_transpose` only looks at the last two axes, and the
-  // pointer preparation assumes packed batches, so repack any operand that is
-  // not (`batch_packed`).
-  if (!batch_packed(a_)) {
-    a_ = contiguous_copy_gpu(a_, s);
-    encoder.add_temporary(a_);
-    transposed_a = false;
-    lda = a_.shape(-1);
-  }
-  if (!batch_packed(b_)) {
-    b_ = contiguous_copy_gpu(b_, s);
-    encoder.add_temporary(b_);
-    transposed_b = false;
-    ldb = b_.shape(-1);
-  }
-  auto lhs_idx = ensure_row_contiguous(lhs_indices, encoder, s);
-  auto rhs_idx = ensure_row_contiguous(rhs_indices, encoder, s);
-
   cutlass_gather_mm(
-      transposed_a,
-      lda,
-      transposed_b,
-      ldb,
+      a.transposed,
+      a.ld,
+      b.transposed,
+      b.ld,
       M,
       N,
       K,
-      a_,
-      b_,
-      lhs_idx,
-      rhs_idx,
+      a.x,
+      b.x,
+      a.batch_stride,
+      b.batch_stride,
+      lhs_indices,
+      rhs_indices,
       out,
       encoder);
 }
@@ -635,7 +619,7 @@ void GroupedMM::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   // a must be row contiguous
   auto a = ensure_row_contiguous(a_pre, encoder, s);
-  auto b = std::get<2>(ensure_batch_contiguous(b_pre, encoder, s));
+  auto b = ensure_batch_strided(b_pre, encoder, s).x;
   auto offsets = ensure_row_contiguous(offsets_pre, encoder, s);
 
   grouped_mm(a, b, offsets, out, encoder);

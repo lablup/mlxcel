@@ -1,5 +1,5 @@
 // Copyright © 2025-2026 Apple Inc.
-// Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/allocator.cpp
+// Modified from upstream MLX de54280a69d82dbdb0e7394b696773e7961317cc mlx/backend/cuda/allocator.cpp
 // Modified by mlxcel: in builds without NDEBUG, a buffer moved between
 // unified and device memory updates the allocation tracker before it frees the
 // old pointer, not after. In the old order another thread could be handed the
@@ -360,11 +360,11 @@ void CudaAllocator::free(Buffer buffer) {
     free_cuda_buffer(buf);
     return;
   }
-  if (buffer_cache_.cache_size() < max_pool_size_) {
-    buffer_cache_.recycle_to_cache(buf);
-  } else {
-    free_cuda_buffer(buf);
+  if (buffer_cache_.cache_size() < max_pool_size_ &&
+      buffer_cache_.recycle_to_cache(buf)) {
+    return;
   }
+  free_cuda_buffer(buf);
 }
 
 size_t CudaAllocator::size(Buffer buffer) const {

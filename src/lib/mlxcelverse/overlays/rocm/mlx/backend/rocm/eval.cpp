@@ -10,6 +10,7 @@
 #include <hip/hip_runtime.h>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 namespace mlx::core::gpu {
@@ -56,7 +57,7 @@ static bool is_graph_split_op(const char* name) {
   return std::strcmp(name, "Concatenate") == 0;
 }
 
-void eval(array& arr) {
+void eval(array& arr, bool /* needs_fence */) {
   auto outputs = arr.outputs();
   auto& encoder = rocm::get_command_encoder(arr.primitive().stream());
   const bool split =
@@ -97,6 +98,12 @@ void eval(array& arr) {
     encoder.check_launch(arr.primitive().name());
     encoder.add_batch_bytes(rocm::thread_allocated_bytes() - allocated_before);
   }
+  // The kernel is queued, so a later failure must not run it again. MLX's
+  // eval_impl leaves this to the backend since ml-explore/mlx de54280a.
+  arr.set_status(array::Status::evaluated);
+  for (auto& sib : arr.siblings()) {
+    sib.set_status(array::Status::evaluated);
+  }
 
   for (auto& in : arr.inputs()) {
     if (in.data_shared_ptr() != arr.data_shared_ptr()) {
@@ -110,9 +117,8 @@ void eval(array& arr) {
   if (rocm::use_hip_graphs()) {
     auto& stream = arr.primitive().stream();
     if (split || encoder.needs_commit()) {
-      scheduler::notify_new_task(stream);
-      encoder.add_completed_handler(
-          [stream]() { scheduler::notify_task_completion(stream); });
+      auto active = std::make_shared<scheduler::ActiveTask>(stream);
+      encoder.add_completed_handler([active]() { active->done(); });
       encoder.commit();
     }
   } else {

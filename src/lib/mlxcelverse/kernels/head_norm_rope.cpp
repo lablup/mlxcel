@@ -823,7 +823,7 @@ std::vector<mlx::core::array> head_norm_rope_batched(
         args(n_heads, hpb_q),
         std::nullopt,
         false,
-        {});
+        mlx::core::StreamOrDevice{});
     auto kv_out = kv_kernel(
         {k, v, k_w, offsets, freqs},
         {{batch, n_kv_heads, tokens, head_dim}, {batch, n_kv_heads, tokens, head_dim}},
@@ -833,7 +833,7 @@ std::vector<mlx::core::array> head_norm_rope_batched(
         args(n_kv_heads, hpb_kv),
         std::nullopt,
         false,
-        {});
+        mlx::core::StreamOrDevice{});
     if (tokens == 1 && mlx::core::cu::is_available()) {
         record_kv_launch(KvLaunch{
             kv_out[0].primitive_ptr(),

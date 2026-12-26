@@ -3,7 +3,7 @@
 // CUDA patch: preserve float32 precision in random distributions under
 // bf16+fp32 -> bf16 promotion (issues #2958, #2971)
 //
-// Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/random.cpp
+// Modified from upstream MLX de54280a69d82dbdb0e7394b696773e7961317cc mlx/random.cpp
 //
 // overlays/cuda/mlx/dtype.cpp overrides promote_types(bfloat16, float32) and
 // promote_types(uint32, bfloat16) to return bfloat16 so binary ops in the LLM
@@ -166,6 +166,7 @@ array uniform(
   auto get_upper = [&dtype]() {
     switch (dtype) {
       case float32:
+      case float64:
         return array(std::nextafter(1.0f, 0.0f), float32);
       case float16:
         return array(below_one<float16_t>(), float32);
