@@ -6079,8 +6079,8 @@ fn pin_full_precision_f32_matmuls_for_tests() {
 /// Pin quantized-matmul activations to the full input dtype for this test
 /// process (#3877).
 ///
-/// With `MLX_ENABLE_INT8_QMM=1` (upstream ml-explore/mlx#4802; the default
-/// until ml-explore/mlx#5178 made it 0), on a NAX Apple GPU
+/// With `MLX_ENABLE_INT8_QMM=1`, or unset with 4-bit weights (upstream
+/// ml-explore/mlx#4802; the unset case is mlxcel's), on a NAX Apple GPU
 /// (`metal::is_nax_available()`, generation 17 and later on macOS 26.2+) an
 /// affine 4-, 6- or 8-bit `quantized_matmul` with at least 32 rows, group size
 /// 64 or more and a large enough output first quantizes each activation group
@@ -6091,7 +6091,7 @@ fn pin_full_precision_f32_matmuls_for_tests() {
 /// on `lablup-macmini14`, a NAX host, in the 2026-12-21 nightly. Upstream's
 /// own pytest conftest pins the same variable to 0 for its test session.
 /// `int8_qmm_pin_tests` fails if this pin stops taking effect. Shipped
-/// numerics stay on MLX defaults and an explicit operator setting wins; this
+/// numerics are not pinned and an explicit operator setting wins; this
 /// runs before `main`, before MLX latches the value into its process-wide
 /// static.
 #[cfg(test)]
