@@ -116,13 +116,11 @@ fn image_token_block_info_from_runtime_uses_standard_runtime_path() {
     assert_eq!(info.separator_token_id, module.separator_token_id);
 }
 
-// ---------------------------------------------------------------------------
-// #4379: LoadedModel must forward every LanguageModel method that has a trait
-// default. A dropped delegation compiles and silently returns the default.
-// ---------------------------------------------------------------------------
+// ── #4379: LoadedModel forwards every LanguageModel method ──────────────────
 
 #[test]
 fn loaded_model_forwards_final_norm_module_to_the_inner_model() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::generate::LanguageModel;
 
     let inner = crate::models::inkling::tiny_model();
@@ -137,22 +135,37 @@ fn loaded_model_forwards_final_norm_module_to_the_inner_model() {
     assert_eq!(a, b, "the forwarded norm must be the inner model's");
 }
 
-/// The four methods #4379 names must each have a `delegate_language_model!`
-/// arm in `src/loaded_model.rs`: the body of a method that omits it compiles
-/// and answers with the trait default.
+/// The names of the methods the trait `name` declares in `source`.
+fn trait_methods<'a>(source: &'a str, name: &str) -> Vec<&'a str> {
+    let header = format!("\npub trait {name}");
+    let body = source.split_once(&header).expect("trait declaration").1;
+    let body = body.split_once("\n}").expect("end of the trait").0;
+    body.lines()
+        .filter_map(|line| line.strip_prefix("    fn "))
+        .filter_map(|rest| rest.split(['(', '<']).next())
+        .collect()
+}
+
+/// A trait method with a default that `LoadedModel` does not forward compiles
+/// and answers with the default, whatever the loaded model overrides. The
+/// list comes from the trait itself, so a method added later is covered too.
 #[test]
-fn loaded_model_forwards_every_method_that_has_a_trait_default() {
-    let src = include_str!("loaded_model.rs");
-    for method in [
-        "residual_stream_count",
-        "feeds_dflash2_layer_outputs",
-        "final_norm_module",
-        "deepseek_v41_dspark_binding",
-    ] {
-        let needle = format!("delegate_language_model!(self, {method}())");
-        assert!(
-            src.contains(&needle),
-            "LoadedModel must delegate `{method}`: add `{needle}` to the LanguageModel impl"
-        );
-    }
+fn loaded_model_forwards_every_language_model_method() {
+    let methods = trait_methods(
+        include_str!("lib/mlxcel-core/src/generate.rs"),
+        "LanguageModel",
+    );
+    assert!(
+        methods.contains(&"forward") && methods.contains(&"residual_stream_count"),
+        "the trait was not parsed: {methods:?}"
+    );
+    let source: String = include_str!("loaded_model.rs").split_whitespace().collect();
+    let missing: Vec<_> = methods
+        .into_iter()
+        .filter(|method| !source.contains(&format!("delegate_language_model!(self,{method}(")))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "add a `delegate_language_model!` forward to LoadedModel for {missing:?}"
+    );
 }
