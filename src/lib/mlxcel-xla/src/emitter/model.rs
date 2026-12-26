@@ -1423,7 +1423,7 @@ pub(super) fn pair_weight_shapes(
     Ok(specs.into_iter().zip(shapes).collect())
 }
 
-fn render_signature(decls: &[ArgDecl]) -> String {
+pub(super) fn render_signature(decls: &[ArgDecl]) -> String {
     let parts: Vec<String> = decls
         .iter()
         .enumerate()
@@ -1667,21 +1667,50 @@ fn normalize_seq(
 /// The weightless half of [`last_axis_rms_norm`]: `x * rsqrt(mean(x^2) + eps)`
 /// over the last axis. Gemma 4's `v_norm` is exactly this (#4199).
 pub(super) fn last_axis_rms(b: &mut Builder, x: &Val, k: &Consts) -> Val {
+    last_axis_rms_with(b, x, &k.zero, &k.eps)
+}
+
+fn last_axis_rms_with(b: &mut Builder, x: &Val, zero: &Val, eps: &Val) -> Val {
     let shape = x.ty.shape.clone();
     let last = shape.len() - 1;
     let d = shape[last];
     let lead: Vec<usize> = (0..last).collect();
     let df = b.const_f32(d as f32);
     let sq = b.multiply(x, x);
-    let ssum = b.reduce_add(&sq, last, &k.zero); // [..lead..]
+    let ssum = b.reduce_add(&sq, last, zero); // [..lead..]
     let red_shape = ssum.ty.shape.clone();
     let dfb = b.broadcast(&df, &[], red_shape.clone());
     let mean = b.divide(&ssum, &dfb);
-    let epsb = b.broadcast(&k.eps, &[], red_shape);
+    let epsb = b.broadcast(eps, &[], red_shape);
     let meps = b.add(&mean, &epsb);
     let r = b.rsqrt(&meps);
     let rb = b.broadcast(&r, &lead, shape);
     b.multiply(x, &rb)
+}
+
+/// Qwen4 normalizes each H-wide stream separately, but the learned scale
+/// spans the full n*H width. The loader already folded the one into `scale`.
+pub(super) fn grouped_rms_norm(
+    b: &mut Builder,
+    x: &Val,
+    scale: &Val,
+    streams: usize,
+    hidden: usize,
+    epsilon: f32,
+) -> Val {
+    assert!(streams > 0 && hidden > 0 && epsilon.is_finite() && epsilon > 0.0);
+    let mut shape = x.ty.shape.clone();
+    assert_eq!(shape.pop(), Some(streams * hidden));
+    assert_eq!(scale.ty.shape, [streams * hidden]);
+    let last = shape.len();
+    shape.extend([streams, hidden]);
+    let grouped = b.reshape(x, shape);
+    let zero = b.const_f32(0.0);
+    let eps = b.const_f32(epsilon);
+    let normalized = last_axis_rms_with(b, &grouped, &zero, &eps);
+    let flat = b.reshape(&normalized, x.ty.shape.clone());
+    let weight = b.broadcast(scale, &[last], x.ty.shape.clone());
+    b.multiply(&flat, &weight)
 }
 
 /// RMSNorm over the LAST axis of `x` (any rank), with `w` broadcast over that axis

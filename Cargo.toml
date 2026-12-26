@@ -478,6 +478,10 @@ name = "xla_greedy_timing"
 required-features = ["xla-iree", "test-utils"]
 
 [[test]]
+name = "xla_hyper_probe"
+required-features = ["xla-iree"]
+
+[[test]]
 name = "molmo2_xla_vision_parity"
 required-features = ["xla-iree"]
 
@@ -559,6 +563,11 @@ required-features = ["xla-iree"]
 # emitter's SSM probe and runs it through the IREE shim on local-task or hip.
 [[example]]
 name = "xla_ssm_probe"
+required-features = ["xla-iree"]
+
+# Qwen4 grouped norm and gated residual vs the MLX fixtures (#4277).
+[[example]]
+name = "xla_hyper_probe"
 required-features = ["xla-iree"]
 
 # Whole-model Mamba2 prefill vs the HF fp32 oracle (#3338): loads a checkpoint

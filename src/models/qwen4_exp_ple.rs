@@ -23,9 +23,11 @@
 //! checkpoint-sized row shards and each id has to be routed to its shard.
 
 use mlxcel_core::layers::{UnifiedEmbedding, UnifiedLinear};
-use mlxcel_core::utils::{silu, splitmix64};
+use mlxcel_core::utils::silu;
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, concatenate};
+use mlxcel_model_spec::qwen4_ngram::NgramConfig;
+pub(crate) use mlxcel_model_spec::qwen4_ngram::NgramHasher;
 
 use super::config::ResolvedQwen4ExpConfig;
 use super::norm::ZeroCenteredRmsNorm;
@@ -33,177 +35,18 @@ use super::ple_storage::{PleRowStore, open_external_table};
 use super::rollback::{PleBlockCapture, RollbackParts};
 use super::shapes;
 
-const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
-const LAYER_SEED_PRIME: u64 = 10007;
-
-fn is_prime(value: u64) -> bool {
-    if value < 2 {
-        return false;
-    }
-    if value.is_multiple_of(2) {
-        return value == 2;
-    }
-    let mut divisor = 3;
-    while divisor <= value / divisor {
-        if value.is_multiple_of(divisor) {
-            return false;
-        }
-        divisor += 2;
-    }
-    true
-}
-
-/// The first prime strictly greater than `value`, or `None` past `limit`.
-fn next_prime_within(value: u64, limit: u64) -> Option<u64> {
-    let mut candidate = value.checked_add(1)?;
-    while candidate <= limit {
-        if is_prime(candidate) {
-            return Some(candidate);
-        }
-        candidate = candidate.checked_add(1)?;
-    }
-    None
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct NgramHasher {
-    pub(crate) ngram_size: usize,
-    pub(crate) heads_per_ngram: usize,
-    pub(crate) eos_token_id: i64,
-    pub(crate) multipliers: Vec<i64>,
-    pub(crate) head_vocab_sizes: Vec<i64>,
-    pub(crate) head_offsets: Vec<i64>,
-    /// Table rows: the summed head vocabularies rounded up to
-    /// `make_ngram_vocab_size_divisible_by`.
-    pub(crate) padded_vocab_size: u64,
-}
-
-impl NgramHasher {
-    /// `table_rows` is the size of the n-gram table the checkpoint stores.
-    /// Every head vocabulary is a row range of it, so the prime search stops
-    /// as soon as the heads can no longer fit: the search is otherwise driven
-    /// by config values alone.
-    pub(crate) fn new(
-        config: &ResolvedQwen4ExpConfig,
-        ple_layer_index: usize,
-        table_rows: u64,
-    ) -> Result<Self, String> {
+impl From<&ResolvedQwen4ExpConfig> for NgramConfig {
+    fn from(config: &ResolvedQwen4ExpConfig) -> Self {
         let raw = &config.raw;
-        let eos_token_id = config
-            .eos_token_id
-            .ok_or_else(|| "Qwen4-Exp PLE needs eos_token_id".to_string())?;
-        let ngram_heads = config.ngram_heads();
-        let too_large = || {
-            format!(
-                "Qwen4-Exp PLE layer {ple_layer_index}: ngram_vocab_size_base {} with {ngram_heads} \
-                 n-gram heads per layer derives a table larger than the {table_rows} rows the \
-                 checkpoint stores",
-                raw.ngram_vocab_size_base
-            )
-        };
-
-        let first_head = ple_layer_index
-            .checked_mul(ngram_heads)
-            .ok_or_else(too_large)?;
-        let mut head_vocab_sizes = Vec::new();
-        let mut head_offsets = Vec::new();
-        let mut total: u64 = 0;
-        let mut prime = raw.ngram_vocab_size_base - 1;
-        for global_head in 0..first_head + ngram_heads {
-            prime = next_prime_within(prime, table_rows).ok_or_else(too_large)?;
-            if global_head < first_head {
-                continue;
-            }
-            head_vocab_sizes.push(prime as i64);
-            head_offsets.push(total as i64);
-            total = total
-                .checked_add(prime)
-                .filter(|&total| total <= table_rows)
-                .ok_or_else(too_large)?;
-        }
-        let divisor = raw.make_ngram_vocab_size_divisible_by;
-        let padded_vocab_size = total
-            .div_ceil(divisor)
-            .checked_mul(divisor)
-            .ok_or_else(too_large)?;
-
-        let multiplier_max = (i64::MAX as u64) / (raw.vocab_size as u64).max(1);
-        let half_bound = (multiplier_max / 2).max(1);
-        let base_seed = raw
-            .seed
-            .wrapping_add(LAYER_SEED_PRIME.wrapping_mul(ple_layer_index as u64));
-        let multipliers = (0..raw.ngram_size as u64)
-            .map(|index| {
-                let value = base_seed.wrapping_add(SPLITMIX_GAMMA.wrapping_mul(index + 1));
-                (2 * (splitmix64(value) % half_bound) + 1) as i64
-            })
-            .collect();
-
-        Ok(Self {
+        Self {
             ngram_size: raw.ngram_size,
             heads_per_ngram: raw.heads_per_ngram,
-            eos_token_id,
-            multipliers,
-            head_vocab_sizes,
-            head_offsets,
-            padded_vocab_size,
-        })
-    }
-
-    pub(crate) fn context_len(&self) -> usize {
-        self.ngram_size - 1
-    }
-
-    pub(crate) fn ngram_heads(&self) -> usize {
-        self.context_len() * self.heads_per_ngram
-    }
-
-    pub(crate) fn initial_context(&self) -> Vec<i64> {
-        vec![self.eos_token_id; self.context_len()]
-    }
-
-    /// Table ids `[tokens.len() * ngram_heads]` for `tokens` following
-    /// `context`, and the context to carry into the next call.
-    ///
-    /// A token sees the previous `s` tokens only when no EOS sits between
-    /// them; the EOS itself still belongs to the segment it closes.
-    pub(crate) fn ids(&self, context: &[i64], tokens: &[i64]) -> (Vec<i64>, Vec<i64>) {
-        let history: Vec<i64> = context.iter().chain(tokens).copied().collect();
-        let mut previous_eos = Vec::with_capacity(history.len());
-        let mut last_eos: i64 = -1;
-        for (position, &token) in history.iter().enumerate() {
-            previous_eos.push(last_eos);
-            if token == self.eos_token_id {
-                last_eos = position as i64;
-            }
+            ngram_vocab_size_base: raw.ngram_vocab_size_base,
+            make_ngram_vocab_size_divisible_by: raw.make_ngram_vocab_size_divisible_by,
+            vocab_size: raw.vocab_size,
+            seed: raw.seed,
+            eos_token_id: config.eos_token_id,
         }
-
-        let mut ids = Vec::with_capacity(tokens.len() * self.ngram_heads());
-        for position in context.len()..history.len() {
-            let position_in_segment = position as i64 - (previous_eos[position] + 1);
-            let shifted = |shift: usize| {
-                if position_in_segment >= shift as i64 {
-                    history[position - shift]
-                } else {
-                    self.eos_token_id
-                }
-            };
-            for order in 2..=self.ngram_size {
-                let mut mixed = shifted(0).wrapping_mul(self.multipliers[0]);
-                for (offset, multiplier) in self.multipliers.iter().enumerate().take(order).skip(1)
-                {
-                    mixed ^= shifted(offset).wrapping_mul(*multiplier);
-                }
-                let first_head = (order - 2) * self.heads_per_ngram;
-                for head in first_head..first_head + self.heads_per_ngram {
-                    ids.push(
-                        mixed.rem_euclid(self.head_vocab_sizes[head]) + self.head_offsets[head],
-                    );
-                }
-            }
-        }
-        let keep = history.len() - self.context_len();
-        (ids, history[keep..].to_vec())
     }
 }
 
