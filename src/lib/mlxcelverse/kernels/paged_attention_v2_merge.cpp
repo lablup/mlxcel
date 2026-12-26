@@ -320,7 +320,7 @@ std::vector<mlx::core::array> paged_attention_merge_states(
         template_args,
         std::nullopt,
         false,
-        {});
+        mlx::core::StreamOrDevice{});
 }
 
 } // namespace mlxcel::turbo

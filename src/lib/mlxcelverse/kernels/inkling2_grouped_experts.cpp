@@ -265,7 +265,7 @@ mlx::core::array inkling2_grouped_expert_qmv(
         {{"BITS", bits}, {"GS", group_size}, {"P", values_per_lane}, {"HAS_SCALE", global_scale.has_value()}},
         std::nullopt,
         false,
-        {});
+        mlx::core::StreamOrDevice{});
     return outputs[0];
 }
 

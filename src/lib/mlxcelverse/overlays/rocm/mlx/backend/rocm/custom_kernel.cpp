@@ -224,7 +224,12 @@ CustomKernelFunction hip_kernel(
                  template_args = {},
              std::optional<float> init_value = std::nullopt,
              bool /*ensure_row_contiguous_unused*/ = false,
+             const std::vector<std::string>& struct_arguments = {},
              StreamOrDevice s_ = {}) {
+    if (!struct_arguments.empty()) {
+      throw std::invalid_argument(
+          "[hip_kernel] struct arguments are not supported on ROCm.");
+    }
     if (inputs.size() != input_names.size()) {
       std::ostringstream msg;
       msg << "[custom_kernel] Expected `inputs` to have size "
@@ -288,6 +293,7 @@ CustomKernelFunction hip_kernel(
             false,
             shared_memory,
             CompileOptions::Data{},
+            std::vector<std::string>{},
             output_input_aliases),
         std::move(inputs));
   };

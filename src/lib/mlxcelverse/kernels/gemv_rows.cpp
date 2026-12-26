@@ -474,7 +474,7 @@ mlx::core::array gemv_rows(const mlx::core::array& x, const mlx::core::array& w)
             template_args,
             std::nullopt,
             false,
-            {});
+            mlx::core::StreamOrDevice{});
         return std::move(outputs[0]);
     }
     auto& kernel =
@@ -494,7 +494,7 @@ mlx::core::array gemv_rows(const mlx::core::array& x, const mlx::core::array& w)
         template_args,
         std::nullopt,
         false,
-        {});
+        mlx::core::StreamOrDevice{});
     return std::move(outputs[0]);
 }
 

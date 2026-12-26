@@ -1,5 +1,5 @@
 // Copyright © 2026 Apple Inc.
-// Modified from upstream MLX 81ba1c6a mlx/backend/cuda/quantized/qmm/qmm_naive.cu
+// Modified from upstream MLX de54280a69d82dbdb0e7394b696773e7961317cc mlx/backend/cuda/quantized/qmm/qmm_naive.cu
 // Patched by mlxcel (lablup/mlxcel#1541): size the CTA tile against the
 // device's real per-block shared-memory budget instead of a shape rule
 // standing in for one, opt into a larger dynamic shared-memory maximum when
@@ -58,7 +58,7 @@
 //     (lablup/mlxcel#3495). `qmm_naive_kernel` reads only the batch
 //     `b_batch = rhs_indices[l_coord]` of `B`, `S` and `Z`.
 //
-// Everything else is byte-identical upstream at the current pin (81ba1c6a).
+// Everything else is byte-identical upstream at the current pin (de54280a).
 
 #include "mlx/backend/cuda/device/qmm_naive.cuh"
 
@@ -308,8 +308,11 @@ void qmm_naive(
   // while the tile shape reaches the compiler only through the kernel name. A
   // module cached under a name that does not pin tile_n would be handed back
   // with no kernel matching the requested instantiation.
+  // The revision is there for the same reason: r2 is the kernel that takes
+  // `batch_offset` (ml-explore/mlx#4853), and a cached module from before it
+  // would read the wrong arguments.
   std::string module_name = fmt::format(
-      "qmm_naive_{}_t{}_{}_{}_m{}_n{}_b{}_g{}_{}",
+      "qmm_naive_r2_{}_t{}_{}_{}_m{}_n{}_b{}_g{}_{}",
       cc_major >= 8 ? "sm80" : (volta_tc ? "sm70" : "scalar"),
       transpose ? "n" : "t",
       has_k_residue ? "residue" : "aligned",
@@ -341,37 +344,9 @@ void qmm_naive(
         false, jit_source_qmm_naive, std::vector{kernel_name});
   });
 
-  // [mlxcel] Gathered, grid.z slice `l` reads expert `rhs_indices[l]` of the
-  // stacks, so they count for `rhs_indices.size()` experts; a plain quantized
-  // matmul reads them whole (lablup/mlxcel#3495).
-  auto set_stack = [&](const array& stack) {
-    if (rhs_indices) {
-      cu::set_input_stack_rows_read(encoder, stack, rhs_indices->size());
-    } else {
-      encoder.set_input_array(stack);
-    }
-  };
-  encoder.set_input_array(x);
-  set_stack(w);
-  set_stack(scales);
-  if (biases) {
-    set_stack(*biases);
-  }
-  if (global_scale) {
-    encoder.set_input_array(*global_scale);
-  }
-  if (lhs_indices) {
-    encoder.set_input_array(*lhs_indices);
-  }
-  if (rhs_indices) {
-    encoder.set_input_array(*rhs_indices);
-  }
-  encoder.set_output_array(out);
-
   dim3 num_blocks{
       uint32_t(cute::ceil_div(m, cute::size<0>(cta_tiler))),
-      uint32_t(cute::ceil_div(n, cute::size<1>(cta_tiler))),
-      uint32_t(l)};
+      uint32_t(cute::ceil_div(n, cute::size<1>(cta_tiler)))};
   dim3 block_dims{uint32_t(cute::size(cu::make_tiled_mma(cta_tiler)))};
 
   auto [sA_layout, sB_layout] = cu::make_smem_layouts(cta_tiler);
@@ -408,25 +383,58 @@ void qmm_naive(
     trace_kernel_occupancy(kernel, kernel_name, tile, block_dims.x, smem_bytes);
   });
 
-  encoder.add_kernel_node_ex(
-      kernel,
-      num_blocks,
-      block_dims,
-      {},
-      smem_bytes,
-      gpu_ptr<void>(x),
-      gpu_ptr<void>(w),
-      gpu_ptr<void>(scales),
-      biases ? gpu_ptr<void>(*biases) : nullptr,
-      global_scale ? gpu_ptr<void>(*global_scale) : nullptr,
-      lhs_indices ? gpu_ptr<void>(*lhs_indices) : nullptr,
-      rhs_indices ? gpu_ptr<void>(*rhs_indices) : nullptr,
-      gpu_ptr<void>(out),
-      m,
-      n,
-      k,
-      l,
-      broadcast_b);
+  // [mlxcel #3495] Gathered, grid.z slice `l` reads expert `rhs_indices[l]` of
+  // the stacks, so one launch counts them for its `batch_size` experts; a plain
+  // quantized matmul reads them whole.
+  constexpr int max_grid_z = 65535;
+  for (int batch_offset = 0; batch_offset < l;) {
+    int batch_size = std::min(l - batch_offset, max_grid_z);
+    num_blocks.z = batch_size;
+    auto set_stack = [&](const array& stack) {
+      if (rhs_indices) {
+        cu::set_input_stack_rows_read(encoder, stack, batch_size);
+      } else {
+        encoder.set_input_array(stack);
+      }
+    };
+    encoder.set_input_array(x);
+    set_stack(w);
+    set_stack(scales);
+    if (biases) {
+      set_stack(*biases);
+    }
+    if (global_scale) {
+      encoder.set_input_array(*global_scale);
+    }
+    if (lhs_indices) {
+      encoder.set_input_array(*lhs_indices);
+    }
+    if (rhs_indices) {
+      encoder.set_input_array(*rhs_indices);
+    }
+    encoder.set_output_array(out);
+    encoder.add_kernel_node_ex(
+        kernel,
+        num_blocks,
+        block_dims,
+        {},
+        smem_bytes,
+        gpu_ptr<void>(x),
+        gpu_ptr<void>(w),
+        gpu_ptr<void>(scales),
+        biases ? gpu_ptr<void>(*biases) : nullptr,
+        global_scale ? gpu_ptr<void>(*global_scale) : nullptr,
+        lhs_indices ? gpu_ptr<void>(*lhs_indices) : nullptr,
+        rhs_indices ? gpu_ptr<void>(*rhs_indices) : nullptr,
+        gpu_ptr<void>(out),
+        m,
+        n,
+        k,
+        l,
+        batch_offset,
+        broadcast_b);
+    batch_offset += batch_size;
+  }
 }
 
 } // namespace mlx::core

@@ -535,7 +535,7 @@ std::vector<mlx::core::array> fused_rope_qk_append(
         template_args,
         std::nullopt,
         false,
-        {});
+        mlx::core::StreamOrDevice{});
 }
 
 } // namespace mlxcel::turbo

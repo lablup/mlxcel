@@ -19,7 +19,7 @@
 // kernel choice, so a plane with one group per row is not refused
 // (lablup/mlxcel#4173).
 //
-// Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/quantized/quantized.cpp
+// Modified from upstream MLX de54280a69d82dbdb0e7394b696773e7961317cc mlx/backend/cuda/quantized/quantized.cpp
 //
 // Between 81ba1c6a and 59d600b5e upstream touched this file in
 // ml-explore/mlx#4507, plumbing `global_scale` into GatherQMM::eval_gpu for
@@ -332,6 +332,10 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     return;
   }
 
+  if (mode_ == QuantizationMode::Fp8) {
+    throw std::runtime_error("[quantized_matmul] fp8 is not supported");
+  }
+
   // Ensure row-contiguous inputs so that all dispatch paths can accept them.
   // Without this, 3D batched weights (e.g. MLA embed_q [heads, latent, packed])
   // may be non-contiguous after reshape/transpose and get rejected by every
@@ -341,8 +345,11 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   array scales =
       with_dense_strides(ensure_row_contiguous(inputs[2], encoder, s));
   std::optional<array> biases;
-  if (inputs.size() > 3) {
+  std::optional<array> global_scale;
+  if (mode_ == QuantizationMode::Affine) {
     biases = with_dense_strides(ensure_row_contiguous(inputs[3], encoder, s));
+  } else if (inputs.size() == 4) {
+    global_scale = ensure_row_contiguous(inputs[3], encoder, s);
   }
 
   auto supports = [&](auto&& f) {
@@ -358,10 +365,12 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         mode_,
         encoder.device());
   };
-  bool can_use_qmm_sm90 = supports(supports_qmm_sm90);
-  bool can_use_qmm_sm80 = supports(supports_qmm_sm80);
+  bool can_use_qmm_sm90 =
+      !global_scale.has_value() && supports(supports_qmm_sm90);
+  bool can_use_qmm_sm80 =
+      !global_scale.has_value() && supports(supports_qmm_sm80);
   bool can_use_qmm_naive = supports(supports_qmm_naive);
-  bool can_use_fp_qmv = supports(supports_fp_qmv);
+  bool can_use_fp_qmv = !global_scale.has_value() && supports(supports_fp_qmv);
   bool can_use_qmv = supports(supports_qmv) || can_use_fp_qmv;
 
   int M = out.ndim() > 1 ? out.shape(-2) : 1;
@@ -687,7 +696,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
               w,
               scales,
               biases,
-              std::nullopt,
+              global_scale,
               std::nullopt,
               std::nullopt,
               oc,
@@ -715,7 +724,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
                 w,
                 scales,
                 biases,
-                std::nullopt,
+                global_scale,
                 oc,
                 bits_,
                 group_size_,
@@ -812,6 +821,10 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
     encoder.add_temporary(zero);
     fill_gpu(zero, out, s);
     return;
+  }
+
+  if (mode_ == QuantizationMode::Fp8) {
+    throw std::runtime_error("[quantized_matmul] fp8 is not supported");
   }
 
   array x = ensure_row_contiguous(inputs[0], encoder, s);
@@ -960,6 +973,7 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
         /* lda */ K,
         /* b_transposed */ true,
         /* ldb */ K,
+        /* b_batch_stride */ static_cast<int64_t>(N) * K,
         /* group_count */ E,
         x,
         w_t,
@@ -1125,6 +1139,11 @@ void fast::Quantize::eval_gpu(
     }
     return;
   }
+
+  if (mode_ == QuantizationMode::Fp8) {
+    throw std::runtime_error("[quantized_matmul] fp8 is not supported");
+  }
+
   if (dequantize_) {
     auto wq = ensure_row_contiguous(inputs[0], enc, s);
     auto scales = ensure_row_contiguous(inputs[1], enc, s);

@@ -464,7 +464,7 @@ std::vector<mlx::core::array> fused_add_rms_norm(
         template_args,
         std::nullopt,
         false,
-        {});
+        mlx::core::StreamOrDevice{});
 }
 
 } // namespace mlxcel::turbo

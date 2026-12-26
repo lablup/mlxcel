@@ -20,9 +20,10 @@
 //! `src/lib/mlxcelverse/CMakeLists.txt`): an op count, and a byte count. Both come
 //! from a per-architecture table (`get_graph_limits`, `device.cpp:181-202`),
 //! overridable through `MLX_MAX_OPS_PER_BUFFER` and `MLX_MAX_MB_PER_BUFFER`.
-//! Compute capability 12.1 (DGX Spark / GB10) is given 20 ops and 25 "MB", the
+//! Compute capability 12.1 (DGX Spark / GB10) is given 100 ops and 25 "MB", the
 //! tightest byte budget in the table; consumer Blackwell (12.0), H100 and B200
-//! get 100 ops and 1000 "MB".
+//! get 100 ops and 1000 "MB". The op budget was 20 until ml-explore/mlx#5027
+//! (pinned 2026-12-26), and every measurement below was taken against 20.
 //!
 //! The byte counter is not bytes. `set_input_array` (`device.cpp:228`) adds
 //! `array::data_size()` for every input, and `data_size` is an element count

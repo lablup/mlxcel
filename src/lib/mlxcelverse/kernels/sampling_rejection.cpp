@@ -886,7 +886,7 @@ RejectionSampleResult rejection_sample(
         template_args,
         std::nullopt,
         false,
-        {});
+        mlx::core::StreamOrDevice{});
 
     return RejectionSampleResult{results[0], results[1], results[2]};
 }

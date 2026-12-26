@@ -220,7 +220,7 @@ mlx::core::array row_invariant_matvec(
              {"SPLIT", kSplitGroups}},
             std::nullopt,
             false,
-            {});
+            mlx::core::StreamOrDevice{});
         return std::move(outputs[0]);
     }
     auto& kernel =
@@ -239,7 +239,7 @@ mlx::core::array row_invariant_matvec(
         {{"T", x.dtype()}, {"WT", w.dtype()}, {"OT", output_dtype}, {"ROWS", M}, {"NO", NO}},
         std::nullopt,
         false,
-        {});
+        mlx::core::StreamOrDevice{});
     return std::move(outputs[0]);
 }
 

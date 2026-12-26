@@ -24,17 +24,24 @@
 //! 128-token prompt on a 128-expert top-8 model (1024 pairs) took about twice
 //! as long to prefill as a 127-token one. The default for these affine cases is now 22.
 //!
-//! Which path ran is read from the bits. Below the threshold a sorted gather
-//! must equal the same gather unsorted (`right_sorted_` only selects the
-//! grouped path, so the unsorted call runs the same per-pair kernel over the
-//! same rows). From the threshold it must equal the float grouped GEMM over
+//! Which path ran is read from the allocator. The grouped path dequantizes
+//! the whole `[E, N, K]` stack into a temporary in the activation dtype, so
+//! the peak active memory of the sorted gather rises by at least that much
+//! above the output; the per-pair kernels allocate only the output. The bits
+//! check the verdict where they can: below the threshold a sorted gather must
+//! equal the same gather unsorted (`right_sorted_` only selects the grouped
+//! path, so the unsorted call runs the same per-pair kernel over the same
+//! rows), and from the threshold it must equal the float grouped GEMM over
 //! the dequantized stack (`gather_mm` with sorted indices, the
-//! `cutlass_grouped_gemm_unaligned` call the fast path makes). Each case first
-//! checks that the two references differ, so a match identifies the path.
-//! The cases are affine. On an `mxfp4` stack (E = 8, N = 320, K = 256 and
-//! 2048) the per-pair and grouped results came out bit-identical, so the bits
-//! cannot name the path there. Sorted block-float gathers eligible for the
-//! tiled RHS kernel on sm_121 have their own crossover (#3757).
+//! `cutlass_grouped_gemm_unaligned` call the fast path makes). That works
+//! only when the two references differ. Since the MLX pin of #4473, the
+//! per-pair `qmm_sm80` (N a multiple of 128, here N = 256) gives the same bits
+//! as the grouped GEMM, so only the allocator names the path there; N = 704
+//! (`gather_qmv` / `qmm_naive`) still differs in the bits. The cases are
+//! affine. On an `mxfp4` stack (E = 8, N = 320, K = 256 and 2048) the
+//! per-pair and grouped results also came out bit-identical. Sorted
+//! block-float gathers eligible for the tiled RHS kernel on sm_121 have their
+//! own crossover (#3757).
 //!
 //! Needs a CUDA default device; skips otherwise, and when either
 //! `MLXCEL_GATHER_QMM_GROUPED` or `MLXCEL_GATHER_QMM_GROUPED_MIN_ROWS` is set
@@ -60,6 +67,7 @@ struct Stack {
     scales: UniquePtr<MlxArray>,
     biases: UniquePtr<MlxArray>,
     bits: i32,
+    n: i32,
 }
 
 /// An affine `[experts, n, k]` stack, group size 64.
@@ -71,6 +79,7 @@ fn quantize_stack(experts: i32, n: i32, k: i32, bits: i32) -> Stack {
         scales: quantized_weights_scales(&q),
         biases: quantized_weights_biases(&q),
         bits,
+        n,
     };
     eval(&stack.w);
     eval(&stack.scales);
@@ -136,7 +145,8 @@ enum Path {
 }
 
 /// Run a sorted gather of `pairs` one-row pairs against an `experts`-deep
-/// stack and report which path produced its bits. `owner(i)` is the expert of
+/// stack and report which path ran, from its peak memory, checked against
+/// its bits where the two references differ. `owner(i)` is the expert of
 /// sorted pair `i` and must be non-decreasing.
 fn path_taken(
     s: &Stack,
@@ -155,14 +165,50 @@ fn path_taken(
     let rhs = from_slice_u32(&idx, &[pairs]);
     let x = randn(&[pairs, 1, k], seed);
     eval(&x);
+    eval(&rhs);
     let per_pair = gather(&x, s, &rhs, false);
     let grouped = grouped_reference(&x, s, &rhs);
+    let n = s.n;
+
+    // The grouped path's dequantized [E, N, K] bf16 temporary; the output is
+    // pairs * N bf16 on either path, far below it for every case here.
+    let stack_bytes = 2 * experts as u64 * n as u64 * k as u64;
+    let out_bytes = 2 * pairs as u64 * n as u64;
     assert!(
-        !same(&per_pair, &grouped),
-        "E={experts} B={pairs} bits={}: the per-pair and grouped references agree bit \
-         for bit, so this input cannot tell the paths apart",
-        s.bits
+        out_bytes * 4 < stack_bytes,
+        "E={experts} B={pairs}: the output is too large for the peak to name the path"
     );
+    // The references' temporaries (one is a dequantized stack of the same
+    // size) are released only once the GPU is done with them; without the
+    // wait they are freed during the gather and hide its allocation.
+    crate::synchronize_default();
+    let before = crate::memory::active_memory();
+    crate::memory::reset_peak_memory();
+    let out = gather(&x, s, &rhs, true);
+    let rise = crate::memory::peak_memory().saturating_sub(before);
+    let by_memory = if rise >= stack_bytes {
+        Path::Grouped
+    } else {
+        assert!(
+            rise < stack_bytes / 2,
+            "E={experts} B={pairs} bits={}: peak rose {rise} bytes, between the output \
+             ({out_bytes}) and the dequantized stack ({stack_bytes})",
+            s.bits
+        );
+        Path::PerPair
+    };
+
+    if same(&per_pair, &grouped) {
+        // The bits cannot name the path (qmm_sm80 per pair); the sorted gather
+        // must still match both.
+        assert!(
+            same(&out, &per_pair),
+            "E={experts} B={pairs} bits={}: the sorted gather differs from both references, \
+             which agree with each other",
+            s.bits
+        );
+        return by_memory;
+    }
     let close = allclose(
         &astype(&per_pair, dtype::FLOAT32),
         &astype(&grouped, dtype::FLOAT32),
@@ -175,8 +221,7 @@ fn path_taken(
         "E={experts} B={pairs} bits={}: the two references disagree beyond rounding",
         s.bits
     );
-    let out = gather(&x, s, &rhs, true);
-    if same(&out, &per_pair) {
+    let by_bits = if same(&out, &per_pair) {
         Path::PerPair
     } else if same(&out, &grouped) {
         Path::Grouped
@@ -186,7 +231,14 @@ fn path_taken(
              nor the grouped reference",
             s.bits
         )
-    }
+    };
+    assert_eq!(
+        by_memory, by_bits,
+        "E={experts} B={pairs} bits={}: peak memory (rise {rise} bytes, stack \
+         {stack_bytes}) and bits disagree on the path",
+        s.bits
+    );
+    by_bits
 }
 
 fn skip() -> bool {

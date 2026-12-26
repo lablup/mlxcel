@@ -421,7 +421,7 @@ mlx::core::array launch(
         ta,
         std::nullopt,
         false,
-        {});
+        mlx::core::StreamOrDevice{});
 
     auto& merge = *kernels().merge;
     auto merged = merge(
@@ -433,7 +433,7 @@ mlx::core::array launch(
         {{"T", T}, {"R", R}},
         std::nullopt,
         false,
-        {});
+        mlx::core::StreamOrDevice{});
     return merged[0];
 }
 

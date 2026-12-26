@@ -1,5 +1,5 @@
 // Copyright © 2025 Apple Inc.
-// Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/gemms/gemv.cu
+// Modified from upstream MLX de54280a69d82dbdb0e7394b696773e7961317cc mlx/backend/cuda/gemms/gemv.cu
 // Patched by mlxcel: a direct one-row-per-CTA kernel for 16-bit vectors
 // against wide weights (gemv_direct), after FlashInfer's DirectDenseGemmKernel.
 // Also tensor-core skinny GEMMs for 2 to 8 rows (gemm_rows_cp, gemv_mma_rows).
@@ -114,7 +114,7 @@ __global__ void gemv_batched(
   if (batch_idx >= batch_size) {
     return;
   }
-  auto [vec_offset, mat_offset] = elem_to_loc(
+  auto [vec_offset, mat_offset] = elem_to_loc<int64_t>(
       batch_idx,
       batch_shape.data(),
       vec_batch_strides.data(),
@@ -152,7 +152,7 @@ __global__ void gemv_gather(
   }
   uint32_t index_mat, index_vec;
   if (index_batch_ndim > 1) {
-    auto [mat_idx_offset, vec_idx_offset] = elem_to_loc(
+    auto [mat_idx_offset, vec_idx_offset] = elem_to_loc<int64_t>(
         indices_idx,
         index_shape.data(),
         mat_index_strides.data(),
@@ -167,7 +167,7 @@ __global__ void gemv_gather(
 
   int64_t mat_offset;
   if (mat_batch_ndim > 1) {
-    mat_offset = elem_to_loc(
+    mat_offset = elem_to_loc<int64_t>(
         index_mat,
         mat_batch_shape.data(),
         mat_batch_strides.data(),
@@ -178,7 +178,7 @@ __global__ void gemv_gather(
 
   int64_t vec_offset;
   if (vec_batch_ndim > 1) {
-    vec_offset = elem_to_loc(
+    vec_offset = elem_to_loc<int64_t>(
         index_vec,
         vec_batch_shape.data(),
         vec_batch_strides.data(),

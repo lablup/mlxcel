@@ -1276,7 +1276,7 @@ mlx::core::array paged_decode_split(
             combine_args,
             std::nullopt,
             false,
-            {})[0];
+            mlx::core::StreamOrDevice{})[0];
     };
     const std::vector<mlx::core::array> ins = {
         q, k_pool, v_pool, indices, indptr, last_page_len, first_page_offset};
@@ -1342,13 +1342,13 @@ mlx::core::array paged_decode_split(
         if (tsplits == 1) {
             return (*direct)(
                 ins, {Shape{b, hq, 1, d}}, {q.dtype()}, grid, block, tcr_args,
-                std::nullopt, false, {})[0];
+                std::nullopt, false, mlx::core::StreamOrDevice{})[0];
         }
         auto parts = (*split_k)(
             ins,
             {Shape{b, hq, tsplits, d}, Shape{b, hq, tsplits, 2}},
             {mlx::core::float32, mlx::core::float32},
-            grid, block, tcr_args, std::nullopt, false, {});
+            grid, block, tcr_args, std::nullopt, false, mlx::core::StreamOrDevice{});
         return combine(parts[0], parts[1]);
     }
 
@@ -1372,7 +1372,7 @@ mlx::core::array paged_decode_split(
         split_args,
         std::nullopt,
         false,
-        {});
+        mlx::core::StreamOrDevice{});
     return combine(parts[0], parts[1]);
 }
 

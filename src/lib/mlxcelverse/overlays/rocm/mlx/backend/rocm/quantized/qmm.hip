@@ -3685,6 +3685,10 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto& d = rocm::device(s.device);
   auto& enc = d.get_command_encoder(s);
 
+  if (mode_ == QuantizationMode::Fp8) {
+    throw std::runtime_error("[quantized_matmul] fp8 is not supported on ROCm");
+  }
+
   out.set_data(mlx::core::rocm::malloc_async(out.nbytes(), enc));
 
   const int64_t padded_stride = mode_ == QuantizationMode::Affine &&
@@ -3700,13 +3704,13 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   if (has_bias) {
     biases = ensure_row_contiguous_matrix(inputs[3], enc, s);
   }
-  // mlxcelverse: MLX's quantized_matmul gives a non-affine mode no fourth
-  // input; an NVFP4 global scale is applied after the matmul by the caller
-  // (GatherQMM takes it per expert). Refuse one rather than drop it.
+  // mlxcelverse: a fourth input of a non-affine mode is an NVFP4 global scale
+  // (ml-explore/mlx#5066). This kernel does not apply one, so refuse it rather
+  // than drop it; GatherQMM takes one per expert.
   if (mode_ != QuantizationMode::Affine && inputs.size() > 3) {
     throw std::runtime_error(
-        "[QuantizedMatmul::eval_gpu] unexpected extra input for a "
-        "non-affine mode");
+        "[QuantizedMatmul::eval_gpu] a global scale is not supported on "
+        "ROCm");
   }
   if (mode_ == QuantizationMode::Nvfp4) {
     // A non-transposed weight is quantized along N, so K is unconstrained.
@@ -6757,6 +6761,9 @@ __global__ void moe_group_scatter_kernel(
 } // namespace rocm
 
 void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
+  if (mode_ == QuantizationMode::Fp8) {
+    throw std::runtime_error("[gather_qmm] fp8 is not supported on ROCm");
+  }
   auto& s = stream();
   auto& d = rocm::device(s.device);
   auto& enc = d.get_command_encoder(s);

@@ -131,6 +131,6 @@ mlx::core::array turbo_packed_attention(
          {"QType",q.dtype()},{"KType",k.dtype()},{"HotType",hot.dtype()}};
     return kernel({q,k,kn,vp,vr,hot,cb,array(scale)}, {q.shape()}, {q.dtype()},
         {32,splits,b*hq}, {32,splits,1}, template_args,
-        std::nullopt, false, {})[0];
+        std::nullopt, false, mlx::core::StreamOrDevice{})[0];
 }
 } // namespace mlxcel::turbo
