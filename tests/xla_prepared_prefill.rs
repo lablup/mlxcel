@@ -801,9 +801,10 @@ fn mlx_to_vec_f32(array: &mlxcel_core::MlxArray) -> Vec<f32> {
 /// precision is not. The f32 arm keeps the strict 1e-3 absolute bound and is
 /// what catches a small masking difference. The default arm runs at the
 /// device's production precision (f16 contractions on cuda/hip/metal, f32 on
-/// `local-task`) with a bound scaled to each row's logit spread: on GB10 the
-/// f16 rounding is about 1e-3 to 5e-3 absolute against spreads of 2.6 to 6.2,
-/// while the #2789 mask bugs produced errors of 0.06 to 4.8.
+/// `local-task`) with a bound scaled to each row's logit spread. With matching
+/// post-scale inputs on GB10 (#4468), the largest absolute errors were 3.4e-6
+/// or less in f32 and 5.4e-3 or less in f16. Letting every row attend to the
+/// whole prompt instead broke both arms on 11 of 12 rows (up to 0.44).
 #[test]
 #[ignore = "requires the pinned IREE runtime and compiler"]
 fn local_task_gemma3_vlm_prefill_matches_mlx_mask() {
@@ -930,7 +931,12 @@ fn gemma3_vlm_prefill_parity_arm(
     let prompt = [2, 5, 7, 9, 9, 9, 9, 8, 5, 11, 12, 13];
     assert_eq!(prompt[3..7], [GEMMA3_IMAGE; 4]);
     let projected = scaled_values(4 * GEMMA3_HIDDEN, 41, 1.5);
-    let normalizer = (GEMMA3_HIDDEN as f64).sqrt() as f32;
+    // The XLA token graph and its host producer use sqrt(hidden) in f32.
+    // Since #4139 the MLX decoder multiplies *every* row by the bf16-rounded
+    // scale. Match the inputs to the two masks, not the raw embeddings:
+    // dividing just the image rows by the XLA scale left a 1.075e-3 error.
+    let xla_scale = (GEMMA3_HIDDEN as f64).sqrt() as f32;
+    let mlx_scale = 2.828125; // bf16(sqrt(8)), as in gemma3::embedding_scale
 
     let (model, _) = Gemma3Model::load(fixture.path()).expect("MLX Gemma 3 fixture");
     // Gemma 3's state is scheduler-owned, so the by-id forward runs over a
@@ -979,15 +985,18 @@ fn gemma3_vlm_prefill_parity_arm(
             .prefill_logits(&prepared)
             .expect("OpenXLA embeddings prefill");
 
-        // MLX: the model scales its input embeddings by sqrt(hidden), so the
-        // image rows go in divided by it, as `vision::merge` does.
-        let mut merged = raw_text.clone();
+        // MLX: undo the decoder multiply for both the scaled text and the
+        // unscaled projector output. Build the reference independently of XLA.
+        let mut merged = raw_text
+            .iter()
+            .map(|&value| value * xla_scale / mlx_scale)
+            .collect::<Vec<_>>();
         let mut image_row = 0;
         for (position, &id) in ids.iter().enumerate() {
             if id == GEMMA3_IMAGE {
                 let source = &projected[image_row * GEMMA3_HIDDEN..(image_row + 1) * GEMMA3_HIDDEN];
                 for (offset, value) in source.iter().enumerate() {
-                    merged[position * GEMMA3_HIDDEN + offset] = value / normalizer;
+                    merged[position * GEMMA3_HIDDEN + offset] = value / mlx_scale;
                 }
                 image_row += 1;
             }
