@@ -369,3 +369,45 @@ fn a_padded_cohort_prefill_matches_each_row_prefilled_alone() {
         }
     }
 }
+
+crate::models::cohort_last_row_harness::cohort_last_row_case!(gemma4_cohort_last_row, || {
+    build_synthetic_kv_shared_wrapper_with_window(WINDOW)
+});
+
+/// A masked cohort runs row by row: each row takes its own mask and its own
+/// position, and projects that one alone.
+#[test]
+fn gemma4_masked_cohort_last_row_runs_row_by_row() {
+    use crate::models::cohort_last_row_harness as harness;
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let make = || build_synthetic_kv_shared_wrapper_with_window(WINDOW);
+    let case = harness::Cohort {
+        masked: true,
+        projections: &[1, 1, 1],
+        ..harness::Cohort::PADDED
+    };
+    harness::assert_cohort_matches_single_rows(make, &case);
+}
+
+/// A `[1, L, L]` mask holds one mask for the whole batch, not a stack of the
+/// rows' own.
+#[test]
+fn a_masked_gemma4_batch_broadcasts_a_shared_mask() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    const LEN: i32 = 12;
+    let prompts: Vec<i32> = [ids(0..LEN), ids(3..LEN + 3)].concat();
+    let input = mlxcel_core::from_slice_i32(&prompts, &[2, LEN]);
+    let own = || mlxcel_core::utils::create_padded_prefill_mask(LEN, LEN, 0);
+    let run = |mask: &mlxcel_core::MlxArray| {
+        let model = ring();
+        let seqs = [1, 2].map(|row| SequenceId::from_raw(SEQ_BASE + 500 + row));
+        for seq in seqs {
+            model.prepare_sequence_state(seq);
+        }
+        let request = LayerStateForward::tokens(&input).with_mask(Some(mask));
+        to_vec_f32(&model.try_forward_rows(&seqs, request).expect("masked rows"))
+    };
+    let shared = run(&mlxcel_core::stack_owned(&[own()], 0));
+    let stacked = run(&mlxcel_core::stack_owned(&[own(), own()], 0));
+    assert_close(&shared, &stacked, "shared mask against one per row");
+}

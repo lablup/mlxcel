@@ -318,7 +318,7 @@ pub(crate) fn pad_embeddings(embeds: &MlxArray, padded_len: usize) -> UniquePtr<
 ///
 /// Used by: the `forward_last_logits*` defaults, Llama3Model::last_logits,
 /// Gemma4Model::logits_at, every `LanguageModel::last_row_logits`
-/// implementation
+/// implementation, [`select_rows`]
 pub fn logits_at_position(logits: &MlxArray, pos: usize) -> UniquePtr<MlxArray> {
     let shape = ffi::array_shape(logits);
     let batch = shape[0];
@@ -339,10 +339,98 @@ pub fn logits_at_position(logits: &MlxArray, pos: usize) -> UniquePtr<MlxArray> 
 /// Used by: every `LanguageModel::last_row_logits` implementation that
 /// threads the row through its forward
 pub fn select_row(hidden: UniquePtr<MlxArray>, row: Option<usize>) -> UniquePtr<MlxArray> {
-    match row {
-        Some(row) => logits_at_position(&hidden, row),
-        None => hidden,
+    select_rows(hidden, RowSelection::from(row))
+}
+
+/// The positions of a `[batch, seq_len, hidden]` hidden state that a forward
+/// projects through its LM head; see [`select_rows`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowSelection<'a> {
+    /// Every position: decode, scoring and verify forwards.
+    All,
+    /// One position, the same in every batch row.
+    Same(usize),
+    /// One position per batch row: row `r` keeps `positions[r]`.
+    PerRow(&'a [usize]),
+}
+
+impl RowSelection<'_> {
+    /// The one position every batch row keeps, or `None` when the rows keep
+    /// every position or different ones.
+    pub fn shared(self) -> Option<usize> {
+        match self {
+            Self::All => None,
+            Self::Same(pos) => Some(pos),
+            Self::PerRow(positions) => {
+                let (first, rest) = positions.split_first()?;
+                rest.iter().all(|pos| pos == first).then_some(*first)
+            }
+        }
     }
+
+    /// The position batch row `row` keeps, for a forward that runs a batch
+    /// row by row; `None` keeps every position.
+    pub fn for_row(self, row: usize) -> Option<usize> {
+        match self {
+            Self::All => None,
+            Self::Same(pos) => Some(pos),
+            Self::PerRow(positions) => Some(positions[row]),
+        }
+    }
+}
+
+impl From<Option<usize>> for RowSelection<'_> {
+    fn from(row: Option<usize>) -> Self {
+        row.map_or(Self::All, Self::Same)
+    }
+}
+
+/// The positions of a `[batch, seq_len, hidden]` hidden state a batched
+/// forward goes on to project: `[batch, seq_len, hidden]` unchanged for
+/// [`RowSelection::All`], `[batch, 1, hidden]` otherwise. `PerRow` positions
+/// that are all equal take the single slice of `Same`.
+///
+/// A server cohort prefill samples one position per row. Selecting it before
+/// the LM head skips a `[batch, seq_len, vocab]` tensor of which the
+/// scheduler would read `batch` rows. As with [`select_row`], everything after
+/// the call must act on each position independently.
+///
+/// Panics when `PerRow` does not hold one position per batch row.
+///
+/// Used by: [`select_row`], `Engine::prefill_cohort`, the batched forwards of
+/// Llama3Model (HeliumModel), Qwen3Model, ArceeModel, Inkling2Model,
+/// Qwen35Model and Gemma4Model
+pub fn select_rows(hidden: UniquePtr<MlxArray>, rows: RowSelection<'_>) -> UniquePtr<MlxArray> {
+    if let Some(pos) = rows.shared() {
+        if let RowSelection::PerRow(positions) = rows {
+            assert_one_position_per_row(&hidden, positions);
+        }
+        return logits_at_position(&hidden, pos);
+    }
+    let RowSelection::PerRow(positions) = rows else {
+        return hidden;
+    };
+    assert_one_position_per_row(&hidden, positions);
+    let width = ffi::array_shape(&hidden)[2];
+    let kept: Vec<UniquePtr<MlxArray>> = positions
+        .iter()
+        .enumerate()
+        .map(|(row, &pos)| {
+            let (row, pos) = (row as i32, pos as i32);
+            ffi::slice(&hidden, &[row, pos, 0], &[row + 1, pos + 1, width])
+        })
+        .collect();
+    let refs: Vec<&MlxArray> = kept.iter().map(|row| &**row).collect();
+    crate::concatenate_many(&refs, 0)
+}
+
+fn assert_one_position_per_row(hidden: &MlxArray, positions: &[usize]) {
+    let batch = ffi::array_shape(hidden)[0];
+    assert_eq!(
+        positions.len(),
+        batch as usize,
+        "select_rows needs one position per batch row"
+    );
 }
 
 /// [`LanguageModel::last_row_logits`] for a wrapper whose single-sequence
@@ -1304,22 +1392,6 @@ pub trait LanguageModel {
         false
     }
 
-    /// Whether a multi-row [`Self::forward_layer_state`] prefill honours
-    /// [`crate::cache::LayerStateForward::row_last_pos`] and returns
-    /// `[B, 1, vocab]` logits, row `r` at its own position.
-    ///
-    /// A batched-prefill cohort samples one position per row, so a family
-    /// that opts in skips the LM head over every other prompt position: at a
-    /// 262k vocabulary and 8 rows of 525 tokens that is a 2.2 GB logits
-    /// tensor the scheduler would read 8 rows of. A family that keeps the
-    /// default receives no `row_last_pos` and returns every position as
-    /// before.
-    ///
-    /// Used by: BatchScheduler batched prefill (`run_padded_batched_prefill`).
-    fn supports_cohort_last_row(&self) -> bool {
-        false
-    }
-
     /// Whether the batched-prefill planner may right-pad a cohort of
     /// different prompt lengths to one length.
     ///
@@ -1494,6 +1566,40 @@ pub trait LanguageModel {
         mask: Option<&MlxArray>,
     ) -> Result<UniquePtr<MlxArray>, String> {
         Ok(self.forward_batched_with_ids(input_ids, seq_ids, batch_caches, mask))
+    }
+
+    /// [`Self::try_forward_batched_with_ids`] for a prefill cohort that samples
+    /// one position per row: `[B, 1, vocab]` logits, row `r` at
+    /// `positions[r]`.
+    ///
+    /// A cohort samples one position per row, so a family that implements
+    /// this skips the LM head over every other prompt position (at a 128k
+    /// vocabulary, 16384 padded tokens are 3.9 GiB of logits). The body is
+    /// the family's batched forward with
+    /// [`RowSelection::PerRow`] handed to [`select_rows`] before the LM head;
+    /// a wrapper forwards the call to its inner model.
+    ///
+    /// `None`, the default, declines, and the engine then runs
+    /// [`Self::try_forward_batched_with_ids`] and selects the positions from
+    /// its logits. An implementation must decline before it changes any
+    /// cache, because the same rows are forwarded again. `Some(Err)` fails
+    /// every row of the cohort. `positions` holds one entry per row, each
+    /// inside the input.
+    ///
+    /// A scheduler-owned family does not need it: its positions arrive in
+    /// [`crate::cache::LayerStateForward::row_last_pos`].
+    ///
+    /// Used by: `Engine::prefill_cohort`.
+    fn forward_batched_last_rows(
+        &self,
+        input_ids: &MlxArray,
+        seq_ids: Option<&[SequenceId]>,
+        batch_caches: &mut [&mut [KVCache]],
+        mask: Option<&MlxArray>,
+        positions: &[usize],
+    ) -> Option<Result<UniquePtr<MlxArray>, String>> {
+        let _ = (input_ids, seq_ids, batch_caches, mask, positions);
+        None
     }
 
     /// Batched decode: process B sequences in one forward pass.
@@ -2547,6 +2653,58 @@ mod tests {
         ffi::eval(&logits);
 
         assert_eq!(ffi::array_shape(&logits), vec![1, 1, 4]);
+    }
+
+    /// A `[3, 4, 2]` hidden state whose value names its row and position.
+    fn numbered_hidden() -> UniquePtr<MlxArray> {
+        let values: Vec<f32> = (0..3)
+            .flat_map(|row| {
+                (0..4).flat_map(move |pos| [0.0, 0.5].map(|c| (row * 10 + pos) as f32 + c))
+            })
+            .collect();
+        ffi::from_slice_f32(&values, &[3, 4, 2])
+    }
+
+    fn selected(rows: RowSelection<'_>) -> (Vec<i32>, Vec<f32>) {
+        let out = select_rows(numbered_hidden(), rows);
+        (
+            ffi::array_shape(&out),
+            crate::utils::array_to_vec_f32(&crate::contiguous(&out, false)),
+        )
+    }
+
+    #[test]
+    fn select_rows_keeps_all_one_or_each_rows_position() {
+        let (shape, values) = selected(RowSelection::All);
+        assert_eq!((shape, values.len()), (vec![3, 4, 2], 24));
+        let same = (vec![3, 1, 2], vec![2.0, 2.5, 12.0, 12.5, 22.0, 22.5]);
+        assert_eq!(selected(RowSelection::Same(2)), same);
+        assert_eq!(selected(RowSelection::PerRow(&[2, 2, 2])), same);
+        assert_eq!(
+            selected(RowSelection::PerRow(&[3, 0, 1])),
+            (vec![3, 1, 2], vec![3.0, 3.5, 10.0, 10.5, 21.0, 21.5])
+        );
+        // The single-request selector is the first two variants.
+        assert_eq!(RowSelection::from(None), RowSelection::All);
+        assert_eq!(RowSelection::from(Some(2)), RowSelection::Same(2));
+    }
+
+    #[test]
+    #[should_panic(expected = "one position per batch row")]
+    fn select_rows_rejects_equal_positions_for_another_batch() {
+        let _ = select_rows(numbered_hidden(), RowSelection::PerRow(&[2, 2]));
+    }
+
+    #[test]
+    fn row_selection_names_the_shared_and_the_per_row_position() {
+        assert_eq!(RowSelection::All.shared(), None);
+        assert_eq!(RowSelection::Same(3).shared(), Some(3));
+        assert_eq!(RowSelection::PerRow(&[3, 3]).shared(), Some(3));
+        assert_eq!(RowSelection::PerRow(&[3, 1]).shared(), None);
+        assert_eq!(RowSelection::PerRow(&[]).shared(), None);
+        assert_eq!(RowSelection::All.for_row(1), None);
+        assert_eq!(RowSelection::Same(3).for_row(1), Some(3));
+        assert_eq!(RowSelection::PerRow(&[3, 1]).for_row(1), Some(1));
     }
 
     #[test]

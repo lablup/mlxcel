@@ -254,6 +254,18 @@ impl LanguageModel for Inkling2VlModel {
             .forward_batched_with_ids(input_ids, seq_ids, caches, mask)
     }
 
+    fn forward_batched_last_rows(
+        &self,
+        input_ids: &MlxArray,
+        seq_ids: Option<&[SequenceId]>,
+        batch_caches: &mut [&mut [KVCache]],
+        mask: Option<&MlxArray>,
+        positions: &[usize],
+    ) -> Option<Result<UniquePtr<MlxArray>, String>> {
+        self.text
+            .forward_batched_last_rows(input_ids, seq_ids, batch_caches, mask, positions)
+    }
+
     fn supports_batching(&self) -> bool {
         LanguageModel::supports_batching(&self.text)
     }

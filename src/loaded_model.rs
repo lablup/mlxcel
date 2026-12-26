@@ -810,6 +810,20 @@ impl LanguageModel for LoadedModel {
         )
     }
 
+    fn forward_batched_last_rows(
+        &self,
+        input_ids: &mlxcel_core::MlxArray,
+        seq_ids: Option<&[mlxcel_core::cache::SequenceId]>,
+        batch_caches: &mut [&mut [mlxcel_core::layers::KVCache]],
+        mask: Option<&mlxcel_core::MlxArray>,
+        positions: &[usize],
+    ) -> Option<Result<UniquePtr<mlxcel_core::MlxArray>, String>> {
+        delegate_language_model!(
+            self,
+            forward_batched_last_rows(input_ids, seq_ids, batch_caches, mask, positions)
+        )
+    }
+
     fn release_sequence_state_by_id(&self, seq_id: mlxcel_core::cache::SequenceId) {
         delegate_language_model!(self, release_sequence_state_by_id(seq_id))
     }
@@ -1032,10 +1046,6 @@ impl LanguageModel for LoadedModel {
 
     fn supports_batched_prefill(&self) -> bool {
         delegate_language_model!(self, supports_batched_prefill())
-    }
-
-    fn supports_cohort_last_row(&self) -> bool {
-        delegate_language_model!(self, supports_cohort_last_row())
     }
 
     fn supports_padded_cohort_prefill(&self) -> bool {

@@ -1781,3 +1781,54 @@ fn default_rope_unchanged() {
         &mlxcel_core::concatenate(&k_embed, &pass(&k), -1),
     );
 }
+
+/// [`two_layer_model`] with matrices of mixed sign: the ramps of the plain
+/// fixture give every prompt nearly the same logits, which would hide a
+/// selection of the wrong row.
+fn varied_two_layer_model() -> Qwen35Model {
+    let (mut weights, config) = two_layer_weights_and_config(8);
+    for (name, weight) in weights.iter_mut() {
+        let shape = mlxcel_core::array_shape(weight);
+        if shape.len() >= 2 {
+            let phase: u32 = name.bytes().map(u32::from).sum();
+            let len: i32 = shape.iter().product();
+            let values: Vec<f32> = (0..len)
+                .map(|i| ((i as f32 + phase as f32) * 1.7).sin() * 0.5)
+                .collect();
+            *weight = mlxcel_core::from_slice_f32(&values, &shape);
+        }
+    }
+    Qwen35Model::from_weights(&weights, &config).expect("varied synthetic Qwen 3.5 must build")
+}
+
+/// Qwen 3.5 batches rows of one length only, so its cohort has no pads. The
+/// masked cohort and the quantized KV mode run row by row, where each row must
+/// still take its own position.
+#[test]
+fn qwen35_cohort_last_row() {
+    use crate::models::cohort_last_row_harness as harness;
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let one_forward = harness::Cohort::UNPADDED;
+    harness::assert_cohort_matches_single_rows(varied_two_layer_model, &one_forward);
+    harness::assert_cohort_samples_each_position(varied_two_layer_model, &one_forward);
+
+    let masked = harness::Cohort {
+        masked: true,
+        projections: &[1, 1, 1],
+        ..harness::Cohort::UNPADDED
+    };
+    harness::assert_cohort_matches_single_rows(varied_two_layer_model, &masked);
+    harness::assert_cohort_samples_each_position(varied_two_layer_model, &masked);
+
+    let quantized = || {
+        let model = varied_two_layer_model();
+        model.set_kv_cache_layer_modes(vec![mlxcel_core::cache::KVCacheMode::Int8; 2]);
+        model
+    };
+    let row_by_row = harness::Cohort {
+        projections: &[1, 1, 1],
+        ..harness::Cohort::UNPADDED
+    };
+    harness::assert_cohort_matches_single_rows(quantized, &row_by_row);
+    harness::assert_cohort_samples_each_position(quantized, &row_by_row);
+}

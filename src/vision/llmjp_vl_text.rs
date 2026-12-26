@@ -181,6 +181,24 @@ impl LanguageModel for LlmJpTextModel {
         ))
     }
 
+    fn forward_batched_last_rows(
+        &self,
+        input_ids: &MlxArray,
+        seq_ids: Option<&[SequenceId]>,
+        batch_caches: &mut [&mut [KVCache]],
+        mask: Option<&MlxArray>,
+        positions: &[usize],
+    ) -> Option<Result<UniquePtr<MlxArray>, String>> {
+        on_text_model!(self, inner => LanguageModel::forward_batched_last_rows(
+            inner,
+            input_ids,
+            seq_ids,
+            batch_caches,
+            mask,
+            positions,
+        ))
+    }
+
     fn sequence_state_layout(&self) -> SequenceStateLayout {
         on_text_model!(self, inner => LanguageModel::sequence_state_layout(inner))
     }

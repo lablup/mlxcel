@@ -41,52 +41,110 @@ const EXPECTED_FULL_LOGITS: &[&str] = &[
     "NemotronParseVlmModel@src/models/nemotron_parse/runtime.rs",
 ];
 
-fn full_logits_impls(root: &Path) -> Vec<String> {
-    let needles = [
-        "impl LanguageModel for ",
-        "impl mlxcel_core::generate::LanguageModel for ",
-    ];
+/// Every `LanguageModel` implementation in the Rust files under `sources`
+/// (directories or files, relative to `root`), as `Type@path` and its body.
+/// A generic implementation (`impl<M: ..> LanguageModel for ..`) counts, also
+/// with its header over several lines; a test double inside a production file
+/// does not.
+pub(super) fn language_model_impls(root: &Path, sources: &[&str]) -> Vec<(String, String)> {
     let mut found = Vec::new();
-    for relative in ["src/models", "src/vision", "src/distributed"] {
-        visit_rs_files(&root.join(relative), &mut |path| {
-            let source = fs::read_to_string(path)
-                .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
-            let relative = relative_source_path(root, path);
-            let mut cursor = 0;
-            while let Some((start, needle)) = needles
-                .iter()
-                .filter_map(|needle| {
-                    source[cursor..]
-                        .find(needle)
-                        .map(|offset| (cursor + offset, *needle))
-                })
-                .min_by_key(|(offset, _)| *offset)
+    let mut scan = |path: &Path| {
+        let source =
+            fs::read_to_string(path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+        let relative = relative_source_path(root, path);
+        for (at, name) in source.match_indices("LanguageModel") {
+            let Some(start) = source[..at].rfind("\nimpl") else {
+                continue;
+            };
+            let head = &source[start..at];
+            let tail = &source[at + name.len()..];
+            let mut words = tail.split_whitespace();
+            if !tail.starts_with(char::is_whitespace)
+                || words.next() != Some("for")
+                || head.contains(['{', ';'])
+                || !head.ends_with([' ', '\n', ':'])
             {
-                let type_start = start + needle.len();
-                let open = source[type_start..]
-                    .find('{')
-                    .map(|offset| type_start + offset)
-                    .expect("impl body");
-                let type_name = source[type_start..open]
-                    .split_whitespace()
-                    .next()
-                    .expect("impl type");
-                let close = matching_brace(&source, open);
-                let block = &source[open + 1..close];
-                cursor = close + 1;
-                // A test double inside a production file is not a model.
-                let in_test_module = source[..start].contains("#[cfg(test)]\nmod ");
-                if !in_test_module
-                    && !block.contains("fn last_row_logits(")
-                    && !block.contains("fn forward_last_logits")
-                {
-                    found.push(format!("{type_name}@{relative}"));
-                }
+                continue;
             }
-        });
+            let type_name = words.next().expect("impl type");
+            let open = source[at..]
+                .find('{')
+                .map(|offset| at + offset)
+                .expect("impl body");
+            // `mod name;` in a test configuration is another file, and an
+            // inline module ends at the first brace in column 0.
+            let in_test_module = source[..start]
+                .split("#[cfg(test)]\nmod ")
+                .skip(1)
+                .any(|rest| {
+                    rest.lines().next().is_some_and(|line| line.ends_with('{'))
+                        && !rest.contains("\n}")
+                });
+            if !in_test_module {
+                let close = matching_brace(&source, open);
+                found.push((
+                    format!("{type_name}@{relative}"),
+                    source[open + 1..close].to_string(),
+                ));
+            }
+        }
+    };
+    for source in sources {
+        let path = root.join(source);
+        if path.is_dir() {
+            visit_rs_files(&path, &mut scan);
+        } else {
+            scan(&path);
+        }
     }
     found.sort();
     found
+}
+
+fn full_logits_impls(root: &Path) -> Vec<String> {
+    language_model_impls(root, &["src/models", "src/vision", "src/distributed"])
+        .into_iter()
+        .filter(|(_, block)| {
+            !block.contains("fn last_row_logits(") && !block.contains("fn forward_last_logits")
+        })
+        .map(|(key, _)| key)
+        .collect()
+}
+
+#[test]
+fn the_scan_finds_every_impl_header_and_skips_test_doubles() {
+    let dir = tempfile::tempdir().expect("temporary source tree");
+    let source = r#"// `impl LanguageModel for Comment {` is prose.
+use mlxcel_core::generate::LanguageModel;
+
+impl LanguageModel for Plain {
+    fn plain() {}
+}
+
+#[cfg(test)]
+mod early_tests {
+    impl LanguageModel for Indented {}
+}
+
+impl<M: LanguageModel + Send> mlxcel_core::generate::LanguageModel
+    for AfterTests<M>
+{
+    fn after() {}
+}
+
+impl NotALanguageModel for Other {}
+
+#[cfg(test)]
+mod tests {
+impl LanguageModel for Double {}
+}
+"#;
+    fs::write(dir.path().join("model.rs"), source).expect("write the source");
+    fs::write(dir.path().join("model_tests.rs"), source).expect("write the test file");
+    let found = language_model_impls(dir.path(), &["."]);
+    let keys: Vec<&str> = found.iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(keys, ["AfterTests<M>@model.rs", "Plain@model.rs"]);
+    assert!(found[0].1.contains("fn after()") && found[1].1.contains("fn plain()"));
 }
 
 #[test]

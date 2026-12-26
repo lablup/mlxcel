@@ -239,6 +239,29 @@ impl<M: LanguageModel> LanguageModel for Pooled<M> {
             .unwrap_or_else(|err| panic!("scheduler-owned batched forward: {err}"))
     }
 
+    fn forward_batched_last_rows(
+        &self,
+        input_ids: &MlxArray,
+        seq_ids: Option<&[SequenceId]>,
+        batch_caches: &mut [&mut [KVCache]],
+        mask: Option<&MlxArray>,
+        positions: &[usize],
+    ) -> Option<Result<UniquePtr<MlxArray>, String>> {
+        if !self.scheduler_owned {
+            return self.model.forward_batched_last_rows(
+                input_ids,
+                seq_ids,
+                batch_caches,
+                mask,
+                positions,
+            );
+        }
+        let request = LayerStateForward::tokens(input_ids)
+            .with_mask(mask)
+            .with_row_last_pos(Some(positions));
+        Some(self.try_forward_rows(seq_ids?, request))
+    }
+
     fn snapshot_sequence_state(
         &self,
         seq: SequenceId,
@@ -533,10 +556,6 @@ impl<M: LanguageModel> LanguageModel for Pooled<M> {
 
     fn supports_batched_prefill(&self) -> bool {
         self.model.supports_batched_prefill()
-    }
-
-    fn supports_cohort_last_row(&self) -> bool {
-        self.model.supports_cohort_last_row()
     }
 
     fn supports_padded_cohort_prefill(&self) -> bool {
