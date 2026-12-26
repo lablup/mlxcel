@@ -35,12 +35,14 @@ thread_local! {
     static PREFILL_FORWARDS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     /// A flag to set during the forward that brings the record to a length.
     static CANCEL_AT: RefCell<Option<(usize, Arc<AtomicBool>)>> = const { RefCell::new(None) };
-    /// Rows of every recorded head projection on this thread.
+    /// Positions of every recorded head projection on this thread.
     static PROJECTED_ROWS: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Record a projection of `rows` hidden rows through the LM head. Only
-/// Qwen 3.5 calls it.
+/// Record a projection of `rows` positions per batch row through the LM head.
+/// Every family with a batched prefill calls it: Qwen 3.5 and Gemma 4 for each
+/// head product, Llama 3 (Helium), Qwen 3, Arcee and Inkling 2 for the batched
+/// forward's.
 pub(crate) fn record_projected_rows(rows: i32) {
     PROJECTED_ROWS.with_borrow_mut(|seen| seen.push(rows));
 }

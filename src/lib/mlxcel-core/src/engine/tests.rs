@@ -981,6 +981,106 @@ fn prefill_cohort_covers_every_row() {
     ));
 }
 
+/// A cohort sampled at one position per row (#4477). `EchoModel` declines
+/// `forward_batched_last_rows` and returns every position, so the engine
+/// selects them; positions that do not fit the cohort are refused before any
+/// row advances, because the scheduler then prefills the rows one by one.
+#[test]
+fn prefill_cohort_selects_one_position_per_row_or_refuses_them() {
+    let mut engine = engine();
+    let ids = [(); 2].map(|()| engine.open(SequenceSpec::default()).unwrap());
+    let input = from_slice_i32(&[1, 2, 3, 4, 5, 0], &[2, 3]);
+    let refused: [&[usize]; 4] = [&[2], &[2, 1, 0], &[], &[2, 3]];
+    for positions in refused {
+        let err = engine
+            .prefill_cohort(&ids, &input, None, Some(positions))
+            .err()
+            .expect("positions that do not fit the cohort");
+        assert!(matches!(err, EngineError::Batch(_)), "{positions:?}: {err}");
+    }
+    assert_eq!(engine.model().batched_calls.get(), 0);
+    assert_eq!(ids.map(|id| seq_len(&engine, id)), [0, 0]);
+
+    let logits = engine
+        .prefill_cohort(&ids, &input, None, Some(&[2, 1]))
+        .unwrap();
+    assert_eq!(ffi::array_shape(&logits), vec![2, 1, 8]);
+    assert_eq!(argmax_rows(&crate::contiguous(&logits, false)), vec![3, 5]);
+    assert_eq!(engine.model().batched_calls.get(), 1);
+    assert_eq!(ids.map(|id| seq_len(&engine, id)), [3, 3]);
+}
+
+/// A model that takes `forward_batched_last_rows` is not forwarded a second
+/// time, and its error or an unexpected logits length fails the forward.
+#[test]
+fn prefill_cohort_runs_the_last_rows_hook_once() {
+    struct HookModel {
+        inner: EchoModel,
+        reply: fn(&MlxArray, &[usize]) -> Result<UniquePtr<MlxArray>, String>,
+    }
+    impl LanguageModel for HookModel {
+        fn forward(
+            &self,
+            input_ids: &MlxArray,
+            caches: &mut [KVCache],
+            mask: Option<&MlxArray>,
+        ) -> UniquePtr<MlxArray> {
+            self.inner.forward(input_ids, caches, mask)
+        }
+        fn forward_batched(
+            &self,
+            input_ids: &MlxArray,
+            batch_caches: &mut [&mut [KVCache]],
+            mask: Option<&MlxArray>,
+        ) -> UniquePtr<MlxArray> {
+            self.inner.forward_batched(input_ids, batch_caches, mask)
+        }
+        fn forward_batched_last_rows(
+            &self,
+            input_ids: &MlxArray,
+            _seq_ids: Option<&[SequenceId]>,
+            _batch_caches: &mut [&mut [KVCache]],
+            _mask: Option<&MlxArray>,
+            positions: &[usize],
+        ) -> Option<Result<UniquePtr<MlxArray>, String>> {
+            Some((self.reply)(input_ids, positions))
+        }
+        fn make_caches(&self) -> Vec<KVCache> {
+            self.inner.make_caches()
+        }
+        fn num_layers(&self) -> usize {
+            self.inner.num_layers()
+        }
+        fn eos_token_ids(&self) -> Vec<i32> {
+            self.inner.eos_token_ids()
+        }
+    }
+    let run = |reply| {
+        let inner = EchoModel::new();
+        let mut engine = Engine::with_capacity(HookModel { inner, reply }, 2);
+        let ids = [(); 2].map(|()| engine.open(SequenceSpec::default()).unwrap());
+        let input = from_slice_i32(&[1, 2, 3, 4, 5, 0], &[2, 3]);
+        let logits = engine.prefill_cohort(&ids, &input, None, Some(&[2, 1]));
+        assert_eq!(engine.model().inner.batched_calls.get(), 0);
+        logits.map(|logits| ffi::array_shape(&logits))
+    };
+    assert_eq!(
+        run(|_, positions| Ok(ffi::zeros(
+            &[positions.len() as i32, 1, 8],
+            crate::dtype::FLOAT32
+        ))),
+        Ok(vec![2, 1, 8])
+    );
+    assert_eq!(
+        run(|_, _| Err("stage refused".to_string())),
+        Err(EngineError::Forward("stage refused".to_string()))
+    );
+    assert!(matches!(
+        run(|_, _| Ok(ffi::zeros(&[2, 2, 8], crate::dtype::FLOAT32))),
+        Err(EngineError::Forward(_))
+    ));
+}
+
 /// The raw-completion client (#2176) runs the same open, prefill, first
 /// token, step and close sequence by hand-driven engine calls, over an
 /// owned model and over a borrowed one, and closes its sequence afterwards.

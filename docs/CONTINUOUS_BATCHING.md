@@ -571,6 +571,8 @@ Within a step the decode forward runs first (the replayed decode graph on CUDA w
 
 ### Bounding the batched-prefill transient (`--max-batch-prefill-tokens`)
 
+A batched prefill samples one position per row, and every family that supports it projects only that position through the LM head (#4477). The logits of a cohort are therefore `[B, 1, vocab]`, not `[B, L, vocab]`, and do not grow with the prompt length. What remains is the hidden states and, for some families, the mask described below.
+
 The `--kv-cache-budget` guard above bounds steady-state KV, not the transient a
 batched prefill allocates while it runs. When two or more cold prompts share one
 padded batched prefill, the path pads every row to the window's longest prompt

@@ -1169,3 +1169,8 @@ fn a_query_scale_alone_routes_around_the_fused_launchers() {
     let unscaled = with_beta("0");
     assert!(unscaled.query_scale.is_none() && unscaled.fused_rope_launchers_usable());
 }
+
+crate::models::cohort_last_row_harness::cohort_last_row_case!(llama3_cohort_last_row, || {
+    let args = parse_llama_config("");
+    Llama3Model::from_weights(&tiny_weights(&args), &args).unwrap()
+});

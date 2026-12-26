@@ -369,3 +369,22 @@ fn a_padded_cohort_prefill_matches_each_row_prefilled_alone() {
         }
     }
 }
+
+crate::models::cohort_last_row_harness::cohort_last_row_case!(gemma4_cohort_last_row, || {
+    build_synthetic_kv_shared_wrapper_with_window(WINDOW)
+});
+
+/// A masked cohort runs row by row: each row takes its own mask and its own
+/// position, and projects that one alone.
+#[test]
+fn gemma4_masked_cohort_last_row_runs_row_by_row() {
+    use crate::models::cohort_last_row_harness as harness;
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let make = || build_synthetic_kv_shared_wrapper_with_window(WINDOW);
+    let case = harness::Cohort {
+        masked: true,
+        projections: &[1, 1, 1],
+        ..harness::Cohort::PADDED
+    };
+    harness::assert_cohort_matches_single_rows(make, &case);
+}

@@ -61,3 +61,11 @@ last_row_case!(
     || llmjp::build_model("qwen3", 1e-6),
     embeddings
 );
+
+crate::models::cohort_last_row_harness::cohort_last_row_case!(qwen3_text_cohort_last_row, || {
+    llmjp::build_text_model("qwen3")
+});
+crate::models::cohort_last_row_harness::cohort_last_row_case!(
+    llmjp_vl_qwen3_cohort_last_row,
+    || llmjp::build_model("qwen3", 1e-6)
+);

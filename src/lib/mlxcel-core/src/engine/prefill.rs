@@ -19,7 +19,7 @@
 
 use super::{Engine, EngineError};
 use crate::cache::{LayerStateForward, SequenceId, SequenceStateBackend};
-use crate::generate::LanguageModel;
+use crate::generate::{LanguageModel, RowSelection, select_rows};
 use crate::prefill_plan::{PrefillPiece, PrefillPlan};
 use crate::utils::create_padded_prefill_mask;
 use crate::{MlxArray, UniquePtr};
@@ -220,16 +220,67 @@ impl<M: LanguageModel> Engine<M> {
 
     /// One padded batched prefill pass over a cohort: `input` is
     /// `[B, padded_len]`, `mask` the stacked per-row padded masks (or `None`
-    /// for a maskless family). Returns `[B, padded_len, vocab]` logits; the
-    /// caller slices each row's last real position and trims its padding
-    /// with [`Engine::trim_padding`].
+    /// for a maskless family). The caller trims each row's padding with
+    /// [`Engine::trim_padding`].
     ///
-    /// `row_last_pos` asks a scheduler-owned family for each row's own
-    /// position only (`[B, 1, vocab]`); the caller passes it only when the
-    /// model reports [`LanguageModel::supports_cohort_last_row`]. The
-    /// model-owned path ignores it and returns every position, so callers
-    /// read either shape.
+    /// With `row_last_pos`, the logits are `[B, 1, vocab]`, row `r` at
+    /// `row_last_pos[r]`, whatever the family: a scheduler-owned one gets the
+    /// positions in its [`LayerStateForward`], any other through
+    /// [`LanguageModel::forward_batched_last_rows`], and when a family still
+    /// returns every position they are selected from its logits here.
+    /// `None` returns every position, `[B, padded_len, vocab]`.
+    ///
+    /// Positions that are not one per row, or fall outside the input, are an
+    /// [`EngineError::Batch`] before any state changes. Logits of an
+    /// unexpected length are an [`EngineError::Forward`], because the rows
+    /// have advanced by then and must not be prefilled again.
     pub fn prefill_cohort(
+        &mut self,
+        seq_ids: &[SequenceId],
+        input: &MlxArray,
+        mask: Option<&MlxArray>,
+        row_last_pos: Option<&[usize]>,
+    ) -> Result<UniquePtr<MlxArray>, EngineError> {
+        let Some(positions) = row_last_pos else {
+            return self.forward_cohort(seq_ids, input, mask, None);
+        };
+        let shape = crate::ffi::array_shape(input);
+        let &[batch, padded_len] = shape.as_slice() else {
+            return Err(EngineError::Batch(format!(
+                "cohort input must be [B, L], got {shape:?}"
+            )));
+        };
+        if positions.is_empty()
+            || positions.len() != seq_ids.len()
+            || positions.len() != batch as usize
+        {
+            return Err(EngineError::Batch(format!(
+                "cohort of {} rows and input {shape:?} got {} last positions",
+                seq_ids.len(),
+                positions.len()
+            )));
+        }
+        if let Some(row) = positions.iter().position(|&p| p >= padded_len as usize) {
+            return Err(EngineError::Batch(format!(
+                "cohort row {row} samples position {} of {padded_len}",
+                positions[row]
+            )));
+        }
+        let logits = self.forward_cohort(seq_ids, input, mask, Some(positions))?;
+        match crate::ffi::array_shape(&logits)[..] {
+            [_, 1, _] => Ok(logits),
+            [_, len, _] if len == padded_len => {
+                Ok(select_rows(logits, RowSelection::PerRow(positions)))
+            }
+            ref other => Err(EngineError::Forward(format!(
+                "cohort logits {other:?} hold neither one nor all {padded_len} positions"
+            ))),
+        }
+    }
+
+    /// The forward of [`Self::prefill_cohort`]: `[B, 1, vocab]` when the
+    /// family takes the positions, `[B, padded_len, vocab]` otherwise.
+    fn forward_cohort(
         &mut self,
         seq_ids: &[SequenceId],
         input: &MlxArray,
@@ -254,6 +305,17 @@ impl<M: LanguageModel> Engine<M> {
                 seq_ids.len(),
                 batch_caches.len()
             )));
+        }
+        if let Some(positions) = row_last_pos
+            && let Some(result) = self.model.forward_batched_last_rows(
+                input,
+                Some(seq_ids),
+                &mut batch_caches,
+                mask,
+                positions,
+            )
+        {
+            return result.map_err(EngineError::Forward);
         }
         self.model
             .try_forward_batched_with_ids(input, Some(seq_ids), &mut batch_caches, mask)

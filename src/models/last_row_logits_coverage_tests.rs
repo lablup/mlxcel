@@ -41,52 +41,69 @@ const EXPECTED_FULL_LOGITS: &[&str] = &[
     "NemotronParseVlmModel@src/models/nemotron_parse/runtime.rs",
 ];
 
-fn full_logits_impls(root: &Path) -> Vec<String> {
-    let needles = [
-        "impl LanguageModel for ",
-        "impl mlxcel_core::generate::LanguageModel for ",
-    ];
+/// Every `LanguageModel` implementation in the Rust files under `sources`
+/// (directories or files, relative to `root`), as `Type@path` and its body.
+/// A generic implementation (`impl<M: ..> LanguageModel for ..`) counts; a
+/// test double inside a production file does not.
+pub(super) fn language_model_impls(root: &Path, sources: &[&str]) -> Vec<(String, String)> {
     let mut found = Vec::new();
-    for relative in ["src/models", "src/vision", "src/distributed"] {
-        visit_rs_files(&root.join(relative), &mut |path| {
-            let source = fs::read_to_string(path)
-                .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
-            let relative = relative_source_path(root, path);
-            let mut cursor = 0;
-            while let Some((start, needle)) = needles
-                .iter()
-                .filter_map(|needle| {
-                    source[cursor..]
-                        .find(needle)
-                        .map(|offset| (cursor + offset, *needle))
-                })
-                .min_by_key(|(offset, _)| *offset)
-            {
-                let type_start = start + needle.len();
-                let open = source[type_start..]
-                    .find('{')
-                    .map(|offset| type_start + offset)
-                    .expect("impl body");
-                let type_name = source[type_start..open]
-                    .split_whitespace()
-                    .next()
-                    .expect("impl type");
-                let close = matching_brace(&source, open);
-                let block = &source[open + 1..close];
-                cursor = close + 1;
-                // A test double inside a production file is not a model.
-                let in_test_module = source[..start].contains("#[cfg(test)]\nmod ");
-                if !in_test_module
-                    && !block.contains("fn last_row_logits(")
-                    && !block.contains("fn forward_last_logits")
-                {
-                    found.push(format!("{type_name}@{relative}"));
-                }
+    let mut scan = |path: &Path| {
+        let source =
+            fs::read_to_string(path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+        let relative = relative_source_path(root, path);
+        let mut offset = 0;
+        for line in source.split_inclusive('\n') {
+            let start = offset;
+            offset += line.len();
+            let Some((head, _)) = line.split_once("LanguageModel for ") else {
+                continue;
+            };
+            if !(head.starts_with("impl") && head.ends_with([' ', ':'])) {
+                continue;
             }
-        });
+            let type_start = start + head.len() + "LanguageModel for ".len();
+            let open = source[type_start..]
+                .find('{')
+                .map(|offset| type_start + offset)
+                .expect("impl body");
+            let type_name = source[type_start..open]
+                .split_whitespace()
+                .next()
+                .expect("impl type");
+            // `mod name;` in a test configuration is another file.
+            let in_test_module = source[..start]
+                .split("#[cfg(test)]\nmod ")
+                .skip(1)
+                .any(|rest| rest.lines().next().is_some_and(|line| line.ends_with('{')));
+            if !in_test_module {
+                let close = matching_brace(&source, open);
+                found.push((
+                    format!("{type_name}@{relative}"),
+                    source[open + 1..close].to_string(),
+                ));
+            }
+        }
+    };
+    for source in sources {
+        let path = root.join(source);
+        if path.is_dir() {
+            visit_rs_files(&path, &mut scan);
+        } else {
+            scan(&path);
+        }
     }
     found.sort();
     found
+}
+
+fn full_logits_impls(root: &Path) -> Vec<String> {
+    language_model_impls(root, &["src/models", "src/vision", "src/distributed"])
+        .into_iter()
+        .filter(|(_, block)| {
+            !block.contains("fn last_row_logits(") && !block.contains("fn forward_last_logits")
+        })
+        .map(|(key, _)| key)
+        .collect()
 }
 
 #[test]

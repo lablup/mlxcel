@@ -282,6 +282,18 @@ impl LanguageModel for LocateAnythingVLM {
             .forward_batched_with_ids(input_ids, seq_ids, batch_caches, mask)
     }
 
+    fn forward_batched_last_rows(
+        &self,
+        input_ids: &MlxArray,
+        seq_ids: Option<&[SequenceId]>,
+        batch_caches: &mut [&mut [KVCache]],
+        mask: Option<&MlxArray>,
+        positions: &[usize],
+    ) -> Option<Result<UniquePtr<MlxArray>, String>> {
+        self.text_model
+            .forward_batched_last_rows(input_ids, seq_ids, batch_caches, mask, positions)
+    }
+
     fn embed_tokens(&self, input_ids: &MlxArray) -> Option<UniquePtr<MlxArray>> {
         self.text_model.embed_tokens(input_ids)
     }

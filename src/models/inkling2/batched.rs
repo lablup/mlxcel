@@ -32,6 +32,7 @@
 //! remove any amount of padding exactly.
 
 use mlxcel_core::cache::SequenceId;
+use mlxcel_core::generate::{RowSelection, select_rows};
 use mlxcel_core::inkling_layer::InklingLayerCache;
 use mlxcel_core::{MlxArray, UniquePtr, dtype};
 
@@ -103,10 +104,16 @@ pub(crate) fn with_stacked_state<R>(
 }
 
 impl Inkling2Model {
-    /// Logits `[B, L, vocab]` of one forward over every row of `input`, each
-    /// against the model-owned state of its sequence id. A row without state
-    /// yet (a cold prefill) gets fresh caches first.
-    pub(super) fn forward_rows(&self, input: &MlxArray, ids: &[SequenceId]) -> UniquePtr<MlxArray> {
+    /// One forward over every row of `input`, each against the model-owned
+    /// state of its sequence id. A row without state yet (a cold prefill) gets
+    /// fresh caches first. Returns the logits of the positions `selected`
+    /// names: `[B, L, vocab]` for all of them, else `[B, 1, vocab]`.
+    pub(super) fn forward_rows(
+        &self,
+        input: &MlxArray,
+        ids: &[SequenceId],
+        selected: RowSelection<'_>,
+    ) -> UniquePtr<MlxArray> {
         for &id in ids {
             if !self.sequence_state.has_sequence_state(id) {
                 self.sequence_state
@@ -121,6 +128,11 @@ impl Inkling2Model {
                     states.iter_mut().map(Vec::as_mut_slice).collect();
                 let embeddings = self.normalized_input_embeddings(input);
                 let (hidden, _) = self.hidden_rows(&embeddings, &mut rows, &[]);
+                let hidden = select_rows(hidden, selected);
+                #[cfg(test)]
+                crate::models::prefill_test_support::record_projected_rows(
+                    mlxcel_core::array_shape(&hidden)[1],
+                );
                 self.project(&hidden)
             })
             .unwrap_or_else(|error| panic!("Inkling 2 batched forward: {error}"))

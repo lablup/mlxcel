@@ -18,6 +18,7 @@
 
 use super::SequenceId;
 use crate::ffi::MlxArray;
+use crate::generate::RowSelection;
 
 /// Shape and geometry parameters needed to validate and trim a Qwen4-Exp
 /// snapshot or checkpoint on the generic scheduler-owned path.
@@ -116,8 +117,9 @@ pub struct LayerStateForward<'a> {
     pub last_pos: Option<usize>,
     /// Per-row positions to project through the LM head on a multi-row
     /// prefill (`[B, 1, vocab]`, row `r` at `row_last_pos[r]`), so a padded
-    /// cohort samples each row at its own last real token. Sent only to a
-    /// family that reports `LanguageModel::supports_cohort_last_row`.
+    /// cohort samples each row at its own last real token. A family reads it
+    /// through [`Self::row_selection`]; from one that still returns every
+    /// position, `Engine::prefill_cohort` selects the rows itself.
     pub row_last_pos: Option<&'a [usize]>,
     /// The scheduler's sequence ids of the rows, for per-sequence side state
     /// a model keys by id outside its layers (multimodal position tables).
@@ -166,6 +168,22 @@ impl<'a> LayerStateForward<'a> {
     pub const fn with_seq_ids(mut self, seq_ids: Option<&'a [SequenceId]>) -> Self {
         self.seq_ids = seq_ids;
         self
+    }
+
+    /// The positions a forward over `rows` state rows projects:
+    /// `row_last_pos` when it is set, else `last_pos`, else all of them. `Err`
+    /// when `row_last_pos` does not hold one position per row.
+    ///
+    /// Used by: the multi-row `forward_layer_state` of Qwen 3.5 and Gemma 4.
+    pub fn row_selection(&self, rows: usize) -> Result<RowSelection<'a>, String> {
+        match self.row_last_pos {
+            Some(positions) if positions.len() != rows => Err(format!(
+                "{} last positions for a batch of {rows} rows",
+                positions.len()
+            )),
+            Some(positions) => Ok(RowSelection::PerRow(positions)),
+            None => Ok(self.last_pos.into()),
+        }
     }
 
     /// The id of row `row`, when the scheduler named the rows.
