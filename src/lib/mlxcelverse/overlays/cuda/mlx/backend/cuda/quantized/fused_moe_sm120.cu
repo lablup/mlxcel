@@ -42,9 +42,8 @@
 // Activation rows are laid out per expert at offsets that are multiples of
 // 128, so every group's block scales start on a 128-row tile of the layout
 // the block-scaled MMA reads. Rows past an expert's count up to its next
-// offset are padding: the quantization entry points zero the whole padded
-// buffer before scattering the pairs into it, and the GEMM's problem M stops
-// at the count, so padding never reaches an output row. GEMM outputs are
+// offset are padding and hold whatever the allocator handed back: the GEMM's
+// problem M stops at the count, so padding never reaches an output row. GEMM outputs are
 // compact (sorted pair order, no padding).
 
 #include "mlx/backend/cuda/quantized/fused_moe_sm120.h"
@@ -140,15 +139,6 @@ __device__ __forceinline__ void quant_group16(
   *s_out = sc.storage;
 }
 
-
-// Zeroes `n16` 16-byte words; the padded activation and scale buffers are
-// cleared before the pairs are scattered into them.
-__global__ void zero16(uint4* __restrict__ p, int64_t n16) {
-  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n16;
-       i += int64_t(gridDim.x) * blockDim.x) {
-    p[i] = make_uint4(0, 0, 0, 0);
-  }
-}
 
 // Pair p: token row pair_token[p] -> padded row pair_slot[p], quantized with
 // the static activation scale. One thread per 16-value group.
@@ -626,23 +616,6 @@ int mlxcel_moe_sm12x_num_tactics() {
 #endif
 }
 
-namespace {
-
-// Clears a whole buffer (16-byte multiple) ahead of a scatter into it.
-void zero_buffer(array& a, cu::CommandEncoder& encoder) {
-  const int64_t n16 = int64_t(a.nbytes()) / 16;
-  encoder.set_output_array(a);
-  cu::moe::launch_node(
-      encoder,
-      cu::moe::zero16,
-      dim3(uint32_t(std::min<int64_t>((n16 + 255) / 256, 4096))),
-      dim3(256),
-      gpu_ptr<uint4>(a),
-      n16);
-}
-
-} // namespace
-
 array mlxcel_moe_sm12x_tile_weight_sf(
     const array& scales,
     cu::CommandEncoder& encoder,
@@ -697,16 +670,10 @@ bool mlxcel_moe_sm12x_expand_quant(
     return false;
   }
   const int kg4 = (H / 16 + 3) / 4 * 4;
-  zero_buffer(aq, encoder);
-  zero_buffer(aq_sf, encoder);
   encoder.set_input_array(x);
   encoder.set_input_array(pair_token);
   encoder.set_input_array(pair_slot);
   encoder.set_input_array(input_scale);
-  // Read-modify-write of the cleared buffers, so the scatter follows the
-  // clears.
-  encoder.set_input_array(aq);
-  encoder.set_input_array(aq_sf);
   encoder.set_output_array(aq);
   encoder.set_output_array(aq_sf);
   dispatch_float_types(x.dtype(), "mlxcel_moe_sm12x_expand_quant", [&](auto type_tag) {
@@ -758,14 +725,10 @@ bool mlxcel_moe_sm12x_act_quant(
     return false;
   }
   const int kg4 = (I / 16 + 3) / 4 * 4;
-  zero_buffer(hq, encoder);
-  zero_buffer(hq_sf, encoder);
   encoder.set_input_array(gate);
   encoder.set_input_array(up);
   encoder.set_input_array(pair_slot);
   encoder.set_input_array(input_scale);
-  encoder.set_input_array(hq);
-  encoder.set_input_array(hq_sf);
   encoder.set_output_array(hq);
   encoder.set_output_array(hq_sf);
   dispatch_float_types(gate.dtype(), "mlxcel_moe_sm12x_act_quant", [&](auto type_tag) {

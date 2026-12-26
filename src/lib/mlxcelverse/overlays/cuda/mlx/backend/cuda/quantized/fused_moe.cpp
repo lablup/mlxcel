@@ -49,12 +49,14 @@
 namespace mlx::core {
 
 // Defined in fused_moe_route.cu.
+int mlxcel_moe_route_blocks(int P);
 void mlxcel_moe_route_map(
     const array& ids,
     int P,
     int K,
     int E,
     int64_t padded_rows,
+    array& blk,
     array& grp_rows,
     array& grp_row_off,
     array& grp_out_off,
@@ -106,7 +108,8 @@ MoeSizes check_sizes(int64_t T, int64_t K, int64_t E, int64_t H, int64_t I) {
     reject("T * K overflows int32");
   }
   z.P_pad = mlxcel_moe_padded_rows_bound(z.P, static_cast<int>(E));
-  if (z.P_pad > INT32_MAX || z.P_pad * (H / 8) > INT32_MAX ||
+  const int64_t route_blocks = mlxcel_moe_route_blocks(static_cast<int>(z.P));
+  if (route_blocks * E > INT32_MAX || z.P_pad > INT32_MAX || z.P_pad * (H / 8) > INT32_MAX ||
       z.P * H > INT32_MAX || T * H > INT32_MAX) {
     reject("buffer sizes overflow int32");
   }
@@ -202,6 +205,7 @@ class MlxcelFusedMoe : public UnaryPrimitive {
     };
 
     // 1. Route map.
+    array blk = alloc({mlxcel_moe_route_blocks(P), E}, int32);
     array grp_rows = alloc({E}, int32);
     array grp_row_off = alloc({E}, int32);
     array grp_out_off = alloc({E}, int32);
@@ -210,7 +214,7 @@ class MlxcelFusedMoe : public UnaryPrimitive {
     array pair_pos = alloc({P}, int32);
     array err = alloc({1}, int32);
     mlxcel_moe_route_map(
-        ids, P, K, E, z.P_pad, grp_rows, grp_row_off, grp_out_off, pair_token, pair_slot,
+        ids, P, K, E, z.P_pad, blk, grp_rows, grp_row_off, grp_out_off, pair_token, pair_slot,
         pair_pos, err, encoder);
 
     // 2. Expand + quantize x.
