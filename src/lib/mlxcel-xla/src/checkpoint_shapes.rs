@@ -45,7 +45,8 @@ pub(crate) type HeaderLookup<'a> = dyn Fn(&str) -> Result<Option<HeaderEntry>, S
 /// `expected` is every weight with its logical shape
 /// ([`graph_weight_shapes`](crate::emitter::graph_weight_shapes)),
 /// `checkpoint_names` maps each spec's tensor name to its name in the
-/// checkpoint, and `quant` and `moe` are the config's.
+/// checkpoint, and `quant` and `moe` are the config's. `packed_experts` maps
+/// canonical expert weight names to the specs used to declare the graph.
 ///
 /// # Errors
 /// Names the tensor, its shape and the implied shape; or why a packed tensor
@@ -54,6 +55,7 @@ pub(crate) fn check_weight_shapes(
     expected: &[(WeightSpec, Vec<usize>)],
     quant: Option<&QuantConfig>,
     moe: Option<&MoeConfig>,
+    packed_experts: &HashMap<String, QuantSpec>,
     checkpoint_names: &HashMap<&str, &str>,
     lookup: &HeaderLookup<'_>,
 ) -> Result<(), String> {
@@ -64,7 +66,18 @@ pub(crate) fn check_weight_shapes(
         let (dtype, stored) =
             lookup(checkpoint)?.ok_or_else(|| format!("checkpoint has no tensor {checkpoint}"))?;
         let packed = if dtype == "U32" {
-            Some(PackedTensor::resolve(checkpoint, &stored, quant, lookup)?)
+            let tensor = PackedTensor::resolve(checkpoint, &stored, quant, lookup)?;
+            // The same logical shape can require different packed arguments.
+            // Compare against the graph, not just the file's own companions.
+            if let Some(declared) = packed_experts.get(name)
+                && tensor.spec != *declared
+            {
+                return Err(format!(
+                    "checkpoint tensor {checkpoint} is {}, but the packed expert graph expects {declared}",
+                    tensor.spec
+                ));
+            }
+            Some(tensor)
         } else {
             None
         };
@@ -251,19 +264,6 @@ impl<'a> PackedTensor<'a> {
                 ));
             }
         }
-        // One value for a dense plane, one per expert for a stacked bank.
-        let values = if logical.len() == 3 { logical[0] } else { 1 };
-        let name = format!("{}.global_scale", self.prefix);
-        if let Some((_, got)) = self.companions.get(&name)
-            && got
-                .iter()
-                .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
-                != Some(values)
-        {
-            return Err(format!(
-                "checkpoint tensor {name} has shape {got:?}, config.json implies {values} value(s)"
-            ));
-        }
         Ok(())
     }
 }
@@ -286,14 +286,9 @@ pub(crate) fn unpacked_shape(
             .checked_mul(32)
             .ok_or_else(|| format!("{name}: packed width {last} overflows"))?,
         QuantMode::Affine => affine_in_dim(*last, spec.bits).map_err(|e| format!("{name}: {e}"))?,
-        QuantMode::Mxfp4 | QuantMode::Nvfp4 => last
-            .checked_mul(8)
+        QuantMode::Mxfp4 | QuantMode::Nvfp4 | QuantMode::Mxfp8 => last
+            .checked_mul(32 / spec.bits)
             .ok_or_else(|| format!("{name}: packed width {last} overflows"))?,
-        _ => {
-            return Err(format!(
-                "{name} is {spec}, which the OpenXLA backend does not dequantize"
-            ));
-        }
     };
     Ok(shape)
 }

@@ -153,7 +153,16 @@ fn compile_failures(compiler: &Path, device: &str) -> Vec<String> {
     let configs = FIXTURES
         .map(|(name, json, packed)| (name, fixture_config(json, packed), packed))
         .into_iter()
-        .chain([("mixed-width-experts", mixed_width_config(), true)]);
+        .chain([
+            ("mixed-width-experts", mixed_width_config(), true),
+            (
+                "mixed-block-float-experts",
+                super::moe_block_float_tests::mixed_block_float_config()
+                    .with_context_capacity(CONTEXT_CAPACITY)
+                    .unwrap(),
+                true,
+            ),
+        ]);
     for (name, config, packed) in configs {
         assert!(config.has_softmax_moe(), "{name} is a softmax MoE");
         assert_eq!(config.packed_expert_bank(), packed, "{name} bank layout");

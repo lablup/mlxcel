@@ -104,6 +104,7 @@ pub struct QuantPlan {
     top: Option<QuantSpec>,
     overrides: BTreeMap<String, ModuleQuant>,
     quant_method: Option<String>,
+    header_block_float_experts: bool,
 }
 
 fn integer(block: &Map<String, Value>, key: &str, what: &str) -> Result<Option<usize>, String> {
@@ -202,7 +203,7 @@ impl QuantPlan {
         Ok(Self {
             top: Some(top),
             overrides,
-            quant_method: None,
+            ..Self::default()
         })
     }
 
@@ -245,6 +246,20 @@ impl QuantPlan {
             Some(block) => Self::from_mlx_block(block).map(Some),
             None => Ok(None),
         }
+    }
+
+    /// Opt in at the family reader, never from a checkpoint flag. Some exports
+    /// describe only the dense layers in config.json: stacked NVFP4 weights
+    /// require one global scale per expert despite the missing declaration.
+    /// As with a declared scale, the loader must check the sidecar itself.
+    pub fn use_header_block_float_experts(&mut self) {
+        self.header_block_float_experts = true;
+    }
+
+    /// Whether the reader chose the stacked block-float header convention.
+    #[must_use]
+    pub fn header_block_float_experts(&self) -> bool {
+        self.header_block_float_experts
     }
 
     /// The top-level spec of an MLX checkpoint; `None` for a Hugging Face
@@ -395,7 +410,10 @@ impl QuantPlan {
                 mode,
                 bits: bits as usize,
                 group_size: group_size as usize,
-                global_scale: declared.global_scale,
+                global_scale: declared.global_scale
+                    || (self.header_block_float_experts
+                        && ws.len() == 3
+                        && mode == QuantMode::Nvfp4),
             }
         } else {
             if !matches!(scales_dtype, "F16" | "BF16" | "F32") {

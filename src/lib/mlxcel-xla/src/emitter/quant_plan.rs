@@ -17,10 +17,10 @@
 //! `config.json` is read into an [`mlxcel_model_spec::quant::QuantPlan`], the
 //! same descriptor and rules the MLX loaders follow, and this module decides
 //! which of it the OpenXLA backend can run: MLX affine (dequantized at load or
-//! kept packed), MXFP4 (the same, packed for a MoE expert bank only), and NVFP4
-//! dequantized at load. Anything else (a
+//! kept packed), MXFP4 and NVFP4 (packed for a MoE expert bank only), and
+//! MXFP8 in an opted-in stacked expert header. Unsupported declarations (a
 //! Hugging Face `quant_method` such as ModelOpt or fp8, MXFP8, an unknown mode)
-//! is refused by name while the config is read, before any weight loads.
+//! are refused by name while the config is read, before any weight loads.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -31,8 +31,8 @@ use serde_json::Value;
 
 use super::config::{Config, QuantConfig};
 
-/// The modes the OpenXLA loader dequantizes. MXFP8 has no load-time decoder
-/// here yet and is refused.
+/// Allowed config declarations. MXFP8 is supported only in a stacked expert
+/// header, not as a checkpoint default or a dense override.
 pub(crate) const XLA_QUANT_MODES: [QuantMode; 3] =
     [QuantMode::Affine, QuantMode::Mxfp4, QuantMode::Nvfp4];
 
@@ -76,11 +76,19 @@ impl QuantConfig {
         self.mode() == QuantMode::Affine
     }
 
-    /// Whether a MoE expert bank in the top-level mode can stay packed: affine
-    /// (issue #3585) or MXFP4 (issue #4249).
+    /// Whether the checkpoint can have a packed bank. Affine widths may
+    /// differ per tensor, so the loader checks those on the actual bank.
     #[must_use]
     pub fn packs_experts(&self) -> bool {
-        matches!(self.mode(), QuantMode::Affine | QuantMode::Mxfp4)
+        self.is_affine() || check_packed_spec(self.packed_spec()).is_ok()
+    }
+
+    /// Reader opt-in for an export with a packed-only expert bank whose
+    /// block-float formats and NVFP4 sidecars are implicit in its headers.
+    #[must_use]
+    pub fn with_packed_block_float_experts(mut self) -> Self {
+        Arc::make_mut(&mut self.plan).use_header_block_float_experts();
+        self
     }
 
     /// The top-level mode, width and group: the spec of every packed tensor
@@ -92,7 +100,7 @@ impl QuantConfig {
             mode: self.mode(),
             bits: self.bits,
             group_size: self.group_size,
-            global_scale: false,
+            global_scale: self.plan.top().is_some_and(|s| s.global_scale),
         }
     }
 }
@@ -100,15 +108,20 @@ impl QuantConfig {
 /// Whether the packed in-graph paths can dequantize a tensor of `spec`.
 /// `Builder::dequant_affine` splits each u32 word into `32 / bits` lanes, so a
 /// width whose values straddle words (3, 5, 6, 7 bits) would emit a mis-shaped
-/// graph; the loader dequantizes those at load instead. MXFP4 has its own
-/// decoder, which only a MoE expert bank uses.
+/// graph; the loader dequantizes those at load instead. Block-float layouts
+/// each have one fixed width and group, packed only for a MoE expert bank.
 pub(crate) fn check_packed_spec(spec: QuantSpec) -> Result<(), String> {
-    match (spec.mode, spec.bits) {
-        (QuantMode::Affine, 1 | 2 | 4 | 8) | (QuantMode::Mxfp4, _) => Ok(()),
-        (QuantMode::Affine, bits) => Err(format!(
+    if spec.global_scale && spec.mode != QuantMode::Nvfp4 {
+        return Err(format!("only nvfp4 supports global_scale, got {spec}"));
+    }
+    match (spec.mode, spec.bits, spec.group_size) {
+        (QuantMode::Affine, 1 | 2 | 4 | 8, 1..) => Ok(()),
+        (QuantMode::Affine, _, 0) => Err("zero affine group size".into()),
+        (QuantMode::Affine, bits, _) => Err(format!(
             "the packed path unpacks whole u32 words, and {bits}-bit values straddle them"
         )),
-        (mode, _) => Err(format!("the packed path does not compute {mode}")),
+        (mode, bits, group) if (group, bits) == QuantSpec::mode_defaults(mode) => Ok(()),
+        _ => Err(format!("the packed path does not compute {spec}")),
     }
 }
 
@@ -210,12 +223,7 @@ pub(crate) fn validate_checkpoint_quantization(
         if dtype != "U32" {
             continue;
         }
-        let spec = resolve_header_tensor(quant.plan(), &probe.header, prefix, &shape, experts)?;
-        if !XLA_QUANT_MODES.contains(&spec.mode) {
-            return Err(format!(
-                "{name} is {spec}, which the OpenXLA backend does not dequantize"
-            ));
-        }
+        resolve_header_tensor(quant.plan(), &probe.header, prefix, &shape, experts)?;
     }
     Ok(())
 }
@@ -382,7 +390,7 @@ pub(crate) fn header_checkpoint_tensor(
 /// [`QuantPlan::for_tensor`] for the packed weight `{prefix}.weight` of shape
 /// `shape`, with its companion tensors looked up in `header` (restacked across
 /// `experts` like the weight, [`header_tensor`]), plus the MLX rule that a
-/// `.global_scale` sidecar must be declared by the config.
+/// `.global_scale` sidecar must agree with the reader's quantization plan.
 pub(crate) fn resolve_header_tensor(
     plan: &QuantPlan,
     header: &HashMap<String, (String, Vec<usize>)>,
@@ -401,8 +409,8 @@ pub(crate) fn resolve_header_tensor(
         &scales_dtype,
         has_biases,
     )?;
-    let has_global = header_tensor(header, &format!("{prefix}.global_scale"), experts)?.is_some();
-    check_global_scale(prefix, spec, has_global)?;
+    let global = header_tensor(header, &format!("{prefix}.global_scale"), experts)?;
+    check_tensor_spec(plan, prefix, shape, spec, global)?;
     Ok(spec)
 }
 
@@ -480,24 +488,48 @@ pub(crate) fn vision_tensor_packing(
     Ok(Some(spec))
 }
 
-/// A `.global_scale` sidecar and the config's `"global_scale": true` flag must
-/// agree, as the MLX loader requires: one without the other means the plane
-/// would be decoded off by the scale.
-pub(crate) fn check_global_scale(
+/// Check the same sidecar contract at header probe and upload. Reader opt-in
+/// is limited to stacked banks; it does not relax dense or vision loads.
+pub(crate) fn check_tensor_spec(
+    plan: &QuantPlan,
     prefix: &str,
+    shape: &[usize],
     spec: QuantSpec,
-    tensor_present: bool,
+    global: Option<HeaderEntry>,
 ) -> Result<(), String> {
-    match (spec.global_scale, tensor_present) {
-        (true, false) => Err(format!(
-            "{prefix}: config.json declares \"global_scale\": true, but {prefix}.global_scale \
-             is missing"
+    let header_bank = plan.header_block_float_experts() && shape.len() == 3;
+    if spec.mode == QuantMode::Mxfp8 && !header_bank {
+        return Err(format!(
+            "{prefix}.weight is {spec}, which the OpenXLA backend does not dequantize for this reader"
+        ));
+    }
+    let name = format!("{prefix}.global_scale");
+    match (spec.global_scale, global) {
+        (true, None) if header_bank => Err(format!(
+            "{prefix}: nvfp4 requires one scale per expert, but {name} is missing"
         )),
-        (false, true) => Err(format!(
-            "{prefix}.global_scale is present, but config.json does not declare \
+        (true, None) => Err(format!(
+            "{prefix}: config.json declares \"global_scale\": true, but {name} is missing"
+        )),
+        (false, Some(_)) => Err(format!(
+            "{name} is present, but config.json does not declare \
              \"global_scale\": true for {prefix}"
         )),
-        _ => Ok(()),
+        (true, Some((dtype, dims))) => {
+            if dtype != "F32" {
+                return Err(format!("{name} is {dtype}, expected F32"));
+            }
+            let values = if shape.len() == 3 { shape[0] } else { 1 };
+            if dims.iter().try_fold(1usize, |n, &d| n.checked_mul(d)) != Some(values)
+                || (header_bank && dims.first() != Some(&values))
+            {
+                return Err(format!(
+                    "{name} has shape {dims:?}, expected {values} value(s)"
+                ));
+            }
+            Ok(())
+        }
+        (false, None) => Ok(()),
     }
 }
 

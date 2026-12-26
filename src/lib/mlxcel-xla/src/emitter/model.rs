@@ -33,7 +33,7 @@
 //! `embed` matrix (see [`take_lm_head`]); a tied checkpoint emits no such arg and
 //! is byte-identical to before.
 
-use mlxcel_model_spec::quant::QuantSpec;
+use mlxcel_model_spec::quant::{QuantMode, QuantSpec};
 
 use super::builder::{Builder, Precision, ProjectionLayout, Ty, Val, precision_from_env};
 use super::config::{
@@ -46,7 +46,6 @@ use super::layer_attn::{AttnWindow, LayerAttn, RopeTableId};
 use super::moe::{self, MoeBiasW, MoeDispatch, MoeLayerW, MoeSharedW, StoredWeight};
 use super::moe_packed::{ExpertSlot, PackedFormat, PackedParts, PackedProj};
 use super::prefill_plan::PrefillEntry;
-use super::quant_plan::packed_spec_biases;
 use super::rope;
 use super::ssm::{self, BcdtNormW, Mamba1MixerW, Mamba2MixerW, SsmLayerState, SsmMixerW};
 use super::ssm_rwkv7::Rwkv7MixerW;
@@ -1061,8 +1060,8 @@ fn take_layer_weights(
 }
 
 /// Declare the packed parts of a tensor the graph gathers or slices before
-/// dequantizing: the packed `ui32` weight, then its scales and, for an affine
-/// `spec`, its biases ([`packed_spec_biases`]). A routed
+/// dequantizing: the packed `ui32` weight, then its scales and any affine
+/// biases or NVFP4 global scales. A routed
 /// expert bank (`experts = Some(E)`) is flattened to one expert per row, a plain
 /// matrix keeps `[out, cols]`.
 #[allow(clippy::too_many_arguments)]
@@ -1084,12 +1083,18 @@ fn take_packed_proj(
     let meta_ty = Ty::new(shape(in_ / spec.group_size), c.quant_scale_dtype.elt());
     let packed = take_arg(decls, idx, packed_ty, loc.clone());
     let scales = take_arg(decls, idx, meta_ty.clone(), format!("{loc}.scales"));
-    let format = if packed_spec_biases(spec) {
-        PackedFormat::Affine {
+    let format = match spec.mode {
+        QuantMode::Affine => PackedFormat::Affine {
             biases: take_arg(decls, idx, meta_ty, format!("{loc}.biases")),
-        }
-    } else {
-        PackedFormat::Mxfp4
+        },
+        QuantMode::Mxfp4 => PackedFormat::Mxfp4,
+        QuantMode::Mxfp8 => PackedFormat::Mxfp8,
+        QuantMode::Nvfp4 => PackedFormat::Nvfp4 {
+            global_scale: spec.global_scale.then(|| {
+                let ty = Ty::new(vec![experts.unwrap_or(1), 1], "f32");
+                take_arg(decls, idx, ty, format!("{loc}.global_scale"))
+            }),
+        },
     };
     PackedProj {
         parts: PackedParts {
@@ -1113,7 +1118,7 @@ fn take_packed_proj(
 ///
 /// With the packed expert bank (issue #3585, `Config::packed_expert_bank`) each
 /// routed and shared-expert projection is instead its packed parts, packed then
-/// scales then (affine only) biases, in the same position: a routed bank flattened to
+/// scales then any biases or global scale, in the same position: a routed bank flattened to
 /// `[E, out * in_packed]` / `[E, out * n_groups]`, a shared projection
 /// `[out, in_packed]` / `[out, n_groups]`, each sized by the projection's own spec
 /// (`Config::packed_expert_spec`, issue #4298). The router and the shared expert's

@@ -410,11 +410,11 @@ pub enum WeightScheme {
 /// with the spec the shared [`QuantPlan`](mlxcel_model_spec::quant::QuantPlan)
 /// resolves for it from its safetensors header (issue #4193): affine
 /// `q * scale + bias` per group of `group_size` input columns at any loadable
-/// width, or the MXFP4 / NVFP4 block-float decode.
+/// width, or the MXFP4 / NVFP4 / MXFP8 block-float decode.
 ///
 /// `bits` / `group_size` are the top-level pair, which the packed in-graph
 /// paths run when the top-level mode is affine ([`QuantConfig::is_affine`]),
-/// and a MoE expert bank also when it is MXFP4 ([`QuantConfig::packs_experts`]).
+/// and a MoE expert bank also when it is block-float ([`QuantConfig::packs_experts`]).
 /// Built by [`QuantConfig::affine`] or from `config.json`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuantConfig {
@@ -1088,7 +1088,7 @@ pub struct Config {
     /// the loader from `MLXCEL_XLA_QUANT`; off for every test config, so the
     /// committed goldens stay byte-identical.
     pub packed_args: bool,
-    /// Whether the MoE expert bank keeps the checkpoint's packed affine or MXFP4 tensors
+    /// Whether the MoE expert bank keeps the checkpoint's packed affine or block-float tensors
     /// resident and dequantizes them in the graph (issue #3585). Set by the
     /// loader (`builder::packed_experts_with_override`, on by default for a quantized
     /// MoE checkpoint off Metal) after it confirms every expert tensor is packed;
@@ -2844,7 +2844,7 @@ impl Config {
             && self.short_conv.is_none()
     }
 
-    /// Whether an MLX affine or MXFP4 MoE expert bank can stay packed on device
+    /// Whether an MLX affine or block-float MoE expert bank can stay packed on device
     /// (issues #3585, #4249): a quantized checkpoint with a MoE config, in a
     /// mode the graph dequantizes ([`QuantConfig::packs_experts`]). Independent of
     /// [`Self::supports_packed_quant`], which excludes MoE and SSM configs for the
@@ -2894,7 +2894,7 @@ impl Config {
     }
 
     /// Set [`Self::packed_experts`] with every projection in the top-level spec
-    /// and the scale type its mode implies: uint8 for an MXFP4 bank, unchanged
+    /// and the scale type its mode implies: uint8 for a block-float bank, unchanged
     /// for an affine one. For a config that no checkpoint backs (a fixture or a
     /// graph dump); the loader reads both from the tensors instead.
     pub(crate) fn declare_packed_experts(&mut self, packed: bool) {

@@ -174,6 +174,47 @@ fn nvfp4_planes_resolve_with_their_global_scale_flag() {
 }
 
 #[test]
+fn stacked_block_float_headers_override_only_the_opted_in_expert_scale_convention() {
+    let mut plan = QuantPlan::uniform(QuantSpec::affine(4, 64));
+    let resolve = |plan: &QuantPlan, name: &str, words, groups| {
+        plan.for_tensor(name, &[8, 64, words], &[8, 64, groups], "U8", false)
+            .unwrap()
+    };
+    let gate = "model.layers.0.mlp.experts.gate_up_proj.weight";
+    assert!(!resolve(&plan, gate, 8, 4).global_scale);
+    plan.use_header_block_float_experts();
+    assert_eq!(
+        resolve(&plan, gate, 8, 4),
+        QuantSpec {
+            mode: QuantMode::Nvfp4,
+            bits: 4,
+            group_size: 16,
+            global_scale: true
+        }
+    );
+    for name in [
+        "model.layers.0.mlp.experts.down_proj.weight",
+        "model.layers.1.mlp.experts.gate_up_proj.weight",
+    ] {
+        assert_eq!(
+            resolve(&plan, name, 16, 2),
+            QuantSpec {
+                mode: QuantMode::Mxfp8,
+                bits: 8,
+                group_size: 32,
+                global_scale: false
+            }
+        );
+    }
+    assert!(
+        !plan
+            .for_tensor("dense.weight", &[64, 8], &[64, 4], "U8", false)
+            .unwrap()
+            .global_scale
+    );
+}
+
+#[test]
 fn gpt_oss_mixes_mxfp4_experts_with_affine_overrides() {
     let plan = gpt_oss_mxfp4();
     let expert = plan
