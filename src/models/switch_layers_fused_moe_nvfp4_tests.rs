@@ -173,6 +173,7 @@ fn expert_map(scales: &[Option<f32>]) -> WeightMap {
 
 #[test]
 fn stacking_stores_the_layer_maximum_and_drops_the_per_expert_scalars() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut weights = expert_map(&[Some(0.0), Some(12.5), Some(3.0)]);
     stack_expert_input_scale_max(
         &mut weights,
