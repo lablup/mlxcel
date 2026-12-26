@@ -674,6 +674,27 @@ impl LanguageModel for LoadedModel {
         delegate_language_model!(self, inkling2_dspark_binding())
     }
 
+    // #4379: these four have trait defaults, so a dropped delegation compiles
+    // and silently reports the default. `speculative_bench` binds the drafter
+    // against this enum as `&dyn LanguageModel`, which reads them here.
+    fn residual_stream_count(&self) -> Option<usize> {
+        delegate_language_model!(self, residual_stream_count())
+    }
+
+    fn feeds_dflash2_layer_outputs(&self) -> bool {
+        delegate_language_model!(self, feeds_dflash2_layer_outputs())
+    }
+
+    fn final_norm_module(&self) -> Option<mlxcel_core::layers::RMSNorm> {
+        delegate_language_model!(self, final_norm_module())
+    }
+
+    fn deepseek_v41_dspark_binding(
+        &self,
+    ) -> Option<mlxcel_core::drafter::DeepseekV41DsparkBinding> {
+        delegate_language_model!(self, deepseek_v41_dspark_binding())
+    }
+
     fn after_prefill(&self) {
         delegate_language_model!(self, after_prefill())
     }

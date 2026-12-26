@@ -372,4 +372,4 @@ impl LanguageModel for Glm5NextVLModel {
 
 #[cfg(test)]
 #[path = "glm5_next_tests.rs"]
-mod tests;
+pub(crate) mod tests;

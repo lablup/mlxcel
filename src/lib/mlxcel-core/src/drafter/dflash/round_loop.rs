@@ -513,6 +513,10 @@ pub struct DFlashGenerator {
     /// Hand a classic run to the caller instead of running it in the loop
     /// ([`Self::set_classic_handoff`], issue #4421).
     classic_handoff: bool,
+    /// A scripted target can supply deterministic width-policy costs without
+    /// changing the timings reported in diagnostics.
+    #[cfg(test)]
+    policy_ms_per_row: Option<f64>,
     /// The loop state of a run that handed a classic run to the caller, kept
     /// for [`Self::resume_observed`].
     suspended: Option<Box<LoopState>>,
@@ -583,6 +587,8 @@ impl DFlashGenerator {
             first_context_start: 0,
             probed_widths: None,
             classic_handoff: false,
+            #[cfg(test)]
+            policy_ms_per_row: None,
             suspended: None,
         }
     }
@@ -1422,7 +1428,12 @@ impl DFlashGenerator {
                 diagnostics.zero_accept_rounds += ran;
                 self.accept_lens.extend(std::iter::repeat_n(0, ran));
                 if let Some(policy) = &mut width_policy {
-                    let step_ms = policy.classic_cost_sample(ran, run.elapsed_ms, run.step_ms);
+                    let elapsed_ms = run.elapsed_ms;
+                    #[cfg(test)]
+                    let elapsed_ms = self
+                        .policy_ms_per_row
+                        .map_or(elapsed_ms, |ms| ms * ran as f64);
+                    let step_ms = policy.classic_cost_sample(ran, elapsed_ms, run.step_ms);
                     policy.record_classic_steps(ran, step_ms);
                 }
                 classic_hidden.extend(run.hidden);
@@ -1647,7 +1658,10 @@ impl DFlashGenerator {
                 );
             }
             if let Some(policy) = &mut width_policy {
-                policy.record_round(bs, accepted, round_started.elapsed().as_secs_f64() * 1000.0);
+                let round_ms = round_started.elapsed().as_secs_f64() * 1000.0;
+                #[cfg(test)]
+                let round_ms = self.policy_ms_per_row.map_or(round_ms, |ms| ms * bs as f64);
+                policy.record_round(bs, accepted, round_ms);
             }
             // After the round is timed: the caller's work is no part of what
             // this width costs. A classic run hands its tokens over while the

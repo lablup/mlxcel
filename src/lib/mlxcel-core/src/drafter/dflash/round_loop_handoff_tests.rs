@@ -18,14 +18,14 @@
 //! The target here is a token chain whose state is the list of tokens it was
 //! fed, so a test can compare the state the loop leaves with the state a
 //! classic decode of the same tokens leaves: every committed token but the
-//! last. A verify row costs a fixed sleep, which is what the width policy
-//! times, so its decisions do not depend on the host.
+//! last. The width policy sees a fixed cost per verify row. Timing sleeps
+//! instead would include device stalls and scheduling delays, which can
+//! make a third draft look cheaper than finishing the first classic run.
 
 use std::cell::{Cell, RefCell};
 use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
-use std::time::{Duration, Instant};
 
 use cxx::UniquePtr;
 
@@ -40,7 +40,7 @@ use crate::sampling::{LogprobsConfig, TokenLogprobData};
 
 const VOCAB: i32 = 512;
 const HIDDEN: i32 = 4;
-const ROW_COST: Duration = Duration::from_millis(3);
+const MS_PER_ROW: f64 = 3.0;
 const FIRST_BONUS: i32 = 7;
 
 /// The token classic decode emits after `token`.
@@ -59,7 +59,6 @@ fn chain(first: i32, len: usize) -> Vec<i32> {
 struct ChainTarget {
     adapts: bool,
     final_rollback: bool,
-    row_cost: Duration,
 }
 
 struct ChainOut {
@@ -88,7 +87,6 @@ impl SpeculativeTarget for ChainTarget {
                 .chunks_exact(4)
                 .map(|b| i32::from_le_bytes(b.try_into().expect("4 bytes")))
                 .collect();
-        std::thread::sleep(self.row_cost * rows as u32);
         let mut logits = vec![-10.0f32; (rows * VOCAB) as usize];
         for (row, &token) in input.iter().enumerate() {
             logits[row * VOCAB as usize + next(token) as usize] = 10.0;
@@ -239,6 +237,7 @@ impl Run {
             block,
             0,
         );
+        generator.policy_ms_per_row = Some(MS_PER_ROW);
         generator.set_probed_widths(probed.to_vec());
         Self {
             generator,
@@ -282,16 +281,14 @@ impl Run {
         mut last: i32,
         steps: usize,
     ) -> (Vec<i32>, UniquePtr<MlxArray>, f64) {
-        let started = Instant::now();
         let mut tokens = Vec::with_capacity(steps);
         for _ in 0..steps {
-            std::thread::sleep(self.target.row_cost);
             self.caches[0].push(last);
             last = next(last);
             tokens.push(last);
         }
         let rows = ffi::zeros(&[1, steps as i32, HIDDEN], crate::dtype::FLOAT32);
-        (tokens, rows, started.elapsed().as_secs_f64() * 1000.0)
+        (tokens, rows, MS_PER_ROW * steps as f64)
     }
 
     fn resume(&mut self, tokens: &[i32], rows: UniquePtr<MlxArray>, ms: f64) -> DFlashRunOutput {
@@ -321,7 +318,6 @@ fn adaptive_target() -> ChainTarget {
     ChainTarget {
         adapts: true,
         final_rollback: true,
-        row_cost: ROW_COST,
     }
 }
 
@@ -441,7 +437,6 @@ fn an_unprobed_tail_is_handed_without_a_resume() {
     let target = ChainTarget {
         adapts: false,
         final_rollback: true,
-        row_cost: Duration::ZERO,
     };
     // Emitted counts 1, 9; the next block would be 7 rows wide.
     let mut run = Run::new(target, 8, &[8], 1, 15);
@@ -502,7 +497,6 @@ fn the_round_a_run_ends_on_is_rolled_back_only_for_a_target_that_keeps_its_state
         let target = ChainTarget {
             adapts: false,
             final_rollback,
-            row_cost: Duration::ZERO,
         };
         // The drafter is never right, so each round emits one token; the
         // second round is the last and rejects its draft.
@@ -598,7 +592,6 @@ fn a_classic_run_that_ends_on_eos_leaves_the_state_classic_decode_leaves() {
         let target = ChainTarget {
             adapts: true,
             final_rollback,
-            row_cost: ROW_COST,
         };
         let max = 48;
         let mut run = Run::new(target, 3, &[2, 3], usize::MAX, max);

@@ -151,7 +151,7 @@ fn media_positions_split_image_and_video_placeholders() {
     assert_eq!(videos, vec![7, 11]);
 }
 
-fn fixture_vlm() -> Glm5NextVLModel {
+pub(crate) fn fixture_vlm() -> Glm5NextVLModel {
     let cfg = config();
     let text_config = Glm5NextTextConfig::from_value(cfg["text_config"].clone()).expect("text");
     let w = weights();
