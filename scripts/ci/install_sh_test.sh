@@ -2,206 +2,250 @@
 # Deterministic coverage for scripts/install.sh (issue #3918).
 #
 # Every case runs the real installer against fixture archives served from a
-# temp directory: `uname` and `curl` are PATH shims, and each fixture zip
-# mirrors the layout the release workflow produces
-# (`<asset>/bin/mlxcel`, `<asset>/bin/mlxcel-server`).
+# temp directory. PATH holds only shims and links to the tools the installer
+# may use, and the /proc, /sys, /opt and /usr/local probes look under a fixture
+# root, so the GPU stack of the host running the test does not matter. The
+# fixture zips have the layout release.yml packages: `<asset>/bin/<binary>`,
+# and for CUDA also `<asset>/include/{cccl,cute,cutlass}`.
 
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "$script_dir/../.." && pwd)"
 under_test="$repo_root/scripts/install.sh"
-# Shell used to run the installer; override with SH_BIN=dash to mimic Ubuntu's /bin/sh.
-SH_BIN="${SH_BIN:-sh}"
+# The shell to run the installer with; /bin/sh is dash on Debian and Ubuntu.
+SH_BIN="$(type -P "${SH_BIN:-sh}")"
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/install-sh-test.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
+passes=0
 failures=0
-pass() { printf 'ok   %s\n' "$1"; }
-fail() { printf 'FAIL %s\n' "$1"; failures=$((failures + 1)); }
-
-sha256_of_file() {
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1" | awk '{print $1}'
+check() {
+    local label="$1"
+    shift
+    if "$@"; then
+        printf 'ok   %s\n' "$label"
+        passes=$((passes + 1))
     else
-        shasum -a 256 "$1" | awk '{print $1}'
+        printf 'FAIL %s (status=%s)\n%s\n' "$label" "$status" "$out"
+        failures=$((failures + 1))
     fi
 }
 
 # --- fixture release assets ------------------------------------------------
 
-mk_zip() {
-    asset="$1"
-    stage="$work/stage/$asset"
-    mkdir -p "$stage/bin" "$work/release"
-    for bin in mlxcel mlxcel-server; do
-        printf '#!/bin/sh\necho %s %s\n' "$bin" "$asset" > "$stage/bin/$bin"
-        chmod +x "$stage/bin/$bin"
-    done
-    ( cd "$work/stage" && zip -rq "$work/release/$asset.zip" "$asset" )
-    printf '%s  %s.zip\n' "$(sha256_of_file "$work/release/$asset.zip")" "$asset" \
-        > "$work/release/$asset.zip.sha256"
+sha256_line() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        (cd "$release" && sha256sum "$1")
+    else
+        (cd "$release" && shasum -a 256 "$1")
+    fi
 }
 
-for asset in mlxcel-linux-x86_64-cuda13 mlxcel-server-linux-x86_64-cuda13 \
-             mlxcel-linux-aarch64-cuda13 mlxcel-server-linux-aarch64-cuda13 \
-             mlxcel-linux-x86_64-rocm mlxcel-server-linux-x86_64-rocm; do
-    mk_zip "$asset"
+release="$work/release"
+mkdir -p "$release"
+
+# mk_zip <asset> <binary> <version>
+mk_zip() {
+    local stage="$work/zip/$1"
+    rm -rf "$work/zip"
+    mkdir -p "$stage/bin"
+    printf '#!/bin/sh\necho "%s %s"\n' "$1" "$3" > "$stage/bin/$2"
+    chmod +x "$stage/bin/$2"
+    case "$1" in
+        *cuda13)
+            mkdir -p "$stage/include/cccl/cuda" "$stage/include/cute" "$stage/include/cutlass"
+            : > "$stage/include/cutlass/cutlass.h"
+            : > "$stage/include/cute/only-in-$3.hpp"
+            ;;
+        *) : > "$stage/BUILD_INFO.txt" ;;
+    esac
+    rm -f "$release/$1.zip"
+    (cd "$work/zip" && zip -rq "$release/$1.zip" "$1")
+    sha256_line "$1.zip" > "$release/$1.zip.sha256"
+}
+
+mk_release() {
+    local target
+    for target in linux-x86_64-cuda13 linux-aarch64-cuda13 linux-x86_64-rocm; do
+        mk_zip "mlxcel-$target" mlxcel "$1"
+        mk_zip "mlxcel-server-$target" mlxcel-server "$1"
+    done
+}
+mk_release v1
+
+# --- PATH ------------------------------------------------------------------
+
+tools="$work/tools"
+mkdir -p "$tools"
+for tool in sh dash env cat cp mv rm ln mkdir mktemp chmod basename sed sort \
+            unzip python3 sha256sum shasum perl kill; do
+    path="$(type -P "$tool" || true)"
+    [ -z "$path" ] || ln -s "$path" "$tools/$tool"
 done
 
-# --- PATH shims ------------------------------------------------------------
-
-shims="$work/shims"
-mkdir -p "$shims"
-
-cat > "$shims/uname" <<'SHIM'
+cat > "$tools/uname" <<'SHIM'
 #!/bin/sh
 case "$1" in
-    -s) printf '%s\n' "${FAKE_UNAME_S:-Linux}" ;;
-    -m) printf '%s\n' "${FAKE_UNAME_M:-x86_64}" ;;
-    *) printf '%s\n' "${FAKE_UNAME_S:-Linux}" ;;
+    -m) echo "${FAKE_UNAME_M:-x86_64}" ;;
+    *) echo "${FAKE_UNAME_S:-Linux}" ;;
 esac
 SHIM
-chmod +x "$shims/uname"
-
-cat > "$shims/curl" <<SHIM
+cat > "$tools/curl" <<SHIM
 #!/bin/sh
-# Only the local fixture release exists: map any URL path onto \$work/release.
-out=""
-url=""
+echo "\$*" >> "$work/curl.log"
 while [ \$# -gt 0 ]; do
     case "\$1" in
         -o) out="\$2"; shift 2 ;;
+        --proto | --retry) shift 2 ;;
         -*) shift ;;
         *) url="\$1"; shift ;;
     esac
 done
 name="\${url##*/}"
-src="$work/release/\$name"
-[ -f "\$src" ] || { echo "curl: 404 \$url" >&2; exit 22; }
-cp "\$src" "\$out"
+if [ "\$name" = "\${FAKE_INTERRUPT_AT:-}" ]; then
+    kill -TERM "\$PPID"
+    exit 0
+fi
+[ -f "$release/\$name" ] || { echo "curl: 404 \$url" >&2; exit 22; }
+cp "$release/\$name" "\$out"
 SHIM
-chmod +x "$shims/curl"
+cat > "$tools/ldd" <<'SHIM'
+#!/bin/sh
+[ -z "${FAKE_LDD:-}" ] || cat "$FAKE_LDD"
+SHIM
+chmod +x "$tools/uname" "$tools/curl" "$tools/ldd"
 
-run_installer() {
-    install_dir="$1"
-    shift
-    env -i PATH="$shims:/usr/bin:/bin" HOME="$work/home" \
-        MLXCEL_INSTALL_DIR="$install_dir" "$@" \
-        "$SH_BIN" "$under_test"
+# A CUDA and a ROCm host with everything installed, an AMD desktop without
+# ROCm, and a host with no GPU.
+hosts="$work/hosts"
+mkdir -p "$hosts/cuda/proc/driver/nvidia" "$hosts/cuda/usr/local/cuda/include" \
+    "$hosts/rocm/opt/rocm/lib" "$hosts/rocm/opt/rocm/include/hip" "$hosts/rocm/sys/module/amdgpu" \
+    "$hosts/amdgpu/sys/module/amdgpu" "$hosts/none" "$work/home"
+: > "$hosts/cuda/proc/driver/nvidia/version"
+: > "$hosts/cuda/usr/local/cuda/include/cuda_fp16.h"
+: > "$hosts/rocm/opt/rocm/lib/libamdhip64.so.7"
+: > "$hosts/rocm/opt/rocm/include/hip/hiprtc.h"
+
+# run <prefix> <host> [VAR=value...]; sets `out`, `status` and `prefix`.
+run() {
+    prefix="$work/$1"
+    local host="$2"
+    shift 2
+    status=0
+    out="$(env -i PATH="$tools" HOME="$work/home" TMPDIR="$work" \
+        MLXCEL_INSTALL_PROBE_ROOT="$hosts/$host" MLXCEL_INSTALL_DIR="$prefix" "$@" \
+        "$SH_BIN" "$under_test" 2>&1)" || status=$?
 }
 
-# --- 1. CUDA x86_64 happy path --------------------------------------------
+says() { [[ "$out" == *"$1"* ]]; }
+is_version() {
+    [ "$status" -eq 0 ] \
+        && [ "$("$prefix/bin/mlxcel")" = "mlxcel-$1" ] \
+        && [ "$("$prefix/bin/mlxcel-server")" = "mlxcel-server-$1" ]
+}
+# No binary, no app directory and no staging leftovers.
+nothing_installed() {
+    [ "$status" -ne 0 ] && [ ! -e "$prefix/bin/mlxcel" ] && [ ! -e "$prefix/bin/mlxcel-server" ] \
+        && { [ ! -d "$prefix/lib" ] || [ -z "$(ls -A "$prefix/lib")" ]; }
+}
+refused() { nothing_installed && says "$1"; }
+no_leftovers() {
+    [ "$(ls -A "$prefix/lib")" = "mlxcel" ] && ! compgen -G "$work/tmp.*" >/dev/null
+}
+# Where the CUDA JIT looks: `../include` of the executable's real directory.
+finds_jit_headers() {
+    local bin
+    for bin in mlxcel mlxcel-server; do
+        [ -f "$(dirname "$(realpath "$prefix/bin/$bin")")/../include/cutlass/cutlass.h" ] || return 1
+    done
+}
 
-mkdir -p "$work/home"
-out="$(run_installer "$work/prefix-cuda" FAKE_UNAME_M=x86_64 MLXCEL_GPU_STACK=cuda 2>&1)" \
-    && status=0 || status=$?
-if [ "$status" -eq 0 ] && [ -x "$work/prefix-cuda/bin/mlxcel" ] \
-   && [ -x "$work/prefix-cuda/bin/mlxcel-server" ]; then
-    pass "cuda x86_64 installs mlxcel and mlxcel-server"
-else
-    fail "cuda x86_64 install (status=$status)"
-    printf '%s\n' "$out"
-fi
-if [ -x "$work/prefix-cuda/bin/mlxcel" ] && \
-   "$work/prefix-cuda/bin/mlxcel" | grep -q 'mlxcel-linux-x86_64-cuda13'; then
-    pass "cuda x86_64 selected the cuda13 archive"
-else
-    fail "cuda x86_64 selected the wrong archive"
-fi
+# --- install per platform ---------------------------------------------------
 
-# --- 2. CUDA aarch64 picks the aarch64 archive ----------------------------
+run cuda cuda
+check "cuda x86_64 is detected and installed" is_version "linux-x86_64-cuda13 v1"
+check "the CUDA JIT headers sit next to the real binaries" finds_jit_headers
+check "no temporary files stay behind" no_leftovers
+check "a complete host gets no prerequisite report" eval '! says prerequisites'
+check "downloads are restricted to https" grep -q -- '--proto =https' "$work/curl.log"
+check "the default is the latest release" grep -q 'releases/latest/download/mlxcel-linux' "$work/curl.log"
 
-out="$(run_installer "$work/prefix-cuda-arm" FAKE_UNAME_M=aarch64 MLXCEL_GPU_STACK=cuda 2>&1)" \
-    && status=0 || status=$?
-if [ "$status" -eq 0 ] && "$work/prefix-cuda-arm/bin/mlxcel" | grep -q 'mlxcel-linux-aarch64-cuda13'; then
-    pass "cuda aarch64 installs the aarch64 archive"
-else
-    fail "cuda aarch64 install (status=$status)"
-    printf '%s\n' "$out"
-fi
+run cuda-arm cuda FAKE_UNAME_M=aarch64 MLXCEL_VERSION=v9.9.9
+check "cuda aarch64 installs the aarch64 archives" is_version "linux-aarch64-cuda13 v1"
+check "MLXCEL_VERSION selects the tag" grep -q 'releases/download/v9.9.9/mlxcel-linux' "$work/curl.log"
 
-# --- 3. ROCm x86_64 happy path --------------------------------------------
+run rocm rocm
+check "rocm is detected from the versioned runtime library" is_version "linux-x86_64-rocm v1"
 
-mkdir -p "$work/fake-rocm/lib"
-: > "$work/fake-rocm/lib/libamdhip64.so"
-out="$(run_installer "$work/prefix-rocm" FAKE_UNAME_M=x86_64 MLXCEL_GPU_STACK=rocm \
-    ROCM_PATH="$work/fake-rocm" 2>&1)" && status=0 || status=$?
-if [ "$status" -eq 0 ] && [ -x "$work/prefix-rocm/bin/mlxcel" ] \
-   && "$work/prefix-rocm/bin/mlxcel" | grep -q 'mlxcel-linux-x86_64-rocm'; then
-    pass "rocm x86_64 installs the rocm archive"
-else
-    fail "rocm x86_64 install (status=$status)"
-    printf '%s\n' "$out"
-fi
+run rocm-arm rocm FAKE_UNAME_M=aarch64
+check "rocm aarch64 has no archive" refused "no ROCm release archive"
 
-# --- 4. ROCm on aarch64 has no archive ------------------------------------
+run darwin cuda FAKE_UNAME_S=Darwin
+check "a non-Linux host is refused" refused "supports Linux only"
 
-out="$(run_installer "$work/prefix-rocm-arm" FAKE_UNAME_M=aarch64 MLXCEL_GPU_STACK=rocm 2>&1)" \
-    && status=0 || status=$?
-if [ "$status" -ne 0 ] && [ ! -e "$work/prefix-rocm-arm/bin/mlxcel" ] \
-   && printf '%s' "$out" | grep -q 'no ROCm release archive'; then
-    pass "rocm aarch64 fails without installing"
-else
-    fail "rocm aarch64 should fail closed (status=$status)"
-    printf '%s\n' "$out"
-fi
+run bad-stack cuda MLXCEL_GPU_STACK=metal
+check "an unknown MLXCEL_GPU_STACK is refused" refused "must be 'cuda' or 'rocm'"
 
-# --- 5. checksum mismatch aborts without installing -----------------------
+# --- no supported GPU stack -------------------------------------------------
 
-printf '0%.0s' $(seq 1 64) > "$work/release/mlxcel-linux-x86_64-cuda13.zip.sha256"
-out="$(run_installer "$work/prefix-badsum" FAKE_UNAME_M=x86_64 MLXCEL_GPU_STACK=cuda 2>&1)" \
-    && status=0 || status=$?
-if [ "$status" -ne 0 ] && [ ! -e "$work/prefix-badsum/bin/mlxcel" ] \
-   && printf '%s' "$out" | grep -q 'checksum mismatch'; then
-    pass "checksum mismatch aborts before installing"
-else
-    fail "checksum mismatch should abort (status=$status)"
-    printf '%s\n' "$out"
-fi
-# restore the good checksum for later cases
-printf '%s  mlxcel-linux-x86_64-cuda13.zip\n' \
-    "$(sha256_of_file "$work/release/mlxcel-linux-x86_64-cuda13.zip")" \
-    > "$work/release/mlxcel-linux-x86_64-cuda13.zip.sha256"
+run none none
+check "a host without a GPU stack is refused" refused "neither an NVIDIA driver nor a ROCm 10 runtime"
 
-# --- 6. no supported GPU stack exits non-zero and names what is missing ---
+run amdgpu amdgpu
+check "amdgpu without ROCm is refused and names ROCm" refused "ROCm 10 runtime (libamdhip64) is missing"
 
-# No MLXCEL_GPU_STACK override: detection must find no stack (no nvidia-smi /
-# rocminfo on PATH, no /proc or /sys module markers on this host).
-out="$(env -i PATH="$shims:/usr/bin:/bin" HOME="$work/home" \
-    MLXCEL_INSTALL_DIR="$work/prefix-none" \
-    "$SH_BIN" "$under_test" 2>&1)" && status=0 || status=$?
-if [ "$status" -ne 0 ] && [ ! -e "$work/prefix-none/bin/mlxcel" ] \
-   && printf '%s' "$out" | grep -q 'no supported GPU stack detected'; then
-    pass "no GPU stack fails closed and names the missing stack"
-else
-    fail "no GPU stack should fail closed (status=$status)"
-    printf '%s\n' "$out"
-fi
+run amdgpu-forced amdgpu MLXCEL_GPU_STACK=rocm
+check "MLXCEL_GPU_STACK overrides the detection" is_version "linux-x86_64-rocm v1"
+check "missing hipRTC headers are named" says "hipRTC headers"
 
-# --- 7. non-Linux host is rejected ----------------------------------------
+# --- prerequisites ----------------------------------------------------------
 
-out="$(run_installer "$work/prefix-darwin" FAKE_UNAME_S=Darwin MLXCEL_GPU_STACK=cuda 2>&1)" \
-    && status=0 || status=$?
-if [ "$status" -ne 0 ] && [ ! -e "$work/prefix-darwin/bin/mlxcel" ] \
-   && printf '%s' "$out" | grep -q 'supports Linux only'; then
-    pass "non-Linux host is rejected"
-else
-    fail "non-Linux host should be rejected (status=$status)"
-    printf '%s\n' "$out"
-fi
+cat > "$work/ldd.txt" <<'LDD'
+/x/bin/mlxcel: /lib/x86_64-linux-gnu/libm.so.6: version `GLIBC_2.43' not found (required by /x/bin/mlxcel)
+	libcudnn.so.9 => not found
+	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f0000000000)
+LDD
+run prereqs none MLXCEL_GPU_STACK=cuda FAKE_LDD="$work/ldd.txt"
+check "libraries the loader cannot find are named" says "  - libcudnn.so.9"
+check "a too old C library is named" says "  - GLIBC_2.43 (this system"
+check "a missing driver and toolkit are named" eval 'says "  - NVIDIA driver" && says "CUDA 13 toolkit headers"'
+check "libraries that resolve are not reported" eval '! says libc.so.6'
 
-# --- 8. missing runtime prerequisites are named ---------------------------
+run prereqs-skipped none MLXCEL_GPU_STACK=cuda MLXCEL_SKIP_PREREQS=1
+check "MLXCEL_SKIP_PREREQS=1 drops the report" eval '! says prerequisites'
 
-out="$(run_installer "$work/prefix-prereq" FAKE_UNAME_M=x86_64 MLXCEL_GPU_STACK=rocm 2>&1)" \
-    && status=0 || status=$?
-if printf '%s' "$out" | grep -q 'runtime prerequisites are missing'; then
-    pass "missing runtime prerequisites are named"
-else
-    fail "missing prerequisites should be reported"
-    printf '%s\n' "$out"
-fi
+# --- failures leave nothing, or the previous install ------------------------
 
-printf '\n%d failure(s)\n' "$failures"
+for bad in mlxcel-linux-x86_64-cuda13 mlxcel-server-linux-x86_64-cuda13; do
+    printf '%064d  %s.zip\n' 0 "$bad" > "$release/$bad.zip.sha256"
+    run "badsum-$bad" cuda
+    check "a checksum mismatch on $bad installs nothing" refused "checksum mismatch"
+    : > "$release/$bad.zip.sha256"
+    run "nosum-$bad" cuda
+    check "an empty checksum file for $bad installs nothing" refused "empty checksum file"
+    sha256_line "$bad.zip" > "$release/$bad.zip.sha256"
+done
+
+run interrupted cuda FAKE_INTERRUPT_AT=mlxcel-server-linux-x86_64-cuda13.zip
+check "SIGTERM stops the install" eval 'nothing_installed && [ "$status" -eq 143 ]'
+
+mk_release v2
+run cuda cuda FAKE_INTERRUPT_AT=mlxcel-server-linux-x86_64-cuda13.zip
+status=0
+check "an interrupted upgrade keeps the old version" is_version "linux-x86_64-cuda13 v1"
+run cuda cuda
+check "an upgrade installs the new version" is_version "linux-x86_64-cuda13 v2"
+check "an upgrade drops the old release's headers" \
+    test ! -e "$prefix/lib/mlxcel/include/cute/only-in-v1.hpp"
+check "an upgrade leaves no temporary files" no_leftovers
+
+mkdir -p "$work/foreign/lib/mlxcel"
+: > "$work/foreign/lib/mlxcel/mine"
+run foreign cuda
+check "a lib/mlxcel from elsewhere is left alone" \
+    eval '[ "$status" -ne 0 ] && says "not created by this installer" && [ -e "$prefix/lib/mlxcel/mine" ]'
+
+printf '\n%d passed, %d failed\n' "$passes" "$failures"
 [ "$failures" -eq 0 ]

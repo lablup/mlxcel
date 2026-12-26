@@ -188,33 +188,41 @@ release workflow rather than assuming the executable alone is always sufficient.
 
 ## One-line installer
 
-The prebuilt Linux GPU archives can be installed with a single command:
+On Linux, one command installs the prebuilt CUDA or ROCm archives:
 
 ```bash
 curl -fsSL https://github.com/lablup/mlxcel/releases/latest/download/install.sh | sh
 ```
 
-`scripts/install.sh` is attached to every release next to the
-`mlxcel-linux-*` archives. It detects the host architecture and GPU stack,
-downloads the matching `mlxcel` and `mlxcel-server` archives plus their
-`.sha256` files, verifies each archive, and installs the binaries into
-`$HOME/.local/bin`.
+`scripts/install.sh` is attached to each release from v0.10.0 on. It detects the
+architecture and the GPU stack, downloads the `mlxcel` and `mlxcel-server`
+archives with their `.sha256` files, and installs them once both checksums match:
+
+- `<prefix>/lib/mlxcel/` holds the unpacked archives. The CUDA binaries need the
+  bundled `include/` directory beside `bin/`
+  (see [Linux with CUDA](#linux-with-cuda)).
+- `<prefix>/bin/mlxcel` and `<prefix>/bin/mlxcel-server` link into it.
+
+Run it again to upgrade: it replaces `<prefix>/lib/mlxcel` as a whole. To
+uninstall, remove that directory and the two links.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `MLXCEL_VERSION` | `latest` | Release tag to install (for example `v0.9.0`). |
-| `MLXCEL_INSTALL_DIR` | `$HOME/.local` | Install prefix; binaries go to `<prefix>/bin`. |
+| `MLXCEL_VERSION` | `latest` | Release tag to install (for example `v0.10.0`). |
+| `MLXCEL_INSTALL_DIR` | `$HOME/.local` | Install prefix. |
 | `MLXCEL_GPU_STACK` | detected | Force `cuda` or `rocm` instead of probing the host. |
-| `MLXCEL_SKIP_PREREQS` | `0` | Set to `1` to skip the missing-prerequisite report. |
+| `MLXCEL_SKIP_PREREQS` | `0` | Set to `1` to skip the prerequisite report. |
 
-The installer never installs a CPU-only build. It exits non-zero and names the
-missing stack when neither an NVIDIA CUDA driver nor an AMD ROCm runtime is
-found, and aborts before installing anything when a checksum does not match.
-The ROCm archive is published for `x86_64` only; `aarch64` hosts need the CUDA
-archive.
+With a pipe, set the variables on `sh`, not on `curl`:
+`curl -fsSL <url> | MLXCEL_VERSION=v0.10.0 sh`.
 
-The manual archive layout it relies on is shown under [Linux with
-CUDA](#linux-with-cuda) and [Linux with AMD ROCm](#linux-with-amd-rocm).
+Detection takes an NVIDIA driver first, then a ROCm runtime. A host with neither
+is refused, because there is no CPU-only archive. That includes an AMD GPU whose
+`amdgpu` driver is loaded without ROCm. A checksum mismatch installs nothing.
+
+The installer does not install system packages. It ends by listing the shared
+libraries the loader cannot find, a C library older than the release needs, and
+missing CUDA toolkit or hipRTC headers. ROCm archives exist for `x86_64` only.
 
 ## Linux with CUDA
 

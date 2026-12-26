@@ -1,16 +1,21 @@
 #!/bin/sh
-# One-line installer for the prebuilt Linux CPU-agnostic GPU archives.
+# One-line installer for the prebuilt Linux CUDA and ROCm archives.
 #
 #   curl -fsSL https://github.com/lablup/mlxcel/releases/latest/download/install.sh | sh
 #
-# Detects the host architecture and the GPU stack (CUDA or ROCm), downloads
-# the matching `mlxcel` and `mlxcel-server` archives with their `.sha256`
-# files, verifies them, and installs the binaries into a user prefix.
+# Detects the host architecture and the GPU stack, downloads the matching
+# `mlxcel` and `mlxcel-server` archives with their `.sha256` files, verifies
+# both, and installs them under a user prefix:
 #
-# Fail-closed by design:
-#   * a checksum mismatch aborts before anything is installed;
-#   * a host with no supported GPU stack exits non-zero and names what is
-#     missing instead of installing a CPU-only build.
+#   <prefix>/lib/mlxcel/{bin,include}   the unpacked archives
+#   <prefix>/bin/mlxcel[-server]        links into that directory
+#
+# The archives stay in their own directory because the CUDA binaries compile
+# kernels at run time from the headers in `../include` next to their real
+# `bin/` directory. The binary alone cannot run a quantized model.
+#
+# Fails closed: nothing is installed when a checksum does not match, or when
+# the host has no supported GPU stack.
 #
 # Environment overrides:
 #   MLXCEL_VERSION        release tag to install (default: latest)
@@ -18,15 +23,20 @@
 #   MLXCEL_GPU_STACK      cuda | rocm (default: detected)
 #   MLXCEL_SKIP_PREREQS   set to 1 to skip the runtime prerequisite report
 #
-# Requires: sh, tar, unzip or python3, curl or wget, sha256sum or shasum.
+# Requires curl or wget, unzip or python3, and sha256sum or shasum.
 
 set -eu
 
 REPO="lablup/mlxcel"
 VERSION="${MLXCEL_VERSION:-latest}"
-INSTALL_DIR="${MLXCEL_INSTALL_DIR:-$HOME/.local}"
-GPU_STACK_OVERRIDE="${MLXCEL_GPU_STACK:-}"
-SKIP_PREREQS="${MLXCEL_SKIP_PREREQS:-0}"
+PREFIX="${MLXCEL_INSTALL_DIR:-${HOME:-}/.local}"
+# Prefix of /proc, /sys, /opt and /usr/local in the probes. For the tests.
+PROBE_ROOT="${MLXCEL_INSTALL_PROBE_ROOT:-}"
+MARKER=".installed-by-mlxcel-install-sh"
+
+download_dir=""
+stage=""
+app=""
 
 die() {
     printf 'install.sh: error: %s\n' "$*" >&2
@@ -37,189 +47,222 @@ log() {
     printf 'install.sh: %s\n' "$*"
 }
 
-need_cmd() {
-    command -v "$1" >/dev/null 2>&1 || die "required command '$1' not found; install it first"
+have() {
+    command -v "$1" >/dev/null 2>&1
+}
+
+cleanup() {
+    # An interrupted swap leaves the previous install only in the stage.
+    if [ -n "$stage" ] && [ -d "$stage/old" ] && [ ! -e "$app" ]; then
+        mv "$stage/old" "$app" || return
+    fi
+    [ -z "$download_dir" ] || rm -rf "$download_dir"
+    [ -z "$stage" ] || rm -rf "$stage"
 }
 
 # --- host detection -------------------------------------------------------
 
 detect_arch() {
-    case "$(uname -s)" in
-        Linux) ;;
-        *) die "this installer supports Linux only (found $(uname -s)); use the macOS build from source" ;;
-    esac
-    case "$(uname -m)" in
+    os="$(uname -s)"
+    [ "$os" = "Linux" ] || die "this installer supports Linux only (found $os)"
+    machine="$(uname -m)"
+    case "$machine" in
         x86_64 | amd64) printf 'x86_64' ;;
         aarch64 | arm64) printf 'aarch64' ;;
-        *) die "unsupported architecture '$(uname -m)'" ;;
+        *) die "unsupported architecture '$machine'" ;;
     esac
 }
 
-# Print the detected GPU stack: `cuda`, `rocm`, or empty when unsupported.
+rocm_dir() {
+    printf '%s' "${ROCM_PATH:-$PROBE_ROOT/opt/rocm}"
+}
+
+has_rocm_runtime() {
+    have rocminfo && return 0
+    # Runtime packages ship only the versioned name.
+    for lib in "$(rocm_dir)"/lib/libamdhip64.so*; do
+        [ -e "$lib" ] && return 0
+    done
+    return 1
+}
+
 detect_gpu_stack() {
-    if [ -n "$GPU_STACK_OVERRIDE" ]; then
-        case "$GPU_STACK_OVERRIDE" in
-            cuda | rocm) printf '%s' "$GPU_STACK_OVERRIDE"; return 0 ;;
-            *) die "MLXCEL_GPU_STACK must be 'cuda' or 'rocm' (got '$GPU_STACK_OVERRIDE')" ;;
-        esac
-    fi
-    if [ -d /proc/driver/nvidia ] || command -v nvidia-smi >/dev/null 2>&1; then
+    case "${MLXCEL_GPU_STACK:-}" in
+        cuda | rocm) printf '%s' "$MLXCEL_GPU_STACK"; return 0 ;;
+        "") ;;
+        *) die "MLXCEL_GPU_STACK must be 'cuda' or 'rocm' (got '$MLXCEL_GPU_STACK')" ;;
+    esac
+    if [ -e "$PROBE_ROOT/proc/driver/nvidia/version" ] \
+        || { have nvidia-smi && nvidia-smi -L >/dev/null 2>&1; }; then
         printf 'cuda'
-    elif [ -d /sys/module/amdgpu ] || command -v rocminfo >/dev/null 2>&1; then
+    elif has_rocm_runtime; then
         printf 'rocm'
+    elif [ -d "$PROBE_ROOT/sys/module/amdgpu" ]; then
+        # Every AMD desktop loads this module, with or without ROCm.
+        die "no supported GPU stack detected: the amdgpu driver is loaded, but the ROCm 10 runtime (libamdhip64) is missing from $(rocm_dir). Install ROCm, or set MLXCEL_GPU_STACK=rocm to install anyway"
+    else
+        die "no supported GPU stack detected: found neither an NVIDIA driver nor a ROCm 10 runtime. There is no CPU-only archive to install"
     fi
 }
 
-# Archive asset names per (arch, stack), mirroring .github/workflows/release.yml
-# and docs/installation.md. The ROCm target is x86_64 only.
-asset_names() {
-    arch="$1"
-    stack="$2"
-    case "$stack" in
-        cuda)
-            case "$arch" in
-                x86_64) cli="mlxcel-linux-x86_64-cuda13" ;;
-                aarch64) cli="mlxcel-linux-aarch64-cuda13" ;;
-                *) die "no CUDA release archive for architecture '$arch'" ;;
-            esac
-            ;;
-        rocm)
-            [ "$arch" = "x86_64" ] || die "no ROCm release archive for architecture '$arch' (x86_64 only)"
-            cli="mlxcel-linux-x86_64-rocm"
-            ;;
-        *) die "unsupported GPU stack '$stack'" ;;
-    esac
-    printf '%s %s' "$cli" "mlxcel-server-${cli#mlxcel-}"
-}
-
-# Names of the runtime prerequisites the host still lacks, one per line.
-missing_prerequisites() {
-    stack="$1"
-    case "$stack" in
-        cuda)
-            if ! command -v nvidia-smi >/dev/null 2>&1; then
-                printf 'NVIDIA driver (nvidia-smi)\n'
-            fi
-            ;;
-        rocm)
-            if [ ! -e /opt/rocm/lib/libamdhip64.so ] && [ ! -e "${ROCM_PATH:-/opt/rocm}/lib/libamdhip64.so" ]; then
-                printf 'ROCm runtime (ROCm 10 with hipRTC headers, e.g. /opt/rocm)\n'
-            fi
-            if ! ldconfig -p 2>/dev/null | grep -q 'libopenblas\.so\.0'; then
-                printf 'OpenBLAS runtime (libopenblas0 / libopenblas.so.0)\n'
-            fi
-            if ! ldconfig -p 2>/dev/null | grep -q 'libssl\.so\.3'; then
-                printf 'OpenSSL 3 runtime (libssl.so.3)\n'
-            fi
-            ;;
+# The CLI archive for an architecture and GPU stack, as release.yml names it.
+cli_asset_name() {
+    case "$1-$2" in
+        x86_64-cuda | aarch64-cuda) printf 'mlxcel-linux-%s-cuda13' "$1" ;;
+        x86_64-rocm) printf 'mlxcel-linux-x86_64-rocm' ;;
+        *) die "no ROCm release archive for architecture '$1' (x86_64 only)" ;;
     esac
 }
 
-# --- download + verify ----------------------------------------------------
+# --- download and verify --------------------------------------------------
 
 download() {
-    url="$1"
-    out="$2"
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --retry 3 -o "$out" "$url" || return 1
-    elif command -v wget >/dev/null 2>&1; then
-        wget -q -O "$out" "$url" || return 1
+    if have curl; then
+        curl --proto '=https' -fsSL --retry 3 -o "$2" "$1"
     else
-        die "neither curl nor wget is available"
-    fi
+        wget -q -O "$2" "$1"
+    fi || die "failed to download $1"
 }
 
 sha256_of() {
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1" | awk '{print $1}'
-    elif command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 "$1" | awk '{print $1}'
+    if have sha256sum; then
+        sha256sum "$1"
     else
-        die "neither sha256sum nor shasum is available; cannot verify downloads"
+        shasum -a 256 "$1"
     fi
 }
 
-verify_checksum() {
-    file="$1"
-    sha_file="$2"
-    expected="$(awk '{print $1}' "$sha_file" | head -n 1)"
-    [ -n "$expected" ] || die "empty checksum file for $(basename "$file")"
-    actual="$(sha256_of "$file")"
-    [ "$actual" = "$expected" ] || die "checksum mismatch for $(basename "$file"): expected $expected, got $actual"
+fetch_verified() {
+    log "downloading $1.zip"
+    download "$base_url/$1.zip" "$download_dir/$1.zip"
+    download "$base_url/$1.zip.sha256" "$download_dir/$1.zip.sha256"
+    expected=""
+    read -r expected _ < "$download_dir/$1.zip.sha256" || true
+    [ -n "$expected" ] || die "empty checksum file for $1.zip"
+    actual="$(sha256_of "$download_dir/$1.zip")"
+    actual="${actual%% *}"
+    [ "$actual" = "$expected" ] \
+        || die "checksum mismatch for $1.zip: expected $expected, got $actual"
+}
+
+extract() {
+    if have unzip; then
+        unzip -q "$1" -d "$2"
+    else
+        python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$1" "$2"
+    fi || die "failed to extract $(basename "$1")"
+}
+
+# --- runtime prerequisites ------------------------------------------------
+
+# What the installed binaries still lack on this host, one item per line. The
+# loader names the libraries, so the list follows the archive, not this file.
+missing_prerequisites() {
+    if have ldd; then
+        for bin in "$app/bin/mlxcel" "$app/bin/mlxcel-server"; do
+            LC_ALL=C ldd "$bin" 2>&1 || true
+        done | sed -n \
+            -e "s/^.*version \`\\(GLIBC[A-Z]*_[0-9.]*\\)' not found.*$/\\1 (this system's C or C++ library is older than the release needs)/p" \
+            -e 's/^[[:space:]]*\([^[:space:]]*\) => not found.*$/\1/p' | sort -u
+    fi
+    if [ "$1" = "cuda" ]; then
+        [ -e "$PROBE_ROOT/proc/driver/nvidia/version" ] || have nvidia-smi \
+            || printf 'NVIDIA driver\n'
+        cuda="${CUDA_HOME:-${CUDA_PATH:-$PROBE_ROOT/usr/local/cuda}}"
+        [ -e "$cuda/include/cuda_fp16.h" ] \
+            || printf 'CUDA 13 toolkit headers (%s/include; set CUDA_HOME if they are elsewhere)\n' "$cuda"
+    else
+        [ -e "$(rocm_dir)/include/hip/hiprtc.h" ] \
+            || printf 'ROCm 10 hipRTC headers (%s/include)\n' "$(rocm_dir)"
+    fi
+}
+
+report_prerequisites() {
+    missing="$(missing_prerequisites "$1")"
+    [ -n "$missing" ] || return 0
+    log "mlxcel will not run until these runtime prerequisites are installed:"
+    printf '%s\n' "$missing" | sed 's/^/  - /'
+    if [ "$1" = "cuda" ]; then
+        log "needed for CUDA: the NVIDIA driver, the CUDA 13 toolkit, cuDNN 9 and OpenBLAS (libopenblas0)"
+    else
+        log "needed for ROCm: the ROCm 10 runtime and OpenBLAS (libopenblas0)"
+    fi
+    log "see https://github.com/$REPO/blob/main/docs/installation.md"
 }
 
 # --- install --------------------------------------------------------------
 
-release_base_url() {
-    if [ "$VERSION" = "latest" ]; then
-        printf 'https://github.com/%s/releases/latest/download' "$REPO"
-    else
-        printf 'https://github.com/%s/releases/download/%s' "$REPO" "$VERSION"
-    fi
-}
-
-extract_archive() {
-    archive="$1"
-    dest="$2"
-    if command -v unzip >/dev/null 2>&1; then
-        unzip -q "$archive" -d "$dest"
-    elif command -v python3 >/dev/null 2>&1; then
-        python3 -c 'import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$archive" "$dest"
-    else
-        die "neither unzip nor python3 is available to extract $(basename "$archive")"
-    fi
-}
-
-install_binary() {
-    asset="$1"
-    work="$2"
-    bin_name="$3"
-    src="$work/$asset/bin/$bin_name"
-    [ -f "$src" ] || die "archive $asset.zip does not contain bin/$bin_name"
-    mkdir -p "$INSTALL_DIR/bin"
-    cp "$src" "$INSTALL_DIR/bin/$bin_name"
-    chmod +x "$INSTALL_DIR/bin/$bin_name"
+link_binary() {
+    # Rename a new link over the old name, so the name never goes missing.
+    ln -s "../lib/mlxcel/bin/$1" "$stage/$1"
+    mv -f "$stage/$1" "$PREFIX/bin/$1"
 }
 
 main() {
     arch="$(detect_arch)"
     stack="$(detect_gpu_stack)"
-    if [ -z "$stack" ]; then
-        die "no supported GPU stack detected (need an NVIDIA CUDA driver or an AMD ROCm runtime); refusing to install a CPU-only build"
+    cli_asset="$(cli_asset_name "$arch" "$stack")"
+    server_asset="mlxcel-server-${cli_asset#mlxcel-}"
+
+    have curl || have wget || die "neither curl nor wget is available"
+    have unzip || have python3 || die "neither unzip nor python3 is available"
+    have sha256sum || have shasum || die "neither sha256sum nor shasum is available"
+
+    case "$PREFIX" in
+        /.local) die "HOME is not set; set MLXCEL_INSTALL_DIR" ;;
+        /*) ;;
+        *) PREFIX="$(pwd)/$PREFIX" ;;
+    esac
+    app="$PREFIX/lib/mlxcel"
+    if [ -e "$app" ] && [ ! -e "$app/$MARKER" ]; then
+        die "$app exists and was not created by this installer; move it away or set MLXCEL_INSTALL_DIR"
     fi
-
-    need_cmd awk
-    need_cmd head
-    need_cmd uname
-
-    prereqs="$(missing_prerequisites "$stack")"
-    if [ -n "$prereqs" ] && [ "$SKIP_PREREQS" != "1" ]; then
-        log "the following runtime prerequisites are missing for the $stack stack:"
-        printf '%s\n' "$prereqs" | while IFS= read -r line; do printf '  - %s\n' "$line"; done
-    fi
-
-    names="$(asset_names "$arch" "$stack")"
-    cli_asset="${names%% *}"
-    server_asset="${names#* }"
-
-    base_url="$(release_base_url)"
-    work="$(mktemp -d)"
-    trap 'rm -rf "$work"' EXIT INT TERM
-
-    for asset in "$cli_asset" "$server_asset"; do
-        log "downloading $asset.zip"
-        download "$base_url/$asset.zip" "$work/$asset.zip" || die "failed to download $asset.zip from $base_url"
-        download "$base_url/$asset.zip.sha256" "$work/$asset.zip.sha256" \
-            || die "failed to download $asset.zip.sha256 from $base_url"
-        verify_checksum "$work/$asset.zip" "$work/$asset.zip.sha256"
-        extract_archive "$work/$asset.zip" "$work"
+    for bin in mlxcel mlxcel-server; do
+        [ ! -d "$PREFIX/bin/$bin" ] || die "$PREFIX/bin/$bin is a directory"
     done
 
-    install_binary "$cli_asset" "$work" mlxcel
-    install_binary "$server_asset" "$work" mlxcel-server
+    if [ "$VERSION" = "latest" ]; then
+        base_url="https://github.com/$REPO/releases/latest/download"
+    else
+        base_url="https://github.com/$REPO/releases/download/$VERSION"
+    fi
 
-    log "installed mlxcel and mlxcel-server into $INSTALL_DIR/bin"
-    log "add $INSTALL_DIR/bin to PATH if it is not already there"
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM HUP
+    download_dir="$(mktemp -d)"
+    fetch_verified "$cli_asset"
+    fetch_verified "$server_asset"
+
+    mkdir -p "$PREFIX/bin" "$PREFIX/lib"
+    # Beside the target, so that the swap below is two renames.
+    stage="$(mktemp -d "$PREFIX/lib/.mlxcel-install.XXXXXX")"
+    for asset in "$cli_asset" "$server_asset"; do
+        extract "$download_dir/$asset.zip" "$stage"
+        rm -f "$download_dir/$asset.zip"
+    done
+    for bin in "$cli_asset/bin/mlxcel" "$server_asset/bin/mlxcel-server"; do
+        [ -f "$stage/$bin" ] || die "the archive does not contain $bin"
+        chmod 755 "$stage/$bin"
+    done
+    # Both archives carry the same headers; the server adds only its binary.
+    new="$stage/$cli_asset"
+    mv "$stage/$server_asset/bin/mlxcel-server" "$new/bin/"
+    : > "$new/$MARKER"
+
+    if [ -e "$app" ]; then
+        mv "$app" "$stage/old"
+    fi
+    mv "$new" "$app"
+    link_binary mlxcel
+    link_binary mlxcel-server
+
+    log "installed mlxcel and mlxcel-server ($cli_asset, $VERSION) into $app"
+    case ":${PATH}:" in
+        *":$PREFIX/bin:"*) ;;
+        *) log "add $PREFIX/bin to PATH" ;;
+    esac
+    [ "${MLXCEL_SKIP_PREREQS:-0}" = "1" ] || report_prerequisites "$stack"
 }
 
 main "$@"
