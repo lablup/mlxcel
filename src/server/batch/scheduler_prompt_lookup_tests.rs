@@ -1269,6 +1269,120 @@ fn paged_prompt_lookup_cap_covers_measured_continuation_and_stops_at_boundary() 
     }
 }
 
+/// Positions per paged block in the block-budget tests. The model has one
+/// layer, so a row that needs a block needs exactly one.
+const TIGHT_BLOCK: usize = 8;
+
+/// The first `len` tokens of the cycle from 0: a prompt its reply copies.
+fn walk_prompt(len: usize) -> Vec<i32> {
+    cycle_from(0, len)
+}
+
+/// Prefill one paged row per prompt length, in order, then leave the pool
+/// exactly `free` blocks. No decode tick has run, so each row's KV holds its
+/// prompt and every row can propose.
+fn paged_rows_with_free_blocks(
+    lens: &[usize],
+    max_tokens: usize,
+    free: usize,
+) -> (
+    BatchScheduler,
+    Vec<SequenceId>,
+    Vec<mpsc::Receiver<GenerateEvent>>,
+) {
+    let mut sched = scheduler_with_storage(Some(lens.len()), DecodeStorageBackend::Paged);
+    sched.paged_block_size_override = Some(TIGHT_BLOCK);
+    let mut done = Done::new();
+    let mut ids = Vec::new();
+    let mut rxs = Vec::new();
+    for &len in lens {
+        rxs.push(enqueue(&mut sched, &walk_prompt(len), max_tokens));
+        assert_eq!(tick(&mut sched, &mut done), Tick::Prefill);
+        sched.discard_lookahead();
+        let new = sched.active_batch.sequence_ids();
+        ids.extend(
+            new.into_iter()
+                .filter(|id| !ids.contains(id))
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(ids.len(), lens.len(), "every row decodes");
+    let live = sched
+        .engine
+        .pool()
+        .paged_pool_ref()
+        .expect("paged pool")
+        .live_block_count();
+    sched
+        .engine
+        .pool_mut()
+        .set_paged_block_budget(Some(live + free));
+    assert_eq!(sched.engine.pool().free_paged_block_budget(), Some(free));
+    (sched, ids, rxs)
+}
+
+/// #4456: the tick's reservation covers one position per row, and the
+/// proposing rows run one after another. A verify block that takes the block a
+/// later row was counted for leaves that row's forward an exhausted pool,
+/// which panics. The first row here is mid-block and the others sit on a block
+/// boundary, with one free block for each of those others: the first row must
+/// decode one plain token, and the others may still verify. One more block and
+/// every row verifies.
+#[test]
+fn a_verify_block_leaves_the_blocks_of_the_rows_still_to_run() {
+    const MAX_TOKENS: usize = 30;
+    for lens in [&[20, 24][..], &[20, 24, 32][..]] {
+        let boundary_rows = lens.len() - 1;
+        for free in [boundary_rows, boundary_rows + 1] {
+            let (mut sched, ids, rxs) = paged_rows_with_free_blocks(lens, MAX_TOKENS, free);
+            sched.execute_decode_step(&ids);
+            assert_synchronous_state(&mut sched);
+            let grown: Vec<usize> = ids
+                .iter()
+                .map(|&id| len_of(&sched, id).expect("no row left the batch") - 1)
+                .collect();
+            let first_verifies = free > boundary_rows;
+            assert_eq!(
+                grown[0] > 1,
+                first_verifies,
+                "rows {lens:?}, {free} free: the first row's tokens this tick, {grown:?}"
+            );
+            assert!(
+                grown[0] >= 1 && grown[1..].iter().all(|&n| n > 1),
+                "rows {lens:?}, {free} free: every row decodes and the last ones verify, {grown:?}"
+            );
+
+            // To the end under the same budget, preemptions included.
+            let mut done = Done::new();
+            drain(&mut sched, &mut done);
+            for (&len, rx) in lens.iter().zip(&rxs) {
+                assert_eq!(
+                    tokens_of(&done, &walk_prompt(len)),
+                    cycle_from(len, MAX_TOKENS),
+                    "rows {lens:?}, {free} free: the row of {len} emits the plain decode's tokens"
+                );
+                completion(rx);
+            }
+        }
+    }
+}
+
+/// #4456: the plain rows of a tick step before the proposing ones, and a pad
+/// row opened for that step must not take the block a proposing row was
+/// counted for. Padding itself runs on CUDA only; opening the row does not.
+#[test]
+fn a_pad_row_leaves_the_block_of_a_row_outside_the_step() {
+    for (free, opens) in [(1, false), (2, true)] {
+        let (mut sched, ids, _rxs) = paged_rows_with_free_blocks(&[17, 18, 19, 24], 30, free);
+        sched.paged_admission_watermark = 0.0;
+        assert_eq!(
+            sched.open_decode_pad_row(&ids[..3]).is_some(),
+            opens,
+            "{free} free blocks, one of them the fourth row's"
+        );
+    }
+}
+
 /// A draft model that agrees with the cycle target below token 8 and proposes
 /// `t + 2` from there on, so a row walking low tokens accepts every proposal
 /// and a row walking high tokens rejects the first.

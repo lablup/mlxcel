@@ -191,17 +191,23 @@ impl BatchScheduler {
     /// Open one pad row, or `None` when the pool has no free slot for it, it
     /// does not come out pooled, or its one block per layer would take budget
     /// this step's real rows (and the lookahead prime behind them) may need,
-    /// or the headroom the admission watermark keeps for new prefills. A pad
-    /// row inside that headroom would be released by the next admission's
-    /// reclaim and reopened the tick after, churning every tick.
+    /// or an active row outside this step (a prompt-lookup row verifies after
+    /// the plain rows' step, #4456), or the headroom the admission watermark
+    /// keeps for new prefills. A pad row inside that headroom would be released
+    /// by the next admission's reclaim and reopened the tick after, churning
+    /// every tick.
     /// A pad row holds its slot only until a request wants it
     /// (`allocate_sequence_state` closes the pad rows and retries).
-    fn open_decode_pad_row(&mut self, seq_ids: &[SequenceId]) -> Option<SequenceId> {
+    pub(super) fn open_decode_pad_row(&mut self, seq_ids: &[SequenceId]) -> Option<SequenceId> {
         // The real rows' need and the headroom do not depend on the pad row:
         // with no block left beyond them, skip the open and close a pad row
         // would cost on every tick a busy pool runs (a pad row needs at least
         // one block).
-        let reserved = decode_block_need(self, seq_ids, 2) + self.paged_admission_reserve();
+        let mut others = self.active_batch.sequence_ids();
+        others.retain(|id| !seq_ids.contains(id));
+        let reserved = decode_block_need(self, seq_ids, 2)
+            + decode_block_need(self, &others, 1)
+            + self.paged_admission_reserve();
         if self
             .available_paged_blocks()
             .is_some_and(|free| free <= reserved.blocks)
