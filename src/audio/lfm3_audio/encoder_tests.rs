@@ -35,7 +35,7 @@ fn read_f32(array: &MlxArray) -> Vec<f32> {
     }
 }
 
-fn downsampler_weights() -> WeightMap {
+pub(in crate::audio::lfm3_audio) fn downsampler_weights() -> WeightMap {
     let mut weights = WeightMap::new();
     let p = "audio_tower.downsample";
     for name in ["conv_in", "conv_mid", "conv_end"] {
@@ -51,7 +51,7 @@ fn downsampler_weights() -> WeightMap {
     weights
 }
 
-fn tiny_trunk_weights() -> WeightMap {
+pub(in crate::audio::lfm3_audio) fn tiny_trunk_weights() -> WeightMap {
     let mut weights = WeightMap::new();
     for layer in 0..3 {
         let p = format!("model.layers.{layer}");

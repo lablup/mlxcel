@@ -515,6 +515,27 @@ impl LanguageModel for Lfm3AudioModel {
         )
     }
 
+    /// Prefill samples one row, so only that row is projected (#3070).
+    fn last_row_logits(
+        &self,
+        input_ids: &MlxArray,
+        input_embeddings: Option<&MlxArray>,
+        seq_id: Option<SequenceId>,
+        caches: &mut [KVCache],
+        mask: Option<&MlxArray>,
+        last_pos: usize,
+    ) -> Option<UniquePtr<MlxArray>> {
+        Some(mlxcel_core::generate::last_row_logits_from(
+            &self.backbone,
+            input_ids,
+            input_embeddings,
+            seq_id,
+            caches,
+            mask,
+            last_pos,
+        ))
+    }
+
     fn reset_runtime_state(&self) {
         self.backbone.reset_runtime_state();
     }
@@ -578,3 +599,7 @@ impl LanguageModel for Lfm3AudioModel {
         self.backbone.embed_tokens(input_ids)
     }
 }
+
+#[cfg(test)]
+#[path = "model_tests.rs"]
+mod model_tests;
