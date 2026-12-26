@@ -169,8 +169,11 @@ if [ "$SKIP_STRUCTURAL" -eq 0 ]; then
   echo "== [structural] byte-exact + per-family signature emitter gate (cargo test) =="
   # The whole validation tests module: the byte-exact goldens
   # (registered_fixtures_are_byte_exact) plus the golden-less dense-family
-  # signatures (structural_families_emit_expected_signature, issue #497).
-  cargo test -p mlxcel-xla --lib validation::tests -- --nocapture
+  # signatures (structural_families_emit_expected_signature, issue #497). The
+  # goldens are frozen at the default prefill chunk, so an override exported for
+  # the execution tiers stays out of this one (issue #3591).
+  env -u MLXCEL_XLA_MOE_PREFILL_CHUNK \
+    cargo test -p mlxcel-xla --lib validation::tests -- --nocapture
   echo "[structural] PASS"
 fi
 if [ "$STRUCTURAL_ONLY" -eq 1 ]; then
