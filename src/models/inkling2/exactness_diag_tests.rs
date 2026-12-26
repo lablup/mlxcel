@@ -109,6 +109,7 @@ fn real_checkpoint_probe_passes_at_the_dspark_width() {
 #[test]
 #[ignore = "needs a real Inkling 2 checkpoint and the GPU lock"]
 fn verify_block_vs_chain_per_op() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let path =
         std::env::var("INKLING2_DIAG_MODEL").unwrap_or_else(|_| "models/inkling-2-mini".into());
     if !std::path::Path::new(&path).join("config.json").exists() {
@@ -174,6 +175,7 @@ fn verify_block_vs_chain_per_op() {
 #[test]
 #[ignore = "diagnostic; run under the GPU lock"]
 fn tiny_verify_block_vs_chain_per_op() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let none = TokenBiasMap::new();
     let input = |t: &[i32]| mlxcel_core::from_slice_i32(t, &[1, t.len() as i32]);
     for passes in [1, 3] {
