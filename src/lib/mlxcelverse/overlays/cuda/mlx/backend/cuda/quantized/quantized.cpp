@@ -17,7 +17,9 @@
 // the per-pair gather_qmv instead (lablup/mlxcel#2784); (7) give a
 // row-contiguous weight, scale or bias plane its dense strides before the
 // kernel choice, so a plane with one group per row is not refused
-// (lablup/mlxcel#4173).
+// (lablup/mlxcel#4173); (8) send one-row affine QuantizedMatmul products over a
+// batched (non-2D) weight that would take qmm_naive to qmv at every batch
+// size, as (6) does for gathers (lablup/mlxcel#4394).
 //
 // Modified from upstream MLX de54280a69d82dbdb0e7394b696773e7961317cc mlx/backend/cuda/quantized/quantized.cpp
 //
@@ -246,6 +248,17 @@ array with_dense_strides(const array& x) {
 bool gather_qmm_one_row_qmv_enabled() {
   static const bool enabled = []() {
     const char* e = std::getenv("MLXCEL_GATHER_QMM_ONE_ROW_QMV");
+    return !(e && e[0] == '0' && e[1] == '\0');
+  }();
+  return enabled;
+}
+
+// `MLXCEL_QMM_ONE_ROW_QMV=0` keeps one-row affine QuantizedMatmul products
+// over a batched weight on qmm_naive from eight batch entries on
+// (lablup/mlxcel#4394). Read once: this is on the decode path.
+bool qmm_one_row_qmv_enabled() {
+  static const bool enabled = []() {
+    const char* e = std::getenv("MLXCEL_QMM_ONE_ROW_QMV");
     return !(e && e[0] == '0' && e[1] == '\0');
   }();
   return enabled;
@@ -772,8 +785,21 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     return;
   }
 
+  // [mlxcel #4394] One row per batch entry against a batched weight (the
+  // in-place Q4 KV attention's f32 score product: [B, Hkv, rows, 1, D] against
+  // [B, Hkv, 1, S, D / 8]) is B independent one-row products, and qmv is what
+  // such a product takes below eight entries. Keeping it there at every batch
+  // size gives every row the bits it gets alone, so a verify block and the same
+  // tokens decoded one at a time agree, whatever the head layout. A 2D weight is
+  // folded into rows above and keeps its routing; qmm_sm80 and qmm_sm90 keep
+  // theirs; a non-transposed product fails supports_qmv and stays on
+  // qmm_naive at every batch size.
+  const bool one_row_qmv = mode_ == QuantizationMode::Affine && transpose_ &&
+      M == 1 && w.ndim() > 2 && supports(supports_qmv) &&
+      qmm_one_row_qmv_enabled();
+
   if (can_use_qmm_naive) {
-    if (can_use_qmv && (M * B < qmv_below)) {
+    if (can_use_qmv && (M * B < qmv_below || one_row_qmv)) {
       trace(can_use_fp_qmv ? "fp_qmv" : "qmv");
       call_qmv();
     } else {
