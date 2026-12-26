@@ -33,10 +33,25 @@ Prebuilt `mlxcel-macos-aarch64.zip` archives are also attached to the [latest re
 
 ### Install on Linux
 
-Linux binaries are not published to the Homebrew tap. Download an archive from the [latest release](https://github.com/lablup/mlxcel/releases/latest) or [build from source](#build-from-source):
+Linux binaries are not published to the Homebrew tap. Install `mlxcel` and `mlxcel-server` with one command:
+
+```bash
+curl -fsSL https://github.com/lablup/mlxcel/releases/latest/download/install.sh | sh
+```
+
+It picks the archives for your architecture and GPU stack (NVIDIA CUDA, or AMD ROCm on x86_64), verifies their checksums, installs into `~/.local`, and names the runtime libraries your system still lacks. The [installer section](docs/installation.md#one-line-installer) lists the options. v0.10.0 is the first release to include it; for earlier releases, or to choose the archive yourself, install by hand:
+
+<details>
+<summary>Install from the release archives</summary>
+
+Download an archive from the [latest release](https://github.com/lablup/mlxcel/releases/latest) or [build from source](#build-from-source):
 
 - **NVIDIA:** Download `mlxcel-linux-*-cuda13.zip` for the CLI or `mlxcel-server-linux-*-cuda13.zip` for the server (both `x86_64` and `aarch64` are published).
 - **AMD (x86_64):** Download `mlxcel-linux-x86_64-rocm.zip` for the CLI or `mlxcel-server-linux-x86_64-rocm.zip` for the server. Both require a [ROCm 10 runtime with hipRTC headers](docs/installation.md#runtime-bundle), OpenBLAS and OpenSSL 3.
+
+Check each archive with `sha256sum -c` against its `.sha256` file, unpack it, and link `bin/mlxcel` (or `bin/mlxcel-server`) into a directory on your `PATH`. Do not move the binary out of the unpacked directory: the CUDA builds need the `include/` directory beside `bin/` at run time.
+
+</details>
 
 On Linux with an NVIDIA GPU, releases also ship the CUDA container image `ghcr.io/lablup/mlxcel:vX.Y.Z-cuda13` and the Helm chart `oci://ghcr.io/lablup/charts/mlxcel`; see [Docker](docs/docker.md) and [Kubernetes](docs/kubernetes.md).
 

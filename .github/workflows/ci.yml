@@ -132,6 +132,7 @@ jobs:
       webui_installed: ${{ steps.filter.outputs.webui_installed }}
       docker: ${{ steps.filter.outputs.docker }}
       docker_tags: ${{ steps.filter.outputs.docker_tags }}
+      install_script: ${{ steps.filter.outputs.install_script }}
       helm_chart: ${{ steps.filter.outputs.helm_chart }}
     steps:
       - uses: actions/checkout@v7
@@ -399,6 +400,11 @@ jobs:
             # The image tag rule of release.yml's publish-images job.
             docker_tags:
               - 'scripts/ci/docker_image_tags*'
+              - '.github/workflows/release.yml'
+            # scripts/install.sh and the release.yml job that attaches it.
+            install_script:
+              - 'scripts/install.sh'
+              - 'scripts/ci/install_sh_test.sh'
               - '.github/workflows/release.yml'
             # The Helm chart and the scripts that check it. Gates `helm-chart`.
             helm_chart:
@@ -2694,6 +2700,22 @@ jobs:
           persist-credentials: false
       - name: Check the image tag rule
         run: bash scripts/ci/docker_image_tags_test.sh
+
+  # scripts/install.sh (issue #3918): the one-line Linux CUDA/ROCm installer.
+  install-script:
+    name: install.sh
+    needs: changes
+    if: needs.changes.outputs.install_script == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check the one-line installer
+        run: bash scripts/ci/install_sh_test.sh
 
   # ============================================================================
   # Helm chart (hosted, no GPU)
