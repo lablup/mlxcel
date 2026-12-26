@@ -186,19 +186,31 @@ MLXCEL_CTX_SIZE = 65536
 TEMPLATE_HEADROOM = 256
 
 
-def mlxcel_ctx_size(shapes: list[Shape]) -> int:
+def mlxcel_slots(extra: list[str]) -> int:
+    """How many slots split ``--ctx-size``: the operator's batch size or parallelism, else 32."""
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--parallel", type=int, default=MLXCEL_PARALLEL)
+    parser.add_argument("--max-batch-size", type=int)
+    given, _ = parser.parse_known_args(extra)
+    slots = given.parallel if given.max_batch_size is None else given.max_batch_size
+    return slots if slots > 0 else MLXCEL_PARALLEL  # --parallel -1 lets the server choose
+
+
+def mlxcel_ctx_size(shapes: list[Shape], slots: int = MLXCEL_PARALLEL) -> int:
     """``--ctx-size`` for mlxcel-server: 65536 (the epic's setting) unless a shape needs more.
 
     An explicit ``--parallel N`` splits ``--ctx-size`` into N per-slot windows,
-    so each slot holds ``ctx / 32`` tokens (2048 at the default). A shape fits
+    so each slot holds ``ctx / N`` tokens (2048 at the default). A shape fits
     when input + output + template headroom is within one slot; the 8192x128
     long-prompt shape gets per-slot windows of the next power of two.
     """
     need = max(s.input_len + s.output_len for s in shapes) + TEMPLATE_HEADROOM
-    per_slot = MLXCEL_CTX_SIZE // MLXCEL_PARALLEL
+    if need * slots <= MLXCEL_CTX_SIZE:
+        return MLXCEL_CTX_SIZE
+    per_slot = 1
     while per_slot < need:
         per_slot *= 2
-    return max(MLXCEL_CTX_SIZE, per_slot * MLXCEL_PARALLEL)
+    return per_slot * slots
 
 
 def vllm_max_model_len(shapes: list[Shape]) -> int:
@@ -218,6 +230,7 @@ def vllm_max_model_len(shapes: list[Shape]) -> int:
 def server_command(engine: str, args: argparse.Namespace, port: int) -> list[str]:
     """The launch command for one engine, with the operator's extra args appended."""
     if engine == "mlxcel":
+        slots = mlxcel_slots(shlex.split(args.mlxcel_args or ""))
         cmd = [
             args.mlxcel_bin,
             "-m",
@@ -225,7 +238,7 @@ def server_command(engine: str, args: argparse.Namespace, port: int) -> list[str
             "--parallel",
             str(MLXCEL_PARALLEL),
             "--ctx-size",
-            str(mlxcel_ctx_size(args.shapes)),
+            str(mlxcel_ctx_size(args.shapes, slots)),
             "--metrics",
             "--host",
             args.host,
