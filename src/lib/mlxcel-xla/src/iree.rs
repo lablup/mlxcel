@@ -57,15 +57,15 @@ use mlxcel_core::session::PreparedPrefill;
 use safetensors::{Dtype, SafeTensors};
 
 use crate::emitter::{
-    Config, DeepStackConfig, Gemma3nConfig, LlavaVisionConfig, PackedExpertSpecs, Precision,
-    ProjectionLayout, QuantConfig, QuantScaleDtype, StateTensorSpec, VisionProjector, WeightScheme,
-    check_packed_supported, emit_decode_ragged_with_native, emit_decode_with_native,
-    emit_gemma3n_decode_ragged_with_qmv, emit_gemma3n_decode_with_qmv,
-    emit_gemma3n_prefill_embeddings_ple_with_qmv, emit_gemma3n_prefill_with_qmv,
-    emit_prefill_embeddings_deepstack_with, emit_prefill_embeddings_with, emit_prefill_with,
-    gemma3n_qmv_artifact_identity, gemma3n_qmv_is_available, gemma3n_weight_specs,
-    mla_absorb_requested, quant_in_graph, resolve_pinned_precision_with_override,
-    resolve_quant_scale_dtype,
+    Config, DeepStackConfig, Gemma3nConfig, LlavaVisionConfig, OnePassReason, PackedExpertSpecs,
+    Precision, PrefillEntry, PrefillPlan, ProjectionLayout, QuantConfig, QuantScaleDtype,
+    StateTensorSpec, VisionProjector, WeightScheme, check_packed_supported,
+    emit_decode_ragged_with_native, emit_decode_with_native, emit_gemma3n_decode_ragged_with_qmv,
+    emit_gemma3n_decode_with_qmv, emit_gemma3n_prefill_embeddings_ple_with_qmv,
+    emit_gemma3n_prefill_with_qmv, emit_prefill_embeddings_deepstack_with,
+    emit_prefill_embeddings_with, emit_prefill_with, gemma3n_qmv_artifact_identity,
+    gemma3n_qmv_is_available, gemma3n_weight_specs, mla_absorb_requested, quant_in_graph,
+    refuse_attention_past_chunk, resolve_pinned_precision_with_override, resolve_quant_scale_dtype,
 };
 #[cfg(feature = "diagnostics")]
 use crate::emitter::{
@@ -384,6 +384,20 @@ unsafe extern "C" {
     /// request refused on the Rust side never leaves the slot's previous KV or
     /// recurrent state live for the ragged decode (issue #3340).
     fn xla_llama_slot_invalidate(c: *mut XlaCtx, slot: c_int) -> c_int;
+    /// Record how the prefill entries run (issue #4417): tokens per chunk of
+    /// the token and embeddings entries (0 for one pass) and the
+    /// `[layers, heads, width]` of a cache row.
+    fn xla_llama_set_prefill_chunks(
+        c: *mut XlaCtx,
+        token_chunk: c_int,
+        embeddings_chunk: c_int,
+        kv_layers: c_int,
+        kv_heads: c_int,
+        kv_width: c_int,
+    ) -> c_int;
+    /// Test support: fail the given 1-based chunk of every chunked prefill.
+    #[cfg(feature = "test-support")]
+    fn xla_test_set_prefill_chunk_failure(c: *mut XlaCtx, chunk: c_int);
     /// Test support (issue #3340): allocations of the per-slot recurrent-state
     /// set and their device bytes.
     #[cfg(feature = "test-support")]
@@ -1054,6 +1068,27 @@ impl RuntimeConfig {
 
     fn has_recurrent_state(&self) -> bool {
         !self.state_tensors().is_empty()
+    }
+
+    /// How `entry` runs: in chunks, or in one pass and why (issue #4417).
+    fn prefill_plan(&self, entry: PrefillEntry) -> PrefillPlan {
+        match self {
+            Self::Dense(config) => config.prefill_plan(entry),
+            Self::Gemma3n(_) => PrefillPlan::OnePass(OnePassReason::Gemma3n),
+        }
+    }
+
+    /// `[layers, heads, width]` of the cache a chunked prefill reads; zeros for
+    /// a runtime whose prefills all stay one pass.
+    fn kv_row(&self) -> [usize; 3] {
+        match self {
+            Self::Dense(config) => [
+                config.attn_layer_count(),
+                config.cache_heads(),
+                config.cache_dim(),
+            ],
+            Self::Gemma3n(_) => [0; 3],
+        }
     }
 
     /// The state layout as `xla_llama_create` receives it.
@@ -1963,6 +1998,43 @@ struct CompiledBundle {
     prefill_embeddings_deepstack_vmfb: Option<PathBuf>,
     decode_vmfb: PathBuf,
     compatibility_fingerprint: u64,
+    prefill_chunks: PrefillChunks,
+}
+
+/// How the bundle's two chunkable prefill entries run, and the KV cache layout
+/// a chunk reads (issue #4417). The shim learns it right after the context is
+/// created.
+#[derive(Clone, Copy, Debug)]
+struct PrefillChunks {
+    /// Tokens per call of the token entry, `None` for one pass.
+    tokens: Option<usize>,
+    /// Rows per call of the embeddings entry, `None` for one pass or no entry.
+    embeddings: Option<usize>,
+    /// `[layers, heads, width]` of a cache row.
+    kv_row: [usize; 3],
+}
+
+impl PrefillChunks {
+    fn install(self, ctx: *mut XlaCtx) -> Result<(), String> {
+        let chunk = |value: Option<usize>| checked_ffi_int(value.unwrap_or(0), "prefill chunk");
+        let [layers, heads, width] = self.kv_row;
+        // Safety: `ctx` is a live context the caller has just created.
+        let rc = unsafe {
+            xla_llama_set_prefill_chunks(
+                ctx,
+                chunk(self.tokens)?,
+                chunk(self.embeddings)?,
+                checked_ffi_int(layers, "KV layers")?,
+                checked_ffi_int(heads, "KV heads")?,
+                checked_ffi_int(width, "KV width")?,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(format!("xla_llama_set_prefill_chunks failed (status {rc})"))
+        }
+    }
 }
 
 /// Compile the token prefill, embeddings prefill, and decode entries as one
@@ -2053,6 +2125,13 @@ fn compile_bundle(
     // Issue #3339: the state layout is part of the artifact identity, so a
     // context is never created against a bundle compiled for other state shapes.
     cfg.state_ffi()?.identity().hash(&mut fingerprint);
+    for entry in [
+        PrefillEntry::Tokens,
+        PrefillEntry::Embeddings,
+        PrefillEntry::DeepStack,
+    ] {
+        cfg.prefill_plan(entry).identity().hash(&mut fingerprint);
+    }
     prefill_mlir.hash(&mut fingerprint);
     prefill_embeddings
         .map(|(mlir, _)| mlir)
@@ -2068,6 +2147,12 @@ fn compile_bundle(
         prefill_embeddings_deepstack_vmfb: pre_embeddings_deepstack,
         decode_vmfb: dec,
         compatibility_fingerprint: compatibility_fingerprint.max(1),
+        prefill_chunks: PrefillChunks {
+            tokens: cfg.prefill_plan(PrefillEntry::Tokens).chunk(),
+            embeddings: prefill_embeddings
+                .and_then(|_| cfg.prefill_plan(PrefillEntry::Embeddings).chunk()),
+            kv_row: cfg.kv_row(),
+        },
     })
 }
 
@@ -3329,6 +3414,24 @@ fn path_cstring(p: &Path) -> Result<CString, String> {
         .map_err(|_| format!("path has an interior nul byte: {}", p.display()))
 }
 
+/// Refuse a payload whose attention bias the chunked embeddings prefill cannot
+/// honour, before any device call. A one-pass entry takes every valid bias.
+fn refuse_unchunkable_bias(
+    prepared: &PreparedIreePrefill,
+    chunk: Option<usize>,
+) -> Result<(), String> {
+    match chunk {
+        // A causal bias masks every later key already.
+        Some(chunk) if !prepared.causal => refuse_attention_past_chunk(
+            &prepared.attention_bias,
+            prepared.context_capacity,
+            prepared.effective_len,
+            chunk,
+        ),
+        _ => Ok(()),
+    }
+}
+
 fn prepared_descriptors(
     prepared: &PreparedIreePrefill,
 ) -> Result<(XlaTensorDesc, XlaTensorDesc, XlaTensorDesc), String> {
@@ -3437,7 +3540,22 @@ fn create_bucket_ctx(
         bucket_started,
         Some("tensors=0 uploaded_bytes=0 dequantize_ms=0 pack_ms=0 copy_ms=0"),
     );
-    Ok(ctx)
+    install_prefill_chunks(ctx, bundle)
+}
+
+/// Give a context it has just created the bundle's chunk layout, or free it.
+fn install_prefill_chunks(
+    ctx: *mut XlaCtx,
+    bundle: &CompiledBundle,
+) -> Result<*mut XlaCtx, String> {
+    match bundle.prefill_chunks.install(ctx) {
+        Ok(()) => Ok(ctx),
+        Err(error) => {
+            // Safety: the caller created `ctx` and has not shared it.
+            unsafe { xla_llama_free(ctx) };
+            Err(error)
+        }
+    }
 }
 
 /// Load the weights and create the C execution context for a (prefill, decode)
@@ -3561,6 +3679,7 @@ fn create_ctx_with_diagnostics(
              (IREE runtime; see stderr for the annotated status)"
         ));
     }
+    let ctx = install_prefill_chunks(ctx, bundle)?;
     report_load_timing("language-module-load", create_started);
     let upload_started = std::time::Instant::now();
     if let Err(error) = upload_weights_with_sink(
@@ -3611,6 +3730,8 @@ pub struct IreeLlama {
     position_mode: PreparedPositionMode,
     decode_position: DecodePositionState,
     deepstack_schema: Option<DeepStackConfig>,
+    /// Rows per embeddings prefill call, `None` for one pass (issue #4417).
+    embeddings_chunk: Option<usize>,
     /// Whether the model threads recurrent state (issue #3339). An empty
     /// prompt prefix then resets the state instead of running a
     /// `real_len = 0` prefill, which the shim refuses for such a model.
@@ -3732,6 +3853,7 @@ impl IreeLlama {
             position_mode: cfg.position_mode(),
             decode_position: DecodePositionState::new(cfg.context_capacity()),
             deepstack_schema: cfg.deepstack().cloned(),
+            embeddings_chunk: bundle.prefill_chunks.embeddings,
             has_state: cfg.has_recurrent_state(),
         })
     }
@@ -3802,6 +3924,7 @@ impl IreeLlama {
         )
         .map_err(|error| error.to_string())?;
         let rope_delta = prepared.positions.rope_delta();
+        refuse_unchunkable_bias(&prepared, self.embeddings_chunk)?;
         let (embeddings, positions, attention_bias) = prepared_descriptors(&prepared)?;
         let real_len = i32::try_from(prepared.effective_len)
             .map_err(|_| "prepared effective length does not fit i32".to_string())?;
@@ -4051,6 +4174,14 @@ impl IreeLlama {
         Ok(out)
     }
 
+    /// Test support (issue #4417): fail the 1-based chunk `chunk` of every
+    /// later chunked prefill; 0 restores the normal path.
+    #[cfg(feature = "test-support")]
+    pub fn test_set_prefill_chunk_failure(&mut self, chunk: i32) {
+        // Safety: `self.ctx` remains valid for the lifetime of this engine.
+        unsafe { xla_test_set_prefill_chunk_failure(self.ctx, chunk) };
+    }
+
     /// Test support (issue #3028): the shim's decode-step scalar state
     /// (`0` not attempted, `1` reuse active, `-1` fallback).
     #[cfg(feature = "test-support")]
@@ -4233,6 +4364,8 @@ pub struct IreeRaggedLlama {
     dense_ple_shape: Option<[usize; 3]>,
     position_mode: PreparedPositionMode,
     deepstack_schema: Option<DeepStackConfig>,
+    /// Rows per embeddings prefill call, `None` for one pass (issue #4417).
+    embeddings_chunk: Option<usize>,
     #[cfg(feature = "diagnostics")]
     diagnostic_layout: Option<Gemma3nDiagnosticLayout>,
 }
@@ -4545,6 +4678,7 @@ impl IreeRaggedLlama {
             dense_ple_shape: cfg.dense_ple_shape(),
             position_mode: cfg.position_mode(),
             deepstack_schema: cfg.deepstack().cloned(),
+            embeddings_chunk: bundle.prefill_chunks.embeddings,
             #[cfg(feature = "diagnostics")]
             diagnostic_layout,
         })
@@ -4665,6 +4799,14 @@ impl IreeRaggedLlama {
     pub fn test_set_slot_store_failure(&mut self, fail: bool) {
         // Safety: `self.ctx` remains valid for the lifetime of this engine.
         unsafe { xla_test_set_slot_store_failure(self.ctx, i32::from(fail)) };
+    }
+
+    /// Test support (issue #4417): fail the 1-based chunk `chunk` of every
+    /// later chunked slot prefill; 0 restores the normal path.
+    #[cfg(feature = "test-support")]
+    pub fn test_set_prefill_chunk_failure(&mut self, chunk: i32) {
+        // Safety: `self.ctx` remains valid for the lifetime of this engine.
+        unsafe { xla_test_set_prefill_chunk_failure(self.ctx, chunk) };
     }
 
     /// Return `rc` from ragged decode before executing the graph. Zero clears the hook.
@@ -4950,6 +5092,7 @@ impl IreeRaggedLlama {
                 "prepared adapter mode is incompatible with this runtime bundle".to_string(),
             );
         }
+        refuse_unchunkable_bias(prepared, self.embeddings_chunk)?;
         let (embeddings, positions, attention_bias) = prepared_descriptors(prepared)?;
         let real_len = i32::try_from(prepared.effective_len)
             .map_err(|_| "prepared effective length does not fit i32".to_string())?;
@@ -5016,6 +5159,7 @@ impl IreeRaggedLlama {
         if kv_width == 0 {
             return Err("diagnostic KV width must be greater than zero".to_string());
         }
+        refuse_unchunkable_bias(prepared, self.embeddings_chunk)?;
         let (embeddings, positions, attention_bias) = prepared_descriptors(prepared)?;
         let real_len = checked_ffi_int(prepared.effective_len, "prepared effective length")?;
         let slot = checked_ffi_int(slot, "slot")?;

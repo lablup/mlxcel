@@ -57,6 +57,13 @@ pub(crate) fn build_synthetic_wrapper_with_layer(layer_type: &str) -> super::Gem
     cache_isolation::build_wrapper_with_layer(layer_type)
 }
 
+/// Like [`build_synthetic_wrapper`], but its greedy reply depends on the prompt:
+/// after token `t` it repeats token `4 + t % 4`, so the rows of a window can be
+/// told apart (issue #4453).
+pub(crate) fn build_synthetic_wrapper_with_distinct_replies() -> super::Gemma4Wrapper {
+    cache_isolation::build_wrapper_with_distinct_replies()
+}
+
 /// Like [`build_synthetic_wrapper_with_layer`] with the checkpoint's
 /// `use_bidirectional_attention` field set to `mode` (`None` leaves it
 /// absent). Used by the Gemma 4 VLM bidirectional image-attention tests
@@ -286,6 +293,21 @@ mod cache_isolation {
             args.text_config["use_bidirectional_attention"] = serde_json::json!(mode);
         }
         let weights = make_test_gemma4_weight_map();
+        Gemma4Wrapper::new(Gemma4Model::from_weights(&weights, &args).unwrap())
+    }
+
+    /// Tokens `t` and `4 + t` embed along axis `t`, the second twice as far, and
+    /// both far enough that the layer (at most 4 along any axis) cannot turn the
+    /// hidden state away from it.
+    pub(super) fn build_wrapper_with_distinct_replies() -> Gemma4Wrapper {
+        let mut table = [0.0; 32];
+        for token in 0..8 {
+            table[token * 4 + token % 4] = if token < 4 { 8.0 } else { 16.0 };
+        }
+        let mut weights = make_test_gemma4_weight_map();
+        let name = "language_model.model.embed_tokens.weight";
+        insert_tensor(&mut weights, name, &table, &[8, 4]);
+        let args = make_test_gemma4_args_with_layer("sliding_attention");
         Gemma4Wrapper::new(Gemma4Model::from_weights(&weights, &args).unwrap())
     }
 

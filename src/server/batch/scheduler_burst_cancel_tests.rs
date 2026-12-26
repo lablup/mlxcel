@@ -576,6 +576,7 @@ fn rows_leaving_a_batched_mtp_prefill_get_the_cancellation_error() {
         take_prefill_forwards();
         let ctx = BurstContext {
             layer_state: None,
+            classic_handoff: false,
             model: &model,
             tokenizer: &tokenizer,
             drafter_slot: &mut slot,

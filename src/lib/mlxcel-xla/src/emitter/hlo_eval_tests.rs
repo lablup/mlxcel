@@ -407,11 +407,13 @@ impl Eval {
                 }
                 Tensor::new(shape, out)
             }
-            "negate" | "exponential" | "tanh" | "rsqrt" => {
+            "negate" | "exponential" | "tanh" | "rsqrt" | "cosine" | "sine" => {
                 let x = self.get(&operands(rest)[0]);
                 let f: fn(f32) -> f32 = match head {
                     "negate" => |v| -v,
                     "tanh" => f32::tanh,
+                    "cosine" => f32::cos,
+                    "sine" => f32::sin,
                     "rsqrt" => |v| v.sqrt().recip(),
                     _ => f32::exp,
                 };

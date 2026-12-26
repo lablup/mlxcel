@@ -104,7 +104,17 @@ fn legacy_burst_takes_the_prefill_capture_for_every_mtp_arm() {
         block_size_source: crate::cli::draft_block_policy::BlockSizeSource::Override,
         user_requested_explicit_kind: true,
     };
-    assert!(!legacy_burst_takes_prefill_capture(&qwen4, &dflash));
+    // The Qwen4-35B-A3B DFlash burst prefills the sequence's pool-owned state
+    // off Metal (issue #4421), so it takes the capture where its gate admits
+    // the width. A DFlash burst over caches of its own takes none.
+    assert_eq!(
+        legacy_burst_takes_prefill_capture(&qwen4, &dflash),
+        !mlxcel_core::metal_is_available()
+            && crate::server::batch::speculative_burst::dflash_target_exactness_allows(
+                &qwen4, 2, true
+            ) == Some(true),
+    );
+    assert!(!legacy_burst_takes_prefill_capture(&qwen35, &dflash));
     // A block width below 2 drafts nothing, so no burst fills a capture.
     let width_one = crate::server::SpeculativeDispatch::Mtp {
         draft_model_path: dir.path().to_path_buf(),
@@ -350,7 +360,7 @@ fn batched_burst_chat_row_stores_no_end_of_generation_entry() {
     seen.extend_from_slice(&committed);
     let inserts_before = store.stats().snapshot_inserts;
 
-    sched.donate_finished_burst_cache(seq.seq_id, &seq.prompt_tokens, &committed, true);
+    sched.donate_finished_burst_cache(seq.seq_id, &seq.prompt_tokens, &committed, true, None);
     sched.prompt_cache_seq_ctx.remove(&seq.seq_id);
     sched.release_sequence_caches(seq.seq_id);
 

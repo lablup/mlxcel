@@ -145,8 +145,8 @@ impl BatchScheduler {
             consecutive_decode_eval_failures: 0,
             max_batch_prefill: max_batch_prefill.max(1),
             // #715: resolve the batched-prefill token budget from the env
-            // override or the derived default (`max_batch_prefill *
-            // prefill_chunk_size`). `with_max_batch_prefill_tokens` overrides
+            // override or the derived default (`2 * max_batch_prefill *
+            // min(prefill_chunk_size, 512)`). `with_max_batch_prefill_tokens` overrides
             // this later with an explicit CLI value when one was passed.
             max_batch_prefill_tokens: resolve_max_batch_prefill_tokens(
                 None,
@@ -214,6 +214,7 @@ impl BatchScheduler {
             // and nothing waiting for a slot grant (issue #746).
             speculative_slice: None,
             speculative_slice_yielded: false,
+            dflash_handback: None,
             speculative_slice_backlog: std::collections::VecDeque::new(),
             speculative_slice_grant_slices: 0,
             speculative_slice_grant_budget: 0,

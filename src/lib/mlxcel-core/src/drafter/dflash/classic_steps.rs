@@ -114,20 +114,22 @@ impl ClassicRule<'_> {
     }
 }
 
-/// One launched step: its lazy token, the logits row it came from and the
-/// drafter's hidden row.
-struct InFlight {
+/// One launched step: its lazy token, the logits row it came from, the
+/// drafter's hidden row, and the forward's output when the step may have to
+/// be rolled back ([`SpeculativeTarget::rolls_back_final_round`]).
+struct InFlight<O> {
     token: UniquePtr<MlxArray>,
     logits: UniquePtr<MlxArray>,
     hidden: UniquePtr<MlxArray>,
+    out: Option<O>,
 }
 
 impl ClassicRun {
     /// Read `step` back, commit it and show it to `observer`. Returns whether
     /// the run ends there.
-    fn commit(
+    fn commit<O>(
         &mut self,
-        step: InFlight,
+        step: InFlight<O>,
         eos_token_ids: &[i32],
         logprobs_config: &LogprobsConfig,
         observer: &mut RoundObserver<'_>,
@@ -148,8 +150,11 @@ impl ClassicRun {
 
 /// Run up to `steps` classic steps from `bonus`, stopping after an EOS
 /// token, once `observer` answers a step's token with a `Break`, or once
-/// `cancel` is set. The one step queued past the end is dropped unread;
-/// generation ends there, so the row it appended is never used.
+/// `cancel` is set. The one step queued past the end is dropped unread. For
+/// a burst that owns its caches the row it appended is never used; a target
+/// whose state outlives the run
+/// ([`SpeculativeTarget::rolls_back_final_round`], issue #4421) gets that
+/// row rolled back, so the state holds what classic decode forwarded.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_classic_steps<T: SpeculativeTarget>(
     target: &T,
@@ -175,7 +180,8 @@ pub(super) fn run_classic_steps<T: SpeculativeTarget>(
     let mut first_read: Option<Instant> = None;
     let mut input = ffi::from_slice_i32(&[bonus], &[1, 1]);
     let serial = rule.serial();
-    let mut in_flight: Option<InFlight> = None;
+    let mut in_flight: Option<InFlight<T::VerifyOut>> = None;
+    let keeps_state = target.rolls_back_final_round();
     for step in 0..=steps {
         if serial && let Some(previous) = in_flight.take() {
             let ended = run.commit(previous, eos_token_ids, logprobs_config, observer);
@@ -201,12 +207,18 @@ pub(super) fn run_classic_steps<T: SpeculativeTarget>(
                 token,
                 logits,
                 hidden,
+                out: keeps_state.then_some(out),
             }
         });
         if let Some(previous) = in_flight.take() {
             let ended = run.commit(previous, eos_token_ids, logprobs_config, observer);
             first_read.get_or_insert_with(Instant::now);
             if ended {
+                // The step queued past the end forwarded the token the run
+                // ended on, which classic decode never forwards.
+                if let Some(out) = launched.and_then(|next| next.out) {
+                    target.rollback_partial(caches, &out, -1, 1);
+                }
                 break;
             }
         }

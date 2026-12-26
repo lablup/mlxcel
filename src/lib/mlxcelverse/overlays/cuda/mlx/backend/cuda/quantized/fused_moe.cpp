@@ -95,8 +95,10 @@ MoeSizes check_sizes(int64_t T, int64_t K, int64_t E, int64_t H, int64_t I) {
   if (E < 1 || E > kMaxExperts) {
     reject("expert count must be in [1, 1024]");
   }
-  if (H < 16 || H % 16 != 0 || I < 16 || I % 16 != 0) {
-    reject("hidden and expert widths must be positive multiples of 16");
+  // The quantize and GEMM entry points take multiples of 64 only. Refusing
+  // here lets the caller fall back; a refusal in eval_gpu would throw instead.
+  if (H < 64 || H % 64 != 0 || I < 64 || I % 64 != 0) {
+    reject("hidden and expert widths must be positive multiples of 64");
   }
   MoeSizes z{T, K, E, H, I, 0, 0};
   z.P = T * K;

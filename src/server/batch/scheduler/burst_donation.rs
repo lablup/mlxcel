@@ -80,16 +80,30 @@ impl BatchScheduler {
     /// captured the prompt end (#4228, #4337: `store_burst_prefill_capture`
     /// records it). Such a request on an MTP target that takes no capture,
     /// detached-KV families and `MLXCEL_PROMPT_CACHE_DECODED_TAIL=1` keep the
-    /// end-of-generation entry. A DFlash burst stores none on any family: it
-    /// runs over caches of its own, so its pool entry reads offset 0 and the
-    /// donation below is declined (issue #4401).
+    /// end-of-generation entry. A DFlash burst over caches of its own stores
+    /// none: its pool entry reads offset 0 and the donation below is declined
+    /// (issue #4401). The Qwen4-35B-A3B burst off Metal runs over the pool
+    /// entry itself (issue #4421) and follows the rules above, as an MTP burst
+    /// on that family does; so does a row such a burst handed to the decode
+    /// batch, which `finalize_completed` donates through here.
+    ///
+    /// `replaced_at` is the first of `generated_tokens` that the thinking budget,
+    /// or a `reasoning_end` request, put in place of the model's token, so the
+    /// state holds another one there (issue #4453). A snapshot family then stores nothing: a snapshot carries
+    /// the whole state. Detached KV is stored under the tokens before the
+    /// replaced one, as adoption cuts it to the matched length; without that a
+    /// family that stores no entry during its prefill (Gemma 4) would prefill
+    /// the whole conversation again after every reply the budget cut.
     pub(super) fn donate_finished_burst_cache(
         &mut self,
         seq_id: SequenceId,
         prompt_tokens: &[i32],
         generated_tokens: &[i32],
         healthy_finish: bool,
+        replaced_at: Option<usize>,
     ) {
+        let snapshot_family = self.engine.model().supports_snapshot_reuse();
+        let healthy_finish = healthy_finish && (replaced_at.is_none() || !snapshot_family);
         if healthy_finish
             && self.prompt_cache_active()
             && self.burst_turn_skips_end_snapshot(seq_id)
@@ -113,10 +127,14 @@ impl BatchScheduler {
             return;
         }
         let Some(offset) = self.sequence_state_offset(seq_id) else {
-            self.donate_finished_sequence_cache(seq_id, prompt_tokens, generated_tokens, true);
+            self.donate_finished_sequence_cache(
+                seq_id,
+                prompt_tokens,
+                generated_tokens,
+                replaced_at.is_none(),
+            );
             return;
         };
-        let snapshot_family = self.engine.model().supports_snapshot_reuse();
         match burst_donation_key(
             offset,
             prompt_tokens.len(),
@@ -124,6 +142,7 @@ impl BatchScheduler {
             snapshot_family,
         ) {
             Some(held) => {
+                let held = &held[..replaced_at.map_or(held.len(), |at| at.min(held.len()))];
                 self.donate_finished_sequence_cache(seq_id, prompt_tokens, held, true);
             }
             None => {
@@ -172,8 +191,9 @@ impl BatchScheduler {
     /// `burst_boundary_captured`, so it does not log. Neither does a turn
     /// whose adopted prompt-cache prefix already covers the boundary
     /// (`prompt_cache_boundary_adopted`, issue #4401), such as one that
-    /// resumed from the #1144 warm-up entry. The B>1 batched burst,
-    /// the DFlash burst and the other drafter targets capture nothing, and the
+    /// resumed from the #1144 warm-up entry. The B>1 batched burst, a
+    /// DFlash burst over caches of its own (every target but Qwen4-35B-A3B
+    /// off Metal, issue #4421) and the other drafter targets capture nothing, and the
     /// turn's end-of-generation entry
     /// is not stored either (#3934, the #3040 rule), so the next chat turn
     /// resumes only from a boundary snapshot an earlier request stored, or

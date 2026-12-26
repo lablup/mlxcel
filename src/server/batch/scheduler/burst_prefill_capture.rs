@@ -30,7 +30,9 @@
 //! ([`mtp_prefill_captures_snapshots`]). The B>1 batched burst still stores no
 //! boundary snapshot; the legacy run-to-completion burst
 //! (`MLXCEL_MTP_TICK_SLICE=0`) takes the same capture on every MTP arm
-//! ([`legacy_burst_takes_prefill_capture`], #4337). No burst chat turn with a
+//! ([`legacy_burst_takes_prefill_capture`], #4337), and so does the
+//! Qwen4-35B-A3B DFlash burst off Metal, which prefills the sequence's
+//! pool-owned state (issue #4421). No burst chat turn with a
 //! boundary stores an end-of-generation entry (issue #3934); see
 //! `BatchScheduler::donate_finished_burst_cache`.
 //!
@@ -83,8 +85,10 @@ pub(super) fn mtp_prefill_captures_snapshots(model: &LoadedModel) -> bool {
 
 /// Whether the legacy run-to-completion B=1 burst hands the target adapter of
 /// `model` under `dispatch` a [`PrefillCapture`]. Every MTP arm of
-/// `run_mtp_burst` threads the capture into its adapter (#4337); the DFlash
-/// burst takes none.
+/// `run_mtp_burst` threads the capture into its adapter (#4337). The DFlash
+/// burst takes one only where it runs over the sequence's pool-owned state
+/// (Qwen4-35B-A3B off Metal, issue #4421); a burst over caches of its own
+/// takes none.
 ///
 /// The legacy arm builds the capture before `run_mtp_burst` checks the
 /// exactness gate ([`mtp_capable_target`]), so the gate is checked here too,
@@ -101,13 +105,27 @@ pub(super) fn legacy_burst_takes_prefill_capture(
     model: &LoadedModel,
     dispatch: &crate::server::SpeculativeDispatch,
 ) -> bool {
-    let crate::server::SpeculativeDispatch::Mtp { block_size, .. } = dispatch else {
-        return false;
-    };
-    let block_size = *block_size as usize;
-    block_size >= 2
-        && mtp_prefill_captures_snapshots(model)
-        && crate::server::batch::speculative_burst::mtp_capable_target(model, block_size)
+    match dispatch {
+        crate::server::SpeculativeDispatch::Mtp { block_size, .. } => {
+            let block_size = *block_size as usize;
+            block_size >= 2
+                && mtp_prefill_captures_snapshots(model)
+                && crate::server::batch::speculative_burst::mtp_capable_target(model, block_size)
+        }
+        // A DFlash burst over the sequence's pool-owned state prefills that
+        // state itself, so it copies the snapshot too (issue #4421). The
+        // family's gate reads no drafter kind.
+        crate::server::SpeculativeDispatch::DFlash { block_size, .. } => {
+            mtp_prefill_captures_snapshots(model)
+                && crate::server::batch::dflash_pooled::pooled_dflash_target(model).is_some()
+                && crate::server::batch::speculative_burst::dflash_target_exactness_allows(
+                    model,
+                    *block_size as usize,
+                    true,
+                ) == Some(true)
+        }
+        _ => false,
+    }
 }
 
 /// Whether a burst on `model` also captures the prompt-end state of a request

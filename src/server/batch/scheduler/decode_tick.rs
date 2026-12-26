@@ -1466,6 +1466,9 @@ impl BatchScheduler {
         // rows finishing on one step back by about 8 ms, which the client's
         // next requests then waited for (Gemma 4 sm_100 report, Step 99).
         let mut sent = Vec::with_capacity(finished_ids.len());
+        // The row a DFlash burst handed to this batch, when it finished here
+        // (issue #4421).
+        let mut dflash_row = None;
         for id in finished_ids {
             if let Some(mut seq) = self.active_batch.remove(id) {
                 // Forward the incremental detokenizer's held tail as one final
@@ -1480,6 +1483,15 @@ impl BatchScheduler {
                     .token_only
                     .as_ref()
                     .and_then(|row| row.speculative_stats());
+                // A row a DFlash burst handed to the batch reports the
+                // burst's verify rounds (issue #4421); its session ends here.
+                let speculative = match self.close_dflash_handback(&seq) {
+                    Some(drafted) => {
+                        dflash_row = Some(id);
+                        drafted
+                    }
+                    None => speculative,
+                };
                 if let Some(routed) = seq.routed.take() {
                     // Streaming on the output thread (#3669): it holds the
                     // detokenizer, so it streams the held tail, builds the
@@ -1514,15 +1526,31 @@ impl BatchScheduler {
                             | FinishReason::Cancelled,
                     )
                 );
-                // Only the generated tokens the model state actually holds
-                // (#1754): every finish but a merged-EOS stop leaves the last
-                // pushed token unforwarded.
-                self.donate_finished_sequence_cache(
-                    id,
-                    &seq.prompt_tokens,
-                    seq.generated_in_state(),
-                    healthy,
-                );
+                if dflash_row == Some(id) {
+                    // The burst's prefill stored this turn's prompt-cache
+                    // snapshot, so the finish follows the burst's donation
+                    // rules, keyed by what the state holds (#3794, #3934).
+                    // No token of it was replaced (issue #4453): the handoff
+                    // is taken only for a row with no thinking budget or
+                    // reasoning control (`dflash_classic_handoff_applies`).
+                    self.donate_finished_burst_cache(
+                        id,
+                        &seq.prompt_tokens,
+                        &seq.generated_tokens,
+                        healthy,
+                        None,
+                    );
+                } else {
+                    // Only the generated tokens the model state actually holds
+                    // (#1754): every finish but a merged-EOS stop leaves the
+                    // last pushed token unforwarded.
+                    self.donate_finished_sequence_cache(
+                        id,
+                        &seq.prompt_tokens,
+                        seq.generated_in_state(),
+                        healthy,
+                    );
+                }
                 // `donate_finished_sequence_cache` already removed the
                 // context from `prompt_cache_seq_ctx` on donate; drop it
                 // defensively on the non-donate paths so the map cannot
@@ -1537,6 +1565,10 @@ impl BatchScheduler {
                 tracing::debug!("Sequence {id} completed ({tokens_generated} tokens)");
             }
         }
+
+        // A DFlash burst whose row has decoded the classic run it handed to
+        // the batch takes the row back and drafts on (issue #4421).
+        self.service_dflash_handback();
 
         // An empty batch needs no pad rows (#3667): close them so an idle
         // scheduler holds no sequence and no KV block of its own.

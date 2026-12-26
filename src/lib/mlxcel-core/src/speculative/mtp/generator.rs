@@ -431,8 +431,12 @@ impl MtpSessionState {
 }
 
 /// Newly emitted tokens of one session slice ([`MtpGenerator::begin_session`]
-/// or [`MtpGenerator::step_session`]).
-#[derive(Debug)]
+/// or [`MtpGenerator::step_session`]), and the verify round behind them.
+///
+/// Summed over a session, the three round counts equal the fields of the same
+/// names in its [`MtpAcceptanceSummary`]. A probe round, a run of classic steps
+/// and a slice that ended without a verify round leave them at zero.
+#[derive(Debug, Default)]
 pub struct MtpStepOutput {
     /// Tokens emitted by this slice, in order. The first slice carries the
     /// first bonus; a round slice carries the walk's accepted tokens plus
@@ -446,14 +450,19 @@ pub struct MtpStepOutput {
     /// [`MtpSessionState::finished`] so callers can stop without touching
     /// the state again.
     pub finished: bool,
+    /// Draft tokens this slice proposed to the target.
+    pub proposed_tokens: usize,
+    /// Those of [`Self::proposed_tokens`] the target accepted.
+    pub accepted_draft_tokens: usize,
+    /// Verify rounds this slice ran: 0 or 1.
+    pub rounds: usize,
 }
 
 impl MtpStepOutput {
     fn finished_empty() -> Self {
         Self {
-            new_tokens: Vec::new(),
-            new_logprobs: Vec::new(),
             finished: true,
+            ..Self::default()
         }
     }
 }
@@ -947,6 +956,7 @@ impl<T: MtpTarget> MtpGenerator<T> {
                 new_tokens: vec![first_bonus],
                 new_logprobs,
                 finished,
+                ..MtpStepOutput::default()
             },
         ))
     }
@@ -1012,6 +1022,7 @@ impl<T: MtpTarget> MtpGenerator<T> {
             return MtpStepOutput::finished_empty();
         }
         let step_start = Instant::now();
+        let before = state.diagnostics.summary();
         let mut stepped = false;
         let mut out = self.run_one_round(
             state,
@@ -1024,6 +1035,12 @@ impl<T: MtpTarget> MtpGenerator<T> {
             },
         );
         state.decode_elapsed += step_start.elapsed();
+        // What the round added to the session's own counters, so the two agree
+        // whichever way the round ended.
+        let after = state.diagnostics.summary();
+        out.proposed_tokens = after.proposed_tokens - before.proposed_tokens;
+        out.accepted_draft_tokens = after.accepted_draft_tokens - before.accepted_draft_tokens;
+        out.rounds = after.rounds - before.rounds;
         // A cancelled round commits nothing.
         if !stepped
             && !out.new_tokens.is_empty()
@@ -1534,6 +1551,7 @@ impl<T: MtpTarget> MtpGenerator<T> {
                     new_tokens,
                     new_logprobs,
                     finished: true,
+                    ..MtpStepOutput::default()
                 };
             }
         }
@@ -1608,6 +1626,7 @@ impl<T: MtpTarget> MtpGenerator<T> {
             new_tokens,
             new_logprobs,
             finished: false,
+            ..MtpStepOutput::default()
         }
     }
 
@@ -1666,8 +1685,8 @@ impl<T: MtpTarget> MtpGenerator<T> {
         state.finished = ended || state.emitted_count >= state.max_tokens;
         Some(MtpStepOutput {
             new_tokens,
-            new_logprobs: Vec::new(),
             finished: state.finished,
+            ..MtpStepOutput::default()
         })
     }
 

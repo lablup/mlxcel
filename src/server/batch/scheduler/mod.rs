@@ -584,21 +584,21 @@ pub struct BatchScheduler {
     consecutive_decode_eval_failures: u32,
 
     // -- Batched prefill config --
-    /// Maximum number of pending requests to batch together for prefill.
-    /// When `> 1`, the scheduler may collect multiple queued requests and
-    /// run a single batched forward pass. Falls back to sequential prefill
-    /// when only one request is pending or on any error.
+    /// Maximum number of pending requests taken into one prefill window, and
+    /// of prompts prefilled per step under `max_num_batched_tokens`. The
+    /// window runs as one padded forward pass where the family supports it,
+    /// otherwise as one unchunked forward per prompt.
     max_batch_prefill: usize,
     /// #715: padded-token budget bounding a single batched-prefill window.
     ///
     /// The padded batched path pads every row of a cohort to the window's
-    /// longest prompt `L` and materializes a stacked `[B, L, L]` FP32 attention
-    /// mask, an `O(B*L^2)` transient. This caps `B*L` (`rows * max_len`) so the
+    /// longest prompt `L`, and some families also build a stacked `[B, L, L]`
+    /// FP32 attention mask, an `O(B*L^2)` transient. This caps `B*L` (`rows * max_len`) so the
     /// mask stays within `budget^2 / 2` elements; rows past the budget spill to
     /// the next tick and prefill via the chunked single-sequence path. `0`
     /// disables the cap (uncapped). Resolved once in [`Self::with_config`] /
     /// [`Self::with_max_batch_prefill_tokens`] from the env override, the CLI
-    /// value, or the derived default (`2 * max_batch_prefill * prefill_chunk_size`).
+    /// value, or the derived default (`2 * max_batch_prefill * min(prefill_chunk_size, 512)`).
     max_batch_prefill_tokens: usize,
     /// Decode-time sequence-state backend used by this scheduler.
     decode_storage_backend: DecodeStorageBackend,
@@ -983,6 +983,11 @@ pub struct BatchScheduler {
     /// alternation under contention.
     speculative_slice_yielded: bool,
 
+    /// The DFlash burst whose sequence is decoding a classic run in the
+    /// active batch (issue #4421, `dflash_handback`). `None` on every
+    /// scheduler whose DFlash target keeps caches of its own.
+    dflash_handback: Option<Box<dflash_handback::DFlashHandback>>,
+
     // -- Disaggregated serving-role handoff --
     /// Cached shape of the payloads this model takes in a cross-node KV handoff
     /// ([`crate::distributed::disaggregated::handoff_impl`]).
@@ -1314,6 +1319,7 @@ mod burst_prefill_capture;
 mod config;
 mod decode_graphs;
 mod decode_tick;
+mod dflash_handback;
 pub(crate) mod external_prefix;
 mod external_prefix_attach;
 mod external_prefix_publish;
@@ -1445,6 +1451,10 @@ mod scheduler_burst_early_stop_tests;
 #[cfg(test)]
 #[path = "../scheduler_dflash_routing_tests.rs"]
 mod scheduler_dflash_routing_tests;
+
+#[cfg(test)]
+#[path = "../scheduler_dflash_handback_tests.rs"]
+mod scheduler_dflash_handback_tests;
 
 #[cfg(test)]
 #[path = "../scheduler_qwen35_slice_guard_tests.rs"]

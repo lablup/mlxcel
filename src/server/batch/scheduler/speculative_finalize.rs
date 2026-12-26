@@ -56,6 +56,11 @@ impl BatchScheduler {
         let Some(head) = self.prefill_queue.peek() else {
             return false;
         };
+        // The worker's one drafter is with a burst parked on a row of the
+        // decode batch (issue #4421).
+        if self.dflash_handback_parked() {
+            return false;
+        }
         if !crate::server::batch::speculative_burst::should_burst_for_sequence(
             &self.speculative_dispatch,
             head,
@@ -124,6 +129,12 @@ impl BatchScheduler {
         // penalties, logprobs, and thinking budgets are supported by
         // the B = 1 burst path.
         // Route straight to classic only for the hard per-request gates.
+        // A DFlash burst parked on a row of the decode batch holds the
+        // worker's one drafter (issue #4421): this request decodes classically
+        // beside that row.
+        if self.dflash_handback_parked() {
+            return Some(seq);
+        }
         if !crate::server::batch::speculative_burst::should_burst_for_sequence(
             &self.speculative_dispatch,
             &seq,
@@ -337,6 +348,7 @@ impl BatchScheduler {
             let ctx = crate::server::batch::speculative_burst::BurstContext {
                 model: self.engine.model(),
                 layer_state: None,
+                classic_handoff: false,
                 tokenizer: &self.tokenizer,
                 drafter_slot: &mut self.speculative_drafter_slot,
                 dispatch: &self.speculative_dispatch,
@@ -350,7 +362,10 @@ impl BatchScheduler {
             };
             match crate::server::batch::speculative_burst::try_run_burst_batched(ctx, window) {
                 Ok(crate::server::batch::speculative_burst::BatchedBurstFinalized { rows }) => {
-                    // Every row handled inline. For each row: donate the
+                    // Every row handled inline, and answered already (a row
+                    // that stopped early while the window still ran, #4453).
+                    // The cache slots are held until here because the batched
+                    // forward keeps ended rows. For each row: donate the
                     // finished sequence's KV cache back to the
                     // prompt-cache store, release its cache slot, and
                     // record its per-sequence metric — the batched
@@ -385,6 +400,7 @@ impl BatchScheduler {
                             &prompt_tokens,
                             &generated_tokens,
                             healthy_finish,
+                            None,
                         );
                         // Defensive non-donate cleanup: the donate path
                         // above already removed the `prompt_cache_seq_ctx`
@@ -449,10 +465,20 @@ impl BatchScheduler {
 
             // A burst runs to completion inside this call, so it needs room
             // for the whole generation (issue #4314). A DFlash burst keeps its
-            // own caches and takes nothing from the pool.
-            if let crate::server::SpeculativeDispatch::Mtp { block_size, .. } =
-                &self.speculative_dispatch
-                && let round = *block_size as usize + 1
+            // own caches and takes nothing from the pool, unless its target
+            // runs over the sequence's pool-owned state (issue #4421).
+            let pool_round = match &self.speculative_dispatch {
+                crate::server::SpeculativeDispatch::Mtp { block_size, .. } => {
+                    Some(*block_size as usize + 1)
+                }
+                crate::server::SpeculativeDispatch::DFlash { block_size, .. }
+                    if self.dflash_runs_over_pool_state() =>
+                {
+                    Some(*block_size as usize)
+                }
+                _ => None,
+            };
+            if let Some(round) = pool_round
                 && !self.speculative_start_fits(&seq, round, true)
             {
                 tracing::debug!(
@@ -482,6 +508,7 @@ impl BatchScheduler {
             let prefill_capture = burst_capture
                 .as_ref()
                 .map(super::burst_prefill_capture::BurstPrefillCapture::as_prefill_capture);
+            let classic_handoff = self.dflash_classic_handoff_applies(&seq);
             let (model, pool) = self.engine.parts_mut();
             let ctx = crate::server::batch::speculative_burst::BurstContext {
                 model,
@@ -489,6 +516,7 @@ impl BatchScheduler {
                 tokenizer: &self.tokenizer,
                 drafter_slot: &mut self.speculative_drafter_slot,
                 dispatch: &self.speculative_dispatch,
+                classic_handoff,
                 prefill_chunk_size,
                 // While the adaptive policy is profiling this pairing, ask
                 // the burst for a few classic-step probe rounds so the
@@ -504,8 +532,9 @@ impl BatchScheduler {
                 prefill_boundaries: Vec::new(),
                 prefill_capture,
             };
+            use crate::server::batch::speculative_burst::B1Burst;
             match crate::server::batch::speculative_burst::try_run_burst_b1(ctx, seq) {
-                Ok(finalized) => {
+                Ok(B1Burst::Finalized(finalized)) => {
                     // A burst that ended in an error, a cancelled prefill
                     // included, returns no prompt and donates nothing.
                     if let Some(capture) = burst_capture.take()
@@ -514,6 +543,16 @@ impl BatchScheduler {
                         self.store_burst_prefill_capture(capture);
                     }
                     self.finish_speculative_b1(finalized);
+                    None
+                }
+                // The burst handed a classic run to the decode batch (issue
+                // #4421): its prefill is done, so the capture is stored as
+                // for a finished burst, before the row decodes into the state.
+                Ok(B1Burst::HandedBack(handed)) => {
+                    if let Some(capture) = burst_capture.take() {
+                        self.store_burst_prefill_capture(capture);
+                    }
+                    self.begin_dflash_handback(*handed);
                     None
                 }
                 Err(rejected_seq) => Some(rejected_seq),
@@ -536,6 +575,7 @@ impl BatchScheduler {
             prompt_tokens,
             generated_tokens,
             healthy_finish,
+            replaced_at,
             mtp_profile,
             burst_wall_ms,
             burst_active_ms,
@@ -555,7 +595,13 @@ impl BatchScheduler {
         // it in removes the structural asymmetry between the two
         // paths and future-proofs the burst for any reusable model
         // family that later becomes burst-eligible.
-        self.donate_finished_burst_cache(seq_id, &prompt_tokens, &generated_tokens, healthy_finish);
+        self.donate_finished_burst_cache(
+            seq_id,
+            &prompt_tokens,
+            &generated_tokens,
+            healthy_finish,
+            replaced_at,
+        );
         // Release the pre-allocated cache slot for symmetry
         // with `finalize_completed`, and mirror the classic
         // path's per-sequence metric recording so Prometheus
@@ -778,7 +824,8 @@ impl BatchScheduler {
     /// of [`Self::execute_speculative_slice_round`] and by
     /// drafter-acquisition failures at parked-job promotion (issue #746).
     /// A drafter the job still holds goes back to the worker slot, so the next
-    /// speculative request does not reload it.
+    /// speculative request does not reload it. The tokens the client got before
+    /// the error count as generated, as they do for a failed burst.
     pub(super) fn fail_inflight_slice_job(
         &mut self,
         mut job: crate::server::batch::speculative_slice::MtpSliceJob,
@@ -786,6 +833,7 @@ impl BatchScheduler {
     ) {
         self.return_slice_drafter(&mut job);
         let seq_id = job.seq.seq_id;
+        let tokens_generated = job.seq.generated_tokens.len();
         let _ = job
             .seq
             .response_tx
@@ -793,7 +841,8 @@ impl BatchScheduler {
         drop(job);
         self.prompt_cache_seq_ctx.remove(&seq_id);
         self.release_sequence_caches(seq_id);
-        self.batch_metrics.record_sequence_completed(0);
+        self.batch_metrics
+            .record_sequence_completed(tokens_generated);
         self.batch_observability.record_sequence_completed();
         self.publish_metrics();
     }
@@ -842,6 +891,7 @@ impl BatchScheduler {
             prompt_tokens: Vec::new(),
             generated_tokens: Vec::new(),
             healthy_finish: false,
+            replaced_at: None,
             mtp_profile: None,
             burst_wall_ms: wall_ms,
             burst_active_ms: wall_ms,

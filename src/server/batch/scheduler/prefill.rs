@@ -255,7 +255,8 @@ impl BatchScheduler {
         let seq = match self.try_speculative_burst(seq) {
             // Burst (B=1 or batched) handled the request(s) end-to-end,
             // or the scheduler took ownership of the sequence as a
-            // slice-slot grant waiter (issue #746).
+            // slice-slot grant waiter (issue #746), or a DFlash burst handed
+            // it to the decode batch for a classic run (issue #4421).
             None => return HeadAdmission::Started,
             // Burst declined; route the returned head sequence through
             // the classic prefill path. Any sibling rows that were
@@ -287,7 +288,9 @@ impl BatchScheduler {
     /// Returns:
     /// - `None` — a burst (B=1 or batched) handled the request(s)
     ///   end-to-end. The caller must `return` immediately; the
-    ///   sequence(s) are already finalized and their caches released.
+    ///   sequence(s) are already finalized and their caches released,
+    ///   except a sequence a B = 1 DFlash burst handed to the decode batch
+    ///   (issue #4421), which decodes there and keeps its caches.
     /// - `Some(seq)` — the burst declined (or the head was not
     ///   speculative-eligible). The caller routes `seq` through the
     ///   classic prefill path. If a batched window had been collected

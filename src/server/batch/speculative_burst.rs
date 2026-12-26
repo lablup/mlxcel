@@ -171,9 +171,12 @@
 //!   positions continue from the cache's restored offset. A degenerate offset
 //!   that covers the whole prompt (no suffix to sample the first bonus from)
 //!   still declines to classic.
-//! - **DFlash / Qwen 3.5** ([`run_dflash_burst`]) keeps the safe fallback: it
-//!   builds its own fresh caches that do not hold the adopted KV, so an adopted
-//!   prefix declines to classic (a B = 1 DFlash reuse follow-up).
+//! - **DFlash** ([`run_dflash_burst`]) keeps the safe fallback for a target
+//!   whose burst builds its own fresh caches, which do not hold the adopted
+//!   KV: an adopted prefix declines to classic. Qwen4-35B-A3B off Metal runs
+//!   its burst over the sequence's scheduler-owned layer state instead
+//!   (issue #4421, [`super::dflash_pooled`]), where the adoption restored the
+//!   prefix, so it forwards only the suffix as the MTP burst does.
 //! - **B > 1 batched** declines an adopted prefix via
 //!   [`can_join_batched_burst_window`], routing it to the B = 1 arm.
 //!
@@ -240,6 +243,7 @@ use mlxcel_core::sampling::TokenLogprobData;
 use mlxcel_core::speculative::mtp::{MtpAcceptanceSummary, MtpBatchedGenerator, MtpGenerator};
 use mlxcel_core::speculative::round_observer::RoundObserver;
 
+use super::dflash_pooled::{PooledDFlashSession, PooledRun};
 use super::dflash_target::{DFlashTargetModel, run_dflash_batched_on_target, run_dflash_on_target};
 use super::mtp_policy::MtpBurstProfile;
 use crate::LoadedModel;
@@ -421,7 +425,9 @@ impl WorkerDrafterSlot {
 /// a gate here (issue #518). The per-kind driver decides: [`run_mtp_burst`]
 /// reuses the adopted KV by prefilling only the suffix, while
 /// [`run_dflash_burst`] falls back to classic (its fresh caches do not hold the
-/// adopted KV). B > 1 windows exclude adopted prefixes via
+/// adopted KV) unless the target runs over the scheduler-owned state the
+/// adoption restored ([`dflash_adopted_prefix_reusable`], issue #4421). B > 1
+/// windows exclude adopted prefixes via
 /// [`can_join_batched_burst_window`], so an offset request always lands on the
 /// B = 1 arm.
 ///
@@ -515,7 +521,8 @@ pub(crate) fn can_join_batched_burst_window(seq: &SequenceInfo) -> bool {
     // burst, while the batched round loops assume every row starts from a zero
     // KV offset. Keeping `prefill_start_offset > 0` requests out of B > 1
     // windows routes them to the B = 1 burst (where MTP reuses the adopted KV
-    // and DFlash falls back to classic). B > 1 adopted-prefix reuse is a
+    // and DFlash does on scheduler-owned state, else falls back to classic).
+    // B > 1 adopted-prefix reuse is a
     // separate follow-up.
     if seq.prefill_start_offset > 0 {
         tracing::debug!(
@@ -967,8 +974,12 @@ pub(crate) struct BurstFinalized {
     /// Whether the burst reached a healthy finish (`Stop` / `Length`).
     /// Mirrors the classic path's `healthy` gate in `finalize_completed`
     /// — only healthy finishes donate their cache back. `false` on the
-    /// error / transition-failure paths.
+    /// error / transition-failure paths, and when the state holds tokens past
+    /// the committed ones ([`finalize_burst_stream`]).
     pub healthy_finish: bool,
+    /// The first of `generated_tokens` the state does not hold
+    /// ([`FinalizeOutcome::replaced_at`]).
+    pub replaced_at: Option<usize>,
     /// Coarse MTP profile for the adaptive policy (issue #333). `Some` only
     /// for a successful MTP B=1 burst that ran at least one speculative round;
     /// `None` for DFlash, for zero-round MTP runs, and on the error /
@@ -983,16 +994,20 @@ pub(crate) struct BurstFinalized {
     /// 0), so this is about one round's worker occupancy. The legacy
     /// run-to-completion arms (DFlash, and MTP with
     /// `MLXCEL_MTP_TICK_SLICE=0`) still serve the whole request in one
-    /// tick, so for them this remains the whole-burst wall clock.
+    /// tick, so for them this remains the whole-burst wall clock. A DFlash
+    /// burst that handed classic runs to the scheduler's decode batch (issue
+    /// #4421) reports its longest segment ([`BurstHold`]).
     pub burst_wall_ms: f64,
     /// Cumulative worker-thread occupancy across every slice of the
     /// request, in milliseconds (issue #734). Equals [`Self::burst_wall_ms`]
-    /// on the run-to-completion arms (one slice = the whole burst).
+    /// on the run-to-completion arms (one slice = the whole burst); the sum
+    /// of the segments for a burst that handed classic runs back.
     pub burst_active_ms: f64,
     /// Number of scheduler-tick slices the request consumed (issue #734).
     /// `1` on the run-to-completion arms; `>= 1` on the tick-cooperative
     /// MTP slice path (prefill + seed is slice 1, each speculative round
-    /// adds one).
+    /// adds one), and the number of segments for a burst that handed
+    /// classic runs back.
     pub slices: usize,
 }
 
@@ -1025,7 +1040,7 @@ pub(crate) struct BurstFinalized {
 pub(crate) fn try_run_burst_b1(
     mut ctx: BurstContext<'_>,
     mut seq: SequenceInfo,
-) -> Result<BurstFinalized, SequenceInfo> {
+) -> Result<B1Burst, SequenceInfo> {
     let burst_start = Instant::now();
     let prompt_len = seq.prompt_tokens.len();
     if prompt_len == 0 {
@@ -1068,51 +1083,31 @@ pub(crate) fn try_run_burst_b1(
     };
 
     match result {
+        // The burst handed a classic run to the scheduler's decode step
+        // (issue #4421): the request is not over, and the sequence goes into
+        // the decode batch with its burst stream state kept for the resume.
+        Ok(BurstSuccess {
+            handback: Some(session),
+            ..
+        }) => Ok(B1Burst::HandedBack(Box::new(HandedBackBurst {
+            seq,
+            stream,
+            session,
+            burst_start,
+            hold: BurstHold::first(burst_start.elapsed().as_secs_f64() * 1000.0),
+        }))),
         Ok(BurstSuccess {
             profile,
             speculative,
-        }) => {
-            // Transition Queued → Prefilling now that we know the
-            // burst owned the request lifecycle.
-            if let Err(err) = seq.state.transition_to(SequenceState::Prefilling) {
-                let seq_id = seq.seq_id;
-                emit_error_and_finalize(seq, &format!("State transition error: {err}"));
-                let wall_ms = burst_start.elapsed().as_secs_f64() * 1000.0;
-                return Ok(BurstFinalized {
-                    seq_id,
-                    tokens_generated: 0,
-                    // Transition failure is an error outcome — no
-                    // healthy cache to donate.
-                    prompt_tokens: Vec::new(),
-                    generated_tokens: Vec::new(),
-                    healthy_finish: false,
-                    // No usable profile: the burst never streamed tokens.
-                    mtp_profile: None,
-                    burst_wall_ms: wall_ms,
-                    burst_active_ms: wall_ms,
-                    slices: 1,
-                });
-            }
-            let seq_id = seq.seq_id;
-            // The run streamed its tokens round by round; what is left is the
-            // finish reason and the prompt + committed token vectors the
-            // scheduler donates, as on the classic path.
-            let finalized = finalize_burst_stream(ctx.tokenizer, seq, &stream, speculative);
-            let wall_ms = burst_start.elapsed().as_secs_f64() * 1000.0;
-            Ok(BurstFinalized {
-                seq_id,
-                tokens_generated: finalized.tokens_generated,
-                prompt_tokens: finalized.prompt_tokens,
-                generated_tokens: finalized.generated_tokens,
-                healthy_finish: finalized.healthy_finish,
-                // Surface the MTP profile so the scheduler can feed the
-                // adaptive policy. `None` for DFlash / zero-round runs.
-                mtp_profile: profile,
-                burst_wall_ms: wall_ms,
-                burst_active_ms: wall_ms,
-                slices: 1,
-            })
-        }
+            handback: None,
+        }) => Ok(B1Burst::Finalized(finalize_b1_success(
+            ctx.tokenizer,
+            seq,
+            &stream,
+            profile,
+            speculative,
+            burst_start,
+        ))),
         Err(BurstOutcome::DeclineToClassic) => {
             // Sequence is still in `Queued` (we deliberately didn't
             // transition). The scheduler's classic `execute_full_prefill`
@@ -1124,33 +1119,246 @@ pub(crate) fn try_run_burst_b1(
             seq.prefill_start = None;
             Err(seq)
         }
-        Err(failure @ (BurstOutcome::Error(_) | BurstOutcome::Cancelled)) => {
-            // Burst attempted the request but failed mid-flight (e.g.
-            // drafter load failed, or the round loop bailed). The seq
-            // was never transitioned to Prefilling, so transition
-            // directly to Finished(Error) which is always permitted
-            // from Queued. A run that failed after some rounds has streamed
-            // their tokens before the Error event, as classic decode has.
-            let seq_id = seq.seq_id;
-            let tokens_generated = seq.generated_tokens.len();
-            emit_failure_and_finalize(seq, &failure);
-            let wall_ms = burst_start.elapsed().as_secs_f64() * 1000.0;
-            Ok(BurstFinalized {
-                seq_id,
-                tokens_generated,
-                // Error outcome: the KV cache is assumed tainted, so
-                // no donate (mirrors the classic path's
-                // `Finished(Error)` bypass in `finalize_completed`).
-                prompt_tokens: Vec::new(),
-                generated_tokens: Vec::new(),
-                healthy_finish: false,
-                // Errored burst: no profile to record.
-                mtp_profile: None,
-                burst_wall_ms: wall_ms,
-                burst_active_ms: wall_ms,
-                slices: 1,
-            })
+        Err(failure @ (BurstOutcome::Error(_) | BurstOutcome::Cancelled)) => Ok(
+            B1Burst::Finalized(finalize_b1_failure(seq, &failure, burst_start)),
+        ),
+    }
+}
+
+/// How a B = 1 burst that took its request left it.
+pub(crate) enum B1Burst {
+    /// The burst served the request to its end, or failed it.
+    Finalized(BurstFinalized),
+    /// The burst handed a classic run to the scheduler (issue #4421).
+    HandedBack(Box<HandedBackBurst>),
+}
+
+/// A request a DFlash burst handed to the scheduler's classic decode in the
+/// middle of its generation (issue #4421): the sequence, whose state holds
+/// every committed token but the last, as a classic decode step leaves it;
+/// the burst's stream state; and the suspended round loop with its drafter.
+pub(crate) struct HandedBackBurst {
+    pub(crate) seq: SequenceInfo,
+    pub(crate) stream: BurstStreamState,
+    pub(crate) session: Box<PooledDFlashSession>,
+    pub(crate) burst_start: Instant,
+    /// The worker time of the burst's segments so far, without the classic
+    /// runs between them.
+    pub(crate) hold: BurstHold,
+}
+
+/// How long a B = 1 burst that hands classic runs to the scheduler (issue
+/// #4421) held the worker: the longest segment, every segment together and
+/// how many there were, which [`BurstFinalized`] reports as
+/// `burst_wall_ms`, `burst_active_ms` and `slices`. The classic runs between
+/// the segments are decode ticks, which stall no other row, so they are not
+/// counted, as the tick-cooperative MTP slice counts only its own slices.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct BurstHold {
+    longest_ms: f64,
+    total_ms: f64,
+    segments: usize,
+}
+
+impl BurstHold {
+    /// The hold after a burst's first segment, `segment_ms` long.
+    pub(crate) fn first(segment_ms: f64) -> Self {
+        Self {
+            longest_ms: segment_ms,
+            total_ms: segment_ms,
+            segments: 1,
         }
+    }
+
+    /// Add a segment `segment_ms` long.
+    pub(crate) fn record(&mut self, segment_ms: f64) {
+        self.longest_ms = self.longest_ms.max(segment_ms);
+        self.total_ms += segment_ms;
+        self.segments += 1;
+    }
+
+    /// Report the hold in place of the whole request's wall clock.
+    pub(crate) fn apply(self, finalized: &mut BurstFinalized) {
+        finalized.burst_wall_ms = self.longest_ms;
+        finalized.burst_active_ms = self.total_ms;
+        finalized.slices = self.segments;
+    }
+}
+
+/// Continue a handed-back burst after the scheduler decoded `classic_steps`
+/// tokens (the tail of `handed.seq.generated_tokens`) in `classic_ms`,
+/// capturing `classic_rows`, the drafter's hidden row of each step (issue
+/// #4421). The sequence has left the decode batch: its state holds every
+/// committed token but the last, the invariant the burst left it in.
+///
+/// Used by: `BatchScheduler::resume_dflash_handback`.
+pub(crate) fn resume_burst_b1(
+    ctx: BurstContext<'_>,
+    handed: HandedBackBurst,
+    classic_steps: usize,
+    classic_rows: mlxcel_core::UniquePtr<mlxcel_core::MlxArray>,
+    classic_ms: f64,
+) -> B1Burst {
+    let HandedBackBurst {
+        mut seq,
+        mut stream,
+        session,
+        burst_start,
+        mut hold,
+    } = handed;
+    let segment_start = Instant::now();
+    let segment_ms = || segment_start.elapsed().as_secs_f64() * 1000.0;
+    let pooled = super::dflash_pooled::pooled_dflash_target(ctx.model);
+    let (Some(target), Some(state)) = (pooled, ctx.layer_state) else {
+        // The session only exists for a pooled target with its state. Its
+        // drafter goes back to the worker's slot before the request fails,
+        // as on every other end of a session.
+        if let Some(target) = pooled {
+            let _ = session.close(target, ctx.drafter_slot, classic_steps, classic_ms);
+        }
+        let failure = BurstOutcome::Error(
+            "DFlash handback resumed without the sequence's layer state".to_string(),
+        );
+        let mut finalized = finalize_b1_failure(seq, &failure, burst_start);
+        hold.record(segment_ms());
+        hold.apply(&mut finalized);
+        return B1Burst::Finalized(finalized);
+    };
+    let committed = seq.generated_tokens.len();
+    let classic_tokens = seq.generated_tokens[committed.saturating_sub(classic_steps)..].to_vec();
+    let eos_token_ids =
+        merged_eos_token_ids(ctx.model.eos_token_ids(), &seq.sampling.stop_token_ids);
+    let max_tokens = seq.max_tokens.max(1);
+    let cancel: &AtomicBool = &seq.cancelled.clone();
+    let logprobs_config = seq.logprobs_config.clone();
+    let seq_id = seq.seq_id;
+    let result = {
+        let mut observer = burst_observer(ctx.tokenizer, &mut seq, &mut stream);
+        super::dflash_pooled::resume_pooled_dflash(
+            target,
+            state,
+            seq_id,
+            session,
+            &classic_tokens,
+            classic_rows,
+            classic_ms,
+            &eos_token_ids,
+            max_tokens,
+            ctx.drafter_slot,
+            cancel,
+            &logprobs_config,
+            &mut observer,
+        )
+    };
+    let mut finalized = match result {
+        Ok(PooledRun::HandedBack(session)) => {
+            hold.record(segment_ms());
+            return B1Burst::HandedBack(Box::new(HandedBackBurst {
+                seq,
+                stream,
+                session,
+                burst_start,
+                hold,
+            }));
+        }
+        Ok(PooledRun::Finished(speculative)) => {
+            finalize_b1_success(ctx.tokenizer, seq, &stream, None, speculative, burst_start)
+        }
+        Err(failure) => finalize_b1_failure(seq, &failure, burst_start),
+    };
+    hold.record(segment_ms());
+    hold.apply(&mut finalized);
+    B1Burst::Finalized(finalized)
+}
+
+/// The finish of a B = 1 burst that served its request: the state
+/// transition the burst deferred, the stream's finish, and what the
+/// scheduler donates.
+fn finalize_b1_success(
+    tokenizer: &crate::tokenizer::MlxcelTokenizer,
+    mut seq: SequenceInfo,
+    stream: &BurstStreamState,
+    profile: Option<MtpBurstProfile>,
+    speculative: Option<SpeculativeStats>,
+    burst_start: Instant,
+) -> BurstFinalized {
+    // Transition Queued → Prefilling now that we know the burst owned the
+    // request lifecycle. A sequence that came back from the scheduler's
+    // decode batch (issue #4421) is already decoding.
+    if matches!(seq.state, SequenceState::Queued)
+        && let Err(err) = seq.state.transition_to(SequenceState::Prefilling)
+    {
+        let seq_id = seq.seq_id;
+        emit_error_and_finalize(seq, &format!("State transition error: {err}"));
+        let wall_ms = burst_start.elapsed().as_secs_f64() * 1000.0;
+        return BurstFinalized {
+            seq_id,
+            tokens_generated: 0,
+            // Transition failure is an error outcome — no
+            // healthy cache to donate.
+            prompt_tokens: Vec::new(),
+            generated_tokens: Vec::new(),
+            healthy_finish: false,
+            replaced_at: None,
+            // No usable profile: the burst never streamed tokens.
+            mtp_profile: None,
+            burst_wall_ms: wall_ms,
+            burst_active_ms: wall_ms,
+            slices: 1,
+        };
+    }
+    let seq_id = seq.seq_id;
+    // The run streamed its tokens round by round; what is left is the
+    // finish reason and the prompt + committed token vectors the
+    // scheduler donates, as on the classic path.
+    let finalized = finalize_burst_stream(tokenizer, seq, stream, speculative);
+    let wall_ms = burst_start.elapsed().as_secs_f64() * 1000.0;
+    BurstFinalized {
+        seq_id,
+        tokens_generated: finalized.tokens_generated,
+        prompt_tokens: finalized.prompt_tokens,
+        generated_tokens: finalized.generated_tokens,
+        healthy_finish: finalized.healthy_finish,
+        replaced_at: finalized.replaced_at,
+        // Surface the MTP profile so the scheduler can feed the
+        // adaptive policy. `None` for DFlash / zero-round runs.
+        mtp_profile: profile,
+        burst_wall_ms: wall_ms,
+        burst_active_ms: wall_ms,
+        slices: 1,
+    }
+}
+
+/// The finish of a B = 1 burst that attempted its request and failed
+/// mid-flight (the drafter load failed, the round loop bailed, or the client
+/// left during the prefill). A sequence never transitioned to Prefilling
+/// goes directly to its error event, which is always permitted from Queued.
+/// A run that failed after some rounds has streamed their tokens before the
+/// Error event, as classic decode has.
+fn finalize_b1_failure(
+    seq: SequenceInfo,
+    failure: &BurstOutcome,
+    burst_start: Instant,
+) -> BurstFinalized {
+    let seq_id = seq.seq_id;
+    let tokens_generated = seq.generated_tokens.len();
+    emit_failure_and_finalize(seq, failure);
+    let wall_ms = burst_start.elapsed().as_secs_f64() * 1000.0;
+    BurstFinalized {
+        seq_id,
+        tokens_generated,
+        // Error outcome: the KV cache is assumed tainted, so
+        // no donate (mirrors the classic path's
+        // `Finished(Error)` bypass in `finalize_completed`).
+        prompt_tokens: Vec::new(),
+        generated_tokens: Vec::new(),
+        healthy_finish: false,
+        replaced_at: None,
+        // Errored burst: no profile to record.
+        mtp_profile: None,
+        burst_wall_ms: wall_ms,
+        burst_active_ms: wall_ms,
+        slices: 1,
     }
 }
 
@@ -1167,6 +1375,10 @@ struct BurstSuccess {
     /// is client-facing: it rides `GenerationResult::speculative` onto the
     /// `timings` block of the response.
     speculative: Option<SpeculativeStats>,
+    /// `Some` when a DFlash burst over scheduler-owned state stopped to hand
+    /// a classic run to the scheduler (issue #4421): the request is not
+    /// over, and the other fields are unset.
+    handback: Option<Box<PooledDFlashSession>>,
 }
 
 /// Outcome of [`finalize_burst_stream`].
@@ -1187,8 +1399,15 @@ pub(crate) struct FinalizeOutcome {
     pub(crate) prompt_tokens: Vec<i32>,
     /// The tokens committed to the sequence after early-EOS truncation.
     pub(crate) generated_tokens: Vec<i32>,
-    /// `true` for `FinishReason::Stop` / `FinishReason::Length`.
+    /// Whether the scheduler may donate the state: the request finished without
+    /// an error, and its model state does not run past the committed tokens
+    /// (see [`finalize_burst_stream`]).
     pub(crate) healthy_finish: bool,
+    /// The index in `generated_tokens` of the first token the thinking budget,
+    /// or a `reasoning_end` request, put in place of the model's. From there on the state holds other tokens
+    /// than the committed ones, so no prompt-cache key may reach it
+    /// ([`BurstStreamState::replaced_at`]).
+    pub(crate) replaced_at: Option<usize>,
 }
 
 /// Burst error / decline.
@@ -1251,6 +1470,11 @@ pub(crate) struct BurstContext<'a> {
     /// taken by the Mellum, Nemotron-H, Qwen 3.5 and Qwen3.8-Flash-Next arms;
     /// `None` for the other targets and for batched bursts.
     pub(crate) prefill_capture: Option<crate::models::mtp_prefill_capture::PrefillCapture<'a>>,
+    /// Whether a DFlash burst over scheduler-owned state may hand the classic
+    /// runs its width policy asks for to the scheduler's decode step (issue
+    /// #4421, `BatchScheduler::dflash_classic_handoff_applies`). `false`
+    /// keeps them inside the round loop; ignored by every other burst.
+    pub(crate) classic_handoff: bool,
 }
 
 impl<'a> BurstContext<'a> {
@@ -1272,6 +1496,7 @@ impl<'a> BurstContext<'a> {
             context_bound: self.context_bound,
             prefill_boundaries: self.prefill_boundaries.clone(),
             prefill_capture: self.prefill_capture,
+            classic_handoff: self.classic_handoff,
         }
     }
 }
@@ -1508,11 +1733,7 @@ fn run_mtp_burst(
     // while profiling (0 otherwise). Copied out before the match borrows
     // `ctx.model`.
     let profile_probe_rounds = ctx.profile_probe_rounds;
-    let mut observer = burst_observer(
-        ctx.tokenizer,
-        std::slice::from_mut(seq),
-        std::slice::from_mut(stream),
-    );
+    let mut observer = burst_observer(ctx.tokenizer, seq, stream);
     let run = match ctx.model {
         LoadedModel::Gemma4(wrapper) => {
             let Some(layer_state) = ctx.layer_state.take() else {
@@ -1936,6 +2157,7 @@ fn run_mtp_burst(
     Ok(BurstSuccess {
         profile,
         speculative,
+        handback: None,
     })
 }
 
@@ -2139,6 +2361,24 @@ pub(crate) fn dflash_target_supports_batched(model: &LoadedModel) -> Option<bool
     })
 }
 
+/// Whether a DFlash burst can start a request from its adopted prompt-cache
+/// prefix (`prefill_start_offset > 0`, issue #4421): the target runs the
+/// burst over the scheduler-owned layer state the adoption restored
+/// ([`super::dflash_pooled::pooled_dflash_target`]), and the prefix leaves at
+/// least one prompt token to forward ([`mtp_prefill_suffix_start`]; classic
+/// decode owns the whole-prompt hit). Every other DFlash target builds
+/// caches of its own, which do not hold the prefix.
+///
+/// Used by: [`run_dflash_burst`], [`dflash_burst_would_engage`].
+pub(crate) fn dflash_adopted_prefix_reusable(
+    model: &LoadedModel,
+    prefill_start_offset: usize,
+    prompt_len: usize,
+) -> bool {
+    super::dflash_pooled::pooled_dflash_target(model).is_some()
+        && mtp_prefill_suffix_start(prefill_start_offset, prompt_len).is_some()
+}
+
 /// Whether a DFlash burst would engage for the queued `seq` rather than
 /// decline it to classic decode: the gates [`run_dflash_burst`] applies
 /// before the drafter does any work (adopted prefix, target variant,
@@ -2155,7 +2395,8 @@ pub(crate) fn dflash_burst_would_engage(
     block_size: u32,
     seq: &SequenceInfo,
 ) -> bool {
-    seq.prefill_start_offset == 0
+    (seq.prefill_start_offset == 0
+        || dflash_adopted_prefix_reusable(model, seq.prefill_start_offset, seq.prompt_tokens.len()))
         && dflash_target_exactness_allows(
             model,
             block_size as usize,
@@ -2174,6 +2415,14 @@ pub(crate) fn dflash_burst_would_engage(
 /// (or LFM2-VL wrapper) with a DSpark drafter (issue #1339), or a Muse
 /// Glimmer VLM checkpoint serving a text-only request with the Muse Glimmer
 /// assistant drafter (issue #1343).
+///
+/// **Whose state the burst runs over.** Every target but one builds fresh
+/// caches for the burst (`run_dflash_on_target`). Qwen4-35B-A3B off Metal
+/// runs over `ctx.layer_state`, the sequence's scheduler-owned layer state
+/// (issue #4421, [`super::dflash_pooled`]): its prefill starts past an
+/// adopted prompt-cache prefix, and with `ctx.classic_handoff` it returns
+/// [`BurstSuccess::handback`] when its width policy asks for a classic run,
+/// which the scheduler's decode tick then runs.
 ///
 /// **Variant gate runs before drafter load.** Same rationale as
 /// [`run_mtp_burst`]: surfacing "unsupported target" decline-to-classic
@@ -2215,23 +2464,30 @@ fn run_dflash_burst(
         return Err(BurstOutcome::DeclineToClassic);
     }
 
-    // Safe fallback for an adopted prompt-cache prefix (issue #518): the DFlash
-    // burst builds its OWN fresh per-layer caches (`make_dflash_caches()`),
-    // independent of the `ModelOwnedSequenceState[seq_id]` slot the scheduler's
-    // APC snapshot restore populates. Those fresh caches do NOT hold the
-    // adopted `[..offset]` KV, so forwarding only the suffix would rotate the
-    // suffix at the wrong positions and attend a missing prefix. Until the B = 1
-    // DFlash path can seed its caches from the adopted prefix (a follow-up),
-    // decline to classic decode — which owns the adopted cache and prefills the
-    // suffix correctly. The check is placed before any drafter load / cache
-    // build so the decline leaves the adopted cache and drafter slot untouched.
-    // (The MTP burst, by contrast, reuses the adopted KV because its target
-    // forward resolves the SAME model-owned slot the snapshot restored into.)
-    if seq.prefill_start_offset > 0 {
+    // An adopted prompt-cache prefix (issue #518). A target whose burst runs
+    // over the scheduler-owned layer state (issue #4421) forwards only the
+    // suffix: the adoption restored the prefix into that state. Every other
+    // target builds its OWN fresh per-layer caches (`make_dflash_caches()`),
+    // which do NOT hold the adopted `[..offset]` KV, so forwarding only the
+    // suffix would rotate it at the wrong positions and attend a missing
+    // prefix; those decline to classic decode, which owns the adopted cache
+    // and prefills the suffix correctly. So does a prefix that covers the
+    // whole prompt. The check is placed before any drafter load / cache build
+    // so the decline leaves the adopted cache and drafter slot untouched.
+    let pooled = ctx.layer_state.is_some()
+        && super::dflash_pooled::pooled_dflash_target(ctx.model).is_some();
+    if seq.prefill_start_offset > 0
+        && !(pooled
+            && dflash_adopted_prefix_reusable(
+                ctx.model,
+                seq.prefill_start_offset,
+                seq.prompt_tokens.len(),
+            ))
+    {
         tracing::debug!(
             "DFlash speculative burst declined for seq {}: prefill_start_offset={} \
-             (adopted cache prefix not yet reusable by the DFlash burst's \
-             independent caches); falling back to classic decode",
+             (adopted cache prefix not reusable by this target's DFlash burst, or it \
+             covers the whole prompt); falling back to classic decode",
             seq.seq_id,
             seq.prefill_start_offset,
         );
@@ -2349,16 +2605,13 @@ fn run_dflash_burst(
     // observer borrows the sequence for the whole run.
     let cancel: &AtomicBool = &seq.cancelled.clone();
     let seq_id = seq.seq_id;
+    let adopted = seq.prefill_start_offset;
     // Per-token log-probability capture control. When enabled, the run
     // hands the observer one logprob entry per token, and speculative
     // responses carry the same `TokenWithLogprobs` events as the classic
     // decode path.
     let logprobs_config = seq.logprobs_config.clone();
-    let mut observer = burst_observer(
-        ctx.tokenizer,
-        std::slice::from_mut(seq),
-        std::slice::from_mut(stream),
-    );
+    let mut observer = burst_observer(ctx.tokenizer, seq, stream);
 
     // The multimodal gate above rejects image/audio payloads, so a VLM
     // wrapper here is serving a text-only request through its text backbone.
@@ -2396,7 +2649,46 @@ fn run_dflash_burst(
         LoadedModel::DeepSeekV41(m) => drive!(m),
         LoadedModel::DeepSeekV41VLM(m) => drive!(m),
         LoadedModel::Raon1Mini(m) => drive!(m),
-        LoadedModel::Qwen4ExpVLM(m) => drive!(m),
+        // Off Metal the burst runs over the sequence's scheduler-owned layer
+        // state (issue #4421), from the adopted prefix on, and may hand a
+        // classic run to the scheduler's decode step.
+        LoadedModel::Qwen4ExpVLM(m) => match ctx.layer_state.filter(|_| pooled) {
+            Some(state) => {
+                let run = super::dflash_pooled::start_pooled_dflash(
+                    m,
+                    state,
+                    super::dflash_pooled::PooledRequest {
+                        seq_id,
+                        prompt_tokens: &prompt,
+                        adopted,
+                        sampling: &sampling,
+                        token_history: &token_history,
+                        eos_token_ids: &eos_token_ids,
+                        block_size,
+                        max_tokens,
+                        cancel,
+                        logprobs_config: &logprobs_config,
+                        prefill_partition: (ctx.prefill_chunk_size, ctx.prefill_boundary),
+                        prefill_capture: ctx.prefill_capture,
+                        classic_handoff: ctx.classic_handoff,
+                    },
+                    owned_drafter,
+                    ctx.drafter_slot,
+                    &mut observer,
+                )?;
+                match run {
+                    PooledRun::Finished(speculative) => speculative,
+                    PooledRun::HandedBack(session) => {
+                        return Ok(BurstSuccess {
+                            profile: None,
+                            speculative: None,
+                            handback: Some(session),
+                        });
+                    }
+                }
+            }
+            None => drive!(m),
+        },
         _ => {
             // Unreachable per the variant gate above. Defensive arm
             // rather than `unreachable!()` so a future LoadedModel
@@ -2416,6 +2708,7 @@ fn run_dflash_burst(
         // DFlash carries no profile.
         profile: None,
         speculative,
+        handback: None,
     })
 }
 
@@ -2449,7 +2742,10 @@ fn run_dflash_burst(
 /// `<think>` block. The budget enforcement still injects `</think>` at the
 /// correct boundary; the post-close tokens are the burst's own output. This
 /// is an inherent property of Option-B burst dispatch and is documented on
-/// [`should_burst_for_sequence`].
+/// [`should_burst_for_sequence`]. It also means that the model state holds the
+/// token the model produced where the committed stream holds the forced one, so
+/// no prompt-cache entry of such a stream reaches that token
+/// ([`BurstStreamState::replaced_at`]).
 pub(crate) fn apply_burst_thinking_budget(
     thinking: &mut crate::server::thinking_budget::ThinkingState,
     token: i32,
@@ -2468,32 +2764,24 @@ pub(crate) fn apply_burst_thinking_budget(
     (final_token, final_token != token)
 }
 
-/// The [`RoundObserver`] of a burst: row `r`'s new tokens go through the finish
-/// step of `seqs[r]`, and a finished request ends its row.
+/// The [`RoundObserver`] of a B = 1 burst: the new tokens go through the
+/// request's finish step, and a finished request ends the run.
 ///
-/// This is the only place where a run-to-completion burst feeds tokens to the
-/// finish step. The runs return no tokens, and [`finalize_burst_stream`] takes
-/// the stream alone, so no token can go through the step twice. The first
-/// token arrives when the target prefill ends, which is therefore where the
-/// request's prompt time ends and its generation time starts (issue #1592).
+/// This and [`BurstWindow::observer`] are the only places where a
+/// run-to-completion burst feeds tokens to the finish step. The runs return no
+/// tokens, and [`finalize_burst_stream`] takes the stream alone, so no token
+/// can go through the step twice. The first token arrives when the target
+/// prefill ends, which is therefore where the request's prompt time ends and
+/// its generation time starts (issue #1592).
 ///
-/// Used by: the B = 1 MTP and DFlash bursts, the batched MTP window, the
-/// equal-length DFlash window; `dflash_rows::run_row_window` has its own, whose
-/// rows leave one by one.
+/// Used by: the B = 1 MTP and DFlash bursts, and a DFlash burst resumed
+/// after a handback (`resume_burst_b1`, issue #4421)
 fn burst_observer<'a>(
     tokenizer: &'a crate::tokenizer::MlxcelTokenizer,
-    seqs: &'a mut [SequenceInfo],
-    streams: &'a mut [BurstStreamState],
+    seq: &'a mut SequenceInfo,
+    stream: &'a mut BurstStreamState,
 ) -> impl FnMut(usize, &[i32], &[Option<TokenLogprobData>]) -> ControlFlow<()> + 'a {
-    move |row, tokens, logprobs| {
-        observe_round(
-            tokenizer,
-            &mut seqs[row],
-            &mut streams[row],
-            tokens,
-            logprobs,
-        )
-    }
+    move |_, tokens, logprobs| observe_round(tokenizer, seq, stream, tokens, logprobs)
 }
 
 /// [`stream_burst_tokens`] as an observer's answer.
@@ -2515,8 +2803,8 @@ pub(super) fn observe_round(
 /// (issue #734).
 ///
 /// The run-to-completion burst streams each round's tokens from inside its
-/// round loop ([`burst_observer`]); the tick-cooperative MTP slice streams
-/// them across scheduler ticks. Both paths drive the same three helpers
+/// round loop ([`burst_observer`], or [`BurstWindow::observer`] in a batched
+/// window); the tick-cooperative MTP slice streams them across scheduler ticks. Both paths drive the same three helpers
 /// ([`begin_burst_stream`], [`stream_burst_tokens`] once per round, and
 /// [`finalize_burst_stream`]), so the client-visible event stream, the
 /// thinking-budget enforcement, and the finish classification are
@@ -2548,6 +2836,12 @@ pub(crate) struct BurstStreamState {
     /// keyed by the committed tokens would restore the uncommitted tail
     /// into the next turn.
     uncommitted_tail: bool,
+    /// Where in `generated_tokens` the thinking budget, or a `reasoning_end`
+    /// request (#1444), first replaced a token of this stream. The model state
+    /// holds the token the model produced at that position, and both have the
+    /// same length, so the state's offset does not show it: a prompt-cache key
+    /// must end before it (issue #4453).
+    replaced_at: Option<usize>,
     /// Whether any token reached the stream. A committed count of zero does
     /// not say so: an EOS token is not committed.
     started: bool,
@@ -2580,6 +2874,7 @@ pub(crate) fn begin_burst_stream(
         logprobs_enabled: seq.logprobs_config.enabled,
         done: false,
         uncommitted_tail: false,
+        replaced_at: None,
         started: false,
     }
 }
@@ -2629,6 +2924,9 @@ pub(crate) fn stream_burst_tokens(
         // classic path drops the logprob in exactly this case
         // (`scheduler.rs::decode_single_step`).
         let (final_token, override_fired) = apply_burst_thinking_budget(&mut seq.thinking, token);
+        if override_fired && stream.replaced_at.is_none() {
+            stream.replaced_at = Some(seq.generated_tokens.len());
+        }
 
         // `logprobs[idx]` mirrors the classic path's per-token
         // `compute_logprobs(...)` result: `Some(lp)` emits
@@ -2715,7 +3013,8 @@ pub(crate) fn finalize_burst_stream(
     // state under that shorter key, and a later whole-entry prompt-cache
     // match would restore the uncommitted tail into the next turn. A finish
     // on the last token of a batch leaves the state in step and donates as
-    // classic decode does.
+    // classic decode does. A stream with a token the thinking budget replaced
+    // may donate only what comes before it (`replaced_at`).
     let healthy_finish = !stream.uncommitted_tail
         && matches!(
             finish_reason,
@@ -2758,6 +3057,7 @@ pub(crate) fn finalize_burst_stream(
         prompt_tokens: std::mem::take(&mut seq.prompt_tokens),
         generated_tokens: std::mem::take(&mut seq.generated_tokens),
         healthy_finish,
+        replaced_at: stream.replaced_at,
     }
 }
 
@@ -2823,9 +3123,8 @@ pub(crate) fn log_mtp_prefill_stopped() {
 // for what it costs and `try_run_burst_batched` for how a window is formed.
 //
 // Per-row early-EOS is the batched round-loop drivers' contract, stated in
-// the `round_loop_batched` module doc. The burst side of it is the tail of
-// `try_run_burst_batched`, which classifies each row's finish reason
-// independently.
+// the `round_loop_batched` module doc. The burst side of it is
+// `BurstWindow::observer`, which answers each row in the round that ends it.
 
 /// One finalized row of a batched burst — the per-row analogue of
 /// [`BurstFinalized`].
@@ -2863,7 +3162,9 @@ pub(crate) struct BatchedBurstRow {
     /// error rows. Mirrors [`BurstFinalized::generated_tokens`].
     pub generated_tokens: Vec<i32>,
     /// Whether this row reached a healthy finish (`Stop` / `Length`).
-    /// `false` on the error / transition-failure rows. Mirrors
+    /// `false` on the error / transition-failure rows, for every row of a
+    /// window that failed and for a row with a replaced token
+    /// ([`FinalizeOutcome::replaced_at`]). Mirrors
     /// [`BurstFinalized::healthy_finish`].
     pub healthy_finish: bool,
 }
@@ -2878,6 +3179,96 @@ impl BatchedBurstRow {
             prompt_tokens: Vec::new(),
             generated_tokens: Vec::new(),
             healthy_finish: false,
+        }
+    }
+
+    /// Answer a row of a window: classify its finish and send its final event
+    /// ([`finalize_burst_stream`]). The payload keeps what the scheduler needs
+    /// when the window ends.
+    ///
+    /// Used by: the equal-length DFlash and batched MTP windows
+    /// ([`BurstWindow`], [`try_run_burst_batched`]), the Muse Glimmer row
+    /// window (`dflash_rows::run_row_window`)
+    pub(super) fn finalized(
+        tokenizer: &crate::tokenizer::MlxcelTokenizer,
+        mut seq: SequenceInfo,
+        stream: &BurstStreamState,
+        speculative: Option<SpeculativeStats>,
+    ) -> Self {
+        // Queued -> Prefilling only now: a window that declines hands its rows
+        // to the classic prefill, which makes this transition itself.
+        if let Err(err) = seq.state.transition_to(SequenceState::Prefilling) {
+            let row = Self::failed(&seq);
+            emit_error_and_finalize(seq, &format!("State transition error: {err}"));
+            return row;
+        }
+        let seq_id = seq.seq_id;
+        let finalized = finalize_burst_stream(tokenizer, seq, stream, speculative);
+        Self {
+            seq_id,
+            tokens_generated: finalized.tokens_generated,
+            prompt_tokens: finalized.prompt_tokens,
+            generated_tokens: finalized.generated_tokens,
+            healthy_finish: finalized.healthy_finish && finalized.replaced_at.is_none(),
+        }
+    }
+}
+
+/// The requests of an equal-length DFlash or batched MTP window while it runs.
+///
+/// A request is answered in the round that ends it (issue #4453): it leaves
+/// `seqs` and its payload goes to `ended`. The batched forward keeps the row,
+/// so its cache slot is released only when the window ends.
+struct BurstWindow {
+    /// The requests not answered yet, in window order.
+    seqs: Vec<SequenceInfo>,
+    /// The stream state of each request in `seqs`.
+    streams: Vec<BurstStreamState>,
+    /// Per window row, the payload of a request that was answered.
+    ended: Vec<Option<BatchedBurstRow>>,
+}
+
+impl BurstWindow {
+    /// The [`RoundObserver`] of the window: row `r`'s new tokens go through its
+    /// request's finish step, and a finished request is answered at once and
+    /// ends its row.
+    ///
+    /// The batched round loops return no per-row acceptance counters, so the
+    /// answer reports no `draft_*` block rather than an invented or a
+    /// window-wide one (#1314). They capture no per-row logprobs either:
+    /// [`can_join_batched_burst_window`] keeps a request that asks for them on
+    /// the B = 1 burst.
+    ///
+    /// `first_token_ends` says whether the window's round loop also ends a row
+    /// on a stop token that is the row's first one: the batched MTP loop does,
+    /// the DFlash loop goes on from it.
+    ///
+    /// Used by: the batched MTP window, the equal-length DFlash window
+    fn observer<'a>(
+        &'a mut self,
+        tokenizer: &'a crate::tokenizer::MlxcelTokenizer,
+        first_token_ends: bool,
+    ) -> impl FnMut(usize, &[i32], &[Option<TokenLogprobData>]) -> ControlFlow<()> + 'a {
+        move |row, tokens, logprobs| {
+            if self.ended[row].is_some() {
+                return ControlFlow::Break(());
+            }
+            let at = self.ended[..row].iter().filter(|r| r.is_none()).count();
+            let (seq, stream) = (&mut self.seqs[at], &mut self.streams[at]);
+            // The round loop also ends a row on a stop token of the model that
+            // the thinking budget replaced, so that the row's finish step sees
+            // another token.
+            let stop_token = (first_token_ends || stream.started)
+                && tokens
+                    .last()
+                    .is_some_and(|token| stream.eos.contains(token));
+            let answer = observe_round(tokenizer, seq, stream, tokens, logprobs);
+            if answer.is_continue() && !stop_token {
+                return answer;
+            }
+            let (seq, stream) = (self.seqs.remove(at), self.streams.remove(at));
+            self.ended[row] = Some(BatchedBurstRow::finalized(tokenizer, seq, &stream, None));
+            ControlFlow::Break(())
         }
     }
 }
@@ -2987,19 +3378,24 @@ pub(crate) fn try_run_burst_batched(
     for seq in seqs.iter_mut() {
         seq.prefill_start = Some(burst_start);
     }
-    let mut streams: Vec<BurstStreamState> = seqs
+    let streams = seqs
         .iter()
         .map(|seq| begin_burst_stream(ctx.model.eos_token_ids(), seq, ctx.context_bound))
         .collect();
+    let mut window = BurstWindow {
+        seqs,
+        streams,
+        ended: vec![None; batch_size],
+    };
 
     let result = match ctx.dispatch {
         crate::server::SpeculativeDispatch::Mtp { block_size, .. } => {
             let bs = *block_size;
-            run_mtp_burst_batched(ctx.reborrow(), &mut seqs, &mut streams, bs)
+            run_mtp_burst_batched(ctx.reborrow(), &mut window, bs)
         }
         crate::server::SpeculativeDispatch::DFlash { block_size, .. } => {
             let bs = *block_size;
-            run_dflash_burst_batched(ctx.reborrow(), &mut seqs, &mut streams, bs)
+            run_dflash_burst_batched(ctx.reborrow(), &mut window, bs)
         }
         // Prompt lookup and the full-model drafter never burst (they are
         // not kind-specific); their verify rounds run inside the regular
@@ -3011,11 +3407,17 @@ pub(crate) fn try_run_burst_batched(
         }
     };
 
+    let BurstWindow {
+        mut seqs,
+        streams,
+        ended,
+    } = window;
     let failure = match result {
         Ok(()) => None,
         Err(BurstOutcome::DeclineToClassic) => {
             // Every row is still in `Queued`. Clear the burst timer so
             // the classic path's measurement starts fresh.
+            debug_assert!(ended.iter().all(Option::is_none));
             debug_assert!(streams.iter().all(|stream| !stream.started));
             for seq in seqs.iter_mut() {
                 seq.prefill_start = None;
@@ -3027,43 +3429,30 @@ pub(crate) fn try_run_burst_batched(
 
     let window_failed = failure.is_some();
     let mut rows = Vec::with_capacity(batch_size);
-    for (mut seq, stream) in seqs.into_iter().zip(&streams) {
-        // A row the finish step ended before the window failed has its answer;
-        // the failure is the other rows'.
-        let failure = match &failure {
-            Some(failure) => (!stream.done).then_some(failure),
-            // Only a row cancelled during the window's prefill ends without
-            // its first token (issue #4377).
-            None => (!stream.started).then_some(&BurstOutcome::Cancelled),
-        };
+    let mut running = seqs.into_iter().zip(&streams);
+    for ended in ended {
+        // A row the finish step ended has its answer, also when the window
+        // failed afterwards; the failure is the other rows'. A failed window's
+        // caches are assumed tainted, so nothing of it goes to the prompt cache.
+        if let Some(mut row) = ended {
+            row.healthy_finish &= !window_failed;
+            rows.push(row);
+            continue;
+        }
+        let (seq, stream) = running.next().expect("every other row is running");
+        // Only a row cancelled during the window's prefill ends without its
+        // first token (issue #4377).
+        let failure = failure
+            .as_ref()
+            .or((!stream.started).then_some(&BurstOutcome::Cancelled));
         if let Some(failure) = failure {
             rows.push(BatchedBurstRow::failed(&seq));
             emit_failure_and_finalize(seq, failure);
             continue;
         }
-        // Transition Queued -> Prefilling now that the burst owned the row's
-        // lifecycle.
-        if let Err(err) = seq.state.transition_to(SequenceState::Prefilling) {
-            rows.push(BatchedBurstRow::failed(&seq));
-            emit_error_and_finalize(seq, &format!("State transition error: {err}"));
-            continue;
-        }
-        let seq_id = seq.seq_id;
-        // The batched round loops return no per-row acceptance counters, so
-        // this arm reports no `draft_*` block rather than an invented or a
-        // window-wide one (#1314). They capture no per-row logprobs either:
-        // `can_join_batched_burst_window` keeps a request that asks for them
-        // on the B = 1 burst.
-        let finalized = finalize_burst_stream(ctx.tokenizer, seq, stream, None);
-        rows.push(BatchedBurstRow {
-            seq_id,
-            tokens_generated: finalized.tokens_generated,
-            prompt_tokens: finalized.prompt_tokens,
-            generated_tokens: finalized.generated_tokens,
-            // A failed window's caches are assumed tainted, so nothing of it
-            // goes to the prompt cache.
-            healthy_finish: finalized.healthy_finish && !window_failed,
-        });
+        // The round loop ended the row itself, for example because its client
+        // left.
+        rows.push(BatchedBurstRow::finalized(ctx.tokenizer, seq, stream, None));
     }
     Ok(BatchedBurstFinalized { rows })
 }
@@ -3228,10 +3617,10 @@ impl RowWiseBatchedWindow {
 /// before generator construction — same contracts as the B = 1 path.
 fn run_mtp_burst_batched(
     ctx: BurstContext<'_>,
-    seqs: &mut [SequenceInfo],
-    streams: &mut [BurstStreamState],
+    window: &mut BurstWindow,
     block_size: u32,
 ) -> Result<(), BurstOutcome> {
+    let seqs = &mut window.seqs;
     let block_size = block_size as usize;
     if block_size < 2 {
         return Err(BurstOutcome::Error(format!(
@@ -3334,7 +3723,7 @@ fn run_mtp_burst_batched(
     let sampling = seqs[0].sampling.clone();
     let max_tokens = seqs[0].max_tokens.max(1);
     let row_cancel = seqs.iter().map(|s| s.cancelled.clone()).collect();
-    let mut observer = burst_observer(ctx.tokenizer, seqs, streams);
+    let mut observer = window.observer(ctx.tokenizer, true);
 
     let (ran, recovered_drafter) = match ctx.model {
         LoadedModel::Gemma4(wrapper) => {
@@ -3458,10 +3847,10 @@ where
 /// hands them to `super::dflash_rows` (issue #4260).
 fn run_dflash_burst_batched(
     ctx: BurstContext<'_>,
-    seqs: &mut [SequenceInfo],
-    streams: &mut [BurstStreamState],
+    window: &mut BurstWindow,
     block_size: u32,
 ) -> Result<(), BurstOutcome> {
+    let seqs = &mut window.seqs;
     if let Some(seq) = seqs
         .iter()
         .find(|seq| seq.vlm_embeddings.is_some() || !seq.images.is_empty() || !seq.audio.is_empty())
@@ -3545,7 +3934,7 @@ fn run_dflash_burst_batched(
     let eos_token_ids = merged_eos_token_ids(ctx.model.eos_token_ids(), &sampling.stop_token_ids);
     let prompts: Vec<Vec<i32>> = seqs.iter().map(|s| s.prompt_tokens.clone()).collect();
     let row_cancel = seqs.iter().map(|s| s.cancelled.clone()).collect();
-    let mut observer = burst_observer(ctx.tokenizer, seqs, streams);
+    let mut observer = window.observer(ctx.tokenizer, false);
 
     macro_rules! drive {
         ($target:expr) => {
@@ -3930,6 +4319,64 @@ mod tests {
             8 <= window,
             "max_prompt_len 8 == window 8 is eligible (non-capped)"
         );
+    }
+
+    /// Issue #4453: the round loops end a row on a stop token of the model also
+    /// when the thinking budget gives the client another token in its place. The
+    /// finish step does not end that row, but the window answers it in the same
+    /// round, only once, and the rows beside it keep their own tokens.
+    #[test]
+    fn a_window_answers_a_row_that_ended_on_a_replaced_stop_token() {
+        use super::super::speculative_burst_tests::make_test_sequence;
+        use super::{BurstWindow, begin_burst_stream};
+        use crate::server::model_provider::GenerateEvent;
+        use crate::server::thinking_budget::{ThinkingBudget, ThinkingState, ThinkingTokenIds};
+
+        const STOP: i32 = 7;
+        const CLOSE: i32 = 9;
+        let tokenizer = crate::tokenizer::MlxcelTokenizer::stub();
+        let (mut seqs, clients): (Vec<_>, Vec<_>) = (0..3).map(|_| make_test_sequence()).unzip();
+        // The budget replaces the first token of row 0 and the second of row 1.
+        for (seq, tokens) in seqs.iter_mut().zip([0, 1]) {
+            let budget = ThinkingBudget::from_raw_i32(tokens).expect("a valid budget");
+            let ids = ThinkingTokenIds::new(1000, CLOSE);
+            seq.thinking = ThinkingState::new(Some(ids), budget, true);
+        }
+        let mut window = BurstWindow {
+            streams: seqs
+                .iter()
+                .map(|seq| begin_burst_stream(vec![STOP], seq, Default::default()))
+                .collect(),
+            seqs,
+            ended: vec![None; 3],
+        };
+        let answers = |row: usize| -> Vec<Vec<i32>> {
+            let answer = |event| match event {
+                GenerateEvent::Done(result) => Some(result.generated_token_ids),
+                _ => None,
+            };
+            clients[row].try_iter().filter_map(answer).collect()
+        };
+
+        let mut observer = window.observer(&tokenizer, false);
+        // A DFlash window goes on after a first token that was replaced.
+        for (row, first) in [STOP, 5, 5].into_iter().enumerate() {
+            assert!(observer(row, &[first], &[]).is_continue(), "row {row}");
+        }
+        assert!(observer(0, &[5], &[]).is_continue());
+        assert!(observer(1, &[STOP], &[]).is_break());
+        assert_eq!(answers(1), [[5, CLOSE]]);
+        assert!(observer(1, &[5], &[]).is_break());
+        assert!(observer(2, &[6, STOP], &[]).is_break());
+        assert_eq!(answers(2), [[5, 6]]);
+        assert!(observer(0, &[6], &[]).is_continue());
+        drop(observer);
+
+        assert!(answers(0).is_empty() && answers(1).is_empty());
+        assert_eq!(window.seqs.len(), 1);
+        assert_eq!(window.seqs[0].generated_tokens, [CLOSE, 5, 6]);
+        let ended: Vec<_> = window.ended.iter().map(Option::is_some).collect();
+        assert_eq!(ended, [false, true, true]);
     }
 
     #[test]
