@@ -1138,6 +1138,9 @@ Each decode tick asks the eligible rows for a proposal. A row that proposes
 runs one verify round on its own (the round `mlxcel generate --prompt-lookup`
 runs), and every other row takes the regular batched step, so concurrent
 requests keep getting a token every tick; there is no run-to-completion burst.
+Under a paged block budget (`--kv-cache-budget`) a round runs only when the
+free blocks cover its whole block plus the next token of every row still to run
+in the tick; otherwise the row decodes one plain token that tick.
 Ticks where nobody proposes stay on the lookahead pipeline. A proposal found
 while a step is in flight commits that step without submitting the next one,
 and the following tick verifies synchronously, so the switch costs no forward;
