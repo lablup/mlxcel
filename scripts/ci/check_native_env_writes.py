@@ -167,7 +167,7 @@ def scan(root: pathlib.Path) -> list[str]:
         relative = path.relative_to(root).as_posix()
         if relative in ALLOWED or path in test_files:
             continue
-        if any(directory in path.parents for directory in test_dirs):
+        if any(parent in test_dirs for parent in path.parents):
             continue
         code = cleaned[path]
         for match in WRITE.finditer(code):
