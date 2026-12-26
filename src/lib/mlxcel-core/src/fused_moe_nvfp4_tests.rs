@@ -548,6 +548,42 @@ fn fused_moe_nvfp4_handles_the_gemma4_expert_shape() {
     }
 }
 
+/// The route map sorts pairs in blocks of 256. A batch of 1,200 pairs, with
+/// skewed routing and dropped pairs in several blocks, must give each token
+/// exactly what a batch small enough for one block gives it.
+#[test]
+fn fused_moe_nvfp4_routes_a_batch_of_several_blocks_like_small_batches() {
+    if !fused_moe_nvfp4_available() {
+        eprintln!(
+            "skipping fused_moe_nvfp4_routes_a_batch_of_several_blocks_like_small_batches: op not available"
+        );
+        return;
+    }
+    let (t, step) = (600, 100);
+    let f = fixture(t, |r, c| match (r % 97, c) {
+        (0, 1) => 8,
+        (_, 0) => (r * r) % 3,
+        _ => 3 + (r / 7) % 5,
+    });
+    let whole = moe_run(&f.args);
+    for lo in (0..t).step_by(step as usize) {
+        let hi = lo + step;
+        let rows = |a: &MlxArray, w: i32| slice(a, &[lo, 0], &[hi, w]);
+        let part = moe_call_rows(
+            &f.args,
+            &rows(&f.args.x, f.h),
+            &rows(&f.args.ids, f.k),
+            &rows(&f.args.weights, f.k),
+        )
+        .expect("runs");
+        let at = |r: i32| (r * f.h) as usize;
+        assert!(
+            host(&part) == whole[at(lo)..at(hi)],
+            "tokens {lo}..{hi} differ from the whole batch"
+        );
+    }
+}
+
 #[test]
 fn fused_moe_nvfp4_drops_pairs_with_an_out_of_range_expert() {
     if !fused_moe_nvfp4_available() {

@@ -195,6 +195,38 @@ jobs:
             webui-bundle/mlxcel-webui-manifest.json
 
   # ============================================================================
+  # One-line installer script (issue #3918)
+  # ============================================================================
+  # `scripts/install.sh` detects the GPU stack and downloads the matching
+  # `mlxcel-linux-*` archives, so it ships next to them and must come from the
+  # same resolved commit as the build (source_ref). A hosted job so a
+  # self-hosted runner is never needed just to publish the script.
+  attach-install-script:
+    name: Attach install.sh to the release
+    needs: resolve-source
+    if: |
+      github.repository == 'lablup/mlxcel' && (
+        github.event_name == 'release' ||
+        (github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag != '')
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout the resolved source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ needs.resolve-source.outputs.sha }}
+      - name: Attach install.sh to the release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.event.release.tag_name || github.event.inputs.release_tag }}
+          files: |
+            scripts/install.sh
+
+  # ============================================================================
   # macOS ARM64 (Apple Silicon) build
   # ============================================================================
   build-macos:

@@ -774,6 +774,18 @@ impl LanguageModel for VisionLanguageModel {
         self.text_model
             .forward_batched_with_ids(input_ids, seq_ids, batch_caches, mask)
     }
+
+    fn forward_batched_last_rows(
+        &self,
+        input_ids: &MlxArray,
+        seq_ids: Option<&[mlxcel_core::cache::SequenceId]>,
+        batch_caches: &mut [&mut [KVCache]],
+        mask: Option<&MlxArray>,
+        positions: &[usize],
+    ) -> Option<Result<UniquePtr<MlxArray>, String>> {
+        self.text_model
+            .forward_batched_last_rows(input_ids, seq_ids, batch_caches, mask, positions)
+    }
 }
 
 #[cfg(test)]

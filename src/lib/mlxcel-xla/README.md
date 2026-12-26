@@ -844,6 +844,62 @@ Decode rates after a 512-token prompt at context capacity 640, greedy, median of
 
 GLM-4.5-Air with the default flags decodes at 1.07 tok/s at batch 4 and 1.12 at batch 8 (one 16-token run each). With its top-k lowered to 6 only to make both flag sets compile, aggressive fusion gave the same tokens and 1.473 against 1.381 tok/s at batch 4, about 7% faster. A top-k selection that does not unroll one argmax-and-mask step per expert might bring that gain to top-8 models; nothing measured here shows that it would.
 
+### Decode fusion on Metal (issue #4452, 2026-12)
+
+`Config::metal_decode_needs_default_fusion` keeps three kinds of decode on the IREE default flags on `metal`, because IREE 3.14.0 cannot compile them with aggressive fusion. It also covers some sizes that compile either way, for example 72 experts at one row; its doc comment lists them. The flags on the other devices do not depend on it.
+
+| Decode | What aggressive fusion does | Affects |
+|---|---|---|
+| A key mask that only one attention layer reads, at any row count | Computes the mask inside the softmax dispatch | Tiny fixtures of Cohere2, LFM2, LFM2-MoE, Nemotron-H, PLaMo 2 and Kimi-Linear. Released checkpoints share each mask between layers |
+| Four or eight rows with a hidden size above 4096, or with an odd part above 32 (2880 = 64 x 45), when the first layer norms its input | Computes the embedding gather inside the first norm's dispatch | Any family, for example Nemotron-Nano-9B-v2 (4480) |
+| An MoE with more than 56 experts, unless the count is an odd multiple of 32 (96, 160) | Computes the expert indices inside the router's reductions | Gemma 4 26B-A4B (128 experts, top-8) |
+
+In each case the dispatch needs a workgroup buffer of `index` values, which the SPIR-V conversion rejects, or more than 32 KiB of workgroup memory. The sizes come from compiling two-layer graphs at 59 widths and 27 expert counts, and every fixture at a width of 5120. After an IREE upgrade, check them with `decode_flags_tests::metal_decodes_compile_with_the_production_flags` on a Mac; no CI job runs it.
+
+The flags do not help these cases, which fail for Metal with either set:
+
+- A router of 64, 128, 192, 256 or 320 experts at the tested top-k of 1, 2, 4 and 6 (Nemotron-3-Nano-30B-A3B, GLM-4.7-Flash, DeepSeek-V2-Lite). At top-8 it depends on the precision: OLMoE-1B-7B (64 experts) fails in f16 and compiles in f32, and Gemma 4 26B-A4B the other way round.
+- Gemma 4 E2B, whose prefill does not compile at any tested capacity (16 to 2048) in f16 or f32. Its eight-row decode fails too.
+- PLaMo 2 1B, whose prefill does not compile at 256 tokens in f16 or f32, so the model does not load. Its decodes compile.
+
+A long one-pass prefill can also compile and then exceed the GPU time limit of macOS, which fails the request with `Metal command buffer failed (status 5)`. On an M3 Ultra this happened to Gemma 4 26B-A4B 4-bit at a capacity of 1024 tokens; it works at 256. Before the prefill ran in chunks (issue #4417) it also happened at 2048 and 4096, and to Llama 3.2 1B at 8192. In chunks, Gemma 4 26B-A4B works at 2048 and Llama 3.2 1B at 8192; Gemma 4 26B-A4B was not run again at 4096.
+
+### Buffers over 4 GiB on Metal (issue #4452, 2026-12)
+
+IREE 3.14.0 addresses the part of a Metal buffer past 4 GiB wrong, so a graph that reads or writes there returns wrong tokens or fails the GPU command. `Config::check_metal_buffers` therefore refuses a load on `metal` when one of the first three f32 buffers below is larger than 4 GiB, or the last one larger than 3 GiB:
+
+- The token embedding, `vocab_size` x `hidden_size`: 5.25 GiB for Gemma 4 31B.
+- The per-layer embedding: 8.75 GiB for Gemma 4 E2B.
+- The K or the V cache, rows x layers x context capacity x KV width: 6 GiB for Gemma 4 12B with four rows of 4096 tokens. The server drops a capacity bucket over the limit with a warning and serves the smaller ones; a lower `MLXCEL_XLA_CONTEXT_CAPACITY`, in a multiple of 16, avoids it elsewhere.
+- A stacked expert weight, experts x expert width x `hidden_size`: 3.96 GiB for gpt-oss-120b, whose router does not compile for Metal either. Its limit is lower because results are wrong at 3.98 GiB already.
+
+Measured on an M3 Ultra with inputs that must give equal results, such as copies of one table row on both sides of the limit, or four identical batch rows:
+
+| Buffer | Graph | Result |
+|---|---|---|
+| Token table 300000 x 4096 (4.58 GiB) | Prefill of both engines, one-row and four-row decode | Rows up to 4 GiB right, rows past it wrong; the four-row decode can also fail the GPU command |
+| Token table 262144 x 5376 (Gemma 4 31B, two layers) | Single-sequence prefill | Wrong from id 199729 on |
+| Per-layer table 262144 x 8960 (Gemma 4 E2B) | Four-row decode | Wrong from id 119838 on |
+| K and V caches of 40 layers x 2048 | Four-row decode | Right at 3.999 GiB; at 4.0002 GiB the fourth row's logits are wrong and cache entries of every row change |
+| The same | One-row decode | Right at 3.97 GiB, wrong at 5 GiB |
+| Token table 1048576 x 1024 | Single-sequence prefill | Right at exactly 4 GiB; one more row is wrong |
+| K and V caches of 32 layers x 1024 (Llama 3.1 8B) | Eight-row decode | Right at exactly 4 GiB (4096 tokens), wrong at 4.001 GiB |
+| Expert weight 32 x width x 4096 | Prefill, against the CPU | Right at 3 GiB, wrong at 3.98 and 4.02 GiB |
+
+In the four-row decode the logits of the ids past the limit are wrong as well, and splitting the head into smaller slices did not help. The other devices do not have this check.
+
+The same function refuses a context capacity that is not a multiple of 16 once query heads x capacity x capacity is over 2^27, for example over 2048 tokens with 32 heads, when a prefill entry of the model still runs in one pass (see "Chunked prefill"). IREE 3.14.0 computes such a one-pass prefill wrong on Metal, with no error. A chunked prefill is not affected, because its scores span whole chunks: Llama 3.2 1B gives the same tokens at 2048, 2049, 2500, 3000, 3008, 4096 and 5793 as on the CPU at 2048, for prompts of 1000 to 1500 tokens. The capacities that mlxcel chooses itself (256 to 32768 in powers of two) are not affected, unless the checkpoint's context window caps them; a value in `MLXCEL_XLA_CONTEXT_CAPACITY` or `MLXCEL_XLA_CONTEXT_BUCKETS` can be. K, V and logits of the one-pass Metal prefill against the CPU, with random weights:
+
+| Model shape | Precision | Right | Wrong |
+|---|---|---|---|
+| 32 heads x 64 (Llama 3.2 1B) | f16 | 1500, 2047, 2064, 3024, 4112, 5008, 6160, 7168, 8192 | 2049, 2050, 2056, 2500, 3000, 4097, 4104, 5793, 6500 |
+| 64 heads x 64 | f16 | 1001, 1447, 1456, 3024, 4096, 4608 | 1449, 1500, 2001, 3000 |
+| 28 heads x 128 | f16 | 2189, 2192 | 2190 |
+| 16 heads x 256 (Gemma 4 12B) | f16 | 1001, 2001, 3024 | 3000 |
+| 32 heads x 64 (Llama 3.2 1B) | f32 | 1450, 2047, 2912, 3000 | 2050, 2897, 2898 |
+
+The real Llama 3.2 1B 4-bit agreed while its prefill ran in one pass: its tokens at 3008, 4096, 6144 and 7168 were the same, and at 3000 and 5793 they were wrong. Heads of width 8 were right at some of the refused capacities, but no released model has them. MLA prefills were not measured and follow the same rule.
+
 ### int8 packed dequant on GB10 / CUDA: the fusion gate (2026-07-01)
 
 The int8 lever was picked up on a GB10 (Grace-Blackwell, CUDA via the source-built

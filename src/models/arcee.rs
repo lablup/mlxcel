@@ -44,7 +44,7 @@
 //! `truncate: false`, and geometry that would divide by zero or overflow.
 
 use mlxcel_core::cache::{BatchedAttentionMetadata, SequenceId};
-use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel};
+use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, RowSelection, select_rows};
 use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::row_invariant::linear_whole_block as row_linear;
 use mlxcel_core::utils::{pipeline_hint, relu_squared};
@@ -660,12 +660,15 @@ impl ArceeModel {
     }
 
     /// Batched forward: batched embedding, norms, projections and MLP,
-    /// per-sequence attention. Returns `[B, T, vocab]`.
+    /// per-sequence attention. Returns the logits of the positions `rows`
+    /// selects: `[B, T, vocab]` for `RowSelection::All` (decode),
+    /// `[B, 1, vocab]` for a prefill cohort.
     pub fn forward_batched_impl(
         &self,
         input_ids: &MlxArray,
         batch_caches: &mut [&mut [KVCache]],
         mask: Option<&MlxArray>,
+        rows: RowSelection<'_>,
     ) -> UniquePtr<MlxArray> {
         let mut h = self.embed_tokens.forward(input_ids);
         for layer_idx in 0..self.layers.len() {
@@ -675,7 +678,10 @@ impl ArceeModel {
                 .collect();
             h = self.layers[layer_idx].forward_batched(&h, &mut layer_caches, mask);
         }
-        self.lm_head.forward(&self.norm.forward(&h))
+        let h = select_rows(self.norm.forward(&h), rows);
+        #[cfg(test)]
+        super::prefill_test_support::record_projected_rows(mlxcel_core::array_shape(&h)[1]);
+        self.lm_head.forward(&h)
     }
 
     pub fn make_caches(&self) -> Vec<KVCache> {
@@ -811,7 +817,23 @@ impl LanguageModel for ArceeModel {
         if batch_caches.is_empty() {
             return mlxcel_core::zeros(&[0, 1, 1], mlxcel_core::dtype::FLOAT32);
         }
-        self.forward_batched_impl(input_ids, batch_caches, mask)
+        self.forward_batched_impl(input_ids, batch_caches, mask, RowSelection::All)
+    }
+
+    fn forward_batched_last_rows(
+        &self,
+        input_ids: &MlxArray,
+        _seq_ids: Option<&[SequenceId]>,
+        batch_caches: &mut [&mut [KVCache]],
+        mask: Option<&MlxArray>,
+        positions: &[usize],
+    ) -> Option<Result<UniquePtr<MlxArray>, String>> {
+        Some(Ok(self.forward_batched_impl(
+            input_ids,
+            batch_caches,
+            mask,
+            RowSelection::PerRow(positions),
+        )))
     }
 
     fn supports_batched_prefill(&self) -> bool {

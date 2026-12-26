@@ -518,10 +518,6 @@ impl LanguageModel for Gemma4VLModel {
         crate::models::gemma4::cohort_prefill_enabled()
     }
 
-    fn supports_cohort_last_row(&self) -> bool {
-        true
-    }
-
     fn supports_padded_cohort_prefill(&self) -> bool {
         true
     }

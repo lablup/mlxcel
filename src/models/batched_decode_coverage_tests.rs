@@ -686,14 +686,14 @@ fn classify_impl(key: &str, block: &str) -> Result<Option<DecodeClassification>,
     }
 }
 
-fn method_body<'a>(block: &'a str, name: &str) -> Option<&'a str> {
+pub(super) fn method_body<'a>(block: &'a str, name: &str) -> Option<&'a str> {
     let start = block.find(&format!("fn {name}"))?;
     let open = block[start..].find('{').map(|offset| start + offset)?;
     let close = matching_brace(block, open);
     Some(block[open + 1..close].trim())
 }
 
-fn literal_false(body: &str) -> bool {
+pub(super) fn literal_false(body: &str) -> bool {
     body.lines()
         .map(|line| line.split("//").next().unwrap_or(""))
         .collect::<String>()

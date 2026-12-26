@@ -49,9 +49,9 @@ use mlxcel_core::cache::{
     LayerStateSnapshotSpec, PagedSlidingKVCache, SequenceId,
 };
 use mlxcel_core::gemma4_layout::Gemma4Geometry;
-use mlxcel_core::generate::LanguageModel;
 #[cfg(test)]
 use mlxcel_core::generate::ModelStateSnapshot;
+use mlxcel_core::generate::{LanguageModel, RowSelection, select_rows};
 use mlxcel_core::layers::{
     FusedQKVLinear, KVCache, RMSNorm, RotatingKVCache, SUPPORTED_AFFINE_BITS, UnifiedEmbedding,
     UnifiedLinear, compiled_gelu_mlp_fp16,
@@ -5924,11 +5924,7 @@ impl Gemma4Model {
         let hidden =
             self.text_model
                 .forward(input_ids, input_embeddings, caches, mask, per_layer_inputs);
-        let mut logits = self.text_model.embed_tokens.as_linear(&hidden);
-        if let Some(cap) = self.config.final_logit_softcapping {
-            logits = mlxcel_core::compiled_softcap(&logits, cap);
-        }
-        logits
+        self.project(&hidden)
     }
 
     /// [`Self::forward_with_caches_and_embeddings`] variant that projects only
@@ -5975,40 +5971,41 @@ impl Gemma4Model {
         self.logits_at(&hidden, row)
     }
 
-    /// Tied LM head plus the optional final-logit softcap, applied to the
-    /// `last_pos` row of `hidden` only. Both are per-position operations, so
-    /// the row equals the same row of the full-sequence logits.
-    /// Logits `[B, 1, vocab]` of a multi-row prefill, row `r` at
-    /// `positions[r]`: the full text forward, then each row's hidden state at
-    /// its own position through the LM head (a right-padded cohort whose rows
-    /// end at different positions).
+    /// Logits of a cold, unmasked multi-row prefill at the positions `rows`
+    /// selects.
+    ///
+    /// One position shared by every row takes the single-request path, which
+    /// also trims a KV-shared tail to it (issue #2410). Rows that end at
+    /// different positions (a right-padded cohort) run the whole text forward.
     ///
     /// Used by: Gemma 4 batched prefill (`forward_layer_state_with_vlm_inputs`).
-    fn forward_rows_last_with_caches<C: Gemma4LayerCache>(
+    fn forward_cohort_with_caches<C: Gemma4LayerCache>(
         &self,
         input_ids: &MlxArray,
         caches: &mut [C],
-        positions: &[usize],
+        rows: RowSelection<'_>,
     ) -> UniquePtr<MlxArray> {
-        let hidden = self.text_model.forward_with_speculative_sinks(
-            input_ids, None, caches, None, None, None, None, false, None, None, None, None,
-        );
-        let width = *mlxcel_core::array_shape(&hidden).last().unwrap_or(&0);
-        let rows: Vec<UniquePtr<MlxArray>> = positions
-            .iter()
-            .enumerate()
-            .map(|(r, &p)| {
-                let (r, p) = (r as i32, p as i32);
-                mlxcel_core::slice(&hidden, &[r, p, 0], &[r + 1, p + 1, width])
-            })
-            .collect();
-        let refs: Vec<&MlxArray> = rows.iter().map(|row| row.as_ref().unwrap()).collect();
-        self.logits_at(&mlxcel_core::concatenate_many(&refs, 0), 0)
+        if let Some(last_pos) = rows.shared() {
+            return self.forward_last_with_caches_and_embeddings(
+                input_ids, None, caches, None, None, last_pos,
+            );
+        }
+        let hidden = self.text_model.forward(input_ids, None, caches, None, None);
+        self.project(&select_rows(hidden, rows))
     }
 
+    /// [`Self::project`] of the `last_pos` row of `hidden` only.
     fn logits_at(&self, hidden: &MlxArray, last_pos: usize) -> UniquePtr<MlxArray> {
-        let last = mlxcel_core::generate::logits_at_position(hidden, last_pos);
-        let mut logits = self.text_model.embed_tokens.as_linear(&last);
+        self.project(&mlxcel_core::generate::logits_at_position(hidden, last_pos))
+    }
+
+    /// Tied LM head plus the optional final-logit softcap. Both are
+    /// per-position operations, so a selected row equals the same row of the
+    /// full-sequence logits.
+    fn project(&self, hidden: &MlxArray) -> UniquePtr<MlxArray> {
+        #[cfg(test)]
+        super::prefill_test_support::record_projected_rows(mlxcel_core::array_shape(hidden)[1]);
+        let mut logits = self.text_model.embed_tokens.as_linear(hidden);
         if let Some(cap) = self.config.final_logit_softcapping {
             logits = mlxcel_core::compiled_softcap(&logits, cap);
         }
@@ -6930,6 +6927,7 @@ impl Gemma4Wrapper {
                 rows[row].len()
             ));
         }
+        let selected = request.row_selection(rows.len())?;
         // A decode-graph step (issue #3668) runs a single row's plain decode
         // token through the batched forward below: its RoPE offsets, write
         // slots and page tables are then staged arrays, where the single-row
@@ -6946,7 +6944,7 @@ impl Gemma4Wrapper {
         {
             return Ok(self.forward_layer_state_row(
                 request.input_ids,
-                request,
+                &request.with_last_pos(selected.for_row(0)),
                 state,
                 per_layer_inputs,
                 bidirectional_block_ids,
@@ -6965,40 +6963,15 @@ impl Gemma4Wrapper {
             // A right-padded cohort needs no mask (the pads follow every real
             // token and the scheduler rewinds them); each row is then sampled
             // at its own last real position.
-            let row_last_pos = request
-                .row_last_pos
-                .filter(|positions| positions.len() == rows.len());
-            let shared_last = match row_last_pos {
-                Some([first, rest @ ..]) if rest.iter().all(|p| p == first) => Some(*first),
-                Some(_) => None,
-                None => request.last_pos,
-            };
             if shape[1] != 1
                 && request.mask.is_none()
                 && let Some(mut layers) = batched::CohortLayer::transpose(rows)
             {
-                return Ok(match (shared_last, row_last_pos) {
-                    (Some(last_pos), _) => self.model.forward_last_with_caches_and_embeddings(
-                        request.input_ids,
-                        None,
-                        &mut layers,
-                        None,
-                        None,
-                        last_pos,
-                    ),
-                    (None, Some(positions)) => self.model.forward_rows_last_with_caches(
-                        request.input_ids,
-                        &mut layers,
-                        positions,
-                    ),
-                    (None, None) => self.model.forward_with_caches_and_embeddings(
-                        request.input_ids,
-                        None,
-                        &mut layers,
-                        None,
-                        None,
-                    ),
-                });
+                return Ok(self.model.forward_cohort_with_caches(
+                    request.input_ids,
+                    &mut layers,
+                    selected,
+                ));
             }
             let mut result: Option<UniquePtr<MlxArray>> = None;
             for (row_idx, state) in rows.iter_mut().enumerate() {
@@ -7007,11 +6980,17 @@ impl Gemma4Wrapper {
                     &[row_idx as i32, 0],
                     &[row_idx as i32 + 1, shape[1]],
                 );
-                let row_request = request.with_last_pos(
-                    row_last_pos
-                        .map(|positions| positions[row_idx])
-                        .or(request.last_pos),
-                );
+                // A stacked cohort mask is `[B, L, L]`: the row takes its own.
+                // Any other mask broadcasts to every row.
+                let row_mask = request
+                    .mask
+                    .filter(|mask| {
+                        matches!(mlxcel_core::array_shape(mask)[..], [b, _, _] if b == shape[0])
+                    })
+                    .map(|mask| mlxcel_core::batched_decode::row_mask(mask, row_idx, shape[1]));
+                let row_request = request
+                    .with_last_pos(selected.for_row(row_idx))
+                    .with_mask(row_mask.as_deref().or(request.mask));
                 let logits = self.forward_layer_state_row(&input, &row_request, state, None, None);
                 result = Some(match result {
                     Some(acc) => mlxcel_core::concatenate(&acc, &logits, 0),
@@ -8213,10 +8192,6 @@ impl LanguageModel for Gemma4Wrapper {
     /// to the row loop. Opt-in, see [`cohort_prefill_enabled`].
     fn supports_batched_prefill(&self) -> bool {
         cohort_prefill_enabled()
-    }
-
-    fn supports_cohort_last_row(&self) -> bool {
-        true
     }
 
     /// Cohorts of different prompt lengths right-pad to one length: the

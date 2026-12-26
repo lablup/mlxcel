@@ -911,3 +911,8 @@ crate::models::last_row_logits_harness::last_row_case!(
     },
     embeddings
 );
+
+crate::models::cohort_last_row_harness::cohort_last_row_case!(helium_cohort_last_row, || {
+    let args = tiny_args();
+    HeliumModel::from_weights(&tiny_weights(&args), &args).unwrap()
+});

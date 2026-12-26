@@ -99,6 +99,18 @@ pub trait SplitAttention {
     }
 }
 
+/// Row `row` of a stacked `[B, L, K]` mask, as `[L, K]`.
+///
+/// Used by: [`forward_split_attention`], Gemma 4's row-by-row batch
+pub fn row_mask(mask: &MlxArray, row: usize, seq_len: i32) -> UniquePtr<MlxArray> {
+    let row = crate::slice(
+        mask,
+        &[row as i32, 0, 0],
+        &[row as i32 + 1, seq_len, i32::MAX],
+    );
+    crate::squeeze_axis(&row, 0)
+}
+
 /// Apply one decoder attention block to pre-projected `[B, T, H*D]` tensors.
 ///
 /// Used by: Llama3 (and its aliases, including Arcee's block), Qwen3, Qwen3-MoE.
@@ -169,14 +181,7 @@ pub fn forward_split_attention<A: SplitAttention + ?Sized>(
             let q_row = slice_row(&q, row);
             let k_row = slice_row(&k, row);
             let v_row = slice_row(&v, row);
-            let mask_row = mask.map(|mask| {
-                let row = crate::slice(
-                    mask,
-                    &[row as i32, 0, 0],
-                    &[row as i32 + 1, seq_len, i32::MAX],
-                );
-                crate::squeeze_axis(&row, 0)
-            });
+            let mask_row = mask.map(|mask| row_mask(mask, row, seq_len));
             outputs.push(attn.attend_row_indexed(
                 row,
                 &q_row,

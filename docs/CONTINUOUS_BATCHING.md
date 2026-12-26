@@ -571,6 +571,8 @@ Within a step the decode forward runs first (the replayed decode graph on CUDA w
 
 ### Bounding the batched-prefill transient (`--max-batch-prefill-tokens`)
 
+A batched prefill samples one position per row, and every family that supports it projects only that position through the LM head (#4477). The logits of a cohort are therefore `[B, 1, vocab]`, not `[B, L, vocab]`, and do not grow with the prompt length. What remains is the hidden states and, for some families, the mask described below.
+
 The `--kv-cache-budget` guard above bounds steady-state KV, not the transient a
 batched prefill allocates while it runs. When two or more cold prompts share one
 padded batched prefill, the path pads every row to the window's longest prompt
@@ -1138,6 +1140,9 @@ Each decode tick asks the eligible rows for a proposal. A row that proposes
 runs one verify round on its own (the round `mlxcel generate --prompt-lookup`
 runs), and every other row takes the regular batched step, so concurrent
 requests keep getting a token every tick; there is no run-to-completion burst.
+Under a paged block budget (`--kv-cache-budget`) a round runs only when the
+free blocks cover its whole block plus the next token of every row still to run
+in the tick; otherwise the row decodes one plain token that tick.
 Ticks where nobody proposes stay on the lookahead pipeline. A proposal found
 while a step is in flight commits that step without submitting the next one,
 and the following tick verifies synchronously, so the switch costs no forward;

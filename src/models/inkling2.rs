@@ -471,15 +471,7 @@ impl Inkling2Model {
         last_pos: Option<usize>,
     ) -> UniquePtr<MlxArray> {
         let hidden = self.hidden(embeddings, caches);
-        match last_pos {
-            Some(row) => self.project(&mlxcel_core::utils::slice_axis(
-                &hidden,
-                1,
-                row as i32,
-                row as i32 + 1,
-            )),
-            None => self.project(&hidden),
-        }
+        self.project(&mlxcel_core::generate::select_row(hidden, last_pos))
     }
 
     fn token_logits(

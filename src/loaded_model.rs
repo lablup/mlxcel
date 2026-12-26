@@ -674,6 +674,27 @@ impl LanguageModel for LoadedModel {
         delegate_language_model!(self, inkling2_dspark_binding())
     }
 
+    // #4379: these four have trait defaults, so a dropped delegation compiles
+    // and silently reports the default. `speculative_bench` binds the drafter
+    // against this enum as `&dyn LanguageModel`, which reads them here.
+    fn residual_stream_count(&self) -> Option<usize> {
+        delegate_language_model!(self, residual_stream_count())
+    }
+
+    fn feeds_dflash2_layer_outputs(&self) -> bool {
+        delegate_language_model!(self, feeds_dflash2_layer_outputs())
+    }
+
+    fn final_norm_module(&self) -> Option<mlxcel_core::layers::RMSNorm> {
+        delegate_language_model!(self, final_norm_module())
+    }
+
+    fn deepseek_v41_dspark_binding(
+        &self,
+    ) -> Option<mlxcel_core::drafter::DeepseekV41DsparkBinding> {
+        delegate_language_model!(self, deepseek_v41_dspark_binding())
+    }
+
     fn after_prefill(&self) {
         delegate_language_model!(self, after_prefill())
     }
@@ -786,6 +807,20 @@ impl LanguageModel for LoadedModel {
         delegate_language_model!(
             self,
             try_forward_batched_with_ids(input_ids, seq_ids, batch_caches, mask)
+        )
+    }
+
+    fn forward_batched_last_rows(
+        &self,
+        input_ids: &mlxcel_core::MlxArray,
+        seq_ids: Option<&[mlxcel_core::cache::SequenceId]>,
+        batch_caches: &mut [&mut [mlxcel_core::layers::KVCache]],
+        mask: Option<&mlxcel_core::MlxArray>,
+        positions: &[usize],
+    ) -> Option<Result<UniquePtr<mlxcel_core::MlxArray>, String>> {
+        delegate_language_model!(
+            self,
+            forward_batched_last_rows(input_ids, seq_ids, batch_caches, mask, positions)
         )
     }
 
@@ -1011,10 +1046,6 @@ impl LanguageModel for LoadedModel {
 
     fn supports_batched_prefill(&self) -> bool {
         delegate_language_model!(self, supports_batched_prefill())
-    }
-
-    fn supports_cohort_last_row(&self) -> bool {
-        delegate_language_model!(self, supports_cohort_last_row())
     }
 
     fn supports_padded_cohort_prefill(&self) -> bool {

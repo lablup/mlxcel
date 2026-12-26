@@ -1009,7 +1009,17 @@ fn runtime_ffi_dimensions(
 }
 
 impl RuntimeConfig {
-    fn from_json(model_dir: &Path, context_capacity: usize) -> Result<Self, String> {
+    /// Read the config an engine on the HAL `device` runs, with `rows` decode
+    /// rows (1 for the single-sequence engine). Every load of either engine goes
+    /// through here, so none runs a model whose buffers Metal addresses wrong
+    /// ([`Config::check_metal_buffers`]). Gemma3n is refused on Metal later
+    /// ([`effective_precision`]).
+    fn from_json(
+        model_dir: &Path,
+        device: &str,
+        rows: usize,
+        context_capacity: usize,
+    ) -> Result<Self, String> {
         let path = model_dir.join("config.json");
         let text = std::fs::read_to_string(&path)
             .map_err(|error| format!("read {}: {error}", path.display()))?;
@@ -1032,10 +1042,11 @@ impl RuntimeConfig {
         // Issue #3339: refuse a Mamba2 grouping whose gated-norm reference is
         // not settled rather than emit silently different output.
         config.check_ssm_norm_grouping()?;
-        config
-            .with_context_capacity(context_capacity)
-            .map(Box::new)
-            .map(Self::Dense)
+        let config = config.with_context_capacity(context_capacity)?;
+        if device == "metal" {
+            config.check_metal_buffers(rows)?;
+        }
+        Ok(Self::Dense(Box::new(config)))
     }
 
     /// The threaded recurrent-state tensors, in graph-argument order (issue
@@ -1896,13 +1907,16 @@ const AGGRESSIVE_FUSION_FLAG: &str = "--iree-dispatch-creation-enable-aggressive
 /// ragged; IREE 3.14.0). The tiny fixture compiles either way, so the guard is
 /// `decode_flags_tests::gemma4_e2b_cuda_decode_compiles` on the checkpoint's
 /// own config.
+///
+/// issue #4452: on Metal, a decode with a key mask that only one attention
+/// layer reads (such as the tiny Kimi-Linear graph of issue #3358), a decode
+/// with a wide MoE router, and a multi-row decode with a wide embedding stay
+/// on the defaults ([`Config::metal_decode_needs_default_fusion`]).
 fn decode_compile_flags(cfg: &RuntimeConfig, decode_rows: usize, flags: &[String]) -> Vec<String> {
     let mut decode_flags = flags.to_vec();
     match cfg {
-        // IREE 3.14 on Metal cannot lower the workgroup allocation in the
-        // aggressively fused Kimi-Linear MLA softmax (issue #3358).
         RuntimeConfig::Dense(config)
-            if config.weight_scheme == WeightScheme::KimiLinear
+            if config.metal_decode_needs_default_fusion(decode_rows)
                 && flags
                     .iter()
                     .any(|flag| flag == "--iree-hal-target-device=metal") => {}
@@ -1914,6 +1928,30 @@ fn decode_compile_flags(cfg: &RuntimeConfig, decode_rows: usize, flags: &[String
         RuntimeConfig::Gemma3n(_) => {}
     }
     decode_flags
+}
+
+/// The config a ragged bundle of `b_max` rows is emitted from on `device`. It
+/// reads only the model directory, so a test needs no weights or device.
+///
+/// # Errors
+/// When [`RuntimeConfig::from_json`] refuses the config, or `b_max` is not one
+/// of [`RAGGED_B_VALUES`].
+fn ragged_runtime_config(
+    model_dir: &Path,
+    device: &str,
+    b_max: usize,
+    context_capacity: usize,
+) -> Result<RuntimeConfig, String> {
+    let mut cfg = RuntimeConfig::from_json(model_dir, device, b_max, context_capacity)?;
+    checked_ffi_int(b_max, "b_max")?;
+    if !RAGGED_B_VALUES.contains(&b_max) {
+        return Err(format!(
+            "the OpenXLA serve worker selects B_max from {RAGGED_B_VALUES:?}; \
+             {b_max} is not one of them"
+        ));
+    }
+    cfg.set_ragged_device(device);
+    Ok(cfg)
 }
 
 /// The flags of a bundle's prefill members and of its decode.
@@ -2608,7 +2646,9 @@ mod checkpoint_name_tests {
         assert!(!parsed.mla.unwrap().absorb_decode);
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("config.json"), json).unwrap();
-        let RuntimeConfig::Dense(config) = RuntimeConfig::from_json(dir.path(), 8).unwrap() else {
+        let RuntimeConfig::Dense(config) =
+            RuntimeConfig::from_json(dir.path(), "local-task", 1, 8).unwrap()
+        else {
             panic!("a dense config");
         };
         assert_eq!(
@@ -2805,7 +2845,7 @@ mod checkpoint_name_tests {
     fn real_gemma3n_headers_resolve_every_graph_weight_once() {
         let model_dir =
             PathBuf::from(std::env::var_os("GEMMA3N_MODEL_DIR").expect("GEMMA3N_MODEL_DIR"));
-        let cfg = RuntimeConfig::from_json(&model_dir, 8).unwrap();
+        let cfg = RuntimeConfig::from_json(&model_dir, "local-task", 1, 8).unwrap();
         let names: Vec<String> = cfg
             .weight_specs()
             .iter()
@@ -3708,7 +3748,7 @@ impl IreeLlama {
         // separate weight transpose for the checkpoint layout; the pre-transposed
         // layout removes it (issue #2859). The batching engine keeps `OutIn`
         // because its ragged decode lowers that layout to one fast matmul.
-        let mut cfg = RuntimeConfig::from_json(model_dir, context_capacity)?
+        let mut cfg = RuntimeConfig::from_json(model_dir, device, 1, context_capacity)?
             .with_projection_layout(ProjectionLayout::InOut);
         // issue #2889: run the decode projections from the checkpoint's packed
         // 4-bit weights through the native GEMV. On hip the HSACO is compiled
@@ -4439,15 +4479,7 @@ impl IreeRaggedLlama {
                 <= 1
         );
         let load_started = std::time::Instant::now();
-        let mut cfg = RuntimeConfig::from_json(model_dir, context_capacity)?;
-        checked_ffi_int(b_max, "b_max")?;
-        if !RAGGED_B_VALUES.contains(&b_max) {
-            return Err(format!(
-                "the OpenXLA serve worker selects B_max from {RAGGED_B_VALUES:?}; \
-                 {b_max} is not one of them"
-            ));
-        }
-        cfg.set_ragged_device(device);
+        let mut cfg = ragged_runtime_config(model_dir, device, b_max, context_capacity)?;
         // issue #2922: run the ragged batch engine's projections from the
         // checkpoint's packed 4-bit weights through the native multi-row HIP
         // GEMV. As on the single-sequence path, any unsupported checkpoint or

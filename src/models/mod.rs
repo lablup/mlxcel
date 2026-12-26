@@ -22,6 +22,10 @@ mod batched_decode_coverage_tests;
 #[cfg(test)]
 pub(crate) mod batched_decode_harness;
 #[cfg(test)]
+mod cohort_last_row_coverage_tests;
+#[cfg(test)]
+pub(crate) mod cohort_last_row_harness;
+#[cfg(test)]
 pub(crate) mod deepstack_state_test_support;
 #[cfg(test)]
 mod dense_verify_block_tests;

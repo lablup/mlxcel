@@ -296,6 +296,24 @@ impl LanguageModel for LlmJpVlModel {
         )
     }
 
+    fn forward_batched_last_rows(
+        &self,
+        input_ids: &MlxArray,
+        seq_ids: Option<&[SequenceId]>,
+        batch_caches: &mut [&mut [KVCache]],
+        mask: Option<&MlxArray>,
+        positions: &[usize],
+    ) -> Option<Result<UniquePtr<MlxArray>, String>> {
+        LanguageModel::forward_batched_last_rows(
+            &self.text_model,
+            input_ids,
+            seq_ids,
+            batch_caches,
+            mask,
+            positions,
+        )
+    }
+
     fn embed_tokens(&self, input_ids: &MlxArray) -> Option<UniquePtr<MlxArray>> {
         LanguageModel::embed_tokens(&self.text_model, input_ids)
     }

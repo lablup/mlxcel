@@ -18,7 +18,7 @@
 //! like Llama 3.1 8B Instruct.
 
 use mlxcel_core::cache::{BatchedAttentionMetadata, SequenceId};
-use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel};
+use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, RowSelection, select_rows};
 use mlxcel_core::layers::{FusedQKVLinear, KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::row_invariant::linear_whole_block as row_linear;
 use mlxcel_core::utils::{pipeline_hint, slice_axis};
@@ -1353,19 +1353,23 @@ impl Llama3Model {
     /// Batched forward pass: batch compute-bound layers, per-sequence attention.
     ///
     /// `input_ids` has shape `[B, T]`. `batch_caches[i]` is the per-layer
-    /// KV cache slice for the i-th sequence. Returns `[B, T, vocab_size]`.
+    /// KV cache slice for the i-th sequence. Returns the logits of the
+    /// positions `rows` selects: `[B, T, vocab_size]` for `RowSelection::All`
+    /// (decode), `[B, 1, vocab_size]` for a prefill cohort.
     ///
     /// This is the explicit batched implementation that amortizes weight-loading
     /// bandwidth for embedding, normalization, linear projections, and FFN/MLP
     /// across all B sequences, while running attention per-sequence to handle
     /// different KV cache lengths.
     ///
-    /// Used by: LanguageModel::forward_batched (overrides the loop-based default)
+    /// Used by: `forward_batched` and `forward_batched_last_rows` of
+    /// Llama3Model and HeliumModel
     pub fn forward_batched_impl(
         &self,
         input_ids: &MlxArray,
         batch_caches: &mut [&mut [KVCache]],
         mask: Option<&MlxArray>,
+        rows: RowSelection<'_>,
     ) -> UniquePtr<MlxArray> {
         let b = batch_caches.len();
 
@@ -1383,8 +1387,10 @@ impl Llama3Model {
             h = self.layers[layer_idx].forward_batched(&h, &mut layer_caches, mask);
         }
 
-        // Batched final norm: [B, 1, hidden_dim]
-        let h = self.norm.forward(&h);
+        // Batched final norm, then the positions the caller samples
+        let h = select_rows(self.norm.forward(&h), rows);
+        #[cfg(test)]
+        super::prefill_test_support::record_projected_rows(mlxcel_core::array_shape(&h)[1]);
 
         // Batched lm_head: [B, 1, vocab_size]
         let logits = self.lm_head.forward(&h);
@@ -1609,7 +1615,23 @@ impl LanguageModel for Llama3Model {
         if batch_caches.is_empty() {
             return mlxcel_core::zeros(&[0, 1, 1], mlxcel_core::dtype::FLOAT32);
         }
-        self.forward_batched_impl(input_ids, batch_caches, mask)
+        self.forward_batched_impl(input_ids, batch_caches, mask, RowSelection::All)
+    }
+
+    fn forward_batched_last_rows(
+        &self,
+        input_ids: &MlxArray,
+        _seq_ids: Option<&[SequenceId]>,
+        batch_caches: &mut [&mut [KVCache]],
+        mask: Option<&MlxArray>,
+        positions: &[usize],
+    ) -> Option<Result<UniquePtr<MlxArray>, String>> {
+        Some(Ok(self.forward_batched_impl(
+            input_ids,
+            batch_caches,
+            mask,
+            RowSelection::PerRow(positions),
+        )))
     }
 
     fn supports_batched_prefill(&self) -> bool {
