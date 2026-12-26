@@ -1383,6 +1383,38 @@ fn a_pad_row_leaves_the_block_of_a_row_outside_the_step() {
     }
 }
 
+/// #4456: a pad row holds no block before its first step. A step that takes
+/// several pad rows must count those opened before, or together they take the
+/// block of the row outside the step. One kept from a step that ran unpadded
+/// is checked again when it is used.
+#[test]
+fn a_pad_row_that_has_not_stepped_is_still_counted() {
+    for (free, opens) in [(2, 1), (3, 2)] {
+        let (mut sched, ids, _rxs) = paged_rows_with_free_blocks(&[17, 18, 19, 24], 30, free);
+        sched.paged_admission_watermark = 0.0;
+        for _ in 0..3 {
+            if let Some(pad) = sched.open_decode_pad_row(&ids[..3]) {
+                sched.decode_pad_rows.push(pad);
+            }
+        }
+        let pads = sched.decode_pad_rows.clone();
+        assert_eq!(
+            pads.len(),
+            opens,
+            "{free} free blocks, one of them the fourth row's"
+        );
+        assert!(sched.pad_rows_have_room(&ids[..3], &pads));
+
+        // Something else takes a block before the pad rows step.
+        let pool = sched.engine.pool_mut();
+        let budget = pool.paged_block_budget().expect("budget set");
+        pool.set_paged_block_budget(Some(budget - 1));
+        assert!(!sched.pad_rows_have_room(&ids[..3], &pads));
+        // A row that holds its block needs no room.
+        assert!(sched.pad_rows_have_room(&ids[1..3], &ids[..1]));
+    }
+}
+
 /// A draft model that agrees with the cycle target below token 8 and proposes
 /// `t + 2` from there on, so a row walking low tokens accepts every proposal
 /// and a row walking high tokens rejects the first.

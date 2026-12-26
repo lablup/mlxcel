@@ -22,7 +22,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mlxcel_core::cache::SequenceId;
+use mlxcel_core::cache::{PagedBlockNeed, SequenceId};
 use mlxcel_core::step_inputs::{StepInputBuffers, StepInputScope};
 
 use super::block_reclaim::{PagedBlockReclaimer, decode_block_need};
@@ -137,26 +137,29 @@ impl BatchScheduler {
         if pad == 0 || !seq_ids.iter().all(|&id| self.row_is_pooled(id)) {
             return Vec::new();
         }
-        while self.decode_pad_rows.len() < pad {
-            let Some(id) = self.open_decode_pad_row(seq_ids) else {
-                if !PAD_ROW_UNAVAILABLE_LOGGED.swap(true, Ordering::Relaxed) {
-                    tracing::info!(
-                        rows = seq_ids.len(),
-                        bucket,
-                        "no pool slot or KV block to spare for a decode pad row; the step runs \
-                         unpadded (logged once)"
-                    );
-                }
-                return Vec::new();
-            };
+        while self.decode_pad_rows.len() < pad
+            && let Some(id) = self.open_decode_pad_row(seq_ids)
+        {
             self.decode_pad_rows.push(id);
+        }
+        let pads: Vec<SequenceId> = self.decode_pad_rows.iter().copied().take(pad).collect();
+        if pads.len() < pad || !self.pad_rows_have_room(seq_ids, &pads) {
+            if !PAD_ROW_UNAVAILABLE_LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    rows = seq_ids.len(),
+                    bucket,
+                    "no pool slot or KV block to spare for a decode pad row; the step runs \
+                     unpadded (logged once)"
+                );
+            }
+            return Vec::new();
         }
         #[cfg(test)]
         {
             self.decode_padded_forwards += 1;
         }
         self.batch_observability.record_padded_step();
-        self.decode_pad_rows[..pad].to_vec()
+        pads
     }
 
     /// Close every pad row. Called when the batch empties, so an idle
@@ -188,26 +191,42 @@ impl BatchScheduler {
         })
     }
 
+    /// What a pad row for a step over `seq_ids` must leave in the pool: what
+    /// the step's real rows (and the lookahead prime behind them) may need,
+    /// one position of every active row outside the step (a prompt-lookup row
+    /// verifies after the plain rows' step, #4456), and the headroom the
+    /// admission watermark keeps for new prefills. A pad row inside that
+    /// headroom would be released by the next admission's reclaim and reopened
+    /// the tick after, churning every tick.
+    fn blocks_kept_from_pad_rows(&self, seq_ids: &[SequenceId]) -> PagedBlockNeed {
+        let mut others = self.active_batch.sequence_ids();
+        others.retain(|id| !seq_ids.contains(id));
+        decode_block_need(self, seq_ids, 2)
+            + decode_block_need(self, &others, 1)
+            + self.paged_admission_reserve()
+    }
+
+    /// Whether the pool can give the open pad rows `pads` the blocks they do
+    /// not hold yet. A pad row takes its one block per layer at its first step
+    /// and keeps it, so one opened for a step that then ran unpadded still
+    /// needs it here.
+    pub(super) fn pad_rows_have_room(&self, seq_ids: &[SequenceId], pads: &[SequenceId]) -> bool {
+        let need = decode_block_need(self, pads, 2);
+        need.is_zero() || self.has_room(&(need + self.blocks_kept_from_pad_rows(seq_ids)))
+    }
+
     /// Open one pad row, or `None` when the pool has no free slot for it, it
     /// does not come out pooled, or its one block per layer would take budget
-    /// this step's real rows (and the lookahead prime behind them) may need,
-    /// or an active row outside this step (a prompt-lookup row verifies after
-    /// the plain rows' step, #4456), or the headroom the admission watermark
-    /// keeps for new prefills. A pad row inside that headroom would be released
-    /// by the next admission's reclaim and reopened the tick after, churning
-    /// every tick.
+    /// that [`Self::blocks_kept_from_pad_rows`] or a pad row opened before it
+    /// needs.
     /// A pad row holds its slot only until a request wants it
     /// (`allocate_sequence_state` closes the pad rows and retries).
     pub(super) fn open_decode_pad_row(&mut self, seq_ids: &[SequenceId]) -> Option<SequenceId> {
-        // The real rows' need and the headroom do not depend on the pad row:
-        // with no block left beyond them, skip the open and close a pad row
-        // would cost on every tick a busy pool runs (a pad row needs at least
-        // one block).
-        let mut others = self.active_batch.sequence_ids();
-        others.retain(|id| !seq_ids.contains(id));
-        let reserved = decode_block_need(self, seq_ids, 2)
-            + decode_block_need(self, &others, 1)
-            + self.paged_admission_reserve();
+        // None of this depends on the new pad row: with no block left beyond
+        // it, skip the open and close a pad row would cost on every tick a
+        // busy pool runs (a pad row needs at least one block).
+        let reserved = self.blocks_kept_from_pad_rows(seq_ids)
+            + decode_block_need(self, &self.decode_pad_rows, 2);
         if self
             .available_paged_blocks()
             .is_some_and(|free| free <= reserved.blocks)
