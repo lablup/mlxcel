@@ -993,7 +993,7 @@ fn runtime_ffi_dimensions(
             dense_ple.map_or(0, |shape| shape[2]),
             "dense_ple_hidden",
         )?,
-        model_layers: checked_ffi_int(cfg.n_layers(), "model_layers")?,
+        model_layers: checked_ffi_int(cfg.visit_count(), "model_layers")?,
         deepstack_layers: checked_ffi_int(
             cfg.deepstack()
                 .map_or(0, |schema| schema.target_layer_indices.len()),
@@ -1043,6 +1043,7 @@ impl RuntimeConfig {
         // not settled rather than emit silently different output.
         config.check_ssm_norm_grouping()?;
         let config = config.with_context_capacity(context_capacity)?;
+        config.check_loop_buffers(rows)?;
         if device == "metal" {
             config.check_metal_buffers(rows)?;
         }
@@ -1200,15 +1201,18 @@ impl RuntimeConfig {
         }
     }
 
-    fn n_layers(&self) -> usize {
+    /// The decoder layers one forward runs, counting every pass of a looped
+    /// range (issue #4280).
+    fn visit_count(&self) -> usize {
         match self {
-            Self::Dense(config) => config.n_layers,
+            Self::Dense(config) => config.visit_count(),
             Self::Gemma3n(config) => config.n_layers,
         }
     }
 
-    /// The KV cache row each decoder layer reads, in layer order: its own, or
-    /// its donor's for a KV-shared layer (issue #4248).
+    /// The KV cache row each of the [`Self::visit_count`] layers reads, in
+    /// execution order: its own, or its donor's for a KV-shared layer (issue
+    /// #4248).
     ///
     /// # Errors
     ///
@@ -2732,6 +2736,71 @@ mod checkpoint_name_tests {
         let error = runtime_ffi_dimensions(&cfg, i32::MAX as usize + 1).unwrap_err();
         assert!(error.contains("n_weights"));
         assert!(error.contains("does not fit"));
+    }
+
+    /// issue #4280: a looped layer is uploaded once, and every pass has its own
+    /// cache row or state row as appropriate for the mixer.
+    #[test]
+    fn layer_loop_sizes_the_runtime_by_visits() {
+        // A short conv, an attention layer and a short conv.
+        let json = include_str!("../assets/lfm2-tiny/config.json");
+        let runtime = |layer_loop: Option<crate::emitter::LayerLoop>| {
+            let mut config = Config::from_json_str(json).unwrap();
+            config.layer_loop = layer_loop;
+            RuntimeConfig::Dense(Box::new(config))
+        };
+        let plain = runtime(None);
+        let looped = runtime(Some(crate::emitter::LayerLoop {
+            start: 0,
+            end: 2,
+            passes: 3,
+            norm_between_passes: false,
+        }));
+        let weights = plain.weight_specs().len();
+        assert_eq!(looped.weight_specs().len(), weights);
+        let one = runtime_ffi_dimensions(&plain, weights).unwrap();
+        let three = runtime_ffi_dimensions(&looped, weights).unwrap();
+        assert_eq!((one.model_layers, three.model_layers), (3, 7));
+        assert_eq!((plain.kv_row()[0], looped.kv_row()[0]), (1, 3));
+        assert_eq!((one.state.dims[0], three.state.dims[0]), (2, 4));
+        assert_ne!(one.state.identity(), three.state.identity());
+        assert_ne!(plain.artifact_identity(), looped.artifact_identity());
+    }
+
+    #[test]
+    fn layer_loop_cache_key_distinguishes_same_shape_graphs() {
+        let keys = |start, norm_between_passes| {
+            let mut config = Config::from_json_str(include_str!("../assets/lfm2-tiny/config.json"))
+                .unwrap()
+                .with_context_capacity(8)
+                .unwrap();
+            config.layer_loop = Some(crate::emitter::LayerLoop {
+                start,
+                end: start + 2,
+                passes: 2,
+                norm_between_passes,
+            });
+            config.validate_layer_loop().unwrap();
+            let graph = crate::emitter::emit_decode_buffer_abi(&config, Precision::F32);
+            let path = cached_vmfb_path(
+                Path::new("iree-compile"),
+                &graph,
+                &["--test"],
+                Path::new("cache"),
+                "decode",
+                config.context_capacity,
+            );
+            (
+                RuntimeConfig::Dense(Box::new(config)).artifact_identity(),
+                path,
+            )
+        };
+        // Both ranges repeat one conv and one attention layer.
+        let (identity, path) = keys(0, false);
+        for (other_identity, other_path) in [keys(1, false), keys(0, true)] {
+            assert_ne!(identity, other_identity);
+            assert_ne!(path, other_path);
+        }
     }
 
     #[test]
@@ -4358,7 +4427,8 @@ pub struct IreeRaggedLlama {
     n_weights: usize,
     has_adapter_modes: bool,
     final_logit_softcap: Option<f32>,
-    /// The KV cache row each layer reads, or why the model has no such map.
+    /// The KV cache row each layer of one forward reads (one per pass for a
+    /// looped layer), or why the model has no such map.
     #[cfg(any(feature = "test-support", feature = "diagnostics"))]
     kv_layer_rows: Result<Vec<c_int>, String>,
     dense_ple_shape: Option<[usize; 3]>,
@@ -5204,7 +5274,8 @@ impl IreeRaggedLlama {
 
     /// The K/V every decoder layer reads at 0-based `position` of prefilled
     /// slot `slot`: `[layers, 2 (K,V), kv_width]`, head zero of each cache row.
-    /// A KV-shared layer (Gemma 4 E2B / E4B) returns its donor's row.
+    /// A KV-shared layer (Gemma 4 E2B / E4B) returns its donor's row, and a
+    /// looped layer is listed once per pass, in execution order.
     ///
     /// Test support (issue #4248): it works after any slot prefill, including
     /// the token prefill of a bundle without an embeddings entry.

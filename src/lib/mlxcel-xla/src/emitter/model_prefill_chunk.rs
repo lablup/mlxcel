@@ -78,21 +78,19 @@ impl PrefillPast {
         Some((causal.expect("one mask per score shape"), &split.unwritten))
     }
 
-    /// The K/V slabs layer `li` reads: its (or its donor's) cached rows,
-    /// followed by the rows `kk` / `vv` of the current chunk.
+    /// The K/V slabs a visit reads: its (or its donor's) cached rows, followed
+    /// by the rows `kk` / `vv` of the current chunk.
     pub(super) fn join(
         &self,
         b: &mut Builder,
         c: &Config,
-        li: usize,
+        visit: &LayerVisit,
         kk: &Val,
         vv: &Val,
     ) -> (Val, Val) {
-        let la = c.layer_attn(li);
-        let (ch, cw) = c.kv_row_dims(li);
-        let slab = c
-            .attn_layer_index(li)
-            .expect("attention layer has a KV row");
+        let la = c.layer_attn(visit.layer);
+        let (ch, cw) = c.kv_row_dims(visit.layer);
+        let slab = visit.kv_slab.expect("attention layer has a KV row");
         let mut one = |cache: &Val, new: &Val| {
             let past = b.slice(cache, &[(slab, slab + 1), (0, self.rows), (0, ch), (0, cw)]);
             let past = b.reshape(&past, vec![self.rows, la.n_kv, la.head_dim]);
@@ -233,13 +231,13 @@ fn emit_main(
     let mut vcache = b.broadcast(&k.zero, &[], new_rows.shape.clone());
     let mut state = RecurrentLayers::split(&mut b, c, &[], None);
     let mut x = x;
-    for li in 0..c.n_layers {
+    for visit in c.layer_visits() {
         x = emit_transformer_layer(
             &mut b,
             c,
             &k,
-            &w.layers[li],
-            li,
+            &w.layers[visit.layer],
+            &visit,
             &x,
             &layout,
             &mut kcache,
@@ -247,6 +245,17 @@ fn emit_main(
             &mut state,
             ple.as_ref(),
         );
+        if visit.norm_after {
+            x = emit_final_norm(
+                &mut b,
+                c,
+                &k,
+                &layout,
+                &x,
+                &w.final_norm,
+                &w.final_norm_bias,
+            );
+        }
     }
     let last = b.dynamic_slice(&x, &[&last_index, &k.c0], vec![1, h]);
     let last = b.reshape(&last, vec![h]);

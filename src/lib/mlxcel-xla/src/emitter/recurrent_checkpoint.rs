@@ -422,7 +422,7 @@ impl Config {
             let p = format!("{}{li}.", names.layer_stem);
             vector(&format!("{p}{}", names.input_layernorm), h)?;
             let m = format!("{p}{}.", if named_blocks { "mamba" } else { "mixer" });
-            let attention = self.attn_layer_index(li).is_some();
+            let attention = self.layer_mixer(li).has_attention();
             if attention {
                 let m = format!("{p}{}.", if named_blocks { "self_attn" } else { "mixer" });
                 for (name, out, input) in [

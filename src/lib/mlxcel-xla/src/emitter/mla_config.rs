@@ -192,7 +192,7 @@ pub(super) fn adopt_kv_layout(
     };
     let stem = crate::weight_names::scheme_names(config.weight_scheme).layer_stem;
     let mut adopted: Option<KvLayout> = None;
-    for li in (0..config.n_layers).filter(|&li| config.attn_layer_index(li).is_some()) {
+    for li in (0..config.n_layers).filter(|&li| config.layer_mixer(li).has_attention()) {
         let prefix = format!("{stem}{li}.self_attn");
         let layout = probe.apply(None, |has| kv_layout(&prefix, has))?;
         let layout = layout.ok_or_else(|| {

@@ -72,7 +72,8 @@ pub(super) enum MixerLayerState {
 /// The per-layer recurrent state a graph threads through its layer loop, plus
 /// the prefill row count the prefill mixer masks with.
 pub(super) struct RecurrentLayers {
-    /// One entry per recurrent layer, indexed by [`Config::state_layer_index`].
+    /// One entry per visit of a recurrent layer, indexed by
+    /// [`LayerVisit::state_row`].
     /// Prefill rows are per-sequence (`h [H,P,N]` for Mamba2 or `[D,N]` for
     /// Mamba1, plus `conv [K-1,C]`; `s [Hv,Dk,Dv]` plus `conv [K-1,Cd]` for a
     /// delta layer); single-sequence decode adds a batch of one.
@@ -696,13 +697,13 @@ pub(super) fn emit_recurrent_block(
     c: &Config,
     k: &Consts,
     lw: &LayerW,
-    li: usize,
+    visit: &LayerVisit,
     x: &Val,
     layout: &AttnLayout,
     state: &mut RecurrentLayers,
 ) -> Val {
     let hn = arch_norm(b, c, k, layout, x, &lw.in_ln, None);
-    let mixed = emit_recurrent_mixer(b, c, k, lw, li, &hn, layout, state);
+    let mixed = emit_recurrent_mixer(b, c, k, lw, visit, &hn, layout, state);
     b.add(x, &mixed)
 }
 
@@ -733,14 +734,12 @@ pub(super) fn emit_recurrent_mixer(
     c: &Config,
     k: &Consts,
     lw: &LayerW,
-    li: usize,
+    visit: &LayerVisit,
     hn: &Val,
     layout: &AttnLayout,
     state: &mut RecurrentLayers,
 ) -> Val {
-    let s = c
-        .state_layer_index(li)
-        .expect("a recurrent layer has a state row");
+    let s = visit.state_row.expect("a recurrent layer has a state row");
     // An LFM2 short-conv layer advances only its conv tail (issue #4200).
     if let Some(sc) = c.short_conv.as_ref() {
         let Some(SsmMixerW::ShortConv(w)) = lw.ssm.as_ref() else {

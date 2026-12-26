@@ -186,63 +186,57 @@ impl Config {
         self.layer_mixer(li).has_attention() && self.kv_source(li).is_none()
     }
 
-    /// Number of slabs in the KV cache: the attention layers that own their
-    /// K/V, excluding SSM and FFN blocks and KV-shared layers.
+    /// Number of slabs in the KV cache: one per visit of an attention layer
+    /// that owns its K/V, so a looped layer has one per pass (issue #4280).
+    /// SSM and FFN blocks and KV-shared layers have none.
     #[must_use]
     pub fn attn_layer_count(&self) -> usize {
-        (0..self.n_layers)
-            .filter(|&li| self.owns_kv_slab(li))
+        self.layer_visits()
+            .filter(|visit| self.owns_kv_slab(visit.layer))
             .count()
     }
 
-    /// The KV cache slab an attention layer reads: its own compact row, or
-    /// its donor's for a KV-shared layer. Attention-only models without
-    /// sharing keep `li`.
+    /// The KV cache slab visit `visit` of [`Config::layer_visits`] reads: its
+    /// own compact row, or its donor's for a KV-shared layer. Without a loop
+    /// visits and layers have the same index, which is also the slab of an
+    /// attention-only model without sharing.
     #[must_use]
-    pub fn attn_layer_index(&self, li: usize) -> Option<usize> {
-        if li >= self.n_layers || !self.layer_mixer(li).has_attention() {
-            return None;
-        }
-        let owner = self.kv_source(li).unwrap_or(li);
-        Some((0..owner).filter(|&i| self.owns_kv_slab(i)).count())
+    pub fn attn_layer_index(&self, visit: usize) -> Option<usize> {
+        self.layer_visits().nth(visit)?.kv_slab
     }
 
-    /// [`Config::attn_layer_index`] of every layer, for a readback that names
-    /// one cache row per layer (issue #4248).
+    /// The KV cache slab of every visit, for a readback that names one cache
+    /// row per executed layer (issue #4248).
     ///
     /// # Errors
     ///
     /// Names the first layer that reads no K/V.
     pub fn kv_layer_rows(&self) -> Result<Vec<usize>, String> {
-        (0..self.n_layers)
-            .map(|li| {
-                self.attn_layer_index(li).ok_or_else(|| {
+        self.layer_visits()
+            .map(|visit| {
+                let li = visit.layer;
+                visit.kv_slab.ok_or_else(|| {
                     format!("layer {li} has no attention, so it reads no KV cache row")
                 })
             })
             .collect()
     }
 
-    /// Number of layers that carry recurrent state.
+    /// Number of rows in every recurrent state tensor: one per visit of a
+    /// layer that carries recurrent state.
     #[must_use]
     pub fn recurrent_layer_count(&self) -> usize {
-        (0..self.n_layers)
-            .filter(|&li| self.layer_mixer(li).is_recurrent())
+        self.layer_visits()
+            .filter(|visit| visit.state_row.is_some())
             .count()
     }
 
-    /// The ordinal of `li` among the recurrent layers (its row in every state
-    /// tensor), or `None` for an attention layer.
+    /// The row of visit `visit` of [`Config::layer_visits`] in every state
+    /// tensor, or `None` for a layer without recurrent state. Without a loop
+    /// it is the ordinal of the layer among the recurrent ones.
     #[must_use]
-    pub fn state_layer_index(&self, li: usize) -> Option<usize> {
-        if li >= self.n_layers || !self.layer_mixer(li).is_recurrent() {
-            return None;
-        }
-        Some(
-            (0..li)
-                .filter(|&lj| self.layer_mixer(lj).is_recurrent())
-                .count(),
-        )
+    pub fn state_layer_index(&self, visit: usize) -> Option<usize> {
+        self.layer_visits().nth(visit)?.state_row
     }
 
     /// Whether any layer is attention, i.e. whether the graphs carry a KV cache.
@@ -257,7 +251,8 @@ impl Config {
     /// RWKV7 threads `wkv_s [L,H,hd,hd]`, then the time-mix and channel-mix
     /// token shifts `shift_attn [L,hidden]` and `shift_ffn [L,hidden]`. An
     /// LFM2 short-conv hybrid threads only its conv tail
-    /// `short_conv [L_conv,K-1,hidden]` (issue #4200).
+    /// `short_conv [L_conv,K-1,hidden]` (issue #4200). Every leading `L` axis
+    /// has [`Config::recurrent_layer_count`] rows, one per visit.
     #[must_use]
     pub fn state_tensors(&self) -> Vec<StateTensorSpec> {
         let layers = self.recurrent_layer_count();
