@@ -3,6 +3,11 @@
 // Patched by mlxcel: include <metal_simdgroup_matrix> and qualify metal::vec<IdxT, N>
 // in elem_to_loc_{2,3}_nd for macOS 26.4 Metal compiler compatibility.
 //
+// Patched by mlxcel: elem_to_loc divides an index that fits 32 bits in 32 bits.
+// ml-explore/mlx#5060 made the batched gemv and GEMM kernels call it with int64_t
+// so that large offsets do not wrap, which also made every batch index a 64-bit
+// division. The offset stays 64-bit here.
+//
 // Modified from upstream MLX de54280a69d82dbdb0e7394b696773e7961317cc mlx/backend/metal/kernels/utils.h
 
 #pragma once
@@ -107,6 +112,16 @@ METAL_FUNC IdxT elem_to_loc(
     constant const int64_t* strides,
     int ndim) {
   IdxT loc = 0;
+  // mlxcel: divide in 32 bits when the index fits. Only the offset needs 64.
+  if (uint64_t(elem) <= 0xffffffffu) {
+    uint e = uint(elem);
+    for (int i = ndim - 1; i >= 0 && e > 0; --i) {
+      const uint n = uint(shape[i]);
+      loc += IdxT(e % n) * IdxT(strides[i]);
+      e /= n;
+    }
+    return loc;
+  }
   for (int i = ndim - 1; i >= 0 && elem > 0; --i) {
     loc += (elem % shape[i]) * IdxT(strides[i]);
     elem /= shape[i];
