@@ -22,12 +22,17 @@ SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "compare_logit_traces
 
 
 class TraceAlignmentTests(unittest.TestCase):
-    def compare(self, candidate):
+    def compare(self, candidate, *, ref_bos=None, cand_bos=None):
         reference = [(0, 0), (0, 1)]
         with tempfile.TemporaryDirectory() as temp_dir:
-            for name, coordinates in (("ref.tsv", reference), ("cand.tsv", candidate)):
+            for name, coordinates, bos in (
+                ("ref.tsv", reference, ref_bos),
+                ("cand.tsv", candidate, cand_bos),
+            ):
+                header = f"# bos_anchor\t{bos}\n" if bos is not None else ""
+                rows = "".join(f"{chunk}\t{pos}\t7\t0.5\t7,8\t3,0\n" for chunk, pos in coordinates)
                 (Path(temp_dir) / name).write_text(
-                    "".join(f"{chunk}\t{pos}\t7\t0.5\t7,8\t3,0\n" for chunk, pos in coordinates),
+                    header + rows,
                     encoding="utf-8",
                 )
             return subprocess.run(
@@ -49,3 +54,27 @@ class TraceAlignmentTests(unittest.TestCase):
         result = self.compare([(0, 0), (0, 1)])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("every position agrees", result.stdout)
+
+    def test_rejects_different_bos_anchors_with_identical_rows(self):
+        for candidate in ("none\tchunks\tnone", "2\tchunks\tall", "1\tchunks\tnone"):
+            with self.subTest(candidate=candidate):
+                result = self.compare(
+                    [(0, 0), (0, 1)], ref_bos="1\tchunks\tall", cand_bos=candidate
+                )
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertIn("bos_anchor", result.stderr)
+                self.assertNotIn("verdict:", result.stdout)
+
+    def test_compares_matching_or_unspecified_bos_anchors(self):
+        anchored = "1\tchunks\tall"
+        unanchored = "none\tchunks\tnone"
+        for reference, candidate in (
+            (anchored, anchored),
+            (unanchored, unanchored),
+            (None, anchored),
+            (anchored, None),
+        ):
+            with self.subTest(reference=reference, candidate=candidate):
+                result = self.compare([(0, 0), (0, 1)], ref_bos=reference, cand_bos=candidate)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("every position agrees", result.stdout)
