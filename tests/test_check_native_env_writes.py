@@ -89,6 +89,19 @@ class CheckNativeEnvWrites(unittest.TestCase):
         )
         self.assertEqual(self.findings({"src/lib.rs": text}), [])
 
+    def test_only_descendants_of_the_declared_test_directory_are_exempt(self):
+        findings = self.findings(
+            {
+                "src/lib.rs": "#[cfg(test)]\nmod helpers;\n",
+                "src/helpers.rs": "mod nested;\n",
+                "src/helpers/nested.rs": "mod child;\n",
+                "src/helpers/nested/child.rs": DIRECT,
+                "src/prod/helpers/nested/child.rs": DIRECT,
+            }
+        )
+        self.assertEqual(len(findings), 1)
+        self.assertIn("src/prod/helpers/nested/child.rs:1:", findings[0])
+
     def test_test_code_is_exempt(self):
         cases = {
             "inline module": {
