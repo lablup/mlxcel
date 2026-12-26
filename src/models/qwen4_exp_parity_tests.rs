@@ -795,6 +795,14 @@ pub(crate) fn tiny_model(fixture: &Value) -> Qwen4ExpModel {
     Qwen4ExpModel::from_weights(&weights(fixture), &config.resolve().unwrap()).unwrap()
 }
 
+/// [`tiny_model`] claiming `hc_count` residual streams. Only for checks that
+/// read the count: the weights keep the fixture's.
+pub(crate) fn tiny_model_claiming_streams(fixture: &Value, hc_count: usize) -> Qwen4ExpModel {
+    let mut model = tiny_model(fixture);
+    model.config.raw.hc_count = hc_count;
+    model
+}
+
 pub(crate) fn prompt_ids(fixture: &Value) -> UniquePtr<MlxArray> {
     let prompt: Vec<i32> = ints(&fixture["prompt"])
         .into_iter()
