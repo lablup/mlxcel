@@ -102,10 +102,13 @@ impl Cohort<'_> {
     }
 }
 
+/// The logits in `x`. All must be finite: [`max_diff`] skips a NaN.
 fn values(x: &MlxArray) -> Vec<f32> {
     let x = mlxcel_core::astype(x, mlxcel_core::dtype::FLOAT32);
     mlxcel_core::eval(&x);
-    array_to_vec_f32(&x)
+    let values = array_to_vec_f32(&x);
+    assert!(values.iter().all(|v| v.is_finite()), "non-finite logits");
+    values
 }
 
 fn max_diff(a: &[f32], b: &[f32]) -> f32 {

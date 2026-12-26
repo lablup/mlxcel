@@ -43,7 +43,7 @@ enum StatePath {
 
 use StatePath::{Both, Hook, LayerState, Never};
 
-/// `Type@path`, sorted.
+/// `Type@path` over all of `src`, sorted.
 const EXPECTED: &[(&str, StatePath)] = &[
     ("&M@src/lib/mlxcel-core/src/language_model_ref.rs", Both),
     ("ArceeModel@src/models/arcee.rs", Hook),
@@ -74,21 +74,12 @@ const EXPECTED: &[(&str, StatePath)] = &[
 #[test]
 fn every_batched_prefill_model_takes_the_cohort_last_rows() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let impls: Vec<_> = language_model_impls(
-        root,
-        &[
-            "src/models",
-            "src/vision",
-            "src/distributed",
-            "src/loaded_model.rs",
-            "src/lib/mlxcel-core/src/language_model_ref.rs",
-        ],
-    )
-    .into_iter()
-    .filter(|(_, block)| {
-        method_body(block, "supports_batched_prefill").is_some_and(|body| !literal_false(body))
-    })
-    .collect();
+    let impls: Vec<_> = language_model_impls(root, &["src"])
+        .into_iter()
+        .filter(|(_, block)| {
+            method_body(block, "supports_batched_prefill").is_some_and(|body| !literal_false(body))
+        })
+        .collect();
     let found: Vec<&str> = impls.iter().map(|(key, _)| key.as_str()).collect();
     let expected: Vec<&str> = EXPECTED.iter().map(|(key, _)| *key).collect();
     assert_eq!(

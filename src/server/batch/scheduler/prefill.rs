@@ -784,10 +784,11 @@ impl BatchScheduler {
         let raw_logits = match cohort_logits {
             Ok(logits) => logits,
             Err(EngineError::Forward(msg)) => {
-                // #2727: the model failed the cohort's forward before any
-                // row advanced; the per-row fallback would only run the
-                // same forward once more per row. Fail every row with the
-                // model's message instead.
+                // #2727: the model failed the cohort's forward, or returned
+                // logits of an unexpected shape. The per-row fallback would
+                // only run the same forward once more per row, in the second
+                // case over state that has advanced. Fail every row with the
+                // message instead.
                 tracing::warn!(
                     rows = seqs.len(),
                     error = %msg,

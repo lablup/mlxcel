@@ -1075,10 +1075,26 @@ fn prefill_cohort_runs_the_last_rows_hook_once() {
         run(|_, _| Err("stage refused".to_string())),
         Err(EngineError::Forward("stage refused".to_string()))
     );
+    // Neither one nor all positions, then too few rows.
     assert!(matches!(
         run(|_, _| Ok(ffi::zeros(&[2, 2, 8], crate::dtype::FLOAT32))),
         Err(EngineError::Forward(_))
     ));
+    assert!(matches!(
+        run(|_, _| Ok(ffi::zeros(&[1, 1, 8], crate::dtype::FLOAT32))),
+        Err(EngineError::Forward(_))
+    ));
+}
+
+/// A batched forward that loses a row fails the cohort instead of reaching the
+/// row selection, which would panic on it.
+#[test]
+fn prefill_cohort_refuses_every_position_of_too_few_rows() {
+    let mut engine = Engine::with_capacity(EchoModel::with_short_batched_logits(), 2);
+    let ids = [(); 2].map(|()| engine.open(SequenceSpec::default()).unwrap());
+    let input = from_slice_i32(&[1, 2, 3, 4, 5, 0], &[2, 3]);
+    let result = engine.prefill_cohort(&ids, &input, None, Some(&[2, 1]));
+    assert!(matches!(result, Err(EngineError::Forward(_))));
 }
 
 /// The raw-completion client (#2176) runs the same open, prefill, first

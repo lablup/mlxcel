@@ -6981,9 +6981,12 @@ impl Gemma4Wrapper {
                     &[row_idx as i32 + 1, shape[1]],
                 );
                 // A stacked cohort mask is `[B, L, L]`: the row takes its own.
+                // Any other mask broadcasts to every row.
                 let row_mask = request
                     .mask
-                    .filter(|mask| mlxcel_core::array_shape(mask).len() == 3)
+                    .filter(|mask| {
+                        matches!(mlxcel_core::array_shape(mask)[..], [b, _, _] if b == shape[0])
+                    })
                     .map(|mask| mlxcel_core::batched_decode::row_mask(mask, row_idx, shape[1]));
                 let row_request = request
                     .with_last_pos(selected.for_row(row_idx))

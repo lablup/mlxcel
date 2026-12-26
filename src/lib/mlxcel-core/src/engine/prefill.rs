@@ -231,9 +231,9 @@ impl<M: LanguageModel> Engine<M> {
     /// `None` returns every position, `[B, padded_len, vocab]`.
     ///
     /// Positions that are not one per row, or fall outside the input, are an
-    /// [`EngineError::Batch`] before any state changes. Logits of an
-    /// unexpected length are an [`EngineError::Forward`], because the rows
-    /// have advanced by then and must not be prefilled again.
+    /// [`EngineError::Batch`] before any state changes. Logits of another row
+    /// count or length are an [`EngineError::Forward`], because the rows have
+    /// advanced by then and must not be prefilled again.
     pub fn prefill_cohort(
         &mut self,
         seq_ids: &[SequenceId],
@@ -268,12 +268,13 @@ impl<M: LanguageModel> Engine<M> {
         }
         let logits = self.forward_cohort(seq_ids, input, mask, Some(positions))?;
         match crate::ffi::array_shape(&logits)[..] {
-            [_, 1, _] => Ok(logits),
-            [_, len, _] if len == padded_len => {
+            [rows, 1, _] if rows == batch => Ok(logits),
+            [rows, len, _] if rows == batch && len == padded_len => {
                 Ok(select_rows(logits, RowSelection::PerRow(positions)))
             }
             ref other => Err(EngineError::Forward(format!(
-                "cohort logits {other:?} hold neither one nor all {padded_len} positions"
+                "cohort logits {other:?} hold neither one nor all {padded_len} positions of \
+                 {batch} rows"
             ))),
         }
     }
