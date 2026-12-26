@@ -421,8 +421,8 @@ fn paged_override_does_not_change_the_scheduler_owned_natural_backend() {
 /// One assertion is gone rather than moved: `prompt_cache_reject_model_owned_state`
 /// counts the donate-side decline, and Gemma 3 now returns on the snapshot
 /// branch before it. That counter belongs to model-owned families without
-/// snapshot reuse, which this file has no model for. The guarantee it guarded
-/// is still asserted here directly, as an empty K/V bucket.
+/// snapshot reuse; the GLM-5 Next test at the end of this file covers it. The
+/// guarantee it guarded is still asserted here directly, as an empty K/V bucket.
 #[test]
 fn model_owned_paged_family_never_donates_or_adopts_kv() {
     let store = test_store();
@@ -987,47 +987,7 @@ fn iquestloopcoder_scheduler_runs_under_paged_override() {
 
 // ── GLM-5 Next: model-owned state without snapshot reuse (issue #3881) ──────
 
-/// The tiny `glm5_next` VLM from the shared fixture checkpoint
-/// (`tests/fixtures/glm5_next/`): KDA and HyperConnection state lives outside
-/// the KV cache and the family does not override `supports_snapshot_reuse`.
-fn glm5_next_fixture_vlm() -> crate::vision::Glm5NextVLModel {
-    use crate::models::Glm5NextModel;
-    use crate::models::glm5_next::Glm5NextTextConfig;
-    use crate::models::glm5_next::sanitize::sanitize_weights;
-    use crate::vision::encoders::glm5_next::{Glm5NextVisionConfig, Glm5NextVisionEncoder};
-    use crate::vision::glm5_next::Glm5NextMediaTokenIds;
-
-    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/glm5_next");
-    let text = std::fs::read_to_string(dir.join("config.json")).expect("config.json");
-    let cfg: serde_json::Value = serde_json::from_str(&text).expect("parse config.json");
-    let text_config =
-        Glm5NextTextConfig::from_value(cfg["text_config"].clone()).expect("text_config");
-    let (group_size, bits) = text_config.group_size_and_bits();
-    let mut vision_config: Glm5NextVisionConfig =
-        serde_json::from_value(cfg["vision_config"].clone()).expect("vision_config");
-    vision_config.quant_group_size = group_size;
-    vision_config.quant_bits = bits;
-    let raw = mlxcel_core::weights::load_safetensors(dir.join("model.safetensors"))
-        .expect("model.safetensors");
-    let weights =
-        sanitize_weights(raw, &text_config, vision_config.in_channels as i32).expect("sanitize");
-    let id = |key: &str| cfg[key].as_i64().expect("token id") as i32;
-
-    crate::vision::Glm5NextVLModel {
-        text: Glm5NextModel::from_weights(&weights, &text_config).expect("text stack"),
-        vision: Glm5NextVisionEncoder::from_weights(&weights, &vision_config, "visual")
-            .expect("vision tower"),
-        processor: Default::default(),
-        tokens: Glm5NextMediaTokenIds {
-            image: id("image_token_id"),
-            video: id("video_token_id"),
-            image_start: id("image_start_token_id"),
-            image_end: id("image_end_token_id"),
-            video_start: id("video_start_token_id"),
-            video_end: id("video_end_token_id"),
-        },
-    }
-}
+use crate::vision::glm5_next::tests::fixture_vlm as glm5_next_fixture_vlm;
 
 /// A scheduler with GLM-5 Next loaded on the paged decode backend, optionally
 /// with a prompt cache installed.
