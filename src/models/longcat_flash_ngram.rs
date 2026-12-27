@@ -809,8 +809,9 @@ impl LongcatFlashMoE {
 
         let router =
             LongcatFlashTopkRouter::from_weights(weights, args, &format!("{prefix}.router"))?;
-        let switch_mlp =
-            SwitchGLU::from_weights(weights, &format!("{prefix}.switch_mlp"), gs, bits)?;
+        let bank = format!("{prefix}.switch_mlp");
+        let switch_mlp = SwitchGLU::from_weights(weights, &bank, gs, bits)?;
+        switch_mlp.check_expert_count(&bank, args.n_routed_experts)?;
 
         Ok(Self {
             router,

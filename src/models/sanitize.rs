@@ -737,32 +737,60 @@ fn nvfp4_layer_not_repacked(
 
 /// Whether the W4A4 NVFP4 MLP is on: by default on CUDA compute capability
 /// 10.x, the only one its CUTLASS block-scaled kernels are built for, and off
-/// with `MLXCEL_NVFP4_W4A4_MLP=0`. It keeps each ModelOpt projection's static
+/// with `MLXCEL_NVFP4_W4A4_MLP=0`. `MLXCEL_FP4_MODE` overrides the legacy
+/// switch. It keeps each ModelOpt projection's static
 /// `input_scale` through the repack and routes Gemma 4's decode MLP through
 /// `nvfp4_w4a4_gelu_mlp`, the way vLLM and SGLang serve these checkpoints
 /// (the static scale is the activation calibration ModelOpt ships for FP4
 /// activations). A checkpoint without `input_scale` (MXFP4, or NVFP4 not
-/// from ModelOpt) never takes it. Read once.
+/// from ModelOpt) never takes it. Only environment parsing is cached.
 pub(crate) fn nvfp4_w4a4_mlp_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        w4a4_mlp_switch(
-            std::env::var("MLXCEL_NVFP4_W4A4_MLP").ok().as_deref(),
-            mlxcel_core::cuda_arch::cuda_compute_capability(),
-        )
-    })
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let legacy = *LEGACY.get_or_init(|| {
+        w4a4_mlp_legacy_enabled(std::env::var("MLXCEL_NVFP4_W4A4_MLP").ok().as_deref())
+    });
+    w4a4_mlp_switch_with_global(
+        mlxcel_core::fp4_policy::fp4_mode(),
+        legacy,
+        mlxcel_core::cuda_arch::cuda_compute_capability(),
+    )
 }
 
 /// [`nvfp4_w4a4_mlp_enabled`]'s rule: on for compute capability 10.x unless
 /// the switch says `0`, `false`, `off` or `no` (case-insensitive).
+#[cfg(test)]
 pub(crate) fn w4a4_mlp_switch(env: Option<&str>, cc: Option<(u32, u32)>) -> bool {
-    let off = env.is_some_and(|v| {
+    w4a4_mlp_switch_with_global(
+        mlxcel_core::fp4_policy::Fp4ModeSetting {
+            mode: mlxcel_core::fp4_policy::Fp4Mode::Auto,
+            source: mlxcel_core::fp4_policy::Fp4ModeSource::Default,
+        },
+        w4a4_mlp_legacy_enabled(env),
+        cc,
+    )
+}
+
+fn w4a4_mlp_legacy_enabled(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
         matches!(
             v.trim().to_ascii_lowercase().as_str(),
             "0" | "false" | "off" | "no"
         )
-    });
-    !off && matches!(cc, Some((10, _)))
+    })
+}
+
+/// Apply the unified policy to the legacy NVFP4 MLP default.
+/// The supplied compute capability is explicit for tests; the runtime caller
+/// currently receives GPU 0 from `cuda_compute_capability`. Per-device
+/// capability routing belongs to #4537.
+///
+/// Used by: [`nvfp4_w4a4_mlp_enabled`] and precedence table tests.
+pub(crate) fn w4a4_mlp_switch_with_global(
+    global: mlxcel_core::fp4_policy::Fp4ModeSetting,
+    legacy_w4a4: bool,
+    cc: Option<(u32, u32)>,
+) -> bool {
+    matches!(cc, Some((10, _))) && global.apply_to_legacy(legacy_w4a4)
 }
 
 /// Whether the native NVFP4 repack keeps `{prefix}.input_scale`: for every
@@ -772,23 +800,276 @@ pub(crate) fn w4a4_mlp_switch(env: Option<&str>, cc: Option<(u32, u32)>) -> bool
 /// which quantizes the experts' activations with the layer's largest
 /// `input_scale`. Otherwise the key is dropped as before, so with the flag
 /// off the weight map is the one the repack always produced.
-fn keep_static_input_scale(prefix: &str) -> bool {
-    nvfp4_w4a4_mlp_enabled()
-        || (is_numbered_expert_projection(prefix)
-            && crate::models::switch_layers::fused_moe_nvfp4_backend()
-                == crate::models::switch_layers::FusedMoeNvfp4Backend::CudaSm12x)
+fn keep_static_input_scale(
+    metadata: &crate::models::fp4_metadata::Fp4CheckpointMetadata,
+    prefix: &str,
+    dense: bool,
+    routed: impl FnOnce() -> bool,
+) -> Result<bool, String> {
+    let numbered_expert = is_numbered_expert_projection(prefix);
+    if metadata.is_empty() {
+        return Ok(dense || (numbered_expert && routed()));
+    }
+    use mlxcel_core::fp4_policy::{Fp4ActivationScheme, Fp4Exclusion, Fp4Format, Fp4Operation};
+    let operation = if numbered_expert {
+        Fp4Operation::RoutedMoe
+    } else if prefix.contains(".mlp.") {
+        Fp4Operation::GatedMlp
+    } else {
+        Fp4Operation::Dense
+    };
+    let projection = metadata.projection(prefix, operation)?;
+    if projection.exclusion != Fp4Exclusion::Included
+        || projection.weight_format != Some(Fp4Format::NvFp4)
+    {
+        return Ok(false);
+    }
+    Ok(match projection.activation {
+        Fp4ActivationScheme::Static(Fp4Format::NvFp4) => true,
+        // An explicit legacy/global W4A4 request remains an override for a
+        // checkpoint whose metadata is weight-only. With every switch unset
+        // this is false, so merely retaining metadata cannot enable A4.
+        Fp4ActivationScheme::WeightOnly => dense || (numbered_expert && routed()),
+        _ => false,
+    })
+}
+
+/// Read one checkpoint scalar without allowing an FFI item access on a
+/// multi-element tensor. Weight tensor scales are required and strictly
+/// positive; activation calibration is optional and treats malformed data as
+/// unavailable so the projection can stay on W4A16.
+fn checkpoint_scalar(
+    value: &mlxcel_core::MlxArray,
+    key: &str,
+    required: bool,
+) -> Result<Option<f32>, String> {
+    use mlxcel_core::dtype::{BFLOAT16, FLOAT16, FLOAT32};
+    let size = mlxcel_core::array_size(value);
+    let dtype = mlxcel_core::array_dtype(value);
+    if size != 1 || !matches!(dtype, FLOAT16 | BFLOAT16 | FLOAT32) {
+        if required {
+            return Err(format!(
+                "{key} must be one floating-point tensor scale, got {size} elements with dtype {dtype}"
+            ));
+        }
+        return Ok(None);
+    }
+    let value = mlxcel_core::astype(value, FLOAT32);
+    mlxcel_core::eval(&value);
+    let scalar = mlxcel_core::item_f32(&value);
+    if !scalar.is_finite() || scalar < 0.0 || (required && scalar == 0.0) {
+        if required {
+            return Err(format!("{key} must be finite and positive, got {scalar:?}"));
+        }
+        return Ok(None);
+    }
+    Ok(Some(scalar))
+}
+
+fn prepare_nvfp4_input_scales(
+    weights: &mut mlxcel_core::weights::WeightMap,
+    prefixes: &[String],
+    metadata: &crate::models::fp4_metadata::Fp4CheckpointMetadata,
+    dense: bool,
+    mut routed: impl FnMut() -> bool,
+) -> Result<std::collections::HashSet<String>, String> {
+    use mlxcel_core::dtype::{BFLOAT16, FLOAT16, FLOAT32};
+    let zero = mlxcel_core::from_slice_f32(&[0.0], &[1]);
+    let mut candidates: Vec<(
+        String,
+        String,
+        mlxcel_core::UniquePtr<mlxcel_core::MlxArray>,
+    )> = Vec::new();
+    for prefix in prefixes {
+        let key = format!("{prefix}.input_scale");
+        let Some(scale) = weights.get(&key) else {
+            continue;
+        };
+        if !keep_static_input_scale(metadata, prefix, dense, &mut routed)?
+            || mlxcel_core::array_size(scale) != 1
+            || !matches!(
+                mlxcel_core::array_dtype(scale),
+                FLOAT16 | BFLOAT16 | FLOAT32
+            )
+        {
+            continue;
+        }
+        let scale = mlxcel_core::astype(scale, FLOAT32);
+        let range = if is_numbered_expert_projection(prefix) {
+            mlxcel_core::greater_equal(&scale, &zero)
+        } else {
+            mlxcel_core::greater(&scale, &zero)
+        };
+        let check = mlxcel_core::all_all(&mlxcel_core::logical_and(
+            &mlxcel_core::isfinite(&scale),
+            &range,
+        ));
+        candidates.push((prefix.clone(), key, check));
+    }
+
+    let mut usable = std::collections::HashSet::new();
+    if !candidates.is_empty() {
+        let ptrs: Vec<*const mlxcel_core::MlxArray> = candidates
+            .iter()
+            .map(|(_, _, check)| check.as_ref().expect("check is non-null") as *const _)
+            .collect();
+        let checks = mlxcel_core::stack(&ptrs, 0);
+        let checks = mlxcel_core::astype(&checks, FLOAT32);
+        mlxcel_core::eval(&checks);
+        for ((prefix, _, _), valid) in candidates
+            .iter()
+            .zip(mlxcel_core::utils::array_to_vec_f32(&checks))
+        {
+            if valid != 0.0 {
+                usable.insert(prefix.clone());
+            }
+        }
+    }
+
+    for prefix in prefixes {
+        let key = format!("{prefix}.input_scale");
+        if usable.contains(prefix) {
+            let scale = weights.get(&key).expect("candidate came from this key");
+            weights.insert(
+                key,
+                mlxcel_core::reshape(&mlxcel_core::astype(scale, FLOAT32), &[1]),
+            );
+        } else {
+            weights.remove(&key);
+        }
+    }
+    Ok(usable)
+}
+
+/// Validate every native NVFP4 triplet before any plane is bound. Scalar
+/// reductions are evaluated in bounded batches, avoiding one device
+/// synchronization per expert without materializing full-model masks.
+fn validate_nvfp4_triplets(
+    weights: &mlxcel_core::weights::WeightMap,
+    prefixes: &[String],
+) -> Result<(), String> {
+    use mlxcel_core::dtype::{BFLOAT16, FLOAT16, FLOAT32, UINT8};
+    let zero = mlxcel_core::from_slice_f32(&[0.0], &[1]);
+    let sign_bit = mlxcel_core::from_bytes(&[0x80], &[1], UINT8);
+    let mut checks: Vec<(String, mlxcel_core::UniquePtr<mlxcel_core::MlxArray>)> = Vec::new();
+
+    for prefix in prefixes {
+        let weight_key = format!("{prefix}.weight");
+        let scale_key = format!("{prefix}.weight_scale");
+        let scale2_key = format!("{prefix}.weight_scale_2");
+        let Some(weight) = weights.get(&weight_key) else {
+            // An orphaned tensor-scale key is dropped by the caller.
+            continue;
+        };
+        let scale = weights.get(&scale_key).ok_or_else(|| {
+            format!("NVFP4 layer {prefix} has {weight_key} but is missing {scale_key}")
+        })?;
+        let scale2 = weights.get(&scale2_key).expect("prefix came from this key");
+
+        let shape = mlxcel_core::array_shape(weight);
+        let [out, packed] = shape[..] else {
+            return Err(format!(
+                "{weight_key} must be [out, in / 2], got shape {shape:?}"
+            ));
+        };
+        let block_bytes = (NVFP4_SOURCE_GROUP_SIZE / 2) as i32;
+        if out <= 0
+            || packed <= 0
+            || packed % block_bytes != 0
+            || mlxcel_core::array_dtype(weight) != UINT8
+        {
+            return Err(format!(
+                "{weight_key} must be non-empty packed uint8 NVFP4 with in divisible by {NVFP4_SOURCE_GROUP_SIZE}, got shape {shape:?} and dtype {}",
+                mlxcel_core::array_dtype(weight)
+            ));
+        }
+        let scale_shape = mlxcel_core::array_shape(scale);
+        let expected_scale = [out, packed / block_bytes];
+        let scale_dtype = mlxcel_core::array_dtype(scale);
+        if scale_shape != expected_scale
+            || !matches!(scale_dtype, UINT8 | FLOAT16 | BFLOAT16 | FLOAT32)
+        {
+            return Err(format!(
+                "{scale_key} must have shape {expected_scale:?} and E4M3 bytes or float dtype, got {scale_shape:?} and {scale_dtype}"
+            ));
+        }
+        let scale2_dtype = mlxcel_core::array_dtype(scale2);
+        if mlxcel_core::array_size(scale2) != 1
+            || !matches!(scale2_dtype, FLOAT16 | BFLOAT16 | FLOAT32)
+        {
+            return Err(format!(
+                "{scale2_key} must be one floating-point tensor scale, got {} elements with dtype {scale2_dtype}",
+                mlxcel_core::array_size(scale2)
+            ));
+        }
+
+        let block_check = if scale_dtype == UINT8 {
+            // E4M3 block scales are magnitudes. Codes below the sign bit are
+            // finite and non-negative; 0x7f is NaN and must be excluded too.
+            let below_sign = mlxcel_core::less(scale, &sign_bit);
+            let nan = mlxcel_core::from_bytes(&[0x7f], &[1], UINT8);
+            mlxcel_core::all_all(&mlxcel_core::logical_and(
+                &below_sign,
+                &mlxcel_core::not_equal(scale, &nan),
+            ))
+        } else {
+            let scale = mlxcel_core::astype(scale, FLOAT32);
+            mlxcel_core::all_all(&mlxcel_core::logical_and(
+                &mlxcel_core::isfinite(&scale),
+                &mlxcel_core::greater_equal(&scale, &zero),
+            ))
+        };
+        checks.push((scale_key, block_check));
+
+        let scale2 = mlxcel_core::astype(scale2, FLOAT32);
+        let tensor_check = mlxcel_core::all_all(&mlxcel_core::logical_and(
+            &mlxcel_core::isfinite(&scale2),
+            &mlxcel_core::greater(&scale2, &zero),
+        ));
+        checks.push((scale2_key, tensor_check));
+    }
+
+    if checks.is_empty() {
+        return Ok(());
+    }
+    // A whole large MoE can have thousands of scale planes. Evaluate a
+    // bounded number of reductions at a time so MLX never materializes the
+    // finite/range masks for the complete expert bank concurrently.
+    const CHECKS_PER_BATCH: usize = 32;
+    for batch in checks.chunks(CHECKS_PER_BATCH) {
+        let ptrs: Vec<*const mlxcel_core::MlxArray> = batch
+            .iter()
+            .map(|(_, check)| check.as_ref().expect("check is non-null") as *const _)
+            .collect();
+        let stacked = mlxcel_core::stack(&ptrs, 0);
+        let all = mlxcel_core::all_all(&stacked);
+        mlxcel_core::eval(&all);
+        if mlxcel_core::item_bool(&all) {
+            continue;
+        }
+        for (key, check) in batch {
+            if !mlxcel_core::item_bool(check) {
+                return Err(format!(
+                    "{key} contains an invalid FP4 scale (tensor scales must be finite and positive; block scales may be zero but must be finite)"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether `prefix` names one numbered expert's projection,
-/// `….experts.{e}.{gate_proj|up_proj|down_proj}`.
+/// `….experts.{e}.{gate_proj|up_proj|down_proj|w1|w2|w3}`.
 pub(crate) fn is_numbered_expert_projection(prefix: &str) -> bool {
     let mut parts = prefix.rsplit('.');
     let (Some(proj), Some(index), Some(container)) = (parts.next(), parts.next(), parts.next())
     else {
         return false;
     };
-    matches!(proj, "gate_proj" | "up_proj" | "down_proj")
-        && !index.is_empty()
+    matches!(
+        proj,
+        "gate_proj" | "up_proj" | "down_proj" | "w1" | "w2" | "w3"
+    ) && !index.is_empty()
         && index.bytes().all(|b| b.is_ascii_digit())
         && container == "experts"
 }
@@ -796,24 +1077,28 @@ pub(crate) fn is_numbered_expert_projection(prefix: &str) -> bool {
 /// The static activation scale of one expert projection stack: the largest
 /// `input_scale` over the layer's experts, the way vLLM serves these
 /// checkpoints. An expert the calibration never routed to carries `0`, which
-/// the maximum skips; a NaN anywhere makes the result NaN, so a malformed
-/// checkpoint is refused by the caller's finite-and-positive check instead
-/// of being hidden by `f32::max`.
+/// the maximum skips. Non-finite or negative calibration, and an all-zero
+/// bank, are unavailable rather than being hidden by `f32::max`.
 pub(crate) fn layer_input_scale_max(values: &[f32]) -> Option<f32> {
-    if values.is_empty() {
+    if values.is_empty()
+        || values
+            .iter()
+            .any(|value| !value.is_finite() || *value < 0.0)
+    {
         return None;
     }
-    if values.iter().any(|v| v.is_nan()) {
-        return Some(f32::NAN);
-    }
-    values.iter().copied().reduce(f32::max)
+    values
+        .iter()
+        .copied()
+        .reduce(f32::max)
+        .filter(|value| *value > 0.0)
 }
 
 /// Move the per-expert `{experts_root}.{e}.{src_proj}.input_scale` scalars
 /// out of `weights` and store their maximum ([`layer_input_scale_max`]) as a
 /// `[1]` f32 under `{stacked_prefix}.input_scale`. Nothing is stored when an
 /// expert lacks the scalar, and the fused primitive then declines the layer.
-/// Runs before [`crate::models::switch_layers::drain_numbered_expert_planes`],
+/// Runs before [`crate::models::switch_layers::drain_expert_bank`],
 /// whose loop ends at the first expert without a `weight`.
 ///
 /// Used by: [`stack_gemma4_per_expert_planes`] when the fused NVFP4 MoE
@@ -824,16 +1109,25 @@ pub(crate) fn stack_expert_input_scale_max(
     src_proj: &str,
     stacked_prefix: &str,
 ) {
-    let mut values = Vec::new();
+    use mlxcel_core::dtype::{BFLOAT16, FLOAT16, FLOAT32};
+    let mut scales = Vec::new();
     let mut every_expert = true;
     let mut expert = 0;
     while weights.contains_key(&format!("{experts_root}.{expert}.{src_proj}.weight")) {
         match weights.remove(&format!("{experts_root}.{expert}.{src_proj}.input_scale")) {
-            Some(scale) => {
-                let scale = mlxcel_core::astype(&scale, mlxcel_core::dtype::FLOAT32);
-                mlxcel_core::eval(&scale);
-                values.extend(mlxcel_core::utils::array_to_vec_f32(&scale));
+            Some(scale)
+                if mlxcel_core::array_size(&scale) == 1
+                    && matches!(
+                        mlxcel_core::array_dtype(&scale),
+                        FLOAT16 | BFLOAT16 | FLOAT32
+                    ) =>
+            {
+                scales.push(mlxcel_core::reshape(
+                    &mlxcel_core::astype(&scale, FLOAT32),
+                    &[1],
+                ));
             }
+            Some(_) => every_expert = false,
             None => every_expert = false,
         }
         expert += 1;
@@ -841,6 +1135,13 @@ pub(crate) fn stack_expert_input_scale_max(
     if !every_expert {
         return;
     }
+    let refs: Vec<&mlxcel_core::MlxArray> = scales
+        .iter()
+        .map(|scale| scale.as_ref().expect("scale is non-null"))
+        .collect();
+    let bank = mlxcel_core::concatenate_many(&refs, 0);
+    mlxcel_core::eval(&bank);
+    let values = mlxcel_core::utils::array_to_vec_f32(&bank);
     if let Some(max) = layer_input_scale_max(&values) {
         weights.insert(
             format!("{stacked_prefix}.input_scale"),
@@ -864,9 +1165,10 @@ pub(crate) fn stack_expert_input_scale_max(
 /// fails the load (issue #1806). See [`nvfp4_repack_strategy`] for the exact
 /// precedence.
 ///
-/// After repacking the auxiliary keys `weight_scale`, `weight_scale_2`, and
-/// `input_scale` are removed from the weight map. The direct path additionally
-/// emits a `{prefix}.global_scale` sidecar.
+/// After repacking the auxiliary keys `weight_scale` and `weight_scale_2` are
+/// removed from the weight map. A declared, valid static `input_scale` is
+/// normalized and retained; every other activation sidecar is removed. The
+/// direct path additionally emits a `{prefix}.global_scale` sidecar.
 ///
 /// Used by: [`sanitize_modelopt_nvfp4_weights`], and the Qwen4-Exp ModelOpt
 /// route (`qwen4_exp::modelopt::repack_expert_triplets`), which owns its key
@@ -899,7 +1201,20 @@ fn repack_nvfp4_weights_with_route(
     if fp4_prefixes.is_empty() {
         return Ok(());
     }
+    validate_nvfp4_triplets(weights, &fp4_prefixes)?;
+    let metadata = crate::models::fp4_metadata::Fp4CheckpointMetadata::from_config(config)?;
 
+    // Scope the device probe to this repack. Dense-only loads never ask
+    // about the routed backend, even when an expert override is present.
+    let keep_dense = nvfp4_w4a4_mlp_enabled();
+    let keep_routed = std::cell::LazyCell::new(|| {
+        crate::models::switch_layers::fused_moe_nvfp4_backend()
+            == crate::models::switch_layers::FusedMoeNvfp4Backend::CudaSm12x
+    });
+    let keep_input_scales =
+        prepare_nvfp4_input_scales(weights, &fp4_prefixes, &metadata, keep_dense, || {
+            *keep_routed
+        })?;
     let strategy = route.strategy;
     let target = match strategy {
         Nvfp4RepackStrategy::DirectTranscode => "MLX native NVFP4 via direct triplet transcode",
@@ -940,6 +1255,11 @@ fn repack_nvfp4_weights_with_route(
             continue;
         }
 
+        // Invalid or undeclared activation calibration was removed in one
+        // batched validation pass above. Weight validation is always fatal;
+        // activation calibration is optional and leaves W4A16 usable.
+        let keep_input_scale = keep_input_scales.contains(&prefix);
+
         // The checkpoint's own planes, reinterpreted on the device with no
         // host copy, when the triplet is in the canonical layout (#3458).
         // Any other layout takes the host transcode below, which names what
@@ -971,7 +1291,7 @@ fn repack_nvfp4_weights_with_route(
             // The opt-in W4A4 MLP and the fused NVFP4 MoE primitive quantize
             // activations with the checkpoint's static input scale, so it
             // stays in the map for those paths.
-            if !keep_static_input_scale(&prefix) {
+            if !keep_input_scale {
                 weights.remove(&input_scale_key);
             }
             profile.device_transcoded += 1;
@@ -1250,7 +1570,7 @@ fn repack_nvfp4_weights_with_route(
             weights.remove(&repacked_biases_key);
             weights.remove(&scale_key);
             weights.remove(&scale2_key);
-            if !keep_static_input_scale(&prefix) {
+            if !keep_input_scale {
                 weights.remove(&input_scale_key); // may not exist; remove is a no-op then
             }
             profile.host_transcoded += 1;
@@ -1334,7 +1654,7 @@ fn repack_nvfp4_weights_with_route(
         }
         weights.remove(&scale_key);
         weights.remove(&scale2_key);
-        if !nvfp4_w4a4_mlp_enabled() {
+        if !keep_input_scale {
             weights.remove(&input_scale_key); // may not exist; remove is a no-op then
         }
     }
@@ -1435,14 +1755,18 @@ impl Nvfp4RepackProfile {
 pub(crate) fn sanitize_gemma4_nvfp4_weights(
     weights: &mut mlxcel_core::weights::WeightMap,
     config: Option<&Value>,
+    materialized: &mut bool,
 ) -> Result<(), String> {
     // Every Gemma 4 loader comes through here right after reading the
     // checkpoint, so mlx-lm's per-expert tensor scales are resolved against
     // the config on the file's own key names (issue #2351).
     crate::models::switch_layers::apply_native_global_scale_flags(weights, config)?;
     sanitize_modelopt_nvfp4_weights(weights, config)?;
-    stack_gemma4_per_expert_planes(weights)?;
-    Ok(())
+    let expected = config
+        .and_then(|c| c.get("text_config").unwrap_or(c).get("num_experts"))
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok());
+    stack_gemma4_per_expert_planes(weights, expected, materialized)
 }
 
 /// Stack a Gemma 4 MoE export's per-expert linears into the
@@ -1455,7 +1779,7 @@ pub(crate) fn sanitize_gemma4_nvfp4_weights(
 /// (`RedHatAI/gemma-4-26B-A4B-it-NVFP4`), and the model then found no
 /// `switch_glu` plane. Each expert's NVFP4 tensor scale, which the repack
 /// leaves beside its plane, is stacked with it as the per-expert output
-/// multiplier ([`crate::models::switch_layers::drain_numbered_expert_planes`]).
+/// multiplier ([`crate::models::switch_layers::drain_expert_bank`]).
 /// A no-op for a checkpoint without numbered experts.
 ///
 /// Returns `Err` when an expert's plane disagrees in shape or dtype with the
@@ -1464,6 +1788,8 @@ pub(crate) fn sanitize_gemma4_nvfp4_weights(
 /// Used by: [`sanitize_gemma4_nvfp4_weights`]
 fn stack_gemma4_per_expert_planes(
     weights: &mut mlxcel_core::weights::WeightMap,
+    expected: Option<usize>,
+    materialized: &mut bool,
 ) -> Result<(), String> {
     let mut expert_roots: Vec<String> = weights
         .keys()
@@ -1471,6 +1797,7 @@ fn stack_gemma4_per_expert_planes(
         .map(|layer| format!("{layer}.experts"))
         .collect();
     expert_roots.sort();
+
     let keep_input_scale = crate::models::switch_layers::fused_moe_nvfp4_backend()
         == crate::models::switch_layers::FusedMoeNvfp4Backend::CudaSm12x;
     for root in expert_roots {
@@ -1483,11 +1810,13 @@ fn stack_gemma4_per_expert_planes(
                     &format!("{root}.switch_glu.{proj}"),
                 );
             }
-            crate::models::switch_layers::drain_numbered_expert_planes(
+            crate::models::switch_layers::drain_expert_bank(
                 weights,
                 &root,
                 proj,
                 &format!("{root}.switch_glu.{proj}"),
+                materialized,
+                expected,
             )?;
         }
     }
@@ -1510,7 +1839,7 @@ pub(crate) fn sanitize_modelopt_nvfp4_weights(
     weights: &mut mlxcel_core::weights::WeightMap,
     config: Option<&Value>,
 ) -> Result<(), String> {
-    compressed_tensors_nvfp4_to_modelopt_triplets(weights)?;
+    compressed_tensors_nvfp4_to_modelopt_triplets(weights, config)?;
     normalize_nvfp4_keys(weights);
     repack_nvfp4_weights_to_quantized(weights, config)?;
     crate::models::modelopt_mixed_precision::repack_mixed_precision_layers(weights, config)?;
@@ -1670,9 +1999,9 @@ const COMPRESSED_TENSORS_NVFP4_FORMAT: &str = "nvfp4-pack-quantized";
 /// * `{p}.weight_packed` becomes `{p}.weight` (two E2M1 codes per byte);
 /// * `{p}.weight_scale` stays (one E4M3 scale per 16 elements);
 /// * `{p}.weight_global_scale` becomes `{p}.weight_scale_2`, inverted;
-/// * `{p}.input_global_scale` is dropped: it scales quantized activations,
-///   which this runtime does not use (ModelOpt's `input_scale` is dropped by
-///   the repack for the same reason).
+/// * a statically calibrated `{p}.input_global_scale` becomes
+///   `{p}.input_scale`, inverted. Dynamic and weight-only declarations never
+///   manufacture a static sidecar.
 ///
 /// Only a `weight_packed` with a `weight_global_scale` beside it is touched:
 /// compressed-tensors' integer `pack-quantized` format also names its plane
@@ -1682,6 +2011,7 @@ const COMPRESSED_TENSORS_NVFP4_FORMAT: &str = "nvfp4-pack-quantized";
 /// Used by: [`sanitize_modelopt_nvfp4_weights`]
 fn compressed_tensors_nvfp4_to_modelopt_triplets(
     weights: &mut mlxcel_core::weights::WeightMap,
+    config: Option<&Value>,
 ) -> Result<(), String> {
     let mut prefixes: Vec<String> = weights
         .keys()
@@ -1693,6 +2023,7 @@ fn compressed_tensors_nvfp4_to_modelopt_triplets(
         return Ok(());
     }
     prefixes.sort();
+    let metadata = crate::models::fp4_metadata::Fp4CheckpointMetadata::from_config(config)?;
     for prefix in &prefixes {
         let weight_key = format!("{prefix}.weight");
         if weights.contains_key(&weight_key) {
@@ -1708,22 +2039,54 @@ fn compressed_tensors_nvfp4_to_modelopt_triplets(
         let value = (mlxcel_core::array_size(&global) == 1).then(|| {
             mlxcel_core::item_f32(&mlxcel_core::astype(&global, mlxcel_core::dtype::FLOAT32))
         });
-        let Some(value) = value.filter(|v| v.is_finite() && *v != 0.0) else {
+        let Some(value) = value.filter(|v| v.is_finite() && *v > 0.0) else {
             return Err(format!(
                 "compressed-tensors NVFP4 layer {prefix}: weight_global_scale must be one \
-                 finite non-zero number, got {value:?} (shape {:?})",
+                 finite positive number, got {value:?} (shape {:?})",
                 mlxcel_core::array_shape(&global)
             ));
         };
+        let reciprocal = 1.0 / value;
+        if !reciprocal.is_finite() {
+            return Err(format!(
+                "compressed-tensors NVFP4 layer {prefix}: reciprocal weight_global_scale is not finite for {value:?}"
+            ));
+        }
         weights.insert(
             format!("{prefix}.weight_scale_2"),
-            mlxcel_core::from_slice_f32(&[1.0 / value], &[1]),
+            mlxcel_core::from_slice_f32(&[reciprocal], &[1]),
         );
         let packed = weights
             .remove(&format!("{prefix}.weight_packed"))
             .expect("filtered on this key above");
         weights.insert(weight_key, packed);
-        weights.remove(&format!("{prefix}.input_global_scale"));
+        let input_global_key = format!("{prefix}.input_global_scale");
+        let input_scale_key = format!("{prefix}.input_scale");
+        let projection = metadata.projection(
+            prefix,
+            if is_numbered_expert_projection(prefix) {
+                mlxcel_core::fp4_policy::Fp4Operation::RoutedMoe
+            } else {
+                mlxcel_core::fp4_policy::Fp4Operation::Dense
+            },
+        )?;
+        let static_nvfp4 = projection.exclusion == mlxcel_core::fp4_policy::Fp4Exclusion::Included
+            && projection.activation
+                == mlxcel_core::fp4_policy::Fp4ActivationScheme::Static(
+                    mlxcel_core::fp4_policy::Fp4Format::NvFp4,
+                );
+        if static_nvfp4
+            && let Some(input_global) = weights.remove(&input_global_key)
+            && let Some(value) = checkpoint_scalar(&input_global, &input_global_key, false)?
+                .filter(|value| *value > 0.0)
+                .map(|value| 1.0 / value)
+                .filter(|value| value.is_finite())
+        {
+            weights.insert(input_scale_key, mlxcel_core::from_slice_f32(&[value], &[1]));
+        } else {
+            weights.remove(&input_global_key);
+            weights.remove(&input_scale_key);
+        }
     }
     eprintln!(
         "Read {} compressed-tensors NVFP4 linears as ModelOpt NVFP4 triplets",
@@ -2656,6 +3019,18 @@ pub fn load_text_weights<P: AsRef<std::path::Path>>(
     model_dir: P,
     transform: Option<&dyn mlxcel_core::weights::WeightTransform>,
 ) -> Result<mlxcel_core::weights::WeightMap, String> {
+    super::switch_layers::with_owned_stack_cache(
+        |m| load_text_weights_tracked(model_dir, transform, m, None),
+        std::convert::identity,
+    )
+}
+
+pub(super) fn load_text_weights_tracked<P: AsRef<std::path::Path>>(
+    model_dir: P,
+    transform: Option<&dyn mlxcel_core::weights::WeightTransform>,
+    materialized: &mut bool,
+    stage: Option<&crate::distributed::pipeline::LayerFilter>,
+) -> Result<mlxcel_core::weights::WeightMap, String> {
     let model_dir = model_dir.as_ref();
     let config_path = model_dir.join("config.json");
     let parsed_config = std::fs::read_to_string(&config_path)
@@ -2736,7 +3111,14 @@ pub fn load_text_weights<P: AsRef<std::path::Path>>(
     // checkpoints before tied-embedding sanitization so that lookups succeed
     // and downstream linears stay on quantized_matmul.
     if is_gemma4 {
-        sanitize_gemma4_nvfp4_weights(&mut weights, parsed_config.as_ref())?;
+        // Discard unowned numbered experts before validation and CUDA eval.
+        if let Some(filter) = stage {
+            crate::distributed::pipeline::partial_loading::drop_experts_outside_stage(
+                &mut weights,
+                filter,
+            );
+        }
+        sanitize_gemma4_nvfp4_weights(&mut weights, parsed_config.as_ref(), materialized)?;
     } else {
         // mlx-lm's per-expert NVFP4 tensor scales, resolved against the
         // config on the file's own key names before any family sanitizer
@@ -3459,6 +3841,107 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nvfp4_scale_retention_probes_only_numbered_experts_when_needed() {
+        let metadata = crate::models::fp4_metadata::Fp4CheckpointMetadata::default();
+        for dense in [false, true] {
+            for routed in [false, true] {
+                for (prefix, expert) in [
+                    ("layer.mlp.gate_proj", false),
+                    ("layer.experts.12.down_proj", true),
+                    ("layer.experts.shared.up_proj", false),
+                ] {
+                    let mut probed = false;
+                    let keep = keep_static_input_scale(&metadata, prefix, dense, || {
+                        probed = true;
+                        routed
+                    })
+                    .unwrap();
+                    assert_eq!(keep, dense || (expert && routed));
+                    assert_eq!(probed, !dense && expert);
+                }
+            }
+        }
+
+        let weight_only = crate::models::fp4_metadata::Fp4CheckpointMetadata::from_config(Some(
+            &serde_json::json!({
+                "quantization": {"group_size": 16, "bits": 4, "mode": "nvfp4"}
+            }),
+        ))
+        .unwrap();
+        for dense in [false, true] {
+            for routed in [false, true] {
+                let keep_dense = keep_static_input_scale(
+                    &weight_only,
+                    "model.layers.0.mlp.gate_proj",
+                    dense,
+                    || panic!("dense projection must not probe the routed backend"),
+                )
+                .unwrap();
+                assert_eq!(keep_dense, dense);
+
+                let mut probed = false;
+                let keep_expert = keep_static_input_scale(
+                    &weight_only,
+                    "model.layers.0.experts.0.gate_proj",
+                    dense,
+                    || {
+                        probed = true;
+                        routed
+                    },
+                )
+                .unwrap();
+                assert_eq!(keep_expert, dense || routed);
+                assert_eq!(probed, !dense);
+            }
+        }
+    }
+
+    fn validation_triplet(
+        block_scales: mlxcel_core::UniquePtr<mlxcel_core::MlxArray>,
+        tensor_scale: f32,
+    ) -> mlxcel_core::weights::WeightMap {
+        let mut weights = mlxcel_core::weights::WeightMap::new();
+        weights.insert(
+            "layer.weight".into(),
+            mlxcel_core::from_bytes(&[0x22; 16], &[2, 8], mlxcel_core::dtype::UINT8),
+        );
+        weights.insert("layer.weight_scale".into(), block_scales);
+        weights.insert(
+            "layer.weight_scale_2".into(),
+            mlxcel_core::from_slice_f32(&[tensor_scale], &[]),
+        );
+        weights
+    }
+
+    #[test]
+    fn nvfp4_validation_distinguishes_zero_blocks_from_invalid_weight_scales() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+        let prefixes = ["layer".to_string()];
+        let zero_blocks = mlxcel_core::from_slice_f32(&[0.0, 1.0], &[2, 1]);
+        assert!(
+            validate_nvfp4_triplets(&validation_triplet(zero_blocks, 1.0), &prefixes).is_ok(),
+            "an all-zero weight block is representable"
+        );
+
+        for invalid in [f32::NAN, f32::INFINITY, -1.0] {
+            let blocks = mlxcel_core::from_slice_f32(&[1.0, invalid], &[2, 1]);
+            let error = validate_nvfp4_triplets(&validation_triplet(blocks, 1.0), &prefixes)
+                .expect_err("invalid block scale");
+            assert!(error.contains("weight_scale"), "{error}");
+        }
+        for invalid in [0.0, f32::NAN, f32::INFINITY, -1.0] {
+            let blocks = mlxcel_core::from_slice_f32(&[0.0, 1.0], &[2, 1]);
+            let error = validate_nvfp4_triplets(&validation_triplet(blocks, invalid), &prefixes)
+                .expect_err("invalid tensor scale");
+            assert!(error.contains("weight_scale_2"), "{error}");
+        }
+        let raw_nan = mlxcel_core::from_bytes(&[0x38, 0x7f], &[2, 1], mlxcel_core::dtype::UINT8);
+        let error = validate_nvfp4_triplets(&validation_triplet(raw_nan, 1.0), &prefixes)
+            .expect_err("E4M3 NaN code");
+        assert!(error.contains("weight_scale"), "{error}");
+    }
+
+    #[test]
     fn sapiens2_configs_require_bf16_fidelity() {
         let modern = serde_json::json!({
             "architectures": ["Sapiens2ForPoseEstimation"]
@@ -3952,12 +4435,16 @@ mod tests {
             .expect_err("a non-U8 weight is not packed FP4");
         assert!(err.contains(prefix) && err.contains("dtype"), "{err}");
 
-        // The same malformed layer on a native route keeps the historical skip.
+        // The same malformed layer on a native route is also rejected before
+        // binding; required weight metadata cannot be treated like optional
+        // activation calibration.
         let native =
             nvfp4_repack_strategy(mlxcel_core::hardware::GpuBackendKind::Metal, false, false)
                 .unwrap();
         let mut skipped = modelopt_triplet(prefix, &[1.0, 1.0], true);
-        repack_nvfp4_weights_with_route(&mut skipped, None, &native).unwrap();
+        let error = repack_nvfp4_weights_with_route(&mut skipped, None, &native)
+            .expect_err("a malformed tensor scale must fail on a native route too");
+        assert!(error.contains("weight_scale_2"), "{error}");
         assert!(!skipped.contains_key(&format!("{prefix}.scales")));
     }
 
@@ -4636,7 +5123,10 @@ mod tests {
             );
         }
 
-        stack_gemma4_per_expert_planes(&mut weights).unwrap();
+        crate::models::switch_layers::with_stack_cache(&mut weights, |w, m| {
+            stack_gemma4_per_expert_planes(w, None, m)
+        })
+        .unwrap();
 
         for layer in 0..2usize {
             let glu = format!("language_model.model.layers.{layer}.experts.switch_glu");
@@ -4677,7 +5167,10 @@ mod tests {
             keys.sort();
             keys
         };
-        stack_gemma4_per_expert_planes(&mut weights).unwrap();
+        crate::models::switch_layers::with_stack_cache(&mut weights, |w, m| {
+            stack_gemma4_per_expert_planes(w, None, m)
+        })
+        .unwrap();
         let mut after: Vec<String> = weights.keys().cloned().collect();
         after.sort();
         assert_eq!(before, after);

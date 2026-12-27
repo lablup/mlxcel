@@ -548,7 +548,7 @@ prototype) and `mlxcel_batch_prefill_grants_total` (the #1011 grant);
 `--max-num-batched-tokens N` (env `MLXCEL_MAX_NUM_BATCHED_TOKENS`, issue #3670, [ADR 0014](adr/0014-token-budget-scheduling.md)) replaces the alternation above with a step planned against a token budget, the way vLLM and SGLang schedule:
 
 - Every decoding row is scheduled each step and costs one token. Decode never waits for a prefill to finish across ticks.
-- The remaining `N - decoding rows` tokens go first to the parked chunked prefill, then to queued prompts in arrival order (priority lane first), each taking `min(remaining prompt, remaining budget, --prefill-chunk-size)` tokens, for at most `--max-batch-prefill` prompts per step and while a batch slot is free. A queued prompt is admitted in the same tick even while another prompt is parked, which the alternation never allows.
+- The remaining `N - decoding rows` tokens go first to the parked chunked prefill, then to queued prompts in arrival order (priority lane first), each taking `min(remaining prompt, remaining budget, --prefill-chunk-size)` tokens, for at most `--max-batch-prefill` prompts per step and while a batch slot is free. A prompt that does not fit the remaining budget but fits a step of its own waits for the next step instead of being split. A queued prompt is admitted in the same tick even while another prompt is parked, which the alternation never allows.
 - The first prompt the step cannot finish ends the plan, so at most one prompt is mid-prefill at a time and arrival order holds. A prompt longer than `N` is chunked over several steps; a prompt that cannot be split (pre-merged VLM embeddings) runs whole when it fits, or as the first prefill of a step.
 - Only the uncached suffix of a prompt-cache hit counts against the budget. Image and audio placeholder tokens count like text.
 - With `N` at or below the number of decoding rows a step is decode only (startup logs that the budget is below `--parallel`).
@@ -570,6 +570,8 @@ Within a step the decode forward runs first (the replayed decode graph on CUDA w
 | `kv_cache_dtype` | `--cache-type-k` / `--cache-type-v` |
 
 ### Bounding the batched-prefill transient (`--max-batch-prefill-tokens`)
+
+A batched prefill samples one position per row, and every family that supports it projects only that position through the LM head (#4477). The logits of a cohort are therefore `[B, 1, vocab]`, not `[B, L, vocab]`, and do not grow with the prompt length. What remains is the hidden states and, for some families, the mask described below.
 
 The `--kv-cache-budget` guard above bounds steady-state KV, not the transient a
 batched prefill allocates while it runs. When two or more cold prompts share one
@@ -1138,6 +1140,9 @@ Each decode tick asks the eligible rows for a proposal. A row that proposes
 runs one verify round on its own (the round `mlxcel generate --prompt-lookup`
 runs), and every other row takes the regular batched step, so concurrent
 requests keep getting a token every tick; there is no run-to-completion burst.
+Under a paged block budget (`--kv-cache-budget`) a round runs only when the
+free blocks cover its whole block plus the next token of every row still to run
+in the tick; otherwise the row decodes one plain token that tick.
 Ticks where nobody proposes stay on the lookahead pipeline. A proposal found
 while a step is in flight commits that step without submitting the next one,
 and the following tick verifies synchronously, so the switch costs no forward;

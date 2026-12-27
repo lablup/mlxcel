@@ -72,7 +72,7 @@ fn check_moe(
         .iter()
         .map(|(spec, _)| (spec.tensor_name(), spec.tensor_name()))
         .collect();
-    check_weight_shapes(expected, quant, moe, &names, &|name| {
+    check_weight_shapes(expected, quant, moe, &HashMap::new(), &names, &|name| {
         header_tensor(header, name, experts)
     })
 }
@@ -307,6 +307,49 @@ fn block_float_planes_and_global_scales_are_checked() {
             assert!(error.contains("as 4-bit U32"), "{mode}: {error}");
         }
     }
+}
+
+/// A wrapper changes the checkpoint name, not the key of the graph spec.
+/// Even when both packed widths agree, a different global-scale flag changes
+/// the graph's argument list.
+#[test]
+fn rechecked_expert_spec_includes_the_global_scale_argument() {
+    let name = "bank.weight";
+    let expected = [(WeightSpec::Whole(name.into()), vec![2, 4, 64])];
+    let names = HashMap::from([(name, "language_model.bank.weight")]);
+    let header: Header = HashMap::from([
+        (
+            "language_model.bank.weight".into(),
+            ("U32".into(), vec![2, 4, 8]),
+        ),
+        (
+            "language_model.bank.scales".into(),
+            ("U8".into(), vec![2, 4, 4]),
+        ),
+        (
+            "language_model.bank.global_scale".into(),
+            ("F32".into(), vec![2]),
+        ),
+    ]);
+    let quant = QuantConfig::affine(4, 64).with_packed_block_float_experts();
+    let recheck = |global_scale| {
+        let declared = QuantSpec {
+            mode: QuantMode::Nvfp4,
+            bits: 4,
+            group_size: 16,
+            global_scale,
+        };
+        let bank = HashMap::from([(name.to_string(), declared)]);
+        check_weight_shapes(&expected, Some(&quant), None, &bank, &names, &|key| {
+            Ok(header.get(key).cloned())
+        })
+    };
+    recheck(true).unwrap();
+    let err = recheck(false).unwrap_err();
+    assert!(
+        err.contains("language_model.bank.weight") && err.contains("with global_scale"),
+        "{err}"
+    );
 }
 
 /// Phi3 fuses q/k/v and gate/up: the bands tile the tensor, and rows past them

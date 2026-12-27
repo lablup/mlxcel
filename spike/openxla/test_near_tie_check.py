@@ -91,6 +91,28 @@ class JudgeTests(unittest.TestCase):
     def test_a_tie_on_both_sides_is_a_near_tie(self) -> None:
         self.assertEqual(judge(ORACLE, STREAM), nt.EXIT_NEAR_TIE)
 
+    def test_equal_logits_are_a_near_tie(self) -> None:
+        oracle = side((3, 19.0), (6, 19.0))
+        stream = side((6, 19.0), (3, 19.0))
+        self.assertEqual(judge(oracle, stream), nt.EXIT_NEAR_TIE)
+
+    def test_malformed_candidates_are_not_judged(self) -> None:
+        for first, second in ((3, 6), (6, 3)):
+            for ids, logits in (
+                ([first, second], [18.99, 19.0]),
+                ([first, second], [19.0, 19.0000001]),
+                ([first, second, 5], [19.0, 18.99, 20.0]),
+                ([first, second, 5], [19.0, 18.99]),
+                ([first, second], [19.0, 18.99, 17.9]),
+                ([first, second, 5], [19.0, 18.99, -math.inf]),
+            ):
+                with self.subTest(ids=ids, logits=logits):
+                    bad = side()
+                    bad["ref_top5_ids"][2] = ids
+                    bad["ref_top5_logits"][2] = logits
+                    oracle, stream = (bad, STREAM) if first == 3 else (ORACLE, bad)
+                    self.assertEqual(judge(oracle, stream), nt.EXIT_MISMATCH)
+
     def test_a_tie_on_one_side_needs_analysis(self) -> None:
         sure = side((3, 24.0), (6, 18.0), (5, 17.9))
         self.assertEqual(judge(sure, STREAM), nt.EXIT_MISMATCH)

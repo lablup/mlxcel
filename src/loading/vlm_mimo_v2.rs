@@ -270,6 +270,13 @@ impl QwenVisionConfigExt for MimovlVisionConfig {
 }
 
 pub(crate) fn load_mimo_v2_vlm(model_path: &Path) -> Result<LoadedModel> {
+    crate::models::switch_layers::with_owned_stack_cache(
+        |materialized| load_mimo_v2_vlm_tracked(model_path, materialized),
+        anyhow::Error::msg,
+    )
+}
+
+fn load_mimo_v2_vlm_tracked(model_path: &Path, materialized: &mut bool) -> Result<LoadedModel> {
     let (config_str, full_config) = read_sanitized_vlm_config(model_path)?;
     let config = MimoV2Config::from_json_str(&config_str).map_err(anyhow::Error::msg)?;
 
@@ -283,10 +290,10 @@ pub(crate) fn load_mimo_v2_vlm(model_path: &Path) -> Result<LoadedModel> {
                 || (!key.starts_with("vision_tower.") && !key.starts_with("visual.")))
     })?;
     let vision_weights = text_weights::take_vision_weights(&mut weights);
-    let text_weights =
-        text_weights::sanitize_text_weights(weights, &config.text).map_err(anyhow::Error::msg)?;
-    let text_model = MiMoV2FlashModel::from_weights(&text_weights, &config.text)
-        .map_err(|error| anyhow::anyhow!("Failed to load MiMo-V2 text model: {error}"))?;
+    let text_model = text_weights::with_text_weights(weights, &config.text, materialized, |text| {
+        MiMoV2FlashModel::from_weights(text, &config.text)
+    })
+    .map_err(|error| anyhow::anyhow!("Failed to load MiMo-V2 text model: {error}"))?;
 
     let has_vision = !config.skip_vision
         && config.vision.is_some()

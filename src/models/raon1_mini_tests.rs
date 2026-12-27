@@ -454,3 +454,24 @@ fn a_projection_with_the_wrong_input_width_fails_the_load_by_name() {
     );
     assert!(err.contains(&format!("{prefix}.weight")), "{err}");
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+fn raon_releases_stacks_on_missing_embedding() {
+    use mlxcel_core::hardware::{GpuBackendKind, gpu_backend_kind};
+    use mlxcel_core::memory::cache_memory;
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if !mlxcel_core::default_device_is_gpu() || gpu_backend_kind() != GpuBackendKind::Cuda {
+        eprintln!("skipping: needs a CUDA GPU");
+        return;
+    }
+    let mut weights = raw_weights();
+    weights.remove("model.embed_tokens.weight");
+    let err = Raon1MiniModel::from_checkpoint_weights(&mut weights, &tiny_config())
+        .err()
+        .expect("missing embedding");
+    assert!(err.contains("model.embed_tokens.weight"), "{err}");
+    mlxcel_core::synchronize_default();
+    assert!(weights.is_empty());
+    assert_eq!(cache_memory(), 0);
+}

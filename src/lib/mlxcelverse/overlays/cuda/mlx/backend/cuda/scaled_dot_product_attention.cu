@@ -19,8 +19,8 @@
 //
 //
 // Third mlxcel change: single-query decode at head dim 256 and 512 runs
-// mlxcel_sdpa_decode_split/combine, which read each KV head once for all the
-// query heads that share it (see sdpa_decode_gqa).
+// mlxcel_sdpa_decode_split/combine, which share a KV read across up to four
+// query heads per block (see sdpa_decode_gqa).
 //
 // Second mlxcel change: sdpa_vector_split_short_kv sends short-KV decode with
 // a small 1-pass grid to the 2-pass kernel on compute capability 10.x (see the
@@ -774,9 +774,9 @@ __global__ __launch_bounds__(1024) void kernel_sdpav_2pass_2(
 
 
 // mlxcel: single-query decode attention with grouped query heads. One block
-// owns one KV head and one slice of the keys, and scores all G query heads
-// that share the KV head against each key it loads, so K and V are read once
-// per KV head rather than once per query head. Each warp takes every
+// scores G query heads against one slice of a single KV head. Each key and
+// value row is read once per block of G heads, so at 16:1 with G = 4 it is
+// read four times per KV head. Each warp takes every
 // kDecodeWarps-th key of the slice with 16-byte loads (D / 32 values a lane),
 // two keys in flight, and keeps an online softmax per query head; the warps
 // are merged through shared memory into one partial per (query head, slice),
@@ -1398,6 +1398,37 @@ bool sdpa_vector_split_short_kv(
   return grid < 64;
 }
 
+// mlxcel: query heads one mlxcel_sdpa_decode_split block scores at this GQA
+// factor, or 0 when the kernel does not take the factor. A block scores at
+// most four (at head dim 512 the per-head accumulators of eight would not fit
+// in registers); a larger group splits over several blocks that read the same
+// KV head. A block reads a single KV head, so its heads must not straddle two:
+// at a factor of 10 (Baichuan-M1 14B) every other KV head boundary falls
+// inside a block of four. Both gates and the dispatch read this one table.
+int sdpa_decode_heads_per_block(int gqa_factor) {
+  switch (gqa_factor) {
+    case 1:
+    case 2:
+    case 4:
+      return gqa_factor;
+    case 8:
+    case 16:
+      return 4;
+    default:
+      return 0;
+  }
+}
+
+// Rows are read as 16-byte vectors. A size-1 axis is only ever indexed at 0,
+// so its stride does not matter (in particular for a lone KV head).
+bool sdpa_decode_aligned(const array& a) {
+  auto axis_ok = [&a](int d) {
+    return a.shape(d) == 1 || a.strides(d) % 8 == 0;
+  };
+  return a.strides(3) == 1 && axis_ok(2) && axis_ok(1) && axis_ok(0) &&
+      (reinterpret_cast<uintptr_t>(gpu_ptr<uint8_t>(a)) % 16) == 0;
+}
+
 // mlxcel: single-query decode through the grouped-query kernels above.
 // MLXCEL_SDPA_DECODE_GQA=0 turns it off (head dim 512 then goes back to the
 // unfused fallback, since supports_sdpa_vector checks the same switch).
@@ -1409,21 +1440,15 @@ bool sdpa_decode_gqa_eligible(const array& q, const array& k, const array& v) {
   if ((D != 256 && D != 512) || v.shape(3) != D || k.shape(3) != D) {
     return false;
   }
-  const int G = q.shape(1) / k.shape(1);
   if (q.shape(1) % k.shape(1) != 0 ||
-      (G != 1 && G != 2 && G != 4 && G != 8)) {
+      sdpa_decode_heads_per_block(q.shape(1) / k.shape(1)) == 0) {
     return false;
   }
   if (q.dtype() != bfloat16 && q.dtype() != float16) {
     return false;
   }
-  // Rows are read as 16-byte vectors.
-  auto aligned = [](const array& a) {
-    return a.strides(3) == 1 && a.strides(2) % 8 == 0 &&
-        a.strides(1) % 8 == 0 && a.strides(0) % 8 == 0 &&
-        (reinterpret_cast<uintptr_t>(gpu_ptr<uint8_t>(a)) % 16) == 0;
-  };
-  return aligned(q) && aligned(k) && aligned(v);
+  return sdpa_decode_aligned(q) && sdpa_decode_aligned(k) &&
+      sdpa_decode_aligned(v);
 }
 
 void sdpa_decode_gqa(
@@ -1459,7 +1484,9 @@ void sdpa_decode_gqa(
         &n, cudaDevAttrMultiProcessorCount, encoder.device().cuda_device()));
     return n;
   }();
-  const int head_blocks = params.H / std::min(params.gqa_factor, 4);
+  // Never 0 here: sdpa_decode_gqa_eligible admitted the factor.
+  const int heads_per_block = sdpa_decode_heads_per_block(params.gqa_factor);
+  const int head_blocks = params.H / heads_per_block;
   int splits = std::max(1, (4 * sm_count) / (head_blocks * params.B));
   static const int min_chunk = [] {
     const char* e = std::getenv("MLXCEL_SDPA_DECODE_MIN_CHUNK");
@@ -1539,20 +1566,21 @@ void sdpa_decode_gqa(
             splits_arg,
             params);
       };
-      // A block scores at most four query heads (at head dim 512 the
-      // per-head accumulators of eight would not fit in registers); a larger
-      // group splits over several blocks that read the same KV head.
       auto by_g = [&](auto d_tag) {
-        switch (params.gqa_factor) {
+        switch (heads_per_block) {
           case 1:
             launch(d_tag, std::integral_constant<int, 1>{});
             break;
           case 2:
             launch(d_tag, std::integral_constant<int, 2>{});
             break;
-          default:
+          case 4:
             launch(d_tag, std::integral_constant<int, 4>{});
             break;
+          default:
+            throw std::runtime_error(
+                "sdpa_decode_gqa: no kernel for " +
+                std::to_string(heads_per_block) + " query heads per block");
         }
       };
       if (params.D == 256) {
@@ -1602,6 +1630,17 @@ void sdpa_vector_fallback(
   }
 }
 
+// The split kernel divides by its chunk size and indexes both K and V
+// up to the key length. Leave empty products and shape errors to matmul.
+constexpr bool sdpa_vector_kv_lengths_ok(int keys, int values) {
+  return keys > 0 && keys == values;
+}
+
+static_assert(sdpa_vector_kv_lengths_ok(1, 1));
+static_assert(!sdpa_vector_kv_lengths_ok(0, 0));
+static_assert(!sdpa_vector_kv_lengths_ok(17, 16));
+static_assert(!sdpa_vector_kv_lengths_ok(16, 17));
+
 } // namespace
 
 bool supports_sdpa_vector(
@@ -1610,14 +1649,13 @@ bool supports_sdpa_vector(
     const array& v,
     bool has_arr_mask,
     bool output_logsumexp) {
-  if (output_logsumexp) {
+  if (output_logsumexp || !sdpa_vector_kv_lengths_ok(k.shape(2), v.shape(2))) {
     return false;
   }
 
   const int value_head_dim = v.shape(-1);
   const int query_head_dim = q.shape(-1);
   const int query_sequence_length = q.shape(2);
-  const int key_sequence_length = k.shape(2);
 
   // mlxcel: head_dim 256/288 (the head_dim > 128 models) are gated behind a
   // static env kill switch, default on. It lets token-identity and perf A/B
@@ -1640,8 +1678,7 @@ bool supports_sdpa_vector(
       query_sequence_length == 1 &&
       (q.dtype() == bfloat16 || q.dtype() == float16) &&
       q.shape(1) % k.shape(1) == 0) {
-    const int g = q.shape(1) / k.shape(1);
-    return g == 1 || g == 2 || g == 4 || g == 8;
+    return sdpa_decode_heads_per_block(q.shape(1) / k.shape(1)) != 0;
   }
 
   const bool supported_vector_config =
@@ -1705,7 +1742,15 @@ void sdpa_vector(
       return false;
     };
 
-    auto kv_copy_unless = [](const array& arr) {
+    // prepare_sdpa_input aligns the base pointer, but a padded KV row
+    // can still have an unaligned pitch. The newly routed 16:1 calls at
+    // head dim 512 have no vector fallback for such a view.
+    const bool align_decode =
+        q_pre.shape(3) == 512 && q_pre.shape(1) == 16LL * k_pre.shape(1);
+    auto kv_copy_unless = [align_decode](const array& arr) {
+      if (align_decode && !sdpa_decode_aligned(arr)) {
+        return false;
+      }
       // keys and values should be copied if:
       // - the last dimension is not contiguous
       // - the batch and head dim are not contiguous

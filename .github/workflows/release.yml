@@ -195,6 +195,38 @@ jobs:
             webui-bundle/mlxcel-webui-manifest.json
 
   # ============================================================================
+  # One-line installer script (issue #3918)
+  # ============================================================================
+  # `scripts/install.sh` detects the GPU stack and downloads the matching
+  # `mlxcel-linux-*` archives, so it ships next to them and must come from the
+  # same resolved commit as the build (source_ref). A hosted job so a
+  # self-hosted runner is never needed just to publish the script.
+  attach-install-script:
+    name: Attach install.sh to the release
+    needs: resolve-source
+    if: |
+      github.repository == 'lablup/mlxcel' && (
+        github.event_name == 'release' ||
+        (github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag != '')
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout the resolved source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ needs.resolve-source.outputs.sha }}
+      - name: Attach install.sh to the release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.event.release.tag_name || github.event.inputs.release_tag }}
+          files: |
+            scripts/install.sh
+
+  # ============================================================================
   # macOS ARM64 (Apple Silicon) build
   # ============================================================================
   build-macos:
@@ -846,6 +878,13 @@ jobs:
         run: cargo build --release --features cuda --locked
         # MLX_CUDA_ARCHITECTURES is inherited from the job env above.
 
+      - name: Check the glibc baseline
+        # Same limit as the x86_64 CUDA job: Ubuntu 24.04 (issue #4556).
+        if: hashFiles('scripts/ci/check_glibc_baseline.sh') != ''
+        run: |
+          scripts/ci/check_glibc_baseline.sh \
+            "$CARGO_TARGET_DIR/release/mlxcel" "$CARGO_TARGET_DIR/release/mlxcel-server"
+
       - name: Package binaries
         run: |
           set -euo pipefail
@@ -1003,7 +1042,13 @@ jobs:
 
       - name: Setup persistent cache paths (self-hosted)
         run: |
+          # Separate directories for the container build and for a pre-#4556
+          # source, which builds on the runner itself: C++ objects compiled
+          # against the runner's newer glibc must not reach a container build.
           CARGO_TARGET="$HOME/.cargo-target/mlxcel-cuda-x86_64"
+          if [ -f scripts/build_cuda_release_container.sh ]; then
+            CARGO_TARGET="$CARGO_TARGET-ubuntu2404"
+          fi
           mkdir -p "$CARGO_TARGET"
           echo "CARGO_TARGET_DIR=$CARGO_TARGET" >> $GITHUB_ENV
 
@@ -1080,7 +1125,19 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build release binaries
-        run: cargo build --release --features cuda --locked
+        # In an Ubuntu 24.04 container with the same CUDA minor, because the
+        # runner's Ubuntu 26.04 would make the binaries need glibc 2.43 (issue
+        # #4556). The target directory and the Rust toolchain are the runner's
+        # own, mounted at the same paths, so the steps below read the build tree
+        # as before. The smoke test runs outside the container, on the GPU.
+        # A source_ref older than the script builds on the runner, as it did.
+        run: |
+          if [ -f scripts/build_cuda_release_container.sh ]; then
+            scripts/build_cuda_release_container.sh
+          else
+            echo "::warning::this source predates the Ubuntu 24.04 build; its binaries may need the runner's glibc"
+            cargo build --release --features cuda --locked
+          fi
         # MLX_CUDA_ARCHITECTURES is inherited from the job env above.
         env:
           # Redistributable asset: pin the C++ bridge and Rust code to the
@@ -1090,6 +1147,14 @@ jobs:
           # SIGILL on older customer CPUs. Set MLXCEL_CXX_MARCH=none to omit.
           MLXCEL_CXX_MARCH: x86-64-v3
           RUSTFLAGS: "-C target-cpu=x86-64-v3"
+
+      - name: Check the glibc baseline
+        # The runner's own glibc hides a too-new symbol from the smoke test, so
+        # read what the binaries need. The limit is Ubuntu 24.04 (issue #4556).
+        if: hashFiles('scripts/ci/check_glibc_baseline.sh') != ''
+        run: |
+          scripts/ci/check_glibc_baseline.sh \
+            "$CARGO_TARGET_DIR/release/mlxcel" "$CARGO_TARGET_DIR/release/mlxcel-server"
 
       - name: Smoke test (10-token generate on GPU)
         run: |
@@ -1389,6 +1454,13 @@ jobs:
               exit 1
             fi
           done
+
+      - name: Check the glibc baseline
+        # Same limit as the x86_64 CUDA job: Ubuntu 24.04 (issue #4556).
+        if: hashFiles('scripts/ci/check_glibc_baseline.sh') != ''
+        run: |
+          scripts/ci/check_glibc_baseline.sh \
+            "$CARGO_TARGET_DIR/release/mlxcel" "$CARGO_TARGET_DIR/release/mlxcel-server"
 
       - name: Smoke test (generate on the GPU)
         env:

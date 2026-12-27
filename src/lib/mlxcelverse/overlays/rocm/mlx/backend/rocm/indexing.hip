@@ -1164,9 +1164,10 @@ void GatherAxis::eval_gpu(const std::vector<array>& inputs, array& out) {
       ? widen_index_to_int32(inputs[1], encoder, s)
       : inputs[1];
 
-  // mlxcelverse (lablup/mlxcel#4157): take_along_axis does not reject a
-  // non-empty take from a zero-length axis, and no index can be clamped into
-  // an empty axis, so the output is zero-filled instead of read from nowhere.
+  // mlxcelverse (lablup/mlxcel#4157): take_along_axis rejects a non-empty take
+  // from a zero-length axis when the op is built (ml-explore/mlx#5088). This
+  // is a backstop for a GatherAxis built another way: no index can be clamped
+  // into an empty axis, so the output is zero-filled.
   if (out.size() != 0 && src.shape(axis_) == 0) {
     array zero(0, out.dtype());
     encoder.add_temporary(zero);

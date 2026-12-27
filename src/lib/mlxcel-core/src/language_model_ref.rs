@@ -272,10 +272,6 @@ impl<M: LanguageModel + ?Sized> LanguageModel for &M {
         (**self).supports_batched_prefill()
     }
 
-    fn supports_cohort_last_row(&self) -> bool {
-        (**self).supports_cohort_last_row()
-    }
-
     fn supports_padded_cohort_prefill(&self) -> bool {
         (**self).supports_padded_cohort_prefill()
     }
@@ -437,6 +433,17 @@ impl<M: LanguageModel + ?Sized> LanguageModel for &M {
         mask: Option<&MlxArray>,
     ) -> Result<UniquePtr<MlxArray>, String> {
         (**self).try_forward_batched_with_ids(input_ids, seq_ids, batch_caches, mask)
+    }
+
+    fn forward_batched_last_rows(
+        &self,
+        input_ids: &MlxArray,
+        seq_ids: Option<&[SequenceId]>,
+        batch_caches: &mut [&mut [KVCache]],
+        mask: Option<&MlxArray>,
+        positions: &[usize],
+    ) -> Option<Result<UniquePtr<MlxArray>, String>> {
+        (**self).forward_batched_last_rows(input_ids, seq_ids, batch_caches, mask, positions)
     }
 
     fn forward_batched(

@@ -780,6 +780,11 @@ On the first signal the server logs `shutdown signal received: SIGTERM` (or
 | Drain hit `--shutdown-timeout` and aborted connections | `0` |
 | A second SIGTERM or SIGINT during the drain (`second shutdown signal; exiting without drain`) | `1` |
 
+On Linux the server takes both signals on a thread of its own and registers no
+handler, so a library that installs one, as NVRTC does while it compiles CUDA
+kernels, cannot change these outcomes. A signal during a compile waits for the
+compile, because the request that needs the kernel is drained like any other.
+
 A signal that arrives while the model is still loading is not lost: the server
 does not start serving once the load finishes and exits through the same worker
 join. Set the supervisor's grace period above `--shutdown-timeout` plus the

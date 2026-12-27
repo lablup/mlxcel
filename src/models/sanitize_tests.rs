@@ -779,11 +779,10 @@ fn load_and_sanitize_weights_converts_nvfp4_to_affine_by_default_where_not_nativ
 /// Review follow-up for issue #697: `weight_scale_2` must be a single-element
 /// per-tensor scalar (ModelOpt's convention). `item_f32` reinterprets a
 /// tensor's raw buffer without checking cardinality, so a malformed
-/// multi-element tensor must be caught and the triplet skipped, the same
-/// way the other malformed-shape guards in `repack_nvfp4_weights_to_quantized`
-/// fall back instead of reading garbage or throwing across the FFI boundary.
+/// multi-element tensor must fail the weight load on every backend instead of
+/// reading garbage or being mistaken for unavailable activation calibration.
 #[test]
-fn load_and_sanitize_weights_skips_nvfp4_triplet_with_non_scalar_weight_scale_2() {
+fn load_and_sanitize_weights_rejects_nvfp4_triplet_with_non_scalar_weight_scale_2() {
     let _env_guard = env_lock();
     let _nvfp4_env = EnvRestore::clear(NVFP4_REPACK_ENV_KEYS);
     let dir = temp_model_dir("gemma4_nvfp4_bad_scale2");
@@ -857,46 +856,16 @@ fn load_and_sanitize_weights_skips_nvfp4_triplet_with_non_scalar_weight_scale_2(
         ],
     );
 
-    let loaded = super::sanitize::load_and_sanitize_weights(&dir);
-    if !backend_runs_native_nvfp4(
-        "load_and_sanitize_weights_skips_nvfp4_triplet_with_non_scalar_weight_scale_2 (skip half)",
-    ) {
-        // Issue #1806: where NVFP4 cannot run, a layer that cannot be converted
-        // fails the load, naming the layer and the reason, instead of being
-        // left behind as packed NVFP4 that would abort at the first matmul.
-        let err = loaded
-            .err()
-            .expect("an unconvertible NVFP4 layer must fail the load on this backend");
-        assert!(
-            err.contains("language_model.model.layers.0.mlp.gate_proj"),
-            "the error must name the layer: {err}"
-        );
-        assert!(
-            err.contains("weight_scale_2"),
-            "the error must give the reason: {err}"
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
-        return;
-    }
-    let weights = loaded.unwrap();
-
-    // The malformed weight_scale_2 must be dropped, and the triplet must not
-    // be repacked into a quantized layout: it falls back exactly like the
-    // other malformed-shape guards in `repack_nvfp4_weights_to_quantized`.
-    let expected_scale2_key = "language_model.model.layers.0.mlp.gate_proj.weight_scale_2";
-    let expected_scales_key = "language_model.model.layers.0.mlp.gate_proj.scales";
-    let expected_global_scale_key = "language_model.model.layers.0.mlp.gate_proj.global_scale";
+    let err = super::sanitize::load_and_sanitize_weights(&dir)
+        .err()
+        .expect("malformed required weight metadata must fail the load");
     assert!(
-        !weights.contains_key(expected_scale2_key),
-        "orphaned weight_scale_2 must be removed even when malformed"
+        err.contains("language_model.model.layers.0.mlp.gate_proj"),
+        "the error must name the layer: {err}"
     );
     assert!(
-        !weights.contains_key(expected_scales_key),
-        "a non-scalar weight_scale_2 must prevent the quantized repack"
-    );
-    assert!(
-        !weights.contains_key(expected_global_scale_key),
-        "a non-scalar weight_scale_2 must not produce a global_scale sidecar"
+        err.contains("weight_scale_2"),
+        "the error must give the reason: {err}"
     );
 
     std::fs::remove_dir_all(&dir).unwrap();
@@ -2269,6 +2238,7 @@ fn a_compressed_tensors_nvfp4_checkpoint_loads_as_its_modelopt_twin() {
             "weight_packed",
             "weight_global_scale",
             "input_global_scale",
+            "input_scale",
             "weight_scale",
             "weight_scale_2",
         ] {
@@ -2305,6 +2275,40 @@ fn a_compressed_tensors_nvfp4_checkpoint_loads_as_its_modelopt_twin() {
     for dir in [modelopt, compressed, rescaled] {
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[test]
+fn compressed_tensors_static_activation_scale_is_inverted_by_the_text_loader() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if !backend_runs_native_nvfp4(
+        "compressed_tensors_static_activation_scale_is_inverted_by_the_text_loader",
+    ) {
+        return;
+    }
+    let _env_guard = env_lock();
+    let _nvfp4_env = EnvRestore::clear(NVFP4_REPACK_ENV_KEYS);
+    let dir = temp_model_dir("ct_nvfp4_static_activation");
+    write_compressed_tensors_linear_fixture(&dir, "nvfp4-pack-quantized", 4, 2.0);
+    let config_path = dir.join("config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    config["quantization_config"]["config_groups"]["group_0"]["input_activations"]["dynamic"] =
+        json!(false);
+    std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+    let base = "model.layers.0.mlp.gate_proj";
+    let weights = load_text_weights(&dir, None).unwrap();
+    assert!(!weights.contains_key(&format!("{base}.input_global_scale")));
+    let input_scale = weights
+        .get(&format!("{base}.input_scale"))
+        .expect("static calibration survives the production text loader");
+    assert_eq!(mlxcel_core::array_shape(input_scale), [1]);
+    assert_eq!(
+        mlxcel_core::utils::array_to_vec_f32(input_scale),
+        [1.0 / 37.5]
+    );
+    drop(weights);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Only a declared `nvfp4-pack-quantized` checkpoint with 4-bit group-16
@@ -2645,15 +2649,13 @@ fn nvfp4_device_transcode_matches_the_host_transcode_byte_for_byte() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _env = env_lock();
     // 16 rows of 256 elements: 16 blocks a row, so the 256 scale bytes cover
-    // every E4M3 code. 0xFF (negative NaN) is the one code the host round
-    // trip rewrites, to the canonical NaN 0x7F; it is checked on its own.
+    // every finite E4M3 code. The two NaN encodings are replaced because
+    // malformed weight scales are now refused before either transcode.
     let (out, packed) = (16i32, 128usize);
     let weight: Vec<u8> = (0..out as usize * packed)
         .map(|i| (i as u32).wrapping_mul(2_654_435_761).to_le_bytes()[3])
         .collect();
-    let scales: Vec<u8> = (0..=255u8)
-        .map(|b| if b == 0xFF { 0x7E } else { b })
-        .collect();
+    let scales: Vec<u8> = (0..=255u8).map(|b| b & 0x7e).collect();
     let bytes = |weights: &WeightMap, key: &str| {
         let array = weights.get(key).unwrap_or_else(|| panic!("missing {key}"));
         mlxcel_core::eval(array);
@@ -2693,14 +2695,22 @@ fn nvfp4_device_transcode_matches_the_host_transcode_byte_for_byte() {
         );
     }
 
-    // The negative NaN code stays as stored on the device route; the host
-    // round trip canonicalizes it. Both decode to NaN.
-    let nan_scales = vec![0xFFu8; 16];
-    let nan_weight = vec![0x21u8; 16 * 8];
-    let device = repacked_nvfp4_triplet(&nan_weight, &nan_scales, 16, true);
-    let host = repacked_nvfp4_triplet(&nan_weight, &nan_scales, 16, false);
-    assert_eq!(bytes(&device, "layer.scales").2, vec![0xFF; 16]);
-    assert_eq!(bytes(&host, "layer.scales").2, vec![0x7F; 16]);
+    let mut invalid = WeightMap::new();
+    invalid.insert(
+        "layer.weight".into(),
+        mlxcel_core::from_bytes(&[0x21u8; 16 * 8], &[16, 8], dtype::UINT8),
+    );
+    invalid.insert(
+        "layer.weight_scale".into(),
+        mlxcel_core::from_bytes(&[0xffu8; 16], &[16, 1], dtype::UINT8),
+    );
+    invalid.insert(
+        "layer.weight_scale_2".into(),
+        mlxcel_core::from_slice_f32(&[0.37], &[]),
+    );
+    let error = super::sanitize::sanitize_modelopt_nvfp4_weights(&mut invalid, None)
+        .expect_err("an E4M3 NaN block scale must fail the weight load");
+    assert!(error.contains("layer.weight_scale"), "{error}");
 }
 
 /// The device route is taken for a canonical `uint8` scale triplet and
@@ -2775,7 +2785,8 @@ fn dense_attention_quant_mode_parses_only_the_two_block_float_modes() {
 /// turns it off.
 #[test]
 fn w4a4_mlp_is_on_by_default_on_sm100_only() {
-    use super::sanitize::w4a4_mlp_switch;
+    use super::sanitize::{w4a4_mlp_switch, w4a4_mlp_switch_with_global};
+    use mlxcel_core::fp4_policy::{Fp4Mode, Fp4ModeSetting, Fp4ModeSource};
     assert!(w4a4_mlp_switch(None, Some((10, 0))));
     assert!(w4a4_mlp_switch(None, Some((10, 3))));
     assert!(w4a4_mlp_switch(Some("1"), Some((10, 0))));
@@ -2787,6 +2798,30 @@ fn w4a4_mlp_is_on_by_default_on_sm100_only() {
     assert!(!w4a4_mlp_switch(None, Some((9, 0))));
     assert!(!w4a4_mlp_switch(Some("1"), Some((12, 1))));
     assert!(!w4a4_mlp_switch(None, None));
+
+    let setting = |mode, source| Fp4ModeSetting { mode, source };
+    assert!(
+        w4a4_mlp_switch_with_global(
+            setting(Fp4Mode::W4a4, Fp4ModeSource::Environment),
+            false,
+            Some((10, 0)),
+        ),
+        "global W4A4 bypasses the legacy off switch on a compatible backend"
+    );
+    for global in [
+        setting(Fp4Mode::W4a16, Fp4ModeSource::Environment),
+        setting(Fp4Mode::W4a4, Fp4ModeSource::Invalid),
+    ] {
+        assert!(!w4a4_mlp_switch_with_global(global, true, Some((10, 0))));
+    }
+    assert!(
+        !w4a4_mlp_switch_with_global(
+            setting(Fp4Mode::W4a4, Fp4ModeSource::Environment),
+            true,
+            Some((12, 1)),
+        ),
+        "a global request cannot bypass an incompatible kernel target"
+    );
 }
 
 /// Issue #3239: both bf16-to-f16 funnels (`load_text_weights` and the VLM

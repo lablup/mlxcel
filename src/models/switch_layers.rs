@@ -29,6 +29,14 @@ use mlxcel_core::utils::slice_axis;
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, dtype};
 
+#[path = "switch_layers_materialize.rs"]
+mod materialize;
+pub(crate) use materialize::{
+    build_with_stacked_experts, eval_stacked_planes, expert_key_layer, finish_stack_cache,
+    materialize_stacked_plane, stack_experts_in_range, will_stack_experts, with_model_stack_cache,
+    with_owned_stack_cache, with_stack_cache,
+};
+
 /// Whether the fused single-token decode-MoE kernel (#268) is enabled.
 ///
 /// Default-on as of #282: across the validated MoE set the kernel stays within
@@ -227,8 +235,8 @@ pub(crate) fn fused_moe_max_dff_from(env: Option<&str>, metal_available: bool) -
         })
 }
 
-/// The opt-in numeric mode of the fused NVFP4 MoE primitive,
-/// `MLXCEL_FUSED_MOE_NVFP4`.
+/// The numeric mode of the fused NVFP4 MoE primitive after applying the
+/// process-wide `MLXCEL_FP4_MODE` override to `MLXCEL_FUSED_MOE_NVFP4`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FusedMoeNvfp4Mode {
     /// Unset, `0`, or an unknown value: the experts keep the W4A16
@@ -262,16 +270,38 @@ pub(crate) fn fused_moe_nvfp4_mode_from(value: Option<&str>) -> (FusedMoeNvfp4Mo
     }
 }
 
-/// `MLXCEL_FUSED_MOE_NVFP4`, read once. The only reader of the variable.
+/// Apply the process-wide FP4 mode to the legacy fused-MoE switch.
+///
+/// Used by: [`fused_moe_nvfp4_mode`] and precedence table tests.
+pub(crate) fn fused_moe_nvfp4_mode_with_global(
+    global: mlxcel_core::fp4_policy::Fp4ModeSetting,
+    legacy: Option<&str>,
+) -> (FusedMoeNvfp4Mode, bool) {
+    let (legacy, unknown) = fused_moe_nvfp4_mode_from(legacy);
+    let enabled = global.apply_to_legacy(legacy == FusedMoeNvfp4Mode::W4a4);
+    (
+        if enabled {
+            FusedMoeNvfp4Mode::W4a4
+        } else {
+            FusedMoeNvfp4Mode::Off
+        },
+        unknown,
+    )
+}
+
+/// The environment settings are read once. Device and backend capability are
+/// intentionally resolved separately on every call.
 pub(crate) fn fused_moe_nvfp4_mode() -> FusedMoeNvfp4Mode {
     static MODE: std::sync::OnceLock<FusedMoeNvfp4Mode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
         let value = std::env::var("MLXCEL_FUSED_MOE_NVFP4").ok();
-        let (mode, unknown) = fused_moe_nvfp4_mode_from(value.as_deref());
+        let (mode, unknown) = fused_moe_nvfp4_mode_with_global(
+            mlxcel_core::fp4_policy::fp4_mode(),
+            value.as_deref(),
+        );
         if unknown {
             eprintln!(
-                "MLXCEL_FUSED_MOE_NVFP4={:?} is not one of `0` or `w4a4`; the fused NVFP4 MoE \
-                 primitive stays off",
+                "MLXCEL_FUSED_MOE_NVFP4={:?} is not one of `0` or `w4a4`; ignoring the legacy setting",
                 value.unwrap_or_default()
             );
         }
@@ -296,26 +326,26 @@ pub(crate) fn fused_moe_nvfp4_backend_from(
     FusedMoeNvfp4Backend::CudaSm12x
 }
 
-/// Whether Gemma 4's NVFP4 experts run through the fused primitive in this
-/// process. Decided once from `MLXCEL_FUSED_MOE_NVFP4`, the live device and
-/// `mlxcel_core::fused_moe_nvfp4_available()`, and logged in one line when
-/// the flag is set, since the flag changes the output numerics.
+/// Whether Gemma 4's NVFP4 experts run through the fused primitive on the
+/// live device. Environment parsing is process-wide, while device capability
+/// is deliberately resolved on every call so a prior device or checkpoint
+/// cannot leak its selection. The current CUDA capability helper reports GPU
+/// 0; per-device dispatch belongs to #4537.
 ///
 /// Used by: the ModelOpt NVFP4 repack and Gemma 4 expert stacking
 /// (`src/models/sanitize.rs`, to keep the experts' `input_scale`), and
-/// `gemma4::Experts` (`from_weights` and `forward`)
+/// `gemma4::Experts` (`from_weights`)
 pub fn fused_moe_nvfp4_backend() -> FusedMoeNvfp4Backend {
-    static BACKEND: std::sync::OnceLock<FusedMoeNvfp4Backend> = std::sync::OnceLock::new();
-    *BACKEND.get_or_init(|| {
-        let mode = fused_moe_nvfp4_mode();
-        let cc = mlxcel_core::cuda_arch::cuda_compute_capability();
-        let backend =
-            fused_moe_nvfp4_backend_from(mode, cc, mlxcel_core::fused_moe_nvfp4_available);
-        if mode != FusedMoeNvfp4Mode::Off {
+    let mode = fused_moe_nvfp4_mode();
+    let cc = mlxcel_core::cuda_arch::cuda_compute_capability();
+    let backend = fused_moe_nvfp4_backend_from(mode, cc, mlxcel_core::fused_moe_nvfp4_available);
+    if mode != FusedMoeNvfp4Mode::Off {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
             eprintln!("{}", fused_moe_nvfp4_log_line(mode, cc, backend));
-        }
-        backend
-    })
+        });
+    }
+    backend
 }
 
 /// The startup line [`fused_moe_nvfp4_backend`] logs: the selected backend,
@@ -1570,8 +1600,10 @@ fn resolve_mode<'a>(
 /// `experts.{e}.{proj}.{leaf}`, in order. `global_scale` is the ModelOpt
 /// `weight_scale_2` sidecar the NVFP4 repack leaves on each expert plane
 /// (issue #2351); [`stack_expert_leaf`] stores it under
-/// [`INV_GLOBAL_SCALE_LEAF`].
-pub(crate) const EXPERT_PLANE_LEAVES: [&str; 4] = ["weight", "scales", "biases", "global_scale"];
+/// [`INV_GLOBAL_SCALE_LEAF`]. `input_scale` is optional static activation
+/// calibration and is flattened into an expert-order f32 vector.
+pub(crate) const EXPERT_PLANE_LEAVES: [&str; 5] =
+    ["weight", "scales", "biases", "global_scale", "input_scale"];
 
 /// Stack one leaf of every expert's projection into a `[num_experts, ...]`
 /// tensor and name the key it belongs under, so the family stacking loops
@@ -1592,7 +1624,7 @@ pub(crate) fn stack_expert_leaf(
     parts: &[*const MlxArray],
 ) -> (&'static str, UniquePtr<MlxArray>) {
     match leaf {
-        "global_scale" => {
+        "global_scale" | "input_scale" => {
             let flat: Vec<UniquePtr<MlxArray>> = parts
                 .iter()
                 .map(|p| {
@@ -1605,10 +1637,12 @@ pub(crate) fn stack_expert_leaf(
                 .iter()
                 .map(|a| a.as_ref().expect("reshape returns an array"))
                 .collect();
-            (
-                INV_GLOBAL_SCALE_LEAF,
-                mlxcel_core::concatenate_many(&refs, 0),
-            )
+            let output = if leaf == "global_scale" {
+                INV_GLOBAL_SCALE_LEAF
+            } else {
+                "input_scale"
+            };
+            (output, mlxcel_core::concatenate_many(&refs, 0))
         }
         "weight" => ("weight", mlxcel_core::stack(parts, 0)),
         "scales" => ("scales", mlxcel_core::stack(parts, 0)),
@@ -1624,7 +1658,7 @@ pub(crate) fn stack_expert_leaf(
 /// the first part is the reference, and `key(e)` names expert `e`'s tensor in
 /// the error.
 ///
-/// Used by: [`drain_numbered_expert_planes`],
+/// Used by: [`drain_numbered_expert_planes_tracked`],
 /// [`stack_individual_experts_with_count`], and the family-local expert
 /// stacking in DeepSeek-V3, Mistral4, PhiMoE, OLMoE, MiMo-V2 and Mellum
 /// (issue #3320)
@@ -1653,6 +1687,38 @@ pub(crate) fn refuse_mismatched_expert_parts(
     Ok(())
 }
 
+/// Static activation calibration is optional. Return false for a partial,
+/// non-scalar, non-finite or wholly-zero expert bank so callers drop only the
+/// calibration and keep otherwise valid W4A16 weights. Zero entries inside a
+/// bank are allowed: calibration may never have routed tokens to that expert.
+pub(crate) fn expert_input_scale_bank_usable(parts: &[(usize, &MlxArray)], experts: usize) -> bool {
+    use mlxcel_core::dtype::{BFLOAT16, FLOAT16, FLOAT32};
+    if parts.len() != experts || parts.iter().enumerate().any(|(slot, (e, _))| slot != *e) {
+        return false;
+    }
+    if parts.iter().any(|(_, part)| {
+        mlxcel_core::array_size(part) != 1
+            || !matches!(mlxcel_core::array_dtype(part), FLOAT16 | BFLOAT16 | FLOAT32)
+    }) {
+        return false;
+    }
+    let scalars: Vec<UniquePtr<MlxArray>> = parts
+        .iter()
+        .map(|(_, part)| mlxcel_core::reshape(&mlxcel_core::astype(part, FLOAT32), &[1]))
+        .collect();
+    let refs: Vec<&MlxArray> = scalars
+        .iter()
+        .map(|scalar| scalar.as_ref().expect("scale is non-null"))
+        .collect();
+    let bank = mlxcel_core::concatenate_many(&refs, 0);
+    mlxcel_core::eval(&bank);
+    let values = mlxcel_core::utils::array_to_vec_f32(&bank);
+    values
+        .iter()
+        .all(|value| value.is_finite() && *value >= 0.0)
+        && values.iter().any(|value| *value > 0.0)
+}
+
 /// Drain the numbered per-expert planes `{experts_root}.{e}.{src_proj}.{leaf}`
 /// (`e` from 0 until an expert has no `weight`) out of `weights` and insert
 /// each leaf, stacked over the experts, under `{stacked_prefix}.{leaf}`. A
@@ -1673,17 +1739,42 @@ pub(crate) fn refuse_mismatched_expert_parts(
 /// length instead of aborting, and `SwitchLinear` refuses that. On `Err` the
 /// drained planes are dropped; the load is failing anyway.
 ///
+/// On a CUDA GPU every stacked leaf is evaluated before this returns, which
+/// frees its per-expert sources ([`materialize_stacked_plane`], issue #4211);
+/// a failed evaluation is an `Err` naming the stacked key. The caller owns
+/// the flag across projections so partial failures also trigger cleanup.
+///
 /// Used by: the MoE stacking passes of Qwen3.5 (`qwen3_5::sanitize_weights`)
-/// and Qwen3-Next (`Qwen3NextModel::sanitize_weights`), Nemotron-H
-/// (`NemotronHModel::sanitize_weights`), Gemma 4's
+/// and Qwen3-Next (`Qwen3NextModel::sanitize_weights`), Gemma 4's
 /// `stack_gemma4_per_expert_planes` (`src/models/sanitize.rs`), ERNIE 4.5 text
 /// (`Ernie45MoeModel::prepare_checkpoint_weights`), Kolibri-1 (`kolibri1_weights::sanitize_weights`),
 /// Flint, and Raon1Mini's ModelOpt NVFP4 experts (`raon1_mini_quant::sanitize_export`)
-pub(crate) fn drain_numbered_expert_planes(
+pub(crate) fn drain_numbered_expert_planes_tracked(
     weights: &mut WeightMap,
     experts_root: &str,
     src_proj: &str,
     stacked_prefix: &str,
+    materialized: &mut bool,
+) -> Result<(), String> {
+    drain_expert_bank(
+        weights,
+        experts_root,
+        src_proj,
+        stacked_prefix,
+        materialized,
+        None,
+    )
+}
+
+/// Qwen and Nemotron-H float switch layers lack a count check. Refuse a
+/// partial bank before evaluating it, while allowing absent projection aliases.
+pub(crate) fn drain_expert_bank(
+    weights: &mut WeightMap,
+    experts_root: &str,
+    src_proj: &str,
+    stacked_prefix: &str,
+    materialized: &mut bool,
+    expected: Option<usize>,
 ) -> Result<(), String> {
     let mut planes: [Vec<(usize, UniquePtr<MlxArray>)>; EXPERT_PLANE_LEAVES.len()] =
         Default::default();
@@ -1699,6 +1790,20 @@ pub(crate) fn drain_numbered_expert_planes(
         }
         expert += 1;
     }
+    if let Some(count) = expected
+        && expert != 0
+        && expert != count
+    {
+        let index = expert.min(count);
+        let problem = if expert < count {
+            "missing"
+        } else {
+            "unexpected"
+        };
+        return Err(format!(
+            "{problem} {experts_root}.{index}.{src_proj}.weight: expected {count} experts, found {expert} contiguous weights"
+        ));
+    }
     let mut stacked_leaves = Vec::with_capacity(EXPERT_PLANE_LEAVES.len());
     for (leaf, parts) in EXPERT_PLANE_LEAVES.iter().zip(&planes) {
         if parts.is_empty() {
@@ -1708,7 +1813,23 @@ pub(crate) fn drain_numbered_expert_planes(
             .iter()
             .map(|(e, part)| (*e, part.as_ref().expect("weight map holds no null handles")))
             .collect();
-        if *leaf != "global_scale" {
+        // Never compact a sparse sidecar: row e must belong to expert e.
+        // A leaf absent on every expert is optional (e.g. bias-free packs).
+        if *leaf == "input_scale" && !expert_input_scale_bank_usable(&borrowed, expert) {
+            continue;
+        }
+        if expected.is_some() && parts.len() != expert {
+            let missing = parts
+                .iter()
+                .enumerate()
+                .position(|(i, (e, _))| i != *e)
+                .unwrap_or(parts.len());
+            return Err(format!(
+                "missing {experts_root}.{missing}.{src_proj}.{leaf}: expected {expert} entries, found {}",
+                parts.len()
+            ));
+        }
+        if !matches!(*leaf, "global_scale" | "input_scale") {
             refuse_mismatched_expert_parts(&borrowed, |e| {
                 format!("{experts_root}.{e}.{src_proj}.{leaf}")
             })?;
@@ -1719,10 +1840,32 @@ pub(crate) fn drain_numbered_expert_planes(
             .collect();
         stacked_leaves.push(stack_expert_leaf(leaf, &ptrs));
     }
+    // The stacks hold their own handles. With these gone, evaluating a stack
+    // frees its sources before the next leaf is read.
+    drop(planes);
     for (leaf, stacked) in stacked_leaves {
-        weights.insert(format!("{stacked_prefix}.{leaf}"), stacked);
+        let key = format!("{stacked_prefix}.{leaf}");
+        materialize_stacked_plane(&key, &stacked, materialized)?;
+        weights.insert(key, stacked);
     }
     Ok(())
+}
+
+// Keep the same single-projection fixture callable against the upstream tree.
+#[cfg(test)]
+pub(crate) fn drain_numbered_expert_planes(
+    weights: &mut WeightMap,
+    experts_root: &str,
+    src_proj: &str,
+    stacked_prefix: &str,
+) -> Result<(), String> {
+    drain_numbered_expert_planes_tracked(
+        weights,
+        experts_root,
+        src_proj,
+        stacked_prefix,
+        &mut false,
+    )
 }
 
 /// Multiply a gathered expert output by the selected experts' global scales.
@@ -1778,6 +1921,11 @@ fn apply_expert_global_scale(
 /// `gather_qmm`/`gather_mm` at inference). Pass `None` to skip the check (the
 /// generic MoE loaders below do not have an expected count to check against).
 ///
+/// The stacks come back lazy on every backend. The caller keeps `weights`, so
+/// evaluating them here would hold a second copy of every expert until that map
+/// is dropped; a loader that owns the map runs [`build_with_stacked_experts`]
+/// first and never gets here on a CUDA GPU (issue #4211).
+///
 /// The expert leaf name comes from the `{proj}` segment of the prefix, so a
 /// caller that passes overridden leaf names (e.g. Mixtral's `w1`/`w2`/`w3` via
 /// `SwitchGLU::from_weights_with_proj_names`) loads from the matching expert
@@ -1824,17 +1972,27 @@ pub(crate) fn stack_individual_experts(
         ..
     } = parts;
 
-    if let Some(expected) = expected_experts
-        && found < expected
-    {
-        return Err(format!(
+    refuse_truncated_experts(prefix, found, expected_experts)?;
+
+    Ok(Some((weight, scales, biases)))
+}
+
+/// Refuse a per-expert plane that stops short of the declared expert count.
+///
+/// Used by: [`stack_individual_experts`], [`build_with_stacked_experts`]
+fn refuse_truncated_experts(
+    prefix: &str,
+    found: usize,
+    expected_experts: Option<usize>,
+) -> Result<(), String> {
+    match expected_experts {
+        Some(expected) if found < expected => Err(format!(
             "{prefix}: checkpoint provides only {found} of the {expected} experts declared \
              by the model config (stacked contiguously from index 0 until the first gap); \
              refusing to load a truncated MoE layer"
-        ));
+        )),
+        _ => Ok(()),
     }
-
-    Ok(Some((weight, scales, biases)))
 }
 
 /// [`stack_individual_experts`] for `SwitchLinear`'s own loader, which also
@@ -2053,7 +2211,7 @@ impl SwitchGLU {
     /// `up_proj` take `hidden`, `down_proj` takes `intermediate`. `prefix` is
     /// the `switch_mlp` key the stacks were loaded from.
     ///
-    /// Used by: Flint, GraniteMoe, Omoikane, Raon1Mini (`RaonMoe::check_input_widths`)
+    /// Used by: Flint, Omoikane, Raon1Mini (`RaonMoe::check_input_widths`)
     pub fn check_input_widths(
         &self,
         prefix: &str,
@@ -2074,7 +2232,7 @@ impl SwitchGLU {
     /// count. `leaves` are the projection names under `prefix`, in gate, up,
     /// down order; the error names the tensor and both shapes.
     ///
-    /// Used by: Mixtral
+    /// Used by: Mixtral, GraniteMoe
     pub(crate) fn check_shapes(
         &self,
         prefix: &str,
@@ -2109,9 +2267,33 @@ impl SwitchGLU {
         Ok(())
     }
 
+    /// Refuse a bank with fewer experts than the config declares. A numbered
+    /// bank stops at (or skips) a missing weight, and the gather does not range
+    /// check the ids the router picks. Checks every projection, including lazy
+    /// stacks that bypass CUDA materialization. Surplus experts are accepted,
+    /// as in [`refuse_truncated_experts`]: the router never picks them.
+    ///
+    /// Used by: Qwen3-VL-MoE, Qwen2-MoE, Qwen3-MoE, Cohere2Moe, MiniCPM5-MoE,
+    /// LLaDA2-MoE, Jamba, DBRX, OLMoE, PhiMoE, Dots1, LongCat-Flash, Kimi Linear
+    pub(crate) fn check_expert_count(&self, prefix: &str, expected: usize) -> Result<(), String> {
+        for (proj, leaf) in
+            self.projections()
+                .into_iter()
+                .zip(["gate_proj", "up_proj", "down_proj"])
+        {
+            let found = usize::try_from(proj.logical_shape()[0]).unwrap_or(0);
+            if found < expected {
+                return Err(format!(
+                    "{prefix}.{leaf}.weight: expected {expected} experts, found {found}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// The number of experts in the gate projection's stack.
     ///
-    /// Used by: [`Self::check_shapes`], Mixtral
+    /// Used by: [`Self::check_shapes`], Mixtral, GraniteMoe
     pub(crate) fn num_experts(&self) -> i32 {
         self.gate_proj.logical_shape()[0]
     }

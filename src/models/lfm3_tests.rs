@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 const PUBLISHED: &str = include_str!("../../tests/fixtures/lfm3/config.json");
 
-fn tiny_config() -> Value {
+pub(crate) fn tiny_config() -> Value {
     json!({"model_type":"lfm3","hidden_size":16,"num_attention_heads":2,"num_key_value_heads":1,
         "num_hidden_layers":4,"vocab_size":32,"intermediate_size":24,"sliding_window":16,
         "layer_types":["conv","conv","full_attention","sliding_attention"],"conv_L_cache":3})
@@ -122,7 +122,7 @@ fn int8_snapshot_round_trips_and_uncarried_modes_skip_donation() {
     assert!(model.snapshot_sequence_state(seq, 3).is_none());
 }
 
-fn weights(converted: bool) -> WeightMap {
+pub(crate) fn weights(converted: bool) -> WeightMap {
     let mut rng = Rng::new(3206);
     let mut map = WeightMap::new();
     let mut add = |key: String, shape: &[i32]| {
@@ -571,7 +571,7 @@ fn validates_large_layer_schedule_and_rope_boundaries() {
 /// set mask isolates a later question exactly. With two or more layers the
 /// state is a communication channel by design (`(q < s) | (k < s) |
 /// (g[q] == g[k])`), which is upstream's own behavior.
-fn single_full_config() -> Value {
+pub(crate) fn single_full_config() -> Value {
     let mut config = tiny_config();
     config["num_hidden_layers"] = json!(1);
     config["layer_types"] = json!(["full_attention"]);
@@ -579,7 +579,7 @@ fn single_full_config() -> Value {
 }
 
 /// Weights for [`single_full_config`]: one attention block.
-fn single_full_weights() -> WeightMap {
+pub(crate) fn single_full_weights() -> WeightMap {
     full_layer_weights(1)
 }
 

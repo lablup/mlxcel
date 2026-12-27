@@ -94,16 +94,17 @@ fn an_out_of_range_take_along_axis_returns_the_clamped_columns() {
     assert_eq!(got, want);
 }
 
-/// A non-empty `take_along_axis` from a zero-length axis has no element to
-/// clamp to, so it comes back zero-filled instead of read from nowhere.
+/// MLX rejects a non-empty `take_along_axis` from a zero-length axis when the
+/// op is built (ml-explore/mlx#5088), and the bridge function is infallible, so
+/// that case cannot be asserted here. A take with no indices stays valid and
+/// returns an empty array.
 #[test]
-fn a_take_along_an_empty_axis_is_zero_filled() {
+fn an_empty_take_along_an_empty_axis_is_empty() {
     let src = ffi::from_slice_f32(&[], &[2, 0]);
-    let idx = ffi::from_slice_i32(&[0, 3], &[2, 1]);
-    assert_eq!(
-        evaluated(&ffi::take_along_axis(&src, &idx, 1)),
-        vec![0.0, 0.0]
-    );
+    let idx = ffi::from_slice_i32(&[], &[2, 0]);
+    let got = ffi::take_along_axis(&src, &idx, 1);
+    assert_eq!(ffi::array_shape(&got), vec![2, 0]);
+    assert_eq!(evaluated(&got), Vec::<f32>::new());
 }
 
 fn zeros() -> cxx::UniquePtr<ffi::MlxArray> {

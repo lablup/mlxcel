@@ -124,6 +124,13 @@
 //! - **I8, cancellation.** A cancelled row is not interrupted mid-round; the
 //!   round leaves its state consistent (I1) and `finalize_completed` finishes
 //!   it after the tick.
+//! - **I9, block budget.** The tick's reservation
+//!   ([`BatchScheduler::reserve_decode_step_blocks`]) checks room for one
+//!   position per row but holds nothing, and a paged write that finds no block
+//!   panics. A verify round therefore runs only with room for its whole block
+//!   plus one position for every row still to run this tick, so each of those
+//!   rows, and the plain step a refused round falls back to, finds its block
+//!   (#4456).
 //!
 //! ## Verify-width warmup
 //!
@@ -150,7 +157,7 @@ use mlxcel_core::speculative::full_model_drafter::{
 };
 use mlxcel_core::speculative::prompt_lookup_drafter::PromptLookupDrafter;
 
-use super::block_reclaim::PagedBlockReclaimer;
+use super::block_reclaim::{PagedBlockReclaimer, decode_block_need};
 use super::*;
 use crate::server::model_provider::SpeculativeStats;
 use crate::server::speculative_dispatch::TokenOnlyRounds;
@@ -636,8 +643,9 @@ impl BatchScheduler {
             self.dispatch_sync_decode(&plain);
         }
         let verified = !proposing.is_empty();
-        for (id, draft) in proposing {
-            self.run_prompt_lookup_round(id, &draft);
+        let ids: Vec<SequenceId> = proposing.iter().map(|&(id, _)| id).collect();
+        for (at, (id, draft)) in proposing.iter().enumerate() {
+            self.run_prompt_lookup_round(*id, draft, &ids[at + 1..]);
         }
         if !verified {
             let _decode_budget = mlxcel_core::DecodeCommandBufferBudget::enter();
@@ -686,8 +694,10 @@ impl BatchScheduler {
         self.batch_observability.record_lookahead_step();
     }
 
-    /// One verify round for row `id` on `draft` (see the module docs).
-    fn run_prompt_lookup_round(&mut self, id: SequenceId, draft: &[i32]) {
+    /// One verify round for row `id` on `draft` (see the module docs). `rest`
+    /// is the rows of this tick that run after it, whose blocks the round
+    /// must leave (I9).
+    fn run_prompt_lookup_round(&mut self, id: SequenceId, draft: &[i32], rest: &[SequenceId]) {
         // A --max-kv-size trim runs before the verify forward, as before a
         // step.
         let retention = self
@@ -696,11 +706,12 @@ impl BatchScheduler {
             .map(|seq| seq.retention)
             .unwrap_or_default();
         self.enforce_max_kv_size_for(id, retention);
-        // The decode reservation covers one position per row; a verify block
-        // that would need a paged block the budget cannot give decodes the
+        // I9: a verify block that would need a paged block the budget cannot
+        // give, or one a later row of this tick was counted for, decodes the
         // row plainly instead of reclaiming for speculative work.
         let width = draft.len() + 1;
-        if !self.has_room(&self.blocks_to_append(id, width)) {
+        let need = self.blocks_to_append(id, width) + decode_block_need(self, rest, 1);
+        if !self.has_room(&need) {
             self.retract_prompt_lookup(&[(id, draft.to_vec())]);
             self.decode_single_step(id);
             return;

@@ -80,6 +80,17 @@ fn rewrite_qwen3_vl_weight_key_rewrites_language_and_visual_prefixes() {
 }
 
 #[test]
+fn rewrite_qwen3_vl_weight_key_preserves_numbered_experts() {
+    for leaf in ["weight", "scales", "biases", "global_scale"] {
+        let bank = format!("layers.0.mlp.experts.3.up_proj.{leaf}");
+        assert_eq!(
+            rewrite_qwen3_vl_weight_key(format!("model.language_model.{bank}"), true),
+            format!("model.{bank}")
+        );
+    }
+}
+
+#[test]
 fn rewrite_qwen3_vl_weight_key_sanitizes_moe_expert_weights() {
     assert_eq!(
         rewrite_qwen3_vl_weight_key(

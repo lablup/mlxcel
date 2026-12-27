@@ -269,8 +269,10 @@ pub fn resolve_http_threads(requested: i64, n_parallel: usize) -> usize {
 ///
 /// The runtime is built by the two binary entry points BEFORE any model work,
 /// so `--threads-http` takes effect for the whole process rather than only for
-/// the accept loop.
+/// the accept loop. It also starts the thread that takes the signals `main`
+/// blocked, so none stays pending once the runtime does work.
 pub fn build_http_runtime(worker_threads: usize) -> std::io::Result<tokio::runtime::Runtime> {
+    super::stop_signals::start_receiver()?;
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(worker_threads.max(1))
         .thread_name("mlxcel-http")

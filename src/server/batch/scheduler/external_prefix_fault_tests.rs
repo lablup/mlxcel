@@ -185,6 +185,76 @@ fn a_restore_past_its_deadline_falls_back_and_its_late_completion_is_dropped() {
 }
 
 #[test]
+fn a_ready_restore_cancelled_before_the_poll_attaches_nothing() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let dir = crate::distributed::external_prefix::private_tempdir();
+    let (_, reader_prompt) = publish_two_chunks(dir.path());
+    let mut b = process(dir.path());
+    let metrics = runtime(&b).metrics.clone();
+
+    let (_rx, cancelled) = submit(&mut b, &reader_prompt, 4);
+    assert_eq!(b.external_prefix_parked(), 1, "parked, not queued");
+    assert!(b.external_prefix_reserved_blocks() > 0);
+    // The read finishes in time and its completion waits for the scheduler.
+    // Only a Ready completion still holds staging.
+    assert!(runtime(&b).worker.drain(WAIT));
+    assert_eq!(runtime(&b).worker.pending_reads(), 1);
+    assert!(runtime(&b).worker.staging().used() > 0);
+
+    // The client goes away before the scheduler takes the completion.
+    cancelled.store(true, Ordering::Relaxed);
+    tick(&mut b);
+    assert_eq!(metrics.fallbacks(FallbackReason::Cancelled), 1);
+    assert_eq!(loaded(&metrics.restores_total), 0);
+    assert_eq!(loaded(&metrics.tokens_adopted_total), 0);
+    let last = metrics.last_frontiers();
+    assert_eq!((last.verified, last.attached), (2 * CHUNK, 0));
+    // Its request was still parked, so the completion is not a late one.
+    assert_eq!(loaded(&metrics.late_completions_total), 0);
+    assert_eq!(runtime(&b).worker.pending_reads(), 0);
+    assert!(idle(&b), "the cancelled request left the queue");
+    assert_eq!(temp_files(dir.path()), 0);
+    assert_baseline(&mut b);
+}
+
+#[test]
+fn a_ready_restore_past_its_deadline_at_the_poll_prefills_cold() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let dir = crate::distributed::external_prefix::private_tempdir();
+    let (_, reader_prompt) = publish_two_chunks(dir.path());
+    let mut b = process(dir.path());
+    let metrics = runtime(&b).metrics.clone();
+
+    let (rx, _) = submit(&mut b, &reader_prompt, 8);
+    assert_eq!(b.external_prefix_parked(), 1, "parked, not queued");
+    assert!(b.external_prefix_reserved_blocks() > 0);
+    // The read finishes in time and its completion waits for the scheduler.
+    // Only a Ready completion still holds staging.
+    assert!(runtime(&b).worker.drain(WAIT));
+    assert_eq!(runtime(&b).worker.pending_reads(), 1);
+    assert!(runtime(&b).worker.staging().used() > 0);
+
+    // The deadline passes before the scheduler takes the completion.
+    b.external_prefix.as_mut().unwrap().parked[0].deadline = Instant::now();
+    let result = finish(&mut b, &rx).expect("the request prefills cold");
+    assert_eq!(metrics.fallbacks(FallbackReason::Timeout), 1);
+    assert_eq!(loaded(&metrics.restores_total), 0);
+    assert_eq!(loaded(&metrics.tokens_adopted_total), 0);
+    let last = metrics.last_frontiers();
+    assert_eq!((last.verified, last.attached), (2 * CHUNK, 0));
+    assert_eq!(loaded(&metrics.late_completions_total), 0);
+    assert_eq!(runtime(&b).worker.pending_reads(), 0);
+    assert_eq!(result.cached_tokens, 0, "nothing was attached");
+    assert_eq!(
+        b.prefill_forward_lengths.iter().sum::<usize>(),
+        reader_prompt.len()
+    );
+    let (control, _) = cold(&reader_prompt, 8);
+    assert_parity(&control, &result);
+    assert_baseline(&mut b);
+}
+
+#[test]
 fn a_reservation_given_up_to_decode_leaves_the_request_on_its_local_boundary() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let dir = crate::distributed::external_prefix::private_tempdir();

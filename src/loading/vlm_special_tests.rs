@@ -117,7 +117,9 @@ fn minicpmv4_6_text_weights_strips_language_model_prefix_and_keeps_lm_head() {
         mlxcel_core::ones(&[2, 2], dtype::FLOAT32),
     );
 
-    let text = minicpmv4_6_text_weights(&weights);
+    let text = minicpmv4_6_text_weights(&mut weights);
+    assert_eq!(weights.len(), 2);
+    assert!(weights.contains_key("merger.mlp.0.linear_1.weight"));
     // The Qwen35Model loader expects the de-prefixed `model.*` namespace.
     assert!(text.contains_key("model.embed_tokens.weight"));
     assert!(text.contains_key("model.layers.0.input_layernorm.weight"));

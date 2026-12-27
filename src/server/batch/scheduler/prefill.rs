@@ -765,16 +765,12 @@ impl BatchScheduler {
             .map(|s| padded_len - s.prompt_tokens.len())
             .max()
             .unwrap_or(0);
-        // Each row samples its last real token, so a family that can return
-        // those rows alone skips the LM head over the rest of the prompt.
-        let row_last_pos: Option<Vec<usize>> =
-            self.engine.model().supports_cohort_last_row().then(|| {
-                seqs.iter()
-                    .map(|s| s.prompt_tokens.len().saturating_sub(1))
-                    .collect()
-            });
-        // Single batched forward pass: [B, padded_len] → [B, padded_len, vocab],
-        // or [B, 1, vocab] when `row_last_pos` is honoured.
+        // Each row samples its last real token only.
+        let row_last_pos: Vec<usize> = seqs
+            .iter()
+            .map(|s| s.prompt_tokens.len().saturating_sub(1))
+            .collect();
+        // Single batched forward pass: [B, padded_len] → [B, 1, vocab]
         let cohort_logits = {
             let _full_first_fill = (max_pad > mlxcel_core::cache::FIRST_FILL_REWIND_SLACK as usize)
                 .then(mlxcel_core::cache::FullFirstFillScope::enter);
@@ -782,16 +778,17 @@ impl BatchScheduler {
                 &batch_ids,
                 &input,
                 stacked_mask.as_deref(),
-                row_last_pos.as_deref(),
+                Some(&row_last_pos),
             )
         };
         let raw_logits = match cohort_logits {
             Ok(logits) => logits,
             Err(EngineError::Forward(msg)) => {
-                // #2727: the model failed the cohort's forward before any
-                // row advanced; the per-row fallback would only run the
-                // same forward once more per row. Fail every row with the
-                // model's message instead.
+                // #2727: the model failed the cohort's forward, or returned
+                // logits of an unexpected shape. The per-row fallback would
+                // only run the same forward once more per row, in the second
+                // case over state that has advanced. Fail every row with the
+                // message instead.
                 tracing::warn!(
                     rows = seqs.len(),
                     error = %msg,
@@ -832,21 +829,10 @@ impl BatchScheduler {
             let actual_len = seq.prompt_tokens.len();
             let padded = padded_len;
 
-            // Extract logits at the last real token position: index
-            // [i, actual_len-1, :], or [i, 0, :] when the model returned only
-            // that row.
-            let shape = mlxcel_core::array_shape(&raw_logits);
-            let vocab = shape[2];
-            let last_pos = if shape[1] == 1 {
-                0
-            } else {
-                actual_len as i32 - 1
-            };
-            let seq_logits = mlxcel_core::slice(
-                &raw_logits,
-                &[i as i32, last_pos, 0],
-                &[i as i32 + 1, last_pos + 1, vocab],
-            );
+            // Row i of the cohort's [B, 1, vocab] logits.
+            let vocab = mlxcel_core::array_shape(&raw_logits)[2];
+            let seq_logits =
+                mlxcel_core::slice(&raw_logits, &[i as i32, 0, 0], &[i as i32 + 1, 1, vocab]);
 
             // Trim padding positions from this sequence's KV cache (and, for a
             // model-owned family, from the model's own state) so that the

@@ -1027,7 +1027,14 @@ fn rewrite_qwen3_vl_weight_key(key: String, moe_experts: bool) -> String {
 
     if moe_experts && new_key.contains(".mlp.experts.") {
         if let Some((_, after_experts)) = new_key.rsplit_once(".mlp.experts.") {
-            if !after_experts.contains('.') {
+            // Numbered banks must reach the shared loader intact. Only the
+            // packed projection aliases belong under switch_mlp.
+            if after_experts
+                .split_once('.')
+                .is_some_and(|(slot, _)| slot.parse::<usize>().is_ok())
+            {
+                new_key
+            } else if !after_experts.contains('.') {
                 format!(
                     "{}.weight",
                     new_key.replace(".mlp.experts.", ".mlp.switch_mlp.")

@@ -454,13 +454,11 @@ fn paged_decode_split_rounds_the_f32_attention_to_nearest() {
                 "{hq}/{hkv} heads d {d} n {n}: not nearest, paged {paged:.5} dense {dense:.5}"
             );
             assert!(paged < 0.01, "paged d {d} n {n}: {paged} of the values");
-            // The dense decode kernel serves groups of up to 8 query heads. At
-            // 16 (Gemma 4 12B's global layers) MLX's unfused fallback rounds
-            // the scores and weights to bf16 as well, so only the paged read
-            // is held to the limit there.
-            if hq / hkv <= 8 {
-                assert!(dense < 0.01, "dense d {d} n {n}: {dense} of the values");
-            }
+            // This also shows that the dense call took the decode kernel at
+            // 16 heads per KV head (Gemma 4 12B's global layers): MLX's
+            // unfused fallback rounds the scores and weights to bf16 as well
+            // and misses the limit.
+            assert!(dense < 0.01, "dense d {d} n {n}: {dense} of the values");
         }
     }
 }

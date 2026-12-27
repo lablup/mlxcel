@@ -16,7 +16,7 @@
 //! sequence id, as Inkling 1.
 
 use mlxcel_core::cache::{CachePool, SequenceId};
-use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, ModelStateSnapshot};
+use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, ModelStateSnapshot, RowSelection};
 use mlxcel_core::inkling_layer::InklingLayerCache;
 use mlxcel_core::layers::KVCache;
 use mlxcel_core::{MlxArray, UniquePtr};
@@ -173,8 +173,26 @@ impl LanguageModel for Inkling2Model {
             input_ids,
             seq_ids,
             batch_caches,
-            |_| self.forward_rows(input_ids, ids),
+            |_| self.forward_rows(input_ids, ids, RowSelection::All),
         )
+    }
+
+    /// The cohort prefill of [`Self::forward_batched_with_ids`]. It declines
+    /// without one sequence id per row, before any state is created.
+    fn forward_batched_last_rows(
+        &self,
+        input_ids: &MlxArray,
+        seq_ids: Option<&[SequenceId]>,
+        batch_caches: &mut [&mut [KVCache]],
+        _mask: Option<&MlxArray>,
+        positions: &[usize],
+    ) -> Option<Result<UniquePtr<MlxArray>, String>> {
+        let ids = seq_ids.filter(|ids| ids.len() == batch_caches.len())?;
+        Some(Ok(self.forward_rows(
+            input_ids,
+            ids,
+            RowSelection::PerRow(positions),
+        )))
     }
 
     /// The batched forward runs whole prompts too, so the server may prefill

@@ -133,6 +133,8 @@ pub(crate) fn try_load_special_model_from_weights(
         return Ok(None);
     };
 
+    // This is the final consumer of the adapter map. Give MoE sanitizers the
+    // original handles: a copy here pins every expert while its stack is read.
     Ok(Some(match kind {
         SpecialWeightLoaderKind::Qwen35 => {
             let value: serde_json::Value = super::parse_model_config(config_str)?;
@@ -164,16 +166,15 @@ pub(crate) fn try_load_special_model_from_weights(
             let args: models::qwen3_5::Qwen35Config = serde_json::from_value(text_config)
                 .map_err(|err| anyhow::anyhow!("Failed to parse config: {}", err))?;
             args.validate_supported()?;
-            let owned = copy_weight_map(weights);
+            let owned = std::mem::take(weights);
             let fp8 = models::fp8_checkpoint_quantization(&value)
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
             let owned = models::requantize_fp8_weights(owned, fp8)
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
-            let owned = models::qwen3_5::sanitize_moe_weights(owned, &args)
-                .map_err(|error| anyhow::anyhow!("{error}"))?;
-            let model =
-                models::Qwen35Model::from_weights_with_hadamard(&owned, &args, hadamard.as_ref())
-                    .map_err(|err| anyhow::anyhow!("{}", err))?;
+            let model = models::qwen3_5::with_moe_weights(owned, &args, |weights| {
+                models::Qwen35Model::from_weights_with_hadamard(weights, &args, hadamard.as_ref())
+            })
+            .map_err(anyhow::Error::msg)?;
             if model_type == ModelType::Qwen35Moe {
                 LoadedModel::Qwen35Moe(model)
             } else {
@@ -209,13 +210,12 @@ pub(crate) fn try_load_special_model_from_weights(
                 models::Mamba2Model::from_weights,
                 LoadedModel::Mamba2
             ),
-            ModelType::Jamba => load_owned_model_from_config!(
-                config_str,
-                weights,
-                models::jamba::JambaConfig,
-                models::JambaModel::from_weights,
-                LoadedModel::Jamba
-            ),
+            ModelType::Jamba => {
+                let args = super::parse_model_config(config_str)?;
+                let model = models::JambaModel::from_weights(args, std::mem::take(weights))
+                    .map_err(|err| anyhow::anyhow!("{err}"))?;
+                LoadedModel::Jamba(model)
+            }
             ModelType::FalconH1 => load_owned_model_from_config!(
                 config_str,
                 weights,
@@ -294,10 +294,8 @@ pub(crate) fn try_load_special_model_from_weights(
                 .iter()
                 .map(|name| models::nemotron_h::BlockType::from_str(name))
                 .collect();
-            let owned = copy_weight_map(weights);
-            let owned = models::NemotronHModel::sanitize_weights(owned, &args)
-                .map_err(|err| anyhow::anyhow!("{}", err))?;
-            let model = models::NemotronHModel::from_weights(args, owned, block_types)
+            let owned = std::mem::take(weights);
+            let model = models::NemotronHModel::build_from_checkpoint(args, owned, block_types)
                 .map_err(|err| anyhow::anyhow!("{}", err))?;
             LoadedModel::NemotronH(model)
         }

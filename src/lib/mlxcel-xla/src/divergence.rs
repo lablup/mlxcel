@@ -23,7 +23,7 @@
 //!
 //! - **near-tie**: both sides have the same two best tokens, those two are the
 //!   ones the sides picked, and both margins are below the threshold;
-//! - **not judged**: the reference recorded no logits for the step;
+//! - **not judged**: the reference recorded no usable logits for the step;
 //! - **needs analysis**: everything else, whichever side turns out wrong.
 //!
 //! One side's margin is not enough: a defect that lifts a token from six
@@ -145,6 +145,12 @@ pub fn same_top_two(ours: &[(i32, f32)], reference: &[(i32, f32)]) -> bool {
     ours.len() >= 2 && pair(ours) == pair(reference)
 }
 
+fn usable_candidates(side: &[(i32, f32)]) -> bool {
+    side.len() >= 2
+        && side.iter().all(|(_, value)| value.is_finite())
+        && side.is_sorted_by(|a, b| a.1 >= b.1)
+}
+
 /// Judge a step where this backend chose `got` and the reference chose
 /// `expected`, from this backend's `logits` and the reference's best
 /// candidates at that step, best first.
@@ -178,8 +184,7 @@ pub fn judge_divergence(
     } else {
         rule.uncap(candidates[0].1) - rule.uncap(got_logit.min(expected_logit))
     };
-    let reference =
-        reference.filter(|side| side.len() >= 2 && side.iter().all(|(_, value)| value.is_finite()));
+    let reference = reference.filter(|side| usable_candidates(side));
     let reference_margin = reference.map(|side| rule.uncap(side[0].1) - rule.uncap(side[1].1));
 
     let mut picked = [got, expected];
@@ -243,7 +248,7 @@ pub struct ReferenceStream {
     pub source: String,
     pub prompt: Vec<i32>,
     pub tokens: Vec<i32>,
-    /// Best candidates per step, `None` where no logits were recorded.
+    /// Best candidates per step, `None` where no usable logits were recorded.
     pub candidates: Vec<Option<Vec<(i32, f32)>>>,
 }
 
@@ -273,10 +278,24 @@ impl ReferenceStream {
         let step = |key: &str, index: usize| oracle.get(key)?.get(index)?.as_array();
         let candidates = (0..tokens.len())
             .map(|index| {
-                step("ref_top5_ids", index)?
+                let top_ids = step("ref_top5_ids", index)?;
+                let logits = step("ref_top5_logits", index)?;
+                if top_ids.len() != logits.len() || logits.len() < 2 {
+                    return None;
+                }
+                // An increasing pair can round to a tie in f32.
+                let mut previous = f64::INFINITY;
+                top_ids
                     .iter()
-                    .zip(step("ref_top5_logits", index)?)
-                    .map(|(id, logit)| Some((token_id(id)?, logit.as_f64()? as f32)))
+                    .zip(logits)
+                    .map(|(id, logit)| {
+                        let value = logit.as_f64()?;
+                        if value > previous || !(value as f32).is_finite() {
+                            return None;
+                        }
+                        previous = value;
+                        Some((token_id(id)?, value as f32))
+                    })
                     .collect()
             })
             .collect();

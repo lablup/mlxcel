@@ -76,6 +76,90 @@ where
     Ok(())
 }
 
+// Adapter loading bypasses the directory loaders. Stack before the builder
+// borrows the map, using the same expert-count policy as the directory path.
+macro_rules! build_config_backed {
+    (BailingMoe, $weights:ident, $args:ident, $builder:path) => { build_config_backed!(@validate, bailing_moe, $weights, $args, $builder) };
+    (BailingMoeLinear, $weights:ident, $args:ident, $builder:path) => { build_config_backed!(@validate, bailing_moe_linear, $weights, $args, $builder) };
+    (BailingHybrid, $weights:ident, $args:ident, $builder:path) => { build_config_backed!(@validate, bailing_hybrid, $weights, $args, $builder) };
+    (Cohere2Moe, $weights:ident, $args:ident, $builder:path) => {
+        models::switch_layers::build_with_stacked_experts($weights, $args.num_hidden_layers, Some($args.num_experts), |map| $builder(map, &$args))
+    };
+    (Qwen2Moe, $weights:ident, $args:ident, $builder:path) => {
+        models::switch_layers::build_with_stacked_experts($weights, $args.num_hidden_layers, Some($args.num_experts), |map| $builder(map, &$args))
+    };
+    (Qwen3Moe, $weights:ident, $args:ident, $builder:path) => {
+        models::switch_layers::build_with_stacked_experts($weights, $args.num_hidden_layers, Some($args.num_experts), |map| $builder(map, &$args))
+    };
+    (MiniCPM5Moe, $weights:ident, $args:ident, $builder:path) => {
+        models::switch_layers::build_with_stacked_experts($weights, $args.num_hidden_layers, Some($args.n_routed_experts), |map| $builder(map, &$args))
+    };
+    (MiniMaxM3, $weights:ident, $args:ident, $builder:path) => {
+        models::switch_layers::build_with_stacked_experts($weights, $args.num_hidden_layers, Some($args.num_local_experts), |map| $builder(map, &$args))
+    };
+    (@validate, $family:ident, $weights:ident, $args:ident, $builder:path) => {{
+        if models::switch_layers::will_stack_experts($weights, $args.num_hidden_layers) {
+            $args.validate().map_err(anyhow::Error::msg)?;
+            models::$family::validate_weights($weights, &$args).map_err(anyhow::Error::msg)?;
+        }
+        build_config_backed!(@stack, $weights, $args, $builder)
+    }};
+    (@stack, $weights:ident, $args:ident, $builder:path) => {
+        models::switch_layers::build_with_stacked_experts($weights, $args.num_hidden_layers, None, |map| $builder(map, &$args))
+    };
+    (Qwen3Next, $weights:ident, $args:ident, $builder:path) => {
+        if models::switch_layers::will_stack_experts($weights, $args.num_hidden_layers) {
+            models::Qwen3NextModel::with_weights(std::mem::take($weights), &$args, |map| $builder(map, &$args))
+        } else {
+            $builder($weights, &$args)
+        }
+    };
+    (Xing40, $weights:ident, $args:ident, $builder:path) => {
+        if models::switch_layers::will_stack_experts($weights, $args.base.num_hidden_layers)
+        {
+            models::Xing40Model::build_from_checkpoint($weights, &$args)
+        } else {
+            $builder($weights, &$args)
+        }
+    };
+    (DeepSeekV3, $weights:ident, $args:ident, $builder:path) => {
+        if models::switch_layers::will_stack_experts($weights, $args.num_hidden_layers) {
+            models::DeepSeekV3Model::build_from_checkpoint($weights, &$args)
+        } else {
+            $builder($weights, &$args)
+        }
+    };
+    (Mellum, $weights:ident, $args:ident, $builder:path) => {
+        models::switch_layers::build_with_stacked_experts(
+            $weights,
+            $args.num_hidden_layers,
+            Some($args.num_experts),
+            |map| $builder(map, &$args),
+        )
+    };
+    (Mistral4, $weights:ident, $args:ident, $builder:path) => {
+        models::switch_layers::build_with_stacked_experts(
+            $weights,
+            $args.num_hidden_layers,
+            $args.n_routed_experts,
+            |map| $builder(map, &$args),
+        )
+    };
+    (DeepSeek, $weights:ident, $args:ident, $builder:path) => {
+        models::DeepSeekModel::build_from_checkpoint($weights, &$args)
+    };
+    (PhiMoe, $weights:ident, $args:ident, $builder:path) => {
+        if models::switch_layers::will_stack_experts($weights, $args.num_hidden_layers) {
+            models::PhiMoeModel::build_from_checkpoint(std::mem::take($weights), &$args)
+        } else {
+            $builder($weights, &$args)
+        }
+    };
+    ($variant:ident, $weights:ident, $args:ident, $builder:path) => {{
+        $builder($weights, &$args)
+    }};
+}
+
 macro_rules! match_config_backed_weight_loader {
     ($( $variant:ident => { kind: $kind:ident, directory: $directory:ident, weight: $weight:expr, adapter: $adapter:expr $(, config_backed: { dir_loader: $dir_loader:path, args: $args_ty:ty, weight_builder: $weight_builder:path, wrap: $wrap:expr })? }; )*) => {
         pub(crate) fn try_load_config_backed_model_from_weights(
@@ -88,7 +172,7 @@ macro_rules! match_config_backed_weight_loader {
                     $(
                         ModelType::$variant => {
                             let args: $args_ty = super::parse_model_config(config_str)?;
-                            let model = $weight_builder(weights, &args)
+                            let model = build_config_backed!($variant, weights, args, $weight_builder)
                                 .map_err(|err| anyhow::anyhow!("{}", err))?;
                             Some(($wrap)(model))
                         }

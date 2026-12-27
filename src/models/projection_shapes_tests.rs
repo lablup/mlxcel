@@ -22,7 +22,9 @@ use serde_json::json;
 
 use crate::models::embedding_test_support::{Rng, mlx_test_guard};
 use crate::models::gemma3::gemma3_stage_tests;
-use crate::models::{Gemma3Model, Llama3Model, MixtralModel, Qwen3Model};
+use crate::models::{
+    Gemma3Model, GraniteModel, GraniteMoeModel, Llama3Model, MixtralModel, Qwen3Model,
+};
 use crate::vision::llmjp_vl_test_support as tiny;
 
 struct Family {
@@ -39,7 +41,7 @@ const DENSE_MLP: [&str; 3] = [
     "model.layers.0.mlp.down_proj",
 ];
 
-const FAMILIES: [Family; 4] = [
+const FAMILIES: [Family; 6] = [
     // Mistral and Qwen2 build this model too.
     Family {
         name: "llama",
@@ -68,6 +70,33 @@ const FAMILIES: [Family; 4] = [
             "model.layers.0.block_sparse_moe.switch_mlp.w1",
             "model.layers.0.block_sparse_moe.switch_mlp.w3",
             "model.layers.0.block_sparse_moe.switch_mlp.w2",
+        ],
+    },
+    // Granite Vision and Granite Docling build this model too.
+    Family {
+        name: "granite",
+        weights: granite_weights,
+        load: |w| {
+            let args = serde_json::from_value(granite_config()).expect("granite args");
+            GraniteModel::from_weights(w, &args).map(|_| ())
+        },
+        mlp: DENSE_MLP,
+    },
+    Family {
+        name: "granitemoe",
+        weights: granitemoe_weights,
+        load: |w| {
+            let args = serde_json::from_value(granite_config()).expect("granitemoe args");
+            let mut weights = w
+                .iter()
+                .map(|(name, tensor)| (name.clone(), mlxcel_core::copy(tensor)))
+                .collect();
+            GraniteMoeModel::from_weights(&mut weights, &args).map(|_| ())
+        },
+        mlp: [
+            "model.layers.0.block_sparse_moe.switch_mlp.gate_proj",
+            "model.layers.0.block_sparse_moe.switch_mlp.up_proj",
+            "model.layers.0.block_sparse_moe.switch_mlp.down_proj",
         ],
     },
 ];
@@ -109,6 +138,53 @@ fn mixtral_weights() -> WeightMap {
         (format!("{moe}.switch_mlp.w3"), &[4, 16, 8]),
     ] {
         weights.insert(format!("{name}.weight"), zeros(shape));
+    }
+    weights
+}
+
+/// One config for both Granite decoders: the dense one ignores the expert
+/// counts. The other sizes are those of [`mixtral_args`].
+fn granite_config() -> serde_json::Value {
+    json!({
+        "model_type": "granite",
+        "vocab_size": 12,
+        "hidden_size": 8,
+        "intermediate_size": 16,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "num_experts_per_tok": 2,
+        "num_local_experts": 4,
+        "rms_norm_eps": 1e-5,
+        "logits_scaling": 8.0,
+        "attention_multiplier": 0.5,
+        "embedding_multiplier": 12.0,
+        "residual_multiplier": 0.22,
+        "tie_word_embeddings": false
+    })
+}
+
+fn granite_weights() -> WeightMap {
+    let mut weights = mixtral_weights();
+    weights.retain(|name, _| !name.contains("block_sparse_moe"));
+    for (module, shape) in DENSE_MLP.into_iter().zip([[16, 8], [16, 8], [8, 16]]) {
+        weights.insert(format!("{module}.weight"), zeros(&shape));
+    }
+    weights
+}
+
+/// Mixtral's layer under the names `mlx_lm.convert` writes for GraniteMoE.
+fn granitemoe_weights() -> WeightMap {
+    let mut weights = mixtral_weights();
+    for (from, to) in [
+        ("gate", "router.layer"),
+        ("switch_mlp.w1", "switch_mlp.gate_proj"),
+        ("switch_mlp.w2", "switch_mlp.down_proj"),
+        ("switch_mlp.w3", "switch_mlp.up_proj"),
+    ] {
+        let name = |leaf: &str| format!("model.layers.0.block_sparse_moe.{leaf}.weight");
+        let tensor = weights.remove(&name(from)).expect("a mixtral module");
+        weights.insert(name(to), tensor);
     }
     weights
 }
@@ -242,6 +318,79 @@ fn a_mixtral_router_that_does_not_fit_the_expert_stack_is_refused() {
     let mut weights = mixtral_weights();
     resize(&mut weights, router, 1, |hidden| hidden / 2);
     assert_refused(mixtral, &weights, &[&format!("{router}.weight")]);
+}
+
+/// GraniteMoE's forward reads `num_local_experts`, so its router and its expert
+/// stack must both have that many rows.
+#[test]
+fn a_granitemoe_router_or_stack_of_another_expert_count_is_refused() {
+    let _guard = mlx_test_guard();
+    let granitemoe = &FAMILIES[5];
+    let router = "model.layers.0.block_sparse_moe.router.layer";
+    for experts in [2, 5] {
+        let mut weights = granitemoe_weights();
+        resize(&mut weights, router, 2, |_| experts);
+        assert_refused(
+            granitemoe,
+            &weights,
+            &[
+                &format!("{router}.weight"),
+                "[4, 8]",
+                &format!("[{experts}, 8]"),
+            ],
+        );
+
+        let mut weights = granitemoe_weights();
+        let [gate, up, down] = granitemoe.mlp;
+        resize(&mut weights, gate, 3, |_| experts);
+        let parts: &[&str] = &[
+            &format!("{gate}.weight"),
+            &format!("{experts} experts"),
+            "num_local_experts 4",
+        ];
+        assert_refused(granitemoe, &weights, parts);
+
+        for module in [up, down] {
+            resize(&mut weights, module, 3, |_| experts);
+        }
+        assert_refused(granitemoe, &weights, parts);
+    }
+}
+
+#[test]
+fn granite_zero_attention_heads_are_refused_with_or_without_a_head_dim() {
+    let _guard = mlx_test_guard();
+    let weights = granite_weights();
+    let mut args: crate::models::granite::ModelArgs =
+        serde_json::from_value(granite_config()).expect("granite args");
+    args.num_attention_heads = 0;
+    for head_dim in [None, Some(4)] {
+        args.head_dim = head_dim;
+        let err = GraniteModel::from_weights(&weights, &args)
+            .err()
+            .expect("zero attention heads must fail at load time");
+        assert!(err.contains("0 attention heads"), "{err}");
+    }
+}
+
+/// Every tensor here has the shape the config implies, so only the head counts
+/// tell that three key/value heads cannot serve four queries.
+#[test]
+fn granite_head_counts_that_do_not_divide_are_refused() {
+    let _guard = mlx_test_guard();
+    let mut config = granite_config();
+    config["num_attention_heads"] = 4.into();
+    config["num_key_value_heads"] = 3.into();
+    let args = serde_json::from_value(config).expect("granite args");
+    let mut weights = granite_weights();
+    for leaf in ["k_proj", "v_proj"] {
+        let module = format!("model.layers.0.self_attn.{leaf}");
+        resize(&mut weights, &module, 2, |_| 6);
+    }
+    let err = GraniteModel::from_weights(&weights, &args)
+        .err()
+        .expect("the key/value heads must divide the attention heads");
+    assert!(err.contains("3 key/value heads"), "{err}");
 }
 
 /// The Qwen3 config ties the head, so it has none to damage.

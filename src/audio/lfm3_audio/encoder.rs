@@ -319,4 +319,4 @@ fn trunk_weight_map(weights: &WeightMap) -> WeightMap {
 
 #[cfg(test)]
 #[path = "encoder_tests.rs"]
-mod encoder_tests;
+pub(super) mod encoder_tests;

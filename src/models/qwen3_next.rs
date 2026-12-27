@@ -36,7 +36,9 @@ mod helper_tests;
 
 use crate::distributed::pipeline::LayerFilter;
 use crate::distributed::pipeline::StageExecutionOutput;
-use crate::distributed::pipeline::partial_loading::filter_weight_map;
+use crate::distributed::pipeline::partial_loading::{
+    drop_experts_outside_stage, filter_weight_map,
+};
 use crate::models::gated_delta::{
     GatedDeltaCache, HybridLayerCache, QK_L2NORM_EPS, RMSNormGated, fresh_gated_delta_layer_state,
     gated_delta_update, normalize_qk,
@@ -2351,46 +2353,53 @@ impl Qwen3NextModel {
         tracing::info!("[Qwen3Next] Loading weights...");
         let weights = crate::models::load_text_weights(model_dir, None)?;
 
-        // Sanitize weights
-        let weights = Self::sanitize_weights(weights, &config)?;
-
-        // Build model
-        tracing::info!("[Qwen3Next] Building model...");
-        let model = Self::from_weights(&weights, &config)?;
+        let model = Self::with_weights(weights, &config, |weights| {
+            tracing::info!("[Qwen3Next] Building model...");
+            Self::from_weights(weights, &config)
+        })?;
 
         tracing::info!("[Qwen3Next] Model loaded successfully");
         Ok((model, config))
     }
 
     /// Returns `Err` when the per-expert MoE planes disagree in shape or
-    /// dtype ([`crate::models::switch_layers::drain_numbered_expert_planes`]).
-    fn sanitize_weights(
+    /// dtype ([`crate::models::switch_layers::drain_numbered_expert_planes_tracked`]).
+    #[cfg(test)]
+    fn sanitize_weights(weights: WeightMap, config: &Qwen3NextConfig) -> Result<WeightMap, String> {
+        Self::with_weights(weights, config, |weights| Ok(std::mem::take(weights)))
+    }
+
+    pub(crate) fn with_weights<T>(
         mut weights: WeightMap,
         config: &Qwen3NextConfig,
-    ) -> Result<WeightMap, String> {
+        build: impl FnOnce(&mut WeightMap) -> Result<T, String>,
+    ) -> Result<T, String> {
         // Remove lm_head if tied
         if config.tie_word_embeddings {
             weights.remove("lm_head.weight");
         }
 
         // Handle MoE weight stacking
-        for l in 0..config.num_hidden_layers {
-            if !config.is_moe_layer(l) {
-                continue;
-            }
+        crate::models::switch_layers::with_stack_cache(&mut weights, |weights, materialized| {
+            for l in 0..config.num_hidden_layers {
+                if !config.is_moe_layer(l) {
+                    continue;
+                }
 
-            let base = format!("model.layers.{}.mlp.switch_mlp", l);
-            for proj in ["gate_proj", "up_proj", "down_proj"] {
-                crate::models::switch_layers::drain_numbered_expert_planes(
-                    &mut weights,
-                    &format!("model.layers.{l}.mlp.experts"),
-                    proj,
-                    &format!("{base}.{proj}"),
-                )?;
+                let base = format!("model.layers.{}.mlp.switch_mlp", l);
+                for proj in ["gate_proj", "up_proj", "down_proj"] {
+                    crate::models::switch_layers::drain_expert_bank(
+                        weights,
+                        &format!("model.layers.{l}.mlp.experts"),
+                        proj,
+                        &format!("{base}.{proj}"),
+                        materialized,
+                        Some(config.num_experts),
+                    )?;
+                }
             }
-        }
-
-        Ok(weights)
+            build(weights)
+        })
     }
 
     pub fn from_weights(weights: &WeightMap, config: &Qwen3NextConfig) -> Result<Self, String> {
@@ -2779,17 +2788,18 @@ impl Qwen3NextStageModel {
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
         let mut weights = crate::models::load_text_weights(model_dir, None)?;
-        weights = Qwen3NextModel::sanitize_weights(weights, &config)?;
-
-        // When embeddings are tied, the final stage produces logits from the
-        // embedding table, so it must keep `model.embed_tokens.weight` through
-        // the layer-range filter even though `filter.has_embedding` is false.
-        let mut effective_filter = filter.clone();
-        if config.tie_word_embeddings && filter.has_lm_head {
-            effective_filter.has_embedding = true;
-        }
-        filter_weight_map(&mut weights, &effective_filter);
-        Self::from_filtered_weights(&weights, &config, filter, stage_index)
+        drop_experts_outside_stage(&mut weights, filter);
+        Qwen3NextModel::with_weights(weights, &config, |weights| {
+            // When embeddings are tied, the final stage produces logits from the
+            // embedding table, so it must keep `model.embed_tokens.weight` through
+            // the layer-range filter even though `filter.has_embedding` is false.
+            let mut effective_filter = filter.clone();
+            if config.tie_word_embeddings && filter.has_lm_head {
+                effective_filter.has_embedding = true;
+            }
+            filter_weight_map(weights, &effective_filter);
+            Self::from_filtered_weights(weights, &config, filter, stage_index)
+        })
     }
 
     pub(crate) fn from_filtered_weights(

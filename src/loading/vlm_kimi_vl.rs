@@ -31,7 +31,7 @@
 //! - `position_ids` / `rotary_emb` keys dropped (RoPE replaces them).
 //!
 //! The MoE expert stacking and the MLA `kv_b_proj` -> `embed_q`/`unembed_out`
-//! decomposition are delegated to [`DeepSeekV3Model::sanitize_weights_with_args`].
+//! decomposition are delegated to [`DeepSeekV3Model::build_from_checkpoint`].
 
 use anyhow::Result;
 use mlxcel_core::weights::WeightMap;
@@ -53,6 +53,13 @@ const DEFAULT_MEDIA_PLACEHOLDER_TOKEN_ID: i32 = 163_606;
 const DEFAULT_IN_TOKEN_LIMIT: usize = 4096;
 
 pub(crate) fn load_kimi_vl_vlm(model_path: &Path) -> Result<LoadedModel> {
+    crate::models::switch_layers::with_owned_stack_cache(
+        |materialized| load_kimi_vl_vlm_tracked(model_path, materialized),
+        anyhow::Error::msg,
+    )
+}
+
+fn load_kimi_vl_vlm_tracked(model_path: &Path, materialized: &mut bool) -> Result<LoadedModel> {
     let (_config_str, full_config) = read_sanitized_vlm_config(model_path)?;
 
     let mut text_config: DeepSeekV3Config =
@@ -94,11 +101,9 @@ pub(crate) fn load_kimi_vl_vlm(model_path: &Path) -> Result<LoadedModel> {
     // Load raw weights, run the Kimi-VL key remapping, then the shared
     // DeepSeek-V3 sanitize (expert stacking + MLA decomposition).
     let raw_weights = load_vlm_weights_common(model_path, None)?;
-    let weights = remap_kimi_vl_weights(raw_weights);
-    let weights = DeepSeekV3Model::sanitize_weights_with_args(weights, &text_config)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-
-    let text_model = DeepSeekV3Model::from_weights(&weights, &text_config)
+    let mut weights = remap_kimi_vl_weights(raw_weights);
+    let text_model = DeepSeekV3Model::prepare_checkpoint(&mut weights, &text_config, materialized)
+        .and_then(|()| DeepSeekV3Model::from_weights(&weights, &text_config))
         .map_err(|e| anyhow::anyhow!("Failed to load Kimi-VL text model: {e}"))?;
 
     let vision_model = KimiVLVisionModel::from_weights(&weights, &vision_config, "vision_tower")

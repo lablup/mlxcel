@@ -22,6 +22,10 @@ mod batched_decode_coverage_tests;
 #[cfg(test)]
 pub(crate) mod batched_decode_harness;
 #[cfg(test)]
+mod cohort_last_row_coverage_tests;
+#[cfg(test)]
+pub(crate) mod cohort_last_row_harness;
+#[cfg(test)]
 pub(crate) mod deepstack_state_test_support;
 #[cfg(test)]
 mod dense_verify_block_tests;
@@ -124,6 +128,11 @@ pub mod fp8_checkpoint;
 // re-encoding a weight byte. Kept separate from `fp8_block` because that path
 // dequantizes a block-scaled tensor and this one must not.
 pub mod fp8_tensor;
+// `fp4_metadata` normalizes vendor config groups, mixed per-module entries,
+// MLX quantization maps and namespace aliases into the projection facts used
+// by the shared FP4 execution policy. It carries checkpoint facts only; kernel
+// and device selection stay in mlxcel-core and the CUDA dispatch layer.
+pub(crate) mod fp4_metadata;
 pub mod gated_delta;
 // `ssd_scan` is the float32-hardened chunked Mamba2 SSD scan shared by the
 // hybrid families, so its working set is bounded by a chunk, not the prefill

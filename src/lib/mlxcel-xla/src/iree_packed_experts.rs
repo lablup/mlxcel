@@ -23,7 +23,7 @@
 //! tensor the specs name is an MLX `U32` weight the graph can unpack: affine at 1,
 //! 2, 4 or 8 bits, whatever the other experts and the top level have (issue
 //! #4298), with f16, bf16 or f32 metadata that agrees with every other packed
-//! part, or all MXFP4 with uint8 scales (issue #4249); otherwise the loader
+//! part, or block-float with uint8 scales (issues #4249, #4280); otherwise the loader
 //! materializes the bank as f32, for one of the reasons in [`F32BankReason`].
 //!
 //! Every f32 outcome goes through [`refuse_unfittable_f32_bank`] before any
@@ -39,7 +39,7 @@
 
 use std::path::Path;
 
-use mlxcel_model_spec::quant::QuantMode;
+use mlxcel_model_spec::quant::QuantSpec;
 use safetensors::Dtype;
 
 use super::{RuntimeConfig, checkpoint_tensor_dtypes, packed_scale_dtype, quant_load};
@@ -51,14 +51,14 @@ use crate::weights::QuantPart;
 
 /// What the packed bank runs, for the messages of a bank it cannot.
 const PACKABLE: &str = "The packed bank runs affine experts of 1, 2, 4 or 8 bits that share one \
-                        f16, bf16 or f32 scale dtype, or mxfp4 experts only";
+                        f16, bf16 or f32 scale dtype, or mxfp4, nvfp4 or mxfp8 experts with U8 scales";
 
 /// Decide the packed expert bank for `cfg` on `device` and record it (with the
 /// tensors' specs and the metadata dtype) in the config.
 ///
 /// # Errors
-/// When the bank ends up as f32 and would not fit in host memory
-/// ([`refuse_unfittable_f32_bank`]).
+/// When an f32 bank would not fit in host memory
+/// ([`refuse_unfittable_f32_bank`]), or the reader requires packed experts.
 pub(super) fn resolve_packed_experts(
     model_dir: &Path,
     cfg: &mut RuntimeConfig,
@@ -92,9 +92,15 @@ fn resolve_with_host(
         return Ok(());
     }
     let bank_bytes = config.dequantized_expert_bank_bytes();
+    // A reader may require the packed ABI even on hosts whose *total*
+    // physical memory exceeds the f32 bank size (#4280).
+    let packed_only = config
+        .quantization
+        .as_ref()
+        .is_some_and(|q| q.plan().header_block_float_experts());
     let reason = if !config.supports_packed_experts() {
         match config.quantization.as_ref() {
-            Some(quant) => F32BankReason::UnpackableMode(quant.mode()),
+            Some(quant) => F32BankReason::UnpackableMode(quant.packed_spec()),
             None => F32BankReason::Unquantized,
         }
     } else if packed_experts_with_override(device, raw) {
@@ -109,7 +115,7 @@ fn resolve_with_host(
     } else {
         // Whether the bank could stay packed only matters to a refusal: it
         // decides whether changing the switch is a remedy.
-        let blocker = exceeds_host(bank_bytes, host_bytes)
+        let blocker = (packed_only || exceeds_host(bank_bytes, host_bytes))
             .then(|| probe_packed_bank(model_dir, cfg).err())
             .flatten();
         F32BankReason::NotRequested {
@@ -118,6 +124,14 @@ fn resolve_with_host(
         }
     };
     refuse_unfittable_f32_bank(&reason, bank_bytes, host_bytes)?;
+    if packed_only {
+        return Err(format!(
+            "{}; this reader requires the packed block-float expert bank (nvfp4/mxfp8), refusing {:.1} GiB of f32; {}",
+            reason.cause(),
+            gib(bank_bytes),
+            reason.remedy()
+        ));
+    }
     if let F32BankReason::CannotPack(blocker) = &reason {
         eprintln!(
             "mlxcel: cannot keep the MoE expert bank packed ({blocker}). {PACKABLE}; \
@@ -130,9 +144,8 @@ fn resolve_with_host(
 /// Why the loader materializes the MoE expert bank as f32.
 #[derive(Debug)]
 pub(super) enum F32BankReason {
-    /// The packed bank does not compute the top-level quantization mode
-    /// (nvfp4).
-    UnpackableMode(QuantMode),
+    /// The top-level block-float spec is not a supported packing.
+    UnpackableMode(QuantSpec),
     /// The checkpoint is not quantized, and the bank is widened to f32.
     Unquantized,
     /// The packed bank was not requested: [`PACKED_EXPERTS_ENV`] is `dequant`,
@@ -155,10 +168,8 @@ impl F32BankReason {
     /// The refusal's opening clause: what the bank is and why it becomes f32.
     fn cause(&self) -> String {
         match self {
-            Self::UnpackableMode(mode) => format!(
-                "the MoE expert bank is {} quantized, and the packed expert bank computes the \
-                 affine and mxfp4 formulas only, so the bank is dequantized at load",
-                mode.as_str()
+            Self::UnpackableMode(spec) => format!(
+                "the MoE expert bank declares an invalid block-float layout ({spec}), so the bank is dequantized at load"
             ),
             Self::Unquantized => "the MoE expert bank is not quantized, and the bf16/f16 bank is \
                                   widened to f32 at load"
@@ -324,7 +335,7 @@ mod tests {
     use super::*;
     use crate::checkpoint_shards::tests::{RawTensor, temp_dir, write_shard};
     use crate::emitter::{Config, ExpertSlot, QuantConfig};
-    use mlxcel_model_spec::quant::QuantSpec;
+    use mlxcel_model_spec::quant::QuantMode;
 
     const DOTS1: &str = include_str!("../assets/dots1-tiny/config.json");
     const LLAMA4: &str = include_str!("../assets/llama4-tiny/config.json");
@@ -421,6 +432,7 @@ mod tests {
             };
             let (dtype, width, size) = match part {
                 QuantPart::Packed => ("U32", cols * bits / 32, 4),
+                QuantPart::GlobalScale => unreachable!("affine fixture"),
                 QuantPart::Scales | QuantPart::Biases => {
                     (meta, cols / group, if meta == "F32" { 4 } else { 2 })
                 }
@@ -625,6 +637,294 @@ mod tests {
         (dir, RuntimeConfig::Dense(Box::new(config)))
     }
 
+    fn block_float_config() -> RuntimeConfig {
+        dense(
+            include_str!("../assets/gpt-oss-mxfp4-tiny/config.json"),
+            Some(QuantConfig::affine(4, 64).with_packed_block_float_experts()),
+        )
+    }
+
+    fn global_vector(offset: u8) -> Vec<u8> {
+        (1..=8)
+            .flat_map(|e| f32::from(offset + e).to_le_bytes())
+            .collect()
+    }
+
+    /// A complete tiny checkpoint with NVFP4 for the selected projections
+    /// and MXFP8 for the rest of the bank.
+    fn block_float_tensors(base: &RuntimeConfig, nv: impl Fn(&str) -> bool) -> Vec<RawTensor> {
+        let mut tensors: Vec<RawTensor> = Vec::new();
+        for (spec, shape) in base.graph_weight_shapes().unwrap() {
+            let name = spec.tensor_name();
+            if name.contains(".mlp.experts.") && name.ends_with(".weight") {
+                assert_eq!(shape, [8, 64, 64]);
+                let stem = name.strip_suffix(".weight").unwrap();
+                let (words, groups) = if nv(name) { (8, 4) } else { (16, 2) };
+                tensors.push((
+                    name.to_string(),
+                    "U32",
+                    vec![8, 64, words],
+                    vec![0x22; 8 * 64 * words * 4],
+                ));
+                tensors.push((
+                    format!("{stem}.scales"),
+                    "U8",
+                    vec![8, 64, groups],
+                    vec![0x38; 8 * 64 * groups],
+                ));
+                if nv(name) {
+                    let offset = match stem {
+                        "model.layers.0.mlp.experts.gate_proj" => 0,
+                        "model.layers.0.mlp.experts.up_proj" => 8,
+                        "model.layers.0.mlp.experts.down_proj" => 16,
+                        "model.layers.1.mlp.experts.gate_proj" => 24,
+                        "model.layers.1.mlp.experts.up_proj" => 32,
+                        "model.layers.1.mlp.experts.down_proj" => 40,
+                        _ => panic!("unexpected projection {stem}"),
+                    };
+                    tensors.push((
+                        format!("{stem}.global_scale"),
+                        "F32",
+                        vec![8],
+                        global_vector(offset),
+                    ));
+                }
+            } else {
+                let size = shape.iter().product::<usize>() * 4;
+                tensors.push((name.to_string(), "F32", shape, vec![0; size]));
+            }
+        }
+        tensors
+    }
+
+    #[test]
+    fn a_reopened_affine_shard_cannot_supply_scales_for_a_block_float_graph() {
+        let dir = temp_dir("replaced-scale-dtype");
+        let path = dir.join("model.safetensors");
+        let mut cfg = block_float_config();
+        let mut tensors = block_float_tensors(&cfg, |_| false);
+        write_shard(&path, &tensors);
+
+        // Stop between the two header reads in probe_packed_bank.
+        cfg.set_packed_experts(Some(PackedExpertSpecs::new()));
+        let specs = packed_parts_specs(&dir, &cfg).unwrap();
+        cfg.set_packed_experts(Some(specs));
+        assert_eq!(packed_scale_dtype(&dir, &cfg).unwrap(), QuantScaleDtype::U8);
+
+        // Keep the 8-bit weights. Two U8 scales per row become one F16
+        // scale and a matching bias for affine group 64.
+        let mut biases = Vec::new();
+        for (name, dtype, shape, bytes) in &mut tensors {
+            if let Some(stem) = name.strip_suffix(".scales") {
+                *dtype = "F16";
+                shape[2] = 1;
+                biases.push((
+                    format!("{stem}.biases"),
+                    "F16",
+                    shape.clone(),
+                    bytes.clone(),
+                ));
+            }
+        }
+        tensors.extend(biases);
+        write_shard(&path, &tensors);
+        let err = packed_scale_dtype(&dir, &cfg).unwrap_err();
+        assert!(err.contains("mxfp8") && err.contains("F16"), "{err}");
+        let mut fresh = block_float_config();
+        let (dtype, specs) = probe_packed_bank(&dir, &mut fresh).unwrap();
+        assert_eq!(dtype, QuantScaleDtype::F16);
+        assert_eq!(specs.len(), 6);
+        assert!(specs.values().all(|s| *s == QuantSpec::affine(8, 64)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn replacing_mxfp8_with_valid_nvfp4_is_rejected_before_upload() {
+        use super::super::{ProjectionLayout, upload_weights_with_sink};
+
+        let dir = temp_dir("replaced-block-float");
+        let path = dir.join("model.safetensors");
+        let base = block_float_config();
+        let mut cfg = base.clone();
+        let down = "model.layers.0.mlp.experts.down_proj.weight";
+        write_shard(&path, &block_float_tensors(&base, |_| false));
+        resolve_with_host(&dir, &mut cfg, "cuda", None, HOST).unwrap();
+
+        // Same logical [8, 64, 64], but different packed widths, groups and
+        // global-scale ABI. A fresh probe accepts the replacement on its own.
+        write_shard(&path, &block_float_tensors(&base, |name| name == down));
+        let mut fresh = base;
+        resolve_with_host(&dir, &mut fresh, "cuda", None, HOST).unwrap();
+        assert!(recorded(&fresh).iter().any(|&(layer, slot, spec)| {
+            layer == 0
+                && slot == ExpertSlot::Down
+                && spec.mode == QuantMode::Nvfp4
+                && spec.global_scale
+        }));
+        let err = upload_weights_with_sink(
+            &dir,
+            &cfg,
+            false,
+            ProjectionLayout::OutIn,
+            |_, _, _, _, _| panic!("must reject a changed spec before any upload"),
+        )
+        .unwrap_err();
+        for needle in [down, "nvfp4", "global_scale", "expects mxfp8"] {
+            assert!(err.contains(needle), "{needle} in {err}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn check_block_float_upload(
+        dir: &Path,
+        cfg: &RuntimeConfig,
+        nv: impl Fn(&str) -> bool,
+    ) -> (usize, usize) {
+        use super::super::{
+            ProjectionLayout, WDT_F32, WDT_U32, WeightBuf, upload_weights_with_sink,
+        };
+
+        let specs = cfg.weight_specs();
+        // Graph order is gate, up, down per layer. Index by the packed arg,
+        // not the sidecar name or the order in which the sink is called.
+        let mut globals = vec![None; specs.len()];
+        let mut offset = 0;
+        for (i, spec) in specs.iter().enumerate() {
+            if let Some((name, QuantPart::Packed)) = spec.quant_raw_part() {
+                if nv(name) {
+                    globals[i + 2] = Some(global_vector(offset));
+                }
+                offset += 8;
+            }
+        }
+        let mut parts = 0;
+        let mut global_vectors = 0;
+        upload_weights_with_sink(
+            dir,
+            cfg,
+            false,
+            ProjectionLayout::OutIn,
+            |i, buf, code, rank, dims| {
+                if let Some((name, part)) = specs[i].quant_raw_part() {
+                    let WeightBuf::Raw(bytes) = buf else {
+                        panic!("{name} was widened")
+                    };
+                    let (expected, cols) = match part {
+                        QuantPart::Packed => (WDT_U32, if nv(name) { 512 } else { 1024 }),
+                        QuantPart::Scales => (
+                            QuantScaleDtype::U8.weight_dtype_code(),
+                            if nv(name) { 256 } else { 128 },
+                        ),
+                        QuantPart::GlobalScale => {
+                            assert!(nv(name), "unexpected {name}");
+                            let expected = globals[i].take().expect("unexpected global arg");
+                            assert_eq!(bytes.as_slice(), expected.as_slice(), "arg {i}: {name}");
+                            global_vectors += 1;
+                            (WDT_F32, 1)
+                        }
+                        QuantPart::Biases => panic!("block-float has no biases"),
+                    };
+                    assert_eq!((code, rank, dims), (expected, 2, [8, cols, 0, 0]), "{name}");
+                    parts += 1;
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(globals.iter().all(Option::is_none));
+        (parts, global_vectors)
+    }
+
+    #[test]
+    fn declared_nvfp4_bank_stays_packed_and_uploads_per_expert_globals() {
+        let mut value: serde_json::Value =
+            serde_json::from_str(include_str!("../assets/gpt-oss-mxfp4-tiny/config.json")).unwrap();
+        value["quantization"] = serde_json::json!({
+            "mode": "nvfp4", "bits": 4, "group_size": 16, "global_scale": true
+        });
+        let config = Config::from_json_str(&value.to_string()).unwrap();
+        let mut cfg = RuntimeConfig::Dense(Box::new(config));
+        let tensors = block_float_tensors(&cfg, |_| true);
+        let dir = temp_dir("declared-nvfp4");
+        write_shard(&dir.join("model.safetensors"), &tensors);
+
+        // No header opt-in. Even when the f32 bank fits, all six projections
+        // must stay packed, with one F32 global-scale vector apiece.
+        resolve_with_host(&dir, &mut cfg, "cuda", None, HOST).unwrap();
+        assert!(is_packed(&cfg));
+        assert_eq!(cfg.quant_scale_dtype(), QuantScaleDtype::U8);
+        let declared = cfg.quantization().unwrap().packed_spec();
+        assert_eq!(declared.mode, QuantMode::Nvfp4);
+        assert!(declared.global_scale);
+        for (_, _, spec) in recorded(&cfg) {
+            assert_eq!(spec, declared);
+        }
+        assert_eq!(check_block_float_upload(&dir, &cfg, |_| true), (18, 6));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mixed_block_float_bank_probes_and_uploads_the_selected_abi() {
+        use super::super::{ProjectionLayout, upload_weights_with_sink};
+
+        let base = block_float_config();
+        let nv = |name: &str| name.contains("layers.0.") && !name.contains("down_proj");
+        let mut tensors = block_float_tensors(&base, nv);
+        let dir = temp_dir("mixed-block-float");
+        write_shard(&dir.join("model.safetensors"), &tensors);
+        for (device, raw, needle) in [
+            ("metal", None, "metal"),
+            ("cuda", Some("dequant"), "MLXCEL_XLA_QUANT_EXPERTS=dequant"),
+        ] {
+            let mut cfg = base.clone();
+            let err = resolve_with_host(&dir, &mut cfg, device, raw, HOST).unwrap_err();
+            assert!(
+                err.contains(needle) && err.contains("packed block-float"),
+                "{err}"
+            );
+            assert!(!is_packed(&cfg));
+        }
+        let mut cfg = base;
+        resolve_with_host(&dir, &mut cfg, "cuda", None, Some(1)).unwrap();
+        assert!(is_packed(&cfg));
+        assert_eq!(cfg.quant_scale_dtype(), QuantScaleDtype::U8);
+        for (layer, slot, spec) in recorded(&cfg) {
+            let scaled = layer == 0 && slot != ExpertSlot::Down;
+            assert_eq!(spec.global_scale, scaled);
+            assert_eq!(
+                spec.mode,
+                if scaled {
+                    QuantMode::Nvfp4
+                } else {
+                    QuantMode::Mxfp8
+                }
+            );
+        }
+        assert_eq!(check_block_float_upload(&dir, &cfg, nv), (14, 2));
+
+        // A bad companion must fail both the probe and the pre-upload check,
+        // even on a host where materializing the whole bank would fit.
+        let bad = "model.layers.0.mlp.experts.up_proj.global_scale";
+        let entry = tensors.iter_mut().find(|t| t.0 == bad).unwrap();
+        entry.2 = vec![1];
+        entry.3.truncate(4);
+        write_shard(&dir.join("model.safetensors"), &tensors);
+        let err = upload_weights_with_sink(
+            &dir,
+            &cfg,
+            false,
+            ProjectionLayout::OutIn,
+            |_, _, _, _, _| panic!("must reject before upload"),
+        )
+        .unwrap_err();
+        assert!(err.contains(bad) && err.contains("shape"), "{err}");
+        cfg.set_packed_experts(None);
+        let err = resolve_with_host(&dir, &mut cfg, "cuda", None, HOST).unwrap_err();
+        assert!(err.contains(bad) && err.contains("shape"), "{err}");
+        assert!(!is_packed(&cfg));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// An mxfp4 bank stays packed with its uint8 scales where the packed bank
     /// runs, and is dequantized under the host-memory guard elsewhere (issue
     /// #4249).
@@ -781,18 +1081,23 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// An nvfp4 bank of gpt-oss-20b's shape (24 layers, 32 experts, 3
+    /// A malformed NVFP4 bank of gpt-oss-20b's shape (24 layers, 32 experts, 3
     /// projections of 2880 x 2880) dequantizes to about 71.2 GiB of f32: refused
     /// by name on a 64 GiB host, loaded on a 121 GiB host or when the host size
     /// is unknown (issue #4198; mxfp4 packs since issue #4249).
     #[test]
     fn an_unfittable_nvfp4_bank_is_refused_by_name() {
         let bank: u128 = 24 * 32 * 3 * 2880 * 2880 * 4;
-        let reason = F32BankReason::UnpackableMode(QuantMode::Nvfp4);
+        let reason = F32BankReason::UnpackableMode(QuantSpec {
+            mode: QuantMode::Nvfp4,
+            bits: 4,
+            group_size: 32,
+            global_scale: true,
+        });
         let err = refuse_unfittable_f32_bank(&reason, bank, Some(64u128 << 30)).unwrap_err();
         for needle in [
             "nvfp4",
-            "affine and mxfp4 formulas only",
+            "invalid block-float layout",
             "71.2 GiB",
             "64.0 GiB",
             "MLX backend",

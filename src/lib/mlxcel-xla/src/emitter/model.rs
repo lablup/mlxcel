@@ -33,7 +33,7 @@
 //! `embed` matrix (see [`take_lm_head`]); a tied checkpoint emits no such arg and
 //! is byte-identical to before.
 
-use mlxcel_model_spec::quant::QuantSpec;
+use mlxcel_model_spec::quant::{QuantMode, QuantSpec};
 
 use super::builder::{Builder, Precision, ProjectionLayout, Ty, Val, precision_from_env};
 use super::config::{
@@ -43,10 +43,10 @@ use super::config::{
 use super::delta::{self, DeltaConfig};
 use super::delta_model;
 use super::layer_attn::{AttnWindow, LayerAttn, RopeTableId};
+use super::layer_loop::LayerVisit;
 use super::moe::{self, MoeBiasW, MoeDispatch, MoeLayerW, MoeSharedW, StoredWeight};
 use super::moe_packed::{ExpertSlot, PackedFormat, PackedParts, PackedProj};
 use super::prefill_plan::PrefillEntry;
-use super::quant_plan::packed_spec_biases;
 use super::rope;
 use super::ssm::{self, BcdtNormW, Mamba1MixerW, Mamba2MixerW, SsmLayerState, SsmMixerW};
 use super::ssm_rwkv7::Rwkv7MixerW;
@@ -790,7 +790,7 @@ fn take_layer_weights(
     // dense MLP weights (down/gate/up) here; its expert bank is appended last.
     let gated = !c.dense_mlp;
     let has_ffn = c.layer_has_ffn(li);
-    let has_attn = c.attn_layer_index(li).is_some();
+    let has_attn = c.layer_mixer(li).has_attention();
     let has_post = c.layer_has_post_mixer_norm(li);
     let moe_layer = c.is_moe_layer(li);
     // A parallel MoE layer (Gemma 4 26B-A4B, #4233) keeps its dense MLP.
@@ -1061,8 +1061,8 @@ fn take_layer_weights(
 }
 
 /// Declare the packed parts of a tensor the graph gathers or slices before
-/// dequantizing: the packed `ui32` weight, then its scales and, for an affine
-/// `spec`, its biases ([`packed_spec_biases`]). A routed
+/// dequantizing: the packed `ui32` weight, then its scales and any affine
+/// biases or NVFP4 global scales. A routed
 /// expert bank (`experts = Some(E)`) is flattened to one expert per row, a plain
 /// matrix keeps `[out, cols]`.
 #[allow(clippy::too_many_arguments)]
@@ -1084,12 +1084,18 @@ fn take_packed_proj(
     let meta_ty = Ty::new(shape(in_ / spec.group_size), c.quant_scale_dtype.elt());
     let packed = take_arg(decls, idx, packed_ty, loc.clone());
     let scales = take_arg(decls, idx, meta_ty.clone(), format!("{loc}.scales"));
-    let format = if packed_spec_biases(spec) {
-        PackedFormat::Affine {
+    let format = match spec.mode {
+        QuantMode::Affine => PackedFormat::Affine {
             biases: take_arg(decls, idx, meta_ty, format!("{loc}.biases")),
-        }
-    } else {
-        PackedFormat::Mxfp4
+        },
+        QuantMode::Mxfp4 => PackedFormat::Mxfp4,
+        QuantMode::Mxfp8 => PackedFormat::Mxfp8,
+        QuantMode::Nvfp4 => PackedFormat::Nvfp4 {
+            global_scale: spec.global_scale.then(|| {
+                let ty = Ty::new(vec![experts.unwrap_or(1), 1], "f32");
+                take_arg(decls, idx, ty, format!("{loc}.global_scale"))
+            }),
+        },
     };
     PackedProj {
         parts: PackedParts {
@@ -1113,7 +1119,7 @@ fn take_packed_proj(
 ///
 /// With the packed expert bank (issue #3585, `Config::packed_expert_bank`) each
 /// routed and shared-expert projection is instead its packed parts, packed then
-/// scales then (affine only) biases, in the same position: a routed bank flattened to
+/// scales then any biases or global scale, in the same position: a routed bank flattened to
 /// `[E, out * in_packed]` / `[E, out * n_groups]`, a shared projection
 /// `[out, in_packed]` / `[out, n_groups]`, each sized by the projection's own spec
 /// (`Config::packed_expert_spec`, issue #4298). The router and the shared expert's
@@ -1423,7 +1429,7 @@ pub(super) fn pair_weight_shapes(
     Ok(specs.into_iter().zip(shapes).collect())
 }
 
-fn render_signature(decls: &[ArgDecl]) -> String {
+pub(super) fn render_signature(decls: &[ArgDecl]) -> String {
     let parts: Vec<String> = decls
         .iter()
         .enumerate()
@@ -1463,6 +1469,7 @@ pub(crate) struct Consts {
     hidden_f: Val,
     scale: Val,
     c0: Val,
+    /// One i32 index per layer visit, the start of a KV slab on the slab axis.
     layer_idx: Vec<Val>,
 }
 
@@ -1518,7 +1525,9 @@ fn emit_consts(b: &mut Builder, c: &Config) -> Consts {
     let hidden_f = b.const_f32(c.hidden as f32);
     let scale = b.const_f32(c.scale());
     let c0 = b.const_i32(0);
-    let layer_idx: Vec<Val> = (0..c.n_layers).map(|i| b.const_i32(i as i32)).collect();
+    let layer_idx: Vec<Val> = (0..c.visit_count())
+        .map(|i| b.const_i32(i as i32))
+        .collect();
     Consts {
         cos_table,
         sin_table,
@@ -1667,21 +1676,50 @@ fn normalize_seq(
 /// The weightless half of [`last_axis_rms_norm`]: `x * rsqrt(mean(x^2) + eps)`
 /// over the last axis. Gemma 4's `v_norm` is exactly this (#4199).
 pub(super) fn last_axis_rms(b: &mut Builder, x: &Val, k: &Consts) -> Val {
+    last_axis_rms_with(b, x, &k.zero, &k.eps)
+}
+
+fn last_axis_rms_with(b: &mut Builder, x: &Val, zero: &Val, eps: &Val) -> Val {
     let shape = x.ty.shape.clone();
     let last = shape.len() - 1;
     let d = shape[last];
     let lead: Vec<usize> = (0..last).collect();
     let df = b.const_f32(d as f32);
     let sq = b.multiply(x, x);
-    let ssum = b.reduce_add(&sq, last, &k.zero); // [..lead..]
+    let ssum = b.reduce_add(&sq, last, zero); // [..lead..]
     let red_shape = ssum.ty.shape.clone();
     let dfb = b.broadcast(&df, &[], red_shape.clone());
     let mean = b.divide(&ssum, &dfb);
-    let epsb = b.broadcast(&k.eps, &[], red_shape);
+    let epsb = b.broadcast(eps, &[], red_shape);
     let meps = b.add(&mean, &epsb);
     let r = b.rsqrt(&meps);
     let rb = b.broadcast(&r, &lead, shape);
     b.multiply(x, &rb)
+}
+
+/// Qwen4 normalizes each H-wide stream separately, but the learned scale
+/// spans the full n*H width. The loader already folded the one into `scale`.
+pub(super) fn grouped_rms_norm(
+    b: &mut Builder,
+    x: &Val,
+    scale: &Val,
+    streams: usize,
+    hidden: usize,
+    epsilon: f32,
+) -> Val {
+    assert!(streams > 0 && hidden > 0 && epsilon.is_finite() && epsilon > 0.0);
+    let mut shape = x.ty.shape.clone();
+    assert_eq!(shape.pop(), Some(streams * hidden));
+    assert_eq!(scale.ty.shape, [streams * hidden]);
+    let last = shape.len();
+    shape.extend([streams, hidden]);
+    let grouped = b.reshape(x, shape);
+    let zero = b.const_f32(0.0);
+    let eps = b.const_f32(epsilon);
+    let normalized = last_axis_rms_with(b, &grouped, &zero, &eps);
+    let flat = b.reshape(&normalized, x.ty.shape.clone());
+    let weight = b.broadcast(scale, &[last], x.ty.shape.clone());
+    b.multiply(&flat, &weight)
 }
 
 /// RMSNorm over the LAST axis of `x` (any rank), with `w` broadcast over that axis
@@ -2800,30 +2838,30 @@ impl AttnLayout {
         b: &mut Builder,
         k: &Consts,
         c: &Config,
-        li: usize,
+        visit: &LayerVisit,
         kk: &Val,
         vv: &Val,
         kcache: &mut Val,
         vcache: &mut Val,
     ) -> (Val, Val) {
-        self.write_kv(b, k, c, li, kk, vv, kcache, vcache);
+        self.write_kv(b, k, c, visit, kk, vv, kcache, vcache);
         match self {
             AttnLayout::Prefill { past: None, .. } => (kk.clone(), vv.clone()),
             AttnLayout::Prefill {
                 past: Some(past), ..
-            } => past.join(b, c, li, kk, vv),
-            _ => self.read_kv(b, c, li, kcache, vcache),
+            } => past.join(b, c, visit, kk, vv),
+            _ => self.read_kv(b, c, visit, kcache, vcache),
         }
     }
 
-    /// Write layer `li`'s new K/V into its cache slab.
+    /// Write a visit's new K/V into its cache slab.
     #[allow(clippy::too_many_arguments)]
     fn write_kv(
         &self,
         b: &mut Builder,
         k: &Consts,
         c: &Config,
-        li: usize,
+        visit: &LayerVisit,
         kk: &Val,
         vv: &Val,
         kcache: &mut Val,
@@ -2833,11 +2871,9 @@ impl AttnLayout {
         // layout (#4199). A uniform family's slice is the whole `[n_kv,
         // head_dim]` row, so `(ch, cw) == (nkv, d)` and the reshapes below
         // are the ones it always emitted.
-        let la = c.layer_attn(li);
-        let (ch, cw) = c.kv_row_dims(li);
-        let li = c
-            .attn_layer_index(li)
-            .expect("attention layer has a KV row");
+        let la = c.layer_attn(visit.layer);
+        let (ch, cw) = c.kv_row_dims(visit.layer);
+        let slab = visit.kv_slab.expect("attention layer has a KV row");
         let d = la.head_dim;
         let nkv = la.n_kv;
         match self {
@@ -2850,20 +2886,20 @@ impl AttnLayout {
                 *kcache = b.dynamic_update_slice(
                     &*kcache,
                     &k_upd,
-                    &[&k.layer_idx[li], cache_len, &k.c0, &k.c0],
+                    &[&k.layer_idx[slab], cache_len, &k.c0, &k.c0],
                 );
                 let v_upd = b.reshape(vv, vec![1, 1, ch, cw]);
                 let v_upd = narrow_cache_row(b, v_upd);
                 *vcache = b.dynamic_update_slice(
                     &*vcache,
                     &v_upd,
-                    &[&k.layer_idx[li], cache_len, &k.c0, &k.c0],
+                    &[&k.layer_idx[slab], cache_len, &k.c0, &k.c0],
                 );
             }
             AttnLayout::Ragged {
                 bsz, pos, row_idx, ..
             } => {
-                // Row r writes its `[1,1,1,nkv,d]` K/V at `[r, li, pos[r]]`. `r`
+                // Row r writes its `[1,1,1,nkv,d]` K/V at `[r, slab, pos[r]]`. `r`
                 // indexes both the row consts and the (r, r+1) slice ranges, so a
                 // plain iterator does not fit; keep the range loop.
                 #[allow(clippy::needless_range_loop)]
@@ -2875,14 +2911,14 @@ impl AttnLayout {
                     *kcache = b.dynamic_update_slice(
                         &*kcache,
                         &kk_upd,
-                        &[&row_idx[r], &k.layer_idx[li], &pos_r, &k.c0, &k.c0],
+                        &[&row_idx[r], &k.layer_idx[slab], &pos_r, &k.c0, &k.c0],
                     );
                     let vv_r = b.slice(vv, &[(r, r + 1), (0, nkv), (0, d)]);
                     let vv_upd = b.reshape(&vv_r, vec![1, 1, 1, ch, cw]);
                     *vcache = b.dynamic_update_slice(
                         &*vcache,
                         &vv_upd,
-                        &[&row_idx[r], &k.layer_idx[li], &pos_r, &k.c0, &k.c0],
+                        &[&row_idx[r], &k.layer_idx[slab], &pos_r, &k.c0, &k.c0],
                     );
                 }
             }
@@ -2891,19 +2927,19 @@ impl AttnLayout {
                 *kcache = b.dynamic_update_slice(
                     &*kcache,
                     &k_upd,
-                    &[&k.layer_idx[li], &k.c0, &k.c0, &k.c0],
+                    &[&k.layer_idx[slab], &k.c0, &k.c0, &k.c0],
                 );
                 let v_upd = b.reshape(vv, vec![1, *lp, ch, cw]);
                 *vcache = b.dynamic_update_slice(
                     &*vcache,
                     &v_upd,
-                    &[&k.layer_idx[li], &k.c0, &k.c0, &k.c0],
+                    &[&k.layer_idx[slab], &k.c0, &k.c0, &k.c0],
                 );
             }
         }
     }
 
-    /// The (K, V) slab layer `li` scores against, read from the cache in the
+    /// The (K, V) slab a visit scores against, read from the cache in the
     /// layer's own head layout: its own slab after [`Self::write_kv`], or its
     /// donor's for a KV-shared layer (#4234). The donor has a lower index, so
     /// its write of the current step is already in `kcache` / `vcache`.
@@ -2911,36 +2947,33 @@ impl AttnLayout {
         &self,
         b: &mut Builder,
         c: &Config,
-        li: usize,
+        visit: &LayerVisit,
         kcache: &Val,
         vcache: &Val,
     ) -> (Val, Val) {
-        let layer = li;
-        let la = c.layer_attn(li);
-        let (ch, cw) = c.kv_row_dims(li);
-        let li = c
-            .attn_layer_index(li)
-            .expect("attention layer has a KV row");
+        let la = c.layer_attn(visit.layer);
+        let (ch, cw) = c.kv_row_dims(visit.layer);
+        let slab = visit.kv_slab.expect("attention layer has a KV row");
         let d = la.head_dim;
         let nkv = la.n_kv;
         let seq = c.context_capacity;
         match self {
             AttnLayout::Single { .. } => {
-                let kl = b.slice(kcache, &[(li, li + 1), (0, seq), (0, ch), (0, cw)]);
+                let kl = b.slice(kcache, &[(slab, slab + 1), (0, seq), (0, ch), (0, cw)]);
                 let kl = b.reshape(&kl, vec![seq, nkv, d]);
-                let vl = b.slice(vcache, &[(li, li + 1), (0, seq), (0, ch), (0, cw)]);
+                let vl = b.slice(vcache, &[(slab, slab + 1), (0, seq), (0, ch), (0, cw)]);
                 let vl = b.reshape(&vl, vec![seq, nkv, d]);
                 (kl, vl)
             }
             AttnLayout::Ragged { bsz, .. } => {
                 let kl = b.slice(
                     kcache,
-                    &[(0, *bsz), (li, li + 1), (0, seq), (0, ch), (0, cw)],
+                    &[(0, *bsz), (slab, slab + 1), (0, seq), (0, ch), (0, cw)],
                 );
                 let kl = b.reshape(&kl, vec![*bsz, seq, nkv, d]);
                 let vl = b.slice(
                     vcache,
-                    &[(0, *bsz), (li, li + 1), (0, seq), (0, ch), (0, cw)],
+                    &[(0, *bsz), (slab, slab + 1), (0, seq), (0, ch), (0, cw)],
                 );
                 let vl = b.reshape(&vl, vec![*bsz, seq, nkv, d]);
                 (kl, vl)
@@ -2949,12 +2982,12 @@ impl AttnLayout {
             // KV-shared layer reads one back, in the `[Lp, nkv, d]` layout
             // the freshly projected block has.
             AttnLayout::Prefill { lp, past, .. } => {
-                let kl = b.slice(kcache, &[(li, li + 1), (0, *lp), (0, ch), (0, cw)]);
+                let kl = b.slice(kcache, &[(slab, slab + 1), (0, *lp), (0, ch), (0, cw)]);
                 let kl = b.reshape(&kl, vec![*lp, nkv, d]);
-                let vl = b.slice(vcache, &[(li, li + 1), (0, *lp), (0, ch), (0, cw)]);
+                let vl = b.slice(vcache, &[(slab, slab + 1), (0, *lp), (0, ch), (0, cw)]);
                 let vl = b.reshape(&vl, vec![*lp, nkv, d]);
                 match past {
-                    Some(past) => past.join(b, c, layer, &kl, &vl),
+                    Some(past) => past.join(b, c, visit, &kl, &vl),
                     None => (kl, vl),
                 }
             }
@@ -3366,7 +3399,7 @@ fn emit_mla_attention(
     c: &Config,
     k: &Consts,
     lw: &LayerW,
-    li: usize,
+    visit: &LayerVisit,
     x: &Val,
     layout: &AttnLayout,
     kcache: &mut Val,
@@ -3374,12 +3407,10 @@ fn emit_mla_attention(
 ) -> (Val, Val) {
     let m = c.mla.expect("MLA config");
     let mw = lw.mla.as_ref().expect("MLA layer weights");
-    // The KV cache holds one row per attention layer; a hybrid model's MLA
-    // layer (Kimi-Linear) sits at its compact attention row, not its block
+    // The KV cache holds one slab per visit of an attention layer; a hybrid
+    // model's MLA layer (Kimi-Linear) sits at its compact slab, not its block
     // index (issue #3354).
-    let li = c
-        .attn_layer_index(li)
-        .expect("an MLA layer has a KV cache row");
+    let slab = visit.kv_slab.expect("an MLA layer has a KV cache row");
     let hn = arch_norm(b, c, k, layout, x, &lw.in_ln, lw.in_ln_bias.as_ref());
     // The latent norms take the reference's fixed eps unless it equals the
     // model eps, in which case the shared constant is reused (so a config
@@ -3484,19 +3515,19 @@ fn emit_mla_attention(
             *kcache = b.dynamic_update_slice(
                 kcache,
                 &latent_update,
-                &[&k.layer_idx[li], cache_len, &k.c0, &k.c0],
+                &[&k.layer_idx[slab], cache_len, &k.c0, &k.c0],
             );
             let pe_update = b.reshape(&pe_row, vec![1, 1, 1, cache_width]);
             let pe_update = narrow_cache_row(b, pe_update);
             *vcache = b.dynamic_update_slice(
                 vcache,
                 &pe_update,
-                &[&k.layer_idx[li], cache_len, &k.c0, &k.c0],
+                &[&k.layer_idx[slab], cache_len, &k.c0, &k.c0],
             );
             let latent_slab = b.slice(
                 kcache,
                 &[
-                    (li, li + 1),
+                    (slab, slab + 1),
                     (0, c.context_capacity),
                     (0, 1),
                     (0, m.kv_lora_rank),
@@ -3505,7 +3536,7 @@ fn emit_mla_attention(
             let pe_slab = b.slice(
                 vcache,
                 &[
-                    (li, li + 1),
+                    (slab, slab + 1),
                     (0, c.context_capacity),
                     (0, 1),
                     (m.kv_lora_rank, cache_width),
@@ -3531,21 +3562,21 @@ fn emit_mla_attention(
                 *kcache = b.dynamic_update_slice(
                     kcache,
                     &latent_update,
-                    &[row, &k.layer_idx[li], &pos_r, &k.c0, &k.c0],
+                    &[row, &k.layer_idx[slab], &pos_r, &k.c0, &k.c0],
                 );
                 let pe_row = b.slice(&pe_rows, &[(r, r + 1), (0, cache_width)]);
                 let pe_update = b.reshape(&pe_row, vec![1, 1, 1, 1, cache_width]);
                 *vcache = b.dynamic_update_slice(
                     vcache,
                     &pe_update,
-                    &[row, &k.layer_idx[li], &pos_r, &k.c0, &k.c0],
+                    &[row, &k.layer_idx[slab], &pos_r, &k.c0, &k.c0],
                 );
             }
             let latent_slab = b.slice(
                 kcache,
                 &[
                     (0, *bsz),
-                    (li, li + 1),
+                    (slab, slab + 1),
                     (0, c.context_capacity),
                     (0, 1),
                     (0, m.kv_lora_rank),
@@ -3555,7 +3586,7 @@ fn emit_mla_attention(
                 vcache,
                 &[
                     (0, *bsz),
-                    (li, li + 1),
+                    (slab, slab + 1),
                     (0, c.context_capacity),
                     (0, 1),
                     (m.kv_lora_rank, cache_width),
@@ -3575,13 +3606,13 @@ fn emit_mla_attention(
             *kcache = b.dynamic_update_slice(
                 kcache,
                 &latent_update,
-                &[&k.layer_idx[li], &k.c0, &k.c0, &k.c0],
+                &[&k.layer_idx[slab], &k.c0, &k.c0, &k.c0],
             );
             let pe_update = b.reshape(&pe_rows, vec![1, *lp, 1, cache_width]);
             *vcache = b.dynamic_update_slice(
                 vcache,
                 &pe_update,
-                &[&k.layer_idx[li], &k.c0, &k.c0, &k.c0],
+                &[&k.layer_idx[slab], &k.c0, &k.c0, &k.c0],
             );
             (latent.clone(), k_pe.clone())
         }
@@ -3672,7 +3703,7 @@ fn emit_mla_attention(
         }
     };
     let scores = apply_scale_and_softcap(b, c, k, scores);
-    let scores = layout.add_mask(b, c, li, &scores);
+    let scores = layout.add_mask(b, c, visit.layer, &scores);
     let attention = attn_softmax(b, k, &scores, layout.score_axis());
     let context = match (&expanded, layout) {
         (None, _) => {
@@ -3826,17 +3857,18 @@ fn emit_attention(
     c: &Config,
     k: &Consts,
     lw: &LayerW,
-    li: usize,
+    visit: &LayerVisit,
     x: &Val,
     layout: &AttnLayout,
     kcache: &mut Val,
     vcache: &mut Val,
 ) -> (Val, Val) {
+    let li = visit.layer;
     if c.mla.is_some() {
-        return emit_mla_attention(b, c, k, lw, li, x, layout, kcache, vcache);
+        return emit_mla_attention(b, c, k, lw, visit, x, layout, kcache, vcache);
     }
     if c.kv_source(li).is_some() {
-        return kv_share::emit_attention(b, c, k, lw, li, x, layout, kcache, vcache);
+        return kv_share::emit_attention(b, c, k, lw, visit, x, layout, kcache, vcache);
     }
     let hn = arch_norm(b, c, k, layout, x, &lw.in_ln, lw.in_ln_bias.as_ref());
     let attn_in = c
@@ -3896,7 +3928,7 @@ fn emit_attention(
         }
         _ => q,
     };
-    let (kslab, vslab) = layout.write_read_kv(b, k, c, li, &kk, &vv, kcache, vcache);
+    let (kslab, vslab) = layout.write_read_kv(b, k, c, visit, &kk, &vv, kcache, vcache);
     let scores = layout.raw_scores(b, c, li, &q, &kslab);
     let scores = apply_scale_and_softcap(b, c, k, scores);
     let scores = layout.add_mask(b, c, li, &scores);
@@ -3942,13 +3974,16 @@ fn emit_attention(
 /// The layer's mixer comes from `c.layer_mixer(li)` (issue #3338): an attention
 /// layer runs the block below and writes the KV cache; a recurrent layer runs
 /// [`recurrent::emit_recurrent_block`] and advances its row of `state` instead.
+///
+/// `visit` is one execution of the layer (issue #4280). `lw` and every lookup
+/// by `li` belong to the layer, the KV slab and the state row to the visit.
 #[allow(clippy::too_many_arguments)]
 fn emit_transformer_layer(
     b: &mut Builder,
     c: &Config,
     k: &Consts,
     lw: &LayerW,
-    li: usize,
+    visit: &LayerVisit,
     x: &Val,
     layout: &AttnLayout,
     kcache: &mut Val,
@@ -3956,12 +3991,13 @@ fn emit_transformer_layer(
     state: &mut RecurrentLayers,
     ple: Option<&Val>,
 ) -> Val {
+    let li = visit.layer;
     if c.is_ffn_free_ssm_layer(li) {
-        return recurrent::emit_recurrent_block(b, c, k, lw, li, x, layout, state);
+        return recurrent::emit_recurrent_block(b, c, k, lw, visit, x, layout, state);
     }
     if c.layer_mixer(li) == super::config::MixerKind::Rwkv7 {
         // RWKV7 owns both its time mix and its token-shifted channel mix.
-        return rwkv7::emit_block(b, c, lw, li, x, layout, state);
+        return rwkv7::emit_block(b, c, lw, visit, x, layout, state);
     }
     if matches!(
         c.layer_mixer(li),
@@ -3977,7 +4013,7 @@ fn emit_transformer_layer(
         // its `residual_multiplier`; every other family has none, so
         // `scale_residual` emits nothing for it.
         let hn = arch_norm(b, c, k, layout, x, &lw.in_ln, lw.in_ln_bias.as_ref());
-        let mixed = recurrent::emit_recurrent_mixer(b, c, k, lw, li, &hn, layout, state);
+        let mixed = recurrent::emit_recurrent_mixer(b, c, k, lw, visit, &hn, layout, state);
         let mixed = scale_residual(b, c, mixed);
         let x1 = b.add(x, &mixed);
         let hn2 = mlp_pre_norm(b, c, k, layout, &x1, lw);
@@ -3986,21 +4022,21 @@ fn emit_transformer_layer(
         return b.add(&x1, &down);
     }
     if c.layer_mixer(li) == super::config::MixerKind::Plamo2Mamba {
-        return plamo2::emit_mamba_block(b, c, k, lw, li, x, layout, state);
+        return plamo2::emit_mamba_block(b, c, k, lw, visit, x, layout, state);
     }
     if c.layer_mixer(li) == super::config::MixerKind::Kda {
         // Kimi-Linear KDA layer: `x + mixer(norm(x))`, then a separately normed
         // (dense or MoE) FFN, exactly like the Jamba Mamba branch above.
         let hn = arch_norm(b, c, k, layout, x, &lw.in_ln, lw.in_ln_bias.as_ref());
-        let mixed = kimi::emit_kda_mixer(b, c, k, lw, li, &hn, layout, state);
+        let mixed = kimi::emit_kda_mixer(b, c, k, lw, visit, &hn, layout, state);
         let x1 = b.add(x, &mixed);
         let hn2 = mlp_pre_norm(b, c, k, layout, &x1, lw);
         let down = emit_ffn_body(b, c, k, layout, &x1, &hn2, lw, li);
         return b.add(&x1, &down);
     }
     if c.layer_mixer(li) == super::config::MixerKind::ParallelMamba2Attention {
-        let (hn, attn) = emit_attention(b, c, k, lw, li, x, layout, kcache, vcache);
-        let ssm = recurrent::emit_recurrent_mixer(b, c, k, lw, li, &hn, layout, state);
+        let (hn, attn) = emit_attention(b, c, k, lw, visit, x, layout, kcache, vcache);
+        let ssm = recurrent::emit_recurrent_mixer(b, c, k, lw, visit, &hn, layout, state);
         let mixed = b.add(&ssm, &attn);
         let x1 = b.add(x, &mixed);
         let hn2 = mlp_pre_norm(b, c, k, layout, &x1, lw);
@@ -4013,20 +4049,20 @@ fn emit_transformer_layer(
         return b.add(x, &out);
     }
     if !c.layer_has_ffn(li) {
-        let (_, out) = emit_attention(b, c, k, lw, li, x, layout, kcache, vcache);
+        let (_, out) = emit_attention(b, c, k, lw, visit, x, layout, kcache, vcache);
         return b.add(x, &out);
     }
     if c.parallel_block {
         // Parallel: attention and MLP both read the one input_layernorm output;
         // their results are summed into a single residual (Cohere/Cohere2).
-        let (hn, attn_out) = emit_attention(b, c, k, lw, li, x, layout, kcache, vcache);
+        let (hn, attn_out) = emit_attention(b, c, k, lw, visit, x, layout, kcache, vcache);
         let mlp_out = emit_ffn_body(b, c, k, layout, x, &hn, lw, li);
         let s1 = b.add(x, &attn_out);
         b.add(&s1, &mlp_out)
     } else {
         // Sequential: attention residual, then a re-normed MLP residual, each
         // optionally scaled by the arch's residual multiplier (Granite / MiniCPM).
-        let (_, attn_out) = emit_attention(b, c, k, lw, li, x, layout, kcache, vcache);
+        let (_, attn_out) = emit_attention(b, c, k, lw, visit, x, layout, kcache, vcache);
         let attn_out = scale_residual(b, c, attn_out);
         let x1 = b.add(x, &attn_out);
         let hn2 = mlp_pre_norm(b, c, k, layout, &x1, lw);
@@ -4053,6 +4089,22 @@ fn emit_transformer_layer(
             None => out,
         }
     }
+}
+
+/// The final norm (and its LayerNorm bias) at this graph kind's rank. It runs
+/// after the last layer and, when a loop asks for it, between two passes
+/// ([`LayerVisit::norm_after`]).
+fn emit_final_norm(
+    b: &mut Builder,
+    c: &Config,
+    k: &Consts,
+    layout: &AttnLayout,
+    x: &Val,
+    w: &Option<Val>,
+    bias: &Option<Val>,
+) -> Val {
+    let w = scale_norm_w(b, w, c, k);
+    layout.norm(b, c, k, x, w.as_ref(), bias.as_ref())
 }
 
 /// Emit the complete decode_step module text. With `sample`, the graph ends in
@@ -4385,8 +4437,8 @@ fn emit_decode_impl(
     let mut kcache = a.kcache.clone();
     let mut vcache = a.vcache.clone();
 
-    for li in 0..c.n_layers {
-        let lw = &a.layers[li];
+    for visit in c.layer_visits() {
+        let lw = &a.layers[visit.layer];
         // Full transformer layer (attention + MLP, sequential or parallel), shared
         // with the ragged / prefill graphs (issues #494 / #498).
         x = emit_transformer_layer(
@@ -4394,7 +4446,7 @@ fn emit_decode_impl(
             c,
             &k,
             lw,
-            li,
+            &visit,
             &x,
             &layout,
             &mut kcache,
@@ -4402,20 +4454,30 @@ fn emit_decode_impl(
             &mut state,
             ple.as_ref(),
         );
+        if visit.norm_after {
+            x = emit_final_norm(
+                &mut b,
+                c,
+                &k,
+                &layout,
+                &x,
+                &a.final_norm,
+                &a.final_norm_bias,
+            );
+        }
     }
 
     // --- tail: final norm (+ LayerNorm bias) + LM head (tied embed or untied
     // lm_head), the arch's final logit scaling (Gemma soft-cap / Cohere multiply /
     // Granite / MiniCPM divide), then optional on-device argmax ---
-    let final_w = scale_norm_w(&mut b, &a.final_norm, c, &k);
-    let xf = normalize(
+    let xf = emit_final_norm(
         &mut b,
         c,
         &k,
+        &layout,
         &x,
-        final_w.as_ref(),
-        a.final_norm_bias.as_ref(),
-        h,
+        &a.final_norm,
+        &a.final_norm_bias,
     );
     let logits = b.linear_proj(&xf, head_weight(&a.embed, &a.lm_head)); // [V]
     let logits = apply_logit_scale(&mut b, c, logits);
@@ -4637,6 +4699,8 @@ pub fn emit_decode_batched_with(
     sample: bool,
     precision: Precision,
 ) -> Result<String, String> {
+    c.validate_layer_loop()?;
+    c.check_loop_buffers(bsz)?;
     c.reject_recurrent("uniform batched decode")?;
     // This superseded graph inlines its own attention with one head shape
     // for every layer; the serve path decodes through the ragged graph. A
@@ -4676,6 +4740,50 @@ pub fn emit_decode_batched_with(
              embeddings; use the ragged decode graph"
                 .to_string(),
         );
+    }
+    // This graph hardcodes full attention, ordinary RoPE, pre-norm and
+    // SwiGLU. Do not silently discard a looped layer's mask or weights.
+    if c.layer_loop.is_some_and(|l| l.passes > 1) {
+        let unsupported = [
+            (c.attn_window().is_some(), "windowed attention"),
+            (c.mla.is_some(), "MLA"),
+            (c.phi4_lora.is_some(), "Phi4MM adapters"),
+            (c.layer_mlp_widths.is_some(), "per-layer MLP widths"),
+            (c.q_gate || c.qk_norm.is_some(), "query gates or q/k norms"),
+            (
+                c.rope_interleaved
+                    || c.rotary_width() != c.head_dim
+                    || (0..c.n_layers).any(|li| !c.layer_uses_rope(li)),
+                "interleaved, partial or disabled RoPE",
+            ),
+            (
+                c.norm_style != NormStyle::Plain
+                    || c.norm_one_plus
+                    || c.norm_weightless
+                    || c.parallel_block
+                    || c.dense_mlp
+                    || c.mlp_geglu
+                    || c.mlp_bias
+                    || c.attn_o_bias
+                    || (0..c.n_layers).any(|li| !c.layer_has_post_mixer_norm(li)),
+                "a nonstandard pre-norm or FFN block",
+            ),
+            (
+                c.embed_scale
+                    || c.embedding_multiplier.is_some()
+                    || c.residual_multiplier.is_some()
+                    || c.attn_logit_softcap.is_some()
+                    || c.final_logit_softcap.is_some()
+                    || c.logit_mul.is_some()
+                    || c.logit_div.is_some(),
+                "embedding, residual or logit scaling",
+            ),
+        ];
+        if let Some((_, reason)) = unsupported.into_iter().find(|&(present, _)| present) {
+            return Err(format!(
+                "uniform batched decode cannot combine a layer loop with {reason}; use ragged decode"
+            ));
+        }
     }
     Ok(emit_decode_batched_impl(c, bsz, sample, precision))
 }
@@ -4730,8 +4838,12 @@ fn emit_decode_batched_impl(c: &Config, bsz: usize, sample: bool, precision: Pre
     let mut kcache = a.kcache.clone();
     let mut vcache = a.vcache.clone();
 
-    for li in 0..c.n_layers {
+    for visit in c.layer_visits() {
+        let li = visit.layer;
         let lw = &a.layers[li];
+        let slab = visit
+            .kv_slab
+            .expect("uniform-B batched decode is emitted only for attention layers");
 
         // attention block (RMSNorm over H reuses the [N,H] seq variant, N=B). The
         // superseded uniform-B batched graph serves only the pre-norm families
@@ -4754,29 +4866,29 @@ fn emit_decode_batched_impl(c: &Config, bsz: usize, sample: bool, precision: Pre
         let q = apply_rope_batched(&mut b, &q, &cos_vec, &sin_vec, bsz, nq, d);
         let kk = apply_rope_batched(&mut b, &kk, &cos_vec, &sin_vec, bsz, nkv, d);
 
-        // write new K/V at [:, li, cache_len] across all B rows
+        // write new K/V at [:, slab, cache_len] across all B rows
         let k_upd = b.reshape(&kk, vec![bsz, 1, 1, nkv, d]);
         kcache = b.dynamic_update_slice(
             &kcache,
             &k_upd,
-            &[&k.c0, &k.layer_idx[li], &a.cache_len, &k.c0, &k.c0],
+            &[&k.c0, &k.layer_idx[slab], &a.cache_len, &k.c0, &k.c0],
         );
         let v_upd = b.reshape(&vv, vec![bsz, 1, 1, nkv, d]);
         vcache = b.dynamic_update_slice(
             &vcache,
             &v_upd,
-            &[&k.c0, &k.layer_idx[li], &a.cache_len, &k.c0, &k.c0],
+            &[&k.c0, &k.layer_idx[slab], &a.cache_len, &k.c0, &k.c0],
         );
 
-        // read this layer's cache slabs [B, S, nkv, d]
+        // read this visit's cache slabs [B, S, nkv, d]
         let kl = b.slice(
             &kcache,
-            &[(0, bsz), (li, li + 1), (0, seq), (0, nkv), (0, d)],
+            &[(0, bsz), (slab, slab + 1), (0, seq), (0, nkv), (0, d)],
         );
         let kl = b.reshape(&kl, vec![bsz, seq, nkv, d]);
         let vl = b.slice(
             &vcache,
-            &[(0, bsz), (li, li + 1), (0, seq), (0, nkv), (0, d)],
+            &[(0, bsz), (slab, slab + 1), (0, seq), (0, nkv), (0, d)],
         );
         let vl = b.reshape(&vl, vec![bsz, seq, nkv, d]);
 
@@ -4863,6 +4975,9 @@ fn emit_decode_batched_impl(c: &Config, bsz: usize, sample: bool, precision: Pre
             let act = b.multiply(&silu, &up);
             let down = b.linear_seq_proj(&act, LayerW::dense(&lw.down)); // [B, H]
             x = b.add(&x, &down);
+        }
+        if visit.norm_after {
+            x = rms_norm_seq(&mut b, &x, a.final_norm.as_ref(), &k, bsz, h);
         }
     }
 
@@ -5060,6 +5175,8 @@ pub fn emit_decode_ragged_with_native(
     precision: Precision,
     native: Option<(&str, &str)>,
 ) -> Result<String, String> {
+    c.validate_layer_loop()?;
+    c.check_loop_buffers(bsz)?;
     Ok(emit_decode_ragged_impl(c, bsz, sample, precision, native))
 }
 
@@ -5153,15 +5270,15 @@ fn emit_decode_ragged_impl(
             .unwrap_or_else(|| (k.zero.clone(), k.zero.clone()));
     let mut state = RecurrentLayers::split_rows(&mut b, c, &a.state, bsz);
 
-    for li in 0..c.n_layers {
-        let lw = &a.layers[li];
+    for visit in c.layer_visits() {
+        let lw = &a.layers[visit.layer];
         // Full transformer layer, shared with the single / prefill graphs.
         x = emit_transformer_layer(
             &mut b,
             c,
             &k,
             lw,
-            li,
+            &visit,
             &x,
             &layout,
             &mut kcache,
@@ -5169,18 +5286,27 @@ fn emit_decode_ragged_impl(
             &mut state,
             ple.as_ref(),
         );
+        if visit.norm_after {
+            x = emit_final_norm(
+                &mut b,
+                c,
+                &k,
+                &layout,
+                &x,
+                &a.final_norm,
+                &a.final_norm_bias,
+            );
+        }
     }
 
-    let final_w = scale_norm_w(&mut b, &a.final_norm, c, &k);
-    let xf = normalize_seq(
+    let xf = emit_final_norm(
         &mut b,
         c,
         &k,
+        &layout,
         &x,
-        final_w.as_ref(),
-        a.final_norm_bias.as_ref(),
-        bsz,
-        h,
+        &a.final_norm,
+        &a.final_norm_bias,
     );
     let logits = b.linear_seq_proj(&xf, head_weight(&a.embed, &a.lm_head)); // [B, V]
     // Final logit scaling (Gemma soft-cap / Cohere multiply / Granite / MiniCPM
@@ -5954,7 +6080,8 @@ fn emit_prefill_module(
     let mut state = RecurrentLayers::split(&mut b, c, &state_in, Some(a.real_len.clone()));
     let mut deepstack_states: Option<Val> = None;
 
-    for li in 0..c.n_layers {
+    for visit in c.layer_visits() {
+        let li = visit.layer;
         let lw = &w.layers[li];
         // Full transformer layer, shared with the single / ragged graphs.
         x = emit_transformer_layer(
@@ -5962,7 +6089,7 @@ fn emit_prefill_module(
             c,
             &k,
             lw,
-            li,
+            &visit,
             &x,
             &layout,
             &mut kcache,
@@ -5990,20 +6117,29 @@ fn emit_prefill_module(
                 });
             }
         }
+        if visit.norm_after {
+            x = emit_final_norm(
+                &mut b,
+                c,
+                &k,
+                &layout,
+                &x,
+                &w.final_norm,
+                &w.final_norm_bias,
+            );
+        }
     }
 
     // --- tail: final norm (+ LayerNorm bias), take the row at real_len-1, LM head
     // (tied embed or untied lm_head), then the arch's final logit scaling ---
-    let final_w = scale_norm_w(&mut b, &w.final_norm, c, &k);
-    let xf = normalize_seq(
+    let xf = emit_final_norm(
         &mut b,
         c,
         &k,
+        &layout,
         &x,
-        final_w.as_ref(),
-        w.final_norm_bias.as_ref(),
-        lp,
-        h,
+        &w.final_norm,
+        &w.final_norm_bias,
     ); // [Lp, H]
     let one_i = b.const_i32(1);
     let last_idx = b.subtract(&a.real_len, &one_i); // real_len - 1

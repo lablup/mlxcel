@@ -101,6 +101,17 @@ The native completion object carries `index`, `content`, `tokens`, `id_slot`, `s
 
 **A client that was pointing at `/completions` or `/embeddings` and parsing the OpenAI shape must move to `/v1/completions` or `/v1/embeddings`.** Those two paths are unchanged and stay OpenAI compatible.
 
+#### Multi-vector models return one row per token (#4529)
+
+As in b10621, the native `embedding` array holds one row per pooled sequence, or one row per token when the model does not pool. mlxcel v0.7.0 through v0.10.0-rc.1 concatenated every token of a multi-vector model (LFM2.5-ColBERT, ColIdefics3, ColQwen2.5) into a single row. Later versions return the rows separately:
+
+| Model on `/embedding` or `/embeddings` | v0.7.0 to v0.10.0-rc.1 | Now |
+|---|---|---|
+| Pooled | `[[D values]]` | `[[D values]]` (unchanged) |
+| Multi-vector | `[[tokens * D values]]` | `[[D values], [D values], ...]` |
+
+**A client that splits `embedding[0]` into token vectors itself must read the rows of `embedding` instead.** Without that change it sees only the first token, with no error. A client that has to work with both versions can concatenate all rows and then split by `D`. `/v1/embeddings` is unchanged.
+
 One native request field is refused rather than honored: `n_cmpl` (and its `n` alias) above 1, because mlxcel serves one completion per request and has no path that returns a JSON array of result objects. At one slot that refusal is byte-equivalent to upstream's own, whose schema limit is `1 <= value <= n_parallel` and which refuses rather than clamps: the pinned binary with `-np 1` answers `Field 'n_cmpl': Value must be between 1 <= value <= 1, but got 2`. The value `1` is accepted, so a client that sends the whole schema at its defaults is not turned away.
 
 The other four left that list in #1477 and are honored now, each against a measurement of the pinned binary rather than against the schema's description.

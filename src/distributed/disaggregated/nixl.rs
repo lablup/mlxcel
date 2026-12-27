@@ -115,7 +115,9 @@ fn spawn(role: &str, size: u64) -> Result<Child> {
         (1..=LIMIT).contains(&size),
         "invalid NIXL registration size"
     );
-    Ok(Command::new(python()?)
+    let mut command = Command::new(python()?);
+    crate::server::stop_signals::unblock_in_child(command.as_std_mut());
+    Ok(command
         .env_clear()
         .env("MLXCEL_NIXL_PARENT", std::process::id().to_string())
         .env("PATH", "/usr/bin:/bin")

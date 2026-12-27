@@ -74,7 +74,7 @@ pub(crate) enum WeightSpec {
     /// dequants it in-place ([`Builder::dequant_affine`]). `name` is the exact
     /// tensor (`X.weight` / `X.scales` / `X.biases`). Emitted as three consecutive
     /// specs per projection, matching the emitter's packed / scales / biases args;
-    /// an MXFP4 expert bank (issue #4249) has no biases and takes two.
+    /// block-float banks have no biases and can have an NVFP4 global scale.
     QuantRaw { name: String, part: QuantPart },
     /// Load rows `[start, end)` of the checkpoint tensor `name`, widened to f32
     /// and uploaded as stored (`[end - start, in]`, never transposed or
@@ -103,6 +103,8 @@ pub(crate) enum QuantPart {
     Packed,
     Scales,
     Biases,
+    /// NVFP4 f32 sidecar, one per expert, not a per-group scale.
+    GlobalScale,
 }
 
 impl WeightSpec {
@@ -301,6 +303,15 @@ fn push_experts(out: &mut Vec<WeightSpec>, cfg: &Config, m: &MoeConfig, layer: u
                             start: rows.start,
                             end: rows.end,
                         },
+                    });
+                }
+                if spec.global_scale {
+                    // Even when two slots share a fused matrix, the global
+                    // belongs to the whole plane, not a row band.
+                    let stem = name.strip_suffix(".weight").unwrap_or(&name);
+                    out.push(WeightSpec::QuantRaw {
+                        name: format!("{stem}.global_scale"),
+                        part: QuantPart::GlobalScale,
                     });
                 }
             }
@@ -781,7 +792,7 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
             continue;
         }
         let has_ffn = cfg.layer_has_ffn(i);
-        let has_attn = cfg.attn_layer_index(i).is_some();
+        let has_attn = cfg.layer_mixer(i).has_attention();
         let has_post = cfg.layer_has_post_mixer_norm(i);
         let owns_kv = cfg.kv_source(i).is_none();
         let nemotron = cfg.weight_scheme == crate::emitter::WeightScheme::NemotronH;

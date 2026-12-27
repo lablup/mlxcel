@@ -23,9 +23,9 @@
 //! serve it unchanged. A shared-expert projection keeps the plain rank-2
 //! `[out, in_packed]` triple.
 //!
-//! An MXFP4 bank (gpt-oss, issue #4249) is the same without biases: `ui8` scales
-//! and [`Builder::dequant_mxfp4`]. [`PackedFormat`] is the only difference; the
-//! dispatches below do not depend on it.
+//! A block-float bank uses `ui8` scales instead, no biases. NVFP4 may carry
+//! one f32 global scale per expert. [`PackedFormat`] tracks these operands;
+//! the dispatches below do not depend on the encoding.
 //!
 //! Every projection carries its own width and group ([`PackedExpertSpecs`], issue
 //! #4298), so a bank may mix 1, 2, 4 and 8-bit affine projections or layers.
@@ -49,7 +49,7 @@
 
 use std::collections::BTreeMap;
 
-use mlxcel_model_spec::quant::QuantSpec;
+use mlxcel_model_spec::quant::{QuantMode, QuantSpec};
 
 use super::builder::{Builder, Val};
 use super::config::MoeConfig;
@@ -103,6 +103,10 @@ pub(crate) enum PackedFormat {
     },
     /// MXFP4 (issue #4249): E2M1 values times `ui8` E8M0 group scales.
     Mxfp4,
+    /// E4M3 values times E8M0 group scales.
+    Mxfp8,
+    /// E2M1 values times E4M3 group scales, optionally globally scaled.
+    Nvfp4 { global_scale: Option<Val> },
 }
 
 /// The stored operands of a packed projection, or the same rows of each.
@@ -116,14 +120,18 @@ pub(crate) struct PackedParts {
 }
 
 impl PackedParts {
-    /// The parts with `f` applied to each operand (a gather, slice or reshape).
-    fn map(&self, mut f: impl FnMut(&Val) -> Val) -> Self {
+    /// Gather or slice all operands, including the `[E, 1]` global if present.
+    fn select(&self, mut f: impl FnMut(&Val) -> Val) -> Self {
         Self {
             packed: f(&self.packed),
             scales: f(&self.scales),
             format: match &self.format {
                 PackedFormat::Affine { biases } => PackedFormat::Affine { biases: f(biases) },
                 PackedFormat::Mxfp4 => PackedFormat::Mxfp4,
+                PackedFormat::Mxfp8 => PackedFormat::Mxfp8,
+                PackedFormat::Nvfp4 { global_scale } => PackedFormat::Nvfp4 {
+                    global_scale: global_scale.as_ref().map(f),
+                },
             },
         }
     }
@@ -152,12 +160,26 @@ impl PackedProj {
     /// Dequantize rank-2 `parts` of this projection. The one place that reads
     /// the storage format.
     fn dequant(&self, b: &mut Builder, parts: &PackedParts) -> Val {
-        let PackedParts { packed, scales, .. } = parts;
+        // Unflatten only the per-row operands. The global stays [m, 1].
+        let matrix = |b: &mut Builder, t: &Val| {
+            if self.experts.is_none() {
+                return t.clone();
+            }
+            let cols = t.ty.shape[1].checked_div(self.out).unwrap_or(0);
+            b.reshape(t, vec![t.ty.shape[0] * self.out, cols])
+        };
+        let packed = matrix(b, &parts.packed);
+        let scales = matrix(b, &parts.scales);
         match &parts.format {
             PackedFormat::Affine { biases } => {
-                b.dequant_affine(packed, scales, biases, self.bits, self.group_size)
+                let biases = matrix(b, biases);
+                b.dequant_affine(&packed, &scales, &biases, self.bits, self.group_size)
             }
-            PackedFormat::Mxfp4 => b.dequant_mxfp4(packed, scales, self.group_size),
+            PackedFormat::Mxfp4 => b.dequant_block_float(&packed, &scales, QuantMode::Mxfp4, None),
+            PackedFormat::Mxfp8 => b.dequant_block_float(&packed, &scales, QuantMode::Mxfp8, None),
+            PackedFormat::Nvfp4 { global_scale } => {
+                b.dequant_block_float(&packed, &scales, QuantMode::Nvfp4, global_scale.as_ref())
+            }
         }
     }
 
@@ -173,18 +195,13 @@ impl PackedProj {
     /// Dequantize `m` routed-bank rows (already gathered or sliced to
     /// `[m, out * cols]`) to the `[m, out, in]` f32 expert weights.
     fn dequant_rows(&self, b: &mut Builder, rows: &PackedParts, m: usize) -> Val {
-        let rows = rows.map(|t| {
-            // A zero-width config emits a graph the compiler refuses, not a panic.
-            let cols = t.ty.shape[1].checked_div(self.out).unwrap_or(0);
-            b.reshape(t, vec![m * self.out, cols])
-        });
-        let w = self.dequant(b, &rows);
+        let w = self.dequant(b, rows);
         b.reshape(&w, vec![m, self.out, self.in_])
     }
 
     /// The selected experts' `[M, out, in]` f32 weights for `idx` (`[M, 1]` i32).
     pub(crate) fn gather(&self, b: &mut Builder, idx: &Val) -> Val {
-        let rows = self.parts.map(|t| b.gather_rows_nd(t, idx));
+        let rows = self.parts.select(|t| b.gather_rows_nd(t, idx));
         self.dequant_rows(b, &rows, idx.ty.shape[0])
     }
 
@@ -192,13 +209,13 @@ impl PackedProj {
     /// the gathered rows are dequantized.
     pub(crate) fn gather_matrix_rows(&self, b: &mut Builder, idx: &Val) -> Val {
         debug_assert!(self.experts.is_none(), "a routed bank gathers experts");
-        let rows = self.parts.map(|t| b.gather_rows_nd(t, idx));
+        let rows = self.parts.select(|t| b.gather_rows_nd(t, idx));
         self.dequant(b, &rows)
     }
 
     /// Experts `[e0, e1)` of the bank as `[e1 - e0, out, in]` f32 weights.
     pub(crate) fn slice(&self, b: &mut Builder, e0: usize, e1: usize) -> Val {
-        let rows = self.parts.map(|t| {
+        let rows = self.parts.select(|t| {
             let cols = t.ty.shape[1];
             b.slice(t, &[(e0, e1), (0, cols)])
         });

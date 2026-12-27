@@ -186,6 +186,44 @@ The macOS release workflow also packages a `mlx.metallib` artifact when needed.
 If you distribute binaries manually, verify the runtime package layout against the
 release workflow rather than assuming the executable alone is always sufficient.
 
+## One-line installer
+
+On Linux, one command installs the prebuilt CUDA or ROCm archives:
+
+```bash
+curl -fsSL https://github.com/lablup/mlxcel/releases/latest/download/install.sh | sh
+```
+
+`scripts/install.sh` is attached to each release from v0.10.0 on. It detects the
+architecture and the GPU stack, downloads the `mlxcel` and `mlxcel-server`
+archives with their `.sha256` files, and installs them once both checksums match:
+
+- `<prefix>/lib/mlxcel/` holds the unpacked archives. The CUDA binaries need the
+  bundled `include/` directory beside `bin/`
+  (see [Linux with CUDA](#linux-with-cuda)).
+- `<prefix>/bin/mlxcel` and `<prefix>/bin/mlxcel-server` link into it.
+
+Run it again to upgrade: it replaces `<prefix>/lib/mlxcel` as a whole. To
+uninstall, remove that directory and the two links.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `MLXCEL_VERSION` | `latest` | Release tag to install (for example `v0.10.0`). |
+| `MLXCEL_INSTALL_DIR` | `$HOME/.local` | Install prefix. |
+| `MLXCEL_GPU_STACK` | detected | Force `cuda` or `rocm` instead of probing the host. |
+| `MLXCEL_SKIP_PREREQS` | `0` | Set to `1` to skip the prerequisite report. |
+
+With a pipe, set the variables on `sh`, not on `curl`:
+`curl -fsSL <url> | MLXCEL_VERSION=v0.10.0 sh`.
+
+Detection takes an NVIDIA driver first, then a ROCm runtime. A host with neither
+is refused, because there is no CPU-only archive. That includes an AMD GPU whose
+`amdgpu` driver is loaded without ROCm. A checksum mismatch installs nothing.
+
+The installer does not install system packages. It ends by listing the shared
+libraries the loader cannot find, a C library older than the release needs, and
+missing CUDA toolkit or hipRTC headers. ROCm archives exist for `x86_64` only.
+
 ## Linux with CUDA
 
 Prerequisites vary by distribution and CUDA version. At minimum you need:
@@ -234,6 +272,26 @@ If CUDA is not installed under `/usr/local/cuda`, set `CUDA_HOME`:
 
 ```bash
 CUDA_HOME=/opt/cuda cargo build --release --features cuda
+```
+
+### glibc of the release archives
+
+The Linux release archives (CUDA and ROCm) need glibc 2.39 or newer and the
+libstdc++ of Ubuntu 24.04, so they run on Ubuntu 24.04 and later but not on
+22.04. On an older system the binary stops with ``version `GLIBC_2.39' not
+found``; build from source there. `x86_64` CUDA archives up to v0.10.0-rc.1 can
+need glibc 2.43 (Ubuntu 26.04) instead.
+
+A binary needs at least the glibc it was linked against, so a build on a newer
+distribution does not run on 24.04. The release workflow compiles the `x86_64`
+CUDA binaries in an Ubuntu 24.04 container
+([`docker/Dockerfile.cuda-build`](../docker/Dockerfile.cuda-build)) and checks
+every Linux archive with `scripts/ci/check_glibc_baseline.sh`. The same build
+runs locally with Docker and rustup, without a GPU:
+
+```bash
+CARGO_TARGET_DIR="$PWD/target/cuda-container" scripts/build_cuda_release_container.sh
+scripts/ci/check_glibc_baseline.sh target/cuda-container/release/mlxcel
 ```
 
 ### CUDA architecture selection

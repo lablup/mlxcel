@@ -5860,8 +5860,10 @@ fn nvfp4_vector_and_multi_row_paths_sum_rows_identically() {
 /// Single-query decode SDPA with grouped query heads (the CUDA
 /// `sdpa_decode_gqa` kernels at head dim 256 and 512) against the
 /// materializing reference, with each KV group's query heads laid out as
-/// that group's query rows. Covers GQA factors 1, 2 and 8, a KV view into a
-/// larger cache, and a key count that is not a multiple of the split.
+/// that group's query rows. Covers GQA factors 1, 2, 8 and 16, a KV view into
+/// a larger cache, and a key count that is not a multiple of the split. A
+/// factor of 10 stays on the `sdpa_vector` kernels: the decode kernel's
+/// four-head blocks would score heads 10 and 11 against the wrong KV head.
 #[test]
 fn single_query_decode_sdpa_matches_grouped_reference() {
     random_seed(3650);
@@ -5871,6 +5873,9 @@ fn single_query_decode_sdpa_matches_grouped_reference() {
         (32, 4, 512, 513, 768),
         (8, 8, 256, 37, 64),
         (16, 2, 512, 1029, 1100),
+        (32, 2, 256, 513, 768),
+        (32, 2, 512, 1029, 1100),
+        (20, 2, 256, 513, 768),
     ] {
         let q = astype(&normal(&[1, hq, 1, d]), dtype::BFLOAT16);
         let kc = astype(&normal(&[1, hkv, cap, d]), dtype::BFLOAT16);
@@ -5895,6 +5900,197 @@ fn single_query_decode_sdpa_matches_grouped_reference() {
             );
         }
     }
+}
+
+/// On CUDA a group of 16 query heads must take the `sdpa_decode_gqa` kernels at
+/// head dim 256 and 512, which the reference test above cannot tell: other SDPA
+/// paths meet its tolerance too. The kernel runs such a group as four 4-head
+/// blocks per KV head, exactly what it runs for a group of 8 over the same KV
+/// heads repeated twice, so the two calls agree bit for bit. The large values
+/// cancel between keys with equal scores, which leaves their f32 rounding in
+/// the output and so exposes a path that adds in another order.
+///
+/// At head dim 512 the kernel also serves array masks: a zero mask must keep
+/// the bits, here with a lone KV head whose axis comes from `expand_dims`, so
+/// that its stride need not follow the layout.
+#[test]
+fn single_query_decode_sdpa_group_of_16_takes_the_decode_kernel() {
+    if crate::hardware::gpu_backend_kind() != crate::hardware::GpuBackendKind::Cuda {
+        return;
+    }
+    random_seed(4350);
+    let normal = |shape: &[i32]| unsafe { random_normal(shape, dtype::FLOAT32, std::ptr::null()) };
+    let bf16 = |x: &MlxArray| {
+        let x = astype(x, dtype::BFLOAT16);
+        eval(&x);
+        x
+    };
+    let attend = |q: &MlxArray, k: &MlxArray, v: &MlxArray, mask: *const MlxArray| {
+        let scale = 1.0 / (array_shape(q)[3] as f32).sqrt();
+        // SAFETY: `mask` is null or points at an array that outlives the call.
+        unsafe { fast_scaled_dot_product_attention(q, k, v, scale, mask) }
+    };
+    for d in [256, 512] {
+        for third in [1, 17, 171, 343] {
+            let part = [1, 2, third, d];
+            let q = bf16(&normal(&[1, 32, 1, d]));
+            let paired = normal(&part);
+            let k = concatenate(&concatenate(&paired, &paired, 2), &normal(&part), 2);
+            let large = multiply(&normal(&part), &scale_scalar(1.0e4));
+            let opposite = negative(&large);
+            let v = concatenate(&concatenate(&large, &opposite, 2), &normal(&part), 2);
+            let (k, v) = (bf16(&k), bf16(&v));
+            let by_16 = attend(&q, &k, &v, std::ptr::null());
+            let by_8 = attend(&q, &repeat(&k, 2, 1), &repeat(&v, 2, 1), std::ptr::null());
+            assert!(bit_identical(&by_16, &by_8), "d={d} keys={}", 3 * third);
+            if d == 256 && third == 171 {
+                // If both 8 and 16 fell back together they would still agree.
+                // Group 10 takes the ordinary vector kernel on the same data.
+                let first_ten = |x: &MlxArray| slice(x, &[0; 4], &[1, 10, 1, d]);
+                let first_kv = |x: &MlxArray| slice(x, &[0; 4], &[1, 1, 3 * third, d]);
+                let by_10 = attend(
+                    &first_ten(&q),
+                    &first_kv(&k),
+                    &first_kv(&v),
+                    std::ptr::null(),
+                );
+                assert!(!bit_identical(&first_ten(&by_16), &by_10));
+            }
+        }
+    }
+
+    let (d, kl) = (512, 513);
+    let q = bf16(&normal(&[1, 16, 1, d]));
+    let k = expand_dims(&bf16(&normal(&[1, kl, d])), 1);
+    let v = expand_dims(&bf16(&normal(&[1, kl, d])), 1);
+    let plain = attend(&q, &k, &v, std::ptr::null());
+    let zero_mask = zeros(&[1, 1, 1, kl], dtype::BFLOAT16);
+    let masked = attend(&q, &k, &v, zero_mask.as_ref().unwrap());
+    assert!(bit_identical(&plain, &masked), "zero mask");
+
+    let mut bias = vec![f32::NEG_INFINITY; kl as usize];
+    bias[257] = 0.0;
+    let mask = bf16(&from_slice_f32(&bias, &[1, 1, 1, kl]));
+    let picked = attend(&q, &k, &v, mask.as_ref().unwrap());
+    let row = slice(&v, &[0, 0, 257, 0], &[1, 1, 258, d]);
+    assert!(
+        bit_identical(&picked, &repeat(&row, 16, 1)),
+        "one visible key"
+    );
+}
+
+/// Empty keys and values give a zero product, not an empty output: the
+/// query still has one row. The split kernel would compute a zero chunk.
+#[test]
+fn single_query_decode_sdpa_group_of_16_empty_kv() {
+    if crate::hardware::gpu_backend_kind() != crate::hardware::GpuBackendKind::Cuda {
+        return;
+    }
+    for d in [256, 512] {
+        let q = ones(&[1, 16, 1, d], dtype::BFLOAT16);
+        let kv = zeros(&[1, 1, 0, d], dtype::BFLOAT16);
+        // SAFETY: a null mask selects unmasked attention.
+        let out = unsafe { fast_scaled_dot_product_attention(&q, &kv, &kv, 1.0, std::ptr::null()) };
+        assert_eq!(array_shape(&out), array_shape(&q));
+        assert!(bit_identical(&out, &zeros_like(&q)), "d={d}");
+    }
+}
+
+/// Invalid lengths must not reach the split kernel or abort the process
+/// when MLX constructs the fallback matrix product.
+#[test]
+fn single_query_decode_sdpa_group_of_16_mismatched_kv() {
+    if crate::hardware::gpu_backend_kind() != crate::hardware::GpuBackendKind::Cuda {
+        return;
+    }
+    for d in [256, 512] {
+        let q = ones(&[1, 16, 1, d], dtype::BFLOAT16);
+        let short = ones(&[1, 1, 16, d], dtype::BFLOAT16);
+        let long = ones(&[1, 1, 17, d], dtype::BFLOAT16);
+        for (k, v) in [(&short, &long), (&long, &short)] {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: a null mask selects unmasked attention.
+                unsafe { fast_scaled_dot_product_attention(&q, k, v, 1.0, std::ptr::null()) }
+            }));
+            assert!(result.is_err(), "accepted mismatched K/V at d={d}");
+        }
+    }
+}
+
+#[test]
+fn sdpa_mismatched_kv_through_alternate_bridges() {
+    if crate::hardware::gpu_backend_kind() != crate::hardware::GpuBackendKind::Cuda {
+        return;
+    }
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let input = |shape: &[i32]| ones(shape, dtype::BFLOAT16);
+    let q = input(&[1, 16, 1, 256]);
+    let k = input(&[1, 1, 16, 256]);
+    let v = input(&[1, 1, 17, 256]);
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        crate::layers::metal4_attention(&q, &k, &v, 1.0, None, 0.0, 0)
+    }));
+    assert!(result.is_err());
+    let q = input(&[2, 4, 2, 256]);
+    let k = input(&[2, 1, 16, 256]);
+    let v = input(&[2, 1, 17, 256]);
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        causal_attention(&q, &k, &v, 1.0, 0.0, 0)
+    }));
+    assert!(result.is_err());
+}
+
+/// A 512-wide decode has no vector fallback after the shape gate accepts it.
+/// Exercise a misaligned start separately from a misaligned row pitch.
+#[test]
+fn single_query_decode_sdpa_group_of_16_realigns_views() {
+    if crate::hardware::gpu_backend_kind() != crate::hardware::GpuBackendKind::Cuda {
+        return;
+    }
+    random_seed(4351);
+    let input = |shape: &[i32]| {
+        let x = unsafe { random_normal(shape, dtype::FLOAT32, std::ptr::null()) };
+        let x = astype(&x, dtype::BFLOAT16);
+        eval(&x);
+        x
+    };
+    let q = input(&[1, 16, 1, 512]);
+    let k = input(&[1, 1, 17, 512]);
+    let v = input(&[1, 1, 17, 512]);
+    let attend = |q: &MlxArray, k: &MlxArray, v: &MlxArray| {
+        let scale = 1.0 / 512.0_f32.sqrt();
+        // SAFETY: a null mask selects unmasked attention.
+        unsafe { fast_scaled_dot_product_attention(q, k, v, scale, std::ptr::null()) }
+    };
+    let expected = attend(&q, &k, &v);
+    eval(&expected);
+
+    // AsStrided shares the evaluated buffer starting one bf16 past its base.
+    let offset = |x: &MlxArray| {
+        let flat = concatenate(&zeros(&[1], dtype::BFLOAT16), &reshape(x, &[-1]), 0);
+        eval(&flat);
+        let view = as_strided(&flat, &array_shape(x), &array_strides(x), 1);
+        eval(&view);
+        view
+    };
+    let padded = |x: &MlxArray| {
+        let wide = concatenate(x, &zeros(&[1, 1, 17, 1], dtype::BFLOAT16), 3);
+        eval(&wide);
+        let view = slice(&wide, &[0; 4], &array_shape(x));
+        eval(&view);
+        assert_eq!(array_strides(&view)[2], 513);
+        view
+    };
+    let check = |name: &str, q: &MlxArray, k: &MlxArray, v: &MlxArray| {
+        let got = attend(q, k, v);
+        try_eval(&got).unwrap_or_else(|err| panic!("{name}: {err}"));
+        assert!(bit_identical(&got, &expected), "{name}");
+    };
+    check("q offset", &offset(&q), &k, &v);
+    check("k offset", &q, &offset(&k), &v);
+    check("v offset", &q, &k, &offset(&v));
+    check("k pitch", &q, &padded(&k), &v);
+    check("v pitch", &q, &k, &padded(&v));
 }
 
 /// Decode-shaped SDPA timing loop for nsys (Gemma 4 31B sliding layer: 32

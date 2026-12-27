@@ -283,4 +283,4 @@ impl Lfm3AudioConfig {
 
 #[cfg(test)]
 #[path = "config_tests.rs"]
-mod config_tests;
+pub(super) mod config_tests;

@@ -113,7 +113,9 @@ pub enum EngineError {
     /// last-logits variants): a remote pipeline stage answered with an error
     /// or timed out (#2727). The text is the model's client-safe message;
     /// the caller finishes every row of the step with it. Nothing was
-    /// appended to any row's state, so there is nothing to unwind.
+    /// appended to any row's state, so there is nothing to unwind. The one
+    /// exception is a cohort prefill whose logits have an unexpected shape
+    /// ([`Engine::prefill_cohort`]): its rows have advanced and must be closed.
     #[error("forward: {0}")]
     Forward(String),
 }

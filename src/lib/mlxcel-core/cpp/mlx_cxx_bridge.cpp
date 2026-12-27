@@ -5440,6 +5440,11 @@ void clear_memory_cache() {
     mlx::core::clear_cache();
 }
 
+// Like try_async_eval, the Result declaration makes cxx catch MLX errors.
+void try_clear_memory_cache() {
+    clear_memory_cache();
+}
+
 void async_eval(const MlxArray& arr) {
     mlx::core::async_eval(const_cast<array&>(arr.inner));
 }
@@ -5836,6 +5841,47 @@ rust::Vec<uint64_t> rocm_hipblaslt_handle_stats() {
     }
 #endif
     return out;
+}
+
+rust::Vec<uint64_t> rocm_hipblaslt_cache_stats() {
+    rust::Vec<uint64_t> out;
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
+    const auto s = mlx::core::rocm::hipblaslt_cache_stats();
+    for (uint64_t v : {s.algo_selections, s.algo_entries, s.algo_evictions,
+                       s.algo_limit, s.pipe_entries, s.pipe_evictions,
+                       s.pipe_limit}) {
+        out.push_back(v);
+    }
+#else
+    for (int i = 0; i < 7; ++i) {
+        out.push_back(0);
+    }
+#endif
+    return out;
+}
+
+rust::Vec<uint16_t> rocm_hipblaslt_guarded_gemm_for_test(
+    int32_t m,
+    int32_t n,
+    int32_t k,
+    bool bf16,
+    rust::Slice<const uint16_t> a,
+    rust::Slice<const uint16_t> b,
+    size_t guard,
+    bool at_start) {
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
+    const auto c = mlx::core::rocm::hipblaslt_guarded_gemm_for_test(
+        m, n, k, bf16, {a.begin(), a.end()}, {b.begin(), b.end()}, guard,
+        at_start);
+    rust::Vec<uint16_t> out;
+    out.reserve(c.size());
+    for (uint16_t v : c) {
+        out.push_back(v);
+    }
+    return out;
+#else
+    throw std::runtime_error("guarded GEMM: not a ROCm build");
+#endif
 }
 
 rust::Vec<uint64_t> rocm_encoder_stats() {

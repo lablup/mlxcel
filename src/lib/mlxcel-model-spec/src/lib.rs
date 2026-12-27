@@ -56,6 +56,8 @@
 //! - [`quant`]: MLX quantization mode names, the runtime-free mode and layout
 //!   checks, the block-float scalar decoders, and the per-tensor quantization
 //!   plan.
+//! - [`qwen4_layout`] and [`qwen4_ngram`]: Qwen4 norm storage and the
+//!   n-gram table layout, multipliers and EOS-aware hashing.
 //! - [`shard`]: the shard file-name rule for untrusted
 //!   `model.safetensors.index.json` files.
 //! - [`stop_tokens`]: per-family stop and chat turn-end tokens, resolved
@@ -81,6 +83,8 @@ pub mod ministral3;
 pub mod mla;
 pub mod moe_router;
 pub mod quant;
+pub mod qwen4_layout;
+pub mod qwen4_ngram;
 pub mod shard;
 pub mod stop_tokens;
 pub mod tensor_names;

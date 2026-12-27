@@ -16,10 +16,10 @@ use cxx::UniquePtr;
 
 use super::*;
 use crate::cache::{
-    CachePool, LayerStateEncoding, LayerStateSnapshotSpec, PagedKvLayout, SequenceStateBackend,
-    SequenceStateLayout, turbo::BLOCK_SIZE,
+    CachePool, LayerStateEncoding, LayerStateForward, LayerStateSnapshotSpec, PagedKvLayout,
+    SequenceStateBackend, SequenceStateLayout, turbo::BLOCK_SIZE,
 };
-use crate::generate::LanguageModel;
+use crate::generate::{LanguageModel, RowSelection};
 
 const WINDOW: i32 = 8;
 
@@ -36,6 +36,18 @@ fn kinds() -> Vec<LayerStateKind> {
 fn kv(rows: i32, base: f32) -> UniquePtr<MlxArray> {
     let data: Vec<f32> = (0..rows * 4).map(|i| base + i as f32).collect();
     crate::from_slice_f32(&data, &[1, 1, rows, 4])
+}
+
+#[test]
+fn row_selection_prefers_the_per_row_positions_and_refuses_another_count() {
+    let input = crate::from_slice_i32(&[1, 2, 3, 4], &[2, 2]);
+    let request = LayerStateForward::tokens(&input);
+    assert_eq!(request.row_selection(2), Ok(RowSelection::All));
+    let shared = request.with_last_pos(Some(1));
+    assert_eq!(shared.row_selection(2), Ok(RowSelection::Same(1)));
+    let per_row = shared.with_row_last_pos(Some(&[1, 0]));
+    assert_eq!(per_row.row_selection(2), Ok(RowSelection::PerRow(&[1, 0])));
+    assert!(per_row.row_selection(3).is_err());
 }
 
 #[test]

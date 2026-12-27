@@ -27,7 +27,9 @@
 
 use crate::distributed::pipeline::LayerFilter;
 use crate::distributed::pipeline::StageExecutionOutput;
-use crate::distributed::pipeline::partial_loading::filter_weight_map;
+use crate::distributed::pipeline::partial_loading::{
+    drop_experts_outside_stage, filter_weight_map,
+};
 use crate::models::gated_delta::{
     GATED_DELTA_SLOTS, GatedDeltaCache, GatedDeltaOptions, HybridLayerCache, QK_L2NORM_EPS,
     RMSNormGated, fresh_gated_delta_layer_state, gated_delta_into_layer_state,
@@ -49,7 +51,7 @@ use mlxcel_core::cache::{
     LayerStateSnapshotSpec, SequenceId,
 };
 use mlxcel_core::dtype;
-use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel};
+use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, RowSelection, select_rows};
 use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::utils::{PrefillAttention, prefill_causal_mask, silu};
 use mlxcel_core::weights::WeightMap;
@@ -1845,12 +1847,18 @@ impl Qwen35Model {
         caches: &mut [C],
         position_ids: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.forward_internal_at(input_ids, input_embeddings, caches, position_ids, None)
+        self.forward_internal_at(
+            input_ids,
+            input_embeddings,
+            caches,
+            position_ids,
+            RowSelection::All,
+        )
     }
 
-    /// [`Self::forward_internal`] that, with `last_pos`, projects only that
-    /// position's hidden row through the final norm and the LM head and
-    /// returns `[batch, 1, vocab]` logits.
+    /// [`Self::forward_internal`] that projects only the positions `rows`
+    /// selects through the final norm and the LM head: `[batch, 1, vocab]`
+    /// logits unless it selects all of them.
     ///
     /// A prefill samples only the last real position, so the full
     /// `[batch, seq_len, vocab]` projection is pure transient: at a 28K-token
@@ -1863,14 +1871,14 @@ impl Qwen35Model {
         input_embeddings: Option<&MlxArray>,
         caches: &mut [C],
         position_ids: Option<&MlxArray>,
-        last_pos: Option<usize>,
+        rows: RowSelection<'_>,
     ) -> UniquePtr<MlxArray> {
         let h = self.hidden_at(
             input_ids,
             input_embeddings,
             caches,
             position_ids,
-            last_pos,
+            rows,
             None,
         );
         self.project(&h)
@@ -1898,21 +1906,21 @@ impl Qwen35Model {
     }
 
     /// [`Self::forward_internal_at`] without the head: the final-norm hidden
-    /// states of every position, or of `last_pos` alone.
+    /// states of the positions `rows` selects.
     fn hidden_at<C: HybridLayerCache>(
         &self,
         input_ids: &MlxArray,
         input_embeddings: Option<&MlxArray>,
         caches: &mut [C],
         position_ids: Option<&MlxArray>,
-        last_pos: Option<usize>,
+        rows: RowSelection<'_>,
         taps: Option<&mut VisitTaps<'_>>,
     ) -> UniquePtr<MlxArray> {
         let h = match input_embeddings {
             Some(embeds) => mlxcel_core::copy(embeds),
             None => self.embed_tokens.forward(input_ids),
         };
-        self.hidden_from_embeddings(h, caches, position_ids, last_pos, taps)
+        self.hidden_from_embeddings(h, caches, position_ids, rows, taps)
     }
 
     /// What a layer keeps per sequence.
@@ -2556,15 +2564,16 @@ impl Qwen35Model {
 
     /// One padded batched prefill over fresh sequences: a single `[B, L]`
     /// forward over one batched cache, split per row into each sequence's
-    /// layer state.
+    /// layer state. Returns the logits of the positions `selected` names.
     fn forward_batched_prefill(
         &self,
         input_ids: &MlxArray,
         rows: &mut [&mut [LayerState]],
+        selected: RowSelection<'_>,
     ) -> UniquePtr<MlxArray> {
         debug_assert!(self.configured_attention_kv_modes_all_fp16());
         let mut batched_caches = self.make_internal_caches();
-        let logits = self.forward_internal(input_ids, None, &mut batched_caches, None);
+        let logits = self.forward_internal_at(input_ids, None, &mut batched_caches, None, selected);
         for (batch_idx, row) in rows.iter_mut().enumerate() {
             for (layer, cache) in row.iter_mut().zip(&batched_caches) {
                 *layer = match Self::split_batched_cache(cache, batch_idx) {
@@ -2743,7 +2752,7 @@ impl Qwen35Model {
             input_embeddings,
             caches,
             position_ids.as_deref(),
-            last_pos,
+            last_pos.into(),
             taps,
         )
     }
@@ -2949,12 +2958,10 @@ impl Qwen35Model {
         // `<name>.weight` with a packed plane plus `<name>.scales`.
         let weights = crate::models::requantize_fp8_weights(weights, fp8)?;
 
-        // Strip language_model. prefix and sanitize
-        let weights = sanitize_moe_weights(weights, &config)?;
-
-        tracing::info!("[Qwen3.5] Building model...");
-        let model =
-            Self::from_weights_impl(&weights, &config, backbone.is_some(), hadamard.as_ref())?;
+        let model = with_moe_weights(weights, &config, |weights| {
+            tracing::info!("[Qwen3.5] Building model...");
+            Self::from_weights_impl(weights, &config, backbone.is_some(), hadamard.as_ref())
+        })?;
 
         tracing::info!("[Qwen3.5] Model loaded successfully");
         Ok((model, config))
@@ -3307,7 +3314,7 @@ impl Qwen35Model {
         self.refuse_looped_execution("forward_prefill_with_capture_layers");
         let mut taps = VisitTaps::new(capture_layer_ids);
         let h = self.embed_tokens.forward(input_ids);
-        let h = self.hidden_from_embeddings(h, caches, None, None, Some(&mut taps));
+        let h = self.hidden_from_embeddings(h, caches, None, RowSelection::All, Some(&mut taps));
         VerifyOutput {
             logits: self.project(&h),
             hidden_states: self.taps_or_zeros(taps, &h),
@@ -3796,7 +3803,7 @@ impl Qwen35Model {
         caches: &mut [Qwen3NextCache],
     ) -> UniquePtr<MlxArray> {
         let h = self.embed_tokens.forward(input_ids);
-        self.hidden_from_embeddings(h, caches, None, None, None)
+        self.hidden_from_embeddings(h, caches, None, RowSelection::All, None)
     }
 
     /// Post-final-norm hidden states of one standalone `inputs_embeds`
@@ -3856,7 +3863,7 @@ impl Qwen35Model {
             mlxcel_core::copy(inputs_embeds),
             &mut caches,
             position_ids.as_deref(),
-            None,
+            RowSelection::All,
             None,
         )
     }
@@ -3866,8 +3873,8 @@ impl Qwen35Model {
     /// an entry point that splices its own `inputs_embeds` (with explicit
     /// `position_ids`, such as MRoPE positions) shares this loop instead of
     /// copying it; with `None` the layers derive positions from the cache
-    /// offset. `last_pos` keeps that position's row alone; the final norm is
-    /// per row, so slicing before it gives the same row. `taps` records what
+    /// offset. `rows` selects the positions to keep; the final norm is per
+    /// position, so selecting before it gives the same rows. `taps` records what
     /// chosen visits return, for every position, and changes nothing else.
     ///
     /// Used by: [`Self::hidden_at`] (text and VLM forwards, ACE-Music's
@@ -3879,7 +3886,7 @@ impl Qwen35Model {
         h: UniquePtr<MlxArray>,
         caches: &mut [C],
         position_ids: Option<&MlxArray>,
-        last_pos: Option<usize>,
+        rows: RowSelection<'_>,
         mut taps: Option<&mut VisitTaps<'_>>,
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(&h);
@@ -3924,11 +3931,7 @@ impl Qwen35Model {
             },
         );
 
-        let h = match last_pos {
-            Some(pos) => mlxcel_core::generate::logits_at_position(&h, pos),
-            None => h,
-        };
-        self.norm.forward(&h)
+        self.norm.forward(&select_rows(h, rows))
     }
 
     /// Sequence-routed [`Self::forward_speculative`].
@@ -4356,13 +4359,17 @@ impl Qwen35StageModel {
         config.validate_supported().map_err(|e| e.to_string())?;
 
         let mut weights = crate::models::load_text_weights(model_dir, None)?;
-        weights = sanitize_moe_weights(weights, &config)?;
-        let mut effective_filter = filter.clone();
-        if config.tie_word_embeddings && filter.has_lm_head {
-            effective_filter.has_embedding = true;
-        }
-        filter_weight_map(&mut weights, &effective_filter);
-        Self::from_filtered_weights(&weights, &config, filter, stage_index)
+        // The sanitizer reads the conv1d layout off the whole map, so the stage
+        // filter runs after it; the experts it would stack go first.
+        drop_experts_outside_stage(&mut weights, filter);
+        with_moe_weights(weights, &config, |weights| {
+            let mut effective_filter = filter.clone();
+            if config.tie_word_embeddings && filter.has_lm_head {
+                effective_filter.has_embedding = true;
+            }
+            filter_weight_map(weights, &effective_filter);
+            Self::from_filtered_weights(weights, &config, filter, stage_index)
+        })
     }
 
     pub(crate) fn from_filtered_weights(
@@ -4633,11 +4640,22 @@ pub(crate) fn is_shifted_norm(key: &str) -> bool {
 
 ///
 /// Returns `Err` when the per-expert MoE planes disagree in shape or dtype
-/// ([`crate::models::switch_layers::drain_numbered_expert_planes`]).
+/// ([`crate::models::switch_layers::drain_numbered_expert_planes_tracked`]).
 pub fn sanitize_weights(
     mut weights: WeightMap,
     config: &Qwen35Config,
 ) -> Result<WeightMap, String> {
+    super::switch_layers::with_stack_cache(&mut weights, |weights, materialized| {
+        prepare_checkpoint(weights, config, materialized)
+    })?;
+    Ok(weights)
+}
+
+fn prepare_checkpoint(
+    weights: &mut WeightMap,
+    config: &Qwen35Config,
+    materialized: &mut bool,
+) -> Result<(), String> {
     // 1. Detect sanitization needs.
     //
     // The conv1d weight layout is the only reliable raw-vs-converted signal: a raw
@@ -4709,11 +4727,13 @@ pub fn sanitize_weights(
         // qwen3.5-MoE checkpoint failing with "Missing weight: ...gate_proj").
         let experts = format!("model.layers.{l}.mlp.experts");
         for (src_proj, dst_proj) in [("w1", "gate_proj"), ("w2", "down_proj"), ("w3", "up_proj")] {
-            crate::models::switch_layers::drain_numbered_expert_planes(
-                &mut weights,
+            crate::models::switch_layers::drain_expert_bank(
+                weights,
                 &experts,
                 src_proj,
                 &format!("{base}.{dst_proj}"),
+                materialized,
+                Some(config.num_experts),
             )?;
         }
 
@@ -4726,11 +4746,13 @@ pub fn sanitize_weights(
             if weights.contains_key(format!("{}.{}.weight", base, proj).as_str()) {
                 continue;
             }
-            crate::models::switch_layers::drain_numbered_expert_planes(
-                &mut weights,
+            crate::models::switch_layers::drain_expert_bank(
+                weights,
                 &experts,
                 proj,
                 &format!("{base}.{proj}"),
+                materialized,
+                Some(config.num_experts),
             )?;
         }
     }
@@ -4796,7 +4818,7 @@ pub fn sanitize_weights(
         }
     }
 
-    Ok(weights)
+    Ok(())
 }
 
 /// Sanitize weights for MoE wrapper variant (qwen3_5_moe)
@@ -4805,6 +4827,33 @@ pub fn sanitize_moe_weights(
     weights: WeightMap,
     config: &Qwen35Config,
 ) -> Result<WeightMap, String> {
+    sanitize_weights(unwrap_moe_weights(weights), config)
+}
+
+/// Keep the cache scope open until construction drops any partial model.
+pub(crate) fn with_moe_weights<T>(
+    weights: WeightMap,
+    config: &Qwen35Config,
+    build: impl FnOnce(&mut WeightMap) -> Result<T, String>,
+) -> Result<T, String> {
+    super::switch_layers::with_owned_stack_cache(
+        |m| with_text_weights_tracked(unwrap_moe_weights(weights), config, m, build),
+        std::convert::identity,
+    )
+}
+
+/// VLM loaders have already split and canonicalized the text namespace.
+pub(crate) fn with_text_weights_tracked<T>(
+    mut weights: WeightMap,
+    config: &Qwen35Config,
+    materialized: &mut bool,
+    build: impl FnOnce(&mut WeightMap) -> Result<T, String>,
+) -> Result<T, String> {
+    prepare_checkpoint(&mut weights, config, materialized)?;
+    build(&mut weights)
+}
+
+fn unwrap_moe_weights(weights: WeightMap) -> WeightMap {
     let mut sanitized = WeightMap::new();
 
     for (key, value) in weights {
@@ -4851,8 +4900,7 @@ pub fn sanitize_moe_weights(
         }
     }
 
-    // Apply standard sanitization
-    sanitize_weights(sanitized, config)
+    sanitized
 }
 
 // LanguageModel trait implementation.
@@ -4997,20 +5045,18 @@ impl LanguageModel for Qwen35Model {
         for (row_idx, row) in rows.iter().enumerate() {
             self.check_forward_row(row_idx, row, shape[1])?;
         }
+        let selected = request.row_selection(rows.len())?;
         if let [state] = rows {
             return Ok(self.forward_with_mrope_state(
                 request.input_ids,
                 request.input_embeddings,
                 state,
                 request.seq_id(0),
-                request.last_pos,
+                selected.for_row(0),
             ));
         }
-        if request.input_embeddings.is_some() || request.last_pos.is_some() {
-            return Err(
-                "Qwen 3.5 forward: a multi-row batch takes token ids and returns every position"
-                    .to_string(),
-            );
+        if request.input_embeddings.is_some() {
+            return Err("Qwen 3.5 forward: a multi-row batch takes token ids only".to_string());
         }
         let Some(ids) = request.seq_ids else {
             return Err("Qwen 3.5 forward: a multi-row batch needs sequence ids".to_string());
@@ -5031,8 +5077,13 @@ impl LanguageModel for Qwen35Model {
                     &[row_idx as i32, 0],
                     &[row_idx as i32 + 1, shape[1]],
                 );
-                let logits =
-                    self.forward_with_mrope_state(&input, None, state, Some(ids[row_idx]), None);
+                let logits = self.forward_with_mrope_state(
+                    &input,
+                    None,
+                    state,
+                    Some(ids[row_idx]),
+                    selected.for_row(row_idx),
+                );
                 result = Some(match result {
                     Some(acc) => mlxcel_core::concatenate(&acc, &logits, 0),
                     None => logits,
@@ -5041,7 +5092,7 @@ impl LanguageModel for Qwen35Model {
             return result.ok_or_else(|| "Qwen 3.5 forward: empty batch".to_string());
         }
         if shape[1] != 1 {
-            return Ok(self.forward_batched_prefill(request.input_ids, rows));
+            return Ok(self.forward_batched_prefill(request.input_ids, rows, selected));
         }
 
         // Batched decode: one `[B, 1]` step over every row's layer state.

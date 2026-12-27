@@ -405,3 +405,5 @@ fn a_module_that_does_not_fit_the_config_is_refused() {
         assert!(err.contains(name), "{err}");
     }
 }
+
+crate::models::cohort_last_row_harness::cohort_last_row_case!(arcee_cohort_last_row, tiny_model);

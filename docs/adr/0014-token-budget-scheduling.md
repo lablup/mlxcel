@@ -29,7 +29,7 @@ The budget does not engage, with a one-time warning, when the batch is one seque
 1. Every decoding row is scheduled and costs one token.
 2. The remaining `N - decode_rows` tokens go first to the parked chunked prefill and then to queued prompts in dequeue order (priority lane, FIFO within a lane). Each prompt takes `min(remaining prompt, remaining budget, --prefill-chunk-size)` tokens.
 3. At most `--max-batch-prefill` prompts take prefill tokens in one step, the parked one included, and a prompt is admitted only while a batch slot is free (the parked prompt's slot is reserved).
-4. The first prompt the step cannot finish ends the plan. This keeps at most one prompt mid-prefill across steps, which is the scheduler's single parked slot, and it keeps FIFO order.
+4. The first prompt the step cannot finish ends the plan. This keeps at most one prompt mid-prefill across steps, which is the scheduler's single parked slot, and it keeps FIFO order. A prompt that does not fit the budget left but fits a step of its own is not started behind other prefill work; it waits for the next step and runs whole there (amended by issue #4390, where the pieces cost two extra forwards per step).
 5. A prompt that cannot be split (pre-merged VLM embeddings, a model without chunked prefill) is admitted whole when it fits the budget left, or when it is the first prefill of the step, so a prompt longer than `N` still makes progress.
 6. When `N <= decode_rows` the step is decode only, and startup logs that the budget is below `--parallel`.
 

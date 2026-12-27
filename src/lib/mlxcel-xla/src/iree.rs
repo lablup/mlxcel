@@ -924,17 +924,30 @@ fn packed_scale_dtype(model_dir: &Path, cfg: &RuntimeConfig) -> Result<QuantScal
             Dtype::F16 => Some(QuantScaleDtype::F16),
             Dtype::BF16 => Some(QuantScaleDtype::Bf16),
             Dtype::F32 => Some(QuantScaleDtype::F32),
-            // Block-float scales; `resolve_packed_specs` ties them to an MXFP4 bank.
+            // Block-float scales; `resolve_packed_specs` ties them to a block-float bank.
             Dtype::U8 => Some(QuantScaleDtype::U8),
             _ => None,
         };
         parts.push((name.as_str(), resolved, format!("{dtype:?}")));
     }
-    resolve_quant_scale_dtype(
+    let dtype = resolve_quant_scale_dtype(
         parts
             .iter()
             .map(|(name, dtype, raw)| (*name, *dtype, raw.as_str())),
-    )
+    )?;
+    // This pass reopens the shards after the expert format probe. Never
+    // compile a block-float decoder with floating scales, or vice versa.
+    if let RuntimeConfig::Dense(config) = cfg {
+        for ((layer, slot), spec) in &config.packed_expert_specs {
+            let block_float = spec.mode != mlxcel_model_spec::quant::QuantMode::Affine;
+            if block_float != (dtype == QuantScaleDtype::U8) {
+                return Err(format!(
+                    "layer {layer} {slot:?}: {spec} is incompatible with {dtype:?} scales"
+                ));
+            }
+        }
+    }
+    Ok(dtype)
 }
 
 fn checked_ffi_int(value: usize, name: &str) -> Result<c_int, String> {
@@ -993,7 +1006,7 @@ fn runtime_ffi_dimensions(
             dense_ple.map_or(0, |shape| shape[2]),
             "dense_ple_hidden",
         )?,
-        model_layers: checked_ffi_int(cfg.n_layers(), "model_layers")?,
+        model_layers: checked_ffi_int(cfg.visit_count(), "model_layers")?,
         deepstack_layers: checked_ffi_int(
             cfg.deepstack()
                 .map_or(0, |schema| schema.target_layer_indices.len()),
@@ -1009,7 +1022,17 @@ fn runtime_ffi_dimensions(
 }
 
 impl RuntimeConfig {
-    fn from_json(model_dir: &Path, context_capacity: usize) -> Result<Self, String> {
+    /// Read the config an engine on the HAL `device` runs, with `rows` decode
+    /// rows (1 for the single-sequence engine). Every load of either engine goes
+    /// through here, so none runs a model whose buffers Metal addresses wrong
+    /// ([`Config::check_metal_buffers`]). Gemma3n is refused on Metal later
+    /// ([`effective_precision`]).
+    fn from_json(
+        model_dir: &Path,
+        device: &str,
+        rows: usize,
+        context_capacity: usize,
+    ) -> Result<Self, String> {
         let path = model_dir.join("config.json");
         let text = std::fs::read_to_string(&path)
             .map_err(|error| format!("read {}: {error}", path.display()))?;
@@ -1032,10 +1055,12 @@ impl RuntimeConfig {
         // Issue #3339: refuse a Mamba2 grouping whose gated-norm reference is
         // not settled rather than emit silently different output.
         config.check_ssm_norm_grouping()?;
-        config
-            .with_context_capacity(context_capacity)
-            .map(Box::new)
-            .map(Self::Dense)
+        let config = config.with_context_capacity(context_capacity)?;
+        config.check_loop_buffers(rows)?;
+        if device == "metal" {
+            config.check_metal_buffers(rows)?;
+        }
+        Ok(Self::Dense(Box::new(config)))
     }
 
     /// The threaded recurrent-state tensors, in graph-argument order (issue
@@ -1189,15 +1214,18 @@ impl RuntimeConfig {
         }
     }
 
-    fn n_layers(&self) -> usize {
+    /// The decoder layers one forward runs, counting every pass of a looped
+    /// range (issue #4280).
+    fn visit_count(&self) -> usize {
         match self {
-            Self::Dense(config) => config.n_layers,
+            Self::Dense(config) => config.visit_count(),
             Self::Gemma3n(config) => config.n_layers,
         }
     }
 
-    /// The KV cache row each decoder layer reads, in layer order: its own, or
-    /// its donor's for a KV-shared layer (issue #4248).
+    /// The KV cache row each of the [`Self::visit_count`] layers reads, in
+    /// execution order: its own, or its donor's for a KV-shared layer (issue
+    /// #4248).
     ///
     /// # Errors
     ///
@@ -1896,13 +1924,16 @@ const AGGRESSIVE_FUSION_FLAG: &str = "--iree-dispatch-creation-enable-aggressive
 /// ragged; IREE 3.14.0). The tiny fixture compiles either way, so the guard is
 /// `decode_flags_tests::gemma4_e2b_cuda_decode_compiles` on the checkpoint's
 /// own config.
+///
+/// issue #4452: on Metal, a decode with a key mask that only one attention
+/// layer reads (such as the tiny Kimi-Linear graph of issue #3358), a decode
+/// with a wide MoE router, and a multi-row decode with a wide embedding stay
+/// on the defaults ([`Config::metal_decode_needs_default_fusion`]).
 fn decode_compile_flags(cfg: &RuntimeConfig, decode_rows: usize, flags: &[String]) -> Vec<String> {
     let mut decode_flags = flags.to_vec();
     match cfg {
-        // IREE 3.14 on Metal cannot lower the workgroup allocation in the
-        // aggressively fused Kimi-Linear MLA softmax (issue #3358).
         RuntimeConfig::Dense(config)
-            if config.weight_scheme == WeightScheme::KimiLinear
+            if config.metal_decode_needs_default_fusion(decode_rows)
                 && flags
                     .iter()
                     .any(|flag| flag == "--iree-hal-target-device=metal") => {}
@@ -1914,6 +1945,30 @@ fn decode_compile_flags(cfg: &RuntimeConfig, decode_rows: usize, flags: &[String
         RuntimeConfig::Gemma3n(_) => {}
     }
     decode_flags
+}
+
+/// The config a ragged bundle of `b_max` rows is emitted from on `device`. It
+/// reads only the model directory, so a test needs no weights or device.
+///
+/// # Errors
+/// When [`RuntimeConfig::from_json`] refuses the config, or `b_max` is not one
+/// of [`RAGGED_B_VALUES`].
+fn ragged_runtime_config(
+    model_dir: &Path,
+    device: &str,
+    b_max: usize,
+    context_capacity: usize,
+) -> Result<RuntimeConfig, String> {
+    let mut cfg = RuntimeConfig::from_json(model_dir, device, b_max, context_capacity)?;
+    checked_ffi_int(b_max, "b_max")?;
+    if !RAGGED_B_VALUES.contains(&b_max) {
+        return Err(format!(
+            "the OpenXLA serve worker selects B_max from {RAGGED_B_VALUES:?}; \
+             {b_max} is not one of them"
+        ));
+    }
+    cfg.set_ragged_device(device);
+    Ok(cfg)
 }
 
 /// The flags of a bundle's prefill members and of its decode.
@@ -1933,13 +1988,14 @@ fn member_compile_flags(
     let flags = bundle_compile_flags(device, cfg, embeds_cuda_ptx, cache)?;
     let decode = decode_compile_flags(cfg, decode_rows, &flags);
     Ok((
-        cuda_target::prefill_flags(device, &flags, capability),
+        cuda_target::prefill_flags(device, flags, capability),
         decode,
     ))
 }
 
 #[path = "iree_cuda_target.rs"]
 mod cuda_target;
+pub(crate) use cuda_target::{device_capability as cuda_device_capability, encoder_flags};
 #[path = "iree_packed_experts.rs"]
 mod packed_experts;
 #[path = "iree_packed_ple.rs"]
@@ -2608,7 +2664,9 @@ mod checkpoint_name_tests {
         assert!(!parsed.mla.unwrap().absorb_decode);
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("config.json"), json).unwrap();
-        let RuntimeConfig::Dense(config) = RuntimeConfig::from_json(dir.path(), 8).unwrap() else {
+        let RuntimeConfig::Dense(config) =
+            RuntimeConfig::from_json(dir.path(), "local-task", 1, 8).unwrap()
+        else {
             panic!("a dense config");
         };
         assert_eq!(
@@ -2692,6 +2750,71 @@ mod checkpoint_name_tests {
         let error = runtime_ffi_dimensions(&cfg, i32::MAX as usize + 1).unwrap_err();
         assert!(error.contains("n_weights"));
         assert!(error.contains("does not fit"));
+    }
+
+    /// issue #4280: a looped layer is uploaded once, and every pass has its own
+    /// cache row or state row as appropriate for the mixer.
+    #[test]
+    fn layer_loop_sizes_the_runtime_by_visits() {
+        // A short conv, an attention layer and a short conv.
+        let json = include_str!("../assets/lfm2-tiny/config.json");
+        let runtime = |layer_loop: Option<crate::emitter::LayerLoop>| {
+            let mut config = Config::from_json_str(json).unwrap();
+            config.layer_loop = layer_loop;
+            RuntimeConfig::Dense(Box::new(config))
+        };
+        let plain = runtime(None);
+        let looped = runtime(Some(crate::emitter::LayerLoop {
+            start: 0,
+            end: 2,
+            passes: 3,
+            norm_between_passes: false,
+        }));
+        let weights = plain.weight_specs().len();
+        assert_eq!(looped.weight_specs().len(), weights);
+        let one = runtime_ffi_dimensions(&plain, weights).unwrap();
+        let three = runtime_ffi_dimensions(&looped, weights).unwrap();
+        assert_eq!((one.model_layers, three.model_layers), (3, 7));
+        assert_eq!((plain.kv_row()[0], looped.kv_row()[0]), (1, 3));
+        assert_eq!((one.state.dims[0], three.state.dims[0]), (2, 4));
+        assert_ne!(one.state.identity(), three.state.identity());
+        assert_ne!(plain.artifact_identity(), looped.artifact_identity());
+    }
+
+    #[test]
+    fn layer_loop_cache_key_distinguishes_same_shape_graphs() {
+        let keys = |start, norm_between_passes| {
+            let mut config = Config::from_json_str(include_str!("../assets/lfm2-tiny/config.json"))
+                .unwrap()
+                .with_context_capacity(8)
+                .unwrap();
+            config.layer_loop = Some(crate::emitter::LayerLoop {
+                start,
+                end: start + 2,
+                passes: 2,
+                norm_between_passes,
+            });
+            config.validate_layer_loop().unwrap();
+            let graph = crate::emitter::emit_decode_buffer_abi(&config, Precision::F32);
+            let path = cached_vmfb_path(
+                Path::new("iree-compile"),
+                &graph,
+                &["--test"],
+                Path::new("cache"),
+                "decode",
+                config.context_capacity,
+            );
+            (
+                RuntimeConfig::Dense(Box::new(config)).artifact_identity(),
+                path,
+            )
+        };
+        // Both ranges repeat one conv and one attention layer.
+        let (identity, path) = keys(0, false);
+        for (other_identity, other_path) in [keys(1, false), keys(0, true)] {
+            assert_ne!(identity, other_identity);
+            assert_ne!(path, other_path);
+        }
     }
 
     #[test]
@@ -2805,7 +2928,7 @@ mod checkpoint_name_tests {
     fn real_gemma3n_headers_resolve_every_graph_weight_once() {
         let model_dir =
             PathBuf::from(std::env::var_os("GEMMA3N_MODEL_DIR").expect("GEMMA3N_MODEL_DIR"));
-        let cfg = RuntimeConfig::from_json(&model_dir, 8).unwrap();
+        let cfg = RuntimeConfig::from_json(&model_dir, "local-task", 1, 8).unwrap();
         let names: Vec<String> = cfg
             .weight_specs()
             .iter()
@@ -2897,10 +3020,25 @@ fn check_checkpoint_shapes(
             return Err(format!("quant part {name} dtype {dtype:?}, expected U32"));
         }
     }
+    // Recheck the mapped shards against the per-projection ABI chosen at
+    // probe time, even if the checkpoint has since been replaced.
+    let mut packed_experts = std::collections::HashMap::new();
+    if let RuntimeConfig::Dense(config) = cfg
+        && config.packed_expert_bank()
+    {
+        for layer in 0..config.n_layers {
+            for (slot, name) in crate::weights::moe_projection_names(config, layer) {
+                if let Some(spec) = config.packed_expert_spec(layer, slot) {
+                    packed_experts.insert(name, spec);
+                }
+            }
+        }
+    }
     crate::checkpoint_shapes::check_weight_shapes(
         &cfg.graph_weight_shapes()?,
         cfg.quantization().as_ref(),
         cfg.moe(),
+        &packed_experts,
         &resolved,
         &|name| {
             Ok(shards
@@ -3052,6 +3190,7 @@ where
                     };
                     let (code, expect) = match part {
                         QuantPart::Packed => (WDT_U32, Dtype::U32),
+                        QuantPart::GlobalScale => (WDT_F32, Dtype::F32),
                         // issue #603: the dtype the emitter declared for this arg.
                         QuantPart::Scales | QuantPart::Biases => {
                             let dtype = cfg.quant_scale_dtype();
@@ -3075,6 +3214,9 @@ where
                     // same row-major bytes flattened to `[E, out * cols]`, the
                     // shape `take_moe_weights` declares (one expert per row).
                     let shape = match t.shape() {
+                        // Header validation requires one f32 per expert
+                        // (one for a shared matrix). Keep the gather axis.
+                        _ if part == QuantPart::GlobalScale => [t.data().len() / 4, 1],
                         [rows, cols] => [*rows, *cols],
                         [experts, out, cols] if band.is_none() => [*experts, out * cols],
                         other => {
@@ -3708,7 +3850,7 @@ impl IreeLlama {
         // separate weight transpose for the checkpoint layout; the pre-transposed
         // layout removes it (issue #2859). The batching engine keeps `OutIn`
         // because its ragged decode lowers that layout to one fast matmul.
-        let mut cfg = RuntimeConfig::from_json(model_dir, context_capacity)?
+        let mut cfg = RuntimeConfig::from_json(model_dir, device, 1, context_capacity)?
             .with_projection_layout(ProjectionLayout::InOut);
         // issue #2889: run the decode projections from the checkpoint's packed
         // 4-bit weights through the native GEMV. On hip the HSACO is compiled
@@ -4318,7 +4460,8 @@ pub struct IreeRaggedLlama {
     n_weights: usize,
     has_adapter_modes: bool,
     final_logit_softcap: Option<f32>,
-    /// The KV cache row each layer reads, or why the model has no such map.
+    /// The KV cache row each layer of one forward reads (one per pass for a
+    /// looped layer), or why the model has no such map.
     #[cfg(any(feature = "test-support", feature = "diagnostics"))]
     kv_layer_rows: Result<Vec<c_int>, String>,
     dense_ple_shape: Option<[usize; 3]>,
@@ -4439,15 +4582,7 @@ impl IreeRaggedLlama {
                 <= 1
         );
         let load_started = std::time::Instant::now();
-        let mut cfg = RuntimeConfig::from_json(model_dir, context_capacity)?;
-        checked_ffi_int(b_max, "b_max")?;
-        if !RAGGED_B_VALUES.contains(&b_max) {
-            return Err(format!(
-                "the OpenXLA serve worker selects B_max from {RAGGED_B_VALUES:?}; \
-                 {b_max} is not one of them"
-            ));
-        }
-        cfg.set_ragged_device(device);
+        let mut cfg = ragged_runtime_config(model_dir, device, b_max, context_capacity)?;
         // issue #2922: run the ragged batch engine's projections from the
         // checkpoint's packed 4-bit weights through the native multi-row HIP
         // GEMV. As on the single-sequence path, any unsupported checkpoint or
@@ -5172,7 +5307,8 @@ impl IreeRaggedLlama {
 
     /// The K/V every decoder layer reads at 0-based `position` of prefilled
     /// slot `slot`: `[layers, 2 (K,V), kv_width]`, head zero of each cache row.
-    /// A KV-shared layer (Gemma 4 E2B / E4B) returns its donor's row.
+    /// A KV-shared layer (Gemma 4 E2B / E4B) returns its donor's row, and a
+    /// looped layer is listed once per pass, in execution order.
     ///
     /// Test support (issue #4248): it works after any slot prefill, including
     /// the token prefill of a bundle without an embeddings entry.

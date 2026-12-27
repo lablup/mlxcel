@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The `--iree-cuda-target` of the CUDA prefill compiles (issue #4365).
+//! The CUDA target of prefill and encoder compiles (issues #4365 and #4441).
 //!
 //! Without the flag `iree-compile` targets `sm_60` (Pascal), which has no
 //! tensor cores, so every prefill matmul ran as scalar f32 multiply-adds: 99%
@@ -22,6 +22,7 @@
 use std::sync::OnceLock;
 
 use super::c_int;
+use crate::emitter::Precision;
 
 const FLAG: &str = "--iree-cuda-target=";
 
@@ -53,10 +54,9 @@ fn target_for(capability: (u32, u32)) -> Option<(u32, u32)> {
 /// target (a graph that embeds `compute_80` PTX, which has tensor cores too).
 pub(super) fn prefill_flags(
     device: &str,
-    flags: &[String],
+    mut flags: Vec<String>,
     capability: impl FnOnce() -> Option<(u32, u32)>,
 ) -> Vec<String> {
-    let mut flags = flags.to_vec();
     if device != "cuda" || flags.iter().any(|flag| flag.starts_with(FLAG)) {
         return flags;
     }
@@ -66,13 +66,27 @@ pub(super) fn prefill_flags(
     flags
 }
 
+/// Keep the default target for f32 graphs, including explicit f32 overrides.
+/// The tensor-core optimization targets f16 and bf16 contractions.
+pub(crate) fn encoder_flags(
+    device: &str,
+    flags: Vec<String>,
+    precision: Precision,
+    capability: impl FnOnce() -> Option<(u32, u32)>,
+) -> Vec<String> {
+    if precision == Precision::F32 {
+        return flags;
+    }
+    prefill_flags(device, flags, capability)
+}
+
 unsafe extern "C" {
     fn xla_cuda_compute_capability(major: *mut c_int, minor: *mut c_int) -> c_int;
 }
 
 /// The compute capability of the GPU that IREE's `cuda` device opens, asked
 /// once per process. `None` (with one warning) when it cannot be read.
-pub(super) fn device_capability() -> Option<(u32, u32)> {
+pub(crate) fn device_capability() -> Option<(u32, u32)> {
     static CAPABILITY: OnceLock<Option<(u32, u32)>> = OnceLock::new();
     *CAPABILITY.get_or_init(|| {
         let (mut major, mut minor) = (0, 0);
@@ -84,7 +98,8 @@ pub(super) fn device_capability() -> Option<(u32, u32)> {
         if capability.is_none() {
             eprintln!(
                 "mlxcel: could not read the CUDA compute capability (status {rc}); the OpenXLA \
-                 prefill is compiled for sm_60, without tensor cores, and will be slow"
+                 prefill and encoders without an explicit target fall back to sm_60, \
+                 without tensor cores"
             );
         }
         capability

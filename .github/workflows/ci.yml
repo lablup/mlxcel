@@ -132,6 +132,7 @@ jobs:
       webui_installed: ${{ steps.filter.outputs.webui_installed }}
       docker: ${{ steps.filter.outputs.docker }}
       docker_tags: ${{ steps.filter.outputs.docker_tags }}
+      install_script: ${{ steps.filter.outputs.install_script }}
       helm_chart: ${{ steps.filter.outputs.helm_chart }}
     steps:
       - uses: actions/checkout@v7
@@ -339,12 +340,13 @@ jobs:
               - 'docs/webui/**'
               - 'tests/fixtures/webui/**'
               - 'scripts/ci/*webui*'
-            # The Qwen4 MoE quantizer, its test suite and the pinned
-            # requirements the suite installs (#3861). Nothing else in the
-            # tree can move the suite's verdict, so a Rust or model change
-            # does not pay for it.
+            # The Qwen4 MoE quantizer, the MLP requantizer, their test suites
+            # and the pinned requirements the suites install (#3861). Nothing
+            # else in the tree can move their verdict, so a Rust or model
+            # change does not pay for them.
             qwen4_quantizer:
               - 'scripts/quantize_qwen4_moe*.py'
+              - 'scripts/requantize_mlp*.py'
               - 'scripts/ci/qwen4_quantizer*'
             # The workflow files themselves. Deliberately NOT folded into the
             # filters above: those gate what gets compiled, and a workflow edit
@@ -399,6 +401,11 @@ jobs:
             # The image tag rule of release.yml's publish-images job.
             docker_tags:
               - 'scripts/ci/docker_image_tags*'
+              - '.github/workflows/release.yml'
+            # scripts/install.sh and the release.yml job that attaches it.
+            install_script:
+              - 'scripts/install.sh'
+              - 'scripts/ci/install_sh_test.sh'
               - '.github/workflows/release.yml'
             # The Helm chart and the scripts that check it. Gates `helm-chart`.
             helm_chart:
@@ -745,6 +752,12 @@ jobs:
           persist-credentials: false
       - name: Check the A/B harness removes its worktrees and rejects lost rounds
         run: bash scripts/ci/ab_decode_pair_worktree_test.sh
+      # `scripts/ab_output_equality.sh` reported EQUAL for replies that differed
+      # in lines it took for CLI framing. Both tests use fake binaries.
+      - name: Check the output equality gate compares replies byte for byte
+        run: bash scripts/ci/ab_output_equality_test.sh
+      - name: Check the A/B scripts handle their output directories
+        run: bash scripts/ci/ab_scripts_outdir_test.sh
 
   binary-assets:
     name: binary assets
@@ -852,6 +865,10 @@ jobs:
         run: bash scripts/ci/check_nvrtc_headers_test.sh
       - name: Check the container image header guard
         run: bash docker/copy-cuda-headers_test.sh
+      # The check itself runs on the release binaries, in the three Linux jobs
+      # of release.yml (issue #4556).
+      - name: Check the glibc baseline guard
+        run: bash scripts/ci/check_glibc_baseline_test.sh
 
   license-headers:
     name: license headers
@@ -972,10 +989,12 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Install the pinned mlx CPU wheel
+      - name: Install the pinned mlx CPU wheel and numpy
         run: python3 -m pip install -r scripts/ci/qwen4_quantizer_requirements.txt
       - name: Run the Qwen4 quantizer suite
         run: python3 scripts/quantize_qwen4_moe_test.py -v
+      - name: Run the MLP requantizer suite
+        run: python3 scripts/requantize_mlp_test.py -v
 
   webui-bundle:
     name: WebUI bundle
@@ -1584,6 +1603,11 @@ jobs:
   #     but only by hand.
   #   - macOS and `IREE_DIST` builds of the same features. Neither has a runner
   #     with the required distribution.
+  #   - The tests that compile graphs for Metal (`recurrent_metal_compile_tests`
+  #     and `decode_flags_tests::metal_decodes_compile_with_the_production_flags`).
+  #     They are built only on macOS, so no workflow runs them. Run them by hand
+  #     on a Mac after `scripts/iree/setup-macos.sh`, above all when the IREE pin
+  #     moves.
   xla-compile:
     name: OpenXLA feature compile
     needs: changes
@@ -2694,6 +2718,22 @@ jobs:
           persist-credentials: false
       - name: Check the image tag rule
         run: bash scripts/ci/docker_image_tags_test.sh
+
+  # scripts/install.sh (issue #3918): the one-line Linux CUDA/ROCm installer.
+  install-script:
+    name: install.sh
+    needs: changes
+    if: needs.changes.outputs.install_script == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check the one-line installer
+        run: bash scripts/ci/install_sh_test.sh
 
   # ============================================================================
   # Helm chart (hosted, no GPU)

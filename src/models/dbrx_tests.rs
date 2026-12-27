@@ -167,9 +167,7 @@ fn a_null_eos_token_id_falls_back_to_the_tokenizer_id() {
 
 // Model construction and forward.
 
-fn tiny_args() -> ModelArgs {
-    serde_json::from_str(
-        r#"{
+const TINY_CONFIG: &str = r#"{
         "model_type": "dbrx",
         "vocab_size": 64,
         "d_model": 32,
@@ -178,9 +176,91 @@ fn tiny_args() -> ModelArgs {
         "attn_config": { "kv_n_heads": 2, "clip_qkv": 8, "rope_theta": 500000 },
         "ffn_config": { "ffn_hidden_size": 16, "moe_num_experts": 4, "moe_top_k": 2 },
         "tie_word_embeddings": false
-    }"#,
-    )
-    .expect("the tiny config must parse")
+    }"#;
+
+fn tiny_args() -> ModelArgs {
+    serde_json::from_str(TINY_CONFIG).expect("the tiny config must parse")
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn dbrx_releases_stacked_experts_on_missing_projection() {
+    use mlxcel_core::hardware::{GpuBackendKind, gpu_backend_kind};
+    use mlxcel_core::memory::cache_memory;
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if !mlxcel_core::default_device_is_gpu() || gpu_backend_kind() != GpuBackendKind::Cuda {
+        eprintln!("skipping: needs a CUDA GPU");
+        return;
+    }
+    let mut config: serde_json::Value = serde_json::from_str(TINY_CONFIG).unwrap();
+    config["ffn_config"]["ffn_hidden_size"] = 8192.into();
+    let config = config.to_string();
+    let args: ModelArgs = serde_json::from_str(&config).unwrap();
+    let mut weights = tiny_weights(&args);
+    weights.remove("transformer.blocks.0.ffn.experts.0.v1.weight");
+    mlxcel_core::synchronize_default();
+    mlxcel_core::clear_memory_cache();
+    let result = crate::loading::config_backed::try_load_config_backed_model_from_weights(
+        crate::models::ModelType::Dbrx,
+        &config,
+        &mut weights,
+    );
+    assert!(result.is_err());
+    assert!(weights.is_empty(), "failed build retained evaluated banks");
+    mlxcel_core::synchronize_default();
+    let plane = (args.moe_num_experts() * args.d_model * args.ffn_hidden_size() * 4) as u64;
+    assert!(cache_memory() < plane, "cached: {}", cache_memory());
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn dbrx_adapter_stacks_block_experts_before_forward() {
+    use mlxcel_core::hardware::{GpuBackendKind, gpu_backend_kind};
+    use mlxcel_core::memory::{active_memory, peak_memory, reset_peak_memory};
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if !mlxcel_core::default_device_is_gpu() || gpu_backend_kind() != GpuBackendKind::Cuda {
+        eprintln!("skipping: needs a CUDA GPU");
+        return;
+    }
+    let mut config: serde_json::Value = serde_json::from_str(TINY_CONFIG).unwrap();
+    config["ffn_config"]["ffn_hidden_size"] = 8192.into();
+    let config = config.to_string();
+    let args: ModelArgs = serde_json::from_str(&config).unwrap();
+    let mut weights = tiny_weights(&args);
+    let Some(crate::LoadedModel::Dbrx(model)) =
+        crate::loading::config_backed::try_load_config_backed_model_from_weights(
+            crate::models::ModelType::Dbrx,
+            &config,
+            &mut weights,
+        )
+        .unwrap()
+    else {
+        panic!("expected DBRX")
+    };
+    for i in 0..args.n_layers {
+        for proj in ["w1", "v1", "w2"] {
+            assert!(weights.contains_key(&format!(
+                "transformer.blocks.{i}.ffn.switch_mlp.{proj}.weight"
+            )));
+        }
+    }
+    assert!(!weights.keys().any(|k| k.contains(".experts.")));
+    drop(weights);
+    let mut caches = model.make_caches();
+    let tokens = mlxcel_core::from_slice_i32(&[1], &[1, 1]);
+    mlxcel_core::synchronize_default();
+    mlxcel_core::clear_memory_cache();
+    let base = active_memory();
+    reset_peak_memory();
+    let logits = LanguageModel::forward(&model, &tokens, &mut caches, None);
+    mlxcel_core::try_eval(&logits).unwrap();
+    mlxcel_core::synchronize_default();
+    let delta = peak_memory().saturating_sub(base);
+    let plane = (args.moe_num_experts() * args.d_model * args.ffn_hidden_size() * 4) as u64;
+    assert!(delta < plane, "first forward {delta}, plane {plane}");
+    let values = crate::models::embedding_test_support::to_vec(&logits);
+    assert_eq!(values.len(), args.vocab_size);
+    assert!(values.iter().all(|x| x.is_finite()));
 }
 
 fn tiny_weights(args: &ModelArgs) -> WeightMap {
@@ -428,3 +508,32 @@ crate::models::last_row_logits_harness::last_row_case!(dbrx_last_row_logits, || 
     let args = tiny_args();
     DbrxModel::from_weights(&tiny_weights(&args), &args).expect("must build")
 });
+
+#[cfg(feature = "cuda")]
+#[test]
+fn dbrx_rejects_truncated_bank_before_stacking() {
+    use mlxcel_core::hardware::{GpuBackendKind, gpu_backend_kind};
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if !mlxcel_core::default_device_is_gpu() || gpu_backend_kind() != GpuBackendKind::Cuda {
+        eprintln!("skipping: needs a CUDA GPU");
+        return;
+    }
+    let mut weights = tiny_weights(&tiny_args());
+    assert!(
+        weights
+            .remove("transformer.blocks.0.ffn.experts.1.v1.weight")
+            .is_some()
+    );
+    let err = crate::loading::config_backed::try_load_config_backed_model_from_weights(
+        crate::models::ModelType::Dbrx,
+        TINY_CONFIG,
+        &mut weights,
+    )
+    .err()
+    .expect("truncated v1");
+    let err = err.to_string();
+    assert!(
+        err.contains("v1") && err.contains("only 1 of the 4 experts"),
+        "{err}"
+    );
+}

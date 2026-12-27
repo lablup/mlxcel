@@ -26,7 +26,9 @@ use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, dtype};
 
 use super::Qwen4ExpMtpDraftModel;
-use crate::models::qwen4_exp::parity_tests::{fixture, hashed, shape_of, weights};
+use crate::models::qwen4_exp::parity_tests::{
+    fixture, hashed, shape_of, tiny_model_claiming_streams, weights,
+};
 use crate::models::qwen4_exp_mtp_config::Qwen4ExpMtpConfig;
 
 const RTOL: f32 = 1e-5;
@@ -477,6 +479,37 @@ fn validate_target_compat_refuses_a_different_hc_count() {
     target.residual_streams = Some(drafter.config().hc_count());
     drafter.validate_target_compat(&target).expect("same count");
     target.residual_streams = Some(drafter.config().hc_count() + 1);
+    let err = drafter
+        .validate_target_compat(&target)
+        .expect_err("different count");
+    assert!(
+        matches!(err, DrafterError::BindFailed { ref reason } if reason.contains("hc_count")),
+        "{err}"
+    );
+}
+
+/// `speculative_bench` checks the pair through `LoadedModel`, so the guard has
+/// to see the real target's stream count there too (issue #4379).
+#[test]
+fn validate_target_compat_refuses_a_different_hc_count_through_loaded_model() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mtp = fixture("mtp");
+    let drafter =
+        Qwen4ExpMtpDraftModel::from_weights(&weights(&mtp), drafter_config(&mtp)).expect("drafter");
+    let text_model =
+        tiny_model_claiming_streams(&fixture("model"), drafter.config().hc_count() + 1);
+    let target = crate::LoadedModel::Qwen4ExpVLM(crate::vision::Qwen4ExpVLModel {
+        text_model,
+        vision_encoder: None,
+        text_only_path: None,
+        processor: crate::vision::processors::qwen2_vl::Qwen2VLProcessor::new_with_norm(
+            16, 2, 2, [0.5; 3], [0.5; 3],
+        ),
+        image_token_id: 0,
+        video_token_id: 0,
+        vision_start_token_id: 0,
+        spatial_merge_size: 2,
+    });
     let err = drafter
         .validate_target_compat(&target)
         .expect_err("different count");

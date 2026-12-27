@@ -50,7 +50,8 @@
 //! crossing the cxx bridge is an uncatchable `std::terminate`, not a Rust error,
 //! so a check that happens at the first forward pass is not a check.
 
-use mlxcel_core::generate::LanguageModel;
+use mlxcel_core::cache::SequenceId;
+use mlxcel_core::generate::{LanguageModel, RowSelection};
 use mlxcel_core::layers::KVCache;
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
@@ -977,7 +978,23 @@ impl LanguageModel for HeliumModel {
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
         self.inner
-            .forward_batched_impl(input_ids, batch_caches, mask)
+            .forward_batched_impl(input_ids, batch_caches, mask, RowSelection::All)
+    }
+
+    fn forward_batched_last_rows(
+        &self,
+        input_ids: &MlxArray,
+        _seq_ids: Option<&[SequenceId]>,
+        batch_caches: &mut [&mut [KVCache]],
+        mask: Option<&MlxArray>,
+        positions: &[usize],
+    ) -> Option<Result<UniquePtr<MlxArray>, String>> {
+        Some(Ok(self.inner.forward_batched_impl(
+            input_ids,
+            batch_caches,
+            mask,
+            RowSelection::PerRow(positions),
+        )))
     }
 
     fn supports_batched_prefill(&self) -> bool {

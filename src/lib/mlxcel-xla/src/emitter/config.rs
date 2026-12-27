@@ -45,6 +45,7 @@ use super::builder::ProjectionLayout;
 use super::mamba1_config::mamba1_from_json;
 use super::moe_families::MoeTensorNames;
 use super::moe_packed::{ExpertSlot, PackedExpertSpecs};
+use super::prefill_plan::PrefillEntry;
 use super::recurrent_config::mamba2_from_json;
 pub use super::recurrent_config::{MixerKind, StateElem, StateTensorSpec};
 use super::recurrent_gemma_config::recurrent_gemma_from_json;
@@ -54,6 +55,35 @@ use mlxcel_model_spec::quant::QuantSpec;
 /// The largest MoE top-k whose multi-row decode keeps aggressive fusion
 /// ([`Config::multi_row_decode_needs_default_fusion`], issue #4196).
 pub const FUSED_MULTI_ROW_TOP_K: usize = 6;
+
+/// The largest hidden size whose multi-row decode compiles for Metal with
+/// aggressive fusion ([`Config::metal_decode_needs_default_fusion`]).
+const METAL_FUSED_EMBED_WIDTH: usize = 4096;
+
+/// The largest odd part of a hidden size (the size with its factors of two
+/// removed) for which the same holds.
+const METAL_FUSED_EMBED_ODD_PART: usize = 32;
+
+/// The largest number of routed experts for which the same holds at every
+/// tested count.
+const METAL_FUSED_ROUTER_EXPERTS: usize = 56;
+
+/// The largest buffer, in bytes, that a graph addresses correctly on Metal
+/// ([`Config::check_metal_buffers`]).
+const METAL_BUFFER_BYTES: u64 = 1 << 32;
+
+/// The same for one stacked expert weight, measured right at 3 GiB and wrong at
+/// 3.98.
+const METAL_EXPERT_BYTES: u64 = 3 << 30;
+
+/// The attention scores (query heads x capacity x capacity) up to which a
+/// one-pass Metal prefill is right at any context capacity. Past it, IREE
+/// 3.14.0 computes wrong K, V and logits unless the capacity is a multiple of
+/// [`METAL_CAPACITY_MULTIPLE`] ([`Config::check_metal_buffers`]).
+const METAL_ANY_CAPACITY_SCORES: u64 = 1 << 27;
+
+/// Multiples of 16 were right in f16 and f32. In f32 a multiple of 8 was too.
+const METAL_CAPACITY_MULTIPLE: usize = 16;
 
 /// How the RoPE inverse-frequency table is computed. Every kind shares the
 /// `outer(pos, inv_freq)` table build (see [`rope`](super::rope)); they differ
@@ -380,11 +410,11 @@ pub enum WeightScheme {
 /// with the spec the shared [`QuantPlan`](mlxcel_model_spec::quant::QuantPlan)
 /// resolves for it from its safetensors header (issue #4193): affine
 /// `q * scale + bias` per group of `group_size` input columns at any loadable
-/// width, or the MXFP4 / NVFP4 block-float decode.
+/// width, or the MXFP4 / NVFP4 / MXFP8 block-float decode.
 ///
 /// `bits` / `group_size` are the top-level pair, which the packed in-graph
 /// paths run when the top-level mode is affine ([`QuantConfig::is_affine`]),
-/// and a MoE expert bank also when it is MXFP4 ([`QuantConfig::packs_experts`]).
+/// and a MoE expert bank also when it is block-float ([`QuantConfig::packs_experts`]).
 /// Built by [`QuantConfig::affine`] or from `config.json`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuantConfig {
@@ -1058,7 +1088,7 @@ pub struct Config {
     /// the loader from `MLXCEL_XLA_QUANT`; off for every test config, so the
     /// committed goldens stay byte-identical.
     pub packed_args: bool,
-    /// Whether the MoE expert bank keeps the checkpoint's packed affine or MXFP4 tensors
+    /// Whether the MoE expert bank keeps the checkpoint's packed affine or block-float tensors
     /// resident and dequantizes them in the graph (issue #3585). Set by the
     /// loader (`builder::packed_experts_with_override`, on by default for a quantized
     /// MoE checkpoint off Metal) after it confirms every expert tensor is packed;
@@ -1152,6 +1182,11 @@ pub struct Config {
     /// every other family, whose graphs then carry no scale. Which layers
     /// apply it is [`Config::layer_scales_query`].
     pub attn_temperature: Option<AttnTemperature>,
+    /// A range of layers that runs more than once (issue #4280). `None` for
+    /// every family so far, which runs each layer once. A reader that sets it
+    /// has it checked by `Config::validate_dimensions`. Read through
+    /// [`Config::layer_visits`].
+    pub layer_loop: Option<super::layer_loop::LayerLoop>,
 }
 
 /// The query scale `log1p(floor((pos + position_offset) / floor_scale)) *
@@ -1215,6 +1250,59 @@ impl Config {
                 .moe
                 .as_ref()
                 .is_some_and(|moe| moe.top_k > FUSED_MULTI_ROW_TOP_K)
+    }
+
+    /// Whether a decode graph of `rows` rows must compile for Metal without
+    /// IREE's aggressive fusion (issue #4452). IREE 3.14.0 then fuses an
+    /// index-dependent producer into a reduction, and its Metal pipeline cannot
+    /// lower that dispatch: it needs a workgroup buffer of `index` values, or
+    /// more than 32 KiB of workgroup memory. The rule follows three graph
+    /// features, not families:
+    ///
+    /// - A key mask that only one attention layer reads is computed inside that
+    ///   layer's softmax. This is how the tiny Cohere2, LFM2, LFM2-MoE,
+    ///   Nemotron-H, PLaMo 2 and Kimi-Linear (#3358) fixtures fail. Released
+    ///   checkpoints share each mask between layers and keep the fusion.
+    /// - A multi-row decode gathers the token embeddings inside the first
+    ///   layer's input norm. That fails at a hidden size above
+    ///   [`METAL_FUSED_EMBED_WIDTH`], and below it when the odd part of the
+    ///   hidden size exceeds [`METAL_FUSED_EMBED_ODD_PART`], whatever the
+    ///   family.
+    /// - An MoE router compares the expert indices inside its top-k reductions.
+    ///   That fails above [`METAL_FUSED_ROUTER_EXPERTS`] experts, except at odd
+    ///   multiples of 32 such as GLM-4.5's 160. With the default flags such a
+    ///   router still fails at a small top-k (Nemotron-3-Nano), but not at the
+    ///   top-8 of Gemma 4 26B-A4B.
+    ///
+    /// The rule also covers some graphs that compile either way: single-row
+    /// graphs with a one-reader mask, depending on the number of heads; expert
+    /// counts that are not a multiple of 32, such as 72, at one row and partly at
+    /// four; Llama 4's multi-row router; and a few small widths such as 1000.
+    #[must_use]
+    pub fn metal_decode_needs_default_fusion(&self, rows: usize) -> bool {
+        let shift = self
+            .hidden
+            .trailing_zeros()
+            .min(METAL_FUSED_EMBED_WIDTH.trailing_zeros());
+        let wide = self.hidden > METAL_FUSED_EMBED_WIDTH
+            || self.hidden >> shift > METAL_FUSED_EMBED_ODD_PART;
+        let wide_router = self.moe.as_ref().is_some_and(|moe| {
+            moe.n_experts > METAL_FUSED_ROUTER_EXPERTS && moe.n_experts % 64 != 32
+        });
+        self.key_mask_has_one_reader() || wide_router || (rows > 1 && wide && self.has_input_norm())
+    }
+
+    /// Whether the decode's last-built key mask feeds a single attention layer.
+    /// The windowed mask is built from the causal one, so when a layer reads
+    /// it, the causal mask has a second reader. Every visit of a looped layer
+    /// is a reader of its own.
+    fn key_mask_has_one_reader(&self) -> bool {
+        let (windowed, causal): (Vec<usize>, Vec<usize>) = self
+            .layer_visits()
+            .map(|visit| visit.layer)
+            .filter(|&li| self.layer_mixer(li).has_attention())
+            .partition(|&li| self.is_windowed_layer(li));
+        windowed.len() == 1 || (windowed.is_empty() && causal.len() == 1)
     }
 
     /// Hard-coded Llama-3.2-1B-Instruct values (config.json of the spike model).
@@ -1302,6 +1390,7 @@ impl Config {
             layer_mlp_widths: None,
             short_conv: None,
             attn_temperature: None,
+            layer_loop: None,
         }
     }
 
@@ -2582,6 +2671,7 @@ impl Config {
             layer_mlp_widths,
             short_conv: None,
             attn_temperature,
+            layer_loop: None,
         })
     }
 
@@ -2617,6 +2707,117 @@ impl Config {
         // An mlx conversion of a gated-delta model has its norms pre-shifted.
         super::recurrent_checkpoint::adopt_delta_norm_layout(&mut config, model_dir)?;
         Ok(config)
+    }
+
+    /// Refuse a model on Metal when one of its f32 buffers passes
+    /// [`METAL_BUFFER_BYTES`] at `rows` decode rows, or a stacked expert weight
+    /// passes [`METAL_EXPERT_BYTES`] (issue #4452). IREE 3.14.0 addresses the
+    /// part past the limit wrong, in the prefill and in the decode of either
+    /// engine, so the model would answer with wrong tokens or fail the GPU
+    /// command. The buffers to check are:
+    ///
+    /// - the token embedding, for example Gemma 4 31B's (5.25 GiB);
+    /// - the per-layer embedding of Gemma 4 E2B (8.75 GiB), which never stays
+    ///   packed on Metal;
+    /// - each of the K and V caches, which grow with the rows, the context
+    ///   capacity and the passes of a [`Config::layer_loop`]. Gemma 4 12B
+    ///   passes the limit at four rows of 4096 tokens;
+    /// - the per-slot recurrent state tensors of a looped decoder;
+    /// - a stacked expert weight, which never stays packed on Metal. The one of
+    ///   gpt-oss-120b takes 3.96 GiB; its router does not compile either.
+    ///
+    /// The attention scores of a prefill have no size limit: at 7168 tokens
+    /// those of Llama 3.2 1B took 6.1 GiB in one pass and the tokens were right.
+    /// Past [`METAL_ANY_CAPACITY_SCORES`] a one-pass prefill needs an aligned
+    /// capacity instead: the same model answered with wrong tokens at 3000 and
+    /// right ones at 3008. A chunked prefill (issue #4417) is right at any
+    /// capacity, because its scores span whole chunks.
+    ///
+    /// # Errors
+    /// When a buffer is over its limit, or the capacity is not aligned.
+    pub(crate) fn check_metal_buffers(&self, rows: usize) -> Result<(), String> {
+        const OTHER_BACKEND: &str = "use the MLX backend, or MLXCEL_XLA_DEVICE=local-task";
+        let mut buffers = vec![
+            (
+                "token embedding",
+                vec![self.vocab, self.hidden],
+                METAL_BUFFER_BYTES,
+                OTHER_BACKEND,
+            ),
+            (
+                "KV cache",
+                vec![
+                    rows,
+                    self.attn_layer_count(),
+                    self.context_capacity,
+                    self.cache_heads(),
+                    self.cache_dim(),
+                ],
+                METAL_BUFFER_BYTES,
+                "set MLXCEL_XLA_CONTEXT_CAPACITY to a lower multiple of 16, or use the MLX backend",
+            ),
+        ];
+        if self.layer_loop.is_some_and(|l| l.passes > 1) {
+            for state in self.state_tensors() {
+                let mut shape = vec![rows];
+                shape.extend(state.dims);
+                buffers.push((state.name, shape, METAL_BUFFER_BYTES, OTHER_BACKEND));
+            }
+        }
+        if let Some(input) = self.per_layer_input {
+            buffers.push((
+                "per-layer embedding",
+                vec![input.vocab, self.n_layers * input.width],
+                METAL_BUFFER_BYTES,
+                OTHER_BACKEND,
+            ));
+        }
+        if let Some(moe) = &self.moe {
+            buffers.push((
+                "expert weight",
+                vec![moe.n_experts, moe.intermediate, self.hidden],
+                METAL_EXPERT_BYTES,
+                OTHER_BACKEND,
+            ));
+        }
+        for (what, shape, limit, remedy) in buffers {
+            let bytes = shape
+                .iter()
+                .fold(4u64, |bytes, &dim| bytes.saturating_mul(dim as u64));
+            if bytes > limit {
+                return Err(format!(
+                    "the OpenXLA backend cannot run this model on Metal: its {what} {shape:?} \
+                     takes {:.2} GiB in f32, and IREE handles at most {} GiB of it correctly \
+                     there (issue #4452); {remedy}",
+                    bytes as f64 / (1u64 << 30) as f64,
+                    limit >> 30
+                ));
+            }
+        }
+        let one_pass = self.prefill_plan(PrefillEntry::Tokens).chunk().is_none()
+            || self
+                .prefill_plan(PrefillEntry::Embeddings)
+                .chunk()
+                .is_none()
+            || self.deepstack.is_some();
+        // Zero without attention: such a config has no query heads.
+        let capacity = self.context_capacity;
+        let scores = (self.n_q as u64)
+            .saturating_mul(capacity as u64)
+            .saturating_mul(capacity as u64);
+        if one_pass
+            && scores > METAL_ANY_CAPACITY_SCORES
+            && !capacity.is_multiple_of(METAL_CAPACITY_MULTIPLE)
+        {
+            return Err(format!(
+                "the OpenXLA backend cannot run this model on Metal at a context capacity of \
+                 {capacity}: with {} attention heads IREE computes a prefill of that size wrong \
+                 there (issue #4452); set MLXCEL_XLA_CONTEXT_CAPACITY to a multiple of \
+                 {METAL_CAPACITY_MULTIPLE}",
+                self.n_q
+            ));
+        }
+        Ok(())
     }
 
     /// Shape the ragged decode graph for the HAL `device` that will run it. Only
@@ -2662,7 +2863,7 @@ impl Config {
             && self.short_conv.is_none()
     }
 
-    /// Whether an MLX affine or MXFP4 MoE expert bank can stay packed on device
+    /// Whether an MLX affine or block-float MoE expert bank can stay packed on device
     /// (issues #3585, #4249): a quantized checkpoint with a MoE config, in a
     /// mode the graph dequantizes ([`QuantConfig::packs_experts`]). Independent of
     /// [`Self::supports_packed_quant`], which excludes MoE and SSM configs for the
@@ -2712,7 +2913,7 @@ impl Config {
     }
 
     /// Set [`Self::packed_experts`] with every projection in the top-level spec
-    /// and the scale type its mode implies: uint8 for an MXFP4 bank, unchanged
+    /// and the scale type its mode implies: uint8 for a block-float bank, unchanged
     /// for an affine one. For a config that no checkpoint backs (a fixture or a
     /// graph dump); the loader reads both from the tensors instead.
     pub(crate) fn declare_packed_experts(&mut self, packed: bool) {

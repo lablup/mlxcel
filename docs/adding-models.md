@@ -277,6 +277,15 @@ exactly this reason.
    - `src/models/last_row_logits_coverage_tests.rs` lists every implementation
      that keeps the full-logits default, with the reason. A model that cannot
      take the hook is added there.
+   - A model that returns `true` from `supports_batched_prefill` also samples
+     one position per row of a prefill cohort. Give its batched forward a
+     `RowSelection` and call `mlxcel_core::generate::select_rows` before the LM
+     head (`RowSelection::All` for decode). A pool-cache or model-owned family
+     exposes it through `LanguageModel::forward_batched_last_rows`, a
+     scheduler-owned one reads `LayerStateForward::row_selection`, and a wrapper
+     forwards the call. Add a `cohort_last_row_case!` test
+     (`src/models/cohort_last_row_harness.rs`) and an entry in
+     `src/models/cohort_last_row_coverage_tests.rs`.
 10. Check the loaded shapes against the config in the constructors. A
     projection of another width otherwise aborts the process at the first
     forward, and an embedding table shorter than `vocab_size` generates garbage.

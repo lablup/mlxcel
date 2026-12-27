@@ -380,7 +380,7 @@ pub(super) fn emit_kda_mixer(
     c: &Config,
     k: &Consts,
     lw: &LayerW,
-    li: usize,
+    visit: &LayerVisit,
     hn: &Val,
     layout: &AttnLayout,
     state: &mut recurrent::RecurrentLayers,
@@ -389,9 +389,7 @@ pub(super) fn emit_kda_mixer(
         .kda
         .as_ref()
         .expect("a KDA layer takes KDA mixer weights");
-    let s = c
-        .state_layer_index(li)
-        .expect("a KDA layer has a state row");
+    let s = visit.state_row.expect("a KDA layer has a state row");
     match layout {
         AttnLayout::Prefill { .. } => {
             let real_len = state.prefill_real_len().clone();

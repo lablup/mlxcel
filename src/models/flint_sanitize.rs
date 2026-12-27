@@ -15,10 +15,21 @@
 //! Normalize the published mlx-vlm and vendor Flint layouts before loading.
 
 use super::flint_config::ModelArgs;
-use super::switch_layers::drain_numbered_expert_planes;
+use super::switch_layers::drain_numbered_expert_planes_tracked;
 use mlxcel_core::{array_dtype, array_shape, dtype, view, weights::WeightMap};
 
+#[cfg(test)]
 pub(super) fn sanitize(weights: &mut WeightMap, args: &ModelArgs) -> Result<(), String> {
+    crate::models::switch_layers::with_stack_cache(weights, |weights, materialized| {
+        prepare_checkpoint(weights, args, materialized)
+    })
+}
+
+pub(super) fn prepare_checkpoint(
+    weights: &mut WeightMap,
+    args: &ModelArgs,
+    materialized: &mut bool,
+) -> Result<(), String> {
     // One pass over the directory. Avoid scanning all 36k numbered
     // expert keys once per decoder layer on the BF16 export.
     let keys: Vec<_> = weights.keys().cloned().collect();
@@ -84,7 +95,7 @@ pub(super) fn sanitize(weights: &mut WeightMap, args: &ModelArgs) -> Result<(), 
                     }
                 }
             }
-            drain_numbered_expert_planes(weights, &root, proj, &stacked)?;
+            drain_numbered_expert_planes_tracked(weights, &root, proj, &stacked, materialized)?;
         }
     }
     if args.tie_word_embeddings {

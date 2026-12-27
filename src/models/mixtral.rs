@@ -22,7 +22,7 @@
 //! - No shared expert (unlike Llama 4)
 
 use crate::models::rope_utils::{RopeScalingKind, RopeScalingSpec};
-use crate::models::switch_layers::SwitchGLU;
+use crate::models::switch_layers::{SwitchGLU, build_with_stacked_experts};
 use mlxcel_core::batched_decode::{SplitAttention, SplitAttentionShape, forward_split_attention};
 use mlxcel_core::cache::BatchedAttentionMetadata;
 use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode};
@@ -621,12 +621,20 @@ impl MixtralModel {
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
         // Load weights
-        let weights = crate::models::load_text_weights(model_dir, None)?;
-
-        // Create model
-        let model = Self::from_weights(&weights, &args)?;
+        let mut weights = crate::models::load_text_weights(model_dir, None)?;
+        let model = Self::build_with_experts(&mut weights, &args)?;
 
         Ok((model, args))
+    }
+
+    pub(crate) fn build_with_experts(
+        weights: &mut WeightMap,
+        args: &ModelArgs,
+    ) -> Result<Self, String> {
+        // Mixtral checks the actual router width, not num_local_experts.
+        build_with_stacked_experts(weights, args.num_hidden_layers, None, |map| {
+            Self::from_weights(map, args)
+        })
     }
 
     /// Create model from loaded weights

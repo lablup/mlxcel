@@ -20,7 +20,7 @@
 //! router's selection bias as `moe.router.expert_bias`. Upstream's `sanitize`
 //! renames the bias to `mlp.gate.e_score_correction_bias` and stacks the
 //! planes into `mlp.switch_mlp.*`; [`sanitize_weights`] does the same through
-//! the shared [`drain_numbered_expert_planes`], which looks every key up by
+//! the shared [`drain_numbered_expert_planes_tracked`], which looks every key up by
 //! name, so the pass costs a fixed number of map probes per expert plane and
 //! never scans the 174k-entry map.
 
@@ -32,7 +32,7 @@ use crate::models::afmoe::{
 };
 use crate::models::gpt2::dim_eq;
 use crate::models::kolibri1::ModelArgs;
-use crate::models::switch_layers::drain_numbered_expert_planes;
+use crate::models::switch_layers::{drain_numbered_expert_planes_tracked, eval_stacked_planes};
 
 const PROJECTIONS: [&str; 3] = ["gate_proj", "up_proj", "down_proj"];
 
@@ -52,6 +52,16 @@ const PROJECTIONS: [&str; 3] = ["gate_proj", "up_proj", "down_proj"];
 /// Returns `Err` when an expert's plane disagrees in shape or dtype with the
 /// others, before the stack could abort the process (issue #3297).
 pub fn sanitize_weights(weights: &mut WeightMap, args: &ModelArgs) -> Result<(), String> {
+    crate::models::switch_layers::with_stack_cache(weights, |weights, materialized| {
+        prepare_checkpoint(weights, args, materialized)
+    })
+}
+
+pub(super) fn prepare_checkpoint(
+    weights: &mut WeightMap,
+    args: &ModelArgs,
+    materialized: &mut bool,
+) -> Result<(), String> {
     if args.tie_word_embeddings {
         weights.remove("lm_head.weight");
     }
@@ -82,21 +92,18 @@ pub fn sanitize_weights(weights: &mut WeightMap, args: &ModelArgs) -> Result<(),
                 }
             }
             if !weights.contains_key(&format!("{stacked}.weight")) {
-                drain_numbered_expert_planes(
+                drain_numbered_expert_planes_tracked(
                     weights,
                     &format!("{prefix}.mlp.experts"),
                     proj,
                     &stacked,
+                    materialized,
                 )?;
                 // Materialize this layer's stack now, while its 384 source
                 // planes are the only ones alive, so the copy happens at load
                 // one layer at a time instead of for all layers inside the
                 // first forward.
-                for leaf in ["weight", "scales", "biases"] {
-                    if let Some(tensor) = weights.get(&format!("{stacked}.{leaf}")) {
-                        mlxcel_core::eval(tensor);
-                    }
-                }
+                eval_stacked_planes(weights, &stacked)?;
             }
         }
     }

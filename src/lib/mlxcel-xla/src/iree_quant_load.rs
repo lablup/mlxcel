@@ -39,7 +39,7 @@ use safetensors::Dtype;
 use super::RuntimeConfig;
 use crate::checkpoint_shards::{Shards, TensorRef};
 use crate::emitter::{
-    ExpertSlot, PackedExpertSpecs, QuantConfig, check_global_scale, check_packed_spec,
+    ExpertSlot, PackedExpertSpecs, QuantConfig, check_packed_spec, check_tensor_spec,
 };
 use crate::weights::{
     QuantPart, dequantize_affine, dequantize_affine_bf16_sequential, dequantize_affine_f32,
@@ -70,11 +70,10 @@ fn resolve(
         &dtype_name(scales.dtype()),
         has_biases,
     )?;
-    check_global_scale(
-        prefix,
-        spec,
-        shards.resolves(&format!("{prefix}.global_scale"), experts)?,
-    )?;
+    let global = shards
+        .header_or_restack(&format!("{prefix}.global_scale"), experts)?
+        .map(|(dtype, shape)| (dtype_name(dtype), shape));
+    check_tensor_spec(quant.plan(), prefix, t.shape(), spec, global)?;
     Ok(spec)
 }
 
@@ -131,14 +130,14 @@ pub(super) fn dequantize_packed(
         QuantMode::Affine => {
             dequantize_affine_tensor(cfg, shards, experts, name, prefix, t, &scales, spec)
         }
-        QuantMode::Mxfp4 | QuantMode::Nvfp4 if !gemma3n => {
+        QuantMode::Mxfp4 | QuantMode::Nvfp4 | QuantMode::Mxfp8 if !gemma3n => {
             let globals = if spec.global_scale {
                 Some(global_scales(shards, experts, prefix)?)
             } else {
                 None
             };
             let in_packed = shape[shape.len() - 1];
-            let in_ = in_packed * 8;
+            let in_ = in_packed * (32 / spec.bits);
             if shape.len() == 2 {
                 let global = match globals.as_deref() {
                     None => None,
@@ -301,7 +300,7 @@ fn expert_input_width(config: &crate::emitter::Config, slot: ExpertSlot) -> Opti
 ///
 /// Returns the spec of each packed expert projection (issue #4298; empty when
 /// the bank is not declared packed), which the graph runs per projection. The
-/// bank may mix affine widths and groups, but not affine with mxfp4, because
+/// bank may mix affine widths and groups, but not affine with block-float, because
 /// one scale dtype serves every packed part. Every other packed tensor (a
 /// projection, the per-layer embedding table) runs the top-level spec, so it
 /// must have it. Only an expert bank packs under a non-affine top level
@@ -314,13 +313,12 @@ pub(super) fn resolve_packed_specs(
     let Some(quant) = cfg.quantization() else {
         return Ok(specs);
     };
-    // Only an expert bank runs mxfp4; the projections and the per-layer table
-    // of a dense mxfp4 checkpoint are affine-only.
+    // Only an expert bank runs block-float; dense packing is affine-only.
     let packs_bank =
         matches!(cfg, RuntimeConfig::Dense(config) if config.supports_packed_experts());
     if !quant.is_affine() && !packs_bank {
         return Err(format!(
-            "the top-level quantization is {}, and the packed path runs affine only, or mxfp4 \
+            "the top-level quantization is {}, and the packed path runs affine only, or block-float \
              for a MoE expert bank",
             quant.mode()
         ));
@@ -372,14 +370,14 @@ pub(super) fn resolve_packed_specs(
             ));
         }
     }
-    // One tensor of each kind, to name when the bank mixes affine and mxfp4.
-    let (mut top_mode, mut other_mode) = (false, None);
+    // Block-float modes can mix freely: their scales are all U8. Only a
+    // transition between affine and block-float changes the metadata dtype.
+    let (mut top_kind, mut other_kind) = (false, None);
     for (layer, slot, name) in &bank {
-        // `resolve_packed_parts` has already required every packed tensor to be
-        // stored packed, so an absent one cannot leave the bank half recorded.
-        let Some((checkpoint, spec, cols)) = resolve(name)? else {
-            continue;
-        };
+        // A shard may have changed since the U32 check. Never let a missing
+        // projection silently inherit the top-level format.
+        let (checkpoint, spec, cols) =
+            resolve(name)?.ok_or_else(|| format!("{name} is missing from the checkpoint"))?;
         check_packed_spec(spec).map_err(|why| format!("{checkpoint} is {spec}, and {why}"))?;
         // The graph sizes the packed parts from the config's width, so a tensor
         // of another width must not reach it.
@@ -393,15 +391,15 @@ pub(super) fn resolve_packed_specs(
                  {width} config.json implies"
             ));
         }
-        if spec.mode == top.mode {
-            top_mode = true;
-        } else if other_mode.is_none() {
-            other_mode = Some(format!("{checkpoint} is {spec}"));
+        if (spec.mode == QuantMode::Affine) == quant.is_affine() {
+            top_kind = true;
+        } else if other_kind.is_none() {
+            other_kind = Some(format!("{checkpoint} is {spec}"));
         }
         specs.insert((*layer, *slot), spec);
     }
-    match other_mode {
-        Some(tensor) if top_mode => Err(format!(
+    match other_kind {
+        Some(tensor) if top_kind => Err(format!(
             "{tensor}, but the bank also has expert tensors in the top-level {}, and one bank \
              cannot mix the two",
             top.mode

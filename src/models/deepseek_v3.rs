@@ -24,7 +24,8 @@ use crate::models::mla_rope::MlaRope;
 use crate::models::speculative_exactness_diag as diag;
 use crate::models::switch_layers::validate_expert_quantization_params;
 use crate::models::switch_layers::{
-    EXPERT_PLANE_LEAVES, refuse_mismatched_expert_parts, stack_expert_leaf,
+    EXPERT_PLANE_LEAVES, expert_input_scale_bank_usable, materialize_stacked_plane,
+    refuse_mismatched_expert_parts, stack_expert_leaf,
 };
 use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode};
 use mlxcel_core::layers::{
@@ -1625,14 +1626,8 @@ impl DeepSeekV3Model {
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
         // Load weights
-        let weights = crate::models::load_text_weights(model_dir, None)?;
-
-        // Sanitize weights (stack expert weights if needed)
-        let weights = Self::sanitize_weights(weights, &config)?;
-
-        // Create model
-        let model = Self::from_weights(&weights, &config)?;
-
+        let mut weights = crate::models::load_text_weights(model_dir, None)?;
+        let model = Self::build_from_checkpoint(&mut weights, &config)?;
         Ok((model, config))
     }
 
@@ -1653,6 +1648,29 @@ impl DeepSeekV3Model {
         mut weights: WeightMap,
         config: &DeepSeekV3Config,
     ) -> Result<WeightMap, String> {
+        crate::models::switch_layers::with_stack_cache(&mut weights, |weights, materialized| {
+            Self::prepare_checkpoint(weights, config, materialized)
+        })?;
+        Ok(weights)
+    }
+
+    /// Include construction in the cache scope: even a missing final norm
+    /// can reject the map after all expert planes have been evaluated.
+    pub(crate) fn build_from_checkpoint(
+        weights: &mut WeightMap,
+        config: &DeepSeekV3Config,
+    ) -> Result<Self, String> {
+        crate::models::switch_layers::with_stack_cache(weights, |weights, materialized| {
+            Self::prepare_checkpoint(weights, config, materialized)?;
+            Self::from_weights(weights, config)
+        })
+    }
+
+    pub(crate) fn prepare_checkpoint(
+        weights: &mut WeightMap,
+        config: &DeepSeekV3Config,
+        materialized: &mut bool,
+    ) -> Result<(), String> {
         // Remap pre-stacked weight names that omit the `.mlp.` segment.
         //
         // Some HuggingFace MLX shards for DeepSeek-V3 store pre-stacked MoE expert
@@ -1708,10 +1726,8 @@ impl DeepSeekV3Model {
             }
         }
 
-        // Check if weights need stacking (individual experts.N format) or are already stacked (switch_mlp format)
         if let Some(n_routed) = config.n_routed_experts {
             let num_layers = config.num_hidden_layers;
-
             for l in 0..num_layers {
                 let prefix = format!("model.layers.{}", l);
 
@@ -1724,7 +1740,15 @@ impl DeepSeekV3Model {
                     for m in ["gate_proj", "down_proj", "up_proj"] {
                         for k in EXPERT_PLANE_LEAVES {
                             let check_key = format!("{}.mlp.experts.0.{}.{}", prefix, m, k);
-                            if weights.contains_key(&check_key) {
+                            let has_leaf = weights.contains_key(&check_key)
+                                || (k == "input_scale"
+                                    && (0..n_routed).any(|e| {
+                                        weights.contains_key(&format!(
+                                            "{}.mlp.experts.{}.{}.{}",
+                                            prefix, e, m, k
+                                        ))
+                                    }));
+                            if has_leaf {
                                 let expert_key =
                                     |e: usize| format!("{}.mlp.experts.{}.{}.{}", prefix, e, m, k);
                                 let parts: Vec<(usize, &MlxArray)> = (0..n_routed)
@@ -1740,11 +1764,30 @@ impl DeepSeekV3Model {
                                     .collect();
 
                                 if !parts.is_empty() {
+                                    if k == "input_scale"
+                                        && !expert_input_scale_bank_usable(&parts, n_routed)
+                                    {
+                                        drop(parts);
+                                        for e in 0..n_routed {
+                                            weights.remove(&expert_key(e));
+                                        }
+                                        continue;
+                                    }
                                     // `stack` aborts on a shape mismatch, so
                                     // refuse one before it runs (issue #3320).
                                     // The sidecar is concatenated, not stacked.
-                                    if k != "global_scale" {
+                                    if !matches!(k, "global_scale" | "input_scale") {
                                         refuse_mismatched_expert_parts(&parts, expert_key)?;
+                                    }
+                                    // Keep shape diagnostics above, but never compact a
+                                    // sparse bank into different router slots.
+                                    if parts.len() != n_routed {
+                                        let missing = parts
+                                            .iter()
+                                            .enumerate()
+                                            .position(|(slot, (expert, _))| slot != *expert)
+                                            .unwrap_or(parts.len());
+                                        return Err(format!("{} is missing", expert_key(missing)));
                                     }
                                     let expert_ptrs: Vec<*const MlxArray> =
                                         parts.iter().map(|(_, w)| *w as *const MlxArray).collect();
@@ -1753,6 +1796,7 @@ impl DeepSeekV3Model {
                                     let (leaf, stacked) = stack_expert_leaf(k, &expert_ptrs);
                                     let new_key =
                                         format!("{}.mlp.switch_mlp.{}.{}", prefix, m, leaf);
+                                    materialize_stacked_plane(&new_key, &stacked, materialized)?;
                                     weights.insert(new_key, stacked);
 
                                     for e in 0..n_routed {
@@ -1768,104 +1812,9 @@ impl DeepSeekV3Model {
                 // If switch_mlp weights already exist, they're already stacked - no action needed
             }
         }
-
-        // Decompose kv_b_proj into embed_q and unembed_out (if not already decomposed)
-        let num_layers = config.num_hidden_layers;
-        let num_heads = config.num_attention_heads as i32;
-        let head_dim = (config.qk_nope_head_dim + config.v_head_dim) as i32;
-        let qk_nope_head_dim = config.qk_nope_head_dim as i32;
-
-        for l in 0..num_layers {
-            let prefix = format!("model.layers.{}.self_attn", l);
-            let kv_b_key = format!("{}.kv_b_proj.weight", prefix);
-            let embed_q_key = format!("{}.embed_q.weight", prefix);
-
-            // Skip if already decomposed
-            if weights.contains_key(&embed_q_key) || !weights.contains_key(&kv_b_key) {
-                continue;
-            }
-
-            // Check if quantized
-            let scales_key = format!("{}.kv_b_proj.scales", prefix);
-            let is_quantized = weights.contains_key(&scales_key);
-
-            // Get the kv_b_proj weight
-            let w = weights.remove(&kv_b_key).unwrap();
-
-            let w_full = if is_quantized {
-                // Dequantize first
-                let s = weights
-                    .remove(&format!("{}.kv_b_proj.scales", prefix))
-                    .unwrap();
-                // `is_quantized` gates on `.scales` alone, and the block-float
-                // modes (mxfp4 / nvfp4 / mxfp8) ship scales with no zero
-                // points, so a block-float export satisfies that gate and
-                // arrives here carrying no `.biases` plane. The `.unwrap()`
-                // this replaces turned that into a panic during sanitization,
-                // which in the server takes the process down rather than
-                // rejecting one model load (issue #1026). `dequantize` below is
-                // hardcoded `"affine"` and so could not decompose such a plane
-                // in any case; what this buys is a load error naming the key
-                // that is missing.
-                let b_key = format!("{}.kv_b_proj.biases", prefix);
-                let b = weights.remove(&b_key).ok_or_else(|| {
-                    format!(
-                        "layer {l}: kv_b_proj has scales but no biases at key `{b_key}`; \
-                         the checkpoint may be corrupted or only partially converted"
-                    )
-                })?;
-
-                // Solve the packed pair from the shapes and bound it before it
-                // reaches `dequantize`. The shared helper checks each divisor
-                // before dividing: `kv_lora_rank` is a config field and the
-                // scales axis is checkpoint data, so the naive form panics on a
-                // zero divisor and overflows i32 on a large packed axis, both
-                // before the bound could fire (issue #958).
-                let (inferred_gs, inferred_bits) =
-                    mlxcel_core::layers::infer_mla_quantization_params(
-                        &mlxcel_core::array_shape(&w),
-                        &mlxcel_core::array_shape(&s),
-                        config.kv_lora_rank as i32,
-                        &format!("{prefix}.kv_b_proj"),
-                    )?;
-                // dequantize throws on a non-uint32 packed plane, an uncatchable
-                // abort; refuse it as a load error instead (issue #4119).
-                mlxcel_core::layers::check_packed_weight_dtype(
-                    &format!("{prefix}.kv_b_proj.weight"),
-                    mlxcel_core::array_dtype(&w),
-                )?;
-
-                unsafe {
-                    mlxcel_core::dequantize(
-                        &w,
-                        &s,
-                        &*b as *const _,
-                        inferred_gs,
-                        inferred_bits,
-                        "affine",
-                    )
-                }
-            } else {
-                mlxcel_core::copy(&w)
-            };
-
-            // Reshape: [num_heads * head_dim, kv_lora_rank] → [num_heads, head_dim, kv_lora_rank]
-            let w_3d = mlxcel_core::reshape(&w_full, &[num_heads, head_dim, -1]);
-
-            // Split: wk = [:, :qk_nope_head_dim, :], wv = [:, qk_nope_head_dim:, :]
-            let wk = slice_axis(&w_3d, 1, 0, qk_nope_head_dim);
-            let wv = slice_axis(&w_3d, 1, qk_nope_head_dim, -1);
-
-            // embed_q weight: wk.swapaxes(-1, -2) = [num_heads, kv_lora_rank, qk_nope_head_dim]
-            let wk = mlxcel_core::transpose_axes(&wk, &[0, 2, 1]);
-            // Make contiguous
-            let wk = mlxcel_core::copy(&wk);
-            let wv = mlxcel_core::copy(&wv);
-
-            // Store as non-quantized (dequantized) MultiLinear weights
-            weights.insert(format!("{}.embed_q.weight", prefix), wk);
-            weights.insert(format!("{}.unembed_out.weight", prefix), wv);
-        }
+        // A bad kv_b_proj can still reject the map. Drop its evaluated
+        // experts before clearing the cache on that path too.
+        Self::decompose_kv_b_proj(weights, config)?;
 
         // Remove the multi-token prediction trailer layer and rotary freqs.
         //
@@ -1888,7 +1837,28 @@ impl DeepSeekV3Model {
             weights.remove(&key);
         }
 
-        Ok(weights)
+        Ok(())
+    }
+
+    fn decompose_kv_b_proj(
+        weights: &mut WeightMap,
+        config: &DeepSeekV3Config,
+    ) -> Result<(), String> {
+        let geometry = mlxcel_core::mla::KvBProjGeometry {
+            num_heads: config.num_attention_heads,
+            qk_nope_head_dim: config.qk_nope_head_dim,
+            v_head_dim: config.v_head_dim,
+            kv_lora_rank: config.kv_lora_rank,
+        };
+        for l in 0..config.num_hidden_layers {
+            mlxcel_core::mla::decompose_kv_b_proj(
+                weights,
+                &format!("model.layers.{l}.self_attn"),
+                geometry,
+                &format!("layer {l}"),
+            )?;
+        }
+        Ok(())
     }
 
     pub fn from_weights(weights: &WeightMap, args: &DeepSeekV3Config) -> Result<Self, String> {

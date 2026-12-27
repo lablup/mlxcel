@@ -68,7 +68,9 @@ Validated on a GB10 (Grace-Blackwell, sm_121): token-exact 48/48, ~5 tok/s
 (~2.6x the CPU path). Vulkan via the prebuilt dist does **not** work on the GB10
 (IREE's Vulkan allocator vs NVIDIA's unified memory), so CUDA is the GPU path.
 
-The prefill is compiled for the GPU that runs it (issue #4365). Without `--iree-cuda-target` `iree-compile` targets `sm_60` (Pascal), which has no tensor cores, and every prefill matmul runs as scalar f32 arithmetic. The loader asks the IREE CUDA device for its compute capability and passes the newest target that IREE 3.14 knows and the GPU can run: `sm_121` on a GB10, `sm_89` on Ada and on Hopper, which IREE has no target for. If the capability cannot be read, the loader warns once and the prefill keeps the slow default. The decode graph also keeps the default target, because its few-row matmuls ran at the same speed with either one. Two exceptions: a bundle that embeds a `compute_80` kernel (Gemma 3n Q4, native 4-bit projections) stays on `sm_80` as a whole, and the vision and audio encoders, compiled apart from the bundle, still use the default target. The flags are part of the vmfb cache key, so an artifact of the old target is not reused. Timings and the attribution are in [`docs/benchmark_results/xla-cuda-prefill-gb10-2026-12-24.md`](../../../docs/benchmark_results/xla-cuda-prefill-gb10-2026-12-24.md).
+The prefill is compiled for the GPU that runs it (issue #4365). Without `--iree-cuda-target` `iree-compile` targets `sm_60` (Pascal), which has no tensor cores, and every prefill matmul runs as scalar f32 arithmetic. The loader asks the IREE CUDA device for its compute capability and passes the newest target that IREE 3.14 knows and the GPU can run: `sm_121` on a GB10, `sm_89` on Ada and on Hopper, which IREE has no target for. If the capability cannot be read, the loader warns once and the prefill keeps the slow default. The decode graph also keeps the default target, because its few-row matmuls ran at the same speed with either one. A bundle that embeds a `compute_80` kernel (Gemma 3n Q4, native 4-bit projections) stays on `sm_80` as a whole.
+
+The separately compiled Qwen2-VL and Qwen2.5-VL vision encoders use the same CUDA target selection as prefill for f16 and bf16 contractions, including Qwen2.5-VL diagnostics (#4441). Their f32 graphs and the other vision and audio encoders keep the default target. The flags are part of the vmfb cache key, so an artifact of the old target is not reused. Prefill timings and the attribution are in [`docs/benchmark_results/xla-cuda-prefill-gb10-2026-12-24.md`](../../../docs/benchmark_results/xla-cuda-prefill-gb10-2026-12-24.md).
 
 ### ROCm (HIP) build
 
@@ -290,7 +292,7 @@ The structural fixture is `assets/ministral3-tiny` (original context 4, wrapper 
 
 The shared attention core reads each layer's attention shape from one `LayerAttn` row (`src/emitter/layer_attn.rs`): sliding or full, the window, the head size, the KV-head count, whether the value is the key projection, the RoPE table and rotated width, and the layer whose K/V it reads (Gemma 4 E2B / E4B, see the next section). A uniform family stores no table: `Config::layer_attn` builds its row from the global config fields, so its graphs are byte-identical to the ones emitted before the table existed. A family whose layers differ stores a table in `Config::layer_attn_table`.
 
-The KV cache stays one `[slabs, capacity, cache_heads, cache_dim]` tensor, one slab per layer that owns its K/V. When a stored table has a row whose KV shape differs from the global `[n_kv, head_dim]` (Gemma 4), a cache row is `[1, max(n_kv * head_dim)]`, and each layer reads and writes its own `n_kv * head_dim` prefix of it, so the runtime's cache contract is the one MLA already uses. A table whose rows all have the global shape (Llama 4) keeps the standard `[n_kv, head_dim]` row (`Config::table_flattens_cache`).
+The KV cache stays one `[slabs, capacity, cache_heads, cache_dim]` tensor, one slab per visit of a layer that owns its K/V. When a stored table has a row whose KV shape differs from the global `[n_kv, head_dim]` (Gemma 4), a cache row is `[1, max(n_kv * head_dim)]`, and each layer reads and writes its own `n_kv * head_dim` prefix of it, so the runtime's cache contract is the one MLA already uses. A table whose rows all have the global shape (Llama 4) keeps the standard `[n_kv, head_dim]` row (`Config::table_flattens_cache`).
 
 A row's `kind` is `Full`, `Sliding` (key `s` iff `pos - s < window`) or `Chunked` (Llama 4: key `s` iff `s <= pos` and `s / window == pos / window`). Each graph builds one windowed key mask over its causal mask, sliding or chunked (`Config::attn_window`), and the windowed rows read it; a table that mixes sliding and chunked rows is refused. Whether a layer rotates with RoPE is its row's `rope` (`Config::layer_uses_rope`), for a stored table and for the rows a uniform family derives (SmolLM3's NoPE mask, Cohere2's full layers), so the NoPE gate is read in one place.
 
@@ -370,6 +372,14 @@ The single-sequence `decode_step` takes its token, position and cache-len as ABI
 
 The module exports a no-op `decode_step.scalar_inputs` entry, which `csrc/xla_iree.c` probes at load exactly like `decode_step.kv_import`. When the marker is present the shim pushes the three values with `iree_vm_list_push_value`; when it is absent (an artifact compiled without the marker, or the M-RoPE graph, whose `tensor<3xi32>` position still needs all three buffer views) it keeps the buffer-view path. An older bundle therefore keeps working without a bundle version bump. Ragged and lockstep batch decode, Gemma3n decode and the `phi4` `adapter_mode` argument keep their current ABI.
 
+### Looped layer execution (issue #4280)
+
+`Config::layer_loop` optionally repeats a half-open physical layer range. For example, `LayerLoop { start: 1, end: 3, passes: 3, norm_between_passes: true }` on four layers runs `0, 1, 2, 1, 2, 1, 2, 3`. It applies the existing final norm between passes (after the first two visits of layer 2) and once at the end. Without the flag only the last norm runs. A missing loop or one pass emits the ordinary graph.
+
+`Config::layer_visits()` unrolls the same steps in token and embeddings prefill (including chunks), single decode, ragged decode and the validation-only uniform batched decode. Each step uses the **physical layer** for weights, mixer, attention mask and RoPE. It uses the **visit** for KV and recurrent state: one slab per visit that writes KV, one row per visit that advances state, independently numbered. A parallel attention/recurrent mixer gets both. The batch axis stays outside these axes. Thus the example needs four sets of layer weights but eight KV slabs for standard attention. Passes reuse token positions; they do not advance the cache length.
+
+The shared dimension checks require a nonempty in-bounds range, positive passes and at most `MAX_CONFIG_LAYERS` total visits, including the prefix and suffix. Multiple passes reject cross-layer KV sharing, per-layer input embeddings, DeepStack and RWKV7's value residual. Existing graph-specific limits still apply: e.g. recurrent models require the one-pass token prefill and cannot use uniform batched decode. The validation-only uniform graph only repeats standard pre-norm blocks with full attention; use ragged decode for mixed windows. No checkpoint reader enables looping yet. `cargo test -p mlxcel-xla --lib layer_loop` covers synthetic schedules with the host f32 evaluator.
+
 ### Recurrent state ABI (Mamba2, issues #3338 / #3339)
 
 A recurrent model threads a short list of fixed-size state tensors through its graphs in `Config::state_tensors` order; for Mamba2 that is `ssm_h [L_ssm, H, P, N]` then `ssm_conv [L_ssm, K-1, conv_dim]`, both f32. The KV cache is optional: an attention-free model has none, with no dummy buffers.
@@ -412,13 +422,14 @@ The per-channel prefill builds a `[chunks, Hv, chunk, chunk, Dk]` decay-ratio te
 
 On an MLX affine-quantized MoE checkpoint the routed expert bank stays packed on the device (`ui32` weights plus the checkpoint's f16, bf16 or f32 scales and biases) and is dequantized inside the graph, so Nemotron-3-Nano-30B-A3B 4-bit, whose f32 bank alone is about 111 GiB, loads in its packed size. The decision is `Config::packed_experts`, set once by `iree_packed_experts::resolve_packed_experts` in both loaders and read by the emitter (`Config::packed_expert_bank`) and by `weights::weight_specs`, so each expert projection's `Whole` spec becomes the `QuantRaw` packed, scales, biases triple in place and the graph arguments follow. The routed bank is uploaded as `[E, out * cols]` (rank 3 flattened) so the existing rank-2 gather, slice and `Builder::dequant_affine` apply; the shared expert stays rank 2; the router and the shared-expert gate stay f32. It is on by default on `cuda`, `hip` and `local-task` and never applies on `metal` (#613); `MLXCEL_XLA_QUANT_EXPERTS=dequant` restores the load-time f32 bank, whose graphs are byte-identical to an unquantized checkpoint's.
 
-- An MXFP4 bank (gpt-oss, #4249) stays packed the same way: `ui32` weights and uint8 scales, no biases, dequantized by `Builder::dequant_mxfp4` bit for bit as the host `dequantize_block_float`. `moe_packed::PackedFormat` is the only difference between the two; routing, dispatch and the prefill chunks do not read it. A bank that mixes affine and mxfp4 tensors, or an nvfp4 bank, is dequantized at load.
+- Block-float banks (#4249, #4280) use `ui32` words, `ui8` block scales and no biases. The word-to-scale ratio identifies each projection independently: 2 for NVFP4 (E2M1 × E4M3, group 16), 4 for MXFP4 (E2M1 × E8M0, group 32) and 8 for MXFP8 (E4M3 × E8M0, group 32). `Builder::dequant_block_float` shares lookup tables across chunks. For NVFP4 it gathers or slices the optional `[E, 1]` f32 global alongside the packed rows and multiplies the decoded block scale by `global_scale / (448 * 6)` before applying it to the values.
+- A family reader can opt into a packed-only mixed bank with `QuantConfig::with_packed_block_float_experts`. Only then can a stacked header select MXFP8 or supply NVFP4 globals without a config declaration. NVFP4 requires one F32 scale per expert in this convention. Metal, `MLXCEL_XLA_QUANT_EXPERTS=dequant` or an unpackable bank is refused before allocation. Existing readers still require a matching global-scale declaration; MXFP8 config declarations and ModelOpt remain unsupported. The opt-in is tested synthetically and adds no model reader.
 - Each expert projection is declared, uploaded and dequantized at its own width and group size (#4298). The loader resolves every expert tensor from its safetensors header through the shared quantization plan and records the result by layer and projection in `Config::packed_expert_specs`; the emitter and `weight_specs` read it through `Config::packed_expert_spec`, which falls back to the top-level spec for a config no checkpoint backs. So a bank may mix 1, 2, 4 and 8-bit affine tensors across projections, layers and the shared expert, and it may differ from the top level altogether. mlx-lm's default 4-bit GraniteMoE export (8-bit `down_proj`) and the OptiQ exports (8-bit experts in a few layers) need this. All affine tensors must share one scale dtype. A 3, 5 or 6-bit tensor straddles `ui32` words, so one of them sends the whole bank to f32, with a warning that names it. The other packed tensors (`MLXCEL_XLA_QUANT` projections, the per-layer embedding table) still have to match the top level.
 - Decode graphs (single sequence, uniform batch, ragged continuous batching) gather only the top-k selected experts' packed rows (`stablehlo.gather` over `[N * k, 1]` expert ids), dequantize those `[N * k, out, in]` slices, run the expert MLP as a batched `dot_general`, and sum the k weighted results in pick order. No graph uses a scatter, which the CUDA backend rejects.
 - Prefill graphs run the masked-dense combine over the bank in chunks of `MLXCEL_XLA_MOE_PREFILL_CHUNK` experts (default: a 512 MiB f32 transient budget per chunk), slicing and dequantizing one chunk at a time, so no graph materializes the whole dequantized bank.
 - The grouped sigmoid router's first-index argmax reduces the non-negative reversed rank `E - i` with a `maximum`. The pinned IREE CUDA compiler pads a signed i32 `minimum` or `maximum` reduction with the unsigned identity once a row reaches 32 lanes, so the previous `minimum` against an `i32::MAX` sentinel returned `-1` for every router with 32 or more experts.
 
-When the bank ends up as f32 (an nvfp4 quantization, an unquantized checkpoint, `MLXCEL_XLA_QUANT_EXPERTS=dequant`, Metal, or a bank the packed path cannot serve), `iree_packed_experts::refuse_unfittable_f32_bank` compares `Config::dequantized_expert_bank_bytes` with the host's physical memory (`MemTotal` on Linux, `hw.memsize` on macOS) and refuses the load by name before any graph is compiled or weight is read (#4243). Every load of either engine goes through that one function; a new reason to materialize the bank as f32 is a new `F32BankReason`. The limit is total physical memory, not what is available at load time, so a bank that fits an idle host can still run out of memory on a busy one, and a bank that stays packed is not checked. The size comes from the config, and the shape check below makes it the size that gets allocated. The developer-only `load_host_weights` (the SSM model check) keeps every weight as f32, so it passes the total of all weights to the same function.
+When the bank ends up as f32 (an unquantized checkpoint, `MLXCEL_XLA_QUANT_EXPERTS=dequant`, Metal, or a bank the packed path cannot serve), `iree_packed_experts::refuse_unfittable_f32_bank` compares `Config::dequantized_expert_bank_bytes` with the host's physical memory (`MemTotal` on Linux, `hw.memsize` on macOS) and refuses the load by name before any graph is compiled or weight is read (#4243). Every load of either engine goes through that one function; a new reason to materialize the bank as f32 is a new `F32BankReason`. The limit is total physical memory, not what is available at load time, so a bank that fits an idle host can still run out of memory on a busy one, and a bank that stays packed is not checked. The size comes from the config, and the shape check below makes it the size that gets allocated. The developer-only `load_host_weights` (the SSM model check) keeps every weight as f32, so it passes the total of all weights to the same function.
 
 Before any tensor is restacked, widened or uploaded, `upload_weights_with_sink` compares every language-model tensor's shape in the safetensors header with the shape the config implies, and refuses a mismatch by name (#4272). The expected shapes are the graph's own argument declarations (`emitter::graph_weight_shapes`), so a new family needs no shape list: `checkpoint_shapes.rs` unpacks `U32` tensors through the shared quantization plan, requires the slices of a fused tensor to tile it exactly, and checks `.scales`, `.biases` and `.global_scale`. To check a directory of real checkpoints from their headers, run `MLXCEL_XLA_SHAPE_SWEEP_DIR=<dir> cargo test -p mlxcel-xla --features iree --release --lib shape_sweep -- --ignored --nocapture`.
 
@@ -438,6 +449,23 @@ GLM-4.5 (`glm4_moe`), dots.llm1 (`dots1`), ERNIE-4.5-MoE (`ernie4_5_moe`), Grani
 - Qwen3.5-MoE is the Qwen3.5 VLM wrapper over the GatedDeltaNet hybrid with a gated shared expert; an all-MoE text config needs no dense `intermediate_size`.
 
 Qwen4-MoE (hyper-connections, n-gram embeddings, a sparse attention indexer) and PhiMoE (sparsemixer) are refused while the config is read, each by name. The structural fixtures are `assets/{glm4-moe,dots1,ernie4-5-moe,granitemoe,qwen3-5-moe,gpt-oss,llama4}-tiny`.
+
+### Qwen4 hyper-connections (issue #4277)
+
+This is a component probe, **not decoder support**. MLX and OpenXLA share the n-gram hash rules in `mlxcel_model_spec::qwen4_ngram` and the norm storage decision in `qwen4_layout`. Raw norm parameters become `1 + w` before upload; already folded scales stay unchanged. The f32 graph normalizes each stream independently, mixes the streams into one branch input, then adds the gated branch output back to the original streams. The final mixer collapses the streams without an injection projection. The same operations handle a prefill or one token, with no persistent state.
+
+The probe compiles StableHLO and invokes IREE on the MLX fixtures in `tests/fixtures/qwen4_exp/{hyper_connection,norms}.json`. It checks the plain and grouped norms, branch input, injection weights, updated residual and final mixer separately. It fails on non-finite results or if `max |XLA - MLX| > 1e-5 * max |MLX|` for any output.
+
+```sh
+# Evaluate all six StableHLO results against the same fixtures without IREE:
+cargo test -p mlxcel-xla --lib hyper_probe::tests::emitted_hlo_matches_mlx_fixtures
+# Run the native integration test from the root crate, which links the runtime:
+cargo test --release --features xla-iree --test xla_hyper_probe -- --ignored
+# Print the per-output errors:
+cargo run --release --features xla-iree --example xla_hyper_probe -- --device local-task
+# GB10, with the CUDA IREE build:
+gpu-lock run --tag qwen4-xla-probe -- cargo run --release --features xla-iree --example xla_hyper_probe -- --device cuda
+```
 
 ### gpt-oss (issue #4198)
 
@@ -843,6 +871,62 @@ Decode rates after a 512-token prompt at context capacity 640, greedy, median of
 | llama-4-scout-17b-16e-instruct-4bit, 48 tokens | 8 | 1.151 (1.139 to 1.162) | 1.150 (1.146 to 1.152) |
 
 GLM-4.5-Air with the default flags decodes at 1.07 tok/s at batch 4 and 1.12 at batch 8 (one 16-token run each). With its top-k lowered to 6 only to make both flag sets compile, aggressive fusion gave the same tokens and 1.473 against 1.381 tok/s at batch 4, about 7% faster. A top-k selection that does not unroll one argmax-and-mask step per expert might bring that gain to top-8 models; nothing measured here shows that it would.
+
+### Decode fusion on Metal (issue #4452, 2026-12)
+
+`Config::metal_decode_needs_default_fusion` keeps three kinds of decode on the IREE default flags on `metal`, because IREE 3.14.0 cannot compile them with aggressive fusion. It also covers some sizes that compile either way, for example 72 experts at one row; its doc comment lists them. The flags on the other devices do not depend on it.
+
+| Decode | What aggressive fusion does | Affects |
+|---|---|---|
+| A key mask that only one attention layer reads, at any row count | Computes the mask inside the softmax dispatch | Tiny fixtures of Cohere2, LFM2, LFM2-MoE, Nemotron-H, PLaMo 2 and Kimi-Linear. Released checkpoints share each mask between layers |
+| Four or eight rows with a hidden size above 4096, or with an odd part above 32 (2880 = 64 x 45), when the first layer norms its input | Computes the embedding gather inside the first norm's dispatch | Any family, for example Nemotron-Nano-9B-v2 (4480) |
+| An MoE with more than 56 experts, unless the count is an odd multiple of 32 (96, 160) | Computes the expert indices inside the router's reductions | Gemma 4 26B-A4B (128 experts, top-8) |
+
+In each case the dispatch needs a workgroup buffer of `index` values, which the SPIR-V conversion rejects, or more than 32 KiB of workgroup memory. The sizes come from compiling two-layer graphs at 59 widths and 27 expert counts, and every fixture at a width of 5120. After an IREE upgrade, check them with `decode_flags_tests::metal_decodes_compile_with_the_production_flags` on a Mac; no CI job runs it.
+
+The flags do not help these cases, which fail for Metal with either set:
+
+- A router of 64, 128, 192, 256 or 320 experts at the tested top-k of 1, 2, 4 and 6 (Nemotron-3-Nano-30B-A3B, GLM-4.7-Flash, DeepSeek-V2-Lite). At top-8 it depends on the precision: OLMoE-1B-7B (64 experts) fails in f16 and compiles in f32, and Gemma 4 26B-A4B the other way round.
+- Gemma 4 E2B, whose prefill does not compile at any tested capacity (16 to 2048) in f16 or f32. Its eight-row decode fails too.
+- PLaMo 2 1B, whose prefill does not compile at 256 tokens in f16 or f32, so the model does not load. Its decodes compile.
+
+A long one-pass prefill can also compile and then exceed the GPU time limit of macOS, which fails the request with `Metal command buffer failed (status 5)`. On an M3 Ultra this happened to Gemma 4 26B-A4B 4-bit at a capacity of 1024 tokens; it works at 256. Before the prefill ran in chunks (issue #4417) it also happened at 2048 and 4096, and to Llama 3.2 1B at 8192. In chunks, Gemma 4 26B-A4B works at 2048 and Llama 3.2 1B at 8192; Gemma 4 26B-A4B was not run again at 4096.
+
+### Buffers over 4 GiB on Metal (issue #4452, 2026-12)
+
+IREE 3.14.0 addresses the part of a Metal buffer past 4 GiB wrong, so a graph that reads or writes there returns wrong tokens or fails the GPU command. `Config::check_metal_buffers` therefore refuses a load on `metal` when one of the first three f32 buffers below is larger than 4 GiB, or the last one larger than 3 GiB:
+
+- The token embedding, `vocab_size` x `hidden_size`: 5.25 GiB for Gemma 4 31B.
+- The per-layer embedding: 8.75 GiB for Gemma 4 E2B.
+- The K or the V cache, rows x layers x context capacity x KV width: 6 GiB for Gemma 4 12B with four rows of 4096 tokens. The server drops a capacity bucket over the limit with a warning and serves the smaller ones; a lower `MLXCEL_XLA_CONTEXT_CAPACITY`, in a multiple of 16, avoids it elsewhere.
+- A stacked expert weight, experts x expert width x `hidden_size`: 3.96 GiB for gpt-oss-120b, whose router does not compile for Metal either. Its limit is lower because results are wrong at 3.98 GiB already.
+
+Measured on an M3 Ultra with inputs that must give equal results, such as copies of one table row on both sides of the limit, or four identical batch rows:
+
+| Buffer | Graph | Result |
+|---|---|---|
+| Token table 300000 x 4096 (4.58 GiB) | Prefill of both engines, one-row and four-row decode | Rows up to 4 GiB right, rows past it wrong; the four-row decode can also fail the GPU command |
+| Token table 262144 x 5376 (Gemma 4 31B, two layers) | Single-sequence prefill | Wrong from id 199729 on |
+| Per-layer table 262144 x 8960 (Gemma 4 E2B) | Four-row decode | Wrong from id 119838 on |
+| K and V caches of 40 layers x 2048 | Four-row decode | Right at 3.999 GiB; at 4.0002 GiB the fourth row's logits are wrong and cache entries of every row change |
+| The same | One-row decode | Right at 3.97 GiB, wrong at 5 GiB |
+| Token table 1048576 x 1024 | Single-sequence prefill | Right at exactly 4 GiB; one more row is wrong |
+| K and V caches of 32 layers x 1024 (Llama 3.1 8B) | Eight-row decode | Right at exactly 4 GiB (4096 tokens), wrong at 4.001 GiB |
+| Expert weight 32 x width x 4096 | Prefill, against the CPU | Right at 3 GiB, wrong at 3.98 and 4.02 GiB |
+
+In the four-row decode the logits of the ids past the limit are wrong as well, and splitting the head into smaller slices did not help. The other devices do not have this check.
+
+The same function refuses a context capacity that is not a multiple of 16 once query heads x capacity x capacity is over 2^27, for example over 2048 tokens with 32 heads, when a prefill entry of the model still runs in one pass (see "Chunked prefill"). IREE 3.14.0 computes such a one-pass prefill wrong on Metal, with no error. A chunked prefill is not affected, because its scores span whole chunks: Llama 3.2 1B gives the same tokens at 2048, 2049, 2500, 3000, 3008, 4096 and 5793 as on the CPU at 2048, for prompts of 1000 to 1500 tokens. The capacities that mlxcel chooses itself (256 to 32768 in powers of two) are not affected, unless the checkpoint's context window caps them; a value in `MLXCEL_XLA_CONTEXT_CAPACITY` or `MLXCEL_XLA_CONTEXT_BUCKETS` can be. K, V and logits of the one-pass Metal prefill against the CPU, with random weights:
+
+| Model shape | Precision | Right | Wrong |
+|---|---|---|---|
+| 32 heads x 64 (Llama 3.2 1B) | f16 | 1500, 2047, 2064, 3024, 4112, 5008, 6160, 7168, 8192 | 2049, 2050, 2056, 2500, 3000, 4097, 4104, 5793, 6500 |
+| 64 heads x 64 | f16 | 1001, 1447, 1456, 3024, 4096, 4608 | 1449, 1500, 2001, 3000 |
+| 28 heads x 128 | f16 | 2189, 2192 | 2190 |
+| 16 heads x 256 (Gemma 4 12B) | f16 | 1001, 2001, 3024 | 3000 |
+| 32 heads x 64 (Llama 3.2 1B) | f32 | 1450, 2047, 2912, 3000 | 2050, 2897, 2898 |
+
+The real Llama 3.2 1B 4-bit agreed while its prefill ran in one pass: its tokens at 3008, 4096, 6144 and 7168 were the same, and at 3000 and 5793 they were wrong. Heads of width 8 were right at some of the refused capacities, but no released model has them. MLA prefills were not measured and follow the same rule.
 
 ### int8 packed dequant on GB10 / CUDA: the fusion gate (2026-07-01)
 

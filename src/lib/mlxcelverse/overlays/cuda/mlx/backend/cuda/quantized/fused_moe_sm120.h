@@ -31,7 +31,7 @@
 //   e4m3 block scales [E, N, Kdim/16], one per 16 values.
 // - Activations (GEMM operand A): expert e's rows start at grp_row_off[e], a
 //   multiple of kMoeRowPad, so every expert begins on a 128-row block-scale
-//   tile. Rows of a range past the expert's count are zero.
+//   tile. Rows of a range past the expert's count are never read.
 // - GEMM output: compact, in sorted pair order, expert e's rows at
 //   grp_out_off[e], no padding.
 // - Activation buffers are sized with mlxcel_moe_padded_rows_bound(P, E), so
@@ -85,7 +85,7 @@ array mlxcel_moe_sm12x_tile_weight_sf(
 
 // Gather + FP4 quantization with the static input scale. Pair p of the
 // sorted order reads token row pair_token[p] and lands on padded row
-// pair_slot[p]; every other padded row (value and scale) is written zero.
+// pair_slot[p]; every other padded row is left unwritten.
 bool mlxcel_moe_sm12x_expand_quant(
     const array& x, // [T, H] bf16 | f16
     const array& pair_token, // [P] int32
@@ -128,7 +128,7 @@ bool mlxcel_moe_sm12x_grouped_gemm(
 
 // activation(gate) * up rounded to the input dtype, then FP4 quantization
 // with the static input scale: reads the compact batch, writes the padded
-// one (pair p to row pair_slot[p]); padding rows are zero.
+// one (pair p to row pair_slot[p]); padding rows are left unwritten.
 bool mlxcel_moe_sm12x_act_quant(
     const array& gate, // [P, I] bf16, compact
     const array& up, // [P, I] bf16, compact

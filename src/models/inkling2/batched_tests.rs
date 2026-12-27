@@ -235,3 +235,7 @@ fn padded_cohort_prefill_equals_unpadded_prefill() {
         next = next.iter().map(|t| (t * 3 + 2) % VOCAB).collect();
     }
 }
+
+crate::models::cohort_last_row_harness::cohort_last_row_case!(inkling2_cohort_last_row, || model(
+    3, false
+));
