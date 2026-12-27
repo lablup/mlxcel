@@ -42,4 +42,19 @@ iree_status_t xla_open_device(iree_runtime_instance_t* instance,
                               int32_t local_task_workers,
                               iree_hal_device_t** out_device);
 
+// Open the language model's device (issue #4469): `xla_open_device`, except
+// that on CUDA the pool behind queue-ordered allocations keeps up to
+// `pool_bytes` reserved across synchronizations. IREE's registry leaves that
+// threshold at 0, so every graph call maps its scratch again. The bytes count
+// the live buffers of the pool too, and 0 keeps the registry's device. The
+// caller releases what is unused with `iree_hal_device_trim`.
+iree_status_t xla_open_model_device(iree_runtime_instance_t* instance,
+                                    const char* device_uri,
+                                    int32_t local_task_workers,
+                                    uint64_t pool_bytes,
+                                    iree_hal_device_t** out_device);
+
+// Whether `xla_open_model_device` gives this device a pool that keeps memory.
+bool xla_device_keeps_pool_memory(const char* device_uri, uint64_t pool_bytes);
+
 #endif  // MLXCEL_XLA_LOCAL_TASK_H_
