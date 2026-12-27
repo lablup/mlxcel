@@ -9,7 +9,13 @@ import httpx
 import pytest
 
 import mlxcel
-from mlxcel._common import UDS_BASE, connect_base_url, native_base_url, normalize_base_url
+from mlxcel._common import (
+    DEFAULT_TIMEOUT,
+    UDS_BASE,
+    connect_base_url,
+    native_base_url,
+    normalize_base_url,
+)
 from mlxcel._sampling import build_params
 
 MODEL_ID = "mock-model"
@@ -134,6 +140,45 @@ def llm() -> Any:
 
 def test_model_auto_discovery(llm: Any) -> None:
     assert llm.model == MODEL_ID
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "timeout",
+    [httpx.Timeout(5.0), 5.0, httpx.Timeout(7.0, read=None, pool=2.0), None],
+    ids=["httpx-default", "scalar", "per-phase", "mlxcel-default"],
+)
+def test_request_timeouts(asynchronous: bool, timeout: Any) -> None:
+    seen: List[tuple[str, Any]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.path, request.extensions["timeout"]))
+        return _handler(request)
+
+    transport = httpx.MockTransport(handle)
+    override = httpx.Timeout(3.0)
+
+    async def go() -> None:
+        async with mlxcel.AsyncLLM(transport=transport, timeout=timeout) as client:
+            await client.generate("hi", timeout=override)
+            await client.generate("hi")
+            await client.tokenize("hi")
+
+    if asynchronous:
+        _run(go())
+    else:
+        with mlxcel.LLM(transport=transport, timeout=timeout) as client:
+            client.generate("hi", timeout=override)
+            client.generate("hi")
+            client.tokenize("hi")
+
+    expected = DEFAULT_TIMEOUT if timeout is None else httpx.Timeout(timeout)
+    assert seen == [
+        ("/v1/models", expected.as_dict()),
+        ("/v1/completions", override.as_dict()),
+        ("/v1/completions", expected.as_dict()),
+        ("/tokenize", expected.as_dict()),
+    ]
 
 
 def test_explicit_model_id_skips_discovery() -> None:
