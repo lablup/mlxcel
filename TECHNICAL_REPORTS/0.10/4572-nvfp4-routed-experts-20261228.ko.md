@@ -38,3 +38,5 @@ Exact-image capability는 symbol linkage 및 device identity와 독립적으로 
 이 PR은 정확한 SM100a, SM103a, SM110a routed 등록, 공용 Sm100 grouped NVFP4 projection, exact capability resolution, 일반화한 수치 fixture, sanitizer metadata 유지, SASS 증거, attribution, 문서를 추가한다. SM120/SM121 경로, flag-off fallback, #4493 동작, 모든 자동 기본값은 보존한다.
 
 Epic acceptance batch는 자동 enablement를 검토하거나 hardware 성능을 주장하기 전에 실제 checkpoint teacher-forced trace를 실행하고 B200 및 B300에서 grouped 경로를 실행해야 한다. SM110 runtime acceptance 역시 일치하는 하드웨어를 사용할 수 있을 때까지 미검증 상태다.
+
+GB10에서 e2bfe7149의 Gemma 4 26B-A4B IT NVFP4를 실행했다. abc520dab의 README를 입력하고 TF32를 끈 상태로 512개 위치씩 두 번 상위 8개 로짓을 기록했다. 자동 모드는 W4A16을 실행했고 e8b07ca23과 비교해 최상위 토큰 1,024개가 모두 일치했다. 강제 W4A4는 513행에서 `fused_moe_sm12x`를 실행했다. 최상위 토큰은 전체 1,024개 중 237개, 기준 로짓 격차가 2 이상인 630개 중 46개에서 바뀌었다. 바뀐 위치의 최대 격차는 9.0이었다. 두 실행 모두 비유한 값은 없었다. 강제 모드 출력은 46714de31과 바이트 단위로 일치했다. 품질 검증 전까지 자동 모드는 유지한다.
