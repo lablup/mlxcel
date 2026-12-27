@@ -1069,6 +1069,44 @@ fn ernie4_5_moe_vl_model_type_is_detected() {
 }
 
 #[test]
+fn deepseek_and_unlimited_ocr_detect_original_and_converted_configs() {
+    use ModelType::{DeepSeekOcrVLM, UnlimitedOcrVLM};
+
+    for (model_type, architecture, expected) in [
+        ("deepseekocr", "DeepseekOCRForCausalLM", DeepSeekOcrVLM),
+        ("deepseek_vl_v2", "DeepseekOCRForCausalLM", DeepSeekOcrVLM),
+        ("unlimited-ocr", "UnlimitedOCRForCausalLM", UnlimitedOcrVLM),
+        ("unlimited_ocr", "UnlimitedOCRForCausalLM", UnlimitedOcrVLM),
+    ] {
+        let config = json!({ "model_type": model_type, "architectures": [architecture] });
+        assert_eq!(detect_config(model_type, config), expected, "{model_type}");
+    }
+}
+
+#[test]
+fn deepseek_vl2_requires_an_exact_wrapper_match_to_route_to_ocr() {
+    for config in [
+        json!({ "model_type": "deepseek_vl_v2" }),
+        json!({ "model_type": "deepseek_vl_v2", "architectures": ["DeepseekOCRForCausalLMV2"] }),
+        json!({
+            "model_type": "deepseek_vl_v2",
+            "architectures": ["DeepseekVLV2ForCausalLM", "DeepseekOCRForCausalLM"]
+        }),
+        json!({
+            "model_type": "deepseek_vl_v2",
+            "text_config": { "architectures": ["DeepseekOCRForCausalLM"] }
+        }),
+        json!({ "model_type": "deepseek_vl2", "architectures": ["DeepseekOCRForCausalLM"] }),
+    ] {
+        assert_eq!(
+            detect_config("vl2", config.clone()),
+            ModelType::DeepSeekVL2,
+            "{config}"
+        );
+    }
+}
+
+#[test]
 fn deepseek_vl2_model_type_is_detected() {
     let model_dir = temp_path("deepseek_vl2");
     fs::create_dir_all(&model_dir).unwrap();
@@ -1076,6 +1114,7 @@ fn deepseek_vl2_model_type_is_detected() {
         model_dir.join("config.json"),
         r#"{
             "model_type": "deepseek_vl_v2",
+            "architectures": ["DeepseekVLV2ForCausalLM"],
             "tile_tag": "2D",
             "global_view_pos": "head",
             "candidate_resolutions": [[384, 384]],
