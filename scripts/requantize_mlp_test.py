@@ -1,5 +1,6 @@
 """Run with NumPy: python3 scripts/requantize_mlp_test.py"""
 
+import io
 import json
 import sys
 import tempfile
@@ -13,8 +14,11 @@ else:
     import requantize_mlp
 
 
+INDEX = "model.safetensors.index.json"
+
+
 class RequantizeMlpTest(unittest.TestCase):
-    def test_copy_preserves_requantized_shard(self):
+    def write_checkpoint(self, src, shard):
         module = "model.layers.0.mlp.gate_proj"
         defaults = {"bits": 4, "group_size": 64, "mode": "affine"}
         q = {**defaults, module: {**defaults, "bits": 8}}
@@ -24,19 +28,48 @@ class RequantizeMlpTest(unittest.TestCase):
             f"{module}.scales": ("BF16", [1, 1], b"\x80\x3f"),
             f"{module}.biases": ("BF16", [1, 1], b"\x00\x00"),
         }
-        index = "model.safetensors.index.json"
-        for shard in ("model.safetensors", "./custom.safetensors"):
-            with self.subTest(shard=shard), tempfile.TemporaryDirectory() as root:
+        src.mkdir()
+        size = requantize_mlp.write_safetensors(src / shard, tensors, None)
+        weight_map = dict.fromkeys(tensors, shard)
+        idx = {"metadata": {"total_size": size}, "weight_map": weight_map}
+        cfg = {"quantization": q, "quantization_config": q}
+        (src / INDEX).write_text(json.dumps(idx))
+        (src / "config.json").write_text(json.dumps(cfg))
+        (src / "tokenizer.json").write_text("{}")
+        (src / "extra.safetensors").write_bytes(b"sidecar")
+        return module, defaults, weight_map
+
+    def test_rejects_in_place_requantization(self):
+        for symlink in (False, True):
+            with self.subTest(symlink=symlink), tempfile.TemporaryDirectory() as root:
+                src = Path(root) / "src"
+                self.write_checkpoint(src, "model.safetensors")
+                dst = src
+                if symlink:
+                    dst = Path(root) / "alias"
+                    dst.symlink_to(src, target_is_directory=True)
+
+                before = {p.name: p.read_bytes() for p in src.iterdir()}
+                args = ["requantize_mlp.py", "--src", str(src), "--dst", str(dst)]
+                err = io.StringIO()
+                with patch.object(sys, "argv", args), patch.object(sys, "stderr", err):
+                    with self.assertRaises(SystemExit) as exit_error:
+                        requantize_mlp.main()
+                self.assertEqual(exit_error.exception.code, 2)
+                self.assertIn("--dst must be a different directory from --src", err.getvalue())
+                self.assertEqual({p.name: p.read_bytes() for p in src.iterdir()}, before)
+
+    def test_copy_preserves_requantized_shard(self):
+        for shard, existing in (
+            ("model.safetensors", False),
+            ("./custom.safetensors", False),
+            ("model.safetensors", True),
+        ):
+            with self.subTest(shard=shard, existing=existing), tempfile.TemporaryDirectory() as root:
                 src, dst = Path(root) / "src", Path(root) / "dst"
-                src.mkdir()
-                size = requantize_mlp.write_safetensors(src / shard, tensors, None)
-                weight_map = dict.fromkeys(tensors, shard)
-                idx = {"metadata": {"total_size": size}, "weight_map": weight_map}
-                cfg = {"quantization": q, "quantization_config": q}
-                (src / index).write_text(json.dumps(idx))
-                (src / "config.json").write_text(json.dumps(cfg))
-                (src / "tokenizer.json").write_text("{}")
-                (src / "extra.safetensors").write_bytes(b"sidecar")
+                module, defaults, weight_map = self.write_checkpoint(src, shard)
+                if existing:
+                    dst.mkdir()
 
                 args = ["requantize_mlp.py", "--src", str(src), "--dst", str(dst)]
                 with patch.object(sys, "argv", args):
@@ -46,7 +79,7 @@ class RequantizeMlpTest(unittest.TestCase):
                 self.assertEqual(header[f"{module}.weight"]["shape"], [1, 8])
                 packed = bytes.fromhex("10 32 54 76 98 ba dc fe") * 4
                 self.assertEqual(payload.tobytes(), packed + b"\x80\x3f\x00\x00")
-                out_index = json.loads((dst / index).read_text())
+                out_index = json.loads((dst / INDEX).read_text())
                 self.assertEqual(out_index["metadata"]["total_size"], payload.nbytes)
                 self.assertEqual(out_index["weight_map"], weight_map)
                 config = json.loads((dst / "config.json").read_text())

@@ -119,6 +119,9 @@ def main():
     ap.add_argument("--match", default=None, help="regex limiting which 8-bit modules are requantized")
     args = ap.parse_args()
 
+    if args.dst.exists() and args.dst.samefile(args.src):
+        ap.error("--dst must be a different directory from --src")
+
     cfg = json.loads((args.src / "config.json").read_text())
     q = cfg["quantization"]
     global_bits = q.get("bits")
