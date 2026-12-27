@@ -419,22 +419,34 @@ fn dense_fp4_w4a4_may_be_requested(mode: &str) -> bool {
 /// Dynamic dense FP4 kernels accept only a two-dimensional weight. Adding a
 /// broadcast singleton batch axis is a supported quantized-matmul layout and
 /// preserves the output shape, dtype and packed bytes, but makes those kernels
-/// decline before packing activations. The normal batched QMM path therefore
-/// computes the projection without an f32 sentinel multiply or a retained
-/// dequantized weight. This works for both NVFP4 and MXFP4; MLX global scales
-/// cannot be used as a generic guard because they are NVFP4-only.
+/// decline before packing activations. On CUDA, vector and matrix inputs then
+/// recover zero-copy two-dimensional weight views for ordinary W4A16 kernel
+/// selection; genuinely batched inputs keep the supported batched QMM path.
+/// Neither route needs an f32 sentinel multiply or a retained dequantized
+/// weight. This works for both NVFP4 and MXFP4; MLX global scales cannot be
+/// used as a generic guard because they are NVFP4-only.
 ///
 /// Used by: tied [`QuantizedEmbedding`] heads and [`UnifiedLinear`] forwards.
+#[derive(Clone, Copy)]
+struct QuantizedLinearLayout<'a> {
+    group_size: i32,
+    bits: i32,
+    mode: &'a str,
+}
+
 fn quantized_linear_forward_w4a16(
     x: &MlxArray,
     weight: &MlxArray,
     scales: &MlxArray,
     biases: *const MlxArray,
     linear_bias: *const MlxArray,
-    group_size: i32,
-    bits: i32,
-    mode: &str,
+    layout: QuantizedLinearLayout<'_>,
 ) -> UniquePtr<MlxArray> {
+    let QuantizedLinearLayout {
+        group_size,
+        bits,
+        mode,
+    } = layout;
     let w_shape = ffi::array_shape(weight);
     let s_shape = ffi::array_shape(scales);
     let x_shape = ffi::array_shape(x);
@@ -446,13 +458,14 @@ fn quantized_linear_forward_w4a16(
     {
         let guarded_weight = ffi::reshape(weight, &[1, w_shape[0], w_shape[1]]);
         let guarded_scales = ffi::reshape(scales, &[1, s_shape[0], s_shape[1]]);
-        // A vector or matrix would otherwise inherit the weight's singleton
-        // batch axis. Give it the same axis explicitly, then restore the
-        // caller-visible rank. Inputs with two or more leading axes already
-        // broadcast against `[1, N, K]` without changing rank.
+        // A vector would otherwise inherit the weight's singleton batch axis.
+        // Make it a matrix, then restore the caller-visible rank. A matrix is
+        // already safe as-is: the CUDA evaluator sees the sentinel 3-D weight
+        // while admitting dynamic W4A4, then removes only that singleton axis
+        // before ordinary W4A16 dispatch. Inputs with two or more leading axes
+        // retain batched semantics and broadcast against `[1, N, K]`.
         let guarded_x = match x_shape.as_slice() {
-            [k] => Some(ffi::reshape(x, &[1, 1, *k])),
-            [rows, k] => Some(ffi::reshape(x, &[1, *rows, *k])),
+            [k] => Some(ffi::reshape(x, &[1, *k])),
             _ => None,
         };
         let qmm_x = guarded_x
@@ -471,10 +484,10 @@ fn quantized_linear_forward_w4a16(
                 mode,
             )
         };
-        return match x_shape.as_slice() {
-            [_] => ffi::reshape(&out, &[w_shape[0]]),
-            [rows, _] => ffi::reshape(&out, &[*rows, w_shape[0]]),
-            _ => out,
+        return if x_shape.len() == 1 {
+            ffi::reshape(&out, &[w_shape[0]])
+        } else {
+            out
         };
     }
     unsafe {
@@ -767,9 +780,11 @@ impl QuantizedEmbedding {
                         &self.scales,
                         self.biases_ptr(),
                         std::ptr::null(),
-                        self.group_size,
-                        self.bits,
-                        &self.mode,
+                        QuantizedLinearLayout {
+                            group_size: self.group_size,
+                            bits: self.bits,
+                            mode: &self.mode,
+                        },
                     )
                 } else {
                     ffi::quantized_linear_forward(
@@ -4037,9 +4052,11 @@ impl UnifiedLinear {
                             &weight.scales,
                             weight.biases_ptr(),
                             std::ptr::null(),
-                            weight.group_size,
-                            weight.bits,
-                            &weight.mode,
+                            QuantizedLinearLayout {
+                                group_size: weight.group_size,
+                                bits: weight.bits,
+                                mode: &weight.mode,
+                            },
                         )
                     } else {
                         unsafe {
@@ -4069,9 +4086,11 @@ impl UnifiedLinear {
                         &weight.scales,
                         weight.biases_ptr(),
                         bias_ptr,
-                        weight.group_size,
-                        weight.bits,
-                        &weight.mode,
+                        QuantizedLinearLayout {
+                            group_size: weight.group_size,
+                            bits: weight.bits,
+                            mode: &weight.mode,
+                        },
                     );
                 }
 
@@ -8050,6 +8069,8 @@ mod tests {
     fn dense_fp4_w4a16_fallback_preserves_rank_scale_and_dispatch() {
         const CHILD: &str = "MLXCEL_DENSE_FP4_W4A16_CHILD";
         const W4A4_TRACE: u64 = (1 << 0) | (1 << 1) | (1 << 3) | (1 << 18);
+        const W4A16_FAST_TRACE: u64 =
+            (1 << 2) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 16);
 
         let Some(phase) = std::env::var_os(CHILD) else {
             for phase in ["guard", "auto"] {
@@ -8135,7 +8156,6 @@ mod tests {
                 "{mode} {phase}: fused-access guard disagrees with the execution policy"
             );
 
-            ffi::fp4_trace_reset_execution_mask();
             let shapes = if phase == "guard" {
                 vec![
                     (vec![128], vec![128]),
@@ -8149,6 +8169,7 @@ mod tests {
                 vec![(vec![1, 2, 128], vec![1, 2, 128])]
             };
             for (input_shape, output_shape) in shapes {
+                ffi::fp4_trace_reset_execution_mask();
                 let input = ffi::astype(&seeded(&input_shape, 9001), crate::dtype::BFLOAT16);
                 let plain = unscaled.forward(&input);
                 let got = scaled.forward(&input);
@@ -8174,13 +8195,21 @@ mod tests {
                         "{mode} {input_shape:?}: global scale order changed"
                     );
                 }
+                let format_shift = if mode == "mxfp4" { 32 } else { 0 };
+                let trace = ffi::fp4_trace_execution_mask();
+                assert_eq!(
+                    trace & (W4A4_TRACE << format_shift),
+                    0,
+                    "{mode} {phase} {input_shape:?}: W4A16 fallback reached a W4A4 selector (trace {trace:#x})"
+                );
+                if phase == "guard" && input_shape.len() <= 2 {
+                    assert_ne!(
+                        trace & (W4A16_FAST_TRACE << format_shift),
+                        0,
+                        "{mode} {input_shape:?}: singleton guard did not recover ordinary W4A16 dispatch (trace {trace:#x})"
+                    );
+                }
             }
-            let trace = ffi::fp4_trace_execution_mask();
-            assert_eq!(
-                trace & W4A4_TRACE,
-                0,
-                "{mode} {phase}: W4A16 fallback reached a W4A4 selector (trace {trace:#x})"
-            );
         }
     }
 
