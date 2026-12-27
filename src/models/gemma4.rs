@@ -300,6 +300,9 @@ pub struct TextConfig {
     pub per_layer_config: Option<serde_json::Map<String, serde_json::Value>>,
     #[serde(default)]
     pub quantization: Option<QuantizationArgs>,
+    /// Derived from the original ModelOpt declaration, never from a user-supplied flag.
+    #[serde(skip)]
+    pub(crate) static_fp4_experts: bool,
 }
 
 impl TextConfig {
@@ -577,6 +580,11 @@ impl ModelArgs {
                 overrides: HashMap::new(),
             });
         }
+        config.static_fp4_experts = super::gemma4_nvfp4::static_fp4_exclusions(
+            self.quantization_config.as_ref(),
+            self.text_config.get("quantization_config"),
+        )
+        .is_some();
         config
     }
 
@@ -1463,15 +1471,32 @@ impl FusedNvfp4Experts {
     /// holds: all three stacks are NVFP4 with group size 16 and a per-expert
     /// multiplier ([`SwitchLinear::nvfp4_expert_plane`]), and the loader
     /// stored a usable `input_scale` for each ([`fused_activation_scales`]).
-    fn from_weights(weights: &WeightMap, prefix: &str, switch_geglu: &SwitchGeGLU) -> Option<Self> {
+    fn from_weights(
+        weights: &WeightMap,
+        prefix: &str,
+        switch_geglu: &SwitchGeGLU,
+        declared: bool,
+    ) -> Option<Self> {
+        use super::switch_layers::{FusedMoeNvfp4Mode, fused_moe_nvfp4_mode};
+        let mode = fused_moe_nvfp4_mode();
+        if !mode.allows(declared) {
+            return None;
+        }
         if crate::models::switch_layers::fused_moe_nvfp4_backend()
             != crate::models::switch_layers::FusedMoeNvfp4Backend::CudaSm12x
         {
             return None;
         }
-        switch_geglu.gate_proj.nvfp4_expert_plane()?;
-        switch_geglu.up_proj.nvfp4_expert_plane()?;
-        switch_geglu.down_proj.nvfp4_expert_plane()?;
+        for proj in [
+            &switch_geglu.gate_proj,
+            &switch_geglu.up_proj,
+            &switch_geglu.down_proj,
+        ] {
+            let plane = proj.nvfp4_expert_plane()?;
+            if !super::gemma4_nvfp4::valid_expert_scales(plane.weight, plane.global_scale) {
+                return None;
+            }
+        }
         let scale = |proj: &str| -> Option<f32> {
             let a = weights.get(&format!("{prefix}.{proj}.input_scale"))?;
             let a = mlxcel_core::astype(a, mlxcel_core::dtype::FLOAT32);
@@ -1481,6 +1506,19 @@ impl FusedNvfp4Experts {
         };
         let (in13, in2) =
             fused_activation_scales(scale("gate_proj")?, scale("up_proj")?, scale("down_proj")?)?;
+        if mode == FusedMoeNvfp4Mode::Auto {
+            static LOG: std::sync::Once = std::sync::Once::new();
+            LOG.call_once(|| {
+                eprintln!(
+                    "{}",
+                    super::switch_layers::fused_moe_nvfp4_log_line(
+                        mode,
+                        mlxcel_core::cuda_arch::cuda_compute_capability(),
+                        super::switch_layers::FusedMoeNvfp4Backend::CudaSm12x,
+                    )
+                )
+            });
+        }
         Some(Self {
             in13: mlxcel_core::from_slice_f32(&[in13], &[1]),
             in2: mlxcel_core::from_slice_f32(&[in2], &[1]),
@@ -1564,7 +1602,7 @@ impl Experts {
         let x_flat = mlxcel_core::reshape(x, &[b * s, h]);
         let indices_flat = mlxcel_core::reshape(top_k_indices, &[b * s, k]);
 
-        // Fused NVFP4 MoE primitive (opt-in, compute capability 12.x), at
+        // Fused NVFP4 MoE primitive (compute capability 12.x), at
         // every token count. Any refusal keeps the paths below.
         if let Some(out) = self.forward_fused_nvfp4(&x_flat, &indices_flat, top_k_weights, b * s, k)
         {
@@ -1649,7 +1687,12 @@ impl Experts {
         let switch_prefix = format!("{}.{}", prefix, gemma4_moe::SWITCH_GLU);
         let switch_geglu =
             SwitchGeGLU::from_weights(weights, &switch_prefix, config.group_size(), config.bits())?;
-        let fused = FusedNvfp4Experts::from_weights(weights, &switch_prefix, &switch_geglu);
+        let fused = FusedNvfp4Experts::from_weights(
+            weights,
+            &switch_prefix,
+            &switch_geglu,
+            config.static_fp4_experts,
+        );
         Ok(Self {
             switch_geglu,
             fused,
@@ -9359,6 +9402,14 @@ mod quant_scheme_tests {
         let text = args.text_args();
         assert_eq!(text.group_size(), 16);
         assert_eq!(text.bits(), 4);
+        assert!(!text.static_fp4_experts);
+
+        let mut calibrated = args.clone();
+        let group =
+            &mut calibrated.quantization_config.as_mut().unwrap()["config_groups"]["group_0"];
+        group["input_activations"] = group["weights"].clone();
+        assert!(calibrated.text_args().static_fp4_experts);
+        assert!(!args.text_args().static_fp4_experts);
     }
 
     #[test]

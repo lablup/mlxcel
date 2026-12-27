@@ -26,11 +26,27 @@ use crate::models::sanitize::{
 };
 
 #[test]
-fn flag_is_off_unless_it_says_w4a4() {
-    assert_eq!(
-        fused_moe_nvfp4_mode_from(None),
-        (FusedMoeNvfp4Mode::Off, false)
-    );
+fn unset_follows_checkpoint_and_explicit_modes_override_it() {
+    for value in [None, Some("auto"), Some(" AUTO ")] {
+        let (mode, unknown) = fused_moe_nvfp4_mode_from(value);
+        assert_eq!((mode, unknown), (FusedMoeNvfp4Mode::Auto, false));
+        assert!(!mode.allows(false));
+        assert!(mode.allows(true));
+        assert_eq!(
+            fused_moe_nvfp4_backend_from(mode, Some((12, 1)), || true),
+            FusedMoeNvfp4Backend::CudaSm12x
+        );
+        assert_eq!(
+            fused_moe_nvfp4_backend_from(mode, Some((12, 1)), || false),
+            FusedMoeNvfp4Backend::None
+        );
+        assert_eq!(
+            fused_moe_nvfp4_backend_from(mode, Some((10, 0)), || unreachable!()),
+            FusedMoeNvfp4Backend::None
+        );
+    }
+    assert!(FusedMoeNvfp4Mode::W4a4.allows(false));
+    assert!(!FusedMoeNvfp4Mode::Off.allows(true));
     assert_eq!(
         fused_moe_nvfp4_mode_from(Some("")),
         (FusedMoeNvfp4Mode::Off, false)
@@ -205,4 +221,28 @@ fn stacking_stores_nothing_when_an_expert_lacks_the_scale() {
         "layers.0.experts.switch_glu.gate_proj",
     );
     assert!(!weights.contains_key("layers.0.experts.switch_glu.gate_proj.input_scale"));
+}
+
+#[test]
+fn invalid_expert_input_scale_cannot_hide_behind_a_valid_maximum() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let stacked = "layers.0.experts.switch_glu.gate_proj";
+    for bad in [
+        vec![-1.0],
+        vec![f32::NAN],
+        vec![f32::INFINITY],
+        vec![1.0, 2.0],
+    ] {
+        let mut weights = expert_map(&[Some(1.0), None]);
+        weights.insert(
+            "layers.0.experts.1.gate_proj.input_scale".into(),
+            mlxcel_core::from_slice_f32(&bad, &[bad.len() as i32]),
+        );
+        weights.insert(
+            format!("{stacked}.input_scale"),
+            mlxcel_core::from_slice_f32(&[3.0], &[1]),
+        );
+        stack_expert_input_scale_max(&mut weights, "layers.0.experts", "gate_proj", stacked);
+        assert!(!weights.contains_key(&format!("{stacked}.input_scale")));
+    }
 }

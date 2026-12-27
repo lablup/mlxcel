@@ -278,3 +278,38 @@ fn device_reused_workspace_does_not_leak_into_the_output() {
         after.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn device_auto_binds_only_declared_layers_with_complete_calibration() {
+    use crate::models::switch_layers::{
+        FusedMoeNvfp4Mode, fused_moe_nvfp4_mode, nvfp4_expert_plane,
+    };
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if !device() || fused_moe_nvfp4_mode() != FusedMoeNvfp4Mode::Auto {
+        eprintln!("skipping: needs the fused NVFP4 primitive in auto mode");
+        return;
+    }
+    let prefix = "layers.0.experts.switch_glu";
+    let mut weights = super::WeightMap::new();
+    for projection in ["gate_proj", "up_proj", "down_proj"] {
+        let name = format!("{prefix}.{projection}");
+        weights.extend(nvfp4_expert_plane(&name));
+        weights.insert(
+            format!("{name}.inv_global_scale"),
+            mlxcel_core::from_slice_f32(&[1.0; 3], &[3]),
+        );
+        weights.insert(
+            format!("{name}.input_scale"),
+            mlxcel_core::from_slice_f32(&[0.01], &[1]),
+        );
+    }
+    let glu = super::SwitchGeGLU::from_weights(&weights, prefix, 16, 4).unwrap();
+    let binds = |map: &super::WeightMap, declared| {
+        super::FusedNvfp4Experts::from_weights(map, prefix, &glu, declared).is_some()
+    };
+    assert!(!binds(&weights, false));
+    assert!(binds(&weights, true));
+    assert!(!binds(&weights, false));
+    weights.remove(&format!("{prefix}.down_proj.input_scale"));
+    assert!(!binds(&weights, true));
+}
