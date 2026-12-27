@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `/v1/embeddings` route tests over the stub embedding model, driven
+//! OpenAI and native embedding route tests over the stub embedding model, driven
 //! through the real router so the request flow (auth-free, JSON body,
 //! worker dispatch, response shape) is exercised end to end.
 
@@ -421,6 +421,40 @@ async fn multi_vector_model_returns_token_rows_and_shape_in_base64() {
     assert_eq!(body["data"][0]["shape"], json!([3, STUB_DIM]));
     let decoded = decode_base64_f32(body["data"][0]["embedding"].as_str().unwrap()).unwrap();
     assert_eq!(decoded.len(), 3 * STUB_DIM);
+}
+
+async fn assert_native_token_rows(path: &str, key: &str) {
+    let app = app_with(Some(stub_provider(true, 16)));
+    let inputs = [vec![3, 4, 5], vec![6, 7]];
+    let (status, openai) = post(app.clone(), "/v1/embeddings", json!({"input": inputs})).await;
+    assert_eq!(status, StatusCode::OK, "{openai}");
+    let (status, native) = post(app, path, json!({(key): inputs})).await;
+    assert_eq!(status, StatusCode::OK, "{native}");
+    let items = native.as_array().expect("native response array");
+    assert_eq!(items.len(), inputs.len());
+    for (index, input) in inputs.iter().enumerate() {
+        assert_eq!(items[index]["index"], index);
+        let rows = items[index]["embedding"].as_array().unwrap();
+        assert_eq!(
+            rows.len(),
+            input.len(),
+            "{path} input {index}: one row per token"
+        );
+        for (token, row) in rows.iter().enumerate() {
+            assert_eq!(floats(row).len(), STUB_DIM);
+            assert_eq!(row, &openai["data"][index]["embedding"][token]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_multi_vector_embedding_preserves_token_rows() {
+    assert_native_token_rows("/embedding", "content").await;
+}
+
+#[tokio::test]
+async fn native_multi_vector_embeddings_preserves_token_rows() {
+    assert_native_token_rows("/embeddings", "input").await;
 }
 
 #[test]
