@@ -12,6 +12,7 @@ with a generous timeout while watching the child process for an early exit.
 from __future__ import annotations
 
 import atexit
+import errno
 import logging
 import os
 import secrets
@@ -53,31 +54,84 @@ def _free_tcp_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _clear_stale_socket(path: str) -> None:
+def _same_entry(before: os.stat_result, after: os.stat_result) -> bool:
+    """Whether two ``lstat`` results describe the same file, unchanged in between.
+
+    The inode number alone does not tell: a filesystem may give a new file the
+    number an unlink just freed. So the type and the change time must match too.
+    """
+    return (
+        os.path.samestat(before, after)
+        and before.st_mode == after.st_mode
+        and before.st_ctime_ns == after.st_ctime_ns
+    )
+
+
+def _is_held_open(path: str) -> bool:
+    """Whether a process still has the stream socket at ``path`` open.
+
+    A refused stream connect does not rule that out: macOS also refuses while a
+    listener's accept queue is full, and every system does before ``listen``. A
+    datagram connect requests no connection, so neither matters to it. An open
+    stream socket answers it with a type mismatch (EPROTOTYPE); it is refused
+    only when no socket is left at the path. Failing to create the probe says
+    nothing either way, and neither does a missing path: the socket may have been
+    moved along with its directory. Those errors are left to the caller.
+    """
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as probe:
+        probe.setblocking(False)
+        try:
+            probe.connect(path)
+        except ConnectionRefusedError:
+            return False
+        except OSError as exc:
+            if exc.errno != errno.EPROTOTYPE:
+                raise
+    return True
+
+
+def _stream_refused(path: str) -> bool:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        probe.setblocking(False)
+        try:
+            probe.connect(path)
+        except ConnectionRefusedError:
+            return True
+        except BlockingIOError:
+            # A full stream accept queue means the listener is there.
+            pass
+    return False
+
+
+def _clear_stale_socket(path: str, *, closing: bool = False) -> None:
     """Remove a socket nobody listens on; refuse any other existing entry.
 
     A socket file outlives the process that bound it, so a leftover from a
-    crashed server is removed and the path reused. Two things are left alone,
-    with an error instead of a start: an entry that is not a socket (a regular
-    file, a directory, a symlink), and a socket that still has a listener, which
-    would otherwise keep running with its path taken away.
+    crashed server is removed. Two things are left alone, with an error that
+    stops a start and that a close only logs: an entry that is not a socket (a
+    regular file, a directory, a symlink), and a socket that still has a
+    listener, which would otherwise keep running with its path taken away.
 
-    One non-blocking connection attempt decides which it is. Only "connection
+    Both non-blocking probes must agree. Only "connection
     refused" reads as nobody there. A connection that is accepted or queued, or
     a full accept queue (EAGAIN on Linux), means a listener; any other error (no
-    permission to connect, a socket of another type) leaves the question open,
-    and the socket is not removed on a guess. macOS answers "connection refused"
-    for a full accept queue too, so a saturated listener cannot be told from a
-    stale socket there. The check and the removal are two steps, so this is not
-    a lock against another process creating the path in between.
+    permission to connect, a socket of another type, a path missing only during
+    the attempt, no descriptor left for it) leaves the question open, and the
+    socket is not removed on a guess. macOS answers "connection refused" for a
+    full accept queue too, so a refusal only counts once :func:`_is_held_open`
+    finds no open socket there either.
+
+    An entry that is no longer the one inspected before the attempt is left
+    alone as well. Comparing it and removing it are still two steps, so this is
+    not a lock against another process replacing the path in between.
     """
     try:
-        mode = os.lstat(path).st_mode
+        observed = os.lstat(path)
     except FileNotFoundError:
         return
     except OSError as exc:
         raise MlxcelServerError(f"Cannot inspect Unix socket path {path!r}: {exc}") from exc
-    if not stat.S_ISSOCK(mode):
+    if not stat.S_ISSOCK(observed.st_mode):
         raise MlxcelServerError(
             f"Unix socket path {path!r} exists and is not a socket; it is left as it is. "
             "Remove it or pass another socket=... path."
@@ -85,19 +139,35 @@ def _clear_stale_socket(path: str) -> None:
 
     stale = False
     unknown: Optional[OSError] = None
-    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        probe.setblocking(False)
-        probe.connect(path)
-    except (ConnectionRefusedError, FileNotFoundError):
-        stale = True
-    except BlockingIOError:
-        # The listener's accept queue is full: it is there.
-        pass
+        if closing:
+            # A stream probe can take the last slot in a replacement
+            # listener's accept queue. Check without queuing a connection
+            # first, and only confirm a refusal on the same entry.
+            stale = (
+                not _is_held_open(path)
+                and _same_entry(observed, os.lstat(path))
+                and _stream_refused(path)
+            )
+        else:
+            # Preserve the startup diagnostics for non-stream sockets.
+            stale = _stream_refused(path) and not _is_held_open(path)
+    except FileNotFoundError as exc:
+        # The path was missing during an attempt, which does not show that the
+        # socket is closed. A start goes on only if the path is still missing.
+        # If it is back, or cannot be inspected, the socket stays and a start
+        # stops here: the server could remove it after one refused connection.
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            return
+        except OSError as inspect_exc:
+            unknown = inspect_exc
+        else:
+            unknown = exc
     except OSError as exc:
+        # Also reached when the socket for either attempt cannot be created.
         unknown = exc
-    finally:
-        probe.close()
     if unknown is not None:
         raise MlxcelServerError(
             f"Cannot tell whether Unix socket {path!r} is still in use ({unknown}); it is left "
@@ -111,6 +181,11 @@ def _clear_stale_socket(path: str) -> None:
         )
 
     try:
+        if not _same_entry(observed, os.lstat(path)):
+            raise MlxcelServerError(
+                f"Unix socket path {path!r} changed while it was being checked; it is left as it "
+                "is. Try again or pass another socket=... path."
+            )
         os.unlink(path)
     except FileNotFoundError:
         pass
@@ -428,11 +503,15 @@ class ManagedServer:
 
         # Before a child is spawned (for example, binary discovery failed),
         # this manager has not created a socket and must not unlink that path.
-        if proc is not None and self.uds_path is not None and os.path.exists(self.uds_path):
+        # Even after a spawn the entry can be another owner's: the child may
+        # have exited before its bind, or its socket may have been replaced. So
+        # only a stale socket is removed. A refusal is logged, not raised, to
+        # keep the error that start() is reporting when it calls this.
+        if proc is not None and self.uds_path is not None:
             try:
-                os.unlink(self.uds_path)
-            except OSError:
-                pass
+                _clear_stale_socket(self.uds_path, closing=True)
+            except (MlxcelServerError, OSError) as exc:
+                logger.debug("Left Unix socket path %r in place: %s", self.uds_path, exc)
 
     def _register_atexit(self) -> None:
         if not self._atexit_registered:
