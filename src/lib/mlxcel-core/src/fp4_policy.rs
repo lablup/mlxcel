@@ -28,8 +28,9 @@ pub const FP4_MODE_ENV: &str = "MLXCEL_FP4_MODE";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Fp4Mode {
-    /// Preserve the existing per-kernel behavior until checkpoint metadata is
-    /// connected to this policy.
+    /// Preserve the existing per-kernel behavior. Production dense layers
+    /// still enforce checkpoint exclusions and incompatible activation facts;
+    /// automatic W4A4 promotion is a separate rollout decision.
     Auto,
     /// Request FP4 activations where a compatible implementation exists.
     W4a4,
@@ -193,6 +194,9 @@ pub struct Fp4Projection {
     pub activation: Fp4ActivationScheme,
     pub operation: Fp4Operation,
     pub exclusion: Fp4Exclusion,
+    /// False when declarations disagree with one another or with the packed
+    /// weight format. No execution-mode override may promote such a plane.
+    pub compatible: bool,
 }
 
 /// One implementation exposed by the live backend and build.
@@ -222,6 +226,7 @@ pub enum Fp4PlanReason {
     InvalidGlobalMode,
     ForcedW4a16,
     Excluded,
+    Incompatible,
     WeightOnlyAuto,
     KernelUnavailable,
     DeclaredActivation,
@@ -275,6 +280,12 @@ pub fn resolve_fp4_plan(
         return Fp4Plan {
             precision: Fp4Precision::W4a16,
             reason: Fp4PlanReason::Excluded,
+        };
+    }
+    if !projection.compatible {
+        return Fp4Plan {
+            precision: Fp4Precision::W4a16,
+            reason: Fp4PlanReason::Incompatible,
         };
     }
     let (activation_format, activation_kind) = match projection.activation {
@@ -351,6 +362,7 @@ mod tests {
             activation,
             operation,
             exclusion: Fp4Exclusion::Included,
+            compatible: true,
         }
     }
 
@@ -463,6 +475,14 @@ mod tests {
         assert_eq!(
             resolve_fp4_plan(W4A4, excluded, KERNELS).reason,
             Fp4PlanReason::Excluded
+        );
+        let incompatible = Fp4Projection {
+            compatible: false,
+            ..declared
+        };
+        assert_eq!(
+            resolve_fp4_plan(W4A4, incompatible, KERNELS).reason,
+            Fp4PlanReason::Incompatible
         );
         assert_eq!(
             resolve_fp4_plan(
