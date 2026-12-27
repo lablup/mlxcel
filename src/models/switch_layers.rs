@@ -254,6 +254,8 @@ pub enum FusedMoeNvfp4Backend {
     None,
     /// `mlxcel_core::fused_moe_nvfp4` on an exact SM100a or SM103a target.
     CudaSm100x,
+    /// `mlxcel_core::fused_moe_nvfp4` on an exact SM110a target.
+    CudaSm110,
     /// `mlxcel_core::fused_moe_nvfp4` on an exact SM120a or SM121a target.
     CudaSm12x,
 }
@@ -314,8 +316,8 @@ pub(crate) fn fused_moe_nvfp4_mode() -> FusedMoeNvfp4Mode {
 /// Pure decision behind [`fused_moe_nvfp4_backend`], so the architecture rule
 /// is testable without a device: the primitive runs only when the flag asks
 /// for it, the live device is an explicitly registered compute capability
-/// 10.0, 10.3, 12.0 or 12.1 target, and the build carries the primitive.
-/// Other 10.x/12.x minors, 11.x, 9.x, 8.x and a non-CUDA backend
+/// 10.0, 10.3, 11.0, 12.0 or 12.1 target, and the build carries the primitive.
+/// Other 10.x/11.x/12.x minors, 9.x, 8.x and a non-CUDA backend
 /// (`cc = None`: Metal, ROCm, CPU) keep the existing path whatever the flag says.
 pub(crate) fn fused_moe_nvfp4_backend_from(
     mode: FusedMoeNvfp4Mode,
@@ -323,15 +325,15 @@ pub(crate) fn fused_moe_nvfp4_backend_from(
     available: impl FnOnce() -> bool,
 ) -> FusedMoeNvfp4Backend {
     if mode == FusedMoeNvfp4Mode::Off
-        || !matches!(cc, Some((10, 0 | 3) | (12, 0 | 1)))
+        || !matches!(cc, Some((10, 0 | 3) | (11, 0) | (12, 0 | 1)))
         || !available()
     {
         return FusedMoeNvfp4Backend::None;
     }
-    if matches!(cc, Some((10, _))) {
-        FusedMoeNvfp4Backend::CudaSm100x
-    } else {
-        FusedMoeNvfp4Backend::CudaSm12x
+    match cc {
+        Some((10, _)) => FusedMoeNvfp4Backend::CudaSm100x,
+        Some((11, _)) => FusedMoeNvfp4Backend::CudaSm110,
+        _ => FusedMoeNvfp4Backend::CudaSm12x,
     }
 }
 
@@ -380,6 +382,7 @@ pub(crate) fn fused_moe_nvfp4_log_line(
     let backend = match backend {
         FusedMoeNvfp4Backend::None => "none (existing expert path)",
         FusedMoeNvfp4Backend::CudaSm100x => "cuda-sm100x",
+        FusedMoeNvfp4Backend::CudaSm110 => "cuda-sm110",
         FusedMoeNvfp4Backend::CudaSm12x => "cuda-sm12x",
     };
     format!("fused NVFP4 MoE: backend={backend} mode={mode} compute_capability={cc}")

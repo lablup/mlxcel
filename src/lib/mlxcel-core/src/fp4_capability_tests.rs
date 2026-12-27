@@ -21,8 +21,9 @@ use super::fp4_capability::{
     NV_DENSE_SM100A, NV_DENSE_SM100F, NV_DENSE_SM103A, NV_DENSE_SM110_CUBLAS,
     NV_DENSE_SM120_CUBLAS, NV_DENSE_SM121_CUBLAS, NV_DENSE_SYMBOL, NV_GATED_SM100A,
     NV_GATED_SM100F, NV_GATED_SM103A, NV_GATED_SM110_CUBLAS, NV_GATED_SM120_CUBLAS,
-    NV_GATED_SM121_CUBLAS, NV_GATED_SYMBOL, NV_GROUPED_SM100A, NV_GROUPED_SM103A, NV_GROUPED_SM120,
-    NV_GROUPED_SM121, NV_GROUPED_SYMBOL, current_summary, current_variant_available, resolve,
+    NV_GATED_SM121_CUBLAS, NV_GATED_SYMBOL, NV_GROUPED_SM100A, NV_GROUPED_SM103A,
+    NV_GROUPED_SM110A, NV_GROUPED_SM120, NV_GROUPED_SM121, NV_GROUPED_SYMBOL, current_summary,
+    current_variant_available, resolve,
 };
 
 const ALL_TARGETS: u64 = NV_DENSE_SM100A
@@ -41,6 +42,7 @@ const ALL_TARGETS: u64 = NV_DENSE_SM100A
     | NV_GROUPED_SM121
     | NV_GROUPED_SM100A
     | NV_GROUPED_SM103A
+    | NV_GROUPED_SM110A
     | MX_DENSE_SM100
     | MX_DENSE_SM103
     | MX_DENSE_SM110
@@ -136,7 +138,7 @@ fn exact_registered_targets_choose_only_their_kernel_family() {
             .variant,
         Fp4KernelVariant::NvGatedMlpSm100Cutlass
     );
-    for cc in [(10, 0), (10, 3)] {
+    for cc in [(10, 0), (10, 3), (11, 0)] {
         assert_eq!(
             resolve(grouped(), build(), device(0, cc))
                 .expect("grouped Blackwell datacenter target")
@@ -293,7 +295,7 @@ fn sm100a_is_exact_but_sm100f_and_sm103a_cover_b300() {
 }
 
 #[test]
-fn grouped_sm100a_and_sm103a_are_separate_exact_images() {
+fn grouped_sm100a_sm103a_and_sm110a_are_separate_exact_images() {
     let sm100a_only = Fp4BuildCapabilities {
         compiled_targets: NV_GROUPED_SM100A,
         kernel_symbols: NV_GROUPED_SYMBOL,
@@ -314,7 +316,17 @@ fn grouped_sm100a_and_sm103a_are_separate_exact_images() {
         Err(Fp4UnavailableReason::KernelNotCompiled)
     );
 
-    for cc in [(10, 1), (10, 2), (10, 4), (11, 0)] {
+    let sm110a_only = Fp4BuildCapabilities {
+        compiled_targets: NV_GROUPED_SM110A,
+        kernel_symbols: NV_GROUPED_SYMBOL,
+    };
+    assert!(resolve(grouped(), sm110a_only, device(0, (11, 0))).is_ok());
+    assert_eq!(
+        resolve(grouped(), sm110a_only, device(0, (10, 3))),
+        Err(Fp4UnavailableReason::KernelNotCompiled)
+    );
+
+    for cc in [(10, 1), (10, 2), (10, 4), (11, 1)] {
         assert_eq!(
             resolve(grouped(), build(), device(0, cc)),
             Err(Fp4UnavailableReason::UnsupportedDevice),

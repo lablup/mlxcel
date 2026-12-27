@@ -1210,7 +1210,7 @@ fn repack_nvfp4_weights_with_route(
     let keep_dense = nvfp4_w4a4_mlp_enabled();
     let keep_routed = std::cell::LazyCell::new(|| {
         crate::models::switch_layers::fused_moe_nvfp4_backend()
-            == crate::models::switch_layers::FusedMoeNvfp4Backend::CudaSm12x
+            != crate::models::switch_layers::FusedMoeNvfp4Backend::None
     });
     let keep_input_scales =
         prepare_nvfp4_input_scales(weights, &fp4_prefixes, &metadata, keep_dense, || {
@@ -1800,7 +1800,7 @@ fn stack_gemma4_per_expert_planes(
     expert_roots.sort();
 
     let keep_input_scale = crate::models::switch_layers::fused_moe_nvfp4_backend()
-        == crate::models::switch_layers::FusedMoeNvfp4Backend::CudaSm12x;
+        != crate::models::switch_layers::FusedMoeNvfp4Backend::None;
     for root in expert_roots {
         for proj in ["gate_proj", "up_proj", "down_proj"] {
             if keep_input_scale {

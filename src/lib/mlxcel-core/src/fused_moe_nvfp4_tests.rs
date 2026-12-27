@@ -15,7 +15,7 @@
 //! The fused NVFP4 MoE experts op (`fused_moe_nvfp4`, CUDA overlay
 //! `quantized/fused_moe.cpp`). Contracts checked here:
 //!
-//! - It is reported available only on exact SM100/103/120/121 targets, and
+//! - It is reported available only on exact SM100/103/110/120/121 targets, and
 //!   everywhere else it returns an error instead of running, so a caller can
 //!   always fall back to the unfused path.
 //! - On any CUDA build it checks shapes, dtypes and sizes before anything
@@ -91,7 +91,7 @@ fn moe_call_rows(
 #[test]
 fn fused_moe_nvfp4_is_available_only_on_registered_exact_targets() {
     let cc = crate::cuda_arch::cuda_compute_capability();
-    if !matches!(cc, Some((10, 0 | 3) | (12, 0 | 1))) {
+    if !matches!(cc, Some((10, 0 | 3) | (11, 0) | (12, 0 | 1))) {
         assert!(
             !fused_moe_nvfp4_available(),
             "reported available on compute capability {cc:?}"

@@ -48,6 +48,7 @@ pub const MX_DENSE_SM120: u64 = 1 << 17;
 pub const MX_DENSE_SM121: u64 = 1 << 18;
 pub const NV_GROUPED_SM100A: u64 = 1 << 19;
 pub const NV_GROUPED_SM103A: u64 = 1 << 20;
+pub const NV_GROUPED_SM110A: u64 = 1 << 21;
 
 pub const NV_DENSE_SYMBOL: u64 = 1 << 0;
 pub const NV_GATED_SYMBOL: u64 = 1 << 1;
@@ -296,6 +297,7 @@ const fn compatible_target_mask(variant: Fp4KernelVariant, cc: (u32, u32)) -> Op
         (Fp4KernelVariant::NvGatedMlpSm100Cutlass, (10, _)) => Some(NV_GATED_SM100F),
         (Fp4KernelVariant::NvGroupedMoeBlackwell, (10, 0)) => Some(NV_GROUPED_SM100A),
         (Fp4KernelVariant::NvGroupedMoeBlackwell, (10, 3)) => Some(NV_GROUPED_SM103A),
+        (Fp4KernelVariant::NvGroupedMoeBlackwell, (11, 0)) => Some(NV_GROUPED_SM110A),
         (Fp4KernelVariant::NvGroupedMoeBlackwell, (12, 0)) => Some(NV_GROUPED_SM120),
         (Fp4KernelVariant::NvGroupedMoeBlackwell, (12, 1)) => Some(NV_GROUPED_SM121),
         (Fp4KernelVariant::MxDenseBlackwellCutlass, (10, 0)) => Some(MX_DENSE_SM100),

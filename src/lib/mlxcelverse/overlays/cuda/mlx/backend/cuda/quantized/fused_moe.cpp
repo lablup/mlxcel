@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Fused NVFP4 MoE experts for exact CUDA SM100/103/120/121 targets
+// Fused NVFP4 MoE experts for exact CUDA SM100/103/110/120/121 targets
 // (lablup/mlxcel#4390, lablup/mlxcel#4542).
 //
 // One MLX op runs a whole routed-experts block:
@@ -301,8 +301,8 @@ class MlxcelFusedMoe : public UnaryPrimitive {
           I,
           encoder.device().compute_capability_major(),
           encoder.device().compute_capability_minor(),
-          encoder.device().compute_capability_major() == 10
-              ? "fused_moe_sm100"
+          encoder.device().compute_capability_major() <= 11
+              ? "fused_moe_sm100_kernel"
               : "fused_moe_sm12x",
           "w4a4",
           nullptr);
@@ -324,7 +324,7 @@ class MlxcelFusedMoe : public UnaryPrimitive {
 } // namespace
 
 // True when this build carries a routed NVFP4 kernel matching the current
-// exact SM100a/SM103a/SM120a/SM121a device image.
+// exact SM100a/SM103a/SM110a/SM120a/SM121a device image.
 MLX_API bool mlxcel_fused_moe_nvfp4_available() {
   auto s = to_stream({});
   return s.device.type == Device::gpu && mlxcel_moe_sm1xx_compiled() &&

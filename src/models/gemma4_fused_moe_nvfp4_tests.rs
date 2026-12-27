@@ -16,7 +16,7 @@
 //!
 //! The scale checks run everywhere. The `device_*` tests drive the primitive
 //! itself and return early unless `mlxcel_core::fused_moe_nvfp4_available()`
-//! (an exact SM100/103/120/121 device with the primitive built in), so on
+//! (an exact SM100/103/110/120/121 device with the primitive built in), so on
 //! Metal and other CUDA architectures they pass without running.
 
 use mlxcel_core::{MlxArray, UniquePtr, dtype};

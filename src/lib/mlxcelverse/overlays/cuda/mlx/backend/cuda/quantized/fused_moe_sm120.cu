@@ -36,8 +36,9 @@
 // See the top-level NOTICE.
 //
 // [mlxcel] NVFP4 x NVFP4 grouped GEMM kernels for routed MoE experts on exact
-// SM100a, SM103a, SM120a and SM121a images. SM100/103 reuse one CUTLASS Sm100
-// grouped definition, while SM120/121 retain the original Sm120 definition.
+// SM100a, SM103a, SM110a, SM120a and SM121a images. SM100/103/110 reuse one
+// CUTLASS Sm100 grouped definition, while SM120/121 retain the original Sm120
+// definition.
 // Only the kernel type definitions and argument construction come from the
 // example; its command line, random initialisation and host allocations are
 // not used.
@@ -632,7 +633,7 @@ int64_t mlxcel_moe_sm1xx_gemm_workspace_bytes(
   const int major = encoder.device().compute_capability_major();
   using namespace cu::moe;
 #if defined(MLXCEL_MOE_SM100)
-  if (major == 10) {
+  if (major == 10 || major == 11) {
     return std::max(
         workspace_bytes<GroupedGemmSm100<cutlass::bfloat16_t>>(groups, device),
         workspace_bytes<GroupedGemmSm100<float>>(groups, device));
@@ -658,7 +659,7 @@ int64_t mlxcel_moe_sm1xx_gemm_workspace_bytes(
 
 int mlxcel_moe_sm1xx_num_tactics(int cc_major) {
 #if defined(MLXCEL_MOE_SM100)
-  if (cc_major == 10) {
+  if (cc_major == 10 || cc_major == 11) {
     return 1;
   }
 #endif
@@ -888,7 +889,7 @@ bool mlxcel_moe_sm1xx_grouped_gemm(
       encoder.set_output_array(*sets[i].out);
     }
   };
-  if (cc_major == 10) {
+  if (cc_major == 10 || cc_major == 11) {
 #if defined(MLXCEL_MOE_SM100)
     return out_dtype == bfloat16
         ? cu::moe::grouped_gemm_launch<

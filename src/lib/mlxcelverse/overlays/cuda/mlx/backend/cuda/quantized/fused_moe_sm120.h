@@ -15,7 +15,7 @@
 // New file for mlxcel (no upstream MLX counterpart), lablup/mlxcel#4390.
 //
 // [mlxcel] Shared kernel entry points for routed NVFP4 MoE experts on exact
-// SM100a, SM103a, SM120a and SM121a images: FP4 activation
+// SM100a, SM103a, SM110a, SM120a and SM121a images: FP4 activation
 // quantization into an expert-ordered padded layout, an NVFP4 x NVFP4
 // grouped GEMM with one alpha per group, and the activation + FP4
 // quantization between the two GEMMs. The MLX op that chains them lives in
@@ -76,8 +76,8 @@ int64_t mlxcel_moe_sm1xx_gemm_workspace_bytes(
     cu::CommandEncoder& encoder);
 
 // Number of grouped-GEMM tactics for a compute-capability major; tactic 0 is
-// the default. SM100/103 share one CUTLASS configuration, while SM120/121
-// retain cooperative and ping-pong variants.
+// the default. SM100/103/110 share one CUTLASS configuration, while
+// SM120/121 retain cooperative and ping-pong variants.
 int mlxcel_moe_sm1xx_num_tactics(int cc_major);
 
 // Weight block scales [E, N, Kdim/16] uint8 into the SM1xx tiled layout, one

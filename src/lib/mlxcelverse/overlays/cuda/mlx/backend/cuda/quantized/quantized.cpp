@@ -76,6 +76,7 @@ MLX_API uint64_t mlxcel_fp4_compiled_target_mask() {
   if (mlxcel_moe_sm1xx_compiled()) {
     mask |= cu::fp4_compiled_target_mask() &
         (cu::kFp4NvGroupedSm100a | cu::kFp4NvGroupedSm103a |
+         cu::kFp4NvGroupedSm110a |
          cu::kFp4NvGroupedSm120 | cu::kFp4NvGroupedSm121);
   }
   return mask;

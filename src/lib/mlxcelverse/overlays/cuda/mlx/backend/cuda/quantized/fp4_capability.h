@@ -51,6 +51,7 @@ constexpr uint64_t kFp4MxDenseSm120 = uint64_t{1} << 17;
 constexpr uint64_t kFp4MxDenseSm121 = uint64_t{1} << 18;
 constexpr uint64_t kFp4NvGroupedSm100a = uint64_t{1} << 19;
 constexpr uint64_t kFp4NvGroupedSm103a = uint64_t{1} << 20;
+constexpr uint64_t kFp4NvGroupedSm110a = uint64_t{1} << 21;
 
 constexpr uint64_t kFp4NvDenseSymbol = uint64_t{1} << 0;
 constexpr uint64_t kFp4NvGatedSymbol = uint64_t{1} << 1;
@@ -95,6 +96,9 @@ inline constexpr uint64_t fp4_compiled_target_mask() {
 #endif
 #if defined(MLXCEL_FP4_NV_GROUPED_SM103A_TARGET)
   mask |= kFp4NvGroupedSm103a;
+#endif
+#if defined(MLXCEL_FP4_NV_GROUPED_SM110A_TARGET)
+  mask |= kFp4NvGroupedSm110a;
 #endif
   return mask;
 }
@@ -141,6 +145,7 @@ inline bool fp4_kernel_target_matches(
     case Fp4KernelVariant::NvGroupedMoe:
       return (major == 10 && minor == 0 && (targets & kFp4NvGroupedSm100a)) ||
           (major == 10 && minor == 3 && (targets & kFp4NvGroupedSm103a)) ||
+          (major == 11 && minor == 0 && (targets & kFp4NvGroupedSm110a)) ||
           (major == 12 && minor == 0 && (targets & kFp4NvGroupedSm120)) ||
           (major == 12 && minor == 1 && (targets & kFp4NvGroupedSm121));
     case Fp4KernelVariant::MxDense:

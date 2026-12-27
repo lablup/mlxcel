@@ -96,6 +96,7 @@ fn backend_is_exact_blackwell_only_with_the_flag_and_the_primitive() {
     for (cc, expected) in [
         ((10, 0), FusedMoeNvfp4Backend::CudaSm100x),
         ((10, 3), FusedMoeNvfp4Backend::CudaSm100x),
+        ((11, 0), FusedMoeNvfp4Backend::CudaSm110),
         ((12, 0), FusedMoeNvfp4Backend::CudaSm12x),
         ((12, 1), FusedMoeNvfp4Backend::CudaSm12x),
     ] {
@@ -125,7 +126,7 @@ fn backend_is_none_on_other_architectures_and_off_cuda() {
         Some((10, 1)),
         Some((10, 2)),
         Some((10, 4)),
-        Some((11, 0)),
+        Some((11, 1)),
         Some((12, 2)),
         Some((13, 0)),
         Some((9, 0)),
@@ -142,6 +143,14 @@ fn backend_is_none_on_other_architectures_and_off_cuda() {
 
 #[test]
 fn startup_line_names_backend_mode_and_architecture() {
+    assert_eq!(
+        fused_moe_nvfp4_log_line(
+            FusedMoeNvfp4Mode::W4a4,
+            Some((11, 0)),
+            FusedMoeNvfp4Backend::CudaSm110
+        ),
+        "fused NVFP4 MoE: backend=cuda-sm110 mode=w4a4 compute_capability=11.0"
+    );
     assert_eq!(
         fused_moe_nvfp4_log_line(
             FusedMoeNvfp4Mode::W4a4,

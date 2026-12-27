@@ -499,6 +499,7 @@ if(MLX_BUILD_CUDA)
     elseif(_entry STREQUAL "110" OR _entry MATCHES "^110a(-real|-virtual)?$")
       list(APPEND _mlxcel_fp4_target_definitions
            MLXCEL_FP4_NV_DENSE_SM110_CUBLAS_TARGET=1
+           MLXCEL_FP4_NV_GROUPED_SM110A_TARGET=1
            MLXCEL_FP4_MX_DENSE_SM110_TARGET=1)
     elseif(_entry MATCHES "^120(a(-real|-virtual)?|-real|-virtual)?$")
       if(_entry STREQUAL "120" OR _entry MATCHES "^120a")
@@ -588,7 +589,7 @@ if(MLX_BUILD_CUDA)
   endforeach()
   message(STATUS "Routed NVFP4 MoE sources: ${_mlxcel_fused_moe_sources}")
   # The shared grouped source issues architecture-specific block-scaled NVFP4
-  # MMA on exact SM100a, SM103a, SM120a and SM121a images. Plain Blackwell
+  # MMA on exact SM100a, SM103a, SM110a, SM120a and SM121a images. Plain Blackwell
   # entries get their exact `a` image for this translation unit only, while
   # already-qualified entries are left alone. The source definitions say
   # which CUTLASS families must be instantiated; without either family it
@@ -599,9 +600,9 @@ if(MLX_BUILD_CUDA)
   set(_mlxcel_moe_has_sm100 OFF)
   set(_mlxcel_moe_has_sm12x OFF)
   foreach(_entry IN LISTS MLX_CUDA_ARCHITECTURES)
-    if(_entry MATCHES "^(100|103)a")
+    if(_entry MATCHES "^(100|103|110)a")
       set(_mlxcel_moe_has_sm100 ON)
-    elseif(_entry MATCHES "^(100|103)$")
+    elseif(_entry MATCHES "^(100|103|110)$")
       set(_mlxcel_moe_has_sm100 ON)
       set(_sm "${CMAKE_MATCH_1}")
       list(FIND MLX_CUDA_ARCHITECTURES "${_sm}a" _a_index)
@@ -645,7 +646,7 @@ if(MLX_BUILD_CUDA)
   else()
     message(
       STATUS
-        "Routed NVFP4 MoE kernels: no exact SM100/103/120/121 target, "
+        "Routed NVFP4 MoE kernels: no exact SM100/103/110/120/121 target, "
         "host stubs only")
   endif()
   # fused_moe_sm120.cu is modified from a CUTLASS example at one commit, and
