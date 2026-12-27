@@ -101,6 +101,14 @@ array mlxcel_fused_moe_nvfp4(
     const array& in2,
     int activation,
     StreamOrDevice s);
+// Defined in the mlxcel overlay backend/cuda/quantized/mxfp4_grouped.cpp.
+bool mlxcel_grouped_mxfp4_qmm_available();
+array mlxcel_grouped_mxfp4_qmm(
+    const array& x,
+    const array& sorted_ids,
+    const array& weight,
+    const array& scales,
+    StreamOrDevice s);
 } // namespace mlx::core
 #endif
 
@@ -3254,6 +3262,32 @@ bool fused_moe_nvfp4_available() {
 #ifdef MLXCEL_BRIDGE_CUDA_BACKEND
     try {
         return ::mlx::core::mlxcel_fused_moe_nvfp4_available();
+    } catch (const std::exception&) {
+        return false;
+    }
+#else
+    return false;
+#endif
+}
+
+std::unique_ptr<MlxArray> grouped_mxfp4_qmm(
+    const MlxArray& x,
+    const MlxArray& sorted_ids,
+    const MlxArray& weight,
+    const MlxArray& scales) {
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+    return std::make_unique<MlxArray>(::mlx::core::mlxcel_grouped_mxfp4_qmm(
+        x.inner, sorted_ids.inner, weight.inner, scales.inner, {}));
+#else
+    (void)x; (void)sorted_ids; (void)weight; (void)scales;
+    throw std::runtime_error("grouped_mxfp4_qmm needs the CUDA backend");
+#endif
+}
+
+bool grouped_mxfp4_qmm_available() {
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+    try {
+        return ::mlx::core::mlxcel_grouped_mxfp4_qmm_available();
     } catch (const std::exception&) {
         return false;
     }

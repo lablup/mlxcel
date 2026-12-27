@@ -48,6 +48,7 @@ enum Site : uint64_t {
   kDenseFpQmvGeneric = uint64_t{1} << 16,
   kGatherFpQmv = uint64_t{1} << 17,
   kDenseMxW4a4Cutlass = uint64_t{1} << 18,
+  kGroupedMxW4a4 = uint64_t{1} << 19,
 };
 
 inline bool enabled() {

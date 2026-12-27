@@ -5526,11 +5526,127 @@ fn nvfp4_gated_w4a4_experimental_available() -> bool {
 const TRACE_DENSE_W4A4_CUTLASS: u64 = 1 << 0;
 const TRACE_DENSE_W4A4_CUBLASLT: u64 = 1 << 1;
 const TRACE_DENSE_W4A4_PREFILL: u64 = 1 << 3;
+// MXFP4 trace sites occupy the upper 32 bits so a shared dispatch-site id can
+// be observed independently for NVFP4 and MXFP4.
+const TRACE_GROUPED_MX_W4A4: u64 = 1u64 << (32 + 19);
 const TRACE_DENSE_W4A4: u64 =
     TRACE_DENSE_W4A4_CUTLASS | TRACE_DENSE_W4A4_CUBLASLT | TRACE_DENSE_W4A4_PREFILL;
 
 fn fp4_trace_test_enabled() -> bool {
     std::env::var("MLXCEL_FP4_TRACE").as_deref() == Ok("1")
+}
+
+/// The sorted MXFP4 grouped projection must agree with a literal per-expert
+/// dequantized product for narrow decode and a skewed prefill that leaves
+/// experts empty. The 160 x 288 plane deliberately exercises residue tiles;
+/// GPT-OSS 20B uses the same group-32-valid, non-128-aligned 2880 width.
+#[test]
+fn grouped_mxfp4_w4a4_tracks_per_expert_reference_with_empty_and_skewed_routes() {
+    if crate::fp4_policy::fp4_mode().mode != crate::fp4_policy::Fp4Mode::W4a4 {
+        eprintln!(
+            "skipping grouped_mxfp4_w4a4_tracks_per_expert_reference_with_empty_and_skewed_routes: set MLXCEL_FP4_MODE=w4a4"
+        );
+        return;
+    }
+    if !grouped_mxfp4_qmm_available() {
+        eprintln!(
+            "skipping grouped_mxfp4_w4a4_tracks_per_expert_reference_with_empty_and_skewed_routes: no compatible compiled CUDA kernel"
+        );
+        return;
+    }
+    assert!(
+        fp4_trace_test_enabled(),
+        "set MLXCEL_FP4_TRACE=1 so this acceptance test proves grouped W4A4 dispatch"
+    );
+    fp4_trace_reset_execution_mask();
+    random_seed(4543);
+    let (experts, n, k) = (4, 160, 288);
+    let mut packed = Vec::new();
+    let mut scales = Vec::new();
+    let mut dequantized = Vec::new();
+    for magnitude in [0.02f32, 0.05, 0.1, 0.2] {
+        let full = unsafe { random_normal(&[n, k], dtype::FLOAT32, std::ptr::null()) };
+        let full = multiply(&full, &scale_scalar(magnitude));
+        let quant = quantize_weights_with_mode(&full, 32, 4, "mxfp4");
+        let weight = quantized_weights_w(&quant);
+        let scale = quantized_weights_scales(&quant);
+        let dequantized_weight =
+            unsafe { dequantize(&weight, &scale, std::ptr::null(), 32, 4, "mxfp4") };
+        dequantized.push(astype(&dequantized_weight, dtype::FLOAT32));
+        packed.push(weight);
+        scales.push(scale);
+    }
+    let packed = stack_owned(&packed, 0);
+    let scales = stack_owned(&scales, 0);
+    assert_eq!(array_shape(&packed), vec![experts, n, k / 8]);
+    assert_eq!(array_shape(&scales), vec![experts, n, k / 32]);
+
+    let mut skewed = vec![0u32; 129];
+    skewed.push(1);
+    skewed.extend(std::iter::repeat_n(3, 65));
+    for ids_host in [vec![3u32], vec![0, 0, 2, 2, 2], skewed] {
+        let pairs = ids_host.len() as i32;
+        let x = unsafe { random_normal(&[pairs, k], dtype::FLOAT32, std::ptr::null()) };
+        let x = astype(&x, dtype::BFLOAT16);
+        let ids = from_slice_u32(&ids_host, &[pairs]);
+        let got = grouped_mxfp4_qmm(&x, &ids, &packed, &scales)
+            .expect("eligible grouped MXFP4 projection must construct");
+        assert_eq!(array_shape(&got), vec![pairs, n]);
+        assert_eq!(array_dtype(&got), dtype::BFLOAT16);
+
+        let mut pieces = Vec::new();
+        let mut start = 0usize;
+        while start < ids_host.len() {
+            let expert = ids_host[start] as usize;
+            let mut end = start + 1;
+            while end < ids_host.len() && ids_host[end] == ids_host[start] {
+                end += 1;
+            }
+            let rows = slice(&x, &[start as i32, 0], &[end as i32, k]);
+            pieces.push(matmul(
+                &astype(&rows, dtype::FLOAT32),
+                &transpose(&dequantized[expert]),
+            ));
+            start = end;
+        }
+        let refs: Vec<&MlxArray> = pieces.iter().map(|piece| &**piece).collect();
+        let reference = concatenate_many(&refs, 0);
+        let error = subtract(&astype(&got, dtype::FLOAT32), &reference);
+        let numerator = sum_all(&square(&error));
+        let denominator = sum_all(&square(&reference));
+        eval(&numerator);
+        eval(&denominator);
+        let relative = (item_f32(&numerator) / item_f32(&denominator)).sqrt();
+        assert!(
+            relative < 0.35,
+            "ids={ids_host:?}: grouped MXFP4 relative L2 error {relative}"
+        );
+    }
+    let trace = fp4_trace_execution_mask();
+    assert_ne!(
+        trace & TRACE_GROUPED_MX_W4A4,
+        0,
+        "eligible fixtures did not execute grouped MXFP4 W4A4 (trace mask {trace:#x})"
+    );
+}
+
+/// Invalid widths are rejected while the graph is constructed, before a
+/// custom CUDA primitive can launch. The GPT-OSS caller uses the same shape
+/// predicate to retain its existing sorted `gather_qmm` fallback.
+#[test]
+fn grouped_mxfp4_rejects_unsupported_width_before_launch() {
+    let x = zeros(&[1, 64], dtype::BFLOAT16);
+    let ids = from_slice_u32(&[0], &[1]);
+    let weight = zeros(&[1, 10, 8], dtype::UINT32);
+    let scales = zeros(&[1, 10, 2], dtype::UINT8);
+    let err = match grouped_mxfp4_qmm(&x, &ids, &weight, &scales) {
+        Err(err) => err,
+        Ok(_) => panic!("an output width not divisible by 8 must be rejected"),
+    };
+    assert!(
+        err.to_string()
+            .contains("output must be a positive multiple of 8")
+    );
 }
 
 /// Dynamic NVFP4 activation packing and the block-scaled dense GEMM cover

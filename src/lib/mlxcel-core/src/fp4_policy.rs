@@ -510,6 +510,42 @@ mod tests {
     }
 
     #[test]
+    fn mxfp4_weight_only_routed_requires_explicit_w4a4() {
+        let routed_mx = projection(
+            Some(Fp4Format::MxFp4),
+            Fp4ActivationScheme::WeightOnly,
+            Fp4Operation::RoutedMoe,
+        );
+        let capability = [Fp4KernelCapability {
+            weight_format: Fp4Format::MxFp4,
+            activation_format: Fp4Format::MxFp4,
+            activation_kind: Fp4ActivationKind::Dynamic,
+            operation: Fp4Operation::RoutedMoe,
+        }];
+        assert_eq!(
+            resolve_fp4_plan(AUTO, routed_mx, &capability),
+            Fp4Plan {
+                precision: Fp4Precision::W4a16,
+                reason: Fp4PlanReason::WeightOnlyAuto,
+            }
+        );
+        assert_eq!(
+            resolve_fp4_plan(W4A16, routed_mx, &capability),
+            Fp4Plan {
+                precision: Fp4Precision::W4a16,
+                reason: Fp4PlanReason::ForcedW4a16,
+            }
+        );
+        assert_eq!(
+            resolve_fp4_plan(W4A4, routed_mx, &capability),
+            Fp4Plan {
+                precision: Fp4Precision::W4a4,
+                reason: Fp4PlanReason::ForcedW4a4,
+            }
+        );
+    }
+
+    #[test]
     fn checkpoint_order_does_not_leak_activation_or_format_decisions() {
         let declared_nvfp4 = projection(
             Some(Fp4Format::NvFp4),

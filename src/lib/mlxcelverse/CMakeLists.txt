@@ -524,6 +524,7 @@ if(MLX_BUILD_CUDA)
         "${mlx_SOURCE_DIR}/mlx/backend/cuda/quantized/quantized.cpp"
         "${mlx_SOURCE_DIR}/mlx/backend/cuda/quantized/fused_moe.cpp"
         "${mlx_SOURCE_DIR}/mlx/backend/cuda/quantized/mxfp4_dense.cu"
+        "${mlx_SOURCE_DIR}/mlx/backend/cuda/quantized/mxfp4_grouped.cu"
         "${mlx_SOURCE_DIR}/mlx/backend/cuda/quantized/qmm/fp_qmv.cu")
     foreach(_src IN LISTS _mlxcel_fp4_registry_sources)
       set_property(
@@ -567,6 +568,31 @@ if(MLX_BUILD_CUDA)
     message(
       STATUS
         "Dense MXFP4 kernel: mxfp4_dense.cu extra flags "
+        "'${_mlxcel_mxfp4_arch_flags}'")
+  endif()
+
+  # ---------------------- Grouped MXFP4 GEMM -----------------------------
+  # Keep the routed implementation separate from the dense translation unit:
+  # it owns device-side expert histograms and pointer-array grouped GEMM, while
+  # reusing the same exact-target MX MMA contract and architecture images.
+  set(_mlxcel_mxfp4_grouped_cpp
+      "${mlx_SOURCE_DIR}/mlx/backend/cuda/quantized/mxfp4_grouped.cpp")
+  set(_mlxcel_mxfp4_grouped_cu
+      "${mlx_SOURCE_DIR}/mlx/backend/cuda/quantized/mxfp4_grouped.cu")
+  if(EXISTS "${_mlxcel_mxfp4_grouped_cpp}" AND
+     EXISTS "${_mlxcel_mxfp4_grouped_cu}")
+    target_sources(
+      mlx PRIVATE
+      "${_mlxcel_mxfp4_grouped_cpp}"
+      "${_mlxcel_mxfp4_grouped_cu}")
+    set_property(
+      SOURCE "${_mlxcel_mxfp4_grouped_cu}"
+      TARGET_DIRECTORY mlx
+      APPEND
+      PROPERTY COMPILE_OPTIONS ${_mlxcel_mxfp4_arch_flags})
+    message(
+      STATUS
+        "Grouped MXFP4 kernel: mxfp4_grouped.cu extra flags "
         "'${_mlxcel_mxfp4_arch_flags}'")
   endif()
 

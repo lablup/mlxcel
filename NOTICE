@@ -604,6 +604,9 @@ src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/fused_moe_sm120.cu,
 and the dense MXFP4 kernel construction adapted from example
 79a_blackwell_geforce_nvfp4_bf16_gemm.cu at
 src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/mxfp4_dense.cu,
+and the grouped MXFP4 construction adapted from example
+79d_blackwell_geforce_nvfp4_grouped_gemm.cu at
+src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/mxfp4_grouped.cu,
 which keep their upstream license headers and are covered by the same terms:
 
     Copyright (c) 2017 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
