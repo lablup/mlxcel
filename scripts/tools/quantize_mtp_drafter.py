@@ -7,7 +7,8 @@ the LM head from the target, so only its own 2D projections are converted; the
 The scheme is taken from the target rather than chosen here, because the
 mlxcel loader passes the *target's* group_size/bits to UnifiedLinear when it
 builds the drafter. A drafter quantized any other way would be read with the
-wrong parameters.
+wrong parameters. This tool writes affine weights, scales and biases only.
+The target's quantization mode must be "affine" or omitted.
 """
 import json, shutil, sys
 from pathlib import Path
@@ -15,7 +16,13 @@ import mlx.core as mx
 
 src, tgt, dst = (Path(p) for p in sys.argv[1:4])
 scheme = json.loads((tgt / "config.json").read_text())["quantization"]
-group_size, bits, mode = scheme["group_size"], scheme["bits"], scheme.get("mode", "affine")
+mode = scheme.get("mode", "affine")
+if mode != "affine":
+    raise SystemExit(
+        f"Unsupported target quantization mode {mode!r}: "
+        "the drafter quantizer only supports affine (weights, scales and biases)."
+    )
+group_size, bits = scheme["group_size"], scheme["bits"]
 print(f"target scheme: group_size={group_size} bits={bits} mode={mode}")
 
 w = mx.load(str(src / "model.safetensors"))
