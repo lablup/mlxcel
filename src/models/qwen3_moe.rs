@@ -1215,12 +1215,9 @@ impl SparseMoeBlock {
         // (issues #929, #958, #973), and its `forward_fused_kernel` carries every
         // fused-kernel guard, the `MLXCEL_FUSED_MOE_MAX_DFF` bound included
         // (issue #1884).
-        let experts = SwitchGLU::from_weights(
-            weights,
-            &format!("{prefix}.switch_mlp"),
-            args.group_size(),
-            args.bits(),
-        )?;
+        let bank = format!("{prefix}.switch_mlp");
+        let experts = SwitchGLU::from_weights(weights, &bank, args.group_size(), args.bits())?;
+        experts.check_expert_count(&bank, args.num_experts)?;
 
         Ok(Self {
             router,

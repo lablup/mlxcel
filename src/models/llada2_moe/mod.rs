@@ -597,8 +597,9 @@ impl MoEBlock {
         let gate = MoEGate::from_weights(weights, args, &format!("{prefix}.gate"))?;
         // `.switch_mlp` keys the shared per-expert stacker to the
         // `{prefix}.experts.{e}.{proj}.weight` layout the checkpoint ships.
-        let switch_mlp =
-            SwitchGLU::from_weights(weights, &format!("{prefix}.switch_mlp"), group_size, bits)?;
+        let bank = format!("{prefix}.switch_mlp");
+        let switch_mlp = SwitchGLU::from_weights(weights, &bank, group_size, bits)?;
+        switch_mlp.check_expert_count(&bank, args.num_experts)?;
         let shared_experts = if args.num_shared_experts > 0 {
             Some(DenseMLP::from_weights(
                 weights,

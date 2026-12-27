@@ -945,12 +945,14 @@ impl SparseMoeBlock {
             args.bits(),
         )?;
 
+        let bank = format!("{prefix}.switch_mlp");
         let experts = crate::models::switch_layers::SwitchGLU::from_weights(
             weights,
-            &format!("{}.switch_mlp", prefix),
+            &bank,
             args.group_size(),
             args.bits(),
         )?;
+        experts.check_expert_count(&bank, args.num_local_experts)?;
 
         Ok(Self {
             router,

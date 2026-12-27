@@ -445,12 +445,9 @@ impl Moe {
         prefix: &str,
     ) -> Result<Self, String> {
         let gate = Router::from_weights(weights, args, prefix)?;
-        let switch_mlp = SwitchGLU::from_weights(
-            weights,
-            &format!("{prefix}.switch_mlp"),
-            args.group_size(),
-            args.bits(),
-        )?;
+        let bank = format!("{prefix}.switch_mlp");
+        let switch_mlp = SwitchGLU::from_weights(weights, &bank, args.group_size(), args.bits())?;
+        switch_mlp.check_expert_count(&bank, args.n_routed_experts)?;
         let shared_experts = if args.n_shared_experts > 0 {
             Some(Mlp::from_weights(
                 weights,

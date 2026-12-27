@@ -426,13 +426,15 @@ impl SparseMoeBlock {
         // stacked-tensor split already ran before quantization, so nothing here
         // has to slice a packed quantized tensor (which would be unsound for
         // `gather_qmm`).
+        let bank = format!("{prefix}.switch_mlp");
         let experts = SwitchGLU::from_weights_with_proj_names(
             weights,
-            &format!("{}.switch_mlp", prefix),
+            &bank,
             args.group_size(),
             args.bits(),
             ["w1", "v1", "w2"], // gate=w1, up=v1, down=w2
         )?;
+        experts.check_expert_count(&bank, args.moe_num_experts())?;
 
         Ok(Self {
             router,

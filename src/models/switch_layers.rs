@@ -2206,10 +2206,14 @@ impl SwitchGLU {
         Ok(())
     }
 
-    /// A numbered bank stops at the first missing weight. Check every
-    /// projection, including lazy stacks that bypass CUDA materialization.
+    /// Refuse a bank with fewer experts than the config declares. A numbered
+    /// bank stops at (or skips) a missing weight, and the gather does not range
+    /// check the ids the router picks. Checks every projection, including lazy
+    /// stacks that bypass CUDA materialization. Surplus experts are accepted,
+    /// as in [`refuse_truncated_experts`]: the router never picks them.
     ///
-    /// Used by: Qwen3-VL-MoE
+    /// Used by: Qwen3-VL-MoE, Qwen2-MoE, Qwen3-MoE, Cohere2Moe, MiniCPM5-MoE,
+    /// LLaDA2-MoE, Jamba, DBRX, OLMoE, PhiMoE, Dots1, LongCat-Flash, Kimi Linear
     pub(crate) fn check_expert_count(&self, prefix: &str, expected: usize) -> Result<(), String> {
         for (proj, leaf) in
             self.projections()
@@ -2217,7 +2221,7 @@ impl SwitchGLU {
                 .zip(["gate_proj", "up_proj", "down_proj"])
         {
             let found = usize::try_from(proj.logical_shape()[0]).unwrap_or(0);
-            if found != expected {
+            if found < expected {
                 return Err(format!(
                     "{prefix}.{leaf}.weight: expected {expected} experts, found {found}"
                 ));

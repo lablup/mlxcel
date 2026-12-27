@@ -1602,12 +1602,9 @@ impl JambaModel {
                 // accepts both the pre-stacked `switch_mlp` layout and the
                 // per-expert `experts.{idx}` one. The error it returns already
                 // names the full tensor prefix, so no layer wrapper is needed.
-                let switch_mlp = SwitchGLU::from_weights(
-                    &weights,
-                    &format!("{}.feed_forward.switch_mlp", prefix),
-                    group_size,
-                    bits,
-                )?;
+                let bank = format!("{prefix}.feed_forward.switch_mlp");
+                let switch_mlp = SwitchGLU::from_weights(&weights, &bank, group_size, bits)?;
+                switch_mlp.check_expert_count(&bank, config.num_experts)?;
 
                 FeedForward::MoE(JambaSparseMoeBlock {
                     router,

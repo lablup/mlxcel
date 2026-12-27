@@ -600,12 +600,14 @@ impl SparseMoeBlock {
         let moe_prefix = format!("{}.mlp", prefix);
 
         let router = load_quantized_linear(weights, &format!("{}.gate", moe_prefix), args)?;
+        let bank = format!("{moe_prefix}.switch_mlp");
         let experts = crate::models::switch_layers::SwitchGLU::from_weights(
             weights,
-            &format!("{}.switch_mlp", moe_prefix),
+            &bank,
             args.group_size(),
             args.bits(),
         )?;
+        experts.check_expert_count(&bank, args.num_experts)?;
 
         // Load shared expert
         let shared_expert =

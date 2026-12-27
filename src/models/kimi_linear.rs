@@ -1229,8 +1229,9 @@ impl KimiSparseMoE {
         // MoE gate uses 8-bit quantization
         let gate = UnifiedLinear::from_weights(weights, &format!("{}.gate", prefix), 64, 8)?;
 
-        let switch_mlp =
-            SwitchGLU::from_weights(weights, &format!("{}.switch_mlp", prefix), gs, bits)?;
+        let bank = format!("{prefix}.switch_mlp");
+        let switch_mlp = SwitchGLU::from_weights(weights, &bank, gs, bits)?;
+        switch_mlp.check_expert_count(&bank, config.num_experts)?;
 
         let e_score_correction_bias = weights
             .get(&format!("{}.e_score_correction_bias", prefix))

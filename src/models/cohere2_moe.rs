@@ -695,12 +695,11 @@ impl Cohere2MoeSparseBlock {
         // `...switch_mlp.{proj}.weight` layout and the per-expert
         // `...experts.{e}.{proj}.weight` layout (stacking the latter), so no
         // redundant expert-stacking pass is needed.
+        let bank = format!("{prefix}.switch_mlp");
         let experts = crate::models::switch_layers::SwitchGLU::from_weights(
-            weights,
-            &format!("{}.switch_mlp", prefix),
-            group_size,
-            bits,
+            weights, &bank, group_size, bits,
         )?;
+        experts.check_expert_count(&bank, args.num_experts)?;
 
         let shared_expert = if args.shared_expert_count() > 0 {
             Some(Cohere2MoeMLP::from_weights(
