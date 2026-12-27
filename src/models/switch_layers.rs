@@ -311,8 +311,8 @@ pub(crate) fn fused_moe_nvfp4_mode() -> FusedMoeNvfp4Mode {
 
 /// Pure decision behind [`fused_moe_nvfp4_backend`], so the architecture rule
 /// is testable without a device: the primitive runs only when the flag asks
-/// for it, the live device is compute capability 12.x (GB10 is 12.1, RTX 50
-/// series 12.0), and the build carries the primitive. Compute capability 10.x
+/// for it, the live device is an explicitly registered compute capability
+/// 12.0 or 12.1 target, and the build carries the primitive. Compute capability 10.x
 /// (B200), 9.x, 8.x and a non-CUDA backend (`cc = None`: Metal, ROCm, CPU)
 /// keep the existing path whatever the flag says.
 pub(crate) fn fused_moe_nvfp4_backend_from(
@@ -320,7 +320,7 @@ pub(crate) fn fused_moe_nvfp4_backend_from(
     cc: Option<(u32, u32)>,
     available: impl FnOnce() -> bool,
 ) -> FusedMoeNvfp4Backend {
-    if mode == FusedMoeNvfp4Mode::Off || !matches!(cc, Some((12, _))) || !available() {
+    if mode == FusedMoeNvfp4Mode::Off || !matches!(cc, Some((12, 0 | 1))) || !available() {
         return FusedMoeNvfp4Backend::None;
     }
     FusedMoeNvfp4Backend::CudaSm12x
@@ -329,16 +329,21 @@ pub(crate) fn fused_moe_nvfp4_backend_from(
 /// Whether Gemma 4's NVFP4 experts run through the fused primitive on the
 /// live device. Environment parsing is process-wide, while device capability
 /// is deliberately resolved on every call so a prior device or checkpoint
-/// cannot leak its selection. The current CUDA capability helper reports GPU
-/// 0; per-device dispatch belongs to #4537.
+/// cannot leak its selection. The capability registry caches attributes per
+/// physical device and reads only the current default device index per call.
 ///
 /// Used by: the ModelOpt NVFP4 repack and Gemma 4 expert stacking
 /// (`src/models/sanitize.rs`, to keep the experts' `input_scale`), and
 /// `gemma4::Experts` (`from_weights`)
 pub fn fused_moe_nvfp4_backend() -> FusedMoeNvfp4Backend {
     let mode = fused_moe_nvfp4_mode();
-    let cc = mlxcel_core::cuda_arch::cuda_compute_capability();
-    let backend = fused_moe_nvfp4_backend_from(mode, cc, mlxcel_core::fused_moe_nvfp4_available);
+    let device = mlxcel_core::fp4_capability::current_cuda_device();
+    let cc = device.map(|device| device.compute_capability);
+    let backend = fused_moe_nvfp4_backend_from(mode, cc, || {
+        mlxcel_core::fp4_capability::current_variant_available(
+            mlxcel_core::fp4_capability::Fp4KernelVariant::NvGroupedMoeSm12x,
+        ) && mlxcel_core::fused_moe_nvfp4_available()
+    });
     if mode != FusedMoeNvfp4Mode::Off {
         static LOGGED: std::sync::Once = std::sync::Once::new();
         LOGGED.call_once(|| {
@@ -1600,8 +1605,10 @@ fn resolve_mode<'a>(
 /// `experts.{e}.{proj}.{leaf}`, in order. `global_scale` is the ModelOpt
 /// `weight_scale_2` sidecar the NVFP4 repack leaves on each expert plane
 /// (issue #2351); [`stack_expert_leaf`] stores it under
-/// [`INV_GLOBAL_SCALE_LEAF`].
-pub(crate) const EXPERT_PLANE_LEAVES: [&str; 4] = ["weight", "scales", "biases", "global_scale"];
+/// [`INV_GLOBAL_SCALE_LEAF`]. `input_scale` is optional static activation
+/// calibration and is flattened into an expert-order f32 vector.
+pub(crate) const EXPERT_PLANE_LEAVES: [&str; 5] =
+    ["weight", "scales", "biases", "global_scale", "input_scale"];
 
 /// Stack one leaf of every expert's projection into a `[num_experts, ...]`
 /// tensor and name the key it belongs under, so the family stacking loops
@@ -1622,7 +1629,7 @@ pub(crate) fn stack_expert_leaf(
     parts: &[*const MlxArray],
 ) -> (&'static str, UniquePtr<MlxArray>) {
     match leaf {
-        "global_scale" => {
+        "global_scale" | "input_scale" => {
             let flat: Vec<UniquePtr<MlxArray>> = parts
                 .iter()
                 .map(|p| {
@@ -1635,10 +1642,12 @@ pub(crate) fn stack_expert_leaf(
                 .iter()
                 .map(|a| a.as_ref().expect("reshape returns an array"))
                 .collect();
-            (
-                INV_GLOBAL_SCALE_LEAF,
-                mlxcel_core::concatenate_many(&refs, 0),
-            )
+            let output = if leaf == "global_scale" {
+                INV_GLOBAL_SCALE_LEAF
+            } else {
+                "input_scale"
+            };
+            (output, mlxcel_core::concatenate_many(&refs, 0))
         }
         "weight" => ("weight", mlxcel_core::stack(parts, 0)),
         "scales" => ("scales", mlxcel_core::stack(parts, 0)),
@@ -1681,6 +1690,38 @@ pub(crate) fn refuse_mismatched_expert_parts(
         }
     }
     Ok(())
+}
+
+/// Static activation calibration is optional. Return false for a partial,
+/// non-scalar, non-finite or wholly-zero expert bank so callers drop only the
+/// calibration and keep otherwise valid W4A16 weights. Zero entries inside a
+/// bank are allowed: calibration may never have routed tokens to that expert.
+pub(crate) fn expert_input_scale_bank_usable(parts: &[(usize, &MlxArray)], experts: usize) -> bool {
+    use mlxcel_core::dtype::{BFLOAT16, FLOAT16, FLOAT32};
+    if parts.len() != experts || parts.iter().enumerate().any(|(slot, (e, _))| slot != *e) {
+        return false;
+    }
+    if parts.iter().any(|(_, part)| {
+        mlxcel_core::array_size(part) != 1
+            || !matches!(mlxcel_core::array_dtype(part), FLOAT16 | BFLOAT16 | FLOAT32)
+    }) {
+        return false;
+    }
+    let scalars: Vec<UniquePtr<MlxArray>> = parts
+        .iter()
+        .map(|(_, part)| mlxcel_core::reshape(&mlxcel_core::astype(part, FLOAT32), &[1]))
+        .collect();
+    let refs: Vec<&MlxArray> = scalars
+        .iter()
+        .map(|scalar| scalar.as_ref().expect("scale is non-null"))
+        .collect();
+    let bank = mlxcel_core::concatenate_many(&refs, 0);
+    mlxcel_core::eval(&bank);
+    let values = mlxcel_core::utils::array_to_vec_f32(&bank);
+    values
+        .iter()
+        .all(|value| value.is_finite() && *value >= 0.0)
+        && values.iter().any(|value| *value > 0.0)
 }
 
 /// Drain the numbered per-expert planes `{experts_root}.{e}.{src_proj}.{leaf}`
@@ -1773,8 +1814,15 @@ pub(crate) fn drain_expert_bank(
         if parts.is_empty() {
             continue;
         }
+        let borrowed: Vec<(usize, &MlxArray)> = parts
+            .iter()
+            .map(|(e, part)| (*e, part.as_ref().expect("weight map holds no null handles")))
+            .collect();
         // Never compact a sparse sidecar: row e must belong to expert e.
         // A leaf absent on every expert is optional (e.g. bias-free packs).
+        if *leaf == "input_scale" && !expert_input_scale_bank_usable(&borrowed, expert) {
+            continue;
+        }
         if expected.is_some() && parts.len() != expert {
             let missing = parts
                 .iter()
@@ -1786,11 +1834,7 @@ pub(crate) fn drain_expert_bank(
                 parts.len()
             ));
         }
-        let borrowed: Vec<(usize, &MlxArray)> = parts
-            .iter()
-            .map(|(e, part)| (*e, part.as_ref().expect("weight map holds no null handles")))
-            .collect();
-        if *leaf != "global_scale" {
+        if !matches!(*leaf, "global_scale" | "input_scale") {
             refuse_mismatched_expert_parts(&borrowed, |e| {
                 format!("{experts_root}.{e}.{src_proj}.{leaf}")
             })?;

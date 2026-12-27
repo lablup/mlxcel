@@ -29,6 +29,7 @@
 #include "mlx/backend/cuda/device/utils.cuh"
 #include "mlx/backend/cuda/kernel_utils.cuh"
 #include "mlx/backend/cuda/quantized/qmm/qmm.h"
+#include "mlx/backend/cuda/quantized/fp4_capability.h"
 #include "mlx/backend/cuda/quantized/nvfp4_quantize.cuh"
 #include "mlx/backend/cuda/quantized/quantized_utils.h"
 #include "mlx/dtype_utils.h"
@@ -42,6 +43,7 @@
 #include <cctype>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -61,6 +63,22 @@
 #include <cstdlib>
 
 namespace mlx::core {
+
+uint64_t mlxcel_nvfp4_dense_compiled_target_mask() {
+  uint64_t mask = 0;
+#if defined(CUTLASS_ARCH_MMA_SM100_SUPPORTED) && \
+    defined(MLXCEL_FP4_NV_DENSE_SM100A_TARGET)
+  mask |= cu::kFp4NvDenseSm100a | cu::kFp4NvGatedSm100a;
+#endif
+#if defined(MLXCEL_FP4_NV_DENSE_SM100F_TARGET)
+  mask |= cu::kFp4NvDenseSm100f | cu::kFp4NvGatedSm100f;
+#endif
+#if defined(CUTLASS_ARCH_MMA_SM103_SUPPORTED) && \
+    defined(MLXCEL_FP4_NV_DENSE_SM103A_TARGET)
+  mask |= cu::kFp4NvDenseSm103a | cu::kFp4NvGatedSm103a;
+#endif
+  return mask;
+}
 
 constexpr int rows_per_block = 8;
 
@@ -310,7 +328,8 @@ constexpr int fp_qmv_tc_k_step = 128;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ uint32_t fp_qmv_tc_e2m1x2_to_f16x2(uint32_t b) {
 #if (CUDART_VERSION >= 12080) && (__CUDA_ARCH__ >= 1000) && \
-    defined(__CUDA_ARCH_SPECIFIC__)
+    (defined(__CUDA_ARCH_SPECIFIC__) || \
+     defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
   uint32_t d;
   asm("{\n .reg .b8 b8;\n cvt.u8.u32 b8, %1;\n cvt.rn.f16x2.e2m1x2 %0, b8;\n}"
       : "=r"(d)
@@ -1454,9 +1473,15 @@ struct W4A4Ptrs {
 };
 
 inline int w4a4_sm_count(int device) {
-  static const int n =
-      cutlass::KernelHardwareInfo::query_device_multiprocessor_count(device);
-  return n;
+  static std::mutex mutex;
+  static std::unordered_map<int, int> counts;
+  std::lock_guard<std::mutex> lock(mutex);
+  auto [found, inserted] = counts.try_emplace(device, 0);
+  if (inserted) {
+    found->second =
+        cutlass::KernelHardwareInfo::query_device_multiprocessor_count(device);
+  }
+  return found->second;
 }
 
 // Whether tactic `tag` can run `rows` rows of an M x K weight; `pad32` says
@@ -1659,11 +1684,24 @@ struct W4A4TuneCache {
   bool loaded = false;
   std::string path;
   std::unordered_map<std::string, int> tags;
+  void* scratch = nullptr;
+  size_t scratch_bytes = 0;
+  void* flush = nullptr;
+  cudaStream_t stream = nullptr;
 };
 
-inline W4A4TuneCache& w4a4_tune_cache() {
-  static W4A4TuneCache c;
-  return c;
+// A tactic, scratch allocation and stream belong to one physical device and
+// this one kernel variant. A process serving mixed devices must never reuse a
+// pointer or a timing result produced on another adapter.
+inline W4A4TuneCache& w4a4_tune_cache(int device) {
+  static std::mutex mutex;
+  static std::unordered_map<int, std::unique_ptr<W4A4TuneCache>> caches;
+  std::lock_guard<std::mutex> lock(mutex);
+  auto [found, _] = caches.try_emplace(device, nullptr);
+  if (!found->second) {
+    found->second = std::make_unique<W4A4TuneCache>();
+  }
+  return *found->second;
 }
 
 inline std::string w4a4_tune_key(int M, int K, int bucket, bool can_pad) {
@@ -1820,7 +1858,7 @@ inline int w4a4_tactic(
     return rule;
   }
   const int bucket = w4a4_bucket(rows);
-  auto& c = w4a4_tune_cache();
+  auto& c = w4a4_tune_cache(device);
   std::lock_guard<std::mutex> lock(c.mu);
   w4a4_tune_load(c, device);
   const std::string key = w4a4_tune_key(M, K, bucket, can_pad);
@@ -1832,36 +1870,34 @@ inline int w4a4_tactic(
     return w4a4_tag_ok(tag, rows, M, pad) && (!pad || can_pad) ? tag : rule;
   }
   // Scratch activations, output and an L2-sized flush buffer, once.
-  static void* scratch = nullptr;
-  static size_t scratch_bytes = 0;
-  static void* flush = nullptr;
   constexpr size_t flush_bytes = size_t(256) << 20;
-  static cudaStream_t stream = nullptr;
   const size_t rows_sf = size_t(bucket + 127) / 128 * 128 * 4;
   const size_t need = size_t(bucket) * K / 2 + rows_sf * (K / 16) +
       size_t(bucket) * M * 2 + (size_t(3) << 8);
   CHECK_CUDA_ERROR(cudaDeviceSynchronize());
-  if (stream == nullptr) {
-    CHECK_CUDA_ERROR(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    CHECK_CUDA_ERROR(cudaMalloc(&flush, flush_bytes));
-    CHECK_CUDA_ERROR(cudaMemsetAsync(flush, 0, flush_bytes, stream));
+  if (c.stream == nullptr) {
+    CHECK_CUDA_ERROR(
+        cudaStreamCreateWithFlags(&c.stream, cudaStreamNonBlocking));
+    CHECK_CUDA_ERROR(cudaMalloc(&c.flush, flush_bytes));
+    CHECK_CUDA_ERROR(cudaMemsetAsync(c.flush, 0, flush_bytes, c.stream));
   }
-  if (need > scratch_bytes) {
-    if (scratch != nullptr) {
-      CHECK_CUDA_ERROR(cudaFree(scratch));
+  if (need > c.scratch_bytes) {
+    if (c.scratch != nullptr) {
+      CHECK_CUDA_ERROR(cudaFree(c.scratch));
     }
-    CHECK_CUDA_ERROR(cudaMalloc(&scratch, need));
-    scratch_bytes = need;
+    CHECK_CUDA_ERROR(cudaMalloc(&c.scratch, need));
+    c.scratch_bytes = need;
   }
-  auto* base = static_cast<uint8_t*>(scratch);
+  auto* base = static_cast<uint8_t*>(c.scratch);
   W4A4Ptrs p = real;
   p.xq = base;
   p.sx = base + size_t(bucket) * K / 2;
   p.out = base + size_t(bucket) * K / 2 + rows_sf * (K / 16) + 256;
   // Codes of 0.5 and scales of 1.0 (e4m3 0x38): plain finite values.
-  CHECK_CUDA_ERROR(cudaMemsetAsync(base, 0x11, size_t(bucket) * K / 2, stream));
+  CHECK_CUDA_ERROR(
+      cudaMemsetAsync(base, 0x11, size_t(bucket) * K / 2, c.stream));
   CHECK_CUDA_ERROR(cudaMemsetAsync(
-      const_cast<void*>(p.sx), 0x38, rows_sf * (K / 16), stream));
+      const_cast<void*>(p.sx), 0x38, rows_sf * (K / 16), c.stream));
   int best = rule;
   float rule_us = -1.0f;
   float best_us = -1.0f;
@@ -1871,7 +1907,16 @@ inline int w4a4_tactic(
       continue;
     }
     const float us = w4a4_time(
-        tag, p, bucket, M, K, pad, device, stream, flush, flush_bytes);
+        tag,
+        p,
+        bucket,
+        M,
+        K,
+        pad,
+        device,
+        c.stream,
+        c.flush,
+        flush_bytes);
     if (us < 0.0f) {
       continue;
     }
@@ -1883,7 +1928,7 @@ inline int w4a4_tactic(
       best = tag;
     }
   }
-  CHECK_CUDA_ERROR(cudaStreamSynchronize(stream));
+  CHECK_CUDA_ERROR(cudaStreamSynchronize(c.stream));
   if (rule_us > 0.0f && best_us > 0.98f * rule_us) {
     best = rule;
   }

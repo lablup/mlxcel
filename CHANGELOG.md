@@ -45,6 +45,12 @@ The current `main` branch tracks v0.10.0-rc.1. This release candidate added ACE-
 
 See [Server features](docs/server-features.md) for the route and deployment map and [llama-server compatibility](docs/llama-server-compat.md) for the exact b10621 boundary.
 
+## [Unreleased]
+
+### Breaking Changes
+
+- The native `/embedding` and `/embeddings` routes return one row per token for multi-vector models, as b10621 does, instead of joining every token into one row. A client that splits `embedding[0]` itself must read the rows instead, or it sees only the first token. Pooled models and `/v1/embeddings` are unchanged. See [the migration note](docs/llama-server-compat.md#multi-vector-models-return-one-row-per-token-4529) (#4529).
+
 ## [v0.10.0-rc.1] - 2026-12-25
 
 ### New Features
