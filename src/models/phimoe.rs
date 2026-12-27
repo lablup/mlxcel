@@ -883,22 +883,40 @@ impl PhiMoeModel {
                                 prefix, e, orig_name, weight_type
                             )
                         };
-                        let parts: Vec<(usize, &MlxArray)> = (0..args.num_local_experts)
-                            .map(|e| {
-                                // Skipping a missing expert shifts every later router index.
-                                let key = expert_key(e);
-                                let w = weights
-                                    .get(&key)
-                                    .ok_or_else(|| format!("Missing weight: {key}"))?;
-                                Ok((e, w.as_ref().expect("weight map holds no null handles")))
-                            })
-                            .collect::<Result<_, String>>()?;
+                        let parts: Vec<(usize, &MlxArray)> = if *weight_type == "input_scale" {
+                            (0..args.num_local_experts)
+                                .filter_map(|e| {
+                                    weights.get(&expert_key(e)).map(|w| {
+                                        (e, w.as_ref().expect("weight map holds no null handles"))
+                                    })
+                                })
+                                .collect()
+                        } else {
+                            (0..args.num_local_experts)
+                                .map(|e| {
+                                    // Skipping a missing expert shifts every later router index.
+                                    let key = expert_key(e);
+                                    let w = weights
+                                        .get(&key)
+                                        .ok_or_else(|| format!("Missing weight: {key}"))?;
+                                    Ok((e, w.as_ref().expect("weight map holds no null handles")))
+                                })
+                                .collect::<Result<_, String>>()?
+                        };
 
                         if !parts.is_empty() {
+                            if *weight_type == "input_scale"
+                                && !crate::models::switch_layers::expert_input_scale_bank_usable(
+                                    &parts,
+                                    args.num_local_experts,
+                                )
+                            {
+                                continue;
+                            }
                             // `stack` aborts on a shape mismatch, so refuse
                             // one before it runs (issue #3320). The sidecar
                             // is concatenated, not stacked.
-                            if *weight_type != "global_scale" {
+                            if !matches!(*weight_type, "global_scale" | "input_scale") {
                                 crate::models::switch_layers::refuse_mismatched_expert_parts(
                                     &parts, expert_key,
                                 )?;
