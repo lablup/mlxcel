@@ -256,6 +256,21 @@ def test_reserved_kwarg_is_rejected(llm: Any) -> None:
         llm.chat([{"role": "user", "content": "hi"}], model="other")
 
 
+def test_extra_body_cannot_override_stream(llm: Any) -> None:
+    with pytest.raises(TypeError, match="stream"):
+        list(llm.stream("hi", extra_body={"stream": False}))
+    with pytest.raises(TypeError, match="stream"):
+        llm.generate("hi", extra_body={"stream": True})
+    assert "/v1/completions" not in _LAST_BODY
+
+
+@pytest.mark.parametrize("key", ["model", "prompt", "messages"])
+def test_chat_rejects_reserved_extra_body_keys(llm: Any, key: str) -> None:
+    with pytest.raises(TypeError, match=key):
+        llm.chat([{"role": "user", "content": "hi"}], extra_body={key: None})
+    assert "/v1/chat/completions" not in _LAST_BODY
+
+
 # -- native-route authorization (regression: missing Bearer on /tokenize) ----
 
 
@@ -366,8 +381,10 @@ def test_build_params_splits_extra_body() -> None:
 
 
 def test_build_params_caller_extra_body_wins() -> None:
-    params = build_params({"top_k": 5, "extra_body": {"top_k": 99}})
-    assert params["extra_body"]["top_k"] == 99
+    params = build_params(
+        {"top_k": 5, "min_p": 0.05, "extra_body": {"top_k": 99, "meta": {"stream": True}}}
+    )
+    assert params["extra_body"] == {"top_k": 99, "min_p": 0.05, "meta": {"stream": True}}
 
 
 def test_build_params_drops_none() -> None:
@@ -486,6 +503,18 @@ def test_async_generate_and_discovery() -> None:
     assert chat == "chat reply"
     assert model == MODEL_ID
     assert _LAST_BODY["/v1/completions"]["max_tokens"] == 7
+
+
+def test_async_extra_body_cannot_override_stream() -> None:
+    _LAST_BODY.clear()
+
+    async def go() -> None:
+        async with mlxcel.AsyncLLM(transport=httpx.MockTransport(_handler)) as client:
+            with pytest.raises(TypeError, match="stream"):
+                await anext(client.stream("hi", extra_body={"stream": False}))
+
+    _run(go())
+    assert "/v1/completions" not in _LAST_BODY
 
 
 def test_async_stream_and_tokenize() -> None:
