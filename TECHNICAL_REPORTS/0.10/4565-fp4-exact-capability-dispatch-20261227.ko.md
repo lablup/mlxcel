@@ -22,11 +22,11 @@ FP4 실행 경로는 이제 실제 물리 장치, 바이너리에 컴파일된 �
 
 ## 검증과 한계
 
-합성 기능 테스트 8건이 통과했다. CC 9.0, 10.0, 10.3, 11.0, 12.0, 12.1, 이후 target, non-CUDA, 이미지 및 symbol 누락, 다중 장치, 미지원 경로에서 커널을 실행하지 않는 경우를 포함한다. 수정된 dense 및 grouped host object는 CUDA 13.0.88과 고정 CUTLASS v4.4.2에서 컴파일됐다.
+합성 기능 테스트 8건이 통과했다. CC 9.0, 10.0, 10.3, 11.0, 12.0, 12.1, 이후 target, non-CUDA, 이미지 및 symbol 누락, 다중 장치, 미지원 경로에서 커널을 실행하지 않는 경우를 포함한다. 단일 architecture GB10 런타임 실행은 선택한 테스트 9건을 모두 통과했다. Probe는 장치 `0:12.1`, 컴파일 target mask `0x20`, symbol mask `0x7`, dense 및 gated 사용 불가, grouped SM121 사용 가능을 보고했고, fused grouped 커널도 입력을 양자화하는 reference와 일치했다. 수정된 dense 및 grouped host object는 CUDA 13.0.88과 고정 CUTLASS v4.4.2에서 컴파일됐다.
 
 실제 `100f-real` 설정으로 `fp_qmv.cu`를 컴파일한 결과 FP4 UTCOMMA 명령어 56개가 생성됐다. 단일 CTA 24개와 2-CTA 32개다. 별도의 실제 `103a-real` 컴파일에서도 변경하지 않은 커널이 같은 24/32 분포를 생성했다. 두 결과 모두 컴파일 전용 근거다. B200 또는 B300 런타임 실행을 검증했다고 주장하지 않는다.
 
-Configure-only 검사는 `100;100a`, `100;100f`, fat 목록 `100f-real;103a-real;121a-real`, 축소 목록 `121`을 다뤘다. 축소 목록은 grouped SM121만 공개했다. 전체 단일/fat 바이너리와 런타임 기능-진입점 일치 검사는 상위 검증에서 수행해야 한다. 로컬 GB10은 CC 12.1을 보고하지만 이번 PR에서는 새 런타임 probe를 실행하지 않았다. 체크포인트 수치 및 logit trace 검증은 #4538 범위다.
+Configure-only 검사는 `100;100a`, `100;100f`, fat 목록 `100f-real;103a-real;121a-real`, 축소 목록 `121`을 다뤘다. 축소 목록은 grouped SM121만 공개하며, GB10에서 런타임 기능과 진입점이 일치함을 확인했다. 대표 전체 fat 빌드는 이 보고서를 갱신할 때 아직 실행 중이므로 결과를 기록하지 않는다. 체크포인트 수치 및 logit trace 검증은 #4538 범위다.
 
 ## 학습 포인트
 
@@ -36,4 +36,4 @@ CUDA의 `a` suffix는 특정 architecture 전용이고 CUDA 12.9의 `f` suffix�
 
 Rust 및 C++ 기능 레지스트리, bridge mask, 정확한 디스패치 gate, 장치별 cache key, CUDA family target 구성, 테스트, FP4 실행 문서를 추가했다. 새 dependency나 환경 변수는 없다.
 
-Draft를 ready 상태로 바꾸기 전에 대표적인 전체 단일/fat 바이너리를 만들고 사용 가능한 각 하드웨어 family에서 기능 probe를 실행해야 한다. B300 실행 결과가 생기기 전까지 SM103a 결과는 컴파일 전용으로 표기한다. [FP4 실행 문서](../../docs/fp4-execution.md), #4534, #4536, #4538을 참고한다.
+Draft를 ready 상태로 바꾸기 전에 대표 전체 fat 빌드를 완료하고 추가로 사용할 수 있는 각 하드웨어 family에서 기능 probe를 실행해야 한다. B300 실행 결과가 생기기 전까지 SM103a 결과는 컴파일 전용으로 표기한다. [FP4 실행 문서](../../docs/fp4-execution.md), #4534, #4536, #4538을 참고한다.

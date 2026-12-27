@@ -22,11 +22,11 @@ The registry exposes format, activation scheme, operation, dtype, layout, alignm
 
 ## Verification and limits
 
-The synthetic capability suite passed 8 cases covering CC 9.0, 10.0, 10.3, 11.0, 12.0, 12.1, later targets, non-CUDA, missing images and symbols, mixed devices, and no-launch fallbacks. The modified dense and grouped host objects compiled with CUDA 13.0.88 and pinned CUTLASS v4.4.2.
+The synthetic capability suite passed 8 cases covering CC 9.0, 10.0, 10.3, 11.0, 12.0, 12.1, later targets, non-CUDA, missing images and symbols, mixed devices, and no-launch fallbacks. A single-architecture GB10 runtime run passed all 9 selected tests: the probe reported device `0:12.1`, compiled target mask `0x20`, symbol mask `0x7`, dense and gated unavailable, and grouped SM121 available; the fused grouped kernel also matched its quantizing reference. The modified dense and grouped host objects compiled with CUDA 13.0.88 and pinned CUTLASS v4.4.2.
 
 An actual `100f-real` compile of `fp_qmv.cu` emitted 56 FP4 UTCOMMA instructions: 24 single-CTA and 32 two-CTA. A separate actual `103a-real` compile of the unchanged kernel emitted the same 24/32 instruction split. Both are compile-only evidence. No B200 or B300 runtime result is claimed.
 
-Configure-only probes covered `100;100a`, `100;100f`, the fat list `100f-real;103a-real;121a-real`, and a reduced `121` list. The last exposed only grouped SM121. The final full single/fat binaries and runtime capability-to-entry-point agreement remain pending broader validation. The local GB10 reports CC 12.1, but this PR did not run the new runtime probe on it. Numerical checkpoint and logit-trace acceptance belongs to #4538.
+Configure-only probes covered `100;100a`, `100;100f`, the fat list `100f-real;103a-real;121a-real`, and a reduced `121` list. The last exposed only grouped SM121 and its runtime capability-to-entry-point agreement is now verified on GB10. The representative full fat build was still running when this report was updated, so it has no result yet. Numerical checkpoint and logit-trace acceptance belongs to #4538.
 
 ## Learning points
 
@@ -36,4 +36,4 @@ CUDA's `a` suffix is architecture-specific, while CUDA 12.9's `f` suffix defines
 
 The PR adds the Rust and C++ capability registries, bridge masks, exact dispatch gates, per-device cache keys, CUDA family-target construction, tests, and FP4 execution documentation. It adds no dependency or environment variable.
 
-Before making the draft ready, build representative full single and fat binaries and run the capability probe on each available hardware family. Preserve the compile-only label for SM103a until a B300 run exists. See [FP4 execution](../../docs/fp4-execution.md), #4534, #4536, and #4538.
+Before making the draft ready, finish the representative full fat build and run the capability probe on each additional available hardware family. Preserve the compile-only label for SM103a until a B300 run exists. See [FP4 execution](../../docs/fp4-execution.md), #4534, #4536, and #4538.

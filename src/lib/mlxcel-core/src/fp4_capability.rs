@@ -304,7 +304,6 @@ const fn activation(variant: Fp4KernelVariant) -> Fp4ActivationScheme {
 }
 
 /// Resolve an FP4 request without launching or allocating anything.
-#[must_use]
 pub fn resolve(
     request: Fp4DispatchRequest,
     build: Fp4BuildCapabilities,
@@ -334,9 +333,13 @@ pub fn resolve(
     }
     let alignment = alignment(variant);
     if request.rows == 0
-        || request.rows % alignment.rows != 0
-        || request.output_features % alignment.output_features != 0
-        || request.reduction_features % alignment.reduction_features != 0
+        || !request.rows.is_multiple_of(alignment.rows)
+        || !request
+            .output_features
+            .is_multiple_of(alignment.output_features)
+        || !request
+            .reduction_features
+            .is_multiple_of(alignment.reduction_features)
     {
         return Err(Fp4UnavailableReason::Misaligned);
     }
