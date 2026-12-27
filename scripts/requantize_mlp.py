@@ -138,14 +138,14 @@ def main():
     print(f"{len(targets)} modules -> {TARGET_BITS}-bit group_size {tgs}")
 
     idx = json.loads((args.src / "model.safetensors.index.json").read_text())
-    shards = sorted(set(idx["weight_map"].values()))
+    shards = {Path(name) for name in idx["weight_map"].values()}
 
     args.dst.mkdir(exist_ok=True)
     new_total = 0
     max_err = 0.0
     n_done = 0
 
-    for shard in shards:
+    for shard in sorted(shards):
         header, buf, meta = read_safetensors(args.src / shard)
         out_tensors = {}
         for name in header:
@@ -197,10 +197,9 @@ def main():
     (args.dst / "config.json").write_text(json.dumps(cfg, indent=2))
 
     for f in args.src.iterdir():
-        if f.name.startswith("model-") or f.name in (
-            "model.safetensors.index.json",
-            "config.json",
-        ):
+        if f.relative_to(args.src) in shards or f.name.startswith("model-"):
+            continue
+        if f.name in ("model.safetensors.index.json", "config.json"):
             continue
         if f.is_file():
             shutil.copy2(f, args.dst / f.name)
