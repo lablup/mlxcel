@@ -40,59 +40,12 @@
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, dtype};
 
+#[cfg(test)]
+use mlxcel_model_spec::qwen4_layout::is_per_head_ngram_table;
+use mlxcel_model_spec::qwen4_layout::{NormLayoutError, ZERO_CENTERED_NORM_SUFFIXES};
+pub use mlxcel_model_spec::qwen4_layout::{NormStorage, TextPrefix};
+
 use super::config::ResolvedQwen4ExpConfig;
-
-/// Norm weights the checkpoint stores as `w` for a `1 + w` scale.
-/// `linear_attn.norm` is a conventional gated norm and is not one of them.
-pub(crate) const ZERO_CENTERED_NORM_SUFFIXES: [&str; 8] = [
-    "q_layernorm.weight",
-    "k_layernorm.weight",
-    "q_norm.weight",
-    "k_norm.weight",
-    "hc_norm.weight",
-    "norm_key.weight",
-    "norm_query.weight",
-    "norm_conv.weight",
-];
-
-/// How a checkpoint stores the zero-centered norm weights.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NormStorage {
-    /// `w`, as Hugging Face and mlx-vlm checkpoints store it. The model adds
-    /// the one.
-    ZeroCentered,
-    /// `1 + w`, as mlx-lm conversions (OptiQ among them) store it. The loader
-    /// subtracts the one before the model adds it back.
-    Folded,
-}
-
-/// The text-key prefix family of one checkpoint key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum TextPrefix {
-    /// `model.language_model.*`
-    HuggingFace,
-    /// `language_model.*`
-    MlxVlm,
-    /// bare `model.*`
-    MlxLm,
-}
-
-impl TextPrefix {
-    fn describe(self) -> &'static str {
-        match self {
-            Self::HuggingFace => "model.language_model.* (Hugging Face, norms stored as w)",
-            Self::MlxVlm => "language_model.* (mlx-vlm, norms stored as w)",
-            Self::MlxLm => "model.* (mlx-lm, norms stored as 1 + w)",
-        }
-    }
-
-    fn norm_storage(self) -> NormStorage {
-        match self {
-            Self::HuggingFace | Self::MlxVlm => NormStorage::ZeroCentered,
-            Self::MlxLm => NormStorage::Folded,
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum Qwen4ExpLayoutError {
@@ -183,130 +136,30 @@ pub enum Qwen4ExpLayoutError {
     WeightScaleNotApplied { key: String, scale: f32 },
 }
 
-fn text_prefix(key: &str) -> Option<TextPrefix> {
-    if key.starts_with("model.language_model.") {
-        Some(TextPrefix::HuggingFace)
-    } else if key.starts_with("language_model.") {
-        Some(TextPrefix::MlxVlm)
-    } else if key.starts_with("model.") {
-        Some(TextPrefix::MlxLm)
-    } else {
-        None
-    }
-}
-
-/// Whether `key` is a text tensor only an unconverted Hugging Face export
-/// carries. mlx-lm's `sanitize` stacks the experts into `switch_mlp` and
-/// renames `shard_K` to `shards.K` (or folds the shards into per-head
-/// tables), so neither survives a conversion that also folds the norms.
-///
-/// The n-gram hash state (`layer_multipliers`, `ngram_heads_vocab_sizes`,
-/// `ngram_heads_offsets`) is deliberately not listed: the OptiQ
-/// Qwen3.8-Flash-Next checkpoint keeps it under bare `model.*`, so treating it
-/// as Hugging Face evidence would refuse a text-only OptiQ build that has no
-/// `optiq_vision` marker.
-fn is_hugging_face_only_tensor(key: &str) -> bool {
-    key.contains(".mlp.experts.") || key.contains(".ngram_embedding.shard_")
-}
-
-/// Whether `key` is one of mlx-lm's per-head n-gram tables
-/// (`...ngram_embedding.<h>.weight`, ml-explore/mlx-lm#2140).
-fn is_per_head_ngram_table(key: &str) -> bool {
-    key.split_once(".ngram_embedding.")
-        .and_then(|(_, rest)| rest.strip_suffix(".weight"))
-        .is_some_and(|head| !head.is_empty() && head.bytes().all(|b| b.is_ascii_digit()))
-}
-
-fn is_text_zero_centered_norm(key: &str) -> bool {
-    // Vision towers and the MTP head carry norms of their own; only the text
-    // stack's are folded.
-    !key.starts_with("model.visual.")
-        && !key.starts_with("model.vision_tower.")
-        && !super::sanitize::is_mtp_key(key)
-        && ZERO_CENTERED_NORM_SUFFIXES
-            .iter()
-            .any(|suffix| key.ends_with(suffix))
-}
-
-/// Decide how the checkpoint stores its zero-centered norms from the
-/// **original** (unsanitized) keys.
-///
-/// The rule follows mlx-lm's `fold`: `model.language_model.*` and
-/// `language_model.*` hold `w`; bare `model.*` holds `1 + w`. mlx-lm reads
-/// `language_model.*` as `w` only beside `shards.K` row shards; mlxcel reads
-/// it as `w` whenever the tables are not per-head (an mlx-vlm save with
-/// external `ple_storage` has no table at all and still stores `w`), and
-/// refuses `language_model.*` beside per-head tables, where the two rules
-/// would disagree
-/// ([`Qwen4ExpLayoutError::PerHeadTablesUnderMlxVlmPrefix`]). `optiq_marker`
-/// (a `config.json` `optiq_vision` block) is OptiQ's own statement that its
-/// converter folded the norms, and stays authoritative.
-///
-/// `Ok(None)` means the checkpoint has no zero-centered text norm at all, so
-/// there is nothing to decide. Two shapes are refused rather than guessed:
-/// norms under more than one prefix
-/// ([`Qwen4ExpLayoutError::AmbiguousNormLayout`]), and bare `model.*` keys
-/// beside a tensor only an unconverted Hugging Face export carries
-/// ([`Qwen4ExpLayoutError::ConflictingNormLayout`]). The second is a
-/// text-only Hugging Face export, which mlx-vlm's text-only sanitize reads
-/// as `w` and mlx-lm's prefix rule would read as `1 + w`.
+/// Retain the public MLX errors while sharing the decision with OpenXLA.
 pub fn detect_norm_storage<'a>(
     keys: impl IntoIterator<Item = &'a str>,
     optiq_marker: bool,
 ) -> Result<Option<NormStorage>, Qwen4ExpLayoutError> {
-    let mut seen: Vec<(TextPrefix, &'a str)> = Vec::new();
-    let mut bare_hugging_face_tensor: Option<&'a str> = None;
-    let mut mlx_vlm_per_head_table: Option<&'a str> = None;
-    for key in keys {
-        if mlx_vlm_per_head_table.is_none()
-            && text_prefix(key) == Some(TextPrefix::MlxVlm)
-            && is_per_head_ngram_table(key)
-        {
-            mlx_vlm_per_head_table = Some(key);
+    mlxcel_model_spec::qwen4_layout::detect_norm_storage(keys, optiq_marker).map_err(|e| match e {
+        NormLayoutError::AmbiguousNormLayout {
+            first,
+            first_key,
+            second,
+            second_key,
+        } => Qwen4ExpLayoutError::AmbiguousNormLayout {
+            first,
+            first_key,
+            second,
+            second_key,
+        },
+        NormLayoutError::ConflictingNormLayout { norm_key, artifact } => {
+            Qwen4ExpLayoutError::ConflictingNormLayout { norm_key, artifact }
         }
-        if bare_hugging_face_tensor.is_none()
-            && text_prefix(key) == Some(TextPrefix::MlxLm)
-            && !super::sanitize::is_mtp_key(key)
-            && is_hugging_face_only_tensor(key)
-        {
-            bare_hugging_face_tensor = Some(key);
+        NormLayoutError::PerHeadTablesUnderMlxVlmPrefix { norm_key, artifact } => {
+            Qwen4ExpLayoutError::PerHeadTablesUnderMlxVlmPrefix { norm_key, artifact }
         }
-        if !is_text_zero_centered_norm(key) {
-            continue;
-        }
-        let Some(prefix) = text_prefix(key) else {
-            continue;
-        };
-        if !seen.iter().any(|(known, _)| *known == prefix) {
-            seen.push((prefix, key));
-        }
-    }
-    seen.sort_by_key(|(prefix, _)| *prefix);
-    match seen.as_slice() {
-        [] => Ok(None),
-        [(_, _)] if optiq_marker => Ok(Some(NormStorage::Folded)),
-        [(TextPrefix::MlxLm, norm_key)] if bare_hugging_face_tensor.is_some() => {
-            Err(Qwen4ExpLayoutError::ConflictingNormLayout {
-                norm_key: (*norm_key).to_string(),
-                artifact: bare_hugging_face_tensor.unwrap_or_default().to_string(),
-            })
-        }
-        [(TextPrefix::MlxVlm, norm_key)] if mlx_vlm_per_head_table.is_some() => {
-            Err(Qwen4ExpLayoutError::PerHeadTablesUnderMlxVlmPrefix {
-                norm_key: (*norm_key).to_string(),
-                artifact: mlx_vlm_per_head_table.unwrap_or_default().to_string(),
-            })
-        }
-        [(prefix, _)] => Ok(Some(prefix.norm_storage())),
-        [(first, first_key), (second, second_key), ..] => {
-            Err(Qwen4ExpLayoutError::AmbiguousNormLayout {
-                first: first.describe(),
-                first_key: (*first_key).to_string(),
-                second: second.describe(),
-                second_key: (*second_key).to_string(),
-            })
-        }
-    }
+    })
 }
 
 /// Bring `1 + w` norms back to the `w` the model reads, in float32 so the

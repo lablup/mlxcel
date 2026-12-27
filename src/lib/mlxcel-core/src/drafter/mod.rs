@@ -811,11 +811,7 @@ pub fn peek_deepseek_v41_dspark_configured_block_size(path: &Path) -> Option<usi
     )
 }
 
-/// Tensor-name prefixes of the `qwen4_exp` MTP head in every checkpoint
-/// layout: raw Hugging Face (`mtp.`), the canonical text layout
-/// (`model.mtp.`) and the mlx-vlm VLM wrapper (`language_model.mtp.`),
-/// the three upstream's drafter `sanitize` strips.
-pub const QWEN4_EXP_MTP_PREFIXES: [&str; 3] = ["mtp.", "model.mtp.", "language_model.mtp."];
+pub use mlxcel_model_spec::qwen4_layout::QWEN4_EXP_MTP_PREFIXES;
 
 /// The `qwen4_exp` MTP head's tensor predicate (issue #2917). The target's
 /// sanitize skips exactly these keys and the drafter keeps exactly these,

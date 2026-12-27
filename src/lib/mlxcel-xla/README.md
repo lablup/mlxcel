@@ -439,6 +439,23 @@ GLM-4.5 (`glm4_moe`), dots.llm1 (`dots1`), ERNIE-4.5-MoE (`ernie4_5_moe`), Grani
 
 Qwen4-MoE (hyper-connections, n-gram embeddings, a sparse attention indexer) and PhiMoE (sparsemixer) are refused while the config is read, each by name. The structural fixtures are `assets/{glm4-moe,dots1,ernie4-5-moe,granitemoe,qwen3-5-moe,gpt-oss,llama4}-tiny`.
 
+### Qwen4 hyper-connections (issue #4277)
+
+This is a component probe, **not decoder support**. MLX and OpenXLA share the n-gram hash rules in `mlxcel_model_spec::qwen4_ngram` and the norm storage decision in `qwen4_layout`. Raw norm parameters become `1 + w` before upload; already folded scales stay unchanged. The f32 graph normalizes each stream independently, mixes the streams into one branch input, then adds the gated branch output back to the original streams. The final mixer collapses the streams without an injection projection. The same operations handle a prefill or one token, with no persistent state.
+
+The probe compiles StableHLO and invokes IREE on the MLX fixtures in `tests/fixtures/qwen4_exp/{hyper_connection,norms}.json`. It checks the plain and grouped norms, branch input, injection weights, updated residual and final mixer separately. It fails on non-finite results or if `max |XLA - MLX| > 1e-5 * max |MLX|` for any output.
+
+```sh
+# Evaluate all six StableHLO results against the same fixtures without IREE:
+cargo test -p mlxcel-xla --lib hyper_probe::tests::emitted_hlo_matches_mlx_fixtures
+# Run the native integration test from the root crate, which links the runtime:
+cargo test --release --features xla-iree --test xla_hyper_probe -- --ignored
+# Print the per-output errors:
+cargo run --release --features xla-iree --example xla_hyper_probe -- --device local-task
+# GB10, with the CUDA IREE build:
+gpu-lock run --tag qwen4-xla-probe -- cargo run --release --features xla-iree --example xla_hyper_probe -- --device cuda
+```
+
 ### gpt-oss (issue #4198)
 
 gpt-oss (`gpt_oss`) is a reader on two shared pieces this issue added, plus the YaRN tables of #4195 and the per-tensor quantization plan of #4193 (PR #4216; mxfp4 experts beside affine attention, router and embedding overrides). The backend-neutral facts (the SwiGLU `alpha` 1.702, the default `swiglu_limit` 7.0, the tensor names and the `layer_types` schedule) live in `mlxcel_model_spec::gpt_oss`, which the MLX model reads too.

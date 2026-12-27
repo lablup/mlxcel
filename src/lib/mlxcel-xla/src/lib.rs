@@ -160,6 +160,8 @@ mod ssm_probe;
 #[cfg_attr(not(feature = "iree"), allow(dead_code))]
 mod delta_probe;
 #[cfg(any(feature = "iree", test))]
+mod hyper_probe;
+#[cfg(any(feature = "iree", test))]
 #[cfg_attr(not(feature = "iree"), allow(dead_code))]
 mod tuning;
 #[cfg(feature = "iree")]
@@ -278,6 +280,8 @@ pub use emitter::{
     run_gemma3n_qmv_diagnostic_probe, run_gemma3n_rms_diagnostic_probe,
     run_gemma3n_sdpa_vector_context_diagnostic_probe,
 };
+#[cfg(feature = "iree")]
+pub use hyper_probe::run_hyper_probe;
 /// Test support only (issue #2954): the single-sequence engine exposes the
 /// prefill C entry with caller-supplied positions, so a device test can prove
 /// the C boundary bounds values the public API never forwards.

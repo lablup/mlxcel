@@ -70,6 +70,7 @@ mod gemma3n_qmv;
 mod gemma3n_schema;
 mod gemma3n_weights;
 mod gemma4_config;
+pub(crate) mod hyper_connection;
 mod jamba_config;
 mod kimi_linear_config;
 mod layer_attn;
@@ -133,7 +134,7 @@ mod falcon_h1_tests;
 #[cfg(test)]
 mod gpt_oss_tests;
 #[cfg(test)]
-mod hlo_eval_tests;
+pub(crate) mod hlo_eval_tests;
 #[cfg(test)]
 mod jamba_tests;
 #[cfg(test)]
