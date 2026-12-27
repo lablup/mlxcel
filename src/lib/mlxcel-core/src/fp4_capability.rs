@@ -260,7 +260,6 @@ const fn registered_variant(
         (Fp4Format::NvFp4, Fp4Operation::RoutedMoe) => Some(Fp4KernelVariant::NvGroupedMoeSm12x),
         (Fp4Format::MxFp4, Fp4Operation::Dense) => Some(Fp4KernelVariant::MxDenseBlackwellCutlass),
         (Fp4Format::MxFp4, _) => None,
-        _ => None,
     }
 }
 
