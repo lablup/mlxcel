@@ -150,6 +150,22 @@ class CommandTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             sc.server_command("mlxcel", bad, 9000)
 
+    def test_mlxcel_context_follows_the_slot_count(self):
+        for extra, ctx in (
+            ("--parallel 64", 1048576),
+            ("--parallel=8", 131072),
+            ("--max-batch-size 64", 1048576),
+            ("--parallel 64 --max-batch-size=8", 131072),
+            ("--parallel -1", 524288),
+            ("--parallel 64 --ctx-size 65536", 65536),
+        ):
+            with self.subTest(extra=extra):
+                args = args_for("--engine", "mlxcel", f"--mlxcel-args={extra}")
+                cmd = sc.server_command("mlxcel", args, 9000)
+                self.assertEqual(cmd.count("--ctx-size"), 1)
+                self.assertEqual(cmd[cmd.index("--ctx-size") + 1], str(ctx))
+        self.assertEqual(sc.mlxcel_ctx_size([sc.Shape(512, 128)], 64), 65536)
+
     def test_client_command(self):
         args = args_for("--engine", "vllm", "--vllm-venv", "/v", "--seed", "7")
         warm = sc.client_command(args, "http://h:1", sc.Shape(512, 128), 8, 8, None, None)
